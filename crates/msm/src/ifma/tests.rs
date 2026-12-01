@@ -194,21 +194,35 @@ fn scan_of<P: RawCurve>(scalars: &[Fr]) -> Prescan<'static, P> {
     }
 }
 
-/// Every window at every `c`, whole range and an offset sub-range, both work modes.
+/// Every window at every `c`, whole range and an offset sub-range, both work modes, on
+/// bases converted per MSM and on packed ones under a scan that skips some of them.
 fn chunks_agree<P: FastFill>(bases: &[Affine<P>], scalars: &[Fr], cs: &[u32]) -> usize {
+    // Before `prep`, which takes the same lifetime as `packed`.
+    let rows = P::pack(bases).expect("IFMA is available");
     let scan = scan_of::<P>(scalars);
-    let prep = P::prepare(bases, &scan).expect("IFMA is available");
-    let n = bases.len();
+    let prep = P::prepare(bases, &scan, None).expect("IFMA is available");
+    let sparse = Prescan {
+        idx: (0..scalars.len() as u32).filter(|i| i % 5 != 2).collect(),
+        bigints: (0..scalars.len())
+            .filter(|i| i % 5 != 2)
+            .map(|i| scalars[i].into_bigint())
+            .collect(),
+        ones_sum: Projective::zero(),
+    };
+    let packed = P::prepare(bases, &sparse, Some(&rows)).expect("IFMA is available");
     let mut checked = 0;
     for &c in cs {
         for w in 0..RECODE_BITS.div_ceil(c as usize) {
-            for (range, work) in [(0..n, Work::Variable), (n / 3..n, Work::Constant)] {
-                assert_eq!(
-                    P::window_chunk(&prep, bases, &scan, range.clone(), w, c, work),
-                    window_chunk_batch(bases, &scan, range, w, c, work),
-                    "window {w} at c = {c}"
-                );
-                checked += 1;
+            for (scan, prep, keyed) in [(&scan, &prep, false), (&sparse, &packed, true)] {
+                let n = scan.idx.len();
+                for (range, work) in [(0..n, Work::Variable), (n / 3..n, Work::Constant)] {
+                    assert_eq!(
+                        P::window_chunk(prep, bases, scan, range.clone(), w, c, work),
+                        window_chunk_batch(bases, scan, range, w, c, work),
+                        "window {w} at c = {c}, packed {keyed}"
+                    );
+                    checked += 1;
+                }
             }
         }
     }
@@ -335,6 +349,17 @@ fn msm_matches_arkworks() {
         }
         let want = Projective::<G1>::msm(&g1, &scalars).unwrap();
         assert_eq!(CpuMsm::new().msm_g1(&g1, &scalars), want, "G1 n = {n}");
+        let packed = crate::PackedG1::new(&g1).expect("IFMA is available");
+        assert_eq!(
+            CpuMsm::new().msm_g1_packed(&g1, &packed, &scalars),
+            want,
+            "G1 n = {n}, packed"
+        );
+        assert_eq!(
+            CpuMsm::constant_work().msm_g1_packed_in_place(&g1, &packed, &mut scalars.clone()),
+            want,
+            "G1 n = {n}, packed in place, constant work"
+        );
         assert_eq!(
             CpuMsm::constant_work().msm_g1(&g1, &scalars),
             want,
@@ -350,6 +375,12 @@ fn msm_matches_arkworks() {
         }
         let want = Projective::<G2>::msm(&g2, &scalars).unwrap();
         assert_eq!(CpuMsm::new().msm_g2(&g2, &scalars), want, "G2 n = {n}");
+        let packed = crate::PackedG2::new(&g2).expect("IFMA is available");
+        assert_eq!(
+            CpuMsm::new().msm_g2_packed(&g2, &packed, &scalars),
+            want,
+            "G2 n = {n}, packed"
+        );
         assert_eq!(
             CpuMsm::constant_work().msm_g2(&g2, &scalars),
             want,
@@ -385,9 +416,9 @@ fn running_sum_case<P: IfmaCurve + ark_ec::CurveConfig<ScalarField = Fr>>(
     let bases = Projective::normalize_batch(&proj);
     let scalars = vec![Fr::from(2u64); bases.len()];
     let scan = scan_of::<P>(&scalars);
-    let prep = prepare::<P>(&bases, &scan).expect("IFMA is available");
+    let prep = prepare::<P>(&bases, &scan, None).expect("IFMA is available");
     for density in [1u32, 3, 8] {
-        let mut fill = Fill::<P>::new(&bases, &scan.idx, &prep.rows, n_buckets);
+        let mut fill = Fill::<P>::new(&bases, Some(&scan.idx), &prep.rows, n_buckets);
         let mut want = Projective::<P>::zero();
         for j in 0..n_buckets {
             if rng.gen_range(0..8) >= density {

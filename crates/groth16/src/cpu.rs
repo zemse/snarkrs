@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use snarkrs_field::raw::RawFr;
 use snarkrs_field::*;
 use snarkrs_formats::{HBasis, Matrix, ProvingKey};
-use snarkrs_msm::{CpuMsm, MsmBackend, ShiftedBases, ShiftedG1, ShiftedG2};
+use snarkrs_msm::{CpuMsm, MsmBackend, PackedG1, PackedG2, ShiftedBases, ShiftedG1, ShiftedG2};
 use snarkrs_ntt::CpuNtt;
 
 /// Montgomery one, for the gather's bit shortcut.
@@ -68,6 +68,7 @@ impl Backend for CpuBackend {
         };
         let policy = ShiftPolicy::from_env().unwrap_or(fallback);
         circuit.shifted = Shifted::build(&circuit, policy);
+        circuit.packed = Packed::build(&circuit);
         Ok(Box::new(circuit))
     }
 }
@@ -93,6 +94,8 @@ pub struct CpuCircuit {
     hl_query: Vec<G1Affine>,
     /// Per-window shifted copies of the queries, as many as memory allows; see [`Shifted`].
     shifted: Shifted,
+    /// The queries without a shifted table in the x86 IFMA fill's layout; see [`Packed`].
+    packed: Packed,
 }
 
 /// What [`CpuBackend::with_shifted_bases`] or `G16_MSM_SHIFTED` asks for: none, as much as
@@ -179,6 +182,36 @@ impl Shifted {
     }
 }
 
+/// The queries converted once for the x86 IFMA fill ([`PackedG1`]), which otherwise converts
+/// the bases each MSM reaches on every proof. Built where that fill runs and the query has
+/// no shifted table; 80 bytes a G1 base and 160 a G2 one.
+#[derive(Default)]
+struct Packed {
+    hl: Option<PackedG1>,
+    a: Option<PackedG1>,
+    b_g2: Option<PackedG2>,
+    b_g1: Option<PackedG1>,
+}
+
+impl Packed {
+    fn build(circuit: &CpuCircuit) -> Self {
+        let (pk, shifted) = (&circuit.pk, &circuit.shifted);
+        let g1 = |q: &[G1Affine], has_table: bool| {
+            (!has_table && !q.is_empty())
+                .then(|| PackedG1::new(q))
+                .flatten()
+        };
+        Packed {
+            hl: g1(&circuit.hl_query, shifted.hl.is_some()),
+            a: g1(&pk.a_query, shifted.a.is_some()),
+            b_g2: (shifted.b_g2.is_none() && !pk.b_g2_query.is_empty())
+                .then(|| PackedG2::new(&pk.b_g2_query))
+                .flatten(),
+            b_g1: g1(&pk.b_g1_query, shifted.b_g1.is_some()),
+        }
+    }
+}
+
 impl CpuCircuit {
     /// Public alongside [`CpuCircuit::gather`], and for the same reason: a GPU backend
     /// testing one stage in isolation needs the CPU circuit as a concrete type, and
@@ -232,6 +265,7 @@ impl CpuCircuit {
         Ok(Self {
             hl_query,
             shifted: Shifted::default(),
+            packed: Packed::default(),
             pk,
             domain,
             coset_shift,
@@ -582,9 +616,10 @@ impl PreparedCircuit for CpuCircuit {
             h.extend_from_slice(&witness[self.pk.n_public + 1..]);
             stage!(
                 "s8+9 MSM L and H -> G1",
-                match &self.shifted.hl {
-                    Some(s) => self.msm.msm_g1_shifted_in_place(&self.hl_query, s, h),
-                    None => self.msm.msm_g1_in_place(&self.hl_query, h),
+                match (&self.shifted.hl, &self.packed.hl) {
+                    (Some(s), _) => self.msm.msm_g1_shifted_in_place(&self.hl_query, s, h),
+                    (None, Some(p)) => self.msm.msm_g1_packed_in_place(&self.hl_query, p, h),
+                    (None, None) => self.msm.msm_g1_in_place(&self.hl_query, h),
                 }
             )
         };
@@ -849,27 +884,33 @@ impl CpuCircuit {
 }
 
 impl CpuCircuit {
-    /// Stage 5, through its shifted table when there is one.
+    /// Stage 5, through its shifted table or packed bases when there is one.
     fn msm_a(&self, witness: &[Fr]) -> G1Projective {
-        match &self.shifted.a {
-            Some(s) => self.msm.msm_g1_shifted(&self.pk.a_query, s, witness),
-            None => self.msm.msm_g1(&self.pk.a_query, witness),
+        let q = &self.pk.a_query;
+        match (&self.shifted.a, &self.packed.a) {
+            (Some(s), _) => self.msm.msm_g1_shifted(q, s, witness),
+            (None, Some(p)) => self.msm.msm_g1_packed(q, p, witness),
+            (None, None) => self.msm.msm_g1(q, witness),
         }
     }
 
-    /// Stage 6, through its shifted table when there is one.
+    /// Stage 6, through its shifted table or packed bases when there is one.
     fn msm_b_g2(&self, witness: &[Fr]) -> G2Projective {
-        match &self.shifted.b_g2 {
-            Some(s) => self.msm.msm_g2_shifted(&self.pk.b_g2_query, s, witness),
-            None => self.msm.msm_g2(&self.pk.b_g2_query, witness),
+        let q = &self.pk.b_g2_query;
+        match (&self.shifted.b_g2, &self.packed.b_g2) {
+            (Some(s), _) => self.msm.msm_g2_shifted(q, s, witness),
+            (None, Some(p)) => self.msm.msm_g2_packed(q, p, witness),
+            (None, None) => self.msm.msm_g2(q, witness),
         }
     }
 
-    /// Stage 7, through its shifted table when there is one.
+    /// Stage 7, through its shifted table or packed bases when there is one.
     fn msm_b_g1(&self, witness: &[Fr]) -> G1Projective {
-        match &self.shifted.b_g1 {
-            Some(s) => self.msm.msm_g1_shifted(&self.pk.b_g1_query, s, witness),
-            None => self.msm.msm_g1(&self.pk.b_g1_query, witness),
+        let q = &self.pk.b_g1_query;
+        match (&self.shifted.b_g1, &self.packed.b_g1) {
+            (Some(s), _) => self.msm.msm_g1_shifted(q, s, witness),
+            (None, Some(p)) => self.msm.msm_g1_packed(q, p, witness),
+            (None, None) => self.msm.msm_g1(q, witness),
         }
     }
 }

@@ -122,7 +122,7 @@ where
     let fixed = n_windows * m + (threads.max(1) + 6) * n_buckets;
     // `ones` is the cheap probe for the x86 fill: it is there exactly when that is.
     if fixed >= plain || P::ones().is_some() {
-        return pippenger_windowed(bases, scan, plain_c, threads, work);
+        return pippenger_windowed(bases, scan, plain_c, None, threads, work);
     }
     fixed_base(bases, shifted, scan, threads, work)
 }

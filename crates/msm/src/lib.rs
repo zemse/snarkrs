@@ -39,8 +39,10 @@ use snarkrs_field::raw::RawField;
 use xyzz::{to_projective, RawCurve, Xyzz};
 
 pub use accel::{AccelError, CheckedGroupFft, GroupFft, KeyScale};
+pub use packed::{PackedBases, PackedG1, PackedG2};
 pub use shifted::{ShiftedBases, ShiftedG1, ShiftedG2};
 
+mod packed;
 mod shifted;
 
 /// A backend for the five MSMs the proof is made of.
@@ -258,6 +260,73 @@ impl CpuMsm {
         pippenger_scanned(
             bases,
             prescan_in_place(bases, scalars, work),
+            None,
+            self.threads,
+            work,
+        )
+    }
+
+    /// [`CpuMsm::msm_g1_in_place`] on bases packed beforehand.
+    pub fn msm_g1_packed_in_place(
+        &self,
+        bases: &[G1Affine],
+        packed: &PackedG1,
+        scalars: &mut [Fr],
+    ) -> G1Projective {
+        assert_eq!(bases.len(), scalars.len(), "MSM length mismatch");
+        if bases.is_empty() {
+            return G1Projective::zero();
+        }
+        let work = self.work();
+        let scan = prescan_in_place(bases, scalars, work);
+        pippenger_scanned(
+            bases,
+            scan,
+            Some(packed.rows_for(bases)),
+            self.threads,
+            work,
+        )
+    }
+
+    /// [`MsmBackend::msm_g1`] on bases packed beforehand, see [`PackedBases`].
+    pub fn msm_g1_packed(
+        &self,
+        bases: &[G1Affine],
+        packed: &PackedG1,
+        scalars: &[Fr],
+    ) -> G1Projective {
+        self.packed(bases, packed, scalars)
+    }
+
+    /// [`MsmBackend::msm_g2`] on bases packed beforehand, see [`PackedBases`].
+    pub fn msm_g2_packed(
+        &self,
+        bases: &[G2Affine],
+        packed: &PackedG2,
+        scalars: &[Fr],
+    ) -> G2Projective {
+        self.packed(bases, packed, scalars)
+    }
+
+    fn packed<P: FastFill>(
+        &self,
+        bases: &[Affine<P>],
+        packed: &PackedBases<P>,
+        scalars: &[Fr],
+    ) -> Projective<P>
+    where
+        P::BaseField: Send + Sync,
+    {
+        assert_eq!(bases.len(), scalars.len(), "MSM length mismatch");
+        if bases.is_empty() {
+            return Projective::zero();
+        }
+        let work = self.work();
+        let scan = prescan(bases, scalars, bases.len(), work);
+        pippenger_scanned(
+            bases,
+            scan,
+            Some(packed.rows_for(bases)),
             self.threads,
             work,
         )
@@ -1708,16 +1777,23 @@ where
 /// A per-group replacement for [`window_fill`], prepared once per MSM. Only an
 /// x86_64 with AVX-512 IFMA has one (see `ifma`); everything else keeps the portable fill.
 trait FastFill: RawCurve {
+    /// Every base in the replacement's layout, key order; `None` when it cannot run here.
+    fn pack(bases: &[Affine<Self>]) -> Option<Vec<u64>>;
     /// Whatever the replacement needs per MSM, built from the prescan.
-    type Prepared: Sync;
-    /// `None` when the replacement cannot run here.
-    fn prepare(bases: &[Affine<Self>], scan: &Prescan<Self>) -> Option<Self::Prepared>;
+    type Prepared<'a>: Sync;
+    /// `None` when the replacement cannot run here. `packed` is [`FastFill::pack`] of
+    /// `bases`, when the caller kept one.
+    fn prepare<'a>(
+        bases: &[Affine<Self>],
+        scan: &Prescan<Self>,
+        packed: Option<&'a [u64]>,
+    ) -> Option<Self::Prepared<'a>>;
     /// The replacement for [`OnesFold`].
     type Ones: OnesSum<Self>;
     /// `None` when the replacement cannot run here.
     fn ones() -> Option<Self::Ones>;
     fn window_chunk(
-        prep: &Self::Prepared,
+        prep: &Self::Prepared<'_>,
         bases: &[Affine<Self>],
         scan: &Prescan<Self>,
         range: core::ops::Range<usize>,
@@ -1732,8 +1808,15 @@ trait FastFill: RawCurve {
 macro_rules! no_fast_fill {
     ($cfg:ty) => {
         impl FastFill for $cfg {
-            type Prepared = core::convert::Infallible;
-            fn prepare(_: &[Affine<Self>], _: &Prescan<Self>) -> Option<Self::Prepared> {
+            fn pack(_: &[Affine<Self>]) -> Option<Vec<u64>> {
+                None
+            }
+            type Prepared<'a> = core::convert::Infallible;
+            fn prepare<'a>(
+                _: &[Affine<Self>],
+                _: &Prescan<Self>,
+                _: Option<&'a [u64]>,
+            ) -> Option<Self::Prepared<'a>> {
                 None
             }
             type Ones = OnesFold<Self>;
@@ -1741,7 +1824,7 @@ macro_rules! no_fast_fill {
                 None
             }
             fn window_chunk(
-                prep: &Self::Prepared,
+                prep: &Self::Prepared<'_>,
                 _: &[Affine<Self>],
                 _: &Prescan<Self>,
                 _: core::ops::Range<usize>,
@@ -1785,13 +1868,14 @@ where
     if n == 0 {
         return Projective::zero();
     }
-    pippenger_scanned(bases, prescan(bases, scalars, n, work), threads, work)
+    pippenger_scanned(bases, prescan(bases, scalars, n, work), None, threads, work)
 }
 
-/// [`pippenger`] from a finished prescan.
+/// [`pippenger`] from a finished prescan, on [`FastFill::pack`]ed bases when given.
 fn pippenger_scanned<P: FastFill>(
     bases: &[Affine<P>],
     scan: Prescan<'_, P>,
+    packed: Option<&[u64]>,
     threads: usize,
     work: Work,
 ) -> Projective<P>
@@ -1807,7 +1891,7 @@ where
 
     // The window is sized for the work that actually reaches the buckets, not for the
     // input length: a 2^20-long witness with 2^10 general scalars is a 2^10 problem.
-    pippenger_windowed(bases, scan, window_size(m), threads, work)
+    pippenger_windowed(bases, scan, window_size(m), packed, threads, work)
 }
 
 /// [`pippenger_scanned`] at a given window, which the forced-window sweep sets directly.
@@ -1815,6 +1899,7 @@ fn pippenger_windowed<P: FastFill>(
     bases: &[Affine<P>],
     scan: Prescan<'_, P>,
     c: u32,
+    packed: Option<&[u64]>,
     threads: usize,
     work: Work,
 ) -> Projective<P>
@@ -1848,7 +1933,7 @@ where
     let chunk_len = m.div_ceil(point_chunks);
     let batched = batch_size(n_buckets) >= MIN_BATCH;
     let fast = if batched {
-        P::prepare(bases, &scan)
+        P::prepare(bases, &scan, packed)
     } else {
         None
     };
@@ -2657,7 +2742,7 @@ mod tests {
                 for (i, &c) in windows.iter().enumerate() {
                     let scan = prescan(&bases, &scalars, n, Work::Variable);
                     let t = Instant::now();
-                    let got = pippenger_windowed(&bases, scan, c, threads, Work::Variable);
+                    let got = pippenger_windowed(&bases, scan, c, None, threads, Work::Variable);
                     ms[i].push(t.elapsed().as_secs_f64() * 1e3);
                     assert_eq!(*want.get_or_insert(got), got, "c = {c}");
                 }

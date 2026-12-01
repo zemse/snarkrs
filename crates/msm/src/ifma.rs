@@ -9,9 +9,9 @@
 //! 64-bit lane (G2's Fq2 is two such vectors, Karatsuba as in `RawFq2`), Montgomery with R = 2^260 against the scalar path's 2^256. Values are lazy, in
 //! `[0, 2p)`, and every product takes inputs in that range, which keeps its output there
 //! because `4p < 2^260`. Everything the fill touches per entry stays in this domain: the
-//! bases are converted once per MSM in scan order ([`Bases`]), the buckets live as
-//! radix-2^52 rows for the whole chunk, and only `finish` converts them back, one bulk pass
-//! before the scalar running sum. The radix change costs one product per element each way.
+//! bases are converted once per MSM in scan order or once per key in key order ([`Bases`]),
+//! the buckets live as radix-2^52 rows for the whole chunk, and only `finish` converts them
+//! back, one bulk pass before the scalar running sum. The radix change costs one product per element each way.
 //!
 //! A flush walks the pending entries in groups of eight, lane `l` of group `g` holding
 //! entry `8g + l`, so the forward prefix product is eight interleaved chains, one per lane.
@@ -21,6 +21,7 @@
 //! since `px == bx` there), a cancellation contributes ONE and is not written back.
 
 use core::arch::x86_64::*;
+use std::borrow::Cow;
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ff::{AdditiveGroup, BigInt, Field};
@@ -635,11 +636,14 @@ impl IfmaCurve for G2 {
 // Per-MSM base conversion
 // ---------------------------------------------------------------------------
 
-/// The scanned bases in fill order, `2 LIMBS` u64 each: row `k` is `bases[scan.idx[k]]`
-/// in the 2^260 domain, x then y. Built once per MSM and read by every window,
-/// sequentially within a chunk.
-pub(crate) struct Bases {
-    rows: Vec<u64>,
+/// The bases the fill reads, `2 LIMBS` u64 each in the 2^260 domain, x then y: either the
+/// scanned ones in fill order, row `k` holding `bases[scan.idx[k]]`, built per MSM, or a
+/// [`PackedBases`](crate::PackedBases) of the whole query, row `i` holding `bases[i]`.
+/// Read by every window, sequentially within a chunk.
+pub(crate) struct Bases<'a> {
+    rows: Cow<'a, [u64]>,
+    /// Rows are in key order, so the fill indexes them by `scan.idx[k]`.
+    keyed: bool,
 }
 
 /// Converts `idx.len()` bases into `out`.
@@ -665,12 +669,48 @@ unsafe fn convert_bases<P: IfmaCurve>(bases: &[Affine<P>], idx: &[u32], out: &mu
 /// Entries per parallel conversion task.
 const CONVERT_CHUNK: usize = 1 << 12;
 
-fn prepare<P: IfmaCurve>(bases: &[Affine<P>], scan: &Prescan<P>) -> Option<Bases>
+/// Every base of a query in key order, for a [`PackedBases`](crate::PackedBases).
+fn pack<P: IfmaCurve>(bases: &[Affine<P>]) -> Option<Vec<u64>>
 where
     P::BaseField: Send + Sync,
 {
     if !available() {
         return None;
+    }
+    // The pending list keeps the sign in bit 31 of the key index.
+    assert!(bases.len() < NEG as usize);
+    let row = 2 * P::L::LIMBS;
+    let mut rows = vec![0u64; bases.len() * row];
+    rows.par_chunks_mut(CONVERT_CHUNK * row)
+        .enumerate()
+        .for_each(|(c, out)| {
+            let lo = (c * CONVERT_CHUNK) as u32;
+            let idx: Vec<u32> = (lo..lo + (out.len() / row) as u32).collect();
+            // SAFETY: `available` checked the features above, and `out` holds a row per
+            // index. A base at infinity converts as its stored zero coordinates, a row
+            // no scan reaches.
+            unsafe { convert_bases::<P>(bases, &idx, out) }
+        });
+    Some(rows)
+}
+
+fn prepare<'a, P: IfmaCurve>(
+    bases: &[Affine<P>],
+    scan: &Prescan<P>,
+    packed: Option<&'a [u64]>,
+) -> Option<Bases<'a>>
+where
+    P::BaseField: Send + Sync,
+{
+    if !available() {
+        return None;
+    }
+    if let Some(rows) = packed {
+        debug_assert_eq!(rows.len(), bases.len() * 2 * P::L::LIMBS);
+        return Some(Bases {
+            rows: Cow::Borrowed(rows),
+            keyed: true,
+        });
     }
     // The pending list keeps the sign in bit 31 of the scan index.
     assert!(scan.idx.len() < NEG as usize);
@@ -680,11 +720,14 @@ where
         .zip(scan.idx.par_chunks(CONVERT_CHUNK))
         // SAFETY: `available` checked the features above, and `out` holds a row per index.
         .for_each(|(out, idx)| unsafe { convert_bases::<P>(bases, idx, out) });
-    Some(Bases { rows })
+    Some(Bases {
+        rows: Cow::Owned(rows),
+        keyed: false,
+    })
 }
 
 fn window_chunk<P: IfmaCurve>(
-    prep: &Bases,
+    prep: &Bases<'_>,
     bases: &[Affine<P>],
     scan: &Prescan<P>,
     range: core::ops::Range<usize>,
@@ -693,7 +736,8 @@ fn window_chunk<P: IfmaCurve>(
     work: Work,
 ) -> Projective<P> {
     let n_buckets = 1usize << (c - 1);
-    let mut fill = Fill::<P>::new(bases, &scan.idx, &prep.rows, n_buckets);
+    let idx = (!prep.keyed).then_some(&scan.idx[..]);
+    let mut fill = Fill::<P>::new(bases, idx, &prep.rows, n_buckets);
     // See `window_fill`.
     let mut dummy = Xyzz::<P::RF>::ZERO;
     for k in range {
@@ -705,10 +749,11 @@ fn window_chunk<P: IfmaCurve>(
             }
             continue;
         }
+        let row = if prep.keyed { scan.idx[k] } else { k as u32 };
         if d > 0 {
-            fill.insert((d - 1) as usize, k as u32);
+            fill.insert((d - 1) as usize, row);
         } else {
-            fill.insert((-d - 1) as usize, k as u32 | NEG);
+            fill.insert((-d - 1) as usize, row | NEG);
         }
     }
     core::hint::black_box(&dummy);
@@ -718,10 +763,18 @@ fn window_chunk<P: IfmaCurve>(
 macro_rules! ifma_fast_fill {
     ($cfg:ty) => {
         impl FastFill for $cfg {
-            type Prepared = Bases;
+            fn pack(bases: &[Affine<Self>]) -> Option<Vec<u64>> {
+                pack(bases)
+            }
 
-            fn prepare(bases: &[Affine<Self>], scan: &Prescan<Self>) -> Option<Bases> {
-                prepare(bases, scan)
+            type Prepared<'a> = Bases<'a>;
+
+            fn prepare<'a>(
+                bases: &[Affine<Self>],
+                scan: &Prescan<Self>,
+                packed: Option<&'a [u64]>,
+            ) -> Option<Bases<'a>> {
+                prepare(bases, scan, packed)
             }
 
             type Ones = Ones<Self>;
@@ -731,7 +784,7 @@ macro_rules! ifma_fast_fill {
             }
 
             fn window_chunk(
-                prep: &Bases,
+                prep: &Bases<'_>,
                 bases: &[Affine<Self>],
                 scan: &Prescan<Self>,
                 range: core::ops::Range<usize>,
@@ -906,7 +959,8 @@ impl<P: IfmaCurve> OnesSum<P> for Ones<P> {
 /// calls into the target-feature functions sound.
 struct Fill<'a, P: IfmaCurve> {
     bases: &'a [Affine<P>],
-    idx: &'a [u32],
+    /// Row to key index, or `None` for rows already in key order.
+    idx: Option<&'a [u32]>,
     rows: &'a [u64],
     /// `2 LIMBS` u64 per bucket, meaningful while `occupied`.
     buckets: Vec<u64>,
@@ -946,7 +1000,12 @@ const SAVED: usize = 6;
 impl<'a, P: IfmaCurve> Fill<'a, P> {
     const W: usize = P::L::LIMBS;
 
-    fn new(bases: &'a [Affine<P>], idx: &'a [u32], rows: &'a [u64], n_buckets: usize) -> Self {
+    fn new(
+        bases: &'a [Affine<P>],
+        idx: Option<&'a [u32]>,
+        rows: &'a [u64],
+        n_buckets: usize,
+    ) -> Self {
         let batch = ifma_batch(n_buckets);
         let cap = batch + batch / 2;
         Fill {
@@ -1027,7 +1086,9 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             if !self.occupied[b] {
                 self.set(b, k);
             } else if self.busy[b] {
-                let (x, y) = P::raw_xy(&self.bases[self.idx[(k & !NEG) as usize] as usize]);
+                let r = (k & !NEG) as usize;
+                let i = self.idx.map_or(r, |idx| idx[r] as usize);
+                let (x, y) = P::raw_xy(&self.bases[i]);
                 let y = if k & NEG == 0 { y } else { y.neg() };
                 self.side
                     .get_or_insert_with(|| SideBuckets::new(self.occupied.len()))
