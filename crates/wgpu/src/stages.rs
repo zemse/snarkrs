@@ -182,8 +182,17 @@ struct Scratch {
     a: wgpu::Buffer,
     b: wgpu::Buffer,
     c: wgpu::Buffer,
+    /// The inverse transforms' output and the forward ones' input, dead once the last
+    /// forward transform has read it. So the standalone `h_join` writes `H` in Montgomery
+    /// form here rather than into a buffer of its own: the MSM reads `h_std`, and the
+    /// Montgomery copy is for [`WgpuHandle::to_host`] alone. 134 MB at 2^22.
     t: wgpu::Buffer,
-    h_mont: wgpu::Buffer,
+    /// `H` in Montgomery form on the [`Stage4::Fused`] path, whose last transform still
+    /// reads `t` while it writes `H`. Allocated the first time that path runs.
+    h_mont_fused: Option<wgpu::Buffer>,
+    /// Whether the last proof on this set ran [`Stage4::Fused`], so which of `t` and
+    /// `h_mont_fused` holds its Montgomery `H`.
+    fused: bool,
     h_std: wgpu::Buffer,
     ring: ParamRing,
     /// Refuses an `H` the GPU did not finish computing. See [`Seal`].
@@ -308,6 +317,7 @@ impl HStages {
     /// Sized for the standalone path's ring even when the fused path runs, because a pooled
     /// scratch outlives the mode it was first created under and a ring that is one slot
     /// short fails at `push` rather than at allocation.
+    ///
     /// The flag is whether the set is new, so its first submission also pays the device's
     /// zeroing of every buffer in it.
     fn take_scratch(&self, backend: &WgpuBackend) -> Result<(Scratch, bool), ProveError> {
@@ -322,7 +332,8 @@ impl HStages {
             b: fr_buffer(backend, "g16 b", n)?,
             c: fr_buffer(backend, "g16 c", n)?,
             t: fr_buffer(backend, "g16 t", n)?,
-            h_mont: fr_buffer(backend, "g16 h_mont", n)?,
+            h_mont_fused: None,
+            fused: false,
             h_std: fr_buffer(backend, "g16 h_std", n)?,
             ring: ParamRing::new(backend, "g16 stage 0-4 params", self.ring_slots())?,
             seal: Seal::new(backend, "g16 stages 0-4 seal")?,
@@ -331,10 +342,11 @@ impl HStages {
         Ok((sc, true))
     }
 
-    /// Device bytes one pooled scratch set holds: six domain vectors plus the witness in
-    /// both encodings, at 32 bytes an element. 56.6 MiB at `js_16x16_d32`.
+    /// Device bytes one pooled scratch set holds on the standalone path: five domain
+    /// vectors plus the witness in both encodings, at 32 bytes an element. 48.6 MiB at
+    /// `js_16x16_d32`. The fused path adds a sixth.
     pub fn scratch_bytes(&self) -> u64 {
-        (6 * self.domain.size() as u64 + 2 * self.n_vars as u64) * FR_BYTES
+        (5 * self.domain.size() as u64 + 2 * self.n_vars as u64) * FR_BYTES
     }
 
     /// Stages 0 to 4 in one submit, at [`Stage4::default`]. `H` stays on the device.
@@ -383,7 +395,12 @@ impl HStages {
             });
         }
         let n = self.domain.size() as u32;
-        let (mut sc, fresh) = self.take_scratch(backend)?;
+        let (mut sc, mut fresh) = self.take_scratch(backend)?;
+        sc.fused = mode == Stage4::Fused;
+        if sc.fused && sc.h_mont_fused.is_none() {
+            sc.h_mont_fused = Some(fr_buffer(backend, "g16 h_mont", n)?);
+            fresh = true;
+        }
 
         // Host work, and all of it: a limb split per entry into a reused staging vector,
         // then one `write_buffer`. No Montgomery reduction anywhere; see the module docs.
@@ -452,7 +469,7 @@ impl HStages {
                         Epilogue::Join {
                             a: &sc.a,
                             b: &sc.b,
-                            h_mont: &sc.h_mont,
+                            h_mont: sc.h_mont_fused.as_ref().expect("allocated above"),
                             h_std: &sc.h_std,
                         }
                     } else {
@@ -465,9 +482,9 @@ impl HStages {
         let standalone = (mode == Stage4::Standalone)
             .then(|| -> Result<_, ProveError> {
                 let offsets = self.join.plan(n, &mut sc.ring)?;
-                let bind = self.join.bind(
-                    backend, &sc.ring, n, &sc.a, &sc.b, &sc.c, &sc.h_mont, &sc.h_std,
-                )?;
+                let bind = self
+                    .join
+                    .bind(backend, &sc.ring, n, &sc.a, &sc.b, &sc.c, &sc.t, &sc.h_std)?;
                 Ok((offsets, bind))
             })
             .transpose()?;
@@ -636,8 +653,14 @@ impl WgpuHandle {
 
     /// `H` in **Montgomery form**, which is `snarkrs_gpu_layout::PackedFr` and arkworks' own
     /// internal representation. For further field arithmetic and for host comparisons.
+    ///
+    /// On the standalone path this is the NTT scratch `t`, which the join overwrites.
     pub fn h_mont(&self) -> &wgpu::Buffer {
-        &self.sc().h_mont
+        let sc = self.sc();
+        match (&sc.h_mont_fused, sc.fused) {
+            (Some(h), true) => h,
+            _ => &sc.t,
+        }
     }
 
     /// The witness stage 0 uploaded, in **Montgomery form**, `n_vars` elements.
