@@ -918,9 +918,10 @@ const SENTINEL: u32 = 0xffff_ffff;
 ///
 /// **This test exists because a mutation got through without it.** Changing the kernel's
 /// guard from `i >= P.hi` to `i > P.hi` passed the entire rest of this file. The reason is
-/// that `HStages` allocates `h_mont` and `h_std` at exactly the domain size, so the extra
-/// write lands out of range and WGSL drops it silently: an over-run is unobservable unless
-/// something is bound past the end for it to land in. `crates/wgpu/tests/gather.rs` and
+/// that `HStages` allocates `t` and `c`, which the join writes `h_mont` and `h_std` into, at
+/// exactly the domain size, so the extra write lands out of range and WGSL drops it
+/// silently: an over-run is unobservable unless something is bound past the end for it to
+/// land in. `crates/wgpu/tests/gather.rs` and
 /// `tests/ntt.rs` both learned this already and both keep a slack element; stage 4 did not
 /// and had to.
 ///
@@ -958,7 +959,9 @@ fn the_standalone_join_writes_exactly_the_range_it_was_given() {
 
     let a = upload_fr(b, "join a", &xs[0]).unwrap();
     let bb = upload_fr(b, "join b", &xs[1]).unwrap();
-    let c = upload_fr(b, "join c", &xs[2]).unwrap();
+    // C's slack element is the input the kernel must leave alone, since `h_std` is written
+    // over C.
+    let want_c_slack = fr_words(&xs[2][N as usize..]);
 
     // One dispatch, then two forced chunkings. The chunked path is what a 2^24 domain would
     // take and no artifact reaches it, so without this it ships untested.
@@ -974,23 +977,18 @@ fn the_standalone_join_writes_exactly_the_range_it_was_given() {
         );
 
         let fill = vec![SENTINEL; (N as usize + 1) * LIMBS];
-        let outs: Vec<wgpu::Buffer> = ["h_mont", "h_std"]
-            .iter()
-            .map(|label| {
-                let buf = snarkrs_wgpu::gather::fr_buffer(b, label, N + 1).unwrap();
-                b.queue().write_buffer(&buf, 0, bytemuck::cast_slice(&fill));
-                buf
-            })
-            .collect();
+        let h_mont = snarkrs_wgpu::gather::fr_buffer(b, "h_mont", N + 1).unwrap();
+        b.queue()
+            .write_buffer(&h_mont, 0, bytemuck::cast_slice(&fill));
+        // Again for every cap, because the join writes `h_std` over it.
+        let c = upload_fr(b, "join c", &xs[2]).unwrap();
 
         let mut ring = ParamRing::new(b, "join range", j.dispatches(N)).unwrap();
         let offsets = j.plan(N, &mut ring).unwrap();
         ring.flush(b);
         // Bound over `N + 1`, so the guard has somewhere to be wrong into. `HJoin::bind`
         // only requires the buffers to be at least as long as the count it is given.
-        let bind = j
-            .bind(b, &ring, N + 1, &a, &bb, &c, &outs[0], &outs[1])
-            .expect("bind");
+        let bind = j.bind(b, &ring, N + 1, &a, &bb, &c, &h_mont).expect("bind");
 
         let mut enc = b.device().create_command_encoder(&Default::default());
         {
@@ -1003,9 +1001,9 @@ fn the_standalone_join_writes_exactly_the_range_it_was_given() {
             panic!("cap {cap}: device error: {e}");
         }
 
-        for (name, buf, want) in [
-            ("h_mont", &outs[0], &want_mont),
-            ("h_std", &outs[1], &want_std),
+        for (name, buf, want, slack) in [
+            ("h_mont", &h_mont, &want_mont, &vec![SENTINEL; LIMBS]),
+            ("h_std", &c, &want_std, &want_c_slack),
         ] {
             let bytes = (N as u64 + 1) * (LIMBS * 4) as u64;
             let rb = Readback::new(b, "join range", bytes).unwrap();
@@ -1015,11 +1013,11 @@ fn the_standalone_join_writes_exactly_the_range_it_was_given() {
             let words = bytemuck::cast_slice::<u8, u32>(&raw);
             let cut = N as usize * LIMBS;
             compare(&format!("cap {cap} {name}"), &words[..cut], want);
-            assert!(
-                words[cut..].iter().all(|&x| x == SENTINEL),
+            assert_eq!(
+                &words[cut..],
+                &slack[..],
                 "cap {cap} {name}: element {N} was written, so the `i >= hi` guard is off \
-                 by one (slack is {:08x?})",
-                &words[cut..]
+                 by one"
             );
         }
     }
@@ -1029,8 +1027,9 @@ fn the_standalone_join_writes_exactly_the_range_it_was_given() {
 /// Runs `h_join` alone over `n` random elements and returns the microseconds one pass costs,
 /// with submit overhead differenced out.
 ///
-/// Legitimate to repeat in one submit: the kernel reads A, B and C, which it never writes,
-/// so every pass computes the same values from the same inputs.
+/// Legitimate to repeat in one submit: the kernel writes `h_std` over C, so every pass
+/// after the first computes from other values, but the multiply it runs costs the same
+/// whatever the values are.
 ///
 /// `None` when the many-pass submit came back no slower than the one-pass submit, which
 /// means another test was contending for the device and the difference is noise. Reporting
@@ -1045,11 +1044,10 @@ fn join_us(
     let b = floor();
     let j = HJoin::with_shape(b, n.max(workgroup), workgroup).expect("h_join pipeline");
     let h_mont = snarkrs_wgpu::gather::fr_buffer(b, "h_mont", n).unwrap();
-    let h_std = snarkrs_wgpu::gather::fr_buffer(b, "h_std", n).unwrap();
     let mut ring = ParamRing::new(b, "join sweep", j.dispatches(n).max(1)).unwrap();
     let offsets = j.plan(n, &mut ring).unwrap();
     ring.flush(b);
-    let bind = j.bind(b, &ring, n, a, bb, c, &h_mont, &h_std).unwrap();
+    let bind = j.bind(b, &ring, n, a, bb, c, &h_mont).unwrap();
 
     const REPEATS: u32 = 40;
     let once = |passes: u32| -> u128 {

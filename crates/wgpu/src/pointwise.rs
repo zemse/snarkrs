@@ -146,14 +146,13 @@ impl HJoin {
     /// count the device enforces. wgpu exposes nothing readable off a constructed
     /// `BindGroupLayout`, and duplicating the list in the test would only prove the
     /// duplicate was right.
-    pub fn bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+    pub fn bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
         [
             ParamRing::layout_entry(wgsl::BIND_PARAMS),
             storage_entry(wgsl::BIND_A, true),
             storage_entry(wgsl::BIND_B, true),
-            storage_entry(wgsl::BIND_C, true),
+            storage_entry(wgsl::BIND_C, false),
             storage_entry(wgsl::BIND_H_MONT, false),
-            storage_entry(wgsl::BIND_H_STD, false),
         ]
     }
 
@@ -174,11 +173,13 @@ impl HJoin {
             .count() as u32
     }
 
-    /// Binds three inputs and two outputs over `n` elements.
+    /// Binds three inputs and the Montgomery output over `n` elements. `c` is overwritten
+    /// with `H` in standard form, which is where stage 9 reads it (see
+    /// [`crate::gen::pointwise`]).
     ///
     /// Every buffer is length checked here, because WebGPU derives a runtime-sized array's
     /// length from the binding size and then silently drops out-of-range writes and returns
-    /// zero for out-of-range reads. A short `h_std` would leave a correct `h_mont` next to a
+    /// zero for out-of-range reads. A short `c` would leave a correct `h_mont` next to a
     /// truncated `h_std` and the proof would fail with nothing in any log.
     #[allow(clippy::too_many_arguments)]
     pub fn bind(
@@ -190,16 +191,9 @@ impl HJoin {
         b: &wgpu::Buffer,
         c: &wgpu::Buffer,
         h_mont: &wgpu::Buffer,
-        h_std: &wgpu::Buffer,
     ) -> Result<wgpu::BindGroup, ProveError> {
         let want = n as u64 * FR_BYTES;
-        for (name, buf) in [
-            ("a", a),
-            ("b", b),
-            ("c", c),
-            ("h_mont", h_mont),
-            ("h_std", h_std),
-        ] {
+        for (name, buf) in [("a", a), ("b", b), ("c", c), ("h_mont", h_mont)] {
             if buf.size() < want {
                 return Err(bad(format!(
                     "h_join {name} is {} bytes, {n} elements need {want}",
@@ -228,7 +222,6 @@ impl HJoin {
                     entry(wgsl::BIND_B, b),
                     entry(wgsl::BIND_C, c),
                     entry(wgsl::BIND_H_MONT, h_mont),
-                    entry(wgsl::BIND_H_STD, h_std),
                 ],
             }))
     }

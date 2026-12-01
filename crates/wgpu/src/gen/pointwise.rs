@@ -1,4 +1,5 @@
-//! Stage 4 in WGSL, standalone: `H = A*B - C` elementwise, written in both encodings.
+//! Stage 4 in WGSL, standalone: `H = A*B - C` elementwise, written in both encodings, the
+//! standard one over `C`.
 //!
 //! A port of `crates/metal/src/shaders/pointwise.metal`'s `g16_h_join`, where it is a
 //! reference path only. **Here it is what the prover dispatches**, which is not what design
@@ -37,6 +38,14 @@
 //! read and write of the domain (`2n * 32` bytes) plus a dispatch, against `n * 32` bytes of
 //! extra writes here. On a stage that is already memory bound the second write is the
 //! cheaper of the two.
+//!
+//! Neither has a buffer of its own. `C` is dead once this thread has read its element, so
+//! `h_std` is written over it, and `crate::stages` binds the NTT scratch `t`, dead after the
+//! last forward transform, as `h_mont`: a proof holds two domain vectors fewer than one
+//! with both outputs apart (268 MB at 2^22), as `snarkrs-metal` dropped its `h_mont`
+//! (BUG-31). Each thread reads and writes only its own element, so writing over an input
+//! is safe; it needs `C` bound `read_write`, since WebGPU refuses one buffer bound both
+//! read-only and writable in one dispatch.
 //!
 //! # The element range is in the uniform block for the same reason stage 0's is
 //!
@@ -106,7 +115,7 @@ pub const ENTRY: &str = "h_join";
 ///
 /// Asserted against the generated source and against the bind group layout by
 /// `tests/stages.rs`, so this constant cannot drift away from either.
-pub const STORAGE_BUFFERS: u32 = 5;
+pub const STORAGE_BUFFERS: u32 = 4;
 
 // Binding numbers, in group 0. Shared with [`crate::pointwise`] so the layout, the bind
 // group and the shader are built from one list.
@@ -115,7 +124,6 @@ pub const BIND_A: u32 = 1;
 pub const BIND_B: u32 = 2;
 pub const BIND_C: u32 = 3;
 pub const BIND_H_MONT: u32 = 4;
-pub const BIND_H_STD: u32 = 5;
 
 /// The whole standalone stage 4 module at [`WORKGROUP`].
 pub fn h_join_module(v: Variant) -> String {
@@ -192,9 +200,9 @@ struct HJoinParams {{
 @group(0) @binding({BIND_PARAMS}) var<uniform> P: HJoinParams;
 @group(0) @binding({BIND_A}) var<storage, read> A: array<Fr>;
 @group(0) @binding({BIND_B}) var<storage, read> B: array<Fr>;
-@group(0) @binding({BIND_C}) var<storage, read> C: array<Fr>;
+// Read, then overwritten with H in standard form: see the module docs.
+@group(0) @binding({BIND_C}) var<storage, read_write> C: array<Fr>;
 @group(0) @binding({BIND_H_MONT}) var<storage, read_write> H_MONT: array<Fr>;
-@group(0) @binding({BIND_H_STD}) var<storage, read_write> H_STD: array<Fr>;
 
 @compute @workgroup_size({workgroup})
 fn {ENTRY}(@builtin(global_invocation_id) gid: vec3<u32>) {{
@@ -212,8 +220,9 @@ fn {ENTRY}(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let h = fr_sub(fr_mul(A[i], B[i]), C[i]);
     H_MONT[i] = h;
     // fr_from_mont is a Montgomery multiply by the integer 1, so this is one multiply and
-    // no branch. Standard form is what stage 9 slices into window digits.
-    H_STD[i] = fr_from_mont(h);
+    // no branch. Standard form is what stage 9 slices into window digits. Over C, whose
+    // element this thread alone reads, and has.
+    C[i] = fr_from_mont(h);
 }}
 "
     )

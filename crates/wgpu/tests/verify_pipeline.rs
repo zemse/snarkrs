@@ -41,7 +41,7 @@ use std::sync::OnceLock;
 
 use num_bigint::BigUint;
 use snarkrs_field::{Domain, Field as _, Fr, One as _, Zero as _};
-use snarkrs_formats::{wtns::Witness, ProvingKey};
+use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey};
 use snarkrs_gpu_layout::testrng::SplitMix64;
 use snarkrs_gpu_layout::{PackedFr, PackedScalar, LIMBS};
 use snarkrs_groth16::cpu::CpuCircuit;
@@ -507,8 +507,10 @@ fn one_circuit_proves_concurrently_across_both_stage_four_paths() {
 /// Every other check on stage 4 compares `H` to a whole `CpuCircuit::compute_h`, which
 /// recomputes A, B and C for itself. So a stage 4 that read the wrong pair of device buffers
 /// would have to be caught by the transform disagreeing, not by stage 4 disagreeing. This
-/// closes that: it reads back the three coset vectors the kernel was bound to and checks
-/// `H = A*B - C` against those, on real keys.
+/// closes that: it reads back the A and B coset vectors the kernel was bound to and checks
+/// `H = A*B - C` against those, on real keys. C is the CPU's own coset vector, from
+/// `CpuCircuit::gather` and `CpuNtt`, because the kernel writes `h_std` over the device's,
+/// and that buffer is checked to hold `H` in standard form.
 ///
 /// The three are asserted pairwise distinct first, because `a*a - c`, `a*b - a` and
 /// `a*b - b` are all indistinguishable from the right answer when two of the vectors
@@ -545,7 +547,22 @@ fn h_is_a_times_b_minus_c_against_the_three_buffers_the_kernel_was_bound_to() {
             let raw = pollster::block_on(rb.submit_and_read(b, enc, bytes)).unwrap();
             bytemuck::cast_slice::<u8, u32>(&raw).to_vec()
         };
-        let (a, bv, c) = (read(ba), read(bb), read(bc));
+        let (a, bv, h_std) = (read(ba), read(bb), read(bc));
+        let cpu = CpuCircuit::new(ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey"))
+            .expect("cpu circuit");
+        // C is A*B on the domain, as stage 0 forms it.
+        let mut c_host: Vec<Fr> = cpu
+            .gather(Matrix::A, &w)
+            .iter()
+            .zip(cpu.gather(Matrix::B, &w))
+            .map(|(x, y)| *x * y)
+            .collect();
+        snarkrs_ntt::CpuNtt::new().intt_coset_ntt(
+            &Domain::new(n).expect("domain"),
+            &mut c_host,
+            stages.coset_shift(),
+        );
+        let c = fr_words(&c_host);
         assert_ne!(a, bv, "{name}: A and B coincide on the coset");
         assert_ne!(a, c, "{name}: A and C coincide on the coset");
         assert_ne!(bv, c, "{name}: B and C coincide on the coset");
@@ -575,6 +592,11 @@ fn h_is_a_times_b_minus_c_against_the_three_buffers_the_kernel_was_bound_to() {
                 &mont[i * LIMBS..(i + 1) * LIMBS],
                 &PackedFr::from_fr(&want).v[..],
                 "{name}: h[{i}] is not a[{i}]*b[{i}] - c[{i}]"
+            );
+            assert_eq!(
+                &h_std[i * LIMBS..(i + 1) * LIMBS],
+                &PackedScalar::from_fr(&want).v[..],
+                "{name}: the C buffer does not hold h[{i}] in standard form"
             );
         }
         drop(h);

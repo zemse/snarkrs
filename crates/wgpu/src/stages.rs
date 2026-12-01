@@ -147,7 +147,8 @@ pub enum Stage4 {
 // ---------------------------------------------------------------------------
 
 /// One in-flight proof's device memory: the three domain vectors, one transform temporary,
-/// the packed witness, the two H outputs, and the parameter ring.
+/// the packed witness and the parameter ring. The standalone join writes its two H outputs
+/// over the temporary and C, both dead by then.
 ///
 /// **`t` is not an optimisation, it is required.** The NTT head reads `SRC[reverse(i)]` and
 /// writes `DST[i]`, and the reversed index of one workgroup's slice lands in another's, so
@@ -181,19 +182,21 @@ struct Scratch {
     witness_std: wgpu::Buffer,
     a: wgpu::Buffer,
     b: wgpu::Buffer,
+    /// Also `H` in standard form, the buffer stage 9 reads, after the standalone `h_join`:
+    /// it writes each element over the `C` it has just read. 134 MB at 2^22.
     c: wgpu::Buffer,
     /// The inverse transforms' output and the forward ones' input, dead once the last
     /// forward transform has read it. So the standalone `h_join` writes `H` in Montgomery
     /// form here rather than into a buffer of its own: the MSM reads `h_std`, and the
     /// Montgomery copy is for [`WgpuHandle::to_host`] alone. 134 MB at 2^22.
     t: wgpu::Buffer,
-    /// `H` in Montgomery form on the [`Stage4::Fused`] path, whose last transform still
-    /// reads `t` while it writes `H`. Allocated the first time that path runs.
-    h_mont_fused: Option<wgpu::Buffer>,
-    /// Whether the last proof on this set ran [`Stage4::Fused`], so which of `t` and
-    /// `h_mont_fused` holds its Montgomery `H`.
+    /// `H` in Montgomery and in standard form on the [`Stage4::Fused`] path, whose last
+    /// transform still reads `t` while it writes `H`, and never materialises `C`.
+    /// Allocated the first time that path runs.
+    h_fused: Option<(wgpu::Buffer, wgpu::Buffer)>,
+    /// Whether the last proof on this set ran [`Stage4::Fused`], so which of `t` and `c`
+    /// or `h_fused` holds its `H`.
     fused: bool,
-    h_std: wgpu::Buffer,
     ring: ParamRing,
     /// Refuses an `H` the GPU did not finish computing. See [`Seal`].
     seal: Seal,
@@ -332,9 +335,8 @@ impl HStages {
             b: fr_buffer(backend, "g16 b", n)?,
             c: fr_buffer(backend, "g16 c", n)?,
             t: fr_buffer(backend, "g16 t", n)?,
-            h_mont_fused: None,
+            h_fused: None,
             fused: false,
-            h_std: fr_buffer(backend, "g16 h_std", n)?,
             ring: ParamRing::new(backend, "g16 stage 0-4 params", self.ring_slots())?,
             seal: Seal::new(backend, "g16 stages 0-4 seal")?,
             pack: Vec::with_capacity(self.n_vars * LIMBS),
@@ -342,11 +344,11 @@ impl HStages {
         Ok((sc, true))
     }
 
-    /// Device bytes one pooled scratch set holds on the standalone path: five domain
-    /// vectors plus the witness in both encodings, at 32 bytes an element. 48.6 MiB at
-    /// `js_16x16_d32`. The fused path adds a sixth.
+    /// Device bytes one pooled scratch set holds on the standalone path: four domain
+    /// vectors plus the witness in both encodings, at 32 bytes an element. 40.6 MiB at
+    /// `js_16x16_d32`. The fused path adds two.
     pub fn scratch_bytes(&self) -> u64 {
-        (5 * self.domain.size() as u64 + 2 * self.n_vars as u64) * FR_BYTES
+        (4 * self.domain.size() as u64 + 2 * self.n_vars as u64) * FR_BYTES
     }
 
     /// Stages 0 to 4 in one submit, at [`Stage4::default`]. `H` stays on the device.
@@ -397,8 +399,11 @@ impl HStages {
         let n = self.domain.size() as u32;
         let (mut sc, mut fresh) = self.take_scratch(backend)?;
         sc.fused = mode == Stage4::Fused;
-        if sc.fused && sc.h_mont_fused.is_none() {
-            sc.h_mont_fused = Some(fr_buffer(backend, "g16 h_mont", n)?);
+        if sc.fused && sc.h_fused.is_none() {
+            sc.h_fused = Some((
+                fr_buffer(backend, "g16 h_mont", n)?,
+                fr_buffer(backend, "g16 h_std", n)?,
+            ));
             fresh = true;
         }
 
@@ -469,8 +474,8 @@ impl HStages {
                         Epilogue::Join {
                             a: &sc.a,
                             b: &sc.b,
-                            h_mont: sc.h_mont_fused.as_ref().expect("allocated above"),
-                            h_std: &sc.h_std,
+                            h_mont: &sc.h_fused.as_ref().expect("allocated above").0,
+                            h_std: &sc.h_fused.as_ref().expect("allocated above").1,
                         }
                     } else {
                         Epilogue::Plain
@@ -484,7 +489,7 @@ impl HStages {
                 let offsets = self.join.plan(n, &mut sc.ring)?;
                 let bind = self
                     .join
-                    .bind(backend, &sc.ring, n, &sc.a, &sc.b, &sc.c, &sc.t, &sc.h_std)?;
+                    .bind(backend, &sc.ring, n, &sc.a, &sc.b, &sc.c, &sc.t)?;
                 Ok((offsets, bind))
             })
             .transpose()?;
@@ -647,8 +652,14 @@ impl WgpuHandle {
     /// representative is a digit of `a*R mod r`, which is a different number, and a proof
     /// built from the wrong one is wrong by a factor of R and fails verification with
     /// nothing else to go on.
+    ///
+    /// On the standalone path this is the vector `C` was, which the join overwrites.
     pub fn h_std(&self) -> &wgpu::Buffer {
-        &self.sc().h_std
+        let sc = self.sc();
+        match (&sc.h_fused, sc.fused) {
+            (Some((_, h)), true) => h,
+            _ => &sc.c,
+        }
     }
 
     /// `H` in **Montgomery form**, which is `snarkrs_gpu_layout::PackedFr` and arkworks' own
@@ -657,8 +668,8 @@ impl WgpuHandle {
     /// On the standalone path this is the NTT scratch `t`, which the join overwrites.
     pub fn h_mont(&self) -> &wgpu::Buffer {
         let sc = self.sc();
-        match (&sc.h_mont_fused, sc.fused) {
-            (Some(h), true) => h,
+        match (&sc.h_fused, sc.fused) {
+            (Some((h, _)), true) => h,
             _ => &sc.t,
         }
     }
@@ -686,10 +697,11 @@ impl WgpuHandle {
 
     /// The three coset vectors A, B and C, for a debugging dump.
     ///
-    /// C holds its finished forward transform only on the [`Stage4::Standalone`] path. On
-    /// the fused path the last batch writes `H` instead of C, which is the write the fusion
-    /// exists to save, so C holds the half-transformed vector (or, on a single-batch domain,
-    /// the raw gather output).
+    /// C never holds its finished forward transform once stages 0 to 4 are done. On the
+    /// [`Stage4::Standalone`] path the join writes `H` in standard form over it
+    /// ([`Self::h_std`]); on the fused path the last batch writes `H` instead of C, which is
+    /// the write the fusion exists to save, so C holds the half-transformed vector (or, on a
+    /// single-batch domain, the raw gather output).
     pub fn coset(&self) -> (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) {
         let s = self.sc();
         (&s.a, &s.b, &s.c)
