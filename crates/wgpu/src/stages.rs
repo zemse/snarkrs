@@ -308,12 +308,14 @@ impl HStages {
     /// Sized for the standalone path's ring even when the fused path runs, because a pooled
     /// scratch outlives the mode it was first created under and a ring that is one slot
     /// short fails at `push` rather than at allocation.
-    fn take_scratch(&self, backend: &WgpuBackend) -> Result<Scratch, ProveError> {
+    /// The flag is whether the set is new, so its first submission also pays the device's
+    /// zeroing of every buffer in it.
+    fn take_scratch(&self, backend: &WgpuBackend) -> Result<(Scratch, bool), ProveError> {
         if let Some(s) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            return Ok(s);
+            return Ok((s, false));
         }
         let n = self.domain.size() as u32;
-        Ok(Scratch {
+        let sc = Scratch {
             witness: fr_buffer(backend, "g16 witness", self.n_vars as u32)?,
             witness_std: fr_buffer(backend, "g16 witness std", self.n_vars as u32)?,
             a: fr_buffer(backend, "g16 a", n)?,
@@ -325,7 +327,8 @@ impl HStages {
             ring: ParamRing::new(backend, "g16 stage 0-4 params", self.ring_slots())?,
             seal: Seal::new(backend, "g16 stages 0-4 seal")?,
             pack: Vec::with_capacity(self.n_vars * LIMBS),
-        })
+        };
+        Ok((sc, true))
     }
 
     /// Device bytes one pooled scratch set holds: six domain vectors plus the witness in
@@ -380,7 +383,7 @@ impl HStages {
             });
         }
         let n = self.domain.size() as u32;
-        let mut sc = self.take_scratch(backend)?;
+        let (mut sc, fresh) = self.take_scratch(backend)?;
 
         // Host work, and all of it: a limb split per entry into a reused staging vector,
         // then one `write_buffer`. No Montgomery reduction anywhere; see the module docs.
@@ -508,7 +511,8 @@ impl HStages {
         // Awaited so that `ntt_us` is a GPU wall time and not an encode time. See
         // `WgpuBackend::wait_for_submitted_work` for what that costs.
         backend.wait_for_submitted_work().await?;
-        t.ntt_us += start.elapsed().as_micros() as u64;
+        let gpu_us = start.elapsed().as_micros() as u64;
+        t.ntt_us += gpu_us;
 
         if let Some(e) = backend.take_error() {
             // `sc` is dropped rather than returned to the pool, deliberately. A device error
@@ -529,6 +533,8 @@ impl HStages {
                 scratch: Some(sc),
                 pool: Arc::clone(&self.pool),
                 len: self.domain.size(),
+                gpu_us,
+                fresh,
             }),
         })
     }
@@ -584,6 +590,10 @@ pub struct WgpuHandle {
     scratch: Option<Scratch>,
     pool: Pool,
     len: usize,
+    /// Submit to fence of the stages 0 to 4 submission that wrote it, in microseconds.
+    gpu_us: u64,
+    /// Whether that submission ran on a newly allocated scratch set.
+    fresh: bool,
 }
 
 impl WgpuHandle {
@@ -593,6 +603,20 @@ impl WgpuHandle {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Submit to fence of the stages 0 to 4 submission that computed this `H`, in
+    /// microseconds: GPU wall time of this proof's first submission, which
+    /// [`crate::batch::MsmBatch::observe_h`] paces the MSM submissions from.
+    pub fn gpu_us(&self) -> u64 {
+        self.gpu_us
+    }
+
+    /// Whether that submission ran on a scratch set allocated for it, whose buffers the
+    /// device zeroed on first use: 1.1 to 3.8 times the warm time on this M2 Max, the most
+    /// at the smallest domains.
+    pub fn fresh(&self) -> bool {
+        self.fresh
     }
 
     fn sc(&self) -> &Scratch {

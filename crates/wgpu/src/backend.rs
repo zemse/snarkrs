@@ -914,6 +914,8 @@ impl WgpuCircuit {
                         self.pk.domain_size
                     )));
                 }
+                self.msm
+                    .observe_h(handle.len(), handle.gpu_us(), handle.fresh());
                 let w = handle.witness_std();
                 (
                     Some(MontConvert {

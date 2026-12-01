@@ -1337,6 +1337,83 @@ fn a_point_stage_cut_into_one_window_per_submission_matches_the_cpu() {
     );
 }
 
+/// A GPU slower than this M2 Max gets proportionally shorter submissions, and the cut it
+/// gets gives the same points.
+///
+/// `MsmBatch::budget_us` prices submissions in M2 Max microseconds and scales the budget by
+/// the pace stages 0 to 4 ran at, so a phone's first MSM submission is not seconds long. A
+/// real slow GPU is not available here, so the pace is forced through `observe_h`, which is
+/// what `crate::backend` calls with the measured time, and restored after.
+#[test]
+fn a_gpu_slower_than_the_constants_gets_shorter_submissions_and_the_same_answer() {
+    use ark_std::UniformRand;
+    use snarkrs_field::{G1Affine, G1Projective, G2Affine, G2Projective};
+    use snarkrs_msm::{CpuMsm, MsmBackend};
+    use snarkrs_wgpu::batch::{PACE_SLACK, SUBMISSION_US};
+    let _one_at_a_time = exclusive();
+    let b = device();
+    let batch = prover().msm();
+    let n = 1usize << 12;
+    let mut rng = StdRng::from_seed([11u8; 32]);
+    let g1: Vec<G1Affine> = (0..n)
+        .map(|_| G1Projective::rand(&mut rng).into())
+        .collect();
+    let g2: Vec<G2Affine> = (0..n)
+        .map(|_| G2Projective::rand(&mut rng).into())
+        .collect();
+    let scalars: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+    let g1_bases = G1Bases::upload(b, &g1).expect("g1");
+    let g2_bases = G2Bases::upload(b, &g2).expect("g2");
+    let jobs = [
+        Job::G1 {
+            bases: &g1_bases,
+            base_off: 0,
+        },
+        Job::G2 {
+            bases: &g2_bases,
+            base_off: 0,
+        },
+    ];
+    let groups = [Group {
+        scalars: Source::Host(&scalars),
+        scalar_off: 0,
+        n: n as u32,
+        jobs: &jobs,
+        work: Work::Variable,
+        live: None,
+    }];
+
+    // Halved when the scratch was new, whose zeroing the reading also paid.
+    batch.observe_h(n, 1_000_000_000, false);
+    let warm = batch.pace();
+    batch.observe_h(n, 1_000_000_000, true);
+    assert_eq!(batch.pace(), warm / 2.0);
+
+    // A thousand seconds for stages 0 to 4 at 2^12: every window its own submission.
+    batch.observe_h(n, 1_000_000_000_000, false);
+    let pace = batch.pace();
+    assert!(pace > 1e5, "pace {pace}");
+    let want_budget = SUBMISSION_US * PACE_SLACK / pace;
+    assert!((batch.budget_us() - want_budget).abs() <= 1e-9 * want_budget);
+    let got = pollster::block_on(batch.run(b, None, &groups));
+    let slow = batch.last_submits();
+    batch.observe_h(n, 0, false);
+    let got = got.expect("paced run");
+    if batch.pace() < PACE_SLACK {
+        assert_eq!(batch.budget_us(), SUBMISSION_US);
+    }
+    pollster::block_on(batch.run(b, None, &groups)).expect("unpaced run");
+    let fast = batch.last_submits();
+    assert!(
+        slow > fast && slow >= 2 * snarkrs_wgpu::msm::RECODE_BITS.div_ceil(16),
+        "{slow} submissions at pace {pace} against {fast} unpaced"
+    );
+
+    let cpu = CpuMsm::new();
+    assert_eq!(got[0].g1().expect("g1"), cpu.msm_g1(&g1, &scalars));
+    assert_eq!(got[1].g2().expect("g2"), cpu.msm_g2(&g2, &scalars));
+}
+
 // ---------------------------------------------------------------------------
 // 5. The denominator: where a proof's time actually goes, and against what
 // ---------------------------------------------------------------------------

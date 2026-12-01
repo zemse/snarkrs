@@ -132,6 +132,9 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+// Not `std::time`: `Instant::now()` panics at run time on wasm32-unknown-unknown.
+use web_time::Instant;
+
 use snarkrs_field::{Fr, G1Affine, G1Projective, G2Affine, G2Projective, Zero};
 use snarkrs_gpu_layout::{as_bytes, Packed, PackedG1Affine, PackedG2Affine, LIMBS};
 use snarkrs_groth16::ProveError;
@@ -157,7 +160,8 @@ const FR_BYTES: u64 = (LIMBS * 4) as u64;
 const SLICE_ALIGN: u64 = 256;
 
 /// GPU time one submission of the batch may hold, in microseconds of `slab_us`'s
-/// estimate, unless a single window is over it (see `MsmBatch::pieces`).
+/// estimate, unless a single window is over it (see `MsmBatch::pieces`), on a GPU that keeps
+/// within [`PACE_SLACK`] of this M2 Max; [`MsmBatch::budget_us`] shrinks it for a slower one.
 /// `G16_WGPU_SUBMIT_US` overrides it.
 ///
 /// 300 ms and not the 100 the task asked for, from the measurement in the module docs: the
@@ -237,13 +241,34 @@ fn sort_us(dplan: &DigitPlan) -> f64 {
     SORT_NS * f64::from(dplan.n()) * f64::from(dplan.n_windows()) / 1000.0
 }
 
-/// [`SUBMISSION_US`], or the override.
-fn submission_us() -> f64 {
+/// `G16_WGPU_SUBMIT_US`, if set: a budget taken as it is, never paced.
+fn submission_us_override() -> Option<f64> {
     std::env::var("G16_WGPU_SUBMIT_US")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|us| *us > 0.0)
-        .unwrap_or(SUBMISSION_US)
+}
+
+/// How much slower than the M2 Max constants above a GPU may run before
+/// [`MsmBatch::budget_us`] shrinks its submissions. Every estimate here is a budget within
+/// a factor of two of this M2 Max (see [`entry_ns`]), so a pace under two leaves the
+/// budget exactly [`SUBMISSION_US`] and the plan exactly what it was before pacing
+/// existed; past it the budget falls as `1 / pace`, and a GPU five times slower gets
+/// submissions of 120 ms of estimate, about the 300 ms of real time this one gets.
+pub const PACE_SLACK: f64 = 2.0;
+
+/// The shortest submission, in microseconds of estimate, whose wall time
+/// [`MsmBatch::run`] learns the pace from. Below it the 0.3 to 0.4 ms of map and seal
+/// round trip is a fifth of the reading or more.
+const PACE_MIN_US: f64 = 20_000.0;
+
+/// Estimated GPU microseconds of the stages 0 to 4 submission over a domain of `n`, on this
+/// M2 Max: 3 ms that does not shrink with the domain plus 4.5 ns per element per butterfly
+/// level. Fitted to submit-to-fence warm at the floor from 2^12 (3.1 ms) through 2^15
+/// (5.0), 2^18 (18 to 21) and 2^21 (150 to 200), within 30% at every size.
+fn h_model_us(n: usize) -> f64 {
+    let n = n.max(2) as f64;
+    3000.0 + 0.0045 * n * n.log2()
 }
 
 /// Window slabs for a point stage of `us` estimated microseconds: the fewest of near equal
@@ -719,6 +744,13 @@ pub struct MsmBatch {
     last_sub_msms: [AtomicU32; 2],
     /// Submissions the most recent [`Self::run`] made. See [`Self::last_submits`].
     last_submits: AtomicU32,
+    /// This proof's stages 0 to 4 against [`h_model_us`], as `f64` bits. See
+    /// [`Self::observe_h`].
+    h_pace: AtomicU64,
+    /// Measured against estimated time of the MSM submissions so far, as `f64` bits, a
+    /// running mean that halves the weight of the past at each reading; 0 before the
+    /// first. See [`Self::budget_us`].
+    msm_pace: AtomicU64,
 }
 
 impl MsmBatch {
@@ -732,6 +764,8 @@ impl MsmBatch {
             last_readback: AtomicU64::new(0),
             last_sub_msms: [AtomicU32::new(0), AtomicU32::new(0)],
             last_submits: AtomicU32::new(0),
+            h_pace: AtomicU64::new(0),
+            msm_pace: AtomicU64::new(0),
         })
     }
 
@@ -784,6 +818,57 @@ impl MsmBatch {
         self.last_submits.load(Ordering::Relaxed)
     }
 
+    /// Records how long this proof's stages 0 to 4 took on the GPU, submit to fence, for a
+    /// domain of `n`. `crate::backend` calls it before [`Self::run`] with what
+    /// [`crate::stages::WgpuHandle::gpu_us`] measured.
+    ///
+    /// It is the one reading there is before a device's first MSM submission, which in a
+    /// browser has one attempt: a phone GPU several times slower than this M2 Max would
+    /// otherwise run that submission for seconds on constants measured here, the device
+    /// loss class seen on iPhone and Android. The transforms are not the MSM, but both are
+    /// 32-bit multiplies through the same `mul64`, so a GPU slow at one is slow at the
+    /// other; the MSM's own submissions correct the estimate from then on.
+    ///
+    /// `fresh` is [`crate::stages::WgpuHandle::fresh`]: such a reading is halved, which keeps
+    /// this M2 Max's first proof under [`PACE_SLACK`] at every domain and a GPU five times
+    /// slower over it.
+    pub fn observe_h(&self, n: usize, gpu_us: u64, fresh: bool) {
+        let mut pace = gpu_us as f64 / h_model_us(n);
+        if fresh {
+            pace /= 2.0;
+        }
+        self.h_pace.store(pace.to_bits(), Ordering::Relaxed);
+    }
+
+    /// How much slower this GPU runs than the M2 Max constants the plan is priced in: the
+    /// larger of the last [`Self::observe_h`] and the MSM submissions' running mean. About
+    /// 1 on this M2 Max; 0 before anything was observed.
+    pub fn pace(&self) -> f64 {
+        let h = f64::from_bits(self.h_pace.load(Ordering::Relaxed));
+        let msm = f64::from_bits(self.msm_pace.load(Ordering::Relaxed));
+        h.max(msm)
+    }
+
+    /// GPU time one submission may hold, in microseconds of the plan's estimate:
+    /// [`SUBMISSION_US`] while [`Self::pace`] is under [`PACE_SLACK`], and that divided by
+    /// `pace / PACE_SLACK` past it, so a slower GPU gets proportionally shorter submissions
+    /// rather than the same estimate running seconds. `G16_WGPU_SUBMIT_US` is taken as it is.
+    pub fn budget_us(&self) -> f64 {
+        submission_us_override().unwrap_or(SUBMISSION_US / (self.pace() / PACE_SLACK).max(1.0))
+    }
+
+    /// Folds one submission's wall time into [`Self::pace`], if it was long enough to say
+    /// anything (`PACE_MIN_US`).
+    fn observe_submission(&self, est_us: f64, wall_us: f64) {
+        if est_us < PACE_MIN_US {
+            return;
+        }
+        let seen = wall_us / est_us;
+        let old = f64::from_bits(self.msm_pace.load(Ordering::Relaxed));
+        let pace = if old > 0.0 { (old + seen) / 2.0 } else { seen };
+        self.msm_pace.store(pace.to_bits(), Ordering::Relaxed);
+    }
+
     /// Scratch sets sitting idle in the pool. Public so a test can assert that two concurrent
     /// proofs hold two different sets rather than racing on one, which is not observable from
     /// outside otherwise.
@@ -791,8 +876,8 @@ impl MsmBatch {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Every MSM in `groups`, in job order, over as few submissions as [`SUBMISSION_US`]
-    /// allows.
+    /// Every MSM in `groups`, in job order, over as few submissions as
+    /// [`Self::budget_us`] allows.
     ///
     /// The returned vector is flat: group order, then job order within each group. A job with
     /// `n == 0` contributes the identity and dispatches nothing, which is what an empty L
@@ -839,7 +924,7 @@ impl MsmBatch {
         groups: &[Group<'_>],
     ) -> Result<Vec<MsmResult>, ProveError> {
         let limit = backend.granted_limits().max_storage_buffer_binding_size;
-        self.run_with_limits(backend, mont, groups, limit, submission_us())
+        self.run_with_limits(backend, mont, groups, limit, self.budget_us())
             .await
     }
 
@@ -854,7 +939,7 @@ impl MsmBatch {
         groups: &[Group<'_>],
         limit: u64,
     ) -> Result<Vec<MsmResult>, ProveError> {
-        self.run_with_limits(backend, mont, groups, limit, submission_us())
+        self.run_with_limits(backend, mont, groups, limit, self.budget_us())
             .await
     }
 
@@ -938,11 +1023,13 @@ impl MsmBatch {
             }
         }
         let mut subs: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut sub_us: Vec<f64> = Vec::new();
         let mut start = 0usize;
         let mut acc = 0.0f64;
         for (ui, u) in units.iter().enumerate() {
             if ui > start && acc + u.us > budget_us {
                 subs.push(start..ui);
+                sub_us.push(acc);
                 start = ui;
                 acc = 0.0;
             }
@@ -950,6 +1037,7 @@ impl MsmBatch {
         }
         // One submission even with nothing to dispatch, so a `mont` alone still runs.
         subs.push(start..units.len());
+        sub_us.push(acc);
 
         // ---- check out and grow the scratch ----
         let mut sc = self
@@ -959,10 +1047,14 @@ impl MsmBatch {
             .pop()
             .unwrap_or_default();
 
+        // Whether any of it is new, so its first use also pays the device's zeroing and
+        // says nothing about the pace.
+        let mut fresh = false;
         sc.digits.truncate(pieces.len());
         for (i, p) in pieces.iter().enumerate() {
             let stale = sc.digits.get(i).map(|s| s.plan != p.dplan).unwrap_or(true);
             if stale {
+                fresh = true;
                 let bufs = DigitBuffers::new(backend, &p.dplan, 0)?;
                 let slot = DigitSlot {
                     plan: p.dplan,
@@ -986,6 +1078,7 @@ impl MsmBatch {
                 .map(|s| s.plan != key || s.curve != curve.suffix)
                 .unwrap_or(true);
             if stale {
+                fresh = true;
                 let bufs = PointBuffers::new(backend, &dplan, &pj.pplan, 0, curve)?;
                 let slot = PointSlot {
                     plan: key,
@@ -1249,6 +1342,7 @@ impl MsmBatch {
                     rb.copy_from_at(&mut enc, &sc.points[i].bufs.results, 0, at, bytes)?;
                 }
                 submits += 1;
+                let sent = Instant::now();
                 match rb.submit_and_read(backend, enc, bytes_here).await {
                     Err(e) if is_aborted(&e) && attempt < attempts => {
                         wait_before_retry(si + 1, subs.len(), &e, attempt, attempts);
@@ -1271,7 +1365,14 @@ impl MsmBatch {
                             }
                         }
                     }
-                    r => break r?,
+                    r => {
+                        let raw = r?;
+                        if attempt == 1 && !fresh {
+                            let wall = sent.elapsed().as_secs_f64() * 1e6;
+                            self.observe_submission(sub_us[si], wall);
+                        }
+                        break raw;
+                    }
                 }
             };
 
