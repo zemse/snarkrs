@@ -250,19 +250,6 @@ impl HStages {
 
     /// [`Self::buf`] for one matrix of interned values: `values[ids[k]]` at slot `k`. `ids`
     /// must be in range, which [`Coefficients::check_structure`] checks.
-    fn buf_interned(&self, values: &[Fr], ids: &[u32]) -> Result<Buffer, ProveError> {
-        let buf = self.empty(ids.len())?;
-        // SAFETY: as in `buf`, the buffer was just allocated with room for `ids.len()`
-        // packed values and no dispatch can be reading it.
-        let dst = unsafe {
-            core::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut PackedFr, ids.len())
-        };
-        for (d, &id) in dst.iter_mut().zip(ids) {
-            *d = PackedFr::from_fr(&values[id as usize]);
-        }
-        Ok(buf)
-    }
-
     fn buf_u32(&self, data: &[u32]) -> Result<Buffer, ProveError> {
         crate::enc::buffer(&self.device, data)
     }
@@ -455,7 +442,10 @@ pub struct HResident {
 
     row_ptr: [Buffer; 2],
     signal: [Buffer; 2],
-    value: [Buffer; 2],
+    /// `u32` per nonzero, its value's index in `values`.
+    value_id: [Buffer; 2],
+    /// The distinct values of both matrices, [`PackedFr`].
+    values: Buffer,
     tw_fwd: Buffer,
     tw_inv: Buffer,
     coset_pows: Buffer,
@@ -519,6 +509,51 @@ impl Csr {
     }
 }
 
+/// One table of the distinct values of both matrices and, per matrix, each nonzero's
+/// index in it. Chunks intern on the pool and are merged in order, so the table is in
+/// first-seen order, as `Coefficients::from_values` builds it.
+fn intern(value: [&[PackedFr]; 2]) -> ([Vec<u32>; 2], Vec<PackedFr>) {
+    use rayon::prelude::*;
+    use std::collections::HashMap;
+    const CHUNK: usize = 1 << 16;
+    let mut table: Vec<PackedFr> = Vec::new();
+    let mut index: HashMap<[u32; 8], u32> = HashMap::new();
+    let ids = value.map(|v| {
+        let chunks: Vec<(Vec<PackedFr>, Vec<u32>)> = v
+            .par_chunks(CHUNK)
+            .map(|chunk| {
+                let mut local: HashMap<[u32; 8], u32> = HashMap::new();
+                let mut seen = Vec::new();
+                let ids = chunk
+                    .iter()
+                    .map(|x| {
+                        *local.entry(x.v).or_insert_with(|| {
+                            seen.push(*x);
+                            (seen.len() - 1) as u32
+                        })
+                    })
+                    .collect();
+                (seen, ids)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(v.len());
+        for (seen, local_ids) in chunks {
+            let global: Vec<u32> = seen
+                .iter()
+                .map(|x| {
+                    *index.entry(x.v).or_insert_with(|| {
+                        table.push(*x);
+                        (table.len() - 1) as u32
+                    })
+                })
+                .collect();
+            out.extend(local_ids.iter().map(|&l| global[l as usize]));
+        }
+        out
+    });
+    (ids, table)
+}
+
 fn domain_of(domain_size: usize) -> Result<Domain, ProveError> {
     let domain = Domain::new(domain_size).map_err(|e| bad(e.to_string()))?;
     if domain.size() != domain_size {
@@ -544,11 +579,9 @@ impl HResident {
             st.buf_u32(&pk.coeffs.signal[1])?,
         ];
         let c = &pk.coeffs;
-        let value = [
-            st.buf_interned(&c.values, &c.value_id[0])?,
-            st.buf_interned(&c.values, &c.value_id[1])?,
-        ];
-        Self::with_csr(st, domain, pk.n_vars, row_ptr, signal, value)
+        let value_id = [st.buf_u32(&c.value_id[0])?, st.buf_u32(&c.value_id[1])?];
+        let values = st.buf(&c.values)?;
+        Self::with_csr(st, domain, pk.n_vars, row_ptr, signal, value_id, values)
     }
 
     fn from_csr(
@@ -581,6 +614,19 @@ impl HResident {
             Coefficients::check_matrix(matrix, rp, sig, c.nnz, domain.size(), n_vars)
                 .map_err(|e| bad(e.to_string()))?;
         }
+        // The loader wrote a value per nonzero; only the distinct ones stay resident.
+        // SAFETY: as above, for `value`.
+        let (ids, table) = unsafe {
+            intern(std::array::from_fn(|m| {
+                core::slice::from_raw_parts(
+                    csr[m].value.contents().cast::<PackedFr>().as_ptr(),
+                    csr[m].nnz,
+                )
+            }))
+        };
+        let [ia, ib] = ids;
+        let value_id = [st.buf_u32(&ia)?, st.buf_u32(&ib)?];
+        let values = crate::enc::buffer(&st.device, &table)?;
         let [a, b] = csr;
         Self::with_csr(
             st,
@@ -588,7 +634,8 @@ impl HResident {
             n_vars,
             [a.row_ptr, b.row_ptr],
             [a.signal, b.signal],
-            [a.value, b.value],
+            value_id,
+            values,
         )
     }
 
@@ -598,7 +645,8 @@ impl HResident {
         n_vars: usize,
         row_ptr: [Buffer; 2],
         signal: [Buffer; 2],
-        value: [Buffer; 2],
+        value_id: [Buffer; 2],
+        values: Buffer,
     ) -> Result<Self, ProveError> {
         // See `Domain::proving_coset_shift` for why this shift and not another.
         let coset_shift = domain
@@ -625,7 +673,8 @@ impl HResident {
             batches: split_passes(domain.log_size(), st.max_fused),
             row_ptr,
             signal,
-            value,
+            value_id,
+            values,
             tw_fwd,
             tw_inv,
             coset_pows,
@@ -961,10 +1010,10 @@ impl HResident {
         enc.setComputePipelineState(&st.gather);
         mtl::set_buffer(enc, 0, &self.row_ptr[0], 0);
         mtl::set_buffer(enc, 1, &self.signal[0], 0);
-        mtl::set_buffer(enc, 2, &self.value[0], 0);
+        mtl::set_buffer(enc, 2, &self.value_id[0], 0);
         mtl::set_buffer(enc, 3, &self.row_ptr[1], 0);
         mtl::set_buffer(enc, 4, &self.signal[1], 0);
-        mtl::set_buffer(enc, 5, &self.value[1], 0);
+        mtl::set_buffer(enc, 5, &self.value_id[1], 0);
         mtl::set_buffer(enc, 6, &sc.witness, 0);
         bind(enc, 7, sc.a());
         bind(enc, 8, sc.b());
@@ -973,6 +1022,7 @@ impl HResident {
         set_params(enc, 10, &nn);
         let constant = u32::from(work == Work::Constant);
         set_params(enc, 11, &constant);
+        mtl::set_buffer(enc, 12, &self.values, 0);
         let tg = st.threads(&st.gather, n);
         crate::cb::dispatch_threads(enc, mtl::size(n), mtl::size(tg));
     }
@@ -1393,7 +1443,7 @@ mod tests {
         use ark_ec::AdditiveGroup;
         let st = HStages::new().expect("Metal device");
         let source = HStages::source();
-        let multiply = "fr_mul(value[k], w)";
+        let multiply = "fr_mul(v, w)";
         assert_eq!(source.matches(multiply).count(), 1);
         let probe_source = source.replace(multiply, "fr_one()");
         let library = mtl::library(&st.device, &probe_source).expect("multiply-site probe MSL");
@@ -1428,7 +1478,11 @@ mod tests {
             batches: split_passes(domain.log_size(), st.max_fused),
             row_ptr: std::array::from_fn(|m| st.buf_u32(&rows[m]).unwrap()),
             signal: std::array::from_fn(|m| st.buf_u32(&signals[m]).unwrap()),
-            value: std::array::from_fn(|m| st.buf(&values[m]).unwrap()),
+            value_id: std::array::from_fn(|m| {
+                st.buf_u32(&(0..11).map(|k| (11 * m + k) as u32).collect::<Vec<_>>())
+                    .unwrap()
+            }),
+            values: st.buf(&values.concat()).unwrap(),
             tw_fwd: st.buf(&domain.twiddles()).unwrap(),
             tw_inv: st.buf(&domain.twiddles_inv()).unwrap(),
             coset_pows: st.buf(&vec![Fr::ONE; n]).unwrap(),

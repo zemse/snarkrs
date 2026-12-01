@@ -67,6 +67,7 @@
 inline Fr g16_row_dot(
     device const uint* row_ptr,
     device const uint* signal,
+    device const uint* value_id,
     device const Fr*   value,
     device const Fr*   witness,
     uint row,
@@ -80,18 +81,23 @@ inline Fr g16_row_dot(
         if (skip_trivial && fr_is_zero(w)) {
             continue;
         }
+        Fr v = value[value_id[k]];
         if (skip_trivial && fr_eq(w, fr_one())) {
-            acc = fr_add(acc, value[k]);
+            acc = fr_add(acc, v);
         } else {
-            acc = fr_add(acc, fr_mul(value[k], w));
+            acc = fr_add(acc, fr_mul(v, w));
         }
     }
     return acc;
 }
 
-// out_a[c] = sum over CSR row c of value_a[k] * witness[signal_a[k]]
+// out_a[c] = sum over CSR row c of value[value_id_a[k]] * witness[signal_a[k]]
 // out_b[c] = the same for matrix B
 // out_c[c] = out_a[c] * out_b[c]
+//
+// Both matrices index one table of their distinct values, as the CUDA twin does: a large
+// key repeats a few thousand values over millions of nonzeros, so 4 bytes of id per
+// nonzero replace 32 of value, and the table stays in cache.
 //
 // `witness` is Montgomery-form Fr (layout::PackedFr), as are the CSR values, so the
 // products need no conversion in either direction. `constant_work` is 0 or 1 for the
@@ -99,16 +105,17 @@ inline Fr g16_row_dot(
 kernel void g16_gather_abc(
     device const uint* row_ptr_a     [[buffer(0)]],
     device const uint* signal_a      [[buffer(1)]],
-    device const Fr*   value_a       [[buffer(2)]],
+    device const uint* value_id_a    [[buffer(2)]],
     device const uint* row_ptr_b     [[buffer(3)]],
     device const uint* signal_b      [[buffer(4)]],
-    device const Fr*   value_b       [[buffer(5)]],
+    device const uint* value_id_b    [[buffer(5)]],
     device const Fr*   witness       [[buffer(6)]],
     device Fr*         out_a         [[buffer(7)]],
     device Fr*         out_b         [[buffer(8)]],
     device Fr*         out_c         [[buffer(9)]],
     constant uint&     n             [[buffer(10)]],
     constant uint&     constant_work [[buffer(11)]],
+    device const Fr*   value         [[buffer(12)]],
     uint gid [[thread_position_in_grid]])
 {
     // dispatch_threads gives a non-uniform final threadgroup, so this is belt and braces
@@ -118,8 +125,8 @@ kernel void g16_gather_abc(
     }
 
     bool skip = constant_work == 0u;
-    Fr a = g16_row_dot(row_ptr_a, signal_a, value_a, witness, gid, skip);
-    Fr b = g16_row_dot(row_ptr_b, signal_b, value_b, witness, gid, skip);
+    Fr a = g16_row_dot(row_ptr_a, signal_a, value_id_a, value, witness, gid, skip);
+    Fr b = g16_row_dot(row_ptr_b, signal_b, value_id_b, value, witness, gid, skip);
 
     out_a[gid] = a;
     out_b[gid] = b;
