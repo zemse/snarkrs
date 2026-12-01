@@ -532,9 +532,10 @@ impl Lanes for V2 {
     unsafe fn one() -> Self {
         V2(splat(&ONE), [_mm512_setzero_si512(); 5])
     }
-    /// Karatsuba, three products, as `RawFq2::mul`.
-    #[inline]
-    #[target_feature(enable = "avx512f,avx512ifma")]
+    /// Karatsuba, three products, as `RawFq2::mul`. Without the target features, so it can
+    /// be forced inline: a target-feature function cannot be, and LLVM kept this one out of
+    /// line in every caller, 12.7% of a js_16x16_d32 proof on its own.
+    #[inline(always)]
     unsafe fn mul(&self, o: &Self) -> Self {
         let v0 = mul(&self.0, &o.0);
         let v1 = mul(&self.1, &o.1);
