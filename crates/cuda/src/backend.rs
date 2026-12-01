@@ -512,6 +512,16 @@ impl CudaCircuit {
         }
     }
 
+    fn check_odd_coset(&self) -> Result<(), ProveError> {
+        if self.pk.h_basis != HBasis::SnarkjsOddCoset {
+            return Err(bad(
+                "a gnark key's H basis is its bit-reversed coefficients, not the odd coset; \
+                 prove it from A.w and B.w with `h_and_msms_from_rows`",
+            ));
+        }
+        Ok(())
+    }
+
     fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
         if witness.len() != self.pk.n_vars {
             return Err(ProveError::WitnessLength {
@@ -553,12 +563,7 @@ impl PreparedCircuit for CudaCircuit {
         t: &mut StageTimings,
     ) -> Result<MsmOutputs, ProveError> {
         self.check_witness(witness)?;
-        if self.pk.h_basis != HBasis::SnarkjsOddCoset {
-            return Err(bad(
-                "a gnark key's H basis is its bit-reversed coefficients, not the odd coset; \
-                 prove it from A.w and B.w with `h_and_msms_from_rows`",
-            ));
-        }
+        self.check_odd_coset()?;
         // Checked here rather than left to `msm_batch`'s bounds check, which only rejects
         // an `H` that is too *long*. A short one is in bounds against `h_query` and would
         // simply run: the missing tail would contribute nothing and the proof would fail
@@ -572,6 +577,41 @@ impl PreparedCircuit for CudaCircuit {
             )));
         }
         self.msm.msms(witness, h, t)
+    }
+
+    /// Stages 0 to 9 with the MSMs queued behind stage 4 on the one stream, not after a
+    /// wait for it: the host classifies the witness and plans the batch while the device
+    /// runs the transforms, and the device goes from stage 4 to stage 5 with no idle gap.
+    /// The memory query the batch is sized by waits for the stream, so it is taken before
+    /// stage 0 is queued, when the stream is idle and this proof's stage scratch is held.
+    ///
+    /// `msm_us` is what the MSMs add past stages 0 to 4, as Metal's overlapped path counts
+    /// it.
+    fn h_and_msms(&self, witness: &[Fr], t: &mut StageTimings) -> Result<MsmOutputs, ProveError> {
+        self.check_witness(witness)?;
+        self.check_odd_coset()?;
+        if !Arc::ptr_eq(self.stages.stream(), self.msm.stream()) {
+            let h = self.compute_h(witness, t)?;
+            return self.msms(witness, &h, t);
+        }
+        let start = Instant::now();
+        let mut reserved = None;
+        let handle = self.stages.queue_h(witness, &mut || {
+            reserved = Some(self.msm.reserve()?);
+            Ok(())
+        })?;
+        let reserved = reserved.ok_or_else(|| bad("stages 0-4 queued without a reservation"))?;
+        let h = handle.into_poly();
+        let mut msm_t = StageTimings::default();
+        let out = self.msm.msms_reserved(witness, &h, &mut msm_t, reserved)?;
+        let handle = h
+            .device_handle::<HHandle>(TAG)
+            .ok_or_else(|| bad("stage 4's handle is not this backend's"))?;
+        let h_before = t.gather_us + t.ntt_us + t.pointwise_us;
+        self.stages.h_timings(handle, t)?;
+        let h_us = t.gather_us + t.ntt_us + t.pointwise_us - h_before;
+        t.msm_us += (start.elapsed().as_micros() as u64).saturating_sub(h_us);
+        Ok(out)
     }
 
     /// Stages 1 to 9 from the caller's rows, every stage on the device: the rows, the

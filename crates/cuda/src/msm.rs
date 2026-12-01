@@ -2805,20 +2805,22 @@ impl CudaMsm {
 
     /// [`Self::msm_batch`] under a [`Self::plan_guard`] the caller holds.
     fn batch(&self, jobs: &[Job<'_>]) -> Result<Vec<MsmResult>, ProveError> {
-        self.batch_then(jobs, &mut || ())
+        self.batch_then(jobs, self.vram_budget()?, &mut || ())
     }
 
-    /// [`Self::batch`], with `queued` run on the host once every launch is queued and
-    /// before the wait, so beside the device's work rather than ahead of it.
+    /// [`Self::batch`] against `budget`, a [`Self::vram_budget`] taken under the same plan
+    /// guard, with `queued` run on the host once every launch is queued and before the
+    /// wait, so beside the device's work rather than ahead of it.
     fn batch_then(
         &self,
         jobs: &[Job<'_>],
+        budget: Option<u64>,
         queued: &mut dyn FnMut(),
     ) -> Result<Vec<MsmResult>, ProveError> {
         // Owned out here so the scratch goes back to an arena on every return, an error
         // included.
         let (mut plans, mut outs) = (Vec::new(), Vec::new());
-        let result = self.run_batch(jobs, &mut plans, &mut outs, queued);
+        let result = self.run_batch(jobs, budget, &mut plans, &mut outs, queued);
         self.recycle(plans, outs);
         let out = result?;
         trace_memory(&self.ctx, &self.stream, "after MSM scratch recycle")
@@ -2829,6 +2831,7 @@ impl CudaMsm {
     fn run_batch<'a>(
         &self,
         jobs: &[Job<'a>],
+        budget: Option<u64>,
         plans: &mut Vec<Plan<'a>>,
         outs: &mut Vec<Outputs>,
         queued: &mut dyn FnMut(),
@@ -2860,7 +2863,7 @@ impl CudaMsm {
                 self.arena.is_some(),
             );
         }
-        if let Some(budget) = self.vram_budget()? {
+        if let Some(budget) = budget {
             let need = self.batch_bytes(jobs)?;
             if need > budget {
                 return Err(too_big(need, budget, "an MSM batch"));
@@ -3024,13 +3027,38 @@ impl CudaMsm {
         h: &HPoly,
         t: &mut StageTimings,
     ) -> Result<MsmOutputs, ProveError> {
+        self.msms_reserved(witness, h, t, self.reserve()?)
+    }
+
+    /// The plan guard and the memory budget a batch is sized against, taken together so
+    /// no other batch allocates between the query and the allocation. Taken with the
+    /// stream idle, since the query waits for it; [`Self::msms_reserved`] then plans and
+    /// queues without another wait.
+    pub(crate) fn reserve(&self) -> Result<Reservation<'_>, ProveError> {
+        let plan = self.plan_guard();
+        let budget = self.vram_budget()?;
+        Ok(Reservation {
+            _plan: plan,
+            budget,
+        })
+    }
+
+    /// [`Self::msms`] under `reserved`. `h` may still be in flight on this stream: every
+    /// launch here is queued behind it, and the host waits only for the results.
+    pub(crate) fn msms_reserved(
+        &self,
+        witness: &[Fr],
+        h: &HPoly,
+        t: &mut StageTimings,
+        reserved: Reservation<'_>,
+    ) -> Result<MsmOutputs, ProveError> {
         if witness.len() != self.n_vars {
             return Err(ProveError::WitnessLength {
                 got: witness.len(),
                 want: self.n_vars,
             });
         }
-        let _plan = self.plan_guard();
+        let Reservation { _plan, budget } = reserved;
 
         let t0 = Instant::now();
         // Held only so the borrow in `h_scalars` outlives the batch.
@@ -3061,7 +3089,10 @@ impl CudaMsm {
         // verification.
         let h_n = h_scalars.len();
         // The five MSMs over the witness scalars `w`, `queued` as in `batch_then`.
-        let run = |w: Scalars<'_>, queued: &mut dyn FnMut()| -> Result<MsmOutputs, ProveError> {
+        let run = |w: Scalars<'_>,
+                   budget: Option<u64>,
+                   queued: &mut dyn FnMut()|
+         -> Result<MsmOutputs, ProveError> {
             let (wa, a_n, _) = w.select(self.a_live.as_ref(), 0..n);
             let (wb, b_n, _) = w.select(self.b_live.as_ref(), 0..n);
             let jobs = vec![
@@ -3104,14 +3135,13 @@ impl CudaMsm {
             // One batch when the five fit the device memory, which is every key the
             // benchmarks run; otherwise the batches `resident_schedule` lists, in the
             // longest runs that fit.
-            let budget = self.vram_budget()?;
             match budget {
                 Some(b) if self.batch_bytes(&jobs)? > b => {
                     let len = self.fit_runs(w, h_scalars, h_n, n.max(h_n), b)?;
                     self.run_schedule(w, h_scalars, h_n, len)
                 }
                 _ => {
-                    let out = self.batch_then(&jobs, queued)?;
+                    let out = self.batch_then(&jobs, budget, queued)?;
                     self.last_runs.store(1, Ordering::Relaxed);
                     Ok(MsmOutputs {
                         a_g1: out[0].g1()?,
@@ -3129,7 +3159,11 @@ impl CudaMsm {
             let t0 = Instant::now();
             let owned = self.upload_scalars(witness)?;
             let upload_us = t0.elapsed().as_micros() as u64;
-            Ok((run(owned.as_scalars(), &mut || ())?, upload_us))
+            // Asked again: the refused batch has freed its scratch and this upload is new.
+            Ok((
+                run(owned.as_scalars(), self.vram_budget()?, &mut || ())?,
+                upload_us,
+            ))
         };
 
         // The witness the gather already uploaded is reused when `h` is our own device
@@ -3151,7 +3185,7 @@ impl CudaMsm {
                     Scalars::device_std_with_prefix(buf, witness.len(), prefix)?
                 };
                 let mut held = None;
-                let out = run(w, &mut || held = Some(hd.holds(witness)))?;
+                let out = run(w, budget, &mut || held = Some(hd.holds(witness)))?;
                 if held.unwrap_or_else(|| hd.holds(witness)) {
                     (out, 0)
                 } else {
@@ -3688,6 +3722,12 @@ impl CudaMsm {
         self.activity.ones_launches.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// [`CudaMsm::reserve`]'s plan guard and budget, held for one proof's MSMs.
+pub(crate) struct Reservation<'m> {
+    _plan: Option<std::sync::MutexGuard<'m, ()>>,
+    budget: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------

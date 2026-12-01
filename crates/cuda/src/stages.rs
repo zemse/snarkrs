@@ -934,6 +934,27 @@ impl CudaStages {
     /// results stay correct (the two proofs own disjoint scratch), but the timings are only
     /// meaningful when proofs are run serially, which is how the benchmark runs them.
     pub fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly, ProveError> {
+        let mut handle = self.queue_h(witness, &mut || Ok(()))?;
+        // The one wait. Everything was queued without the host blocking.
+        self.stream
+            .synchronize()
+            .map_err(|e| drv("synchronize stages 0-4", e))?;
+        handle.pending = false;
+        self.h_timings(&handle, t)?;
+        Ok(handle.into_poly())
+    }
+
+    /// [`Self::compute_h`] queued and not waited on: stage 0's repack and copies, then every
+    /// launch through stage 4, then the witness's classification and fingerprint on the host
+    /// while the device runs them. `before_launch` runs once the scratch is taken and before
+    /// anything is queued, so a memory query there sees the stream idle and this proof's
+    /// scratch already counted. The handle's buffers are ready only in this stream's order,
+    /// and [`Self::h_timings`] reads its events once the stream has passed them.
+    pub(crate) fn queue_h(
+        &self,
+        witness: &[Fr],
+        before_launch: &mut dyn FnMut() -> Result<(), ProveError>,
+    ) -> Result<HHandle, ProveError> {
         if self.rows_only {
             return Err(bad(
                 "a gnark key carries no constraint matrices; prove it from A.w and B.w with \
@@ -947,9 +968,23 @@ impl CudaStages {
             });
         }
         let n = self.domain.size();
-        let mut sc = self.take_scratch()?;
-
         let fused = std::env::var_os("G16_CUDA_UNFUSED").is_none();
+        // Owned by the handle from here, so the scratch goes back to the pool on every
+        // return below, and only once the stream has drained it.
+        let mut handle = HHandle {
+            scratch: Some(self.take_scratch()?),
+            pool: Arc::clone(&self.pool),
+            stream: Arc::clone(&self.stream),
+            len: n,
+            witness_prefix: Vec::new(),
+            witness_fold: 0,
+            n_vars: self.n_vars,
+            reuse: true,
+            fused,
+            pending: true,
+        };
+        before_launch()?;
+        let sc = handle.scratch.as_mut().expect("just taken");
 
         sc.ev
             .start
@@ -965,7 +1000,7 @@ impl CudaStages {
                 host_witness,
                 witness: dst,
                 ..
-            } = &mut sc;
+            } = &mut *sc;
             let words = host_witness
                 .as_mut_slice()
                 .map_err(|e| drv("map pinned witness staging", e))?;
@@ -1001,22 +1036,22 @@ impl CudaStages {
         // re-packs or re-uploads the witness. Costs one elementwise kernel over n_vars;
         // its time lands in the gather bucket, which is where the witness plumbing is
         // accounted anyway.
-        self.launch_mont_to_std(&sc, self.n_vars)?;
+        self.launch_mont_to_std(sc, self.n_vars)?;
 
-        self.launch_gather(&sc, n)?;
+        self.launch_gather(sc, n)?;
         sc.ev
             .gather
             .record(&self.stream)
             .map_err(|e| drv("record gather event", e))?;
 
-        self.launch_transforms(&sc, n, fused)?;
+        self.launch_transforms(sc, n, fused)?;
         sc.ev
             .ntt
             .record(&self.stream)
             .map_err(|e| drv("record ntt event", e))?;
 
         if !fused {
-            self.launch_h_join(&sc, n)?;
+            self.launch_h_join(sc, n)?;
             sc.ev
                 .join
                 .record(&self.stream)
@@ -1029,36 +1064,29 @@ impl CudaStages {
         // Neither is read before the MSM stage, so both are computed here, while the
         // device runs what was queued above.
         let (witness_prefix, witness_fold) = witness_metadata(witness, self.work);
+        handle.witness_prefix = witness_prefix;
+        handle.witness_fold = witness_fold;
+        Ok(handle)
+    }
 
-        // The one wait. Everything above was queued without the host blocking.
-        self.stream
-            .synchronize()
-            .map_err(|e| drv("synchronize stages 0-4", e))?;
-
-        let upload_us = elapsed_us(&sc.ev.start, &sc.ev.upload)?;
+    /// Stages 0 to 4's timings from the events [`Self::queue_h`] recorded into `handle`'s
+    /// scratch, as [`Self::compute_h`] documents them. The stream must have passed them.
+    pub(crate) fn h_timings(
+        &self,
+        handle: &HHandle,
+        t: &mut StageTimings,
+    ) -> Result<(), ProveError> {
+        let ev = &handle.sc().ev;
+        let upload_us = elapsed_us(&ev.start, &ev.upload)?;
         self.last_upload_us.store(upload_us, Ordering::Relaxed);
-        t.gather_us += upload_us + elapsed_us(&sc.ev.upload, &sc.ev.gather)?;
-        t.ntt_us += elapsed_us(&sc.ev.gather, &sc.ev.ntt)?;
-        t.pointwise_us += if fused {
+        t.gather_us += upload_us + elapsed_us(&ev.upload, &ev.gather)?;
+        t.ntt_us += elapsed_us(&ev.gather, &ev.ntt)?;
+        t.pointwise_us += if handle.fused {
             0
         } else {
-            elapsed_us(&sc.ev.ntt, &sc.ev.join)?
+            elapsed_us(&ev.ntt, &ev.join)?
         };
-
-        Ok(HPoly::Device {
-            tag: TAG,
-            len: n,
-            data: Arc::new(HHandle {
-                scratch: Some(sc),
-                pool: Arc::clone(&self.pool),
-                stream: Arc::clone(&self.stream),
-                len: n,
-                witness_prefix,
-                witness_fold,
-                n_vars: self.n_vars,
-                reuse: true,
-            }),
-        })
+        Ok(())
     }
 
     /// Stages 0 to 4 with stage 0 from the caller: `a_rows[i]` and `b_rows[i]` are
@@ -1111,6 +1139,8 @@ impl CudaStages {
             witness_fold: 0,
             n_vars: self.n_vars,
             reuse: false,
+            fused: std::env::var_os("G16_CUDA_UNFUSED").is_none(),
+            pending: false,
         };
         let sc = handle.scratch.as_mut().expect("just taken");
         if sc.staging.is_none() {
@@ -1616,7 +1646,8 @@ fn witness_metadata(witness: &[Fr], work: crate::msm::Work) -> (Vec<u32>, u64) {
 /// second concurrent proof cannot be handed buffers stage 9 is still reading.
 ///
 /// The work that produced these buffers was synchronized before `compute_h` returned, so a
-/// consumer on any stream may read them with no further ordering.
+/// consumer on any stream may read them with no further ordering. A handle from
+/// [`CudaStages::queue_h`] is ready only in its stream's order.
 pub struct HHandle {
     scratch: Option<Scratch>,
     pool: Pool,
@@ -1632,9 +1663,24 @@ pub struct HHandle {
     /// Whether [`Self::witness_std_for`] may vouch for the witness at all. False from
     /// [`CudaStages::compute_h_from_rows`], which takes no fingerprint.
     reuse: bool,
+    /// Whether stage 4 rode out on the last transform, see [`CudaStages::compute_h`].
+    fused: bool,
+    /// Whether work on these buffers may still be queued: true from
+    /// [`CudaStages::queue_h`] until the caller has waited. The scratch then goes back to
+    /// the pool only after a synchronize.
+    pending: bool,
 }
 
 impl HHandle {
+    /// This handle as stage 4's output.
+    pub(crate) fn into_poly(self) -> HPoly {
+        HPoly::Device {
+            tag: TAG,
+            len: self.len,
+            data: Arc::new(self),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -1726,6 +1772,11 @@ impl HHandle {
 impl Drop for HHandle {
     fn drop(&mut self) {
         if let Some(s) = self.scratch.take() {
+            // A scratch put back under a queued kernel or copy would be the next proof's
+            // to overwrite; one the stream cannot drain is not put back at all.
+            if self.pending && self.stream.synchronize().is_err() {
+                return;
+            }
             self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(s);
         }
     }
