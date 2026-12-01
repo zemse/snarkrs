@@ -170,7 +170,7 @@ impl<F: RawField> Xyzz<F> {
 /// The per-group glue: raw coordinate extraction and the XYZZ -> Jacobian exit.
 /// Implemented for exactly the two BN254 groups the prover uses.
 pub trait RawCurve: SWCurveConfig + Sized {
-    type RF: RawField;
+    type RF: crate::glv::GlvField;
     /// `(x, y)` as raw limbs. Caller must have excluded the point at infinity.
     fn raw_xy(p: &Affine<Self>) -> (Self::RF, Self::RF);
     fn field_back(f: Self::RF) -> Self::BaseField;

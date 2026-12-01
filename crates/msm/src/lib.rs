@@ -34,6 +34,7 @@ pub mod accel;
 pub mod check;
 pub mod glv;
 pub mod xyzz;
+use glv::GlvField;
 use snarkrs_field::raw::RawField;
 use xyzz::{to_projective, RawCurve, Xyzz};
 
@@ -775,7 +776,10 @@ struct BatchFill<P: RawCurve> {
     /// XYZZ escape hatch for buckets too contended for the round machinery.
     side: Option<SideBuckets<P::RF>>,
     dens: Vec<P::RF>,
-    prefix: Vec<P::RF>,
+    /// The denominators' norms on G2, which the inversion's product chain runs over in
+    /// `Fq`; unused on G1, whose norms are the denominators.
+    norms: Vec<Norm<P>>,
+    prefix: Vec<Norm<P>>,
     ops: Vec<Op>,
     /// Pending (or retry) count that triggers a flush; see [`batch_size`].
     batch: usize,
@@ -840,6 +844,7 @@ impl<P: RawCurve> BatchFill<P> {
             retry: Vec::new(),
             side: None,
             dens: Vec::with_capacity(cap),
+            norms: Vec::new(),
             prefix: Vec::with_capacity(cap),
             ops: Vec::with_capacity(cap),
             batch,
@@ -924,37 +929,49 @@ impl<P: RawCurve> BatchFill<P> {
         // independent entries at each step, and two additions with their formulas
         // interleaved ([`Self::add2`]) keep the multiplier busy where one addition's
         // dependent multiplies, each a long asm block, outrun what the core looks ahead.
+        //
+        // The chains run over the norms, in `Fq` on G2 too, and each inverse comes back
+        // up as `conj(d) / norm(d)`. Taken out of `self` for the walk, which `apply` needs
+        // mutably.
         let h = n / 2;
-        self.prefix.clear();
-        self.prefix.resize(n, P::RF::ONE);
-        let (mut a, mut c) = (P::RF::ONE, P::RF::ONE);
+        let dens = std::mem::take(&mut self.dens);
+        let mut buf = std::mem::take(&mut self.norms);
+        let mut prefix = std::mem::take(&mut self.prefix);
+        let norms = P::RF::norms(&dens, &mut buf);
+        prefix.clear();
+        prefix.resize(n, Norm::<P>::ONE);
+        let (mut a, mut c) = (Norm::<P>::ONE, Norm::<P>::ONE);
         for k in 0..h {
-            self.prefix[k] = a;
-            self.prefix[h + k] = c;
-            a = a.mul(self.dens[k]);
-            c = c.mul(self.dens[h + k]);
+            prefix[k] = a;
+            prefix[h + k] = c;
+            a = a.mul(norms[k]);
+            c = c.mul(norms[h + k]);
         }
         if n % 2 == 1 {
-            self.prefix[n - 1] = c;
-            c = c.mul(self.dens[n - 1]);
+            prefix[n - 1] = c;
+            c = c.mul(norms[n - 1]);
         }
-        let ac = P::raw_inv(a.mul(c));
+        let ac = a.mul(c).inv();
         let (mut ia, mut ic) = (ac.mul(c), ac.mul(a));
         if n % 2 == 1 {
-            self.apply(n - 1, ic.mul(self.prefix[n - 1]));
-            ic = ic.mul(self.dens[n - 1]);
+            self.apply(n - 1, dens[n - 1].inv_from_norm(ic.mul(prefix[n - 1])));
+            ic = ic.mul(norms[n - 1]);
         }
         for k in (0..h).rev() {
-            let (da, dc) = (ia.mul(self.prefix[k]), ic.mul(self.prefix[h + k]));
+            let da = dens[k].inv_from_norm(ia.mul(prefix[k]));
+            let dc = dens[h + k].inv_from_norm(ic.mul(prefix[h + k]));
             if matches!(self.ops[k], Op::Add) && matches!(self.ops[h + k], Op::Add) {
                 self.add2(k, da, h + k, dc);
             } else {
                 self.apply(k, da);
                 self.apply(h + k, dc);
             }
-            ia = ia.mul(self.dens[k]);
-            ic = ic.mul(self.dens[h + k]);
+            ia = ia.mul(norms[k]);
+            ic = ic.mul(norms[h + k]);
         }
+        self.dens = dens;
+        self.norms = buf;
+        self.prefix = prefix;
         self.pending.clear();
     }
 
@@ -1197,7 +1214,8 @@ fn segmented_running_sums_at<P: RawCurve>(
     // side. The two sides' denominators go to one product chain each.
     let mut steps: Vec<(u32, Step, Step)> = Vec::with_capacity(k);
     let mut dens: Vec<[P::RF; 2]> = Vec::with_capacity(k);
-    let mut prefix: Vec<[P::RF; 2]> = Vec::with_capacity(k);
+    let mut norms: Vec<[Norm<P>; 2]> = Vec::with_capacity(k);
+    let mut prefix: Vec<[Norm<P>; 2]> = Vec::with_capacity(k);
 
     for t in 0..=seg {
         steps.clear();
@@ -1246,23 +1264,27 @@ fn segmented_running_sums_at<P: RawCurve>(
             continue;
         }
 
-        // Two product chains sharing the inversion, as in `BatchFill::flush`, so the
-        // backward walk holds a segment's two additions at once.
+        // Two product chains over the norms sharing the inversion, as in
+        // `BatchFill::flush`, so the backward walk holds a segment's two additions at once.
         prefix.clear();
-        let (mut a, mut c) = (P::RF::ONE, P::RF::ONE);
+        norms.clear();
+        let (mut a, mut c) = (Norm::<P>::ONE, Norm::<P>::ONE);
         for d in &dens {
+            let nd = [d[0].norm(), d[1].norm()];
             prefix.push([a, c]);
-            a = a.mul(d[0]);
-            c = c.mul(d[1]);
+            norms.push(nd);
+            a = a.mul(nd[0]);
+            c = c.mul(nd[1]);
         }
-        let ac = P::raw_inv(a.mul(c));
+        let ac = a.mul(c).inv();
         let (mut ia, mut ic) = (ac.mul(c), ac.mul(a));
         for i in (0..steps.len()).rev() {
             let (s, step_t, step_r) = steps[i];
             let s = s as usize;
-            let (dt, dr) = (ia.mul(prefix[i][0]), ic.mul(prefix[i][1]));
-            ia = ia.mul(dens[i][0]);
-            ic = ic.mul(dens[i][1]);
+            let dt = dens[i][0].inv_from_norm(ia.mul(prefix[i][0]));
+            let dr = dens[i][1].inv_from_norm(ic.mul(prefix[i][1]));
+            ia = ia.mul(norms[i][0]);
+            ic = ic.mul(norms[i][1]);
             let (r, tt) = (run[s], tot[s]);
             if step_t == Step::Add && step_r == Step::Add {
                 // Both formulas interleaved, see `BatchFill::add2`.
@@ -1315,6 +1337,9 @@ fn segmented_running_sums_at<P: RawCurve>(
     sum.add_assign(&owed);
     sum
 }
+
+/// The field a batch inversion over `P`'s denominators runs its chain in.
+type Norm<P> = <<P as RawCurve>::RF as GlvField>::Norm;
 
 /// `a + p` for two affine points of different x, `1 / (p.x - a.x)` in hand.
 #[inline(always)]

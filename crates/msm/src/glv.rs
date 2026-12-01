@@ -94,6 +94,9 @@ pub trait GlvField: RawField + 'static {
     /// its denominators, a third of the multiplies of inverting them in `Fq2`.
     type Norm: GlvField;
 
+    /// `self conj(self)`, `self` itself on G1.
+    fn norm(self) -> Self::Norm;
+
     /// The norm of every element of `den`, which on G1 is `den` itself.
     fn norms<'a>(den: &'a [Self], buf: &'a mut Vec<Self::Norm>) -> &'a [Self::Norm];
 
@@ -132,6 +135,11 @@ impl GlvField for RawFq {
     }
 
     type Norm = RawFq;
+
+    #[inline(always)]
+    fn norm(self) -> RawFq {
+        self
+    }
 
     #[inline(always)]
     fn norms<'a>(den: &'a [RawFq], _: &'a mut Vec<RawFq>) -> &'a [RawFq] {
@@ -174,6 +182,11 @@ impl GlvField for RawFq2 {
     }
 
     type Norm = RawFq;
+
+    #[inline(always)]
+    fn norm(self) -> RawFq {
+        RawFq2::norm(self)
+    }
 
     #[inline(always)]
     fn norms<'a>(den: &'a [RawFq2], buf: &'a mut Vec<RawFq>) -> &'a [RawFq] {
