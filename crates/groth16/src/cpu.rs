@@ -9,10 +9,14 @@ use web_time::Instant;
 
 use crate::{Backend, HPoly, MsmOutputs, MsmSplit, PreparedCircuit, ProveError, StageTimings};
 use rayon::prelude::*;
+use snarkrs_field::raw::RawFr;
 use snarkrs_field::*;
 use snarkrs_formats::{HBasis, Matrix, ProvingKey};
 use snarkrs_msm::{CpuMsm, MsmBackend};
 use snarkrs_ntt::CpuNtt;
+
+/// Montgomery one, for the gather's bit shortcut.
+const RAW_ONE: RawFr = RawFr(Fr::ONE.0 .0);
 
 /// No pool size of its own: the NTT and MSM crates both size their task counts against
 /// the global rayon pool, so a knob here would describe a pool nobody uses. Set
@@ -143,53 +147,87 @@ impl CpuCircuit {
     /// the C matrix out of section 4 before writing it, which is why stage 0 computes C
     /// rather than gathering it.
     pub fn gather(&self, matrix: Matrix, witness: &[Fr]) -> Vec<Fr> {
-        self.gather_with(matrix, witness, |v, w| v * w)
+        let mul = |v: RawFr, w: RawFr| v.mul(w);
+        (0..self.domain.size())
+            .into_par_iter()
+            .map(|c| self.row(matrix, witness, c, &mul).to_fr())
+            .collect()
     }
 
-    /// [`CpuCircuit::gather`] with the multiply passed in, so a test can count the terms
-    /// that reach it.
-    fn gather_with(
+    /// Stage 0 whole: both gathers and `C = A*B` in one pass over the rows, so C is
+    /// computed while the row's A and B are still in registers instead of in a third
+    /// sweep that reads both vectors back.
+    fn gather_abc(
+        &self,
+        witness: &[Fr],
+        mul: impl Fn(RawFr, RawFr) -> RawFr + Sync,
+    ) -> (Vec<Fr>, Vec<Fr>, Vec<Fr>) {
+        let n = self.domain.size();
+        let (mut a, mut b, mut c) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        a.spare_capacity_mut()[..n]
+            .par_iter_mut()
+            .zip(b.spare_capacity_mut()[..n].par_iter_mut())
+            .zip(c.spare_capacity_mut()[..n].par_iter_mut())
+            .enumerate()
+            .for_each(|(r, ((x, y), z))| {
+                let p = self.row(Matrix::A, witness, r, &mul);
+                let q = self.row(Matrix::B, witness, r, &mul);
+                x.write(p.to_fr());
+                y.write(q.to_fr());
+                z.write(p.mul(q).to_fr());
+            });
+        // SAFETY: the loop above wrote every one of the first `n` slots of all three.
+        unsafe {
+            a.set_len(n);
+            b.set_len(n);
+            c.set_len(n);
+        }
+        (a, b, c)
+    }
+
+    /// Row `c` of `matrix` times the witness, with `mul` for the terms that need a
+    /// multiply.
+    #[inline(always)]
+    fn row(
         &self,
         matrix: Matrix,
         witness: &[Fr],
-        mul: impl Fn(Fr, Fr) -> Fr + Sync,
-    ) -> Vec<Fr> {
+        c: usize,
+        mul: &impl Fn(RawFr, RawFr) -> RawFr,
+    ) -> RawFr {
         let m = matrix.index();
         let row_ptr = &self.pk.coeffs.row_ptr[m];
         let signal = &self.pk.coeffs.signal[m];
         let value_id = &self.pk.coeffs.value_id[m];
         let values = &self.pk.coeffs.values;
-        let skip_trivial = !self.constant_work;
-
-        (0..self.domain.size())
-            .into_par_iter()
-            .map(|c| {
-                let lo = row_ptr[c] as usize;
-                let hi = row_ptr[c + 1] as usize;
-                let mut acc = Fr::zero();
-                for k in lo..hi {
-                    // Most witness values on the profiled circuits are bits (an audit of
-                    // matrix A found only 27,776 of its 225,290 nonzeros touch a witness
-                    // value that is neither 0 nor 1), and a limb compare is far cheaper
-                    // than the Montgomery multiply it skips. Exact either way: adding
-                    // zero and multiplying by one are both bit-identical to the slow
-                    // path. Off under constant work, where the skip is the leak.
-                    let w = witness[signal[k] as usize];
-                    let v = values[value_id[k] as usize];
-                    if skip_trivial {
-                        if w.is_zero() {
-                            continue;
-                        }
-                        if w.is_one() {
-                            acc += v;
-                            continue;
-                        }
-                    }
-                    acc += mul(v, w);
+        let lo = row_ptr[c] as usize;
+        let hi = row_ptr[c + 1] as usize;
+        let mut acc = RawFr::ZERO;
+        for k in lo..hi {
+            // Most witness values on the profiled circuits are bits (an audit of matrix A
+            // found only 27,776 of its 225,290 nonzeros touch a witness value that is
+            // neither 0 nor 1), and a limb compare is far cheaper than the Montgomery
+            // multiply it skips. Exact either way: adding zero and multiplying by one are
+            // both bit-identical to the slow path. Off under constant work, where the skip
+            // is the leak.
+            let w = RawFr::from_fr(&witness[signal[k] as usize]);
+            let v = RawFr::from_fr(&values[value_id[k] as usize]);
+            if !self.constant_work {
+                if w.is_zero() {
+                    continue;
                 }
-                acc
-            })
-            .collect()
+                if w == RAW_ONE {
+                    acc = acc.add(v);
+                    continue;
+                }
+            }
+            acc = acc.add(mul(v, w));
+        }
+        acc
     }
 
     /// `compute_h` and `msms` are the zkey path: stage 0 gathers from the key's matrices,
@@ -260,7 +298,10 @@ impl CpuCircuit {
             a.par_iter_mut()
                 .zip(b.par_iter())
                 .zip(c.par_iter())
-                .for_each(|((x, y), z)| *x = *x * y - z)
+                .for_each(|((x, y), z)| {
+                    let (x0, y, z) = (RawFr::from_fr(x), RawFr::from_fr(y), RawFr::from_fr(z));
+                    *x = x0.mul(y).sub(z).to_fr();
+                })
         );
         t.pointwise_us += start.elapsed().as_micros() as u64;
 
@@ -340,19 +381,9 @@ impl PreparedCircuit for CpuCircuit {
         // multiplying the A and B evaluations pointwise, which is exact because the R1CS
         // constraint *is* a*b = c, so on the domain the C evaluations are that product.
         let start = Instant::now();
-        let (a, b) = stage!(
-            "s0 gather A and B (concurrent)",
-            rayon::join(
-                || self.gather(Matrix::A, witness),
-                || self.gather(Matrix::B, witness)
-            )
-        );
-        let c: Vec<Fr> = stage!(
-            "s0 build C = A*B pointwise",
-            a.par_iter()
-                .zip(b.par_iter())
-                .map(|(x, y)| *x * y)
-                .collect()
+        let (a, b, c) = stage!(
+            "s0 gather A and B, C = A*B",
+            self.gather_abc(witness, |v, w| v.mul(w))
         );
         t.gather_us += start.elapsed().as_micros() as u64;
 
@@ -441,7 +472,7 @@ impl PreparedCircuit for CpuCircuit {
             "s0 build C = A*B pointwise (rows)",
             a.par_iter()
                 .zip(b.par_iter())
-                .map(|(x, y)| *x * y)
+                .map(|(x, y)| RawFr::from_fr(x).mul(RawFr::from_fr(y)).to_fr())
                 .collect()
         );
         t.gather_us += start.elapsed().as_micros() as u64;
@@ -947,15 +978,25 @@ mod tests {
         ];
         for witness in &witnesses {
             for matrix in Matrix::BOTH {
-                let nnz = *variable.pk.coeffs.row_ptr[matrix.index()].last().unwrap() as usize;
-                let terms = AtomicUsize::new(0);
-                let got = constant.gather_with(matrix, witness, |v, w| {
-                    terms.fetch_add(1, Ordering::Relaxed);
-                    v * w
-                });
-                assert_eq!(got, variable.gather(matrix, witness));
-                assert_eq!(terms.into_inner(), nnz);
+                assert_eq!(
+                    constant.gather(matrix, witness),
+                    variable.gather(matrix, witness)
+                );
             }
+            let nnz: usize = Matrix::BOTH
+                .iter()
+                .map(|m| *variable.pk.coeffs.row_ptr[m.index()].last().unwrap() as usize)
+                .sum();
+            let terms = AtomicUsize::new(0);
+            let (a, b, c) = constant.gather_abc(witness, |v, w| {
+                terms.fetch_add(1, Ordering::Relaxed);
+                v.mul(w)
+            });
+            assert_eq!(terms.into_inner(), nnz);
+            assert_eq!(a, variable.gather(Matrix::A, witness));
+            assert_eq!(b, variable.gather(Matrix::B, witness));
+            let want: Vec<Fr> = a.iter().zip(&b).map(|(x, y)| *x * y).collect();
+            assert_eq!(c, want);
         }
     }
 

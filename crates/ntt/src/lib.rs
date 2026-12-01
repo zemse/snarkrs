@@ -456,7 +456,7 @@ impl CpuNtt {
         let table = self.coset_table(domain, shift);
         if a.len() < PARALLEL_THRESHOLD {
             for (x, s) in a.iter_mut().zip(table.iter()) {
-                *x *= s;
+                mul_assign(x, s);
             }
             return;
         }
@@ -465,7 +465,7 @@ impl CpuNtt {
             .zip(table.par_chunks(chunk))
             .for_each(|(part, tab)| {
                 for (x, s) in part.iter_mut().zip(tab.iter()) {
-                    *x *= s;
+                    mul_assign(x, s);
                 }
             });
     }
@@ -542,7 +542,7 @@ impl CpuNtt {
             .for_each(|(block, tab)| {
                 block_dif::<true>(block, &local);
                 for (x, s) in block.iter_mut().zip(tab.iter()) {
-                    *x *= s;
+                    mul_assign(x, s);
                 }
                 block_dit::<false>(block, &local);
             });
@@ -727,6 +727,12 @@ fn sub<const INV: bool>(a: RawFr, b: RawFr) -> RawFr {
 #[inline(always)]
 fn raw(x: &Fr) -> RawFr {
     RawFr::from_fr(x)
+}
+
+/// `*x *= s` on [`RawFr`]: the same Montgomery product, without ark-ff's final branch.
+#[inline(always)]
+fn mul_assign(x: &mut Fr, s: &Fr) {
+    *x = raw(x).mul(raw(s)).to_fr();
 }
 
 /// Two consecutive DIT passes, `half` and `2 * half`, over one run of quads. The quad at
