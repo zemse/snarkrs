@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use snarkrs_field::raw::RawFr;
 use snarkrs_field::*;
 use snarkrs_formats::{HBasis, Matrix, ProvingKey};
-use snarkrs_msm::{CpuMsm, MsmBackend};
+use snarkrs_msm::{CpuMsm, MsmBackend, ShiftedBases, ShiftedG1, ShiftedG2};
 use snarkrs_ntt::CpuNtt;
 
 /// Montgomery one, for the gather's bit shortcut.
@@ -24,13 +24,22 @@ const RAW_ONE: RawFr = RawFr(Fr::ONE.0 .0);
 #[derive(Default)]
 pub struct CpuBackend {
     constant_work: bool,
+    shifted: bool,
 }
 
 impl CpuBackend {
     pub fn new() -> Self {
-        Self {
-            constant_work: false,
-        }
+        Self::default()
+    }
+
+    /// Precompute per-window shifted copies of the MSM bases at prepare, as many as the
+    /// memory free at the time allows: each MSM it covers runs 12-15% faster, and prepare
+    /// takes seconds instead of milliseconds (about 6 s on js_16x16_d32, M2 Max), so it is
+    /// for a circuit that proves many times. `G16_MSM_SHIFTED` overrides it either way:
+    /// `0` off, `auto` sized to free memory, `1` everything, a number a limit in MiB.
+    pub fn with_shifted_bases(mut self) -> Self {
+        self.shifted = true;
+        self
     }
 
     /// MSMs whose cost follows the key and not the witness, so proving time does not reveal
@@ -39,6 +48,7 @@ impl CpuBackend {
     pub fn constant_work() -> Self {
         Self {
             constant_work: true,
+            ..Self::default()
         }
     }
 }
@@ -51,6 +61,13 @@ impl Backend for CpuBackend {
         let mut circuit = CpuCircuit::new(pk)?;
         circuit.constant_work = self.constant_work;
         circuit.msm.constant_work = self.constant_work;
+        let fallback = if self.shifted {
+            ShiftPolicy::Auto
+        } else {
+            ShiftPolicy::Off
+        };
+        let policy = ShiftPolicy::from_env().unwrap_or(fallback);
+        circuit.shifted = Shifted::build(&circuit, policy);
         Ok(Box::new(circuit))
     }
 }
@@ -74,6 +91,92 @@ pub struct CpuCircuit {
     /// `h_query` then `l_query`, for `h_and_msms`'s one MSM over H and the private witness:
     /// the proof only uses the sum of the two. Empty for a gnark key, which stays split.
     hl_query: Vec<G1Affine>,
+    /// Per-window shifted copies of the queries, as many as memory allows; see [`Shifted`].
+    shifted: Shifted,
+}
+
+/// What [`CpuBackend::with_shifted_bases`] or `G16_MSM_SHIFTED` asks for: none, as much as
+/// [`Shifted::budget`] allows, or up to a byte count (everything, for `1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShiftPolicy {
+    Off,
+    Auto,
+    Limit(usize),
+}
+
+impl ShiftPolicy {
+    /// `None` when the variable is unset or unreadable, which leaves the backend's choice.
+    fn from_env() -> Option<Self> {
+        let v = std::env::var("G16_MSM_SHIFTED").ok()?;
+        Some(match v.trim() {
+            "0" | "off" => ShiftPolicy::Off,
+            "auto" => ShiftPolicy::Auto,
+            "1" | "on" => ShiftPolicy::Limit(usize::MAX),
+            mib => ShiftPolicy::Limit(mib.parse::<usize>().ok()?.saturating_mul(1 << 20)),
+        })
+    }
+}
+
+/// Fixed-base tables for the MSMs ([`ShiftedBases`]), built once at prepare: each removes
+/// all but one of its MSM's bucket reductions and the Horner doublings, and lets the window
+/// widen, at the price of a copy of the query per window. Taken in order of time saved per
+/// byte, H and L together first, then A, B in G2 and B in G1, each only if it fits what is
+/// left of the budget.
+#[derive(Default)]
+struct Shifted {
+    hl: Option<ShiftedG1>,
+    a: Option<ShiftedG1>,
+    b_g2: Option<ShiftedG2>,
+    b_g1: Option<ShiftedG1>,
+}
+
+impl Shifted {
+    fn build(circuit: &CpuCircuit, policy: ShiftPolicy) -> Self {
+        let mut left = match policy {
+            ShiftPolicy::Off => return Self::default(),
+            ShiftPolicy::Auto => Self::budget(circuit),
+            ShiftPolicy::Limit(b) => b,
+        };
+        let threads = circuit.msm.threads;
+        let pk = &circuit.pk;
+        let mut take = |n: usize, bytes: usize| {
+            let fits = n > 0 && bytes <= left;
+            if fits {
+                left -= bytes;
+            }
+            fits
+        };
+        let live = |q: &[G1Affine]| q.iter().filter(|p| !p.infinity).count();
+        let g1 = |q: &[G1Affine], take: &mut dyn FnMut(usize, usize) -> bool| {
+            let c = ShiftedBases::<g1::Config>::window(live(q), threads);
+            take(q.len(), ShiftedG1::bytes(q.len(), c)).then(|| ShiftedG1::new(q, c))
+        };
+        let hl = g1(&circuit.hl_query, &mut take);
+        let a = g1(&pk.a_query, &mut take);
+        let b_g2 = {
+            let q = &pk.b_g2_query;
+            let n = q.iter().filter(|p| !p.infinity).count();
+            let c = ShiftedBases::<g2::Config>::window(n, threads);
+            take(q.len(), ShiftedG2::bytes(q.len(), c)).then(|| ShiftedG2::new(q, c))
+        };
+        let b_g1 = g1(&pk.b_g1_query, &mut take);
+        Shifted { hl, a, b_g2, b_g1 }
+    }
+
+    /// What the tables may take without pushing the machine into swap: the memory free
+    /// now, the key already counted out of it, less one proof's working set and a fifth of
+    /// physical memory as margin for everything else. Zero where neither is known.
+    fn budget(circuit: &CpuCircuit) -> usize {
+        let (Some(total), Some(free)) = (crate::memory::total(), crate::memory::available()) else {
+            return 0;
+        };
+        let n = circuit.domain.size() as u64;
+        let m = circuit.pk.n_vars as u64;
+        // Stage 0's three vectors, the private witness behind H, the three scalar copies
+        // the A and B prescans keep, and room for the MSMs' bucket arrays.
+        let working = 3 * 32 * n + 32 * m + 3 * 36 * m + (256 << 20);
+        free.saturating_sub(working + total / 5) as usize
+    }
 }
 
 impl CpuCircuit {
@@ -128,6 +231,7 @@ impl CpuCircuit {
         };
         Ok(Self {
             hl_query,
+            shifted: Shifted::default(),
             pk,
             domain,
             coset_shift,
@@ -478,7 +582,10 @@ impl PreparedCircuit for CpuCircuit {
             h.extend_from_slice(&witness[self.pk.n_public + 1..]);
             stage!(
                 "s8+9 MSM L and H -> G1",
-                self.msm.msm_g1_in_place(&self.hl_query, h)
+                match &self.shifted.hl {
+                    Some(s) => self.msm.msm_g1_shifted_in_place(&self.hl_query, s, h),
+                    None => self.msm.msm_g1_in_place(&self.hl_query, h),
+                }
             )
         };
         stage!(
@@ -663,9 +770,9 @@ impl CpuCircuit {
                 !merged,
                 "h_and_msms does not merge L into H under G16_MSM_SERIAL"
             );
-            let (a_g1, a_us) = timed(|| self.msm.msm_g1(&self.pk.a_query, witness));
-            let (b_g2, b_g2_us) = timed(|| self.msm.msm_g2(&self.pk.b_g2_query, witness));
-            let (b_g1, b_g1_us) = timed(|| self.msm.msm_g1(&self.pk.b_g1_query, witness));
+            let (a_g1, a_us) = timed(|| self.msm_a(witness));
+            let (b_g2, b_g2_us) = timed(|| self.msm_b_g2(witness));
+            let (b_g1, b_g1_us) = timed(|| self.msm_b_g1(witness));
             let (l_g1, l_us) = timed(|| self.msm.msm_g1(&self.pk.l_query, l_scalars));
             let (h_g1, h_us) = timed(h_msm);
             let split = MsmSplit {
@@ -697,25 +804,15 @@ impl CpuCircuit {
         let ((a_g1, b_g2), ((b_g1, l_g1), h_g1)) = rayon::join(
             || {
                 rayon::join(
-                    || stage!("s5 MSM A -> G1", self.msm.msm_g1(&self.pk.a_query, witness)),
-                    || {
-                        stage!(
-                            "s6 MSM B -> G2",
-                            self.msm.msm_g2(&self.pk.b_g2_query, witness)
-                        )
-                    },
+                    || stage!("s5 MSM A -> G1", self.msm_a(witness)),
+                    || stage!("s6 MSM B -> G2", self.msm_b_g2(witness)),
                 )
             },
             || {
                 rayon::join(
                     || {
                         rayon::join(
-                            || {
-                                stage!(
-                                    "s7 MSM B -> G1",
-                                    self.msm.msm_g1(&self.pk.b_g1_query, witness)
-                                )
-                            },
+                            || stage!("s7 MSM B -> G1", self.msm_b_g1(witness)),
                             || {
                                 if merged {
                                     return G1Projective::zero();
@@ -748,6 +845,32 @@ impl CpuCircuit {
             l_g1,
             h_g1,
         })
+    }
+}
+
+impl CpuCircuit {
+    /// Stage 5, through its shifted table when there is one.
+    fn msm_a(&self, witness: &[Fr]) -> G1Projective {
+        match &self.shifted.a {
+            Some(s) => self.msm.msm_g1_shifted(&self.pk.a_query, s, witness),
+            None => self.msm.msm_g1(&self.pk.a_query, witness),
+        }
+    }
+
+    /// Stage 6, through its shifted table when there is one.
+    fn msm_b_g2(&self, witness: &[Fr]) -> G2Projective {
+        match &self.shifted.b_g2 {
+            Some(s) => self.msm.msm_g2_shifted(&self.pk.b_g2_query, s, witness),
+            None => self.msm.msm_g2(&self.pk.b_g2_query, witness),
+        }
+    }
+
+    /// Stage 7, through its shifted table when there is one.
+    fn msm_b_g1(&self, witness: &[Fr]) -> G1Projective {
+        match &self.shifted.b_g1 {
+            Some(s) => self.msm.msm_g1_shifted(&self.pk.b_g1_query, s, witness),
+            None => self.msm.msm_g1(&self.pk.b_g1_query, witness),
+        }
     }
 }
 
@@ -1077,6 +1200,36 @@ mod tests {
             let want: Vec<Fr> = a.iter().zip(&b).map(|(x, y)| *x * y).collect();
             assert_eq!(c, want);
         }
+    }
+
+    /// Shifted tables change the MSMs' path and not their results; the policy takes
+    /// nothing under a limit too small for any table and every table without one.
+    #[test]
+    fn shifted_bases_give_the_same_msms() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/artifacts/js_2x2_d32");
+        if !dir.join("circuit.wtns").is_file() {
+            resources::skip("shifted_bases_give_the_same_msms: missing js_2x2_d32");
+            return;
+        }
+        let load = || CpuCircuit::new(ProvingKey::load(&dir.join("circuit.zkey")).unwrap());
+        let witness = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
+            .unwrap()
+            .0;
+        let plain = load().unwrap();
+        let mut shifted = load().unwrap();
+        let none = Shifted::build(&shifted, ShiftPolicy::Limit(1 << 10));
+        assert!(none.hl.is_none() && none.a.is_none() && none.b_g2.is_none());
+        shifted.shifted = Shifted::build(&shifted, ShiftPolicy::Limit(usize::MAX));
+        let s = &shifted.shifted;
+        assert!(s.hl.is_some() && s.a.is_some() && s.b_g2.is_some() && s.b_g1.is_some());
+        let mut t = StageTimings::default();
+        let want = plain.h_and_msms(&witness, &mut t).unwrap();
+        let got = shifted.h_and_msms(&witness, &mut t).unwrap();
+        assert_eq!(
+            (got.a_g1, got.b_g2, got.b_g1, got.l_g1 + got.h_g1),
+            (want.a_g1, want.b_g2, want.b_g1, want.l_g1 + want.h_g1)
+        );
     }
 
     /// The coset the prover evaluates on is fixed by the zkey's section 9 bases, so these

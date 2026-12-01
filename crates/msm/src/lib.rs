@@ -39,6 +39,9 @@ use snarkrs_field::raw::RawField;
 use xyzz::{to_projective, RawCurve, Xyzz};
 
 pub use accel::{AccelError, CheckedGroupFft, GroupFft, KeyScale};
+pub use shifted::{ShiftedBases, ShiftedG1, ShiftedG2};
+
+mod shifted;
 
 /// A backend for the five MSMs the proof is made of.
 ///
@@ -258,6 +261,60 @@ impl CpuMsm {
             self.threads,
             work,
         )
+    }
+
+    /// [`CpuMsm::msm_g1_in_place`] through a table of `bases` shifted per window.
+    pub fn msm_g1_shifted_in_place(
+        &self,
+        bases: &[G1Affine],
+        shifted: &ShiftedG1,
+        scalars: &mut [Fr],
+    ) -> G1Projective {
+        assert_eq!(bases.len(), scalars.len(), "MSM length mismatch");
+        if bases.is_empty() {
+            return G1Projective::zero();
+        }
+        let work = self.work();
+        let scan = prescan_in_place(bases, scalars, work);
+        shifted::pippenger_shifted(bases, shifted, scan, self.threads, work)
+    }
+
+    /// [`MsmBackend::msm_g1`] through a table of `bases` shifted per window.
+    pub fn msm_g1_shifted(
+        &self,
+        bases: &[G1Affine],
+        shifted: &ShiftedG1,
+        scalars: &[Fr],
+    ) -> G1Projective {
+        self.shifted(bases, shifted, scalars)
+    }
+
+    /// [`MsmBackend::msm_g2`] through a table of `bases` shifted per window.
+    pub fn msm_g2_shifted(
+        &self,
+        bases: &[G2Affine],
+        shifted: &ShiftedG2,
+        scalars: &[Fr],
+    ) -> G2Projective {
+        self.shifted(bases, shifted, scalars)
+    }
+
+    fn shifted<P: FastFill>(
+        &self,
+        bases: &[Affine<P>],
+        shifted: &ShiftedBases<P>,
+        scalars: &[Fr],
+    ) -> Projective<P>
+    where
+        P::BaseField: Send + Sync,
+    {
+        assert_eq!(bases.len(), scalars.len(), "MSM length mismatch");
+        if bases.is_empty() {
+            return Projective::zero();
+        }
+        let work = self.work();
+        let scan = prescan(bases, scalars, bases.len(), work);
+        shifted::pippenger_shifted(bases, shifted, scan, self.threads, work)
     }
 }
 

@@ -67,6 +67,7 @@ pub mod json;
 /// Turning off macOS malloc's large cache, which otherwise keeps freed buffers in the peak,
 /// or releasing one buffer past it.
 pub mod malloc;
+mod memory;
 pub mod prove;
 /// A deterministic execution trace, for diffing one machine's intermediate values against
 /// another's. Debugging only: it pins stage 10's blinders, which no proving path may do.
