@@ -540,7 +540,7 @@ fn prescan<P: FastFill>(
 where
     P::BaseField: Send + Sync,
 {
-    debug_assert!(n <= u32::MAX as usize);
+    assert!(n <= u32::MAX as usize, "{n} bases do not fit a u32 index");
     let run = |lo: usize, hi: usize| {
         let mut idx = Vec::new();
         let mut bigints = Vec::new();
@@ -636,7 +636,7 @@ where
         assert!(core::mem::offset_of!(Fr, 0) == 0);
     }
     let n = scalars.len();
-    debug_assert!(n <= u32::MAX as usize);
+    assert!(n <= u32::MAX as usize, "{n} bases do not fit a u32 index");
     let run = |lo: usize, chunk: &mut [Fr]| {
         let mut idx = Vec::new();
         let mut ones = AnyOnes::<P>::new();
