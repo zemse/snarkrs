@@ -118,8 +118,9 @@
 //
 // Register footprint at -O3, same run, for whoever sizes the launches: zero_u32 and
 // msm_clear_* 6, msm_scan 17, msm_count 28, msm_scatter 30, then the point kernels at
-// 122-217 for G1 and pinned at the 255 ceiling with a small stack spill for every G2 one.
-// 255 registers means at most 8 resident warps per SM out of 32, so the G2 kernels are
+// 122-217 for G1 and pinned at the 255 ceiling with a small stack spill for the G2 ones,
+// except `msm_segmented_g2`, which `__launch_bounds__` holds to 168 (see its comment).
+// 255 registers means at most 8 resident warps per SM out of 32, so those G2 kernels are
 // occupancy-bound by construction and a bigger block size will not help them.
 
 #ifndef G16_MSM_CU

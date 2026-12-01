@@ -3694,7 +3694,8 @@ impl CudaMsm {
             .arg(params);
         // SAFETY: seven parameters in order; the spill arrays hold two slots per slice,
         // which is the maximum one thread writes. Every row tag is initialized before
-        // an early return; unwritten point slots stay zero from allocation.
+        // an early return; point slots are not zeroed, and the merges read a slot only
+        // under a tag that marks it written.
         unsafe { lb.launch(cfg) }.map_err(|e| drv("launch msm_segmented", e))?;
         #[cfg(test)]
         self.activity

@@ -42,11 +42,8 @@ pub const FIELD_PROBE_CU: &str = include_str!("kernels/field_probe.cu");
 ///
 /// `G16_CUDA_FF_PTX=1` in the environment defines `G16_FF_PTX`, which swaps the portable
 /// CIOS Montgomery multiply for the inline-PTX carry-chain version in `bn254_fr.cuh` /
-/// `msm.cu`. OFF by default: the PTX path has been validated against a host simulation
-/// of its exact chain shape but has never executed on an NVIDIA card. First run on real
-/// hardware: check `fr_probe` passes with the flag on, then compare `g16 ptau fft-bench`
-/// with the flag off/on; it prints which way the flag was set. Only then is it a candidate
-/// for the default.
+/// `msm.cu`. OFF by default: it passes on a T4 but measured +4% on the MSM against the
+/// portable multiply (CUDA lane 4), so it stays an experiment knob.
 ///
 /// `G16_CUDA_FFT_VARIANTS=1` defines `G16_FFT_VARIANTS`, which instantiates the FFT
 /// experiment entry points (`kernels/fft.cu`, bottom) alongside the shipped pair. One

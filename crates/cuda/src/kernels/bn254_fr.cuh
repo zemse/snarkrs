@@ -34,11 +34,9 @@
 // mad.lo.cc.u32 / madc.hi.cc.u32 chains written as inline PTX remove the explicit
 // shift-and-mask carry propagation entirely and are what sppark and the other fast CUDA
 // MSM libraries use. That path now exists in this file, behind `G16_FF_PTX` (defined by
-// the host when `G16_CUDA_FF_PTX=1`, see crates/cuda/src/kernels.rs), OFF by default: it has
-// been checked against a bit-exact host simulation of the exact chain shape, but it has NOT
-// run on an NVIDIA card yet, and it stays opt-in until `fr_probe` has validated it and
-// `bench_chain` has priced it on real hardware. The portable version below remains the
-// default and the reference.
+// the host when `G16_CUDA_FF_PTX=1`, see crates/cuda/src/kernels.rs), OFF by default: it
+// runs correctly on a T4 but measured +4% on the MSM against the portable version below,
+// which remains the default and the reference.
 //
 // R = 2^(32*8) = 2^256 is exactly arkworks' Montgomery radix, so a host-side Fr is
 // handed to a kernel with no conversion in either direction.

@@ -363,11 +363,11 @@ impl Cuda {
     /// `~/.nv` warm it saves nothing measurable: 0.30 s either way, verified by running
     /// with `G16_CUDA_NO_CACHE=1`. With `~/.nv` cold it removes 113 s of the 283 and leaves
     /// the 175 s of driver JIT on the table. That half is cacheable too and this does not do
-    /// it yet: `cuLinkCreate_v2` / `cuLinkAddData_v2(CU_JIT_INPUT_PTX)` / `cuLinkComplete`
+    /// it: `cuLinkCreate_v2` / `cuLinkAddData_v2(CU_JIT_INPUT_PTX)` / `cuLinkComplete`
     /// hand back the assembled cubin in host memory, and `Ptx::from_binary` plus
-    /// `load_module` already take one. What it costs is the key, because a cubin is not
-    /// forward compatible the way PTX is: the key would have to grow the exact SM and the
-    /// driver version. Filed as OPT-24.
+    /// `load_module` already take one. Tried and not shipped (OPT-24): cold -180 ms, but
+    /// warm proofs +3-4% from a different register allocation. Even a warm `~/.nv` hit is
+    /// not free: loading costs about 3.8 ms per MB of PTX, 110 ms for the variable MSM unit.
     ///
     /// So this is a real but partial win, and it is the reason to keep it rather than a
     /// reason to have built it: the driver's cache is a fixed-size LRU shared by every CUDA
