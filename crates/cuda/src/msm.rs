@@ -3615,6 +3615,10 @@ impl CudaMsm {
             unsafe { lb.launch(cfg) }.map_err(|e| drv("launch bucket zero_u32", e))?;
             return Ok(());
         }
+        // A variable-work plan's merges write every row the accumulation does not.
+        if p.dummy_rows == 0 {
+            return Ok(());
+        }
         let clear = &self.k.group(job.group()).clear;
         let cfg = clear.cfg_1d(p.rows(), WIDE_BLOCK);
         let mut lb = self.stream.launch_builder(&clear.f);
@@ -6036,9 +6040,9 @@ mod tests {
                                 want.copy_from_slice(&identity);
                             } else if enabled {
                                 want.fill(0);
-                            } else {
-                                want[pw / 2..3 * pw / 4].fill(0);
                             }
+                            // Without the opt-in a variable plan is not cleared at all: its
+                            // merges write every row the accumulation did not.
                             for row in words[..active].chunks_exact(pw) {
                                 assert_eq!(row, want, "c={c}, work={work:?}, enabled={enabled}");
                             }

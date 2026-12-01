@@ -65,10 +65,11 @@
 //
 //    Identity is ZZ == 0. On Metal that comes free, because a freshly allocated MTLBuffer
 //    is zero-filled. ON CUDA IT DOES NOT: cudaMalloc hands back whatever was there. Every
-//    bucket array must be run through `msm_clear_g1` / `msm_clear_g2` and every count
-//    array through `zero_u32` before first use. Getting this wrong yields a wrong proof,
-//    not a crash, and it will look like a flaky failure. This is the single most likely
-//    way to break the port, which is why it is said twice.
+//    count array must be run through `zero_u32` before first use, a constant-work bucket
+//    array through `msm_clear_g1` / `msm_clear_g2`, and under variable work the merges
+//    write every bucket row the accumulation did not (see `msm_merge_impl`). Getting this
+//    wrong yields a wrong proof, not a crash, and it will look like a flaky failure. This
+//    is the single most likely way to break the port, which is why it is said twice.
 //
 // 4. THE WINDOW REDUCTION ENDS ON THE HOST.
 //    `msm_reduce_*` collapses each window's 2^(c-1) buckets to a single point through a
@@ -665,7 +666,9 @@ __constant__ u32 MSM_NO_ROW = 0xffffffffu;
 //
 // A constant-work plan's buckets are packed projective points, whose identity is
 // (0 : 1 : 0), so every coordinate is written there.
-// THIS KERNEL IS MANDATORY HERE. On Metal it only matters for a reused buffer.
+// THIS KERNEL IS MANDATORY HERE under constant work. A variable-work plan does not run it
+// unless `G16_CUDA_MSM_FULL_CLEAR` asks: its merges start every row the accumulation did
+// not write from the identity. On Metal it only matters for a reused buffer.
 template <typename F>
 __device__ __forceinline__ void msm_clear_impl(Xyzz<F>* buckets, MsmParams p, u32 gid) {
     if (gid < p.n_windows * (p.n_buckets + p.dummy_rows)) {
@@ -1085,11 +1088,25 @@ extern "C" __global__ void msm_segmented_constant_g2(const MsmEntry* entries,
 
 #endif // G16_MSM_CONSTANT_WORK
 
+// Whether the accumulation wrote bucket `row` itself: its run lies inside one slice and is
+// neither that slice's first run, which goes to the head slot, nor its last, which goes
+// to the tail slot. Every other row with entries is only in spill slots, and its bucket
+// holds whatever the allocation did.
+__device__ __forceinline__ bool msm_row_direct(u32 start, u32 end, u32 used, MsmParams p) {
+    u32 k = start / p.slice_len;
+    u32 lo = k * p.slice_len;
+    return (end - 1u) / p.slice_len == k && start != lo && end != msm_min(lo + p.slice_len, used);
+}
+
 // Fold each bucket's spilled partials into it. One thread per bucket row, and it looks
 // only at the slices its own run overlaps, so there is no search and no atomic. The walk
 // is over the two spill slots of each such slice, in order, with one `pt_add` site: a
 // site per slot made this kernel twice the PTX for the same additions, and the driver
 // pays for PTX at every cold start.
+//
+// The buckets are not cleared first. An empty row is written the identity here, a row the
+// accumulation wrote is left as it is (no spill slot names it), and every other row starts
+// from the identity, so this and the wide merge write every row the reduce reads.
 template <typename F>
 __device__ __forceinline__ void msm_merge_impl(Xyzz<F>* buckets,
                                                const Xyzz<F>* spill_pts,
@@ -1103,6 +1120,9 @@ __device__ __forceinline__ void msm_merge_impl(Xyzz<F>* buckets,
     }
     u32 cnt = counts[row];
     if (cnt == 0u) {
+        F z;
+        f_set_zero(z);
+        buckets[row].zz = z;
         return;
     }
     if (p.merge_wide_min != 0u && cnt >= p.merge_wide_min) {
@@ -1112,10 +1132,14 @@ __device__ __forceinline__ void msm_merge_impl(Xyzz<F>* buckets,
     u32 base = w * p.cap;
     u32 start = cursor[row] - cnt - base;
     u32 end = cursor[row] - base;
+    u32 used = cursor[w * p.n_buckets + p.n_buckets - 1u] - base;
+    if (msm_row_direct(start, end, used, p)) {
+        return;
+    }
     u32 k_lo = start / p.slice_len;
     u32 k_hi = (end - 1u) / p.slice_len;
 
-    Xyzz<F> acc = buckets[row];
+    Xyzz<F> acc = pt_zero<F>();
     u32 last = 2u * (w * p.slices + k_hi) + 1u;
     for (u32 slot = 2u * (w * p.slices + k_lo); slot <= last; slot++) {
         if (spill_rows[slot] == row) {
@@ -1218,8 +1242,9 @@ __device__ __forceinline__ void msm_merge_wide_impl(Xyzz<F>* buckets,
         }
     }
     __syncthreads();
+    // A row this wide spans slices, so the accumulation never wrote its bucket.
     if (tid == 0u) {
-        buckets[row] = msm_wide_add(buckets[row], shared[0]);
+        buckets[row] = shared[0];
     }
 }
 
