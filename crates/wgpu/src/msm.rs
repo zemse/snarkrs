@@ -614,7 +614,7 @@ impl DigitBuffers {
         })
     }
 
-    /// Allocates for `plan` with [`roomy`] sizes, which is what the prover's pool holds.
+    /// Allocates for `plan` with `roomy` sizes, which is what the prover's pool holds.
     pub fn with_room(backend: &WgpuBackend, plan: &DigitPlan) -> Result<Self, ProveError> {
         let rows = roomy(backend, u64::from(plan.rows()) * 4);
         let entries = roomy(backend, u64::from(plan.entries()) * ENTRY_BYTES);
@@ -630,7 +630,7 @@ impl DigitBuffers {
         self.counts.size() + self.cursor.size() + self.entries.size()
     }
 
-    /// Replaces every buffer too small for `plan` with one of [`roomy`] size, and returns
+    /// Replaces every buffer too small for `plan` with one of `roomy` size, and returns
     /// how many it replaced. A buffer larger than a plan needs is as good as an exact one:
     /// every kernel here addresses the rows and entries of the plan it was dispatched with,
     /// and every bind checks only that a buffer is at least that long.

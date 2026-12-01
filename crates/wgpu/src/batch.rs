@@ -255,7 +255,7 @@ fn submission_us_override() -> Option<f64> {
 
 /// How much slower than the M2 Max constants above a GPU may run before
 /// [`MsmBatch::budget_us`] shrinks its submissions. Every estimate here is a budget within
-/// a factor of two of this M2 Max (see [`entry_ns`]), so a pace under two leaves the
+/// a factor of two of this M2 Max (see `entry_ns`), so a pace under two leaves the
 /// budget exactly [`SUBMISSION_US`] and the plan exactly what it was before pacing
 /// existed; past it the budget falls as `1 / pace`, and a GPU five times slower gets
 /// submissions of 120 ms of estimate, about the 300 ms of real time this one gets.

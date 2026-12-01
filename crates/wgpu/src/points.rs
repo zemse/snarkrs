@@ -691,7 +691,7 @@ impl PointBuffers {
             + self.fold.as_ref().map_or(0, |(p, r)| p.size() + r.size())
     }
 
-    /// Allocates for `(digits, points)` with [`crate::msm::roomy`] sizes, which is what the
+    /// Allocates for `(digits, points)` with `crate::msm::roomy` sizes, which is what the
     /// prover's pool holds; see [`Self::grow_to`].
     pub fn with_room(
         backend: &WgpuBackend,
@@ -705,7 +705,7 @@ impl PointBuffers {
     }
 
     /// Replaces every buffer too small for `(digits, points)` with one of
-    /// [`crate::msm::roomy`] size, and returns how many it replaced.
+    /// `crate::msm::roomy` size, and returns how many it replaced.
     ///
     /// A pooled set allocated for one plan then serves any plan it is large enough for,
     /// which is what lets the next witness of a circuit reuse it: a witness's general and
