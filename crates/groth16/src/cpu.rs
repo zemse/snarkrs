@@ -34,7 +34,7 @@ impl CpuBackend {
 
     /// Precompute per-window shifted copies of the MSM bases at prepare, as many as the
     /// memory free at the time allows: each MSM it covers runs 12-15% faster, and prepare
-    /// takes seconds instead of milliseconds (about 6 s on js_16x16_d32, M2 Max), so it is
+    /// takes seconds instead of milliseconds (about 4.5 s on js_16x16_d32, M2 Max), so it is
     /// for a circuit that proves many times. `G16_MSM_SHIFTED` overrides it either way:
     /// `0` off, `auto` sized to free memory, `1` everything, a number a limit in MiB.
     /// Neither builds anything where the x86 IFMA fill runs, which never reads the tables.

@@ -9,7 +9,6 @@
 //! decides whether to build one.
 
 use super::*;
-use ark_ec::CurveGroup;
 
 /// `bases` shifted for every window of a `c`-bit Pippenger.
 pub struct ShiftedBases<P: SWCurveConfig> {
@@ -53,34 +52,28 @@ impl<P: SWCurveConfig> ShiftedBases<P> {
         self.c
     }
 
-    /// The table for `bases` at window `c`, built on the global pool: `c` doublings per
-    /// point per window, normalised a chunk at a time.
+    /// The table for `bases` at window `c`, built on the global pool a chunk of points per
+    /// task: each chunk runs every window, `c` raw Jacobian doublings a point and then one
+    /// inversion for the whole chunk to write the window's table rows.
     pub fn new(bases: &[Affine<P>], c: u32) -> Self
     where
-        P::BaseField: Send + Sync,
+        P: RawCurve,
     {
         let n_windows = RECODE_BITS.div_ceil(c as usize);
-        let mut tables: Vec<Vec<Affine<P>>> = Vec::with_capacity(n_windows - 1);
-        for _ in 1..n_windows {
-            let prev = tables.last().map_or(bases, |t| &t[..]);
-            let mut next = vec![Affine::<P>::identity(); bases.len()];
-            next.par_chunks_mut(SCAN_CHUNK)
-                .zip(prev.par_chunks(SCAN_CHUNK))
-                .for_each(|(out, inp)| {
-                    let shifted: Vec<Projective<P>> = inp
-                        .iter()
-                        .map(|p| {
-                            let mut q = Projective::<P>::from(*p);
-                            for _ in 0..c {
-                                q.double_in_place();
-                            }
-                            q
-                        })
-                        .collect();
-                    out.copy_from_slice(&Projective::normalize_batch(&shifted));
-                });
-            tables.push(next);
+        let mut tables: Vec<Vec<Affine<P>>> = (1..n_windows)
+            .map(|_| vec![Affine::<P>::identity(); bases.len()])
+            .collect();
+        let mut rows: Vec<Vec<&mut [Affine<P>]>> = (0..bases.len().div_ceil(SCAN_CHUNK))
+            .map(|_| Vec::with_capacity(n_windows - 1))
+            .collect();
+        for table in &mut tables {
+            for (row, part) in rows.iter_mut().zip(table.chunks_mut(SCAN_CHUNK)) {
+                row.push(part);
+            }
         }
+        rows.into_par_iter()
+            .zip(bases.par_chunks(SCAN_CHUNK))
+            .for_each(|(outs, inp)| shift_chunk(inp, outs, c));
         ShiftedBases { c, tables }
     }
 
@@ -91,6 +84,69 @@ impl<P: SWCurveConfig> ShiftedBases<P> {
             &self.tables[window - 1]
         }
     }
+}
+
+/// `inp` doubled `c` times per window into `outs[j - 1]`, `2^(j c)` times in all. The
+/// doublings go a pass over the chunk at a time, so consecutive ones are independent.
+fn shift_chunk<P: RawCurve>(inp: &[Affine<P>], outs: Vec<&mut [Affine<P>]>, c: u32) {
+    let k = inp.len();
+    let (mut x, mut y, mut z) = (
+        Vec::with_capacity(k),
+        Vec::with_capacity(k),
+        Vec::with_capacity(k),
+    );
+    for p in inp {
+        // A base at infinity stays there: `Z = 0` doubles to `Z = 0`.
+        let (px, py, pz) = if p.infinity {
+            (P::RF::ZERO, P::RF::ONE, P::RF::ZERO)
+        } else {
+            let (px, py) = P::raw_xy(p);
+            (px, py, P::RF::ONE)
+        };
+        x.push(px);
+        y.push(py);
+        z.push(pz);
+    }
+    let mut prefix = vec![P::RF::ONE; k];
+    for out in outs {
+        for _ in 0..c {
+            for i in 0..k {
+                (x[i], y[i], z[i]) = jacobian_dbl(x[i], y[i], z[i]);
+            }
+        }
+        let mut acc = P::RF::ONE;
+        for i in 0..k {
+            prefix[i] = acc;
+            if !z[i].is_zero() {
+                acc = acc.mul(z[i]);
+            }
+        }
+        let mut inv = P::raw_inv(acc);
+        for i in (0..k).rev() {
+            if z[i].is_zero() {
+                continue;
+            }
+            let zi = inv.mul(prefix[i]);
+            inv = inv.mul(z[i]);
+            let zi2 = zi.sqr();
+            (x[i], y[i], z[i]) = (x[i].mul(zi2), y[i].mul(zi2.mul(zi)), P::RF::ONE);
+            out[i] = Affine::new_unchecked(P::field_back(x[i]), P::field_back(y[i]));
+        }
+    }
+}
+
+/// dbl-2009-l with a = 0, 2M + 5S. BN254's groups have odd order, so `Y` is never zero
+/// on a finite point.
+#[inline(always)]
+fn jacobian_dbl<F: RawField>(x: F, y: F, z: F) -> (F, F, F) {
+    let a = x.sqr();
+    let b = y.sqr();
+    let cc = b.sqr();
+    let d = x.add(b).sqr().sub(a).sub(cc).double();
+    let e = a.double().add(a);
+    let x3 = e.sqr().sub(d.double());
+    let y3 = e.mul(d.sub(x3)).sub(cc.double().double().double());
+    (x3, y3, y.mul(z).double())
 }
 
 /// [`pippenger_scanned`] through `shifted` when its cost model says the table pays for
@@ -181,7 +237,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_ec::VariableBaseMSM;
+    use ark_ec::{CurveGroup, VariableBaseMSM};
     use ark_std::{test_rng, UniformRand};
 
     fn check<P: FastFill<ScalarField = Fr>>(n: usize, c: u32, threads: usize)
@@ -218,6 +274,35 @@ mod tests {
                 "c {c}"
             );
         }
+    }
+
+    /// Every table row against ark's own doublings, a base at infinity and a chunk
+    /// boundary included.
+    fn tables_match<P: FastFill<ScalarField = Fr>>(n: usize, c: u32)
+    where
+        P::BaseField: Send + Sync,
+    {
+        let mut rng = test_rng();
+        let mut bases: Vec<Affine<P>> = (0..n)
+            .map(|_| Projective::<P>::rand(&mut rng).into_affine())
+            .collect();
+        bases[1] = Affine::identity();
+        let shifted = ShiftedBases::new(&bases, c);
+        let mut want: Vec<Projective<P>> = bases.iter().map(|p| (*p).into()).collect();
+        for table in &shifted.tables {
+            for p in &mut want {
+                for _ in 0..c {
+                    p.double_in_place();
+                }
+            }
+            assert_eq!(table, &Projective::normalize_batch(&want), "c {c}");
+        }
+    }
+
+    #[test]
+    fn shifted_tables_are_the_doubled_bases() {
+        tables_match::<snarkrs_field::g1::Config>(SCAN_CHUNK + 5, 13);
+        tables_match::<snarkrs_field::g2::Config>(300, 16);
     }
 
     #[test]
