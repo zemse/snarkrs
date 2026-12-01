@@ -43,7 +43,6 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use cudarc::driver::{
     sys, CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr,
@@ -233,6 +232,10 @@ const STAGING_WORDS: usize = 8 << 20;
 /// beside the key it uploads. Also a whole number of every element size.
 const KEY_STAGING_WORDS: usize = 1 << 20;
 
+/// Witness elements [`CudaStages::compute_h`] packs before queuing their copy: 2 MiB, a
+/// handful of pool pieces each, and few enough copies that their launch cost stays small.
+const WITNESS_CHUNK: usize = 1 << 16;
+
 /// The largest element a staging chunk carries, a packed G2 point, in words.
 const ELEMENT_WORDS: usize = 32;
 
@@ -392,17 +395,20 @@ fn ids_are_positions(c: &Coefficients) -> bool {
             .all(|(k, &id)| id as usize == a.len() + k)
 }
 
+/// `out` as [`PackedFr`], `out.len() / 8` of them.
+fn as_packed_fr(out: &mut [u32]) -> &mut [PackedFr] {
+    // SAFETY: `PackedFr` is eight `u32` with no padding and no invalid bit patterns, and
+    // the length is the whole ones in `out`, 4-byte aligned like any `u32` slice.
+    unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<PackedFr>(), out.len() / 8) }
+}
+
 /// `src` into `out` as [`PackedFr`] words, on the pool for a chunk large enough to be
 /// worth it.
 fn pack_fr(src: &[Fr], out: &mut [u32]) {
     use rayon::prelude::*;
     const PIECE: usize = 1 << 14;
-    // SAFETY: `PackedFr` is eight `u32` with no padding and no invalid bit patterns, and
-    // `out` holds exactly `src.len() * 8` of them, 4-byte aligned like any `u32` slice.
-    let dst = unsafe {
-        core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<PackedFr>(), out.len() / 8)
-    };
-    dst.par_chunks_mut(PIECE)
+    as_packed_fr(out)
+        .par_chunks_mut(PIECE)
         .zip(src.par_chunks(PIECE))
         .for_each(|(d, s)| PackedFr::pack_into(s, d));
 }
@@ -888,7 +894,8 @@ impl CudaStages {
         self.batches.iter().map(|b| (b.s0, b.k)).collect()
     }
 
-    /// Microseconds the most recent witness upload spent crossing PCIe, GPU measured.
+    /// Microseconds the most recent witness upload took, GPU measured: crossing PCIe, with
+    /// the host's packing overlapped from the first chunk on.
     ///
     /// Also included in `StageTimings::gather_us`; this is the same number broken out, so a
     /// benchmark can say how much of the CUDA backend's stage 0 is a bus cost. Only
@@ -909,9 +916,9 @@ impl CudaStages {
     /// so a split there costs two extra 0.15 ms round trips and the loss of the stage 4
     /// fusion, which is why it is opt in there and always on here.
     ///
-    /// * `gather_us` is the host repack, plus the PCIe upload, plus the gather kernel. The
-    ///   upload is stage 0's input arriving and is charged here rather than dropped;
-    ///   [`Self::last_witness_upload_us`] breaks it out.
+    /// * `gather_us` is the host repack overlapped with the PCIe upload, plus the gather
+    ///   kernel. The upload is stage 0's input arriving and is charged here rather than
+    ///   dropped; [`Self::last_witness_upload_us`] breaks it out.
     /// * `ntt_us` is the twelve transform launches, and in the default fused path it also
     ///   contains stage 4, which rides out on the store epilogue of the last one.
     /// * `pointwise_us` is therefore **0** in the default path. Stage 4 is not a launch and
@@ -942,38 +949,49 @@ impl CudaStages {
         let n = self.domain.size();
         let mut sc = self.take_scratch()?;
 
-        // The repack, straight into page-locked staging. On Metal this write is the whole
-        // upload; here it is only the host half of it.
-        let start = Instant::now();
-        {
-            let words = sc
-                .host_witness
-                .as_mut_slice()
-                .map_err(|e| drv("map pinned witness staging", e))?;
-            // SAFETY: `host_witness` was allocated with exactly `n_vars * 8` u32, the driver
-            // returns a page-aligned pointer where `PackedFr` needs only 4-byte alignment,
-            // `PackedFr` is eight `u32` with no padding and no invalid bit patterns, and
-            // nothing else holds a reference to this buffer (the scratch is out of the pool,
-            // and a scratch only returns to the pool after the stream was synchronized).
-            let dst = unsafe {
-                core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<PackedFr>(), self.n_vars)
-            };
-            PackedFr::pack_into(witness, dst);
-        }
-        let pack_us = start.elapsed().as_micros() as u64;
-
         let fused = std::env::var_os("G16_CUDA_UNFUSED").is_none();
 
         sc.ev
             .start
             .record(&self.stream)
             .map_err(|e| drv("record start event", e))?;
-        // Asynchronous precisely because the source is pinned. From pageable memory the
-        // driver stages through a buffer of its own and blocks the host, and the event pair
-        // around it would then be measuring a host stall rather than the wire.
-        self.stream
-            .memcpy_htod(&sc.host_witness, &mut sc.witness)
-            .map_err(|e| drv("upload witness", e))?;
+        // The repack, on the pool and straight into page-locked staging, a chunk at a time
+        // with each chunk's copy queued as soon as it is packed, so the device takes chunk
+        // k while the host packs k + 1. Asynchronous precisely because the source is
+        // pinned: from pageable memory the driver stages through a buffer of its own and
+        // blocks the host. On Metal the pack is the whole upload; here it is the host half.
+        {
+            let Scratch {
+                host_witness,
+                witness: dst,
+                ..
+            } = &mut sc;
+            let words = host_witness
+                .as_mut_slice()
+                .map_err(|e| drv("map pinned witness staging", e))?;
+            for (i, chunk) in words[..self.n_vars * 8]
+                .chunks_mut(WITNESS_CHUNK * 8)
+                .enumerate()
+            {
+                let first = i * WITNESS_CHUNK;
+                let src = &witness[first..first + chunk.len() / 8];
+                // One chunk is the whole witness and nothing overlaps its pack, so it
+                // stays on this thread: the pool's dispatch measured slower at 2^15.
+                if self.n_vars > WITNESS_CHUNK {
+                    pack_fr(src, chunk);
+                } else {
+                    PackedFr::pack_into(src, as_packed_fr(chunk));
+                }
+                // The scratch returns to the pool only after the stream was synchronized,
+                // so nothing writes this chunk again while its copy reads it.
+                self.stream
+                    .memcpy_htod(
+                        &*chunk,
+                        &mut dst.slice_mut(first * 8..first * 8 + chunk.len()),
+                    )
+                    .map_err(|e| drv("upload witness", e))?;
+            }
+        }
         sc.ev
             .upload
             .record(&self.stream)
@@ -1019,7 +1037,7 @@ impl CudaStages {
 
         let upload_us = elapsed_us(&sc.ev.start, &sc.ev.upload)?;
         self.last_upload_us.store(upload_us, Ordering::Relaxed);
-        t.gather_us += pack_us + upload_us + elapsed_us(&sc.ev.upload, &sc.ev.gather)?;
+        t.gather_us += upload_us + elapsed_us(&sc.ev.upload, &sc.ev.gather)?;
         t.ntt_us += elapsed_us(&sc.ev.gather, &sc.ev.ntt)?;
         t.pointwise_us += if fused {
             0
