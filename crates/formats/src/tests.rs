@@ -466,14 +466,16 @@ fn every_parsed_point_is_on_curve_and_in_the_prime_subgroup() {
                 );
             }
         }
-        for (i, p) in pk.b_g2_query.iter().enumerate() {
+        // Over the pool: a G2 subgroup check is 70 to 90 us, and one thread took 11 minutes
+        // over every artifact.
+        pk.b_g2_query.par_iter().enumerate().for_each(|(i, p)| {
             assert!(p.is_on_curve(), "{}: b_g2_query[{i}] off curve", a.name);
             assert!(
                 p.is_in_correct_subgroup_assuming_on_curve(),
                 "{}: b_g2_query[{i}] outside the prime subgroup",
                 a.name
             );
-        }
+        });
         for (what, p) in [
             ("alpha_g1", pk.alpha_g1),
             ("beta_g1", pk.beta_g1),
