@@ -52,7 +52,7 @@ use snarkrs_groth16::{HPoly, MsmOutputs, PreparedCircuit, Proof, ProveError, Sta
 
 use crate::backend::{CudaCircuit, PrepareCost, MSM_CHUNK};
 use crate::context::{bad, drv};
-use crate::msm::{resident_scratch, CudaMsm, G1Bases, G2Bases};
+use crate::msm::{resident_scratch, CudaMsm, G1Bases, G2Bases, T4_SMS};
 use crate::stages::{CudaStages, Staging};
 use crate::Cuda;
 
@@ -129,7 +129,7 @@ pub fn required_device_bytes(
     ];
     let tables = CudaStages::rows_table_buffers(n);
     let scratch = CudaStages::scratch_buffers(n, w);
-    let msm: Vec<u64> = resident_scratch(w, header.g1_k, header.g1_z, msm_chunk, None)?
+    let msm: Vec<u64> = resident_scratch(w, header.g1_k, header.g1_z, msm_chunk, None, T4_SMS)?
         .into_iter()
         .map(|words| words.max(1) as u64 * 4)
         .collect();
@@ -264,6 +264,7 @@ impl GnarkProver {
             header.g1_z,
             config.msm_chunk,
             None,
+            cuda.sm_count().max(1) as usize,
         )?;
         let msm = CudaMsm::from_module(&cuda, msm_module)?
             .with_bases(bases, pk.n_vars, pk.n_public)?
@@ -595,13 +596,13 @@ mod tests {
             (4097, 4000, 4097, 4096),
             (10, 3, 15, 4),
         ] {
-            let arena = resident_scratch(n_vars, l, h, chunk, None).unwrap();
+            let arena = resident_scratch(n_vars, l, h, chunk, None, T4_SMS).unwrap();
             for (stage, _, n) in resident_schedule(n_vars, l, h, chunk).unwrap() {
                 let groups: &[Group] = match stage {
                     Resident::Witness => &[Group::G1, Group::G2, Group::G1],
                     _ => &[Group::G1],
                 };
-                let mut words = batch_words(n, groups, None, Work::Variable).unwrap();
+                let mut words = batch_words(n, groups, None, Work::Variable, T4_SMS).unwrap();
                 words.sort_unstable_by(|a, b| b.cmp(a));
                 assert!(words.len() <= arena.len());
                 for (w, r) in words.iter().zip(&arena) {

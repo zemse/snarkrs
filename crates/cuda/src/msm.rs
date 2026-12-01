@@ -226,12 +226,18 @@ const SEG_MIN_LEN: usize = 8;
 /// (0.32 / 1.18). From 2^16 up the plan keeps slice 64.
 ///
 /// Variable work is [`variable_slice_len`].
+#[cfg_attr(not(test), allow(dead_code))]
 fn slice_len_for(n: usize, c: u32, mix: Mix, work: Work) -> usize {
+    slice_len_on(T4_SMS, n, c, mix, work)
+}
+
+/// [`slice_len_for`] on a card of `sms` SMs.
+fn slice_len_on(sms: usize, n: usize, c: u32, mix: Mix, work: Work) -> usize {
     if let Some(l) = forced_slice_len() {
         return l;
     }
     if work == Work::Variable {
-        return variable_slice_len(n, c, mix);
+        return variable_slice_on(sms, n, c, mix);
     }
     let num = |name: &str, default: usize| {
         std::env::var(name)
@@ -252,15 +258,28 @@ fn slice_len_for(n: usize, c: u32, mix: Mix, work: Work) -> usize {
     l
 }
 
+/// SMs on the Tesla T4 every fill and cost constant here was fitted on. A card with
+/// another count scales the fills and thread targets by its own (see [`Shapes`]); the
+/// per-step costs stay the T4's, as nothing else was measured.
+pub(crate) const T4_SMS: usize = 40;
+
 /// Threads of `msm_segmented_g1` a T4 runs side by side before a pass costs more a
 /// step: two blocks of [`POINT_BLOCK`] on each of its 40 SMs. Half of it is the grain,
 /// one block an SM.
+#[cfg_attr(not(test), allow(dead_code))]
 const FILL_THREADS: usize = 2 * FILL_GRAIN;
-const FILL_GRAIN: usize = 40 * POINT_BLOCK as usize;
+#[cfg_attr(not(test), allow(dead_code))]
+const FILL_GRAIN: usize = T4_SMS * POINT_BLOCK as usize;
 
 /// The same of `msm_segmented_g2`, which the kernel bounds to three blocks an SM
 /// (`SEG_SM_BLOCKS`): what a plan with a G2 job fills.
+#[cfg_attr(not(test), allow(dead_code))]
 const G2_FILL_THREADS: usize = 3 * FILL_GRAIN;
+
+/// [`FILL_GRAIN`] on a card of `sms` SMs.
+fn fill_grain(sms: usize) -> usize {
+    sms * POINT_BLOCK as usize
+}
 
 /// The shortest slice of a variable-work plan, and the longest of one with a G2 job.
 const FILL_MIN_LEN: usize = 8;
@@ -284,7 +303,7 @@ fn fill_slice_len(general: usize, c: u32, max: usize, fill: usize) -> usize {
 
 /// Slice length of a variable-work plan of `general` scalars at width `c`:
 /// [`fill_slice_len`] within [`SLICE_LEN`], or, for a plan with a G2 job, within
-/// [`FILL_MAX_LEN`] where [`plan_cost_at`] prices that no higher.
+/// [`FILL_MAX_LEN`] where [`plan_cost_on`] prices that no higher.
 ///
 /// A thread is one dependent chain of `slice_len` mixed additions, and a T4 runs the
 /// chains of a pass side by side up to a count its registers set, so a pass costs its
@@ -322,21 +341,27 @@ fn fill_slice_len(general: usize, c: u32, max: usize, fill: usize) -> usize {
 /// [`MERGE_WIDE_MIN_SPAN`] counts slices, so a longer slice raises the count a row
 /// needs to merge wide, and at a width of 10 js_8x8_d32's half-filled top bucket, wide
 /// at 39, walks its slices of 77 in one thread: 3.5 ms of merges against 1.9.
-/// [`plan_cost_at`] prices exactly that row, so the pick is its.
+/// [`plan_cost_on`] prices exactly that row, so the pick is its.
 ///
 /// Each slice owns two spill slots, and a pass is at most its fills of threads, so a
 /// plan's spill is bounded by the card and not by a short slice.
+#[cfg_attr(not(test), allow(dead_code))]
 fn variable_slice_len(general: usize, c: u32, mix: Mix) -> usize {
+    variable_slice_on(T4_SMS, general, c, mix)
+}
+
+/// [`variable_slice_len`] on a card of `sms` SMs.
+fn variable_slice_on(sms: usize, general: usize, c: u32, mix: Mix) -> usize {
     // A width no plan can take is the geometry's to refuse.
     if !(2..=MAX_WINDOW).contains(&c) {
         return SLICE_LEN;
     }
     if mix.g2 == 0 {
-        return fill_slice_len(general, c, SLICE_LEN, FILL_THREADS);
+        return fill_slice_len(general, c, SLICE_LEN, 2 * fill_grain(sms));
     }
-    let short = fill_slice_len(general, c, SLICE_LEN, G2_FILL_THREADS);
-    let long = fill_slice_len(general, c, FILL_MAX_LEN, G2_FILL_THREADS);
-    if plan_cost_at(c, general, mix, long) <= plan_cost_at(c, general, mix, short) {
+    let short = fill_slice_len(general, c, SLICE_LEN, 3 * fill_grain(sms));
+    let long = fill_slice_len(general, c, FILL_MAX_LEN, 3 * fill_grain(sms));
+    if plan_cost_on(sms, c, general, mix, long) <= plan_cost_on(sms, c, general, mix, short) {
         long
     } else {
         short
@@ -417,6 +442,7 @@ struct Geometry {
 
 impl Geometry {
     /// [`Self::with_shapes`] at the shipped shapes.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(
         n: usize,
         scalar_off: usize,
@@ -477,7 +503,7 @@ impl Geometry {
             fold_len: fold_len(),
             merge_wide_min: merge_wide_min_for(general, slice_len, shapes.wide_span),
             reduce_groups: shapes.reduce_groups.map_or_else(
-                || reduce_groups_for(n_windows, n_buckets),
+                || reduce_groups_on(shapes.sms, n_windows, n_buckets),
                 |g| g.clamp(1, n_buckets),
             ),
             ones_groups: if work == Work::Constant {
@@ -680,8 +706,9 @@ const G2_STEP_FILL_US: f64 = 110.0;
 const DIGIT_US: f64 = 0.000195;
 const SCATTER_US: f64 = 0.00000225;
 
-/// Reduce threads a T4 keeps resident at once; a grid past it runs its chain again.
-const RESIDENT_THREADS: usize = 10240;
+/// Reduce threads a T4 keeps resident at once, 256 an SM; a grid past it runs its chain
+/// again.
+const RESIDENT_THREADS: usize = T4_SMS * 256;
 
 /// The widest window [`window_size_for`] picks. `MAX_WINDOW` is what the kernels can
 /// address; no plan measured faster at 16 than at 15, and it doubles the buckets.
@@ -693,12 +720,13 @@ const MODULUS_TOP: u64 = 0x30644e72e131a029;
 /// Modelled cost in microseconds of one plan over `m` general scalars at width `c`,
 /// shared by `mix` jobs, at the slice length it runs at; see [`window_size_for`] for
 /// the terms.
-fn plan_cost_us(c: u32, m: usize, mix: Mix) -> f64 {
-    plan_cost_at(c, m, mix, slice_len_for(m, c, mix, Work::Variable))
+fn plan_cost_us(sms: usize, c: u32, m: usize, mix: Mix) -> f64 {
+    plan_cost_on(sms, c, m, mix, slice_len_on(sms, m, c, mix, Work::Variable))
 }
 
-/// [`plan_cost_us`] at a given slice length.
-fn plan_cost_at(c: u32, m: usize, mix: Mix, slice_len: usize) -> f64 {
+/// [`plan_cost_us`] at a given slice length, on a card of `sms` SMs: the fills and the
+/// resident threads are the card's, every cost a step or an operation the T4's.
+fn plan_cost_on(sms: usize, c: u32, m: usize, mix: Mix, slice_len: usize) -> f64 {
     let windows = RECODE_BITS.div_ceil(c as usize);
     let buckets = 1usize << (c - 1);
     let entries = (windows * m) as f64;
@@ -706,7 +734,7 @@ fn plan_cost_at(c: u32, m: usize, mix: Mix, slice_len: usize) -> f64 {
     // The reduce as the launch shapes it: `chain` operations a thread, on `threads`.
     // The ladder's doublings run beside its additions, which takes half of the `c - 1`
     // bits off the 14 a thread owed past its segment and the tree.
-    let groups = reduce_groups_for(windows, buckets);
+    let groups = reduce_groups_on(sms, windows, buckets);
     let block = buckets
         .div_ceil(groups)
         .next_power_of_two()
@@ -714,7 +742,7 @@ fn plan_cost_at(c: u32, m: usize, mix: Mix, slice_len: usize) -> f64 {
     let chain = 2 * (buckets / (groups * block)).max(1) + block.trailing_zeros() as usize + 14
         - (c as usize - 1) / 2;
     let threads = windows * groups * block;
-    let reduce_chain = (chain * threads.div_ceil(RESIDENT_THREADS)) as f64;
+    let reduce_chain = (chain * threads.div_ceil(RESIDENT_THREADS * sms / T4_SMS)) as f64;
 
     // The merge's chain is its fattest bucket's. A scalar is below the modulus, so the
     // top window's digits stop at `top`: its buckets hold `m / top` entries each, and
@@ -743,7 +771,7 @@ fn plan_cost_at(c: u32, m: usize, mix: Mix, slice_len: usize) -> f64 {
 
     // The accumulation: `slice_len` steps at what a step costs with this many blocks an
     // SM, and a G1 pass no less than its entries.
-    let grains = (windows * m.max(1).div_ceil(slice_len)).div_ceil(FILL_GRAIN);
+    let grains = (windows * m.max(1).div_ceil(slice_len)).div_ceil(fill_grain(sms));
     let rows = (windows * buckets.min(m)) as f64;
     let partials = (windows * groups) as f64;
     let mut us = (DIGIT_US + SCATTER_US * (buckets as f64).sqrt()) * entries;
@@ -849,14 +877,19 @@ pub fn window_size(m: usize) -> u32 {
 ///
 /// Override with `G16_CUDA_MSM_C` to sweep it.
 pub(crate) fn window_size_for(m: usize, mix: Mix) -> u32 {
+    window_size_on(T4_SMS, m, mix)
+}
+
+/// [`window_size_for`] on a card of `sms` SMs.
+fn window_size_on(sms: usize, m: usize, mix: Mix) -> u32 {
     if let Ok(v) = std::env::var("G16_CUDA_MSM_C") {
         if let Ok(c) = v.parse::<u32>() {
             return c.clamp(2, MAX_WINDOW);
         }
     }
-    let mut best = (3, plan_cost_us(3, m, mix));
+    let mut best = (3, plan_cost_us(sms, 3, m, mix));
     for c in 4..=MODEL_MAX_WINDOW {
-        let us = plan_cost_us(c, m, mix);
+        let us = plan_cost_us(sms, c, m, mix);
         if us < best.1 {
             best = (c, us);
         }
@@ -867,9 +900,15 @@ pub(crate) fn window_size_for(m: usize, mix: Mix) -> u32 {
 /// The width a plan actually runs at: [`CudaMsm::with_window`] when set, else the
 /// model's (and its `G16_CUDA_MSM_C` override) for `general` scalars shared by `mix`
 /// jobs. A constant-work plan's width follows from its length alone.
+#[cfg_attr(not(test), allow(dead_code))]
 fn pick_window(forced: Option<u32>, general: usize, mix: Mix, work: Work) -> u32 {
+    pick_window_on(T4_SMS, forced, general, mix, work)
+}
+
+/// [`pick_window`] on a card of `sms` SMs.
+fn pick_window_on(sms: usize, forced: Option<u32>, general: usize, mix: Mix, work: Work) -> u32 {
     forced.unwrap_or_else(|| match work {
-        Work::Variable => window_size_for(general, mix),
+        Work::Variable => window_size_on(sms, general, mix),
         Work::Constant => constant_window_size(general),
     })
 }
@@ -947,10 +986,16 @@ const ONES_SPT: usize = 32;
 /// partials in 1.4, 2.9 and 5.0. Override with `G16_CUDA_MSM_RG` to sweep it.
 const REDUCE_TARGET_THREADS: usize = 8192;
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn reduce_groups_for(n_windows: usize, n_buckets: usize) -> usize {
+    reduce_groups_on(T4_SMS, n_windows, n_buckets)
+}
+
+/// [`reduce_groups_for`] on a card of `sms` SMs, the thread target scaled to it.
+fn reduce_groups_on(sms: usize, n_windows: usize, n_buckets: usize) -> usize {
     let mut g = 1;
     while n_buckets / (2 * g) >= 2 * REDUCE_TG as usize
-        && n_windows * g * (REDUCE_TG as usize) < REDUCE_TARGET_THREADS
+        && n_windows * g * (REDUCE_TG as usize) < REDUCE_TARGET_THREADS * sms / T4_SMS
     {
         g *= 2;
     }
@@ -1019,10 +1064,15 @@ pub(crate) fn batch_words(
     groups: &[Group],
     window: Option<u32>,
     work: Work,
+    sms: usize,
 ) -> Result<Vec<usize>, ProveError> {
     let mix = Mix::of(groups);
-    let c = pick_window(window, n, mix, work);
-    let g = Geometry::new(n, 0, n, c, slice_len_for(n, c, mix, work), work)?;
+    let c = pick_window_on(sms, window, n, mix, work);
+    let shapes = Shapes {
+        sms,
+        ..Shapes::default()
+    };
+    let g = Geometry::with_shapes(n, 0, n, c, slice_len_on(sms, n, c, mix, work), work, shapes)?;
     let mut words = plan_words(&g)?.to_vec();
     for group in groups {
         words.extend(output_words(&g, group.words())?);
@@ -1166,6 +1216,7 @@ pub(crate) fn resident_scratch(
     h_len: usize,
     chunk: usize,
     window: Option<u32>,
+    sms: usize,
 ) -> Result<Vec<usize>, ProveError> {
     let mut envelope: Vec<usize> = Vec::new();
     for (stage, _, n) in resident_schedule(n_vars, l_len, h_len, chunk)? {
@@ -1173,7 +1224,7 @@ pub(crate) fn resident_scratch(
             Resident::Witness => &[Group::G1, Group::G2, Group::G1],
             Resident::L | Resident::H => &[Group::G1],
         };
-        let mut words = batch_words(n, groups, window, Work::Variable)?;
+        let mut words = batch_words(n, groups, window, Work::Variable, sms)?;
         words.sort_unstable_by(|a, b| b.cmp(a));
         if words.len() > envelope.len() {
             envelope.resize(words.len(), 0);
@@ -1255,6 +1306,8 @@ struct Shapes {
     reduce_groups: Option<usize>,
     /// Bucket rows one scatter launch may cover; see [`scatter_rows_for`].
     scatter_rows: usize,
+    /// The card's SMs, which the fills and thread targets scale by; see [`T4_SMS`].
+    sms: usize,
 }
 
 impl Default for Shapes {
@@ -1264,6 +1317,7 @@ impl Default for Shapes {
             wide_span: MERGE_WIDE_MIN_SPAN,
             reduce_groups: None,
             scatter_rows: scatter_rows_for(L2_BYTES_ASSUMED),
+            sms: T4_SMS,
         }
     }
 }
@@ -1271,8 +1325,8 @@ impl Default for Shapes {
 impl Shapes {
     /// `G16_CUDA_MSM_WIDE`, `G16_CUDA_MSM_RG` and `G16_CUDA_MSM_SCATTER_SPLIT`, each
     /// falling back to the shipped shape; the scatter split's shipped shape follows the
-    /// device's L2 size.
-    fn from_env(l2_bytes: usize) -> Self {
+    /// device's L2 size, the fills its `sms`.
+    fn from_env(l2_bytes: usize, sms: usize) -> Self {
         let num = |name: &str| {
             std::env::var(name)
                 .ok()
@@ -1286,6 +1340,7 @@ impl Shapes {
                 Some(rows) => rows,
                 None => scatter_rows_for(l2_bytes),
             },
+            sms: sms.max(1),
         }
     }
 }
@@ -2411,7 +2466,7 @@ impl CudaMsm {
             memory: cuda.plan_memory(),
             work: Work::Variable,
             window: None,
-            shapes: Shapes::from_env(l2_bytes(&ctx)),
+            shapes: Shapes::from_env(l2_bytes(&ctx), cuda.sm_count().max(1) as usize),
             full_bucket_clear: full_clear_enabled(
                 std::env::var_os("G16_CUDA_MSM_FULL_CLEAR").as_deref(),
             ),
@@ -3881,7 +3936,7 @@ fn geometry_for_metadata(
         scalar_off,
         general,
         c,
-        slice_len_for(sliced, c, mix, work),
+        slice_len_on(shapes.sms, sliced, c, mix, work),
         work,
         shapes,
     )?;
@@ -3917,7 +3972,7 @@ impl<'a> Plan<'a> {
             scalar_off,
             general,
             scalars.index.map(|i| i.span),
-            pick_window(msm.window, general, mix, msm.work),
+            pick_window_on(msm.shapes.sms, msm.window, general, mix, msm.work),
             mix,
             msm.work,
             msm.shapes,
@@ -4354,9 +4409,15 @@ mod tests {
     #[test]
     fn batch_words_counts_one_plan_and_each_job() {
         let n = 1 << 12;
-        let one = batch_words(n, &[Group::G1], None, Work::Variable).unwrap();
-        let three =
-            batch_words(n, &[Group::G1, Group::G2, Group::G1], None, Work::Variable).unwrap();
+        let one = batch_words(n, &[Group::G1], None, Work::Variable, T4_SMS).unwrap();
+        let three = batch_words(
+            n,
+            &[Group::G1, Group::G2, Group::G1],
+            None,
+            Work::Variable,
+            T4_SMS,
+        )
+        .unwrap();
         let geometry = |groups: &[Group]| {
             let c = pick_window(None, n, Mix::of(groups), Work::Variable);
             Geometry::new(
@@ -5469,6 +5530,28 @@ mod tests {
                 cap - slices * SLICE_LEN
             );
         }
+    }
+
+    #[test]
+    fn fills_scale_with_the_card_and_a_t4_keeps_its_own() {
+        assert_eq!(Shapes::default().sms, T4_SMS);
+        assert_eq!(RESIDENT_THREADS, 10240);
+        assert_eq!(FILL_GRAIN, fill_grain(T4_SMS));
+        for general in [2_118, 11_571, 45_393, 90_489, 1 << 18] {
+            for c in [8, 10, 13] {
+                for mix in [Mix::G1, Mix::of(&[Group::G1, Group::G2, Group::G1])] {
+                    let t4 = variable_slice_len(general, c, mix);
+                    assert_eq!(variable_slice_on(T4_SMS, general, c, mix), t4);
+                    // Twice the SMs fill with twice the threads, so never a longer slice.
+                    assert!(variable_slice_on(2 * T4_SMS, general, c, mix) <= t4);
+                }
+            }
+        }
+        assert_eq!(
+            reduce_groups_on(T4_SMS, 20, 4096),
+            reduce_groups_for(20, 4096)
+        );
+        assert_eq!(reduce_groups_on(2 * T4_SMS, 20, 4096), 16);
     }
 
     /// One block a window at the shipped c = 8 (the floor keeps two buckets a thread),
