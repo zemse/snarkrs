@@ -977,6 +977,7 @@ impl CudaStages {
             stream: Arc::clone(&self.stream),
             len: n,
             witness_prefix: Vec::new(),
+            witness_ones: None,
             witness_fold: 0,
             n_vars: self.n_vars,
             reuse: true,
@@ -1063,8 +1064,9 @@ impl CudaStages {
         // what lets it prove the witness it was handed is the one this scratch holds.
         // Neither is read before the MSM stage, so both are computed here, while the
         // device runs what was queued above.
-        let (witness_prefix, witness_fold) = witness_metadata(witness, self.work);
+        let (witness_prefix, witness_ones, witness_fold) = witness_metadata(witness, self.work);
         handle.witness_prefix = witness_prefix;
+        handle.witness_ones = witness_ones;
         handle.witness_fold = witness_fold;
         Ok(handle)
     }
@@ -1136,6 +1138,7 @@ impl CudaStages {
             stream: Arc::clone(&self.stream),
             len: n,
             witness_prefix: Vec::new(),
+            witness_ones: None,
             witness_fold: 0,
             n_vars: self.n_vars,
             reuse: false,
@@ -1630,13 +1633,21 @@ fn witness_fingerprint(witness: &[Fr]) -> u64 {
     fold
 }
 
-fn witness_metadata(witness: &[Fr], work: crate::msm::Work) -> (Vec<u32>, u64) {
+/// The general-scalar prefix, the positions of the ones (`None` under constant work, which
+/// does not classify) and the fingerprint.
+fn witness_metadata(witness: &[Fr], work: crate::msm::Work) -> (Vec<u32>, Option<Vec<u32>>, u64) {
     // Preserve witness_std_for's slice API. These bounds also safely size a
-    // variable MSM, whose ones pass scans independently of the prefix.
-    let prefix = crate::msm::scalar_prefix(witness, work)
-        .unwrap_or_else(|| (0..=witness.len() as u32).collect());
-    (prefix, witness_fingerprint(witness))
+    // variable MSM, whose ones pass then scans every scalar.
+    let (prefix, ones) = match crate::msm::scalar_classes(witness, work) {
+        Some((prefix, ones)) => (prefix, Some(ones)),
+        None => ((0..=witness.len() as u32).collect(), None),
+    };
+    (prefix, ones, witness_fingerprint(witness))
 }
+
+/// [`HHandle::witness_std_claim`]'s answer: the standard-form witness, its general-scalar
+/// prefix and, when it was classified, the positions of its ones.
+pub(crate) type WitnessClaim<'a> = (&'a CudaSlice<u32>, &'a [u32], Option<&'a [u32]>);
 
 /// What [`snarkrs_groth16::HPoly::Device`] carries out of stage 4, under the tag [`TAG`].
 ///
@@ -1656,6 +1667,9 @@ pub struct HHandle {
     /// `witness_prefix[i]` = how many of the first `i` witness scalars are neither 0 nor
     /// 1, or the conservative bound `i` under constant work. Used by [`Self::witness_std_for`].
     witness_prefix: Vec<u32>,
+    /// Ascending positions of the witness scalars equal to 1; `None` under constant work,
+    /// which does not look, so a variable MSM over this witness scans for them.
+    witness_ones: Option<Vec<u32>>,
     /// Order-dependent fold of the witness limbs, the cheap identity check behind
     /// [`Self::witness_std_for`].
     witness_fold: u64,
@@ -1721,19 +1735,24 @@ impl HHandle {
     ) -> Option<(&CudaSlice<u32>, &[u32])> {
         self.witness_std_claim(witness.len())
             .filter(|_| self.holds(witness))
+            .map(|(buf, prefix, _)| (buf, prefix))
     }
 
     /// [`Self::witness_std_for`] without the fold, for the caller that takes it while
     /// the device works: the buffer and prefix of a witness of `len` scalars, to be held
     /// to [`Self::holds`] before anything computed from them is used.
-    pub(crate) fn witness_std_claim(&self, len: usize) -> Option<(&CudaSlice<u32>, &[u32])> {
+    pub(crate) fn witness_std_claim(&self, len: usize) -> Option<WitnessClaim<'_>> {
         if std::env::var("G16_CUDA_WITNESS_REUSE").as_deref() == Ok("0") {
             return None;
         }
         if !self.reuse || len != self.n_vars {
             return None;
         }
-        Some((&self.sc().witness_std, &self.witness_prefix))
+        Some((
+            &self.sc().witness_std,
+            &self.witness_prefix,
+            self.witness_ones.as_deref(),
+        ))
     }
 
     /// Whether `witness` folds to what this handle's `compute_h` was given.
@@ -1807,8 +1826,10 @@ mod tests {
             .fold(0xcbf29ce484222325u64, |fold, limb| {
                 (fold.rotate_left(5) ^ limb).wrapping_mul(0x100000001b3)
             });
-        assert_eq!(variable.1, old_fold);
-        assert_eq!(constant.1, old_fold);
+        assert_eq!(variable.1.as_deref(), Some(&[1u32][..]));
+        assert!(constant.1.is_none());
+        assert_eq!(variable.2, old_fold);
+        assert_eq!(constant.2, old_fold);
         assert_eq!(witness_fingerprint(&[]), 0xcbf29ce484222325u64);
         let mut changed = witness;
         changed.swap(0, 1);

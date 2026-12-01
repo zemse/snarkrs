@@ -345,7 +345,7 @@ struct MsmParams {
     u32 cap;         // entries per window, general count or n under constant work
     u32 scalar_off;  // element offset into the scalar buffer
     u32 base_off;    // element offset into the base buffer
-    u32 ones_groups; // blocks in msm_ones_*
+    u32 ones_groups; // blocks in msm_ones_*; in the digit kernels, whether ones are dropped
     u32 slice_len;   // entries per thread in the segmented accumulation
     u32 slices;      // ceil(cap / slice_len), threads per window there
     u32 dummy_rows;  // constant work: zero-digit rows per window
@@ -435,9 +435,10 @@ extern "C" __global__ void msm_count(const u32* scalars, u32* counts, MsmParams 
     for (u32 i = 0; i < 8u; i++) {
         s[i] = scalars[base + i];
     }
-    // Variable work skips zeros and routes ones to msm_ones_*. Constant work
-    // emits every scalar in every window, including zero digits.
-    if (p.dummy_rows == 0u && (sc_is_zero(s) || sc_is_one(s))) {
+    // Variable work skips zeros and routes ones to msm_ones_*, unless the plan keeps them
+    // as digits (ones_groups 0, a dense vector like H). Constant work emits every scalar
+    // in every window, including zero digits.
+    if (p.dummy_rows == 0u && (sc_is_zero(s) || (p.ones_groups != 0u && sc_is_one(s)))) {
         return;
     }
     for (u32 w = 0; w < p.n_windows; w++) {
@@ -532,7 +533,7 @@ extern "C" __global__ void msm_scatter(const u32* scalars, u32* cursor, MsmEntry
     for (u32 i = 0; i < 8u; i++) {
         s[i] = scalars[base + i];
     }
-    if (p.dummy_rows == 0u && (sc_is_zero(s) || sc_is_one(s))) {
+    if (p.dummy_rows == 0u && (sc_is_zero(s) || (p.ones_groups != 0u && sc_is_one(s)))) {
         return;
     }
     for (u32 w = w_lo; w < w_hi; w++) {
@@ -1550,6 +1551,11 @@ extern "C" __global__ void msm_reduce_g2(const PtG2* buckets, PtG2* window_sums,
 //
 // In variable work this kernel is required: count and scatter drop every scalar
 // equal to 1, so without it those terms are simply missing from the proof.
+//
+// `indexed == 2` is the gather form, the twin of Metal's msm_ones_idx_*: `live` is the
+// job's run of the ascending positions whose scalar the host found to be 1, and `p.n` its
+// length, so every iteration is a real addition and no scalar is loaded. A position there
+// is the scalar buffer's, so its base is `p.scalar_off` back.
 template <typename F>
 __device__ __forceinline__ void msm_ones_impl(const u32* scalars,
                                               const Aff<F>* bases,
@@ -1565,14 +1571,18 @@ __device__ __forceinline__ void msm_ones_impl(const u32* scalars,
     Xyzz<F> acc = pt_zero<F>();
     for (u32 gid = g * tcount + tid; gid < p.n; gid += stride) {
         u32 i = msm_source(live, indexed, gid);
-        u32 s[8];
-        u32 base = (p.scalar_off + i) * 8u;
+        if (indexed == 2u) {
+            i -= p.scalar_off;
+        } else {
+            u32 s[8];
+            u32 base = (p.scalar_off + i) * 8u;
 #pragma unroll
-        for (u32 k = 0; k < 8u; k++) {
-            s[k] = scalars[base + k];
-        }
-        if (!sc_is_one(s)) {
-            continue;
+            for (u32 k = 0; k < 8u; k++) {
+                s[k] = scalars[base + k];
+            }
+            if (!sc_is_one(s)) {
+                continue;
+            }
         }
         acc = pt_madd(acc, bases[p.base_off + i]);
     }

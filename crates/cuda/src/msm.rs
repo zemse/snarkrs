@@ -406,6 +406,9 @@ struct Geometry {
     reduce_groups: usize,
     /// Blocks of the ones scan, 0 under constant work; see [`ones_groups_for`].
     ones_groups: usize,
+    /// Whether the digit pipeline keeps ones as digits, over [`Scalars::dense`] scalars;
+    /// `ones_groups` is then 0.
+    ones_in_buckets: bool,
 }
 
 impl Geometry {
@@ -478,6 +481,7 @@ impl Geometry {
             } else {
                 ones_groups_for(n)
             },
+            ones_in_buckets: false,
         };
         checked_words(g.rows(), G2_WORDS)?;
         checked_words(
@@ -1440,6 +1444,27 @@ const G2_WORDS: usize = core::mem::size_of::<PackedXyzzG2>() / 4;
 const ENTRY_WORDS: usize = core::mem::size_of::<MsmEntry>() / 4;
 const SCALAR_WORDS: usize = core::mem::size_of::<PackedScalar>() / 4;
 
+/// [`scalar_prefix`] and, from the same pass, the ascending positions whose scalar is 1:
+/// the list a job's ones pass gathers its bases through instead of scanning every scalar.
+pub(crate) fn scalar_classes(scalars: &[Fr], work: Work) -> Option<(Vec<u32>, Vec<u32>)> {
+    if work == Work::Constant {
+        return None;
+    }
+    let mut prefix = Vec::with_capacity(scalars.len() + 1);
+    let mut ones = Vec::new();
+    let mut general = 0;
+    prefix.push(0);
+    for (i, s) in scalars.iter().enumerate() {
+        if s.is_one() {
+            ones.push(i as u32);
+        } else if !s.is_zero() {
+            general += 1;
+        }
+        prefix.push(general);
+    }
+    Some((prefix, ones))
+}
+
 pub(crate) fn scalar_prefix(scalars: &[Fr], work: Work) -> Option<Vec<u32>> {
     if work == Work::Constant {
         return None;
@@ -1547,6 +1572,8 @@ impl ScalarBuf {
             len: self.len,
             general_prefix: self.general_prefix.as_deref(),
             index: None,
+            ones: None,
+            dense: false,
         }
     }
 }
@@ -1565,6 +1592,20 @@ pub struct Scalars<'a> {
     general_prefix: Option<&'a [u32]>,
     /// The positions a job over these scalars reads, when not every one; see [`Live`].
     index: Option<Index<'a>>,
+    /// Where the scalars equal to 1 are, when the producer classified them; see [`Ones`].
+    ones: Option<Ones<'a>>,
+    /// Whether ones are rare enough to take a bucket like any digit rather than a pass of
+    /// their own; see [`Scalars::dense`].
+    dense: bool,
+}
+
+/// The ascending positions of a scalar buffer whose scalar is 1, on the host and on the
+/// device. A job's ones pass then adds exactly its ones' bases, read through its run of
+/// the list, instead of loading every scalar of the job to find them.
+#[derive(Clone, Copy)]
+struct Ones<'a> {
+    host: &'a [u32],
+    dev: &'a CudaSlice<u32>,
 }
 
 /// Ascending positions of a base vector that are not the point at infinity, kept on the
@@ -1594,6 +1635,8 @@ struct Index<'a> {
     positions: &'a [u32],
     general: usize,
     span: usize,
+    /// The first position of the run of the vector they were picked from.
+    start: usize,
 }
 
 /// The positions of `infinity` that are false, or `None` when none is true.
@@ -1649,7 +1692,29 @@ impl<'a> Scalars<'a> {
             len,
             general_prefix: None,
             index: None,
+            ones: None,
+            dense: false,
         })
+    }
+
+    /// These scalars with the positions of their ones, `host` on the host and `dev` its
+    /// copy on the device.
+    pub(crate) fn with_ones(self, host: &'a [u32], dev: &'a CudaSlice<u32>) -> Self {
+        Self {
+            ones: Some(Ones { host, dev }),
+            ..self
+        }
+    }
+
+    /// These scalars marked dense, like `H`, whose entries are uniform field elements: a
+    /// variable-work plan over them keeps a one in bucket 1 of window 0 with the other
+    /// digits and has no ones pass, so no ones launch, readback or host sum either. Only
+    /// for an unclassified buffer, whose plan counts every scalar general.
+    pub(crate) fn dense(self) -> Self {
+        Self {
+            dense: self.general_prefix.is_none() && self.index.is_none(),
+            ..self
+        }
     }
 
     /// Like [`Self::device_std`], but with the host-side zero/one classification the
@@ -1697,6 +1762,7 @@ impl<'a> Scalars<'a> {
             positions,
             general,
             span: range.len(),
+            start: range.start,
         };
         let s = Self {
             index: Some(index),
@@ -3075,7 +3141,7 @@ impl CudaMsm {
                 // `h_std`, never `h_mont`. A window digit of a Montgomery representative is
                 // a digit of `a*R mod r`, a different number, and the proof would be wrong
                 // by a factor of R with nothing else to go on.
-                Scalars::device_std(handle.h_std(), h.len())?
+                Scalars::device_std(handle.h_std(), h.len())?.dense()
             }
         };
         let h_upload_us = t0.elapsed().as_micros() as u64;
@@ -3177,13 +3243,27 @@ impl CudaMsm {
         let claim = h
             .device_handle::<HHandle>(TAG)
             .and_then(|hd| Some((hd, hd.witness_std_claim(witness.len())?)));
+        let ones_dev;
         let (out, upload_us) = match claim {
-            Some((hd, (buf, prefix))) => {
-                let w = if self.work == Work::Constant {
-                    Scalars::device_std(buf, witness.len())?
-                } else {
-                    Scalars::device_std_with_prefix(buf, witness.len(), prefix)?
+            Some((hd, (buf, prefix, ones))) => {
+                let w = match ones {
+                    _ if self.work == Work::Constant => Scalars::device_std(buf, witness.len())?,
+                    // A few kilobytes beside the batch, outside the budget it was sized by.
+                    Some(ones) => {
+                        ones_dev = if ones.is_empty() {
+                            self.stream.alloc_zeros::<u32>(1)
+                        } else {
+                            self.stream.clone_htod(ones)
+                        }
+                        .map_err(|e| drv("upload the witness's ones", e))?;
+                        Scalars::device_std_with_prefix(buf, witness.len(), prefix)?
+                            .with_ones(ones, &ones_dev)
+                    }
+                    // A constant-work handle did not look for ones; the ones pass scans.
+                    None => Scalars::device_std_with_prefix(buf, witness.len(), prefix)?,
                 };
+                let ones_bytes = ones.map_or(0, |o| 4 * o.len() as u64);
+                let budget = budget.map(|b| b.saturating_sub(ones_bytes));
                 let mut held = None;
                 let out = run(w, budget, &mut || held = Some(hd.holds(witness)))?;
                 if held.unwrap_or_else(|| hd.holds(witness)) {
@@ -3341,7 +3421,7 @@ impl CudaMsm {
         chunk: usize,
     ) -> Result<MsmOutputs, ProveError> {
         let w = Scalars::device_std(witness_std, self.n_vars)?;
-        let h = Scalars::device_std(h_std, h_len)?;
+        let h = Scalars::device_std(h_std, h_len)?.dense();
         let _plan = self.plan_guard();
         // With an arena the runs are the ones it was sized for. Without one, `chunk` is a cap
         // and a device with less free cuts shorter runs.
@@ -3705,18 +3785,26 @@ impl CudaMsm {
         };
         let (ones, (bases, ..)) = (&self.k.group(job.group()).ones, job.bases());
         let cfg = ones.cfg_blocks(out.ones_groups, REDUCE_TG);
-        let (live, indexed) = self.live_arg(p);
+        let mut params = *params;
+        let (live, indexed) = match (&out.ones_run, job.scalars().0.ones) {
+            (Some(run), Some(list)) => {
+                params.n = run.len() as u32;
+                (list.dev.slice(run.clone()), 2)
+            }
+            _ => self.live_arg(p),
+        };
         let mut lb = self.stream.launch_builder(&ones.f);
         lb.arg(p.scalars)
             .arg(bases)
             .arg(ones_out)
-            .arg(params)
+            .arg(&params)
             .arg(&live)
             .arg(&indexed);
         // SAFETY: six parameters in order; the grid is exactly `ones_groups` blocks, which
         // is what `blockIdx.x` indexes into `ones`, and the grid-stride loop is bounded by
         // `p.n`, itself bounds checked against both the scalar and the base vector, through
-        // the index when there is one, whose run holds `n` positions.
+        // the index when there is one, whose run holds `n` positions. A gather run holds
+        // `p.n` positions, each inside the job's checked range.
         unsafe { lb.launch(cfg) }.map_err(|e| drv("launch msm_ones", e))?;
         #[cfg(test)]
         self.activity.ones_launches.fetch_add(1, Ordering::Relaxed);
@@ -3798,7 +3886,7 @@ impl<'a> Plan<'a> {
         } else {
             scalars.general_in(&(scalar_off..scalar_off + n))
         };
-        geometry_for_metadata(
+        let mut g = geometry_for_metadata(
             n,
             scalar_off,
             general,
@@ -3807,7 +3895,13 @@ impl<'a> Plan<'a> {
             mix,
             msm.work,
             msm.shapes,
-        )
+        )?;
+        // Every scalar of a dense buffer counts as general, so the entries hold its ones.
+        if msm.work == Work::Variable && scalars.dense && general == n {
+            g.ones_in_buckets = true;
+            g.ones_groups = 0;
+        }
+        Ok(g)
     }
 
     fn new(
@@ -3843,7 +3937,9 @@ impl Geometry {
             cap: self.cap as u32,
             scalar_off: self.scalar_off as u32,
             base_off: 0,
-            ones_groups: 0,
+            // The digit kernels read this as whether they drop ones; the point kernels
+            // get the job's block count in its place.
+            ones_groups: if self.ones_in_buckets { 0 } else { 1 },
             slice_len: self.slice_len as u32,
             slices: self.slices as u32,
             dummy_rows: self.dummy_rows as u32,
@@ -3871,6 +3967,9 @@ struct Outputs {
     ones: Option<CudaSlice<u32>>,
     folds: Vec<FoldScratch>,
     ones_groups: usize,
+    /// The job's run of its scalars' [`Ones`] list, which its ones pass gathers through,
+    /// or `None` when that pass scans every scalar.
+    ones_run: Option<Range<usize>>,
     base_off: usize,
     group: Group,
 }
@@ -3879,7 +3978,26 @@ impl Outputs {
     fn new(msm: &CudaMsm, job: &Job<'_>, plan: &Plan<'_>) -> Result<Self, ProveError> {
         let (group, (_, _, base_off)) = (job.group(), job.bases());
         let point_words = group.words();
-        let ones_groups = plan.ones_groups;
+        let (scalars, soff, n) = job.scalars();
+        // Under an index the positions are the vector's own, in the run it was picked from,
+        // and none past its last live one has a base to add.
+        let range = match scalars.index {
+            Some(i) => i.start..i.positions.last().map_or(i.start, |&p| p as usize + 1),
+            None => soff..soff + n,
+        };
+        let ones_run = match scalars.ones {
+            Some(ones) if plan.ones_groups != 0 && plan.dummy_rows == 0 => {
+                let lo = ones.host.partition_point(|&p| (p as usize) < range.start);
+                let hi = ones.host.partition_point(|&p| (p as usize) < range.end);
+                Some(lo..hi)
+            }
+            _ => None,
+        };
+        let ones_groups = match &ones_run {
+            Some(r) if r.is_empty() => 0,
+            Some(r) => ones_groups_for(r.len()),
+            None => plan.ones_groups,
+        };
         let rows = plan.rows();
         let mut folds = Vec::new();
         for params in plan.fold_levels() {
@@ -3910,6 +4028,7 @@ impl Outputs {
             },
             folds,
             ones_groups,
+            ones_run,
             base_off,
             group,
         })
@@ -4804,8 +4923,10 @@ mod tests {
             .collect();
         assert_eq!(fold_names, ["slots", "groups", "len", "last"]);
         assert_eq!(
-            src.matches("p.dummy_rows == 0u && (sc_is_zero(s) || sc_is_one(s))")
-                .count(),
+            src.matches(
+                "p.dummy_rows == 0u && (sc_is_zero(s) || (p.ones_groups != 0u && sc_is_one(s)))"
+            )
+            .count(),
             2
         );
         assert_eq!(src.matches("row = msm_dummy_row(p, w, gid);").count(), 2);
