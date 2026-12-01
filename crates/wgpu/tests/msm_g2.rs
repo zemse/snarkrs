@@ -52,7 +52,7 @@ mod gpulock;
 
 use common::{
     argmin, exclusive, fill, general_count, general_scalars, median, read_bytes, read_words,
-    storage_words, submit_sealed, time_sealed, witness_shaped, SENTINEL,
+    storage_words, submit_sealed, time_sealed_tries, witness_shaped, SENTINEL,
 };
 
 // ---------------------------------------------------------------------------
@@ -708,8 +708,9 @@ impl Bench {
         }
     }
 
-    /// Microseconds per repetition of `what`, submit cost differenced out.
-    fn time(&self, p: &MsmPointsG2, slice_len: u32, reps: u32, what: Stage) -> f64 {
+    /// Microseconds per repetition of `what`, submit cost differenced out. `split` puts
+    /// each repetition in a submission of its own.
+    fn time(&self, p: &MsmPointsG2, slice_len: u32, reps: u32, what: Stage, split: bool) -> f64 {
         let b = floor();
         let pplan =
             PointPlan::with_slice_len(&self.dplan, 0, p.workgroups().tg, p.curve(), slice_len)
@@ -733,7 +734,8 @@ impl Bench {
             .expect("bind");
 
         let once = |n: u32| -> f64 {
-            time_sealed(b, "bench", |pass| {
+            // Eight tries a submission when split: see `Self::time_each`.
+            time_sealed_tries(b, "bench", if split { 8 } else { 4 }, |pass| {
                 // Setup, and only as much of it as the timed kernel needs. Giving every case
                 // the whole five-kernel stage costs 249 ms of baseline, and differencing a
                 // 4-microsecond kernel against that reports zero, which is exactly what the
@@ -784,6 +786,11 @@ impl Bench {
         // Warm, then difference `reps` extra repetitions against zero extra.
         let _ = once(0);
         let base = once(0);
+        if split {
+            // One repetition a submission, the median of `reps`: see `Self::time_each`.
+            let per: Vec<f64> = (0..reps).map(|_| (once(1) - base).max(0.0)).collect();
+            return median(per);
+        }
         let full = once(reps);
         ((full - base) / reps as f64).max(0.0)
     }
@@ -794,6 +801,14 @@ impl Bench {
     /// For sweeps, as `tests/msm_g1.rs` has it: the GPU lock keeps out other timing tests and
     /// nothing else, so case after case, whichever cases meet the load read slow.
     /// Interleaved, every case samples the same spells.
+    ///
+    /// `msm_segmented_g2` is timed one repetition a submission. Its pass is 30 to 220 ms
+    /// a repetition, so four in one submission ran up to a second, and on a quiet Mac
+    /// (load 3.5) macOS aborted that submission for impacting interactivity four times
+    /// running in two of three runs, which failed the sweep at no fault of the kernel. One
+    /// repetition a submission still meets aborts, so it gets eight tries rather than four;
+    /// an aborted try is thrown away, not timed. The submit and the fence are differenced
+    /// out of each repetition alike.
     fn time_each(
         &self,
         cases: &[(&MsmPointsG2, u32)],
@@ -801,10 +816,11 @@ impl Bench {
         what: Stage,
         rounds: u32,
     ) -> Vec<f64> {
+        let split = matches!(what, Stage::Segmented);
         let mut samples = vec![Vec::new(); cases.len()];
         for _ in 0..rounds {
             for (&(p, slice_len), s) in cases.iter().zip(&mut samples) {
-                s.push(self.time(p, slice_len, reps, what));
+                s.push(self.time(p, slice_len, reps, what, split));
             }
         }
         samples.into_iter().map(median).collect()

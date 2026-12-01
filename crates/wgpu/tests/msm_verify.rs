@@ -1043,7 +1043,12 @@ fn walk_g1(n: usize, rng: &mut impl Rng) -> Vec<G1Affine> {
 /// model now prices the slice it will run at, see `snarkrs_wgpu::window_size_for`.
 ///
 /// The assertion is 10% and not "is the best", because neighbouring widths can sit within a
-/// few percent of each other, inside the noise of a three-sample median.
+/// few percent of each other, inside the noise of the median.
+///
+/// Rounds interleave the widths, a warm-up round first, and the median is of six rounds:
+/// with three samples a width at a time, m = 18002 once read 19 to 72 ms across widths with
+/// no order (c = 10 at 18.9, c = 11 at 71.7, c = 13 at 19.5), a spell of load landing on
+/// whichever widths ran in it.
 #[test]
 fn the_window_width_the_cost_model_picks_is_within_ten_percent_of_the_measured_best() {
     use std::time::Instant;
@@ -1059,9 +1064,11 @@ fn the_window_width_the_cost_model_picks_is_within_ten_percent_of_the_measured_b
         let mut line = String::new();
         let mut best = (f64::MAX, 0u32);
         let mut at_pick = f64::MAX;
-        for c in 8u32..=14 {
-            let mut ts = Vec::new();
-            for _ in 0..3 {
+        const ROUNDS: usize = 6;
+        let widths = 8u32..=14;
+        let mut samples: Vec<Vec<f64>> = vec![Vec::new(); widths.clone().count()];
+        for round in 0..=ROUNDS {
+            for (c, ts) in widths.clone().zip(&mut samples) {
                 let t = Instant::now();
                 let run = run_msm_words!(
                     digits(),
@@ -1076,10 +1083,14 @@ fn the_window_width_the_cost_model_picks_is_within_ten_percent_of_the_measured_b
                     None
                 );
                 let _ = std::hint::black_box(run.result);
-                ts.push(t.elapsed().as_secs_f64() * 1e3);
+                if round > 0 {
+                    ts.push(t.elapsed().as_secs_f64() * 1e3);
+                }
             }
+        }
+        for (c, mut ts) in widths.zip(samples) {
             ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let med = ts[1];
+            let med = (ts[ROUNDS / 2 - 1] + ts[ROUNDS / 2]) / 2.0;
             line.push_str(&format!("  c={c} {med:.1}"));
             if med < best.0 {
                 best = (med, c);

@@ -109,8 +109,19 @@ pub fn time_sealed(
     what: &str,
     encode: impl Fn(&mut wgpu::ComputePass<'_>),
 ) -> f64 {
+    time_sealed_tries(b, what, 4, encode)
+}
+
+/// [`time_sealed`] with `tries` attempts. An aborted attempt is discarded, never timed, so
+/// more of them only make a sweep of passes macOS often aborts finish rather than fail.
+pub fn time_sealed_tries(
+    b: &WgpuBackend,
+    what: &str,
+    tries: u32,
+    encode: impl Fn(&mut wgpu::ComputePass<'_>),
+) -> f64 {
     let seal = Seal::new(b, "msm bench seal").expect("seal");
-    for attempt in 1..=4 {
+    for attempt in 1..=tries {
         let mut enc = b.device().create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -127,8 +138,8 @@ pub fn time_sealed(
         assert!(b.take_error().is_none(), "device error during {what}");
         match pollster::block_on(seal.verify(sealed)) {
             Ok(()) => return us,
-            Err(e) if is_aborted(&e) && attempt < 4 => {
-                eprintln!("{what}: {e}; attempt {attempt} of 4");
+            Err(e) if is_aborted(&e) && attempt < tries => {
+                eprintln!("{what}: {e}; attempt {attempt} of {tries}");
             }
             Err(e) => panic!("{what}: {e}"),
         }
