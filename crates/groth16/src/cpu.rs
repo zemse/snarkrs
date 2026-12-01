@@ -45,6 +45,7 @@ impl Backend for CpuBackend {
     }
     fn prepare(&self, pk: ProvingKey) -> Result<Box<dyn PreparedCircuit>, ProveError> {
         let mut circuit = CpuCircuit::new(pk)?;
+        circuit.constant_work = self.constant_work;
         circuit.msm.constant_work = self.constant_work;
         Ok(Box::new(circuit))
     }
@@ -63,6 +64,9 @@ pub struct CpuCircuit {
     /// a fresh one would rebuild the size/2 table on every one of the six transforms.
     ntt: CpuNtt,
     msm: CpuMsm,
+    /// Stage 0 multiplies every term, with no zero or one shortcut, as Metal's gather does
+    /// under `Work::Constant`. The MSMs read their own copy in `msm`.
+    constant_work: bool,
 }
 
 impl CpuCircuit {
@@ -118,6 +122,7 @@ impl CpuCircuit {
             coset_shift_inv: coset_shift.inverse().expect("a root of unity is nonzero"),
             ntt: CpuNtt::new(),
             msm: CpuMsm::new(),
+            constant_work: false,
         })
     }
 
@@ -138,11 +143,23 @@ impl CpuCircuit {
     /// the C matrix out of section 4 before writing it, which is why stage 0 computes C
     /// rather than gathering it.
     pub fn gather(&self, matrix: Matrix, witness: &[Fr]) -> Vec<Fr> {
+        self.gather_with(matrix, witness, |v, w| v * w)
+    }
+
+    /// [`CpuCircuit::gather`] with the multiply passed in, so a test can count the terms
+    /// that reach it.
+    fn gather_with(
+        &self,
+        matrix: Matrix,
+        witness: &[Fr],
+        mul: impl Fn(Fr, Fr) -> Fr + Sync,
+    ) -> Vec<Fr> {
         let m = matrix.index();
         let row_ptr = &self.pk.coeffs.row_ptr[m];
         let signal = &self.pk.coeffs.signal[m];
         let value_id = &self.pk.coeffs.value_id[m];
         let values = &self.pk.coeffs.values;
+        let skip_trivial = !self.constant_work;
 
         (0..self.domain.size())
             .into_par_iter()
@@ -156,17 +173,19 @@ impl CpuCircuit {
                     // value that is neither 0 nor 1), and a limb compare is far cheaper
                     // than the Montgomery multiply it skips. Exact either way: adding
                     // zero and multiplying by one are both bit-identical to the slow
-                    // path.
+                    // path. Off under constant work, where the skip is the leak.
                     let w = witness[signal[k] as usize];
-                    if w.is_zero() {
-                        continue;
-                    }
                     let v = values[value_id[k] as usize];
-                    if w.is_one() {
-                        acc += v;
-                    } else {
-                        acc += v * w;
+                    if skip_trivial {
+                        if w.is_zero() {
+                            continue;
+                        }
+                        if w.is_one() {
+                            acc += v;
+                            continue;
+                        }
                     }
+                    acc += mul(v, w);
                 }
                 acc
             })
@@ -903,6 +922,39 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(circuit.gather(matrix, &witness), want);
+            }
+        }
+    }
+
+    /// Under constant work every nonzero of both matrices reaches the multiply, whatever the
+    /// witness, and the result is the variable gather's. Counts terms, not time.
+    #[test]
+    fn constant_work_gather_matches_and_multiplies_every_term() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
+            return;
+        };
+        let variable = CpuCircuit::new(pk).unwrap();
+        let mut constant = CpuCircuit::new(pk2).unwrap();
+        constant.constant_work = true;
+        let n = variable.n_vars();
+        let mut rng = ark_std::test_rng();
+        let witnesses = [
+            vec![Fr::zero(); n],
+            vec![Fr::one(); n],
+            (0..n).map(|i| Fr::from((i % 2) as u64)).collect(),
+            (0..n).map(|_| Fr::rand(&mut rng)).collect::<Vec<_>>(),
+        ];
+        for witness in &witnesses {
+            for matrix in Matrix::BOTH {
+                let nnz = *variable.pk.coeffs.row_ptr[matrix.index()].last().unwrap() as usize;
+                let terms = AtomicUsize::new(0);
+                let got = constant.gather_with(matrix, witness, |v, w| {
+                    terms.fetch_add(1, Ordering::Relaxed);
+                    v * w
+                });
+                assert_eq!(got, variable.gather(matrix, witness));
+                assert_eq!(terms.into_inner(), nnz);
             }
         }
     }
