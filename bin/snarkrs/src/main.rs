@@ -1664,7 +1664,8 @@ enum WitnessFrom<'a> {
     /// A `.wtns`, as `groth16 prove` takes it.
     File(&'a Path),
     /// Computed in this process, as `groth16 fullprove` does. Called once the process can
-    /// no longer dump core, and before the key is loaded, so a bad input fails fast.
+    /// no longer dump core, while the key loads beside it; a bad input is reported ahead
+    /// of anything wrong with the key.
     Generate(Box<dyn FnOnce() -> Result<Vec<Fr>> + 'a>),
 }
 
@@ -1711,11 +1712,21 @@ fn run_prove(
     // runs no destructor, so nothing below gets to scrub it, and a core file would write it
     // to disk.
     no_core_dumps();
-    let (generated, witness) = match witness {
-        WitnessFrom::File(path) => (None, Some(path)),
-        WitnessFrom::Generate(generate) => (Some(Scrubbed(generate()?)), None),
+    let load = || ProvingKey::load(zkey).with_context(|| format!("loading {}", zkey.display()));
+    let (generated, witness, pk) = match witness {
+        WitnessFrom::File(path) => (None, Some(path), load()?),
+        // The key loads on a second thread while the witness is computed on this one: the
+        // wasm calculator runs single threaded, so the load's parallel decode has the rest
+        // of the machine. A witness error still wins, once the load has been waited out.
+        WitnessFrom::Generate(generate) => {
+            let (w, pk) = std::thread::scope(|s| {
+                let pk = s.spawn(load);
+                let w = generate().map(Scrubbed);
+                (w, pk.join().expect("the key load does not panic"))
+            });
+            (Some(w?), None, pk?)
+        }
     };
-    let pk = ProvingKey::load(zkey).with_context(|| format!("loading {}", zkey.display()))?;
     let n_public = pk.n_public;
     // `n_public` comes from the zkey and decides how much of the witness is written to
     // public.json. A key that overstates it publishes private wires, and its own vk agrees

@@ -85,21 +85,114 @@ impl std::fmt::Display for Thrown {
 
 impl std::error::Error for Thrown {}
 
+/// `wasm` compiled, or the code an earlier run compiled from the same bytes, from the
+/// cache [`cache_dir`] names. A 10 MB circuit wasm is seconds of Cranelift on every run
+/// without it.
+fn compile(
+    engine: &Engine,
+    wasm: &[u8],
+    cache: Option<&std::path::Path>,
+) -> Result<Module, WitnessError> {
+    let cached = cache.map(|dir| dir.join(format!("{}.cwasm", cache_key(wasm))));
+    if let Some(path) = cached.as_deref().filter(|p| p.is_file()) {
+        // SAFETY: `deserialize_file` trusts the file to be wasmtime's own output, and it is:
+        // `store` wrote it, into a directory nobody else can write, under a hash of the
+        // wasm it was compiled from. wasmtime refuses a file from another version or
+        // configuration, and that falls through to compiling.
+        if let Ok(m) = unsafe { Module::deserialize_file(engine, path) } {
+            return Ok(m);
+        }
+    }
+    // `**` with the exponent's zero top bytes skipped (see pow.rs). Should the rewritten
+    // module fail to compile, the one as given is what runs.
+    let trimmed = crate::pow::trim_exponent(wasm).and_then(|w| Module::new(engine, w).ok());
+    let module = match trimmed {
+        Some(m) => m,
+        None => Module::new(engine, wasm)
+            .map_err(|e| WitnessError::Wasm(format!("CompileError: {e:#}")))?,
+    };
+    if let Some(path) = cached {
+        store(&module, &path);
+    }
+    Ok(module)
+}
+
+/// Bumped when what [`compile`] makes of the same bytes changes, such as pow.rs's rewrite,
+/// so a cache an older build wrote is not read back.
+const CACHE_FORMAT: &str = "1";
+
+/// Two 64-bit FNV-style lanes over the format, this crate's version and the wasm, and the
+/// wasm's length: the same key shape as snarkrs-cuda's PTX cache. It will not collide by
+/// accident; it is no defence against a wasm crafted to collide with one already cached,
+/// which would run the cached circuit's module instead, still in the sandbox, and whose
+/// wrong witness `prove`'s self-verify refuses.
+fn cache_key(wasm: &[u8]) -> String {
+    let mut lo: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut hi: u64 = 0x9e37_79b9_7f4a_7c15;
+    let tag = format!("{CACHE_FORMAT}|{}|", env!("CARGO_PKG_VERSION"));
+    for b in tag.as_bytes().iter().chain(wasm) {
+        lo ^= u64::from(*b);
+        lo = lo.wrapping_mul(0x0000_0100_0000_01b3);
+        hi = hi.rotate_left(7) ^ lo;
+        hi = hi.wrapping_mul(0x8864_3f65_ef0d_9b1d);
+    }
+    format!("{lo:016x}{hi:016x}-{}", wasm.len())
+}
+
+/// `$G16_WASM_CACHE`, else `$XDG_CACHE_HOME/snarkrs-wasm`, else `$HOME/.cache/snarkrs-wasm`.
+/// `G16_WASM_CACHE=0` turns the cache off. `None` also when the directory cannot be made
+/// private to this user, since whoever can write to it can run code in this process.
+fn cache_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let dir = match std::env::var_os("G16_WASM_CACHE") {
+        Some(v) if v == "0" => return None,
+        Some(v) => PathBuf::from(v),
+        None => std::env::var_os("XDG_CACHE_HOME")
+            .map(|c| PathBuf::from(c).join("snarkrs-wasm"))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/snarkrs-wasm"))
+            })?,
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(&dir).ok()?.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// Best effort: a cache that cannot be written costs the next run a compile, nothing more.
+/// Written beside its final name and renamed, so a concurrent run never reads half a file.
+fn store(module: &Module, path: &std::path::Path) {
+    let Ok(bytes) = module.serialize() else {
+        return;
+    };
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 impl WitnessCalculator {
     /// Compile a circom 2 `circuit.wasm`. A circom 1 module, or a module that imports
     /// anything circom 2 does not, is refused here rather than at the first witness.
     pub fn new(wasm: &[u8]) -> Result<Self, WitnessError> {
+        Self::compiled(wasm, cache_dir().as_deref())
+    }
+
+    /// [`WitnessCalculator::new`] with the compiled-module cache in `cache`, or none.
+    fn compiled(wasm: &[u8], cache: Option<&std::path::Path>) -> Result<Self, WitnessError> {
         // wasmtime's defaults: bounds-checked linear memory behind guard pages, no fuel, no
         // WASI. The module gets the host functions below and nothing else.
         let engine = Engine::new(&Config::new()).map_err(wasm_err)?;
-        // `**` with the exponent's zero top bytes skipped (see pow.rs). Should the rewritten
-        // module fail to compile, the one as given is what runs.
-        let trimmed = crate::pow::trim_exponent(wasm).and_then(|w| Module::new(&engine, w).ok());
-        let module = match trimmed {
-            Some(m) => m,
-            None => Module::new(&engine, wasm)
-                .map_err(|e| WitnessError::Wasm(format!("CompileError: {e:#}")))?,
-        };
+        let module = compile(&engine, wasm, cache)?;
 
         if module.get_export("getVersion").is_none() {
             let circom1 = module.get_export("getNVars").is_some();
@@ -517,5 +610,45 @@ fn call_err(e: wasmtime::Error, in_set_input: bool) -> WitnessError {
     match e.downcast_ref::<wasmtime::Trap>() {
         Some(trap) => WitnessError::Wasm(format!("{wrap}RuntimeError: {trap}")),
         None => WitnessError::Wasm(format!("{wrap}{e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cold cache, a warm one and a corrupt entry all compute the uncached witness, and
+    /// the corrupt entry is replaced.
+    #[test]
+    fn the_compile_cache_gives_the_same_witness() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts");
+        let dir = root.join("tiny_mul");
+        let wasm = dir.join("circuit_js/circuit.wasm");
+        let Ok(bytes) = std::fs::read(&wasm) else {
+            eprintln!("SKIPPED: missing {}", wasm.display());
+            return;
+        };
+        let input = Input::from_json_str(&std::fs::read_to_string(dir.join("input.json")).unwrap())
+            .unwrap();
+        let cache = std::env::temp_dir().join(format!("snarkrs-wasm-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(&cache).unwrap();
+        let entry = cache.join(format!("{}.cwasm", cache_key(&bytes)));
+        let want = WitnessCalculator::compiled(&bytes, None)
+            .unwrap()
+            .calculate(&input)
+            .unwrap();
+        for case in ["cold", "warm", "corrupt"] {
+            if case == "corrupt" {
+                std::fs::write(&entry, b"not a module").unwrap();
+            }
+            let got = WitnessCalculator::compiled(&bytes, Some(&cache))
+                .unwrap()
+                .calculate(&input)
+                .unwrap();
+            assert_eq!(got, want, "{case}");
+            assert!(std::fs::metadata(&entry).unwrap().len() > 64, "{case}");
+        }
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 }
