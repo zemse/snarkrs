@@ -79,6 +79,9 @@ web-time = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu = { version = "30.0.1", features = ["wgsl"] }
+# B in G2 on the CPU beside the device, natively (`backend::cpu_g2_pool`), as
+# snarkrs-metal does. Not on wasm, where there is one thread to run it on.
+snarkrs-msm.workspace = true
 # `src/backend.rs` only. `snarkrs_groth16::PreparedCircuit` is a synchronous trait and every wgpu
 # readback is asynchronous, so something has to block; on native `pollster::block_on` blocks
 # a thread while `device.poll` drives the queue, which is what the readback needs. It is in
@@ -149,8 +152,8 @@ snarkrs-ntt.workspace = true
 num-bigint.workspace = true
 num-traits = "0.2"
 # `snarkrs-msm`'s CPU Pippenger is the oracle U10's G2 MSM is checked against, elementwise, on
-# every shape. Deliberately not a runtime dependency: the point of this backend is that the
-# device does the MSM.
+# every shape. A runtime dependency natively too, for B in G2 beside the device; never on
+# wasm.
 snarkrs-msm.workspace = true
 # snarkrs-groth16 (the stage 0 oracle and the artifact loader), snarkrs-formats and snarkrs-field are all in
 # [dependencies] now, and dev targets inherit those, so they are not repeated here.

@@ -1025,8 +1025,9 @@ fn a_whole_proof_submits_once_for_h_then_per_msm_slab_and_the_readback_is_bounde
         }
 
         let read = prover.msm().last_readback_bytes();
+        // B in G2 is the CPU's beside the device unless the prover keeps it on the GPU.
         assert!(
-            g1 >= 4 && g2 >= 1,
+            g1 >= 4 && (g2 >= 1 || prover.b_g2_on_cpu()),
             "{}: {g1} G1 and {g2} G2 sub-MSMs",
             a.name
         );

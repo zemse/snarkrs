@@ -40,8 +40,11 @@
 //! # There is no CPU fallback, and no size gate
 //!
 //! Every stage runs on the device and every one is checked against the CPU backend element by
-//! element, so `WgpuCircuit::backend_name` can honestly say "wgpu" for the whole proof.
-//! There is deliberately no "small circuits go to the CPU" gate either, for the reason
+//! element, so `WgpuCircuit::backend_name` can honestly say "wgpu" for the whole proof. The
+//! one split is planned, not a fallback: natively, on an adapter that is not a discrete GPU,
+//! B in G2 runs on the CPU beside the device (`cpu_g2_pool`), as `snarkrs-metal` runs its
+//! own, and `G16_WGPU_CPU_G2=0` keeps it on the device. There is deliberately no "small
+//! circuits go to the CPU" gate either, for the reason
 //! `snarkrs-metal` gives: a gate that quietly ran the other backend would make
 //! `snarkrs groth16 prove --backend wgpu` report a number that belongs to somebody else.
 //! The crossover is a measurement to publish, and `tests/proof.rs` publishes it.
@@ -61,6 +64,8 @@ use crate::device::{bad, WgpuBackend};
 use crate::msm::Work;
 use crate::readback::Seal;
 use crate::stages::{HStages, WgpuHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use snarkrs_msm::{CpuMsm, MsmBackend};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::readback::is_aborted;
@@ -100,6 +105,10 @@ pub struct WgpuProver {
     device: Arc<WgpuBackend>,
     msm: Arc<MsmBatch>,
     work: Work,
+    /// The pool B in G2 runs on beside the device, or `None` to run it on the device. See
+    /// `cpu_g2_pool`.
+    #[cfg(not(target_arch = "wasm32"))]
+    cpu_g2: Option<Arc<rayon::ThreadPool>>,
 }
 
 impl WgpuProver {
@@ -192,6 +201,8 @@ impl WgpuProver {
             );
         }
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            cpu_g2: cpu_g2_pool(&device)?,
             device,
             msm: Arc::new(msm),
             work,
@@ -204,6 +215,13 @@ impl WgpuProver {
 
     pub fn work(&self) -> Work {
         self.work
+    }
+
+    /// Whether [`PreparedCircuit::h_and_msms`] runs B in G2 on the CPU beside the device,
+    /// which leaves the MSM batch of a proof one G2 job short.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn b_g2_on_cpu(&self) -> bool {
+        self.cpu_g2.is_some()
     }
 
     /// The shared MSM pipelines, for a report. `tests/proof.rs` reads
@@ -231,6 +249,7 @@ impl Backend for WgpuProver {
             pk,
             self.work,
         )?;
+        circuit.cpu_g2 = self.cpu_g2.clone();
         // The key lands in a sealed submission of its own, and one the GPU cut short is
         // uploaded again: see `WgpuCircuit::key_landed`.
         let mut first = true;
@@ -280,6 +299,10 @@ pub struct WgpuCircuit {
     work: Work,
     /// Set by [`Self::release_host_key`].
     host_released: bool,
+    /// Where [`PreparedCircuit::h_and_msms`] runs B in G2 beside the device; see
+    /// `cpu_g2_pool`. The host keeps `pk.b_g2_query` when it is set.
+    #[cfg(not(target_arch = "wasm32"))]
+    cpu_g2: Option<Arc<rayon::ThreadPool>>,
 }
 
 impl WgpuCircuit {
@@ -356,6 +379,8 @@ impl WgpuCircuit {
             cost,
             work,
             host_released: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            cpu_g2: None,
         })
     }
 
@@ -513,7 +538,13 @@ impl WgpuCircuit {
         release(values);
         release(std::mem::take(&mut pk.a_query));
         release(std::mem::take(&mut pk.b_g1_query));
-        release(std::mem::take(&mut pk.b_g2_query));
+        #[cfg(not(target_arch = "wasm32"))]
+        let keep_b_g2 = self.cpu_g2.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let keep_b_g2 = false;
+        if !keep_b_g2 {
+            release(std::mem::take(&mut pk.b_g2_query));
+        }
         release(std::mem::take(&mut pk.l_query));
         release(std::mem::take(&mut pk.h_query));
         self.host_released = true;
@@ -704,7 +735,8 @@ fn live_in(n: usize, live: &(Option<Live>, Option<Live>)) -> Vec<u8> {
 impl PreparedCircuit for WgpuCircuit {
     /// Always [`crate::stages::TAG`] ("wgpu"), and that is a claim about what ran: no stage
     /// in this backend has a CPU fallback, so the name cannot be describing a proof the CPU
-    /// did.
+    /// did. B in G2 beside the device (`cpu_g2_pool`) is part of the schedule, not a
+    /// fallback.
     fn backend_name(&self) -> &'static str {
         crate::stages::TAG
     }
@@ -746,6 +778,86 @@ impl PreparedCircuit for WgpuCircuit {
         let _gpu = self.device.exclusive();
         pollster::block_on(self.h_to_host_async(h))
     }
+
+    /// Stages 0 to 9 with B in G2 on `cpu_g2_pool`'s threads while the device runs
+    /// everything else, from the start of stage 0: B in G2 reads only the witness. The
+    /// other four MSMs and `H` are the device's as in [`Self::msms`]. Without the pool,
+    /// the default sequence.
+    ///
+    /// `msm_us` is the device's MSM section plus however long it then waited for the
+    /// threads. The answer is the CPU backend's own `msm_g2`, so the proof is the same
+    /// bit for bit (`cpu_and_wgpu_proofs_are_bit_identical_at_pinned_blinders`).
+    fn h_and_msms(&self, witness: &[Fr], t: &mut StageTimings) -> Result<MsmOutputs, ProveError> {
+        let Some(pool) = &self.cpu_g2 else {
+            let h = self.compute_h(witness, t)?;
+            return self.msms(witness, &h, t);
+        };
+        self.check_witness(witness)?;
+        let bases = &self.pk.b_g2_query;
+        if bases.len() != witness.len() {
+            return Err(bad(format!(
+                "the host B-G2 query holds {} bases for {} witness entries",
+                bases.len(),
+                witness.len()
+            )));
+        }
+        std::thread::scope(|s| {
+            let cpu = s.spawn(|| {
+                pool.install(|| match self.work {
+                    Work::Constant => CpuMsm::constant_work().msm_g2(bases, witness),
+                    Work::Variable => CpuMsm::new().msm_g2(bases, witness),
+                })
+            });
+            let gpu = self.compute_h(witness, t).and_then(|h| {
+                let _gpu = self.device.exclusive();
+                pollster::block_on(self.msms_on_device(witness, &h, self.work, false, t))
+            });
+            let wait = Instant::now();
+            let b_g2 = cpu.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            let mut out = gpu?;
+            t.msm_us += wait.elapsed().as_micros() as u64;
+            out.b_g2 = b_g2;
+            Ok(out)
+        })
+    }
+}
+
+/// The pool [`PreparedCircuit::h_and_msms`] runs B in G2 on, or `None` to keep it on the
+/// device. `G16_WGPU_CPU_G2=1` or `0` forces it; otherwise it is on for every adapter that
+/// is not a discrete GPU, with one thread fewer than the machine has so the thread driving
+/// the device keeps a core.
+///
+/// B in G2 is the costliest job per entry on the device (30 against 7 ns, `crate::batch`)
+/// and WGSL multiplies at 44% of what MSL does on the same M2 Max, so the CPU is about as
+/// fast at it as this backend's device and takes it off the device's critical path, as
+/// `snarkrs-metal` does with its own B in G2. A discrete GPU is the case OPT-20 priced the
+/// other way (a T4 about ten times the CPU), so it keeps the job. Native only: the browser
+/// has one thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn cpu_g2_pool(device: &WgpuBackend) -> Result<Option<Arc<rayon::ThreadPool>>, ProveError> {
+    let on = match std::env::var("G16_WGPU_CPU_G2").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        Ok(v) => {
+            return Err(bad(format!(
+                "G16_WGPU_CPU_G2 is {v:?}; it takes 1 (B in G2 on the CPU) or 0 (on the device)"
+            )))
+        }
+        Err(_) => device.adapter_info().device_type != wgpu::DeviceType::DiscreteGpu,
+    };
+    if !on {
+        return Ok(None);
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .saturating_sub(1)
+        .max(1);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("wgpu-b-g2-{i}"))
+        .build()
+        .map(|p| Some(Arc::new(p)))
+        .map_err(|e| bad(format!("the B-G2 thread pool did not start: {e}")))
 }
 
 /// Attempts at stages 0 to 4 when the GPU abandoned their submission, counting the first.
@@ -815,6 +927,19 @@ impl WgpuCircuit {
         work: Work,
         t: &mut StageTimings,
     ) -> Result<MsmOutputs, ProveError> {
+        self.msms_on_device(witness, h, work, true, t).await
+    }
+
+    /// [`Self::msms_async_with`], with B in G2 left out when `b_g2` is false: its slot in
+    /// the result is the identity, for the caller to fill.
+    async fn msms_on_device(
+        &self,
+        witness: &[Fr],
+        h: &HPoly,
+        work: Work,
+        b_g2: bool,
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputs, ProveError> {
         self.check_witness(witness)?;
         if h.len() != self.pk.domain_size {
             return Err(bad(format!(
@@ -860,21 +985,22 @@ impl WgpuCircuit {
         let domain = self.pk.domain_size as u32;
 
         // Four G1 jobs and one G2, in stage order, so the results come back as
-        // [A, B-G2, B-G1, L, H] and `MsmOutputs` is filled positionally.
-        let witness_jobs = [
-            Job::G1 {
-                bases: &self.a_bases,
-                base_off: 0,
-            },
-            Job::G2 {
+        // [A, B-G2, B-G1, L, H] and `MsmOutputs` is filled positionally; without B-G2 they
+        // come back as [A, B-G1, L, H].
+        let mut witness_jobs = vec![Job::G1 {
+            bases: &self.a_bases,
+            base_off: 0,
+        }];
+        if b_g2 {
+            witness_jobs.push(Job::G2 {
                 bases: &self.b_g2_bases,
                 base_off: 0,
-            },
-            Job::G1 {
-                bases: &self.b_g1_bases,
-                base_off: 0,
-            },
-        ];
+            });
+        }
+        witness_jobs.push(Job::G1 {
+            bases: &self.b_g1_bases,
+            base_off: 0,
+        });
         let l_jobs = [Job::G1 {
             bases: &self.l_bases,
             base_off: 0,
@@ -1014,18 +1140,24 @@ impl WgpuCircuit {
         };
 
         let out = self.msm.run(&self.device, mont, &groups).await?;
-        if out.len() != 5 {
+        let jobs = 4 + usize::from(b_g2);
+        if out.len() != jobs {
             return Err(bad(format!(
-                "the MSM batch returned {} results for 5 jobs",
+                "the MSM batch returned {} results for {jobs} jobs",
                 out.len()
             )));
         }
+        let g2 = usize::from(b_g2);
         let outputs = MsmOutputs {
             a_g1: out[0].g1()?,
-            b_g2: out[1].g2()?,
-            b_g1: out[2].g1()?,
-            l_g1: out[3].g1()?,
-            h_g1: out[4].g1()?,
+            b_g2: if b_g2 {
+                out[1].g2()?
+            } else {
+                snarkrs_field::G2Projective::zero()
+            },
+            b_g1: out[1 + g2].g1()?,
+            l_g1: out[2 + g2].g1()?,
+            h_g1: out[3 + g2].g1()?,
         };
         // One batched submission for all five, so `msm_split` stays `None`.
         t.msm_us += start.elapsed().as_micros() as u64;
