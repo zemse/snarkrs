@@ -230,7 +230,7 @@ impl Backend for MetalBackend {
 /// Nothing here is mutated by a proof but the share of stage 6 the next one gives the
 /// GPU ([`G2Tail`]), which is an atomic. Per-proof scratch is **pooled behind a mutex**,
 /// in two separate pools that each kernel module owns: `crate::stages`' pool hands out
-/// the witness, A, B, C, transform temporary and the two H buffers, and takes them back
+/// the witness, A, B, C and H, and takes them back
 /// when the [`HHandle`] inside the [`HPoly`] is dropped; `crate::msm`'s pool hands out
 /// the counting-sort and bucket scratch and takes it back after `waitUntilCompleted`.
 /// Neither pool is reachable from this struct, so two concurrent `prove` calls against

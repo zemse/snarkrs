@@ -97,7 +97,7 @@ fn bad(reason: impl Into<String>) -> ProveError {
 // The kernel argument block
 // ---------------------------------------------------------------------------
 
-/// Mirrors `struct NttParams` in `shaders/ntt.metal`. 52 bytes, no padding on either
+/// Mirrors `struct NttParams` in `shaders/ntt.metal`. 28 bytes, no padding on either
 /// side. The MSL carries a `static_assert` on its size and this carries a `const`
 /// assertion, so the two cannot drift into a silently misread argument block.
 #[repr(C)]
@@ -106,15 +106,15 @@ struct NttParams {
     log_n: u32,
     s0: u32,
     k: u32,
+    dif: u32,
+    dit: u32,
     scale_mode: u32,
     store_mode: u32,
-    kscale: PackedFr,
 }
 
-const _: () = assert!(core::mem::size_of::<NttParams>() == 52);
+const _: () = assert!(core::mem::size_of::<NttParams>() == 28);
 
 const SCALE_NONE: u32 = 0;
-const SCALE_CONST: u32 = 1;
 const SCALE_TABLE: u32 = 2;
 const STORE_PLAIN: u32 = 0;
 const STORE_JOIN: u32 = 1;
@@ -133,8 +133,7 @@ pub struct HStages {
     device: Device,
     queue: crate::cb::Queue,
     gather: ComputePipelineState,
-    head: ComputePipelineState,
-    tail: ComputePipelineState,
+    ntt: ComputePipelineState,
     h_join: ComputePipelineState,
     /// The completion token every command buffer here ends with.
     seal: crate::cb::Seal,
@@ -178,8 +177,7 @@ impl HStages {
             mtl::pipeline(&device, &f).map_err(|e| bad(format!("pipeline {name}: {e}")))
         };
         let gather = pso("g16_gather_abc")?;
-        let head = pso("g16_ntt_head")?;
-        let tail = pso("g16_ntt_tail")?;
+        let ntt = pso("g16_ntt_pass")?;
         let h_join = pso("g16_h_join")?;
         let seal = crate::cb::Seal::new(&device, &library)?;
 
@@ -200,8 +198,7 @@ impl HStages {
             device,
             queue,
             gather,
-            head,
-            tail,
+            ntt,
             h_join,
             seal,
             max_fused,
@@ -304,10 +301,33 @@ struct Batch {
 /// both dispatches 2^9 groups. The pathological version of the greedy split is what
 /// profiling of bellperson caught at 2^26, where the leftover kernel launched 16 million
 /// threadgroups of two threads each.
+/// `size_inv * shift^bitrev(p)` for every position `p` of the domain, the one product
+/// between the inverse and the forward transform.
+fn coset_scale_table(domain: &Domain, shift: Fr) -> Vec<Fr> {
+    use rayon::prelude::*;
+    let n = domain.size();
+    let size_inv = domain.size_inv();
+    let pows = snarkrs_field::powers(shift, n);
+    let bits = domain.log_size();
+    let out = (0..n)
+        .into_par_iter()
+        .map(|p| {
+            let j = if bits == 0 {
+                0
+            } else {
+                (p as u32).reverse_bits() >> (32 - bits)
+            };
+            pows[j as usize] * size_inv
+        })
+        .collect();
+    snarkrs_groth16::malloc::release(pows);
+    out
+}
+
 fn split_passes(log_n: u32, max_fused: u32) -> Vec<Batch> {
     if log_n == 0 {
-        // A one-point domain has no butterflies at all, but the head still runs so the
-        // load-time scale and the store epilogue happen.
+        // A one-point domain has no butterflies at all, but the batch still runs so the
+        // scale and the store epilogue happen.
         return vec![Batch { s0: 0, k: 0 }];
     }
     let batches = log_n.div_ceil(max_fused.max(1));
@@ -323,13 +343,12 @@ fn split_passes(log_n: u32, max_fused: u32) -> Vec<Batch> {
     out
 }
 
-/// Per-proof scratch: the three domain vectors, one transform temporary, the packed
-/// witness, and H.
+/// Per-proof scratch: the three domain vectors, the packed witness, and H.
 ///
-/// A, B, C and the temporary share `vectors`, one domain apart, so that once
-/// `compute_h` has returned the whole buffer can be lent to stage 9's MSM for its digit
-/// entries: nothing reads the four vectors after that. It is sized for whichever of the
-/// two needs more.
+/// A, B and C share `vectors`, one domain apart, so that once `compute_h` has returned
+/// the whole buffer can be lent to stage 9's MSM for its digit entries: nothing reads the
+/// three vectors after that. Every transform runs in place, so there is no temporary. It
+/// is sized for whichever of the two needs more.
 ///
 /// Pooled rather than allocated per proof. A freshly allocated shared buffer is faulted
 /// in on first touch, measured at 15.2 GB/s against 54.8 GB/s once warm, so a cold
@@ -356,10 +375,6 @@ impl Scratch {
     }
     fn c(&self) -> Slot<'_> {
         (&self.vectors, 2 * self.stride)
-    }
-    /// The transform temporary.
-    fn t(&self) -> Slot<'_> {
-        (&self.vectors, 3 * self.stride)
     }
 }
 
@@ -590,10 +605,11 @@ impl HResident {
             .proving_coset_shift()
             .map_err(|e| bad(format!("no 2n-th root of unity: {e}")))?;
 
-        // shift^j for j in [0, n). Not the twiddles: the twiddles are powers of the
-        // domain's own root of unity and this is a primitive 2n-th root, so it is a table
-        // of its own, built in chunks over the thread pool like theirs.
-        let pows = snarkrs_field::powers(coset_shift, domain.size());
+        // size_inv * shift^bitrev(p) at position p, see `ntt.metal`: the iNTT's 1/n and
+        // the coset shift in one product, at the bit-reversed position the inverse leaves
+        // coefficient j in. Not the twiddles: the twiddles are powers of the domain's own
+        // root of unity and this is a primitive 2n-th root, so it is a table of its own.
+        let pows = coset_scale_table(&domain, coset_shift);
         // Host tables, released once packed so they do not sit in malloc's large cache.
         let table = |data: Vec<Fr>| {
             let buf = st.buf(&data);
@@ -624,7 +640,7 @@ impl HResident {
 
     /// Dispatches encoded for one call to [`Self::compute_h`], for reporting.
     pub fn dispatch_count(&self) -> usize {
-        1 + 6 * self.batches.len()
+        1 + N_DOMAIN_VECTORS * (2 * self.batches.len() - 1)
     }
 
     /// The `(s0, k)` pass split, for reporting.
@@ -638,7 +654,8 @@ impl HResident {
         }
         let n = self.domain.size();
         let stride = crate::alloc::bytes(&[n, core::mem::size_of::<PackedFr>()])?;
-        let bytes = crate::alloc::bytes(&[4, stride])?.max(crate::msm::dense_entries_bytes(n)?);
+        let bytes = crate::alloc::bytes(&[N_DOMAIN_VECTORS, stride])?
+            .max(crate::msm::dense_entries_bytes(n)?);
         Ok(Scratch {
             witness: st.empty(self.n_vars)?,
             vectors: crate::alloc::shared(&st.device, bytes)?,
@@ -978,96 +995,54 @@ impl HResident {
     ) {
         let log_n = self.domain.log_size();
         let last = self.batches.len() - 1;
-        let size_inv = PackedFr::from_fr(&self.domain.size_inv());
-
-        {
-            let v = [sc.a(), sc.b(), sc.c()][vi];
-            // Stage 1, the iNTT. Out of place v -> t for the head, then in place on t.
-            // The 1/n normalisation rides in on the load.
-            for (bi, b) in self.batches.iter().enumerate() {
-                let p = NttParams {
-                    log_n,
-                    s0: b.s0,
-                    k: b.k,
-                    scale_mode: if bi == 0 { SCALE_CONST } else { SCALE_NONE },
-                    store_mode: STORE_PLAIN,
-                    kscale: size_inv,
-                };
-                if bi == 0 {
-                    self.encode_head(st, enc, &p, v, sc.t(), &self.tw_inv, sc, n);
-                } else {
-                    self.encode_tail(st, enc, &p, sc.t(), &self.tw_inv, sc, n);
-                }
-            }
-
-            // Stages 2 and 3: the coset shift, applied on load, then the forward
-            // transform back into v. Stage 4 rides out on the last store of the last
-            // vector.
-            for (bi, b) in self.batches.iter().enumerate() {
-                let join = fuse_h && vi == 2 && bi == last;
-                let p = NttParams {
-                    log_n,
-                    s0: b.s0,
-                    k: b.k,
-                    scale_mode: if bi == 0 { SCALE_TABLE } else { SCALE_NONE },
-                    store_mode: if join { STORE_JOIN } else { STORE_PLAIN },
-                    kscale: size_inv,
-                };
-                if bi == 0 {
-                    self.encode_head(st, enc, &p, sc.t(), v, &self.tw_fwd, sc, n);
-                } else {
-                    self.encode_tail(st, enc, &p, v, &self.tw_fwd, sc, n);
-                }
-            }
+        let v = [sc.a(), sc.b(), sc.c()][vi];
+        let pass = |b: &Batch, dif: bool, dit: bool, join: bool| {
+            let p = NttParams {
+                log_n,
+                s0: b.s0,
+                k: b.k,
+                dif: u32::from(dif),
+                dit: u32::from(dit),
+                scale_mode: if dif && dit { SCALE_TABLE } else { SCALE_NONE },
+                store_mode: if join { STORE_JOIN } else { STORE_PLAIN },
+            };
+            self.encode_pass(st, enc, &p, v, sc, n);
+        };
+        // Stage 1, the iNTT, top batch first, down to the s0 = 0 batch. That batch also
+        // takes stage 2's scale and the first batch of stage 3, the forward transform,
+        // whose remaining batches follow. Stage 4 rides out on the last store of the
+        // last vector.
+        for b in self.batches[1..].iter().rev() {
+            pass(b, true, false, false);
+        }
+        pass(&self.batches[0], true, true, fuse_h && vi == 2 && last == 0);
+        for (bi, b) in self.batches.iter().enumerate().skip(1) {
+            pass(b, false, true, fuse_h && vi == 2 && bi == last);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn encode_head(
-        &self,
-        st: &HStages,
-        enc: &ComputeCommandEncoderRef,
-        p: &NttParams,
-        src: Slot<'_>,
-        dst: Slot<'_>,
-        tw: &Buffer,
-        sc: &Scratch,
-        n: usize,
-    ) {
-        enc.setComputePipelineState(&st.head);
-        bind(enc, 0, src);
-        bind(enc, 1, dst);
-        mtl::set_buffer(enc, 2, tw, 0);
-        mtl::set_buffer(enc, 3, &self.coset_pows, 0);
-        // Every declared argument is bound even when the dispatch-uniform mode means the
-        // kernel never reads it: Metal's validation layer objects to a null binding for a
-        // declared buffer, whether or not the shader touches it on this path.
-        bind(enc, 4, sc.a());
-        bind(enc, 5, sc.b());
-        mtl::set_buffer(enc, 6, &sc.h_std, 0);
-        set_params(enc, 7, p);
-        self.dispatch_batch(st, enc, &st.head, p, n);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_tail(
+    fn encode_pass(
         &self,
         st: &HStages,
         enc: &ComputeCommandEncoderRef,
         p: &NttParams,
         a: Slot<'_>,
-        tw: &Buffer,
         sc: &Scratch,
         n: usize,
     ) {
-        enc.setComputePipelineState(&st.tail);
+        enc.setComputePipelineState(&st.ntt);
         bind(enc, 0, a);
-        mtl::set_buffer(enc, 2, tw, 0);
+        mtl::set_buffer(enc, 1, &self.tw_inv, 0);
+        mtl::set_buffer(enc, 2, &self.tw_fwd, 0);
+        // Every declared argument is bound even when the dispatch-uniform mode means the
+        // kernel never reads it: Metal's validation layer objects to a null binding for a
+        // declared buffer, whether or not the shader touches it on this path.
+        mtl::set_buffer(enc, 3, &self.coset_pows, 0);
         bind(enc, 4, sc.a());
         bind(enc, 5, sc.b());
         mtl::set_buffer(enc, 6, &sc.h_std, 0);
         set_params(enc, 7, p);
-        self.dispatch_batch(st, enc, &st.tail, p, n);
+        self.dispatch_batch(st, enc, &st.ntt, p, n);
     }
 
     fn dispatch_batch(
@@ -1087,7 +1062,10 @@ impl HResident {
         unsafe {
             enc.setThreadgroupMemoryLength_atIndex(blk * core::mem::size_of::<PackedFr>(), 0)
         };
-        let tg = st.threads(pso, blk);
+        // One thread per butterfly of a pass. A thread per element left half of them idle
+        // through every pass: 2^21 splits 7 + 7 + 7, and its transforms read 19.0 ms a
+        // vector at the 25th percentile on 128 threads against 16.5 on 64.
+        let tg = st.threads(pso, (blk / 2).max(1));
         crate::cb::dispatch_thread_groups(enc, mtl::size(groups), mtl::size(tg));
     }
 }
@@ -1308,8 +1286,8 @@ mod tests {
             res.domain = Domain::new(n).unwrap();
             res.n_vars = n / 2;
             let scalar_bytes = core::mem::size_of::<PackedFr>();
-            let vector_bytes =
-                (4 * n * scalar_bytes).max(crate::msm::dense_entries_bytes(n).unwrap());
+            let vector_bytes = (N_DOMAIN_VECTORS * n * scalar_bytes)
+                .max(crate::msm::dense_entries_bytes(n).unwrap());
             let set_bytes = (res.n_vars + n) * scalar_bytes + vector_bytes;
             let mut handles = Vec::new();
             let mut addresses = std::collections::HashSet::new();
