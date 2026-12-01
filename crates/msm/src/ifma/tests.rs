@@ -288,7 +288,7 @@ fn fill_matches_the_portable_fill_g1() {
     if skip() {
         return;
     }
-    let checked = random_chunks::<G1>(9..=15);
+    let checked = random_chunks::<G1>(8..=15);
     eprintln!("ifma: {checked} random G1 window chunks agree");
 }
 
@@ -297,7 +297,7 @@ fn fill_matches_the_portable_fill_g2() {
     if skip() {
         return;
     }
-    let checked = random_chunks::<G2>(9..=13);
+    let checked = random_chunks::<G2>(8..=13);
     eprintln!("ifma: {checked} random G2 window chunks agree");
 }
 
@@ -356,7 +356,7 @@ fn fill_matches_on_degenerate_digits_g1() {
     if skip() {
         return;
     }
-    let checked = degenerate::<G1>(4000, &[9, 10, 12, 15]);
+    let checked = degenerate::<G1>(4000, &[8, 9, 12, 15]);
     eprintln!("ifma: {checked} degenerate G1 window chunks agree");
 }
 
@@ -365,7 +365,7 @@ fn fill_matches_on_degenerate_digits_g2() {
     if skip() {
         return;
     }
-    let checked = degenerate::<G2>(2000, &[9, 13]);
+    let checked = degenerate::<G2>(2000, &[8, 13]);
     eprintln!("ifma: {checked} degenerate G2 window chunks agree");
 }
 

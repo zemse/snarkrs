@@ -127,6 +127,12 @@ const BATCH: usize = 1024;
 /// not the cost that matters, and they keep the XYZZ fill.
 const MIN_BATCH: usize = 128;
 
+/// [`MIN_BATCH`] for a [`FastFill`], whose round costs less: 64 entries, 128 buckets
+/// (c = 8). c = 8 windows are MSMs of 1.3k to 3.3k scalars; on a c7i.4xlarge (IFMA) the
+/// MSMs of js_1x1_d8 ran 11 to 50% faster and its proof went from 15.3 to 8.3 ms, while
+/// circuits whose windows are all wider did not move. 32 entries (c = 7) gained nothing.
+const MIN_BATCH_FAST: usize = 64;
+
 /// Buckets per point of a piece, see [`split_grain`].
 const GRAIN_BUCKET_RATIO: usize = 4;
 
@@ -1999,7 +2005,7 @@ where
         .clamp(1, (m / (CHUNK_BUCKET_RATIO * n_buckets)).max(1));
     let chunk_len = m.div_ceil(point_chunks);
     let batched = batch_size(n_buckets) >= MIN_BATCH;
-    let fast = if batched {
+    let fast = if batch_size(n_buckets) >= MIN_BATCH_FAST {
         P::prepare(bases, &scan, packed)
     } else {
         None
