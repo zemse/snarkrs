@@ -12,6 +12,7 @@ use snarkrs_field::*;
 use snarkrs_formats::VerifyingKey;
 use snarkrs_msm::glv;
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -130,6 +131,96 @@ pub fn verify_unchecked(
     match Bn254::final_exponentiation(mlo) {
         Some(result) if result.is_zero() => Ok(()),
         _ => Err(VerifyError::PairingFailed),
+    }
+}
+
+/// [`verify`] for a prover checking its own proofs: the same checks, with the pairing's
+/// key-only parts taken from a per-process cache of the last few keys rather than
+/// recomputed on every call. The first call on a key pays for building its entry.
+pub fn verify_cached(vk: &VerifyingKey, public: &[Fr], proof: &Proof) -> Result<(), VerifyError> {
+    vk.check_structure()?;
+    checked_pairing_cached(vk, public, proof)
+}
+
+/// [`verify_allowing_unblinded`] with the cache of [`verify_cached`].
+pub fn verify_allowing_unblinded_cached(
+    vk: &VerifyingKey,
+    public: &[Fr],
+    proof: &Proof,
+) -> Result<(), VerifyError> {
+    vk.check_structure_allowing_unblinded()?;
+    checked_pairing_cached(vk, public, proof)
+}
+
+fn checked_pairing_cached(
+    vk: &VerifyingKey,
+    public: &[Fr],
+    proof: &Proof,
+) -> Result<(), VerifyError> {
+    let (points, pairing) = rayon::join(
+        || check_proof(proof),
+        || {
+            let l_bar = aggregate_public(vk, public)?;
+            let pvk = PreparedKey::cached(vk);
+            let pairs = [
+                (-proof.a, proof.b.into()),
+                (l_bar.into_affine(), pvk.gamma.clone()),
+                (proof.c, pvk.delta.clone()),
+            ];
+            let mlo = pairs
+                .into_par_iter()
+                .map(|(p, q)| Bn254::multi_miller_loop([p], [q]).0)
+                .reduce(<Bn254 as Pairing>::TargetField::one, |x, y| x * y);
+            match Bn254::final_exponentiation(MillerLoopOutput(mlo * pvk.alpha_beta)) {
+                Some(result) if result.is_zero() => Ok(()),
+                _ => Err(VerifyError::PairingFailed),
+            }
+        },
+    );
+    points?;
+    pairing
+}
+
+/// The parts of the pairing check that depend on the key alone: `alpha`'s pair through the
+/// Miller loop, and the line coefficients of `gamma` and `delta`.
+struct PreparedKey {
+    points: (G1Affine, G2Affine, G2Affine, G2Affine),
+    alpha_beta: <Bn254 as Pairing>::TargetField,
+    gamma: <Bn254 as Pairing>::G2Prepared,
+    delta: <Bn254 as Pairing>::G2Prepared,
+}
+
+/// Keys proved against in this process, most recent last. A prover holds a handful of
+/// circuits at most, and a lookup is four point compares.
+static PREPARED: Mutex<Vec<Arc<PreparedKey>>> = Mutex::new(Vec::new());
+const PREPARED_KEYS: usize = 8;
+
+impl PreparedKey {
+    fn cached(vk: &VerifyingKey) -> Arc<Self> {
+        let points = (vk.alpha_g1, vk.beta_g2, vk.gamma_g2, vk.delta_g2);
+        let found = PREPARED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|k| k.points == points)
+            .cloned();
+        if let Some(k) = found {
+            return k;
+        }
+        // Built outside the lock: two threads proving a new key at once both build it,
+        // which is cheaper than serialising every other key's lookup behind one.
+        let k = Arc::new(Self {
+            points,
+            alpha_beta: Bn254::multi_miller_loop([vk.alpha_g1], [vk.beta_g2]).0,
+            gamma: vk.gamma_g2.into(),
+            delta: vk.delta_g2.into(),
+        });
+        let mut cache = PREPARED.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() == PREPARED_KEYS {
+            cache.remove(0);
+        }
+        cache.push(k.clone());
+        k
     }
 }
 
@@ -262,6 +353,11 @@ mod tests {
             Err(VerifyError::UnsafeKey(_))
         ));
         verify_allowing_unblinded(&vk, &public, &forged).unwrap();
+        verify_allowing_unblinded_cached(&vk, &public, &forged).unwrap();
+        assert!(matches!(
+            verify_cached(&vk, &public, &forged),
+            Err(VerifyError::UnsafeKey(_))
+        ));
 
         assert!(matches!(
             verify_allowing_unblinded(&key(G1Affine::identity()), &public, &forged),
@@ -277,5 +373,57 @@ mod tests {
             verify_allowing_unblinded(&vk, &[Fr::from(43u64)], &forged),
             Err(VerifyError::PairingFailed)
         ));
+        assert!(matches!(
+            verify_allowing_unblinded_cached(&vk, &[Fr::from(43u64)], &forged),
+            Err(VerifyError::PairingFailed)
+        ));
+    }
+
+    /// The cached check accepts and refuses what `verify` does, with two keys in the cache
+    /// at once, on the global pool and on a single thread.
+    #[test]
+    fn the_cached_check_is_the_plain_one() {
+        use snarkrs_field::{AffineRepr, CurveGroup};
+        let g1 = |k: u64| (G1Affine::generator() * Fr::from(k)).into_affine();
+        let g2 = |k: u64| (G2Affine::generator() * Fr::from(k)).into_affine();
+        // A proof for a key whose trapdoor is known: with alpha = a, beta = b, gamma = g,
+        // delta = d and IC = [k0, k1] in the exponent, `A = a + b`, `B = 1` and
+        // `C = (A - a*b - g*(k0 + k1*x)) / d` satisfy the check for public input x.
+        let (a, b, g, d, k0, k1) = (3u64, 5, 7, 11, 13, 17);
+        let key = |shift: u64| VerifyingKey {
+            alpha_g1: g1(a),
+            beta_g2: g2(b),
+            gamma_g2: g2(g + shift),
+            delta_g2: g2(d),
+            ic: vec![g1(k0), g1(k1)],
+        };
+        let x = Fr::from(42u64);
+        let c =
+            (Fr::from(a + b) - Fr::from(a * b) - Fr::from(g) * (Fr::from(k0) + Fr::from(k1) * x))
+                / Fr::from(d);
+        let proof = Proof {
+            a: g1(a + b),
+            b: G2Affine::generator(),
+            c: (G1Affine::generator() * c).into_affine(),
+        };
+        let good = key(0);
+        let other = key(1);
+        verify(&good, &[x], &proof).unwrap();
+        for _ in 0..3 {
+            for vk in [&good, &other] {
+                for public in [x, x + Fr::one()] {
+                    assert_eq!(
+                        verify_cached(vk, &[public], &proof).is_ok(),
+                        verify(vk, &[public], &proof).is_ok()
+                    );
+                }
+            }
+        }
+        verify_cached(&good, &[x], &proof).unwrap();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| verify_cached(&good, &[x], &proof).unwrap());
     }
 }

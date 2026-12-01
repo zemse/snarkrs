@@ -37,7 +37,7 @@ pub fn prove<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     rng: &mut R,
     timings: &mut StageTimings,
 ) -> Result<Proof, ProveError> {
-    prove_then(circuit, witness, rng, timings, crate::verify::verify)
+    prove_then(circuit, witness, rng, timings, crate::verify::verify_cached)
 }
 
 /// [`prove`] with the check of the result done by
@@ -56,7 +56,7 @@ pub fn prove_allowing_unblinded<R: ark_std::rand::RngCore + ark_std::rand::Crypt
         witness,
         rng,
         timings,
-        crate::verify::verify_allowing_unblinded,
+        crate::verify::verify_allowing_unblinded_cached,
     )
 }
 
@@ -111,7 +111,13 @@ pub fn prove_from_rows<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     let proof = blinded_with(circuit, witness, r, s, timings, |t| {
         circuit.h_and_msms_from_rows(witness, a_rows, b_rows, t)
     })?;
-    self_verify(circuit, witness, proof, timings, crate::verify::verify)
+    self_verify(
+        circuit,
+        witness,
+        proof,
+        timings,
+        crate::verify::verify_cached,
+    )
 }
 
 /// [`prove`] without the check of the result. For a benchmark that verifies outside its
