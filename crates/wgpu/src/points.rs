@@ -622,6 +622,18 @@ impl PointBuffers {
         slack: u32,
         curve: wgsl::Curve,
     ) -> Result<Self, ProveError> {
+        Self::sized(backend, digits, points, slack, curve, &|b| b)
+    }
+
+    /// [`Self::new`] with every buffer's byte length passed through `size`.
+    fn sized(
+        backend: &WgpuBackend,
+        digits: &DigitPlan,
+        points: &PointPlan,
+        slack: u32,
+        curve: wgsl::Curve,
+        size: &dyn Fn(u64) -> u64,
+    ) -> Result<Self, ProveError> {
         let pt = curve.point_bytes;
         let rows = u64::from(digits.rows() + slack);
         let slots = u64::from(points.spill_slots(digits) + slack);
@@ -654,16 +666,16 @@ impl PointBuffers {
         } else {
             let fold_slots = fold_slots + u64::from(slack);
             Some((
-                storage_buffer(backend, &label(curve, "fold points"), fold_slots * pt)?,
-                storage_buffer(backend, &label(curve, "fold rows"), fold_slots * 4)?,
+                storage_buffer(backend, &label(curve, "fold points"), size(fold_slots * pt))?,
+                storage_buffer(backend, &label(curve, "fold rows"), size(fold_slots * 4))?,
             ))
         };
 
         Ok(Self {
-            buckets: storage_buffer(backend, &label(curve, "buckets"), bucket_bytes)?,
-            spill_pts: storage_buffer(backend, &label(curve, "spill points"), slots * pt)?,
-            spill_rows: storage_buffer(backend, &label(curve, "spill rows"), slots * 4)?,
-            results: storage_buffer(backend, &label(curve, "results"), results_bytes)?,
+            buckets: storage_buffer(backend, &label(curve, "buckets"), size(bucket_bytes))?,
+            spill_pts: storage_buffer(backend, &label(curve, "spill points"), size(slots * pt))?,
+            spill_rows: storage_buffer(backend, &label(curve, "spill rows"), size(slots * 4))?,
+            results: storage_buffer(backend, &label(curve, "results"), size(results_bytes))?,
             fold,
             ones_off,
             ones_groups,
@@ -679,12 +691,101 @@ impl PointBuffers {
             + self.fold.as_ref().map_or(0, |(p, r)| p.size() + r.size())
     }
 
-    /// Byte offset of the `ones` partials inside [`Self::results`].
+    /// Allocates for `(digits, points)` with [`crate::msm::roomy`] sizes, which is what the
+    /// prover's pool holds; see [`Self::grow_to`].
+    pub fn with_room(
+        backend: &WgpuBackend,
+        digits: &DigitPlan,
+        points: &PointPlan,
+        curve: wgsl::Curve,
+    ) -> Result<Self, ProveError> {
+        Self::sized(backend, digits, points, 0, curve, &|b| {
+            crate::msm::roomy(backend, b)
+        })
+    }
+
+    /// Replaces every buffer too small for `(digits, points)` with one of
+    /// [`crate::msm::roomy`] size, and returns how many it replaced.
+    ///
+    /// A pooled set allocated for one plan then serves any plan it is large enough for,
+    /// which is what lets the next witness of a circuit reuse it: a witness's general and
+    /// ones counts set `cap`, often `c`, the slice length and the ones pass, so two
+    /// witnesses almost never have equal plans. Nothing reads a layout from the buffers:
+    /// [`MsmPoints::bind_all`] and [`MsmPoints::combine`] take the `ones` offset and the
+    /// readback length from the plan being run, and every kernel addresses that plan's rows
+    /// and slots only.
+    pub fn grow_to(
+        &mut self,
+        backend: &WgpuBackend,
+        digits: &DigitPlan,
+        points: &PointPlan,
+        curve: wgsl::Curve,
+    ) -> Result<u32, ProveError> {
+        use crate::msm::grow;
+        let pt = curve.point_bytes;
+        let rows = u64::from(digits.rows());
+        let slots = u64::from(points.spill_slots(digits));
+        let mut made = 0;
+        made += grow(
+            backend,
+            &mut self.buckets,
+            &label(curve, "buckets"),
+            rows * pt,
+        )?;
+        made += grow(
+            backend,
+            &mut self.spill_pts,
+            &label(curve, "spill points"),
+            slots * pt,
+        )?;
+        made += grow(
+            backend,
+            &mut self.spill_rows,
+            &label(curve, "spill rows"),
+            slots * 4,
+        )?;
+        made += grow(
+            backend,
+            &mut self.results,
+            &label(curve, "results"),
+            points.results_bytes(digits, curve),
+        )?;
+        let fold_slots = u64::from(points.fold_slots(digits));
+        if fold_slots > 0 {
+            match &mut self.fold {
+                Some((fp, fr)) => {
+                    made += grow(backend, fp, &label(curve, "fold points"), fold_slots * pt)?;
+                    made += grow(backend, fr, &label(curve, "fold rows"), fold_slots * 4)?;
+                }
+                None => {
+                    self.fold = Some((
+                        storage_buffer(
+                            backend,
+                            &label(curve, "fold points"),
+                            crate::msm::roomy(backend, fold_slots * pt),
+                        )?,
+                        storage_buffer(
+                            backend,
+                            &label(curve, "fold rows"),
+                            crate::msm::roomy(backend, fold_slots * 4),
+                        )?,
+                    ));
+                    made += 2;
+                }
+            }
+        }
+        Ok(made)
+    }
+
+    /// Byte offset of the `ones` partials inside [`Self::results`], for the plan these
+    /// buffers were allocated for by [`Self::new`].
     pub fn ones_offset(&self) -> u64 {
         self.ones_off
     }
 
-    /// Bytes the host has to read back: both outputs, in one range starting at zero.
+    /// Bytes the host has to read back: both outputs, in one range starting at zero. For
+    /// the plan these buffers were allocated for by [`Self::new`];
+    /// [`PointPlan::results_bytes`] is the one for any other.
     pub fn results_bytes(&self, curve: wgsl::Curve) -> u64 {
         self.ones_off + u64::from(self.ones_groups) * curve.point_bytes
     }
@@ -1208,19 +1309,22 @@ impl<C: PointCurve> MsmPoints<C> {
         need("the spill point array", &bufs.spill_pts, slots * pt)?;
         need("the spill row array", &bufs.spill_rows, slots * 4)?;
         let fold_slots = u64::from(points.fold_slots(digits));
+        // A pooled set that once ran a constant plan keeps its fold pair through a variable
+        // one, which does not bind it.
         let fold = match (&bufs.fold, fold_slots) {
-            (None, 0) => None,
-            (Some((fp, fr)), n) if n > 0 => {
+            (_, 0) => None,
+            (Some((fp, fr)), n) => {
                 need("the fold point array", fp, n * pt)?;
                 need("the fold row array", fr, n * 4)?;
                 Some((fp, fr))
             }
-            _ => {
+            (None, _) => {
                 return Err(bad(
-                    "this plan and these buffers disagree about whether the merge is a fold",
+                    "this plan merges with a fold and these buffers have no fold arrays",
                 ))
             }
         };
+        let ones_off = points.ones_offset(digits, self.curve);
         need(
             "the entry array",
             &sort.entries,
@@ -1231,7 +1335,7 @@ impl<C: PointCurve> MsmPoints<C> {
         need(
             "the results buffer",
             &bufs.results,
-            bufs.results_bytes(self.curve),
+            points.results_bytes(digits, self.curve),
         )?;
         // The base range this MSM reads. `msm_ones_g2` walks base_off .. base_off + n and the
         // segmented pass reads base_off + (entry >> 1), whose largest value is base_off + n - 1
@@ -1319,11 +1423,7 @@ impl<C: PointCurve> MsmPoints<C> {
                         (wgsl::BIND_BASES, whole(bases)),
                         (
                             wgsl::BIND_ONES,
-                            window(
-                                &bufs.results,
-                                bufs.ones_off,
-                                u64::from(points.ones_groups) * pt,
-                            ),
+                            window(&bufs.results, ones_off, u64::from(points.ones_groups) * pt),
                         ),
                     ],
                 )
@@ -1843,8 +1943,9 @@ impl<C: PointCurve> MsmPoints<C> {
 
     /// The Horner combination of the window sums plus the `ones` partials.
     ///
-    /// `raw` is [`PointBuffers::results`] read back whole, so this is `n_windows` groups of
-    /// `reduce_groups` partials followed by padding followed by `ones_groups` points. A
+    /// `raw` is [`PointBuffers::results`] read back over `points`' own
+    /// [`PointPlan::results_bytes`], so this is `n_windows` groups of `reduce_groups`
+    /// partials followed by padding followed by `ones_groups` points. A
     /// window's partials add to its sum, then high window to low, `c` doublings between
     /// each, which is the same order `snarkrs-msm` uses on the CPU, so the two agree bit for
     /// bit and not merely up to the group law.
@@ -1853,10 +1954,9 @@ impl<C: PointCurve> MsmPoints<C> {
         raw: &[u8],
         digits: &DigitPlan,
         points: &PointPlan,
-        bufs: &PointBuffers,
     ) -> Result<C::Projective, ProveError> {
         let pt = self.curve.point_bytes as usize;
-        let want = bufs.results_bytes(self.curve) as usize;
+        let want = points.results_bytes(digits, self.curve) as usize;
         if raw.len() < want {
             return Err(bad(format!(
                 "the readback is {} bytes, {} windows x {} groups plus {} ones groups need \
@@ -1885,7 +1985,7 @@ impl<C: PointCurve> MsmPoints<C> {
             }
             acc += window(k)?;
         }
-        let ones = bufs.ones_off as usize;
+        let ones = points.ones_offset(digits, self.curve) as usize;
         for g in 0..points.ones_groups as usize {
             acc += at(ones + g * pt)?;
         }
@@ -1909,7 +2009,6 @@ impl<C: PointCurve> MsmPoints<C> {
         raw: &[u8],
         digits: &DigitPlan,
         points: &PointPlan,
-        bufs: &PointBuffers,
     ) -> Result<String, ProveError> {
         let pt = self.curve.point_bytes as usize;
         let mut out = String::new();
@@ -1925,7 +2024,7 @@ impl<C: PointCurve> MsmPoints<C> {
                 ));
             }
         }
-        let ones = bufs.ones_off as usize;
+        let ones = points.ones_offset(digits, self.curve) as usize;
         for g in 0..points.ones_groups as usize {
             let p = C::from_xyzz_bytes(&raw[ones + g * pt..ones + (g + 1) * pt])?;
             out.push_str(&format!(

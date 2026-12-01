@@ -614,10 +614,68 @@ impl DigitBuffers {
         })
     }
 
+    /// Allocates for `plan` with [`roomy`] sizes, which is what the prover's pool holds.
+    pub fn with_room(backend: &WgpuBackend, plan: &DigitPlan) -> Result<Self, ProveError> {
+        let rows = roomy(backend, u64::from(plan.rows()) * 4);
+        let entries = roomy(backend, u64::from(plan.entries()) * ENTRY_BYTES);
+        Ok(Self {
+            counts: storage_buffer(backend, "g16 msm counts", rows)?,
+            cursor: storage_buffer(backend, "g16 msm cursor", rows)?,
+            entries: storage_buffer(backend, "g16 msm entries", entries)?,
+        })
+    }
+
     /// Total device bytes, for a report.
     pub fn bytes(&self) -> u64 {
         self.counts.size() + self.cursor.size() + self.entries.size()
     }
+
+    /// Replaces every buffer too small for `plan` with one of [`roomy`] size, and returns
+    /// how many it replaced. A buffer larger than a plan needs is as good as an exact one:
+    /// every kernel here addresses the rows and entries of the plan it was dispatched with,
+    /// and every bind checks only that a buffer is at least that long.
+    pub fn grow_to(&mut self, backend: &WgpuBackend, plan: &DigitPlan) -> Result<u32, ProveError> {
+        let rows = u64::from(plan.rows()) * 4;
+        let entries = u64::from(plan.entries()) * ENTRY_BYTES;
+        let mut made = 0;
+        made += grow(backend, &mut self.counts, "g16 msm counts", rows)?;
+        made += grow(backend, &mut self.cursor, "g16 msm cursor", rows)?;
+        made += grow(backend, &mut self.entries, "g16 msm entries", entries)?;
+        Ok(made)
+    }
+}
+
+/// `bytes` with room for the next witness of the same circuit: rounded up to the next
+/// eighth of the power of two below it, so at most 12.5% over, and never past the binding
+/// limit.
+///
+/// A buffer sized from a witness's own counts is outgrown by the next witness whose
+/// general count is one larger, which before this was every proof of a new witness: the
+/// scratch pool matched on plan equality and a real stream of witnesses reallocated tens
+/// of MB per proof (zeroed by WebGPU on first use).
+pub(crate) fn roomy(backend: &WgpuBackend, bytes: u64) -> u64 {
+    let limit = backend.granted_limits().max_storage_buffer_binding_size;
+    let bytes = bytes.max(4);
+    let step = ((1u64 << (63 - bytes.leading_zeros())) / 8).max(4);
+    bytes
+        .div_ceil(step)
+        .saturating_mul(step)
+        .min(limit)
+        .max(bytes)
+}
+
+/// Replaces `buf` with a [`roomy`] one when it is shorter than `need` bytes. 1 if it did.
+pub(crate) fn grow(
+    backend: &WgpuBackend,
+    buf: &mut wgpu::Buffer,
+    label: &str,
+    need: u64,
+) -> Result<u32, ProveError> {
+    if buf.size() >= need {
+        return Ok(0);
+    }
+    *buf = storage_buffer(backend, label, roomy(backend, need))?;
+    Ok(1)
 }
 
 pub(crate) fn storage_buffer(

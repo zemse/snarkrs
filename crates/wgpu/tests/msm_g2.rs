@@ -194,7 +194,7 @@ fn run_msm(
 
     let raw = read_bytes(b, &pts.results, pts.results.size());
     let result = p
-        .combine(&raw, &dplan, &pplan, &pts)
+        .combine(&raw, &dplan, &pplan)
         .expect("combine the window sums");
 
     Run {

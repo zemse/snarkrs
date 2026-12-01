@@ -1414,6 +1414,95 @@ fn a_gpu_slower_than_the_constants_gets_shorter_submissions_and_the_same_answer(
     assert_eq!(got[1].g2().expect("g2"), cpu.msm_g2(&g2, &scalars));
 }
 
+/// A new witness of a circuit reuses the scratch the last one left in the pool.
+///
+/// Two witnesses almost never have equal plans: the general and ones counts set `cap`, often
+/// `c`, the slice length and the ones pass. So the pool keeps buffers that are large enough
+/// rather than ones of an equal plan, and this alternates two scalar vectors whose counts
+/// differ (and so whose plans differ) and requires the third and fourth runs to allocate
+/// nothing and every run to match the CPU.
+#[test]
+fn a_new_witness_reuses_the_pooled_scratch_of_the_last_one() {
+    use ark_std::rand::Rng;
+    use ark_std::UniformRand;
+    use snarkrs_field::{G1Affine, G1Projective, G2Affine, G2Projective};
+    use snarkrs_msm::{CpuMsm, MsmBackend};
+    let _one_at_a_time = exclusive();
+    let b = device();
+    let batch = prover().msm();
+    let n = 1usize << 12;
+    let mut rng = StdRng::from_seed([12u8; 32]);
+    let g1: Vec<G1Affine> = (0..n)
+        .map(|_| G1Projective::rand(&mut rng).into())
+        .collect();
+    let g2: Vec<G2Affine> = (0..n)
+        .map(|_| G2Projective::rand(&mut rng).into())
+        .collect();
+    let g1_bases = G1Bases::upload(b, &g1).expect("g1");
+    let g2_bases = G2Bases::upload(b, &g2).expect("g2");
+    let jobs = [
+        Job::G1 {
+            bases: &g1_bases,
+            base_off: 0,
+        },
+        Job::G2 {
+            bases: &g2_bases,
+            base_off: 0,
+        },
+    ];
+    // Some zeros and ones, in different shares, so the two plans differ.
+    let mut witness = |zeros: f64, ones: f64| -> Vec<Fr> {
+        (0..n)
+            .map(|_| {
+                let u: f64 = rng.gen();
+                if u < zeros {
+                    Fr::zero()
+                } else if u < zeros + ones {
+                    Fr::one()
+                } else {
+                    Fr::rand(&mut rng)
+                }
+            })
+            .collect()
+    };
+    let xs = [witness(0.05, 0.02), witness(0.30, 0.10)];
+    let cpu = CpuMsm::new();
+    let mut allocs = Vec::new();
+    for (run, x) in xs.iter().chain(&xs).enumerate() {
+        let (words, general) = snarkrs_wgpu::msm::pack_scalars(x);
+        let ones = x.iter().filter(|s| s.is_one()).count() as u32;
+        let buf = b.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test scalars"),
+            size: (words.len() * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        b.queue()
+            .write_buffer(&buf, 0, bytemuck::cast_slice(&words));
+        let groups = [Group {
+            scalars: Source::Device {
+                buf: &buf,
+                general: Some(general),
+                ones: Some(ones),
+            },
+            scalar_off: 0,
+            n: n as u32,
+            jobs: &jobs,
+            work: Work::Variable,
+            live: None,
+        }];
+        let got = pollster::block_on(batch.run(b, None, &groups)).expect("run");
+        allocs.push(batch.last_allocs());
+        assert_eq!(got[0].g1().expect("g1"), cpu.msm_g1(&g1, x), "run {run} G1");
+        assert_eq!(got[1].g2().expect("g2"), cpu.msm_g2(&g2, x), "run {run} G2");
+    }
+    assert_eq!(
+        &allocs[2..],
+        &[0, 0],
+        "buffers allocated per run: {allocs:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 5. The denominator: where a proof's time actually goes, and against what
 // ---------------------------------------------------------------------------

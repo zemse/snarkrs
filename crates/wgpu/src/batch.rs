@@ -109,17 +109,21 @@
 //! [`Source::Host`] exists for the case where there is no device witness to convert, which is
 //! a CPU `compute_h` finished on the GPU. It is not the proving path and it says so.
 //!
-//! # Scratch is pooled on the plan, not on the size
+//! # Scratch is pooled on the size, and the layout comes from the plan
 //!
-//! A pooled buffer is reused only when the [`DigitPlan`] or `(DigitPlan, PointPlan)` it was
-//! allocated for is *equal* to the one being run, not merely large enough. The window width
-//! `c` is chosen from the count of scalars that are neither 0 nor 1, so it is a property of
-//! the witness and not of the circuit, and two witnesses of one circuit can want different
-//! shapes. Reusing on "big enough" would mean `PointBuffers::ones_offset` came from the plan
-//! that allocated the buffer while `PointPlan::ones_groups` came from the plan being run, and
-//! the two disagreeing is a readback that decodes the wrong bytes with no error anywhere. In
-//! steady state the plans are equal on every proof of one circuit and the pool never
-//! allocates.
+//! The window width `c` is chosen from the count of scalars that are neither 0 nor 1, so it
+//! is a property of the witness and not of the circuit, and so are `cap`, the slice length
+//! and whether the ones pass runs: two witnesses of one circuit almost never have equal
+//! plans. A pooled buffer used to be reused only on an equal plan, so every proof of a
+//! new witness allocated its sort and point arrays again, tens of MB that WebGPU zeroes on
+//! first use, on a path that only a benchmark proving one witness never took.
+//!
+//! So a pooled buffer is reused whenever it is large enough (`DigitBuffers::grow_to`,
+//! `PointBuffers::grow_to`), and one that is not is replaced by one with an eighth of
+//! room (`crate::msm::roomy`). What made "large enough" unsafe before is gone: the `ones`
+//! offset in the results buffer and the readback length are taken from the plan being
+//! run, never from the one that allocated the buffer, and every kernel addresses only its
+//! own plan's rows and slots. [`MsmBatch::last_allocs`] says what a run allocated.
 //!
 //! # Constant work
 //!
@@ -690,18 +694,9 @@ impl MsmResult {
 // Pooled scratch
 // ---------------------------------------------------------------------------
 
-/// One counting sort's buffers plus the plan they were allocated for. See the module docs for
-/// why the plan is stored rather than the sizes.
-struct DigitSlot {
-    plan: DigitPlan,
-    bufs: DigitBuffers,
-}
-
-/// One MSM's point buffers plus the pair of plans they were allocated for, and the curve,
-/// because a G1 and a G2 job of the same shape need different byte counts and the plans alone
-/// do not say which.
+/// One MSM's point buffers and the curve they were allocated for, because a G1 and a G2
+/// job of the same shape need different byte counts.
 struct PointSlot {
-    plan: (DigitPlan, PointPlan),
     curve: &'static str,
     bufs: PointBuffers,
 }
@@ -714,7 +709,7 @@ struct PointSlot {
 /// from [`MsmBatch`] except through the mutex.
 #[derive(Default)]
 struct Scratch {
-    digits: Vec<DigitSlot>,
+    digits: Vec<DigitBuffers>,
     points: Vec<PointSlot>,
     /// Host scalars uploaded by [`Source::Host`], one per group that uses it. Kept in the
     /// pool because the fallback path is also the path the tests hammer.
@@ -744,6 +739,8 @@ pub struct MsmBatch {
     last_sub_msms: [AtomicU32; 2],
     /// Submissions the most recent [`Self::run`] made. See [`Self::last_submits`].
     last_submits: AtomicU32,
+    /// Scratch buffers the most recent [`Self::run`] allocated. See [`Self::last_allocs`].
+    last_allocs: AtomicU32,
     /// This proof's stages 0 to 4 against [`h_model_us`], as `f64` bits. See
     /// [`Self::observe_h`].
     h_pace: AtomicU64,
@@ -764,6 +761,7 @@ impl MsmBatch {
             last_readback: AtomicU64::new(0),
             last_sub_msms: [AtomicU32::new(0), AtomicU32::new(0)],
             last_submits: AtomicU32::new(0),
+            last_allocs: AtomicU32::new(0),
             h_pace: AtomicU64::new(0),
             msm_pace: AtomicU64::new(0),
         })
@@ -816,6 +814,13 @@ impl MsmBatch {
     /// caveat as [`Self::last_readback_bytes`].
     pub fn last_submits(&self) -> u32 {
         self.last_submits.load(Ordering::Relaxed)
+    }
+
+    /// Scratch buffers (sort and point arrays) the most recent [`Self::run`] allocated: none
+    /// once the pool holds a set large enough, which a new witness of a circuit already
+    /// proved normally finds. Same attribution caveat as [`Self::last_readback_bytes`].
+    pub fn last_allocs(&self) -> u32 {
+        self.last_allocs.load(Ordering::Relaxed)
     }
 
     /// Records how long this proof's stages 0 to 4 took on the GPU, submit to fence, for a
@@ -1047,22 +1052,14 @@ impl MsmBatch {
             .pop()
             .unwrap_or_default();
 
-        // Whether any of it is new, so its first use also pays the device's zeroing and
-        // says nothing about the pace.
-        let mut fresh = false;
+        let mut made = 0u32;
         sc.digits.truncate(pieces.len());
         for (i, p) in pieces.iter().enumerate() {
-            let stale = sc.digits.get(i).map(|s| s.plan != p.dplan).unwrap_or(true);
-            if stale {
-                fresh = true;
-                let bufs = DigitBuffers::new(backend, &p.dplan, 0)?;
-                let slot = DigitSlot {
-                    plan: p.dplan,
-                    bufs,
-                };
-                match sc.digits.get_mut(i) {
-                    Some(s) => *s = slot,
-                    None => sc.digits.push(slot),
+            match sc.digits.get_mut(i) {
+                Some(bufs) => made += bufs.grow_to(backend, &p.dplan)?,
+                None => {
+                    sc.digits.push(DigitBuffers::with_room(backend, &p.dplan)?);
+                    made += 3;
                 }
             }
         }
@@ -1071,26 +1068,27 @@ impl MsmBatch {
         for (i, pj) in pjobs.iter().enumerate() {
             let dplan = pieces[pj.pi].dplan;
             let curve = job_of(pj).curve();
-            let key = (dplan, pj.pplan);
-            let stale = sc
-                .points
-                .get(i)
-                .map(|s| s.plan != key || s.curve != curve.suffix)
-                .unwrap_or(true);
-            if stale {
-                fresh = true;
-                let bufs = PointBuffers::new(backend, &dplan, &pj.pplan, 0, curve)?;
-                let slot = PointSlot {
-                    plan: key,
-                    curve: curve.suffix,
-                    bufs,
-                };
-                match sc.points.get_mut(i) {
-                    Some(s) => *s = slot,
-                    None => sc.points.push(slot),
+            match sc.points.get_mut(i) {
+                Some(slot) if slot.curve == curve.suffix => {
+                    made += slot.bufs.grow_to(backend, &dplan, &pj.pplan, curve)?;
+                }
+                slot => {
+                    let new = PointSlot {
+                        curve: curve.suffix,
+                        bufs: PointBuffers::with_room(backend, &dplan, &pj.pplan, curve)?,
+                    };
+                    made += 4;
+                    match slot {
+                        Some(s) => *s = new,
+                        None => sc.points.push(new),
+                    }
                 }
             }
         }
+        self.last_allocs.store(made, Ordering::Relaxed);
+        // Whether any of it is new, so its first use also pays the device's zeroing and
+        // says nothing about the pace.
+        let fresh = made > 0;
 
         // Host uploads, one buffer per `Source::Host` group, in group order.
         let mut upload_at: Vec<Option<usize>> = vec![None; groups.len()];
@@ -1172,8 +1170,9 @@ impl MsmBatch {
         // submission finishes are copied into it from offset 0 and read back before the next
         // submission is encoded, so no submission's slices can be more than all of them.
         let mut total = 0u64;
-        for (i, pj) in pjobs.iter().enumerate() {
-            let bytes = sc.points[i].bufs.results_bytes(job_of(pj).curve());
+        for pj in &pjobs {
+            let dplan = pieces[pj.pi].dplan;
+            let bytes = pj.pplan.results_bytes(&dplan, job_of(pj).curve());
             total += bytes.div_ceil(SLICE_ALIGN) * SLICE_ALIGN;
         }
         let total = total.max(4);
@@ -1206,14 +1205,14 @@ impl MsmBatch {
                 &p.dplan,
                 scalar_buf(p.gi),
                 groups[p.gi].live.map(|live| &live.buf),
-                &sc.digits[pi].bufs,
+                &sc.digits[pi],
             )?);
         }
         let mut point_binds = Vec::with_capacity(pjobs.len());
         for (i, pj) in pjobs.iter().enumerate() {
             let p = &pieces[pj.pi];
             let job = job_of(pj);
-            let sort = &sc.digits[pj.pi].bufs;
+            let sort = &sc.digits[pj.pi];
             let pts = &sc.points[i].bufs;
             let bases = &job.chunks().bufs[pj.chunk];
             point_binds.push(match job {
@@ -1277,7 +1276,10 @@ impl MsmBatch {
             let mut slices: Vec<(u64, u64)> = Vec::with_capacity(done.len());
             let mut bytes_here = 0u64;
             for &i in &done {
-                let bytes = sc.points[i].bufs.results_bytes(job_of(&pjobs[i]).curve());
+                let pj = &pjobs[i];
+                let bytes = pj
+                    .pplan
+                    .results_bytes(&pieces[pj.pi].dplan, job_of(pj).curve());
                 slices.push((bytes_here, bytes));
                 bytes_here += bytes.div_ceil(SLICE_ALIGN) * SLICE_ALIGN;
             }
@@ -1382,14 +1384,9 @@ impl MsmBatch {
                 let p = &pieces[pj.pi];
                 let (at, bytes) = slices[k];
                 let window = &raw[at as usize..(at + bytes) as usize];
-                let pts = &sc.points[i].bufs;
                 let part = match job_of(pj) {
-                    Job::G1 { .. } => {
-                        MsmResult::G1(self.g1.combine(window, &p.dplan, &pj.pplan, pts)?)
-                    }
-                    Job::G2 { .. } => {
-                        MsmResult::G2(self.g2.combine(window, &p.dplan, &pj.pplan, pts)?)
-                    }
+                    Job::G1 { .. } => MsmResult::G1(self.g1.combine(window, &p.dplan, &pj.pplan)?),
+                    Job::G2 { .. } => MsmResult::G2(self.g2.combine(window, &p.dplan, &pj.pplan)?),
                 };
                 let slot = &mut out[first_job[p.gi] + pj.ji];
                 *slot = Some(match (slot.take(), part) {
@@ -1410,14 +1407,12 @@ impl MsmBatch {
                             window,
                             &p.dplan,
                             &pj.pplan,
-                            pts,
                         )?,
                         Job::G2 { .. } => self.g2.debug_windows(
                             &format!("j{i}_g2"),
                             window,
                             &p.dplan,
                             &pj.pplan,
-                            pts,
                         )?,
                     });
                 }
