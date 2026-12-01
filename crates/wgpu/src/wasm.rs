@@ -53,7 +53,8 @@ use std::sync::Arc;
 use snarkrs_field::Fr;
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuCircuit;
-use snarkrs_groth16::{json, prove::prove as cpu_prove_all, verify::verify as verify_proof};
+use snarkrs_groth16::verify::{verify as verify_proof, verify_cached};
+use snarkrs_groth16::{json, prove::prove as cpu_prove_all};
 use snarkrs_groth16::{PreparedCircuit, Proof, ProveError, StageTimings};
 use wasm_bindgen::prelude::*;
 use web_time::Instant;
@@ -880,7 +881,9 @@ fn seal(
     let public = witness
         .get(1..=pk.n_public)
         .ok_or_else(|| JsError::new("witness is shorter than the key's public inputs"))?;
-    verify_proof(&pk.vk, public, &proof).map_err(|e| js(ProveError::SelfVerify(e)))?;
+    // Cached: the key's e(alpha, beta) and its gamma and delta lines are built on the
+    // first proof and reused, which on this one thread is a quarter of the check.
+    verify_cached(&pk.vk, public, &proof).map_err(|e| js(ProveError::SelfVerify(e)))?;
     t.verify_us += checked_at.elapsed().as_micros() as u64;
     Ok(proof)
 }
