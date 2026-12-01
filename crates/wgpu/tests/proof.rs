@@ -265,6 +265,53 @@ fn cpu_and_wgpu_proofs_are_bit_identical_at_pinned_blinders() {
     );
 }
 
+/// B in G2 split between the CPU pool and the device gives the proof the CPU backend gives,
+/// whatever the split: none of the query on the device, one base, a seventh, half, all but
+/// one, all of it. The share is pinned (`WgpuProver::pin_g2_share`) because the steering
+/// moves it with the clock; the device's part is its own G2 job over the end of the query,
+/// through B's live index where the key has one.
+#[test]
+fn a_share_of_b_in_g2_on_the_device_gives_the_same_proof() {
+    let _one_at_a_time = exclusive();
+    if !prover().b_g2_on_cpu() {
+        resources::skip(
+            "a_share_of_b_in_g2_on_the_device_gives_the_same_proof: B in G2 is the device's",
+        );
+        return;
+    }
+    struct Unpin;
+    impl Drop for Unpin {
+        fn drop(&mut self) {
+            prover().pin_g2_share(None);
+        }
+    }
+    let _unpin = Unpin;
+    for_each_artifact(
+        "a_share_of_b_in_g2_on_the_device_gives_the_same_proof",
+        |a| {
+            let witness = a.witness();
+            let (r, s) = (Fr::from(12345u64), Fr::from(67890u64));
+            let mut t = StageTimings::default();
+            let cpu = CpuBackend::new().prepare(a.key()).expect("cpu prepare");
+            let want =
+                prove_with_blinders(cpu.as_ref(), &witness, r, s, &mut t).expect("cpu prove");
+            let gpu = prover().prepare(a.key()).expect("wgpu prepare");
+            let n = witness.len() as f64;
+            for share in [0.0, 1.0 / n, 1.0 / 7.0, 0.5, (n - 1.0) / n, 1.0] {
+                prover().pin_g2_share(Some(share));
+                let got = prove_with_blinders(gpu.as_ref(), &witness, r, s, &mut t)
+                    .unwrap_or_else(|e| panic!("{}: share {share}: {e}", a.name));
+                assert_eq!(
+                    (got.a, got.b, got.c),
+                    (want.a, want.b, want.c),
+                    "{}: share {share} of {n}",
+                    a.name
+                );
+            }
+        },
+    );
+}
+
 /// Two proofs of the same witness on one circuit must be identical, and so must the H
 /// buffer's contribution to them. Pooled scratch that leaked state between proofs shows here
 /// and nowhere else.

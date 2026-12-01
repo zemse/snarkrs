@@ -50,6 +50,11 @@
 //! The crossover is a measurement to publish, and `tests/proof.rs` publishes it.
 
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Mutex,
+};
 // Not `std::time`: `Instant::now()` panics at run time on wasm32-unknown-unknown, and every
 // timing below is taken on the browser's path too. web-time is a plain re-export of
 // `std::time` on native, so no number on this machine changes.
@@ -109,6 +114,10 @@ pub struct WgpuProver {
     /// `cpu_g2_pool`.
     #[cfg(not(target_arch = "wasm32"))]
     cpu_g2: Option<Arc<rayon::ThreadPool>>,
+    /// The share of B in G2 every circuit of this prover gives the device, pinned; see
+    /// [`Self::pin_g2_share`].
+    #[cfg(not(target_arch = "wasm32"))]
+    g2_pin: Arc<G2Pin>,
 }
 
 impl WgpuProver {
@@ -203,6 +212,8 @@ impl WgpuProver {
         Ok(Self {
             #[cfg(not(target_arch = "wasm32"))]
             cpu_g2: cpu_g2_pool(&device)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            g2_pin: Arc::new(G2Pin::from_env()?),
             device,
             msm: Arc::new(msm),
             work,
@@ -222,6 +233,16 @@ impl WgpuProver {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn b_g2_on_cpu(&self) -> bool {
         self.cpu_g2.is_some()
+    }
+
+    /// Holds the part of B in G2 the device takes beside the CPU at `share` of the query,
+    /// 0 to 1, in every circuit of this prover, until called with `None`, which hands it
+    /// back to the steering (`G2Split`). `G16_WGPU_G2_SHARE`, in thousandths, pins it from
+    /// the start. Without the CPU pool ([`Self::b_g2_on_cpu`]) the device has all of it
+    /// whatever this says.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pin_g2_share(&self, share: Option<f64>) {
+        self.g2_pin.set(share);
     }
 
     /// The shared MSM pipelines, for a report. `tests/proof.rs` reads
@@ -249,7 +270,13 @@ impl Backend for WgpuProver {
             pk,
             self.work,
         )?;
-        circuit.cpu_g2 = self.cpu_g2.clone();
+        circuit.cpu_g2 = self.cpu_g2.clone().map(|pool| G2Split {
+            pool,
+            pin: Arc::clone(&self.g2_pin),
+            share: AtomicUsize::new(0),
+            aim: Mutex::new(G2Aim::default()),
+            tail_live: Mutex::new(None),
+        });
         // The key lands in a sealed submission of its own, and one the GPU cut short is
         // uploaded again: see `WgpuCircuit::key_landed`.
         let mut first = true;
@@ -299,10 +326,11 @@ pub struct WgpuCircuit {
     work: Work,
     /// Set by [`Self::release_host_key`].
     host_released: bool,
-    /// Where [`PreparedCircuit::h_and_msms`] runs B in G2 beside the device; see
-    /// `cpu_g2_pool`. The host keeps `pk.b_g2_query` when it is set.
+    /// Where [`PreparedCircuit::h_and_msms`] runs B in G2 beside the device, and how it
+    /// splits it; see `cpu_g2_pool` and `G2Split`. The host keeps `pk.b_g2_query` when it
+    /// is set.
     #[cfg(not(target_arch = "wasm32"))]
-    cpu_g2: Option<Arc<rayon::ThreadPool>>,
+    cpu_g2: Option<G2Split>,
 }
 
 impl WgpuCircuit {
@@ -687,6 +715,16 @@ fn witness_counts(witness: &[Fr], private_from: usize, live_in: &[u8]) -> Witnes
     WitnessCounts { a, b, private }
 }
 
+/// Which part of B in G2 [`WgpuCircuit::msms_on_device`] runs.
+enum G2Job {
+    /// All of it, in the witness sort with A and B in G1.
+    Whole,
+    /// The query from `from` on, as a group of its own over `live`, B's live index from
+    /// `from` on and counted from it, when B has one; none of it when `from` is `n_vars`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Tail { from: u32, live: Option<Arc<Live>> },
+}
+
 /// One base in this many at infinity is where a query gets a [`Live`] index, and A and B a
 /// counting sort each.
 ///
@@ -784,11 +822,16 @@ impl PreparedCircuit for WgpuCircuit {
     /// other four MSMs and `H` are the device's as in [`Self::msms`]. Without the pool,
     /// the default sequence.
     ///
+    /// The device also takes the end of the B query when the CPU was the later of the two
+    /// in the proofs before (`G2Split`), as its own G2 job after the other four, and the
+    /// two parts are added.
+    ///
     /// `msm_us` is the device's MSM section plus however long it then waited for the
-    /// threads. The answer is the CPU backend's own `msm_g2`, so the proof is the same
-    /// bit for bit (`cpu_and_wgpu_proofs_are_bit_identical_at_pinned_blinders`).
+    /// threads. Both parts are exact, so the proof is the same bit for bit whatever the
+    /// split (`cpu_and_wgpu_proofs_are_bit_identical_at_pinned_blinders`,
+    /// `a_share_of_b_in_g2_on_the_device_gives_the_same_proof`).
     fn h_and_msms(&self, witness: &[Fr], t: &mut StageTimings) -> Result<MsmOutputs, ProveError> {
-        let Some(pool) = &self.cpu_g2 else {
+        let Some(split) = &self.cpu_g2 else {
             let h = self.compute_h(witness, t)?;
             return self.msms(witness, &h, t);
         };
@@ -801,26 +844,219 @@ impl PreparedCircuit for WgpuCircuit {
                 witness.len()
             )));
         }
+        let share = split.share(witness.len(), self.work);
+        let from = witness.len() - share;
+        let tail = G2Job::Tail {
+            from: from as u32,
+            live: split.tail_live(&self.device, self.b_live.as_ref(), from)?,
+        };
         std::thread::scope(|s| {
             let cpu = s.spawn(|| {
-                pool.install(|| match self.work {
-                    Work::Constant => CpuMsm::constant_work().msm_g2(bases, witness),
-                    Work::Variable => CpuMsm::new().msm_g2(bases, witness),
-                })
+                let start = Instant::now();
+                let sum = split.pool.install(|| match self.work {
+                    Work::Constant => {
+                        CpuMsm::constant_work().msm_g2(&bases[..from], &witness[..from])
+                    }
+                    Work::Variable => CpuMsm::new().msm_g2(&bases[..from], &witness[..from]),
+                });
+                (sum, start, Instant::now())
             });
             let gpu = self.compute_h(witness, t).and_then(|h| {
                 let _gpu = self.device.exclusive();
-                pollster::block_on(self.msms_on_device(witness, &h, self.work, false, t))
+                pollster::block_on(self.msms_on_device(witness, &h, self.work, tail, t))
             });
             let wait = Instant::now();
-            let b_g2 = cpu.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            let (sum, start, done) = cpu.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
             let mut out = gpu?;
             t.msm_us += wait.elapsed().as_micros() as u64;
-            out.b_g2 = b_g2;
+            if self.work == Work::Variable {
+                split.steer(witness.len(), start, done, wait);
+            }
+            out.b_g2 += sum;
             Ok(out)
         })
     }
 }
+
+/// [`WgpuProver::pin_g2_share`]'s value: a share of the query as `f64` bits, or
+/// [`G2Pin::NONE`].
+#[cfg(not(target_arch = "wasm32"))]
+struct G2Pin(AtomicU64);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl G2Pin {
+    const NONE: u64 = u64::MAX;
+
+    fn from_env() -> Result<Self, ProveError> {
+        let pin = Self(AtomicU64::new(Self::NONE));
+        if let Ok(v) = std::env::var("G16_WGPU_G2_SHARE") {
+            let permille = v
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p <= 1000)
+                .ok_or_else(|| {
+                    bad(format!(
+                    "G16_WGPU_G2_SHARE is {v:?}; it takes thousandths of the B query, 0 to 1000"
+                ))
+                })?;
+            pin.set(Some(f64::from(permille) / 1000.0));
+        }
+        Ok(pin)
+    }
+
+    fn set(&self, share: Option<f64>) {
+        let bits = share.map_or(Self::NONE, |s| s.clamp(0.0, 1.0).to_bits());
+        self.0.store(bits, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> Option<f64> {
+        let bits = self.0.load(Ordering::Relaxed);
+        (bits != Self::NONE).then(|| f64::from_bits(bits))
+    }
+}
+
+/// How one circuit splits B in G2 between the CPU pool and the device: the pool takes the
+/// query up to the share the device has this proof, and the device the rest, as its own
+/// G2 job behind the other four (`G2Job::Tail`).
+///
+/// On a quiet M2 Max the pool is done well before the device and the share stays at none,
+/// so the proof is what it was before the split existed. Under another process's CPU load
+/// the pool was the long pole: js_16x16_d32's device waited 78 to 114 ms for it. So, as
+/// `snarkrs-metal`'s `G2Tail` does, each proof moves the share towards the one where the
+/// two finish together ([`G2Aim::after`]). The whole B query is on the device already, so
+/// unlike Metal's the share may reach all of it, and the step is larger
+/// ([`G2_STEER_CLAMP`]) to get there in a few proofs. Variable work only: the share follows
+/// the clock and so the witness, which constant work must not show.
+#[cfg(not(target_arch = "wasm32"))]
+struct G2Split {
+    pool: Arc<rayon::ThreadPool>,
+    pin: Arc<G2Pin>,
+    /// How many bases at the end of the query the next proof gives the device.
+    share: AtomicUsize,
+    aim: Mutex<G2Aim>,
+    /// The device job's live index for the share it was built at, as `(from, index)`.
+    tail_live: Mutex<Option<(usize, Arc<Live>)>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl G2Split {
+    /// The bases at the end of the `n` the device takes this proof.
+    fn share(&self, n: usize, work: Work) -> usize {
+        if work == Work::Constant {
+            return 0;
+        }
+        match self.pin.get() {
+            Some(share) => ((share * n as f64).round() as usize).min(n),
+            None => self.share.load(Ordering::Relaxed).min(n),
+        }
+    }
+
+    /// The live index of B's positions from `from` on, counted from `from`, when the
+    /// circuit has one: the device job sorts only bases not at infinity, as the whole B
+    /// query's does. Built once per share and kept.
+    fn tail_live(
+        &self,
+        device: &WgpuBackend,
+        b_live: Option<&Live>,
+        from: usize,
+    ) -> Result<Option<Arc<Live>>, ProveError> {
+        let Some(b_live) = b_live else {
+            return Ok(None);
+        };
+        let mut kept = self.tail_live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, live)) = kept.as_ref() {
+            if *at == from {
+                return Ok(Some(Arc::clone(live)));
+            }
+        }
+        let pos = b_live.positions();
+        let first = pos.partition_point(|&p| (p as usize) < from);
+        let tail = pos[first..].iter().map(|&p| p - from as u32).collect();
+        let live = Arc::new(Live::upload(device, tail)?);
+        *kept = Some((from, Arc::clone(&live)));
+        Ok(Some(live))
+    }
+
+    /// Moves the share towards the one where the pool and the device finish together,
+    /// from one proof: the pool had its part of the `n` from `start` to `done`, and the
+    /// device's last result was in hand at `gpu_done`. A pinned share does not move.
+    fn steer(&self, n: usize, start: Instant, done: Instant, gpu_done: Instant) {
+        if self.pin.get().is_some() {
+            return;
+        }
+        let cpu = done.duration_since(start).as_secs_f64();
+        if cpu <= 0.0 {
+            return;
+        }
+        let late = if done >= gpu_done {
+            done.duration_since(gpu_done).as_secs_f64()
+        } else {
+            -gpu_done.duration_since(done).as_secs_f64()
+        };
+        let mut aim = self.aim.lock().unwrap_or_else(|e| e.into_inner());
+        *aim = aim.after(n, late / cpu);
+        let grid = (n / G2_SHARE_GRID).max(1);
+        let share = ((aim.at / grid as f64).round() as usize * grid).min(n);
+        if std::env::var_os("G16_WGPU_G2_TRACE").is_some() {
+            eprintln!(
+                "[g2] pool {:.2} ms, done {:+.2} ms after the device: share {share} of {n}",
+                cpu * 1e3,
+                late * 1e3,
+            );
+        }
+        self.share.store(share, Ordering::Relaxed);
+    }
+}
+
+/// Where [`G2Split::steer`] is: the share it aims at, in bases and before the grid, and
+/// how late the pool was in the proof before, as [`Self::after`] takes it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct G2Aim {
+    at: f64,
+    late: f64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl G2Aim {
+    /// The aim after one more proof over a query of `n`: `late` is how long after the
+    /// device's last result the pool finished, over how long the pool ran. It moves only
+    /// when this proof and the one before agree on which of the two finished last, by
+    /// [`G2_STEER_GAIN`] of the query per unit of `late` and by no more than
+    /// [`G2_STEER_CLAMP`] of it, so one proof another process held up moves it no further
+    /// than an ordinary late one. `snarkrs-metal`'s `G2Aim::after` gives the reasons. A
+    /// proof within [`G2_STEER_DEAD`] of even counts as even.
+    fn after(self, n: usize, late: f64) -> Self {
+        let late = if late.abs() < G2_STEER_DEAD {
+            0.0
+        } else {
+            late
+        };
+        let at = if late * self.late > 0.0 {
+            let step = late.clamp(-G2_STEER_CLAMP, G2_STEER_CLAMP);
+            (self.at + G2_STEER_GAIN * n as f64 * step).clamp(0.0, n as f64)
+        } else {
+            self.at
+        };
+        Self { at, late }
+    }
+}
+
+/// Steps of [`G2Split`]'s share across the query.
+#[cfg(not(target_arch = "wasm32"))]
+const G2_SHARE_GRID: usize = 64;
+/// How much of the query one proof moves the aim by, per unit of [`G2Aim::after`]'s `late`.
+#[cfg(not(target_arch = "wasm32"))]
+const G2_STEER_GAIN: f64 = 0.2;
+/// The `late` under which a proof counts as even. A share the device takes costs it a sort
+/// and a G2 point stage of their own, and under light load (12 spinning threads) a steering
+/// without it settled at 6 to 9% of js_16x16_d32's query with the pool still 10 to 50 ms
+/// late, and the proof slower than at none.
+#[cfg(not(target_arch = "wasm32"))]
+const G2_STEER_DEAD: f64 = 0.1;
+/// The most `late` one proof is taken at, either way: 5% of the query a proof at most.
+#[cfg(not(target_arch = "wasm32"))]
+const G2_STEER_CLAMP: f64 = 0.25;
 
 /// The pool [`PreparedCircuit::h_and_msms`] runs B in G2 on, or `None` to keep it on the
 /// device. `G16_WGPU_CPU_G2=1` or `0` forces it; otherwise it is on for every adapter that
@@ -927,17 +1163,17 @@ impl WgpuCircuit {
         work: Work,
         t: &mut StageTimings,
     ) -> Result<MsmOutputs, ProveError> {
-        self.msms_on_device(witness, h, work, true, t).await
+        self.msms_on_device(witness, h, work, G2Job::Whole, t).await
     }
 
-    /// [`Self::msms_async_with`], with B in G2 left out when `b_g2` is false: its slot in
-    /// the result is the identity, for the caller to fill.
+    /// [`Self::msms_async_with`], with B in G2 over the whole query or the part `g2`
+    /// names: the rest of the point is the caller's to add.
     async fn msms_on_device(
         &self,
         witness: &[Fr],
         h: &HPoly,
         work: Work,
-        b_g2: bool,
+        g2: G2Job,
         t: &mut StageTimings,
     ) -> Result<MsmOutputs, ProveError> {
         self.check_witness(witness)?;
@@ -985,8 +1221,10 @@ impl WgpuCircuit {
         let domain = self.pk.domain_size as u32;
 
         // Four G1 jobs and one G2, in stage order, so the results come back as
-        // [A, B-G2, B-G1, L, H] and `MsmOutputs` is filled positionally; without B-G2 they
-        // come back as [A, B-G1, L, H].
+        // [A, B-G2, B-G1, L, H] and `MsmOutputs` is filled positionally; with B-G2 over a
+        // tail of the query they come back as [A, B-G1, L, H, B-G2], the tail last in a
+        // group of its own because it covers other positions.
+        let b_g2 = matches!(g2, G2Job::Whole);
         let mut witness_jobs = vec![Job::G1 {
             bases: &self.a_bases,
             base_off: 0,
@@ -1009,6 +1247,42 @@ impl WgpuCircuit {
             bases: &self.h_bases,
             base_off: 0,
         }];
+        // The tail of B in G2, from `from` on, over its own live index when B has one. An
+        // empty one, or an empty tail, is no job at all.
+        let tail = match &g2 {
+            G2Job::Tail { from, live } if *from < n_vars => match live {
+                Some(l) if l.is_empty() => None,
+                _ => Some((*from, live.as_deref())),
+            },
+            _ => None,
+        };
+        let tail_jobs = tail.map(|(from, _)| {
+            [Job::G2 {
+                bases: &self.b_g2_bases,
+                base_off: from,
+            }]
+        });
+        // Its general and ones among the positions it sorts, as `witness_counts` counts the
+        // others.
+        let tail_counts = match (tail, work) {
+            (Some((from, live)), Work::Variable) => {
+                let mut c = Counts::default();
+                let at = |i: usize| &witness[from as usize + i];
+                let mut add = |x: &Fr| {
+                    if !x.is_zero() {
+                        let one = u32::from(x.is_one());
+                        c.ones += one;
+                        c.general += 1 - one;
+                    }
+                };
+                match live {
+                    Some(l) => l.positions().iter().for_each(|&p| add(at(p as usize))),
+                    None => (0..(n_vars - from) as usize).for_each(|i| add(at(i))),
+                }
+                Some(c)
+            }
+            _ => None,
+        };
         // The sorts over the witness, as (jobs, general scalars and ones, live index). One
         // for all three jobs when neither query has an index; otherwise A's and B's apart,
         // each over its own live positions, because the two queries are at infinity in
@@ -1031,7 +1305,7 @@ impl WgpuCircuit {
         // so a Metal handle reaching here is an error rather than a reinterpreted pointer.
         let handle = h.require_handle::<WgpuHandle>(crate::stages::TAG)?;
         let host_h = h.to_host();
-        let (mont, groups) = match handle {
+        let (mont, mut groups) = match handle {
             Some(handle) => {
                 if handle.len() != self.pk.domain_size {
                     return Err(bad(format!(
@@ -1139,8 +1413,26 @@ impl WgpuCircuit {
             }
         };
 
+        if let (Some((from, live)), Some(jobs)) = (tail, tail_jobs.as_ref()) {
+            groups.push(Group {
+                scalars: match handle {
+                    Some(handle) => Source::Device {
+                        buf: handle.witness_std(),
+                        general: tail_counts.map(|c| c.general),
+                        ones: tail_counts.map(|c| c.ones),
+                    },
+                    None => Source::Host(witness),
+                },
+                scalar_off: from,
+                n: n_vars - from,
+                jobs,
+                work,
+                live,
+            });
+        }
+
         let out = self.msm.run(&self.device, mont, &groups).await?;
-        let jobs = 4 + usize::from(b_g2);
+        let jobs = 4 + usize::from(b_g2) + usize::from(tail_jobs.is_some());
         if out.len() != jobs {
             return Err(bad(format!(
                 "the MSM batch returned {} results for {jobs} jobs",
@@ -1152,6 +1444,8 @@ impl WgpuCircuit {
             a_g1: out[0].g1()?,
             b_g2: if b_g2 {
                 out[1].g2()?
+            } else if tail_jobs.is_some() {
+                out[4].g2()?
             } else {
                 snarkrs_field::G2Projective::zero()
             },
@@ -1313,6 +1607,31 @@ const _: () = {
 mod tests {
     use super::*;
     use snarkrs_formats::Matrix;
+
+    /// The steering moves towards whichever of the two finished last, by a bounded step,
+    /// and stays inside the query.
+    #[test]
+    fn the_g2_share_is_steered_towards_the_later_finisher() {
+        let n = 1000;
+        let aim = |at: f64, late: f64| G2Aim { at, late };
+        let step = G2_STEER_GAIN * 1000.0 * 0.15;
+        assert_eq!(aim(0.0, 0.15).after(n, 0.15).at, step);
+        assert_eq!(aim(50.0, -0.15).after(n, -0.15).at, 50.0 - step);
+        // The first proof, and one that disagrees with the proof before, move nothing and
+        // are remembered.
+        assert_eq!(G2Aim::default().after(n, 0.15), aim(0.0, 0.15));
+        assert_eq!(aim(50.0, -0.15).after(n, 0.15), aim(50.0, 0.15));
+        assert_eq!(aim(50.0, 0.15).after(n, -0.15), aim(50.0, -0.15));
+        // A proof within the dead zone is even, and the next one cannot agree with it.
+        assert_eq!(aim(50.0, 0.15).after(n, 0.05), aim(50.0, 0.0));
+        assert_eq!(aim(50.0, 0.0).after(n, 0.15), aim(50.0, 0.15));
+        // One proof that another process held up moves it no further than this.
+        let most = G2_STEER_GAIN * 1000.0 * G2_STEER_CLAMP;
+        assert_eq!(aim(0.0, 0.15).after(n, 5.0).at, most);
+        assert_eq!(aim(100.0, -0.15).after(n, -5.0).at, 100.0 - most);
+        assert_eq!(aim(1.0, -0.15).after(n, -0.15).at, 0.0);
+        assert_eq!(aim(999.0, 0.15).after(n, 0.15).at, 1000.0);
+    }
 
     #[test]
     #[ignore = "requires a native GPU and bench/artifacts/tiny_mul/circuit.zkey"]
