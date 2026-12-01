@@ -46,6 +46,12 @@ impl PackedG2 {
 }
 
 impl<P: SWCurveConfig> PackedBases<P> {
+    /// Bytes a [`PackedBases`] of `n` bases takes: each coordinate's 256 bits as five
+    /// 52-bit limbs, so 80 bytes a G1 base and 160 a G2 one.
+    pub fn bytes_for(n: usize) -> usize {
+        n * 2 * size_of::<P::BaseField>() / 4 * 5
+    }
+
     /// Bytes the rows take.
     pub fn bytes(&self) -> usize {
         self.rows.len() * size_of::<u64>()
@@ -59,5 +65,27 @@ impl<P: SWCurveConfig> PackedBases<P> {
             "packed bases built for another query"
         );
         &self.rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_ec::AffineRepr;
+
+    #[test]
+    fn bytes_for_is_what_packing_takes() {
+        assert_eq!(PackedG1::bytes_for(3), 240);
+        assert_eq!(PackedG2::bytes_for(3), 480);
+        let g1 = vec![G1Affine::generator(); 5];
+        let g2 = vec![G2Affine::generator(); 5];
+        match (PackedG1::new(&g1), PackedG2::new(&g2)) {
+            (Some(p1), Some(p2)) => {
+                assert_eq!(p1.bytes(), PackedG1::bytes_for(5));
+                assert_eq!(p2.bytes(), PackedG2::bytes_for(5));
+            }
+            (None, None) => assert!(!crate::ifma_fill()),
+            _ => panic!("one group packed and the other did not"),
+        }
     }
 }

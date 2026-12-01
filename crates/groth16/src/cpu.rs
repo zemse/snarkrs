@@ -63,13 +63,14 @@ impl Backend for CpuBackend {
         circuit.constant_work = self.constant_work;
         circuit.msm.constant_work = self.constant_work;
         let fallback = if self.shifted {
-            ShiftPolicy::Auto
+            MemPolicy::Auto
         } else {
-            ShiftPolicy::Off
+            MemPolicy::Off
         };
-        let policy = ShiftPolicy::from_env().unwrap_or(fallback);
+        let policy = MemPolicy::from_env("G16_MSM_SHIFTED").unwrap_or(fallback);
         circuit.shifted = Shifted::build(&circuit, policy);
-        circuit.packed = Packed::build(&circuit);
+        let policy = MemPolicy::from_env("G16_MSM_PACKED").unwrap_or(MemPolicy::Auto);
+        circuit.packed = Packed::build(&circuit, policy);
         Ok(Box::new(circuit))
     }
 }
@@ -99,34 +100,76 @@ pub struct CpuCircuit {
     packed: Packed,
 }
 
-/// What [`CpuBackend::with_shifted_bases`] or `G16_MSM_SHIFTED` asks for: none, as much as
-/// [`Shifted::budget`] allows, or up to a byte count (everything, for `1`).
+/// How much memory a per-key precompute may take, from [`CpuBackend::with_shifted_bases`],
+/// `G16_MSM_SHIFTED` or `G16_MSM_PACKED`: none, as much as [`spare_memory`] allows, or up
+/// to a byte count (everything, for `1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShiftPolicy {
+enum MemPolicy {
     Off,
     Auto,
     Limit(usize),
 }
 
-impl ShiftPolicy {
-    /// `None` when the variable is unset or unreadable, which leaves the backend's choice.
-    fn from_env() -> Option<Self> {
-        let v = std::env::var("G16_MSM_SHIFTED").ok()?;
+impl MemPolicy {
+    /// `None` when `var` is unset or unreadable, which leaves the backend's choice.
+    fn from_env(var: &str) -> Option<Self> {
+        Self::parse(&std::env::var(var).ok()?)
+    }
+
+    /// `0` or `off`, `auto`, `1` or `on`, or a limit in MiB.
+    fn parse(v: &str) -> Option<Self> {
         Some(match v.trim() {
-            "0" | "off" => ShiftPolicy::Off,
-            "auto" => ShiftPolicy::Auto,
-            "1" | "on" => ShiftPolicy::Limit(usize::MAX),
-            mib => ShiftPolicy::Limit(mib.parse::<usize>().ok()?.saturating_mul(1 << 20)),
+            "0" | "off" => MemPolicy::Off,
+            "auto" => MemPolicy::Auto,
+            "1" | "on" => MemPolicy::Limit(usize::MAX),
+            mib => MemPolicy::Limit(mib.parse::<usize>().ok()?.saturating_mul(1 << 20)),
         })
     }
+
+    /// The bytes to spend, `unknown` where [`spare_memory`] cannot tell; `None` for off.
+    fn budget(self, circuit: &CpuCircuit, unknown: usize) -> Option<usize> {
+        match self {
+            MemPolicy::Off => None,
+            MemPolicy::Auto => Some(spare_memory(circuit).unwrap_or(unknown)),
+            MemPolicy::Limit(b) => Some(b),
+        }
+    }
+}
+
+/// What a per-key precompute may take without pushing the machine into swap: the memory
+/// free now, the key and anything built before already counted out of it, less one proof's
+/// working set and a fifth of physical memory as margin for everything else. `None` where
+/// the platform does not say.
+fn spare_memory(circuit: &CpuCircuit) -> Option<usize> {
+    let (total, free) = (crate::memory::total()?, crate::memory::available()?);
+    let n = circuit.domain.size() as u64;
+    let m = circuit.pk.n_vars as u64;
+    // Stage 0's three vectors, the private witness behind H, the three scalar copies
+    // the A and B prescans keep, and room for the MSMs' bucket arrays.
+    let working = 3 * 32 * n + 32 * m + 3 * 36 * m + (256 << 20);
+    Some(free.saturating_sub(working + total / 5) as usize)
+}
+
+/// Which of the four queries, H and L together, A, B in G2 and B in G1, get a build of
+/// `bytes[i]`: in that order, each if it fits what the ones before left of `budget`. A
+/// zero is a query with nothing to build.
+fn pick(bytes: [usize; 4], mut budget: usize) -> [bool; 4] {
+    bytes.map(|b| {
+        let fits = b > 0 && b <= budget;
+        if fits {
+            budget -= b;
+        }
+        fits
+    })
 }
 
 /// Fixed-base tables for the MSMs ([`ShiftedBases`]), built once at prepare: each removes
 /// all but one of its MSM's bucket reductions and the Horner doublings, and lets the window
 /// widen, at the price of a copy of the query per window. Taken in order of time saved per
 /// byte, H and L together first, then A, B in G2 and B in G1, each only if it fits what is
-/// left of the budget. None where the x86 IFMA fill runs: it takes the ordinary path past
-/// a table (flat on a Xeon 8488C, prepare 6.1 s) and would lose the [`Packed`] bases.
+/// left of the budget ([`pick`]). None where the x86 IFMA fill runs: it takes the ordinary
+/// path past a table (flat on a Xeon 8488C, prepare 6.1 s) and would lose the [`Packed`]
+/// bases.
 #[derive(Default)]
 struct Shifted {
     hl: Option<ShiftedG1>,
@@ -136,60 +179,44 @@ struct Shifted {
 }
 
 impl Shifted {
-    fn build(circuit: &CpuCircuit, policy: ShiftPolicy) -> Self {
+    /// Under `auto`, nothing where the platform does not say how much memory is free.
+    fn build(circuit: &CpuCircuit, policy: MemPolicy) -> Self {
         if snarkrs_msm::ifma_fill() {
             return Self::default();
         }
-        let mut left = match policy {
-            ShiftPolicy::Off => return Self::default(),
-            ShiftPolicy::Auto => Self::budget(circuit),
-            ShiftPolicy::Limit(b) => b,
+        let Some(budget) = policy.budget(circuit, 0) else {
+            return Self::default();
         };
         let threads = circuit.msm.threads;
         let pk = &circuit.pk;
-        let mut take = |n: usize, bytes: usize| {
-            let fits = n > 0 && bytes <= left;
-            if fits {
-                left -= bytes;
-            }
-            fits
-        };
         let live = |q: &[G1Affine]| q.iter().filter(|p| !p.infinity).count();
-        let g1 = |q: &[G1Affine], take: &mut dyn FnMut(usize, usize) -> bool| {
-            let c = ShiftedBases::<g1::Config>::window(live(q), threads);
-            take(q.len(), ShiftedG1::bytes(q.len(), c)).then(|| ShiftedG1::new(q, c))
-        };
-        let hl = g1(&circuit.hl_query, &mut take);
-        let a = g1(&pk.a_query, &mut take);
-        let b_g2 = {
-            let q = &pk.b_g2_query;
-            let n = q.iter().filter(|p| !p.infinity).count();
-            let c = ShiftedBases::<g2::Config>::window(n, threads);
-            take(q.len(), ShiftedG2::bytes(q.len(), c)).then(|| ShiftedG2::new(q, c))
-        };
-        let b_g1 = g1(&pk.b_g1_query, &mut take);
-        Shifted { hl, a, b_g2, b_g1 }
-    }
-
-    /// What the tables may take without pushing the machine into swap: the memory free
-    /// now, the key already counted out of it, less one proof's working set and a fifth of
-    /// physical memory as margin for everything else. Zero where neither is known.
-    fn budget(circuit: &CpuCircuit) -> usize {
-        let (Some(total), Some(free)) = (crate::memory::total(), crate::memory::available()) else {
-            return 0;
-        };
-        let n = circuit.domain.size() as u64;
-        let m = circuit.pk.n_vars as u64;
-        // Stage 0's three vectors, the private witness behind H, the three scalar copies
-        // the A and B prescans keep, and room for the MSMs' bucket arrays.
-        let working = 3 * 32 * n + 32 * m + 3 * 36 * m + (256 << 20);
-        free.saturating_sub(working + total / 5) as usize
+        let c1 = |q: &[G1Affine]| ShiftedBases::<g1::Config>::window(live(q), threads);
+        let (c_hl, c_a, c_b1) = (c1(&circuit.hl_query), c1(&pk.a_query), c1(&pk.b_g1_query));
+        let n_b2 = pk.b_g2_query.iter().filter(|p| !p.infinity).count();
+        let c_b2 = ShiftedBases::<g2::Config>::window(n_b2, threads);
+        let [hl, a, b_g2, b_g1] = pick(
+            [
+                ShiftedG1::bytes(circuit.hl_query.len(), c_hl),
+                ShiftedG1::bytes(pk.a_query.len(), c_a),
+                ShiftedG2::bytes(pk.b_g2_query.len(), c_b2),
+                ShiftedG1::bytes(pk.b_g1_query.len(), c_b1),
+            ],
+            budget,
+        );
+        Shifted {
+            hl: hl.then(|| ShiftedG1::new(&circuit.hl_query, c_hl)),
+            a: a.then(|| ShiftedG1::new(&pk.a_query, c_a)),
+            b_g2: b_g2.then(|| ShiftedG2::new(&pk.b_g2_query, c_b2)),
+            b_g1: b_g1.then(|| ShiftedG1::new(&pk.b_g1_query, c_b1)),
+        }
     }
 }
 
 /// The queries converted once for the x86 IFMA fill ([`PackedG1`]), which otherwise converts
 /// the bases each MSM reaches on every proof. Built where that fill runs and the query has
-/// no shifted table; 80 bytes a G1 base and 160 a G2 one.
+/// no shifted table; 80 bytes a G1 base and 160 a G2 one, 490 MB on anon-aadhaar. Taken in
+/// [`Shifted`]'s order, H and L first as the largest, each only if it fits `G16_MSM_PACKED`'s
+/// budget (default `auto`); a query left out converts per MSM as before.
 #[derive(Default)]
 struct Packed {
     hl: Option<PackedG1>,
@@ -199,20 +226,41 @@ struct Packed {
 }
 
 impl Packed {
-    fn build(circuit: &CpuCircuit) -> Self {
-        let (pk, shifted) = (&circuit.pk, &circuit.shifted);
-        let g1 = |q: &[G1Affine], has_table: bool| {
-            (!has_table && !q.is_empty())
-                .then(|| PackedG1::new(q))
-                .flatten()
+    /// Under `auto`, everything where the platform does not say how much memory is free,
+    /// as before there was a budget: it is about one more copy of the queries.
+    fn build(circuit: &CpuCircuit, policy: MemPolicy) -> Self {
+        if !snarkrs_msm::ifma_fill() {
+            return Self::default();
+        }
+        let Some(budget) = policy.budget(circuit, usize::MAX) else {
+            return Self::default();
         };
+        let (pk, shifted) = (&circuit.pk, &circuit.shifted);
+        let g1 = |q: &[G1Affine], table: bool| {
+            if table {
+                0
+            } else {
+                PackedG1::bytes_for(q.len())
+            }
+        };
+        let [hl, a, b_g2, b_g1] = pick(
+            [
+                g1(&circuit.hl_query, shifted.hl.is_some()),
+                g1(&pk.a_query, shifted.a.is_some()),
+                if shifted.b_g2.is_some() {
+                    0
+                } else {
+                    PackedG2::bytes_for(pk.b_g2_query.len())
+                },
+                g1(&pk.b_g1_query, shifted.b_g1.is_some()),
+            ],
+            budget,
+        );
         Packed {
-            hl: g1(&circuit.hl_query, shifted.hl.is_some()),
-            a: g1(&pk.a_query, shifted.a.is_some()),
-            b_g2: (shifted.b_g2.is_none() && !pk.b_g2_query.is_empty())
-                .then(|| PackedG2::new(&pk.b_g2_query))
-                .flatten(),
-            b_g1: g1(&pk.b_g1_query, shifted.b_g1.is_some()),
+            hl: hl.then(|| PackedG1::new(&circuit.hl_query)).flatten(),
+            a: a.then(|| PackedG1::new(&pk.a_query)).flatten(),
+            b_g2: b_g2.then(|| PackedG2::new(&pk.b_g2_query)).flatten(),
+            b_g1: b_g1.then(|| PackedG1::new(&pk.b_g1_query)).flatten(),
         }
     }
 }
@@ -1265,10 +1313,10 @@ mod tests {
             .0;
         let plain = load().unwrap();
         let mut shifted = load().unwrap();
-        let none = Shifted::build(&shifted, ShiftPolicy::Limit(1 << 10));
+        let none = Shifted::build(&shifted, MemPolicy::Limit(1 << 10));
         assert!(none.hl.is_none() && none.a.is_none() && none.b_g2.is_none());
-        shifted.shifted = Shifted::build(&shifted, ShiftPolicy::Limit(usize::MAX));
-        shifted.packed = Packed::build(&shifted);
+        shifted.shifted = Shifted::build(&shifted, MemPolicy::Limit(usize::MAX));
+        shifted.packed = Packed::build(&shifted, MemPolicy::Auto);
         let (s, p) = (&shifted.shifted, &shifted.packed);
         if snarkrs_msm::ifma_fill() {
             assert!(s.hl.is_none() && s.a.is_none() && s.b_g2.is_none() && s.b_g1.is_none());
@@ -1280,6 +1328,70 @@ mod tests {
         let mut t = StageTimings::default();
         let want = plain.h_and_msms(&witness, &mut t).unwrap();
         let got = shifted.h_and_msms(&witness, &mut t).unwrap();
+        assert_eq!(
+            (got.a_g1, got.b_g2, got.b_g1, got.l_g1 + got.h_g1),
+            (want.a_g1, want.b_g2, want.b_g1, want.l_g1 + want.h_g1)
+        );
+    }
+
+    #[test]
+    fn the_budget_is_taken_in_query_order_and_skips_what_does_not_fit() {
+        assert_eq!(pick([4, 3, 2, 1], usize::MAX), [true; 4]);
+        assert_eq!(pick([4, 3, 2, 1], 0), [false; 4]);
+        assert_eq!(pick([4, 3, 2, 1], 6), [true, false, true, false]);
+        assert_eq!(pick([4, 3, 2, 1], 5), [true, false, false, true]);
+        assert_eq!(pick([0, 3, 0, 1], 10), [false, true, false, true]);
+    }
+
+    #[test]
+    fn memory_policies_parse_as_documented() {
+        assert_eq!(MemPolicy::parse("0"), Some(MemPolicy::Off));
+        assert_eq!(MemPolicy::parse("off"), Some(MemPolicy::Off));
+        assert_eq!(MemPolicy::parse(" auto "), Some(MemPolicy::Auto));
+        assert_eq!(MemPolicy::parse("1"), Some(MemPolicy::Limit(usize::MAX)));
+        assert_eq!(MemPolicy::parse("512"), Some(MemPolicy::Limit(512 << 20)));
+        assert_eq!(MemPolicy::parse("lots"), None);
+    }
+
+    /// Packed bases are built only where the IFMA fill runs, as many as the budget takes;
+    /// a partial set proves the same MSMs as a full one.
+    #[test]
+    fn packed_bases_follow_the_budget() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/artifacts/js_2x2_d32");
+        if !dir.join("circuit.wtns").is_file() {
+            resources::skip("packed_bases_follow_the_budget: missing js_2x2_d32");
+            return;
+        }
+        let mut circuit =
+            CpuCircuit::new(ProvingKey::load(&dir.join("circuit.zkey")).unwrap()).unwrap();
+        let built = |p: &Packed| {
+            [
+                p.hl.is_some(),
+                p.a.is_some(),
+                p.b_g2.is_some(),
+                p.b_g1.is_some(),
+            ]
+        };
+        let hl = PackedG1::bytes_for(circuit.hl_query.len());
+        let ifma = snarkrs_msm::ifma_fill();
+        for (policy, want) in [
+            (MemPolicy::Off, [false; 4]),
+            (MemPolicy::Limit(0), [false; 4]),
+            (MemPolicy::Limit(hl), [true, false, false, false]),
+            (MemPolicy::Limit(usize::MAX), [true; 4]),
+        ] {
+            let want = if ifma { want } else { [false; 4] };
+            assert_eq!(built(&Packed::build(&circuit, policy)), want, "{policy:?}");
+        }
+        let witness = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
+            .unwrap()
+            .0;
+        let mut t = StageTimings::default();
+        circuit.packed = Packed::build(&circuit, MemPolicy::Limit(usize::MAX));
+        let want = circuit.h_and_msms(&witness, &mut t).unwrap();
+        circuit.packed = Packed::build(&circuit, MemPolicy::Limit(hl));
+        let got = circuit.h_and_msms(&witness, &mut t).unwrap();
         assert_eq!(
             (got.a_g1, got.b_g2, got.b_g1, got.l_g1 + got.h_g1),
             (want.a_g1, want.b_g2, want.b_g1, want.l_g1 + want.h_g1)
