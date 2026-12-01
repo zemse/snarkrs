@@ -223,6 +223,27 @@ fn chunks_agree<P: FastFill>(bases: &[Affine<P>], scalars: &[Fr], cs: &[u32]) ->
                     );
                     checked += 1;
                 }
+                // The range split three ways into fills of their own, closed together as
+                // `ganged_windows` closes a window, and two halves of the same points.
+                let thirds = (0..3).map(|i| i * n / 3..(i + 1) * n / 3);
+                let halves = [0..n, 0..n / 2, n / 2..n];
+                let want = window_chunk_batch(bases, scan, 0..n, w, c, Work::Variable);
+                let doubled = want + want;
+                for (ranges, want) in [
+                    (thirds.collect::<Vec<_>>(), want),
+                    (halves.to_vec(), doubled),
+                ] {
+                    let fills = ranges
+                        .into_iter()
+                        .map(|range| {
+                            let mut fill = P::new_fill(prep, bases, scan, c);
+                            P::fill(&mut fill, scan, range, w, c, Work::Variable);
+                            fill
+                        })
+                        .collect();
+                    assert_eq!(P::close(fills), want, "merged, window {w} at c = {c}");
+                    checked += 1;
+                }
             }
         }
     }

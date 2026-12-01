@@ -685,7 +685,7 @@ where
                 for threads in [1, 12] {
                     for work in [Work::Variable, Work::Constant] {
                         assert_eq!(
-                            ganged_windows(&bases, &scan, c, work, threads, grain),
+                            ganged_batch(&bases, &scan, c, work, threads, grain),
                             want,
                             "{len} points at c = {c}, pieces of {grain}, {threads} threads"
                         );
@@ -713,7 +713,7 @@ fn ganged_pieces_g2() {
 fn a_gang_closes_with_every_fill() {
     type P = snarkrs_field::g1::Config;
     let fill = || Some(BatchFill::<P>::new(16, 8));
-    let gang = Gang::<P>::new();
+    let gang = Gang::<BatchFill<P>, P>::new();
     let pieces = 3;
     assert!(gang.enter() && gang.enter() && gang.enter());
     gang.next.store(2, Ordering::Relaxed);

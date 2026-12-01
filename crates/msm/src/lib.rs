@@ -1647,18 +1647,18 @@ fn split_grain(n_buckets: usize) -> usize {
 }
 
 /// One window of [`ganged_windows`]: its point range as numbered pieces that threads
-/// claim, and the fills of the threads that claimed any.
-struct Gang<P: RawCurve> {
+/// claim, and the fills `F` of the threads that claimed any.
+struct Gang<F, P: SWCurveConfig> {
     /// The next unclaimed piece. Runs past the piece count once the window is claimed out.
     next: AtomicUsize,
     /// Threads between [`Self::enter`] and [`Self::leave`], for the next thread's choice.
     inside: AtomicUsize,
     /// The fills of the threads that have left, and whether the window has been closed.
-    left: Mutex<(Vec<BatchFill<P>>, bool)>,
+    left: Mutex<(Vec<F>, bool)>,
     sum: OnceLock<Projective<P>>,
 }
 
-impl<P: RawCurve> Gang<P> {
+impl<F, P: SWCurveConfig> Gang<F, P> {
     fn new() -> Self {
         Gang {
             next: AtomicUsize::new(0),
@@ -1680,7 +1680,7 @@ impl<P: RawCurve> Gang<P> {
 
     /// Hand in the fill, if any piece was claimed. The last thread out of a window with
     /// no piece left gets every fill back and closes it.
-    fn leave(&self, fill: Option<BatchFill<P>>, pieces: usize) -> Option<Vec<BatchFill<P>>> {
+    fn leave(&self, fill: Option<F>, pieces: usize) -> Option<Vec<F>> {
         let mut left = self.left.lock().unwrap();
         left.0.extend(fill);
         let inside = self.inside.fetch_sub(1, Ordering::Relaxed) - 1;
@@ -1692,7 +1692,9 @@ impl<P: RawCurve> Gang<P> {
     }
 }
 
-/// Every window of an MSM through the batch-affine fill, on `threads` threads of the pool.
+/// Every window of an MSM through a batch-affine fill, on `threads` threads of the pool:
+/// `new` starts a thread's fill of a window, `fill` adds a point range of a window to it,
+/// and `close` sums a window's fills.
 ///
 /// The tasks are not the windows. A window is a list of pieces of `grain` points, and a
 /// thread takes a whole window that nobody has started while there is one, then joins
@@ -1701,24 +1703,20 @@ impl<P: RawCurve> Gang<P> {
 /// shared out piece by piece, and no thread waits on another's window: with equal tasks
 /// a window each, 17 of them on eight fast and four slow cores had the fast ones idle
 /// while the slow ones finished their first. The last thread out of a window adds its
-/// fills together ([`merge_fills`]) and reduces once ([`chunked_running_sum`]), both cut
-/// into tasks for whoever is free.
-fn ganged_windows<P: RawCurve>(
-    bases: &[Affine<P>],
-    scan: &Prescan<P>,
+/// fills together and reduces once, for the portable fill [`merge_fills`] and
+/// [`chunked_running_sum`], both cut into tasks for whoever is free.
+#[allow(clippy::too_many_arguments)]
+fn ganged_windows<P: SWCurveConfig, F: Send>(
+    m: usize,
     c: u32,
-    work: Work,
     threads: usize,
     grain: usize,
-) -> Vec<Projective<P>>
-where
-    P::BaseField: Send + Sync,
-{
-    let m = scan.idx.len();
-    // `d` is in [-2^(c-1), 2^(c-1)], so `2^(c-1)` buckets is tight.
-    let n_buckets = 1usize << (c - 1);
+    new: impl Fn() -> F + Sync,
+    fill: impl Fn(&mut F, core::ops::Range<usize>, usize) + Sync,
+    close: impl Fn(Vec<F>) -> Projective<P> + Sync,
+) -> Vec<Projective<P>> {
     let pieces = m.div_ceil(grain);
-    let gangs: Vec<Gang<P>> = (0..RECODE_BITS.div_ceil(c as usize))
+    let gangs: Vec<Gang<F, P>> = (0..RECODE_BITS.div_ceil(c as usize))
         .map(|_| Gang::new())
         .collect();
     let fresh = AtomicUsize::new(0);
@@ -1727,7 +1725,7 @@ where
         if w < gangs.len() {
             return Some(w);
         }
-        let share = |g: &Gang<P>| {
+        let share = |g: &Gang<F, P>| {
             let unclaimed = pieces.saturating_sub(g.next.load(Ordering::Relaxed));
             (unclaimed << 8) / (g.inside.load(Ordering::Relaxed) + 1)
         };
@@ -1740,25 +1738,18 @@ where
             if !gang.enter() {
                 continue;
             }
-            let mut fill = None;
+            let mut mine = None;
             loop {
                 let piece = gang.next.fetch_add(1, Ordering::Relaxed);
                 if piece >= pieces {
                     break;
                 }
-                let fill =
-                    fill.get_or_insert_with(|| BatchFill::new(n_buckets, batch_size(n_buckets)));
                 let range = piece * grain..((piece + 1) * grain).min(m);
-                window_fill(fill, bases, scan, range, w, c, work);
+                fill(mine.get_or_insert_with(&new), range, w);
             }
-            if let Some(mut fills) = gang.leave(fill, pieces) {
-                merge_fills(&mut fills);
-                // No fill at all is an MSM of no points.
-                let sum = fills.first().map_or(Xyzz::ZERO, |fill| {
-                    chunked_running_sum::<P>(&fill.xy, &fill.occupied)
-                });
+            if let Some(fills) = gang.leave(mine, pieces) {
                 // Closed once, by this thread.
-                let _ = gang.sum.set(to_projective(&sum));
+                let _ = gang.sum.set(close(fills));
             }
         }
     };
@@ -1772,6 +1763,38 @@ where
         .into_iter()
         .map(|g| g.sum.into_inner().expect("every window was closed"))
         .collect()
+}
+
+/// [`ganged_windows`] on the portable fill.
+fn ganged_batch<P: RawCurve>(
+    bases: &[Affine<P>],
+    scan: &Prescan<P>,
+    c: u32,
+    work: Work,
+    threads: usize,
+    grain: usize,
+) -> Vec<Projective<P>>
+where
+    P::BaseField: Send + Sync,
+{
+    // `d` is in [-2^(c-1), 2^(c-1)], so `2^(c-1)` buckets is tight.
+    let n_buckets = 1usize << (c - 1);
+    ganged_windows(
+        scan.idx.len(),
+        c,
+        threads,
+        grain,
+        || BatchFill::new(n_buckets, batch_size(n_buckets)),
+        |fill, range, w| window_fill(fill, bases, scan, range, w, c, work),
+        |mut fills| {
+            merge_fills(&mut fills);
+            // No fill at all is an MSM of no points.
+            let sum = fills.first().map_or(Xyzz::ZERO, |fill| {
+                chunked_running_sum::<P>(&fill.xy, &fill.occupied)
+            });
+            to_projective(&sum)
+        },
+    )
 }
 
 /// A per-group replacement for [`window_fill`], prepared once per MSM. Only an
@@ -1792,6 +1815,29 @@ trait FastFill: RawCurve {
     type Ones: OnesSum<Self>;
     /// `None` when the replacement cannot run here.
     fn ones() -> Option<Self::Ones>;
+    /// One thread's bucket set for a window of `c` bits.
+    type Fill<'a>: Send + Sync
+    where
+        Self: 'a;
+    fn new_fill<'a>(
+        prep: &'a Self::Prepared<'_>,
+        bases: &'a [Affine<Self>],
+        scan: &'a Prescan<Self>,
+        c: u32,
+    ) -> Self::Fill<'a>;
+    /// `range` of the scan into `fill`, digits of `window`.
+    fn fill(
+        fill: &mut Self::Fill<'_>,
+        scan: &Prescan<Self>,
+        range: core::ops::Range<usize>,
+        window: usize,
+        c: u32,
+        work: Work,
+    );
+    /// The window sum of fills of one window, nonempty.
+    fn close(fills: Vec<Self::Fill<'_>>) -> Projective<Self>;
+    /// One range of one window, reduced on its own.
+    #[cfg(all(test, target_arch = "x86_64"))]
     fn window_chunk(
         prep: &Self::Prepared<'_>,
         bases: &[Affine<Self>],
@@ -1800,7 +1846,11 @@ trait FastFill: RawCurve {
         window: usize,
         c: u32,
         work: Work,
-    ) -> Projective<Self>;
+    ) -> Projective<Self> {
+        let mut fill = Self::new_fill(prep, bases, scan, c);
+        Self::fill(&mut fill, scan, range, window, c, work);
+        Self::close(vec![fill])
+    }
 }
 
 /// No replacement: `prepare` always declines, so `window_chunk` is never reached.
@@ -1823,16 +1873,30 @@ macro_rules! no_fast_fill {
             fn ones() -> Option<OnesFold<Self>> {
                 None
             }
-            fn window_chunk(
-                prep: &Self::Prepared<'_>,
-                _: &[Affine<Self>],
+            type Fill<'a> = core::convert::Infallible;
+            fn new_fill<'a>(
+                prep: &'a Self::Prepared<'_>,
+                _: &'a [Affine<Self>],
+                _: &'a Prescan<Self>,
+                _: u32,
+            ) -> Self::Fill<'a> {
+                match *prep {}
+            }
+            fn fill(
+                fill: &mut Self::Fill<'_>,
                 _: &Prescan<Self>,
                 _: core::ops::Range<usize>,
                 _: usize,
                 _: u32,
                 _: Work,
-            ) -> Projective<Self> {
-                match *prep {}
+            ) {
+                match *fill {}
+            }
+            fn close(fills: Vec<Self::Fill<'_>>) -> Projective<Self> {
+                match fills.into_iter().next() {
+                    Some(fill) => match fill {},
+                    None => Projective::zero(),
+                }
             }
         }
     };
@@ -1912,9 +1976,10 @@ where
     // Windows are independent, so they are the first axis of parallelism, and at BN254
     // sizes there are usually more of them (17 to 20) than there are cores. The wide
     // windows, the batch-affine ones, go to [`ganged_windows`], which shares the point
-    // range of the last windows out between the threads. The XYZZ fill and the x86 one
-    // keep the older rule: when there are fewer windows than twice the pool, split the
-    // point range too and give each chunk its own bucket array, reduced on its own.
+    // range of the last windows out between the threads, on the x86 IFMA fill as on the
+    // portable one. The XYZZ fill keeps the older rule: when there are fewer windows than
+    // twice the pool, split the point range too and give each chunk its own bucket array,
+    // reduced on its own.
     // Summing the per-chunk reduced sums is exact because the running-sum reduction is
     // linear in the buckets. Twice the pool rather than once: 16 windows on 12 threads are
     // two waves of equal tasks, the second a third full, and with four of the twelve being
@@ -1938,15 +2003,20 @@ where
         None
     };
 
-    let window_sums: Vec<Projective<P>> = if batched && fast.is_none() {
+    let threads = threads.max(1);
+    let grain = split_grain(n_buckets);
+    let window_sums: Vec<Projective<P>> = if let Some(prep) = &fast {
         ganged_windows(
-            bases,
-            &scan,
+            m,
             c,
-            work,
-            threads.max(1),
-            split_grain(n_buckets),
+            threads,
+            grain,
+            || P::new_fill(prep, bases, &scan, c),
+            |fill, range, w| P::fill(fill, &scan, range, w, c, work),
+            P::close,
         )
+    } else if batched {
+        ganged_batch(bases, &scan, c, work, threads, grain)
     } else {
         (0..n_windows)
             .into_par_iter()
@@ -1961,11 +2031,7 @@ where
                         }
                         // The narrow windows stay on the XYZZ fill, which has no round
                         // overhead to amortise.
-                        if let Some(prep) = &fast {
-                            P::window_chunk(prep, bases, &scan, lo..hi, w, c, work)
-                        } else {
-                            window_chunk(bases, &scan, lo..hi, w, c, work)
-                        }
+                        window_chunk(bases, &scan, lo..hi, w, c, work)
                     })
                     .reduce(Projective::zero, |a, b| a + b)
             })

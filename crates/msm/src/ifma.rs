@@ -24,7 +24,7 @@ use core::arch::x86_64::*;
 use std::borrow::Cow;
 
 use ark_ec::short_weierstrass::{Affine, Projective};
-use ark_ff::{AdditiveGroup, BigInt, Field};
+use ark_ff::{AdditiveGroup, BigInt, Field, Zero};
 use rayon::prelude::*;
 use snarkrs_field::raw::{RawField, RawFq, RawFq2, FQ_MOD};
 use snarkrs_field::{Fq, Fq2};
@@ -386,7 +386,7 @@ pub(crate) struct V2(pub(crate) V, pub(crate) V);
 
 /// The coordinate field of a group, eight elements a vector. Every method needs the
 /// target features: callers must have checked [`available`].
-pub(crate) trait Lanes: Copy {
+pub(crate) trait Lanes: Copy + Send + Sync {
     /// u64 limbs per element, 5 for Fq and 10 for Fq2.
     const LIMBS: usize;
     type Raw: RawField;
@@ -726,30 +726,39 @@ where
     })
 }
 
-fn window_chunk<P: IfmaCurve>(
-    prep: &Bases<'_>,
-    bases: &[Affine<P>],
+fn new_fill<'a, P: IfmaCurve>(
+    prep: &'a Bases<'_>,
+    bases: &'a [Affine<P>],
+    scan: &'a Prescan<P>,
+    c: u32,
+) -> Fill<'a, P> {
+    let n_buckets = 1usize << (c - 1);
+    let idx = (!prep.keyed).then_some(&scan.idx[..]);
+    Fill::<P>::new(bases, idx, &prep.rows, n_buckets)
+}
+
+/// [`window_fill`](crate::window_fill) into a [`Fill`].
+fn fill_range<P: IfmaCurve>(
+    fill: &mut Fill<'_, P>,
     scan: &Prescan<P>,
     range: core::ops::Range<usize>,
     window: usize,
     c: u32,
     work: Work,
-) -> Projective<P> {
-    let n_buckets = 1usize << (c - 1);
-    let idx = (!prep.keyed).then_some(&scan.idx[..]);
-    let mut fill = Fill::<P>::new(bases, idx, &prep.rows, n_buckets);
+) {
+    let keyed = fill.idx.is_none();
     // See `window_fill`.
     let mut dummy = Xyzz::<P::RF>::ZERO;
     for k in range {
         let d = signed_digit(scan.bigints[k].as_ref(), window, c);
         if d == 0 {
             if work == Work::Constant {
-                let (x, y) = P::raw_xy(&bases[scan.idx[k] as usize]);
+                let (x, y) = P::raw_xy(&fill.bases[scan.idx[k] as usize]);
                 dummy.madd(x, y);
             }
             continue;
         }
-        let row = if prep.keyed { scan.idx[k] } else { k as u32 };
+        let row = if keyed { scan.idx[k] } else { k as u32 };
         if d > 0 {
             fill.insert((d - 1) as usize, row);
         } else {
@@ -757,7 +766,123 @@ fn window_chunk<P: IfmaCurve>(
         }
     }
     core::hint::black_box(&dummy);
-    fill.finish()
+}
+
+/// [`merge_fills`](crate::merge_fills) and the running sum on radix-2^52 buckets: every
+/// fill settled, the rest added into the first a bucket range per task, one reduction.
+fn close<P: IfmaCurve>(mut fills: Vec<Fill<'_, P>>) -> Projective<P>
+where
+    P::BaseField: Send + Sync,
+{
+    fills.par_iter_mut().for_each(|fill| fill.settle());
+    let Some((first, rest)) = fills.split_first_mut() else {
+        return Projective::zero();
+    };
+    if !rest.is_empty() {
+        let row = 2 * P::L::LIMBS;
+        let rest = &*rest;
+        first
+            .buckets
+            .par_chunks_mut(crate::REDUCE_CHUNK * row)
+            .zip(first.occupied.par_chunks_mut(crate::REDUCE_CHUNK))
+            .enumerate()
+            .for_each(|(r, (dst, occ))| {
+                let lo = r * crate::REDUCE_CHUNK;
+                for other in rest {
+                    let src = &other.buckets[lo * row..][..dst.len()];
+                    let src_occ = &other.occupied[lo..][..occ.len()];
+                    // SAFETY: a `Fill` exists only where `prepare` checked the CPU.
+                    unsafe { merge_rows::<P::L>(dst, occ, src, src_occ) };
+                }
+            });
+    }
+    // SAFETY: as above.
+    to_projective(&unsafe { first.running_sum_ifma() })
+}
+
+/// `dst += src` bucket by bucket over one range of rows, the additions behind one
+/// inversion: [`Fill::flush_ifma`]'s arithmetic with the point read from a bucket row.
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn merge_rows<L: Lanes>(
+    dst: &mut [u64],
+    dst_occ: &mut [bool],
+    src: &[u64],
+    src_occ: &[bool],
+) {
+    let w = L::LIMBS;
+    let row = 2 * w;
+    let mut adds: Vec<u32> = Vec::new();
+    for (j, &live) in src_occ.iter().enumerate() {
+        if !live {
+            continue;
+        }
+        if dst_occ[j] {
+            adds.push(j as u32);
+        } else {
+            dst[j * row..][..row].copy_from_slice(&src[j * row..][..row]);
+            dst_occ[j] = true;
+        }
+    }
+    if adds.is_empty() {
+        return;
+    }
+    let lanes = |g: usize| {
+        let chunk = &adds[8 * g..(8 * g + 8).min(adds.len())];
+        let mut idx = [0u32; 8];
+        idx[..chunk.len()].copy_from_slice(chunk);
+        let valid = (((1u16 << chunk.len()) - 1) & 0xff) as u8;
+        (row_offsets(&idx, row), valid)
+    };
+    let groups = adds.len().div_ceil(8);
+    let one = L::one();
+    let mut acc = one;
+    let mut saved: Vec<L> = Vec::with_capacity(groups * SAVED);
+    let mut cancels: Vec<u8> = Vec::with_capacity(groups);
+    for g in 0..groups {
+        let (off, valid) = lanes(g);
+        // The unmasked lanes address rows of both arrays, which have the same length.
+        let bx = L::gather(dst.as_ptr(), off, valid, 0);
+        let by = L::gather(dst.as_ptr(), off, valid, w);
+        let px = L::gather(src.as_ptr(), off, valid, 0);
+        let py = L::gather(src.as_ptr(), off, valid, w);
+        let dx = px.sub(&bx);
+        let mut num = py.sub(&by);
+        let mut den = L::select(valid, &dx, &one);
+        let same_x = dx.is_zero() & valid;
+        let mut cancel = 0;
+        if same_x != 0 {
+            let dbl = same_x & num.is_zero();
+            cancel = same_x & !dbl;
+            if dbl != 0 {
+                let xx = bx.mul(&bx);
+                num = L::select(dbl, &xx.add(&xx).add(&xx), &num);
+                den = L::select(dbl, &by.add(&by), &den);
+            }
+            den = L::select(cancel, &one, &den);
+        }
+        saved.extend_from_slice(&[acc, den, num, bx.add(&px), bx, by]);
+        cancels.push(cancel);
+        acc = acc.mul(&den);
+    }
+    let mut inv = acc.invert();
+    for g in (0..groups).rev() {
+        let s = &saved[g * SAVED..][..SAVED];
+        let d_inv = inv.mul(&s[0]);
+        inv = inv.mul(&s[1]);
+        let lambda = s[2].mul(&d_inv);
+        let x3 = lambda.mul(&lambda).sub(&s[3]);
+        let y3 = lambda.mul(&s[4].sub(&x3)).sub(&s[5]);
+        let (off, valid) = lanes(g);
+        let cancel = cancels[g];
+        // `adds` holds each row once, so the unmasked offsets are distinct.
+        x3.scatter(dst.as_mut_ptr(), off, valid & !cancel, 0);
+        y3.scatter(dst.as_mut_ptr(), off, valid & !cancel, w);
+        for l in 0..8 {
+            if cancel >> l & 1 != 0 {
+                dst_occ[adds[8 * g + l] as usize] = false;
+            }
+        }
+    }
 }
 
 macro_rules! ifma_fast_fill {
@@ -783,16 +908,30 @@ macro_rules! ifma_fast_fill {
                 Ones::new()
             }
 
-            fn window_chunk(
-                prep: &Bases<'_>,
-                bases: &[Affine<Self>],
+            type Fill<'a> = Fill<'a, Self>;
+
+            fn new_fill<'a>(
+                prep: &'a Bases<'_>,
+                bases: &'a [Affine<Self>],
+                scan: &'a Prescan<Self>,
+                c: u32,
+            ) -> Fill<'a, Self> {
+                new_fill(prep, bases, scan, c)
+            }
+
+            fn fill(
+                fill: &mut Fill<'_, Self>,
                 scan: &Prescan<Self>,
                 range: core::ops::Range<usize>,
                 window: usize,
                 c: u32,
                 work: Work,
-            ) -> Projective<Self> {
-                window_chunk(prep, bases, scan, range, window, c, work)
+            ) {
+                fill_range(fill, scan, range, window, c, work)
+            }
+
+            fn close(fills: Vec<Fill<'_, Self>>) -> Projective<Self> {
+                close(fills)
             }
         }
     };
@@ -957,7 +1096,9 @@ impl<P: IfmaCurve> OnesSum<P> for Ones<P> {
 /// [`BatchFill`](crate::BatchFill) with radix-2^52 buckets. Only built from a [`Bases`],
 /// which only [`prepare`] makes, after checking the CPU; that is what makes the `unsafe`
 /// calls into the target-feature functions sound.
-struct Fill<'a, P: IfmaCurve> {
+// `IfmaCurve` stays private, as for `Ones`.
+#[allow(private_bounds)]
+pub(crate) struct Fill<'a, P: IfmaCurve> {
     bases: &'a [Affine<P>],
     /// Row to key index, or `None` for rows already in key order.
     idx: Option<&'a [u32]>,
@@ -997,6 +1138,7 @@ const PREFETCH: usize = 4;
 /// Prefix product, denominator, numerator, `bx + px`, `bx`, `by`.
 const SAVED: usize = 6;
 
+#[allow(private_bounds)]
 impl<'a, P: IfmaCurve> Fill<'a, P> {
     const W: usize = P::L::LIMBS;
 
@@ -1236,20 +1378,18 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         )
     }
 
-    /// Flush the stragglers, convert the buckets back in one pass, then the scalar
-    /// running sum.
-    fn finish(mut self) -> Projective<P> {
+    /// Flush the stragglers and fold the side buckets in, which leaves every bucket in
+    /// the radix-2^52 rows.
+    fn settle(&mut self) {
         self.flush();
         self.reschedule();
         self.flush();
         // SAFETY: see the type's doc.
-        unsafe {
-            self.fold_side_ifma();
-            to_projective(&self.running_sum_ifma())
-        }
+        unsafe { self.fold_side_ifma() }
     }
 }
 
+#[allow(private_bounds)]
 impl<P: IfmaCurve> Fill<'_, P> {
     /// [`fold_side`](crate::fold_side) on the radix-2^52 buckets: the side buckets'
     /// points go affine behind one inversion, and only the buckets they land on leave the
