@@ -127,6 +127,10 @@ const SCAN_TG: u32 = 256;
 /// Shared array size of the wide merge. Same contract as [`REDUCE_TG`].
 const MERGE_TG: u32 = 64;
 
+/// Most blocks of the wide merge: four fills of a T4 at the four G2 blocks an SM its shared
+/// array allows. The blocks stride the listed rows, so this only caps how many run at once.
+const WIDE_MERGE_BLOCKS: usize = 640;
+
 /// Entries one thread of the segmented accumulation owns.
 ///
 /// Accumulation costs `SLICE_LEN` mixed additions per thread and the merge costs
@@ -507,6 +511,21 @@ impl Geometry {
 
     fn rows(&self) -> usize {
         self.n_windows * (self.n_buckets + self.dummy_rows)
+    }
+
+    /// Rows `msm_scan` can list for `msm_merge_wide_*`: a window's entries are at most
+    /// `cap`, so at most `cap / merge_wide_min` of its rows reach the count.
+    fn wide_rows(&self) -> usize {
+        match self.merge_wide_min {
+            0 => 0,
+            m => self.n_windows * (self.cap / m),
+        }
+    }
+
+    /// Words of the counts buffer: the histogram, then the number of rows `msm_scan`
+    /// listed wide, then that list.
+    fn count_words(&self) -> usize {
+        self.rows() + 1 + self.wide_rows()
     }
 
     fn spill_slots(&self) -> usize {
@@ -1014,7 +1033,7 @@ pub(crate) fn batch_words(
 /// The words `Plan::new` allocates for `g`: counts, cursors, entries.
 fn plan_words(g: &Geometry) -> Result<[usize; 3], ProveError> {
     Ok([
-        g.rows(),
+        g.count_words(),
         g.rows(),
         checked_words(g.n_windows * g.cap, ENTRY_WORDS)?,
     ])
@@ -3459,12 +3478,13 @@ impl CudaMsm {
 
         // `msm_count` accumulates onto the histogram with `atomicAdd`, so it must start at
         // zero, and the allocation is not zeroed: this is the only thing that zeroes it.
-        let len = rows as u32;
-        let cfg = self.k.zero_u32.cfg_1d(rows, WIDE_BLOCK);
+        // So does `msm_scan` onto the wide-row count after it.
+        let len = (rows + 1) as u32;
+        let cfg = self.k.zero_u32.cfg_1d(rows + 1, WIDE_BLOCK);
         let mut lb = self.stream.launch_builder(&self.k.zero_u32.f);
         lb.arg(&p.counts).arg(&len);
-        // SAFETY: two parameters in order; `counts` was allocated with exactly `rows` words
-        // and the kernel guards `gid < len`.
+        // SAFETY: two parameters in order; `counts` was allocated with at least `rows + 1`
+        // words and the kernel guards `gid < len`.
         unsafe { lb.launch(cfg) }.map_err(|e| drv("launch zero_u32", e))?;
 
         let cfg = self.k.count.cfg_1d(p.n, POINT_BLOCK);
@@ -3734,11 +3754,12 @@ impl CudaMsm {
         if p.merge_wide_min == 0 {
             return Ok(());
         }
-        // One block per row, at most `MERGE_TG` threads, the kernel's shared array.
-        // Independent of the launch above: a row's count sends it to exactly one of the
-        // two kernels, so they touch disjoint rows of every array they share.
+        // A block per row the scan can list, up to a few fills of the card, at most
+        // `MERGE_TG` threads, the kernel's shared array. Independent of the launch above:
+        // a row's count sends it to exactly one of the two kernels, so they touch disjoint
+        // rows of every array they share.
         let wide = &self.k.group(group).merge_wide;
-        let cfg = wide.cfg_blocks(p.n_windows * p.n_buckets, MERGE_TG);
+        let cfg = wide.cfg_blocks(p.wide_rows().clamp(1, WIDE_MERGE_BLOCKS), MERGE_TG);
         let mut lb = self.stream.launch_builder(&wide.f);
         lb.arg(&out.buckets)
             .arg(&out.spill_pts)
@@ -3746,10 +3767,10 @@ impl CudaMsm {
             .arg(&p.counts)
             .arg(&p.cursor)
             .arg(params);
-        // SAFETY: six parameters in order; the grid is exactly `n_windows * n_buckets`
-        // blocks, so `blockIdx.x` names a real row, `merge_wide_min` is nonzero so an
-        // empty row leaves before touching anything, and every slot a thread reads is
-        // inside the slice range of its row's run.
+        // SAFETY: six parameters in order; the blocks stride the scan's list, which holds
+        // at most `wide_rows` real rows inside the counts buffer, each with at least
+        // `merge_wide_min` entries, and every slot a thread reads is inside the slice range
+        // of its row's run.
         unsafe { lb.launch(cfg) }.map_err(|e| drv("launch msm_merge_wide", e))?;
         Ok(())
     }
@@ -3917,7 +3938,7 @@ impl<'a> Plan<'a> {
     ) -> Result<Self, ProveError> {
         let geometry = Self::geometry(msm, scalars, scalar_off, n, mix)?;
         Ok(Self {
-            counts: msm.scratch(geometry.rows())?,
+            counts: msm.scratch(geometry.count_words())?,
             cursor: msm.scratch(geometry.rows())?,
             entries: msm.scratch(checked_words(
                 geometry.n_windows * geometry.cap,
@@ -5743,7 +5764,7 @@ mod tests {
         // Same checked allocations as Plan::new, with explicit public geometry instead
         // of process-wide window/slice environment overrides.
         Plan {
-            counts: m.scratch(geometry.rows()).unwrap(),
+            counts: m.scratch(geometry.count_words()).unwrap(),
             cursor: m.scratch(geometry.rows()).unwrap(),
             entries: m
                 .scratch(geometry.n_windows * geometry.cap * ENTRY_WORDS)

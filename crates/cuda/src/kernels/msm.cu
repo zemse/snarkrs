@@ -468,7 +468,10 @@ extern "C" __global__ void msm_count(const u32* scalars, u32* counts, MsmParams 
 // works. Launching more than SCAN_TG threads per block would run off the end of `tmp`.
 #define SCAN_TG 256
 
-extern "C" __global__ void msm_scan(const u32* counts, u32* cursor, MsmParams p) {
+// It also lists every row with at least `merge_wide_min` entries for msm_merge_wide_*,
+// since it reads every count anyway: their number goes after the histogram, at
+// counts[rows], zeroed with it, and the rows after that, in no particular order.
+extern "C" __global__ void msm_scan(u32* counts, u32* cursor, MsmParams p) {
     __shared__ u32 tmp[SCAN_TG];
     u32 w = blockIdx.x;
     u32 tid = threadIdx.x;
@@ -479,6 +482,10 @@ extern "C" __global__ void msm_scan(const u32* counts, u32* cursor, MsmParams p)
     for (u32 ch = 0; ch < chunks; ch++) {
         u32 idx = ch * tcount + tid;
         u32 v = (idx < p.n_buckets) ? counts[w * p.n_buckets + idx] : 0u;
+        if (p.merge_wide_min != 0u && v >= p.merge_wide_min) {
+            u32 rows = p.n_windows * (p.n_buckets + p.dummy_rows);
+            counts[rows + 1u + atomicAdd(&counts[rows], 1u)] = w * p.n_buckets + idx;
+        }
         tmp[tid] = v;
         __syncthreads();
         // Hillis-Steele inclusive scan. The read is separated from the write by a barrier
@@ -1182,9 +1189,10 @@ extern "C" __global__ void msm_merge_g2(PtG2* buckets,
 // (`window_size_for`), and a witness MSM is anything but uniform at any of them: its
 // small values crowd the low windows, so one plan holds rows spanning dozens of slices
 // beside thousands spanning one, and a block pays the whole tree on either. So the split is by the row's own count: a row at or
-// above `merge_wide_min` entries merges here and `msm_merge_*` skips it, a row below
-// exits here before the barriers and merges there. Both kernels run over every row;
-// the host launches this one only when some row can reach the count. MEASURED on a T4
+// above `merge_wide_min` entries merges here and `msm_merge_*` skips it. `msm_scan` lists
+// those rows, and the blocks of this kernel stride that list, so it launches a block per
+// possible wide row at most rather than one per row; the host launches it only when some
+// row can reach the count. MEASURED on a T4
 // (see msm.rs for the numbers and the whole-plan range they refute).
 #define MERGE_TG 64
 
@@ -1206,16 +1214,10 @@ __device__ __forceinline__ void msm_merge_wide_impl(Xyzz<F>* buckets,
                                                     const u32* cursor,
                                                     MsmParams p,
                                                     Xyzz<F>* shared,
-                                                    u32 tg,
+                                                    u32 row,
                                                     u32 tid,
                                                     u32 tcount) {
-    u32 row = tg;
     u32 cnt = counts[row];
-    // Uniform across the block, so returning before the barriers is safe. The host never
-    // launches this kernel with `merge_wide_min == 0`, so an empty row leaves here too.
-    if (cnt < p.merge_wide_min) {
-        return;
-    }
     u32 w = row / p.n_buckets;
     u32 base = w * p.cap;
     u32 start = cursor[row] - cnt - base;
@@ -1246,6 +1248,25 @@ __device__ __forceinline__ void msm_merge_wide_impl(Xyzz<F>* buckets,
     if (tid == 0u) {
         buckets[row] = shared[0];
     }
+    // The next row of the block's stride writes `shared` again.
+    __syncthreads();
+}
+
+// The rows `msm_scan` listed, a block at a time, strided over the grid. The trip count
+// depends on the block alone, so every barrier inside is reached by the whole block.
+template <typename F>
+__device__ __forceinline__ void msm_merge_wide_rows(Xyzz<F>* buckets,
+                                                    const Xyzz<F>* spill_pts,
+                                                    const u32* spill_rows,
+                                                    const u32* counts,
+                                                    const u32* cursor,
+                                                    MsmParams p,
+                                                    Xyzz<F>* shared) {
+    u32 rows = p.n_windows * (p.n_buckets + p.dummy_rows);
+    u32 listed = counts[rows];
+    for (u32 i = blockIdx.x; i < listed; i += gridDim.x) {
+        msm_merge_wide_impl<F>(buckets, spill_pts, spill_rows, counts, cursor, p, shared, counts[rows + 1u + i], threadIdx.x, blockDim.x);
+    }
 }
 
 extern "C" __global__ void msm_merge_wide_g1(PtG1* buckets,
@@ -1255,7 +1276,7 @@ extern "C" __global__ void msm_merge_wide_g1(PtG1* buckets,
                                              const u32* cursor,
                                              MsmParams p) {
     __shared__ PtG1 shared[MERGE_TG];
-    msm_merge_wide_impl<Fq>(buckets, spill_pts, spill_rows, counts, cursor, p, shared, blockIdx.x, threadIdx.x, blockDim.x);
+    msm_merge_wide_rows<Fq>(buckets, spill_pts, spill_rows, counts, cursor, p, shared);
 }
 
 extern "C" __global__ void msm_merge_wide_g2(PtG2* buckets,
@@ -1265,7 +1286,7 @@ extern "C" __global__ void msm_merge_wide_g2(PtG2* buckets,
                                              const u32* cursor,
                                              MsmParams p) {
     __shared__ PtG2 shared[MERGE_TG];
-    msm_merge_wide_impl<Fq2>(buckets, spill_pts, spill_rows, counts, cursor, p, shared, blockIdx.x, threadIdx.x, blockDim.x);
+    msm_merge_wide_rows<Fq2>(buckets, spill_pts, spill_rows, counts, cursor, p, shared);
 }
 
 #ifdef G16_MSM_CONSTANT_WORK
