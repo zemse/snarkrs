@@ -282,6 +282,26 @@ fn proving_the_same_witness_twice_is_stable() {
     });
 }
 
+/// Holds the MSM batch's pace at 1, this M2 Max's, until dropped, so the submission budget
+/// and with it the plan stay the same from proof to proof. The tests below count
+/// submissions exactly, and another process's load on the GPU can push the measured pace
+/// past `PACE_SLACK` between two of their proofs, which shortens the budget and re-cuts the
+/// plan.
+struct PinnedPace;
+
+impl PinnedPace {
+    fn hold() -> Self {
+        prover().msm().pin_pace(Some(1.0));
+        PinnedPace
+    }
+}
+
+impl Drop for PinnedPace {
+    fn drop(&mut self) {
+        prover().msm().pin_pace(None);
+    }
+}
+
 /// A proof in which every submission was refused once and run again is the same proof.
 ///
 /// The GPU cuts a submission short only under another process's load (`snarkrs_wgpu::Seal`),
@@ -300,11 +320,13 @@ fn proving_the_same_witness_twice_is_stable() {
 ///
 /// Under the cross-process lock, like the timing tests: a submission another process's
 /// load gets killed for real is a retry this test did not plan, and the counts below are
-/// exact.
+/// exact. With the pace pinned ([`PinnedPace`]) for the same reason: that load also slows
+/// the proofs it measures the pace from, and past `PACE_SLACK` the plan is cut again.
 #[test]
 fn a_proof_whose_every_submission_was_refused_once_is_the_same_proof() {
     let _one_at_a_time = exclusive();
     let _lock = gpulock::exclusive_gpu();
+    let _pace = PinnedPace::hold();
     let device = device();
     for_each_artifact(
         "a_proof_whose_every_submission_was_refused_once_is_the_same_proof",
@@ -390,6 +412,7 @@ fn a_submission_cut_short_at_every_dispatch_is_retried_exactly() {
     use std::sync::atomic::Ordering::Relaxed;
     let _one_at_a_time = exclusive();
     let _lock = gpulock::exclusive_gpu();
+    let _pace = PinnedPace::hold();
     let picked = ["tiny_mul", "js_2x2_d32", "js_16x16_d32", "keccak256"];
     let found: Vec<Artifact> = artifacts()
         .into_iter()

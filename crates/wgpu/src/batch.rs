@@ -748,6 +748,9 @@ pub struct MsmBatch {
     /// running mean that halves the weight of the past at each reading; 0 before the
     /// first. See [`Self::budget_us`].
     msm_pace: AtomicU64,
+    /// A pace [`Self::pin_pace`] holds in place of the measured one, as `f64` bits; 0 when
+    /// none is pinned.
+    pinned_pace: AtomicU64,
 }
 
 impl MsmBatch {
@@ -764,6 +767,7 @@ impl MsmBatch {
             last_allocs: AtomicU32::new(0),
             h_pace: AtomicU64::new(0),
             msm_pace: AtomicU64::new(0),
+            pinned_pace: AtomicU64::new(0),
         })
     }
 
@@ -847,8 +851,13 @@ impl MsmBatch {
 
     /// How much slower this GPU runs than the M2 Max constants the plan is priced in: the
     /// larger of the last [`Self::observe_h`] and the MSM submissions' running mean. About
-    /// 1 on this M2 Max; 0 before anything was observed.
+    /// 1 on this M2 Max; 0 before anything was observed. A pace [`Self::pin_pace`] holds
+    /// wins over both.
     pub fn pace(&self) -> f64 {
+        let pinned = f64::from_bits(self.pinned_pace.load(Ordering::Relaxed));
+        if pinned > 0.0 {
+            return pinned;
+        }
         let h = f64::from_bits(self.h_pace.load(Ordering::Relaxed));
         let msm = f64::from_bits(self.msm_pace.load(Ordering::Relaxed));
         h.max(msm)
@@ -860,6 +869,15 @@ impl MsmBatch {
     /// rather than the same estimate running seconds. `G16_WGPU_SUBMIT_US` is taken as it is.
     pub fn budget_us(&self) -> f64 {
         submission_us_override().unwrap_or(SUBMISSION_US / (self.pace() / PACE_SLACK).max(1.0))
+    }
+
+    /// Holds [`Self::pace`] at `pace` until called with `None`, whatever the proofs in
+    /// between measure, so a test that counts submissions gets the same plan on every proof
+    /// even when another process's load on the GPU pushes the measured pace past
+    /// [`PACE_SLACK`]. The readings still accumulate underneath.
+    pub fn pin_pace(&self, pace: Option<f64>) {
+        let bits = pace.filter(|p| *p > 0.0).unwrap_or(0.0).to_bits();
+        self.pinned_pace.store(bits, Ordering::Relaxed);
     }
 
     /// Folds one submission's wall time into [`Self::pace`], if it was long enough to say
