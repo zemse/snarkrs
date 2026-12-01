@@ -71,6 +71,9 @@ pub struct CpuCircuit {
     /// Stage 0 multiplies every term, with no zero or one shortcut, as Metal's gather does
     /// under `Work::Constant`. The MSMs read their own copy in `msm`.
     constant_work: bool,
+    /// `h_query` then `l_query`, for `h_and_msms`'s one MSM over H and the private witness:
+    /// the proof only uses the sum of the two. Empty for a gnark key, which stays split.
+    hl_query: Vec<G1Affine>,
 }
 
 impl CpuCircuit {
@@ -119,7 +122,12 @@ impl CpuCircuit {
             )));
         }
 
+        let hl_query = match pk.h_basis {
+            HBasis::SnarkjsOddCoset => [&pk.h_query[..], &pk.l_query[..]].concat(),
+            HBasis::GnarkBitReversed => Vec::new(),
+        };
         Ok(Self {
+            hl_query,
             pk,
             domain,
             coset_shift,
@@ -157,14 +165,18 @@ impl CpuCircuit {
     /// Stage 0 whole: both gathers and `C = A*B` in one pass over the rows, so C is
     /// computed while the row's A and B are still in registers instead of in a third
     /// sweep that reads both vectors back.
+    ///
+    /// `a` gets room for `spare` more elements, which is where `h_and_msms` puts the
+    /// private witness behind H.
     fn gather_abc(
         &self,
         witness: &[Fr],
         mul: impl Fn(RawFr, RawFr) -> RawFr + Sync,
+        spare: usize,
     ) -> (Vec<Fr>, Vec<Fr>, Vec<Fr>) {
         let n = self.domain.size();
         let (mut a, mut b, mut c) = (
-            Vec::with_capacity(n),
+            Vec::with_capacity(n + spare),
             Vec::with_capacity(n),
             Vec::with_capacity(n),
         );
@@ -228,6 +240,29 @@ impl CpuCircuit {
             acc = acc.add(mul(v, w));
         }
         acc
+    }
+
+    /// [`PreparedCircuit::compute_h`], H's buffer with room for `spare` more elements.
+    fn compute_h_with(
+        &self,
+        witness: &[Fr],
+        t: &mut StageTimings,
+        spare: usize,
+    ) -> Result<HPoly, ProveError> {
+        self.check_witness(witness)?;
+        self.refuse_gnark_key()?;
+
+        // Stage 0. There is no C matrix in the zkey: snarkjs' buildABC1 fills C by
+        // multiplying the A and B evaluations pointwise, which is exact because the R1CS
+        // constraint *is* a*b = c, so on the domain the C evaluations are that product.
+        let start = Instant::now();
+        let (a, b, c) = stage!(
+            "s0 gather A and B, C = A*B",
+            self.gather_abc(witness, |v, w| v.mul(w), spare)
+        );
+        t.gather_us += start.elapsed().as_micros() as u64;
+
+        Ok(HPoly::Host(self.coset_h(a, b, c, t)))
     }
 
     /// `compute_h` and `msms` are the zkey path: stage 0 gathers from the key's matrices,
@@ -374,20 +409,7 @@ impl PreparedCircuit for CpuCircuit {
     }
 
     fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly, ProveError> {
-        self.check_witness(witness)?;
-        self.refuse_gnark_key()?;
-
-        // Stage 0. There is no C matrix in the zkey: snarkjs' buildABC1 fills C by
-        // multiplying the A and B evaluations pointwise, which is exact because the R1CS
-        // constraint *is* a*b = c, so on the domain the C evaluations are that product.
-        let start = Instant::now();
-        let (a, b, c) = stage!(
-            "s0 gather A and B, C = A*B",
-            self.gather_abc(witness, |v, w| v.mul(w))
-        );
-        t.gather_us += start.elapsed().as_micros() as u64;
-
-        Ok(HPoly::Host(self.coset_h(a, b, c, t)))
+        self.compute_h_with(witness, t, 0)
     }
 
     fn msms(
@@ -410,25 +432,59 @@ impl PreparedCircuit for CpuCircuit {
                 self.msm.msm_g1(&self.pk.h_query, h)
             )
         };
-        self.msms_with(witness, h.len(), h_msm, t)
+        self.msms_with(witness, h.len(), h_msm, false, t)
     }
 
     /// Stages 0-9 with `H` owned here, so stage 9 converts it in place rather than holding
     /// a standard-form copy beside it for the whole MSM: 64 MiB on a 2^21 domain. What is
     /// left in the buffer is still witness-derived, and the `HPoly` scrubs it on drop.
+    ///
+    /// Stages 8 and 9 are one MSM here, over `hl_query` with the private witness copied in
+    /// behind H, and `l_g1` carries their sum with `h_g1` zero: assembly only adds them.
+    /// One Pippenger over both pays one set of bucket reductions instead of two and sizes
+    /// its window on the combined count. `msms`, which the trace runs, and
+    /// `G16_MSM_SERIAL` keep the two apart.
     fn h_and_msms(&self, witness: &[Fr], t: &mut StageTimings) -> Result<MsmOutputs, ProveError> {
-        let mut h = stage!("stages 0-4 compute_h", self.compute_h(witness, t))?;
+        let n_priv = self.pk.n_vars.saturating_sub(self.pk.n_public + 1);
+        let merged = !msm_serial()
+            && self.pk.h_basis == HBasis::SnarkjsOddCoset
+            && self.hl_query.len() == self.domain.size() + n_priv;
+        let spare = if merged { n_priv } else { 0 };
+        let mut h = stage!(
+            "stages 0-4 compute_h",
+            self.compute_h_with(witness, t, spare)
+        )?;
         let HPoly::Host(h) = &mut h else {
             unreachable!("the CPU backend's compute_h returns H on the host");
         };
         let len = h.len();
-        let h_msm = || {
+        if !merged {
+            let h_msm = || {
+                stage!(
+                    "s9 MSM H -> G1",
+                    self.msm.msm_g1_in_place(&self.pk.h_query, h)
+                )
+            };
+            return stage!(
+                "stages 5-9 msms",
+                self.msms_with(witness, len, h_msm, false, t)
+            );
+        }
+        let hl_msm = || {
+            // Into the room `compute_h_with` left, so no reallocation leaves an unscrubbed
+            // copy of H behind. `msms_with` has checked the private witness against
+            // `l_query` by now.
+            debug_assert!(h.capacity() >= len + n_priv);
+            h.extend_from_slice(&witness[self.pk.n_public + 1..]);
             stage!(
-                "s9 MSM H -> G1",
-                self.msm.msm_g1_in_place(&self.pk.h_query, h)
+                "s8+9 MSM L and H -> G1",
+                self.msm.msm_g1_in_place(&self.hl_query, h)
             )
         };
-        stage!("stages 5-9 msms", self.msms_with(witness, len, h_msm, t))
+        stage!(
+            "stages 5-9 msms",
+            self.msms_with(witness, len, hl_msm, true, t)
+        )
     }
 
     /// Stages 1-9 from the caller's rows, which is the only way a gnark key proves. The rows
@@ -493,7 +549,7 @@ impl PreparedCircuit for CpuCircuit {
                 };
                 stage!(
                     "stages 5-9 msms (rows)",
-                    self.msms_with(witness, len, h_msm, t)
+                    self.msms_with(witness, len, h_msm, false, t)
                 )
             }
             HBasis::GnarkBitReversed => {
@@ -514,7 +570,7 @@ impl PreparedCircuit for CpuCircuit {
                 };
                 stage!(
                     "stages 5-9 msms (gnark rows)",
-                    self.msms_with(witness, len, h_msm, t)
+                    self.msms_with(witness, len, h_msm, false, t)
                 )
             }
         }
@@ -523,12 +579,14 @@ impl PreparedCircuit for CpuCircuit {
 
 impl CpuCircuit {
     /// Stages 5-9 once the caller has `H` in hand. `h_msm` is stage 9's MSM over the
-    /// `h_len` coefficients, run only after every length below has been checked.
+    /// `h_len` coefficients, run only after every length below has been checked. With
+    /// `merged` it is stage 8's as well, its result goes out as `l_g1`, and `h_g1` is zero.
     fn msms_with(
         &self,
         witness: &[Fr],
         h_len: usize,
         h_msm: impl FnOnce() -> G1Projective + Send,
+        merged: bool,
         t: &mut StageTimings,
     ) -> Result<MsmOutputs, ProveError> {
         let n = self.domain.size();
@@ -600,7 +658,11 @@ impl CpuCircuit {
         // after another, each still parallel over the pool, and `msm_us` becomes their sum.
         // Overlapped, every MSM's thread steals the others' chunks while it waits, so all
         // five finish near the end and no per-MSM number would mean anything.
-        if std::env::var_os("G16_MSM_SERIAL").is_some_and(|v| v == "1") {
+        if msm_serial() {
+            debug_assert!(
+                !merged,
+                "h_and_msms does not merge L into H under G16_MSM_SERIAL"
+            );
             let (a_g1, a_us) = timed(|| self.msm.msm_g1(&self.pk.a_query, witness));
             let (b_g2, b_g2_us) = timed(|| self.msm.msm_g2(&self.pk.b_g2_query, witness));
             let (b_g1, b_g1_us) = timed(|| self.msm.msm_g1(&self.pk.b_g1_query, witness));
@@ -655,6 +717,9 @@ impl CpuCircuit {
                                 )
                             },
                             || {
+                                if merged {
+                                    return G1Projective::zero();
+                                }
                                 stage!(
                                     "s8 MSM L -> G1",
                                     self.msm.msm_g1(&self.pk.l_query, l_scalars)
@@ -671,6 +736,11 @@ impl CpuCircuit {
         );
         t.msm_us += start.elapsed().as_micros() as u64;
 
+        let (l_g1, h_g1) = if merged {
+            (h_g1, G1Projective::zero())
+        } else {
+            (l_g1, h_g1)
+        };
         Ok(MsmOutputs {
             a_g1,
             b_g2,
@@ -679,6 +749,11 @@ impl CpuCircuit {
             h_g1,
         })
     }
+}
+
+/// `G16_MSM_SERIAL=1`, see `msms_with`.
+fn msm_serial() -> bool {
+    std::env::var_os("G16_MSM_SERIAL").is_some_and(|v| v == "1")
 }
 
 /// `f`'s result and its wall time in microseconds.
@@ -988,10 +1063,14 @@ mod tests {
                 .map(|m| *variable.pk.coeffs.row_ptr[m.index()].last().unwrap() as usize)
                 .sum();
             let terms = AtomicUsize::new(0);
-            let (a, b, c) = constant.gather_abc(witness, |v, w| {
-                terms.fetch_add(1, Ordering::Relaxed);
-                v.mul(w)
-            });
+            let (a, b, c) = constant.gather_abc(
+                witness,
+                |v, w| {
+                    terms.fetch_add(1, Ordering::Relaxed);
+                    v.mul(w)
+                },
+                0,
+            );
             assert_eq!(terms.into_inner(), nnz);
             assert_eq!(a, variable.gather(Matrix::A, witness));
             assert_eq!(b, variable.gather(Matrix::B, witness));

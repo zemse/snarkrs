@@ -744,8 +744,9 @@ mod tests {
         });
     }
 
-    /// The CPU backend's `h_and_msms` owns `H` and runs stage 9 over it in place; the
-    /// trace path borrows it through `msms`. Both must give the same five points.
+    /// The CPU backend's `h_and_msms` owns `H` and runs stages 8 and 9 over it in place as
+    /// one MSM; the trace path borrows it through `msms`. Both must give the same A, B and
+    /// the same `L + H`, which is all assembly reads of the last two.
     #[test]
     fn h_and_msms_matches_compute_h_then_msms() {
         for_each_artifact("h_and_msms_matches_compute_h_then_msms", |a| {
@@ -753,7 +754,12 @@ mod tests {
             let mut t = StageTimings::default();
             let h = circuit.compute_h(&witness, &mut t).unwrap();
             let split = circuit.msms(&witness, &h, &mut t).unwrap();
-            assert_eq!(circuit.h_and_msms(&witness, &mut t).unwrap(), split);
+            let joined = circuit.h_and_msms(&witness, &mut t).unwrap();
+            assert_eq!(
+                (joined.a_g1, joined.b_g2, joined.b_g1),
+                (split.a_g1, split.b_g2, split.b_g1)
+            );
+            assert_eq!(joined.l_g1 + joined.h_g1, split.l_g1 + split.h_g1);
         });
     }
 
