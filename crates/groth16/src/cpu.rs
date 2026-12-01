@@ -37,6 +37,7 @@ impl CpuBackend {
     /// takes seconds instead of milliseconds (about 6 s on js_16x16_d32, M2 Max), so it is
     /// for a circuit that proves many times. `G16_MSM_SHIFTED` overrides it either way:
     /// `0` off, `auto` sized to free memory, `1` everything, a number a limit in MiB.
+    /// Neither builds anything where the x86 IFMA fill runs, which never reads the tables.
     pub fn with_shifted_bases(mut self) -> Self {
         self.shifted = true;
         self
@@ -124,7 +125,8 @@ impl ShiftPolicy {
 /// all but one of its MSM's bucket reductions and the Horner doublings, and lets the window
 /// widen, at the price of a copy of the query per window. Taken in order of time saved per
 /// byte, H and L together first, then A, B in G2 and B in G1, each only if it fits what is
-/// left of the budget.
+/// left of the budget. None where the x86 IFMA fill runs: it takes the ordinary path past
+/// a table (flat on a Xeon 8488C, prepare 6.1 s) and would lose the [`Packed`] bases.
 #[derive(Default)]
 struct Shifted {
     hl: Option<ShiftedG1>,
@@ -135,6 +137,9 @@ struct Shifted {
 
 impl Shifted {
     fn build(circuit: &CpuCircuit, policy: ShiftPolicy) -> Self {
+        if snarkrs_msm::ifma_fill() {
+            return Self::default();
+        }
         let mut left = match policy {
             ShiftPolicy::Off => return Self::default(),
             ShiftPolicy::Auto => Self::budget(circuit),
@@ -1244,7 +1249,8 @@ mod tests {
     }
 
     /// Shifted tables change the MSMs' path and not their results; the policy takes
-    /// nothing under a limit too small for any table and every table without one.
+    /// nothing under a limit too small for any table and every table without one, and
+    /// nothing at all where the IFMA fill runs, which keeps its packed bases instead.
     #[test]
     fn shifted_bases_give_the_same_msms() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1262,8 +1268,15 @@ mod tests {
         let none = Shifted::build(&shifted, ShiftPolicy::Limit(1 << 10));
         assert!(none.hl.is_none() && none.a.is_none() && none.b_g2.is_none());
         shifted.shifted = Shifted::build(&shifted, ShiftPolicy::Limit(usize::MAX));
-        let s = &shifted.shifted;
-        assert!(s.hl.is_some() && s.a.is_some() && s.b_g2.is_some() && s.b_g1.is_some());
+        shifted.packed = Packed::build(&shifted);
+        let (s, p) = (&shifted.shifted, &shifted.packed);
+        if snarkrs_msm::ifma_fill() {
+            assert!(s.hl.is_none() && s.a.is_none() && s.b_g2.is_none() && s.b_g1.is_none());
+            assert!(p.hl.is_some() && p.a.is_some() && p.b_g2.is_some() && p.b_g1.is_some());
+        } else {
+            assert!(s.hl.is_some() && s.a.is_some() && s.b_g2.is_some() && s.b_g1.is_some());
+            assert!(p.hl.is_none() && p.a.is_none() && p.b_g2.is_none() && p.b_g1.is_none());
+        }
         let mut t = StageTimings::default();
         let want = plain.h_and_msms(&witness, &mut t).unwrap();
         let got = shifted.h_and_msms(&witness, &mut t).unwrap();

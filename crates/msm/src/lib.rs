@@ -183,6 +183,20 @@ pub fn window_size(n: usize) -> u32 {
     best
 }
 
+/// Whether the MSMs here take the x86 AVX-512 IFMA fill, probed at run time. That fill
+/// reads a [`PackedBases`] and never a [`ShiftedBases`], so a caller building either for a
+/// query asks this first.
+pub fn ifma_fill() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ifma::available()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 pub struct CpuMsm {
     pub threads: usize,
     /// Send every scalar through the bucket loop, so the cost follows the key and not the
