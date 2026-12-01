@@ -2,8 +2,10 @@
 //!
 //! # This is not a translation of the Metal kernel, and it cannot be
 //!
-//! `crates/metal/src/shaders/gather.metal:60-71` binds **ten** storage buffers: `row_ptr`,
-//! `signal` and `value` twice, then the witness and three outputs. The WebGPU spec floor
+//! `crates/metal/src/shaders/gather.metal:106-118` binds **eleven** storage buffers:
+//! `row_ptr`, `signal` and `value_id` twice, the witness, three outputs and the key's table
+//! of distinct coefficients (ten before d7da889, `value` in place of `value_id` and no
+//! table). The WebGPU spec floor
 //! allows 8 per pipeline layout, this adapter reports 9 under
 //! `STRICT_WEBGPU_COMPLIANCE` (see `crate::device`), and Chrome's own Metal backend caps at
 //! 10 with nothing to spare. Splitting the bindings across bind groups does not help,

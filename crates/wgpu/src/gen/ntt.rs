@@ -6,18 +6,20 @@
 //! every artifact; the table and the mechanism are on [`crate::stages::Stage4`]. They stay
 //! because the ranking is one machine's naga-to-MSL measurement and U14 re-runs it in Chrome.
 //!
-//! The algorithm is `crates/metal/src/shaders/ntt.metal`'s, which is in turn
-//! `snarkrs_ntt::CpuNtt`'s: decimation in time, bit-reverse then `log n` passes with
-//! `half = 1, 2, 4, ...`, butterfly `j` of a block reading `twiddles[j * n / (2*half)]` out
-//! of a natural-order table. Same order, same table, so the three backends agree bit for bit
-//! and not merely up to a permutation. What follows is only about the four places WGSL
-//! forces a different *shape* from MSL.
+//! The algorithm is `snarkrs_ntt::CpuNtt`'s, and was `crates/metal/src/shaders/ntt.metal`'s
+//! until Metal moved to a DIF inverse and a DIT forward with no permuted load (e6a3465):
+//! decimation in time, bit-reverse then `log n` passes with `half = 1, 2, 4, ...`,
+//! butterfly `j` of a block reading `twiddles[j * n / (2*half)]` out of a natural-order
+//! table. Field arithmetic is exact, so the backends agree bit for bit whatever the
+//! butterfly order. What follows is about the four places WGSL forces a different *shape*
+//! from the MSL this was ported from, the head and tail kernels before e6a3465.
 //!
 //! # 1. One entry point per mode, because the Metal head needs eight storage buffers
 //!
-//! `ntt.metal` has one head and one tail kernel taking `store_mode` as an argument. Metal's
+//! `ntt.metal` had one head and one tail kernel taking `store_mode` as an argument (now one
+//! `g16_ntt_pass` with seven buffers, the Montgomery `h_mont` gone since BUG-31). Metal's
 //! validation layer objects to a null binding for a declared buffer whether or not the
-//! shader reads it on this path, so `crates/metal/src/stages.rs:672-703` binds all eight of the
+//! shader reads it on this path, so Metal's `stages.rs` bound all eight of the
 //! head's buffers on every dispatch, including the four the plain path never touches. Eight
 //! is exactly `maxStorageBuffersPerShaderStage` at the browser floor, with nothing left, and
 //! `crate::device` measured that even the `Raised` profile on this M2 Max only reports 9

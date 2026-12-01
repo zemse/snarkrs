@@ -7,7 +7,7 @@
 //!    called directly rather than through `compute_h`. `compute_h` folds stages 0 to 4
 //!    together, so comparing only its output lets a wrong gather cancel against a wrong
 //!    transform, and those are separate units developed in parallel here.
-//! 2. **The buffer count.** `gather.metal` binds 10 storage buffers, the Floor allows 8, and
+//! 2. **The buffer count.** `gather.metal` binds 11 storage buffers, the Floor allows 8, and
 //!    the whole restructuring in `gen::gather` exists to get to 7. That number is asserted
 //!    from the bind group layout the pipeline is actually built from, and cross-checked
 //!    against the generated WGSL, so neither can grow silently.
@@ -415,7 +415,7 @@ fn the_gather_pipeline_layout_declares_at_most_eight_storage_buffers() {
         g.kernels().summary(),
     );
     println!(
-        "metal counterpart binds 10 storage buffers (gather.metal:60-71); the floor is {}",
+        "metal counterpart binds 11 storage buffers (gather.metal:106-118); the floor is {}",
         spec.max_storage_buffers_per_shader_stage
     );
 }
