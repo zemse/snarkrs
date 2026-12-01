@@ -24,10 +24,10 @@ use core::arch::x86_64::*;
 use std::borrow::Cow;
 
 use ark_ec::short_weierstrass::{Affine, Projective};
-use ark_ff::{AdditiveGroup, BigInt, Field, Zero};
+use ark_ff::{AdditiveGroup, BigInt, Field, PrimeField, Zero};
 use rayon::prelude::*;
 use snarkrs_field::raw::{RawField, RawFq, RawFq2, FQ_MOD};
-use snarkrs_field::{Fq, Fq2};
+use snarkrs_field::{Fq, Fq2, Fr};
 
 use crate::xyzz::{to_projective, RawCurve, Xyzz};
 use crate::{signed_digit, FastFill, OnesSum, Prescan, SideBuckets, Work};
@@ -726,15 +726,47 @@ where
     })
 }
 
+/// Fewest buckets a replica of the top window spans, which the vector running sum's eight
+/// segments a group need.
+const MIN_STRIDE: usize = 16;
+
+/// Bucket indices window `window` of `c` bits can reach. Below the top window that is all
+/// of them; the top one holds the scalar's last bits plus a carry, so for a scalar below
+/// `r < 2^254` it reaches `(r - 1) >> (window c)` and no further: 98 of 4096 buckets at
+/// c = 13.
+fn live_buckets(window: usize, c: u32) -> usize {
+    let n_buckets = 1usize << (c - 1);
+    let shift = window * c as usize;
+    if shift < 192 {
+        return n_buckets;
+    }
+    let top = if shift < 256 {
+        (Fr::MODULUS.0[3] >> (shift - 192)) as usize
+    } else {
+        0
+    };
+    (top + 1).min(n_buckets)
+}
+
 fn new_fill<'a, P: IfmaCurve>(
     prep: &'a Bases<'_>,
     bases: &'a [Affine<P>],
     scan: &'a Prescan<P>,
+    window: usize,
     c: u32,
 ) -> Fill<'a, P> {
     let n_buckets = 1usize << (c - 1);
     let idx = (!prep.keyed).then_some(&scan.idx[..]);
-    Fill::<P>::new(bases, idx, &prep.rows, n_buckets)
+    let mut fill = Fill::<P>::new(bases, idx, &prep.rows, n_buckets);
+    // A window that reaches few of its buckets, the top one, spreads its points over
+    // copies of the buckets it reaches, so a round is not mostly retries and side-bucket
+    // additions; `settle` folds the copies back.
+    let stride = live_buckets(window, c).next_power_of_two().max(MIN_STRIDE);
+    if stride * 4 <= n_buckets {
+        fill.stride = stride;
+        fill.replicas = n_buckets / stride;
+    }
+    fill
 }
 
 /// [`window_fill`](crate::window_fill) into a [`Fill`].
@@ -747,6 +779,7 @@ fn fill_range<P: IfmaCurve>(
     work: Work,
 ) {
     let keyed = fill.idx.is_none();
+    let (stride, spin) = (fill.stride, fill.replicas - 1);
     // See `window_fill`.
     let mut dummy = Xyzz::<P::RF>::ZERO;
     for k in range {
@@ -759,10 +792,12 @@ fn fill_range<P: IfmaCurve>(
             continue;
         }
         let row = if keyed { scan.idx[k] } else { k as u32 };
+        // The replica by scan position; `spin` is zero without replicas.
+        let copy = (k & spin) * stride;
         if d > 0 {
-            fill.insert((d - 1) as usize, row);
+            fill.insert(copy + (d - 1) as usize, row);
         } else {
-            fill.insert((-d - 1) as usize, row | NEG);
+            fill.insert(copy + (-d - 1) as usize, row | NEG);
         }
     }
     core::hint::black_box(&dummy);
@@ -914,9 +949,10 @@ macro_rules! ifma_fast_fill {
                 prep: &'a Bases<'_>,
                 bases: &'a [Affine<Self>],
                 scan: &'a Prescan<Self>,
+                window: usize,
                 c: u32,
             ) -> Fill<'a, Self> {
-                new_fill(prep, bases, scan, c)
+                new_fill(prep, bases, scan, window, c)
             }
 
             fn fill(
@@ -1116,6 +1152,10 @@ pub(crate) struct Fill<'a, P: IfmaCurve> {
     saved: Vec<P::L>,
     cancels: Vec<u8>,
     batch: usize,
+    /// Copies of the window's buckets, each `stride` buckets, that `settle` folds into the
+    /// first; 1 and the whole array for a window that reaches all its buckets.
+    replicas: usize,
+    stride: usize,
 }
 
 /// Entries per round of [`Fill`]: an eighth of the buckets, at least 256 and at most 2048,
@@ -1157,6 +1197,8 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             buckets: vec![0; n_buckets * 2 * Self::W],
             occupied: vec![false; n_buckets],
             busy: vec![false; n_buckets],
+            replicas: 1,
+            stride: n_buckets,
             pend_b: Vec::with_capacity(cap),
             pend_k: Vec::with_capacity(cap),
             retry: Vec::new(),
@@ -1385,7 +1427,22 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         self.reschedule();
         self.flush();
         // SAFETY: see the type's doc.
-        unsafe { self.fold_side_ifma() }
+        unsafe {
+            self.fold_side_ifma();
+            // The replicas, halving: the upper half of the copies into the lower half, one
+            // inversion a level.
+            let row = 2 * Self::W;
+            while self.replicas > 1 {
+                let half = self.replicas / 2 * self.stride;
+                let (lo, hi) = self.buckets.split_at_mut(half * row);
+                let (olo, ohi) = self.occupied.split_at_mut(half);
+                merge_rows::<P::L>(lo, olo, &hi[..half * row], &ohi[..half]);
+                self.buckets.truncate(half * row);
+                self.occupied.truncate(half);
+                self.busy.truncate(half);
+                self.replicas /= 2;
+            }
+        }
     }
 }
 

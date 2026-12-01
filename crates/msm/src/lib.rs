@@ -1711,7 +1711,7 @@ fn ganged_windows<P: SWCurveConfig, F: Send>(
     c: u32,
     threads: usize,
     grain: usize,
-    new: impl Fn() -> F + Sync,
+    new: impl Fn(usize) -> F + Sync,
     fill: impl Fn(&mut F, core::ops::Range<usize>, usize) + Sync,
     close: impl Fn(Vec<F>) -> Projective<P> + Sync,
 ) -> Vec<Projective<P>> {
@@ -1745,7 +1745,7 @@ fn ganged_windows<P: SWCurveConfig, F: Send>(
                     break;
                 }
                 let range = piece * grain..((piece + 1) * grain).min(m);
-                fill(mine.get_or_insert_with(&new), range, w);
+                fill(mine.get_or_insert_with(|| new(w)), range, w);
             }
             if let Some(fills) = gang.leave(mine, pieces) {
                 // Closed once, by this thread.
@@ -1784,7 +1784,7 @@ where
         c,
         threads,
         grain,
-        || BatchFill::new(n_buckets, batch_size(n_buckets)),
+        |_| BatchFill::new(n_buckets, batch_size(n_buckets)),
         |fill, range, w| window_fill(fill, bases, scan, range, w, c, work),
         |mut fills| {
             merge_fills(&mut fills);
@@ -1815,7 +1815,7 @@ trait FastFill: RawCurve {
     type Ones: OnesSum<Self>;
     /// `None` when the replacement cannot run here.
     fn ones() -> Option<Self::Ones>;
-    /// One thread's bucket set for a window of `c` bits.
+    /// One thread's bucket set for window `window` of `c` bits.
     type Fill<'a>: Send + Sync
     where
         Self: 'a;
@@ -1823,6 +1823,7 @@ trait FastFill: RawCurve {
         prep: &'a Self::Prepared<'_>,
         bases: &'a [Affine<Self>],
         scan: &'a Prescan<Self>,
+        window: usize,
         c: u32,
     ) -> Self::Fill<'a>;
     /// `range` of the scan into `fill`, digits of `window`.
@@ -1847,7 +1848,7 @@ trait FastFill: RawCurve {
         c: u32,
         work: Work,
     ) -> Projective<Self> {
-        let mut fill = Self::new_fill(prep, bases, scan, c);
+        let mut fill = Self::new_fill(prep, bases, scan, window, c);
         Self::fill(&mut fill, scan, range, window, c, work);
         Self::close(vec![fill])
     }
@@ -1878,6 +1879,7 @@ macro_rules! no_fast_fill {
                 prep: &'a Self::Prepared<'_>,
                 _: &'a [Affine<Self>],
                 _: &'a Prescan<Self>,
+                _: usize,
                 _: u32,
             ) -> Self::Fill<'a> {
                 match *prep {}
@@ -2011,7 +2013,7 @@ where
             c,
             threads,
             grain,
-            || P::new_fill(prep, bases, &scan, c),
+            |w| P::new_fill(prep, bases, &scan, w, c),
             |fill, range, w| P::fill(fill, &scan, range, w, c, work),
             P::close,
         )

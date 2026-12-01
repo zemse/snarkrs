@@ -236,7 +236,7 @@ fn chunks_agree<P: FastFill>(bases: &[Affine<P>], scalars: &[Fr], cs: &[u32]) ->
                     let fills = ranges
                         .into_iter()
                         .map(|range| {
-                            let mut fill = P::new_fill(prep, bases, scan, c);
+                            let mut fill = P::new_fill(prep, bases, scan, w, c);
                             P::fill(&mut fill, scan, range, w, c, Work::Variable);
                             fill
                         })
@@ -264,6 +264,23 @@ where
         checked += chunks_agree(&bases, &scalars, &[c]);
     }
     checked
+}
+
+/// No digit of a scalar below `r` lands past [`live_buckets`] in any window.
+#[test]
+fn live_buckets_bound_every_digit() {
+    let mut rng = test_rng();
+    let mut scalars: Vec<Fr> = (0..2000).map(|_| Fr::rand(&mut rng)).collect();
+    scalars.push(-Fr::from(1u64));
+    for c in 3..=16u32 {
+        for w in 0..RECODE_BITS.div_ceil(c as usize) {
+            let live = live_buckets(w, c);
+            for s in &scalars {
+                let d = signed_digit(s.into_bigint().as_ref(), w, c);
+                assert!(d.unsigned_abs() as usize <= live, "c = {c}, window {w}");
+            }
+        }
+    }
 }
 
 #[test]
