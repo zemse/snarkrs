@@ -68,6 +68,10 @@ required-features = ["cuda"]
 name = "intrinsics_probe"
 required-features = ["cuda"]
 
+[[example]]
+name = "bls_cuda_ab"
+required-features = ["cuda"]
+
 # Without `cuda` the crate is an empty shell. It builds with no CUDA installed, since cudarc
 # loads the libraries at run time.
 [package.metadata.docs.rs]

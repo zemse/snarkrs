@@ -27,6 +27,9 @@
 
 #[cfg(feature = "cuda")]
 mod backend;
+/// The BLS12-381 prover on its own kernels: [`bls12_381::BlsCudaBackend`].
+#[cfg(feature = "cuda")]
+pub mod bls12_381;
 /// The ceremony seams that have CUDA kernels: `setup`'s MSM and `ptau prepare`'s group FFT.
 #[cfg(feature = "cuda")]
 mod ceremony;
