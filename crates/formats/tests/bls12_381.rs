@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 
 use snarkrs_field::bls12_381::{Fq, Fr};
 use snarkrs_field::{CurveId, PrimeField};
-use snarkrs_formats::export_json::{wtns_export_json, zkey_export_json};
+use snarkrs_formats::export_json::{
+    wtns_export_json, zkey_export_json, zkey_export_verificationkey,
+};
+use snarkrs_formats::probe;
 use snarkrs_formats::{bls12_381, ZkeyError};
 
 fn root() -> PathBuf {
@@ -273,5 +276,124 @@ fn a_vkey_names_its_curve() {
             .unwrap()
             .to_string();
         assert!(e.contains("not below the base field modulus"), "{e}");
+    }
+}
+
+/// `zkey export verificationkey` on either curve is the file snarkjs wrote, byte for byte.
+#[test]
+fn zkey_export_verificationkey_matches_snarkjs() {
+    let mut dirs = artifacts(
+        "zkey_export_verificationkey_matches_snarkjs",
+        &["vkey.json"],
+    );
+    let bn254 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts/tiny_mul");
+    if bn254.join("vkey.json").is_file() {
+        dirs.push(bn254);
+    }
+    for dir in dirs {
+        let mut ours = Vec::new();
+        zkey_export_verificationkey(&dir.join("circuit.zkey"), &mut ours).unwrap();
+        let want = std::fs::read(dir.join("vkey.json")).unwrap();
+        assert!(
+            ours == want,
+            "{}: vkey differs from snarkjs'",
+            dir.display()
+        );
+    }
+}
+
+/// Each probe names the curve its file's header names, on both curves.
+#[test]
+fn probes_name_the_curve_of_every_file() {
+    let bn254 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts/tiny_mul");
+    let mut cases: Vec<(PathBuf, CurveId)> = artifacts("probes_name_the_curve_of_every_file", &[])
+        .into_iter()
+        .map(|d| (d, CurveId::Bls12_381))
+        .collect();
+    if bn254.join("circuit.zkey").is_file() {
+        cases.push((bn254, CurveId::Bn254));
+    }
+    for (dir, id) in cases {
+        assert_eq!(probe::zkey_curve(&dir.join("circuit.zkey")).unwrap(), id);
+        assert_eq!(probe::r1cs_curve(&dir.join("circuit.r1cs")).unwrap(), id);
+        assert_eq!(probe::wtns_curve(&dir.join("circuit.wtns")).unwrap(), id);
+        for f in ["vkey.json", "proof.json"] {
+            assert_eq!(probe::json_curve(&json(&dir.join(f))), Some(id), "{f}");
+        }
+    }
+    let ptau = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ptau");
+    for (f, id) in [
+        ("bls12381_local_18.ptau", CurveId::Bls12_381),
+        ("local_13.ptau", CurveId::Bn254),
+    ] {
+        if ptau.join(f).is_file() {
+            assert_eq!(probe::ptau_curve(&ptau.join(f)).unwrap(), id, "{f}");
+        }
+    }
+    assert!(probe::zkey_curve(Path::new("/nonexistent.zkey")).is_err());
+    assert_eq!(
+        probe::json_curve(&serde_json::json!({"curve": "BN-254"})),
+        Some(CurveId::Bn254)
+    );
+    assert_eq!(
+        probe::json_curve(&serde_json::json!({"curve": "secp256k1"})),
+        None
+    );
+}
+
+/// The byte offset of section `id`'s payload in a binfile.
+fn section_offset(bytes: &[u8], id: u32) -> usize {
+    let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let mut at = 12;
+    for _ in 0..n {
+        let sid = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let len = u64::from_le_bytes(bytes[at + 4..at + 12].try_into().unwrap()) as usize;
+        if sid == id {
+            return at + 12;
+        }
+        at += 12 + len;
+    }
+    panic!("no section {id}");
+}
+
+/// A G1 query point on the curve but outside the prime-order subgroup loads by default,
+/// which checks on the curve only, and is refused by the subgroup-checked load. The
+/// default load is the fast one: the subgroup check is what makes a checked BLS load
+/// seconds long.
+#[test]
+fn the_default_load_checks_the_curve_and_the_opt_in_the_subgroup() {
+    use ark_ec::short_weierstrass::Affine;
+    use snarkrs_field::bls12_381::{g1, Bls12_381};
+    use snarkrs_field::{AffineRepr, Curve};
+    for dir in artifacts(
+        "the_default_load_checks_the_curve_and_the_opt_in_the_subgroup",
+        &["circuit.wtns"],
+    ) {
+        let zkey = dir.join("circuit.zkey");
+        bls12_381::ProvingKey::load_subgroup_checked(&zkey).unwrap();
+        let point = (1u64..)
+            .find_map(|x| {
+                Affine::<g1::Config>::get_point_from_x_unchecked(Fq::from(x), false)
+                    .filter(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+            })
+            .unwrap();
+        assert!(point.is_on_curve() && !point.is_zero());
+        let mut bytes = std::fs::read(&zkey).unwrap();
+        let at = section_offset(&bytes, 5);
+        Bls12_381::fq_to_montgomery_le(&point.x, &mut bytes[at..]);
+        Bls12_381::fq_to_montgomery_le(&point.y, &mut bytes[at + 48..]);
+        let dir = std::env::temp_dir().join(format!("snarkrs-subgroup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.zkey");
+        std::fs::write(&bad, &bytes).unwrap();
+        bls12_381::ProvingKey::load(&bad).unwrap();
+        let e = bls12_381::ProvingKey::load_subgroup_checked(&bad)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("section 5") && e.contains("point 0"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+        // One artifact is enough; the rest only add load time.
+        break;
     }
 }

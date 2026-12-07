@@ -26,6 +26,8 @@ pub mod export_json;
 pub mod file_info;
 pub mod json_out;
 #[cfg(not(target_family = "wasm"))]
+pub mod probe;
+#[cfg(not(target_family = "wasm"))]
 pub mod stage;
 pub mod wtns;
 
@@ -395,7 +397,8 @@ pub enum ZkeyError {
     TooShort(usize),
     #[error("unsupported protocol id {0} (only groth16 = 1)")]
     UnsupportedProtocol(u32),
-    #[error("unsupported curve: expected BN254")]
+    /// A modulus that is neither BN254's nor BLS12-381's.
+    #[error("unsupported curve: not BN254 or BLS12-381")]
     UnsupportedCurve,
     /// The file is on another curve than the one it is read as, or on none snarkrs knows
     /// (`found` is `None`).
@@ -435,7 +438,38 @@ enum Check {
     /// `Full` without the `gamma_g2 != delta_g2` refusal. Only the native loader takes it.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     AllowUnblinded,
+    /// `Full` with every query point of sections 5 to 9 checked in the prime-order
+    /// subgroup, G1 and G2. See [`ProvingKey::load_subgroup_checked`].
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    Subgroup,
     Unchecked,
+}
+
+impl Check {
+    /// Whether a G1 query point passes: on the curve, and in the subgroup where that is a
+    /// separate question and this mode asks it. On BN254, whose G1 cofactor is 1, the two
+    /// are one check. On BLS12-381 the subgroup half is ark's endomorphism test at about
+    /// 70 us a point, 3.9 s of load on js_16x16_d32 against 14 ms without it, so `Full`
+    /// leaves it to [`ProvingKey::load_subgroup_checked`].
+    #[inline(always)]
+    fn g1<C: Curve>(self, p: &C::G1Affine) -> bool {
+        match self {
+            Check::Unchecked => true,
+            Check::Subgroup => valid_g1::<C>(p),
+            Check::Full | Check::AllowUnblinded if C::G1_COFACTOR_ONE => valid_g1::<C>(p),
+            Check::Full | Check::AllowUnblinded => p.is_on_curve(),
+        }
+    }
+
+    /// [`Check::g1`] for a G2 query point, which only [`Check::Subgroup`] subgroup checks.
+    #[inline(always)]
+    fn g2<C: Curve>(self, p: &C::G2Affine) -> bool {
+        match self {
+            Check::Unchecked => true,
+            Check::Subgroup => valid_g2::<C>(p),
+            Check::Full | Check::AllowUnblinded => p.is_on_curve(),
+        }
+    }
 }
 
 impl<C: Curve> ProvingKeyOf<C> {
@@ -450,6 +484,13 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// two keys, and [`snarkrs_groth16`'s `prove`] checks the one G2 point that leaves the
     /// prover instead.
     ///
+    /// On BN254 a G1 point on the curve is in the subgroup. On BLS12-381 it need not be,
+    /// and the G1 query is not subgroup checked here either, for the same reason and with
+    /// the same backstop: the checked `prove` refuses an `A` or `C` outside the subgroup,
+    /// which is all a bad query point can produce. [`ProvingKey::load_subgroup_checked`]
+    /// checks every query point instead. The header points and IC are always checked in
+    /// full, on both curves.
+    ///
     /// `gamma_g2 == delta_g2` is what a key with no phase-2 contribution looks like: both
     /// are left at the G2 generator, and anyone can then forge a proof of any statement
     /// with `A = alpha`, `B = beta`, `C = -L`. It is the key the Foom and Veil verifiers
@@ -461,6 +502,16 @@ impl<C: Curve> ProvingKeyOf<C> {
     #[cfg(not(target_family = "wasm"))]
     pub fn load(path: &std::path::Path) -> Result<Self, ZkeyError> {
         Self::parse(BinFile::open(path, b"zkey", 2)?, Check::Full, &mut Keep)
+    }
+
+    /// [`ProvingKey::load`] with every query point of sections 5 to 9, G1 and G2, checked
+    /// in the prime-order subgroup as well as on the curve. What `load` leaves to the
+    /// checked `prove`, caught at load, for a key that is to be vouched for rather than
+    /// proved with. Costs about 70 us a G1 point on BLS12-381 (3.9 s on js_16x16_d32) and
+    /// 70 to 90 us a G2 point on either curve; spread over the rayon pool.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn load_subgroup_checked(path: &std::path::Path) -> Result<Self, ZkeyError> {
+        Self::parse(BinFile::open(path, b"zkey", 2)?, Check::Subgroup, &mut Keep)
     }
 
     /// [`ProvingKey::load`] without the per-point curve checks on sections 5 to 9 and
@@ -722,7 +773,7 @@ impl<C: Curve> ProvingKeyOf<C> {
         for (i, p) in ic.iter().enumerate() {
             check_g1::<C>(p, 3, &format!("ic[{i}]"))?;
         }
-        if check == Check::Full && gamma_g2 == delta_g2 {
+        if matches!(check, Check::Full | Check::Subgroup) && gamma_g2 == delta_g2 {
             return Err(ZkeyError::Malformed {
                 section: 2,
                 reason: "gamma_g2 equals delta_g2, which is what a key with no phase-2 \
@@ -868,11 +919,11 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
     // materialised as an intermediate buffer. The curve check rides in the same pass,
     // while the point is still in cache, which is what makes it close to free. BN254 G1
     // has cofactor 1, so on the curve is in the subgroup. BLS12-381's does not, and there
-    // the subgroup check is the bulk of the pass.
+    // the subgroup check would be the bulk of the pass; see `Check::g1`.
     let decode = |i: usize, b: &[u8]| {
         let p = g1_of::<C>(b)?;
-        if check != Check::Unchecked && !valid_g1::<C>(&p) {
-            return Err(off_curve(id, i));
+        if !check.g1::<C>(&p) {
+            return Err(invalid_point(id, i, p.is_on_curve()));
         }
         Ok(p)
     };
@@ -923,15 +974,26 @@ fn read_g2_section<C: Curve>(
     let data = &*section;
     let g2_bytes = 4 * C::N8Q;
     expect_records(data, n, g2_bytes, id)?;
-    // On the curve only. See `ProvingKey::load` for why the subgroup is checked on the
-    // proof rather than on each of these points.
+    // On the curve only, unless asked. See `ProvingKey::load` for why the subgroup is
+    // checked on the proof rather than on each of these points.
     decode_records(data, g2_bytes, C::G2Affine::identity(), |i, b| {
         let p = g2_of::<C>(b)?;
-        if check != Check::Unchecked && !p.is_on_curve() {
-            return Err(off_curve(id, i));
+        if !check.g2::<C>(&p) {
+            return Err(invalid_point(id, i, p.is_on_curve()));
         }
         Ok(p)
     })
+}
+
+/// A query point a [`Check`] refused: off the curve, or on it and outside the subgroup.
+fn invalid_point(section: u32, i: usize, on_curve: bool) -> ZkeyError {
+    match on_curve {
+        false => off_curve(section, i),
+        true => ZkeyError::Malformed {
+            section,
+            reason: format!("point {i} is not in the prime-order subgroup"),
+        },
+    }
 }
 
 fn off_curve(section: u32, i: usize) -> ZkeyError {

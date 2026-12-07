@@ -50,6 +50,8 @@ use crate::ZkeyError;
 
 /// `readZKey` opens with `maxVersion = 1` (`zkey_utils.js:342`).
 const ZKEY_EXPORT_MAX_VERSION: u32 = 1;
+/// `zkey_export_verificationkey.js` reads the header with `readBinFile`'s default, 2.
+const ZKEY_VKEY_MAX_VERSION: u32 = 2;
 /// `wtns_utils.js:read` opens with `maxVersion = 2`.
 const WTNS_MAX_VERSION: u32 = 2;
 
@@ -176,6 +178,95 @@ fn write_zkey_on<C: Curve, W: Write>(
     g1_section::<C, W>(w, file, 8, n_ic, n_vars.saturating_sub(n_ic))?;
     w.key("hExps")?;
     g1_section::<C, W>(w, file, 9, 0, domain_size as usize)?;
+    w.end()?;
+    Ok(())
+}
+
+/// `snarkjs zkey export verificationkey <zkey> <json>`: the four verifier points, the
+/// precomputed pairing and IC, as `zkey_export_verificationkey.js:55-89` builds them and
+/// `cli.js:589-601` writes them with bfj at one space. On either curve, from the header's
+/// moduli as [`zkey_export_json`] picks it.
+///
+/// Key order is snarkjs' insertion order: `protocol`, `curve`, `nPublic` (a JSON number,
+/// the one field `stringifyBigInts` leaves alone), `vk_alpha_1`, `vk_beta_2`,
+/// `vk_gamma_2`, `vk_delta_2`, `vk_alphabeta_12`, `IC`. `vk_beta_1` and `vk_delta_1` are
+/// not exported. The points are transcribed as `zkey export json` transcribes them, and
+/// `vk_alphabeta_12` is `e(alpha_1, beta_2)` in `F12`, nested 2 x 3 x 2 by the tower
+/// `Fq12 = Fq6[w]`, `Fq6 = Fq2[v]` (`engine.js:30-33`).
+///
+/// `snarkrs-ceremony`'s `vkey` writes the same file for BN254, from decoded points.
+pub fn zkey_export_verificationkey<W: Write>(zkey: &Path, out: W) -> Result<(), ZkeyError> {
+    let file = BinFile::open(zkey, b"zkey", ZKEY_VKEY_MAX_VERSION)?;
+    let mut w = JsonWriter::new(BufWriter::new(out));
+    let mut s2 = Cursor::new(file.unique_section(2)?, 2);
+    let n8q = s2.u32()? as usize;
+    let q_le = s2.take(n8q)?;
+    let n8r = s2.u32()? as usize;
+    let r_le = s2.take(n8r)?;
+    match (CurveId::from_q_le(q_le), CurveId::from_r_le(r_le)) {
+        (Some(CurveId::Bn254), Some(CurveId::Bn254)) => {
+            write_vkey_on::<Bn254, _>(&file, &mut w, s2)
+        }
+        (Some(CurveId::Bls12_381), Some(CurveId::Bls12_381)) => {
+            write_vkey_on::<bls12_381::Bls12_381, _>(&file, &mut w, s2)
+        }
+        _ => Err(ZkeyError::UnsupportedCurve),
+    }?;
+    w.finish()?;
+    Ok(())
+}
+
+fn write_vkey_on<C: Curve, W: Write>(
+    file: &BinFile,
+    w: &mut JsonWriter<W>,
+    mut s2: Cursor<'_>,
+) -> Result<(), ZkeyError> {
+    let (g1_bytes, g2_bytes) = (2 * C::N8Q, 4 * C::N8Q);
+    let _n_vars = s2.u32()?;
+    let n_public = s2.u32()?;
+    let _domain_size = s2.u32()?;
+    let alpha_1 = s2.take(g1_bytes)?;
+    let _beta_1 = s2.take(g1_bytes)?;
+    let beta_2 = s2.take(g2_bytes)?;
+    let gamma_2 = s2.take(g2_bytes)?;
+    let _delta_1 = s2.take(g1_bytes)?;
+    let delta_2 = s2.take(g2_bytes)?;
+
+    w.begin_object()?;
+    w.field_string("protocol", "groth16")?;
+    w.field_string("curve", C::ID.snarkjs_name())?;
+    w.field_raw("nPublic", &n_public.to_string())?;
+    w.key("vk_alpha_1")?;
+    g1_object::<C, W>(w, alpha_1)?;
+    for (name, p) in [
+        ("vk_beta_2", beta_2),
+        ("vk_gamma_2", gamma_2),
+        ("vk_delta_2", delta_2),
+    ] {
+        w.key(name)?;
+        g2_object::<C, W>(w, p)?;
+    }
+    let ab = C::pairing(binfile::g1_of::<C>(alpha_1)?, binfile::g2_of::<C>(beta_2)?).0;
+    let ab: Vec<String> = ab
+        .to_base_prime_field_elements()
+        .map(|x| x.into_bigint().to_string())
+        .collect();
+    w.key("vk_alphabeta_12")?;
+    w.begin_array()?;
+    for half in ab.chunks(6) {
+        w.begin_array()?;
+        for pair in half.chunks(2) {
+            w.begin_array()?;
+            for c in pair {
+                w.string(c)?;
+            }
+            w.end()?;
+        }
+        w.end()?;
+    }
+    w.end()?;
+    w.key("IC")?;
+    g1_section::<C, W>(w, file, 3, 0, n_public as usize + 1)?;
     w.end()?;
     Ok(())
 }
