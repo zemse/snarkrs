@@ -191,7 +191,10 @@ prove` and `fullprove`, the vkey's `curve` for `groth16 verify`, the wasm's prim
 calculate` (circom `-p bls12381`). On a BLS12-381 file these run and match snarkjs: `groth16
 prove`, `fullprove` and `verify`, `wtns calculate`, `debug` and `export json`, `zkey export
 verificationkey`, `json` and `soliditycalldata`, `file info` and `trace`. snarkjs verifies the
-proofs and snarkrs verifies snarkjs'.
+proofs and snarkrs verifies snarkjs'. The whole ceremony runs too, `powersoftau new bls12381`
+through `groth16 setup`, `zkey contribute`, `beacon`, `verify` and the bellman exchange, and
+the r1cs commands with `wtns check`: every step that is deterministic writes snarkjs' bytes,
+and each side verifies the other's contributions.
 
 ```sh
 snarkrs wtns calculate circuit_js/circuit.wasm input.json witness.wtns   # -p bls12381
@@ -205,9 +208,11 @@ What it does not do yet:
   js_16x16_d32's 2^18 domain on an M2 Max under load, against about 0.56 s on BN254 in the
   same run). `--backend auto` is the CPU; `metal`, `cuda` and `wgpu` are an error, as is
   `--constant-work`.
-- The ceremony (`powersoftau`, `groth16 setup`, `zkey contribute`, `beacon`, `verify`,
-  `bellman`) and the r1cs commands (`r1cs info`, `print`, `export json`, `wtns check`) say
-  `not yet supported on bls12381`. A native witness binary is BN254 only; use the wasm.
+- The ceremony runs on the CPU only, on plain arkworks; `--backend metal` or `cuda` is an
+  error. `groth16 setup` refuses a circuit whose domain is 2^15 or larger against a ptau of
+  exactly that power: there snarkjs hashes bytes past the end of the ptau's section 2,
+  which snarkrs reproduces on BN254 only, so use a ptau one power larger. A native witness
+  binary is BN254 only; use the wasm.
 - `zkey export solidityverifier` refuses. Its contract runs on the EVM's BN254 pairing
   precompiles, and the one snarkjs writes for a BLS12-381 key cannot verify its proofs.
 

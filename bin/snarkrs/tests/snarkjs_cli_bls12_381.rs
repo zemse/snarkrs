@@ -289,7 +289,7 @@ fn exports_match_snarkjs() {
 }
 
 /// What BLS12-381 does not have yet says so, exit 1, and writes nothing: an accelerator,
-/// constant work, the Solidity verifier, and every command on `snarkrs-ceremony`'s code.
+/// for proving and for the ceremony, constant work, and the Solidity verifier.
 /// A BLS12-381 key with a BN254 witness names both curves.
 #[test]
 fn what_bls12_381_lacks_is_refused_by_name() {
@@ -326,37 +326,20 @@ fn what_bls12_381_lacks_is_refused_by_name() {
             "not supported on bls12381",
         ),
         (
-            "ptn bls12381 4 p.ptau",
-            "powersoftau new is not yet supported on bls12381",
-        ),
-        ("r1cs info circuit.r1cs", "not yet supported on bls12381"),
-        (
-            "r1cs export json circuit.r1cs r.json",
-            "not yet supported on bls12381",
+            "zkey contribute circuit.zkey z.zkey -e=x --backend metal",
+            "zkey contribute on bls12381 runs on the cpu backend only, not metal",
         ),
         (
-            "wtns check circuit.r1cs circuit.wtns",
-            "wtns check is not yet supported on bls12381",
+            "zkey beacon circuit.zkey z.zkey 0102 10 --backend metal",
+            "zkey beacon on bls12381 runs on the cpu backend only, not metal",
         ),
         (
-            "zkey contribute circuit.zkey z.zkey -e=x",
-            "zkey contribute is not yet supported on bls12381",
+            "groth16 setup circuit.r1cs missing.ptau z.zkey --backend metal",
+            "groth16 setup on bls12381 runs on the cpu backend only, not metal",
         ),
         (
-            "zkey beacon circuit.zkey z.zkey 0102 10",
-            "zkey beacon is not yet supported on bls12381",
-        ),
-        (
-            "zkey export bellman circuit.zkey m.mpcparams",
-            "zkey export bellman is not yet supported on bls12381",
-        ),
-        (
-            "zkey verify init circuit.zkey missing.ptau circuit.zkey",
-            "zkey verify is not yet supported on bls12381",
-        ),
-        (
-            "groth16 setup circuit.r1cs missing.ptau z.zkey",
-            "groth16 setup is not yet supported on bls12381",
+            "ptcc bls12381 missing.challenge r.bin -e=x --backend metal",
+            "powersoftau challenge contribute on bls12381 runs on the cpu backend only",
         ),
     ]
     .into_iter()
@@ -367,16 +350,12 @@ fn what_bls12_381_lacks_is_refused_by_name() {
     if bls_ptau.is_file() {
         lines.extend([
             (
-                format!("ptv {ptau}"),
-                "powersoftau verify is not yet supported on bls12381",
+                format!("ptc {ptau} p.ptau -e=x --backend metal"),
+                "powersoftau contribute on bls12381 runs on the cpu backend only",
             ),
             (
-                format!("ptec {ptau} c.bin"),
-                "powersoftau export challenge is not yet supported on bls12381",
-            ),
-            (
-                format!("pt2 {ptau} p.ptau"),
-                "powersoftau prepare phase2 is not yet supported on bls12381",
+                format!("pt2 {ptau} p.ptau --backend metal"),
+                "powersoftau prepare phase2 on bls12381 runs on the cpu backend only",
             ),
         ]);
     }
@@ -430,5 +409,131 @@ fn subgroup_check_and_trace_run() {
     assert!(!std::fs::read_to_string(dir.join("t.txt"))
         .unwrap()
         .is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The ceremony on BLS12-381 through the command lines snarkjs' README uses, run by both
+/// binaries side by side: every deterministic step writes snarkjs' bytes, each side's
+/// contribution passes the other's verify, and snarkjs proves and verifies with the key
+/// snarkrs made. Then `r1cs info`, `r1cs export json` and `wtns check` print what snarkjs
+/// prints.
+#[test]
+fn ceremony_lines_match_snarkjs() {
+    let Some(js) = snarkjs_bin() else {
+        return;
+    };
+    let tiny = root().join("tiny_mul");
+    if !tiny.join("circuit.r1cs").is_file() {
+        resources::skip("ceremony_lines_match_snarkjs: no tiny_mul under bench/artifacts-bls12381");
+        return;
+    }
+    let dir = scratch("ceremony");
+    stage(&dir, &tiny);
+    let ours = |line: &str| {
+        let o = snarkrs(&dir, line);
+        expect(&o, 0, line);
+        said(&o)
+    };
+    let theirs = |line: &str| {
+        let (code, out) = snarkjs(&js, &dir, line);
+        assert_eq!(code, 0, "snarkjs `{line}`: {out}");
+        assert!(!out.contains("[ERROR]"), "snarkjs `{line}`: {out}");
+        out
+    };
+    let both = |ours_line: &str, theirs_line: &str, a: &str, b: &str| {
+        ours(ours_line);
+        theirs(theirs_line);
+        same_bytes(&dir.join(a), &dir.join(b));
+    };
+
+    both(
+        "powersoftau new bls12381 6 pot_0000.ptau",
+        "powersoftau new bls12381 6 js_0000.ptau",
+        "pot_0000.ptau",
+        "js_0000.ptau",
+    );
+    ours("powersoftau contribute pot_0000.ptau pot_0001.ptau --name=First -e=some");
+    theirs("powersoftau verify pot_0001.ptau");
+    theirs("powersoftau contribute pot_0001.ptau pot_0002.ptau --name=Second -e=other");
+    assert!(ours("powersoftau verify pot_0002.ptau").contains("Powers of Tau Ok!"));
+    both(
+        "powersoftau beacon pot_0002.ptau pot_beacon.ptau 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f 10 -n=Final",
+        "powersoftau beacon pot_0002.ptau js_beacon.ptau 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f 10 -n=Final",
+        "pot_beacon.ptau",
+        "js_beacon.ptau",
+    );
+    both(
+        "powersoftau prepare phase2 pot_beacon.ptau pot_final.ptau",
+        "powersoftau prepare phase2 pot_beacon.ptau js_final.ptau",
+        "pot_final.ptau",
+        "js_final.ptau",
+    );
+
+    both(
+        "groth16 setup circuit.r1cs pot_final.ptau circuit_0000.zkey",
+        "groth16 setup circuit.r1cs pot_final.ptau js_0000.zkey",
+        "circuit_0000.zkey",
+        "js_0000.zkey",
+    );
+    ours("zkey contribute circuit_0000.zkey circuit_0001.zkey --name=First -e=some");
+    theirs("zkey verify circuit.r1cs pot_final.ptau circuit_0001.zkey");
+    theirs("zkey contribute circuit_0001.zkey circuit_0002.zkey --name=Second -e=other");
+    assert!(ours("zkey verify circuit.r1cs pot_final.ptau circuit_0002.zkey").contains("ZKey Ok!"));
+    assert!(
+        ours("zkey verify init circuit_0000.zkey pot_final.ptau circuit_0002.zkey")
+            .contains("ZKey Ok!")
+    );
+    both(
+        "zkey beacon circuit_0002.zkey circuit_final.zkey 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f 10 -n=Final",
+        "zkey beacon circuit_0002.zkey js_final.zkey 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f 10 -n=Final",
+        "circuit_final.zkey",
+        "js_final.zkey",
+    );
+    both(
+        "zkey export bellman circuit_final.zkey ours.mpcparams",
+        "zkey export bellman circuit_final.zkey js.mpcparams",
+        "ours.mpcparams",
+        "js.mpcparams",
+    );
+    ours("zkey bellman contribute bls12381 ours.mpcparams ours2.mpcparams -e=some");
+    both(
+        "zkey import bellman circuit_final.zkey ours2.mpcparams imported.zkey -n=Bellman",
+        "zkey import bellman circuit_final.zkey ours2.mpcparams js_imported.zkey -n=Bellman",
+        "imported.zkey",
+        "js_imported.zkey",
+    );
+    theirs("zkey verify circuit.r1cs pot_final.ptau imported.zkey");
+
+    ours("zkey export verificationkey imported.zkey v.json");
+    theirs("groth16 prove imported.zkey circuit.wtns p.json q.json");
+    assert!(theirs("groth16 verify v.json q.json p.json").contains("OK!"));
+    ours("groth16 prove imported.zkey circuit.wtns p2.json q2.json");
+    assert!(theirs("groth16 verify v.json q2.json p2.json").contains("OK!"));
+
+    // snarkrs prints the messages without the logger's colour framing.
+    let unframed = |text: String| -> String {
+        text.lines()
+            .map(|l| l.split_once("snarkJS\u{1b}[0m: ").map_or(l, |(_, m)| m))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    for line in [
+        "r1cs info circuit.r1cs",
+        "wtns check circuit.r1cs circuit.wtns",
+    ] {
+        let o = snarkrs(&dir, line);
+        expect(&o, 0, line);
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            unframed(theirs(line)),
+            "{line}"
+        );
+    }
+    both(
+        "r1cs export json circuit.r1cs ours_r1cs.json",
+        "r1cs export json circuit.r1cs js_r1cs.json",
+        "ours_r1cs.json",
+        "js_r1cs.json",
+    );
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -87,7 +87,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
 use snarkrs_ceremony::{
     bellman, challenge, contribute as zkey_mpc, phase1, prepare, ptau as ptau_file, ptau_export,
-    r1cs::R1cs, r1cs_export, setup, solidity, sym::Syms, vkey, wtns_check, CeremonyError,
+    r1cs::R1csOf, r1cs_export, setup, solidity, sym::Syms, vkey, wtns_check, ArkCeremony,
+    CeremonyCurve, CeremonyError,
 };
 use snarkrs_cli::curve::CliCurve;
 use snarkrs_cli::{
@@ -1223,17 +1224,18 @@ impl SnarkjsLog for CliLog {
 fn run_ptau(cmd: PtauCmd) -> Result<u8> {
     match cmd {
         PtauCmd::New { curve, power, out } => {
-            if cli::check_curve(&curve)? == CurveId::Bls12_381 {
-                return Err(not_yet_bls("powersoftau new"));
-            }
+            let curve = cli::check_curve(&curve)?;
             let power: u32 = power
                 .parse()
                 .ok()
                 .filter(|p| (1..=28).contains(p))
                 .ok_or_else(|| anyhow::anyhow!("Power must be between 1 and 28"))?;
             let out = out.unwrap_or_else(|| format!("powersOfTau{power}_0000.ptau").into());
-            let challenge = phase1::ptau_new(power, &out)
-                .with_context(|| format!("writing {}", out.display()))?;
+            let challenge = match curve {
+                CurveId::Bn254 => phase1::ptau_new(power, &out),
+                CurveId::Bls12_381 => phase1::ptau_new_of::<Bls12_381>(power, &out),
+            }
+            .with_context(|| format!("writing {}", out.display()))?;
             log::info(log::format_hash(&challenge, "First Contribution Hash:"));
             log::debug(format!("wrote {}", out.display()));
         }
@@ -1244,16 +1246,20 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             entropy,
             backend,
         } => {
-            let key = key_backend(backend.backend)?;
-            bn254_only("powersoftau contribute", probe::ptau_curve(&ptau))?;
+            let curve = curve_or_bn254(probe::ptau_curve(&ptau));
+            let key = ceremony_key(curve, "powersoftau contribute", backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
-            let report = phase1::contribute(
-                &ptau,
-                &out,
-                contributor.name.as_deref(),
-                &entropy,
-                key.as_ref(),
-            )
+            let name = contributor.name.as_deref();
+            let report = match key {
+                None => phase1::contribute_of::<Bls12_381>(
+                    &ptau,
+                    &out,
+                    name,
+                    &entropy,
+                    Bls12_381::cpu_key_scale(),
+                ),
+                Some(key) => phase1::contribute(&ptau, &out, name, &entropy, key.as_ref()),
+            }
             .with_context(|| format!("contributing to {}", ptau.display()))?;
             print_phase1(&report, &out);
         }
@@ -1266,40 +1272,61 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             backend,
         } => {
             let (hash, exp) = phase1::parse_beacon_args(&beacon_hash, &num_iterations_exp)?;
-            let key = key_backend(backend.backend)?;
-            bn254_only("powersoftau beacon", probe::ptau_curve(&ptau))?;
-            let report = phase1::beacon(
-                &ptau,
-                &out,
-                contributor.name.as_deref(),
-                &hash,
-                exp,
-                key.as_ref(),
-            )
+            let curve = curve_or_bn254(probe::ptau_curve(&ptau));
+            let key = ceremony_key(curve, "powersoftau beacon", backend.backend)?;
+            let name = contributor.name.as_deref();
+            let report = match key {
+                None => phase1::beacon_of::<Bls12_381>(
+                    &ptau,
+                    &out,
+                    name,
+                    &hash,
+                    exp,
+                    Bls12_381::cpu_key_scale(),
+                ),
+                Some(key) => phase1::beacon(&ptau, &out, name, &hash, exp, key.as_ref()),
+            }
             .with_context(|| format!("beaconing {}", ptau.display()))?;
             print_phase1(&report, &out);
         }
         PtauCmd::Prepare {
             cmd: PrepareCmd::Phase2 { ptau, out, backend },
         } => {
-            let fft = fft_backend(backend)?;
-            bn254_only("powersoftau prepare phase2", probe::ptau_curve(&ptau))?;
-            prepare::prepare_phase2(&ptau, &out, fft.as_ref())
-                .with_context(|| format!("preparing {}", ptau.display()))?;
+            match curve_or_bn254(probe::ptau_curve(&ptau)) {
+                CurveId::Bn254 => {
+                    prepare::prepare_phase2(&ptau, &out, fft_backend(backend)?.as_ref())
+                }
+                CurveId::Bls12_381 => {
+                    bls_cpu_only("powersoftau prepare phase2", backend)?;
+                    prepare::prepare_phase2_of::<Bls12_381>(&ptau, &out, Bls12_381::cpu_group_fft())
+                }
+            }
+            .with_context(|| format!("preparing {}", ptau.display()))?;
             log::debug(format!("wrote {}", out.display()));
         }
         PtauCmd::Convert { ptau, out, backend } => {
-            let fft = fft_backend(backend)?;
-            bn254_only("powersoftau convert", probe::ptau_curve(&ptau))?;
-            let src = ptau_file::Ptau::open(&ptau)
-                .with_context(|| format!("opening {}", ptau.display()))?;
-            ptau_export::ptau_convert(&src, &out, fft.as_ref(), &mut CliLog)
-                .with_context(|| format!("converting {}", ptau.display()))?;
+            let opened = |e| anyhow::Error::from(e).context(format!("opening {}", ptau.display()));
+            match curve_or_bn254(probe::ptau_curve(&ptau)) {
+                CurveId::Bn254 => {
+                    let fft = fft_backend(backend)?;
+                    let src = ptau_file::Ptau::open(&ptau).map_err(opened)?;
+                    ptau_export::ptau_convert(&src, &out, fft.as_ref(), &mut CliLog)
+                }
+                CurveId::Bls12_381 => {
+                    bls_cpu_only("powersoftau convert", backend)?;
+                    let src = ptau_file::PtauOf::<Bls12_381>::open(&ptau).map_err(opened)?;
+                    ptau_export::ptau_convert(&src, &out, Bls12_381::cpu_group_fft(), &mut CliLog)
+                }
+            }
+            .with_context(|| format!("converting {}", ptau.display()))?;
             log::debug(format!("wrote {}", out.display()));
         }
         PtauCmd::Verify { ptau } => {
-            bn254_only("powersoftau verify", probe::ptau_curve(&ptau))?;
-            let report = match phase1::verify(&ptau) {
+            let verified = match curve_or_bn254(probe::ptau_curve(&ptau)) {
+                CurveId::Bn254 => phase1::verify(&ptau),
+                CurveId::Bls12_381 => phase1::verify_of::<Bls12_381>(&ptau),
+            };
+            let report = match verified {
                 Ok(r) => r,
                 // A file that cannot be read is not a verdict on it.
                 Err(
@@ -1341,15 +1368,11 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             log::info("Powers of Tau Ok!");
         }
         PtauCmd::Truncate { ptau, powers } => {
-            bn254_only("powersoftau truncate", probe::ptau_curve(Path::new(&ptau)))?;
-            let src = ptau_file::Ptau::open(Path::new(&ptau))
-                .with_context(|| format!("opening {ptau}"))?;
             let template = ptau_export::truncate_template(&ptau);
-            let written = match powers.is_empty() {
-                true => ptau_export::ptau_truncate(&src, &template, &mut CliLog),
-                false => ptau_export::ptau_truncate_powers(&src, &template, &powers, &mut CliLog),
-            }
-            .with_context(|| format!("truncating {ptau}"))?;
+            let written = match curve_or_bn254(probe::ptau_curve(Path::new(&ptau))) {
+                CurveId::Bn254 => truncate::<Bn254>(&ptau, &template, &powers),
+                CurveId::Bls12_381 => truncate::<Bls12_381>(&ptau, &template, &powers),
+            }?;
             for path in written {
                 log::debug(format!("wrote {}", path.display()));
             }
@@ -1357,9 +1380,11 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
         PtauCmd::Export {
             cmd: PtauExportCmd::Challenge { ptau, out },
         } => {
-            bn254_only("powersoftau export challenge", probe::ptau_curve(&ptau))?;
-            let report = challenge::export_challenge(&ptau, &out)
-                .with_context(|| format!("exporting from {}", ptau.display()))?;
+            let report = match curve_or_bn254(probe::ptau_curve(&ptau)) {
+                CurveId::Bn254 => challenge::export_challenge(&ptau, &out),
+                CurveId::Bls12_381 => challenge::export_challenge_of::<Bls12_381>(&ptau, &out),
+            }
+            .with_context(|| format!("exporting from {}", ptau.display()))?;
             log::info(log::format_hash(
                 &report.last_response_hash,
                 "Last Response Hash: ",
@@ -1373,13 +1398,10 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
         PtauCmd::Export {
             cmd: PtauExportCmd::Json { ptau, out },
         } => {
-            bn254_only("powersoftau export json", probe::ptau_curve(&ptau))?;
-            let src = ptau_file::Ptau::open(&ptau)
-                .with_context(|| format!("opening {}", ptau.display()))?;
-            publish::publish_with(&out, |file| {
-                ptau_export::ptau_export_json(&src, file, &mut std::io::stdout().lock())
-                    .map_err(Into::into)
-            })
+            match curve_or_bn254(probe::ptau_curve(&ptau)) {
+                CurveId::Bn254 => export_ptau_json::<Bn254>(&ptau, &out),
+                CurveId::Bls12_381 => export_ptau_json::<Bls12_381>(&ptau, &out),
+            }
             .with_context(|| format!("exporting from {}", ptau.display()))?;
             log::debug(format!("wrote {}", out.display()));
         }
@@ -1393,19 +1415,26 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
                     backend,
                 },
         } => {
-            if cli::check_curve(&curve)? == CurveId::Bls12_381 {
-                return Err(not_yet_bls("powersoftau challenge contribute"));
-            }
+            let curve = cli::check_curve(&curve)?;
             let response =
                 response.unwrap_or_else(|| cli::change_ext(&challenge, "response").into());
-            let key = key_backend(backend.backend)?;
+            let key = ceremony_key(curve, "powersoftau challenge contribute", backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
-            let report = challenge::challenge_contribute(
-                Path::new(&challenge),
-                &response,
-                &entropy,
-                key.as_ref(),
-            )
+            let challenge_path = Path::new(&challenge);
+            let report = match key {
+                None => challenge::challenge_contribute_of::<Bls12_381>(
+                    challenge_path,
+                    &response,
+                    &entropy,
+                    Bls12_381::cpu_key_scale(),
+                ),
+                Some(key) => challenge::challenge_contribute(
+                    challenge_path,
+                    &response,
+                    &entropy,
+                    key.as_ref(),
+                ),
+            }
             .with_context(|| format!("contributing to {challenge}"))?;
             log::debug(format!("Power to tau size: {}", report.power));
             log::info(log::format_hash(
@@ -1433,14 +1462,15 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
                     nocheck: _,
                 },
         } => {
-            bn254_only("powersoftau import response", probe::ptau_curve(&ptau))?;
-            let report = challenge::import_response(
-                &ptau,
-                &response,
-                &out,
-                contributor.name.as_deref(),
-                !nopoints,
-            )
+            let name = contributor.name.as_deref();
+            let report = match curve_or_bn254(probe::ptau_curve(&ptau)) {
+                CurveId::Bn254 => {
+                    challenge::import_response(&ptau, &response, &out, name, !nopoints)
+                }
+                CurveId::Bls12_381 => challenge::import_response_of::<Bls12_381>(
+                    &ptau, &response, &out, name, !nopoints,
+                ),
+            }
             .with_context(|| format!("importing {}", response.display()))?;
             // Without the points there is no next challenge to hash, only the `0xff`
             // placeholder, and snarkjs prints no line for it.
@@ -1481,11 +1511,18 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
             out,
             backend,
         } => {
-            let msm = msm_backend(backend.backend)?;
-            bn254_only("groth16 setup", probe::r1cs_curve(&r1cs))?;
-            bn254_only("groth16 setup", probe::ptau_curve(&ptau))?;
-            let report = setup::setup(&r1cs, &ptau, &out, msm.as_ref())
-                .with_context(|| format!("setting up {}", r1cs.display()))?;
+            // The r1cs names the curve; a ptau on the other one is refused by name when the
+            // setup opens it.
+            let report = match curve_or_bn254(probe::r1cs_curve(&r1cs)) {
+                CurveId::Bn254 => {
+                    setup::setup(&r1cs, &ptau, &out, msm_backend(backend.backend)?.as_ref())
+                }
+                CurveId::Bls12_381 => {
+                    bls_cpu_only("groth16 setup", backend.backend)?;
+                    setup::setup_of::<Bls12_381>(&r1cs, &ptau, &out, &ArkCeremony)
+                }
+            }
+            .with_context(|| format!("setting up {}", r1cs.display()))?;
             log::debug(format!(
                 "constraints {}, vars {}, public {}, domain size {} (2^{}), coefficients {}",
                 report.n_constraints,
@@ -1543,17 +1580,27 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             entropy,
             backend,
         } => {
-            let key = key_backend(backend.backend)?;
-            bn254_only("zkey contribute", probe::zkey_curve(&zkey))?;
+            let curve = curve_or_bn254(probe::zkey_curve(&zkey));
+            let key = ceremony_key(curve, "zkey contribute", backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
-            let report = zkey_mpc::contribute(
-                &zkey,
-                &out,
-                contributor.name.as_deref(),
-                &entropy,
-                key.as_ref(),
-            )
+            let name = contributor.name.as_deref();
+            let report = match key {
+                None => zkey_mpc::contribute_of::<Bls12_381>(
+                    &zkey,
+                    &out,
+                    name,
+                    &entropy,
+                    Bls12_381::cpu_key_scale(),
+                )
+                .map(|r| (r.index, r.hash)),
+                Some(key) => zkey_mpc::contribute(&zkey, &out, name, &entropy, key.as_ref())
+                    .map(|r| (r.index, r.hash)),
+            }
             .with_context(|| format!("contributing to {}", zkey.display()))?;
+            let report = ZkeyContributed {
+                index: report.0,
+                hash: report.1,
+            };
             log::info(log::format_hash(&report.hash, "Contribution Hash: "));
             log::debug(format!(
                 "contribution #{} written to {}",
@@ -1570,17 +1617,27 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             backend,
         } => {
             let (hash, exp) = phase1::parse_beacon_args(&beacon_hash, &num_iterations_exp)?;
-            let key = key_backend(backend.backend)?;
-            bn254_only("zkey beacon", probe::zkey_curve(&zkey))?;
-            let report = zkey_mpc::beacon(
-                &zkey,
-                &out,
-                contributor.name.as_deref(),
-                &hash,
-                exp,
-                key.as_ref(),
-            )
+            let curve = curve_or_bn254(probe::zkey_curve(&zkey));
+            let key = ceremony_key(curve, "zkey beacon", backend.backend)?;
+            let name = contributor.name.as_deref();
+            let report = match key {
+                None => zkey_mpc::beacon_of::<Bls12_381>(
+                    &zkey,
+                    &out,
+                    name,
+                    &hash,
+                    exp,
+                    Bls12_381::cpu_key_scale(),
+                )
+                .map(|r| (r.index, r.hash)),
+                Some(key) => zkey_mpc::beacon(&zkey, &out, name, &hash, exp, key.as_ref())
+                    .map(|r| (r.index, r.hash)),
+            }
             .with_context(|| format!("beaconing {}", zkey.display()))?;
+            let report = ZkeyContributed {
+                index: report.0,
+                hash: report.1,
+            };
             log::info(log::format_hash(&report.hash, "Contribution Hash: "));
             log::debug(format!(
                 "contribution #{} written to {}",
@@ -1596,27 +1653,26 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             // independence. A key set up on the same faulty backend carries the same wrong
             // points, and those compare equal, so `--backend cpu`, the default, is the
             // check that shares nothing with a GPU-built key.
-            let check = msm_backend(BackendKind::Cpu)?;
             let method = cmd.check().method()?;
-            let (first, ptau, zkey) = match &cmd {
-                ZkeyVerifyCmd::R1cs {
-                    r1cs, ptau, zkey, ..
-                } => (probe::r1cs_curve(r1cs), ptau, zkey),
-                ZkeyVerifyCmd::Init {
-                    init, ptau, zkey, ..
-                } => (probe::zkey_curve(init), ptau, zkey),
+            // The final key names the curve; an r1cs, init key or ptau on the other one is
+            // refused by name when the check opens it.
+            let curve = match &cmd {
+                ZkeyVerifyCmd::R1cs { zkey, .. } | ZkeyVerifyCmd::Init { zkey, .. } => {
+                    curve_or_bn254(probe::zkey_curve(zkey))
+                }
             };
-            for curve in [first, probe::ptau_curve(ptau), probe::zkey_curve(zkey)] {
-                bn254_only("zkey verify", curve)?;
-            }
-            let (report, zkey) = match &cmd {
-                ZkeyVerifyCmd::R1cs {
-                    r1cs,
-                    ptau,
-                    zkey,
-                    backend,
-                    ..
-                } => {
+            let (report, zkey) = match (&cmd, curve) {
+                (
+                    ZkeyVerifyCmd::R1cs {
+                        r1cs,
+                        ptau,
+                        zkey,
+                        backend,
+                        ..
+                    },
+                    CurveId::Bn254,
+                ) => {
+                    let check = msm_backend(BackendKind::Cpu)?;
                     let setup = msm_backend(backend.backend)?;
                     (
                         zkey_mpc::verify_from_r1cs_with(
@@ -1630,10 +1686,54 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                         zkey,
                     )
                 }
-                ZkeyVerifyCmd::Init {
-                    init, ptau, zkey, ..
-                } => (
-                    zkey_mpc::verify_from_init_with(init, ptau, zkey, check.as_ref(), method),
+                (
+                    ZkeyVerifyCmd::R1cs {
+                        r1cs,
+                        ptau,
+                        zkey,
+                        backend,
+                        ..
+                    },
+                    CurveId::Bls12_381,
+                ) => {
+                    bls_cpu_only("zkey verify", backend.backend)?;
+                    (
+                        zkey_mpc::verify_from_r1cs_with_of::<Bls12_381>(
+                            r1cs,
+                            ptau,
+                            zkey,
+                            &ArkCeremony,
+                            &ArkCeremony,
+                            method,
+                        ),
+                        zkey,
+                    )
+                }
+                (
+                    ZkeyVerifyCmd::Init {
+                        init, ptau, zkey, ..
+                    },
+                    CurveId::Bn254,
+                ) => {
+                    let check = msm_backend(BackendKind::Cpu)?;
+                    (
+                        zkey_mpc::verify_from_init_with(init, ptau, zkey, check.as_ref(), method),
+                        zkey,
+                    )
+                }
+                (
+                    ZkeyVerifyCmd::Init {
+                        init, ptau, zkey, ..
+                    },
+                    CurveId::Bls12_381,
+                ) => (
+                    zkey_mpc::verify_from_init_with_of::<Bls12_381>(
+                        init,
+                        ptau,
+                        zkey,
+                        &ArkCeremony,
+                        method,
+                    ),
                     zkey,
                 ),
             };
@@ -1720,9 +1820,11 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
         ZkeyCmd::Export {
             cmd: ZkeyExportCmd::Bellman { zkey, out },
         } => {
-            bn254_only("zkey export bellman", probe::zkey_curve(&zkey))?;
-            bellman::export_bellman(&zkey, &out)
-                .with_context(|| format!("exporting from {}", zkey.display()))?;
+            match curve_or_bn254(probe::zkey_curve(&zkey)) {
+                CurveId::Bn254 => bellman::export_bellman(&zkey, &out),
+                CurveId::Bls12_381 => bellman::export_bellman_of::<Bls12_381>(&zkey, &out),
+            }
+            .with_context(|| format!("exporting from {}", zkey.display()))?;
             log::debug(format!("wrote {}", out.display()));
         }
         ZkeyCmd::Export {
@@ -1763,13 +1865,19 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                     backend,
                 },
         } => {
-            if cli::check_curve(&curve)? == CurveId::Bls12_381 {
-                return Err(not_yet_bls("zkey bellman contribute"));
-            }
-            let key = key_backend(backend.backend)?;
+            let curve = cli::check_curve(&curve)?;
+            let key = ceremony_key(curve, "zkey bellman contribute", backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
-            let hash = bellman::bellman_contribute(&input, &output, &entropy, key.as_ref())
-                .with_context(|| format!("contributing to {}", input.display()))?;
+            let hash = match key {
+                None => bellman::bellman_contribute_of::<Bls12_381>(
+                    &input,
+                    &output,
+                    &entropy,
+                    Bls12_381::cpu_key_scale(),
+                ),
+                Some(key) => bellman::bellman_contribute(&input, &output, &entropy, key.as_ref()),
+            }
+            .with_context(|| format!("contributing to {}", input.display()))?;
             log::info(log::format_hash(&hash, "Contribution Hash: "));
             log::debug(format!("wrote {}", output.display()));
         }
@@ -1782,8 +1890,14 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                     contributor,
                 },
         } => {
-            bn254_only("zkey import bellman", probe::zkey_curve(&zkey))?;
-            match bellman::import_bellman(&zkey, &mpcparams, &out, contributor.name.as_deref()) {
+            let name = contributor.name.as_deref();
+            let imported = match curve_or_bn254(probe::zkey_curve(&zkey)) {
+                CurveId::Bn254 => bellman::import_bellman(&zkey, &mpcparams, &out, name),
+                CurveId::Bls12_381 => {
+                    bellman::import_bellman_of::<Bls12_381>(&zkey, &mpcparams, &out, name)
+                }
+            };
+            match imported {
                 Ok(report) => log::debug(format!(
                     "{} contributions imported onto {}, written to {}",
                     report.contribution_hashes.len() - report.n_prior,
@@ -1806,18 +1920,61 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
     Ok(0)
 }
 
-/// The error for a command whose `snarkrs-ceremony` code reads BN254 files only.
-fn not_yet_bls(command: &str) -> anyhow::Error {
-    anyhow::anyhow!("{command} is not yet supported on bls12381")
+/// The curve a ceremony input's header names. A file whose curve cannot be read is left to
+/// the BN254 command, whose own open says what is wrong with it.
+fn curve_or_bn254(curve: Result<CurveId, ZkeyError>) -> CurveId {
+    curve.unwrap_or(CurveId::Bn254)
 }
 
-/// Refuses a BLS12-381 file for a command whose code is BN254 only. A file whose curve
-/// cannot be read is left to the command, whose own error says what is wrong with it.
-fn bn254_only(command: &str, curve: Result<CurveId, ZkeyError>) -> Result<()> {
-    match curve {
-        Ok(CurveId::Bls12_381) => Err(not_yet_bls(command)),
-        _ => Ok(()),
+/// BLS12-381's ceremony runs on plain arkworks on the CPU, so another `--backend` is
+/// refused by name rather than quietly run there.
+fn bls_cpu_only(command: &str, backend: BackendKind) -> Result<()> {
+    if backend != BackendKind::Cpu {
+        anyhow::bail!(
+            "{command} on bls12381 runs on the cpu backend only, not {}",
+            backend.as_str()
+        );
     }
+    Ok(())
+}
+
+/// The key-scaling engine of a contribution: BN254's as `--backend` picks it, or `None`
+/// for BLS12-381's CPU one.
+fn ceremony_key(
+    curve: CurveId,
+    command: &str,
+    backend: BackendKind,
+) -> Result<Option<Box<dyn snarkrs_msm::KeyScale>>> {
+    match curve {
+        CurveId::Bn254 => key_backend(backend).map(Some),
+        CurveId::Bls12_381 => bls_cpu_only(command, backend).map(|()| None),
+    }
+}
+
+/// What both zkey contribution commands print, from either curve's report.
+struct ZkeyContributed {
+    index: usize,
+    hash: snarkrs_ceremony::transcript::Digest,
+}
+
+/// `powersoftau truncate` on `C`.
+fn truncate<C: CeremonyCurve>(ptau: &str, template: &str, powers: &[u32]) -> Result<Vec<PathBuf>> {
+    let src =
+        ptau_file::PtauOf::<C>::open(Path::new(ptau)).with_context(|| format!("opening {ptau}"))?;
+    match powers.is_empty() {
+        true => ptau_export::ptau_truncate(&src, template, &mut CliLog),
+        false => ptau_export::ptau_truncate_powers(&src, template, powers, &mut CliLog),
+    }
+    .with_context(|| format!("truncating {ptau}"))
+}
+
+/// `powersoftau export json` on `C`.
+fn export_ptau_json<C: CeremonyCurve>(ptau: &Path, out: &Path) -> Result<()> {
+    let src = ptau_file::PtauOf::<C>::open(ptau)
+        .with_context(|| format!("opening {}", ptau.display()))?;
+    publish::publish_with(out, |file| {
+        ptau_export::ptau_export_json(&src, file, &mut std::io::stdout().lock()).map_err(Into::into)
+    })
 }
 
 /// snarkjs starts its verdicts with a capital; snarkrs-ceremony's errors do not.
@@ -2049,9 +2206,14 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
             log::debug(format!("wrote {}", out.display()));
         }
         WtnsCmd::Check { r1cs, witness } => {
-            bn254_only("wtns check", probe::r1cs_curve(&r1cs))?;
-            bn254_only("wtns check", probe::wtns_curve(&witness))?;
-            let ok = wtns_check::wtns_check(&r1cs, &witness, &mut CliLog).with_context(|| {
+            // The r1cs names the curve; a witness on the other one is snarkjs' own refusal.
+            let ok = match curve_or_bn254(probe::r1cs_curve(&r1cs)) {
+                CurveId::Bn254 => wtns_check::wtns_check(&r1cs, &witness, &mut CliLog),
+                CurveId::Bls12_381 => {
+                    wtns_check::wtns_check_of::<Bls12_381, _>(&r1cs, &witness, &mut CliLog)
+                }
+            }
+            .with_context(|| {
                 format!("checking {} against {}", witness.display(), r1cs.display())
             })?;
             return Ok(u8::from(!ok));
@@ -2061,9 +2223,23 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
 }
 
 fn run_r1cs(cmd: R1csCmd) -> Result<u8> {
+    let path = match &cmd {
+        R1csCmd::Info { r1cs }
+        | R1csCmd::Print { r1cs, .. }
+        | R1csCmd::Export {
+            cmd: R1csExportCmd::Json { r1cs, .. },
+        } => r1cs,
+    };
+    match curve_or_bn254(probe::r1cs_curve(path)) {
+        CurveId::Bn254 => run_r1cs_of::<Bn254>(cmd),
+        CurveId::Bls12_381 => run_r1cs_of::<Bls12_381>(cmd),
+    }
+}
+
+/// The r1cs commands on a circuit over `C`'s scalar field.
+fn run_r1cs_of<C: CeremonyCurve>(cmd: R1csCmd) -> Result<u8> {
     let open = |path: &Path| {
-        bn254_only("the r1cs commands", probe::r1cs_curve(path))?;
-        R1cs::open(path).with_context(|| format!("opening {}", path.display()))
+        R1csOf::<C>::open(path).with_context(|| format!("opening {}", path.display()))
     };
     match cmd {
         R1csCmd::Info { r1cs } => r1cs_export::r1cs_info(&open(&r1cs)?, &mut CliLog)?,
