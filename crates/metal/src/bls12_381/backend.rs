@@ -196,8 +196,11 @@ fn initial_g2_share(gpu: bool) -> u32 {
         .map_or(G2_SHARE, |v| v.min(1000))
 }
 
-/// The GPU's starting share of stage 6, permille.
-const G2_SHARE: u32 = 500;
+/// The GPU's starting share of stage 6, permille: none. On js_16x16_d32 (M2 Max) the
+/// CPU's grouped B-in-G2 took 72-90 ms against the GPU side's 124 ms, and the GPU's own G2
+/// costs about as much again as everything else it runs; the steering moves the share up
+/// from here on a circuit, or a machine, where the CPU side is the one waited on.
+const G2_SHARE: u32 = 0;
 
 /// Most scratch sets the pool keeps.
 const MAX_POOLED: usize = 4;

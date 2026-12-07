@@ -50,7 +50,7 @@ const SLICE_LEN: usize = 64;
 /// Accumulation threads a plan aims for at least; below it slices shorten.
 const SEG_TARGET_THREADS: usize = 8192;
 /// Reduction threads a plan aims for at least; above it a thread takes more buckets.
-const REDUCE_TARGET_THREADS: usize = 8192;
+const REDUCE_TARGET_THREADS: usize = 4096;
 /// Threads per threadgroup in the reduction and the ones sum. Must equal `BLS_REDUCE_TG`.
 const REDUCE_TG: usize = 64;
 /// The reduction's threadgroup: one SIMD group, whose lanes fold by shuffles.
