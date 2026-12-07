@@ -27,12 +27,13 @@ use std::process::{Command, Output};
 
 use common::{beacon_bytes, BEACON_HEX};
 use snarkrs_ceremony::contribute::{self, Check};
-use snarkrs_ceremony::ptau::PtauOf;
+use snarkrs_ceremony::ptau::{PtauOf, LAGRANGE_SECTIONS, PTAU_MAGIC};
 use snarkrs_ceremony::ptau_export::{ptau_convert, ptau_export_json, ptau_truncate};
-use snarkrs_ceremony::r1cs::R1csOf;
+use snarkrs_ceremony::r1cs::{R1csOf, R1CS_MAGIC};
 use snarkrs_ceremony::r1cs_export::{r1cs_export_json, r1cs_info};
 use snarkrs_ceremony::snarkjs_log::Logplease;
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
+use snarkrs_ceremony::write::BinFileWriter;
 use snarkrs_ceremony::wtns_check::wtns_check_of;
 use snarkrs_ceremony::{
     bellman, challenge, phase1, prepare, setup, CeremonyCurve, CeremonyError, ContributionParams,
@@ -631,5 +632,80 @@ fn files_name_their_curve_and_bn254_refuses_them() {
         snarkrs_ceremony::solidity::solidity_verifier(&zkey),
         Err(CeremonyError::BadParams(_))
     ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A header-only stand-in for a prepared ptau of `power`: the header, and empty Lagrange
+/// sections, which is all `setup` reads before it decides whether to refuse.
+fn synthetic_ptau(path: &Path, power: u32) {
+    let mut w = BinFileWriter::create(path, PTAU_MAGIC, 1, 5).unwrap();
+    w.start_section(1).unwrap();
+    w.write_prime(&CurveId::Bls12_381.q_le()).unwrap();
+    w.write_u32(power).unwrap();
+    w.write_u32(power).unwrap();
+    w.end_section().unwrap();
+    for id in LAGRANGE_SECTIONS {
+        w.start_section(id).unwrap();
+        w.end_section().unwrap();
+    }
+    w.finish().unwrap();
+}
+
+/// A header-only r1cs of `n_constraints` constraints and no public signal, so its domain
+/// is `2^(floor(log2 n_constraints) + 1)`.
+fn synthetic_r1cs(path: &Path, n_constraints: u32) {
+    let mut w = BinFileWriter::create(path, R1CS_MAGIC, 1, 2).unwrap();
+    w.start_section(1).unwrap();
+    w.write_prime(&CurveId::Bls12_381.r_le()).unwrap();
+    for v in [2u32, 0, 0, 1] {
+        w.write_u32(v).unwrap();
+    }
+    w.write_u64(0).unwrap();
+    w.write_u32(n_constraints).unwrap();
+    w.end_section().unwrap();
+    w.start_section(2).unwrap();
+    w.end_section().unwrap();
+    w.finish().unwrap();
+}
+
+/// `groth16 setup` and `zkey verify` refuse a `2^k` circuit against a ptau of power exactly
+/// `k` once `k >= 15`, where snarkjs' `hashHPoints` hashes bytes past the end of section 2
+/// and wraps them in 381-bit wasm arithmetic nothing here transcribes. Below 15 and
+/// against a larger ptau they go on (and fail later, on these empty files).
+#[test]
+fn setup_refuses_a_ptau_of_the_circuits_own_power_from_2_15() {
+    let dir = scratch("hash_h_refusal");
+    let refused = |e: &CeremonyError| e.to_string().contains("past the end of section 2");
+    for (k, ptau_power, refuse) in [
+        (15, 15, true),
+        (16, 16, true),
+        (14, 14, false),
+        (15, 16, false),
+    ] {
+        let r1cs = dir.join(format!("k{k}.r1cs"));
+        let ptau = dir.join(format!("p{ptau_power}.ptau"));
+        synthetic_r1cs(&r1cs, 1 << (k - 1));
+        synthetic_ptau(&ptau, ptau_power);
+        let zkey = dir.join("out.zkey");
+        let msm = C::cpu_msm();
+        let setup = setup::setup_of::<C>(&r1cs, &ptau, &zkey, msm.as_ref()).unwrap_err();
+        let verify = contribute::verify_from_r1cs_with_of::<C>(
+            &r1cs,
+            &ptau,
+            &zkey,
+            msm.as_ref(),
+            msm.as_ref(),
+            Check::Random,
+        )
+        .unwrap_err();
+        for (what, e) in [("setup", &setup), ("zkey verify", &verify)] {
+            assert_eq!(
+                refused(e),
+                refuse,
+                "{what} 2^{k} on power {ptau_power}: {e}"
+            );
+        }
+        assert!(!zkey.exists());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
