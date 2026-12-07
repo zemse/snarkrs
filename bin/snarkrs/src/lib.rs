@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod auto;
 pub mod bench;
 pub mod cli;
+pub mod curve;
 pub mod fallback;
 #[cfg(feature = "cuda")]
 pub mod fftbench;

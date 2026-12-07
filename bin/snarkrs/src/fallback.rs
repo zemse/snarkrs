@@ -21,7 +21,14 @@
 
 use anyhow::{ensure, Result};
 use snarkrs_field::Fr;
-use snarkrs_groth16::{prove::prove, PreparedCircuit, Proof, ProveError, StageTimings};
+use snarkrs_groth16::{
+    prove::prove, Groth16Curve, PreparedCircuit, Proof, ProofOf, ProveError, StageTimings,
+};
+
+/// The CPU backends' names: there is nowhere further to fall back from one.
+fn is_cpu(backend: &str) -> bool {
+    matches!(backend, "cpu" | "ark-cpu")
+}
 
 /// Why [`prove_with_fallback`] did not take a backend's answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,7 +43,7 @@ pub enum Cause {
 }
 
 impl Cause {
-    fn of(attempt: &Result<Proof, ProveError>) -> Option<Self> {
+    fn of<C: Groth16Curve>(attempt: &Result<ProofOf<C>, ProveError>) -> Option<Self> {
         match attempt {
             Err(ProveError::SelfVerify(_)) => Some(Self::SelfVerify),
             Err(e) if e.is_device_fault() => Some(Self::Device(e.to_string())),
@@ -82,10 +89,25 @@ pub fn prove_with_fallback<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>
     cpu: impl FnOnce() -> Result<Box<dyn PreparedCircuit>>,
     report: &mut dyn FnMut(Fallback),
 ) -> Result<Proof> {
+    prove_with_fallback_of(circuit, witness, rng, timings, cpu, report)
+}
+
+/// [`prove_with_fallback`] on any curve.
+pub fn prove_with_fallback_of<
+    C: Groth16Curve,
+    R: ark_std::rand::RngCore + ark_std::rand::CryptoRng,
+>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
+    rng: &mut R,
+    timings: &mut StageTimings,
+    cpu: impl FnOnce() -> Result<Box<dyn PreparedCircuit<C>>>,
+    report: &mut dyn FnMut(Fallback),
+) -> Result<ProofOf<C>> {
     let backend = circuit.backend_name();
     let attempt = prove(circuit, witness, rng, timings);
     let cause = match Cause::of(&attempt) {
-        Some(cause) if backend != "cpu" => cause,
+        Some(cause) if !is_cpu(backend) => cause,
         _ => return Ok(attempt?),
     };
 
@@ -106,7 +128,7 @@ pub fn prove_with_fallback<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>
     };
     let cpu = cpu()?;
     ensure!(
-        cpu.backend_name() == "cpu",
+        is_cpu(cpu.backend_name()),
         "fallback factory did not return a CPU backend"
     );
     ensure!(

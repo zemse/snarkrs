@@ -1,4 +1,5 @@
-//! `snarkrs` - a drop-in for the snarkjs 0.7.6 command line, Groth16 on BN254.
+//! `snarkrs` - a drop-in for the snarkjs 0.7.6 command line, Groth16 on BN254 and
+//! BLS12-381.
 //!
 //!   snarkrs powersoftau new bn128 <power> [powersoftau_0000.ptau]         (ptn)
 //!   snarkrs powersoftau contribute <in.ptau> <out.ptau> [-e=TEXT] [-n=NAME] (ptc)
@@ -47,6 +48,14 @@
 //! (and `cuda` for `groth16 setup`, `zkey verify r1cs` and `ptau prepare`), and
 //! `zkey verify` takes `--check exact|random` (or `--check-exact`, `--check-random`).
 //!
+//! The curve is the files', as in snarkjs: the zkey's header for `groth16 prove` and
+//! `fullprove`, the vkey's `curve` for `groth16 verify`, the wasm's prime for `wtns
+//! calculate`. Every command runs on BN254. On BLS12-381, `groth16 prove`, `fullprove`,
+//! `verify`, `wtns calculate`, `debug` and `export json`, `zkey export verificationkey`,
+//! `json` and `soliditycalldata`, `file info` and `trace` run, on the CPU only; `zkey
+//! export solidityverifier` refuses, because the contract is BN254's; and the commands on
+//! `snarkrs-ceremony`'s r1cs, ptau and phase-2 code say they are not yet supported there.
+//!
 //! Exit codes are snarkjs': 0 for success, 1 for a failure or a proof or file that does not
 //! verify, 99 for a line that names no command or gives it the wrong parameters. Results
 //! such as `OK!` go to stdout bare, and warnings and errors to stderr (`log.rs`).
@@ -80,14 +89,17 @@ use snarkrs_ceremony::{
     bellman, challenge, contribute as zkey_mpc, phase1, prepare, ptau as ptau_file, ptau_export,
     r1cs::R1cs, r1cs_export, setup, solidity, sym::Syms, vkey, wtns_check, CeremonyError,
 };
+use snarkrs_cli::curve::CliCurve;
 use snarkrs_cli::{
     bench,
     cli::{self, Parsed},
-    fft_backend, json, key_backend, log, make_backend, msm_backend, publish, BackendKind,
-    ProveBackend,
+    fft_backend, json, key_backend, log, msm_backend, publish, BackendKind, ProveBackend,
 };
-use snarkrs_field::Fr;
-use snarkrs_formats::{calldata, export_json, wtns::Witness, ProvingKey, VerifyingKey};
+use snarkrs_field::bls12_381::Bls12_381;
+use snarkrs_field::{Bn254, CurveId};
+use snarkrs_formats::{
+    calldata, export_json, probe, wtns::WitnessOf, ProvingKeyOf, VerifyingKeyOf, ZkeyError,
+};
 use snarkrs_groth16::{
     prove::{prove, prove_trace, prove_unchecked},
     verify::{verify, VerifyError},
@@ -122,7 +134,7 @@ const STYLES: Styles = Styles::styled()
 #[command(
     name = "snarkrs",
     version,
-    about = "A drop-in for the snarkjs 0.7.6 command line: Groth16 on BN254",
+    about = "A drop-in for the snarkjs 0.7.6 command line: Groth16 on BN254 and BLS12-381",
     disable_help_subcommand = true,
     styles = STYLES
 )]
@@ -241,7 +253,7 @@ enum PtauCmd {
     /// Fully determined by the power: no randomness and no timestamps, so two runs produce
     /// identical bytes.
     New {
-        /// bn128 (also bn254, alt_bn128). bls12381 is not supported.
+        /// bn128 (also bn254, alt_bn128). bls12381 is not yet supported here.
         curve: String,
         /// log2 of the largest circuit the ceremony serves, 1 to 28.
         power: String,
@@ -357,7 +369,7 @@ enum PtauExportCmd {
 enum PtauChallengeCmd {
     /// Contribute to a challenge file, writing a response to import.
     Contribute {
-        /// bn128 (also bn254, alt_bn128). bls12381 is not supported.
+        /// bn128 (also bn254, alt_bn128). bls12381 is not yet supported here.
         curve: String,
         /// The challenge, from `powersoftau export challenge`.
         challenge: String,
@@ -414,7 +426,8 @@ enum PrepareCmd {
 #[derive(clap::Args)]
 struct ProveOpts {
     /// Where to prove. `auto` proves on the CPU when the circuit is too small to repay a
-    /// CUDA device and on CUDA otherwise (CUDA builds only; elsewhere it is the CPU).
+    /// CUDA device and on CUDA otherwise (CUDA builds only; elsewhere it is the CPU). A
+    /// BLS12-381 key proves on the CPU only.
     #[arg(long, value_enum, default_value_t = ProveBackend::Cpu)]
     backend: ProveBackend,
     /// Print the per-stage split of the proving time.
@@ -445,6 +458,12 @@ struct ProveOpts {
     /// machine's logical cores.
     #[arg(long, value_name = "N")]
     threads: Option<usize>,
+    /// Check every query point of the zkey in the prime-order subgroup as it loads, not
+    /// only on the curve. Without it a bad point is still caught, as a proof the self-verify
+    /// refuses. Costs about 70 us a point: on js_16x16_d32, 3.9 s on BLS12-381, whose G1
+    /// points are otherwise only checked on the curve, and 1.2 s on BN254, whose G2 are.
+    #[arg(long)]
+    subgroup_check: bool,
 }
 
 #[derive(Subcommand)]
@@ -589,7 +608,7 @@ enum ZkeyBellmanCmd {
     ///
     /// The result goes back into the zkey with `zkey import bellman`.
     Contribute {
-        /// bn128 (also bn254, alt_bn128). bls12381 is not supported.
+        /// bn128 (also bn254, alt_bn128). bls12381 is not yet supported here.
         curve: String,
         /// The MPCParameters file, from `zkey export bellman`.
         input: PathBuf,
@@ -1081,7 +1100,7 @@ fn main() -> ExitCode {
             .collect(),
         Parsed::Unsupported(c) => {
             log::error(format!(
-                "`{}` is not supported: snarkrs is Groth16 on BN254 only",
+                "`{}` is not supported: snarkrs is Groth16 only",
                 c.words().join(" ")
             ));
             return ExitCode::FAILURE;
@@ -1150,7 +1169,13 @@ fn run(cmd: Cmd) -> Result<u8> {
             witness,
             backend,
             out,
-        } => run_trace(&zkey, &witness, backend, out.as_deref()).map(|()| 0),
+        } => match probe::zkey_curve(&zkey) {
+            Ok(CurveId::Bls12_381) => {
+                run_trace::<Bls12_381>(&zkey, &witness, backend, out.as_deref())
+            }
+            _ => run_trace::<Bn254>(&zkey, &witness, backend, out.as_deref()),
+        }
+        .map(|()| 0),
         #[cfg(feature = "cuda")]
         Cmd::FftBench(args) => snarkrs_cli::fftbench::run(args).map(|()| 0),
     }
@@ -1197,7 +1222,9 @@ impl SnarkjsLog for CliLog {
 fn run_ptau(cmd: PtauCmd) -> Result<u8> {
     match cmd {
         PtauCmd::New { curve, power, out } => {
-            cli::check_curve(&curve)?;
+            if cli::check_curve(&curve)? == CurveId::Bls12_381 {
+                return Err(not_yet_bls("powersoftau new"));
+            }
             let power: u32 = power
                 .parse()
                 .ok()
@@ -1217,6 +1244,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             backend,
         } => {
             let key = key_backend(backend.backend)?;
+            bn254_only("powersoftau contribute", probe::ptau_curve(&ptau))?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let report = phase1::contribute(
                 &ptau,
@@ -1238,6 +1266,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
         } => {
             let (hash, exp) = phase1::parse_beacon_args(&beacon_hash, &num_iterations_exp)?;
             let key = key_backend(backend.backend)?;
+            bn254_only("powersoftau beacon", probe::ptau_curve(&ptau))?;
             let report = phase1::beacon(
                 &ptau,
                 &out,
@@ -1253,12 +1282,14 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             cmd: PrepareCmd::Phase2 { ptau, out, backend },
         } => {
             let fft = fft_backend(backend)?;
+            bn254_only("powersoftau prepare phase2", probe::ptau_curve(&ptau))?;
             prepare::prepare_phase2(&ptau, &out, fft.as_ref())
                 .with_context(|| format!("preparing {}", ptau.display()))?;
             log::debug(format!("wrote {}", out.display()));
         }
         PtauCmd::Convert { ptau, out, backend } => {
             let fft = fft_backend(backend)?;
+            bn254_only("powersoftau convert", probe::ptau_curve(&ptau))?;
             let src = ptau_file::Ptau::open(&ptau)
                 .with_context(|| format!("opening {}", ptau.display()))?;
             ptau_export::ptau_convert(&src, &out, fft.as_ref(), &mut CliLog)
@@ -1266,6 +1297,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             log::debug(format!("wrote {}", out.display()));
         }
         PtauCmd::Verify { ptau } => {
+            bn254_only("powersoftau verify", probe::ptau_curve(&ptau))?;
             let report = match phase1::verify(&ptau) {
                 Ok(r) => r,
                 // A file that cannot be read is not a verdict on it.
@@ -1308,6 +1340,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             log::info("Powers of Tau Ok!");
         }
         PtauCmd::Truncate { ptau, powers } => {
+            bn254_only("powersoftau truncate", probe::ptau_curve(Path::new(&ptau)))?;
             let src = ptau_file::Ptau::open(Path::new(&ptau))
                 .with_context(|| format!("opening {ptau}"))?;
             let template = ptau_export::truncate_template(&ptau);
@@ -1323,6 +1356,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
         PtauCmd::Export {
             cmd: PtauExportCmd::Challenge { ptau, out },
         } => {
+            bn254_only("powersoftau export challenge", probe::ptau_curve(&ptau))?;
             let report = challenge::export_challenge(&ptau, &out)
                 .with_context(|| format!("exporting from {}", ptau.display()))?;
             log::info(log::format_hash(
@@ -1338,6 +1372,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
         PtauCmd::Export {
             cmd: PtauExportCmd::Json { ptau, out },
         } => {
+            bn254_only("powersoftau export json", probe::ptau_curve(&ptau))?;
             let src = ptau_file::Ptau::open(&ptau)
                 .with_context(|| format!("opening {}", ptau.display()))?;
             publish::publish_with(&out, |file| {
@@ -1357,7 +1392,9 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
                     backend,
                 },
         } => {
-            cli::check_curve(&curve)?;
+            if cli::check_curve(&curve)? == CurveId::Bls12_381 {
+                return Err(not_yet_bls("powersoftau challenge contribute"));
+            }
             let response =
                 response.unwrap_or_else(|| cli::change_ext(&challenge, "response").into());
             let key = key_backend(backend.backend)?;
@@ -1395,6 +1432,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
                     nocheck: _,
                 },
         } => {
+            bn254_only("powersoftau import response", probe::ptau_curve(&ptau))?;
             let report = challenge::import_response(
                 &ptau,
                 &response,
@@ -1443,6 +1481,8 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
             backend,
         } => {
             let msm = msm_backend(backend.backend)?;
+            bn254_only("groth16 setup", probe::r1cs_curve(&r1cs))?;
+            bn254_only("groth16 setup", probe::ptau_curve(&ptau))?;
             let report = setup::setup(&r1cs, &ptau, &out, msm.as_ref())
                 .with_context(|| format!("setting up {}", r1cs.display()))?;
             log::debug(format!(
@@ -1465,7 +1505,13 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
             public,
             opts,
             protocol: _,
-        } => run_prove(&zkey, WitnessFrom::File(&witness), &proof, &public, &opts).map(|()| 0),
+        } => match probe::zkey_curve(&zkey) {
+            Ok(CurveId::Bls12_381) => {
+                run_prove::<Bls12_381>(&zkey, WitnessFrom::File(&witness), &proof, &public, &opts)
+            }
+            _ => run_prove::<Bn254>(&zkey, WitnessFrom::File(&witness), &proof, &public, &opts),
+        }
+        .map(|()| 0),
         Groth16Cmd::Fullprove {
             input,
             wasm,
@@ -1473,7 +1519,12 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
             proof,
             public,
             opts,
-        } => run_fullprove(&input, &wasm, &zkey, &proof, &public, &opts),
+        } => match probe::zkey_curve(&zkey) {
+            Ok(CurveId::Bls12_381) => {
+                run_fullprove::<Bls12_381>(&input, &wasm, &zkey, &proof, &public, &opts)
+            }
+            _ => run_fullprove::<Bn254>(&input, &wasm, &zkey, &proof, &public, &opts),
+        },
         Groth16Cmd::Verify {
             vkey,
             public,
@@ -1492,6 +1543,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             backend,
         } => {
             let key = key_backend(backend.backend)?;
+            bn254_only("zkey contribute", probe::zkey_curve(&zkey))?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let report = zkey_mpc::contribute(
                 &zkey,
@@ -1518,6 +1570,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
         } => {
             let (hash, exp) = phase1::parse_beacon_args(&beacon_hash, &num_iterations_exp)?;
             let key = key_backend(backend.backend)?;
+            bn254_only("zkey beacon", probe::zkey_curve(&zkey))?;
             let report = zkey_mpc::beacon(
                 &zkey,
                 &out,
@@ -1544,6 +1597,17 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             // check that shares nothing with a GPU-built key.
             let check = msm_backend(BackendKind::Cpu)?;
             let method = cmd.check().method()?;
+            let (first, ptau, zkey) = match &cmd {
+                ZkeyVerifyCmd::R1cs {
+                    r1cs, ptau, zkey, ..
+                } => (probe::r1cs_curve(r1cs), ptau, zkey),
+                ZkeyVerifyCmd::Init {
+                    init, ptau, zkey, ..
+                } => (probe::zkey_curve(init), ptau, zkey),
+            };
+            for curve in [first, probe::ptau_curve(ptau), probe::zkey_curve(zkey)] {
+                bn254_only("zkey verify", curve)?;
+            }
             let (report, zkey) = match &cmd {
                 ZkeyVerifyCmd::R1cs {
                     r1cs,
@@ -1616,8 +1680,15 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             cmd: ZkeyExportCmd::Verificationkey { zkey, out },
         } => {
             log::info("EXPORT VERIFICATION KEY STARTED");
-            vkey::export_verification_key(&zkey, &out)
-                .with_context(|| format!("exporting from {}", zkey.display()))?;
+            match probe::zkey_curve(&zkey) {
+                // The BN254 export is snarkrs-ceremony's; formats' writes the same file, on
+                // either curve.
+                Ok(CurveId::Bls12_381) => publish::publish_with(&out, |file| {
+                    export_json::zkey_export_verificationkey(&zkey, file).map_err(Into::into)
+                }),
+                _ => vkey::export_verification_key(&zkey, &out).map_err(Into::into),
+            }
+            .with_context(|| format!("exporting from {}", zkey.display()))?;
             log::info("> Detected protocol: groth16");
             log::info("EXPORT VERIFICATION KEY FINISHED");
             log::debug(format!("wrote {}", out.display()));
@@ -1625,6 +1696,16 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
         ZkeyCmd::Export {
             cmd: ZkeyExportCmd::Solidityverifier { zkey, out },
         } => {
+            // snarkjs renders its BN254 template from any key, so on BLS12-381 it writes a
+            // contract that verifies nothing. That is refused rather than reproduced.
+            if let Ok(CurveId::Bls12_381) = probe::zkey_curve(&zkey) {
+                anyhow::bail!(
+                    "zkey export solidityverifier is not supported on bls12381: the contract \
+                     verifies on the EVM's BN254 pairing precompiles (EIP-196, EIP-197), so \
+                     it cannot check a BLS12-381 proof. snarkjs writes that BN254 contract \
+                     for a BLS12-381 key anyway, which is not a working verifier."
+                );
+            }
             // snarkjs builds the contract from the verification key, and prints that
             // export's three lines on the way.
             log::info("EXPORT VERIFICATION KEY STARTED");
@@ -1638,6 +1719,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
         ZkeyCmd::Export {
             cmd: ZkeyExportCmd::Bellman { zkey, out },
         } => {
+            bn254_only("zkey export bellman", probe::zkey_curve(&zkey))?;
             bellman::export_bellman(&zkey, &out)
                 .with_context(|| format!("exporting from {}", zkey.display()))?;
             log::debug(format!("wrote {}", out.display()));
@@ -1664,7 +1746,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             match proof.get("protocol").and_then(|p| p.as_str()) {
                 Some("groth16") => {}
                 Some(p @ ("plonk" | "fflonk")) => {
-                    anyhow::bail!("a {p} proof: snarkrs is Groth16 on BN254 only")
+                    anyhow::bail!("a {p} proof: snarkrs is Groth16 only")
                 }
                 _ => anyhow::bail!("Invalid Protocol"),
             }
@@ -1680,7 +1762,9 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                     backend,
                 },
         } => {
-            cli::check_curve(&curve)?;
+            if cli::check_curve(&curve)? == CurveId::Bls12_381 {
+                return Err(not_yet_bls("zkey bellman contribute"));
+            }
             let key = key_backend(backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let hash = bellman::bellman_contribute(&input, &output, &entropy, key.as_ref())
@@ -1697,6 +1781,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                     contributor,
                 },
         } => {
+            bn254_only("zkey import bellman", probe::zkey_curve(&zkey))?;
             match bellman::import_bellman(&zkey, &mpcparams, &out, contributor.name.as_deref()) {
                 Ok(report) => log::debug(format!(
                     "{} contributions imported onto {}, written to {}",
@@ -1720,6 +1805,20 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
     Ok(0)
 }
 
+/// The error for a command whose `snarkrs-ceremony` code reads BN254 files only.
+fn not_yet_bls(command: &str) -> anyhow::Error {
+    anyhow::anyhow!("{command} is not yet supported on bls12381")
+}
+
+/// Refuses a BLS12-381 file for a command whose code is BN254 only. A file whose curve
+/// cannot be read is left to the command, whose own error says what is wrong with it.
+fn bn254_only(command: &str, curve: Result<CurveId, ZkeyError>) -> Result<()> {
+    match curve {
+        Ok(CurveId::Bls12_381) => Err(not_yet_bls(command)),
+        _ => Ok(()),
+    }
+}
+
 /// snarkjs starts its verdicts with a capital; snarkrs-ceremony's errors do not.
 fn capitalise(s: &str) -> String {
     let mut c = s.chars();
@@ -1734,13 +1833,20 @@ fn run_file_info(file: &Path) -> Result<()> {
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default();
-    match ext {
-        "ptau" => {}
-        // TODO: a generic iden3 binfile reader for the other three.
-        "zkey" | "r1cs" | "wtns" => {
-            anyhow::bail!("file info for .{ext} files is not implemented yet, only .ptau")
-        }
+    // The other three, and a BLS12-381 ptau, get snarkjs' own section table, which reads
+    // any binfile on either curve.
+    let table = match ext {
+        "ptau" => probe::ptau_curve(file).is_ok_and(|c| c == CurveId::Bls12_381),
+        "zkey" | "r1cs" | "wtns" => true,
         _ => anyhow::bail!("Extension {ext} is not allowed."),
+    };
+    if table {
+        snarkrs_formats::file_info::file_info(
+            &file.to_string_lossy(),
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )?;
+        return Ok(());
     }
     let file = ptau_file::Ptau::open_lenient(file)
         .with_context(|| format!("opening {}", file.display()))?;
@@ -1792,34 +1898,98 @@ fn witness_failed(e: &WitnessError) -> u8 {
 }
 
 /// The witness for `input`, in memory, from either kind of generator.
-fn generate_witness(generator: &Path, input: &Path) -> Result<Vec<Fr>, WitnessError> {
+fn generate_witness<C: CliCurve>(
+    generator: &Path,
+    input: &Path,
+) -> Result<Vec<C::ScalarField>, WitnessError> {
     // snarkjs reads the input before it opens the wasm, so a missing input is reported
     // first.
     let text = snarkrs_witness::read_file(input)?;
     match native::detect(generator)? {
-        native::Kind::Wasm => wasm_witness(generator, &text, false),
-        native::Kind::Native => native::calculate(generator, input, None),
+        native::Kind::Wasm => wasm_witness(&calculator(generator)?, &text, false),
+        native::Kind::Native => C::native_witness(generator, input),
     }
 }
 
 #[cfg(feature = "witness-wasm")]
-fn wasm_witness(wasm: &Path, input: &[u8], sanity_check: bool) -> Result<Vec<Fr>, WitnessError> {
+fn calculator(wasm: &Path) -> Result<snarkrs_witness::WitnessCalculator, WitnessError> {
+    snarkrs_witness::WitnessCalculator::from_file(wasm)
+}
+
+/// The field `calc` computes in: a circuit compiled with circom's `-p bls12381` is
+/// BLS12-381's, and anything else is left to the BN254 calculator, which names a prime it
+/// does not know.
+#[cfg(feature = "witness-wasm")]
+fn wasm_curve(calc: &snarkrs_witness::WitnessCalculator) -> Result<CurveId, WitnessError> {
+    Ok(calc.curve()?.unwrap_or(CurveId::Bn254))
+}
+
+#[cfg(feature = "witness-wasm")]
+fn wasm_witness<F: snarkrs_field::PrimeField>(
+    calc: &snarkrs_witness::WitnessCalculator,
+    input: &[u8],
+    sanity_check: bool,
+) -> Result<Vec<F>, WitnessError> {
     let input = Input::from_json_str(&String::from_utf8_lossy(input))?;
-    let calc = snarkrs_witness::WitnessCalculator::from_file(wasm)?;
     match sanity_check {
-        true => calc.calculate_sanity_checked(&input),
-        false => calc.calculate(&input),
+        true => calc.calculate_sanity_checked_of(&input),
+        false => calc.calculate_of(&input),
     }
 }
 
+/// Stands in for the calculator in a build without wasmtime, so every caller fails here.
 #[cfg(not(feature = "witness-wasm"))]
-fn wasm_witness(wasm: &Path, _: &[u8], _: bool) -> Result<Vec<Fr>, WitnessError> {
+enum NoCalculator {}
+
+#[cfg(not(feature = "witness-wasm"))]
+fn calculator(wasm: &Path) -> Result<NoCalculator, WitnessError> {
     Err(WitnessError::Unsupported(format!(
         "{} is a wasm witness calculator, and this snarkrs was built without the \
          `witness-wasm` feature. Pass the native binary circom --c builds, or rebuild with \
          `cargo build --release --features witness-wasm`.",
         wasm.display()
     )))
+}
+
+#[cfg(not(feature = "witness-wasm"))]
+fn wasm_curve(calc: &NoCalculator) -> Result<CurveId, WitnessError> {
+    match *calc {}
+}
+
+#[cfg(not(feature = "witness-wasm"))]
+fn wasm_witness<F>(calc: &NoCalculator, _: &[u8], _: bool) -> Result<Vec<F>, WitnessError> {
+    match *calc {}
+}
+
+/// The wasm's witness for `input`, in its own curve's field, written to `out` and zeroed.
+fn wasm_witness_to_file(
+    wasm: &Path,
+    input: &[u8],
+    sanity_check: bool,
+    out: &Path,
+) -> Result<(), WitnessError> {
+    let calc = calculator(wasm)?;
+    match wasm_curve(&calc)? {
+        CurveId::Bn254 => write_witness::<Bn254>(&calc, input, sanity_check, out),
+        CurveId::Bls12_381 => write_witness::<Bls12_381>(&calc, input, sanity_check, out),
+    }
+}
+
+#[cfg(feature = "witness-wasm")]
+type Calculator = snarkrs_witness::WitnessCalculator;
+#[cfg(not(feature = "witness-wasm"))]
+type Calculator = NoCalculator;
+
+fn write_witness<C: CliCurve>(
+    calc: &Calculator,
+    input: &[u8],
+    sanity_check: bool,
+    out: &Path,
+) -> Result<(), WitnessError> {
+    let mut w: Vec<C::ScalarField> = wasm_witness(calc, input, sanity_check)?;
+    let r = snarkrs_witness::write_wtns_of(out, &w);
+    snarkrs_groth16::scrub(&mut w);
+    r
 }
 
 fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
@@ -1831,12 +2001,7 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
         } => {
             let done =
                 snarkrs_witness::read_file(&input).and_then(|text| match native::detect(&wasm)? {
-                    native::Kind::Wasm => {
-                        let mut w = wasm_witness(&wasm, &text, false)?;
-                        let r = snarkrs_witness::write_wtns(&witness, &w);
-                        snarkrs_groth16::scrub(&mut w);
-                        r
-                    }
+                    native::Kind::Wasm => wasm_witness_to_file(&wasm, &text, false, &witness),
                     native::Kind::Native => native::calculate_to_file(&wasm, &input, &witness),
                 });
             if let Err(e) = done {
@@ -1866,10 +2031,7 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
                 // snarkjs loads the symbols whatever the flags, so a missing .sym fails here
                 // too. A circom 2 module calls none of the hooks that would print them.
                 snarkrs_witness::read_file(&sym)?;
-                let mut w = wasm_witness(&wasm, &text, true)?;
-                let r = snarkrs_witness::write_wtns(&witness, &w);
-                snarkrs_groth16::scrub(&mut w);
-                r
+                wasm_witness_to_file(&wasm, &text, true, &witness)
             });
             if let Err(e) = done {
                 return Ok(witness_failed(&e));
@@ -1886,6 +2048,8 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
             log::debug(format!("wrote {}", out.display()));
         }
         WtnsCmd::Check { r1cs, witness } => {
+            bn254_only("wtns check", probe::r1cs_curve(&r1cs))?;
+            bn254_only("wtns check", probe::wtns_curve(&witness))?;
             let ok = wtns_check::wtns_check(&r1cs, &witness, &mut CliLog).with_context(|| {
                 format!("checking {} against {}", witness.display(), r1cs.display())
             })?;
@@ -1896,8 +2060,10 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
 }
 
 fn run_r1cs(cmd: R1csCmd) -> Result<u8> {
-    let open =
-        |path: &Path| R1cs::open(path).with_context(|| format!("opening {}", path.display()));
+    let open = |path: &Path| {
+        bn254_only("the r1cs commands", probe::r1cs_curve(path))?;
+        R1cs::open(path).with_context(|| format!("opening {}", path.display()))
+    };
     match cmd {
         R1csCmd::Info { r1cs } => r1cs_export::r1cs_info(&open(&r1cs)?, &mut CliLog)?,
         R1csCmd::Print { r1cs, sym } => {
@@ -1924,7 +2090,7 @@ fn run_r1cs(cmd: R1csCmd) -> Result<u8> {
 /// `groth16 fullprove`: `prove`, with the witness computed here instead of read from a file.
 /// From the wasm it stays in memory; a native binary writes it to a private temp file that
 /// is zeroed and removed before the key is even loaded.
-fn run_fullprove(
+fn run_fullprove<C: CliCurve>(
     input: &Path,
     generator: &Path,
     zkey: &Path,
@@ -1932,8 +2098,8 @@ fn run_fullprove(
     public: &Path,
     opts: &ProveOpts,
 ) -> Result<u8> {
-    let generate = || generate_witness(generator, input).map_err(anyhow::Error::from);
-    match run_prove(
+    let generate = || generate_witness::<C>(generator, input).map_err(anyhow::Error::from);
+    match run_prove::<C>(
         zkey,
         WitnessFrom::Generate(Box::new(generate)),
         proof,
@@ -1951,28 +2117,28 @@ fn run_fullprove(
     }
 }
 
-/// Where `run_prove` gets its witness.
-enum WitnessFrom<'a> {
+/// Where `run_prove` gets its witness, in the field `F`.
+enum WitnessFrom<'a, F> {
     /// A `.wtns`, as `groth16 prove` takes it.
     File(&'a Path),
     /// Computed in this process, as `groth16 fullprove` does. Called once the process can
     /// no longer dump core, while the key loads beside it; a bad input is reported ahead
     /// of anything wrong with the key.
-    Generate(Box<dyn FnOnce() -> Result<Vec<Fr>> + 'a>),
+    Generate(Box<dyn FnOnce() -> Result<Vec<F>> + 'a>),
 }
 
 /// A witness that is zeroed when it drops, on the error paths as well.
-struct Scrubbed(Vec<Fr>);
+struct Scrubbed<P: ark_ff::FpConfig<4>>(Vec<ark_ff::Fp256<P>>);
 
-impl Drop for Scrubbed {
+impl<P: ark_ff::FpConfig<4>> Drop for Scrubbed<P> {
     fn drop(&mut self) {
         snarkrs_groth16::scrub(&mut self.0);
     }
 }
 
-fn run_prove(
+fn run_prove<C: CliCurve>(
     zkey: &Path,
-    witness: WitnessFrom,
+    witness: WitnessFrom<C::ScalarField>,
     proof_out: &Path,
     public_out: &Path,
     opts: &ProveOpts,
@@ -1985,26 +2151,27 @@ fn run_prove(
         fallback,
         constant_work,
         threads,
+        subgroup_check,
     } = *opts;
     if let Some(n) = threads {
         snarkrs_cli::set_threads(n)?;
     }
     // Before the key is read: a backend this binary cannot run, or one that cannot keep
     // --constant-work's promise, is refused without the load.
-    let backend_of = |kind| {
-        if constant_work {
-            snarkrs_cli::make_constant_work_backend(kind)
-        } else {
-            make_backend(kind)
-        }
-    };
+    let backend_of = |kind| C::backend(kind, constant_work);
     // `auto` needs the key and the witness to choose, so it is built below, at prepare.
     let explicit = backend.kind().map(backend_of).transpose()?;
     // This process is about to hold the witness in the clear. `panic = "abort"` means a crash
     // runs no destructor, so nothing below gets to scrub it, and a core file would write it
     // to disk.
     no_core_dumps();
-    let load = || ProvingKey::load(zkey).with_context(|| format!("loading {}", zkey.display()));
+    let load = || {
+        match subgroup_check {
+            true => ProvingKeyOf::<C>::load_subgroup_checked(zkey),
+            false => ProvingKeyOf::<C>::load(zkey),
+        }
+        .with_context(|| format!("loading {}", zkey.display()))
+    };
     let (generated, witness, pk) = match witness {
         WitnessFrom::File(path) => (None, Some(path), load()?),
         // The key loads on a second thread while the witness is computed on this one: the
@@ -2027,7 +2194,8 @@ fn run_prove(
     let vk = vkey
         .as_deref()
         .map(|path| {
-            VerifyingKey::from_json(path).with_context(|| format!("loading {}", path.display()))
+            VerifyingKeyOf::<C>::from_json(path)
+                .with_context(|| format!("loading {}", path.display()))
         })
         .transpose()?;
     match &vk {
@@ -2065,13 +2233,13 @@ fn run_prove(
             w
         }
         (None, Some(path)) => Scrubbed(
-            Witness::load(path)
+            WitnessOf::<C>::load(path)
                 .with_context(|| format!("loading {}", path.display()))?
                 .0,
         ),
         (None, None) => unreachable!("a witness is either a file or generated"),
     };
-    let w: &[Fr] = &owned.0;
+    let w: &[C::ScalarField] = &owned.0;
     // Checked here, not at the slice below, so a witness that does not match the key costs
     // the load and nothing else. On a large circuit the proof is tens of seconds.
     anyhow::ensure!(
@@ -2084,11 +2252,12 @@ fn run_prove(
     // memory does.
     let prover = match explicit {
         Some(prover) => prover,
-        None => {
-            let work = snarkrs_cli::auto::Workload::of(&pk, w, constant_work);
-            let pool = snarkrs_cli::auto::pool_threads(threads);
-            snarkrs_cli::auto::make(&work, snarkrs_cli::auto::Residency::OneShot, pool)?.1
-        }
+        None => C::auto(
+            &pk,
+            w,
+            constant_work,
+            snarkrs_cli::auto::pool_threads(threads),
+        )?,
     };
     let circuit = match prover.prepare(pk) {
         Err(e @ ProveError::DeviceMemory { .. }) if fallback => {
@@ -2097,9 +2266,7 @@ fn run_prove(
                 "warning: the {} proof {cause}; proving on the cpu",
                 prover.name()
             );
-            let pk =
-                ProvingKey::load(zkey).with_context(|| format!("loading {}", zkey.display()))?;
-            backend_of(BackendKind::Cpu)?.prepare(pk)?
+            backend_of(BackendKind::Cpu)?.prepare(load()?)?
         }
         prepared => prepared?,
     };
@@ -2119,7 +2286,7 @@ fn run_prove(
     let fell_back = std::cell::Cell::new(false);
     let proof = if self_verify {
         let attempt = if fallback {
-            snarkrs_cli::fallback::prove_with_fallback(
+            snarkrs_cli::fallback::prove_with_fallback_of(
                 circuit.as_ref(),
                 w,
                 &mut rng,
@@ -2127,8 +2294,7 @@ fn run_prove(
                 || {
                     // The key moved into the accelerator at prepare, so the CPU loads its
                     // own. Under --constant-work the fallback keeps the promise too.
-                    let pk = ProvingKey::load(zkey)?;
-                    Ok(backend_of(BackendKind::Cpu)?.prepare(pk)?)
+                    Ok(backend_of(BackendKind::Cpu)?.prepare(load()?)?)
                 },
                 &mut |step| {
                     use snarkrs_cli::fallback::Fallback::*;
@@ -2256,17 +2422,18 @@ fn no_core_dumps() {
 /// fixed constants, so the proof it computes is one nobody may publish, and the only reason
 /// stage 11 runs at all is that a difference which first shows up in the assembled points and
 /// not in any MSM would say the fault is in `assemble` rather than on the device.
-fn run_trace(
+fn run_trace<C: CliCurve>(
     zkey: &std::path::Path,
     witness: &std::path::Path,
     backend: BackendKind,
     out: Option<&std::path::Path>,
 ) -> Result<()> {
-    let pk = ProvingKey::load(zkey).with_context(|| format!("loading {}", zkey.display()))?;
-    let w = Witness::load(witness)
+    let pk =
+        ProvingKeyOf::<C>::load(zkey).with_context(|| format!("loading {}", zkey.display()))?;
+    let w = WitnessOf::<C>::load(witness)
         .with_context(|| format!("loading {}", witness.display()))?
         .0;
-    let circuit = make_backend(backend)?.prepare(pk)?;
+    let circuit = C::backend(backend, false)?.prepare(pk)?;
     let mut t = StageTimings::default();
     let trace = prove_trace(circuit.as_ref(), &w, &mut t)?;
 
@@ -2283,10 +2450,23 @@ fn run_trace(
 /// `groth16 verify`: the verdict on an INFO or ERROR line and in the exit code, worded as
 /// `groth16_verify.js` words it. A file that cannot be read is an error, not a verdict.
 fn run_verify(vkey: &Path, public: &Path, proof: &Path) -> Result<u8> {
-    let vk =
-        VerifyingKey::from_json(vkey).with_context(|| format!("loading {}", vkey.display()))?;
-    let public = json::read_public(public)?;
-    let proof = json::read_proof(proof)?;
+    // The vkey's `curve`, as snarkjs' `getCurveFromName(vk_verifier.curve)` picks it. A
+    // vkey that cannot be read or names no curve is the BN254 reader's to report.
+    let curve = std::fs::read_to_string(vkey)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .and_then(|v| probe::json_curve(&v));
+    match curve {
+        Some(CurveId::Bls12_381) => run_verify_on::<Bls12_381>(vkey, public, proof),
+        _ => run_verify_on::<Bn254>(vkey, public, proof),
+    }
+}
+
+fn run_verify_on<C: CliCurve>(vkey: &Path, public: &Path, proof: &Path) -> Result<u8> {
+    let vk = VerifyingKeyOf::<C>::from_json(vkey)
+        .with_context(|| format!("loading {}", vkey.display()))?;
+    let public = json::read_public_of::<C::ScalarField>(public)?;
+    let proof = json::read_proof_of::<C>(proof)?;
     match verify(&vk, &public, &proof) {
         Ok(()) => {
             log::info("OK!");

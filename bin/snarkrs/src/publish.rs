@@ -10,8 +10,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use snarkrs_field::Fr;
-use snarkrs_groth16::Proof;
+use snarkrs_field::{Curve, PrimeField};
+use snarkrs_groth16::ProofOf;
 
 use crate::json::{self, FileError};
 
@@ -64,11 +64,11 @@ pub fn publish_with(
 }
 
 /// `proof.json` and `public.json` as one set: neither is replaced unless both are written.
-pub fn publish_proof(
+pub fn publish_proof<C: Curve>(
     proof_out: &Path,
-    proof: &Proof,
+    proof: &ProofOf<C>,
     public_out: &Path,
-    public: &[Fr],
+    public: &[impl PrimeField],
 ) -> anyhow::Result<()> {
     let (proof_text, public_text) = (json::proof_to_string(proof), json::public_to_string(public));
     let file = |what, path: &Path| {
@@ -135,8 +135,8 @@ mod tests {
     fn a_proof_and_its_public_signals_are_replaced_together_or_not_at_all() {
         let dir = dir("proof");
         let (proof_out, public_out) = (dir.join("proof.json"), dir.join("public.json"));
-        use snarkrs_field::{AffineRepr, G1Affine, G2Affine};
-        let proof = Proof {
+        use snarkrs_field::{AffineRepr, Fr, G1Affine, G2Affine};
+        let proof = snarkrs_groth16::Proof {
             a: G1Affine::generator(),
             b: G2Affine::generator(),
             c: G1Affine::generator(),

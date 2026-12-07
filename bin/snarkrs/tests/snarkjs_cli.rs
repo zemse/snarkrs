@@ -106,10 +106,11 @@ fn exit_codes_follow_snarkjs() {
         ("groth16 --help", 0, "[shortcut: g16p]"),
         ("help g16p", 0, "snarkrs g16p [OPTIONS]"),
         ("--version", 0, "snarkrs"),
-        ("pks", 1, "Groth16 on BN254 only"),
+        ("pks", 1, "snarkrs is Groth16 only"),
         ("zkey export json", 1, "circuit_final.zkey"),
-        ("ptn bls12381 4", 1, "not supported"),
-        ("ptn BLS12-381 4", 1, "not supported"),
+        ("ptn bls12381 4", 1, "not yet supported on bls12381"),
+        ("ptn BLS12-381 4", 1, "not yet supported on bls12381"),
+        ("ptn secp256k1 4", 1, "Curve not supported: secp256k1"),
         ("ptn bn128 29", 1, "Power must be between 1 and 28"),
         ("fi", 1, "needs a file"),
         ("fi x.json", 1, "Extension json is not allowed."),
@@ -553,7 +554,7 @@ fn challenge_and_response_match_snarkjs() {
     let line = "ptcc bls12381 challenge -e=x";
     let o = snarkrs(&dir, line);
     expect(&o, 1, line);
-    assert!(said(&o).contains("not supported"), "{}", said(&o));
+    assert!(said(&o).contains("not yet supported"), "{}", said(&o));
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -769,7 +770,7 @@ fn bellman_and_solidity_match_snarkjs() {
     let line = "zkbc bls12381 circuit.mpcparams x.mpcparams -e=x";
     let o = snarkrs(&dir, line);
     expect(&o, 1, line);
-    assert!(said(&o).contains("not supported"), "{}", said(&o));
+    assert!(said(&o).contains("not yet supported"), "{}", said(&o));
 
     // `circuit_final.zkey` and `verifier.sol` are the defaults.
     std::fs::copy(

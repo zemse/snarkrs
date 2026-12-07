@@ -485,20 +485,10 @@ pub fn commands_with_word(word: &str) -> Vec<String> {
 }
 
 /// `curves.getCurveFromName`: case and punctuation fold away, so `bn128`, `BN-254` and
-/// `alt_bn128` all name the one curve snarkrs has.
-pub fn check_curve(name: &str) -> anyhow::Result<()> {
-    let norm: String = name
-        .to_ascii_uppercase()
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect();
-    match norm.as_str() {
-        "BN128" | "BN254" | "ALTBN128" => Ok(()),
-        "BLS12381" => {
-            anyhow::bail!("Curve not supported: {name}. snarkrs is Groth16 on BN254 (bn128) only")
-        }
-        _ => anyhow::bail!("Curve not supported: {name}"),
-    }
+/// `alt_bn128` all name BN254, and `bls12381` and `BLS12-381` name BLS12-381.
+pub fn check_curve(name: &str) -> anyhow::Result<snarkrs_field::CurveId> {
+    snarkrs_field::CurveId::from_snarkjs_name(name)
+        .ok_or_else(|| anyhow::anyhow!("Curve not supported: {name}"))
 }
 
 /// `changeExt` in cli.js, the default response name of the two challenge contributes: the
@@ -661,11 +651,13 @@ mod tests {
 
     #[test]
     fn curve_names_fold_like_snarkjs() {
+        use snarkrs_field::CurveId;
         for ok in ["bn128", "BN128", "bn254", "alt_bn128", "altbn128", "Bn-254"] {
-            check_curve(ok).unwrap();
+            assert_eq!(check_curve(ok).unwrap(), CurveId::Bn254, "{ok}");
         }
-        let e = check_curve("bls12381").unwrap_err().to_string();
-        assert!(e.contains("not supported") && e.contains("BN254"), "{e}");
+        for ok in ["bls12381", "BLS12-381", "bls12_381"] {
+            assert_eq!(check_curve(ok).unwrap(), CurveId::Bls12_381, "{ok}");
+        }
         let e = check_curve("secp256k1").unwrap_err().to_string();
         assert!(e.contains("Curve not supported"), "{e}");
     }
