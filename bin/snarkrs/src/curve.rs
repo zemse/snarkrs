@@ -99,13 +99,13 @@ impl CliCurve for Bls12_381 {
         if !constant_work && pk.domain_size >= BLS_METAL_AUTO_MIN_DOMAIN {
             match bls_metal_backend() {
                 Ok(b) => {
-                    log::debug("backend auto: metal (BLS12-381, domain at or above the crossover)");
+                    log::debug("backend auto: metal (BLS12-381, domain at or above 2^15)");
                     return Ok(b);
                 }
                 Err(e) => log::debug(format!("backend auto: cpu ({e})")),
             }
         } else {
-            log::debug("backend auto: cpu (BLS12-381, below the metal crossover)");
+            log::debug("backend auto: cpu (BLS12-381, domain below 2^15)");
         }
         Self::backend(BackendKind::Cpu, constant_work)
     }
@@ -135,10 +135,12 @@ fn bls_wgpu_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
     )
 }
 
-/// The smallest domain `auto` gives BLS12-381's Metal backend, measured cold-process on the
-/// M2 Max (one proof per `snarkrs groth16 prove`, the kernels already in the OS's shader
-/// cache): see `_ignored/bls12-381/design.md`, Phase 5 findings.
-pub const BLS_METAL_AUTO_MIN_DOMAIN: usize = 1 << 14;
+/// The smallest domain `auto` gives BLS12-381's Metal backend. Measured cold-process on the
+/// M2 Max (one `snarkrs groth16 prove` a proof, the kernels in the OS's shader cache, 6
+/// interleaved rounds of 3, medians): js_2x2_d16 (2^14) 104 ms Metal against 102 CPU, a
+/// tie that stays on the CPU; js_8x8_d32 (2^17) 185 against 458; js_16x16_d32 (2^18) 282
+/// against 807.
+pub const BLS_METAL_AUTO_MIN_DOMAIN: usize = 1 << 15;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 fn bls_metal_backend() -> Result<Box<dyn Backend<Bls12_381>>> {

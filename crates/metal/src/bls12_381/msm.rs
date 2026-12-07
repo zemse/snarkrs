@@ -14,10 +14,13 @@
 //! - **The reduction ends on the device**, split over threadgroups (see msm.metal), so the
 //!   host adds `windows * reduce_groups` partials rather than walking buckets.
 //! - **Point sets.** A plan runs over points `[0, dense)` then `idx`, so H's dense scalars
-//!   need no list, a witness MSM lists only the scalars that are neither 0 nor 1, and H and
-//!   L run as one Pippenger over one point space (one set of bucket reductions, as the
-//!   BLS CPU backend does). A and B-in-G1 share one plan: the same scalars, so one counting
-//!   sort and two accumulations.
+//!   need no list and a plain witness MSM lists only the scalars that are neither 0 nor 1.
+//!   Every MSM over one plan's scalars shares its counting sort, and the accumulations of
+//!   one group go out as one wide dispatch per step ([`AccSet`]): A, B-in-G1 and L over the
+//!   grouped witness are one plan of three.
+//! - **The top window.** Its digits hold only the scalars' last few bits, so at H's size a
+//!   handful of its buckets take every entry and thousands of slices' spills; those rows
+//!   are merged by a threadgroup each (`bls_msm_merge_fat_*`), 42 ms to 3 on js_16x16_d32.
 //! - **Command buffers.** The accumulation is split across command buffers of at most
 //!   [`SPLIT_BUDGET`] mixed additions, about 10 ms on the M2 Max, so macOS can preempt
 //!   between them (BN254's interactivity kills); every buffer is sealed.

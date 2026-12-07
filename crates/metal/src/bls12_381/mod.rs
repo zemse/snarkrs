@@ -9,10 +9,11 @@
 //! - [`stages`]: the CSR gather, the three coset transforms over snarkjs' `5^t` roots and
 //!   `H = A*B - C` fused into the last store, written in standard form straight into the
 //!   MSM's scalar buffer.
-//! - [`msm`]: G1 Pippenger. A counting sort of signed-digit entries by bucket, a segmented
-//!   accumulation, a merge of the slices' head runs and the per-window reduction, all on
-//!   the device; the host adds a few hundred window partials and runs Horner. Scalars 0
-//!   and 1 never reach a bucket. A and B-in-G1 share one digit plan; H and L are one MSM.
+//! - [`msm`]: Pippenger over G1 and G2. A counting sort of signed-digit entries by bucket,
+//!   a segmented accumulation, a merge of the slices' head runs and the per-window
+//!   reduction, all on the device; the host adds a few hundred window partials and runs
+//!   Horner. Scalars 0 and 1 never reach a bucket; repeated witness values are summed
+//!   first; every MSM over one witness plan shares its counting sort and its dispatches.
 //! - [`backend`]: `Backend` / `PreparedCircuit<Bls12_381>`. B in G2 is split: the CPU
 //!   (`snarkrs_msm::bls12_381`'s GLV Pippenger) takes the bases below a share the proofs
 //!   steer, the GPU the rest beside everything else.

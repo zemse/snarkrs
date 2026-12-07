@@ -3,18 +3,23 @@
 //! # A proof
 //!
 //! The host packs the witness twice into shared memory (Montgomery for the gather, standard
-//! form for the MSMs) and sorts its entries into those that are 0, 1 or anything else, in
-//! one pass. Then one attempt submits, back to back on one queue: stages 0 to 4 (four
-//! command buffers), the A and B-in-G1 plan (one counting sort, two accumulations), the
-//! merged H and L plan, and the three ones sums, the accumulations cut into command
-//! buffers of about 10 ms. B in G2 runs meanwhile on the CPU (`snarkrs_msm::bls12_381`, GLV
-//! Pippenger), where it costs less than the GPU's G2 would: a BLS G2 mixed addition is
+//! form for the MSMs), sorts its entries into 0, 1 and the rest, and groups the rest by
+//! value: a circom witness repeats values (js_16x16_d32: 138,292 general entries, 23,994
+//! distinct), so each MSM's bases are pre-summed per value on the device and one Pippenger
+//! runs over the distinct values for A, B-in-G1 and L at once. A witness that repeats too
+//! little for that to pay takes the plain plans instead. Then one attempt submits, back to
+//! back on one queue: stages 0 to 4 (four command buffers), the witness MSMs, the H MSM
+//! and the ones sums, the accumulations cut into command buffers of about 10 ms. B in G2
+//! runs meanwhile on the CPU (grouped the same way, then `snarkrs_msm::bls12_381`'s GLV
+//! Pippenger), where it is the shorter side on the circuits measured; a share of it moves to
+//! the GPU when the CPU is the one waited on (see `steer`). A BLS G2 mixed addition is
 //! ~2.2x BN254's on this GPU, and G2's 384-byte XYZZ state is the shape that faults the M1
-//! on macOS 13. The host then adds a few hundred window partials and runs Horner.
+//! on macOS 13 (`G16_BLS_METAL_G2=cpu` leaves G2 out of the library there). The host then
+//! adds a few hundred window partials and runs Horner.
 //!
 //! [`PreparedCircuit::compute_h`] and [`PreparedCircuit::msms`] are the same kernels in two
-//! submissions, with H and L as separate plans, so a trace's `msm_h_g1` and `msm_l_g1` are
-//! each their own MSM as the CPU backend's are.
+//! submissions, so a trace's `msm_h_g1` and `msm_l_g1` are each their own MSM as the CPU
+//! backend's are; `h_and_msms` gives the same five points.
 //!
 //! # Concurrency
 //!
