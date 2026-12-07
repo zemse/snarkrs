@@ -994,6 +994,10 @@ fn five_msms_against_cpu(name: &str) {
     let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
     let witness = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
 
+    // The prepared circuit keeps these two in one buffer and its key without them.
+
+    let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
+
     let circuit = CpuBackend::new().prepare(pk).expect("prepare");
     let mut t = StageTimings::default();
     let h = circuit.compute_h(&witness, &mut t).expect("compute_h");
@@ -1006,8 +1010,8 @@ fn five_msms_against_cpu(name: &str) {
     let a_bases = m.upload_g1_bases(&pk.a_query).expect("upload bases");
     let b1_bases = m.upload_g1_bases(&pk.b_g1_query).expect("upload bases");
     let b2_bases = m.upload_g2_bases(&pk.b_g2_query).expect("upload bases");
-    let l_bases = m.upload_g1_bases(&pk.l_query).expect("upload bases");
-    let h_bases = m.upload_g1_bases(&pk.h_query).expect("upload bases");
+    let l_bases = m.upload_g1_bases(&l_query).expect("upload bases");
+    let h_bases = m.upload_g1_bases(&h_query).expect("upload bases");
     let w_scalars = m.upload_scalars(&witness).expect("upload scalars");
     let h_dev = m.upload_scalars(h_scalars).expect("upload scalars");
 
@@ -1041,7 +1045,7 @@ fn five_msms_against_cpu(name: &str) {
             base_off: 0,
             scalars: &w_scalars,
             scalar_off: l_off,
-            n: pk.l_query.len(),
+            n: l_query.len(),
         }),
         Job::G1(JobG1 {
             bases: &h_bases,
@@ -1131,6 +1135,8 @@ fn measure_against_cpu() {
         };
         let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
         let witness = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        // The prepared circuit keeps these two in one buffer and its key without them.
+        let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
         let circuit = CpuBackend::new().prepare(pk).expect("prepare");
         let mut t = StageTimings::default();
         let h = circuit.compute_h(&witness, &mut t).expect("compute_h");
@@ -1143,8 +1149,8 @@ fn measure_against_cpu() {
         let a_bases = m.upload_g1_bases(&pk.a_query).expect("upload bases");
         let b1_bases = m.upload_g1_bases(&pk.b_g1_query).expect("upload bases");
         let b2_bases = m.upload_g2_bases(&pk.b_g2_query).expect("upload bases");
-        let l_bases = m.upload_g1_bases(&pk.l_query).expect("upload bases");
-        let h_bases = m.upload_g1_bases(&pk.h_query).expect("upload bases");
+        let l_bases = m.upload_g1_bases(&l_query).expect("upload bases");
+        let h_bases = m.upload_g1_bases(&h_query).expect("upload bases");
         let upload_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let general = {
@@ -1194,7 +1200,7 @@ fn measure_against_cpu() {
                     base_off: 0,
                     scalars: &w_scalars,
                     scalar_off: l_off,
-                    n: pk.l_query.len(),
+                    n: l_query.len(),
                 }),
                 Job::G1(JobG1 {
                     bases: &h_bases,
@@ -1253,6 +1259,8 @@ fn measure_per_msm() {
         let Some(dir) = artifact(name) else { continue };
         let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
         let witness = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        // The prepared circuit keeps these two in one buffer and its key without them.
+        let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
         let circuit = CpuBackend::new().prepare(pk).expect("prepare");
         let mut t = StageTimings::default();
         let h = circuit.compute_h(&witness, &mut t).expect("compute_h");
@@ -1263,8 +1271,8 @@ fn measure_per_msm() {
 
         let a_bases = m.upload_g1_bases(&pk.a_query).expect("upload bases");
         let b2_bases = m.upload_g2_bases(&pk.b_g2_query).expect("upload bases");
-        let l_bases = m.upload_g1_bases(&pk.l_query).expect("upload bases");
-        let h_bases = m.upload_g1_bases(&pk.h_query).expect("upload bases");
+        let l_bases = m.upload_g1_bases(&l_query).expect("upload bases");
+        let h_bases = m.upload_g1_bases(&h_query).expect("upload bases");
         let w_scalars = m.upload_scalars(&witness).expect("upload scalars");
         let h_dev = m.upload_scalars(&h_scalars).expect("upload scalars");
 
@@ -1276,7 +1284,7 @@ fn measure_per_msm() {
             ("H  G1", &h_scalars[..], 3),
         ] {
             let (nn, soff) = match job {
-                2 => (pk.l_query.len(), l_off),
+                2 => (l_query.len(), l_off),
                 3 => (h_scalars.len(), 0),
                 _ => (n, 0),
             };

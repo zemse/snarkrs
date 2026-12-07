@@ -21,14 +21,19 @@
 use std::path::Path;
 use std::time::Instant;
 
-use snarkrs_field::{Fr, G1Projective};
+use snarkrs_field::{Fr, G1Affine, G1Projective};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, Backend, MsmOutputs, StageTimings};
 use snarkrs_msm::{CpuMsm, MsmBackend};
 
 const ROUNDS: usize = 9;
 
-fn witness_msms(msm: &CpuMsm, pk: &snarkrs_formats::ProvingKey, witness: &[Fr]) -> MsmOutputs {
+fn witness_msms(
+    msm: &CpuMsm,
+    pk: &snarkrs_formats::ProvingKey,
+    l_query: &[G1Affine],
+    witness: &[Fr],
+) -> MsmOutputs {
     let l_scalars = &witness[pk.n_public + 1..];
     // Same nesting as the prover's, minus the H job.
     let ((a_g1, b_g2), (b_g1, l_g1)) = rayon::join(
@@ -41,7 +46,7 @@ fn witness_msms(msm: &CpuMsm, pk: &snarkrs_formats::ProvingKey, witness: &[Fr]) 
         || {
             rayon::join(
                 || msm.msm_g1(&pk.b_g1_query, witness),
-                || msm.msm_g1(&pk.l_query, l_scalars),
+                || msm.msm_g1(l_query, l_scalars),
             )
         },
     );
@@ -67,6 +72,8 @@ fn stats(label: &str, ms: &mut [f64]) {
 fn run(dir: &Path) {
     let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
     let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    // The prepared circuit keeps these two in one buffer and its key without them.
+    let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
     let circuit = CpuBackend::new().prepare(pk).unwrap();
     let pk = circuit.key();
     let msm = CpuMsm::new();
@@ -99,9 +106,9 @@ fn run(dir: &Path) {
                 let mut t = StageTimings::default();
                 circuit.compute_h(&witness, &mut t).unwrap()
             },
-            || witness_msms(&msm, pk, &witness),
+            || witness_msms(&msm, pk, &l_query, &witness),
         );
-        mb.h_g1 = msm.msm_g1(&pk.h_query, h.to_host().unwrap());
+        mb.h_g1 = msm.msm_g1(&h_query, h.to_host().unwrap());
         tb.push(start.elapsed().as_secs_f64() * 1e3);
 
         // C: the H MSM chained straight onto compute_h, witness MSMs alongside.
@@ -110,9 +117,9 @@ fn run(dir: &Path) {
             || {
                 let mut t = StageTimings::default();
                 let h = circuit.compute_h(&witness, &mut t).unwrap();
-                msm.msm_g1(&pk.h_query, h.to_host().unwrap())
+                msm.msm_g1(&h_query, h.to_host().unwrap())
             },
-            || witness_msms(&msm, pk, &witness),
+            || witness_msms(&msm, pk, &l_query, &witness),
         );
         mc.h_g1 = h_g1;
         tc.push(start.elapsed().as_secs_f64() * 1e3);

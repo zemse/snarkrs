@@ -304,7 +304,7 @@ fn where_the_msm_time_actually_goes() {
         let h_host = h.to_host().unwrap().to_vec();
         let n_public = cpu.n_public();
         let n = witness.len();
-        let l_len = cpu.key().l_query.len();
+        let l_len = n - n_public - 1;
 
         // warm up the pools
         let mut pack_ms = Vec::new();

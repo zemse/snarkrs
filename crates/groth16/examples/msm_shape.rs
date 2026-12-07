@@ -127,6 +127,8 @@ fn main() {
         let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
         let (n_vars, n_public, domain) = (pk.n_vars, pk.n_public, pk.domain_size);
 
+        // The prepared circuit keeps these two in one buffer and its key without them.
+        let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
         let circuit = CpuBackend::new().prepare(pk).unwrap();
         let mut t = StageTimings::default();
         let h = circuit.compute_h(&witness, &mut t).unwrap();
@@ -139,8 +141,8 @@ fn main() {
         assert_eq!(pk.a_query.len(), witness.len(), "{name}: A query length");
         assert_eq!(pk.b_g2_query.len(), witness.len(), "{name}: B_G2 length");
         assert_eq!(pk.b_g1_query.len(), witness.len(), "{name}: B_G1 length");
-        assert_eq!(pk.l_query.len(), l_scalars.len(), "{name}: L query length");
-        assert_eq!(pk.h_query.len(), h.len(), "{name}: H query length");
+        assert_eq!(l_query.len(), l_scalars.len(), "{name}: L query length");
+        assert_eq!(h_query.len(), h.len(), "{name}: H query length");
 
         println!("\n=== {name} ===");
         println!("n_vars {n_vars}  n_public {n_public}  domain {domain}");
@@ -190,14 +192,14 @@ fn main() {
                     let _ = std::hint::black_box(msm.msm_g1(&pk.b_g1_query, &witness));
                 })
             }),
-            ("L_g1", Shape::of(l_scalars, &pk.l_query), {
+            ("L_g1", Shape::of(l_scalars, &l_query), {
                 best(&mut || {
-                    let _ = std::hint::black_box(msm.msm_g1(&pk.l_query, l_scalars));
+                    let _ = std::hint::black_box(msm.msm_g1(&l_query, l_scalars));
                 })
             }),
-            ("H_g1", Shape::of(&h, &pk.h_query), {
+            ("H_g1", Shape::of(&h, &h_query), {
                 best(&mut || {
-                    let _ = std::hint::black_box(msm.msm_g1(&pk.h_query, &h));
+                    let _ = std::hint::black_box(msm.msm_g1(&h_query, &h));
                 })
             }),
         ] {

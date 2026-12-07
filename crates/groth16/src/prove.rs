@@ -841,11 +841,13 @@ mod tests {
     #[test]
     fn h_has_one_nonzero_scalar_per_h_query_base() {
         for_each_artifact("h_has_one_nonzero_scalar_per_h_query_base", |a| {
-            let (circuit, witness) = prepared(&a.dir);
+            let pk = ProvingKey::load(&a.dir.join("circuit.zkey")).unwrap();
+            let witness = Witness::load(&a.dir.join("circuit.wtns")).unwrap().0;
+            let circuit = crate::cpu::CpuCircuit::new(pk).unwrap();
             let mut t = StageTimings::default();
             let h = circuit.compute_h(&witness, &mut t).unwrap();
             assert_eq!(h.len(), circuit.domain_size());
-            assert_eq!(h.len(), circuit.key().h_query.len());
+            assert_eq!(h.len(), circuit.h_query().len());
             assert!(h.to_host().unwrap().iter().any(|x| !x.is_zero()));
             // Stage timings have to be filled in, otherwise `bench` reports a free prover.
             assert!(t.gather_us > 0 || t.ntt_us > 0 || t.pointwise_us > 0);

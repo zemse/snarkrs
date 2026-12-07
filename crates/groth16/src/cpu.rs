@@ -75,8 +75,9 @@ impl Backend for CpuBackend {
     }
 }
 
-/// The CPU keeps the complete host key: gather and MSMs read its coefficient and query
-/// vectors per proof. [`PreparedCircuit::key`] does not require GPU backends to do so.
+/// The CPU keeps the host key: gather and MSMs read its coefficient and query vectors per
+/// proof. `h_query` and `l_query` move into one buffer, H then L, so [`PreparedCircuit::key`]
+/// returns them empty and [`CpuCircuit::h_query`] and [`CpuCircuit::l_query`] read them.
 pub struct CpuCircuit {
     pk: ProvingKey,
     domain: Domain,
@@ -91,9 +92,11 @@ pub struct CpuCircuit {
     /// Stage 0 multiplies every term, with no zero or one shortcut, as Metal's gather does
     /// under `Work::Constant`. The MSMs read their own copy in `msm`.
     constant_work: bool,
-    /// `h_query` then `l_query`, for `h_and_msms`'s one MSM over H and the private witness:
-    /// the proof only uses the sum of the two. Empty for a gnark key, which stays split.
+    /// `h_query` then `l_query`, the key's only copy of either. `h_and_msms` runs one MSM
+    /// over all of it with the private witness behind H, as the proof only uses the sum.
     hl_query: Vec<G1Affine>,
+    /// Where L starts in `hl_query`.
+    h_len: usize,
     /// Per-window shifted copies of the queries, as many as memory allows; see [`Shifted`].
     shifted: Shifted,
     /// The queries without a shifted table in the x86 IFMA fill's layout; see [`Packed`].
@@ -191,12 +194,16 @@ impl Shifted {
         let pk = &circuit.pk;
         let live = |q: &[G1Affine]| q.iter().filter(|p| !p.infinity).count();
         let c1 = |q: &[G1Affine]| ShiftedBases::<g1::Config>::window(live(q), threads);
-        let (c_hl, c_a, c_b1) = (c1(&circuit.hl_query), c1(&pk.a_query), c1(&pk.b_g1_query));
+        let (c_hl, c_a, c_b1) = (
+            c1(circuit.merged_query()),
+            c1(&pk.a_query),
+            c1(&pk.b_g1_query),
+        );
         let n_b2 = pk.b_g2_query.iter().filter(|p| !p.infinity).count();
         let c_b2 = ShiftedBases::<g2::Config>::window(n_b2, threads);
         let [hl, a, b_g2, b_g1] = pick(
             [
-                ShiftedG1::bytes(circuit.hl_query.len(), c_hl),
+                ShiftedG1::bytes(circuit.merged_query().len(), c_hl),
                 ShiftedG1::bytes(pk.a_query.len(), c_a),
                 ShiftedG2::bytes(pk.b_g2_query.len(), c_b2),
                 ShiftedG1::bytes(pk.b_g1_query.len(), c_b1),
@@ -204,7 +211,7 @@ impl Shifted {
             budget,
         );
         Shifted {
-            hl: hl.then(|| ShiftedG1::new(&circuit.hl_query, c_hl)),
+            hl: hl.then(|| ShiftedG1::new(circuit.merged_query(), c_hl)),
             a: a.then(|| ShiftedG1::new(&pk.a_query, c_a)),
             b_g2: b_g2.then(|| ShiftedG2::new(&pk.b_g2_query, c_b2)),
             b_g1: b_g1.then(|| ShiftedG1::new(&pk.b_g1_query, c_b1)),
@@ -245,7 +252,7 @@ impl Packed {
         };
         let [hl, a, b_g2, b_g1] = pick(
             [
-                g1(&circuit.hl_query, shifted.hl.is_some()),
+                g1(circuit.merged_query(), shifted.hl.is_some()),
                 g1(&pk.a_query, shifted.a.is_some()),
                 if shifted.b_g2.is_some() {
                     0
@@ -257,7 +264,7 @@ impl Packed {
             budget,
         );
         Packed {
-            hl: hl.then(|| PackedG1::new(&circuit.hl_query)).flatten(),
+            hl: hl.then(|| PackedG1::new(circuit.merged_query())).flatten(),
             a: a.then(|| PackedG1::new(&pk.a_query)).flatten(),
             b_g2: b_g2.then(|| PackedG2::new(&pk.b_g2_query)).flatten(),
             b_g1: b_g1.then(|| PackedG1::new(&pk.b_g1_query)).flatten(),
@@ -270,7 +277,7 @@ impl CpuCircuit {
     /// testing one stage in isolation needs the CPU circuit as a concrete type, and
     /// `Backend::prepare` hands back a `Box<dyn PreparedCircuit>` that has no stage 0 on it.
     /// A prover still goes through `prepare`.
-    pub fn new(pk: ProvingKey) -> Result<Self, ProveError> {
+    pub fn new(mut pk: ProvingKey) -> Result<Self, ProveError> {
         let bad = |reason: String| ProveError::Backend {
             backend: "cpu",
             reason,
@@ -311,12 +318,16 @@ impl CpuCircuit {
             )));
         }
 
-        let hl_query = match pk.h_basis {
-            HBasis::SnarkjsOddCoset => [&pk.h_query[..], &pk.l_query[..]].concat(),
-            HBasis::GnarkBitReversed => Vec::new(),
-        };
+        // Each half released as soon as it is copied, so the key is never held twice whole.
+        let h_len = pk.h_query.len();
+        let mut hl_query = Vec::with_capacity(h_len + pk.l_query.len());
+        for q in [&mut pk.h_query, &mut pk.l_query] {
+            hl_query.extend_from_slice(q);
+            crate::malloc::release(std::mem::take(q));
+        }
         Ok(Self {
             hl_query,
+            h_len,
             shifted: Shifted::default(),
             packed: Packed::default(),
             pk,
@@ -327,6 +338,25 @@ impl CpuCircuit {
             msm: CpuMsm::new(),
             constant_work: false,
         })
+    }
+
+    /// The key's `h_query`, which [`PreparedCircuit::key`] no longer holds.
+    pub fn h_query(&self) -> &[G1Affine] {
+        &self.hl_query[..self.h_len]
+    }
+
+    /// The key's `l_query`, which [`PreparedCircuit::key`] no longer holds.
+    pub fn l_query(&self) -> &[G1Affine] {
+        &self.hl_query[self.h_len..]
+    }
+
+    /// The bases of `h_and_msms`'s joined MSM: both queries for a zkey, none for a gnark
+    /// key, which keeps L and H apart.
+    fn merged_query(&self) -> &[G1Affine] {
+        match self.pk.h_basis {
+            HBasis::SnarkjsOddCoset => &self.hl_query,
+            HBasis::GnarkBitReversed => &[],
+        }
     }
 
     /// Stage 0 for one matrix: `out[c] = sum over CSR row c of value * witness[signal]`.
@@ -620,7 +650,7 @@ impl PreparedCircuit for CpuCircuit {
         let h_msm = || {
             stage!(
                 "s9 MSM H -> G1 (borrowed)",
-                self.msm.msm_g1(&self.pk.h_query, h)
+                self.msm.msm_g1(self.h_query(), h)
             )
         };
         self.msms_with(witness, h.len(), h_msm, false, t)
@@ -639,7 +669,7 @@ impl PreparedCircuit for CpuCircuit {
         let n_priv = self.pk.n_vars.saturating_sub(self.pk.n_public + 1);
         let merged = !msm_serial()
             && self.pk.h_basis == HBasis::SnarkjsOddCoset
-            && self.hl_query.len() == self.domain.size() + n_priv;
+            && self.merged_query().len() == self.domain.size() + n_priv;
         let spare = if merged { n_priv } else { 0 };
         let mut h = stage!(
             "stages 0-4 compute_h",
@@ -653,7 +683,7 @@ impl PreparedCircuit for CpuCircuit {
             let h_msm = || {
                 stage!(
                     "s9 MSM H -> G1",
-                    self.msm.msm_g1_in_place(&self.pk.h_query, h)
+                    self.msm.msm_g1_in_place(self.h_query(), h)
                 )
             };
             return stage!(
@@ -739,7 +769,7 @@ impl PreparedCircuit for CpuCircuit {
                 let h_msm = || {
                     stage!(
                         "s9 MSM H -> G1 (rows)",
-                        self.msm.msm_g1_in_place(&self.pk.h_query, h)
+                        self.msm.msm_g1_in_place(self.h_query(), h)
                     )
                 };
                 stage!(
@@ -760,7 +790,7 @@ impl PreparedCircuit for CpuCircuit {
                 let h_msm = || {
                     stage!(
                         "s9 MSM H -> G1 (gnark rows)",
-                        self.msm.msm_g1_in_place(&self.pk.h_query, &mut h[..len]) * scale
+                        self.msm.msm_g1_in_place(self.h_query(), &mut h[..len]) * scale
                     )
                 };
                 stage!(
@@ -819,8 +849,8 @@ impl CpuCircuit {
                 });
             }
         }
-        if self.pk.h_query.len() != want_h {
-            let got = self.pk.h_query.len();
+        if self.h_query().len() != want_h {
+            let got = self.h_query().len();
             return Err(ProveError::Backend {
                 backend: "cpu",
                 reason: match self.pk.h_basis {
@@ -838,12 +868,12 @@ impl CpuCircuit {
         // witness[1..=n_public] are the public inputs, both of which the verifier folds
         // into L_bar through IC instead.
         let l_scalars = &witness[self.pk.n_public + 1..];
-        if l_scalars.len() != self.pk.l_query.len() {
+        if l_scalars.len() != self.l_query().len() {
             return Err(ProveError::Backend {
                 backend: "cpu",
                 reason: format!(
                     "l_query has {} bases, private witness is {} long",
-                    self.pk.l_query.len(),
+                    self.l_query().len(),
                     l_scalars.len()
                 ),
             });
@@ -861,7 +891,7 @@ impl CpuCircuit {
             let (a_g1, a_us) = timed(|| self.msm_a(witness));
             let (b_g2, b_g2_us) = timed(|| self.msm_b_g2(witness));
             let (b_g1, b_g1_us) = timed(|| self.msm_b_g1(witness));
-            let (l_g1, l_us) = timed(|| self.msm.msm_g1(&self.pk.l_query, l_scalars));
+            let (l_g1, l_us) = timed(|| self.msm.msm_g1(self.l_query(), l_scalars));
             let (h_g1, h_us) = timed(h_msm);
             let split = MsmSplit {
                 a_us,
@@ -905,10 +935,7 @@ impl CpuCircuit {
                                 if merged {
                                     return G1Projective::zero();
                                 }
-                                stage!(
-                                    "s8 MSM L -> G1",
-                                    self.msm.msm_g1(&self.pk.l_query, l_scalars)
-                                )
+                                stage!("s8 MSM L -> G1", self.msm.msm_g1(self.l_query(), l_scalars))
                             },
                         )
                     },
@@ -1026,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn key_retention_preserves_full_cpu_key_and_assembly() {
+    fn key_retention_preserves_cpu_key_but_h_and_l_and_assembly() {
         let g1 = |n: u64| (G1Projective::generator() * Fr::from(n)).into_affine();
         let g2 = |n: u64| (G2Projective::generator() * Fr::from(n)).into_affine();
         let mut pk = csr_key();
@@ -1084,7 +1111,7 @@ mod tests {
             h_g1: G1Projective::zero(),
         };
         let expected = crate::prove::assemble_trace(&pk, &msms, &mut StageTimings::default());
-        let circuit = CpuBackend::new().prepare(pk).unwrap();
+        let circuit = CpuCircuit::new(pk).unwrap();
         let key = circuit.key();
         assert_eq!((key.n_vars, key.n_public, key.domain_size), dimensions);
         assert_eq!(
@@ -1127,14 +1154,21 @@ mod tests {
         );
         assert_eq!(
             (
-                &key.a_query,
-                &key.b_g1_query,
-                &key.b_g2_query,
-                &key.l_query,
-                &key.h_query
+                &key.a_query[..],
+                &key.b_g1_query[..],
+                &key.b_g2_query[..],
+                circuit.l_query(),
+                circuit.h_query()
             ),
-            (&queries.0, &queries.1, &queries.2, &queries.3, &queries.4)
+            (
+                &queries.0[..],
+                &queries.1[..],
+                &queries.2[..],
+                &queries.3[..],
+                &queries.4[..]
+            )
         );
+        assert!(key.l_query.is_empty() && key.h_query.is_empty());
         let got = crate::prove::assemble_trace(key, &msms, &mut StageTimings::default());
         assert_eq!((got.a, got.b, got.c), (expected.a, expected.b, expected.c));
     }
@@ -1373,7 +1407,7 @@ mod tests {
                 p.b_g1.is_some(),
             ]
         };
-        let hl = PackedG1::bytes_for(circuit.hl_query.len());
+        let hl = PackedG1::bytes_for(circuit.merged_query().len());
         let ifma = snarkrs_msm::ifma_fill();
         for (policy, want) in [
             (MemPolicy::Off, [false; 4]),
