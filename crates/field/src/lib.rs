@@ -22,7 +22,10 @@ pub mod bls12_381 {
     /// [`crate::DomainOf`] on BLS12-381.
     pub type Domain = crate::DomainOf<Bls12_381>;
 
+    pub mod fill;
+    pub mod point;
     pub mod raw;
+    pub mod subgroup;
 }
 pub use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, PrimeGroup};
 pub use ark_ff::{BigInteger, FftField, Field, One, PrimeField, UniformRand, Zero};
