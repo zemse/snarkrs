@@ -20,7 +20,7 @@ use snarkrs_field::bls12_381::subgroup::{check_g1, check_g2, SubgroupError};
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
 use snarkrs_field::DomainOf;
 use snarkrs_formats::{HBasis, Matrix, ProvingKeyOf};
-use snarkrs_msm::bls12_381::{msm, G1Bases, G2Bases};
+use snarkrs_msm::bls12_381::{msm, msm_view, G1Bases, G2Bases};
 use snarkrs_ntt::bls12_381::CosetNtt;
 
 const NAME: &str = "bls-cpu";
@@ -85,8 +85,11 @@ pub struct BlsCpuCircuit {
     a: G1Bases,
     b_g1: G1Bases,
     b_g2: G2Bases,
-    l: G1Bases,
-    h: G1Bases,
+    /// The H query then the L query, so [`PreparedCircuit::h_and_msms`] can run stages 8
+    /// and 9 as one Pippenger over both: one set of bucket reductions instead of two.
+    hl: G1Bases,
+    /// Where L starts in `hl`.
+    h_len: usize,
 }
 
 impl BlsCpuCircuit {
@@ -127,7 +130,7 @@ impl BlsCpuCircuit {
                 )));
             }
         }
-        let ((ntt, (a, b_g1)), ((b_g2, l), h)) = rayon::join(
+        let ((ntt, (a, b_g1)), (b_g2, hl)) = rayon::join(
             || {
                 rayon::join(
                     || CosetNtt::new(&domain, shift),
@@ -141,16 +144,12 @@ impl BlsCpuCircuit {
             },
             || {
                 rayon::join(
-                    || {
-                        rayon::join(
-                            || G2Bases::new(&pk.b_g2_query),
-                            || G1Bases::new(&pk.l_query),
-                        )
-                    },
-                    || G1Bases::new(&pk.h_query),
+                    || G2Bases::new(&pk.b_g2_query),
+                    || G1Bases::from_parts(&[&pk.h_query, &pk.l_query]),
                 )
             },
         );
+        let h_len = pk.h_query.len();
         for q in [
             &mut pk.a_query,
             &mut pk.b_g1_query,
@@ -167,8 +166,8 @@ impl BlsCpuCircuit {
             a,
             b_g1,
             b_g2,
-            l,
-            h,
+            hl,
+            h_len,
         })
     }
 
@@ -193,16 +192,15 @@ impl BlsCpuCircuit {
         acc
     }
 
-    /// Stage 0: A and B gathered and `C = A*B`, in one pass over the rows.
-    fn gather_abc(&self, witness: &[Fr]) -> (Vec<Fr>, Vec<Fr>, Vec<Fr>) {
+    /// Stage 0: A and B gathered and `C = A*B`, in one pass over the rows. `a` gets room
+    /// for `spare` more elements, where `h_and_msms` puts the private witness behind H.
+    fn gather_abc(&self, witness: &[Fr], spare: usize) -> (Vec<Fr>, Vec<Fr>, Vec<Fr>) {
         let n = self.domain.size();
         let w = fr_slice_as_raw(witness);
         let values = fr_slice_as_raw(&self.pk.coeffs.values);
-        let (mut a, mut b, mut c) = (
-            vec![Fr::from(0u64); n],
-            vec![Fr::from(0u64); n],
-            vec![Fr::from(0u64); n],
-        );
+        let mut a = Vec::with_capacity(n + spare);
+        a.resize(n, Fr::from(0u64));
+        let (mut b, mut c) = (vec![Fr::from(0u64); n], vec![Fr::from(0u64); n]);
         a.par_chunks_mut(1 << 10)
             .zip(b.par_chunks_mut(1 << 10))
             .zip(c.par_chunks_mut(1 << 10))
@@ -218,6 +216,46 @@ impl BlsCpuCircuit {
                 }
             });
         (a, b, c)
+    }
+
+    /// [`PreparedCircuit::compute_h`], H's buffer with room for `spare` more elements.
+    fn compute_h_with(
+        &self,
+        witness: &[Fr],
+        t: &mut StageTimings,
+        spare: usize,
+    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
+        self.check_witness(witness)?;
+        let start = Instant::now();
+        let (mut a, mut b, mut c) = self.gather_abc(witness, spare);
+        t.gather_us += start.elapsed().as_micros() as u64;
+
+        let start = Instant::now();
+        rayon::join(
+            || self.ntt.intt_coset_ntt(&mut a),
+            || {
+                rayon::join(
+                    || self.ntt.intt_coset_ntt(&mut b),
+                    || self.ntt.intt_coset_ntt(&mut c),
+                )
+            },
+        );
+        t.ntt_us += start.elapsed().as_micros() as u64;
+
+        // Stage 4: `A*B - C` with no division, as snarkjs' joinABC; section 9's bases fold
+        // the vanishing polynomial in.
+        let start = Instant::now();
+        a.par_iter_mut()
+            .zip(b.par_iter())
+            .zip(c.par_iter())
+            .for_each(|((x, y), z)| {
+                let (x0, y, z) = (RawFr::from_fr(x), RawFr::from_fr(y), RawFr::from_fr(z));
+                *x = x0.mul(y).sub(z).to_fr();
+            });
+        crate::scrub(&mut b);
+        crate::scrub(&mut c);
+        t.pointwise_us += start.elapsed().as_micros() as u64;
+        Ok(HPolyOf::Host(a))
     }
 
     fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
@@ -253,37 +291,7 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
         witness: &[Fr],
         t: &mut StageTimings,
     ) -> Result<HPolyOf<Bls12_381>, ProveError> {
-        self.check_witness(witness)?;
-        let start = Instant::now();
-        let (mut a, mut b, mut c) = self.gather_abc(witness);
-        t.gather_us += start.elapsed().as_micros() as u64;
-
-        let start = Instant::now();
-        rayon::join(
-            || self.ntt.intt_coset_ntt(&mut a),
-            || {
-                rayon::join(
-                    || self.ntt.intt_coset_ntt(&mut b),
-                    || self.ntt.intt_coset_ntt(&mut c),
-                )
-            },
-        );
-        t.ntt_us += start.elapsed().as_micros() as u64;
-
-        // Stage 4: `A*B - C` with no division, as snarkjs' joinABC; section 9's bases fold
-        // the vanishing polynomial in.
-        let start = Instant::now();
-        a.par_iter_mut()
-            .zip(b.par_iter())
-            .zip(c.par_iter())
-            .for_each(|((x, y), z)| {
-                let (x0, y, z) = (RawFr::from_fr(x), RawFr::from_fr(y), RawFr::from_fr(z));
-                *x = x0.mul(y).sub(z).to_fr();
-            });
-        crate::scrub(&mut b);
-        crate::scrub(&mut c);
-        t.pointwise_us += start.elapsed().as_micros() as u64;
-        Ok(HPolyOf::Host(a))
+        self.compute_h_with(witness, t, 0)
     }
 
     fn msms(
@@ -296,14 +304,18 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
         let h = h
             .to_host()
             .ok_or_else(|| bad("compute_h output came from another backend".into()))?;
-        if h.len() != self.h.len() {
+        if h.len() != self.h_len {
             return Err(bad(format!(
                 "h has {} entries, domain size is {}",
                 h.len(),
-                self.h.len()
+                self.h_len
             )));
         }
         let private = &witness[self.pk.n_public + 1..];
+        let (hv, lv) = (
+            self.hl.view(0..self.h_len),
+            self.hl.view(self.h_len..self.hl.len()),
+        );
         let start = Instant::now();
         let ((a_g1, b_g2), ((b_g1, l_g1), h_g1)): (
             (G1Projective, G2Projective),
@@ -312,8 +324,8 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
             || rayon::join(|| msm(&self.a, witness), || msm(&self.b_g2, witness)),
             || {
                 rayon::join(
-                    || rayon::join(|| msm(&self.b_g1, witness), || msm(&self.l, private)),
-                    || msm(&self.h, h),
+                    || rayon::join(|| msm(&self.b_g1, witness), || msm_view(lv, private)),
+                    || msm_view(hv, h),
                 )
             },
         );
@@ -324,6 +336,40 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
             b_g1,
             l_g1,
             h_g1,
+        })
+    }
+
+    /// Stages 0-9 with stages 8 and 9 as one MSM over `hl`, the private witness copied in
+    /// behind H; `l_g1` carries their sum and `h_g1` is zero, which assembly only adds.
+    fn h_and_msms(
+        &self,
+        witness: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        let n_priv = self.hl.len() - self.h_len;
+        let mut h = self.compute_h_with(witness, t, n_priv)?;
+        let HPolyOf::Host(h) = &mut h else {
+            unreachable!("compute_h_with returns H on the host");
+        };
+        // Into the room `compute_h_with` left, so no reallocation leaves an unscrubbed copy
+        // of H behind; the `HPolyOf` scrubs the whole buffer when it drops.
+        debug_assert!(h.capacity() >= h.len() + n_priv);
+        h.extend_from_slice(&witness[self.pk.n_public + 1..]);
+        let start = Instant::now();
+        let ((a_g1, b_g2), (b_g1, l_g1)): (
+            (G1Projective, G2Projective),
+            (G1Projective, G1Projective),
+        ) = rayon::join(
+            || rayon::join(|| msm(&self.a, witness), || msm(&self.b_g2, witness)),
+            || rayon::join(|| msm(&self.b_g1, witness), || msm(&self.hl, h)),
+        );
+        t.msm_us += start.elapsed().as_micros() as u64;
+        Ok(MsmOutputsOf {
+            a_g1,
+            b_g2,
+            b_g1,
+            l_g1,
+            h_g1: G1Projective::default(),
         })
     }
 }

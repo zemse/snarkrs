@@ -50,23 +50,58 @@ pub struct Bases<P: BlsCurve> {
     infinity: Vec<bool>,
 }
 
+/// A contiguous range of a [`Bases`], which is what [`msm`] reads.
+pub struct BasesView<'a, P: BlsCurve> {
+    xy: &'a [[P::F; 2]],
+    infinity: &'a [bool],
+}
+
+impl<P: BlsCurve> Clone for BasesView<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<P: BlsCurve> Copy for BasesView<'_, P> {}
+
+impl<P: BlsCurve> BasesView<'_, P> {
+    pub fn len(&self) -> usize {
+        self.infinity.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.infinity.is_empty()
+    }
+}
+
 impl<P: BlsCurve> Bases<P> {
     pub fn new(points: &[Affine<P>]) -> Self {
-        let mut xy = vec![[P::F::ZERO; 2]; 2 * points.len()];
-        let mut infinity = vec![false; points.len()];
-        xy.par_chunks_mut(2 * 1024)
-            .zip(infinity.par_chunks_mut(1024))
-            .zip(points.par_chunks(1024))
-            .for_each(|((xy, inf), pts)| {
-                for ((pair, i), p) in xy.as_chunks_mut::<2>().0.iter_mut().zip(inf).zip(pts) {
-                    *i = p.infinity;
-                    if !p.infinity {
-                        let raw = P::raw_xy(p);
-                        pair[0] = raw;
-                        pair[1] = glv_endo::<P>(raw);
+        Self::from_parts(&[points])
+    }
+
+    /// The parts one after another, as one set of bases.
+    pub fn from_parts(parts: &[&[Affine<P>]]) -> Self {
+        let n = parts.iter().map(|p| p.len()).sum();
+        let mut xy = vec![[P::F::ZERO; 2]; 2 * n];
+        let mut infinity = vec![false; n];
+        let mut at = 0;
+        for points in parts {
+            let len = points.len();
+            xy[2 * at..2 * (at + len)]
+                .par_chunks_mut(2 * 1024)
+                .zip(infinity[at..at + len].par_chunks_mut(1024))
+                .zip(points.par_chunks(1024))
+                .for_each(|((xy, inf), pts)| {
+                    for ((pair, i), p) in xy.as_chunks_mut::<2>().0.iter_mut().zip(inf).zip(pts) {
+                        *i = p.infinity;
+                        if !p.infinity {
+                            let raw = P::raw_xy(p);
+                            pair[0] = raw;
+                            pair[1] = glv_endo::<P>(raw);
+                        }
                     }
-                }
-            });
+                });
+            at += len;
+        }
         Bases { xy, infinity }
     }
 
@@ -82,6 +117,19 @@ impl<P: BlsCurve> Bases<P> {
     pub fn bytes(&self) -> usize {
         self.xy.len() * core::mem::size_of::<[P::F; 2]>() + self.infinity.len()
     }
+
+    /// Bases `range`.
+    pub fn view(&self, range: core::ops::Range<usize>) -> BasesView<'_, P> {
+        BasesView {
+            xy: &self.xy[2 * range.start..2 * range.end],
+            infinity: &self.infinity[range],
+        }
+    }
+
+    /// Every base.
+    pub fn all(&self) -> BasesView<'_, P> {
+        self.view(0..self.len())
+    }
 }
 
 /// The scalars that reach the buckets: `idx[k]` is the slot in [`Bases::xy`] that the
@@ -95,7 +143,7 @@ struct Scan {
 /// Scalars per prescan task.
 const SCAN_CHUNK: usize = 1 << 12;
 
-fn prescan<P: BlsCurve>(bases: &Bases<P>, scalars: &[Fr]) -> Scan {
+fn prescan<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr]) -> Scan {
     assert_eq!(
         bases.len(),
         scalars.len(),
@@ -187,7 +235,7 @@ fn ranges(m: usize, c: u32, windows: usize, threads: usize) -> usize {
 
 /// One window over one range of the scan: fill, then the running sum.
 fn window_range<P: BlsCurve>(
-    bases: &Bases<P>,
+    bases: BasesView<'_, P>,
     scan: &Scan,
     range: core::ops::Range<usize>,
     w: usize,
@@ -212,6 +260,11 @@ fn window_range<P: BlsCurve>(
 
 /// `sum_i scalars[i] * bases[i]`.
 pub fn msm<P: BlsCurve>(bases: &Bases<P>, scalars: &[Fr]) -> Projective<P> {
+    msm_view(bases.all(), scalars)
+}
+
+/// [`msm`] over a range of a [`Bases`].
+pub fn msm_view<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr]) -> Projective<P> {
     let scan = prescan(bases, scalars);
     let m = scan.idx.len();
     if m == 0 {
