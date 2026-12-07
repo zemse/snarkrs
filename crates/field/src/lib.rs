@@ -3,10 +3,25 @@
 //! Field and curve arithmetic is arkworks'. Everything above it is ours. This crate
 //! exists so the rest of the workspace never names `ark_bn254` directly, which keeps
 //! a future from-scratch field backend a one-file swap.
+//!
+//! The root re-exports are BN254's. BLS12-381 is reached through [`bls12_381`], and code
+//! that serves both is generic over [`Curve`].
 
+pub mod curve;
 pub mod raw;
 
 pub use ark_bn254::{g1, g2, Bn254, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+pub use curve::{Curve, CurveId};
+
+/// BLS12-381's types, named as the root names BN254's.
+pub mod bls12_381 {
+    pub use ark_bls12_381::{
+        g1, g2, Bls12_381, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective,
+    };
+
+    /// [`crate::DomainOf`] on BLS12-381.
+    pub type Domain = crate::DomainOf<Bls12_381>;
+}
 pub use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, PrimeGroup};
 pub use ark_ff::{BigInteger, FftField, Field, One, PrimeField, UniformRand, Zero};
 
@@ -18,32 +33,39 @@ pub const ADX_BMI2: bool = cfg!(all(
     target_feature = "bmi2"
 ));
 
-/// A radix-2 evaluation domain over `Fr`.
+/// A radix-2 evaluation domain over `Fr`, on BN254. [`DomainOf`] is the same on any
+/// [`Curve`].
+pub type Domain = DomainOf<Bn254>;
+
+/// A radix-2 evaluation domain over the scalar field of `C`.
 ///
 /// The prover needs the `size`-th roots of unity for the NTT and their inverses for the
-/// iNTT. The coset shift comes from [`Domain::proving_coset_shift`], not from a coset
+/// iNTT. The coset shift comes from [`DomainOf::proving_coset_shift`], not from a coset
 /// generator such as `Fr::GENERATOR`: that is a valid coset which snarkjs rejects.
 ///
-/// The fields are private so every `Domain` comes out of [`Domain::new`]: `size` is a
+/// The roots are snarkjs' ([`Curve::snarkjs_two_adic_root`]), which on BLS12-381 are not
+/// arkworks' `TWO_ADIC_ROOT_OF_UNITY`.
+///
+/// The fields are private so every domain comes out of [`DomainOf::new`]: `size` is a
 /// power of two, `log_size` is its log, and the three field elements are the ones derived
 /// from it. Consumers rely on that instead of re-checking it.
 #[derive(Clone, Debug)]
-pub struct Domain {
+pub struct DomainOf<C: Curve> {
     size: usize,
     log_size: u32,
-    group_gen: Fr,
-    group_gen_inv: Fr,
-    size_inv: Fr,
+    group_gen: C::ScalarField,
+    group_gen_inv: C::ScalarField,
+    size_inv: C::ScalarField,
 }
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DomainError {
-    #[error("domain size {0} exceeds the 2-adicity of the BN254 scalar field")]
+    #[error("domain size {0} exceeds the 2-adicity of the scalar field")]
     TooLarge(usize),
 }
 
-impl Domain {
+impl<C: Curve> DomainOf<C> {
     /// Smallest power-of-two domain with at least `min_size` points.
     pub fn new(min_size: usize) -> Result<Self, DomainError> {
         // A zero-length constraint system still needs one evaluation point, and
@@ -55,16 +77,17 @@ impl Domain {
             .ok_or(DomainError::TooLarge(min_size))?;
         let log_size = size.trailing_zeros();
 
-        // BN254's Fr has 2-adicity 28, so 2^28 is the largest radix-2 domain that
-        // exists at all. Anything bigger has no primitive root to build from.
-        if log_size > Fr::TWO_ADICITY {
+        // BN254's Fr has 2-adicity 28 (BLS12-381's 32), so 2^28 is the largest radix-2
+        // domain that exists at all. Anything bigger has no primitive root to build from.
+        let two_adicity = <C::ScalarField as FftField>::TWO_ADICITY;
+        if log_size > two_adicity {
             return Err(DomainError::TooLarge(size));
         }
 
-        // TWO_ADIC_ROOT_OF_UNITY has order exactly 2^28. Each squaring halves the
-        // order, so 28 - log_size squarings land on a primitive `size`-th root.
-        let mut group_gen = Fr::TWO_ADIC_ROOT_OF_UNITY;
-        for _ in log_size..Fr::TWO_ADICITY {
+        // The root has order exactly 2^28. Each squaring halves the order, so
+        // 28 - log_size squarings land on a primitive `size`-th root.
+        let mut group_gen = C::snarkjs_two_adic_root();
+        for _ in log_size..two_adicity {
             group_gen.square_in_place();
         }
 
@@ -75,7 +98,7 @@ impl Domain {
             // Both inverses are of nonzero elements: a root of unity is never zero,
             // and `size` is a power of two far below the modulus.
             group_gen_inv: group_gen.inverse().expect("root of unity is nonzero"),
-            size_inv: Fr::from(size as u64)
+            size_inv: C::ScalarField::from(size as u64)
                 .inverse()
                 .expect("domain size is nonzero mod r"),
         })
@@ -95,19 +118,19 @@ impl Domain {
 
     /// Primitive `size`-th root of unity.
     #[inline]
-    pub fn group_gen(&self) -> Fr {
+    pub fn group_gen(&self) -> C::ScalarField {
         self.group_gen
     }
 
     /// Inverse of [`Self::group_gen`].
     #[inline]
-    pub fn group_gen_inv(&self) -> Fr {
+    pub fn group_gen_inv(&self) -> C::ScalarField {
         self.group_gen_inv
     }
 
     /// `Fr::from(size).inverse()`, the iNTT normalisation factor.
     #[inline]
-    pub fn size_inv(&self) -> Fr {
+    pub fn size_inv(&self) -> C::ScalarField {
         self.size_inv
     }
 
@@ -121,21 +144,21 @@ impl Domain {
     /// which needs `Fr.w[power] == inc^2`. A shift built from `Fr::GENERATOR` is a valid
     /// coset but pairs the evaluations with the wrong Lagrange polynomials, so the proof
     /// fails to verify.
-    pub fn proving_coset_shift(&self) -> Result<Fr, DomainError> {
+    pub fn proving_coset_shift(&self) -> Result<C::ScalarField, DomainError> {
         let doubled = self
             .size
             .checked_mul(2)
             .ok_or(DomainError::TooLarge(self.size))?;
-        Ok(Domain::new(doubled)?.group_gen)
+        Ok(Self::new(doubled)?.group_gen)
     }
 
     /// Forward twiddles: `[1, g, g^2, ..., g^(size/2 - 1)]`.
-    pub fn twiddles(&self) -> Vec<Fr> {
+    pub fn twiddles(&self) -> Vec<C::ScalarField> {
         powers(self.group_gen, self.size / 2)
     }
 
     /// Inverse twiddles, for the iNTT.
-    pub fn twiddles_inv(&self) -> Vec<Fr> {
+    pub fn twiddles_inv(&self) -> Vec<C::ScalarField> {
         powers(self.group_gen_inv, self.size / 2)
     }
 }
@@ -148,16 +171,16 @@ const POWERS_MIN_CHUNK: usize = 1 << 12;
 
 /// Running product rather than `pow` per index: one multiplication per twiddle instead
 /// of a full square-and-multiply ladder, which matters at 2^24 points.
-pub fn powers(base: Fr, n: usize) -> Vec<Fr> {
+pub fn powers<F: Field>(base: F, n: usize) -> Vec<F> {
     if n < POWERS_PARALLEL_THRESHOLD {
         return powers_serial(base, n);
     }
     powers_chunked(base, n)
 }
 
-fn powers_serial(base: Fr, n: usize) -> Vec<Fr> {
+fn powers_serial<F: Field>(base: F, n: usize) -> Vec<F> {
     let mut out = Vec::with_capacity(n);
-    let mut acc = Fr::ONE;
+    let mut acc = F::ONE;
     for _ in 0..n {
         out.push(acc);
         acc *= base;
@@ -167,10 +190,10 @@ fn powers_serial(base: Fr, n: usize) -> Vec<Fr> {
 
 /// The running product is a serial dependency chain, so each chunk re-enters it at its own
 /// `base^(chunk_start)`: one ladder per chunk instead of one per element.
-fn powers_chunked(base: Fr, n: usize) -> Vec<Fr> {
+fn powers_chunked<F: Field>(base: F, n: usize) -> Vec<F> {
     use rayon::prelude::*;
 
-    let mut out = vec![Fr::ONE; n];
+    let mut out = vec![F::ONE; n];
     let chunk = n
         .div_ceil(rayon::current_num_threads().max(1))
         .max(POWERS_MIN_CHUNK);
@@ -333,6 +356,74 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// ffjavascript's `Fr.w[k]` on bls12381, k = 0..=32, as `gen-bls12381-roots.mjs`
+    /// prints it from snarkjs 0.7.6.
+    const SNARKJS_BLS12_381_W: [&str; 33] = [
+        "1",
+        "52435875175126190479447740508185965837690552500527637822603658699938581184512",
+        "3465144826073652318776269530687742778270252468765361963008",
+        "28761180743467419819834788392525162889723178799021384024940474588120723734663",
+        "35811073542294463015946892559272836998938171743018714161809767624935956676211",
+        "32311457133713125762627935188100354218453688428796477340173861531654182464166",
+        "6460039226971164073848821215333189185736442942708452192605981749202491651199",
+        "3535074550574477753284711575859241084625659976293648650204577841347885064712",
+        "21071158244812412064791010377580296085971058123779034548857891862303448703672",
+        "12531186154666751577774347439625638674013361494693625348921624593362229945844",
+        "21328829733576761151404230261968752855781179864716879432436835449516750606329",
+        "30450688096165933124094588052280452792793350252342406284806180166247113753719",
+        "7712148129911606624315688729500842900222944762233088101895611600385646063109",
+        "4862464726302065505506688039068558711848980475932963135959468859464391638674",
+        "36362449573598723777784795308133589731870287401357111047147227126550012376068",
+        "30195699792882346185164345110260439085017223719129789169349923251189180189908",
+        "46605497109352149548364111935960392432509601054990529243781317021485154656122",
+        "2655041105015028463885489289298747241391034429256407017976816639065944350782",
+        "42951892408294048319804799042074961265671975460177021439280319919049700054024",
+        "26418991338149459552592774439099778547711964145195139895155358980955972635668",
+        "23615957371642610195417524132420957372617874794160903688435201581369949179370",
+        "50175287592170768174834711592572954584642344504509533259061679462536255873767",
+        "1664636601308506509114953536181560970565082534259883289958489163769791010513",
+        "36760611456605667464829527713580332378026420759024973496498144810075444759800",
+        "13205172441828670567663721566567600707419662718089030114959677511969243860524",
+        "10335750295308996628517187959952958185340736185617535179904464397821611796715",
+        "51191008403851428225654722580004101559877486754971092640244441973868858562750",
+        "24000695595003793337811426892222725080715952703482855734008731462871475089715",
+        "18727201054581607001749469507512963489976863652151448843860599973148080906836",
+        "50819341139666003587274541409207395600071402220052213520254526953892511091577",
+        "3811138593988695298394477416060533432572377403639180677141944665584601642504",
+        "43599901455287962219281063402626541872197057165786841304067502694013639882090",
+        "937917089079007706106976984802249742464848817460758522850752807661925904159",
+    ];
+
+    #[test]
+    fn bls12_381_domain_roots_match_snarkjs() {
+        use crate::bls12_381;
+        for (k, w) in SNARKJS_BLS12_381_W.iter().enumerate() {
+            let want: bls12_381::Fr = w.parse().unwrap();
+            let d = bls12_381::Domain::new(1 << k).unwrap();
+            assert_eq!(d.group_gen(), want, "Fr.w[{k}]");
+            assert_eq!(d.group_gen() * d.group_gen_inv(), bls12_381::Fr::ONE);
+            // snarkjs' `inc` for a domain of 2^k is `Fr.w[k + 1]`
+            if k < 32 {
+                let inc: bls12_381::Fr = SNARKJS_BLS12_381_W[k + 1].parse().unwrap();
+                assert_eq!(d.proving_coset_shift().unwrap(), inc, "inc for 2^{k}");
+            }
+        }
+        // ark's own root is another 2^32-th root, and the one snarkjs keys do not use
+        let ark = bls12_381::Fr::TWO_ADIC_ROOT_OF_UNITY;
+        assert_ne!(bls12_381::Domain::new(1 << 32).unwrap().group_gen(), ark);
+    }
+
+    #[test]
+    fn bn254_domain_keeps_arks_root() {
+        for log in 0..=Fr::TWO_ADICITY {
+            let mut want = Fr::TWO_ADIC_ROOT_OF_UNITY;
+            for _ in log..Fr::TWO_ADICITY {
+                want.square_in_place();
+            }
+            assert_eq!(Domain::new(1 << log).unwrap().group_gen(), want, "2^{log}");
         }
     }
 
