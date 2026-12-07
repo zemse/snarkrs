@@ -16,7 +16,7 @@
 //! * [`PackedScalar`] is `Fr` in **standard** form, for MSM digits. The BN254 module's warning
 //!   applies unchanged: a window digit of a Montgomery representative is a digit of `aR`.
 //!
-//! No kernel text retypes a constant: the emitter in `emit` reads [`FQ_MODULUS`],
+//! No kernel text retypes a constant: the emitter in [`emit`] reads [`FQ_MODULUS`],
 //! [`FQ_N0`], [`FR_MODULUS`] and [`FR_N0`] from here, and those are derived at compile time
 //! from the CPU raw layer's 64-bit constants, which its own tests pin against ark. So there
 //! is no grep-sync test on the BLS side, because there is no second copy.
@@ -40,9 +40,11 @@ use snarkrs_field::bls12_381::raw::{
     RawFq, RawFq2, RawFr, FQ_MOD, FQ_N0 as FQ_N0_64, FR_MOD, FR_N0 as FR_N0_64,
 };
 use snarkrs_field::bls12_381::{Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
-use snarkrs_field::{AffineRepr, Field, Zero};
+use snarkrs_field::{AffineRepr, Field};
 
 use crate::{Packed, Reduced};
+
+pub mod emit;
 
 /// 32-bit limbs per `Fq` element.
 pub const FQ_LIMBS: usize = 12;
@@ -123,7 +125,7 @@ fn lt<const N: usize>(a: &[u32; N], b: &[u32; N]) -> bool {
 
 /// BLS12-381 base field element, 48 bytes, **Montgomery form**, little-endian 32-bit limbs.
 ///
-/// Kernel twin: `struct BlsFq { uint v[12]; }` in every dialect `emit` writes.
+/// Kernel twin: `struct BlsFq { uint v[12]; }` in every dialect [`emit`] writes.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct PackedFq {
@@ -657,7 +659,7 @@ mod tests {
     use crate::as_bytes;
     use crate::testrng::SplitMix64;
     use ark_ff::AdditiveGroup;
-    use snarkrs_field::{CurveGroup, One, PrimeGroup};
+    use snarkrs_field::{CurveGroup, One, PrimeGroup, Zero};
 
     #[test]
     fn montgomery_constants_match_ark() {
