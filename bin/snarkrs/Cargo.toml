@@ -48,7 +48,7 @@ ark-serialize.workspace = true
 # `getrandom` is ark-std's name for rand/std: without it there is no OS-seeded RNG in
 # scope, and the zero-knowledge blinders have nowhere trustworthy to come from.
 ark-std = { workspace = true, features = ["std", "getrandom"] }
-clap.workspace = true
+clap = { workspace = true, features = ["wrap_help"] }
 rayon.workspace = true
 dhat = { workspace = true, optional = true }
 anyhow.workspace = true
