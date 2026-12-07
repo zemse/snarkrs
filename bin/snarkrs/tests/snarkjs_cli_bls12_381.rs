@@ -314,8 +314,8 @@ fn what_bls12_381_lacks_is_refused_by_name() {
             "backend `cuda` is unavailable on bls12381",
         ),
         (
-            "g16p circuit.zkey circuit.wtns p.json q.json --backend wgpu",
-            "backend `wgpu` is unavailable on bls12381",
+            "g16p circuit.zkey circuit.wtns p.json q.json --backend wgpu --constant-work",
+            "--constant-work is not yet supported on bls12381",
         ),
         (
             "g16p circuit.zkey circuit.wtns p.json q.json --constant-work",

@@ -1,10 +1,10 @@
 //! What `groth16 prove` needs to know per curve: which backends exist on it, what `auto`
 //! picks, and where a native witness binary's output goes.
 //!
-//! BN254 has every engine. BLS12-381 proves on the CPU only, on its own tuned CPU backend
-//! ([`BlsCpuBackend`]), until it has GPU engines of its own, and an explicit `--backend` it has
-//! no engine for is an error rather than a quiet fall back to the CPU: a benchmark that
-//! silently measures another backend is worse than no number.
+//! BN254 has every engine. BLS12-381 proves on its own tuned CPU backend ([`BlsCpuBackend`])
+//! and on `snarkrs_wgpu::bls12_381` (`--backend wgpu`); `auto` stays on the CPU. An explicit
+//! `--backend` it has no engine for is an error rather than a quiet fall back to the CPU: a
+//! benchmark that silently measures another backend is worse than no number.
 
 use std::path::Path;
 
@@ -66,6 +66,11 @@ impl CliCurve for Bls12_381 {
                  witness values and zero digits"
             ),
             BackendKind::Cpu => Ok(Box::new(BlsCpuBackend::new())),
+            BackendKind::Wgpu if constant_work => anyhow::bail!(
+                "--constant-work is not yet supported on bls12381: its wgpu backend skips zero \
+                 scalars and zero digits"
+            ),
+            BackendKind::Wgpu => bls_wgpu_backend(),
             other => anyhow::bail!(
                 "backend `{}` is unavailable on {}: it has no {} engine yet. Use \
                  `--backend cpu` or `--backend auto`.",
@@ -93,4 +98,20 @@ impl CliCurve for Bls12_381 {
                 .into(),
         ))
     }
+}
+
+#[cfg(feature = "wgpu")]
+fn bls_wgpu_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
+    Ok(Box::new(
+        snarkrs_wgpu::bls12_381::BlsWgpuProver::new()
+            .map_err(|e| anyhow::anyhow!("backend `wgpu` is unavailable: {e}"))?,
+    ))
+}
+
+#[cfg(not(feature = "wgpu"))]
+fn bls_wgpu_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
+    anyhow::bail!(
+        "backend `wgpu` is unavailable: this binary was built WITHOUT the `wgpu` feature. \
+         Rebuild with `cargo build --release --features wgpu`."
+    )
 }
