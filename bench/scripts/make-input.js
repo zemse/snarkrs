@@ -6,22 +6,49 @@
 // this is also the correctness check on the circuit itself.
 //
 // usage: node make-input.js <nIns> <nOuts> <depth> [valueBits]
-const { buildPoseidon } = require('circomlibjs');
+//
+// POSEIDON_WASM=<dir>/hashes_js hashes with that circom build of circomlib's Poseidon
+// instead of circomlibjs, which is BN254 only. gen-artifacts-bls12381.sh compiles it with
+// `-p bls12381`, where circomlib's BN254 constants give a different function, so only the
+// circuit itself can say what it hashes to.
+
+// circomlibjs' Poseidon over BN254
+async function bn254Poseidon() {
+  const { buildPoseidon } = require('circomlibjs');
+  const poseidon = await buildPoseidon();
+  const F = poseidon.F;
+  return (xs) => F.toObject(poseidon(xs));
+}
+
+// The Hashes() template of gen-artifacts-bls12381.sh: Poseidon(1), (2) and (4) of its
+// inputs as outputs 1 to 3, so one witness run per hash.
+async function wasmPoseidon(dir) {
+  const fs = require('fs');
+  const path = require('path');
+  const builder = require(path.resolve(dir, 'witness_calculator.js'));
+  const wc = await builder(fs.readFileSync(path.join(dir, 'hashes.wasm')));
+  const out = { 1: 1, 2: 2, 4: 3 };
+  return async (xs) => {
+    const pad = (n) => Array.from({ length: n }, (_, i) => (i < xs.length ? xs[i] : 0n));
+    const w = await wc.calculateWitness({ in1: pad(1), in2: pad(2), in4: pad(4) }, true);
+    return w[out[xs.length]];
+  };
+}
 
 async function main() {
   const nIns  = parseInt(process.argv[2], 10);
   const nOuts = parseInt(process.argv[3], 10);
   const depth = parseInt(process.argv[4], 10);
 
-  const poseidon = await buildPoseidon();
-  const F = poseidon.F;
-  const H = (xs) => F.toObject(poseidon(xs));
+  const H = process.env.POSEIDON_WASM
+    ? await wasmPoseidon(process.env.POSEIDON_WASM)
+    : await bn254Poseidon();
 
   const spendingKey = 12345678901234567890n;
   const tokenId     = 1n;
 
-  const nk  = H([spendingKey]);
-  const npk = H([nk, spendingKey]);
+  const nk  = await H([spendingKey]);
+  const npk = await H([nk, spendingKey]);
 
   // input notes at leaf indices 0..nIns-1, values 1000, 2000, ...
   const inValue = [], inRandom = [], inLeafIndex = [], commitments = [], nullifiers = [];
@@ -31,13 +58,13 @@ async function main() {
     inValue.push(value);
     inRandom.push(rand);
     inLeafIndex.push(BigInt(i));
-    commitments.push(H([npk, tokenId, value, rand]));
-    nullifiers.push(H([nk, BigInt(i)]));
+    commitments.push(await H([npk, tokenId, value, rand]));
+    nullifiers.push(await H([nk, BigInt(i)]));
   }
 
   // zero hashes per level, so a depth-32 tree with a handful of leaves is cheap
   const zh = [0n];
-  for (let l = 1; l <= depth; l++) zh.push(H([zh[l - 1], zh[l - 1]]));
+  for (let l = 1; l <= depth; l++) zh.push(await H([zh[l - 1], zh[l - 1]]));
 
   // sparse tree: level 0 holds the commitments, everything else is a zero subtree
   let level = new Map();
@@ -49,7 +76,7 @@ async function main() {
     for (const p of parents) {
       const left  = cur.get(2n * p)      ?? zh[l];
       const right = cur.get(2n * p + 1n) ?? zh[l];
-      next.set(p, H([left, right]));
+      next.set(p, await H([left, right]));
     }
     levels.push(next);
   }
@@ -79,10 +106,10 @@ async function main() {
   const outRandom = [], outNpk = [], outCommitments = [];
   for (let k = 0; k < nOuts; k++) {
     const rand = BigInt(2000000 + k);
-    const npkOut = H([BigInt(555 + k), BigInt(777 + k)]);
+    const npkOut = await H([BigInt(555 + k), BigInt(777 + k)]);
     outRandom.push(rand);
     outNpk.push(npkOut);
-    outCommitments.push(H([npkOut, tokenId, outValue[k], rand]));
+    outCommitments.push(await H([npkOut, tokenId, outValue[k], rand]));
   }
 
   const s = (x) => x.toString();

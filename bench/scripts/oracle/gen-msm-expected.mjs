@@ -1,8 +1,7 @@
 import * as binFileUtils from "@iden3/binfileutils";
-import { buildBn128, Scalar } from "ffjavascript";
+import { buildBn128, buildBls12381, Scalar } from "ffjavascript";
 import fs from "fs";
 const dir=process.argv[2], outp=process.argv[3];
-const curve = await buildBn128(); const Fr=curve.Fr, G1=curve.G1, G2=curve.G2;
 const {fd:fz, sections:sz} = await binFileUtils.readBinFile(dir+"/circuit.zkey","zkey",2,1<<25,1<<23);
 const {fd:fw, sections:sw} = await binFileUtils.readBinFile(dir+"/circuit.wtns","wtns",2,1<<25,1<<23);
 const s2 = await binFileUtils.readSection(fz,sz,2);
@@ -10,6 +9,7 @@ const dv=new DataView(s2.buffer,s2.byteOffset);
 let o=0; const n8q=dv.getUint32(0,true); o=4+n8q; const n8r=dv.getUint32(o,true); o+=4+n8r;
 const nVars=dv.getUint32(o,true), nPublic=dv.getUint32(o+4,true), domainSize=dv.getUint32(o+8,true);
 const power=Math.round(Math.log2(domainSize));
+const curve = n8q==48 ? await buildBls12381() : await buildBn128(); const Fr=curve.Fr, G1=curve.G1, G2=curve.G2;
 const W = await binFileUtils.readSection(fw,sw,2);
 const C = await binFileUtils.readSection(fz,sz,4);
 const n8=Fr.n8, sCoef=12+n8r, nCoef=(C.byteLength-4)/sCoef;

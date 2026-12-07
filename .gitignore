@@ -1,5 +1,7 @@
 /target
 bench/artifacts/
+# no trailing slash: a worktree may hold it as a symlink to the main checkout's
+bench/artifacts-bls12381
 bench/ptau/
 bench/circomlib/
 bench/node_modules/

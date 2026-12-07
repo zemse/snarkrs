@@ -1,11 +1,9 @@
 import * as binFileUtils from "@iden3/binfileutils";
-import { buildBn128 } from "ffjavascript";
+import { buildBn128, buildBls12381 } from "ffjavascript";
 import { Scalar, BigBuffer } from "ffjavascript";
 import fs from "fs";
 
 const dir = process.argv[2];
-const curve = await buildBn128();
-const Fr = curve.Fr;
 
 const {fd: fdZKey, sections: sZ} = await binFileUtils.readBinFile(dir+"/circuit.zkey","zkey",2,1<<25,1<<23);
 const {fd: fdW, sections: sW} = await binFileUtils.readBinFile(dir+"/circuit.wtns","wtns",2,1<<25,1<<23);
@@ -18,6 +16,9 @@ const n8r = new DataView(s2.buffer,s2.byteOffset).getUint32(o,true); o+=4+n8r;
 const dv = new DataView(s2.buffer,s2.byteOffset);
 const nVars = dv.getUint32(o,true), nPublic=dv.getUint32(o+4,true), domainSize=dv.getUint32(o+8,true);
 const power = Math.round(Math.log2(domainSize));
+// the zkey header names the curve by its base field width: 32 bytes BN254, 48 BLS12-381
+const curve = n8q == 48 ? await buildBls12381() : await buildBn128();
+const Fr = curve.Fr;
 
 const buffWitness = await binFileUtils.readSection(fdW, sW, 2);
 const buffCoeffs  = await binFileUtils.readSection(fdZKey, sZ, 4);
