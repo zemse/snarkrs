@@ -129,6 +129,7 @@ struct Work<F: BlsField> {
     batch: BatchState<F>,
     pts: Vec<Pt<F>>,
     ks: Vec<Fr>,
+    ends: Vec<usize>,
     prods: Vec<Pt<F>>,
     twiddled: Vec<bool>,
     us: Vec<Pt<F>>,
@@ -146,6 +147,7 @@ impl<F: BlsField> Default for Work<F> {
             batch: BatchState::default(),
             pts: Vec::new(),
             ks: Vec::new(),
+            ends: Vec::new(),
             prods: Vec::new(),
             twiddled: Vec::new(),
             us: Vec::new(),
@@ -179,8 +181,9 @@ fn prev_power_of_two(x: usize) -> usize {
 
 /// In-place inverse FFT over the group: `a_j <- (1/n) sum_k a_k w^(-jk)`, `w_inv` the
 /// inverse of the primitive `n`-th root and `size_inv` `1/n`. Every finite point must be in
-/// the prime-order subgroup. Radix-2 decimation in time over a bit-reversed input, the
-/// `1/n` riding on the last pass.
+/// the prime-order subgroup. Decimation in time over a bit-reversed input, the `1/n` riding
+/// on the last pass. On G1 the passes go in pairs through [`mix_pass4`]; an odd count
+/// leaves the first, which multiplies nothing, on its own.
 fn ifft<P: BatchCurve>(a: &mut [Pt<P::F>], w_inv: Fr, size_inv: Fr) {
     let n = a.len();
     if n <= 1 {
@@ -194,8 +197,146 @@ fn ifft<P: BatchCurve>(a: &mut [Pt<P::F>], w_inv: Fr, size_inv: Fr) {
     for e in (1..bits).rev() {
         roots[e] = roots[e + 1].square();
     }
-    for (e, w) in roots.iter().enumerate().skip(1) {
-        mix_pass::<P>(a, e as u32, *w, (e == bits).then_some(size_inv));
+    if P::DIMS != 2 {
+        for (e, w) in roots.iter().enumerate().skip(1) {
+            mix_pass::<P>(a, e as u32, *w, (e == bits).then_some(size_inv));
+        }
+        return;
+    }
+    let mut e = 1;
+    if bits % 2 == 1 {
+        mix_pass::<P>(a, 1, roots[1], (bits == 1).then_some(size_inv));
+        e = 2;
+    }
+    while e < bits {
+        mix_pass4::<P>(a, e, roots[e + 1], (e + 1 == bits).then_some(size_inv));
+        e += 2;
+    }
+}
+
+/// The passes at `exp` and `exp + 1` as one radix-4 pass, `w` the primitive `2^(exp+1)`-th
+/// root of the second. With `h = 2^(exp-1)`, `v = w^j` and `i = w^h`, they take
+/// `x0..x3 = a[g+j], a[g+j+h], a[g+j+2h], a[g+j+3h]` to
+///
+/// ```text
+///   A = [v^2] x1,   B = [v] x2 + [v^3] x3,   C = [v i] x2 - [v^3 i] x3
+///   x0 + A + B,   x0 - A + C,   x0 + A - B,   x0 - A - C
+/// ```
+///
+/// three ladders for the four products of the two passes, since the two terms of `B` and
+/// of `C` share their doublings. On G1, whose 128 doublings are most of a product, that is
+/// about a fifth less work; G2's four-part ladders are half as long and keep radix 2. A
+/// `scale` multiplies all four outputs, `[s] x0` taking a ladder of its own.
+fn mix_pass4<P: BatchCurve>(a: &mut [Pt<P::F>], exp: usize, w: Fr, scale: Option<Fr>) {
+    let h = 1usize << (exp - 1);
+    let fill = a.len() / 4 / (4 * rayon::current_num_threads().max(1));
+    let per_task = prev_power_of_two(fill.clamp(MIN_PER_TASK, BUTTERFLIES_PER_TASK / 2));
+    let i4 = w.pow([h as u64]);
+    if h <= per_task {
+        let groups_per_task = per_task / h;
+        a.par_chunks_mut(4 * h * groups_per_task)
+            .for_each_init(Work::default, |st, slab| {
+                let runs = slab
+                    .chunks_mut(4 * h)
+                    .map(|g| (quarters(g, h), 0))
+                    .collect();
+                butterflies4::<P>(st, runs, w, i4, scale)
+            });
+    } else {
+        a.par_chunks_mut(4 * h).for_each(|group| {
+            let [q0, q1, q2, q3] = quarters(group, h);
+            q0.par_chunks_mut(per_task)
+                .zip(q1.par_chunks_mut(per_task))
+                .zip(q2.par_chunks_mut(per_task))
+                .zip(q3.par_chunks_mut(per_task))
+                .enumerate()
+                .for_each_init(Work::default, |st, (c, (((q0, q1), q2), q3))| {
+                    butterflies4::<P>(st, vec![([q0, q1, q2, q3], c * per_task)], w, i4, scale)
+                });
+        });
+    }
+}
+
+fn quarters<T>(g: &mut [T], h: usize) -> [&mut [T]; 4] {
+    let (q0, rest) = g.split_at_mut(h);
+    let (q1, rest) = rest.split_at_mut(h);
+    let (q2, q3) = rest.split_at_mut(h);
+    [q0, q1, q2, q3]
+}
+
+/// [`mix_pass4`]'s butterflies over every run, `([x0, x1, x2, x3], j of the first)`: every
+/// ladder in one batch of sums, then two rounds of shared-inversion `+-`.
+#[allow(clippy::type_complexity)]
+fn butterflies4<P: BatchCurve>(
+    st: &mut Work<P::F>,
+    mut runs: Vec<([&mut [Pt<P::F>]; 4], usize)>,
+    w: Fr,
+    i4: Fr,
+    scale: Option<Fr>,
+) {
+    let s = scale.unwrap_or(Fr::one());
+    st.pts.clear();
+    st.ks.clear();
+    st.ends.clear();
+    // Per butterfly, in order: `[s] x0` when scaled, then A, B and C.
+    for ([x0, x1, x2, x3], first) in &runs {
+        let mut v = w.pow([*first as u64]);
+        for k in 0..x0.len() {
+            let (v2, v3) = (v * v, v * v * v);
+            if scale.is_some() {
+                st.pts.push(x0[k]);
+                st.ks.push(s);
+                st.ends.push(st.pts.len());
+            }
+            st.pts.push(x1[k]);
+            st.ks.push(s * v2);
+            st.ends.push(st.pts.len());
+            st.pts.extend([x2[k], x3[k]]);
+            st.ks.extend([s * v, s * v3]);
+            st.ends.push(st.pts.len());
+            st.pts.extend([x2[k], x3[k]]);
+            st.ks.extend([s * v * i4, -(s * v3 * i4)]);
+            st.ends.push(st.pts.len());
+            v *= w;
+        }
+    }
+    st.prods.clear();
+    st.prods.resize(st.ends.len(), None);
+    batch::mul_sums_in::<P>(&mut st.batch, &st.pts, &st.ks, &st.ends, &mut st.prods);
+
+    // x0 +- A, then (x0 + A) +- B and (x0 - A) +- C.
+    let per = if scale.is_some() { 4 } else { 3 };
+    st.us.clear();
+    st.ts.clear();
+    let mut o = 0;
+    for ([x0, ..], _) in &runs {
+        for x in x0.iter() {
+            st.us.push(if scale.is_some() { st.prods[o] } else { *x });
+            st.ts.push(st.prods[o + per - 3]);
+            o += per;
+        }
+    }
+    pm_batch(st);
+    let m = st.res.len();
+    let first: Vec<(Pt<P::F>, Pt<P::F>)> = std::mem::take(&mut st.res);
+    st.us.clear();
+    st.ts.clear();
+    for (k, (plus, _)) in first.iter().enumerate() {
+        st.us.push(*plus);
+        st.ts.push(st.prods[k * per + per - 2]);
+    }
+    for (k, (_, minus)) in first.iter().enumerate() {
+        st.us.push(*minus);
+        st.ts.push(st.prods[k * per + per - 1]);
+    }
+    pm_batch(st);
+    let mut k = 0;
+    for ([x0, x1, x2, x3], _) in runs.iter_mut() {
+        for i in 0..x0.len() {
+            (x0[i], x2[i]) = st.res[k];
+            (x1[i], x3[i]) = st.res[m + k];
+            k += 1;
+        }
     }
 }
 
@@ -293,6 +434,19 @@ fn butterflies<P: BatchCurve>(
         }
     }
 
+    pm_batch(st);
+    let mut j = 0;
+    for (lo, hi, _) in runs.iter_mut() {
+        for (u, v) in lo.iter_mut().zip(hi.iter_mut()) {
+            (*u, *v) = st.res[j];
+            j += 1;
+        }
+    }
+}
+
+/// `res[i] = (us[i] + ts[i], us[i] - ts[i])` for every `i`, the generic pairs sharing one
+/// inversion: the sum and the difference have the one denominator `t.x - u.x`.
+fn pm_batch<F: BlsField>(st: &mut Work<F>) {
     st.res.clear();
     st.den.clear();
     st.who.clear();
@@ -307,7 +461,7 @@ fn butterflies<P: BatchCurve>(
         }
     }
     let (us, ts, who, res) = (&st.us, &st.ts, &st.who, &mut st.res);
-    let mut one = |k: usize, inv: P::F| {
+    let mut one = |k: usize, inv: F| {
         let i = who[k];
         let (u, t) = (us[i].unwrap(), ts[i].unwrap());
         let sx = u[0].add(t[0]);
@@ -325,14 +479,6 @@ fn butterflies<P: BatchCurve>(
             one(k2, inv2);
         }
     });
-
-    let mut j = 0;
-    for (lo, hi, _) in runs.iter_mut() {
-        for (u, v) in lo.iter_mut().zip(hi.iter_mut()) {
-            (*u, *v) = st.res[j];
-            j += 1;
-        }
-    }
 }
 
 /// `(u + t, u - t)` where an input is the identity or the two share an `x`, which the
