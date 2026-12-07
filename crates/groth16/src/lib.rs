@@ -59,6 +59,9 @@ macro_rules! stage {
     };
 }
 
+/// A plain arkworks CPU backend over any [`Groth16Curve`], for curves that have no fast
+/// path of their own yet and as a reference for those that do.
+pub mod ark_cpu;
 pub mod cpu;
 /// snarkjs' `proof.json` and `public.json` encoding, which is the interop contract the whole
 /// benchmark rests on. Here rather than in the CLI because the browser prover has no
@@ -75,7 +78,69 @@ pub mod trace;
 pub mod verify;
 
 use snarkrs_field::*;
-use snarkrs_formats::ProvingKey;
+use snarkrs_formats::ProvingKeyOf;
+use std::sync::{Arc, Mutex};
+
+/// BLS12-381's proof types, named as the crate root names BN254's.
+pub mod bls12_381 {
+    use snarkrs_field::bls12_381::Bls12_381;
+
+    pub type Proof = crate::ProofOf<Bls12_381>;
+    pub type HPoly = crate::HPolyOf<Bls12_381>;
+    pub type MsmOutputs = crate::MsmOutputsOf<Bls12_381>;
+}
+
+/// A [`Curve`] this crate proves and verifies on: the per-curve pieces of verification,
+/// which on BN254 run on its raw-limb GLV and elsewhere on plain arkworks.
+pub trait Groth16Curve: Curve {
+    /// `IC[0] + sum_i public[i] * IC[i + 1]`, with `ic.len() == public.len() + 1`.
+    fn aggregate_ic(ic: &[Self::G1Affine], public: &[Self::ScalarField]) -> Self::G1;
+
+    /// This curve's cache of prepared verifying keys, see [`verify::verify_cached`].
+    fn prepared_keys() -> &'static Mutex<Vec<Arc<verify::PreparedKey<Self>>>>;
+}
+
+impl Groth16Curve for Bn254 {
+    fn aggregate_ic(ic: &[G1Affine], public: &[Fr]) -> G1Projective {
+        use snarkrs_field::raw::RawFq;
+        use snarkrs_msm::glv;
+        use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
+        // GLV on raw limbs: arkworks' affine multiply is double-and-add over all 254 bits.
+        let mut acc = Xyzz::<RawFq>::ZERO;
+        if !ic[0].infinity {
+            let (x, y) = <g1::Config as RawCurve>::raw_xy(&ic[0]);
+            acc.madd(x, y);
+        }
+        for (point, scalar) in ic[1..].iter().zip(public) {
+            acc.add_assign(&glv::mul_affine(point, scalar));
+        }
+        to_projective::<g1::Config>(&acc)
+    }
+
+    fn prepared_keys() -> &'static Mutex<Vec<Arc<verify::PreparedKey<Self>>>> {
+        static KEYS: Mutex<Vec<Arc<verify::PreparedKey<Bn254>>>> = Mutex::new(Vec::new());
+        &KEYS
+    }
+}
+
+impl Groth16Curve for snarkrs_field::bls12_381::Bls12_381 {
+    fn aggregate_ic(
+        ic: &[snarkrs_field::bls12_381::G1Affine],
+        public: &[snarkrs_field::bls12_381::Fr],
+    ) -> snarkrs_field::bls12_381::G1Projective {
+        // ark-bls12-381's G1 multiply is GLV already
+        ic[1..]
+            .iter()
+            .zip(public)
+            .fold(ic[0].into_group(), |acc, (p, s)| acc + *p * s)
+    }
+
+    fn prepared_keys() -> &'static Mutex<Vec<Arc<verify::PreparedKey<Self>>>> {
+        static KEYS: Mutex<Vec<Arc<verify::PreparedKey<snarkrs_field::bls12_381::Bls12_381>>>> =
+            Mutex::new(Vec::new());
+        &KEYS
+    }
+}
 
 #[derive(thiserror::Error)]
 #[non_exhaustive]
@@ -185,11 +250,14 @@ impl core::fmt::Debug for ProveError {
 /// This is pinned by a regression test rather than left as folklore, because it is the sort
 /// of property that reads as a bug and gets "fixed" by someone adding a uniqueness check
 /// that does not work.
+pub type Proof = ProofOf<Bn254>;
+
+/// [`Proof`] on curve `C`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Proof {
-    pub a: G1Affine,
-    pub b: G2Affine,
-    pub c: G1Affine,
+pub struct ProofOf<C: Curve> {
+    pub a: C::G1Affine,
+    pub b: C::G2Affine,
+    pub c: C::G1Affine,
 }
 
 /// The result of stages 0-4, carried from [`PreparedCircuit::compute_h`] into
@@ -205,9 +273,12 @@ pub struct Proof {
 /// `PreparedCircuit` is `&self` and explicitly safe to prove with concurrently. A circuit
 /// holding "the last H buffer" would race between two in-flight proofs, and the race would
 /// produce a proof that simply fails to verify, with nothing else to go on.
-pub enum HPoly {
+pub type HPoly = HPolyOf<Bn254>;
+
+/// [`HPoly`] on curve `C`.
+pub enum HPolyOf<C: Curve> {
     /// Coefficients in host memory.
-    Host(Vec<Fr>),
+    Host(Vec<C::ScalarField>),
     /// Coefficients in backend-owned memory. `tag` identifies the owning backend so a
     /// handle cannot be handed to a backend that would misread it, and `data` is that
     /// backend's own handle: a buffer index, a wrapped device pointer, whatever it needs.
@@ -220,9 +291,9 @@ pub enum HPoly {
 
 /// `H` is a linear image of the witness, so a host copy is zeroed when it goes rather than
 /// left in the heap for the next allocation. A device copy is the owning backend's to scrub.
-impl Drop for HPoly {
+impl<C: Curve> Drop for HPolyOf<C> {
     fn drop(&mut self) {
-        if let HPoly::Host(v) = self {
+        if let HPolyOf::Host(v) = self {
             scrub(v);
         }
     }
@@ -234,7 +305,7 @@ impl Drop for HPoly {
 /// Not `zeroize`'s slice impl, which is correct and costs a fence per element on one
 /// thread: 4-7% of a warm CPU proof on js_16x16_d32 and keccak256 for H plus stage 0's B
 /// and C. This is the same writes spread over the pool, with the fence paid once.
-pub fn scrub(v: &mut [Fr]) {
+pub fn scrub<P: ark_ff::FpConfig<4>>(v: &mut [ark_ff::Fp256<P>]) {
     use rayon::prelude::*;
     v.par_chunks_mut(1 << 12).for_each(|chunk| {
         for x in chunk {
@@ -247,11 +318,11 @@ pub fn scrub(v: &mut [Fr]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-impl HPoly {
+impl<C: Curve> HPolyOf<C> {
     pub fn len(&self) -> usize {
         match self {
-            HPoly::Host(v) => v.len(),
-            HPoly::Device { len, .. } => *len,
+            HPolyOf::Host(v) => v.len(),
+            HPolyOf::Device { len, .. } => *len,
         }
     }
 
@@ -262,10 +333,10 @@ impl HPoly {
     /// Host-visible coefficients, copying down from the device if that is where they live.
     /// Tests and cross-checks want this; the proving path should not, since forcing the
     /// copy is exactly the round trip the enum exists to avoid.
-    pub fn to_host(&self) -> Option<&[Fr]> {
+    pub fn to_host(&self) -> Option<&[C::ScalarField]> {
         match self {
-            HPoly::Host(v) => Some(v),
-            HPoly::Device { .. } => None,
+            HPolyOf::Host(v) => Some(v),
+            HPolyOf::Device { .. } => None,
         }
     }
 
@@ -274,7 +345,7 @@ impl HPoly {
     /// than misinterpret someone else's pointer.
     pub fn device_handle<T: std::any::Any + Send + Sync>(&self, want: &'static str) -> Option<&T> {
         match self {
-            HPoly::Device { tag, data, .. } if *tag == want => data.downcast_ref::<T>(),
+            HPolyOf::Device { tag, data, .. } if *tag == want => data.downcast_ref::<T>(),
             _ => None,
         }
     }
@@ -292,15 +363,15 @@ impl HPoly {
             reason,
         };
         match self {
-            HPoly::Host(_) => Ok(None),
-            HPoly::Device { tag, data, .. } if *tag == want => {
+            HPolyOf::Host(_) => Ok(None),
+            HPolyOf::Device { tag, data, .. } if *tag == want => {
                 data.downcast_ref::<T>().map(Some).ok_or_else(|| {
                     bad(format!(
                         "H carries the \"{want}\" tag but not the backend's own handle type"
                     ))
                 })
             }
-            HPoly::Device { tag, .. } => Err(bad(format!(
+            HPolyOf::Device { tag, .. } => Err(bad(format!(
                 "H is a device handle tagged \"{tag}\", which this backend cannot read; \
                  it came from another backend's compute_h"
             ))),
@@ -309,13 +380,16 @@ impl HPoly {
 }
 
 /// The five MSM results, stages 5-9.
+pub type MsmOutputs = MsmOutputsOf<Bn254>;
+
+/// [`MsmOutputs`] on curve `C`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MsmOutputs {
-    pub a_g1: G1Projective,
-    pub b_g2: G2Projective,
-    pub b_g1: G1Projective,
-    pub l_g1: G1Projective,
-    pub h_g1: G1Projective,
+pub struct MsmOutputsOf<C: Curve> {
+    pub a_g1: C::G1,
+    pub b_g2: C::G2,
+    pub b_g1: C::G1,
+    pub l_g1: C::G1,
+    pub h_g1: C::G1,
 }
 
 /// Wall-clock for each stage group, filled in by the backend so `bench` can report the
@@ -368,19 +442,20 @@ impl MsmSplit {
     }
 }
 
-/// Creates [`PreparedCircuit`]s. One per accelerator.
-pub trait Backend: Send + Sync {
+/// Creates [`PreparedCircuit`]s. One per accelerator and curve; the default curve is
+/// BN254, so `dyn Backend` is a BN254 backend.
+pub trait Backend<C: Curve = Bn254>: Send + Sync {
     fn name(&self) -> &'static str;
     /// Witness-independent work: sort section 4 into CSR, build twiddles, and for a GPU
     /// backend upload every base vector and keep it resident. This is the whole of the
     /// "warm vs cold" distinction, and it is why a prover that calls this per proof
     /// measures its own key upload instead of its arithmetic.
-    fn prepare(&self, pk: ProvingKey) -> Result<Box<dyn PreparedCircuit>, ProveError>;
+    fn prepare(&self, pk: ProvingKeyOf<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError>;
 }
 
 /// A circuit whose witness-independent data is loaded and (on GPU) device-resident.
 /// Must be safe to call from multiple threads against the same instance.
-pub trait PreparedCircuit: Send + Sync {
+pub trait PreparedCircuit<C: Curve = Bn254>: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn n_vars(&self) -> usize;
     fn n_public(&self) -> usize;
@@ -394,20 +469,24 @@ pub trait PreparedCircuit: Send + Sync {
     /// Bulk storage (`coeffs` and the five query vectors) is backend-dependent and may
     /// be released after upload. This is not guaranteed to be a complete proving key
     /// reusable to prepare another backend; retain or reload the original key for that.
-    fn key(&self) -> &ProvingKey;
+    fn key(&self) -> &ProvingKeyOf<C>;
 
     /// Stages 0-4. Returns `H` evaluated on the coset, length `domain_size`.
-    fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly, ProveError>;
+    fn compute_h(
+        &self,
+        witness: &[C::ScalarField],
+        t: &mut StageTimings,
+    ) -> Result<HPolyOf<C>, ProveError>;
 
     /// Stages 5-9. `h` must be the value [`Self::compute_h`] returned on this same
     /// circuit; passing one from a different circuit is a caller error and backends are
     /// entitled to reject it.
     fn msms(
         &self,
-        witness: &[Fr],
-        h: &HPoly,
+        witness: &[C::ScalarField],
+        h: &HPolyOf<C>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError>;
+    ) -> Result<MsmOutputsOf<C>, ProveError>;
 
     /// Stages 0-9 in one call, which is the shape [`prove::prove`] drives.
     ///
@@ -418,7 +497,11 @@ pub trait PreparedCircuit: Send + Sync {
     /// MSMs into stage 9's idle capacity either way. So the default runs the two stage
     /// groups in sequence, and a backend that has somewhere concurrent to put stages 5-8
     /// overrides this; the Metal backend does, on its second command queue.
-    fn h_and_msms(&self, witness: &[Fr], t: &mut StageTimings) -> Result<MsmOutputs, ProveError> {
+    fn h_and_msms(
+        &self,
+        witness: &[C::ScalarField],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<C>, ProveError> {
         let h = stage!("stages 0-4 compute_h (generic)", self.compute_h(witness, t))?;
         stage!("stages 5-9 msms (generic)", self.msms(witness, &h, t))
     }
@@ -432,11 +515,11 @@ pub trait PreparedCircuit: Send + Sync {
     /// proving something else.
     fn h_and_msms_from_rows(
         &self,
-        witness: &[Fr],
-        a_rows: &[Fr],
-        b_rows: &[Fr],
+        witness: &[C::ScalarField],
+        a_rows: &[C::ScalarField],
+        b_rows: &[C::ScalarField],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputsOf<C>, ProveError> {
         let _ = (witness, a_rows, b_rows, t);
         Err(ProveError::Backend {
             backend: self.backend_name(),
@@ -450,8 +533,8 @@ pub trait PreparedCircuit: Send + Sync {
     /// implemented it: `None`, rather than a silent empty vector that would read as "H is
     /// fine" in a trace. Forcing the copy is the round trip [`HPoly`] exists to avoid, and
     /// [`crate::trace`] is the only caller.
-    fn h_to_host(&self, h: &HPoly) -> Option<Vec<Fr>> {
-        h.to_host().map(<[Fr]>::to_vec)
+    fn h_to_host(&self, h: &HPolyOf<C>) -> Option<Vec<C::ScalarField>> {
+        h.to_host().map(<[C::ScalarField]>::to_vec)
     }
 }
 

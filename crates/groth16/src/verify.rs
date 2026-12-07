@@ -4,15 +4,12 @@
 //! 4-pair multi-Miller loop with `A` negated so the check is `product == 1` and only one
 //! final exponentiation is needed.
 
-use crate::Proof;
+use crate::{Groth16Curve, ProofOf};
 use ark_ec::pairing::MillerLoopOutput;
 use rayon::prelude::*;
-use snarkrs_field::raw::RawFq;
 use snarkrs_field::*;
-use snarkrs_formats::VerifyingKey;
-use snarkrs_msm::glv;
-use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
-use std::sync::{Arc, Mutex};
+use snarkrs_formats::VerifyingKeyOf;
+use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -47,7 +44,11 @@ pub enum VerifyError {
 /// 3-pair one instead of failing it.
 ///
 /// A proof that verifies is malleable. See [`Proof`] for why that matters to the caller.
-pub fn verify(vk: &VerifyingKey, public: &[Fr], proof: &Proof) -> Result<(), VerifyError> {
+pub fn verify<C: Groth16Curve>(
+    vk: &VerifyingKeyOf<C>,
+    public: &[C::ScalarField],
+    proof: &ProofOf<C>,
+) -> Result<(), VerifyError> {
     vk.check_structure()?;
     checked_pairing(vk, public, proof)
 }
@@ -55,7 +56,11 @@ pub fn verify(vk: &VerifyingKey, public: &[Fr], proof: &Proof) -> Result<(), Ver
 /// [`check_proof`], then the pairing check, with `B`'s subgroup check run beside the Miller
 /// loops rather than before them. A proof that fails the points check is refused with that
 /// error whatever the pairing says.
-fn checked_pairing(vk: &VerifyingKey, public: &[Fr], proof: &Proof) -> Result<(), VerifyError> {
+fn checked_pairing<C: Groth16Curve>(
+    vk: &VerifyingKeyOf<C>,
+    public: &[C::ScalarField],
+    proof: &ProofOf<C>,
+) -> Result<(), VerifyError> {
     let (points, pairing) = rayon::join(
         || check_proof(proof),
         || verify_unchecked(vk, public, proof),
@@ -68,17 +73,17 @@ fn checked_pairing(vk: &VerifyingKey, public: &[Fr], proof: &Proof) -> Result<()
 /// delta_g2` refusal, see [`VerifyingKey::check_structure_allowing_unblinded`]. Benchmark
 /// only. Passing it proves nothing, since anyone can forge a proof against such a key; it
 /// still catches a proof the prover got wrong.
-pub fn verify_allowing_unblinded(
-    vk: &VerifyingKey,
-    public: &[Fr],
-    proof: &Proof,
+pub fn verify_allowing_unblinded<C: Groth16Curve>(
+    vk: &VerifyingKeyOf<C>,
+    public: &[C::ScalarField],
+    proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
     vk.check_structure_allowing_unblinded()?;
     checked_pairing(vk, public, proof)
 }
 
 /// The three proof elements, checked as [`verify`] documents.
-pub fn check_proof(proof: &Proof) -> Result<(), VerifyError> {
+pub fn check_proof<C: Curve>(proof: &ProofOf<C>) -> Result<(), VerifyError> {
     let bad = |what| Err(VerifyError::InvalidProof(what));
     if proof.a.infinity {
         return bad("A is the point at infinity");
@@ -89,8 +94,8 @@ pub fn check_proof(proof: &Proof) -> Result<(), VerifyError> {
     if proof.c.infinity {
         return bad("C is the point at infinity");
     }
-    // BN254 G1 has cofactor 1, so on the curve is in the subgroup there. The subgroup call
-    // stays on A and C anyway so the check survives a change of curve.
+    // BN254 G1 has cofactor 1, so on the curve is in the subgroup there. BLS12-381's G1
+    // does not, and there the subgroup calls on A and C do real work.
     if !(proof.a.is_on_curve() && proof.a.is_in_correct_subgroup_assuming_on_curve()) {
         return bad("A is not a valid G1 point");
     }
@@ -110,10 +115,10 @@ pub fn check_proof(proof: &Proof) -> Result<(), VerifyError> {
 /// off-subgroup `B` returns `false` today rather than accepting, but that is a property
 /// of BN254 and of arkworks' arithmetic, not something this signature promises. A key
 /// with every pair degenerate makes it accept everything.
-pub fn verify_unchecked(
-    vk: &VerifyingKey,
-    public: &[Fr],
-    proof: &Proof,
+pub fn verify_unchecked<C: Groth16Curve>(
+    vk: &VerifyingKeyOf<C>,
+    public: &[C::ScalarField],
+    proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
     let l_bar = aggregate_public(vk, public)?;
 
@@ -122,13 +127,13 @@ pub fn verify_unchecked(
     // unwraps the exponentiation: it is `None` when the loop's output is zero, which only
     // degenerate input reaches, and here that input is the caller's. The output group is
     // written additively, so "the product is 1" is "the sum is 0".
-    let mlo = miller_loop([
+    let mlo = miller_loop::<C>([
         (-proof.a, proof.b),
         (vk.alpha_g1, vk.beta_g2),
         (l_bar.into_affine(), vk.gamma_g2),
         (proof.c, vk.delta_g2),
     ]);
-    match Bn254::final_exponentiation(mlo) {
+    match C::final_exponentiation(mlo) {
         Some(result) if result.is_zero() => Ok(()),
         _ => Err(VerifyError::PairingFailed),
     }
@@ -137,25 +142,29 @@ pub fn verify_unchecked(
 /// [`verify`] for a prover checking its own proofs: the same checks, with the pairing's
 /// key-only parts taken from a per-process cache of the last few keys rather than
 /// recomputed on every call. The first call on a key pays for building its entry.
-pub fn verify_cached(vk: &VerifyingKey, public: &[Fr], proof: &Proof) -> Result<(), VerifyError> {
+pub fn verify_cached<C: Groth16Curve>(
+    vk: &VerifyingKeyOf<C>,
+    public: &[C::ScalarField],
+    proof: &ProofOf<C>,
+) -> Result<(), VerifyError> {
     vk.check_structure()?;
     checked_pairing_cached(vk, public, proof)
 }
 
 /// [`verify_allowing_unblinded`] with the cache of [`verify_cached`].
-pub fn verify_allowing_unblinded_cached(
-    vk: &VerifyingKey,
-    public: &[Fr],
-    proof: &Proof,
+pub fn verify_allowing_unblinded_cached<C: Groth16Curve>(
+    vk: &VerifyingKeyOf<C>,
+    public: &[C::ScalarField],
+    proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
     vk.check_structure_allowing_unblinded()?;
     checked_pairing_cached(vk, public, proof)
 }
 
-fn checked_pairing_cached(
-    vk: &VerifyingKey,
-    public: &[Fr],
-    proof: &Proof,
+fn checked_pairing_cached<C: Groth16Curve>(
+    vk: &VerifyingKeyOf<C>,
+    public: &[C::ScalarField],
+    proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
     let (points, pairing) = rayon::join(
         || check_proof(proof),
@@ -169,9 +178,9 @@ fn checked_pairing_cached(
             ];
             let mlo = pairs
                 .into_par_iter()
-                .map(|(p, q)| Bn254::multi_miller_loop([p], [q]).0)
-                .reduce(<Bn254 as Pairing>::TargetField::one, |x, y| x * y);
-            match Bn254::final_exponentiation(MillerLoopOutput(mlo * pvk.alpha_beta)) {
+                .map(|(p, q)| C::multi_miller_loop([p], [q]).0)
+                .reduce(C::TargetField::one, |x, y| x * y);
+            match C::final_exponentiation(MillerLoopOutput(mlo * pvk.alpha_beta)) {
                 Some(result) if result.is_zero() => Ok(()),
                 _ => Err(VerifyError::PairingFailed),
             }
@@ -182,23 +191,24 @@ fn checked_pairing_cached(
 }
 
 /// The parts of the pairing check that depend on the key alone: `alpha`'s pair through the
-/// Miller loop, and the line coefficients of `gamma` and `delta`.
-struct PreparedKey {
-    points: (G1Affine, G2Affine, G2Affine, G2Affine),
-    alpha_beta: <Bn254 as Pairing>::TargetField,
-    gamma: <Bn254 as Pairing>::G2Prepared,
-    delta: <Bn254 as Pairing>::G2Prepared,
+/// Miller loop, and the line coefficients of `gamma` and `delta`. Opaque; public only so
+/// [`Groth16Curve::prepared_keys`] can name it.
+pub struct PreparedKey<C: Pairing> {
+    points: (C::G1Affine, C::G2Affine, C::G2Affine, C::G2Affine),
+    alpha_beta: C::TargetField,
+    gamma: C::G2Prepared,
+    delta: C::G2Prepared,
 }
 
-/// Keys proved against in this process, most recent last. A prover holds a handful of
-/// circuits at most, and a lookup is four point compares.
-static PREPARED: Mutex<Vec<Arc<PreparedKey>>> = Mutex::new(Vec::new());
+/// Keys proved against in this process per curve, most recent last, in
+/// [`Groth16Curve::prepared_keys`]. A prover holds a handful of circuits at most, and a
+/// lookup is four point compares.
 const PREPARED_KEYS: usize = 8;
 
-impl PreparedKey {
-    fn cached(vk: &VerifyingKey) -> Arc<Self> {
+impl<C: Groth16Curve> PreparedKey<C> {
+    fn cached(vk: &VerifyingKeyOf<C>) -> Arc<Self> {
         let points = (vk.alpha_g1, vk.beta_g2, vk.gamma_g2, vk.delta_g2);
-        let found = PREPARED
+        let found = C::prepared_keys()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -211,11 +221,11 @@ impl PreparedKey {
         // which is cheaper than serialising every other key's lookup behind one.
         let k = Arc::new(Self {
             points,
-            alpha_beta: Bn254::multi_miller_loop([vk.alpha_g1], [vk.beta_g2]).0,
+            alpha_beta: C::multi_miller_loop([vk.alpha_g1], [vk.beta_g2]).0,
             gamma: vk.gamma_g2.into(),
             delta: vk.delta_g2.into(),
         });
-        let mut cache = PREPARED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = C::prepared_keys().lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() == PREPARED_KEYS {
             cache.remove(0);
         }
@@ -227,18 +237,21 @@ impl PreparedKey {
 /// The Miller loop over `pairs`, one pair per thread. Its output is a product over the
 /// pairs, so the per-pair loops multiplied together are the element `multi_miller_loop`
 /// returns for all four: 0.34 ms on the M2 Max where the 4-pair loop is 0.75.
-fn miller_loop(pairs: [(G1Affine, G2Affine); 4]) -> MillerLoopOutput<Bn254> {
+fn miller_loop<C: Pairing>(pairs: [(C::G1Affine, C::G2Affine); 4]) -> MillerLoopOutput<C> {
     MillerLoopOutput(
         pairs
             .into_par_iter()
-            .map(|(p, q)| Bn254::multi_miller_loop([p], [q]).0)
-            .reduce(<Bn254 as Pairing>::TargetField::one, |x, y| x * y),
+            .map(|(p, q)| C::multi_miller_loop([p], [q]).0)
+            .reduce(C::TargetField::one, |x, y| x * y),
     )
 }
 
 /// Aggregate the public inputs: `L_bar = sum_i w_i * IC[i]`. An MSM over `n_public + 1`
 /// points, small enough that one scalar multiplication per point is the right choice.
-pub fn aggregate_public(vk: &VerifyingKey, public: &[Fr]) -> Result<G1Projective, VerifyError> {
+pub fn aggregate_public<C: Groth16Curve>(
+    vk: &VerifyingKeyOf<C>,
+    public: &[C::ScalarField],
+) -> Result<C::G1, VerifyError> {
     // `VerifyingKey`'s fields are public, so a key reaching here need not have come through
     // `from_json`: it can be built by hand or over FFI. An empty `ic` has no constant-wire
     // point, and `saturating_sub` would quietly turn that into "expects zero public inputs"
@@ -256,22 +269,15 @@ pub fn aggregate_public(vk: &VerifyingKey, public: &[Fr]) -> Result<G1Projective
         });
     }
 
-    // GLV on raw limbs: arkworks' affine multiply is double-and-add over all 254 bits.
-    let mut acc = Xyzz::<RawFq>::ZERO;
-    if !vk.ic[0].infinity {
-        let (x, y) = <g1::Config as RawCurve>::raw_xy(&vk.ic[0]);
-        acc.madd(x, y);
-    }
-    for (point, scalar) in vk.ic[1..].iter().zip(public) {
-        acc.add_assign(&glv::mul_affine(point, scalar));
-    }
-    Ok(to_projective::<g1::Config>(&acc))
+    Ok(C::aggregate_ic(&vk.ic, public))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Proof;
     use snarkrs_field::{G1Affine, G2Affine};
+    use snarkrs_formats::VerifyingKey;
 
     /// `VerifyingKey`'s fields are public, so this crate cannot assume a key came through
     /// `snarkrs-formats`'s JSON reader. A hand-built key with an empty `ic` used to reach
@@ -320,7 +326,10 @@ mod tests {
             ],
         ] {
             let (a, b): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
-            assert_eq!(miller_loop(pairs).0, Bn254::multi_miller_loop(a, b).0);
+            assert_eq!(
+                miller_loop::<Bn254>(pairs).0,
+                Bn254::multi_miller_loop(a, b).0
+            );
         }
     }
 

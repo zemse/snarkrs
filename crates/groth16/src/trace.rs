@@ -35,7 +35,7 @@
 //! need to be: the two sides of this comparison are two runs of our own code, not an
 //! adversary, and the alternative was a dependency this workspace does not otherwise have.
 
-use crate::{MsmOutputs, Proof};
+use crate::{MsmOutputsOf, ProofOf};
 use snarkrs_field::*;
 
 /// Stage 10's `r`, pinned. An arbitrary constant, and arbitrary is the point: a value with
@@ -53,7 +53,13 @@ pub const H_CHUNKS: usize = 64;
 /// The fixed blinders. See the module docs for why this is not an argument someone can reach
 /// for by accident.
 pub fn blinders() -> (Fr, Fr) {
-    (Fr::from(TRACE_R), Fr::from(TRACE_S))
+    blinders_of()
+}
+
+/// [`blinders`] in any scalar field. Both constants are below every modulus, so the
+/// integers are the same on every curve.
+pub fn blinders_of<F: PrimeField>() -> (F, F) {
+    (F::from(TRACE_R), F::from(TRACE_S))
 }
 
 /// FNV-1a 64 over the canonical little-endian bytes of a run of field elements.
@@ -61,7 +67,7 @@ pub fn blinders() -> (Fr, Fr) {
 /// `into_bigint` rather than the in-memory representation, because the CPU backend keeps `Fr`
 /// in Montgomery form and a GPU backend that read its buffer back in standard form would
 /// disagree with it over values that are equal.
-fn digest_fr(xs: &[Fr]) -> u64 {
+fn digest_fr<F: PrimeField>(xs: &[F]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for x in xs {
         for b in x.into_bigint().to_bytes_le() {
@@ -97,21 +103,21 @@ impl Trace {
     /// an `Option` rather than forcing every caller to pay for it: without it the trace still
     /// carries `h_g1`, which is a digest of the same data through the MSM.
     #[allow(clippy::too_many_arguments)]
-    pub fn build(
+    pub fn build<C: Curve>(
         backend: &'static str,
         n_vars: usize,
         n_public: usize,
         domain_size: usize,
-        witness: &[Fr],
-        h: Option<&[Fr]>,
-        m: &MsmOutputs,
-        proof: &Proof,
+        witness: &[C::ScalarField],
+        h: Option<&[C::ScalarField]>,
+        m: &MsmOutputsOf<C>,
+        proof: &ProofOf<C>,
     ) -> Self {
         // `.min` alone still panics on an empty witness: the range becomes `1..0`, and a
         // slice range whose start runs past its end is not empty, it is out of bounds.
         let end = (n_public + 1).min(witness.len());
         let public = witness.get(1..end).unwrap_or(&[]);
-        let (r, s) = blinders();
+        let (r, s) = blinders_of::<C::ScalarField>();
 
         let shape = vec![
             Row {
@@ -163,35 +169,35 @@ impl Trace {
             },
             Row {
                 name: "msm_a_g1",
-                value: g1(m.a_g1),
+                value: g1::<C>(m.a_g1),
             },
             Row {
                 name: "msm_b_g2",
-                value: g2(m.b_g2),
+                value: g2::<C>(m.b_g2),
             },
             Row {
                 name: "msm_b_g1",
-                value: g1(m.b_g1),
+                value: g1::<C>(m.b_g1),
             },
             Row {
                 name: "msm_l_g1",
-                value: g1(m.l_g1),
+                value: g1::<C>(m.l_g1),
             },
             Row {
                 name: "msm_h_g1",
-                value: g1(m.h_g1),
+                value: g1::<C>(m.h_g1),
             },
             Row {
                 name: "proof_a",
-                value: affine1(&proof.a),
+                value: affine1::<C>(&proof.a),
             },
             Row {
                 name: "proof_b",
-                value: affine2(&proof.b),
+                value: affine2::<C>(&proof.b),
             },
             Row {
                 name: "proof_c",
-                value: affine1(&proof.c),
+                value: affine1::<C>(&proof.c),
             },
         ];
 
@@ -295,7 +301,7 @@ pub fn diff(a: &Trace, b: &Trace) -> Vec<(String, String, String)> {
     out
 }
 
-fn chunk_digests(h: &[Fr]) -> Vec<u64> {
+fn chunk_digests<F: PrimeField>(h: &[F]) -> Vec<u64> {
     if h.is_empty() {
         return Vec::new();
     }
@@ -319,22 +325,22 @@ fn quote(v: &str) -> String {
     format!("\"{}\"", v.replace('"', "'"))
 }
 
-fn g1(p: G1Projective) -> String {
-    affine1(&p.into_affine())
+fn g1<C: Curve>(p: C::G1) -> String {
+    affine1::<C>(&p.into_affine())
 }
 
-fn g2(p: G2Projective) -> String {
-    affine2(&p.into_affine())
+fn g2<C: Curve>(p: C::G2) -> String {
+    affine2::<C>(&p.into_affine())
 }
 
-fn affine1(p: &G1Affine) -> String {
+fn affine1<C: Curve>(p: &C::G1Affine) -> String {
     match p.xy() {
         Some((x, y)) => format!("{} {}", crate::json::dec(x), crate::json::dec(y)),
         None => "infinity".into(),
     }
 }
 
-fn affine2(p: &G2Affine) -> String {
+fn affine2<C: Curve>(p: &C::G2Affine) -> String {
     match p.xy() {
         Some((x, y)) => format!(
             "{} {} {} {}",

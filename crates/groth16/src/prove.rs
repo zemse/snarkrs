@@ -5,9 +5,9 @@
 // on every other target, so nothing native changes.
 use web_time::Instant;
 
-use crate::{MsmOutputs, PreparedCircuit, Proof, ProveError, StageTimings};
+use crate::{Groth16Curve, MsmOutputsOf, PreparedCircuit, ProofOf, ProveError, StageTimings};
 use snarkrs_field::*;
-use snarkrs_formats::ProvingKey;
+use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
 
 /// Full proof: stages 0-11, then a check of the result. `rng` supplies the
 /// zero-knowledge blinders `r` and `s`.
@@ -31,12 +31,12 @@ use snarkrs_formats::ProvingKey;
 ///   ptau.
 ///
 /// [`prove_unchecked`] skips the check.
-pub fn prove<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
+pub fn prove<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
     rng: &mut R,
     timings: &mut StageTimings,
-) -> Result<Proof, ProveError> {
+) -> Result<ProofOf<C>, ProveError> {
     prove_then(circuit, witness, rng, timings, crate::verify::verify_cached)
 }
 
@@ -45,12 +45,15 @@ pub fn prove<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
 /// `ProvingKey::load_allowing_unblinded`. Benchmark only: it times the same work as
 /// [`prove`] on a published key with no phase-2 contribution, which [`prove`] refuses
 /// because anyone can forge a proof against it.
-pub fn prove_allowing_unblinded<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
+pub fn prove_allowing_unblinded<
+    C: Groth16Curve,
+    R: ark_std::rand::RngCore + ark_std::rand::CryptoRng,
+>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
     rng: &mut R,
     timings: &mut StageTimings,
-) -> Result<Proof, ProveError> {
+) -> Result<ProofOf<C>, ProveError> {
     prove_then(
         circuit,
         witness,
@@ -60,29 +63,32 @@ pub fn prove_allowing_unblinded<R: ark_std::rand::RngCore + ark_std::rand::Crypt
     )
 }
 
-type Check =
-    fn(&snarkrs_formats::VerifyingKey, &[Fr], &Proof) -> Result<(), crate::verify::VerifyError>;
+type Check<C> = fn(
+    &VerifyingKeyOf<C>,
+    &[<C as Pairing>::ScalarField],
+    &ProofOf<C>,
+) -> Result<(), crate::verify::VerifyError>;
 
-fn prove_then<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
+fn prove_then<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
     rng: &mut R,
     timings: &mut StageTimings,
-    check: Check,
-) -> Result<Proof, ProveError> {
+    check: Check<C>,
+) -> Result<ProofOf<C>, ProveError> {
     let proof = prove_unchecked(circuit, witness, rng, timings)?;
     self_verify(circuit, witness, proof, timings, check)
 }
 
 /// The check [`prove`] makes of its result, once stages 0 to 11 have refused a witness of
 /// the wrong length.
-fn self_verify(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
-    proof: Proof,
+fn self_verify<C: Groth16Curve>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
+    proof: ProofOf<C>,
     timings: &mut StageTimings,
-    check: Check,
-) -> Result<Proof, ProveError> {
+    check: Check<C>,
+) -> Result<ProofOf<C>, ProveError> {
     let public = &witness[1..=circuit.n_public()];
     let start = Instant::now();
     let checked = check(&circuit.key().vk, public, &proof);
@@ -99,14 +105,14 @@ fn self_verify(
 /// The rows are not checked against `witness` here, and do not need to be: a proof whose
 /// H came from rows that are not this witness's does not verify, so the check of the result
 /// refuses it like any other wrong proof.
-pub fn prove_from_rows<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
-    a_rows: &[Fr],
-    b_rows: &[Fr],
+pub fn prove_from_rows<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
+    a_rows: &[C::ScalarField],
+    b_rows: &[C::ScalarField],
     rng: &mut R,
     timings: &mut StageTimings,
-) -> Result<Proof, ProveError> {
+) -> Result<ProofOf<C>, ProveError> {
     let (r, s) = sample_blinders(rng)?;
     let proof = blinded_with(circuit, witness, r, s, timings, |t| {
         circuit.h_and_msms_from_rows(witness, a_rows, b_rows, t)
@@ -123,12 +129,12 @@ pub fn prove_from_rows<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
 /// [`prove`] without the check of the result. For a benchmark that verifies outside its
 /// timed region, or a caller that verifies the proof itself. A key that is not trusted
 /// should never reach this function: see [`prove`] for what the check is guarding.
-pub fn prove_unchecked<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
+pub fn prove_unchecked<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
     rng: &mut R,
     timings: &mut StageTimings,
-) -> Result<Proof, ProveError> {
+) -> Result<ProofOf<C>, ProveError> {
     let (r, s) = sample_blinders(rng)?;
     prove_blinded(circuit, witness, r, s, timings)
 }
@@ -141,11 +147,11 @@ pub fn prove_unchecked<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
 /// gets through, and that is exactly what the tests here do. What this can catch is the
 /// broken case: a CSPRNG gives zero with probability 2^-254 a draw, and `r = s = 0` is an
 /// unblinded proof that still verifies, so no later check would see it.
-fn sample_blinders<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
+fn sample_blinders<F: PrimeField, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     rng: &mut R,
-) -> Result<(Fr, Fr), ProveError> {
-    let r = Fr::rand(rng);
-    let s = Fr::rand(rng);
+) -> Result<(F, F), ProveError> {
+    let r = F::rand(rng);
+    let s = F::rand(rng);
     if r.is_zero() || s.is_zero() {
         return Err(ProveError::ZeroBlinder);
     }
@@ -179,24 +185,24 @@ fn refuse_if_unoptimized() -> Result<(), ProveError> {
 /// release build of the CLI, the browser prover or a library consumer that did not ask for
 /// it can reach this.
 #[cfg(any(test, feature = "deterministic-blinders"))]
-pub fn prove_with_blinders(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
-    r: Fr,
-    s: Fr,
+pub fn prove_with_blinders<C: Groth16Curve>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
+    r: C::ScalarField,
+    s: C::ScalarField,
     timings: &mut StageTimings,
-) -> Result<Proof, ProveError> {
+) -> Result<ProofOf<C>, ProveError> {
     prove_blinded(circuit, witness, r, s, timings)
 }
 
 /// Stages 0 to 11 with blinders already drawn. The one body behind both public entry points.
-fn prove_blinded(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
-    r: Fr,
-    s: Fr,
+fn prove_blinded<C: Groth16Curve>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
+    r: C::ScalarField,
+    s: C::ScalarField,
     timings: &mut StageTimings,
-) -> Result<Proof, ProveError> {
+) -> Result<ProofOf<C>, ProveError> {
     blinded_with(circuit, witness, r, s, timings, |t| {
         circuit.h_and_msms(witness, t)
     })
@@ -204,14 +210,14 @@ fn prove_blinded(
 
 /// [`prove_blinded`] with stages 0 to 9 passed in, so the rows path shares every step
 /// around them.
-fn blinded_with(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
-    r: Fr,
-    s: Fr,
+fn blinded_with<C: Groth16Curve>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
+    r: C::ScalarField,
+    s: C::ScalarField,
     timings: &mut StageTimings,
-    stages: impl FnOnce(&mut StageTimings) -> Result<MsmOutputs, ProveError>,
-) -> Result<Proof, ProveError> {
+    stages: impl FnOnce(&mut StageTimings) -> Result<MsmOutputsOf<C>, ProveError>,
+) -> Result<ProofOf<C>, ProveError> {
     refuse_if_unoptimized()?;
     check_witness_shape(circuit, witness)?;
     // One call for stages 0-9 rather than `compute_h` then `msms`: only stage 9 needs
@@ -244,12 +250,12 @@ fn blinded_with(
 /// Synchronous, so the GPU backends reach it only through their blocking `PreparedCircuit`
 /// impl. The browser prover cannot use it at all and assembles the same `Trace` itself, for
 /// the same reason [`assemble`] is public: every WebGPU readback is asynchronous.
-pub fn prove_trace(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
+pub fn prove_trace<C: Groth16Curve>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
     timings: &mut StageTimings,
 ) -> Result<crate::trace::Trace, ProveError> {
-    let (r, s) = crate::trace::blinders();
+    let (r, s) = crate::trace::blinders_of();
     let h = circuit.compute_h(witness, timings)?;
     let m = circuit.msms(witness, &h, timings)?;
     let proof = assemble_with(circuit.key(), &m, r, s, timings);
@@ -275,7 +281,10 @@ pub fn prove_trace(
 /// QAP row is written against `w[0] = 1`, so anything else is a full proof's work for a
 /// proof that cannot verify. `Witness::load` already refuses it, which covers the CLI and
 /// not an in-process or FFI caller.
-fn check_witness_shape(circuit: &dyn PreparedCircuit, witness: &[Fr]) -> Result<(), ProveError> {
+fn check_witness_shape<C: Curve>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
+) -> Result<(), ProveError> {
     if witness.len() != circuit.n_vars() {
         return Err(ProveError::WitnessLength {
             got: witness.len(),
@@ -294,12 +303,12 @@ fn check_witness_shape(circuit: &dyn PreparedCircuit, witness: &[Fr]) -> Result<
 /// thread and the cheap half goes to a thread of its own. See [`prove_blinded`] for
 /// why a rayon worker is the wrong place for the blocking half.
 #[cfg(not(target_family = "wasm"))]
-fn spawn_terms<T: Send>(
-    pk: &ProvingKey,
-    r: Fr,
-    s: Fr,
+fn spawn_terms<C: Curve, T: Send>(
+    pk: &ProvingKeyOf<C>,
+    r: C::ScalarField,
+    s: C::ScalarField,
     stages: impl FnOnce() -> T,
-) -> (T, BlinderTerms) {
+) -> (T, BlinderTerms<C>) {
     std::thread::scope(|sc| {
         let terms = sc.spawn(|| BlinderTerms::new(pk, r, s));
         let out = stages();
@@ -316,7 +325,12 @@ fn spawn_terms<T: Send>(
 /// they were always computed. The browser prover does not reach this function at all: it
 /// drives the stages itself and calls [`assemble`].
 #[cfg(target_family = "wasm")]
-fn spawn_terms<T>(pk: &ProvingKey, r: Fr, s: Fr, stages: impl FnOnce() -> T) -> (T, BlinderTerms) {
+fn spawn_terms<C: Curve, T>(
+    pk: &ProvingKeyOf<C>,
+    r: C::ScalarField,
+    s: C::ScalarField,
+    stages: impl FnOnce() -> T,
+) -> (T, BlinderTerms<C>) {
     let out = stages();
     (out, BlinderTerms::new(pk, r, s))
 }
@@ -328,17 +342,17 @@ fn spawn_terms<T>(pk: &ProvingKey, r: Fr, s: Fr, stages: impl FnOnce() -> T) -> 
 /// these four are about 70% of stage 11's scalar arithmetic. `r` and `s` travel with the
 /// products so the combination cannot be handed terms built from different blinders than
 /// the ones it goes on to multiply by.
-struct BlinderTerms {
-    r: Fr,
-    s: Fr,
-    delta_g1_r: G1Projective,
-    delta_g1_s: G1Projective,
-    delta_g1_rs: G1Projective,
-    delta_g2_s: G2Projective,
+struct BlinderTerms<C: Curve> {
+    r: C::ScalarField,
+    s: C::ScalarField,
+    delta_g1_r: C::G1,
+    delta_g1_s: C::G1,
+    delta_g1_rs: C::G1,
+    delta_g2_s: C::G2,
 }
 
-impl BlinderTerms {
-    fn new(pk: &ProvingKey, r: Fr, s: Fr) -> Self {
+impl<C: Curve> BlinderTerms<C> {
+    fn new(pk: &ProvingKeyOf<C>, r: C::ScalarField, s: C::ScalarField) -> Self {
         stage!("s11 blind terms (4 scalar multiplications)", {
             Self {
                 r,
@@ -361,30 +375,34 @@ impl BlinderTerms {
 /// lines into that crate instead is how a transcription error gets into one backend and not
 /// the other, and the one term that invites it is `s * pi_a`: that is the *blinded* A, not
 /// the raw MSM.
-pub fn assemble<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
-    pk: &ProvingKey,
-    m: &MsmOutputs,
+pub fn assemble<C: Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
+    pk: &ProvingKeyOf<C>,
+    m: &MsmOutputsOf<C>,
     rng: &mut R,
     timings: &mut StageTimings,
-) -> Result<Proof, ProveError> {
+) -> Result<ProofOf<C>, ProveError> {
     let (r, s) = sample_blinders(rng)?;
     Ok(assemble_with(pk, m, r, s, timings))
 }
 
 /// [`assemble`] with [`crate::trace::blinders`], for a trace: the proof it returns is one
 /// nobody may publish, for the reasons [`prove_trace`] gives.
-pub fn assemble_trace(pk: &ProvingKey, m: &MsmOutputs, timings: &mut StageTimings) -> Proof {
-    let (r, s) = crate::trace::blinders();
+pub fn assemble_trace<C: Curve>(
+    pk: &ProvingKeyOf<C>,
+    m: &MsmOutputsOf<C>,
+    timings: &mut StageTimings,
+) -> ProofOf<C> {
+    let (r, s) = crate::trace::blinders_of();
     assemble_with(pk, m, r, s, timings)
 }
 
-fn assemble_with(
-    pk: &ProvingKey,
-    m: &MsmOutputs,
-    r: Fr,
-    s: Fr,
+fn assemble_with<C: Curve>(
+    pk: &ProvingKeyOf<C>,
+    m: &MsmOutputsOf<C>,
+    r: C::ScalarField,
+    s: C::ScalarField,
     timings: &mut StageTimings,
-) -> Proof {
+) -> ProofOf<C> {
     let start = Instant::now();
     let terms = BlinderTerms::new(pk, r, s);
     timings.assemble_us += start.elapsed().as_micros() as u64;
@@ -394,12 +412,12 @@ fn assemble_with(
 /// The combination half of stage 11. This is the one copy of the algebra: [`assemble_with`]
 /// and [`prove_blinded`] differ only in when [`BlinderTerms`] gets computed, never in
 /// what is combined.
-fn assemble_from_terms(
-    pk: &ProvingKey,
-    m: &MsmOutputs,
-    terms: &BlinderTerms,
+fn assemble_from_terms<C: Curve>(
+    pk: &ProvingKeyOf<C>,
+    m: &MsmOutputsOf<C>,
+    terms: &BlinderTerms<C>,
     timings: &mut StageTimings,
-) -> Proof {
+) -> ProofOf<C> {
     let start = Instant::now();
     let (r, s) = (terms.r, terms.s);
 
@@ -422,13 +440,13 @@ fn assemble_from_terms(
     // Two batch normalisations rather than three separate inversions.
     let (g1, g2) = stage!("s11 normalise (2 batch inversions)", {
         (
-            G1Projective::normalize_batch(&[pi_a, pi_c]),
-            G2Projective::normalize_batch(&[pi_b]),
+            C::G1::normalize_batch(&[pi_a, pi_c]),
+            C::G2::normalize_batch(&[pi_b]),
         )
     });
     timings.assemble_us += start.elapsed().as_micros() as u64;
 
-    Proof {
+    ProofOf {
         a: g1[0],
         b: g2[0],
         c: g1[1],
@@ -447,7 +465,7 @@ mod tests {
     use super::*;
     use crate::cpu::CpuBackend;
     use crate::verify::{aggregate_public, verify, VerifyError};
-    use crate::Backend;
+    use crate::{Backend, Proof};
     use ark_std::rand::{rngs::StdRng, SeedableRng};
     use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
     use std::path::{Path, PathBuf};

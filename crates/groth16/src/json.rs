@@ -29,7 +29,7 @@
 //! `anyhow` does not appear here. A library that returns `anyhow::Error` forces the choice on
 //! everything downstream, and `snarkrs-wgpu`'s wasm entry point turns errors into `JsError`.
 
-use crate::Proof;
+use crate::{Proof, ProofOf};
 use num_bigint::BigUint;
 use serde_json::Value;
 use snarkrs_field::*;
@@ -76,7 +76,7 @@ fn elements<'a>(v: &'a Value, n: usize, what: &str) -> Result<&'a [Value], JsonE
     Ok(a)
 }
 
-fn g1_string(p: &G1Affine) -> String {
+fn g1_string<C: Curve>(p: &C::G1Affine) -> String {
     if p.infinity {
         // ffjavascript's zero is [0, 1, 0]. A real proof never contains it, but writing
         // the affine (0, 0) here would be a point that is not on the curve.
@@ -86,38 +86,47 @@ fn g1_string(p: &G1Affine) -> String {
     }
 }
 
-fn fq2_string(x: &Fq2) -> String {
+fn fq2_string<C: Curve>(x: &ark_ff::Fp2<C::Fq2Config>) -> String {
     format!("[\"{}\",\"{}\"]", dec(x.c0), dec(x.c1))
 }
 
-fn g2_string(p: &G2Affine) -> String {
+fn g2_string<C: Curve>(p: &C::G2Affine) -> String {
     if p.infinity {
         r#"[["0","0"],["1","0"],["0","0"]]"#.to_string()
     } else {
-        format!("[{},{},[\"1\",\"0\"]]", fq2_string(&p.x), fq2_string(&p.y))
+        format!(
+            "[{},{},[\"1\",\"0\"]]",
+            fq2_string::<C>(&p.x),
+            fq2_string::<C>(&p.y)
+        )
     }
 }
 
 /// `proof.json` in snarkjs' key order. Written by hand rather than through `serde_json`
 /// because `serde_json`'s default map is sorted, which would emit `curve` first and make
 /// a diff against snarkjs' own output unreadable. The bytes are still ordinary JSON.
-pub fn proof_to_string(p: &Proof) -> String {
+pub fn proof_to_string<C: Curve>(p: &ProofOf<C>) -> String {
     format!(
-        "{{\n \"pi_a\": {},\n \"pi_b\": {},\n \"pi_c\": {},\n \"protocol\": \"groth16\",\n \"curve\": \"bn128\"\n}}\n",
-        g1_string(&p.a),
-        g2_string(&p.b),
-        g1_string(&p.c),
+        "{{\n \"pi_a\": {},\n \"pi_b\": {},\n \"pi_c\": {},\n \"protocol\": \"groth16\",\n \"curve\": \"{}\"\n}}\n",
+        g1_string::<C>(&p.a),
+        g2_string::<C>(&p.b),
+        g1_string::<C>(&p.c),
+        C::ID.snarkjs_name(),
     )
 }
 
 /// `public.json`: a flat array of decimal strings, one per public signal.
-pub fn public_to_string(public: &[Fr]) -> String {
+pub fn public_to_string<F: PrimeField>(public: &[F]) -> String {
     let items: Vec<String> = public.iter().map(|x| format!("\"{}\"", dec(*x))).collect();
     format!("[\n {}\n]\n", items.join(",\n "))
 }
 
-fn checked_g1(x: Fq, y: Fq, what: &str) -> Result<G1Affine, JsonError> {
-    let p = G1Affine::new_unchecked(x, y);
+fn checked_g1<C: Curve>(
+    x: C::BaseField,
+    y: C::BaseField,
+    what: &str,
+) -> Result<C::G1Affine, JsonError> {
+    let p = C::G1Affine::new_unchecked(x, y);
     if !p.is_on_curve() {
         return err(format!("{what}: point is not on the curve"));
     }
@@ -127,12 +136,16 @@ fn checked_g1(x: Fq, y: Fq, what: &str) -> Result<G1Affine, JsonError> {
     Ok(p)
 }
 
-fn checked_g2(x: Fq2, y: Fq2, what: &str) -> Result<G2Affine, JsonError> {
-    let p = G2Affine::new_unchecked(x, y);
+fn checked_g2<C: Curve>(
+    x: ark_ff::Fp2<C::Fq2Config>,
+    y: ark_ff::Fp2<C::Fq2Config>,
+    what: &str,
+) -> Result<C::G2Affine, JsonError> {
+    let p = C::G2Affine::new_unchecked(x, y);
     if !p.is_on_curve() {
         return err(format!("{what}: point is not on the curve"));
     }
-    // G2 over BN254 has a large cofactor, so this check is doing real work here: an
+    // G2 has a large cofactor on both curves, so this check is doing real work here: an
     // attacker-supplied off-subgroup B would otherwise reach the Miller loop.
     if !p.is_in_correct_subgroup_assuming_on_curve() {
         return err(format!("{what}: point is not in the prime-order subgroup"));
@@ -148,13 +161,18 @@ fn checked_g2(x: Fq2, y: Fq2, what: &str) -> Result<G2Affine, JsonError> {
 /// accepted `pi_a`, and it divided through by any other nonzero `z`, which gave every
 /// proof about 2^254 accepted encodings. Neither is anything snarkjs writes.
 pub fn read_g1(v: &Value, what: &str) -> Result<G1Affine, JsonError> {
+    read_g1_of::<Bn254>(v, what)
+}
+
+/// [`read_g1`] on any curve.
+pub fn read_g1_of<C: Curve>(v: &Value, what: &str) -> Result<C::G1Affine, JsonError> {
     let a = elements(v, 3, what)?;
-    let x: Fq = parse_field(&a[0], what)?;
-    let y: Fq = parse_field(&a[1], what)?;
-    let z: Fq = parse_field(&a[2], what)?;
+    let x: C::BaseField = parse_field(&a[0], what)?;
+    let y: C::BaseField = parse_field(&a[1], what)?;
+    let z: C::BaseField = parse_field(&a[2], what)?;
     if z.is_zero() {
         if x.is_zero() && y.is_one() {
-            return Ok(G1Affine::identity());
+            return Ok(C::G1Affine::identity());
         }
         return err(format!(
             "{what}: z = 0 but (x, y) is not ffjavascript's (0, 1)"
@@ -163,12 +181,12 @@ pub fn read_g1(v: &Value, what: &str) -> Result<G1Affine, JsonError> {
     if !z.is_one() {
         return err(format!("{what}: z = {}, expected 1", dec(z)));
     }
-    checked_g1(x, y, what)
+    checked_g1::<C>(x, y, what)
 }
 
-fn read_fq2(v: &Value, what: &str) -> Result<Fq2, JsonError> {
+fn read_fq2<C: Curve>(v: &Value, what: &str) -> Result<ark_ff::Fp2<C::Fq2Config>, JsonError> {
     let a = elements(v, 2, what)?;
-    Ok(Fq2::new(
+    Ok(ark_ff::Fp2::new(
         parse_field(&a[0], what)?,
         parse_field(&a[1], what)?,
     ))
@@ -177,13 +195,18 @@ fn read_fq2(v: &Value, what: &str) -> Result<Fq2, JsonError> {
 /// `[x, y, z]` over `Fq2`, with `z` exactly `["1","0"]`, or the whole point exactly
 /// `[["0","0"],["1","0"],["0","0"]]` for infinity. Same rules as [`read_g1`].
 pub fn read_g2(v: &Value, what: &str) -> Result<G2Affine, JsonError> {
+    read_g2_of::<Bn254>(v, what)
+}
+
+/// [`read_g2`] on any curve.
+pub fn read_g2_of<C: Curve>(v: &Value, what: &str) -> Result<C::G2Affine, JsonError> {
     let a = elements(v, 3, what)?;
-    let x = read_fq2(&a[0], what)?;
-    let y = read_fq2(&a[1], what)?;
-    let z = read_fq2(&a[2], what)?;
+    let x = read_fq2::<C>(&a[0], what)?;
+    let y = read_fq2::<C>(&a[1], what)?;
+    let z = read_fq2::<C>(&a[2], what)?;
     if z.is_zero() {
         if x.is_zero() && y.is_one() {
-            return Ok(G2Affine::identity());
+            return Ok(C::G2Affine::identity());
         }
         return err(format!(
             "{what}: z = 0 but (x, y) is not ffjavascript's (0, 1)"
@@ -192,52 +215,75 @@ pub fn read_g2(v: &Value, what: &str) -> Result<G2Affine, JsonError> {
     if !z.is_one() {
         return err(format!("{what}: z is not [1, 0]"));
     }
-    checked_g2(x, y, what)
+    checked_g2::<C>(x, y, what)
 }
 
 pub fn proof_from_value(v: &Value) -> Result<Proof, JsonError> {
+    proof_from_value_of::<Bn254>(v)
+}
+
+/// [`proof_from_value`] on any curve. The `curve` tag, when present, must be the name
+/// snarkjs writes for `C`.
+pub fn proof_from_value_of<C: Curve>(v: &Value) -> Result<ProofOf<C>, JsonError> {
     // The protocol/curve tags are cheap to check and turn "the pairing failed" into
     // "you handed me a plonk proof", which is a different bug entirely.
     match v.get("protocol").and_then(Value::as_str) {
         Some("groth16") | None => {}
         Some(other) => return err(format!("proof protocol is {other:?}, expected groth16")),
     }
+    let name = C::ID.snarkjs_name();
     match v.get("curve").and_then(Value::as_str) {
-        Some("bn128") | None => {}
-        Some(other) => return err(format!("proof curve is {other:?}, expected bn128")),
+        None => {}
+        Some(n) if n == name => {}
+        Some(other) => return err(format!("proof curve is {other:?}, expected {name}")),
     }
     let field = |k: &str| {
         v.get(k)
             .ok_or_else(|| JsonError(format!("proof has no {k}")))
     };
-    Ok(Proof {
-        a: read_g1(field("pi_a")?, "pi_a")?,
-        b: read_g2(field("pi_b")?, "pi_b")?,
-        c: read_g1(field("pi_c")?, "pi_c")?,
+    Ok(ProofOf {
+        a: read_g1_of::<C>(field("pi_a")?, "pi_a")?,
+        b: read_g2_of::<C>(field("pi_b")?, "pi_b")?,
+        c: read_g1_of::<C>(field("pi_c")?, "pi_c")?,
     })
 }
 
 /// `public.json` as a flat array of decimal strings.
 pub fn public_from_value(v: &Value) -> Result<Vec<Fr>, JsonError> {
+    public_from_value_of(v)
+}
+
+/// [`public_from_value`] in any scalar field.
+pub fn public_from_value_of<F: PrimeField>(v: &Value) -> Result<Vec<F>, JsonError> {
     let Some(a) = v.as_array() else {
         return err("expected a flat JSON array of public signals");
     };
     a.iter()
         .enumerate()
-        .map(|(i, x)| parse_field::<Fr>(x, &format!("public signal {i}")))
+        .map(|(i, x)| parse_field::<F>(x, &format!("public signal {i}")))
         .collect()
 }
 
 /// Parse a whole `proof.json` document.
 pub fn proof_from_str(text: &str) -> Result<Proof, JsonError> {
+    proof_from_str_of::<Bn254>(text)
+}
+
+/// [`proof_from_str`] on any curve.
+pub fn proof_from_str_of<C: Curve>(text: &str) -> Result<ProofOf<C>, JsonError> {
     let v: Value = serde_json::from_str(text)
         .map_err(|e| JsonError(format!("proof is not valid JSON: {e}")))?;
-    proof_from_value(&v)
+    proof_from_value_of::<C>(&v)
 }
 
 /// Parse a whole `public.json` document.
 pub fn public_from_str(text: &str) -> Result<Vec<Fr>, JsonError> {
+    public_from_str_of(text)
+}
+
+/// [`public_from_str`] in any scalar field.
+pub fn public_from_str_of<F: PrimeField>(text: &str) -> Result<Vec<F>, JsonError> {
     let v: Value = serde_json::from_str(text)
         .map_err(|e| JsonError(format!("public signals are not valid JSON: {e}")))?;
-    public_from_value(&v)
+    public_from_value_of(&v)
 }
