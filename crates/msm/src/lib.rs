@@ -30,6 +30,8 @@ use std::sync::{Mutex, OnceLock};
 use snarkrs_field::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 
 pub mod accel;
+/// BLS12-381 G1 and G2, on the BLS raw layer in `snarkrs_field::bls12_381`.
+pub mod bls12_381;
 /// The curve and spot checks the GPU backends hold a ceremony readback to.
 pub mod check;
 pub mod glv;

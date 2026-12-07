@@ -15,7 +15,7 @@
 //! repeated buckets are all handled: the case split runs before the inversion, so a zero
 //! never reaches it.
 
-use super::point::{batch_invert, BlsCurve, Xyzz};
+use super::point::{affine_add, affine_dbl, BlsCurve, Xyzz};
 use super::raw::{BlsField, RawFq};
 
 /// What one pending entry is, decided before the shared inversion and replayed after it.
@@ -157,19 +157,89 @@ impl<P: BlsCurve> BucketFill<P> {
             self.ops.push(op);
             self.dens.push(den);
         }
-        batch_invert(&mut self.dens, &mut self.scratch);
-        for i in 0..self.pending.len() {
-            let (b, p) = self.pending[i];
-            let b = b as usize;
-            let a = self.xy[b];
-            match self.ops[i] {
-                Op::Add => self.xy[b] = super::point::affine_add(a, p, self.dens[i]),
-                Op::Dbl => self.xy[b] = super::point::affine_dbl(a, self.dens[i]),
-                Op::Cancel => self.occupied[b] = false,
+        // The shared inversion runs as two product chains, one per half, walked side by
+        // side: a single chain is a dependent multiply per entry, latency bound, and two
+        // independent ones keep the multiplier busy. On the backward walk each step then
+        // holds two entries, whose additions are interleaved too ([`Self::add2`]). The
+        // chains run over the norms, in `Fq` on G2 as on G1.
+        let n = self.pending.len();
+        let h = n / 2;
+        let pre = &mut self.scratch;
+        pre.clear();
+        pre.resize(n, RawFq::ONE);
+        let (mut a, mut c) = (RawFq::ONE, RawFq::ONE);
+        for k in 0..h {
+            pre[k] = a;
+            pre[h + k] = c;
+            a = a.mul(self.dens[k].norm());
+            c = c.mul(self.dens[h + k].norm());
+        }
+        if n % 2 == 1 {
+            pre[n - 1] = c;
+            c = c.mul(self.dens[n - 1].norm());
+        }
+        let ac = a
+            .mul(c)
+            .inv()
+            .expect("a zero denominator reached the inversion");
+        let (mut ia, mut ic) = (ac.mul(c), ac.mul(a));
+        if n % 2 == 1 {
+            let d = self.dens[n - 1];
+            let inv = d.inv_from_norm(ic.mul(self.scratch[n - 1]));
+            self.apply(n - 1, inv);
+            ic = ic.mul(d.norm());
+        }
+        for k in (0..h).rev() {
+            let (dk, dh) = (self.dens[k], self.dens[h + k]);
+            let ik = dk.inv_from_norm(ia.mul(self.scratch[k]));
+            let ih = dh.inv_from_norm(ic.mul(self.scratch[h + k]));
+            if matches!(self.ops[k], Op::Add) && matches!(self.ops[h + k], Op::Add) {
+                self.add2(k, ik, h + k, ih);
+            } else {
+                self.apply(k, ik);
+                self.apply(h + k, ih);
             }
-            self.busy[b] = false;
+            ia = ia.mul(dk.norm());
+            ic = ic.mul(dh.norm());
         }
         self.pending.clear();
+    }
+
+    /// Pending entry `i`, its denominator's inverse in hand.
+    #[inline(always)]
+    fn apply(&mut self, i: usize, d_inv: P::F) {
+        let (b, p) = self.pending[i];
+        let b = b as usize;
+        let a = self.xy[b];
+        match self.ops[i] {
+            Op::Add => self.xy[b] = affine_add(a, p, d_inv),
+            Op::Dbl => self.xy[b] = affine_dbl(a, d_inv),
+            Op::Cancel => self.occupied[b] = false,
+        }
+        self.busy[b] = false;
+    }
+
+    /// Two additions into two different buckets, the formulas interleaved step by step so
+    /// each multiply has an independent one beside it.
+    #[inline(always)]
+    fn add2(&mut self, i: usize, di: P::F, j: usize, dj: P::F) {
+        let (bi, pi) = self.pending[i];
+        let (bj, pj) = self.pending[j];
+        let (bi, bj) = (bi as usize, bj as usize);
+        let [xi, yi] = self.xy[bi];
+        let [xj, yj] = self.xy[bj];
+        let li = pi[1].sub(yi).mul(di);
+        let lj = pj[1].sub(yj).mul(dj);
+        let si = li.sqr();
+        let sj = lj.sqr();
+        let x3i = si.sub(xi).sub(pi[0]);
+        let x3j = sj.sub(xj).sub(pj[0]);
+        let y3i = li.mul(xi.sub(x3i)).sub(yi);
+        let y3j = lj.mul(xj.sub(x3j)).sub(yj);
+        self.xy[bi] = [x3i, y3i];
+        self.xy[bj] = [x3j, y3j];
+        self.busy[bi] = false;
+        self.busy[bj] = false;
     }
 
     /// Flush the stragglers: after the first flush a retry either schedules or drops to the

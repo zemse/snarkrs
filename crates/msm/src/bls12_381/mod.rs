@@ -1,0 +1,383 @@
+//! Pippenger multi-scalar multiplication over BLS12-381 G1 and G2.
+//!
+//! Fresh for this curve, on `snarkrs_field::bls12_381`'s raw layer; BN254's MSM above is
+//! untouched. The shape:
+//!
+//! - **GLV on both groups** with the 128-bit eigenvalue `lambda = z^2 - 1`
+//!   ([`glv::split`]): every base comes with its endomorphism image `(beta x, y)`, every
+//!   255-bit scalar becomes two below `2^128`, so a window pass covers twice the points and
+//!   half the bits. The split is one Barrett division, no lattice.
+//! - **Signed digits** over 129 bits, `2^(c-1)` buckets a window, a negative digit a negated
+//!   `y`.
+//! - **Batched affine buckets** ([`snarkrs_field::bls12_381::fill`]): one shared inversion a
+//!   round, about 5M + 1S a bucket visit against the XYZZ madd's 8M + 2S.
+//! - **Windows and point ranges in parallel**: each task fills its own buckets for one
+//!   window over one range and reduces them; the window sums are recombined by Horner.
+//!
+//! The GLV image of a base is only `[lambda] P` when `P` is in the prime-order subgroup;
+//! keys are checked for that at load (`snarkrs_field::bls12_381::subgroup`). Points at
+//! infinity and zero scalars cost nothing past the prescan.
+
+pub mod glv;
+
+use ark_ec::short_weierstrass::{Affine, Projective};
+use ark_ff::{PrimeField, Zero};
+use rayon::prelude::*;
+use snarkrs_field::bls12_381::fill::BucketFill;
+use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz};
+use snarkrs_field::bls12_381::raw::BlsField;
+use snarkrs_field::bls12_381::{g1, g2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+
+/// Bits the signed recoding of a half-scalar is laid out over: the halves are below
+/// `2^128`, and one more bit absorbs the top window's carry, so it is always zero.
+const RECODE_BITS: usize = 129;
+
+/// Widest window. 2^15 buckets of G1 is 3 MiB of affine coordinates per task.
+const MAX_WINDOW: u32 = 16;
+
+/// Most entries per shared inversion.
+const BATCH: usize = 1024;
+
+/// A range must hold at least this many entries per bucket to be split off: every extra
+/// range pays another bucket reduction.
+const CHUNK_BUCKET_RATIO: usize = 8;
+
+/// The bases of one MSM in the layout the bucket loop reads: for base `i`, its raw affine
+/// coordinates at `2i` and its GLV image at `2i + 1`. A base at infinity is stored as zeros
+/// and flagged in `infinity`.
+pub struct Bases<P: BlsCurve> {
+    xy: Vec<[P::F; 2]>,
+    infinity: Vec<bool>,
+}
+
+impl<P: BlsCurve> Bases<P> {
+    pub fn new(points: &[Affine<P>]) -> Self {
+        let mut xy = vec![[P::F::ZERO; 2]; 2 * points.len()];
+        let mut infinity = vec![false; points.len()];
+        xy.par_chunks_mut(2 * 1024)
+            .zip(infinity.par_chunks_mut(1024))
+            .zip(points.par_chunks(1024))
+            .for_each(|((xy, inf), pts)| {
+                for ((pair, i), p) in xy.as_chunks_mut::<2>().0.iter_mut().zip(inf).zip(pts) {
+                    *i = p.infinity;
+                    if !p.infinity {
+                        let raw = P::raw_xy(p);
+                        pair[0] = raw;
+                        pair[1] = glv_endo::<P>(raw);
+                    }
+                }
+            });
+        Bases { xy, infinity }
+    }
+
+    pub fn len(&self) -> usize {
+        self.infinity.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.infinity.is_empty()
+    }
+
+    /// Bytes held.
+    pub fn bytes(&self) -> usize {
+        self.xy.len() * core::mem::size_of::<[P::F; 2]>() + self.infinity.len()
+    }
+}
+
+/// The scalars that reach the buckets: `idx[k]` is the slot in [`Bases::xy`] that the
+/// half-scalar `val[k]` multiplies. Zero scalars, zero halves and bases at infinity are
+/// already gone.
+struct Scan {
+    idx: Vec<u32>,
+    val: Vec<u128>,
+}
+
+/// Scalars per prescan task.
+const SCAN_CHUNK: usize = 1 << 12;
+
+fn prescan<P: BlsCurve>(bases: &Bases<P>, scalars: &[Fr]) -> Scan {
+    assert_eq!(
+        bases.len(),
+        scalars.len(),
+        "MSM length mismatch: {} bases, {} scalars",
+        bases.len(),
+        scalars.len()
+    );
+    assert!(
+        2 * bases.len() <= u32::MAX as usize,
+        "too many bases for 32-bit indices"
+    );
+    let parts: Vec<(Vec<u32>, Vec<u128>)> = scalars
+        .par_chunks(SCAN_CHUNK)
+        .enumerate()
+        .map(|(c, chunk)| {
+            let base = c * SCAN_CHUNK;
+            let mut idx = Vec::with_capacity(2 * chunk.len());
+            let mut val = Vec::with_capacity(2 * chunk.len());
+            for (j, s) in chunk.iter().enumerate() {
+                let i = base + j;
+                if bases.infinity[i] || s.is_zero() {
+                    continue;
+                }
+                let (k1, k2) = glv::split(&s.into_bigint().0);
+                if k1 != 0 {
+                    idx.push(2 * i as u32);
+                    val.push(k1);
+                }
+                if k2 != 0 {
+                    idx.push(2 * i as u32 + 1);
+                    val.push(k2);
+                }
+            }
+            (idx, val)
+        })
+        .collect();
+    let total = parts.iter().map(|p| p.0.len()).sum();
+    let mut idx = Vec::with_capacity(total);
+    let mut val = Vec::with_capacity(total);
+    for (i, v) in parts {
+        idx.extend_from_slice(&i);
+        val.extend_from_slice(&v);
+    }
+    Scan { idx, val }
+}
+
+/// Digit `w` of the width-`c` signed recoding of `v`, in `[-2^(c-1), 2^(c-1)]`: the raw
+/// window, less `2^c` when its top bit is set, plus the borrow the window below hands up,
+/// which is the bit just below this window. No carry chain, so windows stay independent.
+#[inline(always)]
+fn signed_digit(v: u128, w: usize, c: u32) -> i32 {
+    let off = w * c as usize;
+    let b = if off >= 128 {
+        0
+    } else {
+        ((v >> off) & ((1u128 << c) - 1)) as i32
+    };
+    let d = b - ((b >> (c - 1)) << c);
+    let carry = if off == 0 || off > 128 {
+        0
+    } else {
+        ((v >> (off - 1)) & 1) as i32
+    };
+    d + carry
+}
+
+/// Window width for `m` entries: `windows * (m + 4 * 2^(c-1) * ranges)`, a bucket's two
+/// running-sum additions (madd plus XYZZ add, about 24M) weighted as four batched fills.
+fn window_size(m: usize, threads: usize) -> u32 {
+    let mut best = (4, u128::MAX);
+    for c in 4..=MAX_WINDOW {
+        let windows = RECODE_BITS.div_ceil(c as usize);
+        let ranges = ranges(m, c, windows, threads);
+        let cost = windows as u128 * (m as u128 + 4 * (1u128 << (c - 1)) * ranges as u128);
+        if cost < best.1 {
+            best = (c, cost);
+        }
+    }
+    best.0
+}
+
+/// Point ranges per window: enough that windows times ranges is twice the pool, no range
+/// shorter than [`CHUNK_BUCKET_RATIO`] entries a bucket.
+fn ranges(m: usize, c: u32, windows: usize, threads: usize) -> usize {
+    (2 * threads.max(1))
+        .div_ceil(windows)
+        .clamp(1, (m / (CHUNK_BUCKET_RATIO << (c - 1))).max(1))
+}
+
+/// One window over one range of the scan: fill, then the running sum.
+fn window_range<P: BlsCurve>(
+    bases: &Bases<P>,
+    scan: &Scan,
+    range: core::ops::Range<usize>,
+    w: usize,
+    c: u32,
+) -> Xyzz<P::F> {
+    let n_buckets = 1usize << (c - 1);
+    let mut fill = BucketFill::<P>::new(n_buckets, BATCH.min(n_buckets / 2));
+    for k in range {
+        let d = signed_digit(scan.val[k], w, c);
+        if d == 0 {
+            continue;
+        }
+        let [x, y] = bases.xy[scan.idx[k] as usize];
+        if d > 0 {
+            fill.insert((d - 1) as usize, [x, y]);
+        } else {
+            fill.insert((-d - 1) as usize, [x, y.neg()]);
+        }
+    }
+    fill.running_sum()
+}
+
+/// `sum_i scalars[i] * bases[i]`.
+pub fn msm<P: BlsCurve>(bases: &Bases<P>, scalars: &[Fr]) -> Projective<P> {
+    let scan = prescan(bases, scalars);
+    let m = scan.idx.len();
+    if m == 0 {
+        return Projective::zero();
+    }
+    let threads = rayon::current_num_threads();
+    let c = window_size(m, threads);
+    let windows = RECODE_BITS.div_ceil(c as usize);
+    let ranges = ranges(m, c, windows, threads);
+    let per = m.div_ceil(ranges);
+    let tasks: Vec<(usize, usize)> = (0..windows)
+        .flat_map(|w| (0..ranges).map(move |r| (w, r)))
+        .collect();
+    let parts: Vec<(usize, Xyzz<P::F>)> = tasks
+        .into_par_iter()
+        .map(|(w, r)| {
+            let lo = r * per;
+            let hi = ((r + 1) * per).min(m);
+            (w, window_range(bases, &scan, lo..hi, w, c))
+        })
+        .collect();
+    let mut sums = vec![Xyzz::<P::F>::ZERO; windows];
+    for (w, s) in parts {
+        sums[w].add_assign(&s);
+    }
+    let mut acc = sums[windows - 1];
+    for w in (0..windows - 1).rev() {
+        for _ in 0..c {
+            acc = acc.dbl();
+        }
+        acc.add_assign(&sums[w]);
+    }
+    P::projective(&acc)
+}
+
+/// [`msm`] over ark affine bases, building the GLV layout on the way.
+pub fn msm_affine<P: BlsCurve>(bases: &[Affine<P>], scalars: &[Fr]) -> Projective<P> {
+    msm(&Bases::new(bases), scalars)
+}
+
+/// G1 bases, for the backend.
+pub type G1Bases = Bases<g1::Config>;
+/// G2 bases, for the backend.
+pub type G2Bases = Bases<g2::Config>;
+
+/// [`msm_affine`] on G1.
+pub fn msm_g1(bases: &[G1Affine], scalars: &[Fr]) -> G1Projective {
+    msm_affine(bases, scalars)
+}
+
+/// [`msm_affine`] on G2.
+pub fn msm_g2(bases: &[G2Affine], scalars: &[Fr]) -> G2Projective {
+    msm_affine(bases, scalars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_ec::{AdditiveGroup, AffineRepr, CurveGroup, PrimeGroup, VariableBaseMSM};
+    use ark_ff::UniformRand;
+    use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
+
+    #[test]
+    fn signed_digits_rebuild_the_value() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let vals: Vec<u128> = [
+            0u128,
+            1,
+            2,
+            u128::MAX,
+            1 << 127,
+            (1 << 127) - 1,
+            0xac45a4010001a40200000000ffffffff,
+        ]
+        .into_iter()
+        .chain((0..2000).map(|_| rng.gen::<u128>()))
+        .collect();
+        for c in 2..=MAX_WINDOW {
+            let windows = RECODE_BITS.div_ceil(c as usize);
+            for &v in &vals {
+                for w in 0..windows {
+                    assert!(signed_digit(v, w, c).abs() <= 1 << (c - 1));
+                }
+                // the top digit carries nothing out: it is below 2^(c-1) in magnitude and
+                // the digits rebuild v exactly modulo 2^128
+                assert!(signed_digit(v, windows - 1, c) >= 0);
+                // rebuild with u128 arithmetic modulo 2^128 and check the high part is 0
+                let mut r: u128 = 0;
+                for w in (0..windows).rev() {
+                    r = r
+                        .wrapping_shl(c)
+                        .wrapping_add(signed_digit(v, w, c) as i128 as u128);
+                }
+                assert_eq!(r, v, "v {v:x} c {c}");
+            }
+        }
+    }
+
+    fn rand_points<P: BlsCurve>(n: usize, rng: &mut impl Rng) -> Vec<Affine<P>>
+    where
+        P::ScalarField: UniformRand,
+    {
+        let g = Projective::<P>::generator() * P::ScalarField::rand(rng);
+        let mut acc = g;
+        let mut v: Vec<Projective<P>> = (0..n)
+            .map(|_| {
+                acc += g;
+                acc.double_in_place();
+                acc
+            })
+            .collect();
+        if n > 10 {
+            v[3] = Projective::zero();
+            v[5] = v[4];
+            v[7] = -v[6];
+        }
+        Projective::normalize_batch(&v)
+    }
+
+    fn scalars(n: usize, rng: &mut impl Rng) -> Vec<Fr> {
+        (0..n)
+            .map(|i| match i % 7 {
+                0 => Fr::from(0u64),
+                1 => Fr::from(1u64),
+                2 => Fr::from(rng.gen::<u64>()),
+                3 => -Fr::from(1u64),
+                _ => Fr::rand(rng),
+            })
+            .collect()
+    }
+
+    fn case<P: BlsCurve<ScalarField = Fr>>(n: usize, rng: &mut impl Rng) {
+        let b = rand_points::<P>(n, rng);
+        let s = scalars(n, rng);
+        let want = Projective::<P>::msm_unchecked(&b, &s);
+        assert_eq!(msm_affine(&b, &s), want, "n {n}");
+        // equal scalars over equal bases, the hot-bucket degenerate case
+        let same = vec![b[n / 2]; n];
+        let k = vec![s[(n / 3 + 4) % n]; n];
+        assert_eq!(
+            msm_affine(&same, &k),
+            Projective::<P>::msm_unchecked(&same, &k)
+        );
+    }
+
+    #[test]
+    fn matches_ark_g1() {
+        let mut rng = StdRng::seed_from_u64(2);
+        for n in [1, 2, 3, 17, 100, 1000, 5000, 1 << 15] {
+            case::<g1::Config>(n, &mut rng);
+        }
+    }
+
+    #[test]
+    fn matches_ark_g2() {
+        let mut rng = StdRng::seed_from_u64(3);
+        for n in [1, 5, 100, 3000] {
+            case::<g2::Config>(n, &mut rng);
+        }
+    }
+
+    #[test]
+    fn empty_and_zero() {
+        assert!(msm_g1(&[], &[]).is_zero());
+        let p = [G1Affine::generator(); 4];
+        assert!(msm_g1(&p, &[Fr::from(0u64); 4]).is_zero());
+        assert!(msm_g1(&[G1Affine::identity(); 4], &[Fr::from(5u64); 4]).is_zero());
+    }
+}
