@@ -192,10 +192,11 @@ fn initial_g2_share(gpu: bool) -> u32 {
         .map_or(G2_SHARE, |v| v.min(1000))
 }
 
-/// The GPU's starting share of stage 6, permille: half. A g4dn box gives the CPU pool four
-/// vCPUs, where the CPU's B-in-G2 is the long pole, and the steering moves the share from
-/// here towards where both sides finish together.
-const G2_SHARE: u32 = 500;
+/// The GPU's starting share of stage 6, permille: all of it. On a T4 (g4dn.xlarge, four
+/// vCPUs) the GPU's B-in-G2 adds little to its side (js_16x16_d32 133 ms with all of G2
+/// against 115 to 125 for the rest), while the CPU pool takes 300 ms and more for a quarter
+/// of it; the steering moves the share down from here only where the CPU keeps up.
+const G2_SHARE: u32 = 1000;
 
 /// What one pass over the witness found.
 #[derive(Clone, Copy, Debug, Default)]
@@ -800,16 +801,26 @@ impl BlsCudaCircuit {
         })
     }
 
-    /// Moves the GPU's share of stage 6 towards where the two sides finish together. The
-    /// GPU's side is the whole of its work, so the step is a fraction of the gap and not a
-    /// solve; a pinned share stays put.
+    /// Moves the CPU's share of stage 6 towards where the two sides finish together. The
+    /// GPU's side barely depends on its share (a T4 adds about 10 ms for all of G2 to the
+    /// 120 of the rest), so the step is on the CPU's share alone: scaled by the square root of
+    /// the time ratio, at most halved or doubled and at most 50 permille a proof, with a
+    /// 10 permille probe when the CPU has none. Metal's additive step (300 permille times the
+    /// relative gap) swung a g4dn's four vCPUs between nothing and 300 ms of G2. A pinned
+    /// share stays put.
     fn steer(&self, gpu: f64, cpu: f64) {
         if self.b_g2_gpu.is_none() || self.g2_pinned.load(Ordering::Relaxed) {
             return;
         }
-        let s = self.g2_share.load(Ordering::Relaxed) as f64;
-        let next = (s + 300.0 * (cpu - gpu) / (cpu + gpu).max(1e-9)).clamp(0.0, 1000.0);
-        self.g2_share.store(next.round() as u32, Ordering::Relaxed);
+        let c = 1000.0 - self.g2_share.load(Ordering::Relaxed) as f64;
+        let next = if c < 1.0 {
+            PROBE
+        } else {
+            (c * (gpu / cpu.max(1e-9)).sqrt().clamp(0.5, 2.0)).clamp(c - STEP, c + STEP)
+        };
+        let next = next.clamp(0.0, 1000.0);
+        self.g2_share
+            .store((1000.0 - next).round() as u32, Ordering::Relaxed);
     }
 
     /// The CPU's share of stage 6 (entries below the split), and `gpu` on this thread
@@ -868,16 +879,20 @@ impl BlsCudaCircuit {
             }
             g2::Config::projective(&acc)
         };
-        let sums: Vec<G2Projective> = (0..g.groups)
+        // Only the groups with a member below the split: the rest sum to the identity, and
+        // carrying them into the Pippenger made a small CPU share cost as much as a large one
+        // (9,577 of js_16x16_d32's 140,824 bases took 187 ms on a g4dn.xlarge).
+        let (sums, scalars): (Vec<G2Projective>, Vec<Fr>) = (0..g.groups)
             .into_par_iter()
-            .map(|k| sum(&g.members[g.start[k] as usize..g.start[k + 1] as usize]))
-            .collect();
+            .filter_map(|k| {
+                let ms = &g.members[g.start[k] as usize..g.start[k + 1] as usize];
+                ms.iter().any(|&m| m < split).then(|| {
+                    let v = g.values[k].to_fr().expect("a canonical witness value");
+                    (sum(ms), v)
+                })
+            })
+            .unzip();
         let affine = G2Projective::normalize_batch(&sums);
-        let scalars: Vec<Fr> = g
-            .values
-            .iter()
-            .map(|v| v.to_fr().expect("a canonical witness value"))
-            .collect();
         msm_affine(&affine, &scalars) + sum(&w.ones[..job.ones_g2])
     }
 
@@ -955,6 +970,11 @@ impl Mode {
         }
     }
 }
+
+/// The CPU's share of stage 6 the steering tries when it has none, permille.
+const PROBE: f64 = 10.0;
+/// The most the steering moves the CPU's share of stage 6 in one proof, permille.
+const STEP: f64 = 50.0;
 
 /// Most members a group gets: a value repeated more often is split over several groups,
 /// so no pre-sum thread walks a long chain.
