@@ -50,9 +50,11 @@ const SLICE_LEN: usize = 64;
 /// Accumulation threads a plan aims for at least; below it slices shorten.
 const SEG_TARGET_THREADS: usize = 8192;
 /// Reduction threads a plan aims for at least; above it a thread takes more buckets.
-const REDUCE_TARGET_THREADS: usize = 16384;
+const REDUCE_TARGET_THREADS: usize = 8192;
 /// Threads per threadgroup in the reduction and the ones sum. Must equal `BLS_REDUCE_TG`.
 const REDUCE_TG: usize = 64;
+/// The reduction's threadgroup: one SIMD group, whose lanes fold by shuffles.
+const SIMD: usize = 32;
 /// Most ones-sum threadgroups.
 const ONES_GROUPS: usize = 64;
 /// Threads of the prefix sum. Must equal `BLS_SCAN_TG`.
@@ -85,8 +87,8 @@ pub(crate) struct MsmParams {
     seg_first: u32,
     /// Added to every `idx` entry, wrapping.
     idx_add: u32,
-    pad1: u32,
-    pad2: u32,
+    n_acc: u32,
+    base_stride: u32,
 }
 const _: () = assert!(core::mem::size_of::<MsmParams>() == 64);
 
@@ -133,10 +135,14 @@ impl Plan {
         }
         let slices = m.div_ceil(slice_len).max(1);
         let mut reduce_len = 1;
-        while reduce_len < 64 && n_windows * n_buckets / (2 * reduce_len) >= REDUCE_TARGET_THREADS {
+        let reduce_target = std::env::var("G16_BLS_METAL_REDUCE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(REDUCE_TARGET_THREADS);
+        while reduce_len < 64 && n_windows * n_buckets / (2 * reduce_len) >= reduce_target {
             reduce_len *= 2;
         }
-        let reduce_groups = n_buckets.div_ceil(REDUCE_TG * reduce_len);
+        let reduce_groups = n_buckets.div_ceil(SIMD * reduce_len);
         Self {
             c,
             n_windows,
@@ -148,6 +154,11 @@ impl Plan {
             reduce_len,
             reduce_groups,
         }
+    }
+
+    /// Reduction threadgroups (SIMD groups) a window of one accumulation takes.
+    pub(crate) fn reduce_groups_for(&self, _: Group) -> usize {
+        self.n_buckets.div_ceil(SIMD * self.reduce_len)
     }
 
     pub fn n_points(&self) -> usize {
@@ -184,7 +195,7 @@ pub enum Group {
 
 impl Group {
     /// Bytes of one XYZZ point.
-    fn xyzz(self) -> usize {
+    pub(crate) fn xyzz(self) -> usize {
         match self {
             Group::G1 => core::mem::size_of::<PackedG1Xyzz>(),
             Group::G2 => core::mem::size_of::<PackedG2Xyzz>(),
@@ -196,6 +207,9 @@ impl Group {
 struct GroupPipes {
     clear: ComputePipelineState,
     segmented: ComputePipelineState,
+    segmented_x: ComputePipelineState,
+    presum: ComputePipelineState,
+    merge_fat: ComputePipelineState,
     merge: ComputePipelineState,
     reduce: ComputePipelineState,
     ones: ComputePipelineState,
@@ -218,11 +232,22 @@ impl MsmPipes {
             mtl::pipeline(device, &f).map_err(|e| bad(format!("pipeline {name}: {e}")))
         };
         let group = |g: &str| -> Result<GroupPipes, ProveError> {
+            let reduce = pso(&format!("bls_msm_reduce_{g}"))?;
+            // Its threadgroups are one SIMD group, folded by lane shuffles.
+            let width = objc2_metal::MTLComputePipelineState::threadExecutionWidth(&*reduce);
+            if width != SIMD {
+                return Err(bad(format!(
+                    "SIMD width {width}, the reduction needs {SIMD}"
+                )));
+            }
             Ok(GroupPipes {
                 clear: pso(&format!("bls_msm_clear_{g}"))?,
                 segmented: pso(&format!("bls_msm_segmented_{g}"))?,
+                segmented_x: pso(&format!("bls_msm_segmented_x_{g}"))?,
+                presum: pso(&format!("bls_msm_presum_{g}"))?,
+                merge_fat: pso(&format!("bls_msm_merge_fat_{g}"))?,
                 merge: pso(&format!("bls_msm_merge_{g}"))?,
-                reduce: pso(&format!("bls_msm_reduce_{g}"))?,
+                reduce,
                 ones: pso(&format!("bls_msm_ones_{g}"))?,
             })
         };
@@ -388,39 +413,66 @@ impl Pool {
     }
 }
 
-/// One plan's device scratch, and one partials buffer per accumulation over it.
+/// Spill counts above which a row is merged by a threadgroup. Must equal `BLS_FAT_SPILLS`.
+const FAT_SPILLS: usize = 32;
+
+/// One set of accumulations' device scratch: `n` bucket arrays, spill slots and partials,
+/// back to back, and the merge's list of fat rows.
+struct SetScratch {
+    group: Group,
+    n: usize,
+    buckets: Buffer,
+    spill_pts: Buffer,
+    spill_rows: Buffer,
+    partials: Buffer,
+    fat_count: Buffer,
+    fat: Buffer,
+}
+
+/// One plan's device scratch: its counting sort, and one [`SetScratch`] per set of
+/// accumulations over it.
 pub(crate) struct PlanScratch {
     counts: Buffer,
     cursor: Buffer,
     entries: Buffer,
-    buckets: Buffer,
-    spill_pts: Buffer,
-    spill_rows: Buffer,
-    partials: Vec<Buffer>,
-    group: Group,
+    sets: Vec<SetScratch>,
 }
 
 impl PlanScratch {
+    /// For accumulation sets of `(group, accumulations)`, in the order they are encoded.
     pub(crate) fn take(
         pool: &Pool,
         plan: &Plan,
-        group: Group,
-        accumulations: usize,
+        sets: &[(Group, usize)],
     ) -> Result<Self, ProveError> {
         let b = crate::alloc::bytes;
         let rows = plan.rows();
-        let xyzz = group.xyzz();
+        let spills = plan.n_windows * plan.slices;
         Ok(Self {
-            group,
             counts: pool.take(b(&[rows, 4])?)?,
             cursor: pool.take(b(&[rows, 4])?)?,
             entries: pool.take(b(&[plan.n_windows, plan.n_points().max(1), 8])?)?,
-            buckets: pool.take(b(&[rows, xyzz])?)?,
-            spill_pts: pool.take(b(&[plan.n_windows, plan.slices, xyzz])?)?,
-            spill_rows: pool.take(b(&[plan.n_windows, plan.slices, 4])?)?,
-            partials: (0..accumulations)
-                .map(|_| pool.take(b(&[plan.n_windows, plan.reduce_groups, xyzz])?))
-                .collect::<Result<_, _>>()?,
+            sets: sets
+                .iter()
+                .map(|&(group, n)| {
+                    let xyzz = group.xyzz();
+                    Ok(SetScratch {
+                        group,
+                        n,
+                        buckets: pool.take(b(&[n, rows, xyzz])?)?,
+                        spill_pts: pool.take(b(&[n, spills, xyzz])?)?,
+                        spill_rows: pool.take(b(&[n, spills, 4])?)?,
+                        partials: pool.take(b(&[
+                            n,
+                            plan.n_windows,
+                            plan.reduce_groups_for(group),
+                            xyzz,
+                        ])?)?,
+                        fat_count: pool.take(4)?,
+                        fat: pool.take(b(&[n * spills / FAT_SPILLS + 1, 4])?)?,
+                    })
+                })
+                .collect::<Result<_, ProveError>>()?,
         })
     }
 
@@ -429,16 +481,21 @@ impl PlanScratch {
             counts,
             cursor,
             entries,
-            buckets,
-            spill_pts,
-            spill_rows,
-            partials,
-            ..
+            sets,
         } = self;
         pool.give(
-            [counts, cursor, entries, buckets, spill_pts, spill_rows]
+            [counts, cursor, entries]
                 .into_iter()
-                .chain(partials),
+                .chain(sets.into_iter().flat_map(|k| {
+                    [
+                        k.buckets,
+                        k.spill_pts,
+                        k.spill_rows,
+                        k.partials,
+                        k.fat_count,
+                        k.fat,
+                    ]
+                })),
         );
     }
 }
@@ -461,21 +518,46 @@ pub(crate) struct Points<'a> {
     pub idx_add: u32,
 }
 
-/// One accumulation over a plan: bases, and the offset a point's base is at.
+/// Bases: a buffer, the offset a point's base is at (wrapping), their group, and whether
+/// they are pre-summed XYZZ points rather than affine ones.
 #[derive(Clone, Copy)]
 pub(crate) struct Bases<'a> {
     pub buf: &'a Buffer,
     pub off: u32,
+    pub group: Group,
+    pub xyzz: bool,
 }
 
-/// Encodes one plan: its counting sort, then for each of `bases` the accumulation, merge
-/// and reduction into `scratch.partials[i]`.
+impl<'a> Bases<'a> {
+    /// Affine bases of `group` from `off`.
+    pub(crate) fn affine(buf: &'a Buffer, off: u32, group: Group) -> Self {
+        Self {
+            buf,
+            off,
+            group,
+            xyzz: false,
+        }
+    }
+}
+
+/// `n` accumulations over one plan in one group: accumulation `a` reads its bases from
+/// `bases.off + a * stride`.
+#[derive(Clone, Copy)]
+pub(crate) struct AccSet<'a> {
+    pub bases: Bases<'a>,
+    pub n: usize,
+    pub stride: u32,
+}
+
+/// Encodes one plan: its counting sort, then for each set its accumulations (one wide
+/// dispatch for all of a set's), merge and reduction. `scratch` must have been taken for
+/// the same sets, in order.
 pub(crate) fn encode_plan(
     pipes: &MsmPipes,
     sub: &mut Submit<'_>,
     plan: &Plan,
     points: Points<'_>,
-    bases: &[Bases<'_>],
+    sets: &[AccSet<'_>],
     scratch: &PlanScratch,
 ) {
     let mut p = plan.params();
@@ -516,23 +598,36 @@ pub(crate) fn encode_plan(
     set_params(&enc, 4, &p);
     crate::enc::dispatch_1d(&enc, &pipes.scatter, np, 256);
 
-    let gp = pipes.group(scratch.group);
-    let weight = match scratch.group {
-        Group::G1 => 1,
-        Group::G2 => G2_WEIGHT,
-    };
-    for (bi, b) in bases.iter().enumerate() {
+    let profile = std::env::var_os("G16_BLS_METAL_PROFILE").is_some();
+    for (set, k) in sets.iter().zip(&scratch.sets) {
+        debug_assert_eq!((set.bases.group, set.n), (k.group, k.n));
+        let b = set.bases;
+        let gp = pipes.group(b.group);
+        // A full addition is about 1.5 mixed ones.
+        let weight = match b.group {
+            Group::G1 => 1,
+            Group::G2 => G2_WEIGHT,
+        } * if b.xyzz { 3 } else { 2 }
+            / 2;
+        let segmented = if b.xyzz {
+            &gp.segmented_x
+        } else {
+            &gp.segmented
+        };
         let mut p = p;
         p.base_off = b.off;
-        sub.charge(weight * rows / 4);
+        p.n_acc = set.n as u32;
+        p.base_stride = set.stride;
+        let all_rows = set.n * rows;
+        sub.charge(weight * all_rows / 4);
         let enc = sub.enc("bls msm accumulate");
         enc.setComputePipelineState(&gp.clear);
-        mtl::set_buffer(&enc, 0, &scratch.buckets, 0);
+        mtl::set_buffer(&enc, 0, &k.buckets, 0);
         set_params(&enc, 1, &p);
-        crate::enc::dispatch_1d(&enc, &gp.clear, rows, 256);
+        crate::enc::dispatch_1d(&enc, &gp.clear, all_rows, 256);
 
         // The accumulation, cut into pieces of at most a buffer's room of slices.
-        let total = plan.n_windows * plan.slices;
+        let total = set.n * plan.n_windows * plan.slices;
         let mut first = 0;
         while first < total {
             let fit = (sub.room() / (weight * plan.slice_len)).max(1);
@@ -540,49 +635,60 @@ pub(crate) fn encode_plan(
             sub.charge(weight * n * plan.slice_len);
             let enc = sub.enc("bls msm accumulate");
             p.seg_first = first as u32;
-            enc.setComputePipelineState(&gp.segmented);
+            enc.setComputePipelineState(segmented);
             mtl::set_buffer(&enc, 0, &scratch.entries, 0);
             mtl::set_buffer(&enc, 1, b.buf, 0);
             mtl::set_buffer(&enc, 2, &scratch.cursor, 0);
-            mtl::set_buffer(&enc, 3, &scratch.buckets, 0);
-            mtl::set_buffer(&enc, 4, &scratch.spill_pts, 0);
-            mtl::set_buffer(&enc, 5, &scratch.spill_rows, 0);
+            mtl::set_buffer(&enc, 3, &k.buckets, 0);
+            mtl::set_buffer(&enc, 4, &k.spill_pts, 0);
+            mtl::set_buffer(&enc, 5, &k.spill_rows, 0);
             set_params(&enc, 6, &p);
-            crate::enc::dispatch_1d(&enc, &gp.segmented, n, 64);
+            crate::enc::dispatch_1d(&enc, segmented, n, 64);
             first += n;
         }
         p.seg_first = 0;
 
-        // Merge and reduce: two full additions a bucket, plus the spills.
         // `G16_BLS_METAL_PROFILE=1` gives the merge and the reduction buffers of their own,
         // so `G16_METAL_CB_TIMES=1` times each.
-        let profile = std::env::var_os("G16_BLS_METAL_PROFILE").is_some();
         if profile {
             sub.cut();
         }
-        sub.charge(weight * 3 * rows);
+        sub.charge(weight * 3 * all_rows);
         let enc = sub.enc("bls msm merge");
+        enc.setComputePipelineState(&pipes.zero);
+        mtl::set_buffer(&enc, 0, &k.fat_count, 0);
+        set_params(&enc, 1, &1u32);
+        crate::enc::dispatch_1d(&enc, &pipes.zero, 1, 1);
         enc.setComputePipelineState(&gp.merge);
-        mtl::set_buffer(&enc, 0, &scratch.buckets, 0);
+        mtl::set_buffer(&enc, 0, &k.buckets, 0);
         mtl::set_buffer(&enc, 1, &scratch.counts, 0);
         mtl::set_buffer(&enc, 2, &scratch.cursor, 0);
-        mtl::set_buffer(&enc, 3, &scratch.spill_pts, 0);
-        mtl::set_buffer(&enc, 4, &scratch.spill_rows, 0);
-        set_params(&enc, 5, &p);
-        crate::enc::dispatch_1d(&enc, &gp.merge, rows, 64);
+        mtl::set_buffer(&enc, 3, &k.spill_pts, 0);
+        mtl::set_buffer(&enc, 4, &k.spill_rows, 0);
+        mtl::set_buffer(&enc, 5, &k.fat_count, 0);
+        mtl::set_buffer(&enc, 6, &k.fat, 0);
+        set_params(&enc, 7, &p);
+        crate::enc::dispatch_1d(&enc, &gp.merge, all_rows, 64);
+        // Every row the merge listed as fat, a threadgroup each; the rest exit at once.
+        enc.setComputePipelineState(&gp.merge_fat);
+        crate::cb::dispatch_thread_groups(
+            &enc,
+            mtl::size(set.n * plan.n_windows * plan.slices / FAT_SPILLS + 1),
+            mtl::size(REDUCE_TG),
+        );
 
         if profile {
             sub.cut();
         }
         let enc = sub.enc("bls msm reduce");
         enc.setComputePipelineState(&gp.reduce);
-        mtl::set_buffer(&enc, 0, &scratch.buckets, 0);
-        mtl::set_buffer(&enc, 1, &scratch.partials[bi], 0);
+        mtl::set_buffer(&enc, 0, &k.buckets, 0);
+        mtl::set_buffer(&enc, 1, &k.partials, 0);
         set_params(&enc, 2, &p);
         crate::cb::dispatch_thread_groups(
             &enc,
-            mtl::size(plan.n_windows * plan.reduce_groups),
-            mtl::size(REDUCE_TG),
+            mtl::size(set.n * plan.n_windows * plan.reduce_groups_for(b.group)),
+            mtl::size(SIMD),
         );
     }
 }
@@ -616,6 +722,79 @@ pub(crate) fn encode_ones(
     mtl::set_buffer(&enc, 2, partials, 0);
     set_params(&enc, 3, &[n as u32, bases.off]);
     crate::cb::dispatch_thread_groups(&enc, mtl::size(ones_groups(n)), mtl::size(REDUCE_TG));
+}
+
+/// Mirrors `BlsPresumSet` in msm.metal.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PresumSet {
+    lo: u32,
+    hi: u32,
+    base_off: u32,
+    pad: u32,
+}
+
+/// Mirrors `BlsPresumParams` in msm.metal.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PresumParams {
+    groups: u32,
+    sets: u32,
+    pad0: u32,
+    pad1: u32,
+    set: [PresumSet; 4],
+}
+
+/// The witness entries grouped by value: `members` lists the entries of group `g` at
+/// `start[g] .. start[g + 1]`.
+#[derive(Clone, Copy)]
+pub(crate) struct Groups<'a> {
+    pub members: &'a Buffer,
+    pub start: &'a Buffer,
+    pub groups: usize,
+    pub entries: usize,
+}
+
+/// Encodes, for each `(lo, hi, base_off)` of `sets` (at most four), the pre-sum of every
+/// group into `out` (set `i`'s group `g` at `i * groups + g`): the affine `bases` of its
+/// members in `lo..hi`, member `m`'s at `base_off + m`.
+pub(crate) fn encode_presum(
+    pipes: &MsmPipes,
+    sub: &mut Submit<'_>,
+    g: Groups<'_>,
+    sets: &[(u32, u32, u32)],
+    group: Group,
+    bases: &Buffer,
+    out: &Buffer,
+) {
+    if g.groups == 0 || sets.is_empty() {
+        return;
+    }
+    assert!(sets.len() <= 4, "at most four pre-sum sets a dispatch");
+    let gp = pipes.group(group);
+    let weight = if group == Group::G2 { G2_WEIGHT } else { 1 };
+    sub.charge(sets.len() * g.entries * weight);
+    let enc = sub.enc("bls msm presum");
+    enc.setComputePipelineState(&gp.presum);
+    mtl::set_buffer(&enc, 0, g.members, 0);
+    mtl::set_buffer(&enc, 1, g.start, 0);
+    mtl::set_buffer(&enc, 2, bases, 0);
+    mtl::set_buffer(&enc, 3, out, 0);
+    let mut p = PresumParams {
+        groups: g.groups as u32,
+        sets: sets.len() as u32,
+        ..Default::default()
+    };
+    for (d, &(lo, hi, base_off)) in p.set.iter_mut().zip(sets) {
+        *d = PresumSet {
+            lo,
+            hi,
+            base_off,
+            pad: 0,
+        };
+    }
+    set_params(&enc, 4, &p);
+    crate::enc::dispatch_1d(&enc, &gp.presum, sets.len() * g.groups, 64);
 }
 
 // ---------------------------------------------------------------------------
@@ -652,10 +831,18 @@ fn read_points<P: GroupOf>(buf: &Buffer, count: usize) -> Vec<Xyzz<P::F>> {
     s.iter().map(P::raw).collect()
 }
 
-/// The MSM's value from accumulation `i` of `plan`: each window's partials summed, then
-/// Horner from the top window.
-pub(crate) fn combine<P: GroupOf>(plan: &Plan, scratch: &PlanScratch, i: usize) -> Xyzz<P::F> {
-    let pts = read_points::<P>(&scratch.partials[i], plan.n_windows * plan.reduce_groups);
+/// The MSM's value from accumulation `i` of set `set` of `plan`: each window's partials
+/// summed, then Horner from the top window.
+pub(crate) fn combine<P: GroupOf>(
+    plan: &Plan,
+    scratch: &PlanScratch,
+    set: usize,
+    i: usize,
+) -> Xyzz<P::F> {
+    let groups = plan.reduce_groups_for(scratch.sets[set].group);
+    let per = plan.n_windows * groups;
+    let all = read_points::<P>(&scratch.sets[set].partials, (i + 1) * per);
+    let pts = &all[i * per..];
     let mut acc = Xyzz::<P::F>::ZERO;
     for w in (0..plan.n_windows).rev() {
         if w + 1 < plan.n_windows {
@@ -663,7 +850,7 @@ pub(crate) fn combine<P: GroupOf>(plan: &Plan, scratch: &PlanScratch, i: usize) 
                 acc = acc.dbl();
             }
         }
-        for p in &pts[w * plan.reduce_groups..(w + 1) * plan.reduce_groups] {
+        for p in &pts[w * groups..(w + 1) * groups] {
             acc.add_assign(p);
         }
     }
@@ -749,7 +936,7 @@ mod tests {
             assert_eq!(p.n_buckets, 1 << (p.c - 1));
             assert!(p.slices * p.slice_len >= p.n_points(), "{p:?}");
             assert!(
-                p.reduce_groups * REDUCE_TG * p.reduce_len >= p.n_buckets,
+                p.reduce_groups * SIMD * p.reduce_len >= p.n_buckets,
                 "{p:?}"
             );
         }

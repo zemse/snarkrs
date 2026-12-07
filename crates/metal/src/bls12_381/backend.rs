@@ -30,16 +30,19 @@ use std::time::Instant;
 use objc2::rc::autoreleasepool;
 use objc2_metal::MTLBuffer;
 use rayon::prelude::*;
-use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Projective};
-use snarkrs_field::{BigInteger, One, PrimeField, Zero};
+use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
+use snarkrs_field::bls12_381::raw::RawFq2;
+use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::{BigInteger, CurveGroup, One, PrimeField, Zero};
 use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
-use snarkrs_msm::bls12_381::{msm_view, G2Bases};
+use snarkrs_msm::bls12_381::{msm_affine, msm_view, G2Bases};
 
 use super::msm::{
-    combine, combine_ones, encode_ones, encode_plan, ones_groups, projective, projective_g2,
-    upload_g1, upload_g2, Bases, Group, MsmPipes, Plan, PlanScratch, Points, Pool, Submit, Words,
+    combine, combine_ones, encode_ones, encode_plan, encode_presum, ones_groups, projective,
+    projective_g2, upload_g1, upload_g2, AccSet, Bases, Group, Groups, MsmPipes, Plan, PlanScratch,
+    Points, Pool, Submit, Words,
 };
 use super::stages::{fr_buffer, StagePipes, StagesResident};
 use super::{bad, NAME};
@@ -124,11 +127,11 @@ pub struct BlsMetalCircuit {
     pk: ProvingKeyOf<Bls12_381>,
     gpu: Arc<Gpu>,
     stages: StagesResident,
-    a: Buffer,
-    b_g1: Buffer,
-    /// H's bases then L's.
-    hl: Buffer,
+    /// Every G1 base: A, B-in-G1, H, then L, so one dispatch can reach any of them.
+    g1: Buffer,
     b_g2: G2Bases,
+    /// The same bases as ark affines, for the CPU's grouped share.
+    b_g2_host: Vec<G2Affine>,
     /// The same bases on the device, when the library has G2.
     b_g2_gpu: Option<Buffer>,
     /// Permille of stage 6's bases, from the top, the GPU takes; see [`Self::steer`].
@@ -146,8 +149,8 @@ struct ProofScratch {
     wit_std: Buffer,
     /// A, B and C over the domain.
     vectors: Buffer,
-    /// H in standard form, then the private witness: the merged H and L plan's scalars.
-    hl_scalars: Buffer,
+    /// H in standard form, the H plan's scalars.
+    h_std: Buffer,
     /// Witness indices whose value is neither 0 nor 1, ascending.
     general: Buffer,
     /// Witness indices whose value is 1, ascending.
@@ -156,16 +159,29 @@ struct ProofScratch {
     ones_partials: [Buffer; 3],
     /// The G2 ones sum's partials.
     ones_g2: Buffer,
+    /// The general entries grouped by value: `members[start[g] .. start[g + 1]]` share the
+    /// scalar `values[g]`.
+    members: Buffer,
+    start: Buffer,
+    values: Buffer,
 }
 
-/// Stage 6's split for one proof, see [`BlsMetalCircuit::g2_job`].
-struct G2Job {
-    split: usize,
-    plan: Option<(Plan, PlanScratch)>,
-    /// Where the GPU's entries start in the general and the ones list.
-    gen_off: usize,
-    ones_off: usize,
-    n_ones: usize,
+impl ProofScratch {
+    /// Every buffer that held the witness or anything derived from it, zeroed.
+    fn scrub(&self) {
+        for b in [
+            &self.wit_mont,
+            &self.wit_std,
+            &self.vectors,
+            &self.h_std,
+            &self.general,
+            &self.ones,
+            &self.members,
+            &self.values,
+        ] {
+            crate::alloc::scrub(b);
+        }
+    }
 }
 
 /// The GPU's starting share of stage 6, permille: `G16_BLS_METAL_G2_SHARE`, else
@@ -228,17 +244,16 @@ impl BlsMetalCircuit {
             return Err(bad("more than 2^31 points do not fit the entry encoding"));
         }
         let stages = StagesResident::new(&gpu.device, &gpu.stages, &pk)?;
-        let (gpu_side, b_g2) = rayon::join(
-            || -> Result<_, ProveError> {
-                Ok((
-                    upload_g1(&gpu.device, &[&pk.a_query])?,
-                    upload_g1(&gpu.device, &[&pk.b_g1_query])?,
-                    upload_g1(&gpu.device, &[&pk.h_query, &pk.l_query])?,
-                ))
+        let (g1, b_g2) = rayon::join(
+            || {
+                upload_g1(
+                    &gpu.device,
+                    &[&pk.a_query, &pk.b_g1_query, &pk.h_query, &pk.l_query],
+                )
             },
             || G2Bases::new(&pk.b_g2_query),
         );
-        let (a, b_g1, hl) = gpu_side?;
+        let g1 = g1?;
         let b_g2_gpu = gpu
             .msm
             .has_g2()
@@ -252,7 +267,7 @@ impl BlsMetalCircuit {
         ] {
             *q = Vec::new();
         }
-        pk.b_g2_query = Vec::new();
+        let b_g2_host = std::mem::take(&mut pk.b_g2_query);
         pk.coeffs = snarkrs_formats::CoefficientsOf {
             row_ptr: Default::default(),
             signal: Default::default(),
@@ -263,10 +278,9 @@ impl BlsMetalCircuit {
             pk,
             gpu,
             stages,
-            a,
-            b_g1,
-            hl,
+            g1,
             b_g2,
+            b_g2_host,
             g2_share: AtomicU32::new(initial_g2_share(b_g2_gpu.is_some())),
             g2_pinned: AtomicBool::new(std::env::var_os("G16_BLS_METAL_G2_SHARE").is_some()),
             b_g2_gpu,
@@ -293,10 +307,6 @@ impl BlsMetalCircuit {
         self.stages.domain_size()
     }
 
-    fn n_priv(&self) -> usize {
-        self.pk.n_vars - self.pk.n_public - 1
-    }
-
     fn take_scratch(&self) -> Result<ProofScratch, ProveError> {
         if let Some(s) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Ok(s);
@@ -312,11 +322,14 @@ impl BlsMetalCircuit {
             wit_mont: fr_buffer(dev, nv)?,
             wit_std: fr_buffer(dev, nv)?,
             vectors: fr_buffer(dev, 3 * n)?,
-            hl_scalars: fr_buffer(dev, n + self.n_priv())?,
+            h_std: fr_buffer(dev, n)?,
             general: u32s(nv)?,
             ones: u32s(nv)?,
             ones_partials: [partials()?, partials()?, partials()?],
             ones_g2: crate::alloc::shared(dev, 2 * ones_groups(nv) * xyzz)?,
+            members: u32s(nv)?,
+            start: u32s(nv + 1)?,
+            values: fr_buffer(dev, nv)?,
         })
     }
 
@@ -330,12 +343,12 @@ impl BlsMetalCircuit {
         Ok(())
     }
 
-    /// The witness into `sc`: Montgomery when `mont`, standard form, the two index lists,
-    /// and the private part behind H in `hl_scalars` when `tail`.
-    fn pack_witness(&self, sc: &ProofScratch, witness: &[Fr], mont: bool, tail: bool) -> Classes {
+    /// The witness into `sc`: Montgomery when `mont`, standard form, and the two index
+    /// lists.
+    fn pack_witness(&self, sc: &ProofScratch, witness: &[Fr], mont: bool) -> Classes {
         let nv = witness.len();
         let n_pub = self.pk.n_public;
-        // SAFETY: every buffer below was sized for `n_vars` (or `n + n_priv`) elements of
+        // SAFETY: every buffer below was sized for `n_vars` elements of
         // its type in shared storage, and the scratch is this proof's alone: no command
         // buffer holds it until this proof commits one.
         let (wm, ws, gen, ones) = unsafe {
@@ -396,40 +409,82 @@ impl BlsMetalCircuit {
             c.bits = c.bits.max(bits);
             c.bits_private = c.bits_private.max(bits_priv);
         }
-        if tail {
-            let n = self.n();
-            // SAFETY: as above; `hl_scalars` holds `n + n_priv` scalars and the stages
-            // write only its first `n`.
-            let t = unsafe {
-                core::slice::from_raw_parts_mut(
-                    (sc.hl_scalars.contents().as_ptr() as *mut PackedScalar).add(n),
-                    nv - n_pub - 1,
-                )
-            };
-            t.copy_from_slice(&ws[n_pub + 1..]);
-        }
         c
     }
 
-    /// The witness plan (A and B-in-G1) and, when the private witness has any general
-    /// scalar, L's own plan.
-    fn witness_plans(&self, c: &Classes) -> (Option<Plan>, Option<Plan>) {
-        let w = (c.general > 0).then(|| Plan::new(0, c.general, c.bits));
-        let l = (c.general > c.general_public)
-            .then(|| Plan::new(0, c.general - c.general_public, c.bits_private));
-        (w, l)
+    /// Groups the general entries by value into `sc.members`, `sc.start` and `sc.values`,
+    /// a group cut after [`GROUP_CAP`] members, and returns how many groups there are.
+    fn group_witness(&self, sc: &ProofScratch, c: &Classes) -> usize {
+        let nv = self.pk.n_vars;
+        // SAFETY: this proof's own scratch, sized for `n_vars` (and one more start), written
+        // by its pack and not yet held by any command buffer.
+        let (gen, ws, members, start, values) = unsafe {
+            (
+                core::slice::from_raw_parts(
+                    sc.general.contents().as_ptr() as *const u32,
+                    c.general,
+                ),
+                core::slice::from_raw_parts(
+                    sc.wit_std.contents().as_ptr() as *const PackedScalar,
+                    nv,
+                ),
+                core::slice::from_raw_parts_mut(sc.members.contents().as_ptr() as *mut u32, nv),
+                core::slice::from_raw_parts_mut(sc.start.contents().as_ptr() as *mut u32, nv + 1),
+                core::slice::from_raw_parts_mut(
+                    sc.values.contents().as_ptr() as *mut PackedScalar,
+                    nv,
+                ),
+            )
+        };
+        let mut sorted = gen.to_vec();
+        // By value, most significant limb first; the order inside a group does not matter.
+        sorted.par_sort_unstable_by(|&x, &y| {
+            ws[x as usize]
+                .v
+                .iter()
+                .rev()
+                .cmp(ws[y as usize].v.iter().rev())
+        });
+        // Runs of one value, cut at GROUP_CAP.
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut k = 0;
+        while k < sorted.len() {
+            let v = &ws[sorted[k] as usize].v;
+            let mut e = k + 1;
+            while e < sorted.len() && e - k < GROUP_CAP && ws[sorted[e] as usize].v == *v {
+                e += 1;
+            }
+            runs.push((k as u32, e as u32));
+            k = e;
+        }
+        // Longest first, so a SIMD group's threads walk chains of one length.
+        runs.sort_by_key(|&(a, b)| std::cmp::Reverse(b - a));
+        let mut at = 0;
+        for (g, &(a, b)) in runs.iter().enumerate() {
+            let (a, b) = (a as usize, b as usize);
+            start[g] = at as u32;
+            values[g] = ws[sorted[a] as usize];
+            members[at..at + b - a].copy_from_slice(&sorted[a..b]);
+            at += b - a;
+        }
+        start[runs.len()] = at as u32;
+        runs.len()
     }
 
-    /// Stage 6's split for this proof: witness entries below the split go to the CPU, the
-    /// rest to the GPU, as a G2 plan over their general scalars and a G2 ones sum.
-    fn g2_job(&self, sc: &ProofScratch, c: &Classes) -> Result<G2Job, ProveError> {
+    /// Plans the witness MSMs of one proof: A, B-in-G1, L and the GPU's share of B-in-G2
+    /// (entries at or above the split). Grouped when the witness repeats enough values
+    /// that summing each value's bases first is cheaper (`G16_BLS_METAL_GROUP=0|1` forces
+    /// either).
+    fn witness_job(&self, sc: &ProofScratch, c: &Classes) -> Result<WitnessJob, ProveError> {
         let nv = self.pk.n_vars;
-        let share = match self.b_g2_gpu {
-            Some(_) => self.g2_share.load(Ordering::Relaxed) as usize,
-            None => 0,
+        let gpu_g2 = self.b_g2_gpu.is_some();
+        let share = if gpu_g2 {
+            self.g2_share.load(Ordering::Relaxed) as usize
+        } else {
+            0
         };
         let split = nv - nv * share / 1000;
-        // SAFETY: the lists were written by this proof's pack, and nothing writes them.
+        // SAFETY: written by this proof's pack, and nothing writes them.
         let (gen, ones) = unsafe {
             (
                 core::slice::from_raw_parts(
@@ -439,60 +494,355 @@ impl BlsMetalCircuit {
                 core::slice::from_raw_parts(sc.ones.contents().as_ptr() as *const u32, c.ones),
             )
         };
-        let gen_off = gen.partition_point(|&i| (i as usize) < split);
-        let ones_off = ones.partition_point(|&i| (i as usize) < split);
-        let plan = (gen_off < c.general).then(|| Plan::new(0, c.general - gen_off, c.bits));
-        let plan = match plan {
-            Some(p) => Some((p, PlanScratch::take(&self.gpu.pool, &p, Group::G2, 1)?)),
-            None => None,
+        let gen_g2 = gen.partition_point(|&i| (i as usize) < split);
+        let ones_g2 = ones.partition_point(|&i| (i as usize) < split);
+        let pool = &self.gpu.pool;
+        let forced = std::env::var("G16_BLS_METAL_GROUP").ok();
+        let mode = if c.general == 0 {
+            Mode::None
+        } else {
+            let groups = match forced.as_deref() {
+                Some("0") => None,
+                _ => Some(self.group_witness(sc, c)),
+            };
+            // A plain witness plan costs `windows * m` mixed additions an accumulation;
+            // a grouped one `windows * groups * 1.5` plus the `m` of the pre-sum.
+            let windows = (c.bits as usize + 1).div_ceil(13);
+            let grouped = groups.filter(|&g| {
+                forced.as_deref() == Some("1")
+                    || 3 * windows * g + 2 * c.general < 2 * windows * c.general
+            });
+            match grouped {
+                Some(groups) => {
+                    let plan = Plan::new(groups, 0, c.bits);
+                    let mut sets = vec![(Group::G1, 3)];
+                    if gpu_g2 && gen_g2 < c.general {
+                        sets.push((Group::G2, 1));
+                    }
+                    let ps = PlanScratch::take(pool, &plan, &sets)?;
+                    let agg = pool.take(3 * groups * Group::G1.xyzz())?;
+                    let agg_g2 = (sets.len() == 2)
+                        .then(|| pool.take(groups * Group::G2.xyzz()))
+                        .transpose()?;
+                    Mode::Grouped {
+                        plan,
+                        ps,
+                        groups,
+                        agg,
+                        agg_g2,
+                    }
+                }
+                None => {
+                    let take =
+                        |n: usize, bits: u32, set: (Group, usize)| -> Result<_, ProveError> {
+                            if n == 0 {
+                                return Ok(None);
+                            }
+                            let p = Plan::new(0, n, bits);
+                            Ok(Some((p, PlanScratch::take(pool, &p, &[set])?)))
+                        };
+                    Mode::Plain {
+                        ab: take(c.general, c.bits, (Group::G1, 2))?,
+                        l: take(c.general - c.general_public, c.bits_private, (Group::G1, 1))?,
+                        g2: match gpu_g2 {
+                            true => take(c.general - gen_g2, c.bits, (Group::G2, 1))?,
+                            false => None,
+                        },
+                    }
+                }
+            }
         };
-        Ok(G2Job {
+        if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
+            eprintln!(
+                "[bls-metal] witness {c:?} split {split}: {}",
+                mode.describe()
+            );
+        }
+        Ok(WitnessJob {
+            c: *c,
             split,
-            plan,
-            gen_off,
-            ones_off,
-            n_ones: c.ones - ones_off,
+            gen_g2,
+            ones_g2,
+            mode,
         })
     }
 
-    /// The GPU's share of stage 6.
-    fn encode_g2(&self, sub: &mut Submit<'_>, sc: &ProofScratch, job: &G2Job) {
-        let Some(bases) = &self.b_g2_gpu else {
-            return;
-        };
-        let g = &self.gpu;
-        let b = Bases { buf: bases, off: 0 };
-        if let Some((plan, ps)) = &job.plan {
-            let points = Points {
-                scalars: &sc.wit_std,
-                scalar_off: 0,
-                idx: Words {
-                    buf: &sc.general,
-                    off: 4 * job.gen_off,
-                },
-                idx_add: 0,
-            };
-            encode_plan(&g.msm, sub, plan, points, &[b], ps);
-        }
-        let ones = Words {
-            buf: &sc.ones,
-            off: 4 * job.ones_off,
-        };
-        encode_ones(&g.msm, Group::G2, sub, ones, job.n_ones, b, &sc.ones_g2);
+    /// Offsets of A, B-in-G1, H, and L (less its witness offset) in the G1 buffer.
+    fn g1_offsets(&self) -> [u32; 4] {
+        let (nv, n) = (self.pk.n_vars as u32, self.n() as u32);
+        let n_pub = self.pk.n_public as u32;
+        [0, nv, 2 * nv, (2 * nv + n).wrapping_sub(n_pub + 1)]
     }
 
-    /// The GPU's share of stage 6, once its submission has completed.
-    fn g2_result(&self, sc: &ProofScratch, job: &G2Job) -> G2Projective {
-        let mut acc = combine_ones::<g2::Config>(&sc.ones_g2, job.n_ones);
-        if let Some((plan, ps)) = &job.plan {
-            acc.add_assign(&combine::<g2::Config>(plan, ps, 0));
+    /// Encodes the witness MSMs and their ones sums.
+    fn encode_witness(&self, sub: &mut Submit<'_>, sc: &ProofScratch, job: &WitnessJob) {
+        let g = &self.gpu;
+        let c = &job.c;
+        let n_pub = self.pk.n_public as u32;
+        let nv = self.pk.n_vars as u32;
+        let [off_a, off_b1, _, off_l] = self.g1_offsets();
+        let g1 = |off| Bases::affine(&self.g1, off, Group::G1);
+        let b2 = self
+            .b_g2_gpu
+            .as_ref()
+            .map(|buf| Bases::affine(buf, 0, Group::G2));
+        let words = |buf, k: usize| Words { buf, off: 4 * k };
+        let one = |bases| AccSet {
+            bases,
+            n: 1,
+            stride: 0,
+        };
+        match &job.mode {
+            Mode::None => {}
+            Mode::Plain { ab, l: lp, g2 } => {
+                let points = |k: usize| Points {
+                    scalars: &sc.wit_std,
+                    scalar_off: 0,
+                    idx: words(&sc.general, k),
+                    idx_add: 0,
+                };
+                if let Some((plan, ps)) = ab {
+                    let set = AccSet {
+                        bases: g1(off_a),
+                        n: 2,
+                        stride: off_b1 - off_a,
+                    };
+                    encode_plan(&g.msm, sub, plan, points(0), &[set], ps);
+                }
+                if let Some((plan, ps)) = lp {
+                    let pts = points(c.general_public);
+                    encode_plan(&g.msm, sub, plan, pts, &[one(g1(off_l))], ps);
+                }
+                if let (Some((plan, ps)), Some(b2)) = (g2, b2) {
+                    encode_plan(&g.msm, sub, plan, points(job.gen_g2), &[one(b2)], ps);
+                }
+            }
+            Mode::Grouped {
+                plan,
+                ps,
+                groups,
+                agg,
+                agg_g2,
+            } => {
+                let gr = Groups {
+                    members: &sc.members,
+                    start: &sc.start,
+                    groups: *groups,
+                    entries: c.general,
+                };
+                let sets = [(0, nv, off_a), (0, nv, off_b1), (n_pub + 1, nv, off_l)];
+                encode_presum(&g.msm, sub, gr, &sets, Group::G1, &self.g1, agg);
+                let x = |buf, group| Bases {
+                    buf,
+                    off: 0,
+                    group,
+                    xyzz: true,
+                };
+                let mut acc = vec![AccSet {
+                    bases: x(agg, Group::G1),
+                    n: 3,
+                    stride: *groups as u32,
+                }];
+                if let (Some(out), Some(b2)) = (agg_g2, b2) {
+                    let set = [(job.split as u32, nv, 0)];
+                    encode_presum(&g.msm, sub, gr, &set, Group::G2, b2.buf, out);
+                    acc.push(one(x(out, Group::G2)));
+                }
+                let points = Points {
+                    scalars: &sc.values,
+                    scalar_off: 0,
+                    idx: words(&sc.general, 0),
+                    idx_add: 0,
+                };
+                encode_plan(&g.msm, sub, plan, points, &acc, ps);
+            }
         }
-        projective_g2(&acc)
+        let ones = |k| words(&sc.ones, k);
+        let (n, n_l) = (c.ones, c.ones - c.ones_public);
+        encode_ones(
+            &g.msm,
+            Group::G1,
+            sub,
+            ones(0),
+            n,
+            g1(off_a),
+            &sc.ones_partials[0],
+        );
+        encode_ones(
+            &g.msm,
+            Group::G1,
+            sub,
+            ones(0),
+            n,
+            g1(off_b1),
+            &sc.ones_partials[1],
+        );
+        let l1 = ones(c.ones_public);
+        encode_ones(
+            &g.msm,
+            Group::G1,
+            sub,
+            l1,
+            n_l,
+            g1(off_l),
+            &sc.ones_partials[2],
+        );
+        if let Some(b2) = b2 {
+            let n = c.ones - job.ones_g2;
+            encode_ones(
+                &g.msm,
+                Group::G2,
+                sub,
+                ones(job.ones_g2),
+                n,
+                b2,
+                &sc.ones_g2,
+            );
+        }
+    }
+
+    /// A, B-in-G1, L and the GPU's share of B-in-G2, once the submission has completed.
+    fn witness_results(
+        &self,
+        sc: &ProofScratch,
+        job: &WitnessJob,
+    ) -> (G1Projective, G1Projective, G1Projective, G2Projective) {
+        let c = &job.c;
+        let mut a = combine_ones::<g1::Config>(&sc.ones_partials[0], c.ones);
+        let mut b = combine_ones::<g1::Config>(&sc.ones_partials[1], c.ones);
+        let mut l = combine_ones::<g1::Config>(&sc.ones_partials[2], c.ones - c.ones_public);
+        let mut b2 = match self.b_g2_gpu {
+            Some(_) => combine_ones::<g2::Config>(&sc.ones_g2, c.ones - job.ones_g2),
+            None => snarkrs_field::bls12_381::point::Xyzz::ZERO,
+        };
+        match &job.mode {
+            Mode::None => {}
+            Mode::Plain { ab, l: lp, g2 } => {
+                if let Some((plan, ps)) = ab {
+                    a.add_assign(&combine::<g1::Config>(plan, ps, 0, 0));
+                    b.add_assign(&combine::<g1::Config>(plan, ps, 0, 1));
+                }
+                if let Some((plan, ps)) = lp {
+                    l.add_assign(&combine::<g1::Config>(plan, ps, 0, 0));
+                }
+                if let Some((plan, ps)) = g2 {
+                    b2.add_assign(&combine::<g2::Config>(plan, ps, 0, 0));
+                }
+            }
+            Mode::Grouped {
+                plan, ps, agg_g2, ..
+            } => {
+                a.add_assign(&combine::<g1::Config>(plan, ps, 0, 0));
+                b.add_assign(&combine::<g1::Config>(plan, ps, 0, 1));
+                l.add_assign(&combine::<g1::Config>(plan, ps, 0, 2));
+                if agg_g2.is_some() {
+                    b2.add_assign(&combine::<g2::Config>(plan, ps, 1, 0));
+                }
+            }
+        }
+        (
+            projective(&a),
+            projective(&b),
+            projective(&l),
+            projective_g2(&b2),
+        )
+    }
+
+    fn give_job(&self, job: WitnessJob) {
+        let pool = &self.gpu.pool;
+        match job.mode {
+            Mode::None => {}
+            Mode::Plain { ab, l, g2 } => {
+                for (_, ps) in [ab, l, g2].into_iter().flatten() {
+                    ps.give(pool);
+                }
+            }
+            Mode::Grouped {
+                ps, agg, agg_g2, ..
+            } => {
+                ps.give(pool);
+                pool.give(std::iter::once(agg).chain(agg_g2));
+            }
+        }
+    }
+
+    /// The H plan, dense over the domain.
+    fn h_plan(&self) -> Result<(Plan, PlanScratch), ProveError> {
+        let plan = Plan::new(self.n(), 0, 255);
+        if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
+            eprintln!("[bls-metal] h {plan:?}");
+        }
+        Ok((
+            plan,
+            PlanScratch::take(&self.gpu.pool, &plan, &[(Group::G1, 1)])?,
+        ))
+    }
+
+    fn encode_h(&self, sub: &mut Submit<'_>, sc: &ProofScratch, (plan, ps): &(Plan, PlanScratch)) {
+        let points = Points {
+            scalars: &sc.h_std,
+            scalar_off: 0,
+            idx: Words {
+                buf: &sc.general,
+                off: 0,
+            },
+            idx_add: 0,
+        };
+        let set = AccSet {
+            bases: Bases::affine(&self.g1, self.g1_offsets()[2], Group::G1),
+            n: 1,
+            stride: 0,
+        };
+        encode_plan(&self.gpu.msm, sub, plan, points, &[set], ps);
+    }
+
+    /// Stages 5 to 9 behind `ahead` (the stages, or nothing), in one attempt, with the CPU's
+    /// share of B-in-G2 beside it: `(A, B1, L, H, B2)`.
+    fn run_msms(
+        &self,
+        sc: &ProofScratch,
+        witness: &[Fr],
+        c: &Classes,
+        ahead: &dyn Fn(&mut Submit<'_>),
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        let job = self.witness_job(sc, c)?;
+        let h = match self.h_plan() {
+            Ok(h) => h,
+            Err(e) => {
+                self.give_job(job);
+                return Err(e);
+            }
+        };
+        let g = &self.gpu;
+        let r = self.beside_g2(witness, sc, &job, || {
+            autoreleasepool(|_| {
+                crate::cb::with_retry(&g.queue, |queue| {
+                    let mut sub = Submit::new(queue, &g.seal);
+                    ahead(&mut sub);
+                    self.encode_witness(&mut sub, sc, &job);
+                    self.encode_h(&mut sub, sc, &h);
+                    sub.finish()
+                })
+            })?;
+            let (a, b1, l, b2) = self.witness_results(sc, &job);
+            let hg = projective(&combine::<g1::Config>(&h.0, &h.1, 0, 0));
+            Ok((a, b1, l, hg, b2))
+        });
+        self.give_job(job);
+        h.1.give(&g.pool);
+        let ((a_g1, b_g1, l_g1, h_g1, b2_gpu), b2_cpu) = r?;
+        Ok(MsmOutputsOf {
+            a_g1,
+            b_g2: b2_cpu + b2_gpu,
+            b_g1,
+            l_g1,
+            h_g1,
+        })
     }
 
     /// Moves the GPU's share of stage 6 towards where the two sides finish together. The
     /// GPU's side is the whole of its work, so the step is a fraction of the gap and not a
-    /// solve; a share pinned by `G16_BLS_METAL_G2_SHARE` stays put.
+    /// solve; a pinned share stays put.
     fn steer(&self, gpu: f64, cpu: f64) {
         if self.b_g2_gpu.is_none() || self.g2_pinned.load(Ordering::Relaxed) {
             return;
@@ -507,14 +857,17 @@ impl BlsMetalCircuit {
     fn beside_g2<T>(
         &self,
         witness: &[Fr],
-        split: usize,
+        sc: &ProofScratch,
+        job: &WitnessJob,
         gpu: impl FnOnce() -> Result<T, ProveError>,
     ) -> Result<(T, G2Projective), ProveError> {
+        let split = job.split;
         let start = Instant::now();
-        let r = std::thread::scope(|s| {
+        let (r, g2, gpu_t, cpu_t) = std::thread::scope(|s| {
             let g2 = s.spawn(|| {
-                let p = match split {
-                    0 => G2Projective::zero(),
+                let p = match (&job.mode, split) {
+                    (_, 0) => G2Projective::zero(),
+                    (Mode::Grouped { groups, .. }, _) => self.cpu_g2_grouped(sc, job, *groups),
                     _ => msm_view(self.b_g2.view(0..split), &witness[..split]),
                 };
                 (p, start.elapsed())
@@ -533,149 +886,120 @@ impl BlsMetalCircuit {
             }
             Ok::<_, ProveError>((r, g2, gpu_t.as_secs_f64(), g2_t.as_secs_f64()))
         })?;
-        let (r, g2, gpu_t, cpu_t) = r;
         let r = r?;
         self.steer(gpu_t, cpu_t);
         Ok((r, g2))
     }
 
-    /// The witness plan's two accumulations and the A and B1 ones sums.
-    fn encode_witness(
-        &self,
-        sub: &mut Submit<'_>,
-        sc: &ProofScratch,
-        c: &Classes,
-        plan: Option<(&Plan, &PlanScratch)>,
-    ) {
-        let g = &self.gpu;
-        if let Some((plan, ps)) = plan {
-            let points = Points {
-                scalars: &sc.wit_std,
-                scalar_off: 0,
-                idx: Words {
-                    buf: &sc.general,
-                    off: 0,
-                },
-                idx_add: 0,
-            };
-            let bases = [
-                Bases {
-                    buf: &self.a,
-                    off: 0,
-                },
-                Bases {
-                    buf: &self.b_g1,
-                    off: 0,
-                },
-            ];
-            encode_plan(&g.msm, sub, plan, points, &bases, ps);
-        }
-        let ones = Words {
-            buf: &sc.ones,
-            off: 0,
+    /// The CPU's share of B-in-G2 over the grouped witness: each value's bases below the
+    /// split summed (raw XYZZ mixed additions), the sums normalised in one batch, one GLV
+    /// Pippenger over the distinct values, and the ones below the split added.
+    fn cpu_g2_grouped(&self, sc: &ProofScratch, job: &WitnessJob, groups: usize) -> G2Projective {
+        let split = job.split as u32;
+        let bases = &self.b_g2_host;
+        // SAFETY: the grouping and the lists were written by this proof's host code before
+        // any submission, and no kernel writes them.
+        let (members, start, values, ones) = unsafe {
+            (
+                core::slice::from_raw_parts(
+                    sc.members.contents().as_ptr() as *const u32,
+                    job.c.general,
+                ),
+                core::slice::from_raw_parts(sc.start.contents().as_ptr() as *const u32, groups + 1),
+                core::slice::from_raw_parts(
+                    sc.values.contents().as_ptr() as *const PackedScalar,
+                    groups,
+                ),
+                core::slice::from_raw_parts(sc.ones.contents().as_ptr() as *const u32, job.ones_g2),
+            )
         };
-        encode_ones(
-            &g.msm,
-            Group::G1,
-            sub,
-            ones,
-            c.ones,
-            Bases {
-                buf: &self.a,
-                off: 0,
-            },
-            &sc.ones_partials[0],
-        );
-        encode_ones(
-            &g.msm,
-            Group::G1,
-            sub,
-            ones,
-            c.ones,
-            Bases {
-                buf: &self.b_g1,
-                off: 0,
-            },
-            &sc.ones_partials[1],
-        );
-    }
-
-    /// L's ones sum, its private ones at their place in the HL buffer.
-    fn encode_l_ones(&self, sub: &mut Submit<'_>, sc: &ProofScratch, c: &Classes) {
-        let off = (self.n() as u32).wrapping_sub(self.pk.n_public as u32 + 1);
-        encode_ones(
-            &self.gpu.msm,
-            Group::G1,
-            sub,
-            Words {
-                buf: &sc.ones,
-                off: 4 * c.ones_public,
-            },
-            c.ones - c.ones_public,
-            Bases { buf: &self.hl, off },
-            &sc.ones_partials[2],
-        );
-    }
-
-    /// `A` and `B1` from the witness plan and its ones sums.
-    fn witness_results(
-        &self,
-        sc: &ProofScratch,
-        c: &Classes,
-        plan: Option<(&Plan, &PlanScratch)>,
-    ) -> (G1Projective, G1Projective) {
-        let mut a = combine_ones::<g1::Config>(&sc.ones_partials[0], c.ones);
-        let mut b = combine_ones::<g1::Config>(&sc.ones_partials[1], c.ones);
-        if let Some((plan, ps)) = plan {
-            a.add_assign(&combine::<g1::Config>(plan, ps, 0));
-            b.add_assign(&combine::<g1::Config>(plan, ps, 1));
-        }
-        (projective(&a), projective(&b))
+        let sum = |ms: &[u32]| {
+            let mut acc = Xyzz::<RawFq2>::ZERO;
+            for &m in ms.iter().filter(|&&m| m < split) {
+                let p = &bases[m as usize];
+                if !p.infinity {
+                    let [x, y] = g2::Config::raw_xy(p);
+                    acc.madd(x, y);
+                }
+            }
+            g2::Config::projective(&acc)
+        };
+        let sums: Vec<G2Projective> = (0..groups)
+            .into_par_iter()
+            .map(|g| sum(&members[start[g] as usize..start[g + 1] as usize]))
+            .collect();
+        let affine = G2Projective::normalize_batch(&sums);
+        let scalars: Vec<Fr> = values
+            .iter()
+            .map(|v| v.to_fr().expect("a canonical witness value"))
+            .collect();
+        msm_affine(&affine, &scalars) + sum(ones)
     }
 
     fn give(&self, sc: ProofScratch) {
-        for b in [
-            &sc.wit_mont,
-            &sc.wit_std,
-            &sc.vectors,
-            &sc.hl_scalars,
-            &sc.general,
-            &sc.ones,
-        ] {
-            crate::alloc::scrub(b);
-        }
+        sc.scrub();
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if pool.len() < MAX_POOLED {
             pool.push(sc);
         }
     }
+}
 
-    fn take_plan(
-        &self,
-        plan: Option<Plan>,
-        accumulations: usize,
-    ) -> Result<Option<(Plan, PlanScratch)>, ProveError> {
-        if let Some(p) = plan.filter(|_| std::env::var_os("G16_BLS_METAL_PROFILE").is_some()) {
-            eprintln!("[bls-metal] plan {p:?}");
-        }
-        plan.map(|p| {
-            Ok((
-                p,
-                PlanScratch::take(&self.gpu.pool, &p, Group::G1, accumulations)?,
-            ))
-        })
-        .transpose()
-    }
+/// The witness MSMs of one proof, planned; see [`BlsMetalCircuit::witness_job`].
+struct WitnessJob {
+    c: Classes,
+    /// B-in-G2 entries below it go to the CPU.
+    split: usize,
+    /// Where the GPU's share of B-in-G2 starts in the general and the ones list.
+    gen_g2: usize,
+    ones_g2: usize,
+    mode: Mode,
+}
 
-    fn give_plan(&self, p: Option<(Plan, PlanScratch)>) {
-        if let Some((_, ps)) = p {
-            ps.give(&self.gpu.pool);
+#[allow(clippy::large_enum_variant)]
+enum Mode {
+    /// No general entry: the ones sums are all there is.
+    None,
+    /// A and B1 over one plan of the general entries, L over its private suffix, the GPU's
+    /// B2 share over its own suffix.
+    Plain {
+        ab: Option<(Plan, PlanScratch)>,
+        l: Option<(Plan, PlanScratch)>,
+        g2: Option<(Plan, PlanScratch)>,
+    },
+    /// One plan over the distinct values, with each MSM's bases pre-summed per value:
+    /// accumulations A, B1, L and (when the GPU has a share) B2.
+    Grouped {
+        plan: Plan,
+        ps: PlanScratch,
+        groups: usize,
+        /// The pre-sums for A, B1 and L, `groups` each, back to back.
+        agg: Buffer,
+        agg_g2: Option<Buffer>,
+    },
+}
+
+impl Mode {
+    fn describe(&self) -> String {
+        match self {
+            Mode::None => "no general entries".into(),
+            Mode::Plain { ab, l, g2 } => format!(
+                "plain ab {:?} l {:?} g2 {:?}",
+                ab.as_ref().map(|p| p.0),
+                l.as_ref().map(|p| p.0),
+                g2.as_ref().map(|p| p.0)
+            ),
+            Mode::Grouped { plan, groups, .. } => format!("grouped {groups} groups {plan:?}"),
         }
     }
 }
 
+/// Most members a group gets: a value repeated more often is split over several groups,
+/// so no pre-sum thread walks a long chain.
+const GROUP_CAP: usize = 32;
+
 /// What [`HPolyOf::Device`] carries out of [`PreparedCircuit::compute_h`]: the proof's
-/// scratch, H in standard form at the head of `hl_scalars`. Back to the pool on drop.
+/// scratch, H in standard form in `h_std`. Back to the pool on drop.
 pub struct HHandle {
     scratch: Option<ProofScratch>,
     pool: Arc<Mutex<Vec<ProofScratch>>>,
@@ -692,7 +1016,7 @@ impl HHandle {
         // SAFETY: `len` scalars in shared storage, written by a completed submission.
         let s = unsafe {
             core::slice::from_raw_parts(
-                self.sc().hl_scalars.contents().as_ptr() as *const PackedScalar,
+                self.sc().h_std.contents().as_ptr() as *const PackedScalar,
                 self.len,
             )
         };
@@ -703,16 +1027,7 @@ impl HHandle {
 impl Drop for HHandle {
     fn drop(&mut self) {
         if let Some(sc) = self.scratch.take() {
-            for b in [
-                &sc.wit_mont,
-                &sc.wit_std,
-                &sc.vectors,
-                &sc.hl_scalars,
-                &sc.general,
-                &sc.ones,
-            ] {
-                crate::alloc::scrub(b);
-            }
+            sc.scrub();
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             if pool.len() < MAX_POOLED {
                 pool.push(sc);
@@ -746,7 +1061,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         self.check_witness(witness)?;
         let start = Instant::now();
         let sc = self.take_scratch()?;
-        self.pack_witness(&sc, witness, true, false);
+        self.pack_witness(&sc, witness, true);
         t.gather_us += start.elapsed().as_micros() as u64;
         let start = Instant::now();
         let g = &self.gpu;
@@ -758,7 +1073,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
                     &mut sub,
                     &sc.wit_mont,
                     &sc.vectors,
-                    (&sc.hl_scalars, 0),
+                    (&sc.h_std, 0),
                 );
                 sub.finish()
             })
@@ -804,7 +1119,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
                 // SAFETY: `n` scalars of room, this proof's own scratch.
                 let dst = unsafe {
                     core::slice::from_raw_parts_mut(
-                        sc.hl_scalars.contents().as_ptr() as *mut PackedScalar,
+                        sc.h_std.contents().as_ptr() as *mut PackedScalar,
                         n,
                     )
                 };
@@ -817,180 +1132,36 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
             .or(own.as_ref())
             .expect("one of the two");
         let start = Instant::now();
-        let r = (|| {
-            let c = self.pack_witness(sc, witness, false, false);
-            let (wp, lp) = self.witness_plans(&c);
-            let wp = self.take_plan(wp, 2)?;
-            let lp = self.take_plan(lp, 1)?;
-            let hp = self.take_plan(Some(Plan::new(n, 0, 255)), 1)?;
-            let job = self.g2_job(sc, &c)?;
-            let g = &self.gpu;
-            let r = self.beside_g2(witness, job.split, || {
-                autoreleasepool(|_| {
-                    crate::cb::with_retry(&g.queue, |queue| {
-                        let mut sub = Submit::new(queue, &g.seal);
-                        self.encode_witness(&mut sub, sc, &c, wp.as_ref().map(|(p, s)| (p, s)));
-                        let (hplan, hs) = hp.as_ref().expect("always planned");
-                        let hpoints = Points {
-                            scalars: &sc.hl_scalars,
-                            scalar_off: 0,
-                            idx: Words {
-                                buf: &sc.general,
-                                off: 0,
-                            },
-                            idx_add: 0,
-                        };
-                        encode_plan(
-                            &g.msm,
-                            &mut sub,
-                            hplan,
-                            hpoints,
-                            &[Bases {
-                                buf: &self.hl,
-                                off: 0,
-                            }],
-                            hs,
-                        );
-                        if let Some((lplan, ls)) = &lp {
-                            let lpoints = Points {
-                                scalars: &sc.wit_std,
-                                scalar_off: 0,
-                                idx: Words {
-                                    buf: &sc.general,
-                                    off: 4 * c.general_public,
-                                },
-                                idx_add: 0,
-                            };
-                            let off = (n as u32).wrapping_sub(self.pk.n_public as u32 + 1);
-                            encode_plan(
-                                &g.msm,
-                                &mut sub,
-                                lplan,
-                                lpoints,
-                                &[Bases { buf: &self.hl, off }],
-                                ls,
-                            );
-                        }
-                        self.encode_l_ones(&mut sub, sc, &c);
-                        self.encode_g2(&mut sub, sc, &job);
-                        sub.finish()
-                    })
-                })?;
-                let (a_g1, b_g1) = self.witness_results(sc, &c, wp.as_ref().map(|(p, s)| (p, s)));
-                let (hplan, hs) = hp.as_ref().expect("always planned");
-                let h_g1 = projective(&combine::<g1::Config>(hplan, hs, 0));
-                let mut l =
-                    combine_ones::<g1::Config>(&sc.ones_partials[2], c.ones - c.ones_public);
-                if let Some((lplan, ls)) = &lp {
-                    l.add_assign(&combine::<g1::Config>(lplan, ls, 0));
-                }
-                Ok((a_g1, b_g1, projective(&l), h_g1, self.g2_result(sc, &job)))
-            });
-            self.give_plan(job.plan);
-            self.give_plan(wp);
-            self.give_plan(lp);
-            self.give_plan(hp);
-            r
-        })();
+        let c = self.pack_witness(sc, witness, false);
+        let r = self.run_msms(sc, witness, &c, &|_| {});
         if let Some(sc) = own {
             self.give(sc);
         }
-        let ((a_g1, b_g1, l_g1, h_g1, g2_gpu), b_g2) = r?;
-        let b_g2 = b_g2 + g2_gpu;
         t.msm_us += start.elapsed().as_micros() as u64;
-        Ok(MsmOutputsOf {
-            a_g1,
-            b_g2,
-            b_g1,
-            l_g1,
-            h_g1,
-        })
+        r
     }
 
-    /// Stages 0 to 9 in one attempt, H and L as one MSM: `l_g1` carries their sum and
-    /// `h_g1` is zero, which assembly only adds.
+    /// Stages 0 to 9 in one attempt: the stages' command buffers, then the MSMs' behind
+    /// them on the same queue, with no wait between.
     fn h_and_msms(
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
-        let n = self.n();
         let start = Instant::now();
         let sc = self.take_scratch()?;
-        let r = (|| {
-            let c = self.pack_witness(&sc, witness, true, true);
-            let (wp, _) = self.witness_plans(&c);
-            let n_priv_gen = c.general - c.general_public;
-            let wp = self.take_plan(wp, 2)?;
-            let hp = self.take_plan(Some(Plan::new(n, n_priv_gen, 255)), 1)?;
-            let job = self.g2_job(&sc, &c)?;
-            t.gather_us += start.elapsed().as_micros() as u64;
-            let start = Instant::now();
-            let g = &self.gpu;
-            let r = self.beside_g2(witness, job.split, || {
-                autoreleasepool(|_| {
-                    crate::cb::with_retry(&g.queue, |queue| {
-                        let mut sub = Submit::new(queue, &g.seal);
-                        self.stages.encode(
-                            &g.stages,
-                            &mut sub,
-                            &sc.wit_mont,
-                            &sc.vectors,
-                            (&sc.hl_scalars, 0),
-                        );
-                        self.encode_witness(&mut sub, &sc, &c, wp.as_ref().map(|(p, s)| (p, s)));
-                        let (hplan, hs) = hp.as_ref().expect("always planned");
-                        let points = Points {
-                            scalars: &sc.hl_scalars,
-                            scalar_off: 0,
-                            idx: Words {
-                                buf: &sc.general,
-                                off: 4 * c.general_public,
-                            },
-                            idx_add: (n as u32).wrapping_sub(self.pk.n_public as u32 + 1),
-                        };
-                        encode_plan(
-                            &g.msm,
-                            &mut sub,
-                            hplan,
-                            points,
-                            &[Bases {
-                                buf: &self.hl,
-                                off: 0,
-                            }],
-                            hs,
-                        );
-                        self.encode_l_ones(&mut sub, &sc, &c);
-                        self.encode_g2(&mut sub, &sc, &job);
-                        sub.finish()
-                    })
-                })?;
-                let (a_g1, b_g1) = self.witness_results(&sc, &c, wp.as_ref().map(|(p, s)| (p, s)));
-                let (hplan, hs) = hp.as_ref().expect("always planned");
-                let mut hl = combine::<g1::Config>(hplan, hs, 0);
-                hl.add_assign(&combine_ones::<g1::Config>(
-                    &sc.ones_partials[2],
-                    c.ones - c.ones_public,
-                ));
-                Ok((a_g1, b_g1, projective(&hl), self.g2_result(&sc, &job)))
-            });
-            self.give_plan(job.plan);
-            self.give_plan(wp);
-            self.give_plan(hp);
-            t.msm_us += start.elapsed().as_micros() as u64;
-            r
-        })();
+        let c = self.pack_witness(&sc, witness, true);
+        t.gather_us += start.elapsed().as_micros() as u64;
+        let start = Instant::now();
+        let g = &self.gpu;
+        let r = self.run_msms(&sc, witness, &c, &|sub| {
+            self.stages
+                .encode(&g.stages, sub, &sc.wit_mont, &sc.vectors, (&sc.h_std, 0))
+        });
+        t.msm_us += start.elapsed().as_micros() as u64;
         self.give(sc);
-        let ((a_g1, b_g1, l_g1, g2_gpu), b_g2) = r?;
-        let b_g2 = b_g2 + g2_gpu;
-        Ok(MsmOutputsOf {
-            a_g1,
-            b_g2,
-            b_g1,
-            l_g1,
-            h_g1: G1Projective::zero(),
-        })
+        r
     }
 
     fn h_to_host(&self, h: &HPolyOf<Bls12_381>) -> Option<Vec<Fr>> {
