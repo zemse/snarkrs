@@ -182,7 +182,10 @@ fn sub_mod(a: [u64; 4], b: [u64; 4], m: &[u64; 4]) -> [u64; 4] {
         target_feature = "adx"
     )
 )))]
-#[inline(always)]
+// Out of line on wasm32 only: its u128 limb loop, inlined into every field operation of the
+// MSM's G1 and G2 instances, was 3.7 MB of the browser package.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn mont_mul_portable(a: [u64; 4], b: [u64; 4], m: &[u64; 4], n0: u64) -> [u64; 4] {
     let mut t = [0u64; 4];
     for bi in b {

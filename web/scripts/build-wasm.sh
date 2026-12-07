@@ -75,6 +75,11 @@ printf 'after wasm-bindgen    %10d bytes\n' "$before"
 # 3.8 MB since 2026-09-28: the first deploy after 9 Sep built 3.73 MB. The growth predates the
 # 27-28 Sep bug round (raw rustc output 5.29 MB at its start, 5.36 MB after it) and is being
 # traced; this raise ships the round's wgpu fixes rather than holding them for it.
+# The growth was the CPU MSM's batch-affine windows (387302af, 94070c48, 0412dbe2, 14 Nov) and
+# the earlier 10-12 Oct GLV ladders, which inline the portable `mont_mul` at every field
+# operation: 6.70 MB after wasm-opt at 1fc809b2. `mont_mul_portable` is out of line on wasm32,
+# which brings it to 4.85 MB raw and 2.89 MB after wasm-opt, with Chrome's single-thread CPU
+# prove of js_2x2_d16 and js_8x8_d32 level within 1%.
 printf 'after wasm-opt -O     %10d bytes   budget is 3800000\n' "$after"
 [ "$after" -le 3800000 ] || { echo "over the 3.8 MB budget; see the note above before raising it." >&2; exit 1; }
 
