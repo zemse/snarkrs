@@ -1,8 +1,8 @@
 //! What `groth16 prove` needs to know per curve: which backends exist on it, what `auto`
 //! picks, and where a native witness binary's output goes.
 //!
-//! BN254 has every engine. BLS12-381 proves on the CPU only, on plain arkworks
-//! ([`ArkCpuBackend`]), until it has engines of its own, and an explicit `--backend` it has
+//! BN254 has every engine. BLS12-381 proves on the CPU only, on its own tuned CPU backend
+//! ([`BlsCpuBackend`]), until it has GPU engines of its own, and an explicit `--backend` it has
 //! no engine for is an error rather than a quiet fall back to the CPU: a benchmark that
 //! silently measures another backend is worse than no number.
 
@@ -12,7 +12,7 @@ use anyhow::Result;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::ProvingKeyOf;
-use snarkrs_groth16::{ark_cpu::ArkCpuBackend, Backend, Groth16Curve};
+use snarkrs_groth16::{bls_cpu::BlsCpuBackend, Backend, Groth16Curve};
 use snarkrs_witness::WitnessError;
 
 use crate::{auto, log, BackendKind};
@@ -62,10 +62,10 @@ impl CliCurve for Bls12_381 {
     fn backend(kind: BackendKind, constant_work: bool) -> Result<Box<dyn Backend<Self>>> {
         match kind {
             BackendKind::Cpu if constant_work => anyhow::bail!(
-                "--constant-work is not yet supported on bls12381: its CPU backend is plain \
-                 arkworks, whose MSMs skip zero digits"
+                "--constant-work is not yet supported on bls12381: its CPU backend skips zero \
+                 witness values and zero digits"
             ),
-            BackendKind::Cpu => Ok(Box::new(ArkCpuBackend::<Self>::new())),
+            BackendKind::Cpu => Ok(Box::new(BlsCpuBackend::new())),
             other => anyhow::bail!(
                 "backend `{}` is unavailable on {}: it has no {} engine yet. Use \
                  `--backend cpu` or `--backend auto`.",

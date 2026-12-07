@@ -51,8 +51,8 @@
 //! # BLS12-381
 //!
 //! The unsuffixed types are BN254's. [`bls12_381`] names the same types on BLS12-381, which
-//! proves on [`ArkCpuBackend`], plain arkworks on the CPU; the fast engines above are BN254
-//! only. [`formats::probe`] reads which curve a file is on, as snarkjs does, so a caller
+//! proves on the CPU on its own tuned backend (`bls12_381::CpuBackend`); the GPU engines
+//! above are BN254 only. [`formats::probe`] reads which curve a file is on, as snarkjs does, so a caller
 //! that takes either can dispatch on it:
 //!
 //! ```no_run
@@ -117,6 +117,7 @@ pub mod bls12_381 {
     pub use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
     pub use snarkrs_groth16::bls12_381::Proof;
 
-    /// The CPU backend for BLS12-381: plain arkworks, until it has a fast path of its own.
-    pub type CpuBackend = snarkrs_groth16::ark_cpu::ArkCpuBackend<Bls12_381>;
+    /// The CPU backend for BLS12-381, tuned for this curve; `ArkCpuBackend<Bls12_381>` is
+    /// the plain arkworks reference.
+    pub type CpuBackend = snarkrs_groth16::bls_cpu::BlsCpuBackend;
 }
