@@ -171,7 +171,9 @@ impl BlsWgpuProver {
         }
         let dev = &self.device;
         let int = self.int(super::h::local_log(n))?;
-        let g2 = if self.g2_on_device {
+        // With B in G2 on the CPU, the device still holds the G2 bases and takes a steered
+        // tail of the MSM, unless `G16_BLS_G2_SHARE=0` pins it all to the CPU.
+        let g2 = if self.g2_on_device || g2_pin() != Some(0.0) {
             Some(self.g2()?)
         } else {
             None
@@ -242,6 +244,9 @@ impl BlsWgpuProver {
             cpu_g2,
             state: Mutex::new(state),
             prepare_us: start.elapsed().as_micros() as u64,
+            g2_share: std::sync::atomic::AtomicU64::new(
+                g2_pin().unwrap_or(G2_SHARE_START).to_bits(),
+            ),
         })
     }
 }
@@ -324,6 +329,25 @@ pub struct BlsWgpuCircuit {
     cpu_g2: Option<(Arc<rayon::ThreadPool>, snarkrs_msm::bls12_381::G2Bases)>,
     state: Mutex<State>,
     prepare_us: u64,
+    /// Share of B in G2 the device takes (its tail) when the CPU pool runs the rest, as
+    /// `f64` bits; steered after each proof towards both finishing together.
+    g2_share: std::sync::atomic::AtomicU64,
+}
+
+/// Where the steered share starts: B in G2 on this M2 Max's device is about 0.6 of the
+/// CPU pool's time, and the device has about four fifths of a proof of its own first.
+const G2_SHARE_START: f64 = 0.15;
+/// Least nonzero share: below it the device's fixed cost of a G2 sort outweighs the work.
+const G2_SHARE_MIN: f64 = 0.05;
+/// Most of B in G2 the device is ever given.
+const G2_SHARE_MAX: f64 = 0.6;
+
+/// `G16_BLS_G2_SHARE` in thousandths, pinning the share.
+fn g2_pin() -> Option<f64> {
+    std::env::var("G16_BLS_G2_SHARE")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .map(|p| f64::from(p.min(1000)) / 1000.0)
 }
 
 /// Which MSM a job feeds.
@@ -371,7 +395,8 @@ impl BlsWgpuCircuit {
             + self.b2.as_ref().map_or(0, BaseSet::bytes)
     }
 
-    /// Whether B in G2 runs on the device for this circuit.
+    /// Whether the device holds the B-in-G2 bases: all of B in G2 in a browser, a steered
+    /// tail of it natively beside the CPU pool.
     pub fn g2_on_device(&self) -> bool {
         self.b2.is_some()
     }
@@ -464,6 +489,22 @@ impl BlsWgpuCircuit {
         merged: bool,
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        let mut b2_us = 0;
+        self.msms_from(witness, h, merged, 0, &mut b2_us, t).await
+    }
+
+    /// [`Self::msms_async`] with the device's B in G2 over `b2_from..`; the device's time
+    /// on it goes to `b2_us`.
+    #[allow(clippy::await_holding_lock)]
+    async fn msms_from(
+        &self,
+        witness: &[Fr],
+        h: &HPolyOf<Bls12_381>,
+        merged: bool,
+        b2_from: usize,
+        b2_us: &mut u64,
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         let dev = &*self.device;
         // A host `H` (from another backend's compute_h) is uploaded in standard form.
@@ -524,10 +565,10 @@ impl BlsWgpuCircuit {
             groups.push(hl(Out::H, 0..n));
             groups.push(hl(Out::L, n..n + self.n_priv));
         }
-        if let (Some(b2), Some(g2)) = (&self.b2, &self.g2) {
+        if let (Some(b2), Some(g2), true) = (&self.b2, &self.g2, b2_from < self.pk.n_vars) {
             groups.push(SortGroup {
                 jobs: vec![(Out::B2, b2, &**g2)],
-                range: 0..self.pk.n_vars,
+                range: b2_from..self.pk.n_vars,
                 group: Group::G2,
                 n1: 0,
                 sb_off: 0,
@@ -626,6 +667,9 @@ impl BlsWgpuCircuit {
                     }
                 };
                 need_std = false;
+                if grp.group == Group::G2 {
+                    *b2_us += piece_start.elapsed().as_micros() as u64;
+                }
                 if profile() {
                     eprintln!(
                         "bls-wgpu msm {:?} x{} len {len} c {} e {} l0 {} slices {} levels {}+{} groups {}: {:.2} ms",
@@ -704,38 +748,104 @@ fn backoff(_what: &str, _e: &ProveError, _attempt: u32) {}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl BlsWgpuCircuit {
-    /// B in G2 on the CPU pool, if this circuit has one.
-    fn cpu_b2(&self, witness: &[Fr]) -> Option<G2Projective> {
-        let (pool, bases) = self.cpu_g2.as_ref()?;
-        Some(pool.install(|| snarkrs_msm::bls12_381::msm(bases, witness)))
-    }
-
-    /// Stages 5 to 9 with B in G2 on the CPU beside the device when it is there.
-    fn msms_blocking(
+    /// Stages 5 to 9 (and 0 to 4 first when `h` is `None`, with H and L merged), with B in
+    /// G2 split between the CPU pool (its head) and the device (its tail, the steered share)
+    /// when the circuit has a pool, all on the device otherwise. Both parts are exact, so
+    /// the proof is the same bit for bit whatever the split.
+    fn prove_blocking(
         &self,
         witness: &[Fr],
-        h: &HPolyOf<Bls12_381>,
-        merged: bool,
+        h: Option<&HPolyOf<Bls12_381>>,
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        use std::sync::atomic::Ordering;
+        self.check_witness(witness)?;
+        let nv = self.pk.n_vars;
+        let Some((pool, bases)) = &self.cpu_g2 else {
+            let _gpu = self.device.exclusive();
+            return pollster::block_on(async {
+                match h {
+                    Some(h) => self.msms_async(witness, h, false, t).await,
+                    None => {
+                        let h = self.compute_h_async(witness, t).await?;
+                        self.msms_async(witness, &h, true, t).await
+                    }
+                }
+            });
+        };
+        let share = if self.b2.is_some() {
+            f64::from_bits(self.g2_share.load(Ordering::Relaxed))
+        } else {
+            0.0
+        };
+        let from = nv - ((nv as f64 * share) as usize).min(nv);
+        let begin = Instant::now();
         std::thread::scope(|s| {
-            let cpu = self
-                .cpu_g2
-                .as_ref()
-                .map(|_| s.spawn(|| self.cpu_b2(witness).unwrap()));
+            let cpu = s.spawn(|| {
+                let sum = pool.install(|| {
+                    snarkrs_msm::bls12_381::msm_view(bases.view(0..from), &witness[..from])
+                });
+                (sum, begin.elapsed())
+            });
+            let mut b2_us = 0;
             let gpu = {
                 let _gpu = self.device.exclusive();
-                pollster::block_on(self.msms_async(witness, h, merged, t))
+                pollster::block_on(async {
+                    match h {
+                        Some(h) => self.msms_from(witness, h, false, from, &mut b2_us, t).await,
+                        None => {
+                            let h = self.compute_h_async(witness, t).await?;
+                            self.msms_from(witness, &h, true, from, &mut b2_us, t).await
+                        }
+                    }
+                })
             };
+            let gpu_t = begin.elapsed();
             let wait = Instant::now();
-            let b2 = cpu.map(|c| c.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            let (b2, cpu_t) = cpu.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
             let mut out = gpu?;
             t.msm_us += wait.elapsed().as_micros() as u64;
-            if let Some(b2) = b2 {
-                out.b_g2 += b2;
+            out.b_g2 += b2;
+            if self.b2.is_some() && g2_pin().is_none() {
+                self.steer(
+                    share,
+                    cpu_t.as_secs_f64(),
+                    gpu_t.as_secs_f64(),
+                    b2_us as f64 / 1e6,
+                );
             }
             Ok(out)
         })
+    }
+
+    /// Moves the share towards the split where the CPU's head and the device's whole
+    /// section end together: CPU time scales with `1 - share`, the device's B-G2 time with
+    /// `share`, and the rest of the device's time is fixed.
+    fn steer(&self, share: f64, cpu: f64, gpu: f64, gpu_b2: f64) {
+        use std::sync::atomic::Ordering;
+        let rc = cpu / (1.0 - share).max(1e-3);
+        let rg = if share > 0.01 && gpu_b2 > 0.0 {
+            gpu_b2 / share
+        } else {
+            0.6 * rc
+        };
+        let fixed = (gpu - gpu_b2).max(0.0);
+        let target = ((rc - fixed) / (rc + rg)).clamp(0.0, G2_SHARE_MAX);
+        // A sort and its levels cost the device about 30 ms whatever the share, so a share
+        // too small to repay that is none.
+        let next = match 0.5 * share + 0.5 * target {
+            x if x < G2_SHARE_MIN => 0.0,
+            x => x,
+        };
+        if profile() {
+            eprintln!(
+                "bls-wgpu B-G2 share {share:.3}: cpu {:.1} ms, device {:.1} ms (B-G2 {:.1}) -> {next:.3}",
+                cpu * 1e3,
+                gpu * 1e3,
+                gpu_b2 * 1e3
+            );
+        }
+        self.g2_share.store(next.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -772,38 +882,17 @@ impl snarkrs_groth16::PreparedCircuit<Bls12_381> for BlsWgpuCircuit {
         h: &HPolyOf<Bls12_381>,
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
-        self.msms_blocking(witness, h, false, t)
+        self.prove_blocking(witness, Some(h), t)
     }
 
-    /// Stages 0 to 9 with H and L as one MSM, and B in G2 on the CPU from the start of
-    /// stage 0 when it is there: it reads only the witness.
+    /// Stages 0 to 9 with H and L as one MSM, and the CPU's part of B in G2 from the start
+    /// of stage 0: it reads only the witness.
     fn h_and_msms(
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
-        self.check_witness(witness)?;
-        std::thread::scope(|s| {
-            let cpu = self
-                .cpu_g2
-                .as_ref()
-                .map(|_| s.spawn(|| self.cpu_b2(witness).unwrap()));
-            let gpu = {
-                let _gpu = self.device.exclusive();
-                pollster::block_on(async {
-                    let h = self.compute_h_async(witness, t).await?;
-                    self.msms_async(witness, &h, true, t).await
-                })
-            };
-            let wait = Instant::now();
-            let b2 = cpu.map(|c| c.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-            let mut out = gpu?;
-            t.msm_us += wait.elapsed().as_micros() as u64;
-            if let Some(b2) = b2 {
-                out.b_g2 += b2;
-            }
-            Ok(out)
-        })
+        self.prove_blocking(witness, None, t)
     }
 
     fn h_to_host(&self, h: &HPolyOf<Bls12_381>) -> Option<Vec<Fr>> {

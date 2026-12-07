@@ -99,6 +99,15 @@ fn trace_equals_bls_cpu_with_b_g2_on_the_cpu() {
     trace_matches(true);
 }
 
+/// B in G2 split, 40% of it (the tail) on the device and the rest on the CPU pool.
+#[test]
+fn trace_equals_bls_cpu_with_b_g2_split() {
+    // SAFETY: as in `prover`; read per proof by the backend and nowhere else.
+    unsafe { std::env::set_var("G16_BLS_G2_SHARE", "400") };
+    trace_matches(true);
+    unsafe { std::env::remove_var("G16_BLS_G2_SHARE") };
+}
+
 #[test]
 fn trace_equals_bls_cpu_with_b_g2_on_the_device() {
     trace_matches(false);

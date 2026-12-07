@@ -159,6 +159,14 @@ impl HTables {
             )?,
             groups,
         ));
+        // `G16_BLS_H_UPTO=gather|wide|local`: a profiling cut, never set on a proving path.
+        let upto = std::env::var("G16_BLS_H_UPTO").unwrap_or_default();
+        if upto == "gather" {
+            for (e, bg, g) in steps {
+                out.push(int.pipeline(e)?, bg, g);
+            }
+            return Ok(());
+        }
         let bl = 1u32 << self.local_log;
         let half = (n / 2).div_ceil(WG);
         let mut wide_p = Vec::new();
@@ -169,6 +177,24 @@ impl HTables {
         }
         let pl = params.push([n, 0, 0, 0, 0, 0, 0, 0])?;
         for x in abc {
+            if upto == "local" {
+                steps.push((
+                    entry::NTT_LOCAL,
+                    int.bind(
+                        device,
+                        entry::NTT_LOCAL,
+                        &[
+                            (bind::N_X, whole(x)),
+                            (bind::N_TW, whole(&self.tw)),
+                            (bind::N_TWI, whole(&self.twi)),
+                            (bind::N_COSET, whole(&self.coset)),
+                            (bind::N_P, uniform(pbuf, pl)),
+                        ],
+                    )?,
+                    n / bl,
+                ));
+                continue;
+            }
             for &(_, p) in &wide_p {
                 steps.push((
                     entry::DIF_WIDE,
