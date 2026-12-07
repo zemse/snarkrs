@@ -1,0 +1,308 @@
+//! The BLS12-381 coset transform: evaluations on the domain to evaluations on snarkjs' odd
+//! coset, on `snarkrs_field::bls12_381::raw`'s branch-free `Fr`.
+//!
+//! Fresh for this curve; BN254's transforms above are untouched. One vector goes through a
+//! decimation-in-frequency inverse (natural in, bit-reversed out), the coset scale
+//! `shift^i / n` applied in that bit-reversed order, and a decimation-in-time forward
+//! (bit-reversed in, natural out), so no permutation is ever paid. The last
+//! `log BLOCK` passes of the inverse, the scale and the first `log BLOCK` passes of the
+//! forward all work on the same contiguous `BLOCK`-element pieces, so they run fused, one
+//! cache-resident piece per task; only the remaining wide passes stream the whole vector.
+//!
+//! The roots are [`DomainOf`]'s, `5^t` squared down as snarkjs takes them, not ark's.
+
+use rayon::prelude::*;
+use snarkrs_field::bls12_381::raw::{fr_slice_as_raw_mut, RawFr};
+use snarkrs_field::bls12_381::{Bls12_381, Fr};
+use snarkrs_field::{DomainOf, Field};
+
+/// Elements a fused piece holds: 16 Ki `Fr`, 512 KiB, inside a performance core's L2 share.
+const BLOCK: usize = 1 << 14;
+
+/// Butterflies per task in a wide pass.
+const GRAIN: usize = 1 << 11;
+
+/// Twiddles and the coset table for one domain and shift.
+pub struct CosetNtt {
+    n: usize,
+    /// `w^k` for `k < n / 2`.
+    tw: Vec<RawFr>,
+    /// `w^-k` for `k < n / 2`.
+    tw_inv: Vec<RawFr>,
+    /// Position `p` holds `shift^bitrev(p) / n`: the coset scale in the order the inverse
+    /// leaves the coefficients.
+    coset: Vec<RawFr>,
+}
+
+fn powers(base: Fr, n: usize) -> Vec<RawFr> {
+    let mut out = vec![RawFr::ZERO; n];
+    let chunk = 1 << 12;
+    out.par_chunks_mut(chunk).enumerate().for_each(|(c, part)| {
+        let b = RawFr::from_fr(&base);
+        let mut x = RawFr::from_fr(&base.pow([(c * chunk) as u64]));
+        for o in part {
+            *o = x;
+            x = x.mul(b);
+        }
+    });
+    out
+}
+
+impl CosetNtt {
+    /// Tables for `domain` and the coset `shift`.
+    pub fn new(domain: &DomainOf<Bls12_381>, shift: Fr) -> Self {
+        let n = domain.size();
+        let log = n.trailing_zeros();
+        let tw = powers(domain.group_gen(), n / 2);
+        let tw_inv = powers(domain.group_gen_inv(), n / 2);
+        let scale = RawFr::from_fr(&domain.size_inv());
+        let pw = powers(shift, n);
+        let coset = (0..n)
+            .into_par_iter()
+            .map(|p| {
+                let i = if log == 0 {
+                    0
+                } else {
+                    p.reverse_bits() >> (usize::BITS - log)
+                };
+                pw[i].mul(scale)
+            })
+            .collect();
+        CosetNtt {
+            n,
+            tw,
+            tw_inv,
+            coset,
+        }
+    }
+
+    pub fn size(&self) -> usize {
+        self.n
+    }
+
+    /// Evaluations on the domain to evaluations on the coset, in place, natural order.
+    pub fn intt_coset_ntt(&self, v: &mut [Fr]) {
+        assert_eq!(v.len(), self.n, "vector length is not the domain size");
+        let v = fr_slice_as_raw_mut(v);
+        let n = self.n;
+        if n == 1 {
+            v[0] = v[0].mul(self.coset[0]);
+            return;
+        }
+        let block = BLOCK.min(n);
+        // Wide inverse passes, len = n down to 2 * block.
+        let mut len = n;
+        while len > block {
+            dif_pass(v, &self.tw_inv, n, len);
+            len /= 2;
+        }
+        v.par_chunks_mut(block).enumerate().for_each(|(k, piece)| {
+            dif_local(piece, &self.tw_inv, n);
+            for (x, s) in piece.iter_mut().zip(&self.coset[k * block..]) {
+                *x = x.mul(*s);
+            }
+            dit_local(piece, &self.tw, n);
+        });
+        let mut len = 2 * block;
+        while len <= n {
+            dit_pass(v, &self.tw, n, len);
+            len *= 2;
+        }
+    }
+
+    /// The forward transform alone, natural order in and out, for tests: the local and wide
+    /// decimation-in-time passes after a bit-reversal.
+    pub fn ntt(&self, v: &mut [Fr]) {
+        assert_eq!(v.len(), self.n);
+        let n = self.n;
+        let log = n.trailing_zeros();
+        if n == 1 {
+            return;
+        }
+        for i in 0..n {
+            let j = i.reverse_bits() >> (usize::BITS - log);
+            if i < j {
+                v.swap(i, j);
+            }
+        }
+        let v = fr_slice_as_raw_mut(v);
+        let block = BLOCK.min(n);
+        v.par_chunks_mut(block)
+            .for_each(|piece| dit_local(piece, &self.tw, n));
+        let mut len = 2 * block;
+        while len <= n {
+            dit_pass(v, &self.tw, n, len);
+            len *= 2;
+        }
+    }
+}
+
+/// One decimation-in-frequency pass over butterflies of span `len`, parallel.
+fn dif_pass(v: &mut [RawFr], tw: &[RawFr], n: usize, len: usize) {
+    let half = len / 2;
+    let stride = n / len;
+    v.par_chunks_mut(len).for_each(|blk| {
+        let (lo, hi) = blk.split_at_mut(half);
+        lo.par_chunks_mut(GRAIN)
+            .zip(hi.par_chunks_mut(GRAIN))
+            .enumerate()
+            .for_each(|(g, (l, h))| {
+                let j0 = g * GRAIN;
+                for (j, (a, b)) in l.iter_mut().zip(h.iter_mut()).enumerate() {
+                    let (x, y) = (*a, *b);
+                    *a = x.add(y);
+                    *b = x.sub(y).mul(tw[(j0 + j) * stride]);
+                }
+            });
+    });
+}
+
+/// One decimation-in-time pass over butterflies of span `len`, parallel.
+fn dit_pass(v: &mut [RawFr], tw: &[RawFr], n: usize, len: usize) {
+    let half = len / 2;
+    let stride = n / len;
+    v.par_chunks_mut(len).for_each(|blk| {
+        let (lo, hi) = blk.split_at_mut(half);
+        lo.par_chunks_mut(GRAIN)
+            .zip(hi.par_chunks_mut(GRAIN))
+            .enumerate()
+            .for_each(|(g, (l, h))| {
+                let j0 = g * GRAIN;
+                for (j, (a, b)) in l.iter_mut().zip(h.iter_mut()).enumerate() {
+                    let t = b.mul(tw[(j0 + j) * stride]);
+                    let x = *a;
+                    *a = x.add(t);
+                    *b = x.sub(t);
+                }
+            });
+    });
+}
+
+/// The decimation-in-frequency passes of span `piece.len()` down to 2, serial, with the
+/// twiddles of the full transform of size `n`.
+fn dif_local(piece: &mut [RawFr], tw: &[RawFr], n: usize) {
+    let mut len = piece.len();
+    while len >= 2 {
+        let half = len / 2;
+        let stride = n / len;
+        for blk in piece.chunks_exact_mut(len) {
+            let (lo, hi) = blk.split_at_mut(half);
+            for (j, (a, b)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
+                let (x, y) = (*a, *b);
+                *a = x.add(y);
+                *b = x.sub(y).mul(tw[j * stride]);
+            }
+        }
+        len /= 2;
+    }
+}
+
+/// The decimation-in-time passes of span 2 up to `piece.len()`, serial.
+fn dit_local(piece: &mut [RawFr], tw: &[RawFr], n: usize) {
+    let mut len = 2;
+    while len <= piece.len() {
+        let half = len / 2;
+        let stride = n / len;
+        for blk in piece.chunks_exact_mut(len) {
+            let (lo, hi) = blk.split_at_mut(half);
+            for (j, (a, b)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
+                let t = b.mul(tw[j * stride]);
+                let x = *a;
+                *a = x.add(t);
+                *b = x.sub(t);
+            }
+        }
+        len *= 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_ff::PrimeField;
+
+    fn pseudo(n: usize, seed: u64) -> Vec<Fr> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                let mut b = [0u8; 64];
+                for c in b.chunks_mut(8) {
+                    x = x.wrapping_add(0x9e3779b97f4a7c15);
+                    let mut z = x;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                    c.copy_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+                }
+                Fr::from_le_bytes_mod_order(&b)
+            })
+            .collect()
+    }
+
+    /// Radix-2 on ark's `Fr`, natural order: `v[i] <- sum_j v[j] w^(ij)`.
+    fn reference_ntt(v: &mut [Fr], w: Fr) {
+        let n = v.len();
+        let log = n.trailing_zeros();
+        if n <= 1 {
+            return;
+        }
+        for i in 0..n {
+            let j = i.reverse_bits() >> (usize::BITS - log);
+            if i < j {
+                v.swap(i, j);
+            }
+        }
+        let mut half = 1;
+        while half < n {
+            let wm = w.pow([(n / (2 * half)) as u64]);
+            for blk in v.chunks_mut(2 * half) {
+                let mut x = Fr::from(1u64);
+                for k in 0..half {
+                    let t = blk[half + k] * x;
+                    blk[half + k] = blk[k] - t;
+                    blk[k] += t;
+                    x *= wm;
+                }
+            }
+            half *= 2;
+        }
+    }
+
+    /// Against the definition on small domains, and against a plain radix-2 reference on
+    /// domains past [`BLOCK`], where the wide passes run.
+    #[test]
+    fn coset_transform_matches_the_definition() {
+        for log in [0u32, 1, 2, 3, 5, 8, 15, 17] {
+            let d = DomainOf::<Bls12_381>::new(1 << log).unwrap();
+            let shift = d.proving_coset_shift().unwrap();
+            let t = CosetNtt::new(&d, shift);
+            let n = d.size();
+            let input = pseudo(n, log as u64);
+            let mut want = input.clone();
+            reference_ntt(&mut want, d.group_gen_inv());
+            let mut x = d.size_inv();
+            for c in want.iter_mut() {
+                *c *= x;
+                x *= shift;
+            }
+            reference_ntt(&mut want, d.group_gen());
+            let mut got = input.clone();
+            t.intt_coset_ntt(&mut got);
+            assert_eq!(got, want, "coset 2^{log}");
+            if log <= 5 {
+                // and the reference against the definition
+                let coef = pseudo(n, 99);
+                let eval = |x: Fr| coef.iter().rev().fold(Fr::from(0u64), |acc, c| acc * x + c);
+                let mut f = coef.clone();
+                t.ntt(&mut f);
+                for (i, got) in f.iter().enumerate() {
+                    assert_eq!(*got, eval(d.group_gen().pow([i as u64])), "ntt 2^{log} {i}");
+                }
+            }
+            let mut f = input.clone();
+            let mut r = input;
+            t.ntt(&mut f);
+            reference_ntt(&mut r, d.group_gen());
+            assert_eq!(f, r, "ntt 2^{log}");
+        }
+    }
+}

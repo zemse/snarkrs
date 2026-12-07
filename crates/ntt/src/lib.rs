@@ -13,6 +13,8 @@ use rayon::prelude::*;
 use snarkrs_field::raw::RawFr;
 use snarkrs_field::{powers, Domain, Field, Fr};
 
+/// BLS12-381's coset transform, on the BLS raw layer in `snarkrs_field::bls12_381`.
+pub mod bls12_381;
 #[cfg(target_arch = "x86_64")]
 mod ifma;
 
