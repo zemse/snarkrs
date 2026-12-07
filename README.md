@@ -201,9 +201,10 @@ snarkjs groth16 verify verification_key.json public.json proof.json    # OK!
 
 What it does not do yet:
 
-- It proves on the CPU only, on plain arkworks (about 1.8 s for js_16x16_d32's 2^18
-  domain on an M2 Max, against about 0.35 s on BN254). `--backend auto` is the CPU; `metal`, `cuda` and `wgpu` are an
-  error, as is `--constant-work`.
+- It proves on the CPU only, on its own BLS12-381 field, GLV MSM and NTT (about 0.9 s for
+  js_16x16_d32's 2^18 domain on an M2 Max under load, against about 0.56 s on BN254 in the
+  same run). `--backend auto` is the CPU; `metal`, `cuda` and `wgpu` are an error, as is
+  `--constant-work`.
 - The ceremony (`powersoftau`, `groth16 setup`, `zkey contribute`, `beacon`, `verify`,
   `bellman`) and the r1cs commands (`r1cs info`, `print`, `export json`, `wtns check`) say
   `not yet supported on bls12381`. A native witness binary is BN254 only; use the wasm.
@@ -211,11 +212,10 @@ What it does not do yet:
   precompiles, and the one snarkjs writes for a BLS12-381 key cannot verify its proofs.
 
 A BLS12-381 key's G1 query is checked on the curve as it loads, not in the subgroup: the
-subgroup test is about 70 us a point, 3.9 s on js_16x16_d32 against 51 ms for the curve
-check. A bad point still cannot get a proof out, because `prove` verifies the proof before
+batched subgroup test takes 0.38 s on js_16x16_d32 against 51 ms for the curve check. A bad point still cannot get a proof out, because `prove` verifies the proof before
 writing it, and refuses an `A` or `C` outside the subgroup. `--subgroup-check` checks every
 query point, G1 and G2, at load instead, on either curve: on js_16x16_d32 that adds about
-5 s to a BLS12-381 proof and 3 s to a BN254 one.
+0.3 to 0.6 s to a BLS12-381 proof and 3 s to a BN254 one.
 
 ### witnesses
 
