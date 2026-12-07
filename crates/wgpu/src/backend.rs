@@ -1641,10 +1641,9 @@ mod tests {
         let expected = ProvingKey::load(&path).expect("tiny_mul key");
         assert!(!expected.a_query.is_empty());
         assert!(!expected.vk.ic.is_empty());
-        let circuit = WgpuProver::new()
-            .expect("WebGPU device")
-            .prepare(ProvingKey::load(&path).unwrap())
-            .unwrap();
+        let prover = WgpuProver::new().expect("WebGPU device");
+        let b_g2_on_cpu = prover.b_g2_on_cpu();
+        let circuit = prover.prepare(ProvingKey::load(&path).unwrap()).unwrap();
         let key = circuit.key();
         let dimensions = (expected.n_vars, expected.n_public, expected.domain_size);
         assert_eq!((key.n_vars, key.n_public, key.domain_size), dimensions);
@@ -1688,22 +1687,27 @@ mod tests {
             [
                 key.a_query.len(),
                 key.b_g1_query.len(),
-                key.b_g2_query.len(),
                 key.l_query.len(),
                 key.h_query.len()
             ],
-            [0; 5]
+            [0; 4]
         );
         assert_eq!(
             [
                 key.a_query.capacity(),
                 key.b_g1_query.capacity(),
-                key.b_g2_query.capacity(),
                 key.l_query.capacity(),
                 key.h_query.capacity()
             ],
-            [0; 5]
+            [0; 4]
         );
+        // B in G2 stays on the host exactly when the CPU runs it, which is every
+        // non-discrete adapter unless `G16_WGPU_CPU_G2` says otherwise.
+        if b_g2_on_cpu {
+            assert_eq!(key.b_g2_query, expected.b_g2_query);
+        } else {
+            assert_eq!(key.b_g2_query.capacity(), 0);
+        }
         for m in Matrix::BOTH.map(Matrix::index) {
             assert_eq!(
                 [
