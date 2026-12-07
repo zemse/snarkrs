@@ -49,7 +49,7 @@ pub type Domain = DomainOf<Bn254>;
 /// generator such as `Fr::GENERATOR`: that is a valid coset which snarkjs rejects.
 ///
 /// The roots are snarkjs' ([`Curve::snarkjs_two_adic_root`]), which on BLS12-381 are not
-/// arkworks' `TWO_ADIC_ROOT_OF_UNITY`.
+/// arkworks' `TWO_ADIC_ROOT_OF_UNITY`. [`DomainOf::gnark`] builds gnark-crypto's instead.
 ///
 /// The fields are private so every domain comes out of [`DomainOf::new`]: `size` is a
 /// power of two, `log_size` is its log, and the three field elements are the ones derived
@@ -61,6 +61,9 @@ pub struct DomainOf<C: Curve> {
     group_gen: C::ScalarField,
     group_gen_inv: C::ScalarField,
     size_inv: C::ScalarField,
+    /// The `2^TWO_ADICITY`-th root `group_gen` is squared down from, so that
+    /// [`DomainOf::proving_coset_shift`] squares down from the same one.
+    root: C::ScalarField,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +76,18 @@ pub enum DomainError {
 impl<C: Curve> DomainOf<C> {
     /// Smallest power-of-two domain with at least `min_size` points.
     pub fn new(min_size: usize) -> Result<Self, DomainError> {
+        Self::with_two_adic_root(min_size, C::snarkjs_two_adic_root())
+    }
+
+    /// [`Self::new`] on gnark-crypto's roots ([`Curve::gnark_two_adic_root`]), the domain a
+    /// gnark proving key is built on. The same as [`Self::new`] on BN254.
+    pub fn gnark(min_size: usize) -> Result<Self, DomainError> {
+        Self::with_two_adic_root(min_size, C::gnark_two_adic_root())
+    }
+
+    /// The domain squared down from `root`, which must be a primitive
+    /// `2^TWO_ADICITY`-th root of unity.
+    fn with_two_adic_root(min_size: usize, root: C::ScalarField) -> Result<Self, DomainError> {
         // A zero-length constraint system still needs one evaluation point, and
         // `checked_next_power_of_two` is the only rounding that cannot panic on a
         // bogus caller-supplied length.
@@ -91,7 +106,7 @@ impl<C: Curve> DomainOf<C> {
 
         // The root has order exactly 2^28. Each squaring halves the order, so
         // 28 - log_size squarings land on a primitive `size`-th root.
-        let mut group_gen = C::snarkjs_two_adic_root();
+        let mut group_gen = root;
         for _ in log_size..two_adicity {
             group_gen.square_in_place();
         }
@@ -106,6 +121,7 @@ impl<C: Curve> DomainOf<C> {
             size_inv: C::ScalarField::from(size as u64)
                 .inverse()
                 .expect("domain size is nonzero mod r"),
+            root,
         })
     }
 
@@ -154,7 +170,7 @@ impl<C: Curve> DomainOf<C> {
             .size
             .checked_mul(2)
             .ok_or(DomainError::TooLarge(self.size))?;
-        Ok(Self::new(doubled)?.group_gen)
+        Ok(Self::with_two_adic_root(doubled, self.root)?.group_gen)
     }
 
     /// Forward twiddles: `[1, g, g^2, ..., g^(size/2 - 1)]`.
@@ -240,6 +256,33 @@ mod tests {
             d.proving_coset_shift(),
             Err(DomainError::TooLarge(_))
         ));
+    }
+
+    /// gnark's domains are snarkjs' on BN254 and their own on BLS12-381, where the coset
+    /// shift still squares to the domain's generator and has order `2n`.
+    #[test]
+    fn gnark_domains() {
+        for n in [1usize, 2, 1 << 10, 1 << 20] {
+            let (s, g) = (Domain::new(n).unwrap(), Domain::gnark(n).unwrap());
+            assert_eq!(s.group_gen(), g.group_gen());
+            assert_eq!(
+                s.proving_coset_shift().unwrap(),
+                g.proving_coset_shift().unwrap()
+            );
+
+            let (s, g) = (
+                bls12_381::Domain::new(n).unwrap(),
+                bls12_381::Domain::gnark(n).unwrap(),
+            );
+            if n > 4 {
+                assert_ne!(s.group_gen(), g.group_gen(), "n = {n}");
+            }
+            let shift = g.proving_coset_shift().unwrap();
+            assert_eq!(shift.square(), g.group_gen(), "n = {n}");
+            assert_eq!(shift.pow([n as u64]), -bls12_381::Fr::ONE, "n = {n}");
+            assert_eq!(g.group_gen().pow([n as u64]), bls12_381::Fr::ONE, "n = {n}");
+            assert_eq!(g.size_inv(), s.size_inv());
+        }
     }
 
     #[test]

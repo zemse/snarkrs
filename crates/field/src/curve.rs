@@ -128,6 +128,13 @@ pub trait Curve:
     /// zkey section 9, so the proof does not verify.
     fn snarkjs_two_adic_root() -> Self::ScalarField;
 
+    /// The primitive `2^TWO_ADICITY`-th root gnark-crypto builds its domains from
+    /// (`fr.Generator`'s `rootOfUnity`), which a gnark proving key's `Domain` records and its
+    /// queries are Lagrange bases over. snarkjs' on BN254; on BLS12-381 it is arkworks'
+    /// `7^t`, so a gnark key and a zkey of one circuit put constraint `c` on different
+    /// roots.
+    fn gnark_two_adic_root() -> Self::ScalarField;
+
     /// A base field element from its Montgomery limbs as ffjavascript stores them,
     /// little-endian over `N8Q` bytes. `None` for limbs at or above the modulus.
     fn fq_from_montgomery_le(b: &[u8]) -> Option<Self::BaseField>;
@@ -185,6 +192,11 @@ impl Curve for ark_bn254::Bn254 {
     }
 
     #[inline]
+    fn gnark_two_adic_root() -> ark_bn254::Fr {
+        Self::snarkjs_two_adic_root()
+    }
+
+    #[inline]
     fn fq_from_montgomery_le(b: &[u8]) -> Option<ark_bn254::Fq> {
         mont_from_le(b)
     }
@@ -228,6 +240,13 @@ impl Curve for ark_bls12_381::Bls12_381 {
         ark_ff::MontFp!(
             "937917089079007706106976984802249742464848817460758522850752807661925904159"
         )
+    }
+
+    #[inline]
+    fn gnark_two_adic_root() -> ark_bls12_381::Fr {
+        // 7^((r - 1) / 2^32), ark-bls12-381's generator 7 as gnark-crypto's is; a test pins
+        // it to gnark-crypto's `rootOfUnity` literal.
+        <ark_bls12_381::Fr as ark_ff::FftField>::TWO_ADIC_ROOT_OF_UNITY
     }
 
     #[inline]
@@ -303,6 +322,27 @@ mod tests {
             ark_bls12_381::Bls12_381::snarkjs_two_adic_root(),
             <ark_bls12_381::Fr as FftField>::TWO_ADIC_ROOT_OF_UNITY
         );
+    }
+
+    /// gnark-crypto v0.19's `rootOfUnity` literals (`ecc/{bn254,bls12-381}/fr/generator.go`).
+    #[test]
+    fn gnark_roots_are_gnark_cryptos() {
+        assert_eq!(
+            ark_bn254::Bn254::gnark_two_adic_root(),
+            ark_ff::MontFp!(
+                "19103219067921713944291392827692070036145651957329286315305642004821462161904"
+            )
+        );
+        let bls = ark_bls12_381::Bls12_381::gnark_two_adic_root();
+        assert_eq!(
+            bls,
+            ark_ff::MontFp!(
+                "10238227357739495823651030575849232062558860180284477541189508159991286009131"
+            )
+        );
+        let t = <ark_bls12_381::Fr as PrimeField>::TRACE;
+        assert_eq!(bls, ark_bls12_381::Fr::from(7u64).pow(t));
+        assert_ne!(bls, ark_bls12_381::Bls12_381::snarkjs_two_adic_root());
     }
 
     #[test]
