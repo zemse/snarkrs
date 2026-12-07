@@ -14,5 +14,11 @@ pub mod gen;
 pub mod h;
 pub mod msm;
 pub mod pipes;
+pub mod selftest;
+
+/// The `bls_*` browser exports. Behind `wasm-bls12-381` and wasm32, so neither a native build
+/// nor the BN254 browser package compiles them.
+#[cfg(all(target_arch = "wasm32", feature = "wasm-bls12-381"))]
+pub mod wasm;
 
 pub use backend::{BlsHandle, BlsWgpuCircuit, BlsWgpuProver, NAME};

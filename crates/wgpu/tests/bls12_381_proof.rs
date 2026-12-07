@@ -234,3 +234,16 @@ fn repeated_msms_agree_with_the_cpu() {
     }
     assert_eq!(bad, 0, "{name}: {bad} of {rounds} rounds wrong");
 }
+
+/// The browser's `bls_selftest`, natively: the emitted field and point code on this device
+/// against the CPU oracle, through the backend's own async runner.
+#[test]
+fn the_device_selftest_passes() {
+    let gpu = BlsWgpuProver::new().unwrap();
+    let o = snarkrs_wgpu::bls12_381::gen::options();
+    let r =
+        pollster::block_on(snarkrs_wgpu::bls12_381::selftest::run(gpu.device(), &o, 64)).unwrap();
+    eprintln!("{}", r.to_json());
+    assert!(r.ok(), "{}", r.to_json());
+    assert!(r.elements > 5_000, "{} elements", r.elements);
+}

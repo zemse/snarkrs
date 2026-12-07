@@ -28,5 +28,11 @@ snarkrs-wgpu = { workspace = true, features = ["wasm"] }
 # the one number design section 6 asks to be recorded: the size before optimisation. The
 # webgpu-trial build script runs `wasm-opt -O` itself and prints all three sizes, so this
 # turns wasm-pack's copy off rather than measuring a file that has already been rewritten.
+[features]
+# The BLS12-381 prover's `bls_*` exports and `zkey_curve`, for the second browser package
+# (`wasm-pack build crates/web -- --features bls12-381`). Off by default so the BN254
+# package the site ships today is byte for byte what it was.
+bls12-381 = ["snarkrs-wgpu/wasm-bls12-381"]
+
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false

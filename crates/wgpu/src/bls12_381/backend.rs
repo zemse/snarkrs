@@ -351,6 +351,12 @@ impl BlsWgpuCircuit {
         self.pk.n_vars
     }
 
+    /// The key, its query vectors and coefficients dropped: what assembly and verification
+    /// read.
+    pub fn pk(&self) -> &ProvingKeyOf<Bls12_381> {
+        &self.pk
+    }
+
     /// Microseconds `prepare` took.
     pub fn prepare_us(&self) -> u64 {
         self.prepare_us
@@ -430,6 +436,13 @@ impl BlsWgpuCircuit {
             }
         }
         t.ntt_us += start.elapsed().as_micros() as u64;
+        if profile() {
+            eprintln!(
+                "bls-wgpu stages 0-4 n {}: {:.2} ms",
+                self.n,
+                start.elapsed().as_secs_f64() * 1e3
+            );
+        }
         Ok(HPolyOf::Device {
             tag: NAME,
             len: self.n,
@@ -565,6 +578,7 @@ impl BlsWgpuCircuit {
                     });
                 }
                 let mut attempt = 1;
+                let piece_start = Instant::now();
                 let bytes = loop {
                     let mut params = Params::new(PARAM_SLOTS);
                     let mut enc = dev.device().create_command_encoder(&Default::default());
@@ -612,6 +626,21 @@ impl BlsWgpuCircuit {
                     }
                 };
                 need_std = false;
+                if profile() {
+                    eprintln!(
+                        "bls-wgpu msm {:?} x{} len {len} c {} e {} l0 {} slices {} levels {}+{} groups {}: {:.2} ms",
+                        grp.jobs.iter().map(|j| j.0).collect::<Vec<_>>(),
+                        grp.jobs.len(),
+                        plan.c,
+                        plan.e,
+                        plan.l0,
+                        plan.slices0,
+                        plan.bucket_levels.len(),
+                        plan.window_levels.len(),
+                        plan.groups,
+                        piece_start.elapsed().as_secs_f64() * 1e3
+                    );
+                }
                 for (k, (o, _, _)) in grp.jobs.iter().enumerate() {
                     let b = &bytes[(k as u64 * rb) as usize..((k as u64 + 1) * rb) as usize];
                     match o {
@@ -652,6 +681,12 @@ impl BlsWgpuCircuit {
             })
             .collect()
     }
+}
+
+/// `G16_BLS_PROFILE=1`: one line per submission on stderr.
+fn profile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("G16_BLS_PROFILE").is_ok_and(|v| v == "1"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

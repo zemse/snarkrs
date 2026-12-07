@@ -135,6 +135,9 @@ wasm = [
     "dep:web-sys",
     "dep:console_error_panic_hook",
 ]
+# The BLS12-381 browser exports (`bls12_381::wasm`), for the second wasm package. Off in the
+# BN254 one, so its page weight does not change.
+wasm-bls12-381 = ["wasm"]
 
 [dev-dependencies]
 # `prove_with_blinders`, for the tests that compare proofs bit for bit at pinned blinders.

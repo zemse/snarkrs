@@ -21,3 +21,7 @@
 #![cfg(target_arch = "wasm32")]
 
 pub use snarkrs_wgpu::wasm::*;
+
+/// The BLS12-381 exports, in the second package only. See this crate's `bls12-381` feature.
+#[cfg(feature = "bls12-381")]
+pub use snarkrs_wgpu::bls12_381::wasm::*;
