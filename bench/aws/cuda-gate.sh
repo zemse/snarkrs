@@ -121,6 +121,11 @@ if (( ! CEREMONY_ONLY )); then
     mkdir -p "$SHIP/artifacts/$c"
     cp -L "$ART/$c"/{circuit.zkey,circuit.wtns,vkey.json} "$SHIP/artifacts/$c/"
   done
+  # The lib's bls12_381 tests (readback faults, the two-call path) prove these.
+  for c in tiny_mul js_1x1_d8; do
+    mkdir -p "$SHIP/artifacts-bls12381/$c"
+    cp -L "$HERE/bench/artifacts-bls12381/$c"/{circuit.zkey,circuit.wtns} "$SHIP/artifacts-bls12381/$c/"
+  done
   mkdir -p "$SHIP/gnark"
   cp -RL test-support/gnark/toy "$SHIP/gnark/"
   cp "$VERIFIER" "$SHIP/bin/gnark-verifier"

@@ -12,6 +12,8 @@ set -uo pipefail
 cd "$(dirname "$0")"
 HERE=$(pwd)
 export G16_ARTIFACTS=$HERE/artifacts G16_GNARK_HARNESS=$HERE/gnark RUST_BACKTRACE=1
+# The lib's bls12_381 tests prove BLS12-381 fixtures (cuda-gate.sh ships tiny_mul, js_1x1_d8).
+export G16_BLS_ARTIFACTS=$HERE/artifacts-bls12381
 BIN=$HERE/bin
 OUT=$HERE/out
 rm -rf "$OUT"; mkdir -p "$OUT"
