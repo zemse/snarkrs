@@ -264,13 +264,17 @@ fn bls12_381_throughput() {
     let mut rows = Vec::new();
     let d = Options::default_for(Dialect::Msl);
     for o in [
-        d,
+        Options {
+            fq_mul_rolled: false,
+            ..d
+        },
         Options {
             fq_mul_rolled: true,
             ..d
         },
         Options {
             point_style: PointStyle::Microcoded,
+            fq_mul_rolled: false,
             ..d
         },
         Options {
