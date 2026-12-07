@@ -5,7 +5,9 @@
 //! * 2: `nVars` is gnark's `nbWires`, `nPublic` its public wires less the constant one, the
 //!   domain gnark's; the six points from the two keys, which must agree.
 //! * 4: every R1C's `L` terms as matrix A and `R` terms as matrix B, constraint by
-//!   constraint, double Montgomery. gnark's `O` reaches a prover only through the C query.
+//!   constraint, double Montgomery, constraint `c` at row [`crate::RowMap::zkey_row`] of
+//!   `c`: `c` itself on BN254, `k c mod n` on BLS12-381, where gnark's domain is not
+//!   snarkjs'. gnark's `O` reaches a prover only through the C query.
 //! * 3: the verifying key's `G1.K`. 8: the proving key's `G1.K`, the private wires.
 //! * 5, 6, 7: `G1.A`, `G1.B`, `G2.B`, back to one point per wire.
 //! * 9: [`crate::basis::zkey_h_from_gnark_z`], see the crate docs for why it proves exactly.
@@ -22,16 +24,16 @@
 //! setup's own guard that every public input moves the A query, and a gnark key's security
 //! rests on gnark's setup, as it did before the conversion.
 
-use crate::{mismatch, ConvertError};
+use crate::{mismatch, ConvertCurve, ConvertError, RowMap};
 use rayon::prelude::*;
 use snarkrs_ceremony::setup::{
     S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC, S_MPC_PARAMS, S_PROTOCOL, ZKEY_MAGIC,
     ZKEY_SECTIONS, ZKEY_VERSION,
 };
-use snarkrs_ceremony::write::{fr_double_montgomery, BinFileWriter};
-use snarkrs_ceremony::Groth16Header;
-use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey};
-use snarkrs_gnark_solver::{GnarkR1cs, Term};
+use snarkrs_ceremony::write::{fr_double_montgomery_into, r_value_of, BinFileWriter};
+use snarkrs_ceremony::Groth16HeaderOf;
+use snarkrs_gnark::{GnarkProvingKey, GnarkProvingKeyOf, GnarkVerifyingKey, GnarkVerifyingKeyOf};
+use snarkrs_gnark_solver::{GnarkR1cs, GnarkR1csOf, Term};
 use snarkrs_msm::GroupFft;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -69,8 +71,19 @@ pub fn write_zkey(
     out: &Path,
     fft: &dyn GroupFft,
 ) -> Result<ZkeyReport, ConvertError> {
+    write_zkey_of(pk, vk, r1cs, out, fft)
+}
+
+/// [`write_zkey`] on any [`ConvertCurve`]: `fft` is the ceremony's group FFT for `C`.
+pub fn write_zkey_of<C: ConvertCurve>(
+    pk: &GnarkProvingKeyOf<C>,
+    vk: &GnarkVerifyingKeyOf<C>,
+    r1cs: &GnarkR1csOf<C::ScalarField>,
+    out: &Path,
+    fft: &C::GroupFft<'_>,
+) -> Result<ZkeyReport, ConvertError> {
     snarkrs_formats::stage::staged_all(&[out], |stages| {
-        write_zkey_unstaged(pk, vk, r1cs, &stages[0], fft)
+        write_zkey_unstaged_of(pk, vk, r1cs, &stages[0], fft)
     })
 }
 
@@ -84,10 +97,22 @@ pub fn write_zkey_unstaged(
     out: &Path,
     fft: &dyn GroupFft,
 ) -> Result<ZkeyReport, ConvertError> {
+    write_zkey_unstaged_of(pk, vk, r1cs, out, fft)
+}
+
+/// [`write_zkey_unstaged`] on any [`ConvertCurve`].
+pub fn write_zkey_unstaged_of<C: ConvertCurve>(
+    pk: &GnarkProvingKeyOf<C>,
+    vk: &GnarkVerifyingKeyOf<C>,
+    r1cs: &GnarkR1csOf<C::ScalarField>,
+    out: &Path,
+    fft: &C::GroupFft<'_>,
+) -> Result<ZkeyReport, ConvertError> {
     let report = check(pk, vk, r1cs)?;
-    // Before the file exists: it is the one step that can fail on arithmetic grounds.
-    let h = crate::basis::zkey_h_from_gnark_z(&pk.z, fft)?;
-    let header = Groth16Header {
+    // Before the file exists: they are the steps that can fail on arithmetic grounds.
+    let rows = RowMap::new::<C>(report.domain_size)?;
+    let h = C::zkey_h_from_gnark_z(&pk.z, fft)?;
+    let header = Groth16HeaderOf::<C> {
         n_vars: report.n_vars as u32,
         n_public: report.n_public as u32,
         domain_size: report.domain_size as u32,
@@ -105,7 +130,7 @@ pub fn write_zkey_unstaged(
     w.start_section(S_HEADER)?;
     header.write(&mut w)?;
     w.end_section()?;
-    write_coefficients(&mut w, r1cs, report.n_coefficients)?;
+    write_coefficients::<C>(&mut w, r1cs, report.n_coefficients, rows)?;
     for (id, points) in [
         (S_IC, &vk.k),
         (S_H, &h),
@@ -114,11 +139,11 @@ pub fn write_zkey_unstaged(
         (S_B1, &pk.b_g1),
     ] {
         w.start_section(id)?;
-        w.write_g1_slice(points)?;
+        w.write_g1_slice_of::<C>(points)?;
         w.end_section()?;
     }
     w.start_section(S_B2)?;
-    w.write_g2_slice(&pk.b_g2)?;
+    w.write_g2_slice_of::<C>(&pk.b_g2)?;
     w.end_section()?;
     w.start_section(S_MPC_PARAMS)?;
     w.write_bytes(&[0u8; 64])?;
@@ -129,10 +154,10 @@ pub fn write_zkey_unstaged(
 }
 
 /// Every refusal [`write_zkey`] makes, and the section 4 record counts.
-fn check(
-    pk: &GnarkProvingKey,
-    vk: &GnarkVerifyingKey,
-    r1cs: &GnarkR1cs,
+fn check<C: ConvertCurve>(
+    pk: &GnarkProvingKeyOf<C>,
+    vk: &GnarkVerifyingKeyOf<C>,
+    r1cs: &GnarkR1csOf<C::ScalarField>,
 ) -> Result<ZkeyReport, ConvertError> {
     for (same, what) in [
         (vk.alpha_g1 == pk.alpha_g1, "G1.Alpha"),
@@ -243,20 +268,27 @@ fn check(
 }
 
 /// Section 4: the record count, then each R1C's A records and its B records, a run of
-/// instructions per task and a pool's worth of runs per write.
-fn write_coefficients(
+/// instructions per task and a pool's worth of runs per write. Constraint `c` goes to row
+/// `rows.zkey_row(c)`.
+fn write_coefficients<C: ConvertCurve>(
     w: &mut BinFileWriter,
-    r1cs: &GnarkR1cs,
+    r1cs: &GnarkR1csOf<C::ScalarField>,
     counts: [usize; 2],
+    rows: RowMap,
 ) -> Result<(), ConvertError> {
+    let r = r_value_of::<C>();
     let values: Vec<[u8; 32]> = r1cs
         .coefficients()
         .par_iter()
-        .map(fr_double_montgomery)
+        .map(|v| {
+            let mut out = [0u8; 32];
+            fr_double_montgomery_into::<C>(v, &r, &mut out);
+            out
+        })
         .collect();
     let record = |out: &mut Vec<u8>, m: u32, c: usize, t: &Term| {
         out.extend_from_slice(&m.to_le_bytes());
-        out.extend_from_slice(&(c as u32).to_le_bytes());
+        out.extend_from_slice(&(rows.zkey_row(c) as u32).to_le_bytes());
         out.extend_from_slice(&t.wire.to_le_bytes());
         out.extend_from_slice(&values[t.coefficient as usize]);
     };

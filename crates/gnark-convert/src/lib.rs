@@ -1,4 +1,4 @@
-//! Groth16 BN254 keys and proofs between gnark v0.14 and snarkjs.
+//! Groth16 keys and proofs between gnark v0.14 and snarkjs, on BN254 and BLS12-381.
 //!
 //! * [`proof`]: proofs, public inputs and verifying keys, gnark's binary forms (raw and
 //!   compressed) to snarkjs' `proof.json`, `public.json` and `verification_key.json`, and
@@ -11,8 +11,15 @@
 //!
 //! The two keys hold the same toxic waste in the same groups. Everything but the H query
 //! carries over point for point, because both libraries number wires the same way (the
-//! constant wire, the public wires, the rest) and put constraint `c` on `omega^c` of the
-//! same domain, the 2^28-th root of unity squared down. The H query is a change of basis:
+//! constant wire, the public wires, the rest) and put constraint `c` on `omega^c` of a
+//! domain of the same size. On BN254 it is the same domain, the 2^28-th root of unity
+//! squared down. On BLS12-381 it is not: snarkjs' roots are powers of 5 and gnark-crypto's
+//! of 7, `omega_gnark = omega_snarkjs^k` for one odd `k` ([`RowMap`]), so gnark's constraint
+//! `c` sits on snarkjs' row `k c mod n`. A query point is `sum_c coeff * L_c(tau)` over the
+//! roots, so it carries over unchanged as long as the rows move with it: a converted zkey
+//! puts gnark's constraint `c` at row `k c` of section 4, and a prover of a converted gnark
+//! key takes zkey row `k c` as its row `c` ([`gnark_rows`]). The H query is a change of
+//! basis on either curve, written in snarkjs' roots, since `G1.Z` depends on none:
 //!
 //! * snarkjs' section 9 is `h_i = [L_{2i+1}(tau) / delta]_1` for `i < n`, the Lagrange
 //!   polynomials of the `2n`-th roots of unity at their odd points `s omega^i`, with `s`
@@ -39,8 +46,115 @@ pub mod proof;
 pub mod to_gnark;
 pub mod to_zkey;
 
-use snarkrs_field::Fr;
+use snarkrs_ceremony::CeremonyCurve;
+use snarkrs_field::{Curve, DomainOf, Field, One};
+use snarkrs_formats::ProvingKeyOf;
+use snarkrs_gnark::GnarkCurve;
+use snarkrs_gnark_solver::SolverField;
 
+/// A curve both libraries prove on, with what the conversions need of each layer: gnark's
+/// encodings, snarkjs' zkey writer and group FFT, and gnark's R1CS over its scalar field.
+/// BN254 and BLS12-381.
+pub trait ConvertCurve:
+    GnarkCurve + CeremonyCurve + snarkrs_field::Pairing<ScalarField: SolverField>
+{
+    /// [`basis::zkey_h_from_gnark_z`] on this curve.
+    fn zkey_h_from_gnark_z(
+        z: &[Self::G1Affine],
+        fft: &Self::GroupFft<'_>,
+    ) -> Result<Vec<Self::G1Affine>, ConvertError>;
+
+    /// [`basis::gnark_z_from_zkey_h`] on this curve.
+    fn gnark_z_from_zkey_h(
+        h: &[Self::G1Affine],
+        fft: &Self::GroupFft<'_>,
+    ) -> Result<Vec<Self::G1Affine>, ConvertError>;
+}
+
+impl ConvertCurve for snarkrs_field::Bn254 {
+    fn zkey_h_from_gnark_z(
+        z: &[snarkrs_field::G1Affine],
+        fft: &dyn snarkrs_msm::GroupFft,
+    ) -> Result<Vec<snarkrs_field::G1Affine>, ConvertError> {
+        basis::zkey_h_from_gnark_z(z, fft)
+    }
+
+    fn gnark_z_from_zkey_h(
+        h: &[snarkrs_field::G1Affine],
+        fft: &dyn snarkrs_msm::GroupFft,
+    ) -> Result<Vec<snarkrs_field::G1Affine>, ConvertError> {
+        basis::gnark_z_from_zkey_h(h, fft)
+    }
+}
+
+impl ConvertCurve for snarkrs_field::bls12_381::Bls12_381 {
+    fn zkey_h_from_gnark_z(
+        z: &[Self::G1Affine],
+        _: &Self::GroupFft<'_>,
+    ) -> Result<Vec<Self::G1Affine>, ConvertError> {
+        basis::zkey_h_from_gnark_z_of::<Self>(z)
+    }
+
+    fn gnark_z_from_zkey_h(
+        h: &[Self::G1Affine],
+        _: &Self::GroupFft<'_>,
+    ) -> Result<Vec<Self::G1Affine>, ConvertError> {
+        basis::gnark_z_from_zkey_h_of::<Self>(h)
+    }
+}
+
+/// Where gnark's constraint `c` sits among snarkjs' rows on a domain of `n`: row `k c mod
+/// n`, with `k` the discrete log of gnark-crypto's generator to snarkjs' base. `k = 1` on
+/// BN254, where the two domains are one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowMap {
+    k: usize,
+    mask: usize,
+}
+
+impl RowMap {
+    /// The map for a domain of `n` on `C`, `n` a power of two the curve has roots for.
+    pub fn new<C: Curve>(n: usize) -> Result<Self, ConvertError> {
+        let bad = |e: snarkrs_field::DomainError| mismatch("domain", e.to_string());
+        let (s, g) = (
+            DomainOf::<C>::new(n).map_err(bad)?,
+            DomainOf::<C>::gnark(n).map_err(bad)?,
+        );
+        if s.size() != n {
+            return Err(mismatch("domain", format!("{n} is not a power of two")));
+        }
+        // Pohlig-Hellman in a group of order 2^m: bit i of k is whether
+        // (g / s^(k mod 2^i))^(2^(m-1-i)) is still -1 rather than 1.
+        let m = s.log_size();
+        let (w, target) = (s.group_gen(), g.group_gen());
+        let mut k = 0usize;
+        for i in 0..m {
+            let mut x = target
+                * w.pow([k as u64])
+                    .inverse()
+                    .expect("a root of unity is a unit");
+            for _ in 0..m - 1 - i {
+                x.square_in_place();
+            }
+            if !x.is_one() {
+                k |= 1 << i;
+            }
+        }
+        debug_assert_eq!(w.pow([k as u64]), target);
+        Ok(Self { k, mask: n - 1 })
+    }
+
+    /// The snarkjs row of gnark's constraint `c`.
+    #[inline]
+    pub fn zkey_row(&self, c: usize) -> usize {
+        c.wrapping_mul(self.k) & self.mask
+    }
+
+    /// Whether the map is the identity, as it is on BN254.
+    pub fn is_identity(&self) -> bool {
+        self.k == 1 || self.mask == 0
+    }
+}
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConvertError {
@@ -80,9 +194,13 @@ pub(crate) fn bitrev(j: usize, bits: u32) -> usize {
     }
 }
 
-/// `A.w` and `B.w` for every row of a zkey's domain from its section 4, the two vectors a
-/// gnark-style prover takes in place of the matrices. Rows past the constraints are zero.
-pub fn zkey_rows(pk: &snarkrs_formats::ProvingKey, witness: &[Fr]) -> [Vec<Fr>; 2] {
+/// `A.w` and `B.w` for every row of a zkey's domain from its section 4, in the zkey's row
+/// order. Rows past the constraints are zero. [`gnark_rows`] is the order a gnark-style
+/// prover of the converted key takes.
+pub fn zkey_rows<C: Curve>(
+    pk: &ProvingKeyOf<C>,
+    witness: &[C::ScalarField],
+) -> [Vec<C::ScalarField>; 2] {
     use rayon::prelude::*;
     use snarkrs_formats::Matrix;
     Matrix::BOTH.map(|m| {
@@ -97,4 +215,25 @@ pub fn zkey_rows(pk: &snarkrs_formats::ProvingKey, witness: &[Fr]) -> [Vec<Fr>; 
             })
             .collect()
     })
+}
+
+/// [`zkey_rows`] in gnark's order for the key [`to_gnark::gnark_keys_of`] converts `pk` to:
+/// the vectors a gnark-style prover of it takes, row `c` being zkey row [`RowMap::zkey_row`]
+/// of `c`. The same as [`zkey_rows`] on BN254.
+pub fn gnark_rows<C: Curve>(
+    pk: &ProvingKeyOf<C>,
+    witness: &[C::ScalarField],
+) -> Result<[Vec<C::ScalarField>; 2], ConvertError> {
+    use rayon::prelude::*;
+    let rows = zkey_rows(pk, witness);
+    let map = RowMap::new::<C>(pk.domain_size)?;
+    if map.is_identity() {
+        return Ok(rows);
+    }
+    Ok(rows.map(|v| {
+        (0..v.len())
+            .into_par_iter()
+            .map(|c| v[map.zkey_row(c)])
+            .collect()
+    }))
 }

@@ -28,6 +28,7 @@ fn gnark_files_reencode_to_gnarks_own_bytes() {
     assert_eq!(gnark_proof(&proof, false), proof_bytes, "WriteRawTo");
     let compressed = gnark_proof(&proof, true);
     assert_eq!(compressed.len(), COMPRESSED_PROOF_BYTES);
+    assert_eq!(compressed_proof_bytes::<Bn254>(), COMPRESSED_PROOF_BYTES);
     assert_eq!(read_proof(&compressed).unwrap(), proof, "WriteTo");
 }
 

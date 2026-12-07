@@ -24,10 +24,25 @@ pub fn toy(name: &str) -> PathBuf {
     harness().join("toy").join(name)
 }
 
+/// The BLS12-381 fixture, `test-support/gnark/toy-bls12-381`.
+pub fn toy_bls(name: &str) -> PathBuf {
+    harness().join("toy-bls12-381").join(name)
+}
+
 /// A bench artifact directory with every file named, or `None` after a skip message.
 pub fn artifact(name: &str, files: &[&str]) -> Option<PathBuf> {
+    artifact_in("artifacts", name, files)
+}
+
+/// [`artifact`] among the BLS12-381 artifacts, `bench/artifacts-bls12381`.
+pub fn artifact_bls(name: &str, files: &[&str]) -> Option<PathBuf> {
+    artifact_in("artifacts-bls12381", name, files)
+}
+
+fn artifact_in(set: &str, name: &str, files: &[&str]) -> Option<PathBuf> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../bench/artifacts")
+        .join("../../bench")
+        .join(set)
         .join(name);
     resources::complete_files(&dir, files, name).then_some(dir)
 }
@@ -69,11 +84,21 @@ fn gnark_binary() -> Option<&'static Path> {
 /// gnark's `groth16.Verify` on the three files: `Some(true)` when it accepts, `None` without
 /// Go.
 pub fn gnark_verify(vk: &Path, public: &Path, proof: &Path) -> Option<bool> {
+    gnark_verify_on(&[], vk, public, proof)
+}
+
+/// [`gnark_verify`] on BLS12-381 files.
+pub fn gnark_verify_bls(vk: &Path, public: &Path, proof: &Path) -> Option<bool> {
+    gnark_verify_on(&["-curve", "bls12-381"], vk, public, proof)
+}
+
+fn gnark_verify_on(flags: &[&str], vk: &Path, public: &Path, proof: &Path) -> Option<bool> {
     let Some(bin) = gnark_binary() else {
         resources::skip("gnark verify: no `go` on PATH, so gnark's own verifier was not run");
         return None;
     };
     let out = Command::new(bin)
+        .args(flags)
         .arg("verify")
         .args([vk, public, proof])
         .output()

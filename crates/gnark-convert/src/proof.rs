@@ -9,7 +9,9 @@
 //! for G2 `A1` before `A0`, with the top two bits of the first byte `10` when `Y` is the
 //! lexicographically smaller root and `11` when it is the larger, and `01` and nothing
 //! else for infinity. `VerifyingKey.WriteTo` and `Proof.WriteTo` write it, `WriteRawTo`
-//! the raw form, and `ReadFrom` takes either.
+//! the raw form, and `ReadFrom` takes either. On BLS12-381 the flags are three bits and
+//! the coordinates 48 bytes ([`snarkrs_gnark::GnarkCurve`]); the writers here that take a
+//! key or a proof are generic and write its curve's form.
 //!
 //! A snarkjs `verification_key.json` has no `vk_beta_1` or `vk_delta_1`, which gnark's key
 //! carries for compatibility and its verifier never reads. [`gnark_vk_from_snarkjs`] fills
@@ -20,10 +22,13 @@
 
 use crate::ConvertError;
 use snarkrs_field::*;
-use snarkrs_formats::VerifyingKey;
-use snarkrs_gnark::proof::PROOF_BYTES;
-use snarkrs_gnark::{raw_g1, raw_g2, GnarkVerifyingKey, G1_COMPRESSED, G2_COMPRESSED};
-use snarkrs_groth16::Proof;
+use snarkrs_formats::VerifyingKeyOf;
+use snarkrs_gnark::proof::proof_bytes;
+use snarkrs_gnark::{
+    compressed_g1_of, compressed_g2_of, raw_g1_of, raw_g2_of, GnarkCurve, GnarkVerifyingKeyOf,
+    G1_COMPRESSED, G2_COMPRESSED,
+};
+use snarkrs_groth16::ProofOf;
 
 /// Bytes of a `WriteTo` proof without commitments: three compressed points, a zero count
 /// and a compressed-infinity `CommitmentPok`.
@@ -87,52 +92,57 @@ pub fn compressed_g2(p: &G2Affine) -> [u8; G2_COMPRESSED] {
     out
 }
 
+/// Bytes of a `WriteTo` proof on `C` without commitments.
+pub const fn compressed_proof_bytes<C: GnarkCurve>() -> usize {
+    5 * C::FP_BYTES + 4
+}
+
 /// One encoder point of each group, raw or compressed.
-fn put_g1(out: &mut Vec<u8>, p: &G1Affine, compressed: bool) {
+fn put_g1<C: GnarkCurve>(out: &mut Vec<u8>, p: &C::G1Affine, compressed: bool) {
     if compressed {
-        out.extend_from_slice(&compressed_g1(p));
+        out.extend_from_slice(&compressed_g1_of::<C>(p));
     } else {
-        out.extend_from_slice(&raw_g1(p));
+        out.extend_from_slice(&raw_g1_of::<C>(p));
     }
 }
 
-fn put_g2(out: &mut Vec<u8>, p: &G2Affine, compressed: bool) {
+fn put_g2<C: GnarkCurve>(out: &mut Vec<u8>, p: &C::G2Affine, compressed: bool) {
     if compressed {
-        out.extend_from_slice(&compressed_g2(p));
+        out.extend_from_slice(&compressed_g2_of::<C>(p));
     } else {
-        out.extend_from_slice(&raw_g2(p));
+        out.extend_from_slice(&raw_g2_of::<C>(p));
     }
 }
 
-/// `proof` as gnark's `Proof.WriteTo` (`compressed`) or `WriteRawTo` writes it.
-pub fn gnark_proof(proof: &Proof, compressed: bool) -> Vec<u8> {
+/// `proof` as gnark's `Proof.WriteTo` (`compressed`) or `WriteRawTo` writes it on its curve.
+pub fn gnark_proof<C: GnarkCurve>(proof: &ProofOf<C>, compressed: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(if compressed {
-        COMPRESSED_PROOF_BYTES
+        compressed_proof_bytes::<C>()
     } else {
-        PROOF_BYTES
+        proof_bytes::<C>()
     });
-    put_g1(&mut out, &proof.a, compressed);
-    put_g2(&mut out, &proof.b, compressed);
-    put_g1(&mut out, &proof.c, compressed);
+    put_g1::<C>(&mut out, &proof.a, compressed);
+    put_g2::<C>(&mut out, &proof.b, compressed);
+    put_g1::<C>(&mut out, &proof.c, compressed);
     out.extend_from_slice(&0u32.to_be_bytes());
-    put_g1(&mut out, &G1Affine::identity(), compressed);
+    put_g1::<C>(&mut out, &C::G1Affine::identity(), compressed);
     out
 }
 
 /// `vk` as gnark's `VerifyingKey.WriteTo` (`compressed`) or `WriteRawTo` writes it, with no
 /// commitments: the six points, `G1.K` as a `u32` BE count and its points, then an empty
 /// `PublicAndCommitmentCommitted` and a zero commitment-key count, a `u32` BE each.
-pub fn gnark_vk(vk: &GnarkVerifyingKey, compressed: bool) -> Vec<u8> {
+pub fn gnark_vk<C: GnarkCurve>(vk: &GnarkVerifyingKeyOf<C>, compressed: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    put_g1(&mut out, &vk.alpha_g1, compressed);
-    put_g1(&mut out, &vk.beta_g1, compressed);
-    put_g2(&mut out, &vk.beta_g2, compressed);
-    put_g2(&mut out, &vk.gamma_g2, compressed);
-    put_g1(&mut out, &vk.delta_g1, compressed);
-    put_g2(&mut out, &vk.delta_g2, compressed);
+    put_g1::<C>(&mut out, &vk.alpha_g1, compressed);
+    put_g1::<C>(&mut out, &vk.beta_g1, compressed);
+    put_g2::<C>(&mut out, &vk.beta_g2, compressed);
+    put_g2::<C>(&mut out, &vk.gamma_g2, compressed);
+    put_g1::<C>(&mut out, &vk.delta_g1, compressed);
+    put_g2::<C>(&mut out, &vk.delta_g2, compressed);
     out.extend_from_slice(&(vk.k.len() as u32).to_be_bytes());
     for p in &vk.k {
-        put_g1(&mut out, p, compressed);
+        put_g1::<C>(&mut out, p, compressed);
     }
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
@@ -141,17 +151,17 @@ pub fn gnark_vk(vk: &GnarkVerifyingKey, compressed: bool) -> Vec<u8> {
 
 /// A snarkjs verifying key as gnark's, `beta_g1` and `delta_g1` from the zkey's header when
 /// the caller has it and the point at infinity when not. See the module docs.
-pub fn gnark_vk_from_snarkjs(
-    vk: &VerifyingKey,
-    beta_g1: Option<G1Affine>,
-    delta_g1: Option<G1Affine>,
-) -> GnarkVerifyingKey {
-    GnarkVerifyingKey {
+pub fn gnark_vk_from_snarkjs<C: GnarkCurve>(
+    vk: &VerifyingKeyOf<C>,
+    beta_g1: Option<C::G1Affine>,
+    delta_g1: Option<C::G1Affine>,
+) -> GnarkVerifyingKeyOf<C> {
+    GnarkVerifyingKeyOf {
         alpha_g1: vk.alpha_g1,
-        beta_g1: beta_g1.unwrap_or_else(G1Affine::identity),
+        beta_g1: beta_g1.unwrap_or_else(C::G1Affine::identity),
         beta_g2: vk.beta_g2,
         gamma_g2: vk.gamma_g2,
-        delta_g1: delta_g1.unwrap_or_else(G1Affine::identity),
+        delta_g1: delta_g1.unwrap_or_else(C::G1Affine::identity),
         delta_g2: vk.delta_g2,
         k: vk.ic.clone(),
     }
@@ -159,14 +169,19 @@ pub fn gnark_vk_from_snarkjs(
 
 /// gnark's verifying key as snarkjs' `verification_key.json`, byte for byte what `snarkjs
 /// zkey export verificationkey` writes for a zkey holding the same key.
-pub fn snarkjs_vk(vk: &GnarkVerifyingKey) -> String {
+pub fn snarkjs_vk(vk: &snarkrs_gnark::GnarkVerifyingKey) -> String {
     snarkrs_ceremony::vkey::verification_key_text(&vk.to_verifying_key())
+}
+
+/// [`snarkjs_vk`] on any curve, `curve` named as snarkjs names it.
+pub fn snarkjs_vk_of<C: GnarkCurve>(vk: &GnarkVerifyingKeyOf<C>) -> String {
+    snarkrs_ceremony::vkey::verification_key_text_of(&vk.to_verifying_key())
 }
 
 /// Public inputs as gnark's `witness.MarshalBinary` writes a public witness: `u32` BE
 /// public and secret counts (the secret one zero), then the vector as a `u32` BE length and
 /// 32-byte big-endian canonical scalars. The constant wire is not in it.
-pub fn gnark_public_witness(public: &[Fr]) -> Vec<u8> {
+pub fn gnark_public_witness<F: PrimeField>(public: &[F]) -> Vec<u8> {
     let n = public.len() as u32;
     let mut out = Vec::with_capacity(12 + 32 * public.len());
     out.extend_from_slice(&n.to_be_bytes());
@@ -179,6 +194,13 @@ pub fn gnark_public_witness(public: &[Fr]) -> Vec<u8> {
 /// [`gnark_public_witness`]'s layout back, refused unless it is a public witness of exactly
 /// the length it claims, every scalar below the modulus.
 pub fn read_gnark_public_witness(data: &[u8]) -> Result<Vec<Fr>, ConvertError> {
+    read_gnark_public_witness_of::<Bn254>(data)
+}
+
+/// [`read_gnark_public_witness`] on any curve.
+pub fn read_gnark_public_witness_of<C: Curve>(
+    data: &[u8],
+) -> Result<Vec<C::ScalarField>, ConvertError> {
     let bad = |reason: String| crate::mismatch("public witness", reason);
     if data.len() < 12 {
         return Err(bad(format!(
@@ -200,7 +222,7 @@ pub fn read_gnark_public_witness(data: &[u8]) -> Result<Vec<Fr>, ConvertError> {
             data.len() - 12
         )));
     }
-    Ok(snarkrs_gnark::proof::read_public(&data[12..])?)
+    Ok(snarkrs_gnark::proof::read_public_of::<C>(&data[12..])?)
 }
 
 #[cfg(test)]

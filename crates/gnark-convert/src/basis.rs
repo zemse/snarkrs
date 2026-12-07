@@ -6,10 +6,16 @@
 //! over XYZZ points, every twiddle a GLV scalar multiplication, so `n/2 log n` of those plus
 //! the `n` here. [`snarkrs_ceremony::CpuGroupFft`] is the CPU one; a device backend that
 //! implements the trait for `powersoftau prepare phase2` takes the same call.
+//!
+//! [`zkey_h_from_gnark_z_of`] and [`gnark_z_from_zkey_h_of`] are the same identities on any
+//! curve of the ceremony's, through its CPU group iFFT and key scale (on BLS12-381 its
+//! batched GLV ladders); the BLS12-381 conversions take them. Both are in snarkjs' roots:
+//! section 9 is defined over them, and `G1.Z` over no root at all.
 
 use crate::{bitrev, mismatch, ConvertError};
 use rayon::prelude::*;
 use snarkrs_ceremony::prepare::batch_to_affine;
+use snarkrs_ceremony::CeremonyCurve;
 use snarkrs_field::raw::RawFq;
 use snarkrs_field::*;
 use snarkrs_msm::glv;
@@ -110,6 +116,74 @@ fn scale(
         });
 }
 
+/// `log2(n)` and snarkjs' coset shift on `C`, for a domain both libraries can hold a key on.
+fn domain_of<C: CeremonyCurve>(n: usize) -> Result<(u32, C::ScalarField), ConvertError> {
+    let s = <C::ScalarField as FftField>::TWO_ADICITY;
+    if n < 2 || !n.is_power_of_two() || n.trailing_zeros() >= s {
+        return Err(mismatch(
+            "domain",
+            format!("{n} is not a power of two from 2 to 2^{}", s - 1),
+        ));
+    }
+    let d = DomainOf::<C>::new(n).map_err(|e| mismatch("domain", e.to_string()))?;
+    let shift = d
+        .proving_coset_shift()
+        .map_err(|e| mismatch("domain", e.to_string()))?;
+    Ok((n.trailing_zeros(), shift))
+}
+
+/// `points[i] *= first * step^i` by the ceremony's CPU key scale.
+fn scale_of<C: CeremonyCurve>(
+    points: &mut [C::G1Affine],
+    first: C::ScalarField,
+    step: C::ScalarField,
+) -> Result<(), ConvertError> {
+    C::apply_key_g1(C::cpu_key_scale(), points, first, step)?;
+    Ok(())
+}
+
+/// [`zkey_h_from_gnark_z`] on any curve of the ceremony's.
+pub fn zkey_h_from_gnark_z_of<C: CeremonyCurve>(
+    z: &[C::G1Affine],
+) -> Result<Vec<C::G1Affine>, ConvertError> {
+    let n = z.len() + 1;
+    let (bits, shift) = domain_of::<C>(n)?;
+    // v_j = -1/2 s^-j Z_j, and v_{n-1} = 0 for the Z_{n-1} gnark does not keep.
+    let factor = -C::ScalarField::from(2u64)
+        .inverse()
+        .expect("2 is a unit mod r");
+    let step = shift.inverse().expect("a root of unity is nonzero");
+    let mut natural: Vec<C::G1Affine> = (0..n - 1)
+        .into_par_iter()
+        .map(|j| z[bitrev(j, bits)])
+        .collect();
+    scale_of::<C>(&mut natural, factor, step)?;
+    let mut v: Vec<C::G1> = natural.par_iter().map(|p| (*p).into()).collect();
+    v.push(C::G1::zero());
+    C::group_ifft_g1(&mut v)?;
+    Ok(C::G1::normalize_batch(&v))
+}
+
+/// [`gnark_z_from_zkey_h`] on any curve of the ceremony's.
+pub fn gnark_z_from_zkey_h_of<C: CeremonyCurve>(
+    h: &[C::G1Affine],
+) -> Result<Vec<C::G1Affine>, ConvertError> {
+    let n = h.len();
+    let (bits, shift) = domain_of::<C>(n)?;
+    let mut v: Vec<C::G1> = h.par_iter().map(|p| (*p).into()).collect();
+    C::group_ifft_g1(&mut v)?;
+    let v = C::G1::normalize_batch(&v);
+    // Z_j = -2n s^j v_{(n - j) mod n}, as in the BN254 transform.
+    let mut natural: Vec<C::G1Affine> =
+        (0..n - 1).into_par_iter().map(|j| v[(n - j) % n]).collect();
+    drop(v);
+    scale_of::<C>(&mut natural, -C::ScalarField::from(2 * n as u64), shift)?;
+    Ok((0..n - 1)
+        .into_par_iter()
+        .map(|k| natural[bitrev(k, bits)])
+        .collect())
+}
+
 fn xyzz(p: &G1Affine) -> Xyzz<RawFq> {
     if p.infinity {
         return Xyzz::ZERO;
@@ -190,6 +264,52 @@ mod tests {
             assert_eq!(msm(&converted), gnark, "n = {n}");
             // Round trip: the forward transform recovers gnark's points exactly.
             assert_eq!(gnark_z_from_zkey_h(&converted, &CpuGroupFft).unwrap(), z);
+        }
+    }
+
+    /// The generic transforms agree with BN254's own on BN254, and on BLS12-381 are as exact
+    /// as BN254's against bases built from one tau and delta.
+    #[test]
+    fn the_generic_transforms_are_exact() {
+        for n in [2, 4, 16, 256] {
+            let (h, z) = bases(n, Fr::from(4242u64), Fr::from(99991u64));
+            assert_eq!(gnark_z_from_zkey_h_of::<Bn254>(&h).unwrap(), z, "n = {n}");
+            assert_eq!(
+                zkey_h_from_gnark_z_of::<Bn254>(&z).unwrap(),
+                zkey_h_from_gnark_z(&z, &CpuGroupFft).unwrap(),
+                "n = {n}"
+            );
+        }
+        use snarkrs_field::bls12_381::{Bls12_381, Fr as BlsFr, G1Affine as BlsG1};
+        for n in [2, 4, 16, 256] {
+            let (tau, delta) = (BlsFr::from(31337u64), BlsFr::from(271828u64));
+            let g = BlsG1::generator();
+            let d_inv = delta.inverse().unwrap();
+            let dom = DomainOf::<Bls12_381>::new(n).unwrap();
+            let s = dom.proving_coset_shift().unwrap();
+            let t = tau.pow([n as u64]) - BlsFr::ONE;
+            let scale = (tau.pow([2 * n as u64]) - BlsFr::ONE) / BlsFr::from(2 * n as u64);
+            let h: Vec<BlsG1> = (0..n)
+                .map(|i| {
+                    let w = s.pow([2 * i as u64 + 1]);
+                    (g * (scale * w / (tau - w) * d_inv)).into_affine()
+                })
+                .collect();
+            let bits = n.trailing_zeros();
+            let z: Vec<BlsG1> = (0..n - 1)
+                .map(|k| (g * (tau.pow([bitrev(k, bits) as u64]) * t * d_inv)).into_affine())
+                .collect();
+            assert_eq!(
+                gnark_z_from_zkey_h_of::<Bls12_381>(&h).unwrap(),
+                z,
+                "n = {n}"
+            );
+            let back = zkey_h_from_gnark_z_of::<Bls12_381>(&z).unwrap();
+            assert_eq!(
+                gnark_z_from_zkey_h_of::<Bls12_381>(&back).unwrap(),
+                z,
+                "n = {n}"
+            );
         }
     }
 
