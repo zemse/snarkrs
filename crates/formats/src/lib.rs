@@ -461,6 +461,17 @@ impl Check {
         }
     }
 
+    /// The check each point gets on its own when a whole decoded section is at hand:
+    /// [`Check::Subgroup`] leaves the subgroup to one batched [`Curve`] test of the section
+    /// and checks the curve per point, as `Full` does.
+    #[inline(always)]
+    fn per_point(self) -> Check {
+        match self {
+            Check::Subgroup => Check::Full,
+            other => other,
+        }
+    }
+
     /// [`Check::g1`] for a G2 query point, which only [`Check::Subgroup`] subgroup checks.
     #[inline(always)]
     fn g2<C: Curve>(self, p: &C::G2Affine) -> bool {
@@ -507,8 +518,10 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// [`ProvingKey::load`] with every query point of sections 5 to 9, G1 and G2, checked
     /// in the prime-order subgroup as well as on the curve. What `load` leaves to the
     /// checked `prove`, caught at load, for a key that is to be vouched for rather than
-    /// proved with. Costs about 70 us a G1 point on BLS12-381 (3.9 s on js_16x16_d32) and
-    /// 70 to 90 us a G2 point on either curve; spread over the rayon pool.
+    /// proved with. On BLS12-381 each section's subgroup check is one batched test over the
+    /// whole section (`snarkrs_field::bls12_381::subgroup`, `2^-64` soundness, OS-seeded),
+    /// about 0.3 to 0.6 s more than `load` on js_16x16_d32 against 3.9 s per point; a BN254
+    /// G2 point is still ark's per-point test, 70 to 90 us, spread over the rayon pool.
     #[cfg(not(target_family = "wasm"))]
     pub fn load_subgroup_checked(path: &std::path::Path) -> Result<Self, ZkeyError> {
         Self::parse(BinFile::open(path, b"zkey", 2)?, Check::Subgroup, &mut Keep)
@@ -956,7 +969,22 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
             all_infinity: !finite,
         });
     }
-    let points = decode_records(data, g1_bytes, C::G1Affine::identity(), decode)?;
+    // The whole section is decoded here, so the subgroup half of `Check::Subgroup` runs once
+    // over it, batched (`Curve::first_outside_subgroup_g1`), and each point only gets the
+    // curve check in the pass.
+    let per_point = check.per_point();
+    let points = decode_records(data, g1_bytes, C::G1Affine::identity(), |i, b| {
+        let p = g1_of::<C>(b)?;
+        if !per_point.g1::<C>(&p) {
+            return Err(invalid_point(id, i, p.is_on_curve()));
+        }
+        Ok(p)
+    })?;
+    if check == Check::Subgroup {
+        if let Some(i) = C::first_outside_subgroup_g1(&points) {
+            return Err(invalid_point(id, i, true));
+        }
+    }
     Ok(G1Section {
         all_infinity: points.iter().all(|p| p.infinity),
         n,
@@ -976,13 +1004,20 @@ fn read_g2_section<C: Curve>(
     expect_records(data, n, g2_bytes, id)?;
     // On the curve only, unless asked. See `ProvingKey::load` for why the subgroup is
     // checked on the proof rather than on each of these points.
-    decode_records(data, g2_bytes, C::G2Affine::identity(), |i, b| {
+    let per_point = check.per_point();
+    let points = decode_records(data, g2_bytes, C::G2Affine::identity(), |i, b| {
         let p = g2_of::<C>(b)?;
-        if !check.g2::<C>(&p) {
+        if !per_point.g2::<C>(&p) {
             return Err(invalid_point(id, i, p.is_on_curve()));
         }
         Ok(p)
-    })
+    })?;
+    if check == Check::Subgroup {
+        if let Some(i) = C::first_outside_subgroup_g2(&points) {
+            return Err(invalid_point(id, i, true));
+        }
+    }
+    Ok(points)
 }
 
 /// A query point a [`Check`] refused: off the curve, or on it and outside the subgroup.

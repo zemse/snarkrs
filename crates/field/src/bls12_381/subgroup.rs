@@ -76,6 +76,30 @@ pub fn check_g2<R: RngCore + ?Sized>(
     check::<g2::Config, R>(points, rng)
 }
 
+/// A ChaCha stream seeded from the OS: 32 bytes of `/dev/urandom` where there is one, the
+/// per-process random keys of std's `RandomState` (which std draws from the OS) elsewhere.
+/// No crate in this one's graph enables `rand`'s `getrandom`, so `OsRng` is not available.
+pub fn os_rng() -> StdRng {
+    let mut seed = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut seed))
+            .is_ok()
+        {
+            return StdRng::from_seed(seed);
+        }
+    }
+    use std::hash::{BuildHasher, Hasher};
+    for (i, c) in seed.chunks_mut(8).enumerate() {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_usize(i);
+        c.copy_from_slice(&h.finish().to_le_bytes());
+    }
+    StdRng::from_seed(seed)
+}
+
 /// Points a chunk of the on-curve pass covers.
 const CURVE_CHUNK: usize = 1 << 12;
 

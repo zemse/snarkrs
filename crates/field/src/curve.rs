@@ -138,6 +138,15 @@ pub trait Curve:
 
     /// The base field element's Montgomery limbs, little-endian, into `out[..N8Q]`.
     fn fq_to_montgomery_le(x: &Self::BaseField, out: &mut [u8]);
+
+    /// The first of `points`, all on the curve, that is outside the prime-order subgroup
+    /// of G1. `None` on BN254, whose G1 cofactor is 1; on BLS12-381 the batched check of
+    /// [`crate::bls12_381::subgroup`], seeded from the OS.
+    fn first_outside_subgroup_g1(points: &[Self::G1Affine]) -> Option<usize>;
+
+    /// [`Curve::first_outside_subgroup_g1`] on G2: ark's per-point test on BN254, the
+    /// batched check on BLS12-381.
+    fn first_outside_subgroup_g2(points: &[Self::G2Affine]) -> Option<usize>;
 }
 
 /// Limbs installed as they are, the inverse of [`mont_to_le`].
@@ -189,6 +198,17 @@ impl Curve for ark_bn254::Bn254 {
     fn fq_to_montgomery_le(x: &ark_bn254::Fq, out: &mut [u8]) {
         mont_to_le(x, out)
     }
+
+    fn first_outside_subgroup_g1(_: &[ark_bn254::G1Affine]) -> Option<usize> {
+        None
+    }
+
+    fn first_outside_subgroup_g2(points: &[ark_bn254::G2Affine]) -> Option<usize> {
+        use rayon::prelude::*;
+        points
+            .par_iter()
+            .position_first(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+    }
 }
 
 impl Curve for ark_bls12_381::Bls12_381 {
@@ -223,6 +243,16 @@ impl Curve for ark_bls12_381::Bls12_381 {
     #[inline]
     fn fq_to_montgomery_le(x: &ark_bls12_381::Fq, out: &mut [u8]) {
         mont_to_le(x, out)
+    }
+
+    fn first_outside_subgroup_g1(points: &[ark_bls12_381::G1Affine]) -> Option<usize> {
+        use crate::bls12_381::subgroup::{check_g1, os_rng};
+        check_g1(points, &mut os_rng()).err().map(|e| e.index())
+    }
+
+    fn first_outside_subgroup_g2(points: &[ark_bls12_381::G2Affine]) -> Option<usize> {
+        use crate::bls12_381::subgroup::{check_g2, os_rng};
+        check_g2(points, &mut os_rng()).err().map(|e| e.index())
     }
 }
 
