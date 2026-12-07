@@ -1,0 +1,55 @@
+//! The Metal prover for BLS12-381: stages 0 to 9 on this curve's own kernels.
+//!
+//! Beside the BN254 backend rather than inside it. Nothing BN254 reads is changed: the
+//! kernels here are new MSL over the field and point code `snarkrs_gpu_layout`'s emitter
+//! generates (`bls12_381::emit`, bit-equal to the CPU raw layer), compiled as one library of
+//! their own, and the Rust drives them through this crate's device plumbing (`cb`, `alloc`,
+//! `enc`, `mtl`) without editing it.
+//!
+//! - [`stages`]: the CSR gather, the three coset transforms over snarkjs' `5^t` roots and
+//!   `H = A*B - C` fused into the last store, written in standard form straight into the
+//!   MSM's scalar buffer.
+//! - [`msm`]: G1 Pippenger. A counting sort of signed-digit entries by bucket, a segmented
+//!   accumulation, a merge of the slices' head runs and the per-window reduction, all on
+//!   the device; the host adds a few hundred window partials and runs Horner. Scalars 0
+//!   and 1 never reach a bucket. A and B-in-G1 share one digit plan; H and L are one MSM.
+//! - [`backend`]: `Backend` / `PreparedCircuit<Bls12_381>`. B in G2 runs on the CPU
+//!   (`snarkrs_msm::bls12_381`'s GLV Pippenger) while the GPU runs everything else.
+
+pub mod backend;
+pub mod msm;
+pub mod stages;
+#[cfg(test)]
+mod tests;
+
+pub use backend::{BlsMetalBackend, BlsMetalCircuit};
+
+use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group, Options};
+
+/// Stages 0 to 4 over BLS Fr. Needs the emitted field prelude in front.
+pub const STAGES_MSL: &str = include_str!("../shaders/bls12_381/stages.metal");
+/// Stages 5 to 9 over BLS G1. Needs the emitted field and G1 preludes in front.
+pub const MSM_MSL: &str = include_str!("../shaders/bls12_381/msm.metal");
+
+/// The name every BLS12-381 Metal circuit and error carries.
+pub const NAME: &str = "bls-metal";
+
+/// The whole BLS12-381 library as one translation unit: the emitted field and G1 code
+/// (with `G16_BLS_POINT_STYLE` and friends applied), the stage and MSM kernels, the seal.
+/// G2 is not compiled: stage 6 runs on the CPU, and its straight-line code is most of the
+/// prelude's compile time.
+pub fn source(o: &Options) -> String {
+    format!(
+        "{}{}\n{STAGES_MSL}\n{MSM_MSL}\n{}\n",
+        emit::field(Dialect::Msl, o),
+        emit::curve(Dialect::Msl, o, Group::G1),
+        crate::kernels::SEAL_MSL
+    )
+}
+
+pub(crate) fn bad(reason: impl Into<String>) -> snarkrs_groth16::ProveError {
+    snarkrs_groth16::ProveError::Backend {
+        backend: NAME,
+        reason: reason.into(),
+    }
+}

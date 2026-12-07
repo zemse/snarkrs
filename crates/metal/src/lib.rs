@@ -38,6 +38,9 @@ pub mod layout;
 
 #[cfg(target_os = "macos")]
 pub mod backend;
+/// The BLS12-381 prover: its own kernels over the emitted BLS field and point code.
+#[cfg(target_os = "macos")]
+pub mod bls12_381;
 /// The three ceremony seams: `setup`'s MSM, `ptau prepare`'s group FFT, and the batch
 /// apply-key behind the four contribute and beacon commands.
 #[cfg(target_os = "macos")]
