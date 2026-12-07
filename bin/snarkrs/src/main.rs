@@ -72,7 +72,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::builder::styling::{AnsiColor, Effects, Style, Styles};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
 use snarkrs_ceremony::{
     bellman, challenge, contribute as zkey_mpc, phase1, prepare, ptau as ptau_file, ptau_export,
@@ -103,16 +105,30 @@ const BAD_USAGE: u8 = 99;
 /// at 1 MB more footprint on the CPU and 4 MB more on Metal.
 const SMALL_KEY_BYTES: u64 = 4 << 20;
 
+/// cargo's colours: green headings, cyan commands, options and values. anstream drops them
+/// when the stream is not a terminal or `NO_COLOR` is set.
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .usage(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .literal(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+    .placeholder(AnsiColor::Cyan.on_default())
+    .error(AnsiColor::Red.on_default().effects(Effects::BOLD))
+    .valid(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+    .invalid(AnsiColor::Yellow.on_default().effects(Effects::BOLD))
+    .context(Style::new().effects(Effects::DIMMED))
+    .context_value(AnsiColor::Cyan.on_default());
+
 #[derive(Parser)]
 #[command(
     name = "snarkrs",
     version,
     about = "A drop-in for the snarkjs 0.7.6 command line: Groth16 on BN254",
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    styles = STYLES
 )]
 struct Cli {
-    /// Debug-level log lines, snarkjs' `-v`.
-    #[arg(short, long, global = true)]
+    /// Print debug-level log lines.
+    #[arg(short, long, global = true, display_order = 100)]
     verbose: bool,
     #[command(subcommand)]
     cmd: Cmd,
@@ -120,7 +136,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Powers of tau: the circuit-independent phase-1 ceremony.
+    /// Powers of tau: the circuit-independent phase 1 ceremony.
     Powersoftau {
         #[command(subcommand)]
         cmd: PtauCmd,
@@ -130,7 +146,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Groth16Cmd,
     },
-    /// Proving keys: the circuit-specific phase-2 ceremony.
+    /// Proving keys: the circuit-specific phase 2 ceremony.
     Zkey {
         #[command(subcommand)]
         cmd: ZkeyCmd,
@@ -140,35 +156,40 @@ enum Cmd {
         #[command(subcommand)]
         cmd: R1csCmd,
     },
-    /// Witnesses: circuit + input -> witness.wtns.
+    /// Witnesses: compute, debug, check and export them.
     Wtns {
         #[command(subcommand)]
         cmd: WtnsCmd,
     },
-    /// iden3 binary files.
+    /// Describe any iden3 binary file: .ptau, .zkey, .r1cs or .wtns.
     File {
         #[command(subcommand)]
         cmd: FileCmd,
     },
     /// Benchmark proving, cold and warm, verifying every proof.
     Bench(bench::Args),
-    /// Print a deterministic execution trace, for diffing against another machine.
+    /// Print a deterministic execution trace, to diff two machines.
     ///
     /// Debugging only. It pins stage 10's blinders, so it emits no proof.json: see
     /// `snarkrs_groth16::trace`.
     Trace {
+        /// The proving key.
         #[arg(long, value_name = "FILE")]
         zkey: PathBuf,
+        /// The witness to prove.
         #[arg(long, value_name = "FILE")]
         witness: PathBuf,
+        /// The backend whose stages to trace.
         #[arg(long, value_enum, default_value_t = BackendKind::Cpu)]
         backend: BackendKind,
         /// Write the trace here instead of to stdout, so two of them can be diffed.
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
     },
-    /// Sweep the CUDA FFT kernel variants: one NVRTC compile carries every candidate,
-    /// and the fixed context and compile cost is paid once for the whole table.
+    /// Sweep the CUDA FFT kernel variants.
+    ///
+    /// One NVRTC compile carries every candidate, and the fixed context and compile cost
+    /// is paid once for the whole table.
     #[cfg(feature = "cuda")]
     FftBench(snarkrs_cli::fftbench::Args),
 }
@@ -177,16 +198,30 @@ enum Cmd {
 /// string "true", which is what `options.name` holds in that case.
 #[derive(clap::Args)]
 struct Contributor {
-    /// Recorded in the contribution and printed by every later `verify`. `-n=NAME`.
-    #[arg(long, require_equals = true, num_args = 0..=1, default_missing_value = "true")]
+    /// Recorded in the contribution and printed by every later `verify`.
+    #[arg(
+        short,
+        long,
+        value_name = "NAME",
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
     name: Option<String>,
 }
 
 #[derive(clap::Args)]
 struct Entropy {
     /// Mixed with 64 bytes from the OS CSPRNG. Prompted for on stdin when absent, as
-    /// snarkjs does. `-e=TEXT`.
-    #[arg(long, require_equals = true, num_args = 0..=1, default_missing_value = "true")]
+    /// snarkjs does.
+    #[arg(
+        short,
+        long,
+        value_name = "TEXT",
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
     entropy: Option<String>,
 }
 
@@ -194,18 +229,21 @@ struct Entropy {
 /// one must write byte-identical output; that equivalence is what carries the snarkjs one.
 #[derive(clap::Args)]
 struct CeremonyBackend {
+    /// Where the heavy primitive runs. Every backend writes the same bytes.
     #[arg(long, value_enum, default_value_t = BackendKind::Cpu)]
     backend: BackendKind,
 }
 
 #[derive(Subcommand)]
 enum PtauCmd {
-    /// Write a fresh accumulator at 2^POWER. Fully determined by the power: no randomness
-    /// and no timestamps, so two runs produce identical bytes.
+    /// Start a ceremony: a fresh accumulator at 2^POWER.
+    ///
+    /// Fully determined by the power: no randomness and no timestamps, so two runs produce
+    /// identical bytes.
     New {
         /// bn128 (also bn254, alt_bn128). bls12381 is not supported.
         curve: String,
-        /// 1 to 28.
+        /// log2 of the largest circuit the ceremony serves, 1 to 28.
         power: String,
         /// Defaults to powersOfTau<POWER>_0000.ptau.
         out: Option<PathBuf>,
@@ -215,7 +253,9 @@ enum PtauCmd {
     /// Non-deterministic by design: the entropy string is mixed with 64 bytes from the OS
     /// CSPRNG, so the same string twice gives two different keys.
     Contribute {
+        /// The ptau to contribute to.
         ptau: PathBuf,
+        /// Where the ptau with the new contribution goes.
         out: PathBuf,
         #[command(flatten)]
         contributor: Contributor,
@@ -226,7 +266,9 @@ enum PtauCmd {
     },
     /// Add the final contribution from a public beacon, the one anyone can reproduce.
     Beacon {
+        /// The ptau to contribute to.
         ptau: PathBuf,
+        /// Where the ptau with the beacon goes.
         out: PathBuf,
         /// Hex, even length, at most 255 bytes.
         beacon_hash: String,
@@ -237,24 +279,31 @@ enum PtauCmd {
         #[command(flatten)]
         backend: CeremonyBackend,
     },
-    /// Precompute the Lagrange sections phase 2 needs.
+    /// Prepare a ptau for phase 2.
     Prepare {
         #[command(subcommand)]
         cmd: PrepareCmd,
     },
-    /// Copy the file and recompute its last Lagrange block, for a file prepared by a
-    /// snarkjs older than 0.3.
+    /// Convert a ptau prepared by a snarkjs older than 0.3.
+    ///
+    /// Copies the file and recomputes its last Lagrange block.
     Convert {
+        /// The old ptau.
         ptau: PathBuf,
+        /// Where the converted ptau goes.
         out: PathBuf,
         /// cpu, metal or cuda, as `prepare phase2`.
         #[arg(long, value_enum, default_value_t = BackendKind::Cpu)]
         backend: BackendKind,
     },
     /// Check the contribution chain and recompute the challenge hashes.
-    Verify { ptau: PathBuf },
-    /// Write the file at every smaller power: `pot.ptau` gives `pot_01.ptau` up to one
-    /// below its own power, beside it. Needs a prepared file.
+    Verify {
+        /// The ptau to check.
+        ptau: PathBuf,
+    },
+    /// Write a prepared ptau at every smaller power.
+    ///
+    /// `pot.ptau` gives `pot_01.ptau` up to one below its own power, beside it.
     Truncate {
         /// Kept as given: the output names are cut from this text, as snarkjs cuts them.
         ptau: String,
@@ -263,14 +312,17 @@ enum PtauCmd {
         #[arg(long = "power", value_name = "P", value_delimiter = ',')]
         powers: Vec<u32>,
     },
+    /// Export the challenge for the next contribution, or the whole file as JSON.
     Export {
         #[command(subcommand)]
         cmd: PtauExportCmd,
     },
+    /// Contribute to a challenge file, without the ptau.
     Challenge {
         #[command(subcommand)]
         cmd: PtauChallengeCmd,
     },
+    /// Import a response made from a challenge.
     Import {
         #[command(subcommand)]
         cmd: PtauImportCmd,
@@ -279,24 +331,35 @@ enum PtauCmd {
 
 #[derive(Subcommand)]
 enum PtauExportCmd {
-    /// Write the challenge for the next contribution: the last response hash and the
-    /// points, uncompressed. Deterministic, byte for byte snarkjs'.
+    /// Write the challenge for the next contribution.
+    ///
+    /// The last response hash and the points, uncompressed. Deterministic, byte for byte
+    /// snarkjs'.
     Challenge {
+        /// The ptau to export from.
         ptau: PathBuf,
+        /// Where the challenge goes.
         #[arg(default_value = "challenge")]
         out: PathBuf,
     },
-    /// Write every section as snarkjs' JSON: the points as decimal coordinates, and the
-    /// contributions with their hashes.
-    Json { ptau: PathBuf, out: PathBuf },
+    /// Write every section as snarkjs' JSON.
+    ///
+    /// The points as decimal coordinates, and the contributions with their hashes.
+    Json {
+        /// The ptau to export.
+        ptau: PathBuf,
+        /// Where the JSON goes.
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
 enum PtauChallengeCmd {
-    /// Contribute to a challenge file without the ptau, writing a response to import.
+    /// Contribute to a challenge file, writing a response to import.
     Contribute {
         /// bn128 (also bn254, alt_bn128). bls12381 is not supported.
         curve: String,
+        /// The challenge, from `powersoftau export challenge`.
         challenge: String,
         /// Defaults to the challenge name with its extension changed to `.response`.
         response: Option<PathBuf>,
@@ -309,18 +372,21 @@ enum PtauChallengeCmd {
 
 #[derive(Subcommand)]
 enum PtauImportCmd {
-    /// Import a response onto the ptau its challenge came from, as a new contribution.
+    /// Import a response as a new contribution to the ptau its challenge came from.
     Response {
+        /// The ptau the challenge was exported from.
         ptau: PathBuf,
+        /// The response to import.
         response: PathBuf,
+        /// Where the ptau with the new contribution goes.
         out: PathBuf,
         #[command(flatten)]
         contributor: Contributor,
         /// Write only the header and the contribution chain. A later import onto the file
-        /// works; nothing else that needs the points does. `-nopoints`.
+        /// works; nothing else that needs the points does.
         #[arg(long)]
         nopoints: bool,
-        /// Accepted and ignored, as in snarkjs 0.7.6, whose check is a TODO. `-nocheck`.
+        /// Accepted and ignored, as in snarkjs 0.7.6, whose check is a TODO.
         #[arg(long)]
         nocheck: bool,
     },
@@ -328,10 +394,14 @@ enum PtauImportCmd {
 
 #[derive(Subcommand)]
 enum PrepareCmd {
+    /// Precompute the Lagrange sections phase 2 needs.
+    ///
     /// The expensive one: every butterfly of its inverse FFT is a full point scalar
     /// multiplication.
     Phase2 {
+        /// The ptau to prepare.
         ptau: PathBuf,
+        /// Where the prepared ptau goes.
         out: PathBuf,
         /// cpu, metal or cuda. All must write byte-identical output; that equivalence is
         /// what carries the snarkjs one.
@@ -343,8 +413,8 @@ enum PrepareCmd {
 /// `groth16 prove`'s options of ours, which `fullprove` takes too.
 #[derive(clap::Args)]
 struct ProveOpts {
-    /// `auto` proves on the CPU when the circuit is too small to repay a CUDA device and
-    /// on CUDA otherwise (CUDA builds only; elsewhere it is the CPU). Never chosen for you.
+    /// Where to prove. `auto` proves on the CPU when the circuit is too small to repay a
+    /// CUDA device and on CUDA otherwise (CUDA builds only; elsewhere it is the CPU).
     #[arg(long, value_enum, default_value_t = ProveBackend::Cpu)]
     backend: ProveBackend,
     /// Print the per-stage split of the proving time.
@@ -352,7 +422,7 @@ struct ProveOpts {
     stage_timings: bool,
     /// Verify the proof before writing it, and fail rather than emit one that does not
     /// verify. On by default; the cost is under 3% of a proof.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
     self_verify: bool,
     /// The circuit's verification_key.json, from a source independent of the zkey.
     /// Checked against the zkey's public-input count before proving, and the proof is
@@ -364,7 +434,7 @@ struct ProveOpts {
     /// the same way every time; a transient accelerator fault does not. A GPU with too
     /// little free memory for the proof goes to the CPU at once. No effect with
     /// --self-verify false or --backend cpu.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
     fallback: bool,
     /// Fix scalar-dependent MSM sizing and disable zero/one fast paths. cpu, metal,
     /// wgpu and cuda backends. Slower by a circuit-dependent amount; this is not a
@@ -379,28 +449,35 @@ struct ProveOpts {
 
 #[derive(Subcommand)]
 enum Groth16Cmd {
-    /// Phase-2 setup: circuit + prepared powers of tau -> an initial zkey.
+    /// Phase 2 setup: circuit + prepared powers of tau -> an initial zkey.
     ///
     /// The key this writes has delta = 1 and is not safe to prove with. It is the input to
     /// `zkey contribute`, which is what gives it a delta nobody knows.
     Setup {
+        /// The circuit.
         #[arg(default_value = "circuit.r1cs")]
         r1cs: PathBuf,
+        /// A ptau prepared for phase 2, of at least the circuit's power.
         #[arg(default_value = "powersoftau.ptau")]
         ptau: PathBuf,
+        /// Where the initial zkey goes.
         #[arg(default_value = "circuit_0000.zkey")]
         out: PathBuf,
         #[command(flatten)]
         backend: CeremonyBackend,
     },
-    /// Prove: zkey + witness -> proof.json and public.json.
+    /// Prove a witness: zkey + witness -> proof.json and public.json.
     Prove {
+        /// The proving key.
         #[arg(default_value = "circuit_final.zkey")]
         zkey: PathBuf,
+        /// The witness, from `wtns calculate`.
         #[arg(default_value = "witness.wtns")]
         witness: PathBuf,
+        /// Where the proof goes.
         #[arg(default_value = "proof.json")]
         proof: PathBuf,
+        /// Where the public signals go.
         #[arg(default_value = "public.json")]
         public: PathBuf,
         #[command(flatten)]
@@ -409,22 +486,26 @@ enum Groth16Cmd {
         #[arg(long, hide = true, require_equals = true, num_args = 0..=1)]
         protocol: Option<String>,
     },
-    /// Compute the witness and prove it: input.json + witness generator + zkey ->
-    /// proof.json and public.json.
+    /// Compute the witness and prove it: input.json -> proof.json and public.json.
     ///
     /// The generator is circom's circuit.wasm or the native binary `circom --c` builds,
     /// told apart by content. With the wasm the witness never touches the disk.
     Fullprove {
+        /// The circuit's input signals.
         #[arg(default_value = "input.json")]
         input: PathBuf,
-        /// snarkjs' usage line says circuit_final.wasm; the code it runs defaults to
-        /// circuit.wasm, and so does this.
+        /// The witness generator: circom's wasm or native binary.
+        // snarkjs' usage line says circuit_final.wasm; the code it runs defaults to
+        // circuit.wasm, and so does this.
         #[arg(default_value = "circuit.wasm")]
         wasm: PathBuf,
+        /// The proving key.
         #[arg(default_value = "circuit_final.zkey")]
         zkey: PathBuf,
+        /// Where the proof goes.
         #[arg(default_value = "proof.json")]
         proof: PathBuf,
+        /// Where the public signals go.
         #[arg(default_value = "public.json")]
         public: PathBuf,
         #[command(flatten)]
@@ -432,10 +513,13 @@ enum Groth16Cmd {
     },
     /// Verify a proof against snarkjs' verification_key.json.
     Verify {
+        /// The verification key, from `zkey export verificationkey`.
         #[arg(default_value = "verification_key.json")]
         vkey: PathBuf,
+        /// The public signals.
         #[arg(default_value = "public.json")]
         public: PathBuf,
+        /// The proof.
         #[arg(default_value = "proof.json")]
         proof: PathBuf,
     },
@@ -443,10 +527,14 @@ enum Groth16Cmd {
 
 #[derive(Subcommand)]
 enum ZkeyCmd {
-    /// Add a contribution from your own entropy. Sections 3 to 7 are copied verbatim, so
-    /// this costs two MSM-free rescalings and nothing else.
+    /// Add a contribution from your own entropy.
+    ///
+    /// Sections 3 to 7 are copied verbatim, so this costs two MSM-free rescalings and
+    /// nothing else.
     Contribute {
+        /// The zkey to contribute to.
         zkey: PathBuf,
+        /// Where the zkey with the new contribution goes.
         out: PathBuf,
         #[command(flatten)]
         contributor: Contributor,
@@ -457,29 +545,38 @@ enum ZkeyCmd {
     },
     /// Add the final contribution from a public beacon.
     Beacon {
+        /// The zkey to contribute to.
         zkey: PathBuf,
+        /// Where the zkey with the beacon goes.
         out: PathBuf,
+        /// Hex, even length, at most 255 bytes.
         beacon_hash: String,
+        /// SHA-256 is iterated 2^N times over the beacon hash. 10 to 63.
         num_iterations_exp: String,
         #[command(flatten)]
         contributor: Contributor,
         #[command(flatten)]
         backend: CeremonyBackend,
     },
-    /// Check the contribution chain and that the final key is a consistent rescaling of
-    /// the initial one.
+    /// Check a zkey's contribution chain.
+    ///
+    /// Checks the chain and that the final key is a consistent rescaling of the initial
+    /// one.
     Verify {
         #[command(subcommand)]
         cmd: ZkeyVerifyCmd,
     },
+    /// Export the verification key, a Solidity verifier, JSON or a bellman file.
     Export {
         #[command(subcommand)]
         cmd: ZkeyExportCmd,
     },
+    /// Contribute to a bellman MPCParameters file.
     Bellman {
         #[command(subcommand)]
         cmd: ZkeyBellmanCmd,
     },
+    /// Import the contributions a bellman MPCParameters file adds.
     Import {
         #[command(subcommand)]
         cmd: ZkeyImportCmd,
@@ -488,12 +585,15 @@ enum ZkeyCmd {
 
 #[derive(Subcommand)]
 enum ZkeyBellmanCmd {
-    /// Contribute to a bellman MPCParameters file, as Zcash's phase2 tool does. The
-    /// result goes back into the zkey with `zkey import bellman`.
+    /// Contribute to a bellman MPCParameters file, as Zcash's phase2 tool does.
+    ///
+    /// The result goes back into the zkey with `zkey import bellman`.
     Contribute {
         /// bn128 (also bn254, alt_bn128). bls12381 is not supported.
         curve: String,
+        /// The MPCParameters file, from `zkey export bellman`.
         input: PathBuf,
+        /// Where the response goes.
         output: PathBuf,
         #[command(flatten)]
         entropy: Entropy,
@@ -504,11 +604,16 @@ enum ZkeyBellmanCmd {
 
 #[derive(Subcommand)]
 enum ZkeyImportCmd {
-    /// Take the contributions a bellman MPCParameters file adds onto the zkey it was
-    /// exported from. Deterministic, byte for byte snarkjs'.
+    /// Import a bellman response onto the zkey it was exported from.
+    ///
+    /// Takes the contributions the MPCParameters file adds. Deterministic, byte for byte
+    /// snarkjs'.
     Bellman {
+        /// The zkey the MPCParameters file was exported from.
         zkey: PathBuf,
+        /// The MPCParameters file with the new contributions.
         mpcparams: PathBuf,
+        /// Where the zkey with them goes.
         out: PathBuf,
         #[command(flatten)]
         contributor: Contributor,
@@ -517,15 +622,20 @@ enum ZkeyImportCmd {
 
 #[derive(Subcommand)]
 enum ZkeyVerifyCmd {
-    /// Re-run the whole setup to produce the initial key, then check the chain from it.
+    /// Check a zkey against the circuit and ptau it was set up from.
+    ///
+    /// Re-runs the whole setup to produce the initial key, then checks the chain from it.
     /// The only form that checks the key against the circuit, and it costs a full setup.
     ///
     /// `--backend` runs that setup's MSMs; the checks themselves always run on the CPU.
     R1cs {
+        /// The circuit.
         #[arg(default_value = "circuit.r1cs")]
         r1cs: PathBuf,
+        /// The ptau the setup used.
         #[arg(default_value = "powersoftau.ptau")]
         ptau: PathBuf,
+        /// The zkey to check.
         #[arg(default_value = "circuit_final.zkey")]
         zkey: PathBuf,
         #[command(flatten)]
@@ -533,12 +643,17 @@ enum ZkeyVerifyCmd {
         #[command(flatten)]
         check: VerifyCheck,
     },
-    /// Check the chain from a given initial key. Nothing ties that key to any circuit.
+    /// Check a zkey's chain from a given initial key.
+    ///
+    /// Nothing ties that key to any circuit.
     Init {
+        /// The initial zkey, from `groth16 setup`.
         #[arg(default_value = "circuit_0000.zkey")]
         init: PathBuf,
+        /// The ptau the setup used.
         #[arg(default_value = "powersoftau.ptau")]
         ptau: PathBuf,
+        /// The zkey to check.
         #[arg(default_value = "circuit_final.zkey")]
         zkey: PathBuf,
         #[command(flatten)]
@@ -564,10 +679,10 @@ struct VerifyCheck {
     /// probability under 2^-126.
     #[arg(long, value_enum, value_name = "METHOD")]
     check: Vec<CheckKind>,
-    /// --check exact.
+    /// Same as --check exact.
     #[arg(long, action = clap::ArgAction::Count)]
     check_exact: u8,
-    /// --check random.
+    /// Same as --check random.
     #[arg(long, action = clap::ArgAction::Count)]
     check_random: u8,
 }
@@ -591,7 +706,6 @@ impl VerifyCheck {
             .chain((self.check_random > 0).then_some(CheckKind::Random));
         let first = named.next();
         if named.any(|k| Some(k) != first) {
-            use clap::CommandFactory;
             return Err(Cli::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
                 "--check exact and --check random contradict each other",
@@ -618,43 +732,58 @@ impl Cli {
 
 #[derive(Subcommand)]
 enum ZkeyExportCmd {
-    /// Write snarkjs' verification_key.json: the four verifier points, the precomputed
-    /// pairing, and IC.
+    /// Write snarkjs' verification_key.json.
+    ///
+    /// The four verifier points, the precomputed pairing, and IC.
     Verificationkey {
+        /// The zkey to export from.
         #[arg(default_value = "circuit_final.zkey")]
         zkey: PathBuf,
-        /// snarkjs' usage line says verification_key.json; the code it runs writes
-        /// circuit_vk.json, and so does this.
+        /// Where the verification key goes.
+        // snarkjs' usage line says verification_key.json; the code it runs writes
+        // circuit_vk.json, and so does this.
         #[arg(default_value = "circuit_vk.json")]
         out: PathBuf,
     },
-    /// Write a Solidity verifier with snarkjs' interface, so its soliditycalldata calls it
-    /// unchanged. The contract is our own MIT one, not snarkjs' GPL-3.0 template.
+    /// Write a Solidity verifier with snarkjs' interface.
+    ///
+    /// snarkjs' soliditycalldata calls it unchanged. The contract is our own MIT one, not
+    /// snarkjs' GPL-3.0 template.
     Solidityverifier {
+        /// The zkey to export from.
         #[arg(default_value = "circuit_final.zkey")]
         zkey: PathBuf,
+        /// Where the contract goes.
         #[arg(default_value = "verifier.sol")]
         out: PathBuf,
     },
     /// Write the zkey as a bellman MPCParameters file for Zcash's phase2 tool.
+    ///
     /// Deterministic, byte for byte snarkjs'.
     Bellman {
+        /// The zkey to export.
         zkey: PathBuf,
+        /// Where the MPCParameters file goes.
         #[arg(default_value = "circuit.mpcparams")]
         out: PathBuf,
     },
-    /// Write the whole key as snarkjs' JSON, byte for byte. Streams: a 2^20 key is about
-    /// 400 MB of text.
+    /// Write the whole key as snarkjs' JSON, byte for byte.
+    ///
+    /// Streams: a 2^20 key is about 400 MB of text.
     Json {
+        /// The zkey to export.
         #[arg(default_value = "circuit_final.zkey")]
         zkey: PathBuf,
+        /// Where the JSON goes.
         #[arg(default_value = "circuit_final.zkey.json")]
         out: PathBuf,
     },
     /// Print the arguments of a Solidity `verifyProof` call for a proof, as one line.
     Soliditycalldata {
+        /// The public signals.
         #[arg(default_value = "public.json")]
         public: PathBuf,
+        /// The proof.
         #[arg(default_value = "proof.json")]
         proof: PathBuf,
     },
@@ -664,16 +793,19 @@ enum ZkeyExportCmd {
 enum R1csCmd {
     /// Print the curve and the counts of wires, constraints, inputs, labels and outputs.
     Info {
+        /// The circuit.
         #[arg(default_value = "circuit.r1cs")]
         r1cs: PathBuf,
     },
     /// Print every constraint as `[ A ] * [ B ] - [ C ] = 0`, with signal names.
     Print {
+        /// The circuit.
         #[arg(default_value = "circuit.r1cs")]
         r1cs: PathBuf,
         /// Defaults to the r1cs name with its extension changed to `.sym`.
         sym: Option<PathBuf>,
     },
+    /// Export the circuit as JSON.
     Export {
         #[command(subcommand)]
         cmd: R1csExportCmd,
@@ -684,6 +816,7 @@ enum R1csCmd {
 enum R1csExportCmd {
     /// Write the circuit as snarkjs' JSON, byte for byte.
     Json {
+        /// The circuit.
         #[arg(default_value = "circuit.r1cs")]
         r1cs: PathBuf,
         /// Defaults to the r1cs name with its extension changed to `.json`.
@@ -698,43 +831,53 @@ enum WtnsCmd {
     /// The generator is circom's circuit.wasm, or the native binary `circom --c` builds
     /// (with its .dat beside it), told apart by content and not by name.
     Calculate {
+        /// The witness generator: circom's wasm or native binary.
         #[arg(default_value = "circuit.wasm")]
         wasm: PathBuf,
+        /// The circuit's input signals.
         #[arg(default_value = "input.json")]
         input: PathBuf,
+        /// Where the witness goes.
         #[arg(default_value = "witness.wtns")]
         witness: PathBuf,
     },
     /// Compute the witness with the module's own sanity checks on. Wasm only.
     Debug {
+        /// circom's wasm witness generator.
         #[arg(default_value = "circuit.wasm")]
         wasm: PathBuf,
+        /// The circuit's input signals.
         #[arg(default_value = "input.json")]
         input: PathBuf,
+        /// Where the witness goes.
         #[arg(default_value = "witness.wtns")]
         witness: PathBuf,
         /// Defaults to the wasm's name with its extension changed to `.sym`.
         sym: Option<PathBuf>,
         /// Log every signal read. circom 2 modules have no hook for it, so, as in snarkjs,
-        /// this prints nothing for them. `-g`.
-        #[arg(long)]
+        /// this prints nothing for them.
+        #[arg(short, long)]
         get: bool,
-        /// Log every signal write. As `--get`. `-s`.
-        #[arg(long)]
+        /// Log every signal write. As `--get`.
+        #[arg(short, long)]
         set: bool,
-        /// Log every component start and finish. As `--get`. `-t`.
-        #[arg(long)]
+        /// Log every component start and finish. As `--get`.
+        #[arg(short, long)]
         trigger: bool,
     },
+    /// Export the witness as JSON.
     Export {
         #[command(subcommand)]
         cmd: WtnsExportCmd,
     },
-    /// Check that a witness satisfies every constraint of the circuit. Exit 1 names the
-    /// first constraint it fails.
+    /// Check that a witness satisfies every constraint of the circuit.
+    ///
+    /// Exit 1 names the first constraint it fails.
     Check {
+        /// The circuit.
         #[arg(default_value = "circuit.r1cs")]
         r1cs: PathBuf,
+        /// The witness to check.
         #[arg(default_value = "witness.wtns")]
         witness: PathBuf,
     },
@@ -744,8 +887,10 @@ enum WtnsCmd {
 enum WtnsExportCmd {
     /// Write the witness as a JSON array of decimal strings, byte for byte snarkjs'.
     Json {
+        /// The witness to export.
         #[arg(default_value = "witness.wtns")]
         witness: PathBuf,
+        /// Where the JSON goes.
         #[arg(default_value = "witness.json")]
         out: PathBuf,
     },
@@ -753,15 +898,156 @@ enum WtnsExportCmd {
 
 #[derive(Subcommand)]
 enum FileCmd {
-    /// Report the header, every section's declared and present size, and the contribution
-    /// count.
+    /// Print a file's header, section sizes and contribution count.
     ///
-    /// Reads leniently, so it describes a truncated download instead of refusing to open
-    /// it. That is the only command here that does.
+    /// Every section's declared and present size. Reads leniently, so it describes a
+    /// truncated download instead of refusing to open it. That is the only command here
+    /// that does.
     ///
     /// The file is optional in snarkjs' usage line and required by the code behind it,
     /// which throws without one. So it fails here too, with exit 1 and not clap's 99.
-    Info { file: Option<PathBuf> },
+    Info {
+        /// The file to describe.
+        file: Option<PathBuf>,
+    },
+}
+
+/// The clap tree with what the derive cannot say: each snarkjs command's shortcut in its
+/// family's list and in its usage, our own commands under a heading of their own, and the
+/// whole shortcut table at the end of the top-level `--help`.
+fn command() -> clap::Command {
+    let mut root = Cli::command().bin_name("snarkrs");
+    let styles = root.get_styles().clone();
+    let (header, literal, usage) = (
+        styles.get_header(),
+        styles.get_literal(),
+        styles.get_usage(),
+    );
+    let (ctx, ctx_value) = (styles.get_context(), styles.get_context_value());
+    let commands: Vec<_> = cli::COMMANDS
+        .iter()
+        .filter(|c| c.support == cli::Support::Yes)
+        .map(|c| {
+            let short = c.shortcut().expect("every snarkjs command has a shortcut");
+            (c.words(), short)
+        })
+        .collect();
+
+    // Before the build, which is when clap decides whether a command has a long help.
+    let mut table = Vec::new();
+    for (words, short) in &commands {
+        let sub = find_mut(&mut root, words);
+        let about = sub
+            .get_about()
+            .map(|a| a.ansi().to_string())
+            .unwrap_or_default();
+        let mut taken = std::mem::take(sub);
+        if taken.get_long_about().is_none() {
+            taken = taken.long_about(about.clone());
+        }
+        *sub = taken.about(format!(
+            "{about} {ctx}[shortcut: {ctx:#}{ctx_value}{short}{ctx_value:#}{ctx}]{ctx:#}"
+        ));
+        table.push(format!(
+            "  {literal}{short}{literal:#}{:pad$} {}",
+            "",
+            words.join(" "),
+            pad = 6 - short.len()
+        ));
+    }
+
+    // Ours, after the snarkjs families, in a section of their own: clap has one heading
+    // for a command's subcommands, so they are hidden from it and listed here in its shape.
+    let width = root
+        .get_subcommands()
+        .filter(|c| !cli::EXTRAS.contains(&c.get_name()))
+        .map(|c| c.get_name().len())
+        .max()
+        .unwrap_or(0);
+    let mut tools = Vec::new();
+    for name in cli::EXTRAS {
+        let sub = find_mut(&mut root, &[name]);
+        let about = sub
+            .get_about()
+            .map(|a| a.ansi().to_string())
+            .unwrap_or_default();
+        tools.push(format!(
+            "  {literal}{name}{literal:#}{:pad$}  {about}",
+            "",
+            pad = width.saturating_sub(name.len())
+        ));
+        *sub = std::mem::take(sub).hide(true);
+    }
+    root = root
+        .help_template(format!(
+            "{{about-with-newline}}\n\
+             {{usage-heading}} {{usage}}\n\n\
+             {header}Commands:{header:#}\n{{subcommands}}\n\n\
+             {header}Tools:{header:#}\n{}\n\n\
+             {header}Options:{header:#}\n{{options}}{{after-help}}",
+            tools.join("\n")
+        ))
+        .after_help(format!(
+            "snarkjs' shortcuts work too ({literal}ptn{literal:#}, {literal}g16p{literal:#}, \
+             {literal}zkc{literal:#}, ...): {literal}--help{literal:#} lists them."
+        ))
+        .after_long_help(format!(
+            "{header}Shortcuts:{header:#}\n{}\n\n\
+             Every snarkjs line works as it is, options anywhere and with any number of \
+             dashes.",
+            table.join("\n")
+        ));
+
+    // After it, which is when each command learns its full name.
+    root.build();
+    let usage_heading = format!("{usage}Usage:{usage:#} ");
+    for (words, short) in &commands {
+        let sub = find_mut(&mut root, words);
+        let full = sub.render_usage().ansi().to_string();
+        let full = full
+            .strip_prefix(&usage_heading)
+            .unwrap_or(&full)
+            .to_string();
+        let bin = sub.get_bin_name().unwrap_or_default().to_string();
+        let shortened = full.replacen(&bin, &format!("snarkrs {short}"), 1);
+        *sub = std::mem::take(sub).override_usage(format!("{full}\n       {shortened}"));
+    }
+    root
+}
+
+/// The subcommand at `words` under `root`.
+fn find_mut<'a>(root: &'a mut clap::Command, words: &[&str]) -> &'a mut clap::Command {
+    words
+        .iter()
+        .try_fold(root, |cmd, w| cmd.find_subcommand_mut(w))
+        .unwrap_or_else(|| panic!("`{}` is not in the clap tree", words.join(" ")))
+}
+
+/// clap's error for a line that names no command, with a tip when the word it stopped at
+/// is a command of a family the line left out: `prove` for `groth16 prove`.
+fn with_tip(mut e: clap::Error) -> clap::Error {
+    let tip = match e.get(ContextKind::InvalidSubcommand) {
+        Some(ContextValue::String(word))
+            if e.kind() == ErrorKind::InvalidSubcommand
+                && e.get(ContextKind::SuggestedSubcommand).is_none() =>
+        {
+            cli::commands_with_word(word)
+        }
+        _ => Vec::new(),
+    };
+    match tip.len() {
+        0 => {}
+        1 => {
+            e.insert(
+                ContextKind::SuggestedSubcommand,
+                ContextValue::String(tip[0].clone()),
+            );
+        }
+        _ => {
+            e.insert(ContextKind::SuggestedSubcommand, ContextValue::Strings(tip));
+        }
+    }
+    e
 }
 
 fn main() -> ExitCode {
@@ -777,21 +1063,22 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    let mut cmd = command();
     let line = match cli::normalise(std::env::args_os()) {
         Parsed::Clap(line) => line,
-        Parsed::Help => {
-            print!("{}", cli::help_all());
+        Parsed::Help { long } => {
+            let _ = match long {
+                true => cmd.print_long_help(),
+                false => cmd.print_help(),
+            };
             return ExitCode::SUCCESS;
         }
-        Parsed::NoCommand => {
-            print!("{}", cli::help_all());
-            return ExitCode::from(BAD_USAGE);
-        }
-        Parsed::Unknown(_) => {
-            println!("Invalid command");
-            print!("{}", cli::help_all());
-            return ExitCode::from(BAD_USAGE);
-        }
+        // The help, on stderr, and snarkjs' 99.
+        Parsed::NoCommand => vec!["snarkrs".into()],
+        Parsed::Unknown(words) => std::iter::once("snarkrs".to_string())
+            .chain(words)
+            .map(Into::into)
+            .collect(),
         Parsed::Unsupported(c) => {
             log::error(format!(
                 "`{}` is not supported: snarkrs is Groth16 on BN254 only",
@@ -800,10 +1087,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let cli = match Cli::try_parse_from(line).and_then(|cli| cli.validate().map(|()| cli)) {
+    let cli = match cmd
+        .try_get_matches_from_mut(line)
+        .and_then(|m| Cli::from_arg_matches(&m))
+        .and_then(|cli| cli.validate().map(|()| cli))
+    {
         Ok(cli) => cli,
         Err(e) => {
             // Help and version are errors to clap and successes to everyone else.
+            let e = with_tip(e);
             let _ = e.print();
             return match e.use_stderr() {
                 true => ExitCode::from(BAD_USAGE),
@@ -2025,8 +2317,8 @@ mod tests {
     /// and a subcommand's flag would otherwise surface as a panic on some user's line.
     #[test]
     fn the_clap_tree_is_consistent() {
-        use clap::CommandFactory;
         Cli::command().debug_assert();
+        command().debug_assert();
     }
 
     /// Every command the table marks as supported has to reach a clap subcommand, or the

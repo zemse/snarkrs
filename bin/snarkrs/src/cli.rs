@@ -36,7 +36,6 @@ pub struct Command {
     /// `[optional]` parameters.
     pub cmd: &'static str,
     pub alias: &'static [&'static str],
-    pub description: &'static str,
     pub support: Support,
 }
 
@@ -44,6 +43,11 @@ impl Command {
     /// The command words, the part of `cmd` before the first parameter.
     pub fn words(&self) -> Vec<&'static str> {
         command_words(self.cmd)
+    }
+
+    /// The short alias the help shows beside the command, such as `g16p`: the first one.
+    pub fn shortcut(&self) -> Option<String> {
+        self.alias.first().map(|a| command_words(a).join(" "))
     }
 
     /// The parameter half of `cmd`, as the usage line prints it.
@@ -90,85 +94,71 @@ pub const COMMANDS: &[Command] = &[
     Command {
         cmd: "powersoftau new <curve> <power> [powersoftau_0000.ptau]",
         alias: &["ptn"],
-        description: "Starts a powers of tau ceremony",
         support: Yes,
     },
     Command {
         cmd: "powersoftau contribute <powersoftau.ptau> <new_powersoftau.ptau>",
         alias: &["ptc"],
-        description: "creates a ptau file with a new contribution",
         support: Yes,
     },
     Command {
         cmd: "powersoftau export challenge <powersoftau_0000.ptau> [challenge]",
         alias: &["ptec"],
-        description: "Creates a challenge",
         support: Yes,
     },
     Command {
         cmd: "powersoftau challenge contribute <curve> <challenge> [response]",
         alias: &["ptcc"],
-        description: "Contribute to a challenge",
         support: Yes,
     },
     Command {
         cmd: "powersoftau import response <powersoftau_old.ptau> <response> <<powersoftau_new.ptau>",
         alias: &["ptir"],
-        description: "import a response to a ptau file",
         support: Yes,
     },
     Command {
         cmd: "powersoftau beacon <old_powersoftau.ptau> <new_powersoftau.ptau> <beaconHash(Hex)> <numIterationsExp>",
         alias: &["ptb"],
-        description: "adds a beacon",
         support: Yes,
     },
     Command {
         cmd: "powersoftau prepare phase2 <powersoftau.ptau> <new_powersoftau.ptau>",
         alias: &["pt2"],
-        description: "Prepares phase 2. ",
         support: Yes,
     },
     Command {
         cmd: "powersoftau convert <old_powersoftau.ptau> <new_powersoftau.ptau>",
         alias: &["ptcv"],
-        description: "Convert ptau",
         support: Yes,
     },
     Command {
         cmd: "powersoftau truncate <powersoftau.ptau>",
         alias: &["ptt"],
-        description: "Generate different powers of tau with smaller sizes ",
         support: Yes,
     },
     Command {
         cmd: "powersoftau verify <powersoftau.ptau>",
         alias: &["ptv"],
-        description: "verifies a powers of tau file",
         support: Yes,
     },
     Command {
         cmd: "powersoftau export json <powersoftau_0000.ptau> <powersoftau_0000.json>",
         alias: &["ptej"],
-        description: "Exports a power of tau file to a JSON",
         support: Yes,
     },
     Command {
         cmd: "r1cs info [circuit.r1cs]",
         alias: &["ri", "info -r|r1cs:circuit.r1cs"],
-        description: "Print statistiscs of a circuit",
         support: Yes,
     },
     Command {
         cmd: "r1cs print [circuit.r1cs] [circuit.sym]",
         alias: &["rp", "print -r|r1cs:circuit.r1cs -s|sym"],
-        description: "Print the constraints of a circuit",
         support: Yes,
     },
     Command {
         cmd: "r1cs export json [circuit.r1cs] [circuit.json]",
         alias: &["rej"],
-        description: "Export r1cs to JSON file",
         support: Yes,
     },
     Command {
@@ -177,97 +167,81 @@ pub const COMMANDS: &[Command] = &[
             "wc",
             "calculatewitness -ws|wasm:circuit.wasm -i|input:input.json -wt|witness:witness.wtns",
         ],
-        description: "Caclculate specific witness of a circuit given an input",
         support: Yes,
     },
     Command {
         cmd: "wtns debug [circuit.wasm] [input.json] [witness.wtns] [circuit.sym]",
         alias: &["wd"],
-        description: "Calculate the witness with debug info.",
         support: Yes,
     },
     Command {
         cmd: "wtns export json [witness.wtns] [witnes.json]",
         alias: &["wej"],
-        description: "Calculate the witness with debug info.",
         support: Yes,
     },
     Command {
         cmd: "wtns check [circuit.r1cs] [[witness.wtns]",
         alias: &["wchk"],
-        description: "Check if a specific witness of a circuit fulfills the r1cs constraints",
         support: Yes,
     },
     Command {
         cmd: "zkey contribute <circuit_old.zkey> <circuit_new.zkey>",
         alias: &["zkc"],
-        description: "creates a zkey file with a new contribution",
         support: Yes,
     },
     Command {
         cmd: "zkey export bellman <circuit_xxxx.zkey> [circuit.mpcparams]",
         alias: &["zkeb"],
-        description: "Export a zKey to a MPCParameters file compatible with kobi/phase2 (Bellman)",
         support: Yes,
     },
     Command {
         cmd: "zkey bellman contribute <curve> <circuit.mpcparams> <circuit_response.mpcparams>",
         alias: &["zkbc"],
-        description: "contributes to a challenge file in bellman format",
         support: Yes,
     },
     Command {
         cmd: "zkey import bellman <circuit_old.zkey> <circuit.mpcparams> <circuit_new.zkey>",
         alias: &["zkib"],
-        description: "Export a zKey to a MPCParameters file compatible with kobi/phase2 (Bellman) ",
         support: Yes,
     },
     Command {
         cmd: "zkey beacon <circuit_old.zkey> <circuit_new.zkey> <beaconHash(Hex)> <numIterationsExp>",
         alias: &["zkb"],
-        description: "adds a beacon",
         support: Yes,
     },
     Command {
         cmd: "zkey verify init [circuit_0000.zkey] [powersoftau.ptau] [circuit_final.zkey]",
         alias: &["zkvi"],
-        description: "Verify zkey file contributions and verify that matches with the original circuit.r1cs and ptau",
         support: Yes,
     },
     Command {
         cmd: "zkey verify r1cs [circuit.r1cs] [powersoftau.ptau] [circuit_final.zkey]",
         alias: &["zkv", "zkvr", "zkey verify"],
-        description: "Verify zkey file contributions and verify that matches with the original circuit.r1cs and ptau",
         support: Yes,
     },
     Command {
         cmd: "zkey export verificationkey [circuit_final.zkey] [verification_key.json]",
         alias: &["zkev"],
-        description: "Exports a verification key",
         support: Yes,
     },
     Command {
         cmd: "zkey export json [circuit_final.zkey] [circuit_final.zkey.json]",
         alias: &["zkej"],
-        description: "Exports a circuit key to a JSON file",
         support: Yes,
     },
     Command {
         cmd: "zkey export solidityverifier [circuit_final.zkey] [verifier.sol]",
         alias: &["zkesv", "generateverifier -vk|verificationkey -v|verifier"],
-        description: "Creates a verifier in solidity",
         support: Yes,
     },
     Command {
         cmd: "zkey export soliditycalldata [public.json] [proof.json]",
         alias: &["zkesc", "generatecall -pub|public -p|proof"],
-        description: "Generates call parameters ready to be called.",
         support: Yes,
     },
     Command {
         cmd: "groth16 setup [circuit.r1cs] [powersoftau.ptau] [circuit_0000.zkey]",
         alias: &["g16s", "zkn", "zkey new"],
-        description: "Creates an initial groth16 pkey file with zero contributions",
         support: Yes,
     },
     Command {
@@ -278,90 +252,72 @@ pub const COMMANDS: &[Command] = &[
             "zksnark proof",
             "proof -pk|provingkey -wt|witness -p|proof -pub|public",
         ],
-        description: "Generates a zk Proof from witness",
         support: Yes,
     },
     Command {
         cmd: "groth16 fullprove [input.json] [circuit_final.wasm] [circuit_final.zkey] [proof.json] [public.json]",
         alias: &["g16f", "g16i"],
-        description: "Generates a zk Proof from input",
         support: Yes,
     },
     Command {
         cmd: "groth16 verify [verification_key.json] [public.json] [proof.json]",
         alias: &["g16v", "verify -vk|verificationkey -pub|public -p|proof"],
-        description: "Verify a zk Proof",
         support: Yes,
     },
     Command {
         cmd: "plonk setup [circuit.r1cs] [powersoftau.ptau] [circuit.zkey]",
         alias: &["pks"],
-        description: "Creates an initial PLONK pkey ",
         support: Never,
     },
     Command {
         cmd: "plonk prove [circuit.zkey] [witness.wtns] [proof.json] [public.json]",
         alias: &["pkp"],
-        description: "Generates a PLONK Proof from witness",
         support: Never,
     },
     Command {
         cmd: "plonk fullprove [input.json] [circuit.wasm] [circuit.zkey] [proof.json] [public.json]",
         alias: &["pkf"],
-        description: "Generates a PLONK Proof from input",
         support: Never,
     },
     Command {
         cmd: "plonk verify [verification_key.json] [public.json] [proof.json]",
         alias: &["pkv"],
-        description: "Verify a PLONK Proof",
         support: Never,
     },
     Command {
         cmd: "fflonk setup [circuit.r1cs] [powersoftau.ptau] [circuit.zkey]",
         alias: &["ffs"],
-        description: "BETA version. Creates a FFLONK zkey from a circuit",
         support: Never,
     },
     Command {
         cmd: "fflonk prove [circuit.zkey] [witness.wtns] [proof.json] [public.json]",
         alias: &["ffp"],
-        description: "BETA version. Generates a FFLONK Proof from witness",
         support: Never,
     },
     Command {
         cmd: "fflonk fullprove [witness.json] [circuit.wasm] [circuit.zkey] [proof.json] [public.json]",
         alias: &["fff"],
-        description: "BETA version. Generates a witness and the FFLONK Proof in the same command",
         support: Never,
     },
     Command {
         cmd: "fflonk verify [verification_key.json] [public.json] [proof.json]",
         alias: &["ffv"],
-        description: "BETA version. Verify a FFLONK Proof",
         support: Never,
     },
     Command {
         cmd: "file info [binary.file]",
         alias: &["fi"],
-        description: "Check info of a binary file",
         support: Yes,
     },
 ];
 
 /// Commands of ours that snarkjs does not have. They keep clap's own syntax and are passed
 /// through untouched.
-pub const EXTRAS: &[(&str, &str)] = &[
-    (
-        "bench",
-        "Benchmark proving, cold and warm, verifying every proof",
-    ),
-    (
-        "trace",
-        "Print a deterministic execution trace, for diffing",
-    ),
+pub const EXTRAS: &[&str] = &[
+    "bench",
+    "trace",
     #[cfg(feature = "cuda")]
-    ("fft-bench", "Sweep the CUDA FFT kernel variants"),
+    "fft-bench",
 ];
 
 /// Our options that take their value as the next token. Everything else is a flag or
@@ -377,7 +333,8 @@ pub const VALUE_OPTIONS: &[&str] = &[
 ];
 
 /// snarkjs' short option names (`-verbose|v`, `-entropy|e`, `-name|n`, and `wtns debug`'s
-/// `-get|g`, `-set|s`, `-trigger|t`) and `-h`.
+/// `-get|g`, `-set|s`, `-trigger|t`) and `-V`. `-h` stays short: it is clap's summary
+/// help, where `--help` is the whole of it.
 fn long_name(key: &str) -> &str {
     match key {
         "v" => "verbose",
@@ -386,7 +343,6 @@ fn long_name(key: &str) -> &str {
         "g" => "get",
         "s" => "set",
         "t" => "trigger",
-        "h" => "help",
         "V" => "version",
         other => other,
     }
@@ -400,9 +356,11 @@ pub enum Parsed {
     /// No command words and no `--help` or `--version`: snarkjs prints its command list
     /// and exits 99.
     NoCommand,
-    /// `--help` and no command words: the command list, exit 0.
-    Help,
-    /// Words that name no command: "Invalid command", the list, exit 99.
+    /// `--help` or `-h` and no command words: the command list, exit 0. `long` for
+    /// `--help`, which adds the table of shortcuts.
+    Help { long: bool },
+    /// Words that name no command, exit 99 as in snarkjs. Lower-cased, for clap to say
+    /// which one it stopped at.
     Unknown(Vec<String>),
     /// A snarkjs command snarkrs does not run.
     Unsupported(&'static Command),
@@ -459,24 +417,50 @@ pub fn normalise(args: impl IntoIterator<Item = OsString>) -> Parsed {
         };
         options.push(match value {
             Some(v) => format!("--{key}={v}"),
+            None if key == "h" => "-h".to_string(),
             None => format!("--{key}"),
         });
     }
 
     if let Some(first) = words.first() {
-        if EXTRAS.iter().any(|(e, _)| first.eq_ignore_ascii_case(e)) {
+        if EXTRAS.iter().any(|e| first.eq_ignore_ascii_case(e)) {
             return Parsed::Clap(args);
+        }
+        // Not snarkjs': `help groth16 prove` is `groth16 prove --help`, as in git and cargo.
+        if first.eq_ignore_ascii_case("help") {
+            words.remove(0);
+            options.push("--help".to_string());
+            if let Some(first) = words.first() {
+                if EXTRAS.iter().any(|e| first.eq_ignore_ascii_case(e)) {
+                    let mut line = vec![prog.clone()];
+                    line.extend(words.iter().map(OsString::from));
+                    line.push("--help".into());
+                    return Parsed::Clap(line);
+                }
+            }
         }
     }
     let Some((cmd, positionals)) = find(&words) else {
         if words.is_empty() {
             if options.iter().any(|o| o == "--help") {
-                return Parsed::Help;
+                return Parsed::Help { long: true };
+            }
+            if options.iter().any(|o| o == "-h") {
+                return Parsed::Help { long: false };
             }
             if options.iter().any(|o| o == "--version") {
                 return Parsed::Clap(vec![prog.clone(), "--version".into()]);
             }
             return Parsed::NoCommand;
+        }
+        let words: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+        // `groth16 --help` is a family's own help, which clap has. A word it does not
+        // know is clap's error then, the same as without `--help`.
+        if let Some(help) = options.iter().find(|o| *o == "--help" || *o == "-h") {
+            let mut line = vec![prog.clone()];
+            line.extend(words.iter().map(OsString::from));
+            line.push(help.into());
+            return Parsed::Clap(line);
         }
         return Parsed::Unknown(words);
     };
@@ -490,35 +474,14 @@ pub fn normalise(args: impl IntoIterator<Item = OsString>) -> Parsed {
     Parsed::Clap(line)
 }
 
-/// `helpAll`, over the commands snarkrs runs and then our own.
-pub fn help_all() -> String {
-    let mut s = format!(
-        "snarkrs@{}\n\
-         \x20       A drop-in for the snarkjs 0.7.6 command line: Groth16 on BN254.\n\
-         \n\
-         Usage:\n\
-         \x20       snarkrs <full command> ...  <options>\n\
-         \x20  or   snarkrs <shortcut> ...  <options>\n\
-         \n\
-         Type snarkrs <command> --help to get more information for that command\n\
-         \n\
-         Full Command                  Description\n\
-         ============                  =================\n",
-        env!("CARGO_PKG_VERSION")
-    );
-    for c in COMMANDS.iter().filter(|c| c.support == Yes) {
-        s.push_str(&format!("{:<30}{}\n", c.words().join(" "), c.description));
-        let short = c
-            .alias
-            .first()
-            .map_or(c.words().join(" "), |a| command_words(a).join(" "));
-        s.push_str(&format!("     Usage:  snarkrs {short} {}\n", c.params()));
-    }
-    for (name, description) in EXTRAS {
-        s.push_str(&format!("{name:<30}{description}\n"));
-        s.push_str(&format!("     Usage:  snarkrs {name} --help\n"));
-    }
-    s
+/// The supported commands that have `word` as one of their command words, in full: what
+/// `prove` alone might have meant. Empty for a word no command has.
+pub fn commands_with_word(word: &str) -> Vec<String> {
+    COMMANDS
+        .iter()
+        .filter(|c| c.support == Yes && c.words().iter().any(|w| w.eq_ignore_ascii_case(word)))
+        .map(|c| c.words().join(" "))
+        .collect()
 }
 
 /// `curves.getCurveFromName`: case and punctuation fold away, so `bn128`, `BN-254` and
@@ -640,7 +603,8 @@ mod tests {
             clap("ptc a b ---entropy=x=y -n=first").join(" "),
             "powersoftau contribute a b --entropy=x=y --name=first"
         );
-        assert_eq!(clap("g16p -h"), ["groth16", "prove", "--help"]);
+        assert_eq!(clap("g16p -h"), ["groth16", "prove", "-h"]);
+        assert_eq!(clap("g16p ---help"), ["groth16", "prove", "--help"]);
         assert_eq!(
             clap("wd -g -set --t").join(" "),
             "wtns debug --get --set --trigger"
@@ -680,8 +644,9 @@ mod tests {
     fn unknown_empty_and_unsupported_lines() {
         assert_eq!(norm(""), Parsed::NoCommand);
         assert_eq!(norm("-v"), Parsed::NoCommand);
-        assert_eq!(norm("--help"), Parsed::Help);
-        assert_eq!(norm("-h"), Parsed::Help);
+        assert_eq!(norm("--help"), Parsed::Help { long: true });
+        assert_eq!(norm("-help"), Parsed::Help { long: true });
+        assert_eq!(norm("-h"), Parsed::Help { long: false });
         assert_eq!(
             norm("groth17 prove"),
             Parsed::Unknown(vec!["groth17".into(), "prove".into()])
@@ -715,12 +680,36 @@ mod tests {
     }
 
     #[test]
-    fn help_lists_every_supported_command_with_its_shortcut() {
-        let h = help_all();
-        for c in COMMANDS.iter().filter(|c| c.support == Yes) {
-            assert!(h.contains(&c.words().join(" ")), "{}", c.cmd);
-        }
-        assert!(h.contains("Usage:  snarkrs ptn <curve> <power> [powersoftau_0000.ptau]"));
-        assert!(!h.contains("plonk"));
+    fn help_is_a_word_for_the_help_option() {
+        assert_eq!(norm("help"), Parsed::Help { long: true });
+        assert_eq!(clap("help g16p"), ["groth16", "prove", "--help"]);
+        assert_eq!(
+            clap("HELP zkey verify init").join(" "),
+            "zkey verify init --help"
+        );
+        assert_eq!(clap("help bench"), ["bench", "--help"]);
+        assert_eq!(clap("help groth17"), ["groth17", "--help"]);
+        assert_eq!(clap("Groth16 -h"), ["groth16", "-h"]);
+        assert_eq!(norm("Groth16"), Parsed::Unknown(vec!["groth16".into()]));
+    }
+
+    #[test]
+    fn shortcuts_and_suggestions() {
+        let find = |words: &str| {
+            COMMANDS
+                .iter()
+                .find(|c| c.words().join(" ") == words)
+                .unwrap()
+        };
+        assert_eq!(find("groth16 prove").shortcut().as_deref(), Some("g16p"));
+        assert_eq!(find("zkey verify r1cs").shortcut().as_deref(), Some("zkv"));
+        assert_eq!(find("r1cs info").shortcut().as_deref(), Some("ri"));
+        assert!(COMMANDS.iter().all(|c| c.shortcut().is_some()));
+        assert_eq!(commands_with_word("PROVE"), ["groth16 prove"]);
+        assert_eq!(
+            commands_with_word("beacon"),
+            ["powersoftau beacon", "zkey beacon"]
+        );
+        assert!(commands_with_word("plonk").is_empty());
     }
 }

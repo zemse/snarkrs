@@ -47,6 +47,7 @@ pub enum Mode {
     /// One fresh `snarkrs groth16 prove` process per rep.
     #[value(name = "cold-process")]
     ColdProcess,
+    /// Set up once outside the timed region, and time only the proof.
     Warm,
     /// cold-inprocess and warm.
     Both,
@@ -55,17 +56,20 @@ pub enum Mode {
 #[derive(clap::Args, Debug)]
 pub struct Args {
     /// Directory of artifacts, one subdirectory per circuit variant.
-    #[arg(long)]
+    #[arg(long, value_name = "DIR")]
     pub artifacts: PathBuf,
     /// Variant to benchmark; repeat for several. Default: every complete variant.
     #[arg(long, value_name = "NAME")]
     pub variant: Vec<String>,
-    #[arg(long, default_value_t = 15)]
+    /// Proofs per variant and mode.
+    #[arg(long, value_name = "N", default_value_t = 15)]
     pub reps: usize,
-    /// `auto` decides per variant and mode as `groth16 prove --backend auto` does, warm as
-    /// a resident service; the rows say `auto` and the log names the backend it chose.
+    /// Where to prove. `auto` decides per variant and mode as `groth16 prove --backend auto`
+    /// does, warm as a resident service; the rows say `auto` and the log names the backend
+    /// it chose.
     #[arg(long, value_enum, default_value_t = ProveBackend::Cpu)]
     pub backend: ProveBackend,
+    /// What each rep's timed region holds.
     #[arg(long, value_enum, default_value_t = Mode::Both)]
     pub mode: Mode,
     /// Time `prove --constant-work` instead: fixed MSM sizing without zero/one fast

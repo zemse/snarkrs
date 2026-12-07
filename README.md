@@ -128,7 +128,10 @@ options and exit codes (0 ok, 1 failed or invalid, 99 bad usage). Results such a
 print bare on stdout, and warnings and errors go to stderr as `warning:` and `error:`
 lines. Every Groth16 command snarkjs has runs, including the inspection ones (`r1cs info`,
 `r1cs print`, the `export json` commands, `wtns check`, `zkey export soliditycalldata`); a
-PLONK or FFLONK command fails with exit 1 and says so.
+PLONK or FFLONK command fails with exit 1 and says so. The help is not snarkjs' table:
+`snarkrs --help` lists the commands and every shortcut (`g16p`, `zkc`, ...), `snarkrs
+groth16 prove -h` gives one command's arguments and defaults, and a line naming no command
+gets an error with a suggestion on stderr, still with exit 99.
 
 ```sh
 snarkrs powersoftau new bn128 12                              # powersOfTau12_0000.ptau

@@ -16,6 +16,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use snarkrs_cli::cli::{Support, COMMANDS};
+
 fn scratch(test: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("snarkrs-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -67,23 +69,42 @@ fn expect(o: &Output, code: i32, line: &str) {
     assert_eq!(o.status.code(), Some(code), "`{line}`: {}", said(o));
 }
 
-/// 0 for success, 1 for a failure, 99 for a line snarkjs could not use, with the command
-/// list printed for the last.
+/// 0 for success, 1 for a failure, 99 for a line snarkjs could not use, with clap's
+/// error or the command list for the last.
 #[test]
 fn exit_codes_follow_snarkjs() {
     let dir = scratch("exit");
     for (line, code, needle) in [
         ("", 99, "Usage:"),
         ("-v", 99, "Usage:"),
-        ("nosuchcommand", 99, "Invalid command"),
-        ("groth17 prove", 99, "Invalid command"),
+        (
+            "nosuchcommand",
+            99,
+            "unrecognized subcommand 'nosuchcommand'",
+        ),
+        (
+            "groth17 prove",
+            99,
+            "a similar subcommand exists: 'groth16'",
+        ),
+        ("groth16 prov", 99, "a similar subcommand exists: 'prove'"),
+        (
+            "prove --help",
+            99,
+            "a similar subcommand exists: 'groth16 prove'",
+        ),
+        ("zkey", 99, "Commands:"),
         ("g16v a b c d", 99, "unexpected argument"),
         ("ptn bn128", 99, "required"),
         ("g16p --nosuchflag", 99, "nosuchflag"),
-        ("--help", 0, "Full Command"),
-        ("-h", 0, "Full Command"),
+        ("--help", 0, "Shortcuts:"),
+        ("-help", 0, "Shortcuts:"),
+        ("-h", 0, "Commands:"),
+        ("help", 0, "Shortcuts:"),
         ("g16v -h", 0, "Usage"),
         ("groth16 verify --help", 0, "Usage"),
+        ("groth16 --help", 0, "[shortcut: g16p]"),
+        ("help g16p", 0, "snarkrs g16p [OPTIONS]"),
         ("--version", 0, "snarkrs"),
         ("pks", 1, "Groth16 on BN254 only"),
         ("zkey export json", 1, "circuit_final.zkey"),
@@ -97,6 +118,34 @@ fn exit_codes_follow_snarkjs() {
         expect(&o, code, line);
         assert!(said(&o).contains(needle), "`{line}` said: {}", said(&o));
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `--help` ends with every shortcut snarkjs has for a Groth16 command and the command it
+/// stands for, and each command's own help gives the shortcut's usage line.
+#[test]
+fn help_lists_every_shortcut() {
+    let dir = scratch("help");
+    let top = stdout(&snarkrs(&dir, "--help"));
+    for c in COMMANDS.iter().filter(|c| c.support == Support::Yes) {
+        let short = c.shortcut().unwrap();
+        let mut row = vec![short.as_str()];
+        row.extend(c.words());
+        assert!(
+            top.lines()
+                .any(|l| l.split_whitespace().eq(row.iter().copied())),
+            "{row:?} is not in --help:\n{top}"
+        );
+        let line = format!("{} --help", c.words().join(" "));
+        let o = snarkrs(&dir, &line);
+        expect(&o, 0, &line);
+        assert!(
+            stdout(&o).contains(&format!("snarkrs {short} ")),
+            "{}",
+            said(&o)
+        );
+    }
+    assert!(!top.contains("plonk"), "{top}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
