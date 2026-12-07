@@ -51,13 +51,15 @@ pub const ADD_PER_MADD: f64 = 1.35;
 pub const SORT_PER_ENTRY: f64 = 0.05;
 
 /// The work one browser submission may hold, in mixed G1 additions by [`Plan::cost`]: about
-/// 150 ms of Chrome on an M2 Max, which ran 19 to 22 ns a G1 addition and 6 times that a G2
+/// 80 ms of Chrome on an M2 Max, which ran 19 to 22 ns a G1 addition and 6 times that a G2
 /// one ([`G2_PER_G1`]) on js_8x8_d32 and js_16x16_d32. Chrome's Metal kills a command
 /// buffer that holds the GPU from the compositor too long, as macOS does natively, but
 /// Dawn reports it as an internal error and the device is lost, so there is no retry to
-/// fall back on: the unsplit 385 ms B-in-G2 piece of js_16x16_d32 died on the second proof
-/// under load, where BN254's 300 ms window slabs ran 10 of 10.
-pub const SUBMIT_MADDS: f64 = 8.0e6;
+/// fall back on. js_16x16_d32 in a visible tab, runs of 15 proofs on a fresh page: unsplit
+/// (one 385 ms B-in-G2 submission) died on the first or second proof; at 8 M (145-175 ms)
+/// 5 of 8 runs died, in a B-in-G2 submission; at 4 M none of 11 (165 proofs), for
+/// about 10% more proving time than 8 M.
+pub const SUBMIT_MADDS: f64 = 4.0e6;
 /// A G2 mixed addition against a G1 one, in Chrome's measured time.
 pub const G2_PER_G1: f64 = 6.0;
 

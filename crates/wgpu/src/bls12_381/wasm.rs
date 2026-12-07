@@ -367,6 +367,15 @@ pub fn bls_set_profile(on: bool) {
     crate::bls12_381::backend::browser_profile::ON.with(|o| o.set(on));
 }
 
+/// The browser's `G16_BLS_SUBMIT`: the work one MSM submission may hold, in millions of
+/// mixed G1 additions (default `msm::SUBMIT_MADDS`), 0 for one submission a piece. For
+/// measuring what the cut costs and for tuning it on another GPU; a submission Chrome
+/// kills loses the device.
+#[wasm_bindgen]
+pub fn bls_set_submit(millions: f64) {
+    crate::bls12_381::backend::browser_profile::SUBMIT.with(|b| b.set(millions.max(0.0) * 1e6));
+}
+
 /// The profile lines since the last call, one per line.
 #[wasm_bindgen]
 pub fn bls_take_profile() -> String {

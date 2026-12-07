@@ -763,7 +763,8 @@ fn submit_budget() -> Option<f64> {
 
 #[cfg(target_arch = "wasm32")]
 fn submit_budget() -> Option<f64> {
-    Some(super::msm::SUBMIT_MADDS)
+    let b = browser_profile::SUBMIT.with(|b| b.get());
+    (b > 0.0).then_some(b)
 }
 
 /// `G16_BLS_PROFILE=1`: one line per submission on stderr.
@@ -778,8 +779,9 @@ fn profile_line(line: String) {
     eprintln!("{line}");
 }
 
-/// The browser's `G16_BLS_PROFILE`, which has no environment: `bls_set_profile` turns it
-/// on and `bls_take_profile` drains the lines.
+/// The browser's `G16_BLS_PROFILE` and `G16_BLS_SUBMIT`, which has no environment:
+/// `bls_set_profile` turns the first on and `bls_take_profile` drains its lines;
+/// `bls_set_submit` sets the second.
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod browser_profile {
     use std::cell::{Cell, RefCell};
@@ -787,6 +789,8 @@ pub(crate) mod browser_profile {
     thread_local! {
         pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
         pub(crate) static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// [`submit_budget`], which `bls_set_submit` moves; 0 is no cut.
+        pub(crate) static SUBMIT: Cell<f64> = const { Cell::new(crate::bls12_381::msm::SUBMIT_MADDS) };
     }
 }
 
