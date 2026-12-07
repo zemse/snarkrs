@@ -55,6 +55,9 @@ pub mod glv;
 
 pub use glv::PackedGlv;
 
+/// BLS12-381's wire format and the field and curve code emitter its GPU backends share.
+pub mod bls12_381;
+
 /// Limbs per field element. 32-bit limbs, not 64.
 ///
 /// Justification, in order of weight:
