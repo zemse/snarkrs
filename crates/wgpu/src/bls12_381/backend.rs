@@ -1,0 +1,778 @@
+//! [`BlsWgpuProver`] and [`BlsWgpuCircuit`]: `Backend<Bls12_381>` and
+//! `PreparedCircuit<Bls12_381>` over [`super::h`] and [`super::msm`].
+//!
+//! The async halves ([`BlsWgpuCircuit::compute_h_async`], [`BlsWgpuCircuit::msms_async`])
+//! compile on both targets; the blocking trait impls are native only, as for BN254.
+//!
+//! # Submissions
+//!
+//! Stages 0 to 4 are one submission, sealed. Stages 5 to 9 are one submission per piece of
+//! a sort group (A and B-in-G1 share the witness's sort; H and L, or the merged H+L, have
+//! their own; B-in-G2 its own when it runs on the device), each sealed and read back on
+//! its own, so a submission macOS cuts short under load is the only thing run again.
+//! Every submission is idempotent: it clears or fully rewrites everything it reads that an
+//! earlier attempt could have left half written.
+//!
+//! # B in G2
+//!
+//! Natively, on an adapter that is not a discrete GPU, B in G2 runs on the CPU beside the
+//! device through `snarkrs_msm::bls12_381`'s GLV Pippenger, as BN254's wgpu backend does
+//! with its own (`G16_WGPU_CPU_G2=1` or `0` forces it). In a browser, and on a discrete
+//! GPU, the device runs it with the same kernels instantiated for G2.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use web_time::Instant;
+
+use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
+use snarkrs_field::{DomainOf, PrimeField, Zero};
+use snarkrs_formats::{HBasis, ProvingKeyOf};
+use snarkrs_gpu_layout::bls12_381::emit::{Group, Options};
+use snarkrs_groth16::{HPolyOf, MsmOutputsOf, ProveError, StageTimings};
+
+use super::gen;
+use super::h::{encode_to_std, fr_buffer, witness_bytes, HTables};
+use super::msm::{
+    encode_piece, horner_g1, horner_g2, pt_bytes, readback_bytes, witness_bits, BaseSet, PieceJob,
+    Plan, ScalarBits, Scalars, Scratch,
+};
+use super::pipes::{self, Module, Params, Steps};
+use crate::device::{bad, WgpuBackend};
+use crate::readback::{is_aborted, Readback};
+
+/// The backend's name, and the tag on the `H` it leaves on the device.
+pub const NAME: &str = "bls-wgpu";
+
+/// Uniform slots per submission.
+const PARAM_SLOTS: u64 = 1024;
+/// Attempts at a submission the GPU cut short, counting the first.
+const ATTEMPTS: u32 = 8;
+/// The readback one piece submission uses: up to three jobs of up to 64 windows of G2.
+const PIECE_READBACK: u64 = 3 * 64 * 384;
+
+/// The BLS12-381 WebGPU prover: one device, the point modules, and the integer modules
+/// by NTT block size.
+pub struct BlsWgpuProver {
+    device: Arc<WgpuBackend>,
+    opts: Options,
+    g1: Arc<Module>,
+    g2: Mutex<Option<Arc<Module>>>,
+    ints: Mutex<HashMap<u32, Arc<Module>>>,
+    g2_on_device: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    cpu_g2: Option<Arc<rayon::ThreadPool>>,
+}
+
+impl BlsWgpuProver {
+    /// A prover on a device at `G16_WGPU_LIMITS`'s profile.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new() -> Result<Self, ProveError> {
+        let profile = crate::device::LimitsProfile::from_env()?;
+        let device = pollster::block_on(WgpuBackend::with_profile(profile))?;
+        Self::with_device(Arc::new(device))
+    }
+
+    /// A prover on `device`. Natively, B in G2 goes to the CPU on a non-discrete adapter
+    /// unless `G16_WGPU_CPU_G2` says otherwise.
+    pub fn with_device(device: Arc<WgpuBackend>) -> Result<Self, ProveError> {
+        let opts = gen::options();
+        let g1 = Arc::new(pipes::point_module(&device, &opts, Group::G1)?);
+        #[cfg(not(target_arch = "wasm32"))]
+        let cpu_g2 = cpu_g2_pool(&device)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let g2_on_device = cpu_g2.is_none();
+        #[cfg(target_arch = "wasm32")]
+        let g2_on_device = true;
+        Ok(Self {
+            device,
+            opts,
+            g1,
+            g2: Mutex::new(None),
+            ints: Mutex::new(HashMap::new()),
+            g2_on_device,
+            #[cfg(not(target_arch = "wasm32"))]
+            cpu_g2,
+        })
+    }
+
+    pub fn device(&self) -> &Arc<WgpuBackend> {
+        &self.device
+    }
+
+    /// Whether B in G2 runs on the device.
+    pub fn g2_on_device(&self) -> bool {
+        self.g2_on_device
+    }
+
+    fn int(&self, local_log: u32) -> Result<Arc<Module>, ProveError> {
+        let mut ints = self.ints.lock().unwrap();
+        if let Some(m) = ints.get(&local_log) {
+            return Ok(m.clone());
+        }
+        let m = Arc::new(pipes::int_module(&self.device, &self.opts, local_log)?);
+        ints.insert(local_log, m.clone());
+        Ok(m)
+    }
+
+    fn g2(&self) -> Result<Arc<Module>, ProveError> {
+        let mut g2 = self.g2.lock().unwrap();
+        if let Some(m) = &*g2 {
+            return Ok(m.clone());
+        }
+        let m = Arc::new(pipes::point_module(&self.device, &self.opts, Group::G2)?);
+        *g2 = Some(m.clone());
+        Ok(m)
+    }
+
+    /// Uploads `pk` and builds what it needs. The key's query vectors and coefficients are
+    /// dropped once on the device (and, for B in G2 on the CPU, in its GLV layout).
+    pub fn prepare_circuit(
+        &self,
+        mut pk: ProvingKeyOf<Bls12_381>,
+    ) -> Result<BlsWgpuCircuit, ProveError> {
+        let start = Instant::now();
+        if pk.h_basis != HBasis::SnarkjsOddCoset {
+            return Err(bad("only snarkjs keys are proved here"));
+        }
+        let domain = DomainOf::<Bls12_381>::new(pk.domain_size).map_err(|e| bad(e.to_string()))?;
+        if domain.size() != pk.domain_size {
+            return Err(bad(format!(
+                "domain size {} is not a power of two",
+                pk.domain_size
+            )));
+        }
+        let shift = domain
+            .proving_coset_shift()
+            .map_err(|e| bad(format!("no 2n-th root of unity: {e}")))?;
+        pk.coeffs
+            .check_structure(domain.size(), pk.n_vars)
+            .map_err(|e| bad(e.to_string()))?;
+        let n_priv = pk
+            .n_vars
+            .checked_sub(pk.n_public + 1)
+            .ok_or_else(|| bad("n_public exceeds n_vars"))?;
+        let n = domain.size();
+        for (what, got, want) in [
+            ("A", pk.a_query.len(), pk.n_vars),
+            ("B1", pk.b_g1_query.len(), pk.n_vars),
+            ("B2", pk.b_g2_query.len(), pk.n_vars),
+            ("C", pk.l_query.len(), n_priv),
+            ("H", pk.h_query.len(), n),
+        ] {
+            if got != want {
+                return Err(bad(format!(
+                    "{what} query has {got} bases, expected {want}"
+                )));
+            }
+        }
+        if n + pk.n_vars >= 1 << 31 {
+            return Err(bad("circuit too large for 31-bit scalar indices"));
+        }
+        let dev = &self.device;
+        let int = self.int(super::h::local_log(n))?;
+        let g2 = if self.g2_on_device {
+            Some(self.g2()?)
+        } else {
+            None
+        };
+        let tables = HTables::new(dev, &domain, shift, &pk.coeffs)?;
+        let a = BaseSet::g1(dev, "bls A bases", &[&pk.a_query]);
+        let b1 = BaseSet::g1(dev, "bls B1 bases", &[&pk.b_g1_query]);
+        let hl = BaseSet::g1(dev, "bls H+L bases", &[&pk.h_query, &pk.l_query]);
+        let b2 = match g2 {
+            Some(_) => Some(BaseSet::g2(dev, "bls B2 bases", &[&pk.b_g2_query])),
+            None => None,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let cpu_g2 = match &self.cpu_g2 {
+            Some(pool) => {
+                let bases = pool.install(|| snarkrs_msm::bls12_381::G2Bases::new(&pk.b_g2_query));
+                Some((pool.clone(), bases))
+            }
+            None => None,
+        };
+        let state = State {
+            scratch: Scratch::default(),
+            wm: fr_buffer(dev, "bls witness (Montgomery)", pk.n_vars),
+            ws: fr_buffer(dev, "bls witness (standard)", pk.n_vars),
+            abc: [
+                fr_buffer(dev, "bls A.w", n),
+                fr_buffer(dev, "bls B.w", n),
+                fr_buffer(dev, "bls C.w", n),
+            ],
+            params: dev.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bls params"),
+                size: PARAM_SLOTS * pipes::SLOT,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            seal: Readback::new(dev, "bls stage 0-4 seal", 256)?,
+            rb: Readback::new(dev, "bls msm readback", PIECE_READBACK)?,
+        };
+        for q in [
+            &mut pk.a_query,
+            &mut pk.b_g1_query,
+            &mut pk.l_query,
+            &mut pk.h_query,
+        ] {
+            *q = Vec::new();
+        }
+        pk.b_g2_query = Vec::new();
+        pk.coeffs = snarkrs_formats::CoefficientsOf {
+            row_ptr: [Vec::new(), Vec::new()],
+            signal: [Vec::new(), Vec::new()],
+            value_id: [Vec::new(), Vec::new()],
+            values: Vec::new(),
+        };
+        Ok(BlsWgpuCircuit {
+            device: self.device.clone(),
+            int,
+            g1: self.g1.clone(),
+            g2,
+            pk,
+            n,
+            n_priv,
+            tables,
+            a,
+            b1,
+            hl,
+            b2,
+            #[cfg(not(target_arch = "wasm32"))]
+            cpu_g2,
+            state: Mutex::new(state),
+            prepare_us: start.elapsed().as_micros() as u64,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl snarkrs_groth16::Backend<Bls12_381> for BlsWgpuProver {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn prepare(
+        &self,
+        pk: ProvingKeyOf<Bls12_381>,
+    ) -> Result<Box<dyn snarkrs_groth16::PreparedCircuit<Bls12_381>>, ProveError> {
+        Ok(Box::new(self.prepare_circuit(pk)?))
+    }
+}
+
+/// The pool B in G2 runs on natively, or `None` to keep it on the device: forced by
+/// `G16_WGPU_CPU_G2=1` / `0`, otherwise on for every adapter that is not a discrete GPU,
+/// one thread fewer than the machine has.
+#[cfg(not(target_arch = "wasm32"))]
+fn cpu_g2_pool(device: &WgpuBackend) -> Result<Option<Arc<rayon::ThreadPool>>, ProveError> {
+    let on = match std::env::var("G16_WGPU_CPU_G2").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        Ok(v) => {
+            return Err(bad(format!(
+                "G16_WGPU_CPU_G2 is {v:?}; it takes 1 (B in G2 on the CPU) or 0 (on the device)"
+            )))
+        }
+        Err(_) => device.adapter_info().device_type != wgpu::DeviceType::DiscreteGpu,
+    };
+    if !on {
+        return Ok(None);
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .saturating_sub(1)
+        .max(1);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("bls-wgpu-b-g2-{i}"))
+        .build()
+        .map(|p| Some(Arc::new(p)))
+        .map_err(|e| bad(format!("the B-G2 thread pool did not start: {e}")))
+}
+
+/// Per-circuit device scratch, behind one lock.
+struct State {
+    scratch: Scratch,
+    wm: wgpu::Buffer,
+    ws: wgpu::Buffer,
+    abc: [wgpu::Buffer; 3],
+    params: wgpu::Buffer,
+    seal: Readback,
+    rb: Readback,
+}
+
+/// `H` on the device, standard form: what [`BlsWgpuCircuit::compute_h_async`] returns.
+pub struct BlsHandle {
+    buf: wgpu::Buffer,
+}
+
+/// A BLS12-381 key on the device.
+pub struct BlsWgpuCircuit {
+    device: Arc<WgpuBackend>,
+    int: Arc<Module>,
+    g1: Arc<Module>,
+    g2: Option<Arc<Module>>,
+    pk: ProvingKeyOf<Bls12_381>,
+    n: usize,
+    n_priv: usize,
+    tables: HTables,
+    a: BaseSet,
+    b1: BaseSet,
+    hl: BaseSet,
+    b2: Option<BaseSet>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cpu_g2: Option<(Arc<rayon::ThreadPool>, snarkrs_msm::bls12_381::G2Bases)>,
+    state: Mutex<State>,
+    prepare_us: u64,
+}
+
+/// Which MSM a job feeds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Out {
+    A,
+    B1,
+    B2,
+    H,
+    L,
+}
+
+/// Jobs over one scalar range that share one sort.
+struct SortGroup<'a> {
+    jobs: Vec<(Out, &'a BaseSet, &'a Module)>,
+    range: std::ops::Range<usize>,
+    group: Group,
+    n1: u32,
+    sb_off: u32,
+    bits: ScalarBits<'a>,
+}
+
+impl BlsWgpuCircuit {
+    pub fn n_vars(&self) -> usize {
+        self.pk.n_vars
+    }
+
+    /// Microseconds `prepare` took.
+    pub fn prepare_us(&self) -> u64 {
+        self.prepare_us
+    }
+
+    /// Bytes of bases and tables this circuit holds on the device.
+    pub fn device_bytes(&self) -> u64 {
+        self.tables.bytes()
+            + self.a.bytes()
+            + self.b1.bytes()
+            + self.hl.bytes()
+            + self.b2.as_ref().map_or(0, BaseSet::bytes)
+    }
+
+    /// Whether B in G2 runs on the device for this circuit.
+    pub fn g2_on_device(&self) -> bool {
+        self.b2.is_some()
+    }
+
+    fn check_witness(&self, w: &[Fr]) -> Result<(), ProveError> {
+        if w.len() != self.pk.n_vars {
+            return Err(ProveError::WitnessLength {
+                got: w.len(),
+                want: self.pk.n_vars,
+            });
+        }
+        Ok(())
+    }
+
+    /// Stages 0 to 4: `H` on the coset, left on the device.
+    // The state lock is held across the awaits on purpose: the scratch it guards is in use
+    // until the readback resolves. Native callers hold `WgpuBackend::exclusive` and block
+    // on this future; a browser worker runs one proof at a time.
+    #[allow(clippy::await_holding_lock)]
+    pub async fn compute_h_async(
+        &self,
+        witness: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
+        self.check_witness(witness)?;
+        let dev = &*self.device;
+        let h = fr_buffer(dev, "bls H (standard)", self.n);
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let start = Instant::now();
+        dev.queue().write_buffer(
+            &st.wm,
+            0,
+            snarkrs_gpu_layout::as_bytes(&witness_bytes(witness)),
+        );
+        let mut attempt = 1;
+        loop {
+            let mut params = Params::new(PARAM_SLOTS);
+            let mut enc = dev.device().create_command_encoder(&Default::default());
+            let mut steps = Steps::new();
+            self.tables.encode(
+                dev,
+                &self.int,
+                &mut params,
+                &st.params,
+                &mut steps,
+                &st.wm,
+                [&st.abc[0], &st.abc[1], &st.abc[2]],
+                &h,
+            )?;
+            steps.copy(&h, 0, 4);
+            steps.record(dev, &mut enc, &st.seal)?;
+            params.write(dev, &st.params);
+            match st.seal.submit_and_read(dev, enc, 4).await {
+                Err(e) if is_aborted(&e) && attempt < ATTEMPTS => {
+                    backoff("stages 0 to 4", &e, attempt);
+                    attempt += 1;
+                }
+                r => {
+                    r?;
+                    break;
+                }
+            }
+        }
+        t.ntt_us += start.elapsed().as_micros() as u64;
+        Ok(HPolyOf::Device {
+            tag: NAME,
+            len: self.n,
+            data: Arc::new(BlsHandle { buf: h }),
+        })
+    }
+
+    /// Stages 5 to 9 over `h` from [`Self::compute_h_async`]. With `merged`, H and L are
+    /// one MSM and their sum comes back as `l_g1` with `h_g1` zero; B in G2 runs on the
+    /// device only if the circuit has it there, and is zero here otherwise.
+    // The state lock is held across the awaits on purpose: the scratch it guards is in use
+    // until the readback resolves. Native callers hold `WgpuBackend::exclusive` and block
+    // on this future; a browser worker runs one proof at a time.
+    #[allow(clippy::await_holding_lock)]
+    pub async fn msms_async(
+        &self,
+        witness: &[Fr],
+        h: &HPolyOf<Bls12_381>,
+        merged: bool,
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        self.check_witness(witness)?;
+        let dev = &*self.device;
+        // A host `H` (from another backend's compute_h) is uploaded in standard form.
+        let owned;
+        let hbuf = match h.require_handle::<BlsHandle>(NAME)? {
+            Some(handle) => &handle.buf,
+            None => {
+                let host = h
+                    .to_host()
+                    .ok_or_else(|| bad("H is neither on the host nor ours"))?;
+                owned = fr_buffer(dev, "bls H (uploaded)", host.len());
+                let packed = snarkrs_gpu_layout::bls12_381::PackedScalar::pack_slice(host);
+                dev.queue()
+                    .write_buffer(&owned, 0, snarkrs_gpu_layout::as_bytes(&packed));
+                &owned
+            }
+        };
+        if h.len() != self.n {
+            return Err(bad(format!(
+                "H has {} entries, the domain is {}",
+                h.len(),
+                self.n
+            )));
+        }
+        let start = Instant::now();
+        let bits = witness_bits(witness);
+        let n = self.n;
+        let npub = self.pk.n_public;
+        let wbits = ScalarBits {
+            full: 0,
+            bits: &bits,
+            off: 0,
+        };
+        let hlbits = ScalarBits {
+            full: n,
+            bits: &bits,
+            off: npub + 1,
+        };
+        let mut groups = vec![SortGroup {
+            jobs: vec![(Out::A, &self.a, &*self.g1), (Out::B1, &self.b1, &*self.g1)],
+            range: 0..self.pk.n_vars,
+            group: Group::G1,
+            n1: 0,
+            sb_off: 0,
+            bits: wbits,
+        }];
+        let hl = |out, range| SortGroup {
+            jobs: vec![(out, &self.hl, &*self.g1)],
+            range,
+            group: Group::G1,
+            n1: n as u32,
+            sb_off: (npub + 1) as u32,
+            bits: hlbits,
+        };
+        if merged {
+            groups.push(hl(Out::L, 0..n + self.n_priv));
+        } else {
+            groups.push(hl(Out::H, 0..n));
+            groups.push(hl(Out::L, n..n + self.n_priv));
+        }
+        if let (Some(b2), Some(g2)) = (&self.b2, &self.g2) {
+            groups.push(SortGroup {
+                jobs: vec![(Out::B2, b2, &**g2)],
+                range: 0..self.pk.n_vars,
+                group: Group::G2,
+                n1: 0,
+                sb_off: 0,
+                bits: wbits,
+            });
+        }
+
+        let mut out = MsmOutputsOf::<Bls12_381> {
+            a_g1: G1Projective::zero(),
+            b_g2: G2Projective::zero(),
+            b_g1: G1Projective::zero(),
+            l_g1: G1Projective::zero(),
+            h_g1: G1Projective::zero(),
+        };
+        let limits = dev.granted_limits();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *guard;
+        dev.queue().write_buffer(
+            &st.wm,
+            0,
+            snarkrs_gpu_layout::as_bytes(&witness_bytes(witness)),
+        );
+        let mut need_std = true;
+        for grp in &groups {
+            let set0 = grp.jobs[0].1;
+            for (ci, local) in set0.pieces(grp.range.clone()) {
+                let chunk_start = set0.chunks[ci].start;
+                let gstart = chunk_start + local.start;
+                let len = local.len();
+                let hist = grp.bits.histogram(gstart..gstart + len);
+                let plan = Plan::choose(&hist, grp.group, limit)?;
+                let rb = readback_bytes(&plan, grp.group);
+                let mut jobs = Vec::new();
+                for (k, (_, set, module)) in grp.jobs.iter().enumerate() {
+                    let ch = &set.chunks[ci];
+                    if ch.start != chunk_start || ch.len != set0.chunks[ci].len {
+                        return Err(bad("jobs of one sort group are chunked differently"));
+                    }
+                    jobs.push(PieceJob {
+                        module,
+                        group: grp.group,
+                        bases: &ch.buf,
+                        coff: local.start as u32,
+                        rb_off: k as u64 * rb,
+                    });
+                }
+                let mut attempt = 1;
+                let bytes = loop {
+                    let mut params = Params::new(PARAM_SLOTS);
+                    let mut enc = dev.device().create_command_encoder(&Default::default());
+                    let mut steps = Steps::new();
+                    if need_std {
+                        encode_to_std(
+                            dev,
+                            &self.int,
+                            &mut params,
+                            &st.params,
+                            &mut steps,
+                            &st.wm,
+                            &st.ws,
+                            self.pk.n_vars as u32,
+                        )?;
+                    }
+                    let src = Scalars {
+                        sa: hbuf,
+                        sb: &st.ws,
+                        n1: grp.n1,
+                        sb_off: grp.sb_off,
+                    };
+                    encode_piece(
+                        dev,
+                        &self.int,
+                        &mut st.scratch,
+                        &mut params,
+                        &st.params,
+                        &mut steps,
+                        src,
+                        gstart as u32,
+                        len as u32,
+                        &plan,
+                        &jobs,
+                    )?;
+                    steps.record(dev, &mut enc, &st.rb)?;
+                    params.write(dev, &st.params);
+                    let total = rb * jobs.len() as u64;
+                    match st.rb.submit_and_read(dev, enc, total).await {
+                        Err(e) if is_aborted(&e) && attempt < ATTEMPTS => {
+                            backoff("an MSM piece", &e, attempt);
+                            attempt += 1;
+                        }
+                        r => break r?,
+                    }
+                };
+                need_std = false;
+                for (k, (o, _, _)) in grp.jobs.iter().enumerate() {
+                    let b = &bytes[(k as u64 * rb) as usize..((k as u64 + 1) * rb) as usize];
+                    match o {
+                        Out::A => out.a_g1 += horner_g1(b, plan.c),
+                        Out::B1 => out.b_g1 += horner_g1(b, plan.c),
+                        Out::H => out.h_g1 += horner_g1(b, plan.c),
+                        Out::L => out.l_g1 += horner_g1(b, plan.c),
+                        Out::B2 => out.b_g2 += horner_g2(b, plan.c),
+                    }
+                }
+                debug_assert!(rb == u64::from(plan.nw) * pt_bytes(grp.group));
+            }
+        }
+        t.msm_us += start.elapsed().as_micros() as u64;
+        Ok(out)
+    }
+
+    /// `H` copied down, for traces.
+    pub async fn h_to_host_async(&self, h: &HPolyOf<Bls12_381>) -> Option<Vec<Fr>> {
+        let handle: &BlsHandle = h.device_handle(NAME)?;
+        let dev = &*self.device;
+        let bytes = self.n as u64 * 32;
+        let rb = Readback::new(dev, "bls H readback", bytes).ok()?;
+        let mut enc = dev.device().create_command_encoder(&Default::default());
+        rb.copy_from(&mut enc, &handle.buf, 0, bytes).ok()?;
+        let data = rb.submit_and_read(dev, enc, bytes).await.ok()?;
+        let words: &[u32] = bytemuck::cast_slice(&data);
+        words
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|w| {
+                let mut l = [0u64; 4];
+                for (i, x) in l.iter_mut().enumerate() {
+                    *x = u64::from(w[2 * i]) | (u64::from(w[2 * i + 1]) << 32);
+                }
+                Fr::from_bigint(ark_ff::BigInt(l))
+            })
+            .collect()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn backoff(what: &str, e: &ProveError, attempt: u32) {
+    let wait = std::time::Duration::from_millis(200 << attempt);
+    eprintln!(
+        "bls-wgpu: {what}: {e}; attempt {attempt} of {ATTEMPTS}, retrying in {} ms",
+        wait.as_millis()
+    );
+    std::thread::sleep(wait);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn backoff(_what: &str, _e: &ProveError, _attempt: u32) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BlsWgpuCircuit {
+    /// B in G2 on the CPU pool, if this circuit has one.
+    fn cpu_b2(&self, witness: &[Fr]) -> Option<G2Projective> {
+        let (pool, bases) = self.cpu_g2.as_ref()?;
+        Some(pool.install(|| snarkrs_msm::bls12_381::msm(bases, witness)))
+    }
+
+    /// Stages 5 to 9 with B in G2 on the CPU beside the device when it is there.
+    fn msms_blocking(
+        &self,
+        witness: &[Fr],
+        h: &HPolyOf<Bls12_381>,
+        merged: bool,
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        std::thread::scope(|s| {
+            let cpu = self
+                .cpu_g2
+                .as_ref()
+                .map(|_| s.spawn(|| self.cpu_b2(witness).unwrap()));
+            let gpu = {
+                let _gpu = self.device.exclusive();
+                pollster::block_on(self.msms_async(witness, h, merged, t))
+            };
+            let wait = Instant::now();
+            let b2 = cpu.map(|c| c.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            let mut out = gpu?;
+            t.msm_us += wait.elapsed().as_micros() as u64;
+            if let Some(b2) = b2 {
+                out.b_g2 += b2;
+            }
+            Ok(out)
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl snarkrs_groth16::PreparedCircuit<Bls12_381> for BlsWgpuCircuit {
+    fn backend_name(&self) -> &'static str {
+        NAME
+    }
+    fn n_vars(&self) -> usize {
+        self.pk.n_vars
+    }
+    fn n_public(&self) -> usize {
+        self.pk.n_public
+    }
+    fn domain_size(&self) -> usize {
+        self.n
+    }
+    fn key(&self) -> &ProvingKeyOf<Bls12_381> {
+        &self.pk
+    }
+
+    fn compute_h(
+        &self,
+        witness: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
+        let _gpu = self.device.exclusive();
+        pollster::block_on(self.compute_h_async(witness, t))
+    }
+
+    fn msms(
+        &self,
+        witness: &[Fr],
+        h: &HPolyOf<Bls12_381>,
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        self.msms_blocking(witness, h, false, t)
+    }
+
+    /// Stages 0 to 9 with H and L as one MSM, and B in G2 on the CPU from the start of
+    /// stage 0 when it is there: it reads only the witness.
+    fn h_and_msms(
+        &self,
+        witness: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        self.check_witness(witness)?;
+        std::thread::scope(|s| {
+            let cpu = self
+                .cpu_g2
+                .as_ref()
+                .map(|_| s.spawn(|| self.cpu_b2(witness).unwrap()));
+            let gpu = {
+                let _gpu = self.device.exclusive();
+                pollster::block_on(async {
+                    let h = self.compute_h_async(witness, t).await?;
+                    self.msms_async(witness, &h, true, t).await
+                })
+            };
+            let wait = Instant::now();
+            let b2 = cpu.map(|c| c.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            let mut out = gpu?;
+            t.msm_us += wait.elapsed().as_micros() as u64;
+            if let Some(b2) = b2 {
+                out.b_g2 += b2;
+            }
+            Ok(out)
+        })
+    }
+
+    fn h_to_host(&self, h: &HPolyOf<Bls12_381>) -> Option<Vec<Fr>> {
+        let _gpu = self.device.exclusive();
+        pollster::block_on(self.h_to_host_async(h))
+    }
+}

@@ -77,6 +77,7 @@
 /// halves compile everywhere; the blocking `PreparedCircuit` impl over them is native only.
 pub mod backend;
 pub mod batch;
+pub mod bls12_381;
 pub mod device;
 pub mod gather;
 pub mod gen;
