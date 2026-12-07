@@ -28,7 +28,8 @@
 //! Every command runs on BN254 and on BLS12-381, generic over [`CeremonyCurve`]: the `_of`
 //! functions and `XOf<C>` types take the curve, and the names without the suffix are their
 //! BN254 instances, which is what they were before there was a second curve. BN254 keeps
-//! its tuned engines; BLS12-381 runs on plain arkworks ([`ark`]). A file's curve is named
+//! its tuned engines; BLS12-381 runs on its own ([`bls`]), over the plain-arkworks
+//! reference ([`ark`]). A file's curve is named
 //! only by the prime in its header, which `snarkrs_formats::probe` reads for a caller that
 //! has to pick the instance.
 //!
@@ -45,6 +46,7 @@
 pub mod accel;
 pub mod ark;
 pub mod bellman;
+pub mod bls;
 pub mod challenge;
 pub mod contribute;
 pub mod curve;
@@ -70,6 +72,7 @@ use snarkrs_formats::ZkeyError;
 
 pub use accel::{CpuGroupFft, CpuKeyScale};
 pub use ark::ArkCeremony;
+pub use bls::BlsCeremony;
 pub use curve::{CeremonyCurve, Group, G1, G2};
 
 use write::BinFileWriter;

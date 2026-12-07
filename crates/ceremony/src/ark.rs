@@ -2,10 +2,13 @@
 //! today BLS12-381.
 //!
 //! Each function is the reference definition of its seam, written for clarity over speed:
-//! rayon over the points, arkworks' own scalar multiplication and Pippenger, and a radix-2
-//! group FFT with snarkjs' roots. Every output is affine, which is canonical, so a faster
-//! engine that replaces one of these later is held against it byte for byte.
+//! rayon over the points, arkworks' Pippenger, and a radix-2 group FFT with snarkjs' roots.
+//! The key scale and the transform multiply by plain double-and-add, as snarkjs does, not
+//! by ark's GLV, so they are snarkjs' answer even on a point outside the prime-order
+//! subgroup: [`crate::bls`] falls back to them on such a point. Every output is affine,
+//! which is canonical, so the faster engines are held against these byte for byte.
 
+use ark_ec::scalar_mul::{sw_double_and_add_affine, sw_double_and_add_projective};
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
 use ark_ec::{AffineRepr, VariableBaseMSM};
 use ark_ff::{FftField, Field, One, PrimeField, Zero};
@@ -97,7 +100,7 @@ pub fn apply_key<P: SWCurveConfig>(
         .for_each(|(k, (out, points))| {
             let mut t = first * inc.pow([(k * KEY_TASK) as u64]);
             for (o, p) in out.iter_mut().zip(points) {
-                *o = *p * t;
+                *o = sw_double_and_add_affine(p, t.into_bigint());
                 t *= inc;
             }
         });
@@ -148,7 +151,7 @@ pub(crate) fn group_ifft<C: CeremonyCurve, P: SWCurveConfig<ScalarField = C::Sca
             let t = if k == 0 {
                 *hi
             } else {
-                *hi * twiddles[k * stride]
+                sw_double_and_add_projective(hi, twiddles[k * stride].into_bigint())
             };
             *hi = *lo - t;
             *lo += t;
@@ -169,7 +172,8 @@ pub(crate) fn group_ifft<C: CeremonyCurve, P: SWCurveConfig<ScalarField = C::Sca
         half *= 2;
     }
     let size_inv = domain.size_inv();
-    a.par_iter_mut().for_each(|p| *p *= size_inv);
+    a.par_iter_mut()
+        .for_each(|p| *p = sw_double_and_add_projective(p, size_inv.into_bigint()));
     Ok(())
 }
 

@@ -1211,7 +1211,9 @@ impl Failure {
 ///   nonzero component with probability at most `2^-13` (a component of order above
 ///   2^13 is hit by at most one scalar below 2^13), so all ten miss it with at most
 ///   `2^-130`. On BLS12-381 both cofactors have small factors (3 in G1, 13 in G2), so there
-///   every point is checked against the subgroup on its own instead.
+///   each chunk goes through the batched subgroup check instead, whose 0/1 coefficients
+///   miss a component of any order with probability at most `2^-64`
+///   ([`snarkrs_field::bls12_381::subgroup`]).
 /// * With every point in a group of prime order `r > 2^128`, two sections that differ at
 ///   point `k` give equal sums with probability at most `2^-128`: fixing every other
 ///   scalar, at most one `r_k` below 2^128 cancels the difference.
@@ -1243,15 +1245,20 @@ fn reduce<C: CeremonyCurve, G: Group<C>>(
             if !p.is_on_curve() {
                 return Err((i, "is not on the curve"));
             }
-            if !C::SWEEP_PROVES_SUBGROUP && !p.is_in_correct_subgroup_assuming_on_curve() {
-                return Err((i, "is outside the order-r subgroup"));
-            }
             Ok(p)
         })
         .map_err(|(i, why)| Failure::Point {
             at: k * RANDOM_CHUNK + i,
             why,
         })?;
+        if !C::SWEEP_PROVES_SUBGROUP {
+            if let Some(i) = G::first_outside(&points) {
+                return Err(Failure::Point {
+                    at: k * RANDOM_CHUNK + i,
+                    why: "is outside the order-r subgroup",
+                });
+            }
+        }
         out.sum += G::msm(msm, &points, r).map_err(|e| Failure::Other(e.into()))?;
         G::sweep(&points, &mut rng, &mut out.sweeps);
         let mut u = vec![0u8; points.len() * G::SG];

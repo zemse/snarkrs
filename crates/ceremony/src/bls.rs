@@ -1,0 +1,624 @@
+//! BLS12-381's ceremony engines on the raw BLS layer: batched GLV ladders for the key
+//! scaling, the group FFT and setup's small slots, the GLV Pippenger for the multiexps,
+//! and the batched subgroup check in front of them.
+//!
+//! A GLV ladder multiplies by the eigenvalue of the endomorphism, which is the scalar only
+//! on the prime-order subgroup, while snarkjs multiplies by double-and-add on whatever point
+//! it reads. So the key scale, the transform and the multiexp check their input against
+//! the subgroup first ([`snarkrs_field::bls12_381::subgroup`], about six affine additions
+//! a point) and hand a batch that fails to [`crate::ark`]'s literal arithmetic, which is
+//! snarkjs' answer on any point. Setup instead refuses a ptau whose Lagrange blocks fail
+//! it. On a subgroup point the two agree, and every output is affine, which is canonical,
+//! so the bytes are the same either way.
+//!
+//! The group FFT keeps every point affine between passes: a butterfly `u +- t` shares the
+//! one denominator `t.x - u.x` between its sum and difference, and the batch shares one
+//! inversion across its butterflies, so the pair costs about `7M + 2S` against two mixed
+//! additions' `16M + 4S`; the twiddle products come out of the ladder affine already.
+
+use ark_ec::short_weierstrass::{Affine, Projective};
+use ark_ff::{FftField, Field, One, PrimeField, Zero};
+use rayon::prelude::*;
+use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz, GLV_LAMBDA};
+use snarkrs_field::bls12_381::raw::{BlsField, RawFq};
+use snarkrs_field::bls12_381::{g1, subgroup, Bls12_381, Fr, G1Projective};
+use snarkrs_field::DomainOf;
+use snarkrs_msm::bls12_381::batch::{self, BatchState, Pt};
+use snarkrs_msm::AccelError;
+
+use crate::ptau::{PtauOf, S_TAU_G1};
+use crate::setup::{PointTerm, SlotRange, MULTIEXP_MIN_TERMS};
+use crate::write::BinFileWriter;
+use crate::{CeremonyError, Group};
+
+/// The CPU engine of BLS12-381, behind all three seams of [`crate::CeremonyCurve`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BlsCeremony;
+
+impl BlsCeremony {
+    /// The name a report prints for it, the same as BN254's CPU engines.
+    pub const NAME: &'static str = "cpu";
+}
+
+/// Points per task of [`apply_key`], which is also the batch the ladder shares its
+/// inversions across.
+const KEY_TASK: usize = 1024;
+
+/// Most butterflies per task of a group FFT pass, which is also the ladder's batch.
+const BUTTERFLIES_PER_TASK: usize = 1024;
+
+/// Fewest butterflies per task while the pass has enough to give each thread four tasks
+/// of at least this. Below it a batch pays more for its inversions than the threads gain.
+const MIN_PER_TASK: usize = 64;
+
+/// The index of the first point of `points` off the curve or outside the prime-order
+/// subgroup, or `None`. Checked in one batch with fresh OS randomness, sound to `2^-64`.
+pub fn first_outside<P: BlsCurve>(points: &[Affine<P>]) -> Option<usize> {
+    subgroup::check::<P, _>(points, &mut subgroup::os_rng())
+        .err()
+        .map(|e| e.index())
+}
+
+fn raw<P: BlsCurve>(p: &Affine<P>) -> Pt<P::F> {
+    (!p.infinity).then(|| P::raw_xy(p))
+}
+
+/// `P_i *= first * inc^i` in place, `batchApplyKey`: batched GLV ladders, one `inc` power
+/// a task and a running product inside it.
+pub fn apply_key<P: BlsCurve<ScalarField = Fr>>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
+    if first_outside(points).is_some() {
+        crate::ark::apply_key(points, first, inc);
+        return;
+    }
+    points.par_chunks_mut(KEY_TASK).enumerate().for_each_init(
+        BatchState::default,
+        |st, (k, chunk)| {
+            let mut t = first * inc.pow([(k * KEY_TASK) as u64]);
+            let scalars: Vec<Fr> = (0..chunk.len())
+                .map(|_| {
+                    let s = t;
+                    t *= inc;
+                    s
+                })
+                .collect();
+            batch::scale_in(st, chunk, &scalars);
+        },
+    );
+}
+
+/// `sum_i bases[i] * scalars[i]` on the GLV Pippenger, or arkworks' literal one when a
+/// base the endomorphism would be applied to is outside the subgroup.
+///
+/// A scalar below `lambda` splits into itself and a zero half, and the Pippenger drops
+/// zero halves, so no endomorphism image enters the sum and it is the literal one on any
+/// point. `ptau verify`'s 32-bit scalars are all like that and skip the check, which costs
+/// about what the multiexp does.
+pub fn msm<P: BlsCurve<ScalarField = Fr>>(
+    op: &'static str,
+    bases: &[Affine<P>],
+    scalars: &[Fr],
+) -> Result<Projective<P>, AccelError> {
+    if bases.len() != scalars.len() {
+        return Err(AccelError::Shape {
+            op,
+            reason: format!("{} bases but {} scalars", bases.len(), scalars.len()),
+        });
+    }
+    let short = scalars.par_iter().with_min_len(1 << 12).all(below_lambda);
+    if short || first_outside(bases).is_none() {
+        Ok(snarkrs_msm::bls12_381::msm_affine(bases, scalars))
+    } else {
+        crate::ark::msm(op, bases, scalars)
+    }
+}
+
+fn below_lambda(k: &Fr) -> bool {
+    let l = k.into_bigint().0;
+    l[2] == 0 && l[3] == 0 && (u128::from(l[1]) << 64 | u128::from(l[0])) < GLV_LAMBDA
+}
+
+// ---------------------------------------------------------------------------
+// The group FFT
+// ---------------------------------------------------------------------------
+
+/// A pass task's working memory, kept per rayon worker.
+struct Work<F: BlsField> {
+    batch: BatchState<F>,
+    pts: Vec<Pt<F>>,
+    ks: Vec<Fr>,
+    prods: Vec<Pt<F>>,
+    twiddled: Vec<bool>,
+    us: Vec<Pt<F>>,
+    ts: Vec<Pt<F>>,
+    res: Vec<(Pt<F>, Pt<F>)>,
+    den: Vec<F>,
+    who: Vec<usize>,
+    norm: Vec<RawFq>,
+    pre: Vec<RawFq>,
+}
+
+impl<F: BlsField> Default for Work<F> {
+    fn default() -> Self {
+        Work {
+            batch: BatchState::default(),
+            pts: Vec::new(),
+            ks: Vec::new(),
+            prods: Vec::new(),
+            twiddled: Vec::new(),
+            us: Vec::new(),
+            ts: Vec::new(),
+            res: Vec::new(),
+            den: Vec::new(),
+            who: Vec::new(),
+            norm: Vec::new(),
+            pre: Vec::new(),
+        }
+    }
+}
+
+fn bit_reverse<T>(a: &mut [T]) {
+    let n = a.len();
+    if n <= 1 {
+        return;
+    }
+    let log = n.trailing_zeros();
+    for i in 0..n {
+        let j = i.reverse_bits() >> (usize::BITS - log);
+        if i < j {
+            a.swap(i, j);
+        }
+    }
+}
+
+fn prev_power_of_two(x: usize) -> usize {
+    1 << (usize::BITS - 1 - x.leading_zeros())
+}
+
+/// In-place inverse FFT over the group: `a_j <- (1/n) sum_k a_k w^(-jk)`, `w_inv` the
+/// inverse of the primitive `n`-th root and `size_inv` `1/n`. Every finite point must be in
+/// the prime-order subgroup. Radix-2 decimation in time over a bit-reversed input, the
+/// `1/n` riding on the last pass.
+fn ifft<P: BlsCurve<ScalarField = Fr>>(a: &mut [Pt<P::F>], w_inv: Fr, size_inv: Fr) {
+    let n = a.len();
+    if n <= 1 {
+        return;
+    }
+    let bits = n.trailing_zeros() as usize;
+    bit_reverse(a);
+    // `roots[e]` is the inverse primitive `2^e`-th root.
+    let mut roots = vec![Fr::one(); bits + 1];
+    roots[bits] = w_inv;
+    for e in (1..bits).rev() {
+        roots[e] = roots[e + 1].square();
+    }
+    for e in 1..=bits {
+        mix_pass::<P>(a, e as u32, roots[e], (e == bits).then_some(size_inv));
+    }
+}
+
+/// One pass at exponent `exp`, `w` the pass's root: `lo, hi <- lo + w^j hi, lo - w^j hi`
+/// for the `j`-th butterfly of every group of `2^exp`, both outputs times `s` when `scale`
+/// is `Some(s)`. Tasks are sized in butterflies, not groups, so the first pass (a
+/// butterfly a group) and the last (one group) both spread.
+fn mix_pass<P: BlsCurve<ScalarField = Fr>>(a: &mut [Pt<P::F>], exp: u32, w: Fr, scale: Option<Fr>) {
+    let per_group = 1usize << exp;
+    let half = per_group >> 1;
+    let fill = a.len() / 2 / (4 * rayon::current_num_threads().max(1));
+    let per_task = prev_power_of_two(fill.clamp(MIN_PER_TASK, BUTTERFLIES_PER_TASK));
+    if half <= per_task {
+        let groups_per_task = per_task / half;
+        a.par_chunks_mut(per_group * groups_per_task)
+            .for_each_init(Work::default, |st, slab| {
+                let runs = slab
+                    .chunks_mut(per_group)
+                    .map(|group| {
+                        let (lo, hi) = group.split_at_mut(half);
+                        (lo, hi, 0)
+                    })
+                    .collect();
+                butterflies::<P>(st, runs, w, scale)
+            });
+    } else {
+        a.par_chunks_mut(per_group).for_each(|group| {
+            let (lo, hi) = group.split_at_mut(half);
+            lo.par_chunks_mut(per_task)
+                .zip(hi.par_chunks_mut(per_task))
+                .enumerate()
+                .for_each_init(Work::default, |st, (c, (lo, hi))| {
+                    butterflies::<P>(st, vec![(lo, hi, c * per_task)], w, scale)
+                });
+        });
+    }
+}
+
+/// Every butterfly of `runs`, `(lo, hi, j of the first)`: the products in one batch of
+/// ladders (each `hi` whose twiddle is not one, and each `lo` when scaled), then the sums
+/// and differences with one shared inversion.
+#[allow(clippy::type_complexity)]
+fn butterflies<P: BlsCurve<ScalarField = Fr>>(
+    st: &mut Work<P::F>,
+    mut runs: Vec<(&mut [Pt<P::F>], &mut [Pt<P::F>], usize)>,
+    w: Fr,
+    scale: Option<Fr>,
+) {
+    st.pts.clear();
+    st.ks.clear();
+    st.twiddled.clear();
+    for (_, hi, first) in &runs {
+        let mut tw = w.pow([*first as u64]);
+        if let Some(s) = scale {
+            tw *= s;
+        }
+        for v in hi.iter() {
+            let one = tw.is_one();
+            st.twiddled.push(!one);
+            if !one {
+                st.pts.push(*v);
+                st.ks.push(tw);
+            }
+            tw *= w;
+        }
+    }
+    let twiddles = st.pts.len();
+    if let Some(s) = scale {
+        for (lo, _, _) in &runs {
+            st.pts.extend(lo.iter().copied());
+            st.ks.extend(std::iter::repeat_n(s, lo.len()));
+        }
+    }
+    st.prods.clear();
+    st.prods.resize(st.pts.len(), None);
+    batch::mul_batch_in::<P>(&mut st.batch, &st.pts, &st.ks, &mut st.prods);
+
+    st.us.clear();
+    st.ts.clear();
+    let (mut k, mut j) = (0, 0);
+    for (lo, hi, _) in &runs {
+        for (u, v) in lo.iter().zip(hi.iter()) {
+            st.ts.push(if st.twiddled[j] {
+                k += 1;
+                st.prods[k - 1]
+            } else {
+                *v
+            });
+            st.us.push(if scale.is_some() {
+                st.prods[twiddles + j]
+            } else {
+                *u
+            });
+            j += 1;
+        }
+    }
+
+    st.res.clear();
+    st.den.clear();
+    st.who.clear();
+    for (i, (u, t)) in st.us.iter().zip(&st.ts).enumerate() {
+        match (u, t) {
+            (Some(u), Some(t)) if u[0] != t[0] => {
+                st.den.push(t[0].sub(u[0]));
+                st.who.push(i);
+                st.res.push((None, None));
+            }
+            _ => st.res.push(plus_minus_special(*u, *t)),
+        }
+    }
+    let (us, ts, who, res) = (&st.us, &st.ts, &st.who, &mut st.res);
+    let mut one = |k: usize, inv: P::F| {
+        let i = who[k];
+        let (u, t) = (us[i].unwrap(), ts[i].unwrap());
+        let sx = u[0].add(t[0]);
+        let l1 = t[1].sub(u[1]).mul(inv);
+        let x1 = l1.sqr().sub(sx);
+        let y1 = l1.mul(u[0].sub(x1)).sub(u[1]);
+        let l2 = t[1].add(u[1]).mul(inv).neg();
+        let x2 = l2.sqr().sub(sx);
+        let y2 = l2.mul(u[0].sub(x2)).sub(u[1]);
+        res[i] = (Some([x1, y1]), Some([x2, y2]));
+    };
+    batch::invert_pairs(&st.den, &mut st.norm, &mut st.pre, |k, inv, other| {
+        one(k, inv);
+        if let Some((k2, inv2)) = other {
+            one(k2, inv2);
+        }
+    });
+
+    let mut j = 0;
+    for (lo, hi, _) in runs.iter_mut() {
+        for (u, v) in lo.iter_mut().zip(hi.iter_mut()) {
+            (*u, *v) = st.res[j];
+            j += 1;
+        }
+    }
+}
+
+/// `(u + t, u - t)` where an input is the identity or the two share an `x`, which the
+/// shared denominator cannot take.
+fn plus_minus_special<F: BlsField>(u: Pt<F>, t: Pt<F>) -> (Pt<F>, Pt<F>) {
+    let neg = |p: Pt<F>| p.map(|[x, y]| [x, y.neg()]);
+    match (u, t) {
+        (None, t) => (t, neg(t)),
+        (u, None) => (u, u),
+        (Some(u), Some(t)) => {
+            // Same `x`: `t = u` or `t = -u`. No point of either group has `y = 0`.
+            let inv = u[1].double().inv();
+            let xx = u[0].sqr();
+            let l = xx.double().add(xx).mul(inv);
+            let x3 = l.sqr().sub(u[0].double());
+            let two_u = Some([x3, l.mul(u[0].sub(x3)).sub(u[1])]);
+            if u[1] == t[1] {
+                (two_u, None)
+            } else {
+                (None, two_u)
+            }
+        }
+    }
+}
+
+/// `G.lagrangeEvaluations` over one block: the group iFFT of the block, in affine. A block
+/// with a point outside the subgroup goes to [`crate::ark`]'s literal transform instead.
+///
+/// The two-coset split ffjavascript takes at `bits == TWO_ADICITY + 1` is not needed:
+/// BLS12-381's `Fr` has 2-adicity 32, and the largest block a power-28 ceremony prepares is
+/// 2^29.
+pub fn lagrange_evaluations<P: BlsCurve<ScalarField = Fr>>(
+    points: &[Affine<P>],
+) -> Result<Vec<Affine<P>>, CeremonyError> {
+    let n = points.len();
+    if !n.is_power_of_two() {
+        return Err(CeremonyError::BadParams(format!(
+            "lagrange evaluations need a power-of-two block, got {n} points"
+        )));
+    }
+    let bits = n.trailing_zeros();
+    if bits > Fr::TWO_ADICITY {
+        return Err(CeremonyError::CircuitTooBig(bits));
+    }
+    if first_outside(points).is_some() {
+        return crate::ark::lagrange_evaluations::<Bls12_381, P>(points);
+    }
+    let domain = DomainOf::<Bls12_381>::new(n).map_err(|_| CeremonyError::CircuitTooBig(bits))?;
+    let mut a: Vec<Pt<P::F>> = points.par_iter().map(raw::<P>).collect();
+    ifft::<P>(&mut a, domain.group_gen_inv(), domain.size_inv());
+    Ok(a.par_iter().map(|p| P::affine(*p)).collect())
+}
+
+/// In-place inverse FFT over G1, projective in and out: `zkey export bellman` and `zkey
+/// import bellman`'s `H` transforms.
+pub fn group_ifft_g1(a: &mut [G1Projective]) -> Result<(), CeremonyError> {
+    if a.len() <= 1 {
+        return Ok(());
+    }
+    let affine = crate::setup::to_affine(a);
+    let out = lagrange_evaluations::<g1::Config>(&affine)?;
+    a.par_iter_mut()
+        .zip(out.par_iter())
+        .for_each(|(o, p)| *o = (*p).into());
+    Ok(())
+}
+
+/// `processSection` of `prepare phase2` for one pair of sections: one block per power,
+/// ascending, and one extra block for section 2, whose last input is the point at infinity.
+pub fn prepare_section<G>(
+    src: &PtauOf<Bls12_381>,
+    out: &mut BinFileWriter,
+    from: u32,
+    to: u32,
+) -> Result<(), CeremonyError>
+where
+    G: Group<Bls12_381>,
+    G::Config: BlsCurve<ScalarField = Fr>,
+{
+    let power = src.header().power;
+    let last = if from == S_TAU_G1 { power + 1 } else { power };
+    out.start_section(to)?;
+    for p in 0..=last {
+        let n = 1usize << p;
+        let input = if p <= power {
+            src.points::<G>(from, 0, n)?
+        } else {
+            let mut input = src.points::<G>(from, 0, n - 1)?;
+            input.push(Affine::identity());
+            input
+        };
+        let block = lagrange_evaluations::<G::Config>(&input)?;
+        G::write_slice(out, &block)?;
+    }
+    out.end_section()
+}
+
+// ---------------------------------------------------------------------------
+// groth16 setup
+// ---------------------------------------------------------------------------
+
+/// Terms per rayon task in [`compose`], counting a slot that goes to the multiexp as none.
+const TERMS_PER_TASK: usize = 4096;
+
+/// Most terms under one ladder in [`compose`]; a larger slot is several sums, since a
+/// step of the batch takes as many inversion rounds as its busiest sum has digits there.
+const TERMS_PER_SUM: usize = 16;
+
+/// One output point per slot of `groth16 setup`, each the sum of its terms: a coefficient
+/// of 1 or -1 an addition, a slot of [`MULTIEXP_MIN_TERMS`] or more one multiexp, and the
+/// rest batched ladders that share their doublings within a slot. An error is the one of
+/// the lowest failing slot. The bases must be in the prime-order subgroup, which setup
+/// checks of the whole Lagrange blocks when it opens them.
+pub fn compose<P, B, S>(
+    slots: SlotRange<'_>,
+    base: B,
+    scalar: S,
+) -> Result<Vec<Affine<P>>, CeremonyError>
+where
+    P: BlsCurve<ScalarField = Fr>,
+    B: Fn(&PointTerm) -> Result<Affine<P>, CeremonyError> + Sync,
+    S: Fn(&PointTerm) -> Result<Fr, CeremonyError> + Sync,
+{
+    let first_err = std::sync::Mutex::new(None::<(usize, CeremonyError)>);
+    let fail = |i: usize, e: CeremonyError| {
+        let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.as_ref().is_none_or(|(j, _)| i < *j) {
+            *slot = Some((i, e));
+        }
+    };
+    let mut tasks = Vec::new();
+    let (mut from, mut terms) = (0, 0);
+    for (i, slot) in slots.iter().enumerate() {
+        if slot.len() < MULTIEXP_MIN_TERMS {
+            terms += slot.len();
+        }
+        if terms >= TERMS_PER_TASK {
+            tasks.push(from..i + 1);
+            (from, terms) = (i + 1, 0);
+        }
+    }
+    if from < slots.len() {
+        tasks.push(from..slots.len());
+    }
+    let mut acc = vec![Projective::<P>::zero(); slots.len()];
+    let mut rest = acc.as_mut_slice();
+    let mut parts = Vec::with_capacity(tasks.len());
+    for t in &tasks {
+        let (head, tail) = rest.split_at_mut(t.len());
+        parts.push((t.clone(), head));
+        rest = tail;
+    }
+    let minus_one = -Fr::one();
+    parts
+        .into_par_iter()
+        .for_each_init(BatchState::default, |st, (range, acc)| {
+            let (mut points, mut scalars, mut ends, mut which) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut sum = vec![Xyzz::<P::F>::ZERO; range.len()];
+            let mut ladder = vec![false; range.len()];
+            for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
+                let i = range.start + k;
+                let mut p = Vec::with_capacity(slot.len());
+                let mut s = Vec::with_capacity(slot.len());
+                let gathered = slot.iter().try_for_each(|term| {
+                    p.push(base(term)?);
+                    s.push(scalar(term)?);
+                    Ok::<_, CeremonyError>(())
+                });
+                if let Err(e) = gathered {
+                    fail(i, e);
+                    continue;
+                }
+                if p.len() >= MULTIEXP_MIN_TERMS {
+                    acc[k] = snarkrs_msm::bls12_381::msm_affine(&p, &s);
+                    continue;
+                }
+                ladder[k] = true;
+                let start = points.len();
+                for (q, s) in p.iter().zip(s) {
+                    if q.infinity || s.is_zero() {
+                        continue;
+                    }
+                    let [x, y] = P::raw_xy(q);
+                    if s.is_one() {
+                        sum[k].madd(x, y);
+                    } else if s == minus_one {
+                        sum[k].madd(x, y.neg());
+                    } else {
+                        points.push(Some([x, y]));
+                        scalars.push(s);
+                    }
+                }
+                let mut end = start;
+                while end < points.len() {
+                    end = (end + TERMS_PER_SUM).min(points.len());
+                    ends.push(end);
+                    which.push(k);
+                }
+            }
+            let mut out = vec![None; ends.len()];
+            batch::mul_sums_in::<P>(st, &points, &scalars, &ends, &mut out);
+            for (o, &k) in out.iter().zip(&which) {
+                if let Some([x, y]) = o {
+                    sum[k].madd(*x, *y);
+                }
+            }
+            for (k, s) in sum.iter().enumerate() {
+                if ladder[k] {
+                    acc[k] = P::projective(s);
+                }
+            }
+        });
+    if let Some((_, e)) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(e);
+    }
+    Ok(crate::setup::to_affine(&acc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snarkrs_field::bls12_381::{g2, G2Projective};
+    use snarkrs_field::{AffineRepr, CurveGroup, PrimeGroup};
+
+    /// Against the plain-arkworks transform at every size up to 2^9 on G1 and 2^6 on G2,
+    /// with the point at infinity, repeated and negated inputs among them.
+    #[test]
+    fn group_ifft_matches_ark() {
+        fn inputs<P: BlsCurve<ScalarField = Fr>>(n: usize) -> Vec<Affine<P>> {
+            let g = Projective::<P>::generator();
+            let mut v: Vec<Projective<P>> =
+                (0..n).map(|i| g * Fr::from(7 * i as u64 + 3)).collect();
+            if n >= 8 {
+                v[n - 1] = Projective::zero();
+                v[2] = v[1];
+                v[5] = -v[4];
+            }
+            Projective::normalize_batch(&v)
+        }
+        for bits in 0..10 {
+            let x = inputs::<g1::Config>(1 << bits);
+            assert_eq!(
+                lagrange_evaluations(&x).unwrap(),
+                crate::ark::lagrange_evaluations::<Bls12_381, _>(&x).unwrap(),
+                "G1 bits={bits}"
+            );
+        }
+        for bits in 0..7 {
+            let x = inputs::<g2::Config>(1 << bits);
+            assert_eq!(
+                lagrange_evaluations(&x).unwrap(),
+                crate::ark::lagrange_evaluations::<Bls12_381, _>(&x).unwrap(),
+                "G2 bits={bits}"
+            );
+        }
+        let _ = G2Projective::generator();
+    }
+
+    /// The key scale against plain double-and-add, and a block with a point outside the
+    /// subgroup taking the literal path on both the key and the transform.
+    #[test]
+    fn off_subgroup_input_takes_the_literal_path() {
+        let g = G1Projective::generator();
+        let mut pts: Vec<Affine<g1::Config>> = (0..300u64)
+            .map(|i| (g * Fr::from(i + 1)).into_affine())
+            .collect();
+        let (first, inc) = (Fr::from(5u64), Fr::from(1234567u64));
+        let mut want = pts.clone();
+        crate::ark::apply_key(&mut want, first, inc);
+        let mut got = pts.clone();
+        apply_key(&mut got, first, inc);
+        assert_eq!(got, want);
+
+        // A point of order 3 times a subgroup point: on the curve, off the subgroup.
+        let x = ark_ff::MontFp!("0");
+        let t = Affine::<g1::Config>::new_unchecked(x, ark_ff::MontFp!("2"));
+        assert!(t.is_on_curve() && !t.is_in_correct_subgroup_assuming_on_curve());
+        pts[17] = (pts[17].into_group() + t).into_affine();
+        assert_eq!(first_outside(&pts), Some(17));
+        let mut want = pts.clone();
+        crate::ark::apply_key(&mut want, first, inc);
+        let mut got = pts.clone();
+        apply_key(&mut got, first, inc);
+        assert_eq!(got, want);
+        let block = &pts[..256];
+        assert_eq!(
+            lagrange_evaluations(block).unwrap(),
+            crate::ark::lagrange_evaluations::<Bls12_381, _>(block).unwrap()
+        );
+    }
+}

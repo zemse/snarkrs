@@ -1608,13 +1608,59 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
                 .try_for_each(|f| binfile::fq_of::<C>(f).map(drop))?;
             Ok(bytes)
         };
-        Ok(Self {
+        let blocks = Self {
             tau_g1: block(ptau::S_LAGRANGE_TAU_G1, C::SG1)?,
             tau_g2: block(ptau::S_LAGRANGE_TAU_G2, C::SG2)?,
             alpha_tau_g1: block(ptau::S_LAGRANGE_ALPHA_TAU_G1, C::SG1)?,
             beta_tau_g1: block(ptau::S_LAGRANGE_BETA_TAU_G1, C::SG1)?,
             curve: std::marker::PhantomData,
-        })
+        };
+        if C::CHECKS_SUBGROUP {
+            blocks.check_subgroup()?;
+        }
+        Ok(blocks)
+    }
+
+    /// Every point of the four blocks in the order-r subgroup, which the curve's engines
+    /// need ([`CeremonyCurve::CHECKS_SUBGROUP`]). snarkjs checks nothing here and would
+    /// compose a key from such points; one cannot come out of a ptau that verifies, so
+    /// refusing it costs no honest file anything.
+    fn check_subgroup(&self) -> Result<(), CeremonyError> {
+        let outside = |id: u32, at: usize, i: Option<usize>| match i {
+            None => Ok(()),
+            Some(i) => Err(CeremonyError::malformed(
+                id,
+                format!(
+                    "Lagrange point {} is off the curve or outside the order-r subgroup",
+                    at + i
+                ),
+            )),
+        };
+        for (id, block) in [
+            (ptau::S_LAGRANGE_TAU_G1, self.tau_g1),
+            (ptau::S_LAGRANGE_ALPHA_TAU_G1, self.alpha_tau_g1),
+            (ptau::S_LAGRANGE_BETA_TAU_G1, self.beta_tau_g1),
+        ] {
+            for (k, chunk) in block.chunks(COMBINE_CHUNK * C::SG1).enumerate() {
+                let points =
+                    binfile::decode_records(chunk, C::SG1, C::G1Affine::identity(), |_, b| {
+                        binfile::g1_of::<C>(b)
+                    })?;
+                outside(id, k * COMBINE_CHUNK, C::first_outside_g1(&points))?;
+            }
+        }
+        for (k, chunk) in self.tau_g2.chunks(COMBINE_CHUNK * C::SG2).enumerate() {
+            let points =
+                binfile::decode_records(chunk, C::SG2, C::G2Affine::identity(), |_, b| {
+                    binfile::g2_of::<C>(b)
+                })?;
+            outside(
+                ptau::S_LAGRANGE_TAU_G2,
+                k * COMBINE_CHUNK,
+                C::first_outside_g2(&points),
+            )?;
+        }
+        Ok(())
     }
 
     fn g1(&self, term: &PointTerm) -> Result<C::G1Affine, CeremonyError> {
