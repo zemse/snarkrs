@@ -460,8 +460,9 @@ struct ProveOpts {
     threads: Option<usize>,
     /// Check every query point of the zkey in the prime-order subgroup as it loads, not
     /// only on the curve. Without it a bad point is still caught, as a proof the self-verify
-    /// refuses. Costs about 70 us a point: on js_16x16_d32, 3.9 s on BLS12-381, whose G1
-    /// points are otherwise only checked on the curve, and 1.2 s on BN254, whose G2 are.
+    /// refuses. About 70 us a point over the pool: on js_16x16_d32 it adds about 5 s to a
+    /// BLS12-381 proof, whose G1 and G2 points are otherwise only checked on the curve,
+    /// and about 3 s to a BN254 one, whose G2 points are.
     #[arg(long)]
     subgroup_check: bool,
 }
