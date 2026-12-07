@@ -23,22 +23,23 @@
 //! inside one call. Every attempt is re-runnable from the host-written buffers, which no
 //! kernel writes, so [`crate::cb::with_retry`] re-runs a killed submission whole.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use objc2::rc::autoreleasepool;
 use objc2_metal::MTLBuffer;
 use rayon::prelude::*;
-use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
+use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Projective};
 use snarkrs_field::{BigInteger, One, PrimeField, Zero};
 use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
-use snarkrs_msm::bls12_381::{msm as cpu_msm, G2Bases};
+use snarkrs_msm::bls12_381::{msm_view, G2Bases};
 
 use super::msm::{
-    combine, combine_ones, encode_ones, encode_plan, ones_groups, projective, upload_g1, Bases,
-    MsmPipes, Plan, PlanScratch, Points, Pool, Submit, Words,
+    combine, combine_ones, encode_ones, encode_plan, ones_groups, projective, projective_g2,
+    upload_g1, upload_g2, Bases, Group, MsmPipes, Plan, PlanScratch, Points, Pool, Submit, Words,
 };
 use super::stages::{fr_buffer, StagePipes, StagesResident};
 use super::{bad, NAME};
@@ -75,13 +76,16 @@ impl BlsMetalBackend {
         let o = snarkrs_gpu_layout::bls12_381::emit::Options::from_env(
             snarkrs_gpu_layout::bls12_381::emit::Dialect::Msl,
         );
-        let library = mtl::library(&device, &super::source(&o))
+        // `G16_BLS_METAL_G2=cpu` leaves G2 out of the library, and stage 6 wholly on the CPU:
+        // the stopgap for a GPU whose driver faults on G2 point code (the M1 on macOS 13).
+        let g2 = std::env::var("G16_BLS_METAL_G2").map_or(true, |v| v != "cpu");
+        let library = mtl::library(&device, &super::source(&o, g2))
             .map_err(|e| bad(format!("MSL compile failed:\n{e}")))?;
         let gpu = Gpu {
             queue: Queue::new(&device),
             seal: Seal::new(&device, &library)?,
             stages: StagePipes::new(&device, &library)?,
-            msm: MsmPipes::new(&device, &library)?,
+            msm: MsmPipes::new(&device, &library, g2)?,
             pool: Pool::new(device.clone()),
             device,
         };
@@ -98,7 +102,17 @@ impl Backend<Bls12_381> for BlsMetalBackend {
         &self,
         pk: ProvingKeyOf<Bls12_381>,
     ) -> Result<Box<dyn PreparedCircuit<Bls12_381>>, ProveError> {
-        Ok(Box::new(BlsMetalCircuit::new(self.gpu.clone(), pk)?))
+        Ok(Box::new(self.prepare_circuit(pk)?))
+    }
+}
+
+impl BlsMetalBackend {
+    /// [`Backend::prepare`], unboxed.
+    pub fn prepare_circuit(
+        &self,
+        pk: ProvingKeyOf<Bls12_381>,
+    ) -> Result<BlsMetalCircuit, ProveError> {
+        BlsMetalCircuit::new(self.gpu.clone(), pk)
     }
 }
 
@@ -115,6 +129,12 @@ pub struct BlsMetalCircuit {
     /// H's bases then L's.
     hl: Buffer,
     b_g2: G2Bases,
+    /// The same bases on the device, when the library has G2.
+    b_g2_gpu: Option<Buffer>,
+    /// Permille of stage 6's bases, from the top, the GPU takes; see [`Self::steer`].
+    g2_share: AtomicU32,
+    /// Whether [`Self::pin_g2_share`] stopped the steering.
+    g2_pinned: AtomicBool,
     pool: Arc<Mutex<Vec<ProofScratch>>>,
 }
 
@@ -134,7 +154,34 @@ struct ProofScratch {
     ones: Buffer,
     /// The three ones sums' partials: A, B-in-G1, L.
     ones_partials: [Buffer; 3],
+    /// The G2 ones sum's partials.
+    ones_g2: Buffer,
 }
+
+/// Stage 6's split for one proof, see [`BlsMetalCircuit::g2_job`].
+struct G2Job {
+    split: usize,
+    plan: Option<(Plan, PlanScratch)>,
+    /// Where the GPU's entries start in the general and the ones list.
+    gen_off: usize,
+    ones_off: usize,
+    n_ones: usize,
+}
+
+/// The GPU's starting share of stage 6, permille: `G16_BLS_METAL_G2_SHARE`, else
+/// [`G2_SHARE`] when the library has G2.
+fn initial_g2_share(gpu: bool) -> u32 {
+    if !gpu {
+        return 0;
+    }
+    std::env::var("G16_BLS_METAL_G2_SHARE")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or(G2_SHARE, |v| v.min(1000))
+}
+
+/// The GPU's starting share of stage 6, permille.
+const G2_SHARE: u32 = 500;
 
 /// Most scratch sets the pool keeps.
 const MAX_POOLED: usize = 4;
@@ -192,6 +239,11 @@ impl BlsMetalCircuit {
             || G2Bases::new(&pk.b_g2_query),
         );
         let (a, b_g1, hl) = gpu_side?;
+        let b_g2_gpu = gpu
+            .msm
+            .has_g2()
+            .then(|| upload_g2(&gpu.device, &pk.b_g2_query))
+            .transpose()?;
         for q in [
             &mut pk.a_query,
             &mut pk.b_g1_query,
@@ -215,8 +267,26 @@ impl BlsMetalCircuit {
             b_g1,
             hl,
             b_g2,
+            g2_share: AtomicU32::new(initial_g2_share(b_g2_gpu.is_some())),
+            g2_pinned: AtomicBool::new(std::env::var_os("G16_BLS_METAL_G2_SHARE").is_some()),
+            b_g2_gpu,
             pool: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// The GPU's share of stage 6, permille of the B query from the top: `Some` pins it
+    /// (0 is all CPU, 1000 all GPU), `None` lets the proofs steer it again. Ignored when the
+    /// library has no G2.
+    pub fn pin_g2_share(&self, permille: Option<u32>) {
+        if let Some(p) = permille {
+            self.g2_share.store(p.min(1000), Ordering::Relaxed);
+        }
+        self.g2_pinned.store(permille.is_some(), Ordering::Relaxed);
+    }
+
+    /// The GPU's current share of stage 6, permille.
+    pub fn g2_share(&self) -> u32 {
+        self.g2_share.load(Ordering::Relaxed)
     }
 
     fn n(&self) -> usize {
@@ -246,6 +316,7 @@ impl BlsMetalCircuit {
             general: u32s(nv)?,
             ones: u32s(nv)?,
             ones_partials: [partials()?, partials()?, partials()?],
+            ones_g2: crate::alloc::shared(dev, 2 * ones_groups(nv) * xyzz)?,
         })
     }
 
@@ -349,18 +420,123 @@ impl BlsMetalCircuit {
         (w, l)
     }
 
-    /// B in G2 on the CPU, and `gpu` on this thread meanwhile.
+    /// Stage 6's split for this proof: witness entries below the split go to the CPU, the
+    /// rest to the GPU, as a G2 plan over their general scalars and a G2 ones sum.
+    fn g2_job(&self, sc: &ProofScratch, c: &Classes) -> Result<G2Job, ProveError> {
+        let nv = self.pk.n_vars;
+        let share = match self.b_g2_gpu {
+            Some(_) => self.g2_share.load(Ordering::Relaxed) as usize,
+            None => 0,
+        };
+        let split = nv - nv * share / 1000;
+        // SAFETY: the lists were written by this proof's pack, and nothing writes them.
+        let (gen, ones) = unsafe {
+            (
+                core::slice::from_raw_parts(
+                    sc.general.contents().as_ptr() as *const u32,
+                    c.general,
+                ),
+                core::slice::from_raw_parts(sc.ones.contents().as_ptr() as *const u32, c.ones),
+            )
+        };
+        let gen_off = gen.partition_point(|&i| (i as usize) < split);
+        let ones_off = ones.partition_point(|&i| (i as usize) < split);
+        let plan = (gen_off < c.general).then(|| Plan::new(0, c.general - gen_off, c.bits));
+        let plan = match plan {
+            Some(p) => Some((p, PlanScratch::take(&self.gpu.pool, &p, Group::G2, 1)?)),
+            None => None,
+        };
+        Ok(G2Job {
+            split,
+            plan,
+            gen_off,
+            ones_off,
+            n_ones: c.ones - ones_off,
+        })
+    }
+
+    /// The GPU's share of stage 6.
+    fn encode_g2(&self, sub: &mut Submit<'_>, sc: &ProofScratch, job: &G2Job) {
+        let Some(bases) = &self.b_g2_gpu else {
+            return;
+        };
+        let g = &self.gpu;
+        let b = Bases { buf: bases, off: 0 };
+        if let Some((plan, ps)) = &job.plan {
+            let points = Points {
+                scalars: &sc.wit_std,
+                scalar_off: 0,
+                idx: Words {
+                    buf: &sc.general,
+                    off: 4 * job.gen_off,
+                },
+                idx_add: 0,
+            };
+            encode_plan(&g.msm, sub, plan, points, &[b], ps);
+        }
+        let ones = Words {
+            buf: &sc.ones,
+            off: 4 * job.ones_off,
+        };
+        encode_ones(&g.msm, Group::G2, sub, ones, job.n_ones, b, &sc.ones_g2);
+    }
+
+    /// The GPU's share of stage 6, once its submission has completed.
+    fn g2_result(&self, sc: &ProofScratch, job: &G2Job) -> G2Projective {
+        let mut acc = combine_ones::<g2::Config>(&sc.ones_g2, job.n_ones);
+        if let Some((plan, ps)) = &job.plan {
+            acc.add_assign(&combine::<g2::Config>(plan, ps, 0));
+        }
+        projective_g2(&acc)
+    }
+
+    /// Moves the GPU's share of stage 6 towards where the two sides finish together. The
+    /// GPU's side is the whole of its work, so the step is a fraction of the gap and not a
+    /// solve; a share pinned by `G16_BLS_METAL_G2_SHARE` stays put.
+    fn steer(&self, gpu: f64, cpu: f64) {
+        if self.b_g2_gpu.is_none() || self.g2_pinned.load(Ordering::Relaxed) {
+            return;
+        }
+        let s = self.g2_share.load(Ordering::Relaxed) as f64;
+        let next = (s + 300.0 * (cpu - gpu) / (cpu + gpu).max(1e-9)).clamp(0.0, 1000.0);
+        self.g2_share.store(next.round() as u32, Ordering::Relaxed);
+    }
+
+    /// The CPU's share of stage 6 (entries below `split`), and `gpu` on this thread
+    /// meanwhile, which must include the GPU's share; then the split is steered.
     fn beside_g2<T>(
         &self,
         witness: &[Fr],
+        split: usize,
         gpu: impl FnOnce() -> Result<T, ProveError>,
     ) -> Result<(T, G2Projective), ProveError> {
-        std::thread::scope(|s| {
-            let g2 = s.spawn(|| cpu_msm(&self.b_g2, witness));
+        let start = Instant::now();
+        let r = std::thread::scope(|s| {
+            let g2 = s.spawn(|| {
+                let p = match split {
+                    0 => G2Projective::zero(),
+                    _ => msm_view(self.b_g2.view(0..split), &witness[..split]),
+                };
+                (p, start.elapsed())
+            });
             let r = gpu();
-            let g2 = g2.join().map_err(|_| bad("the B-in-G2 MSM panicked"))?;
-            Ok((r?, g2))
-        })
+            let gpu_t = start.elapsed();
+            let (g2, g2_t) = g2.join().map_err(|_| bad("the B-in-G2 MSM panicked"))?;
+            // `G16_BLS_METAL_PROFILE=1`: which of the two the proof waited on.
+            if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
+                eprintln!(
+                    "[bls-metal] gpu side {:.2} ms, cpu B-in-G2 {:.2} ms over {split} of {} bases",
+                    gpu_t.as_secs_f64() * 1e3,
+                    g2_t.as_secs_f64() * 1e3,
+                    witness.len()
+                );
+            }
+            Ok::<_, ProveError>((r, g2, gpu_t.as_secs_f64(), g2_t.as_secs_f64()))
+        })?;
+        let (r, g2, gpu_t, cpu_t) = r;
+        let r = r?;
+        self.steer(gpu_t, cpu_t);
+        Ok((r, g2))
     }
 
     /// The witness plan's two accumulations and the A and B1 ones sums.
@@ -400,6 +576,7 @@ impl BlsMetalCircuit {
         };
         encode_ones(
             &g.msm,
+            Group::G1,
             sub,
             ones,
             c.ones,
@@ -411,6 +588,7 @@ impl BlsMetalCircuit {
         );
         encode_ones(
             &g.msm,
+            Group::G1,
             sub,
             ones,
             c.ones,
@@ -427,6 +605,7 @@ impl BlsMetalCircuit {
         let off = (self.n() as u32).wrapping_sub(self.pk.n_public as u32 + 1);
         encode_ones(
             &self.gpu.msm,
+            Group::G1,
             sub,
             Words {
                 buf: &sc.ones,
@@ -445,11 +624,11 @@ impl BlsMetalCircuit {
         c: &Classes,
         plan: Option<(&Plan, &PlanScratch)>,
     ) -> (G1Projective, G1Projective) {
-        let mut a = combine_ones(&sc.ones_partials[0], c.ones);
-        let mut b = combine_ones(&sc.ones_partials[1], c.ones);
+        let mut a = combine_ones::<g1::Config>(&sc.ones_partials[0], c.ones);
+        let mut b = combine_ones::<g1::Config>(&sc.ones_partials[1], c.ones);
         if let Some((plan, ps)) = plan {
-            a.add_assign(&combine(plan, ps, 0));
-            b.add_assign(&combine(plan, ps, 1));
+            a.add_assign(&combine::<g1::Config>(plan, ps, 0));
+            b.add_assign(&combine::<g1::Config>(plan, ps, 1));
         }
         (projective(&a), projective(&b))
     }
@@ -476,8 +655,16 @@ impl BlsMetalCircuit {
         plan: Option<Plan>,
         accumulations: usize,
     ) -> Result<Option<(Plan, PlanScratch)>, ProveError> {
-        plan.map(|p| Ok((p, PlanScratch::take(&self.gpu.pool, &p, accumulations)?)))
-            .transpose()
+        if let Some(p) = plan.filter(|_| std::env::var_os("G16_BLS_METAL_PROFILE").is_some()) {
+            eprintln!("[bls-metal] plan {p:?}");
+        }
+        plan.map(|p| {
+            Ok((
+                p,
+                PlanScratch::take(&self.gpu.pool, &p, Group::G1, accumulations)?,
+            ))
+        })
+        .transpose()
     }
 
     fn give_plan(&self, p: Option<(Plan, PlanScratch)>) {
@@ -636,8 +823,9 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
             let wp = self.take_plan(wp, 2)?;
             let lp = self.take_plan(lp, 1)?;
             let hp = self.take_plan(Some(Plan::new(n, 0, 255)), 1)?;
+            let job = self.g2_job(sc, &c)?;
             let g = &self.gpu;
-            let r = self.beside_g2(witness, || {
+            let r = self.beside_g2(witness, job.split, || {
                 autoreleasepool(|_| {
                     crate::cb::with_retry(&g.queue, |queue| {
                         let mut sub = Submit::new(queue, &g.seal);
@@ -684,18 +872,21 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
                             );
                         }
                         self.encode_l_ones(&mut sub, sc, &c);
+                        self.encode_g2(&mut sub, sc, &job);
                         sub.finish()
                     })
                 })?;
                 let (a_g1, b_g1) = self.witness_results(sc, &c, wp.as_ref().map(|(p, s)| (p, s)));
                 let (hplan, hs) = hp.as_ref().expect("always planned");
-                let h_g1 = projective(&combine(hplan, hs, 0));
-                let mut l = combine_ones(&sc.ones_partials[2], c.ones - c.ones_public);
+                let h_g1 = projective(&combine::<g1::Config>(hplan, hs, 0));
+                let mut l =
+                    combine_ones::<g1::Config>(&sc.ones_partials[2], c.ones - c.ones_public);
                 if let Some((lplan, ls)) = &lp {
-                    l.add_assign(&combine(lplan, ls, 0));
+                    l.add_assign(&combine::<g1::Config>(lplan, ls, 0));
                 }
-                Ok((a_g1, b_g1, projective(&l), h_g1))
+                Ok((a_g1, b_g1, projective(&l), h_g1, self.g2_result(sc, &job)))
             });
+            self.give_plan(job.plan);
             self.give_plan(wp);
             self.give_plan(lp);
             self.give_plan(hp);
@@ -704,7 +895,8 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         if let Some(sc) = own {
             self.give(sc);
         }
-        let ((a_g1, b_g1, l_g1, h_g1), b_g2) = r?;
+        let ((a_g1, b_g1, l_g1, h_g1, g2_gpu), b_g2) = r?;
+        let b_g2 = b_g2 + g2_gpu;
         t.msm_us += start.elapsed().as_micros() as u64;
         Ok(MsmOutputsOf {
             a_g1,
@@ -732,10 +924,11 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
             let n_priv_gen = c.general - c.general_public;
             let wp = self.take_plan(wp, 2)?;
             let hp = self.take_plan(Some(Plan::new(n, n_priv_gen, 255)), 1)?;
+            let job = self.g2_job(&sc, &c)?;
             t.gather_us += start.elapsed().as_micros() as u64;
             let start = Instant::now();
             let g = &self.gpu;
-            let r = self.beside_g2(witness, || {
+            let r = self.beside_g2(witness, job.split, || {
                 autoreleasepool(|_| {
                     crate::cb::with_retry(&g.queue, |queue| {
                         let mut sub = Submit::new(queue, &g.seal);
@@ -769,22 +962,28 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
                             hs,
                         );
                         self.encode_l_ones(&mut sub, &sc, &c);
+                        self.encode_g2(&mut sub, &sc, &job);
                         sub.finish()
                     })
                 })?;
                 let (a_g1, b_g1) = self.witness_results(&sc, &c, wp.as_ref().map(|(p, s)| (p, s)));
                 let (hplan, hs) = hp.as_ref().expect("always planned");
-                let mut hl = combine(hplan, hs, 0);
-                hl.add_assign(&combine_ones(&sc.ones_partials[2], c.ones - c.ones_public));
-                Ok((a_g1, b_g1, projective(&hl)))
+                let mut hl = combine::<g1::Config>(hplan, hs, 0);
+                hl.add_assign(&combine_ones::<g1::Config>(
+                    &sc.ones_partials[2],
+                    c.ones - c.ones_public,
+                ));
+                Ok((a_g1, b_g1, projective(&hl), self.g2_result(&sc, &job)))
             });
+            self.give_plan(job.plan);
             self.give_plan(wp);
             self.give_plan(hp);
             t.msm_us += start.elapsed().as_micros() as u64;
             r
         })();
         self.give(sc);
-        let ((a_g1, b_g1, l_g1), b_g2) = r?;
+        let ((a_g1, b_g1, l_g1, g2_gpu), b_g2) = r?;
+        let b_g2 = b_g2 + g2_gpu;
         Ok(MsmOutputsOf {
             a_g1,
             b_g2,

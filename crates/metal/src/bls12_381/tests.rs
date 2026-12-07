@@ -72,9 +72,12 @@ fn faults_at_every_submission_and_dispatch_are_retried_to_the_cpu_result() {
             .h_and_msms(&w, &mut StageTimings::default())
             .unwrap(),
     );
-    let c = BlsMetalBackend::new().unwrap().prepare(pk).unwrap();
+    let c = BlsMetalBackend::new().unwrap().prepare_circuit(pk).unwrap();
+    // Steering would move the split between runs, and with it the dispatch count.
+    c.pin_g2_share(Some(500));
+    let c: &dyn PreparedCircuit<Bls12_381> = &c;
     inject::arm(None);
-    assert_eq!(run(c.as_ref(), &w).unwrap(), want);
+    assert_eq!(run(c, &w).unwrap(), want);
     let (submissions, dispatches) = (inject::calls(), inject::dispatches());
     assert!(
         submissions > 4 && dispatches > 10,
@@ -96,33 +99,25 @@ fn faults_at_every_submission_and_dispatch_are_retried_to_the_cpu_result() {
         };
         for at in ats {
             inject::arm_with(Some((at, fault)), false);
-            assert_eq!(
-                run(c.as_ref(), &w).unwrap(),
-                want,
-                "submission {at}, {fault:?}"
-            );
+            assert_eq!(run(c, &w).unwrap(), want, "submission {at}, {fault:?}");
             assert!(inject::fired(), "submission {at}, {fault:?}");
         }
     }
     for rest in [Rest::Buffer, Rest::Attempt] {
         for at in 0..dispatches {
             inject::arm_cut(at, rest);
-            assert_eq!(
-                run(c.as_ref(), &w).unwrap(),
-                want,
-                "dispatch {at}, {rest:?}"
-            );
+            assert_eq!(run(c, &w).unwrap(), want, "dispatch {at}, {rest:?}");
             assert!(inject::fired(), "dispatch {at}, {rest:?}");
         }
     }
     for (fault, at) in [(Fault::Ignored, submissions - 1), (Fault::MissingToken, 0)] {
         inject::arm_with(Some((at, fault)), true);
         assert!(
-            matches!(run(c.as_ref(), &w), Err(ProveError::Device { .. })),
+            matches!(run(c, &w), Err(ProveError::Device { .. })),
             "{fault:?} on every attempt"
         );
         inject::arm(None);
-        assert_eq!(run(c.as_ref(), &w).unwrap(), want, "after {fault:?}");
+        assert_eq!(run(c, &w).unwrap(), want, "after {fault:?}");
     }
     eprintln!(
         "tiny_mul: {submissions} submissions and {dispatches} dispatches survive every fault"

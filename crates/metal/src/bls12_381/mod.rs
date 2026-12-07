@@ -13,8 +13,9 @@
 //!   accumulation, a merge of the slices' head runs and the per-window reduction, all on
 //!   the device; the host adds a few hundred window partials and runs Horner. Scalars 0
 //!   and 1 never reach a bucket. A and B-in-G1 share one digit plan; H and L are one MSM.
-//! - [`backend`]: `Backend` / `PreparedCircuit<Bls12_381>`. B in G2 runs on the CPU
-//!   (`snarkrs_msm::bls12_381`'s GLV Pippenger) while the GPU runs everything else.
+//! - [`backend`]: `Backend` / `PreparedCircuit<Bls12_381>`. B in G2 is split: the CPU
+//!   (`snarkrs_msm::bls12_381`'s GLV Pippenger) takes the bases below a share the proofs
+//!   steer, the GPU the rest beside everything else.
 
 pub mod backend;
 pub mod msm;
@@ -34,15 +35,18 @@ pub const MSM_MSL: &str = include_str!("../shaders/bls12_381/msm.metal");
 /// The name every BLS12-381 Metal circuit and error carries.
 pub const NAME: &str = "bls-metal";
 
-/// The whole BLS12-381 library as one translation unit: the emitted field and G1 code
+/// The whole BLS12-381 library as one translation unit: the emitted field and point code
 /// (with `G16_BLS_POINT_STYLE` and friends applied), the stage and MSM kernels, the seal.
-/// G2 is not compiled: stage 6 runs on the CPU, and its straight-line code is most of the
-/// prelude's compile time.
-pub fn source(o: &Options) -> String {
+/// G2 only when `g2`: without it stage 6 runs wholly on the CPU.
+pub fn source(o: &Options, g2: bool) -> String {
+    let mut s = emit::field(Dialect::Msl, o);
+    s.push_str(&emit::curve(Dialect::Msl, o, Group::G1));
+    if g2 {
+        s.push_str(&emit::curve(Dialect::Msl, o, Group::G2));
+        s.push_str("\n#define G16_BLS_MSM_G2 1\n");
+    }
     format!(
-        "{}{}\n{STAGES_MSL}\n{MSM_MSL}\n{}\n",
-        emit::field(Dialect::Msl, o),
-        emit::curve(Dialect::Msl, o, Group::G1),
+        "{s}\n{STAGES_MSL}\n{MSM_MSL}\n{}\n",
         crate::kernels::SEAL_MSL
     )
 }

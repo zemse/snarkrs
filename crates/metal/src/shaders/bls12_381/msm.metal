@@ -1,4 +1,5 @@
-// BLS12-381 stages 5 to 9: Pippenger over G1 (and G2 when its prelude is compiled in).
+// BLS12-381 stages 5 to 9: Pippenger over G1, and over G2 when its prelude is compiled in
+// and G16_BLS_MSM_G2 is defined.
 //
 // Compiled after the emitted prelude (snarkrs_gpu_layout::bls12_381::emit), which supplies
 // `BlsFq`, the affine and XYZZ structs and `bls_gN_{zero,add,madd,dbl}`, bit-equal to the
@@ -435,5 +436,61 @@ kernel void bls_msm_ones_g1(device const uint* ones [[buffer(0)]],
     threadgroup BlsG1Xyzz sh[BLS_REDUCE_TG];
     bls_msm_ones_impl(ones, bases, partials, sh, p, tg, tid, tcount, groups);
 }
+
+#ifdef G16_BLS_MSM_G2
+// ---------------------------------------------------------------------------
+// G2 kernels, compiled when the G2 prelude is (G16_BLS_MSM_G2).
+// ---------------------------------------------------------------------------
+
+kernel void bls_msm_clear_g2(device BlsG2Xyzz* buckets [[buffer(0)]],
+                             constant BlsMsmParams& p [[buffer(1)]],
+                             uint gid [[thread_position_in_grid]]) {
+    bls_msm_clear_impl(buckets, p, gid);
+}
+
+kernel void bls_msm_segmented_g2(device const uint2* entries [[buffer(0)]],
+                                 device const BlsG2Aff* bases [[buffer(1)]],
+                                 device const uint* cursor [[buffer(2)]],
+                                 device BlsG2Xyzz* buckets [[buffer(3)]],
+                                 device BlsG2Xyzz* spill_pts [[buffer(4)]],
+                                 device uint* spill_rows [[buffer(5)]],
+                                 constant BlsMsmParams& p [[buffer(6)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    bls_msm_segmented_impl(entries, bases, cursor, buckets, spill_pts, spill_rows, p, gid);
+}
+
+kernel void bls_msm_merge_g2(device BlsG2Xyzz* buckets [[buffer(0)]],
+                             device const uint* counts [[buffer(1)]],
+                             device const uint* cursor [[buffer(2)]],
+                             device const BlsG2Xyzz* spill_pts [[buffer(3)]],
+                             device const uint* spill_rows [[buffer(4)]],
+                             constant BlsMsmParams& p [[buffer(5)]],
+                             uint gid [[thread_position_in_grid]]) {
+    bls_msm_merge_impl(buckets, counts, cursor, spill_pts, spill_rows, p, gid);
+}
+
+kernel void bls_msm_reduce_g2(device const BlsG2Xyzz* buckets [[buffer(0)]],
+                              device BlsG2Xyzz* partials [[buffer(1)]],
+                              constant BlsMsmParams& p [[buffer(2)]],
+                              uint tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_position_in_threadgroup]],
+                              uint tcount [[threads_per_threadgroup]]) {
+    threadgroup BlsG2Xyzz sh[BLS_REDUCE_TG];
+    bls_msm_reduce_impl(buckets, partials, sh, p, tg, tid, tcount);
+}
+
+kernel void bls_msm_ones_g2(device const uint* ones [[buffer(0)]],
+                            device const BlsG2Aff* bases [[buffer(1)]],
+                            device BlsG2Xyzz* partials [[buffer(2)]],
+                            constant uint2& p [[buffer(3)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_position_in_threadgroup]],
+                            uint tcount [[threads_per_threadgroup]],
+                            uint groups [[threadgroups_per_grid]]) {
+    threadgroup BlsG2Xyzz sh[BLS_REDUCE_TG];
+    bls_msm_ones_impl(ones, bases, partials, sh, p, tg, tid, tcount, groups);
+}
+
+#endif // G16_BLS_MSM_G2
 
 #endif // G16_BLS_MSM_METAL

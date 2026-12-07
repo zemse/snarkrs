@@ -27,9 +27,9 @@ use std::sync::Mutex;
 use objc2::rc::Retained;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder};
 use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
-use snarkrs_field::bls12_381::raw::RawFq;
-use snarkrs_field::bls12_381::{g1, G1Affine, G1Projective};
-use snarkrs_gpu_layout::bls12_381::{PackedG1Affine, PackedG1Xyzz};
+use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
+use snarkrs_field::bls12_381::{g1, g2, G1Affine, G1Projective, G2Affine, G2Projective};
+use snarkrs_gpu_layout::bls12_381::{PackedG1Affine, PackedG1Xyzz, PackedG2Affine, PackedG2Xyzz};
 use snarkrs_groth16::ProveError;
 
 use super::bad;
@@ -57,6 +57,9 @@ const REDUCE_TG: usize = 64;
 const ONES_GROUPS: usize = 64;
 /// Threads of the prefix sum. Must equal `BLS_SCAN_TG`.
 const SCAN_TG: usize = 256;
+/// A G2 mixed addition in G1 ones, for the command buffer budget: 41-45 M/s against
+/// 157-167 in `metal/tests/bls12_381_field.rs`'s chains.
+const G2_WEIGHT: usize = 4;
 /// Mixed additions one command buffer may hold.
 pub(crate) const SPLIT_BUDGET: usize = 1 << 20;
 /// Sentinel of an empty spill slot, `BLS_NO_ROW`.
@@ -172,12 +175,25 @@ impl Plan {
     }
 }
 
-/// The MSM pipelines, from the backend's one library.
-pub(crate) struct MsmPipes {
-    zero: ComputePipelineState,
-    count: ComputePipelineState,
-    scan: ComputePipelineState,
-    scatter: ComputePipelineState,
+/// Which group a plan accumulates in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    G1,
+    G2,
+}
+
+impl Group {
+    /// Bytes of one XYZZ point.
+    fn xyzz(self) -> usize {
+        match self {
+            Group::G1 => core::mem::size_of::<PackedG1Xyzz>(),
+            Group::G2 => core::mem::size_of::<PackedG2Xyzz>(),
+        }
+    }
+}
+
+/// One group's accumulation, merge, reduction and ones-sum pipelines.
+struct GroupPipes {
     clear: ComputePipelineState,
     segmented: ComputePipelineState,
     merge: ComputePipelineState,
@@ -185,23 +201,50 @@ pub(crate) struct MsmPipes {
     ones: ComputePipelineState,
 }
 
+/// The MSM pipelines, from the backend's one library. `g2` when it was compiled with G2.
+pub(crate) struct MsmPipes {
+    zero: ComputePipelineState,
+    count: ComputePipelineState,
+    scan: ComputePipelineState,
+    scatter: ComputePipelineState,
+    g1: GroupPipes,
+    g2: Option<GroupPipes>,
+}
+
 impl MsmPipes {
-    pub(crate) fn new(device: &DeviceRef, library: &Library) -> Result<Self, ProveError> {
+    pub(crate) fn new(device: &DeviceRef, library: &Library, g2: bool) -> Result<Self, ProveError> {
         let pso = |name: &str| -> Result<ComputePipelineState, ProveError> {
             let f = mtl::function(library, name).map_err(|e| bad(format!("{name}: {e}")))?;
             mtl::pipeline(device, &f).map_err(|e| bad(format!("pipeline {name}: {e}")))
+        };
+        let group = |g: &str| -> Result<GroupPipes, ProveError> {
+            Ok(GroupPipes {
+                clear: pso(&format!("bls_msm_clear_{g}"))?,
+                segmented: pso(&format!("bls_msm_segmented_{g}"))?,
+                merge: pso(&format!("bls_msm_merge_{g}"))?,
+                reduce: pso(&format!("bls_msm_reduce_{g}"))?,
+                ones: pso(&format!("bls_msm_ones_{g}"))?,
+            })
         };
         Ok(Self {
             zero: pso("bls_msm_zero")?,
             count: pso("bls_msm_count")?,
             scan: pso("bls_msm_scan")?,
             scatter: pso("bls_msm_scatter")?,
-            clear: pso("bls_msm_clear_g1")?,
-            segmented: pso("bls_msm_segmented_g1")?,
-            merge: pso("bls_msm_merge_g1")?,
-            reduce: pso("bls_msm_reduce_g1")?,
-            ones: pso("bls_msm_ones_g1")?,
+            g1: group("g1")?,
+            g2: g2.then(|| group("g2")).transpose()?,
         })
+    }
+
+    pub(crate) fn has_g2(&self) -> bool {
+        self.g2.is_some()
+    }
+
+    fn group(&self, g: Group) -> &GroupPipes {
+        match g {
+            Group::G1 => &self.g1,
+            Group::G2 => self.g2.as_ref().expect("a G2 plan on a library without G2"),
+        }
     }
 }
 
@@ -354,23 +397,29 @@ pub(crate) struct PlanScratch {
     spill_pts: Buffer,
     spill_rows: Buffer,
     partials: Vec<Buffer>,
+    group: Group,
 }
 
-const XYZZ: usize = core::mem::size_of::<PackedG1Xyzz>();
-
 impl PlanScratch {
-    pub(crate) fn take(pool: &Pool, plan: &Plan, accumulations: usize) -> Result<Self, ProveError> {
+    pub(crate) fn take(
+        pool: &Pool,
+        plan: &Plan,
+        group: Group,
+        accumulations: usize,
+    ) -> Result<Self, ProveError> {
         let b = crate::alloc::bytes;
         let rows = plan.rows();
+        let xyzz = group.xyzz();
         Ok(Self {
+            group,
             counts: pool.take(b(&[rows, 4])?)?,
             cursor: pool.take(b(&[rows, 4])?)?,
             entries: pool.take(b(&[plan.n_windows, plan.n_points().max(1), 8])?)?,
-            buckets: pool.take(b(&[rows, XYZZ])?)?,
-            spill_pts: pool.take(b(&[plan.n_windows, plan.slices, XYZZ])?)?,
+            buckets: pool.take(b(&[rows, xyzz])?)?,
+            spill_pts: pool.take(b(&[plan.n_windows, plan.slices, xyzz])?)?,
             spill_rows: pool.take(b(&[plan.n_windows, plan.slices, 4])?)?,
             partials: (0..accumulations)
-                .map(|_| pool.take(b(&[plan.n_windows, plan.reduce_groups, XYZZ])?))
+                .map(|_| pool.take(b(&[plan.n_windows, plan.reduce_groups, xyzz])?))
                 .collect::<Result<_, _>>()?,
         })
     }
@@ -384,6 +433,7 @@ impl PlanScratch {
             spill_pts,
             spill_rows,
             partials,
+            ..
         } = self;
         pool.give(
             [counts, cursor, entries, buckets, spill_pts, spill_rows]
@@ -466,26 +516,31 @@ pub(crate) fn encode_plan(
     set_params(&enc, 4, &p);
     crate::enc::dispatch_1d(&enc, &pipes.scatter, np, 256);
 
+    let gp = pipes.group(scratch.group);
+    let weight = match scratch.group {
+        Group::G1 => 1,
+        Group::G2 => G2_WEIGHT,
+    };
     for (bi, b) in bases.iter().enumerate() {
         let mut p = p;
         p.base_off = b.off;
-        sub.charge(rows / 4);
+        sub.charge(weight * rows / 4);
         let enc = sub.enc("bls msm accumulate");
-        enc.setComputePipelineState(&pipes.clear);
+        enc.setComputePipelineState(&gp.clear);
         mtl::set_buffer(&enc, 0, &scratch.buckets, 0);
         set_params(&enc, 1, &p);
-        crate::enc::dispatch_1d(&enc, &pipes.clear, rows, 256);
+        crate::enc::dispatch_1d(&enc, &gp.clear, rows, 256);
 
         // The accumulation, cut into pieces of at most a buffer's room of slices.
         let total = plan.n_windows * plan.slices;
         let mut first = 0;
         while first < total {
-            let fit = (sub.room() / plan.slice_len).max(1);
+            let fit = (sub.room() / (weight * plan.slice_len)).max(1);
             let n = fit.min(total - first);
-            sub.charge(n * plan.slice_len);
+            sub.charge(weight * n * plan.slice_len);
             let enc = sub.enc("bls msm accumulate");
             p.seg_first = first as u32;
-            enc.setComputePipelineState(&pipes.segmented);
+            enc.setComputePipelineState(&gp.segmented);
             mtl::set_buffer(&enc, 0, &scratch.entries, 0);
             mtl::set_buffer(&enc, 1, b.buf, 0);
             mtl::set_buffer(&enc, 2, &scratch.cursor, 0);
@@ -493,24 +548,34 @@ pub(crate) fn encode_plan(
             mtl::set_buffer(&enc, 4, &scratch.spill_pts, 0);
             mtl::set_buffer(&enc, 5, &scratch.spill_rows, 0);
             set_params(&enc, 6, &p);
-            crate::enc::dispatch_1d(&enc, &pipes.segmented, n, 64);
+            crate::enc::dispatch_1d(&enc, &gp.segmented, n, 64);
             first += n;
         }
         p.seg_first = 0;
 
         // Merge and reduce: two full additions a bucket, plus the spills.
-        sub.charge(3 * rows);
-        let enc = sub.enc("bls msm reduce");
-        enc.setComputePipelineState(&pipes.merge);
+        // `G16_BLS_METAL_PROFILE=1` gives the merge and the reduction buffers of their own,
+        // so `G16_METAL_CB_TIMES=1` times each.
+        let profile = std::env::var_os("G16_BLS_METAL_PROFILE").is_some();
+        if profile {
+            sub.cut();
+        }
+        sub.charge(weight * 3 * rows);
+        let enc = sub.enc("bls msm merge");
+        enc.setComputePipelineState(&gp.merge);
         mtl::set_buffer(&enc, 0, &scratch.buckets, 0);
         mtl::set_buffer(&enc, 1, &scratch.counts, 0);
         mtl::set_buffer(&enc, 2, &scratch.cursor, 0);
         mtl::set_buffer(&enc, 3, &scratch.spill_pts, 0);
         mtl::set_buffer(&enc, 4, &scratch.spill_rows, 0);
         set_params(&enc, 5, &p);
-        crate::enc::dispatch_1d(&enc, &pipes.merge, rows, 64);
+        crate::enc::dispatch_1d(&enc, &gp.merge, rows, 64);
 
-        enc.setComputePipelineState(&pipes.reduce);
+        if profile {
+            sub.cut();
+        }
+        let enc = sub.enc("bls msm reduce");
+        enc.setComputePipelineState(&gp.reduce);
         mtl::set_buffer(&enc, 0, &scratch.buckets, 0);
         mtl::set_buffer(&enc, 1, &scratch.partials[bi], 0);
         set_params(&enc, 2, &p);
@@ -529,8 +594,10 @@ pub(crate) fn ones_groups(n: usize) -> usize {
 
 /// Encodes the sum of `n` bases listed in `ones` (each at `bases.off + entry`) into
 /// `partials`, [`ones_groups`] of them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_ones(
     pipes: &MsmPipes,
+    group: Group,
     sub: &mut Submit<'_>,
     ones: Words<'_>,
     n: usize,
@@ -540,9 +607,10 @@ pub(crate) fn encode_ones(
     if n == 0 {
         return;
     }
-    sub.charge(n);
+    let gp = pipes.group(group);
+    sub.charge(n * if group == Group::G2 { G2_WEIGHT } else { 1 });
     let enc = sub.enc("bls msm ones");
-    enc.setComputePipelineState(&pipes.ones);
+    enc.setComputePipelineState(&gp.ones);
     mtl::set_buffer(&enc, 0, ones.buf, ones.off);
     mtl::set_buffer(&enc, 1, bases.buf, 0);
     mtl::set_buffer(&enc, 2, partials, 0);
@@ -554,22 +622,41 @@ pub(crate) fn encode_ones(
 // The host's end
 // ---------------------------------------------------------------------------
 
+/// A group's packed XYZZ point and its host accumulator.
+pub(crate) trait GroupOf: BlsCurve {
+    type Packed: Copy;
+    fn raw(p: &Self::Packed) -> Xyzz<Self::F>;
+}
+
+impl GroupOf for g1::Config {
+    type Packed = PackedG1Xyzz;
+    fn raw(p: &PackedG1Xyzz) -> Xyzz<RawFq> {
+        p.to_raw()
+    }
+}
+
+impl GroupOf for g2::Config {
+    type Packed = PackedG2Xyzz;
+    fn raw(p: &PackedG2Xyzz) -> Xyzz<RawFq2> {
+        p.to_raw()
+    }
+}
+
 /// `count` XYZZ points from a shared buffer a completed submission wrote.
-fn read_points(buf: &Buffer, count: usize) -> Vec<Xyzz<RawFq>> {
+fn read_points<P: GroupOf>(buf: &Buffer, count: usize) -> Vec<Xyzz<P::F>> {
     crate::cb::stored(buf);
     // SAFETY: the buffer holds at least `count` packed points in shared storage and every
     // command buffer that wrote it has completed.
-    let s = unsafe {
-        core::slice::from_raw_parts(buf.contents().as_ptr() as *const PackedG1Xyzz, count)
-    };
-    s.iter().map(PackedG1Xyzz::to_raw).collect()
+    let s =
+        unsafe { core::slice::from_raw_parts(buf.contents().as_ptr() as *const P::Packed, count) };
+    s.iter().map(P::raw).collect()
 }
 
 /// The MSM's value from accumulation `i` of `plan`: each window's partials summed, then
 /// Horner from the top window.
-pub(crate) fn combine(plan: &Plan, scratch: &PlanScratch, i: usize) -> Xyzz<RawFq> {
-    let pts = read_points(&scratch.partials[i], plan.n_windows * plan.reduce_groups);
-    let mut acc = Xyzz::<RawFq>::ZERO;
+pub(crate) fn combine<P: GroupOf>(plan: &Plan, scratch: &PlanScratch, i: usize) -> Xyzz<P::F> {
+    let pts = read_points::<P>(&scratch.partials[i], plan.n_windows * plan.reduce_groups);
+    let mut acc = Xyzz::<P::F>::ZERO;
     for w in (0..plan.n_windows).rev() {
         if w + 1 < plan.n_windows {
             for _ in 0..plan.c {
@@ -584,12 +671,12 @@ pub(crate) fn combine(plan: &Plan, scratch: &PlanScratch, i: usize) -> Xyzz<RawF
 }
 
 /// The ones sum's partials, added.
-pub(crate) fn combine_ones(partials: &Buffer, n: usize) -> Xyzz<RawFq> {
-    let mut acc = Xyzz::<RawFq>::ZERO;
+pub(crate) fn combine_ones<P: GroupOf>(partials: &Buffer, n: usize) -> Xyzz<P::F> {
+    let mut acc = Xyzz::<P::F>::ZERO;
     if n == 0 {
         return acc;
     }
-    for p in read_points(partials, ones_groups(n)) {
+    for p in read_points::<P>(partials, ones_groups(n)) {
         acc.add_assign(&p);
     }
     acc
@@ -597,6 +684,28 @@ pub(crate) fn combine_ones(partials: &Buffer, n: usize) -> Xyzz<RawFq> {
 
 pub(crate) fn projective(p: &Xyzz<RawFq>) -> G1Projective {
     g1::Config::projective(p)
+}
+
+pub(crate) fn projective_g2(p: &Xyzz<RawFq2>) -> G2Projective {
+    g2::Config::projective(p)
+}
+
+/// G2 bases packed into a fresh shared buffer, infinity as all zeros.
+pub(crate) fn upload_g2(device: &DeviceRef, bases: &[G2Affine]) -> Result<Buffer, ProveError> {
+    use rayon::prelude::*;
+    let n = bases.len();
+    let buf = crate::alloc::shared(
+        device,
+        crate::alloc::bytes(&[n.max(1), core::mem::size_of::<PackedG2Affine>()])?,
+    )?;
+    // SAFETY: room for `n` packed affines, and nothing is encoded against it yet.
+    let dst = unsafe {
+        core::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut PackedG2Affine, n)
+    };
+    dst.par_chunks_mut(1 << 12)
+        .zip(bases.par_chunks(1 << 12))
+        .for_each(|(d, s)| PackedG2Affine::pack_into(s, d));
+    Ok(buf)
 }
 
 /// G1 bases packed straight into a fresh shared buffer, infinity as all zeros.
