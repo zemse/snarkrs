@@ -62,6 +62,8 @@ macro_rules! stage {
 /// A plain arkworks CPU backend over any [`Groth16Curve`], for curves that have no fast
 /// path of their own yet and as a reference for those that do.
 pub mod ark_cpu;
+/// The tuned BLS12-381 CPU backend.
+pub mod bls_cpu;
 pub mod cpu;
 /// snarkjs' `proof.json` and `public.json` encoding, which is the interop contract the whole
 /// benchmark rests on. Here rather than in the CLI because the browser prover has no
