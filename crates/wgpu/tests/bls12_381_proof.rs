@@ -113,6 +113,17 @@ fn trace_equals_bls_cpu_with_b_g2_on_the_device() {
     trace_matches(false);
 }
 
+/// Every MSM piece cut into submissions of at most 0.3 M additions, as a browser cuts them
+/// at its own budget, B in G2 on the device.
+#[test]
+fn trace_equals_bls_cpu_with_pieces_cut() {
+    // SAFETY: as in `prover`; read per proof by the backend and nowhere else, and a cut
+    // changes no result, so a test running beside this one is unaffected.
+    unsafe { std::env::set_var("G16_BLS_SUBMIT", "0.3") };
+    trace_matches(false);
+    unsafe { std::env::remove_var("G16_BLS_SUBMIT") };
+}
+
 /// snarkjs 0.7.6 as `SNARKJS` names it, or a skip.
 fn snarkjs(test: &str) -> Option<String> {
     let p = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".into());

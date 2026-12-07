@@ -50,6 +50,17 @@ pub const ADD_PER_MADD: f64 = 1.35;
 /// The sort's count and scatter per entry, against one mixed addition.
 pub const SORT_PER_ENTRY: f64 = 0.05;
 
+/// The work one browser submission may hold, in mixed G1 additions by [`Plan::cost`]: about
+/// 150 ms of Chrome on an M2 Max, which ran 19 to 22 ns a G1 addition and 6 times that a G2
+/// one ([`G2_PER_G1`]) on js_8x8_d32 and js_16x16_d32. Chrome's Metal kills a command
+/// buffer that holds the GPU from the compositor too long, as macOS does natively, but
+/// Dawn reports it as an internal error and the device is lost, so there is no retry to
+/// fall back on: the unsplit 385 ms B-in-G2 piece of js_16x16_d32 died on the second proof
+/// under load, where BN254's 300 ms window slabs ran 10 of 10.
+pub const SUBMIT_MADDS: f64 = 8.0e6;
+/// A G2 mixed addition against a G1 one, in Chrome's measured time.
+pub const G2_PER_G1: f64 = 6.0;
+
 /// Windows of `c` bits over [`RECODE_BITS`].
 pub fn windows(c: u32) -> u32 {
     RECODE_BITS.div_ceil(c)
@@ -102,6 +113,15 @@ pub struct ScalarBits<'a> {
 }
 
 impl ScalarBits<'_> {
+    /// The bit length of scalar `i`.
+    pub fn at(&self, i: usize) -> u32 {
+        if i < self.full {
+            255
+        } else {
+            u32::from(self.bits[self.off + i - self.full])
+        }
+    }
+
     /// How many scalars in `range` have each bit length.
     pub fn histogram(&self, range: Range<usize>) -> [u64; 256] {
         let mut h = [0u64; 256];
@@ -128,6 +148,29 @@ pub fn witness_bits(w: &[Fr]) -> Vec<u8> {
     {
         w.iter().map(one).collect()
     }
+}
+
+/// `range` cut into `parts` ranges of about equal digits at window `c`, none empty: the
+/// submissions a piece too big for one is run as. Each is an MSM of its own, so the sum of
+/// their results is the piece's, exactly.
+pub fn cut(bits: &ScalarBits, range: Range<usize>, c: u32, parts: usize) -> Vec<Range<usize>> {
+    let weight = |i: usize| u64::from(digits_bound(bits.at(i), c)) + 1;
+    let total: u64 = range.clone().map(weight).sum();
+    let parts = parts.clamp(1, range.len().max(1));
+    let mut out = Vec::with_capacity(parts);
+    let (mut start, mut acc) = (range.start, 0u64);
+    for i in range.clone() {
+        acc += weight(i);
+        let k = out.len() as u64 + 1;
+        if out.len() + 1 < parts && acc * parts as u64 >= total * k {
+            out.push(start..i + 1);
+            start = i + 1;
+        }
+    }
+    if start < range.end || out.is_empty() {
+        out.push(start..range.end);
+    }
+    out
 }
 
 /// One `segp` level: `m` input slots, `l` a slice, `slices` threads.
@@ -169,6 +212,17 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The planner's cost for `jobs` jobs over one sort, in mixed G1 additions.
+    pub fn cost(&self, g: Group, jobs: usize) -> f64 {
+        let per = match g {
+            Group::G1 => 1.0,
+            Group::G2 => G2_PER_G1,
+        };
+        let one = f64::from(self.e) * (1.0 + SORT_PER_ENTRY)
+            + 2.0 * ADD_PER_MADD * f64::from(self.nw) * f64::from(self.nb);
+        per * one * jobs as f64
+    }
+
     pub fn keys(&self) -> u32 {
         self.nw * self.nb
     }
@@ -671,6 +725,35 @@ fn horner<P: snarkrs_field::CurveGroup>(pts: &[P], c: u32) -> P {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_covers_the_range_in_equal_digit_parts() {
+        let bits: Vec<u8> = (0..1000)
+            .map(|i| if i % 10 == 0 { 254 } else { 1 })
+            .collect();
+        let sb = ScalarBits {
+            full: 100,
+            bits: &bits,
+            off: 0,
+        };
+        for parts in [1, 2, 3, 7, 1100] {
+            let r = cut(&sb, 50..1000, 13, parts);
+            assert!(r.len() <= parts, "{parts}");
+            if parts <= 7 {
+                assert_eq!(r.len(), parts);
+            }
+            assert_eq!(r[0].start, 50);
+            assert_eq!(r.last().unwrap().end, 1000);
+            for w in r.windows(2) {
+                assert_eq!(w[0].end, w[1].start);
+            }
+            assert!(r.iter().all(|x| !x.is_empty()));
+        }
+        // The full-width head weighs more, so the first of two parts is the shorter.
+        let r = cut(&sb, 0..1000, 13, 2);
+        assert!(r[0].len() < r[1].len(), "{r:?}");
+        assert_eq!(cut(&sb, 7..8, 13, 4), vec![7..8]);
+    }
 
     #[test]
     fn digit_bound_counts_the_carry_window() {

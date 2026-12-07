@@ -9,7 +9,8 @@
 //! `bls_zkey_take` / `bls_wtns_take`, `bls_prepare` and `bls_prove`. `bls_selftest` runs the
 //! emitted field and point code against the CPU oracle on the live device, and
 //! `bls_prove_trace` returns the deterministic trace, which a laptop and a phone must agree
-//! on byte for byte.
+//! on byte for byte. `bls_verify` checks a proof in snarkjs' shapes and `bls_unload` drops
+//! a circuit between circuits.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -214,6 +215,36 @@ pub async fn bls_prepare() -> Result<String, JsError> {
     Ok(out)
 }
 
+/// Drops the key, the witness and the device buffers, between circuits, as
+/// [`crate::wasm::unload`] does for BN254. The device and the compiled modules stay.
+#[wasm_bindgen]
+pub fn bls_unload() -> Result<(), JsError> {
+    with_state(|s| {
+        if s.busy {
+            return Err(JsError::new("a BLS12-381 proof is running"));
+        }
+        s.pk = None;
+        s.circuit = None;
+        s.witness = None;
+        Ok(())
+    })
+}
+
+/// Our verifier over a BLS12-381 proof in snarkjs' shapes (the page checks snarkjs' proof
+/// with it), as [`crate::wasm::verify`]: `false` only for a failed pairing, malformed or
+/// mismatched input throws.
+#[wasm_bindgen]
+pub fn bls_verify(vkey_json: &str, public_json: &str, proof_json: &str) -> Result<bool, JsError> {
+    let vk = snarkrs_formats::VerifyingKeyOf::<Bls12_381>::from_json_str(vkey_json).map_err(js)?;
+    let public = json::public_from_str_of::<Fr>(public_json).map_err(js)?;
+    let proof = json::proof_from_str_of::<Bls12_381>(proof_json).map_err(js)?;
+    match snarkrs_groth16::verify::verify(&vk, &public, &proof) {
+        Ok(()) => Ok(true),
+        Err(snarkrs_groth16::verify::VerifyError::PairingFailed) => Ok(false),
+        Err(e) => Err(js(e)),
+    }
+}
+
 /// The circuit and witness for one proof, with the worker marked busy until [`Busy`] drops.
 struct Busy;
 
@@ -327,6 +358,21 @@ pub async fn bls_selftest(random: Option<u32>) -> Result<String, JsError> {
         .await
         .map_err(js)?;
     Ok(r.to_json())
+}
+
+/// The browser's `G16_BLS_PROFILE=1`: while on, every submission of a proof adds a line
+/// (what it ran, its wall time) for [`bls_take_profile`].
+#[wasm_bindgen]
+pub fn bls_set_profile(on: bool) {
+    crate::bls12_381::backend::browser_profile::ON.with(|o| o.set(on));
+}
+
+/// The profile lines since the last call, one per line.
+#[wasm_bindgen]
+pub fn bls_take_profile() -> String {
+    crate::bls12_381::backend::browser_profile::LINES
+        .with(|l| std::mem::take(&mut *l.borrow_mut()))
+        .join("\n")
 }
 
 /// `crypto.getRandomValues` as an `ark_std` RNG, as [`crate::wasm`] has it.

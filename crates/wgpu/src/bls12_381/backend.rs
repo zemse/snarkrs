@@ -11,7 +11,9 @@
 //! their own; B-in-G2 its own when it runs on the device), each sealed and read back on
 //! its own, so a submission macOS cuts short under load is the only thing run again.
 //! Every submission is idempotent: it clears or fully rewrites everything it reads that an
-//! earlier attempt could have left half written.
+//! earlier attempt could have left half written. In a browser a piece over
+//! `msm::SUBMIT_MADDS` is cut into several submissions first, since Chrome loses the
+//! device on a kill rather than letting it be retried.
 //!
 //! # B in G2
 //!
@@ -34,8 +36,8 @@ use snarkrs_groth16::{HPolyOf, MsmOutputsOf, ProveError, StageTimings};
 use super::gen;
 use super::h::{encode_to_std, fr_buffer, witness_bytes, HTables};
 use super::msm::{
-    encode_piece, horner_g1, horner_g2, pt_bytes, readback_bytes, witness_bits, BaseSet, PieceJob,
-    Plan, ScalarBits, Scalars, Scratch,
+    cut, encode_piece, horner_g1, horner_g2, pt_bytes, readback_bytes, witness_bits, BaseSet,
+    PieceJob, Plan, ScalarBits, Scalars, Scratch,
 };
 use super::pipes::{self, Module, Params, Steps};
 use crate::device::{bad, WgpuBackend};
@@ -244,6 +246,7 @@ impl BlsWgpuProver {
             cpu_g2,
             state: Mutex::new(state),
             prepare_us: start.elapsed().as_micros() as u64,
+            #[cfg(not(target_arch = "wasm32"))]
             g2_share: std::sync::atomic::AtomicU64::new(
                 g2_pin().unwrap_or(G2_SHARE_START).to_bits(),
             ),
@@ -331,15 +334,19 @@ pub struct BlsWgpuCircuit {
     prepare_us: u64,
     /// Share of B in G2 the device takes (its tail) when the CPU pool runs the rest, as
     /// `f64` bits; steered after each proof towards both finishing together.
+    #[cfg(not(target_arch = "wasm32"))]
     g2_share: std::sync::atomic::AtomicU64,
 }
 
 /// Where the steered share starts: B in G2 on this M2 Max's device is about 0.6 of the
 /// CPU pool's time, and the device has about four fifths of a proof of its own first.
+#[cfg(not(target_arch = "wasm32"))]
 const G2_SHARE_START: f64 = 0.15;
 /// Least nonzero share: below it the device's fixed cost of a G2 sort outweighs the work.
+#[cfg(not(target_arch = "wasm32"))]
 const G2_SHARE_MIN: f64 = 0.05;
 /// Most of B in G2 the device is ever given.
+#[cfg(not(target_arch = "wasm32"))]
 const G2_SHARE_MAX: f64 = 0.6;
 
 /// `G16_BLS_G2_SHARE` in thousandths, pinning the share.
@@ -462,11 +469,11 @@ impl BlsWgpuCircuit {
         }
         t.ntt_us += start.elapsed().as_micros() as u64;
         if profile() {
-            eprintln!(
+            profile_line(format!(
                 "bls-wgpu stages 0-4 n {}: {:.2} ms",
                 self.n,
                 start.elapsed().as_secs_f64() * 1e3
-            );
+            ));
         }
         Ok(HPolyOf::Device {
             tag: NAME,
@@ -597,7 +604,21 @@ impl BlsWgpuCircuit {
         let mut need_std = true;
         for grp in &groups {
             let set0 = grp.jobs[0].1;
-            for (ci, local) in set0.pieces(grp.range.clone()) {
+            let mut subs = Vec::new();
+            for (ci, whole) in set0.pieces(grp.range.clone()) {
+                let cs = set0.chunks[ci].start;
+                let Some(budget) = submit_budget() else {
+                    subs.push((ci, whole));
+                    continue;
+                };
+                let range = cs + whole.start..cs + whole.end;
+                let plan = Plan::choose(&grp.bits.histogram(range.clone()), grp.group, limit)?;
+                let parts = (plan.cost(grp.group, grp.jobs.len()) / budget).ceil() as usize;
+                for r in cut(&grp.bits, range, plan.c, parts) {
+                    subs.push((ci, r.start - cs..r.end - cs));
+                }
+            }
+            for (ci, local) in subs {
                 let chunk_start = set0.chunks[ci].start;
                 let gstart = chunk_start + local.start;
                 let len = local.len();
@@ -671,7 +692,7 @@ impl BlsWgpuCircuit {
                     *b2_us += piece_start.elapsed().as_micros() as u64;
                 }
                 if profile() {
-                    eprintln!(
+                    profile_line(format!(
                         "bls-wgpu msm {:?} x{} len {len} c {} e {} l0 {} slices {} levels {}+{} groups {}: {:.2} ms",
                         grp.jobs.iter().map(|j| j.0).collect::<Vec<_>>(),
                         grp.jobs.len(),
@@ -683,7 +704,7 @@ impl BlsWgpuCircuit {
                         plan.window_levels.len(),
                         plan.groups,
                         piece_start.elapsed().as_secs_f64() * 1e3
-                    );
+                    ));
                 }
                 for (k, (o, _, _)) in grp.jobs.iter().enumerate() {
                     let b = &bytes[(k as u64 * rb) as usize..((k as u64 + 1) * rb) as usize];
@@ -727,10 +748,56 @@ impl BlsWgpuCircuit {
     }
 }
 
+/// The work one MSM submission may hold, in [`Plan::cost`]'s units: a piece over it is
+/// [`cut`] into that many. [`super::msm::SUBMIT_MADDS`] in a browser, where a killed
+/// submission loses the device; natively none, since the seal catches a kill and the piece
+/// runs again, unless `G16_BLS_SUBMIT` (millions) sets one.
+#[cfg(not(target_arch = "wasm32"))]
+fn submit_budget() -> Option<f64> {
+    std::env::var("G16_BLS_SUBMIT")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|m| *m > 0.0)
+        .map(|m| m * 1e6)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn submit_budget() -> Option<f64> {
+    Some(super::msm::SUBMIT_MADDS)
+}
+
 /// `G16_BLS_PROFILE=1`: one line per submission on stderr.
+#[cfg(not(target_arch = "wasm32"))]
 fn profile() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("G16_BLS_PROFILE").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn profile_line(line: String) {
+    eprintln!("{line}");
+}
+
+/// The browser's `G16_BLS_PROFILE`, which has no environment: `bls_set_profile` turns it
+/// on and `bls_take_profile` drains the lines.
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod browser_profile {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn profile() -> bool {
+    browser_profile::ON.with(|o| o.get())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn profile_line(line: String) {
+    browser_profile::LINES.with(|l| l.borrow_mut().push(line));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -838,12 +905,12 @@ impl BlsWgpuCircuit {
             x => x,
         };
         if profile() {
-            eprintln!(
+            profile_line(format!(
                 "bls-wgpu B-G2 share {share:.3}: cpu {:.1} ms, device {:.1} ms (B-G2 {:.1}) -> {next:.3}",
                 cpu * 1e3,
                 gpu * 1e3,
                 gpu_b2 * 1e3
-            );
+            ));
         }
         self.g2_share.store(next.to_bits(), Ordering::Relaxed);
     }
