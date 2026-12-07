@@ -1,4 +1,5 @@
-//! The solver: gnark's `constraint/bn254/solver.go` over a [`GnarkR1cs`], level by level.
+//! The solver: gnark's `constraint/{bn254,bls12-381}/solver.go` over a [`GnarkR1csOf`],
+//! level by level.
 //!
 //! What gnark decides per term at run time (is this wire solved yet?) the reader already
 //! decided once, so a level here is straight-line arithmetic: accumulate L, R and O into
@@ -6,12 +7,11 @@
 //! record A and B. Every value is exact field arithmetic, so a different evaluation order
 //! gives the same bits.
 
-use crate::hints::Hint;
+use crate::hints::HintOf;
 use crate::r1cs::{gnark_text, uvarint, Op, CONSTANT};
-use crate::{GnarkR1cs, Solution, SolveError};
+use crate::{GnarkR1csOf, RawOps, SolutionOf, SolveError, SolverField};
 use rayon::prelude::*;
-use snarkrs_field::raw::RawFr;
-use snarkrs_field::{Field, Fr, Zero};
+use snarkrs_field::Fr;
 use std::collections::BTreeMap;
 
 /// A level shorter than this runs on the calling thread. Measured on SP1's circuit, where
@@ -25,18 +25,21 @@ const PAR_LEVEL: usize = 128;
 const MIN_TASK: usize = 8;
 const TASKS_PER_THREAD: usize = 32;
 
-/// Solves gnark R1CS files, with a registry of hints by gnark's hint ID.
-pub struct Solver {
-    hints: BTreeMap<u32, (String, Box<Hint>)>,
+/// A BN254 [`SolverOf`].
+pub type Solver = SolverOf<Fr>;
+
+/// Solves gnark R1CS files over `F`, with a registry of hints by gnark's hint ID.
+pub struct SolverOf<F: SolverField> {
+    hints: BTreeMap<u32, (String, Box<HintOf<F>>)>,
 }
 
-impl Default for Solver {
+impl<F: SolverField> Default for SolverOf<F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Solver {
+impl<F: SolverField> SolverOf<F> {
     /// A solver with gnark's standard hints registered: `bits.nBits`, `bits.ithBit`,
     /// `bits.nTrits` and `solver.InvZeroHint`.
     pub fn new() -> Self {
@@ -57,7 +60,7 @@ impl Solver {
     pub fn register(
         &mut self,
         name: &str,
-        f: impl Fn(&[Fr], &mut [Fr]) -> Result<(), String> + Send + Sync + 'static,
+        f: impl Fn(&[F], &mut [F]) -> Result<(), String> + Send + Sync + 'static,
     ) -> &mut Self {
         self.register_id(crate::hint_id(name), name, f)
     }
@@ -68,7 +71,7 @@ impl Solver {
         &mut self,
         id: u32,
         name: &str,
-        f: impl Fn(&[Fr], &mut [Fr]) -> Result<(), String> + Send + Sync + 'static,
+        f: impl Fn(&[F], &mut [F]) -> Result<(), String> + Send + Sync + 'static,
     ) -> &mut Self {
         self.hints.insert(id, (name.to_owned(), Box::new(f)));
         self
@@ -82,11 +85,11 @@ impl Solver {
     /// `secret`, in wire order, as gnark's `witness.Vector()` holds them.
     pub fn solve(
         &self,
-        r1cs: &GnarkR1cs,
-        public: &[Fr],
-        secret: &[Fr],
-    ) -> Result<Solution, SolveError> {
-        let mut s = Solution {
+        r1cs: &GnarkR1csOf<F>,
+        public: &[F],
+        secret: &[F],
+    ) -> Result<SolutionOf<F>, SolveError> {
+        let mut s = SolutionOf {
             w: zeroed(r1cs.nb_wires()),
             a: zeroed(r1cs.nb_constraints()),
             b: zeroed(r1cs.nb_constraints()),
@@ -100,12 +103,12 @@ impl Solver {
     /// in do not matter. On an error they hold a partial solve.
     pub fn solve_into(
         &self,
-        r1cs: &GnarkR1cs,
-        public: &[Fr],
-        secret: &[Fr],
-        w: &mut [Fr],
-        a: &mut [Fr],
-        b: &mut [Fr],
+        r1cs: &GnarkR1csOf<F>,
+        public: &[F],
+        secret: &[F],
+        w: &mut [F],
+        a: &mut [F],
+        b: &mut [F],
     ) -> Result<(), SolveError> {
         let (n_public, n_secret) = (r1cs.nb_public() - 1, r1cs.nb_secret());
         if public.len() != n_public || secret.len() != n_secret {
@@ -140,7 +143,7 @@ impl Solver {
             return Err(SolveError::MissingHints(missing));
         }
 
-        w[0] = Fr::from(1u64);
+        w[0] = F::from(1u64);
         w[1..1 + n_public].copy_from_slice(public);
         w[1 + n_public..1 + n_public + n_secret].copy_from_slice(secret);
 
@@ -175,17 +178,17 @@ impl Solver {
 
 /// A zeroed vector of field elements straight from the allocator, which hands back pages
 /// the OS has already zeroed rather than writing every byte again.
-fn zeroed(n: usize) -> Vec<Fr> {
+fn zeroed<F: SolverField>(n: usize) -> Vec<F> {
     if n == 0 {
         return Vec::new();
     }
-    let layout = std::alloc::Layout::array::<Fr>(n).expect("solution size overflows");
-    // SAFETY: `layout` has a non-zero size. All-zero bytes are a valid `Fr`: its only
-    // field is a `[u64; 4]` of Montgomery limbs (plus a zero-sized marker), and zero limbs
-    // are the zero element. The pointer comes from the global allocator with the layout
-    // `Vec<Fr>` itself uses for capacity `n`, so the `Vec` may own and free it.
+    let layout = std::alloc::Layout::array::<F>(n).expect("solution size overflows");
+    // SAFETY: `layout` has a non-zero size. All-zero bytes are a valid `F`, either curve's
+    // `Fr`: its only field is a `[u64; 4]` of Montgomery limbs (plus a zero-sized marker),
+    // and zero limbs are the zero element. The pointer comes from the global allocator with
+    // the layout `Vec<F>` itself uses for capacity `n`, so the `Vec` may own and free it.
     unsafe {
-        let p = std::alloc::alloc_zeroed(layout) as *mut Fr;
+        let p = std::alloc::alloc_zeroed(layout) as *mut F;
         if p.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
@@ -196,19 +199,26 @@ fn zeroed(n: usize) -> Vec<Fr> {
 /// A slice the tasks of one level share. Each slot is written by one instruction only,
 /// which is no other instruction of that level's to read, so no two threads ever touch one
 /// slot unless both only read it: [`GnarkR1cs`]' reader proved that of the file.
-#[derive(Clone, Copy)]
-struct Shared {
-    ptr: *mut Fr,
+struct Shared<F> {
+    ptr: *mut F,
     #[cfg(debug_assertions)]
     len: usize,
 }
 
-// SAFETY: see the type's documentation; the accesses are disjoint by construction.
-unsafe impl Send for Shared {}
-unsafe impl Sync for Shared {}
+impl<F> Clone for Shared<F> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
 
-impl Shared {
-    fn new(s: &mut [Fr]) -> Self {
+impl<F> Copy for Shared<F> {}
+
+// SAFETY: see the type's documentation; the accesses are disjoint by construction.
+unsafe impl<F: Send> Send for Shared<F> {}
+unsafe impl<F: Sync> Sync for Shared<F> {}
+
+impl<F: Copy> Shared<F> {
+    fn new(s: &mut [F]) -> Self {
         Self {
             ptr: s.as_mut_ptr(),
             #[cfg(debug_assertions)]
@@ -219,7 +229,7 @@ impl Shared {
     /// # Safety
     /// `i` is in range and not being written by another thread.
     #[inline(always)]
-    unsafe fn get(&self, i: usize) -> Fr {
+    unsafe fn get(&self, i: usize) -> F {
         #[cfg(debug_assertions)]
         assert!(i < self.len);
         *self.ptr.add(i)
@@ -228,22 +238,22 @@ impl Shared {
     /// # Safety
     /// `i` is in range and no other thread reads or writes it meanwhile.
     #[inline(always)]
-    unsafe fn set(&self, i: usize, v: Fr) {
+    unsafe fn set(&self, i: usize, v: F) {
         #[cfg(debug_assertions)]
         assert!(i < self.len);
         *self.ptr.add(i) = v;
     }
 }
 
-struct Run<'a> {
-    r1cs: &'a GnarkR1cs,
-    hints: &'a BTreeMap<u32, (String, Box<Hint>)>,
-    w: Shared,
-    a: Shared,
-    b: Shared,
+struct Run<'a, F: SolverField> {
+    r1cs: &'a GnarkR1csOf<F>,
+    hints: &'a BTreeMap<u32, (String, Box<HintOf<F>>)>,
+    w: Shared<F>,
+    a: Shared<F>,
+    b: Shared<F>,
 }
 
-impl Run<'_> {
+impl<F: SolverField> Run<'_, F> {
     fn ops(&self, ops: &[Op]) -> Result<(), SolveError> {
         for op in ops {
             if op.solve == Op::HINT {
@@ -261,8 +271,8 @@ impl Run<'_> {
     /// `c` and `wire` are in range and `wire` is solved, as the reader proved of every term
     /// it handed the solver.
     #[inline(always)]
-    unsafe fn accumulate(&self, acc: &mut RawFr, c: u32, wire: u32) {
-        let x = || RawFr::from_fr(&self.w.get(wire as usize));
+    unsafe fn accumulate(&self, acc: &mut F::Raw, c: u32, wire: u32) {
+        let x = || self.w.get(wire as usize).to_raw();
         match c {
             0 => {}
             1 => *acc = acc.add(x()),
@@ -272,7 +282,7 @@ impl Run<'_> {
             }
             3 => *acc = acc.sub(x()),
             _ => {
-                let k = RawFr::from_fr(self.r1cs.coefficients.get_unchecked(c as usize));
+                let k = self.r1cs.coefficients.get_unchecked(c as usize).to_raw();
                 *acc = acc.add(k.mul(x()))
             }
         }
@@ -290,7 +300,7 @@ impl Run<'_> {
         let end = end_r + 2 * no;
         let skip = op.solve as usize;
         let mut unknown = (0, 0);
-        let mut v = [RawFr::ZERO; 3];
+        let mut v = [F::Raw::ZERO; 3];
         let mut k = 4;
         for (side, until) in [(0, end_l), (1, end_r), (2, end)] {
             while k < until {
@@ -304,13 +314,17 @@ impl Run<'_> {
                 k += 2;
             }
         }
-        let [mut a, mut b, mut c] = v.map(RawFr::to_fr);
-        let unsatisfied = |a: &Fr, b: &Fr, c: &Fr| SolveError::Unsatisfied {
+        // ark's multiply through the concrete impl: called through the generic `Mul` it is
+        // not inlined into this loop (5% on SP1's solve), and the raw layer's is 3% slower
+        // here than ark's inlined one.
+        let mul = <F as SolverField>::field_mul;
+        let [mut a, mut b, mut c] = v.map(F::from_raw);
+        let unsatisfied = |a: &F, b: &F, c: &F| SolveError::Unsatisfied {
             constraint: op.constraint as usize,
             message: format!("{} ⋅ {} != {}", gnark_text(a), gnark_text(b), gnark_text(c)),
         };
         if skip == 0 {
-            if a * b != c {
+            if mul(a, b) != c {
                 return Err(unsatisfied(&a, &b, &c));
             }
         } else {
@@ -320,9 +334,9 @@ impl Run<'_> {
                     if !c.is_zero() {
                         return Err(unsatisfied(&a, &b, &c));
                     }
-                    Fr::zero()
+                    F::zero()
                 } else {
-                    let t = c * b.inverse().unwrap() - a;
+                    let t = mul(c, b.inverse().unwrap()) - a;
                     a += t;
                     t
                 }
@@ -331,14 +345,14 @@ impl Run<'_> {
                     if !c.is_zero() {
                         return Err(unsatisfied(&a, &b, &c));
                     }
-                    Fr::zero()
+                    F::zero()
                 } else {
-                    let t = c * a.inverse().unwrap() - b;
+                    let t = mul(c, a.inverse().unwrap()) - b;
                     b += t;
                     t
                 }
             } else {
-                let t = a * b - c;
+                let t = mul(a, b) - c;
                 c += t;
                 t
             };
@@ -346,7 +360,7 @@ impl Run<'_> {
             let wire = match unknown.0 {
                 1 => term,
                 3 => -term,
-                id => term * self.r1cs.coefficient_inverses[id as usize],
+                id => mul(term, self.r1cs.coefficient_inverses[id as usize]),
             };
             // SAFETY: the reader gave this wire to this instruction alone.
             unsafe { self.w.set(unknown.1 as usize, wire) };
@@ -376,20 +390,20 @@ impl Run<'_> {
         let mut j = 3;
         for _ in 0..n_inputs {
             let n = cd[j] as usize;
-            let mut v = RawFr::ZERO;
+            let mut v = F::Raw::ZERO;
             for &[c, wire] in cd[j + 1..j + 1 + 2 * n].as_chunks::<2>().0 {
                 if wire == CONSTANT {
-                    v = v.add(RawFr::from_fr(&self.r1cs.coefficients[c as usize]));
+                    v = v.add(self.r1cs.coefficients[c as usize].to_raw());
                 } else {
                     // SAFETY: as for an R1C term; a zero coefficient's wire is not read.
                     unsafe { self.accumulate(&mut v, c, wire) };
                 }
             }
-            inputs.push(v.to_fr());
+            inputs.push(F::from_raw(v));
             j += 1 + 2 * n;
         }
         let (from, to) = (cd[j] as usize, cd[j + 1] as usize);
-        let mut outputs = vec![Fr::zero(); to - from];
+        let mut outputs = vec![F::zero(); to - from];
         let (name, f) = &self.hints[&id];
         f(&inputs, &mut outputs).map_err(|message| SolveError::Hint {
             id,

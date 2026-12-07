@@ -1,7 +1,9 @@
-//! Reading a gnark v0.14 BN254 R1CS, and the one pass over it that fixes, before any
-//! witness exists, everything the solver would otherwise find out per term.
+//! Reading a gnark v0.14 R1CS over BN254's or BLS12-381's scalar field, and the one pass
+//! over it that fixes, before any witness exists, everything the solver would otherwise find
+//! out per term.
 //!
-//! The file is what `cs.WriteTo` writes (`constraint/bn254/marshal.go`): a u64 length, the
+//! The file is what `cs.WriteTo` writes (`constraint/{bn254,bls12-381}/marshal.go`): a u64
+//! length, the
 //! gnark version as three u64s, then `System.ToBytes` (`constraint/marshal.go`) and the
 //! coefficient table. `System.ToBytes` is a header of four section lengths, then the levels
 //! and the four instruction columns (both intcomp streams, see [`crate::intcomp`]), the
@@ -16,8 +18,9 @@
 use crate::cbor;
 use crate::intcomp;
 use crate::ReadError;
+use crate::SolverField;
 use rayon::prelude::*;
-use snarkrs_field::{BigInteger, Fr, PrimeField, Zero};
+use snarkrs_field::{BigInteger, Fr, PrimeField};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -45,9 +48,6 @@ const TAG_BASE: u64 = 5309735;
 const TAG_HINT: u64 = TAG_BASE;
 const TAG_R1C: u64 = TAG_BASE + 1;
 const TAG_GROTH16_COMMITMENTS: u64 = TAG_BASE + 2;
-
-/// `ScalarField` as gnark writes it: BN254's r in lowercase hex.
-const BN254_R_HEX: &str = "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001";
 
 /// `constraint.SystemR1CS`.
 const SYSTEM_R1CS: u64 = 1;
@@ -80,7 +80,10 @@ impl Op {
     pub const HINT: u32 = u32::MAX;
 }
 
-/// A gnark v0.14 BN254 R1CS, checked and ready to solve.
+/// A BN254 [`GnarkR1csOf`].
+pub type GnarkR1cs = GnarkR1csOf<Fr>;
+
+/// A gnark v0.14 R1CS over the scalar field `F`, checked and ready to solve.
 ///
 /// Reading it proves what the solver's hot loop then takes for granted: every instruction's
 /// calldata lies inside the calldata and parses as its blueprint's layout, every coefficient
@@ -88,16 +91,16 @@ impl Op {
 /// one unknown wire and a constraint index of its own, no instruction reads a wire solved in
 /// its own level or later, and every wire is solved exactly once. That is also what makes
 /// it sound to solve a level's instructions in parallel over one wire vector.
-pub struct GnarkR1cs {
+pub struct GnarkR1csOf<F> {
     version: (u64, u64, u64),
     public_names: Vec<String>,
     secret_names: Vec<String>,
     n_internal: usize,
     n_constraints: usize,
     hint_dependencies: BTreeMap<u32, String>,
-    pub(crate) coefficients: Vec<Fr>,
+    pub(crate) coefficients: Vec<F>,
     /// `1 / coefficients[i]`, 0 for 0, which is what gnark's `Div` gives.
-    pub(crate) coefficient_inverses: Vec<Fr>,
+    pub(crate) coefficient_inverses: Vec<F>,
     pub(crate) calldata: Calldata,
     pub(crate) ops: Vec<Op>,
     /// Level `l` is `ops[level_ptr[l]..level_ptr[l + 1]]`.
@@ -106,7 +109,7 @@ pub struct GnarkR1cs {
     pub(crate) hint_ids: Vec<u32>,
 }
 
-impl GnarkR1cs {
+impl<F: SolverField> GnarkR1csOf<F> {
     /// Read a file `cs.WriteTo` wrote. The file is mapped to parse it, and only the
     /// calldata section stays mapped once it is read.
     #[cfg(not(target_family = "wasm"))]
@@ -259,23 +262,23 @@ pub(crate) unsafe fn uvarint(bytes: &[u8], pos: &mut usize) -> u32 {
 }
 
 /// Everything [`parse`] reads but the calldata, which the caller keeps its own way.
-struct Parsed {
+struct Parsed<F> {
     version: (u64, u64, u64),
     public_names: Vec<String>,
     secret_names: Vec<String>,
     n_internal: usize,
     n_constraints: usize,
     hint_dependencies: BTreeMap<u32, String>,
-    coefficients: Vec<Fr>,
-    coefficient_inverses: Vec<Fr>,
+    coefficients: Vec<F>,
+    coefficient_inverses: Vec<F>,
     ops: Vec<Op>,
     level_ptr: Vec<usize>,
     hint_ids: Vec<u32>,
 }
 
-impl Parsed {
-    fn with(self, calldata: Calldata) -> GnarkR1cs {
-        GnarkR1cs {
+impl<F> Parsed<F> {
+    fn with(self, calldata: Calldata) -> GnarkR1csOf<F> {
+        GnarkR1csOf {
             version: self.version,
             public_names: self.public_names,
             secret_names: self.secret_names,
@@ -293,7 +296,7 @@ impl Parsed {
 }
 
 /// Parse and check a file: it, and where in `bytes` its calldata uvarints are.
-fn parse(bytes: &[u8]) -> Result<(Parsed, std::ops::Range<usize>), ReadError> {
+fn parse<F: SolverField>(bytes: &[u8]) -> Result<(Parsed<F>, std::ops::Range<usize>), ReadError> {
     let mut c = Bytes::new(bytes, "file header");
     let total = c.u64()?;
     let version = (c.u64()?, c.u64()?, c.u64()?);
@@ -316,7 +319,6 @@ fn parse(bytes: &[u8]) -> Result<(Parsed, std::ops::Range<usize>), ReadError> {
     let instructions = s.take(lens[1])?;
     let calldata = s.take(lens[2])?;
     let body = s.take(lens[3])?;
-    let coefficients = read_coefficients(s.rest())?;
 
     // The calldata count bounds the other sections: an instruction takes one value of
     // calldata at least, and a level entry is an instruction.
@@ -325,7 +327,7 @@ fn parse(bytes: &[u8]) -> Result<(Parsed, std::ops::Range<usize>), ReadError> {
     // The body is the longest of these by far, and the calldata index wants the
     // instructions, so the index runs after them and beside the body.
     let (system, (levels, indexed)) = rayon::join(
-        || read_body(body),
+        || read_body::<F>(body),
         || {
             rayon::join(
                 || read_levels(levels, max_instructions),
@@ -338,6 +340,9 @@ fn parse(bytes: &[u8]) -> Result<(Parsed, std::ops::Range<usize>), ReadError> {
         },
     );
     let (system, levels, (instructions, offsets)) = (system?, levels?, indexed?);
+    // After the body, which names the field: a file over the other curve's field is refused
+    // as that, not as a table of out-of-range coefficients.
+    let coefficients = read_coefficients(s.rest())?;
 
     let header_version = format!("{}.{}.{}", version.0, version.1, version.2);
     if system.gnark_version.trim_start_matches('v') != header_version {
@@ -379,11 +384,11 @@ struct System {
     hint_dependencies: BTreeMap<u32, String>,
 }
 
-fn read_body(body: &[u8]) -> Result<System, ReadError> {
-    read_body_inner(body).map_err(|e| ReadError::malformed("body", e))
+fn read_body<F: SolverField>(body: &[u8]) -> Result<System, ReadError> {
+    read_body_inner::<F>(body).map_err(|e| ReadError::malformed("body", e))
 }
 
-fn read_body_inner(body: &[u8]) -> Result<System, String> {
+fn read_body_inner<F: SolverField>(body: &[u8]) -> Result<System, String> {
     let mut r = cbor::Reader::new(body);
     let n = r.map_or_null("body")?.ok_or("body is null")?;
     let mut gnark_version = None;
@@ -468,8 +473,8 @@ fn read_body_inner(body: &[u8]) -> Result<System, String> {
     }
     let missing = |f: &str| format!("no {f}");
     let scalar_field = scalar_field.ok_or_else(|| missing("ScalarField"))?;
-    if scalar_field != BN254_R_HEX {
-        return Err(format!("scalar field {scalar_field} is not BN254's"));
+    if scalar_field != F::R_HEX {
+        return Err(format!("scalar field {scalar_field} is not {}'s", F::NAME));
     }
     if system_type.ok_or_else(|| missing("Type"))? != SYSTEM_R1CS {
         return Err("not an R1CS (a PLONK constraint system?)".into());
@@ -526,7 +531,7 @@ fn split_count<'a>(section: &'a [u8], what: &'static str) -> Result<(u64, &'a [u
     Ok((c.u64()?, c.rest()))
 }
 
-fn read_coefficients(bytes: &[u8]) -> Result<Vec<Fr>, ReadError> {
+fn read_coefficients<F: SolverField>(bytes: &[u8]) -> Result<Vec<F>, ReadError> {
     let (n, table) = split_count(bytes, "coefficient table")?;
     if table.len() as u64 != n.saturating_mul(32) {
         return Err(ReadError::malformed(
@@ -543,24 +548,24 @@ fn read_coefficients(bytes: &[u8]) -> Result<Vec<Fr>, ReadError> {
                 u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap())
             });
             let big = ark_ff::BigInt::new(limbs);
-            if big >= Fr::MODULUS {
+            if big >= F::MODULUS {
                 return Err(ReadError::malformed(
                     "coefficient table",
                     "a coefficient is not below r",
                 ));
             }
-            Ok(Fr::new_unchecked(big))
+            Ok(F::from_montgomery(big))
         })
         .collect::<Result<Vec<_>, _>>()?;
     // gnark's table always opens with these five (`newCoeffTable`), and its solver treats
     // IDs 0 to 3 as these values whatever the table holds. Requiring them makes the two
     // readings agree, so the solver may compute a term either way.
     let fixed = [
-        Fr::zero(),
-        Fr::from(1u64),
-        Fr::from(2u64),
-        -Fr::from(1u64),
-        -Fr::from(2u64),
+        F::zero(),
+        F::from(1u64),
+        F::from(2u64),
+        -F::from(1u64),
+        -F::from(2u64),
     ];
     if coefficients.len() < 5 || coefficients[..5] != fixed {
         return Err(ReadError::malformed(
@@ -842,14 +847,14 @@ impl Iterator for Values<'_> {
 /// The static solve: run every level once without values, tracking only which wires are
 /// known, and keep what that decides. `stamp[w]` is 0 for an input, `l + 1` for a wire
 /// solved at level `l`, and `UNSOLVED` until then.
-fn compile(
+fn compile<F: SolverField>(
     version: (u64, u64, u64),
     system: System,
-    coefficients: Vec<Fr>,
+    coefficients: Vec<F>,
     calldata: &Indexed,
     levels: Vec<Vec<u32>>,
     instructions: &Instructions,
-) -> Result<Parsed, ReadError> {
+) -> Result<Parsed<F>, ReadError> {
     const UNSOLVED: u32 = u32::MAX;
     let malformed = |reason: String| ReadError::malformed("instructions", reason);
 
@@ -1099,7 +1104,7 @@ pub(crate) fn hint_layout(cd: &[u32]) -> Option<(usize, u32, u32)> {
 
 /// Decimal, as gnark's `fr.Element.Text(10)` prints it: an element whose negation is at
 /// most 65535 prints as that negation with a minus sign.
-pub(crate) fn gnark_text(x: &Fr) -> String {
+pub(crate) fn gnark_text<F: PrimeField<BigInt = ark_ff::BigInt<4>>>(x: &F) -> String {
     let neg = (-*x).into_bigint();
     if !x.is_zero() && neg.0[1..].iter().all(|&l| l == 0) && neg.0[0] <= 65535 {
         return format!("-{}", neg.0[0]);
@@ -1114,6 +1119,7 @@ pub(crate) fn gnark_text(x: &Fr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snarkrs_field::Zero;
 
     fn uvarints(values: &[u32]) -> (Vec<u8>, Vec<usize>) {
         let (mut bytes, mut at) = (Vec::new(), Vec::new());

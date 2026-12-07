@@ -2,14 +2,17 @@
 //!
 //! A gnark hint is `func(q *big.Int, inputs, outputs []*big.Int) error`, called with each
 //! input linear expression evaluated and reduced, and each output reduced mod r once it
-//! returns. Here the field is always BN254's, so a hint takes and gives `Fr` directly; one
-//! that wants the integer calls `into_bigint`.
+//! returns. Here a hint takes and gives the circuit's scalar field elements directly; one
+//! that wants the integer calls `into_bigint`. The standard ones are generic over the field.
 
-use snarkrs_field::{BigInteger, Field, Fr, PrimeField, Zero};
+use snarkrs_field::{BigInteger, Fr, PrimeField};
+
+/// A hint over BN254's scalar field.
+pub type Hint = HintOf<Fr>;
 
 /// A hint: the evaluated inputs in, one slot per output wire out (each 0 going in, as
 /// gnark's are), or a message for the error the solve then stops with.
-pub type Hint = dyn Fn(&[Fr], &mut [Fr]) -> Result<(), String> + Send + Sync;
+pub type HintOf<F> = dyn Fn(&[F], &mut [F]) -> Result<(), String> + Send + Sync;
 
 /// gnark's hint ID for a hint function's fully qualified name: its 32-bit FNV-1a
 /// (`solver.GetHintID`).
@@ -30,14 +33,14 @@ pub const ITH_BIT: &str = "github.com/consensys/gnark/std/math/bits.ithBit";
 pub const N_TRITS: &str = "github.com/consensys/gnark/std/math/bits.nTrits";
 pub const INV_ZERO: &str = "github.com/consensys/gnark/constraint/solver.InvZeroHint";
 
-pub(crate) fn register_std(s: &mut crate::Solver) {
+pub(crate) fn register_std<F: crate::SolverField>(s: &mut crate::SolverOf<F>) {
     s.register(N_BITS, n_bits);
     s.register(ITH_BIT, ith_bit);
     s.register(N_TRITS, n_trits);
     s.register(INV_ZERO, inv_zero);
 }
 
-fn one_input(inputs: &[Fr]) -> Result<Fr, String> {
+fn one_input<F: PrimeField>(inputs: &[F]) -> Result<F, String> {
     match inputs {
         [x] => Ok(*x),
         _ => Err(format!("expects 1 input, got {}", inputs.len())),
@@ -45,44 +48,49 @@ fn one_input(inputs: &[Fr]) -> Result<Fr, String> {
 }
 
 /// `bits.nBits`: the low bits of the input, one per output.
-pub fn n_bits(inputs: &[Fr], outputs: &mut [Fr]) -> Result<(), String> {
+pub fn n_bits<F: PrimeField>(inputs: &[F], outputs: &mut [F]) -> Result<(), String> {
     let n = one_input(inputs)?.into_bigint();
+    let bits = 64 * n.as_ref().len();
     for (i, o) in outputs.iter_mut().enumerate() {
-        *o = Fr::from(u64::from(i < 256 && n.get_bit(i)));
+        *o = F::from(u64::from(i < bits && n.get_bit(i)));
     }
     Ok(())
 }
 
 /// `bits.ithBit`: bit `inputs[1]` of `inputs[0]`, 0 when the index is past a u64.
-pub fn ith_bit(inputs: &[Fr], outputs: &mut [Fr]) -> Result<(), String> {
+pub fn ith_bit<F: PrimeField>(inputs: &[F], outputs: &mut [F]) -> Result<(), String> {
     let [n, i] = inputs else {
         return Err(format!("expects 2 inputs, got {}", inputs.len()));
     };
     let (n, i) = (n.into_bigint(), i.into_bigint());
-    let bit = i.0[1..].iter().all(|&l| l == 0) && i.0[0] < 256 && n.get_bit(i.0[0] as usize);
+    let (n, i) = (n.as_ref(), i.as_ref());
+    let bits = 64 * n.len() as u64;
+    let bit = i[1..].iter().all(|&l| l == 0)
+        && i[0] < bits
+        && (n[(i[0] / 64) as usize] >> (i[0] % 64)) & 1 == 1;
     if let Some(o) = outputs.first_mut() {
-        *o = Fr::from(u64::from(bit));
+        *o = F::from(u64::from(bit));
     }
     Ok(())
 }
 
 /// `bits.nTrits`: the low base-3 digits of the input, one per output.
-pub fn n_trits(inputs: &[Fr], outputs: &mut [Fr]) -> Result<(), String> {
+pub fn n_trits<F: PrimeField>(inputs: &[F], outputs: &mut [F]) -> Result<(), String> {
     let mut n = num_bigint::BigUint::from_bytes_le(&one_input(inputs)?.into_bigint().to_bytes_le());
     let three = num_bigint::BigUint::from(3u32);
     for o in outputs.iter_mut() {
         let digit = &n % &three;
-        *o = Fr::from(digit.iter_u64_digits().next().unwrap_or(0));
+        *o = F::from(digit.iter_u64_digits().next().unwrap_or(0));
         n /= &three;
     }
     Ok(())
 }
 
 /// `solver.InvZeroHint`: `1 / x`, or 0 for 0.
-pub fn inv_zero(inputs: &[Fr], outputs: &mut [Fr]) -> Result<(), String> {
+pub fn inv_zero<F: PrimeField>(inputs: &[F], outputs: &mut [F]) -> Result<(), String> {
     let x = one_input(inputs)?;
     if let Some(o) = outputs.first_mut() {
-        *o = x.inverse().unwrap_or_else(Fr::zero);
+        *o = x.inverse().unwrap_or_else(F::zero);
     }
     Ok(())
 }
@@ -90,6 +98,7 @@ pub fn inv_zero(inputs: &[Fr], outputs: &mut [Fr]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snarkrs_field::Zero;
 
     #[test]
     fn ids_are_gnarks() {
