@@ -1,5 +1,5 @@
-//! Groth16 on BN254, byte-compatible with snarkjs: load a `.zkey`, prove on the CPU or a
-//! GPU, verify, and write the `proof.json` and `public.json` snarkjs reads.
+//! Groth16 on BN254 and BLS12-381, byte-compatible with snarkjs: load a `.zkey`, prove on
+//! the CPU or a GPU, verify, and write the `proof.json` and `public.json` snarkjs reads.
 //!
 //! The prover, the verifier, the key and witness formats and the CPU backend are always
 //! compiled. Everything else is a feature, off by default:
@@ -47,6 +47,33 @@
 //!
 //! Swap [`CpuBackend`] for `snarkrs_lib::metal::MetalBackend`, `snarkrs_lib::cuda::CudaBackend` or
 //! `snarkrs_lib::wgpu::WgpuProver` to change where it runs.
+//!
+//! # BLS12-381
+//!
+//! The unsuffixed types are BN254's. [`bls12_381`] names the same types on BLS12-381, which
+//! proves on [`ArkCpuBackend`], plain arkworks on the CPU; the fast engines above are BN254
+//! only. [`formats::probe`] reads which curve a file is on, as snarkjs does, so a caller
+//! that takes either can dispatch on it:
+//!
+//! ```no_run
+//! use snarkrs_lib::{bls12_381, formats::probe, prove, verify, Backend, CurveId, StageTimings};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let zkey = std::path::Path::new("circuit.zkey");
+//! assert_eq!(probe::zkey_curve(zkey)?, CurveId::Bls12_381);
+//! let pk = bls12_381::ProvingKey::load(zkey)?;
+//! let n_public = pk.n_public;
+//! let circuit = bls12_381::CpuBackend::new().prepare(pk)?;
+//!
+//! let w = bls12_381::Witness::load("circuit.wtns".as_ref())?.0;
+//! let mut t = StageTimings::default();
+//! let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut t)?;
+//! verify(&circuit.key().vk, &w[1..=n_public], &proof)?;
+//! snarkrs_lib::json::write_proof_of("proof.json".as_ref(), &proof)?;
+//! snarkrs_lib::json::write_public_of("public.json".as_ref(), &w[1..=n_public])?;
+//! # Ok(())
+//! # }
+//! ```
 
 pub mod json;
 
@@ -71,11 +98,25 @@ pub use snarkrs_witness as witness;
 pub use ark_std::rand;
 
 pub use json::{read_proof, read_public, write_proof, write_public};
-pub use snarkrs_field::Fr;
-pub use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey, ZkeyError};
+pub use snarkrs_field::{Curve, CurveId, Fr};
+pub use snarkrs_formats::{
+    wtns::{Witness, WitnessOf},
+    ProvingKey, ProvingKeyOf, VerifyingKey, VerifyingKeyOf, ZkeyError,
+};
 pub use snarkrs_groth16::{
+    ark_cpu::ArkCpuBackend,
     cpu::CpuBackend,
     prove::prove,
     verify::{verify, VerifyError},
-    Backend, MsmSplit, PreparedCircuit, Proof, ProveError, StageTimings,
+    Backend, Groth16Curve, MsmSplit, PreparedCircuit, Proof, ProofOf, ProveError, StageTimings,
 };
+
+/// BLS12-381's types, named as the crate root names BN254's.
+pub mod bls12_381 {
+    pub use snarkrs_field::bls12_381::{Bls12_381, Fr};
+    pub use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
+    pub use snarkrs_groth16::bls12_381::Proof;
+
+    /// The CPU backend for BLS12-381: plain arkworks, until it has a fast path of its own.
+    pub type CpuBackend = snarkrs_groth16::ark_cpu::ArkCpuBackend<Bls12_381>;
+}
