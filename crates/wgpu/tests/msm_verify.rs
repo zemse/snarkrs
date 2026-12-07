@@ -183,6 +183,10 @@ struct Run<P> {
     widest_run_slices: u32,
     rows: u32,
     spill_slots: u32,
+    /// Wall time of the one submission holding the sort and the point stage, from submit
+    /// to the device going idle: what a proof pays, without the harness's allocations,
+    /// sentinel fills and readbacks, which grow with the bucket rows.
+    gpu_ms: f64,
 }
 
 impl<P> Run<P> {
@@ -314,10 +318,21 @@ macro_rules! run_msm_words {
             p.encode(&mut pass, &dplan, &pplan, &pbind, &poff)
                 .expect("encode points");
         }
+        // The fills and the parameter ring land in a submission of their own, so the one
+        // timed below is the MSM's kernels and nothing the harness put around them.
+        b.submit([b
+            .device()
+            .create_command_encoder(&Default::default())
+            .finish()]);
+        b.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let gpu = std::time::Instant::now();
         b.submit([enc.finish()]);
         b.device()
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("poll");
+        let gpu_ms = gpu.elapsed().as_secs_f64() * 1e3;
         assert!(b.take_error().is_none(), "device error during the MSM");
 
         let raw = read_bytes(b, &pts.results, pts.results.size());
@@ -359,6 +374,7 @@ macro_rules! run_msm_words {
             widest_run_slices: widest,
             rows: dplan.rows(),
             spill_slots: pplan.spill_slots(&dplan),
+            gpu_ms,
         }
     }};
 }
@@ -1045,13 +1061,24 @@ fn walk_g1(n: usize, rng: &mut impl Rng) -> Vec<G1Affine> {
 /// The assertion is 10% and not "is the best", because neighbouring widths can sit within a
 /// few percent of each other, inside the noise of the median.
 ///
+/// What is timed is the MSM's own submission ([`Run::gpu_ms`]), not the harness call
+/// around it. The call allocates, fills and reads back the bucket and spill arrays, which
+/// grow with `W * 2^(c-1)`, and that put 5 ms on c = 8 and 11 on c = 13 at m = 65536: wall
+/// time read c = 8 26.6 and 13 28.6, the submission 18.3 and 17.6. A proof pools those
+/// buffers and reads back the window sums alone. Over m = 2,048 to 524,288 the model's pick
+/// is then within 3.3% of the best width (m = 49,152: 13 at 15.6 ms, 8 at 15.1).
+///
+/// The widths that read 1.5 to 3 times their neighbours are not the odd ones but those
+/// whose top window keeps two or three of the 255 bits (6, 7, 9, 11, 12, 14), so its
+/// digits crowd into two or four buckets the merge walks in one lane; 5, 8, 10, 13, 15
+/// and 16 keep five or more. `snarkrs_wgpu::points::stage_us` prices that walk.
+///
 /// Rounds interleave the widths, a warm-up round first, and the median is of six rounds:
 /// with three samples a width at a time, m = 18002 once read 19 to 72 ms across widths with
 /// no order (c = 10 at 18.9, c = 11 at 71.7, c = 13 at 19.5), a spell of load landing on
 /// whichever widths ran in it.
 #[test]
 fn the_window_width_the_cost_model_picks_is_within_ten_percent_of_the_measured_best() {
-    use std::time::Instant;
     let _one = exclusive();
     let _gpu = gpulock::exclusive_gpu();
     let mut rng = test_rng();
@@ -1069,7 +1096,6 @@ fn the_window_width_the_cost_model_picks_is_within_ten_percent_of_the_measured_b
         let mut samples: Vec<Vec<f64>> = vec![Vec::new(); widths.clone().count()];
         for round in 0..=ROUNDS {
             for (c, ts) in widths.clone().zip(&mut samples) {
-                let t = Instant::now();
                 let run = run_msm_words!(
                     digits(),
                     g1(),
@@ -1084,7 +1110,7 @@ fn the_window_width_the_cost_model_picks_is_within_ten_percent_of_the_measured_b
                 );
                 let _ = std::hint::black_box(run.result);
                 if round > 0 {
-                    ts.push(t.elapsed().as_secs_f64() * 1e3);
+                    ts.push(run.gpu_ms);
                 }
             }
         }
