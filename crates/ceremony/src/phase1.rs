@@ -34,24 +34,24 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use ark_ec::short_weierstrass::Affine;
+use ark_ec::short_weierstrass::{Affine, Projective};
 use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
-use snarkrs_field::{g1, g2, AffineRepr, CurveGroup, Domain, Field, Fr, G1Affine, G2Affine, Zero};
+use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, Field, Zero};
 use snarkrs_formats::binfile;
-use snarkrs_msm::{AccelError, CpuMsm, KeyScale, MsmBackend};
-use snarkrs_ntt::{CpuNtt, Direction};
+use snarkrs_msm::KeyScale;
 
-use crate::ptau::{self, Ptau, PtauContribution, PtauHeader};
+use crate::ptau::{self, PtauContributionOf, PtauHeader, PtauOf};
 use crate::transcript::{
-    g1_compressed, g1_uncompressed, g2_compressed, g2_uncompressed, get_g2_sp,
-    rng_from_beacon_params, rng_from_entropy, same_ratio, write_ptau_pubkey, BeaconIterations,
-    CeremonyRng, Digest, PtauKey, PtauPubKey, Transcript, PARTIAL_HASH_BYTES,
-    PERSONALIZATION_ALPHA, PERSONALIZATION_BETA, PERSONALIZATION_TAU,
+    g1_uncompressed_into, g2_uncompressed_into, get_g2_sp_of, rng_from_beacon_params,
+    rng_from_entropy, same_ratio_of, write_ptau_pubkey_of, BeaconIterations, CeremonyRng, Digest,
+    PtauKeyOf, PtauPubKeyOf, Transcript, PARTIAL_HASH_BYTES, PERSONALIZATION_ALPHA,
+    PERSONALIZATION_BETA, PERSONALIZATION_TAU,
 };
 use crate::write::BinFileWriter;
 use crate::{
-    CeremonyError, ContainerError, ContributionKind, ContributionParams, SCG1, SCG2, SG1, SG2,
+    CeremonyCurve, CeremonyError, ContainerError, ContributionKind, ContributionParams, Group, G1,
+    G2,
 };
 
 /// `nSections` a fresh file declares (`powersoftau_new.js:75`). A prepared, converted or
@@ -97,137 +97,6 @@ const fn challenge_chunk(sg: usize) -> usize {
     (1 << 24) / sg
 }
 
-/// The two point groups a `.ptau` section can hold, with the three encodings each one is
-/// written or hashed in. Sections 2, 4 and 5 are G1, sections 3 and 6 are G2, and every
-/// step below differs only in these constants.
-pub(crate) trait PtauGroup: AffineRepr<ScalarField = Fr> + Send + Sync {
-    /// `sG`, bytes on disk (LEM and uncompressed are both this wide).
-    const SG: usize;
-    /// `scG`, bytes compressed.
-    const SCG: usize;
-    fn from_lem(bytes: &[u8]) -> Result<Self, ContainerError>;
-    fn write_lem(&self, out: &mut [u8]);
-    fn write_compressed(&self, out: &mut [u8]);
-    fn write_uncompressed(&self, out: &mut [u8]);
-    /// The one call `verify` makes that the group cannot express generically: the backend
-    /// trait has a separate entry point per group.
-    fn msm(
-        backend: &dyn MsmBackend,
-        bases: &[Self],
-        scalars: &[Fr],
-    ) -> Result<Self::Group, AccelError>;
-    /// [`Self::msm`] for the contribution's own primitive.
-    fn apply_key(
-        scale: &dyn KeyScale,
-        points: &mut [Self],
-        first: Fr,
-        inc: Fr,
-    ) -> Result<(), AccelError>;
-    fn read_points(
-        file: &Ptau,
-        id: u32,
-        offset: usize,
-        n: usize,
-    ) -> Result<Vec<Self>, CeremonyError>;
-}
-
-// Written against the short-Weierstrass types directly rather than the `G1Affine` /
-// `G2Affine` aliases: those are projections through `BnConfig`, and coherence declines to
-// normalise a projection in an impl header, so the two impls read as one.
-impl PtauGroup for Affine<g1::Config> {
-    const SG: usize = SG1;
-    const SCG: usize = SCG1;
-
-    fn from_lem(bytes: &[u8]) -> Result<Self, ContainerError> {
-        binfile::g1(bytes)
-    }
-
-    fn write_lem(&self, out: &mut [u8]) {
-        out.copy_from_slice(&crate::write::g1_lem(self));
-    }
-
-    fn write_compressed(&self, out: &mut [u8]) {
-        out.copy_from_slice(&g1_compressed(self));
-    }
-
-    fn write_uncompressed(&self, out: &mut [u8]) {
-        out.copy_from_slice(&g1_uncompressed(self));
-    }
-
-    fn msm(
-        backend: &dyn MsmBackend,
-        bases: &[Self],
-        scalars: &[Fr],
-    ) -> Result<Self::Group, AccelError> {
-        backend.try_msm_g1(bases, scalars)
-    }
-
-    fn apply_key(
-        scale: &dyn KeyScale,
-        points: &mut [Self],
-        first: Fr,
-        inc: Fr,
-    ) -> Result<(), AccelError> {
-        scale.apply_key_g1(points, first, inc)
-    }
-
-    fn read_points(
-        file: &Ptau,
-        id: u32,
-        offset: usize,
-        n: usize,
-    ) -> Result<Vec<Self>, CeremonyError> {
-        file.g1_points(id, offset, n)
-    }
-}
-
-impl PtauGroup for Affine<g2::Config> {
-    const SG: usize = SG2;
-    const SCG: usize = SCG2;
-
-    fn from_lem(bytes: &[u8]) -> Result<Self, ContainerError> {
-        binfile::g2(bytes)
-    }
-
-    fn write_lem(&self, out: &mut [u8]) {
-        out.copy_from_slice(&crate::write::g2_lem(self));
-    }
-
-    fn write_compressed(&self, out: &mut [u8]) {
-        out.copy_from_slice(&g2_compressed(self));
-    }
-
-    fn write_uncompressed(&self, out: &mut [u8]) {
-        out.copy_from_slice(&g2_uncompressed(self));
-    }
-
-    fn msm(
-        backend: &dyn MsmBackend,
-        bases: &[Self],
-        scalars: &[Fr],
-    ) -> Result<Self::Group, AccelError> {
-        backend.try_msm_g2(bases, scalars)
-    }
-
-    fn apply_key(
-        scale: &dyn KeyScale,
-        points: &mut [Self],
-        first: Fr,
-        inc: Fr,
-    ) -> Result<(), AccelError> {
-        scale.apply_key_g2(points, first, inc)
-    }
-
-    fn read_points(
-        file: &Ptau,
-        id: u32,
-        offset: usize,
-        n: usize,
-    ) -> Result<Vec<Self>, CeremonyError> {
-        file.g2_points(id, offset, n)
-    }
-}
-
 /// `calculateFirstChallengeHash` (`powersoftau_utils.js:312-358`), the challenge a file
 /// with no contributions starts from.
 ///
@@ -242,11 +111,18 @@ impl PtauGroup for Affine<g2::Config> {
 /// `384 * 2^28` bytes, about 103 GB, of repeated generator that our hand-driven
 /// compression loop has no reason to be slow over.
 pub fn first_challenge_hash(power: u32) -> Digest {
+    first_challenge_hash_of::<Bn254>(power)
+}
+
+/// [`first_challenge_hash`] on `C`, over `C`'s generators.
+pub fn first_challenge_hash_of<C: CeremonyCurve>(power: u32) -> Digest {
     let mut h = Blake2b512::new();
     h.update(crate::transcript::blake2b512(b""));
     let n = 1u64 << power;
-    let g1 = g1_uncompressed(&G1Affine::generator());
-    let g2 = g2_uncompressed(&G2Affine::generator());
+    let mut g1 = vec![0u8; C::SG1];
+    g1_uncompressed_into::<C>(&C::G1Affine::generator(), &mut g1);
+    let mut g2 = vec![0u8; C::SG2];
+    g2_uncompressed_into::<C>(&C::G2Affine::generator(), &mut g2);
     let mut repeat = |point: &[u8], count: u64| {
         // 8192 points is 512 KB of G1 or 1 MB of G2, enough that the per-call overhead
         // disappears and small enough to stay in cache.
@@ -269,19 +145,20 @@ pub fn first_challenge_hash(power: u32) -> Digest {
     h.finalize().into()
 }
 
-/// Write section 1, the 44-byte header (`powersoftau_utils.js:26-50`).
+/// Write section 1, the header (`powersoftau_utils.js:26-50`): 44 bytes on BN254, 60 on
+/// BLS12-381.
 ///
 /// `ceremonyPower` is not optional in 0.7.6: the reader consumes it and then asserts the
 /// section size, so a 40-byte three-field header is rejected. `writePTauHeader` treats a
 /// falsy `ceremonyPower` as "same as power" (`:30`), which is how `powersoftau new` ends
 /// up writing `power` twice.
-pub(crate) fn write_header(
+pub(crate) fn write_header<C: CeremonyCurve>(
     w: &mut BinFileWriter,
     power: u32,
     ceremony_power: u32,
 ) -> Result<(), CeremonyError> {
     w.start_section(ptau::S_HEADER)?;
-    w.write_prime(&crate::q_le())?;
+    w.write_prime(&C::ID.q_le())?;
     w.write_u32(power)?;
     w.write_u32(ceremony_power)?;
     w.end_section()
@@ -299,14 +176,19 @@ pub(crate) fn check_power(power: u32) -> Result<(), CeremonyError> {
 /// `powersoftau new`: write a fresh accumulator at `power` and return its first challenge
 /// hash.
 pub fn ptau_new(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
-    check_power(power)?;
-    crate::write::staged(out, |stage| ptau_new_inner(power, stage))
+    ptau_new_of::<Bn254>(power, out)
 }
 
-fn ptau_new_inner(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
+/// [`ptau_new`] on `C`: `powersoftau new <curve>`.
+pub fn ptau_new_of<C: CeremonyCurve>(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
+    check_power(power)?;
+    crate::write::staged(out, |stage| ptau_new_inner::<C>(power, stage))
+}
+
+fn ptau_new_inner<C: CeremonyCurve>(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
     let n = 1usize << power;
-    let g1 = G1Affine::generator();
-    let g2 = G2Affine::generator();
+    let g1 = C::G1Affine::generator();
+    let g2 = C::G2Affine::generator();
 
     let mut w = BinFileWriter::create(
         out,
@@ -314,29 +196,29 @@ fn ptau_new_inner(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
         ptau::PTAU_MAX_VERSION,
         PTAU_NEW_SECTIONS,
     )?;
-    write_header(&mut w, power, power)?;
+    write_header::<C>(&mut w, power, power)?;
 
     // tauG1 is `2n - 1`, not `2n` (`powersoftau_new.js:85`). Everything downstream that
     // reads this section, `prepare phase2` most of all, is built around the missing top
     // element.
     w.start_section(ptau::S_TAU_G1)?;
-    w.write_g1_repeated(&g1, n * 2 - 1)?;
+    w.write_g1_repeated_of::<C>(&g1, n * 2 - 1)?;
     w.end_section()?;
 
     w.start_section(ptau::S_TAU_G2)?;
-    w.write_g2_repeated(&g2, n)?;
+    w.write_g2_repeated_of::<C>(&g2, n)?;
     w.end_section()?;
 
     w.start_section(ptau::S_ALPHA_TAU_G1)?;
-    w.write_g1_repeated(&g1, n)?;
+    w.write_g1_repeated_of::<C>(&g1, n)?;
     w.end_section()?;
 
     w.start_section(ptau::S_BETA_TAU_G1)?;
-    w.write_g1_repeated(&g1, n)?;
+    w.write_g1_repeated_of::<C>(&g1, n)?;
     w.end_section()?;
 
     w.start_section(ptau::S_BETA_G2)?;
-    w.write_g2(&g2)?;
+    w.write_g2_of::<C>(&g2)?;
     w.end_section()?;
 
     // Section 7 exists even with nothing in it, and the file is unusable without it:
@@ -346,7 +228,7 @@ fn ptau_new_inner(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
     w.end_section()?;
 
     w.finish()?;
-    Ok(first_challenge_hash(power))
+    Ok(first_challenge_hash_of::<C>(power))
 }
 
 /// What a phase-1 contribution produced.
@@ -366,11 +248,11 @@ pub struct Phase1Report {
 /// `first` and `inc` are `processSection`'s two scalar arguments
 /// (`powersoftau_contribute.js:75-84`): tau alone scales sections 2 and 3, while 4, 5 and
 /// 6 start at alpha or beta and then step by tau.
-struct SectionPlan {
+struct SectionPlan<F: zeroize::Zeroize> {
     id: u32,
     n_points: usize,
-    first: Fr,
-    inc: Fr,
+    first: F,
+    inc: F,
     /// Which transformed point the contribution record keeps: element 1 for sections 2 and
     /// 3 (`tau*G1`, `tau*G2`), element 0 for 4, 5 and 6.
     keep: usize,
@@ -378,7 +260,7 @@ struct SectionPlan {
 
 /// `first` and `inc` are the contribution's private scalars, copied out of the key for the
 /// length of the rescale. They go when the plan does.
-impl Drop for SectionPlan {
+impl<F: zeroize::Zeroize> Drop for SectionPlan<F> {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.first);
         zeroize::Zeroize::zeroize(&mut self.inc);
@@ -391,17 +273,17 @@ impl Drop for SectionPlan {
 /// Reads and transforms [`KEY_GROUP`] `response_chunk`s at a time and hashes them one
 /// `response_chunk` at a time, so peak memory is a few megabytes of input plus the
 /// transformed copy, independent of `power`.
-fn process_section<C: PtauGroup>(
-    ptau: &Ptau,
+fn process_section<C: CeremonyCurve, G: Group<C>>(
+    ptau: &PtauOf<C>,
     w: &mut BinFileWriter,
-    plan: &SectionPlan,
+    plan: &SectionPlan<C::ScalarField>,
     response: &mut Transcript,
-    scale: &dyn KeyScale,
-) -> Result<C, CeremonyError> {
-    let chunk = response_chunk(C::SG).min(plan.n_points.max(1));
+    scale: &C::KeyScale,
+) -> Result<Affine<G::Config>, CeremonyError> {
+    let chunk = response_chunk(G::SG).min(plan.n_points.max(1));
     let group = chunk * KEY_GROUP;
-    let mut lem = vec![0u8; group.min(plan.n_points.max(1)) * C::SG];
-    let mut comp = vec![0u8; group.min(plan.n_points.max(1)) * C::SCG];
+    let mut lem = vec![0u8; group.min(plan.n_points.max(1)) * G::SG];
+    let mut comp = vec![0u8; group.min(plan.n_points.max(1)) * G::SCG];
     let mut kept = None;
     let mut t = plan.first;
 
@@ -409,24 +291,25 @@ fn process_section<C: PtauGroup>(
     let mut done = 0usize;
     while done < plan.n_points {
         let n = (plan.n_points - done).min(group);
-        let raw = ptau.section_elements(plan.id, C::SG, done, n)?;
-        let mut points = binfile::decode_records(raw, C::SG, C::zero(), |_, b| C::from_lem(b))?;
-        C::apply_key(scale, &mut points, t, plan.inc)?;
+        let raw = ptau.section_elements(plan.id, G::SG, done, n)?;
+        let mut points =
+            binfile::decode_records(raw, G::SG, Affine::identity(), |_, b| G::decode_lem(b))?;
+        G::apply_key(scale, &mut points, t, plan.inc)?;
 
-        let lem_out = &mut lem[..n * C::SG];
-        let comp_out = &mut comp[..n * C::SCG];
+        let lem_out = &mut lem[..n * G::SG];
+        let comp_out = &mut comp[..n * G::SCG];
         points
             .par_iter()
-            .zip(lem_out.par_chunks_exact_mut(C::SG))
-            .zip(comp_out.par_chunks_exact_mut(C::SCG))
+            .zip(lem_out.par_chunks_exact_mut(G::SG))
+            .zip(comp_out.par_chunks_exact_mut(G::SCG))
             .for_each(|((p, l), c)| {
-                p.write_lem(l);
-                p.write_compressed(c);
+                G::encode_lem(p, l);
+                G::encode_compressed(p, c);
             });
         w.write_bytes(lem_out)?;
         // The hash still takes one `response_chunk` per update: the update boundaries are
         // part of the bytes written (see `response_chunk`).
-        for c in comp_out.chunks(chunk * C::SCG) {
+        for c in comp_out.chunks(chunk * G::SCG) {
             response.update(c);
         }
 
@@ -452,28 +335,28 @@ fn process_section<C: PtauGroup>(
 
 /// Absorb one written section's **uncompressed** form into the next-challenge hash,
 /// reading it back off the new file (`hashSection`, `powersoftau_contribute.js:161-182`).
-pub(crate) fn hash_section_u<C: PtauGroup>(
+pub(crate) fn hash_section_u<C: CeremonyCurve, G: Group<C>>(
     file: &mut File,
     offset: u64,
     n_points: usize,
     hasher: &mut Transcript,
 ) -> Result<(), CeremonyError> {
-    let chunk = challenge_chunk(C::SG).min(n_points.max(1));
-    let mut lem = vec![0u8; chunk * C::SG];
-    let mut u = vec![0u8; chunk * C::SG];
+    let chunk = challenge_chunk(G::SG).min(n_points.max(1));
+    let mut lem = vec![0u8; chunk * G::SG];
+    let mut u = vec![0u8; chunk * G::SG];
     file.seek(SeekFrom::Start(offset))?;
     let mut done = 0usize;
     while done < n_points {
         let n = (n_points - done).min(chunk);
-        file.read_exact(&mut lem[..n * C::SG])?;
-        lem[..n * C::SG]
-            .par_chunks_exact(C::SG)
-            .zip(u[..n * C::SG].par_chunks_exact_mut(C::SG))
+        file.read_exact(&mut lem[..n * G::SG])?;
+        lem[..n * G::SG]
+            .par_chunks_exact(G::SG)
+            .zip(u[..n * G::SG].par_chunks_exact_mut(G::SG))
             .try_for_each(|(src, dst)| -> Result<(), ContainerError> {
-                C::from_lem(src)?.write_uncompressed(dst);
+                G::encode_uncompressed(&G::decode_lem(src)?, dst);
                 Ok(())
             })?;
-        hasher.update(&u[..n * C::SG]);
+        hasher.update(&u[..n * G::SG]);
         done += n;
     }
     Ok(())
@@ -482,28 +365,28 @@ pub(crate) fn hash_section_u<C: PtauGroup>(
 /// The body of both `contribute` and `beacon`: they differ only in where the key comes
 /// from and what lands in the params TLV (`powersoftau_contribute.js:33-118` against
 /// `powersoftau_beacon.js:44-124`, which are otherwise the same file twice).
-fn apply_contribution(
+fn apply_contribution<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     kind: ContributionKind,
     params: ContributionParams,
-    make_key: impl FnOnce(&Digest) -> PtauKey,
-    scale: &dyn KeyScale,
+    make_key: impl FnOnce(&Digest) -> PtauKeyOf<C>,
+    scale: &C::KeyScale,
 ) -> Result<Phase1Report, CeremonyError> {
     crate::write::staged(ptau_out, |stage| {
-        apply_contribution_inner(ptau_in, stage, kind, params, make_key, scale)
+        apply_contribution_inner::<C>(ptau_in, stage, kind, params, make_key, scale)
     })
 }
 
-fn apply_contribution_inner(
+fn apply_contribution_inner<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     kind: ContributionKind,
     params: ContributionParams,
-    make_key: impl FnOnce(&Digest) -> PtauKey,
-    scale: &dyn KeyScale,
+    make_key: impl FnOnce(&Digest) -> PtauKeyOf<C>,
+    scale: &C::KeyScale,
 ) -> Result<Phase1Report, CeremonyError> {
-    let ptau = Ptau::open(ptau_in)?;
+    let ptau = PtauOf::<C>::open(ptau_in)?;
     let header = *ptau.header();
     // A truncated file's points are a prefix of the ones the chain hashed, so a
     // contribution on top of it could never reproduce the next challenge
@@ -541,14 +424,14 @@ fn apply_contribution_inner(
         SectionPlan {
             id: ptau::S_TAU_G1,
             n_points: n * 2 - 1,
-            first: Fr::ONE,
+            first: C::ScalarField::ONE,
             inc: *key.tau.prv_key.expose(),
             keep: 1,
         },
         SectionPlan {
             id: ptau::S_TAU_G2,
             n_points: n,
-            first: Fr::ONE,
+            first: C::ScalarField::ONE,
             inc: *key.tau.prv_key.expose(),
             keep: 1,
         },
@@ -584,34 +467,34 @@ fn apply_contribution_inner(
         ptau::PTAU_MAX_VERSION,
         PTAU_NEW_SECTIONS,
     )?;
-    write_header(&mut w, power, power)?;
+    write_header::<C>(&mut w, power, power)?;
 
     // Payload offsets in the file being written, so the uncompressed pass can seek to
     // them. Every length up to section 6 is fixed by `power` (`binfileutils.js:53-58`).
-    let mut at = ptau::PREAMBLE_BYTES + ptau::SECTION_FRAMING + PtauHeader::BYTES as u64;
+    let mut at = ptau::PREAMBLE_BYTES + ptau::SECTION_FRAMING + PtauHeader::bytes::<C>() as u64;
     let mut starts = [0u64; 5];
     for (i, plan) in plans.iter().enumerate() {
         at += ptau::SECTION_FRAMING;
         starts[i] = at;
         at += plan.n_points as u64
             * if plan.id == ptau::S_TAU_G2 || plan.id == ptau::S_BETA_G2 {
-                SG2 as u64
+                C::SG2 as u64
             } else {
-                SG1 as u64
+                C::SG1 as u64
             };
     }
 
-    let tau_g1 = process_section::<G1Affine>(&ptau, &mut w, &plans[0], &mut response, scale)?;
-    let tau_g2 = process_section::<G2Affine>(&ptau, &mut w, &plans[1], &mut response, scale)?;
-    let alpha_g1 = process_section::<G1Affine>(&ptau, &mut w, &plans[2], &mut response, scale)?;
-    let beta_g1 = process_section::<G1Affine>(&ptau, &mut w, &plans[3], &mut response, scale)?;
-    let beta_g2 = process_section::<G2Affine>(&ptau, &mut w, &plans[4], &mut response, scale)?;
+    let tau_g1 = process_section::<C, G1>(&ptau, &mut w, &plans[0], &mut response, scale)?;
+    let tau_g2 = process_section::<C, G2>(&ptau, &mut w, &plans[1], &mut response, scale)?;
+    let alpha_g1 = process_section::<C, G1>(&ptau, &mut w, &plans[2], &mut response, scale)?;
+    let beta_g1 = process_section::<C, G1>(&ptau, &mut w, &plans[3], &mut response, scale)?;
+    let beta_g2 = process_section::<C, G2>(&ptau, &mut w, &plans[4], &mut response, scale)?;
 
     // Snapshot before the pubkey, which is the only reason `partialHash` is stored
     // (`powersoftau_contribute.js:86`).
     let partial_hash: [u8; PARTIAL_HASH_BYTES] = response.partial_hash();
     let pubkeys = key.pubkeys();
-    response.update(&write_ptau_pubkey(&pubkeys, false));
+    response.update(&write_ptau_pubkey_of::<C>(&pubkeys, false));
     let response_hash = response.finalize();
 
     let mut next = Transcript::new();
@@ -620,15 +503,15 @@ fn apply_contribution_inner(
         // The writer flushes on every `end_section` seek, so the payloads of sections 1
         // to 6 are already on disk; this handle only ever reads behind the write cursor.
         let mut back = File::open(ptau_out)?;
-        hash_section_u::<G1Affine>(&mut back, starts[0], plans[0].n_points, &mut next)?;
-        hash_section_u::<G2Affine>(&mut back, starts[1], plans[1].n_points, &mut next)?;
-        hash_section_u::<G1Affine>(&mut back, starts[2], plans[2].n_points, &mut next)?;
-        hash_section_u::<G1Affine>(&mut back, starts[3], plans[3].n_points, &mut next)?;
-        hash_section_u::<G2Affine>(&mut back, starts[4], plans[4].n_points, &mut next)?;
+        hash_section_u::<C, G1>(&mut back, starts[0], plans[0].n_points, &mut next)?;
+        hash_section_u::<C, G2>(&mut back, starts[1], plans[1].n_points, &mut next)?;
+        hash_section_u::<C, G1>(&mut back, starts[2], plans[2].n_points, &mut next)?;
+        hash_section_u::<C, G1>(&mut back, starts[3], plans[3].n_points, &mut next)?;
+        hash_section_u::<C, G2>(&mut back, starts[4], plans[4].n_points, &mut next)?;
     }
     let next_challenge = next.finalize();
 
-    let record = PtauContribution {
+    let record = PtauContributionOf::<C> {
         tau_g1,
         tau_g2,
         alpha_g1,
@@ -666,13 +549,24 @@ pub fn contribute(
     ptau_out: &Path,
     name: Option<&str>,
     entropy: &str,
-    key: &dyn KeyScale,
+    key: &(dyn KeyScale + 'static),
+) -> Result<Phase1Report, CeremonyError> {
+    contribute_of::<Bn254>(ptau_in, ptau_out, name, entropy, key)
+}
+
+/// [`contribute`] on `C`.
+pub fn contribute_of<C: CeremonyCurve>(
+    ptau_in: &Path,
+    ptau_out: &Path,
+    name: Option<&str>,
+    entropy: &str,
+    key: &C::KeyScale,
 ) -> Result<Phase1Report, CeremonyError> {
     let params = ContributionParams {
         name: name.map(str::to_owned),
         ..Default::default()
     };
-    contribute_with(ptau_in, ptau_out, params, rng_from_entropy(entropy)?, key)
+    contribute_with_of::<C>(ptau_in, ptau_out, params, rng_from_entropy(entropy)?, key)
 }
 
 /// [`contribute`] with the RNG supplied, so a run can be held against snarkjs' bytes.
@@ -682,15 +576,26 @@ pub fn contribute_with(
     ptau_in: &Path,
     ptau_out: &Path,
     params: ContributionParams,
-    mut rng: CeremonyRng,
-    key: &dyn KeyScale,
+    rng: CeremonyRng,
+    key: &(dyn KeyScale + 'static),
 ) -> Result<Phase1Report, CeremonyError> {
-    apply_contribution(
+    contribute_with_of::<Bn254>(ptau_in, ptau_out, params, rng, key)
+}
+
+/// [`contribute_with`] on `C`.
+pub fn contribute_with_of<C: CeremonyCurve>(
+    ptau_in: &Path,
+    ptau_out: &Path,
+    params: ContributionParams,
+    mut rng: CeremonyRng,
+    key: &C::KeyScale,
+) -> Result<Phase1Report, CeremonyError> {
+    apply_contribution::<C>(
         ptau_in,
         ptau_out,
         ContributionKind::Contribute,
         params,
-        |challenge| crate::transcript::create_ptau_key(&mut rng, challenge),
+        |challenge| crate::transcript::create_ptau_key_of::<C>(&mut rng, challenge),
         key,
     )
 }
@@ -703,7 +608,26 @@ pub fn beacon(
     name: Option<&str>,
     beacon_hash: &[u8],
     num_iterations_exp: u8,
-    key: &dyn KeyScale,
+    key: &(dyn KeyScale + 'static),
+) -> Result<Phase1Report, CeremonyError> {
+    beacon_of::<Bn254>(
+        ptau_in,
+        ptau_out,
+        name,
+        beacon_hash,
+        num_iterations_exp,
+        key,
+    )
+}
+
+/// [`beacon`] on `C`.
+pub fn beacon_of<C: CeremonyCurve>(
+    ptau_in: &Path,
+    ptau_out: &Path,
+    name: Option<&str>,
+    beacon_hash: &[u8],
+    num_iterations_exp: u8,
+    key: &C::KeyScale,
 ) -> Result<Phase1Report, CeremonyError> {
     let iterations = check_beacon(beacon_hash, num_iterations_exp)?;
     let params = ContributionParams {
@@ -712,12 +636,12 @@ pub fn beacon(
         beacon_hash: Some(beacon_hash.to_vec()),
     };
     let mut rng = rng_from_beacon_params(beacon_hash, iterations);
-    apply_contribution(
+    apply_contribution::<C>(
         ptau_in,
         ptau_out,
         ContributionKind::Beacon,
         params,
-        |challenge| crate::transcript::create_ptau_key(&mut rng, challenge),
+        |challenge| crate::transcript::create_ptau_key_of::<C>(&mut rng, challenge),
         key,
     )
 }
@@ -743,31 +667,31 @@ const VERIFY_CHUNK: usize = 1 << 16;
 /// One link of the chain, as the checks see it. Contribution #1's predecessor is the
 /// unmodified accumulator, whose five points are the generators and whose "next
 /// challenge" is the first challenge hash (`powersoftau_verify.js:139-148`).
-struct Predecessor {
-    tau_g1: G1Affine,
-    tau_g2: G2Affine,
-    alpha_g1: G1Affine,
-    beta_g1: G1Affine,
-    beta_g2: G2Affine,
+struct Predecessor<C: CeremonyCurve> {
+    tau_g1: C::G1Affine,
+    tau_g2: C::G2Affine,
+    alpha_g1: C::G1Affine,
+    beta_g1: C::G1Affine,
+    beta_g2: C::G2Affine,
     next_challenge: Digest,
 }
 
-impl Predecessor {
+impl<C: CeremonyCurve> Predecessor<C> {
     /// `initialContribution`. `first_challenge` is the first challenge hash of
     /// `ceremonyPower`, not of `power`: a truncated file's chain was built over the full
     /// ceremony (`powersoftau_verify.js:146`).
     fn initial(first_challenge: Digest) -> Self {
         Self {
-            tau_g1: G1Affine::generator(),
-            tau_g2: G2Affine::generator(),
-            alpha_g1: G1Affine::generator(),
-            beta_g1: G1Affine::generator(),
-            beta_g2: G2Affine::generator(),
+            tau_g1: C::G1Affine::generator(),
+            tau_g2: C::G2Affine::generator(),
+            alpha_g1: C::G1Affine::generator(),
+            beta_g1: C::G1Affine::generator(),
+            beta_g2: C::G2Affine::generator(),
             next_challenge: first_challenge,
         }
     }
 
-    fn of(c: &PtauContribution) -> Self {
+    fn of(c: &PtauContributionOf<C>) -> Self {
         Self {
             tau_g1: c.tau_g1,
             tau_g2: c.tau_g2,
@@ -786,7 +710,10 @@ fn failed(what: impl Into<String>) -> CeremonyError {
 /// The RNG a beacon record's own parameters seed (`powersoftau_verify.js:31`): its
 /// `2^numIterationsExp` rounds of SHA-256 are the whole cost of checking a beacon, and
 /// they need nothing from the rest of the chain.
-fn beacon_rng(index: usize, cur: &PtauContribution) -> Result<CeremonyRng, CeremonyError> {
+fn beacon_rng<C: CeremonyCurve>(
+    index: usize,
+    cur: &PtauContributionOf<C>,
+) -> Result<CeremonyRng, CeremonyError> {
     let named = |what: &str| format!("{what} in contribution #{index}");
     let exp = cur
         .params
@@ -811,17 +738,18 @@ fn beacon_rng(index: usize, cur: &PtauContribution) -> Result<CeremonyRng, Cerem
 ///
 /// `beacon` is [`beacon_rng`] of a beacon record when the caller already ran it, and is
 /// run here when it did not.
-fn verify_contribution(
+fn verify_contribution<C: CeremonyCurve>(
     index: usize,
-    cur: &PtauContribution,
-    prev: &Predecessor,
+    cur: &PtauContributionOf<C>,
+    prev: &Predecessor<C>,
     beacon: Option<Result<CeremonyRng, CeremonyError>>,
 ) -> Result<(), CeremonyError> {
     let named = |what: &str| format!("{what} in contribution #{index}");
+    let same_ratio = same_ratio_of::<C>;
 
     if cur.kind == ContributionKind::Beacon {
         let mut rng = beacon.unwrap_or_else(|| beacon_rng(index, cur))?;
-        let expected = crate::transcript::create_ptau_key(&mut rng, &prev.next_challenge);
+        let expected = crate::transcript::create_ptau_key_of::<C>(&mut rng, &prev.next_challenge);
         for (name, got, want) in [
             ("tau", cur.pubkeys.tau, expected.tau.pubkey),
             ("alpha", cur.pubkeys.alpha, expected.alpha.pubkey),
@@ -837,8 +765,8 @@ fn verify_contribution(
 
     // The stored `g2_sp` came from whatever challenge the reader guessed; this is the one
     // the chain actually commits to.
-    let bound = |k: &PtauPubKey, personalization: u8| PtauPubKey {
-        g2_sp: get_g2_sp(personalization, &prev.next_challenge, &k.g1_s, &k.g1_sx),
+    let bound = |k: &PtauPubKeyOf<C>, personalization: u8| PtauPubKeyOf::<C> {
+        g2_sp: get_g2_sp_of::<C>(personalization, &prev.next_challenge, &k.g1_s, &k.g1_sx),
         ..*k
     };
     let tau = bound(&cur.pubkeys.tau, PERSONALIZATION_TAU);
@@ -886,14 +814,14 @@ fn verify_contribution(
 }
 
 /// What one point section's random linear combination produced.
-struct PowersCheck<C: PtauGroup> {
+struct PowersCheck<P: ark_ec::short_weierstrass::SWCurveConfig> {
     /// `sum r_i * P_i` over `i < n-1`.
-    r1: C::Group,
+    r1: Projective<P>,
     /// The same scalars against `P_{i+1}`, so `sameRatio(R1, R2, ...)` proves the whole
     /// section is a geometric sequence in one pairing rather than `n`.
-    r2: C::Group,
+    r2: Projective<P>,
     /// The points at the indexes the contribution record is supposed to have kept.
-    singular: Vec<C>,
+    singular: Vec<Affine<P>>,
 }
 
 /// `processSection` (`powersoftau_verify.js:338-395`): absorb the section's uncompressed
@@ -903,45 +831,45 @@ struct PowersCheck<C: PtauGroup> {
 /// The cross-chunk link is not decoration. `r1`/`r2` inside a chunk only relate that
 /// chunk's own points, so a fresh scalar ties the last point of one chunk to the first of
 /// the next; without it a file could restart the sequence at every chunk boundary.
-fn verify_powers<C: PtauGroup>(
-    file: &Ptau,
+fn verify_powers<C: CeremonyCurve, G: Group<C>>(
+    file: &PtauOf<C>,
     id: u32,
     n_points: usize,
     singular_indexes: &[usize],
     rng: &mut CeremonyRng,
     hasher: &mut Transcript,
-    msm: &dyn MsmBackend,
-) -> Result<PowersCheck<C>, CeremonyError> {
-    let mut r1 = C::Group::zero();
-    let mut r2 = C::Group::zero();
+    msm: &C::Msm,
+) -> Result<PowersCheck<G::Config>, CeremonyError> {
+    let mut r1 = Projective::<G::Config>::zero();
+    let mut r2 = Projective::<G::Config>::zero();
     let mut singular = Vec::new();
-    let mut last_base: Option<C> = None;
-    let mut u = vec![0u8; VERIFY_CHUNK.min(n_points.max(1)) * C::SG];
+    let mut last_base: Option<Affine<G::Config>> = None;
+    let mut u = vec![0u8; VERIFY_CHUNK.min(n_points.max(1)) * G::SG];
 
     let mut done = 0usize;
     while done < n_points {
         let n = (n_points - done).min(VERIFY_CHUNK);
-        let bases = C::read_points(file, id, done, n)?;
+        let bases = file.points::<G>(id, done, n)?;
 
-        let u_out = &mut u[..n * C::SG];
+        let u_out = &mut u[..n * G::SG];
         bases
             .par_iter()
-            .zip(u_out.par_chunks_exact_mut(C::SG))
-            .for_each(|(p, dst)| p.write_uncompressed(dst));
+            .zip(u_out.par_chunks_exact_mut(G::SG))
+            .for_each(|(p, dst)| G::encode_uncompressed(p, dst));
         hasher.update(u_out);
 
         // 32-bit scalars, the width `misc.getRandomBytes(4*(n-1))` gives multiExpAffine.
-        let scalars: Vec<Fr> = (0..n.saturating_sub(1))
-            .map(|_| Fr::from(rng.next_u32()))
+        let scalars: Vec<C::ScalarField> = (0..n.saturating_sub(1))
+            .map(|_| C::ScalarField::from(rng.next_u32()))
             .collect();
         if let Some(last) = last_base {
-            let r = Fr::from(rng.next_u32());
+            let r = C::ScalarField::from(rng.next_u32());
             r1 += last * r;
             r2 += bases[0] * r;
         }
         if n > 1 {
-            r1 += C::msm(msm, &bases[..n - 1], &scalars)?;
-            r2 += C::msm(msm, &bases[1..], &scalars)?;
+            r1 += G::msm(msm, &bases[..n - 1], &scalars)?;
+            r2 += G::msm(msm, &bases[1..], &scalars)?;
         }
         last_base = Some(bases[n - 1]);
 
@@ -967,14 +895,14 @@ fn verify_powers<C: PtauGroup>(
 /// tauG1 holds `2n-1` points, so the top block's last input is the point at infinity and
 /// its scalar is forced to zero (`:428-433`, `:444-446`); reading `2n` points from a
 /// `2n-1` point section would run past the end.
-fn verify_lagrange<C: PtauGroup>(
-    file: &Ptau,
+fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
+    file: &PtauOf<C>,
     tau_section: u32,
     lagrange_section: u32,
     power: u32,
     seed: [u32; 8],
-    msm: &dyn MsmBackend,
-    ntt: &CpuNtt,
+    msm: &C::Msm,
+    ntt: &C::Ntt,
 ) -> Result<(), CeremonyError> {
     let top = if tau_section == ptau::S_TAU_G1 {
         power + 1
@@ -985,36 +913,36 @@ fn verify_lagrange<C: PtauGroup>(
         let n = 1usize << p;
         let padded = tau_section == ptau::S_TAU_G1 && p == power + 1;
 
-        let mut scalars: Vec<Fr> = {
+        let mut scalars: Vec<C::ScalarField> = {
             let mut rng = CeremonyRng::from_seed_words(seed);
             (0..n)
                 .map(|i| {
                     if padded && i == n - 1 {
-                        Fr::zero()
+                        C::ScalarField::zero()
                     } else {
-                        Fr::from(rng.next_u32())
+                        C::ScalarField::from(rng.next_u32())
                     }
                 })
                 .collect()
         };
 
-        let mut bases = C::read_points(file, tau_section, 0, if padded { n - 1 } else { n })?;
+        let mut bases = file.points::<G>(tau_section, 0, if padded { n - 1 } else { n })?;
         if padded {
-            bases.push(C::zero());
+            bases.push(Affine::identity());
         }
-        let raw = C::msm(msm, &bases, &scalars)?;
+        let raw = G::msm(msm, &bases, &scalars)?;
 
         // `Fr.fft` over the same random vector. snarkjs re-seeds the RNG to rebuild it
         // rather than keeping it, which is why the zero at the top of the padded block has
         // to be reproduced in both copies.
-        let domain = Domain::new(n)
+        let domain = DomainOf::<C>::new(n)
             .map_err(|e| CeremonyError::malformed(lagrange_section, e.to_string()))?;
-        ntt.ntt(&domain, &mut scalars, Direction::Forward);
+        C::ntt_forward(ntt, &domain, &mut scalars);
 
         // Block `p` starts at element `2^p - 1`, the same seek `powersoftau_verify.js:478`
         // makes.
-        let block = C::read_points(file, lagrange_section, n - 1, n)?;
-        let transformed = C::msm(msm, &block, &scalars)?;
+        let block = file.points::<G>(lagrange_section, n - 1, n)?;
+        let transformed = G::msm(msm, &block, &scalars)?;
 
         if raw != transformed {
             return Err(failed(format!(
@@ -1037,7 +965,12 @@ fn verify_lagrange<C: PtauGroup>(
 /// the powers, then the earlier records, then the Lagrange sections
 /// (`powersoftau_verify.js:129-285`).
 pub fn verify(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
-    let file = Ptau::open(ptau)?;
+    verify_of::<Bn254>(ptau)
+}
+
+/// [`verify`] on `C`.
+pub fn verify_of<C: CeremonyCurve>(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
+    let file = PtauOf::<C>::open(ptau)?;
     let header = *file.header();
     // The first challenge reaches the parse only through record 0's `g2_sp`, which
     // `verify_contribution` recomputes from the challenge it checks against and never
@@ -1054,7 +987,7 @@ pub fn verify(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
     let mut rng = rng_from_entropy("g16 ptau verify")?;
 
     let (first_challenge, mut beacons, sections, lagrange) = std::thread::scope(|s| {
-        let first = s.spawn(|| first_challenge_hash(header.ceremony_power));
+        let first = s.spawn(|| first_challenge_hash_of::<C>(header.ceremony_power));
         let beacons: Vec<_> = contributions
             .iter()
             .enumerate()
@@ -1109,38 +1042,41 @@ pub fn verify(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
 /// generators at its head, and the next-challenge hash over all of them
 /// (`powersoftau_verify.js:167-252`). Returns whether that hash was compared, which a
 /// truncated file skips.
-fn verify_sections(
-    file: &Ptau,
+fn verify_sections<C: CeremonyCurve>(
+    file: &PtauOf<C>,
     header: PtauHeader,
-    cur: &PtauContribution,
+    cur: &PtauContributionOf<C>,
     rng: &mut CeremonyRng,
 ) -> Result<bool, CeremonyError> {
     let n = 1usize << header.power;
-    let msm = CpuMsm::new();
+    let msm = C::cpu_msm();
+    let msm = msm.as_ref();
+    let same_ratio = same_ratio_of::<C>;
+    let (g1, g2) = (C::G1Affine::generator(), C::G2Affine::generator());
 
     // The next-challenge hash is rebuilt from the file's own bytes, seeded with the last
     // contribution's reconstructed response hash.
     let mut hasher = Transcript::new();
     hasher.update(&cur.response_hash()?);
 
-    let tau1 = verify_powers::<G1Affine>(
+    let tau1 = verify_powers::<C, G1>(
         file,
         ptau::S_TAU_G1,
         n * 2 - 1,
         &[0, 1],
         rng,
         &mut hasher,
-        &msm,
+        msm,
     )?;
     if !same_ratio(
         &tau1.r1.into_affine(),
         &tau1.r2.into_affine(),
-        &G2Affine::generator(),
+        &g2,
         &cur.tau_g2,
     ) {
         return Err(failed("tauG1 section: powers do not match"));
     }
-    if tau1.singular[0] != G1Affine::generator() {
+    if tau1.singular[0] != g1 {
         return Err(failed(
             "first element of the tau*G1 section must be the generator",
         ));
@@ -1151,16 +1087,16 @@ fn verify_sections(
         ));
     }
 
-    let tau2 = verify_powers::<G2Affine>(file, ptau::S_TAU_G2, n, &[0, 1], rng, &mut hasher, &msm)?;
+    let tau2 = verify_powers::<C, G2>(file, ptau::S_TAU_G2, n, &[0, 1], rng, &mut hasher, msm)?;
     if !same_ratio(
-        &G1Affine::generator(),
+        &g1,
         &cur.tau_g1,
         &tau2.r1.into_affine(),
         &tau2.r2.into_affine(),
     ) {
         return Err(failed("tauG2 section: powers do not match"));
     }
-    if tau2.singular[0] != G2Affine::generator() {
+    if tau2.singular[0] != g2 {
         return Err(failed(
             "first element of the tau*G2 section must be the generator",
         ));
@@ -1175,13 +1111,8 @@ fn verify_sections(
         (ptau::S_ALPHA_TAU_G1, cur.alpha_g1, "alpha*tau*G1"),
         (ptau::S_BETA_TAU_G1, cur.beta_g1, "beta*tau*G1"),
     ] {
-        let r = verify_powers::<G1Affine>(file, id, n, &[0], rng, &mut hasher, &msm)?;
-        if !same_ratio(
-            &r.r1.into_affine(),
-            &r.r2.into_affine(),
-            &G2Affine::generator(),
-            &cur.tau_g2,
-        ) {
+        let r = verify_powers::<C, G1>(file, id, n, &[0], rng, &mut hasher, msm)?;
+        if !same_ratio(&r.r1.into_affine(), &r.r2.into_affine(), &g2, &cur.tau_g2) {
             return Err(failed(format!("{what} section: powers do not match")));
         }
         if r.singular[0] != head {
@@ -1193,7 +1124,7 @@ fn verify_sections(
 
     // Section 6 is one point, so it gets no combination, only the hash and the comparison.
     let beta_g2 = file.g2_points(ptau::S_BETA_G2, 0, 1)?[0];
-    hasher.update(&g2_uncompressed(&beta_g2));
+    hasher.update_g2_of::<C>(&beta_g2);
     if beta_g2 != cur.beta_g2 {
         return Err(failed(
             "the betaG2 section does not match the contribution section",
@@ -1213,51 +1144,56 @@ fn verify_sections(
 
 /// The Lagrange sections of a prepared file, or nothing on one that is not. Returns
 /// whether the file is prepared (`powersoftau_verify.js:268-283`).
-fn verify_prepared(file: &Ptau, power: u32, rng: &mut CeremonyRng) -> Result<bool, CeremonyError> {
+fn verify_prepared<C: CeremonyCurve>(
+    file: &PtauOf<C>,
+    power: u32,
+    rng: &mut CeremonyRng,
+) -> Result<bool, CeremonyError> {
     let prepared = file.is_prepared();
     if prepared {
-        let msm = CpuMsm::new();
-        let ntt = CpuNtt::new();
+        let msm = C::cpu_msm();
+        let msm = msm.as_ref();
+        let ntt = C::new_ntt();
         // One seed for all four sections and every power, the way snarkjs draws it once
         // outside the loop (`powersoftau_verify.js:404-407`).
         let mut seed = [0u32; 8];
         for w in seed.iter_mut() {
             *w = rng.next_u32();
         }
-        verify_lagrange::<G1Affine>(
+        verify_lagrange::<C, G1>(
             file,
             ptau::S_TAU_G1,
             ptau::S_LAGRANGE_TAU_G1,
             power,
             seed,
-            &msm,
+            msm,
             &ntt,
         )?;
-        verify_lagrange::<G2Affine>(
+        verify_lagrange::<C, G2>(
             file,
             ptau::S_TAU_G2,
             ptau::S_LAGRANGE_TAU_G2,
             power,
             seed,
-            &msm,
+            msm,
             &ntt,
         )?;
-        verify_lagrange::<G1Affine>(
+        verify_lagrange::<C, G1>(
             file,
             ptau::S_ALPHA_TAU_G1,
             ptau::S_LAGRANGE_ALPHA_TAU_G1,
             power,
             seed,
-            &msm,
+            msm,
             &ntt,
         )?;
-        verify_lagrange::<G1Affine>(
+        verify_lagrange::<C, G1>(
             file,
             ptau::S_BETA_TAU_G1,
             ptau::S_LAGRANGE_BETA_TAU_G1,
             power,
             seed,
-            &msm,
+            msm,
             &ntt,
         )?;
     }
@@ -1329,7 +1265,9 @@ pub fn parse_beacon_args(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snarkrs_field::{G1Projective, G2Projective};
+    use snarkrs_field::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+    use snarkrs_msm::{AccelError, CpuMsm, MsmBackend};
+    use snarkrs_ntt::CpuNtt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FailMsm {
@@ -1374,7 +1312,7 @@ mod tests {
         }
     }
 
-    fn check_errors<C: PtauGroup>(tau: u32, lagrange: u32, op: &'static str) {
+    fn check_errors<G: Group<Bn254>>(tau: u32, lagrange: u32, op: &'static str) {
         let dir =
             std::env::temp_dir().join(format!("snarkrs-phase1-msm-{op}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1382,7 +1320,7 @@ mod tests {
         let prepared = dir.join("prepared.ptau");
         ptau_new(2, &raw).unwrap();
         crate::prepare::prepare_phase2(&raw, &prepared, &crate::CpuGroupFft).unwrap();
-        let file = Ptau::open(&prepared).unwrap();
+        let file = crate::ptau::Ptau::open(&prepared).unwrap();
         for fail_at in [1, 2] {
             for powers in [true, false] {
                 let msm = FailMsm {
@@ -1390,7 +1328,7 @@ mod tests {
                     calls: AtomicUsize::new(0),
                 };
                 let result = if powers {
-                    verify_powers::<C>(
+                    verify_powers::<Bn254, G>(
                         &file,
                         tau,
                         4,
@@ -1401,7 +1339,15 @@ mod tests {
                     )
                     .map(|_| ())
                 } else {
-                    verify_lagrange::<C>(&file, tau, lagrange, 2, [7; 8], &msm, &CpuNtt::new())
+                    verify_lagrange::<Bn254, G>(
+                        &file,
+                        tau,
+                        lagrange,
+                        2,
+                        [7; 8],
+                        &msm,
+                        &CpuNtt::new(),
+                    )
                 };
                 assert!(
                     matches!(result, Err(CeremonyError::Accel(AccelError::Device { backend: "fake", op: actual, .. })) if actual == op)
@@ -1409,7 +1355,7 @@ mod tests {
                 assert_eq!(msm.calls.load(Ordering::Relaxed), fail_at);
             }
         }
-        verify_lagrange::<C>(
+        verify_lagrange::<Bn254, G>(
             &file,
             tau,
             lagrange,
@@ -1425,11 +1371,11 @@ mod tests {
 
     #[test]
     fn verification_propagates_g1_msm_errors() {
-        check_errors::<G1Affine>(ptau::S_TAU_G1, ptau::S_LAGRANGE_TAU_G1, "msm_g1");
+        check_errors::<G1>(ptau::S_TAU_G1, ptau::S_LAGRANGE_TAU_G1, "msm_g1");
     }
 
     #[test]
     fn verification_propagates_g2_msm_errors() {
-        check_errors::<G2Affine>(ptau::S_TAU_G2, ptau::S_LAGRANGE_TAU_G2, "msm_g2");
+        check_errors::<G2>(ptau::S_TAU_G2, ptau::S_LAGRANGE_TAU_G2, "msm_g2");
     }
 }

@@ -25,6 +25,13 @@
 //! * **Order is not id order.** A fresh zkey's sections go out `1, 2, 4, 3, 9, 8, 5, 6,
 //!   7, 10` (`zkey_new.js:76-168`), and both the file layout and `csHash` depend on it.
 //!
+//! Every command runs on BN254 and on BLS12-381, generic over [`CeremonyCurve`]: the `_of`
+//! functions and `XOf<C>` types take the curve, and the names without the suffix are their
+//! BN254 instances, which is what they were before there was a second curve. BN254 keeps
+//! its tuned engines; BLS12-381 runs on plain arkworks ([`ark`]). A file's curve is named
+//! only by the prime in its header, which `snarkrs_formats::probe` reads for a caller that
+//! has to pick the instance.
+//!
 //! Module map: [`r1cs`] and [`ptau`] read the two inputs, [`write`] is the container
 //! writer every output goes through, [`transcript`] is the hash-and-RNG layer shared by
 //! both phases, [`accel`] is the CPU side of the two seams a GPU can take over, and
@@ -36,9 +43,11 @@
 //! logger lines they print.
 
 pub mod accel;
+pub mod ark;
 pub mod bellman;
 pub mod challenge;
 pub mod contribute;
+pub mod curve;
 pub mod phase1;
 pub mod prepare;
 pub mod ptau;
@@ -54,17 +63,19 @@ pub mod vkey;
 pub mod write;
 pub mod wtns_check;
 
-use snarkrs_field::{BigInteger, Fq, Fr, G1Affine, G2Affine, PrimeField};
+use ark_ec::short_weierstrass::{Affine, SWCurveConfig};
+use snarkrs_field::{BigInteger, Bn254, CurveId, Fq, Fr, PrimeField};
 use snarkrs_formats::binfile::{Cursor, G1_BYTES, G2_BYTES};
 use snarkrs_formats::ZkeyError;
 
 pub use accel::{CpuGroupFft, CpuKeyScale};
+pub use ark::ArkCeremony;
+pub use curve::{CeremonyCurve, Group, G1, G2};
 
 use write::BinFileWriter;
 
-/// Bytes per uncompressed G1 point on disk, snarkjs' `sG1`. BN254 only: the whole
-/// workspace is BN254, and the ceremony is where a second curve would first show up, so
-/// the constants are named after snarkjs' rather than derived from a generic `n8`.
+/// Bytes per uncompressed G1 point on disk, snarkjs' `sG1`, on BN254. Generic code reads
+/// [`CeremonyCurve::SG1`] and its siblings instead.
 pub const SG1: usize = G1_BYTES;
 /// Bytes per uncompressed G2 point on disk, snarkjs' `sG2`.
 pub const SG2: usize = G2_BYTES;
@@ -107,9 +118,13 @@ pub enum CeremonyError {
         declared: u64,
         present: u64,
     },
-    /// A `.ptau` or `.r1cs` header names a prime this workspace cannot prove over.
-    #[error("unsupported curve: expected BN254")]
+    /// A `.ptau`, `.zkey` or `.r1cs` header names a prime that is neither BN254's nor
+    /// BLS12-381's.
+    #[error("unsupported curve: the header's prime is neither BN254's nor BLS12-381's")]
     UnsupportedCurve,
+    /// The file is on a curve, just not the one the command was run for.
+    #[error("the file is on {found}, expected {expected}")]
+    WrongCurve { expected: CurveId, found: CurveId },
     #[error("unsupported protocol id {0} (only groth16 = 1)")]
     UnsupportedProtocol(u32),
     /// `zkey_new.js:61-64`. Not a warning: the Lagrange block the setup needs does not
@@ -124,11 +139,9 @@ pub enum CeremonyError {
     /// still be set up against, but it can never be contributed to again.
     #[error("this file is truncated (power {power}, ceremony power {ceremony_power}) and cannot be contributed to")]
     TruncatedCeremony { power: u32, ceremony_power: u32 },
-    /// `Fr` has 2-adicity 28, so `cirPower` above that has no domain to evaluate on
-    /// (`zkey_new.js:195-197`, "Circuit too big for this curve").
-    #[error(
-        "circuit too big for this curve: 2^{0} exceeds the two-adicity of BN254's scalar field"
-    )]
+    /// `Fr` has 2-adicity 28 on BN254 (32 on BLS12-381), so `cirPower` above that has no
+    /// domain to evaluate on (`zkey_new.js:195-197`, "Circuit too big for this curve").
+    #[error("circuit too big for this curve: 2^{0} exceeds the two-adicity of its scalar field")]
     CircuitTooBig(u32),
     /// A CLI argument snarkjs would have rejected before touching a file: an odd-length
     /// beacon hash, `numIterationsExp` outside `10..=63`, an over-long contributor name.
@@ -306,6 +319,9 @@ impl ContributionParams {
 
 /// zkey section 2, the groth16 header.
 ///
+/// [`Groth16HeaderOf`] on BN254.
+pub type Groth16Header = Groth16HeaderOf<Bn254>;
+
 /// Point order is `alpha1, beta1, beta2, gamma2, delta1, delta2`. The comment block at
 /// `zkey_utils.js:24-37` lists `alpha1, beta1, delta1, beta2, gamma2, delta2` and is
 /// simply wrong; both writers (`zkey_new.js:102-129`, `zkey_utils.js:82-87`) and the
@@ -315,29 +331,36 @@ impl ContributionParams {
 /// generators: setup performs no division, and `zkey contribute` is what later scales
 /// them (`zkey_contribute.js:63-64`).
 #[derive(Clone, Debug)]
-pub struct Groth16Header {
+pub struct Groth16HeaderOf<C: CeremonyCurve> {
     pub n_vars: u32,
     /// `nOutputs + nPubInputs`, so the constant ONE signal is excluded.
     pub n_public: u32,
     pub domain_size: u32,
-    pub alpha_g1: G1Affine,
-    pub beta_g1: G1Affine,
-    pub beta_g2: G2Affine,
-    pub gamma_g2: G2Affine,
-    pub delta_g1: G1Affine,
-    pub delta_g2: G2Affine,
+    pub alpha_g1: C::G1Affine,
+    pub beta_g1: C::G1Affine,
+    pub beta_g2: C::G2Affine,
+    pub gamma_g2: C::G2Affine,
+    pub delta_g1: C::G1Affine,
+    pub delta_g2: C::G2Affine,
 }
 
-impl Groth16Header {
+impl Groth16HeaderOf<Bn254> {
     /// Bytes of section 2 on BN254: `4 + 32 + 4 + 32 + 12` of scalars, then `3*sG1 +
     /// 3*sG2` of points.
     pub const BYTES: usize = 84 + 3 * SG1 + 3 * SG2;
+}
 
-    /// Parse section 2, rejecting a `q` or `r` that is not BN254's.
+impl<C: CeremonyCurve> Groth16HeaderOf<C> {
+    /// Bytes of section 2 on `C`: [`Groth16Header::BYTES`] with `C`'s widths.
+    pub fn bytes() -> usize {
+        12 + C::N8Q + C::N8R + 12 + 3 * C::SG1 + 3 * C::SG2
+    }
+
+    /// Parse section 2, rejecting a `q` or `r` that is not `C`'s.
     pub fn read(section: &[u8]) -> Result<Self, CeremonyError> {
         let mut cur = Cursor::new(section, 2);
-        check_modulus(&mut cur, &q_le())?;
-        check_modulus(&mut cur, &r_le())?;
+        check_modulus_of::<C>(&mut cur, &C::ID.q_le())?;
+        check_modulus_of::<C>(&mut cur, &C::ID.r_le())?;
         let n_vars = cur.u32()?;
         let n_public = cur.u32()?;
         let domain_size = cur.u32()?;
@@ -366,12 +389,18 @@ impl Groth16Header {
                 format!("domain size {domain_size} is not a power of two"),
             ));
         }
-        let alpha_g1 = snarkrs_formats::binfile::g1(cur.take(SG1)?)?;
-        let beta_g1 = snarkrs_formats::binfile::g1(cur.take(SG1)?)?;
-        let beta_g2 = snarkrs_formats::binfile::g2(cur.take(SG2)?)?;
-        let gamma_g2 = snarkrs_formats::binfile::g2(cur.take(SG2)?)?;
-        let delta_g1 = snarkrs_formats::binfile::g1(cur.take(SG1)?)?;
-        let delta_g2 = snarkrs_formats::binfile::g2(cur.take(SG2)?)?;
+        let g1 = |cur: &mut Cursor| -> Result<C::G1Affine, CeremonyError> {
+            Ok(snarkrs_formats::binfile::g1_of::<C>(cur.take(C::SG1)?)?)
+        };
+        let g2 = |cur: &mut Cursor| -> Result<C::G2Affine, CeremonyError> {
+            Ok(snarkrs_formats::binfile::g2_of::<C>(cur.take(C::SG2)?)?)
+        };
+        let alpha_g1 = g1(&mut cur)?;
+        let beta_g1 = g1(&mut cur)?;
+        let beta_g2 = g2(&mut cur)?;
+        let gamma_g2 = g2(&mut cur)?;
+        let delta_g1 = g1(&mut cur)?;
+        let delta_g2 = g2(&mut cur)?;
         for (p, what) in [
             (&alpha_g1, "alpha_g1"),
             (&beta_g1, "beta_g1"),
@@ -407,23 +436,23 @@ impl Groth16Header {
 
     /// Write section 2 into an already-started section.
     pub fn write(&self, w: &mut BinFileWriter) -> Result<(), CeremonyError> {
-        w.write_prime(&q_le())?;
-        w.write_prime(&r_le())?;
+        w.write_prime(&C::ID.q_le())?;
+        w.write_prime(&C::ID.r_le())?;
         w.write_u32(self.n_vars)?;
         w.write_u32(self.n_public)?;
         w.write_u32(self.domain_size)?;
-        w.write_g1(&self.alpha_g1)?;
-        w.write_g1(&self.beta_g1)?;
-        w.write_g2(&self.beta_g2)?;
-        w.write_g2(&self.gamma_g2)?;
-        w.write_g1(&self.delta_g1)?;
-        w.write_g2(&self.delta_g2)
+        w.write_g1_of::<C>(&self.alpha_g1)?;
+        w.write_g1_of::<C>(&self.beta_g1)?;
+        w.write_g2_of::<C>(&self.beta_g2)?;
+        w.write_g2_of::<C>(&self.gamma_g2)?;
+        w.write_g1_of::<C>(&self.delta_g1)?;
+        w.write_g2_of::<C>(&self.delta_g2)
     }
 }
 
 /// Reject a point that is not on the curve or lies outside the prime-order subgroup.
 ///
-/// Every `same_ratio` in both phases hands `Bn254::multi_pairing` points that came off
+/// Every `same_ratio` in both phases hands the pairing points that came off
 /// disk through `new_unchecked`, and arkworks documents arithmetic on one of those as
 /// meaningless rather than merely slow, so what `verify` reports about such a file is not
 /// a statement about any curve point. snarkjs checks neither, but the sets this is applied
@@ -434,7 +463,13 @@ impl Groth16Header {
 /// The identity passes both tests in arkworks, which is what keeps snarkjs' all-zero
 /// encoding of infinity readable here. Whether infinity is *allowed* at a given position
 /// is a separate question, and `same_ratio` already answers it for the ones that matter.
-pub(crate) fn check_g1(p: &G1Affine, section: u32, what: &str) -> Result<(), CeremonyError> {
+///
+/// On BLS12-381 G1 has a cofactor too, so there the subgroup half does work in both groups.
+pub(crate) fn check_g1<P: SWCurveConfig>(
+    p: &Affine<P>,
+    section: u32,
+    what: &str,
+) -> Result<(), CeremonyError> {
     if !p.is_on_curve() || !p.is_in_correct_subgroup_assuming_on_curve() {
         return Err(CeremonyError::malformed(
             section,
@@ -445,8 +480,12 @@ pub(crate) fn check_g1(p: &G1Affine, section: u32, what: &str) -> Result<(), Cer
 }
 
 /// [`check_g1`] for G2, where the subgroup half is the one that does work: `E'(Fq2)` has a
-/// cofactor, so an off-subgroup point is representable in a way a G1 one is not.
-pub(crate) fn check_g2(p: &G2Affine, section: u32, what: &str) -> Result<(), CeremonyError> {
+/// cofactor, so an off-subgroup point is representable in a way a BN254 G1 one is not.
+pub(crate) fn check_g2<P: SWCurveConfig>(
+    p: &Affine<P>,
+    section: u32,
+    what: &str,
+) -> Result<(), CeremonyError> {
     if !p.is_on_curve() || !p.is_in_correct_subgroup_assuming_on_curve() {
         return Err(CeremonyError::malformed(
             section,
@@ -468,7 +507,31 @@ pub fn check_modulus(cur: &mut Cursor, expected_le: &[u8]) -> Result<(), Ceremon
     Ok(())
 }
 
+/// [`check_modulus`] for a file that has to be on `C`, which names the curve it is on when
+/// that is the other one.
+pub fn check_modulus_of<C: CeremonyCurve>(
+    cur: &mut Cursor,
+    expected_le: &[u8],
+) -> Result<(), CeremonyError> {
+    let n8 = cur.u32()? as usize;
+    let prime = cur.take(n8)?;
+    if prime == expected_le {
+        return Ok(());
+    }
+    let found = CurveId::ALL
+        .into_iter()
+        .find(|id| prime == id.q_le() || prime == id.r_le());
+    Err(match found {
+        Some(found) if found != C::ID => CeremonyError::WrongCurve {
+            expected: C::ID,
+            found,
+        },
+        _ => CeremonyError::UnsupportedCurve,
+    })
+}
+
 /// BN254's base field modulus, plain little-endian, as both headers store it.
+/// `C::ID.q_le()` on any curve.
 pub fn q_le() -> [u8; N8] {
     let mut out = [0u8; N8];
     out.copy_from_slice(&Fq::MODULUS.to_bytes_le());

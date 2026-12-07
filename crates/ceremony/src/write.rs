@@ -32,9 +32,9 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use ark_ff::BigInt;
-use snarkrs_field::{AffineRepr, Field, Fq, Fr, G1Affine, G2Affine, PrimeField};
+use snarkrs_field::{AffineRepr, BigInteger, Field, Fq, Fr, G1Affine, G2Affine, PrimeField};
 
-use crate::{CeremonyError, N8, SG1, SG2};
+use crate::{CeremonyCurve, CeremonyError, N8, SG1, SG2};
 
 /// Points per buffered write in the slice and repeat helpers. 8192 G2 points is a 1 MB
 /// staging buffer, which is small enough to stay resident and large enough that the
@@ -190,8 +190,8 @@ impl BinFileWriter {
     /// `u32 n8` then the modulus as a plain little-endian integer. Both headers store the
     /// prime this way and neither stores a curve name, so this field is the only thing
     /// identifying the curve.
-    pub fn write_prime(&mut self, modulus_le: &[u8; N8]) -> Result<(), CeremonyError> {
-        self.write_u32(N8 as u32)?;
+    pub fn write_prime(&mut self, modulus_le: &[u8]) -> Result<(), CeremonyError> {
+        self.write_u32(modulus_le.len() as u32)?;
         self.write_bytes(modulus_le)
     }
 
@@ -228,6 +228,93 @@ impl BinFileWriter {
         self.write_points(points, g2_lem)
     }
 
+    /// [`Self::write_fr_plain`] on any curve.
+    pub fn write_fr_plain_of<C: CeremonyCurve>(
+        &mut self,
+        v: &C::ScalarField,
+    ) -> Result<(), CeremonyError> {
+        self.write_bytes(&fr_plain_of::<C>(v))
+    }
+
+    /// [`Self::write_fr_double_montgomery`] on any curve.
+    pub fn write_fr_double_montgomery_of<C: CeremonyCurve>(
+        &mut self,
+        v: &C::ScalarField,
+    ) -> Result<(), CeremonyError> {
+        self.write_bytes(&fr_double_montgomery_of::<C>(v))
+    }
+
+    /// [`Self::write_g1`] on any curve.
+    pub fn write_g1_of<C: CeremonyCurve>(&mut self, p: &C::G1Affine) -> Result<(), CeremonyError> {
+        let mut out = vec![0u8; C::SG1];
+        g1_lem_into::<C>(p, &mut out);
+        self.write_bytes(&out)
+    }
+
+    /// [`Self::write_g2`] on any curve.
+    pub fn write_g2_of<C: CeremonyCurve>(&mut self, p: &C::G2Affine) -> Result<(), CeremonyError> {
+        let mut out = vec![0u8; C::SG2];
+        g2_lem_into::<C>(p, &mut out);
+        self.write_bytes(&out)
+    }
+
+    /// [`Self::write_g1_slice`] on any curve.
+    pub fn write_g1_slice_of<C: CeremonyCurve>(
+        &mut self,
+        points: &[C::G1Affine],
+    ) -> Result<(), CeremonyError> {
+        self.write_points_into(points, C::SG1, g1_lem_into::<C>)
+    }
+
+    /// [`Self::write_g2_slice`] on any curve.
+    pub fn write_g2_slice_of<C: CeremonyCurve>(
+        &mut self,
+        points: &[C::G2Affine],
+    ) -> Result<(), CeremonyError> {
+        self.write_points_into(points, C::SG2, g2_lem_into::<C>)
+    }
+
+    /// [`Self::write_g1_repeated`] on any curve.
+    pub fn write_g1_repeated_of<C: CeremonyCurve>(
+        &mut self,
+        p: &C::G1Affine,
+        n: usize,
+    ) -> Result<(), CeremonyError> {
+        let mut one = vec![0u8; C::SG1];
+        g1_lem_into::<C>(p, &mut one);
+        self.write_repeated_bytes(&one, n)
+    }
+
+    /// [`Self::write_g2_repeated`] on any curve.
+    pub fn write_g2_repeated_of<C: CeremonyCurve>(
+        &mut self,
+        p: &C::G2Affine,
+        n: usize,
+    ) -> Result<(), CeremonyError> {
+        let mut one = vec![0u8; C::SG2];
+        g2_lem_into::<C>(p, &mut one);
+        self.write_repeated_bytes(&one, n)
+    }
+
+    /// [`Self::write_points`] with an encoder that fills a slice of `stride` bytes, for a
+    /// width that is not a constant.
+    fn write_points_into<T>(
+        &mut self,
+        points: &[T],
+        stride: usize,
+        enc: impl Fn(&T, &mut [u8]),
+    ) -> Result<(), CeremonyError> {
+        let mut buf = vec![0u8; POINT_BATCH.min(points.len().max(1)) * stride];
+        for batch in points.chunks(POINT_BATCH) {
+            let out = &mut buf[..batch.len() * stride];
+            for (p, o) in batch.iter().zip(out.chunks_exact_mut(stride)) {
+                enc(p, o);
+            }
+            self.write_bytes(out)?;
+        }
+        Ok(())
+    }
+
     fn write_points<C, const N: usize>(
         &mut self,
         points: &[C],
@@ -261,14 +348,19 @@ impl BinFileWriter {
         one: &[u8; N],
         n: usize,
     ) -> Result<(), CeremonyError> {
-        let mut buf = Vec::with_capacity(POINT_BATCH.min(n.max(1)) * N);
+        self.write_repeated_bytes(one, n)
+    }
+
+    fn write_repeated_bytes(&mut self, one: &[u8], n: usize) -> Result<(), CeremonyError> {
+        let width = one.len();
+        let mut buf = Vec::with_capacity(POINT_BATCH.min(n.max(1)) * width);
         for _ in 0..POINT_BATCH.min(n.max(1)) {
             buf.extend_from_slice(one);
         }
         let mut left = n;
         while left > 0 {
             let take = left.min(POINT_BATCH);
-            self.write_bytes(&buf[..take * N])?;
+            self.write_bytes(&buf[..take * width])?;
             left -= take;
         }
         Ok(())
@@ -353,6 +445,86 @@ pub fn g2_lem(p: &G2Affine) -> [u8; SG2] {
     out[N8..2 * N8].copy_from_slice(&fq_lem(&p.x.c1));
     out[2 * N8..3 * N8].copy_from_slice(&fq_lem(&p.y.c0));
     out[3 * N8..].copy_from_slice(&fq_lem(&p.y.c1));
+    out
+}
+
+/// [`fq_lem`] on any curve, into `out[..C::N8Q]`.
+#[inline(always)]
+pub fn fq_lem_into<C: CeremonyCurve>(v: &C::BaseField, out: &mut [u8]) {
+    C::fq_to_montgomery_le(v, out)
+}
+
+/// [`g1_lem`] on any curve, into `out[..C::SG1]`.
+#[inline(always)]
+pub fn g1_lem_into<C: CeremonyCurve>(p: &C::G1Affine, out: &mut [u8]) {
+    let n = C::N8Q;
+    if p.is_zero() {
+        out[..2 * n].fill(0);
+        return;
+    }
+    fq_lem_into::<C>(&p.x, &mut out[..n]);
+    fq_lem_into::<C>(&p.y, &mut out[n..2 * n]);
+}
+
+/// [`g2_lem`] on any curve, into `out[..C::SG2]`.
+#[inline(always)]
+pub fn g2_lem_into<C: CeremonyCurve>(p: &C::G2Affine, out: &mut [u8]) {
+    let n = C::N8Q;
+    if p.is_zero() {
+        out[..4 * n].fill(0);
+        return;
+    }
+    fq_lem_into::<C>(&p.x.c0, &mut out[..n]);
+    fq_lem_into::<C>(&p.x.c1, &mut out[n..2 * n]);
+    fq_lem_into::<C>(&p.y.c0, &mut out[2 * n..3 * n]);
+    fq_lem_into::<C>(&p.y.c1, &mut out[3 * n..4 * n]);
+}
+
+/// [`g1_lem`] on any curve, as a vector.
+pub fn g1_lem_of<C: CeremonyCurve>(p: &C::G1Affine) -> Vec<u8> {
+    let mut out = vec![0u8; C::SG1];
+    g1_lem_into::<C>(p, &mut out);
+    out
+}
+
+/// [`g2_lem`] on any curve, as a vector.
+pub fn g2_lem_of<C: CeremonyCurve>(p: &C::G2Affine) -> Vec<u8> {
+    let mut out = vec![0u8; C::SG2];
+    g2_lem_into::<C>(p, &mut out);
+    out
+}
+
+/// [`fr_plain`] on any curve: `C::N8R` bytes.
+pub fn fr_plain_of<C: CeremonyCurve>(v: &C::ScalarField) -> Vec<u8> {
+    v.into_bigint().to_bytes_le()
+}
+
+/// The element whose value is `R mod r` on `C`, [`fr_double_montgomery_of`]'s second
+/// argument. One inversion; a caller encoding many coefficients takes it once.
+pub fn r_value_of<C: CeremonyCurve>() -> C::ScalarField {
+    snarkrs_formats::binfile::r_inv_of::<C>()
+        .inverse()
+        .expect("R is a unit mod r")
+}
+
+/// [`fr_double_montgomery`] on any curve, into `out[..C::N8R]`: the limbs of `v * R`, with
+/// `r` from [`r_value_of`].
+#[inline]
+pub fn fr_double_montgomery_into<C: CeremonyCurve>(
+    v: &C::ScalarField,
+    r: &C::ScalarField,
+    out: &mut [u8],
+) {
+    let vr = *v * r;
+    for (i, limb) in vr.0 .0.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_le_bytes());
+    }
+}
+
+/// [`fr_double_montgomery_into`] as a vector, inverting `R` on the spot.
+pub fn fr_double_montgomery_of<C: CeremonyCurve>(v: &C::ScalarField) -> Vec<u8> {
+    let mut out = vec![0u8; C::N8R];
+    fr_double_montgomery_into::<C>(v, &r_value_of::<C>(), &mut out);
     out
 }
 

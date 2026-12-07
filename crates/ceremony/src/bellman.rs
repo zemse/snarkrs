@@ -45,45 +45,46 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use rayon::prelude::*;
-use snarkrs_field::{
-    AffineRepr, CurveGroup, FftField, Field, Fr, G1Affine, G1Projective, G2Affine,
-};
+use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, FftField, Field};
 use snarkrs_formats::binfile::{self, BinFile};
 use snarkrs_msm::KeyScale;
 
-use crate::accel::{CpuGroupFft, CpuKeyScale};
 use crate::contribute::{
-    accumulated_transcript, check_protocol, contribution_hash, MpcParams, ZkeyContribution,
+    accumulated_transcript, check_protocol, contribution_hash, MpcParamsOf, ZkeyContributionOf,
 };
 use crate::setup::{
     S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC, S_MPC_PARAMS, S_PROTOCOL, ZKEY_MAGIC,
     ZKEY_MAX_VERSION, ZKEY_SECTIONS, ZKEY_VERSION,
 };
 use crate::transcript::{
-    self, create_delta_key, g1_from_uncompressed, g1_uncompressed, g2_from_uncompressed,
-    g2_uncompressed, CeremonyRng, Digest,
+    self, create_delta_key_of, g1_from_uncompressed_of, g1_uncompressed_into,
+    g2_from_uncompressed_of, g2_uncompressed_into, CeremonyRng, Digest,
 };
 use crate::write::BinFileWriter;
-use crate::{CeremonyError, ContributionKind, ContributionParams, Groth16Header, SG1, SG2};
+use crate::{CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Groth16HeaderOf};
 
 /// Points per read or write while streaming a query. A buffering choice only: nothing
 /// hashes these bytes.
 const CHUNK_POINTS: usize = 1 << 16;
 
 /// Bytes of the six verification-key points that open the file.
-const VK_BYTES: usize = 3 * SG1 + 3 * SG2;
-
-/// `Fr.w[power + 1]`, the primitive `2^(power+1)`-th root of unity. arkworks derives it by
-/// squaring the two-adic root down, which is how ffjavascript builds its table
-/// (`build_fft.js:44-63`).
-fn coset_root(power: u32) -> Result<Fr, CeremonyError> {
-    if power + 1 > Fr::TWO_ADICITY {
-        return Err(CeremonyError::CircuitTooBig(power));
-    }
-    Ok(Fr::get_root_of_unity(1u64 << (power + 1)).expect("2^(power+1) divides r - 1"))
+const fn vk_bytes<C: CeremonyCurve>() -> usize {
+    3 * C::SG1 + 3 * C::SG2
 }
 
-fn log2_domain(header: &Groth16Header) -> Result<u32, CeremonyError> {
+/// `Fr.w[power + 1]`, the primitive `2^(power+1)`-th root of unity, squared down from
+/// snarkjs' root the way ffjavascript builds its table (`build_fft.js:44-63`). Not
+/// arkworks' `get_root_of_unity`, which on BLS12-381 starts from another root.
+fn coset_root<C: CeremonyCurve>(power: u32) -> Result<C::ScalarField, CeremonyError> {
+    if power + 1 > <C::ScalarField as FftField>::TWO_ADICITY {
+        return Err(CeremonyError::CircuitTooBig(power));
+    }
+    Ok(DomainOf::<C>::new(1usize << (power + 1))
+        .map_err(|_| CeremonyError::CircuitTooBig(power))?
+        .group_gen())
+}
+
+fn log2_domain<C: CeremonyCurve>(header: &Groth16HeaderOf<C>) -> Result<u32, CeremonyError> {
     let n = header.domain_size;
     if !n.is_power_of_two() {
         return Err(CeremonyError::malformed(
@@ -94,8 +95,8 @@ fn log2_domain(header: &Groth16Header) -> Result<u32, CeremonyError> {
     Ok(n.trailing_zeros())
 }
 
-fn decode_g1(body: &[u8], id: u32) -> Result<Vec<G1Affine>, CeremonyError> {
-    if !body.len().is_multiple_of(SG1) {
+fn decode_g1<C: CeremonyCurve>(body: &[u8], id: u32) -> Result<Vec<C::G1Affine>, CeremonyError> {
+    if !body.len().is_multiple_of(C::SG1) {
         return Err(CeremonyError::malformed(
             id,
             format!("{} bytes is not a whole number of G1 points", body.len()),
@@ -103,10 +104,24 @@ fn decode_g1(body: &[u8], id: u32) -> Result<Vec<G1Affine>, CeremonyError> {
     }
     Ok(binfile::decode_records(
         body,
-        SG1,
-        G1Affine::identity(),
-        |_, b| binfile::g1(b),
+        C::SG1,
+        C::G1Affine::identity(),
+        |_, b| binfile::g1_of::<C>(b),
     )?)
+}
+
+/// `p` uncompressed, as a vector.
+fn g1_u<C: CeremonyCurve>(p: &C::G1Affine) -> Vec<u8> {
+    let mut out = vec![0u8; C::SG1];
+    g1_uncompressed_into::<C>(p, &mut out);
+    out
+}
+
+/// [`g1_u`] for G2.
+fn g2_u<C: CeremonyCurve>(p: &C::G2Affine) -> Vec<u8> {
+    let mut out = vec![0u8; C::SG2];
+    g2_uncompressed_into::<C>(p, &mut out);
+    out
 }
 
 fn write_count(w: &mut impl Write, n: usize) -> Result<(), CeremonyError> {
@@ -115,7 +130,12 @@ fn write_count(w: &mut impl Write, n: usize) -> Result<(), CeremonyError> {
 }
 
 /// A LEM section as a counted array of uncompressed points (`writePointArray`).
-fn export_array(w: &mut impl Write, body: &[u8], sg: usize, id: u32) -> Result<(), CeremonyError> {
+fn export_array<C: CeremonyCurve>(
+    w: &mut impl Write,
+    body: &[u8],
+    sg: usize,
+    id: u32,
+) -> Result<(), CeremonyError> {
     if !body.len().is_multiple_of(sg) {
         return Err(CeremonyError::malformed(
             id,
@@ -130,10 +150,10 @@ fn export_array(w: &mut impl Write, body: &[u8], sg: usize, id: u32) -> Result<(
             .par_chunks_exact(sg)
             .zip(dst.par_chunks_exact_mut(sg))
             .try_for_each(|(src, dst)| -> Result<(), CeremonyError> {
-                if sg == SG1 {
-                    dst.copy_from_slice(&g1_uncompressed(&binfile::g1(src)?));
+                if sg == C::SG1 {
+                    g1_uncompressed_into::<C>(&binfile::g1_of::<C>(src)?, dst);
                 } else {
-                    dst.copy_from_slice(&g2_uncompressed(&binfile::g2(src)?));
+                    g2_uncompressed_into::<C>(&binfile::g2_of::<C>(src)?, dst);
                 }
                 Ok(())
             })?;
@@ -143,8 +163,11 @@ fn export_array(w: &mut impl Write, body: &[u8], sg: usize, id: u32) -> Result<(
 }
 
 /// Section 9 in bellman's form: `DFT(H)[i] * -2 w^i` for `i < n - 1`.
-fn export_h(section: &[u8], power: u32) -> Result<Vec<G1Affine>, CeremonyError> {
-    let points = decode_g1(section, S_H)?;
+fn export_h<C: CeremonyCurve>(
+    section: &[u8],
+    power: u32,
+) -> Result<Vec<C::G1Affine>, CeremonyError> {
+    let points = decode_g1::<C>(section, S_H)?;
     let n = points.len();
     if n != 1usize << power {
         return Err(CeremonyError::malformed(
@@ -152,13 +175,18 @@ fn export_h(section: &[u8], power: u32) -> Result<Vec<G1Affine>, CeremonyError> 
             format!("{n} points, the domain is 2^{power}"),
         ));
     }
-    let mut a: Vec<G1Projective> = points.par_iter().map(|p| p.into_group()).collect();
-    crate::prepare::group_ifft_g1(&mut a, &CpuGroupFft)?;
+    let mut a: Vec<C::G1> = points.par_iter().map(|p| p.into_group()).collect();
+    C::group_ifft_g1(&mut a)?;
     // `ifft` leaves `(1/n) DFT[-k]` at `k`; undo the reversal, and put `n` in the scale.
     a[1..].reverse();
-    let mut affine = G1Projective::normalize_batch(&a);
-    let first = -Fr::from(2u64) * Fr::from(n as u64);
-    CpuKeyScale.apply_key_g1(&mut affine, first, coset_root(power)?)?;
+    let mut affine = C::G1::normalize_batch(&a);
+    let first = -C::ScalarField::from(2u64) * C::ScalarField::from(n as u64);
+    C::apply_key_g1(
+        C::cpu_key_scale(),
+        &mut affine,
+        first,
+        coset_root::<C>(power)?,
+    )?;
     affine.pop();
     Ok(affine)
 }
@@ -166,33 +194,39 @@ fn export_h(section: &[u8], power: u32) -> Result<Vec<G1Affine>, CeremonyError> 
 /// Write the zkey at `zkey` as a bellman `MPCParameters` file. Backs `snarkjs zkey export
 /// bellman`.
 pub fn export_bellman(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
-    crate::write::staged(out, |stage| export_bellman_inner(zkey, stage))
+    export_bellman_of::<Bn254>(zkey, out)
 }
 
-fn export_bellman_inner(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
+/// [`export_bellman`] on `C`, the curve of the zkey.
+pub fn export_bellman_of<C: CeremonyCurve>(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
+    crate::write::staged(out, |stage| export_bellman_inner::<C>(zkey, stage))
+}
+
+fn export_bellman_inner<C: CeremonyCurve>(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
+    let (sg1, sg2) = (C::SG1, C::SG2);
     let file = BinFile::open(zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&file)?;
-    let header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
-    let mpc = MpcParams::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
+    let mpc = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
     let power = log2_domain(&header)?;
-    let h = export_h(file.unique_section(S_H)?, power)?;
+    let h = export_h::<C>(file.unique_section(S_H)?, power)?;
 
     let mut w = BufWriter::new(File::create(out)?);
-    w.write_all(&g1_uncompressed(&header.alpha_g1))?;
-    w.write_all(&g1_uncompressed(&header.beta_g1))?;
-    w.write_all(&g2_uncompressed(&header.beta_g2))?;
-    w.write_all(&g2_uncompressed(&header.gamma_g2))?;
-    w.write_all(&g1_uncompressed(&header.delta_g1))?;
-    w.write_all(&g2_uncompressed(&header.delta_g2))?;
-    export_array(&mut w, file.unique_section(S_IC)?, SG1, S_IC)?;
+    w.write_all(&g1_u::<C>(&header.alpha_g1))?;
+    w.write_all(&g1_u::<C>(&header.beta_g1))?;
+    w.write_all(&g2_u::<C>(&header.beta_g2))?;
+    w.write_all(&g2_u::<C>(&header.gamma_g2))?;
+    w.write_all(&g1_u::<C>(&header.delta_g1))?;
+    w.write_all(&g2_u::<C>(&header.delta_g2))?;
+    export_array::<C>(&mut w, file.unique_section(S_IC)?, sg1, S_IC)?;
     write_count(&mut w, h.len())?;
     for p in &h {
-        w.write_all(&g1_uncompressed(p))?;
+        w.write_all(&g1_u::<C>(p))?;
     }
-    export_array(&mut w, file.unique_section(S_C)?, SG1, S_C)?;
-    export_array(&mut w, file.unique_section(S_A)?, SG1, S_A)?;
-    export_array(&mut w, file.unique_section(S_B1)?, SG1, S_B1)?;
-    export_array(&mut w, file.unique_section(S_B2)?, SG2, S_B2)?;
+    export_array::<C>(&mut w, file.unique_section(S_C)?, sg1, S_C)?;
+    export_array::<C>(&mut w, file.unique_section(S_A)?, sg1, S_A)?;
+    export_array::<C>(&mut w, file.unique_section(S_B1)?, sg1, S_B1)?;
+    export_array::<C>(&mut w, file.unique_section(S_B2)?, sg2, S_B2)?;
     w.write_all(&mpc.cs_hash)?;
     write_count(&mut w, mpc.contributions.len())?;
     for c in &mpc.contributions {
@@ -202,11 +236,14 @@ fn export_bellman_inner(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
     Ok(())
 }
 
-fn write_contribution(w: &mut impl Write, c: &ZkeyContribution) -> Result<(), CeremonyError> {
-    w.write_all(&g1_uncompressed(&c.delta_after))?;
-    w.write_all(&g1_uncompressed(&c.g1_s))?;
-    w.write_all(&g1_uncompressed(&c.g1_sx))?;
-    w.write_all(&g2_uncompressed(&c.g2_spx))?;
+fn write_contribution<C: CeremonyCurve>(
+    w: &mut impl Write,
+    c: &ZkeyContributionOf<C>,
+) -> Result<(), CeremonyError> {
+    w.write_all(&g1_u::<C>(&c.delta_after))?;
+    w.write_all(&g1_u::<C>(&c.g1_s))?;
+    w.write_all(&g1_u::<C>(&c.g1_sx))?;
+    w.write_all(&g2_u::<C>(&c.g2_spx))?;
     w.write_all(&c.transcript)?;
     Ok(())
 }
@@ -227,11 +264,11 @@ impl<R: Read> Reader<R> {
         self.inner.read_exact(&mut b)?;
         Ok(u32::from_be_bytes(b))
     }
-    fn g1(&mut self) -> Result<G1Affine, CeremonyError> {
-        g1_from_uncompressed(&self.bytes(SG1)?)
+    fn g1<C: CeremonyCurve>(&mut self) -> Result<C::G1Affine, CeremonyError> {
+        g1_from_uncompressed_of::<C>(&self.bytes(C::SG1)?)
     }
-    fn g2(&mut self) -> Result<G2Affine, CeremonyError> {
-        g2_from_uncompressed(&self.bytes(SG2)?)
+    fn g2<C: CeremonyCurve>(&mut self) -> Result<C::G2Affine, CeremonyError> {
+        g2_from_uncompressed_of::<C>(&self.bytes(C::SG2)?)
     }
     fn digest(&mut self) -> Result<Digest, CeremonyError> {
         let mut d = [0u8; 64];
@@ -240,16 +277,19 @@ impl<R: Read> Reader<R> {
     }
     /// The contribution records, as `readMPCParams`' bellman twin reads them. Type and
     /// params are not in the file.
-    fn contributions(&mut self) -> Result<(Digest, Vec<ZkeyContribution>), CeremonyError> {
+    #[allow(clippy::type_complexity)]
+    fn contributions<C: CeremonyCurve>(
+        &mut self,
+    ) -> Result<(Digest, Vec<ZkeyContributionOf<C>>), CeremonyError> {
         let cs_hash = self.digest()?;
         let n = self.u32()?;
         let mut out = Vec::with_capacity((n as usize).min(1024));
         for _ in 0..n {
-            out.push(ZkeyContribution {
-                delta_after: self.g1()?,
-                g1_s: self.g1()?,
-                g1_sx: self.g1()?,
-                g2_spx: self.g2()?,
+            out.push(ZkeyContributionOf {
+                delta_after: self.g1::<C>()?,
+                g1_s: self.g1::<C>()?,
+                g1_sx: self.g1::<C>()?,
+                g2_spx: self.g2::<C>()?,
                 transcript: self.digest()?,
                 kind: ContributionKind::Contribute,
                 params: ContributionParams::default(),
@@ -266,9 +306,20 @@ pub fn bellman_contribute(
     input: &Path,
     output: &Path,
     entropy: &str,
-    scale: &dyn KeyScale,
+    scale: &(dyn KeyScale + 'static),
 ) -> Result<Digest, CeremonyError> {
-    bellman_contribute_with(input, output, transcript::rng_from_entropy(entropy)?, scale)
+    bellman_contribute_of::<Bn254>(input, output, entropy, scale)
+}
+
+/// [`bellman_contribute`] on `C`, the curve `zkey bellman contribute <curve>` names: an
+/// `.mpcparams` file has no header to read it from.
+pub fn bellman_contribute_of<C: CeremonyCurve>(
+    input: &Path,
+    output: &Path,
+    entropy: &str,
+    scale: &C::KeyScale,
+) -> Result<Digest, CeremonyError> {
+    bellman_contribute_with_of::<C>(input, output, transcript::rng_from_entropy(entropy)?, scale)
 }
 
 /// [`bellman_contribute`] with the RNG supplied, so a run can be held against snarkjs'
@@ -277,19 +328,30 @@ pub fn bellman_contribute_with(
     input: &Path,
     output: &Path,
     rng: CeremonyRng,
-    scale: &dyn KeyScale,
+    scale: &(dyn KeyScale + 'static),
+) -> Result<Digest, CeremonyError> {
+    bellman_contribute_with_of::<Bn254>(input, output, rng, scale)
+}
+
+/// [`bellman_contribute_with`] on `C`.
+pub fn bellman_contribute_with_of<C: CeremonyCurve>(
+    input: &Path,
+    output: &Path,
+    rng: CeremonyRng,
+    scale: &C::KeyScale,
 ) -> Result<Digest, CeremonyError> {
     crate::write::staged(output, |stage| {
-        bellman_contribute_inner(input, stage, rng, scale)
+        bellman_contribute_inner::<C>(input, stage, rng, scale)
     })
 }
 
-fn bellman_contribute_inner(
+fn bellman_contribute_inner<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     mut rng: CeremonyRng,
-    scale: &dyn KeyScale,
+    scale: &C::KeyScale,
 ) -> Result<Digest, CeremonyError> {
+    let (sg1, sg2) = (C::SG1, C::SG2);
     let mut r = Reader {
         inner: BufReader::new(File::open(input)?),
     };
@@ -298,22 +360,22 @@ fn bellman_contribute_inner(
     // The chain sits after every query and the key's transcript absorbs it, so the whole
     // file is read before the key is drawn. `zkey contribute` streams instead, but it
     // reads the chain from section 10 first; this file offers no such order.
-    let head = r.bytes(VK_BYTES)?;
-    let alpha_beta_gamma = &head[..2 * SG1 + 2 * SG2];
-    let delta1 = g1_from_uncompressed(&head[2 * SG1 + 2 * SG2..3 * SG1 + 2 * SG2])?;
-    let delta2 = g2_from_uncompressed(&head[3 * SG1 + 2 * SG2..])?;
+    let head = r.bytes(vk_bytes::<C>())?;
+    let alpha_beta_gamma = &head[..2 * sg1 + 2 * sg2];
+    let delta1 = g1_from_uncompressed_of::<C>(&head[2 * sg1 + 2 * sg2..3 * sg1 + 2 * sg2])?;
+    let delta2 = g2_from_uncompressed_of::<C>(&head[3 * sg1 + 2 * sg2..])?;
     let mut arrays = Vec::with_capacity(6);
-    for sg in [SG1, SG1, SG1, SG1, SG1, SG2] {
+    for sg in [sg1, sg1, sg1, sg1, sg1, sg2] {
         let n = r.u32()? as usize;
         arrays.push((n, r.bytes(n * sg)?));
     }
-    let (cs_hash, prior) = r.contributions()?;
-    let mut mpc = MpcParams {
+    let (cs_hash, prior) = r.contributions::<C>()?;
+    let mut mpc = MpcParamsOf::<C> {
         cs_hash,
         contributions: prior,
     };
 
-    let (delta, digest) = create_delta_key(&mut rng, accumulated_transcript(&mpc));
+    let (delta, digest) = create_delta_key_of::<C>(&mut rng, accumulated_transcript(&mpc));
     let delta1 = (delta1 * delta.prv_key.expose()).into_affine();
     let delta2 = (delta2 * delta.prv_key.expose()).into_affine();
     let inv_delta = zeroize::Zeroizing::new(
@@ -323,7 +385,7 @@ fn bellman_contribute_inner(
             .inverse()
             .ok_or_else(|| CeremonyError::BadParams("the contribution key drew zero".into()))?,
     );
-    let current = ZkeyContribution {
+    let current = ZkeyContributionOf::<C> {
         delta_after: delta1,
         g1_s: delta.g1_s,
         g1_sx: delta.g1_sx,
@@ -335,21 +397,21 @@ fn bellman_contribute_inner(
     mpc.contributions.push(current.clone());
 
     w.write_all(alpha_beta_gamma)?;
-    w.write_all(&g1_uncompressed(&delta1))?;
-    w.write_all(&g2_uncompressed(&delta2))?;
+    w.write_all(&g1_u::<C>(&delta1))?;
+    w.write_all(&g2_u::<C>(&delta2))?;
     for (i, (n, body)) in arrays.iter().enumerate() {
         write_count(&mut w, *n)?;
         // IC, A, B1 and B2 are copied; H (1) and L (2) are divided by delta
         // (`applyKeyToChallengeSection` with `first = invDelta`, `inc = 1`).
         if i == 1 || i == 2 {
-            for chunk in body.chunks(CHUNK_POINTS * SG1) {
+            for chunk in body.chunks(CHUNK_POINTS * sg1) {
                 let mut points = chunk
-                    .par_chunks_exact(SG1)
-                    .map(g1_from_uncompressed)
+                    .par_chunks_exact(sg1)
+                    .map(g1_from_uncompressed_of::<C>)
                     .collect::<Result<Vec<_>, _>>()?;
-                scale.apply_key_g1(&mut points, *inv_delta, Fr::ONE)?;
+                C::apply_key_g1(scale, &mut points, *inv_delta, C::ScalarField::ONE)?;
                 for p in &points {
-                    w.write_all(&g1_uncompressed(p))?;
+                    w.write_all(&g1_u::<C>(p))?;
                 }
             }
         } else {
@@ -386,21 +448,32 @@ pub fn import_bellman(
     zkey_new: &Path,
     name: Option<&str>,
 ) -> Result<BellmanImport, CeremonyError> {
-    crate::write::staged(zkey_new, |stage| {
-        import_bellman_inner(zkey_old, mpcparams, stage, name)
-    })
+    import_bellman_of::<Bn254>(zkey_old, mpcparams, zkey_new, name)
 }
 
-fn import_bellman_inner(
+/// [`import_bellman`] on `C`, the curve of `zkey_old`.
+pub fn import_bellman_of<C: CeremonyCurve>(
     zkey_old: &Path,
     mpcparams: &Path,
     zkey_new: &Path,
     name: Option<&str>,
 ) -> Result<BellmanImport, CeremonyError> {
+    crate::write::staged(zkey_new, |stage| {
+        import_bellman_inner::<C>(zkey_old, mpcparams, stage, name)
+    })
+}
+
+fn import_bellman_inner<C: CeremonyCurve>(
+    zkey_old: &Path,
+    mpcparams: &Path,
+    zkey_new: &Path,
+    name: Option<&str>,
+) -> Result<BellmanImport, CeremonyError> {
+    let (sg1, sg2) = (C::SG1, C::SG2);
     let file = BinFile::open(zkey_old, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&file)?;
-    let mut header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
-    let old = MpcParams::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let mut header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
+    let old = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
     let power = log2_domain(&header)?;
     let n_vars = header.n_vars as usize;
     let n_public = header.n_public as usize;
@@ -412,19 +485,19 @@ fn import_bellman_inner(
     // The chain first, at the offset the old header's counts imply
     // (`zkey_import_bellman.js:42-48`), so a mismatch is refused before anything is
     // decoded or written.
-    let skip = VK_BYTES
+    let skip = vk_bytes::<C>()
         + 8
-        + SG1 * n_vars
+        + sg1 * n_vars
         + 4
-        + SG1 * (domain - 1)
+        + sg1 * (domain - 1)
         + 4
-        + SG1 * n_vars
+        + sg1 * n_vars
         + 4
-        + SG1 * n_vars
+        + sg1 * n_vars
         + 4
-        + SG2 * n_vars;
+        + sg2 * n_vars;
     std::io::copy(&mut (&mut r.inner).take(skip as u64), &mut std::io::sink())?;
-    let (cs_hash, mut contributions) = r.contributions()?;
+    let (cs_hash, mut contributions) = r.contributions::<C>()?;
     if cs_hash != old.cs_hash {
         return Err(import_failed(
             "hash of the original circuit does not match with the MPC one",
@@ -461,7 +534,7 @@ fn import_bellman_inner(
     for now in contributions.iter_mut().skip(old.contributions.len()) {
         now.params = params.clone();
     }
-    let new_mpc = MpcParams {
+    let new_mpc = MpcParamsOf::<C> {
         cs_hash,
         contributions,
     };
@@ -470,9 +543,9 @@ fn import_bellman_inner(
     let mut r = Reader {
         inner: BufReader::new(File::open(mpcparams)?),
     };
-    r.bytes(2 * SG1 + 2 * SG2)?;
-    header.delta_g1 = r.g1()?;
-    header.delta_g2 = r.g2()?;
+    r.bytes(2 * sg1 + 2 * sg2)?;
+    header.delta_g1 = r.g1::<C>()?;
+    header.delta_g2 = r.g2::<C>()?;
     let expect = |got: u32, want: usize, what: &str| {
         if got as usize != want {
             return Err(import_failed(&format!(
@@ -491,41 +564,43 @@ fn import_bellman_inner(
     w.end_section()?;
 
     expect(r.u32()?, n_public + 1, "IC")?;
-    r.bytes(SG1 * (n_public + 1))?;
+    r.bytes(sg1 * (n_public + 1))?;
     w.write_section_verbatim(S_IC, file.unique_section(S_IC)?)?;
     w.write_section_verbatim(S_COEFFS, file.unique_section(S_COEFFS)?)?;
 
     expect(r.u32()?, domain - 1, "H")?;
     let mut h = Vec::with_capacity(domain);
-    for chunk in r.bytes(SG1 * (domain - 1))?.as_chunks::<SG1>().0 {
-        h.push(g1_from_uncompressed(chunk)?);
+    for chunk in r.bytes(sg1 * (domain - 1))?.chunks_exact(sg1) {
+        h.push(g1_from_uncompressed_of::<C>(chunk)?);
     }
-    h.push(G1Affine::identity());
-    let w_inv = coset_root(power)?
+    h.push(C::G1Affine::identity());
+    let w_inv = coset_root::<C>(power)?
         .inverse()
         .expect("a root of unity is a unit");
-    let half = Fr::from(2u64).inverse().expect("2 is a unit mod r");
-    CpuKeyScale.apply_key_g1(&mut h, -half, w_inv)?;
-    let mut a: Vec<G1Projective> = h.par_iter().map(|p| p.into_group()).collect();
-    crate::prepare::group_ifft_g1(&mut a, &CpuGroupFft)?;
+    let half = C::ScalarField::from(2u64)
+        .inverse()
+        .expect("2 is a unit mod r");
+    C::apply_key_g1(C::cpu_key_scale(), &mut h, -half, w_inv)?;
+    let mut a: Vec<C::G1> = h.par_iter().map(|p| p.into_group()).collect();
+    C::group_ifft_g1(&mut a)?;
     w.start_section(S_H)?;
-    w.write_g1_slice(&G1Projective::normalize_batch(&a))?;
+    w.write_g1_slice_of::<C>(&C::G1::normalize_batch(&a))?;
     w.end_section()?;
 
     let n_l = n_vars - n_public - 1;
     expect(r.u32()?, n_l, "L")?;
-    let l = r.bytes(SG1 * n_l)?;
+    let l = r.bytes(sg1 * n_l)?;
     w.start_section(S_C)?;
-    for chunk in l.chunks(CHUNK_POINTS * SG1) {
+    for chunk in l.chunks(CHUNK_POINTS * sg1) {
         let points = chunk
-            .par_chunks_exact(SG1)
-            .map(g1_from_uncompressed)
+            .par_chunks_exact(sg1)
+            .map(g1_from_uncompressed_of::<C>)
             .collect::<Result<Vec<_>, _>>()?;
-        w.write_g1_slice(&points)?;
+        w.write_g1_slice_of::<C>(&points)?;
     }
     w.end_section()?;
 
-    for (id, sg, what) in [(S_A, SG1, "A"), (S_B1, SG1, "B1"), (S_B2, SG2, "B2")] {
+    for (id, sg, what) in [(S_A, sg1, "A"), (S_B1, sg1, "B1"), (S_B2, sg2, "B2")] {
         expect(r.u32()?, n_vars, what)?;
         r.bytes(sg * n_vars)?;
         w.write_section_verbatim(id, file.unique_section(id)?)?;
@@ -541,7 +616,7 @@ fn import_bellman_inner(
         contribution_hashes: new_mpc
             .contributions
             .iter()
-            .map(contribution_hash)
+            .map(contribution_hash::<C>)
             .collect(),
     })
 }
@@ -549,7 +624,8 @@ fn import_bellman_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snarkrs_field::UniformRand;
+    use crate::{CpuGroupFft, CpuKeyScale};
+    use snarkrs_field::{Fr, G1Affine, G1Projective, UniformRand};
 
     /// Export's H transform followed by import's is the identity on any vector whose DFT
     /// ends in zero, which is the shape the dropped last point assumes. Checked here on
@@ -577,12 +653,12 @@ mod tests {
         for p in &h {
             section.extend_from_slice(&crate::write::g1_lem(p));
         }
-        let exported = export_h(&section, power).unwrap();
+        let exported = export_h::<Bn254>(&section, power).unwrap();
         assert_eq!(exported.len(), n - 1);
 
         let mut back = exported.clone();
         back.push(G1Affine::identity());
-        let w_inv = coset_root(power).unwrap().inverse().unwrap();
+        let w_inv = coset_root::<Bn254>(power).unwrap().inverse().unwrap();
         let half = Fr::from(2u64).inverse().unwrap();
         CpuKeyScale.apply_key_g1(&mut back, -half, w_inv).unwrap();
         let mut a: Vec<G1Projective> = back.iter().map(|p| p.into_group()).collect();

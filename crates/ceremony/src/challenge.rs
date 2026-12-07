@@ -43,18 +43,18 @@ use std::path::Path;
 use ark_ec::short_weierstrass::Affine;
 use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
-use snarkrs_field::{g1, g2, Field, Fr, G1Affine, G2Affine};
+use snarkrs_field::{Bn254, Field};
 use snarkrs_msm::KeyScale;
 
-use crate::phase1::{self, Phase1Report, PtauGroup, PTAU_NEW_SECTIONS};
-use crate::ptau::{self, Ptau, PtauContribution, PtauHeader, CONTRIBUTION_PREFIX_BYTES};
+use crate::phase1::{self, Phase1Report, PTAU_NEW_SECTIONS};
+use crate::ptau::{self, contribution_prefix_bytes, PtauContributionOf, PtauHeader, PtauOf};
 use crate::transcript::{
-    self, g1_from_compressed, g1_from_uncompressed, g2_from_compressed, g2_from_uncompressed,
-    get_g2_sp, CeremonyRng, Digest, PtauPubKey, PtauPubKeys, Transcript, PERSONALIZATION_ALPHA,
-    PERSONALIZATION_BETA, PERSONALIZATION_TAU, PTAU_PUBKEY_BYTES,
+    self, g1_from_uncompressed_of, g2_from_uncompressed_of, get_g2_sp_of, ptau_pubkey_bytes,
+    CeremonyRng, Digest, PtauPubKeyOf, PtauPubKeysOf, Transcript, PERSONALIZATION_ALPHA,
+    PERSONALIZATION_BETA, PERSONALIZATION_TAU,
 };
 use crate::write::BinFileWriter;
-use crate::{CeremonyError, ContributionKind, ContributionParams, SCG1, SCG2, SG1, SG2};
+use crate::{CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, G1, G2};
 
 /// The `nextChallenge` a `-nopoints` import stores, since without the points there is
 /// nothing to hash (`powersoftau_import.js:28-29`).
@@ -67,41 +67,21 @@ pub const PTAU_NOPOINTS_SECTIONS: u32 = 2;
 /// Bytes of the digest that opens both files.
 const HASH_BYTES: usize = 64;
 
-/// Offset of `nextChallenge` inside a stored record: it sits just before `type` and
-/// `paramLength`, the record's last two fixed u32s.
-const NEXT_CHALLENGE_OFFSET: usize = CONTRIBUTION_PREFIX_BYTES - 8 - HASH_BYTES;
+/// Offset of `nextChallenge` inside a stored record on BN254: it sits just before `type`
+/// and `paramLength`, the record's last two fixed u32s.
+#[cfg(test)]
+const NEXT_CHALLENGE_OFFSET: usize = crate::ptau::CONTRIBUTION_PREFIX_BYTES - 8 - HASH_BYTES;
+
+/// [`NEXT_CHALLENGE_OFFSET`] on `C`.
+const fn next_challenge_offset<C: CeremonyCurve>() -> usize {
+    contribution_prefix_bytes::<C>() - 8 - HASH_BYTES
+}
 
 /// Points per chunk when streaming a challenge or response. Only digests are taken over
 /// these, so the size is a buffering choice; it is `floor(2^20 / sG)`, a megabyte of
 /// uncompressed points.
 const fn stream_chunk(sg: usize) -> usize {
     (1 << 20) / sg
-}
-
-/// The two parsers a response and a challenge need on top of [`PtauGroup`]'s encoders.
-trait WireGroup: PtauGroup {
-    fn from_uncompressed(bytes: &[u8]) -> Result<Self, CeremonyError>;
-    fn from_compressed(bytes: &[u8]) -> Result<Self, CeremonyError>;
-}
-
-// `Affine<Config>` rather than the aliases, for the coherence reason given at
-// `PtauGroup`'s impls in `phase1`.
-impl WireGroup for Affine<g1::Config> {
-    fn from_uncompressed(bytes: &[u8]) -> Result<Self, CeremonyError> {
-        g1_from_uncompressed(bytes)
-    }
-    fn from_compressed(bytes: &[u8]) -> Result<Self, CeremonyError> {
-        g1_from_compressed(bytes)
-    }
-}
-
-impl WireGroup for Affine<g2::Config> {
-    fn from_uncompressed(bytes: &[u8]) -> Result<Self, CeremonyError> {
-        g2_from_uncompressed(bytes)
-    }
-    fn from_compressed(bytes: &[u8]) -> Result<Self, CeremonyError> {
-        g2_from_compressed(bytes)
-    }
 }
 
 /// What `export challenge` read out of the ptau.
@@ -122,17 +102,28 @@ pub struct ExportedChallenge {
 /// declares: the points were changed after the record that hashed them. snarkjs leaves
 /// that file at `out`; here it is discarded and an existing `out` is left as it was.
 pub fn export_challenge(ptau: &Path, out: &Path) -> Result<ExportedChallenge, CeremonyError> {
-    crate::write::staged(out, |stage| export_challenge_inner(ptau, stage))
+    export_challenge_of::<Bn254>(ptau, out)
 }
 
-fn export_challenge_inner(ptau: &Path, out: &Path) -> Result<ExportedChallenge, CeremonyError> {
-    let file = Ptau::open(ptau)?;
+/// [`export_challenge`] on `C`.
+pub fn export_challenge_of<C: CeremonyCurve>(
+    ptau: &Path,
+    out: &Path,
+) -> Result<ExportedChallenge, CeremonyError> {
+    crate::write::staged(out, |stage| export_challenge_inner::<C>(ptau, stage))
+}
+
+fn export_challenge_inner<C: CeremonyCurve>(
+    ptau: &Path,
+    out: &Path,
+) -> Result<ExportedChallenge, CeremonyError> {
+    let file = PtauOf::<C>::open(ptau)?;
     let n = file.domain();
     let contributions = file.contributions()?;
     let (last_response_hash, declared) = match contributions.last() {
         None => (
             transcript::blake2b512(b""),
-            phase1::first_challenge_hash(file.power()),
+            phase1::first_challenge_hash_of::<C>(file.power()),
         ),
         Some(c) => (c.response_hash()?, c.next_challenge),
     };
@@ -141,11 +132,11 @@ fn export_challenge_inner(ptau: &Path, out: &Path) -> Result<ExportedChallenge, 
     let mut h = Blake2b512::new();
     w.write_all(&last_response_hash)?;
     h.update(last_response_hash);
-    export_section::<G1Affine>(&file, ptau::S_TAU_G1, n * 2 - 1, &mut w, &mut h)?;
-    export_section::<G2Affine>(&file, ptau::S_TAU_G2, n, &mut w, &mut h)?;
-    export_section::<G1Affine>(&file, ptau::S_ALPHA_TAU_G1, n, &mut w, &mut h)?;
-    export_section::<G1Affine>(&file, ptau::S_BETA_TAU_G1, n, &mut w, &mut h)?;
-    export_section::<G2Affine>(&file, ptau::S_BETA_G2, 1, &mut w, &mut h)?;
+    export_section::<C, G1>(&file, ptau::S_TAU_G1, n * 2 - 1, &mut w, &mut h)?;
+    export_section::<C, G2>(&file, ptau::S_TAU_G2, n, &mut w, &mut h)?;
+    export_section::<C, G1>(&file, ptau::S_ALPHA_TAU_G1, n, &mut w, &mut h)?;
+    export_section::<C, G1>(&file, ptau::S_BETA_TAU_G1, n, &mut w, &mut h)?;
+    export_section::<C, G2>(&file, ptau::S_BETA_G2, 1, &mut w, &mut h)?;
     w.flush()?;
     let challenge_hash: Digest = h.finalize().into();
 
@@ -162,24 +153,24 @@ fn export_challenge_inner(ptau: &Path, out: &Path) -> Result<ExportedChallenge, 
 }
 
 /// One ptau section, LEM on disk, written and hashed uncompressed.
-fn export_section<C: WireGroup>(
-    file: &Ptau,
+fn export_section<C: CeremonyCurve, G: Group<C>>(
+    file: &PtauOf<C>,
     id: u32,
     n_points: usize,
     w: &mut impl Write,
     h: &mut Blake2b512,
 ) -> Result<(), CeremonyError> {
-    let chunk = stream_chunk(C::SG).min(n_points.max(1));
-    let mut u = vec![0u8; chunk * C::SG];
+    let chunk = stream_chunk(G::SG).min(n_points.max(1));
+    let mut u = vec![0u8; chunk * G::SG];
     let mut done = 0usize;
     while done < n_points {
         let n = (n_points - done).min(chunk);
-        let lem = file.section_elements(id, C::SG, done, n)?;
-        let out = &mut u[..n * C::SG];
-        lem.par_chunks_exact(C::SG)
-            .zip(out.par_chunks_exact_mut(C::SG))
+        let lem = file.section_elements(id, G::SG, done, n)?;
+        let out = &mut u[..n * G::SG];
+        lem.par_chunks_exact(G::SG)
+            .zip(out.par_chunks_exact_mut(G::SG))
             .try_for_each(|(src, dst)| -> Result<(), CeremonyError> {
-                C::from_lem(src)?.write_uncompressed(dst);
+                G::encode_uncompressed(&G::decode_lem(src)?, dst);
                 Ok(())
             })?;
         w.write_all(out)?;
@@ -206,8 +197,13 @@ pub struct ChallengeResponse {
 /// that size: `64 + (2n-1) sG1 + n sG2 + 2n sG1 + sG2`, solved for `n`
 /// (`powersoftau_challenge_contribute.js:49-59`).
 pub fn challenge_power(size: u64) -> Option<u32> {
-    let per = (4 * SG1 + SG2) as u64;
-    let num = (size + SG1 as u64).checked_sub((HASH_BYTES + SG2) as u64)?;
+    challenge_power_of::<Bn254>(size)
+}
+
+/// [`challenge_power`] on `C`.
+pub fn challenge_power_of<C: CeremonyCurve>(size: u64) -> Option<u32> {
+    let per = (4 * C::SG1 + C::SG2) as u64;
+    let num = (size + C::SG1 as u64).checked_sub((HASH_BYTES + C::SG2) as u64)?;
     if num % per != 0 {
         return None;
     }
@@ -218,11 +214,16 @@ pub fn challenge_power(size: u64) -> Option<u32> {
 /// Bytes of a response at `power`, the size `import response` insists on
 /// (`powersoftau_import.js:45-53`).
 pub fn response_bytes(power: u32) -> u64 {
+    response_bytes_of::<Bn254>(power)
+}
+
+/// [`response_bytes`] on `C`.
+pub fn response_bytes_of<C: CeremonyCurve>(power: u32) -> u64 {
     let n = 1u64 << power;
-    (HASH_BYTES + PTAU_PUBKEY_BYTES + SCG2) as u64
-        + (2 * n - 1) * SCG1 as u64
-        + n * SCG2 as u64
-        + 2 * n * SCG1 as u64
+    (HASH_BYTES + ptau_pubkey_bytes::<C>() + C::SCG2) as u64
+        + (2 * n - 1) * C::SCG1 as u64
+        + n * C::SCG2 as u64
+        + 2 * n * C::SCG1 as u64
 }
 
 /// Contribute to the challenge at `challenge` with the contributor's entropy, writing the
@@ -231,9 +232,20 @@ pub fn challenge_contribute(
     challenge: &Path,
     response: &Path,
     entropy: &str,
-    scale: &dyn KeyScale,
+    scale: &(dyn KeyScale + 'static),
 ) -> Result<ChallengeResponse, CeremonyError> {
-    challenge_contribute_with(
+    challenge_contribute_of::<Bn254>(challenge, response, entropy, scale)
+}
+
+/// [`challenge_contribute`] on `C`, the curve `challenge contribute <curve>` names: a
+/// challenge file has no header to read it from.
+pub fn challenge_contribute_of<C: CeremonyCurve>(
+    challenge: &Path,
+    response: &Path,
+    entropy: &str,
+    scale: &C::KeyScale,
+) -> Result<ChallengeResponse, CeremonyError> {
+    challenge_contribute_with_of::<C>(
         challenge,
         response,
         transcript::rng_from_entropy(entropy)?,
@@ -247,22 +259,32 @@ pub fn challenge_contribute_with(
     challenge: &Path,
     response: &Path,
     rng: CeremonyRng,
-    scale: &dyn KeyScale,
+    scale: &(dyn KeyScale + 'static),
+) -> Result<ChallengeResponse, CeremonyError> {
+    challenge_contribute_with_of::<Bn254>(challenge, response, rng, scale)
+}
+
+/// [`challenge_contribute_with`] on `C`.
+pub fn challenge_contribute_with_of<C: CeremonyCurve>(
+    challenge: &Path,
+    response: &Path,
+    rng: CeremonyRng,
+    scale: &C::KeyScale,
 ) -> Result<ChallengeResponse, CeremonyError> {
     crate::write::staged(response, |stage| {
-        challenge_contribute_inner(challenge, stage, rng, scale)
+        challenge_contribute_inner::<C>(challenge, stage, rng, scale)
     })
 }
 
-fn challenge_contribute_inner(
+fn challenge_contribute_inner<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,
     mut rng: CeremonyRng,
-    scale: &dyn KeyScale,
+    scale: &C::KeyScale,
 ) -> Result<ChallengeResponse, CeremonyError> {
     let mut input = File::open(challenge)?;
     let size = input.metadata()?.len();
-    let power = challenge_power(size)
+    let power = challenge_power_of::<C>(size)
         .ok_or_else(|| CeremonyError::BadParams("invalid challenge file size".into()))?;
     phase1::check_power(power)?;
     let n = 1usize << power;
@@ -283,7 +305,7 @@ fn challenge_contribute_inner(
     let mut claimed_previous_response = [0u8; HASH_BYTES];
     input.read_exact(&mut claimed_previous_response)?;
 
-    let key = transcript::create_ptau_key(&mut rng, &challenge_hash);
+    let key = transcript::create_ptau_key_of::<C>(&mut rng, &challenge_hash);
     let tau = *key.tau.prv_key.expose();
     let alpha = *key.alpha.prv_key.expose();
     let beta = *key.beta.prv_key.expose();
@@ -294,11 +316,12 @@ fn challenge_contribute_inner(
     rh.update(challenge_hash);
     let mut sections = || -> Result<(), CeremonyError> {
         let io = (&mut input, &mut w, &mut rh);
-        apply_key_section::<G1Affine>(io.0, io.1, io.2, n * 2 - 1, Fr::ONE, tau, scale)?;
-        apply_key_section::<G2Affine>(io.0, io.1, io.2, n, Fr::ONE, tau, scale)?;
-        apply_key_section::<G1Affine>(io.0, io.1, io.2, n, alpha, tau, scale)?;
-        apply_key_section::<G1Affine>(io.0, io.1, io.2, n, beta, tau, scale)?;
-        apply_key_section::<G2Affine>(io.0, io.1, io.2, 1, beta, tau, scale)?;
+        let one = C::ScalarField::ONE;
+        apply_key_section::<C, G1>(io.0, io.1, io.2, n * 2 - 1, one, tau, scale)?;
+        apply_key_section::<C, G2>(io.0, io.1, io.2, n, one, tau, scale)?;
+        apply_key_section::<C, G1>(io.0, io.1, io.2, n, alpha, tau, scale)?;
+        apply_key_section::<C, G1>(io.0, io.1, io.2, n, beta, tau, scale)?;
+        apply_key_section::<C, G2>(io.0, io.1, io.2, 1, beta, tau, scale)?;
         Ok(())
     };
     let result = sections();
@@ -308,7 +331,7 @@ fn challenge_contribute_inner(
     }
     result?;
 
-    let pubkey = transcript::write_ptau_pubkey(&key.pubkeys(), false);
+    let pubkey = transcript::write_ptau_pubkey_of::<C>(&key.pubkeys(), false);
     w.write_all(&pubkey)?;
     rh.update(pubkey);
     w.flush()?;
@@ -322,34 +345,34 @@ fn challenge_contribute_inner(
 
 /// `applyKeyToChallengeSection` with `COMPRESSED` output (`mpc_applykey.js:55-77`): read
 /// uncompressed, scale point `i` by `first * inc^i`, write and hash compressed.
-fn apply_key_section<C: WireGroup>(
+fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
     input: &mut File,
     w: &mut impl Write,
     h: &mut Blake2b512,
     n_points: usize,
-    first: Fr,
-    inc: Fr,
-    scale: &dyn KeyScale,
+    first: C::ScalarField,
+    inc: C::ScalarField,
+    scale: &C::KeyScale,
 ) -> Result<(), CeremonyError> {
-    let chunk = stream_chunk(C::SG).min(n_points.max(1));
-    let mut u = vec![0u8; chunk * C::SG];
-    let mut c = vec![0u8; chunk * C::SCG];
+    let chunk = stream_chunk(G::SG).min(n_points.max(1));
+    let mut u = vec![0u8; chunk * G::SG];
+    let mut c = vec![0u8; chunk * G::SCG];
     let mut t = first;
     let mut done = 0usize;
     while done < n_points {
         let n = (n_points - done).min(chunk);
-        let raw = &mut u[..n * C::SG];
+        let raw = &mut u[..n * G::SG];
         input.read_exact(raw)?;
         let mut points = raw
-            .par_chunks_exact(C::SG)
-            .map(C::from_uncompressed)
-            .collect::<Result<Vec<C>, _>>()?;
-        C::apply_key(scale, &mut points, t, inc)?;
-        let out = &mut c[..n * C::SCG];
+            .par_chunks_exact(G::SG)
+            .map(G::decode_uncompressed)
+            .collect::<Result<Vec<Affine<G::Config>>, _>>()?;
+        G::apply_key(scale, &mut points, t, inc)?;
+        let out = &mut c[..n * G::SCG];
         points
             .par_iter()
-            .zip(out.par_chunks_exact_mut(C::SCG))
-            .for_each(|(p, dst)| p.write_compressed(dst));
+            .zip(out.par_chunks_exact_mut(G::SCG))
+            .for_each(|(p, dst)| G::encode_compressed(p, dst));
         w.write_all(out)?;
         h.update(&*out);
         done += n;
@@ -380,19 +403,30 @@ pub fn import_response(
     name: Option<&str>,
     import_points: bool,
 ) -> Result<Phase1Report, CeremonyError> {
-    crate::write::staged(ptau_out, |stage| {
-        import_response_inner(ptau_in, response, stage, name, import_points)
-    })
+    import_response_of::<Bn254>(ptau_in, response, ptau_out, name, import_points)
 }
 
-fn import_response_inner(
+/// [`import_response`] on `C`, the curve of `ptau_in`.
+pub fn import_response_of<C: CeremonyCurve>(
     ptau_in: &Path,
     response: &Path,
     ptau_out: &Path,
     name: Option<&str>,
     import_points: bool,
 ) -> Result<Phase1Report, CeremonyError> {
-    let old = Ptau::open(ptau_in)?;
+    crate::write::staged(ptau_out, |stage| {
+        import_response_inner::<C>(ptau_in, response, stage, name, import_points)
+    })
+}
+
+fn import_response_inner<C: CeremonyCurve>(
+    ptau_in: &Path,
+    response: &Path,
+    ptau_out: &Path,
+    name: Option<&str>,
+    import_points: bool,
+) -> Result<Phase1Report, CeremonyError> {
+    let old = PtauOf::<C>::open(ptau_in)?;
     let power = old.power();
     phase1::check_power(power)?;
     let n = 1usize << power;
@@ -404,7 +438,7 @@ fn import_response_inner(
     params.encode()?;
 
     let mut resp = File::open(response)?;
-    if resp.metadata()?.len() != response_bytes(power) {
+    if resp.metadata()?.len() != response_bytes_of::<C>(power) {
         return Err(CeremonyError::BadParams(
             "size of the contribution is invalid".into(),
         ));
@@ -419,8 +453,8 @@ fn import_response_inner(
         // `last_record` is that record.
         last_challenge = previous;
         if let Some(at) = last_record {
-            prior_records[at + NEXT_CHALLENGE_OFFSET..at + NEXT_CHALLENGE_OFFSET + HASH_BYTES]
-                .copy_from_slice(&previous);
+            let off = next_challenge_offset::<C>();
+            prior_records[at + off..at + off + HASH_BYTES].copy_from_slice(&previous);
         }
     }
     if previous != last_challenge {
@@ -439,7 +473,7 @@ fn import_response_inner(
             PTAU_NOPOINTS_SECTIONS
         },
     )?;
-    phase1::write_header(&mut w, power, power)?;
+    phase1::write_header::<C>(&mut w, power, power)?;
 
     let mut hasher = Transcript::new();
     hasher.update(&previous);
@@ -449,30 +483,31 @@ fn import_response_inner(
         hasher: &mut hasher,
         import_points,
     };
-    let tau_g1 = io.section::<G1Affine>(ptau::S_TAU_G1, n * 2 - 1, 1)?;
-    let tau_g2 = io.section::<G2Affine>(ptau::S_TAU_G2, n, 1)?;
-    let alpha_g1 = io.section::<G1Affine>(ptau::S_ALPHA_TAU_G1, n, 0)?;
-    let beta_g1 = io.section::<G1Affine>(ptau::S_BETA_TAU_G1, n, 0)?;
-    let beta_g2 = io.section::<G2Affine>(ptau::S_BETA_G2, 1, 0)?;
+    let tau_g1 = io.section::<C, G1>(ptau::S_TAU_G1, n * 2 - 1, 1)?;
+    let tau_g2 = io.section::<C, G2>(ptau::S_TAU_G2, n, 1)?;
+    let alpha_g1 = io.section::<C, G1>(ptau::S_ALPHA_TAU_G1, n, 0)?;
+    let beta_g1 = io.section::<C, G1>(ptau::S_BETA_TAU_G1, n, 0)?;
+    let beta_g2 = io.section::<C, G2>(ptau::S_BETA_G2, 1, 0)?;
 
     let partial_hash = hasher.partial_hash();
-    let mut key_bytes = [0u8; PTAU_PUBKEY_BYTES];
+    let mut key_bytes = vec![0u8; ptau_pubkey_bytes::<C>()];
     resp.read_exact(&mut key_bytes)?;
     hasher.update(&key_bytes);
     let response_hash = hasher.finalize();
-    let pubkeys = read_uncompressed_pubkey(&key_bytes, &last_challenge)?;
+    let pubkeys = read_uncompressed_pubkey::<C>(&key_bytes, &last_challenge)?;
 
     let next_challenge = if import_points {
         let mut next = Transcript::new();
         next.update(&response_hash);
-        let mut at = ptau::PREAMBLE_BYTES + ptau::SECTION_FRAMING + PtauHeader::BYTES as u64;
+        let mut at = ptau::PREAMBLE_BYTES + ptau::SECTION_FRAMING + PtauHeader::bytes::<C>() as u64;
         let mut back = File::open(ptau_out)?;
-        for (sg, count) in [(SG1, n * 2 - 1), (SG2, n), (SG1, n), (SG1, n), (SG2, 1)] {
+        let (sg1, sg2) = (C::SG1, C::SG2);
+        for (sg, count) in [(sg1, n * 2 - 1), (sg2, n), (sg1, n), (sg1, n), (sg2, 1)] {
             at += ptau::SECTION_FRAMING;
-            if sg == SG1 {
-                phase1::hash_section_u::<G1Affine>(&mut back, at, count, &mut next)?;
+            if sg == sg1 {
+                phase1::hash_section_u::<C, G1>(&mut back, at, count, &mut next)?;
             } else {
-                phase1::hash_section_u::<G2Affine>(&mut back, at, count, &mut next)?;
+                phase1::hash_section_u::<C, G2>(&mut back, at, count, &mut next)?;
             }
             at += (count * sg) as u64;
         }
@@ -481,7 +516,7 @@ fn import_response_inner(
         NO_HASH
     };
 
-    let record = PtauContribution {
+    let record = PtauContributionOf::<C> {
         tau_g1,
         tau_g2,
         alpha_g1,
@@ -512,7 +547,10 @@ fn import_response_inner(
 /// within them. Records are carried forward byte for byte, as `contribute` does, except
 /// for the one `nextChallenge` a `-nopoints` predecessor forces [`import_response`] to
 /// rewrite.
-fn prior_records(old: &Ptau) -> Result<(u32, Vec<u8>, Option<usize>), CeremonyError> {
+fn prior_records<C: CeremonyCurve>(
+    old: &PtauOf<C>,
+) -> Result<(u32, Vec<u8>, Option<usize>), CeremonyError> {
+    let prefix = contribution_prefix_bytes::<C>();
     let section = old.section(ptau::S_CONTRIBUTIONS)?;
     let bad = |why: &str| CeremonyError::malformed(ptau::S_CONTRIBUTIONS, why.to_owned());
     let count = u32::from_le_bytes(
@@ -527,15 +565,12 @@ fn prior_records(old: &Ptau) -> Result<(u32, Vec<u8>, Option<usize>), CeremonyEr
     let mut last = None;
     for _ in 0..count {
         let head = records
-            .get(at..at + CONTRIBUTION_PREFIX_BYTES)
+            .get(at..at + prefix)
             .ok_or_else(|| bad("record runs past the section"))?;
-        let param_len = u32::from_le_bytes(
-            head[CONTRIBUTION_PREFIX_BYTES - 4..]
-                .try_into()
-                .expect("four bytes"),
-        ) as usize;
+        let param_len =
+            u32::from_le_bytes(head[prefix - 4..].try_into().expect("four bytes")) as usize;
         last = Some(at);
-        at += CONTRIBUTION_PREFIX_BYTES + param_len;
+        at += prefix + param_len;
     }
     if at != records.len() {
         return Err(bad("records do not fill the section"));
@@ -546,19 +581,23 @@ fn prior_records(old: &Ptau) -> Result<(u32, Vec<u8>, Option<usize>), CeremonyEr
 /// `fromPtauPubKeyRpr(buff, 0, curve, false)`: the response's nine points, uncompressed.
 /// The three `g2_sp` are not in the file and are derived from the challenge the response
 /// answers, as a read of the stored record would.
-fn read_uncompressed_pubkey(
-    bytes: &[u8; PTAU_PUBKEY_BYTES],
+fn read_uncompressed_pubkey<C: CeremonyCurve>(
+    bytes: &[u8],
     challenge: &Digest,
-) -> Result<PtauPubKeys, CeremonyError> {
-    let g1 = |i: usize| g1_from_uncompressed(&bytes[i * SG1..(i + 1) * SG1]);
-    let g2 = |i: usize| g2_from_uncompressed(&bytes[6 * SG1 + i * SG2..6 * SG1 + (i + 1) * SG2]);
-    let key = |g1_s: G1Affine, g1_sx: G1Affine, g2_spx: G2Affine, personalization: u8| PtauPubKey {
-        g1_s,
-        g1_sx,
-        g2_sp: get_g2_sp(personalization, challenge, &g1_s, &g1_sx),
-        g2_spx,
+) -> Result<PtauPubKeysOf<C>, CeremonyError> {
+    let (sg1, sg2) = (C::SG1, C::SG2);
+    let g1 = |i: usize| g1_from_uncompressed_of::<C>(&bytes[i * sg1..(i + 1) * sg1]);
+    let g2 =
+        |i: usize| g2_from_uncompressed_of::<C>(&bytes[6 * sg1 + i * sg2..6 * sg1 + (i + 1) * sg2]);
+    let key = |g1_s: C::G1Affine, g1_sx: C::G1Affine, g2_spx: C::G2Affine, personalization: u8| {
+        PtauPubKeyOf::<C> {
+            g1_s,
+            g1_sx,
+            g2_sp: get_g2_sp_of::<C>(personalization, challenge, &g1_s, &g1_sx),
+            g2_spx,
+        }
     };
-    Ok(PtauPubKeys {
+    Ok(PtauPubKeysOf {
         tau: key(g1(0)?, g1(1)?, g2(0)?, PERSONALIZATION_TAU),
         alpha: key(g1(2)?, g1(3)?, g2(1)?, PERSONALIZATION_ALPHA),
         beta: key(g1(4)?, g1(5)?, g2(2)?, PERSONALIZATION_BETA),
@@ -577,18 +616,18 @@ impl ImportIo<'_> {
     /// `processSection` (`powersoftau_import.js:131-203`): hash the compressed points in
     /// import's chunking, write them LEM when importing points, and return element `keep`
     /// for the record.
-    fn section<C: WireGroup>(
+    fn section<C: CeremonyCurve, G: Group<C>>(
         &mut self,
         id: u32,
         n_points: usize,
         keep: usize,
-    ) -> Result<C, CeremonyError> {
-        let chunk = import_chunk(C::SG, C::SCG, self.import_points);
-        let mut comp = vec![0u8; chunk.min(n_points) * C::SCG];
+    ) -> Result<Affine<G::Config>, CeremonyError> {
+        let chunk = import_chunk(G::SG, G::SCG, self.import_points);
+        let mut comp = vec![0u8; chunk.min(n_points) * G::SCG];
         let mut lem = vec![
             0u8;
             if self.import_points {
-                comp.len() * 2
+                chunk.min(n_points) * G::SG
             } else {
                 0
             }
@@ -600,26 +639,26 @@ impl ImportIo<'_> {
         let mut done = 0usize;
         while done < n_points {
             let n = (n_points - done).min(chunk);
-            let buf = &mut comp[..n * C::SCG];
+            let buf = &mut comp[..n * G::SCG];
             self.resp.read_exact(buf)?;
             self.hasher.update(buf);
             if self.import_points {
                 let points = buf
-                    .par_chunks_exact(C::SCG)
-                    .map(C::from_compressed)
-                    .collect::<Result<Vec<C>, _>>()?;
-                let out = &mut lem[..n * C::SG];
+                    .par_chunks_exact(G::SCG)
+                    .map(G::decode_compressed)
+                    .collect::<Result<Vec<Affine<G::Config>>, _>>()?;
+                let out = &mut lem[..n * G::SG];
                 points
                     .par_iter()
-                    .zip(out.par_chunks_exact_mut(C::SG))
-                    .for_each(|(p, dst)| p.write_lem(dst));
+                    .zip(out.par_chunks_exact_mut(G::SG))
+                    .for_each(|(p, dst)| G::encode_lem(p, dst));
                 self.w.write_bytes(out)?;
                 if keep >= done && keep < done + n {
                     kept = Some(points[keep - done]);
                 }
             } else if keep >= done && keep < done + n {
-                let at = (keep - done) * C::SCG;
-                kept = Some(C::from_compressed(&buf[at..at + C::SCG])?);
+                let at = (keep - done) * G::SCG;
+                kept = Some(G::decode_compressed(&buf[at..at + G::SCG])?);
             }
             done += n;
         }
@@ -638,6 +677,8 @@ impl ImportIo<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::PTAU_PUBKEY_BYTES;
+    use crate::{SG1, SG2};
 
     /// The size formula and its inverse agree, and a size between two powers is refused.
     #[test]

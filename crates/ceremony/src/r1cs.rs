@@ -24,12 +24,13 @@
 //! view and [`SignalIndex`] is the second, built by the same counting sort that
 //! [`snarkrs_formats::Coefficients`] uses on zkey section 4.
 
+use std::marker::PhantomData;
 use std::path::Path;
 
-use snarkrs_field::Fr;
-use snarkrs_formats::binfile::{expect_records, fr_normal, BinFile, Cursor};
+use snarkrs_field::Bn254;
+use snarkrs_formats::binfile::{expect_records, fr_normal_of, BinFile, Cursor};
 
-use crate::CeremonyError;
+use crate::{CeremonyCurve, CeremonyError};
 
 /// `.r1cs` magic (`r1csfile.js:359`).
 pub const R1CS_MAGIC: &[u8; 4] = b"r1cs";
@@ -46,8 +47,8 @@ pub const S_CUSTOM_GATES_USES: u32 = 5;
 /// One term of a linear combination on disk: `u32` signal index then one `n8` coefficient.
 pub const TERM_BYTES: usize = 4 + crate::N8;
 
-/// Section 1, in field order. `n8` and `prime` are checked against BN254 at open, so they
-/// are not kept.
+/// Section 1, in field order. `n8` and `prime` are checked against the curve at open, so
+/// they are not kept. `n8` is 32 on both curves, so the layout of every section is too.
 #[derive(Clone, Copy, Debug)]
 pub struct R1csHeader {
     /// Includes signal 0, the constant ONE.
@@ -146,12 +147,16 @@ impl MatrixNnz {
 /// Section 2 is deliberately not decoded into `Fr` up front. It is a bare concatenation of
 /// `nConstraints` records with no count prefix and no index, so the parse is one forward
 /// walk either way, and setup wants the raw coefficient bytes rather than field elements.
-pub struct R1cs {
+pub struct R1csOf<C: CeremonyCurve> {
     file: BinFile,
     header: R1csHeader,
+    curve: PhantomData<C>,
 }
 
-impl R1cs {
+/// [`R1csOf`] on BN254.
+pub type R1cs = R1csOf<Bn254>;
+
+impl<C: CeremonyCurve> R1csOf<C> {
     /// Map the file, check the magic, the version and the prime, and parse section 1.
     pub fn open(path: &Path) -> Result<Self, CeremonyError> {
         Self::parse(BinFile::open(path, R1CS_MAGIC, R1CS_MAX_VERSION)?)
@@ -167,7 +172,7 @@ impl R1cs {
         let mut cur = Cursor::new(file.unique_section(S_HEADER)?, S_HEADER);
         // `u32 n8` then the prime, the same shape both other headers use, except that here
         // the prime is `r` rather than `q`.
-        crate::check_modulus(&mut cur, &crate::r_le())?;
+        crate::check_modulus_of::<C>(&mut cur, &C::ID.r_le())?;
         let header = R1csHeader {
             n_vars: cur.u32()?,
             n_outputs: cur.u32()?,
@@ -186,7 +191,11 @@ impl R1cs {
         // pointers are u64, so its size has no ceiling of its own: a 2^25 circuit's runs
         // past 4 GiB.
         file.unique_section(S_CONSTRAINTS)?;
-        Ok(Self { file, header })
+        Ok(Self {
+            file,
+            header,
+            curve: PhantomData,
+        })
     }
 
     pub fn header(&self) -> &R1csHeader {
@@ -336,8 +345,8 @@ impl R1cs {
     /// (`wasm_field1.js:238-241`) and puts it back. Decoding these bytes as single
     /// Montgomery parses cleanly and produces a zkey that fails verification with no other
     /// symptom.
-    pub fn coef(&self, coef_ptr: u64) -> Result<Fr, CeremonyError> {
-        Ok(fr_normal(self.coef_bytes(coef_ptr)?, S_CONSTRAINTS)?)
+    pub fn coef(&self, coef_ptr: u64) -> Result<C::ScalarField, CeremonyError> {
+        Ok(fr_normal_of(self.coef_bytes(coef_ptr)?, S_CONSTRAINTS)?)
     }
 
     /// Section 3, the `nVars` u64 label ids. Setup never reads it; `g16 r1cs info` would.
@@ -381,7 +390,7 @@ pub struct SignalIndex {
 }
 
 impl SignalIndex {
-    pub fn build(r1cs: &R1cs) -> Result<Self, CeremonyError> {
+    pub fn build<C: CeremonyCurve>(r1cs: &R1csOf<C>) -> Result<Self, CeremonyError> {
         let n_vars = r1cs.header.n_vars as usize;
         let section = r1cs.constraint_bytes()?.len();
         if section / TERM_BYTES > u32::MAX as usize {

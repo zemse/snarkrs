@@ -1,0 +1,635 @@
+//! The whole ceremony on BLS12-381, held against snarkjs 0.7.6 in both directions.
+//!
+//! Every command that is deterministic given its inputs is compared byte for byte with
+//! snarkjs' own output: `powersoftau new`, `beacon`, `export challenge`, `import
+//! response`, `prepare phase2`, `truncate`, `convert` and `export json`, then `groth16
+//! setup`, `zkey beacon`, `zkey export bellman`, `zkey import bellman` and `zkey export
+//! verificationkey`. The ones that draw OS entropy are crossed instead: a contribution made
+//! here has to pass `snarkjs powersoftau verify` or `zkey verify`, and one snarkjs made has
+//! to pass ours. Last, snarkjs proves with a key this crate made and verifies the proof.
+//!
+//! snarkjs is `$SNARKJS` (an executable, or a `cli.js` run under node), `snarkjs` on `PATH`
+//! otherwise; anything but 0.7.6 skips, as does a missing `bench/artifacts-bls12381`. The
+//! ceremony powers are small (phase 1 at 2^7, phase 2 on circuits up to 2^12) so snarkjs
+//! finishes each step in seconds.
+
+mod resources {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-support/resources.rs"
+    ));
+}
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use common::{beacon_bytes, BEACON_HEX};
+use snarkrs_ceremony::contribute::{self, Check};
+use snarkrs_ceremony::ptau::PtauOf;
+use snarkrs_ceremony::ptau_export::{ptau_convert, ptau_export_json, ptau_truncate};
+use snarkrs_ceremony::r1cs::R1csOf;
+use snarkrs_ceremony::r1cs_export::{r1cs_export_json, r1cs_info};
+use snarkrs_ceremony::snarkjs_log::Logplease;
+use snarkrs_ceremony::transcript::rng_from_entropy_with;
+use snarkrs_ceremony::wtns_check::wtns_check_of;
+use snarkrs_ceremony::{
+    bellman, challenge, phase1, prepare, setup, CeremonyCurve, CeremonyError, ContributionParams,
+};
+use snarkrs_field::bls12_381::Bls12_381;
+use snarkrs_field::CurveId;
+
+type C = Bls12_381;
+
+/// Phase 1's power: big enough that every point section spans several hash chunks of
+/// `import`'s and `prepare`'s, small enough that snarkjs' BLS12-381 transform is quick.
+const POWER: u32 = 7;
+
+const BEACON_EXP: &str = "10";
+
+fn artifacts_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts-bls12381")
+}
+
+fn snarkjs() -> Command {
+    match std::env::var("SNARKJS") {
+        Ok(p) if p.ends_with(".js") || p.ends_with(".cjs") => {
+            let mut c = Command::new("node");
+            c.arg(p);
+            c
+        }
+        Ok(p) => Command::new(p),
+        Err(_) => Command::new("snarkjs"),
+    }
+}
+
+fn have_snarkjs(test: &str) -> bool {
+    match snarkjs().arg("--version").output() {
+        Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => true,
+        _ => {
+            resources::skip(format_args!(
+                "{test}: need snarkjs@0.7.6 (point $SNARKJS at its cli.js)"
+            ));
+            false
+        }
+    }
+}
+
+fn scratch(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "snarkrs-ceremony-bls-{test}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Run with stdout and stderr in files, which snarkjs' `process.exit` cannot truncate.
+fn run(cmd: &mut Command) -> Output {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("snarkjs-bls-out-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (out, err) = (dir.join("stdout"), dir.join("stderr"));
+    let status = cmd
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {cmd:?}: {e}"));
+    let o = Output {
+        status,
+        stdout: std::fs::read(&out).unwrap(),
+        stderr: std::fs::read(&err).unwrap(),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    o
+}
+
+/// A snarkjs command that must succeed; its stdout. snarkjs exits 0 from some failed
+/// checks after logging an error, so the log is checked for one too.
+fn sj<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Vec<u8> {
+    let o = run(snarkjs().args(args));
+    let text = String::from_utf8_lossy(&o.stdout);
+    let shown: Vec<_> = args.iter().map(|a| a.as_ref().to_owned()).collect();
+    assert!(
+        o.status.success() && !text.contains("[ERROR]"),
+        "snarkjs {shown:?} failed:\n{text}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    o.stdout
+}
+
+fn p(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn assert_same_file(what: &str, ours: &Path, theirs: &Path) {
+    assert_same(
+        what,
+        &std::fs::read(ours).unwrap(),
+        &std::fs::read(theirs).unwrap(),
+    );
+}
+
+fn assert_same(what: &str, ours: &[u8], theirs: &[u8]) {
+    if ours == theirs {
+        eprintln!("{what}: byte-identical ({} bytes)", ours.len());
+        return;
+    }
+    let at = ours
+        .iter()
+        .zip(theirs)
+        .position(|(a, b)| a != b)
+        .unwrap_or(ours.len().min(theirs.len()));
+    panic!(
+        "{what}: {} bytes against snarkjs' {}, first difference at byte {at}",
+        ours.len(),
+        theirs.len()
+    );
+}
+
+/// The pinned stand-in for the 64 OS bytes a contribution mixes in.
+fn os_bytes() -> [u8; 64] {
+    std::array::from_fn(|i| i as u8)
+}
+
+/// The whole of phase 1 at [`POWER`], leaving `prepared.ptau` (made by us, checked against
+/// snarkjs' own) in `dir` for phase 2.
+fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
+    let f = |name: &str| dir.join(name);
+    let pw = POWER.to_string();
+
+    // new: no randomness at all, so the files are one file.
+    phase1::ptau_new_of::<C>(POWER, &f("new.ptau")).unwrap();
+    sj(&["powersoftau", "new", "bls12381", &pw, p(&f("new.sj.ptau"))]);
+    assert_same_file("powersoftau new", &f("new.ptau"), &f("new.sj.ptau"));
+
+    // contribute here, verify there.
+    let params = ContributionParams {
+        name: Some("snarkrs".into()),
+        ..Default::default()
+    };
+    phase1::contribute_with_of::<C>(
+        &f("new.ptau"),
+        &f("c1.ptau"),
+        params,
+        rng_from_entropy_with(&os_bytes(), "bls entropy"),
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+    sj(&["powersoftau", "verify", p(&f("c1.ptau"))]);
+
+    // contribute there, verify here.
+    sj(&[
+        "powersoftau",
+        "contribute",
+        p(&f("c1.ptau")),
+        p(&f("c2.ptau")),
+        "-n=snarkjs",
+        "-e=snarkjs entropy",
+    ]);
+    let report = phase1::verify_of::<C>(&f("c2.ptau")).unwrap();
+    assert_eq!(report.contribution_hashes.len(), 2);
+
+    // beacon: deterministic, so byte for byte.
+    phase1::beacon_of::<C>(
+        &f("c2.ptau"),
+        &f("b3.ptau"),
+        Some("beacon"),
+        &beacon_bytes(),
+        10,
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+    sj(&[
+        "powersoftau",
+        "beacon",
+        p(&f("c2.ptau")),
+        p(&f("b3.sj.ptau")),
+        BEACON_HEX,
+        BEACON_EXP,
+        "-n=beacon",
+    ]);
+    assert_same_file("powersoftau beacon", &f("b3.ptau"), &f("b3.sj.ptau"));
+
+    // The challenge exchange: export both ways, one response from each side, each
+    // imported by both.
+    challenge::export_challenge_of::<C>(&f("b3.ptau"), &f("challenge")).unwrap();
+    sj(&[
+        "powersoftau",
+        "export",
+        "challenge",
+        p(&f("b3.ptau")),
+        p(&f("challenge.sj")),
+    ]);
+    assert_same_file("export challenge", &f("challenge"), &f("challenge.sj"));
+
+    challenge::challenge_contribute_with_of::<C>(
+        &f("challenge"),
+        &f("response"),
+        rng_from_entropy_with(&os_bytes(), "challenge entropy"),
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+    sj(&[
+        "powersoftau",
+        "challenge",
+        "contribute",
+        "bls12381",
+        p(&f("challenge")),
+        p(&f("response.sj")),
+        "-e=snarkjs challenge entropy",
+    ]);
+    for (response, tag) in [("response", "ours"), ("response.sj", "snarkjs'")] {
+        let ours = f(&format!("i4-{response}.ptau"));
+        let theirs = f(&format!("i4-{response}.sj.ptau"));
+        challenge::import_response_of::<C>(
+            &f("b3.ptau"),
+            &f(response),
+            &ours,
+            Some("imported"),
+            true,
+        )
+        .unwrap();
+        sj(&[
+            "powersoftau",
+            "import",
+            "response",
+            p(&f("b3.ptau")),
+            p(&f(response)),
+            p(&theirs),
+            "-n=imported",
+        ]);
+        assert_same_file(
+            &format!("import response of {tag} response"),
+            &ours,
+            &theirs,
+        );
+    }
+    sj(&["powersoftau", "verify", p(&f("i4-response.ptau"))]);
+    phase1::verify_of::<C>(&f("i4-response.sj.ptau")).unwrap();
+
+    // prepare, then the three commands that reshape a prepared file.
+    prepare::prepare_phase2_of::<C>(
+        &f("i4-response.ptau"),
+        &f("prepared.ptau"),
+        C::cpu_group_fft(),
+    )
+    .unwrap();
+    sj(&[
+        "powersoftau",
+        "prepare",
+        "phase2",
+        p(&f("i4-response.ptau")),
+        p(&f("prepared.sj.ptau")),
+    ]);
+    assert_same_file(
+        "prepare phase2",
+        &f("prepared.ptau"),
+        &f("prepared.sj.ptau"),
+    );
+    let report = phase1::verify_of::<C>(&f("prepared.ptau")).unwrap();
+    assert!(report.prepared);
+    sj(&["powersoftau", "verify", p(&f("prepared.ptau"))]);
+
+    let prepared = PtauOf::<C>::open(&f("prepared.ptau")).unwrap();
+    let mut json = Vec::new();
+    ptau_export_json(&prepared, &mut json, &mut std::io::sink()).unwrap();
+    sj(&[
+        "powersoftau",
+        "export",
+        "json",
+        p(&f("prepared.ptau")),
+        p(&f("prepared.sj.json")),
+    ]);
+    assert_same(
+        "powersoftau export json",
+        &json,
+        &std::fs::read(f("prepared.sj.json")).unwrap(),
+    );
+
+    let template = format!("{}/trunc_", dir.display());
+    let ours = ptau_truncate(&prepared, &template, &mut Vec::new()).unwrap();
+    let sj_dir = f("sj-trunc");
+    std::fs::create_dir_all(&sj_dir).unwrap();
+    std::fs::copy(f("prepared.ptau"), sj_dir.join("trunc.ptau")).unwrap();
+    sj(&["powersoftau", "truncate", p(&sj_dir.join("trunc.ptau"))]);
+    for path in &ours {
+        let name = path.file_name().unwrap();
+        assert_same_file(
+            &format!("truncate {}", name.to_string_lossy()),
+            path,
+            &sj_dir.join(name),
+        );
+    }
+
+    ptau_convert(
+        &prepared,
+        &f("converted.ptau"),
+        C::cpu_group_fft(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    sj(&[
+        "powersoftau",
+        "convert",
+        p(&f("prepared.ptau")),
+        p(&f("converted.sj.ptau")),
+    ]);
+    assert_same_file(
+        "powersoftau convert",
+        &f("converted.ptau"),
+        &f("converted.sj.ptau"),
+    );
+    f("prepared.ptau")
+}
+
+/// Phase 2 on one circuit against one prepared ptau.
+fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
+    let f = |name: &str| dir.join(name);
+    let r1cs = circuit.join("circuit.r1cs");
+    let msm = C::cpu_msm();
+
+    // setup: deterministic, byte for byte.
+    setup::setup_of::<C>(&r1cs, ptau, &f("init.zkey"), msm.as_ref()).unwrap();
+    sj(&["groth16", "setup", p(&r1cs), p(ptau), p(&f("init.sj.zkey"))]);
+    assert_same_file("groth16 setup", &f("init.zkey"), &f("init.sj.zkey"));
+
+    // contribute here, verify there; contribute there, verify here.
+    contribute::contribute_with_of::<C>(
+        &f("init.zkey"),
+        &f("z1.zkey"),
+        Some("snarkrs"),
+        rng_from_entropy_with(&os_bytes(), "zkey entropy"),
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+    sj(&["zkey", "verify", p(&r1cs), p(ptau), p(&f("z1.zkey"))]);
+    sj(&[
+        "zkey",
+        "contribute",
+        p(&f("z1.zkey")),
+        p(&f("z2.zkey")),
+        "-n=snarkjs",
+        "-e=snarkjs zkey entropy",
+    ]);
+    for check in [Check::Exact, Check::Random] {
+        contribute::verify_from_r1cs_with_of::<C>(
+            &r1cs,
+            ptau,
+            &f("z2.zkey"),
+            msm.as_ref(),
+            msm.as_ref(),
+            check,
+        )
+        .unwrap();
+        contribute::verify_from_init_with_of::<C>(
+            &f("init.zkey"),
+            ptau,
+            &f("z2.zkey"),
+            msm.as_ref(),
+            check,
+        )
+        .unwrap();
+    }
+
+    // beacon: byte for byte.
+    contribute::beacon_of::<C>(
+        &f("z2.zkey"),
+        &f("z3.zkey"),
+        Some("beacon"),
+        &beacon_bytes(),
+        10,
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+    sj(&[
+        "zkey",
+        "beacon",
+        p(&f("z2.zkey")),
+        p(&f("z3.sj.zkey")),
+        BEACON_HEX,
+        BEACON_EXP,
+        "-n=beacon",
+    ]);
+    assert_same_file("zkey beacon", &f("z3.zkey"), &f("z3.sj.zkey"));
+
+    // bellman: export byte for byte, then a contribution from each side imported by both.
+    bellman::export_bellman_of::<C>(&f("z3.zkey"), &f("z3.mpc")).unwrap();
+    sj(&[
+        "zkey",
+        "export",
+        "bellman",
+        p(&f("z3.zkey")),
+        p(&f("z3.sj.mpc")),
+    ]);
+    assert_same_file("zkey export bellman", &f("z3.mpc"), &f("z3.sj.mpc"));
+    bellman::bellman_contribute_with_of::<C>(
+        &f("z3.mpc"),
+        &f("z4.mpc"),
+        rng_from_entropy_with(&os_bytes(), "bellman entropy"),
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+    sj(&[
+        "zkey",
+        "bellman",
+        "contribute",
+        "bls12381",
+        p(&f("z3.mpc")),
+        p(&f("z4.sj.mpc")),
+        "-e=snarkjs bellman entropy",
+    ]);
+    for (mpc, tag) in [("z4.mpc", "ours"), ("z4.sj.mpc", "snarkjs'")] {
+        let ours = f(&format!("z5-{mpc}.zkey"));
+        let theirs = f(&format!("z5-{mpc}.sj.zkey"));
+        bellman::import_bellman_of::<C>(&f("z3.zkey"), &f(mpc), &ours, Some("bellman")).unwrap();
+        sj(&[
+            "zkey",
+            "import",
+            "bellman",
+            p(&f("z3.zkey")),
+            p(&f(mpc)),
+            p(&theirs),
+            "-n=bellman",
+        ]);
+        assert_same_file(
+            &format!("zkey import bellman of {tag} mpcparams"),
+            &ours,
+            &theirs,
+        );
+    }
+    let last = f("z5-z4.mpc.zkey");
+    sj(&["zkey", "verify", p(&r1cs), p(ptau), p(&last)]);
+    contribute::verify_from_r1cs_of::<C>(&r1cs, ptau, &last, msm.as_ref(), msm.as_ref()).unwrap();
+
+    // The verification key, and a proof made by snarkjs with our key.
+    snarkrs_formats::export_json::zkey_export_verificationkey(
+        &last,
+        std::fs::File::create(f("vkey.json")).unwrap(),
+    )
+    .unwrap();
+    sj(&[
+        "zkey",
+        "export",
+        "verificationkey",
+        p(&last),
+        p(&f("vkey.sj.json")),
+    ]);
+    assert_same_file(
+        "zkey export verificationkey",
+        &f("vkey.json"),
+        &f("vkey.sj.json"),
+    );
+    sj(&[
+        "groth16",
+        "prove",
+        p(&last),
+        p(&circuit.join("circuit.wtns")),
+        p(&f("proof.json")),
+        p(&f("public.json")),
+    ]);
+    let out = sj(&[
+        "groth16",
+        "verify",
+        p(&f("vkey.json")),
+        p(&f("public.json")),
+        p(&f("proof.json")),
+    ]);
+    assert!(String::from_utf8_lossy(&out).contains("OK!"));
+}
+
+fn circuit(test: &str, name: &str) -> Option<PathBuf> {
+    let dir = artifacts_root().join(name);
+    resources::complete_files(&dir, &["circuit.r1cs", "circuit.wtns"], test).then_some(dir)
+}
+
+/// Phase 1 here and in snarkjs, then phase 2 on `tiny_mul` against the ptau phase 1 made,
+/// at its own power: `cirPower` below it, so setup reads the `2*domainSize` block of
+/// section 12 that only this crate's transform wrote.
+#[test]
+fn ceremony_matches_snarkjs() {
+    if !have_snarkjs("ceremony_matches_snarkjs") {
+        return;
+    }
+    let Some(tiny) = circuit("ceremony_matches_snarkjs", "tiny_mul") else {
+        return;
+    };
+    let dir = scratch("ceremony");
+    let ptau = phase1_against_snarkjs(&dir);
+    let p2 = dir.join("phase2");
+    std::fs::create_dir_all(&p2).unwrap();
+    phase2_against_snarkjs(&p2, &tiny, &ptau);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 2 on a circuit of 2^12 constraints against the snarkjs-made 2^18 ptau.
+#[test]
+fn phase2_on_a_larger_circuit_matches_snarkjs() {
+    let test = "phase2_on_a_larger_circuit_matches_snarkjs";
+    if !have_snarkjs(test) {
+        return;
+    }
+    let ptau =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ptau/bls12381_local_18.ptau");
+    if !resources::complete_files(ptau.parent().unwrap(), &["bls12381_local_18.ptau"], test) {
+        return;
+    }
+    let Some(circuit) = circuit(test, "js_1x1_d8") else {
+        return;
+    };
+    let dir = scratch("phase2-js");
+    phase2_against_snarkjs(&dir, &circuit, &ptau);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `r1cs info`, `r1cs export json` and `wtns check` print what snarkjs prints for a
+/// BLS12-381 circuit.
+#[test]
+fn r1cs_and_wtns_commands_match_snarkjs() {
+    let test = "r1cs_and_wtns_commands_match_snarkjs";
+    if !have_snarkjs(test) {
+        return;
+    }
+    let dir = scratch("r1cs");
+    for name in ["tiny_mul", "js_1x1_d8"] {
+        let Some(c) = circuit(test, name) else {
+            continue;
+        };
+        let path = c.join("circuit.r1cs");
+        let r1cs = R1csOf::<C>::open(&path).unwrap();
+
+        let theirs = sj(&["r1cs", "info", p(&path)]);
+        let mut log = Logplease::new(Vec::new());
+        r1cs_info(&r1cs, &mut log).unwrap();
+        assert_same(&format!("{name} r1cs info"), &log.out, &theirs);
+
+        let json = dir.join(format!("{name}.json"));
+        sj(&["r1cs", "export", "json", p(&path), p(&json)]);
+        let mut ours = Vec::new();
+        r1cs_export_json(&r1cs, &mut ours).unwrap();
+        assert_same(
+            &format!("{name} r1cs export json"),
+            &ours,
+            &std::fs::read(&json).unwrap(),
+        );
+
+        let wtns = c.join("circuit.wtns");
+        let theirs = sj(&["wtns", "check", p(&path), p(&wtns)]);
+        let mut log = Logplease::new(Vec::new());
+        assert!(wtns_check_of::<C, _>(&path, &wtns, &mut log).unwrap());
+        assert_same(&format!("{name} wtns check"), &log.out, &theirs);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A BLS12-381 file is named by its header and refused by name on the BN254 entry points,
+/// and the Solidity verifier, which only exists for BN254, refuses it.
+#[test]
+fn files_name_their_curve_and_bn254_refuses_them() {
+    let test = "files_name_their_curve_and_bn254_refuses_them";
+    let Some(tiny) = circuit(test, "tiny_mul") else {
+        return;
+    };
+    let zkey = tiny.join("circuit.zkey");
+    let r1cs = tiny.join("circuit.r1cs");
+    let dir = scratch("names");
+    let ptau = dir.join("new.ptau");
+    phase1::ptau_new_of::<C>(4, &ptau).unwrap();
+
+    assert_eq!(
+        snarkrs_formats::probe::ptau_curve(&ptau).unwrap(),
+        CurveId::Bls12_381
+    );
+    assert_eq!(
+        snarkrs_formats::probe::r1cs_curve(&r1cs).unwrap(),
+        CurveId::Bls12_381
+    );
+    assert_eq!(
+        snarkrs_formats::probe::zkey_curve(&zkey).unwrap(),
+        CurveId::Bls12_381
+    );
+
+    let wrong = |e: CeremonyError| {
+        assert!(
+            matches!(
+                e,
+                CeremonyError::WrongCurve {
+                    expected: CurveId::Bn254,
+                    found: CurveId::Bls12_381
+                }
+            ),
+            "{e}"
+        )
+    };
+    wrong(snarkrs_ceremony::ptau::Ptau::open(&ptau).err().unwrap());
+    wrong(snarkrs_ceremony::r1cs::R1cs::open(&r1cs).err().unwrap());
+    wrong(phase1::verify(&ptau).unwrap_err());
+    assert!(matches!(
+        snarkrs_ceremony::solidity::solidity_verifier(&zkey),
+        Err(CeremonyError::BadParams(_))
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

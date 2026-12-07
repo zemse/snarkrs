@@ -23,13 +23,13 @@
 
 use std::path::Path;
 
-use snarkrs_field::{Fr, PrimeField, Zero};
+use snarkrs_field::{Bn254, PrimeField, Zero};
 use snarkrs_formats::binfile::{BinFile, Cursor};
 
-use crate::r1cs::{R1cs, S_CUSTOM_GATES_LIST, S_CUSTOM_GATES_USES};
-use crate::r1cs_export::{for_each_constraint, LinearCombination};
+use crate::r1cs::{R1csOf, S_CUSTOM_GATES_LIST, S_CUSTOM_GATES_USES};
+use crate::r1cs_export::{for_each_constraint, LinearCombinationOf};
 use crate::snarkjs_log::SnarkjsLog;
-use crate::{CeremonyError, N8};
+use crate::{CeremonyCurve, CeremonyError, N8};
 
 /// `readBinFile(wtnsFilename, "wtns", 2, ...)` (`wtns_check.js:43`).
 const WTNS_MAX_VERSION: u32 = 2;
@@ -44,9 +44,18 @@ pub fn wtns_check<L: SnarkjsLog + ?Sized>(
     wtns_path: &Path,
     log: &mut L,
 ) -> Result<bool, CeremonyError> {
+    wtns_check_of::<Bn254, L>(r1cs_path, wtns_path, log)
+}
+
+/// [`wtns_check`] for a circuit on `C`.
+pub fn wtns_check_of<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+    r1cs_path: &Path,
+    wtns_path: &Path,
+    log: &mut L,
+) -> Result<bool, CeremonyError> {
     log.info("WITNESS CHECKING STARTED")?;
     log.info("> Reading r1cs file")?;
-    let r1cs = R1cs::open(r1cs_path)?;
+    let r1cs = R1csOf::<C>::open(r1cs_path)?;
     log.info("> Reading witness file")?;
     let wtns = BinFile::open(wtns_path, b"wtns", WTNS_MAX_VERSION)?;
     let mut header = Cursor::new(wtns.unique_section(1)?, 1);
@@ -60,7 +69,7 @@ pub fn wtns_check<L: SnarkjsLog + ?Sized>(
             format!("{} bytes left after the witness header", header.remaining()),
         ));
     }
-    if !same_integer(q, &crate::r_le()) {
+    if !same_integer(q, &C::ID.r_le()) {
         return Err(CeremonyError::WitnessCurveMismatch);
     }
     let witness = wtns.unique_section(2)?;
@@ -71,7 +80,7 @@ pub fn wtns_check<L: SnarkjsLog + ?Sized>(
     for line in [
         "----------------------------".to_string(),
         "  WITNESS CHECK".to_string(),
-        "  Curve:          bn128".to_string(),
+        format!("  Curve:          {}", C::ID.snarkjs_name()),
         format!("  Vars (wires):   {}", h.n_vars),
         format!("  Outputs:        {}", h.n_outputs),
         format!("  Public Inputs:  {}", h.n_pub_inputs),
@@ -88,11 +97,11 @@ pub fn wtns_check<L: SnarkjsLog + ?Sized>(
     }
     log.info("> Checking witness correctness")?;
 
-    let value = |signal: u32| -> Result<Fr, CeremonyError> {
+    let value = |signal: u32| -> Result<C::ScalarField, CeremonyError> {
         let at = signal as usize * N8;
         witness
             .get(at..at + N8)
-            .map(Fr::from_le_bytes_mod_order)
+            .map(C::ScalarField::from_le_bytes_mod_order)
             .ok_or_else(|| {
                 CeremonyError::malformed(
                     2,
@@ -103,8 +112,8 @@ pub fn wtns_check<L: SnarkjsLog + ?Sized>(
                 )
             })
     };
-    let eval = |lc: &LinearCombination| -> Result<Fr, CeremonyError> {
-        let mut acc = Fr::zero();
+    let eval = |lc: &LinearCombinationOf<C::ScalarField>| -> Result<C::ScalarField, CeremonyError> {
+        let mut acc = C::ScalarField::zero();
         for (signal, coef) in lc {
             acc += value(*signal)? * coef;
         }
@@ -119,7 +128,7 @@ pub fn wtns_check<L: SnarkjsLog + ?Sized>(
                 h.n_constraints
             ))?;
         }
-        if eval(&a)? * eval(&b)? - eval(&c)? != Fr::zero() {
+        if eval(&a)? * eval(&b)? - eval(&c)? != C::ScalarField::zero() {
             log.warn(&format!("··· aborting checking process at constraint {i}"))?;
             ok = false;
             return Ok(false);

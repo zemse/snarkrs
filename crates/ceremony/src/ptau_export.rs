@@ -52,20 +52,19 @@
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use snarkrs_field::{FftField, Fr, G1Affine, PrimeField};
-use snarkrs_formats::binfile::r_inv;
+use snarkrs_field::{Bn254, FftField, PrimeField};
+use snarkrs_formats::binfile::r_inv_of;
 use snarkrs_formats::json_out::JsonWriter;
-use snarkrs_msm::GroupFft;
 
 use crate::ptau::{
-    expected_section_bytes, Ptau, CONTRIBUTION_PREFIX_BYTES, PTAU_MAGIC, S_ALPHA_TAU_G1, S_BETA_G2,
-    S_BETA_TAU_G1, S_CONTRIBUTIONS, S_HEADER, S_LAGRANGE_ALPHA_TAU_G1, S_LAGRANGE_BETA_TAU_G1,
-    S_LAGRANGE_TAU_G1, S_LAGRANGE_TAU_G2, S_TAU_G1, S_TAU_G2,
+    contribution_prefix_bytes, expected_section_bytes_of, PtauOf, PTAU_MAGIC, S_ALPHA_TAU_G1,
+    S_BETA_G2, S_BETA_TAU_G1, S_CONTRIBUTIONS, S_HEADER, S_LAGRANGE_ALPHA_TAU_G1,
+    S_LAGRANGE_BETA_TAU_G1, S_LAGRANGE_TAU_G1, S_LAGRANGE_TAU_G2, S_TAU_G1, S_TAU_G2,
 };
 use crate::snarkjs_log::SnarkjsLog;
-use crate::transcript::{PARTIAL_HASH_BYTES, PTAU_PUBKEY_BYTES};
+use crate::transcript::{ptau_pubkey_bytes, PARTIAL_HASH_BYTES};
 use crate::write::BinFileWriter;
-use crate::{CeremonyError, ContributionParams, N8, SG1, SG2};
+use crate::{CeremonyCurve, CeremonyError, ContributionParams, N8};
 
 /// Every writer here emits container version 1 (`createBinFile(..., "ptau", 1, 11)`).
 const PTAU_VERSION: u32 = 1;
@@ -76,18 +75,23 @@ const PTAU_SECTIONS: u32 = crate::phase1::PTAU_PREPARED_SECTIONS;
 const PROGRESS_EVERY: usize = 10_000;
 
 /// The 32 bytes at wasm's `pOp1`, which is where `Fr.toString` reads its input from.
+/// `Fr` is 32 bytes on both curves.
 ///
 /// Every conversion in an export is at least 32 bytes wide except a short beacon hash, so
 /// the state is fully overwritten before it is ever read partially: the first value in
-/// traversal order is a 64-byte point. Zero is therefore a safe start.
-struct Pop1([u8; N8]);
+/// traversal order is a point. Zero is therefore a safe start.
+struct Pop1<C>([u8; N8], std::marker::PhantomData<C>);
 
-impl Pop1 {
+impl<C: CeremonyCurve> Pop1<C> {
+    fn new() -> Self {
+        Self([0; N8], std::marker::PhantomData)
+    }
+
     /// `Fr.toString(buf)` on the wasm field.
     fn stringify(&mut self, buf: &[u8]) -> String {
         let n = buf.len().min(N8);
         self.0[..n].copy_from_slice(&buf[..n]);
-        fr_to_string(&self.0)
+        fr_to_string_of::<C>(&self.0)
     }
 }
 
@@ -95,24 +99,29 @@ impl Pop1 {
 /// Montgomery-form `Fr`, take them out of Montgomery (`value * R^-1 mod r`, fully reduced
 /// even for an input above `r`, because the input is below `r * R`), print in decimal.
 pub fn fr_to_string(b: &[u8; N8]) -> String {
-    (Fr::from_le_bytes_mod_order(b) * r_inv())
+    fr_to_string_of::<Bn254>(b)
+}
+
+/// [`fr_to_string`] over `C`'s scalar field.
+pub fn fr_to_string_of<C: CeremonyCurve>(b: &[u8; N8]) -> String {
+    (C::ScalarField::from_le_bytes_mod_order(b) * r_inv_of::<C>())
         .into_bigint()
         .to_string()
 }
 
 /// `snarkjs powersoftau export json <ptau> <json>`: write the JSON, and the progress lines
 /// snarkjs prints to stdout on `progress`.
-pub fn ptau_export_json<W: Write, P: Write>(
-    ptau: &Ptau,
+pub fn ptau_export_json<C: CeremonyCurve, W: Write, P: Write>(
+    ptau: &PtauOf<C>,
     out: W,
     progress: &mut P,
 ) -> Result<(), CeremonyError> {
     let power = ptau.power();
     let n = 1usize << power;
-    let mut pop = Pop1([0; N8]);
+    let mut pop = Pop1::<C>::new();
     let mut w = JsonWriter::new(BufWriter::new(out));
     w.begin_object()?;
-    w.field_string("q", &snarkrs_field::Fq::MODULUS.to_string())?;
+    w.field_string("q", &<C::BaseField as PrimeField>::MODULUS.to_string())?;
     w.field_raw("power", &power.to_string())?;
     w.key("contributions")?;
     write_contributions(ptau, &mut w, &mut pop)?;
@@ -125,9 +134,9 @@ pub fn ptau_export_json<W: Write, P: Write>(
         ("betaG2", S_BETA_G2, 1),
     ] {
         let stride = if matches!(id, S_TAU_G2 | S_BETA_G2) {
-            SG2
+            C::SG2
         } else {
-            SG1
+            C::SG1
         };
         let data = ptau.section(id)?;
         // `endReadSection` refuses a section that is not exactly what was read.
@@ -154,7 +163,11 @@ pub fn ptau_export_json<W: Write, P: Write>(
         ("lAlphaTauG1", "lAlphaTauG2", S_LAGRANGE_ALPHA_TAU_G1),
         ("lBetaTauG1", "lBetaTauG2", S_LAGRANGE_BETA_TAU_G1),
     ] {
-        let stride = if id == S_LAGRANGE_TAU_G2 { SG2 } else { SG1 };
+        let stride = if id == S_LAGRANGE_TAU_G2 {
+            C::SG2
+        } else {
+            C::SG1
+        };
         let data = ptau.section(id)?;
         let mut points = data.chunks_exact(stride);
         w.key(key)?;
@@ -183,24 +196,22 @@ pub fn ptau_export_json<W: Write, P: Write>(
 
 /// Section 7 as `readContributions` returns it, in its key order
 /// (`powersoftau_utils.js:163-240`).
-fn write_contributions<W: Write>(
-    ptau: &Ptau,
+fn write_contributions<C: CeremonyCurve, W: Write>(
+    ptau: &PtauOf<C>,
     w: &mut JsonWriter<W>,
-    pop: &mut Pop1,
+    pop: &mut Pop1<C>,
 ) -> Result<(), CeremonyError> {
+    let (sg1, sg2, prefix) = (C::SG1, C::SG2, contribution_prefix_bytes::<C>());
     // Decoded once for what the raw bytes do not hold: the response hash is recomputed
     // from the partial hash and the pubkey, and the params are parsed.
     let parsed = ptau.contributions()?;
     let mut data = &ptau.section(S_CONTRIBUTIONS)?[4..];
     w.begin_array()?;
     for (i, c) in parsed.iter().enumerate() {
-        let head = &data[..CONTRIBUTION_PREFIX_BYTES];
-        let param_len = u32::from_le_bytes(
-            head[CONTRIBUTION_PREFIX_BYTES - 4..]
-                .try_into()
-                .expect("4 bytes"),
-        ) as usize;
-        data = &data[CONTRIBUTION_PREFIX_BYTES + param_len..];
+        let head = &data[..prefix];
+        let param_len =
+            u32::from_le_bytes(head[prefix - 4..].try_into().expect("4 bytes")) as usize;
+        data = &data[prefix + param_len..];
 
         let mut at = 0usize;
         let mut take = |n: usize| {
@@ -210,15 +221,15 @@ fn write_contributions<W: Write>(
         };
         w.begin_object()?;
         for (key, len) in [
-            ("tauG1", SG1),
-            ("tauG2", SG2),
-            ("alphaG1", SG1),
-            ("betaG1", SG1),
-            ("betaG2", SG2),
+            ("tauG1", sg1),
+            ("tauG2", sg2),
+            ("alphaG1", sg1),
+            ("betaG1", sg1),
+            ("betaG2", sg2),
         ] {
             w.field_string(key, &pop.stringify(take(len)))?;
         }
-        let key = take(PTAU_PUBKEY_BYTES);
+        let key = take(ptau_pubkey_bytes::<C>());
         let partial_hash = take(PARTIAL_HASH_BYTES);
         let next_challenge = take(64);
 
@@ -229,9 +240,9 @@ fn write_contributions<W: Write>(
         for (k, name) in ["tau", "alpha", "beta"].iter().enumerate() {
             w.key(name)?;
             w.begin_object()?;
-            w.field_string("g1_s", &pop.stringify(&key[2 * k * SG1..]))?;
-            w.field_string("g1_sx", &pop.stringify(&key[(2 * k + 1) * SG1..]))?;
-            w.field_string("g2_spx", &pop.stringify(&key[6 * SG1 + k * SG2..]))?;
+            w.field_string("g1_s", &pop.stringify(&key[2 * k * sg1..]))?;
+            w.field_string("g1_sx", &pop.stringify(&key[(2 * k + 1) * sg1..]))?;
+            w.field_string("g2_spx", &pop.stringify(&key[6 * sg1 + k * sg2..]))?;
             w.end()?;
         }
         w.end()?;
@@ -277,8 +288,8 @@ pub fn truncate_template(ptau_name: &str) -> String {
 /// Every file is staged before any is published, so a failure at one power leaves all
 /// of them as they were, where snarkjs keeps the ones it had finished. The renames that
 /// publish them are one after another: a crash between two still leaves a partial set.
-pub fn ptau_truncate<L: SnarkjsLog + ?Sized>(
-    ptau: &Ptau,
+pub fn ptau_truncate<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+    ptau: &PtauOf<C>,
     template: &str,
     log: &mut L,
 ) -> Result<Vec<PathBuf>, CeremonyError> {
@@ -292,8 +303,8 @@ pub fn ptau_truncate<L: SnarkjsLog + ?Sized>(
 /// The powers are sorted and deduplicated, and each must be in `1 .. power`. An
 /// unprepared file is refused before anything is written, where snarkjs' `copySection`
 /// throws on the missing section 12 after leaving a partial `_01.ptau` behind.
-pub fn ptau_truncate_powers<L: SnarkjsLog + ?Sized>(
-    ptau: &Ptau,
+pub fn ptau_truncate_powers<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+    ptau: &PtauOf<C>,
     template: &str,
     powers: &[u32],
     log: &mut L,
@@ -328,10 +339,14 @@ pub fn ptau_truncate_powers<L: SnarkjsLog + ?Sized>(
 }
 
 /// One `ptau_truncate` output at power `p`.
-fn truncate_one(ptau: &Ptau, p: u32, path: &Path) -> Result<(), CeremonyError> {
+fn truncate_one<C: CeremonyCurve>(
+    ptau: &PtauOf<C>,
+    p: u32,
+    path: &Path,
+) -> Result<(), CeremonyError> {
     let h = *ptau.header();
     let mut out = BinFileWriter::create(path, PTAU_MAGIC, PTAU_VERSION, PTAU_SECTIONS)?;
-    write_header(&mut out, p, h.ceremony_power)?;
+    write_header::<C>(&mut out, p, h.ceremony_power)?;
     for id in [
         S_TAU_G1,
         S_TAU_G2,
@@ -347,7 +362,7 @@ fn truncate_one(ptau: &Ptau, p: u32, path: &Path) -> Result<(), CeremonyError> {
         let body = ptau.section(id)?;
         // Section 7 goes whole; every other section's prefix is exactly the full size
         // of that section at power `p` (`powersoftau_truncate.js:48-57`).
-        let len = match expected_section_bytes(id, p) {
+        let len = match expected_section_bytes_of::<C>(id, p) {
             Some(len) => len as usize,
             None => body.len(),
         };
@@ -361,30 +376,30 @@ fn truncate_one(ptau: &Ptau, p: u32, path: &Path) -> Result<(), CeremonyError> {
 
 /// `snarkjs powersoftau convert <old.ptau> <new.ptau>`: copy the file and append the
 /// `power+1` Lagrange block to section 12, with `fft` doing the transform.
-pub fn ptau_convert<L: SnarkjsLog + ?Sized>(
-    ptau: &Ptau,
+pub fn ptau_convert<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+    ptau: &PtauOf<C>,
     new_ptau: &Path,
-    fft: &dyn GroupFft,
+    fft: &C::GroupFft,
     log: &mut L,
 ) -> Result<(), CeremonyError> {
     let power = ptau.power();
     // The appended block is `2^(power+1)` points, and the transform stops one past the
     // two-adicity, so this is `prepare phase2`'s own ceiling.
-    if power > Fr::TWO_ADICITY {
+    if power > <C::ScalarField as FftField>::TWO_ADICITY {
         return Err(CeremonyError::CircuitTooBig(power));
     }
     crate::write::staged(new_ptau, |stage| convert_into(ptau, stage, fft, log))
 }
 
-fn convert_into<L: SnarkjsLog + ?Sized>(
-    ptau: &Ptau,
+fn convert_into<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+    ptau: &PtauOf<C>,
     new_ptau: &Path,
-    fft: &dyn GroupFft,
+    fft: &C::GroupFft,
     log: &mut L,
 ) -> Result<(), CeremonyError> {
     let power = ptau.power();
     let mut out = BinFileWriter::create(new_ptau, PTAU_MAGIC, PTAU_VERSION, PTAU_SECTIONS)?;
-    write_header(&mut out, power, power)?;
+    write_header::<C>(&mut out, power, power)?;
     for id in [
         S_TAU_G1,
         S_TAU_G2,
@@ -403,9 +418,9 @@ fn convert_into<L: SnarkjsLog + ?Sized>(
     // point at infinity, exactly as in `prepare phase2`.
     let m = 1usize << (power + 1);
     let mut input = ptau.g1_points(S_TAU_G1, 0, m - 1)?;
-    input.push(G1Affine::identity());
-    let block = crate::prepare::lagrange_evaluations_g1(&input, fft)?;
-    out.write_g1_slice(&block)?;
+    input.push(C::G1Affine::identity());
+    let block = C::lagrange_evaluations_g1(&input, fft)?;
+    out.write_g1_slice_of::<C>(&block)?;
     out.end_section()?;
 
     for id in [
@@ -419,13 +434,13 @@ fn convert_into<L: SnarkjsLog + ?Sized>(
 }
 
 /// `writePTauHeader` (`powersoftau_utils.js:26-50`), including its `ceremonyPower || power`.
-fn write_header(
+fn write_header<C: CeremonyCurve>(
     out: &mut BinFileWriter,
     power: u32,
     ceremony_power: u32,
 ) -> Result<(), CeremonyError> {
     out.start_section(S_HEADER)?;
-    out.write_prime(&crate::q_le())?;
+    out.write_prime(&C::ID.q_le())?;
     out.write_u32(power)?;
     out.write_u32(if ceremony_power == 0 {
         power

@@ -34,20 +34,17 @@ use std::time::{Duration, Instant};
 use ark_ec::short_weierstrass::{Affine, Projective};
 use rayon::prelude::*;
 use snarkrs_field::raw::RawField;
-use snarkrs_field::{
-    AffineRepr, CurveGroup, FftField, Fq, Fr, G1Affine, G1Projective, G2Affine, G2Projective, One,
-    PrimeField, Zero,
-};
+use snarkrs_field::{AffineRepr, Bn254, CurveGroup, CurveId, FftField, Fr, One, PrimeField, Zero};
 use snarkrs_formats::binfile;
 use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::{AccelError, MsmBackend};
 
-use crate::ptau::{self, Ptau};
-use crate::r1cs::{Matrix, R1cs, S_CONSTRAINTS, TERM_BYTES};
+use crate::ptau::{self, PtauOf};
+use crate::r1cs::{Matrix, R1csOf, S_CONSTRAINTS, TERM_BYTES};
 use crate::transcript::{self, Digest, Transcript};
 use crate::write::BinFileWriter;
-use crate::{CeremonyError, Groth16Header, N8, SG1, SG2};
+use crate::{CeremonyCurve, CeremonyError, Groth16HeaderOf, N8};
 
 /// zkey section ids, in id order rather than write order.
 pub const S_PROTOCOL: u32 = 1;
@@ -103,7 +100,7 @@ const H_CHUNK: usize = 1 << 14;
 /// and 1.77 at 512. A backend whose dispatch costs more than a few hundred terms of
 /// arithmetic wants a higher threshold still, and the trait has no way to say so. See
 /// [`setup`].
-const MULTIEXP_MIN_TERMS: usize = 256;
+pub(crate) const MULTIEXP_MIN_TERMS: usize = 256;
 
 /// What a setup produced, for the CLI to print and a test to assert on.
 #[derive(Clone, Debug)]
@@ -170,27 +167,37 @@ pub fn setup(
     r1cs_path: &Path,
     ptau_path: &Path,
     out_path: &Path,
-    msm: &dyn MsmBackend,
+    msm: &(dyn MsmBackend + 'static),
+) -> Result<SetupReport, CeremonyError> {
+    setup_of::<Bn254>(r1cs_path, ptau_path, out_path, msm)
+}
+
+/// [`setup`] on `C`, the curve both the r1cs and the ptau have to be on.
+pub fn setup_of<C: CeremonyCurve>(
+    r1cs_path: &Path,
+    ptau_path: &Path,
+    out_path: &Path,
+    msm: &C::Msm,
 ) -> Result<SetupReport, CeremonyError> {
     crate::write::staged(out_path, |stage| {
-        let setup = Prepared::open(r1cs_path, ptau_path)?;
-        let mut file = FileSink::create(stage)?;
+        let setup = Prepared::<C>::open(r1cs_path, ptau_path)?;
+        let mut file = FileSink::<C>::create(stage)?;
         setup.run(&mut file, msm, None)
     })
 }
 
 /// A setup whose inputs are open and checked, and whose header is known, before any
 /// section is produced.
-pub(crate) struct Prepared {
-    ptau: Ptau,
-    r1cs: R1cs,
-    header: Groth16Header,
+pub(crate) struct Prepared<C: CeremonyCurve> {
+    ptau: PtauOf<C>,
+    r1cs: R1csOf<C>,
+    header: Groth16HeaderOf<C>,
 }
 
-impl Prepared {
+impl<C: CeremonyCurve> Prepared<C> {
     pub(crate) fn open(r1cs_path: &Path, ptau_path: &Path) -> Result<Self, CeremonyError> {
-        let ptau = Ptau::open(ptau_path)?;
-        let r1cs = R1cs::open(r1cs_path)?;
+        let ptau = PtauOf::<C>::open(ptau_path)?;
+        let r1cs = R1csOf::<C>::open(r1cs_path)?;
         let cir_power = r1cs.header().cir_power();
 
         // Order matters only for the message a caller sees: snarkjs tests the power first
@@ -204,6 +211,7 @@ impl Prepared {
         if !ptau.is_prepared() {
             return Err(CeremonyError::NotPrepared);
         }
+        check_h_hash_reproducible::<C>(cir_power, ptau.power())?;
 
         // `vk_alpha_1` and `vk_beta_1` are element 0 of the alpha and beta ptau sections,
         // that is `alpha*tau^0*G1` and `beta*tau^0*G1` (`zkey_new.js:101,107,113`). Reading
@@ -213,22 +221,22 @@ impl Prepared {
         let beta_g1 = ptau.g1_points(ptau::S_BETA_TAU_G1, 0, 1)?[0];
         let beta_g2 = ptau.g2_points(ptau::S_BETA_G2, 0, 1)?[0];
 
-        let header = Groth16Header {
+        let header = Groth16HeaderOf::<C> {
             n_vars: r1cs.header().n_vars,
             n_public: r1cs.header().n_public() as u32,
             domain_size: r1cs.header().domain_size() as u32,
             alpha_g1,
             beta_g1,
             beta_g2,
-            gamma_g2: G2Affine::generator(),
-            delta_g1: G1Affine::generator(),
-            delta_g2: G2Affine::generator(),
+            gamma_g2: C::G2Affine::generator(),
+            delta_g1: C::G1Affine::generator(),
+            delta_g2: C::G2Affine::generator(),
         };
         Ok(Self { ptau, r1cs, header })
     }
 
     /// Section 2 of the key [`Prepared::run`] produces.
-    pub(crate) fn header(&self) -> &Groth16Header {
+    pub(crate) fn header(&self) -> &Groth16HeaderOf<C> {
         &self.header
     }
 
@@ -238,11 +246,11 @@ impl Prepared {
     /// [`SetupSink::combined`] gets what each would sum to under those scalars, from the
     /// Lagrange bases ([`combine_sections`]), and [`SetupSink::supply`] the points csHash
     /// hashes in their place.
-    pub(crate) fn run<S: SetupSink>(
+    pub(crate) fn run<S: SetupSink<C>>(
         &self,
         sink: &mut S,
-        msm: &dyn MsmBackend,
-        combine: Option<&[Fr]>,
+        msm: &C::Msm,
+        combine: Option<&[C::ScalarField]>,
     ) -> Result<SetupReport, CeremonyError> {
         let Self { ptau, r1cs, header } = self;
         let n_vars = r1cs.header().n_vars as usize;
@@ -256,12 +264,12 @@ impl Prepared {
         // The six header points, uncompressed, in write order (`zkey_new.js:104,110,116,
         // :130-132`). The scalars beside them on disk are never hashed.
         let mut header_hash = Transcript::new();
-        header_hash.update_g1(&header.alpha_g1);
-        header_hash.update_g1(&header.beta_g1);
-        header_hash.update_g2(&header.beta_g2);
-        header_hash.update_g2(&header.gamma_g2);
-        header_hash.update_g1(&header.delta_g1);
-        header_hash.update_g2(&header.delta_g2);
+        header_hash.update_g1_of::<C>(&header.alpha_g1);
+        header_hash.update_g1_of::<C>(&header.beta_g1);
+        header_hash.update_g2_of::<C>(&header.beta_g2);
+        header_hash.update_g2_of::<C>(&header.gamma_g2);
+        header_hash.update_g1_of::<C>(&header.delta_g1);
+        header_hash.update_g2_of::<C>(&header.delta_g2);
         let cs = CsHash::spawn(header_hash)?;
 
         // The r1cs walks are serial and the Lagrange check is not, so they run side by
@@ -278,20 +286,20 @@ impl Prepared {
                 sink.end()?;
                 Ok(acc)
             },
-            || LagrangeBlocks::read(ptau, domain_size),
+            || LagrangeBlocks::<C>::read(ptau, domain_size),
         );
         let acc = acc?;
         let bases = bases?;
         phases.lap("constraints");
 
         let ic = acc.ic();
-        point_section(
+        point_section::<C, _, _, _>(
             sink,
             &cs,
             S_IC,
             ic.len(),
             |r| compose_points_g1(ic.sub(r), &bases, r1cs, msm),
-            emit_g1,
+            emit_g1::<C, S>,
         )?;
         phases.lap("IC");
 
@@ -305,13 +313,13 @@ impl Prepared {
         phases.lap("H hash");
 
         let c = acc.c();
-        point_section(
+        point_section::<C, _, _, _>(
             sink,
             &cs,
             S_C,
             c.len(),
             |r| compose_points_g1(c.sub(r), &bases, r1cs, msm),
-            emit_g1,
+            emit_g1::<C, S>,
         )?;
         phases.lap("C");
 
@@ -334,24 +342,24 @@ impl Prepared {
             phases.lap("A, B1, B2 combined");
         } else {
             for (id, slots, name) in [(S_A, acc.a.all(), "A"), (S_B1, acc.b.all(), "B1")] {
-                point_section(
+                point_section::<C, _, _, _>(
                     sink,
                     &cs,
                     id,
                     slots.len(),
                     |r| compose_points_g1(slots.sub(r), &bases, r1cs, msm),
-                    emit_g1,
+                    emit_g1::<C, S>,
                 )?;
                 phases.lap(name);
             }
             let b2 = acc.b.all();
-            point_section(
+            point_section::<C, _, _, _>(
                 sink,
                 &cs,
                 S_B2,
                 b2.len(),
                 |r| compose_points_g2(b2.sub(r), &bases, r1cs, msm),
-                emit_g2,
+                emit_g2::<C, S>,
             )?;
             phases.lap("B2");
         }
@@ -400,18 +408,18 @@ impl Phases {
 /// Sections arrive in write order, each as [`SetupSink::start`], its body in any number of
 /// pieces, then [`SetupSink::end`]. A point section arrives [`SECTION_CHUNK`] points at a
 /// time, so neither side ever holds a whole one.
-pub(crate) trait SetupSink: Send {
+pub(crate) trait SetupSink<C: CeremonyCurve>: Send {
     /// False for a section whose body the sink ignores, so it is never produced. Only
     /// section 9 is optional, because it alone is not hashed.
     fn wants(&self, _id: u32) -> bool {
         true
     }
     /// Sections 1 and 2.
-    fn header(&mut self, header: &Groth16Header) -> Result<(), CeremonyError>;
+    fn header(&mut self, header: &Groth16HeaderOf<C>) -> Result<(), CeremonyError>;
     fn start(&mut self, id: u32) -> Result<(), CeremonyError>;
     fn bytes(&mut self, bytes: &[u8]) -> Result<(), CeremonyError>;
-    fn g1(&mut self, points: &[G1Affine]) -> Result<(), CeremonyError>;
-    fn g2(&mut self, points: &[G2Affine]) -> Result<(), CeremonyError>;
+    fn g1(&mut self, points: &[C::G1Affine]) -> Result<(), CeremonyError>;
+    fn g2(&mut self, points: &[C::G2Affine]) -> Result<(), CeremonyError>;
     fn end(&mut self) -> Result<(), CeremonyError>;
     /// Section 10, once the hash is known.
     fn finish(&mut self, cs_hash: &Digest) -> Result<(), CeremonyError>;
@@ -424,7 +432,7 @@ pub(crate) trait SetupSink: Send {
         )))
     }
     /// What sections 5 to 7 combine to under the scalars [`Prepared::run`] was given.
-    fn combined(&mut self, _sums: Combined) -> Result<(), CeremonyError> {
+    fn combined(&mut self, _sums: Combined<C>) -> Result<(), CeremonyError> {
         Err(CeremonyError::BadParams(
             "this sink takes no combined sections".into(),
         ))
@@ -432,24 +440,36 @@ pub(crate) trait SetupSink: Send {
 }
 
 /// `sum_i r_i * P_i` over each of sections 5 to 7, for scalars `r`, one per signal.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Combined {
-    pub a: G1Projective,
-    pub b1: G1Projective,
-    pub b2: G2Projective,
+pub(crate) struct Combined<C: CeremonyCurve> {
+    pub a: C::G1,
+    pub b1: C::G1,
+    pub b2: C::G2,
+}
+
+impl<C: CeremonyCurve> Default for Combined<C> {
+    fn default() -> Self {
+        Self {
+            a: C::G1::zero(),
+            b1: C::G1::zero(),
+            b2: C::G2::zero(),
+        }
+    }
 }
 
 /// The sink `groth16 setup` writes through.
-struct FileSink(Option<BinFileWriter>);
+struct FileSink<C>(Option<BinFileWriter>, std::marker::PhantomData<C>);
 
-impl FileSink {
+impl<C: CeremonyCurve> FileSink<C> {
     fn create(path: &Path) -> Result<Self, CeremonyError> {
-        Ok(Self(Some(BinFileWriter::create(
-            path,
-            ZKEY_MAGIC,
-            ZKEY_VERSION,
-            ZKEY_SECTIONS,
-        )?)))
+        Ok(Self(
+            Some(BinFileWriter::create(
+                path,
+                ZKEY_MAGIC,
+                ZKEY_VERSION,
+                ZKEY_SECTIONS,
+            )?),
+            std::marker::PhantomData,
+        ))
     }
 
     fn w(&mut self) -> Result<&mut BinFileWriter, CeremonyError> {
@@ -459,8 +479,8 @@ impl FileSink {
     }
 }
 
-impl SetupSink for FileSink {
-    fn header(&mut self, header: &Groth16Header) -> Result<(), CeremonyError> {
+impl<C: CeremonyCurve> SetupSink<C> for FileSink<C> {
+    fn header(&mut self, header: &Groth16HeaderOf<C>) -> Result<(), CeremonyError> {
         let w = self.w()?;
         w.start_section(S_PROTOCOL)?;
         w.write_u32(crate::PROTOCOL_GROTH16)?;
@@ -478,12 +498,12 @@ impl SetupSink for FileSink {
         self.w()?.write_bytes(bytes)
     }
 
-    fn g1(&mut self, points: &[G1Affine]) -> Result<(), CeremonyError> {
-        self.w()?.write_g1_slice(points)
+    fn g1(&mut self, points: &[C::G1Affine]) -> Result<(), CeremonyError> {
+        self.w()?.write_g1_slice_of::<C>(points)
     }
 
-    fn g2(&mut self, points: &[G2Affine]) -> Result<(), CeremonyError> {
-        self.w()?.write_g2_slice(points)
+    fn g2(&mut self, points: &[C::G2Affine]) -> Result<(), CeremonyError> {
+        self.w()?.write_g2_slice_of::<C>(points)
     }
 
     fn end(&mut self) -> Result<(), CeremonyError> {
@@ -515,7 +535,7 @@ const SECTION_CHUNK: usize = 1 << 20;
 ///
 /// snarkjs interleaves the writing and the hashing chunk by chunk (`zkey_new.js:369-377`)
 /// but nothing else touches the hasher in between, so the byte stream is the same.
-fn point_section<T, S, F>(
+fn point_section<C, T, S, F>(
     sink: &mut S,
     cs: &CsHash,
     id: u32,
@@ -525,7 +545,8 @@ fn point_section<T, S, F>(
 ) -> Result<(), CeremonyError>
 where
     T: Send,
-    S: SetupSink,
+    C: CeremonyCurve,
+    S: SetupSink<C>,
     F: Fn(Range<usize>) -> Result<Vec<T>, CeremonyError> + Sync,
 {
     cs.send((n as u32).to_be_bytes().to_vec());
@@ -550,24 +571,24 @@ where
 }
 
 /// A G1 chunk to the sink, then to the hasher.
-fn emit_g1<S: SetupSink>(
+fn emit_g1<C: CeremonyCurve, S: SetupSink<C>>(
     sink: &mut S,
     cs: &CsHash,
-    points: Vec<G1Affine>,
+    points: Vec<C::G1Affine>,
 ) -> Result<(), CeremonyError> {
     sink.g1(&points)?;
-    cs.send(transcript::g1_uncompressed_all(&points));
+    cs.send(transcript::g1_uncompressed_all_of::<C>(&points));
     Ok(())
 }
 
 /// [`emit_g1`] for section 7.
-fn emit_g2<S: SetupSink>(
+fn emit_g2<C: CeremonyCurve, S: SetupSink<C>>(
     sink: &mut S,
     cs: &CsHash,
-    points: Vec<G2Affine>,
+    points: Vec<C::G2Affine>,
 ) -> Result<(), CeremonyError> {
     sink.g2(&points)?;
-    cs.send(transcript::g2_uncompressed_all(&points));
+    cs.send(transcript::g2_uncompressed_all_of::<C>(&points));
     Ok(())
 }
 
@@ -800,7 +821,10 @@ pub struct CoefRecord {
 /// Walk the r1cs and build every accumulator, in the three-pass order
 /// `zkey_new.js:222-300` uses: A terms, then B terms, then C terms per constraint, then
 /// the public-signal tail.
-pub fn process_constraints(r1cs: &R1cs, domain_size: usize) -> Result<Accumulators, CeremonyError> {
+pub fn process_constraints<C: CeremonyCurve>(
+    r1cs: &R1csOf<C>,
+    domain_size: usize,
+) -> Result<Accumulators, CeremonyError> {
     TermCounts::walk(r1cs, domain_size)?.fill(r1cs, true, |_| Ok(()))
 }
 
@@ -818,7 +842,7 @@ struct TermCounts {
 }
 
 impl TermCounts {
-    fn walk(r1cs: &R1cs, domain_size: usize) -> Result<Self, CeremonyError> {
+    fn walk<C: CeremonyCurve>(r1cs: &R1csOf<C>, domain_size: usize) -> Result<Self, CeremonyError> {
         let n_vars = r1cs.header().n_vars as usize;
         let n_public = r1cs.header().n_public();
         let n_constraints = r1cs.header().n_constraints as usize;
@@ -896,9 +920,9 @@ impl TermCounts {
     ///
     /// Without `ab` the A and B lists come back empty, for a run that combines sections 5
     /// to 7 rather than composing them: on a 2^25 circuit they are a gigabyte.
-    fn fill(
+    fn fill<C: CeremonyCurve>(
         self,
-        r1cs: &R1cs,
+        r1cs: &R1csOf<C>,
         ab: bool,
         mut records: impl FnMut(&[CoefRecord]) -> Result<(), CeremonyError>,
     ) -> Result<Accumulators, CeremonyError> {
@@ -1059,7 +1083,12 @@ fn coef_count(n: usize) -> Result<u32, CeremonyError> {
 
 /// Section 4's records, 44 bytes each, the coefficient re-encoded from the r1cs' plain
 /// little-endian into double Montgomery (`zkey_new.js:303-334`).
-fn encode_coefficients(r1cs: &R1cs, batch: &[CoefRecord]) -> Result<Vec<u8>, CeremonyError> {
+fn encode_coefficients<C: CeremonyCurve>(
+    r1cs: &R1csOf<C>,
+    batch: &[CoefRecord],
+) -> Result<Vec<u8>, CeremonyError> {
+    // `Fr` is 32 bytes on both curves, so the record is `COEF_RECORD_BYTES` on both.
+    let r = crate::write::r_value_of::<C>();
     let mut out = vec![0u8; batch.len() * COEF_RECORD_BYTES];
     out.par_chunks_mut(COEF_RECORD_BYTES)
         .zip(batch.par_iter())
@@ -1068,17 +1097,20 @@ fn encode_coefficients(r1cs: &R1cs, batch: &[CoefRecord]) -> Result<Vec<u8>, Cer
             out[..4].copy_from_slice(&rec.matrix.to_le_bytes());
             out[4..8].copy_from_slice(&rec.constraint.to_le_bytes());
             out[8..12].copy_from_slice(&rec.signal.to_le_bytes());
-            out[12..].copy_from_slice(&crate::write::fr_double_montgomery(&value));
+            crate::write::fr_double_montgomery_into::<C>(&value, &r, &mut out[12..]);
             Ok::<_, CeremonyError>(())
         })?;
     Ok(out)
 }
 
 /// The scalar a term contributes: the raw r1cs coefficient, or 1 for the `-1` sentinel.
-fn coefficient(r1cs: &R1cs, coef_ptr: Option<u64>) -> Result<Fr, CeremonyError> {
+fn coefficient<C: CeremonyCurve>(
+    r1cs: &R1csOf<C>,
+    coef_ptr: Option<u64>,
+) -> Result<C::ScalarField, CeremonyError> {
     match coef_ptr {
         Some(ptr) => r1cs.coef(ptr),
-        None => Ok(Fr::one()),
+        None => Ok(C::ScalarField::one()),
     }
 }
 
@@ -1148,34 +1180,34 @@ impl Drop for CsHash {
 /// One output point per accumulator slot: identity for an empty slot, and otherwise the
 /// slot's terms summed, through a multiexp only once the slot reaches
 /// `MULTIEXP_MIN_TERMS`.
-pub fn compose_points_g1(
+pub fn compose_points_g1<C: CeremonyCurve>(
     slots: SlotRange<'_>,
-    bases: &LagrangeBlocks,
-    r1cs: &R1cs,
-    msm: &dyn MsmBackend,
-) -> Result<Vec<G1Affine>, CeremonyError> {
-    compose(
+    bases: &LagrangeBlocks<C>,
+    r1cs: &R1csOf<C>,
+    msm: &C::Msm,
+) -> Result<Vec<C::G1Affine>, CeremonyError> {
+    C::compose_g1(
         slots,
         |term| bases.g1(term),
         |term| coefficient(r1cs, term.coef_ptr()),
-        |b, s| msm.try_msm_g1(b, s),
+        msm,
     )
 }
 
 /// [`compose_points_g1`] for section 7, the only G2 output. Each term's base is its
 /// element of `L_j(tau) * G2` whatever its tag, because B2 shares B1's list
 /// ([`Accumulators::b`]).
-pub fn compose_points_g2(
+pub fn compose_points_g2<C: CeremonyCurve>(
     slots: SlotRange<'_>,
-    bases: &LagrangeBlocks,
-    r1cs: &R1cs,
-    msm: &dyn MsmBackend,
-) -> Result<Vec<G2Affine>, CeremonyError> {
-    compose(
+    bases: &LagrangeBlocks<C>,
+    r1cs: &R1csOf<C>,
+    msm: &C::Msm,
+) -> Result<Vec<C::G2Affine>, CeremonyError> {
+    C::compose_g2(
         slots,
         |term| bases.tau_g2(term.index()),
         |term| coefficient(r1cs, term.coef_ptr()),
-        |b, s| msm.try_msm_g2(b, s),
+        msm,
     )
 }
 
@@ -1194,34 +1226,34 @@ const SCALAR_BLOCK: usize = 1 << 14;
 /// `r_i * coef` over the A terms of row `j` ([`lagrange_scalars`]). So one MSM over the
 /// Lagrange bases stands in for one composition per signal. B1 and B2 share B's terms and
 /// so one `s`, over the G1 and the G2 bases.
-fn combine_sections(
-    r1cs: &R1cs,
-    bases: &LagrangeBlocks,
-    r: &[Fr],
+fn combine_sections<C: CeremonyCurve>(
+    r1cs: &R1csOf<C>,
+    bases: &LagrangeBlocks<C>,
+    r: &[C::ScalarField],
     n_public: usize,
-    msm: &dyn MsmBackend,
-) -> Result<Combined, CeremonyError> {
+    msm: &C::Msm,
+) -> Result<Combined<C>, CeremonyError> {
     let (a, b) = lagrange_scalars(r1cs, r, n_public)?;
-    let mut sums = Combined::default();
+    let mut sums = Combined::<C>::default();
     let mut from = 0;
     while from < a.len() {
         let to = (from + COMBINE_CHUNK).min(a.len());
         let g1 = binfile::decode_records(
-            block_range(bases.tau_g1, SG1, from..to)?,
-            SG1,
-            G1Affine::identity(),
-            |_, b| binfile::g1(b),
+            block_range(bases.tau_g1, C::SG1, from..to)?,
+            C::SG1,
+            C::G1Affine::identity(),
+            |_, b| binfile::g1_of::<C>(b),
         )?;
-        sums.a += msm.try_msm_g1(&g1, &a[from..to])?;
-        sums.b1 += msm.try_msm_g1(&g1, &b[from..to])?;
+        sums.a += C::msm_g1(msm, &g1, &a[from..to])?;
+        sums.b1 += C::msm_g1(msm, &g1, &b[from..to])?;
         drop(g1);
         let g2 = binfile::decode_records(
-            block_range(bases.tau_g2, SG2, from..to)?,
-            SG2,
-            G2Affine::identity(),
-            |_, b| binfile::g2(b),
+            block_range(bases.tau_g2, C::SG2, from..to)?,
+            C::SG2,
+            C::G2Affine::identity(),
+            |_, b| binfile::g2_of::<C>(b),
         )?;
-        sums.b2 += msm.try_msm_g2(&g2, &b[from..to])?;
+        sums.b2 += C::msm_g2(msm, &g2, &b[from..to])?;
         from = to;
     }
     Ok(sums)
@@ -1230,11 +1262,12 @@ fn combine_sections(
 /// `s_j` for A and for B, `j` up to the last public signal's synthetic row: each term
 /// adds `r_i * coef` to its row, and the row of public signal `s` gets `r_s` for its
 /// synthetic `a = 1`. The rows split across tasks, so no two tasks touch one `s_j`.
-fn lagrange_scalars(
-    r1cs: &R1cs,
-    r: &[Fr],
+#[allow(clippy::type_complexity)]
+fn lagrange_scalars<C: CeremonyCurve>(
+    r1cs: &R1csOf<C>,
+    r: &[C::ScalarField],
     n_public: usize,
-) -> Result<(Vec<Fr>, Vec<Fr>), CeremonyError> {
+) -> Result<(Vec<C::ScalarField>, Vec<C::ScalarField>), CeremonyError> {
     let n_constraints = r1cs.header().n_constraints as usize;
     if r.len() != r1cs.header().n_vars as usize {
         return Err(CeremonyError::BadParams(format!(
@@ -1244,8 +1277,8 @@ fn lagrange_scalars(
         )));
     }
     let rows = n_constraints + n_public + 1;
-    let mut a = vec![Fr::zero(); rows];
-    let mut b = vec![Fr::zero(); rows];
+    let mut a = vec![C::ScalarField::zero(); rows];
+    let mut b = vec![C::ScalarField::zero(); rows];
     let starts = r1cs.constraint_starts(SCALAR_BLOCK)?;
     // The zip below would otherwise drop the constraints past the last start silently.
     if starts.len() != n_constraints.div_ceil(SCALAR_BLOCK) {
@@ -1320,7 +1353,7 @@ const TERMS_PER_SUM: usize = 16;
 /// coefficient of 1 or -1, which is most of them on some circuits, is an addition and no
 /// ladder. An error is the one of the lowest failing slot, as a serial walk would report
 /// it.
-fn compose<P, B, S, M>(
+pub(crate) fn compose<P, B, S, M>(
     slots: SlotRange<'_>,
     base: B,
     scalar: S,
@@ -1487,6 +1520,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snarkrs_field::{G1Affine, G1Projective};
 
     #[test]
     fn combine_checks_shape_before_either_branch() {
@@ -1553,46 +1587,48 @@ mod tests {
 /// circuit the decoded blocks were 11.7 GB of anonymous memory, where the mapped file's
 /// pages are ones the kernel can drop and read back. A decode is two range checks and a
 /// copy, because a ptau stores coordinates in the Montgomery form arkworks keeps.
-pub struct LagrangeBlocks<'a> {
+pub struct LagrangeBlocks<'a, C: CeremonyCurve = Bn254> {
     tau_g1: &'a [u8],
     tau_g2: &'a [u8],
     alpha_tau_g1: &'a [u8],
     beta_tau_g1: &'a [u8],
+    curve: std::marker::PhantomData<C>,
 }
 
-impl<'a> LagrangeBlocks<'a> {
+impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
     /// Locate the four blocks and check every coordinate in them is below `q`, which is
     /// all the decode they replace ever checked, so a block a term never reads still fails
     /// the same way it did.
-    pub fn read(ptau: &'a Ptau, domain_size: usize) -> Result<Self, CeremonyError> {
+    pub fn read(ptau: &'a PtauOf<C>, domain_size: usize) -> Result<Self, CeremonyError> {
         let block = |id: u32, stride: usize| -> Result<&'a [u8], CeremonyError> {
             let bytes = ptau.lagrange_block_bytes(id, stride, domain_size)?;
             bytes
-                .par_chunks(N8)
+                .par_chunks(C::N8Q)
                 .with_min_len(1 << 14)
-                .try_for_each(|f| binfile::fq(f).map(drop))?;
+                .try_for_each(|f| binfile::fq_of::<C>(f).map(drop))?;
             Ok(bytes)
         };
         Ok(Self {
-            tau_g1: block(ptau::S_LAGRANGE_TAU_G1, SG1)?,
-            tau_g2: block(ptau::S_LAGRANGE_TAU_G2, SG2)?,
-            alpha_tau_g1: block(ptau::S_LAGRANGE_ALPHA_TAU_G1, SG1)?,
-            beta_tau_g1: block(ptau::S_LAGRANGE_BETA_TAU_G1, SG1)?,
+            tau_g1: block(ptau::S_LAGRANGE_TAU_G1, C::SG1)?,
+            tau_g2: block(ptau::S_LAGRANGE_TAU_G2, C::SG2)?,
+            alpha_tau_g1: block(ptau::S_LAGRANGE_ALPHA_TAU_G1, C::SG1)?,
+            beta_tau_g1: block(ptau::S_LAGRANGE_BETA_TAU_G1, C::SG1)?,
+            curve: std::marker::PhantomData,
         })
     }
 
-    fn g1(&self, term: &PointTerm) -> Result<G1Affine, CeremonyError> {
+    fn g1(&self, term: &PointTerm) -> Result<C::G1Affine, CeremonyError> {
         let block = match term.tag() {
             BaseTag::TauG1 => self.tau_g1,
             BaseTag::AlphaTauG1 => self.alpha_tau_g1,
             BaseTag::BetaTauG1 => self.beta_tau_g1,
             BaseTag::TauG2 => return Err(wrong_group(term)),
         };
-        Ok(binfile::g1(element(block, SG1, term.index())?)?)
+        Ok(binfile::g1_of::<C>(element(block, C::SG1, term.index())?)?)
     }
 
-    fn tau_g2(&self, index: u32) -> Result<G2Affine, CeremonyError> {
-        Ok(binfile::g2(element(self.tau_g2, SG2, index)?)?)
+    fn tau_g2(&self, index: u32) -> Result<C::G2Affine, CeremonyError> {
+        Ok(binfile::g2_of::<C>(element(self.tau_g2, C::SG2, index)?)?)
     }
 }
 
@@ -1613,7 +1649,10 @@ fn wrong_group(term: &PointTerm) -> CeremonyError {
 /// Section 9: every odd element of the `2*domainSize` Lagrange block of ptau section 12.
 /// No arithmetic. Only section 12 carries the `power+1` block, which is why this read is
 /// possible at all when `cirPower == power`.
-pub fn write_hs(ptau: &Ptau, domain_size: usize) -> Result<Vec<G1Affine>, CeremonyError> {
+pub fn write_hs<C: CeremonyCurve>(
+    ptau: &PtauOf<C>,
+    domain_size: usize,
+) -> Result<Vec<C::G1Affine>, CeremonyError> {
     let mut out = Vec::with_capacity(domain_size);
     h_points(ptau, domain_size, |points| {
         out.extend_from_slice(points);
@@ -1623,11 +1662,13 @@ pub fn write_hs(ptau: &Ptau, domain_size: usize) -> Result<Vec<G1Affine>, Ceremo
 }
 
 /// [`write_hs`] handed to `emit` [`SECTION_CHUNK`] points at a time, in order.
-fn h_points(
-    ptau: &Ptau,
+fn h_points<C: CeremonyCurve>(
+    ptau: &PtauOf<C>,
     domain_size: usize,
-    mut emit: impl FnMut(&[G1Affine]) -> Result<(), CeremonyError>,
+    mut emit: impl FnMut(&[C::G1Affine]) -> Result<(), CeremonyError>,
 ) -> Result<(), CeremonyError> {
+    let sg1 = C::SG1;
+    let two_adicity = <C::ScalarField as FftField>::TWO_ADICITY;
     if !domain_size.is_power_of_two() {
         return Err(CeremonyError::BadParams(format!(
             "domain size {domain_size} is not a power of two"
@@ -1636,35 +1677,35 @@ fn h_points(
     let cir_power = domain_size.trailing_zeros();
     // `2*domainSize` points from the block that starts at element `2*domainSize - 1`.
     let block = 2 * domain_size;
-    if cir_power < Fr::TWO_ADICITY {
-        let data = ptau.section_elements(ptau::S_LAGRANGE_TAU_G1, SG1, block - 1, block)?;
+    if cir_power < two_adicity {
+        let data = ptau.section_elements(ptau::S_LAGRANGE_TAU_G1, sg1, block - 1, block)?;
         // Each record is an (even, odd) pair, so its second half is the odd element.
-        for chunk in data.chunks(SECTION_CHUNK * 2 * SG1) {
+        for chunk in data.chunks(SECTION_CHUNK * 2 * sg1) {
             emit(&binfile::decode_records(
                 chunk,
-                2 * SG1,
-                G1Affine::identity(),
-                |_, b| binfile::g1(&b[SG1..]),
+                2 * sg1,
+                C::G1Affine::identity(),
+                |_, b| binfile::g1_of::<C>(&b[sg1..]),
             )?)?;
         }
         Ok(())
-    } else if cir_power == Fr::TWO_ADICITY {
+    } else if cir_power == two_adicity {
         // At the two-adicity there is no `2*domainSize`-th root of unity, so
         // `lagrangeEvaluations` took its coset branch and wrote the even and odd halves
         // contiguously instead of interleaved. Every odd element is then just the second
         // half (`zkey_new.js:192-194`).
         let data = ptau.section_elements(
             ptau::S_LAGRANGE_TAU_G1,
-            SG1,
+            sg1,
             block - 1 + domain_size,
             domain_size,
         )?;
-        for chunk in data.chunks(SECTION_CHUNK * SG1) {
+        for chunk in data.chunks(SECTION_CHUNK * sg1) {
             emit(&binfile::decode_records(
                 chunk,
-                SG1,
-                G1Affine::identity(),
-                |_, b| binfile::g1(b),
+                sg1,
+                C::G1Affine::identity(),
+                |_, b| binfile::g1_of::<C>(b),
             )?)?;
         }
         Ok(())
@@ -1700,8 +1741,8 @@ fn h_points(
 /// results are identical, so the chain stays congruent and only the last point differs.
 ///
 /// The verifier is immune because `sameRatioH` multiplies index `domainSize - 1` by zero.
-pub fn hash_h_points(
-    ptau: &Ptau,
+pub fn hash_h_points<C: CeremonyCurve>(
+    ptau: &PtauOf<C>,
     domain_size: usize,
     transcript: &mut Transcript,
 ) -> Result<(), CeremonyError> {
@@ -1713,11 +1754,12 @@ pub fn hash_h_points(
 
 /// [`hash_h_points`] with each chunk's bytes handed to `absorb` in order, so the hash can
 /// run beside the next chunk's arithmetic.
-fn hash_h_points_into(
-    ptau: &Ptau,
+fn hash_h_points_into<C: CeremonyCurve>(
+    ptau: &PtauOf<C>,
     domain_size: usize,
     mut absorb: impl FnMut(Vec<u8>),
 ) -> Result<(), CeremonyError> {
+    let sg1 = C::SG1;
     absorb(((domain_size - 1) as u32).to_be_bytes().to_vec());
 
     let file = ptau.file();
@@ -1731,8 +1773,8 @@ fn hash_h_points_into(
 
     let n = std::cmp::min(domain_size - 1, H_CHUNK);
     let read = |element: usize| -> Result<&[u8], CeremonyError> {
-        let from = start + element * SG1;
-        bytes.get(from..from + n * SG1).ok_or_else(|| {
+        let from = start + element * sg1;
+        bytes.get(from..from + n * sg1).ok_or_else(|| {
             CeremonyError::malformed(
                 ptau::S_TAU_G1,
                 format!("H hash reads {n} points at element {element}, past the end of the file"),
@@ -1742,15 +1784,16 @@ fn hash_h_points_into(
     let chunk = |i: usize| -> Result<Vec<u8>, CeremonyError> {
         let hi = read(i + domain_size)?;
         let lo = read(i)?;
-        let diff: Vec<G1Projective> = hi
-            .par_chunks_exact(SG1)
-            .zip(lo.par_chunks_exact(SG1))
-            .map(|(a, b)| h_difference(a, b))
-            .collect();
+        let diff = binfile::collect_records(
+            hi.par_chunks_exact(sg1)
+                .zip(lo.par_chunks_exact(sg1))
+                .map(|(a, b)| h_difference::<C>(a, b)),
+            C::G1::zero(),
+        )?;
         // Normalised a few thousand at a time rather than the chunk under one inversion;
         // each point's `x / z^2` and `y / z^3` are exact either way, the overrun point's
         // included (see above).
-        Ok(transcript::g1_uncompressed_all(&to_affine(&diff)))
+        Ok(transcript::g1_uncompressed_all_of::<C>(&to_affine(&diff)))
     };
     let mut i = 0usize;
     while i < domain_size - 1 {
@@ -1765,37 +1808,66 @@ fn hash_h_points_into(
 /// Every real ptau point takes the arkworks path. The bytes read past section 2 do not: a
 /// coordinate at or above `q` makes wasmcurves' wrapping arithmetic observable, and the
 /// digest is defined by it, so those go through [`noncanonical`].
-fn h_difference(hi: &[u8], lo: &[u8]) -> G1Projective {
-    let canonical = [&hi[..N8], &hi[N8..], &lo[..N8], &lo[N8..]]
-        .iter()
-        .all(|b| noncanonical::in_range(&noncanonical::load(b)));
-    if canonical {
-        // `in_range` above is the same compare `binfile::g1` makes, so neither decode
-        // can fail on this branch.
-        let hi = binfile::g1(hi).expect("coordinates checked in range");
-        let lo = binfile::g1(lo).expect("coordinates checked in range");
-        return G1Projective::from(hi) - lo;
+///
+/// [`noncanonical`] is BN254's `Fq`. On another curve such an input is refused, and
+/// [`check_h_hash_reproducible`] refuses the one setup that would read one first.
+fn h_difference<C: CeremonyCurve>(hi: &[u8], lo: &[u8]) -> Result<C::G1, CeremonyError> {
+    let n = C::N8Q;
+    let decoded = (binfile::g1_of::<C>(hi), binfile::g1_of::<C>(lo));
+    if let (Ok(hi), Ok(lo)) = decoded {
+        return Ok(C::G1::from(hi) - lo);
+    }
+    if C::ID != CurveId::Bn254 {
+        return Err(CeremonyError::malformed(
+            ptau::S_TAU_G1,
+            "the H hash reads a coordinate at or above q past section 2, which only BN254 reproduces",
+        ));
     }
     let (x, y, z) = noncanonical::sub_affine(hi, lo);
     if noncanonical::is_zero(&z) {
-        return G1Projective::zero();
+        return Ok(C::G1::zero());
     }
-    G1Projective::new_unchecked(
-        montgomery_limbs(&x),
-        montgomery_limbs(&y),
-        montgomery_limbs(&z),
-    )
+    let fq = |limbs: &noncanonical::U256| montgomery_limbs::<C>(limbs, n);
+    Ok(C::G1::new_unchecked(fq(&x), fq(&y), fq(&z)))
 }
 
 /// Limbs wasmcurves left above `q` become the arkworks element with the same value: the
 /// remaining steps, a batch inversion and two multiplications, are congruence preserving on
 /// both sides, so only the representative had to be settled here.
-fn montgomery_limbs(limbs: &noncanonical::U256) -> Fq {
+fn montgomery_limbs<C: CeremonyCurve>(limbs: &noncanonical::U256, n8: usize) -> C::BaseField {
     let mut le = [0u8; N8];
     for (i, limb) in limbs.iter().enumerate() {
         le[i * 4..i * 4 + 4].copy_from_slice(&limb.to_le_bytes());
     }
-    Fq::new_unchecked(Fq::from_le_bytes_mod_order(&le).into_bigint())
+    let reduced = C::BaseField::from_le_bytes_mod_order(&le).into_bigint();
+    let mut mont = vec![0u8; n8];
+    for (i, limb) in reduced.as_ref().iter().enumerate() {
+        mont[i * 8..i * 8 + 8].copy_from_slice(&limb.to_le_bytes());
+    }
+    C::fq_from_montgomery_le(&mont).expect("a reduced value is below q")
+}
+
+/// `hashHPoints` reads one G1 point past the end of ptau section 2 when `cirPower` is the
+/// ptau's own power and the domain is at least `2^15` (see [`hash_h_points`]). On BN254
+/// [`noncanonical`] reproduces what wasmcurves makes of those bytes. On BLS12-381 nothing
+/// does yet: the overrun point's coordinates come out at or above `q` and its 381-bit
+/// wrapping arithmetic is not transcribed, so that one shape is refused up front, with the
+/// fix, rather than after the sections before it are composed.
+fn check_h_hash_reproducible<C: CeremonyCurve>(
+    cir_power: u32,
+    ptau_power: u32,
+) -> Result<(), CeremonyError> {
+    let domain_size = 1usize << cir_power;
+    if C::ID != CurveId::Bn254 && cir_power == ptau_power && domain_size - 1 > H_CHUNK {
+        return Err(CeremonyError::BadParams(format!(
+            "a 2^{cir_power} circuit needs a ptau of power {} or more on {}: at its own power \
+             snarkjs hashes bytes past the end of section 2, which snarkrs reproduces only on \
+             BN254",
+            cir_power + 1,
+            C::ID
+        )));
+    }
+    Ok(())
 }
 
 /// wasmcurves' `Fq` and its Jacobian point addition, transcribed limb for limb.
@@ -1847,12 +1919,6 @@ mod noncanonical {
             *limb = u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
         }
         out
-    }
-
-    /// True when the limbs are a canonical field element, so arkworks and wasmcurves agree
-    /// on every operation that follows and this module is not needed.
-    pub fn in_range(x: &U256) -> bool {
-        !int_gte(x, &Q)
     }
 
     pub fn is_zero(x: &U256) -> bool {

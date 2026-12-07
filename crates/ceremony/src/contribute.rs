@@ -24,25 +24,23 @@ use std::time::{Duration, Instant};
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use rayon::prelude::*;
-use snarkrs_field::{
-    g1, g2, AffineRepr, CurveGroup, Domain, Field, Fr, G1Affine, G1Projective, G2Affine, Zero,
-};
+use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, Field, PrimeField, Zero};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
-use snarkrs_msm::{AccelError, KeyScale, MsmBackend};
-use snarkrs_ntt::{CpuNtt, Direction};
+use snarkrs_msm::{KeyScale, MsmBackend};
 
 use crate::phase1::check_beacon;
-use crate::ptau::Ptau;
+use crate::ptau::PtauOf;
 use crate::setup::{
     Combined, Prepared, SetupSink, S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC,
     S_MPC_PARAMS, S_PROTOCOL, ZKEY_MAGIC, ZKEY_MAX_VERSION, ZKEY_SECTIONS, ZKEY_VERSION,
 };
 use crate::transcript::{
-    self, create_delta_key, hash_to_g2, same_ratio, CeremonyRng, Digest, Transcript,
+    self, create_delta_key_of, hash_to_g2_of, same_ratio_of, CeremonyRng, Digest, Transcript,
 };
-use crate::write::{g1_lem, g2_lem, BinFileWriter};
+use crate::write::{g1_lem_into, g2_lem_into, BinFileWriter};
 use crate::{
-    CeremonyError, ContainerError, ContributionKind, ContributionParams, Groth16Header, SG1, SG2,
+    CeremonyCurve, CeremonyError, ContainerError, ContributionKind, ContributionParams,
+    Groth16HeaderOf, Group, G1, G2,
 };
 
 use snarkrs_formats::binfile::{self, BinFile, Cursor};
@@ -59,33 +57,85 @@ const CHUNK_POINTS: usize = 1 << 18;
 /// where a 2^25 circuit's H section is 2.4 GB.
 const CHECK_CHUNK: usize = 1 << 21;
 
+/// [`ZkeyContributionOf`] on BN254.
+pub type ZkeyContribution = ZkeyContributionOf<Bn254>;
+/// [`MpcParamsOf`] on BN254.
+pub type MpcParams = MpcParamsOf<Bn254>;
+/// [`ContributionReportOf`] on BN254.
+pub type ContributionReport = ContributionReportOf<Bn254>;
+
 /// One record of zkey section 10.
 ///
 /// `g2_sp` is not stored: verification recomputes it as `hashToG2(transcript)`
 /// (`zkey_verify_frominit.js:61`), and that recomputation is what binds the published key
 /// to the transcript rather than to the contributor's word.
-#[derive(Clone, Debug)]
-pub struct ZkeyContribution {
-    pub delta_after: G1Affine,
-    pub g1_s: G1Affine,
-    pub g1_sx: G1Affine,
-    pub g2_spx: G2Affine,
+pub struct ZkeyContributionOf<C: CeremonyCurve> {
+    pub delta_after: C::G1Affine,
+    pub g1_s: C::G1Affine,
+    pub g1_sx: C::G1Affine,
+    pub g2_spx: C::G2Affine,
     pub transcript: Digest,
     pub kind: ContributionKind,
     pub params: ContributionParams,
+}
+
+// By hand rather than derived: a derive would bound `C` itself, which is a marker type.
+impl<C: CeremonyCurve> Clone for ZkeyContributionOf<C> {
+    fn clone(&self) -> Self {
+        Self {
+            delta_after: self.delta_after,
+            g1_s: self.g1_s,
+            g1_sx: self.g1_sx,
+            g2_spx: self.g2_spx,
+            transcript: self.transcript,
+            kind: self.kind,
+            params: self.params.clone(),
+        }
+    }
+}
+
+impl<C: CeremonyCurve> std::fmt::Debug for ZkeyContributionOf<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZkeyContribution")
+            .field("delta_after", &self.delta_after)
+            .field("g1_s", &self.g1_s)
+            .field("g1_sx", &self.g1_sx)
+            .field("g2_spx", &self.g2_spx)
+            .field("transcript", &self.transcript)
+            .field("kind", &self.kind)
+            .field("params", &self.params)
+            .finish()
+    }
 }
 
 /// zkey section 10.
 ///
 /// A freshly generated zkey has exactly 68 bytes here: the 64-byte `csHash` then a u32
 /// zero (`zkey_new.js:168-171`).
-#[derive(Clone, Debug)]
-pub struct MpcParams {
+pub struct MpcParamsOf<C: CeremonyCurve> {
     pub cs_hash: Digest,
-    pub contributions: Vec<ZkeyContribution>,
+    pub contributions: Vec<ZkeyContributionOf<C>>,
 }
 
-impl MpcParams {
+impl<C: CeremonyCurve> Clone for MpcParamsOf<C> {
+    fn clone(&self) -> Self {
+        Self {
+            cs_hash: self.cs_hash,
+            contributions: self.contributions.clone(),
+        }
+    }
+}
+
+impl<C: CeremonyCurve> std::fmt::Debug for MpcParamsOf<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MpcParams")
+            .field("cs_hash", &self.cs_hash)
+            .field("contributions", &self.contributions)
+            .finish()
+    }
+}
+
+impl<C: CeremonyCurve> MpcParamsOf<C> {
     pub fn read(section: &[u8]) -> Result<Self, CeremonyError> {
         let mut cur = Cursor::new(section, S_MPC_PARAMS);
         let mut cs_hash = [0u8; 64];
@@ -96,10 +146,10 @@ impl MpcParams {
         // makes a short section an error here instead of a panic.
         let mut contributions = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
-            let delta_after = binfile::g1(cur.take(SG1)?)?;
-            let g1_s = binfile::g1(cur.take(SG1)?)?;
-            let g1_sx = binfile::g1(cur.take(SG1)?)?;
-            let g2_spx = binfile::g2(cur.take(SG2)?)?;
+            let delta_after = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
+            let g1_s = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
+            let g1_sx = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
+            let g2_spx = binfile::g2_of::<C>(cur.take(C::SG2)?)?;
             for (p, what) in [
                 (&delta_after, "delta_after"),
                 (&g1_s, "g1_s"),
@@ -113,7 +163,7 @@ impl MpcParams {
             let kind = ContributionKind::from_u32(cur.u32()?)?;
             let param_len = cur.u32()? as usize;
             let params = ContributionParams::decode(cur.take(param_len)?)?;
-            contributions.push(ZkeyContribution {
+            contributions.push(ZkeyContributionOf {
                 delta_after,
                 g1_s,
                 g1_sx,
@@ -140,10 +190,10 @@ impl MpcParams {
         w.write_bytes(&self.cs_hash)?;
         w.write_u32(self.contributions.len() as u32)?;
         for c in &self.contributions {
-            w.write_g1(&c.delta_after)?;
-            w.write_g1(&c.g1_s)?;
-            w.write_g1(&c.g1_sx)?;
-            w.write_g2(&c.g2_spx)?;
+            w.write_g1_of::<C>(&c.delta_after)?;
+            w.write_g1_of::<C>(&c.g1_s)?;
+            w.write_g1_of::<C>(&c.g1_sx)?;
+            w.write_g2_of::<C>(&c.g2_spx)?;
             w.write_bytes(&c.transcript)?;
             w.write_u32(c.kind.as_u32())?;
             let params = c.params.encode()?;
@@ -157,25 +207,25 @@ impl MpcParams {
 /// `hashPubKey` (`zkey_utils.js:558-564`): `delta_after`, `g1_s` and `g1_sx` uncompressed
 /// G1, then `g2_spx` uncompressed G2, then the raw 64-byte transcript. 320 bytes, and the
 /// unit the accumulated transcript is built from.
-pub fn hash_pubkey(t: &mut Transcript, c: &ZkeyContribution) {
-    t.update_g1(&c.delta_after);
-    t.update_g1(&c.g1_s);
-    t.update_g1(&c.g1_sx);
-    t.update_g2(&c.g2_spx);
+pub fn hash_pubkey<C: CeremonyCurve>(t: &mut Transcript, c: &ZkeyContributionOf<C>) {
+    t.update_g1_of::<C>(&c.delta_after);
+    t.update_g1_of::<C>(&c.g1_s);
+    t.update_g1_of::<C>(&c.g1_sx);
+    t.update_g2_of::<C>(&c.g2_spx);
     t.update(&c.transcript);
 }
 
 /// This contribution's own hash, `blake2b512(hashPubKey(c))`, the value snarkjs prints for
 /// a contributor to publish (`zkey_contribute.js:99-102`).
-pub fn contribution_hash(c: &ZkeyContribution) -> Digest {
+pub fn contribution_hash<C: CeremonyCurve>(c: &ZkeyContributionOf<C>) -> Digest {
     let mut t = Transcript::new();
     hash_pubkey(&mut t, c);
     t.finalize()
 }
 
 /// The transcript a new contribution starts from: `csHash`, then every prior
-/// contribution's 320-byte pubkey block, in file order.
-pub fn accumulated_transcript(params: &MpcParams) -> Transcript {
+/// contribution's pubkey block (320 bytes on BN254, 480 on BLS12-381), in file order.
+pub fn accumulated_transcript<C: CeremonyCurve>(params: &MpcParamsOf<C>) -> Transcript {
     let mut t = Transcript::new();
     t.update(&params.cs_hash);
     for c in &params.contributions {
@@ -185,13 +235,34 @@ pub fn accumulated_transcript(params: &MpcParams) -> Transcript {
 }
 
 /// What a contribution produced, for the CLI to print.
-#[derive(Clone, Debug)]
-pub struct ContributionReport {
+pub struct ContributionReportOf<C: CeremonyCurve> {
     pub index: usize,
     pub kind: ContributionKind,
     /// `blake2b512(hashPubKey(c))` for the contribution just made.
     pub hash: Digest,
-    pub delta_after: G1Affine,
+    pub delta_after: C::G1Affine,
+}
+
+impl<C: CeremonyCurve> Clone for ContributionReportOf<C> {
+    fn clone(&self) -> Self {
+        Self {
+            index: self.index,
+            kind: self.kind,
+            hash: self.hash,
+            delta_after: self.delta_after,
+        }
+    }
+}
+
+impl<C: CeremonyCurve> std::fmt::Debug for ContributionReportOf<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContributionReport")
+            .field("index", &self.index)
+            .field("kind", &self.kind)
+            .field("hash", &self.hash)
+            .field("delta_after", &self.delta_after)
+            .finish()
+    }
 }
 
 /// `zkey contribute`: draw a delta from the contributor's entropy, rescale sections 8 and
@@ -204,15 +275,26 @@ pub fn contribute(
     zkey_out: &Path,
     name: Option<&str>,
     entropy: &str,
-    key: &dyn KeyScale,
+    key: &(dyn KeyScale + 'static),
 ) -> Result<ContributionReport, CeremonyError> {
+    contribute_of::<Bn254>(zkey_in, zkey_out, name, entropy, key)
+}
+
+/// [`contribute`] on `C`.
+pub fn contribute_of<C: CeremonyCurve>(
+    zkey_in: &Path,
+    zkey_out: &Path,
+    name: Option<&str>,
+    entropy: &str,
+    key: &C::KeyScale,
+) -> Result<ContributionReportOf<C>, CeremonyError> {
     let mut rng = transcript::rng_from_entropy(entropy)?;
     let params = ContributionParams {
         name: name.map(str::to_owned),
         num_iterations_exp: None,
         beacon_hash: None,
     };
-    apply(
+    apply::<C>(
         zkey_in,
         zkey_out,
         ContributionKind::Contribute,
@@ -233,15 +315,26 @@ pub fn contribute_with(
     zkey_in: &Path,
     zkey_out: &Path,
     name: Option<&str>,
-    mut rng: CeremonyRng,
-    key: &dyn KeyScale,
+    rng: CeremonyRng,
+    key: &(dyn KeyScale + 'static),
 ) -> Result<ContributionReport, CeremonyError> {
+    contribute_with_of::<Bn254>(zkey_in, zkey_out, name, rng, key)
+}
+
+/// [`contribute_with`] on `C`.
+pub fn contribute_with_of<C: CeremonyCurve>(
+    zkey_in: &Path,
+    zkey_out: &Path,
+    name: Option<&str>,
+    mut rng: CeremonyRng,
+    key: &C::KeyScale,
+) -> Result<ContributionReportOf<C>, CeremonyError> {
     let params = ContributionParams {
         name: name.map(str::to_owned),
         num_iterations_exp: None,
         beacon_hash: None,
     };
-    apply(
+    apply::<C>(
         zkey_in,
         zkey_out,
         ContributionKind::Contribute,
@@ -264,8 +357,27 @@ pub fn beacon(
     name: Option<&str>,
     beacon_hash: &[u8],
     num_iterations_exp: u8,
-    key: &dyn KeyScale,
+    key: &(dyn KeyScale + 'static),
 ) -> Result<ContributionReport, CeremonyError> {
+    beacon_of::<Bn254>(
+        zkey_in,
+        zkey_out,
+        name,
+        beacon_hash,
+        num_iterations_exp,
+        key,
+    )
+}
+
+/// [`beacon`] on `C`.
+pub fn beacon_of<C: CeremonyCurve>(
+    zkey_in: &Path,
+    zkey_out: &Path,
+    name: Option<&str>,
+    beacon_hash: &[u8],
+    num_iterations_exp: u8,
+    key: &C::KeyScale,
+) -> Result<ContributionReportOf<C>, CeremonyError> {
     let iterations = check_beacon(beacon_hash, num_iterations_exp)?;
     let mut rng = transcript::rng_from_beacon_params(beacon_hash, iterations);
     let params = ContributionParams {
@@ -273,7 +385,7 @@ pub fn beacon(
         num_iterations_exp: Some(num_iterations_exp),
         beacon_hash: Some(beacon_hash.to_vec()),
     };
-    apply(
+    apply::<C>(
         zkey_in,
         zkey_out,
         ContributionKind::Beacon,
@@ -286,33 +398,33 @@ pub fn beacon(
 /// The body both commands share. They differ only in where `rng` came from and what goes
 /// in the params blob (`zkey_contribute.js:29-107` and `zkey_beacon.js:52-127` are
 /// otherwise the same file twice).
-fn apply(
+fn apply<C: CeremonyCurve>(
     zkey_in: &Path,
     zkey_out: &Path,
     kind: ContributionKind,
     params: ContributionParams,
     rng: &mut CeremonyRng,
-    key: &dyn KeyScale,
-) -> Result<ContributionReport, CeremonyError> {
+    key: &C::KeyScale,
+) -> Result<ContributionReportOf<C>, CeremonyError> {
     crate::write::staged(zkey_out, |stage| {
-        apply_inner(zkey_in, stage, kind, params, rng, key)
+        apply_inner::<C>(zkey_in, stage, kind, params, rng, key)
     })
 }
 
-fn apply_inner(
+fn apply_inner<C: CeremonyCurve>(
     zkey_in: &Path,
     zkey_out: &Path,
     kind: ContributionKind,
     params: ContributionParams,
     rng: &mut CeremonyRng,
-    key: &dyn KeyScale,
-) -> Result<ContributionReport, CeremonyError> {
+    key: &C::KeyScale,
+) -> Result<ContributionReportOf<C>, CeremonyError> {
     let file = BinFile::open(zkey_in, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&file)?;
-    let mut header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
-    let mut mpc = MpcParams::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let mut header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
+    let mut mpc = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
 
-    let (delta, digest) = create_delta_key(rng, accumulated_transcript(&mpc));
+    let (delta, digest) = create_delta_key_of::<C>(rng, accumulated_transcript(&mpc));
 
     // The header points are multiplied by the key, and only sections 8 and 9 by its
     // inverse. Scaling the header by `invDelta` instead produces a file that still parses
@@ -320,7 +432,7 @@ fn apply_inner(
     header.delta_g1 = (header.delta_g1 * delta.prv_key.expose()).into_affine();
     header.delta_g2 = (header.delta_g2 * delta.prv_key.expose()).into_affine();
 
-    let contribution = ZkeyContribution {
+    let contribution = ZkeyContributionOf::<C> {
         delta_after: header.delta_g1,
         g1_s: delta.g1_s,
         g1_sx: delta.g1_sx,
@@ -354,14 +466,14 @@ fn apply_inner(
         w.write_section_verbatim(id, file.unique_section(id)?)?;
     }
     for id in [S_C, S_H] {
-        apply_key_to_section(&mut w, file.unique_section(id)?, id, *inv_delta, key)?;
+        apply_key_to_section::<C>(&mut w, file.unique_section(id)?, id, *inv_delta, key)?;
     }
     w.start_section(S_MPC_PARAMS)?;
     mpc.write(&mut w)?;
     w.end_section()?;
     w.finish()?;
 
-    Ok(ContributionReport {
+    Ok(ContributionReportOf {
         index: mpc.contributions.len(),
         kind,
         hash: contribution_hash(&contribution),
@@ -389,35 +501,39 @@ pub(crate) fn check_protocol(file: &BinFile) -> Result<(), CeremonyError> {
 /// It goes through the same [`KeyScale`] seam phase 1 uses, with `inc = 1`, because it is
 /// the same loop: 97% of this command is here, and a backend that has the geometric case
 /// has this one for free.
-fn apply_key_to_section(
+fn apply_key_to_section<C: CeremonyCurve>(
     w: &mut BinFileWriter,
     body: &[u8],
     id: u32,
-    k: Fr,
-    key: &dyn KeyScale,
+    k: C::ScalarField,
+    key: &C::KeyScale,
 ) -> Result<(), CeremonyError> {
-    if !body.len().is_multiple_of(SG1) {
+    let sg1 = C::SG1;
+    if !body.len().is_multiple_of(sg1) {
         return Err(CeremonyError::malformed(
             id,
             format!("{} bytes is not a whole number of G1 points", body.len()),
         ));
     }
     w.start_section(id)?;
-    let scale = |chunk: &[u8]| -> Result<Vec<G1Affine>, CeremonyError> {
-        let mut points =
-            binfile::decode_records(chunk, SG1, G1Affine::identity(), |_, b| binfile::g1(b))?;
-        key.apply_key_g1(&mut points, k, Fr::ONE)?;
+    let scale = |chunk: &[u8]| -> Result<Vec<C::G1Affine>, CeremonyError> {
+        let mut points = binfile::decode_records(chunk, sg1, C::G1Affine::identity(), |_, b| {
+            binfile::g1_of::<C>(b)
+        })?;
+        C::apply_key_g1(key, &mut points, k, C::ScalarField::ONE)?;
         Ok(points)
     };
     // Chunk `i` is written on this thread while the pool decodes and scales chunk `i + 1`,
     // so the serial encode and write is off the critical path. The order of writes is the
     // order of the chunks either way.
-    let mut chunks = body.chunks(CHUNK_POINTS * SG1);
+    let mut chunks = body.chunks(CHUNK_POINTS * sg1);
     let mut done = chunks.next().map(scale).transpose()?;
     while let Some(points) = done.take() {
         let next = chunks.next();
-        let (written, scaled) =
-            rayon::join(|| w.write_g1_slice(&points), || next.map(scale).transpose());
+        let (written, scaled) = rayon::join(
+            || w.write_g1_slice_of::<C>(&points),
+            || next.map(scale).transpose(),
+        );
         written?;
         done = scaled?;
     }
@@ -452,9 +568,19 @@ pub fn verify_from_init(
     init_zkey: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    msm: &dyn MsmBackend,
+    msm: &(dyn MsmBackend + 'static),
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     verify_from_init_with(init_zkey, ptau, final_zkey, msm, Check::Exact)
+}
+
+/// [`verify_from_init`] on `C`.
+pub fn verify_from_init_of<C: CeremonyCurve>(
+    init_zkey: &Path,
+    ptau: &Path,
+    final_zkey: &Path,
+    msm: &C::Msm,
+) -> Result<ZkeyVerifyReport, CeremonyError> {
+    verify_from_init_with_of::<C>(init_zkey, ptau, final_zkey, msm, Check::Exact)
 }
 
 /// [`verify_from_init`] with sections 5 to 7 checked as `check` says. The byte comparison
@@ -464,18 +590,30 @@ pub fn verify_from_init_with(
     init_zkey: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    msm: &dyn MsmBackend,
+    msm: &(dyn MsmBackend + 'static),
     check: Check,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
+    verify_from_init_with_of::<Bn254>(init_zkey, ptau, final_zkey, msm, check)
+}
+
+/// [`verify_from_init_with`] on `C`.
+pub fn verify_from_init_with_of<C: CeremonyCurve>(
+    init_zkey: &Path,
+    ptau: &Path,
+    final_zkey: &Path,
+    msm: &C::Msm,
+    check: Check,
+) -> Result<ZkeyVerifyReport, CeremonyError> {
+    let sg1 = C::SG1;
     let file = BinFile::open(final_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&file)?;
-    let header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
-    let mpc = MpcParams::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
+    let mpc = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
 
     let init = BinFile::open(init_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&init)?;
-    let init_header = Groth16Header::read(init.unique_section(S_HEADER)?)?;
-    let init_mpc = MpcParams::read(init.unique_section(S_MPC_PARAMS)?)?;
+    let init_header = Groth16HeaderOf::<C>::read(init.unique_section(S_HEADER)?)?;
+    let init_mpc = MpcParamsOf::<C>::read(init.unique_section(S_MPC_PARAMS)?)?;
 
     let contribution_hashes = check_headers(&mpc, &header, &init_header)?;
     if mpc.cs_hash != init_mpc.cs_hash {
@@ -486,11 +624,11 @@ pub fn verify_from_init_with(
     let n_public = header.n_public as usize;
     let domain_size = header.domain_size as usize;
     let l_bytes = file.unique_section(S_C)?;
-    if l_points(n_vars, n_public).map(|n| SG1 * n) != Some(l_bytes.len()) {
+    if l_points(n_vars, n_public).map(|n| sg1 * n) != Some(l_bytes.len()) {
         return Err(fail("invalid L section size"));
     }
     let h_bytes = file.unique_section(S_H)?;
-    if h_bytes.len() != SG1 * domain_size {
+    if h_bytes.len() != sg1 * domain_size {
         return Err(fail("invalid H section size"));
     }
 
@@ -500,18 +638,16 @@ pub fn verify_from_init_with(
         let (fin, ini) = (file.unique_section(id)?, init.unique_section(id)?);
         match (check, id) {
             (Check::Random, S_A | S_B1) => {
-                random_against_init::<g1::Config>(ini, fin, what, &mut rng, msm)?
+                random_against_init::<C, G1>(ini, fin, what, &mut rng, msm)?
             }
-            (Check::Random, S_B2) => {
-                random_against_init::<g2::Config>(ini, fin, what, &mut rng, msm)?
-            }
+            (Check::Random, S_B2) => random_against_init::<C, G2>(ini, fin, what, &mut rng, msm)?,
             _ if fin != ini => return Err(fail(format!("{what} section is not identical"))),
             _ => {}
         }
     }
 
     let at = Instant::now();
-    check_l_section(
+    check_l_section::<C>(
         init.unique_section(S_C)?,
         l_bytes,
         &header.delta_g2,
@@ -520,7 +656,7 @@ pub fn verify_from_init_with(
         msm,
     )?;
     let l_time = at.elapsed();
-    check_h_section(
+    check_h_section::<C>(
         ptau,
         h_bytes,
         domain_size,
@@ -553,10 +689,10 @@ const COMPARED: [(u32, &str); 5] = [
 
 /// The checks both forms of `zkey verify` make before `csHash`: the contribution chain,
 /// then init-vs-final header agreement.
-fn check_headers(
-    mpc: &MpcParams,
-    header: &Groth16Header,
-    init_header: &Groth16Header,
+fn check_headers<C: CeremonyCurve>(
+    mpc: &MpcParamsOf<C>,
+    header: &Groth16HeaderOf<C>,
+    init_header: &Groth16HeaderOf<C>,
 ) -> Result<Vec<Digest>, CeremonyError> {
     let contribution_hashes = verify_chain(mpc, header)?;
 
@@ -586,10 +722,10 @@ fn check_headers(
     }
     // `delta_1` is checked against the chain and `delta_2` only against `delta_1`, so a
     // final key whose `delta_2` was left at the generator fails here and not earlier.
-    if !same_ratio(
-        &G1Affine::generator(),
+    if !same_ratio_of::<C>(
+        &C::G1Affine::generator(),
         &header.delta_g1,
-        &G2Affine::generator(),
+        &C::G2Affine::generator(),
         &header.delta_g2,
     ) {
         return Err(fail("invalid delta2"));
@@ -620,10 +756,21 @@ pub fn verify_from_r1cs(
     r1cs: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    setup_msm: &dyn MsmBackend,
-    check_msm: &dyn MsmBackend,
+    setup_msm: &(dyn MsmBackend + 'static),
+    check_msm: &(dyn MsmBackend + 'static),
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     verify_from_r1cs_with(r1cs, ptau, final_zkey, setup_msm, check_msm, Check::Exact)
+}
+
+/// [`verify_from_r1cs`] on `C`.
+pub fn verify_from_r1cs_of<C: CeremonyCurve>(
+    r1cs: &Path,
+    ptau: &Path,
+    final_zkey: &Path,
+    setup_msm: &C::Msm,
+    check_msm: &C::Msm,
+) -> Result<ZkeyVerifyReport, CeremonyError> {
+    verify_from_r1cs_with_of::<C>(r1cs, ptau, final_zkey, setup_msm, check_msm, Check::Exact)
 }
 
 /// [`verify_from_r1cs`] with sections 5 to 7 checked as `check` says.
@@ -637,30 +784,43 @@ pub fn verify_from_r1cs_with(
     r1cs: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    setup_msm: &dyn MsmBackend,
-    check_msm: &dyn MsmBackend,
+    setup_msm: &(dyn MsmBackend + 'static),
+    check_msm: &(dyn MsmBackend + 'static),
     check: Check,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let setup = Prepared::open(r1cs, ptau)?;
+    verify_from_r1cs_with_of::<Bn254>(r1cs, ptau, final_zkey, setup_msm, check_msm, check)
+}
+
+/// [`verify_from_r1cs_with`] on `C`.
+pub fn verify_from_r1cs_with_of<C: CeremonyCurve>(
+    r1cs: &Path,
+    ptau: &Path,
+    final_zkey: &Path,
+    setup_msm: &C::Msm,
+    check_msm: &C::Msm,
+    check: Check,
+) -> Result<ZkeyVerifyReport, CeremonyError> {
+    let sg1 = C::SG1;
+    let setup = Prepared::<C>::open(r1cs, ptau)?;
     let file = BinFile::open(final_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&file)?;
-    let header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
-    let mpc = MpcParams::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
+    let mpc = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
     let init_header = setup.header();
     let contribution_hashes = check_headers(&mpc, &header, init_header)?;
 
     let n_vars = header.n_vars as usize;
     let n_public = header.n_public as usize;
     let domain_size = header.domain_size as usize;
-    let l_len = SG1 * l_points(n_vars, n_public).ok_or_else(|| fail("invalid L section size"))?;
+    let l_len = sg1 * l_points(n_vars, n_public).ok_or_else(|| fail("invalid L section size"))?;
     // Drawn with the final key already open, so no scalar exists before the points it
     // weighs.
     let mut rng = transcript::rng_from_entropy("g16 zkey verify")?;
     let combine = (check == Check::Random).then(|| {
-        let r = random_scalars(&mut rng, init_header.n_vars as usize);
+        let r = random_scalars::<C::ScalarField>(&mut rng, init_header.n_vars as usize);
         (r, sweep_seed(&mut rng))
     });
-    let mut sink = Recompute::new(&file, l_len, &mut rng, check_msm);
+    let mut sink = Recompute::<C>::new(&file, l_len, &mut rng, check_msm);
     sink.random = combine.as_ref().map(|(r, seed)| Random {
         r,
         seed: *seed,
@@ -690,7 +850,7 @@ pub fn verify_from_r1cs_with(
         return Err(fail("invalid L section size"));
     }
     let h_bytes = file.unique_section(S_H)?;
-    if h_bytes.len() != SG1 * domain_size {
+    if h_bytes.len() != sg1 * domain_size {
         return Err(fail("invalid H section size"));
     }
     for (id, what) in COMPARED {
@@ -708,7 +868,7 @@ pub fn verify_from_r1cs_with(
     }
     l.finish()?.check(&header.delta_g2, &init_header.delta_g2)?;
     let at = Instant::now();
-    check_h_section(
+    check_h_section::<C>(
         ptau,
         h_bytes,
         domain_size,
@@ -725,7 +885,7 @@ pub fn verify_from_r1cs_with(
         n_vars,
         n_public,
         domain_size,
-        setup_backend: Some(setup_msm.name()),
+        setup_backend: Some(C::msm_name(setup_msm)),
         check,
         phases,
     })
@@ -738,26 +898,21 @@ pub fn verify_from_r1cs_with(
 /// bytes, and section 8, which the contributions rescaled, goes straight into the L
 /// check's random combination. What stays is a verdict per section, for
 /// [`verify_from_r1cs`] to report in snarkjs' order once `csHash` is known.
-struct Recompute<'a> {
+struct Recompute<'a, C: CeremonyCurve> {
     file: &'a BinFile,
     /// The section being produced, and the comparison of it if it is one of [`COMPARED`].
     open: Option<(u32, Option<Compare<'a>>)>,
     /// `(id, byte-identical)` for every compared section produced.
     identical: Vec<(u32, bool)>,
-    l: LStream<'a>,
+    l: LStream<'a, C>,
     /// Sections 5 to 7 under [`Check::Random`], which setup supplies rather than produces.
-    random: Option<Random<'a>>,
+    random: Option<Random<'a, C>>,
 }
 
-impl<'a> Recompute<'a> {
+impl<'a, C: CeremonyCurve> Recompute<'a, C> {
     /// `l_len` is the byte length the final key's section 8 must have; one of any other
     /// length fails its size check, so the L sums skip it.
-    fn new(
-        file: &'a BinFile,
-        l_len: usize,
-        rng: &'a mut CeremonyRng,
-        msm: &'a dyn MsmBackend,
-    ) -> Self {
+    fn new(file: &'a BinFile, l_len: usize, rng: &'a mut CeremonyRng, msm: &'a C::Msm) -> Self {
         let body = file
             .unique_section(S_C)
             .ok()
@@ -783,14 +938,14 @@ impl<'a> Recompute<'a> {
     }
 }
 
-impl SetupSink for Recompute<'_> {
+impl<C: CeremonyCurve> SetupSink<C> for Recompute<'_, C> {
     /// Section 9 is rescaled by every contribution, and the H check reads the final key's
     /// copy against the ptau, so the recomputed one would be compared against nothing.
     fn wants(&self, id: u32) -> bool {
         id != S_H
     }
 
-    fn header(&mut self, _: &Groth16Header) -> Result<(), CeremonyError> {
+    fn header(&mut self, _: &Groth16HeaderOf<C>) -> Result<(), CeremonyError> {
         Ok(())
     }
 
@@ -815,18 +970,22 @@ impl SetupSink for Recompute<'_> {
         Ok(())
     }
 
-    fn g1(&mut self, points: &[G1Affine]) -> Result<(), CeremonyError> {
+    fn g1(&mut self, points: &[C::G1Affine]) -> Result<(), CeremonyError> {
         if matches!(self.open, Some((S_C, _))) {
             self.l.add(points);
         } else if let Some(c) = self.compare() {
-            c.next(points.len() * SG1, |fin| encodes_as(points, fin, g1_lem));
+            c.next(points.len() * C::SG1, |fin| {
+                encodes_as(points, fin, C::SG1, g1_lem_into::<C>)
+            });
         }
         Ok(())
     }
 
-    fn g2(&mut self, points: &[G2Affine]) -> Result<(), CeremonyError> {
+    fn g2(&mut self, points: &[C::G2Affine]) -> Result<(), CeremonyError> {
         if let Some(c) = self.compare() {
-            c.next(points.len() * SG2, |fin| encodes_as(points, fin, g2_lem));
+            c.next(points.len() * C::SG2, |fin| {
+                encodes_as(points, fin, C::SG2, g2_lem_into::<C>)
+            });
         }
         Ok(())
     }
@@ -851,9 +1010,9 @@ impl SetupSink for Recompute<'_> {
         let body = self.file.unique_section(id).unwrap_or(&[]);
         let (r, seed, msm) = (random.r, random.seed, random.msm);
         match id {
-            S_A => random.a = Some(reduce(body, r, seed, msm, hash)),
-            S_B1 => random.b1 = Some(reduce(body, r, seed, msm, hash)),
-            S_B2 => random.b2 = Some(reduce(body, r, seed, msm, hash)),
+            S_A => random.a = Some(reduce::<C, G1>(body, r, seed, msm, hash)),
+            S_B1 => random.b1 = Some(reduce::<C, G1>(body, r, seed, msm, hash)),
+            S_B2 => random.b2 = Some(reduce::<C, G2>(body, r, seed, msm, hash)),
             _ => {
                 return Err(CeremonyError::BadParams(format!(
                     "section {id} is not one the random check combines"
@@ -863,7 +1022,7 @@ impl SetupSink for Recompute<'_> {
         Ok(())
     }
 
-    fn combined(&mut self, sums: Combined) -> Result<(), CeremonyError> {
+    fn combined(&mut self, sums: Combined<C>) -> Result<(), CeremonyError> {
         match &mut self.random {
             Some(random) => {
                 random.combined = Some(sums);
@@ -895,44 +1054,49 @@ impl Compare<'_> {
     }
 }
 
-/// True when `fin` is exactly `points`, each encoded by `enc`.
-fn encodes_as<T: Sync, const N: usize>(points: &[T], fin: &[u8], enc: fn(&T) -> [u8; N]) -> bool {
-    fin.len() == points.len() * N
+/// True when `fin` is exactly `points`, each encoded by `enc` into `width` bytes.
+fn encodes_as<T: Sync>(points: &[T], fin: &[u8], width: usize, enc: fn(&T, &mut [u8])) -> bool {
+    fin.len() == points.len() * width
         && points
             .par_iter()
-            .zip(fin.par_chunks_exact(N))
+            .zip(fin.par_chunks_exact(width))
             .with_min_len(4096)
-            .all(|(p, b)| enc(p) == *b)
+            .all(|(p, b)| {
+                // A BLS12-381 G2 point, 192 bytes, is the widest encoding.
+                let mut out = [0u8; 4 * 48];
+                enc(p, &mut out[..width]);
+                out[..width] == *b
+            })
 }
 
 /// The L check fed by setup's section 8 as it is produced: each chunk of the recomputed C
 /// and the same points of the final key go into [`RatioSums`] under the same scalars, so
 /// neither section is ever held whole.
-struct LStream<'a> {
+struct LStream<'a, C: CeremonyCurve> {
     /// The final key's section 8, when its length is the one the check needs.
     body: Option<&'a [u8]>,
     at: usize,
-    sums: RatioSums,
+    sums: RatioSums<C>,
     /// The first error, raised when the L check is reached, as `check_l_section` would.
     failed: Option<CeremonyError>,
     rng: &'a mut CeremonyRng,
-    msm: &'a dyn MsmBackend,
+    msm: &'a C::Msm,
 }
 
-impl LStream<'_> {
-    fn add(&mut self, init: &[G1Affine]) {
+impl<C: CeremonyCurve> LStream<'_, C> {
+    fn add(&mut self, init: &[C::G1Affine]) {
         let Some(body) = self.body else { return };
         if self.failed.is_some() {
             return;
         }
-        let len = init.len() * SG1;
+        let len = init.len() * C::SG1;
         let Some(fin) = body.get(self.at..self.at + len) else {
             self.failed = Some(fail("L section does not match"));
             return;
         };
         self.at += len;
-        let scalars = l_scalars(self.rng, init.len());
-        let added = decode_g1(fin)
+        let scalars = l_scalars::<C::ScalarField>(self.rng, init.len());
+        let added = decode_g1::<C>(fin)
             .map_err(CeremonyError::from)
             .and_then(|fin| self.sums.add(init, &fin, &scalars, self.msm));
         if let Err(e) = added {
@@ -940,7 +1104,7 @@ impl LStream<'_> {
         }
     }
 
-    fn finish(self) -> Result<RatioSums, CeremonyError> {
+    fn finish(self) -> Result<RatioSums<C>, CeremonyError> {
         match self.failed {
             Some(e) => Err(e),
             // Setup has to have produced every point of the final key's section 8.
@@ -980,74 +1144,22 @@ impl Check {
 const RANDOM_CHUNK: usize = 1 << 20;
 
 /// Combinations [`sweep`] takes of a G2 section, and the bits of each of their scalars.
-const SWEEPS: usize = 10;
-const SWEEP_BITS: u32 = 13;
+pub(crate) const SWEEPS: usize = 10;
+pub(crate) const SWEEP_BITS: u32 = 13;
 
 /// Points per bucket pass of [`sweep`]. Each pass ends in a running sum over its 2^13
 /// buckets, about a tenth of the pass at this size.
 const SWEEP_TASK: usize = 1 << 18;
 
-/// A group a section of the random check is in.
-trait Section: RawCurve {
-    /// Bytes per point on disk.
-    const STRIDE: usize;
-    /// [`sweep`] combinations a section of this group needs: none in G1, whose curve has
-    /// prime order, so a point on it is in the group.
-    const SWEEPS: usize;
-    fn decode(b: &[u8]) -> Result<Affine<Self>, ContainerError>;
-    fn uncompressed(points: &[Affine<Self>]) -> Vec<u8>;
-    fn combine(
-        msm: &dyn MsmBackend,
-        bases: &[Affine<Self>],
-        scalars: &[Fr],
-    ) -> Result<Projective<Self>, AccelError>;
-}
-
-impl Section for g1::Config {
-    const STRIDE: usize = SG1;
-    const SWEEPS: usize = 0;
-    fn decode(b: &[u8]) -> Result<G1Affine, ContainerError> {
-        binfile::g1(b)
-    }
-    fn uncompressed(points: &[G1Affine]) -> Vec<u8> {
-        transcript::g1_uncompressed_all(points)
-    }
-    fn combine(
-        msm: &dyn MsmBackend,
-        bases: &[G1Affine],
-        scalars: &[Fr],
-    ) -> Result<G1Projective, AccelError> {
-        msm.try_msm_g1(bases, scalars)
-    }
-}
-
-impl Section for g2::Config {
-    const STRIDE: usize = SG2;
-    const SWEEPS: usize = SWEEPS;
-    fn decode(b: &[u8]) -> Result<G2Affine, ContainerError> {
-        binfile::g2(b)
-    }
-    fn uncompressed(points: &[G2Affine]) -> Vec<u8> {
-        transcript::g2_uncompressed_all(points)
-    }
-    fn combine(
-        msm: &dyn MsmBackend,
-        bases: &[G2Affine],
-        scalars: &[Fr],
-    ) -> Result<Projective<g2::Config>, AccelError> {
-        msm.try_msm_g2(bases, scalars)
-    }
-}
-
 /// One section of a key reduced by [`reduce`].
-struct Reduced<P: Section> {
+struct Reduced<P: ark_ec::short_weierstrass::SWCurveConfig> {
     /// `sum_i r_i * P_i`.
     sum: Projective<P>,
-    /// [`sweep`]'s combinations, [`Section::SWEEPS`] of them.
+    /// [`sweep`]'s combinations, [`Group::SWEEPS`] of them.
     sweeps: Vec<Projective<P>>,
 }
 
-impl<P: Section> Reduced<P> {
+impl<P: ark_ec::short_weierstrass::SWCurveConfig> Reduced<P> {
     /// Every sweep in the order-r subgroup, which with high probability means every point
     /// is. Checked per point here, on a handful of points.
     fn in_subgroup(&self) -> bool {
@@ -1091,44 +1203,48 @@ impl Failure {
 ///
 /// * Each point decodes canonically, every coordinate below `q` and the all-zero encoding
 ///   alone read as infinity, as snarkjs writes it, and lies on its curve.
-/// * G1 has prime order `r`, so a G1 point on the curve is in the group. G2's twist does
-///   not: `E'(Fq2)` has order `r * h`, `h` having 10069 as its smallest prime factor. A
-///   point with a component of order `d | h` survives a random combination with
+/// * BN254's G1 has prime order `r`, so a G1 point on the curve is in the group. G2's
+///   twist does not: `E'(Fq2)` has order `r * h`, `h` having 10069 as its smallest prime
+///   factor. A point with a component of order `d | h` survives a random combination with
 ///   probability about `1/d`, so [`sweep`] takes [`SWEEPS`] more combinations with 13-bit
 ///   scalars and the caller checks each lands in the order-r subgroup. Each one misses a
 ///   nonzero component with probability at most `2^-13` (a component of order above
 ///   2^13 is hit by at most one scalar below 2^13), so all ten miss it with at most
-///   `2^-130`.
+///   `2^-130`. On BLS12-381 both cofactors have small factors (3 in G1, 13 in G2), so there
+///   every point is checked against the subgroup on its own instead.
 /// * With every point in a group of prime order `r > 2^128`, two sections that differ at
 ///   point `k` give equal sums with probability at most `2^-128`: fixing every other
 ///   scalar, at most one `r_k` below 2^128 cancels the difference.
 ///
 /// So a section the random check accepts differs from the one it should hold with
 /// probability at most `2^-128 + 2^-130`, and over A, B1 and B2 under `2^-126`.
-fn reduce<P: Section>(
+fn reduce<C: CeremonyCurve, G: Group<C>>(
     body: &[u8],
-    r: &[Fr],
+    r: &[C::ScalarField],
     sweep_seed: [u32; 8],
-    msm: &dyn MsmBackend,
+    msm: &C::Msm,
     mut hash: impl FnMut(Vec<u8>),
-) -> Result<Reduced<P>, Failure> {
-    if Some(body.len()) != r.len().checked_mul(P::STRIDE) {
+) -> Result<Reduced<G::Config>, Failure> {
+    if Some(body.len()) != r.len().checked_mul(G::SG) {
         return Err(Failure::Size);
     }
     let mut rng = CeremonyRng::from_seed_words(sweep_seed);
     let mut out = Reduced {
         sum: Projective::zero(),
-        sweeps: vec![Projective::zero(); P::SWEEPS],
+        sweeps: vec![Projective::zero(); G::SWEEPS],
     };
     for (k, (bytes, r)) in body
-        .chunks(RANDOM_CHUNK * P::STRIDE)
+        .chunks(RANDOM_CHUNK * G::SG)
         .zip(r.chunks(RANDOM_CHUNK))
         .enumerate()
     {
-        let points = binfile::decode_records(bytes, P::STRIDE, Affine::identity(), |i, b| {
-            let p = P::decode(b).map_err(|_| (i, "has a coordinate at or above q"))?;
+        let points = binfile::decode_records(bytes, G::SG, Affine::identity(), |i, b| {
+            let p = G::decode_lem(b).map_err(|_| (i, "has a coordinate at or above q"))?;
             if !p.is_on_curve() {
                 return Err((i, "is not on the curve"));
+            }
+            if !C::SWEEP_PROVES_SUBGROUP && !p.is_in_correct_subgroup_assuming_on_curve() {
+                return Err((i, "is outside the order-r subgroup"));
             }
             Ok(p)
         })
@@ -1136,9 +1252,13 @@ fn reduce<P: Section>(
             at: k * RANDOM_CHUNK + i,
             why,
         })?;
-        out.sum += P::combine(msm, &points, r).map_err(|e| Failure::Other(e.into()))?;
-        sweep(&points, &mut rng, &mut out.sweeps);
-        hash(P::uncompressed(&points));
+        out.sum += G::msm(msm, &points, r).map_err(|e| Failure::Other(e.into()))?;
+        G::sweep(&points, &mut rng, &mut out.sweeps);
+        let mut u = vec![0u8; points.len() * G::SG];
+        u.par_chunks_mut(G::SG)
+            .zip(points.par_iter())
+            .for_each(|(dst, p)| G::encode_uncompressed(p, dst));
+        hash(u);
     }
     Ok(out)
 }
@@ -1149,7 +1269,11 @@ fn reduce<P: Section>(
 ///
 /// The arithmetic is plain additions on the curve, with no endomorphism, so the sums are
 /// the true ones even for a point outside the subgroup, which is the point of taking them.
-fn sweep<P: RawCurve>(points: &[Affine<P>], rng: &mut CeremonyRng, sums: &mut [Projective<P>]) {
+pub(crate) fn sweep<P: RawCurve>(
+    points: &[Affine<P>],
+    rng: &mut CeremonyRng,
+    sums: &mut [Projective<P>],
+) {
     if sums.is_empty() {
         return;
     }
@@ -1196,11 +1320,11 @@ fn sweep<P: RawCurve>(points: &[Affine<P>], rng: &mut CeremonyRng, sums: &mut [P
 }
 
 /// `n` scalars of the random check, each uniform below 2^128.
-fn random_scalars(rng: &mut CeremonyRng, n: usize) -> Vec<Fr> {
+fn random_scalars<F: PrimeField>(rng: &mut CeremonyRng, n: usize) -> Vec<F> {
     let raw: Vec<u128> = (0..n)
         .map(|_| u128::from(rng.next_u64()) << 64 | u128::from(rng.next_u64()))
         .collect();
-    raw.par_iter().map(|&v| Fr::from(v)).collect()
+    raw.par_iter().map(|&v| F::from(v)).collect()
 }
 
 /// The seed of [`sweep`]'s scalars, drawn from the check's own RNG.
@@ -1215,17 +1339,17 @@ fn sweep_seed(rng: &mut CeremonyRng) -> [u32; 8] {
 /// the final key's own points in their place, which [`reduce`] supplies. That stands for
 /// the hash of the composition only once the random check has shown those points are the
 /// composition, which is why [`verify_from_r1cs_with`] compares it only then.
-struct Random<'a> {
-    r: &'a [Fr],
+struct Random<'a, C: CeremonyCurve> {
+    r: &'a [C::ScalarField],
     seed: [u32; 8],
-    msm: &'a dyn MsmBackend,
-    a: Option<Result<Reduced<g1::Config>, Failure>>,
-    b1: Option<Result<Reduced<g1::Config>, Failure>>,
-    b2: Option<Result<Reduced<g2::Config>, Failure>>,
-    combined: Option<Combined>,
+    msm: &'a C::Msm,
+    a: Option<Result<Reduced<C::G1Config>, Failure>>,
+    b1: Option<Result<Reduced<C::G1Config>, Failure>>,
+    b2: Option<Result<Reduced<C::G2Config>, Failure>>,
+    combined: Option<Combined<C>>,
 }
 
-impl Random<'_> {
+impl<C: CeremonyCurve> Random<'_, C> {
     /// The verdict on each section, by id.
     fn finish(self) -> Vec<(u32, Result<(), CeremonyError>)> {
         let Some(want) = self.combined else {
@@ -1247,7 +1371,7 @@ impl Random<'_> {
 
 /// The random check's verdict on one section of the final key, given what it should sum
 /// to. `None` is a section setup never supplied.
-fn judge<P: Section>(
+fn judge<P: ark_ec::short_weierstrass::SWCurveConfig>(
     found: Option<Result<Reduced<P>, Failure>>,
     what: &str,
     want: Projective<P>,
@@ -1272,21 +1396,21 @@ fn judge<P: Section>(
 /// Holding every sweep equal on both sides as well makes this an equality check on the
 /// whole curve, not only the subgroup: the sweeps' 13-bit scalars catch a difference of
 /// any order with probability at least `1 - 2^-13` each.
-fn random_against_init<P: Section>(
+fn random_against_init<C: CeremonyCurve, G: Group<C>>(
     init: &[u8],
     fin: &[u8],
     what: &str,
     rng: &mut CeremonyRng,
-    msm: &dyn MsmBackend,
+    msm: &C::Msm,
 ) -> Result<(), CeremonyError> {
-    if init.len() != fin.len() || !fin.len().is_multiple_of(P::STRIDE) {
+    if init.len() != fin.len() || !fin.len().is_multiple_of(G::SG) {
         return Err(fail(format!("{what} section is not identical")));
     }
-    let r = random_scalars(rng, fin.len() / P::STRIDE);
+    let r = random_scalars::<C::ScalarField>(rng, fin.len() / G::SG);
     let seed = sweep_seed(rng);
-    let ini = reduce::<P>(init, &r, seed, msm, drop)
+    let ini = reduce::<C, G>(init, &r, seed, msm, drop)
         .map_err(|f| f.into_error(what, " of the initial key"))?;
-    match reduce::<P>(fin, &r, seed, msm, drop) {
+    match reduce::<C, G>(fin, &r, seed, msm, drop) {
         Ok(f) if f.in_subgroup() && f.sweeps != ini.sweeps => {
             Err(fail(format!("{what} section does not match")))
         }
@@ -1310,7 +1434,11 @@ fn fail(what: impl Into<String>) -> CeremonyError {
 /// A beacon record is checked harder than a contribution: its key is a pure function of
 /// the beacon hash and the iteration count it stores, so both points are recomputed rather
 /// than trusted (`zkey_verify_frominit.js:75-88`).
-fn verify_chain(mpc: &MpcParams, header: &Groth16Header) -> Result<Vec<Digest>, CeremonyError> {
+fn verify_chain<C: CeremonyCurve>(
+    mpc: &MpcParamsOf<C>,
+    header: &Groth16HeaderOf<C>,
+) -> Result<Vec<Digest>, CeremonyError> {
+    let same_ratio = same_ratio_of::<C>;
     // snarkjs has no guard here (`ys` in the bundle), so `zkey verify` on an untouched init
     // key reports success: the loop below leaves `cur_delta` at the generator, which is
     // what `header.delta_g1` still is, `same_ratio` on the two generators passes, the byte
@@ -1325,16 +1453,16 @@ fn verify_chain(mpc: &MpcParams, header: &Groth16Header) -> Result<Vec<Digest>, 
     }
     let mut accumulated = Transcript::new();
     accumulated.update(&mpc.cs_hash);
-    let mut cur_delta = G1Affine::generator();
+    let mut cur_delta = C::G1Affine::generator();
     let mut hashes = Vec::with_capacity(mpc.contributions.len());
     for (i, c) in mpc.contributions.iter().enumerate() {
         let mut ours = accumulated.clone();
-        ours.update_g1(&c.g1_s);
-        ours.update_g1(&c.g1_sx);
+        ours.update_g1_of::<C>(&c.g1_s);
+        ours.update_g1_of::<C>(&c.g1_sx);
         if ours.finalize() != c.transcript {
             return Err(fail(format!("INVALID({i}): inconsistent transcript")));
         }
-        let g2_sp = hash_to_g2(&c.transcript);
+        let g2_sp = hash_to_g2_of::<C>(&c.transcript);
         if !same_ratio(&c.g1_s, &c.g1_sx, &g2_sp, &c.g2_spx) {
             return Err(fail(format!(
                 "INVALID({i}): public key G1 and G2 do not have the same ratio"
@@ -1357,8 +1485,8 @@ fn verify_chain(mpc: &MpcParams, header: &Groth16Header) -> Result<Vec<Digest>, 
             let iterations =
                 check_beacon(hash, exp).map_err(|e| fail(format!("INVALID({i}): {e}")))?;
             let mut rng = transcript::rng_from_beacon_params(hash, iterations);
-            let prv_key = transcript::fr_from_rng(&mut rng);
-            let g1_s = transcript::g1_from_rng(&mut rng);
+            let prv_key = transcript::fr_from_rng_of::<C>(&mut rng);
+            let g1_s = transcript::g1_from_rng_of::<C>(&mut rng);
             if g1_s != c.g1_s || (g1_s * prv_key).into_affine() != c.g1_sx {
                 return Err(fail(format!(
                     "INVALID({i}): key of the beacon does not match"
@@ -1379,24 +1507,25 @@ fn verify_chain(mpc: &MpcParams, header: &Groth16Header) -> Result<Vec<Digest>, 
 /// the pair then has to have the same ratio as the two `delta_2`s
 /// (`zkey_verify_frominit.js:234-269`). One combination over both files with the *same*
 /// scalars is what makes this a check rather than two unrelated sums.
-fn check_l_section(
+fn check_l_section<C: CeremonyCurve>(
     init_body: &[u8],
     final_body: &[u8],
-    delta_g2: &G2Affine,
-    init_delta_g2: &G2Affine,
+    delta_g2: &C::G2Affine,
+    init_delta_g2: &C::G2Affine,
     rng: &mut CeremonyRng,
-    msm: &dyn MsmBackend,
+    msm: &C::Msm,
 ) -> Result<(), CeremonyError> {
     if init_body.len() != final_body.len() {
         return Err(fail("L section does not match"));
     }
-    let mut sums = RatioSums::default();
+    let sg1 = C::SG1;
+    let mut sums = RatioSums::<C>::default();
     for (init, fin) in init_body
-        .chunks(CHECK_CHUNK * SG1)
-        .zip(final_body.chunks(CHECK_CHUNK * SG1))
+        .chunks(CHECK_CHUNK * sg1)
+        .zip(final_body.chunks(CHECK_CHUNK * sg1))
     {
-        let scalars = l_scalars(rng, init.len() / SG1);
-        sums.add(&decode_g1(init)?, &decode_g1(fin)?, &scalars, msm)?;
+        let scalars = l_scalars::<C::ScalarField>(rng, init.len() / sg1);
+        sums.add(&decode_g1::<C>(init)?, &decode_g1::<C>(fin)?, &scalars, msm)?;
     }
     sums.check(delta_g2, init_delta_g2)
 }
@@ -1405,37 +1534,50 @@ fn check_l_section(
 /// a forged section would have to survive a random combination, and 32 bits of soundness
 /// per check is snarkjs' choice, not something the port gets to tighten without
 /// diverging.
-fn l_scalars(rng: &mut CeremonyRng, n: usize) -> Vec<Fr> {
-    (0..n).map(|_| Fr::from(rng.next_u32())).collect()
+fn l_scalars<F: PrimeField>(rng: &mut CeremonyRng, n: usize) -> Vec<F> {
+    (0..n).map(|_| F::from(rng.next_u32())).collect()
 }
 
 /// The L check's two random combinations, one per file, summed a chunk at a time with
 /// the same scalars on both sides.
-#[derive(Default)]
-struct RatioSums {
-    init: G1Projective,
-    fin: G1Projective,
+struct RatioSums<C: CeremonyCurve> {
+    init: C::G1,
+    fin: C::G1,
     n: usize,
 }
 
-impl RatioSums {
+impl<C: CeremonyCurve> Default for RatioSums<C> {
+    fn default() -> Self {
+        Self {
+            init: C::G1::zero(),
+            fin: C::G1::zero(),
+            n: 0,
+        }
+    }
+}
+
+impl<C: CeremonyCurve> RatioSums<C> {
     fn add(
         &mut self,
-        init: &[G1Affine],
-        fin: &[G1Affine],
-        scalars: &[Fr],
-        msm: &dyn MsmBackend,
+        init: &[C::G1Affine],
+        fin: &[C::G1Affine],
+        scalars: &[C::ScalarField],
+        msm: &C::Msm,
     ) -> Result<(), CeremonyError> {
-        self.init += msm.try_msm_g1(init, scalars)?;
-        self.fin += msm.try_msm_g1(fin, scalars)?;
+        self.init += C::msm_g1(msm, init, scalars)?;
+        self.fin += C::msm_g1(msm, fin, scalars)?;
         self.n += scalars.len();
         Ok(())
     }
 
     /// An empty section has nothing to compare.
-    fn check(&self, delta_g2: &G2Affine, init_delta_g2: &G2Affine) -> Result<(), CeremonyError> {
+    fn check(
+        &self,
+        delta_g2: &C::G2Affine,
+        init_delta_g2: &C::G2Affine,
+    ) -> Result<(), CeremonyError> {
         if self.n > 0
-            && !same_ratio(
+            && !same_ratio_of::<C>(
                 &self.init.into_affine(),
                 &self.fin.into_affine(),
                 delta_g2,
@@ -1469,16 +1611,17 @@ impl RatioSums {
 /// vanishes. We drop the term instead of reproducing the read: the sum is the same, and
 /// unlike `hashHPoints` no hash is defined by the bytes.
 #[allow(clippy::too_many_arguments)]
-fn check_h_section(
+fn check_h_section<C: CeremonyCurve>(
     ptau_path: &Path,
     h_body: &[u8],
     domain_size: usize,
-    delta_g2: &G2Affine,
-    init_delta_g2: &G2Affine,
+    delta_g2: &C::G2Affine,
+    init_delta_g2: &C::G2Affine,
     rng: &mut CeremonyRng,
-    msm: &dyn MsmBackend,
+    msm: &C::Msm,
 ) -> Result<(), CeremonyError> {
-    let ptau = Ptau::open(ptau_path)?;
+    let sg1 = C::SG1;
+    let ptau = PtauOf::<C>::open(ptau_path)?;
     if ptau.domain() < domain_size {
         return Err(CeremonyError::PtauTooSmall {
             needed: crate::floor_log2(domain_size as u64),
@@ -1490,51 +1633,50 @@ fn check_h_section(
     // coefficients, which one drawn this way zeroes with probability at most 2^-128. Half
     // the bits halve the multiexp against the ptau, whose upper windows are then empty;
     // the transformed side is full width either way.
-    let mut coeffs = random_scalars(rng, domain_size);
-    coeffs[domain_size - 1] = Fr::zero();
+    let mut coeffs = random_scalars::<C::ScalarField>(rng, domain_size);
+    coeffs[domain_size - 1] = C::ScalarField::zero();
 
     let n = domain_size - 1;
-    let hi = ptau.section_elements(crate::ptau::S_TAU_G1, SG1, domain_size, n)?;
-    let lo = ptau.section_elements(crate::ptau::S_TAU_G1, SG1, 0, n)?;
-    let mut r1 = G1Projective::zero();
+    let hi = ptau.section_elements(crate::ptau::S_TAU_G1, sg1, domain_size, n)?;
+    let lo = ptau.section_elements(crate::ptau::S_TAU_G1, sg1, 0, n)?;
+    let mut r1 = C::G1::zero();
     for ((hi, lo), coeffs) in hi
-        .chunks(CHECK_CHUNK * SG1)
-        .zip(lo.chunks(CHECK_CHUNK * SG1))
+        .chunks(CHECK_CHUNK * sg1)
+        .zip(lo.chunks(CHECK_CHUNK * sg1))
         .zip(coeffs[..n].chunks(CHECK_CHUNK))
     {
-        let (hi, lo) = (decode_g1(hi)?, decode_g1(lo)?);
-        let diff: Vec<G1Projective> = hi.par_iter().zip(&lo).map(|(a, b)| *a - *b).collect();
-        r1 += msm.try_msm_g1(&crate::setup::to_affine(&diff), coeffs)?;
+        let (hi, lo) = (decode_g1::<C>(hi)?, decode_g1::<C>(lo)?);
+        let diff: Vec<C::G1> = hi.par_iter().zip(&lo).map(|(a, b)| *a - *b).collect();
+        r1 += C::msm_g1(msm, &crate::setup::to_affine(&diff), coeffs)?;
     }
 
     // `Fr.w[power+1]`: a primitive `2n`-th root, so `inc^i` walks the odd coset the H
     // bases live on. The `power >= Fr.s` branch snarkjs also has is unreachable here,
     // because a domain above 2^28 has no `Domain` to build in the first place.
-    let domain = Domain::new(domain_size)
+    let domain = DomainOf::<C>::new(domain_size)
         .map_err(|_| CeremonyError::CircuitTooBig(crate::floor_log2(domain_size as u64)))?;
-    let double = Domain::new(domain_size * 2)
+    let double = DomainOf::<C>::new(domain_size * 2)
         .map_err(|_| CeremonyError::CircuitTooBig(domain.log_size() + 1))?;
     let mut shifted = coeffs;
-    let first = -Fr::from(2u64);
+    let first = -C::ScalarField::from(2u64);
     let mut t = first;
     for c in shifted.iter_mut() {
         *c *= t;
         t *= double.group_gen();
     }
-    let ntt = CpuNtt::new();
-    ntt.ntt(&domain, &mut shifted, Direction::Forward);
+    C::ntt_forward(&C::new_ntt(), &domain, &mut shifted);
 
-    if h_body.len() != SG1 * domain_size {
+    if h_body.len() != sg1 * domain_size {
         return Err(fail("invalid H section size"));
     }
-    let mut r2 = G1Projective::zero();
+    let mut r2 = C::G1::zero();
     for (h, s) in h_body
-        .chunks(CHECK_CHUNK * SG1)
+        .chunks(CHECK_CHUNK * sg1)
         .zip(shifted.chunks(CHECK_CHUNK))
     {
-        r2 += msm.try_msm_g1(&decode_g1(h)?, s)?;
+        r2 += C::msm_g1(msm, &decode_g1::<C>(h)?, s)?;
     }
-    if !same_ratio(
+    if !same_ratio_of::<C>(
         &r1.into_affine(),
         &r2.into_affine(),
         delta_g2,
@@ -1545,6 +1687,8 @@ fn check_h_section(
     Ok(())
 }
 
-fn decode_g1(body: &[u8]) -> Result<Vec<G1Affine>, ContainerError> {
-    binfile::decode_records(body, SG1, G1Affine::identity(), |_, b| binfile::g1(b))
+fn decode_g1<C: CeremonyCurve>(body: &[u8]) -> Result<Vec<C::G1Affine>, ContainerError> {
+    binfile::decode_records(body, C::SG1, C::G1Affine::identity(), |_, b| {
+        binfile::g1_of::<C>(b)
+    })
 }

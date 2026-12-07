@@ -43,18 +43,22 @@
 //! emits either [`NEW_LAYOUT`] or [`PREPARED_LAYOUT`], in that order, and only section 7's
 //! length is not a function of `power`.
 
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
-use snarkrs_field::{G1Affine, G2Affine};
+use snarkrs_field::Bn254;
 use snarkrs_formats::binfile::{self, BinFile, Cursor, Scan};
 use snarkrs_formats::ZkeyError;
 
 use crate::phase1::{POWER_MAX, POWER_MIN};
 use crate::transcript::{
-    read_ptau_pubkey, write_ptau_pubkey, Digest, PtauPubKeys, Transcript, PARTIAL_HASH_BYTES,
-    PTAU_PUBKEY_BYTES,
+    ptau_pubkey_bytes, read_ptau_pubkey_of, write_ptau_pubkey_of, Digest, PtauPubKeysOf,
+    Transcript, PARTIAL_HASH_BYTES,
 };
-use crate::{check_modulus, q_le, CeremonyError, ContributionKind, ContributionParams, SG1, SG2};
+use crate::{
+    check_modulus_of, CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group,
+    SG1, SG2,
+};
 
 /// `.ptau` magic (`powersoftau_new.js:75`).
 pub const PTAU_MAGIC: &[u8; 4] = b"ptau";
@@ -121,11 +125,21 @@ pub const PREPARED_LAYOUT: [u32; 11] = [
 /// `64 + 128 + 64 + 64 + 128 + 768 + 216 + 64 + 4 + 4`.
 pub const CONTRIBUTION_PREFIX_BYTES: usize = 1504;
 
-/// Offset of the `type` u32 inside a record, and of the `paramLength` u32 after it. Both
-/// are read without decoding a single point, which is what lets [`Ptau::info`] and
-/// [`Ptau::last_challenge`] walk 62 records for free.
-const KIND_OFFSET: usize = CONTRIBUTION_PREFIX_BYTES - 8;
-const PARAM_LEN_OFFSET: usize = CONTRIBUTION_PREFIX_BYTES - 4;
+/// [`CONTRIBUTION_PREFIX_BYTES`] on `C`: the five points, the pubkey blob, the partial
+/// hash, the next challenge and the two u32s. 2112 on BLS12-381.
+pub const fn contribution_prefix_bytes<C: CeremonyCurve>() -> usize {
+    3 * C::SG1 + 2 * C::SG2 + ptau_pubkey_bytes::<C>() + PARTIAL_HASH_BYTES + DIGEST_BYTES + 8
+}
+
+/// Offset of the `type` u32 inside a record, and of the `paramLength` u32 after it, from
+/// the record's prefix length. Both are read without decoding a single point, which is
+/// what lets [`Ptau::info`] and [`Ptau::last_challenge`] walk 62 records for free.
+const fn kind_offset(prefix: usize) -> usize {
+    prefix - 8
+}
+const fn param_len_offset(prefix: usize) -> usize {
+    prefix - 4
+}
 
 /// Bytes of a BLAKE2b-512 digest, the width of `nextChallenge`.
 const DIGEST_BYTES: usize = 64;
@@ -136,7 +150,7 @@ const DIGEST_BYTES: usize = 64;
 pub(crate) const SECTION_FRAMING: u64 = 12;
 pub(crate) const PREAMBLE_BYTES: u64 = 12;
 
-/// Section 1. `n8` and `q` are checked against BN254 at open, so they are not kept: the
+/// Section 1. `n8` and `q` are checked against the curve at open, so they are not kept: the
 /// curve is identified by `q` alone and there is no curve-name field anywhere in the
 /// format (`powersoftau_utils.js:59-63`).
 #[derive(Clone, Copy, Debug)]
@@ -155,11 +169,19 @@ impl PtauHeader {
     /// rejected rather than tolerated.
     pub const BYTES: usize = 12 + crate::N8;
 
+    /// [`PtauHeader::BYTES`] on `C`: 60 on BLS12-381.
+    pub const fn bytes<C: CeremonyCurve>() -> usize {
+        12 + C::N8Q
+    }
+
     /// True for a file `powersoftau truncate` produced.
     pub fn is_truncated_ceremony(&self) -> bool {
         self.power != self.ceremony_power
     }
 }
+
+/// [`PtauContributionOf`] on BN254.
+pub type PtauContribution = PtauContributionOf<Bn254>;
 
 /// One record of section 7.
 ///
@@ -167,16 +189,15 @@ impl PtauHeader {
 /// while `alpha_g1`, `beta_g1` and `beta_g2` are the *first* elements of sections 4, 5 and
 /// 6 (`powersoftau_contribute.js:76-84`, asserted the same way at
 /// `powersoftau_verify.js:188-234`).
-#[derive(Clone, Debug)]
-pub struct PtauContribution {
-    pub tau_g1: G1Affine,
-    pub tau_g2: G2Affine,
-    pub alpha_g1: G1Affine,
-    pub beta_g1: G1Affine,
-    pub beta_g2: G2Affine,
+pub struct PtauContributionOf<C: CeremonyCurve> {
+    pub tau_g1: C::G1Affine,
+    pub tau_g2: C::G2Affine,
+    pub alpha_g1: C::G1Affine,
+    pub beta_g1: C::G1Affine,
+    pub beta_g2: C::G2Affine,
     /// The nine stored points plus the three `g2_sp` recomputed from the previous
     /// challenge, since the file does not carry them.
-    pub pubkeys: PtauPubKeys,
+    pub pubkeys: PtauPubKeysOf<C>,
     /// A serialised mid-stream BLAKE2b state, 216 bytes. It exists only so the response
     /// hash (which is never stored) can be reconstructed by resuming and re-absorbing the
     /// pubkey (`powersoftau_utils.js:176-181`).
@@ -186,18 +207,52 @@ pub struct PtauContribution {
     pub params: ContributionParams,
 }
 
-impl PtauContribution {
+// By hand rather than derived: a derive would bound `C` itself, which is a marker type.
+impl<C: CeremonyCurve> Clone for PtauContributionOf<C> {
+    fn clone(&self) -> Self {
+        Self {
+            tau_g1: self.tau_g1,
+            tau_g2: self.tau_g2,
+            alpha_g1: self.alpha_g1,
+            beta_g1: self.beta_g1,
+            beta_g2: self.beta_g2,
+            pubkeys: self.pubkeys,
+            partial_hash: self.partial_hash,
+            next_challenge: self.next_challenge,
+            kind: self.kind,
+            params: self.params.clone(),
+        }
+    }
+}
+
+impl<C: CeremonyCurve> std::fmt::Debug for PtauContributionOf<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PtauContribution")
+            .field("tau_g1", &self.tau_g1)
+            .field("tau_g2", &self.tau_g2)
+            .field("alpha_g1", &self.alpha_g1)
+            .field("beta_g1", &self.beta_g1)
+            .field("beta_g2", &self.beta_g2)
+            .field("pubkeys", &self.pubkeys)
+            .field("next_challenge", &self.next_challenge)
+            .field("kind", &self.kind)
+            .field("params", &self.params)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: CeremonyCurve> PtauContributionOf<C> {
     /// Parse one record. `prev_challenge` is the previous contribution's `next_challenge`,
     /// or the first-challenge hash for the first record; it is needed because `g2_sp` is
     /// not stored and has to be recomputed with `getG2sp`.
     pub fn read(data: &mut &[u8], prev_challenge: &Digest) -> Result<Self, CeremonyError> {
-        let head = take(data, CONTRIBUTION_PREFIX_BYTES)?;
+        let head = take(data, contribution_prefix_bytes::<C>())?;
         let mut cur = Cursor::new(head, S_CONTRIBUTIONS);
-        let tau_g1 = binfile::g1(cur.take(SG1)?)?;
-        let tau_g2 = binfile::g2(cur.take(SG2)?)?;
-        let alpha_g1 = binfile::g1(cur.take(SG1)?)?;
-        let beta_g1 = binfile::g1(cur.take(SG1)?)?;
-        let beta_g2 = binfile::g2(cur.take(SG2)?)?;
+        let tau_g1 = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
+        let tau_g2 = binfile::g2_of::<C>(cur.take(C::SG2)?)?;
+        let alpha_g1 = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
+        let beta_g1 = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
+        let beta_g2 = binfile::g2_of::<C>(cur.take(C::SG2)?)?;
         for (p, what) in [
             (&tau_g1, "tau_g1"),
             (&alpha_g1, "alpha_g1"),
@@ -207,7 +262,8 @@ impl PtauContribution {
         }
         crate::check_g2(&tau_g2, S_CONTRIBUTIONS, "tau_g2")?;
         crate::check_g2(&beta_g2, S_CONTRIBUTIONS, "beta_g2")?;
-        let pubkeys = read_ptau_pubkey(cur.take(PTAU_PUBKEY_BYTES)?, prev_challenge)?;
+        let pubkeys =
+            read_ptau_pubkey_of::<C>(cur.take(ptau_pubkey_bytes::<C>())?, prev_challenge)?;
         let mut partial_hash = [0u8; PARTIAL_HASH_BYTES];
         partial_hash.copy_from_slice(cur.take(PARTIAL_HASH_BYTES)?);
         let mut next_challenge = [0u8; DIGEST_BYTES];
@@ -246,13 +302,13 @@ impl PtauContribution {
             .params
             .encode()
             .expect("contribution params are validated before a record is built");
-        let mut out = Vec::with_capacity(CONTRIBUTION_PREFIX_BYTES + params.len());
-        out.extend_from_slice(&crate::write::g1_lem(&self.tau_g1));
-        out.extend_from_slice(&crate::write::g2_lem(&self.tau_g2));
-        out.extend_from_slice(&crate::write::g1_lem(&self.alpha_g1));
-        out.extend_from_slice(&crate::write::g1_lem(&self.beta_g1));
-        out.extend_from_slice(&crate::write::g2_lem(&self.beta_g2));
-        out.extend_from_slice(&write_ptau_pubkey(&self.pubkeys, true));
+        let mut out = Vec::with_capacity(contribution_prefix_bytes::<C>() + params.len());
+        out.extend_from_slice(&crate::write::g1_lem_of::<C>(&self.tau_g1));
+        out.extend_from_slice(&crate::write::g2_lem_of::<C>(&self.tau_g2));
+        out.extend_from_slice(&crate::write::g1_lem_of::<C>(&self.alpha_g1));
+        out.extend_from_slice(&crate::write::g1_lem_of::<C>(&self.beta_g1));
+        out.extend_from_slice(&crate::write::g2_lem_of::<C>(&self.beta_g2));
+        out.extend_from_slice(&write_ptau_pubkey_of::<C>(&self.pubkeys, true));
         out.extend_from_slice(&self.partial_hash);
         out.extend_from_slice(&self.next_challenge);
         out.extend_from_slice(&self.kind.as_u32().to_le_bytes());
@@ -266,7 +322,7 @@ impl PtauContribution {
     /// the value the next challenge hash is seeded with.
     pub fn response_hash(&self) -> Result<Digest, CeremonyError> {
         let mut hasher = Transcript::from_partial_hash(&self.partial_hash)?;
-        hasher.update(&write_ptau_pubkey(&self.pubkeys, false));
+        hasher.update(&write_ptau_pubkey_of::<C>(&self.pubkeys, false));
         Ok(hasher.finalize())
     }
 }
@@ -351,13 +407,17 @@ impl PtauInfo {
     }
 }
 
-/// A mapped `.ptau`, header parsed, everything else left on disk.
-pub struct Ptau {
+/// [`PtauOf`] on BN254.
+pub type Ptau = PtauOf<Bn254>;
+
+/// A mapped `.ptau` on curve `C`, header parsed, everything else left on disk.
+pub struct PtauOf<C: CeremonyCurve> {
     file: BinFile,
     header: PtauHeader,
+    curve: PhantomData<C>,
 }
 
-impl Ptau {
+impl<C: CeremonyCurve> PtauOf<C> {
     /// Map, check the magic, version and `q`, and parse section 1. A truncated file is an
     /// error here; [`Ptau::open_lenient`] is the one that reports instead.
     pub fn open(path: &Path) -> Result<Self, CeremonyError> {
@@ -387,8 +447,12 @@ impl Ptau {
     }
 
     fn from_file(file: BinFile) -> Result<Self, CeremonyError> {
-        let header = read_header(&file)?;
-        Ok(Self { file, header })
+        let header = read_header::<C>(&file)?;
+        Ok(Self {
+            file,
+            header,
+            curve: PhantomData,
+        })
     }
 
     pub fn header(&self) -> &PtauHeader {
@@ -457,19 +521,35 @@ impl Ptau {
         }
     }
 
+    /// `n` points of group `G` from element `offset` of section `id`.
+    pub fn points<G: Group<C>>(
+        &self,
+        id: u32,
+        offset: usize,
+        n: usize,
+    ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G::Config>>, CeremonyError> {
+        let data = self.section_elements(id, G::SG, offset, n)?;
+        Ok(binfile::decode_records(
+            data,
+            G::SG,
+            ark_ec::short_weierstrass::Affine::identity(),
+            |_, b| G::decode_lem(b),
+        )?)
+    }
+
     /// `n` G1 points from element `offset` of section `id`.
     pub fn g1_points(
         &self,
         id: u32,
         offset: usize,
         n: usize,
-    ) -> Result<Vec<G1Affine>, CeremonyError> {
-        let data = self.section_elements(id, SG1, offset, n)?;
+    ) -> Result<Vec<C::G1Affine>, CeremonyError> {
+        let data = self.section_elements(id, C::SG1, offset, n)?;
         Ok(binfile::decode_records(
             data,
-            SG1,
-            G1Affine::identity(),
-            |_, b| binfile::g1(b),
+            C::SG1,
+            C::G1Affine::identity(),
+            |_, b| binfile::g1_of::<C>(b),
         )?)
     }
 
@@ -479,13 +559,13 @@ impl Ptau {
         id: u32,
         offset: usize,
         n: usize,
-    ) -> Result<Vec<G2Affine>, CeremonyError> {
-        let data = self.section_elements(id, SG2, offset, n)?;
+    ) -> Result<Vec<C::G2Affine>, CeremonyError> {
+        let data = self.section_elements(id, C::SG2, offset, n)?;
         Ok(binfile::decode_records(
             data,
-            SG2,
-            G2Affine::identity(),
-            |_, b| binfile::g2(b),
+            C::SG2,
+            C::G2Affine::identity(),
+            |_, b| binfile::g2_of::<C>(b),
         )?)
     }
 
@@ -496,13 +576,13 @@ impl Ptau {
         &self,
         id: u32,
         domain_size: usize,
-    ) -> Result<Vec<G1Affine>, CeremonyError> {
+    ) -> Result<Vec<C::G1Affine>, CeremonyError> {
         self.check_lagrange(id, domain_size)?;
         self.g1_points(id, domain_size - 1, domain_size)
     }
 
     /// [`Ptau::lagrange_block_g1`] for section 13, the only G2 Lagrange section.
-    pub fn lagrange_block_g2(&self, domain_size: usize) -> Result<Vec<G2Affine>, CeremonyError> {
+    pub fn lagrange_block_g2(&self, domain_size: usize) -> Result<Vec<C::G2Affine>, CeremonyError> {
         self.check_lagrange(S_LAGRANGE_TAU_G2, domain_size)?;
         self.g2_points(S_LAGRANGE_TAU_G2, domain_size - 1, domain_size)
     }
@@ -541,7 +621,7 @@ impl Ptau {
     /// duplicate section 7: its guard reads `sections[7][0].length`, which is `undefined`
     /// on the `{p, size}` object, so the check never fires
     /// (`powersoftau_utils.js:228`).
-    pub fn contributions(&self) -> Result<Vec<PtauContribution>, CeremonyError> {
+    pub fn contributions(&self) -> Result<Vec<PtauContributionOf<C>>, CeremonyError> {
         // `ceremonyPower`, not `power`. This is the one first-challenge hash snarkjs takes
         // at the ceremony's size (`powersoftau_verify.js:146`); its five other call sites
         // pass `power` and are all on paths that reject a truncated file first. Record 0
@@ -550,7 +630,7 @@ impl Ptau {
         // `ppot_0080_15.ptau` that breaks `e(g1_s, g2_spx) == e(g1_sx, g2_sp)` for record 0
         // and no other, since every later record is seeded from the stored
         // `next_challenge`.
-        self.contributions_from(&crate::phase1::first_challenge_hash(
+        self.contributions_from(&crate::phase1::first_challenge_hash_of::<C>(
             self.header.ceremony_power,
         ))
     }
@@ -561,7 +641,7 @@ impl Ptau {
     pub fn contributions_from(
         &self,
         first_challenge: &Digest,
-    ) -> Result<Vec<PtauContribution>, CeremonyError> {
+    ) -> Result<Vec<PtauContributionOf<C>>, CeremonyError> {
         let section = match self.section(S_CONTRIBUTIONS) {
             Ok(data) => data,
             Err(CeremonyError::MissingSection(_)) => return Ok(Vec::new()),
@@ -570,10 +650,10 @@ impl Ptau {
         let mut data = section;
         let n = read_u32(&mut data)? as usize;
         // A lying count would otherwise reserve 2^32 records before the first read.
-        let mut out = Vec::with_capacity(n.min(data.len() / CONTRIBUTION_PREFIX_BYTES));
+        let mut out = Vec::with_capacity(n.min(data.len() / contribution_prefix_bytes::<C>()));
         let mut prev = *first_challenge;
         for _ in 0..n {
-            let c = PtauContribution::read(&mut data, &prev)?;
+            let c = PtauContributionOf::<C>::read(&mut data, &prev)?;
             prev = c.next_challenge;
             out.push(c);
         }
@@ -603,17 +683,21 @@ impl Ptau {
         let section = match self.section(S_CONTRIBUTIONS) {
             Ok(data) => data,
             Err(CeremonyError::MissingSection(_)) => {
-                return Ok(crate::phase1::first_challenge_hash(self.header.power))
+                return Ok(crate::phase1::first_challenge_hash_of::<C>(
+                    self.header.power,
+                ))
             }
             Err(e) => return Err(e),
         };
         let mut data = section;
         let n = read_u32(&mut data)? as usize;
+        let prefix = contribution_prefix_bytes::<C>();
+        let kind_at = kind_offset(prefix);
         let mut last = None;
         for _ in 0..n {
-            let head = take(&mut data, CONTRIBUTION_PREFIX_BYTES)?;
+            let head = take(&mut data, prefix)?;
             let mut digest = [0u8; DIGEST_BYTES];
-            digest.copy_from_slice(&head[KIND_OFFSET - DIGEST_BYTES..KIND_OFFSET]);
+            digest.copy_from_slice(&head[kind_at - DIGEST_BYTES..kind_at]);
             last = Some(digest);
             take(&mut data, param_len(head))?;
         }
@@ -625,7 +709,9 @@ impl Ptau {
         }
         match last {
             Some(d) => Ok(d),
-            None => Ok(crate::phase1::first_challenge_hash(self.header.power)),
+            None => Ok(crate::phase1::first_challenge_hash_of::<C>(
+                self.header.power,
+            )),
         }
     }
 
@@ -648,12 +734,12 @@ impl Ptau {
                     _ => s.len as u64,
                 },
                 present: s.len as u64,
-                expected: expected_section_bytes(s.id, self.header.power),
+                expected: expected_section_bytes_of::<C>(s.id, self.header.power),
             });
         }
         let summaries = self
             .section(S_CONTRIBUTIONS)
-            .map(contribution_summaries)
+            .map(contribution_summaries::<C>)
             .unwrap_or_default();
         PtauInfo {
             power: self.header.power,
@@ -687,7 +773,7 @@ impl Ptau {
         for &id in layout {
             let len = match id {
                 S_CONTRIBUTIONS => reports.iter().find(|r| r.id == id)?.declared,
-                _ => expected_section_bytes(id, self.header.power)?,
+                _ => expected_section_bytes_of::<C>(id, self.header.power)?,
             };
             total = total.checked_add(SECTION_FRAMING)?.checked_add(len)?;
         }
@@ -697,14 +783,14 @@ impl Ptau {
 
 /// Section 1, with the same "consumed bytes must equal the declared size" assertion
 /// `readPTauHeader` makes (`powersoftau_utils.js:66-68`).
-fn read_header(file: &BinFile) -> Result<PtauHeader, CeremonyError> {
+fn read_header<C: CeremonyCurve>(file: &BinFile) -> Result<PtauHeader, CeremonyError> {
     let section = match file.unique_section(S_HEADER) {
         Ok(data) => data,
         Err(ZkeyError::MissingSection(id)) => return Err(CeremonyError::MissingSection(id)),
         Err(e) => return Err(e.into()),
     };
     let mut cur = Cursor::new(section, S_HEADER);
-    check_modulus(&mut cur, &q_le())?;
+    check_modulus_of::<C>(&mut cur, &C::ID.q_le())?;
     let power = cur.u32()?;
     let ceremony_power = cur.u32()?;
     // Both are raw u32 out of a file someone downloaded, and every `1 << power` in this
@@ -760,34 +846,31 @@ fn read_u32(data: &mut &[u8]) -> Result<u32, CeremonyError> {
     Ok(u32::from_le_bytes(b.try_into().expect("slice is 4 bytes")))
 }
 
-/// `paramLength` out of a record prefix already known to be [`CONTRIBUTION_PREFIX_BYTES`]
-/// long.
+/// `paramLength` out of a whole record prefix, which ends with it.
 fn param_len(head: &[u8]) -> usize {
-    u32::from_le_bytes(
-        head[PARAM_LEN_OFFSET..CONTRIBUTION_PREFIX_BYTES]
-            .try_into()
-            .expect("slice is 4 bytes"),
-    ) as usize
+    let at = param_len_offset(head.len());
+    u32::from_le_bytes(head[at..].try_into().expect("slice is 4 bytes")) as usize
 }
 
 /// Walk section 7 for the report, stopping at the first record that does not parse rather
 /// than discarding the ones before it. A file whose chain is cut mid-record still knows
 /// who the earlier contributors were, and that is exactly what someone running
 /// `g16 ptau info` on a half-finished download wants to see.
-fn contribution_summaries(section: &[u8]) -> Vec<ContributionSummary> {
+fn contribution_summaries<C: CeremonyCurve>(section: &[u8]) -> Vec<ContributionSummary> {
     let mut out = Vec::new();
     let mut data = section;
     let n = match read_u32(&mut data) {
         Ok(n) => n as usize,
         Err(_) => return out,
     };
+    let prefix = contribution_prefix_bytes::<C>();
     for index in 1..=n {
-        let head = match take(&mut data, CONTRIBUTION_PREFIX_BYTES) {
+        let head = match take(&mut data, prefix) {
             Ok(head) => head,
             Err(_) => break,
         };
         let kind = u32::from_le_bytes(
-            head[KIND_OFFSET..PARAM_LEN_OFFSET]
+            head[kind_offset(prefix)..param_len_offset(prefix)]
                 .try_into()
                 .expect("slice is 4 bytes"),
         );
@@ -849,6 +932,18 @@ pub fn expected_section_bytes(id: u32, power: u32) -> Option<u64> {
     expected_section_elements(id, power)?.checked_mul(stride)
 }
 
+/// [`expected_section_bytes`] on `C`.
+pub fn expected_section_bytes_of<C: CeremonyCurve>(id: u32, power: u32) -> Option<u64> {
+    if id == S_HEADER {
+        return Some(PtauHeader::bytes::<C>() as u64);
+    }
+    let stride = match id {
+        S_TAU_G2 | S_BETA_G2 | S_LAGRANGE_TAU_G2 => C::SG2 as u64,
+        _ => C::SG1 as u64,
+    };
+    expected_section_elements(id, power)?.checked_mul(stride)
+}
+
 /// A `.ptau` on disk, described by the facts `groth16 setup` selects on.
 #[derive(Clone, Debug)]
 pub struct PtauChoice {
@@ -870,13 +965,19 @@ pub struct PtauChoice {
 /// downloads, not a manifest, and a truncated transfer is precisely what a strict open
 /// rejects. Use [`Ptau::open_lenient`] on a specific path to find out why one was skipped.
 pub fn scan_dir(dir: &Path) -> Result<Vec<PtauChoice>, CeremonyError> {
+    scan_dir_of::<Bn254>(dir)
+}
+
+/// [`scan_dir`] for the files on `C`; a file on the other curve is skipped like any other
+/// that does not open.
+pub fn scan_dir_of<C: CeremonyCurve>(dir: &Path) -> Result<Vec<PtauChoice>, CeremonyError> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().and_then(|e| e.to_str()) != Some("ptau") {
             continue;
         }
-        let Ok(file) = Ptau::open(&path) else {
+        let Ok(file) = PtauOf::<C>::open(&path) else {
             continue;
         };
         let info = file.info();
@@ -906,6 +1007,14 @@ pub fn pick(candidates: &[PtauChoice], cir_power: u32) -> Option<&PtauChoice> {
 
 /// [`scan_dir`] then [`pick`], the whole of `g16 ptau pick`.
 pub fn pick_in_dir(dir: &Path, cir_power: u32) -> Result<Option<PtauChoice>, CeremonyError> {
-    let candidates = scan_dir(dir)?;
+    pick_in_dir_of::<Bn254>(dir, cir_power)
+}
+
+/// [`pick_in_dir`] among the files on `C`.
+pub fn pick_in_dir_of<C: CeremonyCurve>(
+    dir: &Path,
+    cir_power: u32,
+) -> Result<Option<PtauChoice>, CeremonyError> {
+    let candidates = scan_dir_of::<C>(dir)?;
     Ok(pick(&candidates, cir_power).cloned())
 }

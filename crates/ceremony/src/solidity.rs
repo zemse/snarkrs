@@ -45,7 +45,17 @@ use crate::{CeremonyError, Groth16Header, SG1};
 
 /// The verifier contract's source for the zkey at `zkey`. Backs `snarkjs zkey export
 /// solidityverifier`.
+///
+/// BN254 only. snarkjs renders the same EIP-196/197 template for a BLS12-381 key, which
+/// gives a contract that cannot verify anything; a BLS12-381 key is refused instead.
 pub fn solidity_verifier(zkey: &Path) -> Result<String, CeremonyError> {
+    let curve = snarkrs_formats::probe::zkey_curve(zkey)?;
+    if curve != snarkrs_field::CurveId::Bn254 {
+        return Err(CeremonyError::BadParams(format!(
+            "the Solidity verifier is BN254 only: snarkjs' template calls the EIP-196/197 \
+             precompiles, which cannot verify a {curve} proof"
+        )));
+    }
     let file = BinFile::open(zkey, b"zkey", ZKEY_MAX_VERSION)?;
     let header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
     let ic_bytes = file.unique_section(S_IC)?;

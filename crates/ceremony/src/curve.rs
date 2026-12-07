@@ -1,0 +1,613 @@
+//! What the ceremony needs to know about a curve beyond [`Curve`]: snarkjs' point sizes,
+//! ffjavascript's cofactors, and which engine runs each of the hot loops.
+//!
+//! The commands are generic over [`CeremonyCurve`] and call the engines through it. BN254
+//! keeps the tuned paths it had before there was a second curve (raw-limb GLV ladders,
+//! the XYZZ group FFT, and whatever [`KeyScale`], [`GroupFft`] or [`MsmBackend`] a caller
+//! hands in), so its machine code and its output are the same. BLS12-381 runs on plain
+//! arkworks through [`crate::ark`], one CPU engine for all three seams.
+
+use ark_ec::short_weierstrass::Affine;
+use snarkrs_field::bls12_381::Bls12_381;
+use snarkrs_field::{Bn254, Curve, DomainOf};
+use snarkrs_msm::{AccelError, GroupFft, KeyScale, MsmBackend};
+
+use crate::ark::ArkCeremony;
+use crate::ptau::PtauOf;
+use crate::setup::{PointTerm, SlotRange};
+use crate::transcript::CeremonyRng;
+use crate::write::BinFileWriter;
+use crate::CeremonyError;
+
+/// A pairing curve the ceremony runs on, with the engine behind each of its three seams.
+///
+/// The seams are associated types rather than trait objects of one shape, because BN254's
+/// are the `snarkrs-msm` traits over raw limbs that the Metal and CUDA crates implement,
+/// and nothing implements them for another curve. A command takes `&C::KeyScale` and so on,
+/// and [`CeremonyCurve::cpu_key_scale`] and its siblings are the CPU engine of each.
+pub trait CeremonyCurve: Curve + Sized {
+    /// Bytes per uncompressed G1 point on disk, snarkjs' `sG1`.
+    const SG1: usize = 2 * Self::N8Q;
+    /// Bytes per uncompressed G2 point on disk, snarkjs' `sG2`.
+    const SG2: usize = 4 * Self::N8Q;
+    /// Bytes per compressed G1 point, snarkjs' `scG1`.
+    const SCG1: usize = Self::N8Q;
+    /// Bytes per compressed G2 point, snarkjs' `scG2`.
+    const SCG2: usize = 2 * Self::N8Q;
+
+    /// ffjavascript's `cofactorG1` as little-endian u64 limbs, empty where the curve sets
+    /// none. `G1.fromRng` multiplies by it (`wasm_curve.js:327-329`).
+    const G1_COFACTOR: &'static [u64];
+    /// ffjavascript's `cofactorG2`, the same way.
+    const G2_COFACTOR: &'static [u64];
+
+    /// Whether a random combination with 13-bit scalars proves a G2 section lies in the
+    /// order-r subgroup, which needs every prime factor of the G2 cofactor above 2^13. True
+    /// on BN254, whose smallest is 10069; BLS12-381's G2 cofactor has 13 as a factor, and
+    /// its G1 one has 3, so there every point is checked on its own instead.
+    const SWEEP_PROVES_SUBGROUP: bool;
+
+    /// `batchApplyKey`, both phases.
+    type KeyScale: ?Sized + Sync;
+    /// `G.lagrangeEvaluations`, `prepare phase2` and `convert`.
+    type GroupFft: ?Sized + Sync;
+    /// The multiexp of `ptau verify`, `zkey verify` and `groth16 setup`.
+    type Msm: ?Sized + Sync;
+    /// The scalar NTT `ptau verify` and `zkey verify` take, with whatever it caches.
+    type Ntt;
+
+    fn cpu_key_scale() -> &'static Self::KeyScale;
+    fn cpu_group_fft() -> &'static Self::GroupFft;
+    fn cpu_msm() -> Box<Self::Msm>;
+    fn msm_name(msm: &Self::Msm) -> &'static str;
+    fn key_scale_name(key: &Self::KeyScale) -> &'static str;
+    fn new_ntt() -> Self::Ntt;
+    /// In-place forward NTT over snarkjs' roots, natural order in and out.
+    fn ntt_forward(ntt: &Self::Ntt, domain: &DomainOf<Self>, a: &mut [Self::ScalarField]);
+
+    /// `P_i *= first * inc^i` in place.
+    fn apply_key_g1(
+        key: &Self::KeyScale,
+        points: &mut [Self::G1Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    ) -> Result<(), AccelError>;
+    fn apply_key_g2(
+        key: &Self::KeyScale,
+        points: &mut [Self::G2Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    ) -> Result<(), AccelError>;
+
+    fn msm_g1(
+        msm: &Self::Msm,
+        bases: &[Self::G1Affine],
+        scalars: &[Self::ScalarField],
+    ) -> Result<Self::G1, AccelError>;
+    fn msm_g2(
+        msm: &Self::Msm,
+        bases: &[Self::G2Affine],
+        scalars: &[Self::ScalarField],
+    ) -> Result<Self::G2, AccelError>;
+
+    /// In-place inverse FFT over G1 on the CPU, projective in and out: `zkey export
+    /// bellman` and `zkey import bellman`'s `H` transforms.
+    fn group_ifft_g1(a: &mut [Self::G1]) -> Result<(), CeremonyError>;
+
+    /// The Lagrange evaluations of one block of G1 points, as [`crate::prepare`] defines
+    /// them.
+    fn lagrange_evaluations_g1(
+        points: &[Self::G1Affine],
+        fft: &Self::GroupFft,
+    ) -> Result<Vec<Self::G1Affine>, CeremonyError>;
+
+    /// One prepared section, every block of it: `processSection` of
+    /// `powersoftau_preparephase2.js:52-70`, from section `from` into the open-to-be
+    /// section `to`.
+    fn prepare_section_g1(
+        src: &PtauOf<Self>,
+        out: &mut BinFileWriter,
+        from: u32,
+        to: u32,
+        fft: &Self::GroupFft,
+    ) -> Result<(), CeremonyError>;
+    fn prepare_section_g2(
+        src: &PtauOf<Self>,
+        out: &mut BinFileWriter,
+        from: u32,
+        to: u32,
+        fft: &Self::GroupFft,
+    ) -> Result<(), CeremonyError>;
+
+    /// One output point per accumulator slot of `groth16 setup`: see
+    /// [`crate::setup::compose_points_g1`].
+    fn compose_g1<B, S>(
+        slots: SlotRange<'_>,
+        base: B,
+        scalar: S,
+        msm: &Self::Msm,
+    ) -> Result<Vec<Self::G1Affine>, CeremonyError>
+    where
+        B: Fn(&PointTerm) -> Result<Self::G1Affine, CeremonyError> + Sync,
+        S: Fn(&PointTerm) -> Result<Self::ScalarField, CeremonyError> + Sync;
+    fn compose_g2<B, S>(
+        slots: SlotRange<'_>,
+        base: B,
+        scalar: S,
+        msm: &Self::Msm,
+    ) -> Result<Vec<Self::G2Affine>, CeremonyError>
+    where
+        B: Fn(&PointTerm) -> Result<Self::G2Affine, CeremonyError> + Sync,
+        S: Fn(&PointTerm) -> Result<Self::ScalarField, CeremonyError> + Sync;
+
+    /// `zkey verify`'s random check: add `sum_i c_i * P_i` to each of `sums`, every `c_i`
+    /// fresh and below 2^13. Only called where [`Self::SWEEP_PROVES_SUBGROUP`] holds.
+    fn sweep_g2(points: &[Self::G2Affine], rng: &mut CeremonyRng, sums: &mut [Self::G2]);
+}
+
+/// BN254's cofactor of G2, `Scalar.toLEBuff(cofactorG2)` (`bn128.js:43`), as u64 limbs.
+const BN254_G2_COFACTOR: [u64; 4] = [
+    0x345f_2299_c0f9_fa8d,
+    0x06ce_ecda_572a_2489,
+    0xb850_45b6_8181_585e,
+    0x3064_4e72_e131_a029,
+];
+
+/// BLS12-381's `cofactorG1` (`bls12381.js:39`).
+const BLS12_381_G1_COFACTOR: [u64; 2] = [0x8c00_aaab_0000_aaab, 0x396c_8c00_5555_e156];
+
+/// BLS12-381's `cofactorG2` (`bls12381.js:40`), the whole 508-bit cofactor of the twist,
+/// not the shorter effective one the IETF hash-to-curve clears with.
+const BLS12_381_G2_COFACTOR: [u64; 8] = [
+    0xcf1c_38e3_1c72_38e5,
+    0x1616_ec6e_786f_0c70,
+    0x2153_7e29_3a66_91ae,
+    0xa628_f1cb_4d9e_82ef,
+    0xa68a_205b_2e5a_7ddf,
+    0xcd91_de45_4708_5aba,
+    0x091d_5079_2876_a202,
+    0x05d5_43a9_5414_e7f1,
+];
+
+impl CeremonyCurve for Bn254 {
+    const G1_COFACTOR: &'static [u64] = &[];
+    const G2_COFACTOR: &'static [u64] = &BN254_G2_COFACTOR;
+    const SWEEP_PROVES_SUBGROUP: bool = true;
+
+    type KeyScale = dyn KeyScale;
+    type GroupFft = dyn GroupFft;
+    type Msm = dyn MsmBackend;
+    type Ntt = snarkrs_ntt::CpuNtt;
+
+    fn cpu_key_scale() -> &'static dyn KeyScale {
+        &crate::CpuKeyScale
+    }
+
+    fn cpu_group_fft() -> &'static dyn GroupFft {
+        &crate::CpuGroupFft
+    }
+
+    fn cpu_msm() -> Box<dyn MsmBackend> {
+        Box::new(snarkrs_msm::CpuMsm::new())
+    }
+
+    fn msm_name(msm: &dyn MsmBackend) -> &'static str {
+        msm.name()
+    }
+
+    fn key_scale_name(key: &dyn KeyScale) -> &'static str {
+        key.name()
+    }
+
+    fn new_ntt() -> snarkrs_ntt::CpuNtt {
+        snarkrs_ntt::CpuNtt::new()
+    }
+
+    #[inline]
+    fn ntt_forward(
+        ntt: &snarkrs_ntt::CpuNtt,
+        domain: &DomainOf<Bn254>,
+        a: &mut [snarkrs_field::Fr],
+    ) {
+        ntt.ntt(domain, a, snarkrs_ntt::Direction::Forward);
+    }
+
+    #[inline]
+    fn apply_key_g1(
+        key: &dyn KeyScale,
+        points: &mut [snarkrs_field::G1Affine],
+        first: snarkrs_field::Fr,
+        inc: snarkrs_field::Fr,
+    ) -> Result<(), AccelError> {
+        key.apply_key_g1(points, first, inc)
+    }
+
+    #[inline]
+    fn apply_key_g2(
+        key: &dyn KeyScale,
+        points: &mut [snarkrs_field::G2Affine],
+        first: snarkrs_field::Fr,
+        inc: snarkrs_field::Fr,
+    ) -> Result<(), AccelError> {
+        key.apply_key_g2(points, first, inc)
+    }
+
+    #[inline]
+    fn msm_g1(
+        msm: &dyn MsmBackend,
+        bases: &[snarkrs_field::G1Affine],
+        scalars: &[snarkrs_field::Fr],
+    ) -> Result<snarkrs_field::G1Projective, AccelError> {
+        msm.try_msm_g1(bases, scalars)
+    }
+
+    #[inline]
+    fn msm_g2(
+        msm: &dyn MsmBackend,
+        bases: &[snarkrs_field::G2Affine],
+        scalars: &[snarkrs_field::Fr],
+    ) -> Result<snarkrs_field::G2Projective, AccelError> {
+        msm.try_msm_g2(bases, scalars)
+    }
+
+    fn group_ifft_g1(a: &mut [snarkrs_field::G1Projective]) -> Result<(), CeremonyError> {
+        crate::prepare::group_ifft_g1(a, &crate::CpuGroupFft)
+    }
+
+    fn lagrange_evaluations_g1(
+        points: &[snarkrs_field::G1Affine],
+        fft: &dyn GroupFft,
+    ) -> Result<Vec<snarkrs_field::G1Affine>, CeremonyError> {
+        crate::prepare::lagrange_evaluations_g1(points, fft)
+    }
+
+    fn prepare_section_g1(
+        src: &crate::ptau::Ptau,
+        out: &mut BinFileWriter,
+        from: u32,
+        to: u32,
+        fft: &dyn GroupFft,
+    ) -> Result<(), CeremonyError> {
+        crate::prepare::process_section::<snarkrs_field::g1::Config>(src, out, from, to, fft)
+    }
+
+    fn prepare_section_g2(
+        src: &crate::ptau::Ptau,
+        out: &mut BinFileWriter,
+        from: u32,
+        to: u32,
+        fft: &dyn GroupFft,
+    ) -> Result<(), CeremonyError> {
+        crate::prepare::process_section::<snarkrs_field::g2::Config>(src, out, from, to, fft)
+    }
+
+    fn compose_g1<B, S>(
+        slots: SlotRange<'_>,
+        base: B,
+        scalar: S,
+        msm: &dyn MsmBackend,
+    ) -> Result<Vec<snarkrs_field::G1Affine>, CeremonyError>
+    where
+        B: Fn(&PointTerm) -> Result<snarkrs_field::G1Affine, CeremonyError> + Sync,
+        S: Fn(&PointTerm) -> Result<snarkrs_field::Fr, CeremonyError> + Sync,
+    {
+        crate::setup::compose(slots, base, scalar, |b, s| msm.try_msm_g1(b, s))
+    }
+
+    fn compose_g2<B, S>(
+        slots: SlotRange<'_>,
+        base: B,
+        scalar: S,
+        msm: &dyn MsmBackend,
+    ) -> Result<Vec<snarkrs_field::G2Affine>, CeremonyError>
+    where
+        B: Fn(&PointTerm) -> Result<snarkrs_field::G2Affine, CeremonyError> + Sync,
+        S: Fn(&PointTerm) -> Result<snarkrs_field::Fr, CeremonyError> + Sync,
+    {
+        crate::setup::compose(slots, base, scalar, |b, s| msm.try_msm_g2(b, s))
+    }
+
+    fn sweep_g2(
+        points: &[snarkrs_field::G2Affine],
+        rng: &mut CeremonyRng,
+        sums: &mut [snarkrs_field::G2Projective],
+    ) {
+        crate::contribute::sweep::<snarkrs_field::g2::Config>(points, rng, sums)
+    }
+}
+
+impl CeremonyCurve for Bls12_381 {
+    const G1_COFACTOR: &'static [u64] = &BLS12_381_G1_COFACTOR;
+    const G2_COFACTOR: &'static [u64] = &BLS12_381_G2_COFACTOR;
+    const SWEEP_PROVES_SUBGROUP: bool = false;
+
+    type KeyScale = ArkCeremony;
+    type GroupFft = ArkCeremony;
+    type Msm = ArkCeremony;
+    type Ntt = ();
+
+    fn cpu_key_scale() -> &'static ArkCeremony {
+        &ArkCeremony
+    }
+
+    fn cpu_group_fft() -> &'static ArkCeremony {
+        &ArkCeremony
+    }
+
+    fn cpu_msm() -> Box<ArkCeremony> {
+        Box::new(ArkCeremony)
+    }
+
+    fn msm_name(_: &ArkCeremony) -> &'static str {
+        ArkCeremony::NAME
+    }
+
+    fn key_scale_name(_: &ArkCeremony) -> &'static str {
+        ArkCeremony::NAME
+    }
+
+    fn new_ntt() {}
+
+    fn ntt_forward(_: &(), domain: &DomainOf<Bls12_381>, a: &mut [Self::ScalarField]) {
+        crate::ark::ntt(a, domain.group_gen());
+    }
+
+    fn apply_key_g1(
+        _: &ArkCeremony,
+        points: &mut [Self::G1Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    ) -> Result<(), AccelError> {
+        crate::ark::apply_key(points, first, inc);
+        Ok(())
+    }
+
+    fn apply_key_g2(
+        _: &ArkCeremony,
+        points: &mut [Self::G2Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    ) -> Result<(), AccelError> {
+        crate::ark::apply_key(points, first, inc);
+        Ok(())
+    }
+
+    fn msm_g1(
+        _: &ArkCeremony,
+        bases: &[Self::G1Affine],
+        scalars: &[Self::ScalarField],
+    ) -> Result<Self::G1, AccelError> {
+        crate::ark::msm("msm_g1", bases, scalars)
+    }
+
+    fn msm_g2(
+        _: &ArkCeremony,
+        bases: &[Self::G2Affine],
+        scalars: &[Self::ScalarField],
+    ) -> Result<Self::G2, AccelError> {
+        crate::ark::msm("msm_g2", bases, scalars)
+    }
+
+    fn group_ifft_g1(a: &mut [Self::G1]) -> Result<(), CeremonyError> {
+        crate::ark::group_ifft::<Self, Self::G1Config>(a)
+    }
+
+    fn lagrange_evaluations_g1(
+        points: &[Self::G1Affine],
+        _: &ArkCeremony,
+    ) -> Result<Vec<Self::G1Affine>, CeremonyError> {
+        crate::ark::lagrange_evaluations::<Self, _>(points)
+    }
+
+    fn prepare_section_g1(
+        src: &PtauOf<Self>,
+        out: &mut BinFileWriter,
+        from: u32,
+        to: u32,
+        _: &ArkCeremony,
+    ) -> Result<(), CeremonyError> {
+        crate::ark::prepare_section::<Self, crate::G1>(src, out, from, to)
+    }
+
+    fn prepare_section_g2(
+        src: &PtauOf<Self>,
+        out: &mut BinFileWriter,
+        from: u32,
+        to: u32,
+        _: &ArkCeremony,
+    ) -> Result<(), CeremonyError> {
+        crate::ark::prepare_section::<Self, crate::G2>(src, out, from, to)
+    }
+
+    fn compose_g1<B, S>(
+        slots: SlotRange<'_>,
+        base: B,
+        scalar: S,
+        _: &ArkCeremony,
+    ) -> Result<Vec<Self::G1Affine>, CeremonyError>
+    where
+        B: Fn(&PointTerm) -> Result<Self::G1Affine, CeremonyError> + Sync,
+        S: Fn(&PointTerm) -> Result<Self::ScalarField, CeremonyError> + Sync,
+    {
+        crate::ark::compose(slots, base, scalar)
+    }
+
+    fn compose_g2<B, S>(
+        slots: SlotRange<'_>,
+        base: B,
+        scalar: S,
+        _: &ArkCeremony,
+    ) -> Result<Vec<Self::G2Affine>, CeremonyError>
+    where
+        B: Fn(&PointTerm) -> Result<Self::G2Affine, CeremonyError> + Sync,
+        S: Fn(&PointTerm) -> Result<Self::ScalarField, CeremonyError> + Sync,
+    {
+        crate::ark::compose(slots, base, scalar)
+    }
+
+    fn sweep_g2(points: &[Self::G2Affine], rng: &mut CeremonyRng, sums: &mut [Self::G2]) {
+        crate::ark::sweep(points, rng, sums)
+    }
+}
+
+/// G1, as a parameter of the code [`Group`] makes generic over the two groups.
+pub struct G1;
+/// G2, likewise.
+pub struct G2;
+
+/// The two groups a ceremony file holds points of, with the encodings and engine calls
+/// that differ between them. Every per-group loop in the crate is one function over this
+/// rather than a pair.
+pub trait Group<C: CeremonyCurve>: Send + Sync + 'static {
+    type Config: ark_ec::short_weierstrass::SWCurveConfig<ScalarField = C::ScalarField>;
+    /// `sG`, bytes on disk; the uncompressed hash form is the same width.
+    const SG: usize;
+    /// `scG`, bytes compressed.
+    const SCG: usize;
+    /// "G1" or "G2", for messages.
+    const NAME: &'static str;
+    /// Combinations `zkey verify`'s random check sweeps a section of this group with, to
+    /// show it lies in the order-r subgroup: none in G1, whose BN254 curve has prime order,
+    /// and none at all where [`CeremonyCurve::SWEEP_PROVES_SUBGROUP`] does not hold.
+    const SWEEPS: usize;
+
+    fn decode_lem(b: &[u8]) -> Result<Affine<Self::Config>, snarkrs_formats::ZkeyError>;
+    fn encode_lem(p: &Affine<Self::Config>, out: &mut [u8]);
+    fn encode_uncompressed(p: &Affine<Self::Config>, out: &mut [u8]);
+    fn encode_compressed(p: &Affine<Self::Config>, out: &mut [u8]);
+    fn decode_uncompressed(b: &[u8]) -> Result<Affine<Self::Config>, CeremonyError>;
+    fn decode_compressed(b: &[u8]) -> Result<Affine<Self::Config>, CeremonyError>;
+    fn write_slice(
+        w: &mut BinFileWriter,
+        points: &[Affine<Self::Config>],
+    ) -> Result<(), CeremonyError>;
+    /// The sweep [`Self::SWEEPS`] counts.
+    fn sweep(
+        points: &[Affine<Self::Config>],
+        rng: &mut CeremonyRng,
+        sums: &mut [ark_ec::short_weierstrass::Projective<Self::Config>],
+    );
+    fn apply_key(
+        key: &C::KeyScale,
+        points: &mut [Affine<Self::Config>],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError>;
+    fn msm(
+        msm: &C::Msm,
+        bases: &[Affine<Self::Config>],
+        scalars: &[C::ScalarField],
+    ) -> Result<ark_ec::short_weierstrass::Projective<Self::Config>, AccelError>;
+}
+
+impl<C: CeremonyCurve> Group<C> for G1 {
+    type Config = C::G1Config;
+    const SG: usize = C::SG1;
+    const SCG: usize = C::SCG1;
+    const NAME: &'static str = "G1";
+    const SWEEPS: usize = 0;
+
+    #[inline(always)]
+    fn decode_lem(b: &[u8]) -> Result<C::G1Affine, snarkrs_formats::ZkeyError> {
+        snarkrs_formats::binfile::g1_of::<C>(b)
+    }
+    #[inline(always)]
+    fn encode_lem(p: &C::G1Affine, out: &mut [u8]) {
+        crate::write::g1_lem_into::<C>(p, out)
+    }
+    #[inline(always)]
+    fn encode_uncompressed(p: &C::G1Affine, out: &mut [u8]) {
+        crate::transcript::g1_uncompressed_into::<C>(p, out)
+    }
+    #[inline(always)]
+    fn encode_compressed(p: &C::G1Affine, out: &mut [u8]) {
+        crate::transcript::g1_compressed_into::<C>(p, out)
+    }
+    fn decode_uncompressed(b: &[u8]) -> Result<C::G1Affine, CeremonyError> {
+        crate::transcript::g1_from_uncompressed_of::<C>(b)
+    }
+    fn decode_compressed(b: &[u8]) -> Result<C::G1Affine, CeremonyError> {
+        crate::transcript::g1_from_compressed_of::<C>(b)
+    }
+    fn write_slice(w: &mut BinFileWriter, points: &[C::G1Affine]) -> Result<(), CeremonyError> {
+        w.write_g1_slice_of::<C>(points)
+    }
+    fn sweep(points: &[C::G1Affine], rng: &mut CeremonyRng, sums: &mut [C::G1]) {
+        crate::ark::sweep(points, rng, sums)
+    }
+    #[inline]
+    fn apply_key(
+        key: &C::KeyScale,
+        points: &mut [C::G1Affine],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError> {
+        C::apply_key_g1(key, points, first, inc)
+    }
+    #[inline]
+    fn msm(
+        msm: &C::Msm,
+        bases: &[C::G1Affine],
+        scalars: &[C::ScalarField],
+    ) -> Result<C::G1, AccelError> {
+        C::msm_g1(msm, bases, scalars)
+    }
+}
+
+impl<C: CeremonyCurve> Group<C> for G2 {
+    type Config = C::G2Config;
+    const SG: usize = C::SG2;
+    const SCG: usize = C::SCG2;
+    const NAME: &'static str = "G2";
+    const SWEEPS: usize = if C::SWEEP_PROVES_SUBGROUP {
+        crate::contribute::SWEEPS
+    } else {
+        0
+    };
+
+    #[inline(always)]
+    fn decode_lem(b: &[u8]) -> Result<C::G2Affine, snarkrs_formats::ZkeyError> {
+        snarkrs_formats::binfile::g2_of::<C>(b)
+    }
+    #[inline(always)]
+    fn encode_lem(p: &C::G2Affine, out: &mut [u8]) {
+        crate::write::g2_lem_into::<C>(p, out)
+    }
+    #[inline(always)]
+    fn encode_uncompressed(p: &C::G2Affine, out: &mut [u8]) {
+        crate::transcript::g2_uncompressed_into::<C>(p, out)
+    }
+    #[inline(always)]
+    fn encode_compressed(p: &C::G2Affine, out: &mut [u8]) {
+        crate::transcript::g2_compressed_into::<C>(p, out)
+    }
+    fn decode_uncompressed(b: &[u8]) -> Result<C::G2Affine, CeremonyError> {
+        crate::transcript::g2_from_uncompressed_of::<C>(b)
+    }
+    fn decode_compressed(b: &[u8]) -> Result<C::G2Affine, CeremonyError> {
+        crate::transcript::g2_from_compressed_of::<C>(b)
+    }
+    fn write_slice(w: &mut BinFileWriter, points: &[C::G2Affine]) -> Result<(), CeremonyError> {
+        w.write_g2_slice_of::<C>(points)
+    }
+    fn sweep(points: &[C::G2Affine], rng: &mut CeremonyRng, sums: &mut [C::G2]) {
+        C::sweep_g2(points, rng, sums)
+    }
+    #[inline]
+    fn apply_key(
+        key: &C::KeyScale,
+        points: &mut [C::G2Affine],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError> {
+        C::apply_key_g2(key, points, first, inc)
+    }
+    #[inline]
+    fn msm(
+        msm: &C::Msm,
+        bases: &[C::G2Affine],
+        scalars: &[C::ScalarField],
+    ) -> Result<C::G2, AccelError> {
+        C::msm_g2(msm, bases, scalars)
+    }
+}

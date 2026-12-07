@@ -32,24 +32,33 @@
 use std::collections::BTreeMap;
 use std::io::{BufWriter, Write};
 
-use snarkrs_field::{Fr, PrimeField};
+use snarkrs_field::{CurveId, Fr, PrimeField};
 use snarkrs_formats::binfile::Cursor;
 use snarkrs_formats::json_out::{js_number, JsonWriter};
 
-use crate::r1cs::{R1cs, S_CONSTRAINTS, S_CUSTOM_GATES_LIST, S_CUSTOM_GATES_USES};
+use crate::r1cs::{R1csOf, S_CONSTRAINTS, S_CUSTOM_GATES_LIST, S_CUSTOM_GATES_USES};
 use crate::snarkjs_log::SnarkjsLog;
 use crate::sym::Syms;
-use crate::{CeremonyError, N8};
+use crate::{CeremonyCurve, CeremonyError, N8};
 
 /// One linear combination as r1csfile's `readLC` leaves it: signal to coefficient, last
 /// write wins, iterated in ascending signal order.
-pub type LinearCombination = BTreeMap<u32, Fr>;
+pub type LinearCombination = LinearCombinationOf<Fr>;
+
+/// [`LinearCombination`] over any scalar field.
+pub type LinearCombinationOf<F> = BTreeMap<u32, F>;
 
 /// `r1cs info <circuit.r1cs>`: the seven lines `r1cs_info.js:24-44` logs.
-pub fn r1cs_info<L: SnarkjsLog + ?Sized>(r1cs: &R1cs, log: &mut L) -> Result<(), CeremonyError> {
+pub fn r1cs_info<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+    r1cs: &R1csOf<C>,
+    log: &mut L,
+) -> Result<(), CeremonyError> {
     let h = r1cs.header();
-    // `R1cs::open` has already refused any prime but BN254's `r`.
-    log.info("Curve: bn-128")?;
+    // `R1csOf::open` has already refused any prime but `C`'s `r`.
+    log.info(match C::ID {
+        CurveId::Bn254 => "Curve: bn-128",
+        CurveId::Bls12_381 => "Curve: bls12-381",
+    })?;
     log.info(&format!("# of Wires: {}", h.n_vars))?;
     log.info(&format!("# of Constraints: {}", h.n_constraints))?;
     log.info(&format!("# of Private Inputs: {}", h.n_prv_inputs))?;
@@ -66,17 +75,21 @@ pub fn r1cs_info<L: SnarkjsLog + ?Sized>(r1cs: &R1cs, log: &mut L) -> Result<(),
 /// failure and neither printer holds the circuit. Like `readLC` it does not check a
 /// signal against `nVars`; a combination running past the section is still an error,
 /// where snarkjs would read zeros.
-pub fn for_each_constraint<F>(r1cs: &R1cs, mut f: F) -> Result<(), CeremonyError>
+pub fn for_each_constraint<C, F>(r1cs: &R1csOf<C>, mut f: F) -> Result<(), CeremonyError>
 where
-    F: FnMut(u32, [LinearCombination; 3]) -> Result<bool, CeremonyError>,
+    C: CeremonyCurve,
+    F: FnMut(u32, [LinearCombinationOf<C::ScalarField>; 3]) -> Result<bool, CeremonyError>,
 {
     let mut cur = Cursor::new(r1cs.constraint_bytes()?, S_CONSTRAINTS);
-    let mut read_lc = || -> Result<LinearCombination, CeremonyError> {
+    let mut read_lc = || -> Result<LinearCombinationOf<C::ScalarField>, CeremonyError> {
         let n = cur.u32()?;
-        let mut lc = LinearCombination::new();
+        let mut lc = LinearCombinationOf::new();
         for _ in 0..n {
             let signal = cur.u32()?;
-            lc.insert(signal, Fr::from_le_bytes_mod_order(cur.take(N8)?));
+            lc.insert(
+                signal,
+                C::ScalarField::from_le_bytes_mod_order(cur.take(N8)?),
+            );
         }
         Ok(lc)
     };
@@ -91,8 +104,8 @@ where
 
 /// `r1cs print <circuit.r1cs> <circuit.sym>`: one `[ A ] * [ B ] - [ C ] = 0` line per
 /// constraint, logged at info.
-pub fn r1cs_print<L: SnarkjsLog + ?Sized>(
-    r1cs: &R1cs,
+pub fn r1cs_print<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+    r1cs: &R1csOf<C>,
     syms: &Syms,
     log: &mut L,
 ) -> Result<(), CeremonyError> {
@@ -109,7 +122,7 @@ pub fn r1cs_print<L: SnarkjsLog + ?Sized>(
 }
 
 /// `lc2str` (`r1cs_print.js:25-40`).
-fn lc_to_string(lc: &LinearCombination, syms: &Syms) -> String {
+fn lc_to_string<F: PrimeField>(lc: &LinearCombinationOf<F>, syms: &Syms) -> String {
     let mut s = String::new();
     for (signal, coef) in lc {
         let name = match syms.var_name(*signal) {
@@ -133,13 +146,16 @@ fn lc_to_string(lc: &LinearCombination, syms: &Syms) -> String {
     s
 }
 
-pub(crate) fn fr_dec(v: &Fr) -> String {
+pub(crate) fn fr_dec<F: PrimeField>(v: &F) -> String {
     v.into_bigint().to_string()
 }
 
 /// `r1cs export json <circuit.r1cs> <circuit.json>`: the circuit as the JSON
 /// `r1cs_export_json.js` writes. Streams constraints one at a time.
-pub fn r1cs_export_json<W: Write>(r1cs: &R1cs, out: W) -> Result<(), CeremonyError> {
+pub fn r1cs_export_json<C: CeremonyCurve, W: Write>(
+    r1cs: &R1csOf<C>,
+    out: W,
+) -> Result<(), CeremonyError> {
     let h = *r1cs.header();
     let file = r1cs.file();
     let has = |id: u32| file.sections().iter().any(|s| s.id == id);
@@ -151,7 +167,7 @@ pub fn r1cs_export_json<W: Write>(r1cs: &R1cs, out: W) -> Result<(), CeremonyErr
     let mut w = JsonWriter::new(BufWriter::new(out));
     w.begin_object()?;
     w.field_raw("n8", &N8.to_string())?;
-    w.field_string("prime", &Fr::MODULUS.to_string())?;
+    w.field_string("prime", &C::ScalarField::MODULUS.to_string())?;
     w.field_raw("nVars", &h.n_vars.to_string())?;
     w.field_raw("nOutputs", &h.n_outputs.to_string())?;
     w.field_raw("nPubInputs", &h.n_pub_inputs.to_string())?;
@@ -205,7 +221,10 @@ pub fn r1cs_export_json<W: Write>(r1cs: &R1cs, out: W) -> Result<(), CeremonyErr
 
 /// Section 4, `readCustomGatesListSection` (`r1csfile.js:229-251`): a count, then per gate
 /// a NUL-terminated template name, a parameter count and that many field elements.
-fn write_custom_gates<W: Write>(r1cs: &R1cs, w: &mut JsonWriter<W>) -> Result<(), CeremonyError> {
+fn write_custom_gates<C: CeremonyCurve, W: Write>(
+    r1cs: &R1csOf<C>,
+    w: &mut JsonWriter<W>,
+) -> Result<(), CeremonyError> {
     let data = r1cs.file().unique_section(S_CUSTOM_GATES_LIST)?;
     let mut cur = Cursor::new(data, S_CUSTOM_GATES_LIST);
     let n = cur.u32()?;
@@ -223,7 +242,9 @@ fn write_custom_gates<W: Write>(r1cs: &R1cs, w: &mut JsonWriter<W>) -> Result<()
         w.key("parameters")?;
         w.begin_array()?;
         for _ in 0..n_params {
-            w.string(&fr_dec(&Fr::from_le_bytes_mod_order(cur.take(N8)?)))?;
+            w.string(&fr_dec(&C::ScalarField::from_le_bytes_mod_order(
+                cur.take(N8)?,
+            )))?;
         }
         w.end()?;
         w.end()?;
@@ -239,8 +260,8 @@ fn write_custom_gates<W: Write>(r1cs: &R1cs, w: &mut JsonWriter<W>) -> Result<()
 
 /// Section 5, `readCustomGatesUsesSection` (`r1csfile.js:253-278`): a u32 count, then per
 /// use a gate id, a signal count and that many u64 signals.
-fn write_custom_gate_uses<W: Write>(
-    r1cs: &R1cs,
+fn write_custom_gate_uses<C: CeremonyCurve, W: Write>(
+    r1cs: &R1csOf<C>,
     w: &mut JsonWriter<W>,
 ) -> Result<(), CeremonyError> {
     let data = r1cs.file().unique_section(S_CUSTOM_GATES_USES)?;

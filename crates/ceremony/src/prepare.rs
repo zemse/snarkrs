@@ -50,6 +50,10 @@
 //! with `X` the forward transform. Reading either half of that on its own gives an output
 //! that is a rotation away from correct, which is a shape a spot check on element 0 does
 //! not catch.
+//!
+//! Everything below the command is BN254's tuned transform. [`prepare_phase2_of`] runs the
+//! command on any [`CeremonyCurve`], whose `prepare_section_g1`/`_g2` pick the transform:
+//! this one on BN254, [`crate::ark`]'s on BLS12-381.
 
 use std::path::Path;
 
@@ -63,13 +67,14 @@ use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::{AccelError, GroupFft};
 
+use crate::ptau::PtauOf;
 use crate::ptau::{
     Ptau, LAGRANGE_SECTIONS, PTAU_MAGIC, S_ALPHA_TAU_G1, S_BETA_TAU_G1, S_CONTRIBUTIONS, S_HEADER,
     S_LAGRANGE_ALPHA_TAU_G1, S_LAGRANGE_BETA_TAU_G1, S_LAGRANGE_TAU_G1, S_LAGRANGE_TAU_G2,
     S_TAU_G1, S_TAU_G2,
 };
 use crate::write::BinFileWriter;
-use crate::{ptau, CeremonyError};
+use crate::{ptau, CeremonyCurve, CeremonyError};
 
 /// `createBinFile(newPTauFilename, "ptau", 1, 11)` (`powersoftau_preparephase2.js:29`).
 /// Not `PTAU_MAX_VERSION`: that is the highest version this crate will *read*.
@@ -863,21 +868,32 @@ pub fn prepared_element_count(section: u32, power: u32) -> Option<usize> {
 pub fn prepare_phase2(
     ptau_in: &Path,
     ptau_out: &Path,
-    fft: &dyn GroupFft,
+    fft: &(dyn GroupFft + 'static),
 ) -> Result<(), CeremonyError> {
-    crate::write::staged(ptau_out, |stage| prepare_phase2_inner(ptau_in, stage, fft))
+    prepare_phase2_of::<snarkrs_field::Bn254>(ptau_in, ptau_out, fft)
 }
 
-fn prepare_phase2_inner(
+/// [`prepare_phase2`] on `C`.
+pub fn prepare_phase2_of<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
-    fft: &dyn GroupFft,
+    fft: &C::GroupFft,
 ) -> Result<(), CeremonyError> {
-    let src = Ptau::open(ptau_in)?;
+    crate::write::staged(ptau_out, |stage| {
+        prepare_phase2_inner::<C>(ptau_in, stage, fft)
+    })
+}
+
+fn prepare_phase2_inner<C: CeremonyCurve>(
+    ptau_in: &Path,
+    ptau_out: &Path,
+    fft: &C::GroupFft,
+) -> Result<(), CeremonyError> {
+    let src = PtauOf::<C>::open(ptau_in)?;
     let power = src.header().power;
     // Section 12's last block is `2^(power+1)` points, and `lagrangeEvaluations` refuses
-    // anything past `2^(TWO_ADICITY+1)`, so `power == 28` is the ceiling.
-    if power > Fr::TWO_ADICITY {
+    // anything past `2^(TWO_ADICITY+1)`, so `power == 28` is the ceiling on BN254.
+    if power > <C::ScalarField as FftField>::TWO_ADICITY {
         return Err(CeremonyError::CircuitTooBig(power));
     }
 
@@ -889,7 +905,7 @@ fn prepare_phase2_inner(
     )?;
 
     out.start_section(S_HEADER)?;
-    out.write_prime(&crate::q_le())?;
+    out.write_prime(&C::ID.q_le())?;
     out.write_u32(power)?;
     // `writePTauHeader` is called with no `ceremonyPower` and defaults it to `power`
     // (`powersoftau_utils.js:30`), so preparing a truncated file un-marks it. Copying
@@ -901,22 +917,10 @@ fn prepare_phase2_inner(
         out.write_section_verbatim(*id, src.section(*id)?)?;
     }
 
-    process_section::<snarkrs_field::g1::Config>(&src, &mut out, S_TAU_G1, S_LAGRANGE_TAU_G1, fft)?;
-    process_section::<snarkrs_field::g2::Config>(&src, &mut out, S_TAU_G2, S_LAGRANGE_TAU_G2, fft)?;
-    process_section::<snarkrs_field::g1::Config>(
-        &src,
-        &mut out,
-        S_ALPHA_TAU_G1,
-        S_LAGRANGE_ALPHA_TAU_G1,
-        fft,
-    )?;
-    process_section::<snarkrs_field::g1::Config>(
-        &src,
-        &mut out,
-        S_BETA_TAU_G1,
-        S_LAGRANGE_BETA_TAU_G1,
-        fft,
-    )?;
+    C::prepare_section_g1(&src, &mut out, S_TAU_G1, S_LAGRANGE_TAU_G1, fft)?;
+    C::prepare_section_g2(&src, &mut out, S_TAU_G2, S_LAGRANGE_TAU_G2, fft)?;
+    C::prepare_section_g1(&src, &mut out, S_ALPHA_TAU_G1, S_LAGRANGE_ALPHA_TAU_G1, fft)?;
+    C::prepare_section_g1(&src, &mut out, S_BETA_TAU_G1, S_LAGRANGE_BETA_TAU_G1, fft)?;
 
     out.finish()
 }
@@ -955,7 +959,7 @@ fn block_input<P: PrepareCurve>(
 /// serialize with a device that sits idle for them: measured at power 15 on an M2 Max,
 /// 1.12 s of a 5.87 s wall. They are independent transforms, so a worker thread runs them
 /// while the device blocks proceed, and only the writes keep the ascending block order.
-fn process_section<P: PrepareCurve>(
+pub(crate) fn process_section<P: PrepareCurve>(
     src: &Ptau,
     out: &mut BinFileWriter,
     from: u32,
