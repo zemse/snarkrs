@@ -87,20 +87,37 @@ pub struct Options {
     /// loop rather than inline. BN254's WGSL measured 4.3x per product for three inlined
     /// `fq_mul` copies in one function against one.
     pub fq2_one_site: bool,
+    /// `bls_fq_mul` runs its 12 outer CIOS words as a loop (each word's 24 products still
+    /// straight-line with literal limb indices) instead of fully unrolled.
+    ///
+    /// Measured on the M2 Max, 2^18 threads of dependent chains: on WGSL the unrolled Fq
+    /// multiply runs at 230 to 260 M/s and the rolled one at 880 to 930 (G1 madd 18 -> 73
+    /// M/s), a code-size cliff the 8-limb Fr does not hit (rolling Fr changes nothing). On MSL
+    /// rolled is 10% slower in a bare Fq chain but equal or faster inside madd (G1 152 -> 157,
+    /// G2 41 -> 43 M/s) with a fraction of the code, and Fq is only ever used inside point
+    /// code, so both default to rolled. CUDA is unmeasured and stays unrolled.
+    pub fq_mul_rolled: bool,
 }
 
 impl Options {
     /// The shipping defaults: microcoded points and one-site `Fq2` on WGSL, straight code on
-    /// MSL and CUDA.
+    /// MSL and CUDA; a rolled Fq multiply on WGSL and MSL.
     pub const fn default_for(d: Dialect) -> Self {
         match d {
             Dialect::Wgsl => Self {
                 point_style: PointStyle::Microcoded,
                 fq2_one_site: true,
+                fq_mul_rolled: true,
             },
-            Dialect::Msl | Dialect::Cuda => Self {
+            Dialect::Msl => Self {
                 point_style: PointStyle::Straight,
                 fq2_one_site: false,
+                fq_mul_rolled: true,
+            },
+            Dialect::Cuda => Self {
+                point_style: PointStyle::Straight,
+                fq2_one_site: false,
+                fq_mul_rolled: false,
             },
         }
     }
@@ -130,19 +147,31 @@ impl Options {
                     _ => panic!("G16_BLS_FQ2_MUL={v}: expected inline or site"),
                 };
             }
+            if let Ok(v) = std::env::var("G16_BLS_FQ_MUL") {
+                o.fq_mul_rolled = match v.as_str() {
+                    "unrolled" => false,
+                    "rolled" => true,
+                    _ => panic!("G16_BLS_FQ_MUL={v}: expected unrolled or rolled"),
+                };
+            }
         }
         o
     }
 
-    /// A short label, `points=vm fq2=site`.
+    /// A short label, `points=vm fq2=site fqmul=rolled`.
     pub fn tag(&self) -> String {
         format!(
-            "points={} fq2={}",
+            "points={} fq2={} fqmul={}",
             match self.point_style {
                 PointStyle::Straight => "straight",
                 PointStyle::Microcoded => "vm",
             },
-            if self.fq2_one_site { "site" } else { "inline" }
+            if self.fq2_one_site { "site" } else { "inline" },
+            if self.fq_mul_rolled {
+                "rolled"
+            } else {
+                "unrolled"
+            }
         )
     }
 }
@@ -338,17 +367,21 @@ impl Dialect {
                 format!("{{ {w} p_ = {e};{lo} {hi} = ({u})(p_ >> 32); }}")
             }
             Self::Wgsl => {
-                let mut s =
-                    format!("{{ let p_ = bls_mul64({a}, {b}); var l_ = p_.x; var h_ = p_.y;");
-                for t in [x, y].into_iter().flatten() {
+                // `let`s only, as the BN254 generator writes it.
+                let mut s = format!("{{ let p_ = bls_mul64({a}, {b});");
+                let mut cur = "p_.x".to_string();
+                let mut carries = String::new();
+                for (k, t) in [x, y].into_iter().flatten().enumerate() {
                     s += &format!(
-                        " {{ let s_ = l_ + {t}; h_ = h_ + select(0u, 1u, s_ < l_); l_ = s_; }}"
+                        " let s{k}_ = {cur} + {t}; let c{k}_ = select(0u, 1u, s{k}_ < {cur});"
                     );
+                    cur = format!("s{k}_");
+                    carries += &format!(" + c{k}_");
                 }
                 if let Some(l) = lo {
-                    s += &format!(" {l} = l_;");
+                    s += &format!(" {l} = {cur};");
                 }
-                s += &format!(" {hi} = h_; }}");
+                s += &format!(" {hi} = p_.y{carries}; }}");
                 s
             }
         }
@@ -458,8 +491,8 @@ pub fn field(d: Dialect, o: &Options) -> String {
     if d == Dialect::Wgsl {
         s.push_str(WGSL_MUL64);
     }
-    s.push_str(&FQ.ops(d));
-    s.push_str(&FR.ops(d));
+    s.push_str(&FQ.ops(d, o.fq_mul_rolled));
+    s.push_str(&FR.ops(d, false));
     s.push_str(&fq2(d, o));
     s
 }
@@ -497,7 +530,7 @@ impl Prime {
         self.ret_limbs(d, s, &l);
     }
 
-    fn ops(&self, d: Dialect) -> String {
+    fn ops(&self, d: Dialect, rolled: bool) -> String {
         let (n, lo, ty) = (self.n(), self.lo, self.ty);
         // The no-final-carry CIOS below and the single correction in add both need the top
         // word under 2^31 - 1 (gnark-crypto's condition): q has 0x1a0111ea, r 0x73eda753.
@@ -663,52 +696,66 @@ impl Prime {
         writeln!(s, "    {}", d.var(u, "A", "0u")).unwrap();
         writeln!(s, "    {}", d.var(u, "C", "0u")).unwrap();
         writeln!(s, "    {}", d.var(u, "m", "0u")).unwrap();
-        for i in 0..n {
-            let bi = format!("b.v[{i}]");
-            writeln!(s, "    // word {i}").unwrap();
+        // One outer word: `bi` is that word of b.
+        let word = |s: &mut String, bi: &str, ind: &str| {
             writeln!(
                 s,
-                "    {}",
-                d.mac(Some("t0"), "A", "a.v[0]", &bi, Some("t0"), None)
+                "{ind}{}",
+                d.mac(Some("t0"), "A", "a.v[0]", bi, Some("t0"), None)
             )
             .unwrap();
-            writeln!(s, "    m = t0 * {};", lit(self.n0)).unwrap();
+            writeln!(s, "{ind}m = t0 * {};", lit(self.n0)).unwrap();
             writeln!(
                 s,
-                "    {}",
+                "{ind}{}",
                 d.mac(None, "C", "m", &lit(self.m[0]), Some("t0"), None)
             )
             .unwrap();
             for j in 1..n {
                 let tj = format!("t{j}");
+                let aj = format!("a.v[{j}]");
                 writeln!(
                     s,
-                    "    {}",
-                    d.mac(
-                        Some(&tj),
-                        "A",
-                        &format!("a.v[{j}]"),
-                        &bi,
-                        Some(&tj),
-                        Some("A")
-                    )
+                    "{ind}{}",
+                    d.mac(Some(&tj), "A", &aj, bi, Some(&tj), Some("A"))
                 )
                 .unwrap();
+                let tp = format!("t{}", j - 1);
+                let mj = lit(self.m[j]);
                 writeln!(
                     s,
-                    "    {}",
-                    d.mac(
-                        Some(&format!("t{}", j - 1)),
-                        "C",
-                        "m",
-                        &lit(self.m[j]),
-                        Some(&tj),
-                        Some("C")
-                    )
+                    "{ind}{}",
+                    d.mac(Some(&tp), "C", "m", &mj, Some(&tj), Some("C"))
                 )
                 .unwrap();
             }
-            writeln!(s, "    t{} = C + A;", n - 1).unwrap();
+            writeln!(s, "{ind}t{} = C + A;", n - 1).unwrap();
+        };
+        if rolled {
+            // The loop index only picks b's word; every limb of a and t stays a literal.
+            // WGSL can index an array by a run-time value only in memory, hence the copy.
+            let bi = match d {
+                Dialect::Wgsl => {
+                    writeln!(s, "    var bv: array<u32, {n}> = b.v;").unwrap();
+                    "bv[i]"
+                }
+                Dialect::Msl => {
+                    writeln!(s, "    #pragma clang loop unroll(disable)").unwrap();
+                    "b.v[i]"
+                }
+                Dialect::Cuda => {
+                    writeln!(s, "    #pragma unroll 1").unwrap();
+                    "b.v[i]"
+                }
+            };
+            writeln!(s, "    {}", d.for_("i", &format!("{n}u"))).unwrap();
+            word(&mut s, bi, "        ");
+            writeln!(s, "    }}").unwrap();
+        } else {
+            for i in 0..n {
+                writeln!(s, "    // word {i}").unwrap();
+                word(&mut s, &format!("b.v[{i}]"), "    ");
+            }
         }
         writeln!(s, "    {}", d.var(u, "bw", "0u")).unwrap();
         for j in 0..n {

@@ -77,12 +77,13 @@ fn have(cmd: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn run_style(style: PointStyle) {
+fn run_style(style: PointStyle, fq_mul_rolled: bool) {
     let o = Options {
         point_style: style,
+        fq_mul_rolled,
         ..Options::default_for(Dialect::Cuda)
     };
-    let tag = format!("{style:?}").to_lowercase();
+    let tag = format!("{style:?}{}", if fq_mul_rolled { "_rolled" } else { "" }).to_lowercase();
     let src = scratch(&format!("probe_{tag}.cpp"));
     let bin = scratch(&format!("probe_{tag}"));
     std::fs::write(
@@ -159,8 +160,8 @@ fn cuda_text_matches_the_cpu_on_the_host() {
         println!("skipped: no c++ on PATH");
         return;
     }
-    run_style(PointStyle::Straight);
-    run_style(PointStyle::Microcoded);
+    run_style(PointStyle::Straight, false);
+    run_style(PointStyle::Microcoded, true);
 }
 
 /// A real CUDA front end over the same text, to PTX for sm_75 (T4), through an LLVM with the

@@ -920,6 +920,7 @@ mod tests {
             let o = Options {
                 point_style: super::super::PointStyle::Microcoded,
                 fq2_one_site: true,
+                fq_mul_rolled: true,
             };
             for g in [super::super::Group::G1, super::super::Group::G2] {
                 let src = super::super::curve(d, &o, g);
