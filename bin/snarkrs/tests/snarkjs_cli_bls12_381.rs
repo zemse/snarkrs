@@ -305,9 +305,16 @@ fn what_bls12_381_lacks_is_refused_by_name() {
     let bls_ptau =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ptau/bls12381_local_18.ptau");
     let mut lines: Vec<(String, &str)> = [
+        // A binary without Metal says so; one with it proves (see `metal_proves_...`).
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
         (
             "g16p circuit.zkey circuit.wtns p.json q.json --backend metal",
-            "backend `metal` is unavailable on bls12381",
+            "backend `metal` is unavailable",
+        ),
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        (
+            "g16p circuit.zkey circuit.wtns p.json q.json --backend metal --constant-work",
+            "--constant-work is not yet supported on bls12381",
         ),
         (
             "g16p circuit.zkey circuit.wtns p.json q.json --backend cuda",
@@ -389,6 +396,39 @@ fn what_bls12_381_lacks_is_refused_by_name() {
         assert!(said(&o).contains("File type:       ptau"), "{}", said(&o));
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `groth16 prove --backend metal` on every artifact: the proof verifies here and in
+/// snarkjs, and the Metal trace is the CPU's but for the backend's name.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_proves_every_artifact_and_traces_as_the_cpu() {
+    let js = snarkjs_bin();
+    for art in artifacts("metal_proves_every_artifact_and_traces_as_the_cpu") {
+        let dir = scratch("metal");
+        stage(&dir, &art);
+        for line in [
+            "groth16 prove circuit.zkey circuit.wtns m.json m_public.json --backend metal",
+            "groth16 verify vkey.json m_public.json m.json",
+            "trace --zkey circuit.zkey --witness circuit.wtns --backend metal --out tm.txt",
+            "trace --zkey circuit.zkey --witness circuit.wtns --backend cpu --out tc.txt",
+        ] {
+            expect(&snarkrs(&dir, line), 0, line);
+        }
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        assert_eq!(
+            read("tm.txt").replacen("bls-metal", "bls-cpu", 1),
+            read("tc.txt"),
+            "{}",
+            art.display()
+        );
+        if let Some(js) = &js {
+            let (code, out) = snarkjs(js, &dir, "groth16 verify vkey.json m_public.json m.json");
+            assert_eq!(code, 0, "{}: snarkjs: {out}", art.display());
+            assert!(out.contains("OK!"), "{out}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// `--subgroup-check` proves, and `trace` runs, on BLS12-381 keys.

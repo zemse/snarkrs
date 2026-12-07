@@ -2,9 +2,11 @@
 //! picks, and where a native witness binary's output goes.
 //!
 //! BN254 has every engine. BLS12-381 proves on its own tuned CPU backend ([`BlsCpuBackend`])
-//! and on `snarkrs_wgpu::bls12_381` (`--backend wgpu`); `auto` stays on the CPU. An explicit
-//! `--backend` it has no engine for is an error rather than a quiet fall back to the CPU: a
-//! benchmark that silently measures another backend is worse than no number.
+//! and on `snarkrs_wgpu::bls12_381` (`--backend wgpu`), and, on macOS with the `metal`
+//! feature, on its own Metal backend (`snarkrs_metal::bls12_381::BlsMetalBackend`), which
+//! `auto` picks from the crossover up. An explicit `--backend` it has no engine for is an
+//! error rather than a quiet fall back to the CPU: a benchmark that silently measures
+//! another backend is worse than no number.
 
 use std::path::Path;
 
@@ -71,6 +73,11 @@ impl CliCurve for Bls12_381 {
                  scalars and zero digits"
             ),
             BackendKind::Wgpu => bls_wgpu_backend(),
+            BackendKind::Metal if constant_work => anyhow::bail!(
+                "--constant-work is not yet supported on bls12381: its Metal backend skips \
+                 zero and one witness values"
+            ),
+            BackendKind::Metal => bls_metal_backend(),
             other => anyhow::bail!(
                 "backend `{}` is unavailable on {}: it has no {} engine yet. Use \
                  `--backend cpu` or `--backend auto`.",
@@ -81,13 +88,25 @@ impl CliCurve for Bls12_381 {
         }
     }
 
+    /// Metal where it is built and the key's domain is at least [`BLS_METAL_AUTO_MIN_DOMAIN`],
+    /// the CPU otherwise, and under `--constant-work`, which only the CPU has.
     fn auto(
-        _: &ProvingKeyOf<Self>,
+        pk: &ProvingKeyOf<Self>,
         _: &[Self::ScalarField],
         constant_work: bool,
         _: usize,
     ) -> Result<Box<dyn Backend<Self>>> {
-        log::debug("backend auto: cpu (BLS12-381 proves on the cpu only)");
+        if !constant_work && pk.domain_size >= BLS_METAL_AUTO_MIN_DOMAIN {
+            match bls_metal_backend() {
+                Ok(b) => {
+                    log::debug("backend auto: metal (BLS12-381, domain at or above the crossover)");
+                    return Ok(b);
+                }
+                Err(e) => log::debug(format!("backend auto: cpu ({e})")),
+            }
+        } else {
+            log::debug("backend auto: cpu (BLS12-381, below the metal crossover)");
+        }
         Self::backend(BackendKind::Cpu, constant_work)
     }
 
@@ -114,4 +133,22 @@ fn bls_wgpu_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
         "backend `wgpu` is unavailable: this binary was built WITHOUT the `wgpu` feature. \
          Rebuild with `cargo build --release --features wgpu`."
     )
+}
+
+/// The smallest domain `auto` gives BLS12-381's Metal backend, measured cold-process on the
+/// M2 Max (one proof per `snarkrs groth16 prove`, the kernels already in the OS's shader
+/// cache): see `_ignored/bls12-381/design.md`, Phase 5 findings.
+pub const BLS_METAL_AUTO_MIN_DOMAIN: usize = 1 << 14;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn bls_metal_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
+    Ok(Box::new(
+        snarkrs_metal::bls12_381::BlsMetalBackend::new()
+            .map_err(|e| crate::unavailable(BackendKind::Metal, e))?,
+    ))
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+fn bls_metal_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
+    Err(crate::no_metal())
 }
