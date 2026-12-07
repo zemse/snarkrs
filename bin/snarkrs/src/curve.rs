@@ -2,9 +2,10 @@
 //! picks, and where a native witness binary's output goes.
 //!
 //! BN254 has every engine. BLS12-381 proves on its own tuned CPU backend ([`BlsCpuBackend`])
-//! and on `snarkrs_wgpu::bls12_381` (`--backend wgpu`), and, on macOS with the `metal`
-//! feature, on its own Metal backend (`snarkrs_metal::bls12_381::BlsMetalBackend`), which
-//! `auto` picks from the crossover up. An explicit `--backend` it has no engine for is an
+//! and on `snarkrs_wgpu::bls12_381` (`--backend wgpu`), with the `cuda` feature on its own
+//! CUDA backend (`snarkrs_cuda::bls12_381::BlsCudaBackend`, `--backend cuda`), and, on macOS
+//! with the `metal` feature, on its own Metal backend
+//! (`snarkrs_metal::bls12_381::BlsMetalBackend`), which `auto` picks from the crossover up. An explicit `--backend` it has no engine for is an
 //! error rather than a quiet fall back to the CPU: a benchmark that silently measures
 //! another backend is worse than no number.
 
@@ -12,7 +13,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use snarkrs_field::bls12_381::Bls12_381;
-use snarkrs_field::{Bn254, CurveId};
+use snarkrs_field::Bn254;
 use snarkrs_formats::ProvingKeyOf;
 use snarkrs_groth16::{bls_cpu::BlsCpuBackend, Backend, Groth16Curve};
 use snarkrs_witness::WitnessError;
@@ -78,13 +79,11 @@ impl CliCurve for Bls12_381 {
                  zero and one witness values"
             ),
             BackendKind::Metal => bls_metal_backend(),
-            other => anyhow::bail!(
-                "backend `{}` is unavailable on {}: it has no {} engine yet. Use \
-                 `--backend cpu` or `--backend auto`.",
-                other.as_str(),
-                CurveId::Bls12_381.snarkjs_name(),
-                CurveId::Bls12_381
+            BackendKind::Cuda if constant_work => anyhow::bail!(
+                "--constant-work is not yet supported on bls12381: its CUDA backend skips \
+                 zero and one witness values"
             ),
+            BackendKind::Cuda => bls_cuda_backend(),
         }
     }
 
@@ -133,6 +132,19 @@ fn bls_wgpu_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
         "backend `wgpu` is unavailable: this binary was built WITHOUT the `wgpu` feature. \
          Rebuild with `cargo build --release --features wgpu`."
     )
+}
+
+#[cfg(feature = "cuda")]
+fn bls_cuda_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
+    Ok(Box::new(
+        snarkrs_cuda::bls12_381::BlsCudaBackend::new()
+            .map_err(|e| crate::unavailable(BackendKind::Cuda, e))?,
+    ))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn bls_cuda_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
+    Err(crate::not_built(BackendKind::Cuda))
 }
 
 /// The smallest domain `auto` gives BLS12-381's Metal backend. Measured cold-process on the

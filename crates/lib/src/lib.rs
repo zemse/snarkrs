@@ -51,9 +51,9 @@
 //! # BLS12-381
 //!
 //! The unsuffixed types are BN254's. [`bls12_381`] names the same types on BLS12-381, which
-//! proves on its own tuned CPU backend (`bls12_381::CpuBackend`) and, with `metal` on macOS,
-//! its own Metal backend (`bls12_381::MetalBackend`); the other GPU engines above are BN254
-//! only. [`formats::probe`] reads which curve a file is on, as snarkjs does, so a caller
+//! proves on its own tuned CPU backend (`bls12_381::CpuBackend`), with `metal` on macOS on
+//! its own Metal backend (`bls12_381::MetalBackend`) and with `cuda` on its own CUDA backend
+//! (`bls12_381::CudaBackend`). [`formats::probe`] reads which curve a file is on, as snarkjs does, so a caller
 //! that takes either can dispatch on it:
 //!
 //! ```no_run
@@ -125,4 +125,8 @@ pub mod bls12_381 {
     /// The Metal backend for BLS12-381: its own kernels, B in G2 split with the CPU.
     #[cfg(all(feature = "metal", target_os = "macos"))]
     pub type MetalBackend = snarkrs_metal::bls12_381::BlsMetalBackend;
+
+    /// The CUDA backend for BLS12-381: its own kernels, B in G2 split with the CPU.
+    #[cfg(feature = "cuda")]
+    pub type CudaBackend = snarkrs_cuda::bls12_381::BlsCudaBackend;
 }

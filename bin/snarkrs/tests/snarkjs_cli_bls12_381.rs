@@ -316,9 +316,15 @@ fn what_bls12_381_lacks_is_refused_by_name() {
             "g16p circuit.zkey circuit.wtns p.json q.json --backend metal --constant-work",
             "--constant-work is not yet supported on bls12381",
         ),
+        // A binary without CUDA says so; one with it proves where there is a device.
+        #[cfg(not(feature = "cuda"))]
         (
             "g16p circuit.zkey circuit.wtns p.json q.json --backend cuda",
-            "backend `cuda` is unavailable on bls12381",
+            "backend `cuda` is unavailable",
+        ),
+        (
+            "g16p circuit.zkey circuit.wtns p.json q.json --backend cuda --constant-work",
+            "--constant-work is not yet supported on bls12381",
         ),
         (
             "g16p circuit.zkey circuit.wtns p.json q.json --backend wgpu --constant-work",
