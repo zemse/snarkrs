@@ -1,14 +1,16 @@
 //! Many independent `[k_i] P_i` on BLS12-381 at once, or sums of a few such products, in
 //! affine coordinates with each ladder step's inversions shared across the batch.
 //!
-//! The scalar is split along the GLV eigenvalue ([`glv::split`]) into two halves below
-//! `2^128`, each recoded as a width-5 signed NAF over a table of eight odd multiples of
-//! the point or of its endomorphism image. Every ladder of a batch runs in lockstep: one
+//! The scalar is split into parts, each recoded as a width-5 signed NAF over a table of
+//! eight odd multiples of the point's image under an endomorphism ([`BatchCurve`]): on G1
+//! two halves below `2^128` along the GLV eigenvalue ([`glv::split`]), on G2 four base-`z`
+//! digits below `2^64` along `psi`, whose eigenvalue is the curve parameter `x = -z`, so
+//! a G2 ladder is half as long. Every ladder of a batch runs in lockstep: one
 //! batched doubling a step, then one batched addition round per nonzero digit of the step's
 //! busiest sum. An affine doubling is `2M + 2S` and an addition `2M + S`, each plus a share
 //! of the step's inversion (three multiplications), against XYZZ's `dbl` and `madd`.
 //!
-//! The endomorphism image of a point is `[lambda] P` only on the prime-order subgroup, so
+//! An endomorphism image of a point is the scalar multiple only on the prime-order subgroup, so
 //! every point handed in must be in it: the callers check with
 //! [`snarkrs_field::bls12_381::subgroup`] first.
 //!
@@ -19,19 +21,73 @@
 use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ec::CurveGroup;
 use ark_ff::{PrimeField, Zero};
-use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve};
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq};
-use snarkrs_field::bls12_381::Fr;
+use snarkrs_field::bls12_381::point::{glv_endo, psi, BlsCurve};
+use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2};
+use snarkrs_field::bls12_381::{g1, g2, Fr};
 
 use super::glv;
 
 /// wNAF width: odd digits up to 15, eight table entries a half.
 const W: u32 = 5;
 const TABLE: usize = 1 << (W - 2);
-/// A half is below `lambda + 2 < 2^128`, so its recoding has at most 129 digits.
+/// A part is below `lambda + 2 < 2^128`, so its recoding has at most 129 digits.
 const DIGITS: usize = 130;
-/// Halves per scalar.
-const DIMS: usize = 2;
+/// Most parts per scalar.
+const MAX_DIMS: usize = 4;
+
+/// `z = -x`, the BLS parameter's magnitude: `psi` acts on G2's prime-order subgroup as
+/// multiplication by `x`.
+const Z: u64 = 0xd201_0000_0001_0000;
+
+/// How a group's scalars are cut: `[k] P = sum_d (-1)^(neg_d) [k_d] E_d(P)`, with `E_0` the
+/// identity and `E_d` one more application of the group's endomorphism than `E_(d-1)`.
+pub trait BatchCurve: BlsCurve<ScalarField = Fr> {
+    /// Parts per scalar.
+    const DIMS: usize;
+    /// The parts of `k` and their signs; only the first [`Self::DIMS`] are read.
+    fn split(k: &Fr) -> [(u128, bool); MAX_DIMS];
+    /// `E_d(P)` from `E_(d-1)(P)`, for `d >= 1`.
+    fn endo(p: [Self::F; 2]) -> [Self::F; 2];
+}
+
+impl BatchCurve for g1::Config {
+    const DIMS: usize = 2;
+    #[inline]
+    fn split(k: &Fr) -> [(u128, bool); MAX_DIMS] {
+        let (k1, k2) = glv::split(&k.into_bigint().0);
+        [(k1, false), (k2, false), (0, false), (0, false)]
+    }
+    #[inline(always)]
+    fn endo(p: [RawFq; 2]) -> [RawFq; 2] {
+        glv_endo::<Self>(p)
+    }
+}
+
+impl BatchCurve for g2::Config {
+    const DIMS: usize = 4;
+    /// `k`'s digits in base `z`, four of them since `k < r < z^4`. `[z^d] P` is
+    /// `(-1)^d psi^d(P)`, so the odd digits are negated.
+    #[inline]
+    fn split(k: &Fr) -> [(u128, bool); MAX_DIMS] {
+        let mut q = k.into_bigint().0;
+        let mut out = [(0u128, false); MAX_DIMS];
+        for (d, o) in out.iter_mut().enumerate() {
+            let mut rem = 0u128;
+            for limb in q.iter_mut().rev() {
+                let cur = rem << 64 | u128::from(*limb);
+                *limb = (cur / u128::from(Z)) as u64;
+                rem = cur % u128::from(Z);
+            }
+            *o = (rem, d % 2 == 1);
+        }
+        debug_assert!(q == [0; 4], "a scalar below r has four base-z digits");
+        out
+    }
+    #[inline(always)]
+    fn endo(p: [RawFq2; 2]) -> [RawFq2; 2] {
+        psi(p)
+    }
+}
 
 /// A raw affine point, `None` the identity.
 pub type Pt<F> = Option<[F; 2]>;
@@ -110,7 +166,7 @@ fn fill<T: Copy>(v: &mut Vec<T>, n: usize, x: T) {
 }
 
 /// `out[i] = [k_i] P_i` for every `i`, every finite `P_i` in the prime-order subgroup.
-pub fn mul_batch_in<P: BlsCurve>(
+pub fn mul_batch_in<P: BatchCurve>(
     st: &mut BatchState<P::F>,
     points: &[Pt<P::F>],
     scalars: &[Fr],
@@ -125,7 +181,11 @@ pub fn mul_batch_in<P: BlsCurve>(
 }
 
 /// `P_i *= k_i` in place over ark points, through [`mul_batch_in`].
-pub fn scale_in<P: BlsCurve>(st: &mut BatchState<P::F>, points: &mut [Affine<P>], scalars: &[Fr]) {
+pub fn scale_in<P: BatchCurve>(
+    st: &mut BatchState<P::F>,
+    points: &mut [Affine<P>],
+    scalars: &[Fr],
+) {
     let raw: Vec<Pt<P::F>> = points
         .iter()
         .map(|p| (!p.infinity).then(|| P::raw_xy(p)))
@@ -144,7 +204,7 @@ pub fn scale_in<P: BlsCurve>(st: &mut BatchState<P::F>, points: &mut [Affine<P>]
 /// Each ladder step is a doubling round and then addition rounds, a sum taking at most one
 /// addition a round, so a step costs as many shared inversions as its busiest sum has
 /// nonzero digits at it.
-pub fn mul_sums_in<P: BlsCurve>(
+pub fn mul_sums_in<P: BatchCurve>(
     st: &mut BatchState<P::F>,
     points: &[Pt<P::F>],
     scalars: &[Fr],
@@ -164,12 +224,13 @@ pub fn mul_sums_in<P: BlsCurve>(
     for (i, &e) in ends.iter().enumerate() {
         st.owner.resize(e, i);
     }
-    let row = |s: usize, d: usize| (s * DIMS + d) * m;
-    let at = |u: usize, d: usize, e: usize| (u * DIMS + d) * TABLE + e;
-    fill(&mut st.dig, DIGITS * DIMS * m, 0);
-    fill(&mut st.neg, DIMS * m, false);
-    if st.tab.len() < DIMS * TABLE * m {
-        st.tab.resize(DIMS * TABLE * m, zero);
+    let dims = P::DIMS;
+    let row = |s: usize, d: usize| (s * dims + d) * m;
+    let at = |u: usize, d: usize, e: usize| (u * dims + d) * TABLE + e;
+    fill(&mut st.dig, DIGITS * dims * m, 0);
+    fill(&mut st.neg, dims * m, false);
+    if st.tab.len() < dims * TABLE * m {
+        st.tab.resize(dims * TABLE * m, zero);
     }
     // A sum is out of the batch until a term of it has a digit, and again after an
     // exceptional addition.
@@ -178,14 +239,15 @@ pub fn mul_sums_in<P: BlsCurve>(
     let mut steps = 0;
     for (u, (p, k)) in points.iter().zip(scalars).enumerate() {
         let Some(p) = p else { continue };
-        let (k1, k2) = glv::split(&k.into_bigint().0);
+        let parts = P::split(k);
         let (mut len_max, mut top) = (0, 0u8);
-        for (d, part) in [k1, k2].into_iter().enumerate() {
+        for (d, &(part, neg)) in parts.iter().enumerate().take(dims) {
             let dig = &mut st.dig;
             let len = wnaf_sparse(part, |s, x| {
                 dig[row(s, d) + u] = x;
                 top = top.max(x.unsigned_abs());
             });
+            st.neg[u * dims + d] = neg;
             len_max = len_max.max(len);
         }
         if len_max > 0 {
@@ -232,8 +294,10 @@ pub fn mul_sums_in<P: BlsCurve>(
         if !st.ok[u] {
             st.gone[st.owner[u]] = true;
         }
-        for e in 0..st.need[u] {
-            st.tab[at(u, 1, e)] = glv_endo::<P>(st.tab[at(u, 0, e)]);
+        for d in 1..dims {
+            for e in 0..st.need[u] {
+                st.tab[at(u, d, e)] = P::endo(st.tab[at(u, d - 1, e)]);
+            }
         }
     }
 
@@ -249,7 +313,7 @@ pub fn mul_sums_in<P: BlsCurve>(
         // Round `r` gets each sum's `r`-th nonzero digit of the step.
         let mut used = 0;
         st.touched.clear();
-        for d in 0..DIMS {
+        for d in 0..dims {
             let r = &st.dig[row(s, d)..row(s, d) + m];
             for (u, &x) in r.iter().enumerate() {
                 if x == 0 {
@@ -260,7 +324,7 @@ pub fn mul_sums_in<P: BlsCurve>(
                     continue;
                 }
                 let mut e = st.tab[at(u, d, (x.unsigned_abs() >> 1) as usize)];
-                if x < 0 {
+                if (x < 0) != st.neg[u * dims + d] {
                     e[1] = e[1].neg();
                 }
                 let k = st.count[i] as usize;
@@ -495,7 +559,6 @@ mod tests {
     use ark_ec::{AdditiveGroup, AffineRepr, PrimeGroup};
     use ark_ff::UniformRand;
     use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
-    use snarkrs_field::bls12_381::{g1, g2};
 
     fn literal<P: BlsCurve<ScalarField = Fr>>(p: &Affine<P>, k: &Fr) -> Affine<P> {
         ark_ec::scalar_mul::sw_double_and_add_affine(p, k.into_bigint()).into_affine()
@@ -504,7 +567,9 @@ mod tests {
     fn scalars(n: usize, rng: &mut impl Rng) -> Vec<Fr> {
         let l = Fr::from(snarkrs_field::bls12_381::point::GLV_LAMBDA);
         (0..n)
-            .map(|i| match i % 9 {
+            .map(|i| match i % 11 {
+                9 => Fr::from(Z),
+                10 => -(Fr::from(Z) * Fr::from(Z) * Fr::from(Z) + Fr::from(1u64)),
                 0 => Fr::from(0u64),
                 1 => Fr::from(1u64),
                 2 => -Fr::from(1u64),
@@ -517,7 +582,7 @@ mod tests {
             .collect()
     }
 
-    fn case<P: BlsCurve<ScalarField = Fr>>(n: usize, rng: &mut impl Rng) {
+    fn case<P: BatchCurve>(n: usize, rng: &mut impl Rng) {
         let g = Projective::<P>::generator() * Fr::rand(rng);
         let mut pts: Vec<Affine<P>> = (0..n)
             .map(|i| (g * Fr::from(i as u64 + 2)).into_affine())
