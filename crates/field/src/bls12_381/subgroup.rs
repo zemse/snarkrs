@@ -103,7 +103,8 @@ pub fn os_rng() -> StdRng {
 /// Points a chunk of the on-curve pass covers.
 const CURVE_CHUNK: usize = 1 << 12;
 
-fn check<P: BlsCurve, R: RngCore + ?Sized>(
+/// [`check_g1`] and [`check_g2`] for either group, for code generic over [`BlsCurve`].
+pub fn check<P: BlsCurve, R: RngCore + ?Sized>(
     points: &[Affine<P>],
     rng: &mut R,
 ) -> Result<(), SubgroupError> {
