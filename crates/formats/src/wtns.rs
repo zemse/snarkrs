@@ -8,10 +8,13 @@
 use crate::binfile::{self, BinFile, Cursor, FR_BYTES};
 use snarkrs_field::*;
 
-/// The full witness vector `w = (1, public..., private...)`, length `n_vars`.
-pub struct Witness(pub Vec<Fr>);
+/// The full BN254 witness vector `w = (1, public..., private...)`, length `n_vars`.
+pub type Witness = WitnessOf<Bn254>;
 
-impl Witness {
+/// [`Witness`] on curve `C`.
+pub struct WitnessOf<C: Curve>(pub Vec<C::ScalarField>);
+
+impl<C: Curve> WitnessOf<C> {
     /// Native only; the browser has no filesystem, so it uses [`Witness::from_bytes`].
     #[cfg(not(target_family = "wasm"))]
     pub fn load(path: &std::path::Path) -> Result<Self, super::ZkeyError> {
@@ -35,24 +38,31 @@ impl Witness {
 
     fn decode(file: &BinFile) -> Result<Self, super::ZkeyError> {
         let mut header = Cursor::new(file.unique_section(1)?, 1);
+        // Both curves' scalars are 32 bytes, so the prime is what tells them apart.
         let n8 = header.u32()? as usize;
+        let wrong = |found| super::ZkeyError::WrongCurve {
+            expected: C::ID,
+            found,
+        };
         if n8 != FR_BYTES {
-            return Err(super::ZkeyError::UnsupportedCurve);
+            return Err(wrong(None));
         }
-        if header.take(n8)? != Fr::MODULUS.to_bytes_le() {
-            return Err(super::ZkeyError::UnsupportedCurve);
+        let prime = header.take(n8)?;
+        if prime != C::ID.r_le() {
+            return Err(wrong(CurveId::from_r_le(prime)));
         }
         let n_witness = header.u32()? as usize;
 
         let data = file.unique_section(2)?;
         binfile::expect_records(data, n_witness, FR_BYTES, 2)?;
-        let values =
-            binfile::decode_records(data, FR_BYTES, Fr::zero(), |_, b| binfile::fr_normal(b, 2))?;
+        let values = binfile::decode_records(data, FR_BYTES, C::ScalarField::zero(), |_, b| {
+            binfile::fr_normal_of(b, 2)
+        })?;
 
         // w[0] is the constant one wire. Every QAP row and the public-input part of the
         // verifier equation assume it, so a witness that fails here is unusable and the
         // failure is far cheaper to see now than as a proof that does not verify.
-        if values.first() != Some(&Fr::ONE) {
+        if values.first() != Some(&C::ScalarField::ONE) {
             return Err(super::ZkeyError::Malformed {
                 section: 2,
                 reason: "witness[0] is not 1".into(),

@@ -188,7 +188,8 @@ fn csr_is_stable_and_reproduces_the_records() {
         (1, 0, 0, 19),
         (0, 7, 6, 23),
     ];
-    let coeffs = read_coefficients(&synthetic_section4(&records), 8, 8, &mut Keep).unwrap();
+    let coeffs =
+        read_coefficients::<Bn254, _>(&synthetic_section4(&records), 8, 8, &mut Keep).unwrap();
 
     assert_row_ptr(&coeffs, 8, &[4, 2]);
 
@@ -209,7 +210,8 @@ fn csr_is_stable_and_reproduces_the_records() {
 
     // Through a sink the same CSR lands in the sink, slot for slot.
     let mut sink = VecSink::default();
-    let kept = read_coefficients(&synthetic_section4(&records), 8, 8, &mut sink).unwrap();
+    let kept =
+        read_coefficients::<Bn254, _>(&synthetic_section4(&records), 8, 8, &mut sink).unwrap();
     for (m, (row_ptr, signal, value)) in sink.csr.unwrap().into_iter().enumerate() {
         assert!(kept.row_ptr[m].is_empty() && kept.signal[m].is_empty());
         assert!(kept.value_id[m].is_empty() && kept.values.is_empty());
@@ -244,7 +246,7 @@ fn csr_rows_keep_file_order_under_the_parallel_placement() {
             )
         })
         .collect();
-    let coeffs = read_coefficients(
+    let coeffs = read_coefficients::<Bn254, _>(
         &synthetic_section4(&records),
         n_vars as usize,
         domain,
@@ -296,7 +298,7 @@ fn csr_values_are_interned_across_chunks() {
             )
         })
         .collect();
-    let coeffs = read_coefficients(
+    let coeffs = read_coefficients::<Bn254, _>(
         &synthetic_section4(&records),
         n_vars as usize,
         domain,
@@ -317,9 +319,18 @@ fn csr_values_are_interned_across_chunks() {
 
 #[test]
 fn csr_rejects_records_outside_the_domain_or_witness() {
-    assert!(read_coefficients(&synthetic_section4(&[(0, 9, 1, 3)]), 8, 8, &mut Keep).is_err());
-    assert!(read_coefficients(&synthetic_section4(&[(0, 1, 9, 3)]), 8, 8, &mut Keep).is_err());
-    assert!(read_coefficients(&synthetic_section4(&[(2, 1, 1, 3)]), 8, 8, &mut Keep).is_err());
+    assert!(
+        read_coefficients::<Bn254, _>(&synthetic_section4(&[(0, 9, 1, 3)]), 8, 8, &mut Keep)
+            .is_err()
+    );
+    assert!(
+        read_coefficients::<Bn254, _>(&synthetic_section4(&[(0, 1, 9, 3)]), 8, 8, &mut Keep)
+            .is_err()
+    );
+    assert!(
+        read_coefficients::<Bn254, _>(&synthetic_section4(&[(2, 1, 1, 3)]), 8, 8, &mut Keep)
+            .is_err()
+    );
 }
 
 /// Rebuilds the flat `(matrix, constraint, signal, value)` list from CSR.
@@ -602,9 +613,9 @@ fn snarkjs_reference_proof_verifies_under_the_parsed_key() {
         checked.set(checked.get() + 1);
         let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
         let p = json(&proof_path);
-        let pi_a = json_g1(&p["pi_a"], "pi_a").unwrap();
-        let pi_b = json_g2(&p["pi_b"], "pi_b").unwrap();
-        let pi_c = json_g1(&p["pi_c"], "pi_c").unwrap();
+        let pi_a = json_g1::<Bn254>(&p["pi_a"], "pi_a").unwrap();
+        let pi_b = json_g2::<Bn254>(&p["pi_b"], "pi_b").unwrap();
+        let pi_c = json_g1::<Bn254>(&p["pi_c"], "pi_c").unwrap();
         let public = decimals(&json(&a.dir.join("public.json")));
 
         let mut vk_x = vk.ic[0].into_group();
@@ -934,10 +945,10 @@ fn a_lying_domain_size_is_refused_before_anything_is_allocated() {
 /// it can handle and 2^28 must be refused at load, not at prepare with "no 2n-th root".
 #[test]
 fn the_domain_size_gate_sits_at_the_largest_provable_domain() {
-    assert_eq!(MAX_LOG_DOMAIN_SIZE, 27);
-    check_domain_size(1 << 27).expect("2^27 is provable and must pass the gate");
+    assert_eq!(max_log_domain_size::<Bn254>(), 27);
+    check_domain_size::<Bn254>(1 << 27).expect("2^27 is provable and must pass the gate");
     assert!(Domain::new(2 << 27).is_ok(), "2^27 must have a 2n-th root");
-    let msg = check_domain_size(1 << 28)
+    let msg = check_domain_size::<Bn254>(1 << 28)
         .expect_err("2^28 has no 2n-th root and must be refused")
         .to_string();
     assert!(msg.contains("two-adicity"), "unhelpful error: {msg}");
@@ -946,7 +957,7 @@ fn the_domain_size_gate_sits_at_the_largest_provable_domain() {
         "2^28 must have no 2n-th root"
     );
     for bad in [0, 3, (1 << 27) + 1] {
-        check_domain_size(bad).expect_err(&format!("{bad} is not a power of two"));
+        check_domain_size::<Bn254>(bad).expect_err(&format!("{bad} is not a power of two"));
     }
 }
 

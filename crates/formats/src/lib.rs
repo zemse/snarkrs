@@ -1,4 +1,8 @@
-//! snarkjs `.zkey` (Groth16, BN254) and `.wtns` parsing.
+//! snarkjs `.zkey` (Groth16, BN254 and BLS12-381) and `.wtns` parsing.
+//!
+//! The key and witness types are generic over [`Curve`]; the unsuffixed names
+//! ([`ProvingKey`], [`VerifyingKey`], [`Coefficients`], [`wtns::Witness`]) are BN254's, and
+//! [`bls12_381`] names BLS12-381's.
 //!
 //! Section layout, from the snarkjs binfile format:
 //!   1 header (protocol id)          2 groth16 header (curve, nVars, nPublic, domainSize, alpha/beta/delta/...)
@@ -31,37 +35,50 @@ use rayon::prelude::*;
 use snarkrs_field::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Everything needed to prove, as parsed from a `.zkey`.
-pub struct ProvingKey {
+/// BLS12-381's key and witness types, named as the crate root names BN254's.
+pub mod bls12_381 {
+    use snarkrs_field::bls12_381::{Bls12_381, Fr};
+
+    pub type ProvingKey = crate::ProvingKeyOf<Bls12_381>;
+    pub type VerifyingKey = crate::VerifyingKeyOf<Bls12_381>;
+    pub type Coefficients = crate::CoefficientsOf<Fr>;
+    pub type Witness = crate::wtns::WitnessOf<Bls12_381>;
+}
+
+/// A BN254 [`ProvingKeyOf`].
+pub type ProvingKey = ProvingKeyOf<Bn254>;
+
+/// Everything needed to prove, as parsed from a `.zkey` on curve `C`.
+pub struct ProvingKeyOf<C: Curve> {
     pub n_vars: usize,
     pub n_public: usize,
     pub domain_size: usize,
-    pub alpha_g1: G1Affine,
-    pub beta_g1: G1Affine,
-    pub beta_g2: G2Affine,
-    pub delta_g1: G1Affine,
-    pub delta_g2: G2Affine,
+    pub alpha_g1: C::G1Affine,
+    pub beta_g1: C::G1Affine,
+    pub beta_g2: C::G2Affine,
+    pub delta_g1: C::G1Affine,
+    pub delta_g2: C::G2Affine,
     /// Section 5: bases for the A MSM. Length `n_vars`.
-    pub a_query: Vec<G1Affine>,
+    pub a_query: Vec<C::G1Affine>,
     /// Section 6: bases for the B-in-G1 MSM. Length `n_vars`.
-    pub b_g1_query: Vec<G1Affine>,
+    pub b_g1_query: Vec<C::G1Affine>,
     /// Section 7: bases for the B-in-G2 MSM. Length `n_vars`.
-    pub b_g2_query: Vec<G2Affine>,
+    pub b_g2_query: Vec<C::G2Affine>,
     /// Section 8: bases for the L MSM. Length `n_vars - n_public - 1`.
-    pub l_query: Vec<G1Affine>,
+    pub l_query: Vec<C::G1Affine>,
     /// Section 9: bases for the H MSM. Length `domain_size`, and all of them are used.
     /// ffjavascript's `multiExp` rejects a scalar vector shorter than the base vector, so
     /// the H MSM runs over the full section rather than `domain_size - 1` of it.
     ///
     /// A key read from gnark holds gnark's `Z` here instead; [`ProvingKey::h_basis`] says
     /// which, and so what stage 9 must pair with these bases.
-    pub h_query: Vec<G1Affine>,
+    pub h_query: Vec<C::G1Affine>,
     /// What [`ProvingKey::h_query`] is a basis for. Every zkey is
     /// [`HBasis::SnarkjsOddCoset`].
     pub h_basis: HBasis,
     /// Section 4, already sorted into CSR by constraint index. See [`Coefficients`].
-    pub coeffs: Coefficients,
-    pub vk: VerifyingKey,
+    pub coeffs: CoefficientsOf<C::ScalarField>,
+    pub vk: VerifyingKeyOf<C>,
 }
 
 /// What a key's H query is a basis for, and so what stage 9 multiplies it by. The two
@@ -137,7 +154,12 @@ impl Matrix {
 /// `signal[m][k] < n_vars`; and every `value_id[m][k] < values.len()`. The backends
 /// re-check these at prepare time with [`Coefficients::check_structure`] because a key
 /// built by hand is still reachable.
-pub struct Coefficients {
+///
+/// Over BN254's `Fr`; [`CoefficientsOf`] is the same over any scalar field.
+pub type Coefficients = CoefficientsOf<Fr>;
+
+/// [`Coefficients`] over the scalar field `F`.
+pub struct CoefficientsOf<F> {
     /// `row_ptr[m][c]..row_ptr[m][c+1]` indexes into `signal`/`value_id`, for matrix `m`,
     /// indexed by [`Matrix::index`]. Transposing them is silent and produces a proof
     /// that does not verify.
@@ -146,12 +168,12 @@ pub struct Coefficients {
     /// Nonzero `k` of matrix `m` is `values[value_id[m][k]]`.
     pub value_id: [Vec<u32>; 2],
     /// The distinct values of both matrices.
-    pub values: Vec<Fr>,
+    pub values: Vec<F>,
 }
 
-impl Coefficients {
+impl<F: PrimeField> CoefficientsOf<F> {
     /// A key built by hand, one value per nonzero, interned.
-    pub fn from_values(row_ptr: [Vec<u32>; 2], signal: [Vec<u32>; 2], value: [Vec<Fr>; 2]) -> Self {
+    pub fn from_values(row_ptr: [Vec<u32>; 2], signal: [Vec<u32>; 2], value: [Vec<F>; 2]) -> Self {
         let mut ids = std::collections::HashMap::new();
         let mut values = Vec::new();
         let value_id = value.map(|v| {
@@ -173,13 +195,13 @@ impl Coefficients {
     }
 
     /// Nonzero `k` of matrix `m`.
-    pub fn value(&self, m: usize, k: usize) -> Fr {
+    pub fn value(&self, m: usize, k: usize) -> F {
         self.values[self.value_id[m][k] as usize]
     }
 
     /// Matrix `m`'s values in nonzero order, for a backend that uploads them one per
     /// nonzero.
-    pub fn dense(&self, m: usize) -> Vec<Fr> {
+    pub fn dense(&self, m: usize) -> Vec<F> {
         self.value_id[m]
             .par_iter()
             .map(|&id| self.values[id as usize])
@@ -283,14 +305,14 @@ impl Coefficients {
 /// Each method is asked once, after the section's length has been checked against the
 /// header and before its first value is decoded, and may answer `None` to keep that
 /// section in the key as usual. What it hands out must be exactly as long as asked for.
-pub trait KeySink {
+pub trait KeySink<C: Curve = Bn254> {
     /// A G1 point as the sink stores it.
     type G1: Send;
     /// A section 4 value as the sink stores it.
     type Fr: Send;
 
-    fn g1(p: &G1Affine) -> Self::G1;
-    fn fr(v: &Fr) -> Self::Fr;
+    fn g1(p: &C::G1Affine) -> Self::G1;
+    fn fr(v: &C::ScalarField) -> Self::Fr;
 
     /// Room for the `n` points of query section `section`, and one infinity flag each.
     fn g1_section(
@@ -324,39 +346,42 @@ pub struct CsrInto<'a, T> {
 /// The sink every plain load uses: it takes nothing, so every section stays in the key.
 struct Keep;
 
-impl KeySink for Keep {
-    type G1 = G1Affine;
-    type Fr = Fr;
+impl<C: Curve> KeySink<C> for Keep {
+    type G1 = C::G1Affine;
+    type Fr = C::ScalarField;
 
-    fn g1(p: &G1Affine) -> G1Affine {
+    fn g1(p: &C::G1Affine) -> C::G1Affine {
         *p
     }
-    fn fr(v: &Fr) -> Fr {
+    fn fr(v: &C::ScalarField) -> C::ScalarField {
         *v
     }
     fn g1_section(
         &mut self,
         _: u32,
         _: usize,
-    ) -> Result<Option<PointsInto<'_, G1Affine>>, ZkeyError> {
+    ) -> Result<Option<PointsInto<'_, C::G1Affine>>, ZkeyError> {
         Ok(None)
     }
     fn coefficients(
         &mut self,
         _: usize,
         _: [usize; 2],
-    ) -> Result<Option<[CsrInto<'_, Fr>; 2]>, ZkeyError> {
+    ) -> Result<Option<[CsrInto<'_, C::ScalarField>; 2]>, ZkeyError> {
         Ok(None)
     }
 }
 
-pub struct VerifyingKey {
-    pub alpha_g1: G1Affine,
-    pub beta_g2: G2Affine,
-    pub gamma_g2: G2Affine,
-    pub delta_g2: G2Affine,
+/// A BN254 [`VerifyingKeyOf`].
+pub type VerifyingKey = VerifyingKeyOf<Bn254>;
+
+pub struct VerifyingKeyOf<C: Curve> {
+    pub alpha_g1: C::G1Affine,
+    pub beta_g2: C::G2Affine,
+    pub gamma_g2: C::G2Affine,
+    pub delta_g2: C::G2Affine,
     /// `gamma^-1 * L_i(tau) * g1` for the public inputs, length `n_public + 1`.
-    pub ic: Vec<G1Affine>,
+    pub ic: Vec<C::G1Affine>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -372,6 +397,13 @@ pub enum ZkeyError {
     UnsupportedProtocol(u32),
     #[error("unsupported curve: expected BN254")]
     UnsupportedCurve,
+    /// The file is on another curve than the one it is read as, or on none snarkrs knows
+    /// (`found` is `None`).
+    #[error("unsupported curve: expected {expected}{}", found.map_or(String::new(), |f| format!(", the file is on {f}")))]
+    WrongCurve {
+        expected: CurveId,
+        found: Option<CurveId>,
+    },
     #[error("missing section {0}")]
     MissingSection(u32),
     #[error("malformed section {section}: {reason}")]
@@ -406,7 +438,7 @@ enum Check {
     Unchecked,
 }
 
-impl ProvingKey {
+impl<C: Curve> ProvingKeyOf<C> {
     /// Parse a `.zkey` by mmap and validate it. Must not copy the point sections more than
     /// once.
     ///
@@ -467,14 +499,17 @@ impl ProvingKey {
     /// Each section the sink takes is left empty in the returned key, so that key is the
     /// header, the verifying key, the G2 query and whatever the sink declined.
     #[cfg(not(target_family = "wasm"))]
-    pub fn load_into<S: KeySink>(path: &std::path::Path, sink: &mut S) -> Result<Self, ZkeyError> {
+    pub fn load_into<S: KeySink<C>>(
+        path: &std::path::Path,
+        sink: &mut S,
+    ) -> Result<Self, ZkeyError> {
         Self::parse(BinFile::open(path, b"zkey", 2)?, Check::Full, sink)
     }
 
     /// [`ProvingKey::load_allowing_unblinded`] into a [`KeySink`], as
     /// [`ProvingKey::load_into`] is to `load`. Benchmark only, for the same reason.
     #[cfg(not(target_family = "wasm"))]
-    pub fn load_allowing_unblinded_into<S: KeySink>(
+    pub fn load_allowing_unblinded_into<S: KeySink<C>>(
         path: &std::path::Path,
         sink: &mut S,
     ) -> Result<Self, ZkeyError> {
@@ -512,7 +547,7 @@ impl ProvingKey {
 
     /// Everything after the container is opened, shared by all seven constructors so the
     /// paths cannot diverge on a single validation.
-    fn parse<S: KeySink>(file: BinFile, check: Check, sink: &mut S) -> Result<Self, ZkeyError> {
+    fn parse<S: KeySink<C>>(file: BinFile, check: Check, sink: &mut S) -> Result<Self, ZkeyError> {
         let mut s1 = Cursor::new(file.unique_section(1)?, 1);
         let protocol = s1.u32()?;
         if protocol != PROTOCOL_GROTH16 {
@@ -520,19 +555,20 @@ impl ProvingKey {
         }
 
         let mut s2 = Cursor::new(file.unique_section(2)?, 2);
-        check_modulus(&mut s2, &Fq::MODULUS.to_bytes_le())?;
-        check_modulus(&mut s2, &Fr::MODULUS.to_bytes_le())?;
+        check_modulus::<C>(&mut s2, Modulus::Q)?;
+        check_modulus::<C>(&mut s2, Modulus::R)?;
         let n_vars = s2.u32()? as usize;
         let n_public = s2.u32()? as usize;
         let domain_size = s2.u32()? as usize;
         // Order here is alpha1, beta1, beta2, gamma2, delta1, delta2. Section 2 is one
         // packed blob, so a single swapped pair shifts every later point.
-        let alpha_g1 = g1(s2.take(G1_BYTES)?)?;
-        let beta_g1 = g1(s2.take(G1_BYTES)?)?;
-        let beta_g2 = g2(s2.take(G2_BYTES)?)?;
-        let gamma_g2 = g2(s2.take(G2_BYTES)?)?;
-        let delta_g1 = g1(s2.take(G1_BYTES)?)?;
-        let delta_g2 = g2(s2.take(G2_BYTES)?)?;
+        let (g1_bytes, g2_bytes) = (2 * C::N8Q, 4 * C::N8Q);
+        let alpha_g1 = g1_of::<C>(s2.take(g1_bytes)?)?;
+        let beta_g1 = g1_of::<C>(s2.take(g1_bytes)?)?;
+        let beta_g2 = g2_of::<C>(s2.take(g2_bytes)?)?;
+        let gamma_g2 = g2_of::<C>(s2.take(g2_bytes)?)?;
+        let delta_g1 = g1_of::<C>(s2.take(g1_bytes)?)?;
+        let delta_g2 = g2_of::<C>(s2.take(g2_bytes)?)?;
         if s2.remaining() != 0 {
             return Err(ZkeyError::Malformed {
                 section: 2,
@@ -550,11 +586,11 @@ impl ProvingKey {
         // before erroring. Same class as CVE-2024-50354 in gnark.
         //
         // 1. Shape and two-adicity, see `check_domain_size`.
-        check_domain_size(domain_size)?;
+        check_domain_size::<C>(domain_size)?;
         // 2. Cross-check against the file that is actually present. Section 9 holds exactly
         //    `domain_size` G1 points, so its length refutes a lying header for the cost of
         //    a slice lookup, with nothing allocated yet.
-        expect_records(file.unique_section(9)?, domain_size, G1_BYTES, 9)?;
+        expect_records(file.unique_section(9)?, domain_size, g1_bytes, 9)?;
         // `n_public` is attacker-supplied and `+ 1` is not free. On a 32-bit `usize` - and
         // this crate is built for wasm32 - `u32::MAX + 1` wraps to 0 in release, where
         // overflow checks are off. Section 3 is then read as an empty IC, the guard below
@@ -578,40 +614,40 @@ impl ProvingKey {
 
         // Unchecked here because every IC point gets the full check further down, in both
         // modes: there are `n_public + 1` of them and the verifier depends on them.
-        let ic = read_g1_section(&file, 3, n_ic, Check::Unchecked, &mut Keep)?.points;
-        let coeffs = read_coefficients(&file.map_section(4)?, n_vars, domain_size, sink)?;
-        let a_query = read_g1_section(&file, 5, n_vars, check, sink)?;
-        let b_g1_query = read_g1_section(&file, 6, n_vars, check, sink)?;
+        let ic = read_g1_section::<C, _>(&file, 3, n_ic, Check::Unchecked, &mut Keep)?.points;
+        let coeffs = read_coefficients::<C, S>(&file.map_section(4)?, n_vars, domain_size, sink)?;
+        let a_query = read_g1_section::<C, S>(&file, 5, n_vars, check, sink)?;
+        let b_g1_query = read_g1_section::<C, S>(&file, 6, n_vars, check, sink)?;
         // The header's three G2 subgroup checks are 50 us each, so they run beside the
         // section 7 decode and are reported in the order below, after any section error.
         let (b_g2_query, (beta2, (gamma2, delta2))) = rayon::join(
-            || read_g2_section(&file, 7, n_vars, check),
+            || read_g2_section::<C>(&file, 7, n_vars, check),
             || {
                 rayon::join(
-                    || check_g2(&beta_g2, 2, "beta_g2"),
+                    || check_g2::<C>(&beta_g2, 2, "beta_g2"),
                     || {
                         rayon::join(
-                            || check_g2(&gamma_g2, 2, "gamma_g2"),
-                            || check_g2(&delta_g2, 2, "delta_g2"),
+                            || check_g2::<C>(&gamma_g2, 2, "gamma_g2"),
+                            || check_g2::<C>(&delta_g2, 2, "delta_g2"),
                         )
                     },
                 )
             },
         );
         let b_g2_query = b_g2_query?;
-        let l_query = read_g1_section(&file, 8, n_vars - n_ic, check, sink)?;
-        let h_query = read_g1_section(&file, 9, domain_size, check, sink)?;
+        let l_query = read_g1_section::<C, S>(&file, 8, n_vars - n_ic, check, sink)?;
+        let h_query = read_g1_section::<C, S>(&file, 9, domain_size, check, sink)?;
 
         // Only the O(1) points are validated on load. The query sections are millions of
         // points on a real circuit and a subgroup check each would dominate key load, so
         // they are checked in tests instead. Validating these six is still worth it: a
         // wrong offset anywhere in the header shows up here rather than as an unverifiable
         // proof twenty seconds later.
-        check_g1(&alpha_g1, 2, "alpha_g1")?;
-        check_g1(&beta_g1, 2, "beta_g1")?;
+        check_g1::<C>(&alpha_g1, 2, "alpha_g1")?;
+        check_g1::<C>(&beta_g1, 2, "beta_g1")?;
         beta2?;
         gamma2?;
-        check_g1(&delta_g1, 2, "delta_g1")?;
+        check_g1::<C>(&delta_g1, 2, "delta_g1")?;
         delta2?;
         // And none of the six may be the point at infinity. This is the gate that stops a
         // malicious key from silently switching zero knowledge off.
@@ -684,7 +720,7 @@ impl ProvingKey {
             }
         }
         for (i, p) in ic.iter().enumerate() {
-            check_g1(p, 3, &format!("ic[{i}]"))?;
+            check_g1::<C>(p, 3, &format!("ic[{i}]"))?;
         }
         if check == Check::Full && gamma_g2 == delta_g2 {
             return Err(ZkeyError::Malformed {
@@ -713,7 +749,7 @@ impl ProvingKey {
             h_query: h_query.points,
             h_basis: HBasis::SnarkjsOddCoset,
             coeffs,
-            vk: VerifyingKey {
+            vk: VerifyingKeyOf {
                 alpha_g1,
                 beta_g2,
                 gamma_g2,
@@ -724,18 +760,20 @@ impl ProvingKey {
     }
 }
 
-/// The largest `log2(domainSize)` a key can have and still be proved.
+/// The largest `log2(domainSize)` a key on `C` can have and still be proved.
 ///
 /// Every prover builds its coset shift from `Domain::new(2 * domain_size)`, because
 /// snarkjs evaluates on the odd 2n-th roots of unity. So the binding constraint is a
 /// 2n-th root, not the n-th root the NTT needs, and Fr has one only up to
-/// 2^TWO_ADICITY (28 for BN254). That leaves 2^27.
-const MAX_LOG_DOMAIN_SIZE: u32 = Fr::TWO_ADICITY - 1;
+/// 2^TWO_ADICITY (28 for BN254, 32 for BLS12-381). That leaves 2^27 and 2^31.
+fn max_log_domain_size<C: Curve>() -> u32 {
+    <C::ScalarField as FftField>::TWO_ADICITY - 1
+}
 
 /// Refuses a header `domainSize` that is not a power of two, or that no prover can handle.
 /// A larger domain has no 2n-th root of unity, so accepting it buys nothing and costs an
 /// allocation, and would only fail later at prepare with a less useful message.
-fn check_domain_size(domain_size: usize) -> Result<(), ZkeyError> {
+fn check_domain_size<C: Curve>(domain_size: usize) -> Result<(), ZkeyError> {
     if domain_size == 0 || !domain_size.is_power_of_two() {
         return Err(ZkeyError::Malformed {
             section: 2,
@@ -743,56 +781,97 @@ fn check_domain_size(domain_size: usize) -> Result<(), ZkeyError> {
         });
     }
     let log_size = domain_size.trailing_zeros();
-    if log_size > MAX_LOG_DOMAIN_SIZE {
+    let max = max_log_domain_size::<C>();
+    if log_size > max {
         return Err(ZkeyError::Malformed {
             section: 2,
             reason: format!(
-                "domain size 2^{log_size} exceeds 2^{MAX_LOG_DOMAIN_SIZE}: the prover needs a \
+                "domain size 2^{log_size} exceeds 2^{max}: the prover needs a \
                  2n-th root of unity and the two-adicity of Fr is {}",
-                Fr::TWO_ADICITY
+                <C::ScalarField as FftField>::TWO_ADICITY
             ),
         });
     }
     Ok(())
 }
 
-/// Reads `u32 n8, modulus[n8]` and rejects anything but the expected BN254 prime.
-fn check_modulus(c: &mut Cursor<'_>, want: &[u8]) -> Result<(), ZkeyError> {
-    let n8 = c.u32()? as usize;
-    if n8 != want.len() {
-        return Err(ZkeyError::UnsupportedCurve);
+/// Which modulus [`check_modulus`] reads.
+#[derive(Clone, Copy)]
+enum Modulus {
+    Q,
+    R,
+}
+
+impl Modulus {
+    /// `id`'s modulus of this kind, little-endian over its field width.
+    fn of(self, id: CurveId) -> Vec<u8> {
+        match self {
+            Modulus::Q => id.q_le(),
+            Modulus::R => id.r_le(),
+        }
     }
-    if c.take(n8)? != want {
-        return Err(ZkeyError::UnsupportedCurve);
+
+    /// The curve whose modulus of this kind `b` is, as snarkjs' `getCurveFromQ` finds it.
+    fn find(self, b: &[u8]) -> Option<CurveId> {
+        CurveId::ALL.into_iter().find(|&id| self.of(id) == b)
+    }
+}
+
+/// Reads `u32 n8, modulus[n8]` and rejects anything but `C`'s prime. A modulus of the
+/// other curve is named in the error.
+fn check_modulus<C: Curve>(c: &mut Cursor<'_>, which: Modulus) -> Result<(), ZkeyError> {
+    let want = which.of(C::ID);
+    let wrong = |found| {
+        Err(ZkeyError::WrongCurve {
+            expected: C::ID,
+            found,
+        })
+    };
+    let n8 = c.u32()? as usize;
+    // A width no curve has is refused before it is read, so a bogus one never runs the
+    // cursor off the section.
+    if n8 != want.len() {
+        let known = CurveId::ALL.iter().any(|&id| which.of(id).len() == n8);
+        return wrong(
+            known
+                .then(|| c.take(n8).ok().and_then(|b| which.find(b)))
+                .flatten(),
+        );
+    }
+    let got = c.take(n8)?;
+    if got != want {
+        return wrong(which.find(got));
     }
     Ok(())
 }
 
 /// One G1 section: its points, unless a [`KeySink`] took them, and what the infinity gate
 /// in [`ProvingKey::parse`] needs to know about them either way.
-struct G1Section {
-    points: Vec<G1Affine>,
+struct G1Section<P> {
+    points: Vec<P>,
     n: usize,
     all_infinity: bool,
 }
 
-fn read_g1_section<S: KeySink>(
+fn read_g1_section<C: Curve, S: KeySink<C>>(
     file: &BinFile,
     id: u32,
     n: usize,
     check: Check,
     sink: &mut S,
-) -> Result<G1Section, ZkeyError> {
+) -> Result<G1Section<C::G1Affine>, ZkeyError> {
     let section = file.map_section(id)?;
     let data = &*section;
-    expect_records(data, n, G1_BYTES, id)?;
+    let g1_bytes = 2 * C::N8Q;
+    expect_records(data, n, g1_bytes, id)?;
     // One pass over the mapped bytes straight into the output: the section is never
     // materialised as an intermediate buffer. The curve check rides in the same pass,
     // while the point is still in cache, which is what makes it close to free. BN254 G1
-    // has cofactor 1, so on the curve is in the subgroup.
+    // has cofactor 1, so on the curve is in the subgroup. BLS12-381's does not, and there
+    // the subgroup check is the bulk of the pass.
     let decode = |i: usize, b: &[u8]| {
-        let p = g1(b)?;
-        if check != Check::Unchecked && !valid_g1(&p) {
+        let p = g1_of::<C>(b)?;
+        if check != Check::Unchecked && !valid_g1::<C>(&p) {
             return Err(off_curve(id, i));
         }
         Ok(p)
@@ -804,15 +883,15 @@ fn read_g1_section<S: KeySink>(
         // second read could see a file someone changed after the check.
         let first_err = FirstError::default();
         let finite = data
-            .par_chunks_exact(G1_BYTES)
+            .par_chunks_exact(g1_bytes)
             .zip(points.par_iter_mut())
             .zip(infinity.par_iter_mut())
-            .with_min_len(MIN_TASK_BYTES / G1_BYTES)
+            .with_min_len(MIN_TASK_BYTES / g1_bytes)
             .enumerate()
             .map(|(i, ((b, out), inf))| {
                 let p = decode(i, b).unwrap_or_else(|e| {
                     first_err.record(i, e);
-                    G1Affine::identity()
+                    C::G1Affine::identity()
                 });
                 *out = S::g1(&p);
                 *inf = p.infinity;
@@ -826,7 +905,7 @@ fn read_g1_section<S: KeySink>(
             all_infinity: !finite,
         });
     }
-    let points = decode_records(data, G1_BYTES, G1Affine::identity(), decode)?;
+    let points = decode_records(data, g1_bytes, C::G1Affine::identity(), decode)?;
     Ok(G1Section {
         all_infinity: points.iter().all(|p| p.infinity),
         n,
@@ -834,19 +913,20 @@ fn read_g1_section<S: KeySink>(
     })
 }
 
-fn read_g2_section(
+fn read_g2_section<C: Curve>(
     file: &BinFile,
     id: u32,
     n: usize,
     check: Check,
-) -> Result<Vec<G2Affine>, ZkeyError> {
+) -> Result<Vec<C::G2Affine>, ZkeyError> {
     let section = file.map_section(id)?;
     let data = &*section;
-    expect_records(data, n, G2_BYTES, id)?;
+    let g2_bytes = 4 * C::N8Q;
+    expect_records(data, n, g2_bytes, id)?;
     // On the curve only. See `ProvingKey::load` for why the subgroup is checked on the
     // proof rather than on each of these points.
-    decode_records(data, G2_BYTES, G2Affine::identity(), |i, b| {
-        let p = g2(b)?;
+    decode_records(data, g2_bytes, C::G2Affine::identity(), |i, b| {
+        let p = g2_of::<C>(b)?;
         if check != Check::Unchecked && !p.is_on_curve() {
             return Err(off_curve(id, i));
         }
@@ -861,16 +941,16 @@ fn off_curve(section: u32, i: usize) -> ZkeyError {
     }
 }
 
-fn valid_g1(p: &G1Affine) -> bool {
+fn valid_g1<C: Curve>(p: &C::G1Affine) -> bool {
     p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve()
 }
 
-fn valid_g2(p: &G2Affine) -> bool {
+fn valid_g2<C: Curve>(p: &C::G2Affine) -> bool {
     p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve()
 }
 
-fn check_g1(p: &G1Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
-    if !valid_g1(p) {
+fn check_g1<C: Curve>(p: &C::G1Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
+    if !valid_g1::<C>(p) {
         return Err(ZkeyError::Malformed {
             section,
             reason: format!("{what} is not a valid G1 point"),
@@ -879,8 +959,8 @@ fn check_g1(p: &G1Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
     Ok(())
 }
 
-fn check_g2(p: &G2Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
-    if !valid_g2(p) {
+fn check_g2<C: Curve>(p: &C::G2Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
+    if !valid_g2::<C>(p) {
         return Err(ZkeyError::Malformed {
             section,
             reason: format!("{what} is not a valid G2 point"),
@@ -902,12 +982,12 @@ fn check_g2(p: &G2Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
 /// index, which is the order the serial placement left them in. Rows hold a handful of
 /// records, so that sort is an insertion sort. On keccak_2048's 11.9 million records the
 /// two serial passes were 38 and 45 ms.
-fn read_coefficients<S: KeySink>(
+fn read_coefficients<C: Curve, S: KeySink<C>>(
     data: &[u8],
     n_vars: usize,
     domain_size: usize,
     sink: &mut S,
-) -> Result<Coefficients, ZkeyError> {
+) -> Result<CoefficientsOf<C::ScalarField>, ZkeyError> {
     let mut c = Cursor::new(data, 4);
     let n_coefs = c.u32()? as usize;
     expect_records(&data[4..], n_coefs, COEF_RECORD, 4)?;
@@ -977,10 +1057,10 @@ fn read_coefficients<S: KeySink>(
     // decode of each value then runs in parallel per slot.
     let mut source = [vec![0u32; totals[0]], vec![0u32; totals[1]]];
 
-    let r_inv = r_inv();
+    let r_inv = r_inv_of::<C>();
     let value_of = |i: usize| {
         let off = 4 + i * COEF_RECORD + 12;
-        fr_double_montgomery(&data[off..off + FR_BYTES], &r_inv)
+        fr_double_montgomery_of::<C>(&data[off..off + FR_BYTES], &r_inv)
     };
     // The serial loop decoded values in record order, so a bad value before a bad index
     // was the error reported. Keep that order.
@@ -1063,8 +1143,8 @@ fn read_coefficients<S: KeySink>(
                     distinct
                         .par_iter()
                         .with_min_len(MIN_TASK_BYTES / FR_BYTES)
-                        .map(|b| fr_double_montgomery(&b[..], &r_inv)),
-                    Fr::zero(),
+                        .map(|b| fr_double_montgomery_of::<C>(&b[..], &r_inv)),
+                    C::ScalarField::zero(),
                 );
                 let values = match values {
                     Ok(v) => v,
@@ -1084,7 +1164,7 @@ fn read_coefficients<S: KeySink>(
                         .chain(b)
                         .with_min_len(MIN_TASK_BYTES / FR_BYTES)
                         .map(|&i| value_of(i as usize)),
-                    Fr::zero(),
+                    C::ScalarField::zero(),
                 )?;
                 let n_a = a.len() as u32;
                 let value_id = [
@@ -1100,7 +1180,7 @@ fn read_coefficients<S: KeySink>(
                 (value_id, values)
             }
         };
-        return Ok(Coefficients {
+        return Ok(CoefficientsOf {
             row_ptr,
             signal: kept,
             value_id,
@@ -1121,7 +1201,7 @@ fn read_coefficients<S: KeySink>(
         first_err.into_result()?;
         d.row_ptr.copy_from_slice(&row_ptr[m]);
     }
-    Ok(Coefficients {
+    Ok(CoefficientsOf {
         row_ptr: Default::default(),
         signal: Default::default(),
         value_id: Default::default(),
@@ -1302,7 +1382,7 @@ fn coef_indices(data: &[u8], i: usize) -> Result<(usize, usize, usize, usize), Z
     Ok((m, rd(base + 4) as usize, rd(base + 8) as usize, base + 12))
 }
 
-impl VerifyingKey {
+impl<C: Curve> VerifyingKeyOf<C> {
     /// Refuse a key that no honest setup produces and that breaks soundness. O(1), so the
     /// checked `verify` in `snarkrs-groth16` runs it on every call: the fields are `pub`, and a
     /// key built by hand or over FFI never went through a loader.
@@ -1391,13 +1471,14 @@ impl VerifyingKey {
                 )))
             }
         }
-        match v.get("curve").and_then(|c| c.as_str()) {
-            Some("bn128") => {}
-            other => {
-                return Err(ZkeyError::BadJson(format!(
-                    "curve is {other:?}, expected bn128"
-                )))
-            }
+        // snarkjs names the curve as `getCurveFromName` folds it, so BN254's key may say
+        // bn128, bn254 or altbn128; the message keeps the name it writes.
+        let curve = v.get("curve").and_then(|c| c.as_str());
+        if curve.and_then(CurveId::from_snarkjs_name) != Some(C::ID) {
+            return Err(ZkeyError::BadJson(format!(
+                "curve is {curve:?}, expected {}",
+                C::ID.snarkjs_name()
+            )));
         }
 
         let ic_json = v
@@ -1425,14 +1506,14 @@ impl VerifyingKey {
 
         let mut ic = Vec::with_capacity(ic_json.len());
         for (i, p) in ic_json.iter().enumerate() {
-            ic.push(json_g1(p, &format!("IC[{i}]"))?);
+            ic.push(json_g1::<C>(p, &format!("IC[{i}]"))?);
         }
 
         Ok(Self {
-            alpha_g1: json_g1(field(&v, "vk_alpha_1")?, "vk_alpha_1")?,
-            beta_g2: json_g2(field(&v, "vk_beta_2")?, "vk_beta_2")?,
-            gamma_g2: json_g2(field(&v, "vk_gamma_2")?, "vk_gamma_2")?,
-            delta_g2: json_g2(field(&v, "vk_delta_2")?, "vk_delta_2")?,
+            alpha_g1: json_g1::<C>(field(&v, "vk_alpha_1")?, "vk_alpha_1")?,
+            beta_g2: json_g2::<C>(field(&v, "vk_beta_2")?, "vk_beta_2")?,
+            gamma_g2: json_g2::<C>(field(&v, "vk_gamma_2")?, "vk_gamma_2")?,
+            delta_g2: json_g2::<C>(field(&v, "vk_delta_2")?, "vk_delta_2")?,
             ic,
         })
     }
@@ -1444,41 +1525,48 @@ fn field<'a>(v: &'a serde_json::Value, key: &str) -> Result<&'a serde_json::Valu
 }
 
 /// A decimal string in *ordinary* form, the opposite convention to the binary sections.
-fn json_fq(v: &serde_json::Value, what: &str) -> Result<Fq, ZkeyError> {
+fn json_fq<C: Curve>(v: &serde_json::Value, what: &str) -> Result<C::BaseField, ZkeyError> {
     let s = v
         .as_str()
         .ok_or_else(|| ZkeyError::BadJson(format!("{what} is not a string")))?;
     let n: num_bigint::BigUint = s
         .parse()
         .map_err(|_| ZkeyError::BadJson(format!("{what} is not a decimal integer: {s:?}")))?;
-    let bi = ark_ff::BigInt::<4>::try_from(n)
-        .map_err(|_| ZkeyError::BadJson(format!("{what} does not fit in 256 bits")))?;
-    Fq::from_bigint(bi).ok_or_else(|| {
-        ZkeyError::BadJson(format!("{what} is not below the base field modulus: {s}"))
-    })
+    let bits = 8 * C::N8Q as u64;
+    if n.bits() > bits {
+        return Err(ZkeyError::BadJson(format!(
+            "{what} does not fit in {bits} bits"
+        )));
+    }
+    if n >= <C::BaseField as PrimeField>::MODULUS.into() {
+        return Err(ZkeyError::BadJson(format!(
+            "{what} is not below the base field modulus: {s}"
+        )));
+    }
+    Ok(C::BaseField::from(n))
 }
 
 /// snarkjs emits G1 as projective `[x, y, z]`. The z is not decoration: `[0, 1, 0]` is
 /// how it writes the point at infinity, so ignoring z would turn infinity into a bogus
 /// affine `(0, 1)`.
-fn json_g1(v: &serde_json::Value, what: &str) -> Result<G1Affine, ZkeyError> {
+fn json_g1<C: Curve>(v: &serde_json::Value, what: &str) -> Result<C::G1Affine, ZkeyError> {
     let a = v
         .as_array()
         .filter(|a| a.len() == 3)
         .ok_or_else(|| ZkeyError::BadJson(format!("{what} is not a 3-element array")))?;
-    let x = json_fq(&a[0], what)?;
-    let y = json_fq(&a[1], what)?;
-    let z = json_fq(&a[2], what)?;
+    let x = json_fq::<C>(&a[0], what)?;
+    let y = json_fq::<C>(&a[1], what)?;
+    let z = json_fq::<C>(&a[2], what)?;
     if z.is_zero() {
-        return Ok(G1Affine::identity());
+        return Ok(C::G1Affine::identity());
     }
-    if z != Fq::ONE {
+    if z != C::BaseField::ONE {
         return Err(ZkeyError::BadJson(format!(
             "{what} has z = {z}, expected 1 or 0"
         )));
     }
-    let p = G1Affine::new_unchecked(x, y);
-    if !valid_g1(&p) {
+    let p = C::G1Affine::new_unchecked(x, y);
+    if !valid_g1::<C>(&p) {
         return Err(ZkeyError::BadJson(format!(
             "{what} is not a valid G1 point"
         )));
@@ -1487,31 +1575,34 @@ fn json_g1(v: &serde_json::Value, what: &str) -> Result<G1Affine, ZkeyError> {
 }
 
 /// `[[x0, x1], [y0, y1], [z0, z1]]`, with the `Fq2` components in `c0, c1` order.
-fn json_g2(v: &serde_json::Value, what: &str) -> Result<G2Affine, ZkeyError> {
+fn json_g2<C: Curve>(v: &serde_json::Value, what: &str) -> Result<C::G2Affine, ZkeyError> {
     let a = v
         .as_array()
         .filter(|a| a.len() == 3)
         .ok_or_else(|| ZkeyError::BadJson(format!("{what} is not a 3-element array")))?;
-    let comp = |i: usize| -> Result<Fq2, ZkeyError> {
+    let comp = |i: usize| -> Result<ark_ff::Fp2<C::Fq2Config>, ZkeyError> {
         let c = a[i]
             .as_array()
             .filter(|c| c.len() == 2)
             .ok_or_else(|| ZkeyError::BadJson(format!("{what}[{i}] is not a 2-element array")))?;
-        Ok(Fq2::new(json_fq(&c[0], what)?, json_fq(&c[1], what)?))
+        Ok(ark_ff::Fp2::new(
+            json_fq::<C>(&c[0], what)?,
+            json_fq::<C>(&c[1], what)?,
+        ))
     };
     let x = comp(0)?;
     let y = comp(1)?;
     let z = comp(2)?;
     if z.is_zero() {
-        return Ok(G2Affine::identity());
+        return Ok(C::G2Affine::identity());
     }
-    if z != Fq2::ONE {
+    if !z.is_one() {
         return Err(ZkeyError::BadJson(format!(
             "{what} has z = {z}, expected [1, 0] or [0, 0]"
         )));
     }
-    let p = G2Affine::new_unchecked(x, y);
-    if !valid_g2(&p) {
+    let p = C::G2Affine::new_unchecked(x, y);
+    if !valid_g2::<C>(&p) {
         return Err(ZkeyError::BadJson(format!(
             "{what} is not a valid G2 point"
         )));

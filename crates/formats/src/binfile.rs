@@ -540,6 +540,79 @@ pub fn g2(b: &[u8]) -> Result<G2Affine, ZkeyError> {
     })
 }
 
+/// [`fq`] on any curve: `C::N8Q` bytes of Montgomery limbs.
+///
+/// # Panics
+///
+/// Panics unless `b` is at least `C::N8Q` long.
+#[inline(always)]
+pub fn fq_of<C: Curve>(b: &[u8]) -> Result<C::BaseField, ZkeyError> {
+    C::fq_from_montgomery_le(b).ok_or(ZkeyError::NonCanonical("base field"))
+}
+
+/// [`fr_normal`] over any prime field of up to `8 * limbs` bytes.
+pub fn fr_normal_of<F: PrimeField>(b: &[u8], section: u32) -> Result<F, ZkeyError> {
+    let mut limbs = F::BigInt::default();
+    for (i, limb) in limbs.as_mut().iter_mut().enumerate() {
+        *limb = u64_at(b, i * 8);
+    }
+    F::from_bigint(limbs).ok_or_else(|| ZkeyError::Malformed {
+        section,
+        reason: "field element is not below the scalar modulus".into(),
+    })
+}
+
+/// [`fr_double_montgomery`] on any curve.
+#[inline(always)]
+pub fn fr_double_montgomery_of<C: Curve>(
+    b: &[u8],
+    r_inv: &C::ScalarField,
+) -> Result<C::ScalarField, ZkeyError> {
+    let v = C::fr_from_montgomery_le(b).ok_or(ZkeyError::NonCanonical("scalar field"))?;
+    Ok(v * r_inv)
+}
+
+/// [`r_inv`] on any curve.
+pub fn r_inv_of<C: Curve>() -> C::ScalarField {
+    let mut one = vec![0u8; C::N8R];
+    one[0] = 1;
+    C::fr_from_montgomery_le(&one).expect("1 is below the modulus")
+}
+
+/// [`g1`] on any curve: `2 * C::N8Q` bytes, `(0, 0)` for the point at infinity.
+///
+/// # Panics
+///
+/// Panics unless `b` is at least `2 * C::N8Q` long.
+#[inline(always)]
+pub fn g1_of<C: Curve>(b: &[u8]) -> Result<C::G1Affine, ZkeyError> {
+    let n = C::N8Q;
+    let x = fq_of::<C>(&b[..n])?;
+    let y = fq_of::<C>(&b[n..2 * n])?;
+    Ok(if x.is_zero() && y.is_zero() {
+        C::G1Affine::identity()
+    } else {
+        C::G1Affine::new_unchecked(x, y)
+    })
+}
+
+/// [`g2`] on any curve: `4 * C::N8Q` bytes, each `Fq2` coordinate `c0` then `c1`.
+///
+/// # Panics
+///
+/// Panics unless `b` is at least `4 * C::N8Q` long.
+#[inline(always)]
+pub fn g2_of<C: Curve>(b: &[u8]) -> Result<C::G2Affine, ZkeyError> {
+    let n = C::N8Q;
+    let x = ark_ff::Fp2::new(fq_of::<C>(&b[..n])?, fq_of::<C>(&b[n..2 * n])?);
+    let y = ark_ff::Fp2::new(fq_of::<C>(&b[2 * n..3 * n])?, fq_of::<C>(&b[3 * n..4 * n])?);
+    Ok(if x.is_zero() && y.is_zero() {
+        C::G2Affine::identity()
+    } else {
+        C::G2Affine::new_unchecked(x, y)
+    })
+}
+
 /// Checks a section holds exactly `n` records of `stride` bytes. Getting this wrong is
 /// how an off-by-one in one section quietly shifts every later one.
 pub fn expect_records(data: &[u8], n: usize, stride: usize, section: u32) -> Result<(), ZkeyError> {

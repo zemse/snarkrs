@@ -44,7 +44,7 @@ use std::path::Path;
 use num_bigint::BigUint;
 use snarkrs_field::*;
 
-use crate::binfile::{self, BinFile, Cursor, FQ_BYTES, G1_BYTES, G2_BYTES};
+use crate::binfile::{self, BinFile, Cursor};
 use crate::json_out::JsonWriter;
 use crate::ZkeyError;
 
@@ -74,18 +74,33 @@ fn write_zkey<W: Write>(file: &BinFile, w: &mut JsonWriter<W>) -> Result<(), Zke
 
     let mut s2 = Cursor::new(file.unique_section(2)?, 2);
     let n8q = s2.u32()?;
-    let q = BigUint::from_bytes_le(s2.take(n8q as usize)?);
+    let q_le = s2.take(n8q as usize)?;
     let n8r = s2.u32()?;
-    let r = BigUint::from_bytes_le(s2.take(n8r as usize)?);
-    // Every coordinate below is decoded out of BN254's Montgomery form, which only means
-    // anything if the file is on BN254. snarkjs would pick another curve here.
-    if n8q as usize != FQ_BYTES
-        || n8r as usize != FQ_BYTES
-        || q != BigUint::from(Fq::MODULUS)
-        || r != BigUint::from(Fr::MODULUS)
-    {
-        return Err(ZkeyError::UnsupportedCurve);
+    let r_le = s2.take(n8r as usize)?;
+    // Every coordinate below is decoded out of the Montgomery form of the curve the moduli
+    // name, as snarkjs' `getCurveFromQ` picks it.
+    match (CurveId::from_q_le(q_le), CurveId::from_r_le(r_le)) {
+        (Some(CurveId::Bn254), Some(CurveId::Bn254)) => {
+            write_zkey_on::<Bn254, W>(file, w, s2, n8q, q_le, n8r, r_le)
+        }
+        (Some(CurveId::Bls12_381), Some(CurveId::Bls12_381)) => {
+            write_zkey_on::<bls12_381::Bls12_381, W>(file, w, s2, n8q, q_le, n8r, r_le)
+        }
+        _ => Err(ZkeyError::UnsupportedCurve),
     }
+}
+
+fn write_zkey_on<C: Curve, W: Write>(
+    file: &BinFile,
+    w: &mut JsonWriter<W>,
+    mut s2: Cursor<'_>,
+    n8q: u32,
+    q_le: &[u8],
+    n8r: u32,
+    r_le: &[u8],
+) -> Result<(), ZkeyError> {
+    let (q, r) = (BigUint::from_bytes_le(q_le), BigUint::from_bytes_le(r_le));
+    let (g1_bytes, g2_bytes) = (2 * C::N8Q, 4 * C::N8Q);
     let n_vars = s2.u32()?;
     let n_public = s2.u32()?;
     let domain_size = s2.u32()?;
@@ -110,29 +125,29 @@ fn write_zkey<W: Write>(file: &BinFile, w: &mut JsonWriter<W>) -> Result<(), Zke
     ] {
         w.key(name)?;
         if g2 {
-            g2_object(w, s2.take(G2_BYTES)?)?;
+            g2_object::<C, W>(w, s2.take(g2_bytes)?)?;
         } else {
-            g1_object(w, s2.take(G1_BYTES)?)?;
+            g1_object::<C, W>(w, s2.take(g1_bytes)?)?;
         }
     }
     trailing(&s2, 2)?;
 
     let n_ic = n_public as usize + 1;
     w.key("IC")?;
-    g1_section(w, file, 3, 0, n_ic)?;
+    g1_section::<C, W>(w, file, 3, 0, n_ic)?;
 
     let s4 = file.unique_section(4)?;
     let mut c4 = Cursor::new(s4, 4);
     let n_coefs = c4.u32()? as usize;
     binfile::expect_records(&s4[4..], n_coefs, 12 + n8r as usize, 4)?;
-    let r_inv2 = binfile::r_inv().square();
+    let r_inv2 = binfile::r_inv_of::<C>().square();
     w.key("ccoefs")?;
     w.begin_array()?;
     for _ in 0..n_coefs {
         let matrix = c4.u32()?;
         let constraint = c4.u32()?;
         let signal = c4.u32()?;
-        let value = Fr::from_le_bytes_mod_order(c4.take(n8r as usize)?) * r_inv2;
+        let value = C::ScalarField::from_le_bytes_mod_order(c4.take(n8r as usize)?) * r_inv2;
         w.begin_object()?;
         w.field_raw("matrix", &matrix.to_string())?;
         w.field_raw("constraint", &constraint.to_string())?;
@@ -144,23 +159,23 @@ fn write_zkey<W: Write>(file: &BinFile, w: &mut JsonWriter<W>) -> Result<(), Zke
 
     let n_vars = n_vars as usize;
     w.key("A")?;
-    g1_section(w, file, 5, 0, n_vars)?;
+    g1_section::<C, W>(w, file, 5, 0, n_vars)?;
     w.key("B1")?;
-    g1_section(w, file, 6, 0, n_vars)?;
+    g1_section::<C, W>(w, file, 6, 0, n_vars)?;
     w.key("B2")?;
     let s7 = file.unique_section(7)?;
-    binfile::expect_records(s7, n_vars, G2_BYTES, 7)?;
+    binfile::expect_records(s7, n_vars, g2_bytes, 7)?;
     w.begin_array()?;
-    for p in s7.as_chunks::<G2_BYTES>().0 {
-        g2_object(w, p)?;
+    for p in s7.chunks_exact(g2_bytes) {
+        g2_object::<C, W>(w, p)?;
     }
     w.end()?;
     // `for (i = nPublic+1; i < nVars; i++) C[i] = ...`: the leading holes are real array
     // slots, and a key with `nVars <= nPublic` gets an empty array, not a negative count.
     w.key("C")?;
-    g1_section(w, file, 8, n_ic, n_vars.saturating_sub(n_ic))?;
+    g1_section::<C, W>(w, file, 8, n_ic, n_vars.saturating_sub(n_ic))?;
     w.key("hExps")?;
-    g1_section(w, file, 9, 0, domain_size as usize)?;
+    g1_section::<C, W>(w, file, 9, 0, domain_size as usize)?;
     w.end()?;
     Ok(())
 }
@@ -215,7 +230,7 @@ fn trailing(cur: &Cursor, section: u32) -> Result<(), ZkeyError> {
 }
 
 /// `n` G1 points of section `id` as an array, preceded by `holes` nulls.
-fn g1_section<W: Write>(
+fn g1_section<C: Curve, W: Write>(
     w: &mut JsonWriter<W>,
     file: &BinFile,
     id: u32,
@@ -223,33 +238,38 @@ fn g1_section<W: Write>(
     n: usize,
 ) -> Result<(), ZkeyError> {
     let data = file.unique_section(id)?;
-    binfile::expect_records(data, n, G1_BYTES, id)?;
+    let g1_bytes = 2 * C::N8Q;
+    binfile::expect_records(data, n, g1_bytes, id)?;
     w.begin_array()?;
     for _ in 0..holes {
         w.raw("null")?;
     }
-    for p in data.as_chunks::<G1_BYTES>().0 {
-        g1_object(w, p)?;
+    for p in data.chunks_exact(g1_bytes) {
+        g1_object::<C, W>(w, p)?;
     }
     w.end()?;
     Ok(())
 }
 
 /// One coordinate out of Montgomery, as a decimal string.
-fn fq_dec(b: &[u8]) -> Result<String, ZkeyError> {
-    Ok(binfile::fq(b)?.into_bigint().to_string())
+fn fq_dec<C: Curve>(b: &[u8]) -> Result<String, ZkeyError> {
+    Ok(binfile::fq_of::<C>(b)?.into_bigint().to_string())
 }
 
 /// `G1.toObject` (`wasm_curve.js:338-355`) of a stored LEM point.
-pub(crate) fn g1_object<W: Write>(w: &mut JsonWriter<W>, b: &[u8]) -> Result<(), ZkeyError> {
+pub(crate) fn g1_object<C: Curve, W: Write>(
+    w: &mut JsonWriter<W>,
+    b: &[u8],
+) -> Result<(), ZkeyError> {
+    let n = C::N8Q;
     w.begin_array()?;
-    if b[..G1_BYTES].iter().all(|&x| x == 0) {
+    if b[..2 * n].iter().all(|&x| x == 0) {
         for c in ["0", "1", "0"] {
             w.string(c)?;
         }
     } else {
-        w.string(&fq_dec(&b[..FQ_BYTES])?)?;
-        w.string(&fq_dec(&b[FQ_BYTES..G1_BYTES])?)?;
+        w.string(&fq_dec::<C>(&b[..n])?)?;
+        w.string(&fq_dec::<C>(&b[n..2 * n])?)?;
         w.string("1")?;
     }
     w.end()?;
@@ -257,9 +277,13 @@ pub(crate) fn g1_object<W: Write>(w: &mut JsonWriter<W>, b: &[u8]) -> Result<(),
 }
 
 /// `G2.toObject` of a stored LEM point: three `Fq2` pairs, `c0` first.
-pub(crate) fn g2_object<W: Write>(w: &mut JsonWriter<W>, b: &[u8]) -> Result<(), ZkeyError> {
+pub(crate) fn g2_object<C: Curve, W: Write>(
+    w: &mut JsonWriter<W>,
+    b: &[u8],
+) -> Result<(), ZkeyError> {
+    let n = C::N8Q;
     w.begin_array()?;
-    if b[..G2_BYTES].iter().all(|&x| x == 0) {
+    if b[..4 * n].iter().all(|&x| x == 0) {
         for pair in [["0", "0"], ["1", "0"], ["0", "0"]] {
             w.begin_array()?;
             for c in pair {
@@ -271,8 +295,8 @@ pub(crate) fn g2_object<W: Write>(w: &mut JsonWriter<W>, b: &[u8]) -> Result<(),
         for coord in 0..2 {
             w.begin_array()?;
             for half in 0..2 {
-                let at = (coord * 2 + half) * FQ_BYTES;
-                w.string(&fq_dec(&b[at..at + FQ_BYTES])?)?;
+                let at = (coord * 2 + half) * n;
+                w.string(&fq_dec::<C>(&b[at..at + n])?)?;
             }
             w.end()?;
         }
