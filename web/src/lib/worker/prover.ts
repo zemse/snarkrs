@@ -18,7 +18,7 @@
 /// its own `ok` field overwrote the envelope's: `verify` reporting a good proof came out as
 /// a rejected promise. Nesting makes the collision impossible rather than documented.
 
-import { PKG_VERSION } from '../pkg-version';
+import { PKG_BLS_VERSION, PKG_VERSION } from '../pkg-version';
 
 type Wasm = {
   default: (m?: unknown) => Promise<unknown>;
@@ -52,8 +52,38 @@ type Wasm = {
   wasm_memory_bytes: () => number;
 };
 
+/// The second package, `static/pkg/bls12381`: the BN254 exports above plus the `bls_*`
+/// ones. Loaded the first time a BLS12-381 key arrives, so a BN254-only run never fetches it.
+type BlsWasm = {
+  default: (m?: unknown) => Promise<unknown>;
+  start: () => void;
+  zkey_curve: (head: Uint8Array) => string;
+  bls_create_prover: (profile?: string) => Promise<void>;
+  bls_alloc: (n: number) => number;
+  bls_free: (p: number, n: number) => void;
+  bls_zkey_take: (p: number, n: number) => void;
+  bls_wtns_take: (p: number, n: number) => void;
+  bls_prepare: () => Promise<string>;
+  bls_prove: () => Promise<string>;
+  bls_prove_trace: () => Promise<string>;
+  bls_selftest: (random?: number) => Promise<string>;
+  bls_verify: (vkey: string, pub: string, proof: string) => boolean;
+  bls_unload: () => void;
+  wasm_memory: () => WebAssembly.Memory;
+  wasm_memory_bytes: () => number;
+};
+
+type Curve = 'bn128' | 'bls12381';
+
 let wasm: Wasm | null = null;
 let ready = false;
+let blsWasm: BlsWasm | null = null;
+/// Where `init` found the packages and the profile it opened the device at, for the BLS
+/// package's own device.
+let pkgBase = '';
+let deviceProfile = 'auto';
+/// The curve of the key loaded last. Every call after `load` goes to its package.
+let curve: Curve = 'bn128';
 /// The raw zkey, kept only in trace mode. See the `load` handler.
 let traceZkey: Uint8Array | null = null;
 
@@ -61,6 +91,60 @@ function w(): Wasm {
   if (!wasm || !ready) throw new Error('the prover worker is not initialised');
   return wasm;
 }
+
+function bls(): BlsWasm {
+  if (!blsWasm) throw new Error('the BLS12-381 package is not loaded');
+  return blsWasm;
+}
+
+/// The package the loaded key belongs to, for what both packages export alike.
+const active = (): { wasm_memory: () => WebAssembly.Memory; wasm_memory_bytes: () => number } =>
+  curve === 'bls12381' ? bls() : w();
+
+async function ensureBls(): Promise<BlsWasm> {
+  if (blsWasm) return blsWasm;
+  // Versioned for the same reason as the BN254 package in `init`.
+  const v = `?v=${PKG_BLS_VERSION}`;
+  const mod = (await import(
+    /* @vite-ignore */ `${pkgBase}/bls12381/snarkrs_web.js${v}`
+  )) as BlsWasm;
+  await mod.default({ module_or_path: `${pkgBase}/bls12381/snarkrs_web_bg.wasm${v}` });
+  mod.start();
+  await mod.bls_create_prover(deviceProfile);
+  blsWasm = mod;
+  return mod;
+}
+
+/// The curve of a zkey from its first bytes: `n8q` at the head of section 2, 32 for BN254
+/// and 48 for BLS12-381, as snarkjs' `getCurveFromQ` tells them apart. `null` while `head`
+/// is too short to say; `q` itself is checked by the package that parses the key.
+export function zkeyCurve(head: Uint8Array): Curve | null {
+  const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  if (head.length < 12) return null;
+  if (String.fromCharCode(...head.subarray(0, 4)) !== 'zkey') {
+    throw new Error('not a zkey: the magic is not "zkey"');
+  }
+  const sections = dv.getUint32(8, true);
+  let at = 12;
+  for (let i = 0; i < sections; i++) {
+    if (at + 12 > head.length) return null;
+    const type = dv.getUint32(at, true);
+    const size = Number(dv.getBigUint64(at + 4, true));
+    at += 12;
+    if (type === 2) {
+      if (at + 4 > head.length) return null;
+      const n8q = dv.getUint32(at, true);
+      if (at + 4 + n8q > head.length) return null;
+      if (n8q === 32) return 'bn128';
+      if (n8q === 48) return 'bls12381';
+      throw new Error(`zkey: n8q is ${n8q}, neither BN254's 32 nor BLS12-381's 48`);
+    }
+    at += size;
+  }
+  throw new Error('zkey: no section 2');
+}
+
+type Sink = { alloc: (n: number) => number; free: (p: number, n: number) => void };
 
 /// Streams a URL straight into wasm linear memory and returns the pointer.
 ///
@@ -78,9 +162,12 @@ function w(): Wasm {
 ///    parse somewhere in the middle with nothing pointing at the cause. Nothing in this loop
 ///    allocates today; the view is rebuilt anyway, because "nothing allocates today" is not
 ///    a property anyone will re-check.
+///
+/// The sink is picked from the body's first bytes (`pick` returns `null` for "more"), which
+/// is how a zkey chooses its package before anything is allocated in either.
 async function streamInto(
   url: string,
-  alloc: (n: number) => number,
+  pick: (head: Uint8Array) => Promise<Sink | null>,
   onProgress: (done: number, total: number) => void
 ) {
   const t0 = performance.now();
@@ -106,7 +193,29 @@ async function streamInto(
     throw new Error(`${url}: no content-length, so the size cannot be reserved up front`);
   }
 
-  const ptr = alloc(len);
+  // The first chunks are held in JS until `pick` has seen enough of them; a few KiB at most.
+  const reader = r.body!.getReader();
+  const early: Uint8Array[] = [];
+  let head = new Uint8Array(0);
+  let sink: Sink | null = null;
+  let ended = false;
+  while (!sink) {
+    const { done, value } = await reader.read();
+    ended = done;
+    if (value) {
+      early.push(value);
+      const grown = new Uint8Array(head.length + value.length);
+      grown.set(head);
+      grown.set(value, head.length);
+      head = grown;
+    }
+    sink = await pick(head);
+    if (!sink && (done || head.length >= 1 << 20)) {
+      throw new Error(`${url}: could not tell which prover this file is for from its head`);
+    }
+  }
+
+  const ptr = sink.alloc(len);
   // 0 is `zkey_alloc`/`wtns_alloc` saying it could not reserve the bytes. It is a returned
   // value and not an abort because the alternative on a phone that is out of memory is the
   // worker dying with a bare `RuntimeError: unreachable`; see `alloc` in wasm.rs.
@@ -114,21 +223,24 @@ async function streamInto(
     throw new Error(`${url}: could not reserve ${len} bytes of wasm memory to stream it into`);
   }
   try {
-    const reader = r.body!.getReader();
     let off = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    const put = (value: Uint8Array) => {
       if (off + value.length > len) {
         throw new Error(`${url}: body is longer than the ${len} bytes it declared`);
       }
-      new Uint8Array(w().wasm_memory().buffer, ptr, len).set(value, off);
+      new Uint8Array(active().wasm_memory().buffer, ptr, len).set(value, off);
       off += value.length;
       onProgress(off, len);
+    };
+    for (const value of early) put(value);
+    while (!ended) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      put(value);
     }
     if (off !== len) throw new Error(`${url}: got ${off} bytes, content-length said ${len}`);
   } catch (e) {
-    w().bytes_free(ptr, len);
+    sink.free(ptr, len);
     throw e;
   }
   return { ptr, len, ms: performance.now() - t0 };
@@ -143,7 +255,7 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// (building its BN254 module with wasmbuilder, then compiling it again inside every
   /// worker it spawns) and it is not in snarkjs' number either.
   async init({
-    pkgBase,
+    pkgBase: pkgBase_,
     profile,
     reduceTg,
     msmC,
@@ -154,6 +266,8 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
     mulSmallBody
   }) {
     const t0 = performance.now();
+    pkgBase = pkgBase_;
+    deviceProfile = profile ?? 'auto';
     // A variable URL, so Vite leaves it alone. static/pkg is produced by
     // scripts/build-wasm.sh and is not part of the module graph.
     //
@@ -164,8 +278,8 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
     // the glue resolves it against its own module URL, and that resolution drops the query,
     // so leaving it implicit would version the glue and pin the wasm.
     const v = `?v=${PKG_VERSION}`;
-    const mod = (await import(/* @vite-ignore */ `${pkgBase}/snarkrs_web.js${v}`)) as Wasm;
-    await mod.default({ module_or_path: `${pkgBase}/snarkrs_web_bg.wasm${v}` });
+    const mod = (await import(/* @vite-ignore */ `${pkgBase_}/snarkrs_web.js${v}`)) as Wasm;
+    await mod.default({ module_or_path: `${pkgBase_}/snarkrs_web_bg.wasm${v}` });
     mod.start();
     // Before create_prover, which is where the pipelines are compiled. See `set_reduce_tg`
     // in crates/wgpu/src/wasm.rs.
@@ -197,22 +311,47 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// Returns the raw bytes as well, because snarkjs needs the same two files and downloading
   /// them twice would be both slow and a different test. They leave wasm as a copy; that is
   /// unavoidable, since snarkjs cannot read another module's linear memory.
+  ///
+  /// The key's head picks the package: BN254 keys go to the package `init` loaded, BLS12-381
+  /// keys to the second one, loaded and given its own device the first time one arrives.
   async load({ base, name, keepZkey }, emit) {
     const t0 = performance.now();
-    const z = await streamInto(`${base}/${name}/circuit.zkey`, w().zkey_alloc, (d, t) =>
-      emit({ file: 'zkey', done: d, total: t })
+    const z = await streamInto(
+      `${base}/${name}/circuit.zkey`,
+      async (head) => {
+        const c = zkeyCurve(head);
+        if (!c) return null;
+        if (c === 'bls12381') {
+          const named = (await ensureBls()).zkey_curve(head);
+          if (named !== c) throw new Error(`${name}: n8q is BLS12-381's but q is ${named}'s`);
+        }
+        curve = c;
+        return c === 'bls12381'
+          ? { alloc: bls().bls_alloc, free: bls().bls_free }
+          : { alloc: w().zkey_alloc, free: w().bytes_free };
+      },
+      (d, t) => emit({ file: 'zkey', done: d, total: t })
     );
     // Copied out before `zkey_take` consumes the allocation. snarkjs gets this array.
-    const zkeyBytes = new Uint8Array(new Uint8Array(w().wasm_memory().buffer, z.ptr, z.len));
+    const zkeyBytes = new Uint8Array(new Uint8Array(active().wasm_memory().buffer, z.ptr, z.len));
     const tz = performance.now();
-    w().zkey_take(z.ptr, z.len);
+    if (curve === 'bls12381') bls().bls_zkey_take(z.ptr, z.len);
+    else w().zkey_take(z.ptr, z.len);
     const zkeyParseMs = performance.now() - tz;
 
-    const wt = await streamInto(`${base}/${name}/circuit.wtns`, w().wtns_alloc, (d, t) =>
-      emit({ file: 'wtns', done: d, total: t })
+    const wt = await streamInto(
+      `${base}/${name}/circuit.wtns`,
+      async () =>
+        curve === 'bls12381'
+          ? { alloc: bls().bls_alloc, free: bls().bls_free }
+          : { alloc: w().wtns_alloc, free: w().bytes_free },
+      (d, t) => emit({ file: 'wtns', done: d, total: t })
     );
-    const wtnsBytes = new Uint8Array(new Uint8Array(w().wasm_memory().buffer, wt.ptr, wt.len));
-    w().wtns_take(wt.ptr, wt.len);
+    const wtnsBytes = new Uint8Array(
+      new Uint8Array(active().wasm_memory().buffer, wt.ptr, wt.len)
+    );
+    if (curve === 'bls12381') bls().bls_wtns_take(wt.ptr, wt.len);
+    else w().wtns_take(wt.ptr, wt.len);
 
     // Small enough to keep as JSON. The vkey is what both provers get verified against.
     const [vkey, publicSignals] = await Promise.all(
@@ -241,7 +380,8 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
       downloadMs: z.ms + wt.ms,
       downloadedBytes: z.len + wt.len,
       totalMs: performance.now() - t0,
-      memBytes: w().wasm_memory_bytes()
+      curve,
+      memBytes: active().wasm_memory_bytes()
     };
   },
 
@@ -249,13 +389,30 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// has no equivalent of, so it is reported on its own line and never folded into a proof.
   async prepare() {
     const t0 = performance.now();
-    const r = JSON.parse(await w().prepare());
+    const r = JSON.parse(curve === 'bls12381' ? await bls().bls_prepare() : await w().prepare());
     return { ...r, wallMs: performance.now() - t0 };
   },
 
   async prove({ constantWork = false }) {
     if (typeof constantWork !== 'boolean') throw new Error('constantWork must be a boolean');
     const t0 = performance.now();
+    if (curve === 'bls12381') {
+      if (constantWork) throw new Error('constant work is not implemented on BLS12-381');
+      // Into the BN254 reply's shape, so the page reads either the same way.
+      const b = JSON.parse(await bls().bls_prove());
+      return {
+        proof: b.proof,
+        publicSignals: b.public,
+        timings: {
+          ntt_us: b.ntt_ms * 1e3,
+          msm_us: b.msm_ms * 1e3,
+          verify_us: b.verify_ms * 1e3,
+          total_us: b.total_ms * 1e3
+        },
+        wallMs: performance.now() - t0,
+        constantWork
+      };
+    }
     const r = JSON.parse(await w().prove(constantWork));
     return { ...r, wallMs: performance.now() - t0, constantWork };
   },
@@ -263,6 +420,7 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// Stages 0 to 4 and stop. See `prove_h_only` in crates/wgpu/src/wasm.rs: it splits a
   /// proof in half so a device lost part way through one can be blamed on a half.
   async prove_h_only() {
+    if (curve === 'bls12381') throw new Error('prove_h_only is BN254 only');
     const t0 = performance.now();
     const r = JSON.parse(await w().prove_h_only());
     return { ...r, wallMs: performance.now() - t0 };
@@ -272,6 +430,7 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// the half that `prove_h_only` blamed into its five jobs, so a lost device can be pinned
   /// on one of them.
   async prove_msm_probe({ which }: Args) {
+    if (curve === 'bls12381') throw new Error('prove_msm_probe is BN254 only');
     const t0 = performance.now();
     const r = JSON.parse(await w().prove_msm_probe(String(which)));
     return { ...r, wallMs: performance.now() - t0 };
@@ -281,6 +440,11 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// blinders are fixed, so what comes back is diffable against another machine's and is not
   /// a proof anybody may publish.
   async trace() {
+    if (curve === 'bls12381') {
+      const t0 = performance.now();
+      const text = await bls().bls_prove_trace();
+      return { backend: 'wgpu', total_us: (performance.now() - t0) * 1e3, text };
+    }
     return JSON.parse(await w().prove_trace());
   },
 
@@ -291,6 +455,12 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// therefore last: `zkey_take` clears the GPU circuit, so the order here is GPU trace,
   /// then this, then nothing. The witness survives both.
   async cpu_trace() {
+    if (curve === 'bls12381') {
+      throw new Error(
+        'the BLS12-381 package has no CPU control; compare against native ' +
+          '`snarkrs trace --backend cpu`'
+      );
+    }
     if (!traceZkey) throw new Error('cpu_trace needs load({ keepZkey: true }) first');
     const ptr = w().zkey_alloc(traceZkey.length);
     new Uint8Array(w().wasm_memory().buffer, ptr, traceZkey.length).set(traceZkey);
@@ -303,6 +473,9 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// modules the prover already built. Only run when the page asks for it; see
   /// crates/wgpu/src/selftest.rs for what each check is for.
   async selftest() {
+    if (curve === 'bls12381') {
+      return { checks: JSON.parse(await bls().bls_selftest()), shaders: null };
+    }
     return {
       checks: JSON.parse(await w().selftest()),
       shaders: JSON.parse(await w().shader_diagnostics())
@@ -313,7 +486,7 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// means the pairing check failed; a malformed input throws instead.
   async verify({ vkey, publicSignals, proof }) {
     return {
-      verified: w().verify(
+      verified: (curve === 'bls12381' ? bls().bls_verify : w().verify)(
         JSON.stringify(vkey),
         JSON.stringify(publicSignals),
         JSON.stringify(proof)
@@ -326,7 +499,10 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   async unload() {
     traceZkey = null;
     w().unload();
-    return { memBytes: w().wasm_memory_bytes() };
+    blsWasm?.bls_unload();
+    return {
+      memBytes: w().wasm_memory_bytes() + (blsWasm ? blsWasm.wasm_memory_bytes() : 0)
+    };
   }
 };
 

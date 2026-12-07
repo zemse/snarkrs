@@ -75,7 +75,7 @@ async function worker() {
     terminate() {}
   }
   const load = modules({ self: scope }, {
-    '../pkg-version': { PKG_VERSION: 'test' },
+    '../pkg-version': { PKG_VERSION: 'test', PKG_BLS_VERSION: 'test' },
     './worker/prover?worker': { default: Worker }
   }, {
     default: async () => {},

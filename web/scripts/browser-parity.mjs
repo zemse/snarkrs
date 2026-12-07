@@ -333,7 +333,7 @@ try {
     plugins: [{
       name: 'tiny-parity-fixture', enforce: 'pre',
       resolveId(id) { if (id === '../pkg-version') return '\0parity-version'; },
-      load(id) { if (id === '\0parity-version') return `export const PKG_VERSION = ${JSON.stringify(version)};`; },
+      load(id) { if (id === '\0parity-version') return `export const PKG_VERSION = ${JSON.stringify(version)}; export const PKG_BLS_VERSION = ${JSON.stringify(version)};`; },
       transform(code, id) {
         if (id.split('?')[0] === join(web, 'src/lib/circuits.ts')) {
           return `${code}\nCIRCUITS.splice(0, CIRCUITS.length, ${JSON.stringify(circuit)});\n`;

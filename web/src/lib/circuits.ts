@@ -17,6 +17,9 @@ export type Circuit = {
   wires: number;
   zkeyBytes: number;
   wtnsBytes: number;
+  /// Absent means BN254. The worker picks the package from the key itself; this is for
+  /// what the page decides before it has one.
+  curve?: 'bls12381';
 };
 
 /// The storage-binding size every WebGPU implementation guarantees, and the only size that
@@ -43,6 +46,9 @@ export const g2BindingBytes = (c: Circuit) => c.wires * G2_POINT_BYTES;
 /// specification guarantees and the largest circuits are simply out of reach there, which is
 /// a fact about the device and is reported as one.
 export function cannotRun(c: Circuit, granted: number): string | null {
+  // The BLS12-381 prover cuts every base vector into pieces under the floor binding, so
+  // no circuit of it is refused for its size.
+  if (c.curve === 'bls12381') return null;
   const need = g2BindingBytes(c);
   if (need <= granted) return null;
   const mib = (n: number) => `${(n / 1024 ** 2).toFixed(1)} MiB`;
@@ -126,6 +132,42 @@ export const CIRCUITS: Circuit[] = [
   }
 ];
 
+/// BLS12-381, from the synthetic ladder the native harness uses, under `bls12381/` beside the
+/// BN254 artifacts. Not in the default run: `?circuits=bls12381/js_2x2_d16,...` asks for them.
+/// Counts and sizes as above, from `bench/artifacts-bls12381`.
+export const BLS_CIRCUITS: Circuit[] = [
+  {
+    name: 'bls12381/js_2x2_d16',
+    label: 'BLS12-381 2x2',
+    blurb: 'The synthetic ladder on BLS12-381, 10k constraints.',
+    constraints: 10153,
+    wires: 10194,
+    zkeyBytes: 9242443,
+    wtnsBytes: 326284,
+    curve: 'bls12381'
+  },
+  {
+    name: 'bls12381/js_8x8_d32',
+    label: 'BLS12-381 8x8',
+    blurb: 'The synthetic ladder on BLS12-381, 70k constraints.',
+    constraints: 70357,
+    wires: 70640,
+    zkeyBytes: 62805019,
+    wtnsBytes: 2260556,
+    curve: 'bls12381'
+  },
+  {
+    name: 'bls12381/js_16x16_d32',
+    label: 'BLS12-381 16x16',
+    blurb: 'The synthetic ladder on BLS12-381, 140k constraints and a 125 MB key.',
+    constraints: 140261,
+    wires: 140824,
+    zkeyBytes: 125319643,
+    wtnsBytes: 4506444,
+    curve: 'bls12381'
+  }
+];
+
 /// Every circuit, including any this device cannot hold. Those are shown as a skipped row
 /// rather than filtered out, which costs nothing (a skipped row downloads nothing) and keeps
 /// the prover's ceiling on the page. `?circuits=a,b` narrows it.
@@ -137,7 +179,7 @@ export function selectCircuits(search: string): Circuit[] {
   const only = new URLSearchParams(search).get('circuits');
   if (!only) return CIRCUITS;
   const want = only.split(',').map((s) => s.trim());
-  return CIRCUITS.filter((c) => want.includes(c.name));
+  return [...CIRCUITS, ...BLS_CIRCUITS].filter((c) => want.includes(c.name));
 }
 
 /// What a run will actually fetch on a device with this binding limit. The rows that cannot
