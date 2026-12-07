@@ -1,5 +1,5 @@
-//! gnark's `ProvingKey.WriteDump` (backend/groth16/bn254/marshal.go), read the way
-//! `ReadDump` reads it:
+//! gnark's `ProvingKey.WriteDump` (backend/groth16/{bn254,bls12-381}/marshal.go, the same
+//! code on both curves), read the way `ReadDump` reads it:
 //!
 //! ```text
 //!   u64 marker 0xdeadbeef (native, so little-endian)
@@ -18,17 +18,26 @@
 //! `G1.Z` is `domain - 1` points `[tau^bitrev(j) * t(tau) / delta]_1`: setup bit-reverses
 //! the `n` powers and drops the last, which is `bitrev(n - 1) = n - 1`, the one coefficient
 //! of H that is always zero. `G1.K` is the private wires, `nbPublic..nbWires`.
+//!
+//! The domain is gnark-crypto's ([`DomainOf::gnark`]): on BLS12-381 its generator is a
+//! power of 7, not snarkjs' 5, and the queries are Lagrange bases over it.
 
-use crate::{check_header_g1, check_header_g2, GnarkError, GnarkVerifyingKey, Reader, DUMP_MARKER};
+use crate::{
+    check_header_g1, check_header_g2, GnarkCurve, GnarkError, GnarkVerifyingKeyOf, Reader,
+    DUMP_MARKER,
+};
 use rayon::prelude::*;
 use snarkrs_field::*;
 use snarkrs_formats::binfile::{self, G1_BYTES, G2_BYTES};
-use snarkrs_formats::{Coefficients, HBasis, ProvingKey};
+use snarkrs_formats::{CoefficientsOf, HBasis, ProvingKeyOf};
 use std::ops::Range;
 
-/// The largest `log2(domain)` this crate accepts. The CPU prover evaluates on the odd half
-/// of the `2n`-th roots of unity, so it needs a `2n`-th root, and Fr has 2-adicity 28.
-const MAX_LOG_DOMAIN: u32 = Fr::TWO_ADICITY - 1;
+/// The largest `log2(domain)` this crate accepts on `C`. The CPU provers evaluate on the
+/// odd half of the `2n`-th roots of unity, so they need a `2n`-th root: 2^27 on BN254,
+/// whose Fr has 2-adicity 28, and 2^31 on BLS12-381.
+fn max_log_domain<C: Curve>() -> u32 {
+    <C::ScalarField as FftField>::TWO_ADICITY - 1
+}
 
 /// Wires one task of the re-expansion handles. Small enough to spread a toy key over the
 /// pool, large enough that the per-block count is noise next to the decode.
@@ -58,31 +67,34 @@ impl DumpHeader {
     }
 }
 
-/// A gnark proving key, every query re-expanded to snarkrs' one-base-per-wire layout.
-pub struct GnarkProvingKey {
+/// A BN254 [`GnarkProvingKeyOf`].
+pub type GnarkProvingKey = GnarkProvingKeyOf<Bn254>;
+
+/// A gnark proving key on `C`, every query re-expanded to snarkrs' one-base-per-wire layout.
+pub struct GnarkProvingKeyOf<C: GnarkCurve> {
     pub header: DumpHeader,
-    pub alpha_g1: G1Affine,
-    pub beta_g1: G1Affine,
-    pub delta_g1: G1Affine,
-    pub beta_g2: G2Affine,
-    pub delta_g2: G2Affine,
+    pub alpha_g1: C::G1Affine,
+    pub beta_g1: C::G1Affine,
+    pub delta_g1: C::G1Affine,
+    pub beta_g2: C::G2Affine,
+    pub delta_g2: C::G2Affine,
     /// `G1.A`, one base per wire.
-    pub a: Vec<G1Affine>,
+    pub a: Vec<C::G1Affine>,
     /// `G1.B`, one base per wire.
-    pub b_g1: Vec<G1Affine>,
+    pub b_g1: Vec<C::G1Affine>,
     /// `G2.B`, one base per wire.
-    pub b_g2: Vec<G2Affine>,
+    pub b_g2: Vec<C::G2Affine>,
     /// `G1.Z`, `domain_size - 1` bases in gnark's bit-reversed order.
-    pub z: Vec<G1Affine>,
+    pub z: Vec<C::G1Affine>,
     /// `G1.K`, one base per private wire.
-    pub k: Vec<G1Affine>,
+    pub k: Vec<C::G1Affine>,
 }
 
 /// Where the five dumped slices are, once the header is through.
-struct Layout<'a> {
+struct Layout<'a, C: GnarkCurve> {
     header: DumpHeader,
-    points: [G1Affine; 3],
-    g2_points: [G2Affine; 2],
+    points: [C::G1Affine; 3],
+    g2_points: [C::G2Affine; 2],
     infinity_a: &'a [u8],
     infinity_b: &'a [u8],
     g1_a: &'a [u8],
@@ -92,12 +104,15 @@ struct Layout<'a> {
     g2_b: &'a [u8],
 }
 
-impl GnarkProvingKey {
+impl<C: GnarkCurve> GnarkProvingKeyOf<C> {
     /// Map a dump and decode it, every check below included.
     ///
-    /// Every query point is checked on the curve, which for G1 is the subgroup too. The
-    /// G2 query is not subgroup checked, as in the zkey loader: that is 70 to 90 us a point,
-    /// and the one G2 point that leaves the prover is checked on the proof instead. The five
+    /// Every query point is checked on the curve, which for BN254's G1 is the subgroup too.
+    /// On BN254 the G2 query is not subgroup checked, as in the zkey loader: that is 70 to
+    /// 90 us a point, and the one G2 point that leaves the prover is checked on the proof
+    /// instead. On BLS12-381 every query, G1 and G2, is subgroup checked by the batched
+    /// check, because both groups have cofactors and the GLV MSMs are only right on the
+    /// subgroup. The five
     /// header points are checked in full and refused at infinity, and so is a query that is
     /// entirely infinity. The domain's generator must be the one snarkrs builds for that
     /// size, or nothing the prover computes would line up with the key's `Z`.
@@ -107,45 +122,60 @@ impl GnarkProvingKey {
 
     /// [`GnarkProvingKey::read_dump`] on a dump already in memory.
     pub fn from_bytes(data: &[u8]) -> Result<Self, GnarkError> {
-        let l = layout(data)?;
+        let l = layout::<C>(data)?;
         let flags_a = l.infinity_a;
         let flags_b = l.infinity_b;
+        let (g1_bytes, g2_bytes) = (2 * C::N8Q, 4 * C::N8Q);
         let g1 = |part: &'static str| {
-            move |i: usize, b: &[u8]| -> Result<G1Affine, GnarkError> {
-                let p = binfile::g1(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
-                if !(p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve()) {
+            move |i: usize, b: &[u8]| -> Result<C::G1Affine, GnarkError> {
+                let p = binfile::g1_of::<C>(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
+                // A compile-time branch: BN254 checks the subgroup here as it always has,
+                // BLS12-381 checks it batched below.
+                let ok = if C::G1_COFACTOR_ONE {
+                    p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve()
+                } else {
+                    p.is_on_curve()
+                };
+                if !ok {
                     return Err(bad(part, format!("point {i} is not on the curve")));
                 }
                 Ok(p)
             }
         };
-        let g2 = |i: usize, b: &[u8]| -> Result<G2Affine, GnarkError> {
-            let p = binfile::g2(b).map_err(|e| bad("G2.B", format!("point {i}: {e}")))?;
+        let g2 = |i: usize, b: &[u8]| -> Result<C::G2Affine, GnarkError> {
+            let p = binfile::g2_of::<C>(b).map_err(|e| bad("G2.B", format!("point {i}: {e}")))?;
             if !p.is_on_curve() {
                 return Err(bad("G2.B", format!("point {i} is not on the curve")));
             }
             Ok(p)
         };
+        let (id1, id2) = (C::G1Affine::identity(), C::G2Affine::identity());
         let ((a, b_g1), (b_g2, (z, k))) = rayon::join(
             || {
                 rayon::join(
-                    || expand(l.g1_a, G1_BYTES, flags_a, G1Affine::identity(), g1("G1.A")),
-                    || expand(l.g1_b, G1_BYTES, flags_b, G1Affine::identity(), g1("G1.B")),
+                    || expand(l.g1_a, g1_bytes, flags_a, id1, g1("G1.A")),
+                    || expand(l.g1_b, g1_bytes, flags_b, id1, g1("G1.B")),
                 )
             },
             || {
                 rayon::join(
-                    || expand(l.g2_b, G2_BYTES, flags_b, G2Affine::identity(), g2),
+                    || expand(l.g2_b, g2_bytes, flags_b, id2, g2),
                     || {
                         rayon::join(
-                            || decode(l.g1_z, G1_BYTES, G1Affine::identity(), g1("G1.Z")),
-                            || decode(l.g1_k, G1_BYTES, G1Affine::identity(), g1("G1.K")),
+                            || decode(l.g1_z, g1_bytes, id1, g1("G1.Z")),
+                            || decode(l.g1_k, g1_bytes, id1, g1("G1.K")),
                         )
                     },
                 )
             },
         );
         let (a, b_g1, b_g2, z, k) = (a?, b_g1?, b_g2?, z?, k?);
+        if !C::G1_COFACTOR_ONE {
+            check_subgroups::<C>(
+                &[("G1.A", &a), ("G1.B", &b_g1), ("G1.Z", &z), ("G1.K", &k)],
+                &b_g2,
+            )?;
+        }
 
         // A whole query of identities is the other half of the attack the header checks
         // stop, as in the zkey loader. An ALL check and not an ANY check: real keys carry
@@ -197,7 +227,36 @@ impl GnarkProvingKey {
     }
 }
 
-impl GnarkProvingKey {
+/// Every point of the G1 queries and of `G2.B` in the prime-order subgroup, by the batched
+/// check of [`Curve::first_outside_subgroup_g1`] and `_g2`, the queries side by side.
+fn check_subgroups<C: GnarkCurve>(
+    g1: &[(&'static str, &Vec<C::G1Affine>)],
+    g2: &[C::G2Affine],
+) -> Result<(), GnarkError> {
+    let outside = |part: &'static str, i: usize| {
+        bad(
+            part,
+            format!("point {i} is not in the prime-order subgroup"),
+        )
+    };
+    let (g1_first, g2_first) = rayon::join(
+        || {
+            g1.par_iter()
+                .map(|(part, q)| C::first_outside_subgroup_g1(q).map(|i| outside(part, i)))
+                .collect::<Vec<_>>()
+        },
+        || C::first_outside_subgroup_g2(g2),
+    );
+    if let Some(e) = g1_first.into_iter().flatten().next() {
+        return Err(e);
+    }
+    match g2_first {
+        Some(i) => Err(outside("G2.B", i)),
+        None => Ok(()),
+    }
+}
+
+impl<C: GnarkCurve> GnarkProvingKeyOf<C> {
     /// snarkrs' proving key, with `vk` supplying what the dump does not hold: `gamma` and
     /// the public wires' `K`, which is snarkjs' IC. The five points both files hold must
     /// agree, and `vk` must have one `K` point per public wire.
@@ -207,12 +266,15 @@ impl GnarkProvingKey {
     /// gnark's `nbPublic` counts the constant wire and snarkjs' `n_public` does not; and
     /// `G1.Z` goes in the H query under [`HBasis::GnarkBitReversed`]. The key carries no
     /// constraint matrices, so it proves only from A.w and B.w rows.
-    pub fn into_proving_key(self, vk: &GnarkVerifyingKey) -> Result<ProvingKey, GnarkError> {
+    pub fn into_proving_key(
+        self,
+        vk: &GnarkVerifyingKeyOf<C>,
+    ) -> Result<ProvingKeyOf<C>, GnarkError> {
         let points = (
             [self.alpha_g1, self.beta_g1, self.delta_g1],
             [self.beta_g2, self.delta_g2],
         );
-        let mut pk = proving_key(&self.header, points, vk)?;
+        let mut pk = proving_key::<C>(&self.header, points, vk)?;
         pk.a_query = self.a;
         pk.b_g1_query = self.b_g1;
         pk.b_g2_query = self.b_g2;
@@ -224,11 +286,11 @@ impl GnarkProvingKey {
 
 /// snarkrs' key for a dump's header and five header points, checked against `vk` as
 /// [`GnarkProvingKey::into_proving_key`] documents, with all five queries left empty.
-fn proving_key(
+fn proving_key<C: GnarkCurve>(
     header: &DumpHeader,
-    points: ([G1Affine; 3], [G2Affine; 2]),
-    vk: &GnarkVerifyingKey,
-) -> Result<ProvingKey, GnarkError> {
+    points: ([C::G1Affine; 3], [C::G2Affine; 2]),
+    vk: &GnarkVerifyingKeyOf<C>,
+) -> Result<ProvingKeyOf<C>, GnarkError> {
     let ([alpha_g1, beta_g1, delta_g1], [beta_g2, delta_g2]) = points;
     let mismatch = |what: &str| GnarkError::Mismatch {
         part: "verifying key",
@@ -259,7 +321,7 @@ fn proving_key(
             ),
         });
     }
-    Ok(ProvingKey {
+    Ok(ProvingKeyOf {
         n_vars: header.n_wires,
         n_public: public_wires - 1,
         domain_size: header.domain_size,
@@ -274,7 +336,7 @@ fn proving_key(
         l_query: Vec::new(),
         h_query: Vec::new(),
         h_basis: HBasis::GnarkBitReversed,
-        coeffs: Coefficients {
+        coeffs: CoefficientsOf {
             row_ptr: Default::default(),
             signal: Default::default(),
             value_id: Default::default(),
@@ -321,7 +383,7 @@ impl Query {
     }
 }
 
-/// A mapped dump with its header checked and not one query point decoded, for a prover
+/// A mapped BN254 dump with its header checked and not one query point decoded, for a prover
 /// that streams the queries somewhere else a chunk at a time and so never holds a decoded
 /// copy. [`GnarkProvingKey::read_dump`] is the same parse with everything decoded at once.
 ///
@@ -356,7 +418,7 @@ impl GnarkDump {
             let start = s.as_ptr() as usize - map.as_ptr() as usize;
             start..start + s.len()
         };
-        let l = layout(&map)?;
+        let l = layout::<Bn254>(&map)?;
         let (infinity_a, infinity_b) = (at(l.infinity_a), at(l.infinity_b));
         let slices = [at(l.g1_a), at(l.g1_b), at(l.g1_z), at(l.g1_k), at(l.g2_b)];
         let starts_a = block_starts(l.infinity_a, block);
@@ -382,8 +444,11 @@ impl GnarkDump {
     /// The key [`GnarkProvingKey::into_proving_key`] gives, checked against `vk` the same
     /// way, but with every query empty: the five header points, the dimensions and `vk`
     /// are what proving needs on the host once the queries live elsewhere.
-    pub fn proving_key(&self, vk: &GnarkVerifyingKey) -> Result<ProvingKey, GnarkError> {
-        proving_key(&self.header, self.points, vk)
+    pub fn proving_key(
+        &self,
+        vk: &crate::GnarkVerifyingKey,
+    ) -> Result<snarkrs_formats::ProvingKey, GnarkError> {
+        proving_key::<Bn254>(&self.header, self.points, vk)
     }
 
     /// Points in `q` once re-expanded: `nbWires` for the three wire queries, the private
@@ -551,7 +616,12 @@ impl DumpHeader {
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, GnarkError> {
-        Ok(layout(data)?.header)
+        Ok(layout::<Bn254>(data)?.header)
+    }
+
+    /// [`DumpHeader::read`] of a dump on `C`.
+    pub fn read_of<C: GnarkCurve>(path: &std::path::Path) -> Result<Self, GnarkError> {
+        Ok(layout::<C>(&crate::map(path)?)?.header)
     }
 }
 
@@ -561,7 +631,7 @@ fn bad(part: &'static str, reason: String) -> GnarkError {
 
 /// Everything up to the slices' contents: the header parsed and checked, every slice length
 /// checked against the bytes present and against the header.
-fn layout(data: &[u8]) -> Result<Layout<'_>, GnarkError> {
+fn layout<C: GnarkCurve>(data: &[u8]) -> Result<Layout<'_, C>, GnarkError> {
     let mut r = Reader::new(data, "marker");
     let marker: [u8; 8] = r.take(8)?.try_into().expect("8 bytes");
     if marker != DUMP_MARKER {
@@ -569,23 +639,23 @@ fn layout(data: &[u8]) -> Result<Layout<'_>, GnarkError> {
     }
 
     r.part("domain");
-    let domain_size = read_domain(&mut r)?;
+    let domain_size = read_domain::<C>(&mut r)?;
 
     r.part("header points");
-    let alpha_g1 = r.g1("G1.Alpha")?;
-    let beta_g1 = r.g1("G1.Beta")?;
-    let delta_g1 = r.g1("G1.Delta")?;
-    let beta_g2 = r.g2("G2.Beta")?;
-    let delta_g2 = r.g2("G2.Delta")?;
+    let alpha_g1 = r.g1::<C>("G1.Alpha")?;
+    let beta_g1 = r.g1::<C>("G1.Beta")?;
+    let delta_g1 = r.g1::<C>("G1.Delta")?;
+    let beta_g2 = r.g2::<C>("G2.Beta")?;
+    let delta_g2 = r.g2::<C>("G2.Delta")?;
     for (p, what) in [
         (&alpha_g1, "G1.Alpha"),
         (&beta_g1, "G1.Beta"),
         (&delta_g1, "G1.Delta"),
     ] {
-        check_header_g1(p, "header points", what)?;
+        check_header_g1::<C>(p, "header points", what)?;
     }
     for (p, what) in [(&beta_g2, "G2.Beta"), (&delta_g2, "G2.Delta")] {
-        check_header_g2(p, "header points", what)?;
+        check_header_g2::<C>(p, "header points", what)?;
     }
 
     r.part("wire counts");
@@ -622,16 +692,17 @@ fn layout(data: &[u8]) -> Result<Layout<'_>, GnarkError> {
         });
     }
 
+    let (g1_bytes, g2_bytes) = (2 * C::N8Q, 4 * C::N8Q);
     r.part("G1.A");
-    let g1_a = r.dumped_slice(G1_BYTES)?;
+    let g1_a = r.dumped_slice(g1_bytes)?;
     r.part("G1.B");
-    let g1_b = r.dumped_slice(G1_BYTES)?;
+    let g1_b = r.dumped_slice(g1_bytes)?;
     r.part("G1.Z");
-    let g1_z = r.dumped_slice(G1_BYTES)?;
+    let g1_z = r.dumped_slice(g1_bytes)?;
     r.part("G1.K");
-    let g1_k = r.dumped_slice(G1_BYTES)?;
+    let g1_k = r.dumped_slice(g1_bytes)?;
     r.part("G2.B");
-    let g2_b = r.dumped_slice(G2_BYTES)?;
+    let g2_b = r.dumped_slice(g2_bytes)?;
     r.part("trailer");
     r.finish()?;
 
@@ -640,11 +711,11 @@ fn layout(data: &[u8]) -> Result<Layout<'_>, GnarkError> {
         n_wires,
         nb_infinity_a: count_a,
         nb_infinity_b: count_b,
-        g1_a: g1_a.len() / G1_BYTES,
-        g1_b: g1_b.len() / G1_BYTES,
-        g1_z: g1_z.len() / G1_BYTES,
-        g1_k: g1_k.len() / G1_BYTES,
-        g2_b: g2_b.len() / G2_BYTES,
+        g1_a: g1_a.len() / g1_bytes,
+        g1_b: g1_b.len() / g1_bytes,
+        g1_z: g1_z.len() / g1_bytes,
+        g1_k: g1_k.len() / g1_bytes,
+        g2_b: g2_b.len() / g2_bytes,
     };
     for (part, got, want) in [
         ("G1.A", header.g1_a, n_wires - count_a),
@@ -683,9 +754,9 @@ fn layout(data: &[u8]) -> Result<Layout<'_>, GnarkError> {
 
 /// `Domain.WriteTo`. Returns the cardinality once it is a power of two this prover can use
 /// and the three elements derived from it are the ones snarkrs derives.
-fn read_domain(r: &mut Reader<'_>) -> Result<usize, GnarkError> {
+fn read_domain<C: GnarkCurve>(r: &mut Reader<'_>) -> Result<usize, GnarkError> {
     let cardinality = r.u64_be()?;
-    let mut elems = [Fr::zero(); 5];
+    let mut elems = [C::ScalarField::zero(); 5];
     for (e, what) in elems.iter_mut().zip([
         "CardinalityInv",
         "Generator",
@@ -694,7 +765,7 @@ fn read_domain(r: &mut Reader<'_>) -> Result<usize, GnarkError> {
         "FrMultiplicativeGenInv",
     ]) {
         let b = r.take(32)?;
-        *e = crate::fr_be(b)
+        *e = crate::fr_be::<C>(b)
             .ok_or_else(|| r.bad(format!("{what} is not below the scalar modulus")))?;
     }
     let precompute = r.u8()?;
@@ -703,17 +774,18 @@ fn read_domain(r: &mut Reader<'_>) -> Result<usize, GnarkError> {
     }
 
     let log = cardinality.trailing_zeros();
-    if cardinality == 0 || !cardinality.is_power_of_two() || log > MAX_LOG_DOMAIN {
+    let max_log = max_log_domain::<C>();
+    if cardinality == 0 || !cardinality.is_power_of_two() || log > max_log {
         return Err(r.bad(format!(
-            "cardinality {cardinality} is not a power of two at most 2^{MAX_LOG_DOMAIN}"
+            "cardinality {cardinality} is not a power of two at most 2^{max_log}"
         )));
     }
     let n = cardinality as usize;
-    let domain = Domain::new(n).map_err(|e| r.bad(e.to_string()))?;
+    let domain = DomainOf::<C>::gnark(n).map_err(|e| r.bad(e.to_string()))?;
     let [card_inv, generator, generator_inv, _, _] = elems;
-    // Both libraries take the 2^28-th root of unity from the same constant and square it
-    // down, so a mismatch here is a key built for another field or another convention, and
-    // the H the prover computes would not pair with this key's `Z`.
+    // snarkrs takes the 2^s-th root of unity from gnark-crypto's constant and squares it
+    // down as gnark does, so a mismatch here is a key built for another field or another
+    // convention, and the H the prover computes would not pair with this key's `Z`.
     for (got, want, what) in [
         (card_inv, domain.size_inv(), "CardinalityInv"),
         (generator, domain.group_gen(), "Generator"),

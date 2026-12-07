@@ -1,20 +1,34 @@
-//! gnark v0.14.0 Groth16 BN254 files: the proving key `WriteDump`, the verifying key
-//! `WriteTo`, and the witness dump agreed for SP1 (`unsafe.WriteMarker`, then
+//! gnark v0.14.0 Groth16 files on BN254 and BLS12-381: the proving key `WriteDump`, the
+//! verifying key `WriteTo`, and the witness dump agreed for SP1 (`unsafe.WriteMarker`, then
 //! `unsafe.WriteSlice` of W, A.w and B.w).
+//!
+//! The types are generic over [`GnarkCurve`] as `XOf<C>`, and the plain names are BN254's
+//! (`GnarkProvingKey = GnarkProvingKeyOf<Bn254>`), as in `snarkrs-formats`. Free functions
+//! whose curve their arguments do not name have an `_of::<C>` twin. [`GnarkDump`], the
+//! streaming reader the CUDA prover uses, is BN254 only.
 //!
 //! gnark writes two unrelated encodings, and every reader here has to know which one it is
 //! looking at:
 //!
 //! * **Encoder points** (`curve.Encoder`, the dump's five header points, the verifying key,
 //!   the proof) are canonical big-endian coordinates, `X` then `Y`, and for G2 `A1` before
-//!   `A0`. The top two bits of the first byte are a flag: `00` uncompressed, `01`
-//!   compressed infinity, `10` and `11` compressed with the lexicographically smaller and
-//!   larger `Y`. Decoded with [`encoded_g1`] and [`encoded_g2`].
+//!   `A0`, 32 bytes a coordinate on BN254 and 48 on BLS12-381. The top bits of the first
+//!   byte are a flag. BN254 has two: `00` uncompressed, `01` compressed infinity, `10` and
+//!   `11` compressed with the lexicographically smaller and larger `Y`. BLS12-381 has
+//!   three, the zcash layout: `000` uncompressed, `010` uncompressed infinity, `100` and
+//!   `101` compressed smaller and larger, `110` compressed infinity. Decoded with
+//!   [`encoded_g1_of`] and [`encoded_g2_of`].
 //! * **Dumped slices** (`unsafe.WriteSlice`) are a `u64` little-endian length and then the
-//!   slice's memory verbatim: `fp.Element` and `fr.Element` are four Montgomery limbs,
-//!   little-endian, and a G2 coordinate is `A0` before `A1`. That is the layout snarkjs
-//!   writes for zkey points, so [`snarkrs_formats::binfile::g1`] and `g2` decode it
-//!   unchanged, the point at infinity being `(0, 0)` in both.
+//!   slice's memory verbatim: `fp.Element` is four (BN254) or six (BLS12-381) Montgomery
+//!   limbs, little-endian, `fr.Element` four on both, and a G2 coordinate is `A0` before
+//!   `A1`. That is the layout snarkjs writes for zkey points, so
+//!   [`snarkrs_formats::binfile::g1_of`] and `g2_of` decode it unchanged, the point at
+//!   infinity being `(0, 0)` in both.
+//!
+//! BLS12-381's G1 and G2 both have cofactors, so every point read from a gnark file is
+//! checked in the prime-order subgroup before any GLV code sees it: the bulk queries by
+//! the batched check of `snarkrs_field::bls12_381::subgroup`, the few encoder points one by
+//! one, as gnark's own decoder does.
 //!
 //! Every length in either encoding is bounded by the bytes actually present before
 //! anything is allocated from it. gnark's own `unsafe.ReadSlice` allocates whatever the
@@ -25,13 +39,56 @@ pub mod proof;
 pub mod vk;
 pub mod witness;
 
-pub use pk::{GnarkDump, GnarkProvingKey, Query};
-pub use vk::GnarkVerifyingKey;
-pub use witness::GnarkWitness;
+pub use pk::{GnarkDump, GnarkProvingKey, GnarkProvingKeyOf, Query};
+pub use vk::{GnarkVerifyingKey, GnarkVerifyingKeyOf};
+pub use witness::{GnarkWitness, GnarkWitnessOf};
 
 use ark_ec::short_weierstrass::SWCurveConfig;
+use ark_ff::Fp2;
 use snarkrs_field::*;
 use snarkrs_formats::binfile::bigint;
+use snarkrs_groth16::Groth16Curve;
+
+/// What gnark writes differently on each curve: the coordinate width and the encoder's
+/// flag bits. Implemented for BN254 and BLS12-381, the two curves snarkrs proves on.
+pub trait GnarkCurve: Groth16Curve {
+    /// Bytes of one encoded coordinate, gnark-crypto's `fp.Bytes`.
+    const FP_BYTES: usize;
+    /// The flag bits of an encoder point's first byte.
+    const FLAG_MASK: u8;
+    const UNCOMPRESSED: u8;
+    /// `RawBytes` of the point at infinity. BN254 writes an uncompressed `(0, 0)`, so this is
+    /// [`Self::UNCOMPRESSED`] there; BLS12-381 flags it.
+    const UNCOMPRESSED_INFINITY: u8;
+    const COMPRESSED_INFINITY: u8;
+    const COMPRESSED_SMALLEST: u8;
+    const COMPRESSED_LARGEST: u8;
+    /// gnark-crypto's `GeneratorFullMultiplicativeGroup`, the `FrMultiplicativeGen` every
+    /// domain records.
+    const FR_MULTIPLICATIVE_GEN: u64;
+}
+
+impl GnarkCurve for Bn254 {
+    const FP_BYTES: usize = 32;
+    const FLAG_MASK: u8 = 0b11 << 6;
+    const UNCOMPRESSED: u8 = 0b00 << 6;
+    const UNCOMPRESSED_INFINITY: u8 = 0b00 << 6;
+    const COMPRESSED_INFINITY: u8 = 0b01 << 6;
+    const COMPRESSED_SMALLEST: u8 = 0b10 << 6;
+    const COMPRESSED_LARGEST: u8 = 0b11 << 6;
+    const FR_MULTIPLICATIVE_GEN: u64 = 5;
+}
+
+impl GnarkCurve for bls12_381::Bls12_381 {
+    const FP_BYTES: usize = 48;
+    const FLAG_MASK: u8 = 0b111 << 5;
+    const UNCOMPRESSED: u8 = 0b000 << 5;
+    const UNCOMPRESSED_INFINITY: u8 = 0b010 << 5;
+    const COMPRESSED_INFINITY: u8 = 0b110 << 5;
+    const COMPRESSED_SMALLEST: u8 = 0b100 << 5;
+    const COMPRESSED_LARGEST: u8 = 0b101 << 5;
+    const FR_MULTIPLICATIVE_GEN: u64 = 7;
+}
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -155,51 +212,67 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Top two bits of an encoder point's first byte.
-const FLAG_MASK: u8 = 0b11 << 6;
-const UNCOMPRESSED: u8 = 0b00 << 6;
-const COMPRESSED_INFINITY: u8 = 0b01 << 6;
-const COMPRESSED_SMALLEST: u8 = 0b10 << 6;
-const COMPRESSED_LARGEST: u8 = 0b11 << 6;
-
-/// Bytes of a compressed and an uncompressed encoder G1 point. G2 is twice each.
+/// Bytes of a compressed and an uncompressed encoder G1 point on BN254. G2 is twice each.
+/// [`g1_compressed`] and kin give them on any curve.
 pub const G1_COMPRESSED: usize = 32;
 pub const G1_UNCOMPRESSED: usize = 64;
 pub const G2_COMPRESSED: usize = 64;
 pub const G2_UNCOMPRESSED: usize = 128;
 
-/// A canonical big-endian base-field element, refused at or above the modulus as gnark's
-/// `SetBytesCanonical` refuses it.
-fn fq_be(b: &[u8]) -> Option<Fq> {
-    let mut le = [0u8; 32];
-    le.copy_from_slice(&b[..32]);
-    le.reverse();
-    Fq::from_bigint(bigint(&le))
+/// Bytes of a compressed encoder G1 point on `C`.
+pub const fn g1_compressed<C: GnarkCurve>() -> usize {
+    C::FP_BYTES
+}
+
+/// Bytes of an uncompressed encoder G1 point on `C`.
+pub const fn g1_uncompressed<C: GnarkCurve>() -> usize {
+    2 * C::FP_BYTES
+}
+
+/// Bytes of a compressed encoder G2 point on `C`.
+pub const fn g2_compressed<C: GnarkCurve>() -> usize {
+    2 * C::FP_BYTES
+}
+
+/// Bytes of an uncompressed encoder G2 point on `C`.
+pub const fn g2_uncompressed<C: GnarkCurve>() -> usize {
+    4 * C::FP_BYTES
+}
+
+/// A canonical big-endian base-field element of `C::FP_BYTES`, refused at or above the
+/// modulus as gnark's `SetBytesCanonical` refuses it.
+fn fq_be<C: GnarkCurve>(b: &[u8]) -> Option<C::BaseField> {
+    let b = &b[..C::FP_BYTES];
+    // Equal-length big-endian byte strings order as the integers they spell.
+    if b >= &C::BaseField::MODULUS.to_bytes_be()[..] {
+        return None;
+    }
+    Some(C::BaseField::from_be_bytes_mod_order(b))
 }
 
 /// A canonical big-endian scalar.
-pub(crate) fn fr_be(b: &[u8]) -> Option<Fr> {
+pub(crate) fn fr_be<C: Curve>(b: &[u8]) -> Option<C::ScalarField> {
     let mut le = [0u8; 32];
     le.copy_from_slice(&b[..32]);
     le.reverse();
-    Fr::from_bigint(bigint(&le))
+    C::ScalarField::from_bigint(bigint(&le))
 }
 
-/// `x` as gnark writes a coordinate, 32 bytes big-endian.
-pub(crate) fn fq_to_be(x: &Fq) -> [u8; 32] {
-    x.into_bigint()
-        .to_bytes_be()
-        .try_into()
-        .expect("a BN254 base-field element is 32 bytes")
+/// `x` as gnark writes a coordinate, `C::FP_BYTES` big-endian, into `out`.
+fn fq_to_be<C: GnarkCurve>(x: &C::BaseField, out: &mut [u8]) {
+    out[..C::FP_BYTES].copy_from_slice(&x.into_bigint().to_bytes_be());
 }
 
 /// gnark's `LexicographicallyLargest`: above `(q - 1) / 2` as an integer.
-fn fq_largest(y: &Fq) -> bool {
-    y.into_bigint() > Fq::MODULUS_MINUS_ONE_DIV_TWO
+fn fq_largest<F: PrimeField>(y: &F) -> bool {
+    y.into_bigint() > F::MODULUS_MINUS_ONE_DIV_TWO
 }
 
 /// gnark's `E2.LexicographicallyLargest`: decided by `A1`, or by `A0` when `A1` is zero.
-fn fq2_largest(y: &Fq2) -> bool {
+fn fq2_largest<P: ark_ff::Fp2Config>(y: &Fp2<P>) -> bool
+where
+    P::Fp: PrimeField,
+{
     if y.c1.is_zero() {
         fq_largest(&y.c0)
     } else {
@@ -207,98 +280,138 @@ fn fq2_largest(y: &Fq2) -> bool {
     }
 }
 
-/// The flag of the encoder point starting with `first`, and how many bytes it takes.
-pub(crate) fn encoded_len(first: u8, compressed: usize) -> usize {
-    if first & FLAG_MASK == UNCOMPRESSED {
+/// How many bytes the encoder point starting with `first` takes on `C`, given its
+/// compressed length.
+pub(crate) fn encoded_len<C: GnarkCurve>(first: u8, compressed: usize) -> usize {
+    let flag = first & C::FLAG_MASK;
+    if flag == C::UNCOMPRESSED || flag == C::UNCOMPRESSED_INFINITY {
         2 * compressed
     } else {
         compressed
     }
 }
 
-/// One encoder G1 point, compressed or not, checked on the curve. BN254 G1 has cofactor 1,
-/// so on the curve is in the subgroup. `b` must be exactly the length [`encoded_len`] gives.
+/// [`encoded_g1_of`] on BN254.
 pub fn encoded_g1(b: &[u8]) -> Result<G1Affine, String> {
-    let flag = b[0] & FLAG_MASK;
-    let mut x_bytes = [0u8; 32];
-    x_bytes.copy_from_slice(&b[..32]);
-    x_bytes[0] &= !FLAG_MASK;
-    match flag {
-        UNCOMPRESSED => {
-            if b.iter().all(|&v| v == 0) {
-                return Ok(G1Affine::identity());
-            }
-            let (x, y) = (fq_be(&x_bytes), fq_be(&b[32..64]));
-            let (Some(x), Some(y)) = (x, y) else {
-                return Err("coordinate is not below the base-field modulus".into());
-            };
-            let p = G1Affine::new_unchecked(x, y);
-            if !p.is_on_curve() {
-                return Err("point is not on the curve".into());
-            }
-            Ok(p)
-        }
-        COMPRESSED_INFINITY => {
-            if x_bytes.iter().any(|&v| v != 0) {
-                return Err("compressed infinity with nonzero bytes".into());
-            }
-            Ok(G1Affine::identity())
-        }
-        COMPRESSED_SMALLEST | COMPRESSED_LARGEST => {
-            let x = fq_be(&x_bytes).ok_or("x is not below the base-field modulus")?;
-            let y2 = x.square() * x + g1::Config::COEFF_B;
-            let mut y = y2.sqrt().ok_or("x is not the abscissa of a curve point")?;
-            if fq_largest(&y) != (flag == COMPRESSED_LARGEST) {
-                y = -y;
-            }
-            Ok(G1Affine::new_unchecked(x, y))
-        }
-        _ => unreachable!("a two-bit flag has four values"),
-    }
+    encoded_g1_of::<Bn254>(b)
 }
 
-/// One encoder G2 point, compressed or not, checked on the curve and in the prime-order
-/// subgroup, which gnark's own decoder checks too.
+/// [`encoded_g2_of`] on BN254.
 pub fn encoded_g2(b: &[u8]) -> Result<G2Affine, String> {
-    let flag = b[0] & FLAG_MASK;
-    let mut x1_bytes = [0u8; 32];
-    x1_bytes.copy_from_slice(&b[..32]);
-    x1_bytes[0] &= !FLAG_MASK;
-    let p = match flag {
-        UNCOMPRESSED => {
-            if b.iter().all(|&v| v == 0) {
-                return Ok(G2Affine::identity());
-            }
-            let coords = [&x1_bytes[..], &b[32..64], &b[64..96], &b[96..128]].map(fq_be);
-            let [Some(x1), Some(x0), Some(y1), Some(y0)] = coords else {
-                return Err("coordinate is not below the base-field modulus".into());
-            };
-            let p = G2Affine::new_unchecked(Fq2::new(x0, x1), Fq2::new(y0, y1));
-            if !p.is_on_curve() {
-                return Err("point is not on the curve".into());
-            }
-            p
+    encoded_g2_of::<Bn254>(b)
+}
+
+/// The flag of an encoder point, the first coordinate's bytes with it cleared, and an
+/// error for a flag no gnark encoder writes (BLS12-381's `001`, `011` and `111`).
+fn flag_and_first<C: GnarkCurve>(b: &[u8]) -> Result<(u8, [u8; 48]), String> {
+    let flag = b[0] & C::FLAG_MASK;
+    if ![
+        C::UNCOMPRESSED,
+        C::UNCOMPRESSED_INFINITY,
+        C::COMPRESSED_INFINITY,
+        C::COMPRESSED_SMALLEST,
+        C::COMPRESSED_LARGEST,
+    ]
+    .contains(&flag)
+    {
+        return Err(format!("flag bits {flag:#04x} are not a gnark encoding"));
+    }
+    let mut first = [0u8; 48];
+    first[..C::FP_BYTES].copy_from_slice(&b[..C::FP_BYTES]);
+    first[0] &= !C::FLAG_MASK;
+    Ok((flag, first))
+}
+
+/// One encoder G1 point on `C`, compressed or not, checked on the curve and, on a curve
+/// with a G1 cofactor, in the prime-order subgroup. BN254 G1 has cofactor 1, so on the
+/// curve is in the subgroup. `b` must be exactly the length [`encoded_len`] gives.
+pub fn encoded_g1_of<C: GnarkCurve>(b: &[u8]) -> Result<C::G1Affine, String> {
+    let n = C::FP_BYTES;
+    let (flag, x_bytes) = flag_and_first::<C>(b)?;
+    let p = if flag == C::UNCOMPRESSED_INFINITY && flag != C::UNCOMPRESSED {
+        if x_bytes[..n].iter().chain(&b[n..2 * n]).any(|&v| v != 0) {
+            return Err("uncompressed infinity with nonzero bytes".into());
         }
-        COMPRESSED_INFINITY => {
-            if x1_bytes.iter().chain(&b[32..64]).any(|&v| v != 0) {
-                return Err("compressed infinity with nonzero bytes".into());
-            }
-            return Ok(G2Affine::identity());
+        return Ok(C::G1Affine::identity());
+    } else if flag == C::UNCOMPRESSED {
+        if b.iter().all(|&v| v == 0) {
+            return Ok(C::G1Affine::identity());
         }
-        COMPRESSED_SMALLEST | COMPRESSED_LARGEST => {
-            let (x1, x0) = (fq_be(&x1_bytes), fq_be(&b[32..64]));
-            let (Some(x1), Some(x0)) = (x1, x0) else {
-                return Err("x is not below the base-field modulus".into());
-            };
-            let x = Fq2::new(x0, x1);
-            let y2 = x.square() * x + g2::Config::COEFF_B;
-            let mut y = y2.sqrt().ok_or("x is not the abscissa of a curve point")?;
-            if fq2_largest(&y) != (flag == COMPRESSED_LARGEST) {
-                y = -y;
-            }
-            G2Affine::new_unchecked(x, y)
+        let (x, y) = (fq_be::<C>(&x_bytes), fq_be::<C>(&b[n..2 * n]));
+        let (Some(x), Some(y)) = (x, y) else {
+            return Err("coordinate is not below the base-field modulus".into());
+        };
+        let p = C::G1Affine::new_unchecked(x, y);
+        if !p.is_on_curve() {
+            return Err("point is not on the curve".into());
         }
-        _ => unreachable!("a two-bit flag has four values"),
+        p
+    } else if flag == C::COMPRESSED_INFINITY {
+        if x_bytes[..n].iter().any(|&v| v != 0) {
+            return Err("compressed infinity with nonzero bytes".into());
+        }
+        return Ok(C::G1Affine::identity());
+    } else {
+        let x = fq_be::<C>(&x_bytes).ok_or("x is not below the base-field modulus")?;
+        let y2 = x.square() * x + C::G1Config::COEFF_B;
+        let mut y = y2.sqrt().ok_or("x is not the abscissa of a curve point")?;
+        if fq_largest(&y) != (flag == C::COMPRESSED_LARGEST) {
+            y = -y;
+        }
+        C::G1Affine::new_unchecked(x, y)
+    };
+    if !C::G1_COFACTOR_ONE && !p.is_in_correct_subgroup_assuming_on_curve() {
+        return Err("point is not in the prime-order subgroup".into());
+    }
+    Ok(p)
+}
+
+/// One encoder G2 point on `C`, compressed or not, checked on the curve and in the
+/// prime-order subgroup, which gnark's own decoder checks too.
+pub fn encoded_g2_of<C: GnarkCurve>(b: &[u8]) -> Result<C::G2Affine, String> {
+    let n = C::FP_BYTES;
+    let (flag, x1_bytes) = flag_and_first::<C>(b)?;
+    let p = if flag == C::UNCOMPRESSED_INFINITY && flag != C::UNCOMPRESSED {
+        if x1_bytes[..n].iter().chain(&b[n..4 * n]).any(|&v| v != 0) {
+            return Err("uncompressed infinity with nonzero bytes".into());
+        }
+        return Ok(C::G2Affine::identity());
+    } else if flag == C::UNCOMPRESSED {
+        if b.iter().all(|&v| v == 0) {
+            return Ok(C::G2Affine::identity());
+        }
+        let coords = [
+            &x1_bytes[..n],
+            &b[n..2 * n],
+            &b[2 * n..3 * n],
+            &b[3 * n..4 * n],
+        ]
+        .map(fq_be::<C>);
+        let [Some(x1), Some(x0), Some(y1), Some(y0)] = coords else {
+            return Err("coordinate is not below the base-field modulus".into());
+        };
+        let p = C::G2Affine::new_unchecked(Fp2::new(x0, x1), Fp2::new(y0, y1));
+        if !p.is_on_curve() {
+            return Err("point is not on the curve".into());
+        }
+        p
+    } else if flag == C::COMPRESSED_INFINITY {
+        if x1_bytes[..n].iter().chain(&b[n..2 * n]).any(|&v| v != 0) {
+            return Err("compressed infinity with nonzero bytes".into());
+        }
+        return Ok(C::G2Affine::identity());
+    } else {
+        let (x1, x0) = (fq_be::<C>(&x1_bytes), fq_be::<C>(&b[n..2 * n]));
+        let (Some(x1), Some(x0)) = (x1, x0) else {
+            return Err("x is not below the base-field modulus".into());
+        };
+        let x = Fp2::new(x0, x1);
+        let y2 = x.square() * x + C::G2Config::COEFF_B;
+        let mut y = y2.sqrt().ok_or("x is not the abscissa of a curve point")?;
+        if fq2_largest(&y) != (flag == C::COMPRESSED_LARGEST) {
+            y = -y;
+        }
+        C::G2Affine::new_unchecked(x, y)
     };
     if !p.is_in_correct_subgroup_assuming_on_curve() {
         return Err("point is not in the prime-order subgroup".into());
@@ -306,52 +419,105 @@ pub fn encoded_g2(b: &[u8]) -> Result<G2Affine, String> {
     Ok(p)
 }
 
-/// `p` as gnark's `RawBytes`: uncompressed, all zero for infinity.
+/// [`raw_g1_of`] on BN254.
 pub fn raw_g1(p: &G1Affine) -> [u8; G1_UNCOMPRESSED] {
-    let mut out = [0u8; G1_UNCOMPRESSED];
-    if !p.infinity {
-        out[..32].copy_from_slice(&fq_to_be(&p.x));
-        out[32..].copy_from_slice(&fq_to_be(&p.y));
+    raw_g1_of::<Bn254>(p).try_into().expect("64 bytes")
+}
+
+/// [`raw_g2_of`] on BN254.
+pub fn raw_g2(p: &G2Affine) -> [u8; G2_UNCOMPRESSED] {
+    raw_g2_of::<Bn254>(p).try_into().expect("128 bytes")
+}
+
+/// `p` as gnark's `RawBytes` on `C`: uncompressed, and for infinity all zero but the
+/// curve's uncompressed-infinity flag.
+pub fn raw_g1_of<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
+    let n = C::FP_BYTES;
+    let mut out = vec![0u8; 2 * n];
+    if p.infinity {
+        out[0] = C::UNCOMPRESSED_INFINITY;
+    } else {
+        fq_to_be::<C>(&p.x, &mut out[..n]);
+        fq_to_be::<C>(&p.y, &mut out[n..]);
     }
     out
 }
 
-/// `p` as gnark's `RawBytes`: `X.A1, X.A0, Y.A1, Y.A0`, all zero for infinity.
-pub fn raw_g2(p: &G2Affine) -> [u8; G2_UNCOMPRESSED] {
-    let mut out = [0u8; G2_UNCOMPRESSED];
-    if !p.infinity {
+/// `p` as gnark's `RawBytes` on `C`: `X.A1, X.A0, Y.A1, Y.A0`, and for infinity all zero
+/// but the curve's uncompressed-infinity flag.
+pub fn raw_g2_of<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
+    let n = C::FP_BYTES;
+    let mut out = vec![0u8; 4 * n];
+    if p.infinity {
+        out[0] = C::UNCOMPRESSED_INFINITY;
+    } else {
         for (i, c) in [p.x.c1, p.x.c0, p.y.c1, p.y.c0].iter().enumerate() {
-            out[32 * i..32 * (i + 1)].copy_from_slice(&fq_to_be(c));
+            fq_to_be::<C>(c, &mut out[n * i..n * (i + 1)]);
         }
     }
     out
 }
 
+/// `p` as gnark's compressed `Bytes` on `C`.
+pub fn compressed_g1_of<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
+    let n = C::FP_BYTES;
+    let mut out = vec![0u8; n];
+    if p.infinity {
+        out[0] = C::COMPRESSED_INFINITY;
+        return out;
+    }
+    fq_to_be::<C>(&p.x, &mut out);
+    out[0] |= if fq_largest(&p.y) {
+        C::COMPRESSED_LARGEST
+    } else {
+        C::COMPRESSED_SMALLEST
+    };
+    out
+}
+
+/// `p` as gnark's compressed `Bytes` on `C`: `X.A1, X.A0`, flagged.
+pub fn compressed_g2_of<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
+    let n = C::FP_BYTES;
+    let mut out = vec![0u8; 2 * n];
+    if p.infinity {
+        out[0] = C::COMPRESSED_INFINITY;
+        return out;
+    }
+    fq_to_be::<C>(&p.x.c1, &mut out[..n]);
+    fq_to_be::<C>(&p.x.c0, &mut out[n..]);
+    out[0] |= if fq2_largest(&p.y) {
+        C::COMPRESSED_LARGEST
+    } else {
+        C::COMPRESSED_SMALLEST
+    };
+    out
+}
+
 impl Reader<'_> {
-    /// One encoder G1 point, whichever form its flag says.
-    pub(crate) fn g1(&mut self, what: &str) -> Result<G1Affine, GnarkError> {
+    /// One encoder G1 point on `C`, whichever form its flag says.
+    pub(crate) fn g1<C: GnarkCurve>(&mut self, what: &str) -> Result<C::G1Affine, GnarkError> {
         let first = self
             .peek()
             .ok_or_else(|| self.bad(format!("{what}: no bytes left")))?;
-        let b = self.take(encoded_len(first, G1_COMPRESSED))?;
-        encoded_g1(b).map_err(|e| self.bad(format!("{what}: {e}")))
+        let b = self.take(encoded_len::<C>(first, g1_compressed::<C>()))?;
+        encoded_g1_of::<C>(b).map_err(|e| self.bad(format!("{what}: {e}")))
     }
 
-    /// One encoder G2 point, whichever form its flag says.
-    pub(crate) fn g2(&mut self, what: &str) -> Result<G2Affine, GnarkError> {
+    /// One encoder G2 point on `C`, whichever form its flag says.
+    pub(crate) fn g2<C: GnarkCurve>(&mut self, what: &str) -> Result<C::G2Affine, GnarkError> {
         let first = self
             .peek()
             .ok_or_else(|| self.bad(format!("{what}: no bytes left")))?;
-        let b = self.take(encoded_len(first, G2_COMPRESSED))?;
-        encoded_g2(b).map_err(|e| self.bad(format!("{what}: {e}")))
+        let b = self.take(encoded_len::<C>(first, g2_compressed::<C>()))?;
+        encoded_g2_of::<C>(b).map_err(|e| self.bad(format!("{what}: {e}")))
     }
 }
 
 /// A header point that every honest setup makes finite and valid. The zkey loader refuses
 /// the same six for the same reason: a zeroed `beta` or `delta` switches zero knowledge
 /// off without any verifier noticing. See `snarkrs_formats::ProvingKey::load`.
-pub(crate) fn check_header_g1(
-    p: &G1Affine,
+pub(crate) fn check_header_g1<C: Curve>(
+    p: &C::G1Affine,
     part: &'static str,
     what: &str,
 ) -> Result<(), GnarkError> {
@@ -374,8 +540,8 @@ pub(crate) fn check_header_g1(
 }
 
 /// [`check_header_g1`] for G2.
-pub(crate) fn check_header_g2(
-    p: &G2Affine,
+pub(crate) fn check_header_g2<C: Curve>(
+    p: &C::G2Affine,
     part: &'static str,
     what: &str,
 ) -> Result<(), GnarkError> {
@@ -401,13 +567,14 @@ pub(crate) fn check_header_g2(
 /// and check the proof against the circuit's verifying key before returning it, as
 /// `snarkrs_groth16::prove::prove` does. [`proof::write_proof`] writes it for gnark.
 ///
-/// Only the CPU backend proves a gnark key today; every other backend refuses it.
-pub fn prove<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
-    circuit: &dyn snarkrs_groth16::PreparedCircuit,
-    witness: &GnarkWitness<'_>,
+/// The CPU backends prove a gnark key (BN254's `cpu`, BLS12-381's `bls-cpu`), and CUDA on
+/// BN254; every other backend refuses it.
+pub fn prove<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
+    circuit: &dyn snarkrs_groth16::PreparedCircuit<C>,
+    witness: &GnarkWitnessOf<'_, C>,
     rng: &mut R,
     timings: &mut snarkrs_groth16::StageTimings,
-) -> Result<snarkrs_groth16::Proof, snarkrs_groth16::ProveError> {
+) -> Result<snarkrs_groth16::ProofOf<C>, snarkrs_groth16::ProveError> {
     snarkrs_groth16::prove::prove_from_rows(
         circuit,
         witness.w(),

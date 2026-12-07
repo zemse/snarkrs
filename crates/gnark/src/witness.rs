@@ -7,8 +7,8 @@
 //!   unsafe.WriteSlice Bw  []fr.Element, B.w for each constraint
 //! ```
 //!
-//! Each `fr.Element` is four Montgomery limbs, little-endian, which is how arkworks holds an
-//! `Fr` too: both use `R = 2^256`. C is not in the file. On the constraint rows it is
+//! Each `fr.Element` is four Montgomery limbs, little-endian, on BN254 and BLS12-381 alike,
+//! which is how arkworks holds an `Fr` too: both use `R = 2^256`. C is not in the file. On the constraint rows it is
 //! `Aw * Bw`, which is exactly how snarkrs builds C from a zkey's two matrices.
 
 use crate::{GnarkError, Reader, DUMP_MARKER, FR_BYTES};
@@ -17,18 +17,21 @@ use snarkrs_field::*;
 use snarkrs_formats::binfile::{bigint, decode_records};
 use std::borrow::Cow;
 
-/// A solved witness: the wires and the two constraint-row vectors the prover needs.
+/// A BN254 [`GnarkWitnessOf`].
+pub type GnarkWitness<'a> = GnarkWitnessOf<'a, Bn254>;
+
+/// A solved witness on `C`: the wires and the two constraint-row vectors the prover needs.
 ///
 /// Owned when it came from [`GnarkWitness::read_dump`], and then scrubbed on drop like every
 /// other witness image in snarkrs. Borrowed when it came from [`GnarkWitness::from_parts`],
 /// which copies nothing: the buffers stay the caller's, to scrub when it is done with them.
-pub struct GnarkWitness<'a> {
-    w: Cow<'a, [Fr]>,
-    aw: Cow<'a, [Fr]>,
-    bw: Cow<'a, [Fr]>,
+pub struct GnarkWitnessOf<'a, C: Curve> {
+    w: Cow<'a, [C::ScalarField]>,
+    aw: Cow<'a, [C::ScalarField]>,
+    bw: Cow<'a, [C::ScalarField]>,
 }
 
-impl GnarkWitness<'static> {
+impl<C: Curve> GnarkWitnessOf<'static, C> {
     /// Map a witness dump and decode it. 1.5 GB for SP1's circuit, read once and decoded in
     /// parallel straight into the three vectors.
     pub fn read_dump(path: &std::path::Path) -> Result<Self, GnarkError> {
@@ -51,8 +54,8 @@ impl GnarkWitness<'static> {
         r.part("trailer");
         r.finish()?;
         let (w, (aw, bw)) = rayon::join(
-            || decode(w, "W"),
-            || rayon::join(|| decode(aw, "Aw"), || decode(bw, "Bw")),
+            || decode::<C>(w, "W"),
+            || rayon::join(|| decode::<C>(aw, "Aw"), || decode::<C>(bw, "Bw")),
         );
         let witness = Self {
             w: Cow::Owned(w?),
@@ -64,7 +67,7 @@ impl GnarkWitness<'static> {
     }
 }
 
-impl<'a> GnarkWitness<'a> {
+impl<'a, C: Curve> GnarkWitnessOf<'a, C> {
     /// A witness in the caller's memory, borrowed and not copied. `aw` and `bw` must have
     /// one entry per constraint, and `w[0]` must be the constant one.
     ///
@@ -72,9 +75,16 @@ impl<'a> GnarkWitness<'a> {
     /// `Fr` are both four Montgomery limbs with `R = 2^256`, see [`fr_slice`]. Every element
     /// is checked below the modulus, because that is the one thing a reinterpreted buffer
     /// can get wrong and arkworks' arithmetic assumes it.
-    pub fn from_parts(w: &'a [Fr], aw: &'a [Fr], bw: &'a [Fr]) -> Result<Self, GnarkError> {
+    pub fn from_parts(
+        w: &'a [C::ScalarField],
+        aw: &'a [C::ScalarField],
+        bw: &'a [C::ScalarField],
+    ) -> Result<Self, GnarkError> {
         for (part, v) in [("W", w), ("Aw", aw), ("Bw", bw)] {
-            if let Some(i) = v.par_iter().position_first(|x| x.0 >= Fr::MODULUS) {
+            if let Some(i) = v
+                .par_iter()
+                .position_first(|x| x.0 >= C::ScalarField::MODULUS)
+            {
                 return Err(GnarkError::Malformed {
                     part,
                     reason: format!("element {i} is not below the scalar modulus"),
@@ -99,7 +109,7 @@ impl<'a> GnarkWitness<'a> {
         }
         // Every QAP row and the public-input half of the verifier equation assume it, as in
         // the `.wtns` loader.
-        if self.w.first() != Some(&Fr::ONE) {
+        if self.w.first() != Some(&C::ScalarField::ONE) {
             return Err(GnarkError::Malformed {
                 part: "W",
                 reason: "W[0] is not 1".into(),
@@ -109,17 +119,17 @@ impl<'a> GnarkWitness<'a> {
     }
 
     /// Every wire, constant first.
-    pub fn w(&self) -> &[Fr] {
+    pub fn w(&self) -> &[C::ScalarField] {
         &self.w
     }
 
     /// `A.w`, one entry per constraint.
-    pub fn aw(&self) -> &[Fr] {
+    pub fn aw(&self) -> &[C::ScalarField] {
         &self.aw
     }
 
     /// `B.w`, one entry per constraint.
-    pub fn bw(&self) -> &[Fr] {
+    pub fn bw(&self) -> &[C::ScalarField] {
         &self.bw
     }
 
@@ -129,13 +139,13 @@ impl<'a> GnarkWitness<'a> {
     }
 
     /// The `n_public` inputs after the constant wire, which is what a verifier takes.
-    pub fn public(&self, n_public: usize) -> Option<&[Fr]> {
+    pub fn public(&self, n_public: usize) -> Option<&[C::ScalarField]> {
         self.w.get(1..n_public.checked_add(1)?)
     }
 }
 
 /// Only what this witness owns is scrubbed. A borrowed buffer is the caller's.
-impl Drop for GnarkWitness<'_> {
+impl<C: Curve> Drop for GnarkWitnessOf<'_, C> {
     fn drop(&mut self) {
         for v in [&mut self.w, &mut self.aw, &mut self.bw] {
             if let Cow::Owned(v) = v {
@@ -168,15 +178,17 @@ pub fn fr_slice(limbs: &[[u64; 4]]) -> Option<&[Fr]> {
 
 /// One dumped `[]fr.Element`: Montgomery limbs, refused at or above the modulus for the
 /// reason `snarkrs_formats::binfile::fq` gives.
-fn decode(data: &[u8], part: &'static str) -> Result<Vec<Fr>, GnarkError> {
-    decode_records(data, FR_BYTES, Fr::zero(), |i, b| {
+fn decode<C: Curve>(data: &[u8], part: &'static str) -> Result<Vec<C::ScalarField>, GnarkError> {
+    decode_records(data, FR_BYTES, C::ScalarField::zero(), |i, b| {
         let limbs = bigint(b);
-        if limbs >= Fr::MODULUS {
+        if limbs >= C::ScalarField::MODULUS {
             return Err(GnarkError::Malformed {
                 part,
                 reason: format!("element {i} is not below the scalar modulus"),
             });
         }
-        Ok(Fr::new_unchecked(limbs))
+        // The Montgomery limbs as they are, like `new_unchecked`, which ark only offers on a
+        // concrete `MontBackend`.
+        Ok(ark_ff::Fp(limbs, core::marker::PhantomData))
     })
 }

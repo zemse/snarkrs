@@ -1,4 +1,5 @@
-//! gnark's `VerifyingKey.WriteTo` and `WriteRawTo` (backend/groth16/bn254/marshal.go):
+//! gnark's `VerifyingKey.WriteTo` and `WriteRawTo` (backend/groth16/{bn254,bls12-381}/
+//! marshal.go):
 //!
 //! ```text
 //!   encoder points: G1.Alpha, G1.Beta, G2.Beta, G2.Gamma, G1.Delta, G2.Delta
@@ -11,27 +12,30 @@
 //! so one reader takes both. `G1.K` is one base per public wire, the constant wire first,
 //! which is snarkjs' IC.
 
-use crate::{check_header_g1, check_header_g2, GnarkError, Reader, G1_COMPRESSED};
+use crate::{check_header_g1, check_header_g2, g1_compressed, GnarkCurve, GnarkError, Reader};
 use snarkrs_field::*;
-use snarkrs_formats::VerifyingKey;
+use snarkrs_formats::VerifyingKeyOf;
 
-/// A gnark verifying key without commitments.
+/// A BN254 [`GnarkVerifyingKeyOf`].
+pub type GnarkVerifyingKey = GnarkVerifyingKeyOf<Bn254>;
+
+/// A gnark verifying key on `C`, without commitments.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GnarkVerifyingKey {
-    pub alpha_g1: G1Affine,
+pub struct GnarkVerifyingKeyOf<C: GnarkCurve> {
+    pub alpha_g1: C::G1Affine,
     /// Unused by the verifier; gnark keeps it "for compatibility purposes". Checked against
     /// the proving key's.
-    pub beta_g1: G1Affine,
-    pub beta_g2: G2Affine,
-    pub gamma_g2: G2Affine,
+    pub beta_g1: C::G1Affine,
+    pub beta_g2: C::G2Affine,
+    pub gamma_g2: C::G2Affine,
     /// Unused by the verifier, like `beta_g1`.
-    pub delta_g1: G1Affine,
-    pub delta_g2: G2Affine,
+    pub delta_g1: C::G1Affine,
+    pub delta_g2: C::G2Affine,
     /// `G1.K`: `[(beta u_i + alpha v_i + w_i) / gamma]_1` for each public wire.
-    pub k: Vec<G1Affine>,
+    pub k: Vec<C::G1Affine>,
 }
 
-impl GnarkVerifyingKey {
+impl<C: GnarkCurve> GnarkVerifyingKeyOf<C> {
     /// Read a `WriteTo` or `WriteRawTo` file, every point checked on the curve and in the
     /// subgroup as gnark's own decoder checks them.
     pub fn read(path: &std::path::Path) -> Result<Self, GnarkError> {
@@ -40,32 +44,32 @@ impl GnarkVerifyingKey {
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, GnarkError> {
         let mut r = Reader::new(data, "verifying key");
-        let alpha_g1 = r.g1("G1.Alpha")?;
-        let beta_g1 = r.g1("G1.Beta")?;
-        let beta_g2 = r.g2("G2.Beta")?;
-        let gamma_g2 = r.g2("G2.Gamma")?;
-        let delta_g1 = r.g1("G1.Delta")?;
-        let delta_g2 = r.g2("G2.Delta")?;
+        let alpha_g1 = r.g1::<C>("G1.Alpha")?;
+        let beta_g1 = r.g1::<C>("G1.Beta")?;
+        let beta_g2 = r.g2::<C>("G2.Beta")?;
+        let gamma_g2 = r.g2::<C>("G2.Gamma")?;
+        let delta_g1 = r.g1::<C>("G1.Delta")?;
+        let delta_g2 = r.g2::<C>("G2.Delta")?;
         for (p, what) in [
             (&alpha_g1, "G1.Alpha"),
             (&beta_g1, "G1.Beta"),
             (&delta_g1, "G1.Delta"),
         ] {
-            check_header_g1(p, "verifying key", what)?;
+            check_header_g1::<C>(p, "verifying key", what)?;
         }
         for (p, what) in [
             (&beta_g2, "G2.Beta"),
             (&gamma_g2, "G2.Gamma"),
             (&delta_g2, "G2.Delta"),
         ] {
-            check_header_g2(p, "verifying key", what)?;
+            check_header_g2::<C>(p, "verifying key", what)?;
         }
 
         r.part("G1.K");
         let n_k = r.u32_be()?;
-        // The smallest a point can be encoded is 32 bytes, so the file bounds the count
-        // before the vector is reserved.
-        if (n_k as usize).saturating_mul(G1_COMPRESSED) > r.remaining() {
+        // The smallest a point can be encoded is one coordinate, so the file bounds the
+        // count before the vector is reserved.
+        if (n_k as usize).saturating_mul(g1_compressed::<C>()) > r.remaining() {
             return Err(r.bad(format!(
                 "{n_k} points cannot fit in the {} bytes left",
                 r.remaining()
@@ -73,7 +77,7 @@ impl GnarkVerifyingKey {
         }
         let mut k = Vec::with_capacity(n_k as usize);
         for i in 0..n_k {
-            let p = r.g1(&format!("point {i}"))?;
+            let p = r.g1::<C>(&format!("point {i}"))?;
             k.push(p);
         }
 
@@ -122,8 +126,8 @@ impl GnarkVerifyingKey {
     }
 
     /// snarkrs' verifying key: gnark's `G1.K` is snarkjs' IC, constant wire first.
-    pub fn to_verifying_key(&self) -> VerifyingKey {
-        VerifyingKey {
+    pub fn to_verifying_key(&self) -> VerifyingKeyOf<C> {
+        VerifyingKeyOf {
             alpha_g1: self.alpha_g1,
             beta_g2: self.beta_g2,
             gamma_g2: self.gamma_g2,

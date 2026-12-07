@@ -6,6 +6,11 @@
 //! H on snarkjs' odd coset (built from `DomainOf`'s `5^t` roots, not ark's), same five MSM
 //! results.
 //!
+//! A gnark key ([`HBasis::GnarkBitReversed`]) proves from A.w and B.w rows on gnark-crypto's
+//! domain ([`DomainOf::gnark`], ark's `7^t` roots, which its queries are Lagrange bases
+//! over): H on the odd coset of that domain, then back to its coefficients times `1/t = -1/2`
+//! in the bit-reversed order of `pk.G1.Z`, as BN254's CPU backend does on its one domain.
+//!
 //! The MSMs use the GLV endomorphism, which is only multiplication by `lambda` on the
 //! prime-order subgroup: on a key whose bases are outside it the results differ from ark's
 //! Pippenger (both are then meaningless). [`check_key`] runs the batched subgroup check on
@@ -18,7 +23,7 @@ use rayon::prelude::*;
 use snarkrs_field::bls12_381::raw::{fr_slice_as_raw, RawFr};
 use snarkrs_field::bls12_381::subgroup::{check_g1, check_g2, SubgroupError};
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
-use snarkrs_field::DomainOf;
+use snarkrs_field::{DomainOf, Field, Zero};
 use snarkrs_formats::{HBasis, Matrix, ProvingKeyOf};
 use snarkrs_msm::bls12_381::{msm, msm_view, G1Bases, G2Bases};
 use snarkrs_ntt::bls12_381::CosetNtt;
@@ -94,10 +99,13 @@ pub struct BlsCpuCircuit {
 
 impl BlsCpuCircuit {
     pub fn new(mut pk: ProvingKeyOf<Bls12_381>) -> Result<Self, ProveError> {
-        if pk.h_basis != HBasis::SnarkjsOddCoset {
-            return Err(bad("only snarkjs keys are proved here".into()));
+        let gnark = pk.h_basis == HBasis::GnarkBitReversed;
+        let domain = if gnark {
+            DomainOf::<Bls12_381>::gnark(pk.domain_size)
+        } else {
+            DomainOf::<Bls12_381>::new(pk.domain_size)
         }
-        let domain = DomainOf::<Bls12_381>::new(pk.domain_size).map_err(|e| bad(e.to_string()))?;
+        .map_err(|e| bad(e.to_string()))?;
         if domain.size() != pk.domain_size {
             return Err(bad(format!(
                 "domain size {} is not a power of two",
@@ -107,9 +115,12 @@ impl BlsCpuCircuit {
         let shift = domain
             .proving_coset_shift()
             .map_err(|e| bad(format!("no 2n-th root of unity: {e}")))?;
-        pk.coeffs
-            .check_structure(domain.size(), pk.n_vars)
-            .map_err(|e| bad(e.to_string()))?;
+        // A gnark key carries no matrices; it proves from rows only.
+        if !gnark {
+            pk.coeffs
+                .check_structure(domain.size(), pk.n_vars)
+                .map_err(|e| bad(e.to_string()))?;
+        }
         if pk.n_vars.checked_sub(pk.n_public + 1).is_none() {
             return Err(bad(format!(
                 "n_public {} exceeds n_vars {}",
@@ -121,7 +132,7 @@ impl BlsCpuCircuit {
             ("B1", pk.b_g1_query.len(), pk.n_vars),
             ("B2", pk.b_g2_query.len(), pk.n_vars),
             ("C", pk.l_query.len(), pk.n_vars - pk.n_public - 1),
-            ("H", pk.h_query.len(), domain.size()),
+            ("H", pk.h_query.len(), pk.h_basis.bases(domain.size())),
         ];
         for (what, got, want) in lengths {
             if got != want {
@@ -133,7 +144,15 @@ impl BlsCpuCircuit {
         let ((ntt, (a, b_g1)), (b_g2, hl)) = rayon::join(
             || {
                 rayon::join(
-                    || CosetNtt::new(&domain, shift),
+                    || {
+                        if gnark {
+                            // `1/t` on the odd coset is `-1/2`, folded into the coefficients.
+                            let half = Fr::from(2u64).inverse().expect("2 is a unit mod r");
+                            CosetNtt::with_coefficients(&domain, shift, -half)
+                        } else {
+                            CosetNtt::new(&domain, shift)
+                        }
+                    },
                     || {
                         rayon::join(
                             || G1Bases::new(&pk.a_query),
@@ -226,10 +245,49 @@ impl BlsCpuCircuit {
         spare: usize,
     ) -> Result<HPolyOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
+        self.refuse_gnark_key()?;
         let start = Instant::now();
-        let (mut a, mut b, mut c) = self.gather_abc(witness, spare);
+        let (a, b, c) = self.gather_abc(witness, spare);
         t.gather_us += start.elapsed().as_micros() as u64;
 
+        // Stage 4: `A*B - C` with no division, as snarkjs' joinABC; section 9's bases fold
+        // the vanishing polynomial in.
+        Ok(HPolyOf::Host(self.h_from_abc(a, b, c, t)?))
+    }
+
+    fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
+        if witness.len() != self.pk.n_vars {
+            return Err(ProveError::WitnessLength {
+                got: witness.len(),
+                want: self.pk.n_vars,
+            });
+        }
+        Ok(())
+    }
+
+    /// `compute_h`, `msms` and `h_and_msms` are the zkey path: stage 0 gathers from the
+    /// key's matrices, and stage 9 takes `H` on the odd coset. A gnark key has neither.
+    fn refuse_gnark_key(&self) -> Result<(), ProveError> {
+        if self.pk.h_basis == HBasis::GnarkBitReversed {
+            return Err(bad(
+                "a gnark key carries no constraint matrices; prove it from A.w and B.w with \
+                 `h_and_msms_from_rows`"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stages 1-4 on stage 0's three vectors: `A*B - C` on the odd coset into `a`, which
+    /// for a gnark key then becomes H's coefficients over `t`, bit-reversed, the last one
+    /// (always zero) dropped. `b` and `c` are scrubbed.
+    fn h_from_abc(
+        &self,
+        mut a: Vec<Fr>,
+        mut b: Vec<Fr>,
+        mut c: Vec<Fr>,
+        t: &mut StageTimings,
+    ) -> Result<Vec<Fr>, ProveError> {
         let start = Instant::now();
         rayon::join(
             || self.ntt.intt_coset_ntt(&mut a),
@@ -242,8 +300,6 @@ impl BlsCpuCircuit {
         );
         t.ntt_us += start.elapsed().as_micros() as u64;
 
-        // Stage 4: `A*B - C` with no division, as snarkjs' joinABC; section 9's bases fold
-        // the vanishing polynomial in.
         let start = Instant::now();
         a.par_iter_mut()
             .zip(b.par_iter())
@@ -255,17 +311,27 @@ impl BlsCpuCircuit {
         crate::scrub(&mut b);
         crate::scrub(&mut c);
         t.pointwise_us += start.elapsed().as_micros() as u64;
-        Ok(HPolyOf::Host(a))
-    }
-
-    fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
-        if witness.len() != self.pk.n_vars {
-            return Err(ProveError::WitnessLength {
-                got: witness.len(),
-                want: self.pk.n_vars,
-            });
+        if self.pk.h_basis == HBasis::SnarkjsOddCoset {
+            return Ok(a);
         }
-        Ok(())
+
+        let start = Instant::now();
+        self.ntt.coset_to_coefficients(&mut a);
+        t.ntt_us += start.elapsed().as_micros() as u64;
+        // `bitrev(n - 1) = n - 1`. `A*B - C` vanishes on the domain and has degree at most
+        // `2n - 2`, so its quotient has degree at most `n - 2`; a nonzero here is the
+        // arithmetic above gone wrong.
+        let n = a.len();
+        if !a[n - 1].is_zero() {
+            crate::scrub(&mut a);
+            return Err(bad(format!(
+                "H has a nonzero coefficient {}, so the quotient by the vanishing polynomial \
+                 is not exact",
+                n - 1
+            )));
+        }
+        a.truncate(n - 1);
+        Ok(a)
     }
 }
 
@@ -301,6 +367,7 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
+        self.refuse_gnark_key()?;
         let h = h
             .to_host()
             .ok_or_else(|| bad("compute_h output came from another backend".into()))?;
@@ -351,8 +418,72 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
         let HPolyOf::Host(h) = &mut h else {
             unreachable!("compute_h_with returns H on the host");
         };
-        // Into the room `compute_h_with` left, so no reallocation leaves an unscrubbed copy
-        // of H behind; the `HPolyOf` scrubs the whole buffer when it drops.
+        self.merged_msms(witness, h, t)
+    }
+
+    /// Stages 1-9 from the caller's rows, the only way a gnark key proves; a zkey proves
+    /// this way too. The rows are copied into domain-sized buffers, zero padded.
+    fn h_and_msms_from_rows(
+        &self,
+        witness: &[Fr],
+        a_rows: &[Fr],
+        b_rows: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        self.check_witness(witness)?;
+        let n = self.domain.size();
+        if a_rows.len() != b_rows.len() || a_rows.len() > n {
+            return Err(bad(format!(
+                "A.w has {} rows and B.w has {}; both must be one per constraint, at most the \
+                 domain size {n}",
+                a_rows.len(),
+                b_rows.len()
+            )));
+        }
+        // Stage 0, handed over: C is A*B on the rows, and the padding rows are zero in all
+        // three. H's buffer has room for the private witness behind it.
+        let start = Instant::now();
+        let n_priv = self.hl.len() - self.h_len;
+        let pad = |rows: &[Fr], spare: usize| {
+            let mut v = Vec::with_capacity(n + spare);
+            v.extend_from_slice(rows);
+            v.resize(n, Fr::from(0u64));
+            v
+        };
+        let (a, b) = rayon::join(|| pad(a_rows, n_priv), || pad(b_rows, 0));
+        let c: Vec<Fr> = a
+            .par_iter()
+            .zip(b.par_iter())
+            .map(|(x, y)| RawFr::from_fr(x).mul(RawFr::from_fr(y)).to_fr())
+            .collect();
+        t.gather_us += start.elapsed().as_micros() as u64;
+        let mut h = HPolyOf::<Bls12_381>::Host(self.h_from_abc(a, b, c, t)?);
+        let HPolyOf::Host(h) = &mut h else {
+            unreachable!("built on the host one line up");
+        };
+        self.merged_msms(witness, h, t)
+    }
+}
+
+impl BlsCpuCircuit {
+    /// Stages 5-9 with stages 8 and 9 as one MSM over `hl`: `h` is H's scalars for the H
+    /// query, and the private witness goes in behind them.
+    fn merged_msms(
+        &self,
+        witness: &[Fr],
+        h: &mut Vec<Fr>,
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        if h.len() != self.h_len {
+            return Err(bad(format!(
+                "h has {} entries, the H query {}",
+                h.len(),
+                self.h_len
+            )));
+        }
+        // Into the room left for it, so no reallocation leaves an unscrubbed copy of H
+        // behind; the caller's `HPolyOf` scrubs the whole buffer when it drops.
+        let n_priv = self.hl.len() - self.h_len;
         debug_assert!(h.capacity() >= h.len() + n_priv);
         h.extend_from_slice(&witness[self.pk.n_public + 1..]);
         let start = Instant::now();
