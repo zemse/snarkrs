@@ -62,9 +62,10 @@ const SIMD: usize = 32;
 const ONES_GROUPS: usize = 64;
 /// Threads of the prefix sum. Must equal `BLS_SCAN_TG`.
 const SCAN_TG: usize = 256;
-/// A G2 mixed addition in G1 ones, for the command buffer budget: 41-45 M/s against
-/// 157-167 in `metal/tests/bls12_381_field.rs`'s chains.
-const G2_WEIGHT: usize = 4;
+/// A G2 addition in G1 ones, for the command buffer budget. The chains in
+/// `metal/tests/bls12_381_field.rs` say 4 (41-45 M/s against 157-167), but in the
+/// accumulation 4 let G2 buffers run 22-25 ms against G1's 11, so 8.
+const G2_WEIGHT: usize = 8;
 /// Mixed additions one command buffer may hold.
 pub(crate) const SPLIT_BUDGET: usize = 1 << 20;
 /// Sentinel of an empty spill slot, `BLS_NO_ROW`.
