@@ -138,6 +138,12 @@ pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, WitnessError> {
 /// prime, then every value as a plain little-endian integer. Byte for byte what
 /// circom_runtime's `calculateWTNSBin` builds.
 pub fn wtns_bytes(w: &[Fr]) -> Vec<u8> {
+    wtns_bytes_of(w)
+}
+
+/// [`wtns_bytes`] over any 32-byte scalar field: BN254's or BLS12-381's, told apart by the
+/// prime in the header.
+pub fn wtns_bytes_of<F: PrimeField>(w: &[F]) -> Vec<u8> {
     const N8: usize = 32;
     let mut b = Vec::with_capacity(4 * 11 + N8 + N8 * w.len());
     b.extend_from_slice(b"wtns");
@@ -146,7 +152,7 @@ pub fn wtns_bytes(w: &[Fr]) -> Vec<u8> {
     b.extend_from_slice(&1u32.to_le_bytes());
     b.extend_from_slice(&(8 + N8 as u64).to_le_bytes());
     b.extend_from_slice(&(N8 as u32).to_le_bytes());
-    b.extend_from_slice(&Fr::MODULUS.to_bytes_le());
+    b.extend_from_slice(&F::MODULUS.to_bytes_le());
     b.extend_from_slice(&(w.len() as u32).to_le_bytes());
     b.extend_from_slice(&2u32.to_le_bytes());
     b.extend_from_slice(&((N8 * w.len()) as u64).to_le_bytes());
@@ -173,7 +179,12 @@ pub fn scrub(w: &mut [Fr]) {
 /// `path` as it was; [`snarkrs_formats::stage`] states what that does and does not
 /// promise. A new file gets the umask's mode and an existing one keeps its own.
 pub fn write_wtns(path: &std::path::Path, w: &[Fr]) -> Result<(), WitnessError> {
-    let mut bytes = wtns_bytes(w);
+    write_wtns_of(path, w)
+}
+
+/// [`write_wtns`] over any 32-byte scalar field.
+pub fn write_wtns_of<F: PrimeField>(path: &std::path::Path, w: &[F]) -> Result<(), WitnessError> {
+    let mut bytes = wtns_bytes_of(w);
     let r = publish(path, |stage| {
         std::fs::write(stage, &bytes)
             .map_err(|e| WitnessError::io(format!("writing {}", path.display()), e))

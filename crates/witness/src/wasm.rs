@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use num_bigint::{BigInt, BigUint, Sign};
-use snarkrs_field::{BigInteger, Fr, PrimeField};
+use snarkrs_field::{BigInteger, CurveId, Fr, PrimeField};
 use wasmtime::{Caller, Config, Engine, Instance, InstancePre, Linker, Module, Store, TypedFunc};
 
 use crate::input::{flatten, fnv_hash, to_bigint};
@@ -332,8 +332,32 @@ impl WitnessCalculator {
         self.run(input, true)
     }
 
-    fn run(&self, input: &Input, sanity_check: bool) -> Result<Vec<Fr>, WitnessError> {
-        let mut store = Store::new(
+    /// [`calculate`](Self::calculate) over the scalar field `F`, which must be the circuit's.
+    pub fn calculate_of<F: PrimeField>(&self, input: &Input) -> Result<Vec<F>, WitnessError> {
+        self.run(input, false)
+    }
+
+    /// [`calculate_sanity_checked`](Self::calculate_sanity_checked) over the scalar field
+    /// `F`.
+    pub fn calculate_sanity_checked_of<F: PrimeField>(
+        &self,
+        input: &Input,
+    ) -> Result<Vec<F>, WitnessError> {
+        self.run(input, true)
+    }
+
+    /// The curve whose scalar field the circuit was compiled for (circom's `-p`), or `None`
+    /// for a prime snarkrs has no curve for. Runs the module's `getRawPrime` and nothing
+    /// else.
+    pub fn curve(&self) -> Result<Option<CurveId>, WitnessError> {
+        let mut store = self.store();
+        let instance = self.pre.instantiate(&mut store).map_err(wasm_err)?;
+        let s = Session::new(&mut store, &instance)?;
+        Ok(CurveId::from_r_le(&s.prime_le()))
+    }
+
+    fn store(&self) -> Store<Host> {
+        Store::new(
             &self.engine,
             Host {
                 console: self.console.clone(),
@@ -341,7 +365,15 @@ impl WitnessCalculator {
                 err: String::new(),
                 version: (1, 0, 0),
             },
-        );
+        )
+    }
+
+    fn run<F: PrimeField>(
+        &self,
+        input: &Input,
+        sanity_check: bool,
+    ) -> Result<Vec<F>, WitnessError> {
+        let mut store = self.store();
         let instance = self.pre.instantiate(&mut store).map_err(wasm_err)?;
         let result = Session::new(&mut store, &instance)
             .and_then(|mut s| s.witness(&mut store, input, sanity_check));
@@ -357,6 +389,8 @@ impl WitnessCalculator {
 /// One instance's exports, typed.
 struct Session {
     n32: usize,
+    /// The circuit's prime, `getRawPrime`.
+    prime: BigUint,
     shared: Option<usize>,
     read: TypedFunc<i32, i32>,
     write: TypedFunc<(i32, i32), ()>,
@@ -394,6 +428,7 @@ impl Session {
 
         let s = Session {
             n32: 0,
+            prime: BigUint::default(),
             shared: None,
             read: typed(store, inst, "readSharedRWMemory")?,
             write: typed(store, inst, "writeSharedRWMemory")?,
@@ -425,32 +460,58 @@ impl Session {
                     .map_err(|e| call_err(e, false))? as u32,
             );
         }
-        if BigUint::from_slice(&prime) != BigUint::from_bytes_le(&Fr::MODULUS.to_bytes_le()) {
-            return Err(WitnessError::Unsupported(format!(
-                "this circuit is over the prime {}, not BN254's scalar field; snarkrs is \
-                 Groth16 on BN254 only",
-                BigUint::from_slice(&prime)
-            )));
-        }
+        let prime = BigUint::from_slice(&prime);
         // Where `readSharedRWMemory(j)` reads, so a wire can be copied out of memory rather
         // than fetched one call per word.
         let shared = match inst.get_func(&mut *store, "getSharedRWMemoryStart") {
             Some(_) => Some(call0(store, "getSharedRWMemoryStart")? as u32 as usize),
             None => None,
         };
-        Ok(Session { n32, shared, ..s })
+        Ok(Session {
+            n32,
+            prime,
+            shared,
+            ..s
+        })
     }
 
-    fn witness(
+    /// The prime little-endian over 32 bytes, as `CurveId::from_r_le` compares it.
+    fn prime_le(&self) -> Vec<u8> {
+        let mut b = self.prime.to_bytes_le();
+        b.resize(b.len().max(32), 0);
+        b
+    }
+
+    /// Refuses a circuit whose prime is not `F`'s.
+    fn check_prime<F: PrimeField>(&self) -> Result<(), WitnessError> {
+        let want = F::MODULUS.to_bytes_le();
+        if self.prime == BigUint::from_bytes_le(&want) {
+            return Ok(());
+        }
+        let expected = CurveId::from_r_le(&want).map_or("this", CurveId::display_name);
+        Err(WitnessError::Unsupported(
+            match CurveId::from_r_le(&self.prime_le()) {
+                Some(found) => format!(
+                    "this circuit is over {found}'s scalar field, not {expected}'s; prove it \
+                     on {found}"
+                ),
+                None => format!(
+                    "this circuit is over the prime {}, not {expected}'s scalar field; snarkrs \
+                     is Groth16 on BN254 and BLS12-381 only",
+                    self.prime
+                ),
+            },
+        ))
+    }
+
+    fn witness<F: PrimeField>(
         &mut self,
         store: &mut Store<Host>,
         input: &Input,
         sanity_check: bool,
-    ) -> Result<Vec<Fr>, WitnessError> {
-        let p = BigInt::from_biguint(
-            Sign::Plus,
-            BigUint::from_bytes_le(&Fr::MODULUS.to_bytes_le()),
-        );
+    ) -> Result<Vec<F>, WitnessError> {
+        self.check_prime::<F>()?;
+        let p = BigInt::from_biguint(Sign::Plus, self.prime.clone());
         self.init
             .call(&mut *store, sanity_check as i32)
             .map_err(|e| call_err(e, false))?;
@@ -537,8 +598,10 @@ impl Session {
             for (k, pair) in limbs.chunks(2).enumerate() {
                 u[k] = pair[0] as u64 | (pair.get(1).copied().unwrap_or(0) as u64) << 32;
             }
-            let big = <Fr as PrimeField>::BigInt::new(u);
-            let x = Fr::from_bigint(big).ok_or_else(|| {
+            let mut big = F::BigInt::default();
+            let n = big.as_mut().len();
+            big.as_mut().copy_from_slice(&u[..n]);
+            let x = F::from_bigint(big).ok_or_else(|| {
                 WitnessError::Malformed(format!(
                     "wire {i} of the witness is not below the field's prime"
                 ))
@@ -546,7 +609,7 @@ impl Session {
             w.push(x);
         }
         limbs.fill(0);
-        if w.first() != Some(&Fr::from(1u64)) {
+        if w.first() != Some(&F::from(1u64)) {
             return Err(WitnessError::Malformed("witness[0] is not 1".into()));
         }
         Ok(w)
