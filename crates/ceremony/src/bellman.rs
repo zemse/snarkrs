@@ -306,7 +306,7 @@ pub fn bellman_contribute(
     input: &Path,
     output: &Path,
     entropy: &str,
-    scale: &(dyn KeyScale + 'static),
+    scale: &dyn KeyScale,
 ) -> Result<Digest, CeremonyError> {
     bellman_contribute_of::<Bn254>(input, output, entropy, scale)
 }
@@ -317,7 +317,7 @@ pub fn bellman_contribute_of<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     entropy: &str,
-    scale: &C::KeyScale,
+    scale: &C::KeyScale<'_>,
 ) -> Result<Digest, CeremonyError> {
     bellman_contribute_with_of::<C>(input, output, transcript::rng_from_entropy(entropy)?, scale)
 }
@@ -328,7 +328,7 @@ pub fn bellman_contribute_with(
     input: &Path,
     output: &Path,
     rng: CeremonyRng,
-    scale: &(dyn KeyScale + 'static),
+    scale: &dyn KeyScale,
 ) -> Result<Digest, CeremonyError> {
     bellman_contribute_with_of::<Bn254>(input, output, rng, scale)
 }
@@ -338,7 +338,7 @@ pub fn bellman_contribute_with_of<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     rng: CeremonyRng,
-    scale: &C::KeyScale,
+    scale: &C::KeyScale<'_>,
 ) -> Result<Digest, CeremonyError> {
     crate::write::staged(output, |stage| {
         bellman_contribute_inner::<C>(input, stage, rng, scale)
@@ -349,7 +349,7 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     mut rng: CeremonyRng,
-    scale: &C::KeyScale,
+    scale: &C::KeyScale<'_>,
 ) -> Result<Digest, CeremonyError> {
     let (sg1, sg2) = (C::SG1, C::SG2);
     let mut r = Reader {

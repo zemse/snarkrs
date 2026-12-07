@@ -275,7 +275,7 @@ pub fn contribute(
     zkey_out: &Path,
     name: Option<&str>,
     entropy: &str,
-    key: &(dyn KeyScale + 'static),
+    key: &dyn KeyScale,
 ) -> Result<ContributionReport, CeremonyError> {
     contribute_of::<Bn254>(zkey_in, zkey_out, name, entropy, key)
 }
@@ -286,7 +286,7 @@ pub fn contribute_of<C: CeremonyCurve>(
     zkey_out: &Path,
     name: Option<&str>,
     entropy: &str,
-    key: &C::KeyScale,
+    key: &C::KeyScale<'_>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     let mut rng = transcript::rng_from_entropy(entropy)?;
     let params = ContributionParams {
@@ -316,7 +316,7 @@ pub fn contribute_with(
     zkey_out: &Path,
     name: Option<&str>,
     rng: CeremonyRng,
-    key: &(dyn KeyScale + 'static),
+    key: &dyn KeyScale,
 ) -> Result<ContributionReport, CeremonyError> {
     contribute_with_of::<Bn254>(zkey_in, zkey_out, name, rng, key)
 }
@@ -327,7 +327,7 @@ pub fn contribute_with_of<C: CeremonyCurve>(
     zkey_out: &Path,
     name: Option<&str>,
     mut rng: CeremonyRng,
-    key: &C::KeyScale,
+    key: &C::KeyScale<'_>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     let params = ContributionParams {
         name: name.map(str::to_owned),
@@ -357,7 +357,7 @@ pub fn beacon(
     name: Option<&str>,
     beacon_hash: &[u8],
     num_iterations_exp: u8,
-    key: &(dyn KeyScale + 'static),
+    key: &dyn KeyScale,
 ) -> Result<ContributionReport, CeremonyError> {
     beacon_of::<Bn254>(
         zkey_in,
@@ -376,7 +376,7 @@ pub fn beacon_of<C: CeremonyCurve>(
     name: Option<&str>,
     beacon_hash: &[u8],
     num_iterations_exp: u8,
-    key: &C::KeyScale,
+    key: &C::KeyScale<'_>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     let iterations = check_beacon(beacon_hash, num_iterations_exp)?;
     let mut rng = transcript::rng_from_beacon_params(beacon_hash, iterations);
@@ -404,7 +404,7 @@ fn apply<C: CeremonyCurve>(
     kind: ContributionKind,
     params: ContributionParams,
     rng: &mut CeremonyRng,
-    key: &C::KeyScale,
+    key: &C::KeyScale<'_>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     crate::write::staged(zkey_out, |stage| {
         apply_inner::<C>(zkey_in, stage, kind, params, rng, key)
@@ -417,7 +417,7 @@ fn apply_inner<C: CeremonyCurve>(
     kind: ContributionKind,
     params: ContributionParams,
     rng: &mut CeremonyRng,
-    key: &C::KeyScale,
+    key: &C::KeyScale<'_>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     let file = BinFile::open(zkey_in, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&file)?;
@@ -506,7 +506,7 @@ fn apply_key_to_section<C: CeremonyCurve>(
     body: &[u8],
     id: u32,
     k: C::ScalarField,
-    key: &C::KeyScale,
+    key: &C::KeyScale<'_>,
 ) -> Result<(), CeremonyError> {
     let sg1 = C::SG1;
     if !body.len().is_multiple_of(sg1) {
@@ -568,7 +568,7 @@ pub fn verify_from_init(
     init_zkey: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    msm: &(dyn MsmBackend + 'static),
+    msm: &dyn MsmBackend,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     verify_from_init_with(init_zkey, ptau, final_zkey, msm, Check::Exact)
 }
@@ -578,7 +578,7 @@ pub fn verify_from_init_of<C: CeremonyCurve>(
     init_zkey: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     verify_from_init_with_of::<C>(init_zkey, ptau, final_zkey, msm, Check::Exact)
 }
@@ -590,7 +590,7 @@ pub fn verify_from_init_with(
     init_zkey: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    msm: &(dyn MsmBackend + 'static),
+    msm: &dyn MsmBackend,
     check: Check,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     verify_from_init_with_of::<Bn254>(init_zkey, ptau, final_zkey, msm, check)
@@ -601,7 +601,7 @@ pub fn verify_from_init_with_of<C: CeremonyCurve>(
     init_zkey: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
     check: Check,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
@@ -756,8 +756,8 @@ pub fn verify_from_r1cs(
     r1cs: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    setup_msm: &(dyn MsmBackend + 'static),
-    check_msm: &(dyn MsmBackend + 'static),
+    setup_msm: &dyn MsmBackend,
+    check_msm: &dyn MsmBackend,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     verify_from_r1cs_with(r1cs, ptau, final_zkey, setup_msm, check_msm, Check::Exact)
 }
@@ -767,8 +767,8 @@ pub fn verify_from_r1cs_of<C: CeremonyCurve>(
     r1cs: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    setup_msm: &C::Msm,
-    check_msm: &C::Msm,
+    setup_msm: &C::Msm<'_>,
+    check_msm: &C::Msm<'_>,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     verify_from_r1cs_with_of::<C>(r1cs, ptau, final_zkey, setup_msm, check_msm, Check::Exact)
 }
@@ -784,8 +784,8 @@ pub fn verify_from_r1cs_with(
     r1cs: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    setup_msm: &(dyn MsmBackend + 'static),
-    check_msm: &(dyn MsmBackend + 'static),
+    setup_msm: &dyn MsmBackend,
+    check_msm: &dyn MsmBackend,
     check: Check,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     verify_from_r1cs_with_of::<Bn254>(r1cs, ptau, final_zkey, setup_msm, check_msm, check)
@@ -796,8 +796,8 @@ pub fn verify_from_r1cs_with_of<C: CeremonyCurve>(
     r1cs: &Path,
     ptau: &Path,
     final_zkey: &Path,
-    setup_msm: &C::Msm,
-    check_msm: &C::Msm,
+    setup_msm: &C::Msm<'_>,
+    check_msm: &C::Msm<'_>,
     check: Check,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
@@ -898,21 +898,21 @@ pub fn verify_from_r1cs_with_of<C: CeremonyCurve>(
 /// bytes, and section 8, which the contributions rescaled, goes straight into the L
 /// check's random combination. What stays is a verdict per section, for
 /// [`verify_from_r1cs`] to report in snarkjs' order once `csHash` is known.
-struct Recompute<'a, C: CeremonyCurve> {
+struct Recompute<'a, 'm, C: CeremonyCurve> {
     file: &'a BinFile,
     /// The section being produced, and the comparison of it if it is one of [`COMPARED`].
     open: Option<(u32, Option<Compare<'a>>)>,
     /// `(id, byte-identical)` for every compared section produced.
     identical: Vec<(u32, bool)>,
-    l: LStream<'a, C>,
+    l: LStream<'a, 'm, C>,
     /// Sections 5 to 7 under [`Check::Random`], which setup supplies rather than produces.
-    random: Option<Random<'a, C>>,
+    random: Option<Random<'a, 'm, C>>,
 }
 
-impl<'a, C: CeremonyCurve> Recompute<'a, C> {
+impl<'a, 'm, C: CeremonyCurve> Recompute<'a, 'm, C> {
     /// `l_len` is the byte length the final key's section 8 must have; one of any other
     /// length fails its size check, so the L sums skip it.
-    fn new(file: &'a BinFile, l_len: usize, rng: &'a mut CeremonyRng, msm: &'a C::Msm) -> Self {
+    fn new(file: &'a BinFile, l_len: usize, rng: &'a mut CeremonyRng, msm: &'a C::Msm<'m>) -> Self {
         let body = file
             .unique_section(S_C)
             .ok()
@@ -938,7 +938,7 @@ impl<'a, C: CeremonyCurve> Recompute<'a, C> {
     }
 }
 
-impl<C: CeremonyCurve> SetupSink<C> for Recompute<'_, C> {
+impl<C: CeremonyCurve> SetupSink<C> for Recompute<'_, '_, C> {
     /// Section 9 is rescaled by every contribution, and the H check reads the final key's
     /// copy against the ptau, so the recomputed one would be compared against nothing.
     fn wants(&self, id: u32) -> bool {
@@ -1072,7 +1072,7 @@ fn encodes_as<T: Sync>(points: &[T], fin: &[u8], width: usize, enc: fn(&T, &mut 
 /// The L check fed by setup's section 8 as it is produced: each chunk of the recomputed C
 /// and the same points of the final key go into [`RatioSums`] under the same scalars, so
 /// neither section is ever held whole.
-struct LStream<'a, C: CeremonyCurve> {
+struct LStream<'a, 'm, C: CeremonyCurve> {
     /// The final key's section 8, when its length is the one the check needs.
     body: Option<&'a [u8]>,
     at: usize,
@@ -1080,10 +1080,10 @@ struct LStream<'a, C: CeremonyCurve> {
     /// The first error, raised when the L check is reached, as `check_l_section` would.
     failed: Option<CeremonyError>,
     rng: &'a mut CeremonyRng,
-    msm: &'a C::Msm,
+    msm: &'a C::Msm<'m>,
 }
 
-impl<C: CeremonyCurve> LStream<'_, C> {
+impl<C: CeremonyCurve> LStream<'_, '_, C> {
     fn add(&mut self, init: &[C::G1Affine]) {
         let Some(body) = self.body else { return };
         if self.failed.is_some() {
@@ -1222,7 +1222,7 @@ fn reduce<C: CeremonyCurve, G: Group<C>>(
     body: &[u8],
     r: &[C::ScalarField],
     sweep_seed: [u32; 8],
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
     mut hash: impl FnMut(Vec<u8>),
 ) -> Result<Reduced<G::Config>, Failure> {
     if Some(body.len()) != r.len().checked_mul(G::SG) {
@@ -1339,17 +1339,17 @@ fn sweep_seed(rng: &mut CeremonyRng) -> [u32; 8] {
 /// the final key's own points in their place, which [`reduce`] supplies. That stands for
 /// the hash of the composition only once the random check has shown those points are the
 /// composition, which is why [`verify_from_r1cs_with`] compares it only then.
-struct Random<'a, C: CeremonyCurve> {
+struct Random<'a, 'm, C: CeremonyCurve> {
     r: &'a [C::ScalarField],
     seed: [u32; 8],
-    msm: &'a C::Msm,
+    msm: &'a C::Msm<'m>,
     a: Option<Result<Reduced<C::G1Config>, Failure>>,
     b1: Option<Result<Reduced<C::G1Config>, Failure>>,
     b2: Option<Result<Reduced<C::G2Config>, Failure>>,
     combined: Option<Combined<C>>,
 }
 
-impl<C: CeremonyCurve> Random<'_, C> {
+impl<C: CeremonyCurve> Random<'_, '_, C> {
     /// The verdict on each section, by id.
     fn finish(self) -> Vec<(u32, Result<(), CeremonyError>)> {
         let Some(want) = self.combined else {
@@ -1401,7 +1401,7 @@ fn random_against_init<C: CeremonyCurve, G: Group<C>>(
     fin: &[u8],
     what: &str,
     rng: &mut CeremonyRng,
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
 ) -> Result<(), CeremonyError> {
     if init.len() != fin.len() || !fin.len().is_multiple_of(G::SG) {
         return Err(fail(format!("{what} section is not identical")));
@@ -1513,7 +1513,7 @@ fn check_l_section<C: CeremonyCurve>(
     delta_g2: &C::G2Affine,
     init_delta_g2: &C::G2Affine,
     rng: &mut CeremonyRng,
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
 ) -> Result<(), CeremonyError> {
     if init_body.len() != final_body.len() {
         return Err(fail("L section does not match"));
@@ -1562,7 +1562,7 @@ impl<C: CeremonyCurve> RatioSums<C> {
         init: &[C::G1Affine],
         fin: &[C::G1Affine],
         scalars: &[C::ScalarField],
-        msm: &C::Msm,
+        msm: &C::Msm<'_>,
     ) -> Result<(), CeremonyError> {
         self.init += C::msm_g1(msm, init, scalars)?;
         self.fin += C::msm_g1(msm, fin, scalars)?;
@@ -1618,7 +1618,7 @@ fn check_h_section<C: CeremonyCurve>(
     delta_g2: &C::G2Affine,
     init_delta_g2: &C::G2Affine,
     rng: &mut CeremonyRng,
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
 ) -> Result<(), CeremonyError> {
     let sg1 = C::SG1;
     let ptau = PtauOf::<C>::open(ptau_path)?;

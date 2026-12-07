@@ -355,7 +355,7 @@ fn scale_operation(
     kind: usize,
     input: &Path,
     output: &Path,
-    scale: &(dyn snarkrs_msm::KeyScale + 'static),
+    scale: &dyn snarkrs_msm::KeyScale,
 ) -> Result<(), CeremonyError> {
     let rng = transcript::rng_from_entropy_with(&[11; 64], "publication");
     let beacon = [1; 32];

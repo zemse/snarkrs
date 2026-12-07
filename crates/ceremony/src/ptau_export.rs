@@ -379,7 +379,7 @@ fn truncate_one<C: CeremonyCurve>(
 pub fn ptau_convert<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     ptau: &PtauOf<C>,
     new_ptau: &Path,
-    fft: &C::GroupFft,
+    fft: &C::GroupFft<'_>,
     log: &mut L,
 ) -> Result<(), CeremonyError> {
     let power = ptau.power();
@@ -394,7 +394,7 @@ pub fn ptau_convert<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
 fn convert_into<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     ptau: &PtauOf<C>,
     new_ptau: &Path,
-    fft: &C::GroupFft,
+    fft: &C::GroupFft<'_>,
     log: &mut L,
 ) -> Result<(), CeremonyError> {
     let power = ptau.power();

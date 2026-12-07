@@ -23,7 +23,7 @@ use crate::CeremonyError;
 ///
 /// The seams are associated types rather than trait objects of one shape, because BN254's
 /// are the `snarkrs-msm` traits over raw limbs that the Metal and CUDA crates implement,
-/// and nothing implements them for another curve. A command takes `&C::KeyScale` and so on,
+/// and nothing implements them for another curve. A command takes `&C::KeyScale<'_>` and so on,
 /// and [`CeremonyCurve::cpu_key_scale`] and its siblings are the CPU engine of each.
 pub trait CeremonyCurve: Curve + Sized {
     /// Bytes per uncompressed G1 point on disk, snarkjs' `sG1`.
@@ -48,44 +48,44 @@ pub trait CeremonyCurve: Curve + Sized {
     const SWEEP_PROVES_SUBGROUP: bool;
 
     /// `batchApplyKey`, both phases.
-    type KeyScale: ?Sized + Sync;
+    type KeyScale<'a>: ?Sized + Sync + 'a;
     /// `G.lagrangeEvaluations`, `prepare phase2` and `convert`.
-    type GroupFft: ?Sized + Sync;
+    type GroupFft<'a>: ?Sized + Sync + 'a;
     /// The multiexp of `ptau verify`, `zkey verify` and `groth16 setup`.
-    type Msm: ?Sized + Sync;
+    type Msm<'a>: ?Sized + Sync + 'a;
     /// The scalar NTT `ptau verify` and `zkey verify` take, with whatever it caches.
     type Ntt;
 
-    fn cpu_key_scale() -> &'static Self::KeyScale;
-    fn cpu_group_fft() -> &'static Self::GroupFft;
-    fn cpu_msm() -> Box<Self::Msm>;
-    fn msm_name(msm: &Self::Msm) -> &'static str;
-    fn key_scale_name(key: &Self::KeyScale) -> &'static str;
+    fn cpu_key_scale() -> &'static Self::KeyScale<'static>;
+    fn cpu_group_fft() -> &'static Self::GroupFft<'static>;
+    fn cpu_msm() -> Box<Self::Msm<'static>>;
+    fn msm_name(msm: &Self::Msm<'_>) -> &'static str;
+    fn key_scale_name(key: &Self::KeyScale<'_>) -> &'static str;
     fn new_ntt() -> Self::Ntt;
     /// In-place forward NTT over snarkjs' roots, natural order in and out.
     fn ntt_forward(ntt: &Self::Ntt, domain: &DomainOf<Self>, a: &mut [Self::ScalarField]);
 
     /// `P_i *= first * inc^i` in place.
     fn apply_key_g1(
-        key: &Self::KeyScale,
+        key: &Self::KeyScale<'_>,
         points: &mut [Self::G1Affine],
         first: Self::ScalarField,
         inc: Self::ScalarField,
     ) -> Result<(), AccelError>;
     fn apply_key_g2(
-        key: &Self::KeyScale,
+        key: &Self::KeyScale<'_>,
         points: &mut [Self::G2Affine],
         first: Self::ScalarField,
         inc: Self::ScalarField,
     ) -> Result<(), AccelError>;
 
     fn msm_g1(
-        msm: &Self::Msm,
+        msm: &Self::Msm<'_>,
         bases: &[Self::G1Affine],
         scalars: &[Self::ScalarField],
     ) -> Result<Self::G1, AccelError>;
     fn msm_g2(
-        msm: &Self::Msm,
+        msm: &Self::Msm<'_>,
         bases: &[Self::G2Affine],
         scalars: &[Self::ScalarField],
     ) -> Result<Self::G2, AccelError>;
@@ -98,7 +98,7 @@ pub trait CeremonyCurve: Curve + Sized {
     /// them.
     fn lagrange_evaluations_g1(
         points: &[Self::G1Affine],
-        fft: &Self::GroupFft,
+        fft: &Self::GroupFft<'_>,
     ) -> Result<Vec<Self::G1Affine>, CeremonyError>;
 
     /// One prepared section, every block of it: `processSection` of
@@ -109,14 +109,14 @@ pub trait CeremonyCurve: Curve + Sized {
         out: &mut BinFileWriter,
         from: u32,
         to: u32,
-        fft: &Self::GroupFft,
+        fft: &Self::GroupFft<'_>,
     ) -> Result<(), CeremonyError>;
     fn prepare_section_g2(
         src: &PtauOf<Self>,
         out: &mut BinFileWriter,
         from: u32,
         to: u32,
-        fft: &Self::GroupFft,
+        fft: &Self::GroupFft<'_>,
     ) -> Result<(), CeremonyError>;
 
     /// One output point per accumulator slot of `groth16 setup`: see
@@ -125,7 +125,7 @@ pub trait CeremonyCurve: Curve + Sized {
         slots: SlotRange<'_>,
         base: B,
         scalar: S,
-        msm: &Self::Msm,
+        msm: &Self::Msm<'_>,
     ) -> Result<Vec<Self::G1Affine>, CeremonyError>
     where
         B: Fn(&PointTerm) -> Result<Self::G1Affine, CeremonyError> + Sync,
@@ -134,7 +134,7 @@ pub trait CeremonyCurve: Curve + Sized {
         slots: SlotRange<'_>,
         base: B,
         scalar: S,
-        msm: &Self::Msm,
+        msm: &Self::Msm<'_>,
     ) -> Result<Vec<Self::G2Affine>, CeremonyError>
     where
         B: Fn(&PointTerm) -> Result<Self::G2Affine, CeremonyError> + Sync,
@@ -174,16 +174,16 @@ impl CeremonyCurve for Bn254 {
     const G2_COFACTOR: &'static [u64] = &BN254_G2_COFACTOR;
     const SWEEP_PROVES_SUBGROUP: bool = true;
 
-    type KeyScale = dyn KeyScale;
-    type GroupFft = dyn GroupFft;
-    type Msm = dyn MsmBackend;
+    type KeyScale<'a> = dyn KeyScale + 'a;
+    type GroupFft<'a> = dyn GroupFft + 'a;
+    type Msm<'a> = dyn MsmBackend + 'a;
     type Ntt = snarkrs_ntt::CpuNtt;
 
-    fn cpu_key_scale() -> &'static dyn KeyScale {
+    fn cpu_key_scale() -> &'static (dyn KeyScale + 'static) {
         &crate::CpuKeyScale
     }
 
-    fn cpu_group_fft() -> &'static dyn GroupFft {
+    fn cpu_group_fft() -> &'static (dyn GroupFft + 'static) {
         &crate::CpuGroupFft
     }
 
@@ -191,11 +191,11 @@ impl CeremonyCurve for Bn254 {
         Box::new(snarkrs_msm::CpuMsm::new())
     }
 
-    fn msm_name(msm: &dyn MsmBackend) -> &'static str {
+    fn msm_name(msm: &Self::Msm<'_>) -> &'static str {
         msm.name()
     }
 
-    fn key_scale_name(key: &dyn KeyScale) -> &'static str {
+    fn key_scale_name(key: &Self::KeyScale<'_>) -> &'static str {
         key.name()
     }
 
@@ -214,7 +214,7 @@ impl CeremonyCurve for Bn254 {
 
     #[inline]
     fn apply_key_g1(
-        key: &dyn KeyScale,
+        key: &Self::KeyScale<'_>,
         points: &mut [snarkrs_field::G1Affine],
         first: snarkrs_field::Fr,
         inc: snarkrs_field::Fr,
@@ -224,7 +224,7 @@ impl CeremonyCurve for Bn254 {
 
     #[inline]
     fn apply_key_g2(
-        key: &dyn KeyScale,
+        key: &Self::KeyScale<'_>,
         points: &mut [snarkrs_field::G2Affine],
         first: snarkrs_field::Fr,
         inc: snarkrs_field::Fr,
@@ -234,7 +234,7 @@ impl CeremonyCurve for Bn254 {
 
     #[inline]
     fn msm_g1(
-        msm: &dyn MsmBackend,
+        msm: &Self::Msm<'_>,
         bases: &[snarkrs_field::G1Affine],
         scalars: &[snarkrs_field::Fr],
     ) -> Result<snarkrs_field::G1Projective, AccelError> {
@@ -243,7 +243,7 @@ impl CeremonyCurve for Bn254 {
 
     #[inline]
     fn msm_g2(
-        msm: &dyn MsmBackend,
+        msm: &Self::Msm<'_>,
         bases: &[snarkrs_field::G2Affine],
         scalars: &[snarkrs_field::Fr],
     ) -> Result<snarkrs_field::G2Projective, AccelError> {
@@ -256,7 +256,7 @@ impl CeremonyCurve for Bn254 {
 
     fn lagrange_evaluations_g1(
         points: &[snarkrs_field::G1Affine],
-        fft: &dyn GroupFft,
+        fft: &Self::GroupFft<'_>,
     ) -> Result<Vec<snarkrs_field::G1Affine>, CeremonyError> {
         crate::prepare::lagrange_evaluations_g1(points, fft)
     }
@@ -266,7 +266,7 @@ impl CeremonyCurve for Bn254 {
         out: &mut BinFileWriter,
         from: u32,
         to: u32,
-        fft: &dyn GroupFft,
+        fft: &Self::GroupFft<'_>,
     ) -> Result<(), CeremonyError> {
         crate::prepare::process_section::<snarkrs_field::g1::Config>(src, out, from, to, fft)
     }
@@ -276,7 +276,7 @@ impl CeremonyCurve for Bn254 {
         out: &mut BinFileWriter,
         from: u32,
         to: u32,
-        fft: &dyn GroupFft,
+        fft: &Self::GroupFft<'_>,
     ) -> Result<(), CeremonyError> {
         crate::prepare::process_section::<snarkrs_field::g2::Config>(src, out, from, to, fft)
     }
@@ -285,7 +285,7 @@ impl CeremonyCurve for Bn254 {
         slots: SlotRange<'_>,
         base: B,
         scalar: S,
-        msm: &dyn MsmBackend,
+        msm: &Self::Msm<'_>,
     ) -> Result<Vec<snarkrs_field::G1Affine>, CeremonyError>
     where
         B: Fn(&PointTerm) -> Result<snarkrs_field::G1Affine, CeremonyError> + Sync,
@@ -298,7 +298,7 @@ impl CeremonyCurve for Bn254 {
         slots: SlotRange<'_>,
         base: B,
         scalar: S,
-        msm: &dyn MsmBackend,
+        msm: &Self::Msm<'_>,
     ) -> Result<Vec<snarkrs_field::G2Affine>, CeremonyError>
     where
         B: Fn(&PointTerm) -> Result<snarkrs_field::G2Affine, CeremonyError> + Sync,
@@ -321,9 +321,9 @@ impl CeremonyCurve for Bls12_381 {
     const G2_COFACTOR: &'static [u64] = &BLS12_381_G2_COFACTOR;
     const SWEEP_PROVES_SUBGROUP: bool = false;
 
-    type KeyScale = ArkCeremony;
-    type GroupFft = ArkCeremony;
-    type Msm = ArkCeremony;
+    type KeyScale<'a> = ArkCeremony;
+    type GroupFft<'a> = ArkCeremony;
+    type Msm<'a> = ArkCeremony;
     type Ntt = ();
 
     fn cpu_key_scale() -> &'static ArkCeremony {
@@ -488,13 +488,13 @@ pub trait Group<C: CeremonyCurve>: Send + Sync + 'static {
         sums: &mut [ark_ec::short_weierstrass::Projective<Self::Config>],
     );
     fn apply_key(
-        key: &C::KeyScale,
+        key: &C::KeyScale<'_>,
         points: &mut [Affine<Self::Config>],
         first: C::ScalarField,
         inc: C::ScalarField,
     ) -> Result<(), AccelError>;
     fn msm(
-        msm: &C::Msm,
+        msm: &C::Msm<'_>,
         bases: &[Affine<Self::Config>],
         scalars: &[C::ScalarField],
     ) -> Result<ark_ec::short_weierstrass::Projective<Self::Config>, AccelError>;
@@ -537,7 +537,7 @@ impl<C: CeremonyCurve> Group<C> for G1 {
     }
     #[inline]
     fn apply_key(
-        key: &C::KeyScale,
+        key: &C::KeyScale<'_>,
         points: &mut [C::G1Affine],
         first: C::ScalarField,
         inc: C::ScalarField,
@@ -546,7 +546,7 @@ impl<C: CeremonyCurve> Group<C> for G1 {
     }
     #[inline]
     fn msm(
-        msm: &C::Msm,
+        msm: &C::Msm<'_>,
         bases: &[C::G1Affine],
         scalars: &[C::ScalarField],
     ) -> Result<C::G1, AccelError> {
@@ -595,7 +595,7 @@ impl<C: CeremonyCurve> Group<C> for G2 {
     }
     #[inline]
     fn apply_key(
-        key: &C::KeyScale,
+        key: &C::KeyScale<'_>,
         points: &mut [C::G2Affine],
         first: C::ScalarField,
         inc: C::ScalarField,
@@ -604,7 +604,7 @@ impl<C: CeremonyCurve> Group<C> for G2 {
     }
     #[inline]
     fn msm(
-        msm: &C::Msm,
+        msm: &C::Msm<'_>,
         bases: &[C::G2Affine],
         scalars: &[C::ScalarField],
     ) -> Result<C::G2, AccelError> {

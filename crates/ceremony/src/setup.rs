@@ -167,7 +167,7 @@ pub fn setup(
     r1cs_path: &Path,
     ptau_path: &Path,
     out_path: &Path,
-    msm: &(dyn MsmBackend + 'static),
+    msm: &dyn MsmBackend,
 ) -> Result<SetupReport, CeremonyError> {
     setup_of::<Bn254>(r1cs_path, ptau_path, out_path, msm)
 }
@@ -177,7 +177,7 @@ pub fn setup_of<C: CeremonyCurve>(
     r1cs_path: &Path,
     ptau_path: &Path,
     out_path: &Path,
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
 ) -> Result<SetupReport, CeremonyError> {
     crate::write::staged(out_path, |stage| {
         let setup = Prepared::<C>::open(r1cs_path, ptau_path)?;
@@ -249,7 +249,7 @@ impl<C: CeremonyCurve> Prepared<C> {
     pub(crate) fn run<S: SetupSink<C>>(
         &self,
         sink: &mut S,
-        msm: &C::Msm,
+        msm: &C::Msm<'_>,
         combine: Option<&[C::ScalarField]>,
     ) -> Result<SetupReport, CeremonyError> {
         let Self { ptau, r1cs, header } = self;
@@ -1184,7 +1184,7 @@ pub fn compose_points_g1<C: CeremonyCurve>(
     slots: SlotRange<'_>,
     bases: &LagrangeBlocks<C>,
     r1cs: &R1csOf<C>,
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
 ) -> Result<Vec<C::G1Affine>, CeremonyError> {
     C::compose_g1(
         slots,
@@ -1201,7 +1201,7 @@ pub fn compose_points_g2<C: CeremonyCurve>(
     slots: SlotRange<'_>,
     bases: &LagrangeBlocks<C>,
     r1cs: &R1csOf<C>,
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
 ) -> Result<Vec<C::G2Affine>, CeremonyError> {
     C::compose_g2(
         slots,
@@ -1231,7 +1231,7 @@ fn combine_sections<C: CeremonyCurve>(
     bases: &LagrangeBlocks<C>,
     r: &[C::ScalarField],
     n_public: usize,
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
 ) -> Result<Combined<C>, CeremonyError> {
     let (a, b) = lagrange_scalars(r1cs, r, n_public)?;
     let mut sums = Combined::<C>::default();

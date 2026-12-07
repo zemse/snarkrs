@@ -278,7 +278,7 @@ fn process_section<C: CeremonyCurve, G: Group<C>>(
     w: &mut BinFileWriter,
     plan: &SectionPlan<C::ScalarField>,
     response: &mut Transcript,
-    scale: &C::KeyScale,
+    scale: &C::KeyScale<'_>,
 ) -> Result<Affine<G::Config>, CeremonyError> {
     let chunk = response_chunk(G::SG).min(plan.n_points.max(1));
     let group = chunk * KEY_GROUP;
@@ -371,7 +371,7 @@ fn apply_contribution<C: CeremonyCurve>(
     kind: ContributionKind,
     params: ContributionParams,
     make_key: impl FnOnce(&Digest) -> PtauKeyOf<C>,
-    scale: &C::KeyScale,
+    scale: &C::KeyScale<'_>,
 ) -> Result<Phase1Report, CeremonyError> {
     crate::write::staged(ptau_out, |stage| {
         apply_contribution_inner::<C>(ptau_in, stage, kind, params, make_key, scale)
@@ -384,7 +384,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     kind: ContributionKind,
     params: ContributionParams,
     make_key: impl FnOnce(&Digest) -> PtauKeyOf<C>,
-    scale: &C::KeyScale,
+    scale: &C::KeyScale<'_>,
 ) -> Result<Phase1Report, CeremonyError> {
     let ptau = PtauOf::<C>::open(ptau_in)?;
     let header = *ptau.header();
@@ -549,7 +549,7 @@ pub fn contribute(
     ptau_out: &Path,
     name: Option<&str>,
     entropy: &str,
-    key: &(dyn KeyScale + 'static),
+    key: &dyn KeyScale,
 ) -> Result<Phase1Report, CeremonyError> {
     contribute_of::<Bn254>(ptau_in, ptau_out, name, entropy, key)
 }
@@ -560,7 +560,7 @@ pub fn contribute_of<C: CeremonyCurve>(
     ptau_out: &Path,
     name: Option<&str>,
     entropy: &str,
-    key: &C::KeyScale,
+    key: &C::KeyScale<'_>,
 ) -> Result<Phase1Report, CeremonyError> {
     let params = ContributionParams {
         name: name.map(str::to_owned),
@@ -577,7 +577,7 @@ pub fn contribute_with(
     ptau_out: &Path,
     params: ContributionParams,
     rng: CeremonyRng,
-    key: &(dyn KeyScale + 'static),
+    key: &dyn KeyScale,
 ) -> Result<Phase1Report, CeremonyError> {
     contribute_with_of::<Bn254>(ptau_in, ptau_out, params, rng, key)
 }
@@ -588,7 +588,7 @@ pub fn contribute_with_of<C: CeremonyCurve>(
     ptau_out: &Path,
     params: ContributionParams,
     mut rng: CeremonyRng,
-    key: &C::KeyScale,
+    key: &C::KeyScale<'_>,
 ) -> Result<Phase1Report, CeremonyError> {
     apply_contribution::<C>(
         ptau_in,
@@ -608,7 +608,7 @@ pub fn beacon(
     name: Option<&str>,
     beacon_hash: &[u8],
     num_iterations_exp: u8,
-    key: &(dyn KeyScale + 'static),
+    key: &dyn KeyScale,
 ) -> Result<Phase1Report, CeremonyError> {
     beacon_of::<Bn254>(
         ptau_in,
@@ -627,7 +627,7 @@ pub fn beacon_of<C: CeremonyCurve>(
     name: Option<&str>,
     beacon_hash: &[u8],
     num_iterations_exp: u8,
-    key: &C::KeyScale,
+    key: &C::KeyScale<'_>,
 ) -> Result<Phase1Report, CeremonyError> {
     let iterations = check_beacon(beacon_hash, num_iterations_exp)?;
     let params = ContributionParams {
@@ -838,7 +838,7 @@ fn verify_powers<C: CeremonyCurve, G: Group<C>>(
     singular_indexes: &[usize],
     rng: &mut CeremonyRng,
     hasher: &mut Transcript,
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
 ) -> Result<PowersCheck<G::Config>, CeremonyError> {
     let mut r1 = Projective::<G::Config>::zero();
     let mut r2 = Projective::<G::Config>::zero();
@@ -901,7 +901,7 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
     lagrange_section: u32,
     power: u32,
     seed: [u32; 8],
-    msm: &C::Msm,
+    msm: &C::Msm<'_>,
     ntt: &C::Ntt,
 ) -> Result<(), CeremonyError> {
     let top = if tau_section == ptau::S_TAU_G1 {

@@ -868,7 +868,7 @@ pub fn prepared_element_count(section: u32, power: u32) -> Option<usize> {
 pub fn prepare_phase2(
     ptau_in: &Path,
     ptau_out: &Path,
-    fft: &(dyn GroupFft + 'static),
+    fft: &dyn GroupFft,
 ) -> Result<(), CeremonyError> {
     prepare_phase2_of::<snarkrs_field::Bn254>(ptau_in, ptau_out, fft)
 }
@@ -877,7 +877,7 @@ pub fn prepare_phase2(
 pub fn prepare_phase2_of<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
-    fft: &C::GroupFft,
+    fft: &C::GroupFft<'_>,
 ) -> Result<(), CeremonyError> {
     crate::write::staged(ptau_out, |stage| {
         prepare_phase2_inner::<C>(ptau_in, stage, fft)
@@ -887,7 +887,7 @@ pub fn prepare_phase2_of<C: CeremonyCurve>(
 fn prepare_phase2_inner<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
-    fft: &C::GroupFft,
+    fft: &C::GroupFft<'_>,
 ) -> Result<(), CeremonyError> {
     let src = PtauOf::<C>::open(ptau_in)?;
     let power = src.header().power;
