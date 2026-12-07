@@ -31,7 +31,9 @@ Neither variable causes ignored tests to run.
   skips but the gnark half of the prove gate, which runs `go run . verify` in
   `test-support/gnark` and needs `go` on `PATH`. `go run . gen toy` there regenerates
   the fixture with a fresh setup, and `go run . r1cs toy/circuit.r1cs` rewrites just the
-  circuit, which compiles the same for every setup.
+  circuit, which compiles the same for every setup. `test-support/gnark/toy-bls12-381` is
+  the same circuit on BLS12-381: every command takes `-curve bls12-381` first
+  (`go run . -curve bls12-381 gen toy-bls12-381`).
 - gnark-convert (`crates/gnark-convert`): the toy fixture, plus `tiny_mul` and
   `js_1x1_d8` under `bench/artifacts` for the zkey side. gnark's verifier needs `go`,
   and the snarkjs halves need `snarkjs` on `PATH` or `SNARKJS`.

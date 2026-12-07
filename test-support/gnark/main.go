@@ -1,9 +1,13 @@
-// Command gnark-fixture writes a toy gnark v0.14.0 Groth16 BN254 fixture for snarkrs-gnark,
-// and verifies a proof against a gnark verifying key with gnark's own groth16.Verify.
+// Command gnark-fixture writes a toy gnark v0.14.0 Groth16 fixture for snarkrs-gnark, on
+// BN254 or BLS12-381, and verifies a proof against a gnark verifying key with gnark's own
+// groth16.Verify.
 //
-//	go run . gen <dir>
-//	go run . r1cs <circuit.r1cs>
-//	go run . verify <vk.bin> <public.bin> <proof.bin>
+//	go run . [-curve bn254|bls12-381] gen <dir>
+//	go run . [-curve bn254|bls12-381] r1cs <circuit.r1cs>
+//	go run . [-curve bn254|bls12-381] verify <vk.bin> <public.bin> <proof.bin>
+//
+// The curve is BN254 unless -curve says otherwise. toy/ is the BN254 fixture and
+// toy-bls12-381/ the BLS12-381 one, both written by gen.
 //
 // gen writes, into <dir>:
 //
@@ -12,6 +16,7 @@
 //	witness.bin unsafe.WriteMarker, then unsafe.WriteSlice of W (every wire, W[0] = 1),
 //	            Aw and Bw (A.w and B.w per constraint), as []fr.Element
 //	public.bin  the public inputs W[1..nbPublic], 32 bytes each, big-endian, canonical
+//	            (fr.Bytes is 32 on both curves)
 //	proof.bin   a gnark proof of the same witness, Proof.WriteRawTo
 //	circuit.r1cs the compiled circuit, cs.WriteTo
 //
@@ -27,17 +32,23 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 
 	"github.com/consensys/gnark-crypto/ecc"
+	frbls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/consensys/gnark-crypto/utils/unsafe"
 	"github.com/consensys/gnark/backend/groth16"
+	groth16bls12381 "github.com/consensys/gnark/backend/groth16/bls12-381"
 	groth16bn254 "github.com/consensys/gnark/backend/groth16/bn254"
 	"github.com/consensys/gnark/backend/witness"
+	"github.com/consensys/gnark/constraint"
+	csbls12381 "github.com/consensys/gnark/constraint/bls12-381"
 	cs "github.com/consensys/gnark/constraint/bn254"
 	"github.com/consensys/gnark/frontend"
 	"github.com/consensys/gnark/frontend/cs/r1cs"
@@ -73,19 +84,19 @@ func (c *toy) Define(api frontend.API) error {
 	return nil
 }
 
-// assignment is the witness: S[i] = 3i + 7, X = 5, and Y, Sum and Low computed here.
-func assignment() *toy {
+// assignment is the witness over the scalar field of modulus r: S[i] = 3i + 7, X = 5, and
+// Y, Sum and Low computed here.
+func assignment(r *big.Int) *toy {
 	var a toy
-	var x, acc, sum, s fr.Element
-	x.SetUint64(5)
-	acc.Set(&x)
+	x := big.NewInt(5)
+	acc := new(big.Int).Set(x)
+	sum := new(big.Int)
 	for i := range a.S {
-		s.SetUint64(uint64(3*i + 7))
+		s := big.NewInt(int64(3*i + 7))
 		a.S[i] = s
-		var t fr.Element
-		t.Mul(&s, &x)
-		acc.Square(&acc).Add(&acc, &t)
-		sum.Add(&sum, &s)
+		t := new(big.Int).Mul(s, x)
+		acc.Mul(acc, acc).Add(acc, t).Mod(acc, r)
+		sum.Add(sum, s).Mod(sum, r)
 	}
 	a.X = x
 	a.Y = acc
@@ -102,11 +113,26 @@ func main() {
 }
 
 func run(args []string) error {
+	flags := flag.NewFlagSet("gnark-fixture", flag.ContinueOnError)
+	name := flags.String("curve", "bn254", "bn254 or bls12-381")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	var curve ecc.ID
+	switch *name {
+	case "bn254":
+		curve = ecc.BN254
+	case "bls12-381", "bls12_381", "bls12381":
+		curve = ecc.BLS12_381
+	default:
+		return fmt.Errorf("curve %q is neither bn254 nor bls12-381", *name)
+	}
+	args = flags.Args()
 	switch {
 	case len(args) == 2 && args[0] == "gen":
-		return gen(args[1])
+		return gen(curve, args[1])
 	case len(args) == 2 && args[0] == "r1cs":
-		ccs, err := frontend.Compile(ecc.BN254.ScalarField(), r1cs.NewBuilder, &toy{})
+		ccs, err := frontend.Compile(curve.ScalarField(), r1cs.NewBuilder, &toy{})
 		if err != nil {
 			return fmt.Errorf("compile: %w", err)
 		}
@@ -116,40 +142,128 @@ func run(args []string) error {
 		}
 		return os.WriteFile(args[1], buf.Bytes(), 0o644)
 	case len(args) == 4 && args[0] == "verify":
-		return verify(args[1], args[2], args[3])
+		return verify(curve, args[1], args[2], args[3])
 	default:
-		return errors.New("usage: gen <dir> | r1cs <circuit.r1cs> | verify <vk.bin> <public.bin> <proof.bin>")
+		return errors.New("usage: [-curve bn254|bls12-381] gen <dir> | r1cs <circuit.r1cs> | verify <vk.bin> <public.bin> <proof.bin>")
 	}
 }
 
-func gen(dir string) error {
-	ccs, err := frontend.Compile(ecc.BN254.ScalarField(), r1cs.NewBuilder, &toy{})
-	if err != nil {
-		return fmt.Errorf("compile: %w", err)
-	}
+// fixture is what gen writes that only the curve's own packages can write.
+type fixture struct {
+	dump        func(io.Writer) error
+	solution    func(io.Writer) error
+	public      func(io.Writer)
+	rawProof    func(io.Writer) error
+	constraints int
+	wires       int
+	nbPublic    int
+	domain      uint64
+}
+
+func bn254Fixture(ccs constraint.ConstraintSystem, full witness.Witness, pk groth16.ProvingKey, proof groth16.Proof) (*fixture, error) {
 	r1, ok := ccs.(*cs.R1CS)
 	if !ok {
-		return errors.New("not a BN254 R1CS")
+		return nil, errors.New("not a BN254 R1CS")
+	}
+	raw, err := r1.Solve(full)
+	if err != nil {
+		return nil, fmt.Errorf("solve: %w", err)
+	}
+	sol := raw.(*cs.R1CSSolution)
+	if len(sol.A) != r1.GetNbConstraints() || len(sol.B) != r1.GetNbConstraints() {
+		return nil, fmt.Errorf("solution has %d and %d rows for %d constraints", len(sol.A), len(sol.B), r1.GetNbConstraints())
+	}
+	nbPublic := r1.GetNbPublicVariables()
+	return &fixture{
+		dump: pk.(*groth16bn254.ProvingKey).WriteDump,
+		solution: func(w io.Writer) error {
+			if err := unsafe.WriteMarker(w); err != nil {
+				return err
+			}
+			for _, v := range []fr.Vector{sol.W, sol.A, sol.B} {
+				if err := unsafe.WriteSlice(w, []fr.Element(v)); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		public: func(w io.Writer) {
+			for i := 1; i < nbPublic; i++ {
+				b := sol.W[i].Bytes()
+				w.Write(b[:])
+			}
+		},
+		rawProof: func(w io.Writer) error {
+			_, err := proof.(*groth16bn254.Proof).WriteRawTo(w)
+			return err
+		},
+		constraints: r1.GetNbConstraints(),
+		wires:       len(sol.W),
+		nbPublic:    nbPublic,
+		domain:      pk.(*groth16bn254.ProvingKey).Domain.Cardinality,
+	}, nil
+}
+
+func bls12381Fixture(ccs constraint.ConstraintSystem, full witness.Witness, pk groth16.ProvingKey, proof groth16.Proof) (*fixture, error) {
+	r1, ok := ccs.(*csbls12381.R1CS)
+	if !ok {
+		return nil, errors.New("not a BLS12-381 R1CS")
+	}
+	raw, err := r1.Solve(full)
+	if err != nil {
+		return nil, fmt.Errorf("solve: %w", err)
+	}
+	sol := raw.(*csbls12381.R1CSSolution)
+	if len(sol.A) != r1.GetNbConstraints() || len(sol.B) != r1.GetNbConstraints() {
+		return nil, fmt.Errorf("solution has %d and %d rows for %d constraints", len(sol.A), len(sol.B), r1.GetNbConstraints())
+	}
+	nbPublic := r1.GetNbPublicVariables()
+	return &fixture{
+		dump: pk.(*groth16bls12381.ProvingKey).WriteDump,
+		solution: func(w io.Writer) error {
+			if err := unsafe.WriteMarker(w); err != nil {
+				return err
+			}
+			for _, v := range []frbls12381.Vector{sol.W, sol.A, sol.B} {
+				if err := unsafe.WriteSlice(w, []frbls12381.Element(v)); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		public: func(w io.Writer) {
+			for i := 1; i < nbPublic; i++ {
+				b := sol.W[i].Bytes()
+				w.Write(b[:])
+			}
+		},
+		rawProof: func(w io.Writer) error {
+			_, err := proof.(*groth16bls12381.Proof).WriteRawTo(w)
+			return err
+		},
+		constraints: r1.GetNbConstraints(),
+		wires:       len(sol.W),
+		nbPublic:    nbPublic,
+		domain:      pk.(*groth16bls12381.ProvingKey).Domain.Cardinality,
+	}, nil
+}
+
+func gen(curve ecc.ID, dir string) error {
+	ccs, err := frontend.Compile(curve.ScalarField(), r1cs.NewBuilder, &toy{})
+	if err != nil {
+		return fmt.Errorf("compile: %w", err)
 	}
 	pk, vk, err := groth16.Setup(ccs)
 	if err != nil {
 		return fmt.Errorf("setup: %w", err)
 	}
-	full, err := frontend.NewWitness(assignment(), ecc.BN254.ScalarField())
+	full, err := frontend.NewWitness(assignment(curve.ScalarField()), curve.ScalarField())
 	if err != nil {
 		return fmt.Errorf("witness: %w", err)
 	}
 	public, err := full.Public()
 	if err != nil {
 		return err
-	}
-	raw, err := r1.Solve(full)
-	if err != nil {
-		return fmt.Errorf("solve: %w", err)
-	}
-	sol := raw.(*cs.R1CSSolution)
-	if len(sol.A) != r1.GetNbConstraints() || len(sol.B) != r1.GetNbConstraints() {
-		return fmt.Errorf("solution has %d and %d rows for %d constraints", len(sol.A), len(sol.B), r1.GetNbConstraints())
 	}
 	proof, err := groth16.Prove(ccs, pk, full)
 	if err != nil {
@@ -158,12 +272,22 @@ func gen(dir string) error {
 	if err := groth16.Verify(proof, vk, public); err != nil {
 		return fmt.Errorf("gnark does not verify its own proof: %w", err)
 	}
+	var f *fixture
+	switch curve {
+	case ecc.BN254:
+		f, err = bn254Fixture(ccs, full, pk, proof)
+	case ecc.BLS12_381:
+		f, err = bls12381Fixture(ccs, full, pk, proof)
+	}
+	if err != nil {
+		return err
+	}
 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	var buf bytes.Buffer
-	if err := pk.(*groth16bn254.ProvingKey).WriteDump(&buf); err != nil {
+	if err := f.dump(&buf); err != nil {
 		return err
 	}
 	if err := write(dir, "pk.dump", buf.Bytes()); err != nil {
@@ -177,28 +301,19 @@ func gen(dir string) error {
 		return err
 	}
 	buf.Reset()
-	if err := unsafe.WriteMarker(&buf); err != nil {
+	if err := f.solution(&buf); err != nil {
 		return err
-	}
-	for _, v := range []fr.Vector{sol.W, sol.A, sol.B} {
-		if err := unsafe.WriteSlice(&buf, []fr.Element(v)); err != nil {
-			return err
-		}
 	}
 	if err := write(dir, "witness.bin", buf.Bytes()); err != nil {
 		return err
 	}
 	buf.Reset()
-	nbPublic := r1.GetNbPublicVariables()
-	for i := 1; i < nbPublic; i++ {
-		b := sol.W[i].Bytes()
-		buf.Write(b[:])
-	}
+	f.public(&buf)
 	if err := write(dir, "public.bin", buf.Bytes()); err != nil {
 		return err
 	}
 	buf.Reset()
-	if _, err := proof.(*groth16bn254.Proof).WriteRawTo(&buf); err != nil {
+	if err := f.rawProof(&buf); err != nil {
 		return err
 	}
 	if err := write(dir, "proof.bin", buf.Bytes()); err != nil {
@@ -212,16 +327,16 @@ func gen(dir string) error {
 		return err
 	}
 	fmt.Printf("constraints %d, wires %d, public %d (with the constant wire), domain %d\n",
-		r1.GetNbConstraints(), len(sol.W), nbPublic, pk.(*groth16bn254.ProvingKey).Domain.Cardinality)
+		f.constraints, f.wires, f.nbPublic, f.domain)
 	return nil
 }
 
-func verify(vkPath, publicPath, proofPath string) error {
-	vk := groth16.NewVerifyingKey(ecc.BN254)
+func verify(curve ecc.ID, vkPath, publicPath, proofPath string) error {
+	vk := groth16.NewVerifyingKey(curve)
 	if err := readFrom(vkPath, vk); err != nil {
 		return fmt.Errorf("read vk: %w", err)
 	}
-	proof := groth16.NewProof(ecc.BN254)
+	proof := groth16.NewProof(curve)
 	if err := readFrom(proofPath, proof); err != nil {
 		return fmt.Errorf("read proof: %w", err)
 	}
@@ -231,7 +346,7 @@ func verify(vkPath, publicPath, proofPath string) error {
 	}
 	// A public witness is a 12-byte header and whole scalars, so never a multiple of 32.
 	if len(raw)%fr.Bytes == 12 {
-		public, err := witness.New(ecc.BN254.ScalarField())
+		public, err := witness.New(curve.ScalarField())
 		if err != nil {
 			return err
 		}
@@ -248,16 +363,18 @@ func verify(vkPath, publicPath, proofPath string) error {
 		return fmt.Errorf("public inputs are %d bytes, not a multiple of %d", len(raw), fr.Bytes)
 	}
 	n := len(raw) / fr.Bytes
+	r := curve.ScalarField()
 	values := make(chan any, n)
 	for i := 0; i < n; i++ {
-		var e fr.Element
-		if err := e.SetBytesCanonical(raw[i*fr.Bytes : (i+1)*fr.Bytes]); err != nil {
-			return fmt.Errorf("public input %d: %w", i, err)
+		// SetBytesCanonical's refusal, for either field.
+		e := new(big.Int).SetBytes(raw[i*fr.Bytes : (i+1)*fr.Bytes])
+		if e.Cmp(r) >= 0 {
+			return fmt.Errorf("public input %d: not below the scalar modulus", i)
 		}
 		values <- e
 	}
 	close(values)
-	public, err := witness.New(ecc.BN254.ScalarField())
+	public, err := witness.New(r)
 	if err != nil {
 		return err
 	}
