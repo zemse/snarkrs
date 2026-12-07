@@ -18,6 +18,7 @@
 //! keys are checked for that at load (`snarkrs_field::bls12_381::subgroup`). Points at
 //! infinity and zero scalars cost nothing past the prescan.
 
+pub mod batch;
 pub mod glv;
 
 use ark_ec::short_weierstrass::{Affine, Projective};
