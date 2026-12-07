@@ -5,7 +5,7 @@
 - Apple Metal
 - NVIDIA CUDA
 - WebGPU ([demo](https://gpu-snark.vercel.app/))
-- BN254 support
+- BN254 support, and BLS12-381 on the CPU
 - Backends behind a rust feature flags
 - Library support
 
@@ -183,6 +183,38 @@ instead, after checking every point is canonically encoded, on its curve and, fo
 order-r subgroup. A wrong key passes it with probability under 2^-126. On a 2^25 circuit with
 18.5 million signals the r1cs form takes 115 s instead of 210, at a 4.7 GB peak footprint
 instead of 5.1.
+
+### BLS12-381
+
+The curve is the files', read from their headers as snarkjs reads it: the zkey's for `groth16
+prove` and `fullprove`, the vkey's `curve` for `groth16 verify`, the wasm's prime for `wtns
+calculate` (circom `-p bls12381`). On a BLS12-381 file these run and match snarkjs: `groth16
+prove`, `fullprove` and `verify`, `wtns calculate`, `debug` and `export json`, `zkey export
+verificationkey`, `json` and `soliditycalldata`, `file info` and `trace`. snarkjs verifies the
+proofs and snarkrs verifies snarkjs'.
+
+```sh
+snarkrs wtns calculate circuit_js/circuit.wasm input.json witness.wtns   # -p bls12381
+snarkrs groth16 prove circuit_final.zkey witness.wtns proof.json public.json
+snarkjs groth16 verify verification_key.json public.json proof.json    # OK!
+```
+
+What it does not do yet:
+
+- It proves on the CPU only, on plain arkworks (about 1.7 s for js_16x16_d32's 2^18
+  constraints on an M2 Max). `--backend auto` is the CPU; `metal`, `cuda` and `wgpu` are an
+  error, as is `--constant-work`.
+- The ceremony (`powersoftau`, `groth16 setup`, `zkey contribute`, `beacon`, `verify`,
+  `bellman`) and the r1cs commands (`r1cs info`, `print`, `export json`, `wtns check`) say
+  `not yet supported on bls12381`. A native witness binary is BN254 only; use the wasm.
+- `zkey export solidityverifier` refuses. Its contract runs on the EVM's BN254 pairing
+  precompiles, and the one snarkjs writes for a BLS12-381 key cannot verify its proofs.
+
+A BLS12-381 key's G1 query is checked on the curve as it loads, not in the subgroup: the
+subgroup test is about 70 us a point, 3.9 s on js_16x16_d32 against 51 ms for the curve
+check. A bad point still cannot get a proof out, because `prove` verifies the proof before
+writing it, and refuses an `A` or `C` outside the subgroup. `--subgroup-check` checks every
+query point, G1 and G2, at load instead, on either curve.
 
 ### witnesses
 
