@@ -109,9 +109,10 @@ impl Gpu {
     }
 }
 
-fn check(style: PointStyle) {
+fn check(style: PointStyle, fq_mul_rolled: bool) {
     let o = Options {
         point_style: style,
+        fq_mul_rolled,
         ..Options::default_for(Dialect::Msl)
     };
     let gpu = Gpu::new(&module(Dialect::Msl, &o));
@@ -139,12 +140,14 @@ fn check(style: PointStyle) {
 
 #[test]
 fn bls12_381_msl_matches_the_cpu_straight() {
-    check(PointStyle::Straight);
+    check(PointStyle::Straight, true);
+    check(PointStyle::Straight, false);
 }
 
 #[test]
 fn bls12_381_msl_matches_the_cpu_microcoded() {
-    check(PointStyle::Microcoded);
+    check(PointStyle::Microcoded, true);
+    check(PointStyle::Microcoded, false);
 }
 
 /// BN254 chains over `msm.metal`'s own routines, the same ABI as the BLS bench kernels.
@@ -258,16 +261,24 @@ fn rate(
 #[ignore = "GPU timing; run alone under the bench lock"]
 fn bls12_381_throughput() {
     let threads = 1 << 18;
-    let style = std::env::var("G16_BLS_POINT_STYLE").ok();
     let mut rows = Vec::new();
-    for st in [PointStyle::Straight, PointStyle::Microcoded] {
-        if style.is_some() && Options::from_env(Dialect::Msl).point_style != st {
-            continue;
-        }
-        let o = Options {
-            point_style: st,
-            ..Options::default_for(Dialect::Msl)
-        };
+    let d = Options::default_for(Dialect::Msl);
+    for o in [
+        d,
+        Options {
+            fq_mul_rolled: true,
+            ..d
+        },
+        Options {
+            point_style: PointStyle::Microcoded,
+            ..d
+        },
+        Options {
+            point_style: PointStyle::Microcoded,
+            fq_mul_rolled: true,
+            ..d
+        },
+    ] {
         let gpu = Gpu::new(&module(Dialect::Msl, &o));
         for b in BENCHES {
             let (sa, sb) = seeds(b.a, b.b);
