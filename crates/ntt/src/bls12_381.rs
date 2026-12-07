@@ -9,7 +9,9 @@
 //! forward all work on the same contiguous `BLOCK`-element pieces, so they run fused, one
 //! cache-resident piece per task; only the remaining wide passes stream the whole vector.
 //!
-//! The roots are [`DomainOf`]'s, `5^t` squared down as snarkjs takes them, not ark's.
+//! The roots are [`DomainOf`]'s, `5^t` squared down as snarkjs takes them, not ark's, unless
+//! the domain is [`DomainOf::gnark`]'s. [`CosetNtt::coset_to_coefficients`] is the inverse
+//! half on its own, coset evaluations to bit-reversed coefficients, for a gnark key's H.
 
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::raw::{fr_slice_as_raw_mut, RawFr};
@@ -32,6 +34,26 @@ pub struct CosetNtt {
     /// Position `p` holds `shift^bitrev(p) / n`: the coset scale in the order the inverse
     /// leaves the coefficients.
     coset: Vec<RawFr>,
+    /// Position `p` holds `factor * shift^-bitrev(p) / n`, from [`CosetNtt::with_coefficients`]
+    /// only; empty otherwise.
+    back: Vec<RawFr>,
+}
+
+/// `pw[bitrev(p)] * scale` at each position `p`.
+fn bitrev_scaled(pw: &[RawFr], scale: RawFr) -> Vec<RawFr> {
+    let n = pw.len();
+    let log = n.trailing_zeros();
+    (0..n)
+        .into_par_iter()
+        .map(|p| {
+            let i = if log == 0 {
+                0
+            } else {
+                p.reverse_bits() >> (usize::BITS - log)
+            };
+            pw[i].mul(scale)
+        })
+        .collect()
 }
 
 fn powers(base: Fr, n: usize) -> Vec<RawFr> {
@@ -52,28 +74,27 @@ impl CosetNtt {
     /// Tables for `domain` and the coset `shift`.
     pub fn new(domain: &DomainOf<Bls12_381>, shift: Fr) -> Self {
         let n = domain.size();
-        let log = n.trailing_zeros();
         let tw = powers(domain.group_gen(), n / 2);
         let tw_inv = powers(domain.group_gen_inv(), n / 2);
         let scale = RawFr::from_fr(&domain.size_inv());
-        let pw = powers(shift, n);
-        let coset = (0..n)
-            .into_par_iter()
-            .map(|p| {
-                let i = if log == 0 {
-                    0
-                } else {
-                    p.reverse_bits() >> (usize::BITS - log)
-                };
-                pw[i].mul(scale)
-            })
-            .collect();
+        let coset = bitrev_scaled(&powers(shift, n), scale);
         CosetNtt {
             n,
             tw,
             tw_inv,
             coset,
+            back: Vec::new(),
         }
+    }
+
+    /// [`Self::new`] with the table [`Self::coset_to_coefficients`] needs, which multiplies
+    /// every coefficient by `factor` on the way.
+    pub fn with_coefficients(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Fr) -> Self {
+        let mut t = Self::new(domain, shift);
+        let shift_inv = shift.inverse().expect("a coset shift is nonzero");
+        let scale = RawFr::from_fr(&(domain.size_inv() * factor));
+        t.back = bitrev_scaled(&powers(shift_inv, t.n), scale);
+        t
     }
 
     pub fn size(&self) -> usize {
@@ -108,6 +129,29 @@ impl CosetNtt {
             dit_pass(v, &self.tw, n, len);
             len *= 2;
         }
+    }
+
+    /// Evaluations on the coset, natural order, to `factor` times the coefficients of the
+    /// polynomial they interpolate, in place, in bit-reversed order: the decimation-in-
+    /// frequency inverse and the coset scale of [`Self::intt_coset_ntt`] without the forward
+    /// transform. Needs a transform from [`Self::with_coefficients`].
+    pub fn coset_to_coefficients(&self, v: &mut [Fr]) {
+        assert_eq!(v.len(), self.n, "vector length is not the domain size");
+        assert_eq!(self.back.len(), self.n, "built without with_coefficients");
+        let v = fr_slice_as_raw_mut(v);
+        let n = self.n;
+        let block = BLOCK.min(n);
+        let mut len = n;
+        while len > block {
+            dif_pass(v, &self.tw_inv, n, len);
+            len /= 2;
+        }
+        v.par_chunks_mut(block).enumerate().for_each(|(k, piece)| {
+            dif_local(piece, &self.tw_inv, n);
+            for (x, s) in piece.iter_mut().zip(&self.back[k * block..]) {
+                *x = x.mul(*s);
+            }
+        });
     }
 
     /// The forward transform alone, natural order in and out, for tests: the local and wide
@@ -303,6 +347,41 @@ mod tests {
             t.ntt(&mut f);
             reference_ntt(&mut r, d.group_gen());
             assert_eq!(f, r, "ntt 2^{log}");
+        }
+    }
+
+    /// Coefficients evaluated on the coset by the reference come back, scaled and in
+    /// bit-reversed order, on gnark's domain as on snarkjs'.
+    #[test]
+    fn coset_to_coefficients_inverts_a_coset_evaluation() {
+        for log in [0u32, 1, 2, 3, 5, 8, 15, 17] {
+            for d in [
+                DomainOf::<Bls12_381>::new(1 << log).unwrap(),
+                DomainOf::<Bls12_381>::gnark(1 << log).unwrap(),
+            ] {
+                let shift = d.proving_coset_shift().unwrap();
+                let factor = Fr::from(77u64);
+                let t = CosetNtt::with_coefficients(&d, shift, factor);
+                let n = d.size();
+                let coef = pseudo(n, 5 + log as u64);
+                // P(shift w^i) = sum_j (c_j shift^j) w^ij
+                let mut v = coef.clone();
+                let mut x = Fr::from(1u64);
+                for c in v.iter_mut() {
+                    *c *= x;
+                    x *= shift;
+                }
+                reference_ntt(&mut v, d.group_gen());
+                t.coset_to_coefficients(&mut v);
+                for (p, got) in v.iter().enumerate() {
+                    let j = if log == 0 {
+                        0
+                    } else {
+                        p.reverse_bits() >> (usize::BITS - log)
+                    };
+                    assert_eq!(*got, coef[j] * factor, "2^{log} position {p}");
+                }
+            }
         }
     }
 }
