@@ -75,7 +75,12 @@ fn env_u32(name: &str) -> Option<u32> {
 pub const SEG_THREADS: u32 = 32_768;
 pub const L0_MIN: u32 = 8;
 /// Slots one `segp` thread folds. `G16_BLS_SEGP_LEN` overrides.
-pub const LP: u32 = 16;
+///
+/// The upper levels run a few hundred threads, so they cost serial VM latency and not
+/// throughput: under the bench lock at load 11 to 23, js_2x2_d16 median 58 to 59 ms at 8
+/// against 67 to 75 at 16 and 108 at 64, js_16x16_d32 430 to 438 against 477 to 487. 4 to 6
+/// were within the noise of 8.
+pub const LP: u32 = 8;
 /// Target threads for `reduce`. `G16_BLS_RED_THREADS` overrides.
 pub const RED_THREADS: u32 = 8_192;
 

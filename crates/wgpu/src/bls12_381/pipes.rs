@@ -137,6 +137,8 @@ pub fn int_module(device: &WgpuBackend, o: &Options, local_log: u32) -> Result<M
             ),
             (entry::DIF_WIDE, &[(N_X, Rw), (N_TWI, Ro), (N_P, Uniform)]),
             (entry::DIT_WIDE, &[(N_X, Rw), (N_TW, Ro), (N_P, Uniform)]),
+            (entry::DIF_WIDE4, &[(N_X, Rw), (N_TWI, Ro), (N_P, Uniform)]),
+            (entry::DIT_WIDE4, &[(N_X, Rw), (N_TW, Ro), (N_P, Uniform)]),
             (
                 entry::NTT_LOCAL,
                 &[
