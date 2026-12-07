@@ -23,7 +23,7 @@ use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz, GLV_LAMBDA};
 use snarkrs_field::bls12_381::raw::{BlsField, RawFq};
 use snarkrs_field::bls12_381::{g1, subgroup, Bls12_381, Fr, G1Projective};
 use snarkrs_field::DomainOf;
-use snarkrs_msm::bls12_381::batch::{self, BatchState, Pt};
+use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, Pt};
 use snarkrs_msm::AccelError;
 
 use crate::ptau::{PtauOf, S_TAU_G1};
@@ -47,6 +47,9 @@ const KEY_TASK: usize = 1024;
 /// Most butterflies per task of a group FFT pass, which is also the ladder's batch.
 const BUTTERFLIES_PER_TASK: usize = 1024;
 
+/// Largest block [`prepare_section`] transforms side by side with the smaller ones.
+const CONCURRENT_MAX: usize = 1 << 20;
+
 /// Fewest butterflies per task while the pass has enough to give each thread four tasks
 /// of at least this. Below it a batch pays more for its inversions than the threads gain.
 const MIN_PER_TASK: usize = 64;
@@ -65,7 +68,7 @@ fn raw<P: BlsCurve>(p: &Affine<P>) -> Pt<P::F> {
 
 /// `P_i *= first * inc^i` in place, `batchApplyKey`: batched GLV ladders, one `inc` power
 /// a task and a running product inside it.
-pub fn apply_key<P: BlsCurve<ScalarField = Fr>>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
+pub fn apply_key<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
     if first_outside(points).is_some() {
         crate::ark::apply_key(points, first, inc);
         return;
@@ -93,7 +96,7 @@ pub fn apply_key<P: BlsCurve<ScalarField = Fr>>(points: &mut [Affine<P>], first:
 /// zero halves, so no endomorphism image enters the sum and it is the literal one on any
 /// point. `ptau verify`'s 32-bit scalars are all like that and skip the check, which costs
 /// about what the multiexp does.
-pub fn msm<P: BlsCurve<ScalarField = Fr>>(
+pub fn msm<P: BatchCurve>(
     op: &'static str,
     bases: &[Affine<P>],
     scalars: &[Fr],
@@ -178,7 +181,7 @@ fn prev_power_of_two(x: usize) -> usize {
 /// inverse of the primitive `n`-th root and `size_inv` `1/n`. Every finite point must be in
 /// the prime-order subgroup. Radix-2 decimation in time over a bit-reversed input, the
 /// `1/n` riding on the last pass.
-fn ifft<P: BlsCurve<ScalarField = Fr>>(a: &mut [Pt<P::F>], w_inv: Fr, size_inv: Fr) {
+fn ifft<P: BatchCurve>(a: &mut [Pt<P::F>], w_inv: Fr, size_inv: Fr) {
     let n = a.len();
     if n <= 1 {
         return;
@@ -191,8 +194,8 @@ fn ifft<P: BlsCurve<ScalarField = Fr>>(a: &mut [Pt<P::F>], w_inv: Fr, size_inv: 
     for e in (1..bits).rev() {
         roots[e] = roots[e + 1].square();
     }
-    for e in 1..=bits {
-        mix_pass::<P>(a, e as u32, roots[e], (e == bits).then_some(size_inv));
+    for (e, w) in roots.iter().enumerate().skip(1) {
+        mix_pass::<P>(a, e as u32, *w, (e == bits).then_some(size_inv));
     }
 }
 
@@ -200,7 +203,7 @@ fn ifft<P: BlsCurve<ScalarField = Fr>>(a: &mut [Pt<P::F>], w_inv: Fr, size_inv: 
 /// for the `j`-th butterfly of every group of `2^exp`, both outputs times `s` when `scale`
 /// is `Some(s)`. Tasks are sized in butterflies, not groups, so the first pass (a
 /// butterfly a group) and the last (one group) both spread.
-fn mix_pass<P: BlsCurve<ScalarField = Fr>>(a: &mut [Pt<P::F>], exp: u32, w: Fr, scale: Option<Fr>) {
+fn mix_pass<P: BatchCurve>(a: &mut [Pt<P::F>], exp: u32, w: Fr, scale: Option<Fr>) {
     let per_group = 1usize << exp;
     let half = per_group >> 1;
     let fill = a.len() / 2 / (4 * rayon::current_num_threads().max(1));
@@ -235,7 +238,7 @@ fn mix_pass<P: BlsCurve<ScalarField = Fr>>(a: &mut [Pt<P::F>], exp: u32, w: Fr, 
 /// ladders (each `hi` whose twiddle is not one, and each `lo` when scaled), then the sums
 /// and differences with one shared inversion.
 #[allow(clippy::type_complexity)]
-fn butterflies<P: BlsCurve<ScalarField = Fr>>(
+fn butterflies<P: BatchCurve>(
     st: &mut Work<P::F>,
     mut runs: Vec<(&mut [Pt<P::F>], &mut [Pt<P::F>], usize)>,
     w: Fr,
@@ -361,7 +364,7 @@ fn plus_minus_special<F: BlsField>(u: Pt<F>, t: Pt<F>) -> (Pt<F>, Pt<F>) {
 /// The two-coset split ffjavascript takes at `bits == TWO_ADICITY + 1` is not needed:
 /// BLS12-381's `Fr` has 2-adicity 32, and the largest block a power-28 ceremony prepares is
 /// 2^29.
-pub fn lagrange_evaluations<P: BlsCurve<ScalarField = Fr>>(
+pub fn lagrange_evaluations<P: BatchCurve>(
     points: &[Affine<P>],
 ) -> Result<Vec<Affine<P>>, CeremonyError> {
     let n = points.len();
@@ -374,9 +377,20 @@ pub fn lagrange_evaluations<P: BlsCurve<ScalarField = Fr>>(
     if bits > Fr::TWO_ADICITY {
         return Err(CeremonyError::CircuitTooBig(bits));
     }
-    if first_outside(points).is_some() {
+    let in_subgroup = first_outside(points).is_none();
+    transform(points, in_subgroup)
+}
+
+/// [`lagrange_evaluations`] with the subgroup verdict on `points` already in hand.
+fn transform<P: BatchCurve>(
+    points: &[Affine<P>],
+    in_subgroup: bool,
+) -> Result<Vec<Affine<P>>, CeremonyError> {
+    if !in_subgroup {
         return crate::ark::lagrange_evaluations::<Bls12_381, P>(points);
     }
+    let n = points.len();
+    let bits = n.trailing_zeros();
     let domain = DomainOf::<Bls12_381>::new(n).map_err(|_| CeremonyError::CircuitTooBig(bits))?;
     let mut a: Vec<Pt<P::F>> = points.par_iter().map(raw::<P>).collect();
     ifft::<P>(&mut a, domain.group_gen_inv(), domain.size_inv());
@@ -399,6 +413,10 @@ pub fn group_ifft_g1(a: &mut [G1Projective]) -> Result<(), CeremonyError> {
 
 /// `processSection` of `prepare phase2` for one pair of sections: one block per power,
 /// ascending, and one extra block for section 2, whose last input is the point at infinity.
+///
+/// Every block's input is a prefix of the section, so the section is read and checked
+/// against the subgroup once, the check's fixed cost (a subgroup test per subset sum) not
+/// paid again for each of the small blocks.
 pub fn prepare_section<G>(
     src: &PtauOf<Bls12_381>,
     out: &mut BinFileWriter,
@@ -407,21 +425,32 @@ pub fn prepare_section<G>(
 ) -> Result<(), CeremonyError>
 where
     G: Group<Bls12_381>,
-    G::Config: BlsCurve<ScalarField = Fr>,
+    G::Config: BatchCurve,
 {
     let power = src.header().power;
     let last = if from == S_TAU_G1 { power + 1 } else { power };
+    if last > Fr::TWO_ADICITY {
+        return Err(CeremonyError::CircuitTooBig(last));
+    }
+    let top = 1usize << last;
+    let mut points = src.points::<G>(from, 0, if last > power { top - 1 } else { top })?;
+    let in_subgroup = first_outside(&points).is_none();
+    points.resize(top, Affine::identity());
     out.start_section(to)?;
-    for p in 0..=last {
-        let n = 1usize << p;
-        let input = if p <= power {
-            src.points::<G>(from, 0, n)?
-        } else {
-            let mut input = src.points::<G>(from, 0, n - 1)?;
-            input.push(Affine::identity());
-            input
-        };
-        let block = lagrange_evaluations::<G::Config>(&input)?;
+    // The blocks up to CONCURRENT_MAX run side by side, so the passes of the small ones
+    // fill the threads a large one leaves idle at its pass barriers; the larger ones have
+    // threads enough alone and go one at a time, keeping the resident set near the top
+    // block's.
+    let together = (last as usize + 1).min(CONCURRENT_MAX.trailing_zeros() as usize + 1);
+    let small: Vec<Vec<Affine<G::Config>>> = (0..together)
+        .into_par_iter()
+        .map(|p| transform::<G::Config>(&points[..1usize << p], in_subgroup))
+        .collect::<Result<_, _>>()?;
+    for block in small {
+        G::write_slice(out, &block)?;
+    }
+    for p in together..=last as usize {
+        let block = transform::<G::Config>(&points[..1usize << p], in_subgroup)?;
         G::write_slice(out, &block)?;
     }
     out.end_section()
@@ -449,7 +478,7 @@ pub fn compose<P, B, S>(
     scalar: S,
 ) -> Result<Vec<Affine<P>>, CeremonyError>
 where
-    P: BlsCurve<ScalarField = Fr>,
+    P: BatchCurve,
     B: Fn(&PointTerm) -> Result<Affine<P>, CeremonyError> + Sync,
     S: Fn(&PointTerm) -> Result<Fr, CeremonyError> + Sync,
 {
@@ -559,7 +588,7 @@ mod tests {
     /// with the point at infinity, repeated and negated inputs among them.
     #[test]
     fn group_ifft_matches_ark() {
-        fn inputs<P: BlsCurve<ScalarField = Fr>>(n: usize) -> Vec<Affine<P>> {
+        fn inputs<P: BatchCurve>(n: usize) -> Vec<Affine<P>> {
             let g = Projective::<P>::generator();
             let mut v: Vec<Projective<P>> =
                 (0..n).map(|i| g * Fr::from(7 * i as u64 + 3)).collect();
