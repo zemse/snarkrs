@@ -186,6 +186,63 @@ pub fn verification_key_text(vk: &snarkrs_formats::VerifyingKey) -> String {
     ))
 }
 
+/// [`verification_key_text`] on any curve, the `curve` name and the widths `C`'s: byte for
+/// byte what `snarkjs zkey export verificationkey` writes for a zkey holding `vk`. The
+/// BN254 functions above are left as they are; a test holds the two to the same text.
+pub fn verification_key_text_of<C: snarkrs_field::Curve>(
+    vk: &snarkrs_formats::VerifyingKeyOf<C>,
+) -> String {
+    use ark_ff::{Field, PrimeField};
+    use snarkrs_field::AffineRepr;
+    let dec = |x: C::BaseField| Value::String(x.to_string());
+    let zero = || dec(C::BaseField::from(0u64));
+    let one = || dec(C::BaseField::from(1u64));
+    let g1 = |p: &C::G1Affine| {
+        Value::Array(match p.xy() {
+            None => vec![zero(), one(), zero()],
+            Some((x, y)) => vec![dec(x), dec(y), one()],
+        })
+    };
+    let pair = |c0: Value, c1: Value| Value::Array(vec![c0, c1]);
+    let g2 = |p: &C::G2Affine| {
+        Value::Array(match p.xy() {
+            None => vec![
+                pair(zero(), zero()),
+                pair(one(), zero()),
+                pair(zero(), zero()),
+            ],
+            Some((x, y)) => vec![
+                pair(dec(x.c0), dec(x.c1)),
+                pair(dec(y.c0), dec(y.c1)),
+                pair(one(), zero()),
+            ],
+        })
+    };
+    // `e(alpha_1, beta_2)` in F12, nested 2 x 3 x 2 by the tower, which is the order of
+    // its base prime field elements.
+    let ab: Vec<Value> = C::pairing(vk.alpha_g1, vk.beta_g2)
+        .0
+        .to_base_prime_field_elements()
+        .map(|x| Value::String(x.into_bigint().to_string()))
+        .collect();
+    let alphabeta = Value::Array(
+        ab.chunks(6)
+            .map(|half| Value::Array(half.chunks(2).map(|c| Value::Array(c.to_vec())).collect()))
+            .collect(),
+    );
+    render_fields(&[
+        ("protocol", Value::String("groth16".into())),
+        ("curve", Value::String(C::ID.snarkjs_name().into())),
+        ("nPublic", Value::from(vk.ic.len().saturating_sub(1))),
+        ("vk_alpha_1", g1(&vk.alpha_g1)),
+        ("vk_beta_2", g2(&vk.beta_g2)),
+        ("vk_gamma_2", g2(&vk.gamma_g2)),
+        ("vk_delta_2", g2(&vk.delta_g2)),
+        ("vk_alphabeta_12", alphabeta),
+        ("IC", Value::Array(vk.ic.iter().map(g1).collect())),
+    ])
+}
+
 fn render_fields(fields: &[(&'static str, Value)]) -> String {
     let mut text = String::from("{\n");
     for (i, (key, value)) in fields.iter().enumerate() {
