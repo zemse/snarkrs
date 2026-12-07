@@ -365,35 +365,40 @@ fn the_default_load_checks_the_curve_and_the_opt_in_the_subgroup() {
     use ark_ec::short_weierstrass::Affine;
     use snarkrs_field::bls12_381::{g1, Bls12_381};
     use snarkrs_field::{AffineRepr, Curve};
-    for dir in artifacts(
+    // One artifact is enough; the rest only add load time.
+    let Some(dir) = artifacts(
         "the_default_load_checks_the_curve_and_the_opt_in_the_subgroup",
         &["circuit.wtns"],
-    ) {
-        let zkey = dir.join("circuit.zkey");
-        bls12_381::ProvingKey::load_subgroup_checked(&zkey).unwrap();
-        let point = (1u64..)
-            .find_map(|x| {
-                Affine::<g1::Config>::get_point_from_x_unchecked(Fq::from(x), false)
-                    .filter(|p| !p.is_in_correct_subgroup_assuming_on_curve())
-            })
-            .unwrap();
-        assert!(point.is_on_curve() && !point.is_zero());
-        let mut bytes = std::fs::read(&zkey).unwrap();
-        let at = section_offset(&bytes, 5);
-        Bls12_381::fq_to_montgomery_le(&point.x, &mut bytes[at..]);
-        Bls12_381::fq_to_montgomery_le(&point.y, &mut bytes[at + 48..]);
-        let dir = std::env::temp_dir().join(format!("snarkrs-subgroup-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let bad = dir.join("bad.zkey");
-        std::fs::write(&bad, &bytes).unwrap();
-        bls12_381::ProvingKey::load(&bad).unwrap();
-        let e = bls12_381::ProvingKey::load_subgroup_checked(&bad)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(e.contains("section 5") && e.contains("point 0"), "{e}");
-        std::fs::remove_dir_all(&dir).ok();
-        // One artifact is enough; the rest only add load time.
-        break;
-    }
+    )
+    .into_iter()
+    .next() else {
+        return;
+    };
+    let zkey = dir.join("circuit.zkey");
+    bls12_381::ProvingKey::load_subgroup_checked(&zkey).unwrap();
+    let point = (1u64..)
+        .find_map(|x| {
+            Affine::<g1::Config>::get_point_from_x_unchecked(Fq::from(x), false)
+                .filter(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+        })
+        .unwrap();
+    assert!(point.is_on_curve() && !point.is_zero());
+    let mut bytes = std::fs::read(&zkey).unwrap();
+    let at = section_offset(&bytes, 5);
+    Bls12_381::fq_to_montgomery_le(&point.x, &mut bytes[at..]);
+    Bls12_381::fq_to_montgomery_le(&point.y, &mut bytes[at + 48..]);
+    let dir = std::env::temp_dir().join(format!("snarkrs-subgroup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad.zkey");
+    std::fs::write(&bad, &bytes).unwrap();
+    bls12_381::ProvingKey::load(&bad).unwrap();
+    let e = bls12_381::ProvingKey::load_subgroup_checked(&bad)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        e.contains("section 5") && e.contains("point 0 is not in the prime-order subgroup"),
+        "{e}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }
