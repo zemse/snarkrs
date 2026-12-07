@@ -87,7 +87,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
 use snarkrs_ceremony::{
     bellman, challenge, contribute as zkey_mpc, phase1, prepare, ptau as ptau_file, ptau_export,
-    r1cs::R1csOf, r1cs_export, setup, solidity, sym::Syms, vkey, wtns_check, ArkCeremony,
+    r1cs::R1csOf, r1cs_export, setup, solidity, sym::Syms, vkey, wtns_check, BlsCeremony,
     CeremonyCurve, CeremonyError,
 };
 use snarkrs_cli::curve::CliCurve;
@@ -1519,7 +1519,7 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
                 }
                 CurveId::Bls12_381 => {
                     bls_cpu_only("groth16 setup", backend.backend)?;
-                    setup::setup_of::<Bls12_381>(&r1cs, &ptau, &out, &ArkCeremony)
+                    setup::setup_of::<Bls12_381>(&r1cs, &ptau, &out, &BlsCeremony)
                 }
             }
             .with_context(|| format!("setting up {}", r1cs.display()))?;
@@ -1702,8 +1702,8 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                             r1cs,
                             ptau,
                             zkey,
-                            &ArkCeremony,
-                            &ArkCeremony,
+                            &BlsCeremony,
+                            &BlsCeremony,
                             method,
                         ),
                         zkey,
@@ -1731,7 +1731,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                         init,
                         ptau,
                         zkey,
-                        &ArkCeremony,
+                        &BlsCeremony,
                         method,
                     ),
                     zkey,
