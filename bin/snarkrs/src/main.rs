@@ -259,7 +259,7 @@ enum PtauCmd {
     /// Fully determined by the power: no randomness and no timestamps, so two runs produce
     /// identical bytes.
     New {
-        /// bn128 (also bn254, alt_bn128). bls12381 is not yet supported here.
+        /// bn128 (also bn254, alt_bn128) or bls12381.
         curve: String,
         /// log2 of the largest circuit the ceremony serves, 1 to 28.
         power: String,
@@ -375,7 +375,7 @@ enum PtauExportCmd {
 enum PtauChallengeCmd {
     /// Contribute to a challenge file, writing a response to import.
     Contribute {
-        /// bn128 (also bn254, alt_bn128). bls12381 is not yet supported here.
+        /// bn128 (also bn254, alt_bn128) or bls12381.
         curve: String,
         /// The challenge, from `powersoftau export challenge`.
         challenge: String,
@@ -615,7 +615,7 @@ enum ZkeyBellmanCmd {
     ///
     /// The result goes back into the zkey with `zkey import bellman`.
     Contribute {
-        /// bn128 (also bn254, alt_bn128). bls12381 is not yet supported here.
+        /// bn128 (also bn254, alt_bn128) or bls12381.
         curve: String,
         /// The MPCParameters file, from `zkey export bellman`.
         input: PathBuf,

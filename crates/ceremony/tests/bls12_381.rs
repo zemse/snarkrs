@@ -587,7 +587,7 @@ fn r1cs_and_wtns_commands_match_snarkjs() {
 }
 
 /// A BLS12-381 file is named by its header and refused by name on the BN254 entry points,
-/// and the Solidity verifier, which only exists for BN254, refuses it.
+/// and the Solidity verifier renders the EIP-2537 contract for it.
 #[test]
 fn files_name_their_curve_and_bn254_refuses_them() {
     let test = "files_name_their_curve_and_bn254_refuses_them";
@@ -628,10 +628,8 @@ fn files_name_their_curve_and_bn254_refuses_them() {
     wrong(snarkrs_ceremony::ptau::Ptau::open(&ptau).err().unwrap());
     wrong(snarkrs_ceremony::r1cs::R1cs::open(&r1cs).err().unwrap());
     wrong(phase1::verify(&ptau).unwrap_err());
-    assert!(matches!(
-        snarkrs_ceremony::solidity::solidity_verifier(&zkey),
-        Err(CeremonyError::BadParams(_))
-    ));
+    let sol = snarkrs_ceremony::solidity::solidity_verifier(&zkey).unwrap();
+    assert!(sol.contains("PAIRING_CHECK"), "{sol}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
