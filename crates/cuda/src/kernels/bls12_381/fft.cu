@@ -1,19 +1,24 @@
 // BLS12-381 group inverse FFT, the work of `ptau prepare` and `ptau convert`: radix-2
 // decimation in time over a block loaded in bit-reversed order, one butterfly a thread,
-// one launch a pass, the 1/n riding on the last pass.
+// one launch a pass, then every point times 1/n.
 //
 // Concatenated after msm.cu, whose `bpt_*` overloads it calls for both groups. Each
 // twiddle product is a 4-bit fixed-window ladder over the whole 255-bit standard-form
 // scalar: 252 doublings and 63 additions for every thread of a warp alike, the window's
-// multiple read from a 16-entry table in local memory. No GLV: the endomorphism is the
-// scalar only on the prime-order subgroup, and a ptau's points are whatever its file
-// holds, so this is the group's answer on any point, as the CPU's literal fallback is.
+// multiple read from a 16-entry table in local memory. One out-of-line copy per group with
+// its loops kept rolled: inlined into the pass kernels it took the unit's cold compile on
+// a T4 from about a minute to over seven.
+//
+// No GLV, and no scalars folded together: the endomorphism is the scalar, and [a]([b]P) is
+// [ab mod r]P, only on the prime-order subgroup, while a ptau's points are whatever its file
+// holds. So the twiddles and the 1/n are applied one after the other, in the CPU's literal
+// order, and this is its answer on any point.
 //
 // Pass e (1 to log_n) works on groups of 2^e points with h = 2^(e-1): butterfly j of a
 // group takes u = a[g + j], t = [w_e^j] a[g + j + h] to u + t and u - t, where
 // w_e^j = w^(j << (log_n - e)) is entry `j << (log_n - e)` of the host's table of w^k,
-// k < n/2, w the inverse primitive n-th root. The scaled pass reads a table of s w^k and
-// takes u to [s] u first.
+// k < n/2, w the inverse primitive n-th root. Then
+// 1/n is a pass of its own over every point.
 
 #ifndef G16_BLS_FFT_CU
 #define G16_BLS_FFT_CU
@@ -22,8 +27,8 @@
 struct BlsGfftParams {
     unsigned int log_n;
     unsigned int e;
-    unsigned int scaled;
-    unsigned int pad;
+    unsigned int pad0;
+    unsigned int pad1;
 };
 
 static_assert(sizeof(BlsGfftParams) == 16, "BlsGfftParams must match ceremony::GfftParams");
@@ -37,16 +42,18 @@ __device__ __forceinline__ BlsG2Xyzz bfft_load(BlsG2Aff a) { return bls_g2_from_
 
 // [k] p, `k` eight little-endian words in standard form.
 template <typename P>
-__device__ __forceinline__ P bfft_mul(P p, const unsigned int* k) {
+__device__ __noinline__ P bfft_mul(P p, const unsigned int* k) {
     P table[16];
     bpt_set_zero(table[0]);
     table[1] = p;
     table[2] = bpt_dbl(p);
+#pragma unroll 1
     for (unsigned int i = 3u; i < 16u; i++) {
         table[i] = bpt_add(table[i - 1u], p);
     }
     P acc;
     bpt_set_zero(acc);
+#pragma unroll 1
     for (int w = 63; w >= 0; w--) {
         if (w != 63) {
             acc = bpt_dbl(acc);
@@ -73,8 +80,7 @@ __device__ __forceinline__ void bfft_load_block(const A* in, P* out, unsigned in
 }
 
 template <typename P>
-__device__ __forceinline__ void bfft_pass(P* a, const unsigned int* tw, const unsigned int* s,
-                                          BlsGfftParams p) {
+__device__ __forceinline__ void bfft_pass(P* a, const unsigned int* tw, BlsGfftParams p) {
     unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= (1u << (p.log_n - 1u))) {
         return;
@@ -86,14 +92,19 @@ __device__ __forceinline__ void bfft_pass(P* a, const unsigned int* tw, const un
     unsigned int k = j << (p.log_n - p.e);
     P u = a[i0];
     P t = a[i1];
-    if (p.scaled != 0u) {
-        u = bfft_mul(u, s);
-        t = bfft_mul(t, tw + 8u * k);
-    } else if (k != 0u) {
+    if (k != 0u) {
         t = bfft_mul(t, tw + 8u * k);
     }
     a[i0] = bpt_add(u, t);
     a[i1] = bpt_add(u, bfft_neg(t));
+}
+
+template <typename P>
+__device__ __forceinline__ void bfft_scale(P* a, const unsigned int* s, unsigned int n) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < n) {
+        a[gid] = bfft_mul(a[gid], s);
+    }
 }
 
 // Block `log_n` from `in`, affine in natural order, to `out`, XYZZ in bit-reversed order.
@@ -102,10 +113,16 @@ extern "C" __global__ void bls_gfft_load_g1(const BlsG1Aff* in, BlsG1Xyzz* out,
     bfft_load_block(in, out, log_n);
 }
 
-// One pass in place; `s` is read on the scaled pass only.
+// One pass in place.
 extern "C" __global__ void bls_gfft_pass_g1(BlsG1Xyzz* a, const unsigned int* tw,
-                                            const unsigned int* s, BlsGfftParams p) {
-    bfft_pass(a, tw, s, p);
+                                            BlsGfftParams p) {
+    bfft_pass(a, tw, p);
+}
+
+// Every one of `n` points times the scalar at `s`, in place.
+extern "C" __global__ void bls_gfft_scale_g1(BlsG1Xyzz* a, const unsigned int* s,
+                                             unsigned int n) {
+    bfft_scale(a, s, n);
 }
 
 #ifdef G16_BLS_MSM_G2
@@ -115,8 +132,13 @@ extern "C" __global__ void bls_gfft_load_g2(const BlsG2Aff* in, BlsG2Xyzz* out,
 }
 
 extern "C" __global__ void bls_gfft_pass_g2(BlsG2Xyzz* a, const unsigned int* tw,
-                                            const unsigned int* s, BlsGfftParams p) {
-    bfft_pass(a, tw, s, p);
+                                            BlsGfftParams p) {
+    bfft_pass(a, tw, p);
+}
+
+extern "C" __global__ void bls_gfft_scale_g2(BlsG2Xyzz* a, const unsigned int* s,
+                                             unsigned int n) {
+    bfft_scale(a, s, n);
 }
 #endif
 

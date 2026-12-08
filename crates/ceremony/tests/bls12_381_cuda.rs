@@ -244,7 +244,8 @@ fn prepare_and_convert_are_the_cpus_bytes() {
     let t = Instant::now();
     prepare::prepare_phase2_of::<C>(&src, &f("cpu.ptau"), C::cpu_group_fft()).unwrap();
     let cpu_s = t.elapsed().as_secs_f64();
-    let ptau = PtauOf::<C>::open(&src).unwrap();
+    // convert re-derives section 12 of a prepared ptau.
+    let ptau = PtauOf::<C>::open(&f("cpu.ptau")).unwrap();
     ptau_convert(
         &ptau,
         &f("cpu.conv.ptau"),
@@ -305,8 +306,19 @@ fn setup_and_verify_are_the_cpus() {
             t.elapsed().as_secs_f64()
         );
         assert_same_file(&format!("setup {name}"), &a, &b);
+        // verify refuses a key with no contribution.
+        let z1 = dir.join("z1.zkey");
+        contribute::contribute_with_of::<C>(
+            &b,
+            &z1,
+            Some("bls-cuda"),
+            rng_from_entropy_with(&[9u8; 64], "zkey entropy"),
+            C::cpu_key_scale(),
+        )
+        .unwrap();
         for check in [Check::Exact, Check::Random] {
-            contribute::verify_from_r1cs_with_of::<C>(&r1cs, &ptau, &b, &gpu, &gpu, check).unwrap();
+            contribute::verify_from_r1cs_with_of::<C>(&r1cs, &ptau, &z1, &gpu, &gpu, check)
+                .unwrap();
         }
     }
     std::fs::remove_dir_all(dir).ok();

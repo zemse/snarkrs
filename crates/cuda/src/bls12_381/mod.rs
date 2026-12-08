@@ -226,10 +226,10 @@ __device__ static inline unsigned int __brev(unsigned int x) { return __builtin_
                 "bls_msm_reduce_g1",
                 "bls_msm_ones_g1",
             ]);
-            kernels.extend(["bls_gfft_load_g1", "bls_gfft_pass_g1"]);
+            kernels.extend(["bls_gfft_load_g1", "bls_gfft_pass_g1", "bls_gfft_scale_g1"]);
             if g2 {
                 kernels.extend(["bls_msm_presum_g2", "bls_msm_merge_fat_g2"]);
-                kernels.extend(["bls_gfft_load_g2", "bls_gfft_pass_g2"]);
+                kernels.extend(["bls_gfft_load_g2", "bls_gfft_pass_g2", "bls_gfft_scale_g2"]);
             }
             for k in kernels {
                 assert!(p.contains(&format!(".entry {k}(")), "{tag}: {k} missing");

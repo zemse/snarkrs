@@ -72,8 +72,8 @@ const FFT_THREADS: u32 = 64;
 struct GfftParams {
     log_n: u32,
     e: u32,
-    scaled: u32,
-    pad: u32,
+    pad0: u32,
+    pad1: u32,
 }
 const _: () = assert!(core::mem::size_of::<GfftParams>() == 16);
 // SAFETY: `repr(C)`, four `u32`s, the layout fft.cu asserts.
@@ -83,6 +83,7 @@ unsafe impl DeviceRepr for GfftParams {}
 pub(crate) struct FftGroupFns {
     load: CudaFunction,
     pass: CudaFunction,
+    scale: CudaFunction,
 }
 
 /// The FFT kernels, from the backend's one module; G2's only when the unit has G2.
@@ -102,6 +103,7 @@ impl FftFns {
             Ok(FftGroupFns {
                 load: f(&format!("bls_gfft_load_{s}"))?,
                 pass: f(&format!("bls_gfft_pass_{s}"))?,
+                scale: f(&format!("bls_gfft_scale_{s}"))?,
             })
         };
         Ok(Self {
@@ -337,18 +339,14 @@ impl BlsCudaCeremony {
             op,
             reason: e.to_string(),
         })?;
-        let tw = domain.twiddles_inv();
-        let size_inv = domain.size_inv();
-        let pack = |v: &[Fr], f: Fr| -> Vec<PackedScalar> {
-            v.par_iter()
-                .map(|x| PackedScalar::from_fr(&(*x * f)))
-                .collect()
-        };
-        let (tw_plain, tw_scaled) =
-            rayon::join(|| pack(&tw, Fr::from(1u64)), || pack(&tw, size_inv));
+        let tw: Vec<PackedScalar> = domain
+            .twiddles_inv()
+            .par_iter()
+            .map(PackedScalar::from_fr)
+            .collect();
         let input = P::pack(points);
         let out = self
-            .on_device(|| self.lagrange_run::<P>(fns, n, &input, &tw_plain, &tw_scaled, size_inv))
+            .on_device(|| self.lagrange_run::<P>(fns, n, &input, &tw, domain.size_inv()))
             .map_err(|e| accel(op, e))?;
         let tl = &self.tally;
         tl.fft_calls.fetch_add(1, Ordering::Relaxed);
@@ -363,15 +361,13 @@ impl BlsCudaCeremony {
         fns: &FftGroupFns,
         n: usize,
         input: &[u32],
-        tw_plain: &[PackedScalar],
-        tw_scaled: &[PackedScalar],
+        tw: &[PackedScalar],
         size_inv: Fr,
     ) -> Result<Vec<Affine<P>>, ProveError> {
         let s = self.stream();
         let log_n = n.trailing_zeros();
         let src = upload(s, input)?;
-        let tw = upload(s, as_words(tw_plain))?;
-        let tws = upload(s, as_words(tw_scaled))?;
+        let tw = upload(s, as_words(tw))?;
         let scale = upload(s, as_words(&[PackedScalar::from_fr(&size_inv)]))?;
         let block: CudaSlice<u32> = alloc(s, n * P::GROUP.xyzz() / 4)?;
         let (src_p, block_p) = (dptr(s, &src), dptr(s, &block));
@@ -386,23 +382,27 @@ impl BlsCudaCeremony {
         // holds `n` packed affines and `block` `n` XYZZ points, and the kernel guards its
         // tail block.
         unsafe { lb.launch(grid(n)) }.map_err(|e| drv("launch bls_gfft_load", e))?;
-        let scale_p = dptr(s, &scale);
+        let (table, scale_p) = (dptr(s, &tw), dptr(s, &scale));
         for e in 1..=log_n {
-            let last = e == log_n;
-            let table = if last { dptr(s, &tws) } else { dptr(s, &tw) };
             let prm = GfftParams {
                 log_n,
                 e,
-                scaled: u32::from(last),
-                pad: 0,
+                pad0: 0,
+                pad1: 0,
             };
             let mut lb = s.launch_builder(&fns.pass);
-            lb.arg(&block_p).arg(&table).arg(&scale_p).arg(&prm);
-            // SAFETY: the four parameters match `bls_gfft_pass_*` in order and type, `prm`
-            // the 16-byte block it expects; `block` holds `n` points, each table `n / 2`
+            lb.arg(&block_p).arg(&table).arg(&prm);
+            // SAFETY: the three parameters match `bls_gfft_pass_*` in order and type, `prm`
+            // the 16-byte block it expects; `block` holds `n` points, the table `n / 2`
             // scalars, every index the kernel forms is below those, and it guards its tail.
             unsafe { lb.launch(grid(n / 2)) }.map_err(|e| drv("launch bls_gfft_pass", e))?;
         }
+        let n32 = n as u32;
+        let mut lb = s.launch_builder(&fns.scale);
+        lb.arg(&block_p).arg(&scale_p).arg(&n32);
+        // SAFETY: the three parameters match `bls_gfft_scale_*` in order and type; `block`
+        // holds `n` points, `scale` one scalar, and the kernel guards its tail block.
+        unsafe { lb.launch(grid(n)) }.map_err(|e| drv("launch bls_gfft_scale", e))?;
         read_affine::<P>(s, &block, n)
     }
 }
@@ -514,7 +514,7 @@ mod tests {
         acc
     }
 
-    /// `bls_gfft_load` and the passes of [`BlsCudaCeremony::lagrange_run`] on the host, the
+    /// `bls_gfft_load`, the passes and the scale of [`BlsCudaCeremony::lagrange_run`] on the host, the
     /// kernels' index algebra and tables as they are, against the CPU's transform.
     fn model<P: CeremonyGroup + snarkrs_msm::bls12_381::batch::BatchCurve>(
         points: &[Affine<P>],
@@ -522,14 +522,12 @@ mod tests {
         let n = points.len();
         let log_n = n.trailing_zeros();
         let domain = DomainOf::<Bls12_381>::new(n).unwrap();
-        let tw = domain.twiddles_inv();
-        let si = domain.size_inv();
-        let tw_plain: Vec<PackedScalar> = tw.iter().map(PackedScalar::from_fr).collect();
-        let tw_scaled: Vec<PackedScalar> = tw
+        let tw: Vec<PackedScalar> = domain
+            .twiddles_inv()
             .iter()
-            .map(|x| PackedScalar::from_fr(&(*x * si)))
+            .map(PackedScalar::from_fr)
             .collect();
-        let s = PackedScalar::from_fr(&si);
+        let s = PackedScalar::from_fr(&domain.size_inv());
         let mut a: Vec<Projective<P>> = (0..n)
             .map(|g| {
                 let src = if log_n == 0 {
@@ -541,30 +539,31 @@ mod tests {
             })
             .collect();
         for e in 1..=log_n {
-            let scaled = e == log_n;
             for gid in 0..n / 2 {
                 let h = 1usize << (e - 1);
                 let j = gid & (h - 1);
                 let i0 = ((gid >> (e - 1)) << e) | j;
                 let i1 = i0 + h;
                 let k = j << (log_n - e);
-                let (mut u, mut t) = (a[i0], a[i1]);
-                if scaled {
-                    u = model_mul(u, &s);
-                    t = model_mul(t, &tw_scaled[k]);
-                } else if k != 0 {
-                    t = model_mul(t, &tw_plain[k]);
+                let (u, mut t) = (a[i0], a[i1]);
+                if k != 0 {
+                    t = model_mul(t, &tw[k]);
                 }
                 a[i0] = u + t;
                 a[i1] = u - t;
             }
         }
+        a.iter_mut().for_each(|x| *x = model_mul(*x, &s));
         Projective::normalize_batch(&a)
     }
 
     #[test]
     fn the_kernels_algebra_is_the_cpu_transform() {
-        fn inputs<P: CeremonyGroup>(n: usize) -> Vec<Affine<P>> {
+        /// Multiples of the generator with the identity, a repeat and a negation, and with
+        /// `outside` a point of the curve off the subgroup, where the CPU takes its literal
+        /// path and scalars folded mod r would give another answer.
+        fn inputs<P: CeremonyGroup>(n: usize, outside: bool) -> Vec<Affine<P>> {
+            use snarkrs_field::{AffineRepr, Field};
             let g = Projective::<P>::generator();
             let mut v: Vec<Projective<P>> = (0..n)
                 .map(|i| g * P::ScalarField::from(7 * i as u64 + 3))
@@ -574,23 +573,37 @@ mod tests {
                 v[2] = v[1];
                 v[5] = -v[4];
             }
+            if outside && n >= 4 {
+                let mut x = P::BaseField::ONE;
+                let t = loop {
+                    if let Some(p) = Affine::<P>::get_point_from_x_unchecked(x, false) {
+                        if !p.is_in_correct_subgroup_assuming_on_curve() {
+                            break p;
+                        }
+                    }
+                    x += P::BaseField::ONE;
+                };
+                v[3] = t.into_group();
+            }
             Projective::normalize_batch(&v)
         }
-        for bits in 1..8 {
-            let x = inputs::<g1::Config>(1 << bits);
-            assert_eq!(
-                model(&x),
-                snarkrs_ceremony::bls::lagrange_evaluations(&x).unwrap(),
-                "G1 bits={bits}"
-            );
-        }
-        for bits in 1..5 {
-            let x = inputs::<g2::Config>(1 << bits);
-            assert_eq!(
-                model(&x),
-                snarkrs_ceremony::bls::lagrange_evaluations(&x).unwrap(),
-                "G2 bits={bits}"
-            );
+        for outside in [false, true] {
+            for bits in 1..8 {
+                let x = inputs::<g1::Config>(1 << bits, outside);
+                assert_eq!(
+                    model(&x),
+                    snarkrs_ceremony::bls::lagrange_evaluations(&x).unwrap(),
+                    "G1 bits={bits} outside {outside}"
+                );
+            }
+            for bits in 1..5 {
+                let x = inputs::<g2::Config>(1 << bits, outside);
+                assert_eq!(
+                    model(&x),
+                    snarkrs_ceremony::bls::lagrange_evaluations(&x).unwrap(),
+                    "G2 bits={bits} outside {outside}"
+                );
+            }
         }
     }
 }
