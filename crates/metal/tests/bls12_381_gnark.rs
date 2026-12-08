@@ -1,0 +1,240 @@
+//! gnark keys on the BLS12-381 Metal prover, with `bls-cpu` as the oracle: stages 1 to 9
+//! from A.w and B.w rows give the CPU's five MSM results on the `toy-bls12-381` dump and on
+//! BLS circom zkeys converted to gnark keys, a zkey proved from its own rows gives the
+//! CPU's too, and the proofs pass gnark's `groth16.Verify` (`go run . -curve bls12-381
+//! verify` through `test-support/gnark`), which refuses one under another public input.
+//! Each outside verifier skips with a message when its tool is missing, or fails under
+//! `G16_REQUIRE_TESTS=1`.
+
+#![cfg(target_os = "macos")]
+
+#[path = "../../gnark-convert/tests/common/mod.rs"]
+mod common;
+
+use ark_std::rand::{rngs::StdRng, SeedableRng};
+use common::*;
+use snarkrs_ceremony::CeremonyCurve;
+use snarkrs_field::bls12_381::{Bls12_381, Fr};
+use snarkrs_field::{CurveGroup, Field};
+use snarkrs_formats::wtns::WitnessOf;
+use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
+use snarkrs_gnark::proof::write_public;
+use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
+use snarkrs_gnark_convert::proof::{gnark_proof, gnark_vk};
+use snarkrs_gnark_convert::to_gnark::{gnark_keys_of, write_dump_of};
+use snarkrs_gnark_convert::{gnark_rows, zkey_rows};
+use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::verify::verify;
+use snarkrs_groth16::{Backend, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
+use snarkrs_metal::bls12_381::BlsMetalBackend;
+
+type Pk = GnarkProvingKeyOf<Bls12_381>;
+type Vk = GnarkVerifyingKeyOf<Bls12_381>;
+type Zkey = ProvingKeyOf<Bls12_381>;
+type Circuit = Box<dyn PreparedCircuit<Bls12_381>>;
+
+fn rows(
+    c: &dyn PreparedCircuit<Bls12_381>,
+    w: &[Fr],
+    aw: &[Fr],
+    bw: &[Fr],
+) -> MsmOutputsOf<Bls12_381> {
+    c.h_and_msms_from_rows(w, aw, bw, &mut StageTimings::default())
+        .unwrap()
+}
+
+/// The five results as points, H and L summed: `bls-cpu` merges them into `l_g1`.
+fn assert_same(got: &MsmOutputsOf<Bls12_381>, want: &MsmOutputsOf<Bls12_381>, what: &str) {
+    assert_eq!(got.a_g1.into_affine(), want.a_g1.into_affine(), "{what}: A");
+    assert_eq!(
+        got.b_g1.into_affine(),
+        want.b_g1.into_affine(),
+        "{what}: B in G1"
+    );
+    assert_eq!(
+        got.b_g2.into_affine(),
+        want.b_g2.into_affine(),
+        "{what}: B in G2"
+    );
+    assert_eq!(
+        (got.l_g1 + got.h_g1).into_affine(),
+        (want.l_g1 + want.h_g1).into_affine(),
+        "{what}: H + L"
+    );
+}
+
+fn toy_circuits(metal: &BlsMetalBackend) -> (Circuit, Circuit, Vk) {
+    let vk = Vk::read(&toy_bls("vk.bin")).unwrap();
+    let key = || {
+        Pk::read_dump(&toy_bls("pk.dump"))
+            .unwrap()
+            .into_proving_key(&vk)
+            .unwrap()
+    };
+    let gpu = metal.prepare(key()).unwrap();
+    let cpu = BlsCpuBackend::new().prepare(key()).unwrap();
+    (gpu, cpu, vk)
+}
+
+/// gnark's toy key: the rows path equals `bls-cpu`'s twice (the second on pooled scratch),
+/// and a Metal proof passes gnark's verifier and snarkrs', but not under another input.
+#[test]
+fn the_toy_key_proves_on_metal() {
+    let metal = BlsMetalBackend::new().unwrap();
+    let (gpu, cpu, vk) = toy_circuits(&metal);
+    let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
+    let (w, aw, bw) = (witness.w(), witness.aw(), witness.bw());
+    let want = rows(&*cpu, w, aw, bw);
+    assert_same(&rows(&*gpu, w, aw, bw), &want, "toy");
+    assert_same(&rows(&*gpu, w, aw, bw), &want, "toy again");
+
+    let mut rng = StdRng::seed_from_u64(11);
+    let proof =
+        snarkrs_gnark::prove(&*gpu, &witness, &mut rng, &mut StageTimings::default()).unwrap();
+    let public = witness.public(vk.n_public()).unwrap();
+    verify(&vk.to_verifying_key(), public, &proof).unwrap();
+
+    let dir = scratch("metal-toy");
+    let (public_bin, proof_bin) = (dir.join("public.bin"), dir.join("proof.bin"));
+    std::fs::write(&public_bin, write_public(public)).unwrap();
+    std::fs::write(&proof_bin, snarkrs_gnark::proof::write_proof(&proof)).unwrap();
+    if let Some(ok) = gnark_verify_bls(&toy_bls("vk.bin"), &public_bin, &proof_bin) {
+        assert!(ok, "gnark's groth16.Verify rejected the Metal proof");
+        let mut other = public.to_vec();
+        other[0] += Fr::ONE;
+        std::fs::write(&public_bin, write_public(&other)).unwrap();
+        let refused = gnark_verify_bls(&toy_bls("vk.bin"), &public_bin, &proof_bin);
+        assert_eq!(refused, Some(false), "gnark accepted a wrong public input");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// What a gnark key refuses on Metal, as on `bls-cpu`: the zkey paths (no matrices), rows
+/// past the domain or of two lengths; and a tampered row or wire does not prove.
+#[test]
+fn what_a_gnark_key_refuses_on_metal() {
+    let metal = BlsMetalBackend::new().unwrap();
+    let (gpu, _, _) = toy_circuits(&metal);
+    let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
+    let w = witness.w();
+    let mut t = StageTimings::default();
+    for err in [
+        gpu.compute_h(w, &mut t).err().unwrap(),
+        gpu.h_and_msms(w, &mut t).err().unwrap(),
+    ] {
+        assert!(err.to_string().contains("no constraint matrices"), "{err}");
+    }
+    let too_many = vec![Fr::ONE; gpu.domain_size() + 1];
+    let err = gpu
+        .h_and_msms_from_rows(w, &too_many, &too_many, &mut t)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("at most the domain size"), "{err}");
+    let err = gpu
+        .h_and_msms_from_rows(w, witness.aw(), &witness.bw()[1..], &mut t)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("one per constraint"), "{err}");
+
+    let mut rng = StdRng::seed_from_u64(12);
+    let n = w.len();
+    for (what, wire, row_a) in [
+        ("private wire", Some(n - 1), None),
+        ("A.w row", None, Some(0)),
+    ] {
+        let (mut w, mut aw) = (w.to_vec(), witness.aw().to_vec());
+        if let Some(i) = wire {
+            w[i] += Fr::ONE;
+        }
+        if let Some(i) = row_a {
+            aw[i] += Fr::ONE;
+        }
+        let tampered = GnarkWitnessOf::<Bls12_381>::from_parts(&w, &aw, witness.bw()).unwrap();
+        let got = snarkrs_gnark::prove(&*gpu, &tampered, &mut rng, &mut t);
+        assert!(
+            matches!(
+                got,
+                Err(ProveError::SelfVerify(_)) | Err(ProveError::Backend { .. })
+            ),
+            "{what}: {:?}",
+            got.map(|_| ())
+        );
+    }
+}
+
+/// BLS circom zkeys: each proved from its own rows on Metal gives the CPU's points, and as
+/// a gnark key (rows in gnark's order) too; the Metal proof of the gnark key passes
+/// snarkrs' verifier against the original `vkey.json` and gnark's against the exported
+/// `vk.bin`.
+#[test]
+fn bls_circom_zkeys_prove_on_metals_gnark_path() {
+    let metal = BlsMetalBackend::new().unwrap();
+    let fft = Bls12_381::cpu_group_fft();
+    for name in ["tiny_mul", "js_1x1_d8", "js_2x2_d16", "js_8x8_d32"] {
+        let files = ["circuit.zkey", "circuit.wtns", "vkey.json", "public.json"];
+        let Some(dir) = artifact_bls(name, &files) else {
+            continue;
+        };
+        let zkey = || Zkey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
+        let w = WitnessOf::<Bls12_381>::load(&dir.join("circuit.wtns"))
+            .unwrap()
+            .0;
+
+        // The zkey from its own rows.
+        let z = zkey();
+        let [zaw, zbw] = zkey_rows(&z, &w);
+        let cpu = BlsCpuBackend::new().prepare(zkey()).unwrap();
+        let gpu = metal.prepare(z).unwrap();
+        let want = rows(&*cpu, &w, &zaw, &zbw);
+        assert_same(&rows(&*gpu, &w, &zaw, &zbw), &want, name);
+        let mut t = StageTimings::default();
+        assert_same(&gpu.h_and_msms(&w, &mut t).unwrap(), &want, name);
+        drop((cpu, gpu));
+
+        // The zkey as a gnark key.
+        let z = zkey();
+        let [aw, bw] = gnark_rows(&z, &w).unwrap();
+        let (pk, vk) = gnark_keys_of(&z, fft).unwrap();
+        drop(z);
+        let out = scratch(&format!("metal-bls-from-zkey-{name}"));
+        let (dump, vk_bin) = (out.join("pk.dump"), out.join("vk.bin"));
+        write_dump_of(
+            &pk,
+            std::io::BufWriter::new(std::fs::File::create(&dump).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(&vk_bin, gnark_vk(&vk, true)).unwrap();
+        let vk = Vk::read(&vk_bin).unwrap();
+        let key = || Pk::read_dump(&dump).unwrap().into_proving_key(&vk).unwrap();
+        let cpu = BlsCpuBackend::new().prepare(key()).unwrap();
+        let gpu = metal.prepare(key()).unwrap();
+        let want = rows(&*cpu, &w, &aw, &bw);
+        assert_same(
+            &rows(&*gpu, &w, &aw, &bw),
+            &want,
+            &format!("{name} as gnark"),
+        );
+
+        let witness = GnarkWitnessOf::<Bls12_381>::from_parts(&w, &aw, &bw).unwrap();
+        let mut rng = StdRng::seed_from_u64(13);
+        let proof =
+            snarkrs_gnark::prove(&*gpu, &witness, &mut rng, &mut StageTimings::default()).unwrap();
+        let vkey = VerifyingKeyOf::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
+        let public = snarkrs_groth16::json::public_from_str_of::<Fr>(
+            &std::fs::read_to_string(dir.join("public.json")).unwrap(),
+        )
+        .unwrap();
+        verify(&vkey, &public, &proof).unwrap();
+        let (public_bin, proof_bin) = (out.join("public.bin"), out.join("proof.bin"));
+        std::fs::write(&public_bin, write_public(&public)).unwrap();
+        std::fs::write(&proof_bin, gnark_proof(&proof, false)).unwrap();
+        if let Some(ok) = gnark_verify_bls(&vk_bin, &public_bin, &proof_bin) {
+            assert!(
+                ok,
+                "{name}: gnark refused the Metal proof of the converted key"
+            );
+        }
+        std::fs::remove_dir_all(out).ok();
+        eprintln!("{name}: Metal rows path equals bls-cpu's, zkey and gnark key");
+    }
+}

@@ -7,11 +7,17 @@
 //! transform built from `Fr::TWO_ADIC_ROOT_OF_UNITY` would pair evaluations with the wrong
 //! bases. H leaves in standard form, written by the last store straight into the buffer
 //! the H MSM reads its scalars from.
+//!
+//! A gnark key has no matrices and its own domain ([`DomainOf::gnark`], ark's `7^t`): the
+//! caller writes A, B and C, and the transforms run on that domain's tables; the join
+//! leaves `A*B - C` on the odd coset in place of C, and a fourth command buffer takes it to
+//! `-1/2` times its coefficients (`1/t` on that coset), bit-reversed as the inverse leaves
+//! them, which is the order of gnark's `G1.Z`. It is `bls-cpu`'s `coset_to_coefficients`.
 
 use objc2_metal::{MTLBuffer, MTLComputeCommandEncoder, MTLDevice};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::DomainOf;
-use snarkrs_formats::ProvingKeyOf;
+use snarkrs_field::{DomainOf, Field};
+use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_gpu_layout::bls12_381::PackedFr;
 use snarkrs_groth16::ProveError;
 
@@ -45,6 +51,8 @@ const SCALE_NONE: u32 = 0;
 const SCALE_TABLE: u32 = 2;
 const STORE_PLAIN: u32 = 0;
 const STORE_JOIN: u32 = 1;
+const STORE_JOIN_MONT: u32 = 2;
+const STORE_STD: u32 = 3;
 
 /// The two stage pipelines, from the backend's one library.
 pub(crate) struct StagePipes {
@@ -114,7 +122,7 @@ fn mont_buffer(device: &DeviceRef, data: &[Fr]) -> Result<Buffer, ProveError> {
 }
 
 /// Everything stages 0 to 4 keep per key: both CSR matrices, the value table and the three
-/// tables of the transforms.
+/// tables of the transforms, and a gnark key's table back to coefficients.
 pub struct StagesResident {
     domain: DomainOf<Bls12_381>,
     n_vars: usize,
@@ -126,28 +134,47 @@ pub struct StagesResident {
     tw_fwd: Buffer,
     tw_inv: Buffer,
     coset: Buffer,
+    /// A gnark key's `-1/2 * shift^-bitrev(p) / n` at each position `p`; `None` for a zkey.
+    back: Option<Buffer>,
 }
 
 impl StagesResident {
-    /// Checks the key's coefficients as the CPU backend does and uploads them.
+    /// Checks the key's coefficients as the CPU backend does and uploads them. A gnark
+    /// key has none, and the tables are its domain's.
     pub(crate) fn new(
         device: &DeviceRef,
         pipes: &StagePipes,
         pk: &ProvingKeyOf<Bls12_381>,
     ) -> Result<Self, ProveError> {
-        let domain = DomainOf::<Bls12_381>::new(pk.domain_size).map_err(|e| bad(e.to_string()))?;
+        let gnark = pk.h_basis == HBasis::GnarkBitReversed;
+        let domain = if gnark {
+            DomainOf::<Bls12_381>::gnark(pk.domain_size)
+        } else {
+            DomainOf::<Bls12_381>::new(pk.domain_size)
+        }
+        .map_err(|e| bad(e.to_string()))?;
         if domain.size() != pk.domain_size {
             return Err(bad(format!(
                 "domain size {} is not a power of two",
                 pk.domain_size
             )));
         }
-        pk.coeffs
-            .check_structure(domain.size(), pk.n_vars)
-            .map_err(|e| bad(e.to_string()))?;
+        if !gnark {
+            pk.coeffs
+                .check_structure(domain.size(), pk.n_vars)
+                .map_err(|e| bad(e.to_string()))?;
+        }
         let shift = domain
             .proving_coset_shift()
             .map_err(|e| bad(format!("no 2n-th root of unity: {e}")))?;
+        let back = if gnark {
+            let half = Fr::from(2u64).inverse().expect("2 is a unit mod r");
+            let shift_inv = shift.inverse().expect("a coset shift is nonzero");
+            let table = bitrev_scaled(&domain, shift_inv, -half * domain.size_inv());
+            Some(mont_buffer(device, &table)?)
+        } else {
+            None
+        };
         let c = &pk.coeffs;
         let u32s = |v: &[u32]| crate::enc::buffer(device, v);
         Ok(Self {
@@ -159,9 +186,15 @@ impl StagesResident {
             values: mont_buffer(device, &c.values)?,
             tw_fwd: mont_buffer(device, &domain.twiddles())?,
             tw_inv: mont_buffer(device, &domain.twiddles_inv())?,
-            coset: mont_buffer(device, &coset_scale_table(&domain, shift))?,
+            coset: mont_buffer(device, &bitrev_scaled(&domain, shift, domain.size_inv()))?,
+            back,
             domain,
         })
+    }
+
+    /// Whether this is a gnark key's: no matrices, and H leaves as coefficients.
+    pub fn gnark(&self) -> bool {
+        self.back.is_some()
     }
 
     pub fn domain_size(&self) -> usize {
@@ -173,8 +206,7 @@ impl StagesResident {
     }
 
     /// Encodes stages 0 to 4 into `sub`: the gather from `witness` (Montgomery, `n_vars`)
-    /// into the three domain vectors of `vectors`, then one command buffer per vector, the
-    /// last one storing `H` in standard form at `h` (buffer, byte offset).
+    /// into the three domain vectors of `vectors`, then [`Self::encode_transforms`].
     ///
     /// Re-runnable: nothing here writes `witness`, and the gather rewrites every vector.
     pub(crate) fn encode(
@@ -204,12 +236,35 @@ impl StagesResident {
         let tg = threads(&pipes.gather, n);
         crate::cb::dispatch_threads(&enc, mtl::size(n), mtl::size(tg));
         sub.cut();
+        self.encode_transforms(pipes, sub, vectors, h);
+    }
 
+    /// Stages 2 to 4 on the A, B and C `vectors` hold (Montgomery, domain-sized each):
+    /// one command buffer per vector, the last one storing `H` in standard form at `h`
+    /// (buffer, byte offset). A gnark key's join stores `A*B - C` in place of C instead,
+    /// and a fourth command buffer takes it to coefficients and stores those at `h`.
+    ///
+    /// Re-runnable only from A, B and C as the caller wrote them when the key is gnark's,
+    /// whose join overwrites C.
+    pub(crate) fn encode_transforms(
+        &self,
+        pipes: &StagePipes,
+        sub: &mut Submit<'_>,
+        vectors: &Buffer,
+        h: (&Buffer, usize),
+    ) {
+        let n = self.domain.size();
+        let stride = n * 32;
         let log_n = self.domain.log_size();
         let last = self.batches.len() - 1;
+        let join = if self.gnark() {
+            STORE_JOIN_MONT
+        } else {
+            STORE_JOIN
+        };
         for vi in 0..3 {
             let enc = sub.enc("bls stages 2-4 (transforms)");
-            let pass = |b: &Batch, dif: bool, dit: bool, join: bool| {
+            let pass = |b: &Batch, dif: bool, dit: bool, store: bool| {
                 let p = NttParams {
                     log_n,
                     s0: b.s0,
@@ -217,9 +272,10 @@ impl StagesResident {
                     dif: u32::from(dif),
                     dit: u32::from(dit),
                     scale_mode: if dif && dit { SCALE_TABLE } else { SCALE_NONE },
-                    store_mode: if join { STORE_JOIN } else { STORE_PLAIN },
+                    store_mode: if store { join } else { STORE_PLAIN },
                 };
-                self.encode_pass(pipes, &enc, &p, vectors, vi * stride, stride, h, n);
+                let at = vi * stride;
+                self.encode_pass(pipes, &enc, &p, (vectors, at), stride, &self.coset, h, n);
             };
             for b in self.batches[1..].iter().rev() {
                 pass(b, true, false, false);
@@ -230,17 +286,35 @@ impl StagesResident {
             }
             sub.cut();
         }
+        if let Some(back) = &self.back {
+            let enc = sub.enc("bls stage 4 (gnark coefficients)");
+            for (bi, b) in self.batches.iter().enumerate().rev() {
+                let p = NttParams {
+                    log_n,
+                    s0: b.s0,
+                    k: b.k,
+                    dif: 1,
+                    dit: 0,
+                    scale_mode: if bi == 0 { SCALE_TABLE } else { SCALE_NONE },
+                    store_mode: if bi == 0 { STORE_STD } else { STORE_PLAIN },
+                };
+                self.encode_pass(pipes, &enc, &p, (vectors, 2 * stride), stride, back, h, n);
+            }
+            sub.cut();
+        }
     }
 
+    /// One batch of passes over the vector at `at` (buffer, byte offset), `ptab` the scale
+    /// table; the join reads A and B from the first two vectors of the same buffer.
     #[allow(clippy::too_many_arguments)]
     fn encode_pass(
         &self,
         pipes: &StagePipes,
         enc: &ComputeCommandEncoderRef,
         p: &NttParams,
-        vectors: &Buffer,
-        off: usize,
+        (vectors, off): (&Buffer, usize),
         stride: usize,
+        ptab: &Buffer,
         h: (&Buffer, usize),
         n: usize,
     ) {
@@ -248,7 +322,7 @@ impl StagesResident {
         mtl::set_buffer(enc, 0, vectors, off);
         mtl::set_buffer(enc, 1, &self.tw_inv, 0);
         mtl::set_buffer(enc, 2, &self.tw_fwd, 0);
-        mtl::set_buffer(enc, 3, &self.coset, 0);
+        mtl::set_buffer(enc, 3, ptab, 0);
         mtl::set_buffer(enc, 4, vectors, 0);
         mtl::set_buffer(enc, 5, vectors, stride);
         mtl::set_buffer(enc, 6, h.0, h.1);
@@ -271,14 +345,13 @@ fn threads(pso: &ComputePipelineState, work: usize) -> usize {
         .max(1)
 }
 
-/// `size_inv * shift^bitrev(p)` for every position `p`: the inverse's `1/n` and the coset
-/// shift in one product, at the bit-reversed position the DIF inverse leaves coefficient
-/// `bitrev(p)` in.
-fn coset_scale_table(domain: &DomainOf<Bls12_381>, shift: Fr) -> Vec<Fr> {
+/// `scale * base^bitrev(p)` for every position `p`: with `base` the coset shift and `scale`
+/// `1/n`, the inverse's `1/n` and the coset shift in one product, at the bit-reversed
+/// position the DIF inverse leaves coefficient `bitrev(p)` in.
+fn bitrev_scaled(domain: &DomainOf<Bls12_381>, base: Fr, scale: Fr) -> Vec<Fr> {
     use rayon::prelude::*;
     let n = domain.size();
-    let size_inv = domain.size_inv();
-    let pows = snarkrs_field::powers(shift, n);
+    let pows = snarkrs_field::powers(base, n);
     let bits = domain.log_size();
     (0..n)
         .into_par_iter()
@@ -288,7 +361,7 @@ fn coset_scale_table(domain: &DomainOf<Bls12_381>, shift: Fr) -> Vec<Fr> {
             } else {
                 (p as u32).reverse_bits() >> (32 - bits)
             };
-            pows[j as usize] * size_inv
+            pows[j as usize] * scale
         })
         .collect()
 }

@@ -39,7 +39,7 @@ use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::RawFq2;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_field::{BigInteger, CurveGroup, One, PrimeField, Zero};
-use snarkrs_formats::{HBasis, ProvingKeyOf};
+use snarkrs_formats::ProvingKeyOf;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, G2Bases};
@@ -226,9 +226,6 @@ struct Classes {
 
 impl BlsMetalCircuit {
     fn new(gpu: Arc<Gpu>, mut pk: ProvingKeyOf<Bls12_381>) -> Result<Self, ProveError> {
-        if pk.h_basis != HBasis::SnarkjsOddCoset {
-            return Err(bad("only snarkjs keys are proved here"));
-        }
         let n_priv = pk.n_vars.checked_sub(pk.n_public + 1).ok_or_else(|| {
             bad(format!(
                 "n_public {} exceeds n_vars {}",
@@ -240,7 +237,7 @@ impl BlsMetalCircuit {
             ("B1", pk.b_g1_query.len(), pk.n_vars),
             ("B2", pk.b_g2_query.len(), pk.n_vars),
             ("C", pk.l_query.len(), n_priv),
-            ("H", pk.h_query.len(), pk.domain_size),
+            ("H", pk.h_query.len(), pk.h_basis.bases(pk.domain_size)),
         ] {
             if got != want {
                 return Err(bad(format!(
@@ -313,6 +310,23 @@ impl BlsMetalCircuit {
 
     fn n(&self) -> usize {
         self.stages.domain_size()
+    }
+
+    /// Bases in the H query: the domain, or one fewer for a gnark key.
+    fn h_len(&self) -> usize {
+        self.pk.h_basis.bases(self.n())
+    }
+
+    /// The zkey paths gather from the key's matrices and take H on the odd coset; a gnark
+    /// key has neither, as `bls-cpu` says.
+    fn refuse_gnark_key(&self) -> Result<(), ProveError> {
+        if self.stages.gnark() {
+            return Err(bad(
+                "a gnark key carries no constraint matrices; prove it from A.w and B.w with \
+                 `h_and_msms_from_rows`",
+            ));
+        }
+        Ok(())
     }
 
     fn take_scratch(&self) -> Result<ProofScratch, ProveError> {
@@ -577,7 +591,7 @@ impl BlsMetalCircuit {
 
     /// Offsets of A, B-in-G1, H, and L (less its witness offset) in the G1 buffer.
     fn g1_offsets(&self) -> [u32; 4] {
-        let (nv, n) = (self.pk.n_vars as u32, self.n() as u32);
+        let (nv, n) = (self.pk.n_vars as u32, self.h_len() as u32);
         let n_pub = self.pk.n_public as u32;
         [0, nv, 2 * nv, (2 * nv + n).wrapping_sub(n_pub + 1)]
     }
@@ -774,9 +788,9 @@ impl BlsMetalCircuit {
         }
     }
 
-    /// The H plan, dense over the domain.
+    /// The H plan, dense over the H query.
     fn h_plan(&self) -> Result<(Plan, PlanScratch), ProveError> {
-        let plan = Plan::new(self.n(), 0, 255);
+        let plan = Plan::new(self.h_len(), 0, 255);
         if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
             eprintln!("[bls-metal] h {plan:?}");
         }
@@ -944,6 +958,23 @@ impl BlsMetalCircuit {
         msm_affine(&affine, &scalars) + sum(ones)
     }
 
+    /// A, B and C into `sc.vectors` in Montgomery form, each zero padded to the domain.
+    fn write_rows(&self, sc: &ProofScratch, rows: [&[Fr]; 3]) {
+        let n = self.n();
+        // SAFETY: `3n` elements of room in this proof's scratch, which no command buffer
+        // holds: a previous attempt has been waited on before the next one encodes.
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(sc.vectors.contents().as_ptr() as *mut PackedFr, 3 * n)
+        };
+        for (v, rows) in dst.chunks_mut(n).zip(rows) {
+            let (head, tail) = v.split_at_mut(rows.len());
+            head.par_chunks_mut(1 << 12)
+                .zip(rows.par_chunks(1 << 12))
+                .for_each(|(d, s)| PackedFr::pack_into(s, d));
+            tail.fill(PackedFr::default());
+        }
+    }
+
     fn give(&self, sc: ProofScratch) {
         sc.scrub();
         let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -1067,6 +1098,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         t: &mut StageTimings,
     ) -> Result<HPolyOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
+        self.refuse_gnark_key()?;
         let start = Instant::now();
         let sc = self.take_scratch()?;
         self.pack_witness(&sc, witness, true);
@@ -1110,6 +1142,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
+        self.refuse_gnark_key()?;
         let n = self.n();
         if h.len() != n {
             return Err(bad(format!(
@@ -1157,6 +1190,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
+        self.refuse_gnark_key()?;
         let start = Instant::now();
         let sc = self.take_scratch()?;
         let c = self.pack_witness(&sc, witness, true);
@@ -1168,6 +1202,64 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
                 .encode(&g.stages, sub, &sc.wit_mont, &sc.vectors, (&sc.h_std, 0))
         });
         t.msm_us += start.elapsed().as_micros() as u64;
+        self.give(sc);
+        r
+    }
+
+    /// Stages 1 to 9 from the caller's rows, the only way a gnark key proves; a zkey
+    /// proves this way too. The rows go into the domain vectors zero padded, C = A*B beside
+    /// them, written again by every attempt since the transforms run in place; then one
+    /// attempt as [`Self::h_and_msms`] without the gather.
+    fn h_and_msms_from_rows(
+        &self,
+        witness: &[Fr],
+        a_rows: &[Fr],
+        b_rows: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        self.check_witness(witness)?;
+        let n = self.n();
+        if a_rows.len() != b_rows.len() || a_rows.len() > n {
+            return Err(bad(format!(
+                "A.w has {} rows and B.w has {}; both must be one per constraint, at most the \
+                 domain size {n}",
+                a_rows.len(),
+                b_rows.len()
+            )));
+        }
+        let start = Instant::now();
+        let mut c_rows = vec![Fr::zero(); a_rows.len()];
+        c_rows
+            .par_iter_mut()
+            .zip(a_rows.par_iter().zip(b_rows))
+            .for_each(|(c, (a, b))| *c = *a * b);
+        let sc = self.take_scratch()?;
+        let c = self.pack_witness(&sc, witness, false);
+        t.gather_us += start.elapsed().as_micros() as u64;
+        let start = Instant::now();
+        let g = &self.gpu;
+        let r = self.run_msms(&sc, witness, &c, &|sub| {
+            self.write_rows(&sc, [a_rows, b_rows, &c_rows]);
+            self.stages
+                .encode_transforms(&g.stages, sub, &sc.vectors, (&sc.h_std, 0))
+        });
+        snarkrs_groth16::scrub(&mut c_rows);
+        t.msm_us += start.elapsed().as_micros() as u64;
+        // `bitrev(n - 1) = n - 1`: H's coefficient `n - 1`, which the H query leaves out, is
+        // zero unless the arithmetic went wrong, as `bls-cpu` checks.
+        let r = r.and_then(|out| {
+            // SAFETY: `n` scalars written by the completed submission.
+            let last =
+                unsafe { &*(sc.h_std.contents().as_ptr() as *const PackedScalar).add(n - 1) };
+            if self.stages.gnark() && last.v.iter().any(|&w| w != 0) {
+                return Err(bad(format!(
+                    "H has a nonzero coefficient {}, so the quotient by the vanishing \
+                     polynomial is not exact",
+                    n - 1
+                )));
+            }
+            Ok(out)
+        });
         self.give(sc);
         r
     }

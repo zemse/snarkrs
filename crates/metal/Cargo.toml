@@ -60,6 +60,11 @@ snarkrs-groth16 = { workspace = true, features = ["deterministic-blinders"] }
 # depend on this crate. Path only, with no version, so `cargo publish` drops it: the two
 # crates dev-depend on each other and one of them has to reach crates.io first.
 snarkrs-ceremony = { path = "../ceremony" }
+# gnark keys on the BLS12-381 prover (tests/bls12_381_gnark.rs): the dump and witness
+# readers, the zkey-to-gnark conversion and a seeded RNG for the proofs. Path only, as above.
+snarkrs-gnark.workspace = true
+snarkrs-gnark-convert = { path = "../gnark-convert" }
+ark-std = { workspace = true, features = ["std"] }
 
 [features]
 default = []

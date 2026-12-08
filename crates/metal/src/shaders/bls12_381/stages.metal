@@ -72,6 +72,10 @@ constant uint BLS_SCALE_NONE  = 0u;
 constant uint BLS_SCALE_TABLE = 2u;
 constant uint BLS_STORE_PLAIN = 0u;
 constant uint BLS_STORE_JOIN  = 1u;
+// A gnark key's H goes on to its coefficients: the join leaves A*B - C in Montgomery form
+// in place of C, and a fourth inverse, stopped after its scale, stores standard form.
+constant uint BLS_STORE_JOIN_MONT = 2u;
+constant uint BLS_STORE_STD       = 3u;
 
 // Mirrors bls12_381::stages::NttParams.
 struct BlsNttParams {
@@ -140,7 +144,8 @@ inline void bls_ntt_batch_dif(threadgroup BlsFr* sh, device const BlsFr* tw,
 
 // One batch of passes in place on `a`, slice strided by 2^s0, as g16_ntt_pass. The join
 // epilogue writes H = join_a * join_b - this in standard form (the MSM's scalars) to
-// h_std, and never writes `a`.
+// h_std, and never writes `a`; JOIN_MONT writes it to `a` in Montgomery form instead, and
+// STD writes this batch's result to h_std in standard form.
 kernel void bls_ntt_pass(
     device BlsFr*           a      [[buffer(0)]],
     device const BlsFr*     tw_inv [[buffer(1)]],
@@ -182,6 +187,10 @@ kernel void bls_ntt_pass(
         uint i = base + (m << p.s0);
         if (p.store_mode == BLS_STORE_JOIN) {
             h_std[i] = bls_fr_from_mont(bls_fr_sub(bls_fr_mul(join_a[i], join_b[i]), sh[m]));
+        } else if (p.store_mode == BLS_STORE_JOIN_MONT) {
+            a[i] = bls_fr_sub(bls_fr_mul(join_a[i], join_b[i]), sh[m]);
+        } else if (p.store_mode == BLS_STORE_STD) {
+            h_std[i] = bls_fr_from_mont(sh[m]);
         } else {
             a[i] = sh[m];
         }
