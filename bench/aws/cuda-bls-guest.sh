@@ -18,7 +18,8 @@
 # CLI's ceremony A/B at power P, cpu against cuda in alternating order (new and contribute on
 # the CPU, then prepare phase2, setup of the circuits that fit and zkey verify r1cs, outputs
 # compared with cmp); `--auto-ab` the one-proof-per-process CLI times, cpu against cuda, that
-# set BLS_CUDA_AUTO_MIN_POINTS, and what `--backend auto` picks.
+# set BLS_CUDA_AUTO_MIN_POINTS, and what `--backend auto` picks (AUTO_SET="cpu cuda wgpu
+# auto" adds wgpu).
 #
 # usage: cuda-bls-guest.sh [--ab] [--ab-only] [--no-tests] [--cer-ab=P]... [--auto-ab]
 set -uo pipefail
@@ -215,8 +216,8 @@ if (( AUTO )); then
     for c in tiny_mul js_1x1_d8 js_2x2_d16 js_8x8_d32 js_16x16_d32; do
       d=$G16_BLS_ARTIFACTS/$c
       [[ -f "$d/circuit.zkey" ]] || continue
-      order="cpu cuda auto"
-      (( r % 2 == 0 )) && order="auto cuda cpu"
+      order=${AUTO_SET:-cpu cuda auto}
+      (( r % 2 == 0 )) && order=$(echo "$order" | tr ' ' '\n' | tac | tr '\n' ' ')
       line="  round $r $c:"
       for b in $order; do
         t=$(timed "auto-$c-$b-$r" "$BIN/snarkrs" groth16 prove "$d/circuit.zkey" \
