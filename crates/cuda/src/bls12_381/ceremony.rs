@@ -17,6 +17,10 @@
 //!   (reduced coordinates, on the curve), then normalises it to affine in one batch on the
 //!   host. Affine is canonical, so the bytes are the CPU's.
 //!
+//! The ceremony runs its subgroup check before any engine (see `snarkrs_msm::bls12_381::accel`),
+//! so only checked points reach these; neither uses GLV or folds scalars mod r, so both are
+//! also right on any point of the curve, which `bls12_381_cuda` holds them to.
+//!
 //! A readback that fails its checks is a device fault, and the call is re-run once from the
 //! caller's slices, which nothing on the device wrote. Calls are serialised: `setup` calls
 //! the multiexp from every rayon worker.

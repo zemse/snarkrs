@@ -87,25 +87,48 @@ impl CliCurve for Bls12_381 {
         }
     }
 
-    /// Metal where it is built and the key's domain is at least [`BLS_METAL_AUTO_MIN_DOMAIN`],
-    /// the CPU otherwise, and under `--constant-work`, which only the CPU has.
+    /// The first of [`bls_auto_order`]'s backends that opens: Metal, then CUDA, each where
+    /// it is built and the proof is past its crossover, then the CPU, which is also all
+    /// `--constant-work` gets.
     fn auto(
         pk: &ProvingKeyOf<Self>,
-        _: &[Self::ScalarField],
+        witness: &[Self::ScalarField],
         constant_work: bool,
-        _: usize,
+        threads: usize,
     ) -> Result<Box<dyn Backend<Self>>> {
-        if !constant_work && pk.domain_size >= BLS_METAL_AUTO_MIN_DOMAIN {
-            match bls_metal_backend() {
+        let points = bls_cpu_points(pk.domain_size, witness);
+        let order = bls_auto_order(
+            pk.domain_size,
+            points,
+            threads,
+            constant_work,
+            cfg!(all(feature = "metal", target_os = "macos")),
+            cfg!(feature = "cuda"),
+        );
+        for kind in order {
+            let made = match kind {
+                BackendKind::Metal => bls_metal_backend(),
+                BackendKind::Cuda => bls_cuda_backend(),
+                _ => break,
+            };
+            match made {
                 Ok(b) => {
-                    log::debug("backend auto: metal (BLS12-381, domain at or above 2^15)");
+                    log::debug(format!(
+                        "backend auto: {} (BLS12-381, domain 2^{}, {points} cpu points over \
+                         {threads} threads)",
+                        kind.as_str(),
+                        pk.domain_size.trailing_zeros()
+                    ));
                     return Ok(b);
                 }
-                Err(e) => log::debug(format!("backend auto: cpu ({e})")),
+                Err(e) => log::debug(format!("backend auto: not {} ({e})", kind.as_str())),
             }
-        } else {
-            log::debug("backend auto: cpu (BLS12-381, domain below 2^15)");
         }
+        log::debug(format!(
+            "backend auto: cpu (BLS12-381, domain 2^{}, {points} cpu points over {threads} \
+             threads)",
+            pk.domain_size.trailing_zeros()
+        ));
         Self::backend(BackendKind::Cpu, constant_work)
     }
 
@@ -117,6 +140,56 @@ impl CliCurve for Bls12_381 {
         ))
     }
 }
+
+/// The BLS12-381 CPU backend's work for one proof in scalar-point products: H's dense
+/// domain, and the witness entries other than 0 and 1, which its MSMs cannot skip. BN254's
+/// `auto::Workload::cpu_points` on this curve.
+pub fn bls_cpu_points(domain_size: usize, witness: &[snarkrs_field::bls12_381::Fr]) -> usize {
+    use snarkrs_field::{One, Zero};
+    domain_size
+        + witness
+            .iter()
+            .filter(|w| !w.is_zero() && !w.is_one())
+            .count()
+}
+
+/// What `--backend auto` tries on BLS12-381, in order, before the CPU: Metal from
+/// [`BLS_METAL_AUTO_MIN_DOMAIN`] where this binary has it, then CUDA where the CPU's share
+/// per thread is above [`BLS_CUDA_AUTO_MIN_POINTS`]. Nothing under `--constant-work`, which
+/// only the CPU has on this curve. Never wgpu; see [`BLS_CUDA_AUTO_MIN_POINTS`].
+pub fn bls_auto_order(
+    domain_size: usize,
+    cpu_points: usize,
+    threads: usize,
+    constant_work: bool,
+    metal: bool,
+    cuda: bool,
+) -> Vec<BackendKind> {
+    let mut order = Vec::new();
+    if constant_work {
+        return order;
+    }
+    if metal && domain_size >= BLS_METAL_AUTO_MIN_DOMAIN {
+        order.push(BackendKind::Metal);
+    }
+    if cuda && cpu_points / threads.max(1) > BLS_CUDA_AUTO_MIN_POINTS {
+        order.push(BackendKind::Cuda);
+    }
+    order
+}
+
+/// CPU points per thread ([`bls_cpu_points`] over the pool) above which `auto` gives a
+/// BLS12-381 proof to CUDA. Measured one proof per process on a g4dn.xlarge (T4, 4 vCPUs, 5
+/// interleaved rounds, medians): CUDA's floor is about 0.33 s (context, unit from the cache,
+/// key upload), which the CPU passes between js_1x1_d8 (1,832 points a thread: 0.21 s
+/// against 0.33) and js_2x2_d16 (6,572: 0.55 s against 0.37); the CPU's 0.072 ms a point
+/// there puts the crossover near 3,500. js_8x8_d32 2.97 s against 0.56, js_16x16_d32 5.8
+/// against 0.79.
+///
+/// Never wgpu: one proof per process on the M2 Max it ties the CPU at 2^17 (js_8x8_d32 about
+/// 440 ms each) and wins 1.3x at 2^18 (about 600 against 800), where Metal is 2.9x, and on
+/// another machine it may be a software or integrated adapter.
+pub const BLS_CUDA_AUTO_MIN_POINTS: usize = 3_500;
 
 #[cfg(feature = "wgpu")]
 fn bls_wgpu_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
@@ -165,4 +238,34 @@ fn bls_metal_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
 fn bls_metal_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
     Err(crate::no_metal())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Metal first where it is built and the domain reaches it, CUDA where it is built and
+    /// the CPU's share per thread is past the crossover, nothing under constant work.
+    #[test]
+    fn bls_auto_tries_metal_then_cuda_past_their_crossovers() {
+        use BackendKind::{Cuda, Metal};
+        let big = BLS_CUDA_AUTO_MIN_POINTS * 4 + 4;
+        let small = BLS_CUDA_AUTO_MIN_POINTS * 4;
+        assert_eq!(
+            bls_auto_order(1 << 18, big, 4, false, true, true),
+            [Metal, Cuda]
+        );
+        assert_eq!(bls_auto_order(1 << 14, big, 4, false, true, true), [Cuda]);
+        assert_eq!(bls_auto_order(1 << 18, small, 4, false, false, true), []);
+        assert_eq!(bls_auto_order(1 << 18, big, 4, false, false, false), []);
+        assert_eq!(bls_auto_order(1 << 18, big, 4, true, true, true), []);
+        assert_eq!(bls_auto_order(1 << 18, big, 8, false, false, true), []);
+        // The T4's measured sides of the crossover, 4 threads: js_1x1_d8 stays on the CPU,
+        // js_2x2_d16 goes to CUDA.
+        assert_eq!(bls_auto_order(1 << 12, 7_330, 4, false, false, true), []);
+        assert_eq!(
+            bls_auto_order(1 << 14, 26_290, 4, false, false, true),
+            [Cuda]
+        );
+    }
 }

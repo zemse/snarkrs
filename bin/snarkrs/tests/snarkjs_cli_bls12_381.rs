@@ -335,7 +335,8 @@ fn what_bls12_381_lacks_is_refused_by_name() {
             "g16p circuit.zkey circuit.wtns p.json q.json --constant-work",
             "--constant-work is not yet supported on bls12381",
         ),
-        // The ceremony runs on the CPU and Metal; another backend is refused by name.
+        // The ceremony runs on the CPU and Metal, its multiexp and group FFT on CUDA too;
+        // another backend is refused by name.
         (
             "zkey contribute circuit.zkey z.zkey -e=x --backend wgpu",
             "backend `wgpu` is unavailable for the ceremony on bls12381: its key scaling",
@@ -356,6 +357,11 @@ fn what_bls12_381_lacks_is_refused_by_name() {
         (
             "groth16 setup circuit.r1cs missing.ptau z.zkey --backend metal",
             "backend `metal` is unavailable",
+        ),
+        #[cfg(not(feature = "cuda"))]
+        (
+            "groth16 setup circuit.r1cs missing.ptau z.zkey --backend cuda",
+            "backend `cuda` is unavailable",
         ),
     ]
     .into_iter()

@@ -433,8 +433,31 @@ fn bls_metal_auto() -> Option<Box<BlsMetalEngine>> {
     }
 }
 
-/// BLS12-381's multiexp behind `setup` and `zkey verify`'s recompute: its CPU engine, or
-/// Metal's. Refused by name on another backend, as [`msm_backend`] refuses.
+/// BLS12-381's `auto` for the group FFT where Metal is not there: CUDA where it is built
+/// and opens. On a T4 (g4dn.xlarge) it is 11x the CPU's `ptau prepare phase2` at 2^16 (23 s
+/// against 253) and 14x its `ptau convert`. The multiexp is not given to it: setup and
+/// zkey verify r1cs of js_2x2_d16 there took 5.65 and 6.03 s on CUDA against 5.45 and 5.74
+/// on the CPU, the device's context costing more than its share of the work.
+fn bls_cuda_auto() -> Option<Box<BlsCudaEngine>> {
+    if !cfg!(feature = "cuda") {
+        log::debug("backend auto: cpu (no cuda in this build)");
+        return None;
+    }
+    match bls_cuda_ceremony() {
+        Ok(c) => {
+            log::debug("backend auto: cuda (BLS12-381 group FFT)");
+            Some(c)
+        }
+        Err(e) => {
+            log::debug(format!("backend auto: cpu ({e:#})"));
+            None
+        }
+    }
+}
+
+/// BLS12-381's multiexp behind `setup` and `zkey verify`'s recompute: its CPU engine,
+/// Metal's or CUDA's; `auto` takes Metal where it opens, the CPU otherwise (see
+/// [`bls_cuda_auto`]). Refused by name on another backend, as [`msm_backend`] refuses.
 pub fn bls_msm_backend(kind: CeremonyKind) -> Result<Box<dyn BlsMsmBackend>> {
     match kind.named() {
         None => Ok(match bls_metal_auto() {
@@ -443,21 +466,26 @@ pub fn bls_msm_backend(kind: CeremonyKind) -> Result<Box<dyn BlsMsmBackend>> {
         }),
         Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
         Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
-        Some(other) => Err(bls_ceremony_elsewhere(other, "its multiexp")),
+        Some(BackendKind::Cuda) => Ok(bls_cuda_ceremony()?),
+        Some(other) => Err(bls_ceremony_elsewhere(other, "its multiexp", true)),
     }
 }
 
-/// BLS12-381's group FFT behind `ptau prepare` and `ptau convert`: its CPU engine, or
-/// Metal's.
+/// BLS12-381's group FFT behind `ptau prepare` and `ptau convert`: its CPU engine, Metal's
+/// or CUDA's; `auto` takes Metal, then CUDA, then the CPU.
 pub fn bls_fft_backend(kind: CeremonyKind) -> Result<Box<dyn BlsGroupFft>> {
     match kind.named() {
         None => Ok(match bls_metal_auto() {
             Some(m) => m,
-            None => Box::new(BlsCeremony),
+            None => match bls_cuda_auto() {
+                Some(c) => c,
+                None => Box::new(BlsCeremony),
+            },
         }),
         Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
         Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
-        Some(other) => Err(bls_ceremony_elsewhere(other, "its group FFT")),
+        Some(BackendKind::Cuda) => Ok(bls_cuda_ceremony()?),
+        Some(other) => Err(bls_ceremony_elsewhere(other, "its group FFT", true)),
     }
 }
 
@@ -471,7 +499,7 @@ pub fn bls_key_backend(kind: CeremonyKind) -> Result<Box<dyn BlsKeyScale>> {
         }),
         Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
         Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
-        Some(other) => Err(bls_ceremony_elsewhere(other, "its key scaling")),
+        Some(other) => Err(bls_ceremony_elsewhere(other, "its key scaling", false)),
     }
 }
 
@@ -494,10 +522,43 @@ fn bls_metal_ceremony() -> Result<Box<BlsMetalEngine>> {
     Err(no_metal())
 }
 
-fn bls_ceremony_elsewhere(kind: BackendKind, what: &str) -> anyhow::Error {
+/// The CUDA engine, one per command: it compiles (or loads from the cache) the BLS unit on
+/// construction.
+#[cfg(feature = "cuda")]
+type BlsCudaEngine = snarkrs_cuda::bls12_381::BlsCudaCeremony;
+#[cfg(not(feature = "cuda"))]
+type BlsCudaEngine = BlsCeremony;
+
+#[cfg(feature = "cuda")]
+fn bls_cuda_ceremony() -> Result<Box<BlsCudaEngine>> {
+    Ok(Box::new(
+        snarkrs_cuda::bls12_381::BlsCudaCeremony::new()
+            .map_err(|e| unavailable(BackendKind::Cuda, e))?,
+    ))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn bls_cuda_ceremony() -> Result<Box<BlsCudaEngine>> {
+    Err(not_built(BackendKind::Cuda))
+}
+
+/// `cuda` says whether the seam also runs there: the multiexp and the group FFT do, the
+/// key scaling does not.
+fn bls_ceremony_elsewhere(kind: BackendKind, what: &str, cuda: bool) -> anyhow::Error {
+    let (on, use_) = if cuda {
+        (
+            "the cpu, metal and cuda backends",
+            "`--backend cpu`, `--backend metal` or `--backend cuda`",
+        )
+    } else {
+        (
+            "the cpu and metal backends",
+            "`--backend cpu` or `--backend metal`",
+        )
+    };
     anyhow::anyhow!(
-        "backend `{}` is unavailable for the ceremony on bls12381: {what} runs on the cpu \
-         and metal backends. Use `--backend cpu` or `--backend metal`.",
+        "backend `{}` is unavailable for the ceremony on bls12381: {what} runs on {on}. Use \
+         {use_}.",
         kind.as_str()
     )
 }
