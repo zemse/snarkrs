@@ -5,7 +5,7 @@
 - Apple Metal
 - NVIDIA CUDA
 - WebGPU ([demo](https://gpu-snark.vercel.app/))
-- BN254 support, and BLS12-381 on the CPU
+- BN254 and BLS12-381 support
 - Backends behind a rust feature flags
 - Library support
 
@@ -202,13 +202,27 @@ snarkrs groth16 prove circuit_final.zkey witness.wtns proof.json public.json
 snarkjs groth16 verify verification_key.json public.json proof.json    # OK!
 ```
 
+Every backend proves BLS12-381 on its own field, MSM and NTT code, apart from BN254's. Warm
+js_16x16_d32 (2^18 domain):
+
+| backend | BLS12-381 | BN254 |
+| --- | --- | --- |
+| cpu, M2 Max | ~0.9 s (under load) | ~0.56 s |
+| metal, M2 Max | 133 ms | 74 ms |
+| wgpu, M2 Max native | 383 ms | 175 ms |
+| wgpu, Chrome on M2 Max | 811 ms | 248 ms |
+| cuda, T4 | 136 ms | 75 ms |
+
+`--backend auto` picks Metal from a 2^15 domain where it is built, the CPU otherwise. The
+browser prover is a second package, `crates/web --features bls12-381`, which the worker
+loads when a BLS12-381 key arrives.
+
 What it does not do yet:
 
-- It proves on the CPU only, on its own BLS12-381 field, GLV MSM and NTT (about 0.9 s for
-  js_16x16_d32's 2^18 domain on an M2 Max under load, against about 0.56 s on BN254 in the
-  same run). `--backend auto` is the CPU; `metal`, `cuda` and `wgpu` are an error, as is
-  `--constant-work`.
-- The ceremony runs on the CPU only, on plain arkworks; `--backend metal` or `cuda` is an
+- `--constant-work` is an error on every backend, and `--backend auto` never picks `cuda`
+  or `wgpu`.
+- gnark keys on BLS12-381 prove on the CPU only.
+- The ceremony runs on the CPU only; `--backend metal` or `cuda` is an
   error. `groth16 setup` refuses a circuit whose domain is 2^15 or larger against a ptau of
   exactly that power: there snarkjs hashes bytes past the end of the ptau's section 2,
   which snarkrs reproduces on BN254 only, so use a ptau one power larger. A native witness
