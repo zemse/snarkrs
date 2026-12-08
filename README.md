@@ -190,7 +190,7 @@ The curve is the files', read from their headers as snarkjs reads it: the zkey's
 prove` and `fullprove`, the vkey's `curve` for `groth16 verify`, the wasm's prime for `wtns
 calculate` (circom `-p bls12381`). On a BLS12-381 file these run and match snarkjs: `groth16
 prove`, `fullprove` and `verify`, `wtns calculate`, `debug` and `export json`, `zkey export
-verificationkey`, `json` and `soliditycalldata`, `file info` and `trace`. snarkjs verifies the
+verificationkey` and `json`, `file info` and `trace`. snarkjs verifies the
 proofs and snarkrs verifies snarkjs'. The whole ceremony runs too, `powersoftau new bls12381`
 through `groth16 setup`, `zkey contribute`, `beacon`, `verify` and the bellman exchange, and
 the r1cs commands with `wtns check`: every step that is deterministic writes snarkjs' bytes,
@@ -213,8 +213,15 @@ What it does not do yet:
   exactly that power: there snarkjs hashes bytes past the end of the ptau's section 2,
   which snarkrs reproduces on BN254 only, so use a ptau one power larger. A native witness
   binary is BN254 only; use the wasm.
-- `zkey export solidityverifier` refuses. Its contract runs on the EVM's BN254 pairing
-  precompiles, and the one snarkjs writes for a BLS12-381 key cannot verify its proofs.
+
+`zkey export solidityverifier` on a BLS12-381 key writes snarkrs' own contract, on the
+[EIP-2537](https://eips.ethereum.org/EIPS/eip-2537) precompiles live on Ethereum since
+Pectra (May 2025); snarkjs writes its BN254 contract for such a key, which verifies nothing.
+Each `Fp` coordinate is two words, `(hi, lo)`, so `verifyProof` takes `uint256[4] _pA,
+uint256[8] _pB, uint256[4] _pC` and the public signals, and `zkey export soliditycalldata`
+on a BLS12-381 proof prints those words where snarkjs prints BN254-shaped ones no contract
+takes. A verify transaction costs 229k gas at 3 public signals and 474k at 34, against 227k
+and 446k for the BN254 contract on the same circuits (anvil, Prague).
 
 A BLS12-381 key's G1 query is checked on the curve as it loads, not in the subgroup: the
 batched subgroup test takes 0.38 s on js_16x16_d32 against 51 ms for the curve check. A bad point still cannot get a proof out, because `prove` verifies the proof before
