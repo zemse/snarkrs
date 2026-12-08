@@ -214,11 +214,14 @@ js_16x16_d32 (2^18 domain):
 | wgpu, Chrome on M2 Max | 811 ms | 248 ms |
 | cuda, T4 | 136 ms | 75 ms |
 
-`--backend auto` picks Metal from a 2^15 domain where it is built, the CPU otherwise. The
+`--backend auto` picks Metal from a 2^15 domain where it is built, then CUDA once the CPU's
+share passes about 3,500 points a thread (between js_1x1_d8 and js_2x2_d16 on a T4's four
+vCPUs; one proof per process there, js_16x16_d32 takes 0.79 s on CUDA against 5.8 s on the
+CPU), the CPU otherwise. The
 browser prover is a second package, `crates/web --features bls12-381`, which the worker
 loads when a BLS12-381 key arrives.
 
-gnark keys on BLS12-381 prove on Metal too, from gnark's A.w and B.w rows. The ceremony runs
+gnark keys on BLS12-381 prove on Metal and CUDA too, from gnark's A.w and B.w rows. The ceremony runs
 on Metal with `--backend metal` (or `auto`, which on BLS12-381 is Metal where it is built
 and opens) and writes the CPU's bytes, so snarkjs' too. M2 Max, one interleaved run each,
 machine shared with other work (load 10 to 30, the CPU rows the more loaded):
@@ -236,12 +239,24 @@ machine shared with other work (load 10 to 30, the CPU rows the more loaded):
 G2 holds most of a prepare: a G2 product on the GPU runs at about 1.7 times the CPU's, a G1
 one at about 3 times.
 
+The ceremony's group FFT and multiexp run on CUDA too (`--backend cuda`; `auto` takes it for
+the group FFT where Metal is not built), again writing the CPU's bytes. Key scaling has no
+CUDA kernel, so contribute and beacon stay on the CPU there. g4dn.xlarge (T4, four vCPUs),
+three interleaved rounds:
+
+| command | input | cpu (s) | cuda (s) |
+| --- | --- | ---: | ---: |
+| `ptau prepare phase2` | power 16 | 253 | 23.2 |
+| `ptau convert` | power 16 | 47.2 | 3.3 |
+| `groth16 setup` js_2x2_d16 | power 16 ptau | 5.4-5.5 | 5.6-5.7 |
+| `zkey verify r1cs` js_2x2_d16 | power 16 ptau | 5.7 | 6.0 |
+
 What it does not do yet:
 
-- `--constant-work` is an error on every backend, and `--backend auto` never picks `cuda`
-  or `wgpu`.
-- gnark keys on BLS12-381 prove on the CPU and Metal only.
-- The ceremony runs on the CPU and Metal; `--backend cuda` or `wgpu` is an error.
+- `--constant-work` is an error on every backend, and `--backend auto` never picks `wgpu`.
+- gnark keys on BLS12-381 prove on the CPU, Metal and CUDA only.
+- The ceremony runs on the CPU and Metal, its group FFT and multiexp on CUDA too; `wgpu`, and
+  `cuda` for key scaling, are errors.
   `groth16 setup` refuses a circuit whose domain is 2^15 or larger against a ptau of
   exactly that power: there snarkjs hashes bytes past the end of the ptau's section 2,
   which snarkrs reproduces on BN254 only, so use a ptau one power larger. A native witness
