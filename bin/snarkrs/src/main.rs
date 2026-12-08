@@ -1798,15 +1798,9 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             cmd: ZkeyExportCmd::Solidityverifier { zkey, out },
         } => {
             // snarkjs renders its BN254 template from any key, so on BLS12-381 it writes a
-            // contract that verifies nothing. That is refused rather than reproduced.
-            if let Ok(CurveId::Bls12_381) = probe::zkey_curve(&zkey) {
-                anyhow::bail!(
-                    "zkey export solidityverifier is not supported on bls12381: the contract \
-                     verifies on the EVM's BN254 pairing precompiles (EIP-196, EIP-197), so \
-                     it cannot check a BLS12-381 proof. snarkjs writes that BN254 contract \
-                     for a BLS12-381 key anyway, which is not a working verifier."
-                );
-            }
+            // contract that verifies nothing. A BLS12-381 key gets snarkrs' own contract on
+            // the EIP-2537 precompiles instead.
+            //
             // snarkjs builds the contract from the verification key, and prints that
             // export's three lines on the way.
             log::info("EXPORT VERIFICATION KEY STARTED");
@@ -1853,7 +1847,16 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                 }
                 _ => anyhow::bail!("Invalid Protocol"),
             }
-            println!("{}", calldata::groth16_solidity_calldata(&proof, &public)?);
+            // snarkjs prints BN254-shaped words for a BLS12-381 proof too, which fit no
+            // contract; this one fits `solidityverifier`'s EIP-2537 contract.
+            if proof.get("curve").and_then(|c| c.as_str()) == Some("bls12381") {
+                println!(
+                    "{}",
+                    calldata::groth16_solidity_calldata_bls12_381(&proof, &public)?
+                );
+            } else {
+                println!("{}", calldata::groth16_solidity_calldata(&proof, &public)?);
+            }
         }
         ZkeyCmd::Bellman {
             cmd:

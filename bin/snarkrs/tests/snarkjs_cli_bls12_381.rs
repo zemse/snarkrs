@@ -247,7 +247,9 @@ fn verify_takes_snarkjs_proofs_and_refuses_tampered_ones() {
 }
 
 /// The exports snarkjs has for a BLS12-381 file, byte for byte: the verification key, the
-/// zkey and the witness as JSON, the Solidity call data, and `file info`.
+/// zkey and the witness as JSON, and `file info`. Not the Solidity call data: snarkjs
+/// prints BN254-shaped words that fit no contract, and ours fits the EIP-2537 verifier
+/// (`solidity_bls12_381.rs`).
 #[test]
 fn exports_match_snarkjs() {
     let js = snarkjs_bin();
@@ -273,7 +275,6 @@ fn exports_match_snarkjs() {
             continue;
         };
         for line in [
-            "zkey export soliditycalldata public.json proof.json",
             "file info circuit.zkey",
             "file info circuit.wtns",
             "file info circuit.r1cs",
@@ -289,7 +290,7 @@ fn exports_match_snarkjs() {
 }
 
 /// What BLS12-381 does not have yet says so, exit 1, and writes nothing: an accelerator,
-/// for proving and for the ceremony, constant work, and the Solidity verifier.
+/// for proving and for the ceremony, and constant work.
 /// A BLS12-381 key with a BN254 witness names both curves.
 #[test]
 fn what_bls12_381_lacks_is_refused_by_name() {
@@ -333,10 +334,6 @@ fn what_bls12_381_lacks_is_refused_by_name() {
         (
             "g16p circuit.zkey circuit.wtns p.json q.json --constant-work",
             "--constant-work is not yet supported on bls12381",
-        ),
-        (
-            "zkey export solidityverifier circuit.zkey v.sol",
-            "not supported on bls12381",
         ),
         (
             "zkey contribute circuit.zkey z.zkey -e=x --backend metal",

@@ -63,6 +63,90 @@ pub fn groth16_solidity_calldata(proof: &Value, public: &Value) -> Result<String
     ))
 }
 
+/// `zkey export soliditycalldata` for a BLS12-381 groth16 proof: the arguments of the
+/// EIP-2537 contract `zkey export solidityverifier` writes for a BLS12-381 key.
+///
+/// snarkjs runs the BN254 exporter above on a BLS12-381 proof and prints 96-digit words
+/// no ABI accepts, so this one is snarkrs' own. Each `Fp` coordinate is two words, the
+/// high 128 bits then the low 256 (EIP-2537's 64-byte encoding), and the G2 halves keep
+/// `proof.json`'s `c0, c1` order, which is EIP-2537's:
+///
+/// `[ax_hi, ax_lo, ay_hi, ay_lo],[bx0_hi, bx0_lo, bx1_hi, bx1_lo, by0_hi, by0_lo, by1_hi,
+/// by1_lo],[cx_hi, cx_lo, cy_hi, cy_lo],[pub...]`, every word `"0x"` and 64 hex digits.
+///
+/// Numbers must be decimal or `0x` hex strings. A coordinate of 384 bits or more, or a
+/// public signal of more than 256, has no encoding and is an error.
+pub fn groth16_solidity_calldata_bls12_381(
+    proof: &Value,
+    public: &Value,
+) -> Result<String, ZkeyError> {
+    let fp = |path: &[usize], key: &str| -> Result<String, ZkeyError> {
+        let mut v = proof
+            .get(key)
+            .ok_or_else(|| ZkeyError::BadJson(format!("proof has no {key}")))?;
+        for &i in path {
+            v = v
+                .get(i)
+                .ok_or_else(|| ZkeyError::BadJson(format!("proof {key} has no element {i}")))?;
+        }
+        let n = strict_number(v)?;
+        if n.bits() > 384 {
+            return Err(ZkeyError::BadJson(format!(
+                "proof {key} coordinate {n} does not fit an EIP-2537 field element"
+            )));
+        }
+        let lo = &n & ((BigUint::from(1u8) << 256) - 1u8);
+        Ok(format!("{}, {}", word(&(&n >> 256)), word(&lo)))
+    };
+    let inputs = public
+        .as_array()
+        .ok_or_else(|| ZkeyError::BadJson("public signals are not an array".into()))?
+        .iter()
+        .map(|v| {
+            let n = strict_number(v)?;
+            if n.bits() > 256 {
+                return Err(ZkeyError::BadJson(format!(
+                    "public signal {n} does not fit a uint256"
+                )));
+            }
+            Ok(word(&n))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .join(",");
+    Ok(format!(
+        "[{}, {}],[{}, {}, {}, {}],[{}, {}],[{}]",
+        fp(&[0], "pi_a")?,
+        fp(&[1], "pi_a")?,
+        fp(&[0, 0], "pi_b")?,
+        fp(&[0, 1], "pi_b")?,
+        fp(&[1, 0], "pi_b")?,
+        fp(&[1, 1], "pi_b")?,
+        fp(&[0], "pi_c")?,
+        fp(&[1], "pi_c")?,
+        inputs,
+    ))
+}
+
+/// A decimal or `0x` hex string as a number.
+fn strict_number(v: &Value) -> Result<BigUint, ZkeyError> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| ZkeyError::BadJson(format!("{v} is not a number string")))?;
+    let parsed = if let Some(h) = s.strip_prefix("0x") {
+        is_all(h, |c| c.is_ascii_hexdigit()).then(|| BigUint::parse_bytes(h.as_bytes(), 16))
+    } else {
+        is_all(s, |c| c.is_ascii_digit()).then(|| BigUint::parse_bytes(s.as_bytes(), 10))
+    };
+    parsed
+        .flatten()
+        .ok_or_else(|| ZkeyError::BadJson(format!("{s:?} is not a decimal or 0x hex number")))
+}
+
+/// `n < 2^256` as `"0x"` and 64 hex digits, quoted.
+fn word(n: &BigUint) -> String {
+    format!("\"0x{:0>64}\"", n.to_str_radix(16))
+}
+
 /// `p256` over what `unstringifyBigInts` left behind, quoted.
 fn p256(v: &Value) -> Result<String, ZkeyError> {
     let hex = match v {
@@ -136,5 +220,41 @@ mod tests {
         );
         assert!(p256(&Value::Null).is_err());
         assert!(p256(&serde_json::json!(1.5)).is_err());
+    }
+
+    /// Each coordinate splits at bit 256, and the G2 halves stay in `proof.json` order.
+    #[test]
+    fn bls12_381_calldata_splits_each_coordinate() {
+        let hi_lo = |hi: u64, lo: u64| format!("\"0x{hi:064x}\", \"0x{lo:064x}\"");
+        // 3 * 2^256 + 5.
+        let big = "347376267711948586270712955026063723559809953996921692118372752023739388919813";
+        let proof = serde_json::json!({
+            "pi_a": [big, "1", "1"],
+            "pi_b": [["2", "3"], ["4", "0x10"], ["1", "0"]],
+            "pi_c": ["6", "7", "1"],
+        });
+        let got = groth16_solidity_calldata_bls12_381(&proof, &serde_json::json!(["9"])).unwrap();
+        assert_eq!(
+            got,
+            format!(
+                "[{}, {}],[{}, {}, {}, {}],[{}, {}],[\"0x{:064x}\"]",
+                hi_lo(3, 5),
+                hi_lo(0, 1),
+                hi_lo(0, 2),
+                hi_lo(0, 3),
+                hi_lo(0, 4),
+                hi_lo(0, 16),
+                hi_lo(0, 6),
+                hi_lo(0, 7),
+                9
+            )
+        );
+        let wide = serde_json::json!({
+            "pi_a": [format!("0x1{}", "0".repeat(96)), "1"],
+            "pi_b": [["2", "3"], ["4", "5"]],
+            "pi_c": ["6", "7"],
+        });
+        assert!(groth16_solidity_calldata_bls12_381(&wide, &serde_json::json!([])).is_err());
+        assert!(groth16_solidity_calldata_bls12_381(&proof, &serde_json::json!([-1])).is_err());
     }
 }
