@@ -870,3 +870,13 @@ b0d5324fdfda0acd43696037db916f1fb2116a3a07b20c940f58cb4b5715fd25\
 493f77b6f88d27841d42aaff46f8eea116d098bc3507da9a6f65f2f645be9b2d\
 03b98fbde61f4ae8c85e86f0d63ccaabbeef6143319378d809ad2e9d6a637f05\
 9d49c67c587da250465be7c9aa44253a229b27202752d06e7fa59b5c7b1a3c27";
+
+/// `rng_from_entropy` draws its 64 bytes from `getrandom`, so it works where there is no
+/// `/dev/urandom` (the Windows binary) and two draws under the same string disagree.
+#[test]
+fn rng_from_entropy_draws_fresh_os_entropy() {
+    let mut a = rng_from_entropy("g16 test").unwrap();
+    let mut b = rng_from_entropy("g16 test").unwrap();
+    let (a, b): (Vec<u32>, Vec<u32>) = (0..8).map(|_| (a.next_u32(), b.next_u32())).unzip();
+    assert_ne!(a, b);
+}

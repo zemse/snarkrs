@@ -113,10 +113,12 @@ pub fn prove_from_rows<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::ran
     rng: &mut R,
     timings: &mut StageTimings,
 ) -> Result<ProofOf<C>, ProveError> {
-    let (r, s) = sample_blinders(rng)?;
+    let (mut r, mut s) = sample_blinders(rng)?;
     let proof = blinded_with(circuit, witness, r, s, timings, |t| {
         circuit.h_and_msms_from_rows(witness, a_rows, b_rows, t)
-    })?;
+    });
+    wipe(&mut r, &mut s);
+    let proof = proof?;
     self_verify(
         circuit,
         witness,
@@ -135,8 +137,10 @@ pub fn prove_unchecked<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::ran
     rng: &mut R,
     timings: &mut StageTimings,
 ) -> Result<ProofOf<C>, ProveError> {
-    let (r, s) = sample_blinders(rng)?;
-    prove_blinded(circuit, witness, r, s, timings)
+    let (mut r, mut s) = sample_blinders(rng)?;
+    let proof = prove_blinded(circuit, witness, r, s, timings);
+    wipe(&mut r, &mut s);
+    proof
 }
 
 /// Stage 10. The whole zero-knowledge property rests on these two, which is why the bound is
@@ -150,12 +154,21 @@ pub fn prove_unchecked<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::ran
 fn sample_blinders<F: PrimeField, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     rng: &mut R,
 ) -> Result<(F, F), ProveError> {
-    let r = F::rand(rng);
-    let s = F::rand(rng);
+    let mut r = F::rand(rng);
+    let mut s = F::rand(rng);
     if r.is_zero() || s.is_zero() {
+        wipe(&mut r, &mut s);
         return Err(ProveError::ZeroBlinder);
     }
     Ok((r, s))
+}
+
+/// Zero the caller's `r` and `s` once the proof is assembled: with them, `A`, `B` and `C`
+/// give the witness's MSM outputs back. Best effort: the field elements are `Copy`, so the
+/// copies stage 10 and 11 took by value stay in frames this never sees.
+fn wipe<F: zeroize::Zeroize>(r: &mut F, s: &mut F) {
+    r.zeroize();
+    s.zeroize();
 }
 
 /// Refuse to prove in a build that would take tens of minutes to do it.
@@ -381,8 +394,10 @@ pub fn assemble<C: Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     rng: &mut R,
     timings: &mut StageTimings,
 ) -> Result<ProofOf<C>, ProveError> {
-    let (r, s) = sample_blinders(rng)?;
-    Ok(assemble_with(pk, m, r, s, timings))
+    let (mut r, mut s) = sample_blinders(rng)?;
+    let proof = assemble_with(pk, m, r, s, timings);
+    wipe(&mut r, &mut s);
+    Ok(proof)
 }
 
 /// [`assemble`] with [`crate::trace::blinders`], for a trace: the proof it returns is one

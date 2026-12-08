@@ -76,28 +76,24 @@ pub fn check_g2<R: RngCore + ?Sized>(
     check::<g2::Config, R>(points, rng)
 }
 
-/// A ChaCha stream seeded from the OS: 32 bytes of `/dev/urandom` where there is one, the
-/// per-process random keys of std's `RandomState` (which std draws from the OS) elsewhere.
-/// No crate in this one's graph enables `rand`'s `getrandom`, so `OsRng` is not available.
+/// A ChaCha stream seeded with 32 bytes from the OS (`getrandom`: `getrandom(2)`,
+/// `getentropy`, `BCryptGenRandom` and the like).
+///
+/// Panics rather than fall back when there is no OS entropy: the subgroup test is only as
+/// sound as the bits are unpredictable, and a predictable seed lets whoever wrote the points
+/// pick ones that pass. On wasm32-unknown-unknown there is no source at all, so it always
+/// panics there; nothing in the browser packages calls it.
 pub fn os_rng() -> StdRng {
-    let mut seed = [0u8; 32];
-    #[cfg(unix)]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        use std::io::Read;
-        if std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut seed))
-            .is_ok()
-        {
-            return StdRng::from_seed(seed);
+        let mut seed = [0u8; 32];
+        if let Err(e) = getrandom::getrandom(&mut seed) {
+            panic!("no OS entropy for the subgroup check: {e}");
         }
+        StdRng::from_seed(seed)
     }
-    use std::hash::{BuildHasher, Hasher};
-    for (i, c) in seed.chunks_mut(8).enumerate() {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_usize(i);
-        c.copy_from_slice(&h.finish().to_le_bytes());
-    }
-    StdRng::from_seed(seed)
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    panic!("no OS entropy for the subgroup check on wasm32-unknown-unknown")
 }
 
 /// Points a chunk of the on-curve pass covers.

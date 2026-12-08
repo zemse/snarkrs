@@ -23,6 +23,12 @@ ark-serialize.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
 
+# `bls12_381::subgroup::os_rng`'s seed. Not on wasm32-unknown-unknown, where getrandom 0.2
+# has no source without its `js` feature and `os_rng` refuses instead. Already in the tree at
+# this version through ark-std; declared because this crate calls it.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+getrandom = "0.2.17"
+
 # ark-ff's hand-written assembly, declared where it can actually be target gated. All eight
 # other workspace crates depend on snarkrs-field directly, so cargo's feature unification carries
 # this to the whole graph on x86_64 and to nothing on aarch64 or wasm32.

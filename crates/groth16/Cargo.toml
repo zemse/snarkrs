@@ -29,6 +29,9 @@ hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 deterministic-blinders = []
 
 [dependencies]
+# Zeroes stage 10's `r` and `s` once a proof is assembled. Already in the tree through ark-ff,
+# which implements `Zeroize` for `Fr`; declared because this crate calls it.
+zeroize = "1.9"
 snarkrs-field.workspace = true
 snarkrs-formats.workspace = true
 snarkrs-ntt.workspace = true

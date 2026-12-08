@@ -1992,6 +1992,7 @@ dependencies = [
  "ark-serialize",
  "blake2",
  "byteorder",
+ "getrandom",
  "memmap2",
  "rand_chacha",
  "rayon",
@@ -2036,6 +2037,7 @@ dependencies = [
  "ark-ff",
  "ark-serialize",
  "ark-std",
+ "getrandom",
  "rayon",
  "thiserror",
 ]
@@ -2133,6 +2135,7 @@ dependencies = [
  "snarkrs-ntt",
  "thiserror",
  "web-time",
+ "zeroize",
 ]
 
 [[package]]

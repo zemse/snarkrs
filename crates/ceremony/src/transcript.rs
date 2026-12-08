@@ -305,11 +305,25 @@ impl Transcript {
     }
 
     pub fn finalize(mut self) -> Digest {
+        self.finish()
+    }
+
+    /// [`Self::finalize`] for a hash of secret bytes: the chaining words and the block buffer
+    /// are zeroed once the digest is out. The caller owns zeroing the digest.
+    fn finalize_secret(mut self) -> Digest {
+        let out = self.finish();
+        zeroize::Zeroize::zeroize(&mut self.h);
+        zeroize::Zeroize::zeroize(&mut self.buffer);
+        out
+    }
+
+    fn finish(&mut self) -> Digest {
         // Padding: everything past `pos` is zeroed before the final compression, which is
         // what makes the stale bytes `update` preserves invisible to the digest.
         self.buffer[self.pos..].fill(0);
-        let block = self.buffer;
+        let mut block = self.buffer;
         self.compress(&block, true);
+        zeroize::Zeroize::zeroize(&mut block);
         let mut out = [0u8; 64];
         for (i, word) in self.h.iter().enumerate() {
             out[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
@@ -405,14 +419,15 @@ pub struct CeremonyRng {
 
 impl CeremonyRng {
     /// Seed from eight words that have already been read big-endian out of a digest.
-    pub fn from_seed_words(words: [u32; 8]) -> Self {
+    pub fn from_seed_words(mut words: [u32; 8]) -> Self {
         let mut key = [0u8; 32];
         for (i, w) in words.iter().enumerate() {
             key[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
-        Self {
-            inner: ChaCha20Rng::from_seed(key),
-        }
+        let inner = ChaCha20Rng::from_seed(key);
+        zeroize::Zeroize::zeroize(&mut key);
+        zeroize::Zeroize::zeroize(&mut words);
+        Self { inner }
     }
 
     /// Seed from the **first 32 bytes** of a digest, read big-endian per word. Bytes 32
@@ -423,7 +438,9 @@ impl CeremonyRng {
         for (i, w) in words.iter_mut().enumerate() {
             *w = u32::from_be_bytes(digest[i * 4..i * 4 + 4].try_into().unwrap());
         }
-        Self::from_seed_words(words)
+        let rng = Self::from_seed_words(words);
+        zeroize::Zeroize::zeroize(&mut words);
+        rng
     }
 
     pub fn next_u32(&mut self) -> u32 {
@@ -443,6 +460,18 @@ impl CeremonyRng {
     }
 }
 
+/// The stream is the contribution's toxic waste in another form: whoever reads the state can
+/// replay every scalar drawn from it. Dropping it overwrites the key, counter and buffered
+/// output with a zero-seeded state. Best effort, as for [`SecretOf`]: `rand_chacha` 0.3 has
+/// no `Zeroize`, a move leaves the old bytes in the frame it left, and the ChaCha rounds
+/// leave words in registers.
+impl Drop for CeremonyRng {
+    fn drop(&mut self) {
+        self.inner = ChaCha20Rng::from_seed([0u8; 32]);
+        core::hint::black_box(&self.inner);
+    }
+}
+
 /// `getRandomRng` (`misc.js:182-199`): BLAKE2b-512 over 64 OS-random bytes **then** the
 /// UTF-8 entropy string, with no NUL and no length prefix, seeded from the first 32 bytes
 /// of the digest.
@@ -451,24 +480,20 @@ impl CeremonyRng {
 /// design, and a Rust port that made them deterministic would be a weaker ceremony, not a
 /// more testable one. [`rng_from_entropy_with`] is the test hook.
 ///
-/// The 64 bytes come from `/dev/urandom` rather than a crate: `rand_core::OsRng` needs
-/// its `getrandom` feature, which nothing in this crate's dependency graph turns on and
-/// which we would then be relying on a sibling crate to keep turning on. A read that
-/// fails is an error and never a fallback, because a ceremony that proceeds on degraded
-/// entropy is worse than one that stops, and the two verify commands owe their caller an
-/// `Err` rather than a panic.
+/// The 64 bytes come from `getrandom` directly (`getrandom(2)`, `getentropy`,
+/// `BCryptGenRandom`), so the Windows binary contributes and verifies too; it read
+/// `/dev/urandom` before, which Windows does not have. A read that fails is an error and
+/// never a fallback, because a ceremony that proceeds on degraded entropy is worse than one
+/// that stops, and the two verify commands owe their caller an `Err` rather than a panic.
+/// The bytes, the digest and the hash state are zeroed once the stream is seeded.
 ///
 /// `entropy` is domain separation and nothing else: the unpredictability is all in the 64
 /// bytes. The contribute commands pass the user's string, and the two verify commands,
 /// which draw only local challenge scalars, pass their own command name.
 pub fn rng_from_entropy(entropy: &str) -> Result<CeremonyRng, CeremonyError> {
-    use std::io::Read;
-    let mut os_bytes = [0u8; 64];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut os_bytes))
-        .map_err(|e| {
-            std::io::Error::new(e.kind(), format!("/dev/urandom: no system entropy: {e}"))
-        })?;
+    let mut os_bytes = zeroize::Zeroizing::new([0u8; 64]);
+    getrandom::getrandom(&mut *os_bytes)
+        .map_err(|e| std::io::Error::other(format!("no system entropy: {e}")))?;
     Ok(rng_from_entropy_with(&os_bytes, entropy))
 }
 
@@ -478,7 +503,8 @@ pub fn rng_from_entropy_with(os_bytes: &[u8; 64], entropy: &str) -> CeremonyRng 
     let mut h = Transcript::new();
     h.update(os_bytes);
     h.update(entropy.as_bytes());
-    CeremonyRng::from_digest(&h.finalize())
+    let digest = zeroize::Zeroizing::new(h.finalize_secret());
+    CeremonyRng::from_digest(&*digest)
 }
 
 /// A `numIterationsExp` inside snarkjs' `10..=63`, which is the only form

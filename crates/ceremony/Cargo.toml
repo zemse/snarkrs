@@ -32,6 +32,10 @@ rayon.workspace = true
 blake2.workspace = true
 sha2.workspace = true
 rand_chacha.workspace = true
+# The 64 OS-random bytes behind every contribution and every verify's challenge scalars, on
+# every OS including Windows, where there is no /dev/urandom. Already in the tree at this
+# version through ark-std; declared because this crate calls it.
+getrandom = "0.2.17"
 
 # Not target gated the way snarkrs-formats's is. That crate compiles for wasm32 because the
 # browser proves; this one reads and writes multi-gigabyte ceremony files by path, so
