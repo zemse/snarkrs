@@ -52,9 +52,10 @@
 //! `fullprove`, the vkey's `curve` for `groth16 verify`, the wasm's prime for `wtns
 //! calculate`. Every command runs on BN254. On BLS12-381, `groth16 prove`, `fullprove`,
 //! `verify`, `wtns calculate`, `debug` and `export json`, `zkey export verificationkey`,
-//! `json` and `soliditycalldata`, `file info` and `trace` run, on the CPU only; `zkey
-//! export solidityverifier` refuses, because the contract is BN254's; and the commands on
-//! `snarkrs-ceremony`'s r1cs, ptau and phase-2 code say they are not yet supported there.
+//! `json`, `file info` and `trace` run, on the CPU only; `zkey export solidityverifier`
+//! and `soliditycalldata` write and call snarkrs' own contract on the EIP-2537
+//! precompiles, where snarkjs' is BN254's; and the commands on `snarkrs-ceremony`'s r1cs,
+//! ptau and phase-2 code say they are not yet supported there.
 //!
 //! Exit codes are snarkjs': 0 for success, 1 for a failure or a proof or file that does not
 //! verify, 99 for a line that names no command or gives it the wrong parameters. Results
@@ -769,7 +770,8 @@ enum ZkeyExportCmd {
     /// Write a Solidity verifier with snarkjs' interface.
     ///
     /// snarkjs' soliditycalldata calls it unchanged. The contract is our own MIT one, not
-    /// snarkjs' GPL-3.0 template.
+    /// snarkjs' GPL-3.0 template. A BLS12-381 key gets a contract on the EIP-2537
+    /// precompiles, with two words per coordinate, which our soliditycalldata calls.
     Solidityverifier {
         /// The zkey to export from.
         #[arg(default_value = "circuit_final.zkey")]
@@ -800,6 +802,8 @@ enum ZkeyExportCmd {
         out: PathBuf,
     },
     /// Print the arguments of a Solidity `verifyProof` call for a proof, as one line.
+    ///
+    /// snarkjs' bytes on BN254; on a BLS12-381 proof, the words our EIP-2537 contract takes.
     Soliditycalldata {
         /// The public signals.
         #[arg(default_value = "public.json")]
