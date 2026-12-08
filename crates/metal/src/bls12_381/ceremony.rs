@@ -237,16 +237,23 @@ pub fn source(o: &Options) -> String {
 pub struct BlsMetalCeremony {
     device: Device,
     queue: Queue,
-    seal: Seal,
-    mul: [ComputePipelineState; 2],
-    pass: [ComputePipelineState; 2],
-    /// The endomorphisms' constants, [`CerConsts`].
-    consts: Buffer,
+    /// The ceremony library, built the first time work reaches the device: a command whose
+    /// inputs all stay under the crossovers never pays its compile.
+    kernels: OnceLock<Result<Kernels, String>>,
     min_block: usize,
     /// Fewer points than this are scaled, and fewer terms than this summed, on the CPU.
     min_points: usize,
     /// The prover's MSM kernels, built the first time a multiexp asks.
     msm: OnceLock<Result<MsmGpu, String>>,
+}
+
+/// The ceremony library's pipelines, its seal and the endomorphisms' constants.
+struct Kernels {
+    seal: Seal,
+    mul: [ComputePipelineState; 2],
+    pass: [ComputePipelineState; 2],
+    /// [`CerConsts`].
+    consts: Buffer,
 }
 
 /// The prover's library, for the multiexps: its Pippenger, pool and seal.
@@ -257,7 +264,8 @@ struct MsmGpu {
 }
 
 impl BlsMetalCeremony {
-    /// The system default device, or an error on a machine without one.
+    /// The system default device, or an error on a machine without one. Cheap: the
+    /// kernels compile on first use.
     pub fn new() -> Result<Self, ProveError> {
         let device = mtl::system_default().ok_or_else(|| {
             bad("no Metal device on this machine, so the metal backend cannot run")
@@ -266,24 +274,38 @@ impl BlsMetalCeremony {
     }
 
     pub fn with_device(device: Device) -> Result<Self, ProveError> {
-        let o = Options::from_env(Dialect::Msl);
-        let library = mtl::library(&device, &source(&o))
-            .map_err(|e| bad(format!("MSL compile failed:\n{e}")))?;
-        let pso = |name: &str| -> Result<ComputePipelineState, ProveError> {
-            let f = mtl::function(&library, name).map_err(|e| bad(format!("{name}: {e}")))?;
-            mtl::pipeline(&device, &f).map_err(|e| bad(format!("pipeline {name}: {e}")))
-        };
         Ok(Self {
             queue: Queue::new(&device),
-            seal: Seal::new(&device, &library)?,
-            mul: [pso("bls_cer_mul_g1")?, pso("bls_cer_mul_g2")?],
-            pass: [pso("bls_cer_pass_g1")?, pso("bls_cer_pass_g2")?],
-            consts: crate::enc::buffer(&device, &[CerConsts::new()])?,
+            kernels: OnceLock::new(),
             min_block: env_usize("G16_BLS_METAL_FFT_MIN_BLOCK", MIN_BLOCK),
             min_points: env_usize("G16_BLS_METAL_MIN_POINTS", MIN_POINTS),
             msm: OnceLock::new(),
             device,
         })
+    }
+
+    /// The ceremony library, compiled once; an error from a failed compile, every time.
+    fn kernels(&self) -> Result<&Kernels, ProveError> {
+        self.kernels
+            .get_or_init(|| {
+                let device = &self.device;
+                let o = Options::from_env(Dialect::Msl);
+                let library = mtl::library(device, &source(&o))
+                    .map_err(|e| format!("MSL compile failed:\n{e}"))?;
+                let pso = |name: &str| -> Result<ComputePipelineState, String> {
+                    let f = mtl::function(&library, name).map_err(|e| format!("{name}: {e}"))?;
+                    mtl::pipeline(device, &f).map_err(|e| format!("pipeline {name}: {e}"))
+                };
+                Ok(Kernels {
+                    seal: Seal::new(device, &library).map_err(|e| e.to_string())?,
+                    mul: [pso("bls_cer_mul_g1")?, pso("bls_cer_mul_g2")?],
+                    pass: [pso("bls_cer_pass_g1")?, pso("bls_cer_pass_g2")?],
+                    consts: crate::enc::buffer(device, &[CerConsts::new()])
+                        .map_err(|e| e.to_string())?,
+                })
+            })
+            .as_ref()
+            .map_err(|e| bad(e.clone()))
     }
 
     pub fn device(&self) -> &DeviceRef {
@@ -337,6 +359,7 @@ impl BlsMetalCeremony {
         if n == 0 {
             return Ok(Vec::new());
         }
+        let k = self.kernels()?;
         let pts = self.packed(points, G::pack_affine)?;
         let ks = self.packed(scalars, Split::of::<G>)?;
         let out = crate::alloc::shared(
@@ -346,12 +369,12 @@ impl BlsMetalCeremony {
         let per = (env_usize("G16_BLS_CER_BUDGET", BUDGET) / G::WEIGHT).max(1);
         autoreleasepool(|_| {
             crate::cb::with_retry(&self.queue, |queue| {
-                let mut sub = Submit::new(queue, &self.seal);
+                let mut sub = Submit::new(queue, &k.seal);
                 let mut first = 0;
                 while first < n {
                     let len = per.min(n - first);
                     let enc = sub.enc("bls ceremony products");
-                    enc.setComputePipelineState(&self.mul[G::INDEX]);
+                    enc.setComputePipelineState(&k.mul[G::INDEX]);
                     mtl::set_buffer(&enc, 0, &pts, 0);
                     mtl::set_buffer(&enc, 1, &ks, 0);
                     mtl::set_buffer(&enc, 2, &out, 0);
@@ -361,8 +384,8 @@ impl BlsMetalCeremony {
                         ..CerParams::default()
                     };
                     set_params(&enc, 3, &p);
-                    mtl::set_buffer(&enc, 4, &self.consts, 0);
-                    crate::enc::dispatch_1d(&enc, &self.mul[G::INDEX], len, 64);
+                    mtl::set_buffer(&enc, 4, &k.consts, 0);
+                    crate::enc::dispatch_1d(&enc, &k.mul[G::INDEX], len, 64);
                     sub.cut();
                     first += len;
                 }
@@ -419,6 +442,7 @@ impl BlsMetalCeremony {
         if n == 1 {
             return Ok(points.to_vec());
         }
+        let k = self.kernels()?;
         let domain = DomainOf::<Bls12_381>::new(n).map_err(|e| bad(e.to_string()))?;
         let (table, offsets) = twiddles(domain.group_gen_inv(), domain.size_inv(), bits);
         let ks = self.packed(&table, Split::of::<G>)?;
@@ -454,12 +478,12 @@ impl BlsMetalCeremony {
             let per = if scaled { (per / 2).max(1) } else { per };
             autoreleasepool(|_| {
                 crate::cb::with_retry(&self.queue, |queue| {
-                    let mut sub = Submit::new(queue, &self.seal);
+                    let mut sub = Submit::new(queue, &k.seal);
                     let mut first = 0;
                     while first < butterflies {
                         let len = per.min(butterflies - first);
                         let enc = sub.enc("bls ceremony group fft pass");
-                        enc.setComputePipelineState(&self.pass[G::INDEX]);
+                        enc.setComputePipelineState(&k.pass[G::INDEX]);
                         mtl::set_buffer(&enc, 0, src, 0);
                         mtl::set_buffer(&enc, 1, &ks, 0);
                         mtl::set_buffer(&enc, 2, dst, 0);
@@ -472,8 +496,8 @@ impl BlsMetalCeremony {
                             pad: [0; 3],
                         };
                         set_params(&enc, 3, &p);
-                        mtl::set_buffer(&enc, 4, &self.consts, 0);
-                        crate::enc::dispatch_1d(&enc, &self.pass[G::INDEX], len, 64);
+                        mtl::set_buffer(&enc, 4, &k.consts, 0);
+                        crate::enc::dispatch_1d(&enc, &k.pass[G::INDEX], len, 64);
                         sub.cut();
                         first += len;
                     }
@@ -690,6 +714,14 @@ impl BlsGroupFft for BlsMetalCeremony {
     }
     fn min_block(&self) -> usize {
         self.min_block
+    }
+    /// The CPU's group FFT against this one's on the M2 Max: a 2^18 G1 block 15.2 s
+    /// against 5.5 s; G2 as its products, 89 k/s against 148 k/s.
+    fn cpu_rate_g1(&self) -> usize {
+        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G1", 350)
+    }
+    fn cpu_rate_g2(&self) -> usize {
+        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G2", 600)
     }
     fn lagrange_g1(&self, points: &[G1Affine]) -> Result<Vec<G1Affine>, AccelError> {
         self.lagrange(points).map_err(dev("lagrange_g1"))
