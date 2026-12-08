@@ -17,8 +17,11 @@
 //! - [`backend`]: `Backend` / `PreparedCircuit<Bls12_381>`. B in G2 is split: the CPU
 //!   (`snarkrs_msm::bls12_381`'s GLV Pippenger) takes the bases below a share the proofs
 //!   steer, the GPU the rest beside everything else.
+//! - [`ceremony`]: the ceremony's products (key scaling, setup's small slots) and its
+//!   inverse FFT over G1 and G2, GLV on the device, in a library of their own.
 
 pub mod backend;
+pub mod ceremony;
 pub mod msm;
 pub mod stages;
 #[cfg(test)]

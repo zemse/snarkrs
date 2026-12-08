@@ -1,0 +1,910 @@
+//! The BLS12-381 ceremony on Metal: many points times many scalars, and the inverse FFT
+//! over G1 and G2, over the kernels of `shaders/bls12_381/ceremony.metal`.
+//!
+//! Every product is a GLV one on the device (`k = k1 + k2 lambda` split on the host, both
+//! halves under 2^128, one table of `P .. 8P` shared by the two halves through the
+//! endomorphism), so every input point must be in the prime-order subgroup; the ceremony
+//! checks that before it calls here, as it does for the CPU's GLV ladders. Results come
+//! back in XYZZ and are normalised on the host with one inversion a chunk, so every output
+//! is the affine point the CPU computes, and the bytes a ceremony file gets are the same.
+//!
+//! The library is its own (the emitted field, G1 and G2, these kernels and the seal), not
+//! the prover's: a ceremony command needs none of the MSM, and the prover none of this.
+//! Work goes out in command buffers of about [`BUDGET`] G1 product-equivalents, each
+//! sealed, so macOS can preempt between them; an attempt is re-runnable whole, since no
+//! kernel writes what it reads ([`crate::cb::with_retry`]). The inverse FFT ping-pongs
+//! between two buffers, a pass an attempt, so a killed pass is re-run from its input.
+
+use objc2::rc::autoreleasepool;
+use objc2_metal::{MTLBuffer, MTLComputeCommandEncoder};
+use rayon::prelude::*;
+use snarkrs_field::bls12_381::point::{batch_invert, BlsCurve, Xyzz};
+use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2};
+use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Affine, G2Affine};
+use snarkrs_field::{BigInteger, DomainOf, Field, One, PrimeField};
+use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group as EmitGroup, Options};
+use snarkrs_gpu_layout::bls12_381::{
+    PackedFq, PackedG1Affine, PackedG1Xyzz, PackedG2Affine, PackedG2Xyzz,
+};
+use snarkrs_groth16::ProveError;
+
+use snarkrs_field::bls12_381::{G1Projective, G2Projective};
+use snarkrs_gpu_layout::bls12_381::PackedScalar;
+use snarkrs_msm::bls12_381::accel::check_ends;
+use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState};
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsm};
+use snarkrs_msm::AccelError;
+use std::sync::OnceLock;
+
+use super::msm::{
+    combine, encode_plan, upload_g1, upload_g2, AccSet, Bases, Group as MsmGroup, GroupOf,
+    MsmPipes, Plan, PlanScratch, Points, Pool, Submit, Words,
+};
+use crate::cb::{Queue, Seal};
+use crate::enc::set_params;
+use crate::mtl::{self, Buffer, ComputePipelineState, Device, DeviceRef};
+
+/// The ceremony kernels. Need the emitted field, G1 and G2 preludes in front.
+pub const CEREMONY_MSL: &str = include_str!("../shaders/bls12_381/ceremony.metal");
+
+/// The name the ceremony seams report, `--backend metal`'s spelling.
+pub const NAME: &str = "metal";
+
+/// G1 products a command buffer may hold, a G2 one counting [`CerGroup::WEIGHT`]: about
+/// 120 ms of the M2 Max. A quarter of it left the GPU a third idle (2^14: 430 k/s G1
+/// products against 550 k/s), and four times it gains nothing.
+const BUDGET: usize = 1 << 16;
+
+/// Points a key-scale or multiplication attempt takes; a longer input is several.
+const SLAB: usize = 1 << 20;
+
+/// Smallest block worth the device in the inverse FFT; shorter ones stay on the CPU.
+pub const MIN_BLOCK: usize = 1 << 10;
+
+/// Fewest points a key scale, or terms a slot sum, sends to the device: under it the CPU's
+/// batched ladders finish before a submission would come back.
+pub const MIN_POINTS: usize = 256;
+
+/// Terms setup gathers before each [`BlsMsm::mul_sums_g1`]: about a second of the device's
+/// G1 products, and 36 MB of G1 terms.
+const BATCH_TERMS: usize = 1 << 18;
+
+/// Most bases one device multiexp takes; a longer one is several, added.
+const MSM_CHUNK: usize = 1 << 22;
+
+fn bad(reason: impl Into<String>) -> ProveError {
+    ProveError::Backend {
+        backend: NAME,
+        reason: reason.into(),
+    }
+}
+
+/// Mirrors `BlsCerParams` in ceremony.metal.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CerParams {
+    n: u32,
+    first: u32,
+    span: u32,
+    tw_off: u32,
+    scaled: u32,
+    pad: [u32; 3],
+}
+const _: () = assert!(core::mem::size_of::<CerParams>() == 32);
+
+/// A scalar as the kernels read it: its GLV halves, `k1` then `k2`, as little-endian words.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Split([u32; 8]);
+
+impl Split {
+    fn of(k: &Fr) -> Self {
+        let (k1, k2) = snarkrs_msm::bls12_381::glv::split(&k.into_bigint().0);
+        let mut w = [0u32; 8];
+        for i in 0..4 {
+            w[i] = (k1 >> (32 * i)) as u32;
+            w[4 + i] = (k2 >> (32 * i)) as u32;
+        }
+        Split(w)
+    }
+}
+
+/// One group's side of the kernels.
+pub(crate) trait CerGroup: GroupOf + BatchCurve {
+    /// The affine point as the kernels read it.
+    type Aff: Copy + Default + Send + Sync;
+    /// The XYZZ point as the kernels read and write it.
+    type X: Copy + Default + Send + Sync;
+    /// Which of the two pipelines of a kind.
+    const INDEX: usize;
+    /// A product's share of [`BUDGET`], in G1 products: a G2 product costs about four, but
+    /// a G2 buffer of a quarter of the threads leaves the device short of work.
+    const WEIGHT: usize;
+    /// The group as the prover's MSM kernels name it.
+    const MSM: MsmGroup;
+    fn upload(
+        device: &DeviceRef,
+        bases: &[ark_ec::short_weierstrass::Affine<Self>],
+    ) -> Result<Buffer, ProveError>;
+    fn pack_affine(p: &ark_ec::short_weierstrass::Affine<Self>) -> Self::Aff;
+    fn pack_x(p: &Xyzz<Self::F>) -> Self::X;
+    fn unpack_x(p: &Self::X) -> Xyzz<Self::F>;
+}
+
+impl CerGroup for g1::Config {
+    type Aff = PackedG1Affine;
+    type X = PackedG1Xyzz;
+    const INDEX: usize = 0;
+    const WEIGHT: usize = 1;
+    const MSM: MsmGroup = MsmGroup::G1;
+    fn upload(device: &DeviceRef, bases: &[G1Affine]) -> Result<Buffer, ProveError> {
+        upload_g1(device, &[bases])
+    }
+    fn pack_affine(p: &G1Affine) -> PackedG1Affine {
+        PackedG1Affine::from_affine(p)
+    }
+    fn pack_x(p: &Xyzz<RawFq>) -> PackedG1Xyzz {
+        PackedG1Xyzz::from_raw(p)
+    }
+    fn unpack_x(p: &PackedG1Xyzz) -> Xyzz<RawFq> {
+        p.to_raw()
+    }
+}
+
+impl CerGroup for g2::Config {
+    type Aff = PackedG2Affine;
+    type X = PackedG2Xyzz;
+    const INDEX: usize = 1;
+    const WEIGHT: usize = 2;
+    const MSM: MsmGroup = MsmGroup::G2;
+    fn upload(device: &DeviceRef, bases: &[G2Affine]) -> Result<Buffer, ProveError> {
+        upload_g2(device, bases)
+    }
+    fn pack_affine(p: &G2Affine) -> PackedG2Affine {
+        PackedG2Affine::from_affine(p)
+    }
+    fn pack_x(p: &Xyzz<RawFq2>) -> PackedG2Xyzz {
+        PackedG2Xyzz::from_raw(p)
+    }
+    fn unpack_x(p: &PackedG2Xyzz) -> Xyzz<RawFq2> {
+        p.to_raw()
+    }
+}
+
+/// The whole library as one translation unit.
+pub fn source(o: &Options) -> String {
+    let mut s = emit::field(Dialect::Msl, o);
+    s.push_str(&emit::curve(Dialect::Msl, o, EmitGroup::G1));
+    s.push_str(&emit::curve(Dialect::Msl, o, EmitGroup::G2));
+    format!("{s}\n{CEREMONY_MSL}\n{}\n", crate::kernels::SEAL_MSL)
+}
+
+/// The device, its queue and seal, and the four pipelines. Compiling the library takes a
+/// few seconds the first time on a machine and is cached by the OS after, so build it
+/// once per command.
+pub struct BlsMetalCeremony {
+    device: Device,
+    queue: Queue,
+    seal: Seal,
+    mul: [ComputePipelineState; 2],
+    pass: [ComputePipelineState; 2],
+    /// The GLV `beta` of each group, packed: the endomorphism multiplies `x` by it.
+    beta: [Buffer; 2],
+    min_block: usize,
+    /// Fewer points than this are scaled, and fewer terms than this summed, on the CPU.
+    min_points: usize,
+    /// The prover's MSM kernels, built the first time a multiexp asks.
+    msm: OnceLock<Result<MsmGpu, String>>,
+}
+
+/// The prover's library, for the multiexps: its Pippenger, pool and seal.
+struct MsmGpu {
+    pipes: MsmPipes,
+    pool: Pool,
+    seal: Seal,
+}
+
+impl BlsMetalCeremony {
+    /// The system default device, or an error on a machine without one.
+    pub fn new() -> Result<Self, ProveError> {
+        let device = mtl::system_default().ok_or_else(|| {
+            bad("no Metal device on this machine, so the metal backend cannot run")
+        })?;
+        Self::with_device(device)
+    }
+
+    pub fn with_device(device: Device) -> Result<Self, ProveError> {
+        let o = Options::from_env(Dialect::Msl);
+        let library = mtl::library(&device, &source(&o))
+            .map_err(|e| bad(format!("MSL compile failed:\n{e}")))?;
+        let pso = |name: &str| -> Result<ComputePipelineState, ProveError> {
+            let f = mtl::function(&library, name).map_err(|e| bad(format!("{name}: {e}")))?;
+            mtl::pipeline(&device, &f).map_err(|e| bad(format!("pipeline {name}: {e}")))
+        };
+        let beta = |b: PackedFq| crate::enc::buffer(&device, core::slice::from_ref(&b));
+        Ok(Self {
+            queue: Queue::new(&device),
+            seal: Seal::new(&device, &library)?,
+            mul: [pso("bls_cer_mul_g1")?, pso("bls_cer_mul_g2")?],
+            pass: [pso("bls_cer_pass_g1")?, pso("bls_cer_pass_g2")?],
+            beta: [
+                beta(PackedFq::from_raw(&g1::Config::glv_beta()))?,
+                beta(PackedFq::from_raw(&g2::Config::glv_beta().c0))?,
+            ],
+            min_block: env_usize("G16_BLS_METAL_FFT_MIN_BLOCK", MIN_BLOCK),
+            min_points: env_usize("G16_BLS_METAL_MIN_POINTS", MIN_POINTS),
+            msm: OnceLock::new(),
+            device,
+        })
+    }
+
+    pub fn device(&self) -> &DeviceRef {
+        &self.device
+    }
+
+    /// Blocks shorter than this go to the CPU transform.
+    pub fn min_block(&self) -> usize {
+        self.min_block
+    }
+
+    /// The same device and kernels with another crossover, for tests.
+    pub fn with_min_block(mut self, n: usize) -> Self {
+        self.min_block = n.max(1);
+        self
+    }
+
+    /// The same with another [`MIN_POINTS`], for tests: 1 sends everything to the device.
+    pub fn with_min_points(mut self, n: usize) -> Self {
+        self.min_points = n;
+        self
+    }
+
+    /// `scalars[i] * points[i]` for every `i`, in XYZZ. Every point must be in the
+    /// prime-order subgroup.
+    pub(crate) fn mul<G: CerGroup>(
+        &self,
+        points: &[ark_ec::short_weierstrass::Affine<G>],
+        scalars: &[Fr],
+    ) -> Result<Vec<Xyzz<G::F>>, ProveError> {
+        if points.len() != scalars.len() {
+            return Err(bad(format!(
+                "{} points but {} scalars",
+                points.len(),
+                scalars.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(points.len());
+        for (p, k) in points.chunks(SLAB).zip(scalars.chunks(SLAB)) {
+            out.extend(self.mul_slab::<G>(p, k)?);
+        }
+        Ok(out)
+    }
+
+    fn mul_slab<G: CerGroup>(
+        &self,
+        points: &[ark_ec::short_weierstrass::Affine<G>],
+        scalars: &[Fr],
+    ) -> Result<Vec<Xyzz<G::F>>, ProveError> {
+        let n = points.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let pts = self.packed(points, G::pack_affine)?;
+        let ks = self.packed(scalars, Split::of)?;
+        let out = crate::alloc::shared(
+            &self.device,
+            crate::alloc::bytes(&[n, core::mem::size_of::<G::X>()])?,
+        )?;
+        let per = (env_usize("G16_BLS_CER_BUDGET", BUDGET) / G::WEIGHT).max(1);
+        autoreleasepool(|_| {
+            crate::cb::with_retry(&self.queue, |queue| {
+                let mut sub = Submit::new(queue, &self.seal);
+                let mut first = 0;
+                while first < n {
+                    let len = per.min(n - first);
+                    let enc = sub.enc("bls ceremony products");
+                    enc.setComputePipelineState(&self.mul[G::INDEX]);
+                    mtl::set_buffer(&enc, 0, &pts, 0);
+                    mtl::set_buffer(&enc, 1, &ks, 0);
+                    mtl::set_buffer(&enc, 2, &out, 0);
+                    let p = CerParams {
+                        n: len as u32,
+                        first: first as u32,
+                        ..CerParams::default()
+                    };
+                    set_params(&enc, 3, &p);
+                    mtl::set_buffer(&enc, 4, &self.beta[G::INDEX], 0);
+                    crate::enc::dispatch_1d(&enc, &self.mul[G::INDEX], len, 64);
+                    sub.cut();
+                    first += len;
+                }
+                sub.finish()
+            })
+        })?;
+        // SAFETY: `n` points written by the completed submission.
+        let got = unsafe { core::slice::from_raw_parts(out.contents().as_ptr() as *const G::X, n) };
+        Ok(got.par_iter().map(G::unpack_x).collect())
+    }
+
+    /// `P_i *= first * inc^i` in place, affine. Every point must be in the prime-order
+    /// subgroup.
+    pub(crate) fn apply_key<G: CerGroup>(
+        &self,
+        points: &mut [ark_ec::short_weierstrass::Affine<G>],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), ProveError> {
+        for (s, slab) in points.chunks_mut(SLAB).enumerate() {
+            let start = first * inc.pow([(s * SLAB) as u64]);
+            let scalars = geometric(start, inc, slab.len());
+            let prod = self.mul_slab::<G>(slab, &scalars)?;
+            let affine = to_affine::<G>(&prod);
+            slab.copy_from_slice(&affine);
+        }
+        Ok(())
+    }
+
+    /// `G.lagrangeEvaluations` of one block, `(1/n) sum_k P_k w^(-jk)` over snarkjs' roots
+    /// of the block's length, affine. Every point must be in the prime-order subgroup, and
+    /// the length a power of two.
+    pub(crate) fn lagrange<G: CerGroup>(
+        &self,
+        points: &[ark_ec::short_weierstrass::Affine<G>],
+    ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G>>, ProveError> {
+        let n = points.len();
+        if !n.is_power_of_two() {
+            return Err(bad(format!("a group FFT block of {n} points")));
+        }
+        let bits = n.trailing_zeros();
+        if bits > 31 {
+            return Err(bad(format!("a group FFT block of 2^{bits} points")));
+        }
+        if n == 1 {
+            return Ok(points.to_vec());
+        }
+        let domain = DomainOf::<Bls12_381>::new(n).map_err(|e| bad(e.to_string()))?;
+        let (table, offsets) = twiddles(domain.group_gen_inv(), domain.size_inv(), bits);
+        let ks = self.packed(&table, Split::of)?;
+        let xbytes = crate::alloc::bytes(&[n, core::mem::size_of::<G::X>()])?;
+        let bufs = [
+            crate::alloc::shared(&self.device, xbytes)?,
+            crate::alloc::shared(&self.device, xbytes)?,
+        ];
+        {
+            // SAFETY: room for `n` packed points, and nothing is encoded against it yet.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(bufs[0].contents().as_ptr() as *mut G::X, n)
+            };
+            let log = bits;
+            dst.par_iter_mut().enumerate().for_each(|(i, d)| {
+                let j = (i as u32).reverse_bits() >> (32 - log);
+                let p = &points[j as usize];
+                *d = if p.infinity {
+                    G::pack_x(&Xyzz::ZERO)
+                } else {
+                    let [x, y] = G::raw_xy(p);
+                    G::pack_x(&Xyzz::from_affine(x, y))
+                };
+            });
+        }
+        let butterflies = n / 2;
+        let per = (env_usize("G16_BLS_CER_BUDGET", BUDGET) / G::WEIGHT).max(1);
+        for e in 1..=bits {
+            let (src, dst) = (&bufs[(e as usize - 1) % 2], &bufs[e as usize % 2]);
+            let half = 1usize << (e - 1);
+            let scaled = e == bits;
+            // A scaled butterfly is two products.
+            let per = if scaled { (per / 2).max(1) } else { per };
+            autoreleasepool(|_| {
+                crate::cb::with_retry(&self.queue, |queue| {
+                    let mut sub = Submit::new(queue, &self.seal);
+                    let mut first = 0;
+                    while first < butterflies {
+                        let len = per.min(butterflies - first);
+                        let enc = sub.enc("bls ceremony group fft pass");
+                        enc.setComputePipelineState(&self.pass[G::INDEX]);
+                        mtl::set_buffer(&enc, 0, src, 0);
+                        mtl::set_buffer(&enc, 1, &ks, 0);
+                        mtl::set_buffer(&enc, 2, dst, 0);
+                        let p = CerParams {
+                            n: len as u32,
+                            first: first as u32,
+                            span: half as u32,
+                            tw_off: offsets[e as usize - 1] as u32,
+                            scaled: u32::from(scaled),
+                            pad: [0; 3],
+                        };
+                        set_params(&enc, 3, &p);
+                        mtl::set_buffer(&enc, 4, &self.beta[G::INDEX], 0);
+                        crate::enc::dispatch_1d(&enc, &self.pass[G::INDEX], len, 64);
+                        sub.cut();
+                        first += len;
+                    }
+                    sub.finish()
+                })
+            })?;
+        }
+        let last = &bufs[bits as usize % 2];
+        // SAFETY: `n` points written by the last completed pass.
+        let got =
+            unsafe { core::slice::from_raw_parts(last.contents().as_ptr() as *const G::X, n) };
+        let raw: Vec<Xyzz<G::F>> = got.par_iter().map(G::unpack_x).collect();
+        Ok(to_affine::<G>(&raw))
+    }
+
+    /// The prover's MSM kernels, compiled once.
+    fn msm_gpu(&self) -> Result<&MsmGpu, ProveError> {
+        self.msm
+            .get_or_init(|| {
+                let o = Options::from_env(Dialect::Msl);
+                let library = mtl::library(&self.device, &super::source(&o, true))
+                    .map_err(|e| format!("MSL compile failed:\n{e}"))?;
+                Ok(MsmGpu {
+                    pipes: MsmPipes::new(&self.device, &library, true)
+                        .map_err(|e| e.to_string())?,
+                    pool: Pool::new(self.device.clone()),
+                    seal: Seal::new(&self.device, &library).map_err(|e| e.to_string())?,
+                })
+            })
+            .as_ref()
+            .map_err(|e| bad(e.clone()))
+    }
+
+    /// `sum_i scalars[i] * bases[i]` on the prover's Pippenger, a chunk of at most
+    /// [`MSM_CHUNK`] bases a submission.
+    pub(crate) fn msm<G: CerGroup>(
+        &self,
+        bases: &[ark_ec::short_weierstrass::Affine<G>],
+        scalars: &[Fr],
+    ) -> Result<Xyzz<G::F>, ProveError> {
+        if bases.len() != scalars.len() {
+            return Err(bad(format!(
+                "{} bases but {} scalars",
+                bases.len(),
+                scalars.len()
+            )));
+        }
+        let gpu = self.msm_gpu()?;
+        let mut total = Xyzz::<G::F>::ZERO;
+        for (b, k) in bases.chunks(MSM_CHUNK).zip(scalars.chunks(MSM_CHUNK)) {
+            let bits = k
+                .par_iter()
+                .map(|x| x.into_bigint().num_bits())
+                .max()
+                .unwrap_or(0);
+            if bits == 0 {
+                continue;
+            }
+            let base_buf = G::upload(&self.device, b)?;
+            let sc = self.packed(k, PackedScalar::from_fr)?;
+            let plan = Plan::new(b.len(), 0, bits);
+            let ps = PlanScratch::take(&gpu.pool, &plan, &[(G::MSM, 1)])?;
+            let points = Points {
+                scalars: &sc,
+                scalar_off: 0,
+                idx: Words { buf: &sc, off: 0 },
+                idx_add: 0,
+            };
+            let set = AccSet {
+                bases: Bases::affine(&base_buf, 0, G::MSM),
+                n: 1,
+                stride: 0,
+            };
+            let r = autoreleasepool(|_| {
+                crate::cb::with_retry(&self.queue, |queue| {
+                    let mut sub = Submit::new(queue, &gpu.seal);
+                    encode_plan(&gpu.pipes, &mut sub, &plan, points, &[set], &ps);
+                    sub.finish()
+                })
+            });
+            if r.is_ok() {
+                total.add_assign(&combine::<G>(&plan, &ps, 0, 0));
+            }
+            ps.give(&gpu.pool);
+            r?;
+        }
+        Ok(total)
+    }
+
+    /// `out[i] = sum_t scalars[t] * points[t]` over `ends`' ranges: the products on the
+    /// device, the sums on the host.
+    pub(crate) fn mul_sums<G: CerGroup>(
+        &self,
+        points: &[ark_ec::short_weierstrass::Affine<G>],
+        scalars: &[Fr],
+        ends: &[usize],
+    ) -> Result<Vec<Xyzz<G::F>>, ProveError> {
+        let prods = self.mul::<G>(points, scalars)?;
+        Ok((0..ends.len())
+            .into_par_iter()
+            .map(|i| {
+                let lo = if i == 0 { 0 } else { ends[i - 1] };
+                let mut acc = Xyzz::<G::F>::ZERO;
+                for p in &prods[lo..ends[i]] {
+                    acc.add_assign(p);
+                }
+                acc
+            })
+            .collect())
+    }
+
+    /// A shared buffer of `items` packed by `pack`, in parallel.
+    fn packed<T: Sync, P: Copy + Default + Send>(
+        &self,
+        items: &[T],
+        pack: impl Fn(&T) -> P + Sync,
+    ) -> Result<Buffer, ProveError> {
+        let n = items.len();
+        let buf = crate::alloc::shared(
+            &self.device,
+            crate::alloc::bytes(&[n.max(1), core::mem::size_of::<P>()])?,
+        )?;
+        // SAFETY: room for `n` values of `P`, and nothing is encoded against it yet.
+        let dst = unsafe { core::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut P, n) };
+        dst.par_iter_mut()
+            .zip(items.par_iter())
+            .for_each(|(d, s)| *d = pack(s));
+        Ok(buf)
+    }
+}
+
+/// A device failure as the seams report it.
+fn dev(op: &'static str) -> impl Fn(ProveError) -> AccelError {
+    move |e| AccelError::device(NAME, op, e.to_string())
+}
+
+fn shape(op: &'static str, points: usize, scalars: usize) -> Result<(), AccelError> {
+    if points != scalars {
+        return Err(AccelError::Shape {
+            op,
+            reason: format!("{points} points but {scalars} scalars"),
+        });
+    }
+    Ok(())
+}
+
+impl BlsMetalCeremony {
+    fn key<G: CerGroup>(
+        &self,
+        op: &'static str,
+        points: &mut [ark_ec::short_weierstrass::Affine<G>],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        if points.len() < self.min_points {
+            let scalars = geometric(first, inc, points.len());
+            batch::scale_in::<G>(&mut BatchState::default(), points, &scalars);
+            return Ok(());
+        }
+        self.apply_key::<G>(points, first, inc).map_err(dev(op))
+    }
+
+    fn multiexp<G: CerGroup>(
+        &self,
+        op: &'static str,
+        bases: &[ark_ec::short_weierstrass::Affine<G>],
+        scalars: &[Fr],
+    ) -> Result<ark_ec::short_weierstrass::Projective<G>, AccelError> {
+        shape(op, bases.len(), scalars.len())?;
+        if bases.len() < self.min_points {
+            return Ok(snarkrs_msm::bls12_381::msm_affine(bases, scalars));
+        }
+        Ok(G::projective(
+            &self.msm::<G>(bases, scalars).map_err(dev(op))?,
+        ))
+    }
+
+    fn sums<G: CerGroup>(
+        &self,
+        op: &'static str,
+        points: &[ark_ec::short_weierstrass::Affine<G>],
+        scalars: &[Fr],
+        ends: &[usize],
+    ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G>>, AccelError> {
+        shape(op, points.len(), scalars.len())?;
+        check_ends(op, points.len(), ends)?;
+        if points.len() < self.min_points {
+            let raw: Vec<_> = points
+                .iter()
+                .map(|p| (!p.infinity).then(|| G::raw_xy(p)))
+                .collect();
+            let mut out = vec![None; ends.len()];
+            batch::mul_sums_in::<G>(&mut BatchState::default(), &raw, scalars, ends, &mut out);
+            return Ok(out.into_iter().map(G::affine).collect());
+        }
+        let sums = self.mul_sums::<G>(points, scalars, ends).map_err(dev(op))?;
+        Ok(to_affine::<G>(&sums))
+    }
+}
+
+impl BlsKeyScale for BlsMetalCeremony {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+    fn apply_key_g1(&self, points: &mut [G1Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
+        self.key("apply_key_g1", points, first, inc)
+    }
+    fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
+        self.key("apply_key_g2", points, first, inc)
+    }
+}
+
+impl BlsGroupFft for BlsMetalCeremony {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+    fn min_block(&self) -> usize {
+        self.min_block
+    }
+    fn lagrange_g1(&self, points: &[G1Affine]) -> Result<Vec<G1Affine>, AccelError> {
+        self.lagrange(points).map_err(dev("lagrange_g1"))
+    }
+    fn lagrange_g2(&self, points: &[G2Affine]) -> Result<Vec<G2Affine>, AccelError> {
+        self.lagrange(points).map_err(dev("lagrange_g2"))
+    }
+}
+
+impl BlsMsm for BlsMetalCeremony {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+    fn msm_g1(&self, bases: &[G1Affine], scalars: &[Fr]) -> Result<G1Projective, AccelError> {
+        self.multiexp("msm_g1", bases, scalars)
+    }
+    fn msm_g2(&self, bases: &[G2Affine], scalars: &[Fr]) -> Result<G2Projective, AccelError> {
+        self.multiexp("msm_g2", bases, scalars)
+    }
+    fn mul_sums_g1(
+        &self,
+        points: &[G1Affine],
+        scalars: &[Fr],
+        ends: &[usize],
+    ) -> Result<Vec<G1Affine>, AccelError> {
+        self.sums("mul_sums_g1", points, scalars, ends)
+    }
+    fn mul_sums_g2(
+        &self,
+        points: &[G2Affine],
+        scalars: &[Fr],
+        ends: &[usize],
+    ) -> Result<Vec<G2Affine>, AccelError> {
+        self.sums("mul_sums_g2", points, scalars, ends)
+    }
+    fn batch_terms(&self) -> usize {
+        BATCH_TERMS
+    }
+}
+
+/// `start * inc^i` for `i < n`, in parallel runs.
+fn geometric(start: Fr, inc: Fr, n: usize) -> Vec<Fr> {
+    const RUN: usize = 1 << 12;
+    let mut v = vec![Fr::one(); n];
+    v.par_chunks_mut(RUN).enumerate().for_each(|(c, run)| {
+        let mut t = start * inc.pow([(c * RUN) as u64]);
+        for x in run {
+            *x = t;
+            t *= inc;
+        }
+    });
+    v
+}
+
+/// Every pass's twiddles in one table, and where each pass's start: pass `e` (from 1)
+/// takes `w_e^t` for `t < 2^(e-1)`, `w_e` the inverse primitive `2^e`-th root; the last
+/// pass takes them times `s = 1/n`, then `s` itself.
+fn twiddles(w_inv: Fr, size_inv: Fr, bits: u32) -> (Vec<Fr>, Vec<usize>) {
+    let mut roots = vec![Fr::one(); bits as usize + 1];
+    roots[bits as usize] = w_inv;
+    for e in (1..bits as usize).rev() {
+        roots[e] = roots[e + 1].square();
+    }
+    let mut table = Vec::with_capacity(1usize << bits);
+    let mut offsets = Vec::with_capacity(bits as usize);
+    for e in 1..=bits {
+        offsets.push(table.len());
+        let half = 1usize << (e - 1);
+        let start = if e == bits { size_inv } else { Fr::one() };
+        table.extend(geometric(start, roots[e as usize], half));
+        if e == bits {
+            table.push(size_inv);
+        }
+    }
+    (table, offsets)
+}
+
+/// XYZZ to affine, one inversion of `ZZ ZZZ` per chunk: `1/ZZ = t ZZZ` and
+/// `1/ZZZ = t ZZ` for `t = 1/(ZZ ZZZ)`.
+pub fn to_affine<P: BlsCurve>(v: &[Xyzz<P::F>]) -> Vec<ark_ec::short_weierstrass::Affine<P>> {
+    v.par_chunks(1024)
+        .flat_map_iter(|c| {
+            let mut d: Vec<P::F> = c
+                .iter()
+                .filter(|p| !p.is_zero())
+                .map(|p| p.zz.mul(p.zzz))
+                .collect();
+            let mut scratch = Vec::new();
+            if !d.is_empty() {
+                batch_invert(&mut d, &mut scratch);
+            }
+            let mut inv = d.into_iter();
+            c.iter()
+                .map(|p| {
+                    if p.is_zero() {
+                        return P::affine(None);
+                    }
+                    let t = inv.next().expect("one inverse per finite point");
+                    P::affine(Some([p.x.mul(t.mul(p.zzz)), p.y.mul(t.mul(p.zz))]))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn env_usize(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_ec::{CurveGroup, PrimeGroup};
+    use snarkrs_field::bls12_381::{G1Projective, G2Projective};
+
+    /// The engine, or `None` on a machine with no Metal device; a device whose library
+    /// does not build fails the test.
+    fn engine() -> Option<BlsMetalCeremony> {
+        let Some(device) = mtl::system_default() else {
+            eprintln!("skipping: no Metal device");
+            return None;
+        };
+        Some(BlsMetalCeremony::with_device(device).unwrap())
+    }
+
+    fn scalars(n: usize, seed: u64) -> Vec<Fr> {
+        let mut x = seed;
+        (0..n)
+            .map(|i| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                match i % 9 {
+                    0 => Fr::from(0u64),
+                    1 => Fr::from(1u64),
+                    2 => -Fr::from(1u64),
+                    3 => Fr::from(x),
+                    4 => Fr::from(snarkrs_field::bls12_381::point::GLV_LAMBDA),
+                    5 => Fr::from(snarkrs_field::bls12_381::point::GLV_LAMBDA) - Fr::one(),
+                    _ => Fr::from(x) * Fr::from(x.rotate_left(17)) * Fr::from(x ^ 0x55),
+                }
+            })
+            .collect()
+    }
+
+    fn points<P: CerGroup>(n: usize) -> Vec<ark_ec::short_weierstrass::Affine<P>>
+    where
+        ark_ec::short_weierstrass::Projective<P>: PrimeGroup<ScalarField = Fr>,
+    {
+        let g = ark_ec::short_weierstrass::Projective::<P>::generator();
+        let mut v: Vec<_> = (0..n).map(|i| g * Fr::from(3 * i as u64 + 7)).collect();
+        if n > 8 {
+            v[5] = ark_ec::short_weierstrass::Projective::<P>::default();
+            v[6] = v[7];
+        }
+        ark_ec::short_weierstrass::Projective::<P>::normalize_batch(&v)
+    }
+
+    #[test]
+    fn products_match_ark() {
+        let Some(e) = engine() else { return };
+        let p1 = points::<g1::Config>(3000);
+        let k1 = scalars(3000, 1);
+        let got = to_affine::<g1::Config>(&e.mul(&p1, &k1).unwrap());
+        let want: Vec<G1Affine> = p1
+            .iter()
+            .zip(&k1)
+            .map(|(p, k)| (G1Projective::from(*p) * k).into_affine())
+            .collect();
+        assert_eq!(got, want);
+        let p2 = points::<g2::Config>(700);
+        let k2 = scalars(700, 2);
+        let got = to_affine::<g2::Config>(&e.mul(&p2, &k2).unwrap());
+        let want: Vec<G2Affine> = p2
+            .iter()
+            .zip(&k2)
+            .map(|(p, k)| (G2Projective::from(*p) * k).into_affine())
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn lagrange_matches_the_ceremony_cpu() {
+        let Some(e) = engine() else { return };
+        for bits in [1, 2, 3, 5, 8, 11] {
+            let p = points::<g1::Config>(1 << bits);
+            assert_eq!(
+                e.lagrange(&p).unwrap(),
+                snarkrs_ceremony::bls::lagrange_evaluations(&p).unwrap(),
+                "G1 2^{bits}"
+            );
+        }
+        for bits in [1, 4, 7] {
+            let p = points::<g2::Config>(1 << bits);
+            assert_eq!(
+                e.lagrange(&p).unwrap(),
+                snarkrs_ceremony::bls::lagrange_evaluations(&p).unwrap(),
+                "G2 2^{bits}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_key_matches_the_ceremony_cpu() {
+        let Some(e) = engine() else { return };
+        let (first, inc) = (Fr::from(5u64), Fr::from(1234567u64).inverse().unwrap());
+        let mut a = points::<g1::Config>(5000);
+        let mut b = a.clone();
+        e.apply_key(&mut a, first, inc).unwrap();
+        snarkrs_ceremony::bls::apply_key(&mut b, first, inc);
+        assert_eq!(a, b);
+        let mut a = points::<g2::Config>(600);
+        let mut b = a.clone();
+        e.apply_key(&mut a, first, Fr::one()).unwrap();
+        snarkrs_ceremony::bls::apply_key(&mut b, first, Fr::one());
+        assert_eq!(a, b);
+    }
+
+    /// Key scaling on the device against the CPU's batched ladders, products a second:
+    /// `G16_BLS_CER_BENCH_LOG=17` sets the G1 count (G2 is a quarter). Timing only.
+    #[test]
+    #[ignore]
+    fn throughput() {
+        let Some(e) = engine() else { return };
+        let log = env_usize("G16_BLS_CER_BENCH_LOG", 17);
+        let (first, inc) = (Fr::from(5u64), Fr::from(1234567u64).inverse().unwrap());
+        fn rate(n: usize, f: impl FnOnce()) -> f64 {
+            let t = std::time::Instant::now();
+            f();
+            n as f64 / t.elapsed().as_secs_f64()
+        }
+        let p = points::<g1::Config>(1 << log);
+        let q = points::<g2::Config>(1 << (log - 2));
+        for round in 0..3 {
+            let (mut a, mut b) = (p.clone(), p.clone());
+            let gpu = rate(a.len(), || e.apply_key(&mut a, first, inc).unwrap());
+            let cpu = rate(b.len(), || {
+                snarkrs_ceremony::bls::apply_key(&mut b, first, inc)
+            });
+            assert_eq!(a, b);
+            let (mut c, mut d) = (q.clone(), q.clone());
+            let gpu2 = rate(c.len(), || e.apply_key(&mut c, first, inc).unwrap());
+            let cpu2 = rate(d.len(), || {
+                snarkrs_ceremony::bls::apply_key(&mut d, first, inc)
+            });
+            assert_eq!(c, d);
+            eprintln!(
+                "round {round}: G1 metal {:.0} k/s cpu {:.0} k/s; G2 metal {:.0} k/s cpu {:.0} k/s",
+                gpu / 1e3,
+                cpu / 1e3,
+                gpu2 / 1e3,
+                cpu2 / 1e3
+            );
+        }
+        let blk = points::<g1::Config>(1 << (log - 1));
+        for round in 0..2 {
+            let t = std::time::Instant::now();
+            let a = e.lagrange(&blk).unwrap();
+            let gpu = t.elapsed();
+            let t = std::time::Instant::now();
+            let b = snarkrs_ceremony::bls::lagrange_evaluations(&blk).unwrap();
+            let cpu = t.elapsed();
+            assert_eq!(a, b);
+            eprintln!(
+                "round {round}: G1 ifft 2^{} metal {gpu:?} cpu {cpu:?}",
+                log - 1
+            );
+        }
+    }
+}
