@@ -69,10 +69,41 @@ extern "C" __global__ void bls_gather_abc(
     out_c[gid] = bls_fr_mul(a, b);
 }
 
+// Stage 0 from the caller's rows, for a key with no matrices (gnark's): A.w and B.w of the
+// first `rows` constraints copied in from `ra` and `rb`, which no kernel writes, so an
+// attempt can run again; C = A*B on them, and zero in all three past them.
+extern "C" __global__ void bls_rows_abc(
+    const BlsFr* ra,
+    const BlsFr* rb,
+    BlsFr* out_a,
+    BlsFr* out_b,
+    BlsFr* out_c,
+    unsigned int rows,
+    unsigned int n)
+{
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= n) {
+        return;
+    }
+    BlsFr a = bls_fr_zero();
+    BlsFr b = a;
+    if (gid < rows) {
+        a = ra[gid];
+        b = rb[gid];
+    }
+    out_a[gid] = a;
+    out_b[gid] = b;
+    out_c[gid] = bls_fr_mul(a, b);
+}
+
 #define BLS_SCALE_NONE  0u
 #define BLS_SCALE_TABLE 2u
 #define BLS_STORE_PLAIN 0u
 #define BLS_STORE_JOIN  1u
+// The join in Montgomery form, for the gnark tail to transform further.
+#define BLS_STORE_JOIN_MONT 2u
+// The block in place, converted to standard form: the gnark tail's last store.
+#define BLS_STORE_STD 3u
 
 // Mirrors bls12_381::stages::NttParams.
 struct BlsNttParams {
@@ -145,7 +176,8 @@ __device__ __forceinline__ void bls_ntt_batch_dif(BlsFr* sh, const BlsFr* tw,
 
 // One batch of passes in place on `a`, slice strided by 2^s0. The join epilogue writes
 // H = join_a * join_b - this in standard form (the MSM's scalars) to h_std, and never
-// writes `a`. Dynamic shared memory: 2^k BlsFr.
+// writes `a`; JOIN_MONT writes it in Montgomery form, and STD writes the block back to `a`
+// in standard form. Dynamic shared memory: 2^k BlsFr.
 extern "C" __global__ void bls_ntt_pass(
     BlsFr* a,
     const BlsFr* tw_inv,
@@ -188,6 +220,10 @@ extern "C" __global__ void bls_ntt_pass(
         unsigned int i = base + (m << p.s0);
         if (p.store_mode == BLS_STORE_JOIN) {
             h_std[i] = bls_fr_from_mont(bls_fr_sub(bls_fr_mul(join_a[i], join_b[i]), sh[m]));
+        } else if (p.store_mode == BLS_STORE_JOIN_MONT) {
+            h_std[i] = bls_fr_sub(bls_fr_mul(join_a[i], join_b[i]), sh[m]);
+        } else if (p.store_mode == BLS_STORE_STD) {
+            a[i] = bls_fr_from_mont(sh[m]);
         } else {
             a[i] = sh[m];
         }

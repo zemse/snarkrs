@@ -15,6 +15,11 @@
 //! the share climbs. The host then downloads a few hundred window partials, checks every one
 //! (reduced coordinates, on the curve), adds them and runs Horner.
 //!
+//! A gnark key proves only through [`PreparedCircuit::h_and_msms_from_rows`]: the caller's
+//! A.w and B.w rows cross instead of a gather, on gnark-crypto's domain, and H leaves the
+//! stages as its bit-reversed coefficients over `t` (see [`super::stages`]), `n - 1` of
+//! them against `pk.G1.Z`. A zkey proves from rows too, H staying on the odd coset.
+//!
 //! [`PreparedCircuit::compute_h`] and [`PreparedCircuit::msms`] are the same kernels in two
 //! calls, so a trace's `msm_h_g1` and `msm_l_g1` are each their own MSM as the CPU
 //! backend's are; `h_and_msms` gives the same five points.
@@ -42,7 +47,7 @@ use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::RawFq2;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_field::{BigInteger, CurveGroup, One, PrimeField, Zero};
-use snarkrs_formats::{HBasis, ProvingKeyOf};
+use snarkrs_formats::ProvingKeyOf;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, G2Bases};
@@ -240,9 +245,6 @@ struct Grouping {
 
 impl BlsCudaCircuit {
     fn new(gpu: Arc<Gpu>, mut pk: ProvingKeyOf<Bls12_381>) -> Result<Self, ProveError> {
-        if pk.h_basis != HBasis::SnarkjsOddCoset {
-            return Err(bad("only snarkjs keys are proved here"));
-        }
         let n_priv = pk.n_vars.checked_sub(pk.n_public + 1).ok_or_else(|| {
             bad(format!(
                 "n_public {} exceeds n_vars {}",
@@ -254,7 +256,7 @@ impl BlsCudaCircuit {
             ("B1", pk.b_g1_query.len(), pk.n_vars),
             ("B2", pk.b_g2_query.len(), pk.n_vars),
             ("C", pk.l_query.len(), n_priv),
-            ("H", pk.h_query.len(), pk.domain_size),
+            ("H", pk.h_query.len(), pk.h_basis.bases(pk.domain_size)),
         ] {
             if got != want {
                 return Err(bad(format!(
@@ -335,6 +337,23 @@ impl BlsCudaCircuit {
 
     fn n(&self) -> usize {
         self.stages.domain_size()
+    }
+
+    /// Bases of the H query: the domain, or one fewer on a gnark key.
+    fn h_len(&self) -> usize {
+        self.pk.h_basis.bases(self.n())
+    }
+
+    /// `compute_h`, `msms` and `h_and_msms` gather from the key's matrices and take H on the
+    /// odd coset; a gnark key has neither.
+    fn refuse_gnark_key(&self) -> Result<(), ProveError> {
+        if self.stages.rows_only() {
+            return Err(bad(
+                "a gnark key carries no constraint matrices; prove it from A.w and B.w with \
+                 `h_and_msms_from_rows`",
+            ));
+        }
+        Ok(())
     }
 
     fn stream(&self) -> &Arc<CudaStream> {
@@ -562,7 +581,7 @@ impl BlsCudaCircuit {
 
     /// Offsets of A, B-in-G1, H, and L (less its witness offset) in the G1 buffer.
     fn g1_offsets(&self) -> [u32; 4] {
-        let (nv, n) = (self.pk.n_vars as u32, self.n() as u32);
+        let (nv, n) = (self.pk.n_vars as u32, self.h_len() as u32);
         let n_pub = self.pk.n_public as u32;
         [0, nv, 2 * nv, (2 * nv + n).wrapping_sub(n_pub + 1)]
     }
@@ -737,9 +756,9 @@ impl BlsCudaCircuit {
         ))
     }
 
-    /// The H plan, dense over the domain, and its scratch.
+    /// The H plan, dense over the H query, and its scratch.
     fn h_plan(&self) -> Result<(Plan, PlanScratch), ProveError> {
-        let plan = Plan::new(self.n(), 0, 255);
+        let plan = Plan::new(self.h_len(), 0, 255);
         if std::env::var_os("G16_BLS_CUDA_PROFILE").is_some() {
             eprintln!("[bls-cuda] h {plan:?}");
         }
@@ -786,6 +805,9 @@ impl BlsCudaCircuit {
                 self.launch_witness(w, &job)?;
                 self.launch_h(h_std, &h)?;
                 let (a, b1, l, b2) = self.witness_results(w, &job)?;
+                if self.stages.rows_only() {
+                    self.check_last_coefficient(h_std)?;
+                }
                 let hp = read_partials::<g1::Config>(self.stream(), &h.0, &h.1, 0)?;
                 let hg = projective(&combine::<g1::Config>(&h.0, &hp, 0));
                 Ok((a, b1, l, hg, b2))
@@ -799,6 +821,31 @@ impl BlsCudaCircuit {
             l_g1,
             h_g1,
         })
+    }
+
+    /// A gnark key's H coefficient `n - 1`, which no base takes, is zero. `bitrev(n - 1) =
+    /// n - 1`, and `A*B - C` vanishes on the domain with degree at most `2n - 2`, so its
+    /// quotient by `t` has degree at most `n - 2` for any rows, C being A*B on them: a
+    /// nonzero here is the arithmetic gone wrong, so it is a device fault and retried.
+    fn check_last_coefficient(&self, h_std: &CudaSlice<u32>) -> Result<(), ProveError> {
+        let n = self.n();
+        let s = self.stream();
+        let last = s
+            .clone_dtoh(&h_std.slice((n - 1) * 8..n * 8))
+            .map_err(|e| drv("download H coefficient n - 1", e))?;
+        s.synchronize()
+            .map_err(|e| drv("synchronize H coefficient n - 1", e))?;
+        if last.iter().any(|&w| w != 0) {
+            return Err(ProveError::Device {
+                backend: NAME,
+                reason: format!(
+                    "H has a nonzero coefficient {}, so the quotient by the vanishing \
+                     polynomial is not exact",
+                    n - 1
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Moves the CPU's share of stage 6 towards where the two sides finish together. The
@@ -1024,6 +1071,7 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         t: &mut StageTimings,
     ) -> Result<HPolyOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
+        self.refuse_gnark_key()?;
         let start = Instant::now();
         let packed = PackedFr::pack_slice(witness);
         let wit = upload(self.stream(), as_words(&packed))?;
@@ -1055,6 +1103,7 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
+        self.refuse_gnark_key()?;
         let n = self.n();
         if h.len() != n {
             return Err(bad(format!(
@@ -1093,6 +1142,7 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
+        self.refuse_gnark_key()?;
         let start = Instant::now();
         let w = self.witness_in(witness, true)?;
         t.gather_us += start.elapsed().as_micros() as u64;
@@ -1102,6 +1152,46 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         let r = self.run_msms(witness, &w, &h_std, &|| {
             self.stages
                 .launch(&self.gpu.stages, self.stream(), wit, &vectors, &h_std)
+        });
+        t.msm_us += start.elapsed().as_micros() as u64;
+        r
+    }
+
+    /// Stages 1 to 9 from the caller's rows, the only way a gnark key proves; a zkey proves
+    /// this way too. The rows cross PCIe in Montgomery form beside the witness, and
+    /// `bls_rows_abc` pads them to the domain on the device, so an attempt re-runs from them.
+    fn h_and_msms_from_rows(
+        &self,
+        witness: &[Fr],
+        a_rows: &[Fr],
+        b_rows: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        self.check_witness(witness)?;
+        let n = self.n();
+        if a_rows.len() != b_rows.len() || a_rows.len() > n {
+            return Err(bad(format!(
+                "A.w has {} rows and B.w has {}; both must be one per constraint, at most the \
+                 domain size {n}",
+                a_rows.len(),
+                b_rows.len()
+            )));
+        }
+        let start = Instant::now();
+        let s = self.stream();
+        let (ra, rb) = rayon::join(
+            || PackedFr::pack_slice(a_rows),
+            || PackedFr::pack_slice(b_rows),
+        );
+        let (ra, rb) = (upload(s, as_words(&ra))?, upload(s, as_words(&rb))?);
+        let w = self.witness_in(witness, false)?;
+        t.gather_us += start.elapsed().as_micros() as u64;
+        let start = Instant::now();
+        let (vectors, h_std) = self.alloc_stage_out()?;
+        let rows = (&ra, &rb, a_rows.len());
+        let r = self.run_msms(witness, &w, &h_std, &|| {
+            self.stages
+                .launch_rows(&self.gpu.stages, self.stream(), rows, &vectors, &h_std)
         });
         t.msm_us += start.elapsed().as_micros() as u64;
         r

@@ -203,7 +203,12 @@ __device__ static inline unsigned int __clz(unsigned int x) { return x == 0 ? 32
                 String::from_utf8_lossy(&out.stderr)
             );
             let p = std::fs::read_to_string(&ptx).unwrap();
-            let mut kernels = vec!["bls_gather_abc", "bls_ntt_pass", "bls_msm_scatter"];
+            let mut kernels = vec![
+                "bls_gather_abc",
+                "bls_rows_abc",
+                "bls_ntt_pass",
+                "bls_msm_scatter",
+            ];
             kernels.extend([
                 "bls_msm_segmented_x_g1",
                 "bls_msm_reduce_g1",
