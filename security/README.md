@@ -43,6 +43,7 @@ to that tree; the table that follows says what has landed since.
 | 30 | Browser prove returned unchecked proofs | Found since. Fixed, `3a610a5`, `6841752` |
 | 31 | Key with no phase-2 contribution accepted | Found since. Fixed, `9445d85` |
 | 32 | wgpu floor profile cannot hold anon-aadhaar's G2 bases | Found since. Fixed, `f8a06eb` (U15): CSR, bases and MSM scratch are cut into pieces that fit; 2^23 is the next frontier |
+| 33 | Verifier exports accepted a key with no phase-2 contribution | Found since (December audit). Fixed, `7d61f90` |
 
 ## Found since the audit
 
@@ -78,6 +79,20 @@ anon-aadhaar's G2 bases (140.9 MB) do not fit and the backend refuses with a cle
 grants. Chunking the base bindings is U15. Since `f8a06eb` the CSR, the base vectors and each MSM's scratch are cut into
 pieces that fit a binding, and anon-aadhaar and a 2^22 key prove at the floor. The witness, the
 scalar buffers and the NTT vectors are still bound whole, and are exactly 128 MiB at 2^22.
+
+**33. The verifier exports accepted a key with no phase-2 contribution.** Finding 31 closed
+proving against such a key, but `zkey export solidityverifier` and `zkey export
+verificationkey` still read only the header and wrote `gamma == delta` out with exit 0, on
+both curves, so `tiny_mul/c0.zkey` became a contract anyone can forge against with `A =
+alpha`, `B = beta`, `C = -L`. Every verifier export now refuses it in the wording `prove`
+uses: `solidity_verifier`, `vkey::export_verification_key` and `verification_key_json`, and
+formats' `zkey_export_verificationkey`. `--allow-unblinded` on the CLI and the
+`_allowing_unblinded` functions export it for development. snarkjs exports it without
+asking, so this is a deliberate divergence; with the opt-in the bytes are snarkjs' again
+(`exports_refuse_a_key_with_no_phase2_contribution`), and every contributed key exports as
+before. gnark keys need nothing new: gnark's verifying key reader already runs
+`check_structure`. `vkey::verification_key_text` on an in-memory key does not check; its
+callers hold keys a checked loader produced.
 
 ## What we checked, and how
 
