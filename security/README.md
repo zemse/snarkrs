@@ -45,6 +45,7 @@ to that tree; the table that follows says what has landed since.
 | 32 | wgpu floor profile cannot hold anon-aadhaar's G2 bases | Found since. Fixed, `f8a06eb` (U15): CSR, bases and MSM scratch are cut into pieces that fit; 2^23 is the next frontier |
 | 33 | Verifier exports accepted a key with no phase-2 contribution | Found since (December audit). Fixed, `7d61f90` |
 | 34 | Trace exports shipped in the browser package | Found since (December audit). Fixed, `b8a928a` |
+| 35 | Ad-hoc OS entropy; ceremony RNG and blinders not zeroized | Found since (December audit). Fixed, `8146657` |
 
 ## Found since the audit
 
@@ -107,6 +108,19 @@ keeps `snarkrs trace`, which many tests drive and which only ever sees witnesses
 caller's own disk; its help now says the output reveals the witness and must not be shared
 for a real one. The witness digest is gone from every trace: no comparison used it, and
 `witness_len`, `public_digest` and the MSM rows still tell two witnesses apart.
+
+**35. OS entropy came from `/dev/urandom` by hand.** `transcript::rng_from_entropy` opened
+`/dev/urandom`, so the Windows binary could not contribute to or verify a ceremony, and the
+BLS12-381 subgroup check's `os_rng` fell back to std's `RandomState` when the file would not
+open, which is predictable on wasm32. Both now call `getrandom` 0.2.17 directly (the version
+already locked): the ceremony returns an error and `os_rng` panics when it fails, and on
+wasm32-unknown-unknown, where getrandom has no source without its `js` feature, `os_rng`
+always panics (nothing in the browser packages calls it). The ceremony's 64 OS bytes, its
+BLAKE2b state and digest, the ChaCha seed words and, on drop, the ChaCha state are zeroed,
+and `prove`, `prove_unchecked`, `prove_from_rows` and `assemble` zero `r` and `s` once the
+proof is assembled. Best effort, as for the contributor's secret: `Fr` is `Copy`, and the
+copies taken by value stay in frames this never reaches. Proofs, ceremony outputs and
+exports are byte for byte what they were.
 
 ## What we checked, and how
 
