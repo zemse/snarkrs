@@ -4,13 +4,15 @@
 //! The commands are generic over [`CeremonyCurve`] and call the engines through it. BN254
 //! keeps the tuned paths it had before there was a second curve (raw-limb GLV ladders,
 //! the XYZZ group FFT, and whatever [`KeyScale`], [`GroupFft`] or [`MsmBackend`] a caller
-//! hands in), so its machine code and its output are the same. BLS12-381 runs on the raw
-//! BLS layer through [`crate::bls`], one CPU engine for all three seams, with
-//! [`crate::ark`]'s literal arithmetic behind it for a point outside the subgroup.
+//! hands in), so its machine code and its output are the same. BLS12-381's seams are
+//! [`BlsKeyScale`], [`BlsGroupFft`] and [`BlsMsm`]: [`BlsCeremony`] on the CPU, or a device
+//! engine, behind [`crate::bls`]'s subgroup checks, with [`crate::ark`]'s literal
+//! arithmetic for a point outside the subgroup.
 
 use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, Curve, DomainOf};
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsm};
 use snarkrs_msm::{AccelError, GroupFft, KeyScale, MsmBackend};
 
 use crate::bls::BlsCeremony;
@@ -340,29 +342,29 @@ impl CeremonyCurve for Bls12_381 {
     const SWEEP_PROVES_SUBGROUP: bool = false;
     const CHECKS_SUBGROUP: bool = true;
 
-    type KeyScale<'a> = BlsCeremony;
-    type GroupFft<'a> = BlsCeremony;
-    type Msm<'a> = BlsCeremony;
+    type KeyScale<'a> = dyn BlsKeyScale + 'a;
+    type GroupFft<'a> = dyn BlsGroupFft + 'a;
+    type Msm<'a> = dyn BlsMsm + 'a;
     type Ntt = ();
 
-    fn cpu_key_scale() -> &'static BlsCeremony {
+    fn cpu_key_scale() -> &'static (dyn BlsKeyScale + 'static) {
         &BlsCeremony
     }
 
-    fn cpu_group_fft() -> &'static BlsCeremony {
+    fn cpu_group_fft() -> &'static (dyn BlsGroupFft + 'static) {
         &BlsCeremony
     }
 
-    fn cpu_msm() -> Box<BlsCeremony> {
+    fn cpu_msm() -> Box<dyn BlsMsm> {
         Box::new(BlsCeremony)
     }
 
-    fn msm_name(_: &BlsCeremony) -> &'static str {
-        BlsCeremony::NAME
+    fn msm_name(msm: &Self::Msm<'_>) -> &'static str {
+        msm.name()
     }
 
-    fn key_scale_name(_: &BlsCeremony) -> &'static str {
-        BlsCeremony::NAME
+    fn key_scale_name(key: &Self::KeyScale<'_>) -> &'static str {
+        key.name()
     }
 
     fn first_outside_g1(points: &[Self::G1Affine]) -> Option<usize> {
@@ -380,39 +382,37 @@ impl CeremonyCurve for Bls12_381 {
     }
 
     fn apply_key_g1(
-        _: &BlsCeremony,
+        key: &Self::KeyScale<'_>,
         points: &mut [Self::G1Affine],
         first: Self::ScalarField,
         inc: Self::ScalarField,
     ) -> Result<(), AccelError> {
-        crate::bls::apply_key(points, first, inc);
-        Ok(())
+        crate::bls::apply_key_with(key, points, first, inc)
     }
 
     fn apply_key_g2(
-        _: &BlsCeremony,
+        key: &Self::KeyScale<'_>,
         points: &mut [Self::G2Affine],
         first: Self::ScalarField,
         inc: Self::ScalarField,
     ) -> Result<(), AccelError> {
-        crate::bls::apply_key(points, first, inc);
-        Ok(())
+        crate::bls::apply_key_with(key, points, first, inc)
     }
 
     fn msm_g1(
-        _: &BlsCeremony,
+        msm: &Self::Msm<'_>,
         bases: &[Self::G1Affine],
         scalars: &[Self::ScalarField],
     ) -> Result<Self::G1, AccelError> {
-        crate::bls::msm("msm_g1", bases, scalars)
+        crate::bls::msm("msm_g1", msm, bases, scalars)
     }
 
     fn msm_g2(
-        _: &BlsCeremony,
+        msm: &Self::Msm<'_>,
         bases: &[Self::G2Affine],
         scalars: &[Self::ScalarField],
     ) -> Result<Self::G2, AccelError> {
-        crate::bls::msm("msm_g2", bases, scalars)
+        crate::bls::msm("msm_g2", msm, bases, scalars)
     }
 
     fn group_ifft_g1(a: &mut [Self::G1]) -> Result<(), CeremonyError> {
@@ -421,9 +421,9 @@ impl CeremonyCurve for Bls12_381 {
 
     fn lagrange_evaluations_g1(
         points: &[Self::G1Affine],
-        _: &BlsCeremony,
+        fft: &Self::GroupFft<'_>,
     ) -> Result<Vec<Self::G1Affine>, CeremonyError> {
-        crate::bls::lagrange_evaluations(points)
+        crate::bls::lagrange_evaluations_with(fft, points)
     }
 
     fn prepare_section_g1(
@@ -431,9 +431,9 @@ impl CeremonyCurve for Bls12_381 {
         out: &mut BinFileWriter,
         from: u32,
         to: u32,
-        _: &BlsCeremony,
+        fft: &Self::GroupFft<'_>,
     ) -> Result<(), CeremonyError> {
-        crate::bls::prepare_section::<crate::G1>(src, out, from, to)
+        crate::bls::prepare_section::<crate::G1>(src, out, from, to, fft)
     }
 
     fn prepare_section_g2(
@@ -441,35 +441,35 @@ impl CeremonyCurve for Bls12_381 {
         out: &mut BinFileWriter,
         from: u32,
         to: u32,
-        _: &BlsCeremony,
+        fft: &Self::GroupFft<'_>,
     ) -> Result<(), CeremonyError> {
-        crate::bls::prepare_section::<crate::G2>(src, out, from, to)
+        crate::bls::prepare_section::<crate::G2>(src, out, from, to, fft)
     }
 
     fn compose_g1<B, S>(
         slots: SlotRange<'_>,
         base: B,
         scalar: S,
-        _: &BlsCeremony,
+        msm: &Self::Msm<'_>,
     ) -> Result<Vec<Self::G1Affine>, CeremonyError>
     where
         B: Fn(&PointTerm) -> Result<Self::G1Affine, CeremonyError> + Sync,
         S: Fn(&PointTerm) -> Result<Self::ScalarField, CeremonyError> + Sync,
     {
-        crate::bls::compose(slots, base, scalar)
+        crate::bls::compose(slots, base, scalar, msm)
     }
 
     fn compose_g2<B, S>(
         slots: SlotRange<'_>,
         base: B,
         scalar: S,
-        _: &BlsCeremony,
+        msm: &Self::Msm<'_>,
     ) -> Result<Vec<Self::G2Affine>, CeremonyError>
     where
         B: Fn(&PointTerm) -> Result<Self::G2Affine, CeremonyError> + Sync,
         S: Fn(&PointTerm) -> Result<Self::ScalarField, CeremonyError> + Sync,
     {
-        crate::bls::compose(slots, base, scalar)
+        crate::bls::compose(slots, base, scalar, msm)
     }
 
     fn sweep_g2(points: &[Self::G2Affine], rng: &mut CeremonyRng, sums: &mut [Self::G2]) {
