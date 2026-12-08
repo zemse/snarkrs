@@ -742,39 +742,39 @@ where
             .map(|p| transform::<G::Config>(cpu, &points[..1usize << p], in_subgroup))
             .collect()
     };
-    // The CPU's blocks past the concurrent ones, then the engine's, are written as each
-    // comes, so the resident set stays near the top block's; the engine's first block
-    // runs beside the CPU's set and waits for it.
-    let mut rest = together..=last as usize;
-    let first = if split <= last as usize {
-        let (small, first) = rayon::join(host, || {
-            transform::<G::Config>(fft, &points[..1usize << split], in_subgroup)
-        });
-        for block in small? {
-            G::write_slice(out, &block)?;
-        }
-        for p in together..split {
-            let block = transform::<G::Config>(cpu, &points[..1usize << p], in_subgroup)?;
-            G::write_slice(out, &block)?;
-        }
-        rest = split + 1..=last as usize;
-        Some(first?)
-    } else {
+    if split > last as usize {
+        // The CPU's alone: the concurrent ones, then each larger block as it comes, so the
+        // resident set stays near the top block's.
         for block in host()? {
             G::write_slice(out, &block)?;
         }
-        None
-    };
-    if let Some(block) = first {
-        G::write_slice(out, &block)?;
+        for p in together..=last as usize {
+            let block = transform::<G::Config>(cpu, &points[..1usize << p], in_subgroup)?;
+            G::write_slice(out, &block)?;
+        }
+        return out.end_section();
     }
-    for p in rest {
-        let engine = if p < split {
-            cpu as &dyn BlsGroupFft
-        } else {
-            fft
-        };
-        let block = transform::<G::Config>(engine, &points[..1usize << p], in_subgroup)?;
+    // The engine's blocks, one at a time, beside the CPU's; both held until the CPU's are
+    // written, which with a device's share is the top two or three blocks.
+    let (small, device) = rayon::join(
+        || -> Result<Vec<Vec<Affine<G::Config>>>, CeremonyError> {
+            let mut blocks = host()?;
+            for p in together..split {
+                blocks.push(transform::<G::Config>(
+                    cpu,
+                    &points[..1usize << p],
+                    in_subgroup,
+                )?);
+            }
+            Ok(blocks)
+        },
+        || -> Result<Vec<Vec<Affine<G::Config>>>, CeremonyError> {
+            (split..=last as usize)
+                .map(|p| transform::<G::Config>(fft, &points[..1usize << p], in_subgroup))
+                .collect()
+        },
+    );
+    for block in small?.into_iter().chain(device?) {
         G::write_slice(out, &block)?;
     }
     out.end_section()
