@@ -589,7 +589,8 @@ fn ceremony_lines_match_snarkjs() {
 
 /// The ceremony with `--backend metal` writes the CPU's bytes: a 2^10 phase 1 (beacon and
 /// prepare phase2 on the device's blocks and keys), setup of the first artifact against
-/// it, and a zkey beacon; `zkey verify` passes the Metal key with `--backend metal`.
+/// it, and a zkey beacon, and `--backend auto` the same; `zkey verify` passes the Metal key
+/// with `--backend metal`.
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn metal_ceremony_writes_the_cpus_bytes() {
@@ -604,7 +605,7 @@ fn metal_ceremony_writes_the_cpus_bytes() {
     let beacon = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
     let run = |line: &str| expect(&snarkrs(&dir, line), 0, line);
     run("powersoftau new bls12381 10 p0.ptau");
-    for b in ["cpu", "metal"] {
+    for b in ["cpu", "metal", "auto"] {
         run(&format!(
             "powersoftau beacon p0.ptau p1.{b}.ptau {beacon} 10 -n=b --backend {b}"
         ));
@@ -618,21 +619,20 @@ fn metal_ceremony_writes_the_cpus_bytes() {
             "zkey beacon z0.cpu.zkey z1.{b}.zkey {beacon} 10 -n=b --backend {b}"
         ));
     }
-    for f in ["p1", "p2"] {
-        let (c, m) = (format!("{f}.cpu.ptau"), format!("{f}.metal.ptau"));
-        assert_eq!(
-            std::fs::read(dir.join(&c)).unwrap(),
-            std::fs::read(dir.join(&m)).unwrap(),
-            "{f}"
-        );
-    }
-    for f in ["z0", "z1"] {
-        let (c, m) = (format!("{f}.cpu.zkey"), format!("{f}.metal.zkey"));
-        assert_eq!(
-            std::fs::read(dir.join(&c)).unwrap(),
-            std::fs::read(dir.join(&m)).unwrap(),
-            "{f}"
-        );
+    for (f, ext) in [
+        ("p1", "ptau"),
+        ("p2", "ptau"),
+        ("z0", "zkey"),
+        ("z1", "zkey"),
+    ] {
+        let cpu = std::fs::read(dir.join(format!("{f}.cpu.{ext}"))).unwrap();
+        for b in ["metal", "auto"] {
+            let other = std::fs::read(dir.join(format!("{f}.{b}.{ext}"))).unwrap();
+            assert!(
+                cpu == other,
+                "{f}: --backend {b} wrote other bytes than cpu"
+            );
+        }
     }
     run("zkey verify circuit.r1cs p2.cpu.ptau z1.metal.zkey --backend metal");
     std::fs::remove_dir_all(&dir).ok();

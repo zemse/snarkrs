@@ -384,39 +384,105 @@ fn cuda_fft() -> Result<Box<dyn GroupFft>> {
     Err(no_cuda())
 }
 
+/// `--backend` of the ceremony commands: one backend, or `auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CeremonyKind {
+    Auto,
+    Cpu,
+    Wgpu,
+    Metal,
+    Cuda,
+}
+
+impl CeremonyKind {
+    /// The backend on BN254, where `auto` is the CPU: its ceremony runs where it ran
+    /// before `auto` existed.
+    pub fn bn254(self) -> BackendKind {
+        self.named().unwrap_or(BackendKind::Cpu)
+    }
+
+    /// The backend named, or `None` for `auto`.
+    pub fn named(self) -> Option<BackendKind> {
+        match self {
+            CeremonyKind::Auto => None,
+            CeremonyKind::Cpu => Some(BackendKind::Cpu),
+            CeremonyKind::Wgpu => Some(BackendKind::Wgpu),
+            CeremonyKind::Metal => Some(BackendKind::Metal),
+            CeremonyKind::Cuda => Some(BackendKind::Cuda),
+        }
+    }
+}
+
+/// BLS12-381's `auto`: Metal, which wins every seam it has (key scaling, the group FFT and
+/// setup's products), where it is built and opens; `None`, the CPU, otherwise. A named
+/// backend is always the one that runs.
+fn bls_metal_auto() -> Option<Box<BlsMetalEngine>> {
+    if !cfg!(all(feature = "metal", target_os = "macos")) {
+        log::debug("backend auto: cpu (no metal in this build)");
+        return None;
+    }
+    match bls_metal_ceremony() {
+        Ok(m) => {
+            log::debug("backend auto: metal (BLS12-381 ceremony)");
+            Some(m)
+        }
+        Err(e) => {
+            log::debug(format!("backend auto: cpu ({e:#})"));
+            None
+        }
+    }
+}
+
 /// BLS12-381's multiexp behind `setup` and `zkey verify`'s recompute: its CPU engine, or
 /// Metal's. Refused by name on another backend, as [`msm_backend`] refuses.
-pub fn bls_msm_backend(kind: BackendKind) -> Result<Box<dyn BlsMsmBackend>> {
-    match kind {
-        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
-        BackendKind::Metal => Ok(bls_metal_ceremony()?),
-        other => Err(bls_ceremony_elsewhere(other, "its multiexp")),
+pub fn bls_msm_backend(kind: CeremonyKind) -> Result<Box<dyn BlsMsmBackend>> {
+    match kind.named() {
+        None => Ok(match bls_metal_auto() {
+            Some(m) => m,
+            None => Box::new(BlsCeremony),
+        }),
+        Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
+        Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
+        Some(other) => Err(bls_ceremony_elsewhere(other, "its multiexp")),
     }
 }
 
 /// BLS12-381's group FFT behind `ptau prepare` and `ptau convert`: its CPU engine, or
 /// Metal's.
-pub fn bls_fft_backend(kind: BackendKind) -> Result<Box<dyn BlsGroupFft>> {
-    match kind {
-        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
-        BackendKind::Metal => Ok(bls_metal_ceremony()?),
-        other => Err(bls_ceremony_elsewhere(other, "its group FFT")),
+pub fn bls_fft_backend(kind: CeremonyKind) -> Result<Box<dyn BlsGroupFft>> {
+    match kind.named() {
+        None => Ok(match bls_metal_auto() {
+            Some(m) => m,
+            None => Box::new(BlsCeremony),
+        }),
+        Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
+        Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
+        Some(other) => Err(bls_ceremony_elsewhere(other, "its group FFT")),
     }
 }
 
 /// BLS12-381's key scaling behind every contribute and beacon command: its CPU engine, or
 /// Metal's.
-pub fn bls_key_backend(kind: BackendKind) -> Result<Box<dyn BlsKeyScale>> {
-    match kind {
-        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
-        BackendKind::Metal => Ok(bls_metal_ceremony()?),
-        other => Err(bls_ceremony_elsewhere(other, "its key scaling")),
+pub fn bls_key_backend(kind: CeremonyKind) -> Result<Box<dyn BlsKeyScale>> {
+    match kind.named() {
+        None => Ok(match bls_metal_auto() {
+            Some(m) => m,
+            None => Box::new(BlsCeremony),
+        }),
+        Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
+        Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
+        Some(other) => Err(bls_ceremony_elsewhere(other, "its key scaling")),
     }
 }
 
 /// The Metal engine, one per command: it compiles its library on construction.
 #[cfg(all(feature = "metal", target_os = "macos"))]
-fn bls_metal_ceremony() -> Result<Box<snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony>> {
+type BlsMetalEngine = snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony;
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+type BlsMetalEngine = BlsCeremony;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn bls_metal_ceremony() -> Result<Box<BlsMetalEngine>> {
     Ok(Box::new(
         snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony::new()
             .map_err(|e| unavailable(BackendKind::Metal, e))?,
@@ -424,7 +490,7 @@ fn bls_metal_ceremony() -> Result<Box<snarkrs_metal::bls12_381::ceremony::BlsMet
 }
 
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn bls_metal_ceremony() -> Result<Box<BlsCeremony>> {
+fn bls_metal_ceremony() -> Result<Box<BlsMetalEngine>> {
     Err(no_metal())
 }
 
@@ -521,6 +587,16 @@ impl HostInfo {
 
 #[cfg(test)]
 mod tests {
+
+    /// `auto` on a ceremony command is the CPU on BN254, and a named backend is itself.
+    #[test]
+    fn ceremony_auto_is_bn254s_cpu() {
+        assert_eq!(CeremonyKind::Auto.bn254(), BackendKind::Cpu);
+        assert_eq!(CeremonyKind::Auto.named(), None);
+        assert_eq!(CeremonyKind::Metal.bn254(), BackendKind::Metal);
+        assert_eq!(CeremonyKind::Cuda.named(), Some(BackendKind::Cuda));
+    }
+
     use super::*;
 
     #[test]

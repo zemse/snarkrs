@@ -97,7 +97,8 @@ use snarkrs_cli::curve::CliCurve;
 use snarkrs_cli::{
     bench, bls_fft_backend, bls_key_backend, bls_msm_backend,
     cli::{self, Parsed},
-    fft_backend, json, key_backend, log, msm_backend, publish, BackendKind, ProveBackend,
+    fft_backend, json, key_backend, log, msm_backend, publish, BackendKind, CeremonyKind,
+    ProveBackend,
 };
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
@@ -245,11 +246,12 @@ struct Entropy {
 
 /// cpu or metal, and cuda for `groth16 setup`, `zkey verify r1cs` and `ptau prepare`. Every
 /// one must write byte-identical output; that equivalence is what carries the snarkjs one.
+/// `auto` is Metal on BLS12-381 where it is built and opens, the CPU otherwise and on BN254.
 #[derive(clap::Args)]
 struct CeremonyBackend {
     /// Where the heavy primitive runs. Every backend writes the same bytes.
-    #[arg(long, value_enum, default_value_t = BackendKind::Cpu)]
-    backend: BackendKind,
+    #[arg(long, value_enum, default_value_t = CeremonyKind::Cpu)]
+    backend: CeremonyKind,
 }
 
 #[derive(Subcommand)]
@@ -311,8 +313,8 @@ enum PtauCmd {
         /// Where the converted ptau goes.
         out: PathBuf,
         /// cpu, metal or cuda, as `prepare phase2`.
-        #[arg(long, value_enum, default_value_t = BackendKind::Cpu)]
-        backend: BackendKind,
+        #[arg(long, value_enum, default_value_t = CeremonyKind::Cpu)]
+        backend: CeremonyKind,
     },
     /// Check the contribution chain and recompute the challenge hashes.
     Verify {
@@ -421,10 +423,10 @@ enum PrepareCmd {
         ptau: PathBuf,
         /// Where the prepared ptau goes.
         out: PathBuf,
-        /// cpu, metal or cuda. All must write byte-identical output; that equivalence is
-        /// what carries the snarkjs one.
-        #[arg(long, value_enum, default_value_t = BackendKind::Cpu)]
-        backend: BackendKind,
+        /// cpu, metal or cuda, or auto (Metal on BLS12-381 where it opens). All must write
+        /// byte-identical output; that equivalence is what carries the snarkjs one.
+        #[arg(long, value_enum, default_value_t = CeremonyKind::Cpu)]
+        backend: CeremonyKind,
     },
 }
 
@@ -1307,7 +1309,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
         } => {
             match curve_or_bn254(probe::ptau_curve(&ptau)) {
                 CurveId::Bn254 => {
-                    prepare::prepare_phase2(&ptau, &out, fft_backend(backend)?.as_ref())
+                    prepare::prepare_phase2(&ptau, &out, fft_backend(backend.bn254())?.as_ref())
                 }
                 CurveId::Bls12_381 => {
                     let fft = bls_fft_backend(backend)?;
@@ -1321,7 +1323,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             let opened = |e| anyhow::Error::from(e).context(format!("opening {}", ptau.display()));
             match curve_or_bn254(probe::ptau_curve(&ptau)) {
                 CurveId::Bn254 => {
-                    let fft = fft_backend(backend)?;
+                    let fft = fft_backend(backend.bn254())?;
                     let src = ptau_file::Ptau::open(&ptau).map_err(opened)?;
                     ptau_export::ptau_convert(&src, &out, fft.as_ref(), &mut CliLog)
                 }
@@ -1527,9 +1529,12 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
             // The r1cs names the curve; a ptau on the other one is refused by name when the
             // setup opens it.
             let report = match curve_or_bn254(probe::r1cs_curve(&r1cs)) {
-                CurveId::Bn254 => {
-                    setup::setup(&r1cs, &ptau, &out, msm_backend(backend.backend)?.as_ref())
-                }
+                CurveId::Bn254 => setup::setup(
+                    &r1cs,
+                    &ptau,
+                    &out,
+                    msm_backend(backend.backend.bn254())?.as_ref(),
+                ),
                 CurveId::Bls12_381 => {
                     let msm = bls_msm_backend(backend.backend)?;
                     setup::setup_of::<Bls12_381>(&r1cs, &ptau, &out, msm.as_ref())
@@ -1681,7 +1686,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                     CurveId::Bn254,
                 ) => {
                     let check = msm_backend(BackendKind::Cpu)?;
-                    let setup = msm_backend(backend.backend)?;
+                    let setup = msm_backend(backend.backend.bn254())?;
                     (
                         zkey_mpc::verify_from_r1cs_with(
                             r1cs,
@@ -1965,9 +1970,9 @@ enum CeremonyKey {
     Bls(Box<dyn snarkrs_msm::bls12_381::BlsKeyScale>),
 }
 
-fn ceremony_key(curve: CurveId, backend: BackendKind) -> Result<CeremonyKey> {
+fn ceremony_key(curve: CurveId, backend: CeremonyKind) -> Result<CeremonyKey> {
     Ok(match curve {
-        CurveId::Bn254 => CeremonyKey::Bn254(key_backend(backend)?),
+        CurveId::Bn254 => CeremonyKey::Bn254(key_backend(backend.bn254())?),
         CurveId::Bls12_381 => CeremonyKey::Bls(bls_key_backend(backend)?),
     })
 }
