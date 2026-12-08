@@ -53,15 +53,21 @@ pub const CEREMONY_MSL: &str = include_str!("../shaders/bls12_381/ceremony.metal
 pub const NAME: &str = "metal";
 
 /// G1 products a command buffer may hold, a G2 one counting [`CerGroup::WEIGHT`]: about
-/// 120 ms of the M2 Max. A quarter of it left the GPU a third idle (2^14: 430 k/s G1
-/// products against 550 k/s), and four times it gains nothing.
-const BUDGET: usize = 1 << 16;
+/// 15 ms of G1 and 27 ms of G2 on the M2 Max. macOS kills a buffer that holds the GPU too
+/// long ("Impacting Interactivity"): at 2^16 (120 ms) a 2^20 prepare lost a pass to it
+/// every few seconds and ran 532 s against 697 on the CPU, and 2^15 still lost one in a
+/// 2^18 transform. Under 2^14 the device idles at each buffer's tail (430 k/s G1 against
+/// 550), a price the retries cost many times over.
+const BUDGET: usize = 1 << 13;
 
 /// Points a key-scale or multiplication attempt takes; a longer input is several.
 const SLAB: usize = 1 << 20;
 
 /// Smallest block worth the device in the inverse FFT; shorter ones stay on the CPU.
 pub const MIN_BLOCK: usize = 1 << 10;
+
+/// Threads of the device side's host work.
+const HOST_THREADS: usize = 4;
 
 /// Fewest points a key scale, bases a multiexp or terms a batch of slot sums the ceremony
 /// sends here: under it the CPU's batched ladders finish before a submission would come
@@ -245,6 +251,10 @@ pub struct BlsMetalCeremony {
     min_points: usize,
     /// The prover's MSM kernels, built the first time a multiexp asks.
     msm: OnceLock<Result<MsmGpu, String>>,
+    /// The device side's host work (packing, twiddles, normalising), on threads of its own:
+    /// beside a CPU share on the global pool, a device call waiting on stolen CPU work let
+    /// a 2^19 G1 block take 46 s where the 2^20 one alone took 27.
+    host: rayon::ThreadPool,
 }
 
 /// The ceremony library's pipelines, its seal and the endomorphisms' constants.
@@ -280,6 +290,11 @@ impl BlsMetalCeremony {
             min_block: env_usize("G16_BLS_METAL_FFT_MIN_BLOCK", MIN_BLOCK),
             min_points: env_usize("G16_BLS_METAL_MIN_POINTS", MIN_POINTS),
             msm: OnceLock::new(),
+            host: rayon::ThreadPoolBuilder::new()
+                .num_threads(env_usize("G16_BLS_METAL_HOST_THREADS", HOST_THREADS))
+                .thread_name(|i| format!("bls-metal-host-{i}"))
+                .build()
+                .map_err(|e| bad(format!("host thread pool: {e}")))?,
             device,
         })
     }
@@ -417,7 +432,7 @@ impl BlsMetalCeremony {
                         .zip(ks_head.par_chunks(CPU_TASK))
                         .for_each(|(p, k)| G::with_state(|st| batch::scale_in::<G>(st, p, k)))
                 },
-                || self.mul_slab::<G>(tail, ks_tail),
+                || self.host.install(|| self.mul_slab::<G>(tail, ks_tail)),
             );
             tail.copy_from_slice(&to_affine::<G>(&prod?));
         }
@@ -443,6 +458,7 @@ impl BlsMetalCeremony {
             return Ok(points.to_vec());
         }
         let k = self.kernels()?;
+        let t0 = std::time::Instant::now();
         let domain = DomainOf::<Bls12_381>::new(n).map_err(|e| bad(e.to_string()))?;
         let (table, offsets) = twiddles(domain.group_gen_inv(), domain.size_inv(), bits);
         let ks = self.packed(&table, Split::of::<G>)?;
@@ -504,6 +520,13 @@ impl BlsMetalCeremony {
                     sub.finish()
                 })
             })?;
+        }
+        if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
+            eprintln!(
+                "[bls-metal ceremony] group fft 2^{bits} of {} bytes a point in {:.1} ms",
+                core::mem::size_of::<G::X>(),
+                t0.elapsed().as_secs_f64() * 1e3
+            );
         }
         let last = &bufs[bits as usize % 2];
         // SAFETY: `n` points written by the last completed pass.
@@ -628,7 +651,9 @@ impl BlsMetalCeremony {
                 Ok(parts.into_iter().flatten().collect())
             },
             || -> Result<Vec<Xyzz<G::F>>, ProveError> {
-                let prods = self.mul::<G>(&points[at..], &scalars[at..])?;
+                let prods = self
+                    .host
+                    .install(|| self.mul::<G>(&points[at..], &scalars[at..]))?;
                 Ok((cut..ends.len())
                     .into_par_iter()
                     .map(|i| {
@@ -724,10 +749,14 @@ impl BlsGroupFft for BlsMetalCeremony {
         env_usize("G16_BLS_METAL_FFT_CPU_RATE_G2", 600)
     }
     fn lagrange_g1(&self, points: &[G1Affine]) -> Result<Vec<G1Affine>, AccelError> {
-        self.lagrange(points).map_err(dev("lagrange_g1"))
+        self.host
+            .install(|| self.lagrange(points))
+            .map_err(dev("lagrange_g1"))
     }
     fn lagrange_g2(&self, points: &[G2Affine]) -> Result<Vec<G2Affine>, AccelError> {
-        self.lagrange(points).map_err(dev("lagrange_g2"))
+        self.host
+            .install(|| self.lagrange(points))
+            .map_err(dev("lagrange_g2"))
     }
 }
 
