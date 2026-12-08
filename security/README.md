@@ -44,6 +44,7 @@ to that tree; the table that follows says what has landed since.
 | 31 | Key with no phase-2 contribution accepted | Found since. Fixed, `9445d85` |
 | 32 | wgpu floor profile cannot hold anon-aadhaar's G2 bases | Found since. Fixed, `f8a06eb` (U15): CSR, bases and MSM scratch are cut into pieces that fit; 2^23 is the next frontier |
 | 33 | Verifier exports accepted a key with no phase-2 contribution | Found since (December audit). Fixed, `7d61f90` |
+| 34 | Trace exports shipped in the browser package | Found since (December audit). Fixed, `b8a928a` |
 
 ## Found since the audit
 
@@ -93,6 +94,19 @@ asking, so this is a deliberate divergence; with the opt-in the bytes are snarkj
 before. gnark keys need nothing new: gnark's verifying key reader already runs
 `check_structure`. `vkey::verification_key_text` on an in-memory key does not check; its
 callers hold keys a checked loader produced.
+
+**34. The trace exports shipped in the browser package.** `prove_trace`, `cpu_prove_trace`
+and `bls_prove_trace` were `#[wasm_bindgen]` exports of the deployed wasm. A trace runs at
+the public `TRACE_R`, `TRACE_S`, so its MSM rows and its proof are a function of the
+witness alone, and it also printed an FNV digest of the whole witness: either one confirms a
+guessed witness offline, and a low-entropy witness falls to enumeration. The three exports
+are now behind `snarkrs-wgpu`'s `debug-trace` feature (`snarkrs-web`'s too), off in both
+shipped packages and checked absent with `wasm-objdump`; `G16_WASM_DEBUG_TRACE=1 npm run
+wasm` builds them for `?trace=1`, and `deploy.sh` refuses a package that has them. The CLI
+keeps `snarkrs trace`, which many tests drive and which only ever sees witnesses on the
+caller's own disk; its help now says the output reveals the witness and must not be shared
+for a real one. The witness digest is gone from every trace: no comparison used it, and
+`witness_len`, `public_digest` and the MSM rows still tell two witnesses apart.
 
 ## What we checked, and how
 
