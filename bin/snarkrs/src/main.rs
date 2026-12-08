@@ -45,8 +45,10 @@
 //! top as `--` flags: `groth16 prove` and `fullprove` take `--backend auto|cpu|wgpu|metal|cuda`,
 //! `--stage-timings`, `--self-verify true|false`, `--vkey vkey.json`, `--fallback`,
 //! `--constant-work` and `--threads N`, the ceremony commands take `--backend cpu|metal`
-//! (and `cuda` for `groth16 setup`, `zkey verify r1cs` and `ptau prepare`), and
-//! `zkey verify` takes `--check exact|random` (or `--check-exact`, `--check-random`).
+//! (and `cuda` for `groth16 setup`, `zkey verify r1cs` and `ptau prepare`),
+//! `zkey verify` takes `--check exact|random` (or `--check-exact`, `--check-random`), and
+//! `zkey export verificationkey` and `solidityverifier` take `--allow-unblinded`: without
+//! it they refuse a key with no phase-2 contribution, which snarkjs exports.
 //!
 //! The curve is the files', as in snarkjs: the zkey's header for `groth16 prove` and
 //! `fullprove`, the vkey's `curve` for `groth16 verify`, the wasm's prime for `wtns
@@ -766,6 +768,11 @@ enum ZkeyExportCmd {
         // circuit_vk.json, and so does this.
         #[arg(default_value = "circuit_vk.json")]
         out: PathBuf,
+        /// Export a key with no phase-2 contribution (gamma_2 equal to delta_2), which is
+        /// refused otherwise because anyone can forge a proof its verifier accepts. snarkjs
+        /// exports it without asking. For development keys only.
+        #[arg(long)]
+        allow_unblinded: bool,
     },
     /// Write a Solidity verifier with snarkjs' interface.
     ///
@@ -779,6 +786,11 @@ enum ZkeyExportCmd {
         /// Where the contract goes.
         #[arg(default_value = "verifier.sol")]
         out: PathBuf,
+        /// Export a key with no phase-2 contribution (gamma_2 equal to delta_2), which is
+        /// refused otherwise because anyone can forge a proof its verifier accepts. snarkjs
+        /// exports it without asking. For development keys only.
+        #[arg(long)]
+        allow_unblinded: bool,
     },
     /// Write the zkey as a bellman MPCParameters file for Zcash's phase2 tool.
     ///
@@ -1782,16 +1794,27 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             log::info("ZKey Ok!");
         }
         ZkeyCmd::Export {
-            cmd: ZkeyExportCmd::Verificationkey { zkey, out },
+            cmd:
+                ZkeyExportCmd::Verificationkey {
+                    zkey,
+                    out,
+                    allow_unblinded,
+                },
         } => {
             log::info("EXPORT VERIFICATION KEY STARTED");
-            match probe::zkey_curve(&zkey) {
+            match (probe::zkey_curve(&zkey), allow_unblinded) {
                 // The BN254 export is snarkrs-ceremony's; formats' writes the same file, on
                 // either curve.
-                Ok(CurveId::Bls12_381) => publish::publish_with(&out, |file| {
+                (Ok(CurveId::Bls12_381), false) => publish::publish_with(&out, |file| {
                     export_json::zkey_export_verificationkey(&zkey, file).map_err(Into::into)
                 }),
-                _ => vkey::export_verification_key(&zkey, &out).map_err(Into::into),
+                (Ok(CurveId::Bls12_381), true) => publish::publish_with(&out, |file| {
+                    export_json::zkey_export_verificationkey_allowing_unblinded(&zkey, file)
+                        .map_err(Into::into)
+                }),
+                (_, false) => vkey::export_verification_key(&zkey, &out).map_err(Into::into),
+                (_, true) => vkey::export_verification_key_allowing_unblinded(&zkey, &out)
+                    .map_err(Into::into),
             }
             .with_context(|| format!("exporting from {}", zkey.display()))?;
             log::info("> Detected protocol: groth16");
@@ -1799,7 +1822,12 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             log::debug(format!("wrote {}", out.display()));
         }
         ZkeyCmd::Export {
-            cmd: ZkeyExportCmd::Solidityverifier { zkey, out },
+            cmd:
+                ZkeyExportCmd::Solidityverifier {
+                    zkey,
+                    out,
+                    allow_unblinded,
+                },
         } => {
             // snarkjs renders its BN254 template from any key, so on BLS12-381 it writes a
             // contract that verifies nothing. A BLS12-381 key gets snarkrs' own contract on
@@ -1808,8 +1836,12 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             // snarkjs builds the contract from the verification key, and prints that
             // export's three lines on the way.
             log::info("EXPORT VERIFICATION KEY STARTED");
-            let source = solidity::solidity_verifier(&zkey)
-                .with_context(|| format!("exporting from {}", zkey.display()))?;
+            let source = if allow_unblinded {
+                solidity::solidity_verifier_allowing_unblinded(&zkey)
+            } else {
+                solidity::solidity_verifier(&zkey)
+            }
+            .with_context(|| format!("exporting from {}", zkey.display()))?;
             log::info("> Detected protocol: groth16");
             log::info("EXPORT VERIFICATION KEY FINISHED");
             publish::publish(&out, source.as_bytes())?;

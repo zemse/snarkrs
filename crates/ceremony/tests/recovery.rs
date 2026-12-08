@@ -664,8 +664,18 @@ fn unaccelerated_writers_replace_destinations_without_leftovers() {
     phase1::ptau_new(9, &out.join("new.ptau")).unwrap();
     snarkrs_ceremony::challenge::export_challenge(&fixture.ptau, &out.join("challenge")).unwrap();
     snarkrs_ceremony::bellman::export_bellman(&init, &out.join("bellman")).unwrap();
-    snarkrs_ceremony::solidity::export_solidity_verifier(&init, &out.join("verifier.sol")).unwrap();
-    snarkrs_ceremony::vkey::export_verification_key(&init, &out.join("vkey.json")).unwrap();
+    // `init` has no phase-2 contribution, which the default exports refuse; this test is
+    // about the staged writer, not that check.
+    snarkrs_ceremony::solidity::export_solidity_verifier_allowing_unblinded(
+        &init,
+        &out.join("verifier.sol"),
+    )
+    .unwrap();
+    snarkrs_ceremony::vkey::export_verification_key_allowing_unblinded(
+        &init,
+        &out.join("vkey.json"),
+    )
+    .unwrap();
     snarkrs_ceremony::ptau_export::ptau_truncate(&ptau, &template, &mut Vec::new()).unwrap();
     snarkrs_ceremony::ptau_export::ptau_convert(
         &ptau,

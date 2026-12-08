@@ -195,7 +195,24 @@ fn write_zkey_on<C: Curve, W: Write>(
 /// `Fq12 = Fq6[w]`, `Fq6 = Fq2[v]` (`engine.js:30-33`).
 ///
 /// `snarkrs-ceremony`'s `vkey` writes the same file for BN254, from decoded points.
+///
+/// A key with `gamma_2 == delta_2`, no phase-2 contribution, is refused before anything is
+/// written ([`crate::unblinded_export_error`]): a verifier given that key accepts forged
+/// proofs. snarkjs exports it. [`zkey_export_verificationkey_allowing_unblinded`] does too.
 pub fn zkey_export_verificationkey<W: Write>(zkey: &Path, out: W) -> Result<(), ZkeyError> {
+    vkey_export(zkey, out, false)
+}
+
+/// [`zkey_export_verificationkey`] without the `gamma_2 != delta_2` refusal, for a
+/// development key. Anyone can forge a proof the exported key accepts.
+pub fn zkey_export_verificationkey_allowing_unblinded<W: Write>(
+    zkey: &Path,
+    out: W,
+) -> Result<(), ZkeyError> {
+    vkey_export(zkey, out, true)
+}
+
+fn vkey_export<W: Write>(zkey: &Path, out: W, allow_unblinded: bool) -> Result<(), ZkeyError> {
     let file = BinFile::open(zkey, b"zkey", ZKEY_VKEY_MAX_VERSION)?;
     let mut w = JsonWriter::new(BufWriter::new(out));
     let mut s2 = Cursor::new(file.unique_section(2)?, 2);
@@ -205,10 +222,10 @@ pub fn zkey_export_verificationkey<W: Write>(zkey: &Path, out: W) -> Result<(), 
     let r_le = s2.take(n8r)?;
     match (CurveId::from_q_le(q_le), CurveId::from_r_le(r_le)) {
         (Some(CurveId::Bn254), Some(CurveId::Bn254)) => {
-            write_vkey_on::<Bn254, _>(&file, &mut w, s2)
+            write_vkey_on::<Bn254, _>(&file, &mut w, s2, allow_unblinded)
         }
         (Some(CurveId::Bls12_381), Some(CurveId::Bls12_381)) => {
-            write_vkey_on::<bls12_381::Bls12_381, _>(&file, &mut w, s2)
+            write_vkey_on::<bls12_381::Bls12_381, _>(&file, &mut w, s2, allow_unblinded)
         }
         _ => Err(ZkeyError::UnsupportedCurve),
     }?;
@@ -220,6 +237,7 @@ fn write_vkey_on<C: Curve, W: Write>(
     file: &BinFile,
     w: &mut JsonWriter<W>,
     mut s2: Cursor<'_>,
+    allow_unblinded: bool,
 ) -> Result<(), ZkeyError> {
     let (g1_bytes, g2_bytes) = (2 * C::N8Q, 4 * C::N8Q);
     let _n_vars = s2.u32()?;
@@ -231,6 +249,9 @@ fn write_vkey_on<C: Curve, W: Write>(
     let gamma_2 = s2.take(g2_bytes)?;
     let _delta_1 = s2.take(g1_bytes)?;
     let delta_2 = s2.take(g2_bytes)?;
+    if !allow_unblinded && binfile::g2_of::<C>(gamma_2)? == binfile::g2_of::<C>(delta_2)? {
+        return Err(crate::unblinded_export_error());
+    }
 
     w.begin_object()?;
     w.field_string("protocol", "groth16")?;

@@ -95,9 +95,12 @@ fn g2_json(p: &G2Affine) -> Value {
 /// this workspace), so the order cannot live in the `Value` and has to be carried
 /// alongside it. [`verification_key_json`] hands back the `Value` for callers that only
 /// read fields; [`export_verification_key`] formats from this list so the file matches.
-fn fields(zkey: &Path) -> Result<Vec<(&'static str, Value)>, CeremonyError> {
+fn fields(zkey: &Path, allow_unblinded: bool) -> Result<Vec<(&'static str, Value)>, CeremonyError> {
     let file = BinFile::open(zkey, b"zkey", crate::setup::ZKEY_MAX_VERSION)?;
     let header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
+    if !allow_unblinded {
+        header.check_blinded()?;
+    }
 
     let ic_bytes = file.unique_section(S_IC)?;
     let n_ic = header.n_public as usize + 1;
@@ -155,9 +158,13 @@ fn key_fields(
 ///
 /// The returned map is sorted by key, not in snarkjs' order. Use
 /// [`export_verification_key`] for a file that matches byte for byte.
+///
+/// A key with `gamma_g2 == delta_g2`, no phase-2 contribution, is refused
+/// ([`snarkrs_formats::unblinded_export_error`]): a verifier given it accepts forged
+/// proofs. snarkjs exports it.
 pub fn verification_key_json(zkey: &Path) -> Result<Value, CeremonyError> {
     Ok(Value::Object(
-        fields(zkey)?
+        fields(zkey, false)?
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect(),
@@ -169,8 +176,20 @@ pub fn verification_key_json(zkey: &Path) -> Result<Value, CeremonyError> {
 ///
 /// `cli.js:594` writes with `bfj` at `{space: 1}`, which is `JSON.stringify(v, null, 1)`
 /// with no trailing newline.
+///
+/// Refuses a key with no phase-2 contribution, as [`verification_key_json`] does.
 pub fn export_verification_key(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
-    let text = render_fields(&fields(zkey)?);
+    let text = render_fields(&fields(zkey, false)?);
+    crate::write::staged(out, |stage| Ok(std::fs::write(stage, text)?))
+}
+
+/// [`export_verification_key`] without the `gamma_g2 != delta_g2` refusal, for a
+/// development key. Anyone can forge a proof the exported key accepts.
+pub fn export_verification_key_allowing_unblinded(
+    zkey: &Path,
+    out: &Path,
+) -> Result<(), CeremonyError> {
+    let text = render_fields(&fields(zkey, true)?);
     crate::write::staged(out, |stage| Ok(std::fs::write(stage, text)?))
 }
 

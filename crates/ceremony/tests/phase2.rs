@@ -98,6 +98,81 @@ fn exported_vkey_is_byte_identical_to_snarkjs() {
     eprintln!("{} verification keys byte-identical", artifacts.len());
 }
 
+/// A key with no phase-2 contribution (`tiny_mul/c0.zkey`, `gamma_g2 == delta_g2`) gets no
+/// verifier: every export refuses it and writes nothing, where snarkjs exports it. The
+/// `_allowing_unblinded` variants write what snarkjs writes, byte for byte when snarkjs is
+/// installed, so parity on such a key is one opt-in away rather than gone.
+#[test]
+fn exports_refuse_a_key_with_no_phase2_contribution() {
+    use snarkrs_ceremony::solidity;
+    let c0 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts/tiny_mul/c0.zkey");
+    if !c0.is_file() {
+        resources::skip(format_args!("missing {}", c0.display()));
+        return;
+    }
+    let dir = tmp_dir("unblinded");
+    let refused = |what: &str, e: CeremonyError| {
+        let msg = e.to_string();
+        assert!(msg.contains("gamma_g2 equals delta_g2"), "{what}: {msg}");
+    };
+    refused(
+        "solidity_verifier",
+        solidity::solidity_verifier(&c0).unwrap_err(),
+    );
+    refused(
+        "export_solidity_verifier",
+        solidity::export_solidity_verifier(&c0, &dir.join("v.sol")).unwrap_err(),
+    );
+    refused(
+        "verification_key_json",
+        vkey::verification_key_json(&c0).unwrap_err(),
+    );
+    refused(
+        "export_verification_key",
+        vkey::export_verification_key(&c0, &dir.join("v.json")).unwrap_err(),
+    );
+    let mut streamed = Vec::new();
+    refused(
+        "zkey_export_verificationkey",
+        snarkrs_formats::export_json::zkey_export_verificationkey(&c0, &mut streamed)
+            .unwrap_err()
+            .into(),
+    );
+    assert!(
+        streamed.is_empty(),
+        "a refused stream wrote {} bytes",
+        streamed.len()
+    );
+    assert!(!dir.join("v.sol").exists() && !dir.join("v.json").exists());
+
+    solidity::export_solidity_verifier_allowing_unblinded(&c0, &dir.join("v.sol")).unwrap();
+    vkey::export_verification_key_allowing_unblinded(&c0, &dir.join("v.json")).unwrap();
+    snarkrs_formats::export_json::zkey_export_verificationkey_allowing_unblinded(
+        &c0,
+        &mut streamed,
+    )
+    .unwrap();
+    assert_eq!(streamed, std::fs::read(dir.join("v.json")).unwrap());
+
+    if let Some(js) = snarkjs_bin() {
+        let theirs = dir.join("v.sj.json");
+        expect_snarkjs(
+            &js,
+            &[
+                "zkey",
+                "export",
+                "verificationkey",
+                c0.to_str().unwrap(),
+                theirs.to_str().unwrap(),
+            ],
+        );
+        assert_same_bytes("vkey of an unblinded key", &dir.join("v.json"), &theirs);
+    } else {
+        resources::skip("snarkjs not installed; unblinded vkey not compared");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const BEACON_EXP: u8 = 10;
 
 /// snarkjs itself, when it is installed. `SNARKJS` overrides the binary name; a spawn is

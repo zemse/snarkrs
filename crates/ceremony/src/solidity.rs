@@ -52,10 +52,24 @@ use crate::{CeremonyCurve, CeremonyError, Groth16Header, Groth16HeaderOf, SG1};
 /// A BN254 key gets the EIP-196/197 contract above. A BLS12-381 key gets
 /// [`render_bls12_381`]'s, where snarkjs renders its BN254 template for it anyway and
 /// writes a contract that cannot verify anything.
+///
+/// A key with `gamma_g2 == delta_g2`, no phase-2 contribution, is refused
+/// ([`snarkrs_formats::unblinded_export_error`]): its contract accepts `A = alpha`,
+/// `B = beta`, `C = -L` for any public input. snarkjs writes it anyway.
 pub fn solidity_verifier(zkey: &Path) -> Result<String, CeremonyError> {
+    contract(zkey, false)
+}
+
+/// [`solidity_verifier`] without the `gamma_g2 != delta_g2` refusal, for a development
+/// key. Anyone can forge a proof the contract accepts.
+pub fn solidity_verifier_allowing_unblinded(zkey: &Path) -> Result<String, CeremonyError> {
+    contract(zkey, true)
+}
+
+fn contract(zkey: &Path, allow_unblinded: bool) -> Result<String, CeremonyError> {
     let curve = snarkrs_formats::probe::zkey_curve(zkey)?;
     if curve == snarkrs_field::CurveId::Bls12_381 {
-        return solidity_verifier_bls12_381(zkey);
+        return solidity_verifier_bls12_381(zkey, allow_unblinded);
     }
     if curve != snarkrs_field::CurveId::Bn254 {
         return Err(CeremonyError::BadParams(format!(
@@ -64,6 +78,9 @@ pub fn solidity_verifier(zkey: &Path) -> Result<String, CeremonyError> {
     }
     let file = BinFile::open(zkey, b"zkey", ZKEY_MAX_VERSION)?;
     let header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
+    if !allow_unblinded {
+        header.check_blinded()?;
+    }
     let ic_bytes = file.unique_section(S_IC)?;
     let n_ic = header.n_public as usize + 1;
     snarkrs_formats::binfile::expect_records(ic_bytes, n_ic, SG1, S_IC)?;
@@ -79,6 +96,15 @@ pub fn solidity_verifier(zkey: &Path) -> Result<String, CeremonyError> {
 /// [`solidity_verifier`] written to `out`. Backs `snarkjs zkey export solidityverifier`.
 pub fn export_solidity_verifier(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
     let source = solidity_verifier(zkey)?;
+    crate::write::staged(out, |stage| Ok(std::fs::write(stage, source)?))
+}
+
+/// [`solidity_verifier_allowing_unblinded`] written to `out`.
+pub fn export_solidity_verifier_allowing_unblinded(
+    zkey: &Path,
+    out: &Path,
+) -> Result<(), CeremonyError> {
+    let source = solidity_verifier_allowing_unblinded(zkey)?;
     crate::write::staged(out, |stage| Ok(std::fs::write(stage, source)?))
 }
 
@@ -226,10 +252,16 @@ fn render(h: &Groth16Header, ic: &[G1Affine]) -> String {
 }
 
 /// The BLS12-381 contract's source for the zkey at `zkey`, which must be on BLS12-381.
-fn solidity_verifier_bls12_381(zkey: &Path) -> Result<String, CeremonyError> {
+fn solidity_verifier_bls12_381(
+    zkey: &Path,
+    allow_unblinded: bool,
+) -> Result<String, CeremonyError> {
     use snarkrs_field::bls12_381::Bls12_381;
     let file = BinFile::open(zkey, b"zkey", ZKEY_MAX_VERSION)?;
     let header = Groth16HeaderOf::<Bls12_381>::read(file.unique_section(S_HEADER)?)?;
+    if !allow_unblinded {
+        header.check_blinded()?;
+    }
     let ic_bytes = file.unique_section(S_IC)?;
     let sg1 = <Bls12_381 as CeremonyCurve>::SG1;
     snarkrs_formats::binfile::expect_records(ic_bytes, header.n_public as usize + 1, sg1, S_IC)?;

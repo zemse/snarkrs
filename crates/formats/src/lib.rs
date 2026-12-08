@@ -1479,6 +1479,21 @@ fn coef_indices(data: &[u8], i: usize) -> Result<(usize, usize, usize, usize), Z
     Ok((m, rd(base + 4) as usize, rd(base + 8) as usize, base + 12))
 }
 
+/// What a verifier export says to a key with `gamma_g2 == delta_g2`: the `zkey export
+/// verificationkey` and `solidityverifier` writers here and in `snarkrs-ceremony`. snarkjs
+/// exports such a key; a verifier built from it accepts `A = alpha`, `B = beta`, `C = -L`
+/// for any public input.
+pub fn unblinded_export_error() -> ZkeyError {
+    ZkeyError::Malformed {
+        section: 2,
+        reason: "gamma_g2 equals delta_g2, which is what a key with no phase-2 contribution \
+                 looks like; a verifier exported from it accepts forged proofs. Contribute to \
+                 phase 2, or export it with `--allow-unblinded` (the `_allowing_unblinded` \
+                 functions) for development"
+            .into(),
+    }
+}
+
 impl<C: Curve> VerifyingKeyOf<C> {
     /// Refuse a key that no honest setup produces and that breaks soundness. O(1), so the
     /// checked `verify` in `snarkrs-groth16` runs it on every call: the fields are `pub`, and a

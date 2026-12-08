@@ -437,6 +437,16 @@ impl<C: CeremonyCurve> Groth16HeaderOf<C> {
         })
     }
 
+    /// Refuse a key with `gamma_g2 == delta_g2`, which is what a key with no phase-2
+    /// contribution looks like, before a verifier is exported from it. Reading such a header
+    /// is fine: setup writes one and `zkey contribute` reads it.
+    pub fn check_blinded(&self) -> Result<(), CeremonyError> {
+        if self.gamma_g2 == self.delta_g2 {
+            return Err(snarkrs_formats::unblinded_export_error().into());
+        }
+        Ok(())
+    }
+
     /// Write section 2 into an already-started section.
     pub fn write(&self, w: &mut BinFileWriter) -> Result<(), CeremonyError> {
         w.write_prime(&C::ID.q_le())?;
