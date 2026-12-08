@@ -52,6 +52,7 @@ use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, G2Bases};
 
+use super::ceremony::FftFns;
 use super::msm::{
     alloc, alloc_zeros, combine, combine_ones, launch_ones, launch_plan, launch_presum,
     ones_groups, projective, projective_g2, read_partials, read_points, upload_g1, upload_g2,
@@ -71,12 +72,26 @@ pub(crate) struct Gpu {
     _module: Arc<CudaModule>,
     stages: StageFns,
     msm: MsmFns,
+    fft: FftFns,
     compile_us: u64,
 }
 
 impl Gpu {
-    fn stream(&self) -> &Arc<CudaStream> {
+    pub(crate) fn stream(&self) -> &Arc<CudaStream> {
         self.cuda.stream()
+    }
+
+    pub(crate) fn msm_fns(&self) -> &MsmFns {
+        &self.msm
+    }
+
+    pub(crate) fn fft_fns(&self) -> &FftFns {
+        &self.fft
+    }
+
+    /// Whether the unit has G2's kernels.
+    pub(crate) fn has_g2(&self) -> bool {
+        self.msm.has_g2()
     }
 }
 
@@ -121,11 +136,17 @@ impl BlsCudaBackend {
         let gpu = Gpu {
             stages: StageFns::new(&module)?,
             msm: MsmFns::new(&module, g2)?,
+            fft: FftFns::new(&module, g2)?,
             _module: module,
             cuda,
             compile_us,
         };
         Ok(Self { gpu: Arc::new(gpu) })
+    }
+
+    /// The context, stream and kernels, for the ceremony seams on the same unit.
+    pub(crate) fn gpu(&self) -> Arc<Gpu> {
+        self.gpu.clone()
     }
 
     /// NVRTC plus the driver JIT, or the cache hits, in microseconds.

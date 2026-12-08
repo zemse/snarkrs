@@ -1,0 +1,596 @@
+//! BLS12-381's ceremony seams on CUDA: [`BlsMsmBackend`] behind `groth16 setup` and `zkey
+//! verify`, [`BlsGroupFft`] behind `ptau prepare` and `ptau convert`. The BN254 twin is
+//! `crate::ceremony`; the apply-key of the contribute and beacon commands has no kernel on
+//! either curve.
+//!
+//! Both run on the prover's unit (`kernels/bls12_381/{msm,fft}.cu`), so a box that has
+//! proved a BLS key loads it from the caches:
+//!
+//! * **The multiexp** is the prover's Pippenger over host slices: the bases packed and
+//!   uploaded per call (setup never repeats a base vector), the scalars in standard form as
+//!   one dense plan with the window sized for the widest scalar, so `ptau verify`'s 32-bit
+//!   ones take three windows. Runs of at most [`MAX_RUN`] points, their sums added on the
+//!   host. No GLV, so a base outside the subgroup gets the group's answer, as the CPU's
+//!   literal fallback gives it.
+//! * **The group FFT** loads a block bit-reversed into XYZZ, runs `log n` passes of one
+//!   butterfly a thread and reads the block back, every point held to the readback checks
+//!   (reduced coordinates, on the curve), then normalises it to affine in one batch on the
+//!   host. Affine is canonical, so the bytes are the CPU's.
+//!
+//! A readback that fails its checks is a device fault, and the call is re-run once from the
+//! caller's slices, which nothing on the device wrote. Calls are serialised: `setup` calls
+//! the multiexp from every rayon worker.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use ark_ec::short_weierstrass::{Affine, Projective};
+use cudarc::driver::PushKernelArg;
+use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr, LaunchConfig};
+use rayon::prelude::*;
+use snarkrs_field::bls12_381::{
+    g1, g2, Bls12_381, Fr, G1Affine, G1Projective, G2Affine, G2Projective,
+};
+use snarkrs_field::{BigInteger, CurveGroup, DomainOf, PrimeField};
+use snarkrs_gpu_layout::bls12_381::{PackedG1Affine, PackedG2Affine, PackedScalar};
+use snarkrs_groth16::ProveError;
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsMsmBackend};
+use snarkrs_msm::AccelError;
+
+use super::backend::{BlsCudaBackend, Gpu};
+use super::msm::{
+    alloc, combine, launch_plan, read_partials, AccSet, Bases, Group, GroupOf, Plan, PlanScratch,
+    Points,
+};
+use super::stages::upload;
+use super::{dptr, drv, NAME};
+use crate::as_words;
+
+/// Attempts a call gets when a readback fails its checks.
+const ATTEMPTS: usize = 2;
+
+/// The longest multiexp run one launch set takes: 2^21 G2 bases are 256 MiB packed, and
+/// the plan's entries another 2^21 per window.
+pub const MAX_RUN: usize = 1 << 21;
+
+/// Bases below which a multiexp stays on the CPU. Not measured on a T4; BN254's crossover,
+/// `crate::ceremony`'s `MSM_MIN_POINTS`. `G16_CUDA_CER_MSM_MIN` overrides it, as it does
+/// there.
+const MSM_MIN_POINTS: usize = 1 << 12;
+
+/// Points below which a group FFT block stays on the CPU. `G16_BLS_CUDA_FFT_MIN` overrides
+/// it.
+const FFT_MIN_BLOCK: usize = 1 << 10;
+
+/// Threads a block of the FFT kernels: the G2 ladder keeps a 6 KiB table per thread.
+const FFT_THREADS: u32 = 64;
+
+/// Mirrors `BlsGfftParams` in fft.cu.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct GfftParams {
+    log_n: u32,
+    e: u32,
+    scaled: u32,
+    pad: u32,
+}
+const _: () = assert!(core::mem::size_of::<GfftParams>() == 16);
+// SAFETY: `repr(C)`, four `u32`s, the layout fft.cu asserts.
+unsafe impl DeviceRepr for GfftParams {}
+
+/// The FFT kernels of one group.
+pub(crate) struct FftGroupFns {
+    load: CudaFunction,
+    pass: CudaFunction,
+}
+
+/// The FFT kernels, from the backend's one module; G2's only when the unit has G2.
+pub(crate) struct FftFns {
+    g1: FftGroupFns,
+    g2: Option<FftGroupFns>,
+}
+
+impl FftFns {
+    pub(crate) fn new(module: &Arc<CudaModule>, g2: bool) -> Result<Self, ProveError> {
+        let f = |name: &str| {
+            module
+                .load_function(name)
+                .map_err(|e| drv(&format!("load {name}"), e))
+        };
+        let group = |s: &str| -> Result<FftGroupFns, ProveError> {
+            Ok(FftGroupFns {
+                load: f(&format!("bls_gfft_load_{s}"))?,
+                pass: f(&format!("bls_gfft_pass_{s}"))?,
+            })
+        };
+        Ok(Self {
+            g1: group("g1")?,
+            g2: g2.then(|| group("g2")).transpose()?,
+        })
+    }
+}
+
+/// A group the ceremony seams run in: its affine packing and its kernels.
+trait CeremonyGroup: GroupOf<Packed: Send + Sync> {
+    const GROUP: Group;
+    fn pack(points: &[Affine<Self>]) -> Vec<u32>;
+    fn fft(fns: &FftFns) -> Option<&FftGroupFns>;
+}
+
+impl CeremonyGroup for g1::Config {
+    const GROUP: Group = Group::G1;
+    fn pack(points: &[G1Affine]) -> Vec<u32> {
+        let mut packed = vec![PackedG1Affine::default(); points.len()];
+        packed
+            .par_chunks_mut(1 << 12)
+            .zip(points.par_chunks(1 << 12))
+            .for_each(|(d, s)| PackedG1Affine::pack_into(s, d));
+        as_words(&packed).to_vec()
+    }
+    fn fft(fns: &FftFns) -> Option<&FftGroupFns> {
+        Some(&fns.g1)
+    }
+}
+
+impl CeremonyGroup for g2::Config {
+    const GROUP: Group = Group::G2;
+    fn pack(points: &[G2Affine]) -> Vec<u32> {
+        let mut packed = vec![PackedG2Affine::default(); points.len()];
+        packed
+            .par_chunks_mut(1 << 12)
+            .zip(points.par_chunks(1 << 12))
+            .for_each(|(d, s)| PackedG2Affine::pack_into(s, d));
+        as_words(&packed).to_vec()
+    }
+    fn fft(fns: &FftFns) -> Option<&FftGroupFns> {
+        fns.g2.as_ref()
+    }
+}
+
+/// Where a command's calls went, printed when it drops under `G16_CUDA_TIME=1`.
+#[derive(Default)]
+struct Tally {
+    msm_calls: AtomicU64,
+    msm_points: AtomicU64,
+    msm_us: AtomicU64,
+    fft_calls: AtomicU64,
+    fft_points: AtomicU64,
+    fft_us: AtomicU64,
+}
+
+impl Drop for Tally {
+    fn drop(&mut self) {
+        if !crate::context::time_enabled() {
+            return;
+        }
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        eprintln!(
+            "bls-cuda ceremony: msm {} calls of {} points in {:.3} s, fft {} blocks of {} \
+             points in {:.3} s",
+            get(&self.msm_calls),
+            get(&self.msm_points),
+            get(&self.msm_us) as f64 / 1e6,
+            get(&self.fft_calls),
+            get(&self.fft_points),
+            get(&self.fft_us) as f64 / 1e6,
+        );
+    }
+}
+
+/// The BLS12-381 ceremony engine on CUDA: both seams on one context and the prover's
+/// unit. Device 0, or the ordinal in `G16_CUDA_DEVICE`; no device is an error, never a
+/// quiet CPU run.
+pub struct BlsCudaCeremony {
+    gpu: Arc<Gpu>,
+    min_points: usize,
+    min_block: usize,
+    one: Mutex<()>,
+    tally: Tally,
+}
+
+fn env_count(key: &str, default: usize) -> Result<usize, ProveError> {
+    match std::env::var(key) {
+        Ok(v) => v
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| super::bad(format!("{key}={v:?} is not a count: {e}"))),
+        Err(_) => Ok(default),
+    }
+}
+
+impl BlsCudaCeremony {
+    pub fn new() -> Result<Self, ProveError> {
+        Self::with_backend(&BlsCudaBackend::new()?)
+    }
+
+    /// The seams on `backend`'s context and unit.
+    pub fn with_backend(backend: &BlsCudaBackend) -> Result<Self, ProveError> {
+        Ok(Self {
+            gpu: backend.gpu(),
+            min_points: env_count("G16_CUDA_CER_MSM_MIN", MSM_MIN_POINTS)?,
+            min_block: env_count("G16_BLS_CUDA_FFT_MIN", FFT_MIN_BLOCK)?,
+            one: Mutex::new(()),
+            tally: Tally::default(),
+        })
+    }
+
+    /// Sends multiexps of at least `n` bases to the device, `G16_CUDA_CER_MSM_MIN`'s knob.
+    pub fn with_min_points(mut self, n: usize) -> Self {
+        self.min_points = n;
+        self
+    }
+
+    /// Sends group FFT blocks of at least `n` points to the device, `G16_BLS_CUDA_FFT_MIN`'s
+    /// knob.
+    pub fn with_min_block(mut self, n: usize) -> Self {
+        self.min_block = n;
+        self
+    }
+
+    fn stream(&self) -> &Arc<CudaStream> {
+        self.gpu.stream()
+    }
+
+    /// `f` under the one-call lock, re-run while it fails with a device error, up to
+    /// [`ATTEMPTS`] in all.
+    fn on_device<T>(&self, mut f: impl FnMut() -> Result<T, ProveError>) -> Result<T, ProveError> {
+        let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = None;
+        for _ in 0..ATTEMPTS {
+            match f() {
+                Err(e @ ProveError::Device { .. }) => last = Some(e),
+                other => return other,
+            }
+        }
+        Err(last.expect("at least one attempt"))
+    }
+
+    fn msm<P: CeremonyGroup>(
+        &self,
+        op: &'static str,
+        bases: &[Affine<P>],
+        scalars: &[Fr],
+    ) -> Result<Projective<P>, AccelError> {
+        if bases.len() != scalars.len() {
+            return Err(AccelError::Shape {
+                op,
+                reason: format!("{} bases but {} scalars", bases.len(), scalars.len()),
+            });
+        }
+        if P::GROUP == Group::G2 && !self.gpu.has_g2() {
+            return Err(unimplemented_g2());
+        }
+        let t = Instant::now();
+        let mut sum = Projective::<P>::default();
+        for (b, s) in bases.chunks(MAX_RUN).zip(scalars.chunks(MAX_RUN)) {
+            sum += self
+                .on_device(|| self.msm_run(b, s))
+                .map_err(|e| accel(op, e))?;
+        }
+        let tl = &self.tally;
+        tl.msm_calls.fetch_add(1, Ordering::Relaxed);
+        tl.msm_points
+            .fetch_add(bases.len() as u64, Ordering::Relaxed);
+        tl.msm_us
+            .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Ok(sum)
+    }
+
+    /// One run: bases and scalars up, one dense plan, the partials down and added.
+    fn msm_run<P: CeremonyGroup>(
+        &self,
+        bases: &[Affine<P>],
+        scalars: &[Fr],
+    ) -> Result<Projective<P>, ProveError> {
+        let s = self.stream();
+        let packed: Vec<PackedScalar> = scalars.par_iter().map(PackedScalar::from_fr).collect();
+        let bits = scalars
+            .par_iter()
+            .map(|k| k.into_bigint().num_bits())
+            .max()
+            .unwrap_or(0);
+        if bits == 0 {
+            return Ok(Projective::<P>::default());
+        }
+        let b = upload(s, &P::pack(bases))?;
+        let k = upload(s, as_words(&packed))?;
+        let plan = Plan::new(bases.len(), 0, bits);
+        let ps = PlanScratch::new(s, &plan, &[(P::GROUP, 1)])?;
+        let points = Points {
+            scalars: dptr(s, &k),
+            scalar_off: 0,
+            // A dense plan reads no index; any valid address will do.
+            idx: dptr(s, &k),
+            idx_add: 0,
+        };
+        let set = AccSet {
+            bases: Bases::affine(dptr(s, &b), 0, P::GROUP),
+            n: 1,
+            stride: 0,
+        };
+        launch_plan(self.gpu.msm_fns(), s, &plan, points, &[set], &ps)?;
+        let pts = read_partials::<P>(s, &plan, &ps, 0)?;
+        Ok(P::projective(&combine::<P>(&plan, &pts, 0)))
+    }
+
+    fn lagrange<P: CeremonyGroup>(
+        &self,
+        op: &'static str,
+        points: &[Affine<P>],
+    ) -> Result<Vec<Affine<P>>, AccelError> {
+        let n = points.len();
+        if !n.is_power_of_two() {
+            return Err(AccelError::Shape {
+                op,
+                reason: format!("block length {n} is not a power of two"),
+            });
+        }
+        let Some(fns) = P::fft(self.gpu.fft_fns()) else {
+            return Err(unimplemented_g2());
+        };
+        if n == 1 {
+            return Ok(points.to_vec());
+        }
+        let t = Instant::now();
+        let domain = DomainOf::<Bls12_381>::new(n).map_err(|e| AccelError::Shape {
+            op,
+            reason: e.to_string(),
+        })?;
+        let tw = domain.twiddles_inv();
+        let size_inv = domain.size_inv();
+        let pack = |v: &[Fr], f: Fr| -> Vec<PackedScalar> {
+            v.par_iter()
+                .map(|x| PackedScalar::from_fr(&(*x * f)))
+                .collect()
+        };
+        let (tw_plain, tw_scaled) =
+            rayon::join(|| pack(&tw, Fr::from(1u64)), || pack(&tw, size_inv));
+        let input = P::pack(points);
+        let out = self
+            .on_device(|| self.lagrange_run::<P>(fns, n, &input, &tw_plain, &tw_scaled, size_inv))
+            .map_err(|e| accel(op, e))?;
+        let tl = &self.tally;
+        tl.fft_calls.fetch_add(1, Ordering::Relaxed);
+        tl.fft_points.fetch_add(n as u64, Ordering::Relaxed);
+        tl.fft_us
+            .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    fn lagrange_run<P: CeremonyGroup>(
+        &self,
+        fns: &FftGroupFns,
+        n: usize,
+        input: &[u32],
+        tw_plain: &[PackedScalar],
+        tw_scaled: &[PackedScalar],
+        size_inv: Fr,
+    ) -> Result<Vec<Affine<P>>, ProveError> {
+        let s = self.stream();
+        let log_n = n.trailing_zeros();
+        let src = upload(s, input)?;
+        let tw = upload(s, as_words(tw_plain))?;
+        let tws = upload(s, as_words(tw_scaled))?;
+        let scale = upload(s, as_words(&[PackedScalar::from_fr(&size_inv)]))?;
+        let block: CudaSlice<u32> = alloc(s, n * P::GROUP.xyzz() / 4)?;
+        let (src_p, block_p) = (dptr(s, &src), dptr(s, &block));
+        let grid = |threads: usize| LaunchConfig {
+            grid_dim: ((threads as u32).div_ceil(FFT_THREADS).max(1), 1, 1),
+            block_dim: (FFT_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut lb = s.launch_builder(&fns.load);
+        lb.arg(&src_p).arg(&block_p).arg(&log_n);
+        // SAFETY: the three parameters match `bls_gfft_load_*` in order and type; `src`
+        // holds `n` packed affines and `block` `n` XYZZ points, and the kernel guards its
+        // tail block.
+        unsafe { lb.launch(grid(n)) }.map_err(|e| drv("launch bls_gfft_load", e))?;
+        let scale_p = dptr(s, &scale);
+        for e in 1..=log_n {
+            let last = e == log_n;
+            let table = if last { dptr(s, &tws) } else { dptr(s, &tw) };
+            let prm = GfftParams {
+                log_n,
+                e,
+                scaled: u32::from(last),
+                pad: 0,
+            };
+            let mut lb = s.launch_builder(&fns.pass);
+            lb.arg(&block_p).arg(&table).arg(&scale_p).arg(&prm);
+            // SAFETY: the four parameters match `bls_gfft_pass_*` in order and type, `prm`
+            // the 16-byte block it expects; `block` holds `n` points, each table `n / 2`
+            // scalars, every index the kernel forms is below those, and it guards its tail.
+            unsafe { lb.launch(grid(n / 2)) }.map_err(|e| drv("launch bls_gfft_pass", e))?;
+        }
+        read_affine::<P>(s, &block, n)
+    }
+}
+
+/// The first `n` XYZZ points of `buf` as affines, downloaded once the stream has drained,
+/// each coordinate held to a reduced residue and each point to the curve: a failure is a
+/// device error, which the attempt loop re-runs.
+fn read_affine<P: CeremonyGroup>(
+    stream: &Arc<CudaStream>,
+    buf: &CudaSlice<u32>,
+    n: usize,
+) -> Result<Vec<Affine<P>>, ProveError> {
+    let per = core::mem::size_of::<P::Packed>() / 4;
+    let mut words = stream
+        .clone_dtoh(&buf.slice(..n * per))
+        .map_err(|e| drv("download the transformed block", e))?;
+    stream
+        .synchronize()
+        .map_err(|e| drv("synchronize the group FFT", e))?;
+    crate::fault::stored(&mut words);
+    let what = "group FFT block";
+    let packed: Vec<P::Packed> =
+        crate::from_words(&words).ok_or_else(|| super::msm::wrong(what, "length"))?;
+    if !packed.par_iter().all(P::reduced) {
+        return Err(super::msm::wrong(
+            what,
+            "a coordinate is not a reduced residue",
+        ));
+    }
+    let proj: Vec<Projective<P>> = packed
+        .par_iter()
+        .map(|p| P::projective(&P::raw(p)))
+        .collect();
+    let affine = Projective::<P>::normalize_batch(&proj);
+    if !affine.par_iter().all(|a| a.is_on_curve()) {
+        return Err(super::msm::wrong(what, "a point is off the curve"));
+    }
+    Ok(affine)
+}
+
+fn unimplemented_g2() -> AccelError {
+    AccelError::Unimplemented {
+        backend: NAME,
+        reason: "the unit was built without G2 (G16_BLS_CUDA_G2=cpu)",
+    }
+}
+
+fn accel(op: &'static str, e: ProveError) -> AccelError {
+    AccelError::device(NAME, op, e.to_string())
+}
+
+impl BlsMsmBackend for BlsCudaCeremony {
+    fn name(&self) -> &'static str {
+        "cuda"
+    }
+    fn min_points(&self) -> usize {
+        self.min_points
+    }
+    fn msm_g1(&self, bases: &[G1Affine], scalars: &[Fr]) -> Result<G1Projective, AccelError> {
+        self.msm("msm_g1", bases, scalars)
+    }
+    fn msm_g2(&self, bases: &[G2Affine], scalars: &[Fr]) -> Result<G2Projective, AccelError> {
+        self.msm("msm_g2", bases, scalars)
+    }
+}
+
+impl BlsGroupFft for BlsCudaCeremony {
+    fn name(&self) -> &'static str {
+        "cuda"
+    }
+    fn min_block(&self) -> usize {
+        self.min_block
+    }
+    fn lagrange_g1(&self, points: &[G1Affine]) -> Result<Vec<G1Affine>, AccelError> {
+        self.lagrange("lagrange_g1", points)
+    }
+    fn lagrange_g2(&self, points: &[G2Affine]) -> Result<Vec<G2Affine>, AccelError> {
+        self.lagrange("lagrange_g2", points)
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_send_sync() {
+    fn f<T: Send + Sync>() {}
+    f::<BlsCudaCeremony>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snarkrs_field::{PrimeGroup, Zero};
+
+    /// `bfft_mul` on the host: the 4-bit fixed window over the packed scalar's words.
+    fn model_mul<P: CeremonyGroup>(p: Projective<P>, k: &PackedScalar) -> Projective<P> {
+        let mut table = [Projective::<P>::zero(); 16];
+        for i in 1..16 {
+            table[i] = table[i - 1] + p;
+        }
+        let mut acc = Projective::<P>::zero();
+        for w in (0..64usize).rev() {
+            if w != 63 {
+                for _ in 0..4 {
+                    acc = acc + acc;
+                }
+            }
+            let digit = (k.v[w >> 3] >> ((w & 7) * 4)) & 15;
+            acc += table[digit as usize];
+        }
+        acc
+    }
+
+    /// `bls_gfft_load` and the passes of [`BlsCudaCeremony::lagrange_run`] on the host, the
+    /// kernels' index algebra and tables as they are, against the CPU's transform.
+    fn model<P: CeremonyGroup + snarkrs_msm::bls12_381::batch::BatchCurve>(
+        points: &[Affine<P>],
+    ) -> Vec<Affine<P>> {
+        let n = points.len();
+        let log_n = n.trailing_zeros();
+        let domain = DomainOf::<Bls12_381>::new(n).unwrap();
+        let tw = domain.twiddles_inv();
+        let si = domain.size_inv();
+        let tw_plain: Vec<PackedScalar> = tw.iter().map(PackedScalar::from_fr).collect();
+        let tw_scaled: Vec<PackedScalar> = tw
+            .iter()
+            .map(|x| PackedScalar::from_fr(&(*x * si)))
+            .collect();
+        let s = PackedScalar::from_fr(&si);
+        let mut a: Vec<Projective<P>> = (0..n)
+            .map(|g| {
+                let src = if log_n == 0 {
+                    0
+                } else {
+                    (g as u32).reverse_bits() >> (32 - log_n)
+                };
+                points[src as usize].into()
+            })
+            .collect();
+        for e in 1..=log_n {
+            let scaled = e == log_n;
+            for gid in 0..n / 2 {
+                let h = 1usize << (e - 1);
+                let j = gid & (h - 1);
+                let i0 = ((gid >> (e - 1)) << e) | j;
+                let i1 = i0 + h;
+                let k = j << (log_n - e);
+                let (mut u, mut t) = (a[i0], a[i1]);
+                if scaled {
+                    u = model_mul(u, &s);
+                    t = model_mul(t, &tw_scaled[k]);
+                } else if k != 0 {
+                    t = model_mul(t, &tw_plain[k]);
+                }
+                a[i0] = u + t;
+                a[i1] = u - t;
+            }
+        }
+        Projective::normalize_batch(&a)
+    }
+
+    #[test]
+    fn the_kernels_algebra_is_the_cpu_transform() {
+        fn inputs<P: CeremonyGroup>(n: usize) -> Vec<Affine<P>> {
+            let g = Projective::<P>::generator();
+            let mut v: Vec<Projective<P>> = (0..n)
+                .map(|i| g * P::ScalarField::from(7 * i as u64 + 3))
+                .collect();
+            if n >= 8 {
+                v[n - 1] = Projective::zero();
+                v[2] = v[1];
+                v[5] = -v[4];
+            }
+            Projective::normalize_batch(&v)
+        }
+        for bits in 1..8 {
+            let x = inputs::<g1::Config>(1 << bits);
+            assert_eq!(
+                model(&x),
+                snarkrs_ceremony::bls::lagrange_evaluations(&x).unwrap(),
+                "G1 bits={bits}"
+            );
+        }
+        for bits in 1..5 {
+            let x = inputs::<g2::Config>(1 << bits);
+            assert_eq!(
+                model(&x),
+                snarkrs_ceremony::bls::lagrange_evaluations(&x).unwrap(),
+                "G2 bits={bits}"
+            );
+        }
+    }
+}

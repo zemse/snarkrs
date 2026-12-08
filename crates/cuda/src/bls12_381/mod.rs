@@ -15,6 +15,8 @@
 //!   reduction, all on the device; the host adds a few hundred window partials and runs
 //!   Horner. Scalars 0 and 1 never reach a bucket; repeated witness values are summed first;
 //!   every MSM over one witness plan shares its counting sort and its launches.
+//! - [`ceremony`]: the two ceremony seams, `BlsMsmBackend` on the same Pippenger and
+//!   `BlsGroupFft` on `kernels/bls12_381/fft.cu`, the group inverse FFT of `ptau prepare`.
 //! - [`backend`]: `Backend` / `PreparedCircuit<Bls12_381>`. B in G2 is split: the CPU
 //!   (`snarkrs_msm::bls12_381`'s GLV Pippenger) takes the bases below a share the proofs
 //!   steer, the GPU the rest beside everything else.
@@ -26,12 +28,14 @@
 //! MB of PTX, and NVRTC plus the driver JIT pay for every byte of it on a cold box.
 
 pub mod backend;
+pub mod ceremony;
 pub mod msm;
 pub mod stages;
 #[cfg(test)]
 mod tests;
 
 pub use backend::{BlsCudaBackend, BlsCudaCircuit};
+pub use ceremony::BlsCudaCeremony;
 
 use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group, Options};
 
@@ -39,6 +43,8 @@ use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group, Options};
 pub const STAGES_CU: &str = include_str!("../kernels/bls12_381/stages.cu");
 /// Stages 5 to 9 over BLS G1 (and G2). Needs the emitted field and curve preludes in front.
 pub const MSM_CU: &str = include_str!("../kernels/bls12_381/msm.cu");
+/// The ceremony's group FFT over G1 (and G2). Needs [`MSM_CU`] in front.
+pub const FFT_CU: &str = include_str!("../kernels/bls12_381/fft.cu");
 
 /// The name every BLS12-381 CUDA circuit and error carries.
 pub const NAME: &str = "bls-cuda";
@@ -70,7 +76,7 @@ pub fn source(o: &Options, g2: bool, inline: bool) -> String {
     if g2 {
         s.push_str(&emit::curve(Dialect::Cuda, o, Group::G2));
     }
-    format!("{s}\n{STAGES_CU}\n{MSM_CU}\n")
+    format!("{s}\n{STAGES_CU}\n{MSM_CU}\n{FFT_CU}\n")
 }
 
 /// `G16_BLS_CUDA_PT=inline`: the point operations inlined at every call site.
@@ -126,7 +132,12 @@ mod source_tests {
         let o = options();
         let with = source(&o, true, false);
         let without = source(&o, false, true);
-        for k in ["bls_gather_abc", "bls_ntt_pass", "bls_msm_scan"] {
+        for k in [
+            "bls_gather_abc",
+            "bls_ntt_pass",
+            "bls_msm_scan",
+            "bls_gfft_pass_g1",
+        ] {
             assert!(with.contains(k) && without.contains(k), "{k}");
         }
         assert!(with.contains("#define G16_BLS_MSM_G2 1"));
@@ -166,6 +177,7 @@ struct __attribute__((aligned(8))) uint2 { unsigned int x, y; };
 __device__ static inline unsigned int atomicAdd(unsigned int* p, unsigned int v) { return __nvvm_atom_add_gen_i((int*)p, (int)v); }
 __device__ static inline unsigned int __shfl_down_sync(unsigned int m, unsigned int v, unsigned int d) { return __nvvm_shfl_sync_down_i32(m, v, d, 0x1f); }
 __device__ static inline unsigned int __clz(unsigned int x) { return x == 0 ? 32 : __builtin_clz(x); }
+__device__ static inline unsigned int __brev(unsigned int x) { return __builtin_bitreverse32(x); }
 "#;
         let dir = std::env::temp_dir().join(format!("bls_cuda_ptx_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -214,8 +226,10 @@ __device__ static inline unsigned int __clz(unsigned int x) { return x == 0 ? 32
                 "bls_msm_reduce_g1",
                 "bls_msm_ones_g1",
             ]);
+            kernels.extend(["bls_gfft_load_g1", "bls_gfft_pass_g1"]);
             if g2 {
                 kernels.extend(["bls_msm_presum_g2", "bls_msm_merge_fat_g2"]);
+                kernels.extend(["bls_gfft_load_g2", "bls_gfft_pass_g2"]);
             }
             for k in kernels {
                 assert!(p.contains(&format!(".entry {k}(")), "{tag}: {k} missing");
