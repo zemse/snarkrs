@@ -289,8 +289,8 @@ fn exports_match_snarkjs() {
     }
 }
 
-/// What BLS12-381 does not have yet says so, exit 1, and writes nothing: an accelerator,
-/// for proving and for the ceremony, and constant work.
+/// What BLS12-381 does not have yet says so, exit 1, and writes nothing: the ceremony on
+/// wgpu and CUDA, and constant work.
 /// A BLS12-381 key with a BN254 witness names both curves.
 #[test]
 fn what_bls12_381_lacks_is_refused_by_name() {
@@ -335,21 +335,27 @@ fn what_bls12_381_lacks_is_refused_by_name() {
             "g16p circuit.zkey circuit.wtns p.json q.json --constant-work",
             "--constant-work is not yet supported on bls12381",
         ),
+        // The ceremony runs on the CPU and Metal; another backend is refused by name.
         (
-            "zkey contribute circuit.zkey z.zkey -e=x --backend metal",
-            "zkey contribute on bls12381 runs on the cpu backend only, not metal",
+            "zkey contribute circuit.zkey z.zkey -e=x --backend wgpu",
+            "backend `wgpu` is unavailable for the ceremony on bls12381: its key scaling",
         ),
         (
-            "zkey beacon circuit.zkey z.zkey 0102 10 --backend metal",
-            "zkey beacon on bls12381 runs on the cpu backend only, not metal",
+            "zkey beacon circuit.zkey z.zkey 0102 10 --backend cuda",
+            "backend `cuda` is unavailable for the ceremony on bls12381: its key scaling",
         ),
+        (
+            "groth16 setup circuit.r1cs missing.ptau z.zkey --backend wgpu",
+            "backend `wgpu` is unavailable for the ceremony on bls12381: its multiexp",
+        ),
+        (
+            "ptcc bls12381 missing.challenge r.bin -e=x --backend wgpu",
+            "backend `wgpu` is unavailable for the ceremony on bls12381: its key scaling",
+        ),
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
         (
             "groth16 setup circuit.r1cs missing.ptau z.zkey --backend metal",
-            "groth16 setup on bls12381 runs on the cpu backend only, not metal",
-        ),
-        (
-            "ptcc bls12381 missing.challenge r.bin -e=x --backend metal",
-            "powersoftau challenge contribute on bls12381 runs on the cpu backend only",
+            "backend `metal` is unavailable",
         ),
     ]
     .into_iter()
@@ -360,12 +366,12 @@ fn what_bls12_381_lacks_is_refused_by_name() {
     if bls_ptau.is_file() {
         lines.extend([
             (
-                format!("ptc {ptau} p.ptau -e=x --backend metal"),
-                "powersoftau contribute on bls12381 runs on the cpu backend only",
+                format!("ptc {ptau} p.ptau -e=x --backend wgpu"),
+                "backend `wgpu` is unavailable for the ceremony on bls12381: its key scaling",
             ),
             (
-                format!("pt2 {ptau} p.ptau --backend metal"),
-                "powersoftau prepare phase2 on bls12381 runs on the cpu backend only",
+                format!("pt2 {ptau} p.ptau --backend wgpu"),
+                "backend `wgpu` is unavailable for the ceremony on bls12381: its group FFT",
             ),
         ]);
     }
@@ -578,5 +584,56 @@ fn ceremony_lines_match_snarkjs() {
         "ours_r1cs.json",
         "js_r1cs.json",
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The ceremony with `--backend metal` writes the CPU's bytes: a 2^10 phase 1 (beacon and
+/// prepare phase2 on the device's blocks and keys), setup of the first artifact against
+/// it, and a zkey beacon; `zkey verify` passes the Metal key with `--backend metal`.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_ceremony_writes_the_cpus_bytes() {
+    let Some(art) = artifacts("metal_ceremony_writes_the_cpus_bytes")
+        .into_iter()
+        .find(|a| a.ends_with("tiny_mul"))
+    else {
+        return;
+    };
+    let dir = scratch("metal-ceremony");
+    stage(&dir, &art);
+    let beacon = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+    let run = |line: &str| expect(&snarkrs(&dir, line), 0, line);
+    run("powersoftau new bls12381 10 p0.ptau");
+    for b in ["cpu", "metal"] {
+        run(&format!(
+            "powersoftau beacon p0.ptau p1.{b}.ptau {beacon} 10 -n=b --backend {b}"
+        ));
+        run(&format!(
+            "powersoftau prepare phase2 p1.cpu.ptau p2.{b}.ptau --backend {b}"
+        ));
+        run(&format!(
+            "groth16 setup circuit.r1cs p2.cpu.ptau z0.{b}.zkey --backend {b}"
+        ));
+        run(&format!(
+            "zkey beacon z0.cpu.zkey z1.{b}.zkey {beacon} 10 -n=b --backend {b}"
+        ));
+    }
+    for f in ["p1", "p2"] {
+        let (c, m) = (format!("{f}.cpu.ptau"), format!("{f}.metal.ptau"));
+        assert_eq!(
+            std::fs::read(dir.join(&c)).unwrap(),
+            std::fs::read(dir.join(&m)).unwrap(),
+            "{f}"
+        );
+    }
+    for f in ["z0", "z1"] {
+        let (c, m) = (format!("{f}.cpu.zkey"), format!("{f}.metal.zkey"));
+        assert_eq!(
+            std::fs::read(dir.join(&c)).unwrap(),
+            std::fs::read(dir.join(&m)).unwrap(),
+            "{f}"
+        );
+    }
+    run("zkey verify circuit.r1cs p2.cpu.ptau z1.metal.zkey --backend metal");
     std::fs::remove_dir_all(&dir).ok();
 }

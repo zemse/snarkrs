@@ -95,7 +95,7 @@ use snarkrs_ceremony::{
 };
 use snarkrs_cli::curve::CliCurve;
 use snarkrs_cli::{
-    bench,
+    bench, bls_fft_backend, bls_key_backend, bls_msm_backend,
     cli::{self, Parsed},
     fft_backend, json, key_backend, log, msm_backend, publish, BackendKind, ProveBackend,
 };
@@ -1265,18 +1265,16 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             backend,
         } => {
             let curve = curve_or_bn254(probe::ptau_curve(&ptau));
-            let key = ceremony_key(curve, "powersoftau contribute", backend.backend)?;
+            let key = ceremony_key(curve, backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let name = contributor.name.as_deref();
             let report = match key {
-                None => phase1::contribute_of::<Bls12_381>(
-                    &ptau,
-                    &out,
-                    name,
-                    &entropy,
-                    Bls12_381::cpu_key_scale(),
-                ),
-                Some(key) => phase1::contribute(&ptau, &out, name, &entropy, key.as_ref()),
+                CeremonyKey::Bls(key) => {
+                    phase1::contribute_of::<Bls12_381>(&ptau, &out, name, &entropy, key.as_ref())
+                }
+                CeremonyKey::Bn254(key) => {
+                    phase1::contribute(&ptau, &out, name, &entropy, key.as_ref())
+                }
             }
             .with_context(|| format!("contributing to {}", ptau.display()))?;
             print_phase1(&report, &out);
@@ -1291,18 +1289,15 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
         } => {
             let (hash, exp) = phase1::parse_beacon_args(&beacon_hash, &num_iterations_exp)?;
             let curve = curve_or_bn254(probe::ptau_curve(&ptau));
-            let key = ceremony_key(curve, "powersoftau beacon", backend.backend)?;
+            let key = ceremony_key(curve, backend.backend)?;
             let name = contributor.name.as_deref();
             let report = match key {
-                None => phase1::beacon_of::<Bls12_381>(
-                    &ptau,
-                    &out,
-                    name,
-                    &hash,
-                    exp,
-                    Bls12_381::cpu_key_scale(),
-                ),
-                Some(key) => phase1::beacon(&ptau, &out, name, &hash, exp, key.as_ref()),
+                CeremonyKey::Bls(key) => {
+                    phase1::beacon_of::<Bls12_381>(&ptau, &out, name, &hash, exp, key.as_ref())
+                }
+                CeremonyKey::Bn254(key) => {
+                    phase1::beacon(&ptau, &out, name, &hash, exp, key.as_ref())
+                }
             }
             .with_context(|| format!("beaconing {}", ptau.display()))?;
             print_phase1(&report, &out);
@@ -1315,8 +1310,8 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
                     prepare::prepare_phase2(&ptau, &out, fft_backend(backend)?.as_ref())
                 }
                 CurveId::Bls12_381 => {
-                    bls_cpu_only("powersoftau prepare phase2", backend)?;
-                    prepare::prepare_phase2_of::<Bls12_381>(&ptau, &out, Bls12_381::cpu_group_fft())
+                    let fft = bls_fft_backend(backend)?;
+                    prepare::prepare_phase2_of::<Bls12_381>(&ptau, &out, fft.as_ref())
                 }
             }
             .with_context(|| format!("preparing {}", ptau.display()))?;
@@ -1331,9 +1326,9 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
                     ptau_export::ptau_convert(&src, &out, fft.as_ref(), &mut CliLog)
                 }
                 CurveId::Bls12_381 => {
-                    bls_cpu_only("powersoftau convert", backend)?;
+                    let fft = bls_fft_backend(backend)?;
                     let src = ptau_file::PtauOf::<Bls12_381>::open(&ptau).map_err(opened)?;
-                    ptau_export::ptau_convert(&src, &out, Bls12_381::cpu_group_fft(), &mut CliLog)
+                    ptau_export::ptau_convert(&src, &out, fft.as_ref(), &mut CliLog)
                 }
             }
             .with_context(|| format!("converting {}", ptau.display()))?;
@@ -1436,17 +1431,17 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             let curve = cli::check_curve(&curve)?;
             let response =
                 response.unwrap_or_else(|| cli::change_ext(&challenge, "response").into());
-            let key = ceremony_key(curve, "powersoftau challenge contribute", backend.backend)?;
+            let key = ceremony_key(curve, backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let challenge_path = Path::new(&challenge);
             let report = match key {
-                None => challenge::challenge_contribute_of::<Bls12_381>(
+                CeremonyKey::Bls(key) => challenge::challenge_contribute_of::<Bls12_381>(
                     challenge_path,
                     &response,
                     &entropy,
-                    Bls12_381::cpu_key_scale(),
+                    key.as_ref(),
                 ),
-                Some(key) => challenge::challenge_contribute(
+                CeremonyKey::Bn254(key) => challenge::challenge_contribute(
                     challenge_path,
                     &response,
                     &entropy,
@@ -1536,8 +1531,8 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
                     setup::setup(&r1cs, &ptau, &out, msm_backend(backend.backend)?.as_ref())
                 }
                 CurveId::Bls12_381 => {
-                    bls_cpu_only("groth16 setup", backend.backend)?;
-                    setup::setup_of::<Bls12_381>(&r1cs, &ptau, &out, &BlsCeremony)
+                    let msm = bls_msm_backend(backend.backend)?;
+                    setup::setup_of::<Bls12_381>(&r1cs, &ptau, &out, msm.as_ref())
                 }
             }
             .with_context(|| format!("setting up {}", r1cs.display()))?;
@@ -1599,20 +1594,18 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             backend,
         } => {
             let curve = curve_or_bn254(probe::zkey_curve(&zkey));
-            let key = ceremony_key(curve, "zkey contribute", backend.backend)?;
+            let key = ceremony_key(curve, backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let name = contributor.name.as_deref();
             let report = match key {
-                None => zkey_mpc::contribute_of::<Bls12_381>(
-                    &zkey,
-                    &out,
-                    name,
-                    &entropy,
-                    Bls12_381::cpu_key_scale(),
-                )
-                .map(|r| (r.index, r.hash)),
-                Some(key) => zkey_mpc::contribute(&zkey, &out, name, &entropy, key.as_ref())
-                    .map(|r| (r.index, r.hash)),
+                CeremonyKey::Bls(key) => {
+                    zkey_mpc::contribute_of::<Bls12_381>(&zkey, &out, name, &entropy, key.as_ref())
+                        .map(|r| (r.index, r.hash))
+                }
+                CeremonyKey::Bn254(key) => {
+                    zkey_mpc::contribute(&zkey, &out, name, &entropy, key.as_ref())
+                        .map(|r| (r.index, r.hash))
+                }
             }
             .with_context(|| format!("contributing to {}", zkey.display()))?;
             let report = ZkeyContributed {
@@ -1636,20 +1629,17 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
         } => {
             let (hash, exp) = phase1::parse_beacon_args(&beacon_hash, &num_iterations_exp)?;
             let curve = curve_or_bn254(probe::zkey_curve(&zkey));
-            let key = ceremony_key(curve, "zkey beacon", backend.backend)?;
+            let key = ceremony_key(curve, backend.backend)?;
             let name = contributor.name.as_deref();
             let report = match key {
-                None => zkey_mpc::beacon_of::<Bls12_381>(
-                    &zkey,
-                    &out,
-                    name,
-                    &hash,
-                    exp,
-                    Bls12_381::cpu_key_scale(),
-                )
-                .map(|r| (r.index, r.hash)),
-                Some(key) => zkey_mpc::beacon(&zkey, &out, name, &hash, exp, key.as_ref())
-                    .map(|r| (r.index, r.hash)),
+                CeremonyKey::Bls(key) => {
+                    zkey_mpc::beacon_of::<Bls12_381>(&zkey, &out, name, &hash, exp, key.as_ref())
+                        .map(|r| (r.index, r.hash))
+                }
+                CeremonyKey::Bn254(key) => {
+                    zkey_mpc::beacon(&zkey, &out, name, &hash, exp, key.as_ref())
+                        .map(|r| (r.index, r.hash))
+                }
             }
             .with_context(|| format!("beaconing {}", zkey.display()))?;
             let report = ZkeyContributed {
@@ -1714,13 +1704,13 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                     },
                     CurveId::Bls12_381,
                 ) => {
-                    bls_cpu_only("zkey verify", backend.backend)?;
+                    let setup = bls_msm_backend(backend.backend)?;
                     (
                         zkey_mpc::verify_from_r1cs_with_of::<Bls12_381>(
                             r1cs,
                             ptau,
                             zkey,
-                            &BlsCeremony,
+                            setup.as_ref(),
                             &BlsCeremony,
                             method,
                         ),
@@ -1907,16 +1897,18 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                 },
         } => {
             let curve = cli::check_curve(&curve)?;
-            let key = ceremony_key(curve, "zkey bellman contribute", backend.backend)?;
+            let key = ceremony_key(curve, backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let hash = match key {
-                None => bellman::bellman_contribute_of::<Bls12_381>(
+                CeremonyKey::Bls(key) => bellman::bellman_contribute_of::<Bls12_381>(
                     &input,
                     &output,
                     &entropy,
-                    Bls12_381::cpu_key_scale(),
+                    key.as_ref(),
                 ),
-                Some(key) => bellman::bellman_contribute(&input, &output, &entropy, key.as_ref()),
+                CeremonyKey::Bn254(key) => {
+                    bellman::bellman_contribute(&input, &output, &entropy, key.as_ref())
+                }
             }
             .with_context(|| format!("contributing to {}", input.display()))?;
             log::info(log::format_hash(&hash, "Contribution Hash: "));
@@ -1967,29 +1959,17 @@ fn curve_or_bn254(curve: Result<CurveId, ZkeyError>) -> CurveId {
     curve.unwrap_or(CurveId::Bn254)
 }
 
-/// BLS12-381's ceremony runs on plain arkworks on the CPU, so another `--backend` is
-/// refused by name rather than quietly run there.
-fn bls_cpu_only(command: &str, backend: BackendKind) -> Result<()> {
-    if backend != BackendKind::Cpu {
-        anyhow::bail!(
-            "{command} on bls12381 runs on the cpu backend only, not {}",
-            backend.as_str()
-        );
-    }
-    Ok(())
+/// The key-scaling engine of a contribution, as `--backend` picks it on the key's curve.
+enum CeremonyKey {
+    Bn254(Box<dyn snarkrs_msm::KeyScale>),
+    Bls(Box<dyn snarkrs_msm::bls12_381::BlsKeyScale>),
 }
 
-/// The key-scaling engine of a contribution: BN254's as `--backend` picks it, or `None`
-/// for BLS12-381's CPU one.
-fn ceremony_key(
-    curve: CurveId,
-    command: &str,
-    backend: BackendKind,
-) -> Result<Option<Box<dyn snarkrs_msm::KeyScale>>> {
-    match curve {
-        CurveId::Bn254 => key_backend(backend).map(Some),
-        CurveId::Bls12_381 => bls_cpu_only(command, backend).map(|()| None),
-    }
+fn ceremony_key(curve: CurveId, backend: BackendKind) -> Result<CeremonyKey> {
+    Ok(match curve {
+        CurveId::Bn254 => CeremonyKey::Bn254(key_backend(backend)?),
+        CurveId::Bls12_381 => CeremonyKey::Bls(bls_key_backend(backend)?),
+    })
 }
 
 /// What both zkey contribution commands print, from either curve's report.

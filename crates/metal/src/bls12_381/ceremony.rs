@@ -515,7 +515,17 @@ impl BlsMetalCeremony {
         scalars: &[Fr],
         ends: &[usize],
     ) -> Result<Vec<Xyzz<G::F>>, ProveError> {
+        let start = std::time::Instant::now();
         let prods = self.mul::<G>(points, scalars)?;
+        if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
+            eprintln!(
+                "[bls-metal ceremony] {} products ({} sums) of {} bytes a point in {:.1} ms",
+                points.len(),
+                ends.len(),
+                core::mem::size_of::<G::X>(),
+                start.elapsed().as_secs_f64() * 1e3
+            );
+        }
         Ok((0..ends.len())
             .into_par_iter()
             .map(|i| {

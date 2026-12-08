@@ -16,8 +16,9 @@ pub mod log;
 pub mod publish;
 
 use anyhow::Result;
-use snarkrs_ceremony::{CpuGroupFft, CpuKeyScale};
+use snarkrs_ceremony::{BlsCeremony, CpuGroupFft, CpuKeyScale};
 use snarkrs_groth16::{cpu::CpuBackend, Backend};
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 use snarkrs_msm::{AccelError, CheckedGroupFft, CpuMsm, GroupFft, KeyScale, MsmBackend};
 
 /// Whether CPUID reports BMI2 (leaf 7 EBX bit 8) and ADX (bit 19), given the highest
@@ -381,6 +382,58 @@ fn cuda_msm() -> Result<Box<dyn MsmBackend>> {
 #[cfg(not(feature = "cuda"))]
 fn cuda_fft() -> Result<Box<dyn GroupFft>> {
     Err(no_cuda())
+}
+
+/// BLS12-381's multiexp behind `setup` and `zkey verify`'s recompute: its CPU engine, or
+/// Metal's. Refused by name on another backend, as [`msm_backend`] refuses.
+pub fn bls_msm_backend(kind: BackendKind) -> Result<Box<dyn BlsMsmBackend>> {
+    match kind {
+        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
+        BackendKind::Metal => Ok(bls_metal_ceremony()?),
+        other => Err(bls_ceremony_elsewhere(other, "its multiexp")),
+    }
+}
+
+/// BLS12-381's group FFT behind `ptau prepare` and `ptau convert`: its CPU engine, or
+/// Metal's.
+pub fn bls_fft_backend(kind: BackendKind) -> Result<Box<dyn BlsGroupFft>> {
+    match kind {
+        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
+        BackendKind::Metal => Ok(bls_metal_ceremony()?),
+        other => Err(bls_ceremony_elsewhere(other, "its group FFT")),
+    }
+}
+
+/// BLS12-381's key scaling behind every contribute and beacon command: its CPU engine, or
+/// Metal's.
+pub fn bls_key_backend(kind: BackendKind) -> Result<Box<dyn BlsKeyScale>> {
+    match kind {
+        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
+        BackendKind::Metal => Ok(bls_metal_ceremony()?),
+        other => Err(bls_ceremony_elsewhere(other, "its key scaling")),
+    }
+}
+
+/// The Metal engine, one per command: it compiles its library on construction.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn bls_metal_ceremony() -> Result<Box<snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony>> {
+    Ok(Box::new(
+        snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony::new()
+            .map_err(|e| unavailable(BackendKind::Metal, e))?,
+    ))
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+fn bls_metal_ceremony() -> Result<Box<BlsCeremony>> {
+    Err(no_metal())
+}
+
+fn bls_ceremony_elsewhere(kind: BackendKind, what: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "backend `{}` is unavailable for the ceremony on bls12381: {what} runs on the cpu \
+         and metal backends. Use `--backend cpu` or `--backend metal`.",
+        kind.as_str()
+    )
 }
 
 /// CUDA has kernels for the prover, `setup`'s MSM and `ptau prepare`'s group FFT, and none
