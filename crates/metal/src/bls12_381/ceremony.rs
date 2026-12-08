@@ -31,7 +31,9 @@ use snarkrs_groth16::ProveError;
 use snarkrs_field::bls12_381::{G1Projective, G2Projective};
 use snarkrs_gpu_layout::bls12_381::PackedScalar;
 use snarkrs_msm::bls12_381::accel::check_terms;
-use snarkrs_msm::bls12_381::batch::BatchCurve;
+use snarkrs_msm::bls12_381::accel::cpu_mul_sums;
+use snarkrs_msm::bls12_381::batch::{self, BatchCurve};
+use snarkrs_msm::bls12_381::BlsAccelGroup;
 use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 use snarkrs_msm::AccelError;
 use std::sync::OnceLock;
@@ -152,7 +154,7 @@ impl CerConsts {
 }
 
 /// One group's side of the kernels.
-pub(crate) trait CerGroup: GroupOf + BatchCurve {
+pub(crate) trait CerGroup: GroupOf + BlsAccelGroup {
     /// The affine point as the kernels read it.
     type Aff: Copy + Default + Send + Sync;
     /// The XYZZ point as the kernels read and write it.
@@ -164,6 +166,10 @@ pub(crate) trait CerGroup: GroupOf + BatchCurve {
     const WEIGHT: usize;
     /// The group as the prover's MSM kernels name it.
     const MSM: MsmGroup;
+    /// Permille of a key scale's points and a batch's slot-sum terms the CPU's ladders take
+    /// beside the device, from the front: about the CPU's share of the two's throughput.
+    const CPU_SHARE: usize;
+    const SHARE_VAR: &'static str;
     fn upload(
         device: &DeviceRef,
         bases: &[ark_ec::short_weierstrass::Affine<Self>],
@@ -179,6 +185,8 @@ impl CerGroup for g1::Config {
     const INDEX: usize = 0;
     const WEIGHT: usize = 1;
     const MSM: MsmGroup = MsmGroup::G1;
+    const CPU_SHARE: usize = 200;
+    const SHARE_VAR: &'static str = "G16_BLS_METAL_CPU_SHARE_G1";
     fn upload(device: &DeviceRef, bases: &[G1Affine]) -> Result<Buffer, ProveError> {
         upload_g1(device, &[bases])
     }
@@ -199,6 +207,8 @@ impl CerGroup for g2::Config {
     const INDEX: usize = 1;
     const WEIGHT: usize = 2;
     const MSM: MsmGroup = MsmGroup::G2;
+    const CPU_SHARE: usize = 350;
+    const SHARE_VAR: &'static str = "G16_BLS_METAL_CPU_SHARE_G2";
     fn upload(device: &DeviceRef, bases: &[G2Affine]) -> Result<Buffer, ProveError> {
         upload_g2(device, bases)
     }
@@ -375,9 +385,18 @@ impl BlsMetalCeremony {
         for (s, slab) in points.chunks_mut(SLAB).enumerate() {
             let start = first * inc.pow([(s * SLAB) as u64]);
             let scalars = geometric(start, inc, slab.len());
-            let prod = self.mul_slab::<G>(slab, &scalars)?;
-            let affine = to_affine::<G>(&prod);
-            slab.copy_from_slice(&affine);
+            let cut = slab.len() * cpu_share::<G>() / 1000;
+            let (head, tail) = slab.split_at_mut(cut);
+            let (ks_head, ks_tail) = scalars.split_at(cut);
+            let (_, prod) = rayon::join(
+                || {
+                    head.par_chunks_mut(CPU_TASK)
+                        .zip(ks_head.par_chunks(CPU_TASK))
+                        .for_each(|(p, k)| G::with_state(|st| batch::scale_in::<G>(st, p, k)))
+                },
+                || self.mul_slab::<G>(tail, ks_tail),
+            );
+            tail.copy_from_slice(&to_affine::<G>(&prod?));
         }
         Ok(())
     }
@@ -551,29 +570,66 @@ impl BlsMetalCeremony {
         points: &[ark_ec::short_weierstrass::Affine<G>],
         scalars: &[Fr],
         ends: &[usize],
-    ) -> Result<Vec<Xyzz<G::F>>, ProveError> {
+    ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G>>, ProveError> {
+        // The CPU takes the sums ending before its share of the terms.
+        let want = points.len() * cpu_share::<G>() / 1000;
+        let cut = ends.partition_point(|&e| e <= want);
+        let at = if cut == 0 { 0 } else { ends[cut - 1] };
         let start = std::time::Instant::now();
-        let prods = self.mul::<G>(points, scalars)?;
+        let (head, tail) = rayon::join(
+            || -> Result<Vec<_>, ProveError> {
+                // Runs of sums of about CPU_TASK terms, a ladder batch each.
+                let mut runs = Vec::new();
+                let mut from = 0;
+                while from < cut {
+                    let base = if from == 0 { 0 } else { ends[from - 1] };
+                    let to = from
+                        + ends[from..cut]
+                            .partition_point(|&e| e - base < CPU_TASK)
+                            .max(1);
+                    let to = to.min(cut);
+                    runs.push((from, to));
+                    from = to;
+                }
+                let parts: Vec<Vec<_>> = runs
+                    .into_par_iter()
+                    .map(|(from, to)| {
+                        let base = if from == 0 { 0 } else { ends[from - 1] };
+                        let local: Vec<usize> = ends[from..to].iter().map(|e| e - base).collect();
+                        let end = ends[to - 1];
+                        cpu_mul_sums("mul_sums", &points[base..end], &scalars[base..end], &local)
+                            .map_err(|e| bad(e.to_string()))
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(parts.into_iter().flatten().collect())
+            },
+            || -> Result<Vec<Xyzz<G::F>>, ProveError> {
+                let prods = self.mul::<G>(&points[at..], &scalars[at..])?;
+                Ok((cut..ends.len())
+                    .into_par_iter()
+                    .map(|i| {
+                        let lo = if i == 0 { 0 } else { ends[i - 1] } - at;
+                        let mut acc = Xyzz::<G::F>::ZERO;
+                        for p in &prods[lo..ends[i] - at] {
+                            acc.add_assign(p);
+                        }
+                        acc
+                    })
+                    .collect())
+            },
+        );
         if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
             eprintln!(
-                "[bls-metal ceremony] {} products ({} sums) of {} bytes a point in {:.1} ms",
+                "[bls-metal ceremony] {} products ({} sums, {at} on the cpu) of {} bytes a point in {:.1} ms",
                 points.len(),
                 ends.len(),
                 core::mem::size_of::<G::X>(),
                 start.elapsed().as_secs_f64() * 1e3
             );
         }
-        Ok((0..ends.len())
-            .into_par_iter()
-            .map(|i| {
-                let lo = if i == 0 { 0 } else { ends[i - 1] };
-                let mut acc = Xyzz::<G::F>::ZERO;
-                for p in &prods[lo..ends[i]] {
-                    acc.add_assign(p);
-                }
-                acc
-            })
-            .collect())
+        let mut out = head?;
+        out.extend(to_affine::<G>(&tail?));
+        Ok(out)
     }
 
     /// A shared buffer of `items` packed by `pack`, in parallel.
@@ -671,10 +727,8 @@ impl BlsMsmBackend for BlsMetalCeremony {
         ends: &[usize],
     ) -> Result<Vec<G1Affine>, AccelError> {
         check_terms("mul_sums_g1", points.len(), scalars.len(), ends)?;
-        let sums = self
-            .mul_sums(points, scalars, ends)
-            .map_err(dev("mul_sums_g1"))?;
-        Ok(to_affine::<g1::Config>(&sums))
+        self.mul_sums(points, scalars, ends)
+            .map_err(dev("mul_sums_g1"))
     }
     fn mul_sums_g2(
         &self,
@@ -683,10 +737,8 @@ impl BlsMsmBackend for BlsMetalCeremony {
         ends: &[usize],
     ) -> Result<Vec<G2Affine>, AccelError> {
         check_terms("mul_sums_g2", points.len(), scalars.len(), ends)?;
-        let sums = self
-            .mul_sums(points, scalars, ends)
-            .map_err(dev("mul_sums_g2"))?;
-        Ok(to_affine::<g2::Config>(&sums))
+        self.mul_sums(points, scalars, ends)
+            .map_err(dev("mul_sums_g2"))
     }
     fn batch_terms(&self) -> usize {
         BATCH_TERMS
@@ -756,6 +808,14 @@ pub fn to_affine<P: BlsCurve>(v: &[Xyzz<P::F>]) -> Vec<ark_ec::short_weierstrass
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// Points or terms per CPU task of the share the CPU takes beside the device.
+const CPU_TASK: usize = 4096;
+
+/// [`CerGroup::CPU_SHARE`], or its environment override, permille.
+fn cpu_share<G: CerGroup>() -> usize {
+    env_usize(G::SHARE_VAR, G::CPU_SHARE).min(1000)
 }
 
 fn env_usize(var: &str, default: usize) -> usize {
