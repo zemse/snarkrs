@@ -166,7 +166,8 @@ warning when the CUDA device does not open. A backend named on the command line 
 the one that runs.
 
 The short aliases work too (`ptn`, `ptc`, `pt2`, `g16s`, `zkc`, `zkev`, `g16p`, `g16v`, ...),
-and the ceremony commands generally take `--backend cpu|metal`. CUDA supports the
+and the ceremony commands generally take `--backend cpu|metal`, or `auto`, which is Metal
+on BLS12-381 where it opens and the CPU on BN254. CUDA supports the
 `ptau prepare` group FFT and the MSM behind `groth16 setup` and `zkey verify r1cs`, not key
 scaling; WGPU supports none of those three ceremony seams. The output is what snarkjs expects, so the two are interchangeable
 in either direction:
@@ -217,13 +218,31 @@ js_16x16_d32 (2^18 domain):
 browser prover is a second package, `crates/web --features bls12-381`, which the worker
 loads when a BLS12-381 key arrives.
 
+gnark keys on BLS12-381 prove on Metal too, from gnark's A.w and B.w rows. The ceremony runs
+on Metal with `--backend metal` (or `auto`, which on BLS12-381 is Metal where it is built
+and opens) and writes the CPU's bytes, so snarkjs' too. M2 Max, one interleaved run each,
+machine shared with other work (load 10 to 30, the CPU rows the more loaded):
+
+| command | input | cpu (s) | metal (s) |
+| --- | --- | ---: | ---: |
+| `ptau beacon` | power 16 | 2.5-2.9 | 1.5 |
+| `ptau prepare phase2` | power 16 | 31.8-31.9 | 16.8-17.1 |
+| `ptau beacon` | power 20 | 39.8 | 20.6 |
+| `ptau prepare phase2` | power 20 | 601 | 408 |
+| `groth16 setup` js_16x16_d32 | power 20 ptau | 7.6 | 7.2 |
+| `zkey contribute` js_16x16_d32 | 2^18 | 2.3 | 0.8 |
+| `zkey verify` random js_16x16_d32 | 2^18 | 5.8 | 5.0 |
+
+G2 holds most of a prepare: a G2 product on the GPU runs at about 1.7 times the CPU's, a G1
+one at about 3 times.
+
 What it does not do yet:
 
 - `--constant-work` is an error on every backend, and `--backend auto` never picks `cuda`
   or `wgpu`.
-- gnark keys on BLS12-381 prove on the CPU only.
-- The ceremony runs on the CPU only; `--backend metal` or `cuda` is an
-  error. `groth16 setup` refuses a circuit whose domain is 2^15 or larger against a ptau of
+- gnark keys on BLS12-381 prove on the CPU and Metal only.
+- The ceremony runs on the CPU and Metal; `--backend cuda` or `wgpu` is an error.
+  `groth16 setup` refuses a circuit whose domain is 2^15 or larger against a ptau of
   exactly that power: there snarkjs hashes bytes past the end of the ptau's section 2,
   which snarkrs reproduces on BN254 only, so use a ptau one power larger. A native witness
   binary is BN254 only; use the wasm.
