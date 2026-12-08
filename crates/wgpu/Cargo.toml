@@ -138,6 +138,10 @@ wasm = [
 # The BLS12-381 browser exports (`bls12_381::wasm`), for the second wasm package. Off in the
 # BN254 one, so its page weight does not change.
 wasm-bls12-381 = ["wasm"]
+# `prove_trace`, `cpu_prove_trace` and `bls_prove_trace`, the page's `?trace=1`. Off in the
+# shipped packages: a trace pins stage 10's blinders to public constants, so its MSM and proof
+# rows are a function of the witness alone and confirm a guessed witness offline.
+debug-trace = ["wasm"]
 
 [dev-dependencies]
 # `prove_with_blinders`, for the tests that compare proofs bit for bit at pinned blinders.

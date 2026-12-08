@@ -629,6 +629,10 @@ pub async fn prove_h_only() -> Result<String, JsError> {
 /// readback and is why this is not the proving path. After, not before: the sequence of
 /// submits is itself one of the things under suspicion, and an extra one inserted in the
 /// middle of it changes the experiment.
+///
+/// Behind the `debug-trace` feature, off in the shipped package: the trace is a function of
+/// the witness with public blinders, so its MSM rows confirm a guessed witness offline.
+#[cfg(feature = "debug-trace")]
 #[wasm_bindgen]
 pub async fn prove_trace() -> Result<String, JsError> {
     let (circuit, witness) = claim("prove_trace")?;
@@ -640,6 +644,7 @@ pub async fn prove_trace() -> Result<String, JsError> {
     out
 }
 
+#[cfg(feature = "debug-trace")]
 async fn trace_inner(circuit: &WgpuCircuit, witness: &[Fr]) -> Result<String, JsError> {
     let mut t = StageTimings::default();
     let t0 = Instant::now();
@@ -674,6 +679,9 @@ async fn trace_inner(circuit: &WgpuCircuit, witness: &[Fr]) -> Result<String, Js
 /// CPU trace also disagrees with the laptop's, the fault is in the wasm field arithmetic on
 /// iOS and the GPU is a bystander. Every browser on iOS is WebKit, so there is no second
 /// engine there to ask instead.
+///
+/// Behind `debug-trace`, as [`prove_trace`] is.
+#[cfg(feature = "debug-trace")]
 #[wasm_bindgen]
 pub fn cpu_prove_trace() -> Result<String, JsError> {
     let (circuit, witness) = with_state(|s| {
@@ -704,6 +712,7 @@ pub fn cpu_prove_trace() -> Result<String, JsError> {
 /// `extra` is the window-sum log, appended after a blank line like the `h_chunk` block, or
 /// empty when the knob is off. Text only: the diff tools read the text, and the posted JSON
 /// rows stay the rows two backends share.
+#[cfg(feature = "debug-trace")]
 fn trace_json(trace: snarkrs_groth16::trace::Trace, started: Instant, extra: &str) -> String {
     let text = if extra.is_empty() {
         trace.to_text()

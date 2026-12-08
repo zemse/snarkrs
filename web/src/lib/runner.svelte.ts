@@ -165,6 +165,10 @@ export class Run {
   /// GPU block against `snarkrs trace --backend cpu` on a laptop and the first row that differs
   /// names the stage. The CPU block is the control that says whether to suspect the GPU at
   /// all: every browser on iOS is WebKit, so there is no second engine there to ask.
+  ///
+  /// Only a debugging build has the trace exports (`G16_WASM_DEBUG_TRACE=1 npm run wasm`),
+  /// because a trace reveals the witness to anyone who can guess it; on the deployed page
+  /// each row reports that instead. deploy.sh refuses such a build.
   private readonly traceMode = new URLSearchParams(q()).get('trace') === '1';
   /// `?mergebody=1` replaces the merge kernel with an immediate return, so the dispatch
   /// happens and none of its code runs. See `MERGE_BODY` in crates/wgpu/src/gen/points.rs.

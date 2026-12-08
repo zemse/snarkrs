@@ -38,6 +38,12 @@ vercel whoami >/dev/null 2>&1 || { echo "not logged in: run 'vercel login'" >&2;
 # Belt and braces on top of build-wasm.sh's own checks: the upload is only as good as what
 # is on disk at this moment.
 [ -f static/pkg/snarkrs_web_bg.wasm ] || { echo "static/pkg/snarkrs_web_bg.wasm is missing" >&2; exit 1; }
+# A debug-trace build (G16_WASM_DEBUG_TRACE=1) exports a trace that reveals the witness, so
+# it never ships. The glue names every export, which makes it the cheap place to look.
+if grep -qs -e prove_trace static/pkg/snarkrs_web.js static/pkg/bls12381/snarkrs_web.js; then
+  echo "static/pkg carries the debug-trace exports; rebuild without G16_WASM_DEBUG_TRACE" >&2
+  exit 1
+fi
 
 # --prod so the deployment takes the project's domain. A bare `vercel` makes a preview URL
 # with a random slug, which is not the thing anyone means by "deploy the site".

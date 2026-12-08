@@ -8,7 +8,7 @@
 //! snarkjs' `getCurveFromQ` reads), then calls `bls_create_prover`, `bls_alloc` +
 //! `bls_zkey_take` / `bls_wtns_take`, `bls_prepare` and `bls_prove`. `bls_selftest` runs the
 //! emitted field and point code against the CPU oracle on the live device, and
-//! `bls_prove_trace` returns the deterministic trace, which a laptop and a phone must agree
+//! `bls_prove_trace` (feature `debug-trace` only) returns the deterministic trace, which a laptop and a phone must agree
 //! on byte for byte. `bls_verify` checks a proof in snarkjs' shapes and `bls_unload` drops
 //! a circuit between circuits.
 
@@ -326,6 +326,9 @@ pub async fn bls_prove() -> Result<String, JsError> {
 
 /// The deterministic trace (H, the five MSMs separately, the proof at the trace's blinders)
 /// as text: the laptop and the phone must agree on it byte for byte.
+///
+/// Behind the `debug-trace` feature, off in the shipped package: see `crate::wasm::prove_trace`.
+#[cfg(feature = "debug-trace")]
 #[wasm_bindgen]
 pub async fn bls_prove_trace() -> Result<String, JsError> {
     let (c, w, _busy) = claim()?;

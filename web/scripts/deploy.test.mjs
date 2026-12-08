@@ -34,6 +34,9 @@ set -eu
 printf 'build\\n' >> "$EVENTS"
 mkdir -p static/pkg
 printf 'wasm' > static/pkg/snarkrs_web_bg.wasm
+if [ "\${TRACE_BUILD:-}" = 1 ]; then
+  printf 'export function prove_trace() {}\\n' > static/pkg/snarkrs_web.js
+fi
 if [ "\${DIRTY_DURING:-}" = build ]; then
   printf 'changed\\n' >> ../tracked.txt
 fi
@@ -123,6 +126,15 @@ for (const afterBuild of [false, true]) {
     assert.deepEqual(f.events(), afterBuild ? ['whoami', 'build'] : []);
   });
 }
+
+test('a package with the debug-trace exports is not deployed', (t) => {
+  const f = fixture(t);
+  f.env.TRACE_BUILD = '1';
+  const result = f.run();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /debug-trace exports/);
+  assert.deepEqual(f.events(), ['whoami', 'build']);
+});
 
 test('outside a repository fails before auth or build', (t) => {
   const f = fixture(t);

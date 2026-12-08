@@ -10,6 +10,10 @@ circuit with snarkjs, makes each prover verify the other's proof, and shows the 
 
 `npm run build` writes a fully static `build/` directory. There is no server side.
 
+`?trace=1` needs the trace exports, which the shipped packages leave out: a trace runs at
+public blinders and reveals the witness to anyone who can guess it. Build them in with
+`G16_WASM_DEBUG_TRACE=1 npm run wasm` for debugging only; `npm run deploy` refuses that build.
+
 The constant-work control is opt-in; variable work remains the default. It fixes
 scalar-dependent MSM sizing and removes zero/one fast paths, not all witness-dependent
 GPU work. Constant-work is not constant-time. Results retain the mode used for the run,

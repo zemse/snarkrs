@@ -33,6 +33,10 @@ snarkrs-wgpu = { workspace = true, features = ["wasm"] }
 # (`wasm-pack build crates/web -- --features bls12-381`). Off by default so the BN254
 # package the site ships today is byte for byte what it was.
 bls12-381 = ["snarkrs-wgpu/wasm-bls12-381"]
+# The trace exports, for `?trace=1` on a debugging build only
+# (`G16_WASM_DEBUG_TRACE=1 web/scripts/build-wasm.sh`). Never in a deployed package: a trace
+# uses public blinders, so it reveals what the witness is to anyone who can guess it.
+debug-trace = ["snarkrs-wgpu/debug-trace"]
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false

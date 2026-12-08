@@ -187,7 +187,9 @@ enum Cmd {
     /// Print a deterministic execution trace, to diff two machines.
     ///
     /// Debugging only. It pins stage 10's blinders, so it emits no proof.json: see
-    /// `snarkrs_groth16::trace`.
+    /// `snarkrs_groth16::trace`. With the blinders public the output is a function of the
+    /// witness alone and confirms any guess of it: trace test witnesses only, and never
+    /// share a trace of a real one.
     Trace {
         /// The proving key.
         #[arg(long, value_name = "FILE")]

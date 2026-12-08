@@ -35,9 +35,10 @@ type Wasm = {
   prove: (constantWork?: boolean) => Promise<string>;
   prove_h_only: () => Promise<string>;
   prove_msm_probe: (which: string) => Promise<string>;
-  prove_trace: () => Promise<string>;
+  /// `debug-trace` builds only (`G16_WASM_DEBUG_TRACE=1 npm run wasm`).
+  prove_trace?: () => Promise<string>;
   cpu_prepare: () => string;
-  cpu_prove_trace: () => string;
+  cpu_prove_trace?: () => string;
   set_reduce_tg: (tg: number) => void;
   set_msm_c: (c: number) => void;
   set_msm_stop_after: (n: number) => void;
@@ -65,7 +66,7 @@ type BlsWasm = {
   bls_wtns_take: (p: number, n: number) => void;
   bls_prepare: () => Promise<string>;
   bls_prove: () => Promise<string>;
-  bls_prove_trace: () => Promise<string>;
+  bls_prove_trace?: () => Promise<string>;
   bls_selftest: (random?: number) => Promise<string>;
   bls_verify: (vkey: string, pub: string, proof: string) => boolean;
   bls_unload: () => void;
@@ -86,6 +87,18 @@ let deviceProfile = 'auto';
 let curve: Curve = 'bn128';
 /// The raw zkey, kept only in trace mode. See the `load` handler.
 let traceZkey: Uint8Array | null = null;
+
+/// The trace exports exist only in a `debug-trace` build, because a trace runs at public
+/// blinders and reveals the witness to anyone who can guess it. Say so rather than fail on
+/// "is not a function".
+function noTrace(f: unknown) {
+  if (typeof f !== 'function') {
+    throw new Error(
+      'this prover was built without the trace exports; rebuild with ' +
+        'G16_WASM_DEBUG_TRACE=1 npm run wasm (never deploy that build)'
+    );
+  }
+}
 
 function w(): Wasm {
   if (!wasm || !ready) throw new Error('the prover worker is not initialised');
@@ -440,12 +453,13 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// blinders are fixed, so what comes back is diffable against another machine's and is not
   /// a proof anybody may publish.
   async trace() {
+    noTrace(curve === 'bls12381' ? bls().bls_prove_trace : w().prove_trace);
     if (curve === 'bls12381') {
       const t0 = performance.now();
-      const text = await bls().bls_prove_trace();
+      const text = await bls().bls_prove_trace!();
       return { backend: 'wgpu', total_us: (performance.now() - t0) * 1e3, text };
     }
-    return JSON.parse(await w().prove_trace());
+    return JSON.parse(await w().prove_trace!());
   },
 
   /// The CPU control, from the same witness in the same worker.
@@ -461,12 +475,13 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
           '`snarkrs trace --backend cpu`'
       );
     }
+    noTrace(w().cpu_prove_trace);
     if (!traceZkey) throw new Error('cpu_trace needs load({ keepZkey: true }) first');
     const ptr = w().zkey_alloc(traceZkey.length);
     new Uint8Array(w().wasm_memory().buffer, ptr, traceZkey.length).set(traceZkey);
     w().zkey_take(ptr, traceZkey.length);
     JSON.parse(w().cpu_prepare());
-    return JSON.parse(w().cpu_prove_trace());
+    return JSON.parse(w().cpu_prove_trace!());
   },
 
   /// The GPU known-answer battery, plus whatever the browser's WGSL compiler said about the

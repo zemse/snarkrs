@@ -20,10 +20,22 @@ command -v wasm-opt  >/dev/null || { echo "wasm-opt is not installed (brew insta
 want="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/[",]/,""); print $3; exit}' "$root/Cargo.lock")"
 echo "wasm-bindgen in Cargo.lock: $want"
 
+# G16_WASM_DEBUG_TRACE=1 adds the `debug-trace` exports the page's `?trace=1` calls, to both
+# packages. Debugging builds only: a trace runs at public blinders and reveals the witness to
+# anyone who can guess it, so deploy.sh refuses a package that carries them.
+trace_features=()
+if [ "${G16_WASM_DEBUG_TRACE:-}" = 1 ]; then
+  echo "debug-trace: building WITH the trace exports; do not deploy this package"
+  trace_features=(debug-trace)
+fi
+join_features() { local IFS=,; echo "$*"; }
+
 # wasm-pack's own wasm-opt is off in crates/web/Cargo.toml so the size before
 # optimisation survives to be measured.
+bn_args=()
+[ "${#trace_features[@]}" -eq 0 ] || bn_args=(-- --features debug-trace)
 ( cd "$root" && wasm-pack build crates/web --target web --release \
-    --out-dir pkg --out-name snarkrs_web )
+    --out-dir pkg --out-name snarkrs_web ${bn_args[@]+"${bn_args[@]}"} )
 
 raw="$root/target/wasm32-unknown-unknown/release/snarkrs_web.wasm"
 bg="$root/crates/web/pkg/snarkrs_web_bg.wasm"
@@ -70,7 +82,8 @@ printf 'after wasm-opt -O     %10d bytes   budget is 3800000\n' "$after"
 # exports plus the `bls_*` ones. The worker fetches it only when a BLS12-381 key arrives.
 # Built second, so the BN254 build above is the one the skew check and the budget describe.
 ( cd "$root" && wasm-pack build crates/web --target web --release \
-    --out-dir pkg-bls12381 --out-name snarkrs_web -- --features bls12-381 )
+    --out-dir pkg-bls12381 --out-name snarkrs_web -- \
+    --features "$(join_features bls12-381 ${trace_features[@]+"${trace_features[@]}"})" )
 bls_bg="$root/crates/web/pkg-bls12381/snarkrs_web_bg.wasm"
 bls_before="$(wc -c < "$bls_bg")"
 wasm-opt -O -o "$bls_bg.opt" "$bls_bg"

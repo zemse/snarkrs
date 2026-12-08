@@ -6,6 +6,14 @@
 //! `trace` in their name, return a `Trace` rather than a `Proof`, and the CLI's `trace`
 //! subcommand refuses to write a `proof.json`.
 //!
+//! **A trace reveals the witness to anyone who can guess it.** With the blinders public, every
+//! MSM row and the proof are a function of the witness alone, so a guess is confirmed by
+//! recomputing `msm_a_g1`. Trace only test witnesses, and never share a trace of a real one.
+//! There is no digest of the whole witness here for that reason: it was the cheapest oracle of
+//! all and no comparison needed it, since `witness_len`, `public_digest` and the MSM rows
+//! already tell two different witnesses apart. The browser exports are behind
+//! `snarkrs-wgpu`'s `debug-trace` feature, off in the shipped packages.
+//!
 //! # What it is for
 //!
 //! An iPhone runs the WebGPU backend to completion and produces a proof snarkjs rejects,
@@ -139,10 +147,6 @@ impl Trace {
             Row {
                 name: "witness_len",
                 value: witness.len().to_string(),
-            },
-            Row {
-                name: "witness_digest",
-                value: hex64(digest_fr(witness)),
             },
             Row {
                 name: "public_digest",
@@ -391,5 +395,31 @@ mod tests {
     fn an_h_chunk_only_difference_names_the_chunk() {
         let d = diff(&trace("4", vec![1, 2]), &trace("4", vec![1, 3]));
         assert_eq!(d, vec![("h_chunk[01]".to_string(), hex64(2), hex64(3))]);
+    }
+
+    /// Two witnesses that differ only in a private wire give the same shape block: nothing in
+    /// it digests the private part, which would confirm a guess of it for the cost of a hash.
+    #[test]
+    fn the_shape_block_carries_no_private_witness_digest() {
+        use ark_ec::{AffineRepr, CurveGroup};
+        let m = MsmOutputsOf::<Bn254> {
+            a_g1: G1Affine::generator().into_group(),
+            b_g2: G2Affine::generator().into_group(),
+            b_g1: G1Affine::generator().into_group(),
+            l_g1: G1Affine::generator().into_group(),
+            h_g1: G1Affine::generator().into_group(),
+        };
+        let proof = ProofOf::<Bn254> {
+            a: m.a_g1.into_affine(),
+            b: m.b_g2.into_affine(),
+            c: m.l_g1.into_affine(),
+        };
+        let shape = |private: u64| {
+            let w = [Fr::from(1u64), Fr::from(7u64), Fr::from(private)];
+            Trace::build::<Bn254>("test", 3, 1, 4, &w, None, &m, &proof).shape
+        };
+        let (a, b) = (shape(11), shape(12));
+        assert!(a.iter().all(|r| r.name != "witness_digest"));
+        assert!(a.iter().zip(&b).all(|(x, y)| x.value == y.value));
     }
 }
