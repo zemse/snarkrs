@@ -24,7 +24,7 @@ use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Affine, G2Affine};
 use snarkrs_field::{BigInteger, DomainOf, Field, One, PrimeField};
 use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group as EmitGroup, Options};
 use snarkrs_gpu_layout::bls12_381::{
-    PackedFq, PackedG1Affine, PackedG1Xyzz, PackedG2Affine, PackedG2Xyzz,
+    PackedFq, PackedFq2, PackedG1Affine, PackedG1Xyzz, PackedG2Affine, PackedG2Xyzz,
 };
 use snarkrs_groth16::ProveError;
 
@@ -93,20 +93,61 @@ struct CerParams {
 }
 const _: () = assert!(core::mem::size_of::<CerParams>() == 32);
 
-/// A scalar as the kernels read it: its GLV halves, `k1` then `k2`, as little-endian words.
+/// A scalar as the kernels read it: the group's [`BatchCurve::split`], little-endian
+/// words. On G1 two 128-bit GLV halves, four words each; on G2 four base-z digits below
+/// 2^64, two words each, their signs implied (the odd ones negated).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct Split([u32; 8]);
 
 impl Split {
-    fn of(k: &Fr) -> Self {
-        let (k1, k2) = snarkrs_msm::bls12_381::glv::split(&k.into_bigint().0);
+    fn of<G: BatchCurve>(k: &Fr) -> Self {
+        let parts = G::split(k);
+        let per = 8 / G::DIMS;
         let mut w = [0u32; 8];
-        for i in 0..4 {
-            w[i] = (k1 >> (32 * i)) as u32;
-            w[4 + i] = (k2 >> (32 * i)) as u32;
+        for (d, (v, neg)) in parts.iter().take(G::DIMS).enumerate() {
+            debug_assert_eq!(
+                *neg,
+                G::DIMS == 4 && d % 2 == 1,
+                "the sign the kernel implies"
+            );
+            for i in 0..per {
+                w[per * d + i] = (v >> (32 * i)) as u32;
+            }
         }
         Split(w)
+    }
+}
+
+/// Mirrors `BlsCerConsts` in ceremony.metal: G1's GLV `beta`, and `psi`'s `cx` (of
+/// `cx u`) and `cy` on G2.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CerConsts {
+    beta: PackedFq,
+    cx: PackedFq,
+    cy: PackedFq2,
+}
+const _: () = assert!(core::mem::size_of::<CerConsts>() == 192);
+
+// SAFETY: three packed field elements, all `u32` words, no padding (asserted above), and
+// every bit pattern is a value.
+unsafe impl crate::layout::Packed for CerConsts {}
+
+impl CerConsts {
+    fn new() -> Self {
+        // psi(u, 1) = (conj(u) cx u, cy) = (cx, cy).
+        let u = RawFq2 {
+            c0: RawFq::ZERO,
+            c1: RawFq::ONE,
+        };
+        let [x, y] = snarkrs_field::bls12_381::point::psi([u, RawFq2::ONE]);
+        debug_assert!(x.c1.is_zero());
+        CerConsts {
+            beta: PackedFq::from_raw(&g1::Config::glv_beta()),
+            cx: PackedFq::from_raw(&x.c0),
+            cy: PackedFq2::from_raw(&y),
+        }
     }
 }
 
@@ -189,8 +230,8 @@ pub struct BlsMetalCeremony {
     seal: Seal,
     mul: [ComputePipelineState; 2],
     pass: [ComputePipelineState; 2],
-    /// The GLV `beta` of each group, packed: the endomorphism multiplies `x` by it.
-    beta: [Buffer; 2],
+    /// The endomorphisms' constants, [`CerConsts`].
+    consts: Buffer,
     min_block: usize,
     /// Fewer points than this are scaled, and fewer terms than this summed, on the CPU.
     min_points: usize,
@@ -222,16 +263,12 @@ impl BlsMetalCeremony {
             let f = mtl::function(&library, name).map_err(|e| bad(format!("{name}: {e}")))?;
             mtl::pipeline(&device, &f).map_err(|e| bad(format!("pipeline {name}: {e}")))
         };
-        let beta = |b: PackedFq| crate::enc::buffer(&device, core::slice::from_ref(&b));
         Ok(Self {
             queue: Queue::new(&device),
             seal: Seal::new(&device, &library)?,
             mul: [pso("bls_cer_mul_g1")?, pso("bls_cer_mul_g2")?],
             pass: [pso("bls_cer_pass_g1")?, pso("bls_cer_pass_g2")?],
-            beta: [
-                beta(PackedFq::from_raw(&g1::Config::glv_beta()))?,
-                beta(PackedFq::from_raw(&g2::Config::glv_beta().c0))?,
-            ],
+            consts: crate::enc::buffer(&device, &[CerConsts::new()])?,
             min_block: env_usize("G16_BLS_METAL_FFT_MIN_BLOCK", MIN_BLOCK),
             min_points: env_usize("G16_BLS_METAL_MIN_POINTS", MIN_POINTS),
             msm: OnceLock::new(),
@@ -291,7 +328,7 @@ impl BlsMetalCeremony {
             return Ok(Vec::new());
         }
         let pts = self.packed(points, G::pack_affine)?;
-        let ks = self.packed(scalars, Split::of)?;
+        let ks = self.packed(scalars, Split::of::<G>)?;
         let out = crate::alloc::shared(
             &self.device,
             crate::alloc::bytes(&[n, core::mem::size_of::<G::X>()])?,
@@ -314,7 +351,7 @@ impl BlsMetalCeremony {
                         ..CerParams::default()
                     };
                     set_params(&enc, 3, &p);
-                    mtl::set_buffer(&enc, 4, &self.beta[G::INDEX], 0);
+                    mtl::set_buffer(&enc, 4, &self.consts, 0);
                     crate::enc::dispatch_1d(&enc, &self.mul[G::INDEX], len, 64);
                     sub.cut();
                     first += len;
@@ -365,7 +402,7 @@ impl BlsMetalCeremony {
         }
         let domain = DomainOf::<Bls12_381>::new(n).map_err(|e| bad(e.to_string()))?;
         let (table, offsets) = twiddles(domain.group_gen_inv(), domain.size_inv(), bits);
-        let ks = self.packed(&table, Split::of)?;
+        let ks = self.packed(&table, Split::of::<G>)?;
         let xbytes = crate::alloc::bytes(&[n, core::mem::size_of::<G::X>()])?;
         let bufs = [
             crate::alloc::shared(&self.device, xbytes)?,
@@ -416,7 +453,7 @@ impl BlsMetalCeremony {
                             pad: [0; 3],
                         };
                         set_params(&enc, 3, &p);
-                        mtl::set_buffer(&enc, 4, &self.beta[G::INDEX], 0);
+                        mtl::set_buffer(&enc, 4, &self.consts, 0);
                         crate::enc::dispatch_1d(&enc, &self.pass[G::INDEX], len, 64);
                         sub.cut();
                         first += len;
