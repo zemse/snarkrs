@@ -9,25 +9,63 @@
 # proofs verify, threads agree), then on every artifact the CLI's `groth16 prove --backend
 # cuda --fallback false`, verified by the CLI, and `trace --backend cuda` against
 # `--backend cpu`. The proofs stay in out/cli/ for snarkjs to verify after retrieval.
-# `--ab` adds the interleaved warm A/B (bls-cuda, bls-cpu, bn254-cuda).
+# The tests also prove gnark keys (gnark_bls12_381_gpu: gnark's toy and circom keys converted
+# to gnark's, rows path equal to bls-cpu, proofs through bin/gnark-verifier when shipped, kept
+# in out-bls/gnark/ for a Go verify elsewhere) and run the ceremony on the device
+# (bls12_381_cuda: both seams against the CPU engine, prepare, convert, setup and zkey verify
+# byte for byte; ptau/bls12381_local_18.ptau for setup).
+# `--ab` adds the interleaved warm A/B (bls-cuda, bls-cpu, bn254-cuda). `--cer-ab=P` adds the
+# CLI's ceremony A/B at power P, cpu against cuda in alternating order (new and contribute on
+# the CPU, then prepare phase2, setup of the circuits that fit and zkey verify r1cs, outputs
+# compared with cmp); `--auto-ab` the one-proof-per-process CLI times, cpu against cuda, that
+# set BLS_CUDA_AUTO_MIN_POINTS, and what `--backend auto` picks.
 #
-# usage: cuda-bls-guest.sh [--ab] [--ab-only]
+# usage: cuda-bls-guest.sh [--ab] [--ab-only] [--no-tests] [--cer-ab=P]... [--auto-ab]
 set -uo pipefail
 cd "$(dirname "$0")"
 HERE=$(pwd)
 export G16_BLS_ARTIFACTS=$HERE/artifacts-bls12381 G16_ARTIFACTS=$HERE/artifacts RUST_BACKTRACE=1
+export G16_GNARK_HARNESS=$HERE/gnark
 BIN=$HERE/bin
 OUT=$HERE/out-bls
-AB=0 TESTS=1
+AB=0 TESTS=1 AUTO=0 CER=()
 for a in "$@"; do
   case "$a" in
     --ab) AB=1 ;;
     --ab-only) AB=1 TESTS=0 ;;
-    *) echo "usage: cuda-bls-guest.sh [--ab] [--ab-only]" >&2; exit 2 ;;
+    --no-tests) TESTS=0 ;;
+    --cer-ab=*) CER+=("${a#--cer-ab=}") ;;
+    --auto-ab) AUTO=1 ;;
+    *) echo "usage: cuda-bls-guest.sh [--ab] [--ab-only] [--no-tests] [--cer-ab=P]... [--auto-ab]" >&2
+       exit 2 ;;
   esac
 done
 mkdir -p "$OUT"
 FAILED=()
+
+# The Rust tests call `go version` and `go run . [-curve C] verify ...`; with the verifier
+# shipped prebuilt, those go to it, never to a compiler or a module download.
+if [[ -x "$BIN/gnark-verifier" ]]; then
+  mkdir -p "$OUT/oracle"
+  cat > "$OUT/oracle/go" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# == 1 && $1 == version ]]; then
+  echo "gnark prebuilt verifier adapter"
+elif [[ $# -ge 6 && $1 == run && $2 == . ]]; then
+  shift 2
+  "$G16_GNARK_VERIFIER" "$@"
+  touch "$G16_GNARK_VERIFIED"
+else
+  echo "unsupported gnark harness invocation: $*" >&2
+  exit 2
+fi
+SH
+  chmod +x "$OUT/oracle/go"
+  export PATH="$OUT/oracle:$PATH"
+  export G16_GNARK_VERIFIER="$BIN/gnark-verifier" G16_GNARK_VERIFIED="$OUT/gnark-verified"
+  rm -f "$G16_GNARK_VERIFIED"
+fi
 
 log() { echo; echo "=== $* ($(date -u +%H:%M:%SZ))"; }
 
@@ -50,6 +88,17 @@ if (( TESTS )); then
   step bls-lib 30 env G16_REQUIRE_TESTS=1 G16_CUDA_TIME=1 G16_CUDA_PREPARE=1 "$BIN/lib" \
     --test-threads=1 --nocapture bls12_381::
   step bls-gpu 30 env G16_REQUIRE_TESTS=1 "$BIN/bls12_381_gpu" --test-threads=1 --nocapture
+  step bls-gnark 40 env G16_REQUIRE_TESTS=1 G16_GNARK_OUT="$OUT/gnark" \
+    G16_BLS_GNARK_CASES="${GNARK_CASES:-tiny_mul,js_1x1_d8,js_2x2_d16,js_8x8_d32}" \
+    "$BIN/gnark_bls12_381_gpu" --test-threads=1 --nocapture
+  if [[ -x "$BIN/gnark-verifier" ]]; then
+    [[ -f "$G16_GNARK_VERIFIED" ]] || FAILED+=("gnark-oracle-not-run")
+  fi
+  step bls-ceremony 60 env G16_REQUIRE_TESTS=1 G16_CUDA_TIME=1 \
+    G16_BLS_PTAU="$HERE/ptau/bls12381_local_18.ptau" G16_BLS_CER_POWER="${CER_POWER:-12}" \
+    "$BIN/bls12_381_cuda" --test-threads=1 --nocapture
+  grep -E "^prepare at|: setup cuda|blocks agree|bls-cuda ceremony" "$OUT/bls-ceremony.txt" \
+    | sed 's/^/  /'
 
   log "cli"
   mkdir -p "$OUT/cli"
@@ -90,6 +139,94 @@ if (( AB )); then
   step ab 60 env ROUNDS="${ROUNDS:-6}" REPS="${REPS:-3}" "$BIN/bls_cuda_ab" \
     js_2x2_d16 js_8x8_d32 js_16x16_d32
   sed -n '/rounds/,$p' "$OUT/ab.txt" | grep -vE "^\s*$" | sed 's/^/  /'
+fi
+
+# Prints the seconds one command took, its output kept in $OUT/<tag>.txt, and returns its
+# status: called as `t=$(timed tag cmd...) || FAILED+=(tag)`, since a subshell cannot append.
+timed() {
+  local tag=$1 t0 rc
+  shift
+  t0=$(date +%s.%N)
+  "$@" > "$OUT/$tag.txt" 2>&1
+  rc=$?
+  awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f\n", b - a }'
+  return $rc
+}
+
+for P in ${CER[@]+"${CER[@]}"}; do
+  log "ceremony A/B at power $P"
+  W=$OUT/cer$P
+  rm -rf "$W"; mkdir -p "$W"
+  t=$(timed "cer$P-new" "$BIN/snarkrs" powersoftau new bls12381 "$P" "$W/new.ptau") \
+    || FAILED+=("cer$P-new")
+  t=$(timed "cer$P-contribute" "$BIN/snarkrs" powersoftau contribute "$W/new.ptau" \
+    "$W/c1.ptau" -e=hp11) || FAILED+=("cer$P-contribute")
+  echo "  contribute (cpu): $t s"
+  circuits=()
+  for c in tiny_mul js_1x1_d8 js_2x2_d16 js_8x8_d32 js_16x16_d32; do
+    d=$(sed -n "s/^$c,[0-9]*,\([0-9]*\)$/\1/p" "$G16_BLS_ARTIFACTS/manifest.csv")
+    [[ -n "$d" && -f "$G16_BLS_ARTIFACTS/$c/circuit.r1cs" ]] && (( d <= P )) && circuits+=("$c")
+  done
+  for r in $(seq 1 "${CER_ROUNDS:-3}"); do
+    order="cpu cuda"
+    (( r % 2 == 0 )) && order="cuda cpu"
+    for b in $order; do
+      t=$(timed "cer$P-prepare-$b-$r" "$BIN/snarkrs" powersoftau prepare phase2 "$W/c1.ptau" \
+        "$W/p-$b.ptau" --backend "$b") || FAILED+=("cer$P-prepare-$b-$r")
+      echo "  round $r prepare $b: $t s"
+      for c in "${circuits[@]}"; do
+        t=$(timed "cer$P-setup-$c-$b-$r" "$BIN/snarkrs" groth16 setup \
+          "$G16_BLS_ARTIFACTS/$c/circuit.r1cs" "$W/p-$b.ptau" "$W/$c-$b.zkey" --backend "$b") \
+          || FAILED+=("cer$P-setup-$c-$b-$r")
+        echo "  round $r setup $c $b: $t s"
+      done
+    done
+    cmp "$W/p-cpu.ptau" "$W/p-cuda.ptau" && echo "  round $r: prepared ptau identical" \
+      || FAILED+=("cer$P-prepare-differs")
+    for c in "${circuits[@]}"; do
+      cmp "$W/$c-cpu.zkey" "$W/$c-cuda.zkey" || FAILED+=("cer$P-setup-$c-differs")
+    done
+  done
+  # convert re-derives section 12 of a prepared ptau.
+  t=$(timed "cer$P-convert-cuda" "$BIN/snarkrs" powersoftau convert "$W/p-cpu.ptau" \
+    "$W/conv-cuda.ptau" --backend cuda) || FAILED+=("cer$P-convert-cuda")
+  t2=$(timed "cer$P-convert-cpu" "$BIN/snarkrs" powersoftau convert "$W/p-cpu.ptau" \
+    "$W/conv-cpu.ptau" --backend cpu) || FAILED+=("cer$P-convert-cpu")
+  echo "  convert cuda $t s, cpu $t2 s"
+  cmp "$W/conv-cpu.ptau" "$W/conv-cuda.ptau" || FAILED+=("cer$P-convert-differs")
+  # verify refuses a key with no contribution, so the cuda key gets one first.
+  for c in "${circuits[@]}"; do
+    t=$(timed "cer$P-zcontribute-$c" "$BIN/snarkrs" zkey contribute "$W/$c-cuda.zkey" \
+      "$W/$c-z1.zkey" -e=hp11) || FAILED+=("cer$P-zcontribute-$c")
+    for b in cpu cuda; do
+      t=$(timed "cer$P-zverify-$c-$b" "$BIN/snarkrs" zkey verify r1cs \
+        "$G16_BLS_ARTIFACTS/$c/circuit.r1cs" "$W/p-cpu.ptau" "$W/$c-z1.zkey" --backend "$b") \
+        || FAILED+=("cer$P-zverify-$c-$b")
+      echo "  zkey verify r1cs $c $b: $t s"
+    done
+  done
+  rm -f "$W"/*.ptau
+done
+
+if (( AUTO )); then
+  log "auto A/B: one proof per process"
+  mkdir -p "$OUT/auto"
+  for r in $(seq 1 "${AUTO_ROUNDS:-5}"); do
+    for c in tiny_mul js_1x1_d8 js_2x2_d16 js_8x8_d32 js_16x16_d32; do
+      d=$G16_BLS_ARTIFACTS/$c
+      [[ -f "$d/circuit.zkey" ]] || continue
+      order="cpu cuda auto"
+      (( r % 2 == 0 )) && order="auto cuda cpu"
+      line="  round $r $c:"
+      for b in $order; do
+        t=$(timed "auto-$c-$b-$r" "$BIN/snarkrs" groth16 prove "$d/circuit.zkey" \
+          "$d/circuit.wtns" "$OUT/auto/$c.$b.proof.json" "$OUT/auto/$c.$b.public.json" \
+          --backend "$b" --fallback false -v) || FAILED+=("auto-$c-$b-$r")
+        line+=" $b $t"
+      done
+      echo "$line $(grep -o 'backend auto: [a-z]*' "$OUT/auto-$c-auto-$r.txt" | tail -1)"
+    done
+  done
 fi
 
 log "result"
