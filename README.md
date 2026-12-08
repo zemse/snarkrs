@@ -248,6 +248,7 @@ three interleaved rounds:
 | --- | --- | ---: | ---: |
 | `ptau prepare phase2` | power 16 | 253 | 23.2 |
 | `ptau convert` | power 16 | 47.2 | 3.3 |
+| `ptau prepare phase2` | power 20 | about 5,000 (2^16's time scaled by n log n, not run) | 414 |
 | `groth16 setup` js_2x2_d16 | power 16 ptau | 5.4-5.5 | 5.6-5.7 |
 | `zkey verify r1cs` js_2x2_d16 | power 16 ptau | 5.7 | 6.0 |
 
