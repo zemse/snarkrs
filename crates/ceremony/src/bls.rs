@@ -725,29 +725,85 @@ where
     let in_subgroup = first_outside(&points).is_none();
     points.resize(top, Affine::identity());
     out.start_section(to)?;
-    // The blocks up to CONCURRENT_MAX run side by side, so the passes of the small ones
-    // fill the threads a large one leaves idle at its pass barriers; the larger ones have
-    // threads enough alone and go one at a time, keeping the resident set near the top
-    // block's.
-    let below = (fft.min_block().max(1) - 1)
-        .checked_ilog2()
-        .map_or(0, |b| b as usize + 1);
-    let together = (last as usize + 1)
-        .min(CONCURRENT_MAX.trailing_zeros() as usize + 1)
-        .min(below);
+    let split = cpu_blocks(
+        last as usize,
+        fft.min_block(),
+        G::Config::accel_cpu_rate(fft),
+    );
+    // The CPU's blocks up to CONCURRENT_MAX run side by side, so the passes of the small
+    // ones fill the threads a large one leaves idle at its pass barriers; the larger ones
+    // have threads enough alone and go one at a time, keeping the resident set near the top
+    // block's. The engine's run beside them, one at a time.
+    let together = split.min(CONCURRENT_MAX.trailing_zeros() as usize + 1);
     let cpu = &BlsCeremony;
-    let small: Vec<Vec<Affine<G::Config>>> = (0..together)
-        .into_par_iter()
-        .map(|p| transform::<G::Config>(cpu, &points[..1usize << p], in_subgroup))
-        .collect::<Result<_, _>>()?;
-    for block in small {
+    let host = || -> Result<Vec<Vec<Affine<G::Config>>>, CeremonyError> {
+        (0..together)
+            .into_par_iter()
+            .map(|p| transform::<G::Config>(cpu, &points[..1usize << p], in_subgroup))
+            .collect()
+    };
+    // The CPU's blocks past the concurrent ones, then the engine's, are written as each
+    // comes, so the resident set stays near the top block's; the engine's first block
+    // runs beside the CPU's set and waits for it.
+    let mut rest = together..=last as usize;
+    let first = if split <= last as usize {
+        let (small, first) = rayon::join(host, || {
+            transform::<G::Config>(fft, &points[..1usize << split], in_subgroup)
+        });
+        for block in small? {
+            G::write_slice(out, &block)?;
+        }
+        for p in together..split {
+            let block = transform::<G::Config>(cpu, &points[..1usize << p], in_subgroup)?;
+            G::write_slice(out, &block)?;
+        }
+        rest = split + 1..=last as usize;
+        Some(first?)
+    } else {
+        for block in host()? {
+            G::write_slice(out, &block)?;
+        }
+        None
+    };
+    if let Some(block) = first {
         G::write_slice(out, &block)?;
     }
-    for p in together..=last as usize {
-        let block = transform::<G::Config>(fft, &points[..1usize << p], in_subgroup)?;
+    for p in rest {
+        let engine = if p < split {
+            cpu as &dyn BlsGroupFft
+        } else {
+            fft
+        };
+        let block = transform::<G::Config>(engine, &points[..1usize << p], in_subgroup)?;
         G::write_slice(out, &block)?;
     }
     out.end_section()
+}
+
+/// How many of a section's blocks, `2^0 .. 2^last`, the CPU transforms: every one below
+/// `min_block`, and then, with the CPU `rate` permille of the engine's throughput, the
+/// smallest ones until the two would finish together (a block of `2^p` costs `p 2^p`).
+fn cpu_blocks(last: usize, min_block: usize, rate: usize) -> usize {
+    let below = (min_block.max(1) - 1)
+        .checked_ilog2()
+        .map_or(0, |b| b as usize + 1)
+        .min(last + 1);
+    if rate == 0 || below > last {
+        return below;
+    }
+    let cost = |p: usize| (p.max(1) as u128) << p;
+    let total: u128 = (0..=last).map(cost).sum();
+    let mut best = (below, u128::MAX);
+    let mut cpu: u128 = (0..below).map(cost).sum();
+    for k in below..=last {
+        // The CPU's time in the engine's units, against the engine's own.
+        let t = (cpu * 1000 / rate as u128).max(total - cpu);
+        if t < best.1 {
+            best = (k, t);
+        }
+        cpu += cost(k);
+    }
+    best.0
 }
 
 // ---------------------------------------------------------------------------
@@ -955,6 +1011,21 @@ mod tests {
     use super::*;
     use snarkrs_field::bls12_381::{g2, G2Projective};
     use snarkrs_field::{AffineRepr, CurveGroup, PrimeGroup};
+
+    /// The split of a section's blocks: the CPU engine keeps them all, a device without a
+    /// rate takes everything from its smallest block, and with a rate the CPU stops where
+    /// the two times cross.
+    #[test]
+    fn cpu_blocks_balance_the_two_sides() {
+        assert_eq!(cpu_blocks(20, usize::MAX, 0), 21);
+        assert_eq!(cpu_blocks(20, 1 << 10, 0), 10);
+        assert_eq!(cpu_blocks(5, 1 << 10, 500), 6);
+        // Equal rates: the top block is about half the work, so the CPU takes the rest.
+        assert_eq!(cpu_blocks(20, 1 << 10, 1000), 20);
+        // A CPU a third as fast takes about a quarter: everything below the top two.
+        assert_eq!(cpu_blocks(20, 1 << 10, 333), 19);
+        assert!(cpu_blocks(20, 1 << 10, 50) < 19);
+    }
 
     /// Against the plain-arkworks transform at every size up to 2^9 on G1 and 2^6 on G2,
     /// with the point at infinity, repeated and negated inputs among them.

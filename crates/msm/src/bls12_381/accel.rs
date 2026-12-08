@@ -54,6 +54,18 @@ pub trait BlsGroupFft: Send + Sync {
         usize::MAX
     }
 
+    /// The CPU's throughput on a G1 block against this engine's, permille. The ceremony
+    /// then gives the CPU a section's smaller blocks beside the engine's larger ones, as
+    /// many as finish by the time the engine does. 0, the default, gives it only those
+    /// below [`Self::min_block`].
+    fn cpu_rate_g1(&self) -> usize {
+        0
+    }
+    /// [`Self::cpu_rate_g1`] on G2.
+    fn cpu_rate_g2(&self) -> usize {
+        0
+    }
+
     fn lagrange_g1(&self, points: &[G1Affine]) -> Result<Vec<G1Affine>, AccelError>;
     fn lagrange_g2(&self, points: &[G2Affine]) -> Result<Vec<G2Affine>, AccelError>;
 }
@@ -117,6 +129,8 @@ pub trait BlsAccelGroup: BatchCurve {
         fft: &dyn BlsGroupFft,
         points: &[Affine<Self>],
     ) -> Result<Vec<Affine<Self>>, AccelError>;
+    /// [`BlsGroupFft::cpu_rate_g1`] or `_g2`.
+    fn accel_cpu_rate(fft: &dyn BlsGroupFft) -> usize;
     fn accel_apply_key(
         key: &dyn BlsKeyScale,
         points: &mut [Affine<Self>],
@@ -154,6 +168,9 @@ impl BlsAccelGroup for g1::Config {
     ) -> Result<Vec<G1Affine>, AccelError> {
         fft.lagrange_g1(points)
     }
+    fn accel_cpu_rate(fft: &dyn BlsGroupFft) -> usize {
+        fft.cpu_rate_g1()
+    }
     fn accel_apply_key(
         key: &dyn BlsKeyScale,
         points: &mut [G1Affine],
@@ -188,6 +205,9 @@ impl BlsAccelGroup for g2::Config {
         points: &[G2Affine],
     ) -> Result<Vec<G2Affine>, AccelError> {
         fft.lagrange_g2(points)
+    }
+    fn accel_cpu_rate(fft: &dyn BlsGroupFft) -> usize {
+        fft.cpu_rate_g2()
     }
     fn accel_apply_key(
         key: &dyn BlsKeyScale,
