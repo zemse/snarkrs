@@ -25,12 +25,12 @@ use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ff::{FftField, Field, One, PrimeField, Zero};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz, GLV_LAMBDA};
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2};
+use snarkrs_field::bls12_381::raw::{BlsField, RawFq};
 use snarkrs_field::bls12_381::{g1, g2, subgroup, Bls12_381, Fr, G1Projective};
 use snarkrs_field::DomainOf;
-use snarkrs_msm::bls12_381::accel::check_ends;
+use snarkrs_msm::bls12_381::accel::cpu_mul_sums;
 use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, Pt};
-use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsm};
+use snarkrs_msm::bls12_381::{BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 use snarkrs_msm::AccelError;
 
 use crate::ptau::{PtauOf, S_TAU_G1};
@@ -39,7 +39,9 @@ use crate::write::BinFileWriter;
 use crate::{CeremonyError, Group};
 use std::ops::Range;
 
-/// The CPU engine of BLS12-381, behind all three seams of [`crate::CeremonyCurve`].
+/// The CPU engine of BLS12-381, behind all three seams of [`crate::CeremonyCurve`]. Its
+/// thresholds are the defaults, so the ceremony never sends it anything and runs this
+/// module's own CPU paths instead; the trait methods are those paths for a direct caller.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BlsCeremony;
 
@@ -76,10 +78,6 @@ impl BlsGroupFft for BlsCeremony {
     fn name(&self) -> &'static str {
         Self::NAME
     }
-    /// Every block up to [`CONCURRENT_MAX`] goes to [`prepare_section`]'s concurrent set.
-    fn min_block(&self) -> usize {
-        2 * CONCURRENT_MAX
-    }
     fn lagrange_g1(
         &self,
         points: &[Affine<g1::Config>],
@@ -94,7 +92,7 @@ impl BlsGroupFft for BlsCeremony {
     }
 }
 
-impl BlsMsm for BlsCeremony {
+impl BlsMsmBackend for BlsCeremony {
     fn name(&self) -> &'static str {
         Self::NAME
     }
@@ -112,144 +110,6 @@ impl BlsMsm for BlsCeremony {
     ) -> Result<Projective<g2::Config>, AccelError> {
         Ok(snarkrs_msm::bls12_381::msm_affine(bases, scalars))
     }
-    fn mul_sums_g1(
-        &self,
-        points: &[Affine<g1::Config>],
-        scalars: &[Fr],
-        ends: &[usize],
-    ) -> Result<Vec<Affine<g1::Config>>, AccelError> {
-        cpu_mul_sums("mul_sums_g1", points, scalars, ends)
-    }
-    fn mul_sums_g2(
-        &self,
-        points: &[Affine<g2::Config>],
-        scalars: &[Fr],
-        ends: &[usize],
-    ) -> Result<Vec<Affine<g2::Config>>, AccelError> {
-        cpu_mul_sums("mul_sums_g2", points, scalars, ends)
-    }
-}
-
-/// The two groups as the engines see them: which trait method each seam calls.
-pub trait BlsGroup: BatchCurve {
-    fn apply_key_on(
-        key: &dyn BlsKeyScale,
-        points: &mut [Affine<Self>],
-        first: Fr,
-        inc: Fr,
-    ) -> Result<(), AccelError>;
-    fn lagrange_on(
-        fft: &dyn BlsGroupFft,
-        points: &[Affine<Self>],
-    ) -> Result<Vec<Affine<Self>>, AccelError>;
-    fn msm_on(
-        msm: &dyn BlsMsm,
-        bases: &[Affine<Self>],
-        scalars: &[Fr],
-    ) -> Result<Projective<Self>, AccelError>;
-    fn mul_sums_on(
-        msm: &dyn BlsMsm,
-        points: &[Affine<Self>],
-        scalars: &[Fr],
-        ends: &[usize],
-    ) -> Result<Vec<Affine<Self>>, AccelError>;
-    /// `f` on this thread's ladder state for the group.
-    fn with_state<R>(f: impl FnOnce(&mut BatchState<Self::F>) -> R) -> R;
-}
-
-impl BlsGroup for g1::Config {
-    fn apply_key_on(
-        key: &dyn BlsKeyScale,
-        points: &mut [Affine<Self>],
-        first: Fr,
-        inc: Fr,
-    ) -> Result<(), AccelError> {
-        key.apply_key_g1(points, first, inc)
-    }
-    fn lagrange_on(
-        fft: &dyn BlsGroupFft,
-        points: &[Affine<Self>],
-    ) -> Result<Vec<Affine<Self>>, AccelError> {
-        fft.lagrange_g1(points)
-    }
-    fn msm_on(
-        msm: &dyn BlsMsm,
-        bases: &[Affine<Self>],
-        scalars: &[Fr],
-    ) -> Result<Projective<Self>, AccelError> {
-        msm.msm_g1(bases, scalars)
-    }
-    fn mul_sums_on(
-        msm: &dyn BlsMsm,
-        points: &[Affine<Self>],
-        scalars: &[Fr],
-        ends: &[usize],
-    ) -> Result<Vec<Affine<Self>>, AccelError> {
-        msm.mul_sums_g1(points, scalars, ends)
-    }
-    fn with_state<R>(f: impl FnOnce(&mut BatchState<RawFq>) -> R) -> R {
-        STATE_G1.with_borrow_mut(f)
-    }
-}
-
-impl BlsGroup for g2::Config {
-    fn apply_key_on(
-        key: &dyn BlsKeyScale,
-        points: &mut [Affine<Self>],
-        first: Fr,
-        inc: Fr,
-    ) -> Result<(), AccelError> {
-        key.apply_key_g2(points, first, inc)
-    }
-    fn lagrange_on(
-        fft: &dyn BlsGroupFft,
-        points: &[Affine<Self>],
-    ) -> Result<Vec<Affine<Self>>, AccelError> {
-        fft.lagrange_g2(points)
-    }
-    fn msm_on(
-        msm: &dyn BlsMsm,
-        bases: &[Affine<Self>],
-        scalars: &[Fr],
-    ) -> Result<Projective<Self>, AccelError> {
-        msm.msm_g2(bases, scalars)
-    }
-    fn mul_sums_on(
-        msm: &dyn BlsMsm,
-        points: &[Affine<Self>],
-        scalars: &[Fr],
-        ends: &[usize],
-    ) -> Result<Vec<Affine<Self>>, AccelError> {
-        msm.mul_sums_g2(points, scalars, ends)
-    }
-    fn with_state<R>(f: impl FnOnce(&mut BatchState<RawFq2>) -> R) -> R {
-        STATE_G2.with_borrow_mut(f)
-    }
-}
-
-thread_local! {
-    static STATE_G1: std::cell::RefCell<BatchState<RawFq>> = Default::default();
-    static STATE_G2: std::cell::RefCell<BatchState<RawFq2>> = Default::default();
-}
-
-/// [`batch::mul_sums_in`] on this thread's ladder state, ark points in and out.
-fn cpu_mul_sums<P: BlsGroup>(
-    op: &'static str,
-    points: &[Affine<P>],
-    scalars: &[Fr],
-    ends: &[usize],
-) -> Result<Vec<Affine<P>>, AccelError> {
-    if points.len() != scalars.len() {
-        return Err(AccelError::Shape {
-            op,
-            reason: format!("{} points but {} scalars", points.len(), scalars.len()),
-        });
-    }
-    check_ends(op, points.len(), ends)?;
-    let raw: Vec<Pt<P::F>> = points.iter().map(raw::<P>).collect();
-    let mut out = vec![None; ends.len()];
-    P::with_state(|st| batch::mul_sums_in::<P>(st, &raw, scalars, ends, &mut out));
-    Ok(out.into_iter().map(P::affine).collect())
 }
 
 /// Points per task of [`apply_key`], which is also the batch the ladder shares its
@@ -280,13 +140,13 @@ fn raw<P: BlsCurve>(p: &Affine<P>) -> Pt<P::F> {
 
 /// `P_i *= first * inc^i` in place, `batchApplyKey`, on the CPU: [`apply_key_with`] and
 /// [`BlsCeremony`].
-pub fn apply_key<P: BlsGroup>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
+pub fn apply_key<P: BlsAccelGroup>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
     apply_key_with(&BlsCeremony, points, first, inc).expect("the CPU engine does not fail")
 }
 
 /// `P_i *= first * inc^i` in place on `key`, or on [`crate::ark`]'s literal arithmetic
 /// when a point is outside the subgroup.
-pub fn apply_key_with<P: BlsGroup>(
+pub fn apply_key_with<P: BlsAccelGroup>(
     key: &dyn BlsKeyScale,
     points: &mut [Affine<P>],
     first: Fr,
@@ -296,7 +156,11 @@ pub fn apply_key_with<P: BlsGroup>(
         crate::ark::apply_key(points, first, inc);
         return Ok(());
     }
-    P::apply_key_on(key, points, first, inc)
+    if points.len() < key.min_points() {
+        scale(points, first, inc);
+        return Ok(());
+    }
+    P::accel_apply_key(key, points, first, inc)
 }
 
 /// The CPU engine's key scale, every point in the subgroup: batched GLV ladders, one `inc`
@@ -325,9 +189,9 @@ fn scale<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
 /// zero halves, so no endomorphism image enters the sum and it is the literal one on any
 /// point. `ptau verify`'s 32-bit scalars are all like that and skip the check, which costs
 /// about what the multiexp does.
-pub fn msm<P: BlsGroup>(
+pub fn msm<P: BlsAccelGroup>(
     op: &'static str,
-    msm: &dyn BlsMsm,
+    msm: &dyn BlsMsmBackend,
     bases: &[Affine<P>],
     scalars: &[Fr],
 ) -> Result<Projective<P>, AccelError> {
@@ -339,10 +203,36 @@ pub fn msm<P: BlsGroup>(
     }
     let short = scalars.par_iter().with_min_len(1 << 12).all(below_lambda);
     if short || first_outside(bases).is_none() {
-        P::msm_on(msm, bases, scalars)
+        multiexp(msm, bases, scalars)
     } else {
         crate::ark::msm(op, bases, scalars)
     }
+}
+
+/// `msm` from its [`BlsMsmBackend::min_points`] up, the CPU's GLV Pippenger below.
+fn multiexp<P: BlsAccelGroup>(
+    msm: &dyn BlsMsmBackend,
+    bases: &[Affine<P>],
+    scalars: &[Fr],
+) -> Result<Projective<P>, AccelError> {
+    if bases.len() < msm.min_points() {
+        return Ok(snarkrs_msm::bls12_381::msm_affine(bases, scalars));
+    }
+    P::accel_msm(msm, bases, scalars)
+}
+
+/// `msm`'s slot sums from its [`BlsMsmBackend::min_points`] terms up, the CPU's ladders
+/// below.
+fn slot_sums<P: BlsAccelGroup>(
+    msm: &dyn BlsMsmBackend,
+    points: &[Affine<P>],
+    scalars: &[Fr],
+    ends: &[usize],
+) -> Result<Vec<Affine<P>>, AccelError> {
+    if points.len() < msm.min_points() {
+        return cpu_mul_sums("mul_sums", points, scalars, ends);
+    }
+    P::accel_mul_sums(msm, points, scalars, ends)
 }
 
 fn below_lambda(k: &Fr) -> bool {
@@ -736,7 +626,7 @@ fn plus_minus_special<F: BlsField>(u: Pt<F>, t: Pt<F>) -> (Pt<F>, Pt<F>) {
 
 /// `G.lagrangeEvaluations` over one block on the CPU: [`lagrange_evaluations_with`] and
 /// [`BlsCeremony`].
-pub fn lagrange_evaluations<P: BlsGroup>(
+pub fn lagrange_evaluations<P: BlsAccelGroup>(
     points: &[Affine<P>],
 ) -> Result<Vec<Affine<P>>, CeremonyError> {
     lagrange_evaluations_with(&BlsCeremony, points)
@@ -749,7 +639,7 @@ pub fn lagrange_evaluations<P: BlsGroup>(
 /// The two-coset split ffjavascript takes at `bits == TWO_ADICITY + 1` is not needed:
 /// BLS12-381's `Fr` has 2-adicity 32, and the largest block a power-28 ceremony prepares is
 /// 2^29.
-pub fn lagrange_evaluations_with<P: BlsGroup>(
+pub fn lagrange_evaluations_with<P: BlsAccelGroup>(
     fft: &dyn BlsGroupFft,
     points: &[Affine<P>],
 ) -> Result<Vec<Affine<P>>, CeremonyError> {
@@ -768,7 +658,7 @@ pub fn lagrange_evaluations_with<P: BlsGroup>(
 }
 
 /// [`lagrange_evaluations_with`] with the subgroup verdict on `points` already in hand.
-fn transform<P: BlsGroup>(
+fn transform<P: BlsAccelGroup>(
     fft: &dyn BlsGroupFft,
     points: &[Affine<P>],
     in_subgroup: bool,
@@ -779,7 +669,7 @@ fn transform<P: BlsGroup>(
     if points.len() < fft.min_block() {
         return Ok(cpu_transform(points));
     }
-    Ok(P::lagrange_on(fft, points)?)
+    Ok(P::accel_lagrange(fft, points)?)
 }
 
 /// The CPU's transform of a power-of-two block whose points are all in the subgroup.
@@ -823,7 +713,7 @@ pub fn prepare_section<G>(
 ) -> Result<(), CeremonyError>
 where
     G: Group<Bls12_381>,
-    G::Config: BlsGroup,
+    G::Config: BlsAccelGroup,
 {
     let power = src.header().power;
     let last = if from == S_TAU_G1 { power + 1 } else { power };
@@ -873,23 +763,23 @@ const TERMS_PER_SUM: usize = 16;
 
 /// One output point per slot of `groth16 setup`, each the sum of its terms: a coefficient
 /// of 1 or -1 an addition, a slot of [`MULTIEXP_MIN_TERMS`] or more one multiexp on `msm`,
-/// and the rest [`BlsMsm::mul_sums_g1`] on it, at most [`TERMS_PER_SUM`] terms a sum (the
+/// and the rest [`BlsMsmBackend::mul_sums_g1`] on it, at most [`TERMS_PER_SUM`] terms a sum (the
 /// CPU's batched ladders share a sum's doublings). An error is the one of the lowest
 /// failing slot. The bases must be in the prime-order subgroup, which setup checks of the
 /// whole Lagrange blocks when it opens them.
 ///
 /// The CPU gathers, ladders and sums a task of about [`TERMS_PER_TASK`] terms in one go on
-/// each thread. An engine with a [`BlsMsm::batch_terms`] gets the tasks' terms together,
+/// each thread. An engine with a [`BlsMsmBackend::batch_terms`] gets the tasks' terms together,
 /// that many or more a call: the tasks of a batch are gathered side by side, the batch goes
 /// out as one call, and its sums come back to the tasks.
 pub fn compose<P, B, S>(
     slots: SlotRange<'_>,
     base: B,
     scalar: S,
-    msm: &dyn BlsMsm,
+    msm: &dyn BlsMsmBackend,
 ) -> Result<Vec<Affine<P>>, CeremonyError>
 where
-    P: BlsGroup,
+    P: BlsAccelGroup,
     B: Fn(&PointTerm) -> Result<Affine<P>, CeremonyError> + Sync,
     S: Fn(&PointTerm) -> Result<Fr, CeremonyError> + Sync,
 {
@@ -950,7 +840,7 @@ where
                 continue;
             }
             if p.len() >= MULTIEXP_MIN_TERMS {
-                match P::msm_on(msm, &p, &s) {
+                match multiexp(msm, &p, &s) {
                     Ok(sum) => g.whole[k] = Some(sum),
                     Err(e) => fail(i, e.into()),
                 }
@@ -993,7 +883,7 @@ where
     if batch == 0 {
         parts.into_par_iter().for_each(|(range, acc)| {
             let g = gather(range);
-            match P::mul_sums_on(msm, &g.points, &g.scalars, &g.ends) {
+            match slot_sums(msm, &g.points, &g.scalars, &g.ends) {
                 Ok(out) => finish(g, &out, acc),
                 Err(e) => fail(g.range.start, e.into()),
             }
@@ -1020,7 +910,7 @@ where
                 scalars.extend_from_slice(&g.scalars);
                 ends.extend(g.ends.iter().map(|e| base + e));
             }
-            let out = match P::mul_sums_on(msm, &points, &scalars, &ends) {
+            let out = match slot_sums(msm, &points, &scalars, &ends) {
                 Ok(out) => out,
                 Err(e) => {
                     fail(group[0].0.start, e.into());
@@ -1048,9 +938,9 @@ where
 }
 
 /// What a task of [`compose`] gathered: each slot's sum of its terms of coefficient 1 or
-/// -1, the large slots' multiexps, and the terms left to [`BlsMsm::mul_sums_g1`], `ends`
+/// -1, the large slots' multiexps, and the terms left to [`BlsMsmBackend::mul_sums_g1`], `ends`
 /// and `which` saying which slot each of its sums belongs to.
-struct Gathered<P: BlsGroup> {
+struct Gathered<P: BlsAccelGroup> {
     range: Range<usize>,
     sum: Vec<Xyzz<P::F>>,
     whole: Vec<Option<Projective<P>>>,

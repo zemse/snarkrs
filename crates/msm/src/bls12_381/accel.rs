@@ -1,87 +1,243 @@
 //! The three seams of BLS12-381's ceremony, beside BN254's [`crate::KeyScale`],
 //! [`crate::GroupFft`] and [`crate::MsmBackend`].
 //!
-//! Separate traits rather than those ones made generic: BN254's are cut over its raw XYZZ
-//! limbs and its `dyn` shapes are what its Metal and CUDA engines implement, unchanged.
-//! These take ark's BLS12-381 points, which the BLS raw layer converts for free, and are
-//! cut where a device wants them:
+//! Here rather than in `snarkrs-ceremony` for the reason [`crate::accel`] gives: a backend
+//! crate implements them without depending on the ceremony's file readers. They take ark
+//! affines, not BN254's raw XYZZ, which the BLS raw layer converts for free, and are cut
+//! where a device wants them:
 //!
 //! - [`BlsKeyScale`]: `P_i *= first * inc^i`, every contribute and beacon.
 //! - [`BlsGroupFft`]: one whole block of `G.lagrangeEvaluations`, `prepare phase2` and
-//!   `convert`; the blocks below [`BlsGroupFft::min_block`] stay with the caller.
-//! - [`BlsMsm`]: the multiexp of `ptau verify`, `zkey verify` and setup's large slots, and
-//!   [`BlsMsm::mul_sums_g1`], setup's millions of small ones: N terms in, one sum per slot
-//!   out, which on BLS12-381 is most of `groth16 setup`.
+//!   `convert`.
+//! - [`BlsMsmBackend`]: the multiexp of `ptau verify`, `zkey verify` and setup's large
+//!   slots, and [`BlsMsmBackend::mul_sums_g1`], setup's millions of small ones: N terms in,
+//!   one sum per slot out, which on BLS12-381 is most of `groth16 setup`.
 //!
-//! Every engine may assume what the CPU's GLV arithmetic assumes: each finite input point is
-//! in the prime-order subgroup, or (for a multiexp) every scalar is below `lambda`, so the
-//! endomorphism image never enters. `snarkrs-ceremony` checks the input before it calls an
-//! engine, and takes arkworks' literal arithmetic for anything that fails, so every engine
-//! writes the bytes the CPU does.
+//! Each says how much work is worth it ([`BlsKeyScale::min_points`],
+//! [`BlsGroupFft::min_block`], [`BlsMsmBackend::min_points`]); the ceremony keeps anything
+//! shorter on its CPU path, and the defaults (`usize::MAX`) send nothing, which is what the
+//! CPU engine wants. Whatever reaches an engine has passed the ceremony's subgroup check
+//! (or, for a multiexp, has every scalar below `lambda`), so an engine may use the GLV
+//! endomorphism as the CPU's own arithmetic does; the ceremony takes arkworks' literal
+//! arithmetic for anything that fails, so every engine writes the bytes the CPU does.
 
-use snarkrs_field::bls12_381::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use std::cell::RefCell;
 
+use ark_ec::short_weierstrass::{Affine, Projective};
+use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
+use snarkrs_field::bls12_381::{g1, g2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+
+use super::batch::{self, BatchCurve, BatchState};
 use crate::AccelError;
 
 /// `batchApplyKey`: replace `P_i` by `P_i * (first * inc^i)` in place, affine out.
 pub trait BlsKeyScale: Send + Sync {
     fn name(&self) -> &'static str;
+
+    /// The fewest points a call should bring; shorter ones stay on the CPU.
+    fn min_points(&self) -> usize {
+        usize::MAX
+    }
+
     fn apply_key_g1(&self, points: &mut [G1Affine], first: Fr, inc: Fr) -> Result<(), AccelError>;
     fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError>;
 }
 
-/// `G.lagrangeEvaluations` of one block: `a_j = (1/n) sum_k P_k w^(-jk)` over snarkjs' `n`-th
-/// root, natural order in and out, affine. `points.len()` is a power of two.
+/// `G.lagrangeEvaluations` of one block: `a_j = (1/n) sum_k a_k w^(-jk)` over the group,
+/// natural order in and out, `w` snarkjs' primitive `n`-th root (`DomainOf::new`) and `n`
+/// a power of two, affine out.
 pub trait BlsGroupFft: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// The smallest block worth this engine; the caller transforms shorter ones itself.
-    /// Default 1, everything.
+    /// The smallest block worth sending; shorter ones go to the CPU transform.
     fn min_block(&self) -> usize {
-        1
+        usize::MAX
     }
 
     fn lagrange_g1(&self, points: &[G1Affine]) -> Result<Vec<G1Affine>, AccelError>;
     fn lagrange_g2(&self, points: &[G2Affine]) -> Result<Vec<G2Affine>, AccelError>;
 }
 
-/// The multiexps and setup's slot sums.
-pub trait BlsMsm: Send + Sync {
+/// `sum_i bases[i] * scalars[i]` over either group, and setup's slot sums.
+pub trait BlsMsmBackend: Send + Sync {
     fn name(&self) -> &'static str;
+
+    /// The fewest bases (or, for [`Self::mul_sums_g1`], terms) a call should bring; the
+    /// ceremony keeps shorter ones on its CPU path, where a device's fixed cost per call is
+    /// more than the arithmetic.
+    fn min_points(&self) -> usize {
+        usize::MAX
+    }
+
     fn msm_g1(&self, bases: &[G1Affine], scalars: &[Fr]) -> Result<G1Projective, AccelError>;
     fn msm_g2(&self, bases: &[G2Affine], scalars: &[Fr]) -> Result<G2Projective, AccelError>;
 
     /// `out[i] = sum_t scalars[t] * points[t]` over `t` in `ends[i - 1]..ends[i]` (from 0
     /// for `i = 0`), affine: `ends` is nondecreasing and ends at `points.len()`, and an
-    /// empty range is the identity.
+    /// empty range is the identity. The default is the CPU's batched ladders.
     fn mul_sums_g1(
         &self,
         points: &[G1Affine],
         scalars: &[Fr],
         ends: &[usize],
-    ) -> Result<Vec<G1Affine>, AccelError>;
+    ) -> Result<Vec<G1Affine>, AccelError> {
+        cpu_mul_sums("mul_sums_g1", points, scalars, ends)
+    }
     fn mul_sums_g2(
         &self,
         points: &[G2Affine],
         scalars: &[Fr],
         ends: &[usize],
-    ) -> Result<Vec<G2Affine>, AccelError>;
+    ) -> Result<Vec<G2Affine>, AccelError> {
+        cpu_mul_sums("mul_sums_g2", points, scalars, ends)
+    }
 
-    /// Terms a [`Self::mul_sums_g1`] call wants at least: setup gathers this many before
-    /// it calls. Default 0, which leaves the gathering's own task size to decide; a device
-    /// wants a real number, its per-call round trip.
+    /// Terms setup gathers before each [`Self::mul_sums_g1`]: 0, the default, leaves its
+    /// own task size to decide; a device wants a real number, its per-call round trip.
     fn batch_terms(&self) -> usize {
         0
     }
 }
 
-/// The `ends` contract of [`BlsMsm::mul_sums_g1`], for implementations: `Shape` when it
-/// does not hold.
-pub fn check_ends(op: &'static str, terms: usize, ends: &[usize]) -> Result<(), AccelError> {
-    if ends.windows(2).any(|w| w[0] > w[1]) || ends.last().map_or(0, |&e| e) != terms {
+/// One group's call into each seam, so code generic over the group reaches the method of
+/// its own.
+pub trait BlsAccelGroup: BatchCurve {
+    fn accel_msm(
+        msm: &dyn BlsMsmBackend,
+        bases: &[Affine<Self>],
+        scalars: &[Fr],
+    ) -> Result<Projective<Self>, AccelError>;
+    fn accel_mul_sums(
+        msm: &dyn BlsMsmBackend,
+        points: &[Affine<Self>],
+        scalars: &[Fr],
+        ends: &[usize],
+    ) -> Result<Vec<Affine<Self>>, AccelError>;
+    fn accel_lagrange(
+        fft: &dyn BlsGroupFft,
+        points: &[Affine<Self>],
+    ) -> Result<Vec<Affine<Self>>, AccelError>;
+    fn accel_apply_key(
+        key: &dyn BlsKeyScale,
+        points: &mut [Affine<Self>],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError>;
+    /// `f` on this thread's ladder state for the group.
+    fn with_state<R>(f: impl FnOnce(&mut BatchState<Self::F>) -> R) -> R;
+}
+
+thread_local! {
+    static STATE_G1: RefCell<BatchState<RawFq>> = RefCell::default();
+    static STATE_G2: RefCell<BatchState<RawFq2>> = RefCell::default();
+}
+
+impl BlsAccelGroup for g1::Config {
+    fn accel_msm(
+        msm: &dyn BlsMsmBackend,
+        bases: &[G1Affine],
+        scalars: &[Fr],
+    ) -> Result<G1Projective, AccelError> {
+        msm.msm_g1(bases, scalars)
+    }
+    fn accel_mul_sums(
+        msm: &dyn BlsMsmBackend,
+        points: &[G1Affine],
+        scalars: &[Fr],
+        ends: &[usize],
+    ) -> Result<Vec<G1Affine>, AccelError> {
+        msm.mul_sums_g1(points, scalars, ends)
+    }
+    fn accel_lagrange(
+        fft: &dyn BlsGroupFft,
+        points: &[G1Affine],
+    ) -> Result<Vec<G1Affine>, AccelError> {
+        fft.lagrange_g1(points)
+    }
+    fn accel_apply_key(
+        key: &dyn BlsKeyScale,
+        points: &mut [G1Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        key.apply_key_g1(points, first, inc)
+    }
+    fn with_state<R>(f: impl FnOnce(&mut BatchState<RawFq>) -> R) -> R {
+        STATE_G1.with_borrow_mut(f)
+    }
+}
+
+impl BlsAccelGroup for g2::Config {
+    fn accel_msm(
+        msm: &dyn BlsMsmBackend,
+        bases: &[G2Affine],
+        scalars: &[Fr],
+    ) -> Result<G2Projective, AccelError> {
+        msm.msm_g2(bases, scalars)
+    }
+    fn accel_mul_sums(
+        msm: &dyn BlsMsmBackend,
+        points: &[G2Affine],
+        scalars: &[Fr],
+        ends: &[usize],
+    ) -> Result<Vec<G2Affine>, AccelError> {
+        msm.mul_sums_g2(points, scalars, ends)
+    }
+    fn accel_lagrange(
+        fft: &dyn BlsGroupFft,
+        points: &[G2Affine],
+    ) -> Result<Vec<G2Affine>, AccelError> {
+        fft.lagrange_g2(points)
+    }
+    fn accel_apply_key(
+        key: &dyn BlsKeyScale,
+        points: &mut [G2Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        key.apply_key_g2(points, first, inc)
+    }
+    fn with_state<R>(f: impl FnOnce(&mut BatchState<RawFq2>) -> R) -> R {
+        STATE_G2.with_borrow_mut(f)
+    }
+}
+
+/// The CPU's slot sums: [`batch::mul_sums_in`] on this thread's ladder state, ark points in
+/// and out, every finite point in the prime-order subgroup.
+pub fn cpu_mul_sums<P: BlsAccelGroup>(
+    op: &'static str,
+    points: &[Affine<P>],
+    scalars: &[Fr],
+    ends: &[usize],
+) -> Result<Vec<Affine<P>>, AccelError> {
+    check_terms(op, points.len(), scalars.len(), ends)?;
+    let raw: Vec<batch::Pt<P::F>> = points
+        .iter()
+        .map(|p| (!p.infinity).then(|| P::raw_xy(p)))
+        .collect();
+    let mut out = vec![None; ends.len()];
+    P::with_state(|st| batch::mul_sums_in::<P>(st, &raw, scalars, ends, &mut out));
+    Ok(out.into_iter().map(P::affine).collect())
+}
+
+/// The shape [`BlsMsmBackend::mul_sums_g1`] takes, for implementations: `Shape` unless
+/// there is one scalar a point and `ends` rises to the term count.
+pub fn check_terms(
+    op: &'static str,
+    points: usize,
+    scalars: usize,
+    ends: &[usize],
+) -> Result<(), AccelError> {
+    if points != scalars {
         return Err(AccelError::Shape {
             op,
-            reason: format!("ends must rise to the term count {terms}"),
+            reason: format!("{points} points but {scalars} scalars"),
+        });
+    }
+    if ends.windows(2).any(|w| w[0] > w[1]) || ends.last().map_or(0, |&e| e) != points {
+        return Err(AccelError::Shape {
+            op,
+            reason: format!("ends must rise to the term count {points}"),
         });
     }
     Ok(())

@@ -5,14 +5,14 @@
 //! keeps the tuned paths it had before there was a second curve (raw-limb GLV ladders,
 //! the XYZZ group FFT, and whatever [`KeyScale`], [`GroupFft`] or [`MsmBackend`] a caller
 //! hands in), so its machine code and its output are the same. BLS12-381's seams are
-//! [`BlsKeyScale`], [`BlsGroupFft`] and [`BlsMsm`]: [`BlsCeremony`] on the CPU, or a device
+//! [`BlsKeyScale`], [`BlsGroupFft`] and [`BlsMsmBackend`]: [`BlsCeremony`] on the CPU, or a device
 //! engine, behind [`crate::bls`]'s subgroup checks, with [`crate::ark`]'s literal
 //! arithmetic for a point outside the subgroup.
 
 use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, Curve, DomainOf};
-use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsm};
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 use snarkrs_msm::{AccelError, GroupFft, KeyScale, MsmBackend};
 
 use crate::bls::BlsCeremony;
@@ -344,7 +344,7 @@ impl CeremonyCurve for Bls12_381 {
 
     type KeyScale<'a> = dyn BlsKeyScale + 'a;
     type GroupFft<'a> = dyn BlsGroupFft + 'a;
-    type Msm<'a> = dyn BlsMsm + 'a;
+    type Msm<'a> = dyn BlsMsmBackend + 'a;
     type Ntt = ();
 
     fn cpu_key_scale() -> &'static (dyn BlsKeyScale + 'static) {
@@ -355,7 +355,7 @@ impl CeremonyCurve for Bls12_381 {
         &BlsCeremony
     }
 
-    fn cpu_msm() -> Box<dyn BlsMsm> {
+    fn cpu_msm() -> Box<dyn BlsMsmBackend> {
         Box::new(BlsCeremony)
     }
 

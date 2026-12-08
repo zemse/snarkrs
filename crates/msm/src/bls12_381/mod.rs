@@ -22,7 +22,7 @@ pub mod accel;
 pub mod batch;
 pub mod glv;
 
-pub use accel::{BlsGroupFft, BlsKeyScale, BlsMsm};
+pub use accel::{BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ff::{PrimeField, Zero};

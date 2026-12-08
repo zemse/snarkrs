@@ -30,9 +30,9 @@ use snarkrs_groth16::ProveError;
 
 use snarkrs_field::bls12_381::{G1Projective, G2Projective};
 use snarkrs_gpu_layout::bls12_381::PackedScalar;
-use snarkrs_msm::bls12_381::accel::check_ends;
-use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState};
-use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsm};
+use snarkrs_msm::bls12_381::accel::check_terms;
+use snarkrs_msm::bls12_381::batch::BatchCurve;
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 use snarkrs_msm::AccelError;
 use std::sync::OnceLock;
 
@@ -61,11 +61,12 @@ const SLAB: usize = 1 << 20;
 /// Smallest block worth the device in the inverse FFT; shorter ones stay on the CPU.
 pub const MIN_BLOCK: usize = 1 << 10;
 
-/// Fewest points a key scale, or terms a slot sum, sends to the device: under it the CPU's
-/// batched ladders finish before a submission would come back.
+/// Fewest points a key scale, bases a multiexp or terms a batch of slot sums the ceremony
+/// sends here: under it the CPU's batched ladders finish before a submission would come
+/// back.
 pub const MIN_POINTS: usize = 256;
 
-/// Terms setup gathers before each [`BlsMsm::mul_sums_g1`]: about a second of the device's
+/// Terms setup gathers before each [`BlsMsmBackend::mul_sums_g1`]: about a second of the device's
 /// G1 products, and 36 MB of G1 terms.
 const BATCH_TERMS: usize = 1 << 18;
 
@@ -563,69 +564,20 @@ fn shape(op: &'static str, points: usize, scalars: usize) -> Result<(), AccelErr
     Ok(())
 }
 
-impl BlsMetalCeremony {
-    fn key<G: CerGroup>(
-        &self,
-        op: &'static str,
-        points: &mut [ark_ec::short_weierstrass::Affine<G>],
-        first: Fr,
-        inc: Fr,
-    ) -> Result<(), AccelError> {
-        if points.len() < self.min_points {
-            let scalars = geometric(first, inc, points.len());
-            batch::scale_in::<G>(&mut BatchState::default(), points, &scalars);
-            return Ok(());
-        }
-        self.apply_key::<G>(points, first, inc).map_err(dev(op))
-    }
-
-    fn multiexp<G: CerGroup>(
-        &self,
-        op: &'static str,
-        bases: &[ark_ec::short_weierstrass::Affine<G>],
-        scalars: &[Fr],
-    ) -> Result<ark_ec::short_weierstrass::Projective<G>, AccelError> {
-        shape(op, bases.len(), scalars.len())?;
-        if bases.len() < self.min_points {
-            return Ok(snarkrs_msm::bls12_381::msm_affine(bases, scalars));
-        }
-        Ok(G::projective(
-            &self.msm::<G>(bases, scalars).map_err(dev(op))?,
-        ))
-    }
-
-    fn sums<G: CerGroup>(
-        &self,
-        op: &'static str,
-        points: &[ark_ec::short_weierstrass::Affine<G>],
-        scalars: &[Fr],
-        ends: &[usize],
-    ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G>>, AccelError> {
-        shape(op, points.len(), scalars.len())?;
-        check_ends(op, points.len(), ends)?;
-        if points.len() < self.min_points {
-            let raw: Vec<_> = points
-                .iter()
-                .map(|p| (!p.infinity).then(|| G::raw_xy(p)))
-                .collect();
-            let mut out = vec![None; ends.len()];
-            batch::mul_sums_in::<G>(&mut BatchState::default(), &raw, scalars, ends, &mut out);
-            return Ok(out.into_iter().map(G::affine).collect());
-        }
-        let sums = self.mul_sums::<G>(points, scalars, ends).map_err(dev(op))?;
-        Ok(to_affine::<G>(&sums))
-    }
-}
-
 impl BlsKeyScale for BlsMetalCeremony {
     fn name(&self) -> &'static str {
         NAME
     }
+    fn min_points(&self) -> usize {
+        self.min_points
+    }
     fn apply_key_g1(&self, points: &mut [G1Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
-        self.key("apply_key_g1", points, first, inc)
+        self.apply_key(points, first, inc)
+            .map_err(dev("apply_key_g1"))
     }
     fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
-        self.key("apply_key_g2", points, first, inc)
+        self.apply_key(points, first, inc)
+            .map_err(dev("apply_key_g2"))
     }
 }
 
@@ -644,15 +596,26 @@ impl BlsGroupFft for BlsMetalCeremony {
     }
 }
 
-impl BlsMsm for BlsMetalCeremony {
+impl BlsMsmBackend for BlsMetalCeremony {
     fn name(&self) -> &'static str {
         NAME
     }
+    fn min_points(&self) -> usize {
+        self.min_points
+    }
     fn msm_g1(&self, bases: &[G1Affine], scalars: &[Fr]) -> Result<G1Projective, AccelError> {
-        self.multiexp("msm_g1", bases, scalars)
+        shape("msm_g1", bases.len(), scalars.len())?;
+        let sum = self
+            .msm::<g1::Config>(bases, scalars)
+            .map_err(dev("msm_g1"))?;
+        Ok(g1::Config::projective(&sum))
     }
     fn msm_g2(&self, bases: &[G2Affine], scalars: &[Fr]) -> Result<G2Projective, AccelError> {
-        self.multiexp("msm_g2", bases, scalars)
+        shape("msm_g2", bases.len(), scalars.len())?;
+        let sum = self
+            .msm::<g2::Config>(bases, scalars)
+            .map_err(dev("msm_g2"))?;
+        Ok(g2::Config::projective(&sum))
     }
     fn mul_sums_g1(
         &self,
@@ -660,7 +623,11 @@ impl BlsMsm for BlsMetalCeremony {
         scalars: &[Fr],
         ends: &[usize],
     ) -> Result<Vec<G1Affine>, AccelError> {
-        self.sums("mul_sums_g1", points, scalars, ends)
+        check_terms("mul_sums_g1", points.len(), scalars.len(), ends)?;
+        let sums = self
+            .mul_sums(points, scalars, ends)
+            .map_err(dev("mul_sums_g1"))?;
+        Ok(to_affine::<g1::Config>(&sums))
     }
     fn mul_sums_g2(
         &self,
@@ -668,7 +635,11 @@ impl BlsMsm for BlsMetalCeremony {
         scalars: &[Fr],
         ends: &[usize],
     ) -> Result<Vec<G2Affine>, AccelError> {
-        self.sums("mul_sums_g2", points, scalars, ends)
+        check_terms("mul_sums_g2", points.len(), scalars.len(), ends)?;
+        let sums = self
+            .mul_sums(points, scalars, ends)
+            .map_err(dev("mul_sums_g2"))?;
+        Ok(to_affine::<g2::Config>(&sums))
     }
     fn batch_terms(&self) -> usize {
         BATCH_TERMS
