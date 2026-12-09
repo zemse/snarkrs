@@ -12,11 +12,17 @@
 //! The roots are [`DomainOf`]'s, `5^t` squared down as snarkjs takes them, not ark's, unless
 //! the domain is [`DomainOf::gnark`]'s. [`CosetNtt::coset_to_coefficients`] is the inverse
 //! half on its own, coset evaluations to bit-reversed coefficients, for a gnark key's H.
+//!
+//! On x86_64 with AVX-512 IFMA, domains of 64 elements and more run `ifma`'s kernels
+//! instead, which leave the same values to the bit.
 
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::raw::{fr_slice_as_raw_mut, RawFr};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{DomainOf, Field};
+
+#[cfg(target_arch = "x86_64")]
+mod ifma;
 
 /// Elements a fused piece holds: 16 Ki `Fr`, 512 KiB, inside a performance core's L2 share.
 const BLOCK: usize = 1 << 14;
@@ -37,6 +43,12 @@ pub struct CosetNtt {
     /// Position `p` holds `factor * shift^-bitrev(p) / n`, from [`CosetNtt::with_coefficients`]
     /// only; empty otherwise.
     back: Vec<RawFr>,
+    /// Whether [`CosetNtt::with_coefficients`] built this.
+    coefficients: bool,
+    /// `Some` where the IFMA kernels run, see `ifma`; `tw_inv`, `coset` and `back` are
+    /// then empty, their contents in its tables.
+    #[cfg(target_arch = "x86_64")]
+    ifma: Option<ifma::Ifma>,
 }
 
 /// `pw[bitrev(p)] * scale` at each position `p`.
@@ -73,27 +85,62 @@ fn powers(base: Fr, n: usize) -> Vec<RawFr> {
 impl CosetNtt {
     /// Tables for `domain` and the coset `shift`.
     pub fn new(domain: &DomainOf<Bls12_381>, shift: Fr) -> Self {
-        let n = domain.size();
-        let tw = powers(domain.group_gen(), n / 2);
-        let tw_inv = powers(domain.group_gen_inv(), n / 2);
-        let scale = RawFr::from_fr(&domain.size_inv());
-        let coset = bitrev_scaled(&powers(shift, n), scale);
-        CosetNtt {
-            n,
-            tw,
-            tw_inv,
-            coset,
-            back: Vec::new(),
-        }
+        Self::build(domain, shift, None, true)
     }
 
     /// [`Self::new`] with the table [`Self::coset_to_coefficients`] needs, which multiplies
     /// every coefficient by `factor` on the way.
     pub fn with_coefficients(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Fr) -> Self {
-        let mut t = Self::new(domain, shift);
-        let shift_inv = shift.inverse().expect("a coset shift is nonzero");
-        let scale = RawFr::from_fr(&(domain.size_inv() * factor));
-        t.back = bitrev_scaled(&powers(shift_inv, t.n), scale);
+        Self::build(domain, shift, Some(factor), true)
+    }
+
+    /// [`Self::new`] or [`Self::with_coefficients`] that never uses the IFMA kernels.
+    pub fn scalar(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Option<Fr>) -> Self {
+        Self::build(domain, shift, factor, false)
+    }
+
+    /// Whether the IFMA kernels run this transform.
+    pub fn uses_ifma(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.ifma.is_some()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut, unused_variables))]
+    fn build(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Option<Fr>, vector: bool) -> Self {
+        let n = domain.size();
+        let tw = powers(domain.group_gen(), n / 2);
+        let tw_inv = powers(domain.group_gen_inv(), n / 2);
+        let scale = RawFr::from_fr(&domain.size_inv());
+        let coset = bitrev_scaled(&powers(shift, n), scale);
+        let back = match factor {
+            Some(factor) => {
+                let shift_inv = shift.inverse().expect("a coset shift is nonzero");
+                let scale = RawFr::from_fr(&(domain.size_inv() * factor));
+                bitrev_scaled(&powers(shift_inv, n), scale)
+            }
+            None => Vec::new(),
+        };
+        let mut t = CosetNtt {
+            n,
+            tw,
+            tw_inv,
+            coset,
+            back,
+            coefficients: factor.is_some(),
+            #[cfg(target_arch = "x86_64")]
+            ifma: None,
+        };
+        #[cfg(target_arch = "x86_64")]
+        if vector && n >= ifma::MIN && ifma::available() {
+            t.ifma = Some(ifma::Ifma::new(&t.tw, &t.tw_inv, &t.coset, &t.back));
+            (t.tw_inv, t.coset, t.back) = (Vec::new(), Vec::new(), Vec::new());
+        }
         t
     }
 
@@ -106,6 +153,10 @@ impl CosetNtt {
         assert_eq!(v.len(), self.n, "vector length is not the domain size");
         let v = fr_slice_as_raw_mut(v);
         let n = self.n;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(x) = &self.ifma {
+            return x.intt_coset_ntt(v);
+        }
         if n == 1 {
             v[0] = v[0].mul(self.coset[0]);
             return;
@@ -137,9 +188,13 @@ impl CosetNtt {
     /// transform. Needs a transform from [`Self::with_coefficients`].
     pub fn coset_to_coefficients(&self, v: &mut [Fr]) {
         assert_eq!(v.len(), self.n, "vector length is not the domain size");
-        assert_eq!(self.back.len(), self.n, "built without with_coefficients");
+        assert!(self.coefficients, "built without with_coefficients");
         let v = fr_slice_as_raw_mut(v);
         let n = self.n;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(x) = &self.ifma {
+            return x.coset_to_coefficients(v);
+        }
         let block = BLOCK.min(n);
         let mut len = n;
         while len > block {
@@ -380,6 +435,46 @@ mod tests {
                         p.reverse_bits() >> (usize::BITS - log)
                     };
                     assert_eq!(*got, coef[j] * factor, "2^{log} position {p}");
+                }
+            }
+        }
+    }
+    /// The transforms `new` picks against the scalar ones, bit for bit, on every domain
+    /// size to 2^20: below the IFMA kernels' smallest, one block, and each shape of wide
+    /// sweep. Edge vectors too, all zero and all `r - 1`.
+    #[test]
+    fn vector_transforms_match_scalar() {
+        for log in 0..=20u32 {
+            for (which, d) in [
+                DomainOf::<Bls12_381>::new(1 << log).unwrap(),
+                DomainOf::<Bls12_381>::gnark(1 << log).unwrap(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if which == 1 && log > 12 && log % 4 != 0 {
+                    continue;
+                }
+                let shift = d.proving_coset_shift().unwrap();
+                let factor = Fr::from(77u64);
+                let fast = CosetNtt::with_coefficients(&d, shift, factor);
+                let slow = CosetNtt::scalar(&d, shift, Some(factor));
+                assert!(!slow.uses_ifma());
+                let n = d.size();
+                let inputs = [
+                    pseudo(n, 31 + log as u64),
+                    vec![Fr::from(0u64); n],
+                    vec![-Fr::from(1u64); n],
+                ];
+                for (k, input) in inputs.iter().enumerate() {
+                    let (mut got, mut want) = (input.clone(), input.clone());
+                    fast.intt_coset_ntt(&mut got);
+                    slow.intt_coset_ntt(&mut want);
+                    assert!(got == want, "coset 2^{log} domain {which} input {k}");
+                    let (mut got, mut want) = (input.clone(), input.clone());
+                    fast.coset_to_coefficients(&mut got);
+                    slow.coset_to_coefficients(&mut want);
+                    assert!(got == want, "back 2^{log} domain {which} input {k}");
                 }
             }
         }
