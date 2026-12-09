@@ -14,14 +14,16 @@
 #define G16_BLS_STAGES_METAL
 
 // One CSR row's dot product with the witness. Witness values 0 and 1, most of a circom
-// witness, skip the multiply; exact either way.
+// witness, skip the multiply unless `skip` is off (constant work, where the skip is the
+// leak); exact either way.
 inline BlsFr bls_row_dot(
     device const uint*  row_ptr,
     device const uint*  signal,
     device const uint*  value_id,
     device const BlsFr* value,
     device const BlsFr* witness,
-    uint row)
+    uint row,
+    bool skip)
 {
     BlsFr acc = bls_fr_zero();
     BlsFr one = bls_fr_one();
@@ -29,11 +31,11 @@ inline BlsFr bls_row_dot(
     uint hi = row_ptr[row + 1u];
     for (uint k = lo; k < hi; k++) {
         BlsFr w = witness[signal[k]];
-        if (bls_fr_is_zero(w)) {
+        if (skip && bls_fr_is_zero(w)) {
             continue;
         }
         BlsFr v = value[value_id[k]];
-        if (bls_fr_eq(w, one)) {
+        if (skip && bls_fr_eq(w, one)) {
             acc = bls_fr_add(acc, v);
         } else {
             acc = bls_fr_add(acc, bls_fr_mul(v, w));
@@ -56,13 +58,15 @@ kernel void bls_gather_abc(
     device BlsFr*       out_c      [[buffer(9)]],
     constant uint&      n          [[buffer(10)]],
     device const BlsFr* value      [[buffer(11)]],
+    constant uint&      constant_work [[buffer(12)]],
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= n) {
         return;
     }
-    BlsFr a = bls_row_dot(row_ptr_a, signal_a, value_id_a, value, witness, gid);
-    BlsFr b = bls_row_dot(row_ptr_b, signal_b, value_id_b, value, witness, gid);
+    bool skip = constant_work == 0u;
+    BlsFr a = bls_row_dot(row_ptr_a, signal_a, value_id_a, value, witness, gid, skip);
+    BlsFr b = bls_row_dot(row_ptr_b, signal_b, value_id_b, value, witness, gid, skip);
     out_a[gid] = a;
     out_b[gid] = b;
     out_c[gid] = bls_fr_mul(a, b);

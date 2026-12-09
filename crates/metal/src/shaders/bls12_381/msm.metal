@@ -56,6 +56,89 @@ inline BlsG2Xyzz bpt_madd(BlsG2Xyzz a, BlsG2Xyzz b) { return bls_g2_add(a, b); }
 inline BlsG2Xyzz bpt_neg_aff(BlsG2Xyzz a) { return bls_g2_neg(a); }
 #endif
 
+// The constant-work surface: projective points and the complete formulas
+// (`emit::complete`), which add any two points, the identity, equal and opposite points
+// included, with one polynomial map and no branch. `bpt_proj_zero(slots)` takes an XYZZ
+// slot array only to pick the group.
+inline BlsG1Proj bpt_proj_zero(device const BlsG1Xyzz*) { return bls_g1_proj_zero(); }
+inline BlsG1Proj bpt_add(BlsG1Proj a, BlsG1Proj b) { return bls_g1_proj_add(a, b); }
+inline BlsG1Proj bpt_dbl(BlsG1Proj a) { return bls_g1_proj_dbl(a); }
+inline void bpt_set_zero(thread BlsG1Proj& a) { a = bls_g1_proj_zero(); }
+inline BlsG1Proj bpt_select(bool c, BlsG1Proj a, BlsG1Proj b) { return bls_g1_proj_select(c, a, b); }
+inline BlsG1Xyzz bpt_to_xyzz(BlsG1Proj a) { return bls_g1_proj_to_xyzz(a); }
+// An affine base as a projective point: (x : y : 1), y negated on a negative digit, the
+// identity when `none` or at infinity. All selects.
+inline BlsG1Proj bpt_proj_base(BlsG1Aff b, bool neg, bool none) {
+    BlsG1Proj q;
+    q.x = b.x;
+    BlsFq ny = bls_fq_neg(b.y);
+    for (uint i = 0; i < 12u; i++) {
+        q.y.v[i] = select(b.y.v[i], ny.v[i], neg);
+    }
+    q.z = bls_fq_one();
+    return bls_g1_proj_select(none || bls_g1_aff_is_inf(b), bls_g1_proj_zero(), q);
+}
+
+#ifdef G16_BLS_MSM_G2
+inline BlsG2Proj bpt_proj_zero(device const BlsG2Xyzz*) { return bls_g2_proj_zero(); }
+inline BlsG2Proj bpt_add(BlsG2Proj a, BlsG2Proj b) { return bls_g2_proj_add(a, b); }
+inline BlsG2Proj bpt_dbl(BlsG2Proj a) { return bls_g2_proj_dbl(a); }
+inline void bpt_set_zero(thread BlsG2Proj& a) { a = bls_g2_proj_zero(); }
+inline BlsG2Proj bpt_select(bool c, BlsG2Proj a, BlsG2Proj b) { return bls_g2_proj_select(c, a, b); }
+inline BlsG2Xyzz bpt_to_xyzz(BlsG2Proj a) { return bls_g2_proj_to_xyzz(a); }
+inline BlsG2Proj bpt_proj_base(BlsG2Aff b, bool neg, bool none) {
+    BlsG2Proj q;
+    q.x = b.x;
+    BlsFq2 ny = bls_fq2_neg(b.y);
+    for (uint i = 0; i < 12u; i++) {
+        q.y.c0.v[i] = select(b.y.c0.v[i], ny.c0.v[i], neg);
+        q.y.c1.v[i] = select(b.y.c1.v[i], ny.c1.v[i], neg);
+    }
+    q.z = bls_fq2_one();
+    return bls_g2_proj_select(none || bls_g2_aff_is_inf(b), bls_g2_proj_zero(), q);
+}
+#endif
+
+// A projective point in an XYZZ slot, as a constant-work plan's buckets, spill slots and
+// fold slots hold it: X, Y, Z and a zeroed fourth coordinate, so a slot never keeps a
+// previous point's residue. No arithmetic; the reduce converts once, to the XYZZ window
+// partials the host reads.
+inline BlsG1Xyzz bls_proj_pack(BlsG1Proj p) {
+    BlsG1Xyzz r;
+    r.x = p.x;
+    r.y = p.y;
+    r.zz = p.z;
+    r.zzz = bls_fq_zero();
+    return r;
+}
+
+inline BlsG1Proj bls_proj_unpack(BlsG1Xyzz p) {
+    BlsG1Proj r;
+    r.x = p.x;
+    r.y = p.y;
+    r.z = p.zz;
+    return r;
+}
+
+#ifdef G16_BLS_MSM_G2
+inline BlsG2Xyzz bls_proj_pack(BlsG2Proj p) {
+    BlsG2Xyzz r;
+    r.x = p.x;
+    r.y = p.y;
+    r.zz = p.z;
+    r.zzz = bls_fq2_zero();
+    return r;
+}
+
+inline BlsG2Proj bls_proj_unpack(BlsG2Xyzz p) {
+    BlsG2Proj r;
+    r.x = p.x;
+    r.y = p.y;
+    r.z = p.zz;
+    return r;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Parameters. Mirrors bls12_381::msm::MsmParams.
 // ---------------------------------------------------------------------------
@@ -77,14 +160,35 @@ struct BlsMsmParams {
     uint idx_add;       // added to every idx entry, wrapping
     uint n_acc;         // accumulations over the plan in this dispatch
     uint base_stride;   // points between one accumulation's bases and the next's
+    uint dummy_rows;    // constant work: rows per window, after every real bucket, that
+                        // take the zero digits; 0 otherwise
+    uint pad0;
+    uint pad1;
+    uint pad2;
 };
 
-static_assert(sizeof(BlsMsmParams) == 64, "BlsMsmParams must match msm::MsmParams");
+static_assert(sizeof(BlsMsmParams) == 80, "BlsMsmParams must match msm::MsmParams");
 
 constant uint BLS_NO_ROW = 0xffffffffu;
 
 inline uint bls_point(constant BlsMsmParams& p, device const uint* idx, uint gid) {
     return gid < p.dense ? gid : idx[gid - p.dense] + p.idx_add;
+}
+
+// Where a zero digit of point `gid` in window `w` goes under constant work: one of the
+// window's `dummy_rows` rows, which sit after every real bucket of every window and which
+// only the counting sort and the accumulation address. Picked by thread, not by value;
+// there are several only to spread the atomics (`dummy_rows` is a power of two).
+inline uint bls_dummy_row(constant BlsMsmParams& p, uint w, uint gid) {
+    return p.n_windows * p.n_buckets + w * p.dummy_rows + (gid & (p.dummy_rows - 1u));
+}
+
+// The row a digit is counted and scattered into, and whether it is: a zero digit is
+// skipped, or under constant work (`dummy_rows != 0`) sent to a dummy row, so that every
+// point puts exactly one entry in every window.
+inline bool bls_digit_row(constant BlsMsmParams& p, uint w, uint gid, uint mag, thread uint& row) {
+    row = mag != 0u ? w * p.n_buckets + mag - 1u : bls_dummy_row(p, w, gid);
+    return mag != 0u || p.dummy_rows != 0u;
 }
 
 // `width` bits from `bit_off` of a 256-bit little-endian value, zero past the top.
@@ -145,9 +249,9 @@ kernel void bls_msm_count(device const uint* scalars [[buffer(0)]],
         uint mag;
         bool neg;
         bls_digit(s, w, p.c, mag, neg);
-        if (mag != 0u) {
-            atomic_fetch_add_explicit(&counts[w * p.n_buckets + mag - 1u], 1u,
-                                      memory_order_relaxed);
+        uint row;
+        if (bls_digit_row(p, w, gid, mag, row)) {
+            atomic_fetch_add_explicit(&counts[row], 1u, memory_order_relaxed);
         }
     }
 }
@@ -156,7 +260,8 @@ kernel void bls_msm_count(device const uint* scalars [[buffer(0)]],
 
 // Counting sort, 2: exclusive prefix sum per window, from the window's region start
 // `w * n_points`. One threadgroup per window; each thread sums a block of counters, one
-// thread scans the block totals, each thread replays its block.
+// thread scans the block totals, each thread replays its block. A window's dummy rows
+// follow its real runs, so under constant work the region ends at `(w + 1) * n_points`.
 kernel void bls_msm_scan(device const uint* counts [[buffer(0)]],
                          device uint* cursor [[buffer(1)]],
                          constant BlsMsmParams& p [[buffer(2)]],
@@ -164,6 +269,7 @@ kernel void bls_msm_scan(device const uint* counts [[buffer(0)]],
                          uint tid [[thread_position_in_threadgroup]],
                          uint tcount [[threads_per_threadgroup]]) {
     threadgroup uint totals[BLS_SCAN_TG];
+    threadgroup uint real_end;
     uint block = (p.n_buckets + tcount - 1u) / tcount;
     uint lo = min(tid * block, p.n_buckets);
     uint hi = min(lo + block, p.n_buckets);
@@ -180,12 +286,21 @@ kernel void bls_msm_scan(device const uint* counts [[buffer(0)]],
             totals[t] = running;
             running += v;
         }
+        real_end = running;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint running = totals[tid];
     for (uint i = lo; i < hi; i++) {
         cursor[w * p.n_buckets + i] = running;
         running += counts[w * p.n_buckets + i];
+    }
+    if (tid == 0u) {
+        uint end = real_end;
+        for (uint j = 0; j < p.dummy_rows; j++) {
+            uint d = p.n_windows * p.n_buckets + w * p.dummy_rows + j;
+            cursor[d] = end;
+            end += counts[d];
+        }
     }
 }
 
@@ -207,8 +322,8 @@ kernel void bls_msm_scatter(device const uint* scalars [[buffer(0)]],
         uint mag;
         bool neg;
         bls_digit(s, w, p.c, mag, neg);
-        if (mag != 0u) {
-            uint row = w * p.n_buckets + mag - 1u;
+        uint row;
+        if (bls_digit_row(p, w, gid, mag, row)) {
             uint slot = atomic_fetch_add_explicit(&cursor[row], 1u, memory_order_relaxed);
             entries[slot] = uint2(row, (pt << 1) | (neg ? 1u : 0u));
         }
@@ -228,10 +343,22 @@ inline uint bls_rows(constant BlsMsmParams& p) {
     return p.n_windows * p.n_buckets;
 }
 
+// Bucket rows between one accumulation's and the next's: the real ones, then under
+// constant work the dummy ones. The same as `bls_rows` on every other plan.
+inline uint bls_stride(constant BlsMsmParams& p) {
+    return p.n_windows * (p.n_buckets + p.dummy_rows);
+}
+
+// Every bucket of every accumulation to the identity: XYZZ's, or under constant work the
+// packed projective one (see `bls_proj_pack`).
 template <typename P>
 inline void bls_msm_clear_impl(device P* buckets, constant BlsMsmParams& p, uint gid) {
-    if (gid < p.n_acc * bls_rows(p)) {
-        bpt_set_zero(buckets[gid]);
+    if (gid < p.n_acc * bls_stride(p)) {
+        if (p.dummy_rows != 0u) {
+            buckets[gid] = bls_proj_pack(bpt_proj_zero(buckets));
+        } else {
+            bpt_set_zero(buckets[gid]);
+        }
     }
 }
 
@@ -257,7 +384,7 @@ inline void bls_msm_segmented_impl(device const uint2* entries,
     uint w = local / p.slices;
     uint k = local - w * p.slices;
     device const A* b = bases + p.base_off + a * p.base_stride;
-    device P* bk = buckets + a * bls_rows(p);
+    device P* bk = buckets + a * bls_stride(p);
     uint region = w * p.n_points;
     uint used = cursor[w * p.n_buckets + p.n_buckets - 1u] - region;
     spill_rows[gid] = BLS_NO_ROW;
@@ -434,7 +561,23 @@ inline BlsG2Xyzz bpt_shuffle_down(BlsG2Xyzz a, ushort d) {
     r.zzz = bls_fq2_shuffle_down(a.zzz, d);
     return r;
 }
+
+inline BlsG2Proj bpt_shuffle_down(BlsG2Proj a, ushort d) {
+    BlsG2Proj r;
+    r.x = bls_fq2_shuffle_down(a.x, d);
+    r.y = bls_fq2_shuffle_down(a.y, d);
+    r.z = bls_fq2_shuffle_down(a.z, d);
+    return r;
+}
 #endif
+
+inline BlsG1Proj bpt_shuffle_down(BlsG1Proj a, ushort d) {
+    BlsG1Proj r;
+    r.x = bls_fq_shuffle_down(a.x, d);
+    r.y = bls_fq_shuffle_down(a.y, d);
+    r.z = bls_fq_shuffle_down(a.z, d);
+    return r;
+}
 
 // sum_j (j + 1) B[j] over window w's buckets of accumulation a, one partial per SIMD
 // group (the dispatch's threadgroups are one SIMD group each) covering
@@ -466,7 +609,7 @@ inline void bls_msm_reduce_impl(device const P* buckets,
     bpt_set_zero(run);
     bpt_set_zero(acc);
     if (a < p.n_acc && lo < hi) {
-        device const P* b = buckets + a * bls_rows(p) + w * p.n_buckets;
+        device const P* b = buckets + a * bls_stride(p) + w * p.n_buckets;
         for (uint j = hi; j > lo; j--) {
             run = bpt_add(run, b[j - 1u]);
             acc = bpt_add(acc, run);
@@ -490,6 +633,209 @@ inline void bls_msm_reduce_impl(device const P* buckets,
     }
     if (lane == 0u) {
         partials[tg] = acc;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constant work (`dummy_rows != 0`), BN254's `msm_segmented_constant_impl`, `msm_fold_impl`
+// and constant reduce over this curve. Every point put one entry in every window, so a
+// window's region is full and the slice bounds follow `n_points`; every decision on an
+// entry or a spill slot is a select, every addition the complete one, and a loop has one
+// addition site. A thread's instruction stream, loads, stores and field products then
+// follow the key, not the witness; which row an entry names, and so the address each
+// store lands on, is what remains (as in the counting sort's atomics). Buckets, spill
+// slots and fold slots hold packed projective points (`bls_proj_pack`).
+// ---------------------------------------------------------------------------
+
+// The accumulation. Thread `gid` owns slice k of window w of accumulation a, with spill
+// slots `2 gid` (head) and `2 gid + 1` (tail). Every one of `slice_len` iterations runs,
+// the short last slice of a window included (a padded one re-reads the slice's last
+// entry and adds the identity), and stores the accumulator with its row: to the head
+// slot when the first run ends, to its bucket when an interior run ends, otherwise to the
+// thread's own tail slot, which the end of the slice overwrites. The added point is the
+// base, negated on a negative digit, the identity for a padded iteration or a base at
+// infinity, all by select.
+template <typename X, typename A>
+inline void bls_msm_segmented_constant_impl(device const uint2* entries,
+                                            device const A* bases,
+                                            device X* buckets,
+                                            device X* spill_pts,
+                                            device uint* spill_rows,
+                                            constant BlsMsmParams& p,
+                                            uint gid) {
+    gid += p.seg_first;
+    uint per = p.n_windows * p.slices;
+    uint a = gid / per;
+    if (a >= p.n_acc) {
+        return;
+    }
+    uint local = gid - a * per;
+    uint w = local / p.slices;
+    uint k = local - w * p.slices;
+    device const A* b = bases + p.base_off + a * p.base_stride;
+    device X* bk = buckets + a * bls_stride(p);
+    uint head_slot = 2u * gid;
+    uint tail_slot = head_slot + 1u;
+    uint region = w * p.n_points;
+    uint lo = k * p.slice_len;
+    if (lo >= p.n_points) {
+        spill_rows[head_slot] = BLS_NO_ROW;
+        spill_rows[tail_slot] = BLS_NO_ROW;
+        return;
+    }
+    uint hi = min(lo + p.slice_len, p.n_points);
+
+    uint cur = entries[region + lo].x;
+    auto zero = bpt_proj_zero(buckets);
+    auto acc = zero;
+    bool head = true;
+    for (uint i = lo; i < lo + p.slice_len; i++) {
+        bool live = i < hi;
+        uint2 e = entries[region + min(i, hi - 1u)];
+        // A padded iteration never starts a run.
+        uint row = live ? e.x : cur;
+        bool boundary = row != cur;
+
+        // The run that ends here, or the same bytes into this thread's tail slot.
+        X out = bls_proj_pack(acc);
+        bool to_head = boundary && head;
+        bool to_bucket = boundary && !head;
+        uint slot = to_head ? head_slot : tail_slot;
+        device X* dst = to_bucket ? &bk[cur] : &spill_pts[slot];
+        *dst = out;
+        spill_rows[slot] = cur;
+        head = head && !boundary;
+        acc = bpt_select(boundary, zero, acc);
+        cur = row;
+
+        auto q = bpt_proj_base(b[e.y >> 1], (e.y & 1u) != 0u, !live);
+        acc = bpt_add(acc, q);
+    }
+
+    // The last run: the head slot if it is also the first, the tail slot otherwise. The
+    // tail's tag is written either way, so the sink stores leave nothing behind.
+    X out = bls_proj_pack(acc);
+    uint slot = head ? head_slot : tail_slot;
+    spill_pts[slot] = out;
+    spill_rows[slot] = cur;
+    spill_rows[tail_slot] = head ? BLS_NO_ROW : cur;
+}
+
+// Constant work's merge: the spill slots folded as the accumulation folds entries. A
+// window's slots are in row order, so each thread takes `f.z` consecutive slots, writes
+// every run that starts and ends inside them to its bucket, and spills its first and last
+// run to two slots of the next level; the host repeats that until one group spans the
+// window, and that last level writes its first and last run too. `f` is (slots per window
+// in, groups per window, slots per group, last level). Every thread makes exactly `f.z`
+// additions, and the levels and threads follow the key. An empty slot (BLS_NO_ROW) adds
+// the identity and never starts a run. Windows are (accumulation, window) pairs here.
+template <typename X>
+inline void bls_msm_fold_impl(device const X* in_pts,
+                              device const uint* in_rows,
+                              device X* out_pts,
+                              device uint* out_rows,
+                              device X* buckets,
+                              constant BlsMsmParams& p,
+                              constant uint4& f,
+                              uint gid) {
+    uint m_in = f.x;
+    uint groups = f.y;
+    uint len = f.z;
+    bool last = f.w != 0u;
+    uint aw = gid / groups;
+    uint g = gid - aw * groups;
+    uint a = aw / p.n_windows;
+    if (a >= p.n_acc) {
+        return;
+    }
+    device X* bk = buckets + a * bls_stride(p);
+    uint head_slot = 2u * gid;
+    uint tail_slot = head_slot + 1u;
+
+    uint lo = g * len;
+    uint hi = min(lo + len, m_in);
+    uint cur = BLS_NO_ROW;
+    bool head = true;
+    auto zero = bpt_proj_zero(buckets);
+    auto acc = zero;
+    for (uint i = lo; i < lo + len; i++) {
+        uint j = aw * m_in + min(i, hi - 1u);
+        uint r = (i < hi) ? in_rows[j] : BLS_NO_ROW;
+        bool empty = r == BLS_NO_ROW;
+        bool boundary = !empty && r != cur;
+        bool finished = boundary && cur != BLS_NO_ROW;
+
+        X out = bls_proj_pack(acc);
+        bool to_head = finished && head && !last;
+        bool to_bucket = finished && !to_head;
+        uint slot = to_head ? head_slot : tail_slot;
+        device X* dst = to_bucket ? &bk[cur] : &out_pts[slot];
+        *dst = out;
+        out_rows[slot] = cur;
+        head = head && !finished;
+        acc = bpt_select(boundary, zero, acc);
+        cur = boundary ? r : cur;
+
+        auto q = bls_proj_unpack(in_pts[j]);
+        q = bpt_select(empty, zero, q);
+        acc = bpt_add(acc, q);
+    }
+
+    // The last run, if any slot held one: its bucket on the last level, else the head
+    // slot if it is also the first, else the tail slot. Both tags are written, so a group
+    // of empty slots hands two empty slots on.
+    X out = bls_proj_pack(acc);
+    bool has_run = cur != BLS_NO_ROW;
+    uint slot = head ? head_slot : tail_slot;
+    device X* dst = (last && has_run) ? &bk[cur] : &out_pts[slot];
+    *dst = out;
+    out_rows[slot] = has_run ? cur : BLS_NO_ROW;
+    out_rows[tail_slot] = (has_run && !head) ? cur : BLS_NO_ROW;
+}
+
+// `bls_msm_reduce_impl` over the packed projective buckets with the complete formulas,
+// writing XYZZ partials for the host. Its only branches are on `lo` and the lane, which
+// the plan fixes.
+template <typename X>
+inline void bls_msm_reduce_constant_impl(device const X* buckets,
+                                         device X* partials,
+                                         constant BlsMsmParams& p,
+                                         uint tg,
+                                         uint lane,
+                                         uint width) {
+    uint groups = (p.n_buckets + width * p.reduce_len - 1u) / (width * p.reduce_len);
+    uint per = p.n_windows * groups;
+    uint a = tg / per;
+    uint local = tg - a * per;
+    uint w = local / groups;
+    uint g = local - w * groups;
+    uint lo = (g * width + lane) * p.reduce_len;
+    uint hi = min(lo + p.reduce_len, p.n_buckets);
+    auto run = bpt_proj_zero(buckets);
+    auto acc = run;
+    if (a < p.n_acc && lo < hi) {
+        device const X* b = buckets + a * bls_stride(p) + w * p.n_buckets;
+        for (uint j = hi; j > lo; j--) {
+            run = bpt_add(run, bls_proj_unpack(b[j - 1u]));
+            acc = bpt_add(acc, run);
+        }
+        auto m = bpt_proj_zero(buckets);
+        for (uint bit = 32u - clz(lo); bit > 0u; bit--) {
+            m = bpt_dbl(m);
+            if (((lo >> (bit - 1u)) & 1u) != 0u) {
+                m = bpt_add(m, run);
+            }
+        }
+        acc = bpt_add(acc, m);
+    }
+    for (uint step = width >> 1; step > 0u; step >>= 1) {
+        auto o = bpt_shuffle_down(acc, (ushort)step);
+        if (lane < step) {
+            acc = bpt_add(acc, o);
+        }
+    }
+    if (lane == 0u) {
+        partials[tg] = bpt_to_xyzz(acc);
     }
 }
 
@@ -636,6 +982,36 @@ kernel void bls_msm_reduce_g1(device const BlsG1Xyzz* buckets [[buffer(0)]],
     bls_msm_reduce_impl(buckets, partials, p, tg, lane, width);
 }
 
+kernel void bls_msm_segmented_constant_g1(device const uint2* entries [[buffer(0)]],
+                                          device const BlsG1Aff* bases [[buffer(1)]],
+                                          device BlsG1Xyzz* buckets [[buffer(2)]],
+                                          device BlsG1Xyzz* spill_pts [[buffer(3)]],
+                                          device uint* spill_rows [[buffer(4)]],
+                                          constant BlsMsmParams& p [[buffer(5)]],
+                                          uint gid [[thread_position_in_grid]]) {
+    bls_msm_segmented_constant_impl(entries, bases, buckets, spill_pts, spill_rows, p, gid);
+}
+
+kernel void bls_msm_fold_g1(device const BlsG1Xyzz* in_pts [[buffer(0)]],
+                            device const uint* in_rows [[buffer(1)]],
+                            device BlsG1Xyzz* out_pts [[buffer(2)]],
+                            device uint* out_rows [[buffer(3)]],
+                            device BlsG1Xyzz* buckets [[buffer(4)]],
+                            constant BlsMsmParams& p [[buffer(5)]],
+                            constant uint4& f [[buffer(6)]],
+                            uint gid [[thread_position_in_grid]]) {
+    bls_msm_fold_impl(in_pts, in_rows, out_pts, out_rows, buckets, p, f, gid);
+}
+
+kernel void bls_msm_reduce_constant_g1(device const BlsG1Xyzz* buckets [[buffer(0)]],
+                                       device BlsG1Xyzz* partials [[buffer(1)]],
+                                       constant BlsMsmParams& p [[buffer(2)]],
+                                       uint tg [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint width [[threads_per_simdgroup]]) {
+    bls_msm_reduce_constant_impl(buckets, partials, p, tg, lane, width);
+}
+
 kernel void bls_msm_presum_g1(device const uint* members [[buffer(0)]],
                               device const uint* start [[buffer(1)]],
                               device const BlsG1Aff* bases [[buffer(2)]],
@@ -725,6 +1101,36 @@ kernel void bls_msm_reduce_g2(device const BlsG2Xyzz* buckets [[buffer(0)]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint width [[threads_per_simdgroup]]) {
     bls_msm_reduce_impl(buckets, partials, p, tg, lane, width);
+}
+
+kernel void bls_msm_segmented_constant_g2(device const uint2* entries [[buffer(0)]],
+                                          device const BlsG2Aff* bases [[buffer(1)]],
+                                          device BlsG2Xyzz* buckets [[buffer(2)]],
+                                          device BlsG2Xyzz* spill_pts [[buffer(3)]],
+                                          device uint* spill_rows [[buffer(4)]],
+                                          constant BlsMsmParams& p [[buffer(5)]],
+                                          uint gid [[thread_position_in_grid]]) {
+    bls_msm_segmented_constant_impl(entries, bases, buckets, spill_pts, spill_rows, p, gid);
+}
+
+kernel void bls_msm_fold_g2(device const BlsG2Xyzz* in_pts [[buffer(0)]],
+                            device const uint* in_rows [[buffer(1)]],
+                            device BlsG2Xyzz* out_pts [[buffer(2)]],
+                            device uint* out_rows [[buffer(3)]],
+                            device BlsG2Xyzz* buckets [[buffer(4)]],
+                            constant BlsMsmParams& p [[buffer(5)]],
+                            constant uint4& f [[buffer(6)]],
+                            uint gid [[thread_position_in_grid]]) {
+    bls_msm_fold_impl(in_pts, in_rows, out_pts, out_rows, buckets, p, f, gid);
+}
+
+kernel void bls_msm_reduce_constant_g2(device const BlsG2Xyzz* buckets [[buffer(0)]],
+                                       device BlsG2Xyzz* partials [[buffer(1)]],
+                                       constant BlsMsmParams& p [[buffer(2)]],
+                                       uint tg [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint width [[threads_per_simdgroup]]) {
+    bls_msm_reduce_constant_impl(buckets, partials, p, tg, lane, width);
 }
 
 kernel void bls_msm_presum_g2(device const uint* members [[buffer(0)]],

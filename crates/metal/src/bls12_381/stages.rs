@@ -206,7 +206,8 @@ impl StagesResident {
     }
 
     /// Encodes stages 0 to 4 into `sub`: the gather from `witness` (Montgomery, `n_vars`)
-    /// into the three domain vectors of `vectors`, then [`Self::encode_transforms`].
+    /// into the three domain vectors of `vectors`, then [`Self::encode_transforms`]. Under
+    /// `constant_work` the gather multiplies every term, a 0 or 1 witness value included.
     ///
     /// Re-runnable: nothing here writes `witness`, and the gather rewrites every vector.
     pub(crate) fn encode(
@@ -216,6 +217,7 @@ impl StagesResident {
         witness: &Buffer,
         vectors: &Buffer,
         h: (&Buffer, usize),
+        constant_work: bool,
     ) {
         let n = self.domain.size();
         let stride = n * 32;
@@ -233,6 +235,7 @@ impl StagesResident {
         mtl::set_buffer(&enc, 9, vectors, 2 * stride);
         set_params(&enc, 10, &(n as u32));
         mtl::set_buffer(&enc, 11, &self.values, 0);
+        set_params(&enc, 12, &u32::from(constant_work));
         let tg = threads(&pipes.gather, n);
         crate::cb::dispatch_threads(&enc, mtl::size(n), mtl::size(tg));
         sub.cut();

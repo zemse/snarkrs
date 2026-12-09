@@ -29,7 +29,7 @@ mod tests;
 
 pub use backend::{BlsMetalBackend, BlsMetalCircuit};
 
-use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group, Options};
+use snarkrs_gpu_layout::bls12_381::emit::{self, complete, Dialect, Group, Options};
 
 /// Stages 0 to 4 over BLS Fr. Needs the emitted field prelude in front.
 pub const STAGES_MSL: &str = include_str!("../shaders/bls12_381/stages.metal");
@@ -40,13 +40,16 @@ pub const MSM_MSL: &str = include_str!("../shaders/bls12_381/msm.metal");
 pub const NAME: &str = "bls-metal";
 
 /// The whole BLS12-381 library as one translation unit: the emitted field and point code
-/// (with `G16_BLS_POINT_STYLE` and friends applied), the stage and MSM kernels, the seal.
-/// G2 only when `g2`: without it stage 6 runs wholly on the CPU.
+/// (with `G16_BLS_POINT_STYLE` and friends applied), the complete projective formulas the
+/// constant-work kernels add with, the stage and MSM kernels, the seal. G2 only when `g2`:
+/// without it stage 6 runs wholly on the CPU.
 pub fn source(o: &Options, g2: bool) -> String {
     let mut s = emit::field(Dialect::Msl, o);
     s.push_str(&emit::curve(Dialect::Msl, o, Group::G1));
+    s.push_str(&complete::emit(Dialect::Msl, Group::G1));
     if g2 {
         s.push_str(&emit::curve(Dialect::Msl, o, Group::G2));
+        s.push_str(&complete::emit(Dialect::Msl, Group::G2));
         s.push_str("\n#define G16_BLS_MSM_G2 1\n");
     }
     format!(

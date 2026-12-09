@@ -1,7 +1,8 @@
 //! Faults at small sizes: every submission of a proof failed in each way the driver fails
 //! one, and every dispatch cut short, must still give the CPU's MSM results through the
 //! retry; a fault no retry gets past must be a device error, and the circuit must prove
-//! correctly after it.
+//! correctly after it. The same under constant work, which also must submit and dispatch
+//! the same whatever the witness holds.
 
 mod resources {
     include!(concat!(
@@ -12,6 +13,7 @@ mod resources {
 
 use std::path::Path;
 
+use ark_std::UniformRand;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_formats::bls12_381::{ProvingKey, Witness};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
@@ -61,6 +63,15 @@ impl Drop for Reset {
 
 #[test]
 fn faults_at_every_submission_and_dispatch_are_retried_to_the_cpu_result() {
+    faults_are_retried(BlsMetalBackend::new);
+}
+
+#[test]
+fn constant_work_faults_are_retried_to_the_cpu_result() {
+    faults_are_retried(BlsMetalBackend::constant_work);
+}
+
+fn faults_are_retried(backend: fn() -> Result<BlsMetalBackend, ProveError>) {
     let Some((pk, w)) = load("tiny_mul") else {
         return;
     };
@@ -72,7 +83,7 @@ fn faults_at_every_submission_and_dispatch_are_retried_to_the_cpu_result() {
             .h_and_msms(&w, &mut StageTimings::default())
             .unwrap(),
     );
-    let c = BlsMetalBackend::new().unwrap().prepare_circuit(pk).unwrap();
+    let c = backend().unwrap().prepare_circuit(pk).unwrap();
     // Steering would move the split between runs, and with it the dispatch count.
     c.pin_g2_share(Some(500));
     let c: &dyn PreparedCircuit<Bls12_381> = &c;
@@ -147,5 +158,90 @@ fn the_two_call_path_retries_too() {
         assert_eq!(c.msms(&w, &h, &mut t).unwrap(), want, "{at:?}");
         inject::arm(None);
         assert_eq!(c.msms(&w, &h_cpu, &mut t).unwrap(), want, "host H");
+    }
+}
+
+/// Witnesses of every pattern over a key's length: the real one, then all zeros, all ones,
+/// bits, one value repeated and dense values, wire 0 kept at one. Only the first has H a
+/// quotient; the MSMs and the proof are comparable on all of them.
+fn patterns(w: &[Fr]) -> Vec<(&'static str, Vec<Fr>)> {
+    let mut rng = ark_std::test_rng();
+    let n = w.len();
+    let v = Fr::rand(&mut rng);
+    let mut out = vec![
+        ("witness", w.to_vec()),
+        ("zeros", vec![Fr::from(0u64); n]),
+        ("ones", vec![Fr::from(1u64); n]),
+        ("bits", (0..n).map(|i| Fr::from((i % 2) as u64)).collect()),
+        ("one value", vec![v; n]),
+        ("dense", (0..n).map(|_| Fr::rand(&mut rng)).collect()),
+    ];
+    for (_, w) in &mut out {
+        w[0] = Fr::from(1u64);
+    }
+    out
+}
+
+/// Constant work on every witness pattern: the one-submission path and the two-call one
+/// give the CPU constant-work backend's points, with a share of B-in-G2 on the GPU, and
+/// every proof submits the same command buffers and dispatches the same kernels whatever
+/// the witness holds. The variable path is shown to dispatch differently on the same
+/// witnesses, so the count is known to see the difference.
+#[test]
+fn constant_work_dispatches_the_same_on_every_witness() {
+    for name in ["tiny_mul", "js_1x1_d8"] {
+        let Some((pk, w)) = load(name) else {
+            return;
+        };
+        let _reset = Reset;
+        let cpu = BlsCpuBackend::constant_work()
+            .prepare(load(name).unwrap().0)
+            .unwrap();
+        let constant = BlsMetalBackend::constant_work()
+            .unwrap()
+            .prepare_circuit(pk)
+            .unwrap();
+        constant.pin_g2_share(Some(500));
+        let variable = BlsMetalBackend::new()
+            .unwrap()
+            .prepare_circuit(load(name).unwrap().0)
+            .unwrap();
+        variable.pin_g2_share(Some(500));
+        let mut shapes = Vec::new();
+        let mut varied = Vec::new();
+        for (pattern, w) in patterns(&w) {
+            let mut t = StageTimings::default();
+            let want = cpu.h_and_msms(&w, &mut t).map(merged).unwrap();
+            inject::arm(None);
+            assert_eq!(run(&constant, &w).unwrap(), want, "{name} {pattern}");
+            shapes.push((inject::calls(), inject::dispatches()));
+            inject::arm(None);
+            assert_eq!(
+                run(&variable, &w).unwrap(),
+                want,
+                "{name} {pattern} variable"
+            );
+            varied.push((inject::calls(), inject::dispatches()));
+
+            let h_cpu = cpu.compute_h(&w, &mut t).unwrap();
+            let h = constant.compute_h(&w, &mut t).unwrap();
+            assert_eq!(
+                constant.h_to_host(&h).unwrap(),
+                h_cpu.to_host().unwrap(),
+                "{name} {pattern} h"
+            );
+            let want = cpu.msms(&w, &h_cpu, &mut t).unwrap();
+            assert_eq!(
+                constant.msms(&w, &h, &mut t).unwrap(),
+                want,
+                "{name} {pattern} msms"
+            );
+        }
+        assert!(shapes.iter().all(|s| *s == shapes[0]), "{name}: {shapes:?}");
+        assert!(varied.iter().any(|s| *s != varied[0]), "{name}: {varied:?}");
+        eprintln!(
+            "{name}: constant work {:?} (submissions, dispatches) on six witnesses, variable {varied:?}",
+            shapes[0]
+        );
     }
 }
