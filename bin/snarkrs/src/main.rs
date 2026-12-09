@@ -1554,6 +1554,12 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
                 report.cir_power,
                 report.n_coefs
             ));
+            let phases: Vec<String> = report
+                .phases
+                .iter()
+                .map(|(name, t)| format!("{name} {:.1} s", t.as_secs_f64()))
+                .collect();
+            log::debug(format!("stages: {}", phases.join(", ")));
             log::info(log::format_hash(&report.cs_hash, "Circuit hash: "));
             log::debug(format!("wrote {}", out.display()));
             Ok(0)
