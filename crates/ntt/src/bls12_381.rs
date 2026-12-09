@@ -111,11 +111,29 @@ impl CosetNtt {
         }
     }
 
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut, unused_variables))]
+    /// Whether this machine runs a domain of `n` on the IFMA kernels.
+    fn vectorised(n: usize) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            n >= ifma::MIN && ifma::available()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = n;
+            false
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     fn build(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Option<Fr>, vector: bool) -> Self {
         let n = domain.size();
+        let vector = vector && Self::vectorised(n);
         let tw = powers(domain.group_gen(), n / 2);
-        let tw_inv = powers(domain.group_gen_inv(), n / 2);
+        let tw_inv = if vector {
+            Vec::new()
+        } else {
+            powers(domain.group_gen_inv(), n / 2)
+        };
         let scale = RawFr::from_fr(&domain.size_inv());
         let coset = bitrev_scaled(&powers(shift, n), scale);
         let back = match factor {
@@ -137,9 +155,9 @@ impl CosetNtt {
             ifma: None,
         };
         #[cfg(target_arch = "x86_64")]
-        if vector && n >= ifma::MIN && ifma::available() {
-            t.ifma = Some(ifma::Ifma::new(&t.tw, &t.tw_inv, &t.coset, &t.back));
-            (t.tw_inv, t.coset, t.back) = (Vec::new(), Vec::new(), Vec::new());
+        if vector {
+            t.ifma = Some(ifma::Ifma::new(&t.tw, &t.coset, &t.back));
+            (t.coset, t.back) = (Vec::new(), Vec::new());
         }
         t
     }

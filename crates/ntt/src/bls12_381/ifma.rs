@@ -686,7 +686,7 @@ fn lanes_table(src: &[RawFr]) -> Vec<Lanes> {
 
 impl Ifma {
     /// From the parent's scalar tables of a domain of at least [`MIN`] elements.
-    pub(super) fn new(tw: &[RawFr], tw_inv: &[RawFr], coset: &[RawFr], back: &[RawFr]) -> Self {
+    pub(super) fn new(tw: &[RawFr], coset: &[RawFr], back: &[RawFr]) -> Self {
         let n = coset.len();
         assert!(n >= MIN && n.is_power_of_two());
         let s = sixteen();
@@ -694,7 +694,8 @@ impl Ifma {
             .map(|k| Table::new(tw, n, 1 << k))
             .collect();
         let eighth = [1, 2, 3].map(|k| twiddle_limbs(tw[k * n / 8], s));
-        let eighth_inv = [1, 2, 3].map(|k| twiddle_limbs(tw_inv[k * n / 8], s));
+        // w^-k = -w^(n/2 - k).
+        let eighth_inv = [3, 2, 1].map(|k| twiddle_limbs(tw[k * n / 8].neg(), s));
         Ifma {
             n,
             tables,
