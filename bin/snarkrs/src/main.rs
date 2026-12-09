@@ -54,10 +54,11 @@
 //! `fullprove`, the vkey's `curve` for `groth16 verify`, the wasm's prime for `wtns
 //! calculate`. Every command runs on BN254. On BLS12-381, `groth16 prove`, `fullprove`,
 //! `verify`, `wtns calculate`, `debug` and `export json`, `zkey export verificationkey`,
-//! `json`, `file info` and `trace` run, on the CPU only; `zkey export solidityverifier`
-//! and `soliditycalldata` write and call snarkrs' own contract on the EIP-2537
-//! precompiles, where snarkjs' is BN254's; and the commands on `snarkrs-ceremony`'s r1cs,
-//! ptau and phase-2 code say they are not yet supported there.
+//! `json`, `file info`, `trace` and `bench` run, proving on the CPU, Metal, CUDA and wgpu
+//! (`curve.rs`); `zkey export solidityverifier` and `soliditycalldata` write and call
+//! snarkrs' own contract on the EIP-2537 precompiles, where snarkjs' is BN254's; the r1cs
+//! commands and `wtns check` run; and the ceremony commands run on the CPU and Metal, their
+//! group FFT and multiexp on CUDA too.
 //!
 //! Exit codes are snarkjs': 0 for success, 1 for a failure or a proof or file that does not
 //! verify, 99 for a line that names no command or gives it the wrong parameters. Results
@@ -425,8 +426,8 @@ enum PrepareCmd {
         ptau: PathBuf,
         /// Where the prepared ptau goes.
         out: PathBuf,
-        /// cpu, metal or cuda, or auto (Metal on BLS12-381 where it opens). All must write
-        /// byte-identical output; that equivalence is what carries the snarkjs one.
+        /// cpu, metal or cuda, or auto (on BLS12-381 Metal where it opens, then CUDA). All
+        /// must write byte-identical output; that equivalence is what carries the snarkjs one.
         #[arg(long, value_enum, default_value_t = CeremonyKind::Cpu)]
         backend: CeremonyKind,
     },
@@ -437,7 +438,8 @@ enum PrepareCmd {
 struct ProveOpts {
     /// Where to prove. `auto` proves on the CPU when the circuit is too small to repay a
     /// CUDA device and on CUDA otherwise (CUDA builds only; elsewhere it is the CPU). A
-    /// BLS12-381 key proves on the CPU only.
+    /// BLS12-381 key proves on every backend, and its `auto` takes Metal from a 2^15
+    /// domain where it is built, then CUDA past about 3,500 CPU points a thread.
     #[arg(long, value_enum, default_value_t = ProveBackend::Cpu)]
     backend: ProveBackend,
     /// Print the per-stage split of the proving time.
@@ -460,8 +462,8 @@ struct ProveOpts {
     #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
     fallback: bool,
     /// Fix scalar-dependent MSM sizing and disable zero/one fast paths. cpu, metal,
-    /// wgpu and cuda backends. Slower by a circuit-dependent amount; this is not a
-    /// constant-time guarantee.
+    /// wgpu and cuda backends, on BN254 only. Slower by a circuit-dependent amount; this
+    /// is not a constant-time guarantee.
     #[arg(long)]
     constant_work: bool,
     /// Size of the rayon pool to prove on. Default: RAYON_NUM_THREADS, else the
@@ -2457,12 +2459,16 @@ fn run_prove<C: CliCurve>(
     // memory does.
     let prover = match explicit {
         Some(prover) => prover,
-        None => C::auto(
-            &pk,
-            w,
-            constant_work,
-            snarkrs_cli::auto::pool_threads(threads),
-        )?,
+        None => {
+            C::auto(
+                &pk,
+                w,
+                constant_work,
+                snarkrs_cli::auto::Residency::OneShot,
+                snarkrs_cli::auto::pool_threads(threads),
+            )?
+            .1
+        }
     };
     let circuit = match prover.prepare(pk) {
         Err(e @ ProveError::DeviceMemory { .. }) if fallback => {

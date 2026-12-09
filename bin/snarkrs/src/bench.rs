@@ -26,17 +26,24 @@
 //!
 //! Timings are reported as median with min/max. Means over 15 reps on a laptop measure
 //! whatever else the OS decided to do during the run.
+//!
+//! The curve is each variant's zkey header's, as `groth16 prove` takes it, so a directory of
+//! BLS12-381 artifacts benchmarks on that curve's backends (see `curve.rs`).
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use snarkrs_field::{Fr, ADX_BMI2};
-use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
-use snarkrs_groth16::{prove::prove_unchecked, verify::verify, MsmSplit, StageTimings};
+use snarkrs_field::bls12_381::Bls12_381;
+use snarkrs_field::{Bn254, CurveId, ADX_BMI2};
+use snarkrs_formats::{probe, wtns::WitnessOf, ProvingKeyOf, VerifyingKeyOf};
+use snarkrs_groth16::{
+    prove::prove_unchecked, verify::verify, Backend, MsmSplit, ProofOf, StageTimings,
+};
 
 use crate::artifacts::{self, Variant};
-use crate::auto::{self, Residency, Workload};
+use crate::auto::{self, Residency};
+use crate::curve::CliCurve;
 use crate::{HostInfo, ProveBackend};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -73,7 +80,7 @@ pub struct Args {
     #[arg(long, value_enum, default_value_t = Mode::Both)]
     pub mode: Mode,
     /// Time `prove --constant-work` instead: fixed MSM sizing without zero/one fast
-    /// paths. cpu, metal, wgpu and cuda backends; not a constant-time guarantee.
+    /// paths. cpu, metal, wgpu and cuda backends on BN254; not a constant-time guarantee.
     #[arg(long)]
     pub constant_work: bool,
     /// Append-free CSV output. Without it the numbers are only printed.
@@ -183,13 +190,18 @@ pub fn run(args: Args) -> Result<()> {
         } else {
             ""
         };
-        println!("\n=== {} ({constraints} constraints{work}) ===", v.name);
+        // A zkey whose header cannot be read is the BN254 loader's to report, as in `prove`.
+        let bls = matches!(probe::zkey_curve(&v.zkey()), Ok(CurveId::Bls12_381));
+        let curve = if bls { ", bls12381" } else { "" };
+        println!(
+            "\n=== {} ({constraints} constraints{work}{curve}) ===",
+            v.name
+        );
         for mode in modes {
-            let got = match mode {
-                Mode::ColdInprocess => cold_inprocess(v, constraints, &args)?,
-                Mode::ColdProcess => cold_process(v, constraints, &args)?,
-                Mode::Warm => warm(v, constraints, &args)?,
-                Mode::Both => unreachable!("expanded above"),
+            let got = match (bls, mode) {
+                (_, Mode::Both) => unreachable!("expanded above"),
+                (true, _) => run_mode::<Bls12_381>(*mode, v, constraints, &args)?,
+                (false, _) => run_mode::<Bn254>(*mode, v, constraints, &args)?,
             };
             report(&got);
             rows.extend(got);
@@ -212,18 +224,34 @@ pub fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
+fn run_mode<C: CliCurve>(
+    mode: Mode,
+    v: &Variant,
+    constraints: i64,
+    args: &Args,
+) -> Result<Vec<Row>> {
+    match mode {
+        Mode::ColdInprocess => cold_inprocess::<C>(v, constraints, args),
+        Mode::ColdProcess => cold_process::<C>(v, constraints, args),
+        Mode::Warm => warm::<C>(v, constraints, args),
+        Mode::Both => unreachable!("expanded by run"),
+    }
+}
+
 /// The backend a rep proves on. Under `auto` the choice is printed once per variant and
 /// mode, at its first rep.
-fn backend(
+fn backend<C: CliCurve>(
     args: &Args,
-    pk: &ProvingKey,
-    witness: &[Fr],
+    pk: &ProvingKeyOf<C>,
+    witness: &[C::ScalarField],
     residency: Residency,
     first: bool,
-) -> Result<Box<dyn snarkrs_groth16::Backend>> {
+) -> Result<Box<dyn Backend<C>>> {
     let Some(kind) = args.backend.kind() else {
-        let (kind, b) = auto::make(
-            &Workload::of(pk, witness, args.constant_work),
+        let (kind, b) = C::auto(
+            pk,
+            witness,
+            args.constant_work,
             residency,
             auto::pool_threads(args.threads),
         )?;
@@ -232,15 +260,11 @@ fn backend(
         }
         return Ok(b);
     };
-    if args.constant_work {
-        crate::make_constant_work_backend(kind)
-    } else {
-        crate::make_backend(kind)
-    }
+    C::backend(kind, args.constant_work)
 }
 
 /// The public signals snarkjs would publish for this witness: `w[1..=n_public]`.
-fn public_of(witness: &[Fr], n_public: usize) -> Result<Vec<Fr>> {
+fn public_of<F: Copy>(witness: &[F], n_public: usize) -> Result<Vec<F>> {
     if witness.len() <= n_public {
         bail!(
             "witness has {} entries, too short for {n_public} public signals",
@@ -252,11 +276,11 @@ fn public_of(witness: &[Fr], n_public: usize) -> Result<Vec<Fr>> {
 
 /// `snarkjs groth16 verify` on one proof, when `--snarkjs` names a binary. BUG-22: the only
 /// check that catches a defect our prover and our verifier share.
-fn foreign_verify(
+fn foreign_verify<C: CliCurve>(
     args: &Args,
     v: &Variant,
-    proof: &snarkrs_groth16::Proof,
-    public: &[Fr],
+    proof: &ProofOf<C>,
+    public: &[C::ScalarField],
     mode: &str,
 ) -> Result<()> {
     let Some(bin) = &args.snarkjs else {
@@ -265,8 +289,8 @@ fn foreign_verify(
     let dir = std::env::temp_dir().join(format!("g16-bench-snarkjs-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let (p, q) = (dir.join("proof.json"), dir.join("public.json"));
-    crate::json::write_proof(&p, proof)?;
-    crate::json::write_public(&q, public)?;
+    crate::json::write_proof_of(&p, proof)?;
+    crate::json::write_public_of(&q, public)?;
     let out = std::process::Command::new(bin)
         .args(["groth16", "verify"])
         .arg(v.vkey())
@@ -298,10 +322,10 @@ fn check_foreign_verify_output(out: &std::process::Output) -> Result<()> {
     Ok(())
 }
 
-fn cold_inprocess(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> {
+fn cold_inprocess<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> {
     // The verifying key is not part of proving, so it is loaded once and stays out of
     // every timed region in both modes.
-    let vk = VerifyingKey::from_json(&v.vkey())
+    let vk = VerifyingKeyOf::<C>::from_json(&v.vkey())
         .with_context(|| format!("{}: loading vkey.json", v.name))?;
     let mut rng = ark_std::rand::thread_rng();
     let mut rows = Vec::with_capacity(args.reps);
@@ -310,16 +334,17 @@ fn cold_inprocess(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>
         let mut t = StageTimings::default();
         let start = Instant::now();
 
-        let pk = ProvingKey::load(&v.zkey())
+        let pk = ProvingKeyOf::<C>::load(&v.zkey())
             .with_context(|| format!("{}: loading circuit.zkey", v.name))?;
         let n_public = pk.n_public;
-        let witness = Witness::load(&v.wtns())
+        let witness = WitnessOf::<C>::load(&v.wtns())
             .with_context(|| format!("{}: loading circuit.wtns", v.name))?
             .0;
         // Before the prepare, so a witness too short for the key fails here rather than
         // after a full proof. The copy is `n_public` field elements.
         let public = public_of(&witness, n_public)?;
-        let circuit = backend(args, &pk, &witness, Residency::OneShot, rep == 1)?.prepare(pk)?;
+        let circuit =
+            backend::<C>(args, &pk, &witness, Residency::OneShot, rep == 1)?.prepare(pk)?;
         let prepare_ms = ms(start);
 
         let proof = prove_unchecked(circuit.as_ref(), &witness, &mut rng, &mut t)?;
@@ -336,7 +361,7 @@ fn cold_inprocess(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>
             )
         })?;
         if rep == 1 {
-            foreign_verify(args, v, &proof, &public, "cold-inprocess")?;
+            foreign_verify::<C>(args, v, &proof, &public, "cold-inprocess")?;
         }
 
         rows.push(Row {
@@ -355,12 +380,12 @@ fn cold_inprocess(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>
     Ok(rows)
 }
 
-fn cold_process(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> {
-    let vk = VerifyingKey::from_json(&v.vkey())
+fn cold_process<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> {
+    let vk = VerifyingKeyOf::<C>::from_json(&v.vkey())
         .with_context(|| format!("{}: loading vkey.json", v.name))?;
     // The expected public signals come from the witness, read once outside the timed
     // region: the child has to prove this witness, not merely produce a valid proof.
-    let witness = Witness::load(&v.wtns())
+    let witness = WitnessOf::<C>::load(&v.wtns())
         .with_context(|| format!("{}: loading circuit.wtns", v.name))?
         .0;
     let public = public_of(&witness, vk.ic.len().saturating_sub(1))?;
@@ -389,9 +414,9 @@ fn cold_process(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> 
             );
         }
 
-        let proof = crate::json::read_proof(&proof_path)
+        let proof = crate::json::read_proof_of::<C>(&proof_path)
             .with_context(|| format!("{} cold-process rep {rep}: reading proof.json", v.name))?;
-        let written = crate::json::read_public(&public_path)
+        let written = crate::json::read_public_of::<C::ScalarField>(&public_path)
             .with_context(|| format!("{} cold-process rep {rep}: reading public.json", v.name))?;
         if written != public {
             bail!(
@@ -406,7 +431,7 @@ fn cold_process(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> 
             )
         })?;
         if rep == 1 {
-            foreign_verify(args, v, &proof, &public, "cold-process")?;
+            foreign_verify::<C>(args, v, &proof, &public, "cold-process")?;
         }
 
         rows.push(Row {
@@ -456,19 +481,19 @@ fn prove_command(
     cmd
 }
 
-fn warm(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> {
-    let vk = VerifyingKey::from_json(&v.vkey())
+fn warm<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> {
+    let vk = VerifyingKeyOf::<C>::from_json(&v.vkey())
         .with_context(|| format!("{}: loading vkey.json", v.name))?;
     let mut rng = ark_std::rand::thread_rng();
 
     let start = Instant::now();
-    let pk =
-        ProvingKey::load(&v.zkey()).with_context(|| format!("{}: loading circuit.zkey", v.name))?;
+    let pk = ProvingKeyOf::<C>::load(&v.zkey())
+        .with_context(|| format!("{}: loading circuit.zkey", v.name))?;
     let n_public = pk.n_public;
-    let witness = Witness::load(&v.wtns())
+    let witness = WitnessOf::<C>::load(&v.wtns())
         .with_context(|| format!("{}: loading circuit.wtns", v.name))?
         .0;
-    let circuit = backend(args, &pk, &witness, Residency::Resident, true)?.prepare(pk)?;
+    let circuit = backend::<C>(args, &pk, &witness, Residency::Resident, true)?.prepare(pk)?;
     let prepare_ms = ms(start);
     let public = public_of(&witness, n_public)?;
 
@@ -498,7 +523,7 @@ fn warm(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> {
             )
         })?;
         if rep == 1 {
-            foreign_verify(args, v, &proof, &public, "warm")?;
+            foreign_verify::<C>(args, v, &proof, &public, "warm")?;
         }
 
         rows.push(Row {

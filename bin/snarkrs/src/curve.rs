@@ -26,13 +26,15 @@ pub trait CliCurve: Groth16Curve {
     /// `constant_work`, or why there is none.
     fn backend(kind: BackendKind, constant_work: bool) -> Result<Box<dyn Backend<Self>>>;
 
-    /// The backend `--backend auto` picks for this key and witness on a pool of `threads`.
+    /// The backend `--backend auto` picks for this key and witness on a pool of `threads`,
+    /// and its kind. `residency` is whether the prepared key serves one proof or many.
     fn auto(
         pk: &ProvingKeyOf<Self>,
         witness: &[Self::ScalarField],
         constant_work: bool,
+        residency: auto::Residency,
         threads: usize,
-    ) -> Result<Box<dyn Backend<Self>>>;
+    ) -> Result<(BackendKind, Box<dyn Backend<Self>>)>;
 
     /// The witness circom's native binary computes for `input`.
     fn native_witness(bin: &Path, input: &Path) -> Result<Vec<Self::ScalarField>, WitnessError>;
@@ -50,10 +52,14 @@ impl CliCurve for Bn254 {
         pk: &ProvingKeyOf<Bn254>,
         witness: &[snarkrs_field::Fr],
         constant_work: bool,
+        residency: auto::Residency,
         threads: usize,
-    ) -> Result<Box<dyn Backend>> {
-        let work = auto::Workload::of(pk, witness, constant_work);
-        Ok(auto::make(&work, auto::Residency::OneShot, threads)?.1)
+    ) -> Result<(BackendKind, Box<dyn Backend>)> {
+        auto::make(
+            &auto::Workload::of(pk, witness, constant_work),
+            residency,
+            threads,
+        )
     }
 
     fn native_witness(bin: &Path, input: &Path) -> Result<Vec<snarkrs_field::Fr>, WitnessError> {
@@ -77,13 +83,15 @@ impl CliCurve for Bls12_381 {
 
     /// The first of [`bls_auto_order`]'s backends that opens: Metal, then CUDA, each where
     /// it is built and the proof is past its crossover, then the CPU, which is also all
-    /// `--constant-work` gets.
+    /// `--constant-work` gets. The crossovers were measured one proof per process, and a
+    /// resident key only moves them further from the CPU, so `residency` is not weighed.
     fn auto(
         pk: &ProvingKeyOf<Self>,
         witness: &[Self::ScalarField],
         constant_work: bool,
+        _residency: auto::Residency,
         threads: usize,
-    ) -> Result<Box<dyn Backend<Self>>> {
+    ) -> Result<(BackendKind, Box<dyn Backend<Self>>)> {
         let points = bls_cpu_points(pk.domain_size, witness);
         let order = bls_auto_order(
             pk.domain_size,
@@ -107,7 +115,7 @@ impl CliCurve for Bls12_381 {
                         kind.as_str(),
                         pk.domain_size.trailing_zeros()
                     ));
-                    return Ok(b);
+                    return Ok((kind, b));
                 }
                 Err(e) => log::debug(format!("backend auto: not {} ({e})", kind.as_str())),
             }
@@ -117,7 +125,10 @@ impl CliCurve for Bls12_381 {
              threads)",
             pk.domain_size.trailing_zeros()
         ));
-        Self::backend(BackendKind::Cpu, constant_work)
+        Ok((
+            BackendKind::Cpu,
+            Self::backend(BackendKind::Cpu, constant_work)?,
+        ))
     }
 
     fn native_witness(_: &Path, _: &Path) -> Result<Vec<Self::ScalarField>, WitnessError> {

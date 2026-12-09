@@ -447,6 +447,76 @@ fn metal_proves_every_artifact_and_traces_as_the_cpu() {
     }
 }
 
+/// `bench` takes the curve from the zkey: on the smallest BLS12-381 artifact every mode
+/// writes its verified rows on every backend this binary has, snarkjs accepts each mode's
+/// first proof, and `--constant-work` is refused as `prove` refuses it.
+#[test]
+fn bench_runs_every_mode_and_backend() {
+    let Some(art) = artifacts("bench_runs_every_mode_and_backend")
+        .into_iter()
+        .next()
+    else {
+        return;
+    };
+    let js = snarkjs_bin();
+    let dir = scratch("bench");
+    let name = art.file_name().unwrap().to_str().unwrap();
+    let mut runs = vec![("cpu", "both"), ("cpu", "cold-process"), ("auto", "both")];
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    runs.push(("metal", "both"));
+    #[cfg(feature = "wgpu")]
+    runs.push(("wgpu", "both"));
+    for (backend, mode) in runs {
+        let mut line = format!(
+            "bench --artifacts {} --variant {name} --reps 2 --backend {backend} --mode {mode} \
+             --csv b.csv",
+            root().display()
+        );
+        if let Some(js) = &js {
+            line.push_str(&format!(" --snarkjs {js}"));
+        }
+        let o = snarkrs(&dir, &line);
+        expect(&o, 0, &line);
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(out.contains(&format!("=== {name} (")), "{out}");
+        assert!(out.contains(", bls12381) ==="), "{out}");
+        let csv = std::fs::read_to_string(dir.join("b.csv")).unwrap();
+        let rows: Vec<Vec<&str>> = csv
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').collect())
+            .collect();
+        let want: &[&str] = match mode {
+            "both" => &["cold-inprocess", "cold-inprocess", "warm", "warm"],
+            _ => &["cold-process", "cold-process"],
+        };
+        assert_eq!(
+            rows.iter().map(|r| r[8]).collect::<Vec<_>>(),
+            want,
+            "{line}"
+        );
+        for r in &rows {
+            assert_eq!((r[4], r[6], r[7], r[17]), (name, "ours", backend, "yes"));
+            assert!(r[10].parse::<f64>().unwrap() > 0.0, "{line}");
+        }
+        if js.is_some() {
+            assert!(out.contains("snarkjs accepted the"), "{out}");
+        }
+    }
+    let line = format!(
+        "bench --artifacts {} --variant {name} --reps 1 --constant-work",
+        root().display()
+    );
+    let o = snarkrs(&dir, &line);
+    expect(&o, 1, &line);
+    assert!(
+        said(&o).contains("--constant-work is not yet supported on bls12381"),
+        "{}",
+        said(&o)
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `--subgroup-check` proves, and `trace` runs, on BLS12-381 keys.
 #[test]
 fn subgroup_check_and_trace_run() {

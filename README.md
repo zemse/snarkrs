@@ -192,8 +192,9 @@ prove` and `fullprove`, the vkey's `curve` for `groth16 verify`, the wasm's prim
 calculate` (circom `-p bls12381`). On a BLS12-381 file these run and match snarkjs: `groth16
 prove`, `fullprove` and `verify`, `wtns calculate`, `debug` and `export json`, `zkey export
 verificationkey` and `json`, `file info` and `trace`. snarkjs verifies the
-proofs and snarkrs verifies snarkjs'. The whole ceremony runs too, `powersoftau new bls12381`
-through `groth16 setup`, `zkey contribute`, `beacon`, `verify` and the bellman exchange, and
+proofs and snarkrs verifies snarkjs'. `bench` takes each variant's curve from its zkey, so
+`--artifacts bench/artifacts-bls12381` times BLS12-381 on any of its backends. The whole
+ceremony runs too, `powersoftau new bls12381` through `groth16 setup`, `zkey contribute`, `beacon`, `verify` and the bellman exchange, and
 the r1cs commands with `wtns check`: every step that is deterministic writes snarkjs' bytes,
 and each side verifies the other's contributions.
 
