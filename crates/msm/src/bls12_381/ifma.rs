@@ -19,19 +19,21 @@
 //!
 //! A flush walks the pending entries in groups of eight, lane `l` of group `g` holding
 //! entry `8g + l`, so the forward prefix product is eight interleaved chains, one per lane.
-//! The eight chain totals are inverted together (one scalar inversion) and the backward
-//! pass recovers each entry's inverse lane-parallel. Doublings and cancellations are lane
+//! The chains run in Fq for both groups: a G2 denominator goes in as its norm and its
+//! inverse comes back as the conjugate over that. The eight chain totals are inverted
+//! together (one scalar inversion) and the backward pass recovers each entry's inverse
+//! lane-parallel. Doublings and cancellations are lane
 //! masks: a doubling swaps in `3x^2` over `2y` (the result formulas are shared, since
 //! `px == bx` there), a cancellation contributes ONE and is not written back.
 
 use core::arch::x86_64::*;
 use std::sync::OnceLock;
 
-use ark_ff::{AdditiveGroup, BigInt, Field};
+use ark_ff::{BigInt, Field};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2, FQ_MOD, FQ_N0};
-use snarkrs_field::bls12_381::{g1, g2, Fq, Fq2};
+use snarkrs_field::bls12_381::{g1, g2, Fq};
 
 use super::{signed_digit, BasesView, Work};
 
@@ -593,9 +595,11 @@ pub(crate) trait Lanes: Copy + Send + Sync {
     unsafe fn enter(xs: &[Self::Raw; 8]) -> Self;
     /// And back out, canonical.
     unsafe fn leave(&self) -> [Self::Raw; 8];
-    /// Every lane's inverse, canonical, all lanes nonzero and below `16 p`, through one
-    /// scalar inversion.
-    unsafe fn invert(&self) -> Self;
+    /// An Fq value that is zero only where `self` is, for the round to invert in its
+    /// place: the element itself for Fq, its norm for Fq2.
+    unsafe fn norm(&self) -> V;
+    /// `num / self` from the inverse of [`norm`](Lanes::norm).
+    unsafe fn quotient(&self, num: &Self, norm_inv: &V) -> Self;
 }
 
 /// Reads a 2^416-domain integer `a = v 2^416` as an ark element, which is `v 2^32`.
@@ -615,22 +619,27 @@ fn put_lane(cols: &mut [[u64; 8]; N], l: usize, x: &Fq) {
     }
 }
 
-/// Montgomery's trick over eight ark elements of `v 2^32`, then a factor 2^64 turns
-/// `v^-1 2^-32` into `v^-1 2^32`, which is `v^-1` in the 2^416 domain.
-fn invert8<F: Field>(f: &[F; 8], inverse: impl Fn(F) -> F) -> [F; 8] {
-    let mut prefix = [F::ONE; 8];
-    let mut acc = F::ONE;
+/// Every lane's inverse, canonical, all lanes nonzero and below `16 p`, through one scalar
+/// inversion: Montgomery's trick over the eight lanes as ark elements of `v 2^32`, then a
+/// factor 2^64 turns `v^-1 2^-32` into `v^-1 2^32`, which is `v^-1` in the 2^416 domain.
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn invert(x: &V) -> V {
+    let cols = store_lanes(&reduce(x));
+    let f: [Fq; 8] = core::array::from_fn(|l| lane_fq(&cols, l));
+    let mut prefix = [Fq::ONE; 8];
+    let mut acc = Fq::ONE;
     for l in 0..8 {
         prefix[l] = acc;
         acc *= f[l];
     }
-    let mut inv = inverse(acc) * F::from(1u128 << 64);
-    let mut out = [F::ONE; 8];
+    let total = RawFq::from_fq(&acc).inv().expect("inverse of zero");
+    let mut inv = total.to_fq() * Fq::from(1u128 << 64);
+    let mut out = [[0u64; 8]; N];
     for l in (0..8).rev() {
-        out[l] = inv * prefix[l];
+        put_lane(&mut out, l, &(inv * prefix[l]));
         inv *= f[l];
     }
-    out
+    load_lanes(&out)
 }
 
 impl Lanes for V {
@@ -729,21 +738,15 @@ impl Lanes for V {
         }
         out
     }
+    #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn invert(&self) -> Self {
-        let cols = store_lanes(&reduce(self));
-        let mut f = [Fq::ZERO; 8];
-        for (l, fl) in f.iter_mut().enumerate() {
-            *fl = lane_fq(&cols, l);
-        }
-        let inv = invert8(&f, |x| {
-            RawFq::from_fq(&x).inv().expect("inverse of zero").to_fq()
-        });
-        let mut out = [[0u64; 8]; N];
-        for (l, il) in inv.iter().enumerate() {
-            put_lane(&mut out, l, il);
-        }
-        load_lanes(&out)
+    unsafe fn norm(&self) -> V {
+        *self
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn quotient(&self, num: &Self, norm_inv: &V) -> Self {
+        mul(num, norm_inv)
     }
 }
 
@@ -850,26 +853,21 @@ impl Lanes for V2 {
         }
         out
     }
+    /// `c0^2 + c1^2`, below `4p`.
+    #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn invert(&self) -> Self {
-        let (c0, c1) = (store_lanes(&reduce(&self.0)), store_lanes(&reduce(&self.1)));
-        // Both components carry the same 2^32, so the element is `v 2^32` as for Fq.
-        let mut f = [Fq2::ZERO; 8];
-        for (l, fl) in f.iter_mut().enumerate() {
-            *fl = Fq2::new(lane_fq(&c0, l), lane_fq(&c1, l));
-        }
-        let inv = invert8(&f, |x| {
-            RawFq2::from_fq2(&x)
-                .inv()
-                .expect("inverse of zero")
-                .to_fq2()
-        });
-        let (mut o0, mut o1) = ([[0u64; 8]; N], [[0u64; 8]; N]);
-        for (l, il) in inv.iter().enumerate() {
-            put_lane(&mut o0, l, &il.c0);
-            put_lane(&mut o1, l, &il.c1);
-        }
-        V2(load_lanes(&o0), load_lanes(&o1))
+    unsafe fn norm(&self) -> V {
+        add(&sqr(&self.0), &sqr(&self.1))
+    }
+    /// `num conj(self) / norm`: the two halves of `self / norm`, then a Karatsuba product
+    /// by the conjugate, `(a0 b0 + a1 b1) + (a1 b0 - a0 b1) u`, below `4p` and `7p`.
+    #[inline(always)]
+    unsafe fn quotient(&self, num: &Self, norm_inv: &V) -> Self {
+        let (b0, b1) = (mul(&self.0, norm_inv), mul(&self.1, norm_inv));
+        let v0 = mul(&num.0, &b0);
+        let v1 = mul(&num.1, &b1);
+        let s = mul(&add(&num.0, &num.1), &sub(&b0, &b1, 3));
+        V2(add(&v0, &v1), sub(&add_lazy(&s, &v1), &v0, 3))
     }
 }
 
@@ -1009,6 +1007,8 @@ pub(crate) struct Fill<'a, P: IfmaCurve> {
     side: Option<Side<P::F>>,
     /// Per group of eight: what the backward pass needs, [`SAVED`] vectors.
     saved: Vec<P::L>,
+    /// And the product of the norms of the denominators before the group, then its own.
+    chain: Vec<V>,
     cancels: Vec<u8>,
     batch: usize,
 }
@@ -1016,8 +1016,8 @@ pub(crate) struct Fill<'a, P: IfmaCurve> {
 /// Groups of eight a round's forward pass prefetches ahead of the one it is on.
 const PREFETCH: usize = 4;
 
-/// Prefix product, denominator, numerator, `bx + px`, `bx`, `by`.
-const SAVED: usize = 6;
+/// Denominator, numerator, `bx + px`, `bx`, `by`.
+const SAVED: usize = 5;
 
 impl<'a, P: IfmaCurve> Fill<'a, P> {
     const W: usize = P::L::LIMBS;
@@ -1049,6 +1049,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             retry: Vec::new(),
             side: None,
             saved: Vec::with_capacity(cap.div_ceil(8) * SAVED),
+            chain: Vec::with_capacity(cap.div_ceil(8) * 2),
             cancels: Vec::with_capacity(cap.div_ceil(8)),
             batch,
         }
@@ -1154,9 +1155,10 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         let w = Self::W;
         let groups = n.div_ceil(8);
         self.saved.clear();
+        self.chain.clear();
         self.cancels.clear();
         let one = P::L::one();
-        let mut acc = one;
+        let mut acc = splat(&ONE);
         // The bucket rows a round touches are scattered over the whole bucket array, a few
         // MiB on a wide window, so the loads below wait on L2 or L3 without this.
         for i in 0..(PREFETCH * 8).min(n) {
@@ -1194,31 +1196,33 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
                 }
                 den = P::L::select(cancel, &one, &den);
             }
+            let norm = den.norm();
             self.saved
-                .extend_from_slice(&[acc, den, num, bx.add_lazy(&px), bx, by]);
+                .extend_from_slice(&[den, num, bx.add_lazy(&px), bx, by]);
+            self.chain.extend_from_slice(&[acc, norm]);
             self.cancels.push(cancel);
-            acc = acc.mul(&den);
+            acc = mul(&acc, &norm);
         }
 
-        let mut inv = acc.invert();
+        let mut inv = invert(&acc);
 
         for g in (0..groups).rev() {
             let s = &self.saved[g * SAVED..][..SAVED];
-            let d_inv = inv.mul(&s[0]);
-            inv = inv.mul(&s[1]);
-            let lambda = s[2].mul(&d_inv);
-            let x3 = lambda.sqr().sub_fold(&s[3], Self::XC, Self::XS, true);
+            let norm_inv = mul(&inv, &self.chain[2 * g]);
+            inv = mul(&inv, &self.chain[2 * g + 1]);
+            let lambda = s[0].quotient(&s[1], &norm_inv);
+            let x3 = lambda.sqr().sub_fold(&s[2], Self::XC, Self::XS, true);
             let y3 =
                 lambda
-                    .mul(&s[4].sub(&x3, Self::XD))
-                    .sub_fold(&s[5], Self::YC, Self::YS, false);
+                    .mul(&s[3].sub(&x3, Self::XD))
+                    .sub_fold(&s[4], Self::YC, Self::YS, false);
             let (b_off, _, len, _) = self.group(g);
             let cancel = self.cancels[g];
             // A cancelled lane writes its bucket's old row back. A round holds each bucket
             // at most once, so the rows are distinct.
             let bk = self.buckets.as_mut_ptr();
-            P::L::select(cancel, &s[4], &x3).store(bk, &b_off, 0, len);
-            P::L::select(cancel, &s[5], &y3).store(bk, &b_off, w, len);
+            P::L::select(cancel, &s[3], &x3).store(bk, &b_off, 0, len);
+            P::L::select(cancel, &s[4], &y3).store(bk, &b_off, w, len);
             let lo = 8 * g;
             for l in 0..len {
                 let b = self.pend_b[lo + l] as usize;

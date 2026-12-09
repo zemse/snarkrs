@@ -10,7 +10,7 @@ use ark_ec::{CurveGroup, PrimeGroup, VariableBaseMSM};
 use ark_ff::{AdditiveGroup, PrimeField, UniformRand, Zero};
 use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
 use snarkrs_field::bls12_381::fill::BucketFill;
-use snarkrs_field::bls12_381::Fr;
+use snarkrs_field::bls12_381::{Fq2, Fr};
 
 fn skip() -> bool {
     if available() {
@@ -159,7 +159,15 @@ fn field_ops_match_ark() {
                 assert_eq!(prod[l], ra[l].mul(rb[l]));
             }
             if a.iter().all(|x| !x.is_zero()) {
-                assert_eq!(unlanes(&va.invert()), a.map(|x| x.inverse().unwrap()));
+                assert_eq!(unlanes(&invert(&va)), a.map(|x| x.inverse().unwrap()));
+                assert_eq!(
+                    unlanes(&invert(&big)),
+                    want(|x, y| (x + x + x + y + y).inverse().unwrap())
+                );
+                assert_eq!(
+                    unlanes(&va.quotient(&vb, &invert(&va.norm()))),
+                    want(|x, y| y / x)
+                );
             }
         }
     }
@@ -246,7 +254,16 @@ fn fq2_ops_match_ark() {
                 assert_eq!(z >> l & 1 != 0, x.is_zero());
             }
             if a.iter().all(|x| !x.is_zero()) {
-                assert_eq!(unlanes2(&va.invert()), a.map(|x| x.inverse().unwrap()));
+                assert_eq!(
+                    unlanes2(&va.quotient(&vb, &invert(&va.norm()))),
+                    want(|x, y| y / x)
+                );
+                // A denominator as wide as a round's: twice a bucket's y.
+                let den = wide.add(&prod);
+                assert_eq!(
+                    unlanes2(&den.quotient(&wide, &invert(&den.norm()))),
+                    want(|x, y| (x * y + x * y + x) / (x * y + x * y + x + x * y))
+                );
             }
         }
     }
