@@ -76,7 +76,7 @@ impl CliCurve for Bls12_381 {
             BackendKind::Cpu if constant_work => Ok(Box::new(BlsCpuBackend::constant_work())),
             BackendKind::Cpu => Ok(Box::new(BlsCpuBackend::new())),
             BackendKind::Wgpu => bls_wgpu_backend(),
-            BackendKind::Metal => bls_metal_backend(),
+            BackendKind::Metal => bls_metal_backend(constant_work),
             BackendKind::Cuda => bls_cuda_backend(),
         }
     }
@@ -103,7 +103,7 @@ impl CliCurve for Bls12_381 {
         );
         for kind in order {
             let made = match kind {
-                BackendKind::Metal => bls_metal_backend(),
+                BackendKind::Metal => bls_metal_backend(constant_work),
                 BackendKind::Cuda => bls_cuda_backend(),
                 _ => break,
             };
@@ -156,14 +156,10 @@ pub fn bls_cpu_points(domain_size: usize, witness: &[snarkrs_field::bls12_381::F
 /// before the backend is built or opened so the refusal is the same on every binary.
 fn bls_constant_work(kind: BackendKind) -> Result<()> {
     match kind {
-        BackendKind::Cpu => Ok(()),
+        BackendKind::Cpu | BackendKind::Metal => Ok(()),
         BackendKind::Wgpu => anyhow::bail!(
             "--constant-work is not yet supported on bls12381 with --backend wgpu: its wgpu \
              backend skips zero scalars and zero digits"
-        ),
-        BackendKind::Metal => anyhow::bail!(
-            "--constant-work is not yet supported on bls12381 with --backend metal: its Metal \
-             backend skips zero and one witness values"
         ),
         BackendKind::Cuda => anyhow::bail!(
             "--constant-work is not yet supported on bls12381 with --backend cuda: its CUDA \
@@ -174,9 +170,9 @@ fn bls_constant_work(kind: BackendKind) -> Result<()> {
 
 /// What `--backend auto` tries on BLS12-381, in order, before the CPU: Metal from
 /// [`BLS_METAL_AUTO_MIN_DOMAIN`] where this binary has it, then CUDA where the CPU's share
-/// per thread is above [`BLS_CUDA_AUTO_MIN_POINTS`]. Nothing under `--constant-work`, which
-/// only the CPU has on this curve (see [`bls_constant_work`]). Never wgpu; see
-/// [`BLS_CUDA_AUTO_MIN_POINTS`].
+/// per thread is above [`BLS_CUDA_AUTO_MIN_POINTS`]. Nothing under `--constant-work`, whose
+/// crossovers are unmeasured (only the CPU and Metal have it on this curve, see
+/// [`bls_constant_work`]). Never wgpu; see [`BLS_CUDA_AUTO_MIN_POINTS`].
 pub fn bls_auto_order(
     domain_size: usize,
     cpu_points: usize,
@@ -248,15 +244,19 @@ fn bls_cuda_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
 pub const BLS_METAL_AUTO_MIN_DOMAIN: usize = 1 << 15;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-fn bls_metal_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
+fn bls_metal_backend(constant_work: bool) -> Result<Box<dyn Backend<Bls12_381>>> {
+    use snarkrs_metal::bls12_381::BlsMetalBackend;
+    let backend = match constant_work {
+        true => BlsMetalBackend::constant_work(),
+        false => BlsMetalBackend::new(),
+    };
     Ok(Box::new(
-        snarkrs_metal::bls12_381::BlsMetalBackend::new()
-            .map_err(|e| crate::unavailable(BackendKind::Metal, e))?,
+        backend.map_err(|e| crate::unavailable(BackendKind::Metal, e))?,
     ))
 }
 
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn bls_metal_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
+fn bls_metal_backend(_: bool) -> Result<Box<dyn Backend<Bls12_381>>> {
     Err(crate::no_metal())
 }
 
@@ -289,12 +289,13 @@ mod tests {
         );
     }
 
-    /// The CPU has `--constant-work` on BLS12-381; every other backend refuses it by name
-    /// until it lifts its own arm.
+    /// The CPU and Metal have `--constant-work` on BLS12-381; every other backend refuses
+    /// it by name until it lifts its own arm.
     #[test]
     fn bls_constant_work_is_per_backend() {
         assert!(bls_constant_work(BackendKind::Cpu).is_ok());
-        for kind in [BackendKind::Wgpu, BackendKind::Metal, BackendKind::Cuda] {
+        assert!(bls_constant_work(BackendKind::Metal).is_ok());
+        for kind in [BackendKind::Wgpu, BackendKind::Cuda] {
             let e = bls_constant_work(kind).unwrap_err().to_string();
             assert!(
                 e.contains(&format!("bls12381 with --backend {}", kind.as_str())),

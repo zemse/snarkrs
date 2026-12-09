@@ -295,7 +295,7 @@ fn exports_match_snarkjs() {
 }
 
 /// What BLS12-381 does not have yet says so, exit 1, and writes nothing: the ceremony on
-/// wgpu and CUDA, and constant work off the CPU.
+/// wgpu and CUDA, and constant work off the CPU and Metal.
 /// A BLS12-381 key with a BN254 witness names both curves.
 #[test]
 fn what_bls12_381_lacks_is_refused_by_name() {
@@ -316,11 +316,6 @@ fn what_bls12_381_lacks_is_refused_by_name() {
         (
             "g16p circuit.zkey circuit.wtns p.json q.json --backend metal",
             "backend `metal` is unavailable",
-        ),
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        (
-            "g16p circuit.zkey circuit.wtns p.json q.json --backend metal --constant-work",
-            "--constant-work is not yet supported on bls12381",
         ),
         // A binary without CUDA says so; one with it proves where there is a device.
         #[cfg(not(feature = "cuda"))]
@@ -414,8 +409,9 @@ fn what_bls12_381_lacks_is_refused_by_name() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// `groth16 prove --backend metal` on every artifact: the proof verifies here and in
-/// snarkjs, and the Metal trace is the CPU's but for the backend's name.
+/// `groth16 prove --backend metal`, with and without `--constant-work`, on every artifact:
+/// both proofs verify here and in snarkjs, and the Metal trace is the CPU's but for the
+/// backend's name.
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn metal_proves_every_artifact_and_traces_as_the_cpu() {
@@ -426,6 +422,9 @@ fn metal_proves_every_artifact_and_traces_as_the_cpu() {
         for line in [
             "groth16 prove circuit.zkey circuit.wtns m.json m_public.json --backend metal",
             "groth16 verify vkey.json m_public.json m.json",
+            "groth16 prove circuit.zkey circuit.wtns cw.json cw_public.json --backend metal \
+             --constant-work",
+            "groth16 verify vkey.json cw_public.json cw.json",
             "trace --zkey circuit.zkey --witness circuit.wtns --backend metal --out tm.txt",
             "trace --zkey circuit.zkey --witness circuit.wtns --backend cpu --out tc.txt",
         ] {
@@ -439,9 +438,14 @@ fn metal_proves_every_artifact_and_traces_as_the_cpu() {
             art.display()
         );
         if let Some(js) = &js {
-            let (code, out) = snarkjs(js, &dir, "groth16 verify vkey.json m_public.json m.json");
-            assert_eq!(code, 0, "{}: snarkjs: {out}", art.display());
-            assert!(out.contains("OK!"), "{out}");
+            for line in [
+                "groth16 verify vkey.json m_public.json m.json",
+                "groth16 verify vkey.json cw_public.json cw.json",
+            ] {
+                let (code, out) = snarkjs(js, &dir, line);
+                assert_eq!(code, 0, "{}: snarkjs {line}: {out}", art.display());
+                assert!(out.contains("OK!"), "{out}");
+            }
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -449,8 +453,8 @@ fn metal_proves_every_artifact_and_traces_as_the_cpu() {
 
 /// `bench` takes the curve from the zkey: on the smallest BLS12-381 artifact every mode
 /// writes its verified rows on every backend this binary has, snarkjs accepts each mode's
-/// first proof, `--constant-work` benches on the CPU and is refused off it as `prove`
-/// refuses it.
+/// first proof, `--constant-work` benches on the CPU and Metal and is refused off them as
+/// `prove` refuses it.
 #[test]
 fn bench_runs_every_mode_and_backend() {
     let Some(art) = artifacts("bench_runs_every_mode_and_backend")
@@ -470,7 +474,7 @@ fn bench_runs_every_mode_and_backend() {
         ("auto", "cold-process", " --constant-work"),
     ];
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    runs.push(("metal", "both", ""));
+    runs.extend([("metal", "both", ""), ("metal", "both", " --constant-work")]);
     #[cfg(feature = "wgpu")]
     runs.push(("wgpu", "both", ""));
     for (backend, mode, cw) in runs {
