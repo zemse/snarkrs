@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ark_ec::short_weierstrass::{Affine, Projective};
-use snarkrs_ceremony::bls::BlsCeremony;
+use snarkrs_ceremony::bls::{self, lagrange_evaluations_with, BlsCeremony};
 use snarkrs_ceremony::contribute::{self, Check};
 use snarkrs_ceremony::ptau::PtauOf;
 use snarkrs_ceremony::ptau_export::ptau_convert;
@@ -132,7 +132,9 @@ fn scalars(n: usize, seed: u64, short: bool) -> Vec<Fr> {
 }
 
 /// The group FFT on the device equals the CPU's on blocks of every size up to 2^12 in G1
-/// and 2^10 in G2, inside and outside the subgroup.
+/// and 2^10 in G2, inside and outside the subgroup. The device's ladder has no GLV, so
+/// outside it is held to the literal transform the CPU's checked path falls back to (the
+/// CPU engine's own GLV ladder is right only inside).
 #[test]
 fn the_group_fft_is_the_cpus() {
     let Some(gpu) = cuda() else { return };
@@ -143,7 +145,7 @@ fn the_group_fft_is_the_cpus() {
             let x = points::<g1::Config>(1 << bits, outside, 7 + bits);
             assert_eq!(
                 gpu.lagrange_g1(&x).unwrap(),
-                cpu.lagrange_g1(&x).unwrap(),
+                lagrange_evaluations_with(&cpu, &x).unwrap(),
                 "G1 2^{bits}, outside {outside}"
             );
         }
@@ -151,7 +153,7 @@ fn the_group_fft_is_the_cpus() {
             let x = points::<g2::Config>(1 << bits, outside, 11 + bits);
             assert_eq!(
                 gpu.lagrange_g2(&x).unwrap(),
-                cpu.lagrange_g2(&x).unwrap(),
+                lagrange_evaluations_with(&cpu, &x).unwrap(),
                 "G2 2^{bits}, outside {outside}"
             );
         }
@@ -163,7 +165,9 @@ fn the_group_fft_is_the_cpus() {
 }
 
 /// The multiexp on the device equals the CPU's over sizes across one run and several, full
-/// and 32-bit scalars, inside and outside the subgroup.
+/// and 32-bit scalars, inside and outside the subgroup. Both engines are GLV Pippengers,
+/// right only inside, so outside each is called through the checked `bls::msm`, which hands
+/// a subgroup failure with full scalars to the literal multiexp, as the ceremony does.
 #[test]
 fn the_multiexp_is_the_cpus() {
     let Some(gpu) = cuda() else { return };
@@ -177,16 +181,32 @@ fn the_multiexp_is_the_cpus() {
     ] {
         let s = scalars(n, n as u64, short);
         let b1 = points::<g1::Config>(n, outside, 3);
+        let (g, c) = if outside {
+            (
+                bls::msm("test", &gpu, &b1, &s),
+                bls::msm("test", &cpu, &b1, &s),
+            )
+        } else {
+            (gpu.msm_g1(&b1, &s), cpu.msm_g1(&b1, &s))
+        };
         assert_eq!(
-            gpu.msm_g1(&b1, &s).unwrap().into_affine(),
-            cpu.msm_g1(&b1, &s).unwrap().into_affine(),
+            g.unwrap().into_affine(),
+            c.unwrap().into_affine(),
             "G1 n {n}, outside {outside}, short {short}"
         );
         let b2 = points::<g2::Config>(n.min(20_000), outside, 5);
         let s2 = &s[..b2.len()];
+        let (g, c) = if outside {
+            (
+                bls::msm("test", &gpu, &b2, s2),
+                bls::msm("test", &cpu, &b2, s2),
+            )
+        } else {
+            (gpu.msm_g2(&b2, s2), cpu.msm_g2(&b2, s2))
+        };
         assert_eq!(
-            gpu.msm_g2(&b2, s2).unwrap().into_affine(),
-            cpu.msm_g2(&b2, s2).unwrap().into_affine(),
+            g.unwrap().into_affine(),
+            c.unwrap().into_affine(),
             "G2 n {}, outside {outside}, short {short}",
             b2.len()
         );
@@ -285,7 +305,7 @@ fn contribute_and_beacon_are_the_cpus_bytes() {
             &f(&format!("{tag}.b.ptau")),
             Some("bls-cuda beacon"),
             &hash,
-            4,
+            10,
             key,
         )
         .unwrap();
@@ -321,7 +341,7 @@ fn contribute_and_beacon_are_the_cpus_bytes() {
             &f(&format!("{tag}.z2.zkey")),
             Some("bls-cuda beacon"),
             &[0xa5u8; 32],
-            4,
+            10,
             key,
         )
         .unwrap();
