@@ -1428,11 +1428,13 @@ impl SpilledTerms {
         let lo = bucket.slots.start;
         let spare = self.spare.lock().unwrap_or_else(|p| p.into_inner()).take();
         let (mut cursor, mut terms) = spare.map_or_else(Default::default, |s| (s.offsets, s.terms));
-        cursor.clear();
-        cursor.extend_from_slice(&self.counts[list as usize][bucket.slots.clone()]);
+        let counts = &self.counts[list as usize][bucket.slots.clone()];
+        refill(&mut cursor, counts.len() + 1);
+        cursor.extend_from_slice(counts);
         cursor.push(0);
-        terms.clear();
-        terms.resize(counts_to_starts(&mut cursor), PointTerm::EMPTY);
+        let total = counts_to_starts(&mut cursor);
+        refill(&mut terms, total);
+        terms.resize(total, PointTerm::EMPTY);
         let corrupt = || CeremonyError::BadParams("a spilled term list came back changed".into());
         let mut buf = vec![0u8; LOAD_STEP.min(bucket.records as usize * BUCKET_RECORD)];
         let mut done = 0u64;
@@ -1468,6 +1470,17 @@ impl SpilledTerms {
             }
         }
         Ok(slots(cursor, terms))
+    }
+}
+
+/// `v` emptied, with room for `n`. A vector too small is dropped before its replacement is
+/// allocated, at exactly `n`, rather than grown: growing copies it into a block of up to
+/// twice the size while it is still held.
+fn refill<T>(v: &mut Vec<T>, n: usize) {
+    v.clear();
+    if v.capacity() < n {
+        *v = Vec::new();
+        v.reserve_exact(n);
     }
 }
 
