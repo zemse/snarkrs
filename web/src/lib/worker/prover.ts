@@ -64,8 +64,8 @@ type BlsWasm = {
   bls_free: (p: number, n: number) => void;
   bls_zkey_take: (p: number, n: number) => void;
   bls_wtns_take: (p: number, n: number) => void;
-  bls_prepare: () => Promise<string>;
-  bls_prove: () => Promise<string>;
+  bls_prepare: (constantWork?: boolean) => Promise<string>;
+  bls_prove: (constantWork?: boolean) => Promise<string>;
   bls_prove_trace?: () => Promise<string>;
   bls_selftest: (random?: number) => Promise<string>;
   bls_verify: (vkey: string, pub: string, proof: string) => boolean;
@@ -400,9 +400,15 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
 
   /// Uploads every base vector and both twiddle tables to the GPU. This is the cost snarkjs
   /// has no equivalent of, so it is reported on its own line and never folded into a proof.
-  async prepare() {
+  ///
+  /// `constantWork` matters on BLS12-381 only, whose stage 0 tables and MSM plans are built
+  /// for one mode here; BN254 takes the mode per proof.
+  async prepare({ constantWork = false }) {
+    if (typeof constantWork !== 'boolean') throw new Error('constantWork must be a boolean');
     const t0 = performance.now();
-    const r = JSON.parse(curve === 'bls12381' ? await bls().bls_prepare() : await w().prepare());
+    const r = JSON.parse(
+      curve === 'bls12381' ? await bls().bls_prepare(constantWork) : await w().prepare()
+    );
     return { ...r, wallMs: performance.now() - t0 };
   },
 
@@ -410,9 +416,8 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
     if (typeof constantWork !== 'boolean') throw new Error('constantWork must be a boolean');
     const t0 = performance.now();
     if (curve === 'bls12381') {
-      if (constantWork) throw new Error('constant work is not implemented on BLS12-381');
       // Into the BN254 reply's shape, so the page reads either the same way.
-      const b = JSON.parse(await bls().bls_prove());
+      const b = JSON.parse(await bls().bls_prove(constantWork));
       return {
         proof: b.proof,
         publicSignals: b.public,

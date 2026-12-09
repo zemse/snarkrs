@@ -86,8 +86,8 @@ export class Prover {
   load(base: string, name: string, onProgress: (p: any) => void, keepZkey = false) {
     return this.call('load', { base, name, keepZkey }, onProgress);
   }
-  prepare() {
-    return this.call('prepare');
+  prepare(constantWork = false) {
+    return this.call('prepare', { constantWork });
   }
   prove(constantWork = false) {
     return this.call('prove', { constantWork });

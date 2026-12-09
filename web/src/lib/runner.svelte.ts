@@ -602,7 +602,7 @@ export class Run {
       // ---- our side first, as asked. -------------------------------------------------
       row.status = 'webgpu';
       this.activity = `${c.label}: uploading ${(c.zkeyBytes / 1024 ** 2).toFixed(0)} MB to the GPU`;
-      const prep = await this.timed(this.est.prepareMs(c), () => p.prepare());
+      const prep = await this.timed(this.est.prepareMs(c), () => p.prepare(constantWork));
       row.prepareMs = prep.wallMs;
       this.est.observePrepare();
 

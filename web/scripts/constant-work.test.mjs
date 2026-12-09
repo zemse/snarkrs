@@ -133,6 +133,107 @@ test('cold proving is not exposed by the worker without a retained-input loader'
   assert.deepEqual(w.calls, []);
 });
 
+// A BLS12-381 key: the worker reads n8q = 48 at the head of section 2 and loads the second
+// package, here the same stub.
+async function blsWorker() {
+  const calls = [], replies = [];
+  let bridge;
+  const scope = {
+    location: { href: 'https://test/', origin: 'https://test' },
+    postMessage(data) {
+      replies.push(data);
+      bridge?.onmessage?.({ data });
+    }
+  };
+  class Worker {
+    constructor() { bridge = this; }
+    postMessage(data) { void scope.onmessage({ data }); }
+    terminate() {}
+  }
+  const zkey = new Uint8Array(12 + 12 + 4 + 48);
+  const dv = new DataView(zkey.buffer);
+  zkey.set([0x7a, 0x6b, 0x65, 0x79]);
+  dv.setUint32(4, 1, true);
+  dv.setUint32(8, 1, true);
+  dv.setUint32(12, 2, true);
+  dv.setBigUint64(16, 52n, true);
+  dv.setUint32(24, 48, true);
+  const files = {
+    'circuit.zkey': zkey,
+    'circuit.wtns': new Uint8Array(16),
+    'vkey.json': new TextEncoder().encode('{}'),
+    'public.json': new TextEncoder().encode('["1"]')
+  };
+  const fetch = async (url) => {
+    const body = files[url.split('/').at(-1)];
+    return new Response(body, { headers: { 'content-length': String(body.length) } });
+  };
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const load = modules({ self: scope, fetch }, {
+    '../pkg-version': { PKG_VERSION: 'test', PKG_BLS_VERSION: 'test' },
+    './worker/prover?worker': { default: Worker }
+  }, {
+    default: async () => {},
+    start() {},
+    create_prover: async () => {},
+    caps: () => '{}',
+    wasm_memory: () => memory,
+    wasm_memory_bytes: () => 0,
+    zkey_curve: () => 'bls12381',
+    bls_create_prover: async () => {},
+    bls_alloc: () => 8,
+    bls_free() {},
+    bls_zkey_take() {},
+    bls_wtns_take() {},
+    bls_prepare: async (constantWork) => {
+      calls.push(['prepare', constantWork]);
+      return JSON.stringify({ prepare_ms: 1, constant_work: constantWork });
+    },
+    bls_prove: async (constantWork) => {
+      calls.push(['prove', constantWork]);
+      return JSON.stringify({
+        proof: { test: true }, public: ['1'], total_ms: 1, ntt_ms: 0, msm_ms: 0, verify_ms: 0
+      });
+    }
+  });
+  await load('lib/worker/prover.ts');
+  const { Prover } = await load('lib/prover.ts');
+  const prover = new Prover();
+  await prover.init('/pkg', 'floor');
+  const loaded = await prover.load('/art', 'bls12381/test', () => {});
+  assert.equal(loaded.curve, 'bls12381');
+  return {
+    prover, calls,
+    async message(type, args = {}) {
+      await scope.onmessage({ data: { id: 100, type, ...args } });
+      return replies.at(-1);
+    }
+  };
+}
+
+for (const option of [undefined, false, true]) {
+  test(`BLS12-381 prepare and prove forward ${option} to WASM`, async () => {
+    const w = await blsWorker();
+    await w.prover.prepare(option);
+    const result = await w.prover.prove(option);
+    assert.deepEqual(w.calls, [['prepare', option ?? false], ['prove', option ?? false]]);
+    assert.equal(result.constantWork, option ?? false);
+    assert.equal(result.proof.test, true);
+  });
+}
+
+test('BLS12-381 prepare defaults omitted options to variable-work and rejects non-booleans', async () => {
+  const w = await blsWorker();
+  const result = await w.message('prepare');
+  assert.equal(result.ok, true);
+  for (const constantWork of ['true', 1, null]) {
+    const result = await w.message('prepare', { constantWork });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /constantWork must be a boolean/);
+  }
+  assert.deepEqual(w.calls, [['prepare', false]]);
+});
+
 async function runner(options = {}) {
   const calls = [], reports = [], instances = [], deadlines = [];
   const document = { visibilityState: 'visible' };

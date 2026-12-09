@@ -11,6 +11,12 @@
 //! `bls_prove_trace` (feature `debug-trace` only) returns the deterministic trace, which a laptop and a phone must agree
 //! on byte for byte. `bls_verify` checks a proof in snarkjs' shapes and `bls_unload` drops
 //! a circuit between circuits.
+//!
+//! Constant work (`snarkrs groth16 prove --constant-work`) is a property of the prepared
+//! circuit here, not of one proof as on BN254: its stage 0 tables and MSM plans are built
+//! from the key alone at `bls_prepare(true)`, by a second prover made the first time it is
+//! asked for. `bls_prove` takes the same flag and refuses a circuit prepared in the other
+//! mode rather than proving in a mode the page did not ask for.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -26,10 +32,13 @@ use snarkrs_groth16::{json, ProveError, StageTimings};
 
 use crate::bls12_381::{selftest, BlsWgpuCircuit, BlsWgpuProver};
 use crate::device::{LimitsProfile, WgpuBackend};
+use crate::msm::Work;
 
 struct State {
     device: Arc<WgpuBackend>,
     prover: Rc<BlsWgpuProver>,
+    /// The constant-work prover, made by the first `bls_prepare(true)`.
+    constant: Option<Rc<BlsWgpuProver>>,
     crypto: web_sys::Crypto,
     pk: Option<ProvingKeyOf<Bls12_381>>,
     circuit: Option<Rc<BlsWgpuCircuit>>,
@@ -156,6 +165,7 @@ pub async fn bls_create_prover(profile: Option<String>) -> Result<(), JsError> {
         *s.borrow_mut() = Some(State {
             device,
             prover: Rc::new(prover),
+            constant: None,
             crypto,
             pk: None,
             circuit: None,
@@ -186,15 +196,36 @@ pub fn bls_wtns_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
     })
 }
 
-/// Uploads the key taken by [`bls_zkey_take`]. JSON: `prepare_ms`, `device_bytes`,
-/// `g2_on_device`.
+/// Uploads the key taken by [`bls_zkey_take`], for constant-work proofs when
+/// `constant_work` is true (absent or false is the variable path). JSON: `prepare_ms`,
+/// `device_bytes`, `g2_on_device`, `constant_work`.
 #[wasm_bindgen]
-pub async fn bls_prepare() -> Result<String, JsError> {
-    let (device, prover, pk) = with_state(|s| {
-        let pk =
-            s.pk.take()
-                .ok_or_else(|| JsError::new("no zkey: call bls_zkey_take first"))?;
-        Ok((s.device.clone(), s.prover.clone(), pk))
+pub async fn bls_prepare(constant_work: Option<bool>) -> Result<String, JsError> {
+    let work = work_of(constant_work);
+    let (device, variable, constant) =
+        with_state(|s| Ok((s.device.clone(), s.prover.clone(), s.constant.clone())))?;
+    let prover = match (work, constant) {
+        (Work::Variable, _) => variable,
+        (Work::Constant, Some(constant)) => constant,
+        (Work::Constant, None) => {
+            let constant = Rc::new(
+                device
+                    .scoped("the BLS12-381 constant-work point module", || {
+                        BlsWgpuProver::with_device_and_work(device.clone(), Work::Constant)
+                    })
+                    .await
+                    .map_err(js)?,
+            );
+            with_state(|s| {
+                s.constant = Some(constant.clone());
+                Ok(())
+            })?;
+            constant
+        }
+    };
+    let pk = with_state(|s| {
+        s.pk.take()
+            .ok_or_else(|| JsError::new("no zkey: call bls_zkey_take first"))
     })?;
     let circuit = device
         .scoped("preparing the BLS12-381 circuit", || {
@@ -203,10 +234,11 @@ pub async fn bls_prepare() -> Result<String, JsError> {
         .await
         .map_err(js)?;
     let out = format!(
-        "{{\"prepare_ms\":{:.1},\"device_bytes\":{},\"g2_on_device\":{}}}",
+        "{{\"prepare_ms\":{:.1},\"device_bytes\":{},\"g2_on_device\":{},\"constant_work\":{}}}",
         circuit.prepare_us() as f64 / 1e3,
         circuit.device_bytes(),
-        circuit.g2_on_device()
+        circuit.g2_on_device(),
+        circuit.work() == Work::Constant
     );
     with_state(|s| {
         s.circuit = Some(Rc::new(circuit));
@@ -295,11 +327,37 @@ async fn msms(
     Ok((h, m))
 }
 
+/// The page's flag as a [`Work`]. Absent means variable, which is the native default too.
+fn work_of(constant_work: Option<bool>) -> Work {
+    if constant_work.unwrap_or(false) {
+        Work::Constant
+    } else {
+        Work::Variable
+    }
+}
+
+fn mode(work: Work) -> &'static str {
+    match work {
+        Work::Variable => "variable",
+        Work::Constant => "constant",
+    }
+}
+
 /// One proof, blinded from `crypto.getRandomValues` and checked here before it is returned.
-/// JSON: `proof`, `public` (snarkjs' shapes), `total_ms` and the stage timings.
+/// `constant_work` must be the mode [`bls_prepare`] was given. JSON: `proof`, `public`
+/// (snarkjs' shapes), `total_ms`, the stage timings and `constant_work`.
 #[wasm_bindgen]
-pub async fn bls_prove() -> Result<String, JsError> {
+pub async fn bls_prove(constant_work: Option<bool>) -> Result<String, JsError> {
     let (c, w, _busy) = claim()?;
+    let work = work_of(constant_work);
+    if c.work() != work {
+        return Err(JsError::new(&format!(
+            "the circuit was prepared for {} work and this proof asks for {} work; \
+             call bls_prepare with the same mode",
+            mode(c.work()),
+            mode(work)
+        )));
+    }
     let t0 = Instant::now();
     let mut t = StageTimings::default();
     let (_, m) = msms(&c, &w, true, &mut t).await.map_err(js)?;
@@ -314,13 +372,14 @@ pub async fn bls_prove() -> Result<String, JsError> {
         .map_err(|e| js(ProveError::SelfVerify(e)))?;
     t.verify_us += checked.elapsed().as_micros() as u64;
     Ok(format!(
-        "{{\"proof\":{},\"public\":{},\"total_ms\":{:.1},\"ntt_ms\":{:.1},\"msm_ms\":{:.1},\"verify_ms\":{:.1}}}",
+        "{{\"proof\":{},\"public\":{},\"total_ms\":{:.1},\"ntt_ms\":{:.1},\"msm_ms\":{:.1},\"verify_ms\":{:.1},\"constant_work\":{}}}",
         json::proof_to_string(&proof),
         json::public_to_string(public),
         t0.elapsed().as_secs_f64() * 1e3,
         t.ntt_us as f64 / 1e3,
         t.msm_us as f64 / 1e3,
-        t.verify_us as f64 / 1e3
+        t.verify_us as f64 / 1e3,
+        work == Work::Constant
     ))
 }
 

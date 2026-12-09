@@ -473,6 +473,11 @@ impl BlsWgpuCircuit {
         self.b2.is_some()
     }
 
+    /// The work mode of the prover that prepared this circuit.
+    pub fn work(&self) -> Work {
+        self.work
+    }
+
     fn check_witness(&self, w: &[Fr]) -> Result<(), ProveError> {
         if w.len() != self.pk.n_vars {
             return Err(ProveError::WitnessLength {
