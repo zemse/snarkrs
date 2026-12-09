@@ -155,7 +155,8 @@ fn bls_to_std(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw
 
 // ---- stage 0: A.w, B.w and their product, one thread a row ----
 // G_RP holds A's row pointers then B's; G_SV holds (signal, value id) pairs, A's then B's.
-struct GatherP { n: u32, rows_a: u32, rows_b: u32, rp_b: u32, p4: u32, p5: u32, p6: u32, p7: u32 }
+// `cw` 1 (constant work) multiplies every term, with no zero or one shortcut.
+struct GatherP { n: u32, rows_a: u32, rows_b: u32, rp_b: u32, cw: u32, p5: u32, p6: u32, p7: u32 }
 @group(0) @binding({{G_RP}}) var<storage, read> G_RP: array<u32>;
 @group(0) @binding({{G_SV}}) var<storage, read> G_SV: array<vec2<u32>>;
 @group(0) @binding({{G_VAL}}) var<storage, read> G_VAL: array<BlsFr>;
@@ -171,8 +172,12 @@ fn bls_gather_row(lo: u32, hi: u32) -> BlsFr {
     for (var k = lo; k < hi; k = k + 1u) {
         let sv = G_SV[k];
         let x = G_W[sv.x];
-        if (bls_fr_is_zero(x)) { continue; }
         let v = G_VAL[sv.y];
+        if (G_P.cw == 1u) {
+            acc = bls_fr_add(acc, bls_fr_mul(v, x));
+            continue;
+        }
+        if (bls_fr_is_zero(x)) { continue; }
         if (bls_fr_eq(x, one)) {
             acc = bls_fr_add(acc, v);
         } else {
@@ -366,7 +371,9 @@ fn bls_pointwise(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups)
 // Scalar `g` of a job is SA[g] below n1 and SB[sb_off + g - n1] above, both standard form.
 // Digit w of s: b = bits [w c, w c + c), d = b - 2^c [b >= 2^(c-1)] + bit (w c - 1). The top
 // window never borrows: W c >= 256 and every scalar is below r < 2^255.
-struct DigP { len: u32, start: u32, n1: u32, sb_off: u32, c: u32, nw: u32, nb: u32, p7: u32 }
+// `cw` 1 (constant work) gives every scalar an entry in every window, zero ones included:
+// a zero digit goes to its window's dummy bucket, key nw nb + w, which no reduce reads.
+struct DigP { len: u32, start: u32, n1: u32, sb_off: u32, c: u32, nw: u32, nb: u32, cw: u32 }
 @group(0) @binding({{D_SA}}) var<storage, read> D_SA: array<BlsFr>;
 @group(0) @binding({{D_SB}}) var<storage, read> D_SB: array<BlsFr>;
 @group(0) @binding({{D_CNT}}) var<storage, read_write> D_CNT: array<atomic<u32>>;
@@ -403,16 +410,24 @@ fn bls_scalar_is_zero(s: array<u32, 8>) -> bool {
     return (s[0] | s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7]) == 0u;
 }
 
+// The key of digit `d` in window `w`, or BLS_NO_KEY for none.
+const BLS_NO_KEY: u32 = 0xffffffffu;
+fn bls_key(d: vec2<u32>, w: u32) -> u32 {
+    if (d.x != 0u) { return w * D_P.nb + d.x - 1u; }
+    if (D_P.cw == 1u) { return D_P.nw * D_P.nb + w; }
+    return BLS_NO_KEY;
+}
+
 @compute @workgroup_size({{WG}})
 fn bls_count(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
              @builtin(local_invocation_index) lid: u32) {
     let t = bls_lin(wid, nwg, lid, {{WG}}u);
     if (t >= D_P.len) { return; }
     let s = bls_scalar(D_P.start + t);
-    if (bls_scalar_is_zero(s)) { return; }
+    if (D_P.cw == 0u && bls_scalar_is_zero(s)) { return; }
     for (var w = 0u; w < D_P.nw; w = w + 1u) {
-        let d = bls_digit(s, w, D_P.c);
-        if (d.x != 0u) { atomicAdd(&D_CNT[w * D_P.nb + d.x - 1u], 1u); }
+        let k = bls_key(bls_digit(s, w, D_P.c), w);
+        if (k != BLS_NO_KEY) { atomicAdd(&D_CNT[k], 1u); }
     }
 }
 
@@ -502,11 +517,11 @@ fn bls_scatter(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) n
     let t = bls_lin(wid, nwg, lid, {{WG}}u);
     if (t >= D_P.len) { return; }
     let s = bls_scalar(D_P.start + t);
-    if (bls_scalar_is_zero(s)) { return; }
+    if (D_P.cw == 0u && bls_scalar_is_zero(s)) { return; }
     for (var w = 0u; w < D_P.nw; w = w + 1u) {
         let d = bls_digit(s, w, D_P.c);
-        if (d.x != 0u) {
-            let k = w * D_P.nb + d.x - 1u;
+        let k = bls_key(d, w);
+        if (k != BLS_NO_KEY) {
             let pos = X_OFF[k] + X_BLK[k / {{SCAN_BLOCK}}u] + atomicAdd(&X_FILL[k], 1u);
             X_KEYS[pos] = k;
             X_ENT[pos] = t | (d.y << 31u);
@@ -575,7 +590,7 @@ pub fn int_module(o: &Options, local_log: u32) -> String {
 
 const POINTS: &str = r#"
 const BLS_EMPTY: u32 = 0xffffffffu;
-struct SegP { l: u32, m: u32, slices: u32, coff: u32, p4: u32, p5: u32, p6: u32, p7: u32 }
+struct SegP { l: u32, m: u32, slices: u32, coff: u32, cw: u32, p5: u32, p6: u32, p7: u32 }
 @group(0) @binding({{KEYS}}) var<storage, read> KEYS: array<u32>;
 @group(0) @binding({{ENT}}) var<storage, read> ENT: array<u32>;
 @group(0) @binding({{BASES}}) var<storage, read> BASES: array<{{AFF}}>;
@@ -641,7 +656,8 @@ fn {{G}}_seg0(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw
 }
 
 // Levels 1 and up: the same walk over (key, point) slots with full additions. A run keyed
-// BLS_EMPTY is skipped and never written.
+// BLS_EMPTY is never written, and adds nothing unless `cw` (constant work) is 1, when every
+// slot costs its addition and an empty one's result is dropped.
 @compute @workgroup_size({{WG}})
 fn {{G}}_segp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
               @builtin(local_invocation_index) lid: u32) {
@@ -684,8 +700,9 @@ fn {{G}}_segp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw
             acc = {{G}}_zero();
             first = false;
         }
-        if (cur != BLS_EMPTY) {
-            acc = {{G}}_vm(0u, acc, PPTS[i]);
+        if (cur != BLS_EMPTY || SP.cw == 1u) {
+            let r = {{G}}_vm(0u, acc, PPTS[i]);
+            if (cur != BLS_EMPTY) { acc = r; }
         }
         i = i + 1u;
     }
@@ -693,8 +710,9 @@ fn {{G}}_segp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw
 
 // Window reduction, one thread a range [lo, hi) of one window's buckets: running sums
 // S and T from the top (T = sum (k - lo + 1) B_k), then lo * S by double-and-add, then
-// T + lo * S, keyed by the window. One vm call site; the step picks kind and operands.
-struct RedP { nb: u32, groups: u32, range: u32, nw: u32, p4: u32, p5: u32, p6: u32, p7: u32 }
+// T + lo * S, keyed by the window. One vm call site; the step picks kind and operands. An
+// empty bucket adds nothing unless `cw` (constant work) is 1, when it adds the identity.
+struct RedP { nb: u32, groups: u32, range: u32, nw: u32, cw: u32, p5: u32, p6: u32, p7: u32 }
 @group(0) @binding({{BK}}) var<storage, read> BK: array<{{PT}}>;
 @group(0) @binding({{CNTR}}) var<storage, read> CNTR: array<u32>;
 @group(0) @binding({{RP}}) var<uniform> RP: RedP;
@@ -726,9 +744,11 @@ fn {{G}}_reduce(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) 
             }
             k = k - 1u;
             phase = 1u;
-            if (CNTR[w * RP.nb + k] == 0u) { continue; }
+            let empty = CNTR[w * RP.nb + k] == 0u;
+            if (empty && RP.cw == 0u) { continue; }
             a = s;
             b = BK[w * RP.nb + k];
+            if (empty) { b = {{G}}_zero(); }
         } else if (phase == 1u) {
             phase = 0u;
             a = acc;

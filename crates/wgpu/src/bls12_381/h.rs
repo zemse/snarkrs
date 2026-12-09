@@ -27,6 +27,7 @@ use wgpu::util::DeviceExt as _;
 use super::gen::{bind, entry, NTT_LOCAL_MAX_LOG, WG};
 use super::pipes::{uniform, whole, Module, Params, Steps};
 use crate::device::{bad, WgpuBackend};
+use crate::msm::Work;
 
 /// Witness-independent stage 0 to 4 data, on the device.
 pub struct HTables {
@@ -43,6 +44,8 @@ pub struct HTables {
     coset: wgpu::Buffer,
     /// A gnark key's `-1/2 * shift^-bitrev(p) / n` at each position `p`; `None` for a zkey.
     back: Option<wgpu::Buffer>,
+    /// [`Work::Constant`]: the gather multiplies every term.
+    work: Work,
 }
 
 fn init(device: &WgpuBackend, label: &str, bytes: &[u8]) -> wgpu::Buffer {
@@ -80,13 +83,15 @@ fn bitrev_scaled(n: usize, log: u32, base: Fr, scale: Fr) -> Vec<Fr> {
 
 impl HTables {
     /// The tables of `domain`, and with `gnark` the one back to coefficients; `coeffs` is
-    /// empty for a gnark key.
+    /// empty for a gnark key. Under [`Work::Constant`] the gather multiplies every term,
+    /// with no zero or one shortcut.
     pub fn new(
         device: &WgpuBackend,
         domain: &DomainOf<Bls12_381>,
         shift: Fr,
         coeffs: &CoefficientsOf<Fr>,
         gnark: bool,
+        work: Work,
     ) -> Result<Self, ProveError> {
         let n = domain.size();
         if n < 2 {
@@ -128,6 +133,7 @@ impl HTables {
             twi: init(device, "bls ntt inverse twiddles", as_bytes(&pack(&twi))),
             coset: init(device, "bls ntt coset", as_bytes(&pack(&coset))),
             back,
+            work,
         })
     }
 
@@ -166,7 +172,8 @@ impl HTables {
         h: &wgpu::Buffer,
     ) -> Result<(), ProveError> {
         let n = self.n;
-        let pg = params.push([n, self.rows_a, self.rows_b, self.rp_b, 0, 0, 0, 0])?;
+        let cw = u32::from(self.work == Work::Constant);
+        let pg = params.push([n, self.rows_a, self.rows_b, self.rp_b, cw, 0, 0, 0])?;
         let bg = int.bind(
             device,
             entry::GATHER,

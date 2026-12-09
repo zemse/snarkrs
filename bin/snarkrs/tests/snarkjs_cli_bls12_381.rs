@@ -295,7 +295,7 @@ fn exports_match_snarkjs() {
 }
 
 /// What BLS12-381 does not have yet says so, exit 1, and writes nothing: the ceremony on
-/// wgpu and CUDA, and constant work off the CPU and Metal.
+/// wgpu and CUDA, and constant work on CUDA.
 /// A BLS12-381 key with a BN254 witness names both curves.
 #[test]
 fn what_bls12_381_lacks_is_refused_by_name() {
@@ -325,10 +325,6 @@ fn what_bls12_381_lacks_is_refused_by_name() {
         ),
         (
             "g16p circuit.zkey circuit.wtns p.json q.json --backend cuda --constant-work",
-            "--constant-work is not yet supported on bls12381",
-        ),
-        (
-            "g16p circuit.zkey circuit.wtns p.json q.json --backend wgpu --constant-work",
             "--constant-work is not yet supported on bls12381",
         ),
         // The ceremony runs on the CPU and Metal, its multiexp and group FFT on CUDA too;
@@ -453,8 +449,8 @@ fn metal_proves_every_artifact_and_traces_as_the_cpu() {
 
 /// `bench` takes the curve from the zkey: on the smallest BLS12-381 artifact every mode
 /// writes its verified rows on every backend this binary has, snarkjs accepts each mode's
-/// first proof, `--constant-work` benches on the CPU and Metal and is refused off them as
-/// `prove` refuses it.
+/// first proof, `--constant-work` benches on the CPU, Metal and wgpu and is refused on CUDA
+/// as `prove` refuses it.
 #[test]
 fn bench_runs_every_mode_and_backend() {
     let Some(art) = artifacts("bench_runs_every_mode_and_backend")
@@ -477,6 +473,8 @@ fn bench_runs_every_mode_and_backend() {
     runs.extend([("metal", "both", ""), ("metal", "both", " --constant-work")]);
     #[cfg(feature = "wgpu")]
     runs.push(("wgpu", "both", ""));
+    #[cfg(feature = "wgpu")]
+    runs.push(("wgpu", "both", " --constant-work"));
     for (backend, mode, cw) in runs {
         let mut line = format!(
             "bench --artifacts {} --variant {name} --reps 2 --backend {backend} --mode {mode} \
@@ -516,7 +514,7 @@ fn bench_runs_every_mode_and_backend() {
         }
     }
     let line = format!(
-        "bench --artifacts {} --variant {name} --reps 1 --backend wgpu --constant-work",
+        "bench --artifacts {} --variant {name} --reps 1 --backend cuda --constant-work",
         root().display()
     );
     let o = snarkrs(&dir, &line);
@@ -527,6 +525,31 @@ fn bench_runs_every_mode_and_backend() {
         said(&o)
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `groth16 prove --backend wgpu --constant-work` on every artifact: the proof verifies
+/// here and in snarkjs.
+#[cfg(feature = "wgpu")]
+#[test]
+fn wgpu_proves_every_artifact_under_constant_work() {
+    let js = snarkjs_bin();
+    for art in artifacts("wgpu_proves_every_artifact_under_constant_work") {
+        let dir = scratch("wgpu-cw");
+        stage(&dir, &art);
+        for line in [
+            "groth16 prove circuit.zkey circuit.wtns g.json g_public.json --backend wgpu \
+             --constant-work",
+            "groth16 verify vkey.json g_public.json g.json",
+        ] {
+            expect(&snarkrs(&dir, line), 0, line);
+        }
+        if let Some(js) = &js {
+            let (code, out) = snarkjs(js, &dir, "groth16 verify vkey.json g_public.json g.json");
+            assert_eq!(code, 0, "{}: snarkjs: {out}", art.display());
+            assert!(out.contains("OK!"), "{out}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// `--subgroup-check` proves, and `trace` runs, on BLS12-381 keys.

@@ -462,7 +462,7 @@ struct ProveOpts {
     #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
     fallback: bool,
     /// Fix scalar-dependent MSM sizing and disable zero/one fast paths. cpu, metal,
-    /// wgpu and cuda backends on BN254, cpu and metal on BLS12-381. Slower by a
+    /// wgpu and cuda backends on BN254, cpu, metal and wgpu on BLS12-381. Slower by a
     /// circuit-dependent amount; this is not a constant-time guarantee.
     #[arg(long)]
     constant_work: bool,

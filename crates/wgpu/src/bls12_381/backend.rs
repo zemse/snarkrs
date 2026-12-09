@@ -38,7 +38,7 @@ use super::gen;
 use super::h::{encode_to_std, fr_buffer, witness_bytes, HTables};
 use super::msm::{
     cut, encode_piece, horner_g1, horner_g2, pt_bytes, readback_bytes, witness_bits, BaseSet,
-    PieceJob, Plan, ScalarBits, Scalars, Scratch,
+    PieceJob, Plan, ScalarBits, Scalars, Scratch, Work,
 };
 use super::pipes::{self, Module, Params, Steps};
 use crate::device::{bad, WgpuBackend};
@@ -65,6 +65,7 @@ pub struct BlsWgpuProver {
     g2_on_device: bool,
     #[cfg(not(target_arch = "wasm32"))]
     cpu_g2: Option<Arc<rayon::ThreadPool>>,
+    work: Work,
 }
 
 impl BlsWgpuProver {
@@ -76,9 +77,41 @@ impl BlsWgpuProver {
         Self::with_device(Arc::new(device))
     }
 
+    /// [`Self::new`] with MSMs and a stage 0 whose work follows the key and not the
+    /// witness; see [`Work::Constant`] and `super::msm`'s notes on it.
+    ///
+    /// Stage 0 multiplies every term of both matrices by its witness value, with no zero or
+    /// one shortcut. Every MSM plans from the key alone (every scalar counted as 255 bits),
+    /// gives every scalar an entry in every window, a zero digit going to a dummy bucket as
+    /// one mixed addition, and adds every spill slot and every bucket of the reduction,
+    /// empty ones included. B in G2 on the CPU pool runs `snarkrs_msm`'s
+    /// `Work::Constant`, and the device's share of it is pinned (`G16_BLS_G2_SHARE`, none
+    /// by default) rather than steered by the clock, which follows the witness.
+    ///
+    /// What still follows the witness: the sort's atomics and where each entry lands, so
+    /// which bucket runs a `seg0` or `segp` slice holds and which of its stores spill; and
+    /// the identity and doubling tails inside each XYZZ addition, which are the CPU's
+    /// branches. Not constant time.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn constant_work() -> Result<Self, ProveError> {
+        let mut prover = Self::new()?;
+        prover.work = Work::Constant;
+        Ok(prover)
+    }
+
+    /// Whether this prover runs [`Work::Constant`].
+    pub fn work(&self) -> Work {
+        self.work
+    }
+
     /// A prover on `device`. Natively, B in G2 goes to the CPU on a non-discrete adapter
     /// unless `G16_WGPU_CPU_G2` says otherwise.
     pub fn with_device(device: Arc<WgpuBackend>) -> Result<Self, ProveError> {
+        Self::with_device_and_work(device, Work::Variable)
+    }
+
+    /// Same, with the work mode chosen.
+    pub fn with_device_and_work(device: Arc<WgpuBackend>, work: Work) -> Result<Self, ProveError> {
         let opts = gen::options();
         let g1 = Arc::new(pipes::point_module(&device, &opts, Group::G1)?);
         #[cfg(not(target_arch = "wasm32"))]
@@ -96,6 +129,7 @@ impl BlsWgpuProver {
             g2_on_device,
             #[cfg(not(target_arch = "wasm32"))]
             cpu_g2,
+            work,
         })
     }
 
@@ -187,7 +221,7 @@ impl BlsWgpuProver {
         } else {
             None
         };
-        let tables = HTables::new(dev, &domain, shift, &pk.coeffs, gnark)?;
+        let tables = HTables::new(dev, &domain, shift, &pk.coeffs, gnark, self.work)?;
         let a = BaseSet::g1(dev, "bls A bases", &[&pk.a_query]);
         let b1 = BaseSet::g1(dev, "bls B1 bases", &[&pk.b_g1_query]);
         let hl = BaseSet::g1(dev, "bls H+L bases", &[&pk.h_query, &pk.l_query]);
@@ -254,9 +288,15 @@ impl BlsWgpuProver {
             cpu_g2,
             state: Mutex::new(state),
             prepare_us: start.elapsed().as_micros() as u64,
+            work: self.work,
             #[cfg(not(target_arch = "wasm32"))]
             g2_share: std::sync::atomic::AtomicU64::new(
-                g2_pin().unwrap_or(G2_SHARE_START).to_bits(),
+                g2_pin()
+                    .unwrap_or(match self.work {
+                        Work::Variable => G2_SHARE_START,
+                        Work::Constant => 0.0,
+                    })
+                    .to_bits(),
             ),
         })
     }
@@ -342,6 +382,7 @@ pub struct BlsWgpuCircuit {
     cpu_g2: Option<(Arc<rayon::ThreadPool>, snarkrs_msm::bls12_381::G2Bases)>,
     state: Mutex<State>,
     prepare_us: u64,
+    work: Work,
     /// Share of B in G2 the device takes (its tail) when the CPU pool runs the rest, as
     /// `f64` bits; steered after each proof towards both finishing together.
     #[cfg(not(target_arch = "wasm32"))]
@@ -654,18 +695,27 @@ impl BlsWgpuCircuit {
             )));
         }
         let start = Instant::now();
-        let bits = witness_bits(witness);
-        let npub = self.pk.n_public;
-        let wbits = ScalarBits {
-            full: 0,
-            bits: &bits,
-            off: 0,
+        // Under constant work nothing on the host reads a scalar: the plans take lengths.
+        let bits = match self.work {
+            Work::Variable => witness_bits(witness),
+            Work::Constant => Vec::new(),
         };
+        let npub = self.pk.n_public;
         let hn = self.h_len;
-        let hlbits = ScalarBits {
-            full: hn,
-            bits: &bits,
-            off: npub + 1,
+        let (wbits, hlbits) = match self.work {
+            Work::Variable => (
+                ScalarBits {
+                    full: 0,
+                    bits: &bits,
+                    off: 0,
+                },
+                ScalarBits {
+                    full: hn,
+                    bits: &bits,
+                    off: npub + 1,
+                },
+            ),
+            Work::Constant => (ScalarBits::constant(), ScalarBits::constant()),
         };
         let mut groups = vec![SortGroup {
             jobs: vec![(Out::A, &self.a, &*self.g1), (Out::B1, &self.b1, &*self.g1)],
@@ -729,7 +779,8 @@ impl BlsWgpuCircuit {
                     continue;
                 };
                 let range = cs + whole.start..cs + whole.end;
-                let plan = Plan::choose(&grp.bits.histogram(range.clone()), grp.group, limit)?;
+                let hist = grp.bits.histogram(range.clone());
+                let plan = Plan::choose_with(&hist, grp.group, limit, self.work)?;
                 let parts = (plan.cost(grp.group, grp.jobs.len()) / budget).ceil() as usize;
                 for r in cut(&grp.bits, range, plan.c, parts) {
                     subs.push((ci, r.start - cs..r.end - cs));
@@ -740,7 +791,7 @@ impl BlsWgpuCircuit {
                 let gstart = chunk_start + local.start;
                 let len = local.len();
                 let hist = grp.bits.histogram(gstart..gstart + len);
-                let plan = Plan::choose(&hist, grp.group, limit)?;
+                let plan = Plan::choose_with(&hist, grp.group, limit, self.work)?;
                 let rb = readback_bytes(&plan, grp.group);
                 let mut jobs = Vec::new();
                 for (k, (_, set, module)) in grp.jobs.iter().enumerate() {
@@ -995,8 +1046,16 @@ impl BlsWgpuCircuit {
         let begin = Instant::now();
         std::thread::scope(|s| {
             let cpu = s.spawn(|| {
+                let work = match self.work {
+                    Work::Variable => snarkrs_msm::bls12_381::Work::Variable,
+                    Work::Constant => snarkrs_msm::bls12_381::Work::Constant,
+                };
                 let sum = pool.install(|| {
-                    snarkrs_msm::bls12_381::msm_view(bases.view(0..from), &witness[..from])
+                    snarkrs_msm::bls12_381::msm_view_with(
+                        bases.view(0..from),
+                        &witness[..from],
+                        work,
+                    )
                 });
                 (sum, begin.elapsed())
             });
@@ -1011,7 +1070,8 @@ impl BlsWgpuCircuit {
             let mut out = gpu?;
             t.msm_us += wait.elapsed().as_micros() as u64;
             out.b_g2 += b2;
-            if self.b2.is_some() && g2_pin().is_none() {
+            // The clock follows the witness, which constant work must not show.
+            if self.b2.is_some() && g2_pin().is_none() && self.work == Work::Variable {
                 self.steer(
                     share,
                     cpu_t.as_secs_f64(),

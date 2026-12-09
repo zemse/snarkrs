@@ -21,6 +21,17 @@
 //! bound is also what the dispatches and the slot buffers are sized by, which is why it has
 //! to be tight. BLS12-381 scalars are 255 bits and the windows are laid over 256, so
 //! `W(c) = ceil(256 / c)` and the top window never borrows.
+//!
+//! # Constant work
+//!
+//! Under [`Work::Constant`] the planner counts every scalar as 255 bits whatever its value
+//! ([`ScalarBits::constant`]), so `c`, the entries, the slices and every level follow the
+//! key; every scalar has an entry in every window, a zero digit (a zero scalar's every
+//! digit) going to its window's dummy bucket ([`Plan::dummy`]) as one mixed addition of
+//! its base; every `segp` slot and every bucket in the reduction costs its addition, an
+//! empty one's dropped or the identity. What still follows the scalars: the sort's atomics,
+//! where each entry lands and so which runs a slice holds and what it stores, and the
+//! identity and doubling tails inside each addition.
 
 use std::ops::Range;
 
@@ -37,6 +48,7 @@ use wgpu::util::DeviceExt as _;
 use super::gen::{self, bind, entry, SCAN_BLOCK, WG};
 use super::pipes::{head, uniform, whole, Module, Params, Steps};
 use crate::device::{bad, WgpuBackend};
+pub use crate::msm::Work;
 
 /// Bits the signed windows are laid over: BLS12-381's `r < 2^255`, plus one.
 pub const RECODE_BITS: u32 = 256;
@@ -112,6 +124,18 @@ pub struct ScalarBits<'a> {
     pub full: usize,
     pub bits: &'a [u8],
     pub off: usize,
+}
+
+impl ScalarBits<'static> {
+    /// Every scalar counted as 255 bits, H's or not: [`Work::Constant`]'s planner input,
+    /// which reads no scalar.
+    pub fn constant() -> Self {
+        Self {
+            full: usize::MAX,
+            bits: &[],
+            off: 0,
+        }
+    }
 }
 
 impl ScalarBits<'_> {
@@ -211,6 +235,9 @@ pub struct Plan {
     pub groups: u32,
     pub range: u32,
     pub window_levels: Vec<Level>,
+    /// [`Work::Constant`]: one dummy bucket a window after the `nw nb` real ones, keyed
+    /// `nw nb + w`, which takes the window's zero digits and which no reduction reads.
+    pub dummy: bool,
 }
 
 impl Plan {
@@ -225,8 +252,9 @@ impl Plan {
         per * one * jobs as f64
     }
 
+    /// Bucket keys, the dummy ones included.
     pub fn keys(&self) -> u32 {
-        self.nw * self.nb
+        self.nw * self.nb + if self.dummy { self.nw } else { 0 }
     }
     /// Slots the bigger of the two spill buffers must hold.
     pub fn slot_cap(&self) -> u32 {
@@ -235,6 +263,28 @@ impl Plan {
             cap = cap.max(2 * l.slices).max(l.m);
         }
         cap
+    }
+
+    /// The cheapest window for a piece of `hist`, under `max_c` and the binding limit;
+    /// under [`Work::Constant`] `hist` must be [`ScalarBits::constant`]'s, every scalar an
+    /// entry in every window.
+    pub fn choose_with(
+        hist: &[u64; 256],
+        g: Group,
+        limit: u64,
+        work: Work,
+    ) -> Result<Self, ProveError> {
+        let mut plan = Self::choose(hist, g, limit)?;
+        if work == Work::Constant {
+            let len: u64 = hist.iter().sum();
+            if hist[255] != len || u64::from(plan.e) != len * u64::from(plan.nw) {
+                return Err(bad(
+                    "a constant-work plan counts every scalar in every window",
+                ));
+            }
+            plan.dummy = true;
+        }
+        Ok(plan)
     }
 
     /// The cheapest window for a piece of `hist`, under `max_c` and the binding limit.
@@ -254,7 +304,8 @@ impl Plan {
             let e: u64 = (1..256)
                 .map(|b| hist[b] * u64::from(digits_bound(b as u32, c)))
                 .sum();
-            if e * 4 > limit || u64::from(nw) * nb * pt_bytes(g) > limit || e >= 1 << 31 {
+            // `nb + 1`: room for a constant-work plan's dummy bucket.
+            if e * 4 > limit || u64::from(nw) * (nb + 1) * pt_bytes(g) > limit || e >= 1 << 31 {
                 continue;
             }
             let cost =
@@ -305,6 +356,7 @@ impl Plan {
             groups,
             range,
             window_levels,
+            dummy: false,
         }
     }
 }
@@ -508,7 +560,8 @@ pub(crate) fn encode_piece<'m>(
     out.clear(&cnt, kb);
     out.clear(&fill, kb);
 
-    let dig = params.push([len, start, src.n1, src.sb_off, plan.c, plan.nw, plan.nb, 0])?;
+    let cw = u32::from(plan.dummy);
+    let dig = params.push([len, start, src.n1, src.sb_off, plan.c, plan.nw, plan.nb, cw])?;
     let scan = params.push([k, nblk, 0, 0, 0, 0, 0, 0])?;
     let bg_count = int.bind(
         device,
@@ -610,7 +663,7 @@ pub(crate) fn encode_piece<'m>(
                      out: &wgpu::Buffer,
                      out_bytes: u64|
          -> Result<(String, wgpu::BindGroup, u32), ProveError> {
-            let p = params.push([lv.l, lv.m, lv.slices, 0, 0, 0, 0, 0])?;
+            let p = params.push([lv.l, lv.m, lv.slices, 0, cw, 0, 0, 0])?;
             let (i, o) = (*cur, 1 - *cur);
             let bg = m.bind(
                 device,
@@ -630,7 +683,7 @@ pub(crate) fn encode_piece<'m>(
         for lv in &plan.bucket_levels {
             binds.push(level(params, &mut cur, lv, &buckets, u64::from(k) * ptb)?);
         }
-        let pr = params.push([plan.nb, plan.groups, plan.range, plan.nw, 0, 0, 0, 0])?;
+        let pr = params.push([plan.nb, plan.groups, plan.range, plan.nw, cw, 0, 0, 0])?;
         let red_slots = u64::from(plan.nw * plan.groups);
         binds.push((
             reduce.clone(),
@@ -793,5 +846,24 @@ mod tests {
         full[255] = 1 << 18;
         let p = Plan::choose(&full, Group::G1, 128 << 20).unwrap();
         assert!((12..=16).contains(&p.c), "{p:?}");
+    }
+
+    /// A constant-work plan reads no scalar: every one an entry in every window, and one
+    /// dummy bucket a window behind the real ones.
+    #[test]
+    fn a_constant_work_plan_follows_the_length_alone() {
+        let k = ScalarBits::constant();
+        for g in [Group::G1, Group::G2] {
+            for len in [1usize, 7, 1000, 1 << 18] {
+                let p =
+                    Plan::choose_with(&k.histogram(0..len), g, 128 << 20, Work::Constant).unwrap();
+                assert!(p.dummy);
+                assert_eq!(p.e as usize, len * p.nw as usize, "{p:?}");
+                assert_eq!(p.keys(), p.nw * (p.nb + 1));
+            }
+        }
+        let mut bits = [0u64; 256];
+        bits[1] = 1000;
+        assert!(Plan::choose_with(&bits, Group::G1, 128 << 20, Work::Constant).is_err());
     }
 }

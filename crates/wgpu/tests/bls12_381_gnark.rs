@@ -123,6 +123,35 @@ fn toy_key_proves(cpu_g2: bool) {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// The toy key under constant work: the rows path equals `bls-cpu`'s, and the proof passes
+/// gnark's verifier.
+#[test]
+fn the_toy_key_proves_on_wgpu_under_constant_work() {
+    // SAFETY: as in `prover`.
+    unsafe { std::env::set_var("G16_WGPU_CPU_G2", "1") };
+    let wgpu = BlsWgpuProver::constant_work().unwrap();
+    let (gpu, cpu, vk) = toy_circuits(&wgpu);
+    let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
+    let (w, aw, bw) = (witness.w(), witness.aw(), witness.bw());
+    assert_same(&rows(&*gpu, w, aw, bw), &rows(&*cpu, w, aw, bw), "toy");
+    let mut rng = StdRng::seed_from_u64(14);
+    let proof =
+        snarkrs_gnark::prove(&*gpu, &witness, &mut rng, &mut StageTimings::default()).unwrap();
+    let public = witness.public(vk.n_public()).unwrap();
+    verify(&vk.to_verifying_key(), public, &proof).unwrap();
+    let dir = scratch("wgpu-toy-cw");
+    let (public_bin, proof_bin) = (dir.join("public.bin"), dir.join("proof.bin"));
+    std::fs::write(&public_bin, write_public(public)).unwrap();
+    std::fs::write(&proof_bin, snarkrs_gnark::proof::write_proof(&proof)).unwrap();
+    if let Some(ok) = gnark_verify_bls(&toy_bls("vk.bin"), &public_bin, &proof_bin) {
+        assert!(
+            ok,
+            "gnark's groth16.Verify rejected the constant-work wgpu proof"
+        );
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// What a gnark key refuses on wgpu, as on `bls-cpu`: the zkey paths (no matrices), rows
 /// past the domain or of two lengths; and a tampered row or wire does not prove.
 #[test]
