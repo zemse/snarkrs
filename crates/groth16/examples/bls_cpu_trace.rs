@@ -6,8 +6,9 @@
 //! H, and per MSM the GLV entries, window `c`, ranges, and a replay of the batched fill's
 //! scheduling (first touches, affine additions, shared inversions, retries, side madds,
 //! running-sum additions). The replay copies `snarkrs_msm::bls12_381`'s `window_size`,
-//! `ranges`, `signed_digit` and `BucketFill`'s busy/retry rules, so re-check it against
-//! those when they change. Operation counts are a property of the key and witness only.
+//! `ranges`, `signed_digit`, `window_copies` and `BucketFill`'s busy/retry rules, so
+//! re-check it against those when they change. Operation counts are a property of the key
+//! and witness only.
 //!
 //! `segments` times, in `ROUNDS` interleaved rounds (default 11) in rotating order: the
 //! whole proof (stage split from `StageTimings`, every proof verified against vkey.json outside the timed
@@ -59,6 +60,11 @@ fn signed_digit(v: u128, w: usize, c: u32) -> i32 {
     d + carry
 }
 
+fn window_copies(w: usize, c: u32) -> usize {
+    let off = w * c as usize;
+    1 << (c as usize - 1).saturating_sub(128usize.saturating_sub(off))
+}
+
 fn ranges(m: usize, c: u32, windows: usize, threads: usize) -> usize {
     (2 * threads.max(1))
         .div_ceil(windows)
@@ -91,7 +97,8 @@ struct Fill {
     rounds: u64,
     /// Inserts that found their bucket busy and waited a round.
     retries: u64,
-    /// Retries that found it busy again: an XYZZ madd into a side bucket.
+    /// Retries that found it busy again past the half round allowed to wait another: an
+    /// XYZZ madd into a side bucket.
     side_madds: u64,
     /// Running sum: an XYZZ madd per occupied bucket ...
     sum_madds: u64,
@@ -112,7 +119,7 @@ impl Fill {
     }
 }
 
-fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize) -> Fill {
+fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize, copies: usize) -> Fill {
     let batch = batch.clamp(1, n.max(2) / 2);
     let mut f = Fill::default();
     let mut occupied = vec![false; n];
@@ -132,22 +139,28 @@ fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize) -> Fill {
         pending.clear();
     };
     let reschedule = |retry: &mut Vec<usize>,
+                      keep: usize,
                       pending: &mut Vec<usize>,
                       occupied: &mut Vec<bool>,
                       busy: &mut Vec<bool>,
                       side: &mut Vec<bool>,
                       f: &mut Fill| {
-        while let Some(b) = retry.pop() {
+        let mut kept = 0;
+        retry.retain(|&b| {
             if !occupied[b] {
                 occupied[b] = true;
-            } else if busy[b] {
-                side[b] = true;
-                f.side_madds += 1;
-            } else {
+            } else if !busy[b] {
                 busy[b] = true;
                 pending.push(b);
+            } else if kept < keep {
+                kept += 1;
+                return true;
+            } else {
+                side[b] = true;
+                f.side_madds += 1;
             }
-        }
+            false
+        });
     };
     for b in digits {
         f.inserts += 1;
@@ -163,6 +176,7 @@ fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize) -> Fill {
                 flush(&mut pending, &mut busy, &mut f);
                 reschedule(
                     &mut retry,
+                    batch / 2,
                     &mut pending,
                     &mut occupied,
                     &mut busy,
@@ -178,6 +192,7 @@ fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize) -> Fill {
             flush(&mut pending, &mut busy, &mut f);
             reschedule(
                 &mut retry,
+                batch / 2,
                 &mut pending,
                 &mut occupied,
                 &mut busy,
@@ -186,18 +201,21 @@ fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize) -> Fill {
             );
         }
     }
-    flush(&mut pending, &mut busy, &mut f);
-    reschedule(
-        &mut retry,
-        &mut pending,
-        &mut occupied,
-        &mut busy,
-        &mut side,
-        &mut f,
-    );
+    for keep in [batch / 2, 0] {
+        flush(&mut pending, &mut busy, &mut f);
+        reschedule(
+            &mut retry,
+            keep,
+            &mut pending,
+            &mut occupied,
+            &mut busy,
+            &mut side,
+            &mut f,
+        );
+    }
     flush(&mut pending, &mut busy, &mut f);
     f.sum_madds = occupied.iter().filter(|&&o| o).count() as u64;
-    f.sum_adds = n as u64 + side.iter().filter(|&&s| s).count() as u64;
+    f.sum_adds = (n / copies) as u64 + side.iter().filter(|&&s| s).count() as u64;
     f
 }
 
@@ -245,11 +263,12 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
         .map(|&(w, k)| {
             let lo = k * per;
             let hi = ((k + 1) * per).min(m);
-            let digits = val[lo..hi].iter().filter_map(|&v| {
+            let copies = window_copies(w, c);
+            let digits = val[lo..hi].iter().enumerate().filter_map(move |(i, &v)| {
                 let d = signed_digit(v, w, c);
-                (d != 0).then(|| (d.unsigned_abs() - 1) as usize)
+                (d != 0).then(|| (d.unsigned_abs() as usize - 1) * copies + (i & (copies - 1)))
             });
-            replay(digits, nb, batch)
+            replay(digits, nb, batch, copies)
         })
         .collect();
     let mut t = Fill::default();
