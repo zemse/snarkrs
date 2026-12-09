@@ -249,23 +249,25 @@ one at about 3 times.
 The ceremony runs on CUDA too (`--backend cuda`; `auto` takes it for the group FFT where
 Metal is not built), again writing the CPU's bytes: the group FFT, the multiexp and setup's
 slot sums, and the key scaling of every contribute and beacon command (a point and its
-scalar a thread on the group FFT's ladder; not yet timed on a T4, so `auto` keeps key
-scaling on the CPU there). g4dn.xlarge (T4, four vCPUs), three interleaved rounds:
+scalar a thread on the group FFT's ladder; `auto` takes it for key scaling too).
+g4dn.xlarge (T4, four vCPUs), three interleaved rounds:
 
 | command | input | cpu (s) | cuda (s) |
 | --- | --- | ---: | ---: |
 | `ptau prepare phase2` | power 16 | 253 | 23.2 |
 | `ptau convert` | power 16 | 47.2 | 3.3 |
+| `ptau beacon` | power 12 | 1.38-1.39 | 0.55-0.56 |
+| `ptau beacon` | power 16 | 20.8 | 3.4 |
 | `ptau prepare phase2` | power 20 | about 5,000 (2^16's time scaled by n log n, not run) | 414 |
 | `groth16 setup` js_2x2_d16 | power 16 ptau | 5.4-5.5 | 5.6-5.7 |
 | `zkey verify r1cs` js_2x2_d16 | power 16 ptau | 5.7 | 6.0 |
 
 What it does not do yet:
 
-- `--constant-work` runs on the CPU, Metal, `wgpu` and `cuda` (on `wgpu` js_16x16_d32
-  0.52-0.63 s across six witness shapes, against 0.23-0.64 s variable; `cuda`'s is not yet
-  timed on a T4); `--backend auto` keeps it on the CPU, and `--backend auto` never picks
-  `wgpu`.
+- `--constant-work` runs on the CPU, Metal, `wgpu` and `cuda` (js_16x16_d32 across six
+  witness shapes: on `wgpu` 0.52-0.63 s against 0.23-0.64 s variable, on a T4 0.36-0.37 s
+  against 0.06-0.23 s); `--backend auto` keeps it on the CPU, and `--backend auto` never
+  picks `wgpu`.
 - The ceremony runs on the CPU, Metal and CUDA; `wgpu` is an error.
 
 `zkey export solidityverifier` on a BLS12-381 key writes snarkrs' own contract, on the
