@@ -41,7 +41,8 @@ to prepare another backend; `key()` is not a re-preparation contract.
 Variable work is the default. Constant work fixes scalar-dependent MSM sizing and
 removes zero/one fast paths, but does not make GPU occupancy, contention or all other
 witness-dependent work constant-time. CUDA constant work is opt-in via
-`CudaBackend::constant_work()` or CLI `--constant-work` with the `cuda` feature.
+`CudaBackend::constant_work()` or CLI `--constant-work` with the `cuda` feature. On
+BLS12-381, constant work runs on the CPU, Metal and WGPU; CUDA refuses it.
 
 | ceremony seam | CPU | Metal | CUDA | WGPU |
 | --- | --- | --- | --- | --- |

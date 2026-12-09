@@ -263,8 +263,7 @@ What it does not do yet:
   `cuda` for key scaling, are errors.
   `groth16 setup` refuses a circuit whose domain is 2^15 or larger against a ptau of
   exactly that power: there snarkjs hashes bytes past the end of the ptau's section 2,
-  which snarkrs reproduces on BN254 only, so use a ptau one power larger. A native witness
-  binary is BN254 only; use the wasm.
+  which snarkrs reproduces on BN254 only, so use a ptau one power larger.
 
 `zkey export solidityverifier` on a BLS12-381 key writes snarkrs' own contract, on the
 [EIP-2537](https://eips.ethereum.org/EIPS/eip-2537) precompiles live on Ethereum since
@@ -300,10 +299,21 @@ byte. `fullprove` keeps that witness in memory. A native binary runs as a subpro
 is wasm only. `--no-default-features --features cpu,wgpu` builds without the
 `witness-wasm` feature: no wasmtime, native binaries only.
 
+On a BLS12-381 key the binary is `circom --c -p bls12381`'s; the prime in the `.wtns` it
+writes is what tells the curves apart, and a binary for the other curve is refused by name.
+
 On Apple Silicon the C++ from `circom --c` does not build as it comes: `fr.cpp` passes
 `uint64_t*` where GMP takes `mp_limb_t*`, which is `unsigned long` there, and `main.cpp`
 includes `nlohmann/json.hpp`, which the generated Makefile never points at. `--no_asm`
-leaves out `fr.asm` and the nasm it needs.
+leaves out `fr.asm` and the nasm it needs. With `brew install gmp nlohmann-json`, this
+builds on either curve:
+
+```sh
+circom circuit.circom --c --no_asm [-p bls12381]
+cd circuit_cpp
+sed -i '' 's/uint64_t/mp_limb_t/g' fr.cpp fr.hpp
+make CC="c++ -I$(brew --prefix)/include -L$(brew --prefix)/lib"   # links -lgmp
+```
 
 `--stage-timings` prints where the time went, which is the fastest way to find out whether
 a circuit is MSM-bound or transform-bound:
