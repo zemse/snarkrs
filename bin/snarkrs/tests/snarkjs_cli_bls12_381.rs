@@ -356,8 +356,8 @@ fn exports_match_snarkjs() {
     }
 }
 
-/// What BLS12-381 does not have yet says so, exit 1, and writes nothing: the ceremony on
-/// wgpu and CUDA.
+/// What BLS12-381 does not have says so, exit 1, and writes nothing: the ceremony on
+/// wgpu.
 /// A BLS12-381 key with a BN254 witness names both curves.
 #[test]
 fn what_bls12_381_lacks_is_refused_by_name() {
@@ -390,15 +390,15 @@ fn what_bls12_381_lacks_is_refused_by_name() {
             "g16p circuit.zkey circuit.wtns p.json q.json --backend cuda --constant-work",
             "backend `cuda` is unavailable",
         ),
-        // The ceremony runs on the CPU and Metal, its multiexp and group FFT on CUDA too;
-        // another backend is refused by name.
+        // The ceremony runs on the CPU, Metal and CUDA; wgpu is refused by name.
         (
             "zkey contribute circuit.zkey z.zkey -e=x --backend wgpu",
             "backend `wgpu` is unavailable for the ceremony on bls12381: its key scaling",
         ),
+        #[cfg(not(feature = "cuda"))]
         (
             "zkey beacon circuit.zkey z.zkey 0102 10 --backend cuda",
-            "backend `cuda` is unavailable for the ceremony on bls12381: its key scaling",
+            "backend `cuda` is unavailable",
         ),
         (
             "groth16 setup circuit.r1cs missing.ptau z.zkey --backend wgpu",

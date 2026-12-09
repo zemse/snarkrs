@@ -467,7 +467,7 @@ pub fn bls_msm_backend(kind: CeremonyKind) -> Result<Box<dyn BlsMsmBackend>> {
         Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
         Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
         Some(BackendKind::Cuda) => Ok(bls_cuda_ceremony()?),
-        Some(other) => Err(bls_ceremony_elsewhere(other, "its multiexp", true)),
+        Some(other) => Err(bls_ceremony_elsewhere(other, "its multiexp")),
     }
 }
 
@@ -485,12 +485,12 @@ pub fn bls_fft_backend(kind: CeremonyKind) -> Result<Box<dyn BlsGroupFft>> {
         Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
         Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
         Some(BackendKind::Cuda) => Ok(bls_cuda_ceremony()?),
-        Some(other) => Err(bls_ceremony_elsewhere(other, "its group FFT", true)),
+        Some(other) => Err(bls_ceremony_elsewhere(other, "its group FFT")),
     }
 }
 
-/// BLS12-381's key scaling behind every contribute and beacon command: its CPU engine, or
-/// Metal's.
+/// BLS12-381's key scaling behind every contribute and beacon command: its CPU engine,
+/// Metal's or CUDA's; `auto` takes Metal where it opens, the CPU otherwise.
 pub fn bls_key_backend(kind: CeremonyKind) -> Result<Box<dyn BlsKeyScale>> {
     match kind.named() {
         None => Ok(match bls_metal_auto() {
@@ -499,7 +499,8 @@ pub fn bls_key_backend(kind: CeremonyKind) -> Result<Box<dyn BlsKeyScale>> {
         }),
         Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
         Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
-        Some(other) => Err(bls_ceremony_elsewhere(other, "its key scaling", false)),
+        Some(BackendKind::Cuda) => Ok(bls_cuda_ceremony()?),
+        Some(other) => Err(bls_ceremony_elsewhere(other, "its key scaling")),
     }
 }
 
@@ -542,29 +543,18 @@ fn bls_cuda_ceremony() -> Result<Box<BlsCudaEngine>> {
     Err(not_built(BackendKind::Cuda))
 }
 
-/// `cuda` says whether the seam also runs there: the multiexp and the group FFT do, the
-/// key scaling does not.
-fn bls_ceremony_elsewhere(kind: BackendKind, what: &str, cuda: bool) -> anyhow::Error {
-    let (on, use_) = if cuda {
-        (
-            "the cpu, metal and cuda backends",
-            "`--backend cpu`, `--backend metal` or `--backend cuda`",
-        )
-    } else {
-        (
-            "the cpu and metal backends",
-            "`--backend cpu` or `--backend metal`",
-        )
-    };
+/// Every seam runs on the CPU, Metal and CUDA, so only wgpu gets here.
+fn bls_ceremony_elsewhere(kind: BackendKind, what: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "backend `{}` is unavailable for the ceremony on bls12381: {what} runs on {on}. Use \
-         {use_}.",
+        "backend `{}` is unavailable for the ceremony on bls12381: {what} runs on the cpu, \
+         metal and cuda backends. Use `--backend cpu`, `--backend metal` or `--backend cuda`.",
         kind.as_str()
     )
 }
 
-/// CUDA has kernels for the prover, `setup`'s MSM and `ptau prepare`'s group FFT, and none
-/// for the apply-key, the one ceremony seam this message now covers. Saying "not built in"
+/// CUDA has kernels for the prover, `setup`'s MSM and `ptau prepare`'s group FFT, and on
+/// BN254 none for the apply-key, the one ceremony seam this message now covers (BLS12-381's
+/// is `bls_key_backend`'s). Saying "not built in"
 /// when the feature *is* on would send someone to rebuild a binary that already has
 /// everything it is going to get.
 fn no_cuda() -> anyhow::Error {
@@ -573,7 +563,7 @@ fn no_cuda() -> anyhow::Error {
             backend: "cuda",
             reason: "snarkrs-cuda implements the prover, the `setup` MSM and the \
                      `ptau prepare` group FFT; the contribute and beacon apply-key has no \
-                     CUDA kernel yet",
+                     CUDA kernel on bn254 yet",
         }
         .into()
     } else {

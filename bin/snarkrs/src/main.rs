@@ -45,7 +45,8 @@
 //! top as `--` flags: `groth16 prove` and `fullprove` take `--backend auto|cpu|wgpu|metal|cuda`,
 //! `--stage-timings`, `--self-verify true|false`, `--vkey vkey.json`, `--fallback`,
 //! `--constant-work` and `--threads N`, the ceremony commands take `--backend cpu|metal`
-//! (and `cuda` for `groth16 setup`, `zkey verify r1cs` and `ptau prepare`),
+//! (and `cuda` for `groth16 setup`, `zkey verify r1cs` and `ptau prepare`, and on BLS12-381
+//! for every ceremony command),
 //! `zkey verify` takes `--check exact|random` (or `--check-exact`, `--check-random`), and
 //! `zkey export verificationkey` and `solidityverifier` take `--allow-unblinded`: without
 //! it they refuse a key with no phase-2 contribution, which snarkjs exports.
@@ -57,8 +58,7 @@
 //! `json`, `file info`, `trace` and `bench` run, proving on the CPU, Metal, CUDA and wgpu
 //! (`curve.rs`); `zkey export solidityverifier` and `soliditycalldata` write and call
 //! snarkrs' own contract on the EIP-2537 precompiles, where snarkjs' is BN254's; the r1cs
-//! commands and `wtns check` run; and the ceremony commands run on the CPU and Metal, their
-//! group FFT and multiexp on CUDA too.
+//! commands and `wtns check` run; and the ceremony commands run on the CPU, Metal and CUDA.
 //!
 //! Exit codes are snarkjs': 0 for success, 1 for a failure or a proof or file that does not
 //! verify, 99 for a line that names no command or gives it the wrong parameters. Results
@@ -245,8 +245,9 @@ struct Entropy {
     entropy: Option<String>,
 }
 
-/// cpu or metal, and cuda for `groth16 setup`, `zkey verify r1cs` and `ptau prepare`. Every
-/// one must write byte-identical output; that equivalence is what carries the snarkjs one.
+/// cpu or metal, and cuda for `groth16 setup`, `zkey verify r1cs` and `ptau prepare` (on
+/// BLS12-381 for every command). Every one must write byte-identical output; that
+/// equivalence is what carries the snarkjs one.
 /// `auto` is Metal on BLS12-381 where it is built and opens, the CPU otherwise and on BN254.
 #[derive(clap::Args)]
 struct CeremonyBackend {

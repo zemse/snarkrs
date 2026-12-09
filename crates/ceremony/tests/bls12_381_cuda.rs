@@ -1,8 +1,9 @@
 //! BLS12-381's ceremony on CUDA (`snarkrs_cuda::bls12_381::BlsCudaCeremony`) against its
 //! CPU engine (`BlsCeremony`), which `tests/bls12_381.rs` holds to snarkjs 0.7.6 byte for
-//! byte: the two seams call for call, then `ptau prepare`, `ptau convert`, `groth16 setup`
-//! and `zkey verify` file for file, so cpu-against-cuda equality carries the snarkjs claim
-//! across without running snarkjs.
+//! byte: the three seams call for call, then `ptau prepare`, `ptau convert`, `groth16
+//! setup`, `zkey verify` and the contribute and beacon commands of both phases file for
+//! file, so cpu-against-cuda equality carries the snarkjs claim across without running
+//! snarkjs.
 //!
 //! The seams get what a file can hand them: points at infinity, repeated and negated ones,
 //! points on the curve outside the prime-order subgroup (where the CPU takes its literal
@@ -37,7 +38,8 @@ use snarkrs_cuda::bls12_381::BlsCudaCeremony;
 use snarkrs_cuda::inject;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr};
 use snarkrs_field::{AffineRepr, CurveGroup, PrimeGroup, Zero};
-use snarkrs_msm::bls12_381::{BlsAccelGroup, BlsGroupFft, BlsMsmBackend};
+use snarkrs_msm::bls12_381::accel::cpu_mul_sums;
+use snarkrs_msm::bls12_381::{BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 
 type C = Bls12_381;
 
@@ -207,6 +209,126 @@ fn a_wrong_word_in_the_fft_readback_is_retried() {
     inject::arm(None);
     assert!(err.to_string().contains("not one the GPU wrote"), "{err}");
     assert_eq!(gpu.lagrange_g1(&x).unwrap(), want, "after the fault");
+}
+
+/// The key scale on the device equals the CPU's in both groups, over lengths across one
+/// slab and several (the identity among the points), and setup's slot sums do too, empty
+/// slots, zero and one scalars included.
+#[test]
+fn the_key_scale_and_slot_sums_are_the_cpus() {
+    let Some(gpu) = cuda() else { return };
+    let cpu = BlsCeremony;
+    use snarkrs_field::Field;
+    let (first, inc) = (Fr::from(5u64), Fr::from(1_234_567u64).inverse().unwrap());
+    let slab = snarkrs_cuda::bls12_381::ceremony::SLAB;
+    for n in [1, 300, 5000, slab + 3] {
+        let mut a = points::<g1::Config>(n, false, 3);
+        let mut b = a.clone();
+        gpu.apply_key_g1(&mut a, first, inc).unwrap();
+        cpu.apply_key_g1(&mut b, first, inc).unwrap();
+        assert_eq!(a, b, "G1 key scale over {n}");
+        let m = n.min(20_000);
+        let mut a = points::<g2::Config>(m, false, 5);
+        let mut b = a.clone();
+        gpu.apply_key_g2(&mut a, first, inc).unwrap();
+        cpu.apply_key_g2(&mut b, first, inc).unwrap();
+        assert_eq!(a, b, "G2 key scale over {m}");
+    }
+    for n in [1, 700, 5000] {
+        let s = scalars(n, n as u64, false);
+        // Slots of 0 to 9 terms, the empty ones included.
+        let mut ends = Vec::new();
+        let mut at = 0;
+        while at < n {
+            at = (at + ends.len() % 10).min(n);
+            ends.push(at);
+        }
+        let p1 = points::<g1::Config>(n, false, 7);
+        assert_eq!(
+            gpu.mul_sums_g1(&p1, &s, &ends).unwrap(),
+            cpu_mul_sums("mul_sums", &p1, &s, &ends).unwrap(),
+            "G1 slot sums over {n}"
+        );
+        let p2 = points::<g2::Config>(n, false, 9);
+        assert_eq!(
+            gpu.mul_sums_g2(&p2, &s, &ends).unwrap(),
+            cpu_mul_sums("mul_sums", &p2, &s, &ends).unwrap(),
+            "G2 slot sums over {n}"
+        );
+    }
+}
+
+/// `powersoftau contribute` and `beacon`, then `zkey contribute` and `beacon`, with the
+/// key scale on the device: the CPU's bytes, from the same entropy.
+#[test]
+fn contribute_and_beacon_are_the_cpus_bytes() {
+    let Some(gpu) = cuda() else { return };
+    let gpu = gpu.with_min_points(1);
+    let dir = tmp_dir("contribute");
+    let f = |n: &str| dir.join(n);
+    let src = phase1_ptau(&dir);
+    let params = || ContributionParams {
+        name: Some("bls-cuda key".into()),
+        ..Default::default()
+    };
+    let rng = || rng_from_entropy_with(&[11u8; 64], "bls cuda key entropy");
+    for (key, tag) in [
+        (C::cpu_key_scale(), "cpu"),
+        (&gpu as &dyn BlsKeyScale, "gpu"),
+    ] {
+        let t = Instant::now();
+        phase1::contribute_with_of::<C>(&src, &f(&format!("{tag}.c.ptau")), params(), rng(), key)
+            .unwrap();
+        let hash = [0x5au8; 32];
+        phase1::beacon_of::<C>(
+            &f(&format!("{tag}.c.ptau")),
+            &f(&format!("{tag}.b.ptau")),
+            Some("bls-cuda beacon"),
+            &hash,
+            4,
+            key,
+        )
+        .unwrap();
+        eprintln!(
+            "ptau contribute and beacon, key scale on {tag}: {:.2} s",
+            t.elapsed().as_secs_f64()
+        );
+    }
+    assert_same_file("ptau contribute", &f("cpu.c.ptau"), &f("gpu.c.ptau"));
+    assert_same_file("ptau beacon", &f("cpu.b.ptau"), &f("gpu.b.ptau"));
+
+    let root = std::env::var_os("G16_BLS_ARTIFACTS")
+        .map_or_else(|| bench("artifacts-bls12381"), PathBuf::from);
+    let zkey = root.join("js_1x1_d8").join("circuit.zkey");
+    if !zkey.is_file() {
+        resources::skip(format_args!("no {}", zkey.display()));
+        return;
+    }
+    for (key, tag) in [
+        (C::cpu_key_scale(), "cpu"),
+        (&gpu as &dyn BlsKeyScale, "gpu"),
+    ] {
+        contribute::contribute_with_of::<C>(
+            &zkey,
+            &f(&format!("{tag}.z1.zkey")),
+            Some("bls-cuda"),
+            rng(),
+            key,
+        )
+        .unwrap();
+        contribute::beacon_of::<C>(
+            &f(&format!("{tag}.z1.zkey")),
+            &f(&format!("{tag}.z2.zkey")),
+            Some("bls-cuda beacon"),
+            &[0xa5u8; 32],
+            4,
+            key,
+        )
+        .unwrap();
+    }
+    assert_same_file("zkey contribute", &f("cpu.z1.zkey"), &f("gpu.z1.zkey"));
+    assert_same_file("zkey beacon", &f("cpu.z2.zkey"), &f("gpu.z2.zkey"));
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// Phase 1 at `G16_BLS_CER_POWER` (10) on the CPU, contributed once, as the input of the

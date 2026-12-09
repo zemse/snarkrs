@@ -1,7 +1,7 @@
 //! BLS12-381's ceremony seams on CUDA: [`BlsMsmBackend`] behind `groth16 setup` and `zkey
-//! verify`, [`BlsGroupFft`] behind `ptau prepare` and `ptau convert`. The BN254 twin is
-//! `crate::ceremony`; the apply-key of the contribute and beacon commands has no kernel on
-//! either curve.
+//! verify`, [`BlsGroupFft`] behind `ptau prepare` and `ptau convert`, [`BlsKeyScale`] behind
+//! every contribute and beacon command. The BN254 twin is `crate::ceremony`, which has no
+//! apply-key kernel.
 //!
 //! Both run on the prover's unit (`kernels/bls12_381/{msm,fft}.cu`), so a box that has
 //! proved a BLS key loads it from the caches:
@@ -16,9 +16,13 @@
 //!   butterfly a thread and reads the block back, every point held to the readback checks
 //!   (reduced coordinates, on the curve), then normalises it to affine in one batch on the
 //!   host. Affine is canonical, so the bytes are the CPU's.
+//! * **The products** (the key scale's `P_i * first * inc^i` and setup's slot sums) are the
+//!   group FFT's ladder, a point and its scalar a thread (`bls_cer_mul_*`), in slabs of
+//!   [`SLAB`] points: every product held to the readback checks, the key scale's
+//!   normalised to affine in one batch, the slot sums added per slot on the host first.
 //!
 //! The ceremony runs its subgroup check before any engine (see `snarkrs_msm::bls12_381::accel`),
-//! so only checked points reach these; neither uses GLV or folds scalars mod r, so both are
+//! so only checked points reach these; none uses GLV or folds scalars mod r, so all are
 //! also right on any point of the curve, which `bls12_381_cuda` holds them to.
 //!
 //! A readback that fails its checks is a device fault, and the call is re-run once from the
@@ -33,19 +37,22 @@ use ark_ec::short_weierstrass::{Affine, Projective};
 use cudarc::driver::PushKernelArg;
 use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr, LaunchConfig};
 use rayon::prelude::*;
+use snarkrs_field::bls12_381::point::Xyzz;
 use snarkrs_field::bls12_381::{
     g1, g2, Bls12_381, Fr, G1Affine, G1Projective, G2Affine, G2Projective,
 };
 use snarkrs_field::{BigInteger, CurveGroup, DomainOf, PrimeField};
+use snarkrs_field::{Field, One};
 use snarkrs_gpu_layout::bls12_381::{PackedG1Affine, PackedG2Affine, PackedScalar};
 use snarkrs_groth16::ProveError;
-use snarkrs_msm::bls12_381::{BlsGroupFft, BlsMsmBackend};
+use snarkrs_msm::bls12_381::accel::check_terms;
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 use snarkrs_msm::AccelError;
 
 use super::backend::{BlsCudaBackend, Gpu};
 use super::msm::{
-    alloc, combine, launch_plan, read_partials, AccSet, Bases, Group, GroupOf, Plan, PlanScratch,
-    Points,
+    alloc, combine, launch_plan, read_partials, read_points, AccSet, Bases, Group, GroupOf, Plan,
+    PlanScratch, Points,
 };
 use super::stages::upload;
 use super::{dptr, drv, NAME};
@@ -70,6 +77,14 @@ const FFT_MIN_BLOCK: usize = 1 << 10;
 /// Threads a block of the FFT kernels: the G2 ladder keeps a 6 KiB table per thread.
 const FFT_THREADS: u32 = 64;
 
+/// Points a product attempt takes (the key scale's or the slot sums' terms); a longer
+/// input is several. 2^20 G2 points are 192 MiB affine in and 384 MiB XYZZ out.
+pub const SLAB: usize = 1 << 20;
+
+/// Terms setup gathers before each [`BlsMsmBackend::mul_sums_g1`]: Metal's
+/// `BATCH_TERMS`, a quarter of a slab.
+const BATCH_TERMS: usize = 1 << 18;
+
 /// Mirrors `BlsGfftParams` in fft.cu.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -83,11 +98,12 @@ const _: () = assert!(core::mem::size_of::<GfftParams>() == 16);
 // SAFETY: `repr(C)`, four `u32`s, the layout fft.cu asserts.
 unsafe impl DeviceRepr for GfftParams {}
 
-/// The FFT kernels of one group.
+/// The FFT kernels of one group, and its ceremony products.
 pub(crate) struct FftGroupFns {
     load: CudaFunction,
     pass: CudaFunction,
     scale: CudaFunction,
+    mul: CudaFunction,
 }
 
 /// The FFT kernels, from the backend's one module; G2's only when the unit has G2.
@@ -108,6 +124,7 @@ impl FftFns {
                 load: f(&format!("bls_gfft_load_{s}"))?,
                 pass: f(&format!("bls_gfft_pass_{s}"))?,
                 scale: f(&format!("bls_gfft_scale_{s}"))?,
+                mul: f(&format!("bls_cer_mul_{s}"))?,
             })
         };
         Ok(Self {
@@ -163,6 +180,9 @@ struct Tally {
     fft_calls: AtomicU64,
     fft_points: AtomicU64,
     fft_us: AtomicU64,
+    mul_calls: AtomicU64,
+    mul_points: AtomicU64,
+    mul_us: AtomicU64,
 }
 
 impl Drop for Tally {
@@ -173,13 +193,16 @@ impl Drop for Tally {
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         eprintln!(
             "bls-cuda ceremony: msm {} calls of {} points in {:.3} s, fft {} blocks of {} \
-             points in {:.3} s",
+             points in {:.3} s, products {} calls of {} points in {:.3} s",
             get(&self.msm_calls),
             get(&self.msm_points),
             get(&self.msm_us) as f64 / 1e6,
             get(&self.fft_calls),
             get(&self.fft_points),
             get(&self.fft_us) as f64 / 1e6,
+            get(&self.mul_calls),
+            get(&self.mul_points),
+            get(&self.mul_us) as f64 / 1e6,
         );
     }
 }
@@ -411,6 +434,114 @@ impl BlsCudaCeremony {
     }
 }
 
+impl BlsCudaCeremony {
+    /// `[k_i] P_i` for every point, on the device a slab at a time, each slab re-run once
+    /// when its readback fails the checks. `out` gets each slab's checked readback.
+    fn products<P: CeremonyGroup, T>(
+        &self,
+        op: &'static str,
+        points: &[Affine<P>],
+        scalars: &[Fr],
+        out: impl Fn(&Arc<CudaStream>, &CudaSlice<u32>, usize) -> Result<Vec<T>, ProveError>,
+    ) -> Result<Vec<T>, AccelError> {
+        let Some(fns) = P::fft(self.gpu.fft_fns()) else {
+            return Err(unimplemented_g2());
+        };
+        let t = Instant::now();
+        let mut all = Vec::with_capacity(points.len());
+        for (p, k) in points.chunks(SLAB).zip(scalars.chunks(SLAB)) {
+            let input = P::pack(p);
+            let ks: Vec<PackedScalar> = k.par_iter().map(PackedScalar::from_fr).collect();
+            let got = self
+                .on_device(|| {
+                    let s = self.stream();
+                    let n = p.len();
+                    let src = upload(s, &input)?;
+                    let kb = upload(s, as_words(&ks))?;
+                    let dst: CudaSlice<u32> = alloc(s, n * P::GROUP.xyzz() / 4)?;
+                    let (src_p, k_p, dst_p, n32) =
+                        (dptr(s, &src), dptr(s, &kb), dptr(s, &dst), n as u32);
+                    let cfg = LaunchConfig {
+                        grid_dim: (n32.div_ceil(FFT_THREADS).max(1), 1, 1),
+                        block_dim: (FFT_THREADS, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut lb = s.launch_builder(&fns.mul);
+                    lb.arg(&src_p).arg(&k_p).arg(&dst_p).arg(&n32);
+                    // SAFETY: the four parameters match `bls_cer_mul_*` in order and type;
+                    // `src` holds `n` packed affines, `kb` `n` scalars of eight words, `dst`
+                    // `n` XYZZ points, and the kernel guards its tail block.
+                    unsafe { lb.launch(cfg) }.map_err(|e| drv("launch bls_cer_mul", e))?;
+                    out(s, &dst, n)
+                })
+                .map_err(|e| accel(op, e))?;
+            all.extend(got);
+        }
+        let tl = &self.tally;
+        tl.mul_calls.fetch_add(1, Ordering::Relaxed);
+        tl.mul_points
+            .fetch_add(points.len() as u64, Ordering::Relaxed);
+        tl.mul_us
+            .fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        Ok(all)
+    }
+
+    /// `P_i *= first * inc^i` in place, affine, `batchApplyKey`.
+    fn apply_key<P: CeremonyGroup>(
+        &self,
+        op: &'static str,
+        points: &mut [Affine<P>],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        let scalars = geometric(first, inc, points.len());
+        let got = self.products(op, points, &scalars, read_affine::<P>)?;
+        points.copy_from_slice(&got);
+        Ok(())
+    }
+
+    /// `out[i] = sum_t scalars[t] * points[t]` over `ends`' ranges: the products on the
+    /// device, the sums on the host, affine.
+    fn mul_sums<P: CeremonyGroup>(
+        &self,
+        op: &'static str,
+        points: &[Affine<P>],
+        scalars: &[Fr],
+        ends: &[usize],
+    ) -> Result<Vec<Affine<P>>, AccelError> {
+        check_terms(op, points.len(), scalars.len(), ends)?;
+        let prods = self.products(op, points, scalars, |s, buf, n| {
+            read_points::<P>(s, buf, n, "ceremony products")
+        })?;
+        let sums: Vec<Projective<P>> = (0..ends.len())
+            .into_par_iter()
+            .map(|i| {
+                let lo = if i == 0 { 0 } else { ends[i - 1] };
+                let mut acc = Xyzz::<P::F>::ZERO;
+                for p in &prods[lo..ends[i]] {
+                    acc.add_assign(p);
+                }
+                P::projective(&acc)
+            })
+            .collect();
+        Ok(Projective::<P>::normalize_batch(&sums))
+    }
+}
+
+/// `first * inc^i` for `i < n`, in parallel runs.
+fn geometric(first: Fr, inc: Fr, n: usize) -> Vec<Fr> {
+    const RUN: usize = 1 << 12;
+    let mut v = vec![Fr::one(); n];
+    v.par_chunks_mut(RUN).enumerate().for_each(|(c, run)| {
+        let mut t = first * inc.pow([(c * RUN) as u64]);
+        for x in run {
+            *x = t;
+            t *= inc;
+        }
+    });
+    v
+}
+
 /// The first `n` XYZZ points of `buf` as affines, downloaded once the stream has drained,
 /// each coordinate held to a reduced residue and each point to the curve: a failure is a
 /// device error, which the attempt loop re-runs.
@@ -470,6 +601,40 @@ impl BlsMsmBackend for BlsCudaCeremony {
     }
     fn msm_g2(&self, bases: &[G2Affine], scalars: &[Fr]) -> Result<G2Projective, AccelError> {
         self.msm("msm_g2", bases, scalars)
+    }
+    fn mul_sums_g1(
+        &self,
+        points: &[G1Affine],
+        scalars: &[Fr],
+        ends: &[usize],
+    ) -> Result<Vec<G1Affine>, AccelError> {
+        self.mul_sums("mul_sums_g1", points, scalars, ends)
+    }
+    fn mul_sums_g2(
+        &self,
+        points: &[G2Affine],
+        scalars: &[Fr],
+        ends: &[usize],
+    ) -> Result<Vec<G2Affine>, AccelError> {
+        self.mul_sums("mul_sums_g2", points, scalars, ends)
+    }
+    fn batch_terms(&self) -> usize {
+        BATCH_TERMS
+    }
+}
+
+impl BlsKeyScale for BlsCudaCeremony {
+    fn name(&self) -> &'static str {
+        "cuda"
+    }
+    fn min_points(&self) -> usize {
+        self.min_points
+    }
+    fn apply_key_g1(&self, points: &mut [G1Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
+        self.apply_key("apply_key_g1", points, first, inc)
+    }
+    fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
+        self.apply_key("apply_key_g2", points, first, inc)
     }
 }
 

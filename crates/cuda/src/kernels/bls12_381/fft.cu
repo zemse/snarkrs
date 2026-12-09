@@ -1,6 +1,8 @@
 // BLS12-381 group inverse FFT, the work of `ptau prepare` and `ptau convert`: radix-2
 // decimation in time over a block loaded in bit-reversed order, one butterfly a thread,
-// one launch a pass, then every point times 1/n.
+// one launch a pass, then every point times 1/n. The same ladder makes the ceremony's other
+// products, a point and a scalar a thread: the key scale of contribute and beacon, and
+// setup's slot sums (`bls_cer_mul_*`).
 //
 // Concatenated after msm.cu, whose `bpt_*` overloads it calls for both groups. Each
 // twiddle product is a 4-bit fixed-window ladder over the whole 255-bit standard-form
@@ -99,6 +101,16 @@ __device__ __forceinline__ void bfft_pass(P* a, const unsigned int* tw, BlsGfftP
     a[i1] = bpt_add(u, bfft_neg(t));
 }
 
+// out[i] = [k_i] in[i] for i < n, `k` eight standard-form words a point, in XYZZ.
+template <typename P, typename A>
+__device__ __forceinline__ void bcer_mul(const A* in, const unsigned int* k, P* out,
+                                         unsigned int n) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < n) {
+        out[gid] = bfft_mul(bfft_load(in[gid]), k + 8u * gid);
+    }
+}
+
 template <typename P>
 __device__ __forceinline__ void bfft_scale(P* a, const unsigned int* s, unsigned int n) {
     unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -125,7 +137,18 @@ extern "C" __global__ void bls_gfft_scale_g1(BlsG1Xyzz* a, const unsigned int* s
     bfft_scale(a, s, n);
 }
 
+// Each of `n` affine points times its scalar, into XYZZ `out`.
+extern "C" __global__ void bls_cer_mul_g1(const BlsG1Aff* in, const unsigned int* k,
+                                          BlsG1Xyzz* out, unsigned int n) {
+    bcer_mul(in, k, out, n);
+}
+
 #ifdef G16_BLS_MSM_G2
+extern "C" __global__ void bls_cer_mul_g2(const BlsG2Aff* in, const unsigned int* k,
+                                          BlsG2Xyzz* out, unsigned int n) {
+    bcer_mul(in, k, out, n);
+}
+
 extern "C" __global__ void bls_gfft_load_g2(const BlsG2Aff* in, BlsG2Xyzz* out,
                                             unsigned int log_n) {
     bfft_load_block(in, out, log_n);
