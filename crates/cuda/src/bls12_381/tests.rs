@@ -114,7 +114,8 @@ fn wrong_words_are_retried(make: fn() -> Result<BlsCudaBackend, ProveError>) {
         inject::arm(None);
         assert_eq!(run(c, &w).unwrap(), want, "share {share}");
         let readbacks = inject::calls();
-        assert!(readbacks >= 4, "{readbacks}");
+        // Constant work at share 0 reads back three times (T4), the variable path four.
+        assert!(readbacks >= 3, "{readbacks}");
         for at in 0..readbacks {
             inject::arm_with(Some((at, Fault::WrongStore)), false);
             assert_eq!(run(c, &w).unwrap(), want, "share {share}, readback {at}");
