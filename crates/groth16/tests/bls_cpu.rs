@@ -3,7 +3,8 @@
 //! On every artifact under `bench/artifacts-bls12381`: the batched subgroup check accepts
 //! the key; the deterministic trace (H chunk by chunk, all five MSM results, the proof
 //! under the trace's fixed blinders) equals `ArkCpuBackend`'s row for row; a randomly
-//! blinded proof verifies here and, with `SNARKJS` set to 0.7.6, in snarkjs.
+//! blinded proof verifies here and, with `SNARKJS` set to 0.7.6, in snarkjs. The same for
+//! `BlsCpuBackend::constant_work`, whose trace equals the variable backend's.
 
 mod resources {
     include!(concat!(
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ark_std::rand::{rngs::StdRng, SeedableRng};
+use ark_std::UniformRand;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
 use snarkrs_groth16::ark_cpu::ArkCpuBackend;
@@ -88,6 +90,41 @@ fn trace_equals_ark_cpu() {
     }
 }
 
+/// Constant work changes what runs and not what comes out: the deterministic trace equals
+/// the variable backend's on the real witness, and on witnesses of all zeros, all ones,
+/// bits, one value repeated and dense values (wire 0 kept at one), whose H is not a
+/// quotient but whose MSMs and proof are still comparable.
+#[test]
+fn constant_work_trace_equals_variable() {
+    for (name, dir) in artifacts("constant_work_trace_equals_variable") {
+        let (pk, w) = load(&dir);
+        let constant = BlsCpuBackend::constant_work().prepare(pk).unwrap();
+        let variable = BlsCpuBackend::new().prepare(load(&dir).0).unwrap();
+        let mut rng = StdRng::seed_from_u64(0xc0);
+        let n = w.len();
+        let v = Fr::rand(&mut rng);
+        let patterns: Vec<(&str, Vec<Fr>)> = vec![
+            ("witness", w),
+            ("zeros", vec![Fr::from(0u64); n]),
+            ("ones", vec![Fr::from(1u64); n]),
+            ("bits", (0..n).map(|i| Fr::from((i % 2) as u64)).collect()),
+            ("one value", vec![v; n]),
+            ("dense", (0..n).map(|_| Fr::rand(&mut rng)).collect()),
+        ];
+        for (pattern, mut w) in patterns {
+            w[0] = Fr::from(1u64);
+            let mut t = StageTimings::default();
+            let a = prove::prove_trace(constant.as_ref(), &w, &mut t).unwrap();
+            let b = prove::prove_trace(variable.as_ref(), &w, &mut t).unwrap();
+            assert!(
+                snarkrs_groth16::trace::diff(&a, &b).is_empty(),
+                "{name} {pattern}"
+            );
+        }
+        eprintln!("{name}: bls-cpu constant-work trace equals variable on six witnesses");
+    }
+}
+
 /// snarkjs 0.7.6 as `SNARKJS` names it, or a skip.
 fn snarkjs(test: &str) -> Option<String> {
     let p = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".into());
@@ -110,38 +147,46 @@ fn proofs_verify_here_and_in_snarkjs() {
         if !dir.join("vkey.json").is_file() {
             continue;
         }
-        let (pk, w) = load(&dir);
-        let circuit = BlsCpuBackend::new().prepare(pk).unwrap();
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
-        let mut t = StageTimings::default();
-        let start = std::time::Instant::now();
-        let proof = prove::prove(circuit.as_ref(), &w, &mut rng, &mut t).unwrap();
-        eprintln!("{name}: proved in {:?} ({t:?})", start.elapsed());
-        let pubs = w[1..=circuit.n_public()].to_vec();
-        verify::verify(&vk, &pubs, &proof).unwrap();
-        if let Some(sj) = &sj {
-            let (p, q) = (
-                tmp.join(format!("{name}.proof.json")),
-                tmp.join(format!("{name}.public.json")),
-            );
-            std::fs::write(&p, json::proof_to_string(&proof)).unwrap();
-            std::fs::write(&q, json::public_to_string(&pubs)).unwrap();
-            let o = Command::new(sj)
-                .args([
-                    "groth16".as_ref(),
-                    "verify".as_ref(),
-                    dir.join("vkey.json").as_os_str(),
-                ])
-                .args([q.as_os_str(), p.as_os_str()])
-                .output()
-                .unwrap();
-            let out = String::from_utf8_lossy(&o.stdout);
-            assert!(
-                o.status.success() && out.contains("OK!"),
-                "{name}: snarkjs rejects the proof: {out}{}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-            eprintln!("{name}: snarkjs groth16 verify OK");
+        for constant_work in [false, true] {
+            let (pk, w) = load(&dir);
+            let (circuit, name) = match constant_work {
+                false => (BlsCpuBackend::new().prepare(pk).unwrap(), name.clone()),
+                true => (
+                    BlsCpuBackend::constant_work().prepare(pk).unwrap(),
+                    format!("{name}-constant"),
+                ),
+            };
+            let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+            let mut t = StageTimings::default();
+            let start = std::time::Instant::now();
+            let proof = prove::prove(circuit.as_ref(), &w, &mut rng, &mut t).unwrap();
+            eprintln!("{name}: proved in {:?} ({t:?})", start.elapsed());
+            let pubs = w[1..=circuit.n_public()].to_vec();
+            verify::verify(&vk, &pubs, &proof).unwrap();
+            if let Some(sj) = &sj {
+                let (p, q) = (
+                    tmp.join(format!("{name}.proof.json")),
+                    tmp.join(format!("{name}.public.json")),
+                );
+                std::fs::write(&p, json::proof_to_string(&proof)).unwrap();
+                std::fs::write(&q, json::public_to_string(&pubs)).unwrap();
+                let o = Command::new(sj)
+                    .args([
+                        "groth16".as_ref(),
+                        "verify".as_ref(),
+                        dir.join("vkey.json").as_os_str(),
+                    ])
+                    .args([q.as_os_str(), p.as_os_str()])
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8_lossy(&o.stdout);
+                assert!(
+                    o.status.success() && out.contains("OK!"),
+                    "{name}: snarkjs rejects the proof: {out}{}",
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                eprintln!("{name}: snarkjs groth16 verify OK");
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&tmp);

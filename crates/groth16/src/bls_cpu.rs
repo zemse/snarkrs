@@ -15,6 +15,10 @@
 //! prime-order subgroup: on a key whose bases are outside it the results differ from ark's
 //! Pippenger (both are then meaningless). [`check_key`] runs the batched subgroup check on
 //! every query section.
+//!
+//! [`BlsCpuBackend::constant_work`] makes stage 0 and the MSMs follow the key and not the
+//! witness, as BN254's `CpuBackend::constant_work`: every nonzero of A and B is multiplied
+//! by its witness value, and every MSM runs under `snarkrs_msm::bls12_381::Work::Constant`.
 
 use web_time::Instant;
 
@@ -25,7 +29,7 @@ use snarkrs_field::bls12_381::subgroup::{check_g1, check_g2, SubgroupError};
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
 use snarkrs_field::{DomainOf, Field, Zero};
 use snarkrs_formats::{HBasis, Matrix, ProvingKeyOf};
-use snarkrs_msm::bls12_381::{msm, msm_view, G1Bases, G2Bases};
+use snarkrs_msm::bls12_381::{msm_view_with, msm_with, G1Bases, G2Bases, Work};
 use snarkrs_ntt::bls12_381::CosetNtt;
 
 const NAME: &str = "bls-cpu";
@@ -39,11 +43,22 @@ fn bad(reason: String) -> ProveError {
 
 /// The tuned BLS12-381 CPU backend. Its pool is the global rayon pool.
 #[derive(Default)]
-pub struct BlsCpuBackend;
+pub struct BlsCpuBackend {
+    constant_work: bool,
+}
 
 impl BlsCpuBackend {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Stage 0 and the MSMs with no zero or one shortcut, so proving time does not reveal
+    /// how many witness entries are zero or one; see `snarkrs_msm::bls12_381::Work`. Same
+    /// proof as [`BlsCpuBackend::new`].
+    pub fn constant_work() -> Self {
+        Self {
+            constant_work: true,
+        }
     }
 }
 
@@ -56,7 +71,11 @@ impl Backend<Bls12_381> for BlsCpuBackend {
         &self,
         pk: ProvingKeyOf<Bls12_381>,
     ) -> Result<Box<dyn PreparedCircuit<Bls12_381>>, ProveError> {
-        Ok(Box::new(BlsCpuCircuit::new(pk)?))
+        let mut circuit = BlsCpuCircuit::new(pk)?;
+        if self.constant_work {
+            circuit.work = Work::Constant;
+        }
+        Ok(Box::new(circuit))
     }
 }
 
@@ -95,6 +114,8 @@ pub struct BlsCpuCircuit {
     hl: G1Bases,
     /// Where L starts in `hl`.
     h_len: usize,
+    /// [`Work::Constant`] under [`BlsCpuBackend::constant_work`], for stage 0 too.
+    work: Work,
 }
 
 impl BlsCpuCircuit {
@@ -187,13 +208,22 @@ impl BlsCpuCircuit {
             b_g2,
             hl,
             h_len,
+            work: Work::Variable,
         })
     }
 
-    /// Row `c` of `matrix` times the witness. Witness values 0 and 1, which are most of a
-    /// bit-heavy circuit's, skip the multiply; exact either way.
+    /// Row `c` of `matrix` times the witness, with `mul` for the terms that need a
+    /// multiply. Witness values 0 and 1, which are most of a bit-heavy circuit's, skip the
+    /// multiply; exact either way. Off under constant work, where the skip is the leak.
     #[inline(always)]
-    fn row(&self, m: usize, w: &[RawFr], values: &[RawFr], c: usize) -> RawFr {
+    fn row(
+        &self,
+        m: usize,
+        w: &[RawFr],
+        values: &[RawFr],
+        c: usize,
+        mul: &impl Fn(RawFr, RawFr) -> RawFr,
+    ) -> RawFr {
         let coeffs = &self.pk.coeffs;
         let lo = coeffs.row_ptr[m][c] as usize;
         let hi = coeffs.row_ptr[m][c + 1] as usize;
@@ -202,18 +232,28 @@ impl BlsCpuCircuit {
         let mut acc = RawFr::ZERO;
         for (&s, &v) in signal.iter().zip(value_id) {
             let x = w[s as usize];
-            if x.is_zero() {
-                continue;
+            if self.work == Work::Variable {
+                if x.is_zero() {
+                    continue;
+                }
+                if x == RawFr::ONE {
+                    acc = acc.add(values[v as usize]);
+                    continue;
+                }
             }
-            let v = values[v as usize];
-            acc = acc.add(if x == RawFr::ONE { v } else { v.mul(x) });
+            acc = acc.add(mul(values[v as usize], x));
         }
         acc
     }
 
     /// Stage 0: A and B gathered and `C = A*B`, in one pass over the rows. `a` gets room
     /// for `spare` more elements, where `h_and_msms` puts the private witness behind H.
-    fn gather_abc(&self, witness: &[Fr], spare: usize) -> (Vec<Fr>, Vec<Fr>, Vec<Fr>) {
+    fn gather_abc(
+        &self,
+        witness: &[Fr],
+        spare: usize,
+        mul: impl Fn(RawFr, RawFr) -> RawFr + Sync,
+    ) -> (Vec<Fr>, Vec<Fr>, Vec<Fr>) {
         let n = self.domain.size();
         let w = fr_slice_as_raw(witness);
         let values = fr_slice_as_raw(&self.pk.coeffs.values);
@@ -227,8 +267,8 @@ impl BlsCpuCircuit {
             .for_each(|(k, ((a, b), c))| {
                 for (j, ((x, y), z)) in a.iter_mut().zip(b).zip(c).enumerate() {
                     let r = (k << 10) + j;
-                    let p = self.row(Matrix::A.index(), w, values, r);
-                    let q = self.row(Matrix::B.index(), w, values, r);
+                    let p = self.row(Matrix::A.index(), w, values, r, &mul);
+                    let q = self.row(Matrix::B.index(), w, values, r, &mul);
                     *x = p.to_fr();
                     *y = q.to_fr();
                     *z = p.mul(q).to_fr();
@@ -247,7 +287,7 @@ impl BlsCpuCircuit {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         let start = Instant::now();
-        let (a, b, c) = self.gather_abc(witness, spare);
+        let (a, b, c) = self.gather_abc(witness, spare, |v, x| v.mul(x));
         t.gather_us += start.elapsed().as_micros() as u64;
 
         // Stage 4: `A*B - C` with no division, as snarkjs' joinABC; section 9's bases fold
@@ -383,16 +423,27 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
             self.hl.view(0..self.h_len),
             self.hl.view(self.h_len..self.hl.len()),
         );
+        let work = self.work;
         let start = Instant::now();
         let ((a_g1, b_g2), ((b_g1, l_g1), h_g1)): (
             (G1Projective, G2Projective),
             ((G1Projective, G1Projective), G1Projective),
         ) = rayon::join(
-            || rayon::join(|| msm(&self.a, witness), || msm(&self.b_g2, witness)),
             || {
                 rayon::join(
-                    || rayon::join(|| msm(&self.b_g1, witness), || msm_view(lv, private)),
-                    || msm_view(hv, h),
+                    || msm_with(&self.a, witness, work),
+                    || msm_with(&self.b_g2, witness, work),
+                )
+            },
+            || {
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || msm_with(&self.b_g1, witness, work),
+                            || msm_view_with(lv, private, work),
+                        )
+                    },
+                    || msm_view_with(hv, h, work),
                 )
             },
         );
@@ -486,13 +537,24 @@ impl BlsCpuCircuit {
         let n_priv = self.hl.len() - self.h_len;
         debug_assert!(h.capacity() >= h.len() + n_priv);
         h.extend_from_slice(&witness[self.pk.n_public + 1..]);
+        let work = self.work;
         let start = Instant::now();
         let ((a_g1, b_g2), (b_g1, l_g1)): (
             (G1Projective, G2Projective),
             (G1Projective, G1Projective),
         ) = rayon::join(
-            || rayon::join(|| msm(&self.a, witness), || msm(&self.b_g2, witness)),
-            || rayon::join(|| msm(&self.b_g1, witness), || msm(&self.hl, h)),
+            || {
+                rayon::join(
+                    || msm_with(&self.a, witness, work),
+                    || msm_with(&self.b_g2, witness, work),
+                )
+            },
+            || {
+                rayon::join(
+                    || msm_with(&self.b_g1, witness, work),
+                    || msm_with(&self.hl, h, work),
+                )
+            },
         );
         t.msm_us += start.elapsed().as_micros() as u64;
         Ok(MsmOutputsOf {
@@ -502,5 +564,69 @@ impl BlsCpuCircuit {
             l_g1,
             h_g1: G1Projective::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_std::UniformRand;
+    use snarkrs_field::One;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    mod resources {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-support/resources.rs"
+        ));
+    }
+
+    fn tiny_key() -> Option<ProvingKeyOf<Bls12_381>> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/artifacts-bls12381/tiny_mul/circuit.zkey");
+        if !path.is_file() {
+            resources::skip(
+                "BLS CPU circuit tests: missing bench/artifacts-bls12381/tiny_mul/circuit.zkey",
+            );
+            return None;
+        }
+        Some(snarkrs_formats::bls12_381::ProvingKey::load_unchecked(&path).unwrap())
+    }
+
+    /// Under constant work every nonzero of both matrices reaches the multiply, whatever the
+    /// witness, and stage 0 is the variable one's. Counts terms, not time.
+    #[test]
+    fn constant_work_gather_matches_and_multiplies_every_term() {
+        let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
+            return;
+        };
+        let variable = BlsCpuCircuit::new(pk).unwrap();
+        let mut constant = BlsCpuCircuit::new(pk2).unwrap();
+        constant.work = Work::Constant;
+        let n = variable.pk.n_vars;
+        let mut rng = ark_std::test_rng();
+        let v = Fr::rand(&mut rng);
+        let witnesses = [
+            vec![Fr::zero(); n],
+            vec![Fr::one(); n],
+            (0..n).map(|i| Fr::from((i % 2) as u64)).collect(),
+            (0..n).map(|_| Fr::rand(&mut rng)).collect::<Vec<_>>(),
+            vec![v; n],
+        ];
+        let nnz: usize = Matrix::BOTH
+            .iter()
+            .map(|m| *variable.pk.coeffs.row_ptr[m.index()].last().unwrap() as usize)
+            .sum();
+        assert!(nnz > 0);
+        for witness in &witnesses {
+            let want = variable.gather_abc(witness, 0, |v, x| v.mul(x));
+            let terms = AtomicUsize::new(0);
+            let got = constant.gather_abc(witness, 0, |v, x| {
+                terms.fetch_add(1, Ordering::Relaxed);
+                v.mul(x)
+            });
+            assert_eq!(terms.into_inner(), nnz);
+            assert_eq!(got, want);
+        }
     }
 }
