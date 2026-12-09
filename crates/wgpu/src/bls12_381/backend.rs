@@ -936,9 +936,9 @@ impl BlsWgpuCircuit {
 }
 
 /// The work one MSM submission may hold, in [`Plan::cost`]'s units: a piece over it is
-/// [`cut`] into that many. [`super::msm::SUBMIT_MADDS`] in a browser, where a killed
-/// submission loses the device; natively none, since the seal catches a kill and the piece
-/// runs again, unless `G16_BLS_SUBMIT` (millions) sets one.
+/// [`cut`] into that many. [`super::msm::SUBMIT_MADDS`] in a browser
+/// ([`super::msm::SUBMIT_MADDS_IOS`] on iOS), where a killed submission loses the device;
+/// natively none, since the seal catches a kill and the piece runs again, unless `G16_BLS_SUBMIT` (millions) sets one.
 #[cfg(not(target_arch = "wasm32"))]
 fn submit_budget() -> Option<f64> {
     std::env::var("G16_BLS_SUBMIT")
