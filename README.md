@@ -258,6 +258,7 @@ g4dn.xlarge (T4, four vCPUs), three interleaved rounds:
 | `ptau convert` | power 16 | 47.2 | 3.3 |
 | `ptau beacon` | power 12 | 1.38-1.39 | 0.55-0.56 |
 | `ptau beacon` | power 16 | 20.8 | 3.4 |
+| `ptau beacon` | power 20 (one round) | 330.5 | 47.2 |
 | `ptau prepare phase2` | power 20 | about 5,000 (2^16's time scaled by n log n, not run) | 414 |
 | `groth16 setup` js_2x2_d16 | power 16 ptau | 5.4-5.5 | 5.6-5.7 |
 | `zkey verify r1cs` js_2x2_d16 | power 16 ptau | 5.7 | 6.0 |
