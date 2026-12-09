@@ -1,5 +1,5 @@
 //! The BLS12-381 IFMA fill against the scalar `BucketFill`, window by window and MSM by
-//! MSM, bit for bit, and its field layer against ark. Every test but the constants returns
+//! MSM, point for point, and its field layer against ark. Every test but the constants returns
 //! early on a CPU without AVX-512 IFMA, so they only prove anything where `available()`
 //! holds; the box runs print which.
 
@@ -78,10 +78,11 @@ fn constants_match_ark() {
         let scaled = P.map(|l| l * c as u64);
         assert!(MULT[c].iter().all(|&l| l <= MASK));
         assert_eq!(carried(&scaled), MULT[c]);
-        assert_eq!(carried(&LENT52[c]), MULT[c]);
-        assert_eq!(carried(&LENT53[c]), MULT[c]);
-        assert!(LENT52[c][..N - 1].iter().all(|&l| l >= 1 << 52));
-        assert!(LENT53[c][..N - 1].iter().all(|&l| l >= (1 << 53) - 2));
+        for (t, lent) in LENT.iter().enumerate() {
+            assert_eq!(carried(&lent[c]), MULT[c]);
+            // every low limb covers `t + 1` normalised limbs
+            assert!(lent[c][..N - 1].iter().all(|&l| l >= (t as u64 + 1) * MASK));
+        }
     }
 }
 
@@ -136,7 +137,7 @@ fn field_ops_match_ark() {
                 (11, true),
                 (12, false),
             ] {
-                let k = if wide { &LENT53[9] } else { &LENT52[9] };
+                let k = &LENT[wide as usize][9];
                 let o = if wide { sum } else { vb };
                 let folded = sub_fold(&big, &o, k, s);
                 let w: [Fq; 8] = core::array::from_fn(|l| {
@@ -285,12 +286,16 @@ where
     Projective::normalize_batch(&v)
 }
 
+/// The same point: the lane running sum comes out in another XYZZ form.
 fn same<F: BlsField>(a: &Xyzz<F>, b: &Xyzz<F>) -> bool {
-    a.x == b.x && a.y == b.y && a.zz == b.zz && a.zzz == b.zzz
+    if a.is_zero() || b.is_zero() {
+        return a.is_zero() && b.is_zero();
+    }
+    a.x.mul(b.zz) == b.x.mul(a.zz) && a.y.mul(b.zzz) == b.y.mul(a.zzz)
 }
 
 /// One fill driven both ways with the same `(bucket, slot, negated)` stream, its window sum
-/// over groups of `group` buckets compared limb for limb.
+/// over groups of `group` buckets compared as points.
 fn fill_case<P: IfmaCurve + MsmCurve>(
     xy: &[[P::F; 2]],
     n: usize,
@@ -398,7 +403,7 @@ fn edge_scalars(n: usize, rng: &mut StdRng) -> Vec<Fr> {
         .collect()
 }
 
-/// Both `Work`s on packed and unpacked bases, equal coordinate for coordinate and to ark.
+/// Both `Work`s on packed and unpacked bases, equal to each other and to ark.
 fn msm_case<P: MsmCurve<ScalarField = Fr>>(n: usize, seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut pts = rand_points::<P>(n, &mut rng);
@@ -425,10 +430,7 @@ fn msm_case<P: MsmCurve<ScalarField = Fr>>(n: usize, seed: u64) {
             let f = msm_with(&fast, s, work);
             let g = msm_with(&slow, s, work);
             assert_eq!(f, want, "{name} {work:?} n {n}");
-            assert!(
-                f.x == g.x && f.y == g.y && f.z == g.z,
-                "{name} {work:?} n {n}: not the scalar fill's bits"
-            );
+            assert_eq!(f, g, "{name} {work:?} n {n}: not the scalar fill's point");
         }
     }
 }

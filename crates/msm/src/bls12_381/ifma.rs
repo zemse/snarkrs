@@ -2,10 +2,12 @@
 //!
 //! Chosen at run time ([`available`]), so a generic x86_64 build carries it and a machine
 //! without the extension never executes an instruction of it. The scheduling (busy map,
-//! retries, side buckets, round size) and the running sum are
+//! retries, side buckets, round size) is
 //! [`BucketFill`](snarkrs_field::bls12_381::fill::BucketFill)'s line for line; only the
 //! arithmetic and the bucket storage differ. A settled bucket is the same canonical affine
-//! point either way, so a window sum is the scalar fill's bit for bit.
+//! point either way, so a window sum is the scalar fill's point. The running sum over the
+//! buckets runs eight ranges of them a vector (`sum`), which leaves that point in another
+//! XYZZ form than the scalar fill's one range does.
 //!
 //! The base field is BLS12-381 Fq in radix 2^52, eight limbs per element, one element per
 //! 64-bit lane (G2's Fq2 is two such vectors, Karatsuba as in `RawFq2`), Montgomery with
@@ -127,7 +129,7 @@ const P: [u64; N] = to_52(FQ_MOD);
 const P2: [u64; N] = MULT[2];
 
 /// The largest multiple of `p` the lazy arithmetic names.
-const MULTIPLES: usize = 16;
+const MULTIPLES: usize = 32;
 
 /// `c p` for `c` up to [`MULTIPLES`], limbs normalised.
 const MULT: [[u64; N]; MULTIPLES + 1] = {
@@ -150,8 +152,7 @@ const MULT: [[u64; N]; MULTIPLES + 1] = {
 
 /// [`MULT`] with `2^e` lent to every limb below the top one out of the limb above, so that
 /// `a + c p - b` can be taken limb by limb without a limb going negative: `b`'s low limbs
-/// are below `2^e` (`e = 52` for normalised limbs, 53 for the sum of two such values) and
-/// `b` is below `(c - 1) p`, which the top limb covers.
+/// are below `2^e` and `b` is below `(c - 1) p`, which the top limb covers.
 const fn lent(e: u32) -> [[u64; N]; MULTIPLES + 1] {
     let mut m = MULT;
     let h = 1u64 << (e - 52);
@@ -170,8 +171,8 @@ const fn lent(e: u32) -> [[u64; N]; MULTIPLES + 1] {
     m
 }
 
-const LENT52: [[u64; N]; MULTIPLES + 1] = lent(52);
-const LENT53: [[u64; N]; MULTIPLES + 1] = lent(53);
+/// `LENT[t - 1][c]` is `c p` to subtract the uncarried sum of `t` normalised values from.
+const LENT: [[[u64; N]; MULTIPLES + 1]; 3] = [lent(52), lent(53), lent(54)];
 /// `-p^{-1} mod 2^52`.
 const K0: u64 = FQ_N0 & MASK;
 /// 1 in the 2^416 domain.
@@ -393,7 +394,7 @@ fn add(a: &V, b: &V) -> V {
     carry(&add_lazy(a, b))
 }
 
-/// `a + k - b` limb by limb, not carried, for `k` a row of [`LENT52`] or [`LENT53`].
+/// `a + k - b` limb by limb, not carried, for `k` a row of [`LENT`].
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn diff(a: &V, b: &V, k: &[u64; N]) -> V {
@@ -409,7 +410,7 @@ fn diff(a: &V, b: &V, k: &[u64; N]) -> V {
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn sub(a: &V, b: &V, c: usize) -> V {
-    carry(&diff(a, b, &LENT52[c]))
+    carry(&diff(a, b, &LENT[0][c]))
 }
 
 /// `a + k - b` as [`diff`], less `s p` where the top limb shows the value is at least
@@ -434,12 +435,12 @@ fn sub_fold(a: &V, b: &V, k: &[u64; N], s: usize) -> V {
 fn neg_where(m: __mmask8, y: &V) -> V {
     let mut r = *y;
     for j in 0..N {
-        r[j] = _mm512_mask_sub_epi64(y[j], m, _mm512_set1_epi64(LENT52[2][j] as i64), y[j]);
+        r[j] = _mm512_mask_sub_epi64(y[j], m, _mm512_set1_epi64(LENT[0][2][j] as i64), y[j]);
     }
     r
 }
 
-/// Lanes holding a multiple of `p`; limbs normalised, the value below `16 p`.
+/// Lanes holding a multiple of `p`; limbs normalised, the value below `32 p`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn is_zero(x: &V) -> __mmask8 {
@@ -569,7 +570,7 @@ pub(crate) trait Lanes: Copy + Send + Sync {
     unsafe fn one() -> Self;
     /// Inputs below `2^15 p`.
     unsafe fn mul(&self, o: &Self) -> Self;
-    /// Input below `15 p`.
+    /// Input below `31 p`.
     unsafe fn sqr(&self) -> Self;
     /// See [`add_lazy`].
     unsafe fn add_lazy(&self, o: &Self) -> Self;
@@ -577,12 +578,13 @@ pub(crate) trait Lanes: Copy + Send + Sync {
     unsafe fn add(&self, o: &Self) -> Self;
     /// `self + c p - o` for `o` below `(c - 1) p`; `self` may be lazy.
     unsafe fn sub(&self, o: &Self, c: usize) -> Self;
-    /// `self + c p - o` for `o` below `(c - 1) p`, a lazy sum of two if `wide`, less `s p`
-    /// where it can be taken: below the larger of `(s + 1) p` and `self + (c - s) p`.
-    unsafe fn sub_fold(&self, o: &Self, c: usize, s: usize, wide: bool) -> Self;
+    /// `self + c p - o` for `o` below `(c - 1) p`, the lazy sum of `terms` values (1 to 3),
+    /// less `s p` where it can be taken: below the larger of `(s + 1) p` and
+    /// `self + (c - s) p`.
+    unsafe fn sub_fold(&self, o: &Self, c: usize, s: usize, terms: usize) -> Self;
     /// See [`neg_where`].
     unsafe fn neg_where(&self, m: __mmask8) -> Self;
-    /// Below `16 p`.
+    /// Below `32 p`.
     unsafe fn is_zero(&self) -> __mmask8;
     /// A superset of [`is_zero`](Lanes::is_zero) for a value in `[lo p, (hi + 1) p)`.
     unsafe fn maybe_zero(&self, lo: usize, hi: usize) -> __mmask8;
@@ -679,8 +681,8 @@ impl Lanes for V {
     }
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn sub_fold(&self, o: &Self, c: usize, s: usize, wide: bool) -> Self {
-        sub_fold(self, o, if wide { &LENT53[c] } else { &LENT52[c] }, s)
+    unsafe fn sub_fold(&self, o: &Self, c: usize, s: usize, terms: usize) -> Self {
+        sub_fold(self, o, &LENT[terms - 1][c], s)
     }
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
@@ -770,7 +772,7 @@ impl Lanes for V2 {
         let s = mul(&add(&self.0, &self.1), &add(&o.0, &o.1));
         V2(
             sub(&v0, &v1, 3),
-            carry(&diff(&s, &add_lazy(&v0, &v1), &LENT53[5])),
+            carry(&diff(&s, &add_lazy(&v0, &v1), &LENT[1][5])),
         )
     }
     /// `(c0 + c1)(c0 - c1) + 2 c0 c1 u`, two products.
@@ -797,8 +799,8 @@ impl Lanes for V2 {
     }
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn sub_fold(&self, o: &Self, c: usize, s: usize, wide: bool) -> Self {
-        let k = if wide { &LENT53[c] } else { &LENT52[c] };
+    unsafe fn sub_fold(&self, o: &Self, c: usize, s: usize, terms: usize) -> Self {
+        let k = &LENT[terms - 1][c];
         V2(sub_fold(&self.0, &o.0, k, s), sub_fold(&self.1, &o.1, k, s))
     }
     #[inline]
@@ -1211,11 +1213,10 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             let norm_inv = mul(&inv, &self.chain[2 * g]);
             inv = mul(&inv, &self.chain[2 * g + 1]);
             let lambda = s[0].quotient(&s[1], &norm_inv);
-            let x3 = lambda.sqr().sub_fold(&s[2], Self::XC, Self::XS, true);
-            let y3 =
-                lambda
-                    .mul(&s[3].sub(&x3, Self::XD))
-                    .sub_fold(&s[4], Self::YC, Self::YS, false);
+            let x3 = lambda.sqr().sub_fold(&s[2], Self::XC, Self::XS, 2);
+            let y3 = lambda
+                .mul(&s[3].sub(&x3, Self::XD))
+                .sub_fold(&s[4], Self::YC, Self::YS, 1);
             let (b_off, _, len, _) = self.group(g);
             let cancel = self.cancels[g];
             // A cancelled lane writes its bucket's old row back. A round holds each bucket
@@ -1299,11 +1300,17 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         out
     }
 
-    /// `sum_j (j + 1) B_j` over groups of `group` buckets, as
-    /// `BucketFill::running_sum_grouped`: the same additions in the same order on the same
-    /// affine buckets. Settles first.
+    /// `sum_j (j + 1) B_j` over groups of `group` buckets, the point
+    /// `BucketFill::running_sum_grouped` gives. Settles first. From [`LANE_SUM_MIN`] buckets
+    /// up the sum runs eight bucket ranges a vector and comes out in another XYZZ form;
+    /// under that it is the scalar fill's additions in the same order, limb for limb.
     fn running_sum(&mut self, group: usize) -> Xyzz<P::F> {
         self.settle();
+        let n = self.occupied.len();
+        if n >= LANE_SUM_MIN && n.is_multiple_of(8 * group) {
+            // SAFETY: see the type's doc.
+            return unsafe { self.running_sum_lanes(group) };
+        }
         // SAFETY: see the type's doc.
         let xy = unsafe { self.export() };
         let mut running = Xyzz::<P::F>::ZERO;
@@ -1325,6 +1332,12 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         total
     }
 }
+
+/// Buckets from which the running sum runs in lanes: under this the eight partial sums
+/// cost more to join than the lanes save.
+const LANE_SUM_MIN: usize = 256;
+
+mod sum;
 
 #[cfg(test)]
 mod tests;
