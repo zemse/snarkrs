@@ -267,9 +267,6 @@ What it does not do yet:
   `--backend auto` keeps it on the CPU, and `--backend auto` never picks `wgpu`.
 - The ceremony runs on the CPU and Metal, its group FFT and multiexp on CUDA too; `wgpu`, and
   `cuda` for key scaling, are errors.
-  `groth16 setup` refuses a circuit whose domain is 2^15 or larger against a ptau of
-  exactly that power: there snarkjs hashes bytes past the end of the ptau's section 2,
-  which snarkrs reproduces on BN254 only, so use a ptau one power larger.
 
 `zkey export solidityverifier` on a BLS12-381 key writes snarkrs' own contract, on the
 [EIP-2537](https://eips.ethereum.org/EIPS/eip-2537) precompiles live on Ethereum since

@@ -45,7 +45,7 @@ use crate::r1cs::{Matrix, R1csOf, S_CONSTRAINTS, TERM_BYTES};
 use crate::spill::{Scratch, Spill};
 use crate::transcript::{self, Digest, Transcript};
 use crate::write::BinFileWriter;
-use crate::{CeremonyCurve, CeremonyError, Groth16HeaderOf, N8};
+use crate::{CeremonyCurve, CeremonyError, Groth16HeaderOf};
 
 /// zkey section ids, in id order rather than write order.
 pub const S_PROTOCOL: u32 = 1;
@@ -226,7 +226,6 @@ impl<C: CeremonyCurve> Prepared<C> {
         if !ptau.is_prepared() {
             return Err(CeremonyError::NotPrepared);
         }
-        check_h_hash_reproducible::<C>(cir_power, ptau.power())?;
 
         // `vk_alpha_1` and `vk_beta_1` are element 0 of the alpha and beta ptau sections,
         // that is `alpha*tau^0*G1` and `beta*tau^0*G1` (`zkey_new.js:101,107,113`). Reading
@@ -2316,9 +2315,9 @@ fn h_points<C: CeremonyCurve>(
 /// `n` does not depend on the chunk offset. With `CHUNK_SIZE = 1<<14`, a `domainSize` of
 /// 2^15 or more hashes a full 16384 points per chunk over `2^(k-14)` chunks, that is
 /// `domainSize` points after announcing `domainSize - 1`. When additionally
-/// `cirPower == power` the last chunk reads 64 bytes past the end of section 2, through a
-/// raw `fd.read` that bounds-checks nothing, and folds section 3's header and the first 52
-/// bytes of `tauG2[0]` into the digest.
+/// `cirPower == power` the last chunk reads one G1 point past the end of section 2, through
+/// a raw `fd.read` that bounds-checks nothing, and folds section 3's 12-byte header and the
+/// start of `tauG2[0]` into the digest (52 bytes of it on BN254, 84 on BLS12-381).
 ///
 /// This is the shipped behaviour and `csHash` is defined by it, so reproduce it. Which is
 /// why the reads below go through the whole-file buffer and the section's start offset
@@ -2400,129 +2399,162 @@ fn hash_h_points_into<C: CeremonyCurve>(
 ///
 /// Every real ptau point takes the arkworks path. The bytes read past section 2 do not: a
 /// coordinate at or above `q` makes wasmcurves' wrapping arithmetic observable, and the
-/// digest is defined by it, so those go through [`noncanonical`].
-///
-/// [`noncanonical`] is BN254's `Fq`. On another curve such an input is refused, and
-/// [`check_h_hash_reproducible`] refuses the one setup that would read one first.
+/// digest is defined by it, so those go through [`noncanonical`], at the curve's own limb
+/// count.
 fn h_difference<C: CeremonyCurve>(hi: &[u8], lo: &[u8]) -> Result<C::G1, CeremonyError> {
-    let n = C::N8Q;
     let decoded = (binfile::g1_of::<C>(hi), binfile::g1_of::<C>(lo));
     if let (Ok(hi), Ok(lo)) = decoded {
         return Ok(C::G1::from(hi) - lo);
     }
-    if C::ID != CurveId::Bn254 {
-        return Err(CeremonyError::malformed(
-            ptau::S_TAU_G1,
-            "the H hash reads a coordinate at or above q past section 2, which only BN254 reproduces",
-        ));
+    match C::ID {
+        CurveId::Bn254 => Ok(noncanonical_difference::<C, 8>(
+            &noncanonical::BN254,
+            hi,
+            lo,
+        )),
+        CurveId::Bls12_381 => Ok(noncanonical_difference::<C, 12>(
+            &noncanonical::BLS12_381,
+            hi,
+            lo,
+        )),
     }
-    let (x, y, z) = noncanonical::sub_affine(hi, lo);
+}
+
+/// [`noncanonical::Fq::sub_affine`], handed to arkworks as the Jacobian triple
+/// `batchToAffine` would have been given.
+fn noncanonical_difference<C: CeremonyCurve, const L: usize>(
+    fq: &noncanonical::Fq<L>,
+    hi: &[u8],
+    lo: &[u8],
+) -> C::G1 {
+    let (x, y, z) = fq.sub_affine(hi, lo);
     if noncanonical::is_zero(&z) {
-        return Ok(C::G1::zero());
+        return C::G1::zero();
     }
-    let fq = |limbs: &noncanonical::U256| montgomery_limbs::<C>(limbs, n);
-    Ok(C::G1::new_unchecked(fq(&x), fq(&y), fq(&z)))
+    let f = |limbs: &[u32; L]| montgomery_limbs::<C>(limbs);
+    C::G1::new_unchecked(f(&x), f(&y), f(&z))
 }
 
 /// Limbs wasmcurves left above `q` become the arkworks element with the same value: the
 /// remaining steps, a batch inversion and two multiplications, are congruence preserving on
 /// both sides, so only the representative had to be settled here.
-fn montgomery_limbs<C: CeremonyCurve>(limbs: &noncanonical::U256, n8: usize) -> C::BaseField {
-    let mut le = [0u8; N8];
-    for (i, limb) in limbs.iter().enumerate() {
-        le[i * 4..i * 4 + 4].copy_from_slice(&limb.to_le_bytes());
-    }
+fn montgomery_limbs<C: CeremonyCurve>(limbs: &[u32]) -> C::BaseField {
+    let le: Vec<u8> = limbs.iter().flat_map(|l| l.to_le_bytes()).collect();
     let reduced = C::BaseField::from_le_bytes_mod_order(&le).into_bigint();
-    let mut mont = vec![0u8; n8];
-    for (i, limb) in reduced.as_ref().iter().enumerate() {
-        mont[i * 8..i * 8 + 8].copy_from_slice(&limb.to_le_bytes());
-    }
+    let mont: Vec<u8> = reduced
+        .as_ref()
+        .iter()
+        .flat_map(|l| l.to_le_bytes())
+        .take(C::N8Q)
+        .collect();
     C::fq_from_montgomery_le(&mont).expect("a reduced value is below q")
-}
-
-/// `hashHPoints` reads one G1 point past the end of ptau section 2 when `cirPower` is the
-/// ptau's own power and the domain is at least `2^15` (see [`hash_h_points`]). On BN254
-/// [`noncanonical`] reproduces what wasmcurves makes of those bytes. On BLS12-381 nothing
-/// does yet: the overrun point's coordinates come out at or above `q` and its 381-bit
-/// wrapping arithmetic is not transcribed, so that one shape is refused up front, with the
-/// fix, rather than after the sections before it are composed.
-fn check_h_hash_reproducible<C: CeremonyCurve>(
-    cir_power: u32,
-    ptau_power: u32,
-) -> Result<(), CeremonyError> {
-    let domain_size = 1usize << cir_power;
-    if C::ID != CurveId::Bn254 && cir_power == ptau_power && domain_size - 1 > H_CHUNK {
-        return Err(CeremonyError::BadParams(format!(
-            "a 2^{cir_power} circuit needs a ptau of power {} or more on {}: at its own power \
-             snarkjs hashes bytes past the end of section 2, which snarkrs reproduces only on \
-             BN254",
-            cir_power + 1,
-            C::ID
-        )));
-    }
-    Ok(())
 }
 
 /// wasmcurves' `Fq` and its Jacobian point addition, transcribed limb for limb.
 ///
-/// It exists for one input in the whole pipeline: the 64 bytes [`hash_h_points`]
-/// deliberately reads past ptau section 2, which are a section header and part of the next
-/// point rather than a curve point. Both coordinates come out at or above `q`, and there
-/// arkworks and wasmcurves stop agreeing. `f1m_add` (`build_f1m.js:69-85`) reacts to a
-/// 256-bit carry by subtracting `q` once from the *wrapped* sum, which is short by exactly
-/// `2^256`, so the result is not even congruent mod `q`. Reducing the inputs first does not
-/// recover it, and neither does any canonical implementation: the shipped digest is defined
-/// by these exact wrapping semantics.
+/// It exists for one input in the whole pipeline: the bytes [`hash_h_points`] deliberately
+/// reads past ptau section 2, which are a section header and part of the next point rather
+/// than a curve point. A coordinate can come out at or above `q`, and there arkworks and
+/// wasmcurves stop agreeing. `f1m_add` (`build_f1m.js:69-85`) reacts to a carry out of
+/// the top limb by subtracting `q` once from the *wrapped* sum, which is short by exactly
+/// `2^(32 L)`, so the result is not even congruent mod `q`. Reducing the inputs first does
+/// not recover it, and neither does any canonical implementation: the shipped digest is
+/// defined by these exact wrapping semantics.
+///
+/// `build_f1m.js` generates the same code for every prime, unrolled over `n32` limbs, so
+/// one transcription generic in the limb count `L` serves BN254 (8 limbs, 64 bytes read
+/// past the section) and BLS12-381 (12 limbs, 96 bytes).
 ///
 /// Nothing else may use this. Every in-range input goes through arkworks, which is both
 /// faster and, on those, identical.
 mod noncanonical {
-    /// Eight little-endian 32-bit limbs, the layout wasm linear memory holds and the width
+    /// `L` little-endian 32-bit limbs, the layout wasm linear memory holds and the width
     /// `f1m_mul`'s inner loop works in (`build_f1m.js:236-243`).
-    pub type U256 = [u32; 8];
+    pub type Limbs<const L: usize> = [u32; L];
 
-    pub const ZERO: U256 = [0; 8];
-    const Q: U256 = [
-        0xd87c_fd47,
-        0x3c20_8c16,
-        0x6871_ca8d,
-        0x9781_6a91,
-        0x8181_585d,
-        0xb850_45b6,
-        0xe131_a029,
-        0x3064_4e72,
-    ];
-    /// `R mod q`, which is what `f1m_one` writes (`build_f1m.js:41`).
-    const ONE: U256 = [
-        0xc58f_0d9d,
-        0xd35d_438d,
-        0xf5c7_0b3d,
-        0x0a78_eb28,
-        0x7879_462c,
-        0x666e_a36f,
-        0x9a07_df2f,
-        0x0e0a_77c1,
-    ];
-    /// `2^32 - (q^-1 mod 2^32)`, the Montgomery constant the 32-bit CIOS loop multiplies by.
-    const NP32: u64 = 0xe486_6389;
+    /// The constants `buildF1m` bakes into one prime's module.
+    pub struct Fq<const L: usize> {
+        q: Limbs<L>,
+        /// `R mod q`, `R = 2^(32 L)`, which is what `f1m_one` writes (`build_f1m.js:41`).
+        one: Limbs<L>,
+        /// `2^32 - (q^-1 mod 2^32)`, the Montgomery constant the 32-bit CIOS loop
+        /// multiplies by.
+        np32: u64,
+    }
 
-    pub fn load(bytes: &[u8]) -> U256 {
-        let mut out = ZERO;
+    pub const BN254: Fq<8> = Fq {
+        q: [
+            0xd87c_fd47,
+            0x3c20_8c16,
+            0x6871_ca8d,
+            0x9781_6a91,
+            0x8181_585d,
+            0xb850_45b6,
+            0xe131_a029,
+            0x3064_4e72,
+        ],
+        one: [
+            0xc58f_0d9d,
+            0xd35d_438d,
+            0xf5c7_0b3d,
+            0x0a78_eb28,
+            0x7879_462c,
+            0x666e_a36f,
+            0x9a07_df2f,
+            0x0e0a_77c1,
+        ],
+        np32: 0xe486_6389,
+    };
+
+    pub const BLS12_381: Fq<12> = Fq {
+        q: [
+            0xffff_aaab,
+            0xb9fe_ffff,
+            0xb153_ffff,
+            0x1eab_fffe,
+            0xf6b0_f624,
+            0x6730_d2a0,
+            0xf385_12bf,
+            0x6477_4b84,
+            0x434b_acd7,
+            0x4b1b_a7b6,
+            0x397f_e69a,
+            0x1a01_11ea,
+        ],
+        one: [
+            0x0002_fffd,
+            0x7609_0000,
+            0xc40c_0002,
+            0xebf4_000b,
+            0x53c7_58ba,
+            0x5f48_9857,
+            0x7052_5745,
+            0x77ce_5853,
+            0xa256_ec6d,
+            0x5c07_1a97,
+            0xfa80_e493,
+            0x15f6_5ec3,
+        ],
+        np32: 0xfffc_fffd,
+    };
+
+    pub fn load<const L: usize>(bytes: &[u8]) -> Limbs<L> {
+        let mut out = [0; L];
         for (i, limb) in out.iter_mut().enumerate() {
             *limb = u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
         }
         out
     }
 
-    pub fn is_zero(x: &U256) -> bool {
-        x == &ZERO
+    pub fn is_zero<const L: usize>(x: &Limbs<L>) -> bool {
+        x.iter().all(|&l| l == 0)
     }
 
     /// `int_add`: the wrapped sum and the carry out (`build_int.js:186-230`).
-    fn int_add(x: &U256, y: &U256) -> (U256, bool) {
-        let mut out = ZERO;
+    fn int_add<const L: usize>(x: &Limbs<L>, y: &Limbs<L>) -> (Limbs<L>, bool) {
+        let mut out = [0; L];
         let mut carry = 0u64;
-        for i in 0..8 {
+        for i in 0..L {
             let acc = u64::from(x[i]) + u64::from(y[i]) + carry;
             out[i] = acc as u32;
             carry = acc >> 32;
@@ -2531,10 +2563,10 @@ mod noncanonical {
     }
 
     /// `int_sub`: the wrapped difference and the borrow out (`build_int.js:232-278`).
-    fn int_sub(x: &U256, y: &U256) -> (U256, bool) {
-        let mut out = ZERO;
+    fn int_sub<const L: usize>(x: &Limbs<L>, y: &Limbs<L>) -> (Limbs<L>, bool) {
+        let mut out = [0; L];
         let mut borrow = 0u64;
-        for i in 0..8 {
+        for i in 0..L {
             let acc = u64::from(x[i])
                 .wrapping_sub(u64::from(y[i]))
                 .wrapping_sub(borrow);
@@ -2545,8 +2577,8 @@ mod noncanonical {
     }
 
     /// `int_gte`, an unsigned compare from the top limb down (`build_int.js:148-180`).
-    fn int_gte(x: &U256, y: &U256) -> bool {
-        for i in (0..8).rev() {
+    fn int_gte<const L: usize>(x: &Limbs<L>, y: &Limbs<L>) -> bool {
+        for i in (0..L).rev() {
             if x[i] != y[i] {
                 return x[i] > y[i];
             }
@@ -2554,153 +2586,159 @@ mod noncanonical {
         true
     }
 
-    /// `f1m_add` (`build_f1m.js:69-85`). The carry branch subtracts `q` from a sum that has
-    /// already lost `2^256`; that is the whole reason this module exists.
-    pub fn add(x: &U256, y: &U256) -> U256 {
-        let (r, carry) = int_add(x, y);
-        if carry || int_gte(&r, &Q) {
-            int_sub(&r, &Q).0
-        } else {
-            r
-        }
-    }
-
-    /// `f1m_sub` (`build_f1m.js:87-102`).
-    pub fn sub(x: &U256, y: &U256) -> U256 {
-        let (r, borrow) = int_sub(x, y);
-        if borrow {
-            int_add(&r, &Q).0
-        } else {
-            r
-        }
-    }
-
-    pub fn neg(x: &U256) -> U256 {
-        sub(&ZERO, x)
-    }
-
-    /// `f1m_mul` (`build_f1m.js:235-435`): CIOS over 32-bit limbs with a two-word
-    /// accumulator, then the same carry-or-gte reduction `add` uses.
-    ///
-    /// The `[c0, c1] = [c1, c0]` at `:407` is a rename in the code generator, so at run time
-    /// it is a value swap followed by `c1 = c0 >> 32`, in that order.
-    pub fn mul(x: &U256, y: &U256) -> U256 {
-        let mut r = ZERO;
-        let mut m = [0u64; 8];
-        let mut c0 = 0u64;
-        let mut c1 = 0u64;
-        for k in 0..15usize {
-            for i in k.saturating_sub(7)..=k.min(7) {
-                c0 = (c0 & 0xFFFF_FFFF) + u64::from(x[i]) * u64::from(y[k - i]);
-                c1 += c0 >> 32;
+    impl<const L: usize> Fq<L> {
+        /// `f1m_add` (`build_f1m.js:69-85`). The carry branch subtracts `q` from a sum that
+        /// has already lost `2^(32 L)`; that is the whole reason this module exists.
+        fn add(&self, x: &Limbs<L>, y: &Limbs<L>) -> Limbs<L> {
+            let (r, carry) = int_add(x, y);
+            if carry || int_gte(&r, &self.q) {
+                int_sub(&r, &self.q).0
+            } else {
+                r
             }
-            for i in k.saturating_sub(7).max(1)..=k.min(7) {
-                c0 = (c0 & 0xFFFF_FFFF) + u64::from(Q[i]) * m[k - i];
-                c1 += c0 >> 32;
+        }
+
+        /// `f1m_sub` (`build_f1m.js:87-102`).
+        fn sub(&self, x: &Limbs<L>, y: &Limbs<L>) -> Limbs<L> {
+            let (r, borrow) = int_sub(x, y);
+            if borrow {
+                int_add(&r, &self.q).0
+            } else {
+                r
             }
-            if k < 8 {
-                m[k] = ((c0 & 0xFFFF_FFFF) * NP32) & 0xFFFF_FFFF;
-                c0 = (c0 & 0xFFFF_FFFF) + u64::from(Q[0]) * m[k];
-                c1 += c0 >> 32;
+        }
+
+        fn neg(&self, x: &Limbs<L>) -> Limbs<L> {
+            self.sub(&[0; L], x)
+        }
+
+        /// `f1m_mul` (`build_f1m.js:235-435`): CIOS over 32-bit limbs with a two-word
+        /// accumulator, then the same carry-or-gte reduction `add` uses.
+        ///
+        /// The `[c0, c1] = [c1, c0]` at `:407` is a rename in the code generator, so at run
+        /// time it is a value swap followed by `c1 = c0 >> 32`, in that order.
+        fn mul(&self, x: &Limbs<L>, y: &Limbs<L>) -> Limbs<L> {
+            let q = &self.q;
+            let mut r = [0; L];
+            let mut m = [0u64; L];
+            let mut c0 = 0u64;
+            let mut c1 = 0u64;
+            for k in 0..2 * L - 1 {
+                for i in (k + 1).saturating_sub(L)..=k.min(L - 1) {
+                    c0 = (c0 & 0xFFFF_FFFF) + u64::from(x[i]) * u64::from(y[k - i]);
+                    c1 += c0 >> 32;
+                }
+                for i in (k + 1).saturating_sub(L).max(1)..=k.min(L - 1) {
+                    c0 = (c0 & 0xFFFF_FFFF) + u64::from(q[i]) * m[k - i];
+                    c1 += c0 >> 32;
+                }
+                if k < L {
+                    m[k] = ((c0 & 0xFFFF_FFFF) * self.np32) & 0xFFFF_FFFF;
+                    c0 = (c0 & 0xFFFF_FFFF) + u64::from(q[0]) * m[k];
+                    c1 += c0 >> 32;
+                }
+                if k >= L {
+                    r[k - L] = c0 as u32;
+                }
+                std::mem::swap(&mut c0, &mut c1);
+                c1 = c0 >> 32;
             }
-            if k >= 8 {
-                r[k - 8] = c0 as u32;
+            r[L - 1] = c0 as u32;
+            if c1 as u32 != 0 || int_gte(&r, q) {
+                int_sub(&r, q).0
+            } else {
+                r
             }
-            std::mem::swap(&mut c0, &mut c1);
-            c1 = c0 >> 32;
-        }
-        r[7] = c0 as u32;
-        if c1 as u32 != 0 || int_gte(&r, &Q) {
-            int_sub(&r, &Q).0
-        } else {
-            r
-        }
-    }
-
-    /// `g1m_subAffine` (`build_curve_jacobian_a0.js:919-932`): negate the second point, then
-    /// `addAffine`, which is mmadd-2007-bl with both `Z` implicitly one (`:760-843`).
-    ///
-    /// Returns the Jacobian triple `batchToAffine` would be handed.
-    pub fn sub_affine(p1: &[u8], p2: &[u8]) -> (U256, U256, U256) {
-        let (x1, y1) = (load(&p1[..32]), load(&p1[32..64]));
-        let (x2, y2) = (load(&p2[..32]), neg(&load(&p2[32..64])));
-
-        // `isZeroAffine` is an integer test on both coordinates, so it fires on the raw
-        // limbs and not on the value.
-        if is_zero(&x1) && is_zero(&y1) {
-            return (x2, y2, ONE);
-        }
-        if is_zero(&x2) && is_zero(&y2) {
-            return (x1, y1, ONE);
-        }
-        // Equality is on limbs too, so two representatives of the same value would miss the
-        // doubling branch. That is the shipped behaviour.
-        if x1 == x2 && y1 == y2 {
-            return double_affine(&x2, &y2);
         }
 
-        let h = sub(&x2, &x1);
-        let y2_minus_y1 = sub(&y2, &y1);
-        let hh = square(&h);
-        let i = add(&hh, &hh);
-        let i = add(&i, &i);
-        let j = mul(&h, &i);
-        let r = add(&y2_minus_y1, &y2_minus_y1);
-        let v = mul(&x1, &i);
-        let r2 = square(&r);
-        let v2 = add(&v, &v);
-
-        let x3 = sub(&r2, &j);
-        let x3 = sub(&x3, &v2);
-
-        let y1_j2 = mul(&y1, &j);
-        let y1_j2 = add(&y1_j2, &y1_j2);
-
-        let y3 = sub(&v, &x3);
-        let y3 = mul(&y3, &r);
-        let y3 = sub(&y3, &y1_j2);
-
-        (x3, y3, add(&h, &h))
-    }
-
-    /// `doubleAffine`, dbl-2009-l (`build_curve_jacobian_a0.js:358-424`). Reachable from
-    /// [`sub_affine`] only when the two limb patterns coincide.
-    fn double_affine(x: &U256, y: &U256) -> (U256, U256, U256) {
-        if is_zero(x) && is_zero(y) {
-            return (ZERO, ZERO, ZERO);
+        /// `f1m_square` is a separate function from `f1m_mul` (`build_f1m.js:437`), but only
+        /// as a schedule: it accumulates the same partial products and ends in the same
+        /// carry-or-gte reduction.
+        ///
+        /// Treating it as `mul(x, x)` is therefore an assumption, and it is the one
+        /// assumption in this module. It holds on the inputs that reach here:
+        /// [`Fq::sub_affine`] squares `H` and `r`, and the exact-fit circuits in
+        /// `tests/setup.rs` and `tests/bls12_381.rs` all come out byte-identical to
+        /// snarkjs, which they could not if a square had diverged.
+        fn square(&self, x: &Limbs<L>) -> Limbs<L> {
+            self.mul(x, x)
         }
-        let xx = square(x);
-        let yy = square(y);
-        let yyyy = square(&yy);
-        let s = add(x, &yy);
-        let s = square(&s);
-        let s = sub(&s, &xx);
-        let s = sub(&s, &yyyy);
-        let s = add(&s, &s);
-        let m = add(&xx, &xx);
-        let m = add(&m, &xx);
-        let z3 = add(y, y);
-        let x3 = square(&m);
-        let x3 = sub(&x3, &s);
-        let x3 = sub(&x3, &s);
-        let eight_yyyy = add(&yyyy, &yyyy);
-        let eight_yyyy = add(&eight_yyyy, &eight_yyyy);
-        let eight_yyyy = add(&eight_yyyy, &eight_yyyy);
-        let y3 = sub(&s, &x3);
-        let y3 = mul(&y3, &m);
-        let y3 = sub(&y3, &eight_yyyy);
-        (x3, y3, z3)
-    }
 
-    /// `f1m_square` is a separate function from `f1m_mul` (`build_f1m.js:437`), but only as
-    /// a schedule: it accumulates the same partial products and ends in the same
-    /// carry-or-gte reduction.
-    ///
-    /// Treating it as `mul(x, x)` is therefore an assumption, and it is the one assumption
-    /// in this module. It holds on the inputs that reach here: [`sub_affine`] squares `H`
-    /// and `r`, and the six exact-fit circuits in `tests/setup.rs` all come out
-    /// byte-identical to snarkjs, which they could not if a square had diverged.
-    fn square(x: &U256) -> U256 {
-        mul(x, x)
+        /// `g1m_subAffine` (`build_curve_jacobian_a0.js:919-932`): negate the second point,
+        /// then `addAffine`, which is mmadd-2007-bl with both `Z` implicitly one
+        /// (`:760-843`).
+        ///
+        /// Returns the Jacobian triple `batchToAffine` would be handed.
+        pub fn sub_affine(&self, p1: &[u8], p2: &[u8]) -> (Limbs<L>, Limbs<L>, Limbs<L>) {
+            let n8 = 4 * L;
+            let (x1, y1) = (load(&p1[..n8]), load(&p1[n8..2 * n8]));
+            let (x2, y2) = (load(&p2[..n8]), self.neg(&load(&p2[n8..2 * n8])));
+
+            // `isZeroAffine` is an integer test on both coordinates, so it fires on the raw
+            // limbs and not on the value.
+            if is_zero(&x1) && is_zero(&y1) {
+                return (x2, y2, self.one);
+            }
+            if is_zero(&x2) && is_zero(&y2) {
+                return (x1, y1, self.one);
+            }
+            // Equality is on limbs too, so two representatives of the same value would miss
+            // the doubling branch. That is the shipped behaviour.
+            if x1 == x2 && y1 == y2 {
+                return self.double_affine(&x2, &y2);
+            }
+
+            let h = self.sub(&x2, &x1);
+            let y2_minus_y1 = self.sub(&y2, &y1);
+            let hh = self.square(&h);
+            let i = self.add(&hh, &hh);
+            let i = self.add(&i, &i);
+            let j = self.mul(&h, &i);
+            let r = self.add(&y2_minus_y1, &y2_minus_y1);
+            let v = self.mul(&x1, &i);
+            let r2 = self.square(&r);
+            let v2 = self.add(&v, &v);
+
+            let x3 = self.sub(&r2, &j);
+            let x3 = self.sub(&x3, &v2);
+
+            let y1_j2 = self.mul(&y1, &j);
+            let y1_j2 = self.add(&y1_j2, &y1_j2);
+
+            let y3 = self.sub(&v, &x3);
+            let y3 = self.mul(&y3, &r);
+            let y3 = self.sub(&y3, &y1_j2);
+
+            (x3, y3, self.add(&h, &h))
+        }
+
+        /// `doubleAffine`, dbl-2009-l (`build_curve_jacobian_a0.js:358-424`). Reachable from
+        /// [`Fq::sub_affine`] only when the two limb patterns coincide.
+        fn double_affine(&self, x: &Limbs<L>, y: &Limbs<L>) -> (Limbs<L>, Limbs<L>, Limbs<L>) {
+            if is_zero(x) && is_zero(y) {
+                return ([0; L], [0; L], [0; L]);
+            }
+            let xx = self.square(x);
+            let yy = self.square(y);
+            let yyyy = self.square(&yy);
+            let s = self.add(x, &yy);
+            let s = self.square(&s);
+            let s = self.sub(&s, &xx);
+            let s = self.sub(&s, &yyyy);
+            let s = self.add(&s, &s);
+            let m = self.add(&xx, &xx);
+            let m = self.add(&m, &xx);
+            let z3 = self.add(y, y);
+            let x3 = self.square(&m);
+            let x3 = self.sub(&x3, &s);
+            let x3 = self.sub(&x3, &s);
+            let eight_yyyy = self.add(&yyyy, &yyyy);
+            let eight_yyyy = self.add(&eight_yyyy, &eight_yyyy);
+            let eight_yyyy = self.add(&eight_yyyy, &eight_yyyy);
+            let y3 = self.sub(&s, &x3);
+            let y3 = self.mul(&y3, &m);
+            let y3 = self.sub(&y3, &eight_yyyy);
+            (x3, y3, z3)
+        }
     }
 }

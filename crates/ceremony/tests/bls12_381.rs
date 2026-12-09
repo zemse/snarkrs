@@ -27,11 +27,14 @@ use std::process::{Command, Output};
 
 use common::{beacon_bytes, BEACON_HEX};
 use snarkrs_ceremony::contribute::{self, Check};
-use snarkrs_ceremony::ptau::{PtauOf, LAGRANGE_SECTIONS, PTAU_MAGIC};
-use snarkrs_ceremony::ptau_export::{ptau_convert, ptau_export_json, ptau_truncate};
+use snarkrs_ceremony::ptau::PtauOf;
+use snarkrs_ceremony::ptau_export::{
+    ptau_convert, ptau_export_json, ptau_truncate, ptau_truncate_powers,
+};
 use snarkrs_ceremony::r1cs::{R1csOf, R1CS_MAGIC};
 use snarkrs_ceremony::r1cs_export::{r1cs_export_json, r1cs_info};
 use snarkrs_ceremony::snarkjs_log::Logplease;
+use snarkrs_ceremony::spill::{RamPolicy, Spill};
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
 use snarkrs_ceremony::write::BinFileWriter;
 use snarkrs_ceremony::wtns_check::wtns_check_of;
@@ -633,77 +636,140 @@ fn files_name_their_curve_and_bn254_refuses_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A header-only stand-in for a prepared ptau of `power`: the header, and empty Lagrange
-/// sections, which is all `setup` reads before it decides whether to refuse.
-fn synthetic_ptau(path: &Path, power: u32) {
-    let mut w = BinFileWriter::create(path, PTAU_MAGIC, 1, 5).unwrap();
-    w.start_section(1).unwrap();
-    w.write_prime(&CurveId::Bls12_381.q_le()).unwrap();
-    w.write_u32(power).unwrap();
-    w.write_u32(power).unwrap();
-    w.end_section().unwrap();
-    for id in LAGRANGE_SECTIONS {
-        w.start_section(id).unwrap();
-        w.end_section().unwrap();
-    }
-    w.finish().unwrap();
-}
-
-/// A header-only r1cs of `n_constraints` constraints and no public signal, so its domain
-/// is `2^(floor(log2 n_constraints) + 1)`.
-fn synthetic_r1cs(path: &Path, n_constraints: u32) {
-    let mut w = BinFileWriter::create(path, R1CS_MAGIC, 1, 2).unwrap();
+/// An r1cs of `n_constraints` constraints, one public output and one private input: a
+/// squaring chain from the input to the output, each `A` with the constant one at a
+/// coefficient of its own. Its domain is `2^(floor(log2(n_constraints + 1)) + 1)`.
+fn chain_r1cs(path: &Path, n_constraints: u32) {
+    let n = n_constraints;
+    let coef = |v: u32| {
+        let mut b = [0u8; 32];
+        b[..4].copy_from_slice(&v.to_le_bytes());
+        b
+    };
+    let mut w = BinFileWriter::create(path, R1CS_MAGIC, 1, 3).unwrap();
     w.start_section(1).unwrap();
     w.write_prime(&CurveId::Bls12_381.r_le()).unwrap();
-    for v in [2u32, 0, 0, 1] {
+    // nWires, nPubOut, nPubIn, nPrvIn, nLabels, nConstraints.
+    for v in [n + 2, 1, 0, 1] {
         w.write_u32(v).unwrap();
     }
-    w.write_u64(0).unwrap();
-    w.write_u32(n_constraints).unwrap();
+    w.write_u64(u64::from(n + 2)).unwrap();
+    w.write_u32(n).unwrap();
     w.end_section().unwrap();
     w.start_section(2).unwrap();
+    for k in 0..n {
+        // Wire 2 is the input, 3.. the chain, 1 the output the last constraint writes.
+        let (from, to) = (k + 2, if k + 1 == n { 1 } else { k + 3 });
+        w.write_u32(2).unwrap();
+        for (wire, c) in [(0, k + 1), (from, 1)] {
+            w.write_u32(wire).unwrap();
+            w.write_bytes(&coef(c)).unwrap();
+        }
+        for (wire, c) in [(from, 1), (to, 1)] {
+            w.write_u32(1).unwrap();
+            w.write_u32(wire).unwrap();
+            w.write_bytes(&coef(c)).unwrap();
+        }
+    }
+    w.end_section().unwrap();
+    w.start_section(3).unwrap();
+    for label in 0..u64::from(n + 2) {
+        w.write_u64(label).unwrap();
+    }
     w.end_section().unwrap();
     w.finish().unwrap();
 }
 
-/// `groth16 setup` and `zkey verify` refuse a `2^k` circuit against a ptau of power exactly
-/// `k` once `k >= 15`, where snarkjs' `hashHPoints` hashes bytes past the end of section 2
-/// and wraps them in 381-bit wasm arithmetic nothing here transcribes. Below 15 and
-/// against a larger ptau they go on (and fail later, on these empty files).
+/// A `2^15` circuit against a ptau of power exactly 15, the smallest shape where snarkjs'
+/// `hashHPoints` hashes one G1 point past the end of section 2: section 3's header and the
+/// start of `tauG2[0]`, whose `y` is at or above `q`, so `csHash` depends on wasmcurves'
+/// 381-bit wrapping arithmetic. `groth16 setup` writes snarkjs' key byte for byte, in RAM
+/// and through the scratch file; snarkjs' `zkey verify` accepts a contribution to it, and
+/// ours accepts a snarkjs contribution to snarkjs' key under both checks, in RAM and
+/// spilled.
+///
+/// The ptau is `bench/ptau/bls12381_local_18.ptau` truncated to power 15.
 #[test]
-fn setup_refuses_a_ptau_of_the_circuits_own_power_from_2_15() {
-    let dir = scratch("hash_h_refusal");
-    let refused = |e: &CeremonyError| e.to_string().contains("past the end of section 2");
-    for (k, ptau_power, refuse) in [
-        (15, 15, true),
-        (16, 16, true),
-        (14, 14, false),
-        (15, 16, false),
+fn exact_power_setup_matches_snarkjs() {
+    let test = "exact_power_setup_matches_snarkjs";
+    if !have_snarkjs(test) {
+        return;
+    }
+    let big = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ptau/bls12381_local_18.ptau");
+    if !resources::complete_files(big.parent().unwrap(), &["bls12381_local_18.ptau"], test) {
+        return;
+    }
+    let dir = scratch("exact-power");
+    let f = |name: &str| dir.join(name);
+    let template = format!("{}/p_", dir.display());
+    let ptau = ptau_truncate_powers(
+        &PtauOf::<C>::open(&big).unwrap(),
+        &template,
+        &[15],
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .remove(0);
+    let r1cs = f("chain.r1cs");
+    chain_r1cs(&r1cs, 20_000);
+    assert_eq!(R1csOf::<C>::open(&r1cs).unwrap().header().cir_power(), 15);
+    let msm = C::cpu_msm();
+    let msm = msm.as_ref();
+    let spilled = Spill {
+        policy: RamPolicy::Limit(1),
+        dir: None,
+    };
+
+    sj(&[
+        "groth16",
+        "setup",
+        p(&r1cs),
+        p(&ptau),
+        p(&f("init.sj.zkey")),
+    ]);
+    for (name, spill) in [
+        ("init.zkey", Spill::off()),
+        ("init.spill.zkey", spilled.clone()),
     ] {
-        let r1cs = dir.join(format!("k{k}.r1cs"));
-        let ptau = dir.join(format!("p{ptau_power}.ptau"));
-        synthetic_r1cs(&r1cs, 1 << (k - 1));
-        synthetic_ptau(&ptau, ptau_power);
-        let zkey = dir.join("out.zkey");
-        let msm = C::cpu_msm();
-        let setup = setup::setup_of::<C>(&r1cs, &ptau, &zkey, msm.as_ref()).unwrap_err();
-        let verify = contribute::verify_from_r1cs_with_of::<C>(
-            &r1cs,
-            &ptau,
-            &zkey,
-            msm.as_ref(),
-            msm.as_ref(),
-            Check::Random,
-        )
-        .unwrap_err();
-        for (what, e) in [("setup", &setup), ("zkey verify", &verify)] {
-            assert_eq!(
-                refused(e),
-                refuse,
-                "{what} 2^{k} on power {ptau_power}: {e}"
-            );
+        setup::setup_with::<C>(&r1cs, &ptau, &f(name), msm, &spill).unwrap();
+        assert_same_file(
+            &format!("groth16 setup ({name})"),
+            &f(name),
+            &f("init.sj.zkey"),
+        );
+    }
+    // A contribution on each side, since a key with none is refused here; csHash, which
+    // carries the overrun, is what both verifiers recompute from the r1cs and the ptau.
+    contribute::contribute_with_of::<C>(
+        &f("init.zkey"),
+        &f("z1.zkey"),
+        Some("snarkrs"),
+        rng_from_entropy_with(&os_bytes(), "zkey entropy"),
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+    sj(&["zkey", "verify", p(&r1cs), p(&ptau), p(&f("z1.zkey"))]);
+    sj(&[
+        "zkey",
+        "contribute",
+        p(&f("init.sj.zkey")),
+        p(&f("z1.sj.zkey")),
+        "-n=snarkjs",
+        "-e=snarkjs zkey entropy",
+    ]);
+    for spill in [Spill::off(), spilled] {
+        for check in [Check::Exact, Check::Random] {
+            contribute::verify_from_r1cs_spill_of::<C>(
+                &r1cs,
+                &ptau,
+                &f("z1.sj.zkey"),
+                msm,
+                msm,
+                check,
+                &spill,
+            )
+            .unwrap_or_else(|e| panic!("zkey verify ({check:?}, {spill:?}): {e}"));
         }
-        assert!(!zkey.exists());
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
