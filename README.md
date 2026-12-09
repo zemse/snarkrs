@@ -213,6 +213,8 @@ js_16x16_d32 (2^18 domain):
 | metal, M2 Max | 133 ms | 74 ms |
 | wgpu, M2 Max native | 383 ms | 175 ms |
 | wgpu, Chrome on M2 Max | 811 ms | 248 ms |
+| wgpu, Safari 27.2 on M2 Max | 829-909 ms | |
+| wgpu, Safari on iPhone 17 Pro (iOS 26.3) | 9.7 s | |
 | cuda, T4 | 136 ms | 75 ms |
 
 `--backend auto` picks Metal from a 2^15 domain where it is built, then CUDA once the CPU's
@@ -220,7 +222,11 @@ share passes about 3,500 points a thread (between js_1x1_d8 and js_2x2_d16 on a 
 vCPUs; one proof per process there, js_16x16_d32 takes 0.79 s on CUDA against 5.8 s on the
 CPU), the CPU otherwise. The
 browser prover is a second package, `crates/web --features bls12-381`, which the worker
-loads when a BLS12-381 key arrives.
+loads when a BLS12-381 key arrives. Its traces equal native's in Chrome, Safari and on an
+iPhone 17 Pro (iOS 26.3, tiny_mul to js_16x16_d32), where iOS loses the device to long
+submissions sooner than macOS, so MSMs are cut at 1 M additions a submission there against
+4 M elsewhere. An iPhone 16 Pro on iOS 26.0 loses the device in `bls_selftest`, before any
+proof.
 
 gnark keys on BLS12-381 prove on Metal, CUDA and wgpu too, from gnark's A.w and B.w rows
 (js_16x16_d32 converted: wgpu 0.57 s against 2.5 s on the CPU, M2 Max under load 79-94).
