@@ -147,8 +147,9 @@ fn stage(dir: &Path, art: &Path) {
     .unwrap();
 }
 
-/// `wtns calculate` writes snarkjs' witness, `groth16 prove` proves it, and snarkjs
-/// verifies the proof, on every artifact. `public.json` holds snarkjs' signals.
+/// `wtns calculate` writes snarkjs' witness, `groth16 prove` proves it, with and without
+/// `--constant-work`, and snarkjs verifies both proofs, on every artifact. `public.json`
+/// holds snarkjs' signals.
 #[test]
 fn every_artifact_proves_from_the_wasm_and_snarkjs_verifies() {
     let js = snarkjs_bin();
@@ -159,21 +160,25 @@ fn every_artifact_proves_from_the_wasm_and_snarkjs_verifies() {
             "wtns calculate circuit.wasm input.json w.wtns",
             "groth16 prove circuit.zkey w.wtns ours.json ours_public.json",
             "groth16 verify vkey.json ours_public.json ours.json",
+            "groth16 prove circuit.zkey w.wtns cw.json cw_public.json --constant-work",
+            "groth16 verify vkey.json cw_public.json cw.json",
         ] {
             expect(&snarkrs(&dir, line), 0, line);
         }
         same_bytes(&dir.join("w.wtns"), &art.join("circuit.wtns"));
         same_json(&dir.join("ours_public.json"), &art.join("public.json"));
+        same_json(&dir.join("cw_public.json"), &art.join("public.json"));
         let proof = std::fs::read_to_string(dir.join("ours.json")).unwrap();
         assert!(proof.contains("\"curve\": \"bls12381\""), "{proof}");
         if let Some(js) = &js {
-            let (code, out) = snarkjs(
-                js,
-                &dir,
+            for line in [
                 "groth16 verify vkey.json ours_public.json ours.json",
-            );
-            assert_eq!(code, 0, "{}: snarkjs: {out}", art.display());
-            assert!(out.contains("OK!"), "{out}");
+                "groth16 verify vkey.json cw_public.json cw.json",
+            ] {
+                let (code, out) = snarkjs(js, &dir, line);
+                assert_eq!(code, 0, "{}: snarkjs {line}: {out}", art.display());
+                assert!(out.contains("OK!"), "{out}");
+            }
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -290,7 +295,7 @@ fn exports_match_snarkjs() {
 }
 
 /// What BLS12-381 does not have yet says so, exit 1, and writes nothing: the ceremony on
-/// wgpu and CUDA, and constant work.
+/// wgpu and CUDA, and constant work off the CPU.
 /// A BLS12-381 key with a BN254 witness names both curves.
 #[test]
 fn what_bls12_381_lacks_is_refused_by_name() {
@@ -329,10 +334,6 @@ fn what_bls12_381_lacks_is_refused_by_name() {
         ),
         (
             "g16p circuit.zkey circuit.wtns p.json q.json --backend wgpu --constant-work",
-            "--constant-work is not yet supported on bls12381",
-        ),
-        (
-            "g16p circuit.zkey circuit.wtns p.json q.json --constant-work",
             "--constant-work is not yet supported on bls12381",
         ),
         // The ceremony runs on the CPU and Metal, its multiexp and group FFT on CUDA too;

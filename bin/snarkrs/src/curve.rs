@@ -63,26 +63,14 @@ impl CliCurve for Bn254 {
 
 impl CliCurve for Bls12_381 {
     fn backend(kind: BackendKind, constant_work: bool) -> Result<Box<dyn Backend<Self>>> {
+        if constant_work {
+            bls_constant_work(kind)?;
+        }
         match kind {
-            BackendKind::Cpu if constant_work => anyhow::bail!(
-                "--constant-work is not yet supported on bls12381: its CPU backend skips zero \
-                 witness values and zero digits"
-            ),
+            BackendKind::Cpu if constant_work => Ok(Box::new(BlsCpuBackend::constant_work())),
             BackendKind::Cpu => Ok(Box::new(BlsCpuBackend::new())),
-            BackendKind::Wgpu if constant_work => anyhow::bail!(
-                "--constant-work is not yet supported on bls12381: its wgpu backend skips zero \
-                 scalars and zero digits"
-            ),
             BackendKind::Wgpu => bls_wgpu_backend(),
-            BackendKind::Metal if constant_work => anyhow::bail!(
-                "--constant-work is not yet supported on bls12381: its Metal backend skips \
-                 zero and one witness values"
-            ),
             BackendKind::Metal => bls_metal_backend(),
-            BackendKind::Cuda if constant_work => anyhow::bail!(
-                "--constant-work is not yet supported on bls12381: its CUDA backend skips \
-                 zero and one witness values"
-            ),
             BackendKind::Cuda => bls_cuda_backend(),
         }
     }
@@ -153,10 +141,31 @@ pub fn bls_cpu_points(domain_size: usize, witness: &[snarkrs_field::bls12_381::F
             .count()
 }
 
+/// Whether BLS12-381's `kind` backend has `--constant-work`, one arm a backend, checked
+/// before the backend is built or opened so the refusal is the same on every binary.
+fn bls_constant_work(kind: BackendKind) -> Result<()> {
+    match kind {
+        BackendKind::Cpu => Ok(()),
+        BackendKind::Wgpu => anyhow::bail!(
+            "--constant-work is not yet supported on bls12381 with --backend wgpu: its wgpu \
+             backend skips zero scalars and zero digits"
+        ),
+        BackendKind::Metal => anyhow::bail!(
+            "--constant-work is not yet supported on bls12381 with --backend metal: its Metal \
+             backend skips zero and one witness values"
+        ),
+        BackendKind::Cuda => anyhow::bail!(
+            "--constant-work is not yet supported on bls12381 with --backend cuda: its CUDA \
+             backend skips zero and one witness values"
+        ),
+    }
+}
+
 /// What `--backend auto` tries on BLS12-381, in order, before the CPU: Metal from
 /// [`BLS_METAL_AUTO_MIN_DOMAIN`] where this binary has it, then CUDA where the CPU's share
 /// per thread is above [`BLS_CUDA_AUTO_MIN_POINTS`]. Nothing under `--constant-work`, which
-/// only the CPU has on this curve. Never wgpu; see [`BLS_CUDA_AUTO_MIN_POINTS`].
+/// only the CPU has on this curve (see [`bls_constant_work`]). Never wgpu; see
+/// [`BLS_CUDA_AUTO_MIN_POINTS`].
 pub fn bls_auto_order(
     domain_size: usize,
     cpu_points: usize,
@@ -267,5 +276,20 @@ mod tests {
             bls_auto_order(1 << 14, 26_290, 4, false, false, true),
             [Cuda]
         );
+    }
+
+    /// The CPU has `--constant-work` on BLS12-381; every other backend refuses it by name
+    /// until it lifts its own arm.
+    #[test]
+    fn bls_constant_work_is_per_backend() {
+        assert!(bls_constant_work(BackendKind::Cpu).is_ok());
+        for kind in [BackendKind::Wgpu, BackendKind::Metal, BackendKind::Cuda] {
+            let e = bls_constant_work(kind).unwrap_err().to_string();
+            assert!(
+                e.contains(&format!("bls12381 with --backend {}", kind.as_str())),
+                "{e}"
+            );
+        }
+        assert!(Bls12_381::backend(BackendKind::Cpu, true).is_ok());
     }
 }
