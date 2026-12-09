@@ -605,11 +605,16 @@ fn wgpu_proves_every_artifact_under_constant_work() {
 }
 
 /// `groth16 prove --backend cuda --constant-work` on every artifact, and `bench` under it
-/// on the first: the proofs verify here and in snarkjs. Skips where the binary opens no
-/// CUDA device.
+/// on the first: the proofs verify here and in snarkjs. Skips on a host with no NVIDIA
+/// driver, where a release build aborts in cudarc's loader (`panic = "abort"` leaves
+/// `libcuda_loadable` nothing to catch), and where the binary opens no CUDA device.
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_proves_every_artifact_under_constant_work() {
+    if !Path::new("/dev/nvidiactl").exists() {
+        resources::skip("cuda_proves_every_artifact_under_constant_work: no NVIDIA driver");
+        return;
+    }
     let js = snarkjs_bin();
     for (i, art) in artifacts("cuda_proves_every_artifact_under_constant_work")
         .into_iter()
