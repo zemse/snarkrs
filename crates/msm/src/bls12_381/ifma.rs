@@ -130,7 +130,8 @@ const INTO: [u64; N] = to_52(pow2_mod_p(448));
 const OUT_OF: [u64; N] = to_52(pow2_mod_p(384));
 
 /// Whether this machine runs the kernels, probed once. `G16_BLS_MSM_IFMA=0` keeps the
-/// scalar fill, for A/B timing in one binary; it is read when a key's bases are built.
+/// scalar fill, for A/B timing in one binary; it is read once a process, when the first
+/// key's bases are built, so changing it later does not switch the fill.
 pub(crate) fn available() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
