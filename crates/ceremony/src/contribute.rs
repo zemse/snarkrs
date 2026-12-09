@@ -34,6 +34,7 @@ use crate::setup::{
     Combined, Prepared, SetupSink, S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC,
     S_MPC_PARAMS, S_PROTOCOL, ZKEY_MAGIC, ZKEY_MAX_VERSION, ZKEY_SECTIONS, ZKEY_VERSION,
 };
+use crate::spill::Spill;
 use crate::transcript::{
     self, create_delta_key_of, hash_to_g2_of, same_ratio_of, CeremonyRng, Digest, Transcript,
 };
@@ -53,9 +54,11 @@ use snarkrs_formats::binfile::{self, BinFile, Cursor};
 const CHUNK_POINTS: usize = 1 << 18;
 
 /// Points per MSM in the L and H checks. Each check is a sum of products, so it is taken a
-/// chunk at a time and never holds a whole section decoded: 2^21 G1 points is 151 MB,
-/// where a 2^25 circuit's H section is 2.4 GB.
-const CHECK_CHUNK: usize = 1 << 21;
+/// chunk at a time and never holds a whole section decoded: 2^19 G1 points is 38 MB, and
+/// the H check's two decoded halves, differences and their affine forms about 150 MB, where
+/// a 2^25 circuit's H section is 2.1 GB. Beside the H check's 1 GB of scalars at 2^25, the
+/// 600 MB 2^21 held made it the peak of a low-RAM `zkey verify`.
+const CHECK_CHUNK: usize = 1 << 19;
 
 /// [`ZkeyContributionOf`] on BN254.
 pub type ZkeyContribution = ZkeyContributionOf<Bn254>;
@@ -791,7 +794,7 @@ pub fn verify_from_r1cs_with(
     verify_from_r1cs_with_of::<Bn254>(r1cs, ptau, final_zkey, setup_msm, check_msm, check)
 }
 
-/// [`verify_from_r1cs_with`] on `C`.
+/// [`verify_from_r1cs_with`] on `C`, holding what [`Spill::from_env`] allows in RAM.
 pub fn verify_from_r1cs_with_of<C: CeremonyCurve>(
     r1cs: &Path,
     ptau: &Path,
@@ -799,6 +802,28 @@ pub fn verify_from_r1cs_with_of<C: CeremonyCurve>(
     setup_msm: &C::Msm<'_>,
     check_msm: &C::Msm<'_>,
     check: Check,
+) -> Result<ZkeyVerifyReport, CeremonyError> {
+    verify_from_r1cs_spill_of::<C>(
+        r1cs,
+        ptau,
+        final_zkey,
+        setup_msm,
+        check_msm,
+        check,
+        &Spill::from_env(),
+    )
+}
+
+/// [`verify_from_r1cs_with_of`], with setup's term lists past `spill`'s limit kept in a
+/// scratch file beside `final_zkey` ([`crate::setup::setup_with`]).
+pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
+    r1cs: &Path,
+    ptau: &Path,
+    final_zkey: &Path,
+    setup_msm: &C::Msm<'_>,
+    check_msm: &C::Msm<'_>,
+    check: Check,
+    spill: &Spill,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
     let setup = Prepared::<C>::open(r1cs, ptau)?;
@@ -830,7 +855,13 @@ pub fn verify_from_r1cs_with_of<C: CeremonyCurve>(
         b2: None,
         combined: None,
     });
-    let report = setup.run(&mut sink, setup_msm, combine.as_ref().map(|(r, _)| &r[..]))?;
+    let report = setup.run(
+        &mut sink,
+        setup_msm,
+        combine.as_ref().map(|(r, _)| &r[..]),
+        spill,
+        &spill.dir_for(final_zkey),
+    )?;
     let Recompute {
         identical,
         l,

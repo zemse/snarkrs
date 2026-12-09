@@ -42,6 +42,7 @@ use snarkrs_msm::{AccelError, MsmBackend};
 
 use crate::ptau::{self, PtauOf};
 use crate::r1cs::{Matrix, R1csOf, S_CONSTRAINTS, TERM_BYTES};
+use crate::spill::{Scratch, Spill};
 use crate::transcript::{self, Digest, Transcript};
 use crate::write::BinFileWriter;
 use crate::{CeremonyCurve, CeremonyError, Groth16HeaderOf, N8};
@@ -172,17 +173,31 @@ pub fn setup(
     setup_of::<Bn254>(r1cs_path, ptau_path, out_path, msm)
 }
 
-/// [`setup`] on `C`, the curve both the r1cs and the ptau have to be on.
+/// [`setup`] on `C`, the curve both the r1cs and the ptau have to be on, holding what
+/// [`Spill::from_env`] allows in RAM.
 pub fn setup_of<C: CeremonyCurve>(
     r1cs_path: &Path,
     ptau_path: &Path,
     out_path: &Path,
     msm: &C::Msm<'_>,
 ) -> Result<SetupReport, CeremonyError> {
+    setup_with::<C>(r1cs_path, ptau_path, out_path, msm, &Spill::from_env())
+}
+
+/// [`setup_of`], with term lists that would not fit `spill`'s limit in RAM kept in a
+/// scratch file beside the output and loaded a signal range at a time instead
+/// ([`SpilledTerms`]). The bytes are the same either way.
+pub fn setup_with<C: CeremonyCurve>(
+    r1cs_path: &Path,
+    ptau_path: &Path,
+    out_path: &Path,
+    msm: &C::Msm<'_>,
+    spill: &Spill,
+) -> Result<SetupReport, CeremonyError> {
     crate::write::staged(out_path, |stage| {
         let setup = Prepared::<C>::open(r1cs_path, ptau_path)?;
         let mut file = FileSink::<C>::create(stage)?;
-        setup.run(&mut file, msm, None)
+        setup.run(&mut file, msm, None, spill, &spill.dir_for(stage))
     })
 }
 
@@ -246,11 +261,16 @@ impl<C: CeremonyCurve> Prepared<C> {
     /// [`SetupSink::combined`] gets what each would sum to under those scalars, from the
     /// Lagrange bases ([`combine_sections`]), and [`SetupSink::supply`] the points csHash
     /// hashes in their place.
+    ///
+    /// The term lists are held in RAM unless `spill`'s limit says they do not fit, and
+    /// then go through a scratch file in `dir` a signal range at a time ([`SpilledTerms`]).
     pub(crate) fn run<S: SetupSink<C>>(
         &self,
         sink: &mut S,
         msm: &C::Msm<'_>,
         combine: Option<&[C::ScalarField]>,
+        spill: &Spill,
+        dir: &Path,
     ) -> Result<SetupReport, CeremonyError> {
         let Self { ptau, r1cs, header } = self;
         let n_vars = r1cs.header().n_vars as usize;
@@ -274,33 +294,38 @@ impl<C: CeremonyCurve> Prepared<C> {
 
         // The r1cs walks are serial and the Lagrange check is not, so they run side by
         // side; an r1cs error still wins, as it would have run first.
-        let (acc, bases) = rayon::join(
-            || -> Result<Accumulators, CeremonyError> {
+        let ab = combine.is_none();
+        let key_bytes = if sink.writes() {
+            key_bytes::<C>(r1cs, domain_size)
+        } else {
+            0
+        };
+        let (terms, bases) = rayon::join(
+            || -> Result<Terms, CeremonyError> {
                 let counts = TermCounts::walk(r1cs, domain_size)?;
                 let n = coef_count(counts.n_coefs)?;
                 sink.start(S_COEFFS)?;
                 sink.bytes(&n.to_le_bytes())?;
-                let acc = counts.fill(r1cs, combine.is_none(), |batch| {
-                    sink.bytes(&encode_coefficients(r1cs, batch)?)
-                })?;
+                let records = |batch: &[CoefRecord]| sink.bytes(&encode_coefficients(r1cs, batch)?);
+                let terms = match counts.range_budget(spill.policy.limit(), ab) {
+                    None => Terms::Ram(counts.fill(r1cs, ab, records)?),
+                    Some(budget) => {
+                        Terms::Spilled(counts.spill(r1cs, ab, records, budget, dir, key_bytes)?)
+                    }
+                };
                 sink.end()?;
-                Ok(acc)
+                Ok(terms)
             },
             || LagrangeBlocks::<C>::read(ptau, domain_size),
         );
-        let acc = acc?;
+        let mut terms = terms?;
         let bases = bases?;
         phases.lap("constraints");
 
-        let ic = acc.ic();
-        point_section::<C, _, _, _>(
-            sink,
-            &cs,
-            S_IC,
-            ic.len(),
-            |r| compose_points_g1(ic.sub(r), &bases, r1cs, msm),
-            emit_g1::<C, S>,
-        )?;
+        let g1 = |slots: SlotRange<'_>| compose_points_g1(slots, &bases, r1cs, msm);
+        let ic = terms.section(List::IcC, 0..n_public + 1);
+        point_section::<C, _, _, _>(sink, &cs, S_IC, &ic, g1, emit_g1::<C, S>)?;
+        drop(ic);
         phases.lap("IC");
 
         if sink.wants(S_H) {
@@ -312,16 +337,12 @@ impl<C: CeremonyCurve> Prepared<C> {
         hash_h_points_into(ptau, domain_size, |b| cs.send(b))?;
         phases.lap("H hash");
 
-        let c = acc.c();
-        point_section::<C, _, _, _>(
-            sink,
-            &cs,
-            S_C,
-            c.len(),
-            |r| compose_points_g1(c.sub(r), &bases, r1cs, msm),
-            emit_g1::<C, S>,
-        )?;
+        let c = terms.section(List::IcC, n_public + 1..n_vars);
+        point_section::<C, _, _, _>(sink, &cs, S_C, &c, g1, emit_g1::<C, S>)?;
+        drop(c);
         phases.lap("C");
+        // IC and C are written, and their list is the largest of the three.
+        terms.release(List::IcC);
 
         if let Some(scalars) = combine {
             // csHash still covers sections 5 to 7, hashed as the sink supplies them, each
@@ -341,28 +362,23 @@ impl<C: CeremonyCurve> Prepared<C> {
             sink.combined(sums?)?;
             phases.lap("A, B1, B2 combined");
         } else {
-            for (id, slots, name) in [(S_A, acc.a.all(), "A"), (S_B1, acc.b.all(), "B1")] {
-                point_section::<C, _, _, _>(
-                    sink,
-                    &cs,
-                    id,
-                    slots.len(),
-                    |r| compose_points_g1(slots.sub(r), &bases, r1cs, msm),
-                    emit_g1::<C, S>,
-                )?;
-                phases.lap(name);
-            }
-            let b2 = acc.b.all();
-            point_section::<C, _, _, _>(
-                sink,
-                &cs,
-                S_B2,
-                b2.len(),
-                |r| compose_points_g2(b2.sub(r), &bases, r1cs, msm),
-                emit_g2::<C, S>,
-            )?;
+            let a = terms.section(List::A, 0..n_vars);
+            point_section::<C, _, _, _>(sink, &cs, S_A, &a, g1, emit_g1::<C, S>)?;
+            drop(a);
+            phases.lap("A");
+            terms.release(List::A);
+            let b1 = terms.section(List::B, 0..n_vars);
+            point_section::<C, _, _, _>(sink, &cs, S_B1, &b1, g1, emit_g1::<C, S>)?;
+            drop(b1);
+            phases.lap("B1");
+            let b2 = terms.section(List::B, 0..n_vars);
+            let g2 = |slots: SlotRange<'_>| compose_points_g2(slots, &bases, r1cs, msm);
+            point_section::<C, _, _, _>(sink, &cs, S_B2, &b2, g2, emit_g2::<C, S>)?;
+            drop(b2);
             phases.lap("B2");
         }
+        let n_coefs = terms.n_coefs();
+        drop(terms);
 
         let cs_hash = cs.finish().finalize();
         phases.lap("csHash");
@@ -374,7 +390,7 @@ impl<C: CeremonyCurve> Prepared<C> {
             n_constraints,
             domain_size,
             cir_power,
-            n_coefs: acc.n_coefs,
+            n_coefs,
             cs_hash,
             phases: phases.laps,
         })
@@ -413,6 +429,10 @@ pub(crate) trait SetupSink<C: CeremonyCurve>: Send {
     /// section 9 is optional, because it alone is not hashed.
     fn wants(&self, _id: u32) -> bool {
         true
+    }
+    /// True when the sink writes the key to disk, beside any scratch file the run makes.
+    fn writes(&self) -> bool {
+        false
     }
     /// Sections 1 and 2.
     fn header(&mut self, header: &Groth16HeaderOf<C>) -> Result<(), CeremonyError>;
@@ -480,6 +500,10 @@ impl<C: CeremonyCurve> FileSink<C> {
 }
 
 impl<C: CeremonyCurve> SetupSink<C> for FileSink<C> {
+    fn writes(&self) -> bool {
+        true
+    }
+
     fn header(&mut self, header: &Groth16HeaderOf<C>) -> Result<(), CeremonyError> {
         let w = self.w()?;
         w.start_section(S_PROTOCOL)?;
@@ -526,10 +550,11 @@ impl<C: CeremonyCurve> SetupSink<C> for FileSink<C> {
 /// Output points per chunk of a point section.
 ///
 /// Each chunk is composed while the one before it goes to the sink and the hasher, so a
-/// section is never whole in memory: the working set is a few chunks, about 170 MB each in
-/// G1 and 330 MB in G2, wherever the circuit's size. Only a buffering choice: the bytes and
-/// the hash are the same whatever the split.
-const SECTION_CHUNK: usize = 1 << 20;
+/// section is never whole in memory: the working set is a chunk being composed, one being
+/// written and up to [`HASH_QUEUE`] encoded for the hash, about 130 MB in G1 and 250 MB in
+/// G2, wherever the circuit's size. Only a buffering choice: the bytes and the hash are the
+/// same whatever the split. 2^20 held four times as much and was no faster.
+const SECTION_CHUNK: usize = 1 << 18;
 
 /// One point section: hash the slot count, then compose, emit and hash each chunk.
 ///
@@ -539,7 +564,7 @@ fn point_section<C, T, S, F>(
     sink: &mut S,
     cs: &CsHash,
     id: u32,
-    n: usize,
+    slots: &Section<'_>,
     compose: F,
     emit: fn(&mut S, &CsHash, Vec<T>) -> Result<(), CeremonyError>,
 ) -> Result<(), CeremonyError>
@@ -547,16 +572,17 @@ where
     T: Send,
     C: CeremonyCurve,
     S: SetupSink<C>,
-    F: Fn(Range<usize>) -> Result<Vec<T>, CeremonyError> + Sync,
+    F: Fn(SlotRange<'_>) -> Result<Vec<T>, CeremonyError> + Sync,
 {
+    let n = slots.len();
     cs.send((n as u32).to_be_bytes().to_vec());
     sink.start(id)?;
     let mut done: Option<Vec<T>> = None;
     let mut from = 0;
     while from < n {
-        let to = (from + SECTION_CHUNK).min(n);
+        let to = slots.chunk_end(from);
         let (next, emitted) = rayon::join(
-            || compose(from..to),
+            || slots.with(from..to, &compose),
             || done.take().map_or(Ok(()), |points| emit(sink, cs, points)),
         );
         // A serial run would have emitted this chunk before composing the next one.
@@ -924,7 +950,7 @@ impl TermCounts {
         self,
         r1cs: &R1csOf<C>,
         ab: bool,
-        mut records: impl FnMut(&[CoefRecord]) -> Result<(), CeremonyError>,
+        records: impl FnMut(&[CoefRecord]) -> Result<(), CeremonyError>,
     ) -> Result<Accumulators, CeremonyError> {
         let Self {
             a: mut a_at,
@@ -941,91 +967,20 @@ impl TermCounts {
         let mut b = vec![PointTerm::EMPTY; counts_to_starts(&mut b_at)];
         let mut ic_c = vec![PointTerm::EMPTY; counts_to_starts(&mut ic_c_at)];
 
-        let mut batch = Vec::with_capacity(COEF_BATCH);
-        let mut failed = None;
-        let mut emit = |batch: &mut Vec<CoefRecord>| {
-            if failed.is_none() {
-                if let Err(e) = records(batch) {
-                    failed = Some(e);
-                }
-            }
-            batch.clear();
-        };
-        // `IC` and `C` share a list, so one placement covers both destinations. The tag
-        // differs per pass, which is the only thing that distinguishes the three.
-        r1cs.walk(|matrix, constraint, term| {
-            let s = term.signal as usize;
-            let coef_ptr = Some(term.coef_ptr);
-            match matrix {
-                Matrix::A => {
-                    if ab {
-                        put(&mut a, &mut a_at, s, BaseTag::TauG1, constraint, coef_ptr);
-                    }
-                    put(
-                        &mut ic_c,
-                        &mut ic_c_at,
-                        s,
-                        BaseTag::BetaTauG1,
-                        constraint,
-                        coef_ptr,
-                    );
-                }
-                Matrix::B => {
-                    if ab {
-                        put(&mut b, &mut b_at, s, BaseTag::TauG1, constraint, coef_ptr);
-                    }
-                    put(
-                        &mut ic_c,
-                        &mut ic_c_at,
-                        s,
-                        BaseTag::AlphaTauG1,
-                        constraint,
-                        coef_ptr,
-                    );
-                }
-                // The C pass touches no coefficient record and no A/B accumulator: the C
-                // matrix reaches the key only through `IC` and `C` (`zkey_new.js:272-287`).
-                Matrix::C => {
-                    put(
-                        &mut ic_c,
-                        &mut ic_c_at,
-                        s,
-                        BaseTag::TauG1,
-                        constraint,
-                        coef_ptr,
-                    );
-                    return;
-                }
-            }
-            batch.push(CoefRecord {
-                matrix: matrix.as_u32(),
-                constraint,
-                signal: term.signal,
-                coef_ptr,
-            });
-            if batch.len() == COEF_BATCH {
-                emit(&mut batch);
-            }
+        // `IC` and `C` share a list, so one placement covers both destinations.
+        place(r1cs, ab, n_public, records, |list, s, term| match list {
+            List::A => put(&mut a, &mut a_at, s, term),
+            List::B => put(&mut b, &mut b_at, s, term),
+            List::IcC => put(&mut ic_c, &mut ic_c_at, s, term),
         })?;
-
-        // One synthetic row per public signal, `a = 1` and nothing else, so `A_s(x)` is
-        // nonzero for every public signal (`zkey_new.js:290-300`).
         for s in 0..=n_public {
-            let index = (n_constraints + s) as u32;
-            if ab {
-                put(&mut a, &mut a_at, s, BaseTag::TauG1, index, None);
+            for (list, term) in tail_terms(n_constraints, s) {
+                match list {
+                    List::A if ab => put(&mut a, &mut a_at, s, term),
+                    List::IcC => put(&mut ic_c, &mut ic_c_at, s, term),
+                    _ => {}
+                }
             }
-            put(&mut ic_c, &mut ic_c_at, s, BaseTag::BetaTauG1, index, None);
-            batch.push(CoefRecord {
-                matrix: Matrix::A.as_u32(),
-                constraint: index,
-                signal: s as u32,
-                coef_ptr: None,
-            });
-        }
-        emit(&mut batch);
-        if let Some(e) = failed {
-            return Err(e);
         }
 
         Ok(Accumulators {
@@ -1036,6 +991,522 @@ impl TermCounts {
             n_public,
         })
     }
+
+    /// Bytes a list takes in RAM: a [`PointTerm`] per term and a u32 offset per slot.
+    fn list_bytes(counts: &[u32]) -> u64 {
+        let terms: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+        terms * size_of::<PointTerm>() as u64 + counts.len() as u64 * 4
+    }
+
+    /// `None` when the lists fit `limit` in RAM, with [`WORKING_BYTES`] beside them; else
+    /// the bytes one range of one list may take, which is what is left of `limit` once the
+    /// per-signal counts and the working set are paid for.
+    fn range_budget(&self, limit: Option<u64>, ab: bool) -> Option<u64> {
+        let limit = limit?;
+        let lists = [&self.a, &self.b, &self.ic_c];
+        let lists = if ab { &lists[..] } else { &lists[2..] };
+        let in_ram: u64 = lists.iter().map(|c| Self::list_bytes(c)).sum();
+        if in_ram + WORKING_BYTES <= limit {
+            return None;
+        }
+        let counts: u64 = lists.iter().map(|c| c.len() as u64 * 4).sum();
+        Some(
+            limit
+                .saturating_sub(counts + WORKING_BYTES)
+                .max(MIN_RANGE_BYTES),
+        )
+    }
+
+    /// The second walk for a run whose lists do not fit: each term goes to the bucket of
+    /// its list and signal range in a scratch file in `dir`, and section 4's records to
+    /// `records` as [`TermCounts::fill`] hands them out. `output` is what the run will
+    /// still write beside the scratch file, for the free-space check.
+    fn spill<C: CeremonyCurve>(
+        self,
+        r1cs: &R1csOf<C>,
+        ab: bool,
+        records: impl FnMut(&[CoefRecord]) -> Result<(), CeremonyError>,
+        budget: u64,
+        dir: &Path,
+        output: u64,
+    ) -> Result<SpilledTerms, CeremonyError> {
+        let Self {
+            a,
+            b,
+            ic_c,
+            n_coefs,
+            n_public,
+            n_constraints,
+        } = self;
+        let n_vars = ic_c.len() - 1;
+        let grain = (n_vars >> 12).max(1).next_power_of_two();
+        let plan = |counts: &[u32], from: usize| plan_ranges(counts, from..n_vars, grain, budget);
+        let ic_c_ranges: Vec<Range<usize>> = std::iter::once(0..n_public + 1)
+            .chain(plan(&ic_c, n_public + 1))
+            .collect();
+        let ranges = [
+            if ab { plan(&a, 0) } else { Vec::new() },
+            if ab { plan(&b, 0) } else { Vec::new() },
+            ic_c_ranges,
+        ];
+        let counts = if ab {
+            [a, b, ic_c]
+        } else {
+            [Vec::new(), Vec::new(), ic_c]
+        };
+
+        // Buckets in list order then signal order, each sized from the counts, the
+        // public-signal tail left out: it is placed on load.
+        let mut buckets: [Vec<Bucket>; 3] = Default::default();
+        let mut at = 0u64;
+        for (k, ranges) in ranges.into_iter().enumerate() {
+            for slots in ranges {
+                let tails = slots.start..slots.end.min(n_public + 1).max(slots.start);
+                let tails = if k == List::B as usize {
+                    0
+                } else {
+                    tails.len() as u64
+                };
+                let records = counts[k][slots.clone()]
+                    .iter()
+                    .map(|&c| u64::from(c))
+                    .sum::<u64>()
+                    - tails;
+                buckets[k].push(Bucket { slots, at, records });
+                at += records * BUCKET_RECORD as u64;
+            }
+        }
+        let file = Scratch::create(dir, at + output)?;
+
+        // Bucket of a signal: one lookup per grain, from each list's first range on.
+        let index: [(usize, Vec<u32>); 3] = std::array::from_fn(|k| {
+            let base = buckets[k].first().map_or(0, |b| b.slots.start);
+            let skip = usize::from(k == List::IcC as usize);
+            let mut table = Vec::new();
+            for (i, bucket) in buckets[k].iter().enumerate().skip(skip) {
+                let grains = (bucket.slots.end - bucket.slots.start).div_ceil(grain);
+                table.extend(std::iter::repeat_n(i as u32, grains));
+            }
+            (base + if skip == 1 { n_public + 1 } else { 0 }, table)
+        });
+        let first: [usize; 3] = [0, buckets[0].len(), buckets[0].len() + buckets[1].len()];
+        let n_buckets = buckets.iter().map(Vec::len).sum::<usize>().max(1);
+        let buf = (budget as usize / 8 / n_buckets).clamp(16 * BUCKET_RECORD, BUCKET_BUF);
+        let mut out = BucketWriter::new(&file, buf, buckets.iter().flatten().map(|b| b.at));
+        place(r1cs, ab, n_public, records, |list, s, term| {
+            let k = list as usize;
+            let (base, table) = &index[k];
+            let i = if list == List::IcC && s <= n_public {
+                0
+            } else {
+                table[(s - base) / grain] as usize
+            };
+            out.push(first[k] + i, s as u32, term);
+        })?;
+        out.finish()?;
+        Ok(SpilledTerms {
+            counts,
+            buckets,
+            file,
+            n_coefs,
+            n_public,
+            n_constraints,
+        })
+    }
+}
+
+/// The working set beside the term lists, for [`TermCounts::range_budget`]: a
+/// [`SECTION_CHUNK`] of G2 points in flight (composed, emitted and queued for the hash, about
+/// 1000 bytes a slot) and one [`MSM_PIECE`] of G2 bases and scalars with its multiexp.
+const WORKING_BYTES: u64 = (SECTION_CHUNK as u64) * 1000 + (MSM_PIECE as u64) * 400;
+
+/// The least a range may take, so a limit below the working set still makes progress.
+const MIN_RANGE_BYTES: u64 = 4 << 10;
+
+/// Bytes of a bucket record: the signal, then the [`PointTerm`].
+const BUCKET_RECORD: usize = 16;
+
+/// Most bytes a bucket buffers before it is written. With many buckets each takes less,
+/// so that together they hold an eighth of a range's budget.
+const BUCKET_BUF: usize = 256 << 10;
+
+/// Bytes read from the scratch file per step of a range load.
+const LOAD_STEP: usize = 4 << 20;
+
+/// Consecutive runs of `slots`, each a whole number of `grain` signals but the last, whose
+/// lists take at most `budget` bytes in RAM, or one grain when a grain alone is over.
+fn plan_ranges(
+    counts: &[u32],
+    slots: Range<usize>,
+    grain: usize,
+    budget: u64,
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let (mut from, mut bytes) = (slots.start, 0u64);
+    let mut at = slots.start;
+    while at < slots.end {
+        let to = (at + grain).min(slots.end);
+        let more = TermCounts::list_bytes(&counts[at..to]);
+        if at > from && bytes + more > budget {
+            ranges.push(from..at);
+            (from, bytes) = (at, 0);
+        }
+        bytes += more;
+        at = to;
+    }
+    if from < slots.end {
+        ranges.push(from..slots.end);
+    }
+    ranges
+}
+
+/// The fill walk without its destination: each term goes to `put` with its list and
+/// signal, in the three-pass order `zkey_new.js:222-300` uses, and section 4's records to
+/// `records` in push order, the public-signal tail's included. The tail's terms are the
+/// caller's to place, after every other ([`tail_terms`]).
+fn place<C: CeremonyCurve>(
+    r1cs: &R1csOf<C>,
+    ab: bool,
+    n_public: usize,
+    mut records: impl FnMut(&[CoefRecord]) -> Result<(), CeremonyError>,
+    mut put: impl FnMut(List, usize, PointTerm),
+) -> Result<(), CeremonyError> {
+    let n_constraints = r1cs.header().n_constraints as usize;
+    let mut batch = Vec::with_capacity(COEF_BATCH);
+    let mut failed = None;
+    let mut emit = |batch: &mut Vec<CoefRecord>| {
+        if failed.is_none() {
+            if let Err(e) = records(batch) {
+                failed = Some(e);
+            }
+        }
+        batch.clear();
+    };
+    // The tag differs per pass, which is the only thing that distinguishes the three.
+    r1cs.walk(|matrix, constraint, term| {
+        let s = term.signal as usize;
+        let coef_ptr = Some(term.coef_ptr);
+        match matrix {
+            Matrix::A => {
+                if ab {
+                    put(
+                        List::A,
+                        s,
+                        PointTerm::new(BaseTag::TauG1, constraint, coef_ptr),
+                    );
+                }
+                put(
+                    List::IcC,
+                    s,
+                    PointTerm::new(BaseTag::BetaTauG1, constraint, coef_ptr),
+                );
+            }
+            Matrix::B => {
+                if ab {
+                    put(
+                        List::B,
+                        s,
+                        PointTerm::new(BaseTag::TauG1, constraint, coef_ptr),
+                    );
+                }
+                put(
+                    List::IcC,
+                    s,
+                    PointTerm::new(BaseTag::AlphaTauG1, constraint, coef_ptr),
+                );
+            }
+            // The C pass touches no coefficient record and no A/B accumulator: the C
+            // matrix reaches the key only through `IC` and `C` (`zkey_new.js:272-287`).
+            Matrix::C => {
+                put(
+                    List::IcC,
+                    s,
+                    PointTerm::new(BaseTag::TauG1, constraint, coef_ptr),
+                );
+                return;
+            }
+        }
+        batch.push(CoefRecord {
+            matrix: matrix.as_u32(),
+            constraint,
+            signal: term.signal,
+            coef_ptr,
+        });
+        if batch.len() == COEF_BATCH {
+            emit(&mut batch);
+        }
+    })?;
+
+    for s in 0..=n_public {
+        batch.push(CoefRecord {
+            matrix: Matrix::A.as_u32(),
+            constraint: (n_constraints + s) as u32,
+            signal: s as u32,
+            coef_ptr: None,
+        });
+    }
+    emit(&mut batch);
+    failed.map_or(Ok(()), Err)
+}
+
+/// One synthetic row per public signal `s`, `a = 1` and nothing else, so `A_s(x)` is
+/// nonzero for every public signal (`zkey_new.js:290-300`): its A term and its IC term.
+fn tail_terms(n_constraints: usize, s: usize) -> [(List, PointTerm); 2] {
+    let index = (n_constraints + s) as u32;
+    [
+        (List::A, PointTerm::new(BaseTag::TauG1, index, None)),
+        (List::IcC, PointTerm::new(BaseTag::BetaTauG1, index, None)),
+    ]
+}
+
+/// Which of [`Accumulators`]' lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum List {
+    A = 0,
+    B = 1,
+    IcC = 2,
+}
+
+/// Where [`Prepared::run`] keeps the term lists: whole in RAM, or in a scratch file and in
+/// RAM a range at a time.
+enum Terms {
+    Ram(Accumulators),
+    Spilled(SpilledTerms),
+}
+
+impl Terms {
+    /// Slots `slots` of `list`, as a section composes them.
+    fn section(&self, list: List, slots: Range<usize>) -> Section<'_> {
+        Section {
+            terms: self,
+            list,
+            slots,
+            held: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Free `list`, whose last section is written.
+    fn release(&mut self, list: List) {
+        if let Terms::Ram(acc) = self {
+            let empty = Slots::from_lists(&[]);
+            match list {
+                List::A => acc.a = empty,
+                List::B => acc.b = empty,
+                List::IcC => acc.ic_c = empty,
+            }
+        }
+    }
+
+    fn n_coefs(&self) -> usize {
+        match self {
+            Terms::Ram(acc) => acc.n_coefs,
+            Terms::Spilled(sp) => sp.n_coefs,
+        }
+    }
+}
+
+/// One section's run of one list's slots, numbered from zero, with the range it is
+/// composing from when the list is spilled.
+struct Section<'a> {
+    terms: &'a Terms,
+    list: List,
+    slots: Range<usize>,
+    held: std::sync::Mutex<Option<(Range<usize>, Slots)>>,
+}
+
+impl Section<'_> {
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The end of the chunk that starts at `from`: [`SECTION_CHUNK`] slots on, or the end
+    /// of the range `from` is in, so a chunk never needs two.
+    fn chunk_end(&self, from: usize) -> usize {
+        let end = (from + SECTION_CHUNK).min(self.len());
+        match self.terms {
+            Terms::Ram(_) => end,
+            Terms::Spilled(sp) => {
+                let at = self.slots.start + from;
+                end.min(sp.bucket(self.list, at).slots.end - self.slots.start)
+            }
+        }
+    }
+
+    /// `f` on slots `range` of the section, loading their range first when it is not the
+    /// one held. The range held before is dropped before the next is read.
+    fn with<T>(
+        &self,
+        range: Range<usize>,
+        f: impl FnOnce(SlotRange<'_>) -> Result<T, CeremonyError>,
+    ) -> Result<T, CeremonyError> {
+        let at = self.slots.start + range.start..self.slots.start + range.end;
+        let sp = match self.terms {
+            Terms::Ram(acc) => {
+                let list = match self.list {
+                    List::A => &acc.a,
+                    List::B => &acc.b,
+                    List::IcC => &acc.ic_c,
+                };
+                return f(list.range(at));
+            }
+            Terms::Spilled(sp) => sp,
+        };
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        if !held
+            .as_ref()
+            .is_some_and(|(r, _)| r.start <= at.start && at.end <= r.end)
+        {
+            *held = None;
+            let bucket = sp.bucket(self.list, at.start);
+            *held = Some((bucket.slots.clone(), sp.load(self.list, bucket)?));
+        }
+        let (r, slots) = held.as_ref().expect("loaded above");
+        f(slots.range(at.start - r.start..at.end - r.start))
+    }
+}
+
+/// One list's terms for the signals `slots`, at byte `at` of the scratch file.
+struct Bucket {
+    slots: Range<usize>,
+    at: u64,
+    records: u64,
+}
+
+/// The term lists of a run whose lists do not fit its RAM limit: an external bucket sort
+/// keyed on signal range. The fill walk appends each term to its list's bucket for the
+/// range its signal is in, [`BUCKET_RECORD`] bytes, and a section loads one range at a
+/// time and places its terms by the same per-signal cursors [`TermCounts::fill`] uses.
+///
+/// A bucket holds its terms in walk order and the tail goes last on load, so each slot's
+/// terms come out in the order the in-RAM fill puts them, and every point and byte after
+/// is the same. What this costs is the lists written once and read once (B's twice, for B1
+/// and B2), sequentially; another walk of the r1cs per range instead would read the whole
+/// r1cs each time, which on the machines this is for is not in the page cache.
+struct SpilledTerms {
+    /// Terms per signal, the tail included, by [`List`].
+    counts: [Vec<u32>; 3],
+    buckets: [Vec<Bucket>; 3],
+    file: Scratch,
+    n_coefs: usize,
+    n_public: usize,
+    n_constraints: usize,
+}
+
+impl SpilledTerms {
+    /// The bucket of `list` that holds signal `slot`.
+    fn bucket(&self, list: List, slot: usize) -> &Bucket {
+        let buckets = &self.buckets[list as usize];
+        &buckets[buckets.partition_point(|b| b.slots.end <= slot)]
+    }
+
+    /// `bucket`'s slots, read back and placed.
+    fn load(&self, list: List, bucket: &Bucket) -> Result<Slots, CeremonyError> {
+        let lo = bucket.slots.start;
+        let mut cursor = self.counts[list as usize][bucket.slots.clone()].to_vec();
+        cursor.push(0);
+        let mut terms = vec![PointTerm::EMPTY; counts_to_starts(&mut cursor)];
+        let corrupt = || CeremonyError::BadParams("a spilled term list came back changed".into());
+        let mut buf = vec![0u8; LOAD_STEP.min(bucket.records as usize * BUCKET_RECORD)];
+        let mut done = 0u64;
+        while done < bucket.records {
+            let n = ((bucket.records - done) as usize).min(buf.len() / BUCKET_RECORD);
+            let bytes = &mut buf[..n * BUCKET_RECORD];
+            self.file
+                .read_at(bucket.at + done * BUCKET_RECORD as u64, bytes)?;
+            for r in bytes.as_chunks::<BUCKET_RECORD>().0 {
+                let word = |i: usize| {
+                    u32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]])
+                };
+                let s = (word(0) as usize)
+                    .checked_sub(lo)
+                    .filter(|&s| s < cursor.len() - 1 && cursor[s] < cursor[s + 1])
+                    .ok_or_else(corrupt)?;
+                let term = PointTerm {
+                    word: word(1),
+                    coef: [word(2), word(3)],
+                };
+                terms[cursor[s] as usize] = term;
+                cursor[s] += 1;
+            }
+            done += n as u64;
+        }
+        if list != List::B {
+            for s in lo..bucket.slots.end.min(self.n_public + 1) {
+                for (l, term) in tail_terms(self.n_constraints, s) {
+                    if l == list {
+                        put(&mut terms, &mut cursor, s - lo, term);
+                    }
+                }
+            }
+        }
+        Ok(slots(cursor, terms))
+    }
+}
+
+/// The fill walk's side of [`SpilledTerms`]: a buffer per bucket, appended to the bucket's
+/// region of the scratch file whenever it fills. The first write error is kept and raised
+/// by [`BucketWriter::finish`].
+struct BucketWriter<'a> {
+    file: &'a Scratch,
+    /// Bytes per buffer, a whole number of records.
+    cap: usize,
+    bufs: Vec<Vec<u8>>,
+    at: Vec<u64>,
+    failed: Option<CeremonyError>,
+}
+
+impl<'a> BucketWriter<'a> {
+    fn new(file: &'a Scratch, cap: usize, at: impl Iterator<Item = u64>) -> Self {
+        let at: Vec<u64> = at.collect();
+        Self {
+            file,
+            cap: cap / BUCKET_RECORD * BUCKET_RECORD,
+            bufs: at.iter().map(|_| Vec::new()).collect(),
+            at,
+            failed: None,
+        }
+    }
+
+    fn push(&mut self, bucket: usize, signal: u32, term: PointTerm) {
+        let buf = &mut self.bufs[bucket];
+        if buf.capacity() == 0 {
+            buf.reserve_exact(self.cap);
+        }
+        for w in [signal, term.word, term.coef[0], term.coef[1]] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        if buf.len() >= self.cap {
+            self.flush(bucket);
+        }
+    }
+
+    fn flush(&mut self, bucket: usize) {
+        let buf = &mut self.bufs[bucket];
+        if self.failed.is_none() {
+            if let Err(e) = self.file.write_at(self.at[bucket], buf) {
+                self.failed = Some(e);
+            }
+        }
+        self.at[bucket] += buf.len() as u64;
+        buf.clear();
+    }
+
+    fn finish(mut self) -> Result<(), CeremonyError> {
+        for b in 0..self.bufs.len() {
+            self.flush(b);
+        }
+        self.failed.map_or(Ok(()), Err)
+    }
+}
+
+/// Bytes of the key a run writes, sections 4 to 9, for the free-space check beside a
+/// scratch file.
+fn key_bytes<C: CeremonyCurve>(r1cs: &R1csOf<C>, domain_size: usize) -> u64 {
+    let n_vars = r1cs.header().n_vars as u64;
+    let terms = (r1cs.constraint_bytes().map_or(0, |b| b.len()) / TERM_BYTES) as u64;
+    terms * COEF_RECORD_BYTES as u64
+        + n_vars * (4 * C::SG1 + C::SG2) as u64
+        + domain_size as u64 * C::SG1 as u64
 }
 
 /// Per-slot counts to start offsets, in place, returning the total. The last entry, a
@@ -1049,16 +1520,9 @@ fn counts_to_starts(counts: &mut [u32]) -> usize {
 }
 
 /// Place one term at its slot's cursor and advance the cursor.
-fn put(
-    terms: &mut [PointTerm],
-    cursor: &mut [u32],
-    slot: usize,
-    tag: BaseTag,
-    index: u32,
-    coef_ptr: Option<u64>,
-) {
+fn put(terms: &mut [PointTerm], cursor: &mut [u32], slot: usize, term: PointTerm) {
     let at = &mut cursor[slot];
-    terms[*at as usize] = PointTerm::new(tag, index, coef_ptr);
+    terms[*at as usize] = term;
     *at += 1;
 }
 
@@ -1407,6 +1871,13 @@ where
             let minus_one = -Fr::one();
             for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
                 let i = range.start + k;
+                if slot.len() >= MULTIEXP_MIN_TERMS {
+                    match multiexp(slot, &base, &scalar, &msm) {
+                        Ok(r) => acc[k] = r,
+                        Err(e) => fail(i, e),
+                    }
+                    continue;
+                }
                 let (p, s) = match gather(slot, &base, &scalar) {
                     Ok(t) => t,
                     Err(e) => {
@@ -1414,13 +1885,6 @@ where
                         continue;
                     }
                 };
-                if p.len() >= MULTIEXP_MIN_TERMS {
-                    match combine(&p, &s, &msm) {
-                        Ok(r) => acc[k] = r,
-                        Err(e) => fail(i, e.into()),
-                    }
-                    continue;
-                }
                 ladder[k] = true;
                 let start = points.len();
                 for (q, s) in p.iter().zip(s) {
@@ -1500,6 +1964,67 @@ where
     Ok((points, scalars))
 }
 
+/// Terms per multiexp in [`multiexp`]. The ONE signal's slot can hold a term for most
+/// constraints: on an 18.7M-constraint circuit, 18.6M in IC and 17.4M in B, whose bases
+/// and scalars gathered whole were 2.3 to 3.5 GB on top of the term lists. Pieces of 2^20
+/// hold about 100 MB in G1 and 170 MB in G2, and a Pippenger over 2^20 points has
+/// most of the per-point speed of one over 2^24.
+const MSM_PIECE: usize = 1 << 20;
+
+/// Terms gathered per rayon task in [`multiexp`].
+const GATHER_TASK: usize = 1 << 12;
+
+/// A slot of at least `MULTIEXP_MIN_TERMS` terms, as [`MSM_PIECE`]-term multiexps summed.
+/// The sum is the same point however the slot is split, and [`compose`] normalises it to
+/// the same affine bytes. A piece is gathered across the pool, and the error is the one of
+/// the lowest failing term, as [`gather`] would report it.
+fn multiexp<P, B, S, M>(
+    slot: &[PointTerm],
+    base: &B,
+    scalar: &S,
+    msm: &M,
+) -> Result<Projective<P>, CeremonyError>
+where
+    P: RawCurve,
+    B: Fn(&PointTerm) -> Result<Affine<P>, CeremonyError> + Sync,
+    S: Fn(&PointTerm) -> Result<Fr, CeremonyError> + Sync,
+    M: Fn(&[Affine<P>], &[Fr]) -> Result<Projective<P>, AccelError> + Sync,
+{
+    let mut sum = Projective::<P>::zero();
+    let mut points = Vec::new();
+    let mut scalars = Vec::new();
+    for piece in slot.chunks(MSM_PIECE) {
+        points.resize(piece.len(), Affine::<P>::identity());
+        scalars.resize(piece.len(), Fr::zero());
+        let first_err = std::sync::Mutex::new(None::<(usize, CeremonyError)>);
+        points
+            .par_chunks_mut(GATHER_TASK)
+            .zip(scalars.par_chunks_mut(GATHER_TASK))
+            .zip(piece.par_chunks(GATHER_TASK))
+            .enumerate()
+            .for_each(|(t, ((p, s), terms))| {
+                let mut go = || -> Result<(), CeremonyError> {
+                    for ((p, s), term) in p.iter_mut().zip(s.iter_mut()).zip(terms) {
+                        *p = base(term)?;
+                        *s = scalar(term)?;
+                    }
+                    Ok(())
+                };
+                if let Err(e) = go() {
+                    let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.as_ref().is_none_or(|(u, _)| t < *u) {
+                        *slot = Some((t, e));
+                    }
+                }
+            });
+        if let Some((_, e)) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
+        sum += combine(&points, &scalars, msm)?;
+    }
+    Ok(sum)
+}
+
 /// snarkjs' multiexp branch (`zkey_new.js:476-481`) for a slot of at least
 /// `MULTIEXP_MIN_TERMS` terms, with the shape checked first; the smaller slots, which
 /// snarkjs splits again at one term, are [`compose`]'s batched ladders.
@@ -1540,6 +2065,28 @@ mod tests {
                 Err(AccelError::Shape { .. })
             ));
         }
+    }
+
+    #[test]
+    fn ranges_cover_the_slots_in_grains_within_budget() {
+        // 16 bytes a slot with one term each; slot 5 alone is over any budget below.
+        let mut counts = vec![1u32; 20];
+        counts[5] = 100;
+        let grain = 2;
+        for budget in [1u64, 40, 64, 100, 10_000] {
+            let ranges = plan_ranges(&counts, 1..20, grain, budget);
+            assert_eq!(ranges.first().unwrap().start, 1);
+            assert_eq!(ranges.last().unwrap().end, 20);
+            for w in ranges.windows(2) {
+                assert_eq!(w[0].end, w[1].start);
+            }
+            for r in &ranges {
+                assert!(r.end == 20 || (r.end - 1) % grain == 0, "{r:?} off grain");
+                let bytes = TermCounts::list_bytes(&counts[r.clone()]);
+                assert!(bytes <= budget || r.len() <= grain, "{r:?} over {budget}");
+            }
+        }
+        assert_eq!(plan_ranges(&counts, 1..20, grain, 10_000), vec![1..20]);
     }
 
     #[test]
