@@ -225,8 +225,7 @@ browser prover is a second package, `crates/web --features bls12-381`, which the
 loads when a BLS12-381 key arrives. Its traces equal native's in Chrome, Safari and on an
 iPhone 17 Pro (iOS 26.3, tiny_mul to js_16x16_d32), where iOS loses the device to long
 submissions sooner than macOS, so MSMs are cut at 1 M additions a submission there against
-4 M elsewhere. An iPhone 16 Pro on iOS 26.0 loses the device in `bls_selftest`, before any
-proof.
+4 M elsewhere, and on an iPhone 16 Pro on iOS 26.0 (tiny_mul to js_8x8_d32, 7.7 s).
 
 gnark keys on BLS12-381 prove on Metal, CUDA and wgpu too, from gnark's A.w and B.w rows
 (js_16x16_d32 converted: wgpu 0.57 s against 2.5 s on the CPU, M2 Max under load 79-94).
