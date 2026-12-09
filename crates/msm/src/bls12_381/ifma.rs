@@ -724,7 +724,8 @@ pub(crate) fn window_range<P: IfmaCurve>(
     let n_buckets = 1usize << (c - 1);
     let mut fill = Fill::<P>::new(bases.xy, bases.rows, n_buckets, batch);
     let mut dummy = Xyzz::<P::F>::ZERO;
-    for (&k, &v) in idx.iter().zip(val) {
+    let copies = super::window_copies(w, c);
+    for (i, (&k, &v)) in idx.iter().zip(val).enumerate() {
         let d = signed_digit(v, w, c);
         if d == 0 {
             if work == Work::Constant {
@@ -733,14 +734,15 @@ pub(crate) fn window_range<P: IfmaCurve>(
             }
             continue;
         }
+        let b = (d.unsigned_abs() as usize - 1) * copies + (i & (copies - 1));
         if d > 0 {
-            fill.insert((d - 1) as usize, k);
+            fill.insert(b, k);
         } else {
-            fill.insert((-d - 1) as usize, k | NEG);
+            fill.insert(b, k | NEG);
         }
     }
     core::hint::black_box(&dummy);
-    fill.running_sum()
+    fill.running_sum(copies)
 }
 
 /// The XYZZ buckets a [`Fill`] falls back to, as `BucketFill`'s: a slot per bucket, 0 the
@@ -860,7 +862,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             self.retry.push((b as u32, k));
             if self.retry.len() >= self.batch {
                 self.flush();
-                self.reschedule();
+                self.reschedule(self.batch / 2);
             }
             return;
         }
@@ -869,16 +871,27 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         self.pend_k.push(k);
         if self.pend_b.len() >= self.batch {
             self.flush();
-            self.reschedule();
+            self.reschedule(self.batch / 2);
         }
     }
 
-    fn reschedule(&mut self) {
-        while let Some((b, k)) = self.retry.pop() {
+    /// `BucketFill::reschedule`: the first `keep` retries that find their bucket busy again
+    /// wait for the next round, the rest go to the side buckets.
+    fn reschedule(&mut self, keep: usize) {
+        let mut retry = core::mem::take(&mut self.retry);
+        let mut kept = 0;
+        retry.retain(|&(b, k)| {
             let b = b as usize;
             if !self.occupied[b] {
                 self.set(b, k);
-            } else if self.busy[b] {
+            } else if !self.busy[b] {
+                self.busy[b] = true;
+                self.pend_b.push(b as u32);
+                self.pend_k.push(k);
+            } else if kept < keep {
+                kept += 1;
+                return true;
+            } else {
                 let [x, y] = self.xy[(k & !NEG) as usize];
                 let y = if k & NEG == 0 { y } else { y.neg() };
                 let n = self.occupied.len();
@@ -886,12 +899,10 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
                     .get_or_insert_with(|| Side::new(n))
                     .entry(b)
                     .madd(x, y);
-            } else {
-                self.busy[b] = true;
-                self.pend_b.push(b as u32);
-                self.pend_k.push(k);
             }
-        }
+            false
+        });
+        self.retry = retry;
     }
 
     fn flush(&mut self) {
@@ -1027,11 +1038,12 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         )
     }
 
-    /// Flush the stragglers: after the first flush a retry either schedules or drops to the
-    /// side buckets, so two flushes settle everything.
+    /// Flush the stragglers as `BucketFill::settle`: three flushes settle everything.
     fn settle(&mut self) {
         self.flush();
-        self.reschedule();
+        self.reschedule(self.batch / 2);
+        self.flush();
+        self.reschedule(0);
         self.flush();
     }
 
@@ -1054,9 +1066,10 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         out
     }
 
-    /// `sum_j (j + 1) B_j`, as `BucketFill::running_sum`: the same additions in the same
-    /// order on the same affine buckets. Settles first.
-    fn running_sum(&mut self) -> Xyzz<P::F> {
+    /// `sum_j (j + 1) B_j` over groups of `group` buckets, as
+    /// `BucketFill::running_sum_grouped`: the same additions in the same order on the same
+    /// affine buckets. Settles first.
+    fn running_sum(&mut self, group: usize) -> Xyzz<P::F> {
         self.settle();
         // SAFETY: see the type's doc.
         let xy = unsafe { self.export() };
@@ -1072,7 +1085,9 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
                     running.add_assign(&s.points[k]);
                 }
             }
-            total.add_assign(&running);
+            if b % group == 0 {
+                total.add_assign(&running);
+            }
         }
         total
     }

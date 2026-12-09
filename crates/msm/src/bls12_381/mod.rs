@@ -360,6 +360,17 @@ fn ranges(m: usize, c: u32, windows: usize, threads: usize) -> usize {
         .clamp(1, (m / (CHUNK_BUCKET_RATIO << (c - 1))).max(1))
 }
 
+/// Copies of each bucket that window `w` of width `c` spreads its entries over. The top
+/// window holds only the bits left of 128 plus a carry, so its digits stop at
+/// `2^(128 - off)`. It keeps a full window's `2^(c-1)` buckets by giving each digit
+/// `copies` of them, entry `i` of a range in copy `i mod copies`, so its rounds fill as
+/// any other window's instead of retrying nearly every insert; the running sum adds the
+/// copies of a digit up before weighting them.
+fn window_copies(w: usize, c: u32) -> usize {
+    let off = w * c as usize;
+    1 << (c as usize - 1).saturating_sub(128usize.saturating_sub(off))
+}
+
 /// One window over one range of the scan: fill, then the running sum.
 fn window_range<P: MsmCurve>(
     bases: BasesView<'_, P>,
@@ -379,7 +390,8 @@ fn window_range<P: MsmCurve>(
     // Where a zero digit's addition goes under `Work::Constant`, XYZZ rather than a batched
     // slot as on BN254. Never read into the result; `black_box` keeps the additions.
     let mut dummy = Xyzz::<P::F>::ZERO;
-    for k in range {
+    let copies = window_copies(w, c);
+    for (i, k) in range.enumerate() {
         let d = signed_digit(scan.val[k], w, c);
         if d == 0 {
             if work == Work::Constant {
@@ -389,14 +401,15 @@ fn window_range<P: MsmCurve>(
             continue;
         }
         let [x, y] = bases.xy[scan.idx[k] as usize];
+        let b = (d.unsigned_abs() as usize - 1) * copies + (i & (copies - 1));
         if d > 0 {
-            fill.insert((d - 1) as usize, [x, y]);
+            fill.insert(b, [x, y]);
         } else {
-            fill.insert((-d - 1) as usize, [x, y.neg()]);
+            fill.insert(b, [x, y.neg()]);
         }
     }
     core::hint::black_box(&dummy);
-    fill.running_sum()
+    fill.running_sum_grouped(copies)
 }
 
 /// `sum_i scalars[i] * bases[i]`.
@@ -501,7 +514,12 @@ mod tests {
             let windows = RECODE_BITS.div_ceil(c as usize);
             for &v in &vals {
                 for w in 0..windows {
-                    assert!(signed_digit(v, w, c).abs() <= 1 << (c - 1));
+                    let d = signed_digit(v, w, c);
+                    assert!(d.abs() <= 1 << (c - 1));
+                    assert!(
+                        d.unsigned_abs() as usize * window_copies(w, c) <= 1 << (c - 1),
+                        "c {c} w {w}"
+                    );
                 }
                 // the top digit carries nothing out: it is below 2^(c-1) in magnitude and
                 // the digits rebuild v exactly modulo 2^128

@@ -7,9 +7,10 @@
 //!
 //! One round may hold at most one pending addition per bucket, because every entry reads
 //! its bucket when the round is flushed. `busy` enforces it: a second point for a busy
-//! bucket waits in `retry` and is rescheduled after the next flush, and a retry that finds
-//! its bucket busy again (two retries for one bucket) goes to an XYZZ side bucket, which
-//! bounds the degenerate case of a whole chunk landing in one bucket at one madd a point.
+//! bucket waits in `retry` and is rescheduled after the next flush. A retry that finds its
+//! bucket busy again (two retries for one bucket) waits for the round after, up to half a
+//! round of them; past that it goes to an XYZZ side bucket, which bounds the degenerate
+//! case of a whole chunk landing in one bucket at one madd a point.
 //!
 //! Every input point must be finite and on the curve. Equal points, opposite points and
 //! repeated buckets are all handled: the case split runs before the inversion, so a zero
@@ -107,7 +108,7 @@ impl<P: BlsCurve> BucketFill<P> {
             self.retry.push((b as u32, p));
             if self.retry.len() >= self.batch {
                 self.flush();
-                self.reschedule();
+                self.reschedule(self.batch / 2);
             }
             return;
         }
@@ -115,27 +116,36 @@ impl<P: BlsCurve> BucketFill<P> {
         self.pending.push((b as u32, p));
         if self.pending.len() >= self.batch {
             self.flush();
-            self.reschedule();
+            self.reschedule(self.batch / 2);
         }
     }
 
-    fn reschedule(&mut self) {
-        while let Some((b, p)) = self.retry.pop() {
+    /// Every retry into this round, the first `keep` that find their bucket busy again back
+    /// into `retry` for the next one, the rest to the side buckets.
+    fn reschedule(&mut self, keep: usize) {
+        let mut retry = core::mem::take(&mut self.retry);
+        let mut kept = 0;
+        retry.retain(|&(b, p)| {
             let b = b as usize;
             if !self.occupied[b] {
                 self.xy[b] = p;
                 self.occupied[b] = true;
-            } else if self.busy[b] {
+            } else if !self.busy[b] {
+                self.busy[b] = true;
+                self.pending.push((b as u32, p));
+            } else if kept < keep {
+                kept += 1;
+                return true;
+            } else {
                 let n = self.xy.len();
                 self.side
                     .get_or_insert_with(|| Side::new(n))
                     .entry(b)
                     .madd(p[0], p[1]);
-            } else {
-                self.busy[b] = true;
-                self.pending.push((b as u32, p));
             }
-        }
+            false
+        });
+        self.retry = retry;
     }
 
     fn flush(&mut self) {
@@ -242,11 +252,14 @@ impl<P: BlsCurve> BucketFill<P> {
         self.busy[bj] = false;
     }
 
-    /// Flush the stragglers: after the first flush a retry either schedules or drops to the
-    /// side buckets, so two flushes settle everything.
+    /// Flush the stragglers: one more round for the retries that wait, then a last one where
+    /// a retry either schedules or drops to the side buckets, so three flushes settle
+    /// everything.
     pub fn settle(&mut self) {
         self.flush();
-        self.reschedule();
+        self.reschedule(self.batch / 2);
+        self.flush();
+        self.reschedule(0);
         self.flush();
     }
 
@@ -277,12 +290,20 @@ impl<P: BlsCurve> BucketFill<P> {
     /// `sum_j (j + 1) B_j`, the Pippenger window sum, by the running sum: two additions a
     /// bucket. Settles first.
     pub fn running_sum(&mut self) -> Xyzz<P::F> {
+        self.running_sum_grouped(1)
+    }
+
+    /// [`Self::running_sum`] with `B_j` the sum of buckets `j group` to `(j + 1) group - 1`:
+    /// one addition a bucket and one a group. `group` must divide [`Self::len`].
+    pub fn running_sum_grouped(&mut self, group: usize) -> Xyzz<P::F> {
         self.settle();
         let mut running = Xyzz::<P::F>::ZERO;
         let mut total = Xyzz::<P::F>::ZERO;
         for b in (0..self.xy.len()).rev() {
             self.add_bucket_to(b, &mut running);
-            total.add_assign(&running);
+            if b % group == 0 {
+                total.add_assign(&running);
+            }
         }
         total
     }

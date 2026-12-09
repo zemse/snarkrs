@@ -198,11 +198,12 @@ fn same<F: BlsField>(a: &Xyzz<F>, b: &Xyzz<F>) -> bool {
 }
 
 /// One fill driven both ways with the same `(bucket, slot, negated)` stream, its window sum
-/// compared limb for limb.
+/// over groups of `group` buckets compared limb for limb.
 fn fill_case<P: IfmaCurve + MsmCurve>(
     xy: &[[P::F; 2]],
     n: usize,
     batch: usize,
+    group: usize,
     entries: &[(usize, u32, bool)],
 ) {
     let rows = pack::<P>(xy).unwrap();
@@ -213,10 +214,10 @@ fn fill_case<P: IfmaCurve + MsmCurve>(
         let [x, y] = xy[k as usize];
         slow.insert(b, [x, if neg { y.neg() } else { y }]);
     }
-    let (f, s) = (fast.running_sum(), slow.running_sum());
+    let (f, s) = (fast.running_sum(group), slow.running_sum_grouped(group));
     assert!(
         same(&f, &s),
-        "n {n} batch {batch} entries {}",
+        "n {n} batch {batch} group {group} entries {}",
         entries.len()
     );
 }
@@ -234,7 +235,8 @@ where
         let uniform: Vec<_> = (0..20 * n)
             .map(|_| (rng.gen_range(0..n), rng.gen_range(0..k), rng.gen::<bool>()))
             .collect();
-        fill_case::<P>(&xy, n, batch, &uniform);
+        fill_case::<P>(&xy, n, batch, 1, &uniform);
+        fill_case::<P>(&xy, n, batch, 4, &uniform);
         // one hot bucket: retries and the side buckets
         let hot: Vec<_> = (0..3 * batch + 7)
             .map(|i| {
@@ -245,7 +247,7 @@ where
                 }
             })
             .collect();
-        fill_case::<P>(&xy, n, batch, &hot);
+        fill_case::<P>(&xy, n, batch, 1, &hot);
         // equal and opposite points into one bucket: doublings and cancellations, in
         // rounds with ordinary additions beside them
         let mut corners = Vec::new();
@@ -256,7 +258,7 @@ where
             corners.push((b, s, i % 2 == 0));
             corners.push((rng.gen_range(0..n), rng.gen_range(0..k), false));
         }
-        fill_case::<P>(&xy, n, batch, &corners);
+        fill_case::<P>(&xy, n, batch, 2, &corners);
     }
 }
 
