@@ -203,7 +203,8 @@ fn constant_work_proofs_verify_here_and_in_snarkjs() {
 
 /// Median milliseconds of `h_and_msms` per witness shape, `G16_BLS_REPS` interleaved
 /// rounds after two warm ones, constant and variable, on `G16_BLS_ONLY` (default
-/// js_8x8_d32). A measurement, not a check; ignored by default. Take the bench lock first.
+/// js_8x8_d32), B in G2 on the device or, with `G16_BLS_TIMING_G2=cpu`, on the CPU pool
+/// for both. A measurement, not a check; ignored by default. Take the bench lock first.
 #[test]
 #[ignore]
 fn constant_work_timing_follows_the_key() {
@@ -218,9 +219,10 @@ fn constant_work_timing_follows_the_key() {
     else {
         return;
     };
-    let cw = prover(true);
+    let cpu_g2 = std::env::var("G16_BLS_TIMING_G2").is_ok_and(|v| v == "cpu");
+    let cw = prover(cpu_g2);
     // SAFETY: as in `prover`.
-    unsafe { std::env::set_var("G16_WGPU_CPU_G2", "1") };
+    unsafe { std::env::set_var("G16_WGPU_CPU_G2", if cpu_g2 { "1" } else { "0" }) };
     let var = BlsWgpuProver::new().unwrap();
     let (pk, w) = load(&dir);
     let circuits = [
