@@ -433,9 +433,10 @@ fn bls_metal_auto() -> Option<Box<BlsMetalEngine>> {
     }
 }
 
-/// BLS12-381's `auto` for the group FFT where Metal is not there: CUDA where it is built
-/// and opens. On a T4 (g4dn.xlarge) it is 11x the CPU's `ptau prepare phase2` at 2^16 (23 s
-/// against 253) and 14x its `ptau convert`. The multiexp is not given to it: setup and
+/// BLS12-381's `auto` for the group FFT and the key scaling where Metal is not there: CUDA
+/// where it is built and opens. On a T4 (g4dn.xlarge) it is 11x the CPU's `ptau prepare
+/// phase2` at 2^16 (23 s against 253), 14x its `ptau convert` and 6x its `ptau beacon`
+/// (see [`bls_key_backend`]). The multiexp is not given to it: setup and
 /// zkey verify r1cs of js_2x2_d16 there took 5.65 and 6.03 s on CUDA against 5.45 and 5.74
 /// on the CPU, the device's context costing more than its share of the work.
 fn bls_cuda_auto() -> Option<Box<BlsCudaEngine>> {
@@ -445,7 +446,7 @@ fn bls_cuda_auto() -> Option<Box<BlsCudaEngine>> {
     }
     match bls_cuda_ceremony() {
         Ok(c) => {
-            log::debug("backend auto: cuda (BLS12-381 group FFT)");
+            log::debug("backend auto: cuda (BLS12-381 group FFT and key scaling)");
             Some(c)
         }
         Err(e) => {
@@ -490,12 +491,18 @@ pub fn bls_fft_backend(kind: CeremonyKind) -> Result<Box<dyn BlsGroupFft>> {
 }
 
 /// BLS12-381's key scaling behind every contribute and beacon command: its CPU engine,
-/// Metal's or CUDA's; `auto` takes Metal where it opens, the CPU otherwise.
+/// Metal's or CUDA's; `auto` takes Metal, then CUDA, then the CPU. On a T4 (g4dn.xlarge)
+/// `ptau beacon` takes 3.4 s on CUDA against 20.8 on the CPU at power 16 and 0.56 against
+/// 1.38 at power 12; only a key as small as js_1x1_d8's pays more for the context than it
+/// saves (`zkey beacon` 0.54 s against 0.45).
 pub fn bls_key_backend(kind: CeremonyKind) -> Result<Box<dyn BlsKeyScale>> {
     match kind.named() {
         None => Ok(match bls_metal_auto() {
             Some(m) => m,
-            None => Box::new(BlsCeremony),
+            None => match bls_cuda_auto() {
+                Some(c) => c,
+                None => Box::new(BlsCeremony),
+            },
         }),
         Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
         Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
