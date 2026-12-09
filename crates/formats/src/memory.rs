@@ -1,7 +1,8 @@
-//! How much memory the machine has, for sizing what the CPU backend precomputes per key.
+//! How much memory the machine has, for sizing what the prover precomputes per key and
+//! what the ceremony keeps in RAM before it spills to disk.
 
 /// Physical memory in bytes: `hw.memsize` on macOS, `MemTotal` on Linux.
-pub(crate) fn total() -> Option<u64> {
+pub fn total() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         sysctl_u64(c"hw.memsize")
@@ -19,7 +20,7 @@ pub(crate) fn total() -> Option<u64> {
 /// Memory the kernel could hand out now without swapping: `MemAvailable` on Linux, and
 /// on macOS `hw.memsize` scaled by `kern.memorystatus_level`, the percentage of memory
 /// the pressure monitor counts as free.
-pub(crate) fn available() -> Option<u64> {
+pub fn available() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         let level = sysctl_u32(c"kern.memorystatus_level")?;

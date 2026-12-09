@@ -144,7 +144,10 @@ impl MemPolicy {
 /// working set and a fifth of physical memory as margin for everything else. `None` where
 /// the platform does not say.
 fn spare_memory(circuit: &CpuCircuit) -> Option<usize> {
-    let (total, free) = (crate::memory::total()?, crate::memory::available()?);
+    let (total, free) = (
+        snarkrs_formats::memory::total()?,
+        snarkrs_formats::memory::available()?,
+    );
     let n = circuit.domain.size() as u64;
     let m = circuit.pk.n_vars as u64;
     // Stage 0's three vectors, the private witness behind H, the three scalar copies
