@@ -4,8 +4,10 @@
 //! [`module`] and runs [`PROBES`] against the CPU: binding 0 is `A`, 1 `B`, 2 `O` (all flat
 //! `u32` word arrays, the packed layouts of [`super::super`] back to back), 3 `P`, a
 //! `uint4` whose `x` is the element count. Element `i` of a probe reads `A` and `B` at
-//! `i * words` and writes `O` at `i * words` of its output type. `vm` probes take the kind
-//! from `P.z`. [`BENCHES`] run a dependent chain of `P.y` steps per thread from 256 seeds
+//! `i * words` and writes `O` at `i * words` of its output type. A `vm` probe takes the kind
+//! from `P.z` masked to add or doubling, the run-time kinds the window reduction passes, and
+//! `vm_madd` passes a literal madd, as the first segmented level does: WebKit on iOS 26.0
+//! does not build a G2 kernel whose kind may be any of the three. [`BENCHES`] run a dependent chain of `P.y` steps per thread from 256 seeds
 //! (element `gid & 255` of `A`, `(gid + 1) & 255` of `B`), so they measure ALU throughput,
 //! not memory.
 //!
@@ -176,7 +178,14 @@ pub const PROBES: &[Probe] = &[
         G1Xyzz,
         G1Xyzz,
         G1Xyzz,
-        "bls_g1_vm(P.z, a, b)"
+        "bls_g1_vm(P.z & 2u, a, b)"
+    ),
+    p!(
+        "bls_probe_g1_vm_madd",
+        G1Xyzz,
+        G1Xyzz,
+        G1Xyzz,
+        "bls_g1_vm(1u, a, b)"
     ),
     p!(
         "bls_probe_g2_add",
@@ -206,7 +215,14 @@ pub const PROBES: &[Probe] = &[
         G2Xyzz,
         G2Xyzz,
         G2Xyzz,
-        "bls_g2_vm(P.z, a, b)"
+        "bls_g2_vm(P.z & 2u, a, b)"
+    ),
+    p!(
+        "bls_probe_g2_vm_madd",
+        G2Xyzz,
+        G2Xyzz,
+        G2Xyzz,
+        "bls_g2_vm(1u, a, b)"
     ),
 ];
 
@@ -732,10 +748,6 @@ mod oracle {
                 let (a, b) = xyzz_pairs::<F>(random, rng);
                 let add_want: Vec<Xyzz<F>> = (0..a.len()).map(|i| add(&a[i], &b[i])).collect();
                 let dbl_want: Vec<Xyzz<F>> = a.iter().map(|p| p.dbl()).collect();
-                let (ma, mb) = madd_pairs::<F>(random, rng);
-                // b's zz and zzz are junk: the madd kind must not read them.
-                let mbx: Vec<Xyzz<F>> = mb.iter().map(|p| junk(rng, *p)).collect();
-                let madd_want: Vec<Xyzz<F>> = (0..ma.len()).map(|i| madd(&ma[i], mb[i])).collect();
                 vec![
                     case(
                         words(&a),
@@ -745,13 +757,6 @@ mod oracle {
                         super::super::PT_ADD,
                     ),
                     case(
-                        words(&ma),
-                        words(&mbx),
-                        words(&madd_want),
-                        ma.len(),
-                        super::super::PT_MADD,
-                    ),
-                    case(
                         words(&a),
                         words(&b),
                         words(&dbl_want),
@@ -759,6 +764,19 @@ mod oracle {
                         super::super::PT_DBL,
                     ),
                 ]
+            }
+            "vm_madd" => {
+                let (ma, mb) = madd_pairs::<F>(random, rng);
+                // b's zz and zzz are junk: the madd kind must not read them.
+                let mbx: Vec<Xyzz<F>> = mb.iter().map(|p| junk(rng, *p)).collect();
+                let madd_want: Vec<Xyzz<F>> = (0..ma.len()).map(|i| madd(&ma[i], mb[i])).collect();
+                vec![case(
+                    words(&ma),
+                    words(&mbx),
+                    words(&madd_want),
+                    ma.len(),
+                    super::super::PT_MADD,
+                )]
             }
             _ => panic!("point op {op}"),
         }
@@ -881,6 +899,13 @@ mod tests {
                 assert_eq!(c.want.len(), c.n * p.out.words(), "{}", p.name);
             }
         }
+    }
+
+    /// The `vm` probes spell the kinds as `P.z & 2u` and `1u`.
+    #[test]
+    fn the_vm_probes_mask_to_the_right_kinds() {
+        use super::super::{PT_ADD, PT_DBL, PT_MADD};
+        assert_eq!((PT_ADD & 2, PT_DBL & 2, PT_MADD), (PT_ADD, PT_DBL, 1));
     }
 
     #[test]
