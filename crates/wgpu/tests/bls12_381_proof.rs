@@ -16,6 +16,7 @@ mod resources {
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use snarkrs_field::bls12_381::Fr;
@@ -53,11 +54,21 @@ fn load(dir: &Path) -> (ProvingKey, Vec<Fr>) {
     (pk, w)
 }
 
-fn prover(cpu_g2: bool) -> BlsWgpuProver {
-    // SAFETY: the tests in this file set it before building a prover and read it nowhere
-    // else; the value only steers B in G2.
+/// Serialises setting `G16_WGPU_CPU_G2` with building a prover on it: the tests here run in
+/// parallel and want different values.
+static ENV: Mutex<()> = Mutex::new(());
+
+/// `build` with `G16_WGPU_CPU_G2` set to `cpu_g2`, under [`ENV`].
+fn with_cpu_g2<T>(cpu_g2: bool, build: impl FnOnce() -> T) -> T {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: every write of it in this file is under `ENV`, and the backend reads it only
+    // while a prover is built; the value only steers B in G2.
     unsafe { std::env::set_var("G16_WGPU_CPU_G2", if cpu_g2 { "1" } else { "0" }) };
-    let p = BlsWgpuProver::new().unwrap();
+    build()
+}
+
+fn prover(cpu_g2: bool) -> BlsWgpuProver {
+    let p = with_cpu_g2(cpu_g2, || BlsWgpuProver::new().unwrap());
     assert_eq!(p.g2_on_device(), !cpu_g2);
     p
 }

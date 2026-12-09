@@ -9,6 +9,8 @@
 #[path = "../../gnark-convert/tests/common/mod.rs"]
 mod common;
 
+use std::sync::Mutex;
+
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use common::*;
 use snarkrs_ceremony::CeremonyCurve;
@@ -61,11 +63,21 @@ fn assert_same(got: &MsmOutputsOf<Bls12_381>, want: &MsmOutputsOf<Bls12_381>, wh
     );
 }
 
-fn prover(cpu_g2: bool) -> BlsWgpuProver {
-    // SAFETY: the tests in this file set it before building a prover and read it nowhere
-    // else; the value only steers B in G2.
+/// Serialises setting `G16_WGPU_CPU_G2` with building a prover on it: the tests here run in
+/// parallel and want different values.
+static ENV: Mutex<()> = Mutex::new(());
+
+/// `build` with `G16_WGPU_CPU_G2` set to `cpu_g2`, under [`ENV`].
+fn with_cpu_g2<T>(cpu_g2: bool, build: impl FnOnce() -> T) -> T {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: every write of it in this file is under `ENV`, and the backend reads it only
+    // while a prover is built; the value only steers B in G2.
     unsafe { std::env::set_var("G16_WGPU_CPU_G2", if cpu_g2 { "1" } else { "0" }) };
-    let p = BlsWgpuProver::new().unwrap();
+    build()
+}
+
+fn prover(cpu_g2: bool) -> BlsWgpuProver {
+    let p = with_cpu_g2(cpu_g2, || BlsWgpuProver::new().unwrap());
     assert_eq!(p.g2_on_device(), !cpu_g2);
     p
 }
@@ -127,9 +139,7 @@ fn toy_key_proves(cpu_g2: bool) {
 /// gnark's verifier.
 #[test]
 fn the_toy_key_proves_on_wgpu_under_constant_work() {
-    // SAFETY: as in `prover`.
-    unsafe { std::env::set_var("G16_WGPU_CPU_G2", "1") };
-    let wgpu = BlsWgpuProver::constant_work().unwrap();
+    let wgpu = with_cpu_g2(true, || BlsWgpuProver::constant_work().unwrap());
     let (gpu, cpu, vk) = toy_circuits(&wgpu);
     let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
     let (w, aw, bw) = (witness.w(), witness.aw(), witness.bw());
