@@ -72,6 +72,11 @@ pub const SORT_PER_ENTRY: f64 = 0.05;
 /// 5 of 8 runs died, in a B-in-G2 submission; at 4 M none of 11 (165 proofs), for
 /// about 10% more proving time than 8 M.
 pub const SUBMIT_MADDS: f64 = 4.0e6;
+/// [`SUBMIT_MADDS`] on iOS, which loses the device to long submissions well before macOS
+/// does: Safari on an iPhone 17 Pro (iOS 26.3) lost it on js_16x16_d32 at 4 M, after three
+/// B-in-G2 submissions of 1.4 s each, and proved at 1 M (9.7 s a proof). The Mac pays for
+/// the smaller cut (Safari js_8x8_d32 463-475 ms at 4 M, 703-764 at 1 M), so only iOS takes it.
+pub const SUBMIT_MADDS_IOS: f64 = 1.0e6;
 /// A G2 mixed addition against a G1 one, in Chrome's measured time.
 pub const G2_PER_G1: f64 = 6.0;
 

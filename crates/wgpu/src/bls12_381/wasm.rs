@@ -145,7 +145,7 @@ pub fn bls_free(ptr: *mut u8, len: usize) -> Result<(), JsError> {
 
 /// Opens the device (`profile` as [`crate::wasm::create_prover`] takes it, default
 /// `"auto"`) and compiles the G1 point module; G2's and the integer module compile at
-/// [`bls_prepare`].
+/// [`bls_prepare`]. On iOS it also cuts MSM submissions at `msm::SUBMIT_MADDS_IOS`.
 #[wasm_bindgen]
 pub async fn bls_create_prover(profile: Option<String>) -> Result<(), JsError> {
     let profile = LimitsProfile::parse(profile.as_deref().unwrap_or("auto")).map_err(js)?;
@@ -154,6 +154,10 @@ pub async fn bls_create_prover(profile: Option<String>) -> Result<(), JsError> {
         .map_err(|_| JsError::new("this context has no `crypto`"))?
         .dyn_into()
         .map_err(|_| JsError::new("`crypto` is not a Crypto object"))?;
+    if is_ios(&global) {
+        crate::bls12_381::backend::browser_profile::SUBMIT
+            .with(|b| b.set(crate::bls12_381::msm::SUBMIT_MADDS_IOS));
+    }
     let device = Arc::new(WgpuBackend::with_profile(profile).await.map_err(js)?);
     let prover = device
         .scoped("the BLS12-381 point module", || {
@@ -174,6 +178,16 @@ pub async fn bls_create_prover(profile: Option<String>) -> Result<(), JsError> {
         })
     });
     Ok(())
+}
+
+/// Whether the page runs on iOS, by its user agent. An iPad asking for the desktop site reads
+/// as a Mac and keeps the Mac's cut.
+fn is_ios(global: &JsValue) -> bool {
+    js_sys::Reflect::get(global, &JsValue::from_str("navigator"))
+        .and_then(|n| js_sys::Reflect::get(&n, &JsValue::from_str("userAgent")))
+        .ok()
+        .and_then(|ua| ua.as_string())
+        .is_some_and(|ua| ["iPhone", "iPad", "iPod"].iter().any(|d| ua.contains(d)))
 }
 
 /// Parses the zkey the page streamed into [`bls_alloc`]'s bytes, fully checked.
@@ -430,7 +444,8 @@ pub fn bls_set_profile(on: bool) {
 }
 
 /// The browser's `G16_BLS_SUBMIT`: the work one MSM submission may hold, in millions of
-/// mixed G1 additions (default `msm::SUBMIT_MADDS`), 0 for one submission a piece. For
+/// mixed G1 additions (default `msm::SUBMIT_MADDS`, `msm::SUBMIT_MADDS_IOS` on iOS), 0 for
+/// one submission a piece. For
 /// measuring what the cut costs and for tuning it on another GPU; a submission Chrome
 /// kills loses the device.
 #[wasm_bindgen]
