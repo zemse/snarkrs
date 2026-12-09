@@ -42,13 +42,14 @@ Variable work is the default. Constant work fixes scalar-dependent MSM sizing an
 removes zero/one fast paths, but does not make GPU occupancy, contention or all other
 witness-dependent work constant-time. CUDA constant work is opt-in via
 `CudaBackend::constant_work()` or CLI `--constant-work` with the `cuda` feature. On
-BLS12-381, constant work runs on the CPU, Metal and WGPU; CUDA refuses it.
+BLS12-381, constant work runs on the CPU, Metal, WGPU and CUDA
+(`BlsCudaBackend::constant_work()`).
 
 | ceremony seam | CPU | Metal | CUDA | WGPU |
 | --- | --- | --- | --- | --- |
 | MSM (`setup`, `zkey verify r1cs`) | supported | supported | supported | unsupported |
 | group FFT (`ptau prepare`) | supported | supported | supported | unsupported |
-| key scaling (contribute/beacon) | supported | supported | unsupported | unsupported |
+| key scaling (contribute/beacon) | supported | supported | BLS12-381 only | unsupported |
 
 These are capability boundaries, not a promise that every ceremony command uses a GPU.
 Unsupported CLI selections fail before input/output work or entropy prompts rather than

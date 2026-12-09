@@ -246,10 +246,11 @@ machine shared with other work (load 10 to 30, the CPU rows the more loaded):
 G2 holds most of a prepare: a G2 product on the GPU runs at about 1.7 times the CPU's, a G1
 one at about 3 times.
 
-The ceremony's group FFT and multiexp run on CUDA too (`--backend cuda`; `auto` takes it for
-the group FFT where Metal is not built), again writing the CPU's bytes. Key scaling has no
-CUDA kernel, so contribute and beacon stay on the CPU there. g4dn.xlarge (T4, four vCPUs),
-three interleaved rounds:
+The ceremony runs on CUDA too (`--backend cuda`; `auto` takes it for the group FFT where
+Metal is not built), again writing the CPU's bytes: the group FFT, the multiexp and setup's
+slot sums, and the key scaling of every contribute and beacon command (a point and its
+scalar a thread on the group FFT's ladder; not yet timed on a T4, so `auto` keeps key
+scaling on the CPU there). g4dn.xlarge (T4, four vCPUs), three interleaved rounds:
 
 | command | input | cpu (s) | cuda (s) |
 | --- | --- | ---: | ---: |
@@ -261,11 +262,11 @@ three interleaved rounds:
 
 What it does not do yet:
 
-- `--constant-work` runs on the CPU, Metal and `wgpu` (on `wgpu` js_16x16_d32 0.52-0.63 s
-  across six witness shapes, against 0.23-0.64 s variable); on `cuda` it is an error,
-  `--backend auto` keeps it on the CPU, and `--backend auto` never picks `wgpu`.
-- The ceremony runs on the CPU and Metal, its group FFT and multiexp on CUDA too; `wgpu`, and
-  `cuda` for key scaling, are errors.
+- `--constant-work` runs on the CPU, Metal, `wgpu` and `cuda` (on `wgpu` js_16x16_d32
+  0.52-0.63 s across six witness shapes, against 0.23-0.64 s variable; `cuda`'s is not yet
+  timed on a T4); `--backend auto` keeps it on the CPU, and `--backend auto` never picks
+  `wgpu`.
+- The ceremony runs on the CPU, Metal and CUDA; `wgpu` is an error.
 
 `zkey export solidityverifier` on a BLS12-381 key writes snarkrs' own contract, on the
 [EIP-2537](https://eips.ethereum.org/EIPS/eip-2537) precompiles live on Ethereum since
@@ -420,7 +421,7 @@ The check in `prove` is also what stops a hostile zkey from reading the witness 
 proof, so a key from someone else should only ever meet `prove`, and should still be checked
 with `snarkrs zkey verify` against the circuit and the ptau. Proving time depends on how many
 witness entries are zero or one unless you pass `--constant-work` (cpu, metal, wgpu and cuda
-backends, on BLS12-381 the cpu, metal and wgpu, with circuit-dependent overhead). This fixes the
+backends on both curves, with circuit-dependent overhead). This fixes the
 scalar-dependent MSM sizing and disables zero/one fast paths, not all witness-dependent work:
 GPU bucket occupancy, atomics contention and accumulation still depend on the witness.
 Constant-work is not constant-time. CUDA's bounded Tesla T4 validation and measured overhead are in the
