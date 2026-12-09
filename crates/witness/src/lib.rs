@@ -162,8 +162,9 @@ pub fn wtns_bytes_of<F: PrimeField>(w: &[F]) -> Vec<u8> {
     b
 }
 
-/// Zero a witness in place, through volatile writes the optimiser cannot drop.
-pub fn scrub(w: &mut [Fr]) {
+/// Zero a witness in place, through volatile writes the optimiser cannot drop. Any of
+/// snarkrs' scalar fields; BN254's [`Fr`] is one.
+pub fn scrub<P: ark_ff::FpConfig<4>>(w: &mut [ark_ff::Fp256<P>]) {
     for x in w.iter_mut() {
         for limb in x.0 .0.iter_mut() {
             // SAFETY: `limb` is a valid, aligned, exclusive `&mut u64`.

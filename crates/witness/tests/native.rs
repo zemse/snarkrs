@@ -1,14 +1,15 @@
 //! The native witness binary's subprocess handling, against small shell scripts that stand
-//! in for circom's C++ program. The real one does not build on arm64 macOS (see the
-//! README), and what is under test here is how its exits, signals and files are read, not
-//! the circuit.
+//! in for circom's C++ program. The real one needs patching to build on arm64 macOS (see
+//! the README), and what is under test here is how its exits, signals and files are read,
+//! not the circuit.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use snarkrs_field::Fr;
-use snarkrs_witness::{native, wtns_bytes};
+use snarkrs_field::bls12_381::{self, Bls12_381};
+use snarkrs_field::{Bn254, Fr};
+use snarkrs_witness::{native, wtns_bytes, wtns_bytes_of};
 
 struct Scratch(PathBuf);
 
@@ -239,6 +240,71 @@ fn a_witness_of_the_wrong_length_or_shape_is_refused() {
     let bin = s.bin("circuit", "echo garbage > \"$2\"", true);
     let e = err(native::calculate(&bin, &s.input(), None));
     assert!(e.contains("not a BN254 witness"), "{e}");
+}
+
+/// A binary built with `circom --c -p bls12381`: the same program, another prime in the
+/// header.
+#[test]
+fn a_bls12_381_witness_is_read_on_its_curve() {
+    let s = Scratch::new("bls");
+    let w: Vec<bls12_381::Fr> = (0..5u64).map(|i| bls12_381::Fr::from(i * i + 1)).collect();
+    let fixture = s.0.join("fixture.wtns");
+    std::fs::write(&fixture, wtns_bytes_of(&w)).unwrap();
+    let bin = s.bin(
+        "circuit",
+        &format!("cp '{}' \"$2\"", fixture.display()),
+        true,
+    );
+    assert_eq!(
+        native::calculate_of::<Bls12_381>(&bin, &s.input(), Some(5)).unwrap(),
+        w
+    );
+    assert!(!s.logged_output().unwrap().exists());
+    let e = err(native::calculate_of::<Bls12_381>(&bin, &s.input(), Some(6)));
+    assert!(e.contains("5 wires and the zkey has 6"), "{e}");
+
+    // `wtns calculate` takes either curve and writes the bytes unchanged.
+    let dest = s.0.join("out.wtns");
+    native::calculate_to_file(&bin, &s.input(), &dest).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes_of(&w));
+
+    // Each curve refuses the other's witness, naming both.
+    let e = err(native::calculate(&bin, &s.input(), None));
+    assert!(
+        e.contains(
+            "not a BN254 witness: unsupported curve: expected BN254, the file is on BLS12-381"
+        ),
+        "{e}"
+    );
+    let bn = s.bin("circuit", &writes(&s, &witness(5)), true);
+    let e = err(native::calculate_of::<Bls12_381>(&bn, &s.input(), None));
+    assert!(
+        e.contains(
+            "not a BLS12-381 witness: unsupported curve: expected BLS12-381, the file is on BN254"
+        ),
+        "{e}"
+    );
+    assert_eq!(
+        native::calculate_of::<Bn254>(&bn, &s.input(), None).unwrap(),
+        witness(5)
+    );
+
+    // A BLS12-381 witness whose w[0] is not 1 is named as one, to a file or not, and the
+    // file already there is left alone.
+    let mut bad = w.clone();
+    bad[0] = bls12_381::Fr::from(2u64);
+    std::fs::write(&fixture, wtns_bytes_of(&bad)).unwrap();
+    let e = err(native::calculate_of::<Bls12_381>(&bin, &s.input(), None));
+    assert!(
+        e.contains("not a BLS12-381 witness: malformed section 2"),
+        "{e}"
+    );
+    let e = err(native::calculate_to_file(&bin, &s.input(), &dest));
+    assert!(
+        e.contains("not a BLS12-381 witness: malformed section 2"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes_of(&w));
 }
 
 #[test]

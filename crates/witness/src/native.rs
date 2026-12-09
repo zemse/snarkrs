@@ -15,15 +15,19 @@
 //!   ours, so they reach whoever ran the command.
 //!
 //! What it writes is parsed and checked like any other `.wtns` (header, prime,
-//! `w[0] == 1`) before it is used or put where the caller asked.
+//! `w[0] == 1`) before it is used or put where the caller asked. The program is the same
+//! on both curves (`circom --c -p bls12381` changes only its field code), so the prime in
+//! that header is all that tells a BLS12-381 binary from a BN254 one.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use snarkrs_field::Fr;
-use snarkrs_formats::wtns::Witness;
+use snarkrs_field::bls12_381::Bls12_381;
+use snarkrs_field::{Bn254, Curve, CurveId, Fr};
+use snarkrs_formats::wtns::WitnessOf;
+use snarkrs_formats::ZkeyError;
 
 use crate::WitnessError;
 
@@ -78,6 +82,15 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
 /// `n_vars`, when given, is the length the witness must have: the zkey's wire count, so a
 /// binary built from another circuit is refused before anything is proved.
 pub fn calculate(bin: &Path, input: &Path, n_vars: Option<usize>) -> Result<Vec<Fr>, WitnessError> {
+    calculate_of::<Bn254>(bin, input, n_vars)
+}
+
+/// [`calculate`] on curve `C`: a binary built with another prime is refused.
+pub fn calculate_of<C: Curve>(
+    bin: &Path,
+    input: &Path,
+    n_vars: Option<usize>,
+) -> Result<Vec<C::ScalarField>, WitnessError> {
     let tmp = TempFile::private()?;
     run(bin, input, &tmp.path)?;
     let mut bytes = std::fs::read(&tmp.path)
@@ -86,8 +99,8 @@ pub fn calculate(bin: &Path, input: &Path, n_vars: Option<usize>) -> Result<Vec<
         return Err(no_output(bin));
     }
     // `from_bytes` zeroes the buffer whether or not it parses.
-    let w = Witness::from_bytes(std::mem::take(&mut bytes))
-        .map_err(|e| malformed(bin, e))?
+    let w = WitnessOf::<C>::from_bytes(std::mem::take(&mut bytes))
+        .map_err(|e| malformed(bin, C::ID, e))?
         .0;
     if let Some(n) = n_vars {
         if w.len() != n {
@@ -108,7 +121,8 @@ pub fn calculate(bin: &Path, input: &Path, n_vars: Option<usize>) -> Result<Vec<
 /// stage beside `out`, checked, and renamed into place, so `out` is either the new witness
 /// or untouched; [`snarkrs_formats::stage`] states what that does and does not promise. A
 /// stage that fails the check is overwritten with zeros before it is removed. A new `out`
-/// gets the umask's mode and an existing one keeps its own.
+/// gets the umask's mode and an existing one keeps its own. The witness may be on any
+/// curve snarkrs proves on.
 pub fn calculate_to_file(bin: &Path, input: &Path, out: &Path) -> Result<(), WitnessError> {
     if out.file_name().is_none() {
         return Err(WitnessError::Native(format!(
@@ -125,17 +139,31 @@ pub fn calculate_to_file(bin: &Path, input: &Path, out: &Path) -> Result<(), Wit
     })
 }
 
-/// [`run`] with `out` as the output, then the file it wrote read back and checked.
+/// [`run`] with `out` as the output, then the file it wrote read back and checked on the
+/// curve its prime names.
 fn run_into(bin: &Path, input: &Path, out: &Path) -> Result<(), WitnessError> {
     run(bin, input, out)?;
-    let bytes = match std::fs::read(out) {
-        Ok(b) if !b.is_empty() => b,
-        Ok(_) => return Err(no_output(bin)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(no_output(bin)),
-        Err(e) => return Err(WitnessError::io(format!("reading {}", out.display()), e)),
+    let read = || match std::fs::read(out) {
+        Ok(b) if !b.is_empty() => Ok(b),
+        Ok(_) => Err(no_output(bin)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(no_output(bin)),
+        Err(e) => Err(WitnessError::io(format!("reading {}", out.display()), e)),
     };
-    let mut w = Witness::from_bytes(bytes).map_err(|e| malformed(bin, e))?.0;
-    crate::scrub(&mut w);
+    // BN254 first, so a file on neither curve is reported as it always was. `from_bytes`
+    // zeroes the buffer it is given, so the other curve reads the file again.
+    match WitnessOf::<Bn254>::from_bytes(read()?) {
+        Ok(mut w) => crate::scrub(&mut w.0),
+        Err(ZkeyError::WrongCurve {
+            found: Some(CurveId::Bls12_381),
+            ..
+        }) => {
+            let mut w = WitnessOf::<Bls12_381>::from_bytes(read()?)
+                .map_err(|e| malformed(bin, CurveId::Bls12_381, e))?
+                .0;
+            crate::scrub(&mut w);
+        }
+        Err(e) => return Err(malformed(bin, CurveId::Bn254, e)),
+    }
     Ok(())
 }
 
@@ -211,9 +239,9 @@ fn no_output(bin: &Path) -> WitnessError {
     ))
 }
 
-fn malformed(bin: &Path, e: snarkrs_formats::ZkeyError) -> WitnessError {
+fn malformed(bin: &Path, curve: CurveId, e: ZkeyError) -> WitnessError {
     WitnessError::Malformed(format!(
-        "the witness generator {} wrote a file that is not a BN254 witness: {e}",
+        "the witness generator {} wrote a file that is not a {curve} witness: {e}",
         bin.display()
     ))
 }

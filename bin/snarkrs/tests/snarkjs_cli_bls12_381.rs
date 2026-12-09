@@ -210,6 +210,68 @@ fn fullprove_proves_on_every_artifact() {
     }
 }
 
+/// A stand-in for circom's native binary that copies `fixture` to its output.
+#[cfg(unix)]
+fn stand_in(dir: &Path, name: &str, fixture: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join(name);
+    std::fs::write(
+        &bin,
+        format!("#!/bin/sh\ncp '{}' \"$2\"\n", fixture.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join(format!("{name}.dat")), b"").unwrap();
+    bin
+}
+
+/// `wtns calculate` and `groth16 fullprove` take a native binary built with `circom --c -p
+/// bls12381`, here a stand-in writing snarkjs' witness, and refuse a BN254 one by name;
+/// snarkjs verifies the proof.
+#[cfg(unix)]
+#[test]
+fn native_binaries_prove_on_bls12_381() {
+    let js = snarkjs_bin();
+    let Some(art) = artifacts("native_binaries_prove_on_bls12_381")
+        .into_iter()
+        .next()
+    else {
+        return;
+    };
+    let dir = scratch("native");
+    stage(&dir, &art);
+    stand_in(&dir, "circuit", &art.join("circuit.wtns"));
+    for line in [
+        "wtns calculate circuit input.json w.wtns",
+        "g16f input.json circuit circuit.zkey f.json f_public.json",
+        "g16v vkey.json f_public.json f.json",
+    ] {
+        expect(&snarkrs(&dir, line), 0, line);
+    }
+    same_bytes(&dir.join("w.wtns"), &art.join("circuit.wtns"));
+    same_json(&dir.join("f_public.json"), &art.join("public.json"));
+    if let Some(js) = &js {
+        let (code, out) = snarkjs(js, &dir, "g16v vkey.json f_public.json f.json");
+        assert_eq!(code, 0, "{}: snarkjs: {out}", art.display());
+    }
+
+    let bn254 =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts/tiny_mul/circuit.wtns");
+    if bn254.is_file() {
+        stand_in(&dir, "bn", &bn254);
+        let line = "g16f input.json bn circuit.zkey p.json q.json";
+        let o = snarkrs(&dir, line);
+        expect(&o, 1, line);
+        assert!(
+            said(&o).contains("not a BLS12-381 witness: unsupported curve: expected BLS12-381, the file is on BN254"),
+            "{}",
+            said(&o)
+        );
+        assert!(!dir.join("p.json").exists());
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `groth16 verify` takes snarkjs' own proofs, and refuses one with a public signal or a
 /// proof element changed, exit 1 as snarkjs.
 #[test]

@@ -131,12 +131,8 @@ impl CliCurve for Bls12_381 {
         ))
     }
 
-    fn native_witness(_: &Path, _: &Path) -> Result<Vec<Self::ScalarField>, WitnessError> {
-        Err(WitnessError::Unsupported(
-            "a native witness binary is not yet supported on bls12381: snarkrs runs \
-             circom's wasm for it. Pass the circuit.wasm instead"
-                .into(),
-        ))
+    fn native_witness(bin: &Path, input: &Path) -> Result<Vec<Self::ScalarField>, WitnessError> {
+        snarkrs_witness::native::calculate_of::<Bls12_381>(bin, input, None)
     }
 }
 
