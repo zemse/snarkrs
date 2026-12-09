@@ -18,6 +18,7 @@ use snarkrs_msm::{AccelError, GroupFft, KeyScale, MsmBackend};
 use crate::bls::BlsCeremony;
 use crate::ptau::PtauOf;
 use crate::setup::{PointTerm, SlotRange};
+use crate::spill::Spill;
 use crate::transcript::CeremonyRng;
 use crate::write::BinFileWriter;
 use crate::CeremonyError;
@@ -112,12 +113,15 @@ pub trait CeremonyCurve: Curve + Sized {
     /// One prepared section, every block of it: `processSection` of
     /// `powersoftau_preparephase2.js:52-70`, from section `from` into the open-to-be
     /// section `to`.
+    /// A block too big for `spill`'s limit goes through a scratch file
+    /// ([`crate::spill`]).
     fn prepare_section_g1(
         src: &PtauOf<Self>,
         out: &mut BinFileWriter,
         from: u32,
         to: u32,
         fft: &Self::GroupFft<'_>,
+        spill: &Spill,
     ) -> Result<(), CeremonyError>;
     fn prepare_section_g2(
         src: &PtauOf<Self>,
@@ -125,6 +129,7 @@ pub trait CeremonyCurve: Curve + Sized {
         from: u32,
         to: u32,
         fft: &Self::GroupFft<'_>,
+        spill: &Spill,
     ) -> Result<(), CeremonyError>;
 
     /// One output point per accumulator slot of `groth16 setup`: see
@@ -287,8 +292,9 @@ impl CeremonyCurve for Bn254 {
         from: u32,
         to: u32,
         fft: &Self::GroupFft<'_>,
+        spill: &Spill,
     ) -> Result<(), CeremonyError> {
-        crate::prepare::process_section::<snarkrs_field::g1::Config>(src, out, from, to, fft)
+        crate::prepare::process_section::<snarkrs_field::g1::Config>(src, out, from, to, fft, spill)
     }
 
     fn prepare_section_g2(
@@ -297,8 +303,9 @@ impl CeremonyCurve for Bn254 {
         from: u32,
         to: u32,
         fft: &Self::GroupFft<'_>,
+        spill: &Spill,
     ) -> Result<(), CeremonyError> {
-        crate::prepare::process_section::<snarkrs_field::g2::Config>(src, out, from, to, fft)
+        crate::prepare::process_section::<snarkrs_field::g2::Config>(src, out, from, to, fft, spill)
     }
 
     fn compose_g1<B, S>(
@@ -432,8 +439,9 @@ impl CeremonyCurve for Bls12_381 {
         from: u32,
         to: u32,
         fft: &Self::GroupFft<'_>,
+        spill: &Spill,
     ) -> Result<(), CeremonyError> {
-        crate::bls::prepare_section::<crate::G1>(src, out, from, to, fft)
+        crate::bls::prepare_section::<crate::G1>(src, out, from, to, fft, spill)
     }
 
     fn prepare_section_g2(
@@ -442,8 +450,9 @@ impl CeremonyCurve for Bls12_381 {
         from: u32,
         to: u32,
         fft: &Self::GroupFft<'_>,
+        spill: &Spill,
     ) -> Result<(), CeremonyError> {
-        crate::bls::prepare_section::<crate::G2>(src, out, from, to, fft)
+        crate::bls::prepare_section::<crate::G2>(src, out, from, to, fft, spill)
     }
 
     fn compose_g1<B, S>(

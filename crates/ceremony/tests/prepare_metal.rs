@@ -46,8 +46,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+use snarkrs_ceremony::spill::{RamPolicy, Spill};
 use snarkrs_ceremony::{phase1, prepare, CpuGroupFft, CpuKeyScale};
-use snarkrs_field::{AffineRepr, G1Affine};
+use snarkrs_field::{AffineRepr, Bn254, G1Affine};
 use snarkrs_metal::MetalGroupFft;
 
 fn tmp_dir(test: &str) -> PathBuf {
@@ -181,6 +182,27 @@ fn prepare_is_byte_identical_across_backends() {
             compare(&dir, name, label, ptau, &fft);
         }
     }
+}
+
+/// The out-of-core transform with its sub-transforms on the device: a limit of 64 KiB
+/// spills every block from 2^8 of a power-10 file, whose columns and rows of 2^4 to 2^6
+/// reach the device at `min_block` 1, and the bytes must be the CPU's in-RAM ones.
+#[test]
+fn a_spilled_prepare_on_the_device_is_the_cpus_bytes() {
+    let dir = tmp_dir("spill");
+    let Some(fft) = metal(Some(1), None) else {
+        return;
+    };
+    let (_, ptau) = inputs(&dir).swap_remove(1);
+    let cpu = dir.join("cpu.ptau");
+    let gpu = dir.join("spilled.metal.ptau");
+    prepare::prepare_phase2(&ptau, &cpu, &CpuGroupFft).unwrap();
+    let spill = Spill {
+        policy: RamPolicy::Limit(64 << 10),
+        dir: None,
+    };
+    prepare::prepare_phase2_with::<Bn254>(&ptau, &gpu, &fft, &spill).unwrap();
+    assert_same_bytes("spilled prepare on metal", &cpu, &gpu);
 }
 
 /// The two powers the milestone is actually about, and the reason they are not in the

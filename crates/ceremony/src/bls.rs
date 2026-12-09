@@ -35,9 +35,11 @@ use snarkrs_msm::AccelError;
 
 use crate::ptau::{PtauOf, S_TAU_G1};
 use crate::setup::{PointTerm, SlotRange, MULTIEXP_MIN_TERMS};
+use crate::spill::{self, Source, Spill, SpillGroup};
 use crate::write::BinFileWriter;
 use crate::{CeremonyError, Group};
 use std::ops::Range;
+use std::path::Path;
 
 /// The CPU engine of BLS12-381, behind all three seams of [`crate::CeremonyCurve`]. Its
 /// thresholds are the defaults, so the ceremony never sends it anything and runs this
@@ -304,13 +306,17 @@ fn prev_power_of_two(x: usize) -> usize {
 /// the prime-order subgroup. Decimation in time over a bit-reversed input, the `1/n` riding
 /// on the last pass. On G1 the passes go in pairs through [`mix_pass4`]; an odd count
 /// leaves the first, which multiplies nothing, on its own.
-fn ifft<P: BatchCurve>(a: &mut [Pt<P::F>], w_inv: Fr, size_inv: Fr) {
-    let n = a.len();
+///
+/// `a` may hold several blocks of `n`, each transformed on its own in one set of passes
+/// over all of them: a pass's groups are at most `n` long and never cross a block, and the
+/// passes batch over the whole of `a` however short the blocks, which the out-of-core
+/// transform's columns are.
+pub(crate) fn ifft<P: BatchCurve>(a: &mut [Pt<P::F>], n: usize, w_inv: Fr, size_inv: Fr) {
     if n <= 1 {
         return;
     }
     let bits = n.trailing_zeros() as usize;
-    bit_reverse(a);
+    a.par_chunks_mut(n).for_each(bit_reverse);
     // `roots[e]` is the inverse primitive `2^e`-th root.
     let mut roots = vec![Fr::one(); bits + 1];
     roots[bits] = w_inv;
@@ -674,11 +680,16 @@ fn transform<P: BlsAccelGroup>(
 
 /// The CPU's transform of a power-of-two block whose points are all in the subgroup.
 fn cpu_transform<P: BatchCurve>(points: &[Affine<P>]) -> Vec<Affine<P>> {
-    let n = points.len();
-    let domain = DomainOf::<Bls12_381>::new(n).expect("a block of at most 2^32");
     let mut a: Vec<Pt<P::F>> = points.par_iter().map(raw::<P>).collect();
-    ifft::<P>(&mut a, domain.group_gen_inv(), domain.size_inv());
+    cpu_ifft::<P>(&mut a);
     a.par_iter().map(|p| P::affine(*p)).collect()
+}
+
+/// The CPU's transform in place on a power-of-two block already in [`Pt`], every point in
+/// the subgroup.
+fn cpu_ifft<P: BatchCurve>(a: &mut [Pt<P::F>]) {
+    let domain = DomainOf::<Bls12_381>::new(a.len()).expect("a block of at most 2^32");
+    ifft::<P>(a, a.len(), domain.group_gen_inv(), domain.size_inv());
 }
 
 /// In-place inverse FFT over G1, projective in and out: `zkey export bellman` and `zkey
@@ -698,33 +709,86 @@ pub fn group_ifft_g1(a: &mut [G1Projective]) -> Result<(), CeremonyError> {
 /// `processSection` of `prepare phase2` for one pair of sections: one block per power,
 /// ascending, and one extra block for section 2, whose last input is the point at infinity.
 ///
-/// Every block's input is a prefix of the section, so the section is read and checked
-/// against the subgroup once, the check's fixed cost (a subgroup test per subset sum) not
-/// paid again for each of the small blocks.
+/// Every block's input is a prefix of the section. The section is checked against the
+/// subgroup once, a chunk at a time, the check's fixed cost (a subgroup test per subset
+/// sum) not paid again for each of the small blocks, and each block is then decoded from
+/// the mapping as it comes, so the resident set is the block being transformed rather than
+/// the whole section beside it.
 ///
 /// The blocks below `fft`'s [`BlsGroupFft::min_block`] are the CPU's, side by side up to
-/// [`CONCURRENT_MAX`]; the rest go to `fft` one at a time.
+/// [`CONCURRENT_MAX`]; the rest go to `fft` one at a time. A block too big for `spill`'s
+/// limit goes through a scratch file ([`crate::spill`]) after them, unless a point is
+/// outside the subgroup: the literal transform that takes those has no out-of-core form.
 pub fn prepare_section<G>(
     src: &PtauOf<Bls12_381>,
     out: &mut BinFileWriter,
     from: u32,
     to: u32,
     fft: &dyn BlsGroupFft,
+    spill: &Spill,
 ) -> Result<(), CeremonyError>
 where
     G: Group<Bls12_381>,
     G::Config: BlsAccelGroup,
 {
     let power = src.header().power;
-    let last = if from == S_TAU_G1 { power + 1 } else { power };
-    if last > Fr::TWO_ADICITY {
-        return Err(CeremonyError::CircuitTooBig(last));
+    let top = if from == S_TAU_G1 { power + 1 } else { power };
+    if top > Fr::TWO_ADICITY {
+        return Err(CeremonyError::CircuitTooBig(top));
     }
-    let top = 1usize << last;
-    let mut points = src.points::<G>(from, 0, if last > power { top - 1 } else { top })?;
-    let in_subgroup = first_outside(&points).is_none();
-    points.resize(top, Affine::identity());
+    let have = if top > power {
+        (1usize << top) - 1
+    } else {
+        1 << top
+    };
+    let in_subgroup = section_in_subgroup::<G>(src, from, have)?;
+    let blocks = Blocks::<G> {
+        src,
+        from,
+        have,
+        in_subgroup,
+        group: std::marker::PhantomData,
+    };
+    let limit = spill.policy.limit().filter(|_| in_subgroup);
+    let fits = |p: usize| p < 2 || limit.is_none_or(|l| in_ram_bytes::<G>(1 << p) <= l);
+    let last = (0..=top)
+        .take_while(|&p| fits(p as usize))
+        .last()
+        .unwrap_or(0);
     out.start_section(to)?;
+    in_ram_blocks(&blocks, out, last as usize, fft, &fits)?;
+    for p in last + 1..=top {
+        let budget = limit.expect("a block past the gate means a limit");
+        blocks.spill(out, p as usize, fft, budget, &spill.dir_for(out.path()))?;
+    }
+    out.end_section()
+}
+
+/// Bytes the in-RAM path holds for a block of `points`: the block in [`Pt`], and the
+/// affine chunk [`Blocks::write_cpu`] converts through.
+fn in_ram_bytes<G>(points: usize) -> u64
+where
+    G: Group<Bls12_381>,
+    G::Config: BlsAccelGroup,
+{
+    let pt = size_of::<Pt<<G::Config as BlsCurve>::F>>();
+    let chunk = points.min(SECTION_CHUNK);
+    (points * pt + chunk * (size_of::<Affine<G::Config>>() + G::SG)) as u64
+}
+
+/// [`prepare_section`]'s blocks `0..=last`, the ones the gate keeps in RAM.
+fn in_ram_blocks<G>(
+    blocks: &Blocks<'_, G>,
+    out: &mut BinFileWriter,
+    last: usize,
+    fft: &dyn BlsGroupFft,
+    fits: &(dyn Fn(usize) -> bool + Sync),
+) -> Result<(), CeremonyError>
+where
+    G: Group<Bls12_381>,
+    G::Config: BlsAccelGroup,
+{
+    let last = last as u32;
     let split = cpu_blocks(
         last as usize,
         fft.min_block(),
@@ -733,13 +797,16 @@ where
     // The CPU's blocks up to CONCURRENT_MAX run side by side, so the passes of the small
     // ones fill the threads a large one leaves idle at its pass barriers; the larger ones
     // have threads enough alone and go one at a time, keeping the resident set near the top
-    // block's. The engine's run beside them, one at a time.
-    let together = split.min(CONCURRENT_MAX.trailing_zeros() as usize + 1);
+    // block's. The engine's run beside them, one at a time. Side by side they are resident
+    // together, about twice the largest, so that has to fit too.
+    let together = split
+        .min(CONCURRENT_MAX.trailing_zeros() as usize + 1)
+        .min((0..=last as usize).take_while(|&p| fits(p + 1)).count());
     let cpu = &BlsCeremony;
     let host = || -> Result<Vec<Vec<Affine<G::Config>>>, CeremonyError> {
         (0..together)
             .into_par_iter()
-            .map(|p| transform::<G::Config>(cpu, &points[..1usize << p], in_subgroup))
+            .map(|p| blocks.transform(cpu, p))
             .collect()
     };
     if split > last as usize {
@@ -749,35 +816,224 @@ where
             G::write_slice(out, &block)?;
         }
         for p in together..=last as usize {
-            let block = transform::<G::Config>(cpu, &points[..1usize << p], in_subgroup)?;
-            G::write_slice(out, &block)?;
+            blocks.write_cpu(out, p)?;
         }
-        return out.end_section();
+        return Ok(());
     }
     // The engine's blocks, one at a time, beside the CPU's; both held until the CPU's are
     // written, which with a device's share is the top two or three blocks.
     let (small, device) = rayon::join(
         || -> Result<Vec<Vec<Affine<G::Config>>>, CeremonyError> {
-            let mut blocks = host()?;
+            let mut out = host()?;
             for p in together..split {
-                blocks.push(transform::<G::Config>(
-                    cpu,
-                    &points[..1usize << p],
-                    in_subgroup,
-                )?);
+                out.push(blocks.transform(cpu, p)?);
             }
-            Ok(blocks)
+            Ok(out)
         },
         || -> Result<Vec<Vec<Affine<G::Config>>>, CeremonyError> {
             (split..=last as usize)
-                .map(|p| transform::<G::Config>(fft, &points[..1usize << p], in_subgroup))
+                .map(|p| blocks.transform(fft, p))
                 .collect()
         },
     );
     for block in small?.into_iter().chain(device?) {
         G::write_slice(out, &block)?;
     }
-    out.end_section()
+    Ok(())
+}
+
+/// Points per chunk of [`section_in_subgroup`] and of [`Blocks::write_cpu`]'s output.
+const SECTION_CHUNK: usize = 1 << 16;
+
+/// Whether the first `have` points of section `from` are all in the prime-order subgroup,
+/// checked a chunk at a time so the section is never decoded whole.
+fn section_in_subgroup<G>(
+    src: &PtauOf<Bls12_381>,
+    from: u32,
+    have: usize,
+) -> Result<bool, CeremonyError>
+where
+    G: Group<Bls12_381>,
+    G::Config: BlsAccelGroup,
+{
+    let chunk = SECTION_CHUNK * 16;
+    for start in (0..have).step_by(chunk) {
+        let points = src.points::<G>(from, start, chunk.min(have - start))?;
+        if first_outside(&points).is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A section's blocks, each decoded from the mapping when it is wanted: block `p` is the
+/// first `2^p` points, the one past `have` the point at infinity.
+struct Blocks<'a, G: Group<Bls12_381>> {
+    src: &'a PtauOf<Bls12_381>,
+    from: u32,
+    have: usize,
+    in_subgroup: bool,
+    group: std::marker::PhantomData<G>,
+}
+
+impl<G> Blocks<'_, G>
+where
+    G: Group<Bls12_381>,
+    G::Config: BlsAccelGroup,
+{
+    /// Block `p` in affine.
+    fn input(&self, p: usize) -> Result<Vec<Affine<G::Config>>, CeremonyError> {
+        let n = 1usize << p;
+        let mut points = self.src.points::<G>(self.from, 0, n.min(self.have))?;
+        points.resize(n, Affine::identity());
+        Ok(points)
+    }
+
+    /// Block `p` straight into [`Pt`], without the affine copy.
+    fn work(&self, p: usize) -> Result<Vec<Pt<<G::Config as BlsCurve>::F>>, CeremonyError> {
+        let n = 1usize << p;
+        let have = n.min(self.have);
+        let bytes = self.src.section_elements(self.from, G::SG, 0, have)?;
+        let mut a = vec![None; n];
+        a[..have]
+            .par_chunks_mut(SECTION_CHUNK / 16)
+            .zip(bytes.par_chunks(SECTION_CHUNK / 16 * G::SG))
+            .try_for_each(|(out, bytes)| -> Result<(), CeremonyError> {
+                for (o, b) in out.iter_mut().zip(bytes.chunks_exact(G::SG)) {
+                    *o = raw::<G::Config>(&G::decode_lem(b)?);
+                }
+                Ok(())
+            })?;
+        Ok(a)
+    }
+
+    /// Block `p` transformed on `fft`, as [`transform`] would from its input.
+    fn transform(
+        &self,
+        fft: &dyn BlsGroupFft,
+        p: usize,
+    ) -> Result<Vec<Affine<G::Config>>, CeremonyError> {
+        if self.in_subgroup && (1usize << p) < fft.min_block() {
+            let mut a = self.work(p)?;
+            cpu_ifft::<G::Config>(&mut a);
+            return Ok(a.par_iter().map(|p| G::Config::affine(*p)).collect());
+        }
+        transform::<G::Config>(fft, &self.input(p)?, self.in_subgroup)
+    }
+
+    /// Block `p` through [`spill::ifft`], sub-transforms on `fft` from its crossover up,
+    /// with `budget` bytes of RAM and its scratch in `dir`.
+    fn spill(
+        &self,
+        out: &mut BinFileWriter,
+        p: usize,
+        fft: &dyn BlsGroupFft,
+        budget: u64,
+        dir: &Path,
+    ) -> Result<(), CeremonyError> {
+        let n = 1usize << p;
+        let bytes = self
+            .src
+            .section_elements(self.from, G::SG, 0, n.min(self.have))?;
+        eprintln!(
+            "prepare: section {}'s block of 2^{p} points needs {} MiB in RAM against a \
+             limit of {} MiB; transforming it through a scratch file in {}",
+            self.from,
+            in_ram_bytes::<G>(n) >> 20,
+            budget >> 20,
+            dir.display()
+        );
+        let g = BlsSpill::<G> {
+            fft,
+            group: std::marker::PhantomData,
+        };
+        out.write_region((n * G::SG) as u64, |region| {
+            spill::ifft(&g, n, &Source::Mapped(bytes), region, 0, budget, dir)
+        })
+    }
+
+    /// Block `p` transformed on the CPU and written, converted to affine a chunk at a
+    /// time.
+    fn write_cpu(&self, out: &mut BinFileWriter, p: usize) -> Result<(), CeremonyError> {
+        if !self.in_subgroup {
+            return G::write_slice(out, &self.transform(&BlsCeremony, p)?);
+        }
+        let mut a = self.work(p)?;
+        cpu_ifft::<G::Config>(&mut a);
+        for chunk in a.chunks(SECTION_CHUNK) {
+            let block: Vec<_> = chunk.par_iter().map(|p| G::Config::affine(*p)).collect();
+            G::write_slice(out, &block)?;
+        }
+        Ok(())
+    }
+}
+
+/// [`spill::SpillGroup`] for BLS12-381's groups: the sub-transforms on `fft` from its
+/// crossover up, on the CPU side by side below it. Every point is in the subgroup, which
+/// the gate made sure of.
+struct BlsSpill<'a, G> {
+    fft: &'a dyn BlsGroupFft,
+    group: std::marker::PhantomData<G>,
+}
+
+impl<G> SpillGroup for BlsSpill<'_, G>
+where
+    G: Group<Bls12_381>,
+    G::Config: BlsAccelGroup,
+{
+    type W = Pt<<G::Config as BlsCurve>::F>;
+    type F = Fr;
+    const SG: usize = G::SG;
+
+    fn decode(&self, b: &[u8]) -> Result<Self::W, CeremonyError> {
+        Ok(raw::<G::Config>(&G::decode_lem(b)?))
+    }
+
+    fn encode(&self, ws: &[Self::W], out: &mut [u8]) {
+        for (p, o) in ws.iter().zip(out.chunks_exact_mut(G::SG)) {
+            G::encode_lem(&G::Config::affine(*p), o);
+        }
+    }
+
+    fn ifft_each(&self, a: &mut [Self::W], n: usize) -> Result<(), CeremonyError> {
+        if n >= self.fft.min_block() {
+            for b in a.chunks_mut(n) {
+                let points: Vec<_> = b.par_iter().map(|p| G::Config::affine(*p)).collect();
+                let done = G::Config::accel_lagrange(self.fft, &points)?;
+                b.par_iter_mut()
+                    .zip(done.par_iter())
+                    .for_each(|(o, p)| *o = raw::<G::Config>(p));
+            }
+            return Ok(());
+        }
+        let domain = DomainOf::<Bls12_381>::new(n).expect("a block of at most 2^32");
+        ifft::<G::Config>(a, n, domain.group_gen_inv(), domain.size_inv());
+        Ok(())
+    }
+
+    fn root_inv(&self, n: usize) -> Fr {
+        DomainOf::<Bls12_381>::new(n)
+            .expect("a block of at most 2^32")
+            .group_gen_inv()
+    }
+
+    fn scale_powers(&self, ws: &mut [Self::W], base: Fr, first: u64) {
+        ws.par_chunks_mut(KEY_TASK).enumerate().for_each_init(
+            BatchState::default,
+            |st, (c, chunk)| {
+                let mut t = base.pow([first + (c * KEY_TASK) as u64]);
+                let ks: Vec<Fr> = (0..chunk.len())
+                    .map(|_| {
+                        let k = t;
+                        t *= base;
+                        k
+                    })
+                    .collect();
+                let input = chunk.to_vec();
+                batch::mul_batch_in::<G::Config>(st, &input, &ks, chunk);
+            },
+        );
+    }
 }
 
 /// How many of a section's blocks, `2^0 .. 2^last`, the CPU transforms: every one below

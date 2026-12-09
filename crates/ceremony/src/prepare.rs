@@ -73,8 +73,10 @@ use crate::ptau::{
     S_LAGRANGE_ALPHA_TAU_G1, S_LAGRANGE_BETA_TAU_G1, S_LAGRANGE_TAU_G1, S_LAGRANGE_TAU_G2,
     S_TAU_G1, S_TAU_G2,
 };
-use crate::write::BinFileWriter;
-use crate::{ptau, CeremonyCurve, CeremonyError};
+use crate::spill::{self, Scratch, Source, Spill, SpillGroup};
+use crate::write::{BinFileWriter, Region};
+use crate::{ptau, CeremonyCurve, CeremonyError, SG1, SG2};
+use snarkrs_formats::{binfile, ZkeyError};
 
 /// `createBinFile(newPTauFilename, "ptau", 1, 11)` (`powersoftau_preparephase2.js:29`).
 /// Not `PTAU_MAX_VERSION`: that is the highest version this crate will *read*.
@@ -152,6 +154,12 @@ pub trait PrepareCurve: RawCurve<RF: GlvField> {
     /// group. Carried here so [`process_section`] is one function rather than a pair.
     fn read_points(src: &Ptau, id: u32, n: usize) -> Result<Vec<Affine<Self>>, CeremonyError>;
     fn write_block(out: &mut BinFileWriter, block: &[Affine<Self>]) -> Result<(), CeremonyError>;
+    /// Bytes of one point on disk.
+    const SG: usize;
+    /// One point from its bytes on disk, for the blocks decoded straight into [`Xyzz`].
+    fn decode(b: &[u8]) -> Result<Affine<Self>, ZkeyError>;
+    /// One point into its bytes on disk.
+    fn encode(p: &Affine<Self>, out: &mut [u8]);
 }
 
 impl PrepareCurve for snarkrs_field::g1::Config {
@@ -174,6 +182,13 @@ impl PrepareCurve for snarkrs_field::g1::Config {
     fn write_block(out: &mut BinFileWriter, block: &[G1Affine]) -> Result<(), CeremonyError> {
         out.write_g1_slice(block)
     }
+    const SG: usize = SG1;
+    fn decode(b: &[u8]) -> Result<G1Affine, ZkeyError> {
+        binfile::g1(b)
+    }
+    fn encode(p: &G1Affine, out: &mut [u8]) {
+        out.copy_from_slice(&crate::write::g1_lem(p));
+    }
 }
 
 impl PrepareCurve for snarkrs_field::g2::Config {
@@ -195,6 +210,13 @@ impl PrepareCurve for snarkrs_field::g2::Config {
     }
     fn write_block(out: &mut BinFileWriter, block: &[G2Affine]) -> Result<(), CeremonyError> {
         out.write_g2_slice(block)
+    }
+    const SG: usize = SG2;
+    fn decode(b: &[u8]) -> Result<G2Affine, ZkeyError> {
+        binfile::g2(b)
+    }
+    fn encode(p: &G2Affine, out: &mut [u8]) {
+        out.copy_from_slice(&crate::write::g2_lem(p));
     }
 }
 
@@ -644,11 +666,20 @@ fn butterflies4<F: GlvField>(
 /// function taking one slice: every pass is here and nothing else is.
 pub(crate) fn ifft<F: GlvField>(a: &mut [Xyzz<F>]) {
     let n = a.len();
+    ifft_each(a, n)
+}
+
+/// [`ifft`] of every block of `n` in `a`, in place, as one set of passes over all of `a`.
+/// A pass's groups are at most `n` long and `n` divides every block's start, so no group
+/// crosses from one block into the next, and the passes batch over the whole of `a` however
+/// short the blocks are: the out-of-core transform's columns are 2^10 or so, and alone each
+/// would take a pass's batched ladder down to a few hundred points.
+pub(crate) fn ifft_each<F: GlvField>(a: &mut [Xyzz<F>], n: usize) {
     if n <= 1 {
         return;
     }
     let bits = n.trailing_zeros();
-    bit_reverse(a, bits);
+    a.par_chunks_mut(n).for_each(|b| bit_reverse(b, bits));
     let roots = root_table(bits);
     // `fftFinal` plus the inverse reassembly: scale by `1/n` and reverse everything but
     // element 0. See the module doc for why splitting these apart produces an answer that
@@ -673,7 +704,7 @@ pub(crate) fn ifft<F: GlvField>(a: &mut [Xyzz<F>]) {
         }
         exp += 2;
     }
-    a[1..].reverse();
+    a.par_chunks_mut(n).for_each(|b| b[1..].reverse());
 }
 
 /// One block, to the backend or to the CPU.
@@ -710,18 +741,24 @@ fn ifft_block<P: PrepareCurve>(
 /// `bits == TWO_ADICITY + 1` gate that puts this on the real path.
 fn lagrange_split<F: GlvField>(a: &mut [Xyzz<F>]) {
     let m = a.len() / 2;
+    let (t0, t1) = a.split_at_mut(m);
+    lagrange_split_at(t0, t1, 0, m);
+}
+
+/// [`lagrange_split`] over `t0[i] = a[first + i]` and `t1[i] = a[m + first + i]` of a block
+/// of `2m`, for a block split a chunk at a time.
+fn lagrange_split_at<F: GlvField>(t0: &mut [Xyzz<F>], t1: &mut [Xyzz<F>], first: usize, m: usize) {
     let shift_to_m = shift().pow([m as u64]);
     let s_const = (Fr::one() - shift_to_m)
         .inverse()
         .expect("shift^m is not 1 at m = 2^k for k <= TWO_ADICITY");
     let shift_inv = shift().inverse().expect("shift is nonzero");
 
-    let (t0, t1) = a.split_at_mut(m);
     t0.par_chunks_mut(BUTTERFLIES_PER_TASK)
         .zip(t1.par_chunks_mut(BUTTERFLIES_PER_TASK))
         .enumerate()
         .for_each(|(c, (t0, t1))| {
-            let mut w = s_const * shift_inv.pow([(c * BUTTERFLIES_PER_TASK) as u64]);
+            let mut w = s_const * shift_inv.pow([(first + c * BUTTERFLIES_PER_TASK) as u64]);
             for (x, y) in t0.iter_mut().zip(t1.iter_mut()) {
                 let mut u = *y;
                 u.add_assign(&negated(&point_times_fr(x, &shift_to_m)));
@@ -751,10 +788,21 @@ fn lagrange_evaluations<P: PrepareCurve>(
     }
 
     let mut a: Vec<Xyzz<P::RF>> = points.par_iter().map(xyzz_from_affine::<P>).collect();
-    if bits <= Fr::TWO_ADICITY {
-        ifft_block::<P>(fft, &mut a)?;
+    lagrange_in_place::<P>(fft, &mut a)?;
+    Ok(batch_to_affine::<P>(&a))
+}
+
+/// [`lagrange_evaluations`] on a block already in [`Xyzz`], in place. The length has been
+/// checked.
+fn lagrange_in_place<P: PrepareCurve>(
+    fft: &dyn GroupFft,
+    a: &mut [Xyzz<P::RF>],
+) -> Result<(), CeremonyError> {
+    let n = a.len();
+    if n.trailing_zeros() <= Fr::TWO_ADICITY {
+        ifft_block::<P>(fft, a)?;
     } else {
-        lagrange_split(&mut a);
+        lagrange_split(a);
         let (t0, t1) = a.split_at_mut(n / 2);
         // Serial rather than `rayon::join`, because the two halves would otherwise submit
         // to the same device at once. This branch needs `bits == TWO_ADICITY + 1` and no
@@ -762,7 +810,7 @@ fn lagrange_evaluations<P: PrepareCurve>(
         ifft_block::<P>(fft, t0)?;
         ifft_block::<P>(fft, t1)?;
     }
-    Ok(batch_to_affine::<P>(&a))
+    Ok(())
 }
 
 #[inline]
@@ -873,14 +921,25 @@ pub fn prepare_phase2(
     prepare_phase2_of::<snarkrs_field::Bn254>(ptau_in, ptau_out, fft)
 }
 
-/// [`prepare_phase2`] on `C`.
+/// [`prepare_phase2`] on `C`, holding what [`Spill::from_env`] allows in RAM.
 pub fn prepare_phase2_of<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     fft: &C::GroupFft<'_>,
 ) -> Result<(), CeremonyError> {
+    prepare_phase2_with::<C>(ptau_in, ptau_out, fft, &Spill::from_env())
+}
+
+/// [`prepare_phase2_of`], a block that would not fit `spill`'s limit in RAM transformed
+/// through a scratch file instead ([`crate::spill`]). The bytes are the same either way.
+pub fn prepare_phase2_with<C: CeremonyCurve>(
+    ptau_in: &Path,
+    ptau_out: &Path,
+    fft: &C::GroupFft<'_>,
+    spill: &Spill,
+) -> Result<(), CeremonyError> {
     crate::write::staged(ptau_out, |stage| {
-        prepare_phase2_inner::<C>(ptau_in, stage, fft)
+        prepare_phase2_inner::<C>(ptau_in, stage, fft, spill)
     })
 }
 
@@ -888,6 +947,7 @@ fn prepare_phase2_inner<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     fft: &C::GroupFft<'_>,
+    spill: &Spill,
 ) -> Result<(), CeremonyError> {
     let src = PtauOf::<C>::open(ptau_in)?;
     let power = src.header().power;
@@ -917,10 +977,24 @@ fn prepare_phase2_inner<C: CeremonyCurve>(
         out.write_section_verbatim(*id, src.section(*id)?)?;
     }
 
-    C::prepare_section_g1(&src, &mut out, S_TAU_G1, S_LAGRANGE_TAU_G1, fft)?;
-    C::prepare_section_g2(&src, &mut out, S_TAU_G2, S_LAGRANGE_TAU_G2, fft)?;
-    C::prepare_section_g1(&src, &mut out, S_ALPHA_TAU_G1, S_LAGRANGE_ALPHA_TAU_G1, fft)?;
-    C::prepare_section_g1(&src, &mut out, S_BETA_TAU_G1, S_LAGRANGE_BETA_TAU_G1, fft)?;
+    C::prepare_section_g1(&src, &mut out, S_TAU_G1, S_LAGRANGE_TAU_G1, fft, spill)?;
+    C::prepare_section_g2(&src, &mut out, S_TAU_G2, S_LAGRANGE_TAU_G2, fft, spill)?;
+    C::prepare_section_g1(
+        &src,
+        &mut out,
+        S_ALPHA_TAU_G1,
+        S_LAGRANGE_ALPHA_TAU_G1,
+        fft,
+        spill,
+    )?;
+    C::prepare_section_g1(
+        &src,
+        &mut out,
+        S_BETA_TAU_G1,
+        S_LAGRANGE_BETA_TAU_G1,
+        fft,
+        spill,
+    )?;
 
     out.finish()
 }
@@ -945,6 +1019,54 @@ fn block_input<P: PrepareCurve>(
     }
 }
 
+/// [`block_input`] decoded straight into [`Xyzz`] from the mapping, so the block is held once
+/// rather than as an affine copy beside the working one.
+fn block_work<P: PrepareCurve>(
+    src: &Ptau,
+    from: u32,
+    p: u32,
+    power: u32,
+) -> Result<Vec<Xyzz<P::RF>>, CeremonyError> {
+    let n = 1usize << p;
+    let have = if p <= power { n } else { n - 1 };
+    let bytes = src.section_elements(from, P::SG, 0, have)?;
+    let mut a = vec![Xyzz::ZERO; n];
+    decode_into::<P>(bytes, &mut a[..have])?;
+    Ok(a)
+}
+
+/// Points per decode task of [`decode_into`].
+const DECODE_TASK: usize = 1 << 12;
+
+/// `out[i]` from the `i`-th record of `bytes`.
+pub(crate) fn decode_into<P: PrepareCurve>(
+    bytes: &[u8],
+    out: &mut [Xyzz<P::RF>],
+) -> Result<(), CeremonyError> {
+    out.par_chunks_mut(DECODE_TASK)
+        .zip(bytes.par_chunks(DECODE_TASK * P::SG))
+        .try_for_each(|(out, bytes)| {
+            for (o, b) in out.iter_mut().zip(bytes.chunks_exact(P::SG)) {
+                *o = xyzz_from_affine::<P>(&P::decode(b)?);
+            }
+            Ok(())
+        })
+}
+
+/// Points per [`write_work`] conversion: the affine copy is this much, not the block.
+const WRITE_CHUNK: usize = 1 << 16;
+
+/// A transformed block into the open section, converted to affine a chunk at a time.
+fn write_work<P: PrepareCurve>(
+    out: &mut BinFileWriter,
+    a: &[Xyzz<P::RF>],
+) -> Result<(), CeremonyError> {
+    for chunk in a.chunks(WRITE_CHUNK) {
+        P::write_block(out, &batch_to_affine::<P>(chunk))?;
+    }
+    Ok(())
+}
+
 /// `processSection` for one pair (`powersoftau_preparephase2.js:52-70`).
 ///
 /// One block per power, ascending, and one extra block for section 2. Blocks above
@@ -965,16 +1087,25 @@ pub(crate) fn process_section<P: PrepareCurve>(
     from: u32,
     to: u32,
     fft: &dyn GroupFft,
+    spill: &Spill,
 ) -> Result<(), CeremonyError> {
     let power = src.header().power;
-    let last = if from == S_TAU_G1 { power + 1 } else { power };
+    let top = if from == S_TAU_G1 { power + 1 } else { power };
+    // The blocks the gate keeps in RAM, a prefix since the estimate grows with the block;
+    // the ones past `last` go through the scratch file.
+    let limit = spill.policy.limit();
+    let fits = |p: u32| p < 2 || limit.is_none_or(|l| in_ram_bytes::<P>(1 << p) <= l);
+    let last = (0..=top).take_while(|&p| fits(p)).last().unwrap_or(0);
     let small = (0..=last)
         .take_while(|&p| (1usize << p) < fft.min_block())
         .count() as u32;
     // Backend blocks up to [`COSCHEDULE_MAX`] go to the backend in one call, so a device
-    // can co-dispatch their passes instead of running each under-filled block alone.
+    // can co-dispatch their passes instead of running each under-filled block alone. They
+    // are resident together, about twice the largest, so that has to fit too. A backend
+    // with no crossover is the CPU, whose `ifft_many` runs them one at a time anyway, so
+    // it takes them one at a time and holds one.
     let batched = (small..=last)
-        .take_while(|&p| (1usize << p) <= COSCHEDULE_MAX)
+        .take_while(|&p| fft.min_block() > 1 && (1usize << p) <= COSCHEDULE_MAX && fits(p + 1))
         .count() as u32;
     out.start_section(to)?;
     std::thread::scope(|s| -> Result<(), CeremonyError> {
@@ -991,23 +1122,19 @@ pub(crate) fn process_section<P: PrepareCurve>(
 
         if batched > 0 {
             let mut works: Vec<Vec<Xyzz<P::RF>>> = (small..small + batched)
-                .map(|p| -> Result<Vec<Xyzz<P::RF>>, CeremonyError> {
-                    Ok(block_input::<P>(src, from, p, power)?
-                        .par_iter()
-                        .map(xyzz_from_affine::<P>)
-                        .collect())
-                })
+                .map(|p| block_work::<P>(src, from, p, power))
                 .collect::<Result<_, _>>()?;
             let mut refs: Vec<&mut [Xyzz<P::RF>]> =
                 works.iter_mut().map(|w| w.as_mut_slice()).collect();
             P::ifft_many(fft, &mut refs)?;
             for w in &works {
-                emit_block::<P>(&mut cpu, &mut held, out, batch_to_affine::<P>(w))?;
+                emit_block::<P>(&mut cpu, &mut held, out, w)?;
             }
         }
         for p in small + batched..=last {
-            let block = lagrange_evaluations::<P>(&block_input::<P>(src, from, p, power)?, fft)?;
-            emit_block::<P>(&mut cpu, &mut held, out, block)?;
+            let mut a = block_work::<P>(src, from, p, power)?;
+            lagrange_in_place::<P>(fft, &mut a)?;
+            emit_block::<P>(&mut cpu, &mut held, out, &a)?;
         }
         if let Some(h) = cpu.take() {
             for b in h.join().expect("cpu ifft worker panicked")? {
@@ -1019,11 +1146,185 @@ pub(crate) fn process_section<P: PrepareCurve>(
         }
         Ok(())
     })?;
+    for p in last + 1..=top {
+        let budget = limit.expect("a block past the gate means a limit");
+        spill_block::<P>(
+            src,
+            out,
+            from,
+            p,
+            power,
+            fft,
+            budget,
+            &spill.dir_for(out.path()),
+        )?;
+    }
     out.end_section()
 }
 
-/// Write one backend block, or hold it while the sub-crossover worker still owes the
-/// blocks that precede it in the file.
+/// Bytes the in-RAM path holds for a block of `points`: the block in [`Xyzz`], and the
+/// affine chunk [`write_work`] converts through.
+fn in_ram_bytes<P: PrepareCurve>(points: usize) -> u64 {
+    let chunk = points.min(WRITE_CHUNK);
+    (points * size_of::<Xyzz<P::RF>>() + chunk * (size_of::<Affine<P>>() + P::SG)) as u64
+}
+
+/// [`spill::SpillGroup`] for BN254's groups: the sub-transforms on `fft` from its crossover
+/// up when it has one, on the CPU side by side otherwise.
+struct BnSpill<'a, P> {
+    fft: &'a dyn GroupFft,
+    group: std::marker::PhantomData<P>,
+}
+
+/// Points per task of [`BnSpill::scale_powers`], also its ladder batch.
+const SCALE_TASK: usize = 1024;
+
+impl<P: PrepareCurve> SpillGroup for BnSpill<'_, P> {
+    type W = Xyzz<P::RF>;
+    type F = Fr;
+    const SG: usize = P::SG;
+
+    fn decode(&self, b: &[u8]) -> Result<Self::W, CeremonyError> {
+        Ok(xyzz_from_affine::<P>(&P::decode(b)?))
+    }
+
+    fn encode(&self, ws: &[Self::W], out: &mut [u8]) {
+        let mut affine = vec![Affine::<P>::identity(); ws.len()];
+        batch_to_affine_serial::<P>(ws, &mut affine);
+        for (p, o) in affine.iter().zip(out.chunks_exact_mut(P::SG)) {
+            P::encode(p, o);
+        }
+    }
+
+    fn ifft_each(&self, a: &mut [Self::W], n: usize) -> Result<(), CeremonyError> {
+        let min = self.fft.min_block();
+        if min > 1 && n >= min {
+            let mut refs: Vec<&mut [Self::W]> = a.chunks_mut(n).collect();
+            return Ok(P::ifft_many(self.fft, &mut refs)?);
+        }
+        ifft_each(a, n);
+        Ok(())
+    }
+
+    fn root_inv(&self, n: usize) -> Fr {
+        let bits = n.trailing_zeros();
+        root_table(bits)[bits as usize]
+            .inverse()
+            .expect("a root of unity is nonzero")
+    }
+
+    fn scale_powers(&self, ws: &mut [Self::W], base: Fr, first: u64) {
+        ws.par_chunks_mut(SCALE_TASK).enumerate().for_each_init(
+            glv::BatchState::default,
+            |st, (c, chunk)| {
+                let mut t = base.pow([first + (c * SCALE_TASK) as u64]);
+                let ks: Vec<Fr> = (0..chunk.len())
+                    .map(|_| {
+                        let k = t;
+                        t *= base;
+                        k
+                    })
+                    .collect();
+                let input = chunk.to_vec();
+                glv::mul_batch_xyzz_in(st, &input, &ks, chunk);
+            },
+        );
+    }
+}
+
+/// Block `p` through [`spill::ifft`] with `budget` bytes of RAM and its scratch in `dir`,
+/// for a block the gate keeps out of RAM. The two-coset block runs its split a chunk at a
+/// time into a first scratch file, then each half's transform from there.
+#[allow(clippy::too_many_arguments)]
+fn spill_block<P: PrepareCurve>(
+    src: &Ptau,
+    out: &mut BinFileWriter,
+    from: u32,
+    p: u32,
+    power: u32,
+    fft: &dyn GroupFft,
+    budget: u64,
+    dir: &Path,
+) -> Result<(), CeremonyError> {
+    let n = 1usize << p;
+    let have = if p <= power { n } else { n - 1 };
+    let bytes = src.section_elements(from, P::SG, 0, have)?;
+    let g = BnSpill::<P> {
+        fft,
+        group: std::marker::PhantomData,
+    };
+    eprintln!(
+        "prepare: section {from}'s block of 2^{p} points needs {} MiB in RAM against a limit \
+         of {} MiB; transforming it through a scratch file in {}",
+        in_ram_bytes::<P>(n) >> 20,
+        budget >> 20,
+        dir.display()
+    );
+    out.write_region((n * P::SG) as u64, |region| {
+        spill_into(&g, bytes, n, p > Fr::TWO_ADICITY, region, budget, dir)
+    })
+}
+
+/// The Lagrange evaluations of the `n` points `bytes` holds (past its end the point at
+/// infinity) into `region`, through [`spill::ifft`]. `split` is the two-coset block, whose
+/// split runs a chunk at a time into a first scratch file and each half's transform from
+/// there.
+fn spill_into<P: PrepareCurve>(
+    g: &BnSpill<'_, P>,
+    bytes: &[u8],
+    n: usize,
+    split: bool,
+    region: &mut Region<'_>,
+    budget: u64,
+    dir: &Path,
+) -> Result<(), CeremonyError> {
+    if !split {
+        return spill::ifft(g, n, &Source::Mapped(bytes), region, 0, budget, dir);
+    }
+    let m = n / 2;
+    let y = Scratch::create(dir, (5 * m * P::SG) as u64)?;
+    split_into::<P>(g, bytes, m, &y, budget)?;
+    for h in 0..2 {
+        let at = (h * m) as u64;
+        spill::ifft(g, m, &Source::Scratch(&y, at), region, at, budget, dir)?;
+    }
+    Ok(())
+}
+
+/// [`lagrange_split`] over a block of `2m` from `bytes`, a chunk of each half at a time,
+/// into `y`.
+fn split_into<P: PrepareCurve>(
+    g: &BnSpill<'_, P>,
+    bytes: &[u8],
+    m: usize,
+    y: &Scratch,
+    budget: u64,
+) -> Result<(), CeremonyError> {
+    let src = Source::Mapped(bytes);
+    let chunk = (spill::slab_points::<BnSpill<'_, P>>(budget) / 2).clamp(1, m);
+    let mut buf = vec![0u8; chunk * P::SG];
+    let mut halves = [vec![Xyzz::ZERO; chunk], vec![Xyzz::ZERO; chunk]];
+    for i0 in (0..m).step_by(chunk) {
+        let c = chunk.min(m - i0);
+        for (h, half) in halves.iter_mut().enumerate() {
+            src.read(P::SG, h * m + i0, &mut buf[..c * P::SG])?;
+            decode_into::<P>(&buf[..c * P::SG], &mut half[..c])?;
+        }
+        let [t0, t1] = &mut halves;
+        lagrange_split_at(&mut t0[..c], &mut t1[..c], i0, m);
+        for (h, half) in halves.iter().enumerate() {
+            buf[..c * P::SG]
+                .par_chunks_mut(AFFINE_BATCH * P::SG)
+                .zip(half[..c].par_chunks(AFFINE_BATCH))
+                .for_each(|(o, w)| g.encode(w, o));
+            y.write_at(((h * m + i0) * P::SG) as u64, &buf[..c * P::SG])?;
+        }
+    }
+    Ok(())
+}
+
+/// Write one transformed backend block, or hold it in affine while the sub-crossover
+/// worker still owes the blocks that precede it in the file.
 ///
 /// The worker's blocks together are smaller than one backend block, so in practice it
 /// finishes during the first backend block or two and `held` never grows to much of the
@@ -1035,7 +1336,7 @@ fn emit_block<'scope, P: PrepareCurve>(
     >,
     held: &mut Vec<Vec<Affine<P>>>,
     out: &mut BinFileWriter,
-    block: Vec<Affine<P>>,
+    block: &[Xyzz<P::RF>],
 ) -> Result<(), CeremonyError> {
     if let Some(h) = cpu.take_if(|h| h.is_finished()) {
         for b in h.join().expect("cpu ifft worker panicked")? {
@@ -1046,9 +1347,9 @@ fn emit_block<'scope, P: PrepareCurve>(
         for b in held.drain(..) {
             P::write_block(out, &b)?;
         }
-        P::write_block(out, &block)
+        write_work::<P>(out, block)
     } else {
-        held.push(block);
+        held.push(batch_to_affine::<P>(block));
         Ok(())
     }
 }
@@ -1149,6 +1450,54 @@ mod tests {
                 "j={j}"
             );
         }
+    }
+
+    /// The two-coset block through the scratch file against [`lagrange_split`] and the two
+    /// halves' transforms in RAM, at `m = 2^7` and a budget of a few columns a slab, the
+    /// last input the padding's point at infinity.
+    #[test]
+    fn the_spilled_coset_split_matches_the_in_ram_one() {
+        type P = snarkrs_field::g1::Config;
+        let tau = Fr::from(424_242u64);
+        let n = 1usize << 8;
+        let points = powers(tau, n - 1);
+        let mut bytes = vec![0u8; (n - 1) * SG1];
+        for (p, o) in points.iter().zip(bytes.as_chunks_mut::<SG1>().0) {
+            P::encode(p, o);
+        }
+
+        let mut a: Vec<Xyzz<RawFq>> = points.iter().map(xyzz_from_affine::<P>).collect();
+        a.push(Xyzz::ZERO);
+        lagrange_split(&mut a);
+        let (t0, t1) = a.split_at_mut(n / 2);
+        ifft(t0);
+        ifft(t1);
+        let want = batch_to_affine::<P>(&a);
+
+        let dir = std::env::temp_dir().join(format!("g16-coset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.bin");
+        let mut out = BinFileWriter::create(&path, b"test", 1, 1).unwrap();
+        out.start_section(1).unwrap();
+        let g = BnSpill::<P> {
+            fft: &crate::CpuGroupFft,
+            group: std::marker::PhantomData,
+        };
+        out.write_region((n * SG1) as u64, |r| {
+            spill_into(&g, &bytes, n, true, r, 24 * (128 + 64), &dir)
+        })
+        .unwrap();
+        out.end_section().unwrap();
+        out.finish().unwrap();
+        let file = std::fs::read(&path).unwrap();
+        let got: Vec<G1Affine> = file[24..]
+            .as_chunks::<SG1>()
+            .0
+            .iter()
+            .map(|b| P::decode(b).unwrap())
+            .collect();
+        assert_eq!(got, want);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The radix-4 passes against radix 2 alone, at sizes where they batch: on one thread,

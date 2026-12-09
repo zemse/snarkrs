@@ -417,7 +417,9 @@ enum PrepareCmd {
     /// Precompute the Lagrange sections phase 2 needs.
     ///
     /// The expensive one: every butterfly of its inverse FFT is a full point scalar
-    /// multiplication.
+    /// multiplication. A block that would not fit in free RAM is transformed through a
+    /// scratch file beside the output instead, with the same bytes out:
+    /// G16_CEREMONY_MEM=auto|off|<MiB> sets the limit, G16_CEREMONY_SPILL_DIR the directory.
     Phase2 {
         /// The ptau to prepare.
         ptau: PathBuf,

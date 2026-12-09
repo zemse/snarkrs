@@ -42,6 +42,11 @@ getrandom = "0.2.17"
 # there is no wasm target to keep a filesystem API out of.
 memmap2.workspace = true
 
+# statvfs, for the free space a spill to disk checks before it starts. Already in the tree
+# at this version; declared because this crate calls it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The ARMv8 SHA-256 instructions for the beacon's 2^numIterationsExp chain, which sha2
 # 0.10 only uses through its `asm` feature on aarch64 (x86 gets SHA-NI without it). The
 # PPoT beacon's 2^31 rounds take about 100 ns each this way against 540 in software.

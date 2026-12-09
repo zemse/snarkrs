@@ -59,6 +59,7 @@ pub mod r1cs_export;
 pub mod setup;
 pub mod snarkjs_log;
 pub mod solidity;
+pub mod spill;
 pub mod sym;
 pub mod transcript;
 pub mod vkey;

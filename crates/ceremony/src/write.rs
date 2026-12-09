@@ -28,7 +28,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ark_ff::BigInt;
@@ -65,6 +65,8 @@ pub use snarkrs_formats::stage::{staged_all, staged_all_default_mode};
 /// length that is not there.
 pub struct BinFileWriter {
     out: BufWriter<File>,
+    /// Where it is being written, which is where a step that spills puts its scratch.
+    path: PathBuf,
     /// What `create` promised in the preamble.
     declared: u32,
     /// How many sections have actually been closed.
@@ -90,6 +92,7 @@ impl BinFileWriter {
         out.write_all(&n_sections.to_le_bytes())?;
         Ok(Self {
             out,
+            path: path.to_path_buf(),
             declared: n_sections,
             written: 0,
             open_at: None,
@@ -147,6 +150,36 @@ impl BinFileWriter {
             ));
         }
         self.out.flush()?;
+        Ok(())
+    }
+
+    /// The path the file is being written at.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The next `len` payload bytes of the open section, written through `fill` at offsets
+    /// of its choosing and in any order: the out-of-core transform produces a block in the
+    /// order of its passes, not the file's. `fill` must write every byte, because the
+    /// region is not zeroed first.
+    pub fn write_region(
+        &mut self,
+        len: u64,
+        fill: impl FnOnce(&mut Region<'_>) -> Result<(), CeremonyError>,
+    ) -> Result<(), CeremonyError> {
+        if self.open_at.is_none() {
+            return Err(CeremonyError::malformed(
+                0,
+                "write outside a section; call start_section first",
+            ));
+        }
+        self.out.flush()?;
+        let file = self.out.get_mut();
+        let base = file.stream_position()?;
+        fill(&mut Region { file, base, len })?;
+        let file = self.out.get_mut();
+        file.seek(SeekFrom::Start(base + len))?;
+        self.section_len += len;
         Ok(())
     }
 
@@ -374,6 +407,32 @@ impl BinFileWriter {
         self.start_section(id)?;
         self.write_bytes(body)?;
         self.end_section()
+    }
+}
+
+/// A run of payload bytes [`BinFileWriter::write_region`] reserved.
+pub struct Region<'a> {
+    file: &'a mut File,
+    base: u64,
+    len: u64,
+}
+
+impl Region<'_> {
+    /// `bytes` at `offset` from the start of the region.
+    pub fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), CeremonyError> {
+        if offset + bytes.len() as u64 > self.len {
+            return Err(CeremonyError::malformed(
+                0,
+                format!(
+                    "{} bytes at {offset} run past a region of {}",
+                    bytes.len(),
+                    self.len
+                ),
+            ));
+        }
+        self.file.seek(SeekFrom::Start(self.base + offset))?;
+        self.file.write_all(bytes)?;
+        Ok(())
     }
 }
 

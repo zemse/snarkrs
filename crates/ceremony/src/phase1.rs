@@ -895,6 +895,10 @@ fn verify_powers<C: CeremonyCurve, G: Group<C>>(
 /// tauG1 holds `2n-1` points, so the top block's last input is the point at infinity and
 /// its scalar is forced to zero (`:428-433`, `:444-446`); reading `2n` points from a
 /// `2n-1` point section would run past the end.
+///
+/// Both inner products are sums, so each runs over [`LAGRANGE_CHUNK`] points at a time and
+/// adds up: the points of a block are never decoded whole, and what a block holds is its
+/// scalars, which the NTT needs together.
 fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
     file: &PtauOf<C>,
     tau_section: u32,
@@ -926,11 +930,14 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
                 .collect()
         };
 
-        let mut bases = file.points::<G>(tau_section, 0, if padded { n - 1 } else { n })?;
-        if padded {
-            bases.push(Affine::identity());
-        }
-        let raw = G::msm(msm, &bases, &scalars)?;
+        let raw = chunked_msm::<C, G>(
+            file,
+            tau_section,
+            0,
+            if padded { n - 1 } else { n },
+            &scalars,
+            msm,
+        )?;
 
         // `Fr.fft` over the same random vector. snarkjs re-seeds the RNG to rebuild it
         // rather than keeping it, which is why the zero at the top of the padded block has
@@ -941,8 +948,7 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
 
         // Block `p` starts at element `2^p - 1`, the same seek `powersoftau_verify.js:478`
         // makes.
-        let block = file.points::<G>(lagrange_section, n - 1, n)?;
-        let transformed = G::msm(msm, &block, &scalars)?;
+        let transformed = chunked_msm::<C, G>(file, lagrange_section, n - 1, n, &scalars, msm)?;
 
         if raw != transformed {
             return Err(failed(format!(
@@ -951,6 +957,30 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
         }
     }
     Ok(())
+}
+
+/// Points per multiexp of [`chunked_msm`]: 2^20 G1 points are 64 MB on BN254, and a
+/// Pippenger over that many has its widest window already.
+const LAGRANGE_CHUNK: usize = 1 << 20;
+
+/// `sum_i P_i scalars[i]` over the `len` points of section `id` from element `offset`, a
+/// multiexp of [`LAGRANGE_CHUNK`] points at a time. Scalars past `len` are left out, which
+/// is the padded block's zero.
+fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
+    file: &PtauOf<C>,
+    id: u32,
+    offset: usize,
+    len: usize,
+    scalars: &[C::ScalarField],
+    msm: &C::Msm<'_>,
+) -> Result<Projective<G::Config>, CeremonyError> {
+    let mut sum = Projective::<G::Config>::zero();
+    for start in (0..len).step_by(LAGRANGE_CHUNK) {
+        let m = LAGRANGE_CHUNK.min(len - start);
+        let bases = file.points::<G>(id, offset + start, m)?;
+        sum += G::msm(msm, &bases, &scalars[start..start + m])?;
+    }
+    Ok(sum)
 }
 
 /// `powersoftau verify`: walk the contribution chain, check each key's same-ratio pairs
