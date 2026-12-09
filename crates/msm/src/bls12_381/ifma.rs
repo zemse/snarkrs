@@ -1,0 +1,1081 @@
+//! The BLS12-381 bucket fill on AVX-512 IFMA, eight entries per vector, for both groups.
+//!
+//! Chosen at run time ([`available`]), so a generic x86_64 build carries it and a machine
+//! without the extension never executes an instruction of it. The scheduling (busy map,
+//! retries, side buckets, round size) and the running sum are
+//! [`BucketFill`](snarkrs_field::bls12_381::fill::BucketFill)'s line for line; only the
+//! arithmetic and the bucket storage differ. A settled bucket is the same canonical affine
+//! point either way, so a window sum is the scalar fill's bit for bit.
+//!
+//! The base field is BLS12-381 Fq in radix 2^52, eight limbs per element, one element per
+//! 64-bit lane (G2's Fq2 is two such vectors, Karatsuba as in `RawFq2`), Montgomery with
+//! R = 2^416 against the scalar path's 2^384. Values are lazy, in `[0, 2p)`, and every
+//! product takes inputs in that range, which keeps its output there because `4p < 2^416`.
+//! The bases are converted once per key ([`pack`]), the buckets live as radix-2^52 rows for
+//! the whole range, and only the running sum converts them back.
+//!
+//! A flush walks the pending entries in groups of eight, lane `l` of group `g` holding
+//! entry `8g + l`, so the forward prefix product is eight interleaved chains, one per lane.
+//! The eight chain totals are inverted together (one scalar inversion) and the backward
+//! pass recovers each entry's inverse lane-parallel. Doublings and cancellations are lane
+//! masks: a doubling swaps in `3x^2` over `2y` (the result formulas are shared, since
+//! `px == bx` there), a cancellation contributes ONE and is not written back.
+
+use core::arch::x86_64::*;
+use std::sync::OnceLock;
+
+use ark_ff::{AdditiveGroup, BigInt, Field};
+use rayon::prelude::*;
+use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
+use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2, FQ_MOD, FQ_N0};
+use snarkrs_field::bls12_381::{g1, g2, Fq, Fq2};
+
+use super::{signed_digit, BasesView, Work};
+
+pub(crate) type V = [__m512i; N];
+
+/// Limbs per Fq element.
+const N: usize = 8;
+const MASK: u64 = (1 << 52) - 1;
+/// Set on a slot index in the pending list when the point enters negated.
+const NEG: u32 = 1 << 31;
+
+const fn to_52(x: [u64; 6]) -> [u64; N] {
+    let mut l = [0u64; N];
+    let mut j = 0;
+    while j < N {
+        let (w, s) = (52 * j / 64, 52 * j % 64);
+        let mut v = x[w] >> s;
+        if s > 12 && w + 1 < 6 {
+            v |= x[w + 1] << (64 - s);
+        }
+        l[j] = v & MASK;
+        j += 1;
+    }
+    l
+}
+
+/// Inverse of [`to_52`] for normalised limbs of a value below 2^384.
+const fn from_52(l: [u64; N]) -> [u64; 6] {
+    let mut x = [0u64; 6];
+    let mut j = 0;
+    while j < N {
+        let (w, s) = (52 * j / 64, 52 * j % 64);
+        x[w] |= l[j] << s;
+        if s > 12 && w + 1 < 6 {
+            x[w + 1] |= l[j] >> (64 - s);
+        }
+        j += 1;
+    }
+    x
+}
+
+const fn sub_6(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    let mut r = [0u64; 6];
+    let mut borrow = 0u64;
+    let mut j = 0;
+    while j < 6 {
+        let t = (a[j] as u128)
+            .wrapping_sub(b[j] as u128)
+            .wrapping_sub(borrow as u128);
+        r[j] = t as u64;
+        borrow = (t >> 127) as u64;
+        j += 1;
+    }
+    r
+}
+
+const fn twice(x: [u64; 6]) -> [u64; 6] {
+    [
+        x[0] << 1,
+        x[1] << 1 | x[0] >> 63,
+        x[2] << 1 | x[1] >> 63,
+        x[3] << 1 | x[2] >> 63,
+        x[4] << 1 | x[3] >> 63,
+        x[5] << 1 | x[4] >> 63,
+    ]
+}
+
+/// `2^e mod p` by repeated doubling; compile time only.
+const fn pow2_mod_p(e: u32) -> [u64; 6] {
+    let mut x = [1u64, 0, 0, 0, 0, 0];
+    let mut i = 0;
+    while i < e {
+        // x < p < 2^381, so the doubling cannot carry out of limb 5.
+        let y = twice(x);
+        let mut ge = true;
+        let mut j = 6;
+        while j > 0 {
+            j -= 1;
+            if y[j] != FQ_MOD[j] {
+                ge = y[j] > FQ_MOD[j];
+                break;
+            }
+        }
+        x = if ge { sub_6(y, FQ_MOD) } else { y };
+        i += 1;
+    }
+    x
+}
+
+const P: [u64; N] = to_52(FQ_MOD);
+const P2: [u64; N] = to_52(twice(FQ_MOD));
+/// `-p^{-1} mod 2^52`.
+const K0: u64 = FQ_N0 & MASK;
+/// 1 in the 2^416 domain.
+const ONE: [u64; N] = to_52(pow2_mod_p(416));
+/// Multiplying a 2^384-domain element by this lands it in the 2^416 domain.
+const INTO: [u64; N] = to_52(pow2_mod_p(448));
+/// And this takes a 2^416-domain element back to the 2^384 domain.
+const OUT_OF: [u64; N] = to_52(pow2_mod_p(384));
+
+/// Whether this machine runs the kernels, probed once. `G16_BLS_MSM_IFMA=0` keeps the
+/// scalar fill, for A/B timing in one binary; it is read when a key's bases are built.
+pub(crate) fn available() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512ifma")
+            && std::env::var_os("G16_BLS_MSM_IFMA").is_none_or(|v| v != "0")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Lane-parallel field arithmetic. Every function carries the target features so
+// the intrinsics inline; callers must have checked [`available`].
+// ---------------------------------------------------------------------------
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn splat(c: &[u64; N]) -> V {
+    let mut v = [_mm512_setzero_si512(); N];
+    for j in 0..N {
+        v[j] = _mm512_set1_epi64(c[j] as i64);
+    }
+    v
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn select(m: __mmask8, if_set: &V, otherwise: &V) -> V {
+    let mut r = *otherwise;
+    for j in 0..N {
+        r[j] = _mm512_mask_blend_epi64(m, otherwise[j], if_set[j]);
+    }
+    r
+}
+
+/// Montgomery product `a b / 2^416`. Inputs and output in `[0, 2p)`, limbs normalised.
+/// A column takes at most four terms below 2^52 a row plus the carry, so none overflows
+/// in eight rows.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn mul(a: &V, b: &V) -> V {
+    let z = _mm512_setzero_si512();
+    let mask = _mm512_set1_epi64(MASK as i64);
+    let k0 = _mm512_set1_epi64(K0 as i64);
+    let p = splat(&P);
+    let mut t = [z; N + 1];
+    for &bi in b {
+        for j in 0..N {
+            t[j] = _mm512_madd52lo_epu64(t[j], a[j], bi);
+        }
+        for j in 0..N {
+            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], a[j], bi);
+        }
+        let m = _mm512_madd52lo_epu64(z, t[0], k0);
+        for j in 0..N {
+            t[j] = _mm512_madd52lo_epu64(t[j], m, p[j]);
+        }
+        for j in 0..N {
+            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], m, p[j]);
+        }
+        t[1] = _mm512_add_epi64(t[1], _mm512_srli_epi64::<52>(t[0]));
+        for j in 0..N {
+            t[j] = t[j + 1];
+        }
+        t[N] = z;
+    }
+    let mut r = [z; N];
+    r.copy_from_slice(&t[..N]);
+    for j in 0..N - 1 {
+        r[j + 1] = _mm512_add_epi64(r[j + 1], _mm512_srli_epi64::<52>(r[j]));
+        r[j] = _mm512_and_si512(r[j], mask);
+    }
+    r
+}
+
+/// `a^2 / 2^416`, the same value [`mul`] gives for `mul(a, a)` and under the same input
+/// bounds, from 36 limb products instead of 64: the 28 cross products are taken once and
+/// doubled. The product is summed in sixteen columns first and reduced after, row by row
+/// as in [`mul`]. No column overflows: each holds at most eight cross terms below 2^52,
+/// doubled, two square terms and two reduction terms a row before its carry is taken.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn sqr(a: &V) -> V {
+    let z = _mm512_setzero_si512();
+    let mask = _mm512_set1_epi64(MASK as i64);
+    let k0 = _mm512_set1_epi64(K0 as i64);
+    let p = splat(&P);
+    let mut t = [z; 2 * N];
+    for i in 0..N {
+        for j in i + 1..N {
+            t[i + j] = _mm512_madd52lo_epu64(t[i + j], a[i], a[j]);
+            t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], a[i], a[j]);
+        }
+    }
+    for c in t.iter_mut() {
+        *c = _mm512_add_epi64(*c, *c);
+    }
+    for i in 0..N {
+        t[2 * i] = _mm512_madd52lo_epu64(t[2 * i], a[i], a[i]);
+        t[2 * i + 1] = _mm512_madd52hi_epu64(t[2 * i + 1], a[i], a[i]);
+    }
+    for i in 0..N {
+        let m = _mm512_madd52lo_epu64(z, t[i], k0);
+        for j in 0..N {
+            t[i + j] = _mm512_madd52lo_epu64(t[i + j], m, p[j]);
+        }
+        for j in 0..N {
+            t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], m, p[j]);
+        }
+        t[i + 1] = _mm512_add_epi64(t[i + 1], _mm512_srli_epi64::<52>(t[i]));
+    }
+    let mut r = [z; N];
+    r.copy_from_slice(&t[N..]);
+    for j in 0..N - 1 {
+        r[j + 1] = _mm512_add_epi64(r[j + 1], _mm512_srli_epi64::<52>(r[j]));
+        r[j] = _mm512_and_si512(r[j], mask);
+    }
+    r
+}
+
+/// `x - m` where that does not borrow, else `x`. Normalised limbs in and out.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn cond_sub(x: &V, m: &[u64; N]) -> V {
+    let mask = _mm512_set1_epi64(MASK as i64);
+    let mut d = *x;
+    let mut borrow = _mm512_setzero_si512();
+    for j in 0..N {
+        let t = _mm512_sub_epi64(
+            _mm512_sub_epi64(x[j], _mm512_set1_epi64(m[j] as i64)),
+            borrow,
+        );
+        borrow = _mm512_srli_epi64::<63>(t);
+        d[j] = _mm512_and_si512(t, mask);
+    }
+    let keep = _mm512_test_epi64_mask(borrow, borrow);
+    select(keep, x, &d)
+}
+
+/// `a + b`, inputs and output in `[0, 2p)`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn add(a: &V, b: &V) -> V {
+    let mask = _mm512_set1_epi64(MASK as i64);
+    let mut s = [_mm512_setzero_si512(); N];
+    let mut carry = _mm512_setzero_si512();
+    for j in 0..N {
+        let t = _mm512_add_epi64(_mm512_add_epi64(a[j], b[j]), carry);
+        carry = _mm512_srli_epi64::<52>(t);
+        s[j] = if j < N - 1 {
+            _mm512_and_si512(t, mask)
+        } else {
+            t
+        };
+    }
+    cond_sub(&s, &P2)
+}
+
+/// `a - b` as `a + 2p - b`, inputs and output in `[0, 2p)`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn sub(a: &V, b: &V) -> V {
+    let mask = _mm512_set1_epi64(MASK as i64);
+    let mut s = [_mm512_setzero_si512(); N];
+    let mut carry = _mm512_setzero_si512();
+    for j in 0..N {
+        let t = _mm512_add_epi64(
+            _mm512_sub_epi64(
+                _mm512_add_epi64(a[j], _mm512_set1_epi64(P2[j] as i64)),
+                b[j],
+            ),
+            carry,
+        );
+        // Arithmetic shift: a limb may go negative before the carry settles it.
+        carry = _mm512_srai_epi64::<52>(t);
+        s[j] = if j < N - 1 {
+            _mm512_and_si512(t, mask)
+        } else {
+            t
+        };
+    }
+    cond_sub(&s, &P2)
+}
+
+/// Lanes holding a multiple of `p`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn is_zero(x: &V) -> __mmask8 {
+    let c = cond_sub(x, &P);
+    let mut or = c[0];
+    for cj in &c[1..] {
+        or = _mm512_or_si512(or, *cj);
+    }
+    _mm512_cmpeq_epi64_mask(or, _mm512_setzero_si512())
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn load_lanes(cols: &[[u64; 8]; N]) -> V {
+    let mut v = [_mm512_setzero_si512(); N];
+    for j in 0..N {
+        // SAFETY: 8 u64 is 64 bytes, and the load is unaligned.
+        v[j] = unsafe { _mm512_loadu_si512(cols[j].as_ptr() as *const _) };
+    }
+    v
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn store_lanes(v: &V) -> [[u64; 8]; N] {
+    let mut cols = [[0u64; 8]; N];
+    for j in 0..N {
+        // SAFETY: as in `load_lanes`.
+        unsafe { _mm512_storeu_si512(cols[j].as_mut_ptr() as *mut _, v[j]) };
+    }
+    cols
+}
+
+/// Limbs `j..j+8` of eight rows of `base`, lane `l` at element offset `off[l]`.
+///
+/// # Safety
+/// Every unmasked lane's `off + j + 7` must be in bounds of the allocation `base` points into.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn gather(base: *const u64, off: __m512i, m: __mmask8, j: usize) -> V {
+    let z = _mm512_setzero_si512();
+    let p = base.add(j) as *const i64;
+    let mut v = [z; N];
+    for (l, vl) in v.iter_mut().enumerate() {
+        *vl = _mm512_mask_i64gather_epi64::<8>(z, m, off, p.add(l));
+    }
+    v
+}
+
+/// # Safety
+/// As [`gather`], for writes; unmasked lanes must not repeat an offset.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn scatter(base: *mut u64, off: __m512i, m: __mmask8, j: usize, v: &V) {
+    let p = base.add(j) as *mut i64;
+    for (l, vl) in v.iter().enumerate() {
+        _mm512_mask_i64scatter_epi64::<8>(p.add(l), m, off, *vl);
+    }
+}
+
+/// Element offsets `0, row, ..., 7 row`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn consecutive_rows(row: usize) -> __m512i {
+    let r = row as i64;
+    _mm512_set_epi64(7 * r, 6 * r, 5 * r, 4 * r, 3 * r, 2 * r, r, 0)
+}
+
+/// The first `len` lanes, `len <= 8`.
+fn lanes_mask(len: usize) -> __mmask8 {
+    (((1u16 << len) - 1) & 0xff) as u8
+}
+
+// ---------------------------------------------------------------------------
+// The two coordinate fields as lane vectors
+// ---------------------------------------------------------------------------
+
+/// Fq2 as two lane vectors, `c0 + c1 u` with `u^2 = -1`.
+#[derive(Clone, Copy)]
+pub(crate) struct V2(V, V);
+
+/// The coordinate field of a group, eight elements a vector. Every method needs the
+/// target features: callers must have checked [`available`].
+pub(crate) trait Lanes: Copy + Send + Sync {
+    /// u64 limbs per element, 8 for Fq and 16 for Fq2.
+    const LIMBS: usize;
+    type Raw: BlsField;
+    unsafe fn one() -> Self;
+    unsafe fn mul(&self, o: &Self) -> Self;
+    unsafe fn sqr(&self) -> Self;
+    unsafe fn add(&self, o: &Self) -> Self;
+    unsafe fn sub(&self, o: &Self) -> Self;
+    unsafe fn is_zero(&self) -> __mmask8;
+    unsafe fn select(m: __mmask8, if_set: &Self, otherwise: &Self) -> Self;
+    /// Limbs `j..j + LIMBS` of eight rows, see [`gather`].
+    unsafe fn gather(base: *const u64, off: __m512i, m: __mmask8, j: usize) -> Self;
+    unsafe fn scatter(&self, base: *mut u64, off: __m512i, m: __mmask8, j: usize);
+    /// Eight canonical 2^384-domain elements into the 2^416 domain.
+    unsafe fn enter(xs: &[Self::Raw; 8]) -> Self;
+    /// And back out, canonical.
+    unsafe fn leave(&self) -> [Self::Raw; 8];
+    /// Every lane's inverse, all lanes nonzero, through one scalar inversion.
+    unsafe fn invert(&self) -> Self;
+}
+
+/// Reads a 2^416-domain integer `a = v 2^416` as an ark element, which is `v 2^32`.
+fn lane_fq(cols: &[[u64; 8]; N], l: usize) -> Fq {
+    let mut limbs = [0u64; N];
+    for (j, x) in limbs.iter_mut().enumerate() {
+        *x = cols[j][l];
+    }
+    Fq::new_unchecked(BigInt::new(from_52(limbs)))
+}
+
+/// The inverse of [`lane_fq`]: a canonical ark element's limbs, as a lane.
+fn put_lane(cols: &mut [[u64; 8]; N], l: usize, x: &Fq) {
+    let limbs = to_52(x.0 .0);
+    for j in 0..N {
+        cols[j][l] = limbs[j];
+    }
+}
+
+/// Montgomery's trick over eight ark elements of `v 2^32`, then a factor 2^64 turns
+/// `v^-1 2^-32` into `v^-1 2^32`, which is `v^-1` in the 2^416 domain.
+fn invert8<F: Field>(f: &[F; 8], inverse: impl Fn(F) -> F) -> [F; 8] {
+    let mut prefix = [F::ONE; 8];
+    let mut acc = F::ONE;
+    for l in 0..8 {
+        prefix[l] = acc;
+        acc *= f[l];
+    }
+    let mut inv = inverse(acc) * F::from(1u128 << 64);
+    let mut out = [F::ONE; 8];
+    for l in (0..8).rev() {
+        out[l] = inv * prefix[l];
+        inv *= f[l];
+    }
+    out
+}
+
+impl Lanes for V {
+    const LIMBS: usize = N;
+    type Raw = RawFq;
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn one() -> Self {
+        splat(&ONE)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn mul(&self, o: &Self) -> Self {
+        mul(self, o)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn sqr(&self) -> Self {
+        sqr(self)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn add(&self, o: &Self) -> Self {
+        add(self, o)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn sub(&self, o: &Self) -> Self {
+        sub(self, o)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn is_zero(&self) -> __mmask8 {
+        is_zero(self)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn select(m: __mmask8, if_set: &Self, otherwise: &Self) -> Self {
+        select(m, if_set, otherwise)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn gather(base: *const u64, off: __m512i, m: __mmask8, j: usize) -> Self {
+        gather(base, off, m, j)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn scatter(&self, base: *mut u64, off: __m512i, m: __mmask8, j: usize) {
+        scatter(base, off, m, j, self)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn enter(xs: &[RawFq; 8]) -> Self {
+        let mut cols = [[0u64; 8]; N];
+        for (l, x) in xs.iter().enumerate() {
+            let limbs = to_52(x.0);
+            for j in 0..N {
+                cols[j][l] = limbs[j];
+            }
+        }
+        mul(&load_lanes(&cols), &splat(&INTO))
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn leave(&self) -> [RawFq; 8] {
+        let cols = store_lanes(&cond_sub(&mul(self, &splat(&OUT_OF)), &P));
+        let mut out = [RawFq::ZERO; 8];
+        for (l, o) in out.iter_mut().enumerate() {
+            let mut limbs = [0u64; N];
+            for (j, x) in limbs.iter_mut().enumerate() {
+                *x = cols[j][l];
+            }
+            *o = RawFq(from_52(limbs));
+        }
+        out
+    }
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn invert(&self) -> Self {
+        let cols = store_lanes(&cond_sub(self, &P));
+        let mut f = [Fq::ZERO; 8];
+        for (l, fl) in f.iter_mut().enumerate() {
+            *fl = lane_fq(&cols, l);
+        }
+        let inv = invert8(&f, |x| {
+            RawFq::from_fq(&x).inv().expect("inverse of zero").to_fq()
+        });
+        let mut out = [[0u64; 8]; N];
+        for (l, il) in inv.iter().enumerate() {
+            put_lane(&mut out, l, il);
+        }
+        load_lanes(&out)
+    }
+}
+
+impl Lanes for V2 {
+    const LIMBS: usize = 2 * N;
+    type Raw = RawFq2;
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn one() -> Self {
+        V2(splat(&ONE), [_mm512_setzero_si512(); N])
+    }
+    /// Karatsuba, three products, as `RawFq2::mul`. Without the target features, so it can
+    /// be forced inline, as BN254's `V2::mul`.
+    #[inline(always)]
+    unsafe fn mul(&self, o: &Self) -> Self {
+        let v0 = mul(&self.0, &o.0);
+        let v1 = mul(&self.1, &o.1);
+        let s = mul(&add(&self.0, &self.1), &add(&o.0, &o.1));
+        V2(sub(&v0, &v1), sub(&sub(&s, &v0), &v1))
+    }
+    /// `(c0 + c1)(c0 - c1) + 2 c0 c1 u`, two products.
+    #[inline(always)]
+    unsafe fn sqr(&self) -> Self {
+        let a = mul(&add(&self.0, &self.1), &sub(&self.0, &self.1));
+        let b = mul(&self.0, &self.1);
+        V2(a, add(&b, &b))
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn add(&self, o: &Self) -> Self {
+        V2(add(&self.0, &o.0), add(&self.1, &o.1))
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn sub(&self, o: &Self) -> Self {
+        V2(sub(&self.0, &o.0), sub(&self.1, &o.1))
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn is_zero(&self) -> __mmask8 {
+        is_zero(&self.0) & is_zero(&self.1)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn select(m: __mmask8, if_set: &Self, otherwise: &Self) -> Self {
+        V2(
+            select(m, &if_set.0, &otherwise.0),
+            select(m, &if_set.1, &otherwise.1),
+        )
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn gather(base: *const u64, off: __m512i, m: __mmask8, j: usize) -> Self {
+        V2(gather(base, off, m, j), gather(base, off, m, j + N))
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn scatter(&self, base: *mut u64, off: __m512i, m: __mmask8, j: usize) {
+        scatter(base, off, m, j, &self.0);
+        scatter(base, off, m, j + N, &self.1);
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn enter(xs: &[RawFq2; 8]) -> Self {
+        V2(V::enter(&xs.map(|x| x.c0)), V::enter(&xs.map(|x| x.c1)))
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn leave(&self) -> [RawFq2; 8] {
+        let (c0, c1) = (self.0.leave(), self.1.leave());
+        let mut out = [RawFq2::ZERO; 8];
+        for (l, o) in out.iter_mut().enumerate() {
+            *o = RawFq2 {
+                c0: c0[l],
+                c1: c1[l],
+            };
+        }
+        out
+    }
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn invert(&self) -> Self {
+        let (c0, c1) = (
+            store_lanes(&cond_sub(&self.0, &P)),
+            store_lanes(&cond_sub(&self.1, &P)),
+        );
+        // Both components carry the same 2^32, so the element is `v 2^32` as for Fq.
+        let mut f = [Fq2::ZERO; 8];
+        for (l, fl) in f.iter_mut().enumerate() {
+            *fl = Fq2::new(lane_fq(&c0, l), lane_fq(&c1, l));
+        }
+        let inv = invert8(&f, |x| {
+            RawFq2::from_fq2(&x)
+                .inv()
+                .expect("inverse of zero")
+                .to_fq2()
+        });
+        let (mut o0, mut o1) = ([[0u64; 8]; N], [[0u64; 8]; N]);
+        for (l, il) in inv.iter().enumerate() {
+            put_lane(&mut o0, l, &il.c0);
+            put_lane(&mut o1, l, &il.c1);
+        }
+        V2(load_lanes(&o0), load_lanes(&o1))
+    }
+}
+
+/// The group-side glue: which lane field a group's coordinates live in.
+pub(crate) trait IfmaCurve: BlsCurve {
+    type L: Lanes<Raw = Self::F>;
+}
+
+impl IfmaCurve for g1::Config {
+    type L = V;
+}
+
+impl IfmaCurve for g2::Config {
+    type L = V2;
+}
+
+// ---------------------------------------------------------------------------
+// Per-key base conversion
+// ---------------------------------------------------------------------------
+
+/// Slots per parallel conversion task.
+const CONVERT_CHUNK: usize = 1 << 12;
+
+/// Every slot of a [`Bases`](super::Bases) as a row of `2 LIMBS` u64 in the 2^416 domain,
+/// x then y; `None` where the fill cannot run. A slot at infinity converts as its stored
+/// zeros, a row no scan reaches.
+pub(crate) fn pack<P: IfmaCurve>(xy: &[[P::F; 2]]) -> Option<Vec<u64>> {
+    if !available() {
+        return None;
+    }
+    // The pending list keeps the sign in bit 31 of the slot index.
+    assert!(xy.len() < NEG as usize, "too many bases for the IFMA fill");
+    let row = 2 * P::L::LIMBS;
+    let mut rows = vec![0u64; xy.len() * row];
+    rows.par_chunks_mut(CONVERT_CHUNK * row)
+        .zip(xy.par_chunks(CONVERT_CHUNK))
+        // SAFETY: `available` checked the features above, and `out` holds a row per slot.
+        .for_each(|(out, xy)| unsafe { convert::<P>(xy, out) });
+    Some(rows)
+}
+
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn convert<P: IfmaCurve>(xy: &[[P::F; 2]], out: &mut [u64]) {
+    let w = P::L::LIMBS;
+    let off = consecutive_rows(2 * w);
+    for (g, group) in xy.chunks(8).enumerate() {
+        let mut xs = [P::F::ZERO; 8];
+        let mut ys = [P::F::ZERO; 8];
+        for (l, p) in group.iter().enumerate() {
+            [xs[l], ys[l]] = *p;
+        }
+        let valid = lanes_mask(group.len());
+        let at = out.as_mut_ptr().add(8 * g * 2 * w);
+        P::L::enter(&xs).scatter(at, off, valid, 0);
+        P::L::enter(&ys).scatter(at, off, valid, w);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The fill
+// ---------------------------------------------------------------------------
+
+/// One window over one range of the scan, as `window_range` but on [`Fill`]: the same
+/// digits, the same dummy additions under [`Work::Constant`], the same running sum.
+pub(crate) fn window_range<P: IfmaCurve>(
+    bases: BasesView<'_, P>,
+    idx: &[u32],
+    val: &[u128],
+    w: usize,
+    c: u32,
+    work: Work,
+    batch: usize,
+) -> Xyzz<P::F> {
+    debug_assert_eq!(bases.rows.len(), bases.xy.len() * 2 * P::L::LIMBS);
+    let n_buckets = 1usize << (c - 1);
+    let mut fill = Fill::<P>::new(bases.xy, bases.rows, n_buckets, batch);
+    let mut dummy = Xyzz::<P::F>::ZERO;
+    for (&k, &v) in idx.iter().zip(val) {
+        let d = signed_digit(v, w, c);
+        if d == 0 {
+            if work == Work::Constant {
+                let [x, y] = bases.xy[k as usize];
+                dummy.madd(x, y);
+            }
+            continue;
+        }
+        if d > 0 {
+            fill.insert((d - 1) as usize, k);
+        } else {
+            fill.insert((-d - 1) as usize, k | NEG);
+        }
+    }
+    core::hint::black_box(&dummy);
+    fill.running_sum()
+}
+
+/// The XYZZ buckets a [`Fill`] falls back to, as `BucketFill`'s: a slot per bucket, 0 the
+/// shared identity.
+struct Side<F> {
+    slot: Vec<u32>,
+    points: Vec<Xyzz<F>>,
+}
+
+impl<F: BlsField> Side<F> {
+    fn new(n: usize) -> Self {
+        Side {
+            slot: vec![0; n],
+            points: vec![Xyzz::ZERO],
+        }
+    }
+
+    fn entry(&mut self, b: usize) -> &mut Xyzz<F> {
+        if self.slot[b] == 0 {
+            self.slot[b] = self.points.len() as u32;
+            self.points.push(Xyzz::ZERO);
+        }
+        &mut self.points[self.slot[b] as usize]
+    }
+}
+
+/// `BucketFill` with radix-2^52 buckets. Only built from rows [`pack`] made, after
+/// checking the CPU; that is what makes the `unsafe` calls into the target-feature
+/// functions sound.
+pub(crate) struct Fill<'a, P: IfmaCurve> {
+    /// The raw slots, for the side buckets.
+    xy: &'a [[P::F; 2]],
+    rows: &'a [u64],
+    /// `2 LIMBS` u64 per bucket, meaningful while `occupied`.
+    buckets: Vec<u64>,
+    occupied: Vec<bool>,
+    busy: Vec<bool>,
+    /// The current round: bucket, and slot with [`NEG`] for a negated point.
+    pend_b: Vec<u32>,
+    pend_k: Vec<u32>,
+    retry: Vec<(u32, u32)>,
+    side: Option<Side<P::F>>,
+    /// Per group of eight: what the backward pass needs, [`SAVED`] vectors.
+    saved: Vec<P::L>,
+    cancels: Vec<u8>,
+    batch: usize,
+}
+
+/// Groups of eight a round's forward pass prefetches ahead of the one it is on.
+const PREFETCH: usize = 4;
+
+/// Prefix product, denominator, numerator, `bx + px`, `bx`, `by`.
+const SAVED: usize = 6;
+
+impl<'a, P: IfmaCurve> Fill<'a, P> {
+    const W: usize = P::L::LIMBS;
+
+    /// `n` buckets, flushed every `batch` pending entries, clamped as `BucketFill::new`.
+    fn new(xy: &'a [[P::F; 2]], rows: &'a [u64], n: usize, batch: usize) -> Self {
+        let batch = batch.clamp(1, n.max(2) / 2);
+        let cap = batch + batch / 2;
+        Fill {
+            xy,
+            rows,
+            buckets: vec![0; n * 2 * Self::W],
+            occupied: vec![false; n],
+            busy: vec![false; n],
+            pend_b: Vec::with_capacity(cap),
+            pend_k: Vec::with_capacity(cap),
+            retry: Vec::new(),
+            side: None,
+            saved: Vec::with_capacity(cap.div_ceil(8) * SAVED),
+            cancels: Vec::with_capacity(cap.div_ceil(8)),
+            batch,
+        }
+    }
+
+    /// An empty bucket takes the point as is.
+    fn set(&mut self, b: usize, k: u32) {
+        let w = Self::W;
+        let src = &self.rows[(k & !NEG) as usize * 2 * w..][..2 * w];
+        let dst = &mut self.buckets[b * 2 * w..][..2 * w];
+        dst[..w].copy_from_slice(&src[..w]);
+        if k & NEG == 0 {
+            dst[w..].copy_from_slice(&src[w..]);
+        } else {
+            // 2p - y per Fq component, and 0 for a zero component (an Fq2 y can have
+            // one), so the result stays in [0, 2p).
+            for (d, s) in dst[w..]
+                .as_chunks_mut::<N>()
+                .0
+                .iter_mut()
+                .zip(src[w..].as_chunks::<N>().0)
+            {
+                if s.iter().all(|&l| l == 0) {
+                    d.fill(0);
+                    continue;
+                }
+                let mut borrow = 0i64;
+                for j in 0..N {
+                    let t = P2[j] as i64 - s[j] as i64 - borrow;
+                    borrow = (t < 0) as i64;
+                    d[j] = t as u64 & MASK;
+                }
+            }
+        }
+        self.occupied[b] = true;
+    }
+
+    /// `bucket b += slot k`, negated with [`NEG`], eventually. See `BucketFill::insert`.
+    fn insert(&mut self, b: usize, k: u32) {
+        if !self.occupied[b] {
+            self.set(b, k);
+            return;
+        }
+        if self.busy[b] {
+            self.retry.push((b as u32, k));
+            if self.retry.len() >= self.batch {
+                self.flush();
+                self.reschedule();
+            }
+            return;
+        }
+        self.busy[b] = true;
+        self.pend_b.push(b as u32);
+        self.pend_k.push(k);
+        if self.pend_b.len() >= self.batch {
+            self.flush();
+            self.reschedule();
+        }
+    }
+
+    fn reschedule(&mut self) {
+        while let Some((b, k)) = self.retry.pop() {
+            let b = b as usize;
+            if !self.occupied[b] {
+                self.set(b, k);
+            } else if self.busy[b] {
+                let [x, y] = self.xy[(k & !NEG) as usize];
+                let y = if k & NEG == 0 { y } else { y.neg() };
+                let n = self.occupied.len();
+                self.side
+                    .get_or_insert_with(|| Side::new(n))
+                    .entry(b)
+                    .madd(x, y);
+            } else {
+                self.busy[b] = true;
+                self.pend_b.push(b as u32);
+                self.pend_k.push(k);
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        // SAFETY: see the type's doc.
+        unsafe { self.flush_ifma() }
+    }
+
+    /// `BucketFill::flush`, eight entries a vector.
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn flush_ifma(&mut self) {
+        let n = self.pend_b.len();
+        if n == 0 {
+            return;
+        }
+        let w = Self::W;
+        let groups = n.div_ceil(8);
+        self.saved.clear();
+        self.cancels.clear();
+        let one = P::L::one();
+        let mut acc = one;
+        // The bucket rows a round touches are scattered over the whole bucket array, a few
+        // MiB on a wide window, so the gathers below wait on L2 or L3 without this.
+        for i in 0..(PREFETCH * 8).min(n) {
+            self.prefetch(i);
+        }
+        for g in 0..groups {
+            for i in 8 * (g + PREFETCH)..(8 * (g + PREFETCH + 1)).min(n) {
+                self.prefetch(i);
+            }
+            let (b_off, k_off, valid, neg) = self.group(g);
+            // `group` offsets address whole rows of `buckets` and `rows`, and masks off the
+            // lanes past the end of the round.
+            let bk = self.buckets.as_ptr();
+            let pt = self.rows.as_ptr();
+            let bx = P::L::gather(bk, b_off, valid, 0);
+            let by = P::L::gather(bk, b_off, valid, w);
+            let px = P::L::gather(pt, k_off, valid, 0);
+            let py = P::L::gather(pt, k_off, valid, w);
+            let zero = one.sub(&one);
+            let py = P::L::select(neg, &zero.sub(&py), &py);
+            let dx = px.sub(&bx);
+            let mut num = py.sub(&by);
+            let mut den = P::L::select(valid, &dx, &one);
+            let same_x = dx.is_zero() & valid;
+            let mut cancel = 0;
+            if same_x != 0 {
+                // Rare: the scalar path's `Op::Dbl` and `Op::Cancel`, as lane masks.
+                let dbl = same_x & num.is_zero();
+                cancel = same_x & !dbl;
+                if dbl != 0 {
+                    let xx = bx.sqr();
+                    num = P::L::select(dbl, &xx.add(&xx).add(&xx), &num);
+                    den = P::L::select(dbl, &by.add(&by), &den);
+                }
+                den = P::L::select(cancel, &one, &den);
+            }
+            self.saved
+                .extend_from_slice(&[acc, den, num, bx.add(&px), bx, by]);
+            self.cancels.push(cancel);
+            acc = acc.mul(&den);
+        }
+
+        let mut inv = acc.invert();
+
+        for g in (0..groups).rev() {
+            let s = &self.saved[g * SAVED..][..SAVED];
+            let d_inv = inv.mul(&s[0]);
+            inv = inv.mul(&s[1]);
+            let lambda = s[2].mul(&d_inv);
+            let x3 = lambda.sqr().sub(&s[3]);
+            let y3 = lambda.mul(&s[4].sub(&x3)).sub(&s[5]);
+            let (b_off, _, valid, _) = self.group(g);
+            let cancel = self.cancels[g];
+            // A round holds each bucket at most once, so the unmasked offsets are distinct.
+            let bk = self.buckets.as_mut_ptr();
+            x3.scatter(bk, b_off, valid & !cancel, 0);
+            y3.scatter(bk, b_off, valid & !cancel, w);
+            let lo = 8 * g;
+            for l in 0..(n - lo).min(8) {
+                let b = self.pend_b[lo + l] as usize;
+                self.busy[b] = false;
+                if cancel >> l & 1 != 0 {
+                    self.occupied[b] = false;
+                }
+            }
+        }
+        self.pend_b.clear();
+        self.pend_k.clear();
+    }
+
+    /// Every cache line of pending entry `i`'s bucket row and of its point row.
+    #[inline(always)]
+    fn prefetch(&self, i: usize) {
+        let row = 2 * Self::W;
+        let b = self.pend_b[i] as usize * row;
+        let k = (self.pend_k[i] & !NEG) as usize * row;
+        // SAFETY: a prefetch never faults, and both rows are in bounds of their arrays.
+        unsafe {
+            let bp = self.buckets.as_ptr().add(b) as *const i8;
+            let kp = self.rows.as_ptr().add(k) as *const i8;
+            for line in (0..8 * row).step_by(64) {
+                _mm_prefetch::<_MM_HINT_T0>(bp.add(line));
+                _mm_prefetch::<_MM_HINT_T0>(kp.add(line));
+            }
+        }
+    }
+
+    /// Bucket and point row offsets, live lanes and negated lanes of group `g`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    fn group(&self, g: usize) -> (__m512i, __m512i, __mmask8, __mmask8) {
+        let lo = 8 * g;
+        let valid = lanes_mask((self.pend_b.len() - lo).min(8));
+        let row = _mm512_set1_epi64(2 * Self::W as i64);
+        // SAFETY: the mask covers only the entries from `lo` that are in bounds; masked-off
+        // lanes are not read and fault-suppressed.
+        let (b, k) = unsafe {
+            (
+                _mm512_maskz_loadu_epi32(valid as u16, self.pend_b.as_ptr().add(lo) as *const _),
+                _mm512_maskz_loadu_epi32(valid as u16, self.pend_k.as_ptr().add(lo) as *const _),
+            )
+        };
+        let b = _mm512_cvtepu32_epi64(_mm512_castsi512_si256(b));
+        let k = _mm512_cvtepu32_epi64(_mm512_castsi512_si256(k));
+        let sign = _mm512_set1_epi64(NEG as i64);
+        let neg = _mm512_test_epi64_mask(k, sign);
+        let k = _mm512_andnot_si512(sign, k);
+        (
+            _mm512_mul_epu32(b, row),
+            _mm512_mul_epu32(k, row),
+            valid,
+            neg,
+        )
+    }
+
+    /// Flush the stragglers: after the first flush a retry either schedules or drops to the
+    /// side buckets, so two flushes settle everything.
+    fn settle(&mut self) {
+        self.flush();
+        self.reschedule();
+        self.flush();
+    }
+
+    /// Every bucket's affine part out of the radix-2^52 rows, meaningful where `occupied`.
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn export(&self) -> Vec<[P::F; 2]> {
+        let w = Self::W;
+        let n = self.occupied.len();
+        let mut out = vec![[P::F::ZERO; 2]; n];
+        let off = consecutive_rows(2 * w);
+        for (g, o) in out.chunks_mut(8).enumerate() {
+            let valid = lanes_mask(o.len());
+            let at = self.buckets.as_ptr().add(8 * g * 2 * w);
+            let x = P::L::gather(at, off, valid, 0).leave();
+            let y = P::L::gather(at, off, valid, w).leave();
+            for (l, ol) in o.iter_mut().enumerate() {
+                *ol = [x[l], y[l]];
+            }
+        }
+        out
+    }
+
+    /// `sum_j (j + 1) B_j`, as `BucketFill::running_sum`: the same additions in the same
+    /// order on the same affine buckets. Settles first.
+    fn running_sum(&mut self) -> Xyzz<P::F> {
+        self.settle();
+        // SAFETY: see the type's doc.
+        let xy = unsafe { self.export() };
+        let mut running = Xyzz::<P::F>::ZERO;
+        let mut total = Xyzz::<P::F>::ZERO;
+        for b in (0..xy.len()).rev() {
+            if self.occupied[b] {
+                running.madd(xy[b][0], xy[b][1]);
+            }
+            if let Some(s) = &self.side {
+                let k = s.slot[b] as usize;
+                if k != 0 {
+                    running.add_assign(&s.points[k]);
+                }
+            }
+            total.add_assign(&running);
+        }
+        total
+    }
+}
+
+#[cfg(test)]
+mod tests;

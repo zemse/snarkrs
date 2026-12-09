@@ -13,6 +13,8 @@
 //!   round, about 5M + 1S a bucket visit against the XYZZ madd's 8M + 2S.
 //! - **Windows and point ranges in parallel**: each task fills its own buckets for one
 //!   window over one range and reduces them; the window sums are recombined by Horner.
+//! - **AVX-512 IFMA** on x86_64 where the CPU has it ([`MsmCurve`]): the same fill eight
+//!   entries a vector in radix 2^52, on bases converted once per key, equal bit for bit.
 //!
 //! The GLV image of a base is only `[lambda] P` when `P` is in the prime-order subgroup;
 //! keys are checked for that at load (`snarkrs_field::bls12_381::subgroup`). Points at
@@ -21,6 +23,8 @@
 pub mod accel;
 pub mod batch;
 pub mod glv;
+#[cfg(target_arch = "x86_64")]
+mod ifma;
 
 pub use accel::{BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 
@@ -52,12 +56,17 @@ const CHUNK_BUCKET_RATIO: usize = 8;
 pub struct Bases<P: BlsCurve> {
     xy: Vec<[P::F; 2]>,
     infinity: Vec<bool>,
+    /// The slots again as [`MsmCurve::pack`] lays them out, `row` u64 each; empty where the
+    /// IFMA fill does not run.
+    rows: Vec<u64>,
+    row: usize,
 }
 
 /// A contiguous range of a [`Bases`], which is what [`msm`] reads.
 pub struct BasesView<'a, P: BlsCurve> {
     xy: &'a [[P::F; 2]],
     infinity: &'a [bool],
+    rows: &'a [u64],
 }
 
 impl<P: BlsCurve> Clone for BasesView<'_, P> {
@@ -77,7 +86,75 @@ impl<P: BlsCurve> BasesView<'_, P> {
     }
 }
 
-impl<P: BlsCurve> Bases<P> {
+/// The groups [`msm`] runs on. Each takes the x86 AVX-512 IFMA fill where the CPU has it
+/// and the scalar [`BucketFill`] everywhere else.
+pub trait MsmCurve: BlsCurve {
+    /// Every slot as a row of the IFMA fill and the row's length in u64, or `None` where
+    /// that fill does not run.
+    fn pack(xy: &[[Self::F; 2]]) -> Option<(Vec<u64>, usize)>;
+
+    /// One window over the scan entries `idx` and `val` on the IFMA fill, or `None` where
+    /// `bases` carries no rows.
+    fn fast_window(
+        bases: BasesView<'_, Self>,
+        idx: &[u32],
+        val: &[u128],
+        w: usize,
+        c: u32,
+        work: Work,
+        batch: usize,
+    ) -> Option<Xyzz<Self::F>>;
+}
+
+macro_rules! msm_curve {
+    ($cfg:ty) => {
+        impl MsmCurve for $cfg {
+            fn pack(xy: &[[Self::F; 2]]) -> Option<(Vec<u64>, usize)> {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    use ifma::Lanes;
+                    let row = 2 * <<Self as ifma::IfmaCurve>::L as Lanes>::LIMBS;
+                    ifma::pack::<Self>(xy).map(|rows| (rows, row))
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = xy;
+                    None
+                }
+            }
+
+            fn fast_window(
+                bases: BasesView<'_, Self>,
+                idx: &[u32],
+                val: &[u128],
+                w: usize,
+                c: u32,
+                work: Work,
+                batch: usize,
+            ) -> Option<Xyzz<Self::F>> {
+                if bases.rows.is_empty() {
+                    return None;
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    Some(ifma::window_range::<Self>(
+                        bases, idx, val, w, c, work, batch,
+                    ))
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = (idx, val, w, c, work, batch);
+                    unreachable!("rows are only packed on x86_64")
+                }
+            }
+        }
+    };
+}
+
+msm_curve!(g1::Config);
+msm_curve!(g2::Config);
+
+impl<P: MsmCurve> Bases<P> {
     pub fn new(points: &[Affine<P>]) -> Self {
         Self::from_parts(&[points])
     }
@@ -106,9 +183,26 @@ impl<P: BlsCurve> Bases<P> {
                 });
             at += len;
         }
-        Bases { xy, infinity }
+        let (rows, row) = P::pack(&xy).unwrap_or_default();
+        Bases {
+            xy,
+            infinity,
+            rows,
+            row,
+        }
     }
 
+    /// [`Self::new`] without the IFMA rows, so every MSM on it takes the scalar fill.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    fn scalar_only(points: &[Affine<P>]) -> Self {
+        let mut b = Self::new(points);
+        b.rows = Vec::new();
+        b.row = 0;
+        b
+    }
+}
+
+impl<P: BlsCurve> Bases<P> {
     pub fn len(&self) -> usize {
         self.infinity.len()
     }
@@ -119,14 +213,22 @@ impl<P: BlsCurve> Bases<P> {
 
     /// Bytes held.
     pub fn bytes(&self) -> usize {
-        self.xy.len() * core::mem::size_of::<[P::F; 2]>() + self.infinity.len()
+        self.xy.len() * core::mem::size_of::<[P::F; 2]>()
+            + self.infinity.len()
+            + self.rows.len() * 8
     }
 
     /// Bases `range`.
     pub fn view(&self, range: core::ops::Range<usize>) -> BasesView<'_, P> {
+        let rows = if self.rows.is_empty() {
+            &[][..]
+        } else {
+            &self.rows[2 * range.start * self.row..2 * range.end * self.row]
+        };
         BasesView {
             xy: &self.xy[2 * range.start..2 * range.end],
             infinity: &self.infinity[range],
+            rows,
         }
     }
 
@@ -259,7 +361,7 @@ fn ranges(m: usize, c: u32, windows: usize, threads: usize) -> usize {
 }
 
 /// One window over one range of the scan: fill, then the running sum.
-fn window_range<P: BlsCurve>(
+fn window_range<P: MsmCurve>(
     bases: BasesView<'_, P>,
     scan: &Scan,
     range: core::ops::Range<usize>,
@@ -268,7 +370,12 @@ fn window_range<P: BlsCurve>(
     work: Work,
 ) -> Xyzz<P::F> {
     let n_buckets = 1usize << (c - 1);
-    let mut fill = BucketFill::<P>::new(n_buckets, BATCH.min(n_buckets / 2));
+    let batch = BATCH.min(n_buckets / 2);
+    let (idx, val) = (&scan.idx[range.clone()], &scan.val[range.clone()]);
+    if let Some(sum) = P::fast_window(bases, idx, val, w, c, work, batch) {
+        return sum;
+    }
+    let mut fill = BucketFill::<P>::new(n_buckets, batch);
     // Where a zero digit's addition goes under `Work::Constant`, XYZZ rather than a batched
     // slot as on BN254. Never read into the result; `black_box` keeps the additions.
     let mut dummy = Xyzz::<P::F>::ZERO;
@@ -293,22 +400,22 @@ fn window_range<P: BlsCurve>(
 }
 
 /// `sum_i scalars[i] * bases[i]`.
-pub fn msm<P: BlsCurve>(bases: &Bases<P>, scalars: &[Fr]) -> Projective<P> {
+pub fn msm<P: MsmCurve>(bases: &Bases<P>, scalars: &[Fr]) -> Projective<P> {
     msm_view(bases.all(), scalars)
 }
 
 /// [`msm`] with the given [`Work`].
-pub fn msm_with<P: BlsCurve>(bases: &Bases<P>, scalars: &[Fr], work: Work) -> Projective<P> {
+pub fn msm_with<P: MsmCurve>(bases: &Bases<P>, scalars: &[Fr], work: Work) -> Projective<P> {
     msm_view_with(bases.all(), scalars, work)
 }
 
 /// [`msm`] over a range of a [`Bases`].
-pub fn msm_view<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr]) -> Projective<P> {
+pub fn msm_view<P: MsmCurve>(bases: BasesView<'_, P>, scalars: &[Fr]) -> Projective<P> {
     msm_view_with(bases, scalars, Work::Variable)
 }
 
 /// [`msm_view`] with the given [`Work`].
-pub fn msm_view_with<P: BlsCurve>(
+pub fn msm_view_with<P: MsmCurve>(
     bases: BasesView<'_, P>,
     scalars: &[Fr],
     work: Work,
@@ -349,7 +456,7 @@ pub fn msm_view_with<P: BlsCurve>(
 }
 
 /// [`msm`] over ark affine bases, building the GLV layout on the way.
-pub fn msm_affine<P: BlsCurve>(bases: &[Affine<P>], scalars: &[Fr]) -> Projective<P> {
+pub fn msm_affine<P: MsmCurve>(bases: &[Affine<P>], scalars: &[Fr]) -> Projective<P> {
     msm(&Bases::new(bases), scalars)
 }
 
@@ -444,7 +551,7 @@ mod tests {
             .collect()
     }
 
-    fn case<P: BlsCurve<ScalarField = Fr>>(n: usize, rng: &mut impl Rng) {
+    fn case<P: MsmCurve<ScalarField = Fr>>(n: usize, rng: &mut impl Rng) {
         let b = rand_points::<P>(n, rng);
         let s = scalars(n, rng);
         let want = Projective::<P>::msm_unchecked(&b, &s);
@@ -478,7 +585,7 @@ mod tests {
     /// loop is two entries per base not at infinity, whatever the scalars, so the window
     /// width, the ranges and the allocations are the same for zeros, ones, bits, a dense
     /// witness and one value repeated; and the result is the variable path's and ark's.
-    fn constant_work_ignores_the_scalar_values<P: BlsCurve<ScalarField = Fr>>(n: usize) {
+    fn constant_work_ignores_the_scalar_values<P: MsmCurve<ScalarField = Fr>>(n: usize) {
         let mut rng = StdRng::seed_from_u64(4);
         let b = rand_points::<P>(n, &mut rng);
         let bases = Bases::new(&b);

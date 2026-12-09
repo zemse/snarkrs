@@ -28,6 +28,7 @@ use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 
 use super::batch::{self, BatchCurve, BatchState};
+use super::MsmCurve;
 use crate::AccelError;
 
 /// `batchApplyKey`: replace `P_i` by `P_i * (first * inc^i)` in place, affine out.
@@ -113,7 +114,7 @@ pub trait BlsMsmBackend: Send + Sync {
 
 /// One group's call into each seam, so code generic over the group reaches the method of
 /// its own.
-pub trait BlsAccelGroup: BatchCurve {
+pub trait BlsAccelGroup: BatchCurve + MsmCurve {
     fn accel_msm(
         msm: &dyn BlsMsmBackend,
         bases: &[Affine<Self>],

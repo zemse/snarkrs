@@ -14,7 +14,7 @@ use ark_std::rand::{rngs::StdRng, SeedableRng};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::BlsCurve;
 use snarkrs_field::bls12_381::{g1, g2, Fr};
-use snarkrs_msm::bls12_381::{msm, Bases};
+use snarkrs_msm::bls12_381::{msm, Bases, MsmCurve};
 
 fn ark<P: BlsCurve<ScalarField = Fr>>(bases: &[Affine<P>], scalars: &[Fr]) -> Projective<P> {
     let n = bases.len();
@@ -31,7 +31,7 @@ fn stats(mut v: Vec<f64>) -> (f64, f64, f64) {
     (v[v.len() / 2], v[v.len() / 4], v[0])
 }
 
-fn run<P: BlsCurve<ScalarField = Fr>>(log: u32, reps: usize) {
+fn run<P: MsmCurve<ScalarField = Fr>>(log: u32, reps: usize) {
     let n = 1usize << log;
     let mut rng = StdRng::seed_from_u64(log as u64);
     let g = Projective::<P>::generator();
