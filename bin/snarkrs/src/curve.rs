@@ -296,13 +296,10 @@ mod tests {
         assert!(bls_constant_work(BackendKind::Cpu).is_ok());
         assert!(bls_constant_work(BackendKind::Metal).is_ok());
         assert!(bls_constant_work(BackendKind::Wgpu).is_ok());
-        for kind in [BackendKind::Cuda] {
-            let e = bls_constant_work(kind).unwrap_err().to_string();
-            assert!(
-                e.contains(&format!("bls12381 with --backend {}", kind.as_str())),
-                "{e}"
-            );
-        }
+        let e = bls_constant_work(BackendKind::Cuda)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("bls12381 with --backend cuda"), "{e}");
         assert!(Bls12_381::backend(BackendKind::Cpu, true).is_ok());
     }
 }
