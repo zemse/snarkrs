@@ -54,11 +54,31 @@ use snarkrs_formats::binfile::{self, BinFile, Cursor};
 const CHUNK_POINTS: usize = 1 << 18;
 
 /// Points per MSM in the L and H checks. Each check is a sum of products, so it is taken a
-/// chunk at a time and never holds a whole section decoded: 2^19 G1 points is 38 MB, and
-/// the H check's two decoded halves, differences and their affine forms about 150 MB, where
-/// a 2^25 circuit's H section is 2.1 GB. Beside the H check's 1 GB of scalars at 2^25, the
-/// 600 MB 2^21 held made it the peak of a low-RAM `zkey verify`.
-const CHECK_CHUNK: usize = 1 << 19;
+/// chunk at a time and never holds a whole section decoded: 2^21 G1 points is 151 MB,
+/// where a 2^25 circuit's H section is 2.4 GB.
+const CHECK_CHUNK: usize = 1 << 21;
+
+/// [`CHECK_CHUNK`] for an H check under a RAM limit it would not fit with it. The two
+/// decoded halves, their differences and the affine forms are about 320 bytes a point, so
+/// 2^21 held 670 MB beside the check's scalars (1 GB at 2^25) and twiddles, and was the
+/// peak of a `zkey verify r1cs` whose setup went through the scratch file. 2^19 holds 170
+/// MB, for about 14% more multiexp work in the check (3% of a 2^22 verify's CPU time), so
+/// it is only taken when the limit asks.
+const CHECK_CHUNK_LOW: usize = 1 << 19;
+
+/// Bytes a point of the H check's chunk holds; see [`CHECK_CHUNK_LOW`].
+const CHECK_POINT_BYTES: u64 = 320;
+
+/// The H check's chunk under `limit`: [`CHECK_CHUNK`] when its chunk, the scalars and the
+/// twiddles (48 bytes a domain point) fit, else [`CHECK_CHUNK_LOW`].
+fn h_check_chunk(limit: Option<u64>, domain_size: usize) -> usize {
+    let need = domain_size as u64 * 48 + CHECK_CHUNK as u64 * CHECK_POINT_BYTES;
+    if limit.is_none_or(|l| need <= l) {
+        CHECK_CHUNK
+    } else {
+        CHECK_CHUNK_LOW
+    }
+}
 
 /// [`ZkeyContributionOf`] on BN254.
 pub type ZkeyContribution = ZkeyContributionOf<Bn254>;
@@ -667,6 +687,7 @@ pub fn verify_from_init_with_of<C: CeremonyCurve>(
         &init_header.delta_g2,
         &mut rng,
         msm,
+        CHECK_CHUNK,
     )?;
 
     Ok(ZkeyVerifyReport {
@@ -907,6 +928,7 @@ pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
         &init_header.delta_g2,
         &mut rng,
         check_msm,
+        h_check_chunk(spill.policy.limit(), domain_size),
     )?;
 
     let mut phases = report.phases;
@@ -1657,6 +1679,7 @@ fn check_h_section<C: CeremonyCurve>(
     init_delta_g2: &C::G2Affine,
     rng: &mut CeremonyRng,
     msm: &C::Msm<'_>,
+    chunk: usize,
 ) -> Result<(), CeremonyError> {
     let sg1 = C::SG1;
     let ptau = PtauOf::<C>::open(ptau_path)?;
@@ -1679,9 +1702,9 @@ fn check_h_section<C: CeremonyCurve>(
     let lo = ptau.section_elements(crate::ptau::S_TAU_G1, sg1, 0, n)?;
     let mut r1 = C::G1::zero();
     for ((hi, lo), coeffs) in hi
-        .chunks(CHECK_CHUNK * sg1)
-        .zip(lo.chunks(CHECK_CHUNK * sg1))
-        .zip(coeffs[..n].chunks(CHECK_CHUNK))
+        .chunks(chunk * sg1)
+        .zip(lo.chunks(chunk * sg1))
+        .zip(coeffs[..n].chunks(chunk))
     {
         let (hi, lo) = (decode_g1::<C>(hi)?, decode_g1::<C>(lo)?);
         let diff: Vec<C::G1> = hi.par_iter().zip(&lo).map(|(a, b)| *a - *b).collect();
@@ -1708,10 +1731,7 @@ fn check_h_section<C: CeremonyCurve>(
         return Err(fail("invalid H section size"));
     }
     let mut r2 = C::G1::zero();
-    for (h, s) in h_body
-        .chunks(CHECK_CHUNK * sg1)
-        .zip(shifted.chunks(CHECK_CHUNK))
-    {
+    for (h, s) in h_body.chunks(chunk * sg1).zip(shifted.chunks(chunk)) {
         r2 += C::msm_g1(msm, &decode_g1::<C>(h)?, s)?;
     }
     if !same_ratio_of::<C>(
