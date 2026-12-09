@@ -222,9 +222,10 @@ CPU), the CPU otherwise. The
 browser prover is a second package, `crates/web --features bls12-381`, which the worker
 loads when a BLS12-381 key arrives.
 
-gnark keys on BLS12-381 prove on Metal and CUDA too, from gnark's A.w and B.w rows. The ceremony runs
-on Metal with `--backend metal` (or `auto`, which on BLS12-381 is Metal where it is built
-and opens) and writes the CPU's bytes, so snarkjs' too. M2 Max, one interleaved run each,
+gnark keys on BLS12-381 prove on Metal, CUDA and wgpu too, from gnark's A.w and B.w rows
+(js_16x16_d32 converted: wgpu 0.57 s against 2.5 s on the CPU, M2 Max under load 79-94).
+The ceremony runs on Metal with `--backend metal` (or `auto`, which on BLS12-381 is Metal
+where it is built and opens) and writes the CPU's bytes, so snarkjs' too. M2 Max, one interleaved run each,
 machine shared with other work (load 10 to 30, the CPU rows the more loaded):
 
 | command | input | cpu (s) | metal (s) |
@@ -255,9 +256,9 @@ three interleaved rounds:
 
 What it does not do yet:
 
-- `--constant-work` runs on the CPU and Metal only; on `wgpu` and `cuda` it is an error,
+- `--constant-work` runs on the CPU, Metal and `wgpu` (on `wgpu` js_16x16_d32 0.52-0.63 s
+  across six witness shapes, against 0.23-0.64 s variable); on `cuda` it is an error,
   `--backend auto` keeps it on the CPU, and `--backend auto` never picks `wgpu`.
-- gnark keys on BLS12-381 prove on the CPU, Metal and CUDA only.
 - The ceremony runs on the CPU and Metal, its group FFT and multiexp on CUDA too; `wgpu`, and
   `cuda` for key scaling, are errors.
   `groth16 setup` refuses a circuit whose domain is 2^15 or larger against a ptau of
@@ -407,7 +408,7 @@ The check in `prove` is also what stops a hostile zkey from reading the witness 
 proof, so a key from someone else should only ever meet `prove`, and should still be checked
 with `snarkrs zkey verify` against the circuit and the ptau. Proving time depends on how many
 witness entries are zero or one unless you pass `--constant-work` (cpu, metal, wgpu and cuda
-backends, on BLS12-381 the cpu and metal, with circuit-dependent overhead). This fixes the
+backends, on BLS12-381 the cpu, metal and wgpu, with circuit-dependent overhead). This fixes the
 scalar-dependent MSM sizing and disables zero/one fast paths, not all witness-dependent work:
 GPU bucket occupancy, atomics contention and accumulation still depend on the witness.
 Constant-work is not constant-time. CUDA's bounded Tesla T4 validation and measured overhead are in the
