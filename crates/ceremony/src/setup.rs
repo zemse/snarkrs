@@ -1108,7 +1108,6 @@ impl TermCounts {
             counts,
             buckets,
             file,
-            spare: std::sync::Mutex::new(None),
             n_coefs,
             n_public,
             n_constraints,
@@ -1357,25 +1356,12 @@ impl Section<'_> {
             .as_ref()
             .is_some_and(|(r, _)| r.start <= at.start && at.end <= r.end)
         {
-            sp.give_back(held.take());
+            *held = None;
             let bucket = sp.bucket(self.list, at.start);
             *held = Some((bucket.slots.clone(), sp.load(self.list, bucket)?));
         }
         let (r, slots) = held.as_ref().expect("loaded above");
         f(slots.range(at.start - r.start..at.end - r.start))
-    }
-}
-
-impl Drop for Section<'_> {
-    fn drop(&mut self) {
-        if let Terms::Spilled(sp) = self.terms {
-            sp.give_back(
-                self.held
-                    .get_mut()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take(),
-            );
-        }
     }
 }
 
@@ -1401,9 +1387,6 @@ struct SpilledTerms {
     counts: [Vec<u32>; 3],
     buckets: [Vec<Bucket>; 3],
     file: Scratch,
-    /// The last range's vectors, which the next load reuses: freed and allocated again,
-    /// macOS malloc's large cache kept a range's worth of them in the footprint.
-    spare: std::sync::Mutex<Option<Slots>>,
     n_coefs: usize,
     n_public: usize,
     n_constraints: usize,
@@ -1416,25 +1399,12 @@ impl SpilledTerms {
         &buckets[buckets.partition_point(|b| b.slots.end <= slot)]
     }
 
-    /// A range a section is done with, for the next [`SpilledTerms::load`] to fill.
-    fn give_back(&self, held: Option<(Range<usize>, Slots)>) {
-        if let Some((_, slots)) = held {
-            *self.spare.lock().unwrap_or_else(|p| p.into_inner()) = Some(slots);
-        }
-    }
-
     /// `bucket`'s slots, read back and placed.
     fn load(&self, list: List, bucket: &Bucket) -> Result<Slots, CeremonyError> {
         let lo = bucket.slots.start;
-        let spare = self.spare.lock().unwrap_or_else(|p| p.into_inner()).take();
-        let (mut cursor, mut terms) = spare.map_or_else(Default::default, |s| (s.offsets, s.terms));
-        let counts = &self.counts[list as usize][bucket.slots.clone()];
-        refill(&mut cursor, counts.len() + 1);
-        cursor.extend_from_slice(counts);
+        let mut cursor = self.counts[list as usize][bucket.slots.clone()].to_vec();
         cursor.push(0);
-        let total = counts_to_starts(&mut cursor);
-        refill(&mut terms, total);
-        terms.resize(total, PointTerm::EMPTY);
+        let mut terms = vec![PointTerm::EMPTY; counts_to_starts(&mut cursor)];
         let corrupt = || CeremonyError::BadParams("a spilled term list came back changed".into());
         let mut buf = vec![0u8; LOAD_STEP.min(bucket.records as usize * BUCKET_RECORD)];
         let mut done = 0u64;
@@ -1470,17 +1440,6 @@ impl SpilledTerms {
             }
         }
         Ok(slots(cursor, terms))
-    }
-}
-
-/// `v` emptied, with room for `n`. A vector too small is dropped before its replacement is
-/// allocated, at exactly `n`, rather than grown: growing copies it into a block of up to
-/// twice the size while it is still held.
-fn refill<T>(v: &mut Vec<T>, n: usize) {
-    v.clear();
-    if v.capacity() < n {
-        *v = Vec::new();
-        v.reserve_exact(n);
     }
 }
 
