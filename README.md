@@ -406,10 +406,10 @@ The check in `prove` is also what stops a hostile zkey from reading the witness 
 proof, so a key from someone else should only ever meet `prove`, and should still be checked
 with `snarkrs zkey verify` against the circuit and the ptau. Proving time depends on how many
 witness entries are zero or one unless you pass `--constant-work` (cpu, metal, wgpu and cuda
-backends, on BLS12-381 the cpu only, with circuit-dependent overhead). This fixes the scalar-dependent MSM sizing
-and disables zero/one fast paths, not all witness-dependent work: GPU bucket occupancy,
-atomics contention and accumulation still depend on the witness. Constant-work is not
-constant-time. CUDA's bounded Tesla T4 validation and measured overhead are in the
+backends, on BLS12-381 the cpu only, with circuit-dependent overhead). This fixes the
+scalar-dependent MSM sizing and disables zero/one fast paths, not all witness-dependent work:
+GPU bucket occupancy, atomics contention and accumulation still depend on the witness.
+Constant-work is not constant-time. CUDA's bounded Tesla T4 validation and measured overhead are in the
 [backend matrix](BACKENDS.md#evidence). The audit and its current status are in
 [`security/README.md`](security/README.md).
 
