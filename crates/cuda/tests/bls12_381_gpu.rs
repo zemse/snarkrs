@@ -4,7 +4,8 @@
 //! `BlsCpuBackend`'s row for row with B in G2 on the CPU, on the GPU and split, over plain
 //! and grouped witness plans; the one-launch path (`h_and_msms`, H and L merged) gives the
 //! CPU's points while the split steers; proofs under other blinders verify; and proofs from
-//! several threads on one circuit agree.
+//! several threads on one circuit agree. The same for `BlsCudaBackend::constant_work`, on the
+//! real witness and five patterned ones.
 //!
 //! Needs an NVIDIA device; skips without one unless `G16_REQUIRE_TESTS=1`.
 
@@ -19,6 +20,7 @@ mod resources {
 
 use std::path::{Path, PathBuf};
 
+use ark_std::UniformRand;
 use snarkrs_cuda::bls12_381::BlsCudaBackend;
 use snarkrs_field::bls12_381::Fr;
 use snarkrs_formats::bls12_381::{ProvingKey, Witness};
@@ -171,4 +173,83 @@ fn one_circuit_proves_from_several_threads() {
             }
         }
     });
+}
+
+/// Constant work changes what runs and not what comes out: on every artifact, for the real
+/// witness and witnesses of all zeros, all ones, bits, one value repeated and dense values
+/// (wire 0 kept at one; only the first has H a quotient), the deterministic trace equals
+/// the variable CPU backend's but for the name with B in G2 on the CPU, on the GPU and
+/// split, and so does the merged path; on the real witness proofs at two blinder pairs
+/// verify and equal the variable CUDA backend's.
+#[test]
+fn constant_work_trace_equals_bls_cpu() {
+    let Some(variable) = backend("constant_work_trace_equals_bls_cpu") else {
+        return;
+    };
+    let cuda = BlsCudaBackend::constant_work().unwrap();
+    for (name, dir) in artifacts("constant_work_trace_equals_bls_cpu") {
+        let (pk, w) = load(&dir);
+        let gpu = cuda.prepare_circuit(pk).unwrap();
+        let cpu = BlsCpuBackend::new().prepare(load(&dir).0).unwrap();
+        let mut rng = ark_std::test_rng();
+        let n = w.len();
+        let v = Fr::rand(&mut rng);
+        let patterns: Vec<(&str, Vec<Fr>)> = vec![
+            ("witness", w.clone()),
+            ("zeros", vec![Fr::from(0u64); n]),
+            ("ones", vec![Fr::from(1u64); n]),
+            ("bits", (0..n).map(|i| Fr::from((i % 2) as u64)).collect()),
+            ("one value", vec![v; n]),
+            ("dense", (0..n).map(|_| Fr::rand(&mut rng)).collect()),
+        ];
+        for (pattern, mut w) in patterns {
+            w[0] = Fr::from(1u64);
+            let mut t = StageTimings::default();
+            let b = prove::prove_trace(cpu.as_ref(), &w, &mut t).unwrap();
+            for share in [0, 333, 1000] {
+                gpu.pin_g2_share(Some(share));
+                let a = prove::prove_trace(&gpu, &w, &mut t).unwrap();
+                let d = snarkrs_groth16::trace::diff(&a, &b);
+                assert_eq!(
+                    d,
+                    vec![(
+                        "shape.backend".to_string(),
+                        "bls-cuda".to_string(),
+                        "bls-cpu".to_string()
+                    )],
+                    "{name} {pattern}: G2 share {share}"
+                );
+            }
+            // The share is not steered under constant work, so it stays where it was put.
+            gpu.pin_g2_share(Some(500));
+            gpu.pin_g2_share(None);
+            let m = gpu.h_and_msms(&w, &mut t).unwrap();
+            let c = cpu.h_and_msms(&w, &mut t).unwrap();
+            assert_eq!(
+                (m.a_g1, m.b_g1, m.b_g2, m.l_g1 + m.h_g1),
+                (c.a_g1, c.b_g1, c.b_g2, c.l_g1 + c.h_g1),
+                "{name} {pattern}: merged"
+            );
+            assert_eq!(gpu.g2_share(), 500, "{name} {pattern}: steered");
+        }
+        let var = variable.prepare(load(&dir).0).unwrap();
+        for k in 0..2u64 {
+            let (r, s) = (Fr::from(0x5eed_0001 + k), Fr::from(0x5eed_1001 + 3 * k));
+            let mut t = StageTimings::default();
+            let start = std::time::Instant::now();
+            let proof = prove::prove_with_blinders(&gpu, &w, r, s, &mut t).unwrap();
+            eprintln!(
+                "{name}: constant work proved in {:?} ({t:?})",
+                start.elapsed()
+            );
+            verify::verify(&gpu.key().vk, &w[1..=gpu.n_public()], &proof).unwrap();
+            let want = prove::prove_with_blinders(var.as_ref(), &w, r, s, &mut t).unwrap();
+            assert_eq!(
+                (proof.a, proof.b, proof.c),
+                (want.a, want.b, want.c),
+                "{name}"
+            );
+        }
+        eprintln!("{name}: bls-cuda constant-work trace equals bls-cpu on six witnesses");
+    }
 }

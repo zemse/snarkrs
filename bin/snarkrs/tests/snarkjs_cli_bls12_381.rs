@@ -357,7 +357,7 @@ fn exports_match_snarkjs() {
 }
 
 /// What BLS12-381 does not have yet says so, exit 1, and writes nothing: the ceremony on
-/// wgpu and CUDA, and constant work on CUDA.
+/// wgpu and CUDA.
 /// A BLS12-381 key with a BN254 witness names both curves.
 #[test]
 fn what_bls12_381_lacks_is_refused_by_name() {
@@ -385,9 +385,10 @@ fn what_bls12_381_lacks_is_refused_by_name() {
             "g16p circuit.zkey circuit.wtns p.json q.json --backend cuda",
             "backend `cuda` is unavailable",
         ),
+        #[cfg(not(feature = "cuda"))]
         (
             "g16p circuit.zkey circuit.wtns p.json q.json --backend cuda --constant-work",
-            "--constant-work is not yet supported on bls12381",
+            "backend `cuda` is unavailable",
         ),
         // The ceremony runs on the CPU and Metal, its multiexp and group FFT on CUDA too;
         // another backend is refused by name.
@@ -511,8 +512,8 @@ fn metal_proves_every_artifact_and_traces_as_the_cpu() {
 
 /// `bench` takes the curve from the zkey: on the smallest BLS12-381 artifact every mode
 /// writes its verified rows on every backend this binary has, snarkjs accepts each mode's
-/// first proof, `--constant-work` benches on the CPU, Metal and wgpu and is refused on CUDA
-/// as `prove` refuses it.
+/// first proof, and `--constant-work` benches on the CPU, Metal and wgpu (CUDA's is
+/// `cuda_proves_every_artifact_under_constant_work`).
 #[test]
 fn bench_runs_every_mode_and_backend() {
     let Some(art) = artifacts("bench_runs_every_mode_and_backend")
@@ -575,17 +576,6 @@ fn bench_runs_every_mode_and_backend() {
             assert!(out.contains("snarkjs accepted the"), "{out}");
         }
     }
-    let line = format!(
-        "bench --artifacts {} --variant {name} --reps 1 --backend cuda --constant-work",
-        root().display()
-    );
-    let o = snarkrs(&dir, &line);
-    expect(&o, 1, &line);
-    assert!(
-        said(&o).contains("--constant-work is not yet supported on bls12381"),
-        "{}",
-        said(&o)
-    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -609,6 +599,50 @@ fn wgpu_proves_every_artifact_under_constant_work() {
             let (code, out) = snarkjs(js, &dir, "groth16 verify vkey.json g_public.json g.json");
             assert_eq!(code, 0, "{}: snarkjs: {out}", art.display());
             assert!(out.contains("OK!"), "{out}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// `groth16 prove --backend cuda --constant-work` on every artifact, and `bench` under it
+/// on the first: the proofs verify here and in snarkjs. Skips where the binary opens no
+/// CUDA device.
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_proves_every_artifact_under_constant_work() {
+    let js = snarkjs_bin();
+    for (i, art) in artifacts("cuda_proves_every_artifact_under_constant_work")
+        .into_iter()
+        .enumerate()
+    {
+        let dir = scratch("cuda-cw");
+        stage(&dir, &art);
+        let first = "groth16 prove circuit.zkey circuit.wtns c.json c_public.json --backend cuda \
+                     --constant-work";
+        let o = snarkrs(&dir, first);
+        if said(&o).contains("backend `cuda` is unavailable") {
+            resources::skip(format_args!("no usable CUDA device: {}", said(&o)));
+            return;
+        }
+        expect(&o, 0, first);
+        let line = "groth16 verify vkey.json c_public.json c.json";
+        expect(&snarkrs(&dir, line), 0, line);
+        if let Some(js) = &js {
+            let (code, out) = snarkjs(js, &dir, "groth16 verify vkey.json c_public.json c.json");
+            assert_eq!(code, 0, "{}: snarkjs: {out}", art.display());
+            assert!(out.contains("OK!"), "{out}");
+        }
+        if i == 0 {
+            let name = art.file_name().unwrap().to_str().unwrap();
+            let line = format!(
+                "bench --artifacts {} --variant {name} --reps 2 --backend cuda --mode both \
+                 --csv b.csv --constant-work",
+                root().display()
+            );
+            let o = snarkrs(&dir, &line);
+            expect(&o, 0, &line);
+            let out = String::from_utf8_lossy(&o.stdout);
+            assert!(out.contains(", constant work, bls12381) ==="), "{out}");
         }
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -88,10 +88,29 @@ pub(crate) struct MsmParams {
     idx_add: u32,
     n_acc: u32,
     base_stride: u32,
+    dummy_rows: u32,
+    pad: [u32; 3],
 }
-const _: () = assert!(core::mem::size_of::<MsmParams>() == 64);
-// SAFETY: `repr(C)`, sixteen `u32`s, the layout msm.cu asserts.
+const _: () = assert!(core::mem::size_of::<MsmParams>() == 80);
+// SAFETY: `repr(C)`, twenty `u32`s, the layout msm.cu asserts.
 unsafe impl DeviceRepr for MsmParams {}
+
+/// Dummy rows per window under constant work, after every real bucket: where the zero
+/// digits go, so every point puts one entry in every window. A power of two (a thread's
+/// row is its index masked), several only to spread the atomics; BN254's `DUMMY_ROWS`.
+const DUMMY_ROWS: usize = 64;
+const _: () = assert!(DUMMY_ROWS.is_power_of_two());
+/// Spill slots one thread of `bls_msm_fold_*` takes per level, BN254's `FOLD_LEN`: the
+/// longer the group the longer each thread's dependent chain, the shorter the more levels.
+const FOLD_LEN: usize = 8;
+
+/// Mirrors `BlsFoldParams` in msm.cu: slots per window in, groups per window, slots per
+/// group, last level.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct FoldParams([u32; 4]);
+// SAFETY: `repr(C)`, four `u32`s, the layout msm.cu asserts.
+unsafe impl DeviceRepr for FoldParams {}
 
 /// The shape of one Pippenger: its point set, window and launch geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,9 +124,24 @@ pub struct Plan {
     pub slices: usize,
     pub reduce_len: usize,
     pub reduce_groups: usize,
+    /// [`DUMMY_ROWS`] on a constant-work plan ([`Self::constant`]), 0 otherwise.
+    pub dummy_rows: usize,
 }
 
 impl Plan {
+    /// `n` dense points under constant work: every scalar planned at 255 bits whatever
+    /// its value, a zero digit counted, scattered and accumulated into a dummy row, so
+    /// the window, the entry count (`n` a window), every buffer and every launch follow
+    /// `n` alone. The accumulation is `bls_msm_segmented_constant_*`, the merge the fixed
+    /// tree of `bls_msm_fold_*` ([`Self::fold_levels`]) and the reduce
+    /// `bls_msm_reduce_constant_*`, all on the complete formulas.
+    pub fn constant(n: usize) -> Self {
+        Self {
+            dummy_rows: DUMMY_ROWS,
+            ..Self::new(n, 0, 255)
+        }
+    }
+
     /// `dense + n_idx` points whose scalars are below `2^bits`. `G16_BLS_CUDA_C` forces the
     /// window, `G16_BLS_CUDA_L` the slice length, `G16_BLS_CUDA_REDUCE_THREADS` the
     /// reduction's lane target.
@@ -152,6 +186,7 @@ impl Plan {
             slices,
             reduce_len,
             reduce_groups,
+            dummy_rows: 0,
         }
     }
 
@@ -159,8 +194,42 @@ impl Plan {
         self.dense + self.n_idx
     }
 
+    #[cfg(test)]
     fn rows(&self) -> usize {
         self.n_windows * self.n_buckets
+    }
+
+    /// Bucket rows an accumulation owns: the real ones, then the dummy ones.
+    fn stride(&self) -> usize {
+        self.n_windows * (self.n_buckets + self.dummy_rows)
+    }
+
+    /// Spill slots a slice writes: its head run's, and under constant work its last run's
+    /// too, since there the fold rather than the accumulation finishes a bucket.
+    fn spill_per_slice(&self) -> usize {
+        if self.dummy_rows > 0 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// The constant-work fold's levels, `(slots per window in, groups per window)`, the
+    /// last spanning each window in one group; empty on any other plan.
+    pub(crate) fn fold_levels(&self) -> Vec<(usize, usize)> {
+        if self.dummy_rows == 0 {
+            return Vec::new();
+        }
+        let mut levels = Vec::new();
+        let mut m = 2 * self.slices;
+        loop {
+            let groups = m.div_ceil(FOLD_LEN);
+            levels.push((m, groups));
+            if groups == 1 {
+                return levels;
+            }
+            m = 2 * groups;
+        }
     }
 
     fn params(&self) -> MsmParams {
@@ -175,6 +244,7 @@ impl Plan {
             slices: self.slices as u32,
             reduce_len: self.reduce_len as u32,
             reduce_groups: self.reduce_groups as u32,
+            dummy_rows: self.dummy_rows as u32,
             ..MsmParams::default()
         }
     }
@@ -207,6 +277,16 @@ struct GroupFns {
     merge: CudaFunction,
     reduce: CudaFunction,
     ones: CudaFunction,
+    /// The constant-work kernels, when the module is the constant-work unit.
+    constant: Option<ConstantFns>,
+}
+
+/// One group's constant-work clear, accumulation, fold and reduce.
+struct ConstantFns {
+    clear: CudaFunction,
+    segmented: CudaFunction,
+    fold: CudaFunction,
+    reduce: CudaFunction,
 }
 
 /// The MSM kernels, from the backend's one module. `g2` when it was compiled with G2.
@@ -220,7 +300,13 @@ pub(crate) struct MsmFns {
 }
 
 impl MsmFns {
-    pub(crate) fn new(module: &Arc<CudaModule>, g2: bool) -> Result<Self, ProveError> {
+    /// `constant` when the module is the constant-work unit
+    /// ([`super::source_with`]), whose extra kernels are then loaded too.
+    pub(crate) fn new(
+        module: &Arc<CudaModule>,
+        g2: bool,
+        constant: bool,
+    ) -> Result<Self, ProveError> {
         let f = |name: &str| {
             module
                 .load_function(name)
@@ -236,6 +322,16 @@ impl MsmFns {
                 merge: f(&format!("bls_msm_merge_{g}"))?,
                 reduce: f(&format!("bls_msm_reduce_{g}"))?,
                 ones: f(&format!("bls_msm_ones_{g}"))?,
+                constant: constant
+                    .then(|| -> Result<_, ProveError> {
+                        Ok(ConstantFns {
+                            clear: f(&format!("bls_msm_clear_constant_{g}"))?,
+                            segmented: f(&format!("bls_msm_segmented_constant_{g}"))?,
+                            fold: f(&format!("bls_msm_fold_{g}"))?,
+                            reduce: f(&format!("bls_msm_reduce_constant_{g}"))?,
+                        })
+                    })
+                    .transpose()?,
             })
         };
         Ok(Self {
@@ -296,6 +392,8 @@ unsafe fn launch<T: DeviceRepr>(
     tail: &T,
     what: &str,
 ) -> Result<(), ProveError> {
+    #[cfg(test)]
+    launches::count(&cfg);
     let mut lb = stream.launch_builder(f);
     for p in ptrs {
         lb.arg(p);
@@ -304,6 +402,27 @@ unsafe fn launch<T: DeviceRepr>(
     // SAFETY: the caller's contract.
     unsafe { lb.launch(cfg) }.map_err(|e| drv(&format!("launch {what}"), e))?;
     Ok(())
+}
+
+/// The MSM launches made on this thread and the threads they asked for, so a test can
+/// hold constant work to the same launches on every witness.
+#[cfg(test)]
+pub(crate) mod launches {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LAUNCHES: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(crate) fn count(cfg: &cudarc::driver::LaunchConfig) {
+        let threads = u64::from(cfg.grid_dim.0) * u64::from(cfg.block_dim.0);
+        LAUNCHES.set((LAUNCHES.get().0 + 1, LAUNCHES.get().1 + threads));
+    }
+
+    /// `(launches, threads)` since the last call, which starts the count again.
+    pub(crate) fn take() -> (u64, u64) {
+        LAUNCHES.replace((0, 0))
+    }
 }
 
 /// `words` device words, uninitialised: for buffers a kernel writes before any reads.
@@ -341,6 +460,9 @@ struct SetScratch {
     partials: CudaSlice<u32>,
     fat_count: CudaSlice<u32>,
     fat: CudaSlice<u32>,
+    /// The constant-work fold's other side, points and rows: its levels ping-pong between
+    /// these and the spill slots.
+    fold: Option<(CudaSlice<u32>, CudaSlice<u32>)>,
 }
 
 /// One plan's device scratch: its counting sort, and one [`SetScratch`] per set of
@@ -359,8 +481,14 @@ impl PlanScratch {
         plan: &Plan,
         sets: &[(Group, usize)],
     ) -> Result<Self, ProveError> {
-        let rows = plan.rows();
+        let rows = plan.stride();
         let spills = plan.n_windows * plan.slices;
+        let slots = spills * plan.spill_per_slice();
+        // The fold's first level writes the most: two slots a group.
+        let fold = plan
+            .fold_levels()
+            .first()
+            .map(|&(_, groups)| 2 * plan.n_windows * groups);
         let words = |parts: &[usize]| -> Result<usize, ProveError> {
             parts
                 .iter()
@@ -379,14 +507,22 @@ impl PlanScratch {
                         group,
                         n,
                         buckets: alloc(stream, words(&[n, rows, pw])?)?,
-                        spill_pts: alloc(stream, words(&[n, spills, pw])?)?,
-                        spill_rows: alloc(stream, words(&[n, spills])?)?,
+                        spill_pts: alloc(stream, words(&[n, slots, pw])?)?,
+                        spill_rows: alloc(stream, words(&[n, slots])?)?,
                         partials: alloc(
                             stream,
                             words(&[n, plan.n_windows, plan.reduce_groups, pw])?,
                         )?,
                         fat_count: alloc(stream, 1)?,
                         fat: alloc(stream, n * spills / FAT_SPILLS + 1)?,
+                        fold: fold
+                            .map(|f| -> Result<_, ProveError> {
+                                Ok((
+                                    alloc(stream, words(&[n, f, pw])?)?,
+                                    alloc(stream, words(&[n, f])?)?,
+                                ))
+                            })
+                            .transpose()?,
                     })
                 })
                 .collect::<Result<_, ProveError>>()?,
@@ -450,8 +586,9 @@ pub(crate) fn launch_plan(
     let mut p = plan.params();
     p.scalar_off = points.scalar_off;
     p.idx_add = points.idx_add;
-    let rows = plan.rows();
+    let rows = plan.stride();
     let np = plan.n_points();
+    let constant = plan.dummy_rows > 0;
     let d = |b: &CudaSlice<u32>| dptr(stream, b);
     let (counts, cursor, entries) = (d(&scratch.counts), d(&scratch.cursor), d(&scratch.entries));
 
@@ -497,6 +634,19 @@ pub(crate) fn launch_plan(
         debug_assert_eq!((set.bases.group, set.n), (k.group, k.n));
         let b = set.bases;
         let gf = fns.group(b.group);
+        if constant {
+            assert!(!b.xyzz, "a constant-work plan over pre-summed bases");
+            let cf = gf
+                .constant
+                .as_ref()
+                .ok_or_else(|| super::bad("a constant-work plan on the variable unit"))?;
+            let mut p = p;
+            p.base_off = b.off;
+            p.n_acc = set.n as u32;
+            p.base_stride = set.stride;
+            launch_constant(stream, cf, plan, &p, set.n, entries, b.buf, k)?;
+            continue;
+        }
         let segmented = if b.xyzz {
             &gf.segmented_x
         } else {
@@ -572,6 +722,79 @@ pub(crate) fn launch_plan(
                 "bls_msm_reduce",
             )?;
         }
+    }
+    Ok(())
+}
+
+/// One constant-work set: the clear, the accumulation (reading no cursor: the region is
+/// full and the slice bounds follow `n_points`), every level of the fold, ping-ponging
+/// between the spill slots and the fold buffers, and the reduce.
+#[allow(clippy::too_many_arguments)]
+fn launch_constant(
+    stream: &Arc<CudaStream>,
+    cf: &ConstantFns,
+    plan: &Plan,
+    p: &MsmParams,
+    n: usize,
+    entries: u64,
+    bases: u64,
+    k: &SetScratch,
+) -> Result<(), ProveError> {
+    let d = |b: &CudaSlice<u32>| dptr(stream, b);
+    let (fold_pts, fold_rows) = k.fold.as_ref().expect("a constant plan has fold buffers");
+    let (buckets, partials) = (d(&k.buckets), d(&k.partials));
+    let spill = (d(&k.spill_pts), d(&k.spill_rows));
+    let fold = (d(fold_pts), d(fold_rows));
+    let slices = n * plan.n_windows * plan.slices;
+    // SAFETY (every launch below): the pointers and the by-value blocks are the kernel's
+    // parameters in order and type, and each buffer was sized by `PlanScratch::new` for
+    // this constant plan and set: `n` strides of buckets, two spill slots a slice, fold
+    // buffers for the first level's two slots a group, which every later level fits.
+    unsafe {
+        launch(
+            stream,
+            &cf.clear,
+            cfg_1d(n * plan.stride(), THREADS),
+            &[buckets],
+            p,
+            "bls_msm_clear_constant",
+        )?;
+        launch(
+            stream,
+            &cf.segmented,
+            cfg_1d(slices, POINT_THREADS),
+            &[entries, bases, buckets, spill.0, spill.1],
+            p,
+            "bls_msm_segmented_constant",
+        )?;
+        let levels = plan.fold_levels();
+        for (level, &(m_in, groups)) in levels.iter().enumerate() {
+            let (src, dst) = if level % 2 == 0 {
+                (spill, fold)
+            } else {
+                (fold, spill)
+            };
+            let last = level + 1 == levels.len();
+            let f = FoldParams([m_in as u32, groups as u32, FOLD_LEN as u32, last as u32]);
+            let ptrs = [src.0, src.1, dst.0, dst.1, buckets];
+            let mut lb = stream.launch_builder(&cf.fold);
+            for a in &ptrs {
+                lb.arg(a);
+            }
+            lb.arg(p).arg(&f);
+            let cfg = cfg_1d(n * plan.n_windows * groups, POINT_THREADS);
+            #[cfg(test)]
+            launches::count(&cfg);
+            lb.launch(cfg).map_err(|e| drv("launch bls_msm_fold", e))?;
+        }
+        launch(
+            stream,
+            &cf.reduce,
+            cfg_blocks(n * plan.n_windows * plan.reduce_groups, WARP as u32),
+            &[buckets, partials],
+            p,
+            "bls_msm_reduce_constant",
+        )?;
     }
     Ok(())
 }
@@ -863,6 +1086,13 @@ pub(crate) fn upload_g2(
 mod tests {
     use super::*;
 
+    mod resources {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-support/resources.rs"
+        ));
+    }
+
     #[test]
     fn plans_cover_the_carry_and_fill_the_machine() {
         for (dense, n_idx, bits) in [
@@ -883,5 +1113,148 @@ mod tests {
             );
         }
         assert_eq!(NO_ROW, u32::MAX);
+    }
+
+    /// Constant work's promise, checked where it is decided: plans over scalars of every
+    /// pattern (zeros, ones, bits, dense, one value) have one shape and take the same
+    /// buffers, and the counting sort puts every point in every window exactly once, in a
+    /// real row or a dummy one, so every window's region is full; the sums are the CPU's.
+    /// Two accumulations over G1, bases at infinity included, and one over G2.
+    #[test]
+    fn constant_work_geometry_ignores_the_scalars() {
+        use ark_std::UniformRand;
+        use snarkrs_field::bls12_381::Fr;
+        use snarkrs_field::PrimeGroup;
+        use snarkrs_gpu_layout::bls12_381::PackedScalar;
+
+        let backend = match super::super::BlsCudaBackend::constant_work() {
+            Ok(b) => b,
+            Err(e) => {
+                resources::skip(format_args!("bls-cuda MSM test, no usable device: {e}"));
+                return;
+            }
+        };
+        let gpu = backend.gpu();
+        let (fns, stream) = (gpu.msm_fns(), gpu.stream());
+        let mut rng = ark_std::test_rng();
+        let n = 3000;
+        let g1: Vec<G1Affine> = (0..2 * n)
+            .map(|i| match i % 97 {
+                5 => G1Affine::identity(),
+                _ => (G1Projective::generator() * Fr::rand(&mut rng)).into_affine(),
+            })
+            .collect();
+        let g2: Vec<G2Affine> = (0..n)
+            .map(|i| match i % 89 {
+                7 => G2Affine::identity(),
+                _ => (G2Projective::generator() * Fr::rand(&mut rng)).into_affine(),
+            })
+            .collect();
+        let (b1, b2) = (
+            upload_g1(stream, &[&g1]).unwrap(),
+            upload_g2(stream, &g2).unwrap(),
+        );
+        let v = Fr::rand(&mut rng);
+        let patterns: [(&str, Vec<Fr>); 5] = [
+            ("zeros", vec![Fr::from(0u64); n]),
+            ("ones", vec![Fr::from(1u64); n]),
+            ("bits", (0..n).map(|i| Fr::from((i % 2) as u64)).collect()),
+            ("dense", (0..n).map(|_| Fr::rand(&mut rng)).collect()),
+            ("one value", vec![v; n]),
+        ];
+        let plan = Plan::constant(n);
+        // Sized from `n` and the full 255 bits alone: the variable plan of that shape.
+        assert!(plan.n_windows * plan.c as usize > 255);
+        assert_eq!(plan.dummy_rows, DUMMY_ROWS);
+        assert_eq!(
+            Plan {
+                dummy_rows: 0,
+                ..plan
+            },
+            Plan::new(n, 0, 255)
+        );
+        let sets = [(Group::G1, 2), (Group::G2, 1)];
+        let mut seen = Vec::new();
+        for (name, scalars) in &patterns {
+            let packed: Vec<PackedScalar> = scalars.iter().map(PackedScalar::from_fr).collect();
+            let sb = super::super::stages::upload(stream, crate::as_words(&packed)).unwrap();
+            let ps = PlanScratch::new(stream, &plan, &sets).unwrap();
+            let points = Points {
+                scalars: dptr(stream, &sb),
+                scalar_off: 0,
+                idx: dptr(stream, &sb),
+                idx_add: 0,
+            };
+            let acc = [
+                AccSet {
+                    bases: Bases::affine(dptr(stream, &b1), 0, Group::G1),
+                    n: 2,
+                    stride: n as u32,
+                },
+                AccSet {
+                    bases: Bases::affine(dptr(stream, &b2), 0, Group::G2),
+                    n: 1,
+                    stride: 0,
+                },
+            ];
+            launches::take();
+            launch_plan(fns, stream, &plan, points, &acc, &ps).unwrap();
+            let launched = launches::take();
+
+            let want = |bases: &[G1Affine]| snarkrs_msm::bls12_381::msm_affine(bases, scalars);
+            let p1 = read_partials::<g1::Config>(stream, &plan, &ps, 0).unwrap();
+            assert_eq!(
+                projective(&combine::<g1::Config>(&plan, &p1, 0)),
+                want(&g1[..n]),
+                "{name} a"
+            );
+            assert_eq!(
+                projective(&combine::<g1::Config>(&plan, &p1, 1)),
+                want(&g1[n..]),
+                "{name} b"
+            );
+            let p2 = read_partials::<g2::Config>(stream, &plan, &ps, 1).unwrap();
+            assert_eq!(
+                projective_g2(&combine::<g2::Config>(&plan, &p2, 0)),
+                snarkrs_msm::bls12_381::msm_affine(&g2, scalars),
+                "{name} g2"
+            );
+
+            let counts = stream.clone_dtoh(&ps.counts).unwrap();
+            let cursor = stream.clone_dtoh(&ps.cursor).unwrap();
+            stream.synchronize().unwrap();
+            let (real, d) = (plan.rows(), plan.dummy_rows);
+            let mut in_real = 0;
+            for w in 0..plan.n_windows {
+                let r: u32 = counts[w * plan.n_buckets..(w + 1) * plan.n_buckets]
+                    .iter()
+                    .sum();
+                let z: u32 = counts[real + w * d..real + (w + 1) * d].iter().sum();
+                assert_eq!((r + z) as usize, n, "{name} window {w}");
+                assert_eq!(
+                    cursor[real + (w + 1) * d - 1] as usize,
+                    (w + 1) * n,
+                    "{name} window {w}"
+                );
+                in_real += r as usize;
+            }
+            let words: Vec<usize> = [&ps.counts, &ps.cursor, &ps.entries]
+                .into_iter()
+                .chain(ps.sets.iter().flat_map(|k| {
+                    [&k.buckets, &k.spill_pts, &k.spill_rows, &k.partials]
+                        .into_iter()
+                        .chain(k.fold.iter().flat_map(|(p, r)| [p, r]))
+                }))
+                .map(|b| b.len())
+                .collect();
+            seen.push((words, launched, in_real));
+        }
+        for (words, launched, _) in &seen[1..] {
+            assert_eq!(&seen[0].0, words, "scratch follows the scalars");
+            assert_eq!(seen[0].1, *launched, "launches follow the scalars");
+        }
+        // What does change is where the entries go, which no bucket layout hides.
+        assert_ne!(seen[0].2, seen[3].2);
+        assert_eq!(seen[0].2, 0);
     }
 }

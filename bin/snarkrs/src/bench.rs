@@ -80,8 +80,8 @@ pub struct Args {
     #[arg(long, value_enum, default_value_t = Mode::Both)]
     pub mode: Mode,
     /// Time `prove --constant-work` instead: fixed MSM sizing without zero/one fast
-    /// paths. cpu, metal, wgpu and cuda backends on BN254, cpu, metal and wgpu on
-    /// BLS12-381; not a constant-time guarantee.
+    /// paths. cpu, metal, wgpu and cuda backends on BN254 and BLS12-381; not a
+    /// constant-time guarantee.
     #[arg(long)]
     pub constant_work: bool,
     /// Append-free CSV output. Without it the numbers are only printed.

@@ -77,7 +77,7 @@ impl CliCurve for Bls12_381 {
             BackendKind::Cpu => Ok(Box::new(BlsCpuBackend::new())),
             BackendKind::Wgpu => bls_wgpu_backend(constant_work),
             BackendKind::Metal => bls_metal_backend(constant_work),
-            BackendKind::Cuda => bls_cuda_backend(),
+            BackendKind::Cuda => bls_cuda_backend(constant_work),
         }
     }
 
@@ -104,7 +104,7 @@ impl CliCurve for Bls12_381 {
         for kind in order {
             let made = match kind {
                 BackendKind::Metal => bls_metal_backend(constant_work),
-                BackendKind::Cuda => bls_cuda_backend(),
+                BackendKind::Cuda => bls_cuda_backend(constant_work),
                 _ => break,
             };
             match made {
@@ -149,21 +149,18 @@ pub fn bls_cpu_points(domain_size: usize, witness: &[snarkrs_field::bls12_381::F
 }
 
 /// Whether BLS12-381's `kind` backend has `--constant-work`, one arm a backend, checked
-/// before the backend is built or opened so the refusal is the same on every binary.
+/// before the backend is built or opened so a refusal would be the same on every binary.
+/// Every backend has it now.
 fn bls_constant_work(kind: BackendKind) -> Result<()> {
     match kind {
-        BackendKind::Cpu | BackendKind::Metal | BackendKind::Wgpu => Ok(()),
-        BackendKind::Cuda => anyhow::bail!(
-            "--constant-work is not yet supported on bls12381 with --backend cuda: its CUDA \
-             backend skips zero and one witness values"
-        ),
+        BackendKind::Cpu | BackendKind::Metal | BackendKind::Wgpu | BackendKind::Cuda => Ok(()),
     }
 }
 
 /// What `--backend auto` tries on BLS12-381, in order, before the CPU: Metal from
 /// [`BLS_METAL_AUTO_MIN_DOMAIN`] where this binary has it, then CUDA where the CPU's share
 /// per thread is above [`BLS_CUDA_AUTO_MIN_POINTS`]. Nothing under `--constant-work`, whose
-/// crossovers are unmeasured (the CPU, Metal and wgpu have it on this curve, see
+/// crossovers are unmeasured (every backend has it on this curve, see
 /// [`bls_constant_work`]). Never wgpu; see [`BLS_CUDA_AUTO_MIN_POINTS`].
 pub fn bls_auto_order(
     domain_size: usize,
@@ -220,15 +217,19 @@ fn bls_wgpu_backend(_constant_work: bool) -> Result<Box<dyn Backend<Bls12_381>>>
 }
 
 #[cfg(feature = "cuda")]
-fn bls_cuda_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
+fn bls_cuda_backend(constant_work: bool) -> Result<Box<dyn Backend<Bls12_381>>> {
+    use snarkrs_cuda::bls12_381::BlsCudaBackend;
+    let backend = match constant_work {
+        true => BlsCudaBackend::constant_work(),
+        false => BlsCudaBackend::new(),
+    };
     Ok(Box::new(
-        snarkrs_cuda::bls12_381::BlsCudaBackend::new()
-            .map_err(|e| crate::unavailable(BackendKind::Cuda, e))?,
+        backend.map_err(|e| crate::unavailable(BackendKind::Cuda, e))?,
     ))
 }
 
 #[cfg(not(feature = "cuda"))]
-fn bls_cuda_backend() -> Result<Box<dyn Backend<Bls12_381>>> {
+fn bls_cuda_backend(_: bool) -> Result<Box<dyn Backend<Bls12_381>>> {
     Err(crate::not_built(BackendKind::Cuda))
 }
 
@@ -285,17 +286,18 @@ mod tests {
         );
     }
 
-    /// The CPU, Metal and wgpu have `--constant-work` on BLS12-381; CUDA refuses it by name
-    /// until it lifts its own arm.
+    /// Every backend has `--constant-work` on BLS12-381, CUDA the last to lift its arm; a
+    /// binary without CUDA still says so rather than refusing the flag.
     #[test]
     fn bls_constant_work_is_per_backend() {
-        assert!(bls_constant_work(BackendKind::Cpu).is_ok());
-        assert!(bls_constant_work(BackendKind::Metal).is_ok());
-        assert!(bls_constant_work(BackendKind::Wgpu).is_ok());
-        let e = bls_constant_work(BackendKind::Cuda)
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("bls12381 with --backend cuda"), "{e}");
-        assert!(Bls12_381::backend(BackendKind::Cpu, true).is_ok());
+        use BackendKind::{Cpu, Cuda, Metal, Wgpu};
+        for kind in [Cpu, Metal, Wgpu, Cuda] {
+            assert!(bls_constant_work(kind).is_ok(), "{}", kind.as_str());
+        }
+        assert!(Bls12_381::backend(Cpu, true).is_ok());
+        if !cfg!(feature = "cuda") {
+            let e = Bls12_381::backend(Cuda, true).err().unwrap().to_string();
+            assert!(e.contains("backend `cuda` is unavailable"), "{e}");
+        }
     }
 }

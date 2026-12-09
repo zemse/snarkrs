@@ -37,7 +37,7 @@ mod tests;
 pub use backend::{BlsCudaBackend, BlsCudaCircuit};
 pub use ceremony::BlsCudaCeremony;
 
-use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group, Options};
+use snarkrs_gpu_layout::bls12_381::emit::{self, complete, Dialect, Group, Options};
 
 /// Stages 0 to 4 over BLS Fr. Needs the emitted field prelude in front.
 pub const STAGES_CU: &str = include_str!("../kernels/bls12_381/stages.cu");
@@ -64,6 +64,13 @@ pub fn options() -> Options {
 /// when `g2`: without it stage 6 runs wholly on the CPU. `inline` inlines every point
 /// operation at its call site instead of calling one out-of-line copy.
 pub fn source(o: &Options, g2: bool, inline: bool) -> String {
+    source_with(o, g2, inline, false)
+}
+
+/// [`source`], and with `constant` the constant-work unit: the complete projective
+/// formulas (`emit::complete`) and the kernels of `G16_BLS_MSM_CONSTANT` too. Only
+/// [`BlsCudaBackend::constant_work`] compiles it, so the variable unit carries none of it.
+pub fn source_with(o: &Options, g2: bool, inline: bool, constant: bool) -> String {
     let mut s = String::from("typedef unsigned int u32;\n");
     if inline {
         s.push_str("#define G16_BLS_PT_INLINE 1\n");
@@ -71,10 +78,19 @@ pub fn source(o: &Options, g2: bool, inline: bool) -> String {
     if g2 {
         s.push_str("#define G16_BLS_MSM_G2 1\n");
     }
+    if constant {
+        s.push_str("#define G16_BLS_MSM_CONSTANT 1\n");
+    }
     s.push_str(&emit::field(Dialect::Cuda, o));
     s.push_str(&emit::curve(Dialect::Cuda, o, Group::G1));
+    if constant {
+        s.push_str(&complete::emit(Dialect::Cuda, Group::G1));
+    }
     if g2 {
         s.push_str(&emit::curve(Dialect::Cuda, o, Group::G2));
+        if constant {
+            s.push_str(&complete::emit(Dialect::Cuda, Group::G2));
+        }
     }
     format!("{s}\n{STAGES_CU}\n{MSM_CU}\n{FFT_CU}\n")
 }
@@ -145,6 +161,11 @@ mod source_tests {
         assert!(without.contains("#define G16_BLS_PT_INLINE 1"));
         assert!(!with.contains("G16_BLS_PT_INLINE 1"));
         assert!(!with.contains("fast_math"));
+        assert!(!with.contains("#define G16_BLS_MSM_CONSTANT 1"));
+        assert!(!with.contains("struct BlsG1Proj {"));
+        let constant = source_with(&o, true, false, true);
+        assert!(constant.contains("#define G16_BLS_MSM_CONSTANT 1"));
+        assert!(constant.contains("struct BlsG2Proj {"));
     }
 
     /// The unit through a real CUDA front end, to PTX for sm_75 (T4), with an LLVM that has
@@ -182,18 +203,20 @@ __device__ static inline unsigned int __brev(unsigned int x) { return __builtin_
         let dir = std::env::temp_dir().join(format!("bls_cuda_ptx_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut o = options();
-        for (style, g2) in [
-            (emit::PointStyle::Straight, true),
-            (emit::PointStyle::Microcoded, true),
-            (emit::PointStyle::Straight, false),
+        for (style, g2, constant) in [
+            (emit::PointStyle::Straight, true, false),
+            (emit::PointStyle::Microcoded, true, false),
+            (emit::PointStyle::Straight, false, false),
+            (emit::PointStyle::Straight, true, true),
+            (emit::PointStyle::Straight, false, true),
         ] {
             o.point_style = style;
-            let text = source(&o, g2, false)
+            let text = source_with(&o, g2, false, constant)
                 .replace("blockIdx.x", "blockIdx_x")
                 .replace("blockDim.x", "blockDim_x")
                 .replace("threadIdx.x", "threadIdx_x")
                 .replace("gridDim.x", "gridDim_x");
-            let tag = format!("{style:?}_{g2}").to_lowercase();
+            let tag = format!("{style:?}_{g2}_{constant}").to_lowercase();
             let (src, ptx) = (
                 dir.join(format!("{tag}.cu")),
                 dir.join(format!("{tag}.ptx")),
@@ -231,10 +254,22 @@ __device__ static inline unsigned int __brev(unsigned int x) { return __builtin_
                 kernels.extend(["bls_msm_presum_g2", "bls_msm_merge_fat_g2"]);
                 kernels.extend(["bls_gfft_load_g2", "bls_gfft_pass_g2", "bls_gfft_scale_g2"]);
             }
+            if constant {
+                kernels.extend([
+                    "bls_msm_clear_constant_g1",
+                    "bls_msm_segmented_constant_g1",
+                    "bls_msm_fold_g1",
+                    "bls_msm_reduce_constant_g1",
+                ]);
+                if g2 {
+                    kernels.extend(["bls_msm_segmented_constant_g2", "bls_msm_fold_g2"]);
+                }
+            }
             for k in kernels {
                 assert!(p.contains(&format!(".entry {k}(")), "{tag}: {k} missing");
             }
             assert_eq!(p.contains("bls_msm_reduce_g2"), g2, "{tag}");
+            assert_eq!(p.contains("bls_msm_fold_g1"), constant, "{tag}");
             eprintln!(
                 "{tag}: PTX {} KiB in {:.1} s",
                 p.len() / 1024,

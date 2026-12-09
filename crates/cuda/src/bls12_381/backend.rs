@@ -50,7 +50,7 @@ use snarkrs_field::{BigInteger, CurveGroup, One, PrimeField, Zero};
 use snarkrs_formats::ProvingKeyOf;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
-use snarkrs_msm::bls12_381::{msm_affine, msm_view, G2Bases};
+use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work};
 
 use super::ceremony::FftFns;
 use super::msm::{
@@ -100,6 +100,7 @@ impl Gpu {
 /// it.
 pub struct BlsCudaBackend {
     gpu: Arc<Gpu>,
+    work: Work,
 }
 
 impl BlsCudaBackend {
@@ -109,15 +110,48 @@ impl BlsCudaBackend {
         Self::with_ordinal(crate::backend::env_ordinal()?)
     }
 
+    /// [`Self::new`] with stage 0 and the MSMs following the key and not the witness, so
+    /// proving time, buffer sizes and launch geometry do not reveal how many witness
+    /// entries are zero or one; `BlsMetalBackend::constant_work` on CUDA. Same proof as
+    /// [`Self::new`].
+    ///
+    /// The gather multiplies every term. The witness is neither classified nor grouped by
+    /// value: A and B-in-G1 run over every witness entry, L over every private one and H
+    /// over its query, each a dense [`Plan::constant`] at 255 bits, where a zero digit is
+    /// counted, scattered and accumulated into a dummy row. The accumulation
+    /// (`bls_msm_segmented_constant_*`), the merge (the fixed tree of `bls_msm_fold_*`)
+    /// and the reduce decide by select and add with the complete formulas
+    /// (`emit::complete`), so every thread's instruction stream, loads, stores and field
+    /// products are the key's. Those kernels are a unit of their own
+    /// ([`super::source_with`]), compiled here and never by [`Self::new`]. B-in-G2's CPU
+    /// share is `snarkrs_msm::bls12_381`'s `Work::Constant` Pippenger, and the share is not
+    /// steered: it stays where `G16_BLS_CUDA_G2_SHARE` or [`BlsCudaCircuit::pin_g2_share`]
+    /// put it (all on the GPU by default), so no proof's timing moves the next one's split.
+    ///
+    /// What stays witness dependent: which bucket a digit lands in, so the counting sort's
+    /// atomics contend by occupancy and the accumulation's and fold's stores land on
+    /// witness-chosen addresses, as on BN254; and on the host, the identity tests inside
+    /// the combine's few hundred curve additions and the GLV split's final correction in
+    /// the CPU's G2 share.
+    pub fn constant_work() -> Result<Self, ProveError> {
+        Self::open(crate::backend::env_ordinal()?, Work::Constant)
+    }
+
     pub fn with_ordinal(ordinal: usize) -> Result<Self, ProveError> {
+        Self::open(ordinal, Work::Variable)
+    }
+
+    fn open(ordinal: usize, work: Work) -> Result<Self, ProveError> {
+        let constant = work == Work::Constant;
         let cuda =
             Cuda::new(ordinal).map_err(|e| bad(format!("no usable CUDA device {ordinal}: {e}")))?;
         let o = super::options();
         // `G16_BLS_CUDA_G2=cpu` leaves G2 out of the unit, and stage 6 wholly on the CPU.
         let g2 = std::env::var("G16_BLS_CUDA_G2").map_or(true, |v| v != "cpu");
         let t = Instant::now();
+        let src = super::source_with(&o, g2, super::inline_points(), constant);
         let module = cuda
-            .compile("bls12_381", &super::source(&o, g2, super::inline_points()))
+            .compile("bls12_381", &src)
             .map_err(|e| match ProveError::from(e) {
                 ProveError::Backend { reason, .. } => bad(reason),
                 other => other,
@@ -135,13 +169,16 @@ impl BlsCudaBackend {
         }
         let gpu = Gpu {
             stages: StageFns::new(&module)?,
-            msm: MsmFns::new(&module, g2)?,
+            msm: MsmFns::new(&module, g2, constant)?,
             fft: FftFns::new(&module, g2)?,
             _module: module,
             cuda,
             compile_us,
         };
-        Ok(Self { gpu: Arc::new(gpu) })
+        Ok(Self {
+            gpu: Arc::new(gpu),
+            work,
+        })
     }
 
     /// The context, stream and kernels, for the ceremony seams on the same unit.
@@ -163,7 +200,7 @@ impl BlsCudaBackend {
         &self,
         pk: ProvingKeyOf<Bls12_381>,
     ) -> Result<BlsCudaCircuit, ProveError> {
-        BlsCudaCircuit::new(self.gpu.clone(), pk)
+        BlsCudaCircuit::new(self.gpu.clone(), pk, self.work)
     }
 }
 
@@ -202,6 +239,8 @@ pub struct BlsCudaCircuit {
     /// [`Self::pin_grouping`]: 0 the cost model (or `G16_BLS_CUDA_GROUP`), 1 plain, 2
     /// grouped.
     grouping: AtomicU8,
+    /// [`Work::Constant`] under [`BlsCudaBackend::constant_work`], for stage 0 too.
+    work: Work,
     /// Last, so the pool gives the key's memory back after its buffers are freed.
     _trim: PoolTrim,
 }
@@ -265,7 +304,7 @@ struct Grouping {
 }
 
 impl BlsCudaCircuit {
-    fn new(gpu: Arc<Gpu>, mut pk: ProvingKeyOf<Bls12_381>) -> Result<Self, ProveError> {
+    fn new(gpu: Arc<Gpu>, mut pk: ProvingKeyOf<Bls12_381>, work: Work) -> Result<Self, ProveError> {
         let n_priv = pk.n_vars.checked_sub(pk.n_public + 1).ok_or_else(|| {
             bad(format!(
                 "n_public {} exceeds n_vars {}",
@@ -324,10 +363,15 @@ impl BlsCudaCircuit {
             g2_share: AtomicU32::new(initial_g2_share(b_g2_gpu.is_some())),
             g2_pinned: AtomicBool::new(std::env::var_os("G16_BLS_CUDA_G2_SHARE").is_some()),
             grouping: AtomicU8::new(0),
+            work,
             b_g2_gpu,
             _trim: PoolTrim(stream),
             gpu,
         })
+    }
+
+    fn constant(&self) -> bool {
+        self.work == Work::Constant
     }
 
     /// The GPU's share of stage 6, permille of the B query from the top: `Some` pins it
@@ -392,7 +436,8 @@ impl BlsCudaCircuit {
     }
 
     /// The witness packed, classified and grouped on the host, and uploaded: Montgomery
-    /// too when `mont`.
+    /// too when `mont`. Under constant work only packed: nothing is classified or grouped,
+    /// and the classes are empty.
     fn witness_in(&self, witness: &[Fr], mont: bool) -> Result<WitnessIn, ProveError> {
         let n_pub = self.pk.n_public;
         const CHUNK: usize = 1 << 12;
@@ -402,6 +447,29 @@ impl BlsCudaCircuit {
         } else {
             Vec::new()
         };
+        if self.constant() {
+            std_host
+                .par_chunks_mut(CHUNK)
+                .zip(witness.par_chunks(CHUNK))
+                .for_each(|(d, w)| PackedScalar::pack_into(w, d));
+            if mont {
+                mont_host
+                    .par_chunks_mut(CHUNK)
+                    .zip(witness.par_chunks(CHUNK))
+                    .for_each(|(d, w)| PackedFr::pack_into(w, d));
+            }
+            let s = self.stream();
+            return Ok(WitnessIn {
+                mont: mont.then(|| upload(s, as_words(&mont_host))).transpose()?,
+                std_dev: upload(s, as_words(&std_host))?,
+                general_dev: upload(s, &[])?,
+                ones_dev: upload(s, &[])?,
+                c: Classes::default(),
+                general: Vec::new(),
+                ones: Vec::new(),
+                grouping: None,
+            });
+        }
         // Per chunk: (general, ones, widest, widest private) after packing it.
         let parts: Vec<(Vec<u32>, Vec<u32>, u32, u32)> = witness
             .par_chunks(CHUNK)
@@ -546,6 +614,24 @@ impl BlsCudaCircuit {
         let ones_g2 = w.ones.partition_point(|&i| (i as usize) < split);
         let s = self.stream();
         let mode = match &w.grouping {
+            _ if self.constant() => {
+                let n_priv = nv - self.pk.n_public - 1;
+                let take = |n: usize, set: (Group, usize)| -> Result<_, ProveError> {
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    let p = Plan::constant(n);
+                    Ok(Some((p, PlanScratch::new(s, &p, &[set])?)))
+                };
+                Mode::Constant {
+                    ab: take(nv, (Group::G1, 2))?,
+                    l: take(n_priv, (Group::G1, 1))?,
+                    g2: match gpu_g2 {
+                        true => take(nv - split, (Group::G2, 1))?,
+                        false => None,
+                    },
+                }
+            }
             _ if c.general == 0 => Mode::None,
             Some(g) => {
                 let plan = Plan::new(g.groups, 0, c.bits);
@@ -630,6 +716,33 @@ impl BlsCudaCircuit {
         let words = |base: u64, k: usize| base + 4 * k as u64;
         match &job.mode {
             Mode::None => {}
+            Mode::Constant { ab, l: lp, g2 } => {
+                // Dense: point p is witness entry `off + p`, its base the query's.
+                let points = |off: usize| Points {
+                    scalars: d(&w.std_dev),
+                    scalar_off: off as u32,
+                    // A dense plan reads no index; any valid address will do.
+                    idx: general,
+                    idx_add: 0,
+                };
+                if let Some((plan, ps)) = ab {
+                    let set = AccSet {
+                        bases: Bases::affine(g1, off_a, Group::G1),
+                        n: 2,
+                        stride: off_b1 - off_a,
+                    };
+                    launch_plan(&g.msm, s, plan, points(0), &[set], ps)?;
+                }
+                if let Some((plan, ps)) = lp {
+                    let first = n_pub + 1;
+                    let set = one(Bases::affine(g1, off_l.wrapping_add(first), Group::G1));
+                    launch_plan(&g.msm, s, plan, points(first as usize), &[set], ps)?;
+                }
+                if let (Some((plan, ps)), Some(b2)) = (g2, b2) {
+                    let set = one(Bases::affine(b2.buf, job.split as u32, Group::G2));
+                    launch_plan(&g.msm, s, plan, points(job.split), &[set], ps)?;
+                }
+            }
             Mode::Plain { ab, l: lp, g2 } => {
                 let points = |k: usize| Points {
                     scalars: d(&w.std_dev),
@@ -741,7 +854,7 @@ impl BlsCudaCircuit {
         };
         match &job.mode {
             Mode::None => {}
-            Mode::Plain { ab, l: lp, g2 } => {
+            Mode::Plain { ab, l: lp, g2 } | Mode::Constant { ab, l: lp, g2 } => {
                 if let Some((plan, ps)) = ab {
                     let pts = read_partials::<g1::Config>(s, plan, ps, 0)?;
                     a.add_assign(&combine::<g1::Config>(plan, &pts, 0));
@@ -779,7 +892,10 @@ impl BlsCudaCircuit {
 
     /// The H plan, dense over the H query, and its scratch.
     fn h_plan(&self) -> Result<(Plan, PlanScratch), ProveError> {
-        let plan = Plan::new(self.h_len(), 0, 255);
+        let plan = match self.work {
+            Work::Constant => Plan::constant(self.h_len()),
+            Work::Variable => Plan::new(self.h_len(), 0, 255),
+        };
         if std::env::var_os("G16_BLS_CUDA_PROFILE").is_some() {
             eprintln!("[bls-cuda] h {plan:?}");
         }
@@ -875,9 +991,9 @@ impl BlsCudaCircuit {
     /// the time ratio, at most halved or doubled and at most 50 permille a proof, with a
     /// 10 permille probe when the CPU has none. Metal's additive step (300 permille times the
     /// relative gap) swung a g4dn's four vCPUs between nothing and 300 ms of G2. A pinned
-    /// share stays put.
+    /// share stays put, and so does any share under constant work.
     fn steer(&self, gpu: f64, cpu: f64) {
-        if self.b_g2_gpu.is_none() || self.g2_pinned.load(Ordering::Relaxed) {
+        if self.b_g2_gpu.is_none() || self.g2_pinned.load(Ordering::Relaxed) || self.constant() {
             return;
         }
         let c = 1000.0 - self.g2_share.load(Ordering::Relaxed) as f64;
@@ -906,6 +1022,9 @@ impl BlsCudaCircuit {
             let g2 = sc.spawn(|| {
                 let p = match (&job.mode, &w.grouping, split) {
                     (_, _, 0) => G2Projective::zero(),
+                    (Mode::Constant { .. }, _, _) => {
+                        msm_view_with(self.b_g2.view(0..split), &witness[..split], Work::Constant)
+                    }
                     (Mode::Grouped { .. }, Some(g), _) => self.cpu_g2_grouped(w, g, job),
                     _ => msm_view(self.b_g2.view(0..split), &witness[..split]),
                 };
@@ -1006,6 +1125,13 @@ struct WitnessJob {
 enum Mode {
     /// No general entry: the ones sums are all there is.
     None,
+    /// Constant work: A and B1 over one dense plan of every witness entry, L over the
+    /// private ones, the GPU's B2 share over its own; no ones sums.
+    Constant {
+        ab: Option<(Plan, PlanScratch)>,
+        l: Option<(Plan, PlanScratch)>,
+        g2: Option<(Plan, PlanScratch)>,
+    },
     /// A and B1 over one plan of the general entries, L over its private suffix, the GPU's
     /// B2 share over its own suffix.
     Plain {
@@ -1028,6 +1154,12 @@ impl Mode {
     fn describe(&self) -> String {
         match self {
             Mode::None => "no general entries".into(),
+            Mode::Constant { ab, l, g2 } => format!(
+                "constant ab {:?} l {:?} g2 {:?}",
+                ab.as_ref().map(|p| p.0),
+                l.as_ref().map(|p| p.0),
+                g2.as_ref().map(|p| p.0)
+            ),
             Mode::Plain { ab, l, g2 } => format!(
                 "plain ab {:?} l {:?} g2 {:?}",
                 ab.as_ref().map(|p| p.0),
@@ -1099,8 +1231,14 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         t.gather_us += start.elapsed().as_micros() as u64;
         let start = Instant::now();
         let (vectors, h_std) = self.alloc_stage_out()?;
-        self.stages
-            .launch(&self.gpu.stages, self.stream(), &wit, &vectors, &h_std)?;
+        self.stages.launch(
+            &self.gpu.stages,
+            self.stream(),
+            &wit,
+            &vectors,
+            &h_std,
+            self.constant(),
+        )?;
         self.stream()
             .synchronize()
             .map_err(|e| drv("synchronize stages 0 to 4", e))?;
@@ -1171,8 +1309,14 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         let (vectors, h_std) = self.alloc_stage_out()?;
         let wit = w.mont.as_ref().expect("packed in Montgomery form");
         let r = self.run_msms(witness, &w, &h_std, &|| {
-            self.stages
-                .launch(&self.gpu.stages, self.stream(), wit, &vectors, &h_std)
+            self.stages.launch(
+                &self.gpu.stages,
+                self.stream(),
+                wit,
+                &vectors,
+                &h_std,
+                self.constant(),
+            )
         });
         t.msm_us += start.elapsed().as_micros() as u64;
         r

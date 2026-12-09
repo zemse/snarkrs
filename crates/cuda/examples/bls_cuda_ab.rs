@@ -5,13 +5,16 @@
 //!
 //! `cargo run --release -p snarkrs-cuda --features cuda --example bls_cuda_ab -- [NAME...]`
 //! (default js_2x2_d16 js_8x8_d32 js_16x16_d32). `CPU=0` skips the BLS CPU backend, `BN=0`
-//! BN254 CUDA. The BLS artifacts are read from `G16_BLS_ARTIFACTS` and the BN254 ones from
-//! `G16_ARTIFACTS` (defaults: the checkout's `bench/`). Fixed blinders: timing only, the
-//! proofs are not checked.
+//! BN254 CUDA, `CW=1` adds `BlsCudaBackend::constant_work` as `bls-cuda-cw`, and
+//! `WITNESS=zeros|ones|bits|value|dense` proves the BLS backends on that witness pattern
+//! instead of the artifact's (wire 0 kept at one; BN254 keeps its own). The BLS artifacts are
+//! read from `G16_BLS_ARTIFACTS` and the BN254 ones from `G16_ARTIFACTS` (defaults: the
+//! checkout's `bench/`). Fixed blinders: timing only, the proofs are not checked.
 
 use std::path::Path;
 use std::time::Instant;
 
+use ark_std::UniformRand;
 use snarkrs_cuda::bls12_381::BlsCudaBackend;
 use snarkrs_cuda::CudaBackend;
 use snarkrs_field::bls12_381::Bls12_381;
@@ -58,6 +61,8 @@ fn main() {
     let (rounds, reps) = (env("ROUNDS", 6), env("REPS", 3));
     let with_cpu = std::env::var("CPU").map_or(true, |v| v != "0");
     let with_bn = std::env::var("BN").map_or(true, |v| v != "0");
+    let with_cw = std::env::var("CW").is_ok_and(|v| v == "1");
+    let pattern = std::env::var("WITNESS").ok().filter(|v| !v.is_empty());
     let names: Vec<String> = std::env::args().skip(1).collect();
     let names = if names.is_empty() {
         vec![
@@ -77,6 +82,7 @@ fn main() {
         dir_of("G16_ARTIFACTS", "artifacts"),
     );
     let cuda = BlsCudaBackend::new().unwrap();
+    let cw = with_cw.then(|| BlsCudaBackend::constant_work().unwrap());
     let bn_cuda = with_bn.then(|| CudaBackend::new().unwrap());
     for name in names {
         let dir = bls_root.join(&name);
@@ -84,13 +90,32 @@ fn main() {
             snarkrs_formats::bls12_381::ProvingKey::load_unchecked(&dir.join("circuit.zkey"))
                 .unwrap()
         };
-        let w = snarkrs_formats::bls12_381::Witness::load(&dir.join("circuit.wtns"))
+        let mut w = snarkrs_formats::bls12_381::Witness::load(&dir.join("circuit.wtns"))
             .unwrap()
             .0;
+        if let Some(p) = &pattern {
+            use snarkrs_field::bls12_381::Fr;
+            let mut rng = ark_std::test_rng();
+            let v = Fr::rand(&mut rng);
+            for (i, x) in w.iter_mut().enumerate().skip(1) {
+                *x = match p.as_str() {
+                    "zeros" => Fr::from(0u64),
+                    "ones" => Fr::from(1u64),
+                    "bits" => Fr::from((i % 2) as u64),
+                    "value" => v,
+                    "dense" => Fr::rand(&mut rng),
+                    other => panic!("WITNESS={other}: expected zeros, ones, bits, value or dense"),
+                };
+            }
+        }
         let start = Instant::now();
         let gpu = cuda.prepare(pk()).unwrap();
         let prep = start.elapsed().as_secs_f64() * 1e3;
         let mut backends: Vec<(&str, Circuit)> = vec![("bls-cuda", Circuit::Bls(gpu, w.clone()))];
+        if let Some(cw) = &cw {
+            let c = cw.prepare(pk()).unwrap();
+            backends.push(("bls-cuda-cw", Circuit::Bls(c, w.clone())));
+        }
         if with_cpu {
             let cpu = BlsCpuBackend::new().prepare(pk()).unwrap();
             backends.push(("bls-cpu", Circuit::Bls(cpu, w.clone())));
@@ -98,7 +123,7 @@ fn main() {
         let bn = bn_root.join(&name);
         if let Some(m) = bn_cuda
             .as_ref()
-            .filter(|_| bn.join("circuit.zkey").is_file())
+            .filter(|_| bn.join("circuit.zkey").is_file() && pattern.is_none())
         {
             let pk = snarkrs_formats::ProvingKey::load_unchecked(&bn.join("circuit.zkey")).unwrap();
             let w = snarkrs_formats::wtns::Witness::load(&bn.join("circuit.wtns"))
@@ -129,7 +154,8 @@ fn main() {
                 round_medians[b].push(median(&mut times));
             }
         }
-        println!("{name} (bls-cuda prepare {prep:.0} ms, {rounds} rounds x {reps}):");
+        let on = pattern.as_deref().unwrap_or("its witness");
+        println!("{name} on {on} (bls-cuda prepare {prep:.0} ms, {rounds} rounds x {reps}):");
         let mut mom = vec![0.0; k];
         for b in 0..k {
             mom[b] = median(&mut round_medians[b]);

@@ -15,14 +15,16 @@
 #define G16_BLS_STAGES_CU
 
 // One CSR row's dot product with the witness. Witness values 0 and 1, most of a circom
-// witness, skip the multiply; exact either way.
+// witness, skip the multiply unless `skip` is off (constant work, where the skip is the
+// leak); exact either way.
 __device__ __forceinline__ BlsFr bls_row_dot(
     const unsigned int* row_ptr,
     const unsigned int* signal,
     const unsigned int* value_id,
     const BlsFr* value,
     const BlsFr* witness,
-    unsigned int row)
+    unsigned int row,
+    bool skip)
 {
     BlsFr acc = bls_fr_zero();
     BlsFr one = bls_fr_one();
@@ -30,11 +32,11 @@ __device__ __forceinline__ BlsFr bls_row_dot(
     unsigned int hi = row_ptr[row + 1u];
     for (unsigned int k = lo; k < hi; k++) {
         BlsFr w = witness[signal[k]];
-        if (bls_fr_is_zero(w)) {
+        if (skip && bls_fr_is_zero(w)) {
             continue;
         }
         BlsFr v = value[value_id[k]];
-        if (bls_fr_eq(w, one)) {
+        if (skip && bls_fr_eq(w, one)) {
             acc = bls_fr_add(acc, v);
         } else {
             acc = bls_fr_add(acc, bls_fr_mul(v, w));
@@ -56,14 +58,16 @@ extern "C" __global__ void bls_gather_abc(
     BlsFr* out_b,
     BlsFr* out_c,
     unsigned int n,
-    const BlsFr* value)
+    const BlsFr* value,
+    unsigned int constant_work)
 {
     unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= n) {
         return;
     }
-    BlsFr a = bls_row_dot(row_ptr_a, signal_a, value_id_a, value, witness, gid);
-    BlsFr b = bls_row_dot(row_ptr_b, signal_b, value_id_b, value, witness, gid);
+    bool skip = constant_work == 0u;
+    BlsFr a = bls_row_dot(row_ptr_a, signal_a, value_id_a, value, witness, gid, skip);
+    BlsFr b = bls_row_dot(row_ptr_b, signal_b, value_id_b, value, witness, gid, skip);
     out_a[gid] = a;
     out_b[gid] = b;
     out_c[gid] = bls_fr_mul(a, b);

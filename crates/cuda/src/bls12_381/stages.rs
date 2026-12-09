@@ -214,7 +214,8 @@ impl StagesResident {
 
     /// Launches stages 0 to 4 on `stream`: the gather from `witness` (Montgomery, `n_vars`)
     /// into the three domain vectors of `vectors`, then each vector's transforms, the last
-    /// one storing `H` in standard form into `h_std`.
+    /// one storing `H` in standard form into `h_std`. Under `constant_work` the gather
+    /// multiplies every term, a 0 or 1 witness value included.
     ///
     /// Re-runnable: nothing here writes `witness`, and the gather rewrites every vector.
     pub(crate) fn launch(
@@ -224,6 +225,7 @@ impl StagesResident {
         witness: &CudaSlice<u32>,
         vectors: &CudaSlice<u32>,
         h_std: &CudaSlice<u32>,
+        constant_work: bool,
     ) -> Result<(), ProveError> {
         let n = self.domain.size();
         let n32 = n as u32;
@@ -252,8 +254,9 @@ impl StagesResident {
         for a in &args {
             lb.arg(a);
         }
-        lb.arg(&n32).arg(&values);
-        // SAFETY: the twelve parameters match `bls_gather_abc` in order and type (device
+        let cw = u32::from(constant_work);
+        lb.arg(&n32).arg(&values).arg(&cw);
+        // SAFETY: the thirteen parameters match `bls_gather_abc` in order and type (device
         // pointers as `u64`); every vector holds `n` Fr, both CSR matrices were checked
         // against `n` and `n_vars` at prepare, and the kernel guards its tail block.
         unsafe { lb.launch(cfg) }.map_err(|e| drv("launch bls_gather_abc", e))?;
