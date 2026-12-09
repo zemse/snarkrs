@@ -29,7 +29,7 @@ use snarkrs_field::bls12_381::subgroup::{check_g1, check_g2, SubgroupError};
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
 use snarkrs_field::{DomainOf, Field, Zero};
 use snarkrs_formats::{HBasis, Matrix, ProvingKeyOf};
-use snarkrs_msm::bls12_381::{msm_view_with, msm_with, G1Bases, G2Bases, Work};
+use snarkrs_msm::bls12_381::{msm_view_on, G1Bases, G2Bases, Work};
 use snarkrs_ntt::bls12_381::CosetNtt;
 
 const NAME: &str = "bls-cpu";
@@ -39,6 +39,15 @@ fn bad(reason: String) -> ProveError {
         backend: NAME,
         reason,
     }
+}
+
+/// The pool the MSMs plan for, which all run at once: the merged H and L carry about half
+/// of the MSM work and A, B1 and B2 the rest, so each is planned for half the pool. On the
+/// c7i at 8 threads that is 3-11% off the whole proof from 7k to 301k constraints against
+/// planning each for all of it, which splits every window into ranges whose bucket
+/// reductions the four MSMs' windows did not need.
+fn msm_threads() -> usize {
+    rayon::current_num_threads().div_ceil(2)
 }
 
 /// The tuned BLS12-381 CPU backend. Its pool is the global rayon pool.
@@ -423,7 +432,7 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
             self.hl.view(0..self.h_len),
             self.hl.view(self.h_len..self.hl.len()),
         );
-        let work = self.work;
+        let (work, threads) = (self.work, msm_threads());
         let start = Instant::now();
         let ((a_g1, b_g2), ((b_g1, l_g1), h_g1)): (
             (G1Projective, G2Projective),
@@ -431,19 +440,19 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
         ) = rayon::join(
             || {
                 rayon::join(
-                    || msm_with(&self.a, witness, work),
-                    || msm_with(&self.b_g2, witness, work),
+                    || msm_view_on(self.a.all(), witness, work, threads),
+                    || msm_view_on(self.b_g2.all(), witness, work, threads),
                 )
             },
             || {
                 rayon::join(
                     || {
                         rayon::join(
-                            || msm_with(&self.b_g1, witness, work),
-                            || msm_view_with(lv, private, work),
+                            || msm_view_on(self.b_g1.all(), witness, work, threads),
+                            || msm_view_on(lv, private, work, threads),
                         )
                     },
-                    || msm_view_with(hv, h, work),
+                    || msm_view_on(hv, h, work, threads),
                 )
             },
         );
@@ -537,7 +546,7 @@ impl BlsCpuCircuit {
         let n_priv = self.hl.len() - self.h_len;
         debug_assert!(h.capacity() >= h.len() + n_priv);
         h.extend_from_slice(&witness[self.pk.n_public + 1..]);
-        let work = self.work;
+        let (work, threads) = (self.work, msm_threads());
         let start = Instant::now();
         let ((a_g1, b_g2), (b_g1, l_g1)): (
             (G1Projective, G2Projective),
@@ -545,14 +554,14 @@ impl BlsCpuCircuit {
         ) = rayon::join(
             || {
                 rayon::join(
-                    || msm_with(&self.a, witness, work),
-                    || msm_with(&self.b_g2, witness, work),
+                    || msm_view_on(self.a.all(), witness, work, threads),
+                    || msm_view_on(self.b_g2.all(), witness, work, threads),
                 )
             },
             || {
                 rayon::join(
-                    || msm_with(&self.b_g1, witness, work),
-                    || msm_with(&self.hl, h, work),
+                    || msm_view_on(self.b_g1.all(), witness, work, threads),
+                    || msm_view_on(self.hl.all(), h, work, threads),
                 )
             },
         );

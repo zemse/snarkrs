@@ -423,7 +423,12 @@ fn counts(pk: &ProvingKeyOf<Bls12_381>, w: &[Fr], h: &[Fr]) {
         (3 * n * 32) >> 20,
         (n * 32) >> 20
     );
-    println!("segment 3  four MSMs concurrently (rayon::join), each planned for the whole pool:");
+    // BlsCpuBackend's msm_threads: the joined MSMs plan for half the pool.
+    let threads = threads.div_ceil(2);
+    println!(
+        "segment 3  four MSMs concurrently (rayon::join), each planned for half the pool \
+         ({threads} threads):"
+    );
     let inf =
         |q: &[snarkrs_field::bls12_381::G1Affine]| q.iter().map(|p| p.infinity).collect::<Vec<_>>();
     let private = &w[pk.n_public + 1..];

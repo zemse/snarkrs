@@ -433,12 +433,24 @@ pub fn msm_view_with<P: MsmCurve>(
     scalars: &[Fr],
     work: Work,
 ) -> Projective<P> {
+    msm_view_on(bases, scalars, work, rayon::current_num_threads())
+}
+
+/// [`msm_view_with`] planned for `threads` threads rather than the whole pool, for an MSM
+/// that runs beside others: fewer threads mean fewer point ranges, so fewer bucket
+/// reductions, while the other MSMs' windows keep the rest of the pool busy. Only the
+/// window width and the ranges follow `threads`; the tasks still run on the whole pool.
+pub fn msm_view_on<P: MsmCurve>(
+    bases: BasesView<'_, P>,
+    scalars: &[Fr],
+    work: Work,
+    threads: usize,
+) -> Projective<P> {
     let scan = prescan(bases, scalars, work);
     let m = scan.idx.len();
     if m == 0 {
         return Projective::zero();
     }
-    let threads = rayon::current_num_threads();
     let c = window_size(m, threads);
     let windows = RECODE_BITS.div_ceil(c as usize);
     let ranges = ranges(m, c, windows, threads);
