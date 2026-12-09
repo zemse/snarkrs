@@ -5,7 +5,8 @@
 //! - Fq, Fq2 and Fr on the raw layer and on ark-ff: multiply latency (one dependent chain),
 //!   then mul, sqr, add and sub throughput (eight interleaved chains).
 //! - Fq on AVX-512 IFMA, eight lanes a vector, where the CPU has it: mul, sqr, add and sub
-//!   copied from `snarkrs_msm::bls12_381::ifma`, timed over four interleaved chains.
+//!   copied from `snarkrs_msm::bls12_381::ifma`, timed over four interleaved chains, and
+//!   (`ports`) how many `vpmadd52` and other zmm instructions the core starts a cycle.
 //! - G1 and G2 XYZZ madd and add, four independent accumulators.
 //! - The scalar batched-affine fill (`BucketFill`) per insert, at the bucket counts the
 //!   MSMs use, then its running sum per bucket.
@@ -15,7 +16,7 @@
 //!   L2 to DRAM.
 //! - rayon fork/join: an empty `join`, and a `par_iter` of `2 x threads` empty tasks.
 //!
-//! `cargo run --release -p snarkrs-msm --example bls_intrinsics -- [field|point|fill|msm|mem|pool]...`
+//! `cargo run --release -p snarkrs-msm --example bls_intrinsics -- [field|ports|point|fill|msm|mem|pool]...`
 //! (default all). `REPS` (default 7) repeats each measurement and prints the median.
 
 use std::hint::black_box;
@@ -207,11 +208,17 @@ fn field() {
     ifma::probe();
 }
 
+fn ports() {
+    #[cfg(target_arch = "x86_64")]
+    ifma::ports();
+}
+
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::needless_range_loop)]
 mod ifma {
     //! `snarkrs_msm::bls12_381::ifma`'s field kernels, copied: radix 2^52, eight limbs,
-    //! Montgomery with R = 2^416, values lazy in `[0, 2p)`, one Fq a 64-bit lane.
+    //! Montgomery with R = 2^416, one Fq a 64-bit lane, sums and differences carried but
+    //! not reduced.
     use super::*;
     use core::arch::x86_64::*;
     use snarkrs_field::bls12_381::raw::{FQ_MOD, FQ_N0};
@@ -234,19 +241,28 @@ mod ifma {
         }
         l
     }
-    const fn twice(x: [u64; 6]) -> [u64; 6] {
-        [
-            x[0] << 1,
-            x[1] << 1 | x[0] >> 63,
-            x[2] << 1 | x[1] >> 63,
-            x[3] << 1 | x[2] >> 63,
-            x[4] << 1 | x[3] >> 63,
-            x[5] << 1 | x[4] >> 63,
-        ]
-    }
     const P: [u64; N] = to_52(FQ_MOD);
-    const P2: [u64; N] = to_52(twice(FQ_MOD));
     const K0: u64 = FQ_N0 & MASK;
+    /// `3p` with 2^52 lent to every limb below the top one, as the library's `LENT52[3]`.
+    const LENT_3P: [u64; N] = {
+        let mut m = [0u64; N];
+        let mut carry = 0;
+        let mut j = 0;
+        while j < N {
+            let t = 3 * P[j] + carry;
+            m[j] = t & MASK;
+            carry = t >> 52;
+            j += 1;
+        }
+        m[0] += 1 << 52;
+        j = 1;
+        while j < N - 1 {
+            m[j] += (1 << 52) - 1;
+            j += 1;
+        }
+        m[N - 1] -= 1;
+        m
+    };
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
@@ -258,93 +274,54 @@ mod ifma {
         v
     }
 
-    #[inline]
-    #[target_feature(enable = "avx512f,avx512ifma")]
-    fn select(m: __mmask8, if_set: &V, otherwise: &V) -> V {
-        let mut r = *otherwise;
+    /// Row `i` of the product `a b` into columns `i..=i + 8`.
+    #[inline(always)]
+    unsafe fn product_row(t: &mut [__m512i; 2 * N], a: &V, b: &V, i: usize) {
         for j in 0..N {
-            r[j] = _mm512_mask_blend_epi64(m, otherwise[j], if_set[j]);
+            t[i + j] = _mm512_madd52lo_epu64(t[i + j], a[j], b[i]);
         }
-        r
+        for j in 0..N {
+            t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], a[j], b[i]);
+        }
     }
 
-    /// Montgomery product `a b / 2^416`. Inputs and output in `[0, 2p)`, limbs normalised.
-    /// A column takes at most four terms below 2^52 a row plus the carry, so none overflows
-    /// in eight rows.
-    #[inline]
-    #[target_feature(enable = "avx512f,avx512ifma")]
-    fn mul(a: &V, b: &V) -> V {
-        let z = _mm512_setzero_si512();
-        let mask = _mm512_set1_epi64(MASK as i64);
-        let k0 = _mm512_set1_epi64(K0 as i64);
+    /// Montgomery row `i`: adds `m p 2^(52 i)` with `m` clearing column `i`, into columns
+    /// `i + 1..=i + 8`. The column's low 52 bits cancel against `m p[0]`, so its carry is
+    /// `(t + 2^52 - 1) >> 52`, which does not wait for `m`; `round` says the caller has not
+    /// already put that `2^52 - 1` into the column.
+    #[inline(always)]
+    unsafe fn reduce_row(t: &mut [__m512i; 2 * N], i: usize, round: bool) {
         let p = splat(&P);
-        let mut t = [z; N + 1];
-        for &bi in b {
-            for j in 0..N {
-                t[j] = _mm512_madd52lo_epu64(t[j], a[j], bi);
-            }
-            for j in 0..N {
-                t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], a[j], bi);
-            }
-            let m = _mm512_madd52lo_epu64(z, t[0], k0);
-            for j in 0..N {
-                t[j] = _mm512_madd52lo_epu64(t[j], m, p[j]);
-            }
-            for j in 0..N {
-                t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], m, p[j]);
-            }
-            t[1] = _mm512_add_epi64(t[1], _mm512_srli_epi64::<52>(t[0]));
-            for j in 0..N {
-                t[j] = t[j + 1];
-            }
-            t[N] = z;
+        let k0 = _mm512_set1_epi64(K0 as i64);
+        let (m, c) = if round {
+            let mask = _mm512_set1_epi64(MASK as i64);
+            (
+                _mm512_madd52lo_epu64(_mm512_setzero_si512(), t[i], k0),
+                _mm512_srli_epi64::<52>(_mm512_add_epi64(t[i], mask)),
+            )
+        } else {
+            // (t + 2^52 - 1) k0 = t k0 - k0 mod 2^52, and later products read 52 bits of m.
+            (
+                _mm512_madd52lo_epu64(k0, t[i], k0),
+                _mm512_srli_epi64::<52>(t[i]),
+            )
+        };
+        let c = _mm512_madd52lo_epu64(c, m, p[1]);
+        t[i + 1] = _mm512_madd52hi_epu64(t[i + 1], m, p[0]);
+        t[i + 1] = _mm512_add_epi64(t[i + 1], c);
+        for j in 2..N {
+            t[i + j] = _mm512_madd52lo_epu64(t[i + j], m, p[j]);
         }
-        let mut r = [z; N];
-        r.copy_from_slice(&t[..N]);
-        for j in 0..N - 1 {
-            r[j + 1] = _mm512_add_epi64(r[j + 1], _mm512_srli_epi64::<52>(r[j]));
-            r[j] = _mm512_and_si512(r[j], mask);
+        for j in 1..N {
+            t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], m, p[j]);
         }
-        r
     }
 
-    /// `a^2 / 2^416`, the same value [`mul`] gives for `mul(a, a)` and under the same input
-    /// bounds, from 36 limb products instead of 64: the 28 cross products are taken once and
-    /// doubled. The product is summed in sixteen columns first and reduced after, row by row
-    /// as in [`mul`]. No column overflows: each holds at most eight cross terms below 2^52,
-    /// doubled, two square terms and two reduction terms a row before its carry is taken.
-    #[inline]
-    #[target_feature(enable = "avx512f,avx512ifma")]
-    fn sqr(a: &V) -> V {
-        let z = _mm512_setzero_si512();
+    /// The high half of a reduced double-width product, limbs normalised.
+    #[inline(always)]
+    unsafe fn carry_high(t: &[__m512i; 2 * N]) -> V {
         let mask = _mm512_set1_epi64(MASK as i64);
-        let k0 = _mm512_set1_epi64(K0 as i64);
-        let p = splat(&P);
-        let mut t = [z; 2 * N];
-        for i in 0..N {
-            for j in i + 1..N {
-                t[i + j] = _mm512_madd52lo_epu64(t[i + j], a[i], a[j]);
-                t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], a[i], a[j]);
-            }
-        }
-        for c in t.iter_mut() {
-            *c = _mm512_add_epi64(*c, *c);
-        }
-        for i in 0..N {
-            t[2 * i] = _mm512_madd52lo_epu64(t[2 * i], a[i], a[i]);
-            t[2 * i + 1] = _mm512_madd52hi_epu64(t[2 * i + 1], a[i], a[i]);
-        }
-        for i in 0..N {
-            let m = _mm512_madd52lo_epu64(z, t[i], k0);
-            for j in 0..N {
-                t[i + j] = _mm512_madd52lo_epu64(t[i + j], m, p[j]);
-            }
-            for j in 0..N {
-                t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], m, p[j]);
-            }
-            t[i + 1] = _mm512_add_epi64(t[i + 1], _mm512_srli_epi64::<52>(t[i]));
-        }
-        let mut r = [z; N];
+        let mut r = [_mm512_setzero_si512(); N];
         r.copy_from_slice(&t[N..]);
         for j in 0..N - 1 {
             r[j + 1] = _mm512_add_epi64(r[j + 1], _mm512_srli_epi64::<52>(r[j]));
@@ -353,68 +330,109 @@ mod ifma {
         r
     }
 
-    /// `x - m` where that does not borrow, else `x`. Normalised limbs in and out.
+    /// Montgomery product `a b / 2^416`: limbs normalised in and out, the output below `2p`
+    /// for inputs below `2^17 p` (it is under `p + a b / 2^416`, and `p < 2^381`). The rows are
+    /// written out one by one so the sixteen columns stay in registers, each product row a row
+    /// ahead of the reduction it feeds. A column takes at most 32 terms below 2^52, the
+    /// rounding constant and a carry, so none overflows.
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
-    fn cond_sub(x: &V, m: &[u64; N]) -> V {
-        let mask = _mm512_set1_epi64(MASK as i64);
-        let mut d = *x;
-        let mut borrow = _mm512_setzero_si512();
-        for j in 0..N {
-            let t = _mm512_sub_epi64(
-                _mm512_sub_epi64(x[j], _mm512_set1_epi64(m[j] as i64)),
-                borrow,
-            );
-            borrow = _mm512_srli_epi64::<63>(t);
-            d[j] = _mm512_and_si512(t, mask);
+    fn mul(a: &V, b: &V) -> V {
+        let mut t = [_mm512_setzero_si512(); 2 * N];
+        for c in &mut t[..N] {
+            *c = _mm512_set1_epi64(MASK as i64);
         }
-        let keep = _mm512_test_epi64_mask(borrow, borrow);
-        select(keep, x, &d)
+        // SAFETY: the target features are this function's.
+        unsafe {
+            product_row(&mut t, a, b, 0);
+            macro_rules! rows {
+                ($($i:literal)*) => { $(
+                    if $i + 1 < N {
+                        product_row(&mut t, a, b, $i + 1);
+                    }
+                    reduce_row(&mut t, $i, false);
+                )* };
+            }
+            rows!(0 1 2 3 4 5 6 7);
+            carry_high(&t)
+        }
     }
 
-    /// `a + b`, inputs and output in `[0, 2p)`.
+    /// `a^2 / 2^416`, the same value [`mul`] gives for `mul(a, a)` and under the same bounds,
+    /// from 36 limb products instead of 64: the 28 cross products are taken once and doubled.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    fn sqr(a: &V) -> V {
+        let mut t = [_mm512_setzero_si512(); 2 * N];
+        for i in 0..N {
+            for j in i + 1..N {
+                t[i + j] = _mm512_madd52lo_epu64(t[i + j], a[i], a[j]);
+            }
+            for j in i + 1..N {
+                t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], a[i], a[j]);
+            }
+        }
+        for c in &mut t[1..2 * N - 1] {
+            *c = _mm512_add_epi64(*c, *c);
+        }
+        for i in 0..N {
+            t[2 * i] = _mm512_madd52lo_epu64(t[2 * i], a[i], a[i]);
+            t[2 * i + 1] = _mm512_madd52hi_epu64(t[2 * i + 1], a[i], a[i]);
+        }
+        // SAFETY: the target features are this function's.
+        unsafe {
+            macro_rules! rows {
+                ($($i:literal)*) => { $( reduce_row(&mut t, $i, true); )* };
+            }
+            rows!(0 1 2 3 4 5 6 7);
+            carry_high(&t)
+        }
+    }
+
+    /// Normalises the limbs of a non-negative value below 2^416 whose limbs may be anything
+    /// in `(-2^62, 2^62)`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    fn carry(x: &V) -> V {
+        let mask = _mm512_set1_epi64(MASK as i64);
+        let mut r = *x;
+        for j in 0..N - 1 {
+            r[j + 1] = _mm512_add_epi64(r[j + 1], _mm512_srai_epi64::<52>(r[j]));
+            r[j] = _mm512_and_si512(r[j], mask);
+        }
+        r
+    }
+
+    /// `a + b` limb by limb, not carried: an operand for [`add`], [`sub`] and [`sub_fold`].
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    fn add_lazy(a: &V, b: &V) -> V {
+        let mut s = *a;
+        for j in 0..N {
+            s[j] = _mm512_add_epi64(a[j], b[j]);
+        }
+        s
+    }
+
+    /// `a + b`, normalised and not reduced.
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
     fn add(a: &V, b: &V) -> V {
-        let mask = _mm512_set1_epi64(MASK as i64);
-        let mut s = [_mm512_setzero_si512(); N];
-        let mut carry = _mm512_setzero_si512();
-        for j in 0..N {
-            let t = _mm512_add_epi64(_mm512_add_epi64(a[j], b[j]), carry);
-            carry = _mm512_srli_epi64::<52>(t);
-            s[j] = if j < N - 1 {
-                _mm512_and_si512(t, mask)
-            } else {
-                t
-            };
-        }
-        cond_sub(&s, &P2)
+        carry(&add_lazy(a, b))
     }
 
-    /// `a - b` as `a + 2p - b`, inputs and output in `[0, 2p)`.
+    /// `a + 3p - b`, normalised: the library's `sub(a, b, 3)`.
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
     fn sub(a: &V, b: &V) -> V {
-        let mask = _mm512_set1_epi64(MASK as i64);
-        let mut s = [_mm512_setzero_si512(); N];
-        let mut carry = _mm512_setzero_si512();
+        let mut d = *a;
         for j in 0..N {
-            let t = _mm512_add_epi64(
-                _mm512_sub_epi64(
-                    _mm512_add_epi64(a[j], _mm512_set1_epi64(P2[j] as i64)),
-                    b[j],
-                ),
-                carry,
+            d[j] = _mm512_sub_epi64(
+                _mm512_add_epi64(a[j], _mm512_set1_epi64(LENT_3P[j] as i64)),
+                b[j],
             );
-            // Arithmetic shift: a limb may go negative before the carry settles it.
-            carry = _mm512_srai_epi64::<52>(t);
-            s[j] = if j < N - 1 {
-                _mm512_and_si512(t, mask)
-            } else {
-                t
-            };
         }
-        cond_sub(&s, &P2)
+        carry(&d)
     }
 
     #[derive(Clone, Copy)]
@@ -425,7 +443,8 @@ mod ifma {
         Sub,
     }
 
-    /// `CHAINS` interleaved vector chains of `iters` operations each.
+    /// `CHAINS` interleaved vector chains of `iters` operations each. The sums and
+    /// differences grow by a few `p` a step, far from 2^416 over a run.
     #[target_feature(enable = "avx512f,avx512ifma")]
     fn run<const CHAINS: usize>(op: Op, iters: usize, seed: u64) -> V {
         let mut x: [V; CHAINS] = core::array::from_fn(|k| {
@@ -433,6 +452,7 @@ mod ifma {
             for j in 0..N {
                 v[j] = _mm512_set1_epi64((((seed + k as u64 + 1) * (j as u64 + 3)) & MASK) as i64);
             }
+            v[N - 1] = _mm512_srli_epi64::<36>(v[N - 1]);
             v
         });
         let b = x[0];
@@ -462,10 +482,12 @@ mod ifma {
         }
         let iters = CHAIN / 8;
         // SAFETY: the features were detected above.
-        let lat = || {
-            let s = Instant::now();
-            black_box(unsafe { run::<1>(Op::Mul, iters, 1) });
-            s.elapsed().as_nanos() as f64 / (iters * 8) as f64
+        let lat = |op: Op| {
+            med(|| {
+                let s = Instant::now();
+                black_box(unsafe { run::<1>(op, iters, 1) });
+                s.elapsed().as_nanos() as f64 / (iters * 8) as f64
+            })
         };
         let tput = |op: Op| {
             med(|| {
@@ -474,22 +496,117 @@ mod ifma {
                 s.elapsed().as_nanos() as f64 / (iters * 4 * 8) as f64
             })
         };
-        let all = med(|| {
-            all_threads(iters * 4 * 8, |t| {
-                black_box(unsafe { run::<4>(Op::Mul, iters, t as u64) });
+        let all = |op: Op| {
+            med(|| {
+                all_threads(iters * 4 * 8, |t| {
+                    black_box(unsafe { run::<4>(op, iters, t as u64) });
+                })
             })
-        });
+        };
         println!(
-            "{:<14} mul lat {:7.2} ns | 1T tput mul {:7.2}  sqr {:7.2}  add {:6.2}  sub {:6.2} ns | all-thread mul {:7.3} ns/op ({:.0} M/s)   [per lane; latency is one 8-lane chain]",
+            "{:<14} lat mul {:6.2}  sqr {:6.2} ns | 1T tput mul {:6.2}  sqr {:6.2}  add {:5.2}  sub {:5.2} ns | all-thread mul {:6.3}  sqr {:6.3} ns/op   [per lane; latency is one 8-lane chain]",
             "Fq IFMA x8",
-            med(lat),
+            lat(Op::Mul),
+            lat(Op::Sqr),
             tput(Op::Mul),
             tput(Op::Sqr),
             tput(Op::Add),
             tput(Op::Sub),
-            all,
-            1e3 / all
+            all(Op::Mul),
+            all(Op::Sqr),
         );
+    }
+
+    /// How many of a zmm instruction the core starts a cycle: the time per instruction of
+    /// 1, 4 and 8 independent register chains of it, in cycles, the cycle taken from the
+    /// single chain and the instruction's known latency (4 for `vpmadd52`, 1 for the
+    /// others) so that the AVX-512 frequency licence cancels out. 0.5 at 8 chains is two
+    /// ports, 1.0 is one.
+    pub fn ports() {
+        use core::arch::asm;
+        if !(is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512ifma")) {
+            println!("ports          no AVX-512 IFMA on this CPU");
+            return;
+        }
+        const IT: u64 = 50_000_000;
+        macro_rules! timed {
+            ($k:literal; $($ins:literal),*) => {{
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let s = Instant::now();
+                    // SAFETY: register-only instructions the CPU was checked for; every
+                    // register written is declared.
+                    unsafe {
+                        asm!(
+                            "vpternlogq zmm16, zmm16, zmm16, 0xff",
+                            "vpsrlq zmm16, zmm16, 13",
+                            "vmovdqa64 zmm17, zmm16",
+                            "vmovdqa64 zmm0, zmm16", "vmovdqa64 zmm1, zmm16",
+                            "vmovdqa64 zmm2, zmm16", "vmovdqa64 zmm3, zmm16",
+                            "vmovdqa64 zmm4, zmm16", "vmovdqa64 zmm5, zmm16",
+                            "vmovdqa64 zmm6, zmm16", "vmovdqa64 zmm7, zmm16",
+                            "2:", $($ins,)* "dec {c}", "jnz 2b",
+                            c = inout(reg) IT => _,
+                            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                            out("zmm16") _, out("zmm17") _,
+                            options(nomem, nostack),
+                        );
+                    }
+                    best = best.min(s.elapsed().as_nanos() as f64 / IT as f64 / $k as f64);
+                }
+                best
+            }};
+        }
+        let report = |name: &str, latency: f64, k1: f64, k4: f64, k8: f64| {
+            let cycle = k1 / latency;
+            println!(
+                "ports {name:<16} cycles an instruction: 4 chains {:5.2}, 8 chains {:5.2}   [one chain {k1:.3} ns = {latency} cycles, {:.2} GHz]",
+                k4 / cycle,
+                k8 / cycle,
+                1.0 / cycle
+            );
+        };
+        {
+            let k1 = timed!(1; "vpmadd52luq zmm0, zmm0, zmm17");
+            let k4 = timed!(4;
+                "vpmadd52luq zmm0, zmm0, zmm17", "vpmadd52luq zmm1, zmm1, zmm17", "vpmadd52luq zmm2, zmm2, zmm17", "vpmadd52luq zmm3, zmm3, zmm17");
+            let k8 = timed!(8;
+                "vpmadd52luq zmm0, zmm0, zmm17", "vpmadd52luq zmm1, zmm1, zmm17", "vpmadd52luq zmm2, zmm2, zmm17", "vpmadd52luq zmm3, zmm3, zmm17", "vpmadd52luq zmm4, zmm4, zmm17", "vpmadd52luq zmm5, zmm5, zmm17", "vpmadd52luq zmm6, zmm6, zmm17", "vpmadd52luq zmm7, zmm7, zmm17");
+            report("vpmadd52luq zmm", 4.0, k1, k4, k8);
+        }
+        {
+            let k1 = timed!(1; "vpmadd52huq zmm0, zmm0, zmm17");
+            let k4 = timed!(4;
+                "vpmadd52huq zmm0, zmm0, zmm17", "vpmadd52huq zmm1, zmm1, zmm17", "vpmadd52huq zmm2, zmm2, zmm17", "vpmadd52huq zmm3, zmm3, zmm17");
+            let k8 = timed!(8;
+                "vpmadd52huq zmm0, zmm0, zmm17", "vpmadd52huq zmm1, zmm1, zmm17", "vpmadd52huq zmm2, zmm2, zmm17", "vpmadd52huq zmm3, zmm3, zmm17", "vpmadd52huq zmm4, zmm4, zmm17", "vpmadd52huq zmm5, zmm5, zmm17", "vpmadd52huq zmm6, zmm6, zmm17", "vpmadd52huq zmm7, zmm7, zmm17");
+            report("vpmadd52huq zmm", 4.0, k1, k4, k8);
+        }
+        {
+            let k1 = timed!(1; "vpaddq zmm0, zmm0, zmm17");
+            let k4 = timed!(4;
+                "vpaddq zmm0, zmm0, zmm17", "vpaddq zmm1, zmm1, zmm17", "vpaddq zmm2, zmm2, zmm17", "vpaddq zmm3, zmm3, zmm17");
+            let k8 = timed!(8;
+                "vpaddq zmm0, zmm0, zmm17", "vpaddq zmm1, zmm1, zmm17", "vpaddq zmm2, zmm2, zmm17", "vpaddq zmm3, zmm3, zmm17", "vpaddq zmm4, zmm4, zmm17", "vpaddq zmm5, zmm5, zmm17", "vpaddq zmm6, zmm6, zmm17", "vpaddq zmm7, zmm7, zmm17");
+            report("vpaddq zmm", 1.0, k1, k4, k8);
+        }
+        {
+            let k1 = timed!(1; "vpsrlq zmm0, zmm0, 1");
+            let k4 = timed!(4;
+                "vpsrlq zmm0, zmm0, 1", "vpsrlq zmm1, zmm1, 1", "vpsrlq zmm2, zmm2, 1", "vpsrlq zmm3, zmm3, 1");
+            let k8 = timed!(8;
+                "vpsrlq zmm0, zmm0, 1", "vpsrlq zmm1, zmm1, 1", "vpsrlq zmm2, zmm2, 1", "vpsrlq zmm3, zmm3, 1", "vpsrlq zmm4, zmm4, 1", "vpsrlq zmm5, zmm5, 1", "vpsrlq zmm6, zmm6, 1", "vpsrlq zmm7, zmm7, 1");
+            report("vpsrlq zmm, 1", 1.0, k1, k4, k8);
+        }
+        {
+            let k1 = timed!(1; "vpunpcklqdq zmm0, zmm0, zmm17");
+            let k4 = timed!(4;
+                "vpunpcklqdq zmm0, zmm0, zmm17", "vpunpcklqdq zmm1, zmm1, zmm17", "vpunpcklqdq zmm2, zmm2, zmm17", "vpunpcklqdq zmm3, zmm3, zmm17");
+            let k8 = timed!(8;
+                "vpunpcklqdq zmm0, zmm0, zmm17", "vpunpcklqdq zmm1, zmm1, zmm17", "vpunpcklqdq zmm2, zmm2, zmm17", "vpunpcklqdq zmm3, zmm3, zmm17", "vpunpcklqdq zmm4, zmm4, zmm17", "vpunpcklqdq zmm5, zmm5, zmm17", "vpunpcklqdq zmm6, zmm6, zmm17", "vpunpcklqdq zmm7, zmm7, zmm17");
+            report("vpunpcklqdq zmm", 1.0, k1, k4, k8);
+        }
     }
 }
 
@@ -802,6 +919,9 @@ fn main() {
     );
     if want("field") {
         field();
+    }
+    if want("ports") {
+        ports();
     }
     if want("point") {
         point();

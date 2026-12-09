@@ -59,10 +59,30 @@ fn constants_match_ark() {
         assert_eq!(from_52(got), two.pow([e]).into_bigint().0, "2^{e}");
     }
     assert_eq!(from_52(P), FQ_MOD);
-    assert_eq!(to_52(from_52(P2)), P2);
+    assert_eq!(from_52(P2), twice(FQ_MOD));
     assert_eq!(P[0].wrapping_mul(K0) & MASK, MASK, "k0 is -p^-1 mod 2^52");
-    // The lazy bound the product relies on: 4p below 2^416.
-    assert!(FQ_MOD[5] < 1 << 62);
+    // The lazy bound the product relies on: (2^17 p)^2 / 2^416 below p.
+    assert!(FQ_MOD[5] < 1 << 61);
+    // Every multiple is `c p`, and its two lent forms carry back to it.
+    let carried = |l: &[u64; N]| {
+        let mut out = [0u64; N];
+        let mut carry = 0;
+        for j in 0..N {
+            let t = l[j] + carry;
+            out[j] = if j < N - 1 { t & MASK } else { t };
+            carry = t >> 52;
+        }
+        out
+    };
+    for c in 1..=MULTIPLES {
+        let scaled = P.map(|l| l * c as u64);
+        assert!(MULT[c].iter().all(|&l| l <= MASK));
+        assert_eq!(carried(&scaled), MULT[c]);
+        assert_eq!(carried(&LENT52[c]), MULT[c]);
+        assert_eq!(carried(&LENT53[c]), MULT[c]);
+        assert!(LENT52[c][..N - 1].iter().all(|&l| l >= 1 << 52));
+        assert!(LENT53[c][..N - 1].iter().all(|&l| l >= (1 << 53) - 2));
+    }
 }
 
 #[test]
@@ -80,17 +100,57 @@ fn field_ops_match_ark() {
             assert_eq!(unlanes(&mul(&va, &vb)), want(|x, y| x * y));
             assert_eq!(unlanes(&sqr(&va)), want(|x, _| x * x));
             assert_eq!(unlanes(&add(&va, &vb)), want(|x, y| x + y));
-            assert_eq!(unlanes(&sub(&va, &vb)), want(|x, y| x - y));
-            assert_eq!(unlanes(&sub(&va, &va)), [Fq::ZERO; 8]);
+            assert_eq!(unlanes(&sub(&va, &vb, 2)), want(|x, y| x - y));
+            assert_eq!(is_zero(&sub(&va, &va, 2)), 0xff);
             let z = is_zero(&va);
             for (l, x) in a.iter().enumerate() {
                 assert_eq!(z >> l & 1 != 0, x.is_zero());
             }
-            // A lazy-range input: va + va is in [0, 2p) but rarely canonical.
-            let dbl = add(&va, &va);
-            assert_eq!(is_zero(&sub(&dbl, &dbl)), 0xff);
-            assert_eq!(unlanes(&sqr(&dbl)), want(|x, _| (x + x) * (x + x)));
-            assert_eq!(unlanes(&mul(&dbl, &dbl)), unlanes(&sqr(&dbl)));
+            // Lazy operands: va + vb and 2p - va uncarried, 3 va + 2 vb below 5p.
+            let sum = add_lazy(&va, &vb);
+            let big = add(&add(&sum, &sum), &va);
+            assert_eq!(unlanes(&add(&sum, &va)), want(|x, y| x + y + x));
+            assert_eq!(unlanes(&sub(&sum, &vb, 2)), a);
+            assert_eq!(unlanes(&sub(&neg_where(0x5a, &va), &vb, 2)), {
+                let mut w = want(|x, y| x - y);
+                for l in [1, 3, 4, 6] {
+                    w[l] = -a[l] - b[l];
+                }
+                w
+            });
+            assert_eq!(unlanes(&sub(&va, &big, 6)), want(|x, y| -(x + x + y + y)));
+            assert_eq!(unlanes(&reduce(&big)), want(|x, y| x + x + x + y + y));
+            assert_eq!(unlanes(&sqr(&big)), unlanes(&mul(&big, &big)));
+            assert_eq!(is_zero(&sub(&big, &big, 6)), 0xff);
+            assert_eq!(maybe_zero(&sub(&big, &big, 6), 6, 6), 0xff);
+            assert_eq!(
+                maybe_zero(&sub(&va, &vb, 2), 1, 2) & !is_zero(&sub(&va, &vb, 2)),
+                0
+            );
+            // A fold leaves the value alone mod p and brings it under its bound.
+            for (s, wide) in [
+                (1, false),
+                (3, false),
+                (4, true),
+                (8, true),
+                (11, true),
+                (12, false),
+            ] {
+                let k = if wide { &LENT53[9] } else { &LENT52[9] };
+                let o = if wide { sum } else { vb };
+                let folded = sub_fold(&big, &o, k, s);
+                let w: [Fq; 8] = core::array::from_fn(|l| {
+                    let (x, y) = (a[l], b[l]);
+                    x + x + x + y + y - if wide { x + y } else { y }
+                });
+                assert_eq!(unlanes(&folded), w);
+                let bound = (s + 1).max(5 + 9 - s);
+                assert_eq!(
+                    store_lanes(&cond_sub(&folded, &MULT[bound])),
+                    store_lanes(&folded),
+                    "fold {s}"
+                );
+            }
             // The raw layer the scalar fill runs on, limb for limb after `leave`.
             let ra = va.leave();
             let rb = vb.leave();
@@ -118,11 +178,13 @@ fn lazy_chains_stay_exact() {
     let (mut va, mut vb) = (lanes(&a), lanes(&b));
     for step in 0..2000 {
         unsafe {
+            // In multiples of p, (va, vb) is below (2, 2) into step 0, then (2, 4), (7, 2)
+            // and (14, 10).
             let (na, nb) = match step % 4 {
                 0 => (mul(&va, &vb), add(&va, &vb)),
-                1 => (sub(&va, &vb), sqr(&vb)),
-                2 => (add(&va, &va), sub(&vb, &va)),
-                _ => (sqr(&add(&va, &vb)), mul(&sub(&va, &vb), &vb)),
+                1 => (sub(&va, &vb, 5), sqr(&vb)),
+                2 => (add(&va, &va), sub(&vb, &va, 8)),
+                _ => (sqr(&add(&va, &vb)), mul(&sub(&va, &vb, 11), &vb)),
             };
             for l in 0..8 {
                 let (x, y) = (a[l], b[l]);
@@ -165,7 +227,20 @@ fn fq2_ops_match_ark() {
             assert_eq!(unlanes2(&va.mul(&vb)), want(|x, y| x * y));
             assert_eq!(unlanes2(&va.sqr()), want(|x, _| x * x));
             assert_eq!(unlanes2(&va.add(&vb)), want(|x, y| x + y));
-            assert_eq!(unlanes2(&va.sub(&vb)), want(|x, y| x - y));
+            assert_eq!(unlanes2(&va.sub(&vb, 2)), want(|x, y| x - y));
+            // Lazy inputs up to the bounds a round reaches: 15p into a square.
+            let wide = va.mul(&vb).add(&va.mul(&vb)).add(&va);
+            assert_eq!(
+                unlanes2(&wide.sqr()),
+                want(|x, y| (x * y + x * y + x) * (x * y + x * y + x))
+            );
+            assert_eq!(
+                unlanes2(&wide.mul(&wide.sub(&va.mul(&vb), 8))),
+                want(|x, y| (x * y + x * y + x) * (x * y + x))
+            );
+            let prod = va.mul(&vb);
+            assert_eq!(prod.sub(&prod, 8).is_zero(), 0xff);
+            assert_eq!(prod.sub(&prod, 8).maybe_zero(8, 8), 0xff);
             let z = va.is_zero();
             for (l, x) in a.iter().enumerate() {
                 assert_eq!(z >> l & 1 != 0, x.is_zero());
