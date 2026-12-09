@@ -449,7 +449,8 @@ fn metal_proves_every_artifact_and_traces_as_the_cpu() {
 
 /// `bench` takes the curve from the zkey: on the smallest BLS12-381 artifact every mode
 /// writes its verified rows on every backend this binary has, snarkjs accepts each mode's
-/// first proof, and `--constant-work` is refused as `prove` refuses it.
+/// first proof, `--constant-work` benches on the CPU and is refused off it as `prove`
+/// refuses it.
 #[test]
 fn bench_runs_every_mode_and_backend() {
     let Some(art) = artifacts("bench_runs_every_mode_and_backend")
@@ -461,15 +462,21 @@ fn bench_runs_every_mode_and_backend() {
     let js = snarkjs_bin();
     let dir = scratch("bench");
     let name = art.file_name().unwrap().to_str().unwrap();
-    let mut runs = vec![("cpu", "both"), ("cpu", "cold-process"), ("auto", "both")];
+    let mut runs = vec![
+        ("cpu", "both", ""),
+        ("cpu", "cold-process", ""),
+        ("auto", "both", ""),
+        ("cpu", "both", " --constant-work"),
+        ("auto", "cold-process", " --constant-work"),
+    ];
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    runs.push(("metal", "both"));
+    runs.push(("metal", "both", ""));
     #[cfg(feature = "wgpu")]
-    runs.push(("wgpu", "both"));
-    for (backend, mode) in runs {
+    runs.push(("wgpu", "both", ""));
+    for (backend, mode, cw) in runs {
         let mut line = format!(
             "bench --artifacts {} --variant {name} --reps 2 --backend {backend} --mode {mode} \
-             --csv b.csv",
+             --csv b.csv{cw}",
             root().display()
         );
         if let Some(js) = &js {
@@ -479,7 +486,8 @@ fn bench_runs_every_mode_and_backend() {
         expect(&o, 0, &line);
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(out.contains(&format!("=== {name} (")), "{out}");
-        assert!(out.contains(", bls12381) ==="), "{out}");
+        let work = if cw.is_empty() { "" } else { ", constant work" };
+        assert!(out.contains(&format!("{work}, bls12381) ===")), "{out}");
         let csv = std::fs::read_to_string(dir.join("b.csv")).unwrap();
         let rows: Vec<Vec<&str>> = csv
             .lines()
@@ -504,7 +512,7 @@ fn bench_runs_every_mode_and_backend() {
         }
     }
     let line = format!(
-        "bench --artifacts {} --variant {name} --reps 1 --constant-work",
+        "bench --artifacts {} --variant {name} --reps 1 --backend wgpu --constant-work",
         root().display()
     );
     let o = snarkrs(&dir, &line);

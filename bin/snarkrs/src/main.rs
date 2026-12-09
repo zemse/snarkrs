@@ -462,8 +462,8 @@ struct ProveOpts {
     #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
     fallback: bool,
     /// Fix scalar-dependent MSM sizing and disable zero/one fast paths. cpu, metal,
-    /// wgpu and cuda backends, on BN254 only. Slower by a circuit-dependent amount; this
-    /// is not a constant-time guarantee.
+    /// wgpu and cuda backends on BN254, cpu on BLS12-381. Slower by a circuit-dependent
+    /// amount; this is not a constant-time guarantee.
     #[arg(long)]
     constant_work: bool,
     /// Size of the rayon pool to prove on. Default: RAYON_NUM_THREADS, else the
