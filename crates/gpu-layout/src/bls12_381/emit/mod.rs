@@ -35,6 +35,9 @@
 //! [`PointStyle::Microcoded`] (a table-driven loop with exactly one `bls_fq_mul` call site
 //! for every point operation of the group, G2's `Fq2` products lowered to `Fq` ones).
 //!
+//! [`complete::emit`]: per group, projective points and the complete formulas (no identity
+//! or doubling case), for constant-work kernels. Not part of [`prelude`].
+//!
 //! # The WebKit / Apple rule, and the knobs
 //!
 //! WebKit 323560 and the earlier device loss both came from several inlined point-op call
@@ -53,6 +56,7 @@ use std::fmt::Write as _;
 
 use super::{pow2_mod, FQ_LIMBS, FQ_MODULUS, FQ_N0, FR_LIMBS, FR_MODULUS, FR_N0};
 
+pub mod complete;
 pub mod point;
 pub mod probe;
 

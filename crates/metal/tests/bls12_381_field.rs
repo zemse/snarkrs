@@ -150,6 +150,127 @@ fn bls12_381_msl_matches_the_cpu_microcoded() {
     check(PointStyle::Microcoded, false);
 }
 
+/// The complete projective formulas (`emit::complete`) for both groups, through the
+/// XYZZ conversions the constant-work kernels use: `a + b`, `2a` and a select of the two
+/// inputs, on random pairs and on the cases the XYZZ formulas branch on (doubling by
+/// addition, cancellation, the identity on either side and both), against ark.
+#[test]
+fn bls12_381_complete_formulas_match_ark() {
+    use ark_ec::{AdditiveGroup, CurveGroup, PrimeGroup};
+    use ark_std::UniformRand;
+    use snarkrs_field::bls12_381::{Fr, G1Projective, G2Projective};
+    use snarkrs_gpu_layout::bls12_381::emit::{complete, curve, field, point::Group};
+    use snarkrs_gpu_layout::bls12_381::{PackedG1Xyzz, PackedG2Xyzz};
+
+    const KERNELS: &str = r#"
+#define PROJ_KERNEL(G, P, X) \
+kernel void proj_##G(device const X* a [[buffer(0)]], device const X* b [[buffer(1)]], \
+                     device X* out [[buffer(2)]], constant uint4& p [[buffer(3)]], \
+                     uint gid [[thread_position_in_grid]]) { \
+    if (gid >= p.x) { return; } \
+    P u = bls_##G##_proj_from_xyzz(a[gid]); \
+    P v = bls_##G##_proj_from_xyzz(b[gid]); \
+    out[3u * gid] = bls_##G##_proj_to_xyzz(bls_##G##_proj_add(u, v)); \
+    out[3u * gid + 1u] = bls_##G##_proj_to_xyzz(bls_##G##_proj_dbl(u)); \
+    out[3u * gid + 2u] = bls_##G##_proj_to_xyzz(bls_##G##_proj_select((gid & 1u) != 0u, u, v)); \
+}
+PROJ_KERNEL(g1, BlsG1Proj, BlsG1Xyzz)
+PROJ_KERNEL(g2, BlsG2Proj, BlsG2Xyzz)
+"#;
+    let o = Options::default_for(Dialect::Msl);
+    let mut src = field(Dialect::Msl, &o);
+    for g in [Group::G1, Group::G2] {
+        src.push_str(&curve(Dialect::Msl, &o, g));
+        src.push_str(&complete::emit(Dialect::Msl, g));
+    }
+    src.push_str(KERNELS);
+    let gpu = Gpu::new(&src);
+    let mut rng = ark_std::test_rng();
+
+    fn words<T>(v: &[T]) -> Vec<u32> {
+        // SAFETY: the packed points are `repr(C)` arrays of `u32` limbs.
+        unsafe {
+            std::slice::from_raw_parts(v.as_ptr() as *const u32, std::mem::size_of_val(v) / 4)
+        }
+        .to_vec()
+    }
+    /// Random pairs, then (a, a), (a, -a), (0, a), (a, 0) and (0, 0).
+    fn pairs<P: PrimeGroup>(mut r: impl FnMut() -> P) -> Vec<(P, P)> {
+        let mut out: Vec<(P, P)> = (0..64).map(|_| (r(), r())).collect();
+        let a = r();
+        out.extend([
+            (a, a),
+            (a, -a),
+            (P::zero(), a),
+            (a, P::zero()),
+            (P::zero(), P::zero()),
+        ]);
+        out
+    }
+
+    // An XYZZ input with ZZ != 1: 2P from P's affine lift, through the host's raw layer.
+    let g1 = pairs(|| G1Projective::generator() * Fr::rand(&mut rng));
+    let lift1 = |p: &G1Projective| {
+        let a = p.into_affine();
+        let mut x = PackedG1Xyzz::from_affine(&a).to_raw();
+        x.add_assign(&PackedG1Xyzz::from_affine(&a).to_raw());
+        (PackedG1Xyzz::from_raw(&x), p.double())
+    };
+    let (a, b): (Vec<_>, Vec<_>) = g1.iter().map(|(p, q)| (lift1(p), lift1(q))).unzip();
+    let n = a.len();
+    let pso = gpu.pipeline("proj_g1");
+    let (got, _) = gpu.run(
+        &pso,
+        &words(&a.iter().map(|x| x.0).collect::<Vec<_>>()),
+        &words(&b.iter().map(|x| x.0).collect::<Vec<_>>()),
+        [n as u32, 0, 0, 0],
+        n,
+        3 * n * 48,
+    );
+    for i in 0..n {
+        let out = |k: usize| {
+            let w = &got[(3 * i + k) * 48..(3 * i + k + 1) * 48];
+            // SAFETY: 48 words are one packed G1 XYZZ point.
+            unsafe { *(w.as_ptr() as *const PackedG1Xyzz) }.to_projective()
+        };
+        let (u, v) = (a[i].1, b[i].1);
+        assert_eq!(out(0), u + v, "g1 add {i}");
+        assert_eq!(out(1), u.double(), "g1 dbl {i}");
+        assert_eq!(out(2), if i % 2 == 1 { u } else { v }, "g1 select {i}");
+    }
+
+    let g2 = pairs(|| G2Projective::generator() * Fr::rand(&mut rng));
+    let lift2 = |p: &G2Projective| {
+        let a = p.into_affine();
+        let mut x = PackedG2Xyzz::from_affine(&a).to_raw();
+        x.add_assign(&PackedG2Xyzz::from_affine(&a).to_raw());
+        (PackedG2Xyzz::from_raw(&x), p.double())
+    };
+    let (a, b): (Vec<_>, Vec<_>) = g2.iter().map(|(p, q)| (lift2(p), lift2(q))).unzip();
+    let n = a.len();
+    let pso = gpu.pipeline("proj_g2");
+    let (got, _) = gpu.run(
+        &pso,
+        &words(&a.iter().map(|x| x.0).collect::<Vec<_>>()),
+        &words(&b.iter().map(|x| x.0).collect::<Vec<_>>()),
+        [n as u32, 0, 0, 0],
+        n,
+        3 * n * 96,
+    );
+    for i in 0..n {
+        let out = |k: usize| {
+            let w = &got[(3 * i + k) * 96..(3 * i + k + 1) * 96];
+            // SAFETY: 96 words are one packed G2 XYZZ point.
+            unsafe { *(w.as_ptr() as *const PackedG2Xyzz) }.to_projective()
+        };
+        let (u, v) = (a[i].1, b[i].1);
+        assert_eq!(out(0), u + v, "g2 add {i}");
+        assert_eq!(out(1), u.double(), "g2 dbl {i}");
+        assert_eq!(out(2), if i % 2 == 1 { u } else { v }, "g2 select {i}");
+    }
+    println!("complete formulas: {n} G1 and G2 cases each equal ark");
+}
+
 /// BN254 chains over `msm.metal`'s own routines, the same ABI as the BLS bench kernels.
 const BN254_BENCH: &str = r#"
 template <typename T, uint W>

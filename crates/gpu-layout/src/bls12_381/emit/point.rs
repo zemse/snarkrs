@@ -84,7 +84,7 @@ impl Group {
         }
     }
     /// The `Fq` components of one coordinate, as field-access suffixes.
-    fn comps(self) -> &'static [&'static str] {
+    pub(super) fn comps(self) -> &'static [&'static str] {
         match self {
             Self::G1 => &[""],
             Self::G2 => &[".c0", ".c1"],
