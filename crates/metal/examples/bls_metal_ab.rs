@@ -5,7 +5,8 @@
 //!
 //! `cargo run --release -p snarkrs-metal --example bls_metal_ab -- [NAME...]`
 //! (default js_2x2_d16 js_8x8_d32 js_16x16_d32). `CPU=0` skips the BLS CPU backend, `BN=0`
-//! BN254 Metal. Fixed blinders: timing only, the proofs are not checked.
+//! BN254 Metal, and `CW=1` adds both curves' Metal `constant_work` as `bls-metal-cw` and
+//! `bn254-metal-cw`. Fixed blinders: timing only, the proofs are not checked.
 
 use std::path::Path;
 use std::time::Instant;
@@ -56,6 +57,7 @@ fn main() {
     let (rounds, reps) = (env("ROUNDS", 6), env("REPS", 3));
     let with_cpu = std::env::var("CPU").map_or(true, |v| v != "0");
     let with_bn = std::env::var("BN").map_or(true, |v| v != "0");
+    let with_cw = std::env::var("CW").is_ok_and(|v| v == "1");
     let names: Vec<String> = std::env::args().skip(1).collect();
     let names = if names.is_empty() {
         vec![
@@ -69,6 +71,8 @@ fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench");
     let metal = BlsMetalBackend::new().unwrap();
     let bn_metal = with_bn.then(|| MetalBackend::new().unwrap());
+    let metal_cw = with_cw.then(|| BlsMetalBackend::constant_work().unwrap());
+    let bn_metal_cw = (with_bn && with_cw).then(|| MetalBackend::constant_work().unwrap());
     for name in names {
         let dir = root.join("artifacts-bls12381").join(&name);
         let pk = || {
@@ -82,6 +86,10 @@ fn main() {
         let gpu = metal.prepare(pk()).unwrap();
         let prep = start.elapsed().as_secs_f64() * 1e3;
         let mut backends: Vec<(&str, Circuit)> = vec![("bls-metal", Circuit::Bls(gpu, w.clone()))];
+        if let Some(m) = &metal_cw {
+            let cw = m.prepare(pk()).unwrap();
+            backends.push(("bls-metal-cw", Circuit::Bls(cw, w.clone())));
+        }
         if with_cpu {
             let cpu = BlsCpuBackend::new().prepare(pk()).unwrap();
             backends.push(("bls-cpu", Circuit::Bls(cpu, w.clone())));
@@ -95,6 +103,14 @@ fn main() {
             let w = snarkrs_formats::wtns::Witness::load(&bn.join("circuit.wtns"))
                 .unwrap()
                 .0;
+            if let Some(m) = &bn_metal_cw {
+                let pk =
+                    snarkrs_formats::ProvingKey::load_unchecked(&bn.join("circuit.zkey")).unwrap();
+                backends.push((
+                    "bn254-metal-cw",
+                    Circuit::Bn(m.prepare(pk).unwrap(), w.clone()),
+                ));
+            }
             backends.push(("bn254-metal", Circuit::Bn(m.prepare(pk).unwrap(), w)));
         }
         let mut t = StageTimings::default();
@@ -127,7 +143,7 @@ fn main() {
             let v = &mut all[b];
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!(
-                "  {:<12} mom {:8.1}  p25 {:8.1}  min {:8.1}",
+                "  {:<14} mom {:8.1}  p25 {:8.1}  min {:8.1}",
                 backends[b].0,
                 mom[b],
                 v[v.len() / 4],
