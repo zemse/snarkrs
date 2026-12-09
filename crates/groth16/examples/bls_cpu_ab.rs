@@ -6,7 +6,7 @@
 //!
 //! `cargo run --release -p snarkrs-groth16 --example bls_cpu_ab -- [NAME...]`
 //! (default js_2x2_d16 js_8x8_d32 js_16x16_d32). `ARK=0` skips the arkworks backend, `BN=0`
-//! the BN254 one.
+//! the BN254 one, and `CW=1` adds `BlsCpuBackend::constant_work` as `bls-cpu-cw`.
 
 use std::path::Path;
 use std::time::Instant;
@@ -57,6 +57,7 @@ fn main() {
         .unwrap_or(3);
     let with_ark = std::env::var("ARK").map_or(true, |v| v != "0");
     let with_bn = std::env::var("BN").map_or(true, |v| v != "0");
+    let with_cw = std::env::var("CW").is_ok_and(|v| v == "1");
     let names: Vec<String> = std::env::args().skip(1).collect();
     let names = if names.is_empty() {
         vec![
@@ -81,6 +82,10 @@ fn main() {
         let bls = BlsCpuBackend::new().prepare(pk()).unwrap();
         let prep = start.elapsed().as_secs_f64() * 1e3;
         let mut backends: Vec<(&str, Circuit)> = vec![("bls-cpu", Circuit::Bls(bls, w.clone()))];
+        if with_cw {
+            let cw = BlsCpuBackend::constant_work().prepare(pk()).unwrap();
+            backends.push(("bls-cpu-cw", Circuit::Bls(cw, w.clone())));
+        }
         if with_ark {
             let ark = ArkCpuBackend::<Bls12_381>::new().prepare(pk()).unwrap();
             backends.push(("ark-cpu", Circuit::Bls(ark, w.clone())));
