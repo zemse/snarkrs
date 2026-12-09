@@ -254,7 +254,8 @@ three interleaved rounds:
 
 What it does not do yet:
 
-- `--constant-work` is an error on every backend, and `--backend auto` never picks `wgpu`.
+- `--constant-work` runs on the CPU only; on `metal`, `wgpu` and `cuda` it is an error, and
+  `--backend auto` never picks `wgpu`.
 - gnark keys on BLS12-381 prove on the CPU, Metal and CUDA only.
 - The ceremony runs on the CPU and Metal, its group FFT and multiexp on CUDA too; `wgpu`, and
   `cuda` for key scaling, are errors.
@@ -405,7 +406,7 @@ The check in `prove` is also what stops a hostile zkey from reading the witness 
 proof, so a key from someone else should only ever meet `prove`, and should still be checked
 with `snarkrs zkey verify` against the circuit and the ptau. Proving time depends on how many
 witness entries are zero or one unless you pass `--constant-work` (cpu, metal, wgpu and cuda
-backends, with circuit-dependent overhead). This fixes the scalar-dependent MSM sizing
+backends, on BLS12-381 the cpu only, with circuit-dependent overhead). This fixes the scalar-dependent MSM sizing
 and disables zero/one fast paths, not all witness-dependent work: GPU bucket occupancy,
 atomics contention and accumulation still depend on the witness. Constant-work is not
 constant-time. CUDA's bounded Tesla T4 validation and measured overhead are in the
