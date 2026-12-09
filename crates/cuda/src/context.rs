@@ -429,6 +429,7 @@ impl Cuda {
             options: vec!["--std=c++17".into()],
             ..Default::default()
         };
+        nvrtc_loadable().map_err(|log| CudaError::Compile { unit, log })?;
         let t_nvrtc = std::time::Instant::now();
         let ptx =
             cudarc::nvrtc::compile_ptx_with_opts(src, opts).map_err(|e| CudaError::Compile {
@@ -494,6 +495,31 @@ fn compile_log(e: cudarc::nvrtc::CompileError) -> String {
     }
 }
 
+/// Whether `libnvrtc` can be loaded, probed once: `cudarc` unwraps its `dlopen` as it does
+/// `libcuda`'s (see [`libcuda_loadable`]), and a cache miss is the first thing that needs it.
+fn nvrtc_loadable() -> Result<(), String> {
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    // SAFETY: loads and drops the library; no symbol is resolved or called.
+    if *PROBE.get_or_init(|| unsafe { cudarc::nvrtc::sys::is_culib_present() }) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}; put the CUDA toolkit's lib64 on LD_LIBRARY_PATH",
+            no_library("nvrtc")
+        ))
+    }
+}
+
+/// Names the first of the candidates `cudarc` tries for `lib` and counts the rest.
+fn no_library(lib: &str) -> String {
+    let names = cudarc::get_lib_name_candidates(lib);
+    format!(
+        "{} not found (nor {} other names)",
+        names[0],
+        names.len() - 1
+    )
+}
+
 /// Whether `libcuda` can be loaded at all, probed once for the whole process.
 ///
 /// # This returns `Err` where `cudarc` panics
@@ -505,6 +531,11 @@ fn compile_log(e: cudarc::nvrtc::CompileError) -> String {
 /// pattern the test suites are written around, so the unwind is caught here and turned back
 /// into a [`CudaError`]. The default hook would also print a panic message and a backtrace
 /// for something that is not a crash, so it is silenced across the probe.
+///
+/// The unwind alone is not enough: the release profile sets `panic = "abort"`, where there
+/// is nothing to catch and a cuda-featured `snarkrs` died by SIGABRT with no output. So the
+/// `dlopen` is tried first through `is_culib_present`, the same candidate names `cudarc`
+/// loads from, which returns `false` instead of panicking.
 ///
 /// # Why once, and not around each open
 ///
@@ -522,6 +553,13 @@ fn compile_log(e: cudarc::nvrtc::CompileError) -> String {
 pub(crate) fn libcuda_loadable() -> Result<(), CudaError> {
     static PROBE: OnceLock<Option<String>> = OnceLock::new();
     let failure = PROBE.get_or_init(|| {
+        // SAFETY: loads and drops the library; no symbol is resolved or called.
+        if !unsafe { cudarc::driver::sys::is_culib_present() } {
+            return Some(format!(
+                "{}; is the NVIDIA driver installed?",
+                no_library("cuda")
+            ));
+        }
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
         let probed = std::panic::catch_unwind(CudaContext::device_count);
