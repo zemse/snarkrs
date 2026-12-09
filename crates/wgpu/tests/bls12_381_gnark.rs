@@ -281,3 +281,63 @@ fn bls_circom_zkeys_prove_on_wgpus_gnark_path() {
         eprintln!("{name}: wgpu rows path equals bls-cpu's, zkey and gnark key");
     }
 }
+
+/// Median milliseconds of stages 1 to 9 from rows on a converted gnark key, wgpu (B in G2
+/// on the device and on the CPU pool) against `bls-cpu`, `G16_BLS_REPS` interleaved rounds
+/// after two warm ones, on `G16_BLS_ONLY` (default js_8x8_d32). A measurement, not a check;
+/// ignored by default. Take the bench lock first.
+#[test]
+#[ignore]
+fn gnark_key_timing() {
+    let reps: usize = std::env::var("G16_BLS_REPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let name = std::env::var("G16_BLS_ONLY").unwrap_or_else(|_| "js_8x8_d32".into());
+    let Some(dir) = artifact_bls(&name, &["circuit.zkey", "circuit.wtns"]) else {
+        return;
+    };
+    let z = Zkey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
+    let w = WitnessOf::<Bls12_381>::load(&dir.join("circuit.wtns"))
+        .unwrap()
+        .0;
+    let [aw, bw] = gnark_rows(&z, &w).unwrap();
+    let (pk, vk) = gnark_keys_of(&z, Bls12_381::cpu_group_fft()).unwrap();
+    drop(z);
+    let out = scratch(&format!("wgpu-gnark-timing-{name}"));
+    let (dump, vk_bin) = (out.join("pk.dump"), out.join("vk.bin"));
+    write_dump_of(
+        &pk,
+        std::io::BufWriter::new(std::fs::File::create(&dump).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(&vk_bin, gnark_vk(&vk, true)).unwrap();
+    let vk = Vk::read(&vk_bin).unwrap();
+    let key = || Pk::read_dump(&dump).unwrap().into_proving_key(&vk).unwrap();
+    let (on_device, on_pool) = (prover(false), prover(true));
+    let circuits: [(&str, Circuit); 3] = [
+        ("bls-wgpu (B-G2 device)", on_device.prepare(key()).unwrap()),
+        ("bls-wgpu (B-G2 pool)", on_pool.prepare(key()).unwrap()),
+        ("bls-cpu", BlsCpuBackend::new().prepare(key()).unwrap()),
+    ];
+    std::fs::remove_dir_all(out).ok();
+    let mut times = vec![Vec::new(); circuits.len()];
+    for round in 0..reps + 2 {
+        for (i, (_, c)) in circuits.iter().enumerate() {
+            let start = std::time::Instant::now();
+            rows(&**c, &w, &aw, &bw);
+            if round >= 2 {
+                times[i].push(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+    }
+    for ((what, _), t) in circuits.iter().zip(&mut times) {
+        t.sort_by(f64::total_cmp);
+        eprintln!(
+            "{name} as a gnark key, {what}: median {:.1} ms (min {:.1}, max {:.1})",
+            t[t.len() / 2],
+            t[0],
+            t[t.len() - 1]
+        );
+    }
+}
