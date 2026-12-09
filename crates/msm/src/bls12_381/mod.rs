@@ -16,7 +16,7 @@
 //!
 //! The GLV image of a base is only `[lambda] P` when `P` is in the prime-order subgroup;
 //! keys are checked for that at load (`snarkrs_field::bls12_381::subgroup`). Points at
-//! infinity and zero scalars cost nothing past the prescan.
+//! infinity and zero scalars cost nothing past the prescan, except under [`Work::Constant`].
 
 pub mod accel;
 pub mod batch;
@@ -136,9 +136,30 @@ impl<P: BlsCurve> Bases<P> {
     }
 }
 
+/// Whether an MSM's cost may depend on the scalar values, as BN254's
+/// `CpuMsm::constant_work`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Work {
+    /// Both GLV halves of every scalar whose base is not at infinity go through the bucket
+    /// loop, a zero half included, and a zero digit costs a mixed addition into a bucket
+    /// nobody reads. Which bases are at infinity is fixed by the key, so the entry count,
+    /// the window width, the ranges, every allocation and the number of additions depend on
+    /// the key and not on the witness.
+    ///
+    /// Not constant time: the batched fill's conflict rounds, the order of bucket hits and
+    /// the GLV split's final correction (zero to two subtractions) still follow the scalar
+    /// values, and a dummy addition is an XYZZ madd where a bucket visit is a batched
+    /// affine one.
+    Constant,
+    /// Zero scalars, zero halves and zero digits are skipped, so running time and
+    /// allocation size follow how many witness entries are zero.
+    #[default]
+    Variable,
+}
+
 /// The scalars that reach the buckets: `idx[k]` is the slot in [`Bases::xy`] that the
-/// half-scalar `val[k]` multiplies. Zero scalars, zero halves and bases at infinity are
-/// already gone.
+/// half-scalar `val[k]` multiplies. Bases at infinity are already gone, and under
+/// [`Work::Variable`] zero scalars and zero halves too.
 struct Scan {
     idx: Vec<u32>,
     val: Vec<u128>,
@@ -147,7 +168,7 @@ struct Scan {
 /// Scalars per prescan task.
 const SCAN_CHUNK: usize = 1 << 12;
 
-fn prescan<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr]) -> Scan {
+fn prescan<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr], work: Work) -> Scan {
     assert_eq!(
         bases.len(),
         scalars.len(),
@@ -168,15 +189,15 @@ fn prescan<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr]) -> Scan {
             let mut val = Vec::with_capacity(2 * chunk.len());
             for (j, s) in chunk.iter().enumerate() {
                 let i = base + j;
-                if bases.infinity[i] || s.is_zero() {
+                if bases.infinity[i] || (work == Work::Variable && s.is_zero()) {
                     continue;
                 }
                 let (k1, k2) = glv::split(&s.into_bigint().0);
-                if k1 != 0 {
+                if work == Work::Constant || k1 != 0 {
                     idx.push(2 * i as u32);
                     val.push(k1);
                 }
-                if k2 != 0 {
+                if work == Work::Constant || k2 != 0 {
                     idx.push(2 * i as u32 + 1);
                     val.push(k2);
                 }
@@ -244,12 +265,20 @@ fn window_range<P: BlsCurve>(
     range: core::ops::Range<usize>,
     w: usize,
     c: u32,
+    work: Work,
 ) -> Xyzz<P::F> {
     let n_buckets = 1usize << (c - 1);
     let mut fill = BucketFill::<P>::new(n_buckets, BATCH.min(n_buckets / 2));
+    // Where a zero digit's addition goes under `Work::Constant`, XYZZ rather than a batched
+    // slot as on BN254. Never read into the result; `black_box` keeps the additions.
+    let mut dummy = Xyzz::<P::F>::ZERO;
     for k in range {
         let d = signed_digit(scan.val[k], w, c);
         if d == 0 {
+            if work == Work::Constant {
+                let [x, y] = bases.xy[scan.idx[k] as usize];
+                dummy.madd(x, y);
+            }
             continue;
         }
         let [x, y] = bases.xy[scan.idx[k] as usize];
@@ -259,6 +288,7 @@ fn window_range<P: BlsCurve>(
             fill.insert((-d - 1) as usize, [x, y.neg()]);
         }
     }
+    core::hint::black_box(&dummy);
     fill.running_sum()
 }
 
@@ -267,9 +297,23 @@ pub fn msm<P: BlsCurve>(bases: &Bases<P>, scalars: &[Fr]) -> Projective<P> {
     msm_view(bases.all(), scalars)
 }
 
+/// [`msm`] with the given [`Work`].
+pub fn msm_with<P: BlsCurve>(bases: &Bases<P>, scalars: &[Fr], work: Work) -> Projective<P> {
+    msm_view_with(bases.all(), scalars, work)
+}
+
 /// [`msm`] over a range of a [`Bases`].
 pub fn msm_view<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr]) -> Projective<P> {
-    let scan = prescan(bases, scalars);
+    msm_view_with(bases, scalars, Work::Variable)
+}
+
+/// [`msm_view`] with the given [`Work`].
+pub fn msm_view_with<P: BlsCurve>(
+    bases: BasesView<'_, P>,
+    scalars: &[Fr],
+    work: Work,
+) -> Projective<P> {
+    let scan = prescan(bases, scalars, work);
     let m = scan.idx.len();
     if m == 0 {
         return Projective::zero();
@@ -287,7 +331,7 @@ pub fn msm_view<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr]) -> Project
         .map(|(w, r)| {
             let lo = r * per;
             let hi = ((r + 1) * per).min(m);
-            (w, window_range(bases, &scan, lo..hi, w, c))
+            (w, window_range(bases, &scan, lo..hi, w, c, work))
         })
         .collect();
     let mut sums = vec![Xyzz::<P::F>::ZERO; windows];
@@ -428,6 +472,49 @@ mod tests {
         for n in [1, 5, 100, 3000] {
             case::<g2::Config>(n, &mut rng);
         }
+    }
+
+    /// `Work::Constant`'s promise, checked where it is decided: what reaches the bucket
+    /// loop is two entries per base not at infinity, whatever the scalars, so the window
+    /// width, the ranges and the allocations are the same for zeros, ones, bits, a dense
+    /// witness and one value repeated; and the result is the variable path's and ark's.
+    fn constant_work_ignores_the_scalar_values<P: BlsCurve<ScalarField = Fr>>(n: usize) {
+        let mut rng = StdRng::seed_from_u64(4);
+        let b = rand_points::<P>(n, &mut rng);
+        let bases = Bases::new(&b);
+        let finite = b.iter().filter(|p| !p.infinity).count();
+        assert!(finite < n);
+        let v = Fr::rand(&mut rng);
+        let patterns: [(&str, Vec<Fr>); 5] = [
+            ("zeros", vec![Fr::from(0u64); n]),
+            ("ones", vec![Fr::from(1u64); n]),
+            ("bits", (0..n).map(|i| Fr::from((i % 2) as u64)).collect()),
+            ("dense", (0..n).map(|_| Fr::rand(&mut rng)).collect()),
+            ("one value", vec![v; n]),
+        ];
+        for (name, s) in &patterns {
+            let scan = prescan(bases.all(), s, Work::Constant);
+            assert_eq!(scan.idx.len(), 2 * finite, "{name}");
+            assert_eq!(scan.val.len(), 2 * finite, "{name}");
+            let want = Projective::<P>::msm_unchecked(&b, s);
+            assert_eq!(msm_with(&bases, s, Work::Constant), want, "{name}");
+            assert_eq!(msm_with(&bases, s, Work::Variable), want, "{name}");
+        }
+        assert!(prescan(bases.all(), &patterns[0].1, Work::Variable)
+            .idx
+            .is_empty());
+    }
+
+    #[test]
+    fn constant_work_ignores_the_scalar_values_g1() {
+        for n in [11, 100, 3 * SCAN_CHUNK + 5] {
+            constant_work_ignores_the_scalar_values::<g1::Config>(n);
+        }
+    }
+
+    #[test]
+    fn constant_work_ignores_the_scalar_values_g2() {
+        constant_work_ignores_the_scalar_values::<g2::Config>(1000);
     }
 
     #[test]
