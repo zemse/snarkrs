@@ -6,22 +6,28 @@
 # The bls12_381 lib tests (the unit's kernels load, every readback fault retried to the CPU
 # result, the two-call path), bls12_381_gpu (trace equal to bls-cpu on every artifact over
 # plain and grouped plans and G2 shares 0/333/1000, the merged path while the split steers,
-# proofs verify, threads agree), then on every artifact the CLI's `groth16 prove --backend
-# cuda --fallback false`, verified by the CLI, and `trace --backend cuda` against
+# proofs verify, threads agree, and the same for constant work on six witness patterns),
+# then on every artifact the CLI's `groth16 prove --backend cuda --fallback false`, with and
+# without `--constant-work`, verified by the CLI, and `trace --backend cuda` against
 # `--backend cpu`. The proofs stay in out/cli/ for snarkjs to verify after retrieval.
 # The tests also prove gnark keys (gnark_bls12_381_gpu: gnark's toy and circom keys converted
 # to gnark's, rows path equal to bls-cpu, proofs through bin/gnark-verifier when shipped, kept
 # in out-bls/gnark/ for a Go verify elsewhere) and run the ceremony on the device
-# (bls12_381_cuda: both seams against the CPU engine, prepare, convert, setup and zkey verify
-# byte for byte; ptau/bls12381_local_18.ptau for setup).
-# `--ab` adds the interleaved warm A/B (bls-cuda, bls-cpu, bn254-cuda). `--cer-ab=P` adds the
+# (bls12_381_cuda: the three seams against the CPU engine, prepare, convert, setup, zkey
+# verify, contribute and beacon byte for byte; ptau/bls12381_local_18.ptau for setup).
+# `--ab` adds the interleaved warm A/B (bls-cuda, bls-cpu, bn254-cuda); `--cw-ab` the same
+# with bls-cuda-cw on the real witness and on zeros, ones, bits, one value and dense ones
+# (bls-cuda and bls-cuda-cw only). `--key-ab=P` times the key scale at power P: `powersoftau
+# beacon` (deterministic) on cpu and cuda in alternating order, outputs compared with cmp,
+# one `contribute --backend cuda`, and `zkey beacon` of js_1x1_d8 both ways. `--cer-ab=P` adds the
 # CLI's ceremony A/B at power P, cpu against cuda in alternating order (new and contribute on
 # the CPU, then prepare phase2, setup of the circuits that fit and zkey verify r1cs, outputs
 # compared with cmp); `--auto-ab` the one-proof-per-process CLI times, cpu against cuda, that
 # set BLS_CUDA_AUTO_MIN_POINTS, and what `--backend auto` picks (AUTO_SET="cpu cuda wgpu
 # auto" adds wgpu).
 #
-# usage: cuda-bls-guest.sh [--ab] [--ab-only] [--no-tests] [--cer-ab=P]... [--auto-ab]
+# usage: cuda-bls-guest.sh [--ab] [--ab-only] [--cw-ab] [--no-tests] [--cer-ab=P]...
+#                          [--key-ab=P]... [--auto-ab]
 set -uo pipefail
 cd "$(dirname "$0")"
 HERE=$(pwd)
@@ -29,15 +35,18 @@ export G16_BLS_ARTIFACTS=$HERE/artifacts-bls12381 G16_ARTIFACTS=$HERE/artifacts 
 export G16_GNARK_HARNESS=$HERE/gnark
 BIN=$HERE/bin
 OUT=$HERE/out-bls
-AB=0 TESTS=1 AUTO=0 CER=()
+AB=0 CW=0 TESTS=1 AUTO=0 CER=() KEY=()
 for a in "$@"; do
   case "$a" in
     --ab) AB=1 ;;
     --ab-only) AB=1 TESTS=0 ;;
+    --cw-ab) CW=1 ;;
     --no-tests) TESTS=0 ;;
     --cer-ab=*) CER+=("${a#--cer-ab=}") ;;
+    --key-ab=*) KEY+=("${a#--key-ab=}") ;;
     --auto-ab) AUTO=1 ;;
-    *) echo "usage: cuda-bls-guest.sh [--ab] [--ab-only] [--no-tests] [--cer-ab=P]... [--auto-ab]" >&2
+    *) echo "usage: cuda-bls-guest.sh [--ab] [--ab-only] [--cw-ab] [--no-tests] [--cer-ab=P]..." \
+         "[--key-ab=P]... [--auto-ab]" >&2
        exit 2 ;;
   esac
 done
@@ -112,6 +121,13 @@ if (( TESTS )); then
     "$BIN/snarkrs" groth16 verify "$d/vkey.json" "$OUT/cli/$c.public.json" \
       "$OUT/cli/$c.proof.json" > "$OUT/cli/$c.verify.txt" 2>&1
     v=$?
+    "$BIN/snarkrs" groth16 prove "$d/circuit.zkey" "$d/circuit.wtns" "$OUT/cli/$c.cw.proof.json" \
+      "$OUT/cli/$c.cw.public.json" --backend cuda --constant-work --fallback false \
+      > "$OUT/cli/$c.cw.prove.txt" 2>&1
+    pc=$?
+    "$BIN/snarkrs" groth16 verify "$d/vkey.json" "$OUT/cli/$c.cw.public.json" \
+      "$OUT/cli/$c.cw.proof.json" > "$OUT/cli/$c.cw.verify.txt" 2>&1
+    vc=$?
     "$BIN/snarkrs" trace --zkey "$d/circuit.zkey" --witness "$d/circuit.wtns" --backend cuda \
       --out "$OUT/cli/$c.trace-cuda.txt" > /dev/null 2>&1
     "$BIN/snarkrs" trace --zkey "$d/circuit.zkey" --witness "$d/circuit.wtns" --backend cpu \
@@ -120,8 +136,10 @@ if (( TESTS )); then
     tr=$(diff <(grep -v backend "$OUT/cli/$c.trace-cuda.txt") \
       <(grep -v backend "$OUT/cli/$c.trace-cpu.txt") > /dev/null && echo same || echo DIFFER)
     [[ -s "$OUT/cli/$c.trace-cuda.txt" ]] || tr=MISSING
-    echo "  $c: prove rc=$p verify rc=$v trace $tr $(tail -1 "$OUT/cli/$c.verify.txt")"
+    echo "  $c: prove rc=$p verify rc=$v constant-work prove rc=$pc verify rc=$vc trace $tr" \
+      "$(tail -1 "$OUT/cli/$c.verify.txt")"
     (( p == 0 && v == 0 )) || FAILED+=("cli-$c")
+    (( pc == 0 && vc == 0 )) || FAILED+=("cli-cw-$c")
     [[ $tr == same ]] || FAILED+=("trace-$c")
   done
 
@@ -140,6 +158,14 @@ if (( AB )); then
   step ab 60 env ROUNDS="${ROUNDS:-6}" REPS="${REPS:-3}" "$BIN/bls_cuda_ab" \
     js_2x2_d16 js_8x8_d32 js_16x16_d32
   sed -n '/rounds/,$p' "$OUT/ab.txt" | grep -vE "^\s*$" | sed 's/^/  /'
+fi
+
+if (( CW )); then
+  for w in "" zeros ones bits value dense; do
+    step "cw-ab${w:+-$w}" 60 env ROUNDS="${ROUNDS:-6}" REPS="${REPS:-3}" CW=1 CPU=0 BN=0 \
+      WITNESS="$w" "$BIN/bls_cuda_ab" js_2x2_d16 js_8x8_d32 js_16x16_d32
+    sed -n '/rounds/,$p' "$OUT/cw-ab${w:+-$w}.txt" | grep -vE "^\s*$" | sed 's/^/  /'
+  done
 fi
 
 # Prints the seconds one command took, its output kept in $OUT/<tag>.txt, and returns its
@@ -207,6 +233,40 @@ for P in ${CER[@]+"${CER[@]}"}; do
     done
   done
   rm -f "$W"/*.ptau
+done
+
+for P in ${KEY[@]+"${KEY[@]}"}; do
+  log "key scale A/B at power $P"
+  W=$OUT/key$P
+  rm -rf "$W"; mkdir -p "$W"
+  t=$(timed "key$P-new" "$BIN/snarkrs" powersoftau new bls12381 "$P" "$W/new.ptau") \
+    || FAILED+=("key$P-new")
+  hash=0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
+  for r in $(seq 1 "${KEY_ROUNDS:-3}"); do
+    order="cpu cuda"
+    (( r % 2 == 0 )) && order="cuda cpu"
+    for b in $order; do
+      t=$(timed "key$P-beacon-$b-$r" "$BIN/snarkrs" powersoftau beacon "$W/new.ptau" \
+        "$W/b-$b.ptau" "$hash" 10 --backend "$b") || FAILED+=("key$P-beacon-$b-$r")
+      echo "  round $r beacon $b: $t s"
+    done
+    cmp "$W/b-cpu.ptau" "$W/b-cuda.ptau" && echo "  round $r: beacon ptau identical" \
+      || FAILED+=("key$P-beacon-differs")
+  done
+  t=$(timed "key$P-contribute-cuda" "$BIN/snarkrs" powersoftau contribute "$W/new.ptau" \
+    "$W/c-cuda.ptau" -e=hp11 --backend cuda) || FAILED+=("key$P-contribute-cuda")
+  echo "  contribute cuda: $t s"
+  z=$G16_BLS_ARTIFACTS/js_1x1_d8/circuit.zkey
+  if [[ -f "$z" ]]; then
+    for b in cpu cuda; do
+      t=$(timed "key$P-zbeacon-$b" "$BIN/snarkrs" zkey beacon "$z" "$W/z-$b.zkey" "$hash" 10 \
+        --backend "$b") || FAILED+=("key$P-zbeacon-$b")
+      echo "  zkey beacon js_1x1_d8 $b: $t s"
+    done
+    cmp "$W/z-cpu.zkey" "$W/z-cuda.zkey" || FAILED+=("key$P-zbeacon-differs")
+  fi
+  # Small powers stay for snarkjs to beacon the same file after retrieval.
+  (( P <= 12 )) || rm -f "$W"/*.ptau
 done
 
 if (( AUTO )); then
