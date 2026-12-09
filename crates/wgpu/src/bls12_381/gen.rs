@@ -198,7 +198,9 @@ fn bls_gather(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw
 
 // ---- stages 1 to 3: decimation in frequency inverse, coset scale, decimation in time ----
 // Wide passes: one butterfly a thread at block length `len`; twiddle `w^(j n / len)`.
-struct NttP { n: u32, len: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32 }
+// `inv` 1 stops the local pass after its scale and stores standard form: a gnark key's
+// fourth inverse, which leaves H as coefficients.
+struct NttP { n: u32, len: u32, inv: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32 }
 @group(0) @binding({{N_X}}) var<storage, read_write> N_X: array<BlsFr>;
 @group(0) @binding({{N_TW}}) var<storage, read> N_TW: array<BlsFr>;
 @group(0) @binding({{N_TWI}}) var<storage, read> N_TWI: array<BlsFr>;
@@ -314,6 +316,11 @@ fn bls_ntt_local(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups)
     }
     NL[lid] = bls_fr_mul(NL[lid], N_COSET[base + lid]);
     NL[lid + {{BLH}}u] = bls_fr_mul(NL[lid + {{BLH}}u], N_COSET[base + lid + {{BLH}}u]);
+    if (N_P.inv == 1u) {
+        N_X[base + lid] = bls_fr_from_mont(NL[lid]);
+        N_X[base + lid + {{BLH}}u] = bls_fr_from_mont(NL[lid + {{BLH}}u]);
+        return;
+    }
     workgroupBarrier();
     len = 2u;
     loop {
@@ -334,7 +341,8 @@ fn bls_ntt_local(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups)
 }
 
 // ---- stage 4: H = A*B - C on the coset, written in standard form for the MSM ----
-struct PwP { n: u32, p1: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32 }
+// `mont` 1 writes it in Montgomery form, for a gnark key's fourth inverse to take on.
+struct PwP { n: u32, mont: u32, p2: u32, p3: u32, p4: u32, p5: u32, p6: u32, p7: u32 }
 @group(0) @binding({{PW_A}}) var<storage, read> PW_A: array<BlsFr>;
 @group(0) @binding({{PW_B}}) var<storage, read> PW_B: array<BlsFr>;
 @group(0) @binding({{PW_C}}) var<storage, read> PW_C: array<BlsFr>;
@@ -346,7 +354,12 @@ fn bls_pointwise(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups)
                  @builtin(local_invocation_index) lid: u32) {
     let i = bls_lin(wid, nwg, lid, {{WG}}u);
     if (i >= PW_P.n) { return; }
-    PW_H[i] = bls_fr_from_mont(bls_fr_sub(bls_fr_mul(PW_A[i], PW_B[i]), PW_C[i]));
+    let d = bls_fr_sub(bls_fr_mul(PW_A[i], PW_B[i]), PW_C[i]);
+    if (PW_P.mont == 1u) {
+        PW_H[i] = d;
+    } else {
+        PW_H[i] = bls_fr_from_mont(d);
+    }
 }
 
 // ---- stages 5 to 9, digit half: signed windows, counted, scanned and scattered ----

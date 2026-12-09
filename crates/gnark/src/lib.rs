@@ -567,8 +567,8 @@ pub(crate) fn check_header_g2<C: Curve>(
 /// and check the proof against the circuit's verifying key before returning it, as
 /// `snarkrs_groth16::prove::prove` does. [`proof::write_proof`] writes it for gnark.
 ///
-/// The CPU backends prove a gnark key (BN254's `cpu`, BLS12-381's `bls-cpu`), and CUDA on
-/// BN254; every other backend refuses it.
+/// The CPU backends prove a gnark key (BN254's `cpu`, BLS12-381's `bls-cpu`), CUDA on
+/// BN254, and Metal, CUDA and wgpu on BLS12-381; every other backend refuses it.
 pub fn prove<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     circuit: &dyn snarkrs_groth16::PreparedCircuit<C>,
     witness: &GnarkWitnessOf<'_, C>,

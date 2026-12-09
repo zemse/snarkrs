@@ -339,7 +339,7 @@ pub(crate) fn head(buf: &wgpu::Buffer, bytes: u64) -> wgpu::BufferBinding<'_> {
 pub(crate) struct Steps<'m> {
     clears: Vec<(wgpu::Buffer, u64)>,
     steps: Vec<(&'m wgpu::ComputePipeline, wgpu::BindGroup, u32)>,
-    copies: Vec<(wgpu::Buffer, u64, u64)>,
+    copies: Vec<(wgpu::Buffer, u64, u64, u64)>,
 }
 
 impl<'m> Steps<'m> {
@@ -362,7 +362,13 @@ impl<'m> Steps<'m> {
 
     /// Copy the first `bytes` of `src` to offset `dst_off` of the readback after the pass.
     pub fn copy(&mut self, src: &wgpu::Buffer, dst_off: u64, bytes: u64) {
-        self.copies.push((src.clone(), dst_off, bytes));
+        self.copy_at(src, 0, dst_off, bytes);
+    }
+
+    /// Copy `bytes` of `src` from `src_off` to offset `dst_off` of the readback after the
+    /// pass.
+    pub fn copy_at(&mut self, src: &wgpu::Buffer, src_off: u64, dst_off: u64, bytes: u64) {
+        self.copies.push((src.clone(), src_off, dst_off, bytes));
     }
 
     /// Encodes it all into `enc`, sealed by `rb`'s seal.
@@ -382,8 +388,8 @@ impl<'m> Steps<'m> {
             }
             rb.seal().dispatch(device, &mut pass);
         }
-        for (src, dst_off, bytes) in &self.copies {
-            rb.copy_from_at(enc, src, 0, *dst_off, *bytes)?;
+        for (src, src_off, dst_off, bytes) in &self.copies {
+            rb.copy_from_at(enc, src, *src_off, *dst_off, *bytes)?;
         }
         Ok(())
     }

@@ -164,6 +164,14 @@ num-traits = "0.2"
 snarkrs-msm.workspace = true
 # snarkrs-groth16 (the stage 0 oracle and the artifact loader), snarkrs-formats and snarkrs-field are all in
 # [dependencies] now, and dev targets inherit those, so they are not repeated here.
+# gnark keys on the BLS12-381 prover (tests/bls12_381_gnark.rs): the dump and witness
+# readers, the zkey-to-gnark conversion (whose group FFT is the ceremony's) and a seeded RNG
+# for the proofs. No cycle: none of the three depends on this crate. The two path-only ones
+# have no version, so `cargo publish` drops them, as snarkrs-metal does.
+snarkrs-gnark.workspace = true
+snarkrs-gnark-convert = { path = "../gnark-convert" }
+snarkrs-ceremony = { path = "../ceremony" }
+ark-std = { workspace = true, features = ["std"] }
 
 # `pollster::block_on` compiles clean for wasm32 and then hangs the tab, because its executor
 # is `thread::park` in a loop and the browser event loop never runs. It is confined to this

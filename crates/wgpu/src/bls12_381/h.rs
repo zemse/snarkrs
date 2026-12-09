@@ -8,10 +8,16 @@
 //! inverse passes, the scale and the first `log BL` forward passes run on one `BL`-element
 //! block in workgroup memory, one dispatch for all three. Roots are `DomainOf`'s, snarkjs'
 //! `5^t`, not ark's.
+//!
+//! A gnark key has no matrices and its own domain (`DomainOf::gnark`, ark's `7^t`): the
+//! caller writes A, B and C, the transforms run on that domain's tables, the join leaves
+//! `A*B - C` on the odd coset in Montgomery form, and a fourth inverse takes it to `-1/2`
+//! times its coefficients (`1/t` on that coset), bit-reversed as the inverse leaves them,
+//! which is the order of gnark's `G1.Z`. It is `bls-cpu`'s `coset_to_coefficients`.
 
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::{powers, DomainOf};
+use snarkrs_field::{powers, DomainOf, Field};
 use snarkrs_formats::CoefficientsOf;
 use snarkrs_gpu_layout::as_bytes;
 use snarkrs_gpu_layout::bls12_381::PackedFr;
@@ -35,6 +41,8 @@ pub struct HTables {
     tw: wgpu::Buffer,
     twi: wgpu::Buffer,
     coset: wgpu::Buffer,
+    /// A gnark key's `-1/2 * shift^-bitrev(p) / n` at each position `p`; `None` for a zkey.
+    back: Option<wgpu::Buffer>,
 }
 
 fn init(device: &WgpuBackend, label: &str, bytes: &[u8]) -> wgpu::Buffer {
@@ -61,12 +69,24 @@ pub fn local_log(n: usize) -> u32 {
     n.trailing_zeros().min(NTT_LOCAL_MAX_LOG)
 }
 
+/// `scale * base^bitrev(p)` for every position `p` of an `n = 2^log` domain.
+fn bitrev_scaled(n: usize, log: u32, base: Fr, scale: Fr) -> Vec<Fr> {
+    let pw = powers(base, n);
+    (0..n)
+        .into_par_iter()
+        .map(|p| pw[p.reverse_bits() >> (usize::BITS - log)] * scale)
+        .collect()
+}
+
 impl HTables {
+    /// The tables of `domain`, and with `gnark` the one back to coefficients; `coeffs` is
+    /// empty for a gnark key.
     pub fn new(
         device: &WgpuBackend,
         domain: &DomainOf<Bls12_381>,
         shift: Fr,
         coeffs: &CoefficientsOf<Fr>,
+        gnark: bool,
     ) -> Result<Self, ProveError> {
         let n = domain.size();
         if n < 2 {
@@ -88,12 +108,13 @@ impl HTables {
         }
         let tw = powers(domain.group_gen(), n / 2);
         let twi = powers(domain.group_gen_inv(), n / 2);
-        let pw = powers(shift, n);
-        let scale = domain.size_inv();
-        let coset: Vec<Fr> = (0..n)
-            .into_par_iter()
-            .map(|p| pw[p.reverse_bits() >> (usize::BITS - log)] * scale)
-            .collect();
+        let coset = bitrev_scaled(n, log, shift, domain.size_inv());
+        let back = gnark.then(|| {
+            let half = Fr::from(2u64).inverse().expect("2 is a unit mod r");
+            let shift_inv = shift.inverse().expect("a coset shift is nonzero");
+            let table = bitrev_scaled(n, log, shift_inv, -half * domain.size_inv());
+            init(device, "bls ntt gnark back", as_bytes(&pack(&table)))
+        });
         Ok(Self {
             n: n as u32,
             local_log: local_log(n),
@@ -106,7 +127,13 @@ impl HTables {
             tw: init(device, "bls ntt twiddles", as_bytes(&pack(&tw))),
             twi: init(device, "bls ntt inverse twiddles", as_bytes(&pack(&twi))),
             coset: init(device, "bls ntt coset", as_bytes(&pack(&coset))),
+            back,
         })
+    }
+
+    /// Whether these are a gnark key's: no matrices, and H leaves as coefficients.
+    pub fn gnark(&self) -> bool {
+        self.back.is_some()
     }
 
     pub fn bytes(&self) -> u64 {
@@ -120,7 +147,8 @@ impl HTables {
         ]
         .iter()
         .map(|b| b.size())
-        .sum()
+        .sum::<u64>()
+            + self.back.as_ref().map_or(0, |b| b.size())
     }
 
     /// Gather from the Montgomery witness `wm` into `abc`, transform all three, and write
@@ -138,35 +166,50 @@ impl HTables {
         h: &wgpu::Buffer,
     ) -> Result<(), ProveError> {
         let n = self.n;
-        let groups = n.div_ceil(WG);
-        let mut steps: Vec<(&str, wgpu::BindGroup, u32)> = Vec::new();
         let pg = params.push([n, self.rows_a, self.rows_b, self.rp_b, 0, 0, 0, 0])?;
-        steps.push((
+        let bg = int.bind(
+            device,
             entry::GATHER,
-            int.bind(
-                device,
-                entry::GATHER,
-                &[
-                    (bind::G_RP, whole(&self.rp)),
-                    (bind::G_SV, whole(&self.sv)),
-                    (bind::G_VAL, whole(&self.values)),
-                    (bind::G_W, whole(wm)),
-                    (bind::G_A, whole(abc[0])),
-                    (bind::G_B, whole(abc[1])),
-                    (bind::G_C, whole(abc[2])),
-                    (bind::G_P, uniform(pbuf, pg)),
-                ],
-            )?,
-            groups,
-        ));
+            &[
+                (bind::G_RP, whole(&self.rp)),
+                (bind::G_SV, whole(&self.sv)),
+                (bind::G_VAL, whole(&self.values)),
+                (bind::G_W, whole(wm)),
+                (bind::G_A, whole(abc[0])),
+                (bind::G_B, whole(abc[1])),
+                (bind::G_C, whole(abc[2])),
+                (bind::G_P, uniform(pbuf, pg)),
+            ],
+        )?;
+        out.push(int.pipeline(entry::GATHER)?, bg, n.div_ceil(WG));
         // `G16_BLS_H_UPTO=gather|wide|local`: a profiling cut, never set on a proving path.
-        let upto = std::env::var("G16_BLS_H_UPTO").unwrap_or_default();
-        if upto == "gather" {
-            for (e, bg, g) in steps {
-                out.push(int.pipeline(e)?, bg, g);
-            }
+        if std::env::var("G16_BLS_H_UPTO").is_ok_and(|v| v == "gather") {
             return Ok(());
         }
+        self.encode_transforms(device, int, params, pbuf, out, abc, h)
+    }
+
+    /// Stages 1 to 4 on the A, B and C `abc` hold (Montgomery, domain-sized each), `H` in
+    /// standard form to `h`. A gnark key's join writes `A*B - C` to `h` in Montgomery form
+    /// instead, and a fourth inverse takes it to coefficients there in place.
+    ///
+    /// Re-runnable only from A, B and C as the caller or the gather wrote them: the
+    /// transforms run in place.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_transforms<'m>(
+        &self,
+        device: &WgpuBackend,
+        int: &'m Module,
+        params: &mut Params,
+        pbuf: &wgpu::Buffer,
+        out: &mut Steps<'m>,
+        abc: [&wgpu::Buffer; 3],
+        h: &wgpu::Buffer,
+    ) -> Result<(), ProveError> {
+        let n = self.n;
+        let groups = n.div_ceil(WG);
+        let mut steps: Vec<(&str, wgpu::BindGroup, u32)> = Vec::new();
+        let upto = std::env::var("G16_BLS_H_UPTO").unwrap_or_default();
         let bl = 1u32 << self.local_log;
         let half = (n / 2).div_ceil(WG);
         let quarter = (n / 4).div_ceil(WG);
@@ -260,7 +303,7 @@ impl HTables {
                 ));
             }
         }
-        let pp = params.push([n, 0, 0, 0, 0, 0, 0, 0])?;
+        let pp = params.push([n, u32::from(self.gnark()), 0, 0, 0, 0, 0, 0])?;
         steps.push((
             entry::POINTWISE,
             int.bind(
@@ -276,6 +319,43 @@ impl HTables {
             )?,
             groups,
         ));
+        if let Some(back) = &self.back {
+            for &(four, p) in &wide_p {
+                let (e, g) = match four {
+                    true => (entry::DIF_WIDE4, quarter),
+                    false => (entry::DIF_WIDE, half),
+                };
+                steps.push((
+                    e,
+                    int.bind(
+                        device,
+                        e,
+                        &[
+                            (bind::N_X, whole(h)),
+                            (bind::N_TWI, whole(&self.twi)),
+                            (bind::N_P, uniform(pbuf, p)),
+                        ],
+                    )?,
+                    g,
+                ));
+            }
+            let pi = params.push([n, 0, 1, 0, 0, 0, 0, 0])?;
+            steps.push((
+                entry::NTT_LOCAL,
+                int.bind(
+                    device,
+                    entry::NTT_LOCAL,
+                    &[
+                        (bind::N_X, whole(h)),
+                        (bind::N_TW, whole(&self.tw)),
+                        (bind::N_TWI, whole(&self.twi)),
+                        (bind::N_COSET, whole(back)),
+                        (bind::N_P, uniform(pbuf, pi)),
+                    ],
+                )?,
+                n / bl,
+            ));
+        }
         for (e, bg, g) in steps {
             out.push(int.pipeline(e)?, bg, g);
         }

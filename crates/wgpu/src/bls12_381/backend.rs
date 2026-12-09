@@ -31,6 +31,7 @@ use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
 use snarkrs_field::{DomainOf, PrimeField, Zero};
 use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_gpu_layout::bls12_381::emit::{Group, Options};
+use snarkrs_gpu_layout::bls12_381::PackedFr;
 use snarkrs_groth16::{HPolyOf, MsmOutputsOf, ProveError, StageTimings};
 
 use super::gen;
@@ -134,10 +135,13 @@ impl BlsWgpuProver {
         mut pk: ProvingKeyOf<Bls12_381>,
     ) -> Result<BlsWgpuCircuit, ProveError> {
         let start = Instant::now();
-        if pk.h_basis != HBasis::SnarkjsOddCoset {
-            return Err(bad("only snarkjs keys are proved here"));
+        let gnark = pk.h_basis == HBasis::GnarkBitReversed;
+        let domain = if gnark {
+            DomainOf::<Bls12_381>::gnark(pk.domain_size)
+        } else {
+            DomainOf::<Bls12_381>::new(pk.domain_size)
         }
-        let domain = DomainOf::<Bls12_381>::new(pk.domain_size).map_err(|e| bad(e.to_string()))?;
+        .map_err(|e| bad(e.to_string()))?;
         if domain.size() != pk.domain_size {
             return Err(bad(format!(
                 "domain size {} is not a power of two",
@@ -147,20 +151,23 @@ impl BlsWgpuProver {
         let shift = domain
             .proving_coset_shift()
             .map_err(|e| bad(format!("no 2n-th root of unity: {e}")))?;
-        pk.coeffs
-            .check_structure(domain.size(), pk.n_vars)
-            .map_err(|e| bad(e.to_string()))?;
+        if !gnark {
+            pk.coeffs
+                .check_structure(domain.size(), pk.n_vars)
+                .map_err(|e| bad(e.to_string()))?;
+        }
         let n_priv = pk
             .n_vars
             .checked_sub(pk.n_public + 1)
             .ok_or_else(|| bad("n_public exceeds n_vars"))?;
         let n = domain.size();
+        let h_len = pk.h_basis.bases(n);
         for (what, got, want) in [
             ("A", pk.a_query.len(), pk.n_vars),
             ("B1", pk.b_g1_query.len(), pk.n_vars),
             ("B2", pk.b_g2_query.len(), pk.n_vars),
             ("C", pk.l_query.len(), n_priv),
-            ("H", pk.h_query.len(), n),
+            ("H", pk.h_query.len(), h_len),
         ] {
             if got != want {
                 return Err(bad(format!(
@@ -180,7 +187,7 @@ impl BlsWgpuProver {
         } else {
             None
         };
-        let tables = HTables::new(dev, &domain, shift, &pk.coeffs)?;
+        let tables = HTables::new(dev, &domain, shift, &pk.coeffs, gnark)?;
         let a = BaseSet::g1(dev, "bls A bases", &[&pk.a_query]);
         let b1 = BaseSet::g1(dev, "bls B1 bases", &[&pk.b_g1_query]);
         let hl = BaseSet::g1(dev, "bls H+L bases", &[&pk.h_query, &pk.l_query]);
@@ -236,6 +243,7 @@ impl BlsWgpuProver {
             g2,
             pk,
             n,
+            h_len,
             n_priv,
             tables,
             a,
@@ -322,6 +330,8 @@ pub struct BlsWgpuCircuit {
     g2: Option<Arc<Module>>,
     pk: ProvingKeyOf<Bls12_381>,
     n: usize,
+    /// Bases in the H query: the domain, or one fewer for a gnark key.
+    h_len: usize,
     n_priv: usize,
     tables: HTables,
     a: BaseSet,
@@ -418,6 +428,18 @@ impl BlsWgpuCircuit {
         Ok(())
     }
 
+    /// The zkey paths gather from the key's matrices and take H on the odd coset; a gnark
+    /// key has neither, as `bls-cpu` says.
+    fn refuse_gnark_key(&self) -> Result<(), ProveError> {
+        if self.tables.gnark() {
+            return Err(bad(
+                "a gnark key carries no constraint matrices; prove it from A.w and B.w with \
+                 `h_and_msms_from_rows`",
+            ));
+        }
+        Ok(())
+    }
+
     /// Stages 0 to 4: `H` on the coset, left on the device.
     // The state lock is held across the awaits on purpose: the scratch it guards is in use
     // until the readback resolves. Native callers hold `WgpuBackend::exclusive` and block
@@ -429,6 +451,7 @@ impl BlsWgpuCircuit {
         t: &mut StageTimings,
     ) -> Result<HPolyOf<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
+        self.refuse_gnark_key()?;
         let dev = &*self.device;
         let h = fr_buffer(dev, "bls H (standard)", self.n);
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -482,6 +505,99 @@ impl BlsWgpuCircuit {
         })
     }
 
+    /// Stages 1 to 4 from the caller's rows, the only way a gnark key proves; a zkey proves
+    /// this way too. A, B and C = A*B go into the domain vectors zero padded, written again
+    /// by every attempt since the transforms run in place. A gnark key's `H` comes back as
+    /// its bit-reversed coefficients, the zkey's on the coset; both standard form.
+    // The state lock is held across the awaits on purpose, as in `compute_h_async`.
+    #[allow(clippy::await_holding_lock)]
+    pub async fn compute_h_from_rows_async(
+        &self,
+        a_rows: &[Fr],
+        b_rows: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
+        let n = self.n;
+        if a_rows.len() != b_rows.len() || a_rows.len() > n {
+            return Err(bad(format!(
+                "A.w has {} rows and B.w has {}; both must be one per constraint, at most the \
+                 domain size {n}",
+                a_rows.len(),
+                b_rows.len()
+            )));
+        }
+        let dev = &*self.device;
+        let start = Instant::now();
+        let c_rows: Vec<Fr> = a_rows.iter().zip(b_rows).map(|(a, b)| *a * b).collect();
+        let packed: Vec<Vec<PackedFr>> = [a_rows, b_rows, &c_rows]
+            .iter()
+            .map(|rows| {
+                let mut v = witness_bytes(rows);
+                v.resize(n, PackedFr::default());
+                v
+            })
+            .collect();
+        let mut c_rows = c_rows;
+        snarkrs_groth16::scrub(&mut c_rows);
+        t.gather_us += start.elapsed().as_micros() as u64;
+        let h = fr_buffer(dev, "bls H (standard)", n);
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let start = Instant::now();
+        let gnark = self.tables.gnark();
+        let mut attempt = 1;
+        let last = loop {
+            for (buf, v) in st.abc.iter().zip(&packed) {
+                dev.queue()
+                    .write_buffer(buf, 0, snarkrs_gpu_layout::as_bytes(v));
+            }
+            let mut params = Params::new(PARAM_SLOTS);
+            let mut enc = dev.device().create_command_encoder(&Default::default());
+            let mut steps = Steps::new();
+            self.tables.encode_transforms(
+                dev,
+                &self.int,
+                &mut params,
+                &st.params,
+                &mut steps,
+                [&st.abc[0], &st.abc[1], &st.abc[2]],
+                &h,
+            )?;
+            // `bitrev(n - 1) = n - 1`: a gnark key's coefficient `n - 1`, which the H query
+            // leaves out, is zero unless the arithmetic went wrong, as `bls-cpu` checks.
+            steps.copy_at(&h, (n as u64 - 1) * 32, 0, 32);
+            steps.record(dev, &mut enc, &st.seal)?;
+            params.write(dev, &st.params);
+            match st.seal.submit_and_read(dev, enc, 32).await {
+                Err(e) if is_aborted(&e) && attempt < ATTEMPTS => {
+                    backoff("stages 1 to 4", &e, attempt);
+                    attempt += 1;
+                }
+                r => break r,
+            }
+        };
+        drop(packed);
+        let last = last?;
+        if gnark && last.iter().any(|&b| b != 0) {
+            return Err(bad(format!(
+                "H has a nonzero coefficient {}, so the quotient by the vanishing polynomial \
+                 is not exact",
+                n - 1
+            )));
+        }
+        t.ntt_us += start.elapsed().as_micros() as u64;
+        if profile() {
+            profile_line(format!(
+                "bls-wgpu stages 1-4 from rows n {n}: {:.2} ms",
+                start.elapsed().as_secs_f64() * 1e3
+            ));
+        }
+        Ok(HPolyOf::Device {
+            tag: NAME,
+            len: n,
+            data: Arc::new(BlsHandle { buf: h }),
+        })
+    }
+
     /// Stages 5 to 9 over `h` from [`Self::compute_h_async`]. With `merged`, H and L are
     /// one MSM and their sum comes back as `l_g1` with `h_g1` zero; B in G2 runs on the
     /// device only if the circuit has it there, and is zero here otherwise.
@@ -496,6 +612,7 @@ impl BlsWgpuCircuit {
         merged: bool,
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        self.refuse_gnark_key()?;
         let mut b2_us = 0;
         self.msms_from(witness, h, merged, 0, &mut b2_us, t).await
     }
@@ -538,15 +655,15 @@ impl BlsWgpuCircuit {
         }
         let start = Instant::now();
         let bits = witness_bits(witness);
-        let n = self.n;
         let npub = self.pk.n_public;
         let wbits = ScalarBits {
             full: 0,
             bits: &bits,
             off: 0,
         };
+        let hn = self.h_len;
         let hlbits = ScalarBits {
-            full: n,
+            full: hn,
             bits: &bits,
             off: npub + 1,
         };
@@ -562,15 +679,15 @@ impl BlsWgpuCircuit {
             jobs: vec![(out, &self.hl, &*self.g1)],
             range,
             group: Group::G1,
-            n1: n as u32,
+            n1: hn as u32,
             sb_off: (npub + 1) as u32,
             bits: hlbits,
         };
         if merged {
-            groups.push(hl(Out::L, 0..n + self.n_priv));
+            groups.push(hl(Out::L, 0..hn + self.n_priv));
         } else {
-            groups.push(hl(Out::H, 0..n));
-            groups.push(hl(Out::L, n..n + self.n_priv));
+            groups.push(hl(Out::H, 0..hn));
+            groups.push(hl(Out::L, hn..hn + self.n_priv));
         }
         if let (Some(b2), Some(g2), true) = (&self.b2, &self.g2, b2_from < self.pk.n_vars) {
             groups.push(SortGroup {
@@ -817,16 +934,48 @@ fn backoff(what: &str, e: &ProveError, attempt: u32) {
 #[cfg(target_arch = "wasm32")]
 fn backoff(_what: &str, _e: &ProveError, _attempt: u32) {}
 
+/// Where [`BlsWgpuCircuit::prove_blocking`] takes `H` from.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+enum HFrom<'a> {
+    /// The caller's, from `compute_h`; H and L stay two MSMs.
+    Given(&'a HPolyOf<Bls12_381>),
+    /// Stages 0 to 4 on the witness first, H and L merged.
+    Witness,
+    /// Stages 1 to 4 on the caller's A.w and B.w first, H and L merged.
+    Rows(&'a [Fr], &'a [Fr]),
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl BlsWgpuCircuit {
-    /// Stages 5 to 9 (and 0 to 4 first when `h` is `None`, with H and L merged), with B in
-    /// G2 split between the CPU pool (its head) and the device (its tail, the steered share)
-    /// when the circuit has a pool, all on the device otherwise. Both parts are exact, so
-    /// the proof is the same bit for bit whatever the split.
+    /// `H` from `from`, then stages 5 to 9 over it.
+    async fn h_then_msms(
+        &self,
+        witness: &[Fr],
+        from: HFrom<'_>,
+        b2_from: usize,
+        b2_us: &mut u64,
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        let h = match from {
+            HFrom::Given(h) => {
+                self.refuse_gnark_key()?;
+                return self.msms_from(witness, h, false, b2_from, b2_us, t).await;
+            }
+            HFrom::Witness => self.compute_h_async(witness, t).await?,
+            HFrom::Rows(a, b) => self.compute_h_from_rows_async(a, b, t).await?,
+        };
+        self.msms_from(witness, &h, true, b2_from, b2_us, t).await
+    }
+
+    /// Stages 5 to 9 after `H` from `from`, with B in G2 split between the CPU pool (its
+    /// head) and the device (its tail, the steered share) when the circuit has a pool, all
+    /// on the device otherwise. Both parts are exact, so the proof is the same bit for bit
+    /// whatever the split.
     fn prove_blocking(
         &self,
         witness: &[Fr],
-        h: Option<&HPolyOf<Bls12_381>>,
+        h_from: HFrom<'_>,
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
         use std::sync::atomic::Ordering;
@@ -834,15 +983,8 @@ impl BlsWgpuCircuit {
         let nv = self.pk.n_vars;
         let Some((pool, bases)) = &self.cpu_g2 else {
             let _gpu = self.device.exclusive();
-            return pollster::block_on(async {
-                match h {
-                    Some(h) => self.msms_async(witness, h, false, t).await,
-                    None => {
-                        let h = self.compute_h_async(witness, t).await?;
-                        self.msms_async(witness, &h, true, t).await
-                    }
-                }
-            });
+            let mut b2_us = 0;
+            return pollster::block_on(self.h_then_msms(witness, h_from, 0, &mut b2_us, t));
         };
         let share = if self.b2.is_some() {
             f64::from_bits(self.g2_share.load(Ordering::Relaxed))
@@ -861,15 +1003,7 @@ impl BlsWgpuCircuit {
             let mut b2_us = 0;
             let gpu = {
                 let _gpu = self.device.exclusive();
-                pollster::block_on(async {
-                    match h {
-                        Some(h) => self.msms_from(witness, h, false, from, &mut b2_us, t).await,
-                        None => {
-                            let h = self.compute_h_async(witness, t).await?;
-                            self.msms_from(witness, &h, true, from, &mut b2_us, t).await
-                        }
-                    }
-                })
+                pollster::block_on(self.h_then_msms(witness, h_from, from, &mut b2_us, t))
             };
             let gpu_t = begin.elapsed();
             let wait = Instant::now();
@@ -953,7 +1087,7 @@ impl snarkrs_groth16::PreparedCircuit<Bls12_381> for BlsWgpuCircuit {
         h: &HPolyOf<Bls12_381>,
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
-        self.prove_blocking(witness, Some(h), t)
+        self.prove_blocking(witness, HFrom::Given(h), t)
     }
 
     /// Stages 0 to 9 with H and L as one MSM, and the CPU's part of B in G2 from the start
@@ -963,7 +1097,19 @@ impl snarkrs_groth16::PreparedCircuit<Bls12_381> for BlsWgpuCircuit {
         witness: &[Fr],
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
-        self.prove_blocking(witness, None, t)
+        self.prove_blocking(witness, HFrom::Witness, t)
+    }
+
+    /// Stages 1 to 9 from the caller's rows, the only way a gnark key proves; a zkey proves
+    /// this way too. H and L are one MSM.
+    fn h_and_msms_from_rows(
+        &self,
+        witness: &[Fr],
+        a_rows: &[Fr],
+        b_rows: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        self.prove_blocking(witness, HFrom::Rows(a_rows, b_rows), t)
     }
 
     fn h_to_host(&self, h: &HPolyOf<Bls12_381>) -> Option<Vec<Fr>> {
