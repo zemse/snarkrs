@@ -1,5 +1,6 @@
-//! `bls12_381::raw` add, sub and mul next to arkworks' own, single thread, in two regimes:
-//! `lat`, one dependent chain `x = op(x, v[i % 1024])`, and `tput`, eight interleaved chains.
+//! `bls12_381::raw` add, sub, mul and sqr next to arkworks' own, single thread, in two regimes:
+//! `lat`, one dependent chain `x = op(x, v[i % 1024])` (`x = sqr(x)` for sqr), and `tput`,
+//! eight interleaved chains.
 //! Prints `field op mode ns_per_op`, the median of `REPS` (default 11).
 //!
 //! `cargo run --release -p snarkrs-field --example bls12_381_raw_ops`
@@ -19,6 +20,7 @@ trait Ops: Copy {
     fn add(self, o: Self) -> Self;
     fn sub(self, o: Self) -> Self;
     fn mul(self, o: Self) -> Self;
+    fn sqr(self) -> Self;
 }
 
 macro_rules! raw_ops {
@@ -35,6 +37,10 @@ macro_rules! raw_ops {
             #[inline(always)]
             fn mul(self, o: Self) -> Self {
                 <$t>::mul(self, o)
+            }
+            #[inline(always)]
+            fn sqr(self) -> Self {
+                <$t>::sqr(self)
             }
         }
     };
@@ -58,6 +64,10 @@ macro_rules! ark_ops {
             fn mul(self, o: Self) -> Self {
                 self * o
             }
+            #[inline(always)]
+            fn sqr(self) -> Self {
+                ark_ff::Field::square(&self)
+            }
         }
     };
 }
@@ -72,7 +82,12 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn time<T: Ops>(name: &str, v: &[T], reps: usize) {
     type Op<T> = fn(T, T) -> T;
-    let ops: [(&str, Op<T>); 3] = [("add", T::add), ("sub", T::sub), ("mul", T::mul)];
+    let ops: [(&str, Op<T>); 4] = [
+        ("add", T::add),
+        ("sub", T::sub),
+        ("mul", T::mul),
+        ("sqr", |x, _| x.sqr()),
+    ];
     for (op, f) in ops {
         let lat = median(
             (0..reps)

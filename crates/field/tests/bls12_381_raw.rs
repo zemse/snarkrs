@@ -3,7 +3,8 @@
 //! Wrong Montgomery arithmetic fails quietly in the top limb, so every operation is checked
 //! against arkworks over limb patterns at the carry, borrow and reduction boundaries, which
 //! a random sweep essentially never generates, plus a random sweep, for `Fq`, `Fq2` and
-//! `Fr`. The aarch64 assembly is also checked against the portable code it replaces.
+//! `Fr`. The aarch64 and x86_64 assembly is also checked against the portable code it
+//! replaces, and the dedicated square against the multiply.
 
 use ark_ff::{AdditiveGroup, BigInt, Field, UniformRand, Zero};
 use ark_std::rand::{rngs::StdRng, SeedableRng};
@@ -51,6 +52,23 @@ fn limb_edges<const N: usize>(m: [u64; N]) -> Vec<[u64; N]> {
     let mut v = [x; N];
     v[top] = m[top] >> 1;
     out.push(v);
+    // Single bits either side of every limb boundary, and runs of ones up to each limb:
+    // the square's doubling chain carries across exactly these.
+    for i in 0..N {
+        for bit in [0, 1, 62, 63] {
+            let mut v = [0u64; N];
+            v[i] = 1 << bit;
+            if i < top || v[i] < m[top] {
+                out.push(v);
+            }
+        }
+        let mut v = [0u64; N];
+        v[..i].fill(x);
+        v[i] = 1;
+        if i < top {
+            out.push(v);
+        }
+    }
     out
 }
 
@@ -105,6 +123,7 @@ fn fq_matches_ark() {
         assert_eq!(x.mul(y).to_fq(), a * b, "mul {a} {b}");
         assert_eq!(x.neg().to_fq(), -a, "neg {a}");
         assert_eq!(x.sqr().to_fq(), a.square(), "sqr {a}");
+        assert_eq!(x.sqr(), x.mul(x), "sqr against mul {a}");
         assert_eq!(x.double().to_fq(), a.double(), "double {a}");
         assert_eq!(portable::fq_mul(x, y), x.mul(y), "portable mul {a} {b}");
         assert_eq!(portable::fq_add(x, y), x.add(y), "portable add {a} {b}");
@@ -121,6 +140,19 @@ fn fq_matches_ark() {
     for a in &v[..edges + 100] {
         let inv = RawFq::from_fq(a).inv().map(|x| x.to_fq());
         assert_eq!(inv, a.inverse(), "inv {a}");
+    }
+    // Chains, each result the next operand: outputs of the assembly, not ark's, as inputs.
+    for a in &v[..edges + 100] {
+        let (mut x, mut y) = (RawFq::from_fq(a), *a);
+        let (mut p, mut q) = (x, y);
+        for _ in 0..200 {
+            x = x.sqr();
+            y.square_in_place();
+            p = p.mul(x).add(p).sub(x);
+            q = q * y + q - y;
+        }
+        assert_eq!(x.to_fq(), y, "sqr chain {a}");
+        assert_eq!(p.to_fq(), q, "mul chain {a}");
     }
 }
 
