@@ -1707,8 +1707,10 @@ fn combine_sections<C: CeremonyCurve>(
             C::G1Affine::identity(),
             |_, b| binfile::g1_of::<C>(b),
         )?;
-        sums.a += C::msm_g1(msm, &g1, &a[from..to])?;
-        sums.b1 += C::msm_g1(msm, &g1, &b[from..to])?;
+        // `LagrangeBlocks::read` checked these bytes against the subgroup where the
+        // engines need it, so the multiexps do not check them again.
+        sums.a += C::msm_g1_in_subgroup(msm, &g1, &a[from..to])?;
+        sums.b1 += C::msm_g1_in_subgroup(msm, &g1, &b[from..to])?;
         drop(g1);
         let g2 = binfile::decode_records(
             block_range(bases.tau_g2, C::SG2, from..to)?,
@@ -1716,7 +1718,7 @@ fn combine_sections<C: CeremonyCurve>(
             C::G2Affine::identity(),
             |_, b| binfile::g2_of::<C>(b),
         )?;
-        sums.b2 += C::msm_g2(msm, &g2, &b[from..to])?;
+        sums.b2 += C::msm_g2_in_subgroup(msm, &g2, &b[from..to])?;
         from = to;
     }
     Ok(sums)

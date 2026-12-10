@@ -1326,15 +1326,19 @@ fn reduce<C: CeremonyCurve, G: Group<C>>(
             at: k * RANDOM_CHUNK + i,
             why,
         })?;
-        if !C::SWEEP_PROVES_SUBGROUP {
+        let sum = if C::SWEEP_PROVES_SUBGROUP {
+            G::msm(msm, &points, r)
+        } else {
             if let Some(i) = G::first_outside(&points) {
                 return Err(Failure::Point {
                     at: k * RANDOM_CHUNK + i,
                     why: "is outside the order-r subgroup",
                 });
             }
-        }
-        out.sum += G::msm(msm, &points, r).map_err(|e| Failure::Other(e.into()))?;
+            // Checked the line above, so the multiexp does not check them again.
+            G::msm_in_subgroup(msm, &points, r)
+        };
+        out.sum += sum.map_err(|e| Failure::Other(e.into()))?;
         G::sweep(&points, &mut rng, &mut out.sweeps);
         let mut u = vec![0u8; points.len() * G::SG];
         u.par_chunks_mut(G::SG)
@@ -1407,6 +1411,23 @@ fn random_scalars<F: PrimeField>(rng: &mut CeremonyRng, n: usize) -> Vec<F> {
         .map(|_| u128::from(rng.next_u64()) << 64 | u128::from(rng.next_u64()))
         .collect();
     raw.par_iter().map(|&v| F::from(v)).collect()
+}
+
+/// The H check's `n` random coefficients: each uniform below
+/// [`CeremonyCurve::H_COEFF_BOUND`], by rejection, or below 2^128 where there is none.
+fn h_coefficients<C: CeremonyCurve>(rng: &mut CeremonyRng, n: usize) -> Vec<C::ScalarField> {
+    let Some(bound) = C::H_COEFF_BOUND else {
+        return random_scalars(rng, n);
+    };
+    let raw: Vec<u128> = (0..n)
+        .map(|_| loop {
+            let v = u128::from(rng.next_u64()) << 64 | u128::from(rng.next_u64());
+            if v < bound {
+                break v;
+            }
+        })
+        .collect();
+    raw.par_iter().map(|&v| C::ScalarField::from(v)).collect()
 }
 
 /// The seed of [`sweep`]'s scalars, drawn from the check's own RNG.
@@ -1738,22 +1759,40 @@ fn check_h_section<C: CeremonyCurve>(
     // that differs from the right one makes `r1 - r2` a nonzero linear form in the
     // coefficients, which one drawn this way zeroes with probability at most 2^-128. Half
     // the bits halve the multiexp against the ptau, whose upper windows are then empty;
-    // the transformed side is full width either way.
-    let mut coeffs = random_scalars::<C::ScalarField>(rng, domain_size);
+    // the transformed side is full width either way. Where the curve sets a bound under
+    // 2^128 ([`CeremonyCurve::H_COEFF_BOUND`], 2^127.4 on BLS12-381) they are uniform below
+    // that and the probability is one over it.
+    let mut coeffs = h_coefficients::<C>(rng, domain_size);
     coeffs[domain_size - 1] = C::ScalarField::zero();
 
     let n = domain_size - 1;
     let hi = ptau.section_elements(crate::ptau::S_TAU_G1, sg1, domain_size, n)?;
     let lo = ptau.section_elements(crate::ptau::S_TAU_G1, sg1, 0, n)?;
     let mut r1 = C::G1::zero();
-    for ((hi, lo), coeffs) in hi
+    for (k, ((hi, lo), coeffs)) in hi
         .chunks(chunk * sg1)
         .zip(lo.chunks(chunk * sg1))
         .zip(coeffs[..n].chunks(chunk))
+        .enumerate()
     {
         let (hi, lo) = (decode_g1::<C>(hi)?, decode_g1::<C>(lo)?);
         let diff: Vec<C::G1> = hi.par_iter().zip(&lo).map(|(a, b)| *a - *b).collect();
-        r1 += C::msm_g1(msm, &crate::setup::to_affine(&diff), coeffs)?;
+        let diff = crate::setup::to_affine(&diff);
+        // Under a bound the multiexp takes these with no check of its own, and its
+        // additions need points of the curve.
+        if C::H_COEFF_BOUND.is_some() {
+            if let Some(i) = diff.par_iter().position_first(|p| !p.is_on_curve()) {
+                return Err(CeremonyError::malformed(
+                    crate::ptau::S_TAU_G1,
+                    format!(
+                        "tauG1 powers {0} and {1} are not both on the curve",
+                        k * chunk + i,
+                        k * chunk + i + domain_size
+                    ),
+                ));
+            }
+        }
+        r1 += C::msm_g1(msm, &diff, coeffs)?;
     }
 
     // `Fr.w[power+1]`: a primitive `2n`-th root, so `inc^i` walks the odd coset the H
@@ -1783,7 +1822,7 @@ fn check_h_section<C: CeremonyCurve>(
     {
         let h = decode_g1::<C>(h)?;
         in_group::<C>(&h, "H", k * chunk)?;
-        r2 += C::msm_g1(msm, &h, s)?;
+        r2 += C::msm_g1_in_subgroup(msm, &h, s)?;
     }
     if !same_ratio_of::<C>(
         &r1.into_affine(),
@@ -1800,4 +1839,32 @@ fn decode_g1<C: CeremonyCurve>(body: &[u8]) -> Result<Vec<C::G1Affine>, Containe
     binfile::decode_records(body, C::SG1, C::G1Affine::identity(), |_, b| {
         binfile::g1_of::<C>(b)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_ff::BigInteger;
+
+    /// BLS12-381's H coefficients are below the GLV eigenvalue, where the multiexp takes
+    /// no endomorphism; BN254 sets no bound and keeps its 128 bits.
+    #[test]
+    fn h_coefficients_stay_under_the_curve_bound() {
+        use snarkrs_field::bls12_381::point::GLV_LAMBDA;
+        use snarkrs_field::bls12_381::Bls12_381;
+        let low = |x: ark_ff::BigInt<4>| {
+            assert!(x.0[2] == 0 && x.0[3] == 0);
+            u128::from(x.0[1]) << 64 | u128::from(x.0[0])
+        };
+        let mut rng = CeremonyRng::from_seed_words([7; 8]);
+        let bls = h_coefficients::<Bls12_381>(&mut rng, 4096);
+        assert!(bls.iter().all(|k| low(k.into_bigint()) < GLV_LAMBDA));
+        // Uniform below the bound: some land in its top eighth.
+        assert!(bls
+            .iter()
+            .any(|k| low(k.into_bigint()) > GLV_LAMBDA / 8 * 7));
+        let bn = h_coefficients::<Bn254>(&mut rng, 4096);
+        assert!(bn.iter().any(|k| low(k.into_bigint()) >> 127 == 1));
+        assert!(bn.iter().all(|k| k.into_bigint().num_bits() <= 128));
+    }
 }

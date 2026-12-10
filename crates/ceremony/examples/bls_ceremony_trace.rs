@@ -26,7 +26,7 @@
 //! `phase2-counts` is the phase-2 part alone, in command order: setup's sections, `zkey
 //! contribute`'s constant-time ladders (`batch::scale_secret_in`, whose work is a function
 //! of the batch size, so one run on the generator gives it), `zkey beacon`'s public ones,
-//! and `zkey verify`'s MSMs and subgroup checks, the ones `bls::msm` repeats included.
+//! and `zkey verify`'s MSMs and subgroup checks.
 //!
 //! `segments` times each segment alone over the pool, a median of `REPS` (default 5), on
 //! the files a `cer.sh` round leaves in DIR: `pot_b.ptau` (one contribution and a beacon),
@@ -973,25 +973,26 @@ fn setup_counts(path: &Path) {
     println!("  1-3 as setup: open, r1cs walks (coefficient bytes compared) | Lagrange read with its subgroup checks; IC composed and compared (LEM encode)");
     println!("  5 H hash as setup");
     println!(
-        "  C composed as setup, then per 2^18 chunk the L check: decode the final key's chunk, 2 MSMs of 32-bit scalars (init and final, no subgroup check: every scalar below lambda); whole: {} | {}",
+        "  C composed as setup, then per 2^18 chunk the L check: decode the final key's chunk, subgroup check of it ({}), 2 MSMs of 32-bit scalars (init and final, which check nothing: every scalar below lambda); whole: {} | {}",
+        subgroup_plan(l_points.min(chunk)),
         msm_plan(l_points.min(chunk), 32),
         msm_plan(l_points, 32)
     );
     println!("  exact: A, B1, B2 composed as setup and compared (LEM encode); csHash over them");
     println!(
-        "  random: lagrange_scalars (an r1cs walk, A and B rows) beside the reduction of the final key's A, B1 ({n_vars} G1 each) and B2 ({n_vars} G2): decode, on-curve, subgroup check ({}), MSM of 128-bit scalars ({}) whose bls::msm checks the subgroup again (not every scalar is below lambda), uncompressed encode, csHash",
+        "  random: lagrange_scalars (an r1cs walk, A and B rows) beside the reduction of the final key's A, B1 ({n_vars} G1 each) and B2 ({n_vars} G2): decode, on-curve, subgroup check ({}), MSM of 128-bit scalars ({}) with no second check, uncompressed encode, csHash",
         subgroup_plan(n_vars.min(1 << 20)),
         msm_plan(n_vars.min(1 << 20), 128)
     );
     println!(
-        "  random: then 3 MSMs over the {domain} Lagrange bases with full-width scalars (A and B1 over tauG1, B2 over tauG2): {}; bls::msm checks the subgroup of the bases again (3 more checks, 2 G1 and 1 G2 of {domain})",
+        "  random: then 3 MSMs over the {domain} Lagrange bases with full-width scalars (A and B1 over tauG1, B2 over tauG2): {}, with no second check of the bases the Lagrange read checked",
         msm_plan(domain, 255)
     );
     println!(
-        "  L pairing check (2 pairings); H check: {domain} random 128-bit scalars, decode 2 x {} G1 of section 2, {} projective subtractions, normalise, subgroup check of the differences (in bls::msm), MSM ({}); coset shift ({domain} Fr mul) and scalar Fr NTT 2^{p} (ark::ntt); decode {domain} H points, subgroup check (in bls::msm), MSM full width ({}); 2 pairings",
+        "  L pairing check (2 pairings); H check: {domain} random scalars below lambda, decode 2 x {} G1 of section 2, {} projective subtractions, normalise, on-curve, MSM with no subgroup check ({}); coset shift ({domain} Fr mul) and scalar Fr NTT 2^{p} (ark::ntt); decode {domain} H points, subgroup check, MSM full width ({}); 2 pairings",
         domain - 1,
         domain - 1,
-        msm_plan(domain - 1, 128),
+        msm_plan(domain - 1, 127),
         msm_plan(domain, 255)
     );
     println!(
@@ -1554,6 +1555,21 @@ fn uniform128(n: usize, seed: u64) -> Vec<Fr> {
         .collect()
 }
 
+/// `n` scalars uniform below the GLV eigenvalue, as the H check draws its coefficients.
+fn below_lambda(n: usize, seed: u64) -> Vec<Fr> {
+    use rand_chacha::rand_core::RngCore;
+    use snarkrs_field::bls12_381::point::GLV_LAMBDA;
+    let mut r = ChaCha20Rng::seed_from_u64(seed);
+    (0..n)
+        .map(|_| loop {
+            let v = u128::from(r.next_u64()) << 64 | u128::from(r.next_u64());
+            if v < GLV_LAMBDA {
+                break Fr::from(v);
+            }
+        })
+        .collect()
+}
+
 /// The phase-2 commands' segments, each alone over the pool, a median of `reps` after a
 /// warm-up, on the files `p2.sh` leaves in DIR: `pot_final.ptau`, `c0.zkey` (setup's) and
 /// `cb.zkey` (after a contribution and a beacon).
@@ -1773,6 +1789,14 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
         }),
     );
     row(
+        "L check: subgroup check of section 8",
+        time(reps, || {
+            for b in c_fin.chunks(1 << 18) {
+                assert!(bls::first_outside(b).is_none());
+            }
+        }),
+    );
+    row(
         "L check: 2 MSMs of 32-bit scalars a 2^18 chunk",
         time(reps, || {
             for ((a, b), k) in c_init
@@ -1803,15 +1827,15 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
     row("H check: differences and normalise", diff_t);
     let d: Vec<_> = hi.par_iter().zip(&lo).map(|(a, b)| *a - *b).collect();
     let diff = normalize(&d);
-    let coeffs = uniform128(domain, 5);
+    let coeffs = below_lambda(domain, 5);
     row(
-        "H check: subgroup check of the differences (inside bls::msm)",
-        time(reps, || assert!(bls::first_outside(&diff).is_none())),
+        "H check: on-curve pass over the differences",
+        time(reps, || assert!(diff.par_iter().all(|p| p.is_on_curve()))),
     );
     row(
-        "H check: MSM of 128-bit scalars over the differences",
+        "H check: MSM of scalars below lambda over the differences",
         time(reps, || {
-            let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&diff, &coeffs[..n]));
+            let _ = std::hint::black_box(bls::msm("h", msm, &diff, &coeffs[..n]).unwrap());
         }),
     );
     let dom = DomainOf::<C>::new(domain).unwrap();
@@ -1838,7 +1862,7 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
     );
     let hp = zkey_g1(hb);
     row(
-        "H check: subgroup check of section 9 (inside bls::msm)",
+        "H check: subgroup check of section 9",
         time(reps, || assert!(bls::first_outside(&hp).is_none())),
     );
     row(
@@ -1866,10 +1890,6 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
             let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&tg2, &full));
         }),
     );
-    row(
-        "combine: bls::msm's subgroup checks of those bases (2 G1, 1 G2)",
-        2.0 * sg_g1 + sg_g2,
-    );
     let r128 = uniform128(n_vars, 8);
     for (id, label) in [(5u32, "A"), (6, "B1")] {
         let body = fz.unique_section(id).unwrap();
@@ -1890,7 +1910,7 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
                 .for_each(|(d, q)| <G1 as Group<C>>::encode_uncompressed(q, d));
         });
         println!(
-            "  reduce {label} ({} G1): decode + on-curve {dc:.1}, subgroup check {sg:.1} (twice: reduce's own and bls::msm's), MSM 128-bit {m:.1}, uncompressed encode {e:.1} ms",
+            "  reduce {label} ({} G1): decode + on-curve {dc:.1}, subgroup check {sg:.1}, MSM 128-bit {m:.1}, uncompressed encode {e:.1} ms",
             p.len()
         );
     }
@@ -1912,7 +1932,7 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
             .for_each(|(d, q)| <G2 as Group<C>>::encode_uncompressed(q, d));
     });
     println!(
-        "  reduce B2 ({} G2): decode + on-curve {dc:.1}, subgroup check {sg:.1} (twice), MSM 128-bit {m:.1}, uncompressed encode {e:.1} ms",
+        "  reduce B2 ({} G2): decode + on-curve {dc:.1}, subgroup check {sg:.1}, MSM 128-bit {m:.1}, uncompressed encode {e:.1} ms",
         p.len()
     );
 }

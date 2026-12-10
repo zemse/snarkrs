@@ -126,6 +126,32 @@ pub trait CeremonyCurve: Curve + Sized {
         scalars: &[Self::ScalarField],
     ) -> Result<Self::G2, AccelError>;
 
+    /// [`Self::msm_g1`] over bases the caller has had checked on the curve and in the
+    /// order-r subgroup, in this process and from the bytes it decoded them from. An
+    /// engine that checks its bases first ([`Self::CHECKS_SUBGROUP`]) then does not check
+    /// them again; the sum is the same.
+    fn msm_g1_in_subgroup(
+        msm: &Self::Msm<'_>,
+        bases: &[Self::G1Affine],
+        scalars: &[Self::ScalarField],
+    ) -> Result<Self::G1, AccelError> {
+        Self::msm_g1(msm, bases, scalars)
+    }
+    /// [`Self::msm_g1_in_subgroup`] on G2.
+    fn msm_g2_in_subgroup(
+        msm: &Self::Msm<'_>,
+        bases: &[Self::G2Affine],
+        scalars: &[Self::ScalarField],
+    ) -> Result<Self::G2, AccelError> {
+        Self::msm_g2(msm, bases, scalars)
+    }
+
+    /// What `zkey verify`'s H check draws its random coefficients below, `None` for
+    /// 2^128. BLS12-381 draws below the GLV eigenvalue, about 2^127.4: such a scalar is
+    /// its own short half, so the multiexp over the ptau differences takes no endomorphism
+    /// and is the literal sum whatever those points are, with no subgroup check of them.
+    const H_COEFF_BOUND: Option<u128> = None;
+
     /// In-place inverse FFT over G1 on the CPU, projective in and out: `zkey export
     /// bellman` and `zkey import bellman`'s `H` transforms.
     fn group_ifft_g1(a: &mut [Self::G1]) -> Result<(), CeremonyError>;
@@ -483,6 +509,7 @@ impl CeremonyCurve for Bls12_381 {
     const G2_COFACTOR: &'static [u64] = &BLS12_381_G2_COFACTOR;
     const SWEEP_PROVES_SUBGROUP: bool = false;
     const CHECKS_SUBGROUP: bool = true;
+    const H_COEFF_BOUND: Option<u128> = Some(snarkrs_field::bls12_381::point::GLV_LAMBDA);
 
     type KeyScale<'a> = dyn BlsKeyScale + 'a;
     type GroupFft<'a> = dyn BlsGroupFft + 'a;
@@ -573,6 +600,22 @@ impl CeremonyCurve for Bls12_381 {
         scalars: &[Self::ScalarField],
     ) -> Result<Self::G2, AccelError> {
         crate::bls::msm("msm_g2", msm, bases, scalars)
+    }
+
+    fn msm_g1_in_subgroup(
+        msm: &Self::Msm<'_>,
+        bases: &[Self::G1Affine],
+        scalars: &[Self::ScalarField],
+    ) -> Result<Self::G1, AccelError> {
+        crate::bls::msm_in_subgroup("msm_g1", msm, bases, scalars)
+    }
+
+    fn msm_g2_in_subgroup(
+        msm: &Self::Msm<'_>,
+        bases: &[Self::G2Affine],
+        scalars: &[Self::ScalarField],
+    ) -> Result<Self::G2, AccelError> {
+        crate::bls::msm_in_subgroup("msm_g2", msm, bases, scalars)
     }
 
     fn group_ifft_g1(a: &mut [Self::G1]) -> Result<(), CeremonyError> {
@@ -726,6 +769,12 @@ pub trait Group<C: CeremonyCurve>: Send + Sync + 'static {
         bases: &[Affine<Self::Config>],
         scalars: &[C::ScalarField],
     ) -> Result<ark_ec::short_weierstrass::Projective<Self::Config>, AccelError>;
+    /// [`CeremonyCurve::msm_g1_in_subgroup`] or `_g2`.
+    fn msm_in_subgroup(
+        msm: &C::Msm<'_>,
+        bases: &[Affine<Self::Config>],
+        scalars: &[C::ScalarField],
+    ) -> Result<ark_ec::short_weierstrass::Projective<Self::Config>, AccelError>;
     /// [`CeremonyCurve::first_outside_g1`] or `_g2`.
     fn first_outside(points: &[Affine<Self::Config>]) -> Option<usize>;
     /// [`CeremonyCurve::first_unsafe_g1`] or `_g2`.
@@ -792,6 +841,14 @@ impl<C: CeremonyCurve> Group<C> for G1 {
         scalars: &[C::ScalarField],
     ) -> Result<C::G1, AccelError> {
         C::msm_g1(msm, bases, scalars)
+    }
+    #[inline]
+    fn msm_in_subgroup(
+        msm: &C::Msm<'_>,
+        bases: &[C::G1Affine],
+        scalars: &[C::ScalarField],
+    ) -> Result<C::G1, AccelError> {
+        C::msm_g1_in_subgroup(msm, bases, scalars)
     }
     #[inline]
     fn first_outside(points: &[C::G1Affine]) -> Option<usize> {
@@ -867,6 +924,14 @@ impl<C: CeremonyCurve> Group<C> for G2 {
         scalars: &[C::ScalarField],
     ) -> Result<C::G2, AccelError> {
         C::msm_g2(msm, bases, scalars)
+    }
+    #[inline]
+    fn msm_in_subgroup(
+        msm: &C::Msm<'_>,
+        bases: &[C::G2Affine],
+        scalars: &[C::ScalarField],
+    ) -> Result<C::G2, AccelError> {
+        C::msm_g2_in_subgroup(msm, bases, scalars)
     }
     #[inline]
     fn first_outside(points: &[C::G2Affine]) -> Option<usize> {

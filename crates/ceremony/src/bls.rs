@@ -213,18 +213,39 @@ pub fn msm<P: BlsAccelGroup>(
     bases: &[Affine<P>],
     scalars: &[Fr],
 ) -> Result<Projective<P>, AccelError> {
-    if bases.len() != scalars.len() {
-        return Err(AccelError::Shape {
-            op,
-            reason: format!("{} bases but {} scalars", bases.len(), scalars.len()),
-        });
-    }
+    same_len(op, bases, scalars)?;
     let short = scalars.par_iter().with_min_len(1 << 12).all(below_lambda);
     if short || first_outside(bases).is_none() {
         multiexp(msm, bases, scalars)
     } else {
         crate::ark::msm(op, bases, scalars)
     }
+}
+
+/// [`msm`] over bases the caller has itself had checked against the subgroup, in this
+/// process and from the bytes it decoded them from: the same sum without asking again.
+pub fn msm_in_subgroup<P: BlsAccelGroup>(
+    op: &'static str,
+    msm: &dyn BlsMsmBackend,
+    bases: &[Affine<P>],
+    scalars: &[Fr],
+) -> Result<Projective<P>, AccelError> {
+    same_len(op, bases, scalars)?;
+    multiexp(msm, bases, scalars)
+}
+
+fn same_len<P: BlsCurve>(
+    op: &'static str,
+    bases: &[Affine<P>],
+    scalars: &[Fr],
+) -> Result<(), AccelError> {
+    if bases.len() != scalars.len() {
+        return Err(AccelError::Shape {
+            op,
+            reason: format!("{} bases but {} scalars", bases.len(), scalars.len()),
+        });
+    }
+    Ok(())
 }
 
 /// `msm` from its [`BlsMsmBackend::min_points`] up, the CPU's GLV Pippenger below.
@@ -1459,5 +1480,54 @@ mod tests {
             lagrange_evaluations(block).unwrap(),
             crate::ark::lagrange_evaluations::<Bls12_381, _>(block).unwrap()
         );
+    }
+
+    /// Scalars below lambda take no endomorphism, so [`msm`] over them is the literal sum
+    /// on a point outside the subgroup too, which `zkey verify`'s H check relies on for
+    /// the ptau differences; and [`msm_in_subgroup`] is [`msm`] on bases of the subgroup.
+    #[test]
+    fn scalars_below_lambda_sum_literally_on_any_point() {
+        let g = G1Projective::generator();
+        let t = Affine::<g1::Config>::new_unchecked(ark_ff::MontFp!("0"), ark_ff::MontFp!("2"));
+        for n in [1usize, 2, 300, 5000] {
+            let good: Vec<Affine<g1::Config>> = Projective::normalize_batch(
+                &(0..n as u64)
+                    .map(|i| g * Fr::from(11 * i + 2))
+                    .collect::<Vec<_>>(),
+            );
+            let mut pts = good.clone();
+            pts[n / 2] = (pts[n / 2].into_group() + t).into_affine();
+            if n > 1 {
+                pts[0] = (pts[0].into_group() - t).into_affine();
+            }
+            assert!(first_outside(&pts).is_some());
+            let short: Vec<Fr> = (0..n as u128)
+                .map(|i| match i % 4 {
+                    0 => Fr::from(GLV_LAMBDA - 1 - i),
+                    1 => Fr::from(i),
+                    2 => Fr::from(GLV_LAMBDA / (i + 2)),
+                    _ => Fr::from((i * 0x9e3779b97f4a7c15) % GLV_LAMBDA),
+                })
+                .collect();
+            assert!(short.iter().all(below_lambda));
+            assert_eq!(
+                msm("t", &BlsCeremony, &pts, &short).unwrap(),
+                crate::ark::msm("t", &pts, &short).unwrap(),
+                "n {n}"
+            );
+            let full: Vec<Fr> = (0..n as u64).map(|i| -Fr::from(7 * i + 1)).collect();
+            assert!(!full.iter().all(below_lambda));
+            assert_eq!(
+                msm_in_subgroup("t", &BlsCeremony, &good, &full).unwrap(),
+                msm("t", &BlsCeremony, &good, &full).unwrap(),
+                "n {n}"
+            );
+            assert_eq!(
+                msm_in_subgroup("t", &BlsCeremony, &good, &full).unwrap(),
+                crate::ark::msm("t", &good, &full).unwrap(),
+                "n {n}"
+            );
+            assert!(msm_in_subgroup("t", &BlsCeremony, &good, &full[1..]).is_err());
+        }
     }
 }
