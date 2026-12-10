@@ -25,7 +25,7 @@
 use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ff::{FftField, Field, One, PrimeField, Zero};
 use rayon::prelude::*;
-use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz, GLV_LAMBDA};
+use snarkrs_field::bls12_381::point::{affine_add, affine_dbl, BlsCurve, Xyzz, GLV_LAMBDA};
 use snarkrs_field::bls12_381::raw::{BlsField, RawFq};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective};
 use snarkrs_field::DomainOf;
@@ -136,6 +136,49 @@ const MIN_PER_TASK: usize = 64;
 /// on the IFMA fill where the CPU has it ([`snarkrs_msm::bls12_381::subgroup`]).
 pub fn first_outside<P: MsmCurve>(points: &[Affine<P>]) -> Option<usize> {
     subgroup::check(points).err().map(|e| e.index())
+}
+
+/// `hi[i] - lo[i]` into `out` in affine coordinates, the slice under one inversion: 5M +
+/// 1S a pair against a mixed addition and a normalisation. The formulas are the chord and
+/// the tangent ark's Jacobian addition computes, neither of which reads the curve's `b`,
+/// so the result is ark's on any coordinates: equal `x` is a doubling when the `y` agree
+/// and are nonzero, and the identity otherwise.
+pub fn differences<P: BlsCurve>(hi: &[Affine<P>], lo: &[Affine<P>], out: &mut [Affine<P>]) {
+    assert!(hi.len() == lo.len() && hi.len() == out.len());
+    let negated = |p: &Affine<P>| {
+        let [x, y] = P::raw_xy(p);
+        [x, y.neg()]
+    };
+    // The pairs that need the inversion, a doubling flagged, and their denominators.
+    let mut who = Vec::with_capacity(hi.len());
+    let mut den = Vec::with_capacity(hi.len());
+    for (i, ((a, b), o)) in hi.iter().zip(lo).zip(out.iter_mut()).enumerate() {
+        *o = Affine::identity();
+        if b.infinity {
+            *o = *a;
+        } else if a.infinity {
+            *o = P::affine(Some(negated(b)));
+        } else {
+            let (p, q) = (P::raw_xy(a), negated(b));
+            let d = q[0].sub(p[0]);
+            if !d.is_zero() {
+                who.push((i, false));
+                den.push(d);
+            } else if p[1] == q[1] && !p[1].is_zero() {
+                who.push((i, true));
+                den.push(p[1].double());
+            }
+        }
+    }
+    snarkrs_field::bls12_381::point::batch_invert(&mut den, &mut Vec::new());
+    for (&(i, dbl), &inv) in who.iter().zip(&den) {
+        let p = P::raw_xy(&hi[i]);
+        out[i] = P::affine(Some(if dbl {
+            affine_dbl(p, inv)
+        } else {
+            affine_add(p, negated(&lo[i]), inv)
+        }));
+    }
 }
 
 fn raw<P: BlsCurve>(p: &Affine<P>) -> Pt<P::F> {
@@ -2044,5 +2087,53 @@ mod tests {
             );
             assert!(msm_in_subgroup("t", &BlsCeremony, &good, &full[1..]).is_err());
         }
+    }
+
+    /// [`differences`] is ark's mixed subtraction normalised, on every case: distinct
+    /// points, equal ones (the identity), opposite ones (a doubling), either side at
+    /// infinity, a point of order two, and coordinates off the curve with equal `x`.
+    #[test]
+    fn differences_match_ark() {
+        fn case<P: BlsCurve>(seed: u64)
+        where
+            P::ScalarField: From<u64>,
+        {
+            let g = Projective::<P>::generator();
+            let pts: Vec<Affine<P>> = Projective::normalize_batch(
+                &(0..40u64)
+                    .map(|i| g * P::ScalarField::from(seed + 3 * i + 1))
+                    .collect::<Vec<_>>(),
+            );
+            let off = |p: &Affine<P>, y: P::BaseField| Affine::<P>::new_unchecked(p.x, y);
+            let zero = P::BaseField::zero();
+            let one = P::BaseField::one();
+            let mut hi = pts[..20].to_vec();
+            let mut lo = pts[20..].to_vec();
+            lo[1] = hi[1];
+            lo[2] = -hi[2];
+            lo[3] = Affine::identity();
+            hi[4] = Affine::identity();
+            (hi[5], lo[5]) = (Affine::identity(), Affine::identity());
+            // Off the curve: y = 0 on both sides, y = 0 against its own negation, and
+            // equal x with unrelated y.
+            (hi[6], lo[6]) = (off(&pts[6], zero), off(&pts[6], zero));
+            (hi[7], lo[7]) = (off(&pts[7], one), off(&pts[7], one + one));
+            (hi[8], lo[8]) = (off(&pts[8], one), off(&pts[8], -one));
+            (hi[9], lo[9]) = (off(&pts[9], one), off(&pts[9], one));
+            lo[10] = off(&pts[30], one);
+            let want: Vec<Projective<P>> = hi
+                .iter()
+                .zip(&lo)
+                .map(|(a, b)| Projective::<P>::from(*a) - *b)
+                .collect();
+            let want = Projective::normalize_batch(&want);
+            let mut got = vec![Affine::<P>::identity(); hi.len()];
+            differences(&hi, &lo, &mut got);
+            assert_eq!(got, want);
+            assert!(got[1].infinity && !got[2].infinity && got[5].infinity);
+            assert!(got[6].infinity && got[7].infinity && !got[8].infinity && got[9].infinity);
+        }
+        case::<g1::Config>(5);
+        case::<g2::Config>(9);
     }
 }

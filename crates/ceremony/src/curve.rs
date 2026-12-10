@@ -78,6 +78,23 @@ pub trait CeremonyCurve: Curve + Sized {
     /// In-place forward NTT over snarkjs' roots, natural order in and out.
     fn ntt_forward(ntt: &Self::Ntt, domain: &DomainOf<Self>, a: &mut [Self::ScalarField]);
 
+    /// The evaluations on `domain` of `sum_i first a[i] (inc x)^i`, natural order: the
+    /// coset shift and forward NTT of `zkey verify`'s H check.
+    fn coset_ntt(
+        domain: &DomainOf<Self>,
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+        mut a: Vec<Self::ScalarField>,
+    ) -> Vec<Self::ScalarField> {
+        let mut t = first;
+        for c in a.iter_mut() {
+            *c *= t;
+            t *= inc;
+        }
+        Self::ntt_forward(&Self::new_ntt(), domain, &mut a);
+        a
+    }
+
     /// `P_i *= first * inc^i` in place.
     fn apply_key_g1(
         key: &Self::KeyScale<'_>,
@@ -151,6 +168,19 @@ pub trait CeremonyCurve: Curve + Sized {
     /// its own short half, so the multiexp over the ptau differences takes no endomorphism
     /// and is the literal sum whatever those points are, with no subgroup check of them.
     const H_COEFF_BOUND: Option<u128> = None;
+
+    /// `hi[i] - lo[i]` into `out`, affine: the `tauG1[i + n] - tauG1[i]` of the H hash and
+    /// of `zkey verify`'s H check, under one inversion. The coordinates are whatever was
+    /// decoded, on the curve or not, and the result is what ark's mixed addition
+    /// normalises to.
+    fn g1_differences(hi: &[Self::G1Affine], lo: &[Self::G1Affine], out: &mut [Self::G1Affine]) {
+        let diff: Vec<Self::G1> = hi
+            .iter()
+            .zip(lo)
+            .map(|(a, b)| Self::G1::from(*a) - *b)
+            .collect();
+        out.copy_from_slice(&Self::G1::normalize_batch(&diff));
+    }
 
     /// In-place inverse FFT over G1 on the CPU, projective in and out: `zkey export
     /// bellman` and `zkey import bellman`'s `H` transforms.
@@ -544,10 +574,23 @@ impl CeremonyCurve for Bls12_381 {
         crate::bls::first_outside(points)
     }
 
+    fn g1_differences(hi: &[Self::G1Affine], lo: &[Self::G1Affine], out: &mut [Self::G1Affine]) {
+        crate::bls::differences(hi, lo, out)
+    }
+
     fn new_ntt() {}
 
     fn ntt_forward(_: &(), domain: &DomainOf<Bls12_381>, a: &mut [Self::ScalarField]) {
         crate::ark::ntt(a, domain.group_gen());
+    }
+
+    fn coset_ntt(
+        domain: &DomainOf<Bls12_381>,
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+        a: Vec<Self::ScalarField>,
+    ) -> Vec<Self::ScalarField> {
+        snarkrs_ntt::bls12_381::coset_ntt(domain, inc, first, a)
     }
 
     fn apply_key_g1(

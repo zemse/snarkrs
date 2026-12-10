@@ -51,9 +51,11 @@ use rayon::prelude::*;
 use snarkrs_ceremony::bls::{self, BlsCeremony};
 use snarkrs_ceremony::ptau::PtauOf;
 use snarkrs_ceremony::r1cs::R1csOf;
-use snarkrs_ceremony::setup::{process_constraints, SlotRange, S_C, S_H, ZKEY_MAGIC};
+use snarkrs_ceremony::setup::{
+    g1_differences, process_constraints, SlotRange, S_C, S_H, ZKEY_MAGIC,
+};
 use snarkrs_ceremony::transcript::Transcript;
-use snarkrs_ceremony::{phase1, Group, G1, G2};
+use snarkrs_ceremony::{phase1, CeremonyCurve, Group, G1, G2};
 use snarkrs_field::bls12_381::point::GLV_LAMBDA;
 use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr};
@@ -590,14 +592,19 @@ fn subgroup_plan(n: usize) -> String {
     )
 }
 
-/// `msm_view_on`'s plan for `n` bases whose scalars have `bits` bits.
+/// `msm_affine`'s plan for `n` bases whose scalars have `bits` bits: `msm_below_lambda`'s
+/// under 128, a base an entry and the windows over `bits + 1` bits, `msm_view_on`'s from
+/// there.
 fn msm_plan(n: usize, bits: usize) -> String {
-    // A scalar below lambda keeps only its first half; a uniform 128-bit one is above it
-    // with probability `1 - lambda / 2^128`, 0.327.
-    let m = match bits {
-        0..=127 => n,
-        128 => n + (n as f64 * (1.0 - GLV_LAMBDA as f64 / 2f64.powi(128))).round() as usize,
-        _ => 2 * n,
+    // A uniform 128-bit scalar is above lambda with probability `1 - lambda / 2^128`,
+    // 0.327, and one such sends the call to the GLV plan.
+    let (m, recode) = match bits {
+        0..=127 => (n, bits + 1),
+        128 => (
+            n + (n as f64 * (1.0 - GLV_LAMBDA as f64 / 2f64.powi(128))).round() as usize,
+            129,
+        ),
+        _ => (2 * n, 129),
     };
     let ranges = |c: u32, windows: usize| -> usize {
         (2 * THREADS)
@@ -606,7 +613,7 @@ fn msm_plan(n: usize, bits: usize) -> String {
     };
     let mut best = (4u32, u128::MAX);
     for c in 4..=16u32 {
-        let windows = 129usize.div_ceil(c as usize);
+        let windows = recode.div_ceil(c as usize);
         let cost =
             windows as u128 * (m as u128 + 4 * (1u128 << (c - 1)) * ranges(c, windows) as u128);
         if cost < best.1 {
@@ -614,10 +621,9 @@ fn msm_plan(n: usize, bits: usize) -> String {
         }
     }
     let c = best.0;
-    let windows = 129usize.div_ceil(c as usize);
-    let live = (bits.min(128) + 1).div_ceil(c as usize).min(windows);
+    let windows = recode.div_ceil(c as usize);
     format!(
-        "{n} bases, {m} entries, c {c}, {windows} windows ({live} with a nonzero digit), {} ranges, {} buckets a window-range",
+        "{n} bases, {m} entries, c {c}, {windows} windows, {} ranges, {} buckets a window-range",
         ranges(c, windows),
         1usize << (c - 1)
     )
@@ -910,7 +916,7 @@ fn setup_counts(path: &Path) {
         domain * 96
     );
     println!(
-        "  5 H hash: {} chunks of {} points: 2 x decode from section 2, {} projective subtractions, normalised in groups of 4096, uncompressed encode, csHash {} B",
+        "  5 H hash: {} chunks of {} points: 2 x decode from section 2, {} affine differences, an inversion a task of 1024, uncompressed encode, csHash {} B",
         domain.div_ceil(1 << 14).max(1),
         (domain - 1).min(1 << 14),
         domain,
@@ -999,7 +1005,7 @@ fn setup_counts(path: &Path) {
         msm_plan(domain, 255)
     );
     println!(
-        "  L pairing check (2 pairings); H check: {domain} random scalars below lambda, decode 2 x {} G1 of section 2, {} projective subtractions, normalise, on-curve, MSM with no subgroup check ({}); coset shift ({domain} Fr mul) and scalar Fr NTT 2^{p} (ark::ntt); decode {domain} H points, subgroup check, MSM full width ({}); 2 pairings",
+        "  L pairing check (2 pairings); H check: {domain} random scalars below lambda, decode 2 x {} G1 of section 2, {} affine differences, on-curve, MSM with no subgroup check ({}); coset shift ({domain} Fr mul) and Fr NTT 2^{p} (ntt::bls12_381::coset_ntt); decode {domain} H points, subgroup check, MSM full width ({}); 2 pairings",
         domain - 1,
         domain - 1,
         msm_plan(domain - 1, 127),
@@ -1992,14 +1998,6 @@ fn zkey_g2(body: &[u8]) -> Vec<Affine<g2::Config>> {
     binfile::decode_records(body, 192, Affine::identity(), |_, b| binfile::g2_of::<C>(b)).unwrap()
 }
 
-fn normalize<P: ark_ec::short_weierstrass::SWCurveConfig>(
-    v: &[ark_ec::short_weierstrass::Projective<P>],
-) -> Vec<Affine<P>> {
-    v.par_chunks(4096)
-        .flat_map_iter(ark_ec::CurveGroup::normalize_batch)
-        .collect()
-}
-
 fn uniform128(n: usize, seed: u64) -> Vec<Fr> {
     let mut r = ChaCha20Rng::seed_from_u64(seed);
     (0..n)
@@ -2030,7 +2028,8 @@ fn below_lambda(n: usize, seed: u64) -> Vec<Fr> {
 /// `cb.zkey` (after a contribution and a beacon).
 fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
     use snarkrs_ceremony::setup::{
-        compose_points_g1, compose_points_g2, hash_h_points, write_hs, LagrangeBlocks,
+        compose_points_g1, compose_points_g2, hash_h_points, hash_h_points_into, write_hs,
+        LagrangeBlocks,
     };
     let ptau_path = dir.join("pot_final.ptau");
     let fin = PtauOf::<C>::open(&ptau_path).expect("pot_final.ptau");
@@ -2112,11 +2111,20 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
         }),
     );
     row(
-        "H hash (differences, normalise, encode, csHash thread)",
+        "H hash (differences, encode, csHash thread joined)",
         time(reps, || {
             let mut t = Transcript::new();
             hash_h_points::<C>(&fin, domain, &mut t).unwrap();
             std::hint::black_box(t.finalize());
+        }),
+    );
+    row(
+        "  of which: the bytes alone (what setup waits for)",
+        time(reps, || {
+            hash_h_points_into::<C>(&fin, domain, |b| {
+                std::hint::black_box(b);
+            })
+            .unwrap();
         }),
     );
     let g1_bytes: usize = outs1.iter().map(|o| o.len() * 96).sum();
@@ -2276,12 +2284,10 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
     let hi = fin.points::<G1>(2, domain, n).unwrap();
     let lo = fin.points::<G1>(2, 0, n).unwrap();
     let diff_t = time(reps, || {
-        let d: Vec<_> = hi.par_iter().zip(&lo).map(|(a, b)| *a - *b).collect();
-        std::hint::black_box(normalize(&d));
+        std::hint::black_box(g1_differences::<C>(&hi, &lo));
     });
-    row("H check: differences and normalise", diff_t);
-    let d: Vec<_> = hi.par_iter().zip(&lo).map(|(a, b)| *a - *b).collect();
-    let diff = normalize(&d);
+    row("H check: differences (affine, batched)", diff_t);
+    let diff = g1_differences::<C>(&hi, &lo);
     let coeffs = below_lambda(domain, 5);
     row(
         "H check: on-curve pass over the differences",
@@ -2295,19 +2301,15 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
     );
     let dom = DomainOf::<C>::new(domain).unwrap();
     let double = DomainOf::<C>::new(2 * domain).unwrap();
-    let mut shifted = coeffs.clone();
+    let shift =
+        |coeffs: &[Fr]| C::coset_ntt(&dom, -Fr::from(2u64), double.group_gen(), coeffs.to_vec());
     row(
-        "H check: coset shift and scalar Fr NTT (ark::ntt)",
+        "H check: coset shift and Fr NTT (C::coset_ntt)",
         time(reps, || {
-            shifted.copy_from_slice(&coeffs);
-            let mut t = -Fr::from(2u64);
-            for c in shifted.iter_mut() {
-                *c *= t;
-                t *= double.group_gen();
-            }
-            snarkrs_ceremony::ark::ntt(&mut shifted, dom.group_gen());
+            std::hint::black_box(shift(&coeffs));
         }),
     );
+    let shifted = shift(&coeffs);
     let hb = fz.unique_section(S_H).unwrap();
     row(
         "H check: decode the final key's section 9",

@@ -86,6 +86,10 @@ const NORMALIZE_CHUNK: usize = 4096;
 /// the number of points hashed a function of it.
 const H_CHUNK: usize = 1 << 14;
 
+/// Differences per task of the H hash and the H check, which is also what shares one
+/// inversion.
+const DIFFERENCE_TASK: usize = 1024;
+
 /// Terms in one accumulator slot below which a Pippenger multiexp is not worth its bucket
 /// array, and the slot is summed by batched ladders instead (see [`compose`]).
 ///
@@ -2325,7 +2329,7 @@ fn h_points<C: CeremonyCurve>(
 /// why the reads below go through the whole-file buffer and the section's start offset
 /// rather than [`Ptau::section_elements`]: a bounds-checked read would refuse the last
 /// chunk of exactly the case that matters, and why the subtraction goes through
-/// [`h_difference`] rather than straight to arkworks.
+/// [`h_differences`] rather than straight to arkworks.
 ///
 /// The overrun affects only that one point, which is worth knowing because it is not
 /// obvious: `batchToAffine` chains all 16384 z values through a single inversion, so a
@@ -2346,9 +2350,9 @@ pub fn hash_h_points<C: CeremonyCurve>(
     hashed
 }
 
-/// [`hash_h_points`] with each chunk's bytes handed to `absorb` in order, so the hash can
-/// run beside the next chunk's arithmetic.
-fn hash_h_points_into<C: CeremonyCurve>(
+/// [`hash_h_points`] with the bytes handed to `absorb` in order, a run of chunks at a time,
+/// so the hash can run beside the next run's arithmetic.
+pub fn hash_h_points_into<C: CeremonyCurve>(
     ptau: &PtauOf<C>,
     domain_size: usize,
     mut absorb: impl FnMut(Vec<u8>),
@@ -2366,7 +2370,7 @@ fn hash_h_points_into<C: CeremonyCurve>(
     let bytes = file.bytes();
 
     let n = std::cmp::min(domain_size - 1, H_CHUNK);
-    let read = |element: usize| -> Result<&[u8], CeremonyError> {
+    let read = |element: usize, n: usize| -> Result<&[u8], CeremonyError> {
         let from = start + element * sg1;
         bytes.get(from..from + n * sg1).ok_or_else(|| {
             CeremonyError::malformed(
@@ -2375,51 +2379,94 @@ fn hash_h_points_into<C: CeremonyCurve>(
             )
         })
     };
-    let chunk = |i: usize| -> Result<Vec<u8>, CeremonyError> {
-        let hi = read(i + domain_size)?;
-        let lo = read(i)?;
-        let diff = binfile::collect_records(
-            hi.par_chunks_exact(sg1)
-                .zip(lo.par_chunks_exact(sg1))
-                .map(|(a, b)| h_difference::<C>(a, b)),
-            C::G1::zero(),
-        )?;
-        // Normalised a few thousand at a time rather than the chunk under one inversion;
-        // each point's `x / z^2` and `y / z^3` are exact either way, the overrun point's
-        // included (see above).
-        Ok(transcript::g1_uncompressed_all_of::<C>(&to_affine(&diff)))
+    // Full chunks follow one another in the file, so a run of them is one read and one
+    // message to the hash, which then has the bytes of a 2^19 domain queued behind it
+    // while the next section composes instead of a sender waiting on every chunk. A
+    // message is at most a point section's.
+    let run = if n == H_CHUNK {
+        SECTION_CHUNK / H_CHUNK
+    } else {
+        1
     };
     let mut i = 0usize;
     while i < domain_size - 1 {
-        absorb(chunk(i)?);
-        i += H_CHUNK;
+        let chunks = (domain_size - 1 - i).div_ceil(H_CHUNK).min(run);
+        let hi = read(i + domain_size, chunks * n)?;
+        let lo = read(i, chunks * n)?;
+        // A task's points share one inversion rather than the chunk's; each point's
+        // coordinates are exact either way, the overrun point's included (see above).
+        let mut out = vec![0u8; chunks * n * sg1];
+        out.par_chunks_mut(DIFFERENCE_TASK * sg1)
+            .zip(hi.par_chunks(DIFFERENCE_TASK * sg1))
+            .zip(lo.par_chunks(DIFFERENCE_TASK * sg1))
+            .for_each_init(Default::default, |work, ((out, hi), lo)| {
+                h_differences::<C>(hi, lo, out, work)
+            });
+        absorb(out);
+        i += chunks * H_CHUNK;
     }
     Ok(())
 }
 
-/// One `g1m_subAffine`, on whichever implementation the input calls for.
+/// `g1m_subAffine` over a run of points, uncompressed into `out`, on whichever
+/// implementation each input calls for.
 ///
-/// Every real ptau point takes the arkworks path. The bytes read past section 2 do not: a
-/// coordinate at or above `q` makes wasmcurves' wrapping arithmetic observable, and the
-/// digest is defined by it, so those go through [`noncanonical`], at the curve's own limb
-/// count.
-fn h_difference<C: CeremonyCurve>(hi: &[u8], lo: &[u8]) -> Result<C::G1, CeremonyError> {
-    let decoded = (binfile::g1_of::<C>(hi), binfile::g1_of::<C>(lo));
-    if let (Ok(hi), Ok(lo)) = decoded {
-        return Ok(C::G1::from(hi) - lo);
+/// Every real ptau point takes [`CeremonyCurve::g1_differences`]. The bytes read past
+/// section 2 do not: a coordinate at or above `q` makes wasmcurves' wrapping arithmetic
+/// observable, and the digest is defined by it, so those go through [`noncanonical`], at
+/// the curve's own limb count.
+fn h_differences<C: CeremonyCurve>(
+    hi: &[u8],
+    lo: &[u8],
+    out: &mut [u8],
+    work: &mut [Vec<C::G1Affine>; 3],
+) {
+    let sg1 = C::SG1;
+    let n = out.len() / sg1;
+    let [a, b, diff] = work;
+    for v in [&mut *a, &mut *b, &mut *diff] {
+        v.clear();
+        v.resize(n, C::G1Affine::identity());
     }
+    let mut wrapped = Vec::new();
+    for (i, (hi, lo)) in hi.chunks_exact(sg1).zip(lo.chunks_exact(sg1)).enumerate() {
+        match (binfile::g1_of::<C>(hi), binfile::g1_of::<C>(lo)) {
+            (Ok(hi), Ok(lo)) => (a[i], b[i]) = (hi, lo),
+            _ => wrapped.push((i, noncanonical_h_difference::<C>(hi, lo))),
+        }
+    }
+    C::g1_differences(a, b, diff);
+    for (i, p) in wrapped {
+        diff[i] = p.into_affine();
+    }
+    for (p, out) in diff.iter().zip(out.chunks_exact_mut(sg1)) {
+        transcript::g1_uncompressed_into::<C>(p, out);
+    }
+}
+
+fn noncanonical_h_difference<C: CeremonyCurve>(hi: &[u8], lo: &[u8]) -> C::G1 {
     match C::ID {
-        CurveId::Bn254 => Ok(noncanonical_difference::<C, 8>(
-            &noncanonical::BN254,
-            hi,
-            lo,
-        )),
-        CurveId::Bls12_381 => Ok(noncanonical_difference::<C, 12>(
-            &noncanonical::BLS12_381,
-            hi,
-            lo,
-        )),
+        CurveId::Bn254 => noncanonical_difference::<C, 8>(&noncanonical::BN254, hi, lo),
+        CurveId::Bls12_381 => noncanonical_difference::<C, 12>(&noncanonical::BLS12_381, hi, lo),
     }
+}
+
+/// `hi[i] - lo[i]`, affine, a task of [`DIFFERENCE_TASK`] under one inversion.
+pub fn g1_differences<C: CeremonyCurve>(
+    hi: &[C::G1Affine],
+    lo: &[C::G1Affine],
+) -> Vec<C::G1Affine> {
+    // Filled over the pool, as the differences are: one thread takes as long to touch the
+    // vector as the pool does to compute it.
+    let mut out: Vec<C::G1Affine> = (0..hi.len())
+        .into_par_iter()
+        .map(|_| C::G1Affine::identity())
+        .collect();
+    out.par_chunks_mut(DIFFERENCE_TASK)
+        .zip(hi.par_chunks(DIFFERENCE_TASK))
+        .zip(lo.par_chunks(DIFFERENCE_TASK))
+        .for_each(|((out, hi), lo)| C::g1_differences(hi, lo, out));
+    out
 }
 
 /// [`noncanonical::Fq::sub_affine`], handed to arkworks as the Jacobian triple

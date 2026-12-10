@@ -1776,8 +1776,7 @@ fn check_h_section<C: CeremonyCurve>(
         .enumerate()
     {
         let (hi, lo) = (decode_g1::<C>(hi)?, decode_g1::<C>(lo)?);
-        let diff: Vec<C::G1> = hi.par_iter().zip(&lo).map(|(a, b)| *a - *b).collect();
-        let diff = crate::setup::to_affine(&diff);
+        let diff = crate::setup::g1_differences::<C>(&hi, &lo);
         // Under a bound the multiexp takes these with no check of its own, and its
         // additions need points of the curve.
         if C::H_COEFF_BOUND.is_some() {
@@ -1802,14 +1801,8 @@ fn check_h_section<C: CeremonyCurve>(
         .map_err(|_| CeremonyError::CircuitTooBig(crate::floor_log2(domain_size as u64)))?;
     let double = DomainOf::<C>::new(domain_size * 2)
         .map_err(|_| CeremonyError::CircuitTooBig(domain.log_size() + 1))?;
-    let mut shifted = coeffs;
     let first = -C::ScalarField::from(2u64);
-    let mut t = first;
-    for c in shifted.iter_mut() {
-        *c *= t;
-        t *= double.group_gen();
-    }
-    C::ntt_forward(&C::new_ntt(), &domain, &mut shifted);
+    let shifted = C::coset_ntt(&domain, first, double.group_gen(), coeffs);
 
     if h_body.len() != sg1 * domain_size {
         return Err(fail("invalid H section size"));
