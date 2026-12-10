@@ -768,7 +768,7 @@ mod publication_tests {
         let out = dir.join("output");
         let step = 8usize << 20;
         let body: Vec<u8> = (0..2 * step + step / 2 + 5)
-            .map(|i| (i * 31 >> 3) as u8)
+            .map(|i| ((i * 31) >> 3) as u8)
             .collect();
         staged(&out, |path| {
             let mut w = BinFileWriter::create(path, b"test", 1, 2)?;
