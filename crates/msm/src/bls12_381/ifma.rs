@@ -2,12 +2,13 @@
 //!
 //! Chosen at run time ([`available`]), so a generic x86_64 build carries it and a machine
 //! without the extension never executes an instruction of it. The scheduling (busy map,
-//! retries, side buckets, round size) is
-//! [`BucketFill`](snarkrs_field::bls12_381::fill::BucketFill)'s line for line; only the
-//! arithmetic and the bucket storage differ. A settled bucket is the same canonical affine
-//! point either way, so a window sum is the scalar fill's point. The running sum over the
-//! buckets runs eight ranges of them a vector (`sum`), which leaves that point in another
-//! XYZZ form than the scalar fill's one range does.
+//! retries, round size) is [`BucketFill`](snarkrs_field::bls12_381::fill::BucketFill)'s
+//! line for line, except that an entry that one sends to an XYZZ side bucket goes into a
+//! spare affine row of its bucket here (`Spill`), by the same batched addition, and the
+//! spare rows are added into their buckets at the end. A window sum is the scalar fill's
+//! point either way. The running sum over the buckets runs eight ranges of them a vector
+//! (`sum`), which leaves that point in another XYZZ form than the scalar fill's one range
+//! does.
 //!
 //! The base field is BLS12-381 Fq in radix 2^52, eight limbs per element, one element per
 //! 64-bit lane (G2's Fq2 is two such vectors, Karatsuba as in `RawFq2`), Montgomery with
@@ -598,6 +599,8 @@ pub(crate) trait Lanes: Copy + Send + Sync {
     unsafe fn sub_fold(&self, o: &Self, c: usize, s: usize, terms: usize) -> Self;
     /// See [`neg_where`].
     unsafe fn neg_where(&self, m: __mmask8) -> Self;
+    /// The canonical form of a value below `16 p`.
+    unsafe fn reduce(&self) -> Self;
     /// Below `32 p`.
     unsafe fn is_zero(&self) -> __mmask8;
     /// A superset of [`is_zero`](Lanes::is_zero) for a value in `[lo p, (hi + 1) p)`.
@@ -712,6 +715,11 @@ impl Lanes for V {
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn neg_where(&self, m: __mmask8) -> Self {
         neg_where(m, self)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn reduce(&self) -> Self {
+        reduce(self)
     }
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
@@ -841,6 +849,11 @@ impl Lanes for V2 {
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn neg_where(&self, m: __mmask8) -> Self {
         V2(neg_where(m, &self.0), neg_where(m, &self.1))
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn reduce(&self) -> Self {
+        V2(reduce(&self.0), reduce(&self.1))
     }
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
@@ -985,7 +998,7 @@ pub(crate) fn window_range<P: IfmaCurve>(
 ) -> Xyzz<P::F> {
     debug_assert_eq!(bases.rows.len(), bases.xy.len() * 2 * P::L::LIMBS);
     let n_buckets = 1usize << (c - 1);
-    let mut fill = Fill::<P>::new(bases.xy, bases.rows, n_buckets, batch);
+    let mut fill = Fill::<P>::new(bases.rows, n_buckets, batch);
     let mut dummy = Xyzz::<P::F>::ZERO;
     let copies = super::window_copies(w, c);
     for (i, (&k, &v)) in idx.iter().zip(val).enumerate() {
@@ -1008,48 +1021,42 @@ pub(crate) fn window_range<P: IfmaCurve>(
     fill.running_sum(copies)
 }
 
-/// The XYZZ buckets a [`Fill`] falls back to, as `BucketFill`'s: a slot per bucket, 0 the
-/// shared identity.
-struct Side<F> {
-    slot: Vec<u32>,
-    points: Vec<Xyzz<F>>,
-}
-
-impl<F: BlsField> Side<F> {
-    fn new(n: usize) -> Self {
-        Side {
-            slot: vec![0; n],
-            points: vec![Xyzz::ZERO],
-        }
-    }
-
-    fn entry(&mut self, b: usize) -> &mut Xyzz<F> {
-        if self.slot[b] == 0 {
-            self.slot[b] = self.points.len() as u32;
-            self.points.push(Xyzz::ZERO);
-        }
-        &mut self.points[self.slot[b] as usize]
-    }
+/// The rows a [`Fill`] keeps past its buckets, where `BucketFill` has XYZZ side buckets:
+/// an entry whose bucket is busy round after round is added into one of that bucket's
+/// spare rows by the same batched affine addition, and the spare rows are added into
+/// their buckets before the running sum. Row `n + j` is spare row `j`.
+#[derive(Default)]
+struct Spill {
+    /// Per bucket, its newest spare row, 0 for none; empty until the first is needed.
+    head: Vec<u32>,
+    /// Per spare row, the bucket's next older one, 0 for none.
+    next: Vec<u32>,
+    /// Per spare row, its bucket.
+    home: Vec<u32>,
 }
 
 /// `BucketFill` with radix-2^52 buckets. Only built from rows [`pack`] made, after
 /// checking the CPU; that is what makes the `unsafe` calls into the target-feature
 /// functions sound.
 pub(crate) struct Fill<'a, P: IfmaCurve> {
-    /// The raw slots, for the side buckets.
-    xy: &'a [[P::F; 2]],
     rows: &'a [u64],
-    /// `2 LIMBS` u64 per bucket from element `skew` on, meaningful while `occupied`. The
-    /// skew puts the rows on cache line boundaries, so no row load or store is split.
+    /// Buckets.
+    n: usize,
+    /// `2 LIMBS` u64 per bucket and then per spare row from element `skew` on, meaningful
+    /// while `occupied`. The skew puts the rows on cache line boundaries, so no row load or
+    /// store is split.
     buckets: Vec<u64>,
     skew: usize,
+    /// Per bucket, then per spare row.
     occupied: Vec<bool>,
     busy: Vec<bool>,
     /// The current round: bucket, and slot with [`NEG`] for a negated point.
     pend_b: Vec<u32>,
     pend_k: Vec<u32>,
     retry: Vec<(u32, u32)>,
-    side: Option<Side<P::F>>,
+    spill: Spill,
+    /// Set while [`fold`](Fill::fold) runs, which picks the flush.
+    folding: bool,
     /// Per group of eight: what the backward pass needs, [`SAVED`] vectors.
     saved: Vec<P::L>,
     /// And the product of the norms of the denominators before the group, then its own.
@@ -1080,15 +1087,15 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
     const YC: usize = Self::YB + 1;
 
     /// `n` buckets, flushed every `batch` pending entries, clamped as `BucketFill::new`.
-    fn new(xy: &'a [[P::F; 2]], rows: &'a [u64], n: usize, batch: usize) -> Self {
+    fn new(rows: &'a [u64], n: usize, batch: usize) -> Self {
         let batch = batch.clamp(1, n.max(2) / 2);
         let cap = batch + batch / 2;
         let buckets = vec![0; n * 2 * Self::W + 7];
         // Under 8 for a u64 pointer; `align_offset` may decline, which only costs speed.
         let skew = buckets.as_ptr().align_offset(64) & 7;
         Fill {
-            xy,
             rows,
+            n,
             buckets,
             skew,
             occupied: vec![false; n],
@@ -1096,7 +1103,8 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             pend_b: Vec::with_capacity(cap),
             pend_k: Vec::with_capacity(cap),
             retry: Vec::new(),
-            side: None,
+            spill: Spill::default(),
+            folding: false,
             saved: Vec::with_capacity(cap.div_ceil(8) * SAVED),
             chain: Vec::with_capacity(cap.div_ceil(8) * 2),
             cancels: Vec::with_capacity(cap.div_ceil(8)),
@@ -1104,7 +1112,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         }
     }
 
-    /// An empty bucket takes the point as is.
+    /// An empty bucket or spare row takes the point as is.
     fn set(&mut self, b: usize, k: u32) {
         let w = Self::W;
         let src = &self.rows[(k & !NEG) as usize * 2 * w..][..2 * w];
@@ -1160,7 +1168,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
     }
 
     /// `BucketFill::reschedule`: the first `keep` retries that find their bucket busy again
-    /// wait for the next round, the rest go to the side buckets.
+    /// wait for the next round, the rest go to the bucket's spare rows.
     fn reschedule(&mut self, keep: usize) {
         let mut retry = core::mem::take(&mut self.retry);
         let mut kept = 0;
@@ -1176,27 +1184,122 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
                 kept += 1;
                 return true;
             } else {
-                let [x, y] = self.xy[(k & !NEG) as usize];
-                let y = if k & NEG == 0 { y } else { y.neg() };
-                let n = self.occupied.len();
-                self.side
-                    .get_or_insert_with(|| Side::new(n))
-                    .entry(b)
-                    .madd(x, y);
+                self.spill(b, k);
             }
             false
         });
         self.retry = retry;
     }
 
-    fn flush(&mut self) {
-        // SAFETY: see the type's doc.
-        unsafe { self.flush_ifma() }
+    /// `spare row of b += slot k`: the first of the bucket's spare rows that is empty takes
+    /// the point, or the first not busy this round has it added, or a new one is made.
+    fn spill(&mut self, b: usize, k: u32) {
+        let n = self.n;
+        if self.spill.head.is_empty() {
+            self.spill.head = vec![0; n];
+        }
+        let mut e = self.spill.head[b] as usize;
+        while e != 0 {
+            if !self.occupied[e] {
+                self.set(e, k);
+                return;
+            }
+            if !self.busy[e] {
+                self.busy[e] = true;
+                self.pend_b.push(e as u32);
+                self.pend_k.push(k);
+                return;
+            }
+            e = self.spill.next[e - n] as usize;
+        }
+        let e = self.occupied.len();
+        let row = 2 * Self::W;
+        if self.skew + (e + 1) * row > self.buckets.len() {
+            // Twice the spare rows, at least an eighth of the buckets, the rows on cache
+            // line boundaries again.
+            let spare = (2 * (e - n)).max(n / 8).max(8);
+            let mut grown = vec![0; (n + spare) * row + 7];
+            let skew = grown.as_ptr().align_offset(64) & 7;
+            grown[skew..][..e * row].copy_from_slice(&self.buckets[self.skew..][..e * row]);
+            self.buckets = grown;
+            self.skew = skew;
+        }
+        self.occupied.push(false);
+        self.busy.push(false);
+        self.spill.next.push(self.spill.head[b]);
+        self.spill.home.push(b as u32);
+        self.spill.head[b] = e as u32;
+        self.set(e, k);
     }
 
-    /// `BucketFill::flush`, eight entries a vector.
+    /// Every spare row into its bucket, with everything settled. A bucket's rows pair up
+    /// round after round, `B += S1`, `S2 += S3` and so on, so `j` of them take about
+    /// `log2 j` rounds; an empty bucket takes its first row as it is.
+    fn fold(&mut self) {
+        let n = self.n;
+        let mut live: Vec<(u32, u32)> = (n..self.occupied.len())
+            .filter(|&e| self.occupied[e])
+            .map(|e| (self.spill.home[e - n], e as u32))
+            .collect();
+        live.sort_unstable();
+        self.folding = true;
+        while !live.is_empty() {
+            let mut left = Vec::with_capacity(live.len() / 2);
+            let mut target = None;
+            for (i, &(b, e)) in live.iter().enumerate() {
+                if i == 0 || live[i - 1].0 != b {
+                    target = Some(b);
+                }
+                // A row a cancellation emptied last round.
+                if !self.occupied[e as usize] {
+                    continue;
+                }
+                match target.take() {
+                    Some(t) if self.occupied[t as usize] => {
+                        self.occupied[e as usize] = false;
+                        self.pend_b.push(t);
+                        self.pend_k.push(e);
+                        if self.pend_b.len() >= self.batch {
+                            self.flush();
+                        }
+                    }
+                    Some(t) => {
+                        // Only the bucket itself can be an empty target.
+                        let row = 2 * Self::W;
+                        let at = self.skew + e as usize * row;
+                        self.buckets
+                            .copy_within(at..at + row, self.skew + t as usize * row);
+                        self.occupied[t as usize] = true;
+                        self.occupied[e as usize] = false;
+                        target = Some(t);
+                    }
+                    None => {
+                        left.push((b, e));
+                        target = Some(e);
+                    }
+                }
+            }
+            self.flush();
+            live = left;
+        }
+        self.folding = false;
+    }
+
+    fn flush(&mut self) {
+        // SAFETY: see the type's doc.
+        unsafe {
+            if self.folding {
+                self.flush_ifma::<true>()
+            } else {
+                self.flush_ifma::<false>()
+            }
+        }
+    }
+
+    /// `BucketFill::flush`, eight entries a vector. With `FOLD` a pending entry's point is
+    /// a row of `buckets`, as [`fold`](Fill::fold) queues them, not a base row.
     #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn flush_ifma(&mut self) {
+    unsafe fn flush_ifma<const FOLD: bool>(&mut self) {
         let n = self.pend_b.len();
         if n == 0 {
             return;
@@ -1211,21 +1314,26 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         // The bucket rows a round touches are scattered over the whole bucket array, a few
         // MiB on a wide window, so the loads below wait on L2 or L3 without this.
         for i in 0..(PREFETCH * 8).min(n) {
-            self.prefetch(i);
+            self.prefetch::<FOLD>(i);
         }
         for g in 0..groups {
             for i in 8 * (g + PREFETCH)..(8 * (g + PREFETCH + 1)).min(n) {
-                self.prefetch(i);
+                self.prefetch::<FOLD>(i);
             }
             // `group` offsets address whole rows of `buckets` and `rows`.
             let (b_off, k_off, len, neg) = self.group(g);
             let valid = lanes_mask(len);
             let bk = self.buckets.as_ptr().add(self.skew);
-            let pt = self.rows.as_ptr();
+            let pt = if FOLD { bk } else { self.rows.as_ptr() };
             let bx = P::L::load(bk, &b_off, 0);
             let by = P::L::load(bk, &b_off, w);
-            let px = P::L::load(pt, &k_off, 0);
-            let py = P::L::load(pt, &k_off, w).neg_where(neg);
+            let mut px = P::L::load(pt, &k_off, 0);
+            let mut py = P::L::load(pt, &k_off, w).neg_where(neg);
+            if FOLD {
+                // A bucket row is not canonical as a base row is.
+                px = px.reduce();
+                py = py.reduce();
+            }
             // Below `(XD + 1) p` and `(YC + 2) p`.
             let dx = px.sub(&bx, Self::XD);
             let mut num = py.sub(&by, Self::YC);
@@ -1291,14 +1399,18 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
 
     /// Every cache line of pending entry `i`'s bucket row and of its point row.
     #[inline(always)]
-    fn prefetch(&self, i: usize) {
+    fn prefetch<const FOLD: bool>(&self, i: usize) {
         let row = 2 * Self::W;
         let b = self.pend_b[i] as usize * row;
         let k = (self.pend_k[i] & !NEG) as usize * row;
         // SAFETY: a prefetch never faults, and both rows are in bounds of their arrays.
         unsafe {
             let bp = self.buckets.as_ptr().add(self.skew + b) as *const i8;
-            let kp = self.rows.as_ptr().add(k) as *const i8;
+            let kp = if FOLD {
+                self.buckets.as_ptr().add(self.skew + k)
+            } else {
+                self.rows.as_ptr().add(k)
+            } as *const i8;
             for line in (0..8 * row).step_by(64) {
                 _mm_prefetch::<_MM_HINT_T0>(bp.add(line));
                 _mm_prefetch::<_MM_HINT_T0>(kp.add(line));
@@ -1324,20 +1436,22 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         (b, k, len, neg)
     }
 
-    /// Flush the stragglers as `BucketFill::settle`: three flushes settle everything.
+    /// Flush the stragglers as `BucketFill::settle`, three flushes, then the spare rows
+    /// into their buckets.
     fn settle(&mut self) {
         self.flush();
         self.reschedule(self.batch / 2);
         self.flush();
         self.reschedule(0);
         self.flush();
+        self.fold();
     }
 
     /// Every bucket's affine part out of the radix-2^52 rows, meaningful where `occupied`.
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn export(&self) -> Vec<[P::F; 2]> {
         let w = Self::W;
-        let n = self.occupied.len();
+        let n = self.n;
         let mut out = vec![[P::F::ZERO; 2]; n];
         for (g, o) in out.chunks_mut(8).enumerate() {
             // The lanes past the last bucket repeat it.
@@ -1358,7 +1472,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
     /// under that it is the scalar fill's additions in the same order, limb for limb.
     fn running_sum(&mut self, group: usize) -> Xyzz<P::F> {
         self.settle();
-        let n = self.occupied.len();
+        let n = self.n;
         if n >= LANE_SUM_MIN && n.is_multiple_of(8 * group) {
             // SAFETY: see the type's doc.
             return unsafe { self.running_sum_lanes(group) };
@@ -1370,12 +1484,6 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         for b in (0..xy.len()).rev() {
             if self.occupied[b] {
                 running.madd(xy[b][0], xy[b][1]);
-            }
-            if let Some(s) = &self.side {
-                let k = s.slot[b] as usize;
-                if k != 0 {
-                    running.add_assign(&s.points[k]);
-                }
             }
             if b % group == 0 {
                 total.add_assign(&running);

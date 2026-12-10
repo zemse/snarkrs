@@ -137,7 +137,7 @@ impl<P: IfmaCurve> Fill<'_, P> {
     pub(super) unsafe fn running_sum_lanes(&self, group: usize) -> Xyzz<P::F> {
         let w = Self::W;
         let row = 2 * w;
-        let m = self.occupied.len() / 8;
+        let m = self.n / 8;
         debug_assert!(m.is_multiple_of(group) && group.is_power_of_two());
         let bk = self.buckets.as_ptr().add(self.skew);
         let mut running = LaneXyzz::<P::L>::identity();
@@ -159,16 +159,6 @@ impl<P: IfmaCurve> Fill<'_, P> {
                     let mut pt = before.lane(l);
                     pt.madd(xs[l], ys[l]);
                     running.set_lane(l, &pt);
-                }
-            }
-            if let Some(side) = &self.side {
-                for l in 0..8 {
-                    let k = side.slot[l * m + j] as usize;
-                    if k != 0 {
-                        let mut pt = running.lane(l);
-                        pt.add_assign(&side.points[k]);
-                        running.set_lane(l, &pt);
-                    }
                 }
             }
             if j % group == 0 {

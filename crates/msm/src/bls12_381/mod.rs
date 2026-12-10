@@ -327,18 +327,14 @@ fn prescan<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr], work: Work) -> 
 #[inline(always)]
 fn signed_digit(v: u128, w: usize, c: u32) -> i32 {
     let off = w * c as usize;
-    let b = if off >= 128 {
-        0
-    } else {
-        ((v >> off) & ((1u128 << c) - 1)) as i32
-    };
-    let d = b - ((b >> (c - 1)) << c);
-    let carry = if off == 0 || off > 128 {
-        0
-    } else {
-        ((v >> (off - 1)) & 1) as i32
-    };
-    d + carry
+    // The window with the bit below it under it, in one shift.
+    let x = match off {
+        0 => (v as u64) << 1,
+        1..=128 => (v >> (off - 1)) as u64,
+        _ => 0,
+    } & ((2 << c) - 1);
+    let b = (x >> 1) as i32;
+    b - ((b >> (c - 1)) << c) + (x & 1) as i32
 }
 
 /// Window width for `m` entries: `windows * (m + 4 * 2^(c-1) * ranges)`, a bucket's two

@@ -320,7 +320,7 @@ fn fill_case<P: IfmaCurve + MsmCurve>(
 ) {
     let (rows, skew) = pack::<P>(xy).unwrap();
     let rows = &rows[skew..][..xy.len() * 2 * P::L::LIMBS];
-    let mut fast = Fill::<P>::new(xy, rows, n, batch);
+    let mut fast = Fill::<P>::new(rows, n, batch);
     let mut slow = BucketFill::<P>::new(n, batch);
     for &(b, k, neg) in entries {
         fast.insert(b, if neg { k | NEG } else { k });
@@ -350,7 +350,7 @@ where
             .collect();
         fill_case::<P>(&xy, n, batch, 1, &uniform);
         fill_case::<P>(&xy, n, batch, 4, &uniform);
-        // one hot bucket: retries and the side buckets
+        // one hot bucket: retries and the spare rows
         let hot: Vec<_> = (0..3 * batch + 7)
             .map(|i| {
                 if i % 3 == 0 {
@@ -372,6 +372,12 @@ where
             corners.push((rng.gen_range(0..n), rng.gen_range(0..k), false));
         }
         fill_case::<P>(&xy, n, batch, 2, &corners);
+        // two buckets take everything, from four points and their negatives: the spare
+        // rows hold equal and opposite points, so adding them up doubles and cancels
+        let spare: Vec<_> = (0..4 * batch + 3)
+            .map(|i| (i % 2 * (n - 1), (i / 2 % 4) as u32, i / 8 % 3 == 0))
+            .collect();
+        fill_case::<P>(&xy, n, batch, 1, &spare);
     }
 }
 
