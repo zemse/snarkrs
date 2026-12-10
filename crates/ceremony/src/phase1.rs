@@ -297,7 +297,15 @@ fn process_section<C: CeremonyCurve, G: Group<C>>(
         let mut points =
             binfile::decode_records(raw, G::SG, Affine::identity(), |_, b| G::decode_lem(b))?;
         if plan.secret {
-            G::apply_secret_key(scale, &mut points, t, plan.inc)?;
+            crate::secret::apply_key::<C, G>(
+                scale,
+                &mut points,
+                t,
+                plan.inc,
+                plan.id,
+                "contribute",
+                done,
+            )?;
         } else {
             G::apply_key(scale, &mut points, t, plan.inc)?;
         }

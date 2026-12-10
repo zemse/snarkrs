@@ -7,9 +7,13 @@
 //! hands in), so its machine code and its output are the same. BLS12-381's seams are
 //! [`BlsKeyScale`], [`BlsGroupFft`] and [`BlsMsmBackend`]: [`BlsCeremony`] on the CPU, or a device
 //! engine, behind [`crate::bls`]'s subgroup checks, with [`crate::ark`]'s literal
-//! arithmetic for a point outside the subgroup.
+//! arithmetic for a point outside the subgroup. A contribution's private scalars are the
+//! exception on both curves: [`crate::secret`] refuses such a point.
 
 use ark_ec::short_weierstrass::Affine;
+use ark_ec::CurveGroup;
+use ark_ff::Zero;
+use rayon::prelude::*;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, Curve, DomainOf};
 use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
@@ -90,6 +94,8 @@ pub trait CeremonyCurve: Curve + Sized {
     /// [`Self::apply_key_g1`] when `first` and `inc` are a contribution's private scalars
     /// (`contribute`, never `beacon`, whose key anyone recomputes). BLS12-381 takes its
     /// constant-time ladders; a curve without them falls back to [`Self::apply_key_g1`].
+    /// Every point must be on the curve and in the order-r subgroup: the callers go
+    /// through [`crate::secret`], which checks.
     fn apply_secret_key_g1(
         key: &Self::KeyScale<'_>,
         points: &mut [Self::G1Affine],
@@ -184,6 +190,18 @@ pub trait CeremonyCurve: Curve + Sized {
         let _ = points;
         None
     }
+
+    /// The first point of `points` a contribution must not multiply by its secret, one off
+    /// the curve or outside the order-r subgroup, or `None`: what [`crate::secret`] asks
+    /// before any private scalar meets a point. On the curve is tested per point on both
+    /// curves. BN254's G1 has prime order, so that is the whole test there; its G2 takes
+    /// [`crate::contribute::SWEEPS`] random combinations with 13-bit scalars seeded from
+    /// the OS, which miss a point outside the subgroup with probability at most `2^-130`
+    /// (`reduce` in [`crate::contribute`] has the argument). BLS12-381 takes the batched
+    /// check of [`snarkrs_field::bls12_381::subgroup`] in both groups, `2^-64` a call.
+    fn first_unsafe_g1(points: &[Self::G1Affine]) -> Option<usize>;
+    /// [`Self::first_unsafe_g1`] on G2.
+    fn first_unsafe_g2(points: &[Self::G2Affine]) -> Option<usize>;
 
     /// `zkey verify`'s random check: add `sum_i c_i * P_i` to each of `sums`, every `c_i`
     /// fresh and below 2^13. Only called where [`Self::SWEEP_PROVES_SUBGROUP`] holds.
@@ -354,6 +372,36 @@ impl CeremonyCurve for Bn254 {
         crate::setup::compose(slots, base, scalar, |b, s| msm.try_msm_g2(b, s))
     }
 
+    fn first_unsafe_g1(points: &[snarkrs_field::G1Affine]) -> Option<usize> {
+        points.par_iter().position_first(|p| !p.is_on_curve())
+    }
+
+    fn first_unsafe_g2(points: &[snarkrs_field::G2Affine]) -> Option<usize> {
+        if let Some(i) = points.par_iter().position_first(|p| !p.is_on_curve()) {
+            return Some(i);
+        }
+        let mut seed = [0u8; 32];
+        if let Err(e) = getrandom::getrandom(&mut seed) {
+            // A predictable seed lets whoever wrote the points pick ones that pass.
+            panic!("no OS entropy for the subgroup check: {e}");
+        }
+        let mut rng = CeremonyRng::from_digest(&seed);
+        let mut sums = vec![snarkrs_field::G2Projective::zero(); crate::contribute::SWEEPS];
+        Self::sweep_g2(points, &mut rng, &mut sums);
+        if sums
+            .iter()
+            .all(|s| s.into_affine().is_in_correct_subgroup_assuming_on_curve())
+        {
+            return None;
+        }
+        // Some point is outside: find the first, per point.
+        let bad = points
+            .par_iter()
+            .position_first(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+            .expect("a combination left the subgroup, so some point is outside it");
+        Some(bad)
+    }
+
     fn sweep_g2(
         points: &[snarkrs_field::G2Affine],
         rng: &mut CeremonyRng,
@@ -519,6 +567,14 @@ impl CeremonyCurve for Bls12_381 {
         crate::bls::compose(slots, base, scalar, msm)
     }
 
+    fn first_unsafe_g1(points: &[Self::G1Affine]) -> Option<usize> {
+        crate::bls::first_outside(points)
+    }
+
+    fn first_unsafe_g2(points: &[Self::G2Affine]) -> Option<usize> {
+        crate::bls::first_outside(points)
+    }
+
     fn sweep_g2(points: &[Self::G2Affine], rng: &mut CeremonyRng, sums: &mut [Self::G2]) {
         crate::ark::sweep(points, rng, sums)
     }
@@ -581,6 +637,8 @@ pub trait Group<C: CeremonyCurve>: Send + Sync + 'static {
     ) -> Result<ark_ec::short_weierstrass::Projective<Self::Config>, AccelError>;
     /// [`CeremonyCurve::first_outside_g1`] or `_g2`.
     fn first_outside(points: &[Affine<Self::Config>]) -> Option<usize>;
+    /// [`CeremonyCurve::first_unsafe_g1`] or `_g2`.
+    fn first_unsafe(points: &[Affine<Self::Config>]) -> Option<usize>;
 }
 
 impl<C: CeremonyCurve> Group<C> for G1 {
@@ -647,6 +705,10 @@ impl<C: CeremonyCurve> Group<C> for G1 {
     #[inline]
     fn first_outside(points: &[C::G1Affine]) -> Option<usize> {
         C::first_outside_g1(points)
+    }
+    #[inline]
+    fn first_unsafe(points: &[C::G1Affine]) -> Option<usize> {
+        C::first_unsafe_g1(points)
     }
 }
 
@@ -718,5 +780,9 @@ impl<C: CeremonyCurve> Group<C> for G2 {
     #[inline]
     fn first_outside(points: &[C::G2Affine]) -> Option<usize> {
         C::first_outside_g2(points)
+    }
+    #[inline]
+    fn first_unsafe(points: &[C::G2Affine]) -> Option<usize> {
+        C::first_unsafe_g2(points)
     }
 }

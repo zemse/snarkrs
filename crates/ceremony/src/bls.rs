@@ -8,8 +8,9 @@
 //! the subgroup first ([`snarkrs_field::bls12_381::subgroup`], about six affine additions
 //! a point) and hand a batch that fails to [`crate::ark`]'s literal arithmetic, which is
 //! snarkjs' answer on any point. Setup instead refuses a ptau whose Lagrange blocks fail
-//! it. On a subgroup point the two agree, and every output is affine, which is canonical,
-//! so the bytes are the same either way.
+//! it, and so does a contribution, whose secret must not meet such a point at all
+//! ([`crate::secret`]). On a subgroup point the two agree, and every output is affine,
+//! which is canonical, so the bytes are the same either way.
 //!
 //! The group FFT keeps every point affine between passes: a butterfly `u +- t` shares the
 //! one denominator `t.x - u.x` between its sum and difference, and the batch shares one
@@ -167,19 +168,15 @@ pub fn apply_key_with<P: BlsAccelGroup>(
 
 /// [`apply_key_with`] when `first` and `inc` are a contribution's private scalars: `key`'s
 /// constant-time path, which is the CPU's `snarkrs_msm::bls12_381::batch::scale_secret_in`
-/// unless the engine brings its own. A block with a point outside the subgroup still goes
-/// to [`crate::ark`]'s literal arithmetic, which is not constant time: the endomorphisms
-/// are not the scalar multiple there.
+/// unless the engine brings its own. Every point must be in the subgroup, which
+/// [`crate::secret`] checks before it calls this: there is no literal path here, since a
+/// point outside the subgroup must never meet the secret.
 pub fn apply_secret_key_with<P: BlsAccelGroup>(
     key: &dyn BlsKeyScale,
     points: &mut [Affine<P>],
     first: Fr,
     inc: Fr,
 ) -> Result<(), AccelError> {
-    if first_outside(points).is_some() {
-        crate::ark::apply_key(points, first, inc);
-        return Ok(());
-    }
     P::accel_apply_secret_key(key, points, first, inc)
 }
 

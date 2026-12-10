@@ -56,6 +56,7 @@ pub mod ptau;
 pub mod ptau_export;
 pub mod r1cs;
 pub mod r1cs_export;
+mod secret;
 pub mod setup;
 pub mod snarkjs_log;
 pub mod solidity;

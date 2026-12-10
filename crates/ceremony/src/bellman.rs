@@ -375,6 +375,8 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
         contributions: prior,
     };
 
+    crate::secret::check::<C, crate::G1>(&[delta1], 0, "delta", 0)?;
+    crate::secret::check::<C, crate::G2>(&[delta2], 0, "delta", 0)?;
     let (delta, digest) = create_delta_key_of::<C>(&mut rng, accumulated_transcript(&mpc));
     let delta1 = (delta1 * delta.prv_key.expose()).into_affine();
     let delta2 = (delta2 * delta.prv_key.expose()).into_affine();
@@ -404,12 +406,21 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
         // IC, A, B1 and B2 are copied; H (1) and L (2) are divided by delta
         // (`applyKeyToChallengeSection` with `first = invDelta`, `inc = 1`).
         if i == 1 || i == 2 {
-            for chunk in body.chunks(CHUNK_POINTS * sg1) {
+            let what = if i == 1 { "H" } else { "L" };
+            for (k, chunk) in body.chunks(CHUNK_POINTS * sg1).enumerate() {
                 let mut points = chunk
                     .par_chunks_exact(sg1)
                     .map(g1_from_uncompressed_of::<C>)
                     .collect::<Result<Vec<_>, _>>()?;
-                C::apply_secret_key_g1(scale, &mut points, *inv_delta, C::ScalarField::ONE)?;
+                crate::secret::apply_key::<C, crate::G1>(
+                    scale,
+                    &mut points,
+                    *inv_delta,
+                    C::ScalarField::ONE,
+                    0,
+                    what,
+                    k * CHUNK_POINTS,
+                )?;
                 for p in &points {
                     w.write_all(&g1_u::<C>(p))?;
                 }

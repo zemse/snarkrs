@@ -553,7 +553,17 @@ fn apply_key_to_section<C: CeremonyCurve>(
             binfile::g1_of::<C>(b)
         })?;
         if secret {
-            C::apply_secret_key_g1(key, &mut points, k, C::ScalarField::ONE)?;
+            let at = (chunk.as_ptr() as usize - body.as_ptr() as usize) / sg1;
+            let one = C::ScalarField::ONE;
+            crate::secret::apply_key::<C, crate::G1>(
+                key,
+                &mut points,
+                k,
+                one,
+                id,
+                "contribute",
+                at,
+            )?;
         } else {
             C::apply_key_g1(key, &mut points, k, C::ScalarField::ONE)?;
         }

@@ -317,11 +317,11 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
     let mut sections = || -> Result<(), CeremonyError> {
         let io = (&mut input, &mut w, &mut rh);
         let one = C::ScalarField::ONE;
-        apply_key_section::<C, G1>(io.0, io.1, io.2, n * 2 - 1, one, tau, scale)?;
-        apply_key_section::<C, G2>(io.0, io.1, io.2, n, one, tau, scale)?;
-        apply_key_section::<C, G1>(io.0, io.1, io.2, n, alpha, tau, scale)?;
-        apply_key_section::<C, G1>(io.0, io.1, io.2, n, beta, tau, scale)?;
-        apply_key_section::<C, G2>(io.0, io.1, io.2, 1, beta, tau, scale)?;
+        apply_key_section::<C, G1>(io.0, io.1, io.2, n * 2 - 1, one, tau, "tauG1", scale)?;
+        apply_key_section::<C, G2>(io.0, io.1, io.2, n, one, tau, "tauG2", scale)?;
+        apply_key_section::<C, G1>(io.0, io.1, io.2, n, alpha, tau, "alphaTauG1", scale)?;
+        apply_key_section::<C, G1>(io.0, io.1, io.2, n, beta, tau, "betaTauG1", scale)?;
+        apply_key_section::<C, G2>(io.0, io.1, io.2, 1, beta, tau, "betaG2", scale)?;
         Ok(())
     };
     let result = sections();
@@ -345,6 +345,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
 
 /// `applyKeyToChallengeSection` with `COMPRESSED` output (`mpc_applykey.js:55-77`): read
 /// uncompressed, scale point `i` by `first * inc^i`, write and hash compressed.
+#[allow(clippy::too_many_arguments)]
 fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
     input: &mut File,
     w: &mut impl Write,
@@ -352,6 +353,7 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
     n_points: usize,
     first: C::ScalarField,
     inc: C::ScalarField,
+    what: &str,
     scale: &C::KeyScale<'_>,
 ) -> Result<(), CeremonyError> {
     let chunk = stream_chunk(G::SG).min(n_points.max(1));
@@ -367,7 +369,7 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
             .par_chunks_exact(G::SG)
             .map(G::decode_uncompressed)
             .collect::<Result<Vec<Affine<G::Config>>, _>>()?;
-        G::apply_secret_key(scale, &mut points, t, inc)?;
+        crate::secret::apply_key::<C, G>(scale, &mut points, t, inc, 0, what, done)?;
         let out = &mut c[..n * G::SCG];
         points
             .par_iter()
