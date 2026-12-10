@@ -128,6 +128,21 @@ fn field_ops_match_ark() {
                 maybe_zero(&sub(&va, &vb, 2), 1, 2) & !is_zero(&sub(&va, &vb, 2)),
                 0
             );
+            // Wide products as the left side of a sum, a difference and a fold.
+            let (wm, ws) = (mul_wide(&va, &vb), sqr_wide(&vb));
+            assert_eq!(unlanes(&add(&wm, &ws)), want(|x, y| x * y + y * y));
+            assert_eq!(
+                unlanes(&sub(&wm, &big, 6)),
+                want(|x, y| x * y - (x + x + x + y + y))
+            );
+            assert_eq!(
+                unlanes(&sub_fold(&ws, &add_lazy(&sum, &va), &LENT[2][4], 2)),
+                want(|x, y| y * y - (x + x + y))
+            );
+            assert_eq!(
+                unlanes(&carry(&diff(&wm, &add_lazy(&ws, &ws), &LENT_WIDE[5]))),
+                want(|x, y| x * y - (y * y + y * y))
+            );
             // A fold leaves the value alone mod p and brings it under its bound.
             for (s, wide) in [
                 (1, false),
@@ -440,7 +455,7 @@ fn msm_matches_scalar_fill_and_ark_g1() {
     if skip() {
         return;
     }
-    for (i, n) in [1, 2, 7, 17, 100, 1000, 5000, 1 << 15]
+    for (i, n) in [1, 2, 4, 7, 8, 16, 17, 64, 100, 256, 1000, 5000, 1 << 15]
         .into_iter()
         .enumerate()
     {
@@ -453,7 +468,10 @@ fn msm_matches_scalar_fill_and_ark_g2() {
     if skip() {
         return;
     }
-    for (i, n) in [1, 5, 100, 3000].into_iter().enumerate() {
+    for (i, n) in [1, 2, 4, 5, 8, 16, 100, 3000, 1 << 12]
+        .into_iter()
+        .enumerate()
+    {
         msm_case::<g2::Config>(n, 20 + i as u64);
     }
 }

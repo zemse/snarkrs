@@ -16,17 +16,17 @@
 //! carried (a difference adds a multiple of `p` that covers its subtrahend), and each
 //! formula states the multiple of `p` its result stays under. A bucket's coordinates are
 //! folded back under a fixed multiple once a round, from their top limb. The bases are
-//! converted once per key ([`pack`]) to canonical rows, the buckets live as radix-2^52
-//! rows for the whole range, and only the running sum converts them back.
+//! converted once per key ([`pack`]) to canonical rows, and the buckets live as radix-2^52
+//! rows for the whole range: the running sum reads them as they are.
 //!
 //! A flush walks the pending entries in groups of eight, lane `l` of group `g` holding
 //! entry `8g + l`, so the forward prefix product is eight interleaved chains, one per lane.
 //! The chains run in Fq for both groups: a G2 denominator goes in as its norm and its
 //! inverse comes back as the conjugate over that. The eight chain totals are inverted
 //! together (one scalar inversion) and the backward pass recovers each entry's inverse
-//! lane-parallel. Doublings and cancellations are lane
-//! masks: a doubling swaps in `3x^2` over `2y` (the result formulas are shared, since
-//! `px == bx` there), a cancellation contributes ONE and is not written back.
+//! lane-parallel. Doublings and cancellations are lane masks: a doubling swaps in `3x^2`
+//! over `2y` (the result formulas are shared, since `px == bx` there), a cancellation
+//! contributes ONE and writes its bucket's old row back.
 
 use core::arch::x86_64::*;
 use std::sync::OnceLock;
@@ -173,6 +173,8 @@ const fn lent(e: u32) -> [[u64; N]; MULTIPLES + 1] {
 
 /// `LENT[t - 1][c]` is `c p` to subtract the uncarried sum of `t` normalised values from.
 const LENT: [[[u64; N]; MULTIPLES + 1]; 3] = [lent(52), lent(53), lent(54)];
+/// And this is `c p` to subtract a wide product, or the uncarried sum of two, from.
+const LENT_WIDE: [[u64; N]; MULTIPLES + 1] = lent(60);
 /// `-p^{-1} mod 2^52`.
 const K0: u64 = FQ_N0 & MASK;
 /// 1 in the 2^416 domain.
@@ -262,27 +264,14 @@ unsafe fn reduce_row(t: &mut [__m512i; 2 * N], i: usize, round: bool) {
     }
 }
 
-/// The high half of a reduced double-width product, limbs normalised.
-#[inline(always)]
-unsafe fn carry_high(t: &[__m512i; 2 * N]) -> V {
-    let mask = _mm512_set1_epi64(MASK as i64);
-    let mut r = [_mm512_setzero_si512(); N];
-    r.copy_from_slice(&t[N..]);
-    for j in 0..N - 1 {
-        r[j + 1] = _mm512_add_epi64(r[j + 1], _mm512_srli_epi64::<52>(r[j]));
-        r[j] = _mm512_and_si512(r[j], mask);
-    }
-    r
-}
-
-/// Montgomery product `a b / 2^416`: limbs normalised in and out, the output below `2p`
-/// for inputs below `2^17 p` (it is under `p + a b / 2^416`, and `p < 2^381`). The rows are
-/// written out one by one so the sixteen columns stay in registers, each product row a row
-/// ahead of the reduction it feeds. A column takes at most 32 terms below 2^52, the
-/// rounding constant and a carry, so none overflows.
+/// Montgomery product `a b / 2^416` with its limbs not carried, each below 2^58: for
+/// normalised inputs below `2^17 p` the value is below `2p` (it is under
+/// `p + a b / 2^416`, and `p < 2^381`). The rows are written out one by one so the sixteen
+/// columns stay in registers, each product row a row ahead of the reduction it feeds. A
+/// column takes at most 32 terms below 2^52, the rounding constant and a carry.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn mul(a: &V, b: &V) -> V {
+fn mul_wide(a: &V, b: &V) -> V {
     let mut t = [_mm512_setzero_si512(); 2 * N];
     for c in &mut t[..N] {
         *c = _mm512_set1_epi64(MASK as i64);
@@ -299,15 +288,24 @@ fn mul(a: &V, b: &V) -> V {
             )* };
         }
         rows!(0 1 2 3 4 5 6 7);
-        carry_high(&t)
     }
+    let mut r = [_mm512_setzero_si512(); N];
+    r.copy_from_slice(&t[N..]);
+    r
 }
 
-/// `a^2 / 2^416`, the same value [`mul`] gives for `mul(a, a)` and under the same bounds,
-/// from 36 limb products instead of 64: the 28 cross products are taken once and doubled.
+/// [`mul_wide`], normalised.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn sqr(a: &V) -> V {
+fn mul(a: &V, b: &V) -> V {
+    carry(&mul_wide(a, b))
+}
+
+/// `a^2 / 2^416` as [`mul_wide`] gives it for `mul_wide(a, a)`, limb bound and all, from
+/// 36 limb products instead of 64: the 28 cross products are taken once and doubled.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn sqr_wide(a: &V) -> V {
     let mut t = [_mm512_setzero_si512(); 2 * N];
     for i in 0..N {
         for j in i + 1..N {
@@ -330,8 +328,17 @@ fn sqr(a: &V) -> V {
             ($($i:literal)*) => { $( reduce_row(&mut t, $i, true); )* };
         }
         rows!(0 1 2 3 4 5 6 7);
-        carry_high(&t)
     }
+    let mut r = [_mm512_setzero_si512(); N];
+    r.copy_from_slice(&t[N..]);
+    r
+}
+
+/// [`sqr_wide`], normalised.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn sqr(a: &V) -> V {
+    carry(&sqr_wide(a))
 }
 
 /// `x - m` where that does not borrow, else `x`. Normalised limbs in and out.
@@ -363,7 +370,7 @@ fn reduce(x: &V) -> V {
 }
 
 /// Normalises the limbs of a non-negative value below 2^416 whose limbs may be anything
-/// in `(-2^62, 2^62)`.
+/// in `(-2^62, 2^62)`: a wide product, an uncarried sum or difference.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn carry(x: &V) -> V {
@@ -394,7 +401,7 @@ fn add(a: &V, b: &V) -> V {
     carry(&add_lazy(a, b))
 }
 
-/// `a + k - b` limb by limb, not carried, for `k` a row of [`LENT`].
+/// `a + k - b` limb by limb, not carried, for `k` a row of [`LENT`] or [`LENT_WIDE`].
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn diff(a: &V, b: &V, k: &[u64; N]) -> V {
@@ -405,7 +412,8 @@ fn diff(a: &V, b: &V, k: &[u64; N]) -> V {
     d
 }
 
-/// `a - b` as `a + c p - b`, normalised: `b` normalised and below `(c - 1) p`, `a` lazy.
+/// `a - b` as `a + c p - b`, normalised: `b` normalised and below `(c - 1) p`, `a` lazy
+/// or wide.
 /// The result is below `a + c p`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -572,6 +580,12 @@ pub(crate) trait Lanes: Copy + Send + Sync {
     unsafe fn mul(&self, o: &Self) -> Self;
     /// Input below `31 p`.
     unsafe fn sqr(&self) -> Self;
+    /// [`mul`](Lanes::mul) with its limbs not carried, for the left side of an
+    /// [`add_lazy`](Lanes::add_lazy), [`sub`](Lanes::sub) or
+    /// [`sub_fold`](Lanes::sub_fold) only.
+    unsafe fn mul_wide(&self, o: &Self) -> Self;
+    /// [`sqr`](Lanes::sqr), as [`mul_wide`](Lanes::mul_wide).
+    unsafe fn sqr_wide(&self) -> Self;
     /// See [`add_lazy`].
     unsafe fn add_lazy(&self, o: &Self) -> Self;
     /// The sum, not reduced; either operand may be lazy.
@@ -663,6 +677,16 @@ impl Lanes for V {
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn sqr(&self) -> Self {
         sqr(self)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn mul_wide(&self, o: &Self) -> Self {
+        mul_wide(self, o)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn sqr_wide(&self) -> Self {
+        sqr_wide(self)
     }
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
@@ -762,25 +786,35 @@ impl Lanes for V2 {
     unsafe fn one() -> Self {
         V2(splat(&ONE), [_mm512_setzero_si512(); N])
     }
+    #[inline(always)]
+    unsafe fn mul(&self, o: &Self) -> Self {
+        let w = self.mul_wide(o);
+        V2(carry(&w.0), carry(&w.1))
+    }
+    #[inline(always)]
+    unsafe fn sqr(&self) -> Self {
+        let w = self.sqr_wide();
+        V2(carry(&w.0), carry(&w.1))
+    }
     /// Karatsuba, three products, as `RawFq2::mul`: `c0` below `2p + 3p`, `c1` below
     /// `2p + 5p`. Without the target features, so it can be forced inline, as BN254's
     /// `V2::mul`.
     #[inline(always)]
-    unsafe fn mul(&self, o: &Self) -> Self {
-        let v0 = mul(&self.0, &o.0);
-        let v1 = mul(&self.1, &o.1);
-        let s = mul(&add(&self.0, &self.1), &add(&o.0, &o.1));
+    unsafe fn mul_wide(&self, o: &Self) -> Self {
+        let v0 = mul_wide(&self.0, &o.0);
+        let v1 = mul_wide(&self.1, &o.1);
+        let s = mul_wide(&add(&self.0, &self.1), &add(&o.0, &o.1));
         V2(
-            sub(&v0, &v1, 3),
-            carry(&diff(&s, &add_lazy(&v0, &v1), &LENT[1][5])),
+            diff(&v0, &v1, &LENT_WIDE[3]),
+            diff(&s, &add_lazy(&v0, &v1), &LENT_WIDE[5]),
         )
     }
-    /// `(c0 + c1)(c0 - c1) + 2 c0 c1 u`, two products.
+    /// `(c0 + c1)(c0 - c1) + 2 c0 c1 u`, two products, below `2p` and `4p`.
     #[inline(always)]
-    unsafe fn sqr(&self) -> Self {
-        let a = mul(&add(&self.0, &self.1), &sub(&self.0, &self.1, MULTIPLES));
-        let b = mul(&self.0, &self.1);
-        V2(a, add(&b, &b))
+    unsafe fn sqr_wide(&self) -> Self {
+        let a = mul_wide(&add(&self.0, &self.1), &sub(&self.0, &self.1, MULTIPLES));
+        let b = mul_wide(&self.0, &self.1);
+        V2(a, add_lazy(&b, &b))
     }
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
@@ -859,17 +893,20 @@ impl Lanes for V2 {
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn norm(&self) -> V {
-        add(&sqr(&self.0), &sqr(&self.1))
+        add(&sqr_wide(&self.0), &sqr_wide(&self.1))
     }
     /// `num conj(self) / norm`: the two halves of `self / norm`, then a Karatsuba product
     /// by the conjugate, `(a0 b0 + a1 b1) + (a1 b0 - a0 b1) u`, below `4p` and `7p`.
     #[inline(always)]
     unsafe fn quotient(&self, num: &Self, norm_inv: &V) -> Self {
         let (b0, b1) = (mul(&self.0, norm_inv), mul(&self.1, norm_inv));
-        let v0 = mul(&num.0, &b0);
-        let v1 = mul(&num.1, &b1);
-        let s = mul(&add(&num.0, &num.1), &sub(&b0, &b1, 3));
-        V2(add(&v0, &v1), sub(&add_lazy(&s, &v1), &v0, 3))
+        let v0 = mul_wide(&num.0, &b0);
+        let v1 = mul_wide(&num.1, &b1);
+        let s = mul_wide(&add(&num.0, &num.1), &sub(&b0, &b1, 3));
+        V2(
+            add(&v0, &v1),
+            carry(&diff(&add_lazy(&s, &v1), &v0, &LENT_WIDE[3])),
+        )
     }
 }
 
@@ -998,8 +1035,10 @@ pub(crate) struct Fill<'a, P: IfmaCurve> {
     /// The raw slots, for the side buckets.
     xy: &'a [[P::F; 2]],
     rows: &'a [u64],
-    /// `2 LIMBS` u64 per bucket, meaningful while `occupied`.
+    /// `2 LIMBS` u64 per bucket from element `skew` on, meaningful while `occupied`. The
+    /// skew puts the rows on cache line boundaries, so no row load or store is split.
     buckets: Vec<u64>,
+    skew: usize,
     occupied: Vec<bool>,
     busy: Vec<bool>,
     /// The current round: bucket, and slot with [`NEG`] for a negated point.
@@ -1040,10 +1079,14 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
     fn new(xy: &'a [[P::F; 2]], rows: &'a [u64], n: usize, batch: usize) -> Self {
         let batch = batch.clamp(1, n.max(2) / 2);
         let cap = batch + batch / 2;
+        let buckets = vec![0; n * 2 * Self::W + 7];
+        // Under 8 for a u64 pointer; `align_offset` may decline, which only costs speed.
+        let skew = buckets.as_ptr().align_offset(64) & 7;
         Fill {
             xy,
             rows,
-            buckets: vec![0; n * 2 * Self::W],
+            buckets,
+            skew,
             occupied: vec![false; n],
             busy: vec![false; n],
             pend_b: Vec::with_capacity(cap),
@@ -1061,7 +1104,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
     fn set(&mut self, b: usize, k: u32) {
         let w = Self::W;
         let src = &self.rows[(k & !NEG) as usize * 2 * w..][..2 * w];
-        let dst = &mut self.buckets[b * 2 * w..][..2 * w];
+        let dst = &mut self.buckets[self.skew + b * 2 * w..][..2 * w];
         dst[..w].copy_from_slice(&src[..w]);
         if k & NEG == 0 {
             dst[w..].copy_from_slice(&src[w..]);
@@ -1173,7 +1216,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             // `group` offsets address whole rows of `buckets` and `rows`.
             let (b_off, k_off, len, neg) = self.group(g);
             let valid = lanes_mask(len);
-            let bk = self.buckets.as_ptr();
+            let bk = self.buckets.as_ptr().add(self.skew);
             let pt = self.rows.as_ptr();
             let bx = P::L::load(bk, &b_off, 0);
             let by = P::L::load(bk, &b_off, w);
@@ -1199,9 +1242,13 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
                 den = P::L::select(cancel, &one, &den);
             }
             let norm = den.norm();
-            self.saved
-                .extend_from_slice(&[den, num, bx.add_lazy(&px), bx, by]);
-            self.chain.extend_from_slice(&[acc, norm]);
+            self.saved.push(den);
+            self.saved.push(num);
+            self.saved.push(bx.add_lazy(&px));
+            self.saved.push(bx);
+            self.saved.push(by);
+            self.chain.push(acc);
+            self.chain.push(norm);
             self.cancels.push(cancel);
             acc = mul(&acc, &norm);
         }
@@ -1213,15 +1260,16 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             let norm_inv = mul(&inv, &self.chain[2 * g]);
             inv = mul(&inv, &self.chain[2 * g + 1]);
             let lambda = s[0].quotient(&s[1], &norm_inv);
-            let x3 = lambda.sqr().sub_fold(&s[2], Self::XC, Self::XS, 2);
-            let y3 = lambda
-                .mul(&s[3].sub(&x3, Self::XD))
-                .sub_fold(&s[4], Self::YC, Self::YS, 1);
+            let x3 = lambda.sqr_wide().sub_fold(&s[2], Self::XC, Self::XS, 2);
+            let y3 =
+                lambda
+                    .mul_wide(&s[3].sub(&x3, Self::XD))
+                    .sub_fold(&s[4], Self::YC, Self::YS, 1);
             let (b_off, _, len, _) = self.group(g);
             let cancel = self.cancels[g];
             // A cancelled lane writes its bucket's old row back. A round holds each bucket
             // at most once, so the rows are distinct.
-            let bk = self.buckets.as_mut_ptr();
+            let bk = self.buckets.as_mut_ptr().add(self.skew);
             P::L::select(cancel, &s[3], &x3).store(bk, &b_off, 0, len);
             P::L::select(cancel, &s[4], &y3).store(bk, &b_off, w, len);
             let lo = 8 * g;
@@ -1245,12 +1293,14 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         let k = (self.pend_k[i] & !NEG) as usize * row;
         // SAFETY: a prefetch never faults, and both rows are in bounds of their arrays.
         unsafe {
-            let bp = self.buckets.as_ptr().add(b) as *const i8;
+            let bp = self.buckets.as_ptr().add(self.skew + b) as *const i8;
             let kp = self.rows.as_ptr().add(k) as *const i8;
             for line in (0..8 * row).step_by(64) {
                 _mm_prefetch::<_MM_HINT_T0>(bp.add(line));
                 _mm_prefetch::<_MM_HINT_T0>(kp.add(line));
             }
+            // The point rows are not on line boundaries.
+            _mm_prefetch::<_MM_HINT_T0>(kp.add(8 * row - 1));
         }
     }
 
@@ -1290,7 +1340,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         for (g, o) in out.chunks_mut(8).enumerate() {
             // The lanes past the last bucket repeat it.
             let off: [usize; 8] = core::array::from_fn(|l| l.min(o.len() - 1) * 2 * w);
-            let at = self.buckets.as_ptr().add(8 * g * 2 * w);
+            let at = self.buckets.as_ptr().add(self.skew + 8 * g * 2 * w);
             let x = P::L::load(at, &off, 0).leave();
             let y = P::L::load(at, &off, w).leave();
             for (l, ol) in o.iter_mut().enumerate() {

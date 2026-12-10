@@ -44,10 +44,10 @@ impl<L: Lanes> LaneXyzz<L> {
         let ppp = p.mul(&pp);
         let q = u1.mul(&pp);
         let x = r
-            .sqr()
+            .sqr_wide()
             .sub_fold(&ppp.add_lazy(&q).add_lazy(&q), Self::XR, Self::XW, 3);
         let y = r
-            .mul(&q.sub(&x, Self::XR + 1))
+            .mul_wide(&q.sub(&x, Self::XR + 1))
             .sub(&s1.mul(&ppp), L::MUL_B + 1);
         (x, y, pp, ppp)
     }
@@ -139,7 +139,7 @@ impl<P: IfmaCurve> Fill<'_, P> {
         let row = 2 * w;
         let m = self.occupied.len() / 8;
         debug_assert!(m.is_multiple_of(group) && group.is_power_of_two());
-        let bk = self.buckets.as_ptr();
+        let bk = self.buckets.as_ptr().add(self.skew);
         let mut running = LaneXyzz::<P::L>::identity();
         let mut total = LaneXyzz::<P::L>::identity();
         for j in (0..m).rev() {
