@@ -1329,7 +1329,10 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             self.prefetch::<FOLD>(i);
         }
         for g in 0..groups {
-            for i in 8 * (g + PREFETCH)..(8 * (g + PREFETCH + 1)).min(n) {
+            // The group ahead is prefetched two entries at a time between the steps below:
+            // all eight at once wait on each other for a fill buffer.
+            let ahead = 8 * (g + PREFETCH);
+            for i in ahead.min(n)..(ahead + 2).min(n) {
                 self.prefetch::<FOLD>(i);
             }
             // `group` offsets address whole rows of `buckets` and `rows`.
@@ -1341,6 +1344,9 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             let by = P::L::load(bk, &b_off, w);
             let mut px = P::L::load(pt, &k_off, 0);
             let mut py = P::L::load(pt, &k_off, w).neg_where(neg);
+            for i in (ahead + 2).min(n)..(ahead + 4).min(n) {
+                self.prefetch::<FOLD>(i);
+            }
             if FOLD {
                 // A bucket row is not canonical as a base row is.
                 px = px.reduce();
@@ -1350,6 +1356,9 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             let dx = px.sub(&bx, Self::XD);
             let mut num = py.sub(&by, Self::YC);
             let mut den = P::L::select(valid, &dx, &one);
+            for i in (ahead + 4).min(n)..(ahead + 6).min(n) {
+                self.prefetch::<FOLD>(i);
+            }
             // `px - bx` is in `(-XB p, p)`, so a zero `dx` is one of `2p ..= XD p`.
             let same_x = dx.maybe_zero(2, Self::XD) & valid;
             let mut cancel = 0;
@@ -1374,6 +1383,9 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             self.chain.push(acc);
             self.chain.push(norm);
             self.cancels.push(cancel);
+            for i in (ahead + 6).min(n)..(ahead + 8).min(n) {
+                self.prefetch::<FOLD>(i);
+            }
             acc = mul(&acc, &norm);
         }
 
