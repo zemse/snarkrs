@@ -4,6 +4,7 @@
 //!
 //! - Fq, Fq2 and Fr on the raw layer and on ark-ff: multiply latency (one dependent chain),
 //!   then mul, sqr, add and sub throughput (eight interleaved chains).
+//! - Fq inversion (`inv`), the raw layer's and ark-ff's.
 //! - Fq on AVX-512 IFMA, eight lanes a vector, where the CPU has it: mul, sqr, add and sub
 //!   copied from `snarkrs_msm::bls12_381::ifma`, timed over four interleaved chains, and
 //!   (`ports`) how many `vpmadd52` and other zmm instructions the core starts a cycle.
@@ -16,14 +17,14 @@
 //!   L2 to DRAM.
 //! - rayon fork/join: an empty `join`, and a `par_iter` of `2 x threads` empty tasks.
 //!
-//! `cargo run --release -p snarkrs-msm --example bls_intrinsics -- [field|ports|point|fill|msm|mem|pool]...`
+//! `cargo run --release -p snarkrs-msm --example bls_intrinsics -- [field|inv|ports|point|fill|msm|mem|pool]...`
 //! (default all). `REPS` (default 7) repeats each measurement and prints the median.
 
 use std::hint::black_box;
 use std::time::Instant;
 
 use ark_ec::{CurveGroup, PrimeGroup};
-use ark_ff::UniformRand;
+use ark_ff::{Field, UniformRand};
 use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::fill::BucketFill;
@@ -206,6 +207,43 @@ fn field() {
     field_probe("Fr ark-ff", fr.clone());
     #[cfg(target_arch = "x86_64")]
     ifma::probe();
+}
+
+/// Fq inversion, one dependent chain: the raw layer's constant-time one against ark-ff's
+/// binary one, single thread and with every pool thread running its own chain.
+fn inv() {
+    const N: usize = 1 << 12;
+    let mut r = StdRng::seed_from_u64(1);
+    let x = Fq::rand(&mut r);
+    let raw = |t: usize| {
+        let mut y = RawFq::from_fq(&(x + Fq::from(t as u64)));
+        for _ in 0..N {
+            y = y.inv().unwrap().add(RawFq::ONE);
+        }
+        black_box(y);
+    };
+    let ark = |t: usize| {
+        let mut y = x + Fq::from(t as u64);
+        for _ in 0..N {
+            y = y.inverse().unwrap() + Fq::from(1u64);
+        }
+        black_box(y);
+    };
+    let one = |f: &dyn Fn(usize)| {
+        med(|| {
+            let s = Instant::now();
+            f(0);
+            s.elapsed().as_nanos() as f64 / N as f64
+        })
+    };
+    let threads = rayon::current_num_threads() as f64;
+    println!(
+        "Fq inversion   raw 1T {:7.0} ns, all-thread {:7.0} ns a thread | ark-ff 1T {:7.0} ns, all-thread {:7.0} ns a thread",
+        one(&raw),
+        med(|| all_threads(N, raw)) * threads,
+        one(&ark),
+        med(|| all_threads(N, ark)) * threads,
+    );
 }
 
 fn ports() {
@@ -919,6 +957,9 @@ fn main() {
     );
     if want("field") {
         field();
+    }
+    if want("inv") {
+        inv();
     }
     if want("ports") {
         ports();

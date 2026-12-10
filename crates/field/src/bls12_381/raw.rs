@@ -155,6 +155,7 @@ fn mont_mul_portable<const N: usize>(a: [u64; N], b: &[u64; N], m: &[u64; N], n0
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+mod inv;
 
 #[cfg(target_arch = "aarch64")]
 use aarch64::{add_mod4, add_mod6, mont_mul4, mont_mul6, sub_mod4, sub_mod6};
@@ -286,10 +287,13 @@ impl RawFq {
         Fq::new_unchecked(BigInt::new(self.0))
     }
 
-    /// The inverse, `None` for zero. ark's, variable time; the hot loops amortise one over
-    /// a batch.
+    /// The inverse, `None` for zero. Constant time for a nonzero element (`inv`); the hot
+    /// loops amortise one over a batch.
     pub fn inv(self) -> Option<Self> {
-        self.to_fq().inverse().map(|x| RawFq::from_fq(&x))
+        if self.is_zero() {
+            return None;
+        }
+        Some(RawFq(inv::fq_inv(&self.0)))
     }
 
     #[inline(always)]
