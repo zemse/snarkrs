@@ -198,14 +198,19 @@ const DIGITS: usize = 130;
 const TABLE: usize = 8;
 
 /// `batch::wnaf_sparse`: the width-5 signed NAF's nonzero digits as `(position, digit)`.
-fn wnaf(mut k: u128, mut f: impl FnMut(usize, i8)) -> usize {
+fn wnaf(k: u128, f: impl FnMut(usize, i8)) -> usize {
+    wnaf_w(k, 5, f)
+}
+
+/// `batch::wnaf_sparse_w`: the same at width `w`.
+fn wnaf_w(mut k: u128, w: u32, mut f: impl FnMut(usize, i8)) -> usize {
     let (mut pos, mut len) = (0usize, 0);
     while k != 0 {
         let z = k.trailing_zeros();
         k >>= z;
         pos += z as usize;
-        let m = (k & 31) as i8;
-        let d = if m >= 16 { m - 32 } else { m };
+        let m = (k & ((1 << w) - 1)) as i16;
+        let d = (if m >= 1 << (w - 1) { m - (1 << w) } else { m }) as i8;
         f(pos, d);
         len = pos + 1;
         k = if d >= 0 {
@@ -888,6 +893,9 @@ fn setup_counts(path: &Path) {
             c.ladder.print(&format!("{label} ladders"), is_g2);
             c.coefs.print();
         }
+        if c.named.sums + c.named.copies > 0 {
+            c.named.print(&format!("{label} ladders"));
+        }
         println!(
             "    out: {} points normalised (batched inversion), LEM encode {} B, csHash {} B (uncompressed)",
             c.slots,
@@ -1021,6 +1029,7 @@ struct Compose {
     terms: u64,
     slots: usize,
     coefs: Coefs,
+    named: Named,
 }
 
 /// How a section's ladder terms (coefficient not 0, 1 or -1, slot under 256 terms) repeat.
@@ -1077,8 +1086,358 @@ impl Coefs {
     }
 }
 
-/// What `bls::compose` asks of one section: its ladders as the tasks batch them, the
-/// `+-1` terms, and the slots big enough for an MSM.
+/// What `bls::compose_named` makes of one section, the path `groth16 setup` takes where
+/// the CPU has AVX-512 IFMA (`batch::mul_sums_of_in`).
+#[derive(Default, Clone, Copy)]
+struct Named {
+    tasks: u64,
+    /// Slots that are one unit term (a copy), the sums left, and the sums a slot too long
+    /// for its task was cut into.
+    copies: u64,
+    sums: u64,
+    cut: u64,
+    /// Terms with a ladder once a slot's terms of one coefficient are one term, the groups
+    /// that made (each a sum of unit terms, once a task), and the unit terms.
+    general: u64,
+    groups: u64,
+    unit: u64,
+    /// Bases with a table of odd multiples, and the calls by window width, 5 to 8.
+    tables: u64,
+    width: [u64; 4],
+    rounds: u64,
+    vops: u64,
+    lanes: u64,
+    trounds: u64,
+    tvops: u64,
+    tendo: u64,
+}
+
+impl std::iter::Sum for Named {
+    fn sum<I: Iterator<Item = Named>>(it: I) -> Named {
+        let mut t = Named::default();
+        for n in it {
+            t.tasks += n.tasks;
+            t.copies += n.copies;
+            t.sums += n.sums;
+            t.cut += n.cut;
+            t.general += n.general;
+            t.groups += n.groups;
+            t.unit += n.unit;
+            t.tables += n.tables;
+            for (a, b) in t.width.iter_mut().zip(n.width) {
+                *a += b;
+            }
+            t.rounds += n.rounds;
+            t.vops += n.vops;
+            t.lanes += n.lanes;
+            t.trounds += n.trounds;
+            t.tvops += n.tvops;
+            t.tendo += n.tendo;
+        }
+        t
+    }
+}
+
+impl Named {
+    fn print(&self, label: &str) {
+        println!(
+            "  {label:<36} IFMA, named bases: tasks {} sums {} (+{} of cut slots, {} slots a copy) general terms {} in {} tables ({:.2} a table), {} merged groups, unit terms {}, calls at width 5..8 {:?}",
+            self.tasks,
+            self.sums,
+            self.cut,
+            self.copies,
+            self.general,
+            self.tables,
+            self.general as f64 / self.tables.max(1) as f64,
+            self.groups,
+            self.unit,
+            self.width
+        );
+        println!(
+            "  {:<36} IFMA, named bases: rounds {:>9} slope steps {:>11} lanes {:>12} ({:.1}% full, {:.0} a round) | tables: rounds {:>8} slope steps {:>9} endo steps {:>9}",
+            "",
+            self.rounds,
+            self.vops,
+            self.lanes,
+            100.0 * self.lanes as f64 / (8 * self.vops).max(1) as f64,
+            self.lanes as f64 / self.rounds.max(1) as f64,
+            self.trounds,
+            self.tvops,
+            self.tendo
+        );
+    }
+}
+
+/// One `batch::mul_sums_of_in` call as `ifma::ladder::mul_sums_of` runs it: `which` and
+/// `ks` the terms, `ends` the sums, `m` bases.
+fn named_call<P: BatchCurve>(n: &mut Named, m: usize, which: &[u32], ks: &[Fr], ends: &[usize]) {
+    let dims = P::DIMS;
+    let minus_one = -Fr::one();
+    let unit = |k: &Fr| k.is_one() || *k == minus_one;
+    let mut has = vec![false; m];
+    let (mut terms, mut tables) = (0usize, 0usize);
+    for (&t, k) in which.iter().zip(ks) {
+        if !k.is_zero() && !unit(k) {
+            terms += 1;
+            tables += usize::from(!has[t as usize]);
+            has[t as usize] = true;
+        }
+    }
+    let entry = 100 + (dims - 1) * if dims == 2 { 30 } else { 45 };
+    let row = if dims == 2 { 128 } else { 256 };
+    let cost = |w: u32| terms * 25_600 / (w as usize + 1) + (tables << (w - 2)) * entry;
+    let fits = |w: u32| (m * dims * row) << (w - 2) <= 32 << 20;
+    let w = (5..=8)
+        .filter(|&w| w == 5 || fits(w))
+        .min_by_key(|&w| cost(w))
+        .unwrap_or(5);
+    n.width[w as usize - 5] += 1;
+    n.tables += tables as u64;
+    // Per base: the entries it needs and the parts a digit falls in.
+    let mut need = vec![0usize; m];
+    let mut parts = vec![0usize; m];
+    let mut lens = Vec::with_capacity(ends.len());
+    let mut from = 0;
+    for &to in ends {
+        let (mut digits, mut steps) = (0u64, 0usize);
+        for u in from..to {
+            let t = which[u] as usize;
+            if ks[u].is_zero() {
+                continue;
+            }
+            if ks[u] == minus_one {
+                digits += 1;
+                steps = steps.max(1);
+                need[t] = need[t].max(1);
+                parts[t] = parts[t].max(1);
+                continue;
+            }
+            for (d, &(part, _)) in P::split(&ks[u]).iter().enumerate().take(dims) {
+                let mut top = 0u8;
+                let len = wnaf_w(part, w, |_, x| {
+                    digits += 1;
+                    top = top.max(x.unsigned_abs());
+                });
+                steps = steps.max(len);
+                need[t] = need[t].max(top as usize / 2 + 1);
+                if len > 0 {
+                    parts[t] = parts[t].max(d + 1);
+                }
+            }
+        }
+        if steps > 0 {
+            lens.push(digits + steps as u64 - 1);
+        }
+        from = to;
+    }
+    lens.sort_unstable_by(|a, b| b.cmp(a));
+    for pass in lens.chunks(1024) {
+        let mut active = pass.len();
+        for r in 1..pass[0] {
+            while pass[active - 1] <= r {
+                active -= 1;
+            }
+            n.vops += active.div_ceil(8) as u64;
+            n.lanes += active as u64;
+        }
+        n.rounds += pass[0] - 1;
+    }
+    // The tables: groups of eight bases, most entries first; a group's rows go to every
+    // part one of its bases reads.
+    let mut order: Vec<usize> = (0..m).filter(|&t| need[t] > 0).collect();
+    order.sort_by_key(|&t| std::cmp::Reverse(need[t]));
+    for e in 0..1usize << (w - 2) {
+        let groups = order.chunks(8).filter(|g| g.iter().any(|&t| need[t] > e));
+        let (mut count, mut endo) = (0u64, 0u64);
+        for g in groups {
+            count += 1;
+            endo += g.iter().map(|&t| parts[t]).max().unwrap_or(1).max(1) as u64 - 1;
+        }
+        if count == 0 {
+            break;
+        }
+        n.tendo += endo;
+        // Entry 0 is the point itself; the doubling round makes 2P for entry 1 onwards.
+        let rounds = match e {
+            0 => 0,
+            1 => 2,
+            _ => 1,
+        };
+        n.trounds += rounds;
+        n.tvops += rounds * count;
+    }
+}
+
+/// `bls::compose_named` over one section: tasks of 1,024 slots or 16,384 G1 terms (4,096
+/// G2), a slot one sum unless it is one unit term or long enough in its task to be cut.
+fn named_cost(r1cs: &R1csOf<C>, slots: SlotRange<'_>, g2: bool) -> Named {
+    let coef = |t: &snarkrs_ceremony::setup::PointTerm| match t.coef_ptr() {
+        Some(p) => r1cs.coef(p).expect("coef"),
+        None => Fr::one(),
+    };
+    let minus_one = -Fr::one();
+    let task_terms = if g2 { 4096 } else { 16384 };
+    let mut tasks = Vec::new();
+    let (mut from, mut terms) = (0, 0);
+    for (i, slot) in slots.iter().enumerate() {
+        if slot.len() < 256 {
+            terms += slot.len();
+        }
+        if i + 1 - from >= 1024 || terms >= task_terms || i + 1 == slots.len() {
+            tasks.push(from..i + 1);
+            (from, terms) = (i + 1, 0);
+        }
+    }
+    tasks
+        .into_par_iter()
+        .map(|range| {
+            let mut n = Named {
+                tasks: 1,
+                ..Default::default()
+            };
+            let ops = |k: &Fr| if k.is_one() || *k == minus_one { 1 } else { 40 };
+            let mut ids = HashMap::new();
+            let mut groups: HashMap<Vec<u32>, u32> = HashMap::new();
+            let (mut group_which, mut group_ends) = (Vec::new(), Vec::new());
+            let (mut which, mut ks, mut ends) = (Vec::<u32>::new(), Vec::new(), Vec::new());
+            for slot in slots.sub(range).iter() {
+                if slot.len() >= 256 {
+                    continue;
+                }
+                let start = which.len();
+                for t in slot {
+                    let k = coef(t);
+                    let next = ids.len() as u32;
+                    let id = *ids.entry((t.tag() as u8, t.index())).or_insert(next);
+                    if !k.is_zero() {
+                        which.push(id);
+                        ks.push(k);
+                    }
+                }
+                if which.len() == start + 1 && ops(&ks[start]) == 1 {
+                    n.copies += 1;
+                    which.truncate(start);
+                    ks.truncate(start);
+                }
+                // The terms of one coefficient, up to sign, are one term on a group.
+                let mut by: HashMap<_, Vec<usize>> = HashMap::new();
+                for (u, k) in ks.iter().enumerate().skip(start) {
+                    if ops(k) != 1 {
+                        let key = k.into_bigint().min((-*k).into_bigint());
+                        by.entry(key).or_default().push(u);
+                    }
+                }
+                for members in by.into_values().filter(|v| v.len() > 1) {
+                    let mut key: Vec<u32> = members
+                        .iter()
+                        .map(|&u| which[u] | u32::from(ks[u] != ks[members[0]]) << 31)
+                        .collect();
+                    key.sort_unstable_by_key(|t| t & !(1 << 31));
+                    if key[0] >> 31 != 0 {
+                        key.iter_mut().for_each(|t| *t ^= 1 << 31);
+                    }
+                    let next = groups.len() as u32;
+                    let id = *groups.entry(key.clone()).or_insert_with(|| {
+                        group_which.extend(key.iter().map(|t| t & !(1 << 31)));
+                        group_ends.push(group_which.len());
+                        next
+                    });
+                    which[members[0]] = 1 << 31 | id;
+                    for &u in &members[1..] {
+                        ks[u] = Fr::zero();
+                    }
+                }
+                let mut to = start;
+                for u in start..which.len() {
+                    if !ks[u].is_zero() {
+                        (which[to], ks[to]) = (which[u], ks[u]);
+                        to += 1;
+                    }
+                }
+                which.truncate(to);
+                ks.truncate(to);
+                ends.push(which.len());
+            }
+            let bases = ids.len();
+            n.groups = groups.len() as u64;
+            if !group_ends.is_empty() {
+                let units = vec![Fr::one(); group_which.len()];
+                if g2 {
+                    named_call::<g2::Config>(&mut n, bases, &group_which, &units, &group_ends);
+                } else {
+                    named_call::<g1::Config>(&mut n, bases, &group_which, &units, &group_ends);
+                }
+            }
+            for t in which.iter_mut().filter(|t| **t >> 31 != 0) {
+                *t = bases as u32 + (*t & !(1 << 31));
+            }
+            n.general = ks.iter().filter(|k| ops(k) != 1).count() as u64;
+            n.unit = ks.len() as u64 - n.general;
+            let weigh = |r: std::ops::Range<usize>| ks[r].iter().map(ops).sum::<usize>();
+            let mut weights: Vec<usize> = (0..ends.len())
+                .map(|k| weigh(if k == 0 { 0 } else { ends[k - 1] }..ends[k]))
+                .collect();
+            // `bls::longest_sum`: a round costs 48 G1 lane operations (20 of G2's), a cut
+            // the second sum's doublings.
+            let (round, cut) = if g2 { (20, 63) } else { (48, 127) };
+            weights.sort_unstable_by(|a, b| b.cmp(a));
+            let top = &weights[..weights.len().min(256)];
+            let cost = |at: usize| {
+                let most = top[at].max(1);
+                round * most
+                    + cut
+                        * top[..at]
+                            .iter()
+                            .map(|w| w.saturating_sub(1) / most)
+                            .sum::<usize>()
+            };
+            let most = (0..top.len())
+                .min_by_key(|&at| cost(at))
+                .map_or(usize::MAX, |at| top[at].max(1));
+            let (mut sum_ends, mut joined, mut join_ends) = (Vec::new(), 0usize, Vec::new());
+            let mut start = 0;
+            for &end in &ends {
+                let (first, mut weight) = (sum_ends.len(), 0);
+                for (u, k) in ks.iter().enumerate().take(end).skip(start) {
+                    weight += ops(k);
+                    if weight >= most && u + 1 < end {
+                        sum_ends.push(u + 1);
+                        weight = 0;
+                    }
+                }
+                if end > start {
+                    sum_ends.push(end);
+                }
+                if sum_ends.len() - first > 1 {
+                    joined += sum_ends.len() - first;
+                    join_ends.push(joined);
+                }
+                start = end;
+            }
+            n.sums = sum_ends.len() as u64 - joined as u64 + join_ends.len() as u64;
+            n.cut = joined as u64;
+            let m = bases + groups.len();
+            if g2 {
+                named_call::<g2::Config>(&mut n, m, &which, &ks, &sum_ends);
+            } else {
+                named_call::<g1::Config>(&mut n, m, &which, &ks, &sum_ends);
+            }
+            if joined > 0 {
+                let which: Vec<u32> = (0..joined as u32).collect();
+                let units = vec![Fr::one(); joined];
+                if g2 {
+                    named_call::<g2::Config>(&mut n, joined, &which, &units, &join_ends);
+                } else {
+                    named_call::<g1::Config>(&mut n, joined, &which, &units, &join_ends);
+                }
+            }
+            n
+        })
+        .sum()
+}
+
+/// What `bls::compose` asks of one section off that path (`compose_tasks`): its ladders
+/// as the tasks batch them, the `+-1` terms, and the slots big enough for an MSM.
 fn compose_cost(r1cs: &R1csOf<C>, slots: SlotRange<'_>, g2: bool) -> Compose {
     let coef = |t: &snarkrs_ceremony::setup::PointTerm| match t.coef_ptr() {
         Some(p) => r1cs.coef(p).expect("coef"),
@@ -1179,6 +1538,7 @@ fn compose_cost(r1cs: &R1csOf<C>, slots: SlotRange<'_>, g2: bool) -> Compose {
         terms,
         slots: slots.len(),
         coefs,
+        named: named_cost(r1cs, slots, g2),
     }
 }
 
