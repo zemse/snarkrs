@@ -68,31 +68,11 @@ pub trait BlsKeyScale: Send + Sync {
     }
 }
 
-/// Points per task of [`scale_secret`], which is also the batch its ladders share an
-/// inversion across.
-const SECRET_TASK: usize = 1024;
-
 /// `P_i *= first * inc^i` in place for secret `first` and `inc`, every point in the
-/// prime-order subgroup: [`batch::scale_secret_in`] over the pool. The scalars themselves
-/// are ark's products, which end on a conditional subtraction.
+/// prime-order subgroup: [`batch::scale_secret_powers`], whose scalars are raw Montgomery
+/// products too.
 pub fn scale_secret<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
-    use ark_ff::{Field, Zero};
-    use rayon::prelude::*;
-    points
-        .par_chunks_mut(SECRET_TASK)
-        .enumerate()
-        .for_each_init(BatchState::default, |st, (k, chunk)| {
-            let mut t = first * inc.pow([(k * SECRET_TASK) as u64]);
-            let mut scalars: Vec<Fr> = (0..chunk.len())
-                .map(|_| {
-                    let s = t;
-                    t *= inc;
-                    s
-                })
-                .collect();
-            batch::scale_secret_in(st, chunk, &scalars);
-            scalars.fill(Fr::zero());
-        });
+    batch::scale_secret_powers(points, first, inc)
 }
 
 /// What a device engine's own secret key scale ([`BlsKeyScale::apply_secret_key_g1`]) does
