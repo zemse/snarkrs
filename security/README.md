@@ -47,7 +47,8 @@ to that tree; the table that follows says what has landed since.
 | 33 | Verifier exports accepted a key with no phase-2 contribution | Found since (December audit). Fixed, `7d61f90` |
 | 34 | Trace exports shipped in the browser package | Found since (December audit). Fixed, `b8a928a` |
 | 35 | Ad-hoc OS entropy; ceremony RNG and blinders not zeroized | Found since (December audit). Fixed, `8146657` |
-| 36 | BLS12-381 contribute scaled by the secret in variable time | Found since. Fixed on the batched key scale, `241dece`; see below for what still follows the secret |
+| 36 | Contribute scaled by the secret in variable time | Found since. Fixed: BLS12-381 CPU `241dece`, Metal `ada48ac`, CUDA `61dffbc`; BN254 `cbe4689`; the last single-point products and `1/delta` `a3f7081`; see below for what still follows the secret |
+| 37 | Contribute multiplied unchecked input points by the secret | Found since. Fixed, `84d9510`: every contribute command refuses a point off the curve or outside the subgroup before the secret meets it |
 
 ## Found since the audit
 
@@ -124,28 +125,47 @@ proof is assembled. Best effort, as for the contributor's secret: `Fr` is `Copy`
 copies taken by value stay in frames this never reaches. Proofs, ceremony outputs and
 exports are byte for byte what they were.
 
-**36. BLS12-381 contribute scaled the key by the secret in variable time.** `powersoftau
-contribute`, `challenge contribute`, `zkey contribute` and `bellman contribute` on a
-BLS12-381 file multiplied every point by powers of tau, alpha, beta or 1/delta through the
-batched GLV ladder (`batch::scale_in`), which recodes each scalar as a sparse wNAF: which
-ladders add in a round, which table row each reads and how many rounds a batch takes all
-followed the secret, `glv::split` looped on its quotient estimate, the G2 split divided,
-and the batch's shared inversion was ark's variable-time one. A process on the same core
-or machine timing the contribution could learn about the toxic waste. The secret keys now
-go through `batch::mul_batch_secret_in` (scalar layer and AVX-512 IFMA): the split is
-fixed-length arithmetic with masked corrections, every part is made odd and recoded in
-radix 16 with every digit odd and nonzero, each step scans all eight table entries under a
-mask, a batch takes a fixed 203 rounds on G1 and 143 on G2, and the inversion is a fixed
-`x^(p-2)` chain; tests pin rounds, doublings, additions and lookups as equal across small,
-near-r, random, all-fifteen-digit and edge scalars. Beacons keep the fast path, since their
-key is a public function of the beacon hash. Still following the secret: an addition that
-meets its own table entry (about 2^-120 for a random key) is redone by variable-time
-double-and-add; points outside the subgroup, which the previous contributor controls, go to
-ark's literal arithmetic; the scalar powers are ark `Fr` products; key generation and the
-zkey header's `delta` products are single ark multiplications; and the generated code was
-not audited at the instruction level. Metal and CUDA contribute now take this CPU ladder for
-secret keys. BN254's batched key scale (`glv::mul_batch_in`) uses the same sparse recoding
-and has not been changed.
+**36. Contribute scaled the key by the secret in variable time.** `powersoftau contribute`,
+`challenge contribute`, `zkey contribute` and `bellman contribute` multiplied every point by
+powers of tau, alpha, beta or 1/delta through batched GLV ladders that recode each scalar as
+a sparse wNAF (`batch::scale_in` on BLS12-381, `glv::mul_batch_in` on BN254): which ladders
+add in a round, which table row each reads and how many rounds a batch takes all followed
+the secret, the GLV split looped on its quotient estimate, and the shared inversion was
+ark's variable-time one. The GPU key scale kernels were variable time too (zero-digit skips,
+a digit-indexed table, branching formulas), and the pubkey points, the zkey header's delta
+products and `1/delta` were ark double-and-add and binary GCD. A process on the same core
+or machine timing a contribution could learn about the toxic waste. Every secret key now
+goes through a constant-time ladder: a fixed-length split with masked corrections, every
+part made odd and recoded in radix 16 with every digit odd and nonzero, each step scanning
+all eight table entries under a mask, a fixed round count per batch (203 on G1 for both
+curves, 143 on BLS12-381 G2, 151 on BN254 G2), and the shared inversion by a fixed
+`x^(p-2)` chain. That is `batch::mul_batch_secret_in` (BLS12-381, scalar and AVX-512 IFMA,
+`241dece`), `glv::secret` (BN254, `cbe4689`), and `bls_sec_mul_g1/g2` on Metal (`ada48ac`)
+and CUDA (`61dffbc`), one thread a point with complete formulas and selects only, whose
+dispatch shape depends on the point count alone. The powers `first * inc^i`, the pubkey
+points, the header's delta products and `1/delta` use raw Montgomery products and the same
+ladder (`7db3092`, `a3f7081`). Tests pin rounds, doublings, additions, lookups and GPU
+dispatch shapes as equal across small, near-r, random, all-fifteen-digit and edge scalars.
+Beacons keep the fast path, since their key is a public function of the beacon hash. BN254
+secret keys run on the CPU ladder only; Metal no longer receives them. Still following the
+secret: an addition that meets its own table entry (about 2^-120 for a random key) is redone
+by variable-time double-and-add on the CPU; `delta.is_zero()` before the inversion; the GPU
+engines branch on whether an output is the identity, which is the published result; and
+none of the generated code (Rust, Metal, NVRTC) has been audited at the instruction level.
+
+**37. Contribute multiplied unchecked input points by the secret.** The decoders only
+range-check coordinates, and no contribute command tested that a point it was about to scale
+was on the curve or in the prime-order subgroup. A previous contributor (or whoever hands
+over the file) could plant points of small or smooth order, off the curve on BN254 (the a=0
+formulas never use b) or outside the subgroup on either curve, and the published products
+`[tau^i]P` would then reveal the secret modulo that order: the invalid-curve and
+small-subgroup setting, not only a timing one. On BLS12-381 such points also went to ark's
+variable-time arithmetic. Since `84d9510` all four contribute commands check every point
+they scale before the secret meets it (on-curve per point; BN254 G1 is prime order; BN254
+G2 by the existing 10-combination sweep, at most 2^-130 to miss; BLS12-381 G1 and G2 by the
+batched 0/1 subset check, 2^-64 a call with a fresh OS seed; bellman's delta points now
+included) and refuse the file with the section and point named, writing no output
+(`tests/secret_input.rs`, both curves, every scaled section, all four commands).
 
 ## What we checked, and how
 
