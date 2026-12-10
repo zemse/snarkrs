@@ -46,6 +46,9 @@ use crate::cb::{Queue, Seal};
 use crate::enc::set_params;
 use crate::mtl::{self, Buffer, ComputePipelineState, Device, DeviceRef};
 
+pub mod secret;
+pub use secret::SecretDispatch;
+
 /// The ceremony kernels. Need the emitted field, G1 and G2 preludes in front.
 pub const CEREMONY_MSL: &str = include_str!("../shaders/bls12_381/ceremony.metal");
 
@@ -246,6 +249,9 @@ pub struct BlsMetalCeremony {
     /// The ceremony library, built the first time work reaches the device: a command whose
     /// inputs all stay under the crossovers never pays its compile.
     kernels: OnceLock<Result<Kernels, String>>,
+    /// The secret key scale's library, built the first time a contribution's key reaches
+    /// the device.
+    secret: OnceLock<Result<secret::SecretKernels, String>>,
     min_block: usize,
     /// Fewer points than this are scaled, and fewer terms than this summed, on the CPU.
     min_points: usize,
@@ -287,6 +293,7 @@ impl BlsMetalCeremony {
         Ok(Self {
             queue: Queue::new(&device),
             kernels: OnceLock::new(),
+            secret: OnceLock::new(),
             min_block: env_usize("G16_BLS_METAL_FFT_MIN_BLOCK", MIN_BLOCK),
             min_points: env_usize("G16_BLS_METAL_MIN_POINTS", MIN_POINTS),
             msm: OnceLock::new(),
@@ -730,6 +737,26 @@ impl BlsKeyScale for BlsMetalCeremony {
     fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
         self.apply_key(points, first, inc)
             .map_err(dev("apply_key_g2"))
+    }
+    fn apply_secret_key_g1(
+        &self,
+        points: &mut [G1Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        self.apply_secret_key(points, first, inc)
+            .map(|_| ())
+            .map_err(dev("apply_secret_key_g1"))
+    }
+    fn apply_secret_key_g2(
+        &self,
+        points: &mut [G2Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        self.apply_secret_key(points, first, inc)
+            .map(|_| ())
+            .map_err(dev("apply_secret_key_g2"))
     }
 }
 

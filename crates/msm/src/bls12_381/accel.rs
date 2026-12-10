@@ -95,6 +95,104 @@ pub fn scale_secret<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr)
         });
 }
 
+/// What a device engine's own secret key scale ([`BlsKeyScale::apply_secret_key_g1`]) does
+/// on the host, so the engines share it: the scalars, their split and the way back to
+/// affine, none of it following a scalar.
+pub mod secret {
+    use ark_ec::short_weierstrass::Affine;
+    use rayon::prelude::*;
+    use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFr};
+    use snarkrs_field::bls12_381::Fr;
+
+    use super::super::batch::secret::{digits, inv_fermat, WIN};
+    use super::super::batch::BatchCurve;
+
+    /// Bits a digit of the device ladders, the CPU ladder's: radix 16, every digit odd.
+    pub const WINDOW: u32 = WIN;
+
+    /// Digits a part of `P` takes, the last always `+1`.
+    pub fn part_digits<P: BatchCurve>() -> usize {
+        digits::<P>()
+    }
+
+    /// `base^e` for a public `e`: which products run follows `e` alone.
+    fn pow_public(base: RawFr, e: u64) -> RawFr {
+        let mut r = RawFr::ONE;
+        for i in (0..64 - e.leading_zeros()).rev() {
+            r = r.sqr();
+            if e >> i & 1 == 1 {
+                r = r.mul(base);
+            }
+        }
+        r
+    }
+
+    /// `first * inc^(start + i)` for `i < n`, in parallel runs, on the raw layer, whose
+    /// products end on a masked subtraction where ark's end on a branch. The positions are
+    /// public.
+    pub fn powers(first: Fr, inc: Fr, start: usize, n: usize) -> Vec<RawFr> {
+        const RUN: usize = 1 << 12;
+        let (first, inc) = (RawFr::from_fr(&first), RawFr::from_fr(&inc));
+        let mut v = vec![RawFr::ZERO; n];
+        v.par_chunks_mut(RUN).enumerate().for_each(|(c, run)| {
+            let mut t = first.mul(pow_public(inc, (start + c * RUN) as u64));
+            for x in run {
+                *x = t;
+                t = t.mul(inc);
+            }
+        });
+        v
+    }
+
+    /// `k`'s parts as a device reads them, little-endian words: [`BatchCurve::split_secret`]
+    /// of the standard form, `8 / DIMS` words a part (G1's two halves along lambda, G2's
+    /// four base-z digits), the signs [`BatchCurve::PART_NEG`]'s.
+    pub fn split_words<P: BatchCurve>(k: &RawFr) -> [u32; 8] {
+        let parts = P::split_secret(&k.mul(RawFr([1, 0, 0, 0])).0);
+        let per = 8 / P::DIMS;
+        let mut w = [0u32; 8];
+        for d in 0..P::DIMS {
+            for i in 0..per {
+                w[per * d + i] = (parts[d] >> (32 * i)) as u32;
+            }
+        }
+        w
+    }
+
+    /// Homogeneous `(X : Y : Z)` to affine, `Z = 0` the identity, for results whose
+    /// representative followed a secret: one inversion a chunk, `x^(p - 2)` by the fixed
+    /// chain, and raw products. Which outputs are the identity is the result's, public.
+    pub fn normalize<P: BatchCurve>(v: &[[P::F; 3]]) -> Vec<Affine<P>> {
+        v.par_chunks(1024)
+            .flat_map_iter(|c| {
+                let mut pre = Vec::with_capacity(c.len());
+                let mut acc = RawFq::ONE;
+                let norm = |p: &[P::F; 3]| {
+                    if p[2].is_zero() {
+                        RawFq::ONE
+                    } else {
+                        p[2].norm()
+                    }
+                };
+                for p in c {
+                    pre.push(acc);
+                    acc = acc.mul(norm(p));
+                }
+                let mut inv = inv_fermat(acc);
+                let mut out = vec![Affine::<P>::identity(); c.len()];
+                for ((p, pre), o) in c.iter().zip(&pre).zip(out.iter_mut()).rev() {
+                    let z = p[2].inv_from_norm(inv.mul(*pre));
+                    inv = inv.mul(norm(p));
+                    if !p[2].is_zero() {
+                        *o = P::affine(Some([p[0].mul(z), p[1].mul(z)]));
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+}
+
 /// `G.lagrangeEvaluations` of one block: `a_j = (1/n) sum_k a_k w^(-jk)` over the group,
 /// natural order in and out, `w` snarkjs' primitive `n`-th root (`DomainOf::new`) and `n`
 /// a power of two, affine out.
