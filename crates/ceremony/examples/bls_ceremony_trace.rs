@@ -5,6 +5,12 @@
 //!
 //! `cargo run --release -p snarkrs-ceremony --example bls_ceremony_trace -- segments POWER DIR [R1CS] [REPS]`
 //!
+//! `cargo run --release -p snarkrs-ceremony --example bls_ceremony_trace -- phase2-counts POWER R1CS`
+//!
+//! `cargo run --release -p snarkrs-ceremony --example bls_ceremony_trace -- phase2 POWER DIR R1CS [REPS]`
+//!
+//! `cargo run --release -p snarkrs-ceremony --example bls_ceremony_trace -- synth CONSTRAINTS OUT`
+//!
 //! `counts` needs no file but the r1cs. The batched ladders ([`batch::mul_sums_in`]) are
 //! replayed on the scalars each command gives them: the group FFT's twiddles exactly, the
 //! key scaling on a random `tau`, `alpha` and `beta` (the scalars of a real contribution
@@ -12,18 +18,29 @@
 //! own coefficients. A ladder count is affine doublings (`dbl`) and additions (`add`, the
 //! first one into a sum a copy and not counted), the odd-multiple tables (`tdbl`, `tadd`),
 //! endomorphism images (`endo`) and batched inversions (`inv`, one a round that has a
-//! nonzero denominator). The MSMs and subgroup checks print their plans as the code makes
-//! them for an 8-thread pool.
+//! nonzero denominator). Beside them, what the IFMA ladder (`ifma::ladder`) makes of the
+//! same digits: its rounds (one inversion each), slope steps of eight lanes and how full
+//! they are, and its table rounds. The MSMs and subgroup checks print their plans as the
+//! code makes them for an 8-thread pool.
+//!
+//! `phase2-counts` is the phase-2 part alone, in command order: setup's sections, `zkey
+//! contribute`'s constant-time ladders (`batch::scale_secret_in`, whose work is a function
+//! of the batch size, so one run on the generator gives it), `zkey beacon`'s public ones,
+//! and `zkey verify`'s MSMs and subgroup checks, the ones `bls::msm` repeats included.
 //!
 //! `segments` times each segment alone over the pool, a median of `REPS` (default 5), on
 //! the files a `cer.sh` round leaves in DIR: `pot_b.ptau` (one contribution and a beacon),
-//! `pot_final.ptau` (prepared) and `c0.zkey`.
+//! `pot_final.ptau` (prepared) and `c0.zkey`. `phase2` does the same for the phase-2
+//! commands on the files `p2.sh` leaves: `pot_final.ptau`, `c0.zkey` and `cb.zkey`.
+//!
+//! `synth` writes an r1cs with general coefficients, which the js_* circuits lack.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ark_ec::short_weierstrass::Affine;
-use ark_ff::{Field, One, UniformRand, Zero};
+use ark_ec::AffineRepr;
+use ark_ff::{BigInteger, Field, One, PrimeField, UniformRand, Zero};
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
@@ -33,11 +50,12 @@ use snarkrs_ceremony::r1cs::R1csOf;
 use snarkrs_ceremony::setup::{process_constraints, SlotRange, S_C, S_H, ZKEY_MAGIC};
 use snarkrs_ceremony::transcript::Transcript;
 use snarkrs_ceremony::{phase1, Group, G1, G2};
+use snarkrs_field::bls12_381::point::GLV_LAMBDA;
 use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr};
 use snarkrs_field::DomainOf;
 use snarkrs_formats::binfile::{self, BinFile};
-use snarkrs_msm::bls12_381::batch::BatchCurve;
+use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, SecretWork};
 use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale};
 
 type C = Bls12_381;
@@ -62,6 +80,15 @@ struct Ladder {
     dbl: u64,
     add: u64,
     inv: u64,
+    /// The IFMA ladder's rounds past round 0, one inversion each.
+    rounds: u64,
+    /// Its slope steps, eight lanes each, and the lanes of them that hold a sum.
+    vops: u64,
+    lanes: u64,
+    /// Its table rounds (one inversion each), slope steps and endomorphism steps.
+    trounds: u64,
+    tvops: u64,
+    tendo: u64,
 }
 
 impl std::ops::AddAssign for Ladder {
@@ -76,6 +103,12 @@ impl std::ops::AddAssign for Ladder {
         self.dbl += o.dbl;
         self.add += o.add;
         self.inv += o.inv;
+        self.rounds += o.rounds;
+        self.vops += o.vops;
+        self.lanes += o.lanes;
+        self.trounds += o.trounds;
+        self.tvops += o.tvops;
+        self.tendo += o.tendo;
     }
 }
 
@@ -93,6 +126,12 @@ impl std::ops::Mul<u64> for Ladder {
             dbl: self.dbl * m,
             add: self.add * m,
             inv: self.inv * m,
+            rounds: self.rounds * m,
+            vops: self.vops * m,
+            lanes: self.lanes * m,
+            trounds: self.trounds * m,
+            tvops: self.tvops * m,
+            tendo: self.tendo * m,
         }
     }
 }
@@ -134,6 +173,17 @@ impl Ladder {
             self.endo,
             self.inv,
             self.fq_mul(g2) as f64 / 1e6
+        );
+        println!(
+            "  {:<36} IFMA: rounds {:>9} slope steps {:>11} lanes {:>12} ({:.1}% full) | tables: rounds {:>8} slope steps {:>9} endo steps {:>9}",
+            "",
+            self.rounds,
+            self.vops,
+            self.lanes,
+            100.0 * self.lanes as f64 / (8 * self.vops).max(1) as f64,
+            self.trounds,
+            self.tvops,
+            self.tendo
         );
     }
 }
@@ -239,7 +289,55 @@ fn ladder<P: BatchCurve>(scalars: &[Fr], ends: &[usize]) -> Ladder {
         }
         l.inv += real0 as u64 + most.saturating_sub(1) as u64;
     }
+    ifma(&mut l, &cnt, &need, n, dims);
     l
+}
+
+/// What `ifma::ladder::run` makes of the same digits: sum `i`'s operation list is a
+/// doubling for every step below its top one and an addition for every nonzero digit,
+/// round `r` runs every list's `r`-th operation (round 0 a load, every later one a slope
+/// step of eight lanes and one shared inversion), and the sums still running are a
+/// prefix. The tables: a doubling round over the terms that need two entries or more,
+/// then one addition round per further entry, and the endomorphism images of each entry
+/// (`dims - 1` steps a group of eight).
+fn ifma(l: &mut Ladder, cnt: &[u8], need: &[usize], n: usize, dims: usize) {
+    let mut lens: Vec<u64> = (0..n)
+        .map(|i| {
+            let c = &cnt[i * DIGITS..(i + 1) * DIGITS];
+            match c.iter().rposition(|&x| x > 0) {
+                Some(top) => top as u64 + c.iter().map(|&x| x as u64).sum::<u64>(),
+                None => 0,
+            }
+        })
+        .collect();
+    lens.sort_unstable_by(|a, b| b.cmp(a));
+    let rounds = lens.first().copied().unwrap_or(0);
+    let mut active = n;
+    for r in 1..rounds {
+        while lens[active - 1] <= r {
+            active -= 1;
+        }
+        l.vops += active.div_ceil(8) as u64;
+        l.lanes += active as u64;
+    }
+    l.rounds += rounds.saturating_sub(1);
+    let over = |e: usize| need.iter().filter(|&&x| x > e).count();
+    for e in 0..TABLE {
+        let c = over(e);
+        if c == 0 {
+            break;
+        }
+        l.tendo += ((dims - 1) * c.div_ceil(8)) as u64;
+        // Entry 0 is the point itself; the doubling round makes 2P for entry 1 onwards.
+        if e == 1 {
+            l.trounds += 1;
+            l.tvops += c.div_ceil(8) as u64;
+        }
+        if e >= 1 {
+            l.trounds += 1;
+            l.tvops += c.div_ceil(8) as u64;
+        }
+    }
 }
 
 /// `bls::scale` over `n` points: tasks of 1024, `first * inc^i`.
@@ -481,10 +579,15 @@ fn subgroup_plan(n: usize) -> String {
     )
 }
 
-/// `msm_view_on`'s plan for `m` GLV entries whose scalars have `bits` bits.
+/// `msm_view_on`'s plan for `n` bases whose scalars have `bits` bits.
 fn msm_plan(n: usize, bits: usize) -> String {
-    // A scalar below lambda keeps only its first half.
-    let m = if bits <= 127 { n } else { 2 * n };
+    // A scalar below lambda keeps only its first half; a uniform 128-bit one is above it
+    // with probability `1 - lambda / 2^128`, 0.327.
+    let m = match bits {
+        0..=127 => n,
+        128 => n + (n as f64 * (1.0 - GLV_LAMBDA as f64 / 2f64.powi(128))).round() as usize,
+        _ => 2 * n,
+    };
     let ranges = |c: u32, windows: usize| -> usize {
         (2 * THREADS)
             .div_ceil(windows)
@@ -691,86 +794,247 @@ fn counts(power: u32, r1cs: Option<&Path>) {
     }
 }
 
+/// What [`batch::scale_secret_in`] does for one batch of `len` finite points: a function
+/// of `len` alone, so one run on the generator gives it.
+fn secret_batch<P: BatchCurve>(len: usize) -> SecretWork {
+    let mut pts = vec![Affine::<P>::generator(); len];
+    let mut r = ChaCha20Rng::seed_from_u64(len as u64);
+    let ks: Vec<Fr> = (0..len).map(|_| Fr::rand(&mut r)).collect();
+    batch::scale_secret_in(&mut BatchState::default(), &mut pts, &ks)
+}
+
+/// `scale_secret` over `n` points taken `chunk` at a time, as `zkey contribute` calls it:
+/// batches of 1024 within each chunk.
+fn secret_scale<P: BatchCurve>(n: usize, chunk: usize) -> SecretWork {
+    let mut t = SecretWork::default();
+    let mut add = |w: SecretWork, k: u64| {
+        t.ladders += w.ladders * k;
+        t.rounds += w.rounds * k;
+        t.doublings += w.doublings * k;
+        t.additions += w.additions * k;
+        t.lookups += w.lookups * k;
+        t.redone += w.redone * k;
+    };
+    let full = secret_batch::<P>(1024);
+    for start in (0..n).step_by(chunk) {
+        let len = chunk.min(n - start);
+        add(full, (len / 1024) as u64);
+        if !len.is_multiple_of(1024) {
+            add(secret_batch::<P>(len % 1024), 1);
+        }
+    }
+    t
+}
+
+fn print_secret(label: &str, w: &SecretWork, batches: usize) {
+    println!(
+        "  {label:<36} batches {batches:>6} ladders {:>9} rounds {:>9} dbl {:>11} add {:>10} lookups (scan of 8) {:>10} redone {}",
+        w.ladders, w.rounds, w.doublings, w.additions, w.lookups, w.redone
+    );
+}
+
 fn setup_counts(path: &Path) {
     let r1cs = R1csOf::<C>::open(path).expect("r1cs");
     let h = r1cs.header();
     let domain = h.domain_size();
     let acc = process_constraints::<C>(&r1cs, domain).expect("constraints");
-    let n_vars = h.n_vars as u64;
+    let n_vars = h.n_vars as usize;
+    let n_public = h.n_public();
+    let l_points = n_vars - n_public - 1;
+    let p = domain.trailing_zeros();
     println!(
-        "\n## groth16 setup {}: n_vars {} n_constraints {} n_public {} domain 2^{}",
+        "\n## groth16 setup {}: n_vars {n_vars} n_constraints {} n_public {n_public} domain 2^{p}",
         path.display(),
-        h.n_vars,
         h.n_constraints,
-        h.n_public(),
-        domain.trailing_zeros()
+    );
+    println!("  segments in order; `|` is side by side (rayon::join), csHash on its own thread throughout");
+    println!(
+        "  1 open: r1cs and ptau mapped, header points (alpha, beta from sections 4, 5, betaG2), header hash of 6 points"
     );
     println!(
-        "  Lagrange blocks: Fq range check of {} coordinates, subgroup check of 3 x {domain} G1 + {domain} G2 ({} / {})",
-        (3 * domain * 2 + domain * 4),
-        subgroup_plan(domain),
-        subgroup_plan(domain)
+        "  2 r1cs walks (count, fill: {} constraints, coefficient section {} B) | Lagrange read: Fq range check of {} coordinates (4 blocks, {} B), subgroup check of 3 x {domain} G1 ({}) and {domain} G2 ({})",
+        h.n_constraints,
+        4 + acc_coefs(&r1cs) * 44,
+        3 * domain * 2 + domain * 4,
+        domain * (3 * 96 + 192),
+        subgroup_plan(domain.min(1 << 21)),
+        subgroup_plan(domain.min(1 << 21))
     );
-    println!(
-        "  H: decode {domain} odd elements of the 2^{} tauG1 Lagrange block, write {} B; H hash: {domain} G1 decodes x2, {domain} mixed subtractions, normalisation, uncompressed encode, csHash over {} B",
-        domain.trailing_zeros() + 1,
-        domain as u64 * 96,
-        domain as u64 * 96
-    );
-    let mut cs_bytes = domain as u64 * 96;
+    let mut sections = Vec::new();
     for (label, slots, is_g2) in [
-        ("IC (3, G1)", acc.ic(), false),
-        ("C (8, G1)", acc.c(), false),
-        ("A (5, G1)", acc.a.all(), false),
-        ("B1 (6, G1)", acc.b.all(), false),
-        ("B2 (7, G2)", acc.b.all(), true),
+        ("3 IC (G1)", acc.ic(), false),
+        ("8 C (G1)", acc.c(), false),
+        ("5 A (G1)", acc.a.all(), false),
+        ("6 B1 (G1)", acc.b.all(), false),
+        ("7 B2 (G2)", acc.b.all(), true),
     ] {
-        let (l, unit, big, big_terms, terms, slots_n) = compose_cost(&r1cs, slots, is_g2);
-        println!(
-            "  {label}: {slots_n} slots, {terms} terms: {unit} +-1 terms (one XYZZ madd each), {big} slots / {big_terms} terms to the MSM"
-        );
-        l.print(&format!("{label} ladders"), is_g2);
-        cs_bytes += slots_n as u64 * if is_g2 { 192 } else { 96 };
+        sections.push((label, compose_cost(&r1cs, slots, is_g2), is_g2));
     }
-    println!("  csHash: BLAKE2b (Transcript, own thread) over ~{cs_bytes} B (n_vars {n_vars})");
-
-    let l_points = h.n_vars as usize - h.n_public() - 1;
-    let k = Fr::rand(&mut ChaCha20Rng::seed_from_u64(9));
+    let print_section = |label: &str, c: &Compose, is_g2: bool| {
+        println!(
+            "  {label}: {} slots, {} terms: {} +-1 terms (one XYZZ madd each), {} ladder terms in {} sums over {} tasks, {} slots / {} terms to the MSM",
+            c.slots, c.terms, c.unit, c.ladder.terms, c.ladder.sums, c.ladder.calls, c.big.len(), c.big.iter().map(|b| b.0).sum::<usize>()
+        );
+        for &(terms, bits) in &c.big {
+            println!("    MSM slot: {}", msm_plan(terms, bits));
+        }
+        if c.ladder.calls > 0 {
+            c.ladder.print(&format!("{label} ladders"), is_g2);
+        }
+        println!(
+            "    out: {} points normalised (batched inversion), LEM encode {} B, csHash {} B (uncompressed)",
+            c.slots,
+            c.slots * if is_g2 { 192 } else { 96 },
+            c.slots * if is_g2 { 192 } else { 96 }
+        );
+    };
+    print_section(sections[0].0, &sections[0].1, false);
     println!(
-        "\n## zkey contribute / beacon: sections 8 ({l_points} G1) and 9 ({domain} G1) times one 1/delta, chunks of 2^18: decode, subgroup check per chunk ({}), write {} B",
-        subgroup_plan(domain.min(1 << 18)),
-        (l_points + domain) as u64 * 96
+        "  4 H: {domain} odd elements of the 2^{} tauG1 Lagrange block decoded, written ({} B)",
+        p + 1,
+        domain * 96
     );
-    let mut z = const_scale::<g1::Config>(l_points, k, 1 << 18);
-    z += const_scale::<g1::Config>(domain, k, 1 << 18);
-    z.print("key scale (constant scalar)", false);
     println!(
-        "\n## zkey verify r1cs: the setup above with no H section, sections 3-7 compared (exact) or one MSM per section over the Lagrange bases (random), then the L check ({l_points} G1 MSM, random scalars: {}) and the H check ({domain} ptau differences, {})",
-        msm_plan(l_points, 255),
+        "  5 H hash: {} chunks of {} points: 2 x decode from section 2, {} projective subtractions, normalised in groups of 4096, uncompressed encode, csHash {} B",
+        domain.div_ceil(1 << 14).max(1),
+        (domain - 1).min(1 << 14),
+        domain,
+        domain * 96
+    );
+    for (label, c, is_g2) in &sections[1..] {
+        print_section(label, c, *is_g2);
+    }
+    let cs_bytes: usize = sections
+        .iter()
+        .map(|(_, c, g2)| c.slots * if *g2 { 192 } else { 96 })
+        .sum::<usize>()
+        + domain * 96;
+    println!("  csHash total ~{cs_bytes} B (Transcript, one thread)");
+    println!(
+        "  zkey written: ~{} B (sections 3 to 9, through the staged file)",
+        sections
+            .iter()
+            .map(|(_, c, g2)| c.slots * if *g2 { 192 } else { 96 })
+            .sum::<usize>()
+            + domain * 96
+            + acc_coefs(&r1cs) * 44
+    );
+    let ladders: Ladder = sections.iter().filter(|s| !s.2).map(|s| s.1.ladder).sum();
+    ladders.print("setup G1 ladders, all sections", false);
+    sections[4].1.ladder.print("setup G2 ladders (B2)", true);
+
+    let k = Fr::rand(&mut ChaCha20Rng::seed_from_u64(9));
+    let chunk = 1 << 18;
+    let batches = |n: usize| -> usize {
+        (0..n)
+            .step_by(chunk)
+            .map(|s| chunk.min(n - s).div_ceil(1024))
+            .sum()
+    };
+    println!(
+        "\n## zkey contribute: sections 3 to 7 copied, 8 ({l_points} G1) and 9 ({domain} G1) times one secret 1/delta, chunks of 2^18, the write of chunk i beside the scale of chunk i+1"
+    );
+    println!(
+        "  per chunk: decode (Fq range check), subgroup check ({}), constant-time key scale, LEM encode and write; {} B in, {} B out",
+        subgroup_plan(domain.min(chunk)),
+        (l_points + domain) * 96,
+        (l_points + domain) * 96
+    );
+    println!(
+        "  header: delta_g1, delta_g2 times delta (ark), the contribution's key (3 G1 + 1 G2 products, hash to G2), 1/delta"
+    );
+    let mut sw = secret_scale::<g1::Config>(l_points, chunk);
+    let h9 = secret_scale::<g1::Config>(domain, chunk);
+    sw.ladders += h9.ladders;
+    sw.rounds += h9.rounds;
+    sw.doublings += h9.doublings;
+    sw.additions += h9.additions;
+    sw.lookups += h9.lookups;
+    print_secret(
+        "secret key scale (8 and 9)",
+        &sw,
+        batches(l_points) + batches(domain),
+    );
+    println!(
+        "\n## zkey beacon: as zkey contribute with the public scalar (variable-time batched ladders, mul_sums_in), one call a 1024-point task"
+    );
+    let mut z = const_scale::<g1::Config>(l_points, k, chunk);
+    z += const_scale::<g1::Config>(domain, k, chunk);
+    z.print("public key scale (8 and 9)", false);
+
+    println!(
+        "\n## zkey verify r1cs: setup again into a comparing sink (no H section, no write), then the L and H checks"
+    );
+    println!("  1-3 as setup: open, r1cs walks (coefficient bytes compared) | Lagrange read with its subgroup checks; IC composed and compared (LEM encode)");
+    println!("  5 H hash as setup");
+    println!(
+        "  C composed as setup, then per 2^18 chunk the L check: decode the final key's chunk, 2 MSMs of 32-bit scalars (init and final, no subgroup check: every scalar below lambda); whole: {} | {}",
+        msm_plan(l_points.min(chunk), 32),
+        msm_plan(l_points, 32)
+    );
+    println!("  exact: A, B1, B2 composed as setup and compared (LEM encode); csHash over them");
+    println!(
+        "  random: lagrange_scalars (an r1cs walk, A and B rows) beside the reduction of the final key's A, B1 ({n_vars} G1 each) and B2 ({n_vars} G2): decode, on-curve, subgroup check ({}), MSM of 128-bit scalars ({}) whose bls::msm checks the subgroup again (not every scalar is below lambda), uncompressed encode, csHash",
+        subgroup_plan(n_vars.min(1 << 20)),
+        msm_plan(n_vars.min(1 << 20), 128)
+    );
+    println!(
+        "  random: then 3 MSMs over the {domain} Lagrange bases with full-width scalars (A and B1 over tauG1, B2 over tauG2): {}; bls::msm checks the subgroup of the bases again (3 more checks, 2 G1 and 1 G2 of {domain})",
         msm_plan(domain, 255)
     );
+    println!(
+        "  L pairing check (2 pairings); H check: {domain} random 128-bit scalars, decode 2 x {} G1 of section 2, {} projective subtractions, normalise, subgroup check of the differences (in bls::msm), MSM ({}); coset shift ({domain} Fr mul) and scalar Fr NTT 2^{p} (ark::ntt); decode {domain} H points, subgroup check (in bls::msm), MSM full width ({}); 2 pairings",
+        domain - 1,
+        domain - 1,
+        msm_plan(domain - 1, 128),
+        msm_plan(domain, 255)
+    );
+    println!(
+        "  subgroup checks: exact {} G1 + {domain} G2 points, random {} G1 + {} G2 (setup's Lagrange 3D G1 + D G2, H check 2D G1; random adds 2D G1 + D G2 in combine and 2 x 2 n_vars G1 + 2 n_vars G2 in reduce)",
+        5 * domain - 1,
+        7 * domain - 1 + 4 * n_vars,
+        2 * domain + 2 * n_vars
+    );
+}
+
+fn acc_coefs(r1cs: &R1csOf<C>) -> usize {
+    let domain = r1cs.header().domain_size();
+    let acc = process_constraints::<C>(r1cs, domain).expect("constraints");
+    acc.a.all().iter().map(|s| s.len()).sum::<usize>()
+        + acc.b.all().iter().map(|s| s.len()).sum::<usize>()
+}
+
+/// What `bls::compose` makes of one section.
+struct Compose {
+    ladder: Ladder,
+    unit: u64,
+    /// Slots of 256 terms or more: terms and the widest coefficient's bits.
+    big: Vec<(usize, usize)>,
+    terms: u64,
+    slots: usize,
 }
 
 /// What `bls::compose` asks of one section: its ladders as the tasks batch them, the
 /// `+-1` terms, and the slots big enough for an MSM.
-fn compose_cost(
-    r1cs: &R1csOf<C>,
-    slots: SlotRange<'_>,
-    g2: bool,
-) -> (Ladder, u64, u64, u64, u64, usize) {
+fn compose_cost(r1cs: &R1csOf<C>, slots: SlotRange<'_>, g2: bool) -> Compose {
     let coef = |t: &snarkrs_ceremony::setup::PointTerm| match t.coef_ptr() {
         Some(p) => r1cs.coef(p).expect("coef"),
         None => Fr::one(),
     };
     let minus_one = -Fr::one();
-    let (mut unit, mut big, mut big_terms, mut terms) = (0u64, 0u64, 0u64, 0u64);
+    let (mut unit, mut terms) = (0u64, 0u64);
+    let mut big = Vec::new();
     let mut tasks: Vec<(Vec<Fr>, Vec<usize>)> = vec![(Vec::new(), Vec::new())];
     let mut in_task = 0;
     for slot in slots.iter() {
         terms += slot.len() as u64;
         if slot.len() >= 256 {
-            big += 1;
-            big_terms += slot.len() as u64;
+            let bits = slot
+                .iter()
+                .map(|t| coef(t).into_bigint().num_bits() as usize)
+                .max()
+                .unwrap_or(0);
+            big.push((slot.len(), bits));
         } else {
             in_task += slot.len();
             let (ks, ends) = tasks.last_mut().unwrap();
@@ -808,7 +1072,13 @@ fn compose_cost(
             }
         })
         .sum();
-    (l, unit, big, big_terms, terms, slots.len())
+    Compose {
+        ladder: l,
+        unit,
+        big,
+        terms,
+        slots: slots.len(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,11 +1519,489 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// phase2
+// ---------------------------------------------------------------------------
+
+fn zkey_g1(body: &[u8]) -> Vec<Affine<g1::Config>> {
+    binfile::decode_records(body, 96, Affine::identity(), |_, b| binfile::g1_of::<C>(b)).unwrap()
+}
+
+fn zkey_g2(body: &[u8]) -> Vec<Affine<g2::Config>> {
+    binfile::decode_records(body, 192, Affine::identity(), |_, b| binfile::g2_of::<C>(b)).unwrap()
+}
+
+fn normalize<P: ark_ec::short_weierstrass::SWCurveConfig>(
+    v: &[ark_ec::short_weierstrass::Projective<P>],
+) -> Vec<Affine<P>> {
+    v.par_chunks(4096)
+        .flat_map_iter(ark_ec::CurveGroup::normalize_batch)
+        .collect()
+}
+
+fn uniform128(n: usize, seed: u64) -> Vec<Fr> {
+    let mut r = ChaCha20Rng::seed_from_u64(seed);
+    (0..n)
+        .map(|_| {
+            use rand_chacha::rand_core::RngCore;
+            Fr::from(u128::from(r.next_u64()) << 64 | u128::from(r.next_u64()))
+        })
+        .collect()
+}
+
+/// The phase-2 commands' segments, each alone over the pool, a median of `reps` after a
+/// warm-up, on the files `p2.sh` leaves in DIR: `pot_final.ptau`, `c0.zkey` (setup's) and
+/// `cb.zkey` (after a contribution and a beacon).
+fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
+    use snarkrs_ceremony::setup::{
+        compose_points_g1, compose_points_g2, hash_h_points, write_hs, LagrangeBlocks,
+    };
+    let ptau_path = dir.join("pot_final.ptau");
+    let fin = PtauOf::<C>::open(&ptau_path).expect("pot_final.ptau");
+    let r1cs = R1csOf::<C>::open(r1cs_path).expect("r1cs");
+    let h = r1cs.header();
+    let domain = h.domain_size();
+    let n_vars = h.n_vars as usize;
+    let l_points = n_vars - h.n_public() - 1;
+    let msm: &dyn snarkrs_msm::bls12_381::BlsMsmBackend = &BlsCeremony;
+    println!(
+        "# phase 2 segments, power {power}, {} ({n_vars} vars, {} constraints, domain 2^{}), {} threads, median of {reps}",
+        r1cs_path.display(),
+        h.n_constraints,
+        domain.trailing_zeros(),
+        rayon::current_num_threads()
+    );
+
+    println!("\n## groth16 setup");
+    row(
+        "open r1cs and ptau",
+        time(reps, || {
+            std::hint::black_box((
+                R1csOf::<C>::open(r1cs_path).unwrap(),
+                PtauOf::<C>::open(&ptau_path).unwrap(),
+            ));
+        }),
+    );
+    row(
+        "r1cs walks (process_constraints)",
+        time(reps, || {
+            std::hint::black_box(process_constraints::<C>(&r1cs, domain).unwrap());
+        }),
+    );
+    let acc = process_constraints::<C>(&r1cs, domain).unwrap();
+    let lag_read = time(reps, || {
+        std::hint::black_box(LagrangeBlocks::<C>::read(&fin, domain).unwrap());
+    });
+    row("Lagrange read (range check + subgroup checks)", lag_read);
+    let at = domain - 1;
+    let dec = time(reps, || {
+        std::hint::black_box(fin.points::<G1>(12, at, domain).unwrap());
+        std::hint::black_box(fin.points::<G1>(14, at, domain).unwrap());
+        std::hint::black_box(fin.points::<G1>(15, at, domain).unwrap());
+        std::hint::black_box(fin.points::<G2>(13, at, domain).unwrap());
+    });
+    let tg1 = fin.points::<G1>(12, at, domain).unwrap();
+    let tg2 = fin.points::<G2>(13, at, domain).unwrap();
+    let sg_g1 = time(reps, || assert!(bls::first_outside(&tg1).is_none()));
+    let sg_g2 = time(reps, || assert!(bls::first_outside(&tg2).is_none()));
+    row("  of which: decode of the 4 blocks (for scale)", dec);
+    row("  of which: subgroup check, one G1 block", sg_g1);
+    row("  of which: subgroup check, the G2 block", sg_g2);
+    let bases = LagrangeBlocks::<C>::read(&fin, domain).unwrap();
+    let mut outs1 = Vec::new();
+    let mut compose_total = 0.0;
+    for (label, slots) in [
+        ("IC compose", acc.ic()),
+        ("C compose", acc.c()),
+        ("A compose", acc.a.all()),
+        ("B1 compose", acc.b.all()),
+    ] {
+        let t = time(reps, || {
+            std::hint::black_box(compose_points_g1::<C>(slots, &bases, &r1cs, msm).unwrap());
+        });
+        compose_total += t;
+        row(label, t);
+        outs1.push(compose_points_g1::<C>(slots, &bases, &r1cs, msm).unwrap());
+    }
+    let t = time(reps, || {
+        std::hint::black_box(compose_points_g2::<C>(acc.b.all(), &bases, &r1cs, msm).unwrap());
+    });
+    compose_total += t;
+    row("B2 compose (G2)", t);
+    let b2 = compose_points_g2::<C>(acc.b.all(), &bases, &r1cs, msm).unwrap();
+    row(
+        "H points (odd elements of the 2D block, decoded)",
+        time(reps, || {
+            std::hint::black_box(write_hs::<C>(&fin, domain).unwrap());
+        }),
+    );
+    row(
+        "H hash (differences, normalise, encode, csHash thread)",
+        time(reps, || {
+            let mut t = Transcript::new();
+            hash_h_points::<C>(&fin, domain, &mut t).unwrap();
+            std::hint::black_box(t.finalize());
+        }),
+    );
+    let g1_bytes: usize = outs1.iter().map(|o| o.len() * 96).sum();
+    let mut u1 = vec![0u8; g1_bytes];
+    let mut u2 = vec![0u8; b2.len() * 192];
+    let enc = time(reps, || {
+        let mut off = 0;
+        for o in &outs1 {
+            u1[off..off + o.len() * 96]
+                .par_chunks_exact_mut(96)
+                .zip(o.par_iter())
+                .for_each(|(d, p)| <G1 as Group<C>>::encode_uncompressed(p, d));
+            off += o.len() * 96;
+        }
+        u2.par_chunks_exact_mut(192)
+            .zip(b2.par_iter())
+            .for_each(|(d, p)| <G2 as Group<C>>::encode_uncompressed(p, d));
+    });
+    row("csHash input: uncompressed encode of sections 3, 5-8", enc);
+    row(
+        "csHash over sections 3, 5-8 (serial)",
+        time(reps, || {
+            let mut t = Transcript::new();
+            for c in u1.chunks(1 << 20).chain(u2.chunks(1 << 20)) {
+                t.update(c);
+            }
+            std::hint::black_box(t.finalize());
+        }),
+    );
+    let lem = time(reps, || {
+        let mut off = 0;
+        for o in &outs1 {
+            u1[off..off + o.len() * 96]
+                .par_chunks_exact_mut(96)
+                .zip(o.par_iter())
+                .for_each(|(d, p)| <G1 as Group<C>>::encode_lem(p, d));
+            off += o.len() * 96;
+        }
+        u2.par_chunks_exact_mut(192)
+            .zip(b2.par_iter())
+            .for_each(|(d, p)| <G2 as Group<C>>::encode_lem(p, d));
+    });
+    row("LEM encode of sections 3, 5-8 (write, or compare)", lem);
+    let c0 = std::fs::read(dir.join("c0.zkey")).expect("c0.zkey");
+    let tmp = dir.join("phase2.tmp");
+    row(
+        &format!("write {} B to the page cache (upper bound)", c0.len()),
+        time(reps, || std::fs::write(&tmp, &c0).unwrap()),
+    );
+    let _ = std::fs::remove_file(&tmp);
+    row("compose total", compose_total);
+
+    println!("\n## zkey contribute and zkey beacon, sections 8 and 9 of c0.zkey (chunks of 2^18)");
+    let zk = BinFile::open(&dir.join("c0.zkey"), ZKEY_MAGIC, 2).expect("c0.zkey");
+    let k = Fr::rand(&mut ChaCha20Rng::seed_from_u64(11));
+    let (mut d_all, mut c_all, mut sec_all, mut pub_all, mut e_all) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for id in [S_C, S_H] {
+        let body = zk.unique_section(id).unwrap();
+        let d = time(reps, || {
+            for c in body.chunks((1 << 18) * 96) {
+                std::hint::black_box(zkey_g1(c));
+            }
+        });
+        let pts: Vec<_> = body.chunks((1 << 18) * 96).map(zkey_g1).collect();
+        let c = time(reps, || {
+            for p in &pts {
+                assert!(bls::first_outside(p).is_none());
+            }
+        });
+        let sec = time(reps, || {
+            for p in &pts {
+                let mut p = p.clone();
+                BlsCeremony
+                    .apply_secret_key_g1(&mut p, k, Fr::one())
+                    .unwrap();
+                std::hint::black_box(p);
+            }
+        });
+        let pb = time(reps, || {
+            for p in &pts {
+                let mut p = p.clone();
+                BlsCeremony.apply_key_g1(&mut p, k, Fr::one()).unwrap();
+                std::hint::black_box(p);
+            }
+        });
+        let mut out = vec![0u8; body.len()];
+        let all: Vec<_> = pts.concat();
+        let e = time(reps, || {
+            out.par_chunks_exact_mut(96)
+                .zip(all.par_iter())
+                .for_each(|(d, p)| <G1 as Group<C>>::encode_lem(p, d));
+        });
+        println!(
+            "  section {id} ({} points): decode {d:.1}, subgroup check {c:.1}, secret key scale {sec:.1} ({:.2} us a point), public key scale {pb:.1} ({:.2} us a point), LEM encode {e:.1} ms",
+            all.len(),
+            sec * 1e3 / all.len() as f64,
+            pb * 1e3 / all.len() as f64
+        );
+        d_all += d;
+        c_all += c;
+        sec_all += sec;
+        pub_all += pb;
+        e_all += e;
+    }
+    row("decode", d_all);
+    row("subgroup check", c_all);
+    row("secret key scale (zkey contribute)", sec_all);
+    row("public key scale (zkey beacon)", pub_all);
+    row("LEM encode", e_all);
+
+    println!("\n## zkey verify r1cs, beyond setup's segments (on cb.zkey)");
+    let fz = BinFile::open(&dir.join("cb.zkey"), ZKEY_MAGIC, 2).expect("cb.zkey");
+    // The L check: setup's C against the final key's, a 2^18 chunk at a time.
+    let c_init = &outs1[1];
+    let c_fin = zkey_g1(fz.unique_section(S_C).unwrap());
+    assert_eq!(c_init.len(), l_points);
+    let mut r = ChaCha20Rng::seed_from_u64(3);
+    let l_k: Vec<Fr> = (0..l_points)
+        .map(|_| Fr::from(rand_chacha::rand_core::RngCore::next_u32(&mut r)))
+        .collect();
+    row(
+        "L check: decode the final key's section 8",
+        time(reps, || {
+            std::hint::black_box(zkey_g1(fz.unique_section(S_C).unwrap()));
+        }),
+    );
+    row(
+        "L check: 2 MSMs of 32-bit scalars a 2^18 chunk",
+        time(reps, || {
+            for ((a, b), k) in c_init
+                .chunks(1 << 18)
+                .zip(c_fin.chunks(1 << 18))
+                .zip(l_k.chunks(1 << 18))
+            {
+                let _ = std::hint::black_box(bls::msm("l", msm, a, k).unwrap());
+                let _ = std::hint::black_box(bls::msm("l", msm, b, k).unwrap());
+            }
+        }),
+    );
+    // The H check.
+    let n = domain - 1;
+    row(
+        "H check: decode 2 x (D-1) of section 2",
+        time(reps, || {
+            std::hint::black_box(fin.points::<G1>(2, domain, n).unwrap());
+            std::hint::black_box(fin.points::<G1>(2, 0, n).unwrap());
+        }),
+    );
+    let hi = fin.points::<G1>(2, domain, n).unwrap();
+    let lo = fin.points::<G1>(2, 0, n).unwrap();
+    let diff_t = time(reps, || {
+        let d: Vec<_> = hi.par_iter().zip(&lo).map(|(a, b)| *a - *b).collect();
+        std::hint::black_box(normalize(&d));
+    });
+    row("H check: differences and normalise", diff_t);
+    let d: Vec<_> = hi.par_iter().zip(&lo).map(|(a, b)| *a - *b).collect();
+    let diff = normalize(&d);
+    let coeffs = uniform128(domain, 5);
+    row(
+        "H check: subgroup check of the differences (inside bls::msm)",
+        time(reps, || assert!(bls::first_outside(&diff).is_none())),
+    );
+    row(
+        "H check: MSM of 128-bit scalars over the differences",
+        time(reps, || {
+            let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&diff, &coeffs[..n]));
+        }),
+    );
+    let dom = DomainOf::<C>::new(domain).unwrap();
+    let double = DomainOf::<C>::new(2 * domain).unwrap();
+    let mut shifted = coeffs.clone();
+    row(
+        "H check: coset shift and scalar Fr NTT (ark::ntt)",
+        time(reps, || {
+            shifted.copy_from_slice(&coeffs);
+            let mut t = -Fr::from(2u64);
+            for c in shifted.iter_mut() {
+                *c *= t;
+                t *= double.group_gen();
+            }
+            snarkrs_ceremony::ark::ntt(&mut shifted, dom.group_gen());
+        }),
+    );
+    let hb = fz.unique_section(S_H).unwrap();
+    row(
+        "H check: decode the final key's section 9",
+        time(reps, || {
+            std::hint::black_box(zkey_g1(hb));
+        }),
+    );
+    let hp = zkey_g1(hb);
+    row(
+        "H check: subgroup check of section 9 (inside bls::msm)",
+        time(reps, || assert!(bls::first_outside(&hp).is_none())),
+    );
+    row(
+        "H check: MSM of full-width scalars over section 9",
+        time(reps, || {
+            let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&hp, &shifted));
+        }),
+    );
+
+    println!("\n## zkey verify r1cs --check=random, its own segments (on cb.zkey)");
+    let full: Vec<Fr> = {
+        let mut r = ChaCha20Rng::seed_from_u64(6);
+        (0..domain).map(|_| Fr::rand(&mut r)).collect()
+    };
+    row(
+        "combine: 2 MSMs over the tauG1 Lagrange block, full-width scalars",
+        time(reps, || {
+            let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&tg1, &full));
+            let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&tg1, &full));
+        }),
+    );
+    row(
+        "combine: MSM over the tauG2 Lagrange block",
+        time(reps, || {
+            let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&tg2, &full));
+        }),
+    );
+    row(
+        "combine: bls::msm's subgroup checks of those bases (2 G1, 1 G2)",
+        2.0 * sg_g1 + sg_g2,
+    );
+    let r128 = uniform128(n_vars, 8);
+    for (id, label) in [(5u32, "A"), (6, "B1")] {
+        let body = fz.unique_section(id).unwrap();
+        let dc = time(reps, || {
+            let p = zkey_g1(body);
+            assert!(p.par_iter().all(|q| q.is_on_curve()));
+            std::hint::black_box(p);
+        });
+        let p = zkey_g1(body);
+        let sg = time(reps, || assert!(bls::first_outside(&p).is_none()));
+        let m = time(reps, || {
+            let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&p, &r128));
+        });
+        let mut u = vec![0u8; p.len() * 96];
+        let e = time(reps, || {
+            u.par_chunks_exact_mut(96)
+                .zip(p.par_iter())
+                .for_each(|(d, q)| <G1 as Group<C>>::encode_uncompressed(q, d));
+        });
+        println!(
+            "  reduce {label} ({} G1): decode + on-curve {dc:.1}, subgroup check {sg:.1} (twice: reduce's own and bls::msm's), MSM 128-bit {m:.1}, uncompressed encode {e:.1} ms",
+            p.len()
+        );
+    }
+    let body = fz.unique_section(7).unwrap();
+    let dc = time(reps, || {
+        let p = zkey_g2(body);
+        assert!(p.par_iter().all(|q| q.is_on_curve()));
+        std::hint::black_box(p);
+    });
+    let p = zkey_g2(body);
+    let sg = time(reps, || assert!(bls::first_outside(&p).is_none()));
+    let m = time(reps, || {
+        let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&p, &r128));
+    });
+    let mut u = vec![0u8; p.len() * 192];
+    let e = time(reps, || {
+        u.par_chunks_exact_mut(192)
+            .zip(p.par_iter())
+            .for_each(|(d, q)| <G2 as Group<C>>::encode_uncompressed(q, d));
+    });
+    println!(
+        "  reduce B2 ({} G2): decode + on-curve {dc:.1}, subgroup check {sg:.1} (twice), MSM 128-bit {m:.1}, uncompressed encode {e:.1} ms",
+        p.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// synth
+// ---------------------------------------------------------------------------
+
+/// A BLS12-381 `.r1cs` of `m` constraints with general coefficients, shaped like a
+/// Poseidon chain as circom writes it: constraint `j` defines wire `5 + j` as `C`, with
+/// `A` a combination of three earlier wires (from the last 64) plus a constant on ONE and
+/// `B` a combination of three more, every coefficient uniform in Fr. The js_* circuits
+/// have only `+-1` coefficients in A, B1 and B2, which makes those sections additions;
+/// this one gives them a ladder a term. One public output, one public input, three
+/// private inputs.
+fn synth(m: usize, out: &Path) {
+    use snarkrs_ceremony::write::BinFileWriter;
+    let (pub_out, pub_in, prv_in) = (1u32, 1u32, 3u32);
+    let first = 1 + (pub_out + pub_in + prv_in) as usize;
+    let wires = first + m;
+    let mut rng = ChaCha20Rng::seed_from_u64(m as u64);
+    let mut w = BinFileWriter::create(out, b"r1cs", 1, 3).expect("create");
+    w.start_section(1).unwrap();
+    w.write_u32(32).unwrap();
+    for limb in Fr::MODULUS.as_ref() {
+        w.write_u64(*limb).unwrap();
+    }
+    for v in [wires as u32, pub_out, pub_in, prv_in] {
+        w.write_u32(v).unwrap();
+    }
+    w.write_u64(wires as u64).unwrap();
+    w.write_u32(m as u32).unwrap();
+    w.end_section().unwrap();
+    w.start_section(2).unwrap();
+    let mut pick = |def: usize, n: usize| -> Vec<u32> {
+        let lo = def.saturating_sub(64).max(1);
+        let mut v: Vec<u32> = Vec::with_capacity(n);
+        while v.len() < n.min(def - lo) {
+            let x = lo as u32
+                + (rand_chacha::rand_core::RngCore::next_u32(&mut rng) % (def - lo) as u32);
+            if !v.contains(&x) {
+                v.push(x);
+            }
+        }
+        v.sort_unstable();
+        v
+    };
+    let mut lcs = Vec::with_capacity(m);
+    for j in 0..m {
+        let def = first + j;
+        let a = pick(def, 3);
+        let b = pick(def, 3);
+        lcs.push((a, b));
+    }
+    for (j, (a, b)) in lcs.into_iter().enumerate() {
+        let mut terms = vec![0u32];
+        terms.extend(a);
+        w.write_u32(terms.len() as u32).unwrap();
+        for t in terms {
+            w.write_u32(t).unwrap();
+            w.write_fr_plain_of::<C>(&Fr::rand(&mut rng)).unwrap();
+        }
+        w.write_u32(b.len() as u32).unwrap();
+        for t in b {
+            w.write_u32(t).unwrap();
+            w.write_fr_plain_of::<C>(&Fr::rand(&mut rng)).unwrap();
+        }
+        w.write_u32(1).unwrap();
+        w.write_u32((first + j) as u32).unwrap();
+        w.write_fr_plain_of::<C>(&Fr::one()).unwrap();
+    }
+    w.end_section().unwrap();
+    w.start_section(3).unwrap();
+    for label in 0..wires as u64 {
+        w.write_u64(label).unwrap();
+    }
+    w.end_section().unwrap();
+    w.finish().unwrap();
+    println!("wrote {}: {m} constraints, {wires} wires", out.display());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let power: u32 = args.get(1).expect("POWER").parse().expect("POWER");
     match args.first().map(String::as_str) {
         Some("counts") => counts(power, args.get(2).map(Path::new)),
+        Some("phase2-counts") => setup_counts(Path::new(args.get(2).expect("R1CS"))),
+        Some("synth") => synth(power as usize, Path::new(args.get(2).expect("OUT"))),
+        Some("phase2") => {
+            let dir = PathBuf::from(args.get(2).expect("DIR"));
+            let r1cs = PathBuf::from(args.get(3).expect("R1CS"));
+            let reps = args.get(4).map_or(5, |r| r.parse().expect("REPS"));
+            phase2(power, &dir, &r1cs, reps)
+        }
         Some("segments") => {
             let dir = PathBuf::from(args.get(2).expect("DIR"));
             let r1cs = args.get(3).filter(|a| !a.is_empty()).map(PathBuf::from);
@@ -1261,7 +2009,7 @@ fn main() {
             segments(power, &dir, r1cs.as_deref(), reps)
         }
         _ => panic!(
-            "usage: bls_ceremony_trace counts POWER [R1CS] | segments POWER DIR [R1CS] [REPS]"
+            "usage: bls_ceremony_trace counts POWER [R1CS] | phase2-counts POWER R1CS | segments POWER DIR [R1CS] [REPS] | phase2 POWER DIR R1CS [REPS] | synth CONSTRAINTS OUT"
         ),
     }
 }
