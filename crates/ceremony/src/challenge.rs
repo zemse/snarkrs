@@ -378,7 +378,7 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
         w.write_all(out)?;
         h.update(&*out);
         done += n;
-        t *= inc.pow([n as u64]);
+        t = C::secret_fr_mul(&t, &C::secret_fr_pow(&inc, n as u64));
     }
     zeroize::Zeroize::zeroize(&mut t);
     Ok(())

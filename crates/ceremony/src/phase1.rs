@@ -332,7 +332,7 @@ fn process_section<C: CeremonyCurve, G: Group<C>>(
         }
         done += n;
         // `t = Fr.mul(t, Fr.exp(inc, n))`, so the next chunk starts where this one ended.
-        t *= plan.inc.pow([n as u64]);
+        t = C::secret_fr_mul(&t, &C::secret_fr_pow(&plan.inc, n as u64));
     }
     w.end_section()?;
 

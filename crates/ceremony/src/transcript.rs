@@ -959,9 +959,10 @@ fn calculate_pubkey<C: CeremonyCurve>(
     // `timesFr` de-Montgomeries the scalar before multiplying (`build_bn128.js:54-72`),
     // so the multiplier is the element's mathematical value, which is what arkworks'
     // `Mul<Fr>` uses too.
-    let g1_sx = (g1_s * prv_key.expose()).into_affine();
+    // (Both points are in the order-r subgroup, `fromRng` having cleared the cofactor.)
+    let g1_sx = C::secret_mul_g1(&g1_s, prv_key.expose());
     let g2_sp = get_g2_sp_of::<C>(personalization, challenge, &g1_s, &g1_sx);
-    let g2_spx = (g2_sp * prv_key.expose()).into_affine();
+    let g2_spx = C::secret_mul_g2(&g2_sp, prv_key.expose());
     PtauKeyPairOf {
         prv_key,
         pubkey: PtauPubKeyOf {
@@ -1155,13 +1156,13 @@ pub fn create_delta_key_of<C: CeremonyCurve>(
 ) -> (DeltaKeyOf<C>, Digest) {
     let prv_key = SecretOf::new(fr_from_rng_of::<C>(rng));
     let g1_s = g1_from_rng_of::<C>(rng);
-    let g1_sx = (g1_s * prv_key.expose()).into_affine();
+    let g1_sx = C::secret_mul_g1(&g1_s, prv_key.expose());
     let mut hasher = prior;
     hasher.update_g1_of::<C>(&g1_s);
     hasher.update_g1_of::<C>(&g1_sx);
     let transcript = hasher.finalize();
     let g2_sp = hash_to_g2_of::<C>(&transcript);
-    let g2_spx = (g2_sp * prv_key.expose()).into_affine();
+    let g2_spx = C::secret_mul_g2(&g2_sp, prv_key.expose());
     (
         DeltaKeyOf {
             prv_key,

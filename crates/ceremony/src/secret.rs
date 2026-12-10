@@ -7,8 +7,13 @@
 //! order, where that multiple gives the secret away modulo the order, and the ladders'
 //! endomorphisms are the scalar multiple only on the subgroup. Such a file is refused
 //! before any private scalar touches it; no fallback multiplies it some other way.
+//!
+//! The products themselves are [`CeremonyCurve::apply_secret_key_g1`] and its siblings:
+//! the constant-time ladders for the sections, a batch of one for the key's own points and
+//! the header's delta, raw Montgomery products for the scalar powers and for `1/delta`.
 
 use ark_ec::short_weierstrass::Affine;
+use ark_ff::Zero;
 
 use crate::{CeremonyCurve, CeremonyError, Group};
 
@@ -48,4 +53,17 @@ pub(crate) fn apply_key<C: CeremonyCurve, G: Group<C>>(
 ) -> Result<(), CeremonyError> {
     check::<C, G>(points, section, what, at)?;
     Ok(G::apply_secret_key(key, points, first, inc)?)
+}
+
+/// `1 / delta` for a contribution's private `delta`, by a fixed chain of products
+/// ([`CeremonyCurve::secret_fr_inv`]). As secret as delta itself, and zeroed on drop.
+pub(crate) fn invert<C: CeremonyCurve>(
+    delta: &C::ScalarField,
+) -> Result<zeroize::Zeroizing<C::ScalarField>, CeremonyError> {
+    if delta.is_zero() {
+        return Err(CeremonyError::BadParams(
+            "the contribution key drew zero".into(),
+        ));
+    }
+    Ok(zeroize::Zeroizing::new(C::secret_fr_inv(delta)))
 }

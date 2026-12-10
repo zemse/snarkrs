@@ -16,8 +16,8 @@ use ark_ff::Zero;
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, Curve, DomainOf};
-use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
-use snarkrs_msm::{AccelError, GroupFft, KeyScale, MsmBackend};
+use snarkrs_msm::bls12_381::{batch, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
+use snarkrs_msm::{glv, AccelError, GroupFft, KeyScale, MsmBackend};
 
 use crate::bls::BlsCeremony;
 use crate::ptau::PtauOf;
@@ -192,6 +192,20 @@ pub trait CeremonyCurve: Curve + Sized {
         None
     }
 
+    /// `a b` for a contribution's private scalars: one raw Montgomery product, whose
+    /// reduction is a masked subtraction, where ark's ends on a compare and branch.
+    fn secret_fr_mul(a: &Self::ScalarField, b: &Self::ScalarField) -> Self::ScalarField;
+    /// `base^exp` for a private `base` by [`Self::secret_fr_mul`]; `exp` is public.
+    fn secret_fr_pow(base: &Self::ScalarField, exp: u64) -> Self::ScalarField;
+    /// `1 / x` for a private nonzero `x`, as `x^(r - 2)` by the same products. ark's
+    /// inverse is a binary GCD whose steps follow the value.
+    fn secret_fr_inv(x: &Self::ScalarField) -> Self::ScalarField;
+    /// `p * k` for a private `k` and a `p` on the curve and in the order-r subgroup: the
+    /// constant-time ladder of [`Self::apply_secret_key_g1`], a batch of one, on the CPU.
+    fn secret_mul_g1(p: &Self::G1Affine, k: &Self::ScalarField) -> Self::G1Affine;
+    /// [`Self::secret_mul_g1`] on G2.
+    fn secret_mul_g2(p: &Self::G2Affine, k: &Self::ScalarField) -> Self::G2Affine;
+
     /// The first point of `points` a contribution must not multiply by its secret, one off
     /// the curve or outside the order-r subgroup, or `None`: what [`crate::secret`] asks
     /// before any private scalar meets a point. On the curve is tested per point on both
@@ -304,7 +318,7 @@ impl CeremonyCurve for Bn254 {
         first: snarkrs_field::Fr,
         inc: snarkrs_field::Fr,
     ) -> Result<(), AccelError> {
-        snarkrs_msm::glv::secret::scale_secret(points, first, inc);
+        glv::secret::scale_secret(points, first, inc);
         Ok(())
     }
 
@@ -314,7 +328,7 @@ impl CeremonyCurve for Bn254 {
         first: snarkrs_field::Fr,
         inc: snarkrs_field::Fr,
     ) -> Result<(), AccelError> {
-        snarkrs_msm::glv::secret::scale_secret(points, first, inc);
+        glv::secret::scale_secret(points, first, inc);
         Ok(())
     }
 
@@ -393,6 +407,36 @@ impl CeremonyCurve for Bn254 {
         S: Fn(&PointTerm) -> Result<snarkrs_field::Fr, CeremonyError> + Sync,
     {
         crate::setup::compose(slots, base, scalar, |b, s| msm.try_msm_g2(b, s))
+    }
+
+    fn secret_fr_mul(a: &snarkrs_field::Fr, b: &snarkrs_field::Fr) -> snarkrs_field::Fr {
+        glv::secret::fr_mul(a, b)
+    }
+
+    fn secret_fr_pow(base: &snarkrs_field::Fr, exp: u64) -> snarkrs_field::Fr {
+        glv::secret::fr_pow(base, &[exp])
+    }
+
+    fn secret_fr_inv(x: &snarkrs_field::Fr) -> snarkrs_field::Fr {
+        glv::secret::fr_inv(x)
+    }
+
+    fn secret_mul_g1(
+        p: &snarkrs_field::G1Affine,
+        k: &snarkrs_field::Fr,
+    ) -> snarkrs_field::G1Affine {
+        let mut out = [*p];
+        glv::secret::scale_secret_in(&mut Default::default(), &mut out, &[*k]);
+        out[0]
+    }
+
+    fn secret_mul_g2(
+        p: &snarkrs_field::G2Affine,
+        k: &snarkrs_field::Fr,
+    ) -> snarkrs_field::G2Affine {
+        let mut out = [*p];
+        glv::secret::scale_secret_in(&mut Default::default(), &mut out, &[*k]);
+        out[0]
     }
 
     fn first_unsafe_g1(points: &[snarkrs_field::G1Affine]) -> Option<usize> {
@@ -588,6 +632,30 @@ impl CeremonyCurve for Bls12_381 {
         S: Fn(&PointTerm) -> Result<Self::ScalarField, CeremonyError> + Sync,
     {
         crate::bls::compose(slots, base, scalar, msm)
+    }
+
+    fn secret_fr_mul(a: &Self::ScalarField, b: &Self::ScalarField) -> Self::ScalarField {
+        batch::fr_mul(a, b)
+    }
+
+    fn secret_fr_pow(base: &Self::ScalarField, exp: u64) -> Self::ScalarField {
+        batch::fr_pow(base, &[exp])
+    }
+
+    fn secret_fr_inv(x: &Self::ScalarField) -> Self::ScalarField {
+        batch::fr_inv(x)
+    }
+
+    fn secret_mul_g1(p: &Self::G1Affine, k: &Self::ScalarField) -> Self::G1Affine {
+        let mut out = [*p];
+        batch::scale_secret_in(&mut Default::default(), &mut out, &[*k]);
+        out[0]
+    }
+
+    fn secret_mul_g2(p: &Self::G2Affine, k: &Self::ScalarField) -> Self::G2Affine {
+        let mut out = [*p];
+        batch::scale_secret_in(&mut Default::default(), &mut out, &[*k]);
+        out[0]
     }
 
     fn first_unsafe_g1(points: &[Self::G1Affine]) -> Option<usize> {

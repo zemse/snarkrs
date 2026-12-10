@@ -378,15 +378,9 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
     crate::secret::check::<C, crate::G1>(&[delta1], 0, "delta", 0)?;
     crate::secret::check::<C, crate::G2>(&[delta2], 0, "delta", 0)?;
     let (delta, digest) = create_delta_key_of::<C>(&mut rng, accumulated_transcript(&mpc));
-    let delta1 = (delta1 * delta.prv_key.expose()).into_affine();
-    let delta2 = (delta2 * delta.prv_key.expose()).into_affine();
-    let inv_delta = zeroize::Zeroizing::new(
-        delta
-            .prv_key
-            .expose()
-            .inverse()
-            .ok_or_else(|| CeremonyError::BadParams("the contribution key drew zero".into()))?,
-    );
+    let delta1 = C::secret_mul_g1(&delta1, delta.prv_key.expose());
+    let delta2 = C::secret_mul_g2(&delta2, delta.prv_key.expose());
+    let inv_delta = crate::secret::invert::<C>(delta.prv_key.expose())?;
     let current = ZkeyContributionOf::<C> {
         delta_after: delta1,
         g1_s: delta.g1_s,

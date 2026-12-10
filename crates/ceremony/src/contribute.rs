@@ -452,8 +452,9 @@ fn apply_inner<C: CeremonyCurve>(
     // The header points are multiplied by the key, and only sections 8 and 9 by its
     // inverse. Scaling the header by `invDelta` instead produces a file that still parses
     // and fails every ratio check in `zkey verify`.
-    header.delta_g1 = (header.delta_g1 * delta.prv_key.expose()).into_affine();
-    header.delta_g2 = (header.delta_g2 * delta.prv_key.expose()).into_affine();
+    // `Groth16HeaderOf::read` has checked both points against the curve and the subgroup.
+    header.delta_g1 = C::secret_mul_g1(&header.delta_g1, delta.prv_key.expose());
+    header.delta_g2 = C::secret_mul_g2(&header.delta_g2, delta.prv_key.expose());
 
     let contribution = ZkeyContributionOf::<C> {
         delta_after: header.delta_g1,
@@ -467,13 +468,7 @@ fn apply_inner<C: CeremonyCurve>(
     mpc.contributions.push(contribution.clone());
 
     // As secret as delta itself: sections 8 and 9 are scaled by it, and zeroed on drop.
-    let inv_delta = zeroize::Zeroizing::new(
-        delta
-            .prv_key
-            .expose()
-            .inverse()
-            .ok_or_else(|| CeremonyError::BadParams("the contribution key drew zero".into()))?,
-    );
+    let inv_delta = crate::secret::invert::<C>(delta.prv_key.expose())?;
 
     // Unlike a fresh zkey, whose sections go out `1, 2, 4, 3, 9, 8, 5, 6, 7, 10`, a
     // contribution writes them in id order: `writeHeader` then five `copySection` calls
