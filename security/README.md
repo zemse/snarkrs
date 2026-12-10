@@ -47,6 +47,7 @@ to that tree; the table that follows says what has landed since.
 | 33 | Verifier exports accepted a key with no phase-2 contribution | Found since (December audit). Fixed, `7d61f90` |
 | 34 | Trace exports shipped in the browser package | Found since (December audit). Fixed, `b8a928a` |
 | 35 | Ad-hoc OS entropy; ceremony RNG and blinders not zeroized | Found since (December audit). Fixed, `8146657` |
+| 36 | BLS12-381 contribute scaled by the secret in variable time | Found since. Fixed on the batched key scale, `241dece`; see below for what still follows the secret |
 
 ## Found since the audit
 
@@ -122,6 +123,29 @@ and `prove`, `prove_unchecked`, `prove_from_rows` and `assemble` zero `r` and `s
 proof is assembled. Best effort, as for the contributor's secret: `Fr` is `Copy`, and the
 copies taken by value stay in frames this never reaches. Proofs, ceremony outputs and
 exports are byte for byte what they were.
+
+**36. BLS12-381 contribute scaled the key by the secret in variable time.** `powersoftau
+contribute`, `challenge contribute`, `zkey contribute` and `bellman contribute` on a
+BLS12-381 file multiplied every point by powers of tau, alpha, beta or 1/delta through the
+batched GLV ladder (`batch::scale_in`), which recodes each scalar as a sparse wNAF: which
+ladders add in a round, which table row each reads and how many rounds a batch takes all
+followed the secret, `glv::split` looped on its quotient estimate, the G2 split divided,
+and the batch's shared inversion was ark's variable-time one. A process on the same core
+or machine timing the contribution could learn about the toxic waste. The secret keys now
+go through `batch::mul_batch_secret_in` (scalar layer and AVX-512 IFMA): the split is
+fixed-length arithmetic with masked corrections, every part is made odd and recoded in
+radix 16 with every digit odd and nonzero, each step scans all eight table entries under a
+mask, a batch takes a fixed 203 rounds on G1 and 143 on G2, and the inversion is a fixed
+`x^(p-2)` chain; tests pin rounds, doublings, additions and lookups as equal across small,
+near-r, random, all-fifteen-digit and edge scalars. Beacons keep the fast path, since their
+key is a public function of the beacon hash. Still following the secret: an addition that
+meets its own table entry (about 2^-120 for a random key) is redone by variable-time
+double-and-add; points outside the subgroup, which the previous contributor controls, go to
+ark's literal arithmetic; the scalar powers are ark `Fr` products; key generation and the
+zkey header's `delta` products are single ark multiplications; and the generated code was
+not audited at the instruction level. Metal and CUDA contribute now take this CPU ladder for
+secret keys. BN254's batched key scale (`glv::mul_batch_in`) uses the same sparse recoding
+and has not been changed.
 
 ## What we checked, and how
 
