@@ -24,6 +24,7 @@ use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::raw::RawFr;
 use snarkrs_gpu_layout::bls12_381::emit::complete;
 use snarkrs_gpu_layout::Reduced;
+use snarkrs_msm::bls12_381::accel::scale_secret;
 use snarkrs_msm::bls12_381::accel::secret as host;
 
 use super::*;
@@ -32,8 +33,7 @@ use super::*;
 /// complete formulas in front.
 pub const SECRET_MSL: &str = include_str!("../../shaders/bls12_381/ceremony_secret.metal");
 
-/// Points per CPU task of the share the CPU's constant-time ladders take beside the
-/// device, the batch they share an inversion across.
+/// Points per task of [`cpu`], the batch its ladders share an inversion across.
 const CPU_TASK: usize = 1024;
 
 /// Attempts a slab gets when its readback fails the checks.
@@ -168,7 +168,8 @@ fn cpu_share<G: SecGroup>() -> usize {
     env_usize(G::SECRET_SHARE_VAR, G::SECRET_CPU_SHARE).min(1000)
 }
 
-/// The CPU's constant-time ladders over `points`, a batch a task.
+/// The CPU's constant-time ladders over `points` for scalars the caller has, a batch a
+/// task: the readback's sample.
 fn cpu<G: SecGroup>(points: &mut [Affine<G>], scalars: &[RawFr]) {
     points
         .par_chunks_mut(CPU_TASK)
@@ -214,9 +215,7 @@ impl BlsMetalCeremony {
     ) -> Result<SecretDispatch, ProveError> {
         let mut work = SecretDispatch::default();
         if points.len() < self.min_points {
-            let mut scalars = host::powers(first, inc, 0, points.len());
-            cpu::<G>(points, &scalars);
-            scalars.fill(RawFr::ZERO);
+            scale_secret(points, first, inc);
             work.cpu_points = points.len() as u64;
             return Ok(work);
         }
@@ -224,9 +223,12 @@ impl BlsMetalCeremony {
             let mut scalars = host::powers(first, inc, s * SLAB, slab.len());
             let cut = slab.len() * cpu_share::<G>() / 1000;
             let (head, tail) = slab.split_at_mut(cut);
-            let (ks_head, ks_tail) = scalars.split_at(cut);
+            let ks_tail = &scalars[cut..];
+            // The CPU's share is the CPU engine's own secret path from the slab's first
+            // power on.
+            let start = scalars[0].to_fr();
             let (_, got) = rayon::join(
-                || cpu::<G>(head, ks_head),
+                || scale_secret(head, start, inc),
                 || self.host.install(|| self.secret_slab::<G>(tail, ks_tail)),
             );
             scalars.fill(RawFr::ZERO);
@@ -367,7 +369,6 @@ mod tests {
     use ark_ec::short_weierstrass::Projective;
     use ark_ec::{CurveGroup, PrimeGroup};
     use snarkrs_field::bls12_381::point::GLV_LAMBDA;
-    use snarkrs_msm::bls12_381::accel::scale_secret;
 
     /// |z|, the base of G2's split.
     const Z: u64 = 0xd201_0000_0001_0000;
