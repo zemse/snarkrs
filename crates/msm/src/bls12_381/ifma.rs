@@ -47,6 +47,9 @@ const N: usize = 8;
 const MASK: u64 = (1 << 52) - 1;
 /// Set on a slot index in the pending list when the point enters negated.
 const NEG: u32 = 1 << 31;
+/// A bucket's state: it holds a point, and it is in the current round.
+const OCCUPIED: u8 = 1;
+const BUSY: u8 = 2;
 
 const fn to_52(x: [u64; 6]) -> [u64; N] {
     let mut l = [0u64; N];
@@ -1043,13 +1046,13 @@ pub(crate) struct Fill<'a, P: IfmaCurve> {
     /// Buckets.
     n: usize,
     /// `2 LIMBS` u64 per bucket and then per spare row from element `skew` on, meaningful
-    /// while `occupied`. The skew puts the rows on cache line boundaries, so no row load or
+    /// while occupied. The skew puts the rows on cache line boundaries, so no row load or
     /// store is split.
     buckets: Vec<u64>,
     skew: usize,
-    /// Per bucket, then per spare row.
-    occupied: Vec<bool>,
-    busy: Vec<bool>,
+    /// Per bucket, then per spare row: [`OCCUPIED`], and [`BUSY`] while it is in the
+    /// current round.
+    state: Vec<u8>,
     /// The current round: bucket, and slot with [`NEG`] for a negated point.
     pend_b: Vec<u32>,
     pend_k: Vec<u32>,
@@ -1098,8 +1101,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             n,
             buckets,
             skew,
-            occupied: vec![false; n],
-            busy: vec![false; n],
+            state: vec![0; n],
             pend_b: Vec::with_capacity(cap),
             pend_k: Vec::with_capacity(cap),
             retry: Vec::new(),
@@ -1141,16 +1143,17 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
                 }
             }
         }
-        self.occupied[b] = true;
+        self.state[b] = OCCUPIED;
     }
 
     /// `bucket b += slot k`, negated with [`NEG`], eventually. See `BucketFill::insert`.
     fn insert(&mut self, b: usize, k: u32) {
-        if !self.occupied[b] {
+        let state = self.state[b];
+        if state == 0 {
             self.set(b, k);
             return;
         }
-        if self.busy[b] {
+        if state & BUSY != 0 {
             self.retry.push((b as u32, k));
             if self.retry.len() >= self.batch {
                 self.flush();
@@ -1158,7 +1161,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             }
             return;
         }
-        self.busy[b] = true;
+        self.state[b] = OCCUPIED | BUSY;
         self.pend_b.push(b as u32);
         self.pend_k.push(k);
         if self.pend_b.len() >= self.batch {
@@ -1174,10 +1177,10 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         let mut kept = 0;
         retry.retain(|&(b, k)| {
             let b = b as usize;
-            if !self.occupied[b] {
+            if self.state[b] == 0 {
                 self.set(b, k);
-            } else if !self.busy[b] {
-                self.busy[b] = true;
+            } else if self.state[b] & BUSY == 0 {
+                self.state[b] = OCCUPIED | BUSY;
                 self.pend_b.push(b as u32);
                 self.pend_k.push(k);
             } else if kept < keep {
@@ -1200,19 +1203,19 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         }
         let mut e = self.spill.head[b] as usize;
         while e != 0 {
-            if !self.occupied[e] {
+            if self.state[e] == 0 {
                 self.set(e, k);
                 return;
             }
-            if !self.busy[e] {
-                self.busy[e] = true;
+            if self.state[e] & BUSY == 0 {
+                self.state[e] = OCCUPIED | BUSY;
                 self.pend_b.push(e as u32);
                 self.pend_k.push(k);
                 return;
             }
             e = self.spill.next[e - n] as usize;
         }
-        let e = self.occupied.len();
+        let e = self.state.len();
         let row = 2 * Self::W;
         if self.skew + (e + 1) * row > self.buckets.len() {
             // Twice the spare rows, at least an eighth of the buckets, the rows on cache
@@ -1224,8 +1227,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             self.buckets = grown;
             self.skew = skew;
         }
-        self.occupied.push(false);
-        self.busy.push(false);
+        self.state.push(0);
         self.spill.next.push(self.spill.head[b]);
         self.spill.home.push(b as u32);
         self.spill.head[b] = e as u32;
@@ -1237,8 +1239,8 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
     /// `log2 j` rounds; an empty bucket takes its first row as it is.
     fn fold(&mut self) {
         let n = self.n;
-        let mut live: Vec<(u32, u32)> = (n..self.occupied.len())
-            .filter(|&e| self.occupied[e])
+        let mut live: Vec<(u32, u32)> = (n..self.state.len())
+            .filter(|&e| self.state[e] != 0)
             .map(|e| (self.spill.home[e - n], e as u32))
             .collect();
         live.sort_unstable();
@@ -1251,12 +1253,12 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
                     target = Some(b);
                 }
                 // A row a cancellation emptied last round.
-                if !self.occupied[e as usize] {
+                if self.state[e as usize] == 0 {
                     continue;
                 }
                 match target.take() {
-                    Some(t) if self.occupied[t as usize] => {
-                        self.occupied[e as usize] = false;
+                    Some(t) if self.state[t as usize] != 0 => {
+                        self.state[e as usize] = 0;
                         self.pend_b.push(t);
                         self.pend_k.push(e);
                         if self.pend_b.len() >= self.batch {
@@ -1269,8 +1271,8 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
                         let at = self.skew + e as usize * row;
                         self.buckets
                             .copy_within(at..at + row, self.skew + t as usize * row);
-                        self.occupied[t as usize] = true;
-                        self.occupied[e as usize] = false;
+                        self.state[t as usize] = OCCUPIED;
+                        self.state[e as usize] = 0;
                         target = Some(t);
                     }
                     None => {
@@ -1387,10 +1389,8 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             let lo = 8 * g;
             for l in 0..len {
                 let b = self.pend_b[lo + l] as usize;
-                self.busy[b] = false;
-                if cancel >> l & 1 != 0 {
-                    self.occupied[b] = false;
-                }
+                // Empty where the points cancelled.
+                self.state[b] = !(cancel >> l) & OCCUPIED;
             }
         }
         self.pend_b.clear();
@@ -1447,7 +1447,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         self.fold();
     }
 
-    /// Every bucket's affine part out of the radix-2^52 rows, meaningful where `occupied`.
+    /// Every bucket's affine part out of the radix-2^52 rows, meaningful where occupied.
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn export(&self) -> Vec<[P::F; 2]> {
         let w = Self::W;
@@ -1482,7 +1482,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
         let mut running = Xyzz::<P::F>::ZERO;
         let mut total = Xyzz::<P::F>::ZERO;
         for b in (0..xy.len()).rev() {
-            if self.occupied[b] {
+            if self.state[b] != 0 {
                 running.madd(xy[b][0], xy[b][1]);
             }
             if b % group == 0 {

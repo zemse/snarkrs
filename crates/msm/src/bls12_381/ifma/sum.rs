@@ -146,7 +146,7 @@ impl<P: IfmaCurve> Fill<'_, P> {
             let off: [usize; 8] = core::array::from_fn(|l| (l * m + j) * row);
             let mut occ = 0;
             for l in 0..8 {
-                occ |= (self.occupied[l * m + j] as u8) << l;
+                occ |= (self.state[l * m + j] & OCCUPIED) << l;
             }
             let bx = P::L::load(bk, &off, 0);
             let by = P::L::load(bk, &off, w);
