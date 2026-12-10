@@ -41,6 +41,122 @@ use crate::{CeremonyCurve, CeremonyError, N8, SG1, SG2};
 /// syscall count stops mattering on a 2^28 section.
 const POINT_BATCH: usize = 8192;
 
+/// Output bytes between two requests to start writeback, see [`Writeback`].
+#[cfg(target_os = "linux")]
+const WRITEBACK_STEP: u64 = 8 << 20;
+
+/// Starts the device on a file's bytes while the rest of the file is still being
+/// computed. Without it every page of a key is still dirty when the stage is synced, and
+/// the whole device write waits behind the last point: 2.3 s of a 429 MB key on a 125
+/// MiB/s volume, with the pool idle.
+///
+/// Linux only: `sync_file_range(SYNC_FILE_RANGE_WRITE)` on each `WRITEBACK_STEP` of
+/// finished bytes, from a thread of its own because the call sleeps while the device's
+/// queue is full, which is whenever the writer is ahead of the device. The thread starts
+/// with the first step, so a small file never has one. Elsewhere this does nothing.
+///
+/// It is a hint and nothing reads its result: a call that fails stops the requests, and
+/// the stage's fsync, which [`snarkrs_formats::stage`] still runs on every byte before
+/// the rename, is what writes, waits and reports, exactly as when the kernel's own flusher
+/// got to the pages first.
+struct Writeback {
+    /// End of the last range requested, a multiple of the page size.
+    #[cfg(target_os = "linux")]
+    upto: u64,
+    /// The thread and its queue of `(offset, len)`, or why there is none.
+    #[cfg(target_os = "linux")]
+    worker: Worker,
+}
+
+#[cfg(target_os = "linux")]
+enum Worker {
+    NotStarted,
+    Running(
+        std::sync::mpsc::Sender<(u64, u64)>,
+        std::thread::JoinHandle<()>,
+    ),
+    Stopped,
+}
+
+#[cfg(target_os = "linux")]
+impl Writeback {
+    fn new() -> Self {
+        Self {
+            upto: 0,
+            worker: Worker::NotStarted,
+        }
+    }
+
+    /// `end` bytes of `file` have reached the kernel and all but the last page of them
+    /// are final, apart from a section's length, which is rewritten in place later.
+    fn written(&mut self, file: &File, end: u64) {
+        let end = end & !4095;
+        if end < self.upto + WRITEBACK_STEP {
+            return;
+        }
+        if matches!(self.worker, Worker::NotStarted) {
+            self.worker = Self::start(file).unwrap_or(Worker::Stopped);
+        }
+        if let Worker::Running(queue, _) = &self.worker {
+            if queue.send((self.upto, end - self.upto)).is_err() {
+                self.stop();
+            }
+        }
+        self.upto = end;
+    }
+
+    fn start(file: &File) -> std::io::Result<Worker> {
+        use std::os::fd::AsRawFd;
+        let file = file.try_clone()?;
+        let (queue, ranges) = std::sync::mpsc::channel::<(u64, u64)>();
+        let thread = std::thread::Builder::new()
+            .name("snarkrs-writeback".into())
+            .spawn(move || {
+                for (offset, len) in ranges {
+                    // SAFETY: `sync_file_range` takes a descriptor and three integers, and
+                    // `file` keeps the descriptor open for the call.
+                    let failed = unsafe {
+                        libc::sync_file_range(
+                            file.as_raw_fd(),
+                            offset as libc::off64_t,
+                            len as libc::off64_t,
+                            libc::SYNC_FILE_RANGE_WRITE,
+                        )
+                    } != 0;
+                    if failed {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Worker::Running(queue, thread))
+    }
+
+    /// Wait for the thread to hand over what is queued and close its handle on the file.
+    fn stop(&mut self) {
+        if let Worker::Running(queue, thread) = std::mem::replace(&mut self.worker, Worker::Stopped)
+        {
+            drop(queue);
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Writeback {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Writeback {
+    fn new() -> Self {
+        Self {}
+    }
+
+    fn written(&mut self, _file: &File, _end: u64) {}
+}
+
 /// Run a complete output operation on an exclusively reserved sibling, then rename it.
 ///
 /// The one-destination case of [`staged_all`], with the ceremony's error type. The
@@ -75,6 +191,9 @@ pub struct BinFileWriter {
     open_at: Option<u64>,
     /// Payload bytes written into the open section so far.
     section_len: u64,
+    /// Length of the file so far, counting what `out` still buffers.
+    end: u64,
+    writeback: Writeback,
 }
 
 impl BinFileWriter {
@@ -97,6 +216,8 @@ impl BinFileWriter {
             written: 0,
             open_at: None,
             section_len: 0,
+            end: 12,
+            writeback: Writeback::new(),
         })
     }
 
@@ -114,6 +235,7 @@ impl BinFileWriter {
         self.out.write_all(&0u64.to_le_bytes())?;
         self.open_at = Some(at);
         self.section_len = 0;
+        self.end += 12;
         Ok(())
     }
 
@@ -180,6 +302,8 @@ impl BinFileWriter {
         let file = self.out.get_mut();
         file.seek(SeekFrom::Start(base + len))?;
         self.section_len += len;
+        self.end += len;
+        self.writeback.written(self.out.get_ref(), self.end);
         Ok(())
     }
 
@@ -202,6 +326,10 @@ impl BinFileWriter {
         }
         self.out.write_all(bytes)?;
         self.section_len += bytes.len() as u64;
+        self.end += bytes.len() as u64;
+        let buffered = self.out.buffer().len() as u64;
+        self.writeback
+            .written(self.out.get_ref(), self.end - buffered);
         Ok(())
     }
 
@@ -631,6 +759,49 @@ mod publication_tests {
                 assert!(!out.exists());
             }
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_past_a_writeback_step_holds_the_bytes_written() {
+        let dir = dir("writeback");
+        let out = dir.join("output");
+        let step = 8usize << 20;
+        let body: Vec<u8> = (0..2 * step + step / 2 + 5)
+            .map(|i| (i * 31 >> 3) as u8)
+            .collect();
+        staged(&out, |path| {
+            let mut w = BinFileWriter::create(path, b"test", 1, 2)?;
+            w.start_section(1)?;
+            for piece in body.chunks(777_777) {
+                w.write_bytes(piece)?;
+            }
+            w.end_section()?;
+            #[cfg(target_os = "linux")]
+            assert!((2 * step as u64..=body.len() as u64 + 24).contains(&w.writeback.upto));
+            w.start_section(2)?;
+            w.write_region(body.len() as u64, |region| {
+                let (head, tail) = body.split_at(step + 1);
+                region.write_at(head.len() as u64, tail)?;
+                region.write_at(0, head)
+            })?;
+            w.end_section()?;
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                w.writeback.upto,
+                (2 * (body.len() as u64 + 12) + 12) & !4095
+            );
+            w.finish()
+        })
+        .unwrap();
+        let mut expected = b"test\x01\0\0\0\x02\0\0\0".to_vec();
+        for id in [1u32, 2] {
+            expected.extend_from_slice(&id.to_le_bytes());
+            expected.extend_from_slice(&(body.len() as u64).to_le_bytes());
+            expected.extend_from_slice(&body);
+        }
+        assert!(std::fs::read(&out).unwrap() == expected);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
