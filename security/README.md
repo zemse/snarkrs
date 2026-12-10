@@ -49,6 +49,7 @@ to that tree; the table that follows says what has landed since.
 | 35 | Ad-hoc OS entropy; ceremony RNG and blinders not zeroized | Found since (December audit). Fixed, `8146657` |
 | 36 | Contribute scaled by the secret in variable time | Found since. Fixed: BLS12-381 CPU `241dece`, Metal `ada48ac`, CUDA `61dffbc`; BN254 `cbe4689`; the last single-point products and `1/delta` `a3f7081`; see below for what still follows the secret |
 | 37 | Contribute multiplied unchecked input points by the secret | Found since. Fixed, `84d9510`: every contribute command refuses a point off the curve or outside the subgroup before the secret meets it |
+| 38 | BLS12-381 `zkey verify` accepted L or H points outside the subgroup | Found since. Fixed, `ffd930b`: sections 8 and 9 of the final key are checked once before their sums; BN254 gains an explicit on-curve test |
 
 ## Found since the audit
 
@@ -166,6 +167,26 @@ G2 by the existing 10-combination sweep, at most 2^-130 to miss; BLS12-381 G1 an
 batched 0/1 subset check, 2^-64 a call with a fresh OS seed; bellman's delta points now
 included) and refuse the file with the section and point named, writing no output
 (`tests/secret_input.rs`, both curves, every scaled section, all four commands).
+
+**38. `zkey verify` on BLS12-381 accepted L or H points outside the subgroup.** Present since
+the first BLS12-381 `zkey verify` (`98d0c3f`). A final key whose L (section 8) or H (section 9)
+point is the right point plus a G1 point of order prime to r passed all four verifies (`init`
+and `r1cs`, exact and `--check=random`) at the first, a middle and the last position: section
+8 meets only 32-bit scalars, whose sum tests no base; `bls::msm` sent a section 9 holding such
+a point to the literal sum instead of refusing it; and both checks end in a pairing, which
+cannot see that component. Run, not reasoned: the new test fails on `50007be` with
+every tamper accepted. A proof's `C` then picks up the sum of `w_i * T_i` over the tampered
+wires, and the blinders do not mask it, since they stay in the subgroup. Our checked `prove`
+and `verify` refuse a `C` outside the subgroup, so with this repo such a key only fails to
+prove; a prover without that check emits proofs a pairing-only verifier accepts and that
+reveal private witness values modulo the order of `T` (the G1 cofactor is smooth: 3, 11,
+10177, 859267, 52437899), and a verifier that checks `C` rejects honest proofs. That
+consequence is reasoned, not run. Since `ffd930b` every chunk of sections 8 and 9 goes through
+the batched subgroup check (2^-64 a call with a fresh OS seed) before its sum, and the refusal
+names the section and point (`tests/bls12_381.rs`, both sections, three positions, all four
+verifies). BN254 G1 has prime order, so there is no such gap there, but its L and H decoder
+tested nothing on the curve and an off-curve point was caught only by the ratio check; it now
+gets an explicit on-curve test (`tests/phase2.rs`).
 
 ## What we checked, and how
 
