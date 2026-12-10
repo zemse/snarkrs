@@ -81,6 +81,13 @@ What the floors say, before the tables:
 8. **The EBS volume writes 180 MB/s sustained** (s19's own tails: 429 MB in 2.28 to 2.47
    s). Weakest intrinsic here: the same tails at 208 MB are 0.60 to 0.78 s (270 to 350
    MB/s) while `dd conv=fsync` of those bytes took 1.56 s. The (b) fsync floors use 180.
+   Since measured, and wrong (`3f6bca4`): the gp3 volume is provisioned at 125 MiB/s and
+   sustains 131 MB/s, with a burst bucket of about 125 MiB that drains at 510 to 550 MB/s
+   and refills within a second of idle; (429 MB less the bucket) / 131 MB/s is the 2.27 s
+   tail. The baseline's wait was in the writer's `close`, not the stage's fsync. With
+   writeback started every 8 MiB from a helper thread the stage's fsync is 1.5 to 5 ms in
+   every p19 command, under the (b) floors below, because the last chunk goes out at the
+   burst rate.
 9. Everything is in the page cache and no command is near the RAM limit (peak 2.0 GiB of
    15), so no floor here trades RAM.
 10. Formats, bytes and csHash are fixed: every output equals snarkjs' byte for byte.
