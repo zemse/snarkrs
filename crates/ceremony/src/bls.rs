@@ -1263,7 +1263,12 @@ fn longest_sum<P: BatchCurve>(weights: &mut [usize]) -> usize {
     let top = &weights[..weights.len().min(NAMED_LONGEST)];
     let cost = |at: usize| {
         let most = top[at].max(1);
-        round * most + cut * top[..at].iter().map(|w| (w - 1) / most).sum::<usize>()
+        round * most
+            + cut
+                * top[..at]
+                    .iter()
+                    .map(|w| w.saturating_sub(1) / most)
+                    .sum::<usize>()
     };
     (0..top.len())
         .min_by_key(|&at| cost(at))
@@ -1891,6 +1896,24 @@ mod tests {
         let named = compose_named(slots.all(), failing, scalar, msm).unwrap_err();
         let tasks = compose_tasks(slots.all(), failing, scalar, msm).unwrap_err();
         assert_eq!(named.to_string(), tasks.to_string());
+    }
+
+    /// A slot far longer than its task's others is cut to their length, one a few
+    /// operations longer is not, and empty slots weigh nothing either way.
+    #[test]
+    fn longest_sum_cuts_the_slots_far_past_the_rest() {
+        let longest = |w: &[usize]| longest_sum::<g1::Config>(&mut w.to_vec());
+        assert_eq!(longest(&[]), usize::MAX);
+        assert_eq!(longest(&[0, 0]), 1);
+        assert_eq!(longest(&[2, 0, 2, 0, 0]), 2);
+        let mut task = vec![241; 1000];
+        task[17] = 8000;
+        assert_eq!(longest(&task), 241);
+        task[17] = 243;
+        assert_eq!(longest(&task), 243);
+        task.extend([0; 500]);
+        assert_eq!(longest(&task), 243);
+        assert_eq!(longest_sum::<g2::Config>(&mut task), 243);
     }
 
     #[test]
