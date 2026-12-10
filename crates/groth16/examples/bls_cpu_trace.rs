@@ -4,10 +4,11 @@
 //! `counts` prints per segment the operation counts and bytes moved, no timings: stage 0's
 //! terms (witness 0 and 1 skip the multiply), the three coset transforms, the pointwise
 //! H, and per MSM the GLV entries, window `c`, ranges, and a replay of the batched fill's
-//! scheduling (first touches, affine additions, shared inversions, retries, side madds,
-//! running-sum additions). The replay copies `snarkrs_msm::bls12_381`'s `window_size`,
-//! `ranges`, `signed_digit`, `window_copies` and `BucketFill`'s busy/retry rules, so
-//! re-check it against those when they change. Operation counts are a property of the key
+//! scheduling (first touches, affine additions, shared inversions, retries, side madds or,
+//! on the IFMA fill, entries sent to spare rows, running-sum additions). The replay copies
+//! `snarkrs_msm::bls12_381`'s `window_size`, `ranges`, `signed_digit`, `window_copies` and
+//! `BucketFill`'s busy/retry rules, with the IFMA fill's spare rows where the CPU runs
+//! that one, so re-check it against those when they change. Operation counts are a property of the key
 //! and witness only.
 //!
 //! `segments` times, in `ROUNDS` interleaved rounds (default 11) in rotating order: the
@@ -41,8 +42,11 @@ const RECODE_BITS: usize = 129;
 const MAX_WINDOW: u32 = 16;
 const BATCH: usize = 1024;
 const CHUNK_BUCKET_RATIO: usize = 8;
-/// `snarkrs_ntt::bls12_381`'s fused block.
+/// `snarkrs_ntt::bls12_381`'s fused block, on the scalar passes and on AVX-512 IFMA, and
+/// the wide passes the IFMA transform fuses into one sweep at most (its `GROUP_MAX`).
 const NTT_BLOCK: usize = 1 << 14;
+const NTT_BLOCK_IFMA: usize = 1 << 12;
+const NTT_GROUP_IFMA: u64 = 6;
 
 fn signed_digit(v: u128, w: usize, c: u32) -> i32 {
     let off = w * c as usize;
@@ -84,6 +88,19 @@ fn window_size(m: usize, threads: usize) -> u32 {
     best.0
 }
 
+/// Whether the CPU has AVX-512 IFMA, which the transform and the MSM fill then run on.
+fn ifma_cpu() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512ifma");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// Whether the MSMs take the IFMA fill, as `snarkrs_msm::bls12_381` decides it.
+fn ifma_fill() -> bool {
+    ifma_cpu() && std::env::var_os("G16_BLS_MSM_IFMA").is_none_or(|v| v != "0")
+}
+
 /// What one window over one range does in `BucketFill`, by its scheduling rules only.
 #[derive(Default, Clone, Copy)]
 struct Fill {
@@ -100,6 +117,11 @@ struct Fill {
     /// Retries that found it busy again past the half round allowed to wait another: an
     /// XYZZ madd into a side bucket.
     side_madds: u64,
+    /// The same retries on the IFMA fill: sent to a spare affine row of the bucket, a
+    /// first touch or one more batched addition, both counted above.
+    spilled: u64,
+    /// Spare rows made, each one more batched addition at the end.
+    spare_rows: u64,
     /// Running sum: an XYZZ madd per occupied bucket ...
     sum_madds: u64,
     /// ... and an XYZZ addition per bucket, plus one per side bucket.
@@ -114,17 +136,28 @@ impl Fill {
         self.rounds += o.rounds;
         self.retries += o.retries;
         self.side_madds += o.side_madds;
+        self.spilled += o.spilled;
+        self.spare_rows += o.spare_rows;
         self.sum_madds += o.sum_madds;
         self.sum_adds += o.sum_adds;
     }
 }
 
-fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize, copies: usize) -> Fill {
+fn replay(
+    digits: impl Iterator<Item = usize>,
+    n: usize,
+    batch: usize,
+    copies: usize,
+    ifma: bool,
+) -> Fill {
     let batch = batch.clamp(1, n.max(2) / 2);
     let mut f = Fill::default();
+    // The buckets, then the spare rows as they are made.
     let mut occupied = vec![false; n];
     let mut busy = vec![false; n];
     let mut side = vec![false; n];
+    // Per bucket, its spare rows.
+    let mut spare: Vec<Vec<usize>> = vec![Vec::new(); if ifma { n } else { 0 }];
     let mut pending: Vec<usize> = Vec::with_capacity(batch * 2);
     let mut retry: Vec<usize> = Vec::new();
     let flush = |pending: &mut Vec<usize>, busy: &mut Vec<bool>, f: &mut Fill| {
@@ -144,6 +177,7 @@ fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize, copies: u
                       occupied: &mut Vec<bool>,
                       busy: &mut Vec<bool>,
                       side: &mut Vec<bool>,
+                      spare: &mut Vec<Vec<usize>>,
                       f: &mut Fill| {
         let mut kept = 0;
         retry.retain(|&b| {
@@ -155,6 +189,21 @@ fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize, copies: u
             } else if kept < keep {
                 kept += 1;
                 return true;
+            } else if ifma {
+                f.spilled += 1;
+                // The newest row first, as `Fill::spill` walks them.
+                match spare[b].iter().rev().find(|&&e| !busy[e]) {
+                    Some(&e) => {
+                        busy[e] = true;
+                        pending.push(e);
+                    }
+                    None => {
+                        spare[b].push(occupied.len());
+                        occupied.push(true);
+                        busy.push(false);
+                        f.spare_rows += 1;
+                    }
+                }
             } else {
                 side[b] = true;
                 f.side_madds += 1;
@@ -181,6 +230,7 @@ fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize, copies: u
                     &mut occupied,
                     &mut busy,
                     &mut side,
+                    &mut spare,
                     &mut f,
                 );
             }
@@ -197,6 +247,7 @@ fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize, copies: u
                 &mut occupied,
                 &mut busy,
                 &mut side,
+                &mut spare,
                 &mut f,
             );
         }
@@ -210,11 +261,16 @@ fn replay(digits: impl Iterator<Item = usize>, n: usize, batch: usize, copies: u
             &mut occupied,
             &mut busy,
             &mut side,
+            &mut spare,
             &mut f,
         );
     }
     flush(&mut pending, &mut busy, &mut f);
-    f.sum_madds = occupied.iter().filter(|&&o| o).count() as u64;
+    // `Fill::fold`: a spare row is one addition, a bucket's rows pair up round after round.
+    f.adds += f.spare_rows;
+    let longest = spare.iter().map(|s| s.len()).max().unwrap_or(0);
+    f.rounds += (usize::BITS - longest.leading_zeros()) as u64;
+    f.sum_madds = occupied[..n].iter().filter(|&&o| o).count() as u64;
     f.sum_adds = (n / copies) as u64 + side.iter().filter(|&&s| s).count() as u64;
     f
 }
@@ -268,7 +324,7 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
                 let d = signed_digit(v, w, c);
                 (d != 0).then(|| (d.unsigned_abs() as usize - 1) * copies + (i & (copies - 1)))
             });
-            replay(digits, nb, batch, copies)
+            replay(digits, nb, batch, copies, ifma_fill())
         })
         .collect();
     let mut t = Fill::default();
@@ -310,7 +366,7 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
     );
     println!(
         "    fill: inserts {} (first {} = {:.1}%), affine adds {}, inversion rounds {} \
-         ({:.0} adds/round), retries {}, side madds {}",
+         ({:.0} adds/round), retries {}, side madds {}, sent to spare rows {} ({} rows)",
         t.inserts,
         t.first,
         100.0 * t.first as f64 / t.inserts as f64,
@@ -318,7 +374,9 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
         t.rounds,
         t.adds as f64 / t.rounds.max(1) as f64,
         t.retries,
-        t.side_madds
+        t.side_madds,
+        t.spilled,
+        t.spare_rows
     );
     println!(
         "    running sum: madds {}, xyzz adds {}; combine adds {combine_adds}, Horner dbls {horner_dbl}",
@@ -336,9 +394,9 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
             .join(" ")
     };
     println!(
-        "    by window, low to high, % of inserts: retries [{}], side madds [{}]; top window holds {} bits",
+        "    by window, low to high, % of inserts: retries [{}], side madds or spare rows [{}]; top window holds {} bits",
         bw(|f| f.retries),
-        bw(|f| f.side_madds),
+        bw(|f| f.side_madds + f.spilled),
         RECODE_BITS - (windows - 1) * c as usize
     );
     let scan_bytes = m as u64 * 20;
@@ -403,19 +461,31 @@ fn counts(pk: &ProvingKeyOf<Bls12_381>, w: &[Fr], h: &[Fr]) {
         total_mul,
         (3 * n * 32) >> 20
     );
-    let wide = log.saturating_sub(NTT_BLOCK.trailing_zeros() as u64);
+    // The transform's own choice: IFMA where the CPU has it.
+    let ifma = ifma_cpu();
+    let block = if ifma { NTT_BLOCK_IFMA } else { NTT_BLOCK };
+    let wide = log.saturating_sub(block.trailing_zeros() as u64);
+    // A scalar wide pass is a sweep of its own; the IFMA ones go several to a sweep.
+    let sweeps = if ifma {
+        wide.div_ceil(NTT_GROUP_IFMA)
+    } else {
+        wide
+    };
     println!(
         "segment 1  3 x intt_coset_ntt in parallel (rayon::join), each n/2 log n inverse + n coset + n/2 log n forward butterflies"
     );
     println!(
-        "  per vector: butterflies {}, Fr muls {} (1 a butterfly + n coset), wide passes {} each way \
-         over {} MiB + 1 fused pass in {}-element blocks; traffic ~{} MiB per vector",
+        "  per vector ({}): butterflies {}, Fr muls {} (1 a butterfly + n coset), {} wide passes each way \
+         in {} sweeps over {} MiB + 1 fused sweep in {}-element blocks, {} sweeps in all; traffic ~{} MiB per vector",
+        if ifma { "AVX-512 IFMA" } else { "scalar" },
         n as u64 * log,
         n as u64 * log + n as u64,
         wide,
+        sweeps,
         (n * 32) >> 20,
-        NTT_BLOCK,
-        ((2 * wide + 1) * 2 * n as u64 * 32) >> 20
+        block,
+        2 * sweeps + 1,
+        ((2 * sweeps + 1) * 2 * n as u64 * 32) >> 20
     );
     println!("  total Fr muls {}", 3 * (n as u64 * log + n as u64));
     println!(
