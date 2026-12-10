@@ -14,7 +14,8 @@
 //! - **Windows and point ranges in parallel**: each task fills its own buckets for one
 //!   window over one range and reduces them; the window sums are recombined by Horner.
 //! - **AVX-512 IFMA** on x86_64 where the CPU has it ([`MsmCurve`]): the same fill eight
-//!   entries a vector in radix 2^52, on bases converted once per key, equal bit for bit.
+//!   entries a vector in radix 2^52, on bases converted once per key; the window sums are
+//!   the same points, in another XYZZ form.
 //!
 //! The GLV image of a base is only `[lambda] P` when `P` is in the prime-order subgroup;
 //! keys are checked for that at load (`snarkrs_field::bls12_381::subgroup`). Points at
