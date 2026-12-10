@@ -1014,11 +1014,8 @@ pub(crate) fn window_range<P: IfmaCurve>(
             continue;
         }
         let b = (d.unsigned_abs() as usize - 1) * copies + (i & (copies - 1));
-        if d > 0 {
-            fill.insert(b, k);
-        } else {
-            fill.insert(b, k | NEG);
-        }
+        // The digit's sign bit is `NEG`.
+        fill.insert(b, k | (d as u32 & NEG));
     }
     core::hint::black_box(&dummy);
     fill.running_sum(copies)
@@ -1147,27 +1144,40 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
     }
 
     /// `bucket b += slot k`, negated with [`NEG`], eventually. See `BucketFill::insert`.
+    /// Inlined into the window's loop for the usual case, a bucket that holds a point and
+    /// is not in the round; the other two and the round's end are calls.
+    #[inline(always)]
     fn insert(&mut self, b: usize, k: u32) {
         let state = self.state[b];
-        if state == 0 {
-            self.set(b, k);
-            return;
-        }
-        if state & BUSY != 0 {
-            self.retry.push((b as u32, k));
-            if self.retry.len() >= self.batch {
-                self.flush();
-                self.reschedule(self.batch / 2);
-            }
-            return;
+        if state != OCCUPIED {
+            return self.insert_aside(b, k, state);
         }
         self.state[b] = OCCUPIED | BUSY;
         self.pend_b.push(b as u32);
         self.pend_k.push(k);
         if self.pend_b.len() >= self.batch {
-            self.flush();
-            self.reschedule(self.batch / 2);
+            self.round();
         }
+    }
+
+    /// [`insert`](Fill::insert) into an empty bucket or one in the round.
+    #[inline(never)]
+    fn insert_aside(&mut self, b: usize, k: u32, state: u8) {
+        if state == 0 {
+            self.set(b, k);
+            return;
+        }
+        self.retry.push((b as u32, k));
+        if self.retry.len() >= self.batch {
+            self.round();
+        }
+    }
+
+    /// The round's additions, then the retries into the next one.
+    #[inline(never)]
+    fn round(&mut self) {
+        self.flush();
+        self.reschedule(self.batch / 2);
     }
 
     /// `BucketFill::reschedule`: the first `keep` retries that find their bucket busy again
