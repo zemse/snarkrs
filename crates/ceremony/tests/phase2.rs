@@ -908,6 +908,18 @@ const TAMPERS: &[Tamper] = &[
         random: "H section does not match",
     },
     Tamper {
+        what: "L, a point off the curve",
+        edit: |b, t| off_curve(b, t, 8, 64),
+        expect: "L section does not match: point",
+        random: "L section does not match: point",
+    },
+    Tamper {
+        what: "H, a point off the curve",
+        edit: |b, t| off_curve(b, t, 9, 64),
+        expect: "H section does not match: point",
+        random: "H section does not match: point",
+    },
+    Tamper {
         what: "csHash",
         edit: |b, t| b[body(t, 10).0] ^= 1,
         expect: "inconsistent transcript",

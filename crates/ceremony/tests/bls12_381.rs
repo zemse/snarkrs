@@ -40,6 +40,7 @@ use snarkrs_ceremony::write::BinFileWriter;
 use snarkrs_ceremony::wtns_check::wtns_check_of;
 use snarkrs_ceremony::{
     bellman, challenge, phase1, prepare, setup, CeremonyCurve, CeremonyError, ContributionParams,
+    Group, G1,
 };
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::CurveId;
@@ -771,5 +772,123 @@ fn exact_power_setup_matches_snarkjs() {
             .unwrap_or_else(|e| panic!("zkey verify ({check:?}, {spill:?}): {e}"));
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A G1 point of order prime to `r`: a curve point outside the subgroup, times `r`. Added
+/// to a point of the subgroup it changes nothing a pairing sees.
+fn cofactor_point() -> snarkrs_field::bls12_381::G1Affine {
+    use snarkrs_field::bls12_381::{Fq, Fr, G1Affine};
+    use snarkrs_field::{AffineRepr, CurveGroup, One, PrimeField};
+    let mut x = Fq::one();
+    loop {
+        if let Some(p) = G1Affine::get_point_from_x_unchecked(x, false) {
+            let t = p.mul_bigint(Fr::MODULUS).into_affine();
+            if !t.infinity {
+                assert!(t.is_on_curve() && !t.is_in_correct_subgroup_assuming_on_curve());
+                return t;
+            }
+        }
+        x += Fq::one();
+    }
+}
+
+/// `zkey verify` refuses a final key whose L (section 8) or H (section 9) holds a point
+/// outside the order-r subgroup, in both forms and under both checks. The point is the
+/// right one plus a point of order prime to `r`, which the two sections' ratio checks
+/// cannot see: a pairing is blind to that part, and section 8 only meets 32-bit scalars,
+/// which take no endomorphism and so no subgroup check on the way to the sum.
+#[test]
+fn zkey_verify_refuses_an_l_or_h_point_outside_the_subgroup() {
+    use snarkrs_field::CurveGroup;
+    let test = "zkey_verify_refuses_an_l_or_h_point_outside_the_subgroup";
+    let ptau =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ptau/bls12381_local_18.ptau");
+    if !resources::complete_files(ptau.parent().unwrap(), &["bls12381_local_18.ptau"], test) {
+        return;
+    }
+    let Some(circuit) = circuit(test, "js_1x1_d8") else {
+        return;
+    };
+    let dir = scratch("subgroup-l-h");
+    let f = |name: &str| dir.join(name);
+    let r1cs = circuit.join("circuit.r1cs");
+    let msm = C::cpu_msm();
+    let msm = msm.as_ref();
+    setup::setup_of::<C>(&r1cs, &ptau, &f("init.zkey"), msm).unwrap();
+    contribute::contribute_with_of::<C>(
+        &f("init.zkey"),
+        &f("z1.zkey"),
+        Some("snarkrs"),
+        rng_from_entropy_with(&os_bytes(), "zkey entropy"),
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+    contribute::beacon_of::<C>(
+        &f("z1.zkey"),
+        &f("final.zkey"),
+        Some("beacon"),
+        &beacon_bytes(),
+        10,
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+    let verify_all = |key: &Path| {
+        let mut out = Vec::new();
+        for check in [Check::Exact, Check::Random] {
+            out.push((
+                format!("init, {}", check.name()),
+                contribute::verify_from_init_with_of::<C>(&f("init.zkey"), &ptau, key, msm, check),
+            ));
+            out.push((
+                format!("r1cs, {}", check.name()),
+                contribute::verify_from_r1cs_with_of::<C>(&r1cs, &ptau, key, msm, msm, check),
+            ));
+        }
+        out
+    };
+    for (form, verdict) in verify_all(&f("final.zkey")) {
+        verdict.unwrap_or_else(|e| panic!("the untouched key, {form}: {e}"));
+    }
+
+    let pristine = std::fs::read(f("final.zkey")).unwrap();
+    let sections: Vec<(u32, usize, usize)> = {
+        let file = snarkrs_formats::binfile::BinFile::open(&f("final.zkey"), b"zkey", 2).unwrap();
+        file.sections()
+            .iter()
+            .map(|s| (s.id, s.start, s.len))
+            .collect()
+    };
+    let sg1 = C::SG1;
+    let t = cofactor_point();
+    let mut wrong = Vec::new();
+    for (id, what) in [(8u32, "L"), (9, "H")] {
+        let &(_, start, len) = sections.iter().find(|s| s.0 == id).unwrap();
+        let points = len / sg1;
+        // The first, one inside and the last, so no chunk's edge hides one.
+        for at in [0, points / 2, points - 1] {
+            let mut bytes = pristine.clone();
+            let slot = &mut bytes[start + at * sg1..][..sg1];
+            let p = <G1 as Group<C>>::decode_lem(slot).unwrap();
+            let moved = (p + t).into_affine();
+            assert!(moved.is_on_curve() && !moved.is_in_correct_subgroup_assuming_on_curve());
+            <G1 as Group<C>>::encode_lem(&moved, slot);
+            std::fs::write(f("bad.zkey"), &bytes).unwrap();
+            let want = format!(
+                "{what} section does not match: point {at} is off the curve or outside the \
+                 order-r subgroup"
+            );
+            for (form, verdict) in verify_all(&f("bad.zkey")) {
+                match verdict {
+                    Ok(_) => wrong.push(format!("{what} point {at}, {form}: accepted")),
+                    Err(e) if !e.to_string().contains(&want) => {
+                        wrong.push(format!("{what} point {at}, {form}: {e}"))
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let _ = std::fs::remove_dir_all(&dir);
 }

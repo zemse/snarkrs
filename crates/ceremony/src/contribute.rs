@@ -1167,9 +1167,13 @@ impl<C: CeremonyCurve> LStream<'_, '_, C> {
         };
         self.at += len;
         let scalars = l_scalars::<C::ScalarField>(self.rng, init.len());
+        let at = (self.at - len) / C::SG1;
         let added = decode_g1::<C>(fin)
             .map_err(CeremonyError::from)
-            .and_then(|fin| self.sums.add(init, &fin, &scalars, self.msm));
+            .and_then(|fin| {
+                in_group::<C>(&fin, "L", at)?;
+                self.sums.add(init, &fin, &scalars, self.msm)
+            });
         if let Err(e) = added {
             self.failed = Some(e);
         }
@@ -1598,14 +1602,37 @@ fn check_l_section<C: CeremonyCurve>(
     }
     let sg1 = C::SG1;
     let mut sums = RatioSums::<C>::default();
-    for (init, fin) in init_body
+    for (k, (init, fin)) in init_body
         .chunks(CHECK_CHUNK * sg1)
         .zip(final_body.chunks(CHECK_CHUNK * sg1))
+        .enumerate()
     {
         let scalars = l_scalars::<C::ScalarField>(rng, init.len() / sg1);
-        sums.add(&decode_g1::<C>(init)?, &decode_g1::<C>(fin)?, &scalars, msm)?;
+        let (init, fin) = (decode_g1::<C>(init)?, decode_g1::<C>(fin)?);
+        in_group::<C>(&fin, "L", k * CHECK_CHUNK)?;
+        sums.add(&init, &fin, &scalars, msm)?;
     }
     sums.check(delta_g2, init_delta_g2)
+}
+
+/// Refuse `points`, which start at point `at` of the final key's section `what`, unless
+/// every one is on the curve and in the order-r subgroup. The L and H checks end in a
+/// pairing, which is blind to a component of order prime to `r`, and the L check's 32-bit
+/// scalars reach the sum without any test of their bases, so nothing after this sees such
+/// a point. The decoder tests neither.
+fn in_group<C: CeremonyCurve>(
+    points: &[C::G1Affine],
+    what: &str,
+    at: usize,
+) -> Result<(), CeremonyError> {
+    match C::first_unsafe_g1(points) {
+        None => Ok(()),
+        Some(i) => Err(fail(format!(
+            "{what} section does not match: point {} is off the curve or outside the order-r \
+             subgroup",
+            at + i
+        ))),
+    }
 }
 
 /// `n` of the L check's scalars. 32 bits each, as snarkjs uses (`getRandomBytes(4*n)`):
@@ -1749,8 +1776,14 @@ fn check_h_section<C: CeremonyCurve>(
         return Err(fail("invalid H section size"));
     }
     let mut r2 = C::G1::zero();
-    for (h, s) in h_body.chunks(chunk * sg1).zip(shifted.chunks(chunk)) {
-        r2 += C::msm_g1(msm, &decode_g1::<C>(h)?, s)?;
+    for (k, (h, s)) in h_body
+        .chunks(chunk * sg1)
+        .zip(shifted.chunks(chunk))
+        .enumerate()
+    {
+        let h = decode_g1::<C>(h)?;
+        in_group::<C>(&h, "H", k * chunk)?;
+        r2 += C::msm_g1(msm, &h, s)?;
     }
     if !same_ratio_of::<C>(
         &r1.into_affine(),
