@@ -1216,7 +1216,370 @@ const TERMS_PER_SUM: usize = 16;
 /// each thread. An engine with a [`BlsMsmBackend::batch_terms`] gets the tasks' terms together,
 /// that many or more a call: the tasks of a batch are gathered side by side, the batch goes
 /// out as one call, and its sums come back to the tasks.
+///
+/// Where the CPU's ladders share a base's table ([`batch::mul_sums_of_shares`]) and no
+/// engine asks for the terms, the slots go to [`compose_named`] instead. `base` must then
+/// give one point for a tag and an index, whatever the term's coefficient.
 pub fn compose<P, B, S>(
+    slots: SlotRange<'_>,
+    base: B,
+    scalar: S,
+    msm: &dyn BlsMsmBackend,
+) -> Result<Vec<Affine<P>>, CeremonyError>
+where
+    P: BlsAccelGroup,
+    B: Fn(&PointTerm) -> Result<Affine<P>, CeremonyError> + Sync,
+    S: Fn(&PointTerm) -> Result<Fr, CeremonyError> + Sync,
+{
+    if msm.batch_terms() == 0 && msm.min_points() == usize::MAX && batch::mul_sums_of_shares() {
+        return compose_named(slots, base, scalar, msm);
+    }
+    compose_tasks(slots, base, scalar, msm)
+}
+
+/// Slots per rayon task in [`compose_named`], and the G1 terms a task stops at before
+/// that: a task's tables are 2 KiB a base at the narrowest window, and a G2 base's four
+/// times that, so G2 stops at a quarter of the terms.
+const NAMED_SLOTS_PER_TASK: usize = 1024;
+const NAMED_TERMS_PER_TASK: usize = 16384;
+
+/// Slots of a task of [`compose_named`] that may be cut into several sums.
+const NAMED_LONGEST: usize = 256;
+
+/// The operations a sum of a task may run to, given its slots' (`weights`, reordered): a
+/// longer slot is cut into sums of that many.
+///
+/// The task's ladders run in lockstep for as many rounds as the longest has operations,
+/// and every round is one field inversion, which costs what about 48 G1 lane operations
+/// do, or 20 of G2's, however few ladders are still running. Cutting a slot in two costs
+/// the second sum's doublings instead. The length that makes the two together cheapest is
+/// one of the [`NAMED_LONGEST`] longest slots' own.
+fn longest_sum<P: BatchCurve>(weights: &mut [usize]) -> usize {
+    let (round, cut) = match P::DIMS {
+        2 => (48, 127),
+        _ => (20, 63),
+    };
+    weights.sort_unstable_by(|a, b| b.cmp(a));
+    let top = &weights[..weights.len().min(NAMED_LONGEST)];
+    let cost = |at: usize| {
+        let most = top[at].max(1);
+        round * most + cut * top[..at].iter().map(|w| (w - 1) / most).sum::<usize>()
+    };
+    (0..top.len())
+        .min_by_key(|&at| cost(at))
+        .map_or(usize::MAX, |at| top[at].max(1))
+}
+
+/// The lowest failing slot's error, as [`compose`] returns it.
+struct FirstError(std::sync::Mutex<Option<(usize, CeremonyError)>>);
+
+impl FirstError {
+    fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    fn fail(&self, i: usize, e: CeremonyError) {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.as_ref().is_none_or(|(j, _)| i < *j) {
+            *slot = Some((i, e));
+        }
+    }
+
+    fn take(self) -> Result<(), CeremonyError> {
+        match self.0.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A task's terms of one coefficient in one slot, each group one term on the sum of its
+/// bases: `k P + k Q - k R` is `k (P + Q - R)`. A linear combination that enters several
+/// products (an S-box's `x x` and `x^4 x`) gives each of its signals its coefficient on a
+/// base for each, two terms in B1 and B2 and three in C on circomlib's Poseidon, and the
+/// signals of one combination all ask for the same sum of bases, which is made once a task.
+#[derive(Default)]
+struct Merged {
+    /// The groups met so far, by their bases in order ([`Self::NEG`] set on one taken with
+    /// the opposite sign to the first).
+    ids: std::collections::HashMap<Vec<u32>, u32>,
+    /// The groups as sums of unit terms for [`batch::mul_sums_of_in`].
+    which: Vec<u32>,
+    neg: Vec<bool>,
+    ends: Vec<usize>,
+    keyed: Vec<([u64; 4], u32)>,
+    group: Vec<u32>,
+}
+
+impl Merged {
+    /// On a term's base: the group of that number, a base of its own once the task's
+    /// groups are summed. On a group's member: the opposite sign to its first.
+    const NEG: u32 = 1 << 31;
+    const GROUP: u32 = 1 << 31;
+
+    /// Merges the terms from `start` on, one slot's, in place.
+    fn slot(&mut self, which: &mut Vec<u32>, scalars: &mut Vec<Fr>, start: usize) {
+        let minus_one = -Fr::one();
+        self.keyed.clear();
+        for (u, k) in scalars.iter().enumerate().skip(start) {
+            if !k.is_one() && *k != minus_one {
+                // The Montgomery form is as unique as the value: `k` and `-k` under one key.
+                self.keyed.push((k.0 .0.min((-*k).0 .0), u as u32));
+            }
+        }
+        self.keyed.sort_unstable();
+        if self.keyed.windows(2).all(|w| w[0].0 != w[1].0) {
+            return;
+        }
+        let mut at = 0;
+        while at < self.keyed.len() {
+            let run = self.keyed[at..]
+                .iter()
+                .take_while(|x| x.0 == self.keyed[at].0)
+                .count();
+            if run > 1 {
+                // By base, the first one's coefficient the group's.
+                let members = &mut self.keyed[at..at + run];
+                members.sort_unstable_by_key(|&(_, u)| which[u as usize]);
+                let first = members[0].1 as usize;
+                let k = scalars[first];
+                self.group.clear();
+                self.group.extend(members.iter().map(|&(_, u)| {
+                    let neg = scalars[u as usize] != k;
+                    which[u as usize] | if neg { Self::NEG } else { 0 }
+                }));
+                // Zeroed, a term is dropped below.
+                for &(_, u) in &members[1..] {
+                    scalars[u as usize] = Fr::zero();
+                }
+                let next = self.ids.len() as u32;
+                let id = *self.ids.entry(self.group.clone()).or_insert_with(|| {
+                    for &t in &self.group {
+                        self.which.push(t & !Self::NEG);
+                        self.neg.push(t & Self::NEG != 0);
+                    }
+                    self.ends.push(self.which.len());
+                    next
+                });
+                which[first] = Self::GROUP | id;
+            }
+            at += run;
+        }
+        let mut to = start;
+        for u in start..which.len() {
+            if !scalars[u].is_zero() {
+                (which[to], scalars[to]) = (which[u], scalars[u]);
+                to += 1;
+            }
+        }
+        which.truncate(to);
+        scalars.truncate(to);
+    }
+
+    /// The groups' sums as bases after `bases`, and the terms on a group renamed to them. A
+    /// group that sums to the identity takes its terms with it.
+    fn finish<P: BlsAccelGroup>(
+        self,
+        bases: &mut Vec<[P::F; 2]>,
+        which: &mut [u32],
+        scalars: &mut [Fr],
+    ) {
+        if self.ends.is_empty() {
+            return;
+        }
+        let one = Fr::one();
+        let units: Vec<Fr> = self
+            .neg
+            .iter()
+            .map(|&neg| if neg { -one } else { one })
+            .collect();
+        let mut sums = vec![None; self.ends.len()];
+        P::with_state(|st| {
+            batch::mul_sums_of_in::<P>(st, bases, &self.which, &units, &self.ends, &mut sums)
+        });
+        let first = bases.len() as u32;
+        for (t, k) in which.iter_mut().zip(scalars) {
+            if *t & Self::GROUP != 0 {
+                let id = *t & !Self::GROUP;
+                match sums[id as usize] {
+                    Some(_) => *t = first + id,
+                    None => (*t, *k) = (0, Fr::zero()),
+                }
+            }
+        }
+        // An identity keeps its place under any finite point: no term names it.
+        let any = bases[0];
+        bases.extend(sums.into_iter().map(|p| p.unwrap_or(any)));
+    }
+}
+
+/// [`compose`] on [`batch::mul_sums_of_in`]: a slot under [`MULTIEXP_MIN_TERMS`] is one
+/// sum, its terms of coefficient 1 or -1 additions in the same ladder and its terms of one
+/// coefficient one term ([`Merged`]), and it comes out affine.
+///
+/// A task is [`NAMED_SLOTS_PER_TASK`] consecutive slots, or the ones [`NAMED_TERMS_PER_TASK`]
+/// terms fill: a constraint's base is in the slots of its signals, declared near each
+/// other, so its terms mostly fall in one task and share its table there. The ladders of a
+/// task run in lockstep, longest first, so a slot much longer than the rest is cut into
+/// several sums ([`longest_sum`]), which are added up after.
+fn compose_named<P, B, S>(
+    slots: SlotRange<'_>,
+    base: B,
+    scalar: S,
+    msm: &dyn BlsMsmBackend,
+) -> Result<Vec<Affine<P>>, CeremonyError>
+where
+    P: BlsAccelGroup,
+    B: Fn(&PointTerm) -> Result<Affine<P>, CeremonyError> + Sync,
+    S: Fn(&PointTerm) -> Result<Fr, CeremonyError> + Sync,
+{
+    let first_err = FirstError::new();
+    let minus_one = -Fr::one();
+    let task_terms = NAMED_TERMS_PER_TASK * 96 / (P::DIMS * std::mem::size_of::<P::F>());
+    let mut out = vec![Affine::<P>::identity(); slots.len()];
+    let mut parts = Vec::new();
+    let mut rest = out.as_mut_slice();
+    let (mut from, mut terms) = (0, 0);
+    for (i, slot) in slots.iter().enumerate() {
+        if slot.len() < MULTIEXP_MIN_TERMS {
+            terms += slot.len();
+        }
+        if i + 1 - from >= NAMED_SLOTS_PER_TASK || terms >= task_terms || i + 1 == slots.len() {
+            let (head, tail) = rest.split_at_mut(i + 1 - from);
+            parts.push((from..i + 1, head));
+            rest = tail;
+            (from, terms) = (i + 1, 0);
+        }
+    }
+    // An addition for a coefficient of 1 or -1, and about forty for any other.
+    let ops = |k: &Fr| if k.is_one() || *k == minus_one { 1 } else { 40 };
+    parts.into_par_iter().for_each(|(range, out)| {
+        let mut ids = std::collections::HashMap::<u32, u32>::new();
+        let mut bases = Vec::new();
+        let (mut which, mut scalars) = (Vec::new(), Vec::new());
+        let mut ends = Vec::with_capacity(range.len());
+        let mut merged = Merged::default();
+        for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
+            let i = range.start + k;
+            if slot.len() >= MULTIEXP_MIN_TERMS {
+                let mut p = Vec::with_capacity(slot.len());
+                let mut s = Vec::with_capacity(slot.len());
+                let gathered = slot.iter().try_for_each(|term| {
+                    p.push(base(term)?);
+                    s.push(scalar(term)?);
+                    Ok::<_, CeremonyError>(())
+                });
+                match gathered.and_then(|()| Ok(multiexp(msm, &p, &s)?)) {
+                    Ok(sum) => out[k] = sum.into(),
+                    Err(e) => first_err.fail(i, e),
+                }
+                ends.push(which.len());
+                continue;
+            }
+            let start = which.len();
+            let gathered = slot.iter().try_for_each(|term| {
+                let key = (term.tag() as u32) << 30 | term.index();
+                let t = match ids.get(&key) {
+                    Some(&t) => t,
+                    None => {
+                        let q = base(term)?;
+                        // The identity takes no table: every term of it is dropped.
+                        let t = if q.infinity {
+                            u32::MAX
+                        } else {
+                            bases.push(P::raw_xy(&q));
+                            bases.len() as u32 - 1
+                        };
+                        ids.insert(key, t);
+                        t
+                    }
+                };
+                let s = scalar(term)?;
+                if t != u32::MAX && !s.is_zero() {
+                    which.push(t);
+                    scalars.push(s);
+                }
+                Ok::<_, CeremonyError>(())
+            });
+            if let Err(e) = gathered {
+                first_err.fail(i, e);
+                which.truncate(start);
+                scalars.truncate(start);
+            }
+            if which.len() == start + 1 && ops(&scalars[start]) == 1 {
+                // One unit term is its base.
+                let [x, y] = bases[which[start] as usize];
+                let y = if scalars[start].is_one() { y } else { y.neg() };
+                out[k] = P::affine(Some([x, y]));
+                which.truncate(start);
+                scalars.truncate(start);
+            }
+            merged.slot(&mut which, &mut scalars, start);
+            ends.push(which.len());
+        }
+        merged.finish::<P>(&mut bases, &mut which, &mut scalars);
+
+        // The sums: a slot each, a long one several.
+        let weigh = |r: Range<usize>| scalars[r].iter().map(ops).sum::<usize>();
+        let mut weights: Vec<usize> = (0..ends.len())
+            .map(|k| weigh(if k == 0 { 0 } else { ends[k - 1] }..ends[k]))
+            .collect();
+        let most = longest_sum::<P>(&mut weights);
+        let mut sum_ends = Vec::with_capacity(ends.len());
+        // Per slot with a term: its place in the task, and its sums.
+        let mut owners = Vec::with_capacity(ends.len());
+        let mut start = 0;
+        for (k, &end) in ends.iter().enumerate() {
+            let slot = start..end;
+            start = end;
+            if slot.is_empty() {
+                continue;
+            }
+            let first = sum_ends.len();
+            let mut weight = 0;
+            for u in slot.clone() {
+                weight += ops(&scalars[u]);
+                if weight >= most && u + 1 < slot.end {
+                    sum_ends.push(u + 1);
+                    weight = 0;
+                }
+            }
+            sum_ends.push(slot.end);
+            owners.push((k, first..sum_ends.len()));
+        }
+        let mut sums = vec![None; sum_ends.len()];
+        P::with_state(|st| {
+            batch::mul_sums_of_in::<P>(st, &bases, &which, &scalars, &sum_ends, &mut sums)
+        });
+        // A slot cut into several sums is their sum.
+        let (mut parts, mut part_ends, mut cut_slots) = (Vec::new(), Vec::new(), Vec::new());
+        for (k, of) in owners {
+            if of.len() == 1 {
+                out[k] = P::affine(sums[of.start]);
+                continue;
+            }
+            parts.extend(sums[of].iter().flatten().copied());
+            part_ends.push(parts.len());
+            cut_slots.push(k);
+        }
+        if !cut_slots.is_empty() {
+            let which: Vec<u32> = (0..parts.len() as u32).collect();
+            let units = vec![Fr::one(); parts.len()];
+            let mut joined = vec![None; cut_slots.len()];
+            P::with_state(|st| {
+                batch::mul_sums_of_in::<P>(st, &parts, &which, &units, &part_ends, &mut joined)
+            });
+            for (k, sum) in cut_slots.into_iter().zip(joined) {
+                out[k] = P::affine(sum);
+            }
+        }
+    });
+    first_err.take()?;
+    Ok(out)
+}
+
+/// [`compose`] in tasks of consecutive slots, for [`BlsMsmBackend::mul_sums_g1`].
+fn compose_tasks<P, B, S>(
     slots: SlotRange<'_>,
     base: B,
     scalar: S,
@@ -1413,6 +1776,135 @@ mod tests {
         // A CPU a third as fast takes about a quarter: everything below the top two.
         assert_eq!(cpu_blocks(20, 1 << 10, 333), 19);
         assert!(cpu_blocks(20, 1 << 10, 50) < 19);
+    }
+
+    /// [`compose_named`] and [`compose_tasks`] against the literal sums: empty slots,
+    /// slots of one term, of units alone, of a base twice, of the identity, a slot for the
+    /// multiexp, zero coefficients, a coefficient on several terms of a slot with either
+    /// sign, and bases shared by slots near and far.
+    fn composes<P: BlsAccelGroup>(n: usize, seed: u64) {
+        use crate::setup::{BaseTag, Slots};
+        use ark_ff::UniformRand;
+        use rand_chacha::rand_core::{RngCore, SeedableRng};
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
+        let g = Projective::<P>::generator() * Fr::rand(&mut rng);
+        let tags = [BaseTag::TauG1, BaseTag::AlphaTauG1, BaseTag::BetaTauG1];
+        let points = 64;
+        let table: Vec<Affine<P>> = Projective::normalize_batch(
+            &(0..3 * points)
+                .map(|i| g * Fr::from(if i == 5 { 0 } else { i as u64 + 2 }))
+                .collect::<Vec<_>>(),
+        );
+        let mut coefs = vec![Fr::zero(), -Fr::one(), Fr::from(77u64)];
+        coefs.extend((0..40).map(|_| Fr::rand(&mut rng)));
+        coefs[9] = -coefs[8];
+        let mut pick = |m: usize| (rng.next_u32() as usize) % m;
+        let mut term = |near: usize| {
+            let index = if pick(3) == 0 {
+                pick(points)
+            } else {
+                (near + pick(4)) % points
+            };
+            let coef = match pick(8) {
+                0 => None,
+                1 => Some(1),
+                2 => Some(pick(3) as u64),
+                _ => Some(3 + pick(40) as u64),
+            };
+            PointTerm::new(tags[pick(3)], index as u32, coef)
+        };
+        let lists: Vec<Vec<PointTerm>> = (0..n)
+            .map(|i| {
+                let len = match i % 11 {
+                    0 => 0,
+                    1 | 2 => 1,
+                    3 => 2,
+                    7 if i % 77 == 7 => MULTIEXP_MIN_TERMS + 3,
+                    8 => 40,
+                    _ => 3 + i % 6,
+                };
+                let mut list: Vec<PointTerm> = (0..len).map(|_| term(i)).collect();
+                match i % 13 {
+                    // A base twice under one coefficient, and under opposite ones.
+                    4 if len > 1 => list[1] = list[0],
+                    5 if len > 1 => {
+                        list[0] = PointTerm::new(BaseTag::TauG1, 9, None);
+                        list[1] = PointTerm::new(BaseTag::TauG1, 9, Some(1));
+                    }
+                    6 => list.iter_mut().for_each(|t| {
+                        *t = PointTerm::new(t.tag(), t.index(), None);
+                    }),
+                    // One coefficient on three bases, one of them negated, and on one
+                    // base twice with opposite signs.
+                    7 if len > 3 => {
+                        for (j, k) in [8, 9, 8].into_iter().enumerate() {
+                            list[j] = PointTerm::new(list[j].tag(), list[j].index(), Some(k));
+                        }
+                    }
+                    8 if len > 1 => {
+                        list[0] = PointTerm::new(BaseTag::BetaTauG1, 11, Some(8));
+                        list[1] = PointTerm::new(BaseTag::BetaTauG1, 11, Some(9));
+                    }
+                    _ => {}
+                }
+                list
+            })
+            .collect();
+        let slots = Slots::from_lists(&lists);
+        let base = |t: &PointTerm| {
+            let tag = tags.iter().position(|&x| x == t.tag()).expect("a G1 tag");
+            Ok(table[tag * points + t.index() as usize])
+        };
+        let scalar = |t: &PointTerm| Ok(t.coef_ptr().map_or(Fr::one(), |p| coefs[p as usize]));
+        let want: Vec<Affine<P>> = Projective::normalize_batch(
+            &lists
+                .iter()
+                .map(|list| {
+                    list.iter()
+                        .map(|t| base(t).unwrap() * scalar(t).unwrap())
+                        .sum::<Projective<P>>()
+                })
+                .collect::<Vec<_>>(),
+        );
+        let msm = &BlsCeremony;
+        assert_eq!(compose_named(slots.all(), base, scalar, msm).unwrap(), want);
+        assert_eq!(compose_tasks(slots.all(), base, scalar, msm).unwrap(), want);
+        assert_eq!(compose(slots.all(), base, scalar, msm).unwrap(), want);
+        // A range of the slots, and the lowest failing slot's error from either path.
+        let some = slots.range(n / 3..n / 2);
+        assert_eq!(
+            compose_named(some, base, scalar, msm).unwrap(),
+            want[n / 3..n / 2]
+        );
+        let bad_at = |slot: usize| {
+            let first = lists[slot][0];
+            move |t: &PointTerm| {
+                if *t == first {
+                    return Err(CeremonyError::malformed(S_TAU_G1, format!("slot {slot}")));
+                }
+                base(t)
+            }
+        };
+        let (low, high) = (n / 2 + 1, n - 2);
+        assert!(!lists[low].is_empty() && !lists[high].is_empty());
+        let failing = |t: &PointTerm| bad_at(low)(t).and_then(|_| bad_at(high)(t));
+        let named = compose_named(slots.all(), failing, scalar, msm).unwrap_err();
+        let tasks = compose_tasks(slots.all(), failing, scalar, msm).unwrap_err();
+        assert_eq!(named.to_string(), tasks.to_string());
+    }
+
+    #[test]
+    fn compose_named_matches_the_literal_sums_g1() {
+        for (n, seed) in [(12, 1), (300, 2), (5000, 3)] {
+            composes::<g1::Config>(n, seed);
+        }
+    }
+
+    #[test]
+    fn compose_named_matches_the_literal_sums_g2() {
+        for (n, seed) in [(12, 4), (600, 5)] {
+            composes::<g2::Config>(n, seed);
+        }
     }
 
     /// Against the plain-arkworks transform at every size up to 2^9 on G1 and 2^6 on G2,
