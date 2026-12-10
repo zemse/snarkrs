@@ -34,7 +34,7 @@
 
 use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::point::GLV_LAMBDA;
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFr, FQ_MOD};
+use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFr, FQ_MOD, FR_MOD};
 use snarkrs_field::bls12_381::Fr;
 
 use super::{
@@ -368,6 +368,62 @@ pub fn scale_secret_in<P: BatchCurve>(
     work
 }
 
+/// `a b` by one Montgomery product on the raw limbs, whose reduction is a masked
+/// subtraction (`cmov` or `csel` in the assembly kernels, a blend in the portable one).
+/// ark's own product ends on a compare and branch against the modulus.
+#[inline]
+pub fn fr_mul(a: &Fr, b: &Fr) -> Fr {
+    RawFr::from_fr(a).mul(RawFr::from_fr(b)).to_fr()
+}
+
+/// `base^exp` by [`fr_mul`], for a secret base. The exponent is public: which products
+/// run follows its bits and nothing else.
+pub fn fr_pow(base: &Fr, exp: &[u64]) -> Fr {
+    let mut r = RawFr::ONE;
+    let b = RawFr::from_fr(base);
+    for i in (0..exp.len() * 64).rev() {
+        r = r.mul(r);
+        if exp[i / 64] >> (i % 64) & 1 == 1 {
+            r = r.mul(b);
+        }
+    }
+    r.to_fr()
+}
+
+/// `1 / x` for a secret nonzero `x`, as `x^(r - 2)` by [`fr_pow`]: the same products for
+/// every `x`, where ark's inverse is a binary GCD whose steps follow the value. Zero
+/// comes back as zero.
+pub fn fr_inv(x: &Fr) -> Fr {
+    let mut e = FR_MOD;
+    e[0] -= 2;
+    fr_pow(x, &e)
+}
+
+/// Points per task of [`scale_secret`], which is also the batch its ladders share an
+/// inversion across.
+const SECRET_TASK: usize = 1024;
+
+/// `P_i *= first * inc^i` in place for secret `first` and `inc`, every point in the
+/// prime-order subgroup: [`scale_secret_in`] over the pool, the scalars by [`fr_mul`].
+pub fn scale_secret_powers<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
+    use rayon::prelude::*;
+    points
+        .par_chunks_mut(SECRET_TASK)
+        .enumerate()
+        .for_each_init(BatchState::default, |st, (k, chunk)| {
+            let mut t = fr_mul(&first, &fr_pow(&inc, &[(k * SECRET_TASK) as u64]));
+            let mut scalars: Vec<Fr> = (0..chunk.len())
+                .map(|_| {
+                    let s = t;
+                    t = fr_mul(&t, &inc);
+                    s
+                })
+                .collect();
+            scale_secret_in(st, chunk, &scalars);
+            scalars.fill(Fr::from(0u64));
+        });
+}
+
 /// Entry `x & 127` of the eight at `tab`, negated when bit 7 of `x` is set.
 #[inline(always)]
 fn lookup<F: BlsField>(tab: &[[F; 2]], x: u8) -> [F; 2] {
@@ -692,6 +748,33 @@ mod tests {
         }
         run::<g1::Config>();
         run::<g2::Config>();
+    }
+
+    /// The raw scalar products against ark's, and the pooled scale against the batch.
+    #[test]
+    fn scalars_match_ark() {
+        let mut rng = StdRng::seed_from_u64(44);
+        for i in 0..200u64 {
+            let (a, b) = (Fr::rand(&mut rng), Fr::rand(&mut rng));
+            assert_eq!(fr_mul(&a, &b), a * b);
+            assert_eq!(fr_pow(&a, &[i * 977]), a.pow([i * 977]));
+            assert_eq!(fr_inv(&a), a.inverse().unwrap());
+        }
+        assert_eq!(fr_inv(&Fr::zero()), Fr::zero());
+        assert_eq!(fr_pow(&Fr::rand(&mut rng), &[0]), Fr::one());
+        let (first, inc) = (Fr::rand(&mut rng), Fr::rand(&mut rng));
+        let g = Projective::<g1::Config>::generator();
+        let pts: Vec<Affine<g1::Config>> = (0..2500u64)
+            .map(|i| (g * Fr::from(i + 1)).into_affine())
+            .collect();
+        let mut got = pts.clone();
+        scale_secret_powers(&mut got, first, inc);
+        for i in [0usize, 1, 1023, 1024, 1025, 2047, 2048, 2499] {
+            let k = first * inc.pow([i as u64]);
+            let want = ark_ec::scalar_mul::sw_double_and_add_affine(&pts[i], k.into_bigint())
+                .into_affine();
+            assert_eq!(got[i], want, "{i}");
+        }
     }
 
     #[test]

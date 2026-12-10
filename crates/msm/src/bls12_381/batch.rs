@@ -29,7 +29,10 @@ use super::glv;
 
 pub(crate) mod secret;
 
-pub use secret::{mul_batch_secret_in, scale_secret_in, SecretState, SecretWork};
+pub use secret::{
+    fr_inv, fr_mul, fr_pow, mul_batch_secret_in, scale_secret_in, scale_secret_powers, SecretState,
+    SecretWork,
+};
 
 /// wNAF width: odd digits up to 15, eight table entries a half.
 const W: u32 = 5;
