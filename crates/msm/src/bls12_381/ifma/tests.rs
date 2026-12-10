@@ -318,8 +318,9 @@ fn fill_case<P: IfmaCurve + MsmCurve>(
     group: usize,
     entries: &[(usize, u32, bool)],
 ) {
-    let rows = pack::<P>(xy).unwrap();
-    let mut fast = Fill::<P>::new(xy, &rows, n, batch);
+    let (rows, skew) = pack::<P>(xy).unwrap();
+    let rows = &rows[skew..][..xy.len() * 2 * P::L::LIMBS];
+    let mut fast = Fill::<P>::new(xy, rows, n, batch);
     let mut slow = BucketFill::<P>::new(n, batch);
     for &(b, k, neg) in entries {
         fast.insert(b, if neg { k | NEG } else { k });

@@ -931,21 +931,25 @@ impl IfmaCurve for g2::Config {
 const CONVERT_CHUNK: usize = 1 << 12;
 
 /// Every slot of a [`Bases`](super::Bases) as a row of `2 LIMBS` u64 in the 2^416 domain,
-/// x then y; `None` where the fill cannot run. A slot at infinity converts as its stored
+/// x then y, and the element the first row starts at, which puts the rows on cache line
+/// boundaries; `None` where the fill cannot run. A slot at infinity converts as its stored
 /// zeros, a row no scan reaches.
-pub(crate) fn pack<P: IfmaCurve>(xy: &[[P::F; 2]]) -> Option<Vec<u64>> {
+pub(crate) fn pack<P: IfmaCurve>(xy: &[[P::F; 2]]) -> Option<(Vec<u64>, usize)> {
     if !available() {
         return None;
     }
     // The pending list keeps the sign in bit 31 of the slot index.
     assert!(xy.len() < NEG as usize, "too many bases for the IFMA fill");
     let row = 2 * P::L::LIMBS;
-    let mut rows = vec![0u64; xy.len() * row];
-    rows.par_chunks_mut(CONVERT_CHUNK * row)
+    let mut rows = vec![0u64; xy.len() * row + 7];
+    // As `Fill::buckets`.
+    let skew = rows.as_ptr().align_offset(64) & 7;
+    rows[skew..][..xy.len() * row]
+        .par_chunks_mut(CONVERT_CHUNK * row)
         .zip(xy.par_chunks(CONVERT_CHUNK))
         // SAFETY: `available` checked the features above, and `out` holds a row per slot.
         .for_each(|(out, xy)| unsafe { convert::<P>(xy, out) });
-    Some(rows)
+    Some((rows, skew))
 }
 
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -1299,8 +1303,6 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
                 _mm_prefetch::<_MM_HINT_T0>(bp.add(line));
                 _mm_prefetch::<_MM_HINT_T0>(kp.add(line));
             }
-            // The point rows are not on line boundaries.
-            _mm_prefetch::<_MM_HINT_T0>(kp.add(8 * row - 1));
         }
     }
 

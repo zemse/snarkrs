@@ -57,10 +57,11 @@ const CHUNK_BUCKET_RATIO: usize = 8;
 pub struct Bases<P: BlsCurve> {
     xy: Vec<[P::F; 2]>,
     infinity: Vec<bool>,
-    /// The slots again as [`MsmCurve::pack`] lays them out, `row` u64 each; empty where the
-    /// IFMA fill does not run.
+    /// The slots again as [`MsmCurve::pack`] lays them out, `row` u64 each from element
+    /// `skew` on, which is a cache line boundary; empty where the IFMA fill does not run.
     rows: Vec<u64>,
     row: usize,
+    skew: usize,
 }
 
 /// A contiguous range of a [`Bases`], which is what [`msm`] reads.
@@ -90,9 +91,9 @@ impl<P: BlsCurve> BasesView<'_, P> {
 /// The groups [`msm`] runs on. Each takes the x86 AVX-512 IFMA fill where the CPU has it
 /// and the scalar [`BucketFill`] everywhere else.
 pub trait MsmCurve: BlsCurve {
-    /// Every slot as a row of the IFMA fill and the row's length in u64, or `None` where
-    /// that fill does not run.
-    fn pack(xy: &[[Self::F; 2]]) -> Option<(Vec<u64>, usize)>;
+    /// Every slot as a row of the IFMA fill, the row's length in u64 and the element the
+    /// first row starts at, or `None` where that fill does not run.
+    fn pack(xy: &[[Self::F; 2]]) -> Option<(Vec<u64>, usize, usize)>;
 
     /// One window over the scan entries `idx` and `val` on the IFMA fill, or `None` where
     /// `bases` carries no rows.
@@ -110,12 +111,12 @@ pub trait MsmCurve: BlsCurve {
 macro_rules! msm_curve {
     ($cfg:ty) => {
         impl MsmCurve for $cfg {
-            fn pack(xy: &[[Self::F; 2]]) -> Option<(Vec<u64>, usize)> {
+            fn pack(xy: &[[Self::F; 2]]) -> Option<(Vec<u64>, usize, usize)> {
                 #[cfg(target_arch = "x86_64")]
                 {
                     use ifma::Lanes;
                     let row = 2 * <<Self as ifma::IfmaCurve>::L as Lanes>::LIMBS;
-                    ifma::pack::<Self>(xy).map(|rows| (rows, row))
+                    ifma::pack::<Self>(xy).map(|(rows, skew)| (rows, row, skew))
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {
@@ -184,12 +185,13 @@ impl<P: MsmCurve> Bases<P> {
                 });
             at += len;
         }
-        let (rows, row) = P::pack(&xy).unwrap_or_default();
+        let (rows, row, skew) = P::pack(&xy).unwrap_or_default();
         Bases {
             xy,
             infinity,
             rows,
             row,
+            skew,
         }
     }
 
@@ -199,6 +201,7 @@ impl<P: MsmCurve> Bases<P> {
         let mut b = Self::new(points);
         b.rows = Vec::new();
         b.row = 0;
+        b.skew = 0;
         b
     }
 }
@@ -224,7 +227,7 @@ impl<P: BlsCurve> Bases<P> {
         let rows = if self.rows.is_empty() {
             &[][..]
         } else {
-            &self.rows[2 * range.start * self.row..2 * range.end * self.row]
+            &self.rows[self.skew..][2 * range.start * self.row..2 * range.end * self.row]
         };
         BasesView {
             xy: &self.xy[2 * range.start..2 * range.end],
