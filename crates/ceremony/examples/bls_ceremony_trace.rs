@@ -38,6 +38,7 @@
 //! `subgroup POWER DIR [REPS]` times the batched subgroup check alone, on prefixes of the
 //! tauG1 and tauG2 Lagrange blocks of DIR's `pot_final.ptau` up to 2^POWER points.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -885,6 +886,7 @@ fn setup_counts(path: &Path) {
         }
         if c.ladder.calls > 0 {
             c.ladder.print(&format!("{label} ladders"), is_g2);
+            c.coefs.print();
         }
         println!(
             "    out: {} points normalised (batched inversion), LEM encode {} B, csHash {} B (uncompressed)",
@@ -1018,6 +1020,61 @@ struct Compose {
     big: Vec<(usize, usize)>,
     terms: u64,
     slots: usize,
+    coefs: Coefs,
+}
+
+/// How a section's ladder terms (coefficient not 0, 1 or -1, slot under 256 terms) repeat.
+#[derive(Default)]
+struct Coefs {
+    terms: u64,
+    /// Terms left once the terms of a slot with one coefficient are one term on the sum of
+    /// their bases, and once `k` and `-k` count as one coefficient too.
+    merged: u64,
+    merged_pm: u64,
+    /// Slots with a ladder term, before and after the second merge.
+    slots: u64,
+    /// The largest number of terms a slot has under one coefficient (up to sign).
+    widest: u64,
+    /// Distinct coefficients in the section, and up to sign.
+    distinct: u64,
+    distinct_pm: u64,
+    /// Distinct bases (block and element) among the ladder terms: within a task of 4,096
+    /// terms summed over the tasks, and in the section.
+    bases_task: u64,
+    bases: u64,
+    /// Terms by the bits of `min(k, r - k)`: up to 16, 32, 64, 128, 192, and more.
+    bits: [u64; 6],
+}
+
+impl Coefs {
+    fn print(&self) {
+        let t = self.terms.max(1) as f64;
+        println!(
+            "    coefficients: {} ladder terms in {} slots; one term a coefficient a slot {} ({:.1}%), up to sign {} ({:.1}%), most terms under one {}; distinct in the section {} ({} up to sign)",
+            self.terms,
+            self.slots,
+            self.merged,
+            100.0 * self.merged as f64 / t,
+            self.merged_pm,
+            100.0 * self.merged_pm as f64 / t,
+            self.widest,
+            self.distinct,
+            self.distinct_pm
+        );
+        println!(
+            "    bases: {} distinct in the section ({:.2} terms a base), {} summed over the tasks ({:.2} terms a base a task); bits of min(k, r - k): <=16 {} <=32 {} <=64 {} <=128 {} <=192 {} more {}",
+            self.bases,
+            t / self.bases.max(1) as f64,
+            self.bases_task,
+            t / self.bases_task.max(1) as f64,
+            self.bits[0],
+            self.bits[1],
+            self.bits[2],
+            self.bits[3],
+            self.bits[4],
+            self.bits[5]
+        );
+    }
 }
 
 /// What `bls::compose` asks of one section: its ladders as the tasks batch them, the
@@ -1032,8 +1089,39 @@ fn compose_cost(r1cs: &R1csOf<C>, slots: SlotRange<'_>, g2: bool) -> Compose {
     let mut big = Vec::new();
     let mut tasks: Vec<(Vec<Fr>, Vec<usize>)> = vec![(Vec::new(), Vec::new())];
     let mut in_task = 0;
+    let mut coefs = Coefs::default();
+    let base_of = |t: &snarkrs_ceremony::setup::PointTerm| (t.tag() as u8, t.index());
+    let up_to_sign = |k: Fr| k.into_bigint().min((-k).into_bigint());
+    let (mut all, mut all_pm) = (HashSet::new(), HashSet::new());
+    let (mut bases, mut bases_task) = (HashSet::new(), HashSet::new());
     for slot in slots.iter() {
         terms += slot.len() as u64;
+        if slot.len() < 256 {
+            let (mut by, mut by_pm) = (HashMap::new(), HashMap::new());
+            for t in slot {
+                let k = coef(t);
+                if k.is_zero() || k.is_one() || k == minus_one {
+                    continue;
+                }
+                let pm = up_to_sign(k);
+                *by.entry(k).or_insert(0u64) += 1;
+                *by_pm.entry(pm).or_insert(0u64) += 1;
+                all.insert(k);
+                all_pm.insert(pm);
+                bases.insert(base_of(t));
+                bases_task.insert(base_of(t));
+                let bits = pm.num_bits();
+                coefs.bits[[16, 32, 64, 128, 192]
+                    .iter()
+                    .position(|&b| bits <= b)
+                    .unwrap_or(5)] += 1;
+            }
+            coefs.terms += by.values().sum::<u64>();
+            coefs.merged += by.len() as u64;
+            coefs.merged_pm += by_pm.len() as u64;
+            coefs.slots += !by.is_empty() as u64;
+            coefs.widest = coefs.widest.max(by_pm.values().copied().max().unwrap_or(0));
+        }
         if slot.len() >= 256 {
             let bits = slot
                 .iter()
@@ -1065,8 +1153,14 @@ fn compose_cost(r1cs: &R1csOf<C>, slots: SlotRange<'_>, g2: bool) -> Compose {
         if in_task >= 4096 {
             tasks.push((Vec::new(), Vec::new()));
             in_task = 0;
+            coefs.bases_task += bases_task.len() as u64;
+            bases_task.clear();
         }
     }
+    coefs.bases_task += bases_task.len() as u64;
+    coefs.bases = bases.len() as u64;
+    coefs.distinct = all.len() as u64;
+    coefs.distinct_pm = all_pm.len() as u64;
     let l: Ladder = tasks
         .par_iter()
         .filter(|(ks, _)| !ks.is_empty())
@@ -1084,6 +1178,7 @@ fn compose_cost(r1cs: &R1csOf<C>, slots: SlotRange<'_>, g2: bool) -> Compose {
         big,
         terms,
         slots: slots.len(),
+        coefs,
     }
 }
 
