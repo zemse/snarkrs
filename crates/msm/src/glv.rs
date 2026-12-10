@@ -34,6 +34,8 @@ pub use batch::{
     mul_sums_xyzz_in, BatchState,
 };
 
+pub mod secret;
+
 /// Whether this machine runs [`mul_batch_xyzz`] on `F` eight points a vector (AVX-512
 /// IFMA), where a batch pays from a few dozen points rather than a few hundred.
 pub fn batch_is_vectorised<F: GlvField>() -> bool {
@@ -90,6 +92,10 @@ pub trait GlvField: RawField + 'static {
     /// The inverse of a nonzero element, through arkworks. Once per batch, never per point.
     fn inv(self) -> Self;
 
+    /// The inverse of a nonzero element by a fixed chain of products, for a value that
+    /// follows a secret scalar ([`secret`]).
+    fn inv_secret(self) -> Self;
+
     /// The field a batch inversion runs in: `Fq` on both groups. G2 inverts the norms of
     /// its denominators, a third of the multiplies of inverting them in `Fq2`.
     type Norm: GlvField;
@@ -106,6 +112,14 @@ pub trait GlvField: RawField + 'static {
     /// `k = sum_j k_j e_j (mod r)`, with `e_j` the eigenvalue of [`GlvField::endo_j`]`(j)`.
     /// Parts past [`GlvField::DIMS`] are zero.
     fn split(k: &Fr) -> [i128; 4];
+
+    /// Bits the magnitude of a part stays under with one added, rounded up to a multiple
+    /// of four: what [`secret`] sizes its digits by.
+    const PART_BITS: u32;
+
+    /// [`GlvField::split`] from the scalar's standard-form limbs, in fixed-length
+    /// arithmetic: for secret scalars.
+    fn split_limbs(k: &[u64; 4]) -> [i128; 4];
 
     /// The `j`-th endomorphism on an affine point: the identity, then `phi`, then (G2 only)
     /// `psi` and `phi psi`.
@@ -134,6 +148,10 @@ impl GlvField for RawFq {
         RawFq::inv(self).expect("inverse of zero")
     }
 
+    fn inv_secret(self) -> RawFq {
+        secret::inv_fermat(self)
+    }
+
     type Norm = RawFq;
 
     #[inline(always)]
@@ -153,6 +171,14 @@ impl GlvField for RawFq {
 
     fn split(k: &Fr) -> [i128; 4] {
         let (k1, k2) = decompose(k);
+        [k1, k2, 0, 0]
+    }
+
+    const PART_BITS: u32 = 128;
+
+    #[inline]
+    fn split_limbs(k: &[u64; 4]) -> [i128; 4] {
+        let (k1, k2) = decompose_limbs(k);
         [k1, k2, 0, 0]
     }
 
@@ -181,6 +207,10 @@ impl GlvField for RawFq2 {
         RawFq2::inv(self).expect("inverse of zero")
     }
 
+    fn inv_secret(self) -> RawFq2 {
+        self.inv_from_norm(secret::inv_fermat(RawFq2::norm(self)))
+    }
+
     type Norm = RawFq;
 
     #[inline(always)]
@@ -205,6 +235,13 @@ impl GlvField for RawFq2 {
 
     fn split(k: &Fr) -> [i128; 4] {
         decompose4(k)
+    }
+
+    const PART_BITS: u32 = 68;
+
+    #[inline]
+    fn split_limbs(k: &[u64; 4]) -> [i128; 4] {
+        decompose4_limbs(k)
     }
 
     #[inline]
@@ -309,10 +346,14 @@ const G4: [(bool, [u64; 4]); 4] = [
 /// [`decompose`]; each quotient is off by at most 0.625, which bounds the parts by
 /// `0.625 * 4 * 2^63.2 < 2^65`, so they are exact computed modulo 2^128.
 pub fn decompose4(k: &Fr) -> [i128; 4] {
-    let kk = k.into_bigint().0;
+    decompose4_limbs(&k.into_bigint().0)
+}
+
+/// [`decompose4`] of the integer `kk`, below `r`. No branch or loop count follows `kk`.
+fn decompose4_limbs(kk: &[u64; 4]) -> [i128; 4] {
     let mut v = [kk[0] as u128 | (kk[1] as u128) << 64, 0, 0, 0];
     for (i, (neg, g)) in G4.iter().enumerate() {
-        let c = mul_shift_round(&kk, g);
+        let c = mul_shift_round(kk, g);
         let c = if *neg { c.wrapping_neg() } else { c };
         for j in 0..4 {
             v[j] = v[j].wrapping_sub(c.wrapping_mul(BASIS4[i][j] as u128));
@@ -323,9 +364,13 @@ pub fn decompose4(k: &Fr) -> [i128; 4] {
 
 /// `k = k1 + k2 LAMBDA (mod r)` with both halves below 2^127 in magnitude.
 pub fn decompose(k: &Fr) -> (i128, i128) {
-    let k = k.into_bigint().0;
-    let c1 = mul_shift_round(&k, &G1);
-    let c2 = mul_shift_round(&k, &G2);
+    decompose_limbs(&k.into_bigint().0)
+}
+
+/// [`decompose`] of the integer `k`, below `r`. No branch or loop count follows `k`.
+fn decompose_limbs(k: &[u64; 4]) -> (i128, i128) {
+    let c1 = mul_shift_round(k, &G1);
+    let c2 = mul_shift_round(k, &G2);
     let lo = k[0] as u128 | (k[1] as u128) << 64;
     // Exact modulo 2^128 because the true values fit an i128 (module doc).
     let k1 = lo

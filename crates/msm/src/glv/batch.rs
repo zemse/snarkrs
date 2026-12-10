@@ -572,6 +572,17 @@ fn invert_pairs<F: GlvField>(
 fn invert_pairs_in<F: GlvField>(
     den: &[F],
     pre: &mut Vec<F>,
+    f: impl FnMut(usize, F, Option<(usize, F)>),
+) {
+    invert_pairs_by(den, pre, F::inv, f)
+}
+
+/// [`invert_pairs_in`] with the one field inversion done by `inv`.
+#[inline(always)]
+pub(super) fn invert_pairs_by<F: GlvField>(
+    den: &[F],
+    pre: &mut Vec<F>,
+    inv: impl Fn(F) -> F,
     mut f: impl FnMut(usize, F, Option<(usize, F)>),
 ) {
     let n = den.len();
@@ -593,7 +604,7 @@ fn invert_pairs_in<F: GlvField>(
         pre[n - 1] = b;
         b = b.mul(den[n - 1]);
     }
-    let ab = a.mul(b).inv();
+    let ab = inv(a.mul(b));
     let (mut ia, mut ib) = (ab.mul(b), ab.mul(a));
     if n % 2 == 1 {
         f(n - 1, ib.mul(pre[n - 1]), None);
