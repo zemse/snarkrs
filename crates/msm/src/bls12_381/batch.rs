@@ -29,9 +29,9 @@ use super::glv;
 
 /// wNAF width: odd digits up to 15, eight table entries a half.
 const W: u32 = 5;
-const TABLE: usize = 1 << (W - 2);
+pub(crate) const TABLE: usize = 1 << (W - 2);
 /// A part is below `lambda + 2 < 2^128`, so its recoding has at most 129 digits.
-const DIGITS: usize = 130;
+pub(crate) const DIGITS: usize = 130;
 /// Most parts per scalar.
 const MAX_DIMS: usize = 4;
 
@@ -48,6 +48,52 @@ pub trait BatchCurve: BlsCurve<ScalarField = Fr> {
     fn split(k: &Fr) -> [(u128, bool); MAX_DIMS];
     /// `E_d(P)` from `E_(d-1)(P)`, for `d >= 1`.
     fn endo(p: [Self::F; 2]) -> [Self::F; 2];
+    /// [`mul_sums_in`] on the AVX-512 IFMA ladder; `false`, and nothing done, where it
+    /// does not run.
+    #[doc(hidden)]
+    fn ifma_sums(
+        st: &mut BatchState<Self::F>,
+        points: &[Pt<Self::F>],
+        scalars: &[Fr],
+        ends: &[usize],
+        out: &mut [Pt<Self::F>],
+    ) -> bool;
+}
+
+macro_rules! ifma_sums {
+    () => {
+        #[inline]
+        fn ifma_sums(
+            st: &mut BatchState<Self::F>,
+            points: &[Pt<Self::F>],
+            scalars: &[Fr],
+            ends: &[usize],
+            out: &mut [Pt<Self::F>],
+        ) -> bool {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use super::ifma::ladder;
+                if !ladder::on()
+                    || !ladder::mul_sums::<Self>(&mut st.ifma, points, scalars, ends, out)
+                {
+                    return false;
+                }
+                let mut from = 0;
+                for (i, &to) in ends.iter().enumerate() {
+                    if st.ifma.gone[i] {
+                        out[i] = exact_sum::<Self>(&points[from..to], &scalars[from..to]);
+                    }
+                    from = to;
+                }
+                true
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = (st, points, scalars, ends, out);
+                false
+            }
+        }
+    };
 }
 
 impl BatchCurve for g1::Config {
@@ -61,6 +107,7 @@ impl BatchCurve for g1::Config {
     fn endo(p: [RawFq; 2]) -> [RawFq; 2] {
         glv_endo::<Self>(p)
     }
+    ifma_sums!();
 }
 
 impl BatchCurve for g2::Config {
@@ -87,6 +134,7 @@ impl BatchCurve for g2::Config {
     fn endo(p: [RawFq2; 2]) -> [RawFq2; 2] {
         psi(p)
     }
+    ifma_sums!();
 }
 
 /// A raw affine point, `None` the identity.
@@ -113,6 +161,8 @@ pub struct BatchState<F: BlsField> {
     adds: Vec<(usize, [F; 2])>,
     ends: Vec<usize>,
     s: Scratch<F>,
+    #[cfg(target_arch = "x86_64")]
+    ifma: super::ifma::ladder::State,
 }
 
 impl<F: BlsField> Default for BatchState<F> {
@@ -136,6 +186,8 @@ impl<F: BlsField> Default for BatchState<F> {
             adds: Vec::new(),
             ends: Vec::new(),
             s: Scratch::default(),
+            #[cfg(target_arch = "x86_64")]
+            ifma: Default::default(),
         }
     }
 }
@@ -217,6 +269,20 @@ pub fn mul_sums_in<P: BatchCurve>(
         ends.windows(2).all(|w| w[0] <= w[1]) && ends.last().map_or(0, |&e| e) == points.len(),
         "ends run up to the term count"
     );
+    if P::ifma_sums(st, points, scalars, ends, out) {
+        return;
+    }
+    mul_sums_scalar::<P>(st, points, scalars, ends, out);
+}
+
+/// [`mul_sums_in`] on the scalar field layer, every ladder of the batch in lockstep.
+fn mul_sums_scalar<P: BatchCurve>(
+    st: &mut BatchState<P::F>,
+    points: &[Pt<P::F>],
+    scalars: &[Fr],
+    ends: &[usize],
+    out: &mut [Pt<P::F>],
+) {
     let zero = [P::F::ZERO; 2];
     let n = out.len();
     let m = points.len();
@@ -360,15 +426,7 @@ pub fn mul_sums_in<P: BatchCurve>(
         {
             None
         } else if st.gone[i] || !st.ok[i] {
-            let mut r = Projective::<P>::zero();
-            for u in us {
-                r += ark_ec::scalar_mul::sw_double_and_add_affine(
-                    &P::affine(points[u]),
-                    scalars[u].into_bigint(),
-                );
-            }
-            let r = r.into_affine();
-            (!r.infinity).then(|| P::raw_xy(&r))
+            exact_sum::<P>(&points[us.clone()], &scalars[us])
         } else if st.acc_zero[i] {
             None
         } else {
@@ -377,11 +435,21 @@ pub fn mul_sums_in<P: BatchCurve>(
     }
 }
 
+/// `sum_t [k_t] P_t` by plain double-and-add, for a sum that left its batch.
+fn exact_sum<P: BatchCurve>(points: &[Pt<P::F>], scalars: &[Fr]) -> Pt<P::F> {
+    let mut r = Projective::<P>::zero();
+    for (p, k) in points.iter().zip(scalars) {
+        r += ark_ec::scalar_mul::sw_double_and_add_affine(&P::affine(*p), k.into_bigint());
+    }
+    let r = r.into_affine();
+    (!r.infinity).then(|| P::raw_xy(&r))
+}
+
 /// Signed width-`W` NAF of `k`, its nonzero digits as `f(position, digit)` in increasing
 /// position. Returns one past the last nonzero digit. `k` must be below `2^128 - 2^(W-1)`
 /// so a negative digit's carry cannot overflow, which both GLV halves are.
 #[inline]
-fn wnaf_sparse(mut k: u128, mut f: impl FnMut(usize, i8)) -> usize {
+pub(crate) fn wnaf_sparse(mut k: u128, mut f: impl FnMut(usize, i8)) -> usize {
     let mut pos = 0usize;
     let mut len = 0;
     while k != 0 {
@@ -636,6 +704,53 @@ mod tests {
         for n in [1, 3, 40] {
             case::<g2::Config>(n, &mut rng);
         }
+    }
+
+    /// [`mul_sums_in`], which takes the IFMA ladder where the CPU has it, against the
+    /// scalar ladder: batches of every lane count around a vector, uneven sums, identities,
+    /// zero and special scalars, and repeated points that leave the batch.
+    fn against_scalar<P: BatchCurve>(sizes: &[usize], seed: u64) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut st = BatchState::default();
+        for &n in sizes {
+            let g = Projective::<P>::generator() * Fr::rand(&mut rng);
+            let pts: Vec<Affine<P>> = (0..n)
+                .map(|i| (g * Fr::from((i % 61) as u64 + 2)).into_affine())
+                .collect();
+            let mut raw: Vec<Pt<P::F>> = pts.iter().map(|p| Some(P::raw_xy(p))).collect();
+            for i in (7..n).step_by(13) {
+                raw[i] = None;
+            }
+            let ks = scalars(n, &mut rng);
+            for shape in 0..3 {
+                let mut ends = Vec::new();
+                let mut e = 0;
+                while e < n {
+                    e = match shape {
+                        0 => e + 1,
+                        1 => e + ends.len() % 4,
+                        _ => e + 1 + ends.len() % 17,
+                    }
+                    .min(n);
+                    ends.push(e);
+                }
+                let mut got = vec![None; ends.len()];
+                mul_sums_in::<P>(&mut st, &raw, &ks, &ends, &mut got);
+                let mut want = vec![None; ends.len()];
+                mul_sums_scalar::<P>(&mut st, &raw, &ks, &ends, &mut want);
+                assert_eq!(got, want, "n {n} shape {shape}");
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_matches_scalar_g1() {
+        against_scalar::<g1::Config>(&[1, 2, 7, 8, 9, 16, 17, 64, 255, 1024, 2560], 21);
+    }
+
+    #[test]
+    fn dispatch_matches_scalar_g2() {
+        against_scalar::<g2::Config>(&[1, 2, 7, 8, 9, 17, 64, 255, 1024], 22);
     }
 
     /// A sum of `P` and `-P` under one scalar cancels mid-ladder: the exceptional path.

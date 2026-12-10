@@ -1,0 +1,705 @@
+//! [`batch::mul_sums_in`](crate::bls12_381::batch::mul_sums_in) on the IFMA kernels: the
+//! sums of a batch eight a vector, both groups.
+//!
+//! The scalars are recoded as the scalar path recodes them (the same parts, the same
+//! width-5 signed NAF, the same tables of eight odd multiples per part), but the sums are
+//! not in lockstep by ladder step. Each sum's ladder is written out as a list of
+//! operations, a doubling or the addition of a table row, and round `r` runs every sum's
+//! `r`-th operation with one inversion shared across the batch, so a round is full
+//! whatever the digits are and a batch takes as many inversions as its longest list. The
+//! sums are ordered by list length, longest first, so the ones still running are a prefix
+//! and a finished sum costs nothing.
+//!
+//! A lane takes a doubling or an addition through the one slope formula, the numerator
+//! and denominator chosen by lane mask: `3x^2 / 2y` or `(qy - y) / (qx - x)`, then `x3 =
+//! lambda^2 - x - qx` with `qx = x` on a doubling, and `y3 = lambda (x - x3) - y`. The
+//! partial sums stay in lane form for the whole call, one vector a limb for eight sums; a
+//! table row is eight limbs a coordinate, canonical, gathered through the 8x8 transpose as
+//! the fill gathers its bucket rows.
+//!
+//! An addition whose two points share an `x` has no slope. Its sum leaves the batch (the
+//! lane is masked from then on) and the caller redoes it exactly, as on the scalar path.
+
+use ark_ff::Zero;
+use snarkrs_field::bls12_381::Fr;
+
+use super::*;
+use crate::bls12_381::batch::{wnaf_sparse, BatchCurve, Pt, DIGITS, TABLE};
+
+/// What the ladder needs of a lane field beyond [`Lanes`].
+pub(crate) trait Lad: Lanes {
+    /// `__m512i` per element.
+    const VECS: usize;
+    /// Whether [`Lanes::quotient`] reads the denominator itself.
+    const KEEP_DEN: bool;
+    unsafe fn get(p: *const __m512i) -> Self;
+    unsafe fn put(&self, p: *mut __m512i);
+    unsafe fn zero() -> Self;
+    /// The canonical form of a value below `16 p`.
+    unsafe fn canon(&self) -> Self;
+    /// The group's endomorphism on a canonical point, `cx` and `cy` its image of `(1, 1)`.
+    /// Below `MUL_B p`.
+    unsafe fn endo(x: &Self, y: &Self, cx: &Self, cy: &Self) -> (Self, Self);
+}
+
+impl Lad for V {
+    const VECS: usize = N;
+    const KEEP_DEN: bool = false;
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn get(p: *const __m512i) -> Self {
+        *(p as *const V)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn put(&self, p: *mut __m512i) {
+        *(p as *mut V) = *self;
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn zero() -> Self {
+        [_mm512_setzero_si512(); N]
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn canon(&self) -> Self {
+        reduce(self)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn endo(x: &Self, y: &Self, cx: &Self, _cy: &Self) -> (Self, Self) {
+        (mul(x, cx), *y)
+    }
+}
+
+impl Lad for V2 {
+    const VECS: usize = 2 * N;
+    const KEEP_DEN: bool = true;
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn get(p: *const __m512i) -> Self {
+        V2(V::get(p), V::get(p.add(N)))
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn put(&self, p: *mut __m512i) {
+        self.0.put(p);
+        self.1.put(p.add(N));
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn zero() -> Self {
+        V2(V::zero(), V::zero())
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn canon(&self) -> Self {
+        V2(reduce(&self.0), reduce(&self.1))
+    }
+    /// `(conj(x) cx, conj(y) cy)`, as `psi`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn endo(x: &Self, y: &Self, cx: &Self, cy: &Self) -> (Self, Self) {
+        let z = V::zero();
+        let xc = V2(x.0, sub(&z, &x.1, 2));
+        let yc = V2(y.0, sub(&z, &y.1, 2));
+        (xc.mul(cx), yc.mul(cy))
+    }
+}
+
+/// The groups the ladder runs on.
+pub(crate) trait LadCurve: IfmaCurve<L: Lad> + BatchCurve {}
+
+impl LadCurve for g1::Config {}
+impl LadCurve for g2::Config {}
+
+/// An operation: bit 15 negates the row, the rest is [`DBL`] or the row's index among its
+/// sum's rows, `(term dims + part) TABLE + entry`.
+const DBL: u16 = 0x7fff;
+const NEG_BIT: u16 = 0x8000;
+
+/// Groups of eight a round's forward pass prefetches table rows ahead of the one it is on.
+const AHEAD: usize = 2;
+
+/// One group of eight lanes in one round.
+#[derive(Clone, Copy, Default)]
+struct Dec {
+    /// The table row of each adding lane, as a u64 offset; a row of the batch otherwise.
+    off: [usize; 8],
+    add: u8,
+    dbl: u8,
+    neg: u8,
+}
+
+/// The working memory of [`mul_sums`], kept between calls.
+#[derive(Default)]
+pub struct State {
+    /// One sum's digits, `DIGITS` a (term, part).
+    local: Vec<i8>,
+    ops: Vec<u16>,
+    /// Per sum: where its operations start and how many they are.
+    start: Vec<u32>,
+    len: Vec<u32>,
+    /// Table entries each term needs.
+    need: Vec<u8>,
+    fail: Vec<bool>,
+    /// Sums by operation count, longest first, and per position: the sum's operations, its
+    /// first row and whether it left the batch.
+    order: Vec<u32>,
+    cur: Vec<u32>,
+    left: Vec<u32>,
+    base: Vec<u32>,
+    dead: Vec<bool>,
+    dec: Vec<Dec>,
+    pushed: Vec<u32>,
+    /// Terms [`tables`] could not build.
+    bad: Vec<u32>,
+    /// Rows of `2 LIMBS` u64 from element `skew` on, on cache line boundaries.
+    tab: Vec<u64>,
+    skew: usize,
+    /// Per group of terms, x then y: the point, its double and the last odd multiple.
+    p1: Vec<__m512i>,
+    p2: Vec<__m512i>,
+    prev: Vec<__m512i>,
+    /// Per group of sums, x then y.
+    acc: Vec<__m512i>,
+    saved: Vec<__m512i>,
+    /// Per sum of the last call: whether the caller owes it.
+    pub(crate) gone: Vec<bool>,
+}
+
+/// Whether [`mul_sums`] runs here: [`available`], and `G16_BLS_LADDER_IFMA=0` keeps the
+/// scalar ladder, for A/B timing in one binary. Read once a process.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        available() && std::env::var_os("G16_BLS_LADDER_IFMA").is_none_or(|v| v != "0")
+    })
+}
+
+/// The multiples of `p` the partial sums stay under, per Fq component: `x` below `XB p`
+/// and `y` below `YB p` after every operation. `x3` takes two folded differences, `lambda^2
+/// - x` under `(XB - 2) p` and that less `qx` under `XB p`, since a doubling subtracts an
+/// `x` that is not canonical twice; `y3` is the fill's.
+struct Bounds<L>(core::marker::PhantomData<L>);
+
+impl<L: Lad> Bounds<L> {
+    const XB: usize = L::SQR_B + 6;
+    /// `qx - x` and `x - x3` add this many `p`.
+    const XD: usize = Self::XB + 1;
+    const YS: usize = L::MUL_B + 1;
+    const YB: usize = Self::YS + 1;
+    const YC: usize = Self::YB + 1;
+    /// `__m512i` a group keeps between a round's two passes.
+    const SLOT: usize = (2 + L::KEEP_DEN as usize) * L::VECS + 2 * N;
+}
+
+/// Forward half of a group's round: keeps what [`pop`] needs in `slot` and extends the
+/// running product of the denominators' norms. Every lane of `den` is nonzero.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn push<L: Lad>(slot: *mut __m512i, chain: &mut V, den: &L, num: &L, qx: &L) {
+    let norm = den.norm();
+    num.put(slot);
+    qx.put(slot.add(L::VECS));
+    let mut o = 2 * L::VECS;
+    if L::KEEP_DEN {
+        den.put(slot.add(o));
+        o += L::VECS;
+    }
+    chain.put(slot.add(o));
+    norm.put(slot.add(o + N));
+    *chain = mul(chain, &norm);
+}
+
+/// Backward half: the group's `(x3, y3)` from the inverse of the product up to and
+/// including it, which is left as the inverse of the product before it.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn pop<L: Lad>(slot: *const __m512i, inv: &mut V, x: &L, y: &L) -> (L, L) {
+    let num = L::get(slot);
+    let qx = L::get(slot.add(L::VECS));
+    let mut o = 2 * L::VECS;
+    let den = if L::KEEP_DEN {
+        o += L::VECS;
+        L::get(slot.add(o - L::VECS))
+    } else {
+        num
+    };
+    let norm_inv = mul(inv, &V::get(slot.add(o)));
+    *inv = mul(inv, &V::get(slot.add(o + N)));
+    let lambda = den.quotient(&num, &norm_inv);
+    let xb = Bounds::<L>::XB;
+    let t = lambda.sqr_wide().sub_fold(x, xb + 1, xb - 3, 1);
+    let x3 = t.sub_fold(&qx, xb + 1, xb - 1, 1);
+    let y3 = lambda.mul_wide(&x.sub(&x3, Bounds::<L>::XD)).sub_fold(
+        y,
+        Bounds::<L>::YC,
+        Bounds::<L>::YS,
+        1,
+    );
+    (x3, y3)
+}
+
+/// `v` with room for `n` elements, its old contents kept: what is read was written first.
+fn room<T: Copy>(v: &mut Vec<T>, n: usize, x: T) {
+    if v.len() < n {
+        v.resize(n, x);
+    }
+}
+
+/// `out[i] = sum_t [k_t] P_t` as [`batch::mul_sums_in`](crate::bls12_381::batch::mul_sums_in)
+/// defines it, for every sum but the ones `st.gone` comes back set for, which the caller
+/// owes.
+/// `false`, and nothing done, when a sum has too many terms for an operation's 15 bits.
+///
+/// Callers must have checked [`on`].
+pub(crate) fn mul_sums<P: LadCurve>(
+    st: &mut State,
+    points: &[Pt<P::F>],
+    scalars: &[Fr],
+    ends: &[usize],
+    out: &mut [Pt<P::F>],
+) -> bool {
+    let mut from = 0;
+    for &to in ends {
+        if (to - from) * P::DIMS * TABLE >= DBL as usize {
+            return false;
+        }
+        from = to;
+    }
+    // SAFETY: the caller checked the CPU.
+    unsafe { run::<P>(st, points, scalars, ends, out) };
+    true
+}
+
+/// The table rows of every term `st.need` asks entries of, `get(u)` its point: the odd
+/// multiples, then their images under the endomorphism. Returns the rows' base. A term
+/// whose multiples collide, which no point of the prime-order subgroup does, is taken out
+/// of `st.need` and listed in `st.bad`.
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn tables<P: LadCurve>(
+    st: &mut State,
+    m: usize,
+    get: impl Fn(usize) -> [P::F; 2],
+) -> *const u64 {
+    let dims = P::DIMS;
+    let w = <P::L as Lanes>::LIMBS;
+    let row = 2 * w;
+    let vecs = <P::L as Lad>::VECS;
+    let slot = Bounds::<P::L>::SLOT;
+    let (xd, yc) = (Bounds::<P::L>::XD, Bounds::<P::L>::YC);
+    let zero_v = _mm512_setzero_si512();
+    let one = P::L::one();
+    st.bad.clear();
+    // The tables: every term's odd multiples, then their images.
+    let rows = m * dims * TABLE;
+    if st.tab.len() < rows * row + 7 {
+        st.tab = vec![0; rows * row + 7];
+        // Under 8 for a u64 pointer; `align_offset` may decline, which only costs speed.
+        st.skew = st.tab.as_ptr().align_offset(64) & 7;
+    }
+    let tab = st.tab.as_mut_ptr().add(st.skew);
+    let tg = m.div_ceil(8);
+    room(&mut st.p1, tg * 2 * vecs, zero_v);
+    room(&mut st.p2, tg * 2 * vecs, zero_v);
+    room(&mut st.prev, tg * 2 * vecs, zero_v);
+    room(&mut st.saved, tg * slot, zero_v);
+    let (cx, cy) = {
+        let c = P::endo([P::F::ONE; 2]);
+        (P::L::enter(&[c[0]; 8]), P::L::enter(&[c[1]; 8]))
+    };
+    // Lanes of group `g` whose term needs more than `e` entries.
+    let needs = |need: &[u8], g: usize, e: u8| -> u8 {
+        let mut k = 0;
+        for (l, &x) in need[8 * g..(8 * g + 8).min(m)].iter().enumerate() {
+            k |= u8::from(x > e) << l;
+        }
+        k
+    };
+    // Entry `e` of group `g`'s terms into the rows of every part.
+    let store = |g: usize, e: usize, x: &P::L, y: &P::L| {
+        let len = (m - 8 * g).min(8);
+        let (mut x, mut y) = (*x, *y);
+        for d in 0..dims {
+            if d > 0 {
+                let (ex, ey) = P::L::endo(&x, &y, &cx, &cy);
+                (x, y) = (ex.canon(), ey.canon());
+            }
+            let off: [usize; 8] =
+                core::array::from_fn(|l| (((8 * g + l) * dims + d) * TABLE + e) * row);
+            x.store(tab, &off, 0, len);
+            y.store(tab, &off, w, len);
+        }
+    };
+    st.pushed.clear();
+    let mut chain = splat(&ONE);
+    for g in 0..tg {
+        let live = needs(&st.need, g, 0);
+        if live == 0 {
+            continue;
+        }
+        let mut xs = [P::F::ZERO; 8];
+        let mut ys = [P::F::ZERO; 8];
+        for l in 0..8 {
+            if live >> l & 1 != 0 {
+                [xs[l], ys[l]] = get(8 * g + l);
+            }
+        }
+        let (x, y) = (P::L::enter(&xs), P::L::enter(&ys));
+        x.put(st.p1.as_mut_ptr().add(g * 2 * vecs));
+        y.put(st.p1.as_mut_ptr().add(g * 2 * vecs + vecs));
+        x.put(st.prev.as_mut_ptr().add(g * 2 * vecs));
+        y.put(st.prev.as_mut_ptr().add(g * 2 * vecs + vecs));
+        store(g, 0, &x, &y);
+        let two = needs(&st.need, g, 1);
+        if two == 0 {
+            continue;
+        }
+        let xx = x.sqr();
+        let num = xx.add_lazy(&xx).add(&xx);
+        let den = P::L::select(two, &y.add(&y), &one);
+        let k = st.pushed.len();
+        push(
+            st.saved.as_mut_ptr().add(k * slot),
+            &mut chain,
+            &den,
+            &num,
+            &x,
+        );
+        st.pushed.push(g as u32);
+    }
+    if !st.pushed.is_empty() {
+        let mut inv = invert(&chain);
+        for k in (0..st.pushed.len()).rev() {
+            let g = st.pushed[k] as usize;
+            let x = P::L::get(st.p1.as_ptr().add(g * 2 * vecs));
+            let y = P::L::get(st.p1.as_ptr().add(g * 2 * vecs + vecs));
+            let (x2, y2) = pop(st.saved.as_ptr().add(k * slot), &mut inv, &x, &y);
+            x2.canon().put(st.p2.as_mut_ptr().add(g * 2 * vecs));
+            y2.canon().put(st.p2.as_mut_ptr().add(g * 2 * vecs + vecs));
+        }
+    }
+    for e in 1..TABLE {
+        st.pushed.clear();
+        let mut chain = splat(&ONE);
+        for g in 0..tg {
+            let mut live = needs(&st.need, g, e as u8);
+            if live == 0 {
+                continue;
+            }
+            let x = P::L::get(st.prev.as_ptr().add(g * 2 * vecs));
+            let y = P::L::get(st.prev.as_ptr().add(g * 2 * vecs + vecs));
+            let qx = P::L::get(st.p2.as_ptr().add(g * 2 * vecs));
+            let qy = P::L::get(st.p2.as_ptr().add(g * 2 * vecs + vecs));
+            let dx = qx.sub(&x, xd);
+            let same = dx.maybe_zero(2, xd) & live;
+            if same != 0 {
+                // An odd multiple of a point of odd prime order is never plus or minus
+                // its double; belt and braces, as on the scalar path.
+                let same = same & dx.is_zero();
+                for l in 0..8 {
+                    if same >> l & 1 != 0 {
+                        st.need[8 * g + l] = 0;
+                        st.bad.push((8 * g + l) as u32);
+                    }
+                }
+                live &= !same;
+            }
+            let den = P::L::select(live, &dx, &one);
+            let k = st.pushed.len();
+            push(
+                st.saved.as_mut_ptr().add(k * slot),
+                &mut chain,
+                &den,
+                &qy.sub(&y, yc),
+                &qx,
+            );
+            st.pushed.push(g as u32);
+        }
+        if st.pushed.is_empty() {
+            break;
+        }
+        let mut inv = invert(&chain);
+        for k in (0..st.pushed.len()).rev() {
+            let g = st.pushed[k] as usize;
+            let px = st.prev.as_mut_ptr().add(g * 2 * vecs);
+            let py = px.add(vecs);
+            let (x3, y3) = pop(
+                st.saved.as_ptr().add(k * slot),
+                &mut inv,
+                &P::L::get(px),
+                &P::L::get(py),
+            );
+            let (x3, y3) = (x3.canon(), y3.canon());
+            x3.put(px);
+            y3.put(py);
+            store(g, e, &x3, &y3);
+        }
+    }
+
+    tab
+}
+
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn run<P: LadCurve>(
+    st: &mut State,
+    points: &[Pt<P::F>],
+    scalars: &[Fr],
+    ends: &[usize],
+    out: &mut [Pt<P::F>],
+) {
+    let dims = P::DIMS;
+    let w = <P::L as Lanes>::LIMBS;
+    let row = 2 * w;
+    let vecs = <P::L as Lad>::VECS;
+    let slot = Bounds::<P::L>::SLOT;
+    let (xd, yb, yc) = (Bounds::<P::L>::XD, Bounds::<P::L>::YB, Bounds::<P::L>::YC);
+    let n = out.len();
+    let m = points.len();
+    let zero_v = _mm512_setzero_si512();
+    let one = P::L::one();
+
+    // The operations of every sum.
+    st.ops.clear();
+    st.start.clear();
+    st.len.clear();
+    st.need.clear();
+    st.need.resize(m, 0);
+    st.fail.clear();
+    st.fail.resize(n, false);
+    let mut from = 0;
+    for (i, &to) in ends.iter().enumerate() {
+        let cols = (to - from) * dims;
+        let begin = st.ops.len();
+        st.start.push(begin as u32);
+        st.local.clear();
+        st.local.resize(cols * DIGITS, 0);
+        let mut cnt = [0u16; DIGITS];
+        let mut steps = 0;
+        for u in from..to {
+            let Some(p) = &points[u] else { continue };
+            if scalars[u].is_zero() {
+                continue;
+            }
+            if p[1].is_zero() {
+                // Not a point of either group: no doubling.
+                st.fail[i] = true;
+                break;
+            }
+            let parts = P::split(&scalars[u]);
+            let mut top = 0u8;
+            for (d, &(part, neg)) in parts.iter().enumerate().take(dims) {
+                let at = ((u - from) * dims + d) * DIGITS;
+                let local = &mut st.local;
+                let len = wnaf_sparse(part, |s, x| {
+                    local[at + s] = if neg { -x } else { x };
+                    cnt[s] += 1;
+                    top = top.max(x.unsigned_abs());
+                });
+                steps = steps.max(len);
+            }
+            st.need[u] = top.div_ceil(2);
+        }
+        if !st.fail[i] {
+            for s in (0..steps).rev() {
+                if st.ops.len() > begin {
+                    st.ops.push(DBL);
+                }
+                if cnt[s] == 0 {
+                    continue;
+                }
+                for j in 0..cols {
+                    let x = st.local[j * DIGITS + s];
+                    if x != 0 {
+                        let e = (x.unsigned_abs() >> 1) as usize;
+                        let sign = if x < 0 { NEG_BIT } else { 0 };
+                        st.ops.push((j * TABLE + e) as u16 | sign);
+                    }
+                }
+            }
+        }
+        st.len.push((st.ops.len() - begin) as u32);
+        from = to;
+    }
+    // A read past a list's end, by a lane that is masked, stays in bounds.
+    st.ops.push(DBL);
+
+    let tab = tables::<P>(st, m, |u| points[u].expect("a term with a digit is finite"));
+    for k in 0..st.bad.len() {
+        let u = st.bad[k] as usize;
+        st.fail[ends.partition_point(|&end| end <= u)] = true;
+    }
+    room(&mut st.saved, n.div_ceil(8) * slot, zero_v);
+    // The sums by length.
+    st.order.clear();
+    st.order.extend(0..n as u32);
+    let (len, fail) = (&st.len, &st.fail);
+    st.order.sort_unstable_by_key(|&i| {
+        core::cmp::Reverse(if fail[i as usize] { 0 } else { len[i as usize] })
+    });
+    let mut active = st
+        .order
+        .partition_point(|&i| !fail[i as usize] && len[i as usize] > 0);
+    st.cur.clear();
+    st.left.clear();
+    st.base.clear();
+    st.dead.clear();
+    st.dead.resize(active, false);
+    for &i in &st.order[..active] {
+        let i = i as usize;
+        let first = if i == 0 { 0 } else { ends[i - 1] };
+        st.cur.push(st.start[i]);
+        st.left.push(st.len[i]);
+        st.base.push((first * dims * TABLE) as u32);
+    }
+    let ag = active.div_ceil(8);
+    room(&mut st.acc, ag * 2 * vecs, zero_v);
+    room(&mut st.dec, ag, Dec::default());
+    let acc = st.acc.as_mut_ptr();
+
+    // Round 0: every sum's first operation is an addition into the identity.
+    for g in 0..ag {
+        let mut off = [0usize; 8];
+        let mut neg = 0u8;
+        for (l, o) in off.iter_mut().enumerate() {
+            let pos = (8 * g + l).min(active - 1);
+            let code = st.ops[st.cur[pos] as usize];
+            *o = (st.base[pos] as usize + (code & DBL) as usize) * row;
+            neg |= u8::from(code & NEG_BIT != 0) << l;
+        }
+        let x = P::L::load(tab, &off, 0);
+        let y = P::L::load(tab, &off, w);
+        let y = P::L::select(neg, &P::L::zero().sub(&y, 2), &y);
+        x.put(acc.add(g * 2 * vecs));
+        y.put(acc.add(g * 2 * vecs + vecs));
+    }
+
+    let rounds = st.left.first().map_or(0, |&l| l as usize);
+    for r in 1..rounds {
+        while st.left[active - 1] as usize <= r {
+            active -= 1;
+        }
+        let ng = active.div_ceil(8);
+        for g in 0..ng {
+            let mut d = Dec::default();
+            for l in 0..8 {
+                let pos = 8 * g + l;
+                if pos >= active || st.dead[pos] {
+                    continue;
+                }
+                let code = st.ops[st.cur[pos] as usize + r];
+                if code & DBL == DBL {
+                    d.dbl |= 1 << l;
+                } else {
+                    d.add |= 1 << l;
+                    d.neg |= u8::from(code & NEG_BIT != 0) << l;
+                    d.off[l] = (st.base[pos] as usize + (code & DBL) as usize) * row;
+                }
+            }
+            st.dec[g] = d;
+        }
+        let prefetch = |d: &Dec| {
+            for l in 0..8 {
+                if d.add >> l & 1 != 0 {
+                    let p = tab.add(d.off[l]) as *const i8;
+                    for line in (0..8 * row).step_by(64) {
+                        _mm_prefetch::<_MM_HINT_T0>(p.add(line));
+                    }
+                }
+            }
+        };
+        for d in &st.dec[..AHEAD.min(ng)] {
+            prefetch(d);
+        }
+        let mut chain = splat(&ONE);
+        for g in 0..ng {
+            if g + AHEAD < ng {
+                prefetch(&st.dec[g + AHEAD]);
+            }
+            let mut d = st.dec[g];
+            let x = P::L::get(acc.add(g * 2 * vecs));
+            let y = P::L::get(acc.add(g * 2 * vecs + vecs));
+            let (mut den, mut num, mut qx) = (one, one, x);
+            let mut out_of = 0u8;
+            if d.add != 0 {
+                qx = P::L::load(tab, &d.off, 0);
+                let qy = P::L::load(tab, &d.off, w).neg_where(d.neg);
+                den = qx.sub(&x, xd);
+                num = qy.sub(&y, yc);
+                // `qx - x` is in `(-XB p, p)`, so a zero is one of `2p ..= XD p`.
+                let same = den.maybe_zero(2, xd) & d.add;
+                if same != 0 {
+                    out_of = same & den.is_zero();
+                }
+            }
+            if d.dbl != 0 {
+                let none = y.maybe_zero(0, yb - 1) & d.dbl;
+                if none != 0 {
+                    out_of |= none & y.is_zero();
+                }
+                let xx = x.sqr();
+                num = P::L::select(d.dbl, &xx.add_lazy(&xx).add(&xx), &num);
+                den = P::L::select(d.dbl, &y.add(&y), &den);
+                qx = P::L::select(d.dbl, &x, &qx);
+            }
+            if out_of != 0 {
+                for l in 0..8 {
+                    if out_of >> l & 1 != 0 {
+                        st.dead[8 * g + l] = true;
+                    }
+                }
+                d.add &= !out_of;
+                d.dbl &= !out_of;
+                st.dec[g] = d;
+            }
+            let live = d.add | d.dbl;
+            if live != 0xff {
+                den = P::L::select(live, &den, &one);
+            }
+            push(
+                st.saved.as_mut_ptr().add(g * slot),
+                &mut chain,
+                &den,
+                &num,
+                &qx,
+            );
+        }
+        let mut inv = invert(&chain);
+        for g in (0..ng).rev() {
+            let d = &st.dec[g];
+            let live = d.add | d.dbl;
+            let ax = acc.add(g * 2 * vecs);
+            let ay = ax.add(vecs);
+            let (x, y) = (P::L::get(ax), P::L::get(ay));
+            let (x3, y3) = pop(st.saved.as_ptr().add(g * slot), &mut inv, &x, &y);
+            if live == 0xff {
+                x3.put(ax);
+                y3.put(ay);
+            } else {
+                P::L::select(live, &x3, &x).put(ax);
+                P::L::select(live, &y3, &y).put(ay);
+            }
+        }
+    }
+
+    st.gone.clear();
+    st.gone.resize(n, false);
+    out.fill(None);
+    let live = st.dead.len();
+    for g in 0..live.div_ceil(8) {
+        let x = P::L::get(acc.add(g * 2 * vecs)).leave();
+        let y = P::L::get(acc.add(g * 2 * vecs + vecs)).leave();
+        for l in 0..(live - 8 * g).min(8) {
+            let i = st.order[8 * g + l] as usize;
+            if st.dead[8 * g + l] {
+                st.gone[i] = true;
+            } else {
+                out[i] = Some([x[l], y[l]]);
+            }
+        }
+    }
+    for (g, &f) in st.gone.iter_mut().zip(&st.fail) {
+        *g |= f;
+    }
+}

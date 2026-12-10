@@ -1519,6 +1519,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
 /// cost more to join than the lanes save.
 const LANE_SUM_MIN: usize = 256;
 
+pub(crate) mod ladder;
 mod sum;
 
 #[cfg(test)]
