@@ -199,6 +199,10 @@ const OPERATIONS: [&str; 8] = [
     "bellman contribute",
 ];
 
+/// The [`OPERATIONS`] that are contributions: their scalars are private, so they run on
+/// the CPU's constant-time ladders and never reach the engine they are given.
+const PRIVATE_SCALARS: [usize; 4] = [0, 4, 6, 7];
+
 fn run(op: usize, i: &Inputs, out: &Path, b: &Backends) -> Result<(), CeremonyError> {
     let beacon = common::beacon_bytes();
     let params = ContributionParams::default;
@@ -501,6 +505,13 @@ fn injected_metal_faults_match_cpu_or_preserve_destination() {
             run(op, &inputs, &out, &metal).unwrap();
             assert_eq!(std::fs::read(&out).unwrap(), expected[op], "{name}: unfaulted");
             let (submissions, dispatches) = (inject::calls(), inject::dispatches());
+            if PRIVATE_SCALARS.contains(&op) {
+                assert!(
+                    submissions == 0 && dispatches == 0,
+                    "{name}: a private scalar was submitted to Metal"
+                );
+                continue;
+            }
             assert!(
                 submissions > 0 && dispatches > 0,
                 "{name}: nothing was submitted to Metal"
