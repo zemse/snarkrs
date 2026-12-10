@@ -437,8 +437,8 @@ mod tests {
                     acc = acc + acc;
                 }
             }
-            for h in 0..dims {
-                let (mut idx, mut neg, mut live) = (0u32, 1u32, even[h] == 1);
+            for (h, &e) in even.iter().enumerate().take(dims) {
+                let (mut idx, mut neg, mut live) = (0u32, 1u32, e == 1);
                 if d >= 0 {
                     live = true;
                     let v = bits(words * h, d as u32 * host::WINDOW) | 1;
