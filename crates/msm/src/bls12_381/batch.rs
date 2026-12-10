@@ -825,6 +825,35 @@ mod tests {
         against_scalar::<g2::Config>(&[1, 2, 7, 8, 9, 17, 64, 255, 1024], 22);
     }
 
+    /// The radix-4 pass's shape: sums of one, two and two terms, the last two over the same
+    /// two points, whose tables the IFMA ladder builds once.
+    #[test]
+    fn sums_over_the_same_points_match_scalar() {
+        let mut rng = StdRng::seed_from_u64(23);
+        let g = Projective::<g1::Config>::generator() * Fr::rand(&mut rng);
+        let mut st = BatchState::default();
+        for n in [1usize, 3, 40, 200] {
+            let (mut raw, mut ends) = (Vec::new(), Vec::new());
+            for b in 0..n {
+                let x: Vec<Pt<RawFq>> = (0..3)
+                    .map(|j| {
+                        let p = (g * Fr::from((3 * b + j) as u64 + 2)).into_affine();
+                        (b % 7 != 3 || j != 1).then(|| g1::Config::raw_xy(&p))
+                    })
+                    .collect();
+                raw.extend([x[0], x[1], x[2], x[1], x[2]]);
+                let e = raw.len();
+                ends.extend([e - 4, e - 2, e]);
+            }
+            let ks = scalars(raw.len(), &mut rng);
+            let mut got = vec![None; ends.len()];
+            mul_sums_in::<g1::Config>(&mut st, &raw, &ks, &ends, &mut got);
+            let mut want = vec![None; ends.len()];
+            mul_sums_scalar::<g1::Config>(&mut st, &raw, &ks, &ends, &mut want);
+            assert_eq!(got, want, "n {n}");
+        }
+    }
+
     /// A sum of `P` and `-P` under one scalar cancels mid-ladder: the exceptional path.
     #[test]
     fn cancellation_leaves_the_batch() {

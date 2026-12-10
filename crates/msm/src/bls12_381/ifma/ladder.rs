@@ -153,6 +153,9 @@ pub struct State {
     /// Per sum: where its operations start and how many they are.
     start: Vec<u32>,
     len: Vec<u32>,
+    /// Per sum: its first term, and the term its table rows start at.
+    from: Vec<usize>,
+    rows_at: Vec<u32>,
     /// Table entries each term needs.
     need: Vec<u8>,
     fail: Vec<bool>,
@@ -165,6 +168,8 @@ pub struct State {
     dead: Vec<bool>,
     dec: Vec<Dec>,
     pushed: Vec<u32>,
+    /// Terms with a table, in the order [`tables`] gives them lanes.
+    tl: Vec<u32>,
     /// Terms [`tables`] could not build.
     bad: Vec<u32>,
     /// Rows of `2 LIMBS` u64 from element `skew` on, on cache line boundaries.
@@ -313,7 +318,14 @@ unsafe fn tables<P: LadCurve>(
         st.skew = st.tab.as_ptr().align_offset(64) & 7;
     }
     let tab = st.tab.as_mut_ptr().add(st.skew);
-    let tg = m.div_ceil(8);
+    // The terms with a table, most entries first, so the ones an entry is built for are a
+    // prefix and a term without one takes no lane.
+    let mut tl = core::mem::take(&mut st.tl);
+    tl.clear();
+    tl.extend((0..m as u32).filter(|&u| st.need[u as usize] > 0));
+    tl.sort_unstable_by_key(|&u| core::cmp::Reverse(st.need[u as usize]));
+    let t = tl.len();
+    let tg = t.div_ceil(8);
     room(&mut st.p1, tg * 2 * vecs, zero_v);
     room(&mut st.p2, tg * 2 * vecs, zero_v);
     room(&mut st.prev, tg * 2 * vecs, zero_v);
@@ -325,22 +337,24 @@ unsafe fn tables<P: LadCurve>(
     // Lanes of group `g` whose term needs more than `e` entries.
     let needs = |need: &[u8], g: usize, e: u8| -> u8 {
         let mut k = 0;
-        for (l, &x) in need[8 * g..(8 * g + 8).min(m)].iter().enumerate() {
-            k |= u8::from(x > e) << l;
+        for (l, &u) in tl[8 * g..(8 * g + 8).min(t)].iter().enumerate() {
+            k |= u8::from(need[u as usize] > e) << l;
         }
         k
     };
     // Entry `e` of group `g`'s terms into the rows of every part.
     let store = |g: usize, e: usize, x: &P::L, y: &P::L| {
-        let len = (m - 8 * g).min(8);
+        let len = (t - 8 * g).min(8);
         let (mut x, mut y) = (*x, *y);
         for d in 0..dims {
             if d > 0 {
                 let (ex, ey) = P::L::endo(&x, &y, &cx, &cy);
                 (x, y) = (ex.canon(), ey.canon());
             }
-            let off: [usize; 8] =
-                core::array::from_fn(|l| (((8 * g + l) * dims + d) * TABLE + e) * row);
+            let off: [usize; 8] = core::array::from_fn(|l| {
+                let u = tl[(8 * g + l).min(t - 1)] as usize;
+                ((u * dims + d) * TABLE + e) * row
+            });
             x.store(tab, &off, 0, len);
             y.store(tab, &off, w, len);
         }
@@ -356,7 +370,7 @@ unsafe fn tables<P: LadCurve>(
         let mut ys = [P::F::ZERO; 8];
         for l in 0..8 {
             if live >> l & 1 != 0 {
-                [xs[l], ys[l]] = get(8 * g + l);
+                [xs[l], ys[l]] = get(tl[8 * g + l] as usize);
             }
         }
         let (x, y) = (P::L::enter(&xs), P::L::enter(&ys));
@@ -413,8 +427,8 @@ unsafe fn tables<P: LadCurve>(
                 let same = same & dx.is_zero();
                 for l in 0..8 {
                     if same >> l & 1 != 0 {
-                        st.need[8 * g + l] = 0;
-                        st.bad.push((8 * g + l) as u32);
+                        st.need[tl[8 * g + l] as usize] = 0;
+                        st.bad.push(tl[8 * g + l]);
                     }
                 }
                 live &= !same;
@@ -451,6 +465,7 @@ unsafe fn tables<P: LadCurve>(
         }
     }
 
+    st.tl = tl;
     tab
 }
 
@@ -481,11 +496,22 @@ unsafe fn run<P: LadCurve>(
     st.need.resize(m, 0);
     st.fail.clear();
     st.fail.resize(n, false);
+    st.rows_at.clear();
+    st.from.clear();
     let mut from = 0;
     for (i, &to) in ends.iter().enumerate() {
         let cols = (to - from) * dims;
         let begin = st.ops.len();
         st.start.push(begin as u32);
+        // A sum over the points of the one before it (the radix-4 pass's B and C) reads
+        // that one's rows.
+        let rows_at = if i > 0 && to > from && points[from..to] == points[st.from[i - 1]..from] {
+            st.rows_at[i - 1] as usize
+        } else {
+            from
+        };
+        st.rows_at.push(rows_at as u32);
+        st.from.push(from);
         st.local.clear();
         st.local.resize(cols * DIGITS, 0);
         let mut cnt = [0u16; DIGITS];
@@ -512,7 +538,8 @@ unsafe fn run<P: LadCurve>(
                 });
                 steps = steps.max(len);
             }
-            st.need[u] = top.div_ceil(2);
+            let t = rows_at + u - from;
+            st.need[t] = st.need[t].max(top.div_ceil(2));
         }
         if !st.fail[i] {
             for s in (0..steps).rev() {
@@ -541,7 +568,12 @@ unsafe fn run<P: LadCurve>(
     let tab = tables::<P>(st, m, |u| points[u].expect("a term with a digit is finite"));
     for k in 0..st.bad.len() {
         let u = st.bad[k] as usize;
-        st.fail[ends.partition_point(|&end| end <= u)] = true;
+        for (i, &to) in ends.iter().enumerate() {
+            let at = st.rows_at[i] as usize;
+            if (at..at + to - st.from[i]).contains(&u) {
+                st.fail[i] = true;
+            }
+        }
     }
     room(&mut st.saved, n.div_ceil(8) * slot, zero_v);
     // The sums by length.
@@ -561,10 +593,9 @@ unsafe fn run<P: LadCurve>(
     st.dead.resize(active, false);
     for &i in &st.order[..active] {
         let i = i as usize;
-        let first = if i == 0 { 0 } else { ends[i - 1] };
         st.cur.push(st.start[i]);
         st.left.push(st.len[i]);
-        st.base.push((first * dims * TABLE) as u32);
+        st.base.push(st.rows_at[i] * (dims * TABLE) as u32);
     }
     let ag = active.div_ceil(8);
     room(&mut st.acc, ag * 2 * vecs, zero_v);

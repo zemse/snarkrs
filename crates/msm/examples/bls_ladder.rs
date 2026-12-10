@@ -26,13 +26,20 @@ fn median(mut v: Vec<f64>) -> f64 {
 fn run<P: BatchCurve>(name: &str, batch: usize, reps: usize, radix4: bool, secret: bool) {
     let mut rng = StdRng::seed_from_u64(5);
     let g = Projective::<P>::generator() * Fr::rand(&mut rng);
-    // Three sums a butterfly: A of one term, B and C of two.
+    // Three sums a butterfly: A of one term, B and C of two, as `[v^2] x1`, `[v] x2 + [v^3]
+    // x3` and `[v i] x2 - [v^3 i] x3`.
     let terms = if radix4 { batch / 3 * 5 } else { batch };
     let proj: Vec<Projective<P>> = (0..terms).map(|i| g * Fr::from(i as u64 + 2)).collect();
-    let pts: Vec<Pt<P::F>> = Projective::<P>::normalize_batch(&proj)
+    let mut pts: Vec<Pt<P::F>> = Projective::<P>::normalize_batch(&proj)
         .iter()
         .map(|p| Some(P::raw_xy(p)))
         .collect();
+    if radix4 {
+        // B and C are over the same two points.
+        for b in pts.chunks_exact_mut(5) {
+            (b[3], b[4]) = (b[1], b[2]);
+        }
+    }
     let ks: Vec<Fr> = (0..terms).map(|_| Fr::rand(&mut rng)).collect();
     let mut ends = Vec::new();
     let mut e = 0;
