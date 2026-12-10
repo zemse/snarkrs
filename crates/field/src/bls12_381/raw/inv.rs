@@ -25,6 +25,7 @@ const LIMBS: usize = 7;
 const M62: u64 = u64::MAX >> 2;
 /// Batches of 62 divsteps, 1116 in all against the 1101 needed.
 const BATCHES: usize = 18;
+const _: () = assert!(62 * BATCHES >= (49 * 381 + 57) / 17);
 
 /// A signed value, `sum v[i] 2^(62 i)`: the limbs below the top one in `[0, 2^62)`, the
 /// top one carrying the sign.
@@ -234,8 +235,6 @@ mod tests {
         // R3 as a Montgomery form stands for R^2.
         let r = Fq::from(2u64).pow([384]);
         assert_eq!(RawFq(R3).to_fq(), r * r);
-        // Theorem 11.2 with d = 381.
-        assert!(62 * BATCHES >= (49 * 381 + 57) / 17);
     }
 
     #[test]
