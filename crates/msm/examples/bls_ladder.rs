@@ -1,9 +1,10 @@
 //! Times `batch::mul_sums_in`, the batched affine ladder of the BLS12-381 ceremony
 //! commands, on its own: batches of single ladders (key scale, the radix-2 passes) and of
 //! the radix-4 pass's three sums a butterfly (one, two and two terms), one thread and the
-//! whole pool.
+//! whole pool, and `batch::mul_batch_secret_in`, the constant-time ladders of a
+//! contribution, the same way.
 //!
-//! `bls_ladder [BATCH] [REPS] [g1|r4|g2]`, 1024 and 7 by default and all three; prints wall us a sum, one batch on
+//! `bls_ladder [BATCH] [REPS] [g1|r4|g2|s1|s2]`, 1024 and 7 by default and all five; prints wall us a sum, one batch on
 //! one thread and a batch a thread over the pool. `G16_BLS_LADDER_IFMA=0` times the scalar
 //! ladder on a CPU that has the IFMA one.
 
@@ -22,7 +23,7 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-fn run<P: BatchCurve>(name: &str, batch: usize, reps: usize, radix4: bool) {
+fn run<P: BatchCurve>(name: &str, batch: usize, reps: usize, radix4: bool, secret: bool) {
     let mut rng = StdRng::seed_from_u64(5);
     let g = Projective::<P>::generator() * Fr::rand(&mut rng);
     // Three sums a butterfly: A of one term, B and C of two.
@@ -43,7 +44,11 @@ fn run<P: BatchCurve>(name: &str, batch: usize, reps: usize, radix4: bool) {
     let threads = rayon::current_num_threads();
     let one = |st: &mut BatchState<P::F>| {
         let mut out = vec![None; sums];
-        batch::mul_sums_in::<P>(st, &pts, &ks, &ends, &mut out);
+        if secret {
+            batch::mul_batch_secret_in::<P>(st, &pts, &ks, &mut out);
+        } else {
+            batch::mul_sums_in::<P>(st, &pts, &ks, &ends, &mut out);
+        }
         std::hint::black_box(&out);
     };
     let mut st = BatchState::default();
@@ -84,12 +89,24 @@ fn main() {
     let which = args.next();
     let on = |w: &str| which.as_deref().is_none_or(|x| x == w);
     if on("g1") {
-        run::<g1::Config>("G1 single ladders", batch, reps, false);
+        run::<g1::Config>("G1 single ladders", batch, reps, false, false);
     }
     if on("r4") {
-        run::<g1::Config>("G1 radix-4 sums (1, 2, 2)", batch * 3 / 2, reps, true);
+        run::<g1::Config>(
+            "G1 radix-4 sums (1, 2, 2)",
+            batch * 3 / 2,
+            reps,
+            true,
+            false,
+        );
     }
     if on("g2") {
-        run::<g2::Config>("G2 single ladders", batch, reps, false);
+        run::<g2::Config>("G2 single ladders", batch, reps, false, false);
+    }
+    if on("s1") {
+        run::<g1::Config>("G1 secret ladders", batch, reps, false, true);
+    }
+    if on("s2") {
+        run::<g2::Config>("G2 secret ladders", batch, reps, false, true);
     }
 }

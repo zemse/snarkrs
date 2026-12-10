@@ -24,6 +24,7 @@ use ark_ff::Zero;
 use snarkrs_field::bls12_381::Fr;
 
 use super::*;
+use crate::bls12_381::batch::secret::{digits, inv_fermat, SecretWork, WIN};
 use crate::bls12_381::batch::{wnaf_sparse, BatchCurve, Pt, DIGITS, TABLE};
 
 /// What the ladder needs of a lane field beyond [`Lanes`].
@@ -37,6 +38,8 @@ pub(crate) trait Lad: Lanes {
     unsafe fn zero() -> Self;
     /// The canonical form of a value below `16 p`.
     unsafe fn canon(&self) -> Self;
+    /// Element `z0` of eight rows of 64-byte words, lane `l` from `r[l]`.
+    unsafe fn from_rows(r: &[[__m512i; 4]; 8], z0: usize) -> Self;
     /// The group's endomorphism on a canonical point, `cx` and `cy` its image of `(1, 1)`.
     /// Below `MUL_B p`.
     unsafe fn endo(x: &Self, y: &Self, cx: &Self, cy: &Self) -> (Self, Self);
@@ -64,6 +67,11 @@ impl Lad for V {
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn canon(&self) -> Self {
         reduce(self)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn from_rows(r: &[[__m512i; 4]; 8], z0: usize) -> Self {
+        transpose(&core::array::from_fn(|l| r[l][z0]))
     }
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
@@ -95,6 +103,11 @@ impl Lad for V2 {
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn canon(&self) -> Self {
         V2(reduce(&self.0), reduce(&self.1))
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn from_rows(r: &[[__m512i; 4]; 8], z0: usize) -> Self {
+        V2(V::from_rows(r, z0), V::from_rows(r, z0 + 1))
     }
     /// `(conj(x) cx, conj(y) cy)`, as `psi`.
     #[inline]
@@ -702,4 +715,232 @@ unsafe fn run<P: LadCurve>(
     for (g, &f) in st.gone.iter_mut().zip(&st.fail) {
         *g |= f;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Secret scalars
+// ---------------------------------------------------------------------------
+
+/// [`invert`] with nothing that follows the values: the lanes joined on the raw field
+/// layer and the one inversion a fixed chain.
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn invert_fixed(x: &V) -> V {
+    let cols = store_lanes(&reduce(x));
+    let f: [RawFq; 8] = core::array::from_fn(|l| RawFq::from_fq(&lane_fq(&cols, l)));
+    let mut prefix = [RawFq::ONE; 8];
+    let mut acc = RawFq::ONE;
+    for l in 0..8 {
+        prefix[l] = acc;
+        acc = acc.mul(f[l]);
+    }
+    // As `invert`: `v^-1 2^-32` to `v^-1 2^32`.
+    let mut inv = inv_fermat(acc).mul(RawFq::from_fq(&Fq::from(1u128 << 64)));
+    let mut out = [[0u64; 8]; N];
+    for l in (0..8).rev() {
+        put_lane(&mut out, l, &inv.mul(prefix[l]).to_fq());
+        inv = inv.mul(f[l]);
+    }
+    load_lanes(&out)
+}
+
+/// The ladders of [`batch::secret`](crate::bls12_381::batch::secret) eight a vector:
+/// `res[j] = [k_j] pts[j]` for the scalars `dig` and `even` recode, every point finite
+/// with a nonzero `y`, and `flag[j]` set where the caller owes ladder `j`. The same
+/// rounds, operations and memory walk for every scalar: each table entry comes out of a
+/// masked scan of its part's eight rows, signs and the last correction are lane masks,
+/// and the inversion is [`invert_fixed`].
+///
+/// Callers must have checked [`on`].
+pub(crate) fn mul_secret<P: LadCurve>(
+    st: &mut State,
+    pts: &[[P::F; 2]],
+    dig: &[u8],
+    even: &[u8],
+    res: &mut [[P::F; 2]],
+    flag: &mut [u8],
+) -> SecretWork {
+    // SAFETY: the caller checked the CPU.
+    unsafe { run_secret::<P>(st, pts, dig, even, res, flag) }
+}
+
+#[target_feature(enable = "avx512f,avx512ifma")]
+unsafe fn run_secret<P: LadCurve>(
+    st: &mut State,
+    pts: &[[P::F; 2]],
+    dig: &[u8],
+    even: &[u8],
+    res: &mut [[P::F; 2]],
+    flag: &mut [u8],
+) -> SecretWork {
+    let (dims, nd) = (P::DIMS, digits::<P>());
+    let w = <P::L as Lanes>::LIMBS;
+    let row = 2 * w;
+    let vecs = <P::L as Lad>::VECS;
+    let slot = Bounds::<P::L>::SLOT;
+    let (xd, yb, yc) = (Bounds::<P::L>::XD, Bounds::<P::L>::YB, Bounds::<P::L>::YC);
+    let n = pts.len();
+    let zero_v = _mm512_setzero_si512();
+    let one = P::L::one();
+    let mut work = SecretWork {
+        ladders: n as u64,
+        rounds: TABLE as u64,
+        ..SecretWork::default()
+    };
+
+    // The tables hold multiples of the points alone.
+    st.need.clear();
+    st.need.resize(n, TABLE as u8);
+    let tab = tables::<P>(st, n, |u| pts[u]);
+    for &u in &st.bad {
+        flag[u as usize] = 1;
+    }
+    let ng = n.div_ceil(8);
+    room(&mut st.acc, ng * 2 * vecs, zero_v);
+    room(&mut st.saved, ng * slot, zero_v);
+    let acc = st.acc.as_mut_ptr();
+    let saved = st.saved.as_mut_ptr();
+    // The ladder in lane `l` of group `g`; the lanes past the last repeat it.
+    let lane = |g: usize, l: usize| (8 * g + l).min(n - 1);
+
+    // Digit `i` of part `d` for group `g`: every lane's entry out of all eight of its
+    // part's rows, and the lanes to negate.
+    let scan = |g: usize, d: usize, i: usize| -> (P::L, P::L, __mmask8) {
+        let mut rows = [[zero_v; 4]; 8];
+        let mut neg = 0u8;
+        for (l, r) in rows.iter_mut().enumerate() {
+            let j = lane(g, l);
+            let x = dig[(j * dims + d) * nd + i];
+            neg |= (x >> 7) << l;
+            let idx = u32::from(x & 127);
+            let at = tab.add((j * dims + d) * TABLE * row);
+            for e in 0..TABLE {
+                // All ones where `e` is the entry.
+                let k = ((idx ^ e as u32).wrapping_sub(1) >> 8) as __mmask8;
+                for (z, rz) in r.iter_mut().enumerate().take(row / 8) {
+                    let v = _mm512_loadu_si512(at.add(e * row + 8 * z) as *const _);
+                    *rz = _mm512_mask_blend_epi64(k, *rz, v);
+                }
+            }
+        }
+        (
+            P::L::from_rows(&rows, 0),
+            P::L::from_rows(&rows, w / 8),
+            neg,
+        )
+    };
+
+    for g in 0..ng {
+        let (x, y, neg) = scan(g, 0, nd - 1);
+        let y = P::L::select(neg, &P::L::zero().sub(&y, 2), &y);
+        x.put(acc.add(g * 2 * vecs));
+        y.put(acc.add(g * 2 * vecs + vecs));
+    }
+    work.lookups += n as u64;
+
+    // Lanes of group `g` in `m` leave the batch.
+    let flag_lanes = |flag: &mut [u8], g: usize, m: u8| {
+        for l in 0..8 {
+            if m >> l & 1 != 0 && 8 * g + l < n {
+                flag[8 * g + l] = 1;
+            }
+        }
+    };
+    // The backward half of a round over every group, the new point kept in `keep(g)`.
+    let finish = |chain: &V, keep: &dyn Fn(usize) -> __mmask8| {
+        let mut inv = invert_fixed(chain);
+        for g in (0..ng).rev() {
+            let ax = acc.add(g * 2 * vecs);
+            let ay = ax.add(vecs);
+            let (x, y) = (P::L::get(ax), P::L::get(ay));
+            let (x3, y3) = pop(saved.add(g * slot), &mut inv, &x, &y);
+            let k = keep(g);
+            P::L::select(k, &x3, &x).put(ax);
+            P::L::select(k, &y3, &y).put(ay);
+        }
+    };
+    // One addition round: `(qx, qy)` of each group from `entry`, negated in its mask.
+    let add_round = |flag: &mut [u8],
+                     entry: &dyn Fn(usize) -> (P::L, P::L, __mmask8),
+                     keep: &dyn Fn(usize) -> __mmask8| {
+        let mut chain = splat(&ONE);
+        for g in 0..ng {
+            let x = P::L::get(acc.add(g * 2 * vecs));
+            let y = P::L::get(acc.add(g * 2 * vecs + vecs));
+            let (qx, qy, neg) = entry(g);
+            let mut den = qx.sub(&x, xd);
+            let num = qy.neg_where(neg).sub(&y, yc);
+            // Taken for a partial scalar that equals a table index modulo `r` only.
+            let same = den.maybe_zero(2, xd);
+            if same != 0 {
+                let same = same & den.is_zero();
+                flag_lanes(flag, g, same & keep(g));
+                den = P::L::select(same, &one, &den);
+            }
+            push(saved.add(g * slot), &mut chain, &den, &num, &qx);
+        }
+        finish(&chain, keep);
+    };
+    let all = |_: usize| 0xffu8;
+
+    for i in (0..nd).rev() {
+        if i + 1 < nd {
+            for _ in 0..WIN {
+                let mut chain = splat(&ONE);
+                for g in 0..ng {
+                    let x = P::L::get(acc.add(g * 2 * vecs));
+                    let y = P::L::get(acc.add(g * 2 * vecs + vecs));
+                    let mut den = y.add(&y);
+                    // Only a ladder already flagged can have left the curve.
+                    let none = y.maybe_zero(0, yb - 1);
+                    if none != 0 {
+                        let none = none & y.is_zero();
+                        flag_lanes(flag, g, none);
+                        den = P::L::select(none, &one, &den);
+                    }
+                    let xx = x.sqr();
+                    let num = xx.add_lazy(&xx).add(&xx);
+                    push(saved.add(g * slot), &mut chain, &den, &num, &x);
+                }
+                finish(&chain, &all);
+                work.rounds += 1;
+                work.doublings += n as u64;
+            }
+        }
+        for d in (i + 1 == nd) as usize..dims {
+            add_round(flag, &|g| scan(g, d, i), &all);
+            work.rounds += 1;
+            work.additions += n as u64;
+            work.lookups += n as u64;
+        }
+    }
+    // An even part was recoded as itself plus one: take its point off again.
+    for d in 0..dims {
+        let entry = |g: usize| {
+            let off: [usize; 8] = core::array::from_fn(|l| (lane(g, l) * dims + d) * TABLE * row);
+            let neg = if P::PART_NEG[d] { 0 } else { 0xff };
+            (P::L::load(tab, &off, 0), P::L::load(tab, &off, w), neg)
+        };
+        let keep = |g: usize| {
+            let mut k = 0u8;
+            for l in 0..8 {
+                k |= (even[lane(g, l)] >> d & 1) << l;
+            }
+            k
+        };
+        add_round(flag, &entry, &keep);
+        work.rounds += 1;
+        work.additions += n as u64;
+    }
+
+    for g in 0..ng {
+        let x = P::L::get(acc.add(g * 2 * vecs)).leave();
+        let y = P::L::get(acc.add(g * 2 * vecs + vecs)).leave();
+        for l in 0..(n - 8 * g).min(8) {
+            res[8 * g + l] = [x[l], y[l]];
+        }
+    }
+    // The partial sums and what a round kept are as secret as the digits.
+    st.acc[..ng * 2 * vecs].fill(zero_v);
+    st.saved[..ng * slot].fill(zero_v);
+    work
 }

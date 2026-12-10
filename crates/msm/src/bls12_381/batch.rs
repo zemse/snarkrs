@@ -27,6 +27,10 @@ use snarkrs_field::bls12_381::{g1, g2, Fr};
 
 use super::glv;
 
+pub(crate) mod secret;
+
+pub use secret::{mul_batch_secret_in, scale_secret_in, SecretState, SecretWork};
+
 /// wNAF width: odd digits up to 15, eight table entries a half.
 const W: u32 = 5;
 pub(crate) const TABLE: usize = 1 << (W - 2);
@@ -48,6 +52,13 @@ pub trait BatchCurve: BlsCurve<ScalarField = Fr> {
     fn split(k: &Fr) -> [(u128, bool); MAX_DIMS];
     /// `E_d(P)` from `E_(d-1)(P)`, for `d >= 1`.
     fn endo(p: [Self::F; 2]) -> [Self::F; 2];
+    /// Bits a part stays under, one added: a multiple of four.
+    const PART_BITS: u32;
+    /// The signs [`Self::split`] gives the parts, which no scalar changes.
+    const PART_NEG: [bool; MAX_DIMS];
+    /// [`Self::split`]'s parts from the scalar's standard-form limbs, in fixed-length
+    /// arithmetic: for secret scalars.
+    fn split_secret(k: &[u64; 4]) -> [u128; MAX_DIMS];
     /// [`mul_sums_in`] on the AVX-512 IFMA ladder; `false`, and nothing done, where it
     /// does not run.
     #[doc(hidden)]
@@ -58,6 +69,10 @@ pub trait BatchCurve: BlsCurve<ScalarField = Fr> {
         ends: &[usize],
         out: &mut [Pt<Self::F>],
     ) -> bool;
+    /// The secret ladders of `st.secret` on the AVX-512 IFMA lanes; `None`, and nothing
+    /// done, where they do not run.
+    #[doc(hidden)]
+    fn ifma_secret(st: &mut BatchState<Self::F>, dig: &[u8], even: &[u8]) -> Option<SecretWork>;
 }
 
 macro_rules! ifma_sums {
@@ -93,11 +108,47 @@ macro_rules! ifma_sums {
                 false
             }
         }
+
+        #[inline]
+        fn ifma_secret(
+            st: &mut BatchState<Self::F>,
+            dig: &[u8],
+            even: &[u8],
+        ) -> Option<SecretWork> {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use super::ifma::ladder;
+                if !ladder::on() {
+                    return None;
+                }
+                let s = &mut st.secret;
+                Some(ladder::mul_secret::<Self>(
+                    &mut st.ifma,
+                    &s.pts,
+                    dig,
+                    even,
+                    &mut s.res,
+                    &mut s.flag,
+                ))
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = (st, dig, even);
+                None
+            }
+        }
     };
 }
 
 impl BatchCurve for g1::Config {
     const DIMS: usize = 2;
+    const PART_BITS: u32 = 128;
+    const PART_NEG: [bool; MAX_DIMS] = [false; MAX_DIMS];
+    #[inline]
+    fn split_secret(k: &[u64; 4]) -> [u128; MAX_DIMS] {
+        let (k1, k2) = secret::split_lambda(k);
+        [k1, k2, 0, 0]
+    }
     #[inline]
     fn split(k: &Fr) -> [(u128, bool); MAX_DIMS] {
         let (k1, k2) = glv::split(&k.into_bigint().0);
@@ -112,6 +163,12 @@ impl BatchCurve for g1::Config {
 
 impl BatchCurve for g2::Config {
     const DIMS: usize = 4;
+    const PART_BITS: u32 = 64;
+    const PART_NEG: [bool; MAX_DIMS] = [false, true, false, true];
+    #[inline]
+    fn split_secret(k: &[u64; 4]) -> [u128; MAX_DIMS] {
+        secret::split_z(k)
+    }
     /// `k`'s digits in base `z`, four of them since `k < r < z^4`. `[z^d] P` is
     /// `(-1)^d psi^d(P)`, so the odd digits are negated.
     #[inline]
@@ -161,6 +218,7 @@ pub struct BatchState<F: BlsField> {
     adds: Vec<(usize, [F; 2])>,
     ends: Vec<usize>,
     s: Scratch<F>,
+    secret: SecretState<F>,
     #[cfg(target_arch = "x86_64")]
     ifma: super::ifma::ladder::State,
 }
@@ -186,6 +244,7 @@ impl<F: BlsField> Default for BatchState<F> {
             adds: Vec::new(),
             ends: Vec::new(),
             s: Scratch::default(),
+            secret: SecretState::default(),
             #[cfg(target_arch = "x86_64")]
             ifma: Default::default(),
         }
@@ -581,6 +640,19 @@ pub fn invert_pairs<F: BlsField>(
     den: &[F],
     norm: &mut Vec<RawFq>,
     pre: &mut Vec<RawFq>,
+    f: impl FnMut(usize, F, Option<(usize, F)>),
+) {
+    let inv = |x: RawFq| x.inv().expect("a product of nonzero norms");
+    invert_pairs_by(den, norm, pre, inv, f)
+}
+
+/// [`invert_pairs`] with the one field inversion done by `inv`.
+#[inline(always)]
+fn invert_pairs_by<F: BlsField>(
+    den: &[F],
+    norm: &mut Vec<RawFq>,
+    pre: &mut Vec<RawFq>,
+    inv: impl Fn(RawFq) -> RawFq,
     mut f: impl FnMut(usize, F, Option<(usize, F)>),
 ) {
     let n = den.len();
@@ -603,7 +675,7 @@ pub fn invert_pairs<F: BlsField>(
         pre[n - 1] = b;
         b = b.mul(norm[n - 1]);
     }
-    let ab = a.mul(b).inv().expect("a product of nonzero norms");
+    let ab = inv(a.mul(b));
     let (mut ia, mut ib) = (ab.mul(b), ab.mul(a));
     let back = |k: usize, i: RawFq| den[k].inv_from_norm(i);
     if n % 2 == 1 {

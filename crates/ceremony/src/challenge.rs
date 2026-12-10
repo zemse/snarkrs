@@ -367,7 +367,7 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
             .par_chunks_exact(G::SG)
             .map(G::decode_uncompressed)
             .collect::<Result<Vec<Affine<G::Config>>, _>>()?;
-        G::apply_key(scale, &mut points, t, inc)?;
+        G::apply_secret_key(scale, &mut points, t, inc)?;
         let out = &mut c[..n * G::SCG];
         points
             .par_iter()

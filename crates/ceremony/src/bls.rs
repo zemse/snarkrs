@@ -165,6 +165,24 @@ pub fn apply_key_with<P: BlsAccelGroup>(
     P::accel_apply_key(key, points, first, inc)
 }
 
+/// [`apply_key_with`] when `first` and `inc` are a contribution's private scalars: `key`'s
+/// constant-time path, which is the CPU's `snarkrs_msm::bls12_381::batch::scale_secret_in`
+/// unless the engine brings its own. A block with a point outside the subgroup still goes
+/// to [`crate::ark`]'s literal arithmetic, which is not constant time: the endomorphisms
+/// are not the scalar multiple there.
+pub fn apply_secret_key_with<P: BlsAccelGroup>(
+    key: &dyn BlsKeyScale,
+    points: &mut [Affine<P>],
+    first: Fr,
+    inc: Fr,
+) -> Result<(), AccelError> {
+    if first_outside(points).is_some() {
+        crate::ark::apply_key(points, first, inc);
+        return Ok(());
+    }
+    P::accel_apply_secret_key(key, points, first, inc)
+}
+
 /// The CPU engine's key scale, every point in the subgroup: batched GLV ladders, one `inc`
 /// power a task and a running product inside it.
 fn scale<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr) {

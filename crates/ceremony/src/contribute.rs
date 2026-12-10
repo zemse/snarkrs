@@ -489,7 +489,15 @@ fn apply_inner<C: CeremonyCurve>(
         w.write_section_verbatim(id, file.unique_section(id)?)?;
     }
     for id in [S_C, S_H] {
-        apply_key_to_section::<C>(&mut w, file.unique_section(id)?, id, *inv_delta, key)?;
+        let secret = kind != ContributionKind::Beacon;
+        apply_key_to_section::<C>(
+            &mut w,
+            file.unique_section(id)?,
+            id,
+            *inv_delta,
+            secret,
+            key,
+        )?;
     }
     w.start_section(S_MPC_PARAMS)?;
     mpc.write(&mut w)?;
@@ -529,6 +537,7 @@ fn apply_key_to_section<C: CeremonyCurve>(
     body: &[u8],
     id: u32,
     k: C::ScalarField,
+    secret: bool,
     key: &C::KeyScale<'_>,
 ) -> Result<(), CeremonyError> {
     let sg1 = C::SG1;
@@ -543,7 +552,11 @@ fn apply_key_to_section<C: CeremonyCurve>(
         let mut points = binfile::decode_records(chunk, sg1, C::G1Affine::identity(), |_, b| {
             binfile::g1_of::<C>(b)
         })?;
-        C::apply_key_g1(key, &mut points, k, C::ScalarField::ONE)?;
+        if secret {
+            C::apply_secret_key_g1(key, &mut points, k, C::ScalarField::ONE)?;
+        } else {
+            C::apply_key_g1(key, &mut points, k, C::ScalarField::ONE)?;
+        }
         Ok(points)
     };
     // Chunk `i` is written on this thread while the pool decodes and scales chunk `i + 1`,

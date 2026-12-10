@@ -409,7 +409,7 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
                     .par_chunks_exact(sg1)
                     .map(g1_from_uncompressed_of::<C>)
                     .collect::<Result<Vec<_>, _>>()?;
-                C::apply_key_g1(scale, &mut points, *inv_delta, C::ScalarField::ONE)?;
+                C::apply_secret_key_g1(scale, &mut points, *inv_delta, C::ScalarField::ONE)?;
                 for p in &points {
                     w.write_all(&g1_u::<C>(p))?;
                 }

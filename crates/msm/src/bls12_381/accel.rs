@@ -42,6 +42,57 @@ pub trait BlsKeyScale: Send + Sync {
 
     fn apply_key_g1(&self, points: &mut [G1Affine], first: Fr, inc: Fr) -> Result<(), AccelError>;
     fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError>;
+
+    /// [`Self::apply_key_g1`] when `first` and `inc` are a contribution's private scalars:
+    /// every point in the prime-order subgroup. The CPU's constant-time ladders
+    /// ([`scale_secret`]) whatever the engine, unless it overrides this with a path that
+    /// makes the same promise.
+    fn apply_secret_key_g1(
+        &self,
+        points: &mut [G1Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        scale_secret(points, first, inc);
+        Ok(())
+    }
+    /// [`Self::apply_secret_key_g1`] on G2.
+    fn apply_secret_key_g2(
+        &self,
+        points: &mut [G2Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        scale_secret(points, first, inc);
+        Ok(())
+    }
+}
+
+/// Points per task of [`scale_secret`], which is also the batch its ladders share an
+/// inversion across.
+const SECRET_TASK: usize = 1024;
+
+/// `P_i *= first * inc^i` in place for secret `first` and `inc`, every point in the
+/// prime-order subgroup: [`batch::scale_secret_in`] over the pool. The scalars themselves
+/// are ark's products, which end on a conditional subtraction.
+pub fn scale_secret<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
+    use ark_ff::{Field, Zero};
+    use rayon::prelude::*;
+    points
+        .par_chunks_mut(SECRET_TASK)
+        .enumerate()
+        .for_each_init(BatchState::default, |st, (k, chunk)| {
+            let mut t = first * inc.pow([(k * SECRET_TASK) as u64]);
+            let mut scalars: Vec<Fr> = (0..chunk.len())
+                .map(|_| {
+                    let s = t;
+                    t *= inc;
+                    s
+                })
+                .collect();
+            batch::scale_secret_in(st, chunk, &scalars);
+            scalars.fill(Fr::zero());
+        });
 }
 
 /// `G.lagrangeEvaluations` of one block: `a_j = (1/n) sum_k a_k w^(-jk)` over the group,
@@ -138,6 +189,13 @@ pub trait BlsAccelGroup: BatchCurve + MsmCurve {
         first: Fr,
         inc: Fr,
     ) -> Result<(), AccelError>;
+    /// [`BlsKeyScale::apply_secret_key_g1`] or `_g2`.
+    fn accel_apply_secret_key(
+        key: &dyn BlsKeyScale,
+        points: &mut [Affine<Self>],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError>;
     /// `f` on this thread's ladder state for the group.
     fn with_state<R>(f: impl FnOnce(&mut BatchState<Self::F>) -> R) -> R;
 }
@@ -180,6 +238,14 @@ impl BlsAccelGroup for g1::Config {
     ) -> Result<(), AccelError> {
         key.apply_key_g1(points, first, inc)
     }
+    fn accel_apply_secret_key(
+        key: &dyn BlsKeyScale,
+        points: &mut [G1Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        key.apply_secret_key_g1(points, first, inc)
+    }
     fn with_state<R>(f: impl FnOnce(&mut BatchState<RawFq>) -> R) -> R {
         STATE_G1.with_borrow_mut(f)
     }
@@ -217,6 +283,14 @@ impl BlsAccelGroup for g2::Config {
         inc: Fr,
     ) -> Result<(), AccelError> {
         key.apply_key_g2(points, first, inc)
+    }
+    fn accel_apply_secret_key(
+        key: &dyn BlsKeyScale,
+        points: &mut [G2Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        key.apply_secret_key_g2(points, first, inc)
     }
     fn with_state<R>(f: impl FnOnce(&mut BatchState<RawFq2>) -> R) -> R {
         STATE_G2.with_borrow_mut(f)

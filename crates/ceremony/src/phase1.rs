@@ -253,6 +253,8 @@ struct SectionPlan<F: zeroize::Zeroize> {
     n_points: usize,
     first: F,
     inc: F,
+    /// Whether they are a contributor's entropy, as against a beacon's public key.
+    secret: bool,
     /// Which transformed point the contribution record keeps: element 1 for sections 2 and
     /// 3 (`tau*G1`, `tau*G2`), element 0 for 4, 5 and 6.
     keep: usize,
@@ -294,7 +296,11 @@ fn process_section<C: CeremonyCurve, G: Group<C>>(
         let raw = ptau.section_elements(plan.id, G::SG, done, n)?;
         let mut points =
             binfile::decode_records(raw, G::SG, Affine::identity(), |_, b| G::decode_lem(b))?;
-        G::apply_key(scale, &mut points, t, plan.inc)?;
+        if plan.secret {
+            G::apply_secret_key(scale, &mut points, t, plan.inc)?;
+        } else {
+            G::apply_key(scale, &mut points, t, plan.inc)?;
+        }
 
         let lem_out = &mut lem[..n * G::SG];
         let comp_out = &mut comp[..n * G::SCG];
@@ -420,12 +426,14 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     );
     let prior_records = &prior[4..];
 
+    let secret = kind != ContributionKind::Beacon;
     let plans = [
         SectionPlan {
             id: ptau::S_TAU_G1,
             n_points: n * 2 - 1,
             first: C::ScalarField::ONE,
             inc: *key.tau.prv_key.expose(),
+            secret,
             keep: 1,
         },
         SectionPlan {
@@ -433,6 +441,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
             n_points: n,
             first: C::ScalarField::ONE,
             inc: *key.tau.prv_key.expose(),
+            secret,
             keep: 1,
         },
         SectionPlan {
@@ -440,6 +449,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
             n_points: n,
             first: *key.alpha.prv_key.expose(),
             inc: *key.tau.prv_key.expose(),
+            secret,
             keep: 0,
         },
         SectionPlan {
@@ -447,6 +457,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
             n_points: n,
             first: *key.beta.prv_key.expose(),
             inc: *key.tau.prv_key.expose(),
+            secret,
             keep: 0,
         },
         SectionPlan {
@@ -454,6 +465,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
             n_points: 1,
             first: *key.beta.prv_key.expose(),
             inc: *key.tau.prv_key.expose(),
+            secret,
             keep: 0,
         },
     ];

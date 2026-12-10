@@ -87,6 +87,26 @@ pub trait CeremonyCurve: Curve + Sized {
         first: Self::ScalarField,
         inc: Self::ScalarField,
     ) -> Result<(), AccelError>;
+    /// [`Self::apply_key_g1`] when `first` and `inc` are a contribution's private scalars
+    /// (`contribute`, never `beacon`, whose key anyone recomputes). BLS12-381 takes its
+    /// constant-time ladders; a curve without them falls back to [`Self::apply_key_g1`].
+    fn apply_secret_key_g1(
+        key: &Self::KeyScale<'_>,
+        points: &mut [Self::G1Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    ) -> Result<(), AccelError> {
+        Self::apply_key_g1(key, points, first, inc)
+    }
+    /// [`Self::apply_secret_key_g1`] on G2.
+    fn apply_secret_key_g2(
+        key: &Self::KeyScale<'_>,
+        points: &mut [Self::G2Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    ) -> Result<(), AccelError> {
+        Self::apply_key_g2(key, points, first, inc)
+    }
 
     fn msm_g1(
         msm: &Self::Msm<'_>,
@@ -406,6 +426,24 @@ impl CeremonyCurve for Bls12_381 {
         crate::bls::apply_key_with(key, points, first, inc)
     }
 
+    fn apply_secret_key_g1(
+        key: &Self::KeyScale<'_>,
+        points: &mut [Self::G1Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    ) -> Result<(), AccelError> {
+        crate::bls::apply_secret_key_with(key, points, first, inc)
+    }
+
+    fn apply_secret_key_g2(
+        key: &Self::KeyScale<'_>,
+        points: &mut [Self::G2Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    ) -> Result<(), AccelError> {
+        crate::bls::apply_secret_key_with(key, points, first, inc)
+    }
+
     fn msm_g1(
         msm: &Self::Msm<'_>,
         bases: &[Self::G1Affine],
@@ -529,6 +567,13 @@ pub trait Group<C: CeremonyCurve>: Send + Sync + 'static {
         first: C::ScalarField,
         inc: C::ScalarField,
     ) -> Result<(), AccelError>;
+    /// [`CeremonyCurve::apply_secret_key_g1`] or `_g2`.
+    fn apply_secret_key(
+        key: &C::KeyScale<'_>,
+        points: &mut [Affine<Self::Config>],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError>;
     fn msm(
         msm: &C::Msm<'_>,
         bases: &[Affine<Self::Config>],
@@ -581,6 +626,15 @@ impl<C: CeremonyCurve> Group<C> for G1 {
         inc: C::ScalarField,
     ) -> Result<(), AccelError> {
         C::apply_key_g1(key, points, first, inc)
+    }
+    #[inline]
+    fn apply_secret_key(
+        key: &C::KeyScale<'_>,
+        points: &mut [C::G1Affine],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError> {
+        C::apply_secret_key_g1(key, points, first, inc)
     }
     #[inline]
     fn msm(
@@ -643,6 +697,15 @@ impl<C: CeremonyCurve> Group<C> for G2 {
         inc: C::ScalarField,
     ) -> Result<(), AccelError> {
         C::apply_key_g2(key, points, first, inc)
+    }
+    #[inline]
+    fn apply_secret_key(
+        key: &C::KeyScale<'_>,
+        points: &mut [C::G2Affine],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError> {
+        C::apply_secret_key_g2(key, points, first, inc)
     }
     #[inline]
     fn msm(
