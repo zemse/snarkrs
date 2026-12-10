@@ -72,6 +72,17 @@ pub trait BatchCurve: BlsCurve<ScalarField = Fr> {
         ends: &[usize],
         out: &mut [Pt<Self::F>],
     ) -> bool;
+    /// [`mul_sums_of_in`] on the AVX-512 IFMA ladder; `false`, and nothing done, where it
+    /// does not run.
+    #[doc(hidden)]
+    fn ifma_sums_of(
+        st: &mut BatchState<Self::F>,
+        bases: &[[Self::F; 2]],
+        which: &[u32],
+        scalars: &[Fr],
+        ends: &[usize],
+        out: &mut [Pt<Self::F>],
+    ) -> bool;
     /// The secret ladders of `st.secret` on the AVX-512 IFMA lanes; `None`, and nothing
     /// done, where they do not run.
     #[doc(hidden)]
@@ -108,6 +119,43 @@ macro_rules! ifma_sums {
             #[cfg(not(target_arch = "x86_64"))]
             {
                 let _ = (st, points, scalars, ends, out);
+                false
+            }
+        }
+
+        #[inline]
+        fn ifma_sums_of(
+            st: &mut BatchState<Self::F>,
+            bases: &[[Self::F; 2]],
+            which: &[u32],
+            scalars: &[Fr],
+            ends: &[usize],
+            out: &mut [Pt<Self::F>],
+        ) -> bool {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use super::ifma::ladder;
+                if !ladder::on()
+                    || !ladder::mul_sums_of::<Self>(&mut st.ifma, bases, which, scalars, ends, out)
+                {
+                    return false;
+                }
+                let mut from = 0;
+                for (i, &to) in ends.iter().enumerate() {
+                    if st.ifma.gone[i] {
+                        let points: Vec<Pt<Self::F>> = which[from..to]
+                            .iter()
+                            .map(|&t| Some(bases[t as usize]))
+                            .collect();
+                        out[i] = exact_sum::<Self>(&points, &scalars[from..to]);
+                    }
+                    from = to;
+                }
+                true
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = (st, bases, which, scalars, ends, out);
                 false
             }
         }
@@ -337,6 +385,47 @@ pub fn mul_sums_in<P: BatchCurve>(
     mul_sums_scalar::<P>(st, points, scalars, ends, out);
 }
 
+/// Whether [`mul_sums_of_in`] has the AVX-512 IFMA ladder under it, which shares a base's
+/// table between its terms and takes a coefficient of 1 or -1 as one addition.
+pub fn mul_sums_of_shares() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::ifma::ladder::on()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// [`mul_sums_in`] over terms that name their points: term `t` is `[k_t] bases[which[t]]`,
+/// every base finite and in the prime-order subgroup. `ends` cuts the terms into the sums
+/// as there, a sum of any length.
+pub fn mul_sums_of_in<P: BatchCurve>(
+    st: &mut BatchState<P::F>,
+    bases: &[[P::F; 2]],
+    which: &[u32],
+    scalars: &[Fr],
+    ends: &[usize],
+    out: &mut [Pt<P::F>],
+) {
+    assert_eq!(which.len(), scalars.len(), "one scalar per term");
+    assert_eq!(ends.len(), out.len(), "one end per output");
+    assert!(
+        ends.windows(2).all(|w| w[0] <= w[1]) && ends.last().map_or(0, |&e| e) == which.len(),
+        "ends run up to the term count"
+    );
+    assert!(
+        which.iter().all(|&t| (t as usize) < bases.len()),
+        "a term names one of the bases"
+    );
+    if P::ifma_sums_of(st, bases, which, scalars, ends, out) {
+        return;
+    }
+    let points: Vec<Pt<P::F>> = which.iter().map(|&t| Some(bases[t as usize])).collect();
+    mul_sums_scalar::<P>(st, &points, scalars, ends, out);
+}
+
 /// [`mul_sums_in`] on the scalar field layer, every ladder of the batch in lockstep.
 fn mul_sums_scalar<P: BatchCurve>(
     st: &mut BatchState<P::F>,
@@ -511,22 +600,25 @@ fn exact_sum<P: BatchCurve>(points: &[Pt<P::F>], scalars: &[Fr]) -> Pt<P::F> {
 /// position. Returns one past the last nonzero digit. `k` must be below `2^128 - 2^(W-1)`
 /// so a negative digit's carry cannot overflow, which both GLV halves are.
 #[inline]
-pub(crate) fn wnaf_sparse(mut k: u128, mut f: impl FnMut(usize, i8)) -> usize {
+pub(crate) fn wnaf_sparse(k: u128, f: impl FnMut(usize, i8)) -> usize {
+    wnaf_sparse_w(k, W, f)
+}
+
+/// [`wnaf_sparse`] at width `w`, from 2 to 8: odd digits up to `2^(w - 1) - 1`.
+#[inline(always)]
+pub(crate) fn wnaf_sparse_w(mut k: u128, w: u32, mut f: impl FnMut(usize, i8)) -> usize {
     let mut pos = 0usize;
     let mut len = 0;
     while k != 0 {
         let z = k.trailing_zeros();
         k >>= z;
         pos += z as usize;
-        let m = (k & ((1 << W) - 1)) as i8;
-        let d = if m >= 1 << (W - 1) { m - (1 << W) } else { m };
+        let m = (k & ((1 << w) - 1)) as i16;
+        let d = (if m >= 1 << (w - 1) { m - (1 << w) } else { m }) as i8;
         f(pos, d);
         len = pos + 1;
-        k = if d >= 0 {
-            k - d as u128
-        } else {
-            k + (-d) as u128
-        };
+        // Less the digit, whose sign is as likely either way: no branch on it.
+        k = k.wrapping_sub(d as i128 as u128);
         k >>= 1;
         pos += 1;
     }
@@ -854,6 +946,97 @@ mod tests {
             let mut want = vec![None; ends.len()];
             mul_sums_scalar::<g1::Config>(&mut st, &raw, &ks, &ends, &mut want);
             assert_eq!(got, want, "n {n}");
+        }
+    }
+
+    /// [`mul_sums_of_in`] against the literal sums: `bases` points under `n` sums of
+    /// `shape`'s lengths, their coefficients general, 1, -1 and 0 by `units` in 16, with
+    /// empty sums, sums of one term, sums of units alone, a base twice in a sum (which
+    /// leaves the batch) and a base in sums far apart.
+    fn sums_of<P: BatchCurve>(bases: usize, n: usize, shape: usize, units: u32, seed: u64) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let g = Projective::<P>::generator() * Fr::rand(&mut rng);
+        let pts: Vec<Affine<P>> = (0..bases)
+            .map(|i| (g * Fr::from(i as u64 + 2)).into_affine())
+            .collect();
+        let raw: Vec<[P::F; 2]> = pts.iter().map(|p| P::raw_xy(p)).collect();
+        let (mut which, mut ks, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..n {
+            let len = match shape {
+                0 => 1,
+                1 => i % 5,
+                2 => 1 + i % 23,
+                _ => [0, 1, 40, 2, 300][i % 5],
+            };
+            for j in 0..len {
+                which.push(match rng.gen_range(0..8u32) {
+                    0 => (i % bases) as u32,
+                    1 if j > 0 => which[which.len() - 1],
+                    _ => rng.gen_range(0..bases as u32),
+                });
+                ks.push(match rng.gen_range(0..16u32) {
+                    x if x < units => [Fr::from(1u64), -Fr::from(1u64)][x as usize % 2],
+                    15 => Fr::from(0u64),
+                    14 => Fr::from(rng.gen::<u64>() >> rng.gen_range(0..64u32)),
+                    _ => Fr::rand(&mut rng),
+                });
+            }
+            ends.push(which.len());
+        }
+        let mut st = BatchState::default();
+        let mut got = vec![None; n];
+        mul_sums_of_in::<P>(&mut st, &raw, &which, &ks, &ends, &mut got);
+        let mut from = 0;
+        for (i, (o, &to)) in got.iter().zip(&ends).enumerate() {
+            let mut w = Projective::<P>::zero();
+            for u in from..to {
+                w += pts[which[u] as usize] * ks[u];
+            }
+            from = to;
+            assert_eq!(
+                P::affine(*o),
+                w.into_affine(),
+                "bases {bases} n {n} shape {shape} units {units} sum {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn sums_of_named_bases_match_the_literal_sums_g1() {
+        // Terms a base from under one to over a hundred, so every window width runs.
+        for (seed, &(bases, n, shape, units)) in [
+            (1, 1, 0, 0),
+            (1, 9, 1, 8),
+            (3, 40, 2, 4),
+            (700, 300, 1, 0),
+            (300, 300, 2, 0),
+            (60, 300, 2, 2),
+            (12, 300, 2, 6),
+            (5, 2100, 1, 12),
+            (40, 9, 3, 1),
+            (2, 1200, 0, 16),
+        ]
+        .iter()
+        .enumerate()
+        {
+            sums_of::<g1::Config>(bases, n, shape, units, 31 + seed as u64);
+        }
+    }
+
+    #[test]
+    fn sums_of_named_bases_match_the_literal_sums_g2() {
+        for (seed, &(bases, n, shape, units)) in [
+            (1, 3, 1, 8),
+            (200, 90, 1, 0),
+            (40, 90, 2, 3),
+            (4, 120, 2, 6),
+            (3, 1100, 0, 16),
+            (9, 5, 3, 1),
+        ]
+        .iter()
+        .enumerate()
+        {
+            sums_of::<g2::Config>(bases, n, shape, units, 41 + seed as u64);
         }
     }
 
