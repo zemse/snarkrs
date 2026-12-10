@@ -497,21 +497,20 @@ fn every_window_width_matches() {
     let (fv, sv) = (fast.view(500..2500), slow.view(500..2500));
     let scan = super::super::prescan(fv, &s, Work::Variable);
     for c in 4..=super::super::MAX_WINDOW {
-        let n_buckets = 1usize << (c - 1);
-        let batch = super::super::BATCH.min(n_buckets / 2);
         for w in 0..RECODE_BITS.div_ceil(c as usize) {
             let range = 0..scan.idx.len();
+            let copies = super::super::window_copies(w, c, RECODE_BITS - 1);
             let f = <g1::Config as MsmCurve>::fast_window(
                 fv,
                 &scan.idx,
                 &scan.val,
                 w,
                 c,
+                copies,
                 Work::Variable,
-                batch,
             )
             .unwrap();
-            let g = super::super::window_range(sv, &scan, range, w, c, Work::Variable);
+            let g = super::super::window_range(sv, &scan, range, w, c, copies, Work::Variable);
             assert!(same(&f, &g), "c {c} w {w}");
         }
     }

@@ -34,7 +34,7 @@ use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ff::{PrimeField, Zero};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::fill::BucketFill;
-use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz};
+use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz, GLV_LAMBDA};
 use snarkrs_field::bls12_381::raw::BlsField;
 use snarkrs_field::bls12_381::subgroup::SubgroupError;
 use snarkrs_field::bls12_381::{g1, g2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
@@ -105,9 +105,12 @@ pub trait MsmCurve: BlsCurve {
         val: &[u128],
         w: usize,
         c: u32,
+        copies: usize,
         work: Work,
-        batch: usize,
     ) -> Option<Xyzz<Self::F>>;
+
+    /// [`Self::pack`] from affine points, a row a point, no GLV image.
+    fn pack_points(points: &[Affine<Self>]) -> Option<(Vec<u64>, usize, usize)>;
 
     /// The batched subgroup check of `points` on the IFMA fill, or `None` where that fill
     /// does not run.
@@ -137,8 +140,8 @@ macro_rules! msm_curve {
                 val: &[u128],
                 w: usize,
                 c: u32,
+                copies: usize,
                 work: Work,
-                batch: usize,
             ) -> Option<Xyzz<Self::F>> {
                 if bases.rows.is_empty() {
                     return None;
@@ -146,13 +149,27 @@ macro_rules! msm_curve {
                 #[cfg(target_arch = "x86_64")]
                 {
                     Some(ifma::window_range::<Self>(
-                        bases, idx, val, w, c, work, batch,
+                        bases, idx, val, w, c, copies, work,
                     ))
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {
-                    let _ = (idx, val, w, c, work, batch);
+                    let _ = (idx, val, w, c, copies, work);
                     unreachable!("rows are only packed on x86_64")
+                }
+            }
+
+            fn pack_points(points: &[Affine<Self>]) -> Option<(Vec<u64>, usize, usize)> {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    use ifma::Lanes;
+                    let row = 2 * <<Self as ifma::IfmaCurve>::L as Lanes>::LIMBS;
+                    ifma::pack_points::<Self>(points).map(|(rows, skew)| (rows, row, skew))
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = points;
+                    None
                 }
             }
 
@@ -355,12 +372,13 @@ fn signed_digit(v: u128, w: usize, c: u32) -> i32 {
     b - ((b >> (c - 1)) << c) + (x & 1) as i32
 }
 
-/// Window width for `m` entries: `windows * (m + 4 * 2^(c-1) * ranges)`, a bucket's two
-/// running-sum additions (madd plus XYZZ add, about 24M) weighted as four batched fills.
-fn window_size(m: usize, threads: usize) -> u32 {
+/// Window width for `m` entries of `bits` bits: `windows * (m + 4 * 2^(c-1) * ranges)`, a
+/// bucket's two running-sum additions (madd plus XYZZ add, about 24M) weighted as four
+/// batched fills.
+fn window_size(m: usize, bits: usize, threads: usize) -> u32 {
     let mut best = (4, u128::MAX);
     for c in 4..=MAX_WINDOW {
-        let windows = RECODE_BITS.div_ceil(c as usize);
+        let windows = (bits + 1).div_ceil(c as usize);
         let ranges = ranges(m, c, windows, threads);
         let cost = windows as u128 * (m as u128 + 4 * (1u128 << (c - 1)) * ranges as u128);
         if cost < best.1 {
@@ -378,15 +396,15 @@ fn ranges(m: usize, c: u32, windows: usize, threads: usize) -> usize {
         .clamp(1, (m / (CHUNK_BUCKET_RATIO << (c - 1))).max(1))
 }
 
-/// Copies of each bucket that window `w` of width `c` spreads its entries over. The top
-/// window holds only the bits left of 128 plus a carry, so its digits stop at
-/// `2^(128 - off)`. It keeps a full window's `2^(c-1)` buckets by giving each digit
-/// `copies` of them, entry `i` of a range in copy `i mod copies`, so its rounds fill as
-/// any other window's instead of retrying nearly every insert; the running sum adds the
-/// copies of a digit up before weighting them.
-fn window_copies(w: usize, c: u32) -> usize {
+/// Copies of each bucket that window `w` of width `c` spreads its entries over, the
+/// entries below `2^bits`. The top window holds only the bits left of `bits` plus a carry,
+/// so its digits stop at `2^(bits - off)`. It keeps a full window's `2^(c-1)` buckets by
+/// giving each digit `copies` of them, entry `i` of a range in copy `i mod copies`, so its
+/// rounds fill as any other window's instead of retrying nearly every insert; the running
+/// sum adds the copies of a digit up before weighting them.
+fn window_copies(w: usize, c: u32, bits: usize) -> usize {
     let off = w * c as usize;
-    1 << (c as usize - 1).saturating_sub(128usize.saturating_sub(off))
+    1 << (c as usize - 1).saturating_sub(bits.saturating_sub(off))
 }
 
 /// One window over one range of the scan: fill, then the running sum.
@@ -396,19 +414,18 @@ fn window_range<P: MsmCurve>(
     range: core::ops::Range<usize>,
     w: usize,
     c: u32,
+    copies: usize,
     work: Work,
 ) -> Xyzz<P::F> {
-    let n_buckets = 1usize << (c - 1);
-    let batch = BATCH.min(n_buckets / 2);
     let (idx, val) = (&scan.idx[range.clone()], &scan.val[range.clone()]);
-    if let Some(sum) = P::fast_window(bases, idx, val, w, c, work, batch) {
+    if let Some(sum) = P::fast_window(bases, idx, val, w, c, copies, work) {
         return sum;
     }
-    let mut fill = BucketFill::<P>::new(n_buckets, batch);
+    let n_buckets = 1usize << (c - 1);
+    let mut fill = BucketFill::<P>::new(n_buckets, BATCH.min(n_buckets / 2));
     // Where a zero digit's addition goes under `Work::Constant`, XYZZ rather than a batched
     // slot as on BN254. Never read into the result; `black_box` keeps the additions.
     let mut dummy = Xyzz::<P::F>::ZERO;
-    let copies = window_copies(w, c);
     for (i, k) in range.enumerate() {
         let d = signed_digit(scan.val[k], w, c);
         if d == 0 {
@@ -465,12 +482,24 @@ pub fn msm_view_on<P: MsmCurve>(
     threads: usize,
 ) -> Projective<P> {
     let scan = prescan(bases, scalars, work);
+    msm_scan(bases, &scan, RECODE_BITS - 1, work, threads)
+}
+
+/// The windows over a scan whose entries are below `2^bits`: `bits + 1` bits of signed
+/// digits, the one more for the top window's carry.
+fn msm_scan<P: MsmCurve>(
+    bases: BasesView<'_, P>,
+    scan: &Scan,
+    bits: usize,
+    work: Work,
+    threads: usize,
+) -> Projective<P> {
     let m = scan.idx.len();
     if m == 0 {
         return Projective::zero();
     }
-    let c = window_size(m, threads);
-    let windows = RECODE_BITS.div_ceil(c as usize);
+    let c = window_size(m, bits, threads);
+    let windows = (bits + 1).div_ceil(c as usize);
     let ranges = ranges(m, c, windows, threads);
     let per = m.div_ceil(ranges);
     let tasks: Vec<(usize, usize)> = (0..windows)
@@ -481,7 +510,8 @@ pub fn msm_view_on<P: MsmCurve>(
         .map(|(w, r)| {
             let lo = r * per;
             let hi = ((r + 1) * per).min(m);
-            (w, window_range(bases, &scan, lo..hi, w, c, work))
+            let copies = window_copies(w, c, bits);
+            (w, window_range(bases, scan, lo..hi, w, c, copies, work))
         })
         .collect();
     let mut sums = vec![Xyzz::<P::F>::ZERO; windows];
@@ -498,9 +528,98 @@ pub fn msm_view_on<P: MsmCurve>(
     P::projective(&acc)
 }
 
-/// [`msm`] over ark affine bases, building the GLV layout on the way.
+/// [`msm`] over ark affine bases, building the GLV layout on the way, or, when every scalar
+/// is below `lambda`, [`msm_below_lambda`]'s.
 pub fn msm_affine<P: MsmCurve>(bases: &[Affine<P>], scalars: &[Fr]) -> Projective<P> {
-    msm(&Bases::new(bases), scalars)
+    match msm_below_lambda(bases, scalars) {
+        Some(sum) => sum,
+        None => msm(&Bases::new(bases), scalars),
+    }
+}
+
+/// `sum_i scalars[i] * bases[i]` when every scalar is below `lambda`, `None` when one is
+/// not. Such a scalar is its own short half, so no base's GLV image is built, converted
+/// or read, a slot is a base, and the windows cover the longest scalar and no more: three
+/// of width 11 over 2^18 scalars of 32 bits, where the 129-bit plan reduces ten. With no
+/// image in it the sum is the literal one on any points, in the subgroup or not.
+pub fn msm_below_lambda<P: MsmCurve>(bases: &[Affine<P>], scalars: &[Fr]) -> Option<Projective<P>> {
+    assert_eq!(
+        bases.len(),
+        scalars.len(),
+        "MSM length mismatch: {} bases, {} scalars",
+        bases.len(),
+        scalars.len()
+    );
+    assert!(
+        bases.len() <= u32::MAX as usize,
+        "too many bases for 32-bit indices"
+    );
+    let parts: Vec<(Vec<u32>, Vec<u128>)> = scalars
+        .par_chunks(SCAN_CHUNK)
+        .zip(bases.par_chunks(SCAN_CHUNK))
+        .enumerate()
+        .map(|(c, (chunk, points))| {
+            let mut idx = Vec::with_capacity(chunk.len());
+            let mut val = Vec::with_capacity(chunk.len());
+            for (j, (s, p)) in chunk.iter().zip(points).enumerate() {
+                let l = s.into_bigint().0;
+                let k = u128::from(l[1]) << 64 | u128::from(l[0]);
+                if l[2] != 0 || l[3] != 0 || k >= GLV_LAMBDA {
+                    return None;
+                }
+                if k != 0 && !p.infinity {
+                    idx.push((c * SCAN_CHUNK + j) as u32);
+                    val.push(k);
+                }
+            }
+            Some((idx, val))
+        })
+        .collect::<Option<_>>()?;
+    let total = parts.iter().map(|p| p.0.len()).sum();
+    let mut scan = Scan {
+        idx: Vec::with_capacity(total),
+        val: Vec::with_capacity(total),
+    };
+    let mut longest = 0;
+    for (i, v) in &parts {
+        scan.idx.extend_from_slice(i);
+        scan.val.extend_from_slice(v);
+        longest |= v.iter().fold(0, |a, b| a | b);
+    }
+    let bits = (u128::BITS - longest.leading_zeros()) as usize;
+    // The IFMA fill reads its rows and nothing else; the scalar one the raw coordinates.
+    let (rows, row, skew) = P::pack_points(bases).unwrap_or_default();
+    let xy: Vec<[P::F; 2]> = if rows.is_empty() {
+        bases
+            .par_iter()
+            .map(|p| {
+                if p.infinity {
+                    [P::F::ZERO; 2]
+                } else {
+                    P::raw_xy(p)
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let view = BasesView {
+        xy: &xy,
+        // The scan has dropped the bases at infinity, and nothing past it asks.
+        infinity: &[],
+        rows: if rows.is_empty() {
+            &[]
+        } else {
+            &rows[skew..][..bases.len() * row]
+        },
+    };
+    Some(msm_scan(
+        view,
+        &scan,
+        bits,
+        Work::Variable,
+        rayon::current_num_threads(),
+    ))
 }
 
 /// G1 bases, for the backend.
@@ -547,7 +666,7 @@ mod tests {
                     let d = signed_digit(v, w, c);
                     assert!(d.abs() <= 1 << (c - 1));
                     assert!(
-                        d.unsigned_abs() as usize * window_copies(w, c) <= 1 << (c - 1),
+                        d.unsigned_abs() as usize * window_copies(w, c, 128) <= 1 << (c - 1),
                         "c {c} w {w}"
                     );
                 }
@@ -670,6 +789,62 @@ mod tests {
     #[test]
     fn constant_work_ignores_the_scalar_values_g2() {
         constant_work_ignores_the_scalar_values::<g2::Config>(1000);
+    }
+
+    /// Scalars below lambda take [`msm_below_lambda`], whose sum is ark's at every length
+    /// of the longest scalar, on bases at infinity, repeated and opposite, and on a point
+    /// outside the subgroup; one scalar at lambda sends the call back to the GLV plan.
+    fn below_lambda_matches_ark<P: MsmCurve<ScalarField = Fr>>(n: usize, outside: Affine<P>) {
+        let mut rng = StdRng::seed_from_u64(6);
+        let mut b = rand_points::<P>(n, &mut rng);
+        b[n / 2] = outside;
+        assert!(!b[n / 2].is_in_correct_subgroup_assuming_on_curve());
+        for bits in [1u32, 2, 13, 32, 33, 64, 100, 127] {
+            let mut s: Vec<Fr> = (0..n)
+                .map(|i| match i % 5 {
+                    0 => Fr::from(0u64),
+                    _ => Fr::from(rng.gen::<u128>() >> (128 - bits)),
+                })
+                .collect();
+            s[n / 2] = Fr::from(u128::MAX >> (128 - bits));
+            let want = Projective::<P>::msm_unchecked(&b, &s);
+            assert_eq!(msm_below_lambda(&b, &s), Some(want), "n {n} bits {bits}");
+            assert_eq!(msm_affine(&b, &s), want, "n {n} bits {bits}");
+        }
+        let mut s = vec![Fr::from(GLV_LAMBDA - 1); n];
+        assert_eq!(
+            msm_below_lambda(&b, &s),
+            Some(Projective::<P>::msm_unchecked(&b, &s))
+        );
+        s[n - 1] = Fr::from(GLV_LAMBDA);
+        assert_eq!(msm_below_lambda(&b, &s), None);
+        assert_eq!(msm_below_lambda::<P>(&[], &[]), Some(Projective::zero()));
+    }
+
+    /// The first point from `x = 1` up that is on the curve and outside the subgroup.
+    fn outside<P: BlsCurve>() -> Affine<P> {
+        use ark_ff::Field;
+        let mut x = P::BaseField::ONE;
+        loop {
+            match Affine::<P>::get_point_from_x_unchecked(x, false) {
+                Some(p) if !p.is_in_correct_subgroup_assuming_on_curve() => return p,
+                _ => x += P::BaseField::ONE,
+            }
+        }
+    }
+
+    #[test]
+    fn below_lambda_matches_ark_g1() {
+        for n in [11, 100, 3000, SCAN_CHUNK + 9, 1 << 15] {
+            below_lambda_matches_ark::<g1::Config>(n, outside());
+        }
+    }
+
+    #[test]
+    fn below_lambda_matches_ark_g2() {
+        for n in [11, 1000] {
+            below_lambda_matches_ark::<g2::Config>(n, outside());
+        }
     }
 
     #[test]

@@ -32,6 +32,7 @@
 use core::arch::x86_64::*;
 use std::sync::OnceLock;
 
+use ark_ec::short_weierstrass::Affine;
 use ark_ff::{BigInt, Field};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
@@ -968,6 +969,41 @@ pub(crate) fn pack<P: IfmaCurve>(xy: &[[P::F; 2]]) -> Option<(Vec<u64>, usize)> 
     Some((rows, skew))
 }
 
+/// [`pack`] straight from affine points, a row a point and no GLV image, for an MSM that
+/// needs neither the images nor the raw coordinates. A point at infinity leaves zeros.
+pub(crate) fn pack_points<P: IfmaCurve>(points: &[Affine<P>]) -> Option<(Vec<u64>, usize)> {
+    if !available() {
+        return None;
+    }
+    assert!(
+        points.len() < NEG as usize,
+        "too many bases for the IFMA fill"
+    );
+    let row = 2 * P::L::LIMBS;
+    let mut rows = vec![0u64; points.len() * row + 7];
+    // As `Fill::buckets`.
+    let skew = rows.as_ptr().align_offset(64) & 7;
+    rows[skew..][..points.len() * row]
+        .par_chunks_mut(CONVERT_CHUNK * row)
+        .zip(points.par_chunks(CONVERT_CHUNK))
+        .for_each(|(out, points)| {
+            let mut xy = [[P::F::ZERO; 2]; 8];
+            for (out, group) in out.chunks_mut(8 * row).zip(points.chunks(8)) {
+                for (slot, p) in xy.iter_mut().zip(group) {
+                    *slot = if p.infinity {
+                        [P::F::ZERO; 2]
+                    } else {
+                        P::raw_xy(p)
+                    };
+                }
+                // SAFETY: `available` checked the features above, and `out` holds a row
+                // per point of the group.
+                unsafe { convert::<P>(&xy[..group.len()], out) }
+            }
+        });
+    Some((rows, skew))
+}
+
 #[target_feature(enable = "avx512f,avx512ifma")]
 unsafe fn convert<P: IfmaCurve>(xy: &[[P::F; 2]], out: &mut [u64]) {
     let w = P::L::LIMBS;
@@ -996,14 +1032,14 @@ pub(crate) fn window_range<P: IfmaCurve>(
     val: &[u128],
     w: usize,
     c: u32,
+    copies: usize,
     work: Work,
-    batch: usize,
 ) -> Xyzz<P::F> {
-    debug_assert_eq!(bases.rows.len(), bases.xy.len() * 2 * P::L::LIMBS);
+    // `msm_below_lambda` keeps no raw coordinates beside its rows.
+    debug_assert!(bases.xy.is_empty() || bases.rows.len() == bases.xy.len() * 2 * P::L::LIMBS);
     let n_buckets = 1usize << (c - 1);
-    let mut fill = Fill::<P>::new(bases.rows, n_buckets, batch);
+    let mut fill = Fill::<P>::new(bases.rows, n_buckets, super::BATCH.min(n_buckets / 2));
     let mut dummy = Xyzz::<P::F>::ZERO;
-    let copies = super::window_copies(w, c);
     for (i, (&k, &v)) in idx.iter().zip(val).enumerate() {
         let d = signed_digit(v, w, c);
         if d == 0 {
