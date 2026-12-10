@@ -1520,6 +1520,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
 const LANE_SUM_MIN: usize = 256;
 
 pub(crate) mod ladder;
+pub(crate) mod subgroup;
 mod sum;
 
 #[cfg(test)]

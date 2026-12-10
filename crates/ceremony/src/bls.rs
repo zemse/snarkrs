@@ -5,7 +5,7 @@
 //! A GLV ladder multiplies by the eigenvalue of the endomorphism, which is the scalar only
 //! on the prime-order subgroup, while snarkjs multiplies by double-and-add on whatever point
 //! it reads. So the key scale, the transform and the multiexp check their input against
-//! the subgroup first ([`snarkrs_field::bls12_381::subgroup`], about six affine additions
+//! the subgroup first ([`snarkrs_msm::bls12_381::subgroup`], about six affine additions
 //! a point) and hand a batch that fails to [`crate::ark`]'s literal arithmetic, which is
 //! snarkjs' answer on any point. Setup instead refuses a ptau whose Lagrange blocks fail
 //! it, and so does a contribution, whose secret must not meet such a point at all
@@ -27,11 +27,13 @@ use ark_ff::{FftField, Field, One, PrimeField, Zero};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz, GLV_LAMBDA};
 use snarkrs_field::bls12_381::raw::{BlsField, RawFq};
-use snarkrs_field::bls12_381::{g1, g2, subgroup, Bls12_381, Fr, G1Projective};
+use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective};
 use snarkrs_field::DomainOf;
 use snarkrs_msm::bls12_381::accel::cpu_mul_sums;
 use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, Pt};
-use snarkrs_msm::bls12_381::{BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
+use snarkrs_msm::bls12_381::{
+    subgroup, BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend, MsmCurve,
+};
 use snarkrs_msm::AccelError;
 
 use crate::ptau::{PtauOf, S_TAU_G1};
@@ -130,11 +132,10 @@ const CONCURRENT_MAX: usize = 1 << 20;
 const MIN_PER_TASK: usize = 64;
 
 /// The index of the first point of `points` off the curve or outside the prime-order
-/// subgroup, or `None`. Checked in one batch with fresh OS randomness, sound to `2^-64`.
-pub fn first_outside<P: BlsCurve>(points: &[Affine<P>]) -> Option<usize> {
-    subgroup::check::<P, _>(points, &mut subgroup::os_rng())
-        .err()
-        .map(|e| e.index())
+/// subgroup, or `None`. Checked in one batch with fresh OS randomness, sound to `2^-64`,
+/// on the IFMA fill where the CPU has it ([`snarkrs_msm::bls12_381::subgroup`]).
+pub fn first_outside<P: MsmCurve>(points: &[Affine<P>]) -> Option<usize> {
+    subgroup::check(points).err().map(|e| e.index())
 }
 
 fn raw<P: BlsCurve>(p: &Affine<P>) -> Pt<P::F> {

@@ -34,6 +34,9 @@
 //! commands on the files `p2.sh` leaves: `pot_final.ptau`, `c0.zkey` and `cb.zkey`.
 //!
 //! `synth` writes an r1cs with general coefficients, which the js_* circuits lack.
+//!
+//! `subgroup POWER DIR [REPS]` times the batched subgroup check alone, on prefixes of the
+//! tauG1 and tauG2 Lagrange blocks of DIR's `pot_final.ptau` up to 2^POWER points.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -556,7 +559,9 @@ fn radix4<P: BatchCurve>(n: usize, exp: usize, w: Fr, scale: Option<Fr>) -> Fft 
 // Plans
 // ---------------------------------------------------------------------------
 
-/// `subgroup::shape` and what the check then does over `n` finite points.
+/// The scalar check's `subgroup::shape` and what the check then does over `n` finite
+/// points. The IFMA check picks its own window and chunks (`ifma::subgroup::shape`), a
+/// plan per group that this does not print.
 fn subgroup_plan(n: usize) -> String {
     let mut best = (8u32, 1usize, u128::MAX);
     for c in 6..=16u32 {
@@ -1989,6 +1994,31 @@ fn synth(m: usize, out: &Path) {
     println!("wrote {}: {m} constraints, {wires} wires", out.display());
 }
 
+/// The batched subgroup check alone, G1 and G2, on the first `n` points of the Lagrange
+/// blocks at 2^`power`, ns a point beside the time.
+fn subgroup(power: u32, dir: &Path, reps: usize) {
+    let fin = PtauOf::<C>::open(&dir.join("pot_final.ptau")).expect("pot_final.ptau");
+    let domain = 1usize << power;
+    let tg1 = fin.points::<G1>(12, domain - 1, domain).unwrap();
+    let tg2 = fin.points::<G2>(13, domain - 1, domain).unwrap();
+    println!(
+        "# subgroup check, {} threads, median of {reps}",
+        rayon::current_num_threads()
+    );
+    let mut n = 1usize << 10;
+    while n <= domain {
+        let g1 = time(reps, || assert!(bls::first_outside(&tg1[..n]).is_none()));
+        let g2 = time(reps, || assert!(bls::first_outside(&tg2[..n]).is_none()));
+        println!(
+            "  2^{:<2} G1 {g1:>8.2} ms {:>6.1} ns a point   G2 {g2:>8.2} ms {:>6.1} ns a point",
+            n.trailing_zeros(),
+            g1 * 1e6 / n as f64,
+            g2 * 1e6 / n as f64
+        );
+        n *= 2;
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let power: u32 = args.get(1).expect("POWER").parse().expect("POWER");
@@ -2002,6 +2032,11 @@ fn main() {
             let reps = args.get(4).map_or(5, |r| r.parse().expect("REPS"));
             phase2(power, &dir, &r1cs, reps)
         }
+        Some("subgroup") => {
+            let dir = PathBuf::from(args.get(2).expect("DIR"));
+            let reps = args.get(3).map_or(5, |r| r.parse().expect("REPS"));
+            subgroup(power, &dir, reps)
+        }
         Some("segments") => {
             let dir = PathBuf::from(args.get(2).expect("DIR"));
             let r1cs = args.get(3).filter(|a| !a.is_empty()).map(PathBuf::from);
@@ -2009,7 +2044,7 @@ fn main() {
             segments(power, &dir, r1cs.as_deref(), reps)
         }
         _ => panic!(
-            "usage: bls_ceremony_trace counts POWER [R1CS] | phase2-counts POWER R1CS | segments POWER DIR [R1CS] [REPS] | phase2 POWER DIR R1CS [REPS] | synth CONSTRAINTS OUT"
+            "usage: bls_ceremony_trace counts POWER [R1CS] | phase2-counts POWER R1CS | segments POWER DIR [R1CS] [REPS] | phase2 POWER DIR R1CS [REPS] | synth CONSTRAINTS OUT | subgroup POWER DIR [REPS]"
         ),
     }
 }

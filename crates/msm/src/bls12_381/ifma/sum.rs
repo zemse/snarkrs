@@ -8,7 +8,7 @@ use super::*;
 /// Per Fq component `x` stays below `XR p`, `y` below `YR p` and `zz`, `zzz` below
 /// `MUL_B p`.
 #[derive(Clone, Copy)]
-struct LaneXyzz<L> {
+pub(super) struct LaneXyzz<L> {
     x: L,
     y: L,
     zz: L,
@@ -24,7 +24,7 @@ impl<L: Lanes> LaneXyzz<L> {
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn identity() -> Self {
+    pub(super) unsafe fn identity() -> Self {
         let one = L::one();
         LaneXyzz {
             x: one,
@@ -57,7 +57,7 @@ impl<L: Lanes> LaneXyzz<L> {
     /// the caller redoes them from the value before.
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn madd(&mut self, bx: &L, by: &L, occ: __mmask8) -> __mmask8 {
+    pub(super) unsafe fn madd(&mut self, bx: &L, by: &L, occ: __mmask8) -> __mmask8 {
         let u2 = bx.mul(&self.zz);
         let s2 = by.mul(&self.zzz);
         // In `(0, (MUL_B + XR + 1) p)`.
@@ -100,7 +100,7 @@ impl<L: Lanes> LaneXyzz<L> {
 
     /// Lane `l` on the scalar layer.
     #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn lane(&self, l: usize) -> Xyzz<L::Raw> {
+    pub(super) unsafe fn lane(&self, l: usize) -> Xyzz<L::Raw> {
         if self.inf >> l & 1 != 0 {
             return Xyzz::ZERO;
         }
@@ -113,7 +113,7 @@ impl<L: Lanes> LaneXyzz<L> {
     }
 
     #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn set_lane(&mut self, l: usize, p: &Xyzz<L::Raw>) {
+    pub(super) unsafe fn set_lane(&mut self, l: usize, p: &Xyzz<L::Raw>) {
         let m = 1 << l;
         if p.is_zero() {
             self.inf |= m;

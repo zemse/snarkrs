@@ -26,6 +26,7 @@ pub mod batch;
 pub mod glv;
 #[cfg(target_arch = "x86_64")]
 mod ifma;
+pub mod subgroup;
 
 pub use accel::{BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 
@@ -35,6 +36,7 @@ use rayon::prelude::*;
 use snarkrs_field::bls12_381::fill::BucketFill;
 use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::BlsField;
+use snarkrs_field::bls12_381::subgroup::SubgroupError;
 use snarkrs_field::bls12_381::{g1, g2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 
 /// Bits the signed recoding of a half-scalar is laid out over: the halves are below
@@ -106,6 +108,10 @@ pub trait MsmCurve: BlsCurve {
         work: Work,
         batch: usize,
     ) -> Option<Xyzz<Self::F>>;
+
+    /// The batched subgroup check of `points` on the IFMA fill, or `None` where that fill
+    /// does not run.
+    fn fast_subgroup_check(points: &[Affine<Self>]) -> Option<Result<(), SubgroupError>>;
 }
 
 macro_rules! msm_curve {
@@ -147,6 +153,18 @@ macro_rules! msm_curve {
                 {
                     let _ = (idx, val, w, c, work, batch);
                     unreachable!("rows are only packed on x86_64")
+                }
+            }
+
+            fn fast_subgroup_check(points: &[Affine<Self>]) -> Option<Result<(), SubgroupError>> {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    ifma::available().then(|| ifma::subgroup::check::<Self>(points))
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = points;
+                    None
                 }
             }
         }

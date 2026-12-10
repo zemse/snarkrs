@@ -22,7 +22,9 @@
 //! The `K` subset sums are a Pippenger without the window recombination: `K / c` windows,
 //! each `n` bucket additions into `2^c` buckets indexed by `c` of each point's bits, then
 //! the `c` bit-plane sums of the buckets in `2^(c+1)` additions by folding the top bit away.
-//! The bucket additions are batched affine ([`super::fill`]).
+//! The bucket additions are batched affine ([`super::fill`]). A window of a chunk is the
+//! whole of the arithmetic, so [`check_on`] takes it as a function: `snarkrs_msm` runs it on
+//! its AVX-512 IFMA fill, which this crate cannot reach.
 //!
 //! The bits must be unpredictable to whoever produced the points: the caller's RNG seeds a
 //! ChaCha stream per chunk.
@@ -54,6 +56,14 @@ impl SubgroupError {
     pub fn index(self) -> usize {
         match self {
             SubgroupError::NotOnCurve(i) | SubgroupError::NotInSubgroup(i) => i,
+        }
+    }
+
+    /// The error for a batch that starts `by` points into the caller's.
+    pub fn offset(self, by: usize) -> Self {
+        match self {
+            SubgroupError::NotOnCurve(i) => SubgroupError::NotOnCurve(i + by),
+            SubgroupError::NotInSubgroup(i) => SubgroupError::NotInSubgroup(i + by),
         }
     }
 }
@@ -99,6 +109,13 @@ pub fn os_rng() -> StdRng {
 /// Points a chunk of the on-curve pass covers.
 const CURVE_CHUNK: usize = 1 << 12;
 
+/// One window of one chunk, the arithmetic of the check: the `c` bit-plane sums of the
+/// points from `from` on, one point an entry of `bits`. Point `from + i` goes to bucket
+/// `bits[i]`, which is below `2^c`, and sum `j` is over the buckets with bit `j` set. A
+/// point at infinity is skipped. Every finite point is on the curve.
+pub type WindowSums<'a, P> =
+    dyn Fn(usize, &[u16], u32) -> Vec<Xyzz<<P as BlsCurve>::F>> + Sync + 'a;
+
 /// [`check_g1`] and [`check_g2`] for either group, for code generic over [`BlsCurve`].
 pub fn check<P: BlsCurve, R: RngCore + ?Sized>(
     points: &[Affine<P>],
@@ -118,13 +135,31 @@ pub fn check<P: BlsCurve, R: RngCore + ?Sized>(
     if let Some(i) = off {
         return Err(SubgroupError::NotOnCurve(i));
     }
-    let n = points.iter().filter(|p| !p.infinity).count();
-    if n == 0 {
+    let shape = shape(points.len(), rayon::current_num_threads().max(1));
+    check_on(points, rng, shape, &|from, bits, c| {
+        window_bit_sums::<P>(&points[from..from + bits.len()], bits, c)
+    })
+}
+
+/// [`check`] past its on-curve pass, with the windows summed by `sums`, which must give
+/// the points [`WindowSums`] says: the caller has tested every finite point of `points` on
+/// the curve. `shape` is the window width, 1 to 16 bits, and the chunks the points are cut
+/// into, which only set the cost: every point gets a whole number of windows covering
+/// [`SECURITY_BITS`] whatever they are. The coins, the test of each subset sum and so the
+/// `2^-64` bound are the same whatever computes the sums.
+pub fn check_on<P: BlsCurve, R: RngCore + ?Sized>(
+    points: &[Affine<P>],
+    rng: &mut R,
+    shape: (u32, usize),
+    sums: &WindowSums<'_, P>,
+) -> Result<(), SubgroupError> {
+    assert!((1..=16).contains(&shape.0) && shape.1 >= 1);
+    if points.iter().all(|p| p.infinity) {
         return Ok(());
     }
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
-    if subset_sums_in_subgroup::<P>(points, seed) {
+    if subset_sums_in_subgroup::<P>(points, seed, shape, sums) {
         return Ok(());
     }
     // Some point is outside: find the first, per point.
@@ -157,24 +192,27 @@ fn shape(n: usize, threads: usize) -> (u32, usize) {
 }
 
 /// Whether every one of the `windows * c` subset sums is in the subgroup.
-fn subset_sums_in_subgroup<P: BlsCurve>(points: &[Affine<P>], seed: [u8; 32]) -> bool {
-    let threads = rayon::current_num_threads().max(1);
-    let (c, chunks) = shape(points.len(), threads);
+fn subset_sums_in_subgroup<P: BlsCurve>(
+    points: &[Affine<P>],
+    seed: [u8; 32],
+    (c, chunks): (u32, usize),
+    sums: &WindowSums<'_, P>,
+) -> bool {
     let windows = SECURITY_BITS.div_ceil(c as usize);
     let per = points.len().div_ceil(chunks);
     // Each chunk's bits: `windows * c` of them per point, from the chunk's own stream.
     let tasks: Vec<(usize, usize)> = (0..points.len().div_ceil(per))
         .flat_map(|k| (0..windows).map(move |w| (k, w)))
         .collect();
-    let sums: Vec<(usize, Vec<Xyzz<P::F>>)> = tasks
+    let parts: Vec<(usize, Vec<Xyzz<P::F>>)> = tasks
         .par_iter()
         .map(|&(k, w)| {
-            let chunk = &points[k * per..((k + 1) * per).min(points.len())];
-            (w, window_bit_sums::<P>(chunk, seed, k, w, c))
+            let len = ((k + 1) * per).min(points.len()) - k * per;
+            (w, sums(k * per, &window_bits(seed, k, w, c, len), c))
         })
         .collect();
     let mut total = vec![Xyzz::<P::F>::ZERO; windows * c as usize];
-    for (w, s) in sums {
+    for (w, s) in parts {
         for (j, p) in s.iter().enumerate() {
             total[w * c as usize + j].add_assign(p);
         }
@@ -206,18 +244,11 @@ fn window_bits(seed: [u8; 32], k: usize, w: usize, c: u32, len: usize) -> Vec<u1
         .collect()
 }
 
-/// The `c` bit-plane sums of one chunk in one window.
-fn window_bit_sums<P: BlsCurve>(
-    chunk: &[Affine<P>],
-    seed: [u8; 32],
-    k: usize,
-    w: usize,
-    c: u32,
-) -> Vec<Xyzz<P::F>> {
-    let bits = window_bits(seed, k, w, c, chunk.len());
+/// The `c` bit-plane sums of one chunk in one window, on the scalar fill.
+fn window_bit_sums<P: BlsCurve>(chunk: &[Affine<P>], bits: &[u16], c: u32) -> Vec<Xyzz<P::F>> {
     let n_buckets = (1usize << c) - 1;
     let mut fill = BucketFill::<P>::new(n_buckets, 1024.min(n_buckets / 2));
-    for (p, &v) in chunk.iter().zip(&bits) {
+    for (p, &v) in chunk.iter().zip(bits) {
         if v != 0 && !p.infinity {
             fill.insert(v as usize - 1, P::raw_xy(p));
         }

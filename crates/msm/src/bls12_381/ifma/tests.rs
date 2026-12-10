@@ -516,3 +516,189 @@ fn every_window_width_matches() {
         }
     }
 }
+
+/// A point of `P`'s curve of order prime to `r`: one outside the subgroup, times `r`.
+fn cofactor_point<P: BlsCurve<ScalarField = Fr>>() -> Affine<P> {
+    use ark_ec::AffineRepr;
+    use ark_ff::Field;
+    let mut x = P::BaseField::ONE;
+    loop {
+        if let Some(p) = Affine::<P>::get_point_from_x_unchecked(x, false) {
+            let t = p.mul_bigint(Fr::MODULUS).into_affine();
+            if !t.infinity {
+                return t;
+            }
+        }
+        x += P::BaseField::ONE;
+    }
+}
+
+/// Points with the corners the fill and the fold have cases for: infinity, a point
+/// twice, a point and its negative, and from `n / 2` on one point over and over.
+fn check_points<P: BlsCurve<ScalarField = Fr>>(n: usize, rng: &mut StdRng) -> Vec<Affine<P>> {
+    let mut pts = rand_points::<P>(n, rng);
+    if n > 10 {
+        pts[3] = Affine::identity();
+        pts[5] = pts[4];
+        pts[7] = -pts[6];
+        for i in n / 2..n {
+            pts[i] = if i % 3 == 0 { -pts[0] } else { pts[0] };
+        }
+    }
+    pts
+}
+
+/// One window on the IFMA fill against ark: sum `j` is over the points whose bucket
+/// value has bit `j`.
+fn bit_planes_case<P: IfmaCurve + BlsCurve<ScalarField = Fr>>(n: usize, c: u32, seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let pts = check_points::<P>(n, &mut rng);
+    let row = 2 * P::L::LIMBS;
+    let mut rows = vec![0u64; n * row];
+    assert_eq!(
+        unsafe { subgroup::convert_points::<P>(&pts, &mut rows) },
+        None
+    );
+    for from in [0, n / 3] {
+        let bits: Vec<u16> = (from..n)
+            .map(|_| rng.gen_range(0..1u32 << c) as u16)
+            .collect();
+        let got = subgroup::window_bit_sums::<P>(&rows, &pts[from..], from, &bits, c);
+        assert_eq!(got.len(), c as usize);
+        for (j, g) in got.iter().enumerate() {
+            let want: Projective<P> = pts[from..]
+                .iter()
+                .zip(&bits)
+                .filter(|(_, &v)| v >> j & 1 != 0)
+                .map(|(p, _)| *p)
+                .sum();
+            assert_eq!(P::projective(g), want, "n {n} c {c} from {from} bit {j}");
+        }
+    }
+}
+
+#[test]
+fn subgroup_bit_planes_match_ark() {
+    if skip() {
+        return;
+    }
+    for (i, (n, c)) in [
+        (1, 1),
+        (2, 1),
+        (9, 2),
+        (40, 3),
+        (200, 6),
+        (2000, 7),
+        (3000, 8),
+        (20_000, 10),
+        (20_000, 13),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bit_planes_case::<g1::Config>(n, c, 40 + i as u64);
+        bit_planes_case::<g2::Config>(n.min(4000), c, 60 + i as u64);
+    }
+}
+
+/// The check on the IFMA fill accepts what is in the subgroup and names the first point
+/// that is not, whichever block it is in.
+fn subgroup_check_case<P: IfmaCurve + BlsCurve<ScalarField = Fr>>(n: usize, seed: u64) {
+    use snarkrs_field::bls12_381::subgroup::SubgroupError;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let good = check_points::<P>(n, &mut rng);
+    let t = cofactor_point::<P>();
+    assert!(t.is_on_curve() && !t.is_in_correct_subgroup_assuming_on_curve());
+    for block in [n.max(1), 1000, 37] {
+        assert_eq!(subgroup::check_blocks(&good, block), Ok(()), "n {n}");
+        if n == 0 {
+            continue;
+        }
+        for at in [0, n / 2, n - 1] {
+            // The cofactor point alone, and added to a point of the subgroup.
+            for alone in [true, false] {
+                let mut bad = good.clone();
+                bad[at] = if alone {
+                    t
+                } else {
+                    (bad[at] + t).into_affine()
+                };
+                if bad[at].infinity {
+                    continue;
+                }
+                assert_eq!(
+                    subgroup::check_blocks(&bad, block),
+                    Err(SubgroupError::NotInSubgroup(at)),
+                    "n {n} block {block} at {at}"
+                );
+            }
+            // Off the curve.
+            let mut bad = good.clone();
+            let p = rand_points::<P>(1, &mut rng)[0];
+            bad[at] = Affine::new_unchecked(p.x, p.y + p.y);
+            assert_eq!(
+                subgroup::check_blocks(&bad, block),
+                Err(SubgroupError::NotOnCurve(at)),
+                "n {n} block {block} at {at}"
+            );
+        }
+        // Two components that cancel in the plain sum.
+        if n >= 4 {
+            let mut bad = good.clone();
+            bad[n - 1] = (rand_points::<P>(1, &mut rng)[0] + t).into_affine();
+            bad[1] = (rand_points::<P>(1, &mut rng)[0] - t).into_affine();
+            assert_eq!(
+                subgroup::check_blocks(&bad, block),
+                Err(SubgroupError::NotInSubgroup(1)),
+                "n {n} block {block}"
+            );
+        }
+    }
+}
+
+#[test]
+fn subgroup_check_g1() {
+    if skip() {
+        return;
+    }
+    for (i, n) in [0, 1, 2, 7, 8, 9, 64, 100, 1000, 5000, 1 << 16]
+        .into_iter()
+        .enumerate()
+    {
+        subgroup_check_case::<g1::Config>(n, 80 + i as u64);
+    }
+}
+
+#[test]
+fn subgroup_check_g2() {
+    if skip() {
+        return;
+    }
+    for (i, n) in [0, 1, 2, 8, 9, 100, 3000, 1 << 13].into_iter().enumerate() {
+        subgroup_check_case::<g2::Config>(n, 100 + i as u64);
+    }
+}
+
+/// Every plan covers the security bits within the two words of coins a point has, keeps
+/// its buckets under the cap and, where the block is long enough, makes the tasks a
+/// multiple of the threads.
+#[test]
+fn subgroup_shapes() {
+    use snarkrs_field::bls12_381::subgroup::SECURITY_BITS;
+    for row in [16usize, 32] {
+        for n in [1usize, 10, 1000, 1 << 16, 1 << 18, 1 << 19] {
+            for threads in [1usize, 8, 12, 64] {
+                let (c, chunks) = subgroup::shape(n, threads, row);
+                let windows = SECURITY_BITS.div_ceil(c as usize);
+                assert!((6..=16).contains(&c) && chunks >= 1);
+                assert!(windows * c as usize >= SECURITY_BITS && windows * c as usize <= 128);
+                assert!((8 * row) << c <= 8 << 20);
+                if n >= threads << c {
+                    assert_eq!(windows * chunks % threads, 0, "n {n} threads {threads}");
+                }
+            }
+        }
+    }
+    assert_eq!(subgroup::shape(1 << 19, 8, 16), (16, 2));
+    assert_eq!(subgroup::shape(1 << 18, 8, 32), (11, 4));
+}
