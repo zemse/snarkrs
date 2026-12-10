@@ -373,6 +373,12 @@ fn scale_operation(
     }
 }
 
+/// Whether [`scale_operation`]`(kind, ..)` is a contribution, whose scalars are private:
+/// those run on the CPU's constant-time ladders and never reach the engine they are given.
+fn private_scalars(kind: usize) -> bool {
+    matches!(kind, 0 | 2 | 4 | 5)
+}
+
 fn scale_inputs(fixture: &Fixture) -> [PathBuf; 6] {
     let raw = fixture.dir.join("contributed.ptau");
     let init = fixture.dir.join("init.zkey");
@@ -388,6 +394,22 @@ fn scale_inputs(fixture: &Fixture) -> [PathBuf; 6] {
 fn late_scale_errors_preserve_all_six_public_operations() {
     let fixture = Fixture::new("publication-scale");
     for (kind, input) in scale_inputs(&fixture).iter().enumerate() {
+        if private_scalars(kind) {
+            // The engine is never called, so it cannot fail the command, and the bytes
+            // are the CPU's.
+            let (ours, cpu) = (
+                fixture.dir.join(format!("private-{kind}")),
+                fixture.dir.join(format!("private-cpu-{kind}")),
+            );
+            let scale = LateScale(AtomicUsize::new(0));
+            scale_operation(kind, input, &ours, &scale).unwrap();
+            assert_eq!(scale.0.load(Ordering::Relaxed), 0, "kind {kind}");
+            scale_operation(kind, input, &cpu, &CpuKeyScale).unwrap();
+            assert_eq!(std::fs::read(&ours).unwrap(), std::fs::read(&cpu).unwrap());
+            std::fs::remove_file(ours).unwrap();
+            std::fs::remove_file(cpu).unwrap();
+            continue;
+        }
         assert_preserved(&fixture.dir.join(format!("output-{kind}")), |out| {
             let scale = LateScale(AtomicUsize::new(0));
             let result = scale_operation(kind, input, out, &scale);
@@ -501,15 +523,17 @@ fn indirect_in_place_operations_match_separate_outputs_or_preserve_input() {
             .enumerate()
         {
             let before = entries(&fixture.dir);
-            let error =
-                scale_operation(kind, &from, &to, &LateScale(AtomicUsize::new(0))).unwrap_err();
-            assert!(fake_device(&error), "kind {kind} alias {i}: {error}");
-            assert_eq!(
-                std::fs::read(&file).unwrap(),
-                original,
-                "kind {kind} alias {i}"
-            );
-            assert_eq!(entries(&fixture.dir), before, "kind {kind} alias {i}");
+            if !private_scalars(kind) {
+                let error =
+                    scale_operation(kind, &from, &to, &LateScale(AtomicUsize::new(0))).unwrap_err();
+                assert!(fake_device(&error), "kind {kind} alias {i}: {error}");
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    original,
+                    "kind {kind} alias {i}"
+                );
+                assert_eq!(entries(&fixture.dir), before, "kind {kind} alias {i}");
+            }
 
             scale_operation(kind, &from, &to, &CpuKeyScale).unwrap();
             assert_eq!(
