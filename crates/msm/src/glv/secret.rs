@@ -226,7 +226,7 @@ impl<F: GlvField> Default for SecretState<F> {
 }
 
 /// `p * k` by plain double-and-add, for a ladder that left its batch.
-fn exact<P: RawCurve>(p: &Affine<P>, k: &Fr) -> Affine<P>
+fn exact<P>(p: &Affine<P>, k: &Fr) -> Affine<P>
 where
     P: ark_ec::short_weierstrass::SWCurveConfig<ScalarField = Fr>,
 {
@@ -580,10 +580,10 @@ fn ladders<F: GlvField>(
     // An even magnitude was recoded as itself plus one: take the part's point off again,
     // which for a negative part is adding it.
     for d in 0..dims {
-        for j in 0..n {
+        for (j, &signs) in neg.iter().enumerate() {
             let [x, y] = st.tab[at(j, d)];
             let minus = y.neg();
-            st.q[j] = [x, select(mask(neg[j] >> d & 1 != 0), &y, &minus)];
+            st.q[j] = [x, select(mask(signs >> d & 1 != 0), &y, &minus)];
         }
         add_round(st, &|j| mask(even[j] >> d & 1 != 0));
         work.rounds += 1;
