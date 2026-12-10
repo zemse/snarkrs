@@ -19,7 +19,9 @@
 # with bls-cuda-cw on the real witness and on zeros, ones, bits, one value and dense ones
 # (bls-cuda and bls-cuda-cw only). `--key-ab=P` times the key scale at power P: `powersoftau
 # beacon` (deterministic) on cpu and cuda in alternating order, outputs compared with cmp,
-# one `contribute --backend cuda`, and `zkey beacon` of js_1x1_d8 both ways. `--cer-ab=P` adds the
+# `contribute` (the secret key scale) both ways, each output verified, `zkey beacon` of
+# js_1x1_d8 and `zkey contribute` of the largest shipped key both ways, and the secret
+# kernel's products a second over scalar families beside the variable one's. `--cer-ab=P` adds the
 # CLI's ceremony A/B at power P, cpu against cuda in alternating order (new and contribute on
 # the CPU, then prepare phase2, setup of the circuits that fit and zkey verify r1cs, outputs
 # compared with cmp); `--auto-ab` the one-proof-per-process CLI times, cpu against cuda, that
@@ -253,9 +255,25 @@ for P in ${KEY[@]+"${KEY[@]}"}; do
     cmp "$W/b-cpu.ptau" "$W/b-cuda.ptau" && echo "  round $r: beacon ptau identical" \
       || FAILED+=("key$P-beacon-differs")
   done
-  t=$(timed "key$P-contribute-cuda" "$BIN/snarkrs" powersoftau contribute "$W/new.ptau" \
-    "$W/c-cuda.ptau" -e=hp11 --backend cuda) || FAILED+=("key$P-contribute-cuda")
-  echo "  contribute cuda: $t s"
+  # contribute's key is secret: the constant-time ladders, the CPU's against the device's
+  # (bls_sec_mul_*). The entropy is the OS's as well, so the two files differ and each is
+  # verified instead.
+  for r in $(seq 1 "${KEY_ROUNDS:-3}"); do
+    order="cpu cuda"
+    (( r % 2 == 0 )) && order="cuda cpu"
+    for b in $order; do
+      t=$(timed "key$P-contribute-$b-$r" env G16_CUDA_TIME=1 "$BIN/snarkrs" powersoftau \
+        contribute "$W/new.ptau" "$W/c-$b.ptau" -e=hp11 --backend "$b") \
+        || FAILED+=("key$P-contribute-$b-$r")
+      echo "  round $r contribute $b: $t s"
+    done
+  done
+  grep -h "bls-cuda ceremony" "$OUT/key$P-contribute-cuda-1.txt" | sed 's/^/  /'
+  for b in cpu cuda; do
+    t=$(timed "key$P-verify-$b" "$BIN/snarkrs" powersoftau verify "$W/c-$b.ptau" \
+      --backend cuda) || FAILED+=("key$P-verify-$b")
+    echo "  verify of the $b contribution: $t s"
+  done
   z=$G16_BLS_ARTIFACTS/js_1x1_d8/circuit.zkey
   if [[ -f "$z" ]]; then
     for b in cpu cuda; do
@@ -265,6 +283,37 @@ for P in ${KEY[@]+"${KEY[@]}"}; do
     done
     cmp "$W/z-cpu.zkey" "$W/z-cuda.zkey" || FAILED+=("key$P-zbeacon-differs")
   fi
+  # The largest shipped key, contributed to on each and verified against its circuit.
+  for c in js_16x16_d32 js_8x8_d32 js_1x1_d8; do
+    [[ -f "$G16_BLS_ARTIFACTS/$c/circuit.zkey" ]] && break
+  done
+  z=$G16_BLS_ARTIFACTS/$c/circuit.zkey
+  if [[ -f "$z" ]]; then
+    for r in $(seq 1 "${KEY_ROUNDS:-3}"); do
+      order="cpu cuda"
+      (( r % 2 == 0 )) && order="cuda cpu"
+      for b in $order; do
+        t=$(timed "key$P-zcontribute-$b-$r" env G16_CUDA_TIME=1 G16_CUDA_CER_MSM_MIN=0 \
+          "$BIN/snarkrs" zkey contribute "$z" "$W/zc-$b.zkey" -e=hp11 --backend "$b") \
+          || FAILED+=("key$P-zcontribute-$b-$r")
+        echo "  round $r zkey contribute $c $b: $t s"
+      done
+    done
+    # The shipped keys are setups against the 2^18 ptau.
+    ptau=$HERE/ptau/bls12381_local_18.ptau
+    if [[ -f "$ptau" ]]; then
+      for b in cpu cuda; do
+        t=$(timed "key$P-zverify-$b" "$BIN/snarkrs" zkey verify r1cs \
+          "$G16_BLS_ARTIFACTS/$c/circuit.r1cs" "$ptau" "$W/zc-$b.zkey" --backend cuda) \
+          || FAILED+=("key$P-zverify-$b")
+        echo "  zkey verify r1cs of the $b contribution: $t s"
+      done
+    fi
+  fi
+  step "key$P-secret-throughput" 30 env G16_REQUIRE_TESTS=1 G16_BLS_CER_BENCH_LOG="$P" \
+    "$BIN/lib" --ignored --test-threads=1 --nocapture \
+    bls12_381::ceremony::secret::tests::secret_throughput
+  grep -E "^g[12] n" "$OUT/key$P-secret-throughput.txt" | sed 's/^/  /'
   # Small powers stay for snarkjs to beacon the same file after retrieval.
   (( P <= 12 )) || rm -f "$W"/*.ptau
 done

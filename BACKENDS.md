@@ -57,6 +57,17 @@ silently substituting CPU. Supported accelerators still require their build feat
 runtime. See the [selection gates](bin/snarkrs/src/main.rs) and
 [prepared-circuit contract](crates/groth16/src/lib.rs).
 
+On BLS12-381 the key scale of a contribution (`powersoftau contribute`, `challenge
+contribute`, `zkey contribute`, `bellman contribute`), whose scalars are the toxic waste,
+runs constant time on the CPU, Metal and CUDA. The GPU kernels (`bls_sec_mul_*`) are the
+CPU's ladder a thread: a fixed-length split on the host, every digit odd and nonzero, each
+table entry out of a masked scan of all eight, complete addition formulas, so a thread's
+instructions, loads and stores follow its position and not the scalar, and the dispatch
+count, thread count and buffer sizes follow the point count alone. Beacons, whose key is
+public, keep the faster variable-time kernels. The kernels' generated code was not audited
+at the instruction level. See the [Metal](crates/metal/src/bls12_381/ceremony/secret.rs)
+and [CUDA](crates/cuda/src/bls12_381/ceremony/secret.rs) key scales.
+
 ## failure policies
 
 Checked `prove` verifies its proof before returning it. Backend-internal submission
