@@ -46,6 +46,11 @@ pub const MSM_CU: &str = include_str!("../kernels/bls12_381/msm.cu");
 /// The ceremony's group FFT over G1 (and G2). Needs [`MSM_CU`] in front.
 pub const FFT_CU: &str = include_str!("../kernels/bls12_381/fft.cu");
 
+/// The secret key scale of the ceremony's contributions. Needs the emitted field, each
+/// group's curve and its complete formulas in front; a unit of its own
+/// ([`source_secret`]).
+pub const SECRET_CU: &str = include_str!("../kernels/bls12_381/secret.cu");
+
 /// The name every BLS12-381 CUDA circuit and error carries.
 pub const NAME: &str = "bls-cuda";
 
@@ -93,6 +98,23 @@ pub fn source_with(o: &Options, g2: bool, inline: bool, constant: bool) -> Strin
         }
     }
     format!("{s}\n{STAGES_CU}\n{MSM_CU}\n{FFT_CU}\n")
+}
+
+/// The secret key scale's unit: the emitted field, each group's curve and complete
+/// projective formulas, and [`SECRET_CU`]. G2 only when `g2`, as [`source`].
+pub fn source_secret(o: &Options, g2: bool) -> String {
+    let mut s = String::from("typedef unsigned int u32;\n");
+    if g2 {
+        s.push_str("#define G16_BLS_SEC_G2 1\n");
+    }
+    s.push_str(&emit::field(Dialect::Cuda, o));
+    for g in [Group::G1, Group::G2] {
+        if g == Group::G1 || g2 {
+            s.push_str(&emit::curve(Dialect::Cuda, o, g));
+            s.push_str(&complete::emit(Dialect::Cuda, g));
+        }
+    }
+    format!("{s}\n{SECRET_CU}\n")
 }
 
 /// `G16_BLS_CUDA_PT=inline`: the point operations inlined at every call site.
@@ -166,6 +188,11 @@ mod source_tests {
         let constant = source_with(&o, true, false, true);
         assert!(constant.contains("#define G16_BLS_MSM_CONSTANT 1"));
         assert!(constant.contains("struct BlsG2Proj {"));
+        let secret = source_secret(&o, true);
+        assert!(secret.contains("bls_sec_mul_g2") && secret.contains("struct BlsG2Proj {"));
+        assert!(secret.contains("#define G16_BLS_SEC_G2 1"));
+        assert!(!source_secret(&o, false).contains("#define G16_BLS_SEC_G2 1"));
+        assert!(!with.contains("bls_sec_mul_g1"));
     }
 
     /// The unit through a real CUDA front end, to PTX for sm_75 (T4), with an LLVM that has
@@ -270,6 +297,42 @@ __device__ static inline unsigned int __brev(unsigned int x) { return __builtin_
             }
             assert_eq!(p.contains("bls_msm_reduce_g2"), g2, "{tag}");
             assert_eq!(p.contains("bls_msm_fold_g1"), constant, "{tag}");
+            eprintln!(
+                "{tag}: PTX {} KiB in {:.1} s",
+                p.len() / 1024,
+                t.elapsed().as_secs_f64()
+            );
+        }
+        // The secret key scale's unit, with and without G2.
+        for g2 in [true, false] {
+            let text = source_secret(&options(), g2)
+                .replace("blockIdx.x", "blockIdx_x")
+                .replace("blockDim.x", "blockDim_x")
+                .replace("threadIdx.x", "threadIdx_x");
+            let tag = format!("secret_{g2}");
+            let (src, ptx) = (
+                dir.join(format!("{tag}.cu")),
+                dir.join(format!("{tag}.ptx")),
+            );
+            std::fs::write(&src, format!("{SHIM}{text}")).unwrap();
+            let t = std::time::Instant::now();
+            let out = Command::new(&clang)
+                .args(["-x", "cuda", "--cuda-device-only", "--cuda-gpu-arch=sm_75"])
+                .args(["-nocudainc", "-nocudalib", "-std=c++17", "-O3", "-S"])
+                .args(["-Xclang", "-target-feature", "-Xclang", "+ptx70", "-o"])
+                .arg(&ptx)
+                .arg(&src)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "clang failed on {}:\n{}",
+                src.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let p = std::fs::read_to_string(&ptx).unwrap();
+            assert!(p.contains(".entry bls_sec_mul_g1("), "{tag}");
+            assert_eq!(p.contains(".entry bls_sec_mul_g2("), g2, "{tag}");
             eprintln!(
                 "{tag}: PTX {} KiB in {:.1} s",
                 p.len() / 1024,

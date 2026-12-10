@@ -25,6 +25,9 @@
 //! so only checked points reach these; none uses GLV or folds scalars mod r, so all are
 //! also right on any point of the curve, which `bls12_381_cuda` holds them to.
 //!
+//! A contribution's secret key does not take those products: [`secret`] has the key scale
+//! whose threads follow nothing of the scalar, on kernels and a unit of its own.
+//!
 //! A readback that fails its checks is a device fault, and the call is re-run once from the
 //! caller's slices, which nothing on the device wrote. Calls are serialised: `setup` calls
 //! the multiexp from every rayon worker.
@@ -57,6 +60,9 @@ use super::msm::{
 use super::stages::upload;
 use super::{dptr, drv, NAME};
 use crate::as_words;
+
+pub mod secret;
+pub use secret::SecretDispatch;
 
 /// Attempts a call gets when a readback fails its checks.
 const ATTEMPTS: usize = 2;
@@ -635,6 +641,24 @@ impl BlsKeyScale for BlsCudaCeremony {
     }
     fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
         self.apply_key("apply_key_g2", points, first, inc)
+    }
+    fn apply_secret_key_g1(
+        &self,
+        points: &mut [G1Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        self.apply_secret_key("apply_secret_key_g1", points, first, inc)
+            .map(|_| ())
+    }
+    fn apply_secret_key_g2(
+        &self,
+        points: &mut [G2Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        self.apply_secret_key("apply_secret_key_g2", points, first, inc)
+            .map(|_| ())
     }
 }
 

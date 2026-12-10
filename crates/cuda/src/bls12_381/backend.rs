@@ -38,7 +38,7 @@
 //! is shared.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use cudarc::driver::{CudaModule, CudaSlice, CudaStream};
@@ -52,6 +52,7 @@ use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work};
 
+use super::ceremony::secret::SecretFns;
 use super::ceremony::FftFns;
 use super::msm::{
     alloc, alloc_zeros, combine, combine_ones, launch_ones, launch_plan, launch_presum,
@@ -73,6 +74,9 @@ pub(crate) struct Gpu {
     stages: StageFns,
     msm: MsmFns,
     fft: FftFns,
+    /// The secret key scale's unit, compiled the first time a contribution's key reaches
+    /// the device.
+    secret: OnceLock<Result<SecretFns, String>>,
     compile_us: u64,
 }
 
@@ -92,6 +96,23 @@ impl Gpu {
     /// Whether the unit has G2's kernels.
     pub(crate) fn has_g2(&self) -> bool {
         self.msm.has_g2()
+    }
+
+    /// The secret key scale's kernels, compiled once; an error from a failed compile,
+    /// every time.
+    pub(crate) fn secret_fns(&self) -> Result<&SecretFns, ProveError> {
+        self.secret
+            .get_or_init(|| {
+                let g2 = self.has_g2();
+                let src = super::source_secret(&super::options(), g2);
+                let module = self
+                    .cuda
+                    .compile("bls12_381_secret", &src)
+                    .map_err(|e| e.to_string())?;
+                SecretFns::new(module, g2).map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| bad(e.clone()))
     }
 }
 
@@ -171,6 +192,7 @@ impl BlsCudaBackend {
             stages: StageFns::new(&module)?,
             msm: MsmFns::new(&module, g2, constant)?,
             fft: FftFns::new(&module, g2)?,
+            secret: OnceLock::new(),
             _module: module,
             cuda,
             compile_us,
