@@ -246,10 +246,22 @@ machine shared with other work (load 10 to 30, the CPU rows the more loaded):
 G2 holds most of a prepare: a G2 product on the GPU runs at about 1.7 times the CPU's, a G1
 one at about 3 times.
 
+A contribution's key is secret, so `contribute` takes constant-time ladders on the CPU and
+on Metal alike (a kernel of its own, `bls_sec_mul_*`: every digit odd and nonzero, the table
+read by a masked scan, complete formulas); a beacon's key is public and keeps the faster
+kernel. M2 Max under load 32 to 48, interleaved rounds:
+
+| command | input | cpu (s) | metal (s) |
+| --- | --- | ---: | ---: |
+| `ptau contribute` | power 16 | 6.0-6.8 | 2.3-2.8 |
+| `ptau contribute` | power 19 | 39.9-43.0 | 12.1-16.3 |
+| `zkey contribute` js_16x16_d32 | 2^18 | 5.8-8.0 | 1.3-2.2 |
+
 The ceremony runs on CUDA too (`--backend cuda`; `auto` takes it for the group FFT where
 Metal is not built), again writing the CPU's bytes: the group FFT, the multiexp and setup's
 slot sums, and the key scaling of every contribute and beacon command (a point and its
-scalar a thread on the group FFT's ladder; `auto` takes it for key scaling too).
+scalar a thread: the group FFT's ladder for a beacon, the constant-time `bls_sec_mul_*` for
+a contribution's secret key; `auto` takes it for key scaling too).
 g4dn.xlarge (T4, four vCPUs), three interleaved rounds:
 
 | command | input | cpu (s) | cuda (s) |
@@ -259,6 +271,9 @@ g4dn.xlarge (T4, four vCPUs), three interleaved rounds:
 | `ptau beacon` | power 12 | 1.38-1.39 | 0.55-0.56 |
 | `ptau beacon` | power 16 | 20.8 | 3.4 |
 | `ptau beacon` | power 20 (one round) | 330.5 | 47.2 |
+| `ptau contribute` | power 12 | 0.90-0.91 | 0.48-0.49 |
+| `ptau contribute` | power 16 | 13.6-13.8 | 2.2 |
+| `zkey contribute` js_16x16_d32 | 2^18 | 13.7 | 1.9-2.0 |
 | `ptau prepare phase2` | power 20 | about 5,000 (2^16's time scaled by n log n, not run) | 414 |
 | `groth16 setup` js_2x2_d16 | power 16 ptau | 5.4-5.5 | 5.6-5.7 |
 | `zkey verify r1cs` js_2x2_d16 | power 16 ptau | 5.7 | 6.0 |

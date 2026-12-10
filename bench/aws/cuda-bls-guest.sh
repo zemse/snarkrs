@@ -270,8 +270,8 @@ for P in ${KEY[@]+"${KEY[@]}"}; do
   done
   grep -h "bls-cuda ceremony" "$OUT/key$P-contribute-cuda-1.txt" | sed 's/^/  /'
   for b in cpu cuda; do
-    t=$(timed "key$P-verify-$b" "$BIN/snarkrs" powersoftau verify "$W/c-$b.ptau" \
-      --backend cuda) || FAILED+=("key$P-verify-$b")
+    t=$(timed "key$P-verify-$b" "$BIN/snarkrs" powersoftau verify "$W/c-$b.ptau") \
+      || FAILED+=("key$P-verify-$b")
     echo "  verify of the $b contribution: $t s"
   done
   z=$G16_BLS_ARTIFACTS/js_1x1_d8/circuit.zkey
