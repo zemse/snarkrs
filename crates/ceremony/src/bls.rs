@@ -322,8 +322,8 @@ fn prev_power_of_two(x: usize) -> usize {
 /// In-place inverse FFT over the group: `a_j <- (1/n) sum_k a_k w^(-jk)`, `w_inv` the
 /// inverse of the primitive `n`-th root and `size_inv` `1/n`. Every finite point must be in
 /// the prime-order subgroup. Decimation in time over a bit-reversed input, the `1/n` riding
-/// on the last pass. On G1 the passes go in pairs through [`mix_pass4`]; an odd count
-/// leaves the first, which multiplies nothing, on its own.
+/// on the last pass. The passes go in pairs through [`mix_pass4`]; an odd count leaves the
+/// first, which multiplies nothing, on its own.
 ///
 /// `a` may hold several blocks of `n`, each transformed on its own in one set of passes
 /// over all of them: a pass's groups are at most `n` long and never cross a block, and the
@@ -340,12 +340,6 @@ pub(crate) fn ifft<P: BatchCurve>(a: &mut [Pt<P::F>], n: usize, w_inv: Fr, size_
     roots[bits] = w_inv;
     for e in (1..bits).rev() {
         roots[e] = roots[e + 1].square();
-    }
-    if P::DIMS != 2 {
-        for (e, w) in roots.iter().enumerate().skip(1) {
-            mix_pass::<P>(a, e as u32, *w, (e == bits).then_some(size_inv));
-        }
-        return;
     }
     let mut e = 1;
     if bits % 2 == 1 {
@@ -369,13 +363,21 @@ pub(crate) fn ifft<P: BatchCurve>(a: &mut [Pt<P::F>], n: usize, w_inv: Fr, size_
 ///
 /// three ladders for the four products of the two passes, since the two terms of `B` and
 /// of `C` share their doublings. On G1, whose 128 doublings are most of a product, that is
-/// about a fifth less work; G2's four-part ladders are half as long and keep radix 2. A
-/// `scale` multiplies all four outputs, `[s] x0` taking a ladder of its own.
+/// about a fifth less work; G2 takes [`butterflies4_psi`] instead. A `scale` multiplies
+/// all four outputs, `[s] x0` taking a ladder of its own.
 fn mix_pass4<P: BatchCurve>(a: &mut [Pt<P::F>], exp: usize, w: Fr, scale: Option<Fr>) {
     let h = 1usize << (exp - 1);
     let fill = a.len() / 4 / (4 * rayon::current_num_threads().max(1));
     let per_task = prev_power_of_two(fill.clamp(MIN_PER_TASK, BUTTERFLIES_PER_TASK / 2));
     let i4 = w.pow([h as u64]);
+    #[allow(clippy::type_complexity)]
+    let both = |st: &mut Work<P::F>, runs: Vec<([&mut [Pt<P::F>]; 4], usize)>| {
+        if P::DIMS == 4 {
+            butterflies4_psi::<P>(st, runs, w, i4, scale)
+        } else {
+            butterflies4::<P>(st, runs, w, i4, scale)
+        }
+    };
     if h <= per_task {
         let groups_per_task = per_task / h;
         a.par_chunks_mut(4 * h * groups_per_task)
@@ -384,7 +386,7 @@ fn mix_pass4<P: BatchCurve>(a: &mut [Pt<P::F>], exp: usize, w: Fr, scale: Option
                     .chunks_mut(4 * h)
                     .map(|g| (quarters(g, h), 0))
                     .collect();
-                butterflies4::<P>(st, runs, w, i4, scale)
+                both(st, runs)
             });
     } else {
         a.par_chunks_mut(4 * h).for_each(|group| {
@@ -395,7 +397,7 @@ fn mix_pass4<P: BatchCurve>(a: &mut [Pt<P::F>], exp: usize, w: Fr, scale: Option
                 .zip(q3.par_chunks_mut(per_task))
                 .enumerate()
                 .for_each_init(Work::default, |st, (c, (((q0, q1), q2), q3))| {
-                    butterflies4::<P>(st, vec![([q0, q1, q2, q3], c * per_task)], w, i4, scale)
+                    both(st, vec![([q0, q1, q2, q3], c * per_task)])
                 });
         });
     }
@@ -472,6 +474,99 @@ fn butterflies4<P: BatchCurve>(
     for (k, (_, minus)) in first.iter().enumerate() {
         st.us.push(*minus);
         st.ts.push(st.prods[k * per + per - 1]);
+    }
+    pm_batch(st);
+    let mut k = 0;
+    for ([x0, x1, x2, x3], _) in runs.iter_mut() {
+        for i in 0..x0.len() {
+            (x0[i], x2[i]) = st.res[k];
+            (x1[i], x3[i]) = st.res[m + k];
+            k += 1;
+        }
+    }
+}
+
+/// The BLS parameter's magnitude: `psi` acts on G2's prime-order subgroup as
+/// multiplication by `x = -z`.
+const Z: u64 = 0xd201_0000_0001_0000;
+
+/// [`butterflies4`] on G2, where the fourth root of unity `i` is an endomorphism: `r =
+/// x^4 - x^2 + 1` divides `x^6 + 1`, so `x^3` is a primitive fourth root modulo `r` and
+/// `psi^3` multiplies a point by it. With `P = [v] x2` and `Q = [v^3] x3`,
+///
+/// ```text
+///   B = P + Q,   C = [i] (P - Q) = +- psi^3(P - Q)
+/// ```
+///
+/// so a butterfly takes three single ladders, `A`, `P` and `Q`, where the two radix-2
+/// passes take four, and `P +- Q` is one more pair on a shared denominator.
+#[allow(clippy::type_complexity)]
+fn butterflies4_psi<P: BatchCurve>(
+    st: &mut Work<P::F>,
+    mut runs: Vec<([&mut [Pt<P::F>]; 4], usize)>,
+    w: Fr,
+    i4: Fr,
+    scale: Option<Fr>,
+) {
+    // Which of the two primitive fourth roots `psi^3` is.
+    let x3 = -Fr::from(Z).pow([3]);
+    let negate = x3 != i4;
+    assert!(x3 == i4 || x3 == -i4, "psi^3 is a fourth root of unity");
+    let turn = |p: Pt<P::F>| {
+        p.map(|q| {
+            let [x, y] = P::endo(P::endo(P::endo(q)));
+            [x, if negate { y.neg() } else { y }]
+        })
+    };
+    let s = scale.unwrap_or(Fr::one());
+    st.pts.clear();
+    st.ks.clear();
+    // Per butterfly, in order: `[s] x0` when scaled, then A, P and Q.
+    for ([x0, x1, x2, x3], first) in &runs {
+        let mut v = w.pow([*first as u64]);
+        for k in 0..x0.len() {
+            let (v2, v3) = (v * v, v * v * v);
+            if scale.is_some() {
+                st.pts.push(x0[k]);
+                st.ks.push(s);
+            }
+            st.pts.extend([x1[k], x2[k], x3[k]]);
+            st.ks.extend([s * v2, s * v, s * v3]);
+            v *= w;
+        }
+    }
+    st.prods.clear();
+    st.prods.resize(st.pts.len(), None);
+    batch::mul_batch_in::<P>(&mut st.batch, &st.pts, &st.ks, &mut st.prods);
+
+    // x0 +- A and P +- Q, then (x0 + A) +- B and (x0 - A) +- C.
+    let per = if scale.is_some() { 4 } else { 3 };
+    st.us.clear();
+    st.ts.clear();
+    let mut o = 0;
+    for ([x0, ..], _) in &runs {
+        for x in x0.iter() {
+            st.us.push(if scale.is_some() { st.prods[o] } else { *x });
+            st.ts.push(st.prods[o + per - 3]);
+            o += per;
+        }
+    }
+    let m = st.us.len();
+    for k in 0..m {
+        st.us.push(st.prods[k * per + per - 2]);
+        st.ts.push(st.prods[k * per + per - 1]);
+    }
+    pm_batch(st);
+    let first: Vec<(Pt<P::F>, Pt<P::F>)> = std::mem::take(&mut st.res);
+    st.us.clear();
+    st.ts.clear();
+    for k in 0..m {
+        st.us.push(first[k].0);
+        st.ts.push(first[m + k].0);
+    }
+    for k in 0..m {
+        st.us.push(first[k].1);
+        st.ts.push(turn(first[m + k].1));
     }
     pm_batch(st);
     let mut k = 0;
