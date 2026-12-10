@@ -687,7 +687,17 @@ fn lanes_table(src: &[RawFr]) -> Vec<Lanes> {
 impl Ifma {
     /// From the parent's scalar tables of a domain of at least [`MIN`] elements.
     pub(super) fn new(tw: &[RawFr], coset: &[RawFr], back: &[RawFr]) -> Self {
-        let n = coset.len();
+        assert_eq!(coset.len(), 2 * tw.len());
+        Self::with_tables(tw, coset, back)
+    }
+
+    /// The twiddles alone, which is all [`Self::ntt`] reads.
+    pub(super) fn forward(tw: &[RawFr]) -> Self {
+        Self::with_tables(tw, &[], &[])
+    }
+
+    fn with_tables(tw: &[RawFr], coset: &[RawFr], back: &[RawFr]) -> Self {
+        let n = 2 * tw.len();
         assert!(n >= MIN && n.is_power_of_two());
         let s = sixteen();
         let tables = (4..=n.trailing_zeros())
@@ -745,6 +755,20 @@ impl Ifma {
                     self.block_fused(piece, c, s, last)
                 })
             });
+        for (i, &(len, g)) in groups.iter().enumerate().rev() {
+            self.wide::<false>(v, len, g, i == 0);
+        }
+    }
+
+    /// The forward transform alone, bit-reversed order in and natural order out: the
+    /// forward half of `intt_coset_ntt`.
+    pub(super) fn ntt(&self, v: &mut [RawFr]) {
+        let (block, groups) = (self.block(), self.groups());
+        let last = groups.is_empty();
+        v.par_chunks_mut(block).for_each(|piece| {
+            // SAFETY: as in `intt_coset_ntt`.
+            with_scratch(block / 8, |s| unsafe { self.block_forward(piece, s, last) })
+        });
         for (i, &(len, g)) in groups.iter().enumerate().rev() {
             self.wide::<false>(v, len, g, i == 0);
         }
@@ -883,6 +907,39 @@ impl Ifma {
             for (x, c) in run.iter_mut().zip(c) {
                 *x = mul(&norm(x), &load_lanes(c));
             }
+            head(run, &self.eighth);
+            transpose8(run);
+        }
+        let mut hv = 1;
+        while hv < s.len() {
+            let tw = Tw {
+                tab: self.table(16 * hv),
+                cl: usize::BITS - 1,
+                m: 0,
+                j0: 0,
+            };
+            dit_pass(s, hv, &tw);
+            hv *= 2;
+        }
+        for (i, x) in s.iter().enumerate() {
+            let x = reduce(x);
+            let x = if last { cond_sub(&x) } else { x };
+            store8(p.add(8 * i), &x);
+        }
+    }
+
+    /// One block of `ntt`: [`Self::block_fused`] past its factors, on elements below `r`.
+    ///
+    /// # Safety
+    /// IFMA available; `piece` a whole block, `s` its `piece.len() / 8` vectors.
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn block_forward(&self, piece: &mut [RawFr], s: &mut [V], last: bool) {
+        let p = piece.as_mut_ptr();
+        for (i, x) in s.iter_mut().enumerate() {
+            *x = load8(p.add(8 * i));
+        }
+        for run in s.as_chunks_mut::<8>().0 {
+            transpose8(run);
             head(run, &self.eighth);
             transpose8(run);
         }

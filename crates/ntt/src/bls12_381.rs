@@ -254,6 +254,58 @@ impl CosetNtt {
     }
 }
 
+/// The evaluations on `domain` of `sum_i factor v[i] (shift x)^i`, natural order in and
+/// out: the coefficients' coset scale and the forward transform, with no inverse in front.
+/// `zkey verify`'s H check takes it at `shift = w_2n`, the odd coset its H bases sit on.
+///
+/// The coefficients are scaled where they are, gathered in bit-reversed order and
+/// transformed by the decimation-in-time passes, on the IFMA kernels where
+/// [`CosetNtt::new`] would take them.
+pub fn coset_ntt(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Fr, mut v: Vec<Fr>) -> Vec<Fr> {
+    let n = domain.size();
+    assert_eq!(v.len(), n, "vector length is not the domain size");
+    let chunk = 1 << 12;
+    fr_slice_as_raw_mut(&mut v)
+        .par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(c, part)| {
+            let b = RawFr::from_fr(&shift);
+            let mut x = RawFr::from_fr(&(factor * shift.pow([(c * chunk) as u64])));
+            for o in part {
+                *o = o.mul(x);
+                x = x.mul(b);
+            }
+        });
+    let log = n.trailing_zeros();
+    let mut out: Vec<Fr> = (0..n)
+        .into_par_iter()
+        .map(|p| {
+            v[if log == 0 {
+                0
+            } else {
+                p.reverse_bits() >> (usize::BITS - log)
+            }]
+        })
+        .collect();
+    drop(v);
+    let raw = fr_slice_as_raw_mut(&mut out);
+    let tw = powers(domain.group_gen(), n / 2);
+    #[cfg(target_arch = "x86_64")]
+    if CosetNtt::vectorised(n) {
+        ifma::Ifma::forward(&tw).ntt(raw);
+        return out;
+    }
+    let block = BLOCK.min(n);
+    raw.par_chunks_mut(block)
+        .for_each(|piece| dit_local(piece, &tw, n));
+    let mut len = 2 * block;
+    while len <= n {
+        dit_pass(raw, &tw, n, len);
+        len *= 2;
+    }
+    out
+}
+
 /// One decimation-in-frequency pass over butterflies of span `len`, parallel.
 fn dif_pass(v: &mut [RawFr], tw: &[RawFr], n: usize, len: usize) {
     let half = len / 2;
@@ -420,6 +472,43 @@ mod tests {
             t.ntt(&mut f);
             reference_ntt(&mut r, d.group_gen());
             assert_eq!(f, r, "ntt 2^{log}");
+        }
+    }
+
+    /// [`coset_ntt`] against the reference on the scaled coefficients, on every domain
+    /// size to 2^20 (below the IFMA kernels' smallest, one block, each shape of wide sweep)
+    /// and both root conventions, with edge vectors.
+    #[test]
+    fn coset_ntt_matches_the_reference() {
+        for log in 0..=20u32 {
+            for d in [
+                DomainOf::<Bls12_381>::new(1 << log).unwrap(),
+                DomainOf::<Bls12_381>::gnark(1 << log).unwrap(),
+            ] {
+                let n = d.size();
+                let shift = d.proving_coset_shift().unwrap();
+                let factor = -Fr::from(2u64);
+                for (which, coef) in [
+                    pseudo(n, 31 + log as u64),
+                    vec![Fr::from(0u64); n],
+                    vec![-Fr::from(1u64); n],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if log > 12 && which > 0 && log % 4 != 0 {
+                        continue;
+                    }
+                    let mut want = coef.clone();
+                    let mut x = factor;
+                    for c in want.iter_mut() {
+                        *c *= x;
+                        x *= shift;
+                    }
+                    reference_ntt(&mut want, d.group_gen());
+                    assert_eq!(coset_ntt(&d, shift, factor, coef), want, "2^{log} {which}");
+                }
+            }
         }
     }
 
