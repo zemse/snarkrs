@@ -1802,6 +1802,9 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                 }
             });
             log::debug(format!("stages: {}", phases.join(", ")));
+            if let Some(hint) = random_check_hint(report.check, &report.phases) {
+                log::tip(&hint);
+            }
             // Newest first, as `zkey_verify_frominit.js` prints them.
             for (i, h) in report.contribution_hashes.iter().enumerate().rev() {
                 log::info("-------------------------");
@@ -2011,6 +2014,34 @@ fn contribution_key(curve: CurveId, backend: CeremonyKind) -> Result<CeremonyKey
         );
     }
     ceremony_key(curve, backend)
+}
+
+/// The `--check random` tip after an exact r1cs check whose composing of A, B1 and B2 took
+/// over twice its H check. The random check swaps that composing for three MSMs over the
+/// domain, which cost about what the H check's do (2.0 to 2.2 s against 1.1 to 1.4 at
+/// 2^19 on a c7i), so past twice it is the faster one. With +-1 coefficients composing is
+/// cheap and the random check the slower: a 2^19 circuit of them verifies in 3.9 s exact,
+/// 5.6 random, one of general coefficients in 21.7 exact, 13.5 random.
+fn random_check_hint(
+    check: zkey_mpc::Check,
+    phases: &[(&'static str, std::time::Duration)],
+) -> Option<String> {
+    let secs = |names: &[&str]| -> f64 {
+        phases
+            .iter()
+            .filter(|(n, _)| names.contains(n))
+            .map(|(_, t)| t.as_secs_f64())
+            .sum()
+    };
+    let compose = secs(&["A", "B1", "B2"]);
+    let h = secs(&["H check"]);
+    (check == zkey_mpc::Check::Exact && h > 0.0 && compose > 2.0 * h).then(|| {
+        format!(
+            "composing A, B1 and B2 took {compose:.1} s; --check random holds one random \
+             linear combination of each instead, usually faster here, and passes a wrong key \
+             with probability under 2^-126"
+        )
+    })
 }
 
 /// What both zkey contribution commands print, from either curve's report.
@@ -2735,6 +2766,34 @@ fn run_verify_on<C: CliCurve>(vkey: &Path, public: &Path, proof: &Path) -> Resul
 mod tests {
     use super::*;
     use snarkrs_cli::CeremonySeam;
+
+    /// The tip follows composing's share of an exact r1cs check, not the circuit's size.
+    #[test]
+    fn random_check_hint_only_when_composing_dominates() {
+        use std::time::Duration;
+        let s = Duration::from_secs_f64;
+        let general = [
+            ("A", s(3.0)),
+            ("B1", s(3.0)),
+            ("B2", s(2.5)),
+            ("H check", s(1.4)),
+        ];
+        let unit = [
+            ("A", s(0.1)),
+            ("B1", s(0.1)),
+            ("B2", s(0.1)),
+            ("H check", s(1.4)),
+        ];
+        let tip = random_check_hint(zkey_mpc::Check::Exact, &general).unwrap();
+        assert!(
+            tip.contains("8.5 s") && tip.contains("--check random"),
+            "{tip}"
+        );
+        assert!(random_check_hint(zkey_mpc::Check::Exact, &unit).is_none());
+        assert!(random_check_hint(zkey_mpc::Check::Random, &general).is_none());
+        // The init form has no composing and its H check alone.
+        assert!(random_check_hint(zkey_mpc::Check::Exact, &[("H check", s(1.4))]).is_none());
+    }
 
     /// clap checks a derive tree only when asked, and a clash between a global `--verbose`
     /// and a subcommand's flag would otherwise surface as a panic on some user's line.

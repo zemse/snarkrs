@@ -186,7 +186,10 @@ random linear combination of each section against the same combination of the La
 instead, after checking every point is canonically encoded, on its curve and, for B2, in the
 order-r subgroup. A wrong key passes it with probability under 2^-126. On a 2^25 circuit with
 18.5 million signals the r1cs form takes 115 s instead of 210, at a 4.7 GB peak footprint
-instead of 5.1.
+instead of 5.1. On a circuit whose coefficients are mostly +-1 composing is cheap and the
+random check is the slower one, so the default stays exact; an exact run whose composing
+took over twice its H check prints a `tip:` naming `--check random` (`SNARKRS_NO_TIPS=1`
+hides it).
 
 ### BLS12-381
 
