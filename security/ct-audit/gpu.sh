@@ -50,8 +50,10 @@ done
 echo "Metal source as C++, clang, -O2"
 for f in $(grep '^define' "$out/secret_msl.ll" | sed -e 's/.*@\([A-Za-z0-9_]*\)(.*/\1/'); do
     case $f in
-    *bsec_mulI*) a=%1 ;;          # (points, scalars, out, params, consts, gid)
-    *bls_sec_mul_g*) a=%1 ;;
+    # (points, scalars, out, params, consts, gid): the scalars, and out, which holds the
+    # accumulator a ladder's later dispatch reads back.
+    *bsec_mulI*) a=%1,%2 ;;
+    *bls_sec_mul_g*) a=%1,%2 ;;
     *bsec_load*) a=NONE ;;        # an input point: public
     *bsec_endo*) a=%1 ;;          # (result, point, part, consts): the part is public
     *bsec_psel*) a=%1,%2,%3 ;;    # (result, mask, a, b)

@@ -11,9 +11,15 @@
 // - Each part is made odd (its low bit set, and the part's point taken off again at the
 //   end under a mask) and read in radix 16 with every digit odd, -15 ..= 15: digit w is
 //   ((part >> 4w) & 31 | 1) - 16, and the top one is always +1. So every thread runs the
-//   same four doublings and one addition a part a digit: 128 doublings and 68 additions
-//   on G1 (33 digits of two parts, and the two corrections), 64 and 72 on G2 (17 digits of
-//   four parts, and the four corrections), after the 8 additions of the table.
+//   same four doublings and one addition a part a digit: 128 doublings and 67 additions
+//   on G1 (33 digits of two parts, and the two corrections, the first digit a copy), 64 and
+//   71 on G2 (17 digits of four parts, and the four corrections), after the 8 additions of
+//   the table.
+// - A dispatch runs the digits the host names, `from` down to `until`, for all its
+//   threads alike, so a ladder may be cut into several dispatches: one that does not
+//   start at the top digit reads its accumulator back from `out` and builds the table
+//   again. A thread's time is what bounds a command buffer's (the device runs about 2^13
+//   threads at once, however long each is), so G2's ladder goes in two.
 // - A table entry (P, 3P .. 15P) is read by scanning all eight under masks; its sign, the
 //   correction's choice between the point and the identity, likewise. No address, branch
 //   or loop count follows a scalar word: every `if` and loop bound below is over the
@@ -38,8 +44,8 @@ constant uint BLS_SEC_TABLE = 8u;
 struct BlsSecParams {
     uint n;         // products in this dispatch
     uint first;     // index of the first
-    uint pad0;
-    uint pad1;
+    int from;       // the first digit of this dispatch, the top one or below
+    int until;      // the last, -1 the corrections
 };
 
 static_assert(sizeof(BlsSecParams) == 16, "BlsSecParams must match secret::SecParams");
@@ -226,9 +232,13 @@ inline void bsec_mul(device const A* pts, device const uint* scalars, device P* 
         }
     }
 
+    // The accumulator of the dispatch before this one, unless this one starts the ladder.
     P acc = zero;
-    // Digit `top` down to 0, then the corrections as digit -1.
-    for (int w = top; w >= -1; w--) {
+    if (p.from != top) {
+        acc = out[i];
+    }
+    // Digit `top` down to 0, then the corrections as digit -1: this dispatch's share.
+    for (int w = p.from; w >= p.until; w--) {
         if (w >= 0 && w != top) {
             for (uint d = 0u; d < BLS_SEC_WINDOW; d++) {
                 acc = bsec_dbl(acc);
@@ -259,7 +269,12 @@ inline void bsec_mul(device const A* pts, device const uint* scalars, device P* 
             neg ^= bsec_part_neg(zero, h);
             q.y = bsec_sel(0u - neg, bsec_neg(q.y), q.y);
             q = bsec_psel(live, q, zero);
-            acc = bsec_add(acc, q);
+            // The ladder's first term is the point itself.
+            if (w == top && h == 0u) {
+                acc = q;
+            } else {
+                acc = bsec_add(acc, q);
+            }
         }
     }
     out[i] = acc;

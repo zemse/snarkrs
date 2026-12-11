@@ -62,8 +62,10 @@ contribute`, `zkey contribute`, `bellman contribute`), whose scalars are the tox
 runs constant time on the CPU, Metal and CUDA. The GPU kernels (`bls_sec_mul_*`) are the
 CPU's ladder a thread: a fixed-length split on the host, every digit odd and nonzero, each
 table entry out of a masked scan of all eight, complete addition formulas, so a thread's
-instructions, loads and stores follow its position and not the scalar, and the dispatch
-count, thread count and buffer sizes follow the point count alone. Beacons, whose key is
+instructions, loads and stores follow its position and not the scalar, and a submission's
+dispatch count, thread count and buffer sizes follow its point count alone. On Metal the
+CPU's ladders and the device take a call's points from its two ends until they meet, so
+which side a point lands on follows how fast each ran, never a scalar. Beacons, whose key is
 public, keep the faster variable-time kernels. The kernels' generated code was not audited
 at the instruction level. See the [Metal](crates/metal/src/bls12_381/ceremony/secret.rs)
 and [CUDA](crates/cuda/src/bls12_381/ceremony/secret.rs) key scales.

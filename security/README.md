@@ -147,10 +147,13 @@ fixed count of masked divsteps (`fb4c7e4`; a fixed `x^(p-2)` chain before it). T
 (BN254, `cbe4689`, and eight ladders a vector on AVX-512 IFMA, `glv::secret::lanes`,
 `df19963`), and `bls_sec_mul_g1/g2` on Metal (`ada48ac`) and CUDA (`61dffbc`),
 one thread a point with complete formulas and selects only, whose dispatch shape depends
-on the point count alone. The powers `first * inc^i`, the pubkey points, the header's
-delta products and `1/delta` use raw Montgomery products and the same ladder (`7db3092`,
-`a3f7081`). Tests pin rounds, doublings, additions, lookups and GPU dispatch shapes as
-equal across small, near-r, random, all-fifteen-digit and edge scalars.
+on the point count alone; on Metal which points go to the device and which to the CPU's
+ladders also depends on how fast the two ran, since each takes points until they meet
+(`G16_BLS_METAL_SECRET_CPU_SHARE_G1` and `_G2` fix the split by count). The powers `first *
+inc^i`, the pubkey points, the header's delta products and `1/delta` use raw Montgomery
+products and the same ladder (`7db3092`, `a3f7081`). Tests pin rounds, doublings, additions,
+lookups and GPU dispatch shapes as equal across small, near-r, random, all-fifteen-digit and
+edge scalars.
 Beacons keep the fast path, since their key is a public function of the beacon hash. BN254
 secret keys run on the CPU ladder only; Metal no longer receives them. Still following the
 secret: an addition that meets its own table entry (about 2^-120 for a random key) is redone
@@ -451,8 +454,10 @@ scanned by `bsec_eq` masks; the field's conditional subtraction is `select(s, d,
 and the same text compiled as C++17 by clang 23.1.4 through `msl_shim.h` (a ten-line shim:
 address-space words dropped, `select` as a ternary) with `ir_taint.py` over the IR, which
 marks the scalar words secret and follows them through every instruction, stack slot and
-call: 12 conditional branches in the G1 kernel body and 10 in G2, none secret; none in the
-complete addition and doubling; one loop counter in `bls_fq_mul`; no secret index. The
+call, and marks `out` the same, since a ladder cut into two dispatches (G2's) reads its
+accumulator back from there: 15 conditional branches in the G1 kernel body and 13 in G2,
+none secret; none in the complete addition and doubling; one loop counter in `bls_fq_mul`;
+no secret index. The
 same pass marks the three branches of `bsec_load` when the input point is called secret, so
 it does see them. What Apple's compiler and the GPU driver make of a `select` cannot be read
 from here.
