@@ -145,6 +145,8 @@ pub(super) fn window_bit_sums<P: IfmaCurve>(
 ) -> Vec<Xyzz<P::F>> {
     let n_buckets = (1usize << c) - 1;
     let mut fill = Fill::<P>::new(rows, n_buckets, 1024.min(n_buckets / 2));
+    // The points are public, and the coins have done their work once the points are fixed.
+    fill.vartime = true;
     for (i, (p, &v)) in chunk.iter().zip(bits).enumerate() {
         if v != 0 && !p.infinity {
             fill.insert(v as usize - 1, (from + i) as u32);

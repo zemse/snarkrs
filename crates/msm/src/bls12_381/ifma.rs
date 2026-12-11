@@ -647,6 +647,19 @@ fn put_lane(cols: &mut [[u64; 8]; N], l: usize, x: &Fq) {
 /// factor 2^64 turns `v^-1 2^-32` into `v^-1 2^32`, which is `v^-1` in the 2^416 domain.
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn invert(x: &V) -> V {
+    invert_by(x, RawFq::inv)
+}
+
+/// [`invert`] on the variable-time [`RawFq::inv_vartime`], for lanes that hold public
+/// values only: the batched ladders of public scalars and their tables.
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn invert_vartime(x: &V) -> V {
+    invert_by(x, RawFq::inv_vartime)
+}
+
+#[target_feature(enable = "avx512f,avx512ifma")]
+#[inline]
+fn invert_by(x: &V, inv: fn(RawFq) -> Option<RawFq>) -> V {
     let cols = store_lanes(&reduce(x));
     let f: [Fq; 8] = core::array::from_fn(|l| lane_fq(&cols, l));
     let mut prefix = [Fq::ONE; 8];
@@ -655,7 +668,7 @@ fn invert(x: &V) -> V {
         prefix[l] = acc;
         acc *= f[l];
     }
-    let total = RawFq::from_fq(&acc).inv().expect("inverse of zero");
+    let total = inv(RawFq::from_fq(&acc)).expect("inverse of zero");
     let mut inv = total.to_fq() * Fq::from(1u128 << 64);
     let mut out = [[0u64; 8]; N];
     for l in (0..8).rev() {
@@ -1039,6 +1052,7 @@ pub(crate) fn window_range<P: IfmaCurve>(
     debug_assert!(bases.xy.is_empty() || bases.rows.len() == bases.xy.len() * 2 * P::L::LIMBS);
     let n_buckets = 1usize << (c - 1);
     let mut fill = Fill::<P>::new(bases.rows, n_buckets, super::BATCH.min(n_buckets / 2));
+    fill.vartime = bases.public;
     let mut dummy = Xyzz::<P::F>::ZERO;
     for (i, (&k, &v)) in idx.iter().zip(val).enumerate() {
         let d = signed_digit(v, w, c);
@@ -1099,6 +1113,9 @@ pub(crate) struct Fill<'a, P: IfmaCurve> {
     chain: Vec<V>,
     cancels: Vec<u8>,
     batch: usize,
+    /// Whether a round's inversion is the variable-time one: only where every point and
+    /// scalar is public.
+    pub(crate) vartime: bool,
 }
 
 /// Groups of eight a round's forward pass prefetches ahead of the one it is on.
@@ -1144,6 +1161,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             chain: Vec::with_capacity(cap.div_ceil(8) * 2),
             cancels: Vec::with_capacity(cap.div_ceil(8)),
             batch,
+            vartime: false,
         }
     }
 
@@ -1425,7 +1443,11 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             acc = mul(&acc, &norm);
         }
 
-        let mut inv = invert(&acc);
+        let mut inv = if self.vartime {
+            invert_vartime(&acc)
+        } else {
+            invert(&acc)
+        };
 
         for g in (0..groups).rev() {
             let s = &self.saved[g * SAVED..][..SAVED];

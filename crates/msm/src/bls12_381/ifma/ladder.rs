@@ -393,13 +393,16 @@ struct Shape {
 /// multiples up to `T` of them, then their images under the endomorphism in the first
 /// `parts(u)` parts (the most a group of eight asks). Returns the rows' base. A term
 /// whose multiples collide, which no point of the prime-order subgroup does, is taken out
-/// of `st.need` and listed in `st.bad`.
+/// of `st.need` and listed in `st.bad`. `invert` is a round's one inversion: the tables
+/// hold multiples of the points alone, so a call with public points takes the
+/// variable-time one.
 #[target_feature(enable = "avx512f,avx512ifma")]
 unsafe fn tables<P: LadCurve, const T: usize>(
     st: &mut State,
     m: usize,
     get: impl Fn(usize) -> [P::F; 2],
     parts: impl Fn(usize) -> usize,
+    invert: unsafe fn(&V) -> V,
 ) -> *const u64 {
     let dims = P::DIMS;
     let w = <P::L as Lanes>::LIMBS;
@@ -684,6 +687,7 @@ unsafe fn run<P: LadCurve, const T: usize>(
         m,
         |t| base(t).expect("a term with a digit is finite"),
         |t| parts[t] as usize,
+        invert_vartime,
     );
     st.parts = parts;
     if !st.bad.is_empty() {
@@ -840,7 +844,7 @@ unsafe fn run<P: LadCurve, const T: usize>(
                     &qx,
                 );
             }
-            let mut inv = invert(&chain);
+            let mut inv = invert_vartime(&chain);
             for g in (0..ng).rev() {
                 let d = &st.dec[g];
                 let live = d.add | d.dbl;
@@ -950,7 +954,7 @@ unsafe fn run_secret<P: LadCurve>(
     // The tables hold multiples of the points alone.
     st.need.clear();
     st.need.resize(n, TABLE as u8);
-    let tab = tables::<P, TABLE>(st, n, |u| pts[u], |_| dims);
+    let tab = tables::<P, TABLE>(st, n, |u| pts[u], |_| dims, invert);
     for &u in &st.bad {
         flag[u as usize] = 1;
     }

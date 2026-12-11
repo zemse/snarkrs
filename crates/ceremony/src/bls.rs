@@ -106,14 +106,14 @@ impl BlsMsmBackend for BlsCeremony {
         bases: &[Affine<g1::Config>],
         scalars: &[Fr],
     ) -> Result<Projective<g1::Config>, AccelError> {
-        Ok(snarkrs_msm::bls12_381::msm_affine(bases, scalars))
+        Ok(snarkrs_msm::bls12_381::msm_affine_public(bases, scalars))
     }
     fn msm_g2(
         &self,
         bases: &[Affine<g2::Config>],
         scalars: &[Fr],
     ) -> Result<Projective<g2::Config>, AccelError> {
-        Ok(snarkrs_msm::bls12_381::msm_affine(bases, scalars))
+        Ok(snarkrs_msm::bls12_381::msm_affine_public(bases, scalars))
     }
 }
 
@@ -170,7 +170,8 @@ pub fn differences<P: BlsCurve>(hi: &[Affine<P>], lo: &[Affine<P>], out: &mut [A
             }
         }
     }
-    snarkrs_field::bls12_381::point::batch_invert(&mut den, &mut Vec::new());
+    // Public points: a ptau's tauG1 section.
+    snarkrs_field::bls12_381::point::batch_invert_vartime(&mut den, &mut Vec::new());
     for (&(i, dbl), &inv) in who.iter().zip(&den) {
         let p = P::raw_xy(&hi[i]);
         out[i] = P::affine(Some(if dbl {
@@ -298,7 +299,7 @@ fn multiexp<P: BlsAccelGroup>(
     scalars: &[Fr],
 ) -> Result<Projective<P>, AccelError> {
     if bases.len() < msm.min_points() {
-        return Ok(snarkrs_msm::bls12_381::msm_affine(bases, scalars));
+        return Ok(snarkrs_msm::bls12_381::msm_affine_public(bases, scalars));
     }
     P::accel_msm(msm, bases, scalars)
 }
@@ -1293,14 +1294,14 @@ const NAMED_LONGEST: usize = 256;
 /// longer slot is cut into sums of that many.
 ///
 /// The task's ladders run in lockstep for as many rounds as the longest has operations,
-/// and every round is one field inversion, which costs what about 48 G1 lane operations
-/// do, or 20 of G2's, however few ladders are still running. Cutting a slot in two costs
+/// and every round is one field inversion, which costs what about 26 G1 lane operations
+/// do, or 11 of G2's, however few ladders are still running. Cutting a slot in two costs
 /// the second sum's doublings instead. The length that makes the two together cheapest is
 /// one of the [`NAMED_LONGEST`] longest slots' own.
 fn longest_sum<P: BatchCurve>(weights: &mut [usize]) -> usize {
     let (round, cut) = match P::DIMS {
-        2 => (48, 127),
-        _ => (20, 63),
+        2 => (26, 127),
+        _ => (11, 63),
     };
     weights.sort_unstable_by(|a, b| b.cmp(a));
     let top = &weights[..weights.len().min(NAMED_LONGEST)];

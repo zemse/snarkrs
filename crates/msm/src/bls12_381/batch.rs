@@ -730,6 +730,9 @@ fn add_with<F: BlsField>(p: [F; 2], q: [F; 2], inv: F) -> [F; 2] {
 /// in `Fq`, and their two totals share the inversion. Each pair of inverses goes to `f` as
 /// it comes out of the backward walk, so the caller's formula runs for two independent
 /// points at once and keeps the multiplier busy across their dependent chains.
+///
+/// The inversion is the variable-time [`RawFq::inv_vartime`]: for public values, as the
+/// ladders of this module are. The secret ones bring their own.
 #[inline(always)]
 pub fn invert_pairs<F: BlsField>(
     den: &[F],
@@ -737,7 +740,7 @@ pub fn invert_pairs<F: BlsField>(
     pre: &mut Vec<RawFq>,
     f: impl FnMut(usize, F, Option<(usize, F)>),
 ) {
-    let inv = |x: RawFq| x.inv().expect("a product of nonzero norms");
+    let inv = |x: RawFq| x.inv_vartime().expect("a product of nonzero norms");
     invert_pairs_by(den, norm, pre, inv, f)
 }
 

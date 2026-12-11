@@ -71,6 +71,10 @@ pub struct BasesView<'a, P: BlsCurve> {
     xy: &'a [[P::F; 2]],
     infinity: &'a [bool],
     rows: &'a [u64],
+    /// Whether the scalars the view is summed under are public ([`msm_affine_public`]).
+    /// Only the IFMA fill asks.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    public: bool,
 }
 
 impl<P: BlsCurve> Clone for BasesView<'_, P> {
@@ -268,6 +272,7 @@ impl<P: BlsCurve> Bases<P> {
             xy: &self.xy[2 * range.start..2 * range.end],
             infinity: &self.infinity[range],
             rows,
+            public: false,
         }
     }
 
@@ -531,9 +536,27 @@ fn msm_scan<P: MsmCurve>(
 /// [`msm`] over ark affine bases, building the GLV layout on the way, or, when every scalar
 /// is below `lambda`, [`msm_below_lambda`]'s.
 pub fn msm_affine<P: MsmCurve>(bases: &[Affine<P>], scalars: &[Fr]) -> Projective<P> {
-    match msm_below_lambda(bases, scalars) {
+    match below_lambda(bases, scalars, false) {
         Some(sum) => sum,
         None => msm(&Bases::new(bases), scalars),
+    }
+}
+
+/// [`msm_affine`] for scalars that are public, a verifier's challenges or a circuit's
+/// coefficients: the same sum, with the IFMA fill's one inversion a round in variable time
+/// ([`RawFq::inv_vartime`](snarkrs_field::bls12_381::raw::RawFq::inv_vartime)). Never for
+/// a witness or a contributor's secret.
+pub fn msm_affine_public<P: MsmCurve>(bases: &[Affine<P>], scalars: &[Fr]) -> Projective<P> {
+    match below_lambda(bases, scalars, true) {
+        Some(sum) => sum,
+        None => {
+            let bases = Bases::new(bases);
+            let view = BasesView {
+                public: true,
+                ..bases.all()
+            };
+            msm_view(view, scalars)
+        }
     }
 }
 
@@ -543,6 +566,15 @@ pub fn msm_affine<P: MsmCurve>(bases: &[Affine<P>], scalars: &[Fr]) -> Projectiv
 /// of width 11 over 2^18 scalars of 32 bits, where the 129-bit plan reduces ten. With no
 /// image in it the sum is the literal one on any points, in the subgroup or not.
 pub fn msm_below_lambda<P: MsmCurve>(bases: &[Affine<P>], scalars: &[Fr]) -> Option<Projective<P>> {
+    below_lambda(bases, scalars, false)
+}
+
+/// [`msm_below_lambda`], the scalars `public` as [`msm_affine_public`] takes them.
+fn below_lambda<P: MsmCurve>(
+    bases: &[Affine<P>],
+    scalars: &[Fr],
+    public: bool,
+) -> Option<Projective<P>> {
     assert_eq!(
         bases.len(),
         scalars.len(),
@@ -612,6 +644,7 @@ pub fn msm_below_lambda<P: MsmCurve>(bases: &[Affine<P>], scalars: &[Fr]) -> Opt
         } else {
             &rows[skew..][..bases.len() * row]
         },
+        public,
     };
     Some(msm_scan(
         view,
