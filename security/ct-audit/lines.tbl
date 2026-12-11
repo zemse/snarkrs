@@ -155,6 +155,8 @@ crates/msm/src/bls12_381/ifma/ladder.rs:0 | position | no source line: vectors o
 crates/msm/src/bls12_381/ifma.rs:0 | position | no source line: vectors on the stack
 crates/gpu-layout/src/bls12_381/mod.rs:60-80 | position | join: 32-bit limbs by position
 crates/gpu-layout/src/bls12_381/mod.rs:230-240 | position | to_raw
+crates/gpu-layout/src/bls12_381/mod.rs:363-372 | public | PackedG1Affine::from_affine: the infinity flag of an input point, which is public
+crates/gpu-layout/src/bls12_381/mod.rs:409-418 | public | PackedG2Affine::from_affine: the infinity flag of an input point, which is public
 ark-ff-0.5.0/src/fields/models/quadratic_extension.rs:117 | position | Fp2::new
 crates/msm/src/glv/secret.rs:0 | position | no source line and no caller's: spills by ladder position
 crates/msm/src/bls12_381/batch/secret.rs:0 | position | no source line and no caller's: spills by ladder position

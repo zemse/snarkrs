@@ -384,7 +384,7 @@ transfers by class, and the verdict: pass where nothing follows a secret.
 | BLS12-381 split | x86_64 | 2 | 336 | 1 | 1 / 0 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | pass |
 | BLS12-381 safegcd `RawFq::inv` | aarch64 | 1 | 1047 | 3 | 2 / 0 / 0 / 0 / 1 / 0 | 0 / 0 / 0 / 0 | pass |
 | BLS12-381 safegcd `RawFq::inv` | x86_64 | 1 | 1311 | 3 | 2 / 0 / 0 / 0 / 1 / 0 | 0 / 0 / 0 / 0 | pass |
-| Device host: powers, split, normalize | aarch64 | 169 | 56317 | 2757 | 112 / 396 / 1721 / 399 / 129 / 0 | 216 / 94 / 0 / 0 | pass |
+| Device host: powers, split, normalize | aarch64 | 147 | 52897 | 2471 | 94 / 350 / 1489 / 421 / 117 / 0 | 188 / 86 / 0 / 0 | pass |
 | Device host: powers, split, normalize | x86_64 | 100 | 33188 | 1867 | 95 / 205 / 1220 / 285 / 62 / 0 | 96 / 31 / 8 / 0 | pass |
 | Key and header: draw, pubkey, delta, 1/delta | aarch64 | 13 | 2971 | 72 | 15 / 30 / 0 / 11 / 16 / 0 | 0 / 0 / 0 / 0 | pass |
 | Key and header: draw, pubkey, delta, 1/delta | x86_64 | 14 | 3711 | 105 | 18 / 30 / 0 / 31 / 26 / 0 | 0 / 20 / 0 / 0 | pass |
