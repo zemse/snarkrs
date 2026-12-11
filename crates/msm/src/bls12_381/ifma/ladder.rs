@@ -48,6 +48,24 @@ pub(crate) trait Lad: Lanes {
     /// The group's endomorphism on a canonical point, `cx` and `cy` its image of `(1, 1)`.
     /// Below `MUL_B p`.
     unsafe fn endo(x: &Self, y: &Self, cx: &Self, cy: &Self) -> (Self, Self);
+    /// Lanes holding zero, for a value whose components lie in `lo p ..= hi p` where they
+    /// are multiples of `p`: [`Lanes::is_zero`] over that range alone, every limb compared.
+    unsafe fn zero_in(&self, lo: usize, hi: usize) -> __mmask8;
+}
+
+/// Lanes holding one of `lo p ..= hi p`; limbs normalised.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn zero_in(x: &V, lo: usize, hi: usize) -> __mmask8 {
+    let mut zero = 0;
+    for m in &MULT[lo..=hi] {
+        let mut eq = 0xff;
+        for j in 0..N {
+            eq = _mm512_mask_cmpeq_epi64_mask(eq, x[j], _mm512_set1_epi64(m[j] as i64));
+        }
+        zero |= eq;
+    }
+    zero
 }
 
 impl Lad for V {
@@ -82,6 +100,11 @@ impl Lad for V {
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn endo(x: &Self, y: &Self, cx: &Self, _cy: &Self) -> (Self, Self) {
         (mul(x, cx), *y)
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn zero_in(&self, lo: usize, hi: usize) -> __mmask8 {
+        zero_in(self, lo, hi)
     }
 }
 
@@ -122,6 +145,11 @@ impl Lad for V2 {
         let xc = V2(x.0, sub(&z, &x.1, 2));
         let yc = V2(y.0, sub(&z, &y.1, 2));
         (xc.mul(cx), yc.mul(cy))
+    }
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    unsafe fn zero_in(&self, lo: usize, hi: usize) -> __mmask8 {
+        zero_in(&self.0, lo, hi) & zero_in(&self.1, lo, hi)
     }
 }
 
@@ -193,6 +221,8 @@ pub struct State {
     /// Per group of sums, x then y.
     acc: Vec<__m512i>,
     saved: Vec<__m512i>,
+    /// Per group of [`mul_secret`]: the lanes that left the batch.
+    left8: Vec<u8>,
     /// Per sum of the last call: whether the caller owes it.
     pub(crate) gone: Vec<bool>,
 }
@@ -961,8 +991,11 @@ unsafe fn run_secret<P: LadCurve>(
     let ng = n.div_ceil(8);
     room(&mut st.acc, ng * 2 * vecs, zero_v);
     room(&mut st.saved, ng * slot, zero_v);
+    st.left8.clear();
+    st.left8.resize(ng, 0);
     let acc = st.acc.as_mut_ptr();
     let saved = st.saved.as_mut_ptr();
+    let left = st.left8.as_mut_ptr();
     // The ladder in lane `l` of group `g`; the lanes past the last repeat it.
     let lane = |g: usize, l: usize| (8 * g + l).min(n - 1);
 
@@ -1001,14 +1034,6 @@ unsafe fn run_secret<P: LadCurve>(
     }
     work.lookups += n as u64;
 
-    // Lanes of group `g` in `m` leave the batch.
-    let flag_lanes = |flag: &mut [u8], g: usize, m: u8| {
-        for l in 0..8 {
-            if m >> l & 1 != 0 && 8 * g + l < n {
-                flag[8 * g + l] = 1;
-            }
-        }
-    };
     // The backward half of a round over every group, the new point kept in `keep(g)`.
     let finish = |chain: &V, keep: &dyn Fn(usize) -> __mmask8| {
         let mut inv = invert_fixed(chain);
@@ -1023,23 +1048,22 @@ unsafe fn run_secret<P: LadCurve>(
         }
     };
     // One addition round: `(qx, qy)` of each group from `entry`, negated in its mask.
-    let add_round = |flag: &mut [u8],
-                     entry: &dyn Fn(usize) -> (P::L, P::L, __mmask8),
+    let add_round = |entry: &dyn Fn(usize) -> (P::L, P::L, __mmask8),
                      keep: &dyn Fn(usize) -> __mmask8| {
         let mut chain = splat(&ONE);
         for g in 0..ng {
             let x = P::L::get(acc.add(g * 2 * vecs));
             let y = P::L::get(acc.add(g * 2 * vecs + vecs));
             let (qx, qy, neg) = entry(g);
-            let mut den = qx.sub(&x, xd);
+            let den = qx.sub(&x, xd);
             let num = qy.neg_where(neg).sub(&y, yc);
-            // Taken for a partial scalar that equals a table index modulo `r` only.
-            let same = den.maybe_zero(2, xd);
-            if same != 0 {
-                let same = same & den.is_zero();
-                flag_lanes(flag, g, same & keep(g));
-                den = P::L::select(same, &one, &den);
-            }
+            // Set for a partial scalar that equals a table index modulo `r` only. Tested
+            // in full every round and kept as a mask: the lane leaves the batch through
+            // the group's byte and carries on with a harmless denominator.
+            let k = keep(g);
+            let same = den.zero_in(2, xd);
+            *left.add(g) |= same & k;
+            let den = P::L::select(same, &one, &den);
             push(saved.add(g * slot), &mut chain, &den, &num, &qx);
         }
         finish(&chain, keep);
@@ -1053,14 +1077,11 @@ unsafe fn run_secret<P: LadCurve>(
                 for g in 0..ng {
                     let x = P::L::get(acc.add(g * 2 * vecs));
                     let y = P::L::get(acc.add(g * 2 * vecs + vecs));
-                    let mut den = y.add(&y);
-                    // Only a ladder already flagged can have left the curve.
-                    let none = y.maybe_zero(0, yb - 1);
-                    if none != 0 {
-                        let none = none & y.is_zero();
-                        flag_lanes(flag, g, none);
-                        den = P::L::select(none, &one, &den);
-                    }
+                    // Only a ladder already flagged can have left the curve; a mask
+                    // all the same, as in an addition.
+                    let none = y.zero_in(0, yb - 1);
+                    *left.add(g) |= none;
+                    let den = P::L::select(none, &one, &y.add(&y));
                     let xx = x.sqr();
                     let num = xx.add_lazy(&xx).add(&xx);
                     push(saved.add(g * slot), &mut chain, &den, &num, &x);
@@ -1071,7 +1092,7 @@ unsafe fn run_secret<P: LadCurve>(
             }
         }
         for d in (i + 1 == nd) as usize..dims {
-            add_round(flag, &|g| scan(g, d, i), &all);
+            add_round(&|g| scan(g, d, i), &all);
             work.rounds += 1;
             work.additions += n as u64;
             work.lookups += n as u64;
@@ -1091,7 +1112,7 @@ unsafe fn run_secret<P: LadCurve>(
             }
             k
         };
-        add_round(flag, &entry, &keep);
+        add_round(&entry, &keep);
         work.rounds += 1;
         work.additions += n as u64;
     }
@@ -1101,6 +1122,7 @@ unsafe fn run_secret<P: LadCurve>(
         let y = P::L::get(acc.add(g * 2 * vecs + vecs)).leave();
         for l in 0..(n - 8 * g).min(8) {
             res[8 * g + l] = [x[l], y[l]];
+            flag[8 * g + l] |= st.left8[g] >> l & 1;
         }
     }
     // The partial sums and what a round kept are as secret as the digits.
