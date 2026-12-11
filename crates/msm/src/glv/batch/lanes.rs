@@ -429,9 +429,9 @@ unsafe fn ladder<L: Blk>(
                 // A shared x: the doubling or the cancellation, out of the batch.
                 let z = dd.is_zero() & g.1;
                 if z != 0 {
-                    for l in 0..8 {
+                    for (l, &i) in g.0.iter().enumerate() {
                         if z >> l & 1 == 1 {
-                            let i = g.0[l] as usize;
+                            let i = i as usize;
                             bad[i >> 3] |= 1 << (i & 7);
                         }
                     }

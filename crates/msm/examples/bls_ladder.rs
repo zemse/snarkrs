@@ -36,7 +36,7 @@ fn run<P: BatchCurve>(name: &str, batch: usize, reps: usize, radix4: bool, secre
         .collect();
     if radix4 {
         // B and C are over the same two points.
-        for b in pts.chunks_exact_mut(5) {
+        for b in pts.as_chunks_mut::<5>().0 {
             (b[3], b[4]) = (b[1], b[2]);
         }
     }
