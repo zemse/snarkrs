@@ -979,9 +979,45 @@ const CONVERT_CHUNK: usize = 1 << 12;
 fn rows_for<P: IfmaCurve>(slots: usize) -> (Vec<u64>, usize) {
     // The pending list keeps the sign in bit 31 of the slot index.
     assert!(slots < NEG as usize, "too many bases for the IFMA fill");
-    let rows = vec![0u64; slots * 2 * P::L::LIMBS + 7];
+    let len = slots * 2 * P::L::LIMBS;
+    #[cfg(target_os = "linux")]
+    if 8 * len >= HUGE_MIN {
+        return huge_rows(len);
+    }
+    let rows = vec![0u64; len + 7];
     // As `Fill::buckets`.
     let skew = rows.as_ptr().align_offset(64) & 7;
+    (rows, skew)
+}
+
+/// A transparent huge page, and the bytes of rows from which they are asked for: past
+/// glibc's largest mmap threshold, so the allocation is always a fresh mapping.
+#[cfg(target_os = "linux")]
+const HUGE: usize = 2 << 20;
+#[cfg(target_os = "linux")]
+const HUGE_MIN: usize = 32 << 20;
+
+/// [`rows_for`] with the first row on a 2 MiB boundary and the rows advised for
+/// transparent huge pages before anything is written to them, so the conversion faults
+/// them in 2 MiB at a time where the kernel grants that (`madvise` or `always` in
+/// `/sys/kernel/mm/transparent_hugepage/enabled`) and as before where it does not.
+#[cfg(target_os = "linux")]
+fn huge_rows(len: usize) -> (Vec<u64>, usize) {
+    extern "C" {
+        fn madvise(
+            addr: *mut core::ffi::c_void,
+            len: usize,
+            advice: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+    }
+    const MADV_HUGEPAGE: core::ffi::c_int = 14;
+    let bytes = (8 * len).next_multiple_of(HUGE);
+    // Zeroed pages straight from the kernel at this size, none of them touched yet.
+    let mut rows = vec![0u64; (bytes + HUGE) / 8];
+    let skew = (rows.as_ptr() as usize).wrapping_neg() % HUGE / 8;
+    // SAFETY: `bytes` from element `skew` lie inside the allocation, and the advice changes
+    // no contents. A refusal only costs the huge pages.
+    unsafe { madvise(rows.as_mut_ptr().add(skew).cast(), bytes, MADV_HUGEPAGE) };
     (rows, skew)
 }
 
