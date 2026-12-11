@@ -220,6 +220,105 @@ pub(super) fn fq_inv(a: &[u64; 6]) -> [u64; 6] {
     mont_mul6(from_62(&d), &R3, &FQ_MOD, FQ_N0)
 }
 
+/// [`divsteps_62`] in variable time, for public values: a run of even `g` is one shift, and
+/// a run of odd steps that keep `delta` at or below zero is one multiple of `f` that clears
+/// up to six low bits (libsecp256k1's `divsteps_62_var`). The same 62 divsteps, so the same
+/// `eta` and matrix.
+#[inline(always)]
+fn divsteps_62_var(mut eta: i64, mut f: u64, mut g: u64) -> (i64, [i64; 4]) {
+    let (mut u, mut v, mut q, mut r) = (1u64, 0u64, 0u64, 1u64);
+    let mut i = 62u32;
+    loop {
+        // A sentinel bit stops the count at the steps left.
+        let zeros = (g | u64::MAX << i).trailing_zeros();
+        g >>= zeros;
+        u <<= zeros;
+        v <<= zeros;
+        eta -= zeros as i64;
+        i -= zeros;
+        if i == 0 {
+            break;
+        }
+        // g is odd. Where delta > 0, (f, g) becomes (g, -f) and delta its negative.
+        let w = if eta < 0 {
+            eta = -eta;
+            (f, g) = (g, f.wrapping_neg());
+            (u, q) = (q, u.wrapping_neg());
+            (v, r) = (r, v.wrapping_neg());
+            // No more steps than are left, nor than keep delta from turning positive.
+            let limit = (eta + 1).min(i as i64) as u32;
+            let m = (u64::MAX >> (64 - limit)) & 63;
+            // -g / f modulo 2^6: f (f^2 - 2) is -1 / f there for odd f.
+            f.wrapping_mul(g)
+                .wrapping_mul(f.wrapping_mul(f).wrapping_sub(2))
+                & m
+        } else {
+            let limit = (eta + 1).min(i as i64) as u32;
+            let m = (u64::MAX >> (64 - limit)) & 15;
+            // -g / f modulo 2^4.
+            let w = f.wrapping_add((f.wrapping_add(1) & 4) << 1);
+            w.wrapping_neg().wrapping_mul(g) & m
+        };
+        g = g.wrapping_add(f.wrapping_mul(w));
+        q = q.wrapping_add(u.wrapping_mul(w));
+        r = r.wrapping_add(v.wrapping_mul(w));
+    }
+    (eta, [u as i64, v as i64, q as i64, r as i64])
+}
+
+/// [`update_fg`] over the low `len` limbs, the top one of them carrying the sign.
+#[inline(always)]
+fn update_fg_var(len: usize, f: &mut S62, g: &mut S62, t: &[i64; 4]) {
+    let [u, v, q, r] = t.map(|x| x as i128);
+    let mut cf = u * f[0] as i128 + v * g[0] as i128;
+    let mut cg = q * f[0] as i128 + r * g[0] as i128;
+    debug_assert!(cf as u64 & M62 == 0 && cg as u64 & M62 == 0);
+    cf >>= 62;
+    cg >>= 62;
+    for i in 1..len {
+        cf += u * f[i] as i128 + v * g[i] as i128;
+        cg += q * f[i] as i128 + r * g[i] as i128;
+        f[i - 1] = (cf as u64 & M62) as i64;
+        g[i - 1] = (cg as u64 & M62) as i64;
+        cf >>= 62;
+        cg >>= 62;
+    }
+    f[len - 1] = cf as i64;
+    g[len - 1] = cg as i64;
+}
+
+/// [`fq_inv`] in variable time: the batches stop when `g` is zero, a batch's divsteps
+/// branch on the values ([`divsteps_62_var`]), and `f` and `g` lose a limb when their top
+/// ones hold a sign and nothing else. For public values only.
+pub(super) fn fq_inv_vartime(a: &[u64; 6]) -> [u64; 6] {
+    let (mut f, mut g) = (P62, to_62(a));
+    let (mut d, mut e) = ([0i64; LIMBS], [0i64; LIMBS]);
+    e[0] = 1;
+    let mut eta = -1i64;
+    let mut len = LIMBS;
+    // No more batches than the constant-time bound: `g` is zero by then.
+    for _ in 0..BATCHES {
+        let (next, t) = divsteps_62_var(eta, f[0] as u64, g[0] as u64);
+        eta = next;
+        update_de(&mut d, &mut e, &t);
+        update_fg_var(len, &mut f, &mut g, &t);
+        if g[..len].iter().all(|&x| x == 0) {
+            break;
+        }
+        // Top limbs of 0 or -1 go into the sign of the limbs below them.
+        let (ft, gt) = (f[len - 1], g[len - 1]);
+        if len > 1 && ((ft ^ (ft >> 63)) | (gt ^ (gt >> 63))) == 0 {
+            f[len - 2] |= ((ft as u64) << 62) as i64;
+            g[len - 2] |= ((gt as u64) << 62) as i64;
+            len -= 1;
+        }
+    }
+    debug_assert!(g[..len].iter().all(|&x| x == 0));
+    // f is 1 or -1 here (p for a zero input, with d zero), and d a = f.
+    normalize(&mut d, f[len - 1]);
+    mont_mul6(from_62(&d), &R3, &FQ_MOD, FQ_N0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::RawFq;
@@ -319,6 +418,47 @@ mod tests {
             assert!(got.into_bigint() < Fq::MODULUS);
         }
         assert_eq!(fq_inv(&[0; 6]), [0; 6]);
+    }
+
+    #[test]
+    fn vartime_matches_the_constant_time_one() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let mut xs = edges();
+        let raw: Vec<Fq> = xs
+            .iter()
+            .map(|x| Fq::new_unchecked(x.into_bigint()))
+            .collect();
+        xs.extend(raw);
+        xs.push(Fq::one());
+        xs.push(-Fq::one());
+        xs.extend((0..20_000).map(|_| Fq::rand(&mut rng)));
+        for x in xs {
+            let a = RawFq::from_fq(&x).0;
+            assert_eq!(fq_inv_vartime(&a), fq_inv(&a), "{x}");
+            assert_eq!(RawFq(fq_inv_vartime(&a)).to_fq(), x.inverse().unwrap());
+        }
+        assert_eq!(fq_inv_vartime(&[0; 6]), [0; 6]);
+    }
+
+    /// A variable-time batch is the constant-time one's: the same `eta` and matrix.
+    #[test]
+    fn vartime_divsteps_match() {
+        let mut rng = StdRng::seed_from_u64(5);
+        for _ in 0..20_000 {
+            let f = rng.gen::<u64>() | 1;
+            let g = rng.gen::<u64>() >> rng.gen_range(0..64);
+            let eta = rng.gen_range(-700..700i64);
+            assert_eq!(divsteps_62_var(eta, f, g), divsteps_62(eta, f, g));
+        }
+        for g in [0u64, 1, 2, 1 << 61, 1 << 62, u64::MAX] {
+            for eta in [-1i64, 0, 1, -62, 62, -700, 700] {
+                assert_eq!(divsteps_62_var(eta, 1, g), divsteps_62(eta, 1, g));
+                assert_eq!(
+                    divsteps_62_var(eta, u64::MAX, g),
+                    divsteps_62(eta, u64::MAX, g)
+                );
+            }
+        }
     }
 
     /// The divsteps a batch counts are the definition's, and the matrix is theirs.

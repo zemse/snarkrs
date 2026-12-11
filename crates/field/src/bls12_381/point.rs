@@ -177,13 +177,27 @@ pub fn affine_dbl<F: BlsField>(a: [F; 2], d_inv: F) -> [F; 2] {
 /// Invert every element of `v` in place with one field inversion (Montgomery's trick),
 /// the product chain over the norms in `Fq`. Every element must be nonzero.
 pub fn batch_invert<F: BlsField>(v: &mut [F], scratch: &mut Vec<RawFq>) {
+    batch_invert_by(v, scratch, RawFq::inv)
+}
+
+/// [`batch_invert`] on the variable-time [`RawFq::inv_vartime`], for public values only.
+pub fn batch_invert_vartime<F: BlsField>(v: &mut [F], scratch: &mut Vec<RawFq>) {
+    batch_invert_by(v, scratch, RawFq::inv_vartime)
+}
+
+#[inline(always)]
+fn batch_invert_by<F: BlsField>(
+    v: &mut [F],
+    scratch: &mut Vec<RawFq>,
+    inv: fn(RawFq) -> Option<RawFq>,
+) {
     scratch.clear();
     let mut acc = RawFq::ONE;
     for x in v.iter() {
         scratch.push(acc);
         acc = acc.mul(x.norm());
     }
-    let mut inv = acc.inv().expect("batch_invert over a zero element");
+    let mut inv = inv(acc).expect("batch_invert over a zero element");
     for (x, pre) in v.iter_mut().zip(scratch.iter()).rev() {
         let n = x.norm();
         *x = x.inv_from_norm(inv.mul(*pre));

@@ -296,6 +296,15 @@ impl RawFq {
         Some(RawFq(inv::fq_inv(&self.0)))
     }
 
+    /// [`Self::inv`] in variable time, about twice as fast: its time follows the value, so
+    /// it is for public values only, never one a contributor's secret or a witness enters.
+    pub fn inv_vartime(self) -> Option<Self> {
+        if self.is_zero() {
+            return None;
+        }
+        Some(RawFq(inv::fq_inv_vartime(&self.0)))
+    }
+
     #[inline(always)]
     pub fn is_zero(&self) -> bool {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3] | self.0[4] | self.0[5]) == 0
