@@ -20,8 +20,10 @@ Neither variable causes ignored tests to run.
   Both `tiny_mul` and `js_1x1_d8` must have the files used by the selected export test.
 - groth16: CPU circuit fixture tests, artifact-backed CPU prover tests, missing
   reference proofs, the shifted-L fixture, and H, MSM, and FFT oracle tests.
-  H and MSM require their expected JSON, key, and witness in each artifact directory;
-  the strict mode rejects incomplete directories rather than filtering them silently.
+  H and MSM require their expected JSON, key, and witness in each artifact directory
+  whose key has a domain of at most 2^15, the oracle's limit; the strict mode rejects
+  incomplete directories rather than filtering them silently. A larger key is left out
+  with a note, and a directory without `circuit.zkey` (`csp`, `large`) is not an artifact.
   FFT requires `bench/fft-vectors/fft_{13,14,16}.json`.
 - ceremony: every artifact, `bench/ptau`, snarkjs 0.7.6, circom, solc/anvil/cast,
   Metal and CUDA device skip. `setup_metal` needs a `--features metal` release binary;

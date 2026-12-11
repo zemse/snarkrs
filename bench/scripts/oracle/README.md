@@ -15,7 +15,12 @@ Consumed by, respectively:
     crates/groth16/tests/msms_match_snarkjs.rs
     crates/groth16/tests/ntt_matches_ffjavascript.rs
 
-Each test skips loudly when its fixture is absent.
+Each test skips loudly when its fixture is absent. The BN254 tests expect both vectors in
+every `bench/artifacts` directory whose key has a domain of at most 2^15, the limit
+`gen-artifacts-bls12381.sh` puts on the replay (`ORACLE_MAXPOW`); `gen-artifacts.sh` does
+not run the oracles, so run the first two scripts on such a directory by hand. Both only
+read `circuit.zkey` and `circuit.wtns`, and their output is the same byte for byte from
+one run to the next.
 
 The scripts need `@iden3/binfileutils` and `ffjavascript` resolvable. snarkjs' own install
 carries both; with a pnpm global snarkjs the quickest route is to symlink them into a

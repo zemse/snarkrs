@@ -18,9 +18,34 @@ mod resources {
 }
 
 use snarkrs_field::Fr;
+use snarkrs_formats::binfile::{BinFile, Cursor};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, Backend, StageTimings};
 use std::path::{Path, PathBuf};
+
+const ORACLE_MAXPOW: u32 = 15;
+
+/// Whether the key's domain is one the ffjavascript oracle covers, `2^ORACLE_MAXPOW` or
+/// less, the limit `bench/scripts/gen-artifacts-bls12381.sh` puts on it. Past that no
+/// vector is generated, so the directory is left out with a note rather than a skip.
+fn oracle_sized(dir: &Path, test: &str) -> bool {
+    let file = BinFile::open(&dir.join("circuit.zkey"), b"zkey", 2).unwrap();
+    let mut c = Cursor::new(file.unique_section(2).unwrap(), 2);
+    let n8q = c.u32().unwrap() as usize;
+    c.take(n8q).unwrap();
+    let n8r = c.u32().unwrap() as usize;
+    c.take(n8r).unwrap();
+    let (_n_vars, _n_public) = (c.u32().unwrap(), c.u32().unwrap());
+    let domain = c.u32().unwrap();
+    if domain > 1 << ORACLE_MAXPOW {
+        eprintln!(
+            "{test}: {} has domain {domain}, past the oracle's 2^{ORACLE_MAXPOW}, not replayed",
+            dir.display()
+        );
+        return false;
+    }
+    true
+}
 
 fn artifacts() -> Vec<(String, PathBuf)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -33,11 +58,12 @@ fn artifacts() -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|d| d.is_dir())
+        .filter(|d| d.join("circuit.zkey").is_file())
+        .filter(|d| oracle_sized(d, "h_matches_snarkjs_element_by_element"))
         .filter(|d| {
             resources::complete_files(
                 d,
-                &["h_expected.json", "circuit.zkey", "circuit.wtns"],
+                &["h_expected.json", "circuit.wtns"],
                 "h_matches_snarkjs_element_by_element",
             )
         })
