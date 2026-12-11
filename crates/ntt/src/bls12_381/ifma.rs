@@ -521,15 +521,27 @@ thread_local! {
     static SCRATCH: RefCell<Vec<V>> = const { RefCell::new(Vec::new()) };
 }
 
-/// `f` on `vectors` scratch vectors of this thread, contents left over.
+/// `f` on `vectors` scratch vectors of this thread, all zero. Every `f` here leaves them
+/// zero again: the lanes hold images of the vector, which in a proof is the witness's, so
+/// each kernel clears a vector with [`wipe`] as it stores it back.
 fn with_scratch(vectors: usize, f: impl FnOnce(&mut [V])) {
     SCRATCH.with_borrow_mut(|s| {
         if s.len() < vectors {
             // SAFETY: an all-zero bit pattern is a valid __m512i.
             s.resize(vectors, unsafe { core::mem::zeroed() });
         }
-        f(&mut s[..vectors])
+        f(&mut s[..vectors]);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     })
+}
+
+/// Zero one scratch vector by volatile writes, which the optimiser may not drop; the
+/// fence is [`with_scratch`]'s. In the loop that stores the vector back, while its lines
+/// are in L1: a pass of its own over a block's 160 KiB cost a transform 7%.
+#[inline(always)]
+fn wipe(x: &mut V) {
+    // SAFETY: `x` is a valid, aligned, exclusive `&mut V`, and zero is a valid one.
+    unsafe { core::ptr::write_volatile(x, core::mem::zeroed()) };
 }
 
 /// One inverse pass pairing vectors `hv` apart: `(a, b)` to `(a + b, (a - b) w^-i)`.
@@ -851,12 +863,13 @@ impl Ifma {
                 dit_pass(s, cv << (g - 1 - q), &tw(q));
             }
         }
-        for (k, strip) in s.chunks_exact(cv).enumerate() {
-            for (i, x) in strip.iter().enumerate() {
+        for (k, strip) in s.chunks_exact_mut(cv).enumerate() {
+            for (i, v) in strip.iter_mut().enumerate() {
                 // Inverse: below 2 after the reducing last pass. Forward: below 2 + 2g.
-                let x = if DIF { norm(x) } else { reduce(x) };
+                let x = if DIF { norm(v) } else { reduce(v) };
                 let x = if last { cond_sub(&x) } else { x };
                 store8(p.add(k * m + j0 + 8 * i), &x);
+                wipe(v);
             }
         }
     }
@@ -921,10 +934,11 @@ impl Ifma {
             dit_pass(s, hv, &tw);
             hv *= 2;
         }
-        for (i, x) in s.iter().enumerate() {
-            let x = reduce(x);
+        for (i, v) in s.iter_mut().enumerate() {
+            let x = reduce(v);
             let x = if last { cond_sub(&x) } else { x };
             store8(p.add(8 * i), &x);
+            wipe(v);
         }
     }
 
@@ -954,10 +968,11 @@ impl Ifma {
             dit_pass(s, hv, &tw);
             hv *= 2;
         }
-        for (i, x) in s.iter().enumerate() {
-            let x = reduce(x);
+        for (i, v) in s.iter_mut().enumerate() {
+            let x = reduce(v);
             let x = if last { cond_sub(&x) } else { x };
             store8(p.add(8 * i), &x);
+            wipe(v);
         }
     }
 
@@ -980,9 +995,10 @@ impl Ifma {
         for (g, (run, c)) in runs.enumerate() {
             transpose8(run);
             tail(run, &self.eighth_inv);
-            for (i, (x, c)) in run.iter().zip(c).enumerate() {
-                let x = cond_sub(&norm(&mul(&norm(x), &load_lanes(c))));
+            for (i, (v, c)) in run.iter_mut().zip(c).enumerate() {
+                let x = cond_sub(&norm(&mul(&norm(v), &load_lanes(c))));
                 store8_stride8(p.add(64 * g + i), &x);
+                wipe(v);
             }
         }
     }
@@ -1227,6 +1243,45 @@ mod tests {
                     assert_eq!(out[t], xs[8 * t + i]);
                 }
             }
+        }
+    }
+
+    /// Lanes of this thread's scratch, and how many of their limbs are not zero.
+    fn scratch_left() -> (usize, usize) {
+        SCRATCH.with_borrow(|s| {
+            let limbs = s.iter().flatten();
+            let set = limbs
+                .flat_map(|x| unsafe { core::mem::transmute::<__m512i, [u64; 8]>(*x) })
+                .filter(|&l| l != 0);
+            (s.len(), set.count())
+        })
+    }
+
+    /// Every thread a transform ran on holds its scratch zeroed afterwards: each of the
+    /// three transforms, so each block kernel and both directions of the wide sweeps.
+    #[test]
+    fn scratch_is_zero_after_a_transform() {
+        if !have() {
+            return;
+        }
+        let d = snarkrs_field::DomainOf::<snarkrs_field::bls12_381::Bls12_381>::new(1 << 16);
+        let tw = super::super::powers(d.unwrap().group_gen(), 1 << 15);
+        let v: Vec<RawFr> = (0..1u64 << 16)
+            .map(|i| RawFr::from_fr(&Fr::from(i * 7 + 3)))
+            .collect();
+        // Any tables do: the scratch is what is looked at.
+        let t = Ifma::new(&tw, &v, &v);
+        for which in 0..3 {
+            let mut x = v.clone();
+            match which {
+                0 => t.intt_coset_ntt(&mut x),
+                1 => t.ntt(&mut x),
+                _ => t.coset_to_coefficients(&mut x),
+            }
+            let mut left = rayon::broadcast(|_| scratch_left());
+            left.push(scratch_left());
+            assert!(left.iter().any(|&(lanes, _)| lanes > 0));
+            assert!(left.iter().all(|&(_, set)| set == 0), "{which}: {left:?}");
         }
     }
 }
