@@ -435,8 +435,9 @@ fn msm_case<P: MsmCurve<ScalarField = Fr>>(n: usize, seed: u64) {
         pts[7] = -pts[6];
     }
     let fast = Bases::new(&pts);
-    assert!(!fast.rows.is_empty());
+    assert!(!fast.rows.is_empty() && fast.xy.is_empty());
     let slow = Bases::scalar_only(&pts);
+    assert!(slow.rows.is_empty() && slow.xy.len() == 2 * n);
     let v = Fr::rand(&mut rng);
     let patterns: [(&str, Vec<Fr>); 6] = [
         ("random", (0..n).map(|_| Fr::rand(&mut rng)).collect()),
@@ -454,6 +455,37 @@ fn msm_case<P: MsmCurve<ScalarField = Fr>>(n: usize, seed: u64) {
             assert_eq!(f, want, "{name} {work:?} n {n}");
             assert_eq!(f, g, "{name} {work:?} n {n}: not the scalar fill's point");
         }
+    }
+}
+
+/// The rows [`pack_parts`] makes of the points, part after part, are the rows the raw
+/// coordinates and their GLV images convert to, and the flags are the scalar layout's.
+fn rows_case<P: MsmCurve + IfmaCurve>(n: usize, seed: u64) {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut pts = rand_points::<P>(n, &mut rng);
+    pts[n / 2] = Affine::identity();
+    let slow = Bases::scalar_only(&pts);
+    let (want, skew) = pack::<P>(&slow.xy).unwrap();
+    let fast = Bases::from_parts(&[&pts[..n / 3], &pts[n / 3..]]);
+    let len = 2 * n * fast.row;
+    assert_eq!(fast.row, 2 * P::L::LIMBS);
+    assert_eq!(fast.rows[fast.skew..][..len], want[skew..][..len], "n {n}");
+    assert_eq!(fast.infinity, slow.infinity, "n {n}");
+}
+
+#[test]
+fn rows_from_points_are_the_coordinates_rows() {
+    if skip() {
+        return;
+    }
+    for (i, n) in [1, 3, 4, 5, 9, 100, 2047, 2048, 2049, 9000]
+        .into_iter()
+        .enumerate()
+    {
+        rows_case::<g1::Config>(n, 40 + i as u64);
+    }
+    for (i, n) in [1, 5, 300, 2500].into_iter().enumerate() {
+        rows_case::<g2::Config>(n, 60 + i as u64);
     }
 }
 

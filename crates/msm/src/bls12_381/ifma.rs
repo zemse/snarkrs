@@ -17,7 +17,7 @@
 //! carried (a difference adds a multiple of `p` that covers its subtrahend), and each
 //! formula states the multiple of `p` its result stays under. A bucket's coordinates are
 //! folded back under a fixed multiple once a round, from their top limb. The bases are
-//! converted once per key ([`pack`]) to canonical rows, and the buckets live as radix-2^52
+//! converted once per key ([`pack_parts`]) to canonical rows, and the buckets live as radix-2^52
 //! rows for the whole range: the running sum reads them as they are.
 //!
 //! A flush walks the pending entries in groups of eight, lane `l` of group `g` holding
@@ -35,7 +35,7 @@ use std::sync::OnceLock;
 use ark_ec::short_weierstrass::Affine;
 use ark_ff::{BigInt, Field};
 use rayon::prelude::*;
-use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
+use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2, FQ_MOD, FQ_N0};
 use snarkrs_field::bls12_381::{g1, g2, Fq};
 
@@ -580,6 +580,9 @@ pub(crate) trait Lanes: Copy + Send + Sync {
     /// And a square.
     const SQR_B: usize;
     type Raw: BlsField;
+    /// A canonical row element's `LIMBS` limbs as the raw element they spell, which is
+    /// `2^32` times the value: the row is in the 2^416 domain.
+    fn raw(row: &[u64]) -> Self::Raw;
     unsafe fn one() -> Self;
     /// Inputs below `2^15 p`.
     unsafe fn mul(&self, o: &Self) -> Self;
@@ -683,6 +686,10 @@ impl Lanes for V {
     const MUL_B: usize = 2;
     const SQR_B: usize = 2;
     type Raw = RawFq;
+    #[inline]
+    fn raw(row: &[u64]) -> RawFq {
+        RawFq(from_52(core::array::from_fn(|j| row[j])))
+    }
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn one() -> Self {
@@ -806,6 +813,13 @@ impl Lanes for V2 {
     const MUL_B: usize = 7;
     const SQR_B: usize = 4;
     type Raw = RawFq2;
+    #[inline]
+    fn raw(row: &[u64]) -> RawFq2 {
+        RawFq2 {
+            c0: V::raw(&row[..N]),
+            c1: V::raw(&row[N..]),
+        }
+    }
     #[inline]
     #[target_feature(enable = "avx512f,avx512ifma")]
     unsafe fn one() -> Self {
@@ -960,20 +974,26 @@ impl IfmaCurve for g2::Config {
 /// Slots per parallel conversion task.
 const CONVERT_CHUNK: usize = 1 << 12;
 
-/// Every slot of a [`Bases`](super::Bases) as a row of `2 LIMBS` u64 in the 2^416 domain,
-/// x then y, and the element the first row starts at, which puts the rows on cache line
-/// boundaries; `None` where the fill cannot run. A slot at infinity converts as its stored
-/// zeros, a row no scan reaches.
+/// Zeroed rows of `2 LIMBS` u64 in the 2^416 domain, x then y, for `slots` slots, and the
+/// element the first row starts at, which puts the rows on cache line boundaries.
+fn rows_for<P: IfmaCurve>(slots: usize) -> (Vec<u64>, usize) {
+    // The pending list keeps the sign in bit 31 of the slot index.
+    assert!(slots < NEG as usize, "too many bases for the IFMA fill");
+    let rows = vec![0u64; slots * 2 * P::L::LIMBS + 7];
+    // As `Fill::buckets`.
+    let skew = rows.as_ptr().align_offset(64) & 7;
+    (rows, skew)
+}
+
+/// Raw coordinates as rows, a slot each; `None` where the fill cannot run. A slot of zeros
+/// converts as zeros.
+#[cfg(test)]
 pub(crate) fn pack<P: IfmaCurve>(xy: &[[P::F; 2]]) -> Option<(Vec<u64>, usize)> {
     if !available() {
         return None;
     }
-    // The pending list keeps the sign in bit 31 of the slot index.
-    assert!(xy.len() < NEG as usize, "too many bases for the IFMA fill");
     let row = 2 * P::L::LIMBS;
-    let mut rows = vec![0u64; xy.len() * row + 7];
-    // As `Fill::buckets`.
-    let skew = rows.as_ptr().align_offset(64) & 7;
+    let (mut rows, skew) = rows_for::<P>(xy.len());
     rows[skew..][..xy.len() * row]
         .par_chunks_mut(CONVERT_CHUNK * row)
         .zip(xy.par_chunks(CONVERT_CHUNK))
@@ -982,39 +1002,61 @@ pub(crate) fn pack<P: IfmaCurve>(xy: &[[P::F; 2]]) -> Option<(Vec<u64>, usize)> 
     Some((rows, skew))
 }
 
-/// [`pack`] straight from affine points, a row a point and no GLV image, for an MSM that
-/// needs neither the images nor the raw coordinates. A point at infinity leaves zeros.
+/// Every slot of a [`Bases`](super::Bases) over the parts one after another, straight from
+/// the affine points: base `i`'s row at `2i` and its GLV image's at `2i + 1`, and the
+/// element the first row starts at; `None` where the fill cannot run. A point at infinity
+/// leaves zeros, rows no scan reaches.
+pub(crate) fn pack_parts<P: IfmaCurve>(parts: &[&[Affine<P>]]) -> Option<(Vec<u64>, usize)> {
+    if !available() {
+        return None;
+    }
+    let row = 2 * P::L::LIMBS;
+    let n: usize = parts.iter().map(|p| p.len()).sum();
+    let (mut rows, skew) = rows_for::<P>(2 * n);
+    let mut at = skew;
+    for points in parts {
+        let len = 2 * points.len() * row;
+        points_into::<P, 2>(points, &mut rows[at..][..len]);
+        at += len;
+    }
+    Some((rows, skew))
+}
+
+/// [`pack_parts`] of one part without the GLV images, a row a point, for an MSM that
+/// needs neither the images nor the raw coordinates.
 pub(crate) fn pack_points<P: IfmaCurve>(points: &[Affine<P>]) -> Option<(Vec<u64>, usize)> {
     if !available() {
         return None;
     }
-    assert!(
-        points.len() < NEG as usize,
-        "too many bases for the IFMA fill"
-    );
     let row = 2 * P::L::LIMBS;
-    let mut rows = vec![0u64; points.len() * row + 7];
-    // As `Fill::buckets`.
-    let skew = rows.as_ptr().align_offset(64) & 7;
-    rows[skew..][..points.len() * row]
-        .par_chunks_mut(CONVERT_CHUNK * row)
-        .zip(points.par_chunks(CONVERT_CHUNK))
+    let (mut rows, skew) = rows_for::<P>(points.len());
+    points_into::<P, 1>(points, &mut rows[skew..][..points.len() * row]);
+    Some((rows, skew))
+}
+
+/// `points` into `out`, `SLOTS` rows a point: its own and, with two, its GLV image's.
+fn points_into<P: IfmaCurve, const SLOTS: usize>(points: &[Affine<P>], out: &mut [u64]) {
+    let row = 2 * P::L::LIMBS;
+    out.par_chunks_mut(CONVERT_CHUNK * row)
+        .zip(points.par_chunks(CONVERT_CHUNK / SLOTS))
         .for_each(|(out, points)| {
             let mut xy = [[P::F::ZERO; 2]; 8];
-            for (out, group) in out.chunks_mut(8 * row).zip(points.chunks(8)) {
-                for (slot, p) in xy.iter_mut().zip(group) {
-                    *slot = if p.infinity {
+            for (out, group) in out.chunks_mut(8 * row).zip(points.chunks(8 / SLOTS)) {
+                for (slots, p) in xy.chunks_mut(SLOTS).zip(group) {
+                    slots[0] = if p.infinity {
                         [P::F::ZERO; 2]
                     } else {
                         P::raw_xy(p)
                     };
+                    if SLOTS == 2 {
+                        slots[1] = glv_endo::<P>(slots[0]);
+                    }
                 }
-                // SAFETY: `available` checked the features above, and `out` holds a row
-                // per point of the group.
-                unsafe { convert::<P>(&xy[..group.len()], out) }
+                // SAFETY: the callers checked `available`, and `out` holds a row per slot
+                // of the group.
+                unsafe { convert::<P>(&xy[..SLOTS * group.len()], out) }
             }
         });
-    Some((rows, skew))
 }
 
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -1048,18 +1090,19 @@ pub(crate) fn window_range<P: IfmaCurve>(
     copies: usize,
     work: Work,
 ) -> Xyzz<P::F> {
-    // `msm_below_lambda` keeps no raw coordinates beside its rows.
-    debug_assert!(bases.xy.is_empty() || bases.rows.len() == bases.xy.len() * 2 * P::L::LIMBS);
     let n_buckets = 1usize << (c - 1);
     let mut fill = Fill::<P>::new(bases.rows, n_buckets, super::BATCH.min(n_buckets / 2));
     fill.vartime = bases.public;
+    let limbs = P::L::LIMBS;
     let mut dummy = Xyzz::<P::F>::ZERO;
     for (i, (&k, &v)) in idx.iter().zip(val).enumerate() {
         let d = signed_digit(v, w, c);
         if d == 0 {
             if work == Work::Constant {
-                let [x, y] = bases.xy[k as usize];
-                dummy.madd(x, y);
+                // The slot's row as it is stored, `2^32` times each coordinate: no point
+                // of the curve, and the addition the scalar path's dummy makes.
+                let row = &bases.rows[k as usize * 2 * limbs..][..2 * limbs];
+                dummy.madd(P::L::raw(&row[..limbs]), P::L::raw(&row[limbs..]));
             }
             continue;
         }
@@ -1085,7 +1128,7 @@ struct Spill {
     home: Vec<u32>,
 }
 
-/// `BucketFill` with radix-2^52 buckets. Only built from rows [`pack`] made, after
+/// `BucketFill` with radix-2^52 buckets. Only built from rows [`pack_parts`] made, after
 /// checking the CPU; that is what makes the `unsafe` calls into the target-feature
 /// functions sound.
 pub(crate) struct Fill<'a, P: IfmaCurve> {
