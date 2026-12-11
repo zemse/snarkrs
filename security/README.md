@@ -232,7 +232,8 @@ passes `select`'s mask through `core::hint::black_box`, as the last correction o
 x86_64 only finding 40's 11 (method in the audit section below), every digit mask is kept
 as data, the sign branches are gone (25 `tbz` on bit 7 to 0 on aarch64), and
 `cargo test --release -p snarkrs-msm --lib -- secret` passes on aarch64 (12 tests). Not
-measured: its cost, a stack round trip per mask, seven a lookup; that needs a quiet box.
+measured: its cost, a stack round trip per mask, eight a lookup (seven entries and the
+sign) besides the denominators' and the additions' selects; that needs a quiet box.
 `black_box` promises nothing, so what keeps this closed is rereading the disassembly
 (`security/ct-audit/run.sh`) whenever the toolchain, the profile or these files change.
 

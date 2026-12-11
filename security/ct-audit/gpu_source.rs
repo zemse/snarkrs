@@ -1,7 +1,7 @@
 //! Writes the secret key scale's device sources as the backends assemble them, for the
 //! constant-time audit in `security/README.md`: `secret.metal`
 //! (`snarkrs_metal::bls12_381::ceremony::secret::source`, less the seal) and `secret.cu`
-//! (`snarkrs_cuda::bls12_381::source_secret` with G2). `gpu_source.sh` runs it as an example
+//! (`snarkrs_cuda::bls12_381::source_secret` with G2). `gpu.sh` runs it as an example
 //! of `snarkrs-gpu-layout`, which owns the emitter.
 //!
 //! Usage: `ct_audit_gpu_source <repo root> <out dir>`

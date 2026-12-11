@@ -11,10 +11,11 @@
 # compared is every mnemonic and every register operand, in order.
 set -e
 here=$(dirname "$0")
+if command -v md5 >/dev/null 2>&1; then hash=md5; else hash=md5sum; fi
 sum() {
     python3 "$here/branches.py" "$1" "$(cat "$here/functions.re")" --disasm |
         sed -E 's/^    [0-9a-f]+: //; s/<.*$//; s/[#;].*$//; s/-?0x[0-9a-f]+//g; s/[[:space:]]+$//' |
-        md5 2>/dev/null || md5sum
+        $hash
 }
 a=$(sum "$1")
 b=$(sum "$2")
