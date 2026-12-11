@@ -400,6 +400,8 @@ struct Fft {
     ladder: Ladder,
     pairs: u64,
     pair_inv: u64,
+    /// G2's radix-4 butterflies: a `psi^3` each, on `P - Q`.
+    turns: u64,
     passes: u64,
     tasks: u64,
 }
@@ -409,6 +411,7 @@ impl std::ops::AddAssign for Fft {
         self.ladder += o.ladder;
         self.pairs += o.pairs;
         self.pair_inv += o.pair_inv;
+        self.turns += o.turns;
         self.passes += o.passes;
         self.tasks += o.tasks;
     }
@@ -428,12 +431,6 @@ fn fft<P: BatchCurve>(p: u32) -> Fft {
         roots[e] = roots[e + 1].square();
     }
     let size_inv = domain.size_inv();
-    if P::DIMS != 2 {
-        for (e, w) in roots.iter().enumerate().skip(1) {
-            f += radix2::<P>(n, e, *w, (e == bits).then_some(size_inv));
-        }
-        return f;
-    }
     let mut e = 1;
     if bits % 2 == 1 {
         f += radix2::<P>(n, 1, roots[1], (bits == 1).then_some(size_inv));
@@ -503,8 +500,12 @@ fn radix2<P: BatchCurve>(n: usize, exp: usize, w: Fr, scale: Option<Fr>) -> Fft 
     f
 }
 
-/// `mix_pass4`, the two passes at `exp` and `exp + 1` as one.
+/// `mix_pass4`, the two passes at `exp` and `exp + 1` as one: `butterflies4` on G1 (three
+/// ladders a butterfly, `B` and `C` two terms each over the same two points, three `+-`
+/// pairs), `butterflies4_psi` on G2 (three single ladders `A`, `P` and `Q`, four `+-`
+/// pairs and one `psi^3`).
 fn radix4<P: BatchCurve>(n: usize, exp: usize, w: Fr, scale: Option<Fr>) -> Fft {
+    let psi = P::DIMS == 4;
     let h = 1usize << (exp - 1);
     let fill = n / 4 / (4 * THREADS);
     let per_task = prev_power_of_two(fill.clamp(64, 512));
@@ -524,16 +525,25 @@ fn radix4<P: BatchCurve>(n: usize, exp: usize, w: Fr, scale: Option<Fr>) -> Fft 
                 }
                 ks.push(s * v2);
                 ends.push(ks.len());
-                ks.extend([s * v, s * v3]);
-                ends.push(ks.len());
-                ks.extend([s * v * i4, -(s * v3 * i4)]);
-                ends.push(ks.len());
+                if psi {
+                    ks.push(s * v);
+                    ends.push(ks.len());
+                    ks.push(s * v3);
+                    ends.push(ks.len());
+                } else {
+                    ks.extend([s * v, s * v3]);
+                    ends.push(ks.len());
+                    ks.extend([s * v * i4, -(s * v3 * i4)]);
+                    ends.push(ks.len());
+                }
                 v *= w;
             }
             m += len;
         }
-        (ladder::<P>(&ks, &ends), 3 * m as u64)
+        (ladder::<P>(&ks, &ends), m as u64)
     };
+    // `+-` pairs a butterfly.
+    let pm = if psi { 4 } else { 3 };
     let mut f = Fft {
         passes: 2,
         ..Default::default()
@@ -543,10 +553,11 @@ fn radix4<P: BatchCurve>(n: usize, exp: usize, w: Fr, scale: Option<Fr>) -> Fft 
         let slabs = n.div_ceil(4 * h * gpt);
         let groups = (n / (4 * h)).min(gpt);
         let runs = vec![(h, 0); groups];
-        let (l, pairs) = task(&runs);
+        let (l, m) = task(&runs);
         f.ladder += l * slabs as u64;
-        f.pairs += pairs * slabs as u64;
+        f.pairs += pm * m * slabs as u64;
         f.pair_inv += 2 * slabs as u64;
+        f.turns += u64::from(psi) * m * slabs as u64;
         f.tasks += slabs as u64;
     } else {
         let groups = (n / (4 * h)) as u64;
@@ -556,8 +567,9 @@ fn radix4<P: BatchCurve>(n: usize, exp: usize, w: Fr, scale: Option<Fr>) -> Fft 
             .map(|c| task(&[(per_task, c * per_task)]).0)
             .sum();
         f.ladder += l * groups;
-        f.pairs += 3 * (h as u64) * groups;
+        f.pairs += pm * (h as u64) * groups;
         f.pair_inv += 2 * chunks as u64 * groups;
+        f.turns += u64::from(psi) * (h as u64) * groups;
         f.tasks += chunks as u64 * groups;
     }
     f
@@ -784,8 +796,8 @@ fn counts(power: u32, r1cs: Option<&Path>) {
     tot1.ladder.print("prepare G1 total ladders", false);
     tot2.ladder.print("prepare G2 total ladders", true);
     println!(
-        "  +- pairs G1 {} G2 {} (each 4M + 2S in the group's field + inversion share)",
-        tot1.pairs, tot2.pairs
+        "  +- pairs G1 {} G2 {} (each 4M + 2S in the group's field + inversion share); G2 psi^3 of P - Q {} (3 psi each)",
+        tot1.pairs, tot2.pairs, tot2.turns
     );
     println!(
         "  bytes: read {point_bytes} B + copy it verbatim, write {} B of Lagrange sections",
@@ -858,6 +870,8 @@ fn setup_counts(path: &Path) {
     let n_vars = h.n_vars as usize;
     let n_public = h.n_public();
     let l_points = n_vars - n_public - 1;
+    // The Lagrange rows a term can name, which the subgroup check stops at.
+    let rows = h.n_constraints as usize + n_public + 1;
     let p = domain.trailing_zeros();
     println!(
         "\n## groth16 setup {}: n_vars {n_vars} n_constraints {} n_public {n_public} domain 2^{p}",
@@ -869,13 +883,13 @@ fn setup_counts(path: &Path) {
         "  1 open: r1cs and ptau mapped, header points (alpha, beta from sections 4, 5, betaG2), header hash of 6 points"
     );
     println!(
-        "  2 r1cs walks (count, fill: {} constraints, coefficient section {} B) | Lagrange read: Fq range check of {} coordinates (4 blocks, {} B), subgroup check of 3 x {domain} G1 ({}) and {domain} G2 ({})",
+        "  2 r1cs walks (count, fill: {} constraints, coefficient section {} B) | Lagrange read: Fq range check of {} coordinates (4 blocks, {} B), subgroup check of the {rows} rows a term can name of each: 3 x {rows} G1 ({}) and {rows} G2 ({})",
         h.n_constraints,
         4 + acc_coefs(&r1cs) * 44,
         3 * domain * 2 + domain * 4,
         domain * (3 * 96 + 192),
-        subgroup_plan(domain.min(1 << 21)),
-        subgroup_plan(domain.min(1 << 21))
+        subgroup_plan(rows.min(1 << 21)),
+        subgroup_plan(rows.min(1 << 21))
     );
     let mut sections = Vec::new();
     for (label, slots, is_g2) in [
@@ -1012,10 +1026,10 @@ fn setup_counts(path: &Path) {
         msm_plan(domain, 255)
     );
     println!(
-        "  subgroup checks: exact {} G1 + {domain} G2 points, random {} G1 + {} G2 (setup's Lagrange 3D G1 + D G2, H check 2D G1; random adds 2D G1 + D G2 in combine and 2 x 2 n_vars G1 + 2 n_vars G2 in reduce)",
-        5 * domain - 1,
-        7 * domain - 1 + 4 * n_vars,
-        2 * domain + 2 * n_vars
+        "  subgroup checks, each point once a command: exact {} G1 + {rows} G2 points, random {} G1 + {} G2 (the Lagrange read's 3 x {rows} G1 + {rows} G2, the final key's L and its D H points; random adds the final key's A, B1 and B2 in reduce, n_vars each; the H check's ptau differences and combine's Lagrange bases are not checked again)",
+        3 * rows + domain + l_points,
+        3 * rows + domain + l_points + 2 * n_vars,
+        rows + n_vars
     );
 }
 
@@ -2064,10 +2078,15 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
         }),
     );
     let acc = process_constraints::<C>(&r1cs, domain).unwrap();
+    // The rows a term can name, as setup reads them.
+    let rows = r1cs.header().n_constraints as usize + r1cs.header().n_public() + 1;
     let lag_read = time(reps, || {
-        std::hint::black_box(LagrangeBlocks::<C>::read(&fin, domain).unwrap());
+        std::hint::black_box(LagrangeBlocks::<C>::read_rows(&fin, domain, rows).unwrap());
     });
-    row("Lagrange read (range check + subgroup checks)", lag_read);
+    row(
+        "Lagrange read (range check + subgroup checks of the rows read)",
+        lag_read,
+    );
     let at = domain - 1;
     let dec = time(reps, || {
         std::hint::black_box(fin.points::<G1>(12, at, domain).unwrap());
@@ -2079,10 +2098,10 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
     let tg2 = fin.points::<G2>(13, at, domain).unwrap();
     let sg_g1 = time(reps, || assert!(bls::first_outside(&tg1).is_none()));
     let sg_g2 = time(reps, || assert!(bls::first_outside(&tg2).is_none()));
-    row("  of which: decode of the 4 blocks (for scale)", dec);
-    row("  of which: subgroup check, one G1 block", sg_g1);
-    row("  of which: subgroup check, the G2 block", sg_g2);
-    let bases = LagrangeBlocks::<C>::read(&fin, domain).unwrap();
+    row("  for scale: decode of the 4 blocks", dec);
+    row("  for scale: subgroup check, one whole G1 block", sg_g1);
+    row("  for scale: subgroup check, the whole G2 block", sg_g2);
+    let bases = LagrangeBlocks::<C>::read_rows(&fin, domain, rows).unwrap();
     let mut outs1 = Vec::new();
     let mut compose_total = 0.0;
     for (label, slots) in [
