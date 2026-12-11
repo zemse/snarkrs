@@ -42,7 +42,8 @@ def move(path, line, end):
             break
         if line < a + an:
             return (b + max(bn, 1) - 1 if end else b), True
-        shift = b + bn - (a + an)
+        # A pure deletion's `+b,0` names the line before it.
+        shift = (b + bn if bn else b + 1) - (a + an)
     return line + shift, hit
 
 
