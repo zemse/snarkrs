@@ -425,6 +425,13 @@ impl RawFq {
         Some(RawFq(mont_mul(x, FQ_R3, &FQ_MOD, FQ_N0)))
     }
 
+    /// The inverse in constant time, zero for zero: the fixed count of divsteps of
+    /// `raw/inv.rs`, for a value that follows a secret.
+    pub fn inv_secret(self) -> Self {
+        let x = inv::inv_mod_secret(&self.0, &FQ_INV);
+        RawFq(mont_mul(x, FQ_R3, &FQ_MOD, FQ_N0))
+    }
+
     #[inline(always)]
     pub fn is_zero(&self) -> bool {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
@@ -766,11 +773,16 @@ mod tests {
         for limbs in edge {
             let x = RawFq(limbs);
             assert_eq!(x.inv().unwrap().to_fq(), x.to_fq().inverse().unwrap());
+            assert_eq!(x.inv_secret().to_fq(), x.to_fq().inverse().unwrap());
         }
         for _ in 0..20000 {
             let x = Fq::rand(&mut rng);
             assert_eq!(
                 RawFq::from_fq(&x).inv().unwrap().to_fq(),
+                x.inverse().unwrap()
+            );
+            assert_eq!(
+                RawFq::from_fq(&x).inv_secret().to_fq(),
                 x.inverse().unwrap()
             );
         }
@@ -782,6 +794,7 @@ mod tests {
             );
         }
         assert!(RawFq::ZERO.inv().is_none());
+        assert!(RawFq::ZERO.inv_secret().is_zero());
         assert!(RawFq2::ZERO.inv().is_none());
     }
 

@@ -7,6 +7,18 @@
 //! a 2.1 GHz Sapphire Rapids VM; this takes 2.0. The batch-affine fills spend one inversion
 //! a round, so this is a real share of a round at the narrow windows. Variable time, as the
 //! Euclid it replaces: the running time depends on the value inverted.
+//!
+//! [`inv_mod_secret`] is the constant-time one, for a value that follows a secret: the
+//! shape of libsecp256k1's `modinv64`, one divstep at a time by masks and a fixed count of
+//! them. From `(1, m, x)` the paper's theorem 11.2 has `g = 0` after
+//! `floor((49 d + 57) / 17)` divsteps when `f^2 + 4 g^2 <= 5 * 2^(2d)`: 741 for `d = 256`,
+//! so [`BATCHES`] batches of 62 settle every input below any modulus [`ModInfo`] takes.
+//! Every input runs the same instructions on the same addresses: the divsteps and the last
+//! correction choose by masks, the loop counts are constants, and nothing is indexed by a
+//! value. That is a property of the compiled code, not of the source, so it was read off
+//! the x86_64 and aarch64 assembly: the only branches are the loop counters.
+
+use core::hint::black_box;
 
 /// Five limbs, `sum v[i] 2^(62 i)`, the bottom four in `[0, 2^62)` when normalised.
 #[derive(Clone, Copy)]
@@ -237,4 +249,202 @@ pub(crate) fn inv_mod(x: &[u64; 4], mi: &ModInfo) -> [u64; 4] {
     }
     normalize_62(&mut d, f[len - 1], mi);
     from_62(&d)
+}
+
+/// Batches of 62 divsteps of [`inv_mod_secret`], 744 in all against the 741 needed.
+const BATCHES: usize = 12;
+const _: () = assert!(62 * BATCHES >= (49 * 256 + 57) / 17);
+
+/// 62 divsteps on the bottom bits of `f` and `g`, one at a time and by masks: the same
+/// instructions for every value. `eta` is minus the paper's delta.
+#[inline(always)]
+fn divsteps_62(mut eta: i64, mut f: u64, mut g: u64) -> (i64, Trans) {
+    let (mut u, mut v, mut q, mut r) = (1u64, 0u64, 0u64, 1u64);
+    for _ in 0..62 {
+        // All ones where delta > 0, and where g is odd.
+        let c1 = (eta >> 63) as u64;
+        let c2 = (g & 1).wrapping_neg();
+        // g += +-f where g is odd, f negated where delta > 0; the matrix row follows.
+        g = g.wrapping_add((f ^ c1).wrapping_sub(c1) & c2);
+        q = q.wrapping_add((u ^ c1).wrapping_sub(c1) & c2);
+        r = r.wrapping_add((v ^ c1).wrapping_sub(c1) & c2);
+        // Where both hold, delta = 1 - delta and f takes the old g, which is g + f now.
+        let c1 = c1 & c2;
+        eta = (eta ^ c1 as i64) - (c1 as i64 + 1);
+        f = f.wrapping_add(g & c1);
+        u = u.wrapping_add(q & c1);
+        v = v.wrapping_add(r & c1);
+        g >>= 1;
+        u <<= 1;
+        v <<= 1;
+    }
+    (
+        eta,
+        Trans {
+            u: u as i64,
+            v: v as i64,
+            q: q as i64,
+            r: r as i64,
+        },
+    )
+}
+
+/// [`normalize_62`] with its masks through `black_box`: left alone the compiler turns each
+/// into a branch on the sign around the additions.
+#[inline(always)]
+fn normalize_62_secret(r: &mut Signed62, sign: i64, mi: &ModInfo) {
+    let m = mi.modulus.0;
+    let mut x = r.0;
+    let add = black_box(x[4] >> 63);
+    let neg = black_box(sign >> 63);
+    for i in 0..5 {
+        x[i] = ((x[i] + (m[i] & add)) ^ neg) - neg;
+    }
+    let carry = |x: &mut [i64; 5]| {
+        for i in 0..4 {
+            x[i + 1] += x[i] >> 62;
+            x[i] &= M62 as i64;
+        }
+    };
+    carry(&mut x);
+    let add = black_box(x[4] >> 63);
+    for i in 0..5 {
+        x[i] += m[i] & add;
+    }
+    carry(&mut x);
+    r.0 = x;
+}
+
+/// [`inv_mod`] in constant time: `x^-1 mod m`, canonical, for `x` in `[0, m)`; 0 for 0.
+/// Never inlined, so a build has the one copy to read.
+#[inline(never)]
+pub(crate) fn inv_mod_secret(x: &[u64; 4], mi: &ModInfo) -> [u64; 4] {
+    let mut d = Signed62([0; 5]);
+    let mut e = Signed62([1, 0, 0, 0, 0]);
+    let mut f = mi.modulus.0;
+    let mut g = to_62(x).0;
+    let mut eta = -1i64;
+    for _ in 0..BATCHES {
+        let (next, t) = divsteps_62(eta, f[0] as u64, g[0] as u64);
+        eta = next;
+        update_de_62(&mut d, &mut e, &t, mi);
+        update_fg_62_var(5, &mut f, &mut g, &t);
+    }
+    debug_assert!(g == [0; 5]);
+    // f is 1 or -1 here (m or -m for a zero input, with d zero), and d x = f.
+    normalize_62_secret(&mut d, f[4], mi);
+    from_62(&d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raw::{FQ_MOD, FQ_N0};
+    use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
+
+    const MI: ModInfo = ModInfo::new(&FQ_MOD, FQ_N0);
+
+    fn below(a: &[u64; 4], b: &[u64; 4]) -> bool {
+        (0..4).rev().map(|i| a[i].cmp(&b[i])).find(|o| o.is_ne()) == Some(core::cmp::Ordering::Less)
+    }
+
+    fn sub(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+        let mut r = [0u64; 4];
+        let mut borrow = false;
+        for i in 0..4 {
+            let (t, b1) = a[i].overflowing_sub(b[i]);
+            let (t, b2) = t.overflowing_sub(borrow as u64);
+            r[i] = t;
+            borrow = b1 | b2;
+        }
+        r
+    }
+
+    /// Integers that are hard for a gcd or sit on a limb boundary, all in `[1, q)`.
+    fn edges() -> Vec<[u64; 4]> {
+        let q = FQ_MOD;
+        let mut v = Vec::new();
+        for k in 1..=64u64 {
+            v.push([k, 0, 0, 0]);
+            v.push(sub(&q, &[k, 0, 0, 0]));
+        }
+        for bit in 0..254 {
+            let mut x = [0u64; 4];
+            x[bit / 64] = 1 << (bit % 64);
+            if !below(&x, &q) {
+                continue;
+            }
+            v.push(x);
+            // 2^bit - 1, 2^bit + 1 and q - 2^bit
+            v.push(sub(&x, &[1, 0, 0, 0]));
+            let mut y = x;
+            y[0] |= 1;
+            v.push(y);
+            v.push(sub(&q, &x));
+        }
+        // (q - 1) / 2, (q + 1) / 2, and the limb patterns
+        let mut half = q;
+        for i in 0..4 {
+            half[i] = q[i] >> 1 | if i < 3 { q[i + 1] << 63 } else { 0 };
+        }
+        v.push(half);
+        v.push(sub(&q, &half));
+        for pat in [0x5555555555555555u64, 0xaaaaaaaaaaaaaaaa, u64::MAX, 1 << 63] {
+            for keep in 1..=4 {
+                let mut x = [0u64; 4];
+                x[..keep].fill(pat);
+                while !below(&x, &q) {
+                    for i in 0..4 {
+                        x[i] = x[i] >> 1 | if i < 3 { x[i + 1] << 63 } else { 0 };
+                    }
+                }
+                v.push(x);
+            }
+        }
+        v.retain(|x| *x != [0; 4]);
+        v
+    }
+
+    #[test]
+    fn secret_matches_var() {
+        let mut rng = StdRng::seed_from_u64(2);
+        let mut xs = edges();
+        for _ in 0..20_000 {
+            let mut x: [u64; 4] = rng.gen();
+            x[3] >>= 2;
+            if below(&x, &FQ_MOD) {
+                xs.push(x);
+            }
+        }
+        for x in xs {
+            let got = inv_mod_secret(&x, &MI);
+            assert_eq!(got, inv_mod(&x, &MI), "{x:?}");
+            assert!(below(&got, &FQ_MOD));
+        }
+        assert_eq!(inv_mod_secret(&[0; 4], &MI), [0; 4]);
+    }
+
+    /// The divsteps a batch counts are the definition's, and the matrix is theirs.
+    #[test]
+    fn divsteps_follow_the_definition() {
+        let mut rng = StdRng::seed_from_u64(3);
+        for _ in 0..2000 {
+            let f0 = rng.gen::<u64>() | 1;
+            let g0 = rng.gen::<u64>() >> rng.gen_range(0..64);
+            let delta0 = rng.gen_range(-40..40i64);
+            let (mut delta, mut f, mut g) = (delta0, f0 as i128, g0 as i128);
+            for _ in 0..62 {
+                if delta > 0 && g & 1 == 1 {
+                    (delta, f, g) = (1 - delta, g, (g - f) >> 1);
+                } else {
+                    (delta, f, g) = (1 + delta, f, (g + (g & 1) * f) >> 1);
+                }
+            }
+            let (eta, t) = divsteps_62(-delta0, f0, g0);
+            assert_eq!(eta, -delta);
+            let m = |a: i64, b: i64| a as i128 * f0 as i128 + b as i128 * g0 as i128;
+            assert_eq!(m(t.u, t.v), f << 62);
+            assert_eq!(m(t.q, t.r), g << 62);
+        }
+    }
 }
