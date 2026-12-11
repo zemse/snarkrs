@@ -406,15 +406,27 @@ fn signed_digit(v: u128, w: usize, c: u32) -> i32 {
     b - ((b >> (c - 1)) << c) + (x & 1) as i32
 }
 
-/// Window width for `m` entries of `bits` bits: `windows * (m + 4 * 2^(c-1) * ranges)`, a
-/// bucket's two running-sum additions (madd plus XYZZ add, about 24M) weighted as four
-/// batched fills.
-fn window_size(m: usize, bits: usize, threads: usize) -> u32 {
+/// What a bucket costs against one batched addition: its share of the running sum, which
+/// runs in lanes on the IFMA fill. Measured on a c7i.2xlarge at 2.69 GHz (js_16x16_d32's
+/// H+L, 1.65 M entries, is faster at `c = 16` than 15, and at 0.82 M about even).
+const BUCKET_WEIGHT: u128 = 2;
+
+/// Window width for `m` entries of `bits` bits: `windows * (m + BUCKET_WEIGHT * 2^(c-1) *
+/// ranges)`, less the top window's zero digits under [`Work::Variable`]. That window holds
+/// the `t` bits left over, the carry among them, so all but `2^-t` of uniform entries skip
+/// it: at `c = 16` the ninth window of a 129-bit recoding is the carry alone. Under
+/// [`Work::Constant`] a zero digit is a mixed addition and saves nothing.
+fn window_size(m: usize, bits: usize, threads: usize, work: Work) -> u32 {
     let mut best = (4, u128::MAX);
     for c in 4..=MAX_WINDOW {
         let windows = (bits + 1).div_ceil(c as usize);
         let ranges = ranges(m, c, windows, threads);
-        let cost = windows as u128 * (m as u128 + 4 * (1u128 << (c - 1)) * ranges as u128);
+        let buckets = BUCKET_WEIGHT * (1u128 << (c - 1)) * ranges as u128;
+        let mut cost = windows as u128 * (m as u128 + buckets);
+        if work == Work::Variable {
+            let top = bits + 1 - (windows - 1) * c as usize;
+            cost -= (m as u128).checked_shr(top as u32).unwrap_or(0);
+        }
         if cost < best.1 {
             best = (c, cost);
         }
@@ -532,7 +544,7 @@ fn msm_scan<P: MsmCurve>(
     if m == 0 {
         return Projective::zero();
     }
-    let c = window_size(m, bits, threads);
+    let c = window_size(m, bits, threads, work);
     let windows = (bits + 1).div_ceil(c as usize);
     let ranges = ranges(m, c, windows, threads);
     let per = m.div_ceil(ranges);

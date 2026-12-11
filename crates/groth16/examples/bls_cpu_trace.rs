@@ -42,6 +42,7 @@ const RECODE_BITS: usize = 129;
 const MAX_WINDOW: u32 = 16;
 const BATCH: usize = 1024;
 const CHUNK_BUCKET_RATIO: usize = 8;
+const BUCKET_WEIGHT: u128 = 2;
 /// `snarkrs_ntt::bls12_381`'s fused block, on the scalar passes and on AVX-512 IFMA, and
 /// the wide passes the IFMA transform fuses into one sweep at most (its `GROUP_MAX`).
 const NTT_BLOCK: usize = 1 << 14;
@@ -75,12 +76,15 @@ fn ranges(m: usize, c: u32, windows: usize, threads: usize) -> usize {
         .clamp(1, (m / (CHUNK_BUCKET_RATIO << (c - 1))).max(1))
 }
 
+/// Under `Work::Variable`, as the trace's MSMs run.
 fn window_size(m: usize, threads: usize) -> u32 {
     let mut best = (4, u128::MAX);
     for c in 4..=MAX_WINDOW {
         let windows = RECODE_BITS.div_ceil(c as usize);
         let r = ranges(m, c, windows, threads);
-        let cost = windows as u128 * (m as u128 + 4 * (1u128 << (c - 1)) * r as u128);
+        let buckets = BUCKET_WEIGHT * (1u128 << (c - 1)) * r as u128;
+        let top = RECODE_BITS - (windows - 1) * c as usize;
+        let cost = windows as u128 * (m as u128 + buckets) - ((m as u128) >> top);
         if cost < best.1 {
             best = (c, cost);
         }
