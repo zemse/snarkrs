@@ -33,6 +33,11 @@
 //! Every finite point must be on the curve and, on G2, in the order-`r` subgroup: `psi`
 //! and `phi` are the scalar multiples only there. The callers check.
 //!
+//! On x86_64 with AVX-512 IFMA the ladders run eight a vector on the radix-2^52 lanes
+//! ([`lanes`]): the same recoding, rounds and exits, a table entry blended out of its
+//! part's eight under lane masks, and the round's inversion still the one safegcd. The
+//! results are affine and canonical on both, so the bytes are the same.
+//!
 //! The field layer is the raw one (`mulx` and `cmov` assembly on x86_64, `csel` assembly
 //! on aarch64, masked blends in the portable fallback), which does not branch on a value.
 //! The Rust here is written without secret-dependent branches or indices, which the
@@ -48,6 +53,9 @@ use snarkrs_field::Fr;
 use super::batch::invert_pairs_by;
 use super::GlvField;
 use crate::xyzz::RawCurve;
+
+#[cfg(target_arch = "x86_64")]
+mod lanes;
 
 /// Bits a digit: radix 16, odd digits, the eight odd multiples of [`TABLE`].
 const WIN: u32 = 4;
@@ -178,6 +186,8 @@ pub struct SecretState<F: GlvField> {
     live: Vec<usize>,
     pts: Vec<[F; 2]>,
     ks: Vec<Fr>,
+    #[cfg(target_arch = "x86_64")]
+    lanes: lanes::LaneState,
 }
 
 impl<F: GlvField> Default for SecretState<F> {
@@ -197,6 +207,8 @@ impl<F: GlvField> Default for SecretState<F> {
             live: Vec::new(),
             pts: Vec::new(),
             ks: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            lanes: Default::default(),
         }
     }
 }
@@ -216,6 +228,26 @@ pub fn mul_batch_secret_in<P>(
     points: &[Affine<P>],
     scalars: &[Fr],
     out: &mut [Affine<P>],
+) -> SecretWork
+where
+    P: RawCurve + ark_ec::short_weierstrass::SWCurveConfig<ScalarField = Fr>,
+    P::RF: GlvField,
+{
+    #[cfg(target_arch = "x86_64")]
+    let laned = lanes::available::<P::RF>();
+    #[cfg(not(target_arch = "x86_64"))]
+    let laned = false;
+    mul_batch_secret_on(st, points, scalars, out, laned)
+}
+
+/// [`mul_batch_secret_in`] on the lane ladders where `laned`, which the machine must
+/// then have, and on the scalar ones otherwise.
+fn mul_batch_secret_on<P>(
+    st: &mut SecretState<P::RF>,
+    points: &[Affine<P>],
+    scalars: &[Fr],
+    out: &mut [Affine<P>],
+    laned: bool,
 ) -> SecretWork
 where
     P: RawCurve + ark_ec::short_weierstrass::SWCurveConfig<ScalarField = Fr>,
@@ -254,7 +286,17 @@ where
     recode::<P::RF>(&st.ks, &mut dig, &mut even, &mut neg);
     st.flag.clear();
     st.flag.resize(n, 0);
-    let mut work = ladders::<P::RF>(st, &dig, &even, &neg);
+    #[cfg(target_arch = "x86_64")]
+    let mut work = if laned {
+        lanes::run(st, &dig, &even, &neg)
+    } else {
+        ladders::<P::RF>(st, &dig, &even, &neg)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let mut work = {
+        debug_assert!(!laned);
+        ladders::<P::RF>(st, &dig, &even, &neg)
+    };
     for (j, &i) in st.live.iter().enumerate() {
         if st.flag[j] != 0 {
             work.redone += 1;
@@ -324,6 +366,11 @@ pub fn fr_inv(x: &Fr) -> Fr {
 /// Points per task of [`scale_secret`], which is also the batch its ladders share an
 /// inversion across.
 const SECRET_TASK: usize = 1024;
+/// [`SECRET_TASK`] on the IFMA lanes, where a batch's tables are read whole every
+/// addition round: 1,024 ladders' are 1.3 MB on G1 and 5.2 MB on G2, against the 2 MB of
+/// L2 a core's two threads share.
+#[cfg(target_arch = "x86_64")]
+const LANE_TASK: usize = 512;
 
 /// `P_i *= first * inc^i` in place for secret `first` and `inc`, every point in the
 /// prime-order subgroup: [`scale_secret_in`] over the pool, the scalars by [`fr_mul`].
@@ -333,11 +380,18 @@ where
     P::RF: GlvField,
 {
     use rayon::prelude::*;
-    points
-        .par_chunks_mut(SECRET_TASK)
-        .enumerate()
-        .for_each_init(SecretState::default, |st, (k, chunk)| {
-            let mut t = fr_mul(&first, &fr_pow(&inc, &[(k * SECRET_TASK) as u64]));
+    #[cfg(target_arch = "x86_64")]
+    let task = if lanes::available::<P::RF>() {
+        LANE_TASK
+    } else {
+        SECRET_TASK
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let task = SECRET_TASK;
+    points.par_chunks_mut(task).enumerate().for_each_init(
+        SecretState::default,
+        |st, (k, chunk)| {
+            let mut t = fr_mul(&first, &fr_pow(&inc, &[(k * task) as u64]));
             let mut scalars: Vec<Fr> = (0..chunk.len())
                 .map(|_| {
                     let s = t;
@@ -347,7 +401,8 @@ where
                 .collect();
             scale_secret_in(st, chunk, &scalars);
             scalars.fill(Fr::from(0u64));
-        });
+        },
+    );
 }
 
 /// Entry `x & 127` of the eight at `tab`, negated when bit 7 of `x` is set.
@@ -630,6 +685,34 @@ mod tests {
         ]
     }
 
+    /// The ladders a test of `F` runs: the scalar ones, and the IFMA lanes where the CPU
+    /// has them.
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        allow(clippy::extra_unused_type_parameters)
+    )]
+    fn paths<F: GlvField>() -> Vec<bool> {
+        #[cfg(target_arch = "x86_64")]
+        if lanes::supported::<F>() {
+            return vec![false, true];
+        }
+        vec![false]
+    }
+
+    fn scale_on<P>(
+        st: &mut SecretState<P::RF>,
+        points: &mut [Affine<P>],
+        scalars: &[Fr],
+        laned: bool,
+    ) -> SecretWork
+    where
+        P: RawCurve + ark_ec::short_weierstrass::SWCurveConfig<ScalarField = Fr>,
+        P::RF: GlvField,
+    {
+        let input = points.to_vec();
+        mul_batch_secret_on(st, &input, scalars, points, laned)
+    }
+
     fn case<P>(n: usize, seed: u64)
     where
         P: RawCurve + ark_ec::short_weierstrass::SWCurveConfig<ScalarField = Fr>,
@@ -643,23 +726,30 @@ mod tests {
         let mut st = SecretState::default();
         let mut works = Vec::new();
         for (name, ks) in families(n, &mut rng) {
-            let mut got = pts.clone();
-            let work = scale_secret_in(&mut st, &mut got, &ks);
-            for (i, ((g, p), k)) in got.iter().zip(&pts).zip(&ks).enumerate() {
-                assert_eq!(*g, exact(p, k), "{name} n {n} i {i}");
+            for laned in paths::<P::RF>() {
+                let mut got = pts.clone();
+                let work = scale_on(&mut st, &mut got, &ks, laned);
+                for (i, ((g, p), k)) in got.iter().zip(&pts).zip(&ks).enumerate() {
+                    assert_eq!(*g, exact(p, k), "{name} n {n} i {i} lanes {laned}");
+                }
+                // The small and edge values may meet their own table.
+                if matches!(name, "random" | "dense" | "near r") {
+                    assert_eq!(work.redone, 0, "{name} n {n} lanes {laned}");
+                }
+                works.push((name, laned, SecretWork { redone: 0, ..work }));
             }
-            // The small and edge values may meet their own table.
-            if matches!(name, "random" | "dense" | "near r") {
-                assert_eq!(work.redone, 0, "{name} n {n}");
-            }
-            works.push((name, SecretWork { redone: 0, ..work }));
         }
-        // The same rounds, doublings, additions and lookups whatever the scalars.
-        for (name, w) in &works {
-            assert_eq!(*w, works[0].1, "{name} against {} n {n}", works[0].0);
+        // The same rounds, doublings, additions and lookups whatever the scalars, on the
+        // lanes as on the scalar ladders.
+        for (name, laned, w) in &works {
+            assert_eq!(
+                *w, works[0].2,
+                "{name} lanes {laned} against {} n {n}",
+                works[0].0
+            );
         }
         let (dims, nd) = (P::RF::DIMS as u64, digits::<P::RF>() as u64);
-        let w = works[0].1;
+        let w = works[0].2;
         let n = n as u64;
         assert_eq!(w.ladders, n);
         assert_eq!(w.doublings, n * (nd - 1) * WIN as u64);
@@ -720,10 +810,14 @@ mod tests {
                 })
                 .collect();
             let mut st = SecretState::default();
-            let mut got = pts.clone();
-            scale_secret_in(&mut st, &mut got, &ks);
-            for (i, ((g, p), k)) in got.iter().zip(&pts).zip(&ks).enumerate() {
-                assert_eq!(*g, exact(p, k), "i {i}");
+            for laned in paths::<P::RF>() {
+                let mut got = pts.clone();
+                let work = scale_on(&mut st, &mut got, &ks, laned);
+                // Zero, one, minus one, the eigenvalues and 15 meet their table.
+                assert!(work.redone >= 5, "lanes {laned}");
+                for (i, ((g, p), k)) in got.iter().zip(&pts).zip(&ks).enumerate() {
+                    assert_eq!(*g, exact(p, k), "i {i} lanes {laned}");
+                }
             }
         }
         run::<g1::Config>();
@@ -749,7 +843,7 @@ mod tests {
             .collect();
         let mut got = pts.clone();
         scale_secret(&mut got, first, inc);
-        for i in [0usize, 1, 1023, 1024, 1025, 2047, 2048, 2499] {
+        for i in [0usize, 1, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2499] {
             assert_eq!(
                 got[i],
                 exact(&pts[i], &(first * inc.pow([i as u64]))),

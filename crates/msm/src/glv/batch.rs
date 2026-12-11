@@ -21,7 +21,7 @@ use super::{wnaf_sparse, GlvField, DIGITS, W};
 use crate::xyzz::{RawCurve, Xyzz};
 
 #[cfg(target_arch = "x86_64")]
-mod lanes;
+pub(super) mod lanes;
 
 const TABLE: usize = 1 << (W - 2);
 
