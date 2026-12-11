@@ -7,8 +7,8 @@
 #   run.sh OUT_DIR
 #
 # Needs cargo-zigbuild for the Linux link, llvm-tools (llvm-objdump) and llvm-symbolizer.
-# Exit status 1 while anything is secret or unlisted. lines.tbl carries 589e4aad's line
-# numbers: after a change to the files it names, shift_table.py or a new table.
+# Exit status 1 while anything is secret or unlisted. lines.tbl carries the line numbers of
+# the tree it is committed with: after a change to the files it names, remap_table.py.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
