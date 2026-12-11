@@ -97,6 +97,9 @@ fn select<T: Copy>(m: u64, a: &T, b: &T) -> T {
         assert!(size_of::<T>().is_multiple_of(8) && align_of::<T>() == 8);
     }
     let mut r = *b;
+    // Through `black_box`: a mask the compiler can see is all ones or zero makes the blend
+    // a select, and a run of selects over a table a branch on the digit that picks them.
+    let m = core::hint::black_box(m);
     // SAFETY: `T` is `Copy`, made of whole u64 words with no padding (limb arrays and
     // structs of them), so every word is initialised and any word pattern taken from two
     // valid values word-wise is read back only as one of the two.
