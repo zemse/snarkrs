@@ -47,9 +47,11 @@ to that tree; the table that follows says what has landed since.
 | 33 | Verifier exports accepted a key with no phase-2 contribution | Found since (December audit). Fixed, `7d61f90` |
 | 34 | Trace exports shipped in the browser package | Found since (December audit). Fixed, `b8a928a` |
 | 35 | Ad-hoc OS entropy; ceremony RNG and blinders not zeroized | Found since (December audit). Fixed, `8146657` |
-| 36 | Contribute scaled by the secret in variable time | Found since. Fixed: BLS12-381 CPU `241dece`, Metal `ada48ac`, CUDA `61dffbc`; BN254 `cbe4689`; the last single-point products and `1/delta` `a3f7081`; see below for what still follows the secret |
+| 36 | Contribute scaled by the secret in variable time | Found since. Fixed: BLS12-381 CPU `241dece`, Metal `ada48ac`, CUDA `61dffbc`; BN254 `cbe4689`; the last single-point products and `1/delta` `a3f7081`; see below for what still follows the secret, and finding 39 for the lookup, which does in the compiled CPU code |
 | 37 | Contribute multiplied unchecked input points by the secret | Found since. Fixed, `84d9510`: every contribute command refuses a point off the curve or outside the subgroup before the secret meets it |
 | 38 | BLS12-381 `zkey verify` accepted L or H points outside the subgroup | Found since. Fixed, `ffd930b`: sections 8 and 9 of the final key are checked once before their sums; BN254 gains an explicit on-curve test |
+| 39 | The CPU ladders' table lookup compiles to a branch on the secret digit | Found since (instruction-level audit of `589e4aad`). **Open**: BN254 on every CPU, BLS12-381 on aarch64 and on x86_64 without AVX-512 IFMA. `security/ct-audit/select-mask.patch`, three lines a file, removes every such branch in a rebuilt binary; not applied, not timed |
+| 40 | The IFMA ladder branches on a 52-bit prefilter of its denominators | Found since (same audit). **Open**, low: taken about `2^-42` a G1 point |
 
 ## Found since the audit
 
@@ -152,8 +154,10 @@ Beacons keep the fast path, since their key is a public function of the beacon h
 secret keys run on the CPU ladder only; Metal no longer receives them. Still following the
 secret: an addition that meets its own table entry (about 2^-120 for a random key) is redone
 by variable-time double-and-add on the CPU; `delta.is_zero()` before the inversion; the GPU
-engines branch on whether an output is the identity, which is the published result; and
-none of the generated code (Rust, Metal, NVRTC) has been audited at the instruction level.
+engines branch on whether an output is the identity, which is the published result. The
+generated code has since been read at the instruction level (the audit section below): the
+CPU ladders' lookup is not what this paragraph says it is (finding 39), the IFMA ladder
+has one more branch (finding 40), and Apple's and NVIDIA's own device code is still unread.
 
 **37. Contribute multiplied unchecked input points by the secret.** The decoders only
 range-check coordinates, and no contribute command tested that a point it was about to scale
@@ -188,6 +192,248 @@ names the section and point (`tests/bls12_381.rs`, both sections, three position
 verifies). BN254 G1 has prime order, so there is no such gap there, but its L and H decoder
 tested nothing on the curve and an off-curve point was caught only by the ratio check; it now
 gets an explicit on-curve test (`tests/phase2.rs`).
+
+**39. The CPU ladders' table lookup compiles to a branch on the secret digit.** Finding 36
+says a table entry is read by scanning all eight under a mask. The source does
+(`lookup` in `glv/secret.rs` and `bls12_381/batch/secret.rs`); the release binary does not.
+`mask(idx == e)` makes its word from a `bool`, so the compiler knows every mask is all ones
+or zero, rewrites the blend `y ^ ((x ^ y) & m)` as a select, and folds the seven selects
+over the table into control flow: it compares the digit with the entry numbers, branches,
+forms the address of the one matching entry and loads that entry alone. Read off the
+disassembly of `589e4aad` built as the Makefile's release (fat LTO, one codegen unit,
+rustc 1.99.1): on aarch64 a compare tree or chain in all four ladders
+(`and w21, w11, #0x7f` .. `cmp w21, #0x3; b.le`); on x86_64 a jump table indexed by the
+digit (`movslq (%rsi,%rdx,4), %rdx; addq %rsi, %rdx; jmpq *%rdx`) in BN254 G1, BN254 G2 and
+BLS12-381 G1 and a chain of `cmp $k, %al; jne` in BLS12-381 G2. Both lookup sites of each
+ladder (the top digit and the one in the round loop) have it, and on aarch64 each is
+followed by a branch on bit 7 of the digit, its sign (`tbz w1, #0x7`). Per ladder body that
+is 8 to 19 secret conditional branches on aarch64, and on x86_64 3 or 4 with two jump
+tables or 15 without; over every copy the binary holds, 109 on aarch64 and 62 with 10 jump
+tables on x86_64.
+The branch taken and the address loaded give the index and the sign of every radix-16
+digit of every part, which is the scalar: a power of tau times alpha or beta, delta or
+`1/delta`. A process that can watch the contributor's branch predictor or cache, which is
+the observer finding 36 set out to shut out, reads the toxic waste. The operation and
+round counts that the tests pin are equal across scalars all the same, because every arm
+of the branch does the same work, so no test saw it.
+
+Affected: every BN254 contribute command on every CPU (BN254 secret keys run on the CPU
+ladder only); BLS12-381 contribute on aarch64 (Apple silicon, Graviton), on x86_64 without
+AVX-512 IFMA and under `G16_BLS_LADDER_IFMA=0`; and on aarch64 with a Metal key scale, the
+CPU's share of each section and the three products a slab that the host recomputes to
+check the device. Not affected: the AVX-512 IFMA ladder, whose scan blends under lane
+masks and keeps the digit as data, and, as far as their source and clang's lowering of it
+show, the Metal and CUDA kernels.
+
+Status: **open**. Both files belonged to other work in flight when this was found, so the
+fix is a patch and not a commit: `security/ct-audit/select-mask.patch`, three lines a file,
+passes `select`'s mask through `core::hint::black_box`, as the last correction of
+`inv_mod_secret` already does. Rebuilt with it, aarch64 has no secret branch left and
+x86_64 only finding 40's 11 (method in the audit section below), every digit mask is kept
+as data, the sign branches are gone (25 `tbz` on bit 7 to 0 on aarch64), and
+`cargo test --release -p snarkrs-msm --lib -- secret` passes on aarch64 (12 tests). Not
+measured: its cost, a stack round trip per mask, seven a lookup; that needs a quiet box.
+`black_box` promises nothing, so what keeps this closed is rereading the disassembly
+(`security/ct-audit/run.sh`) whenever the toolchain, the profile or these files change.
+
+**40. The IFMA ladder branches on a 52-bit prefilter of its denominators.** `run_secret`
+tests a round's denominators with `maybe_zero`, which compares only the low 52-bit limb of
+each lane with the low limbs of a few multiples of `p`, and enters the full `is_zero` and
+`flag_lanes` only `if same != 0` (`ifma/ladder.rs:1034`, and `:1055` for a doubling's
+`y`). The full test is finding 36's flagged ladder, about `2^-120`. The prefilter's branch
+(`kmovw %k2, %ecx` .. `xorb $-0x1, %al; je`) is taken whenever one lane's low limb matches: on
+G1 about `8 * 2^-52` a lane an addition (the multiples `2p ..= 9p`) and `4 * 2^-52` a lane
+a doubling (`0 ..= 3p`), so `2^-42` a point over its 68 additions and 128 doublings, about
+`2^-22` for a contribution of `2^20` points and `2^-13` for the `2^29` G1 points of a
+power-27 phase 1. On G2 both components' limbs must match, about `2^-98` a lane. Taken, it
+tells an observer that 52 bits of `x(q) - x(acc)` or of `y`, in one of eight ladders at a
+known round, equal one of at most eight known values. No way from that to the key is
+known. It is a branch on a value that follows the secret all the same, and the only one
+left in the IFMA ladder (11 conditional branches and one indirect call over the binary's
+copies). Status: **open**, low. The fix is to drop the guard and compare by masks every
+round: for each multiple in range, the other seven limbs under the low limb's mask, and
+`flag_lanes` as an OR of the mask's bits where it branches a lane. Its cost is a few dozen
+`vpcmpeqq` a group a round, not measured. Not done here for the same reason as finding 39.
+
+## Instruction-level audit of the constant-time paths
+
+Run on 2026-12-11 against `589e4aad`, on the Mac only (no Linux box: the x86_64 binary is
+cross-linked with cargo-zigbuild and never executed). Finding 36 ended on the admission
+that nobody had read the generated code. This section is that reading: every place a
+contribution's private scalar is computed with, as compiled. Findings 39 and 40 came out of
+it; everything else it covers held.
+
+**What was read.** The release binary, `cargo build --release -p snarkrs --bin snarkrs
+--features metal,cuda`, for `aarch64-apple-darwin` and for `x86_64-unknown-linux-gnu` with
+`-C target-feature=+adx,+bmi2` (the Makefile's `release-build`), rustc 1.99.1 (the pinned
+1.99.0 has no Linux target installed here), with `debug = "line-tables-only"` added so that
+an instruction can be traced to a source line. Line tables do not change the code:
+against a second build with the shipping profile, the audited functions are the same
+instruction for instruction on aarch64 (`same_code.sh`: 293 bodies, 394,425 instructions,
+equal mnemonics and register operands; constants sit at different addresses), and on x86_64,
+whose release link carries no symbol table, all 244 function bodies, 358,657 instructions,
+are found whole in the shipping build's `.text` (`find_code.py`).
+
+**Which functions.** `security/ct-audit/functions.re`, by name: the two ladders
+(`glv::secret`, `bls12_381::batch::secret`) with the closures and pool tasks instantiated
+from them, the splits (`decompose_limbs`, `decompose4_limbs`, `split_lambda`, `split_z`),
+both safegcd inversions (`inv_mod_secret`, BLS12-381 `RawFq::inv`), the IFMA ladder
+(`run_secret`, `invert_fixed`, `pop`, `mul_wide`, `sqr_wide`, `leave`), what the device
+engines do on the host (`accel::secret::powers`, `split_words`, `normalize`, and the Metal
+and CUDA `ceremony::secret` modules), and the key itself (`fr_from_rng_of`,
+`calculate_pubkey`, `create_ptau_key_of`, `create_delta_key_of`, `secret_mul_g1/g2`,
+`secret::invert`). The field kernels are inlined into these. Callees outside the list were
+read from `branches.py --calls`: the allocator, the pool, panics, the variable-time
+`RawFq::inv` and `ifma::invert` (reached from the table of odd multiples only, which is
+built from the points), and `exact` and `exact_sum`, finding 36's redo path. No division
+instruction appears outside the pool's chunk arithmetic.
+
+**How a branch is judged.** `branches.py` disassembles the functions (llvm-objdump 23.1.1
+from the toolchain's llvm-tools) and lists every conditional branch (`jcc`; `b.cc`, `cbz`,
+`cbnz`, `tbz`, `tbnz`), every indirect jump or call, and every memory operand with an index
+register. `cmov`, `setcc`, `csel` and `csetm` are data flow and are not counted. Each is
+given its inline stack by llvm-symbolizer 23.1.4 and sorted:
+
+- `loop`: the end test of a range or slice iterator (`core::iter`, `core::slice::iter`).
+- `check`: a bounds, capacity or unwrap check (`core::slice::index`, `alloc::raw_vec`,
+  `core::option` and the like).
+- `runtime`: code with no frame of this workspace in its stack, the thread pool, the
+  allocator, locks.
+- anything else by its line in this workspace, looked up in `security/ct-audit/lines.tbl`,
+  which gives every such line a class and a reason: `public` (a count, a length, a
+  position, an input point, a published result), `documented` (follows the secret only in
+  a case this report names: finding 36's flagged ladder, `delta.is_zero()` and the identity
+  of a result, and the comparisons against a modulus discussed under the table), or
+  `secret`. A line the table does not have fails the run.
+
+`loop` and `check` are public because of the source, not the tool: no range bound, slice
+length or index in these functions is computed from a scalar, a digit or a field element
+(the digits are stored and read by position). That was read, line by line, and is the
+part of this audit that is an argument and not a count. Two direct checks back it where it
+matters most. `digit_scan.py` finds every `& 0x7f`, the only place a digit becomes a table
+index, and reports whether a compare and a branch follow it: on `589e4aad` every scalar
+ladder, 10 bodies on aarch64 and 8 on x86_64, and only the two IFMA scans kept as data;
+with the patch, all kept as data on both. And the `black_box` masks of `inv_mod_secret`
+survive: its only branches are the two loop counters, on both architectures (`update_de_62`
+is inlined on aarch64 in this build, where the commit that added it saw a call).
+
+**Result.** Every copy the binary holds of a function is counted (a generic instantiated
+by four crates is four bodies). Columns are conditional branches by class, indirect
+transfers by class, and the verdict: pass where nothing follows a secret.
+
+| Function group | Build | Bodies | Instructions | Conditional branches | loop / check / runtime / public / documented / secret | Indirect: runtime / public / documented / secret | Verdict |
+|---|---|---|---|---|---|---|---|
+| BN254 ladder, G1 | aarch64 | 17 | 19462 | 345 | 78 / 128 / 73 / 54 / 2 / 10 | 10 / 2 / 0 / 0 | **fail**, finding 39 |
+| BN254 ladder, G1 | x86_64 | 17 | 18356 | 356 | 92 / 117 / 89 / 50 / 5 / 3 | 6 / 5 / 0 / 2 | **fail**, finding 39 |
+| BN254 ladder, G2 | aarch64 | 14 | 29997 | 358 | 80 / 129 / 73 / 54 / 3 / 19 | 10 / 2 / 0 / 0 | **fail**, finding 39 |
+| BN254 ladder, G2 | x86_64 | 14 | 32050 | 354 | 92 / 112 / 89 / 53 / 5 / 3 | 6 / 5 / 0 / 2 | **fail**, finding 39 |
+| BN254 split | aarch64 | 2 | 509 | 0 | 0 / 0 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | pass |
+| BN254 split | x86_64 | 2 | 346 | 1 | 1 / 0 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | pass |
+| BN254 safegcd `inv_mod_secret` | aarch64 | 1 | 504 | 2 | 2 / 0 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | pass |
+| BN254 safegcd `inv_mod_secret` | x86_64 | 1 | 681 | 2 | 2 / 0 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | pass |
+| BLS12-381 IFMA `pop`, `mul_wide`, `sqr_wide`, `leave` | x86_64 | 5 | 2619 | 0 | 0 / 0 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | pass |
+| BLS12-381 IFMA ladder, G1 | x86_64 | 20 | 26761 | 953 | 260 / 180 / 114 / 224 / 168 / 7 | 0 / 0 / 0 / 0 | **fail**, finding 40 |
+| BLS12-381 IFMA ladder, G2 | x86_64 | 14 | 35195 | 789 | 291 / 188 / 0 / 210 / 96 / 4 | 0 / 12 / 0 / 1 | **fail**, finding 40 |
+| BLS12-381 IFMA `invert_fixed` | x86_64 | 1 | 3631 | 2 | 1 / 1 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | pass |
+| BLS12-381 scalar ladder, G1 | aarch64 | 37 | 103640 | 1335 | 363 / 558 / 219 / 159 / 4 / 32 | 30 / 5 / 0 / 0 | **fail**, finding 39 |
+| BLS12-381 scalar ladder, G1 | x86_64 | 26 | 56413 | 844 | 251 / 307 / 178 / 93 / 7 / 8 | 12 / 12 / 0 / 4 | **fail**, finding 39 |
+| BLS12-381 scalar ladder, G2 | aarch64 | 35 | 179626 | 1302 | 359 / 493 / 223 / 161 / 18 / 48 | 30 / 5 / 0 / 0 | **fail**, finding 39 |
+| BLS12-381 scalar ladder, G2 | x86_64 | 25 | 129393 | 1077 | 354 / 366 / 178 / 121 / 13 / 45 | 12 / 13 / 0 / 0 | **fail**, finding 39 |
+| BLS12-381 split | aarch64 | 2 | 266 | 1 | 1 / 0 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | pass |
+| BLS12-381 split | x86_64 | 2 | 336 | 1 | 1 / 0 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | pass |
+| BLS12-381 safegcd `RawFq::inv` | aarch64 | 1 | 1047 | 3 | 2 / 0 / 0 / 0 / 1 / 0 | 0 / 0 / 0 / 0 | pass |
+| BLS12-381 safegcd `RawFq::inv` | x86_64 | 1 | 1302 | 3 | 2 / 0 / 0 / 0 / 1 / 0 | 0 / 0 / 0 / 0 | pass |
+| Device host: powers, split, normalize | aarch64 | 169 | 56315 | 2757 | 112 / 396 / 1721 / 399 / 129 / 0 | 216 / 94 / 0 / 0 | pass |
+| Device host: powers, split, normalize | x86_64 | 100 | 33188 | 1867 | 95 / 205 / 1220 / 285 / 62 / 0 | 96 / 31 / 8 / 0 | pass |
+| Key and header: draw, pubkey, delta, 1/delta | aarch64 | 13 | 2971 | 72 | 15 / 30 / 0 / 11 / 16 / 0 | 0 / 0 / 0 / 0 | pass |
+| Key and header: draw, pubkey, delta, 1/delta | x86_64 | 14 | 18292 | 322 | 97 / 134 / 0 / 59 / 29 / 3 | 0 / 22 / 0 / 2 | **fail**, finding 39 |
+| CPU dispatch `apply_secret_key` | aarch64 | 2 | 88 | 2 | 0 / 0 / 0 / 2 / 0 / 0 | 0 / 2 / 0 / 0 | pass |
+| CPU dispatch `apply_secret_key` | x86_64 | 2 | 94 | 0 | 0 / 0 / 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 | pass |
+
+Verdicts: the ladders fail on the lookup and on nothing else (finding 39; the `documented`
+branches are the zero test of a denominator, which x86_64 compiles as a branch around
+loading `1` and aarch64 as a select, and the flagged ladder's redo). The IFMA ladder fails
+on the prefilter and on nothing else (finding 40). The splits, both safegcd inversions,
+`invert_fixed`, the IFMA field kernels, the powers and `1/delta` (`fr_pow` branches on the
+exponent's bits, which are public), the host side of the device ladders and the key draw
+pass: no branch, indirect transfer or indexed operand in them follows a secret. In the key
+draw, `sample_limbs` and `fr_from_montgomery_le` compare the drawn limbs with the modulus
+most significant limb first, as rejection sampling must; that says whether a draw was kept
+and, with probability `2^-62`, that its top limb equals the modulus's. `Reduced::reduced`
+does the same to every coordinate a device returns, against `p`. On x86_64 the
+BLS12-381 `secret_mul_g1` has the scalar ladder inlined, which is where the 3 secret
+branches of the key row come from. With `select-mask.patch` the same run gives 0 secret on
+aarch64 and 11 conditional and 1 indirect on x86_64, all finding 40's.
+
+**Metal.** `bls_sec_mul_g1` and `bls_sec_mul_g2` in `ceremony_secret.metal`, after the
+emitted prelude. `xcrun metal` needs the Metal Toolchain component, which is not installed
+here and was not installed for this, so AIR was not produced. Two stand-ins: the source,
+read (every `if` and loop bound is over the thread's position, the part number, the digit's
+place or a constant; `bsec_bits` indexes the scalar words by the digit's place; the table is
+scanned by `bsec_eq` masks; the field's conditional subtraction is `select(s, d, take)`),
+and the same text compiled as C++17 by clang 23.1.4 through `msl_shim.h` (a ten-line shim:
+address-space words dropped, `select` as a ternary) with `ir_taint.py` over the IR, which
+marks the scalar words secret and follows them through every instruction, stack slot and
+call: 12 conditional branches in the G1 kernel body and 10 in G2, none secret; none in the
+complete addition and doubling; one loop counter in `bls_fq_mul`; no secret index. The
+same pass marks the three branches of `bsec_load` when the input point is called secret, so
+it does see them. What Apple's compiler and the GPU driver make of a `select` cannot be read
+from here.
+
+**CUDA.** NVRTC needs a device, so its PTX was not inspected. `secret.cu` as
+`source_secret` assembles it was compiled by clang's NVPTX back end for sm_75 at `-O3`
+(the harness of `the_unit_compiles_to_ptx_with_clang`): the PTX has 17 and 26 conditional
+branches in the two kernels and 12, 8, 36 and 22 in the G1 and G2 addition and doubling,
+no indexed branch, and `ir_taint.py` over the IR finds every one of them public (loop
+counters, the thread index against `n`, the input point's infinity test) and no secret
+index. Field selects are `selp` in that PTX. NVRTC's own optimiser and the driver's JIT
+are not clang, so this is evidence about the source, not about the device.
+
+**Limits.** The CPU verdicts are a classification by source line, backed by reading, not
+a taint proof over machine code. Only two targets were built: `aarch64-unknown-linux-gnu`
+and `x86_64-pc-windows-msvc` ship too and were not read, and LLVM made a different shape of
+the same lookup on each target that was. Nothing was executed on x86_64. Timing that
+depends on operand values inside one instruction (none of `mul`, `umulh`, `mulx`,
+`vpmadd52` is known to on these cores) and the microcode of the GPUs are out of scope.
+
+**Reproduce.**
+
+```sh
+# CPU: build both targets, sort every branch, scan the digits, print the table (exit 1 while
+# anything is secret or unlisted, as it is on 589e4aad). About 12 minutes of builds.
+sh security/ct-audit/run.sh /tmp/ct-audit
+# One line's instructions, for example the BLS12-381 lookup:
+python3 security/ct-audit/branches.py <binary> 'batch::secret::(mul_batch_secret_in|ladders)' \
+    --lines --show=crates/msm/src/bls12_381/batch/secret.rs:560 --context=8
+# The patch, and the same run on the patched tree (its table moves three lines down):
+git apply security/ct-audit/select-mask.patch
+python3 security/ct-audit/shift_table.py security/ct-audit/lines.tbl \
+    crates/msm/src/glv/secret.rs:91:3 \
+    crates/msm/src/bls12_381/batch/secret.rs:81:3 > /tmp/shifted.tbl
+TABLE=/tmp/shifted.tbl sh security/ct-audit/run.sh /tmp/ct-audit-patched
+# The audited code against the shipping profile's (second argument built without line tables):
+sh security/ct-audit/same_code.sh <aarch64 binary> <aarch64 shipping binary>
+python3 security/ct-audit/find_code.py <x86_64 binary> <x86_64 shipping binary>
+# Devices: sources as the backends assemble them, PTX and IR by clang, the taint pass.
+sh security/ct-audit/gpu.sh /tmp/ct-audit-gpu
+```
+
+**Owed to the BN254 IFMA ladder.** A port of `glv::secret` to AVX-512 IFMA was in flight
+during this audit and is not covered. When it lands, its audit must show: (1) `run.sh`
+with the new functions added to `functions.re` and their lines to `lines.tbl`, 0 secret, on
+x86_64 with the IFMA path selected, and the scalar path it falls back to still clean; (2)
+`digit_scan.py` reports its scan as data, and the scan reads every row of every lane,
+with the index compared by arithmetic into a `k` mask and never through a `bool`; (3) no
+`maybe_zero`-style prefilter decides a branch (finding 40), or the probability and what a
+taken branch reveals are stated; (4) signs, the even-part correction and the keep masks
+are `k` masks or `black_box` words, and no lane's digit, sign or parity reaches a general
+register that a `cmp` and `jcc` then read; (5) the lanes past the last ladder repeat a real
+one, so no mask depends on which lanes are padding beyond the point count; (6) its shared
+inversion is `inv_mod_secret` on a product that cannot be zero, and the lanes leave and
+enter the vector domain without a compare against the modulus that branches; (7) the
+4-limb lanes' conditional subtractions and carries are blends, read in the disassembly and
+not inferred from the BLS12-381 kernels; (8) the pinned operation counts still hold, which
+finding 39 shows is necessary and not sufficient.
 
 ## What we checked, and how
 

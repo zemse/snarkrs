@@ -1,0 +1,23 @@
+#!/bin/sh
+# Whether two builds hold the same instructions in the audited functions: the audit reads a
+# build with line tables, the release ships one without.
+#
+#   same_code.sh BINARY_A BINARY_B
+#
+# Prints the md5 of the functions' instructions, one line a binary, and fails if they
+# differ. Addresses, branch targets and hexadecimal immediates are blanked first: the two
+# builds place their constants and panic messages at different addresses, so the page
+# offsets after an adrp or a rip-relative lea differ where the code does not. What is
+# compared is every mnemonic and every register operand, in order.
+set -e
+here=$(dirname "$0")
+sum() {
+    python3 "$here/branches.py" "$1" "$(cat "$here/functions.re")" --disasm |
+        sed -E 's/^    [0-9a-f]+: //; s/<.*$//; s/[#;].*$//; s/-?0x[0-9a-f]+//g; s/[[:space:]]+$//' |
+        md5 2>/dev/null || md5sum
+}
+a=$(sum "$1")
+b=$(sum "$2")
+echo "$a  $1"
+echo "$b  $2"
+[ "$a" = "$b" ]
