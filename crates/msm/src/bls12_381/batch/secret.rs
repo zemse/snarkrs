@@ -15,7 +15,7 @@
 //!   per part a digit, for every ladder.
 //! - A table entry is read by scanning all eight entries of its part under masks, and its
 //!   sign applied under a mask.
-//! - The round's shared inversion is `x^(p - 2)` by a fixed chain.
+//! - The round's shared inversion is the constant-time safegcd of [`RawFq::inv`].
 //!
 //! What is left: an addition whose two points share an `x` cannot be done by the slope
 //! formula. Its ladder is flagged, carries on with a harmless denominator and is redone at
@@ -34,7 +34,7 @@
 
 use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::point::GLV_LAMBDA;
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFr, FQ_MOD, FR_MOD};
+use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFr, FR_MOD};
 use snarkrs_field::bls12_381::Fr;
 
 use super::{
@@ -93,29 +93,11 @@ fn select<T: Copy>(m: u64, a: &T, b: &T) -> T {
     r
 }
 
-/// `x^(p - 2)`, the inverse of a nonzero `x`, by fixed 4-bit windows over the exponent:
-/// the same squarings and products for every `x`.
-pub(crate) fn inv_fermat(x: RawFq) -> RawFq {
-    const E: [u64; 6] = {
-        let mut e = FQ_MOD;
-        e[0] -= 2;
-        e
-    };
-    let mut pow = [RawFq::ONE; 16];
-    for i in 1..16 {
-        pow[i] = pow[i - 1].mul(x);
-    }
-    let nib = |i: usize| (E[i / 16] >> (4 * (i % 16))) as usize & 15;
-    // p is 381 bits: the top nibble of the exponent is nonzero.
-    let mut r = pow[nib(95)];
-    for i in (0..95).rev() {
-        r = r.sqr().sqr().sqr().sqr();
-        // The exponent is public.
-        if nib(i) != 0 {
-            r = r.mul(pow[nib(i)]);
-        }
-    }
-    r
+/// The inverse of a nonzero `x` by the constant-time safegcd of [`RawFq::inv`]: the same
+/// divsteps for every `x`. Its one test of the value is for zero, which a product of
+/// nonzero norms never is.
+pub(crate) fn inv_secret(x: RawFq) -> RawFq {
+    x.inv().expect("a product of nonzero norms")
 }
 
 /// `floor(2^256 / lambda)`, 129 bits, little-endian, as `glv`'s.
@@ -524,7 +506,7 @@ fn ladders<P: BatchCurve>(st: &mut SecretState<P::F>, dig: &[u8], even: &[u8]) -
             &st.den,
             &mut st.norm,
             &mut st.pre,
-            inv_fermat,
+            inv_secret,
             |j, inv, other| {
                 step(j, inv);
                 if let Some((j2, inv2)) = other {
@@ -560,7 +542,7 @@ fn ladders<P: BatchCurve>(st: &mut SecretState<P::F>, dig: &[u8], even: &[u8]) -
                     &st.den,
                     &mut st.norm,
                     &mut st.pre,
-                    inv_fermat,
+                    inv_secret,
                     |j, inv, other| {
                         acc[j] = dbl_with(acc[j], inv);
                         if let Some((j2, inv2)) = other {
@@ -612,7 +594,7 @@ mod tests {
     use snarkrs_field::bls12_381::{g1, g2, Fq};
 
     #[test]
-    fn fermat_inverts() {
+    fn secret_inverts() {
         let mut rng = StdRng::seed_from_u64(31);
         for i in 0..50 {
             let x = if i == 0 {
@@ -620,7 +602,7 @@ mod tests {
             } else {
                 Fq::rand(&mut rng)
             };
-            let got = inv_fermat(RawFq::from_fq(&x)).to_fq();
+            let got = inv_secret(RawFq::from_fq(&x)).to_fq();
             assert_eq!(got, x.inverse().unwrap());
         }
     }

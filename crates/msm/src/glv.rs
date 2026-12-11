@@ -92,8 +92,8 @@ pub trait GlvField: RawField + 'static {
     /// The inverse of a nonzero element, through arkworks. Once per batch, never per point.
     fn inv(self) -> Self;
 
-    /// The inverse of a nonzero element by a fixed chain of products, for a value that
-    /// follows a secret scalar ([`secret`]).
+    /// The inverse of a nonzero element in constant time ([`RawFq::inv_secret`]), for a
+    /// value that follows a secret scalar ([`secret`]).
     fn inv_secret(self) -> Self;
 
     /// The field a batch inversion runs in: `Fq` on both groups. G2 inverts the norms of
@@ -149,7 +149,7 @@ impl GlvField for RawFq {
     }
 
     fn inv_secret(self) -> RawFq {
-        secret::inv_fermat(self)
+        RawFq::inv_secret(self)
     }
 
     type Norm = RawFq;
@@ -208,7 +208,7 @@ impl GlvField for RawFq2 {
     }
 
     fn inv_secret(self) -> RawFq2 {
-        self.inv_from_norm(secret::inv_fermat(RawFq2::norm(self)))
+        self.inv_from_norm(RawFq2::norm(self).inv_secret())
     }
 
     type Norm = RawFq;

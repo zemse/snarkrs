@@ -29,7 +29,7 @@ use ark_ff::{One, Zero};
 use snarkrs_field::bls12_381::Fr;
 
 use super::*;
-use crate::bls12_381::batch::secret::{digits, inv_fermat, SecretWork, WIN};
+use crate::bls12_381::batch::secret::{digits, inv_secret, SecretWork, WIN};
 use crate::bls12_381::batch::{wnaf_sparse_w, BatchCurve, Pt, DIGITS, TABLE};
 
 /// What the ladder needs of a lane field beyond [`Lanes`].
@@ -882,7 +882,7 @@ unsafe fn run<P: LadCurve, const T: usize>(
 // ---------------------------------------------------------------------------
 
 /// [`invert`] with nothing that follows the values: the lanes joined on the raw field
-/// layer and the one inversion a fixed chain.
+/// layer and the one inversion the constant-time safegcd.
 #[target_feature(enable = "avx512f,avx512ifma")]
 unsafe fn invert_fixed(x: &V) -> V {
     let cols = store_lanes(&reduce(x));
@@ -894,7 +894,7 @@ unsafe fn invert_fixed(x: &V) -> V {
         acc = acc.mul(f[l]);
     }
     // As `invert`: `v^-1 2^-32` to `v^-1 2^32`.
-    let mut inv = inv_fermat(acc).mul(RawFq::from_fq(&Fq::from(1u128 << 64)));
+    let mut inv = inv_secret(acc).mul(RawFq::from_fq(&Fq::from(1u128 << 64)));
     let mut out = [[0u64; 8]; N];
     for l in (0..8).rev() {
         put_lane(&mut out, l, &inv.mul(prefix[l]).to_fq());

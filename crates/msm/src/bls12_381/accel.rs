@@ -84,7 +84,7 @@ pub mod secret {
     use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFr};
     use snarkrs_field::bls12_381::Fr;
 
-    use super::super::batch::secret::{digits, inv_fermat, WIN};
+    use super::super::batch::secret::{digits, inv_secret, WIN};
     use super::super::batch::BatchCurve;
 
     /// Bits a digit of the device ladders, the CPU ladder's: radix 16, every digit odd.
@@ -140,8 +140,8 @@ pub mod secret {
     }
 
     /// Homogeneous `(X : Y : Z)` to affine, `Z = 0` the identity, for results whose
-    /// representative followed a secret: one inversion a chunk, `x^(p - 2)` by the fixed
-    /// chain, and raw products. Which outputs are the identity is the result's, public.
+    /// representative followed a secret: one inversion a chunk, the constant-time safegcd,
+    /// and raw products. Which outputs are the identity is the result's, public.
     pub fn normalize<P: BatchCurve>(v: &[[P::F; 3]]) -> Vec<Affine<P>> {
         v.par_chunks(1024)
             .flat_map_iter(|c| {
@@ -158,7 +158,7 @@ pub mod secret {
                     pre.push(acc);
                     acc = acc.mul(norm(p));
                 }
-                let mut inv = inv_fermat(acc);
+                let mut inv = inv_secret(acc);
                 let mut out = vec![Affine::<P>::identity(); c.len()];
                 for ((p, pre), o) in c.iter().zip(&pre).zip(out.iter_mut()).rev() {
                     let z = p[2].inv_from_norm(inv.mul(*pre));

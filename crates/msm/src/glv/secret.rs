@@ -18,7 +18,8 @@
 //!   ladder. The part's sign rides on its digits' signs.
 //! - A table entry is read by scanning all eight entries of its part under masks, and its
 //!   sign applied under a mask.
-//! - The round's shared inversion is `x^(q - 2)` by a fixed chain.
+//! - The round's shared inversion is the constant-time safegcd of
+//!   [`RawFq::inv_secret`](snarkrs_field::raw::RawFq::inv_secret).
 //!
 //! What is left: an addition whose two points share an `x` cannot be done by the slope
 //! formula. Its ladder is flagged, carries on with a harmless denominator and is redone at
@@ -41,7 +42,7 @@
 use ark_ec::short_weierstrass::Affine;
 use ark_ec::CurveGroup;
 use ark_ff::PrimeField;
-use snarkrs_field::raw::{RawField, RawFq, RawFr, FQ_MOD, FR_MOD};
+use snarkrs_field::raw::{RawField, RawFr, FR_MOD};
 use snarkrs_field::Fr;
 
 use super::batch::invert_pairs_by;
@@ -118,31 +119,6 @@ fn zero_mask<T: Copy>(x: &T) -> u64 {
         }
     }
     ((or | or.wrapping_neg()) >> 63).wrapping_sub(1)
-}
-
-/// `x^(q - 2)`, the inverse of a nonzero `x`, by fixed 4-bit windows over the exponent:
-/// the same squarings and products for every `x`.
-pub(crate) fn inv_fermat(x: RawFq) -> RawFq {
-    const E: [u64; 4] = {
-        let mut e = FQ_MOD;
-        e[0] -= 2;
-        e
-    };
-    let mut pow = [RawFq::ONE; 16];
-    for i in 1..16 {
-        pow[i] = pow[i - 1].mul(x);
-    }
-    let nib = |i: usize| (E[i / 16] >> (4 * (i % 16))) as usize & 15;
-    // q is 254 bits: the top nibble of the exponent is nonzero.
-    let mut r = pow[nib(63)];
-    for i in (0..63).rev() {
-        r = r.sqr().sqr().sqr().sqr();
-        // The exponent is public.
-        if nib(i) != 0 {
-            r = r.mul(pow[nib(i)]);
-        }
-    }
-    r
 }
 
 /// The digits of every ladder: `dig[(j dims + d) digits + i]` is digit `i` of part `d` of
@@ -605,21 +581,8 @@ mod tests {
     use ark_ec::PrimeGroup;
     use ark_ff::{Field, One, UniformRand, Zero};
     use ark_std::rand::{rngs::StdRng, SeedableRng};
-    use snarkrs_field::{g1, g2, Fq};
-
-    #[test]
-    fn fermat_inverts() {
-        let mut rng = StdRng::seed_from_u64(31);
-        for i in 0..50 {
-            let x = if i == 0 {
-                Fq::one()
-            } else {
-                Fq::rand(&mut rng)
-            };
-            let got = inv_fermat(RawFq::from_fq(&x)).to_fq();
-            assert_eq!(got, x.inverse().unwrap());
-        }
-    }
+    use snarkrs_field::raw::RawFq;
+    use snarkrs_field::{g1, g2};
 
     #[test]
     fn zero_mask_and_select() {
