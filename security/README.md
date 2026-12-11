@@ -457,10 +457,9 @@ marks the scalar words secret and follows them through every instruction, stack 
 call, and marks `out` the same, since a ladder cut into two dispatches (G2's) reads its
 accumulator back from there: 15 conditional branches in the G1 kernel body and 13 in G2,
 none secret; none in the complete addition and doubling; one loop counter in `bls_fq_mul`;
-no secret index. The
-same pass marks the three branches of `bsec_load` when the input point is called secret, so
-it does see them. What Apple's compiler and the GPU driver make of a `select` cannot be read
-from here.
+no secret index. The same pass marks the three branches of `bsec_load` when the input point
+is called secret, so it does see them. What Apple's compiler and the GPU driver make of a
+`select` cannot be read from here.
 
 **CUDA.** NVRTC needs a device, so its PTX was not inspected. `secret.cu` as
 `source_secret` assembles it was compiled by clang's NVPTX back end for sm_75 at `-O3`

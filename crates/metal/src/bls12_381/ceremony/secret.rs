@@ -1011,7 +1011,7 @@ mod tests {
         }
         let w = sent[0].1;
         assert_eq!(w.threads, n as u64);
-        assert_eq!(w.dispatches, (n.div_ceil(BUDGET) * P::SECRET_PHASES) as u64);
+        assert_eq!(w.dispatches, (n.div_ceil(BUDGET) * phases::<P>()) as u64);
         assert_eq!(w.scalar_bytes, 32 * n as u64);
         assert_eq!(w.out_bytes, (3 * core::mem::size_of::<P::Co>() * n) as u64);
         assert_eq!(w.point_bytes, (core::mem::size_of::<P::Aff>() * n) as u64);
