@@ -87,9 +87,10 @@ pub struct Args {
     /// Append-free CSV output. Without it the numbers are only printed.
     #[arg(long, value_name = "FILE")]
     pub csv: Option<PathBuf>,
-    /// Also have this snarkjs binary verify the first proof of every variant in every mode,
-    /// outside the timed region. Our verifier checks every rep, but it shares the field,
-    /// curve and pairing code with the prover; snarkjs shares none of it.
+    /// Also have this snarkjs (an executable, or its `cli.js` run through node) verify the
+    /// first proof of every variant in every mode, outside the timed region. Our verifier
+    /// checks every rep, but it shares the field, curve and pairing code with the prover;
+    /// snarkjs shares none of it.
     #[arg(long, value_name = "PATH")]
     pub snarkjs: Option<PathBuf>,
     /// Size of the rayon pool proving runs on, recorded in the CSV `cores` column.
@@ -292,7 +293,18 @@ fn foreign_verify<C: CliCurve>(
     let (p, q) = (dir.join("proof.json"), dir.join("public.json"));
     crate::json::write_proof_of(&p, proof)?;
     crate::json::write_public_of(&q, public)?;
-    let out = std::process::Command::new(bin)
+    // A `.js`, `.cjs` or `.mjs` path is snarkjs' script (its `cli.js`), run through node.
+    let script = bin
+        .extension()
+        .is_some_and(|e| e == "js" || e == "cjs" || e == "mjs");
+    let mut cmd = match script {
+        true => std::process::Command::new("node"),
+        false => std::process::Command::new(bin),
+    };
+    if script {
+        cmd.arg(bin);
+    }
+    let out = cmd
         .args(["groth16", "verify"])
         .arg(v.vkey())
         .arg(&q)
