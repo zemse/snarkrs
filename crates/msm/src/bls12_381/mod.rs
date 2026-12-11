@@ -756,6 +756,7 @@ mod tests {
         let s = scalars(n, rng);
         let want = Projective::<P>::msm_unchecked(&b, &s);
         assert_eq!(msm_affine(&b, &s), want, "n {n}");
+        assert_eq!(msm_affine_public(&b, &s), want, "n {n}");
         // equal scalars over equal bases, the hot-bucket degenerate case
         let same = vec![b[n / 2]; n];
         let k = vec![s[(n / 3 + 4) % n]; n];
@@ -843,6 +844,7 @@ mod tests {
             let want = Projective::<P>::msm_unchecked(&b, &s);
             assert_eq!(msm_below_lambda(&b, &s), Some(want), "n {n} bits {bits}");
             assert_eq!(msm_affine(&b, &s), want, "n {n} bits {bits}");
+            assert_eq!(msm_affine_public(&b, &s), want, "n {n} bits {bits}");
         }
         let mut s = vec![Fr::from(GLV_LAMBDA - 1); n];
         assert_eq!(
