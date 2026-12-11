@@ -139,14 +139,15 @@ or machine timing a contribution could learn about the toxic waste. Every secret
 goes through a constant-time ladder: a fixed-length split with masked corrections, every
 part made odd and recoded in radix 16 with every digit odd and nonzero, each step scanning
 all eight table entries under a mask, a fixed round count per batch (203 on G1 for both
-curves, 143 on BLS12-381 G2, 151 on BN254 G2), and the shared inversion by a fixed
-`x^(p-2)` chain. That is `batch::mul_batch_secret_in` (BLS12-381, scalar and AVX-512 IFMA,
-`241dece`), `glv::secret` (BN254, `cbe4689`), and `bls_sec_mul_g1/g2` on Metal (`ada48ac`)
-and CUDA (`61dffbc`), one thread a point with complete formulas and selects only, whose
-dispatch shape depends on the point count alone. The powers `first * inc^i`, the pubkey
-points, the header's delta products and `1/delta` use raw Montgomery products and the same
-ladder (`7db3092`, `a3f7081`). Tests pin rounds, doublings, additions, lookups and GPU
-dispatch shapes as equal across small, near-r, random, all-fifteen-digit and edge scalars.
+curves, 143 on BLS12-381 G2, 151 on BN254 G2), and the shared inversion by safegcd, a
+fixed count of masked divsteps (`fb4c7e4`; a fixed `x^(p-2)` chain before it). That is
+`batch::mul_batch_secret_in` (BLS12-381, scalar and AVX-512 IFMA, `241dece`), `glv::secret`
+(BN254, `cbe4689`), and `bls_sec_mul_g1/g2` on Metal (`ada48ac`) and CUDA (`61dffbc`),
+one thread a point with complete formulas and selects only, whose dispatch shape depends
+on the point count alone. The powers `first * inc^i`, the pubkey points, the header's
+delta products and `1/delta` use raw Montgomery products and the same ladder (`7db3092`,
+`a3f7081`). Tests pin rounds, doublings, additions, lookups and GPU dispatch shapes as
+equal across small, near-r, random, all-fifteen-digit and edge scalars.
 Beacons keep the fast path, since their key is a public function of the beacon hash. BN254
 secret keys run on the CPU ladder only; Metal no longer receives them. Still following the
 secret: an addition that meets its own table entry (about 2^-120 for a random key) is redone
