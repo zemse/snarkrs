@@ -907,12 +907,13 @@ pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
         combined: None,
     });
     // The random check's scalars, 32 bytes a signal, are held for all of setup, so its
-    // lists get what the limit leaves beside them.
+    // lists get what the limit leaves beside them. `Auto` reads free memory with them
+    // already resident, so it stays as it is.
     let held = combine.as_ref().map_or(0, |(r, _)| size_of_val(&r[..]));
     let setup_spill = Spill {
-        policy: match spill.policy.limit() {
-            Some(limit) => RamPolicy::Limit(limit.saturating_sub(held as u64)),
-            None => RamPolicy::Off,
+        policy: match spill.policy {
+            RamPolicy::Limit(limit) => RamPolicy::Limit(limit.saturating_sub(held as u64)),
+            policy => policy,
         },
         dir: spill.dir.clone(),
     };
