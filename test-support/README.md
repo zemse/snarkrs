@@ -16,7 +16,7 @@ Neither variable causes ignored tests to run.
 ## Implemented coverage
 
 - formats: artifact-backed unit tests, missing reference proofs, and snarkjs exports.
-  Export tests require snarkjs 0.7.6 (`SNARKJS` may name its executable or `cli.js`).
+  Export tests require snarkjs 0.7.6 (`SNARKJS`, see below).
   Both `tiny_mul` and `js_1x1_d8` must have the files used by the selected export test.
 - groth16: CPU circuit fixture tests, artifact-backed CPU prover tests, missing
   reference proofs, the shifted-L fixture, and H, MSM, and FFT oracle tests.
@@ -46,9 +46,12 @@ Neither variable causes ignored tests to run.
   ceremony and FFT kernel tests and the GLV ladder harness. `dump_h_and_points` stays an
   opt-in on `G16_DUMP_DIR`, as it writes files rather than checks anything.
 
-A strict run with snarkjs needs 0.7.6. When the `snarkjs` on `PATH` is another version,
-set `SNARKJS` to the 0.7.6 package's `build/cli.cjs`, which is executable and carries its
-own node shebang.
+A strict run with snarkjs needs 0.7.6. Every test that runs snarkjs takes it from
+`resources::snarkjs` in `resources.rs`: `SNARKJS`, else `G16_SNARKJS`, else `snarkjs` on
+`PATH`. A path ending in `.js`, `.cjs` or `.mjs` (the package's `cli.js` or
+`build/cli.cjs`) runs through `node`; anything else (`node_modules/.bin/snarkjs`) runs
+as an executable. `G16_SNARKJS` alone also opts in to the slow live `groth16 setup`
+comparison in the ceremony `setup.rs`.
 
 Fixtures live under `bench/artifacts`; see `bench/scripts/gen-artifacts.sh` for their
 setup. The general formats/prover artifact suites require `circuit.zkey`,
@@ -87,8 +90,8 @@ Prerequisites:
 - Existing `tiny_mul` and `sha256` artifacts, each with `circuit.zkey`,
   `circuit.wtns`, `vkey.json`, and reference `public.json`.
 - `tiny_mul` also needs `proof.json`, `h_expected.json`, and `msm_expected.json`.
-- Executable snarkjs on PATH, or `SNARKJS=/absolute/path/to/snarkjs` (an executable,
-  not a JS module). Before preparing any key/device, it must successfully verify
+- snarkjs on PATH, or `SNARKJS=/absolute/path/to/snarkjs` (an executable, or a JS
+  file run through node). Before preparing any key/device, it must successfully verify
   the tiny reference proof and print `OK!`.
 - One explicit backend, work mode, and profile per process. No default selection,
   comma-separated backends, unknown values, duplicates, or missing cases. These

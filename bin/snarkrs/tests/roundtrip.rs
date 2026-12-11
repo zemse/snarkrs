@@ -174,14 +174,16 @@ fn backends() -> Vec<&'static str> {
 /// field, curve and pairing code, and snarkjs shares none of it.
 #[test]
 fn snarkjs_accepts_our_proof() {
-    if Command::new("snarkjs").arg("--version").output().is_err() {
-        resources::skip("snarkjs_accepts_our_proof: snarkjs is not on PATH");
+    if resources::snarkjs().arg("--version").output().is_err() {
+        resources::skip(
+            "snarkjs_accepts_our_proof: snarkjs does not run (SNARKJS, G16_SNARKJS or PATH)",
+        );
         return;
     }
     each("snarkjs", |v, out| {
         for backend in backends() {
             let (proof, public) = prove_on(v, out, backend);
-            let o = run(Command::new("snarkjs").args([
+            let o = run(resources::snarkjs().args([
                 "groth16",
                 "verify",
                 v.dir.join("vkey.json").to_str().unwrap(),
@@ -203,8 +205,8 @@ fn snarkjs_accepts_our_proof() {
 /// on metal.
 #[test]
 fn snarkjs_accepts_a_constant_work_proof() {
-    if Command::new("snarkjs").arg("--version").output().is_err() {
-        resources::skip("snarkjs_accepts_a_constant_work_proof: snarkjs is not on PATH");
+    if resources::snarkjs().arg("--version").output().is_err() {
+        resources::skip("snarkjs_accepts_a_constant_work_proof: snarkjs does not run (SNARKJS, G16_SNARKJS or PATH)");
         return;
     }
     let found = variants();
@@ -230,7 +232,7 @@ fn snarkjs_accepts_a_constant_work_proof() {
             v.name
         );
         let (proof, public) = prove_with(v, &out, backend, &["--constant-work"]);
-        let o = run(Command::new("snarkjs").args([
+        let o = run(resources::snarkjs().args([
             "groth16",
             "verify",
             v.dir.join("vkey.json").to_str().unwrap(),

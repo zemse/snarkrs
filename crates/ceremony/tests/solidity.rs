@@ -50,8 +50,8 @@ fn have(bin: &str) -> bool {
 /// generate a verifier that accepts a public signal `s + r` (0.7.2 does), so only 0.7.6
 /// is held to [`cases`]' answer on that tampering.
 fn snarkjs_bin() -> Option<(String, bool)> {
-    let bin = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".to_owned());
-    let out = Command::new(&bin).arg("--help").output().ok()?;
+    let bin = resources::snarkjs_bin();
+    let out = resources::snarkjs_at(&bin).arg("--help").output().ok()?;
     let is_076 = String::from_utf8_lossy(&out.stdout).contains("snarkjs@0.7.6");
     Some((bin, is_076))
 }
@@ -327,11 +327,11 @@ fn generated_verifier_accepts_the_proof_and_refuses_tampering_like_snarkjs() {
 
         let theirs = snarkjs.as_ref().map(|(bin, _)| {
             let sol = dir.join(format!("{name}_snarkjs.sol"));
-            run(Command::new(bin)
+            run(resources::snarkjs_at(bin)
                 .args(["zkey", "export", "solidityverifier"])
                 .arg(art.join("circuit.zkey"))
                 .arg(&sol));
-            let cd = run(Command::new(bin)
+            let cd = run(resources::snarkjs_at(bin)
                 .args(["zkey", "export", "soliditycalldata"])
                 .arg(art.join("public.json"))
                 .arg(art.join("proof.json")));

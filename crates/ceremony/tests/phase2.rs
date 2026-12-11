@@ -29,7 +29,6 @@ mod common;
 use common::{beacon_bytes, BEACON_HEX};
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use snarkrs_ceremony::contribute::{self, Check, MpcParams};
 use snarkrs_ceremony::vkey;
@@ -178,15 +177,19 @@ const BEACON_EXP: u8 = 10;
 /// snarkjs itself, when it is installed. `SNARKJS` overrides the binary name; a spawn is
 /// the only honest probe, since a shim on `PATH` can still fail to start.
 fn snarkjs_bin() -> Option<String> {
-    let bin = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".to_owned());
-    Command::new(&bin).arg("--help").output().ok().map(|_| bin)
+    let bin = resources::snarkjs_bin();
+    resources::snarkjs_at(&bin)
+        .arg("--help")
+        .output()
+        .ok()
+        .map(|_| bin)
 }
 
 /// Run snarkjs and return whether it exited zero. It reports a failed check on stderr and
 /// exits 1, so the status is the whole result; the output is returned for the panic
 /// message.
 fn snarkjs(bin: &str, args: &[&str]) -> (bool, String) {
-    let out = Command::new(bin)
+    let out = resources::snarkjs_at(bin)
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("running snarkjs {args:?}: {e}"));

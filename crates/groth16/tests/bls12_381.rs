@@ -65,18 +65,10 @@ fn decimal(s: &serde_json::Value) -> Fr {
 
 /// snarkjs 0.7.6 as `SNARKJS` names it, or a skip.
 fn snarkjs(test: &str) -> Option<Command> {
-    let cmd = |p: &str| {
-        if p.ends_with(".js") || p.ends_with(".cjs") {
-            let mut c = Command::new("node");
-            c.arg(p);
-            c
-        } else {
-            Command::new(p)
+    match resources::snarkjs().arg("--version").output() {
+        Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => {
+            Some(resources::snarkjs())
         }
-    };
-    let p = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".into());
-    match cmd(&p).arg("--version").output() {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => Some(cmd(&p)),
         _ => {
             resources::skip(format_args!("{test}: set SNARKJS to snarkjs 0.7.6"));
             None

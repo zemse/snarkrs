@@ -58,15 +58,7 @@ fn artifacts_root() -> PathBuf {
 }
 
 fn snarkjs() -> Command {
-    match std::env::var("SNARKJS") {
-        Ok(p) if p.ends_with(".js") || p.ends_with(".cjs") => {
-            let mut c = Command::new("node");
-            c.arg(p);
-            c
-        }
-        Ok(p) => Command::new(p),
-        Err(_) => Command::new("snarkjs"),
-    }
+    resources::snarkjs()
 }
 
 fn have_snarkjs(test: &str) -> bool {

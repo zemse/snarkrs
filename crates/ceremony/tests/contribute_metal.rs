@@ -32,7 +32,6 @@ mod common;
 use common::beacon_bytes;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
@@ -289,12 +288,16 @@ fn the_identity_survives_both_of_the_metal_paths() {
 // --- snarkjs, the second opinion ---
 
 fn snarkjs_bin() -> Option<String> {
-    let bin = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".to_owned());
-    Command::new(&bin).arg("--help").output().ok().map(|_| bin)
+    let bin = resources::snarkjs_bin();
+    resources::snarkjs_at(&bin)
+        .arg("--help")
+        .output()
+        .ok()
+        .map(|_| bin)
 }
 
 fn expect_snarkjs(bin: &str, args: &[&str]) {
-    let out = Command::new(bin)
+    let out = resources::snarkjs_at(bin)
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("running snarkjs {args:?}: {e}"));

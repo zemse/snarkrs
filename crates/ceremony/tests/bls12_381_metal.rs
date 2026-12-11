@@ -41,15 +41,7 @@ type C = Bls12_381;
 const POWER: u32 = 8;
 
 fn snarkjs() -> Option<Command> {
-    let mut c = match std::env::var("SNARKJS") {
-        Ok(p) if p.ends_with(".js") || p.ends_with(".cjs") => {
-            let mut c = Command::new("node");
-            c.arg(p);
-            c
-        }
-        Ok(p) => Command::new(p),
-        Err(_) => Command::new("snarkjs"),
-    };
+    let mut c = resources::snarkjs();
     match Command::new(c.get_program())
         .args(c.get_args())
         .arg("--version")

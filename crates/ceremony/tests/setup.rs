@@ -28,7 +28,6 @@ mod resources {
 }
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use snarkrs_ceremony::setup::{self, SetupReport};
 use snarkrs_formats::binfile::BinFile;
@@ -270,8 +269,8 @@ fn refuses_a_ptau_it_cannot_use() {
 /// Whole-file byte equality against a live `snarkjs groth16 setup`, then `snarkjs zkey
 /// verify` over what we wrote.
 ///
-/// Opt in with `G16_SNARKJS=/path/to/snarkjs/cli.js`, since it needs node and a snarkjs
-/// checkout with its dependencies installed. This is the only test that covers sections 8
+/// Opt in with `G16_SNARKJS` naming snarkjs, its `cli.js` (run through node) or an
+/// executable, since it needs node and a snarkjs install with its dependencies. This is the only test that covers sections 8
 /// and 9, which a contributed zkey has divided by delta.
 ///
 /// Unset `G16_SNARKJS` and this reports itself as passing, which is the one way it can be
@@ -281,7 +280,7 @@ fn refuses_a_ptau_it_cannot_use() {
 #[test]
 fn matches_snarkjs_bytes() {
     let Ok(cli) = std::env::var("G16_SNARKJS") else {
-        resources::skip("set G16_SNARKJS to a snarkjs cli.js to run this");
+        resources::skip("set G16_SNARKJS to snarkjs (cli.js or executable) to run this");
         return;
     };
     let dir = tmp_dir("snarkjs");
@@ -295,14 +294,13 @@ fn matches_snarkjs_bytes() {
         let theirs = dir.join(format!("{}-snarkjs.zkey", case.dir));
         run(case, &ours);
 
-        let out = Command::new("node")
-            .args(["--max-old-space-size=16384"])
-            .arg(&cli)
+        let out = resources::snarkjs_at(&cli)
+            .env("NODE_OPTIONS", "--max-old-space-size=16384")
             .arg("groth16")
             .arg("setup")
             .args([&r1cs, &ptau, &theirs])
             .output()
-            .expect("node");
+            .expect("snarkjs");
         assert!(out.status.success(), "{}: snarkjs setup failed", case.dir);
 
         let a = std::fs::read(&ours).unwrap();
@@ -316,14 +314,13 @@ fn matches_snarkjs_bytes() {
             first.unwrap()
         );
 
-        let out = Command::new("node")
-            .args(["--max-old-space-size=16384"])
-            .arg(&cli)
+        let out = resources::snarkjs_at(&cli)
+            .env("NODE_OPTIONS", "--max-old-space-size=16384")
             .arg("zkey")
             .arg("verify")
             .args([&r1cs, &ptau, &ours])
             .output()
-            .expect("node");
+            .expect("snarkjs");
         assert!(
             out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ZKey Ok!"),
             "{}: snarkjs zkey verify rejected our key:\n{}",

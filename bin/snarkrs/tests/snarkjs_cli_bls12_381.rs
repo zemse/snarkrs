@@ -77,8 +77,8 @@ fn expect(o: &Output, code: i32, line: &str) {
 
 /// snarkjs 0.7.6, named by `SNARKJS` because the one on PATH may be another version.
 fn snarkjs_bin() -> Option<String> {
-    let bin = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".to_owned());
-    let Ok(out) = Command::new(&bin).arg("--help").output() else {
+    let bin = resources::snarkjs_bin();
+    let Ok(out) = resources::snarkjs_at(&bin).arg("--help").output() else {
         resources::skip("snarkjs is not installed");
         return None;
     };
@@ -93,7 +93,7 @@ fn snarkjs_bin() -> Option<String> {
 /// file, because snarkjs calls `process.exit` before a pipe has drained.
 fn snarkjs(bin: &str, dir: &Path, line: &str) -> (i32, String) {
     let log = dir.join(".snarkjs.log");
-    let status = Command::new(bin)
+    let status = resources::snarkjs_at(bin)
         .args(line.split_whitespace())
         .current_dir(dir)
         .stdin(Stdio::null())

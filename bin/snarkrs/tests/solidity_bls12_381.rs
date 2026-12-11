@@ -56,8 +56,8 @@ fn have(bin: &str) -> bool {
 
 /// snarkjs 0.7.6, named by `SNARKJS`, or none.
 fn snarkjs_bin() -> Option<String> {
-    let bin = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".to_owned());
-    let out = Command::new(&bin).arg("--help").output().ok()?;
+    let bin = resources::snarkjs_bin();
+    let out = resources::snarkjs_at(&bin).arg("--help").output().ok()?;
     String::from_utf8_lossy(&out.stdout)
         .contains("snarkjs@0.7.6")
         .then_some(bin)
@@ -393,7 +393,7 @@ fn bls12_381_verifier_accepts_proofs_and_refuses_tampering_on_eip_2537() {
         let mut proofs = vec![("snarkrs", "ours.json", "ours_public.json")];
         proofs.push(("checked-in", "proof.json", "public.json"));
         if let Some(js) = &snarkjs {
-            run(Command::new(js)
+            run(resources::snarkjs_at(js)
                 .args([
                     "groth16",
                     "prove",

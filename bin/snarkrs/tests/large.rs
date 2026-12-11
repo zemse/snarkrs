@@ -3,6 +3,13 @@
 
 #[path = "../../../test-support/conformance.rs"]
 mod guards;
+#[allow(dead_code)]
+mod resources {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-support/resources.rs"
+    ));
+}
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -146,10 +153,10 @@ fn every_backend_proves_the_large_artifacts() {
         )
         .unwrap_or_else(|e| panic!("{e}: {name}"));
     }
-    let verifier = std::env::var_os("SNARKJS").unwrap_or_else(|| "snarkjs".into());
+    let verifier = resources::snarkjs_bin();
     let tiny = root.join("tiny_mul");
     guards::files(&tiny, &["vkey.json", "public.json", "proof.json"]).unwrap();
-    let preflight = run(Command::new(&verifier)
+    let preflight = run(resources::snarkjs_at(&verifier)
         .args(["groth16", "verify"])
         .arg(tiny.join("vkey.json"))
         .arg(tiny.join("public.json"))
@@ -200,7 +207,7 @@ fn every_backend_proves_the_large_artifacts() {
             &json::read_proof(&proof_path).unwrap(),
         )
         .expect("own verifier rejected serialized proof");
-        let o = run(Command::new(&verifier)
+        let o = run(resources::snarkjs_at(&verifier)
             .args(["groth16", "verify"])
             .arg(dir.join("vkey.json"))
             .arg(&public_path)

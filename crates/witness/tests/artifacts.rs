@@ -11,7 +11,7 @@ mod resources {
 }
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use snarkrs_witness::{wtns_bytes, Input, WitnessCalculator};
 
@@ -52,8 +52,8 @@ fn circuits() -> Vec<(String, PathBuf, PathBuf)> {
 }
 
 fn snarkjs_bin() -> Option<String> {
-    let bin = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".to_owned());
-    let out = Command::new(&bin).arg("--help").output().ok()?;
+    let bin = resources::snarkjs_bin();
+    let out = resources::snarkjs_at(&bin).arg("--help").output().ok()?;
     String::from_utf8_lossy(&out.stdout)
         .contains("snarkjs@0.7.6")
         .then_some(bin)
@@ -93,7 +93,7 @@ fn every_artifact_matches_its_wtns_and_snarkjs() {
 
         if let Some(js) = &js {
             let out = scratch.join(format!("{name}.wtns"));
-            let status = Command::new(js)
+            let status = resources::snarkjs_at(js)
                 .arg("wtns")
                 .arg("calculate")
                 .arg(wasm)

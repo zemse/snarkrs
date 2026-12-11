@@ -43,7 +43,6 @@ mod common;
 use common::beacon_bytes;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 use snarkrs_ceremony::spill::{RamPolicy, Spill};
@@ -269,8 +268,12 @@ fn the_identity_padding_survives_the_device_transform() {
 // --- snarkjs, the second opinion ---
 
 fn snarkjs_bin() -> Option<String> {
-    let bin = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".to_owned());
-    Command::new(&bin).arg("--help").output().ok().map(|_| bin)
+    let bin = resources::snarkjs_bin();
+    resources::snarkjs_at(&bin)
+        .arg("--help")
+        .output()
+        .ok()
+        .map(|_| bin)
 }
 
 /// `powersoftau verify` on a Metal-prepared file.
@@ -297,7 +300,7 @@ fn snarkjs_verifies_a_metal_prepared_ptau() {
     let out = dir.join("local_13.metal.ptau");
     prepare::prepare_phase2(&ptau, &out, &fft).unwrap();
 
-    let res = Command::new(&bin)
+    let res = resources::snarkjs_at(&bin)
         .args(["powersoftau", "verify", out.to_str().unwrap()])
         .output()
         .unwrap_or_else(|e| panic!("running snarkjs powersoftau verify: {e}"));

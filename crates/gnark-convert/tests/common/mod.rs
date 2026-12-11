@@ -109,19 +109,28 @@ fn gnark_verify_on(flags: &[&str], vk: &Path, public: &Path, proof: &Path) -> Op
     Some(out.status.success())
 }
 
-/// `SNARKJS` or `snarkjs` on `PATH`, if it runs.
+/// [`resources::snarkjs_bin`], if it runs.
 fn snarkjs() -> Option<String> {
-    let exe = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".into());
-    Command::new(&exe).arg("--help").output().ok().map(|_| exe)
+    let exe = resources::snarkjs_bin();
+    resources::snarkjs_at(&exe)
+        .arg("--help")
+        .output()
+        .ok()
+        .map(|_| exe)
 }
 
 /// `snarkjs <args>`: `Some(true)` when it exits 0 and prints no error, `None` without it.
 pub fn snarkjs_run(args: &[&std::ffi::OsStr]) -> Option<bool> {
     let Some(exe) = snarkjs() else {
-        resources::skip("snarkjs: not on PATH and SNARKJS unset, so snarkjs was not run");
+        resources::skip(
+            "snarkjs: does not run (SNARKJS, G16_SNARKJS or PATH), so snarkjs was not run",
+        );
         return None;
     };
-    let out = Command::new(exe).args(args).output().expect("snarkjs");
+    let out = resources::snarkjs_at(exe)
+        .args(args)
+        .output()
+        .expect("snarkjs");
     let text =
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     // snarkjs 0.7 exits 0 on a failed verify on some paths; the log line is what it means.

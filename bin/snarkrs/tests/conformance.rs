@@ -2,6 +2,13 @@
 
 #[path = "../../../test-support/conformance.rs"]
 mod guards;
+#[allow(dead_code)]
+mod resources {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../test-support/resources.rs"
+    ));
+}
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,7 +30,7 @@ fn root() -> PathBuf {
 }
 
 fn independent(verifier: &Path, dir: &Path, proof: &Path, public: &Path) {
-    let o = Command::new(verifier)
+    let o = resources::snarkjs_at(verifier)
         .args(["groth16", "verify"])
         .arg(dir.join("vkey.json"))
         .arg(public)
@@ -215,7 +222,7 @@ fn required_backend_conformance() {
         &["h_expected.json", "msm_expected.json", "proof.json"],
     )
     .unwrap();
-    let verifier = PathBuf::from(std::env::var_os("SNARKJS").unwrap_or_else(|| "snarkjs".into()));
+    let verifier = PathBuf::from(resources::snarkjs_bin());
     independent(
         &verifier,
         &tiny,

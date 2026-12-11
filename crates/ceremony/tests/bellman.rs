@@ -39,8 +39,8 @@ fn os_bytes(seed: u8) -> [u8; 64] {
 }
 
 fn snarkjs_bin() -> Option<String> {
-    let bin = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".to_owned());
-    let Ok(out) = Command::new(&bin).arg("--help").output() else {
+    let bin = resources::snarkjs_bin();
+    let Ok(out) = resources::snarkjs_at(&bin).arg("--help").output() else {
         resources::skip("snarkjs is not installed");
         return None;
     };
@@ -58,18 +58,16 @@ fn snarkjs_pkg(bin: &str) -> Option<PathBuf> {
         let out = Command::new("which").arg(bin).output().ok()?;
         PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
     };
-    let pkg = std::fs::canonicalize(path)
+    // `build/cli.cjs` behind `.bin/snarkjs`, or `cli.js` at the package root.
+    std::fs::canonicalize(path)
         .ok()?
-        .parent()?
-        .parent()?
-        .to_path_buf();
-    pkg.join("src/zkey_bellman_contribute.js")
-        .is_file()
-        .then_some(pkg)
+        .ancestors()
+        .find(|d| d.join("src/zkey_bellman_contribute.js").is_file())
+        .map(Path::to_path_buf)
 }
 
 fn snarkjs(bin: &str, args: &[&str]) -> String {
-    let out = Command::new(bin)
+    let out = resources::snarkjs_at(bin)
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("running snarkjs {args:?}: {e}"));

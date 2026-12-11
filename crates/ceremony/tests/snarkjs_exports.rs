@@ -40,15 +40,7 @@ fn artifacts_root() -> PathBuf {
 }
 
 fn snarkjs() -> Command {
-    match std::env::var("SNARKJS") {
-        Ok(p) if p.ends_with(".js") => {
-            let mut c = Command::new("node");
-            c.arg(p);
-            c
-        }
-        Ok(p) => Command::new(p),
-        Err(_) => Command::new("snarkjs"),
-    }
+    resources::snarkjs()
 }
 
 /// Whether the reference snarkjs runs, printing the skip when it does not. Only 0.7.6

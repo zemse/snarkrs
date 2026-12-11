@@ -16,7 +16,6 @@ mod resources {
 }
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 
 use ark_std::rand::{rngs::StdRng, SeedableRng};
@@ -157,8 +156,8 @@ fn constant_work_trace_equals_bls_cpu_with_b_g2_split() {
 
 /// snarkjs 0.7.6 as `SNARKJS` names it, or a skip.
 fn snarkjs(test: &str) -> Option<String> {
-    let p = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".into());
-    match Command::new(&p).arg("--version").output() {
+    let p = resources::snarkjs_bin();
+    match resources::snarkjs_at(&p).arg("--version").output() {
         Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => Some(p),
         _ => {
             resources::skip(format_args!("{test}: set SNARKJS to snarkjs 0.7.6"));
@@ -192,7 +191,7 @@ fn constant_work_proofs_verify_here_and_in_snarkjs() {
             );
             std::fs::write(&p, json::proof_to_string(&proof)).unwrap();
             std::fs::write(&q, json::public_to_string(&pubs)).unwrap();
-            let o = Command::new(sj)
+            let o = resources::snarkjs_at(sj)
                 .args([
                     "groth16".as_ref(),
                     "verify".as_ref(),

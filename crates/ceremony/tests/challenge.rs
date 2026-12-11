@@ -40,8 +40,8 @@ fn os_bytes(seed: u8) -> [u8; 64] {
 
 /// snarkjs 0.7.6, or `None` with the reason printed.
 fn snarkjs_bin() -> Option<String> {
-    let bin = std::env::var("SNARKJS").unwrap_or_else(|_| "snarkjs".to_owned());
-    let Ok(out) = Command::new(&bin).arg("--help").output() else {
+    let bin = resources::snarkjs_bin();
+    let Ok(out) = resources::snarkjs_at(&bin).arg("--help").output() else {
         resources::skip("snarkjs is not installed");
         return None;
     };
@@ -61,14 +61,14 @@ fn snarkjs_pkg(bin: &str) -> Option<PathBuf> {
         PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
     };
     let real = std::fs::canonicalize(path).ok()?;
-    let pkg = real.parent()?.parent()?.to_path_buf();
-    pkg.join("src/powersoftau_challenge_contribute.js")
-        .is_file()
-        .then_some(pkg)
+    // `build/cli.cjs` behind `.bin/snarkjs`, or `cli.js` at the package root.
+    real.ancestors()
+        .find(|d| d.join("src/powersoftau_challenge_contribute.js").is_file())
+        .map(Path::to_path_buf)
 }
 
 fn snarkjs(bin: &str, args: &[&str]) -> String {
-    let out = Command::new(bin)
+    let out = resources::snarkjs_at(bin)
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("running snarkjs {args:?}: {e}"));
