@@ -70,6 +70,9 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 > slower. snarkjs has one `zkey verify` and no `--check`; it was stopped unfinished after
 > 45 minutes on the PPoT file. The `ptau new` to `ptau prepare` snarkjs cells are from
 > 2026-09 (snarkjs did not change); the rest are one run of snarkjs 0.7.6 on 2026-11-18.
+> The metal cells of the two `contribute` rows predate the constant-time ladder: a BN254
+> contribution now applies its secret key on the CPU's ladder whatever `--backend` says,
+> and `--backend metal` there prints a warning saying so.
 
 ### g4dn.2xlarge
 
