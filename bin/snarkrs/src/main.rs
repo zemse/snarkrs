@@ -2018,7 +2018,7 @@ fn contribution_key(curve: CurveId, backend: CeremonyKind) -> Result<CeremonyKey
 
 /// The `--check random` tip after an exact r1cs check whose composing of A, B1 and B2 took
 /// over twice its H check. The random check swaps that composing for three MSMs over the
-/// domain, which cost about what the H check's do (2.0 to 2.2 s against 1.1 to 1.4 at
+/// domain, which cost a little under twice the H check (2.0 to 2.2 s against 1.1 to 1.4 at
 /// 2^19 on a c7i), so past twice it is the faster one. With +-1 coefficients composing is
 /// cheap and the random check the slower: a 2^19 circuit of them verifies in 3.9 s exact,
 /// 5.6 random, one of general coefficients in 21.7 exact, 13.5 random.

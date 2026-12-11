@@ -270,8 +270,8 @@ fn refuses_a_ptau_it_cannot_use() {
 /// verify` over what we wrote.
 ///
 /// Opt in with `G16_SNARKJS` naming snarkjs, its `cli.js` (run through node) or an
-/// executable, since it needs node and a snarkjs install with its dependencies. This is the only test that covers sections 8
-/// and 9, which a contributed zkey has divided by delta.
+/// executable, since it needs node and a snarkjs install with its dependencies. This is the
+/// only test that covers sections 8 and 9, which a contributed zkey has divided by delta.
 ///
 /// Unset `G16_SNARKJS` and this reports itself as passing, which is the one way it can be
 /// green without having compared anything: absent artifacts are counted, and zero of them
