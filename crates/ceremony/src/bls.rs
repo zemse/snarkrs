@@ -7,9 +7,9 @@
 //! it reads. So the key scale, the transform and the multiexp check their input against
 //! the subgroup first ([`snarkrs_msm::bls12_381::subgroup`], about six affine additions
 //! a point) and hand a batch that fails to [`crate::ark`]'s literal arithmetic, which is
-//! snarkjs' answer on any point. Setup instead refuses a ptau whose Lagrange rows that a
-//! term can name fail it, and so does a contribution, whose secret must not meet such a
-//! point at all ([`crate::secret`]). On a subgroup point the two agree, and every output is affine,
+//! snarkjs' answer on any point. Setup instead refuses a ptau whose Lagrange blocks fail
+//! it, and so does a contribution, whose secret must not meet such a point at all
+//! ([`crate::secret`]). On a subgroup point the two agree, and every output is affine,
 //! which is canonical, so the bytes are the same either way.
 //!
 //! The group FFT keeps every point affine between passes: a butterfly `u +- t` shares the

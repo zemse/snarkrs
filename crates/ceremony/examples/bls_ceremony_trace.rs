@@ -870,8 +870,8 @@ fn setup_counts(path: &Path) {
     let n_vars = h.n_vars as usize;
     let n_public = h.n_public();
     let l_points = n_vars - n_public - 1;
-    // The Lagrange rows a term can name, which the subgroup check stops at.
-    let rows = h.n_constraints as usize + n_public + 1;
+    // Setup checks every row of the four Lagrange blocks against the subgroup.
+    let rows = domain;
     let p = domain.trailing_zeros();
     println!(
         "\n## groth16 setup {}: n_vars {n_vars} n_constraints {} n_public {n_public} domain 2^{p}",
@@ -883,7 +883,7 @@ fn setup_counts(path: &Path) {
         "  1 open: r1cs and ptau mapped, header points (alpha, beta from sections 4, 5, betaG2), header hash of 6 points"
     );
     println!(
-        "  2 r1cs walks (count, fill: {} constraints, coefficient section {} B) | Lagrange read: Fq range check of {} coordinates (4 blocks, {} B), subgroup check of the {rows} rows a term can name of each: 3 x {rows} G1 ({}) and {rows} G2 ({})",
+        "  2 r1cs walks (count, fill: {} constraints, coefficient section {} B) | Lagrange read: Fq range check of {} coordinates (4 blocks, {} B), subgroup check of all {rows} rows of each: 3 x {rows} G1 ({}) and {rows} G2 ({})",
         h.n_constraints,
         4 + acc_coefs(&r1cs) * 44,
         3 * domain * 2 + domain * 4,
@@ -2078,13 +2078,11 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
         }),
     );
     let acc = process_constraints::<C>(&r1cs, domain).unwrap();
-    // The rows a term can name, as setup reads them.
-    let rows = r1cs.header().n_constraints as usize + r1cs.header().n_public() + 1;
     let lag_read = time(reps, || {
-        std::hint::black_box(LagrangeBlocks::<C>::read_rows(&fin, domain, rows).unwrap());
+        std::hint::black_box(LagrangeBlocks::<C>::read(&fin, domain).unwrap());
     });
     row(
-        "Lagrange read (range check + subgroup checks of the rows read)",
+        "Lagrange read (range check + subgroup checks of the 4 blocks)",
         lag_read,
     );
     let at = domain - 1;
@@ -2101,7 +2099,7 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
     row("  for scale: decode of the 4 blocks", dec);
     row("  for scale: subgroup check, one whole G1 block", sg_g1);
     row("  for scale: subgroup check, the whole G2 block", sg_g2);
-    let bases = LagrangeBlocks::<C>::read_rows(&fin, domain, rows).unwrap();
+    let bases = LagrangeBlocks::<C>::read(&fin, domain).unwrap();
     let mut outs1 = Vec::new();
     let mut compose_total = 0.0;
     for (label, slots) in [
