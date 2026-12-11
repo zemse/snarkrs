@@ -413,8 +413,9 @@ const BUCKET_WEIGHT: u128 = 2;
 
 /// Window width for `m` entries of `bits` bits: `windows * (m + BUCKET_WEIGHT * 2^(c-1) *
 /// ranges)`, less the top window's zero digits under [`Work::Variable`]. That window holds
-/// the `t` bits left over, the carry among them, so all but `2^-t` of uniform entries skip
-/// it: at `c = 16` the ninth window of a 129-bit recoding is the carry alone. Under
+/// the `t` bits left over, the carry among them, so `2^-t` of uniform entries have a zero
+/// digit there and skip it: at `c = 16` the ninth window of a 129-bit recoding is the
+/// carry alone, which half of them skip. Under
 /// [`Work::Constant`] a zero digit is a mixed addition and saves nothing.
 fn window_size(m: usize, bits: usize, threads: usize, work: Work) -> u32 {
     let mut best = (4, u128::MAX);

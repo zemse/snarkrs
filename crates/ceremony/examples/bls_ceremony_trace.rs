@@ -626,8 +626,9 @@ fn msm_plan(n: usize, bits: usize) -> String {
     let mut best = (4u32, u128::MAX);
     for c in 4..=16u32 {
         let windows = recode.div_ceil(c as usize);
-        let cost =
-            windows as u128 * (m as u128 + 4 * (1u128 << (c - 1)) * ranges(c, windows) as u128);
+        let buckets = 2 * (1u128 << (c - 1)) * ranges(c, windows) as u128;
+        let top = recode - (windows - 1) * c as usize;
+        let cost = windows as u128 * (m as u128 + buckets) - ((m as u128) >> top);
         if cost < best.1 {
             best = (c, cost);
         }
