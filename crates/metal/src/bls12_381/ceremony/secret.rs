@@ -866,8 +866,9 @@ impl BlsMetalCeremony {
         let mut at = vec![0, n / 2, n - 1];
         at.dedup();
         let mut want: Vec<Affine<G>> = at.iter().map(|&i| points[i]).collect();
-        let pick: Vec<RawFr> = at.iter().map(|&i| scalars[i]).collect();
+        let mut pick: Vec<RawFr> = at.iter().map(|&i| scalars[i]).collect();
         stage::time(stage::SPOT, || cpu_batch::<G>(&mut want, &pick));
+        pick.fill(RawFr::ZERO);
         if at.iter().zip(&want).any(|(&i, w)| affine[i] != *w) {
             return Err(wrong("a product is not the CPU ladder's"));
         }
