@@ -521,10 +521,42 @@ fn transpose8(a: &mut [V]) {
 // Block kernels: a CACHE_BLOCK of `Fr` through scratch lanes.
 // ---------------------------------------------------------------------------
 
+/// Scratch for one block, zeroed again when it drops: the lanes hold images of the vector,
+/// which in a proof is the witness's.
+pub(crate) struct Scratch(Vec<V>);
+
 /// Scratch for one block, `block / 8` vectors.
-pub(crate) fn scratch(block: usize) -> Vec<V> {
+pub(crate) fn scratch(block: usize) -> Scratch {
     // SAFETY: an all-zero bit pattern is a valid __m512i.
-    vec![unsafe { core::mem::zeroed() }; block / 8]
+    Scratch(vec![unsafe { core::mem::zeroed() }; block / 8])
+}
+
+impl core::ops::Deref for Scratch {
+    type Target = [V];
+    fn deref(&self) -> &[V] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [V] {
+        &mut self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Zero `s` so the stores survive, as `snarkrs_groth16::scrub`: volatile writes, one fence.
+fn wipe(s: &mut [V]) {
+    for x in s.iter_mut() {
+        // SAFETY: `x` is a valid, aligned, exclusive `&mut V`, and zero is a valid one.
+        unsafe { core::ptr::write_volatile(x, core::mem::zeroed()) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Passes `half = 8 .. block/2` of a DIT, consecutive layout.
@@ -865,5 +897,20 @@ mod tests {
                 assert_eq!(out[t], xs[t] - ys[t]);
             }
         }
+    }
+
+    /// A scratch drops through `wipe`, which leaves no limb set.
+    #[test]
+    fn a_wiped_scratch_is_zero() {
+        let mut s = scratch(64);
+        for x in s.iter_mut() {
+            *x = unsafe { core::mem::transmute::<[u64; 40], V>([u64::MAX; 40]) };
+        }
+        wipe(&mut s);
+        let limbs = s.iter().flatten();
+        let set = limbs
+            .flat_map(|x| unsafe { core::mem::transmute::<__m512i, [u64; 8]>(*x) })
+            .filter(|&l| l != 0);
+        assert_eq!(set.count(), 0);
     }
 }
