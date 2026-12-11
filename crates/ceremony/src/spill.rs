@@ -40,12 +40,21 @@
 //! sweep reads them through the same decoder as the input and the bytes are canonical
 //! whatever coordinates the transform works in. Every output is affine too, so the file
 //! this writes is the in-RAM path's byte for byte.
+//!
+//! The verifiers hold a block of scalars where `prepare` holds points: `ptau verify` checks
+//! a prepared block as `<raw, r> = <lagrange, fft(r)>` and `zkey verify`'s H check is the
+//! same shape, so each keeps `r` (32 bytes a point) and its NTT's twiddles (16) for the
+//! whole domain. [`scalar_ntt`] is the same split for them, forward and over the field:
+//! the scalars go to a [`ScalarFile`] as they are drawn, and the transform's output is
+//! never assembled, only handed out a piece at a time with the positions it belongs to
+//! ([`Runs`]), which is all an inner product with a mapped section needs. The sums are the
+//! same group elements, so the verdict is the in-RAM one.
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ark_ff::Field;
+use ark_ff::{Field, PrimeField};
 use rayon::prelude::*;
 
 use crate::write::Region;
@@ -140,6 +149,46 @@ impl Spill {
                 Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
                 _ => PathBuf::from("."),
             },
+        }
+    }
+}
+
+/// Blocks [`release_freed`] allocates, and the bytes of each: on macOS 27 a freed block
+/// over 2 MB goes to a cache of about 128 entries, whatever its size, so this many push
+/// every older entry out.
+#[cfg(target_vendor = "apple")]
+const FLUSH_BLOCKS: usize = 256;
+#[cfg(target_vendor = "apple")]
+const FLUSH_BLOCK_BYTES: usize = 4 << 20;
+
+/// Hand the allocator's freed blocks back to the system, where the platform keeps them.
+///
+/// macOS malloc keeps a freed block over 2 MB mapped and dirty in a cache, a gigabyte one
+/// as readily as a 3 MB one, so it stays in the footprint a limit is set against: a spilled
+/// setup at 2^25 sat 0.6 to 0.8 GB over its live set, in the lists of ranges already
+/// composed, the counting walk's vectors and a hundred of each chunk's. Nothing asks the
+/// cache to let go: `malloc_zone_pressure_relief` frees nothing of it, and
+/// `MallocLargeCache=0` is read before `main`. What does empty it is its own eviction,
+/// oldest entry first, so this frees [`FLUSH_BLOCKS`] blocks it never wrote to, which
+/// leaves the cache holding address space and no memory. About 30 ms with gigabytes to
+/// unmap, so the steps that spill call it between chunks and ranges, and nothing in RAM
+/// calls it. Elsewhere it does nothing.
+pub(crate) fn release_freed() {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut blocks: Vec<Vec<u8>> = Vec::new();
+        if blocks.try_reserve_exact(FLUSH_BLOCKS).is_err() {
+            return;
+        }
+        // Held together: one freed before the next is allocated would be the same entry
+        // each time.
+        for _ in 0..FLUSH_BLOCKS {
+            let mut block = Vec::new();
+            if block.try_reserve_exact(FLUSH_BLOCK_BYTES).is_err() {
+                break;
+            }
+            std::hint::black_box(block.as_ptr());
+            blocks.push(block);
         }
     }
 }
@@ -449,6 +498,301 @@ fn emit<S: SpillGroup>(
     Ok(())
 }
 
+/// Scalars on disk as little-endian integers of `width` bytes each, for a transform whose
+/// input is narrower than the field: 128-bit coefficients, 32-bit weights.
+pub(crate) struct ScalarFile {
+    file: Scratch,
+    width: usize,
+}
+
+impl ScalarFile {
+    /// Room for `n` scalars of `width` bytes in `dir`, refused when the disk there has not
+    /// that and `beside` bytes more, what the caller writes next to it.
+    pub(crate) fn create(
+        dir: &Path,
+        n: usize,
+        width: usize,
+        beside: u64,
+    ) -> Result<Self, CeremonyError> {
+        let file = Scratch::create(dir, (n * width) as u64 + beside)?;
+        Ok(ScalarFile { file, width })
+    }
+
+    /// `xs` as scalars `at..`. One that does not fit `width` bytes is an error, not a
+    /// truncation.
+    pub(crate) fn write<F: PrimeField>(&self, at: usize, xs: &[F]) -> Result<(), CeremonyError> {
+        let w = self.width;
+        let mut buf = vec![0u8; xs.len() * w];
+        let fits = buf
+            .par_chunks_mut(w << 10)
+            .zip(xs.par_chunks(1 << 10))
+            .all(|(b, xs)| xs.iter().zip(b.chunks_exact_mut(w)).all(|(x, b)| put(x, b)));
+        if !fits {
+            return Err(CeremonyError::BadParams(format!(
+                "a scalar for the scratch file is wider than {w} bytes"
+            )));
+        }
+        self.file.write_at((at * w) as u64, &buf)
+    }
+
+    /// Scalars `at..at + out.len()` into `out`, through `buf`.
+    fn read<F: PrimeField>(
+        &self,
+        at: usize,
+        out: &mut [F],
+        buf: &mut Vec<u8>,
+    ) -> Result<(), CeremonyError> {
+        buf.resize(out.len() * self.width, 0);
+        self.file.read_at((at * self.width) as u64, buf)?;
+        decode_scalars(buf, self.width, out)
+    }
+}
+
+/// `x` as a little-endian integer into `out`; false when it does not fit.
+fn put<F: PrimeField>(x: &F, out: &mut [u8]) -> bool {
+    let v = x.into_bigint();
+    let mut bytes = v.as_ref().iter().flat_map(|limb| limb.to_le_bytes());
+    for o in out.iter_mut() {
+        *o = bytes.next().unwrap_or(0);
+    }
+    bytes.all(|b| b == 0)
+}
+
+/// The scalars `bytes` holds, `width` each, as [`put`] wrote them.
+fn decode_scalars<F: PrimeField>(
+    bytes: &[u8],
+    width: usize,
+    out: &mut [F],
+) -> Result<(), CeremonyError> {
+    out.par_chunks_mut(1 << 10)
+        .zip(bytes.par_chunks(width << 10))
+        .try_for_each(|(out, bytes)| {
+            for (o, b) in out.iter_mut().zip(bytes.chunks_exact(width)) {
+                let mut v = F::BigInt::default();
+                for (limb, b) in v.as_mut().iter_mut().zip(b.chunks(8)) {
+                    let mut le = [0u8; 8];
+                    le[..b.len()].copy_from_slice(b);
+                    *limb = u64::from_le_bytes(le);
+                }
+                *o = F::from_bigint(v).ok_or_else(|| {
+                    CeremonyError::BadParams("a spilled scalar came back changed".into())
+                })?;
+            }
+            Ok(())
+        })
+}
+
+/// Where a piece of a spilled transform's output lies: `count` runs of `len` consecutive
+/// elements, run `t` from element `first + t stride`, in the order their scalars come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Runs {
+    pub first: usize,
+    pub len: usize,
+    pub stride: usize,
+    pub count: usize,
+}
+
+impl Runs {
+    /// The element ranges, in scalar order.
+    pub(crate) fn ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let Runs {
+            first, len, stride, ..
+        } = *self;
+        (0..self.count).map(move |t| first + t * stride..first + t * stride + len)
+    }
+
+    /// The element scalar `i` of the piece belongs to.
+    pub(crate) fn element(&self, i: usize) -> usize {
+        self.first + i / self.len * self.stride + i % self.len
+    }
+}
+
+/// The least a slab is, when the block is that long: a budget under it still gets sweeps
+/// that read and write a few kilobytes a call rather than a scalar.
+const SLAB_MIN: usize = 1 << 16;
+
+/// The least a piece is, when the block is that long: a multiexp of fewer points pays for
+/// its windows.
+const PIECE_MIN: usize = 1 << 14;
+
+/// How [`scalar_ntt`] spends `limit` bytes on a block of `n`: the scalars of a slab and of
+/// a piece, powers of two. A piece, with the `point_bytes` the caller holds beside each of
+/// its scalars, takes up to half the limit and at most `piece_max` scalars; the slab takes
+/// the rest, and at least the `sqrt(n)` a four-step split needs.
+pub(crate) fn scalar_plan<F: PrimeField>(
+    n: usize,
+    limit: u64,
+    piece_max: usize,
+    point_bytes: u64,
+) -> (usize, usize) {
+    let fr = size_of::<F>() as u64;
+    let floor = |points: u64| 1usize << points.max(1).ilog2();
+    let piece = floor(limit / 2 / (point_bytes + fr))
+        .clamp(PIECE_MIN, piece_max.max(PIECE_MIN))
+        .min(n);
+    let left = limit.saturating_sub(piece as u64 * (point_bytes + fr));
+    let least = (1usize << n.trailing_zeros().div_ceil(2)).max(SLAB_MIN.min(n));
+    (floor(left / fr).clamp(least, n.max(least)), piece)
+}
+
+/// The forward NTT of the `n` scalars `input` holds, out of core: the same four-step split
+/// as [`ifft`], with the scalar transform the in-RAM path uses for the pieces. The output
+/// is never whole anywhere. It goes to `out` in pieces of about `piece` scalars, each with
+/// the [`Runs`] its scalars belong to, which is all an inner product with a mapped section
+/// needs.
+///
+/// `root` is the primitive `n`-th root the in-RAM transform of `n` uses, and `sub` that
+/// transform for one block of a shorter power-of-two length, on state `make` builds per
+/// task. With `coset`, input `k` is first multiplied by `first inc^k`. Holds `slab` scalars
+/// and a piece ([`scalar_plan`]); the scratch in `dir` is `n` field elements.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scalar_ntt<F, T>(
+    n: usize,
+    root: F,
+    coset: Option<(F, F)>,
+    input: &ScalarFile,
+    make: impl Fn() -> T + Sync + Send,
+    sub: impl Fn(&mut T, &mut [F]) + Sync + Send,
+    slab: usize,
+    piece: usize,
+    dir: &Path,
+    mut out: impl FnMut(Runs, &[F]) -> Result<(), CeremonyError>,
+) -> Result<(), CeremonyError>
+where
+    F: PrimeField,
+{
+    let fb = size_of::<F::BigInt>();
+    let (n1, n2) = shape(n, slab).ok_or_else(|| {
+        CeremonyError::BadParams(format!(
+            "a scalar NTT of 2^{} points cannot be split into slabs of {slab}",
+            n.trailing_zeros()
+        ))
+    })?;
+    let z = Scratch::create(dir, (n * fb) as u64)?;
+    let each = |a: &mut [F], len: usize| {
+        if len > 1 {
+            a.par_chunks_mut(len)
+                .for_each_init(&make, |state, block| sub(state, block));
+        }
+    };
+
+    // Sweep 1: the columns, `b` at a time, out to `z` transposed. Column `j` of the slab
+    // is `cols[j n2..(j + 1) n2]`, input `(c0 + j) + n1 k2` at its `k2`.
+    {
+        let b = (slab / n2).clamp(1, n1);
+        let mut cols = vec![F::zero(); b * n2];
+        let rows_per_read = (STEP_BYTES / (b * fb)).clamp(1, n2);
+        let mut rows = vec![F::zero(); rows_per_read * b];
+        let (mut bytes, mut buf) = (Vec::new(), vec![0u8; rows_per_read.min(n2) * b * fb]);
+        let step = coset.map(|(_, inc)| inc.pow([n1 as u64]));
+        for c0 in (0..n1).step_by(b) {
+            for k0 in (0..n2).step_by(rows_per_read) {
+                let m = rows_per_read.min(n2 - k0);
+                if b == n1 {
+                    input.read(n1 * k0, &mut rows[..m * b], &mut bytes)?;
+                } else {
+                    for i in 0..m {
+                        let row = &mut rows[i * b..(i + 1) * b];
+                        input.read(c0 + n1 * (k0 + i), row, &mut bytes)?;
+                    }
+                }
+                let rows = &rows;
+                cols.par_chunks_mut(n2).enumerate().for_each(|(j, col)| {
+                    for i in 0..m {
+                        col[k0 + i] = rows[i * b + j];
+                    }
+                });
+            }
+            cols.par_chunks_mut(n2).enumerate().for_each(|(j, col)| {
+                let k1 = (c0 + j) as u64;
+                if let (Some((first, inc)), Some(step)) = (coset, step) {
+                    let mut t = first * inc.pow([k1]);
+                    for x in col.iter_mut() {
+                        *x *= t;
+                        t *= step;
+                    }
+                }
+            });
+            each(&mut cols, n2);
+            cols.par_chunks_mut(n2).enumerate().for_each(|(j, col)| {
+                let k1 = (c0 + j) as u64;
+                if k1 != 0 {
+                    let w = root.pow([k1]);
+                    let mut t = F::one();
+                    for x in col.iter_mut() {
+                        *x *= t;
+                        t *= w;
+                    }
+                }
+            });
+            // Row `j2` of the slab is the `j2`-th scalar of every column, `b` of them.
+            for t0 in (0..n2).step_by(rows_per_read) {
+                let m = rows_per_read.min(n2 - t0);
+                let cols = &cols;
+                buf[..m * b * fb]
+                    .par_chunks_mut(b * fb)
+                    .enumerate()
+                    .for_each(|(i, bytes)| {
+                        for (j, o) in bytes.chunks_exact_mut(fb).enumerate() {
+                            put(&cols[j * n2 + t0 + i], o);
+                        }
+                    });
+                if b == n1 {
+                    z.write_at((t0 * n1 * fb) as u64, &buf[..m * b * fb])?;
+                } else {
+                    for i in 0..m {
+                        let at = ((t0 + i) * n1 + c0) * fb;
+                        z.write_at(at as u64, &buf[i * b * fb..][..b * fb])?;
+                    }
+                }
+            }
+        }
+    }
+
+    // Sweep 2: the rows, `r` at a time, contiguous in `z`. Scalar `j1` of row `j2` is
+    // output `j2 + n2 j1`, so a piece is `r` consecutive outputs for each of some `j1`.
+    let r = (slab / n1).clamp(1, n2);
+    let mut rows = vec![F::zero(); r * n1];
+    let per_read = (STEP_BYTES / fb).clamp(1, r * n1);
+    let mut buf = vec![0u8; per_read * fb];
+    // A run longer than a piece goes out in parts of a piece each.
+    let len = r.min(piece.max(1));
+    let runs_per_piece = (piece / len).clamp(1, n1);
+    let mut held = vec![F::zero(); runs_per_piece * len];
+    for r0 in (0..n2).step_by(r) {
+        for k0 in (0..r * n1).step_by(per_read) {
+            let m = per_read.min(r * n1 - k0);
+            let bytes = &mut buf[..m * fb];
+            z.read_at(((r0 * n1 + k0) * fb) as u64, bytes)?;
+            decode_scalars(bytes, fb, &mut rows[k0..k0 + m])?;
+        }
+        each(&mut rows, n1);
+        for i0 in (0..r).step_by(len) {
+            let len = len.min(r - i0);
+            for j0 in (0..n1).step_by(runs_per_piece) {
+                let count = runs_per_piece.min(n1 - j0);
+                let rows = &rows;
+                held[..count * len]
+                    .par_chunks_mut(len)
+                    .enumerate()
+                    .for_each(|(t, run)| {
+                        for (i, o) in run.iter_mut().enumerate() {
+                            *o = rows[(i0 + i) * n1 + j0 + t];
+                        }
+                    });
+                let runs = Runs {
+                    first: r0 + i0 + n2 * j0,
+                    len,
+                    stride: n2,
+                    count,
+                };
+                out(runs, &held[..count * len])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,5 +817,120 @@ mod tests {
         assert_eq!(RamPolicy::parse("lots"), None);
         assert_eq!(RamPolicy::Off.limit(), None);
         assert_eq!(RamPolicy::Limit(5).limit(), Some(5));
+    }
+
+    /// The spilled scalar transform against the in-RAM one on both curves' roots, at slabs
+    /// from the least a split allows (a column a slab, a row a piece) to the whole block,
+    /// with and without the H check's coset, 128-bit inputs in 16 bytes.
+    #[test]
+    fn scalar_ntt_is_the_in_ram_transform() {
+        use crate::CeremonyCurve;
+        use ark_ff::{One, Zero};
+        use snarkrs_field::bls12_381::Bls12_381;
+        use snarkrs_field::{Bn254, DomainOf};
+
+        fn case<C: CeremonyCurve>(bits: u32, slab: usize, piece: usize, coset: bool) {
+            let n = 1usize << bits;
+            let dir = std::env::temp_dir();
+            let domain = DomainOf::<C>::new(n).unwrap();
+            let x: Vec<C::ScalarField> = (0..n as u128)
+                .map(|i| C::ScalarField::from((i * i + 3) << 90 | i))
+                .collect();
+            let coset = coset.then(|| {
+                let inc = DomainOf::<C>::new(2 * n).unwrap().group_gen();
+                (-C::ScalarField::from(2u64), inc)
+            });
+            let mut want = x.clone();
+            if let Some((first, inc)) = coset {
+                let mut t = first;
+                for c in want.iter_mut() {
+                    *c *= t;
+                    t *= inc;
+                }
+            }
+            C::ntt_forward(&C::new_ntt(), &domain, &mut want);
+
+            let file = ScalarFile::create(&dir, n, 16, 0).unwrap();
+            for (k, part) in x.chunks(37).enumerate() {
+                file.write(37 * k, part).unwrap();
+            }
+            let mut got = vec![C::ScalarField::zero(); n];
+            let mut seen = 0;
+            scalar_ntt(
+                n,
+                domain.group_gen(),
+                coset,
+                &file,
+                C::new_ntt,
+                |ntt, a| C::ntt_forward(ntt, &DomainOf::<C>::new(a.len()).unwrap(), a),
+                slab,
+                piece,
+                &dir,
+                |runs, s| {
+                    assert_eq!(s.len(), runs.len * runs.count);
+                    assert!(s.len() <= piece.max(1) || runs.count == 1);
+                    for (i, v) in runs.ranges().flatten().zip(s) {
+                        assert!(got[i].is_zero());
+                        got[i] = *v + C::ScalarField::one();
+                    }
+                    for i in [0, s.len() / 2, s.len() - 1] {
+                        assert_eq!(got[runs.element(i)], s[i] + C::ScalarField::one());
+                    }
+                    seen += s.len();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, n);
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(*g, *w + C::ScalarField::one(), "2^{bits} slab {slab}");
+            }
+        }
+
+        for bits in [1u32, 2, 7, 10] {
+            let n = 1usize << bits;
+            let least = 1usize << bits.div_ceil(2);
+            for slab in [least, 2 * least, n] {
+                for piece in [1, 5, 64, 4 * n] {
+                    case::<Bn254>(bits, slab.min(n), piece, bits % 2 == 0);
+                    case::<Bls12_381>(bits, slab.min(n), piece, bits % 2 == 1);
+                }
+            }
+        }
+        // A scalar wider than the file's records is refused, not cut.
+        let file = ScalarFile::create(&std::env::temp_dir(), 1, 4, 0).unwrap();
+        let wide = snarkrs_field::Fr::from(1u64 << 32);
+        assert!(file.write(0, &[wide]).is_err());
+        assert!(file.write(0, &[wide - wide]).is_ok());
+    }
+
+    #[test]
+    fn scalar_plan_keeps_a_piece_and_a_slab_inside_the_limit() {
+        type F = snarkrs_field::Fr;
+        // 1 GiB on a 2^25 block with 320-byte points: the 2^19 piece asked for (176 MiB)
+        // and a 2^24 slab (512 MiB).
+        assert_eq!(
+            scalar_plan::<F>(1 << 25, 1 << 30, 1 << 19, 320),
+            (1 << 24, 1 << 19)
+        );
+        // 64 MiB: half of it buys a 2^16 piece (23 MiB), the rest a 2^20 slab (32 MiB).
+        assert_eq!(
+            scalar_plan::<F>(1 << 21, 64 << 20, 1 << 20, 320),
+            (1 << 20, 1 << 16)
+        );
+        // No limit to speak of: the floors, and never more than the block.
+        assert_eq!(
+            scalar_plan::<F>(1 << 25, 1, 1 << 19, 320),
+            (1 << 16, 1 << 14)
+        );
+        assert_eq!(
+            scalar_plan::<F>(1 << 28, 1, 1 << 19, 320),
+            (1 << 16, 1 << 14)
+        );
+        assert_eq!(
+            scalar_plan::<F>(1 << 10, 1, 1 << 19, 320),
+            (1 << 10, 1 << 10)
+        );
+        assert_eq!(scalar_plan::<F>(1, 1 << 40, 1 << 19, 320), (1, 1));
     }
 }

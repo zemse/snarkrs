@@ -144,3 +144,71 @@ fn a_limit_too_small_to_split_is_an_error() {
     assert_no_scratch(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `powersoftau verify` of a prepared file with every block's scalars through the scratch
+/// file, at slabs from a block's square root up, against the in-RAM check on both curves:
+/// both accept the file, and both reject one with two points of a Lagrange block
+/// exchanged, at the same block.
+#[test]
+fn spilled_verify_of_a_prepared_file_is_the_in_ram_verdict() {
+    fn case<C: CeremonyCurve>(dir: &Path, power: u32) {
+        let f = |name: &str| dir.join(format!("{}_{power}_{name}.ptau", C::SG1));
+        phase1::ptau_new_of::<C>(power, &f("new")).unwrap();
+        phase1::beacon_of::<C>(
+            &f("new"),
+            &f("in"),
+            Some("final beacon"),
+            &beacon_bytes(),
+            10,
+            C::cpu_key_scale(),
+        )
+        .unwrap();
+        prepare_phase2_with::<C>(&f("in"), &f("good"), C::cpu_group_fft(), &Spill::off()).unwrap();
+        let want = phase1::verify_spill_of::<C>(&f("good"), &Spill::off()).unwrap();
+        assert!(want.prepared);
+
+        // Sections 12 to 15 hold their blocks back to back, block `p` from element
+        // `2^p - 1`; exchange two points of each section's block of 2^(power - 1).
+        let bytes = std::fs::read(f("good")).unwrap();
+        let file = snarkrs_formats::binfile::BinFile::open(&f("good"), b"ptau", 1).unwrap();
+        let bad: Vec<(u32, Vec<u8>)> = [(12u32, C::SG1), (13, C::SG2), (14, C::SG1), (15, C::SG1)]
+            .into_iter()
+            .map(|(id, sg)| {
+                let body = file.unique_section(id).unwrap();
+                let at = body.as_ptr() as usize - file.bytes().as_ptr() as usize;
+                let block = at + ((1usize << (power - 1)) - 1) * sg;
+                let (i, j) = (block + sg, block + 5 * sg);
+                let mut out = bytes.clone();
+                out.copy_within(j..j + sg, i);
+                out[j..j + sg].copy_from_slice(&bytes[i..i + sg]);
+                (id, out)
+            })
+            .collect();
+
+        for kib in [0u64, 1, 16] {
+            let spill = limit(kib << 10);
+            let got = phase1::verify_spill_of::<C>(&f("good"), &spill).unwrap();
+            assert_eq!(got.contribution_hashes, want.contribution_hashes);
+            assert_eq!(got.next_challenge_checked, want.next_challenge_checked);
+            for (id, changed) in &bad {
+                std::fs::write(f("bad"), changed).unwrap();
+                let ram = phase1::verify_spill_of::<C>(&f("bad"), &Spill::off())
+                    .expect_err("a changed Lagrange block")
+                    .to_string();
+                let spilled = phase1::verify_spill_of::<C>(&f("bad"), &spill)
+                    .expect_err("a changed Lagrange block")
+                    .to_string();
+                let block = format!("section {id} does not match the powers of tau at 2^");
+                assert!(ram.contains(&block), "{ram}");
+                assert_eq!(spilled, ram, "section {id}, limit {kib} KiB");
+            }
+        }
+    }
+    let dir = tmp_dir("verify");
+    case::<Bn254>(&dir, 7);
+    case::<Bn254>(&dir, 10);
+    case::<Bls12_381>(&dir, 6);
+    case::<Bls12_381>(&dir, 9);
+    assert_no_scratch(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}

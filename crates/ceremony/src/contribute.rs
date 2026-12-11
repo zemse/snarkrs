@@ -34,7 +34,7 @@ use crate::setup::{
     Combined, Prepared, SetupSink, S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC,
     S_MPC_PARAMS, S_PROTOCOL, ZKEY_MAGIC, ZKEY_MAX_VERSION, ZKEY_SECTIONS, ZKEY_VERSION,
 };
-use crate::spill::Spill;
+use crate::spill::{self, RamPolicy, Spill};
 use crate::transcript::{
     self, create_delta_key_of, hash_to_g2_of, same_ratio_of, CeremonyRng, Digest, Transcript,
 };
@@ -70,14 +70,24 @@ const CHECK_CHUNK_LOW: usize = 1 << 19;
 const CHECK_POINT_BYTES: u64 = 320;
 
 /// The H check's chunk under `limit`: [`CHECK_CHUNK`] when its chunk, the scalars and the
-/// twiddles (48 bytes a domain point) fit, else [`CHECK_CHUNK_LOW`].
-fn h_check_chunk(limit: Option<u64>, domain_size: usize) -> usize {
-    let need = domain_size as u64 * 48 + CHECK_CHUNK as u64 * CHECK_POINT_BYTES;
-    if limit.is_none_or(|l| need <= l) {
-        CHECK_CHUNK
-    } else {
-        CHECK_CHUNK_LOW
+/// twiddles (48 bytes a domain point) fit, else [`CHECK_CHUNK_LOW`]. When the scalars and
+/// twiddles do not fit beside that either, a chunk the limit holds and the scalars the
+/// transform may hold at a time ([`spill::scalar_plan`]), the rest going through a scratch
+/// file.
+fn h_check_chunk<F: PrimeField>(limit: Option<u64>, domain_size: usize) -> (usize, Option<usize>) {
+    let scalars = domain_size as u64 * 48;
+    let Some(limit) = limit else {
+        return (CHECK_CHUNK, None);
+    };
+    if scalars + CHECK_CHUNK as u64 * CHECK_POINT_BYTES <= limit {
+        return (CHECK_CHUNK, None);
     }
+    if scalars + CHECK_CHUNK_LOW as u64 * CHECK_POINT_BYTES <= limit {
+        return (CHECK_CHUNK_LOW, None);
+    }
+    let (slab, chunk) =
+        spill::scalar_plan::<F>(domain_size, limit, CHECK_CHUNK_LOW, CHECK_POINT_BYTES);
+    (chunk, Some(slab))
 }
 
 /// [`ZkeyContributionOf`] on BN254.
@@ -687,6 +697,7 @@ pub fn verify_from_init_with_of<C: CeremonyCurve>(
         }
     }
 
+    let spill = Spill::from_env();
     let at = Instant::now();
     check_l_section::<C>(
         init.unique_section(S_C)?,
@@ -705,7 +716,8 @@ pub fn verify_from_init_with_of<C: CeremonyCurve>(
         &init_header.delta_g2,
         &mut rng,
         msm,
-        CHECK_CHUNK,
+        h_check_chunk::<C::ScalarField>(spill.policy.limit(), domain_size),
+        &spill.dir_for(final_zkey),
     )?;
 
     Ok(ZkeyVerifyReport {
@@ -894,11 +906,21 @@ pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
         b2: None,
         combined: None,
     });
+    // The random check's scalars, 32 bytes a signal, are held for all of setup, so its
+    // lists get what the limit leaves beside them.
+    let held = combine.as_ref().map_or(0, |(r, _)| size_of_val(&r[..]));
+    let setup_spill = Spill {
+        policy: match spill.policy.limit() {
+            Some(limit) => RamPolicy::Limit(limit.saturating_sub(held as u64)),
+            None => RamPolicy::Off,
+        },
+        dir: spill.dir.clone(),
+    };
     let report = setup.run(
         &mut sink,
         setup_msm,
         combine.as_ref().map(|(r, _)| &r[..]),
-        spill,
+        &setup_spill,
         &spill.dir_for(final_zkey),
     )?;
     let Recompute {
@@ -937,6 +959,11 @@ pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
         verdict?;
     }
     l.finish()?.check(&header.delta_g2, &init_header.delta_g2)?;
+    // The random check's scalars are done with, and the H check's are as large.
+    drop(combine);
+    if setup_spill.policy != RamPolicy::Off && held > 0 {
+        spill::release_freed();
+    }
     let at = Instant::now();
     check_h_section::<C>(
         ptau,
@@ -946,7 +973,8 @@ pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
         &init_header.delta_g2,
         &mut rng,
         check_msm,
-        h_check_chunk(spill.policy.limit(), domain_size),
+        h_check_chunk::<C::ScalarField>(spill.policy.limit(), domain_size),
+        &spill.dir_for(final_zkey),
     )?;
 
     let mut phases = report.phases;
@@ -1648,12 +1676,15 @@ fn in_group<C: CeremonyCurve>(
 ) -> Result<(), CeremonyError> {
     match C::first_unsafe_g1(points) {
         None => Ok(()),
-        Some(i) => Err(fail(format!(
-            "{what} section does not match: point {} is off the curve or outside the order-r \
-             subgroup",
-            at + i
-        ))),
+        Some(i) => Err(unsafe_point(what, at + i)),
     }
+}
+
+fn unsafe_point(what: &str, index: usize) -> CeremonyError {
+    fail(format!(
+        "{what} section does not match: point {index} is off the curve or outside the order-r \
+         subgroup"
+    ))
 }
 
 /// `n` of the L check's scalars. 32 bits each, as snarkjs uses (`getRandomBytes(4*n)`):
@@ -1736,6 +1767,11 @@ impl<C: CeremonyCurve> RatioSums<C> {
 /// entry header. The point it decodes there is multiplied by the zero coefficient and
 /// vanishes. We drop the term instead of reproducing the read: the sum is the same, and
 /// unlike `hashHPoints` no hash is defined by the bytes.
+///
+/// `chunk` is the points a multiexp takes, and with `slab` the scalars never sit in RAM
+/// whole: they go to a scratch file in `dir` as they are drawn and through
+/// [`spill::scalar_ntt`], `slab` of them at a time. Both sums are the same points either
+/// way.
 #[allow(clippy::too_many_arguments)]
 fn check_h_section<C: CeremonyCurve>(
     ptau_path: &Path,
@@ -1745,7 +1781,8 @@ fn check_h_section<C: CeremonyCurve>(
     init_delta_g2: &C::G2Affine,
     rng: &mut CeremonyRng,
     msm: &C::Msm<'_>,
-    chunk: usize,
+    (chunk, slab): (usize, Option<usize>),
+    dir: &Path,
 ) -> Result<(), CeremonyError> {
     let sg1 = C::SG1;
     let ptau = PtauOf::<C>::open(ptau_path)?;
@@ -1755,26 +1792,13 @@ fn check_h_section<C: CeremonyCurve>(
             have: ptau.power(),
         });
     }
-    // Below 2^128 rather than uniform in Fr, as the random check's scalars are: a section
-    // that differs from the right one makes `r1 - r2` a nonzero linear form in the
-    // coefficients, which one drawn this way zeroes with probability at most 2^-128. Half
-    // the bits halve the multiexp against the ptau, whose upper windows are then empty;
-    // the transformed side is full width either way. Where the curve sets a bound under
-    // 2^128 ([`CeremonyCurve::H_COEFF_BOUND`], 2^127.4 on BLS12-381) they are uniform below
-    // that and the probability is one over it.
-    let mut coeffs = h_coefficients::<C>(rng, domain_size);
-    coeffs[domain_size - 1] = C::ScalarField::zero();
-
     let n = domain_size - 1;
     let hi = ptau.section_elements(crate::ptau::S_TAU_G1, sg1, domain_size, n)?;
     let lo = ptau.section_elements(crate::ptau::S_TAU_G1, sg1, 0, n)?;
-    let mut r1 = C::G1::zero();
-    for (k, ((hi, lo), coeffs)) in hi
-        .chunks(chunk * sg1)
-        .zip(lo.chunks(chunk * sg1))
-        .zip(coeffs[..n].chunks(chunk))
-        .enumerate()
-    {
+    // `sum (tauG1[i + n] - tauG1[i]) coeffs[i - at]` over the coefficients from `at`.
+    let tau_sum = |at: usize, coeffs: &[C::ScalarField]| -> Result<C::G1, CeremonyError> {
+        let to = at + coeffs.len();
+        let (hi, lo) = (&hi[at * sg1..to * sg1], &lo[at * sg1..to * sg1]);
         let (hi, lo) = (decode_g1::<C>(hi)?, decode_g1::<C>(lo)?);
         let diff = crate::setup::g1_differences::<C>(&hi, &lo);
         // Under a bound the multiexp takes these with no check of its own, and its
@@ -1785,15 +1809,14 @@ fn check_h_section<C: CeremonyCurve>(
                     crate::ptau::S_TAU_G1,
                     format!(
                         "tauG1 powers {0} and {1} are not both on the curve",
-                        k * chunk + i,
-                        k * chunk + i + domain_size
+                        at + i,
+                        at + i + domain_size
                     ),
                 ));
             }
         }
-        r1 += C::msm_g1(msm, &diff, coeffs)?;
-    }
-
+        Ok(C::msm_g1(msm, &diff, coeffs)?)
+    };
     // `Fr.w[power+1]`: a primitive `2n`-th root, so `inc^i` walks the odd coset the H
     // bases live on. The `power >= Fr.s` branch snarkjs also has is unreachable here,
     // because a domain above 2^28 has no `Domain` to build in the first place.
@@ -1802,20 +1825,91 @@ fn check_h_section<C: CeremonyCurve>(
     let double = DomainOf::<C>::new(domain_size * 2)
         .map_err(|_| CeremonyError::CircuitTooBig(domain.log_size() + 1))?;
     let first = -C::ScalarField::from(2u64);
-    let shifted = C::coset_ntt(&domain, first, double.group_gen(), coeffs);
-
     if h_body.len() != sg1 * domain_size {
         return Err(fail("invalid H section size"));
     }
+
+    // Below 2^128 rather than uniform in Fr, as the random check's scalars are: a section
+    // that differs from the right one makes `r1 - r2` a nonzero linear form in the
+    // coefficients, which one drawn this way zeroes with probability at most 2^-128. Half
+    // the bits halve the multiexp against the ptau, whose upper windows are then empty;
+    // the transformed side is full width either way. Where the curve sets a bound under
+    // 2^128 ([`CeremonyCurve::H_COEFF_BOUND`], 2^127.4 on BLS12-381) they are uniform below
+    // that and the probability is one over it.
+    let mut r1 = C::G1::zero();
     let mut r2 = C::G1::zero();
-    for (k, (h, s)) in h_body
-        .chunks(chunk * sg1)
-        .zip(shifted.chunks(chunk))
-        .enumerate()
-    {
-        let h = decode_g1::<C>(h)?;
-        in_group::<C>(&h, "H", k * chunk)?;
-        r2 += C::msm_g1_in_subgroup(msm, &h, s)?;
+    if let Some(slab) = slab {
+        // 16 bytes hold a coefficient under either bound.
+        let fr = size_of::<<C::ScalarField as PrimeField>::BigInt>();
+        let file = spill::ScalarFile::create(dir, domain_size, 16, (domain_size * fr) as u64)?;
+        for at in (0..domain_size).step_by(chunk) {
+            let m = chunk.min(domain_size - at);
+            let mut coeffs = h_coefficients::<C>(rng, m);
+            if at + m == domain_size {
+                coeffs[m - 1] = C::ScalarField::zero();
+            }
+            file.write(at, &coeffs)?;
+            r1 += tau_sum(at, &coeffs[..m.min(n - at)])?;
+            drop(coeffs);
+            spill::release_freed();
+        }
+        spill::scalar_ntt(
+            domain_size,
+            domain.group_gen(),
+            Some((first, double.group_gen())),
+            &file,
+            C::new_ntt,
+            // A length a domain of `domain_size` divides into has a domain of its own.
+            |ntt, a| {
+                if let Ok(d) = DomainOf::<C>::new(a.len()) {
+                    C::ntt_forward(ntt, &d, a)
+                }
+            },
+            slab,
+            chunk,
+            dir,
+            |runs, s| {
+                let mut bytes = Vec::with_capacity(s.len() * sg1);
+                for r in runs.ranges() {
+                    bytes.extend_from_slice(&h_body[r.start * sg1..r.end * sg1]);
+                }
+                let h = decode_g1::<C>(&bytes)?;
+                drop(bytes);
+                if let Some(i) = C::first_unsafe_g1(&h) {
+                    return Err(unsafe_point("H", runs.element(i)));
+                }
+                r2 += C::msm_g1_in_subgroup(msm, &h, s)?;
+                drop(h);
+                spill::release_freed();
+                Ok(())
+            },
+        )?;
+    } else {
+        // Under a limit that asked for the smaller chunk, what the draw and each stage
+        // freed leaves the footprint before the next stage's comes in.
+        let release = || {
+            if chunk < CHECK_CHUNK {
+                spill::release_freed();
+            }
+        };
+        let mut coeffs = h_coefficients::<C>(rng, domain_size);
+        coeffs[domain_size - 1] = C::ScalarField::zero();
+        release();
+        for (k, coeffs) in coeffs[..n].chunks(chunk).enumerate() {
+            r1 += tau_sum(k * chunk, coeffs)?;
+        }
+        release();
+        let shifted = C::coset_ntt(&domain, first, double.group_gen(), coeffs);
+        release();
+        for (k, (h, s)) in h_body
+            .chunks(chunk * sg1)
+            .zip(shifted.chunks(chunk))
+            .enumerate()
+        {
+            let h = decode_g1::<C>(h)?;
+            in_group::<C>(&h, "H", k * chunk)?;
+            r2 += C::msm_g1_in_subgroup(msm, &h, s)?;
+        }
     }
     if !same_ratio_of::<C>(
         &r1.into_affine(),

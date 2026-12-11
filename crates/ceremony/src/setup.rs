@@ -350,8 +350,9 @@ impl<C: CeremonyCurve> Prepared<C> {
         if let Some(scalars) = combine {
             // csHash still covers sections 5 to 7, hashed as the sink supplies them, each
             // after its slot count as `point_section` would send it.
+            let spilled = matches!(terms, Terms::Spilled(_));
             let (sums, supplied) = rayon::join(
-                || combine_sections(r1cs, &bases, scalars, n_public, msm),
+                || combine_sections(r1cs, &bases, scalars, n_public, msm, spilled),
                 || -> Result<(), CeremonyError> {
                     // One slot per signal, as `Accumulators` would hold them.
                     for id in [S_A, S_B1, S_B2] {
@@ -381,7 +382,12 @@ impl<C: CeremonyCurve> Prepared<C> {
             phases.lap("B2");
         }
         let n_coefs = terms.n_coefs();
+        let spilled = matches!(terms, Terms::Spilled(_));
         drop(terms);
+        if spilled {
+            // The last range and chunk, for whatever the caller holds next.
+            crate::spill::release_freed();
+        }
 
         let cs_hash = cs.finish().finalize();
         phases.lap("csHash");
@@ -592,6 +598,11 @@ where
         emitted?;
         done = Some(next?);
         from = to;
+        // The chunk before this one is freed, and under a limit what the allocator would
+        // keep of it counts.
+        if slots.spilled() {
+            crate::spill::release_freed();
+        }
     }
     if let Some(points) = done {
         emit(sink, cs, points)?;
@@ -1003,7 +1014,8 @@ impl TermCounts {
 
     /// `None` when the lists fit `limit` in RAM, with [`WORKING_BYTES`] beside them; else
     /// the bytes one range of one list may take, which is what is left of `limit` once the
-    /// per-signal counts and the working set are paid for.
+    /// working set is paid for. The per-signal counts are not: they are dropped once the
+    /// ranges are planned ([`TermCounts::spill`]).
     fn range_budget(&self, limit: Option<u64>, ab: bool) -> Option<u64> {
         let limit = limit?;
         let lists = [&self.a, &self.b, &self.ic_c];
@@ -1012,12 +1024,7 @@ impl TermCounts {
         if in_ram + WORKING_BYTES <= limit {
             return None;
         }
-        let counts: u64 = lists.iter().map(|c| c.len() as u64 * 4).sum();
-        Some(
-            limit
-                .saturating_sub(counts + WORKING_BYTES)
-                .max(MIN_RANGE_BYTES),
-        )
+        Some(limit.saturating_sub(WORKING_BYTES).max(MIN_RANGE_BYTES))
     }
 
     /// The second walk for a run whose lists do not fit: each term goes to the bucket of
@@ -1080,6 +1087,10 @@ impl TermCounts {
             }
         }
         let file = Scratch::create(dir, at + output)?;
+        // The buckets are sized, and a load counts its own range again, so the per-signal
+        // counts (12 bytes a signal) end here.
+        drop(counts);
+        crate::spill::release_freed();
 
         // Bucket of a signal: one lookup per grain, from each list's first range on.
         let index: [(usize, Vec<u32>); 3] = std::array::from_fn(|k| {
@@ -1108,7 +1119,6 @@ impl TermCounts {
         })?;
         out.finish()?;
         Ok(SpilledTerms {
-            counts,
             buckets,
             file,
             n_coefs,
@@ -1322,6 +1332,11 @@ impl Section<'_> {
         self.slots.len()
     }
 
+    /// Whether the list is in the scratch file, which is a run under a limit.
+    fn spilled(&self) -> bool {
+        matches!(self.terms, Terms::Spilled(_))
+    }
+
     /// The end of the chunk that starts at `from`: [`SECTION_CHUNK`] slots on, or the end
     /// of the range `from` is in, so a chunk never needs two.
     fn chunk_end(&self, from: usize) -> usize {
@@ -1360,6 +1375,9 @@ impl Section<'_> {
             .is_some_and(|(r, _)| r.start <= at.start && at.end <= r.end)
         {
             *held = None;
+            // The range before, and whatever the stages since freed, leave the footprint
+            // before this one comes in.
+            crate::spill::release_freed();
             let bucket = sp.bucket(self.list, at.start);
             *held = Some((bucket.slots.clone(), sp.load(self.list, bucket)?));
         }
@@ -1382,12 +1400,12 @@ struct Bucket {
 ///
 /// A bucket holds its terms in walk order and the tail goes last on load, so each slot's
 /// terms come out in the order the in-RAM fill puts them, and every point and byte after
-/// is the same. What this costs is the lists written once and read once (B's twice, for B1
-/// and B2), sequentially; another walk of the r1cs per range instead would read the whole
-/// r1cs each time, which on the machines this is for is not in the page cache.
+/// is the same. What this costs is the lists written once and read twice (B's four times,
+/// for B1 and B2), sequentially: a load first counts its range's terms per signal, so the
+/// fill walk's counts, 12 bytes a signal, need not outlive the walk. Another walk of the
+/// r1cs per range instead would read the whole r1cs each time, which on the machines this
+/// is for is not in the page cache.
 struct SpilledTerms {
-    /// Terms per signal, the tail included, by [`List`].
-    counts: [Vec<u32>; 3],
     buckets: [Vec<Bucket>; 3],
     file: Scratch,
     n_coefs: usize,
@@ -1402,14 +1420,61 @@ impl SpilledTerms {
         &buckets[buckets.partition_point(|b| b.slots.end <= slot)]
     }
 
-    /// `bucket`'s slots, read back and placed.
+    /// `bucket`'s slots, read back and placed: one pass over its records for the terms each
+    /// signal has, which the fill walk's counts are not kept for, and one to place them.
     fn load(&self, list: List, bucket: &Bucket) -> Result<Slots, CeremonyError> {
         let lo = bucket.slots.start;
-        let mut cursor = self.counts[list as usize][bucket.slots.clone()].to_vec();
-        cursor.push(0);
-        let mut terms = vec![PointTerm::EMPTY; counts_to_starts(&mut cursor)];
         let corrupt = || CeremonyError::BadParams("a spilled term list came back changed".into());
+        let tail = if list == List::B {
+            lo..lo
+        } else {
+            lo..bucket.slots.end.min(self.n_public + 1).max(lo)
+        };
+        let mut cursor = vec![0u32; bucket.slots.len() + 1];
+        for s in tail.clone() {
+            cursor[s - lo] = 1;
+        }
         let mut buf = vec![0u8; LOAD_STEP.min(bucket.records as usize * BUCKET_RECORD)];
+        self.records(bucket, &mut buf, |r| {
+            let n = cursor
+                .get_mut((word(r, 0) as usize).wrapping_sub(lo))
+                .ok_or_else(corrupt)?;
+            *n += 1;
+            Ok(())
+        })?;
+        let mut terms = vec![PointTerm::EMPTY; counts_to_starts(&mut cursor)];
+        self.records(bucket, &mut buf, |r| {
+            let s = (word(r, 0) as usize)
+                .checked_sub(lo)
+                .filter(|&s| s < cursor.len() - 1 && cursor[s] < cursor[s + 1])
+                .ok_or_else(corrupt)?;
+            let term = PointTerm {
+                word: word(r, 1),
+                coef: [word(r, 2), word(r, 3)],
+            };
+            terms[cursor[s] as usize] = term;
+            cursor[s] += 1;
+            Ok(())
+        })?;
+        drop(buf);
+        for s in tail {
+            for (l, term) in tail_terms(self.n_constraints, s) {
+                if l == list {
+                    put(&mut terms, &mut cursor, s - lo, term);
+                }
+            }
+        }
+        Ok(slots(cursor, terms))
+    }
+
+    /// Every record of `bucket` to `f`, in the order the fill walk wrote them, read through
+    /// `buf`.
+    fn records(
+        &self,
+        bucket: &Bucket,
+        buf: &mut [u8],
+        mut f: impl FnMut(&[u8; BUCKET_RECORD]) -> Result<(), CeremonyError>,
+    ) -> Result<(), CeremonyError> {
         let mut done = 0u64;
         while done < bucket.records {
             let n = ((bucket.records - done) as usize).min(buf.len() / BUCKET_RECORD);
@@ -1417,33 +1482,17 @@ impl SpilledTerms {
             self.file
                 .read_at(bucket.at + done * BUCKET_RECORD as u64, bytes)?;
             for r in bytes.as_chunks::<BUCKET_RECORD>().0 {
-                let word = |i: usize| {
-                    u32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]])
-                };
-                let s = (word(0) as usize)
-                    .checked_sub(lo)
-                    .filter(|&s| s < cursor.len() - 1 && cursor[s] < cursor[s + 1])
-                    .ok_or_else(corrupt)?;
-                let term = PointTerm {
-                    word: word(1),
-                    coef: [word(2), word(3)],
-                };
-                terms[cursor[s] as usize] = term;
-                cursor[s] += 1;
+                f(r)?;
             }
             done += n as u64;
         }
-        if list != List::B {
-            for s in lo..bucket.slots.end.min(self.n_public + 1) {
-                for (l, term) in tail_terms(self.n_constraints, s) {
-                    if l == list {
-                        put(&mut terms, &mut cursor, s - lo, term);
-                    }
-                }
-            }
-        }
-        Ok(slots(cursor, terms))
+        Ok(())
     }
+}
+
+/// Word `i` of a bucket record.
+fn word(r: &[u8; BUCKET_RECORD], i: usize) -> u32 {
+    u32::from_le_bytes([r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]])
 }
 
 /// The fill walk's side of [`SpilledTerms`]: a buffer per bucket, appended to the bucket's
@@ -1681,7 +1730,10 @@ pub fn compose_points_g2<C: CeremonyCurve>(
 /// Bases per MSM in [`combine_sections`]: 2^21 decoded G2 points is 285 MB.
 const COMBINE_CHUNK: usize = 1 << 21;
 
-/// Constraints per rayon task in [`lagrange_scalars`].
+/// [`COMBINE_CHUNK`] for a run under a limit its lists did not fit: 71 MB of G2.
+const COMBINE_CHUNK_LOW: usize = 1 << 19;
+
+/// Constraints per rayon task in [`LagrangeScalars::rows`].
 const SCALAR_BLOCK: usize = 1 << 14;
 
 /// What sections 5 to 7 sum to under `r`, one scalar per signal, without composing a point
@@ -1690,21 +1742,33 @@ const SCALAR_BLOCK: usize = 1 << 14;
 /// Signal `i`'s A point is `sum_t coef_t * L_{j_t}(tau) * G1` over its A terms `t`, each in
 /// constraint `j_t`, plus `L_{nConstraints + i}(tau) * G1` for a public signal. Regrouped
 /// by constraint, `sum_i r_i * A_i` is `sum_j s_j * L_j(tau) * G1`, where `s_j` sums
-/// `r_i * coef` over the A terms of row `j` ([`lagrange_scalars`]). So one MSM over the
+/// `r_i * coef` over the A terms of row `j` ([`LagrangeScalars`]). So one MSM over the
 /// Lagrange bases stands in for one composition per signal. B1 and B2 share B's terms and
 /// so one `s`, over the G1 and the G2 bases.
+///
+/// The sums run [`COMBINE_CHUNK`] rows at a time, bases and scalars both, so what is held
+/// is a chunk whatever the circuit's size: two scalars a row for the whole domain would be
+/// 2 GB at 2^25. `spilled` is a run under a limit, which takes [`COMBINE_CHUNK_LOW`] rows
+/// and hands each chunk's freed vectors back ([`crate::spill::release_freed`]).
 fn combine_sections<C: CeremonyCurve>(
     r1cs: &R1csOf<C>,
     bases: &LagrangeBlocks<C>,
     r: &[C::ScalarField],
     n_public: usize,
     msm: &C::Msm<'_>,
+    spilled: bool,
 ) -> Result<Combined<C>, CeremonyError> {
-    let (a, b) = lagrange_scalars(r1cs, r, n_public)?;
+    let scalars = LagrangeScalars::new(r1cs, r, n_public)?;
+    let chunk = if spilled {
+        COMBINE_CHUNK_LOW
+    } else {
+        COMBINE_CHUNK
+    };
     let mut sums = Combined::<C>::default();
     let mut from = 0;
-    while from < a.len() {
-        let to = (from + COMBINE_CHUNK).min(a.len());
+    while from < scalars.rows {
+        let to = (from + chunk).min(scalars.rows);
+        let (a, b) = scalars.rows(from..to)?;
         let g1 = binfile::decode_records(
             block_range(bases.tau_g1, C::SG1, from..to)?,
             C::SG1,
@@ -1713,81 +1777,119 @@ fn combine_sections<C: CeremonyCurve>(
         )?;
         // `LagrangeBlocks::read` checked these bytes against the subgroup where the
         // engines need it, so the multiexps do not check them again.
-        sums.a += C::msm_g1_in_subgroup(msm, &g1, &a[from..to])?;
-        sums.b1 += C::msm_g1_in_subgroup(msm, &g1, &b[from..to])?;
-        drop(g1);
+        sums.a += C::msm_g1_in_subgroup(msm, &g1, &a)?;
+        sums.b1 += C::msm_g1_in_subgroup(msm, &g1, &b)?;
+        drop((g1, a));
         let g2 = binfile::decode_records(
             block_range(bases.tau_g2, C::SG2, from..to)?,
             C::SG2,
             C::G2Affine::identity(),
             |_, b| binfile::g2_of::<C>(b),
         )?;
-        sums.b2 += C::msm_g2_in_subgroup(msm, &g2, &b[from..to])?;
+        sums.b2 += C::msm_g2_in_subgroup(msm, &g2, &b)?;
         from = to;
+        if spilled {
+            drop((g2, b));
+            crate::spill::release_freed();
+        }
     }
     Ok(sums)
 }
 
 /// `s_j` for A and for B, `j` up to the last public signal's synthetic row: each term
 /// adds `r_i * coef` to its row, and the row of public signal `s` gets `r_s` for its
-/// synthetic `a = 1`. The rows split across tasks, so no two tasks touch one `s_j`.
-#[allow(clippy::type_complexity)]
-fn lagrange_scalars<C: CeremonyCurve>(
-    r1cs: &R1csOf<C>,
-    r: &[C::ScalarField],
-    n_public: usize,
-) -> Result<(Vec<C::ScalarField>, Vec<C::ScalarField>), CeremonyError> {
-    let n_constraints = r1cs.header().n_constraints as usize;
-    if r.len() != r1cs.header().n_vars as usize {
-        return Err(CeremonyError::BadParams(format!(
-            "{} scalars for {} signals",
-            r.len(),
-            r1cs.header().n_vars
-        )));
+/// synthetic `a = 1`.
+struct LagrangeScalars<'a, C: CeremonyCurve> {
+    r1cs: &'a R1csOf<C>,
+    r: &'a [C::ScalarField],
+    /// Where every [`SCALAR_BLOCK`]-th constraint starts.
+    starts: Vec<usize>,
+    n_constraints: usize,
+    /// Constraints, then a row per public signal and the ONE signal.
+    rows: usize,
+}
+
+impl<'a, C: CeremonyCurve> LagrangeScalars<'a, C> {
+    fn new(
+        r1cs: &'a R1csOf<C>,
+        r: &'a [C::ScalarField],
+        n_public: usize,
+    ) -> Result<Self, CeremonyError> {
+        let n_constraints = r1cs.header().n_constraints as usize;
+        if r.len() != r1cs.header().n_vars as usize {
+            return Err(CeremonyError::BadParams(format!(
+                "{} scalars for {} signals",
+                r.len(),
+                r1cs.header().n_vars
+            )));
+        }
+        let starts = r1cs.constraint_starts(SCALAR_BLOCK)?;
+        // The zip in `rows` would otherwise drop the constraints past the last start
+        // silently.
+        if starts.len() != n_constraints.div_ceil(SCALAR_BLOCK) {
+            return Err(CeremonyError::BadParams(format!(
+                "{} constraint starts for {n_constraints} constraints",
+                starts.len()
+            )));
+        }
+        Ok(Self {
+            r1cs,
+            r,
+            starts,
+            n_constraints,
+            rows: n_constraints + n_public + 1,
+        })
     }
-    let rows = n_constraints + n_public + 1;
-    let mut a = vec![C::ScalarField::zero(); rows];
-    let mut b = vec![C::ScalarField::zero(); rows];
-    let starts = r1cs.constraint_starts(SCALAR_BLOCK)?;
-    // The zip below would otherwise drop the constraints past the last start silently.
-    if starts.len() != n_constraints.div_ceil(SCALAR_BLOCK) {
-        return Err(CeremonyError::BadParams(format!(
-            "{} constraint starts for {n_constraints} constraints",
-            starts.len()
-        )));
-    }
-    a[..n_constraints]
-        .par_chunks_mut(SCALAR_BLOCK)
-        .zip(b[..n_constraints].par_chunks_mut(SCALAR_BLOCK))
-        .zip(starts.par_iter())
-        .enumerate()
-        .try_for_each(|(k, ((a, b), &pos))| {
-            let first = k * SCALAR_BLOCK;
-            let mut failed = None;
-            r1cs.walk_range(
-                pos,
-                first as u32..(first + a.len()) as u32,
-                |matrix, c, term| {
-                    let row = c as usize - first;
-                    let s = match matrix {
-                        Matrix::A => &mut a[row],
-                        Matrix::B => &mut b[row],
-                        Matrix::C => return,
-                    };
-                    match coefficient(r1cs, Some(term.coef_ptr)) {
-                        Ok(v) => *s += r[term.signal as usize] * v,
-                        Err(e) => {
-                            failed.get_or_insert(e);
+
+    /// `s_j` for A and for B over rows `range`, which starts on a [`SCALAR_BLOCK`]. The rows
+    /// split across tasks, so no two tasks touch one `s_j`.
+    #[allow(clippy::type_complexity)]
+    fn rows(
+        &self,
+        range: Range<usize>,
+    ) -> Result<(Vec<C::ScalarField>, Vec<C::ScalarField>), CeremonyError> {
+        let (r1cs, r) = (self.r1cs, self.r);
+        debug_assert!(range.start.is_multiple_of(SCALAR_BLOCK) && range.end <= self.rows);
+        let mut a = vec![C::ScalarField::zero(); range.len()];
+        let mut b = vec![C::ScalarField::zero(); range.len()];
+        // Rows of the range that are constraints; the rest are the synthetic ones.
+        let n = self.n_constraints.clamp(range.start, range.end) - range.start;
+        let k0 = range.start / SCALAR_BLOCK;
+        a[..n]
+            .par_chunks_mut(SCALAR_BLOCK)
+            .zip(b[..n].par_chunks_mut(SCALAR_BLOCK))
+            .zip(self.starts[k0.min(self.starts.len())..].par_iter())
+            .enumerate()
+            .try_for_each(|(k, ((a, b), &pos))| {
+                let first = (k0 + k) * SCALAR_BLOCK;
+                let mut failed = None;
+                r1cs.walk_range(
+                    pos,
+                    first as u32..(first + a.len()) as u32,
+                    |matrix, c, term| {
+                        let row = c as usize - first;
+                        let s = match matrix {
+                            Matrix::A => &mut a[row],
+                            Matrix::B => &mut b[row],
+                            Matrix::C => return,
+                        };
+                        match coefficient(r1cs, Some(term.coef_ptr)) {
+                            Ok(v) => *s += r[term.signal as usize] * v,
+                            Err(e) => {
+                                failed.get_or_insert(e);
+                            }
                         }
-                    }
-                },
-            )?;
-            failed.map_or(Ok(()), Err)
-        })?;
-    for (s, r) in a[n_constraints..].iter_mut().zip(r) {
-        *s += r;
+                    },
+                )?;
+                failed.map_or(Ok(()), Err)
+            })?;
+        // Past the constraints, row `nConstraints + s` is public signal `s`'s.
+        let first = (range.start + n).saturating_sub(self.n_constraints);
+        for (s, r) in a[n..].iter_mut().zip(&r[first..]) {
+            *s += r;
+        }
+        Ok((a, b))
     }
-    Ok((a, b))
 }
 
 /// Elements `range` of a Lagrange block.
@@ -1864,15 +1966,46 @@ where
         parts.push((t.clone(), head));
         rest = tail;
     }
+    // A task's vectors are megabytes and no two tasks' the same length, so they are kept
+    // from task to task: freed and allocated each time, macOS malloc cached a hundred of
+    // them, 270 MB of footprint that nothing was using.
+    let init = || {
+        let (points, scalars, ends, which, sum, ladder, out) = Default::default();
+        TaskState::<P> {
+            st: glv::BatchState::default(),
+            points,
+            scalars,
+            ends,
+            which,
+            sum,
+            ladder,
+            out,
+        }
+    };
     parts
         .into_par_iter()
-        .for_each_init(glv::BatchState::default, |st, (range, acc)| {
-            let (mut points, mut scalars, mut ends, mut which) =
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        .for_each_init(init, |state, (range, acc)| {
+            let TaskState {
+                st,
+                points,
+                scalars,
+                ends,
+                which,
+                sum,
+                ladder,
+                out,
+            } = state;
+            for v in [&mut *points, &mut *sum, &mut *out] {
+                v.clear();
+            }
+            scalars.clear();
+            ends.clear();
+            which.clear();
+            ladder.clear();
             // Per slot: its terms of coefficient 1 or -1 (most of them on some circuits),
             // added straight in, and then its ladders' sums.
-            let mut sum = vec![Xyzz::<P::RF>::ZERO; range.len()];
-            let mut ladder = vec![false; range.len()];
+            sum.resize(range.len(), Xyzz::<P::RF>::ZERO);
+            ladder.resize(range.len(), false);
             let minus_one = -Fr::one();
             for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
                 let i = range.start + k;
@@ -1918,9 +2051,9 @@ where
                     which.push(k);
                 }
             }
-            let mut out = vec![Xyzz::ZERO; ends.len()];
-            glv::mul_sums_xyzz_in(st, &points, &scalars, &ends, &mut out);
-            for (o, &k) in out.iter().zip(&which) {
+            out.resize(ends.len(), Xyzz::ZERO);
+            glv::mul_sums_xyzz_in(st, points, scalars, ends, out);
+            for (o, &k) in out.iter().zip(which.iter()) {
                 if !o.is_zero() {
                     sum[k].madd(o.x, o.y);
                 }
@@ -1935,6 +2068,21 @@ where
         return Err(e);
     }
     Ok(to_affine(&acc))
+}
+
+/// What a task of [`compose`] works in, kept across the tasks of one worker.
+struct TaskState<P: RawCurve<RF: GlvField>> {
+    st: glv::BatchState<P::RF>,
+    /// The ladders' bases and scalars, every slot's end to end.
+    points: Vec<Xyzz<P::RF>>,
+    scalars: Vec<Fr>,
+    /// Where each sum of at most [`TERMS_PER_SUM`] terms ends in `points`, and its slot.
+    ends: Vec<usize>,
+    which: Vec<usize>,
+    /// Per slot of the task: its sum so far, and whether it is not a multiexp's.
+    sum: Vec<Xyzz<P::RF>>,
+    ladder: Vec<bool>,
+    out: Vec<Xyzz<P::RF>>,
 }
 
 /// [`CurveGroup::normalize_batch`] a chunk at a time, into the one vector returned.
@@ -2051,6 +2199,84 @@ where
 mod tests {
     use super::*;
     use snarkrs_field::{G1Affine, G1Projective};
+
+    /// A circuit of three and a bit [`SCALAR_BLOCK`]s: the scalars of its rows taken in
+    /// pieces, as [`combine_sections`] takes a large circuit's, are the ones taken whole,
+    /// and those are each row's `sum r_i coef` with the public signals' rows after.
+    #[test]
+    fn lagrange_scalars_in_pieces_are_the_whole() {
+        let (n_constraints, n_vars, n_public) = (3 * SCALAR_BLOCK + 100, 41u32, 3usize);
+        let mut body = Vec::new();
+        let mut want_a = vec![Fr::zero(); n_constraints + n_public + 1];
+        let mut want_b = want_a.clone();
+        let r: Vec<Fr> = (0..n_vars).map(|i| Fr::from(1000 + 7 * i as u64)).collect();
+        for c in 0..n_constraints {
+            // A has `c % 3` terms, B one or two, C one.
+            for (m, n_terms) in [c % 3, 1 + c % 2, 1].into_iter().enumerate() {
+                body.extend_from_slice(&(n_terms as u32).to_le_bytes());
+                for t in 0..n_terms {
+                    let signal = ((c * 5 + m * 11 + t * 3) % n_vars as usize) as u32;
+                    let coef = (c + 2 * m + t + 1) as u64;
+                    body.extend_from_slice(&signal.to_le_bytes());
+                    let mut v = [0u8; 32];
+                    v[..8].copy_from_slice(&coef.to_le_bytes());
+                    body.extend_from_slice(&v);
+                    let term = r[signal as usize] * Fr::from(coef);
+                    match m {
+                        0 => want_a[c] += term,
+                        1 => want_b[c] += term,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for s in 0..=n_public {
+            want_a[n_constraints + s] += r[s];
+        }
+        let mut header = Vec::new();
+        header.extend_from_slice(&32u32.to_le_bytes());
+        header.extend_from_slice(&crate::r_le());
+        // nVars, nOutputs, nPubInputs, nPrvInputs.
+        for v in [n_vars, n_public as u32, 0, n_vars - 1 - n_public as u32] {
+            header.extend_from_slice(&v.to_le_bytes());
+        }
+        header.extend_from_slice(&u64::from(n_vars).to_le_bytes());
+        header.extend_from_slice(&(n_constraints as u32).to_le_bytes());
+        let mut bytes = Vec::from(*b"r1cs");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        for (id, body) in [(1u32, &header), (2u32, &body)] {
+            bytes.extend_from_slice(&id.to_le_bytes());
+            bytes.extend_from_slice(&(body.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(body);
+        }
+        let r1cs = crate::r1cs::R1cs::from_bytes(bytes).unwrap();
+        assert_eq!(r1cs.header().n_public(), n_public);
+
+        let scalars = LagrangeScalars::new(&r1cs, &r, n_public).unwrap();
+        assert_eq!(scalars.rows, n_constraints + n_public + 1);
+        let (a, b) = scalars.rows(0..scalars.rows).unwrap();
+        assert!(a == want_a && b == want_b);
+        let b1 = SCALAR_BLOCK;
+        // Pieces that end before the constraints do, on their last block, and past them.
+        for cuts in [
+            vec![b1, 3 * b1],
+            vec![2 * b1],
+            vec![b1, 2 * b1, 3 * b1],
+            vec![3 * b1],
+        ] {
+            let (mut got_a, mut got_b, mut from) = (Vec::new(), Vec::new(), 0);
+            for to in cuts.iter().copied().chain([scalars.rows]) {
+                let (a, b) = scalars.rows(from..to).unwrap();
+                got_a.extend(a);
+                got_b.extend(b);
+                from = to;
+            }
+            assert!(got_a == want_a && got_b == want_b, "cut at {cuts:?}");
+        }
+        // One scalar short of a signal each is refused.
+        assert!(LagrangeScalars::new(&r1cs, &r[1..], n_public).is_err());
+    }
 
     #[test]
     fn combine_checks_shape_before_either_branch() {

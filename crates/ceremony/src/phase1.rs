@@ -37,11 +37,12 @@ use std::path::Path;
 use ark_ec::short_weierstrass::{Affine, Projective};
 use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
-use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, Field, Zero};
+use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, Field, PrimeField, Zero};
 use snarkrs_formats::binfile;
 use snarkrs_msm::KeyScale;
 
 use crate::ptau::{self, PtauContributionOf, PtauHeader, PtauOf};
+use crate::spill::{self, Spill};
 use crate::transcript::{
     g1_uncompressed_into, g2_uncompressed_into, get_g2_sp_of, rng_from_beacon_params,
     rng_from_entropy, same_ratio_of, write_ptau_pubkey_of, BeaconIterations, CeremonyRng, Digest,
@@ -918,7 +919,11 @@ fn verify_powers<C: CeremonyCurve, G: Group<C>>(
 ///
 /// Both inner products are sums, so each runs over [`LAGRANGE_CHUNK`] points at a time and
 /// adds up: the points of a block are never decoded whole, and what a block holds is its
-/// scalars, which the NTT needs together.
+/// scalars, which the NTT needs together. A block whose scalars and twiddles do not fit
+/// `spill`'s limit ([`LAGRANGE_SCALAR_BYTES`] a point) keeps them in a scratch file in
+/// `dir` instead and transforms them a slab at a time ([`spill::scalar_ntt`]): the same
+/// scalars and the same two sums.
+#[allow(clippy::too_many_arguments)]
 fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
     file: &PtauOf<C>,
     tau_section: u32,
@@ -927,6 +932,8 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
     seed: [u32; 8],
     msm: &C::Msm<'_>,
     ntt: &C::Ntt,
+    limit: Option<u64>,
+    dir: &Path,
 ) -> Result<(), CeremonyError> {
     let top = if tau_section == ptau::S_TAU_G1 {
         power + 1
@@ -936,10 +943,13 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
     for p in 0..=top {
         let n = 1usize << p;
         let padded = tau_section == ptau::S_TAU_G1 && p == power + 1;
-
-        let mut scalars: Vec<C::ScalarField> = {
-            let mut rng = CeremonyRng::from_seed_words(seed);
-            (0..n)
+        let raw_len = if padded { n - 1 } else { n };
+        let domain = DomainOf::<C>::new(n)
+            .map_err(|e| CeremonyError::malformed(lagrange_section, e.to_string()))?;
+        // Scalars `at..at + m` of the block: 32 bits each, the padded block's last zero.
+        let mut rng = CeremonyRng::from_seed_words(seed);
+        let mut draw = |at: usize, m: usize| -> Vec<C::ScalarField> {
+            (at..at + m)
                 .map(|i| {
                     if padded && i == n - 1 {
                         C::ScalarField::zero()
@@ -950,25 +960,87 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
                 .collect()
         };
 
-        let raw = chunked_msm::<C, G>(
-            file,
-            tau_section,
-            0,
-            if padded { n - 1 } else { n },
-            &scalars,
-            msm,
-        )?;
+        let chunk = LAGRANGE_CHUNK.min(n) as u64 * LAGRANGE_POINT_BYTES;
+        let (raw, transformed) = match limit {
+            Some(limit) if n as u64 * LAGRANGE_SCALAR_BYTES + chunk > limit => {
+                // A multiexp the limit holds, and the scalars the transform may.
+                let (slab, piece) = spill::scalar_plan::<C::ScalarField>(
+                    n,
+                    limit,
+                    LAGRANGE_CHUNK,
+                    LAGRANGE_POINT_BYTES,
+                );
+                let fr = size_of::<<C::ScalarField as PrimeField>::BigInt>();
+                let scalars = spill::ScalarFile::create(dir, n, 4, (n * fr) as u64)?;
+                let mut raw = Projective::<G::Config>::zero();
+                for at in (0..n).step_by(piece) {
+                    let s = draw(at, piece.min(n - at));
+                    scalars.write(at, &s)?;
+                    let m = s.len().min(raw_len - at);
+                    if m > 0 {
+                        raw += G::msm(msm, &file.points::<G>(tau_section, at, m)?, &s[..m])?;
+                    }
+                    drop(s);
+                    spill::release_freed();
+                }
+                let mut transformed = Projective::<G::Config>::zero();
+                spill::scalar_ntt(
+                    n,
+                    domain.group_gen(),
+                    None,
+                    &scalars,
+                    C::new_ntt,
+                    // A length `n` divides into has a domain of its own.
+                    |ntt, a| {
+                        if let Ok(d) = DomainOf::<C>::new(a.len()) {
+                            C::ntt_forward(ntt, &d, a)
+                        }
+                    },
+                    slab,
+                    piece,
+                    dir,
+                    |runs, s| {
+                        let mut bytes = Vec::with_capacity(s.len() * G::SG);
+                        for r in runs.ranges() {
+                            let at = n - 1 + r.start;
+                            bytes.extend_from_slice(file.section_elements(
+                                lagrange_section,
+                                G::SG,
+                                at,
+                                r.len(),
+                            )?);
+                        }
+                        let bases =
+                            binfile::decode_records(&bytes, G::SG, Affine::identity(), |_, b| {
+                                G::decode_lem(b)
+                            })?;
+                        drop(bytes);
+                        transformed += G::msm(msm, &bases, s)?;
+                        drop(bases);
+                        spill::release_freed();
+                        Ok(())
+                    },
+                )?;
+                (raw, transformed)
+            }
+            _ => {
+                let mut scalars = draw(0, n);
+                let raw = chunked_msm::<C, G>(file, tau_section, 0, raw_len, &scalars, msm)?;
 
-        // `Fr.fft` over the same random vector. snarkjs re-seeds the RNG to rebuild it
-        // rather than keeping it, which is why the zero at the top of the padded block has
-        // to be reproduced in both copies.
-        let domain = DomainOf::<C>::new(n)
-            .map_err(|e| CeremonyError::malformed(lagrange_section, e.to_string()))?;
-        C::ntt_forward(ntt, &domain, &mut scalars);
+                // `Fr.fft` over the same random vector. snarkjs re-seeds the RNG to rebuild
+                // it rather than keeping it, which is why the zero at the top of the padded
+                // block has to be reproduced in both copies.
+                C::ntt_forward(ntt, &domain, &mut scalars);
 
-        // Block `p` starts at element `2^p - 1`, the same seek `powersoftau_verify.js:478`
-        // makes.
-        let transformed = chunked_msm::<C, G>(file, lagrange_section, n - 1, n, &scalars, msm)?;
+                // Block `p` starts at element `2^p - 1`, the same seek
+                // `powersoftau_verify.js:478` makes.
+                let section = lagrange_section;
+                (
+                    raw,
+                    chunked_msm::<C, G>(file, section, n - 1, n, &scalars, msm)?,
+                )
+            }
+        };
 
         if raw != transformed {
             return Err(failed(format!(
@@ -978,6 +1050,13 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
     }
     Ok(())
 }
+
+/// Bytes a point of a block's scalars and their NTT's twiddles take in RAM, the estimate
+/// [`verify_lagrange`] holds against the limit.
+const LAGRANGE_SCALAR_BYTES: u64 = 48;
+
+/// Bytes a decoded point of a [`LAGRANGE_CHUNK`] and the multiexp's share of it take, G2's.
+const LAGRANGE_POINT_BYTES: u64 = 400;
 
 /// Points per multiexp of [`chunked_msm`]: 2^20 G1 points are 64 MB on BN254, and a
 /// Pippenger over that many has its widest window already.
@@ -1020,6 +1099,15 @@ pub fn verify(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
 
 /// [`verify`] on `C`.
 pub fn verify_of<C: CeremonyCurve>(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
+    verify_spill_of::<C>(ptau, &Spill::from_env())
+}
+
+/// [`verify_of`], holding what `spill` allows in RAM: the scalars of a prepared block that
+/// do not fit go through a scratch file beside `ptau` ([`verify_lagrange`]).
+pub fn verify_spill_of<C: CeremonyCurve>(
+    ptau: &Path,
+    spill: &Spill,
+) -> Result<PtauVerifyReport, CeremonyError> {
     let file = PtauOf::<C>::open(ptau)?;
     let header = *file.header();
     // The first challenge reaches the parse only through record 0's `g2_sp`, which
@@ -1052,7 +1140,7 @@ pub fn verify_of<C: CeremonyCurve>(ptau: &Path) -> Result<PtauVerifyReport, Cere
         // behind one.
         let lagrange = sections
             .is_ok()
-            .then(|| verify_prepared(&file, header.power, &mut rng));
+            .then(|| verify_prepared(&file, header.power, &mut rng, spill, &spill.dir_for(ptau)));
 
         let first = first.join().expect("first challenge worker panicked");
         let beacons: Vec<_> = beacons
@@ -1198,7 +1286,10 @@ fn verify_prepared<C: CeremonyCurve>(
     file: &PtauOf<C>,
     power: u32,
     rng: &mut CeremonyRng,
+    spill: &Spill,
+    dir: &Path,
 ) -> Result<bool, CeremonyError> {
+    let limit = spill.policy.limit();
     let prepared = file.is_prepared();
     if prepared {
         let msm = C::cpu_msm();
@@ -1218,6 +1309,8 @@ fn verify_prepared<C: CeremonyCurve>(
             seed,
             msm,
             &ntt,
+            limit,
+            dir,
         )?;
         verify_lagrange::<C, G2>(
             file,
@@ -1227,6 +1320,8 @@ fn verify_prepared<C: CeremonyCurve>(
             seed,
             msm,
             &ntt,
+            limit,
+            dir,
         )?;
         verify_lagrange::<C, G1>(
             file,
@@ -1236,6 +1331,8 @@ fn verify_prepared<C: CeremonyCurve>(
             seed,
             msm,
             &ntt,
+            limit,
+            dir,
         )?;
         verify_lagrange::<C, G1>(
             file,
@@ -1245,6 +1342,8 @@ fn verify_prepared<C: CeremonyCurve>(
             seed,
             msm,
             &ntt,
+            limit,
+            dir,
         )?;
     }
     Ok(prepared)
@@ -1397,6 +1496,8 @@ mod tests {
                         [7; 8],
                         &msm,
                         &CpuNtt::new(),
+                        None,
+                        &dir,
                     )
                 };
                 assert!(
@@ -1405,16 +1506,21 @@ mod tests {
                 assert_eq!(msm.calls.load(Ordering::Relaxed), fail_at);
             }
         }
-        verify_lagrange::<Bn254, G>(
-            &file,
-            tau,
-            lagrange,
-            2,
-            [7; 8],
-            &CpuMsm::new(),
-            &CpuNtt::new(),
-        )
-        .unwrap();
+        // In RAM, then every block through the scratch file.
+        for limit in [None, Some(0)] {
+            verify_lagrange::<Bn254, G>(
+                &file,
+                tau,
+                lagrange,
+                2,
+                [7; 8],
+                &CpuMsm::new(),
+                &CpuNtt::new(),
+                limit,
+                &dir,
+            )
+            .unwrap();
+        }
         drop(file);
         std::fs::remove_dir_all(dir).unwrap();
     }

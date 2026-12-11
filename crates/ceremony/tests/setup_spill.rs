@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use snarkrs_ceremony::contribute::{self, Check};
 use snarkrs_ceremony::setup;
 use snarkrs_ceremony::spill::{RamPolicy, Spill};
-use snarkrs_ceremony::CpuKeyScale;
+use snarkrs_ceremony::{CeremonyCurve, CpuKeyScale};
+use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::Bn254;
 use snarkrs_msm::CpuMsm;
 
@@ -105,39 +106,109 @@ fn spilled_verify_accepts_and_rejects_as_in_ram() {
         return;
     };
     let msm = CpuMsm::new();
-    let dir = tmp_dir("verify");
+    verify_cases::<Bn254>("verify", &r1cs, &ptau, &msm, &CpuKeyScale);
+}
+
+/// The same on BLS12-381, whose H coefficients are drawn under the curve's own bound and
+/// whose scalar transform is another.
+#[test]
+fn bls12_381_spilled_verify_accepts_and_rejects_as_in_ram() {
+    type C = Bls12_381;
+    let r1cs = root().join("bench/artifacts-bls12381/js_2x2_d16/circuit.r1cs");
+    let ptau = root().join("bench/ptau/bls12381_local_18.ptau");
+    if !(r1cs.is_file() && ptau.is_file()) {
+        resources::skip(format_args!("BLS12-381 js_2x2_d16: artifact missing"));
+        return;
+    }
+    let msm = C::cpu_msm();
+    verify_cases::<C>("verify-bls", &r1cs, &ptau, msm.as_ref(), C::cpu_key_scale());
+}
+
+/// A contributed key verified in RAM and at a one-byte limit, where setup's lists go
+/// through the scratch file in ranges of a few KiB and the H check's scalars through it a
+/// `sqrt(n)` slab at a time: both accept it under both checks, and both reject each of
+/// four changed keys with the same words.
+fn verify_cases<C: CeremonyCurve>(
+    test: &str,
+    r1cs: &Path,
+    ptau: &Path,
+    msm: &C::Msm<'_>,
+    key: &C::KeyScale<'_>,
+) {
+    let dir = tmp_dir(test);
     let init = dir.join("init.zkey");
     let good = dir.join("good.zkey");
-    setup::setup_with::<Bn254>(&r1cs, &ptau, &init, &msm, &Spill::off()).unwrap();
-    contribute::contribute(&init, &good, None, "spilled verify", &CpuKeyScale).unwrap();
-    let verify = |key: &Path, check: Check| {
-        contribute::verify_from_r1cs_spill_of::<Bn254>(
-            &r1cs,
-            &ptau,
-            key,
-            &msm,
-            &msm,
-            check,
-            &limit(1),
-        )
+    setup::setup_with::<C>(r1cs, ptau, &init, msm, &Spill::off()).unwrap();
+    contribute::contribute_of::<C>(&init, &good, None, "spilled verify", key).unwrap();
+    let verify = |key: &Path, check: Check, spill: &Spill| {
+        contribute::verify_from_r1cs_spill_of::<C>(r1cs, ptau, key, msm, msm, check, spill)
     };
     for check in [Check::Exact, Check::Random] {
-        let report = verify(&good, check).expect("the untouched key verifies");
-        assert_eq!(report.contribution_hashes.len(), 1);
+        for spill in [Spill::off(), limit(1)] {
+            let report = verify(&good, check, &spill).expect("the untouched key verifies");
+            assert_eq!(report.contribution_hashes.len(), 1);
+        }
     }
 
-    // A low byte of the first A point's x, which the exact check compares byte for byte.
-    let bad = dir.join("bad.zkey");
-    let mut bytes = std::fs::read(&good).unwrap();
+    let bytes = std::fs::read(&good).unwrap();
     let file = snarkrs_formats::binfile::BinFile::open(&good, b"zkey", 2).unwrap();
-    let a = file.unique_section(5).unwrap();
-    let at = a.as_ptr() as usize - file.bytes().as_ptr() as usize;
-    bytes[at + 10] ^= 1;
-    std::fs::write(&bad, &bytes).unwrap();
-    let err = verify(&bad, Check::Exact)
-        .expect_err("a changed A point")
-        .to_string();
-    assert!(err.contains("A section is not identical"), "{err}");
+    let section = |id: u32| {
+        let body = file.unique_section(id).unwrap();
+        let at = body.as_ptr() as usize - file.bytes().as_ptr() as usize;
+        at..at + body.len()
+    };
+    let sg1 = C::SG1;
+    // Two points of a section exchanged: every point still one of the group's, the section
+    // no longer the one the check wants.
+    let swapped = |id: u32, i: usize, j: usize| {
+        let (mut out, at) = (bytes.clone(), section(id).start);
+        out.copy_within(at + j * sg1..at + (j + 1) * sg1, at + i * sg1);
+        out[at + j * sg1..at + (j + 1) * sg1].copy_from_slice(&bytes[at + i * sg1..][..sg1]);
+        out
+    };
+    let h_points = section(9).len() / sg1;
+    let cases: [(&str, Vec<u8>, &str); 4] = [
+        // A low byte of the first A point's x, which the exact check compares byte for
+        // byte and the random one decodes.
+        (
+            "A byte",
+            {
+                let mut out = bytes.clone();
+                out[section(5).start + 10] ^= 1;
+                out
+            },
+            "A section",
+        ),
+        ("L swap", swapped(8, 0, 1), "L section does not match"),
+        (
+            "H swap",
+            swapped(9, 3, h_points - 2),
+            "H section does not match",
+        ),
+        // A point of H that is no point of the curve: its y is its neighbour's.
+        (
+            "H off the curve",
+            {
+                let (mut out, at) = (bytes.clone(), section(9).start);
+                let (to, from) = (at + 5 * sg1 + sg1 / 2, at + 6 * sg1 + sg1 / 2);
+                out.copy_within(from..from + sg1 / 2, to);
+                out
+            },
+            "H section does not match: point 5 is off the curve",
+        ),
+    ];
+    let bad = dir.join("bad.zkey");
+    for (what, changed, want) in cases {
+        std::fs::write(&bad, &changed).unwrap();
+        for check in [Check::Exact, Check::Random] {
+            let ram = verify(&bad, check, &Spill::off())
+                .expect_err(what)
+                .to_string();
+            let spilled = verify(&bad, check, &limit(1)).expect_err(what).to_string();
+            assert!(ram.contains(want), "{what}: {ram}");
+            assert_eq!(spilled, ram, "{what}");
+        }
+    }
     assert_no_scratch(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
