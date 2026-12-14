@@ -331,6 +331,10 @@ enum PtauCmd {
         backend: CeremonyKind,
     },
     /// Check the contribution chain and recompute the challenge hashes.
+    ///
+    /// A prepared block's check scalars that would not fit in free RAM go through a
+    /// scratch file beside the ptau instead, with the same verdict:
+    /// G16_CEREMONY_MEM=auto|off|<MiB> sets the limit, G16_CEREMONY_SPILL_DIR the directory.
     Verify {
         /// The ptau to check.
         ptau: PathBuf,
@@ -673,6 +677,10 @@ enum ZkeyVerifyCmd {
     /// The only form that checks the key against the circuit, and it costs a full setup.
     ///
     /// `--backend` runs that setup's MSMs; the checks themselves always run on the CPU.
+    ///
+    /// The setup's term lists and the H check's scalars that would not fit in free RAM go
+    /// through a scratch file beside the zkey instead, with the same verdict:
+    /// G16_CEREMONY_MEM=auto|off|<MiB> sets the limit, G16_CEREMONY_SPILL_DIR the directory.
     R1cs {
         /// The circuit.
         #[arg(default_value = "circuit.r1cs")]
@@ -691,6 +699,10 @@ enum ZkeyVerifyCmd {
     /// Check a zkey's chain from a given initial key.
     ///
     /// Nothing ties that key to any circuit.
+    ///
+    /// The H check's scalars that would not fit in free RAM go through a scratch file
+    /// beside the zkey instead, with the same verdict: G16_CEREMONY_MEM=auto|off|<MiB> sets
+    /// the limit, G16_CEREMONY_SPILL_DIR the directory.
     Init {
         /// The initial zkey, from `groth16 setup`.
         #[arg(default_value = "circuit_0000.zkey")]
