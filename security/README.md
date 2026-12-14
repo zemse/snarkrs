@@ -36,7 +36,7 @@ to that tree; the table that follows says what has landed since.
 | 21, 22 | Infinity in a proof, degenerate key | Fixed, `d170f78` |
 | 23 | Empty IC panics | Fixed, `b46c3e8` |
 | 24 | `multi_pairing` unwraps | Fixed, `b48d1b7` |
-| 25 | No memory hygiene | Fixed where it can be, `159c672`: scrubbed witness images, no core file from `prove` |
+| 25 | No memory hygiene | Fixed where it can be, `159c672`: scrubbed witness images, no core file from `prove`; the CPU's NTT scratch (`b56b776`, `e6bbdd0`, `be590f3`) and MSM scratch (`0e580d9`) zeroed before it is reused or freed, except the scalar BLS12-381 fill's in `crates/field` |
 | 26 | `prove_with_blinders` public | Fixed, `6841752`: behind a dev-only feature; `assemble` draws its own blinders |
 | 27 | Metal fragility items | Fixed, `dd21174` |
 | 28 | In-process witness not checked | Fixed, `3a610a5` |
@@ -754,7 +754,11 @@ when `n_public + 1 == n_vars`.
 pages rather than discrete VRAM, which makes this an un-zeroed-heap problem: it matters for
 a resident proving service, not for a CLI that exits. Status: **open**. Fix: memset in
 `Drop` and `Pool::give`, which preserves the first-touch page-fault rationale the pool
-exists for and costs about 1 ms at 2^18.
+exists for and costs about 1 ms at 2^18. The CPU had the same leak through the heap: the
+IFMA NTT's scratch is zeroed by the kernels as they store it back (`b56b776`, `e6bbdd0`,
+`be590f3`), and the MSMs' buckets, rounds, running sums and scans wipe themselves as they
+drop (`0e580d9`, about 0 to 2% of a proof on the c7i). `BucketFill`, the scalar BLS12-381
+fill in `crates/field`, still frees its buckets as they are.
 
 **15. `[G]` Two bucket-clearing couplings that are correct only by accident.**
 `msm_clear_impl` clears only `zz` (`msm.metal:864`), correct today solely because every
@@ -805,7 +809,10 @@ also the CUDA port's acceptance test.
     `Cargo.toml:53` sets `panic = "abort"`, so a panic core-dumps the witness with no `Drop`
     running. The `.wtns` is mmap'd **and** copied to a `Vec<Fr>`, so it exists twice.
     **Open**, with the honest caveat that the on-disk `.wtns` is the larger leak and no
-    in-memory fix touches it.
+    in-memory fix touches it. Since `159c672` the witness images are scrubbed and `prove`
+    writes no core file; the CPU's NTT scratch (`b56b776`, `e6bbdd0`, `be590f3`) and MSM
+    scratch (`0e580d9`) are zeroed before they are reused or freed, except the scalar
+    BLS12-381 fill's (finding 14).
 26. `[L]` `prove_with_blinders` is unrestricted public API (`prove.rs:26`). Nothing in the
     binary reaches it. Gating it is only half a fix: `CryptoRng` constrains the algorithm
     and never the seed, so `StdRng::from_seed([0;32])` reaches deterministic blinders
