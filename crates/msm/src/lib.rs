@@ -1087,6 +1087,12 @@ impl<P: RawCurve> BatchFill<P> {
         let dens = std::mem::take(&mut self.dens);
         let mut buf = std::mem::take(&mut self.norms);
         let mut prefix = std::mem::take(&mut self.prefix);
+        // G2's norms extend `buf` as a plain `Vec`; the room first, so an outgrown buffer
+        // is wiped. G1's norms are the denominators and leave `buf` alone.
+        if size_of::<Norm<P>>() != size_of::<P::RF>() {
+            buf.clear();
+            buf.reserve(n);
+        }
         let norms = P::RF::norms(&dens, &mut buf);
         prefix.clear();
         prefix.resize(n, Norm::<P>::ONE);

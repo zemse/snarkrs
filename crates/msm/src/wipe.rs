@@ -90,6 +90,12 @@ impl<T: Copy> Wiped<T> {
         self.0 = grown;
     }
 
+    /// Room for `more` past the length, as `Vec::reserve`, for a callee that grows the
+    /// `Vec` itself.
+    pub(crate) fn reserve(&mut self, more: usize) {
+        self.room(more);
+    }
+
     #[inline(always)]
     pub(crate) fn push(&mut self, x: T) {
         self.room(1);
