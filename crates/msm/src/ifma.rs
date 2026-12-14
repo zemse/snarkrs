@@ -29,6 +29,7 @@ use rayon::prelude::*;
 use snarkrs_field::raw::{RawField, RawFq, RawFq2, FQ_MOD};
 use snarkrs_field::{Fq, Fq2, Fr};
 
+use crate::wipe::{wipe, Wiped};
 use crate::xyzz::{to_projective, RawCurve, Xyzz};
 use crate::{signed_digit, FastFill, OnesSum, Prescan, SideBuckets, Work};
 
@@ -680,6 +681,15 @@ pub(crate) struct Bases<'a> {
     keyed: bool,
 }
 
+/// Owned rows are in scan order, which follows which scalars were zero or one.
+impl Drop for Bases<'_> {
+    fn drop(&mut self) {
+        if let Cow::Owned(v) = &mut self.rows {
+            wipe(v);
+        }
+    }
+}
+
 /// Converts `idx.len()` bases into `out`.
 #[target_feature(enable = "avx512f,avx512ifma")]
 unsafe fn convert_bases<P: IfmaCurve>(bases: &[Affine<P>], idx: &[u32], out: &mut [u64]) {
@@ -866,7 +876,10 @@ where
             });
     }
     // SAFETY: as above.
-    to_projective(&unsafe { first.running_sum_ifma() })
+    let sum = to_projective(&unsafe { first.running_sum_ifma() });
+    // Each fill wipes its buckets as it drops, on the pool rather than this thread.
+    fills.into_par_iter().for_each(drop);
+    sum
 }
 
 /// `dst += src` bucket by bucket over one range of rows, the additions behind one
@@ -880,7 +893,7 @@ unsafe fn merge_rows<L: Lanes>(
 ) {
     let w = L::LIMBS;
     let row = 2 * w;
-    let mut adds: Vec<u32> = Vec::new();
+    let mut adds: Wiped<u32> = Wiped::new();
     for (j, &live) in src_occ.iter().enumerate() {
         if !live {
             continue;
@@ -905,8 +918,8 @@ unsafe fn merge_rows<L: Lanes>(
     let groups = adds.len().div_ceil(8);
     let one = L::one();
     let mut acc = one;
-    let mut saved: Vec<L> = Vec::with_capacity(groups * SAVED);
-    let mut cancels: Vec<u8> = Vec::with_capacity(groups);
+    let mut saved: Wiped<L> = Wiped::with_capacity(groups * SAVED);
+    let mut cancels: Wiped<u8> = Wiped::with_capacity(groups);
     for g in 0..groups {
         let (off, valid) = lanes(g);
         // The unmasked lanes address rows of both arrays, which have the same length.
@@ -1033,10 +1046,10 @@ pub(crate) struct Ones<P: IfmaCurve> {
     sx: [P::RF; 8],
     sy: [P::RF; 8],
     staged: usize,
-    gx: Vec<P::L>,
-    gy: Vec<P::L>,
-    saved: Vec<P::L>,
-    skips: Vec<u8>,
+    gx: Wiped<P::L>,
+    gy: Wiped<P::L>,
+    saved: Wiped<P::L>,
+    skips: Wiped<u8>,
     rest: Xyzz<P::RF>,
 }
 
@@ -1051,10 +1064,10 @@ impl<P: IfmaCurve> Ones<P> {
             sx: [P::RF::ZERO; 8],
             sy: [P::RF::ZERO; 8],
             staged: 0,
-            gx: Vec::new(),
-            gy: Vec::new(),
-            saved: Vec::new(),
-            skips: Vec::new(),
+            gx: Wiped::new(),
+            gy: Wiped::new(),
+            saved: Wiped::new(),
+            skips: Wiped::new(),
             rest: Xyzz::ZERO,
         })
     }
@@ -1174,17 +1187,17 @@ pub(crate) struct Fill<'a, P: IfmaCurve> {
     idx: Option<&'a [u32]>,
     rows: &'a [u64],
     /// `2 LIMBS` u64 per bucket, meaningful while `occupied`.
-    buckets: Vec<u64>,
-    occupied: Vec<bool>,
-    busy: Vec<bool>,
+    buckets: Wiped<u64>,
+    occupied: Wiped<bool>,
+    busy: Wiped<bool>,
     /// The current round: bucket, and scan index with [`NEG`] for a negated point.
-    pend_b: Vec<u32>,
-    pend_k: Vec<u32>,
-    retry: Vec<(u32, u32)>,
+    pend_b: Wiped<u32>,
+    pend_k: Wiped<u32>,
+    retry: Wiped<(u32, u32)>,
     side: Option<SideBuckets<P::RF>>,
     /// Per group of eight: what the backward pass needs, [`SAVED`] vectors.
-    saved: Vec<P::L>,
-    cancels: Vec<u8>,
+    saved: Wiped<P::L>,
+    cancels: Wiped<u8>,
     batch: usize,
     /// Copies of the window's buckets, each `stride` buckets, that `settle` folds into the
     /// first; 1 and the whole array for a window that reaches all its buckets.
@@ -1228,17 +1241,17 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             bases,
             idx,
             rows,
-            buckets: vec![0; n_buckets * 2 * Self::W],
-            occupied: vec![false; n_buckets],
-            busy: vec![false; n_buckets],
+            buckets: vec![0; n_buckets * 2 * Self::W].into(),
+            occupied: vec![false; n_buckets].into(),
+            busy: vec![false; n_buckets].into(),
             replicas: 1,
             stride: n_buckets,
-            pend_b: Vec::with_capacity(cap),
-            pend_k: Vec::with_capacity(cap),
-            retry: Vec::new(),
+            pend_b: Wiped::with_capacity(cap),
+            pend_k: Wiped::with_capacity(cap),
+            retry: Wiped::new(),
             side: None,
-            saved: Vec::with_capacity(cap.div_ceil(8) * SAVED),
-            cancels: Vec::with_capacity(cap.div_ceil(8)),
+            saved: Wiped::with_capacity(cap.div_ceil(8) * SAVED),
+            cancels: Wiped::with_capacity(cap.div_ceil(8)),
             batch,
         }
     }
@@ -1490,13 +1503,13 @@ impl<P: IfmaCurve> Fill<'_, P> {
         let Some(side) = self.side.take() else {
             return;
         };
-        let live: Vec<usize> = (0..self.occupied.len())
+        let live: Wiped<usize> = (0..self.occupied.len())
             .filter(|&j| side.slot[j] != 0 && !side[j].is_zero())
             .collect();
         if live.is_empty() {
             return;
         }
-        let mut inv: Vec<P::RF> = live.iter().map(|&j| side[j].zzz).collect();
+        let mut inv: Wiped<P::RF> = live.iter().map(|&j| side[j].zzz).collect();
         crate::batch_invert::<P>(&mut inv);
         let w = Self::W;
         let lanes = |chunk: &[usize]| {
@@ -1507,8 +1520,8 @@ impl<P: IfmaCurve> Fill<'_, P> {
             let valid = (((1u16 << chunk.len()) - 1) & 0xff) as u8;
             (row_offsets(&idx, 2 * w), valid)
         };
-        let mut xy = vec![[P::RF::ZERO; 2]; live.len()];
-        let mut occ: Vec<bool> = live.iter().map(|&j| self.occupied[j]).collect();
+        let mut xy = Wiped::from(vec![[P::RF::ZERO; 2]; live.len()]);
+        let mut occ: Wiped<bool> = live.iter().map(|&j| self.occupied[j]).collect();
         for (c, chunk) in live.chunks(8).enumerate() {
             let (off, valid) = lanes(chunk);
             // The unmasked lanes address rows of `buckets`.
@@ -1552,12 +1565,21 @@ impl<P: IfmaCurve> Fill<'_, P> {
         let row = 2 * w;
         let one = P::L::one();
         let zero = one.sub(&one);
-        let (mut rx, mut ry) = (vec![zero; groups], vec![zero; groups]);
-        let (mut tx, mut ty) = (vec![zero; groups], vec![zero; groups]);
-        let (mut rocc, mut tocc) = (vec![0u8; groups], vec![0u8; groups]);
+        let (mut rx, mut ry) = (
+            Wiped::from(vec![zero; groups]),
+            Wiped::from(vec![zero; groups]),
+        );
+        let (mut tx, mut ty) = (
+            Wiped::from(vec![zero; groups]),
+            Wiped::from(vec![zero; groups]),
+        );
+        let (mut rocc, mut tocc) = (
+            Wiped::from(vec![0u8; groups]),
+            Wiped::from(vec![0u8; groups]),
+        );
         // Per group: prefix, denominator, numerator, x sum, a.x, a.y for each side.
-        let mut saved: Vec<P::L> = Vec::with_capacity(groups * 2 * SAVED);
-        let mut upd: Vec<(u8, u8)> = Vec::with_capacity(groups);
+        let mut saved: Wiped<P::L> = Wiped::with_capacity(groups * 2 * SAVED);
+        let mut upd: Wiped<(u8, u8)> = Wiped::with_capacity(groups);
         let lane_seg: [u64; 8] = core::array::from_fn(|l| (l * seg * row) as u64);
         // SAFETY: 8 u64 is 64 bytes, and the load is unaligned.
         let lane_seg = _mm512_loadu_si512(lane_seg.as_ptr() as *const _);
@@ -1678,8 +1700,8 @@ impl<P: IfmaCurve> Fill<'_, P> {
 
         // The fix-up of `segmented_running_sums_at`, on the segments' results.
         let mut sum = Xyzz::<P::RF>::ZERO;
-        let mut run = Vec::with_capacity(k);
-        let mut run_occ = Vec::with_capacity(k);
+        let mut run = Wiped::with_capacity(k);
+        let mut run_occ = Wiped::with_capacity(k);
         for g in 0..groups {
             let (x, y) = (tx[g].leave(), ty[g].leave());
             for l in 0..8 {

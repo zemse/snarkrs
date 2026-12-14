@@ -61,9 +61,9 @@ crates/msm/src/glv/secret/lanes.rs:428-457 | public | ladder: rounds, parts and 
 crates/msm/src/glv/secret/lanes.rs:458-463 | scan | the even correction: the bits of neg and even as lane masks
 crates/msm/src/glv/secret/lanes.rs:464-469 | public | ladder: the work counted
 crates/msm/src/glv/secret/lanes.rs:474-541 | public | ladders: sizes, buffers, results and flags out by position
-crates/msm/src/ifma.rs:138-140 | public | available: the CPU
-crates/msm/src/ifma.rs:149-314 | position | lane arithmetic: limbs by position; select blends a table entry read by position
-crates/msm/src/ifma.rs:446-473 | position | invert_secret: lanes and limbs by position
+crates/msm/src/ifma.rs:139-141 | public | available: the CPU
+crates/msm/src/ifma.rs:150-315 | position | lane arithmetic: limbs by position; select blends a table entry read by position
+crates/msm/src/ifma.rs:447-474 | position | invert_secret: lanes and limbs by position
 crates/msm/src/glv/batch/lanes.rs:33-107 | position | Blk for the two lane fields: limbs by position
 
 # BLS12-381 scalar ladder, crates/msm/src/bls12_381/batch/secret.rs
@@ -114,9 +114,9 @@ crates/msm/src/bls12_381/ifma/ladder.rs:1064-1066 | scan | the exit test of an a
 crates/msm/src/bls12_381/ifma/ladder.rs:1067-1081 | public | rounds by position
 crates/msm/src/bls12_381/ifma/ladder.rs:1082-1084 | scan | the exit test of a doubling, as line 1064, on y (finding 40)
 crates/msm/src/bls12_381/ifma/ladder.rs:1085-1132 | public | rounds, parts, lanes by position; even[] and the groups' bytes read by position
-crates/msm/src/bls12_381/ifma.rs:1-1218 | position | lane arithmetic: limbs by position
-crates/msm/src/bls12_381/ifma.rs:420-428 | public | sub: the multiple of p lent, a constant index into LENT
-crates/msm/src/bls12_381/ifma.rs:913-923 | public | leave: lanes by position
+crates/msm/src/bls12_381/ifma.rs:1-1219 | position | lane arithmetic: limbs by position
+crates/msm/src/bls12_381/ifma.rs:421-429 | public | sub: the multiple of p lent, a constant index into LENT
+crates/msm/src/bls12_381/ifma.rs:914-924 | public | leave: lanes by position
 
 # Host side of the device ladders, the powers, the header and the key
 crates/msm/src/bls12_381/accel.rs:99-127 | public | pow_public, powers: positions

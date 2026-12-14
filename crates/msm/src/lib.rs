@@ -46,6 +46,8 @@ pub use shifted::{ShiftedBases, ShiftedG1, ShiftedG2};
 
 mod packed;
 mod shifted;
+mod wipe;
+use wipe::Wiped;
 
 /// A backend for the five MSMs the proof is made of.
 ///
@@ -487,14 +489,14 @@ fn signed_digit(limbs: &[u64], i: usize, c: u32) -> i64 {
 struct Prescan<'a, P: SWCurveConfig> {
     /// `u32` to halve the footprint of a witness-length vector; a key with more than
     /// `2^32` bases is not representable and is asserted against in `prescan`.
-    idx: Vec<u32>,
+    idx: Wiped<u32>,
     /// Borrowed only by [`prescan_in_place`], from the caller's own scalar buffer.
     bigints: Cow<'a, [BigInt]>,
     ones_sum: Projective<P>,
 }
 
 /// An owned `bigints` is the standard form of witness scalars, so it is zeroed when it goes.
-/// A borrowed one is its owner's to scrub.
+/// A borrowed one is its owner's to scrub. `idx` wipes itself.
 impl<P: SWCurveConfig> Drop for Prescan<'_, P> {
     fn drop(&mut self) {
         if let Cow::Owned(v) = &mut self.bigints {
@@ -533,17 +535,17 @@ const ONES_MIN: usize = 64;
 /// a point costs 112 ns against 135 for a chain of mixed additions on G1 and 234 against
 /// 331 on G2, and at the 1000 points of a bit-heavy scan chunk 119 and 245.
 struct OnesFold<P: RawCurve> {
-    xy: Vec<[P::RF; 2]>,
+    xy: Wiped<[P::RF; 2]>,
     /// The product of the denominators before each pair, see [`batch_invert`].
-    prefix: Vec<P::RF>,
+    prefix: Wiped<P::RF>,
     rest: Xyzz<P::RF>,
 }
 
 impl<P: RawCurve> OnesFold<P> {
     fn new() -> Self {
         OnesFold {
-            xy: Vec::new(),
-            prefix: Vec::new(),
+            xy: Wiped::new(),
+            prefix: Wiped::new(),
             rest: Xyzz::ZERO,
         }
     }
@@ -691,7 +693,7 @@ where
 {
     assert!(n <= u32::MAX as usize, "{n} bases do not fit a u32 index");
     let run = |lo: usize, hi: usize| {
-        let mut idx = Vec::new();
+        let mut idx = Wiped::with_capacity(hi - lo);
         let mut bigints = Vec::new();
         let mut ones = AnyOnes::<P>::new();
         for i in lo..hi {
@@ -746,7 +748,7 @@ where
         .collect();
 
     let total: usize = parts.iter().map(|p| p.idx.len()).sum();
-    let mut idx = Vec::with_capacity(total);
+    let mut idx = Wiped::with_capacity(total);
     let mut bigints = Vec::with_capacity(total);
     let mut ones_sum = Projective::<P>::zero();
     for p in &parts {
@@ -787,7 +789,7 @@ where
     let n = scalars.len();
     assert!(n <= u32::MAX as usize, "{n} bases do not fit a u32 index");
     let run = |lo: usize, chunk: &mut [Fr]| {
-        let mut idx = Vec::new();
+        let mut idx = Wiped::with_capacity(chunk.len());
         let mut ones = AnyOnes::<P>::new();
         for j in 0..chunk.len() {
             let s = chunk[j];
@@ -809,14 +811,14 @@ where
         }
         (idx, ones.finish())
     };
-    let parts: Vec<(Vec<u32>, Projective<P>)> = scalars
+    let parts: Vec<(Wiped<u32>, Projective<P>)> = scalars
         .par_chunks_mut(SCAN_CHUNK)
         .enumerate()
         .map(|(ci, chunk)| run(ci * SCAN_CHUNK, chunk))
         .collect();
 
     let total: usize = parts.iter().map(|p| p.0.len()).sum();
-    let mut idx = Vec::with_capacity(total);
+    let mut idx = Wiped::with_capacity(total);
     let mut ones_sum = Projective::<P>::zero();
     for (ci, (part, sum)) in parts.into_iter().enumerate() {
         let (from, to) = (ci * SCAN_CHUNK, idx.len());
@@ -859,7 +861,7 @@ fn window_chunk<P: RawCurve>(
 ) -> Projective<P> {
     // `d` is in [-2^(c-1), 2^(c-1)], so `2^(c-1)` buckets is tight.
     let n_buckets = 1usize << (c - 1);
-    let mut buckets = vec![Xyzz::<P::RF>::ZERO; n_buckets];
+    let mut buckets = Wiped::from(vec![Xyzz::<P::RF>::ZERO; n_buckets]);
     // Where a zero digit's addition goes under `Work::Constant`. Never read into the
     // result; `black_box` below keeps the additions from being optimised out.
     let mut dummy = Xyzz::<P::RF>::ZERO;
@@ -912,23 +914,23 @@ fn window_chunk<P: RawCurve>(
 /// point instead of a one-entry flush per point.
 struct BatchFill<P: RawCurve> {
     /// Bucket `(x, y)`, together so a visit is one cache line rather than two.
-    xy: Vec<[P::RF; 2]>,
+    xy: Wiped<[P::RF; 2]>,
     /// Bucket holds a point. Set by the first point, cleared again by a cancellation.
-    occupied: Vec<bool>,
+    occupied: Wiped<bool>,
     /// Bucket has a pending addition in the current round.
-    busy: Vec<bool>,
+    busy: Wiped<bool>,
     /// The current round: bucket index and the point to add, sign already applied.
-    pending: Vec<(u32, P::RF, P::RF)>,
+    pending: Wiped<(u32, P::RF, P::RF)>,
     /// Conflicts waiting for the next flush.
-    retry: Vec<(u32, P::RF, P::RF)>,
+    retry: Wiped<(u32, P::RF, P::RF)>,
     /// XYZZ escape hatch for buckets too contended for the round machinery.
     side: Option<SideBuckets<P::RF>>,
-    dens: Vec<P::RF>,
+    dens: Wiped<P::RF>,
     /// The denominators' norms on G2, which the inversion's product chain runs over in
     /// `Fq`; unused on G1, whose norms are the denominators.
-    norms: Vec<Norm<P>>,
-    prefix: Vec<Norm<P>>,
-    ops: Vec<Op>,
+    norms: Wiped<Norm<P>>,
+    prefix: Wiped<Norm<P>>,
+    ops: Wiped<Op>,
     /// Pending (or retry) count that triggers a flush; see [`batch_size`].
     batch: usize,
 }
@@ -938,18 +940,18 @@ struct BatchFill<P: RawCurve> {
 /// bucket contended, which on the benchmark ladder is nearly every chunk: 2 MiB of G1 or
 /// 4 MiB of G2 each, 84 MiB of churn per `js_16x16_d32` proof and 21 MiB at its peak, for
 /// a handful of buckets. The slot map is 4 bytes a bucket.
-struct SideBuckets<F> {
+struct SideBuckets<F: Copy> {
     /// Index into `points` per bucket; 0 is the shared zero, so an untouched bucket
     /// reads as the identity without a branch.
-    slot: Vec<u32>,
-    points: Vec<Xyzz<F>>,
+    slot: Wiped<u32>,
+    points: Wiped<Xyzz<F>>,
 }
 
 impl<F: RawField> SideBuckets<F> {
     fn new(n_buckets: usize) -> Self {
         SideBuckets {
-            slot: vec![0; n_buckets],
-            points: vec![Xyzz::ZERO],
+            slot: vec![0; n_buckets].into(),
+            points: vec![Xyzz::ZERO].into(),
         }
     }
 
@@ -962,7 +964,7 @@ impl<F: RawField> SideBuckets<F> {
     }
 }
 
-impl<F> core::ops::Index<usize> for SideBuckets<F> {
+impl<F: Copy> core::ops::Index<usize> for SideBuckets<F> {
     type Output = Xyzz<F>;
 
     fn index(&self, b: usize) -> &Xyzz<F> {
@@ -985,16 +987,16 @@ impl<P: RawCurve> BatchFill<P> {
         // the round vectors get headroom past the batch.
         let cap = batch + batch / 2;
         BatchFill {
-            xy: vec![[P::RF::ZERO; 2]; n_buckets],
-            occupied: vec![false; n_buckets],
-            busy: vec![false; n_buckets],
-            pending: Vec::with_capacity(cap),
-            retry: Vec::new(),
+            xy: vec![[P::RF::ZERO; 2]; n_buckets].into(),
+            occupied: vec![false; n_buckets].into(),
+            busy: vec![false; n_buckets].into(),
+            pending: Wiped::with_capacity(cap),
+            retry: Wiped::new(),
             side: None,
-            dens: Vec::with_capacity(cap),
-            norms: Vec::new(),
-            prefix: Vec::with_capacity(cap),
-            ops: Vec::with_capacity(cap),
+            dens: Wiped::with_capacity(cap),
+            norms: Wiped::new(),
+            prefix: Wiped::with_capacity(cap),
+            ops: Wiped::with_capacity(cap),
             batch,
         }
     }
@@ -1272,7 +1274,7 @@ fn chunked_running_sum_at<P: RawCurve>(
     if xy.len() <= chunk {
         return segmented_running_sum::<P>(xy, occupied);
     }
-    let parts: Vec<_> = xy
+    let parts: Wiped<_> = xy
         .par_chunks(chunk)
         .zip(occupied.par_chunks(chunk))
         .map(|(xy, occupied)| {
@@ -1289,7 +1291,8 @@ fn chunked_running_sum_at<P: RawCurve>(
             };
             (sum, plain)
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     let mut sum = Xyzz::<P::RF>::ZERO;
     let mut running = Xyzz::<P::RF>::ZERO;
     let mut owed = Xyzz::<P::RF>::ZERO;
@@ -1354,16 +1357,16 @@ fn segmented_running_sums_at<P: RawCurve>(
         return Xyzz::ZERO;
     }
     let k = n.div_ceil(seg);
-    let mut run = vec![[P::RF::ZERO; 2]; k];
-    let mut tot = vec![[P::RF::ZERO; 2]; k];
-    let mut run_occ = vec![false; k];
-    let mut tot_occ = vec![false; k];
+    let mut run = Wiped::from(vec![[P::RF::ZERO; 2]; k]);
+    let mut tot = Wiped::from(vec![[P::RF::ZERO; 2]; k]);
+    let mut run_occ = Wiped::from(vec![false; k]);
+    let mut tot_occ = Wiped::from(vec![false; k]);
     // The segments with an addition in the current step: segment, total side, running
     // side. The two sides' denominators go to one product chain each.
-    let mut steps: Vec<(u32, Step, Step)> = Vec::with_capacity(k);
-    let mut dens: Vec<[P::RF; 2]> = Vec::with_capacity(k);
-    let mut norms: Vec<[Norm<P>; 2]> = Vec::with_capacity(k);
-    let mut prefix: Vec<[Norm<P>; 2]> = Vec::with_capacity(k);
+    let mut steps: Wiped<(u32, Step, Step)> = Wiped::with_capacity(k);
+    let mut dens: Wiped<[P::RF; 2]> = Wiped::with_capacity(k);
+    let mut norms: Wiped<[Norm<P>; 2]> = Wiped::with_capacity(k);
+    let mut prefix: Wiped<[Norm<P>; 2]> = Wiped::with_capacity(k);
 
     for t in 0..=seg {
         steps.clear();
@@ -1511,14 +1514,14 @@ fn batch_invert<P: RawCurve>(v: &mut [P::RF]) {
     if v.is_empty() {
         return;
     }
-    let mut prefix = Vec::with_capacity(v.len());
+    let mut prefix = Wiped::with_capacity(v.len());
     let mut acc = P::RF::ONE;
     for d in v.iter() {
         prefix.push(acc);
         acc = acc.mul(*d);
     }
     let mut inv = P::raw_inv(acc);
-    for (d, p) in v.iter_mut().zip(prefix).rev() {
+    for (d, &p) in v.iter_mut().zip(prefix.iter()).rev() {
         let next = inv.mul(*d);
         *d = inv.mul(p);
         inv = next;
@@ -1529,10 +1532,10 @@ fn batch_invert<P: RawCurve>(v: &mut [P::RF]) {
 /// points. Two inversions for the lot: one takes the side points to affine, with
 /// `1 / ZZ = (ZZ / ZZZ)^2` by the XYZZ invariant, the other is the additions'.
 fn fold_side<P: RawCurve>(xy: &mut [[P::RF; 2]], occupied: &mut [bool], side: &SideBuckets<P::RF>) {
-    let live: Vec<usize> = (0..xy.len())
+    let live: Wiped<usize> = (0..xy.len())
         .filter(|&j| side.slot[j] != 0 && !side[j].is_zero())
         .collect();
-    let mut inv: Vec<P::RF> = live.iter().map(|&j| side[j].zzz).collect();
+    let mut inv: Wiped<P::RF> = live.iter().map(|&j| side[j].zzz).collect();
     batch_invert::<P>(&mut inv);
     let points = live.iter().zip(&inv).map(|(&j, &izzz)| {
         let p = &side[j];
@@ -1547,8 +1550,8 @@ fn add_points<P: RawCurve>(
     occupied: &mut [bool],
     points: impl Iterator<Item = (usize, [P::RF; 2])>,
 ) {
-    let mut adds: Vec<(usize, [P::RF; 2], Step)> = Vec::with_capacity(points.size_hint().0);
-    let mut dens: Vec<P::RF> = Vec::with_capacity(points.size_hint().0);
+    let mut adds: Wiped<(usize, [P::RF; 2], Step)> = Wiped::with_capacity(points.size_hint().0);
+    let mut dens: Wiped<P::RF> = Wiped::with_capacity(points.size_hint().0);
     for (j, p) in points {
         let dx = p[0].sub(xy[j][0]);
         if !occupied[j] {
@@ -1814,6 +1817,8 @@ where
             let sum = fills.first().map_or(Xyzz::ZERO, |fill| {
                 chunked_running_sum::<P>(&fill.xy, &fill.occupied)
             });
+            // Each fill wipes its buckets as it drops, on the pool rather than this thread.
+            fills.into_par_iter().for_each(drop);
             to_projective(&sum)
         },
     )
@@ -2029,7 +2034,7 @@ where
 
     let threads = threads.max(1);
     let grain = split_grain(n_buckets);
-    let window_sums: Vec<Projective<P>> = if let Some(prep) = &fast {
+    let window_sums: Wiped<Projective<P>> = Wiped::from(if let Some(prep) = &fast {
         ganged_windows(
             m,
             c,
@@ -2060,7 +2065,7 @@ where
                     .reduce(Projective::zero, |a, b| a + b)
             })
             .collect()
-    };
+    });
 
     // Horner over the windows, high to low: c doublings between each.
     let mut acc = window_sums[n_windows - 1];
@@ -2520,7 +2525,7 @@ mod tests {
                     let want = prescan(&g1, &s, n, work);
                     let mut buf = s.clone();
                     let got = prescan_in_place(&g1, &mut buf, work);
-                    assert_eq!(got.idx, want.idx, "n = {n}");
+                    assert_eq!(got.idx[..], want.idx[..], "n = {n}");
                     assert_eq!(got.bigints[..], want.bigints[..], "n = {n}");
                     assert_eq!(got.ones_sum, want.ones_sum, "n = {n}");
                 }

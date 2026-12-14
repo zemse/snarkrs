@@ -231,6 +231,8 @@ where
     let sum = fills.first().map_or(Xyzz::ZERO, |fill| {
         chunked_running_sum::<P>(&fill.xy, &fill.occupied)
     });
+    // Each fill wipes its buckets as it drops, on the pool rather than this thread.
+    fills.into_par_iter().for_each(drop);
     to_projective(&sum) + scan.ones_sum
 }
 

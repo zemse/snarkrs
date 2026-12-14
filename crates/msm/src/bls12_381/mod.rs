@@ -39,6 +39,8 @@ use snarkrs_field::bls12_381::raw::BlsField;
 use snarkrs_field::bls12_381::subgroup::SubgroupError;
 use snarkrs_field::bls12_381::{g1, g2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 
+use crate::wipe::Wiped;
+
 /// Bits the signed recoding of a half-scalar is laid out over: the halves are below
 /// `2^128`, and one more bit absorbs the top window's carry, so it is always zero.
 const RECODE_BITS: usize = 129;
@@ -336,8 +338,8 @@ pub enum Work {
 /// half-scalar `val[k]` multiplies. Bases at infinity are already gone, and under
 /// [`Work::Variable`] zero scalars and zero halves too.
 struct Scan {
-    idx: Vec<u32>,
-    val: Vec<u128>,
+    idx: Wiped<u32>,
+    val: Wiped<u128>,
 }
 
 /// Scalars per prescan task.
@@ -355,13 +357,13 @@ fn prescan<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr], work: Work) -> 
         2 * bases.len() <= u32::MAX as usize,
         "too many bases for 32-bit indices"
     );
-    let parts: Vec<(Vec<u32>, Vec<u128>)> = scalars
+    let parts: Vec<(Wiped<u32>, Wiped<u128>)> = scalars
         .par_chunks(SCAN_CHUNK)
         .enumerate()
         .map(|(c, chunk)| {
             let base = c * SCAN_CHUNK;
-            let mut idx = Vec::with_capacity(2 * chunk.len());
-            let mut val = Vec::with_capacity(2 * chunk.len());
+            let mut idx = Wiped::with_capacity(2 * chunk.len());
+            let mut val = Wiped::with_capacity(2 * chunk.len());
             for (j, s) in chunk.iter().enumerate() {
                 let i = base + j;
                 if bases.infinity[i] || (work == Work::Variable && s.is_zero()) {
@@ -381,12 +383,14 @@ fn prescan<P: BlsCurve>(bases: BasesView<'_, P>, scalars: &[Fr], work: Work) -> 
         })
         .collect();
     let total = parts.iter().map(|p| p.0.len()).sum();
-    let mut idx = Vec::with_capacity(total);
-    let mut val = Vec::with_capacity(total);
-    for (i, v) in parts {
-        idx.extend_from_slice(&i);
-        val.extend_from_slice(&v);
+    let mut idx = Wiped::with_capacity(total);
+    let mut val = Wiped::with_capacity(total);
+    for (i, v) in &parts {
+        idx.extend_from_slice(i);
+        val.extend_from_slice(v);
     }
+    // Each part wipes its chunk as it drops; in parallel, not inside the serial merge.
+    parts.into_par_iter().for_each(drop);
     Scan { idx, val }
 }
 
@@ -561,8 +565,9 @@ fn msm_scan<P: MsmCurve>(
             (w, window_range(bases, scan, lo..hi, w, c, copies, work))
         })
         .collect();
-    let mut sums = vec![Xyzz::<P::F>::ZERO; windows];
-    for (w, s) in parts {
+    let parts = Wiped::from(parts);
+    let mut sums = Wiped::from(vec![Xyzz::<P::F>::ZERO; windows]);
+    for &(w, s) in &parts {
         sums[w].add_assign(&s);
     }
     let mut acc = sums[windows - 1];
@@ -628,13 +633,13 @@ fn below_lambda<P: MsmCurve>(
         bases.len() <= u32::MAX as usize,
         "too many bases for 32-bit indices"
     );
-    let parts: Vec<(Vec<u32>, Vec<u128>)> = scalars
+    let parts: Vec<(Wiped<u32>, Wiped<u128>)> = scalars
         .par_chunks(SCAN_CHUNK)
         .zip(bases.par_chunks(SCAN_CHUNK))
         .enumerate()
         .map(|(c, (chunk, points))| {
-            let mut idx = Vec::with_capacity(chunk.len());
-            let mut val = Vec::with_capacity(chunk.len());
+            let mut idx = Wiped::with_capacity(chunk.len());
+            let mut val = Wiped::with_capacity(chunk.len());
             for (j, (s, p)) in chunk.iter().zip(points).enumerate() {
                 let l = s.into_bigint().0;
                 let k = u128::from(l[1]) << 64 | u128::from(l[0]);
@@ -651,8 +656,8 @@ fn below_lambda<P: MsmCurve>(
         .collect::<Option<_>>()?;
     let total = parts.iter().map(|p| p.0.len()).sum();
     let mut scan = Scan {
-        idx: Vec::with_capacity(total),
-        val: Vec::with_capacity(total),
+        idx: Wiped::with_capacity(total),
+        val: Wiped::with_capacity(total),
     };
     let mut longest = 0;
     for (i, v) in &parts {

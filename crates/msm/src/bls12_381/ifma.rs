@@ -40,6 +40,7 @@ use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2, FQ_MOD, FQ_N0};
 use snarkrs_field::bls12_381::{g1, g2, Fq};
 
 use super::{signed_digit, BasesView, Work};
+use crate::wipe::Wiped;
 
 pub(crate) type V = [__m512i; N];
 
@@ -1157,11 +1158,11 @@ pub(crate) fn window_range<P: IfmaCurve>(
 #[derive(Default)]
 struct Spill {
     /// Per bucket, its newest spare row, 0 for none; empty until the first is needed.
-    head: Vec<u32>,
+    head: Wiped<u32>,
     /// Per spare row, the bucket's next older one, 0 for none.
-    next: Vec<u32>,
+    next: Wiped<u32>,
     /// Per spare row, its bucket.
-    home: Vec<u32>,
+    home: Wiped<u32>,
 }
 
 /// `BucketFill` with radix-2^52 buckets. Only built from rows [`pack_parts`] made, after
@@ -1174,23 +1175,23 @@ pub(crate) struct Fill<'a, P: IfmaCurve> {
     /// `2 LIMBS` u64 per bucket and then per spare row from element `skew` on, meaningful
     /// while occupied. The skew puts the rows on cache line boundaries, so no row load or
     /// store is split.
-    buckets: Vec<u64>,
+    buckets: Wiped<u64>,
     skew: usize,
     /// Per bucket, then per spare row: [`OCCUPIED`], and [`BUSY`] while it is in the
     /// current round.
-    state: Vec<u8>,
+    state: Wiped<u8>,
     /// The current round: bucket, and slot with [`NEG`] for a negated point.
-    pend_b: Vec<u32>,
-    pend_k: Vec<u32>,
-    retry: Vec<(u32, u32)>,
+    pend_b: Wiped<u32>,
+    pend_k: Wiped<u32>,
+    retry: Wiped<(u32, u32)>,
     spill: Spill,
     /// Set while [`fold`](Fill::fold) runs, which picks the flush.
     folding: bool,
     /// Per group of eight: what the backward pass needs, [`SAVED`] vectors.
-    saved: Vec<P::L>,
+    saved: Wiped<P::L>,
     /// And the product of the norms of the denominators before the group, then its own.
-    chain: Vec<V>,
-    cancels: Vec<u8>,
+    chain: Wiped<V>,
+    cancels: Wiped<u8>,
     batch: usize,
     /// Whether a round's inversion is the variable-time one: only where every point and
     /// scalar is public.
@@ -1222,7 +1223,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
     fn new(rows: &'a [u64], n: usize, batch: usize) -> Self {
         let batch = batch.clamp(1, n.max(2) / 2);
         let cap = batch + batch / 2;
-        let buckets = vec![0; n * 2 * Self::W + 7];
+        let buckets = Wiped::from(vec![0; n * 2 * Self::W + 7]);
         // Under 8 for a u64 pointer; `align_offset` may decline, which only costs speed.
         let skew = buckets.as_ptr().align_offset(64) & 7;
         Fill {
@@ -1230,15 +1231,15 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             n,
             buckets,
             skew,
-            state: vec![0; n],
-            pend_b: Vec::with_capacity(cap),
-            pend_k: Vec::with_capacity(cap),
-            retry: Vec::new(),
+            state: vec![0; n].into(),
+            pend_b: Wiped::with_capacity(cap),
+            pend_k: Wiped::with_capacity(cap),
+            retry: Wiped::new(),
             spill: Spill::default(),
             folding: false,
-            saved: Vec::with_capacity(cap.div_ceil(8) * SAVED),
-            chain: Vec::with_capacity(cap.div_ceil(8) * 2),
-            cancels: Vec::with_capacity(cap.div_ceil(8)),
+            saved: Wiped::with_capacity(cap.div_ceil(8) * SAVED),
+            chain: Wiped::with_capacity(cap.div_ceil(8) * 2),
+            cancels: Wiped::with_capacity(cap.div_ceil(8)),
             batch,
             vartime: false,
         }
@@ -1342,7 +1343,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
     fn spill(&mut self, b: usize, k: u32) {
         let n = self.n;
         if self.spill.head.is_empty() {
-            self.spill.head = vec![0; n];
+            self.spill.head = vec![0; n].into();
         }
         let mut e = self.spill.head[b] as usize;
         while e != 0 {
@@ -1364,7 +1365,7 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
             // Twice the spare rows, at least an eighth of the buckets, the rows on cache
             // line boundaries again.
             let spare = (2 * (e - n)).max(n / 8).max(8);
-            let mut grown = vec![0; (n + spare) * row + 7];
+            let mut grown = Wiped::from(vec![0; (n + spare) * row + 7]);
             let skew = grown.as_ptr().align_offset(64) & 7;
             grown[skew..][..e * row].copy_from_slice(&self.buckets[self.skew..][..e * row]);
             self.buckets = grown;
@@ -1382,14 +1383,14 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
     /// `log2 j` rounds; an empty bucket takes its first row as it is.
     fn fold(&mut self) {
         let n = self.n;
-        let mut live: Vec<(u32, u32)> = (n..self.state.len())
+        let mut live: Wiped<(u32, u32)> = (n..self.state.len())
             .filter(|&e| self.state[e] != 0)
             .map(|e| (self.spill.home[e - n], e as u32))
             .collect();
         live.sort_unstable();
         self.folding = true;
         while !live.is_empty() {
-            let mut left = Vec::with_capacity(live.len() / 2);
+            let mut left = Wiped::with_capacity(live.len() / 2);
             let mut target = None;
             for (i, &(b, e)) in live.iter().enumerate() {
                 if i == 0 || live[i - 1].0 != b {
@@ -1608,10 +1609,10 @@ impl<'a, P: IfmaCurve> Fill<'a, P> {
 
     /// Every bucket's affine part out of the radix-2^52 rows, meaningful where occupied.
     #[target_feature(enable = "avx512f,avx512ifma")]
-    unsafe fn export(&self) -> Vec<[P::F; 2]> {
+    unsafe fn export(&self) -> Wiped<[P::F; 2]> {
         let w = Self::W;
         let n = self.n;
-        let mut out = vec![[P::F::ZERO; 2]; n];
+        let mut out = Wiped::from(vec![[P::F::ZERO; 2]; n]);
         for (g, o) in out.chunks_mut(8).enumerate() {
             // The lanes past the last bucket repeat it.
             let off: [usize; 8] = core::array::from_fn(|l| l.min(o.len() - 1) * 2 * w);
