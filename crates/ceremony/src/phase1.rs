@@ -87,9 +87,13 @@ const fn response_chunk(sg: usize) -> usize {
 
 /// `response_chunk`s scaled per [`KeyScale`] call. One chunk is 16384 G1 or 8192 G2
 /// points, which a call splits into too few tasks to keep twelve threads busy to the end,
-/// and every call is followed by a serial write and hash; sixteen at a time amortise both.
+/// and every call has a fixed cost on the engine behind it; sixteen at a time amortise both.
 /// The response hash still sees one `response_chunk` per update.
 const KEY_GROUP: usize = 16;
+
+/// Most threads that write and hash the job behind the key scale and read the one ahead
+/// (see `process_sections`). Four kept a Metal contribution's device busiest on an M2 Max.
+const SIDE_THREADS: usize = 4;
 
 /// Points read back per `update` of the next-challenge hash, `floor((1<<24)/sG)`
 /// (`powersoftau_contribute.js:165`). Only the digest of that hasher is ever used, so
@@ -261,6 +265,13 @@ struct SectionPlan<F: zeroize::Zeroize> {
     keep: usize,
 }
 
+impl<F: zeroize::Zeroize> SectionPlan<F> {
+    /// Whether the section holds G2 points.
+    fn g2(&self) -> bool {
+        self.id == ptau::S_TAU_G2 || self.id == ptau::S_BETA_G2
+    }
+}
+
 /// `first` and `inc` are the contribution's private scalars, copied out of the key for the
 /// length of the rescale. They go when the plan does.
 impl<F: zeroize::Zeroize> Drop for SectionPlan<F> {
@@ -270,81 +281,305 @@ impl<F: zeroize::Zeroize> Drop for SectionPlan<F> {
     }
 }
 
-/// Transform one section into the new file, hashing the compressed form into the response
-/// as it goes, and return the point the contribution record keeps.
-///
-/// Reads and transforms [`KEY_GROUP`] `response_chunk`s at a time and hashes them one
-/// `response_chunk` at a time, so peak memory is a few megabytes of input plus the
-/// transformed copy, independent of `power`.
-fn process_section<C: CeremonyCurve, G: Group<C>>(
-    ptau: &PtauOf<C>,
-    w: &mut BinFileWriter,
-    plan: &SectionPlan<C::ScalarField>,
-    response: &mut Transcript,
-    scale: &C::KeyScale<'_>,
-) -> Result<Affine<G::Config>, CeremonyError> {
-    let chunk = response_chunk(G::SG).min(plan.n_points.max(1));
-    let group = chunk * KEY_GROUP;
-    let mut lem = vec![0u8; group.min(plan.n_points.max(1)) * G::SG];
-    let mut comp = vec![0u8; group.min(plan.n_points.max(1)) * G::SCG];
-    let mut kept = None;
-    let mut t = plan.first;
+/// One [`KeyScale`] call's worth of a section: which points, and the public facts about
+/// the section that reading them ahead and writing them behind need. Never the scalars.
+#[derive(Clone, Copy)]
+struct Job {
+    /// Index of the section's plan.
+    plan: usize,
+    id: u32,
+    g2: bool,
+    secret: bool,
+    keep: usize,
+    n_points: usize,
+    /// The section's [`response_chunk`], at most its length.
+    chunk: usize,
+    done: usize,
+    n: usize,
+}
 
-    w.start_section(plan.id)?;
-    let mut done = 0usize;
-    while done < plan.n_points {
-        let n = (plan.n_points - done).min(group);
-        let raw = ptau.section_elements(plan.id, G::SG, done, n)?;
-        let mut points =
-            binfile::decode_records(raw, G::SG, Affine::identity(), |_, b| G::decode_lem(b))?;
-        if plan.secret {
-            crate::secret::apply_key::<C, G>(
-                scale,
-                &mut points,
-                t,
-                plan.inc,
-                plan.id,
-                "contribute",
-                done,
-            )?;
-        } else {
-            G::apply_key(scale, &mut points, t, plan.inc)?;
+impl Job {
+    /// The sections' points, [`KEY_GROUP`] `response_chunk`s a job, in file order.
+    fn split<F: zeroize::Zeroize>(plans: &[SectionPlan<F>], sg1: usize, sg2: usize) -> Vec<Self> {
+        let mut jobs = Vec::new();
+        for (i, plan) in plans.iter().enumerate() {
+            let g2 = plan.g2();
+            let chunk = response_chunk(if g2 { sg2 } else { sg1 }).min(plan.n_points.max(1));
+            let mut done = 0usize;
+            while done < plan.n_points {
+                let mut n = (plan.n_points - done).min(chunk * KEY_GROUP);
+                // A last piece shorter than a `response_chunk` joins the job before it, which
+                // hashes it as the same short update, so the job after it is read while a
+                // full one is scaled rather than a handful of points.
+                if plan.n_points - done - n < chunk {
+                    n = plan.n_points - done;
+                }
+                jobs.push(Job {
+                    plan: i,
+                    id: plan.id,
+                    g2,
+                    secret: plan.secret,
+                    keep: plan.keep,
+                    n_points: plan.n_points,
+                    chunk,
+                    done,
+                    n,
+                });
+                done += n;
+            }
         }
-
-        let lem_out = &mut lem[..n * G::SG];
-        let comp_out = &mut comp[..n * G::SCG];
-        points
-            .par_iter()
-            .zip(lem_out.par_chunks_exact_mut(G::SG))
-            .zip(comp_out.par_chunks_exact_mut(G::SCG))
-            .for_each(|((p, l), c)| {
-                G::encode_lem(p, l);
-                G::encode_compressed(p, c);
-            });
-        w.write_bytes(lem_out)?;
-        // The hash still takes one `response_chunk` per update: the update boundaries are
-        // part of the bytes written (see `response_chunk`).
-        for c in comp_out.chunks(chunk * G::SCG) {
-            response.update(c);
-        }
-
-        if plan.keep >= done && plan.keep < done + n {
-            kept = Some(points[plan.keep - done]);
-        }
-        done += n;
-        // `t = Fr.mul(t, Fr.exp(inc, n))`, so the next chunk starts where this one ended.
-        t = C::secret_fr_mul(&t, &C::secret_fr_pow(&plan.inc, n as u64));
+        jobs
     }
-    w.end_section()?;
+}
 
-    kept.ok_or_else(|| {
-        CeremonyError::malformed(
-            plan.id,
+/// A job's points, in whichever group its section holds.
+enum Batch<C: CeremonyCurve> {
+    G1(Vec<Affine<<G1 as Group<C>>::Config>>),
+    G2(Vec<Affine<<G2 as Group<C>>::Config>>),
+}
+
+/// [`Group`] with its points in a [`Batch`].
+trait Batched<C: CeremonyCurve>: Group<C> {
+    fn batch(points: Vec<Affine<Self::Config>>) -> Batch<C>;
+    fn points(batch: &mut Batch<C>) -> &mut Vec<Affine<Self::Config>>;
+}
+
+impl<C: CeremonyCurve> Batched<C> for G1 {
+    fn batch(points: Vec<Affine<Self::Config>>) -> Batch<C> {
+        Batch::G1(points)
+    }
+    fn points(batch: &mut Batch<C>) -> &mut Vec<Affine<Self::Config>> {
+        match batch {
+            Batch::G1(p) => p,
+            Batch::G2(_) => unreachable!("a G2 batch for a G1 section"),
+        }
+    }
+}
+
+impl<C: CeremonyCurve> Batched<C> for G2 {
+    fn batch(points: Vec<Affine<Self::Config>>) -> Batch<C> {
+        Batch::G2(points)
+    }
+    fn points(batch: &mut Batch<C>) -> &mut Vec<Affine<Self::Config>> {
+        match batch {
+            Batch::G2(p) => p,
+            Batch::G1(_) => unreachable!("a G1 batch for a G2 section"),
+        }
+    }
+}
+
+/// Read a job's points and, for a contributor's entropy, refuse them unless every one is
+/// safe to multiply by it ([`crate::secret::check`]).
+fn read_job<C: CeremonyCurve, G: Batched<C>>(
+    ptau: &PtauOf<C>,
+    job: &Job,
+) -> Result<Batch<C>, CeremonyError> {
+    let raw = ptau.section_elements(job.id, G::SG, job.done, job.n)?;
+    let points = binfile::decode_records(raw, G::SG, Affine::identity(), |_, b| G::decode_lem(b))?;
+    if job.secret {
+        crate::secret::check::<C, G>(&points, job.id, "contribute", job.done)?;
+    }
+    Ok(G::batch(points))
+}
+
+/// `P_i *= t * inc^i` on a job's points, which [`read_job`] has checked.
+fn scale_job<C: CeremonyCurve, G: Batched<C>>(
+    scale: &C::KeyScale<'_>,
+    job: &Job,
+    batch: &mut Batch<C>,
+    t: C::ScalarField,
+    inc: C::ScalarField,
+) -> Result<(), CeremonyError> {
+    let points = G::points(batch);
+    if job.secret {
+        G::apply_secret_key(scale, points, t, inc)?;
+    } else {
+        G::apply_key(scale, points, t, inc)?;
+    }
+    Ok(())
+}
+
+/// Write a scaled job into the new file and its compressed form into the response hash,
+/// opening and closing its section around it, and keep the point the record needs.
+fn write_job<C: CeremonyCurve, G: Batched<C>>(
+    w: &mut BinFileWriter,
+    response: &mut Transcript,
+    job: &Job,
+    mut batch: Batch<C>,
+    lem: &mut [u8],
+    comp: &mut [u8],
+    kept: &mut [Option<Batch<C>>],
+) -> Result<(), CeremonyError> {
+    if job.done == 0 {
+        w.start_section(job.id)?;
+    }
+    let points = G::points(&mut batch);
+    let lem_out = &mut lem[..job.n * G::SG];
+    let comp_out = &mut comp[..job.n * G::SCG];
+    points
+        .par_iter()
+        .zip(lem_out.par_chunks_exact_mut(G::SG))
+        .zip(comp_out.par_chunks_exact_mut(G::SCG))
+        .for_each(|((p, l), c)| {
+            G::encode_lem(p, l);
+            G::encode_compressed(p, c);
+        });
+    w.write_bytes(lem_out)?;
+    // The hash still takes one `response_chunk` per update: the update boundaries are part
+    // of the bytes written (see `response_chunk`).
+    for c in comp_out.chunks(job.chunk * G::SCG) {
+        response.update(c);
+    }
+    if job.keep >= job.done && job.keep < job.done + job.n {
+        kept[job.plan] = Some(G::batch(vec![points[job.keep - job.done]]));
+    }
+    if job.done + job.n == job.n_points {
+        w.end_section()?;
+    }
+    Ok(())
+}
+
+/// The point [`write_job`] kept for plan `i`.
+fn kept_point<C: CeremonyCurve, G: Batched<C>, F: zeroize::Zeroize>(
+    kept: &mut [Option<Batch<C>>],
+    plans: &[SectionPlan<F>],
+    i: usize,
+) -> Result<Affine<G::Config>, CeremonyError> {
+    match kept[i].take() {
+        Some(mut b) => Ok(G::points(&mut b)[0]),
+        None => Err(CeremonyError::malformed(
+            plans[i].id,
             format!(
                 "section holds {} points, the record needs element {}",
-                plan.n_points, plan.keep
+                plans[i].n_points, plans[i].keep
             ),
-        )
+        )),
+    }
+}
+
+/// What [`process_sections`] keeps for the contribution record.
+struct Kept<C: CeremonyCurve> {
+    tau_g1: Affine<<G1 as Group<C>>::Config>,
+    tau_g2: Affine<<G2 as Group<C>>::Config>,
+    alpha_g1: Affine<<G1 as Group<C>>::Config>,
+    beta_g1: Affine<<G1 as Group<C>>::Config>,
+    beta_g2: Affine<<G2 as Group<C>>::Config>,
+}
+
+/// Transform the five sections into the new file, hashing the compressed form into the
+/// response as it goes, and return the points the contribution record keeps.
+///
+/// Reads and transforms [`KEY_GROUP`] `response_chunk`s a job and hashes them one
+/// `response_chunk` at a time. While one job is in the key scale, a second thread writes
+/// and hashes the job before it and then reads and checks the job after it, across the
+/// section boundaries too, so a device behind the key scale is not left idle for them.
+/// Peak memory is two jobs' points plus one job's encoded copy, independent of `power`.
+/// Everything that thread touches is public: the scalars stay on this one.
+fn process_sections<C: CeremonyCurve>(
+    ptau: &PtauOf<C>,
+    w: &mut BinFileWriter,
+    plans: &[SectionPlan<C::ScalarField>; 5],
+    response: &mut Transcript,
+    scale: &C::KeyScale<'_>,
+) -> Result<Kept<C>, CeremonyError> {
+    let jobs = Job::split(plans, C::SG1, C::SG2);
+    let width = |job: &Job, g1: usize, g2: usize| job.n * if job.g2 { g2 } else { g1 };
+    let mut lem = vec![
+        0u8;
+        jobs.iter()
+            .map(|j| width(j, C::SG1, C::SG2))
+            .max()
+            .unwrap_or(0)
+    ];
+    let mut comp = vec![
+        0u8;
+        jobs.iter()
+            .map(|j| width(j, C::SCG1, C::SCG2))
+            .max()
+            .unwrap_or(0)
+    ];
+    let mut kept: Vec<Option<Batch<C>>> = plans.iter().map(|_| None).collect();
+
+    let read = |job: &Job| {
+        if job.g2 {
+            read_job::<C, G2>(ptau, job)
+        } else {
+            read_job::<C, G1>(ptau, job)
+        }
+    };
+    let write = |w: &mut BinFileWriter,
+                 response: &mut Transcript,
+                 (job, batch): (Job, Batch<C>),
+                 lem: &mut [u8],
+                 comp: &mut [u8],
+                 kept: &mut [Option<Batch<C>>]| {
+        if job.g2 {
+            write_job::<C, G2>(w, response, &job, batch, lem, comp, kept)
+        } else {
+            write_job::<C, G1>(w, response, &job, batch, lem, comp, kept)
+        }
+    };
+
+    // Its own threads, a third of the pool's: the pool's are the key scale's ladders,
+    // which keep taking points until the call has none left, so work queued behind them
+    // would wait out the call.
+    let side = rayon::ThreadPoolBuilder::new()
+        .num_threads((rayon::current_num_threads() / 3).clamp(1, SIDE_THREADS))
+        .thread_name(|i| format!("ceremony-side-{i}"))
+        .build()
+        .map_err(|e| CeremonyError::Io(std::io::Error::other(e)))?;
+    let mut ahead = jobs.first().map(read).transpose()?;
+    let mut behind: Option<(Job, Batch<C>)> = None;
+    let mut t = plans[0].first;
+    for (i, job) in jobs.iter().enumerate() {
+        let plan = &plans[job.plan];
+        if job.done == 0 {
+            t = plan.first;
+        }
+        let mut batch = ahead.take().expect("each job is read before its turn");
+        let next = jobs.get(i + 1);
+        let (scaled, side) = std::thread::scope(|s| {
+            let side = s.spawn(|| {
+                side.install(|| {
+                    let written = match behind.take() {
+                        Some(b) => write(w, response, b, &mut lem, &mut comp, &mut kept),
+                        None => Ok(()),
+                    };
+                    // The job behind goes before the one ahead is read, so two jobs' points
+                    // are the most ever held.
+                    let read = match written {
+                        Ok(()) => next.map(read).transpose(),
+                        Err(_) => Ok(None),
+                    };
+                    (written, read)
+                })
+            });
+            let scaled = if job.g2 {
+                scale_job::<C, G2>(scale, job, &mut batch, t, plan.inc)
+            } else {
+                scale_job::<C, G1>(scale, job, &mut batch, t, plan.inc)
+            };
+            (scaled, side.join())
+        });
+        let (written, read) = side.unwrap_or_else(|e| std::panic::resume_unwind(e));
+        // Errors in file order: the job behind, this one, the one ahead.
+        written?;
+        scaled?;
+        ahead = read?;
+        behind = Some((*job, batch));
+        // `t = Fr.mul(t, Fr.exp(inc, n))`, so the next chunk starts where this one ended.
+        t = C::secret_fr_mul(&t, &C::secret_fr_pow(&plan.inc, job.n as u64));
+    }
+    if let Some(b) = behind {
+        write(w, response, b, &mut lem, &mut comp, &mut kept)?;
+    }
+
+    Ok(Kept {
+        tau_g1: kept_point::<C, G1, _>(&mut kept, plans, 0)?,
+        tau_g2: kept_point::<C, G2, _>(&mut kept, plans, 1)?,
+        alpha_g1: kept_point::<C, G1, _>(&mut kept, plans, 2)?,
+        beta_g1: kept_point::<C, G1, _>(&mut kept, plans, 3)?,
+        beta_g2: kept_point::<C, G2, _>(&mut kept, plans, 4)?,
     })
 }
 
@@ -497,19 +732,16 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     for (i, plan) in plans.iter().enumerate() {
         at += ptau::SECTION_FRAMING;
         starts[i] = at;
-        at += plan.n_points as u64
-            * if plan.id == ptau::S_TAU_G2 || plan.id == ptau::S_BETA_G2 {
-                C::SG2 as u64
-            } else {
-                C::SG1 as u64
-            };
+        at += plan.n_points as u64 * if plan.g2() { C::SG2 } else { C::SG1 } as u64;
     }
 
-    let tau_g1 = process_section::<C, G1>(&ptau, &mut w, &plans[0], &mut response, scale)?;
-    let tau_g2 = process_section::<C, G2>(&ptau, &mut w, &plans[1], &mut response, scale)?;
-    let alpha_g1 = process_section::<C, G1>(&ptau, &mut w, &plans[2], &mut response, scale)?;
-    let beta_g1 = process_section::<C, G1>(&ptau, &mut w, &plans[3], &mut response, scale)?;
-    let beta_g2 = process_section::<C, G2>(&ptau, &mut w, &plans[4], &mut response, scale)?;
+    let Kept {
+        tau_g1,
+        tau_g2,
+        alpha_g1,
+        beta_g1,
+        beta_g2,
+    } = process_sections::<C>(&ptau, &mut w, &plans, &mut response, scale)?;
 
     // Snapshot before the pubkey, which is the only reason `partialHash` is stored
     // (`powersoftau_contribute.js:86`).
@@ -1533,5 +1765,51 @@ mod tests {
     #[test]
     fn verification_propagates_g2_msm_errors() {
         check_errors::<G2>(ptau::S_TAU_G2, ptau::S_LAGRANGE_TAU_G2, "msm_g2");
+    }
+
+    /// Jobs cover each section in order, start on a `response_chunk` boundary, take
+    /// [`KEY_GROUP`] chunks where the section has them, and fold a last piece shorter than a
+    /// chunk into the job before it.
+    #[test]
+    fn jobs_split_sections_on_chunk_boundaries() {
+        // 2^16-byte points: chunks of 16 G1 and 8 G2, groups of 256 and 128.
+        let (sg1, sg2) = (1 << 16, 1 << 17);
+        let plan = |id: u32, n_points: usize| SectionPlan {
+            id,
+            n_points,
+            first: 0u64,
+            inc: 0u64,
+            secret: true,
+            keep: 0,
+        };
+        let plans = [
+            plan(ptau::S_TAU_G1, 256 * 3 + 5),
+            plan(ptau::S_TAU_G2, 128 * 2 + 8),
+            plan(ptau::S_ALPHA_TAU_G1, 256 + 17),
+            plan(ptau::S_BETA_TAU_G1, 9),
+            plan(ptau::S_BETA_G2, 1),
+        ];
+        let jobs = Job::split(&plans, sg1, sg2);
+        let sizes: Vec<(u32, usize, usize)> = jobs.iter().map(|j| (j.id, j.done, j.n)).collect();
+        assert_eq!(
+            sizes,
+            [
+                (2, 0, 256),
+                (2, 256, 256),
+                (2, 512, 261),
+                (3, 0, 128),
+                (3, 128, 128),
+                (3, 256, 8),
+                (4, 0, 256),
+                (4, 256, 17),
+                (5, 0, 9),
+                (6, 0, 1),
+            ]
+        );
+        for j in &jobs {
+            assert_eq!(j.g2, plans[j.plan].g2());
+            assert_eq!(j.chunk, if j.g2 { 8 } else { 16 }.min(j.n_points));
+            assert_eq!(j.done % j.chunk, 0);
+        }
     }
 }
