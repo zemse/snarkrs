@@ -133,8 +133,8 @@ crates/ceremony/src/transcript.rs:940-1000 | public | calculate_pubkey, create_p
 crates/ceremony/src/transcript.rs:1150-1180 | public | create_delta_key_of: structs moved
 crates/field/src/curve.rs:160-170 | documented | fr_from_montgomery_le: the drawn limbs against the modulus again, as sample_limbs
 crates/gpu-layout/src/bls12_381/mod.rs:570-585 | documented | Reduced::reduced: a device coordinate against p, most significant limb first
-crates/metal/src/bls12_381/ceremony/secret.rs:50-886 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results
-crates/metal/src/bls12_381/ceremony.rs:1-900 | public | counts, device errors
+crates/metal/src/bls12_381/ceremony/secret.rs:50-895 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results
+crates/metal/src/bls12_381/ceremony.rs:1-906 | public | counts, device errors
 crates/metal/src/bls12_381/msm.rs:380-395 | public | the open command buffer
 crates/metal/src/cb.rs:1-420 | public | command buffer status and retries
 crates/cuda/src/bls12_381/ceremony/secret.rs:50-320 | public | counts, dispatch shape, device errors, three spot checks on results

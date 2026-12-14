@@ -21,11 +21,11 @@
 //! of what is left following the two rates of the call so far ([`Queue`]), so neither
 //! waits on the other whatever else the machine is doing. Two threads keep a piece each
 //! on the device ([`WORKERS`]), so it runs one's while the other packs its next, and a
-//! piece's readback is the host pool's other threads'. A piece is a few command buffers of
-//! [`BUDGET`] threads, the count that fills the M2 Max's GPU: a buffer takes a thread's
-//! time whatever its thread count up to there (G1 2^11 threads 14.7 ms, 2^13 18.5; G2
-//! 33.5 and 47), so G2, whose buffers were 2^12 threads, ran at 112 k/s where 2^13 give
-//! 150. Its ladder is cut into two dispatches ([`SecGroup::SECRET_PHASES`]) to keep a
+//! piece's readback is the host pool's other threads'. A piece is a few command buffers
+//! of [`BUFFER_THREADS`] threads, the count that fills the M2 Max's GPU: a buffer takes a
+//! thread's time whatever its thread count up to there (G1 2^11 threads 14.7 ms, 2^13
+//! 18.5; G2 33.5 and 47), so G2, whose buffers were 2^12 threads, ran at 112 k/s where
+//! 2^13 give 150. Its ladder is cut into two dispatches ([`SecGroup::SECRET_PHASES`]) to keep a
 //! buffer under 30 ms, at 143 k/s. A piece's readback is held to reduced coordinates and
 //! to the curve, and three of its points to the CPU's ladder; a piece that fails is run
 //! once more, then reported.
@@ -59,7 +59,16 @@ const CPU_TASK: usize = 256;
 /// The fewest, at a slab's end, where a batch is sized to be done before the device is.
 const CPU_MIN: usize = 64;
 
-/// Command buffers a piece of the device's is, [`BUDGET`] threads each: what a worker
+/// Threads a command buffer of the secret kernels holds, in either group: unlike the public
+/// kernels' [`BUDGET`], a G2 product counts one. `G16_BLS_CER_SECRET_THREADS` overrides it.
+const BUFFER_THREADS: usize = 1 << 13;
+
+/// [`BUFFER_THREADS`], or its environment override.
+fn buffer_threads() -> usize {
+    env_usize("G16_BLS_CER_SECRET_THREADS", BUFFER_THREADS).max(1)
+}
+
+/// Command buffers a piece of the device's is, [`BUFFER_THREADS`] threads each: what a worker
 /// submits at a time, and what a failed readback runs again.
 const PIECE_BUFFERS: usize = 4;
 
@@ -125,7 +134,7 @@ pub(crate) trait SecGroup: CerGroup {
     /// a call goes by until it has measured its own, and the variable fixes.
     const SECRET_CPU_SHARE: usize;
     const SECRET_SHARE_VAR: &'static str;
-    /// Dispatches a ladder is cut into, so that a command buffer of [`BUDGET`] threads,
+    /// Dispatches a ladder is cut into, so that a command buffer of [`BUFFER_THREADS`] threads,
     /// which is what fills the device, stays near 20 ms: a thread's ladder is 14 ms on G1
     /// and 32 on G2 on the M2 Max.
     const SECRET_PHASES: usize;
@@ -614,7 +623,7 @@ impl BlsMetalCeremony {
     ) -> Result<SecretDispatch, ProveError> {
         let now = || t0.elapsed().as_micros() as u64;
         let began = now();
-        let per = env_usize("G16_BLS_CER_BUDGET", BUDGET).max(1);
+        let per = buffer_threads();
         let spans = spans(host::part_digits::<G>() as i32 - 1, phases::<G>());
         let piece = per * (PIECE_BUFFERS / spans.len()).max(1);
         let cap = piece.min(slab.len());
@@ -737,7 +746,7 @@ impl BlsMetalCeremony {
         }
         let k = self.secret_kernels()?;
         let s = self.secret_scratch::<G>(points.len())?;
-        let per = env_usize("G16_BLS_CER_BUDGET", BUDGET).max(1);
+        let per = buffer_threads();
         let spans = spans(host::part_digits::<G>() as i32 - 1, phases::<G>());
         let mut got = points.to_vec();
         self.host
@@ -1012,7 +1021,10 @@ mod tests {
         }
         let w = sent[0].1;
         assert_eq!(w.threads, n as u64);
-        assert_eq!(w.dispatches, (n.div_ceil(BUDGET) * phases::<P>()) as u64);
+        assert_eq!(
+            w.dispatches,
+            (n.div_ceil(BUFFER_THREADS) * phases::<P>()) as u64
+        );
         assert_eq!(w.scalar_bytes, 32 * n as u64);
         assert_eq!(w.out_bytes, (3 * core::mem::size_of::<P::Co>() * n) as u64);
         assert_eq!(w.point_bytes, (core::mem::size_of::<P::Aff>() * n) as u64);
@@ -1021,7 +1033,7 @@ mod tests {
     #[test]
     fn secret_products_are_the_cpu_ladders_g1() {
         let Some(e) = engine() else { return };
-        for n in [1, 2, 65, 3000, BUDGET + 77] {
+        for n in [1, 2, 65, 3000, BUFFER_THREADS + 77] {
             case::<g1::Config>(&e, n);
         }
     }
@@ -1029,7 +1041,7 @@ mod tests {
     #[test]
     fn secret_products_are_the_cpu_ladders_g2() {
         let Some(e) = engine() else { return };
-        for n in [1, 3, 700, BUDGET / 2 + 5] {
+        for n in [1, 3, 700, BUFFER_THREADS / 2 + 5] {
             case::<g2::Config>(&e, n);
         }
     }
@@ -1045,7 +1057,7 @@ mod tests {
             (-Fr::from(1u64), Fr::from(GLV_LAMBDA)),
             (Fr::from(1u64), Fr::from(1u64)),
         ];
-        let (n1, n2) = (5 * BUDGET + 3000, BUDGET + 600);
+        let (n1, n2) = (5 * BUFFER_THREADS + 3000, BUFFER_THREADS + 600);
         let mut sent = Vec::new();
         for (first, inc) in keys {
             for share in [Share::Measured, Share::Fixed(300)] {
@@ -1092,17 +1104,17 @@ mod tests {
     /// order its threads come and go in, and whichever side is left takes the rest.
     #[test]
     fn queue_hands_every_point_out_once() {
-        let (per, piece) = (BUDGET, 4 * BUDGET);
+        let (per, piece) = (BUFFER_THREADS, 4 * BUFFER_THREADS);
         for (n, share, cpus, devs) in [
-            (5 * BUDGET + 777, Share::Measured, 3, 2),
-            (5 * BUDGET + 777, Share::Fixed(200), 3, 2),
-            (20 * BUDGET + 1, Share::Measured, 12, 2),
-            (BUDGET / 2, Share::Measured, 3, 2),
+            (5 * BUFFER_THREADS + 777, Share::Measured, 3, 2),
+            (5 * BUFFER_THREADS + 777, Share::Fixed(200), 3, 2),
+            (20 * BUFFER_THREADS + 1, Share::Measured, 12, 2),
+            (BUFFER_THREADS / 2, Share::Measured, 3, 2),
             (700, Share::Measured, 3, 2),
             (700, Share::Fixed(0), 3, 2),
             (700, Share::Fixed(1000), 3, 2),
-            (3 * BUDGET, Share::Measured, 0, 2),
-            (3 * BUDGET, Share::Measured, 3, 0),
+            (3 * BUFFER_THREADS, Share::Measured, 0, 2),
+            (3 * BUFFER_THREADS, Share::Measured, 3, 0),
         ] {
             let mut slab = vec![G1Affine::identity(); n];
             let mut q = Queue::<g1::Config>::new(&mut slab, share, (per, piece), (cpus, devs));

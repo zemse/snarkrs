@@ -63,6 +63,12 @@ pub const NAME: &str = "metal";
 /// 550), a price the retries cost many times over.
 const BUDGET: usize = 1 << 13;
 
+/// [`BUDGET`], or `G16_BLS_CER_BUDGET`, in `G`'s products: the threads of a command buffer
+/// of the public kernels. The secret key scale's are its own (`secret::BUFFER_THREADS`).
+fn budget<G: CerGroup>() -> usize {
+    (env_usize("G16_BLS_CER_BUDGET", BUDGET) / G::WEIGHT).max(1)
+}
+
 /// Points a key-scale or multiplication attempt takes; a longer input is several.
 const SLAB: usize = 1 << 20;
 
@@ -388,7 +394,7 @@ impl BlsMetalCeremony {
             &self.device,
             crate::alloc::bytes(&[n, core::mem::size_of::<G::X>()])?,
         )?;
-        let per = (env_usize("G16_BLS_CER_BUDGET", BUDGET) / G::WEIGHT).max(1);
+        let per = budget::<G>();
         autoreleasepool(|_| {
             crate::cb::with_retry(&self.queue, |queue| {
                 let mut sub = Submit::new(queue, &k.seal);
@@ -492,7 +498,7 @@ impl BlsMetalCeremony {
             });
         }
         let butterflies = n / 2;
-        let per = (env_usize("G16_BLS_CER_BUDGET", BUDGET) / G::WEIGHT).max(1);
+        let per = budget::<G>();
         for e in 1..=bits {
             let (src, dst) = (&bufs[(e as usize - 1) % 2], &bufs[e as usize % 2]);
             let half = 1usize << (e - 1);

@@ -70,6 +70,17 @@ public, keep the faster variable-time kernels. The kernels' generated code was n
 at the instruction level. See the [Metal](crates/metal/src/bls12_381/ceremony/secret.rs)
 and [CUDA](crates/cuda/src/bls12_381/ceremony/secret.rs) key scales.
 
+The Metal BLS12-381 ceremony reads a few tuning variables. `G16_BLS_CER_BUDGET` (8192) is
+the G1 products a command buffer of the public kernels holds, a G2 product counting two:
+a beacon's key scale, the other multiplications and the group FFT's passes.
+`G16_BLS_CER_SECRET_THREADS` (8192) is the threads a command buffer of the secret key
+scale holds, in either group. `G16_BLS_METAL_SECRET_PHASES_G1` and `_G2` (1 and 2) cut a
+secret ladder into that many dispatches, and `G16_BLS_METAL_SECRET_CPU_SHARE_G1` and
+`_G2` fix the permille of a secret call's points the CPU's ladders take, which a call
+otherwise sets from its measured rates. `G16_BLS_METAL_PROFILE` prints each secret call's
+stages on stderr. A contribution checks the next batch of points while the key scale runs
+on this one, on a side pool of up to four threads, so the device does not wait on it.
+
 ## failure policies
 
 Checked `prove` verifies its proof before returning it. Backend-internal submission
