@@ -28,6 +28,7 @@ mod resources {
 }
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use snarkrs_ceremony::setup::{self, SetupReport};
 use snarkrs_formats::binfile::BinFile;
@@ -266,6 +267,42 @@ fn refuses_a_ptau_it_cannot_use() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Run snarkjs with stdout and stderr in files under `dir`, named by `tag`. snarkjs ends
+/// with `process.exit`, and Node writes to a pipe asynchronously, so a pipe can lose the
+/// tail of what it printed, which is where `ZKey Ok!` and an error are.
+fn snarkjs_in(dir: &Path, tag: &str, cmd: &mut Command) -> Output {
+    let (out, err) = (
+        dir.join(format!("{tag}.stdout")),
+        dir.join(format!("{tag}.stderr")),
+    );
+    let status = cmd
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {cmd:?}: {e}"));
+    let o = Output {
+        status,
+        stdout: std::fs::read(&out).unwrap(),
+        stderr: std::fs::read(&err).unwrap(),
+    };
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&err);
+    o
+}
+
+/// The exit status, all of stderr and the last 40 lines of stdout, where snarkjs' logger
+/// prints its errors.
+fn said(o: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+    format!(
+        "{}\nstderr:\n{}\nstdout (last 40 lines):\n{tail}",
+        o.status,
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
 /// Whole-file byte equality against a live `snarkjs groth16 setup`, then `snarkjs zkey
 /// verify` over what we wrote.
 ///
@@ -294,14 +331,21 @@ fn matches_snarkjs_bytes() {
         let theirs = dir.join(format!("{}-snarkjs.zkey", case.dir));
         run(case, &ours);
 
-        let out = resources::snarkjs_at(&cli)
-            .env("NODE_OPTIONS", "--max-old-space-size=16384")
-            .arg("groth16")
-            .arg("setup")
-            .args([&r1cs, &ptau, &theirs])
-            .output()
-            .expect("snarkjs");
-        assert!(out.status.success(), "{}: snarkjs setup failed", case.dir);
+        let out = snarkjs_in(
+            &dir,
+            &format!("{}-setup", case.dir),
+            resources::snarkjs_at(&cli)
+                .env("NODE_OPTIONS", "--max-old-space-size=16384")
+                .arg("groth16")
+                .arg("setup")
+                .args([&r1cs, &ptau, &theirs]),
+        );
+        assert!(
+            out.status.success(),
+            "{}: snarkjs setup failed: {}",
+            case.dir,
+            said(&out)
+        );
 
         let a = std::fs::read(&ours).unwrap();
         let b = std::fs::read(&theirs).unwrap();
@@ -314,18 +358,20 @@ fn matches_snarkjs_bytes() {
             first.unwrap()
         );
 
-        let out = resources::snarkjs_at(&cli)
-            .env("NODE_OPTIONS", "--max-old-space-size=16384")
-            .arg("zkey")
-            .arg("verify")
-            .args([&r1cs, &ptau, &ours])
-            .output()
-            .expect("snarkjs");
+        let out = snarkjs_in(
+            &dir,
+            &format!("{}-verify", case.dir),
+            resources::snarkjs_at(&cli)
+                .env("NODE_OPTIONS", "--max-old-space-size=16384")
+                .arg("zkey")
+                .arg("verify")
+                .args([&r1cs, &ptau, &ours]),
+        );
         assert!(
             out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ZKey Ok!"),
-            "{}: snarkjs zkey verify rejected our key:\n{}",
+            "{}: snarkjs zkey verify rejected our key: {}",
             case.dir,
-            String::from_utf8_lossy(&out.stdout)
+            said(&out)
         );
         ran += 1;
         let _ = std::fs::remove_file(&ours);
