@@ -25,10 +25,10 @@
 //! of [`BUFFER_THREADS`] threads, the count that fills the M2 Max's GPU: a buffer takes a
 //! thread's time whatever its thread count up to there (G1 2^11 threads 14.7 ms, 2^13
 //! 18.5; G2 33.5 and 47), so G2, whose buffers were 2^12 threads, ran at 112 k/s where
-//! 2^13 give 150. Its ladder is cut into two dispatches ([`SecGroup::SECRET_PHASES`]) to keep a
-//! buffer under 30 ms, at 143 k/s. A piece's readback is held to reduced coordinates and
-//! to the curve, and three of its points to the CPU's ladder; a piece that fails is run
-//! once more, then reported.
+//! 2^13 give 150. Its ladder is cut into two dispatches ([`SecGroup::SECRET_PHASES`]) to
+//! keep a buffer under 30 ms, at 143 k/s. A piece's readback is held to reduced
+//! coordinates and to the curve, and three of its points to the CPU's ladder; a piece that
+//! fails is run once more, then reported.
 //!
 //! What a piece sends is a function of its point count and the group, and which points
 //! are whose a function of the count and of the two sides' clocks, or of the count alone
