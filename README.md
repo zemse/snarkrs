@@ -255,13 +255,13 @@ one at about 3 times.
 A contribution's key is secret, so `contribute` takes constant-time ladders on the CPU and
 on Metal alike (a kernel of its own, `bls_sec_mul_*`: every digit odd and nonzero, the table
 read by a masked scan, complete formulas); a beacon's key is public and keeps the faster
-kernel. M2 Max under load 32 to 48, interleaved rounds:
+kernel. M2 Max under load 15 to 50, five interleaved rounds (three at power 19):
 
 | command | input | cpu (s) | metal (s) |
 | --- | --- | ---: | ---: |
-| `ptau contribute` | power 16 | 6.0-6.8 | 2.3-2.8 |
-| `ptau contribute` | power 19 | 39.9-43.0 | 12.1-16.3 |
-| `zkey contribute` js_16x16_d32 | 2^18 | 5.8-8.0 | 1.3-2.2 |
+| `ptau contribute` | power 16 | 3.97-4.13 | 1.18-1.25 |
+| `ptau contribute` | power 19 | 31.9-32.5 | 10.0-10.2 |
+| `zkey contribute` js_16x16_d32 | 2^18 | 3.99-4.13 | 1.01-1.08 |
 
 The ceremony runs on CUDA too (`--backend cuda`; `auto` takes it for the group FFT where
 Metal is not built), again writing the CPU's bytes: the group FFT, the multiexp and setup's
