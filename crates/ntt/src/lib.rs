@@ -288,12 +288,13 @@ impl CpuNtt {
             #[cfg(target_arch = "x86_64")]
             if let Some(x) = &self.ifma {
                 let bt = Self::ifma_blocks(x, &local);
-                a.par_chunks_mut(CACHE_BLOCK).for_each_init(
-                    || ifma::scratch(CACHE_BLOCK),
-                    // SAFETY: `ifma` is only `Some` where the kernels run, and every chunk
-                    // is a whole CACHE_BLOCK because `n` is a larger power of two.
-                    |s, block| unsafe { ifma::block_dit::<INV>(block, s, &bt) },
-                );
+                a.par_chunks_mut(CACHE_BLOCK).for_each(|block| {
+                    ifma::with_scratch(CACHE_BLOCK / 8, |s| {
+                        // SAFETY: `ifma` is only `Some` where the kernels run, and every
+                        // chunk is a whole CACHE_BLOCK because `n` is a larger power of two.
+                        unsafe { ifma::block_dit::<INV>(block, s, &bt) }
+                    })
+                });
                 self.dit_outer_passes::<INV>(a, twiddles, CACHE_BLOCK);
                 return;
             }
@@ -389,11 +390,12 @@ impl CpuNtt {
             #[cfg(target_arch = "x86_64")]
             if let Some(x) = &self.ifma {
                 let bt = Self::ifma_blocks(x, &local);
-                a.par_chunks_mut(CACHE_BLOCK).for_each_init(
-                    || ifma::scratch(CACHE_BLOCK),
+                a.par_chunks_mut(CACHE_BLOCK).for_each(|block| {
                     // SAFETY: as in `dit_passes`.
-                    |s, block| unsafe { ifma::block_dif::<INV>(block, s, &bt) },
-                );
+                    ifma::with_scratch(CACHE_BLOCK / 8, |s| unsafe {
+                        ifma::block_dif::<INV>(block, s, &bt)
+                    })
+                });
                 return;
             }
             a.par_chunks_mut(CACHE_BLOCK).for_each(|block| {
@@ -527,11 +529,12 @@ impl CpuNtt {
             self.dif_outer_passes::<true>(a, &twiddles, CACHE_BLOCK / 2);
             a.par_chunks_mut(CACHE_BLOCK)
                 .zip(c16.par_chunks(CACHE_BLOCK))
-                .for_each_init(
-                    || ifma::scratch(CACHE_BLOCK),
+                .for_each(|(block, tab)| {
                     // SAFETY: as in `dit_passes`; the table has one entry per element.
-                    |s, (block, tab)| unsafe { ifma::block_fused(block, tab, s, &bt) },
-                );
+                    ifma::with_scratch(CACHE_BLOCK / 8, |s| unsafe {
+                        ifma::block_fused(block, tab, s, &bt)
+                    })
+                });
             self.dit_outer_passes::<false>(a, &twiddles, CACHE_BLOCK);
             return;
         }

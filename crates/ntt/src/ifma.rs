@@ -25,6 +25,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use core::arch::x86_64::*;
+use std::cell::RefCell;
 
 use snarkrs_field::raw::FR_MOD;
 use snarkrs_field::Fr;
@@ -521,42 +522,33 @@ fn transpose8(a: &mut [V]) {
 // Block kernels: a CACHE_BLOCK of `Fr` through scratch lanes.
 // ---------------------------------------------------------------------------
 
-/// Scratch for one block, zeroed again when it drops: the lanes hold images of the vector,
-/// which in a proof is the witness's.
-pub(crate) struct Scratch(Vec<V>);
-
-/// Scratch for one block, `block / 8` vectors.
-pub(crate) fn scratch(block: usize) -> Scratch {
-    // SAFETY: an all-zero bit pattern is a valid __m512i.
-    Scratch(vec![unsafe { core::mem::zeroed() }; block / 8])
+thread_local! {
+    static SCRATCH: RefCell<Vec<V>> = const { RefCell::new(Vec::new()) };
 }
 
-impl core::ops::Deref for Scratch {
-    type Target = [V];
-    fn deref(&self) -> &[V] {
-        &self.0
-    }
+/// `f` on `vectors` scratch vectors of this thread, all zero. Every `f` here leaves them
+/// zero again: the lanes hold images of the vector, which in a proof is the witness's, so
+/// each block kernel clears a vector with [`wipe`] as it stores it back. A block's own 80 KiB
+/// per rayon split, wiped when it dropped, cost one transform at 2^18 5% on the c7i.
+pub(crate) fn with_scratch(vectors: usize, f: impl FnOnce(&mut [V])) {
+    SCRATCH.with_borrow_mut(|s| {
+        if s.len() < vectors {
+            // SAFETY: an all-zero bit pattern is a valid __m512i.
+            s.resize(vectors, unsafe { core::mem::zeroed() });
+        }
+        f(&mut s[..vectors]);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    })
 }
 
-impl core::ops::DerefMut for Scratch {
-    fn deref_mut(&mut self) -> &mut [V] {
-        &mut self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        wipe(&mut self.0);
-    }
-}
-
-/// Zero `s` so the stores survive, as `snarkrs_groth16::scrub`: volatile writes, one fence.
-fn wipe(s: &mut [V]) {
-    for x in s.iter_mut() {
-        // SAFETY: `x` is a valid, aligned, exclusive `&mut V`, and zero is a valid one.
-        unsafe { core::ptr::write_volatile(x, core::mem::zeroed()) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+/// Zero one scratch vector by volatile writes, which the optimiser may not drop; the fence
+/// is [`with_scratch`]'s. In the loop that stores the vector back, under the kernels' target
+/// features: outside them a volatile `V` is a memset into the stack and a volatile memcpy
+/// out of it, two calls per 320 bytes.
+#[inline(always)]
+fn wipe(x: &mut V) {
+    // SAFETY: `x` is a valid, aligned, exclusive `&mut V`, and zero is a valid one.
+    unsafe { core::ptr::write_volatile(x, core::mem::zeroed()) };
 }
 
 /// Passes `half = 8 .. block/2` of a DIT, consecutive layout.
@@ -663,8 +655,9 @@ pub(crate) unsafe fn block_dit<const INV: bool>(block: &mut [Fr], s: &mut [V], t
         transpose8(run);
     }
     dit_body::<INV>(s, t);
-    for (g, v) in s.iter().enumerate() {
+    for (g, v) in s.iter_mut().enumerate() {
         store8(p.add(8 * g), v);
+        wipe(v);
     }
 }
 
@@ -682,8 +675,9 @@ pub(crate) unsafe fn block_dif<const INV: bool>(block: &mut [Fr], s: &mut [V], t
     for (g, run) in s.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         transpose8(run);
         tail::<INV>(run, t);
-        for (i, v) in run.iter().enumerate() {
+        for (i, v) in run.iter_mut().enumerate() {
             store8_stride8(p.add(64 * g + i), v);
+            wipe(v);
         }
     }
 }
@@ -711,8 +705,9 @@ pub(crate) unsafe fn block_fused(block: &mut [Fr], coset16: &[Fr], s: &mut [V], 
         transpose8(run);
     }
     dit_body::<false>(s, t);
-    for (g, v) in s.iter().enumerate() {
+    for (g, v) in s.iter_mut().enumerate() {
         store8(p.add(8 * g), v);
+        wipe(v);
     }
 }
 
@@ -899,18 +894,41 @@ mod tests {
         }
     }
 
-    /// A scratch drops through `wipe`, which leaves no limb set.
+    /// Lanes of this thread's scratch, and how many of their limbs are not zero.
+    fn scratch_left() -> (usize, usize) {
+        SCRATCH.with_borrow(|s| {
+            let limbs = s.iter().flatten();
+            let set = limbs
+                .flat_map(|x| unsafe { core::mem::transmute::<__m512i, [u64; 8]>(*x) })
+                .filter(|&l| l != 0);
+            (s.len(), set.count())
+        })
+    }
+
+    /// Every thread a transform ran on holds its scratch zeroed afterwards: the fused
+    /// `intt_coset_ntt` and both directions, so each of the three block kernels.
     #[test]
-    fn a_wiped_scratch_is_zero() {
-        let mut s = scratch(64);
-        for x in s.iter_mut() {
-            *x = unsafe { core::mem::transmute::<[u64; 40], V>([u64::MAX; 40]) };
+    fn scratch_is_zero_after_a_transform() {
+        if !have() {
+            return;
         }
-        wipe(&mut s);
-        let limbs = s.iter().flatten();
-        let set = limbs
-            .flat_map(|x| unsafe { core::mem::transmute::<__m512i, [u64; 8]>(*x) })
-            .filter(|&l| l != 0);
-        assert_eq!(set.count(), 0);
+        let n = 1 << 16;
+        let domain = snarkrs_field::Domain::new(n).unwrap();
+        let shift = domain.proving_coset_shift().unwrap();
+        let ntt = crate::CpuNtt::new();
+        assert!(ntt.uses_ifma());
+        let v: Vec<Fr> = (0..n as u64).map(|i| Fr::from(i * 7 + 3)).collect();
+        for which in 0..3 {
+            let mut x = v.clone();
+            match which {
+                0 => ntt.intt_coset_ntt(&domain, &mut x, shift),
+                1 => ntt.ntt(&domain, &mut x, crate::Direction::Forward),
+                _ => ntt.ntt(&domain, &mut x, crate::Direction::Inverse),
+            }
+            let mut left = rayon::broadcast(|_| scratch_left());
+            left.push(scratch_left());
+            assert!(left.iter().any(|&(lanes, _)| lanes > 0));
+            assert!(left.iter().all(|&(_, set)| set == 0), "{which}: {left:?}");
+        }
     }
 }
