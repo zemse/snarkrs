@@ -219,6 +219,59 @@ fn metal_backend() -> Result<Box<dyn Backend>> {
     Err(no_metal())
 }
 
+/// A backend that reads a key file straight into its own buffers: [`ProvingKeyOf::load`]
+/// and [`Backend::prepare`] in one pass, with every check `load` makes.
+///
+/// [`ProvingKeyOf::load`]: snarkrs_formats::ProvingKeyOf::load
+pub trait OnePassLoad<C: snarkrs_groth16::Groth16Curve = snarkrs_field::Bn254>:
+    Send + Sync
+{
+    fn name(&self) -> &'static str;
+    /// A key the device has no room for fails with its [`snarkrs_groth16::ProveError`] as
+    /// the error itself, so `downcast_ref` finds it, as it does after `prepare`.
+    fn load(&self, zkey: &std::path::Path) -> Result<Box<dyn snarkrs_groth16::PreparedCircuit<C>>>;
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+impl OnePassLoad for snarkrs_metal::MetalBackend {
+    fn name(&self) -> &'static str {
+        Backend::name(self)
+    }
+
+    fn load(&self, zkey: &std::path::Path) -> Result<Box<dyn snarkrs_groth16::PreparedCircuit>> {
+        match snarkrs_metal::MetalBackend::load(self, zkey) {
+            Ok(circuit) => Ok(Box::new(circuit)),
+            Err(snarkrs_metal::LoadError::Key(e)) => Err(e.into()),
+            Err(snarkrs_metal::LoadError::Prove(e)) => Err(e.into()),
+        }
+    }
+}
+
+/// [`make_backend`] (or [`make_constant_work_backend`]) for `kind` where it has a
+/// [`OnePassLoad`], which is Metal ([`snarkrs_metal::MetalBackend::load`]); `None` for
+/// the others, and for Metal where this binary cannot open it, so the caller's
+/// `make_backend` says why.
+pub fn one_pass_backend(
+    kind: BackendKind,
+    constant_work: bool,
+) -> Result<Option<Box<dyn OnePassLoad>>> {
+    match kind {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        BackendKind::Metal => {
+            let backend = match constant_work {
+                true => snarkrs_metal::MetalBackend::constant_work(),
+                false => snarkrs_metal::MetalBackend::new(),
+            }
+            .map_err(|e| unavailable(BackendKind::Metal, e))?;
+            Ok(Some(Box::new(backend)))
+        }
+        _ => {
+            let _ = constant_work;
+            Ok(None)
+        }
+    }
+}
+
 /// CUDA has one fewer failure mode than Metal, and it is worth saying why.
 ///
 /// `snarkrs-cuda` uses `cudarc` with `dynamic-loading`, so it compiles on any target and

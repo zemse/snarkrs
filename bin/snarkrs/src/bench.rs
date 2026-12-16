@@ -347,17 +347,38 @@ fn cold_inprocess<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Re
         let mut t = StageTimings::default();
         let start = Instant::now();
 
-        let pk = ProvingKeyOf::<C>::load(&v.zkey())
-            .with_context(|| format!("{}: loading circuit.zkey", v.name))?;
-        let n_public = pk.n_public;
-        let witness = WitnessOf::<C>::load(&v.wtns())
-            .with_context(|| format!("{}: loading circuit.wtns", v.name))?
-            .0;
-        // Before the prepare, so a witness too short for the key fails here rather than
-        // after a full proof. The copy is `n_public` field elements.
-        let public = public_of(&witness, n_public)?;
-        let circuit =
-            backend::<C>(args, &pk, &witness, Residency::OneShot, rep == 1)?.prepare(pk)?;
+        let load_witness = || {
+            WitnessOf::<C>::load(&v.wtns())
+                .with_context(|| format!("{}: loading circuit.wtns", v.name))
+                .map(|w| w.0)
+        };
+        // A backend that loads the key in one pass (Metal on BN254) does, as `groth16
+        // prove` does, so this row prices the same load the command pays.
+        let one_pass = match args.backend.kind() {
+            Some(kind) => C::one_pass(kind, args.constant_work)?,
+            None => None,
+        };
+        let (circuit, witness, public) = match one_pass {
+            Some(one_pass) => {
+                let circuit = one_pass
+                    .load(&v.zkey())
+                    .with_context(|| format!("{}: loading circuit.zkey", v.name))?;
+                let witness = load_witness()?;
+                let public = public_of(&witness, circuit.n_public())?;
+                (circuit, witness, public)
+            }
+            None => {
+                let pk = ProvingKeyOf::<C>::load(&v.zkey())
+                    .with_context(|| format!("{}: loading circuit.zkey", v.name))?;
+                let witness = load_witness()?;
+                // Before the prepare, so a witness too short for the key fails here rather
+                // than after a full proof. The copy is `n_public` field elements.
+                let public = public_of(&witness, pk.n_public)?;
+                let circuit =
+                    backend::<C>(args, &pk, &witness, Residency::OneShot, rep == 1)?.prepare(pk)?;
+                (circuit, witness, public)
+            }
+        };
         let prepare_ms = ms(start);
 
         let proof = prove_unchecked(circuit.as_ref(), &witness, &mut rng, &mut t)?;

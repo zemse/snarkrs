@@ -18,7 +18,7 @@ use snarkrs_formats::ProvingKeyOf;
 use snarkrs_groth16::{bls_cpu::BlsCpuBackend, Backend, Groth16Curve};
 use snarkrs_witness::WitnessError;
 
-use crate::{auto, log, BackendKind};
+use crate::{auto, log, BackendKind, OnePassLoad};
 
 /// A curve the CLI proves on.
 pub trait CliCurve: Groth16Curve {
@@ -38,6 +38,16 @@ pub trait CliCurve: Groth16Curve {
 
     /// The witness circom's native binary computes for `input`.
     fn native_witness(bin: &Path, input: &Path) -> Result<Vec<Self::ScalarField>, WitnessError>;
+
+    /// [`Self::backend`] where `kind` loads a key in one pass ([`OnePassLoad`]); `None`
+    /// where it has no such load and the caller loads the key and prepares it.
+    fn one_pass(
+        kind: BackendKind,
+        constant_work: bool,
+    ) -> Result<Option<Box<dyn OnePassLoad<Self>>>> {
+        let _ = (kind, constant_work);
+        Ok(None)
+    }
 }
 
 impl CliCurve for Bn254 {
@@ -64,6 +74,10 @@ impl CliCurve for Bn254 {
 
     fn native_witness(bin: &Path, input: &Path) -> Result<Vec<snarkrs_field::Fr>, WitnessError> {
         snarkrs_witness::native::calculate(bin, input, None)
+    }
+
+    fn one_pass(kind: BackendKind, constant_work: bool) -> Result<Option<Box<dyn OnePassLoad>>> {
+        crate::one_pass_backend(kind, constant_work)
     }
 }
 

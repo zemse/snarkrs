@@ -109,7 +109,7 @@ use snarkrs_formats::{
 use snarkrs_groth16::{
     prove::{prove, prove_trace, prove_unchecked},
     verify::{verify, VerifyError},
-    ProveError, StageTimings,
+    PreparedCircuit, ProveError, StageTimings,
 };
 #[cfg(feature = "witness-wasm")]
 use snarkrs_witness::Input;
@@ -2422,6 +2422,13 @@ impl<P: ark_ff::FpConfig<4>> Drop for Scrubbed<P> {
     }
 }
 
+/// What `run_prove` reads the zkey into: the key, for a backend to prepare, or the
+/// circuit itself where the backend loads a key in one pass.
+enum Key<C: CliCurve> {
+    Loaded(Box<ProvingKeyOf<C>>),
+    Prepared(Box<dyn PreparedCircuit<C>>),
+}
+
 fn run_prove<C: CliCurve>(
     zkey: &Path,
     witness: WitnessFrom<C::ScalarField>,
@@ -2445,8 +2452,18 @@ fn run_prove<C: CliCurve>(
     // Before the key is read: a backend this binary cannot run, or one that cannot keep
     // --constant-work's promise, is refused without the load.
     let backend_of = |kind| C::backend(kind, constant_work);
+    // A backend that loads the key in one pass (Metal on BN254) is the explicit one. It
+    // makes every check the key's load makes but the subgroup check, so --subgroup-check
+    // loads, then prepares.
+    let one_pass = match backend.kind() {
+        Some(kind) if !subgroup_check => C::one_pass(kind, constant_work)?,
+        _ => None,
+    };
     // `auto` needs the key and the witness to choose, so it is built below, at prepare.
-    let explicit = backend.kind().map(backend_of).transpose()?;
+    let explicit = match one_pass {
+        Some(_) => None,
+        None => backend.kind().map(backend_of).transpose()?,
+    };
     // This process is about to hold the witness in the clear. `panic = "abort"` means a crash
     // runs no destructor, so nothing below gets to scrub it, and a core file would write it
     // to disk.
@@ -2458,21 +2475,48 @@ fn run_prove<C: CliCurve>(
         }
         .with_context(|| format!("loading {}", zkey.display()))
     };
-    let (generated, witness, pk) = match witness {
-        WitnessFrom::File(path) => (None, Some(path), load()?),
+    let load_key = || -> Result<Key<C>> {
+        let Some(one_pass) = &one_pass else {
+            return load().map(|pk| Key::Loaded(Box::new(pk)));
+        };
+        match one_pass.load(zkey) {
+            // As a key refused for memory at prepare does below.
+            Err(e)
+                if fallback
+                    && matches!(e.downcast_ref(), Some(ProveError::DeviceMemory { .. })) =>
+            {
+                let cause = snarkrs_cli::fallback::Cause::DeviceMemory(e.to_string());
+                eprintln!(
+                    "warning: the {} proof {cause}; proving on the cpu",
+                    one_pass.name()
+                );
+                Ok(Key::Prepared(
+                    backend_of(BackendKind::Cpu)?.prepare(load()?)?,
+                ))
+            }
+            loaded => loaded
+                .map(Key::Prepared)
+                .with_context(|| format!("loading {}", zkey.display())),
+        }
+    };
+    let (generated, witness, key) = match witness {
+        WitnessFrom::File(path) => (None, Some(path), load_key()?),
         // The key loads on a second thread while the witness is computed on this one: the
         // wasm calculator runs single threaded, so the load's parallel decode has the rest
         // of the machine. A witness error still wins, once the load has been waited out.
         WitnessFrom::Generate(generate) => {
             let (w, pk) = std::thread::scope(|s| {
-                let pk = s.spawn(load);
+                let pk = s.spawn(load_key);
                 let w = generate().map(Scrubbed);
                 (w, pk.join().expect("the key load does not panic"))
             });
             (Some(w?), None, pk?)
         }
     };
-    let n_public = pk.n_public;
+    let (n_public, n_vars) = match &key {
+        Key::Loaded(pk) => (pk.n_public, pk.n_vars),
+        Key::Prepared(circuit) => (circuit.n_public(), circuit.n_vars()),
+    };
     // `n_public` comes from the zkey and decides how much of the witness is written to
     // public.json. A key that overstates it publishes private wires, and its own vk agrees
     // with it, so self-verify cannot tell. An independent vkey can: its IC has exactly one
@@ -2499,10 +2543,10 @@ fn run_prove<C: CliCurve>(
         // With no vkey, the one lie that can be refused without one: a key that calls every
         // wire public would write the whole witness out.
         None => anyhow::ensure!(
-            n_public + 1 < pk.n_vars,
+            n_public + 1 < n_vars,
             "the zkey declares all {} witness wires public, so public.json would hold the \
              entire witness; pass --vkey to confirm the circuit really has no private inputs",
-            pk.n_vars - 1
+            n_vars - 1
         ),
     }
     let owned = match (generated, witness) {
@@ -2510,11 +2554,11 @@ fn run_prove<C: CliCurve>(
             // A generator built from another circuit, which a .wtns cannot be checked for
             // until the prover trips over it.
             anyhow::ensure!(
-                w.0.len() == pk.n_vars,
+                w.0.len() == n_vars,
                 "the witness generator produced {} wires and the zkey has {}: they are not \
                  the same circuit",
                 w.0.len(),
-                pk.n_vars
+                n_vars
             );
             w
         }
@@ -2536,29 +2580,34 @@ fn run_prove<C: CliCurve>(
     // A key the device has no room for is refused before anything is uploaded and would be
     // refused again, so under --fallback it goes straight to the CPU, as a proof refused for
     // memory does.
-    let prover = match explicit {
-        Some(prover) => prover,
-        None => {
-            C::auto(
-                &pk,
-                w,
-                constant_work,
-                snarkrs_cli::auto::Residency::OneShot,
-                snarkrs_cli::auto::pool_threads(threads),
-            )?
-            .1
+    let circuit = match key {
+        Key::Prepared(circuit) => circuit,
+        Key::Loaded(pk) => {
+            let prover = match explicit {
+                Some(prover) => prover,
+                None => {
+                    C::auto(
+                        &pk,
+                        w,
+                        constant_work,
+                        snarkrs_cli::auto::Residency::OneShot,
+                        snarkrs_cli::auto::pool_threads(threads),
+                    )?
+                    .1
+                }
+            };
+            match prover.prepare(*pk) {
+                Err(e @ ProveError::DeviceMemory { .. }) if fallback => {
+                    let cause = snarkrs_cli::fallback::Cause::DeviceMemory(e.to_string());
+                    eprintln!(
+                        "warning: the {} proof {cause}; proving on the cpu",
+                        prover.name()
+                    );
+                    backend_of(BackendKind::Cpu)?.prepare(load()?)?
+                }
+                prepared => prepared?,
+            }
         }
-    };
-    let circuit = match prover.prepare(pk) {
-        Err(e @ ProveError::DeviceMemory { .. }) if fallback => {
-            let cause = snarkrs_cli::fallback::Cause::DeviceMemory(e.to_string());
-            eprintln!(
-                "warning: the {} proof {cause}; proving on the cpu",
-                prover.name()
-            );
-            backend_of(BackendKind::Cpu)?.prepare(load()?)?
-        }
-        prepared => prepared?,
     };
 
     // Stage 10's blinders come from the OS CSPRNG. Nothing on this command offers a seed
@@ -2718,12 +2767,21 @@ fn run_trace<C: CliCurve>(
     backend: BackendKind,
     out: Option<&std::path::Path>,
 ) -> Result<()> {
-    let pk =
-        ProvingKeyOf::<C>::load(zkey).with_context(|| format!("loading {}", zkey.display()))?;
+    // The circuit `groth16 prove` would build, so through the one-pass load where the
+    // backend has one.
+    let circuit = match C::one_pass(backend, false)? {
+        Some(one_pass) => one_pass
+            .load(zkey)
+            .with_context(|| format!("loading {}", zkey.display()))?,
+        None => {
+            let pk = ProvingKeyOf::<C>::load(zkey)
+                .with_context(|| format!("loading {}", zkey.display()))?;
+            C::backend(backend, false)?.prepare(pk)?
+        }
+    };
     let w = WitnessOf::<C>::load(witness)
         .with_context(|| format!("loading {}", witness.display()))?
         .0;
-    let circuit = C::backend(backend, false)?.prepare(pk)?;
     let mut t = StageTimings::default();
     let trace = prove_trace(circuit.as_ref(), &w, &mut t)?;
 
