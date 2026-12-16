@@ -70,8 +70,9 @@ public, keep the faster variable-time kernels. The kernels were audited through 
 ([`security/ct-audit/gpu.sh`](security/README.md#instruction-level-audit-of-the-constant-time-paths)):
 the Metal source compiled as C++ by clang and the CUDA unit by clang's NVPTX back end, a
 taint pass over the IR from the scalar words finding no secret branch or index. What Apple's
-Metal compiler, NVRTC and the drivers emit was not read. See the [Metal](crates/metal/src/bls12_381/ceremony/secret.rs)
-and [CUDA](crates/cuda/src/bls12_381/ceremony/secret.rs) key scales.
+Metal compiler, NVRTC and the drivers emit was not read. See the
+[Metal](crates/metal/src/bls12_381/ceremony/secret.rs) and
+[CUDA](crates/cuda/src/bls12_381/ceremony/secret.rs) key scales.
 
 The Metal BLS12-381 ceremony reads a few tuning variables. `G16_BLS_CER_BUDGET` (8192) is
 the G1 products a command buffer of the public kernels holds, a G2 product counting two:
@@ -113,7 +114,8 @@ effort. The [writer contract](crates/ceremony/src/write.rs) assumes a trusted ou
 directory, not adversarial path replacement. The stage is fsynced before the rename and,
 on Unix, its directory after it (`46bd1a9`); on macOS that is plain `fsync(2)` (`1bac74c`),
 which does not flush the drive cache. Validated Unix/APFS behavior is atomic visibility,
-not crash durability, universal filesystem alias handling, or arithmetic verification. Low-level `BinFileWriter::create` still truncates directly.
+not crash durability, universal filesystem alias handling, or arithmetic verification.
+Low-level `BinFileWriter::create` still truncates directly.
 Metal's sealed ceremony/group-FFT submissions detect incomplete execution. A matching
 completion token does not detect completed but wrong arithmetic.
 

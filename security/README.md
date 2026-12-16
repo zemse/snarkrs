@@ -479,9 +479,9 @@ different shape of the same lookup on each target that was. The archives a relea
 are built on CI runners, and none of them was disassembled. The x86_64 binary that was read
 (rustc 1.99.1, cross-linked) is not the one that was timed and tested on the c7i (rustc
 1.100.1, built there with the same flags), which was never disassembled; reading that one
-is left for a later run on the box. Timing that depends on operand
-values inside one instruction (none of `mul`, `umulh`, `mulx`, `vpmadd52` is known to on
-these cores) and the microcode of the GPUs are out of scope.
+is left for a later run on the box. Timing that depends on operand values inside one
+instruction (none of `mul`, `umulh`, `mulx`, `vpmadd52` is known to on these cores) and the
+microcode of the GPUs are out of scope.
 
 **Reproduce.**
 
