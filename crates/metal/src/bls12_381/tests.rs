@@ -135,6 +135,73 @@ fn faults_are_retried(backend: fn() -> Result<BlsMetalBackend, ProveError>) {
     );
 }
 
+/// One store behind each submission in turn wrong with status and token in place (BUG-28),
+/// on a partial the combine adds: the readback checks refuse it and the attempt runs again
+/// to the CPU's result, on both work modes and both paths.
+#[test]
+fn a_wrong_partial_is_retried_to_the_cpu_result() {
+    let Some((_, w)) = load("js_1x1_d8") else {
+        return;
+    };
+    let _reset = Reset;
+    inject::quick_retries(true);
+    let cpu = BlsCpuBackend::new()
+        .prepare(load("js_1x1_d8").unwrap().0)
+        .unwrap();
+    let mut t = StageTimings::default();
+    let want = merged(cpu.h_and_msms(&w, &mut t).unwrap());
+    let h_cpu = cpu.compute_h(&w, &mut t).unwrap();
+    let want_two = cpu.msms(&w, &h_cpu, &mut t).unwrap();
+    for backend in [BlsMetalBackend::new, BlsMetalBackend::constant_work] {
+        let pk = load("js_1x1_d8").unwrap().0;
+        let c = backend().unwrap().prepare_circuit(pk).unwrap();
+        let c: &dyn PreparedCircuit<Bls12_381> = &c;
+        inject::arm(None);
+        assert_eq!(run(c, &w).unwrap(), want);
+        let submissions = inject::calls();
+        for at in 0..submissions {
+            inject::arm_with(Some((at, Fault::WrongStore)), false);
+            assert_eq!(run(c, &w).unwrap(), want, "wait {at}");
+            assert!(inject::fired(), "wait {at}");
+            assert!(inject::calls() > submissions, "wait {at}: no retry");
+        }
+        let h = c.compute_h(&w, &mut t).unwrap();
+        inject::arm(None);
+        assert_eq!(c.msms(&w, &h, &mut t).unwrap(), want_two);
+        let submissions = inject::calls();
+        for at in 0..submissions {
+            inject::arm_with(Some((at, Fault::WrongStore)), false);
+            assert_eq!(c.msms(&w, &h, &mut t).unwrap(), want_two, "msms wait {at}");
+            assert!(inject::fired(), "msms wait {at}");
+            assert!(inject::calls() > submissions, "msms wait {at}: no retry");
+        }
+    }
+}
+
+/// The H scan refuses a word at BLS12-381's `r` and above, and passes `r - 1`.
+#[test]
+fn an_h_word_outside_the_field_is_found() {
+    use objc2_metal::MTLBuffer;
+    use snarkrs_gpu_layout::bls12_381::{PackedScalar, FR_MODULUS};
+    let device = crate::mtl::system_default().expect("no Metal device");
+    let n = (1 << 16) + 3;
+    let buf = super::stages::fr_buffer(&device, n).unwrap();
+    // SAFETY: shared storage of `n` scalars, nothing in flight.
+    let words =
+        unsafe { core::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut PackedScalar, n) };
+    words.fill(PackedScalar::default());
+    let mut below = FR_MODULUS;
+    below[0] -= 1;
+    words[5] = PackedScalar { v: below };
+    assert_eq!(crate::stages::off_field(&buf, n, &FR_MODULUS), None);
+    words[1 << 16] = PackedScalar { v: FR_MODULUS };
+    words[n - 1] = PackedScalar { v: [u32::MAX; 8] };
+    assert_eq!(
+        crate::stages::off_field(&buf, n, &FR_MODULUS),
+        Some((2, 1 << 16))
+    );
+}
+
 /// The two-call path (`compute_h`, then `msms` on the device handle) under a fault in
 /// its submissions, and `msms` over a host H.
 #[test]

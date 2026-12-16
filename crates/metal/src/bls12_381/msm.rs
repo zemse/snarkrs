@@ -32,10 +32,12 @@ use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeComm
 use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, G1Affine, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::CurveGroup;
 use snarkrs_gpu_layout::bls12_381::{PackedG1Affine, PackedG1Xyzz, PackedG2Affine, PackedG2Xyzz};
+use snarkrs_gpu_layout::Reduced;
 use snarkrs_groth16::ProveError;
 
-use super::bad;
+use super::{bad, NAME};
 use crate::cb::{Seal, Token};
 use crate::enc::set_params;
 use crate::mtl::{
@@ -966,14 +968,22 @@ pub(crate) fn encode_presum(
 
 /// A group's packed XYZZ point and its host accumulator.
 pub(crate) trait GroupOf: BlsCurve {
-    type Packed: Copy;
+    type Packed: Copy + Reduced;
     fn raw(p: &Self::Packed) -> Xyzz<Self::F>;
+    /// Whether every point is the identity or on the curve.
+    fn all_on_curve(ps: &[Xyzz<Self::F>]) -> bool;
 }
 
 impl GroupOf for g1::Config {
     type Packed = PackedG1Xyzz;
     fn raw(p: &PackedG1Xyzz) -> Xyzz<RawFq> {
         p.to_raw()
+    }
+    fn all_on_curve(ps: &[Xyzz<RawFq>]) -> bool {
+        let proj: Vec<G1Projective> = ps.iter().map(g1::Config::projective).collect();
+        G1Projective::normalize_batch(&proj)
+            .iter()
+            .all(|a| a.is_on_curve())
     }
 }
 
@@ -982,16 +992,55 @@ impl GroupOf for g2::Config {
     fn raw(p: &PackedG2Xyzz) -> Xyzz<RawFq2> {
         p.to_raw()
     }
+    fn all_on_curve(ps: &[Xyzz<RawFq2>]) -> bool {
+        let proj: Vec<G2Projective> = ps.iter().map(g2::Config::projective).collect();
+        G2Projective::normalize_batch(&proj)
+            .iter()
+            .all(|a| a.is_on_curve())
+    }
 }
 
-/// `count` XYZZ points from a shared buffer a completed submission wrote.
-fn read_points<P: GroupOf>(buf: &Buffer, count: usize) -> Vec<Xyzz<P::F>> {
-    crate::cb::stored(buf);
-    // SAFETY: the buffer holds at least `count` packed points in shared storage and every
-    // command buffer that wrote it has completed.
-    let s =
-        unsafe { core::slice::from_raw_parts(buf.contents().as_ptr() as *const P::Packed, count) };
-    s.iter().map(P::raw).collect()
+/// Points `start..start + count` of a shared buffer a completed submission wrote, held
+/// to the readback checks CUDA's are: every coordinate a reduced residue, every point
+/// the identity or on the curve. A failure is a device fault, which the attempt's
+/// `with_retry` re-runs, as BN254's on-curve check of the combined sums is.
+fn read_points<P: GroupOf>(
+    buf: &Buffer,
+    start: usize,
+    count: usize,
+    what: &str,
+) -> Result<Vec<Xyzz<P::F>>, ProveError> {
+    // SAFETY: the buffer holds at least `start + count` packed points in shared storage
+    // and every command buffer that wrote it has completed.
+    let s = || unsafe {
+        core::slice::from_raw_parts(
+            (buf.contents().as_ptr() as *const P::Packed).add(start),
+            count,
+        )
+    };
+    #[cfg(any(test, feature = "fault-inject"))]
+    if let Some(i) = s().iter().position(|p| !P::raw(p).is_zero()) {
+        // The first point the sum adds that is not the identity, whose flip is a fault.
+        let at = (start + i) * core::mem::size_of::<P::Packed>();
+        crate::cb::stored_at(buf, at);
+    }
+    let s = s();
+    if !s.iter().all(P::Packed::reduced) {
+        return Err(wrong(what, "a coordinate is not a reduced residue"));
+    }
+    let pts: Vec<Xyzz<P::F>> = s.iter().map(P::raw).collect();
+    if !P::all_on_curve(&pts) {
+        return Err(wrong(what, "a point is off the curve"));
+    }
+    Ok(pts)
+}
+
+/// A readback that fails a check: a device fault, which the attempt's retry re-runs.
+pub(crate) fn wrong(what: &str, why: &str) -> ProveError {
+    ProveError::Device {
+        backend: NAME,
+        reason: format!("{what}: {why}: a value read back is not one the GPU wrote"),
+    }
 }
 
 /// The MSM's value from accumulation `i` of set `set` of `plan`: each window's partials
@@ -1001,11 +1050,10 @@ pub(crate) fn combine<P: GroupOf>(
     scratch: &PlanScratch,
     set: usize,
     i: usize,
-) -> Xyzz<P::F> {
+) -> Result<Xyzz<P::F>, ProveError> {
     let groups = plan.reduce_groups_for(scratch.sets[set].group);
     let per = plan.n_windows * groups;
-    let all = read_points::<P>(&scratch.sets[set].partials, (i + 1) * per);
-    let pts = &all[i * per..];
+    let pts = read_points::<P>(&scratch.sets[set].partials, i * per, per, "MSM partials")?;
     let mut acc = Xyzz::<P::F>::ZERO;
     for w in (0..plan.n_windows).rev() {
         if w + 1 < plan.n_windows {
@@ -1017,19 +1065,22 @@ pub(crate) fn combine<P: GroupOf>(
             acc.add_assign(p);
         }
     }
-    acc
+    Ok(acc)
 }
 
 /// The ones sum's partials, added.
-pub(crate) fn combine_ones<P: GroupOf>(partials: &Buffer, n: usize) -> Xyzz<P::F> {
+pub(crate) fn combine_ones<P: GroupOf>(
+    partials: &Buffer,
+    n: usize,
+) -> Result<Xyzz<P::F>, ProveError> {
     let mut acc = Xyzz::<P::F>::ZERO;
     if n == 0 {
-        return acc;
+        return Ok(acc);
     }
-    for p in read_points::<P>(partials, ones_groups(n)) {
+    for p in read_points::<P>(partials, 0, ones_groups(n), "ones partials")? {
         acc.add_assign(&p);
     }
-    acc
+    Ok(acc)
 }
 
 pub(crate) fn projective(p: &Xyzz<RawFq>) -> G1Projective {
@@ -1203,17 +1254,17 @@ mod tests {
 
             let want = |bases: &[G1Affine]| snarkrs_msm::bls12_381::msm_affine(bases, scalars);
             assert_eq!(
-                projective(&combine::<g1::Config>(&plan, &ps, 0, 0)),
+                projective(&combine::<g1::Config>(&plan, &ps, 0, 0).unwrap()),
                 want(&g1[..n]),
                 "{name} a"
             );
             assert_eq!(
-                projective(&combine::<g1::Config>(&plan, &ps, 0, 1)),
+                projective(&combine::<g1::Config>(&plan, &ps, 0, 1).unwrap()),
                 want(&g1[n..]),
                 "{name} b"
             );
             assert_eq!(
-                projective_g2(&combine::<g2::Config>(&plan, &ps, 1, 0)),
+                projective_g2(&combine::<g2::Config>(&plan, &ps, 1, 0).unwrap()),
                 snarkrs_msm::bls12_381::msm_affine(&g2, scalars),
                 "{name} g2"
             );

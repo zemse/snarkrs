@@ -611,14 +611,12 @@ impl BlsMetalCeremony {
                 crate::cb::with_retry(&self.queue, |queue| {
                     let mut sub = Submit::new(queue, &gpu.seal);
                     encode_plan(&gpu.pipes, &mut sub, &plan, points, &[set], &ps);
-                    sub.finish()
+                    sub.finish()?;
+                    combine::<G>(&plan, &ps, 0, 0)
                 })
             });
-            if r.is_ok() {
-                total.add_assign(&combine::<G>(&plan, &ps, 0, 0));
-            }
             ps.give(&gpu.pool);
-            r?;
+            total.add_assign(&r?);
         }
         Ok(total)
     }

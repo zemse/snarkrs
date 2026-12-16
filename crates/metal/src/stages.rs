@@ -378,6 +378,11 @@ fn bind(enc: &ComputeCommandEncoderRef, index: usize, (buf, off): Slot<'_>) {
 /// GPU ran the buffer to its end, this says whether what it wrote is what the host
 /// reads. Priced in the commit that added it.
 fn h_off_field(buf: &Buffer, n: usize) -> Option<(usize, usize)> {
+    off_field(buf, n, &FR_MODULUS)
+}
+
+/// [`h_off_field`] against any 8-limb `modulus`, so BLS12-381's H takes the same scan.
+pub(crate) fn off_field(buf: &Buffer, n: usize, modulus: &[u32; 8]) -> Option<(usize, usize)> {
     use rayon::prelude::*;
     const CHUNK: usize = 1 << 16;
     // SAFETY: the buffer holds `n` `PackedScalar` in shared storage and every command
@@ -391,7 +396,7 @@ fn h_off_field(buf: &Buffer, n: usize) -> Option<(usize, usize)> {
             let mut count = 0;
             let mut first = None;
             for (i, w) in chunk.iter().enumerate() {
-                if !canonical(&w.v) {
+                if !canonical(&w.v, modulus) {
                     count += 1;
                     first.get_or_insert(ci * CHUNK + i);
                 }
@@ -408,11 +413,11 @@ fn h_off_field(buf: &Buffer, n: usize) -> Option<(usize, usize)> {
         )
 }
 
-/// Whether the little-endian limbs `v` are below the field modulus.
-fn canonical(v: &[u32; 8]) -> bool {
+/// Whether the little-endian limbs `v` are below `modulus`.
+fn canonical(v: &[u32; 8], modulus: &[u32; 8]) -> bool {
     for i in (0..8).rev() {
-        if v[i] != FR_MODULUS[i] {
-            return v[i] < FR_MODULUS[i];
+        if v[i] != modulus[i] {
+            return v[i] < modulus[i];
         }
     }
     false

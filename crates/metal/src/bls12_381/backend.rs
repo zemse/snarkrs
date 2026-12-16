@@ -40,7 +40,7 @@ use snarkrs_field::bls12_381::raw::RawFq2;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_field::{BigInteger, CurveGroup, One, PrimeField, Zero};
 use snarkrs_formats::ProvingKeyOf;
-use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
+use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar, FR_MODULUS};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work};
 
@@ -819,50 +819,71 @@ impl BlsMetalCircuit {
     }
 
     /// A, B-in-G1, L and the GPU's share of B-in-G2, once the submission has completed.
+    /// A partial that fails the readback checks is a device fault (see `read_points`).
     fn witness_results(
         &self,
         sc: &ProofScratch,
         job: &WitnessJob,
-    ) -> (G1Projective, G1Projective, G1Projective, G2Projective) {
+    ) -> Result<(G1Projective, G1Projective, G1Projective, G2Projective), ProveError> {
         let c = &job.c;
-        let mut a = combine_ones::<g1::Config>(&sc.ones_partials[0], c.ones);
-        let mut b = combine_ones::<g1::Config>(&sc.ones_partials[1], c.ones);
-        let mut l = combine_ones::<g1::Config>(&sc.ones_partials[2], c.ones - c.ones_public);
+        let mut a = combine_ones::<g1::Config>(&sc.ones_partials[0], c.ones)?;
+        let mut b = combine_ones::<g1::Config>(&sc.ones_partials[1], c.ones)?;
+        let mut l = combine_ones::<g1::Config>(&sc.ones_partials[2], c.ones - c.ones_public)?;
         let mut b2 = match self.b_g2_gpu {
-            Some(_) => combine_ones::<g2::Config>(&sc.ones_g2, c.ones - job.ones_g2),
+            Some(_) => combine_ones::<g2::Config>(&sc.ones_g2, c.ones - job.ones_g2)?,
             None => snarkrs_field::bls12_381::point::Xyzz::ZERO,
         };
         match &job.mode {
             Mode::None => {}
             Mode::Plain { ab, l: lp, g2 } | Mode::Constant { ab, l: lp, g2 } => {
                 if let Some((plan, ps)) = ab {
-                    a.add_assign(&combine::<g1::Config>(plan, ps, 0, 0));
-                    b.add_assign(&combine::<g1::Config>(plan, ps, 0, 1));
+                    a.add_assign(&combine::<g1::Config>(plan, ps, 0, 0)?);
+                    b.add_assign(&combine::<g1::Config>(plan, ps, 0, 1)?);
                 }
                 if let Some((plan, ps)) = lp {
-                    l.add_assign(&combine::<g1::Config>(plan, ps, 0, 0));
+                    l.add_assign(&combine::<g1::Config>(plan, ps, 0, 0)?);
                 }
                 if let Some((plan, ps)) = g2 {
-                    b2.add_assign(&combine::<g2::Config>(plan, ps, 0, 0));
+                    b2.add_assign(&combine::<g2::Config>(plan, ps, 0, 0)?);
                 }
             }
             Mode::Grouped {
                 plan, ps, agg_g2, ..
             } => {
-                a.add_assign(&combine::<g1::Config>(plan, ps, 0, 0));
-                b.add_assign(&combine::<g1::Config>(plan, ps, 0, 1));
-                l.add_assign(&combine::<g1::Config>(plan, ps, 0, 2));
+                a.add_assign(&combine::<g1::Config>(plan, ps, 0, 0)?);
+                b.add_assign(&combine::<g1::Config>(plan, ps, 0, 1)?);
+                l.add_assign(&combine::<g1::Config>(plan, ps, 0, 2)?);
                 if agg_g2.is_some() {
-                    b2.add_assign(&combine::<g2::Config>(plan, ps, 1, 0));
+                    b2.add_assign(&combine::<g2::Config>(plan, ps, 1, 0)?);
                 }
             }
         }
-        (
+        Ok((
             projective(&a),
             projective(&b),
             projective(&l),
             projective_g2(&b2),
-        )
+        ))
+    }
+
+    /// Whether every word of H the stages wrote is a canonical residue. The stages' store
+    /// ends in a conditional subtraction, so a word outside the field is one the GPU did
+    /// not write, under a completion token that says it ran (BUG-28), and the attempt is
+    /// re-run as a killed one is. A wrong word inside the field passes, and only the
+    /// proof's verification sees it.
+    fn h_in_field(&self, sc: &ProofScratch) -> Result<(), ProveError> {
+        let n = self.n();
+        match crate::stages::off_field(&sc.h_std, n, &FR_MODULUS) {
+            None => Ok(()),
+            Some((count, first)) => Err(ProveError::Device {
+                backend: NAME,
+                reason: format!(
+                    "stages 2-4: {count} of {n} H words are outside the field, the first at \
+                     index {first}: the GPU reported the buffer complete but its writes are \
+                     not there"
+                ),
+            }),
+        }
     }
 
     fn give_job(&self, job: WitnessJob) {
@@ -917,12 +938,15 @@ impl BlsMetalCircuit {
     }
 
     /// Stages 5 to 9 behind `ahead` (the stages, or nothing), in one attempt, with the CPU's
-    /// share of B-in-G2 beside it: `(A, B1, L, H, B2)`.
+    /// share of B-in-G2 beside it: `(A, B1, L, H, B2)`. The readbacks are checked inside
+    /// the attempt, so a failed check re-runs it: the partials always, and H when `ahead`
+    /// writes it (`h_written`).
     fn run_msms(
         &self,
         sc: &ProofScratch,
         witness: &[Fr],
         c: &Classes,
+        h_written: bool,
         ahead: &dyn Fn(&mut Submit<'_>),
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
         let job = self.witness_job(sc, c)?;
@@ -941,12 +965,15 @@ impl BlsMetalCircuit {
                     ahead(&mut sub);
                     self.encode_witness(&mut sub, sc, &job);
                     self.encode_h(&mut sub, sc, &h);
-                    sub.finish()
+                    sub.finish()?;
+                    if h_written {
+                        self.h_in_field(sc)?;
+                    }
+                    let (a, b1, l, b2) = self.witness_results(sc, &job)?;
+                    let hg = projective(&combine::<g1::Config>(&h.0, &h.1, 0, 0)?);
+                    Ok((a, b1, l, hg, b2))
                 })
-            })?;
-            let (a, b1, l, b2) = self.witness_results(sc, &job);
-            let hg = projective(&combine::<g1::Config>(&h.0, &h.1, 0, 0));
-            Ok((a, b1, l, hg, b2))
+            })
         });
         self.give_job(job);
         h.1.give(&g.pool);
@@ -1230,7 +1257,8 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
                     (&sc.h_std, 0),
                     self.constant(),
                 );
-                sub.finish()
+                sub.finish()?;
+                self.h_in_field(&sc)
             })
         });
         t.ntt_us += start.elapsed().as_micros() as u64;
@@ -1289,7 +1317,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
             .expect("one of the two");
         let start = Instant::now();
         let c = self.pack_witness(sc, witness, false);
-        let r = self.run_msms(sc, witness, &c, &|_| {});
+        let r = self.run_msms(sc, witness, &c, false, &|_| {});
         if let Some(sc) = own {
             self.give(sc);
         }
@@ -1312,7 +1340,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         t.gather_us += start.elapsed().as_micros() as u64;
         let start = Instant::now();
         let g = &self.gpu;
-        let r = self.run_msms(&sc, witness, &c, &|sub| {
+        let r = self.run_msms(&sc, witness, &c, true, &|sub| {
             self.stages.encode(
                 &g.stages,
                 sub,
@@ -1359,7 +1387,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         t.gather_us += start.elapsed().as_micros() as u64;
         let start = Instant::now();
         let g = &self.gpu;
-        let r = self.run_msms(&sc, witness, &c, &|sub| {
+        let r = self.run_msms(&sc, witness, &c, true, &|sub| {
             self.write_rows(&sc, [a_rows, b_rows, &c_rows]);
             self.stages
                 .encode_transforms(&g.stages, sub, &sc.vectors, (&sc.h_std, 0))
