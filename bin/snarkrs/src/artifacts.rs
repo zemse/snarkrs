@@ -74,10 +74,16 @@ pub fn selected(root: impl AsRef<Path>, wanted: &[String]) -> anyhow::Result<Vec
     let mut found = variants(root.as_ref());
     if wanted.is_empty() {
         if found.is_empty() {
+            let incomplete = incomplete(root.as_ref());
             anyhow::bail!(
-                "no complete artifact directories under {} (each needs {})",
+                "no complete artifact directories under {} (each needs {}){}",
                 root.as_ref().display(),
-                REQUIRED.join(", ")
+                REQUIRED.join(", "),
+                if incomplete.is_empty() {
+                    String::new()
+                } else {
+                    format!("; missing {}", incomplete.join(", "))
+                }
             );
         }
         return Ok(found);
@@ -96,11 +102,82 @@ pub fn selected(root: impl AsRef<Path>, wanted: &[String]) -> anyhow::Result<Vec
         }
         match found.iter().position(|v| &v.name == name) {
             Some(i) => out.push(found.swap_remove(i)),
-            None => anyhow::bail!(
-                "variant {name:?} not found under {} (have: {have})",
-                root.as_ref().display(),
-            ),
+            None => {
+                let dir = root.as_ref().join(name);
+                let missing = missing(&dir);
+                if dir.is_dir() && !missing.is_empty() {
+                    anyhow::bail!(
+                        "variant {name:?} is incomplete: missing {}",
+                        missing
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                anyhow::bail!(
+                    "variant {name:?} not found under {} (have: {have})",
+                    root.as_ref().display(),
+                )
+            }
         }
     }
     Ok(out)
+}
+
+/// The files of [`REQUIRED`] that `dir` lacks, as paths.
+fn missing(dir: &Path) -> Vec<PathBuf> {
+    REQUIRED
+        .iter()
+        .map(|f| dir.join(f))
+        .filter(|p| !p.is_file())
+        .collect()
+}
+
+/// The missing files of every directory under `root` that has some of [`REQUIRED`] but
+/// not all, as paths: the half-generated ones [`variants`] skips.
+fn incomplete(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|d| d.is_dir() && REQUIRED.iter().any(|f| d.join(f).is_file()))
+        .collect();
+    dirs.sort();
+    dirs.iter()
+        .flat_map(|d| missing(d))
+        .map(|p| p.display().to_string())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_half_generated_variant_names_its_missing_files() {
+        let root =
+            std::env::temp_dir().join(format!("snarkrs-cli-artifacts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let half = root.join("half");
+        std::fs::create_dir_all(&half).unwrap();
+        for f in ["circuit.zkey", "circuit.wtns", "vkey.json"] {
+            std::fs::write(half.join(f), b"").unwrap();
+        }
+        let public = half.join("public.json").display().to_string();
+        let e = format!("{:#}", selected(&root, &[]).err().unwrap());
+        assert!(e.ends_with(&format!("; missing {public}")), "{e}");
+        let e = format!("{:#}", selected(&root, &["half".into()]).err().unwrap());
+        assert_eq!(
+            e,
+            format!("variant \"half\" is incomplete: missing {public}")
+        );
+        let e = format!("{:#}", selected(&root, &["none".into()]).err().unwrap());
+        assert!(e.starts_with("variant \"none\" not found under "), "{e}");
+        std::fs::write(&public, b"").unwrap();
+        assert_eq!(selected(&root, &["half".into()]).unwrap().len(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
