@@ -47,6 +47,29 @@ fn oracle_sized(dir: &Path, test: &str) -> bool {
     true
 }
 
+/// Whether `dir` holds a key to replay. A directory with none of an artifact's files
+/// (`csp`, `large`: subdirectories and a manifest) is not an artifact and is passed over;
+/// one with them but no `circuit.zkey` is a broken fixture, which strict mode fails on.
+fn keyed(dir: &Path, test: &str) -> bool {
+    if dir.join("circuit.zkey").is_file() {
+        return true;
+    }
+    let fixture = [
+        "circuit.wtns",
+        "h_expected.json",
+        "msm_expected.json",
+        "input.json",
+        "r1cs-info.txt",
+    ];
+    if fixture.iter().any(|f| dir.join(f).is_file()) {
+        resources::skip(format_args!(
+            "{test}: {} has fixture files but no circuit.zkey",
+            dir.display()
+        ));
+    }
+    false
+}
+
 fn artifacts() -> Vec<(String, PathBuf)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../bench/artifacts")
@@ -58,7 +81,7 @@ fn artifacts() -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|d| d.join("circuit.zkey").is_file())
+        .filter(|d| keyed(d, "five_msms_match_snarkjs"))
         .filter(|d| oracle_sized(d, "five_msms_match_snarkjs"))
         .filter(|d| {
             resources::complete_files(
