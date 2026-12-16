@@ -1425,10 +1425,20 @@ impl Merged {
         scalars.truncate(to);
     }
 
+    /// Empty, for the next task.
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.which.clear();
+        self.neg.clear();
+        self.ends.clear();
+        self.keyed.clear();
+        self.group.clear();
+    }
+
     /// The groups' sums as bases after `bases`, and the terms on a group renamed to them. A
     /// group that sums to the identity takes its terms with it.
     fn finish<P: BlsAccelGroup>(
-        self,
+        &self,
         bases: &mut Vec<[P::F; 2]>,
         which: &mut [u32],
         scalars: &mut [Fr],
@@ -1502,23 +1512,35 @@ where
     }
     // An addition for a coefficient of 1 or -1, and about forty for any other.
     let ops = |k: &Fr| if k.is_one() || *k == minus_one { 1 } else { 40 };
-    parts.into_par_iter().for_each(|(range, out)| {
-        let mut ids = std::collections::HashMap::<u32, u32>::new();
-        let mut bases = Vec::new();
-        let (mut which, mut scalars) = (Vec::new(), Vec::new());
-        let mut ends = Vec::with_capacity(range.len());
-        let mut merged = Merged::default();
+    // A worker's tasks share its buffers rather than allocating them a task each time.
+    let tasks = parts.into_par_iter();
+    tasks.for_each_init(NamedBufs::<P>::default, |b, (range, out)| {
+        b.clear();
+        let NamedBufs {
+            ids,
+            bases,
+            which,
+            scalars,
+            ends,
+            merged,
+            weights,
+            sum_ends,
+            owners,
+            sums,
+            p,
+            s,
+        } = b;
         for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
             let i = range.start + k;
             if slot.len() >= MULTIEXP_MIN_TERMS {
-                let mut p = Vec::with_capacity(slot.len());
-                let mut s = Vec::with_capacity(slot.len());
+                p.clear();
+                s.clear();
                 let gathered = slot.iter().try_for_each(|term| {
                     p.push(base(term)?);
                     s.push(scalar(term)?);
                     Ok::<_, CeremonyError>(())
                 });
-                match gathered.and_then(|()| Ok(multiexp(msm, &p, &s)?)) {
+                match gathered.and_then(|()| Ok(multiexp(msm, p, s)?)) {
                     Ok(sum) => out[k] = sum.into(),
                     Err(e) => first_err.fail(i, e),
                 }
@@ -1563,20 +1585,17 @@ where
                 which.truncate(start);
                 scalars.truncate(start);
             }
-            merged.slot(&mut which, &mut scalars, start);
+            merged.slot(which, scalars, start);
             ends.push(which.len());
         }
-        merged.finish::<P>(&mut bases, &mut which, &mut scalars);
+        merged.finish::<P>(bases, which, scalars);
 
         // The sums: a slot each, a long one several.
         let weigh = |r: Range<usize>| scalars[r].iter().map(ops).sum::<usize>();
-        let mut weights: Vec<usize> = (0..ends.len())
-            .map(|k| weigh(if k == 0 { 0 } else { ends[k - 1] }..ends[k]))
-            .collect();
-        let most = longest_sum::<P>(&mut weights);
-        let mut sum_ends = Vec::with_capacity(ends.len());
-        // Per slot with a term: its place in the task, and its sums.
-        let mut owners = Vec::with_capacity(ends.len());
+        weights
+            .extend((0..ends.len()).map(|k| weigh(if k == 0 { 0 } else { ends[k - 1] }..ends[k])));
+        let most = longest_sum::<P>(weights);
+        // Per slot with a term (`owners`): its place in the task, and its sums.
         let mut start = 0;
         for (k, &end) in ends.iter().enumerate() {
             let slot = start..end;
@@ -1596,13 +1615,11 @@ where
             sum_ends.push(slot.end);
             owners.push((k, first..sum_ends.len()));
         }
-        let mut sums = vec![None; sum_ends.len()];
-        P::with_state(|st| {
-            batch::mul_sums_of_in::<P>(st, &bases, &which, &scalars, &sum_ends, &mut sums)
-        });
+        sums.resize(sum_ends.len(), None);
+        P::with_state(|st| batch::mul_sums_of_in::<P>(st, bases, which, scalars, sum_ends, sums));
         // A slot cut into several sums is their sum.
         let (mut parts, mut part_ends, mut cut_slots) = (Vec::new(), Vec::new(), Vec::new());
-        for (k, of) in owners {
+        for (k, of) in owners.drain(..) {
             if of.len() == 1 {
                 out[k] = P::affine(sums[of.start]);
                 continue;
@@ -1625,6 +1642,58 @@ where
     });
     first_err.take()?;
     Ok(out)
+}
+
+/// What a task of [`compose_named`] works in, kept across the tasks of one worker.
+struct NamedBufs<P: BlsAccelGroup> {
+    /// A base's place in `bases` by its tag and index.
+    ids: std::collections::HashMap<u32, u32>,
+    bases: Vec<[P::F; 2]>,
+    which: Vec<u32>,
+    scalars: Vec<Fr>,
+    ends: Vec<usize>,
+    merged: Merged,
+    weights: Vec<usize>,
+    sum_ends: Vec<usize>,
+    owners: Vec<(usize, Range<usize>)>,
+    sums: Vec<Pt<P::F>>,
+    /// A multiexp slot's bases and scalars.
+    p: Vec<Affine<P>>,
+    s: Vec<Fr>,
+}
+
+impl<P: BlsAccelGroup> Default for NamedBufs<P> {
+    fn default() -> Self {
+        Self {
+            ids: Default::default(),
+            bases: Vec::new(),
+            which: Vec::new(),
+            scalars: Vec::new(),
+            ends: Vec::new(),
+            merged: Merged::default(),
+            weights: Vec::new(),
+            sum_ends: Vec::new(),
+            owners: Vec::new(),
+            sums: Vec::new(),
+            p: Vec::new(),
+            s: Vec::new(),
+        }
+    }
+}
+
+impl<P: BlsAccelGroup> NamedBufs<P> {
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.bases.clear();
+        self.which.clear();
+        self.scalars.clear();
+        self.ends.clear();
+        self.merged.clear();
+        self.weights.clear();
+        self.sum_ends.clear();
+        self.owners.clear();
+        self.sums.clear();
+    }
 }
 
 /// [`compose`] in tasks of consecutive slots, for [`BlsMsmBackend::mul_sums_g1`].
@@ -1672,78 +1741,90 @@ where
         rest = tail;
     }
     let minus_one = -Fr::one();
-    let gather = |range: Range<usize>| -> Gathered<P> {
-        let mut g = Gathered {
-            sum: vec![Xyzz::<P::F>::ZERO; range.len()],
-            whole: vec![None; range.len()],
-            points: Vec::new(),
-            scalars: Vec::new(),
-            ends: Vec::new(),
-            which: Vec::new(),
-            range: range.clone(),
-        };
-        for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
-            let i = range.start + k;
-            let mut p = Vec::with_capacity(slot.len());
-            let mut s = Vec::with_capacity(slot.len());
-            let gathered = slot.iter().try_for_each(|term| {
-                p.push(base(term)?);
-                s.push(scalar(term)?);
-                Ok::<_, CeremonyError>(())
-            });
-            if let Err(e) = gathered {
-                fail(i, e);
-                continue;
-            }
-            if p.len() >= MULTIEXP_MIN_TERMS {
-                match multiexp(msm, &p, &s) {
-                    Ok(sum) => g.whole[k] = Some(sum),
-                    Err(e) => fail(i, e.into()),
-                }
-                continue;
-            }
-            let start = g.points.len();
-            for (q, s) in p.iter().zip(s) {
-                if q.infinity || s.is_zero() {
+    // A slot's terms go through `p` and `s`, which the caller keeps from slot to slot.
+    let gather =
+        |range: Range<usize>, g: &mut Gathered<P>, p: &mut Vec<Affine<P>>, s: &mut Vec<Fr>| {
+            g.reset(range.clone());
+            for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
+                let i = range.start + k;
+                p.clear();
+                s.clear();
+                let gathered = slot.iter().try_for_each(|term| {
+                    p.push(base(term)?);
+                    s.push(scalar(term)?);
+                    Ok::<_, CeremonyError>(())
+                });
+                if let Err(e) = gathered {
+                    fail(i, e);
                     continue;
                 }
-                if s.is_one() || s == minus_one {
-                    let [x, y] = P::raw_xy(q);
-                    g.sum[k].madd(x, if s.is_one() { y } else { y.neg() });
-                } else {
-                    g.points.push(*q);
-                    g.scalars.push(s);
+                if p.len() >= MULTIEXP_MIN_TERMS {
+                    match multiexp(msm, p, s) {
+                        Ok(sum) => g.whole[k] = Some(sum),
+                        Err(e) => fail(i, e.into()),
+                    }
+                    continue;
+                }
+                let start = g.points.len();
+                for (q, &s) in p.iter().zip(s.iter()) {
+                    if q.infinity || s.is_zero() {
+                        continue;
+                    }
+                    if s.is_one() || s == minus_one {
+                        let [x, y] = P::raw_xy(q);
+                        g.sum[k].madd(x, if s.is_one() { y } else { y.neg() });
+                    } else {
+                        g.points.push(*q);
+                        g.scalars.push(s);
+                    }
+                }
+                let mut end = start;
+                while end < g.points.len() {
+                    end = (end + TERMS_PER_SUM).min(g.points.len());
+                    g.ends.push(end);
+                    g.which.push(k);
                 }
             }
-            let mut end = start;
-            while end < g.points.len() {
-                end = (end + TERMS_PER_SUM).min(g.points.len());
-                g.ends.push(end);
-                g.which.push(k);
-            }
-        }
-        g
-    };
-    let finish = |mut g: Gathered<P>, out: &[Affine<P>], acc: &mut [Projective<P>]| {
-        for (o, &k) in out.iter().zip(&g.which) {
-            if !o.infinity {
-                let [x, y] = P::raw_xy(o);
+        };
+    let finish = |g: &mut Gathered<P>,
+                  out: &mut dyn Iterator<Item = Pt<P::F>>,
+                  acc: &mut [Projective<P>]| {
+        for (o, &k) in out.zip(&g.which) {
+            if let Some([x, y]) = o {
                 g.sum[k].madd(x, y);
             }
         }
-        for (k, (s, whole)) in g.sum.iter().zip(g.whole).enumerate() {
+        for (k, (s, whole)) in g.sum.iter().zip(&g.whole).enumerate() {
             acc[k] = whole.unwrap_or_else(|| P::projective(s));
         }
     };
     let batch = msm.batch_terms();
     if batch == 0 {
-        parts.into_par_iter().for_each(|(range, acc)| {
-            let g = gather(range);
-            match slot_sums(msm, &g.points, &g.scalars, &g.ends) {
-                Ok(out) => finish(g, &out, acc),
-                Err(e) => fail(g.range.start, e.into()),
-            }
-        });
+        // A worker's tasks share its buffers, the CPU's ladders included, rather than
+        // allocating them a task (and the gather's a slot) each time.
+        parts
+            .into_par_iter()
+            .for_each_init(TaskBufs::<P>::default, |b, (range, acc)| {
+                let TaskBufs { g, p, s, raw, out } = b;
+                gather(range, g, p, s);
+                if g.points.len() < msm.min_points() {
+                    raw.clear();
+                    raw.extend(g.points.iter().map(|p| (!p.infinity).then(|| P::raw_xy(p))));
+                    out.clear();
+                    out.resize(g.ends.len(), None);
+                    P::with_state(|st| batch::mul_sums_in::<P>(st, raw, &g.scalars, &g.ends, out));
+                    finish(g, &mut out.iter().copied(), acc);
+                    return;
+                }
+                match P::accel_mul_sums(msm, &g.points, &g.scalars, &g.ends) {
+                    Ok(out) => finish(
+                        g,
+                        &mut out.iter().map(|o| (!o.infinity).then(|| P::raw_xy(o))),
+                        acc,
+                    ),
+                    Err(e) => fail(g.range.start, e.into()),
+                }
+            });
     } else {
         let mut parts = parts.into_iter();
         let mut at = 0;
@@ -1757,7 +1838,11 @@ where
             let group: Vec<_> = parts.by_ref().take(len).collect();
             let gathered: Vec<Gathered<P>> = group
                 .par_iter()
-                .map(|(range, _)| gather(range.clone()))
+                .map(|(range, _)| {
+                    let mut g = Gathered::default();
+                    gather(range.clone(), &mut g, &mut Vec::new(), &mut Vec::new());
+                    g
+                })
                 .collect();
             let (mut points, mut scalars, mut ends) = (Vec::new(), Vec::new(), Vec::new());
             for g in &gathered {
@@ -1784,7 +1869,10 @@ where
                 .into_par_iter()
                 .zip(outs)
                 .zip(group)
-                .for_each(|((g, out), (_, acc))| finish(g, out, acc));
+                .for_each(|((mut g, out), (_, acc))| {
+                    let mut out = out.iter().map(|o| (!o.infinity).then(|| P::raw_xy(o)));
+                    finish(&mut g, &mut out, acc)
+                });
         }
     }
     if let Some((_, e)) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
@@ -1804,6 +1892,57 @@ struct Gathered<P: BlsAccelGroup> {
     scalars: Vec<Fr>,
     ends: Vec<usize>,
     which: Vec<usize>,
+}
+
+impl<P: BlsAccelGroup> Default for Gathered<P> {
+    fn default() -> Self {
+        Self {
+            range: 0..0,
+            sum: Vec::new(),
+            whole: Vec::new(),
+            points: Vec::new(),
+            scalars: Vec::new(),
+            ends: Vec::new(),
+            which: Vec::new(),
+        }
+    }
+}
+
+impl<P: BlsAccelGroup> Gathered<P> {
+    /// Empty, for the slots `range`.
+    fn reset(&mut self, range: Range<usize>) {
+        self.sum.clear();
+        self.sum.resize(range.len(), Xyzz::ZERO);
+        self.whole.clear();
+        self.whole.resize(range.len(), None);
+        self.points.clear();
+        self.scalars.clear();
+        self.ends.clear();
+        self.which.clear();
+        self.range = range;
+    }
+}
+
+/// What a task of [`compose_tasks`] works in, kept across the tasks of one worker: the
+/// task's [`Gathered`], one slot's terms, and the CPU ladders' input and output.
+struct TaskBufs<P: BlsAccelGroup> {
+    g: Gathered<P>,
+    p: Vec<Affine<P>>,
+    s: Vec<Fr>,
+    raw: Vec<Pt<P::F>>,
+    out: Vec<Pt<P::F>>,
+}
+
+impl<P: BlsAccelGroup> Default for TaskBufs<P> {
+    fn default() -> Self {
+        Self {
+            g: Gathered::default(),
+            p: Vec::new(),
+            s: Vec::new(),
+            raw: Vec::new(),
+            out: Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
