@@ -65,6 +65,19 @@ fn bit_heavy_scalars(n: usize, rng: &mut impl Rng) -> Vec<Fr> {
         .collect()
 }
 
+/// The witness mix the benchmark ladder's MSMs see, as measured on js_16x16_d32's A query
+/// (`bench/results/profiling/README.md`): 2,316 zeros and 216 ones of 140,824, the rest
+/// general.
+fn ladder_scalars(n: usize, rng: &mut impl Rng) -> Vec<Fr> {
+    (0..n)
+        .map(|_| match rng.gen_range(0..140_824u32) {
+            0..2_316 => Fr::zero(),
+            2_316..2_532 => Fr::one(),
+            _ => Fr::rand(rng),
+        })
+        .collect()
+}
+
 fn threads() -> usize {
     rayon::current_num_threads()
 }
@@ -113,8 +126,9 @@ fn msm_vs_arkworks() {
     }
 }
 
-/// What the scalar mix is worth: the dense row is the regime the ladder's witness MSMs
-/// are actually in, and the 0/1-heavy row is the ceiling on what the prescan can remove.
+/// What the scalar mix is worth: the ladder row is the regime the ladder's witness MSMs
+/// are actually in, close to dense, and the 0/1-heavy row is the ceiling on what the
+/// prescan can remove.
 #[test]
 #[ignore = "probe"]
 fn msm_scalar_mix() {
@@ -128,15 +142,22 @@ fn msm_scalar_mix() {
         let n = 1usize << log;
         let bases: Vec<G1Affine> = walk_points(n, &mut rng);
         let dense = rand_scalars(n, &mut rng);
+        let ladder = ladder_scalars(n, &mut rng);
         let bit_heavy = bit_heavy_scalars(n, &mut rng);
         let reps = if log >= 18 { 3 } else { 5 };
         let d = best_ms(reps, || {
             let _ = std::hint::black_box(msm.msm_g1(&bases, &dense));
         });
+        let l = best_ms(reps, || {
+            let _ = std::hint::black_box(msm.msm_g1(&bases, &ladder));
+        });
         let s = best_ms(reps, || {
             let _ = std::hint::black_box(msm.msm_g1(&bases, &bit_heavy));
         });
-        println!("2^{log}  dense {d:8.2} ms   bit-heavy (62% zero, 25% one) {s:8.2} ms");
+        println!(
+            "2^{log}  dense {d:8.2} ms   ladder (1.8% zero or one) {l:8.2} ms   \
+             bit-heavy (62% zero, 25% one) {s:8.2} ms"
+        );
     }
 }
 
@@ -187,8 +208,8 @@ fn distribute_powers_sweep() {
 }
 
 /// What a 2^20 proof would cost, composed from stages measured at 2^20 rather than
-/// extrapolated. The H MSM is dense; the four witness MSMs are fed the 0/1-heavy mix, so
-/// their rows are a lower bound on what the ladder's witness costs.
+/// extrapolated. The H MSM is dense; the four witness MSMs are fed the ladder's measured
+/// mix (`ladder_scalars`).
 ///
 /// Every stage is timed once per round and the rounds are interleaved, so a load spike
 /// lands on all five stages instead of inflating whichever one happened to be running.
@@ -207,7 +228,7 @@ fn composed_stage_split_at_2_20() {
     let shift = Fr::from(7u64);
     let bases: Vec<G1Affine> = walk_points(n, &mut rng);
     let dense = rand_scalars(n, &mut rng);
-    let bit_heavy = bit_heavy_scalars(n, &mut rng);
+    let witness = ladder_scalars(n, &mut rng);
     let g2: Vec<G2Affine> = walk_points(n, &mut rng);
 
     // Warm up: first-touch page faults on ~250 MB and the 16 MB twiddle table must not
@@ -215,8 +236,8 @@ fn composed_stage_split_at_2_20() {
     ntt.ntt(&domain, &mut v, Direction::Forward);
     ntt.distribute_powers(&mut v, shift);
     let _ = std::hint::black_box(msm.msm_g1(&bases, &dense));
-    let _ = std::hint::black_box(msm.msm_g1(&bases, &bit_heavy));
-    let _ = std::hint::black_box(msm.msm_g2(&g2, &bit_heavy));
+    let _ = std::hint::black_box(msm.msm_g1(&bases, &witness));
+    let _ = std::hint::black_box(msm.msm_g2(&g2, &witness));
 
     let (mut ntt_one, mut dist_one) = (f64::MAX, f64::MAX);
     let (mut h_msm, mut w_msm_g1, mut w_msm_g2) = (f64::MAX, f64::MAX, f64::MAX);
@@ -234,10 +255,10 @@ fn composed_stage_split_at_2_20() {
         let _ = std::hint::black_box(msm.msm_g1(&bases, &dense));
         lap(&mut h_msm, t);
         let t = Instant::now();
-        let _ = std::hint::black_box(msm.msm_g1(&bases, &bit_heavy));
+        let _ = std::hint::black_box(msm.msm_g1(&bases, &witness));
         lap(&mut w_msm_g1, t);
         let t = Instant::now();
-        let _ = std::hint::black_box(msm.msm_g2(&g2, &bit_heavy));
+        let _ = std::hint::black_box(msm.msm_g2(&g2, &witness));
         lap(&mut w_msm_g2, t);
     }
 
