@@ -216,7 +216,11 @@ impl Transcript {
     /// JavaScript `Uint8Array` a caller happened to pass. This models `byteOffset == 0`,
     /// which holds for every freshly allocated buffer snarkjs hashes. If a stored
     /// `partialHash` ever disagrees with ours in the region past `pos`, that is the
-    /// reason, and only the stale tail can differ: the digest is unaffected.
+    /// reason, and only the stale tail can differ: the digest is unaffected. snarkjs
+    /// 0.7.6 (`@noble/hashes` 1.8.0, whose compressed chunks come from ffjavascript's
+    /// `batchConvert` in fresh buffers) writes our bytes in `beacon` at powers 8, 10 and 16
+    /// on both curves; a 0.7.5 `beacon` on a power-16 BLS12-381 file was seen to differ in
+    /// 16 bytes of that tail.
     pub fn update(&mut self, bytes: &[u8]) {
         let len = bytes.len();
         let mut pos = 0usize;
