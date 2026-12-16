@@ -300,11 +300,12 @@ nothing that follows a secret, and `run.sh` exits 0.
 1.99.0 has no Linux target installed here), with `debug = "line-tables-only"` added so that
 an instruction can be traced to a source line. Line tables do not change the code: against a
 second build with the shipping profile, the audited functions are the same instruction for
-instruction on aarch64 (`same_code.sh`: 293 bodies, 394,425 instructions, equal mnemonics
-and register operands; constants sit at different addresses), and on x86_64, whose release
-link carries no symbol table, all 244 function bodies, 358,657 instructions, are found whole
-in the shipping build's `.text` (`find_code.py`). Those two comparisons are the first run's,
-on `589e4aad`, and were not repeated on `339c5b0`.
+instruction on aarch64 (`same_code.sh`: 272 bodies, 385,341 instructions of which 55 are
+the nops padding a body's end, equal mnemonics and register operands; constants sit at
+different addresses), and on x86_64, whose release link carries no symbol table, all 264
+function bodies, 399,049 instructions, are found whole in the shipping build's `.text`
+(`find_code.py`). Those two comparisons are on `a5784cd2` (rustc 1.99.1); the first run's,
+on `589e4aad`, were 293 bodies and 394,425 instructions, and 244 and 358,657.
 
 **Which functions.** `security/ct-audit/functions.re`, by name: the two ladders
 (`glv::secret`, `bls12_381::batch::secret`) with the closures and pool tasks instantiated
