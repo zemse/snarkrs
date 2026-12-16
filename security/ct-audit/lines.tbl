@@ -92,10 +92,10 @@ crates/msm/src/bls12_381/batch/secret.rs:563 | scan | a round's lookup call: a b
 crates/msm/src/bls12_381/batch/secret.rs:564-586 | public | rounds, parts and ladders by position; the even closure's bounds check on j
 crates/msm/src/bls12_381/batch.rs:150-180 | public | ifma_secret: whether the CPU has AVX-512 IFMA
 crates/msm/src/bls12_381/batch.rs:700-803 | public | add_with, dbl_with, invert_pairs_by: the count and its parity
-crates/field/src/bls12_381/raw.rs:285-309 | documented | RawFq::inv: its one test of the input for zero, never taken on a product of nonzero norms
-crates/field/src/bls12_381/raw.rs:310 | documented | RawFq::is_zero of a denominator: the flagged ladder; of Z in normalize: the published identity
-crates/field/src/bls12_381/raw.rs:409 | documented | RawFq2 equality in exact_sum's callers, on results
-crates/field/src/bls12_381/raw.rs:456 | documented | RawFq2::is_zero, c0 then c1: as RawFq::is_zero
+crates/field/src/bls12_381/raw.rs:287-311 | documented | RawFq::inv: its one test of the input for zero, never taken on a product of nonzero norms
+crates/field/src/bls12_381/raw.rs:312 | documented | RawFq::is_zero of a denominator: the flagged ladder; of Z in normalize: the published identity
+crates/field/src/bls12_381/raw.rs:411 | documented | RawFq2 equality in exact_sum's callers, on results
+crates/field/src/bls12_381/raw.rs:458 | documented | RawFq2::is_zero, c0 then c1: as RawFq::is_zero
 crates/field/src/bls12_381/raw/inv.rs:1-487 | position | safegcd: limbs by position (its loop counters are `loop`)
 crates/field/src/bls12_381/point.rs:204-229 | public | affine: Some or None, a point at infinity
 
@@ -144,10 +144,10 @@ crates/cuda/src/bls12_381/mod.rs:55-160 | public | emitter options, device buffe
 crates/cuda/src/lib.rs:95-105 | public | buffer lengths
 
 # Field arithmetic and conversions: limbs and elements by position, no branch
-crates/field/src/bls12_381/raw.rs:270-284 | position | from_fq, to_fq
-crates/field/src/bls12_381/raw.rs:311-408 | position | RawFq arithmetic
-crates/field/src/bls12_381/raw.rs:410-455 | position | RawFq2 conversions and inverse from the norm
-crates/field/src/bls12_381/raw.rs:457-569 | position | RawFq2 arithmetic
+crates/field/src/bls12_381/raw.rs:272-286 | position | from_fq, to_fq
+crates/field/src/bls12_381/raw.rs:313-410 | position | RawFq arithmetic
+crates/field/src/bls12_381/raw.rs:412-457 | position | RawFq2 conversions and inverse from the norm
+crates/field/src/bls12_381/raw.rs:459-571 | position | RawFq2 arithmetic
 crates/field/src/raw.rs:300-419 | position | BN254 RawFq conversions and arithmetic
 crates/field/src/raw.rs:441-552 | position | BN254 RawFq2
 crates/msm/src/xyzz.rs:190-215 | position | RawCurve conversions

@@ -16,16 +16,18 @@
 //! `0x73eda753299d7d48` for `Fr` (1 spare bit in 256). Sums of two reduced elements fit
 //! the limbs on both fields, so add and sub need one conditional correction each.
 //!
-//! aarch64 runs the add, sub and multiply as inline assembly (`raw/aarch64.rs`). So does
-//! x86_64 (`raw/x86_64.rs`): cmov-reduced add and sub in every build, and a
-//! `mulx`/`adcx`/`adox` multiply and `Fq` square, fixed at compile time in a `+adx,+bmi2`
-//! build and behind BN254's CPU probe in any other, which keeps the portable multiply
-//! where ADX or BMI2 is missing. On a c7i (Sapphire Rapids) with `+adx,+bmi2`
+//! aarch64 runs the add, sub, multiply and `Fq` square as inline assembly
+//! (`raw/aarch64.rs`). So does x86_64 (`raw/x86_64.rs`): cmov-reduced add and sub in every
+//! build, and a `mulx`/`adcx`/`adox` multiply and `Fq` square, fixed at compile time in a
+//! `+adx,+bmi2` build and behind BN254's CPU probe in any other, which keeps the portable
+//! multiply where ADX or BMI2 is missing. On a c7i (Sapphire Rapids) with `+adx,+bmi2`
 //! (`msm/examples/bls_intrinsics.rs`, ns, single thread, eight chains) `RawFq` mul went
 //! from 44.7 to 27.4 (30.9 as one dependent chain, from 43.5), sqr from 44.1 to 26.6, add
 //! from 6.3 to 2.5, sub from 5.5 to 2.6, and `RawFr` mul from 18.0 to 13.4, add from 3.9 to
-//! 1.6, against ark-ff's 33.4 `Fq` and 16.3 `Fr` mul. Every other target runs the portable
-//! `u128` code below.
+//! 1.6, against ark-ff's 33.4 `Fq` and 16.3 `Fr` mul. On an M2 Max (`bls12_381_raw_ops`,
+//! ns, single thread) the aarch64 square, the 42 products of x86_64's then the multiply's
+//! reduction, is 38.7 as one chain and 28.8 over eight, where squaring by the multiply was
+//! 41.4 and 31.9. Every other target runs the portable `u128` code below.
 
 use super::{Fq, Fq2, Fr};
 use ark_ff::{BigInt, Field};
@@ -158,7 +160,7 @@ mod aarch64;
 mod inv;
 
 #[cfg(target_arch = "aarch64")]
-use aarch64::{add_mod4, add_mod6, mont_mul4, mont_mul6, sub_mod4, sub_mod6};
+use aarch64::{add_mod4, add_mod6, mont_mul4, mont_mul6, mont_sqr6, sub_mod4, sub_mod6};
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
@@ -330,13 +332,13 @@ impl RawFq {
         RawFq(mont_mul6(self.0, &o.0, &FQ_MOD, FQ_N0))
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     #[inline(always)]
     pub fn sqr(self) -> Self {
         self.mul(self)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[inline(always)]
     pub fn sqr(self) -> Self {
         RawFq(mont_sqr6(self.0, &FQ_MOD, FQ_N0))
