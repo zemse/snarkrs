@@ -127,7 +127,8 @@ fn bls12_381_spilled_verify_accepts_and_rejects_as_in_ram() {
 /// A contributed key verified in RAM and at a one-byte limit, where setup's lists go
 /// through the scratch file in ranges of a few KiB and the H check's scalars through it a
 /// `sqrt(n)` slab at a time: both accept it under both checks, and both reject each of
-/// four changed keys with the same words.
+/// four changed keys with the same words. The init form takes the same limit for its H
+/// check and gives the same verdicts.
 fn verify_cases<C: CeremonyCurve>(
     test: &str,
     r1cs: &Path,
@@ -143,10 +144,18 @@ fn verify_cases<C: CeremonyCurve>(
     let verify = |key: &Path, check: Check, spill: &Spill| {
         contribute::verify_from_r1cs_spill_of::<C>(r1cs, ptau, key, msm, msm, check, spill)
     };
+    let verify_init = |key: &Path, check: Check, spill: &Spill| {
+        contribute::verify_from_init_spill_of::<C>(&init, ptau, key, msm, check, spill)
+    };
     for check in [Check::Exact, Check::Random] {
         for spill in [Spill::off(), limit(1)] {
-            let report = verify(&good, check, &spill).expect("the untouched key verifies");
-            assert_eq!(report.contribution_hashes.len(), 1);
+            for report in [
+                verify(&good, check, &spill),
+                verify_init(&good, check, &spill),
+            ] {
+                let report = report.expect("the untouched key verifies");
+                assert_eq!(report.contribution_hashes.len(), 1);
+            }
         }
     }
 
@@ -207,6 +216,14 @@ fn verify_cases<C: CeremonyCurve>(
             let spilled = verify(&bad, check, &limit(1)).expect_err(what).to_string();
             assert!(ram.contains(want), "{what}: {ram}");
             assert_eq!(spilled, ram, "{what}");
+            let ram = verify_init(&bad, check, &Spill::off())
+                .expect_err(what)
+                .to_string();
+            let spilled = verify_init(&bad, check, &limit(1))
+                .expect_err(what)
+                .to_string();
+            assert!(ram.contains(want), "{what}, init form: {ram}");
+            assert_eq!(spilled, ram, "{what}, init form");
         }
     }
     assert_no_scratch(&dir);

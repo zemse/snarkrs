@@ -647,13 +647,26 @@ pub fn verify_from_init_with(
     verify_from_init_with_of::<Bn254>(init_zkey, ptau, final_zkey, msm, check)
 }
 
-/// [`verify_from_init_with`] on `C`.
+/// [`verify_from_init_with`] on `C`, holding what [`Spill::from_env`] allows in RAM.
 pub fn verify_from_init_with_of<C: CeremonyCurve>(
     init_zkey: &Path,
     ptau: &Path,
     final_zkey: &Path,
     msm: &C::Msm<'_>,
     check: Check,
+) -> Result<ZkeyVerifyReport, CeremonyError> {
+    verify_from_init_spill_of::<C>(init_zkey, ptau, final_zkey, msm, check, &Spill::from_env())
+}
+
+/// [`verify_from_init_with_of`], with the H check's scalars past `spill`'s limit kept in a
+/// scratch file beside `final_zkey` ([`check_h_section`]).
+pub fn verify_from_init_spill_of<C: CeremonyCurve>(
+    init_zkey: &Path,
+    ptau: &Path,
+    final_zkey: &Path,
+    msm: &C::Msm<'_>,
+    check: Check,
+    spill: &Spill,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
     let file = BinFile::open(final_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
@@ -697,7 +710,6 @@ pub fn verify_from_init_with_of<C: CeremonyCurve>(
         }
     }
 
-    let spill = Spill::from_env();
     let at = Instant::now();
     check_l_section::<C>(
         init.unique_section(S_C)?,
