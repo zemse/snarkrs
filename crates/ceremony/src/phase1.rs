@@ -1267,13 +1267,13 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
                 (raw, transformed)
             }
             _ => {
-                let mut scalars = draw(0, n);
+                let scalars = draw(0, n);
                 let raw = chunked_msm::<C, G>(file, tau_section, 0, raw_len, &scalars, msm)?;
 
                 // `Fr.fft` over the same random vector. snarkjs re-seeds the RNG to rebuild
                 // it rather than keeping it, which is why the zero at the top of the padded
                 // block has to be reproduced in both copies.
-                C::ntt_forward(ntt, &domain, &mut scalars);
+                let scalars = C::ntt_forward_vec(ntt, &domain, scalars);
 
                 // Block `p` starts at element `2^p - 1`, the same seek
                 // `powersoftau_verify.js:478` makes.
@@ -1295,8 +1295,9 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
 }
 
 /// Bytes a point of a block's scalars and their NTT's twiddles take in RAM, the estimate
-/// [`verify_lagrange`] holds against the limit.
-const LAGRANGE_SCALAR_BYTES: u64 = 48;
+/// [`verify_lagrange`] holds against the limit: 48 on BN254's in-place transform, 64 while
+/// BLS12-381's gathers the scalars into a second vector.
+const LAGRANGE_SCALAR_BYTES: u64 = 64;
 
 /// Bytes a decoded point of a [`LAGRANGE_CHUNK`] and the multiexp's share of it take, G2's.
 const LAGRANGE_POINT_BYTES: u64 = 400;

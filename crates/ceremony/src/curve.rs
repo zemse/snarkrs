@@ -78,6 +78,16 @@ pub trait CeremonyCurve: Curve + Sized {
     /// In-place forward NTT over snarkjs' roots, natural order in and out.
     fn ntt_forward(ntt: &Self::Ntt, domain: &DomainOf<Self>, a: &mut [Self::ScalarField]);
 
+    /// [`Self::ntt_forward`] on a vector it may consume, for a transform that is not in place.
+    fn ntt_forward_vec(
+        ntt: &Self::Ntt,
+        domain: &DomainOf<Self>,
+        mut a: Vec<Self::ScalarField>,
+    ) -> Vec<Self::ScalarField> {
+        Self::ntt_forward(ntt, domain, &mut a);
+        a
+    }
+
     /// The evaluations on `domain` of `sum_i first a[i] (inc x)^i`, natural order: the
     /// coset shift and forward NTT of `zkey verify`'s H check.
     fn coset_ntt(
@@ -580,8 +590,21 @@ impl CeremonyCurve for Bls12_381 {
 
     fn new_ntt() {}
 
+    /// `snarkrs_ntt`'s transform gathers into a second vector, so this copies; the in-RAM
+    /// callers hand their vector to [`Self::ntt_forward_vec`] instead.
     fn ntt_forward(_: &(), domain: &DomainOf<Bls12_381>, a: &mut [Self::ScalarField]) {
-        crate::ark::ntt(a, domain.group_gen());
+        let out = Self::ntt_forward_vec(&(), domain, a.to_vec());
+        a.copy_from_slice(&out);
+    }
+
+    fn ntt_forward_vec(
+        _: &(),
+        domain: &DomainOf<Bls12_381>,
+        a: Vec<Self::ScalarField>,
+    ) -> Vec<Self::ScalarField> {
+        use ark_ff::One;
+        let one = Self::ScalarField::one();
+        snarkrs_ntt::bls12_381::coset_ntt(domain, one, one, a)
     }
 
     fn coset_ntt(
@@ -983,5 +1006,35 @@ impl<C: CeremonyCurve> Group<C> for G2 {
     #[inline]
     fn first_unsafe(points: &[C::G2Affine]) -> Option<usize> {
         C::first_unsafe_g2(points)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snarkrs_field::bls12_381::Fr;
+
+    /// BLS12-381's forward transform, both entry points, against [`crate::ark::ntt`], the
+    /// reference it replaced, on every domain to 2^12 and on 2^16 (two wide passes past a
+    /// fused block).
+    #[test]
+    fn bls_ntt_forward_matches_the_reference() {
+        for bits in (0..=12).chain([16]) {
+            let n = 1usize << bits;
+            let domain = DomainOf::<Bls12_381>::new(n).unwrap();
+            let a: Vec<Fr> = (0..n as u64)
+                .map(|i| Fr::from(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555))
+                .collect();
+            let mut want = a.clone();
+            crate::ark::ntt(&mut want, domain.group_gen());
+            let mut got = a.clone();
+            Bls12_381::ntt_forward(&(), &domain, &mut got);
+            assert_eq!(got, want, "2^{bits} in place");
+            assert_eq!(
+                Bls12_381::ntt_forward_vec(&(), &domain, a),
+                want,
+                "2^{bits} by vector"
+            );
+        }
     }
 }
