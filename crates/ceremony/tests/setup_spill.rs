@@ -117,7 +117,11 @@ fn bls12_381_spilled_verify_accepts_and_rejects_as_in_ram() {
     let r1cs = root().join("bench/artifacts-bls12381/js_2x2_d16/circuit.r1cs");
     let ptau = root().join("bench/ptau/bls12381_local_18.ptau");
     if !(r1cs.is_file() && ptau.is_file()) {
-        resources::skip(format_args!("BLS12-381 js_2x2_d16: artifact missing"));
+        resources::skip(format_args!(
+            "BLS12-381 js_2x2_d16: artifact missing (bench/scripts/gen-artifacts-bls12381.sh \
+             makes both; the ptau alone, `cargo test --release -p snarkrs-ceremony --test \
+             bls12_381 zkey_verify_refuses`)"
+        ));
         return;
     }
     let msm = C::cpu_msm();

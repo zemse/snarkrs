@@ -498,6 +498,50 @@ fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
     assert!(String::from_utf8_lossy(&out).contains("OK!"));
 }
 
+/// `bench/ptau/bls12381_local_18.ptau`, which `bench/scripts/gen-artifacts-bls12381.sh`
+/// makes with snarkjs in tens of minutes. Missing, it is made here instead, by this crate:
+/// `powersoftau new`, one contribution and `prepare phase2` at power 18, a few minutes on
+/// the CPU. The tests on it hold this crate and snarkjs to the same file, so either maker
+/// serves. Tests of this binary that ask at once wait for the one making it.
+fn local_ptau_18(test: &str) -> PathBuf {
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let ptau =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ptau/bls12381_local_18.ptau");
+    let _one = MAKING.lock().unwrap_or_else(|p| p.into_inner());
+    if ptau.is_file() {
+        return ptau;
+    }
+    eprintln!(
+        "{test}: making {} (power 18, a few minutes; gen-artifacts-bls12381.sh makes it with \
+         snarkjs instead)",
+        ptau.display()
+    );
+    let dir = ptau.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    // Beside the file and named by process, so a test binary running at the same time
+    // makes its own and the rename leaves one whole file either way.
+    let f = |step: &str| dir.join(format!("bls12381_local_18.{step}-{}", std::process::id()));
+    phase1::ptau_new_of::<C>(18, &f("new")).unwrap();
+    let params = ContributionParams {
+        name: Some("bench".into()),
+        ..Default::default()
+    };
+    phase1::contribute_with_of::<C>(
+        &f("new"),
+        &f("c1"),
+        params,
+        rng_from_entropy_with(&os_bytes(), "bls entropy"),
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+    prepare::prepare_phase2_of::<C>(&f("c1"), &f("prepared"), C::cpu_group_fft()).unwrap();
+    std::fs::rename(f("prepared"), &ptau).unwrap();
+    for step in ["new", "c1"] {
+        let _ = std::fs::remove_file(f(step));
+    }
+    ptau
+}
+
 fn circuit(test: &str, name: &str) -> Option<PathBuf> {
     let dir = artifacts_root().join(name);
     resources::complete_files(&dir, &["circuit.r1cs", "circuit.wtns"], test).then_some(dir)
@@ -522,21 +566,17 @@ fn ceremony_matches_snarkjs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Phase 2 on a circuit of 2^12 constraints against the snarkjs-made 2^18 ptau.
+/// Phase 2 on a circuit of 2^12 constraints against the 2^18 ptau ([`local_ptau_18`]).
 #[test]
 fn phase2_on_a_larger_circuit_matches_snarkjs() {
     let test = "phase2_on_a_larger_circuit_matches_snarkjs";
     if !have_snarkjs(test) {
         return;
     }
-    let ptau =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ptau/bls12381_local_18.ptau");
-    if !resources::complete_files(ptau.parent().unwrap(), &["bls12381_local_18.ptau"], test) {
-        return;
-    }
     let Some(circuit) = circuit(test, "js_1x1_d8") else {
         return;
     };
+    let ptau = local_ptau_18(test);
     let dir = scratch("phase2-js");
     phase2_against_snarkjs(&dir, &circuit, &ptau);
     let _ = std::fs::remove_dir_all(&dir);
@@ -681,17 +721,14 @@ fn chain_r1cs(path: &Path, n_constraints: u32) {
 /// ours accepts a snarkjs contribution to snarkjs' key under both checks, in RAM and
 /// spilled.
 ///
-/// The ptau is `bench/ptau/bls12381_local_18.ptau` truncated to power 15.
+/// The ptau is [`local_ptau_18`]'s truncated to power 15.
 #[test]
 fn exact_power_setup_matches_snarkjs() {
     let test = "exact_power_setup_matches_snarkjs";
     if !have_snarkjs(test) {
         return;
     }
-    let big = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ptau/bls12381_local_18.ptau");
-    if !resources::complete_files(big.parent().unwrap(), &["bls12381_local_18.ptau"], test) {
-        return;
-    }
+    let big = local_ptau_18(test);
     let dir = scratch("exact-power");
     let f = |name: &str| dir.join(name);
     let template = format!("{}/p_", dir.display());
@@ -794,14 +831,10 @@ fn cofactor_point() -> snarkrs_field::bls12_381::G1Affine {
 fn zkey_verify_refuses_an_l_or_h_point_outside_the_subgroup() {
     use snarkrs_field::CurveGroup;
     let test = "zkey_verify_refuses_an_l_or_h_point_outside_the_subgroup";
-    let ptau =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ptau/bls12381_local_18.ptau");
-    if !resources::complete_files(ptau.parent().unwrap(), &["bls12381_local_18.ptau"], test) {
-        return;
-    }
     let Some(circuit) = circuit(test, "js_1x1_d8") else {
         return;
     };
+    let ptau = local_ptau_18(test);
     let dir = scratch("subgroup-l-h");
     let f = |name: &str| dir.join(name);
     let r1cs = circuit.join("circuit.r1cs");
