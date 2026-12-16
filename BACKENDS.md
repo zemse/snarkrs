@@ -66,8 +66,11 @@ instructions, loads and stores follow its position and not the scalar, and a sub
 dispatch count, thread count and buffer sizes follow its point count alone. On Metal the
 CPU's ladders and the device take a call's points from its two ends until they meet, so
 which side a point lands on follows how fast each ran, never a scalar. Beacons, whose key is
-public, keep the faster variable-time kernels. The kernels' generated code was not audited
-at the instruction level. See the [Metal](crates/metal/src/bls12_381/ceremony/secret.rs)
+public, keep the faster variable-time kernels. The kernels were audited through stand-ins
+([`security/ct-audit/gpu.sh`](security/README.md#instruction-level-audit-of-the-constant-time-paths)):
+the Metal source compiled as C++ by clang and the CUDA unit by clang's NVPTX back end, a
+taint pass over the IR from the scalar words finding no secret branch or index. What Apple's
+Metal compiler, NVRTC and the drivers emit was not read. See the [Metal](crates/metal/src/bls12_381/ceremony/secret.rs)
 and [CUDA](crates/cuda/src/bls12_381/ceremony/secret.rs) key scales.
 
 The Metal BLS12-381 ceremony reads a few tuning variables. `G16_BLS_CER_BUDGET` (8192) is
@@ -107,9 +110,10 @@ capacity. A capacity refusal is not a proof-success result.
 Accelerated ceremony outputs use a reserved sibling stage and publish by rename only
 after the operation completes. Errors leave the destination unchanged; cleanup is best
 effort. The [writer contract](crates/ceremony/src/write.rs) assumes a trusted output
-directory, not adversarial path replacement. Validated Unix/APFS behavior is atomic
-visibility, not crash durability (no fsync), universal filesystem alias handling, or
-arithmetic verification. Low-level `BinFileWriter::create` still truncates directly.
+directory, not adversarial path replacement. The stage is fsynced before the rename and,
+on Unix, its directory after it (`46bd1a9`); on macOS that is plain `fsync(2)` (`1bac74c`),
+which does not flush the drive cache. Validated Unix/APFS behavior is atomic visibility,
+not crash durability, universal filesystem alias handling, or arithmetic verification. Low-level `BinFileWriter::create` still truncates directly.
 Metal's sealed ceremony/group-FFT submissions detect incomplete execution. A matching
 completion token does not detect completed but wrong arithmetic.
 
@@ -131,8 +135,10 @@ documentation change. Commands and detailed F evidence live in
 | EXECUTED, main `d506763` | domain `2^22` same-instance large proof gate, variable work: CPU, Metal, WGPU Floor/Auto | 4/4 jobs passed, each `1/1` on `large/js_384x384_d32`, totaling 4 large cases; both verifiers and reference public signals accepted, no fallback. Large constant work and domains above `2^22` remain unexecuted. |
 | EXECUTED, CUDA `c50353c`, merged on `b759c4c` | Tesla T4, driver 595.91.07, NVRTC 12.8.93; variable and constant proving | 5 mandatory device tests passed; CPU H/all-five-MSM/pinned-proof comparisons for tiny_mul and sha256 passed. 4 no-fallback CLI proofs accepted by snarkjs with reference public signals. 20 serial warm reps verified. Other NVIDIA devices and large CUDA proofs untested. |
 | CURRENT, historical only | CUDA ceremony group FFT | source support and historical benchmarks, not a fresh ceremony run. |
-| COMPILE only | CUDA ceremony MSM (`groth16 setup`, `zkey verify r1cs`) | cross-built for Linux x86-64; its device tests and the setup and verify end to end in `cuda-gate-guest.sh` have not run on a T4. |
-| BLOCKED | phones, Safari and other browser/device combinations | not currently validated by the desktop smoke or shader compilation. |
+| EXECUTED, BLS12-381 on a T4, `a40f4bf2`, `11854791`, `8d2b845a`, `0c4026d5` | CUDA ceremony MSM and group FFT on BLS12-381 (`groth16 setup`, `zkey verify r1cs`, `ptau prepare phase2`, convert) | setup and verify run on cuda against cpu through `cuda-bls-guest.sh --cer-ab` (`8698d1d2`, outputs compared with `cmp`), a tie in time at 2^16; the `bls12_381_cuda` tests hold the multiexp and group FFT to the CPU's; prepare phase2 at 2^20 in 414 s. |
+| COMPILE only | CUDA ceremony MSM on BN254 (`groth16 setup`, `zkey verify r1cs`) | cross-built for Linux x86-64; its device tests and the setup and verify end to end in `cuda-gate-guest.sh --ceremony-only` (`2f4b8b5a`) have not run on a T4. |
+| EXECUTED, `eb5bb6a8`, `28ae0639` | BLS12-381 browser proving: Safari 27.2 on Apple M2 Max; Safari on an iPhone 17 Pro (iOS 26.3) and an iPhone 16 Pro (iOS 26.0) | traces equal native's on tiny_mul to js_16x16_d32 (Safari, 829-909 ms; 17 Pro, 9.7 s at the 1 M iOS submission cut of `deda2b5f`) and tiny_mul to js_8x8_d32 on the 16 Pro (7.7 s, snarkjs 0.7.6 verified every proof, after the probe kernel fix `3d42a38f`). |
+| BLOCKED | BN254 on phones and Safari, other browser/device combinations | BN254's phone runs are the September sweeps (`4238eecc`, `d4191c7d`), not repeated; nothing else is validated beyond the desktop smoke or shader compilation. |
 
 Each corrected F case covered `tiny_mul` (domain 8) or SHA-256 (domain 65536): CPU H and
 all five MSM comparisons, exact GPU Device-H backend tag (CPU Host-H), resident versus
