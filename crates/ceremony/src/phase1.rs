@@ -55,6 +55,8 @@ use crate::{
     G2,
 };
 
+mod first_challenge;
+
 /// `nSections` a fresh file declares (`powersoftau_new.js:75`). A prepared, converted or
 /// truncated file declares 11, which is why the count is not a test for "prepared".
 pub const PTAU_NEW_SECTIONS: u32 = 7;
@@ -105,6 +107,20 @@ const fn challenge_chunk(sg: usize) -> usize {
 /// `calculateFirstChallengeHash` (`powersoftau_utils.js:312-358`), the challenge a file
 /// with no contributions starts from.
 ///
+/// Read from a table for every power `powersoftau new` accepts (`first_challenge.rs`);
+/// [`compute_first_challenge_hash_of`] is the computation the table holds the output of.
+pub fn first_challenge_hash(power: u32) -> Digest {
+    first_challenge_hash_of::<Bn254>(power)
+}
+
+/// [`first_challenge_hash`] on `C`.
+pub fn first_challenge_hash_of<C: CeremonyCurve>(power: u32) -> Digest {
+    first_challenge::lookup(C::ID, power)
+        .unwrap_or_else(|| compute_first_challenge_hash_of::<C>(power))
+}
+
+/// [`first_challenge_hash_of`] computed rather than looked up.
+///
 /// It absorbs `blake2b512("")` and then the **uncompressed generators repeated**:
 /// `2^power * 2 - 1` G1, `2^power` G2, `2^power` G1, `2^power` G1, one G2. Note it hashes
 /// the generator repeated rather than the file's contents, which is correct only because a
@@ -115,12 +131,7 @@ const fn challenge_chunk(sg: usize) -> usize {
 /// hash, so the only thing that matters is the digest, and at power 28 this absorbs
 /// `384 * 2^28` bytes, about 103 GB, of repeated generator that our hand-driven
 /// compression loop has no reason to be slow over.
-pub fn first_challenge_hash(power: u32) -> Digest {
-    first_challenge_hash_of::<Bn254>(power)
-}
-
-/// [`first_challenge_hash`] on `C`, over `C`'s generators.
-pub fn first_challenge_hash_of<C: CeremonyCurve>(power: u32) -> Digest {
+pub fn compute_first_challenge_hash_of<C: CeremonyCurve>(power: u32) -> Digest {
     let mut h = Blake2b512::new();
     h.update(crate::transcript::blake2b512(b""));
     let n = 1u64 << power;
@@ -1342,11 +1353,8 @@ pub fn verify_spill_of<C: CeremonyCurve>(
 ) -> Result<PtauVerifyReport, CeremonyError> {
     let file = PtauOf::<C>::open(ptau)?;
     let header = *file.header();
-    // The first challenge reaches the parse only through record 0's `g2_sp`, which
-    // `verify_contribution` recomputes from the challenge it checks against and never
-    // reads off the record. Parsing against a placeholder lets the real one be hashed
-    // beside the checks rather than in front of them.
-    let contributions = file.contributions_from(&[0u8; 64])?;
+    let first_challenge = first_challenge_hash_of::<C>(header.ceremony_power);
+    let contributions = file.contributions_from(&first_challenge)?;
     if contributions.is_empty() {
         return Err(failed(
             "this file has no contribution, it cannot be used in production",
@@ -1356,8 +1364,7 @@ pub fn verify_spill_of<C: CeremonyCurve>(
     let cur = &contributions[last];
     let mut rng = rng_from_entropy("g16 ptau verify")?;
 
-    let (first_challenge, mut beacons, sections, lagrange) = std::thread::scope(|s| {
-        let first = s.spawn(|| first_challenge_hash_of::<C>(header.ceremony_power));
+    let (mut beacons, sections, lagrange) = std::thread::scope(|s| {
         let beacons: Vec<_> = contributions
             .iter()
             .enumerate()
@@ -1374,12 +1381,11 @@ pub fn verify_spill_of<C: CeremonyCurve>(
             .is_ok()
             .then(|| verify_prepared(&file, header.power, &mut rng, spill, &spill.dir_for(ptau)));
 
-        let first = first.join().expect("first challenge worker panicked");
         let beacons: Vec<_> = beacons
             .into_iter()
             .map(|h| h.map(|h| h.join().expect("beacon worker panicked")))
             .collect();
-        (first, beacons, sections, lagrange)
+        (beacons, sections, lagrange)
     });
 
     let predecessor = |i: usize| match i {

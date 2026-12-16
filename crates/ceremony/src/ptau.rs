@@ -636,8 +636,7 @@ impl<C: CeremonyCurve> PtauOf<C> {
     }
 
     /// [`Ptau::contributions`] with record 0's predecessor challenge supplied, for a
-    /// caller that needs `first_challenge_hash(ceremony_power)` itself and should not
-    /// absorb its `384 * 2^ceremony_power` bytes twice.
+    /// caller that needs `first_challenge_hash(ceremony_power)` itself.
     pub fn contributions_from(
         &self,
         first_challenge: &Digest,
@@ -795,10 +794,11 @@ fn read_header<C: CeremonyCurve>(file: &BinFile) -> Result<PtauHeader, CeremonyE
     let ceremony_power = cur.u32()?;
     // Both are raw u32 out of a file someone downloaded, and every `1 << power` in this
     // crate reads one of them. `contributions` is the sharpest case: it seeds from
-    // `first_challenge_hash(ceremony_power)`, which hashes the generator `2^(p+1) - 1`
-    // times, so an unbounded field turns `ptau verify` into a run that never returns
-    // before any check it performs has started. Bounded once here rather than at the
-    // dozen use sites, to the range `powersoftau new` itself enforces (`cli.js:701`).
+    // `first_challenge_hash(ceremony_power)`, a table inside this range and a hash of the
+    // generator `2^(p+1) - 1` times outside it, so an unbounded field turns `ptau verify`
+    // into a run that never returns before any check it performs has started. Bounded
+    // once here rather than at the dozen use sites, to the range `powersoftau new` itself
+    // enforces (`cli.js:701`).
     for (value, what) in [(power, "power"), (ceremony_power, "ceremony power")] {
         if !(POWER_MIN..=POWER_MAX).contains(&value) {
             return Err(CeremonyError::malformed(

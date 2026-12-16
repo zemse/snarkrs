@@ -1642,7 +1642,7 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
     row(
         "first challenge hash (blake2 crate, 1 thread)",
         time(reps, || {
-            std::hint::black_box(phase1::first_challenge_hash_of::<C>(power));
+            std::hint::black_box(phase1::compute_first_challenge_hash_of::<C>(power));
         }),
     );
 
