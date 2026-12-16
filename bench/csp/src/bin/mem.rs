@@ -2,8 +2,9 @@
 //!
 //! Peak RSS is a property of the whole process, so anything else this binary did would be
 //! folded into the number. It therefore parses its arguments, proves once and exits. The
-//! prove is the checked one, so the proof is self-verified inside the measured process,
-//! the same as in the timing driver's `prove_ms`.
+//! load and the prove are the checked ones, as `snarkrs groth16 prove` runs them, so the
+//! proof is self-verified inside the measured process. The timing driver checks the key
+//! once and times the unchecked pair instead.
 
 use anyhow::Result;
 use clap::Parser;

@@ -97,8 +97,11 @@ fn proof_iteration(
 
     match prover {
         Prover::G16(backend) => {
-            // On Metal the upload is part of the load, see `load_prepared`.
-            let prepared = crate::load_prepared(*backend, zkey, key == KeyPolicy::Unblinded)?;
+            // On Metal the upload is part of the load, see `load_prepared`. The key was
+            // checked once by `variant`, so the prove (and on the CPU the load) skips the
+            // checks rapidsnark does not run, and `variant` verifies each proof off the
+            // clock.
+            let prepared = crate::load_prepared_vetted(*backend, zkey, key)?;
             let circuit = prepared.circuit;
             split.zkey_load = prepared.load;
 
@@ -113,7 +116,13 @@ fn proof_iteration(
             split.prepare = prepared.prepare + t.elapsed();
 
             let t = Instant::now();
-            let proof = key.prove(circuit.as_ref(), &witness, &mut split.stages)?;
+            let rng = &mut ark_std::rand::thread_rng();
+            let proof = snarkrs_groth16::prove::prove_unchecked(
+                circuit.as_ref(),
+                &witness,
+                rng,
+                &mut split.stages,
+            )?;
             split.prove = t.elapsed();
             Ok((split, proof, public))
         }
@@ -302,16 +311,18 @@ pub fn variant(variant: Variant, cfg: &Config) -> Result<(Metrics, Breakdown)> {
     drop(pk);
 
     let mut splits = Vec::with_capacity(cfg.reps);
+    let mut proofs = Vec::with_capacity(cfg.reps);
     for _ in 0..cfg.reps {
-        let (split, _, _) = proof_iteration(variant, input_json.clone(), &zkey, &prover, key)?;
+        let (split, proof, _) = proof_iteration(variant, input_json.clone(), &zkey, &prover, key)?;
         splits.push(split);
+        proofs.push(proof);
     }
 
     // Verification, upstream's way: re-read the key, derive the verifier from it, check.
     // Then again from an already-parsed key, which is the honest cost of a verifier.
     let mut verify_full = Vec::with_capacity(cfg.reps);
     let mut verify_vkey = Vec::with_capacity(cfg.reps);
-    for _ in 0..cfg.reps {
+    for (i, timed) in proofs.iter().enumerate() {
         let t = Instant::now();
         let pk = reload()?;
         key.verify(&pk.vk, &public, &proof)?;
@@ -320,6 +331,15 @@ pub fn variant(variant: Variant, cfg: &Config) -> Result<(Metrics, Breakdown)> {
         let t = Instant::now();
         key.verify(&pk.vk, &public, &proof)?;
         verify_vkey.push(t.elapsed());
+
+        // The timed proofs came from `prove_unchecked`, so each is checked here, off the
+        // clock.
+        key.verify(&pk.vk, &public, timed).with_context(|| {
+            format!(
+                "{}: our own verifier rejected timed proof {i}",
+                variant.name()
+            )
+        })?;
     }
 
     let totals: Vec<Duration> = splits.iter().map(Split::total).collect();

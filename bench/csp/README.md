@@ -75,14 +75,16 @@ witnesscalc baseline. `G16_CSP_STOCK_FR` skips patch application; use a clean wi
 build checkout for a stock baseline, since it does not undo an earlier patch there.
 Record the actual arithmetic mode of the binary that produced the row.
 
-**Validation is included.** The native prover uses checked key loading and checked
-`prove`, so point/key validation is inside `zkey_load_ms` and proof self-verification is
-inside `prove_ms`. On Metal the key is decoded straight into the device's buffers, so
-`zkey_load_ms` also holds the upload and `prepare_ms` is the witness parse and making the
-backend; on the CPU `prepare_ms` is the witness parse and `prepare`. Under the poseidon
-key exception the same work runs less one O(1) comparison. The memory binary also uses checked `prove`. The driver separately
-verifies the warm-up proof before reporting timings; that is not an independent oracle.
-`SNARKJS_VERIFY=1` adds one, outside the timed region.
+**Validation is outside the timed region, as rapidsnark has none.** The driver loads each
+key once with every check (`ProvingKey::load`, or its poseidon twin below) before timing
+it, then times `ProvingKey::load_unchecked` and `prove_unchecked`, and checks every timed
+proof with our verifier off the clock. On Metal the key is decoded straight into the
+device's buffers by a loader with no unchecked form, so a Metal row's `zkey_load_ms` still
+holds the per-point checks as well as the upload, and `prepare_ms` is the witness parse and
+making the backend; on the CPU `prepare_ms` is the witness parse and `prepare`. The memory
+binary uses the checked load and `prove`, as `snarkrs groth16 prove` does. Our verifier is
+not an independent oracle; `SNARKJS_VERIFY=1` adds one on the warm-up proof, outside the
+timed region.
 
 **The macOS allocator.** `snarkrs-csp-mem` attempts to re-exec with `MallocLargeCache=0`
 before generating the witness. An existing value of `MallocLargeCache` is respected, and
@@ -105,10 +107,10 @@ establish current readiness.
   them, and `ProvingKey::load` and the checked `prove` refuse them. Default runs keep that
   refusal. `--allow-unblinded-zkey` on `bench`, `artifacts`, `list` and
   `snarkrs-csp-mem` (`G16_CSP_ALLOW_UNBLINDED=1` in `csp-bench.sh`) loads with
-  `ProvingKey::load_allowing_unblinded` and proves and verifies with the matching
-  `_allowing_unblinded` functions, which drop that one comparison and run every other
-  check: the container, header, infinity, curve and IC checks at load, and the proof
-  element checks and pairing in the self-verify. It applies only to a key that has that
+  `ProvingKey::load_allowing_unblinded` and verifies (and in `snarkrs-csp-mem` proves)
+  with the matching `_allowing_unblinded` functions, which drop that one comparison and run
+  every other check: the container, header, infinity, curve and IC checks at load, and the
+  proof element checks and pairing in the verify. It applies only to a key that has that
   shape; any other key in the same run loads the default way. A row measured under it
   has `unblinded` in `feat` (`cpu-unblinded`, so in its file name too),
   `unblinded_zkey: true` in the breakdown, and the run prints a warning per variant. The

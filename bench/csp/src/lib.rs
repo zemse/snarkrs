@@ -338,6 +338,33 @@ pub fn load_prepared(
     })
 }
 
+/// [`load_prepared`] for a key [`load_key`] has already checked in this process, as
+/// `snarkrs-csp bench` does once a variant before its timed iterations. On the CPU the
+/// load is `ProvingKey::load_unchecked`, without the per-point curve checks, which
+/// rapidsnark, the row this one is compared with, does not run either. Metal has no
+/// unchecked load, so a Metal row still pays its checks inside `zkey_load_ms`.
+pub fn load_prepared_vetted(
+    backend: Backend,
+    zkey: &Path,
+    key: KeyPolicy,
+) -> anyhow::Result<Prepared> {
+    if backend == Backend::Metal {
+        return load_prepared(backend, zkey, key == KeyPolicy::Unblinded);
+    }
+    let t = Instant::now();
+    let pk =
+        ProvingKey::load_unchecked(zkey).with_context(|| format!("loading {}", zkey.display()))?;
+    let load = t.elapsed();
+    let t = Instant::now();
+    let circuit = make_backend(backend)?.prepare(pk)?;
+    Ok(Prepared {
+        circuit,
+        key,
+        load,
+        prepare: t.elapsed(),
+    })
+}
+
 /// Refuses rather than falling back. A row that silently measured the CPU while labelled
 /// `metal` is worse than no row. So `auto` that resolves to Metal in a build without it
 /// is an error too, not a CPU cell.
