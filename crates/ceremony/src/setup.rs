@@ -260,10 +260,10 @@ impl<C: CeremonyCurve> Prepared<C> {
 
     /// Produce every section into `sink`, in write order.
     ///
-    /// With `combine`, one scalar per signal, sections 5 to 7 are not composed at all:
-    /// [`SetupSink::combined`] gets what each would sum to under those scalars, from the
-    /// Lagrange bases ([`combine_sections`]), and [`SetupSink::supply`] the points csHash
-    /// hashes in their place.
+    /// With `combine`, one scalar per signal below 2^128, sections 5 to 7 are not composed
+    /// at all: [`SetupSink::combined`] gets what each would sum to under those scalars, from
+    /// the Lagrange bases ([`combine_sections`]), and [`SetupSink::supply`] the points
+    /// csHash hashes in their place.
     ///
     /// The term lists are held in RAM unless `spill`'s limit says they do not fit, and
     /// then go through a scratch file in `dir` a signal range at a time ([`SpilledTerms`]).
@@ -271,7 +271,7 @@ impl<C: CeremonyCurve> Prepared<C> {
         &self,
         sink: &mut S,
         msm: &C::Msm<'_>,
-        combine: Option<&[C::ScalarField]>,
+        combine: Option<&[u128]>,
         spill: &Spill,
         dir: &Path,
     ) -> Result<SetupReport, CeremonyError> {
@@ -305,7 +305,7 @@ impl<C: CeremonyCurve> Prepared<C> {
         };
         let (terms, bases) = rayon::join(
             || -> Result<Terms, CeremonyError> {
-                let counts = TermCounts::walk(r1cs, domain_size)?;
+                let counts = TermCounts::walk(r1cs, domain_size, ab)?;
                 let n = coef_count(counts.n_coefs)?;
                 sink.start(S_COEFFS)?;
                 sink.bytes(&n.to_le_bytes())?;
@@ -865,7 +865,7 @@ pub fn process_constraints<C: CeremonyCurve>(
     r1cs: &R1csOf<C>,
     domain_size: usize,
 ) -> Result<Accumulators, CeremonyError> {
-    TermCounts::walk(r1cs, domain_size)?.fill(r1cs, true, |_| Ok(()))
+    TermCounts::walk(r1cs, domain_size, true)?.fill(r1cs, true, |_| Ok(()))
 }
 
 /// The first of [`process_constraints`]' two walks: how many terms each slot will hold.
@@ -882,7 +882,13 @@ struct TermCounts {
 }
 
 impl TermCounts {
-    fn walk<C: CeremonyCurve>(r1cs: &R1csOf<C>, domain_size: usize) -> Result<Self, CeremonyError> {
+    /// Without `ab` only the IC and C list is counted per signal, as [`TermCounts::fill`]
+    /// places only that one: 4 bytes a signal for the walk rather than 12.
+    fn walk<C: CeremonyCurve>(
+        r1cs: &R1csOf<C>,
+        domain_size: usize,
+        ab: bool,
+    ) -> Result<Self, CeremonyError> {
         let n_vars = r1cs.header().n_vars as usize;
         let n_public = r1cs.header().n_public();
         let n_constraints = r1cs.header().n_constraints as usize;
@@ -921,8 +927,9 @@ impl TermCounts {
             ));
         }
 
-        let mut a = vec![0u32; n_vars + 1];
-        let mut b = vec![0u32; n_vars + 1];
+        let per_signal = if ab { n_vars + 1 } else { 0 };
+        let mut a = vec![0u32; per_signal];
+        let mut b = vec![0u32; per_signal];
         let mut ic_c = vec![0u32; n_vars + 1];
         let (mut n_a, mut n_b) = (0usize, 0usize);
         r1cs.walk(|matrix, _, term| {
@@ -930,18 +937,24 @@ impl TermCounts {
             ic_c[s] += 1;
             match matrix {
                 Matrix::A => {
-                    a[s] += 1;
+                    if ab {
+                        a[s] += 1;
+                    }
                     n_a += 1;
                 }
                 Matrix::B => {
-                    b[s] += 1;
+                    if ab {
+                        b[s] += 1;
+                    }
                     n_b += 1;
                 }
                 Matrix::C => {}
             }
         })?;
         for s in 0..=n_public {
-            a[s] += 1;
+            if ab {
+                a[s] += 1;
+            }
             ic_c[s] += 1;
         }
         Ok(Self {
@@ -1753,7 +1766,7 @@ const SCALAR_BLOCK: usize = 1 << 14;
 fn combine_sections<C: CeremonyCurve>(
     r1cs: &R1csOf<C>,
     bases: &LagrangeBlocks<C>,
-    r: &[C::ScalarField],
+    r: &[u128],
     n_public: usize,
     msm: &C::Msm<'_>,
     spilled: bool,
@@ -1801,7 +1814,8 @@ fn combine_sections<C: CeremonyCurve>(
 /// synthetic `a = 1`.
 struct LagrangeScalars<'a, C: CeremonyCurve> {
     r1cs: &'a R1csOf<C>,
-    r: &'a [C::ScalarField],
+    /// One scalar per signal, below 2^128, which is half the bytes of the field element.
+    r: &'a [u128],
     /// Where every [`SCALAR_BLOCK`]-th constraint starts.
     starts: Vec<usize>,
     n_constraints: usize,
@@ -1810,11 +1824,7 @@ struct LagrangeScalars<'a, C: CeremonyCurve> {
 }
 
 impl<'a, C: CeremonyCurve> LagrangeScalars<'a, C> {
-    fn new(
-        r1cs: &'a R1csOf<C>,
-        r: &'a [C::ScalarField],
-        n_public: usize,
-    ) -> Result<Self, CeremonyError> {
+    fn new(r1cs: &'a R1csOf<C>, r: &'a [u128], n_public: usize) -> Result<Self, CeremonyError> {
         let n_constraints = r1cs.header().n_constraints as usize;
         if r.len() != r1cs.header().n_vars as usize {
             return Err(CeremonyError::BadParams(format!(
@@ -1874,7 +1884,7 @@ impl<'a, C: CeremonyCurve> LagrangeScalars<'a, C> {
                             Matrix::C => return,
                         };
                         match coefficient(r1cs, Some(term.coef_ptr)) {
-                            Ok(v) => *s += r[term.signal as usize] * v,
+                            Ok(v) => *s += C::ScalarField::from(r[term.signal as usize]) * v,
                             Err(e) => {
                                 failed.get_or_insert(e);
                             }
@@ -1885,8 +1895,8 @@ impl<'a, C: CeremonyCurve> LagrangeScalars<'a, C> {
             })?;
         // Past the constraints, row `nConstraints + s` is public signal `s`'s.
         let first = (range.start + n).saturating_sub(self.n_constraints);
-        for (s, r) in a[n..].iter_mut().zip(&r[first..]) {
-            *s += r;
+        for (s, &r) in a[n..].iter_mut().zip(&r[first..]) {
+            *s += C::ScalarField::from(r);
         }
         Ok((a, b))
     }
@@ -2209,7 +2219,10 @@ mod tests {
         let mut body = Vec::new();
         let mut want_a = vec![Fr::zero(); n_constraints + n_public + 1];
         let mut want_b = want_a.clone();
-        let r: Vec<Fr> = (0..n_vars).map(|i| Fr::from(1000 + 7 * i as u64)).collect();
+        let raw: Vec<u128> = (0..n_vars)
+            .map(|i| (1000 + 7 * i as u128) | (i as u128) << 100)
+            .collect();
+        let r: Vec<Fr> = raw.iter().map(|&v| Fr::from(v)).collect();
         for c in 0..n_constraints {
             // A has `c % 3` terms, B one or two, C one.
             for (m, n_terms) in [c % 3, 1 + c % 2, 1].into_iter().enumerate() {
@@ -2253,7 +2266,7 @@ mod tests {
         let r1cs = crate::r1cs::R1cs::from_bytes(bytes).unwrap();
         assert_eq!(r1cs.header().n_public(), n_public);
 
-        let scalars = LagrangeScalars::new(&r1cs, &r, n_public).unwrap();
+        let scalars = LagrangeScalars::new(&r1cs, &raw, n_public).unwrap();
         assert_eq!(scalars.rows, n_constraints + n_public + 1);
         let (a, b) = scalars.rows(0..scalars.rows).unwrap();
         assert!(a == want_a && b == want_b);
@@ -2275,7 +2288,7 @@ mod tests {
             assert!(got_a == want_a && got_b == want_b, "cut at {cuts:?}");
         }
         // One scalar short of a signal each is refused.
-        assert!(LagrangeScalars::new(&r1cs, &r[1..], n_public).is_err());
+        assert!(LagrangeScalars::new(&r1cs, &raw[1..], n_public).is_err());
     }
 
     #[test]

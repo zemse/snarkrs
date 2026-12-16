@@ -893,7 +893,7 @@ pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
     // weighs.
     let mut rng = transcript::rng_from_entropy("g16 zkey verify")?;
     let combine = (check == Check::Random).then(|| {
-        let r = random_scalars::<C::ScalarField>(&mut rng, init_header.n_vars as usize);
+        let r = random_raw(&mut rng, init_header.n_vars as usize);
         (r, sweep_seed(&mut rng))
     });
     let mut sink = Recompute::<C>::new(&file, l_len, &mut rng, check_msm);
@@ -906,7 +906,7 @@ pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
         b2: None,
         combined: None,
     });
-    // The random check's scalars, 32 bytes a signal, are held for all of setup, so its
+    // The random check's scalars, 16 bytes a signal, are held for all of setup, so its
     // lists get what the limit leaves beside them. `Auto` reads free memory with them
     // already resident, so it stays as it is.
     let held = combine.as_ref().map_or(0, |(r, _)| size_of_val(&r[..]));
@@ -1326,7 +1326,7 @@ impl Failure {
 /// probability at most `2^-128 + 2^-130`, and over A, B1 and B2 under `2^-126`.
 fn reduce<C: CeremonyCurve, G: Group<C>>(
     body: &[u8],
-    r: &[C::ScalarField],
+    r: &[u128],
     sweep_seed: [u32; 8],
     msm: &C::Msm<'_>,
     mut hash: impl FnMut(Vec<u8>),
@@ -1355,8 +1355,9 @@ fn reduce<C: CeremonyCurve, G: Group<C>>(
             at: k * RANDOM_CHUNK + i,
             why,
         })?;
+        let r = to_field::<C::ScalarField>(r);
         let sum = if C::SWEEP_PROVES_SUBGROUP {
-            G::msm(msm, &points, r)
+            G::msm(msm, &points, &r)
         } else {
             if let Some(i) = G::first_outside(&points) {
                 return Err(Failure::Point {
@@ -1365,8 +1366,9 @@ fn reduce<C: CeremonyCurve, G: Group<C>>(
                 });
             }
             // Checked the line above, so the multiexp does not check them again.
-            G::msm_in_subgroup(msm, &points, r)
+            G::msm_in_subgroup(msm, &points, &r)
         };
+        drop(r);
         out.sum += sum.map_err(|e| Failure::Other(e.into()))?;
         G::sweep(&points, &mut rng, &mut out.sweeps);
         let mut u = vec![0u8; points.len() * G::SG];
@@ -1434,11 +1436,22 @@ pub(crate) fn sweep<P: RawCurve>(
     }
 }
 
-/// `n` scalars of the random check, each uniform below 2^128.
-fn random_scalars<F: PrimeField>(rng: &mut CeremonyRng, n: usize) -> Vec<F> {
-    let raw: Vec<u128> = (0..n)
+/// `n` scalars of the random check, each uniform below 2^128, as integers: 16 bytes each
+/// where the field element is 32. The soundness argument needs nothing more of them
+/// ([`reduce`]), so they are held this way for all of setup and made field elements a
+/// chunk at a time where they are used.
+fn random_raw(rng: &mut CeremonyRng, n: usize) -> Vec<u128> {
+    (0..n)
         .map(|_| u128::from(rng.next_u64()) << 64 | u128::from(rng.next_u64()))
-        .collect();
+        .collect()
+}
+
+/// [`random_raw`] as field elements.
+fn random_scalars<F: PrimeField>(rng: &mut CeremonyRng, n: usize) -> Vec<F> {
+    to_field(&random_raw(rng, n))
+}
+
+fn to_field<F: PrimeField>(raw: &[u128]) -> Vec<F> {
     raw.par_iter().map(|&v| F::from(v)).collect()
 }
 
@@ -1472,7 +1485,7 @@ fn sweep_seed(rng: &mut CeremonyRng) -> [u32; 8] {
 /// the hash of the composition only once the random check has shown those points are the
 /// composition, which is why [`verify_from_r1cs_with`] compares it only then.
 struct Random<'a, 'm, C: CeremonyCurve> {
-    r: &'a [C::ScalarField],
+    r: &'a [u128],
     seed: [u32; 8],
     msm: &'a C::Msm<'m>,
     a: Option<Result<Reduced<C::G1Config>, Failure>>,
@@ -1538,7 +1551,7 @@ fn random_against_init<C: CeremonyCurve, G: Group<C>>(
     if init.len() != fin.len() || !fin.len().is_multiple_of(G::SG) {
         return Err(fail(format!("{what} section is not identical")));
     }
-    let r = random_scalars::<C::ScalarField>(rng, fin.len() / G::SG);
+    let r = random_raw(rng, fin.len() / G::SG);
     let seed = sweep_seed(rng);
     let ini = reduce::<C, G>(init, &r, seed, msm, drop)
         .map_err(|f| f.into_error(what, " of the initial key"))?;
