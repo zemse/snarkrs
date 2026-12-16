@@ -98,8 +98,9 @@ pub(super) fn scalar_bits(v: &[u32; 8]) -> u32 {
 /// built during the pack, which already walks every scalar, so it is free, and it is
 /// what lets [`MetalMsm::msm_batch`](super::MetalMsm::msm_batch) size the window and the
 /// entry array for the work that actually reaches the buckets rather than for the input
-/// length. A witness is typically over 99% zeros and ones, so the difference is two
-/// orders of magnitude.
+/// length. How much that saves is circuit-shaped: 1.8 to 4.1% of a joinsplit witness is
+/// zeros and ones, almost all of keccak256's and sha256's are, and there the difference
+/// is orders of magnitude.
 pub struct ScalarBuf {
     pub(super) buf: Buffer,
     pub(super) len: usize,

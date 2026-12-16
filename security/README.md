@@ -471,11 +471,14 @@ index. Field selects are `selp` in that PTX. NVRTC's own optimiser and the drive
 are not clang, so this is evidence about the source, not about the device.
 
 **Limits.** The CPU verdicts are a classification by source line, backed by reading, not a
-taint proof over machine code. Only two targets were built: `aarch64-unknown-linux-gnu` and
-`x86_64-pc-windows-msvc` ship too and were not read, and LLVM made a different shape of the
-same lookup on each target that was. The x86_64 binary that was read (rustc 1.99.1,
-cross-linked) is not the one that was timed and tested on the c7i (rustc 1.100.1, built
-there with the same flags), which was not disassembled. Timing that depends on operand
+taint proof over machine code. Two of the Makefile's four release targets were built and
+read, `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`. The `aarch64-unknown-linux-gnu`
+and `x86_64-pc-windows-msvc` binaries ship too and were never read, and LLVM made a
+different shape of the same lookup on each target that was. The archives a release ships
+are built on CI runners, and none of them was disassembled. The x86_64 binary that was read
+(rustc 1.99.1, cross-linked) is not the one that was timed and tested on the c7i (rustc
+1.100.1, built there with the same flags), which was never disassembled; reading that one
+is left for a later run on the box. Timing that depends on operand
 values inside one instruction (none of `mul`, `umulh`, `mulx`, `vpmadd52` is known to on
 these cores) and the microcode of the GPUs are out of scope.
 
@@ -618,11 +621,14 @@ Sapling proofs), except we also print `msm_us` at `main.rs:126` and write it to 
 
 Calibrated by measurement on our own `.wtns` files: general scalars are 83.3% for
 `tiny_mul`, then 95.9%, 97.2%, 98.2%, 98.2%, 98.2% up to `js_16x16_d32`. So the channel is
-narrow on these circuits and enormous on the bit-decomposition circuits the optimisation
-targets. Note that `crates/msm/src/lib.rs:12-13` claims "over 99% of witness scalars are 0 or
-1", which is true of no artifact we ship, and the module docs justify the fast path at
-about 5.1x while dropping it costs under 2% on these same artifacts. Those two numbers
-should be reconciled.
+narrow on these circuits and enormous on bit-decomposition circuits: almost every witness
+entry of the csp suite's keccak256 and sha256 is 0 or 1 (`bench/results/cuda-auto-2026-11-11.md`),
+and anon-aadhaar's A has 53 k general scalars beside 273 k ones. The module docs' "over 99%
+of witness scalars are 0 or 1" and "about 5.1x" were retracted in `47391b5`: on the joinsplit
+ladder the fast path is worth about 1.02x. Pricing constant work (`ae15a9b`) measured what
+dropping it costs on each kind: +2.5% on js_16x16_d32, 3.3x on keccak256 and about 4x on
+rsa2048 (warm CPU proofs on the M2 Max, `snarkrs-msm`'s `Work::Constant`). The "under 2%"
+held for the dense circuits only.
 
 Status: **documented, not mitigated** (commit `e04b9af` added the threat-model note to
 `snarkrs-msm`). The timing channel is an accepted risk. Serialising `msm_us` into artifacts an
