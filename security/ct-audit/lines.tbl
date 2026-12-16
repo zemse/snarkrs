@@ -136,7 +136,7 @@ crates/gpu-layout/src/bls12_381/mod.rs:570-585 | documented | Reduced::reduced: 
 crates/metal/src/bls12_381/ceremony/secret.rs:50-895 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results
 crates/metal/src/bls12_381/ceremony.rs:1-906 | public | counts, device errors
 crates/metal/src/bls12_381/msm.rs:380-395 | public | the open command buffer
-crates/metal/src/cb.rs:1-420 | public | command buffer status and retries
+crates/metal/src/cb.rs:1-434 | public | command buffer status and retries
 crates/cuda/src/bls12_381/ceremony/secret.rs:50-320 | public | counts, dispatch shape, device errors, three spot checks on results
 crates/cuda/src/bls12_381/ceremony.rs:260-290 | public | the device lock, device errors
 crates/cuda/src/bls12_381/backend.rs:100-120 | public | the compiled unit, once
