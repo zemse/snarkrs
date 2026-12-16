@@ -546,12 +546,28 @@ pub fn rng_from_beacon_params(
     // inside a 32-bit int (`misc.js:205-211`); the product is 2^num_iterations_exp, and
     // the bound on the exponent is what keeps that inside a u128.
     let iterations = 1u128 << num_iterations_exp.exp();
-    let mut cur: Vec<u8> = beacon_hash.to_vec();
-    for _ in 0..iterations {
-        cur = Sha256::digest(&cur).to_vec();
+    let mut cur: [u8; 32] = Sha256::digest(beacon_hash).into();
+    // Every later round hashes 32 bytes, so it is one padded block through the bare
+    // compression: the digest, 0x80, zeros, and the bit length 256 big-endian. 36 ns a
+    // round on an M2 Max against 40 through a hasher, 9 s of the PPoT beacon's 2^31.
+    let mut block = [0u8; 64];
+    block[32] = 0x80;
+    block[62] = 0x01;
+    for _ in 1..iterations {
+        block[..32].copy_from_slice(&cur);
+        let mut state = SHA256_IV;
+        sha2::compress256(&mut state, &[block.into()]);
+        for (out, word) in cur.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+            *out = word.to_be_bytes();
+        }
     }
     CeremonyRng::from_digest(&cur)
 }
+
+/// SHA-256's initial hash value (FIPS 180-4 section 5.3.3).
+const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
 
 /// Clear every bit at or above `bits`, snarkjs' `Scalar.band(v, this.mask)` with
 /// `mask = 2^bitLength(p) - 1` (`wasm_field1.js:21`). Both BN254 primes are 254 bits, so

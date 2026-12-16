@@ -30,7 +30,9 @@ thiserror.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
 blake2.workspace = true
-sha2.workspace = true
+# `compress` for `compress256`, which a beacon's chain of one-block SHA-256 rounds calls
+# directly.
+sha2 = { workspace = true, features = ["compress"] }
 rand_chacha.workspace = true
 # The 64 OS-random bytes behind every contribution and every verify's challenge scalars, on
 # every OS including Windows, where there is no /dev/urandom. Already in the tree at this
