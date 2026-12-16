@@ -502,6 +502,10 @@ enum Groth16Cmd {
     ///
     /// The key this writes has delta = 1 and is not safe to prove with. It is the input to
     /// `zkey contribute`, which is what gives it a delta nobody knows.
+    ///
+    /// Term lists that would not fit in free RAM go through a scratch file beside the zkey
+    /// instead, with the same bytes out: G16_CEREMONY_MEM=auto|off|<MiB> sets the limit,
+    /// G16_CEREMONY_SPILL_DIR the directory.
     Setup {
         /// The circuit.
         #[arg(default_value = "circuit.r1cs")]
