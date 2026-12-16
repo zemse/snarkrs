@@ -446,6 +446,45 @@ impl Outputs {
         crate::cb::dispatch_thread_groups(enc, mtl::size(self.ones_groups), mtl::size(tg));
     }
 
+    /// A byte of what [`Self::combine`] reads that a test's wrong store can flip (see
+    /// [`crate::cb::stored_at`]): the `x` of the first point it adds that is not at
+    /// infinity, in the partial sums and then in the ones. `None` when every point is at
+    /// infinity. A flip in a point at infinity, or in a G1 slot's weight that the fold
+    /// multiplies by zero, changes nothing the combine computes: sha256's A job has no
+    /// general scalar, so its one-window buckets are all empty and the first byte of
+    /// them was no fault.
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub(super) fn fault_target(&self, msm: &MetalMsm, plan: &Plan<'_>) -> Option<(&Buffer, usize)> {
+        let sums = if plan.host_tail {
+            (&self.buckets, plan.n_buckets, 1)
+        } else if self.is_g2 {
+            (&self.window_sums, plan.n_windows * plan.reduce_groups, 1)
+        } else {
+            let slots = msm.reduce_layout(plan).slots;
+            (&self.window_sums, plan.n_windows * slots * 2, 2)
+        };
+        [sums, (&self.ones, self.ones_groups, 1)]
+            .into_iter()
+            .find_map(|(buf, points, step)| {
+                // SAFETY: as in `combine`, `points` of them, written by the completed
+                // batch.
+                let (first, size) = if self.is_g2 {
+                    let p: &[PackedXyzzG2] = unsafe { read_back(buf, points) };
+                    let first = (0..points)
+                        .step_by(step)
+                        .find(|&i| !p[i].to_projective().is_zero());
+                    (first, core::mem::size_of::<PackedXyzzG2>())
+                } else {
+                    let p: &[PackedXyzzG1] = unsafe { read_back(buf, points) };
+                    let first = (0..points)
+                        .step_by(step)
+                        .find(|&i| !p[i].to_projective().is_zero());
+                    (first, core::mem::size_of::<PackedXyzzG1>())
+                };
+                first.map(|i| (buf, i * size))
+            })
+    }
+
     pub(super) fn combine(&self, msm: &MetalMsm, plan: &Plan<'_>) -> MsmResult {
         let rg = plan.reduce_groups;
         if self.is_g2 {

@@ -1193,7 +1193,11 @@ impl PreparedCircuit for MetalCircuit {
         let (h_out, wit_out) = std::thread::scope(|s| {
             let cpu_b_g2 = self.b_g2_on_cpu(s, witness);
             let g2_share = gpu_share(&cpu_b_g2);
+            #[cfg(any(test, feature = "fault-inject"))]
+            let handoff = crate::cb::inject::handoff();
             let wit = s.spawn(move || {
+                #[cfg(any(test, feature = "fault-inject"))]
+                let _adopted = crate::cb::inject::Handoff::adopt(handoff);
                 let w = self.msm.upload_scalars_with(witness, self.work)?;
                 self.msm.msm_batch(&self.witness_jobs(&w, g2_share))
             });
@@ -1830,7 +1834,10 @@ mod tests {
     /// sum and the on-curve check sent the batch round again, or a proof that does not
     /// verify, when it was a word of H, which stays in the field and reaches the proof.
     /// `prove` wraps this in `verify` and refuses the second at the exit; a caller of
-    /// `prove_unchecked` is handed it.
+    /// `prove_unchecked` is handed it. From `OVERLAP_MIN_DOMAIN` up the witness batch
+    /// goes out from a thread of its own, and each of its submissions is faulted too,
+    /// through the handoff; it holds no H, so every one of those is retried. Up to 2^17,
+    /// which is js_8x8_d32 on that path and sha256 below it; 2^18 passed as well.
     fn a_wrong_store_is_retried_or_reaches_the_proof(
         test: &str,
         backend: fn() -> Result<MetalBackend, ProveError>,
@@ -1838,15 +1845,26 @@ mod tests {
         use crate::cb::inject;
         for_each(test, |name, dir| {
             let (circuit, witness, vk) = load_on(dir, backend().unwrap());
-            if circuit.domain_size() > 1 << 14 {
+            if circuit.domain_size() > 1 << 17 {
                 return;
             }
             let public = witness[1..=circuit.n_public()].to_vec();
             let (r, s) = (Fr::from(31337u64), Fr::from(4242u64));
             let mut t = StageTimings::default();
+            let overlap = overlap_pays(circuit.domain_size());
+            inject::quick_retries(true);
             inject::arm(None);
+            if overlap {
+                inject::arm_handoff(None, false);
+            }
             let want = prove_with_blinders(circuit.as_ref(), &witness, r, s, &mut t).unwrap();
             let submissions = inject::calls();
+            let (handed, _) = inject::handed();
+            assert_eq!(
+                overlap,
+                handed > 0,
+                "{name}: witness batch submissions {handed}"
+            );
             let (mut retried, mut escaped) = (0, 0);
             for at in 0..submissions {
                 inject::arm_with(Some((at, inject::Fault::WrongStore)), false);
@@ -1867,7 +1885,26 @@ mod tests {
                     );
                 }
             }
-            eprintln!("{test}: {name}: {retried} retried, {escaped} reached the proof");
+            for at in 0..handed {
+                inject::arm(None);
+                inject::arm_handoff(Some((at, inject::Fault::WrongStore)), false);
+                let got = prove_with_blinders(circuit.as_ref(), &witness, r, s, &mut t)
+                    .unwrap_or_else(|e| panic!("{name}: WrongStore after witness wait {at}: {e}"));
+                let (calls, fired) = inject::handed();
+                assert!(fired, "{name}: no readback after witness wait {at}");
+                assert!(
+                    calls > handed,
+                    "{name}: witness wait {at}: the wrong store was not retried"
+                );
+                assert_eq!(got.a, want.a, "{name}: witness wait {at}");
+                assert_eq!(got.b, want.b, "{name}: witness wait {at}");
+                assert_eq!(got.c, want.c, "{name}: witness wait {at}");
+                retried += 1;
+            }
+            eprintln!(
+                "{test}: {name}: {retried} retried ({handed} on the witness thread), \
+                 {escaped} reached the proof"
+            );
             assert!(retried > 0, "{name}: no wrong window sum was caught");
             assert!(escaped > 0, "{name}: no wrong H word reached the proof");
             inject::arm(None);

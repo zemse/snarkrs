@@ -81,14 +81,24 @@ pub(crate) fn dispatch_thread_groups(enc: &ComputeCommandEncoderRef, groups: MTL
 /// see ([`inject::Fault::WrongStore`]). Outside tests and the `fault-inject` feature it
 /// is nothing.
 pub(crate) fn stored(buf: &Buffer) {
+    stored_at(buf, 0);
+}
+
+/// [`stored`] with the corrupted byte at `offset` rather than the first, for a reader
+/// that ignores some words of what it reads back: a flip there would be no fault at all.
+pub(crate) fn stored_at(buf: &Buffer, offset: usize) {
     #[cfg(any(test, feature = "fault-inject"))]
     if inject::wrong_store_fires() {
-        // SAFETY: a shared buffer of at least 4 bytes, and the command buffer that wrote
+        assert!(
+            offset < buf.length(),
+            "stored_at: offset {offset} past the buffer"
+        );
+        // SAFETY: a shared buffer longer than `offset`, and the command buffer that wrote
         // it has completed.
-        unsafe { *buf.contents().cast::<u8>().as_ptr() ^= 1 };
+        unsafe { *buf.contents().cast::<u8>().as_ptr().add(offset) ^= 1 };
     }
     #[cfg(not(any(test, feature = "fault-inject")))]
-    let _ = buf;
+    let _ = (buf, offset);
 }
 
 /// The NSError text hanging off a failed command buffer, empty when there is none, with
@@ -319,8 +329,12 @@ pub(crate) fn with_retry<T>(
 ) -> Result<T, ProveError> {
     let mut err = None;
     let mut wait = false;
+    #[cfg(any(test, feature = "fault-inject"))]
+    let quick = inject::quick();
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    let quick = false;
     for attempt in 0..RETRIES {
-        if wait {
+        if wait && !quick {
             std::thread::sleep(backoff(attempt));
         }
         let q = queue.get();
@@ -507,17 +521,20 @@ impl Seal {
 /// the attempt, as a GPU recovery that voids every buffer in flight.
 ///
 /// A [`Fault::WrongStore`] is the one no token can see: status and token are left alone
-/// and the first byte of the output the host reads next is flipped (see
-/// [`super::stored`]), as a buffer the GPU reported complete with a value it did not
+/// and one byte of the output the host reads next is flipped (see [`super::stored`] and
+/// [`super::stored_at`]), as a buffer the GPU reported complete with a value it did not
 /// store. Nothing here retries it; whether anything downstream notices is the question
 /// it exists to ask.
 ///
 /// The state is per thread: a fault armed here is reached by this thread's submissions
 /// only, and a caller whose work goes to a pool must arm on the thread that submits.
+/// The one second thread of a proof, the overlapped witness batch, is reached through
+/// [`arm_handoff`] instead.
 /// Exported as `snarkrs_metal::inject` under the `fault-inject` feature.
 #[cfg(any(test, feature = "fault-inject"))]
 pub mod inject {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Fault {
@@ -553,6 +570,87 @@ pub mod inject {
         static CUT: Cell<Option<(u32, Rest)>> = const { Cell::new(None) };
         /// A cut has landed and not yet run its course: dispatches and tokens are dropped.
         static CUTTING: Cell<Option<Rest>> = const { Cell::new(None) };
+        /// What [`arm_handoff`] armed for the next thread this one hands work to, and
+        /// where that thread leaves its count.
+        static HANDOFF: RefCell<Option<Handoff>> = const { RefCell::new(None) };
+        static HANDED: RefCell<Option<Seen>> = const { RefCell::new(None) };
+        /// `with_retry` skips its backoff, see [`quick_retries`].
+        static QUICK: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Retries on this thread, and on a thread it hands a fault to, without the
+    /// backoff: an injected fault is no scheduling event, and a test that faults every
+    /// submission of a constant-work proof in turn slept 0.4 s a retry.
+    pub fn quick_retries(on: bool) {
+        QUICK.set(on);
+    }
+
+    pub(super) fn quick() -> bool {
+        QUICK.get()
+    }
+
+    /// A fault for the thread that adopts it, and the slot its calls and whether it
+    /// fired go back through.
+    pub struct Handoff {
+        at: Option<(u32, Fault)>,
+        sticky: bool,
+        quick: bool,
+        seen: Seen,
+    }
+
+    /// Where an adopting thread leaves its `wait_ok` calls and whether its fault fired.
+    type Seen = Arc<Mutex<(u32, bool)>>;
+
+    /// The adopting thread's injector, armed as [`arm_handoff`] asked until this drops.
+    pub struct Adopted(Option<Seen>);
+
+    impl Drop for Adopted {
+        fn drop(&mut self) {
+            if let Some(seen) = self.0.take() {
+                *seen.lock().unwrap_or_else(|e| e.into_inner()) = (calls(), fired());
+                arm(None);
+                quick_retries(false);
+            }
+        }
+    }
+
+    /// Arms `at` as [`arm_with`] does, on the next thread this one hands work to through
+    /// [`handoff`] rather than on this one: the witness batch a proof from
+    /// `OVERLAP_MIN_DOMAIN` up submits from a thread of its own. [`handed`] reads back
+    /// what that thread saw. After [`arm`], which drops it.
+    pub fn arm_handoff(at: Option<(u32, Fault)>, sticky: bool) {
+        let seen = Arc::new(Mutex::new((0, false)));
+        HANDED.set(Some(Arc::clone(&seen)));
+        HANDOFF.set(Some(Handoff {
+            at,
+            sticky,
+            quick: quick(),
+            seen,
+        }));
+    }
+
+    /// Taken by the thread that spawns the worker, for the worker to [`Handoff::adopt`].
+    pub(crate) fn handoff() -> Option<Handoff> {
+        HANDOFF.take()
+    }
+
+    impl Handoff {
+        pub(crate) fn adopt(this: Option<Self>) -> Adopted {
+            Adopted(this.map(|h| {
+                arm_with(h.at, h.sticky);
+                quick_retries(h.quick);
+                h.seen
+            }))
+        }
+    }
+
+    /// The `wait_ok` calls of the thread that adopted the last [`arm_handoff`], and
+    /// whether its fault fired; zeros until that thread is done.
+    pub fn handed() -> (u32, bool) {
+        HANDED.with_borrow(|h| {
+            h.as_ref()
+                .map_or((0, false), |s| *s.lock().unwrap_or_else(|e| e.into_inner()))
+        })
     }
 
     #[cfg(test)]
@@ -648,8 +746,11 @@ pub mod inject {
     }
 
     /// Counts calls from zero again, and fails call `at` with `fault` if given; with
-    /// `sticky`, every call from `at` on, so no retry can succeed.
+    /// `sticky`, every call from `at` on, so no retry can succeed. Drops a handoff and
+    /// what it saw.
     pub fn arm_with(at: Option<(u32, Fault)>, sticky: bool) {
+        HANDOFF.set(None);
+        HANDED.set(None);
         CALLS.set(0);
         FAIL.set(at);
         STICKY.set(sticky);

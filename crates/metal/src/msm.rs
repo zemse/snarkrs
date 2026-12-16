@@ -857,12 +857,16 @@ impl MetalMsm {
             let attempt =
                 |queue: &CommandQueueRef, ahead: &mut dyn FnMut() -> Result<(), ProveError>| {
                     encode(&mut Submission::new(self, queue, split), ahead)?;
-                    // The first buffer the combine reads from the first job.
-                    crate::cb::stored(if plans[job_plan[0]].host_tail {
-                        &outs[0].buckets
-                    } else {
-                        &outs[0].window_sums
-                    });
+                    // A point the combine adds, in the first job that has one.
+                    #[cfg(any(test, feature = "fault-inject"))]
+                    {
+                        let target = outs
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, out)| out.fault_target(self, &plans[job_plan[i]]));
+                        let (buf, at) = target.unwrap_or((&outs[0].window_sums, 0));
+                        crate::cb::stored_at(buf, at);
+                    }
                     combine()
                 };
             match behind {
