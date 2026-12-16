@@ -37,7 +37,7 @@ unsafe fn zero(p: *mut u8, n: usize) {
 
 /// Zero `v`'s whole allocation, the capacity past its length too, and leave it empty:
 /// volatile writes the optimiser may not drop, then one fence, as `snarkrs_groth16::scrub`.
-pub(crate) fn wipe<T: Copy>(v: &mut Vec<T>) {
+pub fn wipe<T: Copy>(v: &mut Vec<T>) {
     v.clear();
     let bytes = v.capacity() * size_of::<T>();
     let p = v.as_mut_ptr().cast::<u8>();
@@ -61,14 +61,14 @@ pub(crate) fn wipe<T: Copy>(v: &mut Vec<T>) {
 /// A `Vec` that [`wipe`]s itself when it drops, and wipes the buffer it outgrows rather than
 /// handing it back as it is: `push`, `extend_from_slice`, `extend` and `resize` here grow by
 /// hand. The rest is the `Vec`'s, through `Deref`.
-pub(crate) struct Wiped<T: Copy>(Vec<T>);
+pub struct Wiped<T: Copy>(Vec<T>);
 
 impl<T: Copy> Wiped<T> {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Wiped(Vec::new())
     }
 
-    pub(crate) fn with_capacity(n: usize) -> Self {
+    pub fn with_capacity(n: usize) -> Self {
         Wiped(Vec::with_capacity(n))
     }
 
@@ -92,22 +92,22 @@ impl<T: Copy> Wiped<T> {
 
     /// Room for `more` past the length, as `Vec::reserve`, for a callee that grows the
     /// `Vec` itself.
-    pub(crate) fn reserve(&mut self, more: usize) {
+    pub fn reserve(&mut self, more: usize) {
         self.room(more);
     }
 
     #[inline(always)]
-    pub(crate) fn push(&mut self, x: T) {
+    pub fn push(&mut self, x: T) {
         self.room(1);
         self.0.push(x);
     }
 
-    pub(crate) fn extend_from_slice(&mut self, s: &[T]) {
+    pub fn extend_from_slice(&mut self, s: &[T]) {
         self.room(s.len());
         self.0.extend_from_slice(s);
     }
 
-    pub(crate) fn extend(&mut self, it: impl IntoIterator<Item = T>) {
+    pub fn extend(&mut self, it: impl IntoIterator<Item = T>) {
         let it = it.into_iter();
         self.room(it.size_hint().0);
         for x in it {
@@ -115,7 +115,7 @@ impl<T: Copy> Wiped<T> {
         }
     }
 
-    pub(crate) fn resize(&mut self, n: usize, x: T) {
+    pub fn resize(&mut self, n: usize, x: T) {
         self.room(n.saturating_sub(self.0.len()));
         self.0.resize(n, x);
     }

@@ -18,6 +18,7 @@
 
 use super::point::{affine_add, affine_dbl, BlsCurve, Xyzz};
 use super::raw::{BlsField, RawFq};
+use crate::wipe::Wiped;
 
 /// What one pending entry is, decided before the shared inversion and replayed after it.
 #[derive(Clone, Copy)]
@@ -29,16 +30,16 @@ enum Op {
 
 /// The XYZZ buckets a [`BucketFill`] falls back to, stored only for the buckets that need
 /// one: a slot per bucket, 0 the shared identity.
-struct Side<F> {
-    slot: Vec<u32>,
-    points: Vec<Xyzz<F>>,
+struct Side<F: Copy> {
+    slot: Wiped<u32>,
+    points: Wiped<Xyzz<F>>,
 }
 
 impl<F: BlsField> Side<F> {
     fn new(n: usize) -> Self {
         Side {
-            slot: vec![0; n],
-            points: vec![Xyzz::ZERO],
+            slot: vec![0; n].into(),
+            points: vec![Xyzz::ZERO].into(),
         }
     }
 
@@ -54,17 +55,18 @@ impl<F: BlsField> Side<F> {
 /// A settled bucket: its affine part and its XYZZ side part, either of which may be absent.
 pub type Bucket<'a, F> = (Option<[F; 2]>, Option<&'a Xyzz<F>>);
 
-/// Buckets filled through batched affine additions. See the module doc.
+/// Buckets filled through batched affine additions. See the module doc. Every buffer is
+/// [`Wiped`]: in a proof the buckets and a round's entries are partial sums of a witness.
 pub struct BucketFill<P: BlsCurve> {
-    xy: Vec<[P::F; 2]>,
-    occupied: Vec<bool>,
-    busy: Vec<bool>,
-    pending: Vec<(u32, [P::F; 2])>,
-    retry: Vec<(u32, [P::F; 2])>,
+    xy: Wiped<[P::F; 2]>,
+    occupied: Wiped<bool>,
+    busy: Wiped<bool>,
+    pending: Wiped<(u32, [P::F; 2])>,
+    retry: Wiped<(u32, [P::F; 2])>,
     side: Option<Side<P::F>>,
-    dens: Vec<P::F>,
-    ops: Vec<Op>,
-    scratch: Vec<RawFq>,
+    dens: Wiped<P::F>,
+    ops: Wiped<Op>,
+    scratch: Wiped<RawFq>,
     batch: usize,
 }
 
@@ -75,15 +77,15 @@ impl<P: BlsCurve> BucketFill<P> {
         let batch = batch.clamp(1, n.max(2) / 2);
         let cap = batch + batch / 2;
         BucketFill {
-            xy: vec![[P::F::ZERO; 2]; n],
-            occupied: vec![false; n],
-            busy: vec![false; n],
-            pending: Vec::with_capacity(cap),
-            retry: Vec::new(),
+            xy: vec![[P::F::ZERO; 2]; n].into(),
+            occupied: vec![false; n].into(),
+            busy: vec![false; n].into(),
+            pending: Wiped::with_capacity(cap),
+            retry: Wiped::new(),
             side: None,
-            dens: Vec::with_capacity(cap),
-            ops: Vec::with_capacity(cap),
-            scratch: Vec::with_capacity(cap),
+            dens: Wiped::with_capacity(cap),
+            ops: Wiped::with_capacity(cap),
+            scratch: Wiped::with_capacity(cap),
             batch,
         }
     }
@@ -314,5 +316,44 @@ impl<P: BlsCurve> BucketFill<P> {
         self.side = None;
         self.pending.clear();
         self.retry.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bls12_381::{g1, G1Affine, G1Projective};
+    use crate::{AffineRepr, CurveGroup, Zero};
+
+    fn wiped<T: Copy>(_: &Wiped<T>) {}
+
+    /// Every buffer is a [`Wiped`], the side buckets' too, and one bucket taking every point
+    /// (retries grown by hand, then the side bucket) still sums to the points' total.
+    #[test]
+    fn buffers_are_wiped() {
+        let mut f = BucketFill::<g1::Config>::new(16, 4);
+        let g = G1Affine::generator();
+        let mut p = G1Projective::zero();
+        let mut want = G1Projective::zero();
+        for _ in 0..64 {
+            p += g;
+            want += p;
+            f.insert(0, g1::Config::raw_xy(&p.into_affine()));
+        }
+        f.settle();
+        let mut acc = Xyzz::ZERO;
+        f.add_bucket_to(0, &mut acc);
+        assert_eq!(g1::Config::projective(&acc), want);
+        let side = f.side.as_ref().expect("no side bucket");
+        wiped(&side.slot);
+        wiped(&side.points);
+        wiped(&f.xy);
+        wiped(&f.occupied);
+        wiped(&f.busy);
+        wiped(&f.pending);
+        wiped(&f.retry);
+        wiped(&f.dens);
+        wiped(&f.ops);
+        wiped(&f.scratch);
     }
 }

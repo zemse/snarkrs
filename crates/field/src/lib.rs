@@ -9,6 +9,7 @@
 
 pub mod curve;
 pub mod raw;
+pub mod wipe;
 
 pub use ark_bn254::{g1, g2, Bn254, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 pub use curve::{Curve, CurveId};

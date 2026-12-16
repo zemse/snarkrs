@@ -46,8 +46,7 @@ pub use shifted::{ShiftedBases, ShiftedG1, ShiftedG2};
 
 mod packed;
 mod shifted;
-mod wipe;
-use wipe::Wiped;
+use snarkrs_field::wipe::{self, Wiped};
 
 /// A backend for the five MSMs the proof is made of.
 ///
