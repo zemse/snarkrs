@@ -45,6 +45,11 @@ default = []
 metal = ["dep:snarkrs-metal"]
 cuda = ["dep:snarkrs-cuda", "snarkrs-cuda/cuda"]
 
+# A workspace of its own, so cargo stops here. Without it, in a worktree nested under the
+# main checkout, cargo walks past the worktree's root (which excludes this directory) to
+# the main checkout's, whose `exclude` names another path, and refuses to build.
+[workspace]
+
 [[bin]]
 name = "snarkrs-csp"
 path = "src/bin/main.rs"
