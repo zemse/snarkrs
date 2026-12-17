@@ -22,6 +22,7 @@
 
 use web_time::Instant;
 
+use crate::cpu::{pick, spare_after, MemPolicy};
 use crate::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::raw::{fr_slice_as_raw, RawFr};
@@ -86,6 +87,47 @@ impl Backend<Bls12_381> for BlsCpuBackend {
         }
         Ok(Box::new(circuit))
     }
+}
+
+/// Which of the queries, H and L together, A, B in G2 and B in G1, keep their GLV images
+/// stored, from what each image set takes (`bytes`, zero where the IFMA rows carry them
+/// anyway): in that order, each if it fits what the ones before left of the budget. A query
+/// without them makes each image as the fill reads it, one field multiplication a slot, so
+/// storing them is memory for speed, sized as BN254's shifted bases are: `G16_BLS_GLV_IMAGES`
+/// is `0` for none, `1` for all, a limit in MiB, or `auto` (the default) for what `spare`,
+/// the memory a precompute may take, allows; all where the platform does not say.
+fn glv_images(bytes: [usize; 4], policy: MemPolicy, spare: Option<usize>) -> [bool; 4] {
+    let budget = match policy {
+        MemPolicy::Off => 0,
+        MemPolicy::Auto => spare.unwrap_or(usize::MAX),
+        MemPolicy::Limit(b) => b,
+    };
+    let fit = pick(bytes, budget);
+    std::array::from_fn(|i| bytes[i] == 0 || fit[i])
+}
+
+/// [`glv_images`] for `pk`: the image bytes of its four queries, and what may be spent once a
+/// proof's working set is counted out: stage 0's three vectors, the private witness behind
+/// H, the scans' two 20-byte entries a base, the bases' own coordinates (as many bytes as
+/// their images) and room for the bucket arrays.
+fn key_glv_images(pk: &ProvingKeyOf<Bls12_381>, n: usize) -> [bool; 4] {
+    let hl = pk.h_query.len() + pk.l_query.len();
+    let bytes = [
+        G1Bases::image_bytes(hl),
+        G1Bases::image_bytes(pk.a_query.len()),
+        G2Bases::image_bytes(pk.b_g2_query.len()),
+        G1Bases::image_bytes(pk.b_g1_query.len()),
+    ];
+    let policy = MemPolicy::from_env("G16_BLS_GLV_IMAGES").unwrap_or(MemPolicy::Auto);
+    let spare = (policy == MemPolicy::Auto)
+        .then(|| {
+            let bases = hl + pk.a_query.len() + pk.b_g2_query.len() + pk.b_g1_query.len();
+            let (n, m) = (n as u64, pk.n_vars as u64);
+            let images: u64 = bytes.iter().map(|&b| b as u64).sum();
+            spare_after(3 * 32 * n + 32 * m + 40 * bases as u64 + images + (256 << 20))
+        })
+        .flatten();
+    glv_images(bytes, policy, spare)
 }
 
 /// Every query section of a BLS12-381 key on its curve and in the prime-order subgroup, by
@@ -171,6 +213,7 @@ impl BlsCpuCircuit {
                 )));
             }
         }
+        let [hl_images, a_images, b_g2_images, b_g1_images] = key_glv_images(&pk, domain.size());
         let ((ntt, (a, b_g1)), (b_g2, hl)) = rayon::join(
             || {
                 rayon::join(
@@ -185,16 +228,16 @@ impl BlsCpuCircuit {
                     },
                     || {
                         rayon::join(
-                            || G1Bases::new(&pk.a_query),
-                            || G1Bases::new(&pk.b_g1_query),
+                            || G1Bases::from_parts_with(&[&pk.a_query], a_images),
+                            || G1Bases::from_parts_with(&[&pk.b_g1_query], b_g1_images),
                         )
                     },
                 )
             },
             || {
                 rayon::join(
-                    || G2Bases::new(&pk.b_g2_query),
-                    || G1Bases::from_parts(&[&pk.h_query, &pk.l_query]),
+                    || G2Bases::from_parts_with(&[&pk.b_g2_query], b_g2_images),
+                    || G1Bases::from_parts_with(&[&pk.h_query, &pk.l_query], hl_images),
                 )
             },
         );
@@ -636,6 +679,62 @@ mod tests {
             });
             assert_eq!(terms.into_inner(), nnz);
             assert_eq!(got, want);
+        }
+    }
+
+    /// The images go to the queries in order while they fit, every one under `1` or where
+    /// the platform does not say, none under `0`, and a query with nothing to store keeps
+    /// its (row-borne) images whatever the budget.
+    #[test]
+    fn glv_images_follow_the_budget() {
+        let bytes = [40, 10, 20, 5];
+        let cases = [
+            (MemPolicy::Off, None, [false; 4]),
+            (MemPolicy::Limit(0), None, [false; 4]),
+            (MemPolicy::Limit(40), None, [true, false, false, false]),
+            (MemPolicy::Limit(45), None, [true, false, false, true]),
+            (MemPolicy::Limit(usize::MAX), None, [true; 4]),
+            (MemPolicy::Auto, None, [true; 4]),
+            (MemPolicy::Auto, Some(30), [false, true, true, false]),
+            (MemPolicy::Auto, Some(0), [false; 4]),
+        ];
+        for (policy, spare, want) in cases {
+            assert_eq!(
+                glv_images(bytes, policy, spare),
+                want,
+                "{policy:?} {spare:?}"
+            );
+        }
+        assert_eq!(glv_images([0; 4], MemPolicy::Off, None), [true; 4]);
+        assert_eq!(
+            glv_images([0, 10, 0, 10], MemPolicy::Limit(10), None),
+            [true, true, true, false]
+        );
+    }
+
+    /// Bases without their images prove what the stored ones do: the deterministic trace is
+    /// equal, under both kinds of work.
+    #[test]
+    fn bare_bases_trace_equals_stored() {
+        let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
+            return;
+        };
+        let mut bare = BlsCpuCircuit::new(pk).unwrap();
+        bare.a = G1Bases::from_parts_with(&[&pk2.a_query], false);
+        bare.b_g1 = G1Bases::from_parts_with(&[&pk2.b_g1_query], false);
+        bare.b_g2 = G2Bases::from_parts_with(&[&pk2.b_g2_query], false);
+        bare.hl = G1Bases::from_parts_with(&[&pk2.h_query, &pk2.l_query], false);
+        let mut stored = BlsCpuCircuit::new(pk2).unwrap();
+        let n = bare.pk.n_vars;
+        let mut rng = ark_std::test_rng();
+        let mut w: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+        w[0] = Fr::one();
+        for work in [Work::Variable, Work::Constant] {
+            (bare.work, stored.work) = (work, work);
+            let mut t = StageTimings::default();
+            let a = crate::prove::prove_trace(&bare, &w, &mut t).unwrap();
+            let b = crate::prove::prove_trace(&stored, &w, &mut t).unwrap();
+            assert!(crate::trace::diff(&a, &b).is_empty(), "{work:?}");
         }
     }
 }

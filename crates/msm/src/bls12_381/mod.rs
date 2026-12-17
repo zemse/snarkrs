@@ -56,11 +56,15 @@ const BATCH: usize = 1024;
 const CHUNK_BUCKET_RATIO: usize = 8;
 
 /// The bases of one MSM in the layout the bucket loop reads: for base `i`, its raw affine
-/// coordinates at `2i` and its GLV image at `2i + 1`. A base at infinity is stored as zeros
-/// and flagged in `infinity`.
+/// coordinates at `2i` and its GLV image at `2i + 1`, or, built [`Bases::from_parts_with`]
+/// no images, the coordinates alone at `i` and the image made as a slot is read. A base at
+/// infinity is stored as zeros and flagged in `infinity`.
 pub struct Bases<P: BlsCurve> {
     /// Empty where `rows` holds the slots: the IFMA fill reads nothing else.
     xy: Vec<[P::F; 2]>,
+    /// Whether `xy` holds a base alone, its image made on each read: one more field
+    /// multiplication a slot read, for half the scalar fill's bytes.
+    bare: bool,
     infinity: Vec<bool>,
     /// The slots as [`MsmCurve::pack_parts`] lays them out, `row` u64 each from element `skew`
     /// on, which is a cache line boundary; empty where the IFMA fill does not run.
@@ -72,6 +76,8 @@ pub struct Bases<P: BlsCurve> {
 /// A contiguous range of a [`Bases`], which is what [`msm`] reads.
 pub struct BasesView<'a, P: BlsCurve> {
     xy: &'a [[P::F; 2]],
+    /// As [`Bases::bare`]: slot `s` is `xy[s / 2]`, its GLV image when `s` is odd.
+    bare: bool,
     infinity: &'a [bool],
     rows: &'a [u64],
     /// Whether the scalars the view is summed under are public ([`msm_affine_public`]).
@@ -90,6 +96,21 @@ impl<P: BlsCurve> Copy for BasesView<'_, P> {}
 impl<P: BlsCurve> BasesView<'_, P> {
     pub fn len(&self) -> usize {
         self.infinity.len()
+    }
+
+    /// The raw affine coordinates of slot `s` in the scalar fill's layout. Which slots are
+    /// read is the scan's, so under [`Work::Constant`] the key's alone.
+    #[inline(always)]
+    fn slot(&self, s: usize) -> [P::F; 2] {
+        if !self.bare {
+            return self.xy[s];
+        }
+        let p = self.xy[s / 2];
+        if s & 1 == 0 {
+            p
+        } else {
+            glv_endo::<P>(p)
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -206,12 +227,28 @@ impl<P: MsmCurve> Bases<P> {
 
     /// The parts one after another, as one set of bases.
     pub fn from_parts(parts: &[&[Affine<P>]]) -> Self {
-        Self::build(parts, true)
+        Self::build(parts, true, true)
+    }
+
+    /// [`Self::from_parts`], the GLV images stored only if `images`; see [`Self::image_bytes`].
+    /// The IFMA fill's rows always carry them.
+    pub fn from_parts_with(parts: &[&[Affine<P>]], images: bool) -> Self {
+        Self::build(parts, true, images)
+    }
+
+    /// The bytes storing the GLV images of `n` bases adds to a [`Bases`]: half its scalar
+    /// layout, nothing where the IFMA fill's rows are built instead.
+    pub fn image_bytes(n: usize) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if ifma::available() {
+            return 0;
+        }
+        n * core::mem::size_of::<[P::F; 2]>()
     }
 
     /// [`Self::from_parts`], with `packed` false for the raw coordinates even where the
-    /// IFMA fill runs.
-    fn build(parts: &[&[Affine<P>]], packed: bool) -> Self {
+    /// IFMA fill runs, and `images` false for the bare layout.
+    fn build(parts: &[&[Affine<P>]], packed: bool, images: bool) -> Self {
         let n = parts.iter().map(|p| p.len()).sum();
         let mut infinity = vec![false; n];
         let packed = if packed { P::pack_parts(parts) } else { None };
@@ -229,27 +266,31 @@ impl<P: MsmCurve> Bases<P> {
             }
             return Bases {
                 xy: Vec::new(),
+                bare: false,
                 infinity,
                 rows,
                 row,
                 skew,
             };
         }
-        let mut xy = vec![[P::F::ZERO; 2]; 2 * n];
+        let per = if images { 2 } else { 1 };
+        let mut xy = vec![[P::F::ZERO; 2]; per * n];
         let mut at = 0;
         for points in parts {
             let len = points.len();
-            xy[2 * at..2 * (at + len)]
-                .par_chunks_mut(2 * 1024)
+            xy[per * at..per * (at + len)]
+                .par_chunks_mut(per * 1024)
                 .zip(infinity[at..at + len].par_chunks_mut(1024))
                 .zip(points.par_chunks(1024))
                 .for_each(|((xy, inf), pts)| {
-                    for ((pair, i), p) in xy.as_chunks_mut::<2>().0.iter_mut().zip(inf).zip(pts) {
+                    for ((slots, i), p) in xy.chunks_exact_mut(per).zip(inf).zip(pts) {
                         *i = p.infinity;
                         if !p.infinity {
                             let raw = P::raw_xy(p);
-                            pair[0] = raw;
-                            pair[1] = glv_endo::<P>(raw);
+                            slots[0] = raw;
+                            if images {
+                                slots[1] = glv_endo::<P>(raw);
+                            }
                         }
                     }
                 });
@@ -257,6 +298,7 @@ impl<P: MsmCurve> Bases<P> {
         }
         Bases {
             xy,
+            bare: !images,
             infinity,
             rows: Vec::new(),
             row: 0,
@@ -267,7 +309,7 @@ impl<P: MsmCurve> Bases<P> {
     /// [`Self::new`] without the IFMA rows, so every MSM on it takes the scalar fill.
     #[cfg(all(test, target_arch = "x86_64"))]
     fn scalar_only(points: &[Affine<P>]) -> Self {
-        Self::build(&[points], false)
+        Self::build(&[points], false, true)
     }
 }
 
@@ -294,13 +336,15 @@ impl<P: BlsCurve> Bases<P> {
         } else {
             &self.rows[self.skew..][2 * range.start * self.row..2 * range.end * self.row]
         };
+        let per = if self.bare { 1 } else { 2 };
         let xy = if self.xy.is_empty() {
             &[][..]
         } else {
-            &self.xy[2 * range.start..2 * range.end]
+            &self.xy[per * range.start..per * range.end]
         };
         BasesView {
             xy,
+            bare: self.bare,
             infinity: &self.infinity[range],
             rows,
             public: false,
@@ -481,12 +525,12 @@ fn window_range<P: MsmCurve>(
         let d = signed_digit(scan.val[k], w, c);
         if d == 0 {
             if work == Work::Constant {
-                let [x, y] = bases.xy[scan.idx[k] as usize];
+                let [x, y] = bases.slot(scan.idx[k] as usize);
                 dummy.madd(x, y);
             }
             continue;
         }
-        let [x, y] = bases.xy[scan.idx[k] as usize];
+        let [x, y] = bases.slot(scan.idx[k] as usize);
         let b = (d.unsigned_abs() as usize - 1) * copies + (i & (copies - 1));
         if d > 0 {
             fill.insert(b, [x, y]);
@@ -684,6 +728,8 @@ fn below_lambda<P: MsmCurve>(
     };
     let view = BasesView {
         xy: &xy,
+        // A slot is a base: no image is read.
+        bare: false,
         // The scan has dropped the bases at infinity, and nothing past it asks.
         infinity: &[],
         rows: if rows.is_empty() {
@@ -927,6 +973,43 @@ mod tests {
         for n in [11, 1000] {
             below_lambda_matches_ark::<g2::Config>(n, outside());
         }
+    }
+
+    /// Bases built without their GLV images sum to what the stored layout sums to, ark's,
+    /// on both kinds of work, over the whole set and a range of two parts, and hold half its
+    /// scalar bytes.
+    fn bare_bases_match_stored<P: MsmCurve<ScalarField = Fr>>(n: usize) {
+        let mut rng = StdRng::seed_from_u64(7);
+        let b = rand_points::<P>(n, &mut rng);
+        let s = scalars(n, &mut rng);
+        let (lo, hi) = b.split_at(n / 3);
+        let stored = Bases::from_parts_with(&[lo, hi], true);
+        let bare = Bases::from_parts_with(&[lo, hi], false);
+        if Bases::<P>::image_bytes(n) > 0 {
+            assert!(bare.bare && !stored.bare);
+            assert_eq!(stored.bytes() - bare.bytes(), Bases::<P>::image_bytes(n));
+        }
+        let want = Projective::<P>::msm_unchecked(&b, &s);
+        let r = n / 4..n - 3;
+        let want_r = Projective::<P>::msm_unchecked(&b[r.clone()], &s[r.clone()]);
+        for work in [Work::Variable, Work::Constant] {
+            assert_eq!(msm_with(&bare, &s, work), want, "n {n} {work:?}");
+            assert_eq!(msm_with(&stored, &s, work), want, "n {n} {work:?}");
+            let got = msm_view_with(bare.view(r.clone()), &s[r.clone()], work);
+            assert_eq!(got, want_r, "n {n} {work:?} range");
+        }
+    }
+
+    #[test]
+    fn bare_bases_match_stored_g1() {
+        for n in [11, 1000, 3 * SCAN_CHUNK + 5] {
+            bare_bases_match_stored::<g1::Config>(n);
+        }
+    }
+
+    #[test]
+    fn bare_bases_match_stored_g2() {
+        bare_bases_match_stored::<g2::Config>(1000);
     }
 
     #[test]

@@ -104,10 +104,10 @@ pub struct CpuCircuit {
 }
 
 /// How much memory a per-key precompute may take, from [`CpuBackend::with_shifted_bases`],
-/// `G16_MSM_SHIFTED` or `G16_MSM_PACKED`: none, as much as [`spare_memory`] allows, or up
-/// to a byte count (everything, for `1`).
+/// `G16_MSM_SHIFTED`, `G16_MSM_PACKED` or BLS12-381's `G16_BLS_GLV_IMAGES`: none, as much as
+/// [`spare_memory`] allows, or up to a byte count (everything, for `1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MemPolicy {
+pub(crate) enum MemPolicy {
     Off,
     Auto,
     Limit(usize),
@@ -115,7 +115,7 @@ enum MemPolicy {
 
 impl MemPolicy {
     /// `None` when `var` is unset or unreadable, which leaves the backend's choice.
-    fn from_env(var: &str) -> Option<Self> {
+    pub(crate) fn from_env(var: &str) -> Option<Self> {
         Self::parse(&std::env::var(var).ok()?)
     }
 
@@ -144,22 +144,26 @@ impl MemPolicy {
 /// working set and a fifth of physical memory as margin for everything else. `None` where
 /// the platform does not say.
 fn spare_memory(circuit: &CpuCircuit) -> Option<usize> {
-    let (total, free) = (
-        snarkrs_formats::memory::total()?,
-        snarkrs_formats::memory::available()?,
-    );
     let n = circuit.domain.size() as u64;
     let m = circuit.pk.n_vars as u64;
     // Stage 0's three vectors, the private witness behind H, the three scalar copies
     // the A and B prescans keep, and room for the MSMs' bucket arrays.
-    let working = 3 * 32 * n + 32 * m + 3 * 36 * m + (256 << 20);
+    spare_after(3 * 32 * n + 32 * m + 3 * 36 * m + (256 << 20))
+}
+
+/// [`spare_memory`] for a key whose proof's working set is `working` bytes.
+pub(crate) fn spare_after(working: u64) -> Option<usize> {
+    let (total, free) = (
+        snarkrs_formats::memory::total()?,
+        snarkrs_formats::memory::available()?,
+    );
     Some(free.saturating_sub(working + total / 5) as usize)
 }
 
 /// Which of the four queries, H and L together, A, B in G2 and B in G1, get a build of
 /// `bytes[i]`: in that order, each if it fits what the ones before left of `budget`. A
 /// zero is a query with nothing to build.
-fn pick(bytes: [usize; 4], mut budget: usize) -> [bool; 4] {
+pub(crate) fn pick(bytes: [usize; 4], mut budget: usize) -> [bool; 4] {
     bytes.map(|b| {
         let fits = b > 0 && b <= budget;
         if fits {
