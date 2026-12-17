@@ -208,7 +208,8 @@ pub fn argmin(xs: &[f64]) -> usize {
 }
 
 /// A sweep row from `time`, measured again while `ok` refuses it, up to `attempts` times in
-/// all, keeping the attempt whose cell `shipped` sits closest to the row's best.
+/// all, keeping the first attempt `ok` accepts, or else the one whose cell `shipped` sits
+/// closest to the row's best.
 ///
 /// The GPU lock keeps out other timing tests and nothing else, so a spell of load from
 /// another process can land on the shipped cell of one attempt. A size that is really
@@ -231,7 +232,7 @@ pub fn retimed(
             (regret(&row) - 1.0) * 100.0
         );
         let again = time();
-        if regret(&again) < regret(&row) {
+        if ok(&again) || regret(&again) < regret(&row) {
             row = again;
         }
     }
