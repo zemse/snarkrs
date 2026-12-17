@@ -77,6 +77,17 @@ fn digits() -> &'static MsmDigits {
     D.get_or_init(|| MsmDigits::new(floor()).expect("digit pipelines"))
 }
 
+/// Serialises this binary's tests. The cold-compile comparison in
+/// `the_digit_modules_are_fused_for_a_measured_reason` is a few hundred milliseconds of
+/// pipeline creation, and with the other tests compiling and dispatching beside it Split
+/// read faster three attempts running (644 ms against 808), where alone Fused won by 1.05
+/// to 1.67x in six runs at load 70 to 200. Serial, the binary ran in 6 to 13 s at load 30
+/// to 120, against 7 s parallel.
+fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // ---------------------------------------------------------------------------
 // Scalar sets
 // ---------------------------------------------------------------------------
@@ -435,6 +446,7 @@ fn check_against_reference(
 
 #[test]
 fn the_counting_sort_matches_a_host_reference_at_every_window_width() {
+    let _one = exclusive();
     let d = digits();
     // c = 3 is the smallest the model will ever pick, 16 the largest; 5 divides 255 exactly
     // so W*c is 255 on the nose and the top window's sign bit sits at 254; 8 and 16 make
@@ -485,6 +497,7 @@ fn the_counting_sort_matches_a_host_reference_at_every_window_width() {
 
 #[test]
 fn the_scan_alone_produces_the_exclusive_prefix_the_scatter_needs() {
+    let _one = exclusive();
     let b = floor();
     let d = digits();
     let mut rows = String::new();
@@ -555,6 +568,7 @@ fn the_scan_alone_produces_the_exclusive_prefix_the_scatter_needs() {
 
 #[test]
 fn the_top_windows_carry_is_zero_over_a_hundred_thousand_scalars() {
+    let _one = exclusive();
     // 10^5 random scalars plus every adversarial one, at every width the model can pick.
     // The property being checked is `e_(W-1) = [b_(W-1) >= 2^(c-1)] == 0`, which is exactly
     // "the top window does not borrow": the recoding telescopes to
@@ -639,6 +653,7 @@ fn the_top_windows_carry_is_zero_over_a_hundred_thousand_scalars() {
 
 #[test]
 fn the_device_recoding_agrees_with_the_host_on_r_minus_one_and_the_extremes() {
+    let _one = exclusive();
     let d = digits();
     let all = adversarial();
     let n = all.len() as u32;
@@ -665,6 +680,7 @@ fn the_device_recoding_agrees_with_the_host_on_r_minus_one_and_the_extremes() {
 
 #[test]
 fn the_degenerate_witnesses_a_real_circuit_contains() {
+    let _one = exclusive();
     let d = digits();
     let n = 4096usize;
     let cases: [(&str, Vec<Fr>); 6] = [
@@ -799,6 +815,7 @@ fn the_degenerate_witnesses_a_real_circuit_contains() {
 
 #[test]
 fn fr_mont_to_std_matches_the_host_encoder() {
+    let _one = exclusive();
     let b = floor();
     let d = digits();
     let mut rng = SplitMix64(0x0F0F_1234);
@@ -859,6 +876,7 @@ fn fr_mont_to_std_matches_the_host_encoder() {
 
 #[test]
 fn zero_u32_clears_exactly_the_range_it_was_given() {
+    let _one = exclusive();
     let b = floor();
     // A range that is not a multiple of any workgroup size, so the last workgroup is partial
     // and an unguarded write lands in the slack.
@@ -909,6 +927,7 @@ fn zero_u32_clears_exactly_the_range_it_was_given() {
 
 #[test]
 fn every_digit_pipeline_layout_declares_at_most_eight_storage_buffers() {
+    let _one = exclusive();
     let d = digits();
     let counts = MsmDigits::storage_buffer_counts();
     let want = [
@@ -970,6 +989,7 @@ fn every_digit_pipeline_layout_declares_at_most_eight_storage_buffers() {
 /// behavioural one, rather than pretend the suite covers it.
 #[test]
 fn the_scans_barriers_are_pinned_because_a_missing_one_races_silently() {
+    let _one = exclusive();
     let src = wgsl::digits_module();
     let scan = &src[src.find("fn msm_scan").expect("msm_scan")..];
     let scan = &scan[..scan.find("\n// After this kernel").unwrap_or(scan.len())];
@@ -1008,6 +1028,7 @@ fn the_scans_barriers_are_pinned_because_a_missing_one_races_silently() {
 
 #[test]
 fn the_counting_sort_survives_being_split_across_dispatches() {
+    let _one = exclusive();
     let b = floor();
     let mut rng = SplitMix64(0x0C40_0F1E);
     let all = general(&mut rng, 1700);
@@ -1073,6 +1094,7 @@ fn the_counting_sort_survives_being_split_across_dispatches() {
 /// first module and has to be found in the second.
 #[test]
 fn the_split_module_shape_runs_the_same_sort_and_the_same_conversion() {
+    let _one = exclusive();
     let b = floor();
     let d = MsmDigits::with_module_shape(
         b,
@@ -1246,6 +1268,7 @@ fn with_size(mut wg: wgsl::Workgroups, kern: Kern, size: u32) -> wgsl::Workgroup
 
 #[test]
 fn the_digit_workgroup_sizes_are_measured() {
+    let _one = exclusive();
     // 16 is in the sweep because the first run of it showed msm_count improving all the way
     // down to 32, and a sweep whose winner is at the edge of the range has not found the
     // minimum. 32 is this hardware's SIMD group width, so 16 half-fills a group.
@@ -1319,6 +1342,7 @@ fn the_digit_workgroup_sizes_are_measured() {
 
 #[test]
 fn the_limb_pick_strategy_is_measured() {
+    let _one = exclusive();
     // Timing. Takes the cross-process lock, because cargo runs the test binaries in
     // parallel and a sibling binary saturating the GPU makes every number here fiction.
     let _gpu_timing = gpulock::exclusive_gpu();
@@ -1354,6 +1378,7 @@ fn the_limb_pick_strategy_is_measured() {
 
 #[test]
 fn the_digit_modules_are_fused_for_a_measured_reason() {
+    let _one = exclusive();
     const ENTRIES: [&str; 5] = [
         wgsl::ENTRY_ZERO,
         wgsl::ENTRY_MONT,
