@@ -1019,10 +1019,15 @@ fn read_points<P: GroupOf>(
         )
     };
     #[cfg(any(test, feature = "fault-inject"))]
-    if let Some(i) = s().iter().position(|p| !P::raw(p).is_zero()) {
-        // The first point the sum adds that is not the identity, whose flip is a fault.
-        let at = (start + i) * core::mem::size_of::<P::Packed>();
-        crate::cb::stored_at(buf, at);
+    if count > 0 {
+        let size = core::mem::size_of::<P::Packed>();
+        match s().iter().position(|p| !P::raw(p).is_zero()) {
+            // The first point the sum adds that is not the identity, whose flip is a fault.
+            Some(i) => crate::cb::stored_at(buf, (start + i) * size),
+            // Every one is the identity, whose x the sum never reads: the top byte of the
+            // first one's x, xored with 0xff, is above the modulus's (0x1a) whatever it held.
+            None => crate::cb::stored_xor(buf, start * size + 47, 0xff),
+        }
     }
     let s = s();
     if !s.iter().all(P::Packed::reduced) {
@@ -1134,6 +1139,43 @@ pub(crate) fn upload_g1(device: &DeviceRef, parts: &[&[G1Affine]]) -> Result<Buf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wrong store on a range whose every point is the identity, the partials of a sum
+    /// over nothing but zero digits: the injection lands on a byte the checks read, so the
+    /// readback is refused as a device fault, as on a range with a point in it.
+    #[test]
+    fn a_wrong_store_among_identities_is_refused() {
+        use crate::cb::inject;
+        use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder};
+        let device = crate::mtl::system_default().expect("no Metal device");
+        let queue = crate::mtl::command_queue(&device).unwrap();
+        let wait = || {
+            let cb = crate::cb::command_buffer(&queue);
+            crate::mtl::encoder(&cb).endEncoding();
+            cb.commit();
+            crate::cb::wait_ok(&cb, "empty").unwrap();
+        };
+        fn check<P: GroupOf>(device: &DeviceRef, wait: &dyn Fn()) {
+            let n = 5;
+            for (start, count) in [(0, n), (2, 3), (n - 1, 1)] {
+                let buf =
+                    crate::alloc::shared(device, n * core::mem::size_of::<P::Packed>()).unwrap();
+                inject::arm(None);
+                wait();
+                read_points::<P>(&buf, start, count, "test")
+                    .unwrap_or_else(|e| panic!("{start}..+{count}: {e}"));
+                assert!(!inject::fired());
+                inject::arm_with(Some((0, inject::Fault::WrongStore)), false);
+                wait();
+                let err = read_points::<P>(&buf, start, count, "test").unwrap_err();
+                assert!(inject::fired(), "{start}..+{count}: never reached");
+                assert!(err.is_device_fault(), "{err}");
+            }
+        }
+        check::<g1::Config>(&device, &wait);
+        check::<g2::Config>(&device, &wait);
+        inject::arm(None);
+    }
 
     #[test]
     fn plans_cover_the_carry_and_fill_the_machine() {

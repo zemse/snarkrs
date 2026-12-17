@@ -1665,10 +1665,11 @@ mod tests {
     /// and the retry must give the unfaulted proof bit for bit. A retry that re-ran an
     /// in-place transform on its own output, or read counters a previous attempt had
     /// already advanced, gives a different proof here rather than one in a hundred runs
-    /// on a busy machine. Small domains only, to keep it quick and because from
-    /// `OVERLAP_MIN_DOMAIN` up the witness batch is submitted from a second thread, which
-    /// the per-thread injection misses. With the bound lifted and `G16_METAL_OVERLAP=0`
-    /// both work modes passed on every artifact, anon-aadhaar included, in 467 s.
+    /// on a busy machine. From `OVERLAP_MIN_DOMAIN` up the witness batch is submitted
+    /// from a thread of its own, and each of its submissions is failed in turn through
+    /// the handoff. Up to 2^17, which is js_8x8_d32 on that path; with the bound lifted
+    /// and `G16_METAL_OVERLAP=0` both work modes passed on every artifact, anon-aadhaar
+    /// included, in 467 s.
     fn a_retried_submission_is_exact(
         test: &str,
         backend: fn() -> Result<MetalBackend, ProveError>,
@@ -1676,15 +1677,26 @@ mod tests {
         use crate::cb::inject;
         for_each(test, |name, dir| {
             let (circuit, witness, _) = load_on(dir, backend().unwrap());
-            if circuit.domain_size() > 1 << 14 {
+            if circuit.domain_size() > 1 << 17 {
                 return;
             }
             let (r, s) = (Fr::from(31337u64), Fr::from(4242u64));
             let mut t = StageTimings::default();
+            let overlap = overlap_pays(circuit.domain_size());
+            inject::quick_retries(true);
             inject::arm(None);
+            if overlap {
+                inject::arm_handoff(None, false);
+            }
             let want = prove_with_blinders(circuit.as_ref(), &witness, r, s, &mut t).unwrap();
             let submissions = inject::calls();
+            let (handed, _) = inject::handed();
             assert!(submissions > 0, "{name}: no submission was waited on");
+            assert_eq!(
+                overlap,
+                handed > 0,
+                "{name}: witness batch submissions {handed}"
+            );
             // A status fault and a stale token at every wait in turn: the second is the
             // buffer that says `Completed` without having run, and it must take the
             // same retry as the first.
@@ -1701,8 +1713,25 @@ mod tests {
                     assert_eq!(got.b, want.b, "{name}: {fault:?} at wait {at}");
                     assert_eq!(got.c, want.c, "{name}: {fault:?} at wait {at}");
                 }
+                for at in 0..handed {
+                    inject::arm(None);
+                    inject::arm_handoff(Some((at, fault)), false);
+                    let got = prove_with_blinders(circuit.as_ref(), &witness, r, s, &mut t)
+                        .unwrap_or_else(|e| panic!("{name}: {fault:?} at witness wait {at}: {e}"));
+                    let (calls, fired) = inject::handed();
+                    assert!(fired, "{name}: witness wait {at} never failed ({fault:?})");
+                    assert!(
+                        calls > handed,
+                        "{name}: {fault:?} at witness wait {at} was not retried"
+                    );
+                    assert_eq!(got.a, want.a, "{name}: {fault:?} at witness wait {at}");
+                    assert_eq!(got.b, want.b, "{name}: {fault:?} at witness wait {at}");
+                    assert_eq!(got.c, want.c, "{name}: {fault:?} at witness wait {at}");
+                }
             }
+            eprintln!("{test}: {name}: {submissions} waits, {handed} on the witness thread");
             inject::arm(None);
+            inject::quick_retries(false);
         });
     }
 
@@ -1729,7 +1758,8 @@ mod tests {
     /// folded into its buckets. The retried proof must still be the unfaulted one bit
     /// for bit, which holds only if every retried unit starts from inputs no dispatch in
     /// it writes. The fault injector before this one failed a buffer after it had run to
-    /// its end, which never tests that. Small domains only, as the wait test above.
+    /// its end, which never tests that. Up to 2^17, the witness thread's dispatches cut
+    /// through the handoff, as the wait test above.
     fn a_submission_cut_short_is_retried_exactly(
         test: &str,
         backend: fn() -> Result<MetalBackend, ProveError>,
@@ -1737,15 +1767,26 @@ mod tests {
         use crate::cb::inject;
         for_each(test, |name, dir| {
             let (circuit, witness, _) = load_on(dir, backend().unwrap());
-            if circuit.domain_size() > 1 << 14 {
+            if circuit.domain_size() > 1 << 17 {
                 return;
             }
             let (r, s) = (Fr::from(31337u64), Fr::from(4242u64));
             let mut t = StageTimings::default();
+            let overlap = overlap_pays(circuit.domain_size());
+            inject::quick_retries(true);
             inject::arm(None);
+            if overlap {
+                inject::arm_handoff(None, false);
+            }
             let want = prove_with_blinders(circuit.as_ref(), &witness, r, s, &mut t).unwrap();
             let dispatches = inject::dispatches();
+            let handed = inject::handed_dispatches();
             assert!(dispatches > 0, "{name}: no dispatch was encoded");
+            assert_eq!(
+                overlap,
+                handed > 0,
+                "{name}: witness batch dispatches {handed}"
+            );
             for rest in [inject::Rest::Buffer, inject::Rest::Attempt] {
                 for at in 0..dispatches {
                     inject::arm_cut(at, rest);
@@ -1759,9 +1800,30 @@ mod tests {
                     assert_eq!(got.b, want.b, "{name}: cut at dispatch {at} ({rest:?})");
                     assert_eq!(got.c, want.c, "{name}: cut at dispatch {at} ({rest:?})");
                 }
+                for at in 0..handed {
+                    inject::arm(None);
+                    inject::arm_handoff_cut(at, rest);
+                    let got = prove_with_blinders(circuit.as_ref(), &witness, r, s, &mut t)
+                        .unwrap_or_else(|e| {
+                            panic!("{name}: cut at witness dispatch {at} ({rest:?}): {e}")
+                        });
+                    let (_, fired) = inject::handed();
+                    assert!(
+                        fired,
+                        "{name}: witness dispatch {at} was never encoded ({rest:?})"
+                    );
+                    let at = format!("cut at witness dispatch {at} ({rest:?})");
+                    assert_eq!(got.a, want.a, "{name}: {at}");
+                    assert_eq!(got.b, want.b, "{name}: {at}");
+                    assert_eq!(got.c, want.c, "{name}: {at}");
+                }
             }
-            eprintln!("{name}: {dispatches} dispatches, each cut twice, retried exactly");
+            eprintln!(
+                "{test}: {name}: {dispatches} dispatches and {handed} on the witness thread, \
+                 each cut twice, retried exactly"
+            );
             inject::arm(None);
+            inject::quick_retries(false);
         });
     }
 

@@ -87,6 +87,12 @@ pub(crate) fn stored(buf: &Buffer) {
 /// [`stored`] with the corrupted byte at `offset` rather than the first, for a reader
 /// that ignores some words of what it reads back: a flip there would be no fault at all.
 pub(crate) fn stored_at(buf: &Buffer, offset: usize) {
+    stored_xor(buf, offset, 1);
+}
+
+/// [`stored_at`] with the byte at `offset` xored with `mask` rather than 1, for a byte
+/// whose low bit the reader's checks would not see.
+pub(crate) fn stored_xor(buf: &Buffer, offset: usize, mask: u8) {
     #[cfg(any(test, feature = "fault-inject"))]
     if inject::wrong_store_fires() {
         assert!(
@@ -95,10 +101,10 @@ pub(crate) fn stored_at(buf: &Buffer, offset: usize) {
         );
         // SAFETY: a shared buffer longer than `offset`, and the command buffer that wrote
         // it has completed.
-        unsafe { *buf.contents().cast::<u8>().as_ptr().add(offset) ^= 1 };
+        unsafe { *buf.contents().cast::<u8>().as_ptr().add(offset) ^= mask };
     }
     #[cfg(not(any(test, feature = "fault-inject")))]
-    let _ = (buf, offset);
+    let _ = (buf, offset, mask);
 }
 
 /// The NSError text hanging off a failed command buffer, empty when there is none, with
@@ -529,7 +535,7 @@ impl Seal {
 /// The state is per thread: a fault armed here is reached by this thread's submissions
 /// only, and a caller whose work goes to a pool must arm on the thread that submits.
 /// The one second thread of a proof, the overlapped witness batch, is reached through
-/// [`arm_handoff`] instead.
+/// [`arm_handoff`] and [`arm_handoff_cut`] instead.
 /// Exported as `snarkrs_metal::inject` under the `fault-inject` feature.
 #[cfg(any(test, feature = "fault-inject"))]
 pub mod inject {
@@ -589,17 +595,19 @@ pub mod inject {
         QUICK.get()
     }
 
-    /// A fault for the thread that adopts it, and the slot its calls and whether it
-    /// fired go back through.
+    /// A fault or a cut for the thread that adopts it, and the slot its calls and
+    /// whether it fired go back through.
     pub struct Handoff {
         at: Option<(u32, Fault)>,
         sticky: bool,
+        cut: Option<(u32, Rest)>,
         quick: bool,
         seen: Seen,
     }
 
-    /// Where an adopting thread leaves its `wait_ok` calls and whether its fault fired.
-    type Seen = Arc<Mutex<(u32, bool)>>;
+    /// Where an adopting thread leaves its `wait_ok` calls, whether its fault fired and
+    /// its dispatches.
+    type Seen = Arc<Mutex<(u32, bool, u32)>>;
 
     /// The adopting thread's injector, armed as [`arm_handoff`] asked until this drops.
     pub struct Adopted(Option<Seen>);
@@ -607,7 +615,7 @@ pub mod inject {
     impl Drop for Adopted {
         fn drop(&mut self) {
             if let Some(seen) = self.0.take() {
-                *seen.lock().unwrap_or_else(|e| e.into_inner()) = (calls(), fired());
+                *seen.lock().unwrap_or_else(|e| e.into_inner()) = (calls(), fired(), dispatches());
                 arm(None);
                 quick_retries(false);
             }
@@ -619,11 +627,21 @@ pub mod inject {
     /// `OVERLAP_MIN_DOMAIN` up submits from a thread of its own. [`handed`] reads back
     /// what that thread saw. After [`arm`], which drops it.
     pub fn arm_handoff(at: Option<(u32, Fault)>, sticky: bool) {
-        let seen = Arc::new(Mutex::new((0, false)));
+        hand_off(at, sticky, None);
+    }
+
+    /// [`arm_cut`] on the next thread this one hands work to, as [`arm_handoff`].
+    pub fn arm_handoff_cut(at: u32, rest: Rest) {
+        hand_off(None, false, Some((at, rest)));
+    }
+
+    fn hand_off(at: Option<(u32, Fault)>, sticky: bool, cut: Option<(u32, Rest)>) {
+        let seen = Arc::new(Mutex::new((0, false, 0)));
         HANDED.set(Some(Arc::clone(&seen)));
         HANDOFF.set(Some(Handoff {
             at,
             sticky,
+            cut,
             quick: quick(),
             seen,
         }));
@@ -637,7 +655,10 @@ pub mod inject {
     impl Handoff {
         pub(crate) fn adopt(this: Option<Self>) -> Adopted {
             Adopted(this.map(|h| {
-                arm_with(h.at, h.sticky);
+                match h.cut {
+                    Some((at, rest)) => arm_cut(at, rest),
+                    None => arm_with(h.at, h.sticky),
+                }
                 quick_retries(h.quick);
                 h.seen
             }))
@@ -647,9 +668,21 @@ pub mod inject {
     /// The `wait_ok` calls of the thread that adopted the last [`arm_handoff`], and
     /// whether its fault fired; zeros until that thread is done.
     pub fn handed() -> (u32, bool) {
+        let (calls, fired, _) = handed_all();
+        (calls, fired)
+    }
+
+    /// The dispatches of the thread that adopted the last [`arm_handoff`] or
+    /// [`arm_handoff_cut`]; zero until that thread is done.
+    pub fn handed_dispatches() -> u32 {
+        handed_all().2
+    }
+
+    fn handed_all() -> (u32, bool, u32) {
         HANDED.with_borrow(|h| {
-            h.as_ref()
-                .map_or((0, false), |s| *s.lock().unwrap_or_else(|e| e.into_inner()))
+            h.as_ref().map_or((0, false, 0), |s| {
+                *s.lock().unwrap_or_else(|e| e.into_inner())
+            })
         })
     }
 
