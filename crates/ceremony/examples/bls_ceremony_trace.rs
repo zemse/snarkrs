@@ -1856,7 +1856,7 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
                     let mut t = scalars.clone();
                     nt += time(reps, || {
                         t.copy_from_slice(&scalars);
-                        snarkrs_ceremony::ark::ntt(&mut t, domain.group_gen());
+                        C::ntt_forward(&(), &domain, &mut t);
                     });
                     scalars.copy_from_slice(&t);
                     ck += time(reps, || assert!(bls::first_outside(&lag).is_none()));

@@ -40,8 +40,9 @@ const KEY_TASK: usize = 1024;
 const PAR_BUTTERFLIES: usize = 64;
 
 /// In-place forward NTT, natural order in and out: `a_k <- sum_j a_j w^(jk)`, `w` a
-/// primitive `a.len()`-th root.
-pub fn ntt<F: FftField>(a: &mut [F], w: F) {
+/// primitive `a.len()`-th root. The reference BLS12-381's `ntt_forward` is held to.
+#[cfg(test)]
+pub(crate) fn ntt<F: FftField>(a: &mut [F], w: F) {
     let n = a.len();
     if n <= 1 {
         return;
