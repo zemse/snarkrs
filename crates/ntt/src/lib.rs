@@ -92,6 +92,46 @@ const CACHE_BLOCK: usize = 1 << 11;
 /// inverse passes read them mirrored, see [`tw`].
 type TwiddleCache = RwLock<HashMap<(usize, Fr), Arc<Vec<Fr>>>>;
 
+/// `[shift^bitrev(p) / n]` as two factors: position `p = h * block + l` takes
+/// `lo[l] * hi[h]`, `block = min(n, CACHE_BLOCK)`. Reversing `p`'s bits puts `l`'s on top
+/// and `h`'s below, so `lo[l] = (shift^(n / block))^bitrev(l) / n` and
+/// `hi[h] = shift^bitrev(h)`. The whole table was `n` entries, 64 MiB at 2^21, resident
+/// for the prover's life; these are `block + n / block`, for one more multiply an element.
+struct CosetTable {
+    lo: Vec<Fr>,
+    hi: Vec<Fr>,
+}
+
+impl CosetTable {
+    fn new(domain: &Domain, shift: Fr) -> Self {
+        let n = domain.size();
+        let block = n.min(CACHE_BLOCK);
+        let mut lo = powers(shift.pow([(n / block) as u64]), block);
+        lo.iter_mut().for_each(|x| *x *= domain.size_inv());
+        bit_reverse_permute(&mut lo, block.trailing_zeros());
+        let mut hi = powers(shift, n / block);
+        bit_reverse_permute(&mut hi, (n / block).trailing_zeros());
+        CosetTable { lo, hi }
+    }
+
+    /// `x *= lo[l] * hi[h]` over block `h`. `hi[h]` is one for every block of a domain no
+    /// larger than one, and for block 0 of any.
+    #[inline]
+    fn scale(&self, block: &mut [Fr], h: usize) {
+        let c = self.hi[h];
+        if c == Fr::ONE {
+            for (x, s) in block.iter_mut().zip(&self.lo) {
+                mul_assign(x, s);
+            }
+            return;
+        }
+        let c = raw(&c);
+        for (x, s) in block.iter_mut().zip(&self.lo) {
+            *x = raw(x).mul(raw(s)).mul(c).to_fr();
+        }
+    }
+}
+
 /// Multi-threaded CPU NTT, and the only slice-shaped transform in the workspace. The GPU
 /// backends do not offer one, because round-tripping every transform across the boundary
 /// would defeat the point: each implements `snarkrs_groth16::PreparedCircuit::compute_h`
@@ -104,7 +144,7 @@ pub struct CpuNtt {
     twiddles: TwiddleCache,
     /// Tables for [`Self::coset_scale_bitrev`], keyed by size and shift.
     #[allow(clippy::type_complexity)]
-    coset_tables: RwLock<HashMap<(usize, Fr), Arc<Vec<Fr>>>>,
+    coset_tables: RwLock<HashMap<(usize, Fr), Arc<CosetTable>>>,
     /// `Some` where the IFMA butterflies run, see `ifma`.
     #[cfg(target_arch = "x86_64")]
     ifma: Option<Ifma>,
@@ -451,27 +491,22 @@ impl CpuNtt {
     }
 
     /// `a[p] *= shift^bitrev(p) / n` for a vector in bit-reversed coefficient order: the
-    /// coset shift *and* the iNTT's deferred scale in one multiply per element. The
-    /// power ladder cannot run in bit-reversed order, so the table is built in natural
-    /// order, permuted once, and cached; `shift` is fixed per circuit, so per proof this
-    /// stage is three sequential table reads.
+    /// coset shift *and* the iNTT's deferred scale in two multiplies per element. The
+    /// power ladder cannot run in bit-reversed order, so the [`CosetTable`] factors are
+    /// built in natural order, permuted once, and cached; `shift` is fixed per circuit.
     pub fn coset_scale_bitrev(&self, domain: &Domain, a: &mut [Fr], shift: Fr) {
         check_domain(domain, a.len());
         let table = self.coset_table(domain, shift);
+        let block = table.lo.len();
         if a.len() < PARALLEL_THRESHOLD {
-            for (x, s) in a.iter_mut().zip(table.iter()) {
-                mul_assign(x, s);
+            for (h, part) in a.chunks_mut(block).enumerate() {
+                table.scale(part, h);
             }
             return;
         }
-        let chunk = chunk_len(a.len(), self.tasks());
-        a.par_chunks_mut(chunk)
-            .zip(table.par_chunks(chunk))
-            .for_each(|(part, tab)| {
-                for (x, s) in part.iter_mut().zip(tab.iter()) {
-                    mul_assign(x, s);
-                }
-            });
+        a.par_chunks_mut(block)
+            .enumerate()
+            .for_each(|(h, part)| table.scale(part, h));
     }
 
     /// Builds the domain-sized tables [`Self::intt_coset_ntt`] reads. The cache lets
@@ -543,26 +578,26 @@ impl CpuNtt {
 
         self.dif_outer_passes::<true>(a, &twiddles, CACHE_BLOCK / 2);
         a.par_chunks_mut(CACHE_BLOCK)
-            .zip(table.par_chunks(CACHE_BLOCK))
-            .for_each(|(block, tab)| {
+            .enumerate()
+            .for_each(|(h, block)| {
                 block_dif::<true>(block, &local);
-                for (x, s) in block.iter_mut().zip(tab.iter()) {
-                    mul_assign(x, s);
-                }
+                table.scale(block, h);
                 block_dit::<false>(block, &local);
             });
         self.dit_outer_passes::<false>(a, &twiddles, CACHE_BLOCK);
     }
 
-    /// Cached `[shift^bitrev(p) / n]` table for [`Self::coset_scale_bitrev`], built and
-    /// raced exactly like [`Self::twiddles`].
-    fn coset_table(&self, domain: &Domain, shift: Fr) -> Arc<Vec<Fr>> {
+    /// Cached [`CosetTable`] for [`Self::coset_scale_bitrev`], built and raced exactly like
+    /// [`Self::twiddles`].
+    fn coset_table(&self, domain: &Domain, shift: Fr) -> Arc<CosetTable> {
         cached(&self.coset_tables, (domain.size(), shift), || {
-            self.build_coset(domain, shift, Fr::ONE)
+            CosetTable::new(domain, shift)
         })
     }
 
-    /// `[scale * shift^bitrev(p) / n]`.
+    /// `[scale * shift^bitrev(p) / n]`, whole: the IFMA kernel's fused block reads one
+    /// factor an element.
+    #[cfg(target_arch = "x86_64")]
     fn build_coset(&self, domain: &Domain, shift: Fr, scale: Fr) -> Vec<Fr> {
         let n = domain.size();
         let mut table = vec![Fr::ONE; n];
@@ -1677,6 +1712,9 @@ mod tests {
                     .collect();
                 bit_reverse_permute(&mut want, d.log_size());
                 assert_eq!(got, want, "n = {n}, shift = {shift}");
+                let t = ntt.coset_table(&d, shift);
+                assert_eq!(t.lo.len(), n.min(CACHE_BLOCK), "n = {n}");
+                assert_eq!(t.hi.len(), n / t.lo.len(), "n = {n}");
             }
         }
     }

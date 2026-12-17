@@ -33,22 +33,55 @@ const GRAIN: usize = 1 << 11;
 /// Twiddles and the coset table for one domain and shift.
 pub struct CosetNtt {
     n: usize,
-    /// `w^k` for `k < n / 2`.
+    /// `w^k` for `k <= n / 2`. The inverse reads it mirrored, `w^-k = -w^(n/2 - k)`, and
+    /// takes the sign by swapping the difference it multiplies.
     tw: Vec<RawFr>,
-    /// `w^-k` for `k < n / 2`.
-    tw_inv: Vec<RawFr>,
     /// Position `p` holds `shift^bitrev(p) / n`: the coset scale in the order the inverse
     /// leaves the coefficients.
-    coset: Vec<RawFr>,
+    coset: Split,
     /// Position `p` holds `factor * shift^-bitrev(p) / n`, from [`CosetNtt::with_coefficients`]
     /// only; empty otherwise.
-    back: Vec<RawFr>,
+    back: Split,
     /// Whether [`CosetNtt::with_coefficients`] built this.
     coefficients: bool,
-    /// `Some` where the IFMA kernels run, see `ifma`; `tw_inv`, `coset` and `back` are
-    /// then empty, their contents in its tables.
+    /// `Some` where the IFMA kernels run, see `ifma`; `coset` and `back` are then empty,
+    /// their contents in its tables.
     #[cfg(target_arch = "x86_64")]
     ifma: Option<ifma::Ifma>,
+}
+
+/// A table of `scale * shift^bitrev(p)` as two factors: position `p = h * block + l` takes
+/// `lo[l] * hi[h]`, `block = min(n, BLOCK)`, so `lo[l] = scale * (shift^(n / block))^bitrev(l)`
+/// and `hi[h] = shift^bitrev(h)`. `block + n / block` entries where the table was `n`.
+#[derive(Default)]
+struct Split {
+    lo: Vec<RawFr>,
+    hi: Vec<RawFr>,
+}
+
+impl Split {
+    fn new(n: usize, shift: Fr, scale: RawFr) -> Self {
+        let block = BLOCK.min(n);
+        Split {
+            lo: bitrev_scaled(&powers(shift.pow([(n / block) as u64]), block), scale),
+            hi: bitrev_scaled(&powers(shift, n / block), RawFr::ONE),
+        }
+    }
+
+    /// `x *= lo[l] * hi[h]` over piece `h`. `hi[0]` is one.
+    #[inline]
+    fn scale(&self, piece: &mut [RawFr], h: usize) {
+        if h == 0 {
+            for (x, s) in piece.iter_mut().zip(&self.lo) {
+                *x = x.mul(*s);
+            }
+            return;
+        }
+        let c = self.hi[h];
+        for (x, s) in piece.iter_mut().zip(&self.lo) {
+            *x = x.mul(*s).mul(c);
+        }
+    }
 }
 
 /// `pw[bitrev(p)] * scale` at each position `p`.
@@ -124,42 +157,39 @@ impl CosetNtt {
         }
     }
 
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     fn build(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Option<Fr>, vector: bool) -> Self {
         let n = domain.size();
         let vector = vector && Self::vectorised(n);
-        let tw = powers(domain.group_gen(), n / 2);
-        let tw_inv = if vector {
-            Vec::new()
-        } else {
-            powers(domain.group_gen_inv(), n / 2)
-        };
+        let tw = powers(domain.group_gen(), n / 2 + 1);
         let scale = RawFr::from_fr(&domain.size_inv());
-        let coset = bitrev_scaled(&powers(shift, n), scale);
-        let back = match factor {
-            Some(factor) => {
-                let shift_inv = shift.inverse().expect("a coset shift is nonzero");
-                let scale = RawFr::from_fr(&(domain.size_inv() * factor));
-                bitrev_scaled(&powers(shift_inv, n), scale)
-            }
-            None => Vec::new(),
-        };
-        let mut t = CosetNtt {
+        let back = factor.map(|factor| {
+            let shift_inv = shift.inverse().expect("a coset shift is nonzero");
+            (shift_inv, RawFr::from_fr(&(domain.size_inv() * factor)))
+        });
+        #[cfg(target_arch = "x86_64")]
+        if vector {
+            // The kernels take the tables whole and keep them in their own form.
+            let coset = bitrev_scaled(&powers(shift, n), scale);
+            let back = back.map_or_else(Vec::new, |(s, k)| bitrev_scaled(&powers(s, n), k));
+            return CosetNtt {
+                n,
+                ifma: Some(ifma::Ifma::new(&tw[..n / 2], &coset, &back)),
+                tw,
+                coset: Split::default(),
+                back: Split::default(),
+                coefficients: factor.is_some(),
+            };
+        }
+        let _ = vector;
+        CosetNtt {
             n,
             tw,
-            tw_inv,
-            coset,
-            back,
+            coset: Split::new(n, shift, scale),
+            back: back.map_or_else(Split::default, |(s, k)| Split::new(n, s, k)),
             coefficients: factor.is_some(),
             #[cfg(target_arch = "x86_64")]
             ifma: None,
-        };
-        #[cfg(target_arch = "x86_64")]
-        if vector {
-            t.ifma = Some(ifma::Ifma::new(&t.tw, &t.coset, &t.back));
-            (t.coset, t.back) = (Vec::new(), Vec::new());
         }
-        t
     }
 
     pub fn size(&self) -> usize {
@@ -176,21 +206,19 @@ impl CosetNtt {
             return x.intt_coset_ntt(v);
         }
         if n == 1 {
-            v[0] = v[0].mul(self.coset[0]);
+            v[0] = v[0].mul(self.coset.lo[0]);
             return;
         }
         let block = BLOCK.min(n);
         // Wide inverse passes, len = n down to 2 * block.
         let mut len = n;
         while len > block {
-            dif_pass(v, &self.tw_inv, n, len);
+            dif_pass(v, &self.tw, n, len);
             len /= 2;
         }
         v.par_chunks_mut(block).enumerate().for_each(|(k, piece)| {
-            dif_local(piece, &self.tw_inv, n);
-            for (x, s) in piece.iter_mut().zip(&self.coset[k * block..]) {
-                *x = x.mul(*s);
-            }
+            dif_local(piece, &self.tw, n);
+            self.coset.scale(piece, k);
             dit_local(piece, &self.tw, n);
         });
         let mut len = 2 * block;
@@ -216,14 +244,12 @@ impl CosetNtt {
         let block = BLOCK.min(n);
         let mut len = n;
         while len > block {
-            dif_pass(v, &self.tw_inv, n, len);
+            dif_pass(v, &self.tw, n, len);
             len /= 2;
         }
         v.par_chunks_mut(block).enumerate().for_each(|(k, piece)| {
-            dif_local(piece, &self.tw_inv, n);
-            for (x, s) in piece.iter_mut().zip(&self.back[k * block..]) {
-                *x = x.mul(*s);
-            }
+            dif_local(piece, &self.tw, n);
+            self.back.scale(piece, k);
         });
     }
 
@@ -306,7 +332,8 @@ pub fn coset_ntt(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Fr, mut v: Vec
     out
 }
 
-/// One decimation-in-frequency pass over butterflies of span `len`, parallel.
+/// One inverse decimation-in-frequency pass over butterflies of span `len`, parallel, on
+/// the forward table `tw` of `n / 2 + 1` twiddles read mirrored: `w^-k = -w^(n/2 - k)`.
 fn dif_pass(v: &mut [RawFr], tw: &[RawFr], n: usize, len: usize) {
     let half = len / 2;
     let stride = n / len;
@@ -320,7 +347,7 @@ fn dif_pass(v: &mut [RawFr], tw: &[RawFr], n: usize, len: usize) {
                 for (j, (a, b)) in l.iter_mut().zip(h.iter_mut()).enumerate() {
                     let (x, y) = (*a, *b);
                     *a = x.add(y);
-                    *b = x.sub(y).mul(tw[(j0 + j) * stride]);
+                    *b = y.sub(x).mul(tw[n / 2 - (j0 + j) * stride]);
                 }
             });
     });
@@ -347,8 +374,8 @@ fn dit_pass(v: &mut [RawFr], tw: &[RawFr], n: usize, len: usize) {
     });
 }
 
-/// The decimation-in-frequency passes of span `piece.len()` down to 2, serial, with the
-/// twiddles of the full transform of size `n`.
+/// The inverse decimation-in-frequency passes of span `piece.len()` down to 2, serial, with
+/// the twiddles of the full transform of size `n` read as [`dif_pass`] reads them.
 fn dif_local(piece: &mut [RawFr], tw: &[RawFr], n: usize) {
     let mut len = piece.len();
     while len >= 2 {
@@ -359,7 +386,7 @@ fn dif_local(piece: &mut [RawFr], tw: &[RawFr], n: usize) {
             for (j, (a, b)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
                 let (x, y) = (*a, *b);
                 *a = x.add(y);
-                *b = x.sub(y).mul(tw[j * stride]);
+                *b = y.sub(x).mul(tw[n / 2 - j * stride]);
             }
         }
         len /= 2;
@@ -445,6 +472,11 @@ mod tests {
             let shift = d.proving_coset_shift().unwrap();
             let t = CosetNtt::new(&d, shift);
             let n = d.size();
+            if !t.uses_ifma() {
+                assert_eq!(t.tw.len(), n / 2 + 1);
+                assert_eq!(t.coset.lo.len(), n.min(BLOCK));
+                assert_eq!(t.coset.hi.len(), n / n.min(BLOCK));
+            }
             let input = pseudo(n, log as u64);
             let mut want = input.clone();
             reference_ntt(&mut want, d.group_gen_inv());
