@@ -28,7 +28,7 @@ use crate::{
 };
 use rayon::prelude::*;
 use snarkrs_field::*;
-use snarkrs_formats::binfile::{self, G1_BYTES, G2_BYTES};
+use snarkrs_formats::binfile;
 use snarkrs_formats::{CoefficientsOf, HBasis, ProvingKeyOf};
 use std::ops::Range;
 
@@ -42,6 +42,11 @@ fn max_log_domain<C: Curve>() -> u32 {
 /// Wires one task of the re-expansion handles. Small enough to spread a toy key over the
 /// pool, large enough that the per-block count is noise next to the decode.
 const EXPAND_BLOCK: usize = 1 << 14;
+
+/// Points below which [`GnarkDumpOf::read_points`] tests each point of a piece in the
+/// subgroup itself: the batched check ends in single-point tests of its 64 subset sums, so
+/// on fewer points it costs more than testing them.
+const BATCHED_FROM: usize = 64;
 
 /// The fixed-size part of a dump, and where each dumped slice sits, without decoding a
 /// single point. Cheap on any size of key, so it is also how a 6 GB dump is sized up
@@ -364,11 +369,16 @@ pub enum Query {
 impl Query {
     pub const ALL: [Query; 5] = [Query::G1A, Query::G1B, Query::G1Z, Query::G1K, Query::G2B];
 
-    /// Bytes of one point: [`G1_BYTES`] or [`G2_BYTES`].
+    /// Bytes of one BN254 point: [`binfile::G1_BYTES`] or [`binfile::G2_BYTES`].
     pub fn stride(self) -> usize {
+        self.stride_of::<Bn254>()
+    }
+
+    /// Bytes of one point on `C`: `2 * C::N8Q` on G1, `4 * C::N8Q` on G2.
+    pub fn stride_of<C: Curve>(self) -> usize {
         match self {
-            Query::G2B => G2_BYTES,
-            _ => G1_BYTES,
+            Query::G2B => 4 * C::N8Q,
+            _ => 2 * C::N8Q,
         }
     }
 
@@ -383,17 +393,21 @@ impl Query {
     }
 }
 
-/// A mapped BN254 dump with its header checked and not one query point decoded, for a prover
-/// that streams the queries somewhere else a chunk at a time and so never holds a decoded
-/// copy. [`GnarkProvingKey::read_dump`] is the same parse with everything decoded at once.
+/// A BN254 [`GnarkDumpOf`].
+pub type GnarkDump = GnarkDumpOf<Bn254>;
+
+/// A mapped dump on `C` with its header checked and not one query point decoded, for a
+/// prover that streams the queries somewhere else a chunk at a time and so never holds a
+/// decoded copy. [`GnarkProvingKeyOf::read_dump`] is the same parse with everything decoded
+/// at once.
 ///
 /// [`Self::read_points`] writes the dumped bytes themselves, re-expanded: Montgomery
 /// little-endian `x` then `y` per point (for G2 `A0` before `A1` in each), the identity as
 /// all zero bytes. Every point it writes passes the checks `read_dump` makes of it.
-pub struct GnarkDump {
+pub struct GnarkDumpOf<C: GnarkCurve> {
     map: memmap2::Mmap,
     header: DumpHeader,
-    points: ([G1Affine; 3], [G2Affine; 2]),
+    points: ([C::G1Affine; 3], [C::G2Affine; 2]),
     /// Byte ranges into `map`.
     infinity_a: Range<usize>,
     infinity_b: Range<usize>,
@@ -406,7 +420,7 @@ pub struct GnarkDump {
     block: usize,
 }
 
-impl GnarkDump {
+impl<C: GnarkCurve> GnarkDumpOf<C> {
     /// Map a dump and check everything [`DumpHeader::read`] checks.
     pub fn open(path: &std::path::Path) -> Result<Self, GnarkError> {
         Self::open_blocked(path, EXPAND_BLOCK)
@@ -418,7 +432,7 @@ impl GnarkDump {
             let start = s.as_ptr() as usize - map.as_ptr() as usize;
             start..start + s.len()
         };
-        let l = layout::<Bn254>(&map)?;
+        let l = layout::<C>(&map)?;
         let (infinity_a, infinity_b) = (at(l.infinity_a), at(l.infinity_b));
         let slices = [at(l.g1_a), at(l.g1_b), at(l.g1_z), at(l.g1_k), at(l.g2_b)];
         let starts_a = block_starts(l.infinity_a, block);
@@ -444,11 +458,8 @@ impl GnarkDump {
     /// The key [`GnarkProvingKey::into_proving_key`] gives, checked against `vk` the same
     /// way, but with every query empty: the five header points, the dimensions and `vk`
     /// are what proving needs on the host once the queries live elsewhere.
-    pub fn proving_key(
-        &self,
-        vk: &crate::GnarkVerifyingKey,
-    ) -> Result<snarkrs_formats::ProvingKey, GnarkError> {
-        proving_key::<Bn254>(&self.header, self.points, vk)
+    pub fn proving_key(&self, vk: &GnarkVerifyingKeyOf<C>) -> Result<ProvingKeyOf<C>, GnarkError> {
+        proving_key::<C>(&self.header, self.points, vk)
     }
 
     /// Points in `q` once re-expanded: `nbWires` for the three wire queries, the private
@@ -461,16 +472,17 @@ impl GnarkDump {
         }
     }
 
-    /// Points `start..start + out.len() / q.stride()` of `q`, re-expanded, written into
-    /// `out` as the dump holds them, with every one checked as [`GnarkProvingKey::read_dump`]
-    /// checks it. Returns how many of them are not the identity, so a caller that reads a
+    /// Points `start..start + out.len() / q.stride_of::<C>()` of `q`, re-expanded, written
+    /// into `out` as the dump holds them, with every one checked as
+    /// [`GnarkProvingKeyOf::read_dump`] checks it: on BLS12-381 the subgroup check is the
+    /// batched one, run over each piece of the run. Returns how many of them are not the identity, so a caller that reads a
     /// whole query can refuse one that is all identity with [`Self::check_not_all_infinity`].
     ///
     /// The pages of the dump this read are dropped from the process before it returns
     /// (`MADV_DONTNEED`, a no-op where it is unsupported): a stream through a 6 GB dump keeps
     /// at most a chunk of it resident, and a page read twice is read from the file again.
     pub fn read_points(&self, q: Query, start: usize, out: &mut [u8]) -> Result<usize, GnarkError> {
-        let stride = q.stride();
+        let stride = q.stride_of::<C>();
         let count = out.len() / stride;
         let end = start
             .checked_add(count)
@@ -504,17 +516,34 @@ impl GnarkDump {
             rest = tail;
             at = next;
         }
-        let check = |i: usize, b: &[u8]| -> Result<bool, GnarkError> {
-            let part = q.part();
+        let part = q.part();
+        let outside = |i: usize| {
+            bad(
+                part,
+                format!("point {i} is not in the prime-order subgroup"),
+            )
+        };
+        // On the curve, and on BN254's G1 in the subgroup too, as `read_dump` checks a point
+        // one at a time. BLS12-381's points are kept for the batched subgroup check.
+        let check = |i: usize, b: &[u8], g1: &mut Vec<C::G1Affine>, g2: &mut Vec<C::G2Affine>| {
             if q == Query::G2B {
-                let p = binfile::g2(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
+                let p = binfile::g2_of::<C>(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
                 if !p.is_on_curve() {
                     return Err(bad(part, format!("point {i} is not on the curve")));
                 }
+                if !C::G1_COFACTOR_ONE {
+                    g2.push(p);
+                }
                 Ok(!p.infinity)
             } else {
-                let p = binfile::g1(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
-                if !(p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve()) {
+                let p = binfile::g1_of::<C>(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
+                let ok = if C::G1_COFACTOR_ONE {
+                    p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve()
+                } else {
+                    g1.push(p);
+                    p.is_on_curve()
+                };
+                if !ok {
                     return Err(bad(part, format!("point {i} is not on the curve")));
                 }
                 Ok(!p.infinity)
@@ -533,15 +562,32 @@ impl GnarkDump {
                 };
                 let first = src;
                 let mut live = 0;
+                let (mut g1, mut g2) = (Vec::new(), Vec::new());
                 for (w, slot) in (from..).zip(piece.chunks_exact_mut(stride)) {
                     if flags.is_some_and(|(flags, _)| flags[w] == 1) {
                         slot.fill(0);
                         continue;
                     }
                     let b = &data[src * stride..(src + 1) * stride];
-                    live += usize::from(check(src, b)?);
+                    live += usize::from(check(src, b, &mut g1, &mut g2)?);
                     slot.copy_from_slice(b);
                     src += 1;
+                }
+                // The kept points are the dumped ones `first..src`, in order.
+                if !C::G1_COFACTOR_ONE {
+                    let outside_at = match (q, g1.len().max(g2.len()) < BATCHED_FROM) {
+                        (Query::G2B, true) => g2
+                            .iter()
+                            .position(|p| !p.is_in_correct_subgroup_assuming_on_curve()),
+                        (Query::G2B, false) => C::first_outside_subgroup_g2(&g2),
+                        (_, true) => g1
+                            .iter()
+                            .position(|p| !p.is_in_correct_subgroup_assuming_on_curve()),
+                        (_, false) => C::first_outside_subgroup_g1(&g1),
+                    };
+                    if let Some(i) = outside_at {
+                        return Err(outside(first + i));
+                    }
                 }
                 Ok((live, first * stride..src * stride))
             })

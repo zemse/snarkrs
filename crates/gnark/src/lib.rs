@@ -4,8 +4,8 @@
 //!
 //! The types are generic over [`GnarkCurve`] as `XOf<C>`, and the plain names are BN254's
 //! (`GnarkProvingKey = GnarkProvingKeyOf<Bn254>`), as in `snarkrs-formats`. Free functions
-//! whose curve their arguments do not name have an `_of::<C>` twin. [`GnarkDump`], the
-//! streaming reader the CUDA prover uses, is BN254 only.
+//! whose curve their arguments do not name have an `_of::<C>` twin. [`GnarkDumpOf`], the
+//! streaming reader the CUDA prover uses, is generic too.
 //!
 //! gnark writes two unrelated encodings, and every reader here has to know which one it is
 //! looking at:
@@ -39,7 +39,7 @@ pub mod proof;
 pub mod vk;
 pub mod witness;
 
-pub use pk::{GnarkDump, GnarkProvingKey, GnarkProvingKeyOf, Query};
+pub use pk::{GnarkDump, GnarkDumpOf, GnarkProvingKey, GnarkProvingKeyOf, Query};
 pub use vk::{GnarkVerifyingKey, GnarkVerifyingKeyOf};
 pub use witness::{GnarkWitness, GnarkWitnessOf};
 

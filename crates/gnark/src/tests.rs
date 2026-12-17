@@ -337,7 +337,7 @@ fn dumped_bytes_reinterpret_as_fr() {
 }
 
 /// Every query streamed through `GnarkDump::read_points` in runs that start and end
-/// anywhere, across an `EXPAND_BLOCK` boundary too, decodes to exactly what `read_dump`
+/// anywhere, across an `EXPAND_BLOCK` boundary too, gives byte for byte what `read_dump`
 /// expands, with the identity as zero bytes in the flagged slots.
 #[test]
 fn a_streamed_dump_reads_what_read_dump_decodes() {
@@ -352,20 +352,53 @@ fn a_streamed_dump_reads_what_read_dump_decodes() {
     }
 }
 
-fn streamed_matches(pk: &GnarkProvingKey, dump: &GnarkDump) {
-    use snarkrs_formats::binfile;
+/// A point as a dump holds it: Montgomery limbs, `x` then `y`, all zero for the identity.
+fn dumped_g1<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
+    let n = C::N8Q;
+    let mut out = vec![0u8; 2 * n];
+    if !p.infinity {
+        C::fq_to_montgomery_le(&p.x, &mut out[..n]);
+        C::fq_to_montgomery_le(&p.y, &mut out[n..]);
+    }
+    out
+}
+
+/// [`dumped_g1`] on G2, `A0` before `A1` in each coordinate.
+fn dumped_g2<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
+    let n = C::N8Q;
+    let mut out = vec![0u8; 4 * n];
+    if !p.infinity {
+        for (i, c) in [p.x.c0, p.x.c1, p.y.c0, p.y.c1].iter().enumerate() {
+            C::fq_to_montgomery_le(c, &mut out[i * n..(i + 1) * n]);
+        }
+    }
+    out
+}
+
+fn streamed_matches<C: GnarkCurve>(pk: &GnarkProvingKeyOf<C>, dump: &GnarkDumpOf<C>) {
     assert_eq!(dump.header(), &pk.header);
     for q in Query::ALL {
-        let stride = q.stride();
+        let stride = q.stride_of::<C>();
         let n = dump.len(q);
-        let len = match q {
-            Query::G1A => pk.a.len(),
-            Query::G1B => pk.b_g1.len(),
-            Query::G1Z => pk.z.len(),
-            Query::G1K => pk.k.len(),
-            Query::G2B => pk.b_g2.len(),
+        let (want, want_live): (Vec<u8>, usize) = match q {
+            Query::G2B => (
+                pk.b_g2.iter().flat_map(dumped_g2::<C>).collect(),
+                pk.b_g2.iter().filter(|p| !p.infinity).count(),
+            ),
+            _ => {
+                let v = match q {
+                    Query::G1A => &pk.a,
+                    Query::G1B => &pk.b_g1,
+                    Query::G1Z => &pk.z,
+                    _ => &pk.k,
+                };
+                (
+                    v.iter().flat_map(dumped_g1::<C>).collect(),
+                    v.iter().filter(|p| !p.infinity).count(),
+                )
+            }
         };
-        assert_eq!(len, n, "{q:?}");
+        assert_eq!(want.len(), n * stride, "{q:?}");
         for run in [1, 7, 1000, n] {
             let mut bytes = Vec::new();
             let mut live = 0;
@@ -377,28 +410,7 @@ fn streamed_matches(pk: &GnarkProvingKey, dump: &GnarkDump) {
                 bytes.extend_from_slice(&out);
                 at += m;
             }
-            let mut want_live = 0;
-            for (i, b) in bytes.chunks_exact(stride).enumerate() {
-                let infinity = if q == Query::G2B {
-                    let p = binfile::g2(b).unwrap();
-                    assert_eq!(p, pk.b_g2[i], "{q:?} point {i}");
-                    p.infinity
-                } else {
-                    let want = match q {
-                        Query::G1A => pk.a[i],
-                        Query::G1B => pk.b_g1[i],
-                        Query::G1Z => pk.z[i],
-                        _ => pk.k[i],
-                    };
-                    assert_eq!(binfile::g1(b).unwrap(), want, "{q:?} point {i}");
-                    want.infinity
-                };
-                if infinity {
-                    assert!(b.iter().all(|&v| v == 0), "{q:?} point {i}");
-                } else {
-                    want_live += 1;
-                }
-            }
+            assert!(bytes == want, "{q:?} run {run}");
             assert_eq!(live, want_live, "{q:?} run {run}");
             dump.check_not_all_infinity(q, live).unwrap();
         }
@@ -668,6 +680,75 @@ mod bls12_381 {
         b[g2b..g2b + 192].copy_from_slice(&mont::<4>(&[p2.x.c0, p2.x.c1, p2.y.c0, p2.y.c1]));
         let err = Pk::from_bytes(&b).err().unwrap().to_string();
         assert!(err.contains("G2.B") && err.contains("subgroup"), "{err}");
+    }
+
+    /// The streamed reader on BLS12-381 gives what `read_dump` expands, byte for byte, in
+    /// runs across block boundaries.
+    #[test]
+    fn a_streamed_dump_reads_what_read_dump_decodes() {
+        let pk = Pk::read_dump(&toy("pk.dump")).unwrap();
+        for block in [1 << 14, 1000, 1] {
+            streamed_matches(
+                &pk,
+                &GnarkDumpOf::<Bls12_381>::open_blocked(&toy("pk.dump"), block).unwrap(),
+            );
+        }
+        let vk = Vk::read(&toy("vk.bin")).unwrap();
+        let key = GnarkDumpOf::<Bls12_381>::open(&toy("pk.dump"))
+            .unwrap()
+            .proving_key(&vk)
+            .unwrap();
+        let full = pk.into_proving_key(&vk).unwrap();
+        assert_eq!(
+            (key.n_vars, key.n_public, key.domain_size, key.h_basis),
+            (full.n_vars, full.n_public, full.domain_size, full.h_basis)
+        );
+        assert_eq!((key.alpha_g1, key.delta_g2), (full.alpha_g1, full.delta_g2));
+    }
+
+    /// A query point on the curve but outside the subgroup is refused by the streamed read
+    /// that covers it, at its index, and by no other.
+    #[test]
+    fn a_streamed_off_subgroup_point_is_refused() {
+        let (p1, p2) = off_subgroup();
+        let h = Pk::read_dump(&toy("pk.dump")).unwrap().header;
+        let file = bytes("pk.dump");
+        let g1k = after_flags(&file) + 4 + 8 + 96 * (h.g1_a + h.g1_b + h.g1_z) + 3 * 8;
+        let g2b = g1k + 96 * h.g1_k + 8;
+        let dir =
+            std::env::temp_dir().join(format!("snarkrs-gnark-bls-dump-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (q, part, at, point) in [
+            (Query::G1K, "G1.K", g1k + 96 * 5, mont::<2>(&[p1.x, p1.y])),
+            (
+                Query::G2B,
+                "G2.B",
+                g2b + 192 * 5,
+                mont::<4>(&[p2.x.c0, p2.x.c1, p2.y.c0, p2.y.c1]),
+            ),
+        ] {
+            let mut b = file.clone();
+            b[at..at + point.len()].copy_from_slice(&point);
+            let path = dir.join("pk.dump");
+            std::fs::write(&path, &b).unwrap();
+            let dump = GnarkDumpOf::<Bls12_381>::open(&path).unwrap();
+            let stride = q.stride_of::<Bls12_381>();
+            let mut out = vec![0u8; dump.len(q) * stride];
+            let err = dump.read_points(q, 0, &mut out).unwrap_err().to_string();
+            assert!(
+                err.contains(part) && err.contains("point 5 ") && err.contains("subgroup"),
+                "{q:?}: {err}"
+            );
+            if q == Query::G1K {
+                // A run too short for the batched check tests the point by itself.
+                let err = dump.read_points(q, 5, &mut out[..stride]).unwrap_err();
+                assert!(err.to_string().contains("subgroup"), "{err}");
+                dump.read_points(q, 6, &mut out[..stride]).unwrap();
+            }
+            let mut out = vec![0u8; dump.len(Query::G1A) * 96];
+            dump.read_points(Query::G1A, 0, &mut out).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A dump whose domain generator is snarkjs' root of the same size, not gnark's.
