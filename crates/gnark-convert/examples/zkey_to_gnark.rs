@@ -6,34 +6,48 @@
 //!     <circuit.zkey> <out dir> [<circuit.wtns>]
 //! ```
 //!
+//! The curve is the zkey's, BN254 or BLS12-381, read from its header as snarkjs reads it.
 //! Writes `<out dir>/pk.dump`, `<out dir>/vk.bin` and, with a `.wtns`, `<out dir>/witness.bin`,
 //! which `cargo run --release -p snarkrs-gnark --example prove -- <out dir>/pk.dump
-//! <out dir>/vk.bin <out dir>/witness.bin <proof dir>` proves. gnark's own prover needs a
-//! gnark R1CS of the circuit as well, which this does not write.
+//! <out dir>/vk.bin <out dir>/witness.bin <proof dir>` proves on BN254. gnark's own prover
+//! needs a gnark R1CS of the circuit as well, which this does not write.
 
-use snarkrs_ceremony::CpuGroupFft;
-use snarkrs_formats::wtns::Witness;
-use snarkrs_formats::ProvingKey;
+use snarkrs_field::bls12_381::Bls12_381;
+use snarkrs_field::{Bn254, CurveId};
+use snarkrs_formats::probe::zkey_curve;
+use snarkrs_formats::wtns::WitnessOf;
+use snarkrs_formats::ProvingKeyOf;
 use snarkrs_gnark_convert::proof::gnark_vk;
-use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
-use snarkrs_gnark_convert::zkey_rows;
-use snarkrs_gnark_solver::Solution;
+use snarkrs_gnark_convert::to_gnark::{gnark_keys_of, write_dump_of};
+use snarkrs_gnark_convert::{gnark_rows, ConvertCurve};
+use snarkrs_gnark_solver::SolutionOf;
 use std::io::BufWriter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    let (zkey_path, out, wtns) = match &args[..] {
+    let (zkey, out, wtns) = match &args[..] {
         [zkey, out] => (zkey, out, None),
-        [zkey, out, wtns] => (zkey, out, Some(wtns)),
+        [zkey, out, wtns] => (zkey, out, Some(wtns.as_path())),
         _ => return Err("usage: zkey_to_gnark <circuit.zkey> <out dir> [<circuit.wtns>]".into()),
     };
+    match zkey_curve(zkey)? {
+        CurveId::Bn254 => run::<Bn254>(zkey, out, wtns),
+        CurveId::Bls12_381 => run::<Bls12_381>(zkey, out, wtns),
+    }
+}
 
+fn run<C: ConvertCurve>(
+    zkey_path: &Path,
+    out: &Path,
+    wtns: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
-    let zkey = ProvingKey::load(zkey_path)?;
+    let zkey = ProvingKeyOf::<C>::load(zkey_path)?;
     println!(
-        "zkey loaded in {:.2} s: {} wires, domain {}",
+        "{} zkey loaded in {:.2} s: {} wires, domain {}",
+        C::ID.display_name(),
         secs(t),
         zkey.n_vars,
         zkey.domain_size
@@ -41,20 +55,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(out)?;
 
     if let Some(wtns) = wtns {
-        let w = Witness::load(wtns)?.0;
-        let [a, b] = zkey_rows(&zkey, &w);
-        let solution = Solution { w, a, b };
+        let w = WitnessOf::<C>::load(wtns)?.0;
+        // In gnark's row order, which on BLS12-381 is not the zkey's.
+        let [a, b] = gnark_rows(&zkey, &w)?;
+        let solution = SolutionOf { w, a, b };
         solution.write_dump(BufWriter::new(std::fs::File::create(
             out.join("witness.bin"),
         )?))?;
     }
 
     let t = Instant::now();
-    let (pk, vk) = gnark_keys(&zkey, &CpuGroupFft)?;
+    let (pk, vk) = gnark_keys_of(&zkey, C::cpu_group_fft())?;
     drop(zkey);
     println!("converted in {:.2} s", secs(t));
     let t = Instant::now();
-    write_dump(
+    write_dump_of(
         &pk,
         BufWriter::new(std::fs::File::create(out.join("pk.dump"))?),
     )?;
