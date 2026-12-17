@@ -60,7 +60,9 @@ mod common;
 #[path = "gpulock/mod.rs"]
 mod gpulock;
 
-use common::{fill, general_scalars, read_bytes, read_words, storage_words, SENTINEL};
+use common::{
+    fill, general_count, general_scalars, read_bytes, read_words, storage_words, SENTINEL,
+};
 
 // ---------------------------------------------------------------------------
 // Device, built once for the binary
@@ -1044,6 +1046,118 @@ fn walk_g1(n: usize, rng: &mut impl Rng) -> Vec<G1Affine> {
     G1Projective::normalize_batch(&proj)
 }
 
+/// The ranges `MsmBatch::run` cuts a G1 MSM over `scalars` into at width `c` on the Floor:
+/// the largest power of two whose sub-MSM fits every storage binding, its bases included.
+/// One range wherever a single plan fits.
+///
+/// `run_msm_words!` allocates its plan whole, so a shape over a binding stopped it at
+/// `DigitBuffers::new`: m = 393,216 at c = 5 wants a 160 MB entry array against the
+/// 128 MiB binding, and every width below 16 is over it from 2^20.
+fn floor_pieces_g1(scalars: &[Fr], c: u32) -> Vec<std::ops::Range<usize>> {
+    let limit = floor().granted_limits().max_storage_buffer_binding_size;
+    let fits = |r: &std::ops::Range<usize>| {
+        let s = &scalars[r.clone()];
+        let n = s.len() as u32;
+        let dplan = DigitPlan::with_c(n, 0, Some(general_count(s)), c).expect("digit plan");
+        let pplan = g1().plan_points(&dplan, 0).expect("point plan");
+        dplan.largest_binding() <= limit
+            && pplan.largest_binding(&dplan, wgsl::G1) <= limit
+            && u64::from(n) * wgsl::G1.base_bytes <= limit
+    };
+    let mut cap = scalars.len().next_power_of_two();
+    loop {
+        let cuts: Vec<_> = (0..scalars.len())
+            .step_by(cap)
+            .map(|lo| lo..(lo + cap).min(scalars.len()))
+            .collect();
+        if cuts.iter().all(fits) {
+            return cuts;
+        }
+        assert!(
+            cap > 1,
+            "c = {c}: no sub-MSM fits the Floor, down to one scalar"
+        );
+        cap /= 2;
+    }
+}
+
+/// A G1 MSM at width `c` over [`floor_pieces_g1`], each piece one `run_msm_words!` and the
+/// pieces summed on the host, as `MsmBatch::run` sums them. The time is the pieces'
+/// submissions added up, where a proof encodes them into one, so a cut shape reads a
+/// submission's fixed cost high per extra piece. Returns the sum, that time and the pieces.
+fn run_g1_pieces(words: &[u32], scalars: &[Fr], c: u32) -> (G1Projective, f64, usize) {
+    let cuts = floor_pieces_g1(scalars, c);
+    let mut sum = G1Projective::zero();
+    let mut gpu_ms = 0.0;
+    for r in &cuts {
+        let (sw, general) = pack_scalars(&scalars[r.clone()]);
+        let run = run_msm_words!(
+            digits(),
+            g1(),
+            wgsl::G1,
+            &words[r.start * 16..r.end * 16],
+            &sw,
+            general,
+            r.len() as u32,
+            Some(c),
+            0,
+            None
+        );
+        sum += run.result;
+        gpu_ms += run.gpu_ms;
+    }
+    (sum, gpu_ms, cuts.len())
+}
+
+/// Medians over `rounds` interleaved rounds (a warm-up round first) of [`run_g1_pieces`] at
+/// each of `widths`, as `(c, median ms, pieces)`. Every run is checked against `want`.
+fn sweep_g1(
+    words: &[u32],
+    scalars: &[Fr],
+    widths: &[u32],
+    rounds: usize,
+    want: G1Projective,
+) -> Vec<(u32, f64, usize)> {
+    let mut samples: Vec<Vec<f64>> = vec![Vec::new(); widths.len()];
+    let mut pieces = vec![0usize; widths.len()];
+    for round in 0..=rounds {
+        for (i, &c) in widths.iter().enumerate() {
+            let (sum, ms, k) = run_g1_pieces(words, scalars, c);
+            assert_eq!(
+                sum,
+                want,
+                "m = {}, c = {c}: the device MSM disagrees with the CPU",
+                scalars.len()
+            );
+            pieces[i] = k;
+            if round > 0 {
+                samples[i].push(ms);
+            }
+        }
+    }
+    widths
+        .iter()
+        .zip(samples)
+        .zip(pieces)
+        .map(|((&c, mut ts), k)| {
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med = if rounds.is_multiple_of(2) {
+                (ts[rounds / 2 - 1] + ts[rounds / 2]) / 2.0
+            } else {
+                ts[rounds / 2]
+            };
+            (c, med, k)
+        })
+        .collect()
+}
+
+/// The CPU answer the sweeps check every width against: `snarkrs_msm` and not
+/// [`naive_g1`], which at 2^22 terms would take longer than the sweep.
+fn cpu_g1(bases: &[G1Affine], scalars: &[Fr]) -> G1Projective {
+    use snarkrs_msm::{CpuMsm, MsmBackend};
+    CpuMsm::new().msm_g1(bases, scalars)
+}
+
 // ---------------------------------------------------------------------------
 // 7. The window width the cost model picks
 // ---------------------------------------------------------------------------
@@ -1086,37 +1200,13 @@ fn the_window_width_the_cost_model_picks_is_within_ten_percent_of_the_measured_b
         let bases = walk_g1(m, &mut rng);
         let words = g1_words(&bases);
         let scalars = general_scalars(m, &mut rng);
-        let (sw, general) = pack_scalars(&scalars);
         let picked = snarkrs_wgpu::window_size(m);
         let mut line = String::new();
         let mut best = (f64::MAX, 0u32);
         let mut at_pick = f64::MAX;
-        const ROUNDS: usize = 6;
-        let widths = 8u32..=14;
-        let mut samples: Vec<Vec<f64>> = vec![Vec::new(); widths.clone().count()];
-        for round in 0..=ROUNDS {
-            for (c, ts) in widths.clone().zip(&mut samples) {
-                let run = run_msm_words!(
-                    digits(),
-                    g1(),
-                    wgsl::G1,
-                    &words,
-                    &sw,
-                    general,
-                    m as u32,
-                    Some(c),
-                    0,
-                    None
-                );
-                let _ = std::hint::black_box(run.result);
-                if round > 0 {
-                    ts.push(run.gpu_ms);
-                }
-            }
-        }
-        for (c, mut ts) in widths.zip(samples) {
-            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let med = (ts[ROUNDS / 2 - 1] + ts[ROUNDS / 2]) / 2.0;
+        let widths: Vec<u32> = (8..=14).collect();
+        let want = cpu_g1(&bases, &scalars);
+        for (c, med, _) in sweep_g1(&words, &scalars, &widths, 6, want) {
             line.push_str(&format!("  c={c} {med:.1}"));
             if med < best.0 {
                 best = (med, c);
@@ -1136,6 +1226,69 @@ fn the_window_width_the_cost_model_picks_is_within_ten_percent_of_the_measured_b
             100.0 * (at_pick / best.0 - 1.0),
             best.1,
             best.0
+        );
+    }
+}
+
+/// The same sweep at any size and width, cut into the Floor's pieces where one plan does
+/// not fit, for retuning `window_size_for`. A probe, not a check: it asserts only that every
+/// run equals the CPU's answer, and prints each width's median beside the model's pick.
+///
+/// `G16_WGPU_SWEEP_M` (comma-separated sizes, default 2^12 to 2^22 by powers of two),
+/// `G16_WGPU_SWEEP_C` (`lo-hi`, default 5-16), `G16_WGPU_SWEEP_ROUNDS` (default 7).
+#[test]
+#[ignore = "a timing probe for retuning the window model; run it on a quiet machine"]
+fn sweep_the_window_width() {
+    let _one = exclusive();
+    let _gpu = gpulock::exclusive_gpu();
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let sizes: Vec<usize> = env("G16_WGPU_SWEEP_M").map_or_else(
+        || (12..=22).map(|k| 1usize << k).collect(),
+        |v| {
+            v.split(',')
+                .map(|x| x.trim().parse().expect("a size"))
+                .collect()
+        },
+    );
+    let widths: Vec<u32> = env("G16_WGPU_SWEEP_C").map_or_else(
+        || (5..=16).collect(),
+        |v| {
+            let (lo, hi) = v.split_once('-').expect("lo-hi");
+            (lo.parse().expect("lo")..=hi.parse().expect("hi")).collect()
+        },
+    );
+    let rounds: usize = env("G16_WGPU_SWEEP_ROUNDS").map_or(7, |v| v.parse().expect("rounds"));
+    let mut rng = test_rng();
+    for m in sizes {
+        let bases = walk_g1(m, &mut rng);
+        let words = g1_words(&bases);
+        let scalars = general_scalars(m, &mut rng);
+        let want = cpu_g1(&bases, &scalars);
+        let picked = snarkrs_wgpu::window_size(m);
+        let row = sweep_g1(&words, &scalars, &widths, rounds, want);
+        let best = row
+            .iter()
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .expect("a width");
+        let mut line = String::new();
+        for (c, med, k) in &row {
+            let star = if *c == picked { "*" } else { "" };
+            let cut = if *k > 1 {
+                format!("/{k}")
+            } else {
+                String::new()
+            };
+            line.push_str(&format!("  c={c}{star} {med:.1}{cut}"));
+        }
+        let at_pick = row.iter().find(|r| r.0 == picked).map(|r| r.1);
+        println!(
+            "m={m} pick c={picked} {} best c={} {:.1} ms |{line}",
+            at_pick.map_or("unswept".to_string(), |t| format!(
+                "{t:.1} ms (+{:.1}%)",
+                100.0 * (t / best.1 - 1.0)
+            )),
+            best.0,
+            best.1
         );
     }
 }
