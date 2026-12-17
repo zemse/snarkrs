@@ -5,6 +5,7 @@
 //! under the trace's fixed blinders) equals `ArkCpuBackend`'s row for row; a randomly
 //! blinded proof verifies here and, with `SNARKJS` set to 0.7.6, in snarkjs. The same for
 //! `BlsCpuBackend::constant_work`, whose trace equals the variable backend's.
+//! `G16_BLS_ARTIFACTS` names another directory of artifacts.
 
 mod resources {
     include!(concat!(
@@ -23,8 +24,13 @@ use snarkrs_groth16::ark_cpu::ArkCpuBackend;
 use snarkrs_groth16::bls_cpu::{check_key, BlsCpuBackend};
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
 
+/// Every artifact under `G16_BLS_ARTIFACTS`, else the checkout's `bench/artifacts-bls12381`;
+/// `examples/bls_bit_heavy.rs` makes a bit-heavy one.
 fn artifacts(test: &str) -> Vec<(String, PathBuf)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts-bls12381");
+    let root = std::env::var_os("G16_BLS_ARTIFACTS").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts-bls12381"),
+        PathBuf::from,
+    );
     let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(&root)
         .map(|it| {
             it.flatten()
