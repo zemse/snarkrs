@@ -1248,6 +1248,11 @@ fn the_window_width_the_cost_model_picks_is_within_ten_percent_of_the_measured_b
 ///
 /// `G16_WGPU_SWEEP_M` (comma-separated sizes, default 2^12 to 2^22 by powers of two),
 /// `G16_WGPU_SWEEP_C` (`lo-hi`, default 5-16), `G16_WGPU_SWEEP_ROUNDS` (default 7).
+///
+/// The defaults at load 80 to 130 on the M2 Max: the pick was the best width at every size
+/// but 2^19, where 16 read 82.5 ms and 15 81.0. At 2^22, 16 ran 620.6 ms in 4 pieces, 15
+/// 711.4 and 13 737.1 in 8, and 11 3415.7: widths whose top window keeps two or three bits
+/// stay 1.5 to 4 times their neighbours at every size, as the test above explains.
 #[test]
 #[ignore = "a timing probe for retuning the window model; run it on a quiet machine"]
 fn sweep_the_window_width() {
