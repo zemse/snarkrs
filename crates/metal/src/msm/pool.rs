@@ -57,9 +57,7 @@ impl Pool {
         // here, outside the lock, rather than on `take`, so what sits in the pool between
         // proofs is zeros. A zeroed page stays resident, so the first-touch cost the pool
         // exists to avoid is not paid again.
-        for b in &bufs {
-            crate::alloc::scrub(b);
-        }
+        crate::alloc::scrub_on_device(&bufs.iter().collect::<Vec<_>>());
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         free.extend(bufs);
         // Unbounded reuse would keep every shape any circuit ever asked for. This is a

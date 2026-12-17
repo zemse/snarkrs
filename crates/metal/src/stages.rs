@@ -1210,9 +1210,7 @@ impl Drop for HHandle {
             // The witness, its three domain images (and H's digit entries, if they were
             // lent) and H. The handle is only dropped once the MSMs that
             // read `h` have completed.
-            for b in [&s.witness, &s.vectors, &s.h_std] {
-                crate::alloc::scrub(b);
-            }
+            crate::alloc::scrub_on_device(&[&s.witness, &s.vectors, &s.h_std]);
             // One scratch set per proof in flight is all the pool is for. Uncapped, a burst
             // of concurrent proofs left that many full sets (six domain vectors' worth
             // each) resident for the life of the circuit.

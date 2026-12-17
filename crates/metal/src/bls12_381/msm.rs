@@ -475,9 +475,7 @@ impl Pool {
     /// Back into the pool, zeroed: each held witness digits, buckets or partial sums.
     pub(crate) fn give(&self, bufs: impl IntoIterator<Item = Buffer>) {
         let bufs: Vec<Buffer> = bufs.into_iter().collect();
-        for b in &bufs {
-            crate::alloc::scrub(b);
-        }
+        crate::alloc::scrub_on_device(&bufs.iter().collect::<Vec<_>>());
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         free.extend(bufs);
         if free.len() > 48 {

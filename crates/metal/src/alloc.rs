@@ -20,11 +20,16 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Mutex;
 
-use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
+use objc2_foundation::NSRange;
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLDevice, MTLResource, MTLResourceOptions,
+};
 use snarkrs_groth16::ProveError;
 
-use crate::mtl::{Buffer, DeviceRef};
+use crate::mtl::{Buffer, CommandQueue, CommandQueueRef, Device, DeviceRef};
 
 /// The product of `factors`, the byte count of a buffer of that shape. One that does not
 /// fit in a `usize` is refused with the error an oversized request gets.
@@ -86,6 +91,67 @@ pub(crate) fn scrub(buf: &Buffer) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
+/// [`scrub`] on the device: one blit fill per buffer in one command buffer, waited on
+/// before this returns, so no buffer goes back to a pool or is freed holding what it held.
+///
+/// A host write to a page the GPU wrote maps that page into the process, so the CPU scrub
+/// of a keccak_2048 proof's scratch grew RSS by about 270 MB at an unchanged footprint; a
+/// fill leaves the pages where they are. Should the fill not complete, each buffer is
+/// zeroed from the host instead, and the queue is replaced, since a queue that refused one
+/// submission may refuse every later one. Same caller guarantee as [`scrub`].
+pub(crate) fn scrub_on_device(bufs: &[&Buffer]) {
+    let Some(first) = bufs.first() else { return };
+    if !fill_zero(&first.device(), bufs) {
+        for b in bufs {
+            scrub(b);
+        }
+    }
+}
+
+/// The queue the fills go on, one per device, made on first use.
+static SCRUB_QUEUE: Mutex<Option<(Device, CommandQueue)>> = Mutex::new(None);
+
+/// Whether a fill of every buffer in `bufs` completed.
+fn fill_zero(device: &Device, bufs: &[&Buffer]) -> bool {
+    #[cfg(test)]
+    if tests::FILL_FAILS.with(|f| f.get()) {
+        return false;
+    }
+    let queue = {
+        let mut slot = SCRUB_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        match &*slot {
+            Some((d, q)) if core::ptr::eq::<DeviceRef>(&**d, &**device) => q.clone(),
+            _ => {
+                let Some(q) = crate::mtl::command_queue(device) else {
+                    return false;
+                };
+                *slot = Some((device.clone(), q.clone()));
+                q
+            }
+        }
+    };
+    let Some(cb) = queue.commandBuffer() else {
+        return false;
+    };
+    let Some(enc) = cb.blitCommandEncoder() else {
+        return false;
+    };
+    for b in bufs {
+        enc.fillBuffer_range_value(b, NSRange::new(0, b.length()), 0);
+    }
+    enc.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    if cb.status() == MTLCommandBufferStatus::Completed {
+        return true;
+    }
+    let mut slot = SCRUB_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(&*slot, Some((_, q)) if core::ptr::eq::<CommandQueueRef>(&**q, &*queue)) {
+        *slot = None;
+    }
+    false
+}
+
 fn fits(device: &DeviceRef, bytes: usize) -> Result<(), ProveError> {
     let max = device.maxBufferLength();
     if bytes > max {
@@ -110,6 +176,54 @@ fn checked(buf: Option<Buffer>, bytes: usize) -> Result<Buffer, ProveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Set, [`fill_zero`] reports a fill that did not complete, without submitting it.
+        pub(super) static FILL_FAILS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
+    fn filled(device: &DeviceRef, bytes: usize) -> Buffer {
+        let buf = shared(device, bytes).unwrap();
+        // SAFETY: a fresh shared buffer of `bytes`, which no command buffer holds.
+        unsafe { core::ptr::write_bytes(buf.contents().cast::<u8>().as_ptr(), 0xa5, bytes) };
+        buf
+    }
+
+    fn zeroed(buf: &Buffer) -> bool {
+        // SAFETY: a shared buffer no command buffer holds, `length` bytes long.
+        let got = unsafe {
+            core::slice::from_raw_parts(buf.contents().cast::<u8>().as_ptr(), buf.length())
+        };
+        got.iter().all(|&b| b == 0)
+    }
+
+    /// Every byte of every buffer, an odd length and one past 2^20 among them, whether the
+    /// fill completes or the host takes over.
+    #[test]
+    fn a_device_scrub_zeroes_every_buffer() {
+        let device = crate::mtl::system_default().expect("no Metal device");
+        for fails in [false, true] {
+            FILL_FAILS.with(|f| f.set(fails));
+            let bufs: Vec<Buffer> = [4usize, 4099, (1 << 20) + 12]
+                .iter()
+                .map(|&n| filled(&device, n))
+                .collect();
+            assert_eq!(fill_zero(&device, &bufs.iter().collect::<Vec<_>>()), !fails);
+            for b in &bufs {
+                assert_eq!(zeroed(b), !fails, "{} bytes, fill alone", b.length());
+            }
+            let bufs: Vec<Buffer> = [4usize, 4099, (1 << 20) + 12]
+                .iter()
+                .map(|&n| filled(&device, n))
+                .collect();
+            scrub_on_device(&bufs.iter().collect::<Vec<_>>());
+            for b in &bufs {
+                assert!(zeroed(b), "{} bytes, fill fails: {fails}", b.length());
+            }
+        }
+        FILL_FAILS.with(|f| f.set(false));
+        scrub_on_device(&[]);
+    }
 
     #[test]
     fn a_request_over_max_buffer_length_is_refused() {

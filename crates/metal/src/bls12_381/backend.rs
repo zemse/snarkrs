@@ -208,7 +208,7 @@ struct ProofScratch {
 impl ProofScratch {
     /// Every buffer that held the witness or anything derived from it, zeroed.
     fn scrub(&self) {
-        for b in [
+        crate::alloc::scrub_on_device(&[
             &self.wit_mont,
             &self.wit_std,
             &self.vectors,
@@ -217,9 +217,7 @@ impl ProofScratch {
             &self.ones,
             &self.members,
             &self.values,
-        ] {
-            crate::alloc::scrub(b);
-        }
+        ]);
     }
 }
 
