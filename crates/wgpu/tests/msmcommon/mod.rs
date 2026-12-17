@@ -207,6 +207,37 @@ pub fn argmin(xs: &[f64]) -> usize {
         .0
 }
 
+/// A sweep row from `time`, measured again while `ok` refuses it, up to `attempts` times in
+/// all, keeping the attempt whose cell `shipped` sits closest to the row's best.
+///
+/// The GPU lock keeps out other timing tests and nothing else, so a spell of load from
+/// another process can land on the shipped cell of one attempt. A size that is really
+/// stale is slow on every attempt, and the bound is still asserted on the best of them.
+pub fn retimed(
+    shipped: usize,
+    attempts: u32,
+    ok: impl Fn(&[f64]) -> bool,
+    mut time: impl FnMut() -> Vec<f64>,
+) -> Vec<f64> {
+    let regret = |row: &[f64]| row[shipped] / row[argmin(row)];
+    let mut row = time();
+    for attempt in 2..=attempts {
+        if ok(&row) {
+            break;
+        }
+        println!(
+            "attempt {attempt} of {attempts}: the shipped cell is {:+.1}% over the row's best; \
+             re-measuring",
+            (regret(&row) - 1.0) * 100.0
+        );
+        let again = time();
+        if regret(&again) < regret(&row) {
+            row = again;
+        }
+    }
+    row
+}
+
 /// Serialises the timing tests in one binary against each other and against the heavy
 /// correctness ones.
 ///

@@ -802,54 +802,78 @@ fn the_design_picked_the_workgroup_size_that_wins() {
     // is proving at 2^16. That is why the hard bar is retried rather than trusted first
     // time: contention inflates one size and not another, and the ratio it produces is
     // fiction. A real regression reproduces on every attempt, noise does not.
+    //
+    // Each artifact is judged on its closest attempt, so a spell that lands on one artifact
+    // in the first attempt and another in the second fails nothing, while a size that is
+    // wrong for an artifact is wrong on all three of its attempts.
     let _gpu_timing = gpulock::exclusive_gpu();
-    let mut worst = f64::INFINITY;
-    let mut at = String::new();
-    let mut judged_any = 0usize;
+    // artifact -> (shipped over best, microseconds over best) of its closest attempt
+    let mut closest: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
+    let fails = |&(ratio, over): &(f64, f64)| ratio > 1.5 && over >= OVER_US;
     for attempt in 1..=3 {
-        let (ratio, name, judged) = sweep_once();
-        if judged == 0 {
+        let judged = sweep_once();
+        if judged.is_empty() {
             return;
         }
-        judged_any = judged;
-        if ratio < worst {
-            worst = ratio;
-            at = name;
+        for (name, ratio, over) in judged {
+            let e = closest.entry(name).or_insert((ratio, over));
+            if ratio < e.0 {
+                *e = (ratio, over);
+            }
         }
-        if worst <= 1.5 {
+        let bad: Vec<_> = closest.iter().filter(|(_, r)| fails(r)).collect();
+        if bad.is_empty() {
             break;
         }
         println!(
-            "attempt {attempt}: worst ratio {:.2}x is over the 1.5x bar; re-measuring, \
+            "attempt {attempt}: {} over the 1.5x bar by {OVER_US} us or more; re-measuring, \
              because contention from an unlocked sibling binary looks exactly like this",
-            worst
+            bad.iter()
+                .map(|(n, (r, o))| format!("{n} {r:.2}x (+{o:.0} us)"))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
-    assert!(
-        worst <= 1.5,
-        "workgroup {} is {:.0}% worse than the best size on {at}, reproduced over 3 \
-         measurements; change gen::gather::WORKGROUP and say so",
-        wgsl::WORKGROUP,
-        (worst - 1.0) * 100.0
-    );
+    let (at, &(worst, over)) = closest
+        .iter()
+        .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
+        .expect("an artifact");
+    for (name, r) in &closest {
+        assert!(
+            !fails(r),
+            "workgroup {} is {:.0}% ({:.0} us) worse than the best size on {name}, reproduced \
+             over 3 measurements; change gen::gather::WORKGROUP and say so",
+            wgsl::WORKGROUP,
+            (r.0 - 1.0) * 100.0,
+            r.1
+        );
+    }
     println!(
-        "worst case for the shipped size {} over {judged_any} artifacts: {:+.1}% on {at} \
-         (best of 3 measurements)",
+        "worst case for the shipped size {} over {} artifacts: {:+.1}% ({over:.0} us) on {at} \
+         (closest of up to 3 measurements)",
         wgsl::WORKGROUP,
+        closest.len(),
         (worst - 1.0) * 100.0
     );
 }
 
-/// One pass of the sweep. Returns the worst shipped-against-best ratio, where it happened,
-/// and how many artifacts produced a usable timing.
-fn sweep_once() -> (f64, String, usize) {
+/// Microseconds the shipped size must lose by, beside the 1.5x, before the sweep
+/// fails. Under 0.4 ms a gather is a sparse circuit's, and a spell of load is a multiple of
+/// it: at load 90 to 200, `railgun-01x01` (2^15, 20,154 wires) read 128 at 2.3x the best
+/// size on all three attempts of one run (55 to 124 us at 32, 133 to 236 at 128) and 1.07x
+/// on the next, and `tiny_mul` 15 us against 27.
+const OVER_US: f64 = 200.0;
+
+/// One pass of the sweep. Returns, for each artifact that produced a usable timing, its
+/// shipped-against-best ratio and the microseconds between the two.
+fn sweep_once() -> Vec<(String, f64, f64)> {
     let found = artifacts();
     assert!(!found.is_empty(), "no artifacts under bench/artifacts");
     const SIZES: [u32; 4] = [32, 64, 128, 256];
 
     let mut worst_ratio = 0.0f64;
     let mut worst_at = String::new();
-    let mut judged = 0usize;
+    let mut judged = Vec::new();
     for (name, dir) in &found {
         let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
         let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
@@ -894,7 +918,7 @@ fn sweep_once() -> (f64, String, usize) {
             worst_ratio = ratio;
             worst_at = name.clone();
         }
-        judged += 1;
+        judged.push((name.clone(), ratio, shipped - best.1));
         let table: Vec<String> = rows
             .iter()
             .map(|(wg, us)| format!("{wg}: {us:.0}"))
@@ -911,14 +935,15 @@ fn sweep_once() -> (f64, String, usize) {
         );
     }
 
-    if judged == 0 {
+    if judged.is_empty() {
         println!("every artifact's timing was discarded; run with --test-threads=1 to get a sweep");
-        return (0.0, String::new(), 0);
+        return judged;
     }
 
     // Two bars, because this is a timing test inside a binary of other GPU tests.
     //
-    // The hard one is 1.5x, which catches a workgroup size that is catastrophically wrong.
+    // The hard one is 1.5x and `OVER_US`, which catches a workgroup size that is
+    // catastrophically wrong.
     // It is deliberately loose: `cargo test` runs this file's tests in parallel by default,
     // so the sweep contends with the artifact test for the same GPU and the numbers inflate
     // unevenly. A 15% bar here fails perhaps one run in three for no reason, and a flaky
@@ -937,5 +962,5 @@ fn sweep_once() -> (f64, String, usize) {
             (worst_ratio - 1.0) * 100.0
         );
     }
-    (worst_ratio, worst_at, judged)
+    judged
 }
