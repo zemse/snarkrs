@@ -273,11 +273,14 @@ releases.
 
 ## What is not done
 
-- The counting walk still holds 12 B a signal while it runs: 3.2 GB at 2^28 signals.
-- `--check random` holds `r`, 32 B a signal, for all of setup, and its chunks (2^19 rows
-  of the combination under a limit, 2^20 points of the reduction always) beside it: 1.28 GB
-  live at power 25 whatever the limit. `r` is below 2^128, so 16 B a signal would hold it,
-  and a counter-mode draw would hold nothing; neither is done.
+- The exact check's counting walk still holds 12 B a signal while it runs: 3.2 GB at 2^28
+  signals. A `--check random` walk counts only the IC and C lists, 4 B a signal, since
+  `a295da13`.
+- `--check random` holds `r` for all of setup, and its chunks (2^19 rows of the combination
+  under a limit, 2^20 points of the reduction always) beside it: 1.28 GB live at power 25
+  whatever the limit, with `r` at 32 B a signal. `a295da13` holds it as `u128`, 16 B a
+  signal (`zkey verify r1cs --check random` on the 2^21 circuit at 128 MiB: 475 to 416 MB
+  peak); power 25 was not measured again. A counter-mode draw would hold nothing; not done.
 - `release_freed` is tied to this macOS's allocator. Nothing tells a run that it stopped
   working except the footprint. The in-RAM path keeps the default malloc's excess (setup
   5.10 GB against 4.74 live in the 12-09 note); `MallocLargeCache=0` removes it there.
@@ -285,7 +288,12 @@ releases.
   touched.
 - The out-of-core H check was measured at power 25 on BN254 only; BLS12-381 is covered by
   the tests at 2^14. `ptau verify` under a limit was measured at 2^20 and 2^18 only.
-- `zkey verify init` takes the H check's gate from the environment and has no entry point
-  that takes a `Spill`.
-- The CLI's help for `G16_CEREMONY_MEM` does not say that `ptau verify` and the H check
-  now take it.
+- Done since: `zkey verify init` has an entry point that takes a `Spill`,
+  `verify_from_init_spill_of` (`58d331f6`). The CLI reaches it through
+  `verify_from_init_with`, which passes `Spill::from_env`, so `G16_CEREMONY_MEM` and
+  `G16_CEREMONY_SPILL_DIR` limit it as they limit the r1cs form; `snarkjs_cli`'s
+  `zkvi_spills_under_g16_ceremony_mem` holds the binary to that at 1 MiB, with a key that
+  passes and one with two H points swapped.
+- Done since: the CLI's help names `G16_CEREMONY_MEM` and `G16_CEREMONY_SPILL_DIR` on
+  `ptau verify` and both `zkey verify` forms (`1c014064`) and on `groth16 setup`
+  (`330700a1`).
