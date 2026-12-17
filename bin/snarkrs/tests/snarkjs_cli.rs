@@ -326,6 +326,88 @@ fn a_ceremony_and_a_proof_run_on_snarkjs_lines() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `zkvi` under G16_CEREMONY_MEM=1, a MiB no H check fits beside its chunk, so its scalars
+/// go through a scratch file in G16_CEREMONY_SPILL_DIR: a directory that is not there is
+/// exit 1 where the same line with no limit passes, one that is there passes and is left
+/// empty, and a key with two H points swapped is exit 1 with the same words either way.
+#[test]
+fn zkvi_spills_under_g16_ceremony_mem() {
+    let Some(tiny) = tiny_mul() else {
+        resources::skip("zkvi_spills_under_g16_ceremony_mem: no tiny_mul");
+        return;
+    };
+    let dir = scratch("zkvi-spill");
+    let run = |line: &str| {
+        let o = snarkrs(&dir, line);
+        expect(&o, 0, line);
+    };
+    run("ptn bn128 4 pot_0000.ptau");
+    run("ptc pot_0000.ptau pot_0001.ptau -e=one -n=First");
+    run("powersoftau prepare phase2 pot_0001.ptau powersoftau.ptau");
+    std::fs::copy(tiny.join("circuit.r1cs"), dir.join("circuit.r1cs")).unwrap();
+    run("groth16 setup");
+    run("zkc circuit_0000.zkey circuit_final.zkey -e=phase2 -n=One");
+
+    // The H section's body, from the section table that follows the 12-byte file header.
+    let key = std::fs::read(dir.join("circuit_final.zkey")).unwrap();
+    let mut at = 12;
+    let h = loop {
+        let id = u32::from_le_bytes(key[at..at + 4].try_into().unwrap());
+        let len = u64::from_le_bytes(key[at + 4..at + 12].try_into().unwrap()) as usize;
+        if id == 9 {
+            break at + 12..at + 12 + len;
+        }
+        at += 12 + len;
+    };
+    let mut swapped = key.clone();
+    let (a, b) = (
+        &key[h.start..h.start + 64],
+        &key[h.start + 64..h.start + 128],
+    );
+    assert_ne!(a, b);
+    swapped[h.start..h.start + 64].copy_from_slice(b);
+    swapped[h.start + 64..h.start + 128].copy_from_slice(a);
+    std::fs::write(dir.join("swapped.zkey"), swapped).unwrap();
+
+    let spill = dir.join("spill");
+    let zkvi = |key: &str, mem: &str| {
+        let line = format!("zkvi circuit_0000.zkey powersoftau.ptau {key}");
+        let o = Command::new(env!("CARGO_BIN_EXE_snarkrs"))
+            .args(line.split_whitespace())
+            .current_dir(&dir)
+            .env("G16_CEREMONY_MEM", mem)
+            .env("G16_CEREMONY_SPILL_DIR", &spill)
+            .output()
+            .unwrap();
+        (line, o)
+    };
+    let (line, o) = zkvi("circuit_final.zkey", "off");
+    expect(&o, 0, &line);
+    let (line, o) = zkvi("circuit_final.zkey", "1");
+    expect(&o, 1, &line);
+    assert!(stderr(&o).starts_with("error: "), "{}", said(&o));
+
+    std::fs::create_dir(&spill).unwrap();
+    let (line, o) = zkvi("circuit_final.zkey", "1");
+    expect(&o, 0, &line);
+    assert!(stdout(&o).ends_with("ZKey Ok!\n"), "{}", said(&o));
+    assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 0);
+
+    let (line, in_ram) = zkvi("swapped.zkey", "off");
+    expect(&in_ram, 1, &line);
+    let (line, spilled) = zkvi("swapped.zkey", "1");
+    expect(&spilled, 1, &line);
+    assert!(
+        stderr(&spilled).starts_with("error: "),
+        "{}",
+        said(&spilled)
+    );
+    assert_eq!(stderr(&in_ram), stderr(&spilled));
+    assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 0);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `ptv` on a contribute-then-beacon chain with one thing broken: a byte of the beacon
 /// hash, a point in the tau*G1 section, or the first record's tau key. Each is exit 1 and
 /// an error line, and the untouched chain is exit 0. snarkjs, when it is here, agrees.
