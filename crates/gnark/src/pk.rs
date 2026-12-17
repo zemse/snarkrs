@@ -475,8 +475,10 @@ impl<C: GnarkCurve> GnarkDumpOf<C> {
     /// Points `start..start + out.len() / q.stride_of::<C>()` of `q`, re-expanded, written
     /// into `out` as the dump holds them, with every one checked as
     /// [`GnarkProvingKeyOf::read_dump`] checks it: on BLS12-381 the subgroup check is the
-    /// batched one, run over each piece of the run. Returns how many of them are not the identity, so a caller that reads a
-    /// whole query can refuse one that is all identity with [`Self::check_not_all_infinity`].
+    /// batched one over each piece of the run, point by point on a piece under
+    /// [`BATCHED_FROM`] points. Returns how many of them are not the identity, so a caller
+    /// that reads a whole query can refuse one that is all identity with
+    /// [`Self::check_not_all_infinity`].
     ///
     /// The pages of the dump this read are dropped from the process before it returns
     /// (`MADV_DONTNEED`, a no-op where it is unsupported): a stream through a 6 GB dump keeps

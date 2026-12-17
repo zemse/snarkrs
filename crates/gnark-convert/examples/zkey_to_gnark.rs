@@ -8,9 +8,9 @@
 //!
 //! The curve is the zkey's, BN254 or BLS12-381, read from its header as snarkjs reads it.
 //! Writes `<out dir>/pk.dump`, `<out dir>/vk.bin` and, with a `.wtns`, `<out dir>/witness.bin`,
-//! which `cargo run --release -p snarkrs-gnark --example prove -- <out dir>/pk.dump
-//! <out dir>/vk.bin <out dir>/witness.bin <proof dir>` proves on BN254. gnark's own prover
-//! needs a gnark R1CS of the circuit as well, which this does not write.
+//! which `cargo run --release -p snarkrs-gnark --example prove -- [--curve bls12381]
+//! <out dir>/pk.dump <out dir>/vk.bin <out dir>/witness.bin <proof dir>` proves. gnark's own
+//! prover needs a gnark R1CS of the circuit as well, which this does not write.
 
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
