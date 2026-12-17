@@ -47,7 +47,7 @@ fn r1cs(n_wires: u32, constraints: &[[Lc; 3]]) -> Vec<u8> {
     head.extend_from_slice(&32u32.to_le_bytes());
     head.extend_from_slice(&Fr::MODULUS.to_bytes_le());
     head.extend_from_slice(&n_wires.to_le_bytes());
-    // one public output, no public input, the values the private inputs
+    // one public output; no public or private inputs counted, the values are intermediates
     head.extend_from_slice(&1u32.to_le_bytes());
     head.extend_from_slice(&0u32.to_le_bytes());
     head.extend_from_slice(&0u32.to_le_bytes());
