@@ -11,11 +11,11 @@
 //! back on one queue: stages 0 to 4 (four command buffers), the witness MSMs, the H MSM
 //! and the ones sums, the accumulations cut into command buffers of about 10 ms. B in G2
 //! runs meanwhile on the CPU (grouped the same way, then `snarkrs_msm::bls12_381`'s GLV
-//! Pippenger), where it is the shorter side on the circuits measured; a share of it moves to
-//! the GPU when the CPU is the one waited on (see `steer`). A BLS G2 mixed addition is
-//! ~2.2x BN254's on this GPU, and G2's 384-byte XYZZ state is the shape that faults the M1
-//! on macOS 13 (`G16_BLS_METAL_G2=cpu` leaves G2 out of the library there). The host then
-//! adds a few hundred window partials and runs Horner.
+//! Pippenger), where it is the shorter side on the circuits measured; a share of it goes to
+//! the GPU only when one is pinned there or the steering is asked for (see `steer`). A BLS
+//! G2 mixed addition is ~2.2x BN254's on this GPU, and G2's 384-byte XYZZ state is the
+//! shape that faults the M1 on macOS 13 (`G16_BLS_METAL_G2=cpu` leaves G2 out of the
+//! library there). The host then adds a few hundred window partials and runs Horner.
 //!
 //! [`PreparedCircuit::compute_h`] and [`PreparedCircuit::msms`] are the same kernels in two
 //! submissions, so a trace's `msm_h_g1` and `msm_l_g1` are each their own MSM as the CPU
@@ -173,7 +173,7 @@ pub struct BlsMetalCircuit {
     b_g2_gpu: Option<Buffer>,
     /// Permille of stage 6's bases, from the top, the GPU takes; see [`Self::steer`].
     g2_share: AtomicU32,
-    /// Whether [`Self::pin_g2_share`] stopped the steering.
+    /// Whether the share stays put: until [`Self::pin_g2_share`] asks for the steering.
     g2_pinned: AtomicBool,
     pool: Arc<Mutex<Vec<ProofScratch>>>,
     /// [`Work::Constant`] under [`BlsMetalBackend::constant_work`], for stage 0 too.
@@ -233,10 +233,12 @@ fn initial_g2_share(gpu: bool) -> u32 {
         .map_or(G2_SHARE, |v| v.min(1000))
 }
 
-/// The GPU's starting share of stage 6, permille: none. On js_16x16_d32 (M2 Max) the
-/// CPU's grouped B-in-G2 took 72-90 ms against the GPU side's 124 ms, and the GPU's own G2
-/// costs about as much again as everything else it runs; the steering moves the share up
-/// from here on a circuit, or a machine, where the CPU side is the one waited on.
+/// The GPU's share of stage 6, permille: none, and pinned. On js_16x16_d32 (M2 Max) the
+/// CPU's grouped B-in-G2 takes 58 ms against the GPU side's 90, and a share of any size
+/// costs the GPU a G2 plan whole, 0.8 of everything else it runs (its side 53 to 98 ms on
+/// js_8x8_d32, 89 to 160 on js_16x16_d32). With 9 and then 12 busy threads beside it, where
+/// the CPU side is the one waited on, a steered share took 191 ms a proof against 161 pinned
+/// and 166 against 184 on the first, 166 against 167 and 236 against 176 on the second.
 const G2_SHARE: u32 = 0;
 
 /// Most scratch sets the pool keeps.
@@ -319,7 +321,7 @@ impl BlsMetalCircuit {
             b_g2,
             b_g2_host,
             g2_share: AtomicU32::new(initial_g2_share(b_g2_gpu.is_some())),
-            g2_pinned: AtomicBool::new(std::env::var_os("G16_BLS_METAL_G2_SHARE").is_some()),
+            g2_pinned: AtomicBool::new(true),
             b_g2_gpu,
             pool: Arc::new(Mutex::new(Vec::new())),
             work,
@@ -331,8 +333,8 @@ impl BlsMetalCircuit {
     }
 
     /// The GPU's share of stage 6, permille of the B query from the top: `Some` pins it
-    /// (0 is all CPU, 1000 all GPU), `None` lets the proofs steer it again. Ignored when the
-    /// library has no G2.
+    /// (0 is all CPU, 1000 all GPU), `None` lets the proofs steer it from where it is.
+    /// Ignored when the library has no G2.
     pub fn pin_g2_share(&self, permille: Option<u32>) {
         if let Some(p) = permille {
             self.g2_share.store(p.min(1000), Ordering::Relaxed);

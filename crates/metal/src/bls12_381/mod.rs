@@ -15,8 +15,8 @@
 //!   Horner. Scalars 0 and 1 never reach a bucket; repeated witness values are summed
 //!   first; every MSM over one witness plan shares its counting sort and its dispatches.
 //! - [`backend`]: `Backend` / `PreparedCircuit<Bls12_381>`. B in G2 is split: the CPU
-//!   (`snarkrs_msm::bls12_381`'s GLV Pippenger) takes the bases below a share the proofs
-//!   steer, the GPU the rest beside everything else.
+//!   (`snarkrs_msm::bls12_381`'s GLV Pippenger) takes the bases below a share, all of them
+//!   unless one is pinned or steered, the GPU the rest beside everything else.
 //! - [`ceremony`]: the ceremony's products (key scaling, setup's small slots) and its
 //!   inverse FFT over G1 and G2, GLV on the device, in a library of their own.
 
