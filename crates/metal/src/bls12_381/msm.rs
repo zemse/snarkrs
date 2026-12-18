@@ -66,9 +66,15 @@ const ONES_GROUPS: usize = 64;
 /// Threads of the prefix sum. Must equal `BLS_SCAN_TG`.
 const SCAN_TG: usize = 256;
 /// A G2 addition in G1 ones, for the command buffer budget. The chains in
-/// `metal/tests/bls12_381_field.rs` say 4 (41-45 M/s against 157-167), but in the
-/// accumulation 4 let G2 buffers run 22-25 ms against G1's 11, so 8.
+/// `metal/tests/bls12_381_field.rs` say 4 (41-45 M/s against 157-167); 8 is from when 4
+/// gave G2 buffers of 22-25 ms against G1's 11, half of each a piece of one slice that the
+/// accumulation no longer cuts, and is not measured again.
 const G2_WEIGHT: usize = 8;
+/// Budgets one piece of a G2 accumulation takes, in a buffer of its own. A G2 slice's chain
+/// of 64 is 11 ms however few slices run beside it: 2,048 slices of mixed additions take
+/// 11.8 ms, 4,096 14.1, 7,783 17.2 and 11,118 22.1. So 4, the ceremony's product buffers'
+/// 17 ms.
+const G2_PIECE: usize = 4;
 /// Mixed additions one command buffer may hold.
 pub(crate) const SPLIT_BUDGET: usize = 1 << 20;
 /// Most entries one dispatch of the accumulation takes: 12,288 slices of 64. The M2 Max
@@ -738,7 +744,11 @@ pub(crate) fn encode_plan(
         // the open buffer has no room for starts the next: one cut to the room left is a
         // short dispatch that still takes a slice's whole chain.
         let total = set.n * plan.n_windows * plan.slices;
-        let fit = ((2 * SPLIT_BUDGET / weight).min(PIECE) / plan.slice_len).max(1);
+        let budget = match b.group {
+            Group::G1 => SPLIT_BUDGET,
+            Group::G2 => G2_PIECE * SPLIT_BUDGET,
+        };
+        let fit = ((2 * budget / weight).min(PIECE) / plan.slice_len).max(1);
         let each = total.div_ceil(total.div_ceil(fit).max(1));
         let mut first = 0;
         while first < total {
@@ -771,6 +781,9 @@ pub(crate) fn encode_plan(
 
         if constant {
             encode_fold(gp, sub, plan, &p, set.n, weight, k, profile);
+            if b.group == Group::G2 {
+                sub.cut();
+            }
             let enc = sub.enc("bls msm reduce");
             enc.setComputePipelineState(&gp.reduce_constant);
             mtl::set_buffer(&enc, 0, &k.buckets, 0);
@@ -811,7 +824,8 @@ pub(crate) fn encode_plan(
             mtl::size(REDUCE_TG),
         );
 
-        if profile {
+        // A G2 reduction is its lanes' chains, 14 to 31 ms, and its merge 7 to 10.
+        if profile || b.group == Group::G2 {
             sub.cut();
         }
         let enc = sub.enc("bls msm reduce");
