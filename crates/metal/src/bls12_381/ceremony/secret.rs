@@ -130,8 +130,8 @@ pub(crate) trait SecGroup: CerGroup {
     /// A coordinate as the kernels write it.
     type Co: Copy + Default + Send + Sync + Reduced;
     fn co(c: &Self::Co) -> Self::F;
-    /// [`CerGroup::CPU_SHARE`] for the constant-time ladders on both sides, permille: what
-    /// a call goes by until it has measured its own, and the variable fixes.
+    /// [`CerGroup::SCALE_CPU_SHARE`] for the constant-time ladders on both sides, permille:
+    /// what a call goes by until it has measured its own, and the variable fixes.
     const SECRET_CPU_SHARE: usize;
     const SECRET_SHARE_VAR: &'static str;
     /// Dispatches a ladder is cut into, so that a command buffer of [`BUFFER_THREADS`] threads,
@@ -151,7 +151,7 @@ impl SecGroup for g1::Config {
     fn co(c: &PackedFq) -> RawFq {
         c.to_raw()
     }
-    const SECRET_CPU_SHARE: usize = 200;
+    const SECRET_CPU_SHARE: usize = 320;
     const SECRET_SHARE_VAR: &'static str = "G16_BLS_METAL_SECRET_CPU_SHARE_G1";
     const SECRET_PHASES: usize = 1;
     const SECRET_PHASES_VAR: &'static str = "G16_BLS_METAL_SECRET_PHASES_G1";
@@ -343,9 +343,10 @@ struct Queue<'a, G: SecGroup> {
     lo: usize,
     /// Under [`Share::Fixed`], the index the CPU stops at and the device starts from.
     fixed: Option<usize>,
-    /// Threads a command buffer holds, and the most a piece is.
+    /// Threads a command buffer holds, the most a piece is, and the pieces taken.
     per: usize,
     piece: usize,
+    pieces: usize,
     /// Threads of each side still taking points.
     cpu_live: usize,
     dev_live: usize,
@@ -381,6 +382,7 @@ impl<'a, G: SecGroup> Queue<'a, G> {
             },
             per,
             piece,
+            pieces: 0,
             cpu_live,
             dev_live,
             cpu_flight: 0,
@@ -458,9 +460,15 @@ impl<'a, G: SecGroup> Queue<'a, G> {
     }
 
     /// The device's next piece, from the back, and its index, or nothing when its part is
-    /// empty, which is this thread's leave to go.
+    /// empty, which is this thread's leave to go: at most half of its part, in whole
+    /// buffers, a slab's first piece one buffer and its second two, so that what it takes
+    /// before a slab has rates of its own is not the whole of a short one.
     fn back(&mut self) -> Option<(usize, &'a mut [Affine<G>])> {
-        let want = self.device_part().min(self.piece);
+        let part = self.device_part();
+        let want = (part.div_ceil(2 * self.per) * self.per)
+            .min(self.piece)
+            .min(self.per << self.pieces.min(16))
+            .min(part);
         if want == 0 {
             self.dev_live -= 1;
             return None;
@@ -468,6 +476,7 @@ impl<'a, G: SecGroup> Queue<'a, G> {
         let keep = self.rest.len() - want;
         let (rest, tail) = core::mem::take(&mut self.rest).split_at_mut(keep);
         self.rest = rest;
+        self.pieces += 1;
         self.dev_flight += want;
         Some((self.lo + keep, tail))
     }

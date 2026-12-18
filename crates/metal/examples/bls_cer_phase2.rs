@@ -56,7 +56,7 @@ mod imp {
     const PIECE_BUFFERS: usize = 4;
     const SECRET_THREADS: usize = 1 << 13;
     const SECRET_PIECE_BUFFERS: usize = 4;
-    const SECRET_SHARE_G1: usize = 200;
+    const SECRET_SHARE_G1: usize = 320;
     /// `contribute.rs`' points a pass over a rescaled section.
     const CHUNK_POINTS: usize = 1 << 18;
 
