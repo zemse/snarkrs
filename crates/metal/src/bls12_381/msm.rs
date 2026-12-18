@@ -23,7 +23,8 @@
 //!   are merged by a threadgroup each (`bls_msm_merge_fat_*`), 42 ms to 3 on js_16x16_d32.
 //! - **Command buffers.** The accumulation is split across command buffers of at most
 //!   [`SPLIT_BUDGET`] mixed additions, about 10 ms on the M2 Max, so macOS can preempt
-//!   between them (BN254's interactivity kills); every buffer is sealed.
+//!   between them (BN254's interactivity kills); every buffer is sealed. Its dispatches are
+//!   equal pieces of at most [`PIECE`] entries, the slices the device runs at once.
 
 use std::sync::Mutex;
 
@@ -70,6 +71,12 @@ const SCAN_TG: usize = 256;
 const G2_WEIGHT: usize = 8;
 /// Mixed additions one command buffer may hold.
 pub(crate) const SPLIT_BUDGET: usize = 1 << 20;
+/// Most entries one dispatch of the accumulation takes: 12,288 slices of 64. The M2 Max
+/// runs about 13,000 of those threads at once and the rest after them: 12,800 slices of H's
+/// mixed additions take 5.7 ms and 13,312 take 8.3, 25,600 take 11.2 and 26,624 take 13.5.
+/// By entries, as shorter slices lose by a cut at 12,288 threads (0.4 of 11.8 ms on
+/// js_1x1_d8's slices of 8, 1.1 of 54.4 on js_8x8_d32's witness slices of 32).
+const PIECE: usize = 12_288 * SLICE_LEN;
 /// Sentinel of an empty spill slot, `BLS_NO_ROW`.
 #[cfg(test)]
 const NO_ROW: u32 = u32::MAX;
@@ -405,11 +412,6 @@ impl<'a> Submit<'a> {
         self.spent += cost;
     }
 
-    /// Mixed additions the open buffer has room for before the budget.
-    fn room(&self) -> usize {
-        SPLIT_BUDGET.saturating_sub(self.spent)
-    }
-
     /// Commits what is open and waits on the buffers in order, refusing at the first that
     /// failed. The rest are still waited on, by `Drop`, before this returns, so nothing of
     /// this attempt is running when a retry encodes against the same scratch.
@@ -706,12 +708,12 @@ pub(crate) fn encode_plan(
         }
         let b = set.bases;
         let gp = pipes.group(b.group);
-        // A full addition is about 1.5 mixed ones, and so is a complete one.
+        // In half mixed additions: a full addition is about 1.5 mixed ones, and so is a
+        // complete one.
         let weight = match b.group {
             Group::G1 => 1,
             Group::G2 => G2_WEIGHT,
-        } * if b.xyzz || constant { 3 } else { 2 }
-            / 2;
+        } * if b.xyzz || constant { 3 } else { 2 };
         let segmented = if constant {
             assert!(!b.xyzz, "a constant-work plan over pre-summed bases");
             &gp.segmented_constant
@@ -725,20 +727,23 @@ pub(crate) fn encode_plan(
         p.n_acc = set.n as u32;
         p.base_stride = set.stride;
         let all_rows = set.n * rows;
-        sub.charge(weight * all_rows / 4);
+        sub.charge(weight * all_rows / 8);
         let enc = sub.enc("bls msm accumulate");
         enc.setComputePipelineState(&gp.clear);
         mtl::set_buffer(&enc, 0, &k.buckets, 0);
         set_params(&enc, 1, &p);
         crate::enc::dispatch_1d(&enc, &gp.clear, all_rows, 256);
 
-        // The accumulation, cut into pieces of at most a buffer's room of slices.
+        // The accumulation, in equal pieces of at most a buffer's budget of slices. A piece
+        // the open buffer has no room for starts the next: one cut to the room left is a
+        // short dispatch that still takes a slice's whole chain.
         let total = set.n * plan.n_windows * plan.slices;
+        let fit = ((2 * SPLIT_BUDGET / weight).min(PIECE) / plan.slice_len).max(1);
+        let each = total.div_ceil(total.div_ceil(fit).max(1));
         let mut first = 0;
         while first < total {
-            let fit = (sub.room() / (weight * plan.slice_len)).max(1);
-            let n = fit.min(total - first);
-            sub.charge(weight * n * plan.slice_len);
+            let n = each.min(total - first);
+            sub.charge(weight * n * plan.slice_len / 2);
             let enc = sub.enc("bls msm accumulate");
             p.seg_first = first as u32;
             enc.setComputePipelineState(segmented);
@@ -782,7 +787,7 @@ pub(crate) fn encode_plan(
         if profile {
             sub.cut();
         }
-        sub.charge(weight * 3 * all_rows);
+        sub.charge(weight * 3 * all_rows / 2);
         let enc = sub.enc("bls msm merge");
         enc.setComputePipelineState(&pipes.zero);
         mtl::set_buffer(&enc, 0, &k.fat_count, 0);
@@ -851,7 +856,7 @@ fn encode_fold(
         let last = level + 1 == levels.len();
         let f: [u32; 4] = [m_in as u32, groups as u32, FOLD_LEN as u32, last as u32];
         let threads = n * plan.n_windows * groups;
-        sub.charge(weight * threads * FOLD_LEN);
+        sub.charge(weight * threads * FOLD_LEN / 2);
         let enc = sub.enc("bls msm fold");
         enc.setComputePipelineState(&gp.fold);
         mtl::set_buffer(&enc, 0, src.0, 0);
