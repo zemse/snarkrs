@@ -21,7 +21,7 @@
 //! nonzero denominator). Beside them, what the IFMA ladder (`ifma::ladder`) makes of the
 //! same digits: its rounds (one inversion each), slope steps of eight lanes and how full
 //! they are, and its table rounds. The MSMs and subgroup checks print their plans as the
-//! code makes them for an 8-thread pool.
+//! code makes them for the pool the trace runs on.
 //!
 //! `phase2-counts` is the phase-2 part alone, in command order: setup's sections, `zkey
 //! contribute`'s constant-time ladders (`batch::scale_secret_in`, whose work is a function
@@ -37,6 +37,10 @@
 //!
 //! `subgroup POWER DIR [REPS]` times the batched subgroup check alone, on prefixes of the
 //! tauG1 and tauG2 Lagrange blocks of DIR's `pot_final.ptau` up to 2^POWER points.
+//!
+//! `intrinsics POWER [REPS]` times what phase 2 leans on beside the curve code: BLAKE2b
+//! through `Transcript` (csHash) and through the `blake2` crate over 2^POWER x 96 B, and
+//! ark's Fr batch inversion over 2^POWER elements, one thread and a 1024 a task on the pool.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -66,8 +70,11 @@ use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale};
 
 type C = Bls12_381;
 
-/// The pool every plan below is made for, the c7i.2xlarge's.
-const THREADS: usize = 8;
+/// The pool every plan below is made for: this machine's, as the code reads it
+/// (`RAYON_NUM_THREADS=8` gives the c7i.2xlarge's plans anywhere).
+fn threads() -> usize {
+    rayon::current_num_threads()
+}
 
 // ---------------------------------------------------------------------------
 // Ladder replay
@@ -447,7 +454,7 @@ fn fft<P: BatchCurve>(p: u32) -> Fft {
 fn radix2<P: BatchCurve>(n: usize, exp: usize, w: Fr, scale: Option<Fr>) -> Fft {
     let per_group = 1usize << exp;
     let half = per_group >> 1;
-    let fill = n / 2 / (4 * THREADS);
+    let fill = n / 2 / (4 * threads());
     let per_task = prev_power_of_two(fill.clamp(64, 1024));
     let task = |runs: &[(usize, usize)]| -> (Ladder, u64) {
         let mut ks = Vec::new();
@@ -507,7 +514,7 @@ fn radix2<P: BatchCurve>(n: usize, exp: usize, w: Fr, scale: Option<Fr>) -> Fft 
 fn radix4<P: BatchCurve>(n: usize, exp: usize, w: Fr, scale: Option<Fr>) -> Fft {
     let psi = P::DIMS == 4;
     let h = 1usize << (exp - 1);
-    let fill = n / 4 / (4 * THREADS);
+    let fill = n / 4 / (4 * threads());
     let per_task = prev_power_of_two(fill.clamp(64, 512));
     let i4 = w.pow([h as u64]);
     let s = scale.unwrap_or(Fr::one());
@@ -586,7 +593,7 @@ fn subgroup_plan(n: usize) -> String {
     let mut best = (8u32, 1usize, u128::MAX);
     for c in 6..=16u32 {
         let windows = 64usize.div_ceil(c as usize);
-        let chunks = (2 * THREADS)
+        let chunks = (2 * threads())
             .div_ceil(windows)
             .clamp(1, n.div_ceil(1 << c).max(1));
         let cost = windows as u128 * (n as u128 + chunks as u128 * 2 * (2u128 << c));
@@ -619,7 +626,7 @@ fn msm_plan(n: usize, bits: usize) -> String {
         _ => (2 * n, 129),
     };
     let ranges = |c: u32, windows: usize| -> usize {
-        (2 * THREADS)
+        (2 * threads())
             .div_ceil(windows)
             .clamp(1, (m / (8 << (c - 1))).max(1))
     };
@@ -654,7 +661,10 @@ fn counts(power: u32, r1cs: Option<&Path>) {
     let point_bytes = g1_points * sg1 + g2_points * sg2;
     let mut rng = ChaCha20Rng::seed_from_u64(power as u64);
 
-    println!("# BLS12-381 ceremony trace, power {power} (n = 2^{power}), {THREADS} threads");
+    println!(
+        "# BLS12-381 ceremony trace, power {power} (n = 2^{power}), {} threads",
+        threads()
+    );
     println!(
         "points: G1 {g1_points} (tauG1 2n-1, alpha n, beta n), G2 {g2_points} (tauG2 n, betaG2 1)"
     );
@@ -2514,6 +2524,72 @@ fn subgroup(power: u32, dir: &Path, reps: usize) {
     }
 }
 
+/// BLAKE2b and Fr batch inversion on their own, for the phase-2 floors.
+fn intrinsics(power: u32, reps: usize) {
+    let n = 1usize << power;
+    let mut rng = ChaCha20Rng::seed_from_u64(power as u64);
+    println!(
+        "# phase-2 intrinsics, 2^{power}, {} threads, median of {reps}",
+        rayon::current_num_threads()
+    );
+    let mut bytes = vec![0u8; n * 96];
+    rand_chacha::rand_core::RngCore::fill_bytes(&mut rng, &mut bytes);
+    let gbs = |ms: f64| bytes.len() as f64 / ms / 1e6;
+    let t = time(reps, || {
+        let mut t = Transcript::new();
+        for c in bytes.chunks(1 << 20) {
+            t.update(c);
+        }
+        std::hint::black_box(t.finalize());
+    });
+    println!(
+        "  BLAKE2b-512, Transcript, 1 MiB updates, {} B, one thread: {t:.1} ms, {:.2} GB/s",
+        bytes.len(),
+        gbs(t)
+    );
+    let t = time(reps, || {
+        std::hint::black_box(snarkrs_ceremony::transcript::blake2b512(&bytes));
+    });
+    println!(
+        "  BLAKE2b-512, blake2 crate, one call, one thread: {t:.1} ms, {:.2} GB/s",
+        gbs(t)
+    );
+    let src: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+    let mut v = src.clone();
+    let one = time(reps, || {
+        v.copy_from_slice(&src);
+        ark_ff::batch_inversion(&mut v);
+    });
+    let tasks = time(reps, || {
+        v.copy_from_slice(&src);
+        v.chunks_mut(1024).for_each(ark_ff::batch_inversion);
+    });
+    let pool = time(reps, || {
+        v.copy_from_slice(&src);
+        v.par_chunks_mut(1024).for_each(ark_ff::batch_inversion);
+    });
+    let copy = time(reps, || {
+        v.copy_from_slice(&src);
+        std::hint::black_box(&v);
+    });
+    let ns = |ms: f64| (ms - copy) * 1e6 / n as f64;
+    println!(
+        "  Fr batch inversion (ark_ff::batch_inversion), {n} elements, ns an element: one batch on one thread {:.1}, batches of 1024 on one thread {:.1}, batches of 1024 on the pool {:.2} wall (the copy in, {copy:.2} ms, taken off each)",
+        ns(one),
+        ns(tasks),
+        ns(pool)
+    );
+    let x = src[0];
+    let single = time(reps, || {
+        let mut y = x;
+        for _ in 0..1000 {
+            y = (y + Fr::one()).inverse().expect("nonzero");
+        }
+        std::hint::black_box(y);
+    });
+    println!("  Fr inversion (ark-ff), one: {:.0} ns", single * 1e3);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let power: u32 = args.get(1).expect("POWER").parse().expect("POWER");
@@ -2532,6 +2608,7 @@ fn main() {
             let reps = args.get(3).map_or(5, |r| r.parse().expect("REPS"));
             subgroup(power, &dir, reps)
         }
+        Some("intrinsics") => intrinsics(power, args.get(2).map_or(5, |r| r.parse().expect("REPS"))),
         Some("segments") => {
             let dir = PathBuf::from(args.get(2).expect("DIR"));
             let r1cs = args.get(3).filter(|a| !a.is_empty()).map(PathBuf::from);
@@ -2539,7 +2616,7 @@ fn main() {
             segments(power, &dir, r1cs.as_deref(), reps)
         }
         _ => panic!(
-            "usage: bls_ceremony_trace counts POWER [R1CS] | phase2-counts POWER R1CS | segments POWER DIR [R1CS] [REPS] | phase2 POWER DIR R1CS [REPS] | synth CONSTRAINTS OUT | subgroup POWER DIR [REPS]"
+            "usage: bls_ceremony_trace counts POWER [R1CS] | phase2-counts POWER R1CS | segments POWER DIR [R1CS] [REPS] | phase2 POWER DIR R1CS [REPS] | synth CONSTRAINTS OUT | subgroup POWER DIR [REPS] | intrinsics POWER [REPS]"
         ),
     }
 }
