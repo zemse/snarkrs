@@ -47,12 +47,13 @@ mod imp {
     type C = Bls12_381;
 
     /// `ceremony.rs`' and `ceremony/secret.rs`' own constants, which are private there:
-    /// products a command buffer (a G2 one counts two), the CPU's permille of a public
-    /// call, points a slab, and the secret key scale's threads a buffer, buffers a piece
-    /// and first CPU permille.
+    /// products a command buffer (a G2 one counts two), the CPU's first permille of a
+    /// batch of slot sums and of a public key scale, buffers a piece of either, and the
+    /// secret key scale's threads a buffer, buffers a piece and first CPU permille.
     const BUDGET: usize = 1 << 13;
-    const SHARE: [usize; 2] = [200, 350];
-    const SLAB: usize = 1 << 20;
+    const SUMS_SHARE: [usize; 2] = [500, 700];
+    const SCALE_SHARE_G1: usize = 330;
+    const PIECE_BUFFERS: usize = 4;
     const SECRET_THREADS: usize = 1 << 13;
     const SECRET_PIECE_BUFFERS: usize = 4;
     const SECRET_SHARE_G1: usize = 200;
@@ -66,11 +67,19 @@ mod imp {
             .unwrap_or(default)
     }
 
+    /// The CPU's permille of a public call when the group's variable fixes it.
+    fn fixed(g: usize) -> Option<usize> {
+        std::env::var(["G16_BLS_METAL_CPU_SHARE_G1", "G16_BLS_METAL_CPU_SHARE_G2"][g])
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|s| s.min(1000))
+    }
+
     /// What one group's calls were given.
     #[derive(Default, Clone)]
     struct Calls {
-        /// A `mul_sums` call: terms, sums, the terms of the sums its CPU share takes.
-        sums: Vec<(usize, usize, usize)>,
+        /// A `mul_sums` call: terms, sums, the terms of the sums a fixed CPU share takes.
+        sums: Vec<(usize, usize, Option<usize>)>,
         /// A multiexp: bases, the widest scalar's bits.
         msms: Vec<(usize, u32)>,
     }
@@ -83,14 +92,17 @@ mod imp {
 
     impl Counted<'_> {
         fn sum(&self, g: usize, terms: usize, ends: &[usize]) {
-            // `BlsMetalCeremony::mul_sums`' cut: the sums ending before the CPU's share.
-            let share = env(
-                ["G16_BLS_METAL_CPU_SHARE_G1", "G16_BLS_METAL_CPU_SHARE_G2"][g],
-                SHARE[g],
-            );
-            let want = terms * share.min(1000) / 1000;
-            let cut = ends.partition_point(|&e| e <= want);
-            let at = if cut == 0 { 0 } else { ends[cut - 1] };
+            // `BlsMetalCeremony::mul_sums`' cut under a fixed share: the sums ending before
+            // the CPU's.
+            let at = fixed(g).map(|share| {
+                let want = terms * share / 1000;
+                let cut = ends.partition_point(|&e| e <= want);
+                if cut == 0 {
+                    0
+                } else {
+                    ends[cut - 1]
+                }
+            });
             self.calls[g]
                 .lock()
                 .unwrap()
@@ -157,26 +169,34 @@ mod imp {
         let (aff, xyzz) = ([96usize, 192][g], [192usize, 384][g]);
         let terms: usize = c.sums.iter().map(|s| s.0).sum();
         let sums: usize = c.sums.iter().map(|s| s.1).sum();
-        let cpu: usize = c.sums.iter().map(|s| s.2).sum();
-        let dev = terms - cpu;
-        // A call's device share goes out a slab a submission, a command buffer `per` products.
-        let (mut subs, mut bufs) = (0, 0);
-        for &(t, _, at) in &c.sums {
-            let mut left = t - at;
-            while left > 0 {
-                let slab = left.min(SLAB);
-                subs += 1;
-                bufs += slab.div_ceil(per);
-                left -= slab;
-            }
-        }
-        println!(
-            "  {label}: {slots} slots; {} mul_sums calls of {terms} terms in {sums} sums: cpu share {cpu} terms (ladder batches of 4096 terms on the pool), device {dev} products in {bufs} command buffers of at most {per} (one dispatch and one seal each), {subs} submissions (the buffers committed back to back, one wait); up {} B of points and {} B of split scalars, down {} B of XYZZ; host after: {dev} XYZZ adds into the device's sums, one inversion a 1024 of them",
-            c.sums.len(),
-            dev * aff,
-            dev * 32,
-            dev * xyzz,
+        let all: usize = c.sums.iter().map(|s| s.0.div_ceil(per)).sum();
+        print!(
+            "  {label}: {slots} slots; {} mul_sums calls of {terms} terms in {sums} sums: ",
+            c.sums.len()
         );
+        if fixed(g).is_some() {
+            let cpu: usize = c.sums.iter().filter_map(|s| s.2).sum();
+            let dev = terms - cpu;
+            // The device's share goes out a piece a submission, a command buffer `per` products.
+            let (mut subs, mut bufs) = (0, 0);
+            for &(t, _, at) in &c.sums {
+                let left = t - at.unwrap_or(0);
+                subs += left.div_ceil(per * PIECE_BUFFERS);
+                bufs += left.div_ceil(per);
+            }
+            println!(
+                "cpu share {cpu} terms (ladder runs of 64 to 1024 terms on the pool), device {dev} products in {bufs} command buffers of at most {per} (one dispatch and one seal each), {subs} submissions of at most {PIECE_BUFFERS} buffers; up {} B of points and {} B of split scalars, down {} B of XYZZ; host after: {dev} XYZZ adds into the device's sums, one inversion a 1024 of them",
+                dev * aff,
+                dev * 32,
+                dev * xyzz,
+            );
+        } else {
+            println!(
+                "the CPU's ladders take runs of 64 to 1024 terms from the front of a call while the device takes pieces of at most {PIECE_BUFFERS} command buffers of {per} products from the back, until they meet: the split follows the two sides' clocks ({} permille to the CPU before either has finished anything), so it is measured, not counted (`segments`); all on the device it would be {all} buffers, up {} B a term (affine and split), down {xyzz} B of XYZZ, the device's products added into its sums on the host, one inversion a 1024 of them",
+                SUMS_SHARE[g],
+                aff + 32,
+            );
+        }
         for &(n, bits) in &c.msms {
             println!("    multiexp on the device's Pippenger: {n} bases, scalars to {bits} bits, one submission");
         }
@@ -228,25 +248,37 @@ mod imp {
         println!(
             "\n## zkey beacon: sections 8 ({l_points} G1) and 9 ({domain} G1) times one public scalar, a call a 2^18 chunk"
         );
-        let share = env("G16_BLS_METAL_CPU_SHARE_G1", SHARE[0]);
         let per = env("G16_BLS_CER_BUDGET", BUDGET);
-        let (mut calls, mut cpu, mut dev, mut bufs) = (0, 0, 0, 0);
+        let (mut calls, mut points, mut all) = (0, 0, 0);
+        let (mut cpu, mut bufs) = (0, 0);
         for n in [l_points, domain] {
             for at in (0..n).step_by(CHUNK_POINTS) {
                 let len = CHUNK_POINTS.min(n - at);
-                let c = len * share / 1000;
                 calls += 1;
-                cpu += c;
-                dev += len - c;
-                bufs += (len - c).div_ceil(per);
+                points += len;
+                all += len.div_ceil(per);
+                if let Some(share) = fixed(0) {
+                    let c = len * share / 1000;
+                    cpu += c;
+                    bufs += (len - c).div_ceil(per);
+                }
             }
         }
-        println!(
-            "  {calls} calls: cpu share {cpu} points (batches of 4096 on the pool), device {dev} products in {bufs} command buffers of at most {per}, {calls} submissions; {} B of powers made on the host, up {} B, down {} B, one inversion a 1024 points after",
-            (cpu + dev) * 32,
-            dev * (96 + 32),
-            dev * 192
-        );
+        if fixed(0).is_some() {
+            let dev = points - cpu;
+            println!(
+                "  {calls} calls: cpu share {cpu} points (batches of 64 to 1024 on the pool), device {dev} products in {bufs} command buffers of at most {per}; {} B of powers made on the host, up {} B, down {} B, one inversion a 1024 points after",
+                points * 32,
+                dev * (96 + 32),
+                dev * 192
+            );
+        } else {
+            println!(
+                "  {calls} calls of {points} points, split as a batch of slot sums is, a sum a point ({SCALE_SHARE_G1} permille to the CPU before either side has finished anything): measured, not counted (`segments`); all on the device it would be {all} command buffers of at most {per}; {} B of powers made on the host, up {} B a point, down 192 B",
+                points * 32,
+                96 + 32
+            );
+        }
         println!(
             "\n## zkey contribute: the same sections times the secret 1/delta, constant time on both sides"
         );
@@ -409,8 +441,8 @@ mod imp {
         longest: f64,
         /// Terms or points the engine's CPU share took.
         cpu_share: f64,
-        /// When the CPU's share and the device's last buffer were done, ms into a secret
-        /// call, summed over the calls.
+        /// When the CPU's share and the device's last buffer were done, ms into a call,
+        /// summed over the calls.
         cpu_end: f64,
         dev_end: f64,
     }
@@ -458,6 +490,8 @@ mod imp {
                 r.longest = r.longest.max(gpu);
             } else if line.contains("on the cpu)") {
                 r.cpu_share += after(line, "sums, ").unwrap_or(0.0);
+                r.cpu_end += after(line, "last batch at ").unwrap_or(0.0);
+                r.dev_end += after(line, "last buffer at ").unwrap_or(0.0);
             } else if line.contains("secret key scale of") {
                 r.cpu_share += after(line, "bytes, ").unwrap_or(0.0);
                 r.cpu_end += after(line, "last batch at ").unwrap_or(0.0);

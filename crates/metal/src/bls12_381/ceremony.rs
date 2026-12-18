@@ -14,6 +14,12 @@
 //! sealed, so macOS can preempt between them; an attempt is re-runnable whole, since no
 //! kernel writes what it reads ([`crate::cb::with_retry`]). The inverse FFT ping-pongs
 //! between two buffers, a pass an attempt, so a killed pass is re-run from its input.
+//!
+//! A key scale's points and a batch's slot sums go to both sides at once ([`Sides`]), as
+//! the secret key scale's do: the CPU's ladders take runs from the front and the device
+//! pieces from the back until they meet, each side's part of what is left following the
+//! two rates of the call so far, so a pool the machine has taken away leaves its terms to
+//! the device and a short call stays off a device that could not finish a buffer in time.
 
 use objc2::rc::autoreleasepool;
 use objc2_metal::{MTLBuffer, MTLComputeCommandEncoder};
@@ -36,7 +42,9 @@ use snarkrs_msm::bls12_381::batch::{self, BatchCurve};
 use snarkrs_msm::bls12_381::BlsAccelGroup;
 use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 use snarkrs_msm::AccelError;
-use std::sync::OnceLock;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use super::msm::{
     combine, encode_plan, upload_g1, upload_g2, AccSet, Bases, Group as MsmGroup, GroupOf,
@@ -181,9 +189,12 @@ pub(crate) trait CerGroup: GroupOf + BlsAccelGroup {
     const WEIGHT: usize;
     /// The group as the prover's MSM kernels name it.
     const MSM: MsmGroup;
-    /// Permille of a key scale's points and a batch's slot-sum terms the CPU's ladders take
-    /// beside the device, from the front: about the CPU's share of the two's throughput.
-    const CPU_SHARE: usize;
+    /// Permille of a batch's slot-sum terms the CPU's ladders take beside the device, from
+    /// the front, until a call has measured its own: about the CPU's share of the two's
+    /// throughput on the M2 Max. The variable fixes it, for sums and key scales alike.
+    const SUMS_CPU_SHARE: usize;
+    /// [`Self::SUMS_CPU_SHARE`] for a key scale's points, whose ladders share no doublings.
+    const SCALE_CPU_SHARE: usize;
     const SHARE_VAR: &'static str;
     fn upload(
         device: &DeviceRef,
@@ -200,7 +211,8 @@ impl CerGroup for g1::Config {
     const INDEX: usize = 0;
     const WEIGHT: usize = 1;
     const MSM: MsmGroup = MsmGroup::G1;
-    const CPU_SHARE: usize = 200;
+    const SUMS_CPU_SHARE: usize = 500;
+    const SCALE_CPU_SHARE: usize = 330;
     const SHARE_VAR: &'static str = "G16_BLS_METAL_CPU_SHARE_G1";
     fn upload(device: &DeviceRef, bases: &[G1Affine]) -> Result<Buffer, ProveError> {
         upload_g1(device, &[bases])
@@ -222,7 +234,8 @@ impl CerGroup for g2::Config {
     const INDEX: usize = 1;
     const WEIGHT: usize = 2;
     const MSM: MsmGroup = MsmGroup::G2;
-    const CPU_SHARE: usize = 350;
+    const SUMS_CPU_SHARE: usize = 700;
+    const SCALE_CPU_SHARE: usize = 600;
     const SHARE_VAR: &'static str = "G16_BLS_METAL_CPU_SHARE_G2";
     fn upload(device: &DeviceRef, bases: &[G2Affine]) -> Result<Buffer, ProveError> {
         upload_g2(device, bases)
@@ -276,6 +289,9 @@ struct Kernels {
     pass: [ComputePipelineState; 2],
     /// [`CerConsts`].
     consts: Buffer,
+    /// Scratch between calls, a group's its own: a setup is tens of calls, and a piece's
+    /// buffers are 10 MB to map and fault in.
+    idle: [Mutex<Vec<Scratch>>; 2],
 }
 
 /// The prover's library, for the multiexps: its Pippenger, pool and seal.
@@ -330,6 +346,7 @@ impl BlsMetalCeremony {
                     pass: [pso("bls_cer_pass_g1")?, pso("bls_cer_pass_g2")?],
                     consts: crate::enc::buffer(device, &[CerConsts::new()])
                         .map_err(|e| e.to_string())?,
+                    idle: Default::default(),
                 })
             })
             .as_ref()
@@ -357,44 +374,31 @@ impl BlsMetalCeremony {
         self
     }
 
-    /// `scalars[i] * points[i]` for every `i`, in XYZZ. Every point must be in the
-    /// prime-order subgroup.
-    pub(crate) fn mul<G: CerGroup>(
-        &self,
-        points: &[ark_ec::short_weierstrass::Affine<G>],
-        scalars: &[Fr],
-    ) -> Result<Vec<Xyzz<G::F>>, ProveError> {
-        if points.len() != scalars.len() {
-            return Err(bad(format!(
-                "{} points but {} scalars",
-                points.len(),
-                scalars.len()
-            )));
-        }
-        let mut out = Vec::with_capacity(points.len());
-        for (p, k) in points.chunks(SLAB).zip(scalars.chunks(SLAB)) {
-            out.extend(self.mul_slab::<G>(p, k)?);
-        }
-        Ok(out)
+    /// Room for a piece of `n` products.
+    fn scratch<G: CerGroup>(&self, n: usize) -> Result<Scratch, ProveError> {
+        let shared = |size: usize| {
+            crate::alloc::shared(&self.device, crate::alloc::bytes(&[n.max(1), size])?)
+        };
+        Ok(Scratch {
+            pts: shared(core::mem::size_of::<G::Aff>())?,
+            ks: shared(core::mem::size_of::<Split>())?,
+            out: shared(core::mem::size_of::<G::X>())?,
+            cap: n,
+        })
     }
 
-    fn mul_slab<G: CerGroup>(
+    /// One sealed submission of a piece: `ks[i] * pts[i]` for `i < n` into `out`, in XYZZ, a
+    /// command buffer `per` of them, re-run whole when a command buffer is killed.
+    fn products<G: CerGroup>(
         &self,
-        points: &[ark_ec::short_weierstrass::Affine<G>],
-        scalars: &[Fr],
-    ) -> Result<Vec<Xyzz<G::F>>, ProveError> {
-        let n = points.len();
+        k: &Kernels,
+        s: &Scratch,
+        n: usize,
+        per: usize,
+    ) -> Result<(), ProveError> {
         if n == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let k = self.kernels()?;
-        let pts = self.packed(points, G::pack_affine)?;
-        let ks = self.packed(scalars, Split::of::<G>)?;
-        let out = crate::alloc::shared(
-            &self.device,
-            crate::alloc::bytes(&[n, core::mem::size_of::<G::X>()])?,
-        )?;
-        let per = budget::<G>();
         autoreleasepool(|_| {
             crate::cb::with_retry(&self.queue, |queue| {
                 let mut sub = Submit::new(queue, &k.seal);
@@ -403,9 +407,9 @@ impl BlsMetalCeremony {
                     let len = per.min(n - first);
                     let enc = sub.enc("bls ceremony products");
                     enc.setComputePipelineState(&k.mul[G::INDEX]);
-                    mtl::set_buffer(&enc, 0, &pts, 0);
-                    mtl::set_buffer(&enc, 1, &ks, 0);
-                    mtl::set_buffer(&enc, 2, &out, 0);
+                    mtl::set_buffer(&enc, 0, &s.pts, 0);
+                    mtl::set_buffer(&enc, 1, &s.ks, 0);
+                    mtl::set_buffer(&enc, 2, &s.out, 0);
                     let p = CerParams {
                         n: len as u32,
                         first: first as u32,
@@ -419,10 +423,19 @@ impl BlsMetalCeremony {
                 }
                 sub.finish()
             })
-        })?;
-        // SAFETY: `n` points written by the completed submission.
-        let got = unsafe { core::slice::from_raw_parts(out.contents().as_ptr() as *const G::X, n) };
-        Ok(got.par_iter().map(G::unpack_x).collect())
+        })
+    }
+
+    /// `scalars[i] * points[i]` for every `i`, all on the device, affine. Every point must
+    /// be in the prime-order subgroup.
+    #[cfg(test)]
+    pub(crate) fn mul<G: CerGroup>(
+        &self,
+        points: &[ark_ec::short_weierstrass::Affine<G>],
+        scalars: &[Fr],
+    ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G>>, ProveError> {
+        let ends: Vec<usize> = (1..=points.len()).collect();
+        self.mul_sums_with(points, scalars, &ends, Share::Fixed(0))
     }
 
     /// `P_i *= first * inc^i` in place, affine. Every point must be in the prime-order
@@ -433,21 +446,14 @@ impl BlsMetalCeremony {
         first: Fr,
         inc: Fr,
     ) -> Result<(), ProveError> {
+        let share = Share::of::<G>(G::SCALE_CPU_SHARE);
         for (s, slab) in points.chunks_mut(SLAB).enumerate() {
             let start = first * inc.pow([(s * SLAB) as u64]);
             let scalars = geometric(start, inc, slab.len());
-            let cut = slab.len() * cpu_share::<G>() / 1000;
-            let (head, tail) = slab.split_at_mut(cut);
-            let (ks_head, ks_tail) = scalars.split_at(cut);
-            let (_, prod) = rayon::join(
-                || {
-                    head.par_chunks_mut(CPU_TASK)
-                        .zip(ks_head.par_chunks(CPU_TASK))
-                        .for_each(|(p, k)| G::with_state(|st| batch::scale_in::<G>(st, p, k)))
-                },
-                || self.host.install(|| self.mul_slab::<G>(tail, ks_tail)),
-            );
-            tail.copy_from_slice(&to_affine::<G>(&prod?));
+            // A sum a point.
+            let ends: Vec<usize> = (1..=slab.len()).collect();
+            let scaled = self.mul_sums_with::<G>(slab, &scalars, &ends, share)?;
+            slab.copy_from_slice(&scaled);
         }
         Ok(())
     }
@@ -621,75 +627,151 @@ impl BlsMetalCeremony {
         Ok(total)
     }
 
-    /// `out[i] = sum_t scalars[t] * points[t]` over `ends`' ranges: the products on the
-    /// device, the sums on the host.
+    /// `out[i] = sum_t scalars[t] * points[t]` over `ends`' ranges.
     pub(crate) fn mul_sums<G: CerGroup>(
         &self,
         points: &[ark_ec::short_weierstrass::Affine<G>],
         scalars: &[Fr],
         ends: &[usize],
     ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G>>, ProveError> {
-        // The CPU takes the sums ending before its share of the terms.
-        let want = points.len() * cpu_share::<G>() / 1000;
-        let cut = ends.partition_point(|&e| e <= want);
-        let at = if cut == 0 { 0 } else { ends[cut - 1] };
-        let start = std::time::Instant::now();
-        let (head, tail) = rayon::join(
-            || -> Result<Vec<_>, ProveError> {
-                // Runs of sums of about CPU_TASK terms, a ladder batch each.
-                let mut runs = Vec::new();
-                let mut from = 0;
-                while from < cut {
-                    let base = if from == 0 { 0 } else { ends[from - 1] };
-                    let to = from
-                        + ends[from..cut]
-                            .partition_point(|&e| e - base < CPU_TASK)
-                            .max(1);
-                    let to = to.min(cut);
-                    runs.push((from, to));
-                    from = to;
+        self.mul_sums_with(points, scalars, ends, Share::of::<G>(G::SUMS_CPU_SHARE))
+    }
+
+    /// [`Self::mul_sums`] with the two sides' shares as `share` says: the CPU's ladders on
+    /// the pool, a run of sums a task, beside [`WORKERS`] threads of the host pool that each
+    /// take a piece, pack it, submit it and wait, so the device has one's piece to run while
+    /// the other packs, and leave its sums to the pool's other threads. The device's are the
+    /// products, summed on the host.
+    pub(crate) fn mul_sums_with<G: CerGroup>(
+        &self,
+        points: &[ark_ec::short_weierstrass::Affine<G>],
+        scalars: &[Fr],
+        ends: &[usize],
+        share: Share,
+    ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G>>, ProveError> {
+        if points.len() != scalars.len() || ends.last().map_or(0, |&e| e) != points.len() {
+            return Err(bad(format!(
+                "{} points, {} scalars and sums of {} terms",
+                points.len(),
+                scalars.len(),
+                ends.last().map_or(0, |&e| e)
+            )));
+        }
+        let t0 = std::time::Instant::now();
+        let now = || t0.elapsed().as_micros() as u64;
+        let per = budget::<G>();
+        let piece = per * PIECE_BUFFERS;
+        let cap = piece.min(points.len());
+        let threads = rayon::current_num_threads();
+        let queue = Mutex::new(Sides::new(ends, share, (per, piece), (threads, WORKERS)));
+        let last = Last::default();
+        // The sums of each run and piece, by its first sum.
+        let done = Mutex::new(Vec::new());
+        let failed: Mutex<Option<ProveError>> = Mutex::new(None);
+        let fail = |e: ProveError| {
+            failed.lock().expect("no panic").get_or_insert(e);
+        };
+        // Scratch between pieces: a worker's next one, once a readback is through it.
+        let free: Mutex<Vec<Scratch>> = Mutex::new(Vec::new());
+        // Not `kernels`: the first call's compile is the workers', beside the CPU.
+        if let Some(Ok(k)) = self.kernels.get() {
+            let mut idle = k.idle[G::INDEX].lock().expect("no panic");
+            idle.retain(|s| s.cap >= cap);
+            free.lock().expect("no panic").append(&mut idle);
+        }
+        let terms = |run: &Range<usize>| start_of(ends, run.start)..start_of(ends, run.end);
+        let cpu_sums = |run: Range<usize>| {
+            let at = terms(&run);
+            let local: Vec<usize> = ends[run.clone()].iter().map(|e| e - at.start).collect();
+            match cpu_mul_sums("mul_sums", &points[at.clone()], &scalars[at], &local) {
+                Ok(sums) => done.lock().expect("no panic").push((run.start, sums)),
+                Err(e) => fail(bad(e.to_string())),
+            }
+        };
+
+        let on_cpu = || {
+            (0..threads).into_par_iter().for_each(|_| {
+                while failed.lock().expect("no panic").is_none() {
+                    let got = queue.lock().expect("no panic").front();
+                    let Some(run) = got else { break };
+                    let (n, took) = (terms(&run).len(), now());
+                    cpu_sums(run);
+                    let took = now() - took;
+                    (queue.lock().expect("no panic")).cpu_finished(n, took);
+                    last.cpu.fetch_max(now(), Ordering::Relaxed);
                 }
-                let parts: Vec<Vec<_>> = runs
-                    .into_par_iter()
-                    .map(|(from, to)| {
-                        let base = if from == 0 { 0 } else { ends[from - 1] };
-                        let local: Vec<usize> = ends[from..to].iter().map(|e| e - base).collect();
-                        let end = ends[to - 1];
-                        cpu_mul_sums("mul_sums", &points[base..end], &scalars[base..end], &local)
-                            .map_err(|e| bad(e.to_string()))
-                    })
-                    .collect::<Result<_, _>>()?;
-                Ok(parts.into_iter().flatten().collect())
-            },
-            || -> Result<Vec<Xyzz<G::F>>, ProveError> {
-                let prods = self
-                    .host
-                    .install(|| self.mul::<G>(&points[at..], &scalars[at..]))?;
-                Ok((cut..ends.len())
-                    .into_par_iter()
-                    .map(|i| {
-                        let lo = if i == 0 { 0 } else { ends[i - 1] } - at;
-                        let mut acc = Xyzz::<G::F>::ZERO;
-                        for p in &prods[lo..ends[i] - at] {
-                            acc.add_assign(p);
+            });
+        };
+        let on_device = || {
+            self.host.scope(|scope| {
+                for _ in 0..WORKERS {
+                    scope.spawn(|scope| {
+                        while failed.lock().expect("no panic").is_none() {
+                            let got = queue.lock().expect("no panic").back();
+                            let Some(run) = got else { break };
+                            let at = terms(&run);
+                            let n = at.len();
+                            let made = self.kernels().and_then(|k| {
+                                let mut free = free.lock().expect("no panic");
+                                let s = free.pop_if(|s| s.cap >= n);
+                                drop(free);
+                                Ok((k, s.map_or_else(|| self.scratch::<G>(cap.max(n)), Ok)?))
+                            });
+                            let (k, s) = match made {
+                                Ok(m) => m,
+                                Err(e) => return fail(e),
+                            };
+                            fill(&s.pts, &points[at.clone()], G::pack_affine);
+                            fill(&s.ks, &scalars[at.clone()], Split::of::<G>);
+                            let ran = self.products::<G>(k, &s, n, per);
+                            (queue.lock().expect("no panic")).dev_finished(n, now());
+                            last.device.fetch_max(now(), Ordering::Relaxed);
+                            let (free, done, fail, last) = (&free, &done, &fail, &last);
+                            scope.spawn(move |_| {
+                                match ran {
+                                    Ok(()) => {
+                                        let sums = sums_of::<G>(&s, &ends[run.clone()], at.start);
+                                        done.lock().expect("no panic").push((run.start, sums));
+                                    }
+                                    Err(e) => fail(e),
+                                }
+                                free.lock().expect("no panic").push(s);
+                                last.read.fetch_max(now(), Ordering::Relaxed);
+                            });
                         }
-                        acc
-                    })
-                    .collect())
-            },
-        );
+                    });
+                }
+            })
+        };
+        rayon::join(on_cpu, on_device);
+        if let Some(Ok(k)) = self.kernels.get() {
+            let mut idle = k.idle[G::INDEX].lock().expect("no panic");
+            idle.append(&mut free.into_inner().expect("no panic"));
+        }
+        let q = queue.into_inner().expect("no panic");
+        if failed.lock().expect("no panic").is_none() && q.lo < q.hi {
+            debug_assert!(false, "sums {}..{} left by both sides", q.lo, q.hi);
+            cpu_sums(q.lo..q.hi);
+        }
+        if let Some(e) = failed.into_inner().expect("no panic") {
+            return Err(e);
+        }
         if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
             eprintln!(
-                "[bls-metal ceremony] {} products ({} sums, {at} on the cpu) of {} bytes a point in {:.1} ms",
+                "[bls-metal ceremony] {} products ({} sums, {} on the cpu) of {} bytes a point in {:.1} ms (the cpu's last batch at {:.1}, the device's last buffer at {:.1}, the last readback at {:.1})",
                 points.len(),
                 ends.len(),
+                q.cpu_done,
                 core::mem::size_of::<G::X>(),
-                start.elapsed().as_secs_f64() * 1e3
+                t0.elapsed().as_secs_f64() * 1e3,
+                last.cpu.load(Ordering::Relaxed) as f64 / 1e3,
+                last.device.load(Ordering::Relaxed) as f64 / 1e3,
+                last.read.load(Ordering::Relaxed) as f64 / 1e3,
             );
         }
-        let mut out = head?;
-        out.extend(to_affine::<G>(&tail?));
-        Ok(out)
+        let mut done = done.into_inner().expect("no panic");
+        done.sort_unstable_by_key(|d| d.0);
+        Ok(done.into_iter().flat_map(|d| d.1).collect())
     }
 
     /// A shared buffer of `items` packed by `pack`, in parallel.
@@ -703,12 +785,292 @@ impl BlsMetalCeremony {
             &self.device,
             crate::alloc::bytes(&[n.max(1), core::mem::size_of::<P>()])?,
         )?;
-        // SAFETY: room for `n` values of `P`, and nothing is encoded against it yet.
-        let dst = unsafe { core::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut P, n) };
-        dst.par_iter_mut()
-            .zip(items.par_iter())
-            .for_each(|(d, s)| *d = pack(s));
+        fill(&buf, items, pack);
         Ok(buf)
+    }
+}
+
+/// `items` packed by `pack` into the front of `buf`, in parallel.
+fn fill<T: Sync, P: Send>(buf: &Buffer, items: &[T], pack: impl Fn(&T) -> P + Sync) {
+    debug_assert!(buf.length() >= items.len() * core::mem::size_of::<P>());
+    // SAFETY: room for `items.len()` values of `P` (the callers size the buffer by the
+    // piece), and no command buffer that reads or writes it is in flight.
+    let dst =
+        unsafe { core::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut P, items.len()) };
+    dst.par_iter_mut()
+        .zip(items.par_iter())
+        .for_each(|(d, s)| *d = pack(s));
+}
+
+/// A piece's three buffers, one piece's after another's.
+struct Scratch {
+    pts: Buffer,
+    ks: Buffer,
+    out: Buffer,
+    /// Products it has room for.
+    cap: usize,
+}
+
+/// A read piece's products summed over `ends`' ranges, the first from term `base`, which is
+/// the piece's first: affine.
+fn sums_of<G: CerGroup>(
+    s: &Scratch,
+    ends: &[usize],
+    base: usize,
+) -> Vec<ark_ec::short_weierstrass::Affine<G>> {
+    let n = ends.last().map_or(0, |&e| e - base);
+    // SAFETY: `n` points written by the completed submission.
+    let got = unsafe { core::slice::from_raw_parts(s.out.contents().as_ptr() as *const G::X, n) };
+    let sums: Vec<Xyzz<G::F>> = (0..ends.len())
+        .into_par_iter()
+        .map(|i| {
+            let lo = if i == 0 { 0 } else { ends[i - 1] - base };
+            let mut acc = Xyzz::<G::F>::ZERO;
+            for p in &got[lo..ends[i] - base] {
+                acc.add_assign(&G::unpack_x(p));
+            }
+            acc
+        })
+        .collect();
+    to_affine::<G>(&sums)
+}
+
+/// The term sum `i` starts at.
+fn start_of(ends: &[usize], i: usize) -> usize {
+    if i == 0 {
+        0
+    } else {
+        ends[i - 1]
+    }
+}
+
+/// When each side of a call was last done with something, microseconds into the call:
+/// what `G16_BLS_METAL_PROFILE` prints beside the call's time.
+#[derive(Default)]
+struct Last {
+    cpu: AtomicU64,
+    device: AtomicU64,
+    read: AtomicU64,
+}
+
+/// How a call's terms go to the two sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Share {
+    /// The CPU's ladders take the sums from the front and the device's from the back
+    /// until they meet, each its part by the rates of the call so far, from this permille
+    /// to the CPU before either has finished anything.
+    Measured(usize),
+    /// This permille to the CPU, from the front, whatever the rates.
+    Fixed(usize),
+}
+
+impl Share {
+    /// [`Share::Fixed`] at [`CerGroup::SHARE_VAR`] when it is set, measured from `first`
+    /// otherwise.
+    fn of<G: CerGroup>(first: usize) -> Self {
+        match std::env::var(G::SHARE_VAR)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            Some(s) => Share::Fixed(s.min(1000)),
+            None => Share::Measured(first),
+        }
+    }
+}
+
+/// A call's sums nobody has taken yet, and what the two sides have finished of it, in
+/// terms: the secret key scale's `Queue` over sums, a side taking whole ones.
+///
+/// With the shares measured, every term left is one side's to take at any moment: the
+/// device's are what leaves both sides done together at the rates so far, in whole
+/// command buffers, and the CPU's the rest. A side whose part is empty leaves, and the
+/// last one there takes whatever is left, so the sums run out whatever the rates do.
+struct Sides<'a> {
+    ends: &'a [usize],
+    /// The sums nobody has taken, `lo..hi`.
+    lo: usize,
+    hi: usize,
+    /// Under [`Share::Fixed`], the sum the CPU stops at and the device starts from.
+    fixed: Option<usize>,
+    /// The CPU's permille until both sides have finished something.
+    first: usize,
+    /// Products a command buffer holds, the most a piece is, and the pieces taken.
+    per: usize,
+    piece: usize,
+    pieces: usize,
+    /// Threads of each side still taking sums.
+    cpu_live: usize,
+    dev_live: usize,
+    /// Terms each side has taken and not finished.
+    cpu_flight: usize,
+    dev_flight: usize,
+    cpu_done: usize,
+    dev_done: usize,
+    /// Microseconds the CPU's threads spent on `cpu_done`, summed, and how far into the
+    /// call the device finished `dev_done`.
+    cpu_micros: u64,
+    dev_micros: u64,
+    /// Threads of the CPU's at the start.
+    threads: usize,
+}
+
+impl<'a> Sides<'a> {
+    /// The sums of `ends` for `cpu_live` threads of the CPU's and `dev_live` of the
+    /// device's, which takes pieces of at most `piece` products in command buffers of `per`.
+    fn new(
+        ends: &'a [usize],
+        share: Share,
+        (per, piece): (usize, usize),
+        (cpu_live, dev_live): (usize, usize),
+    ) -> Self {
+        let n = ends.last().map_or(0, |&e| e);
+        let (fixed, first) = match share {
+            Share::Measured(first) => (None, first.min(1000)),
+            // The CPU takes the sums ending before its share of the terms.
+            Share::Fixed(s) => (Some(ends.partition_point(|&e| e <= n * s / 1000)), s),
+        };
+        Sides {
+            ends,
+            lo: 0,
+            hi: ends.len(),
+            fixed,
+            first,
+            per,
+            piece,
+            pieces: 0,
+            cpu_live,
+            dev_live,
+            cpu_flight: 0,
+            dev_flight: 0,
+            cpu_done: 0,
+            dev_done: 0,
+            cpu_micros: 0,
+            dev_micros: 0,
+            threads: cpu_live,
+        }
+    }
+
+    /// Terms of the sums `run`.
+    fn terms(&self, run: Range<usize>) -> usize {
+        start_of(self.ends, run.end) - start_of(self.ends, run.start)
+    }
+
+    /// The CPU's part of the two sides' rate, as a fraction: its threads' terms a second
+    /// over those and the device's, by the clock of what each has finished of this call,
+    /// and `first` until both have finished something. Counts would not do: a side's
+    /// first terms are done long after it took them.
+    fn cpu_rate(&self) -> (usize, usize) {
+        if self.cpu_done == 0 || self.dev_done == 0 {
+            return (self.first, 1000);
+        }
+        // Terms a second, in units that keep the products below in a u128.
+        let cpu = self.cpu_done as u128 * self.threads as u128 * self.dev_micros as u128;
+        let dev = self.dev_done as u128 * self.cpu_micros as u128;
+        let unit = ((cpu + dev) >> 20).max(1);
+        ((cpu / unit) as usize, ((cpu + dev) / unit) as usize)
+    }
+
+    /// How many of the terms left are the device's, from the back.
+    fn device_part(&self) -> usize {
+        let room = self.terms(self.lo..self.hi);
+        if let Some(cut) = self.fixed {
+            return self.terms(cut.clamp(self.lo, self.hi)..self.hi);
+        }
+        if self.cpu_live == 0 || self.dev_live == 0 {
+            return if self.dev_live == 0 { 0 } else { room };
+        }
+        // What leaves both sides done together: the device has its unfinished pieces
+        // ahead of these terms, the CPU its runs in flight, counted whole, since a term
+        // too many on the CPU costs several times one too many on the device.
+        let (cpu, all) = self.cpu_rate();
+        let left = room + self.cpu_flight;
+        let fair = ((left * (all - cpu)).saturating_sub(self.dev_flight * cpu) / all).min(room);
+        // In whole buffers, since a buffer's time is a thread's however few its threads:
+        // one more for the odd terms when the device is through it before the CPU would
+        // be through them.
+        let odd = usize::from((fair % self.per) * all > self.per * cpu);
+        ((fair / self.per + odd) * self.per).min(room)
+    }
+
+    /// The CPU's next run of sums, from the front, or nothing when its part is empty,
+    /// which is this thread's leave to go: [`CPU_TASK`] terms while a thread has four
+    /// times that many of its own left to do, fewer after, so the runs in flight end
+    /// before the device's last piece does. Sums of no terms left over are the CPU's.
+    fn front(&mut self) -> Option<Range<usize>> {
+        let left = self.terms(self.lo..self.hi);
+        let room = left - self.device_part();
+        if self.lo == self.hi || (room == 0 && left != 0) {
+            self.cpu_live -= 1;
+            return None;
+        }
+        let mine = if self.fixed.is_none() {
+            let (cpu, all) = self.cpu_rate();
+            (left + self.dev_flight) * cpu / all
+        } else {
+            room
+        };
+        let len = (mine / (4 * self.threads.max(1)))
+            .clamp(CPU_MIN, CPU_TASK)
+            .min(room);
+        let base = start_of(self.ends, self.lo);
+        let whole = self.ends[self.lo..self.hi].partition_point(|&e| e - base <= len);
+        let run = self.lo..self.lo + whole.max(1);
+        self.lo = run.end;
+        self.cpu_flight += self.terms(run.clone());
+        Some(run)
+    }
+
+    /// The device's next piece, from the back, or nothing when its part is empty, which
+    /// is this thread's leave to go: at most half of its part, in whole buffers, so that
+    /// what it takes before a call has rates of its own is not the whole of a wrong guess,
+    /// and a call's first piece one buffer and its second two, so that the device is not
+    /// idle for as long as the whole of a piece takes to pack.
+    fn back(&mut self) -> Option<Range<usize>> {
+        let part = self.device_part();
+        let want = (part.div_ceil(2 * self.per) * self.per)
+            .min(self.piece)
+            .min(self.per << self.pieces.min(16))
+            .min(part);
+        if want == 0 {
+            // Sums of no terms the CPU left behind.
+            if self.cpu_live == 0 && self.lo < self.hi {
+                let run = self.lo..self.hi;
+                self.hi = self.lo;
+                return Some(run);
+            }
+            self.dev_live -= 1;
+            return None;
+        }
+        let stop = start_of(self.ends, self.hi) - want;
+        let mut from = if start_of(self.ends, self.lo) >= stop {
+            self.lo
+        } else {
+            self.lo + self.ends[self.lo..self.hi].partition_point(|&e| e < stop) + 1
+        };
+        // A sum longer than the piece goes whole.
+        from = from.min(self.hi - 1);
+        while from > self.lo && self.terms(from..self.hi) == 0 {
+            from -= 1;
+        }
+        let run = from..self.hi;
+        self.hi = from;
+        self.pieces += 1;
+        self.dev_flight += self.terms(run.clone());
+        Some(run)
+    }
+
+    /// A run of the CPU's is done, `micros` after its thread took it.
+    fn cpu_finished(&mut self, n: usize, micros: u64) {
+        self.cpu_flight -= n;
+        self.cpu_done += n;
+        self.cpu_micros += micros.max(1);
+    }
+
+    /// A piece of the device's is, `micros` into the call.
+    fn dev_finished(&mut self, n: usize, micros: u64) {
+        self.dev_flight -= n;
+        self.dev_done += n;
+        self.dev_micros = micros.max(1);
     }
 }
 
@@ -902,13 +1264,18 @@ pub fn to_affine<P: BlsCurve>(v: &[Xyzz<P::F>]) -> Vec<ark_ec::short_weierstrass
         .collect()
 }
 
-/// Points or terms per CPU task of the share the CPU takes beside the device.
-const CPU_TASK: usize = 4096;
+/// Most terms a run of the CPU's ladders takes beside the device, the batch they share an
+/// inversion across.
+const CPU_TASK: usize = 1024;
 
-/// [`CerGroup::CPU_SHARE`], or its environment override, permille.
-fn cpu_share<G: CerGroup>() -> usize {
-    env_usize(G::SHARE_VAR, G::CPU_SHARE).min(1000)
-}
+/// The fewest, at a call's end, where a run is sized to be done before the device is.
+const CPU_MIN: usize = 64;
+
+/// Command buffers a piece of the device's is at most: what a worker submits at a time.
+const PIECE_BUFFERS: usize = 4;
+
+/// Threads that each keep a piece on the device.
+const WORKERS: usize = 2;
 
 fn env_usize(var: &str, default: usize) -> usize {
     std::env::var(var)
@@ -971,7 +1338,7 @@ mod tests {
         let Some(e) = engine() else { return };
         let p1 = points::<g1::Config>(3000);
         let k1 = scalars(3000, 1);
-        let got = to_affine::<g1::Config>(&e.mul(&p1, &k1).unwrap());
+        let got = e.mul(&p1, &k1).unwrap();
         let want: Vec<G1Affine> = p1
             .iter()
             .zip(&k1)
@@ -980,13 +1347,130 @@ mod tests {
         assert_eq!(got, want);
         let p2 = points::<g2::Config>(700);
         let k2 = scalars(700, 2);
-        let got = to_affine::<g2::Config>(&e.mul(&p2, &k2).unwrap());
+        let got = e.mul(&p2, &k2).unwrap();
         let want: Vec<G2Affine> = p2
             .iter()
             .zip(&k2)
             .map(|(p, k)| (G2Projective::from(*p) * k).into_affine())
             .collect();
         assert_eq!(got, want);
+    }
+
+    /// Sums of 0 to 40 terms, the ends of `n` terms.
+    fn ragged(n: usize, seed: u64) -> Vec<usize> {
+        let (mut x, mut at, mut ends) = (seed, 0, vec![0, 0]);
+        while at < n {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let len = match (x >> 33) % 16 {
+                0 => 0,
+                1 => 40,
+                l => l as usize,
+            };
+            at = (at + len).min(n);
+            ends.push(at);
+        }
+        ends.extend([n, n]);
+        ends
+    }
+
+    #[test]
+    fn slot_sums_match_the_cpu_at_every_share() {
+        let Some(e) = engine() else { return };
+        fn check<P: CerGroup>(e: &BlsMetalCeremony, n: usize, seed: u64) {
+            let (p, k, ends) = (points::<P>(n), scalars(n, seed), ragged(n, seed));
+            let want = cpu_mul_sums("mul_sums", &p, &k, &ends).unwrap();
+            for share in [
+                Share::Measured(500),
+                Share::Measured(0),
+                Share::Measured(1000),
+                Share::Fixed(0),
+                Share::Fixed(350),
+                Share::Fixed(1000),
+            ] {
+                let got = e.mul_sums_with(&p, &k, &ends, share).unwrap();
+                assert!(got == want, "{n} terms at {share:?}");
+            }
+        }
+        // Several pieces on the device.
+        check::<g1::Config>(&e, 40000, 3);
+        check::<g2::Config>(&e, 10000, 4);
+        check::<g1::Config>(&e, 1, 5);
+        check::<g1::Config>(&e, 0, 6);
+    }
+
+    /// Whatever the clocks say and whoever asks next, every sum is one side's once, the
+    /// device's from the back, and under a fixed share the cut is where it was put.
+    #[test]
+    fn sides_hand_out_every_sum_once() {
+        for (n, per) in [(0, 64), (1, 64), (50, 64), (3000, 64), (20000, 512)] {
+            let ends = ragged(n, n as u64 + 9);
+            for share in [
+                Share::Measured(0),
+                Share::Measured(300),
+                Share::Measured(1000),
+                Share::Fixed(0),
+                Share::Fixed(350),
+                Share::Fixed(1000),
+            ] {
+                for seed in 0..8u64 {
+                    let mut q = Sides::new(&ends, share, (per, 4 * per), (3, 2));
+                    let cut = q.fixed;
+                    let (mut x, mut clock) = (seed, 0u64);
+                    let (mut cpu, mut dev): (Vec<Range<usize>>, Vec<Range<usize>>) =
+                        (Vec::new(), Vec::new());
+                    let (mut cpu_open, mut dev_open) = (Vec::new(), Vec::new());
+                    while q.cpu_live + q.dev_live > 0
+                        || !cpu_open.is_empty()
+                        || !dev_open.is_empty()
+                    {
+                        x = x
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        clock += 1 + (x >> 40) % 5000;
+                        match (x >> 33) % 4 {
+                            0 if q.cpu_live > 0 && cpu_open.len() < 3 => {
+                                if let Some(run) = q.front() {
+                                    cpu_open.push(run);
+                                }
+                            }
+                            1 if q.dev_live > 0 && dev_open.len() < 2 => {
+                                if let Some(run) = q.back() {
+                                    dev_open.push(run);
+                                }
+                            }
+                            2 if !cpu_open.is_empty() => {
+                                let run: Range<usize> = cpu_open.remove(0);
+                                q.cpu_finished(q.terms(run.clone()), 1 + (x >> 20) % 9000);
+                                cpu.push(run);
+                            }
+                            3 if !dev_open.is_empty() => {
+                                let run: Range<usize> = dev_open.remove(0);
+                                q.dev_finished(q.terms(run.clone()), clock);
+                                dev.push(run);
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(q.lo, q.hi, "{n} terms at {share:?}: sums left");
+                    assert_eq!((q.cpu_flight, q.dev_flight), (0, 0));
+                    assert_eq!(q.cpu_done + q.dev_done, n);
+                    cpu.sort_by_key(|r| r.start);
+                    dev.sort_by_key(|r| r.start);
+                    let mut at = 0;
+                    for run in cpu.iter().chain(&dev) {
+                        assert_eq!(run.start, at, "{n} terms at {share:?}");
+                        assert!(run.end > run.start);
+                        at = run.end;
+                    }
+                    assert_eq!(at, ends.len());
+                    if let Some(cut) = cut {
+                        assert_eq!(q.dev_done, q.terms(cut..ends.len()), "{share:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -81,8 +81,9 @@ a beacon's key scale, the other multiplications and the group FFT's passes.
 scale holds, in either group. `G16_BLS_METAL_SECRET_PHASES_G1` and `_G2` (1 and 2) cut a
 secret ladder into that many dispatches, and `G16_BLS_METAL_SECRET_CPU_SHARE_G1` and
 `_G2` fix the permille of a secret call's points the CPU's ladders take, which a call
-otherwise sets from its measured rates. `G16_BLS_METAL_PROFILE` prints each secret call's
-stages on stderr. A contribution checks the next batch of points while the key scale runs
+otherwise sets from its measured rates; `G16_BLS_METAL_CPU_SHARE_G1` and `_G2` do the same
+for a public call, a beacon's key scale or a batch of setup's slot sums.
+`G16_BLS_METAL_PROFILE` prints each call's time and, for a secret one, its stages on stderr. A contribution checks the next batch of points while the key scale runs
 on this one, on a side pool of up to four threads, so the device does not wait on it.
 
 ## failure policies

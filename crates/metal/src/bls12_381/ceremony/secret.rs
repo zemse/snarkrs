@@ -512,18 +512,6 @@ impl Drop for Scratch {
     }
 }
 
-/// `items` packed by `pack` into the front of `buf`, in parallel.
-fn fill<T: Sync, P: Send>(buf: &Buffer, items: &[T], pack: impl Fn(&T) -> P + Sync) {
-    debug_assert!(buf.length() >= items.len() * core::mem::size_of::<P>());
-    // SAFETY: room for `items.len()` values of `P` (the callers size the buffer by the
-    // piece), and no command buffer that reads or writes it is in flight.
-    let dst =
-        unsafe { core::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut P, items.len()) };
-    dst.par_iter_mut()
-        .zip(items.par_iter())
-        .for_each(|(d, s)| *d = pack(s));
-}
-
 impl BlsMetalCeremony {
     /// The secret library, compiled once; an error from a failed compile, every time.
     fn secret_kernels(&self) -> Result<&SecretKernels, ProveError> {
@@ -1204,7 +1192,7 @@ mod tests {
                     e.secret_products::<P>(&pts, &raw).unwrap();
                     let secret = t.elapsed().as_secs_f64();
                     let t = std::time::Instant::now();
-                    to_affine::<P>(&e.mul::<P>(&pts, ks).unwrap());
+                    e.mul::<P>(&pts, ks).unwrap();
                     let variable = t.elapsed().as_secs_f64();
                     line.push_str(&format!(
                         " {name} {:.0} k/s (variable {:.0})",
