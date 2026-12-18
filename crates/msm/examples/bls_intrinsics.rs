@@ -3,8 +3,11 @@
 //! per operation (lower is better) or GB/s, single thread and over the whole rayon pool.
 //!
 //! - Fq, Fq2 and Fr on the raw layer and on ark-ff: multiply latency (one dependent chain),
-//!   then mul, sqr, add and sub throughput (eight interleaved chains).
-//! - Fq inversion (`inv`), the raw layer's and ark-ff's.
+//!   then mul, sqr, add and sub throughput (eight interleaved chains), and the pool's mul
+//!   with every thread timing itself, which tells a performance core from an efficiency one.
+//! - Fq inversion (`inv`), the raw layer's and ark-ff's, and (`binv`) the fill's shared
+//!   inversion per element, [`batch_invert`] and its variable-time twin over `Fq` and `Fq2`
+//!   at the fill's batch of 1024.
 //! - Fq on AVX-512 IFMA, eight lanes a vector, where the CPU has it: mul, sqr, add and sub
 //!   copied from `snarkrs_msm::bls12_381::ifma`, timed over four interleaved chains, and
 //!   (`ports`) how many `vpmadd52` and other zmm instructions the core starts a cycle.
@@ -13,12 +16,17 @@
 //!   MSMs use, then its running sum per bucket.
 //! - The whole MSM per bucket insert on random bases and dense scalars (IFMA unless
 //!   `G16_BLS_MSM_IFMA=0`, which is read once a process).
-//! - Sequential read bandwidth and random 128 B row gathers at working-set sizes from
-//!   L2 to DRAM.
+//! - Sequential read and copy bandwidth and random row gathers (128 B, an IFMA G1 base,
+//!   on x86_64; 96 B, a scalar G1 slot, elsewhere) at working-set sizes from L1 to DRAM.
+//!   Up to 32 MiB every pool thread sweeps a table of its own of that size (a task's
+//!   buckets, a transform's block); above, one table is shared.
 //! - rayon fork/join: an empty `join`, and a `par_iter` of `2 x threads` empty tasks.
 //!
-//! `cargo run --release -p snarkrs-msm --example bls_intrinsics -- [field|inv|ports|point|fill|msm|mem|pool]...`
-//! (default all). `REPS` (default 7) repeats each measurement and prints the median.
+//! `cargo run --release -p snarkrs-msm --example bls_intrinsics -- [field|inv|binv|ports|point|fill|msm|mem|pool]...`
+//! (default all). `REPS` (default 7) repeats each measurement and prints the median, or
+//! under `BEST=1` the best. The
+//! pool is rayon's, so `RAYON_NUM_THREADS=8` is the M2 Max's performance cores alone and
+//! `taskpolicy -b` with 4 threads its efficiency cores.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -28,8 +36,8 @@ use ark_ff::{Field, UniformRand};
 use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::fill::BucketFill;
-use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
-use snarkrs_field::bls12_381::raw::{RawFq, RawFq2, RawFr};
+use snarkrs_field::bls12_381::point::{batch_invert, batch_invert_vartime, BlsCurve, Xyzz};
+use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2, RawFr};
 use snarkrs_field::bls12_381::{g1, g2, Fq, Fq2, Fr};
 use snarkrs_msm::bls12_381::{msm, Bases, MsmCurve};
 
@@ -40,14 +48,30 @@ fn reps() -> usize {
         .unwrap_or(7)
 }
 
+/// The median of `v`, or under `BEST` its lowest.
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    v[v.len() / 2]
+    if best() {
+        v[0]
+    } else {
+        v[v.len() / 2]
+    }
 }
 
-/// Median over `reps()` of `f()`, which returns ns per op.
-fn med(f: impl Fn() -> f64) -> f64 {
+/// Whether `BEST` is set: every measurement then prints the best of its repeats, which on
+/// a machine other work shares is the nearest to what the hardware does.
+fn best() -> bool {
+    std::env::var_os("BEST").is_some()
+}
+
+/// Median over `reps()` of `f()`, which returns a time per op; the lowest under `BEST`.
+fn med(mut f: impl FnMut() -> f64) -> f64 {
     median((0..reps()).map(|_| f()).collect())
+}
+
+/// [`med`] for a rate: the highest under `BEST`.
+fn med_rate(mut f: impl FnMut() -> f64) -> f64 {
+    -med(|| -f())
 }
 
 /// `f(thread)` on every pool thread at once, returning ns per op of the aggregate: the
@@ -57,6 +81,27 @@ fn all_threads(ops_per_thread: usize, f: impl Fn(usize) + Sync) -> f64 {
     let s = Instant::now();
     rayon::broadcast(|ctx| f(ctx.index()));
     s.elapsed().as_nanos() as f64 / (ops_per_thread * t) as f64
+}
+
+/// `f(thread)` on every pool thread at once, each timing itself: the fastest and the
+/// slowest thread's ns per op and the sum of their rates in M op/s, the repeat with the
+/// highest sum. On cores of two kinds the wall time of [`all_threads`] is the slow kind's,
+/// which a stolen task would not wait for; the sum is what the pool can do.
+fn per_thread(ops_per_thread: usize, f: impl Fn(usize) + Sync) -> (f64, f64, f64) {
+    let one = || {
+        let ns: Vec<f64> = rayon::broadcast(|ctx| {
+            let s = Instant::now();
+            f(ctx.index());
+            s.elapsed().as_nanos() as f64 / ops_per_thread as f64
+        });
+        let fast = ns.iter().copied().fold(f64::MAX, f64::min);
+        let slow = ns.iter().copied().fold(0.0, f64::max);
+        (fast, slow, ns.iter().map(|x| 1e3 / x).sum::<f64>())
+    };
+    (0..reps())
+        .map(|_| one())
+        .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap())
+        .expect("at least one repeat")
 }
 
 const CHAIN: usize = 1 << 18;
@@ -162,7 +207,8 @@ fn chains<T: Ops>(table: &[T], op: Op, seed: usize) {
     black_box(x);
 }
 
-/// mul latency, then 1T throughput of mul, sqr, add and sub, then all-thread mul.
+/// mul latency, then 1T throughput of mul, sqr, add and sub, then all-thread mul, sqr and
+/// add.
 fn field_probe<T: Ops>(name: &str, table: Vec<T>) {
     let lat = || {
         let mut x = table[0];
@@ -180,17 +226,25 @@ fn field_probe<T: Ops>(name: &str, table: Vec<T>) {
             s.elapsed().as_nanos() as f64 / CHAIN as f64
         })
     };
-    let all = med(|| all_threads(CHAIN, |t| chains(&table, Op::Mul, t)));
+    let all = |op: Op| med(|| all_threads(CHAIN, |t| chains(&table, op, t)));
+    let all_mul = all(Op::Mul);
     println!(
-        "{:<14} mul lat {:7.2} ns | 1T tput mul {:7.2}  sqr {:7.2}  add {:6.2}  sub {:6.2} ns | all-thread mul {:7.3} ns/op ({:.0} M/s)",
+        "{:<14} mul lat {:7.2} ns | 1T tput mul {:7.2}  sqr {:7.2}  add {:6.2}  sub {:6.2} ns | all-thread mul {:7.3}  sqr {:7.3}  add {:6.3} ns/op ({:.0} M mul/s)",
         name,
         med(lat),
         tput(Op::Mul),
         tput(Op::Sqr),
         tput(Op::Add),
         tput(Op::Sub),
-        all,
-        1e3 / all
+        all_mul,
+        all(Op::Sqr),
+        all(Op::Add),
+        1e3 / all_mul
+    );
+    let (fast, slow, sum) = per_thread(CHAIN, |t| chains(&table, Op::Mul, t));
+    println!(
+        "{:<14} mul, every thread timing itself: fastest {fast:7.2} ns, slowest {slow:7.2} ns, rates summed {sum:.0} M mul/s",
+        ""
     );
 }
 
@@ -244,6 +298,50 @@ fn inv() {
         one(&ark),
         med(|| all_threads(N, ark)) * threads,
     );
+}
+
+/// The shared inversion per element at the fill's batch: `N` nonzero elements inverted in
+/// place, single thread and on every pool thread at once.
+fn binv_probe<F: BlsField>(name: &str, src: Vec<F>) {
+    const ROUNDS: usize = 64;
+    let run = |f: fn(&mut [F], &mut Vec<RawFq>)| {
+        let one = |t: usize| {
+            let mut v = src.clone();
+            v.rotate_left(t % src.len());
+            let mut scratch = Vec::new();
+            for _ in 0..ROUNDS {
+                f(&mut v, &mut scratch);
+            }
+            black_box(v);
+        };
+        let n = ROUNDS * src.len();
+        (
+            med(|| {
+                let s = Instant::now();
+                one(0);
+                s.elapsed().as_nanos() as f64 / n as f64
+            }),
+            med(|| all_threads(n, one)),
+        )
+    };
+    let (c1, ca) = run(batch_invert::<F>);
+    let (v1, va) = run(batch_invert_vartime::<F>);
+    println!(
+        "{name} batch inversion of {}: 1T {c1:6.1} ns/element, all-thread {ca:6.2} | vartime 1T {v1:6.1}, all-thread {va:6.2}",
+        src.len()
+    );
+}
+
+fn binv() {
+    let mut r = StdRng::seed_from_u64(4);
+    let fq: Vec<RawFq> = (0..1024)
+        .map(|_| RawFq::from_fq(&Fq::rand(&mut r)))
+        .collect();
+    let fq2: Vec<RawFq2> = (0..1024)
+        .map(|_| RawFq2::from_fq2(&Fq2::rand(&mut r)))
+        .collect();
+    binv_probe("Fq ", fq);
+    binv_probe("Fq2", fq2);
 }
 
 fn ports() {
@@ -711,6 +809,10 @@ fn point_probe<P: BlsCurve>(name: &str, gen: Vec<[P::F; 2]>) {
         med(add_all),
         med(dbl)
     );
+    let (fast, slow, sum) = per_thread(4 * iters, |t| madd_one(t, iters));
+    println!(
+        "{name} xyzz  madd, every thread timing itself: fastest {fast:7.1} ns, slowest {slow:7.1} ns, rates summed {sum:.1} M madd/s"
+    );
 }
 
 fn affine_points<P: BlsCurve>(n: usize, rng: &mut StdRng) -> Vec<[P::F; 2]>
@@ -836,60 +938,134 @@ fn msm_all() {
     msm_probe::<g2::Config>("G2", 18);
 }
 
+/// u64s in a gathered row: an IFMA G1 base on x86_64, a scalar G1 slot elsewhere.
+const ROW: usize = if cfg!(target_arch = "x86_64") { 16 } else { 12 };
+
 fn mem() {
-    // Sequential read: sum the u64s.
-    for mib in [1usize, 4, 32, 128, 512, 2048] {
-        let len = mib << 17;
-        let v: Vec<u64> = (0..len as u64).collect();
-        let one = |v: &[u64]| v.iter().fold(0u64, |a, &x| a.wrapping_add(x));
-        black_box(one(&v));
-        let t1 = med(|| {
+    let threads = rayon::current_num_threads();
+    for kib in [
+        64usize,
+        1 << 10,
+        4 << 10,
+        8 << 10,
+        32 << 10,
+        128 << 10,
+        512 << 10,
+        2048 << 10,
+    ] {
+        let len = kib << 7;
+        let bytes = (kib << 10) as f64;
+        // Every thread a table of its own while that fits a cache, one shared above.
+        let private = kib <= 32 << 10;
+        let tables: Vec<Vec<u64>> = (0..if private { threads } else { 1 })
+            .map(|_| (0..len as u64).collect())
+            .collect();
+        let v = &tables[0];
+        // At least 64 MiB of traffic a measurement.
+        let passes = ((64usize << 10) / kib).max(1);
+        let sum = |v: &[u64]| v.iter().fold(0u64, |a, &x| a.wrapping_add(x));
+        black_box(sum(v));
+        let read1 = med_rate(|| {
             let s = Instant::now();
-            black_box(one(&v));
-            (mib << 20) as f64 / s.elapsed().as_nanos() as f64
+            for _ in 0..passes {
+                black_box(sum(black_box(v)));
+            }
+            passes as f64 * bytes / s.elapsed().as_nanos() as f64
         });
-        let ta = med(|| {
+        let read_all = med_rate(|| {
             let s = Instant::now();
-            black_box(
-                v.par_chunks(1 << 16)
-                    .map(one)
-                    .reduce(|| 0, u64::wrapping_add),
-            );
-            (mib << 20) as f64 / s.elapsed().as_nanos() as f64
+            if private {
+                rayon::broadcast(|c| {
+                    for _ in 0..passes {
+                        black_box(sum(black_box(&tables[c.index()])));
+                    }
+                });
+                (threads * passes) as f64 * bytes / s.elapsed().as_nanos() as f64
+            } else {
+                black_box(
+                    v.par_chunks(len.div_ceil(threads))
+                        .map(sum)
+                        .reduce(|| 0, u64::wrapping_add),
+                );
+                bytes / s.elapsed().as_nanos() as f64
+            }
         });
-        // Random 128 B rows (an IFMA G1 base) gathered from a table this size.
-        let rows = (mib << 20) / 128;
+        // Copy: bytes copied a second, so the traffic is twice that.
+        let mut dst: Vec<Vec<u64>> = tables.iter().map(|t| vec![0u64; t.len()]).collect();
+        let copy1 = med_rate(|| {
+            let d = &mut dst[0];
+            let s = Instant::now();
+            for _ in 0..passes {
+                d.copy_from_slice(black_box(v));
+                black_box(&mut *d);
+            }
+            passes as f64 * bytes / s.elapsed().as_nanos() as f64
+        });
+        let copy_all = med_rate(|| {
+            let s = Instant::now();
+            if private {
+                dst.par_iter_mut().zip(&tables).for_each(|(d, t)| {
+                    for _ in 0..passes {
+                        d.copy_from_slice(black_box(t));
+                        black_box(&mut *d);
+                    }
+                });
+                (threads * passes) as f64 * bytes / s.elapsed().as_nanos() as f64
+            } else {
+                let chunk = len.div_ceil(threads);
+                dst[0]
+                    .par_chunks_mut(chunk)
+                    .zip(v.par_chunks(chunk))
+                    .for_each(|(d, t)| d.copy_from_slice(t));
+                bytes / s.elapsed().as_nanos() as f64
+            }
+        });
+        drop(dst);
+        // Random rows gathered from a table this size.
+        let rows = len / ROW;
         let idx: Vec<u32> = {
-            let mut rng = StdRng::seed_from_u64(mib as u64);
+            let mut rng = StdRng::seed_from_u64(kib as u64);
             (0..1 << 20)
                 .map(|_| rng.gen_range(0..rows as u32))
                 .collect()
         };
-        let gather = |idx: &[u32]| {
+        let gather = |v: &[u64], idx: &[u32]| {
             let mut a = 0u64;
             for &i in idx {
-                let r = &v[i as usize * 16..i as usize * 16 + 16];
-                a = a.wrapping_add(r[0] ^ r[15] ^ r[8]);
+                let r = &v[i as usize * ROW..i as usize * ROW + ROW];
+                a = a.wrapping_add(r[0] ^ r[ROW - 1] ^ r[ROW / 2]);
             }
             a
         };
         let g1 = med(|| {
             let s = Instant::now();
-            black_box(gather(&idx));
+            black_box(gather(v, &idx));
             s.elapsed().as_nanos() as f64 / idx.len() as f64
         });
         let ga = med(|| {
             let s = Instant::now();
-            black_box(
-                idx.par_chunks(1 << 14)
-                    .map(gather)
-                    .reduce(|| 0, u64::wrapping_add),
-            );
-            s.elapsed().as_nanos() as f64 / idx.len() as f64
+            if private {
+                rayon::broadcast(|c| black_box(gather(&tables[c.index()], &idx)));
+                s.elapsed().as_nanos() as f64 / (threads * idx.len()) as f64
+            } else {
+                black_box(
+                    idx.par_chunks(idx.len().div_ceil(threads))
+                        .map(|i| gather(v, i))
+                        .reduce(|| 0, u64::wrapping_add),
+                );
+                s.elapsed().as_nanos() as f64 / idx.len() as f64
+            }
         });
+        let size = if kib < 1024 {
+            format!("{kib} KiB")
+        } else {
+            format!("{} MiB", kib >> 10)
+        };
         println!(
-            "mem {mib:5} MiB  seq read 1T {t1:6.1} GB/s  all {ta:6.1} GB/s | random 128 B row 1T {g1:6.2} ns  all-thread {ga:6.3} ns/row ({:.1} GB/s)",
-            128.0 / ga
+            "mem {size:>8} ({})  seq read 1T {read1:6.1} GB/s  all {read_all:6.1} | copy 1T {copy1:6.1} GB/s  all {copy_all:6.1} | random {} B row 1T {g1:6.2} ns  all-thread {ga:6.3} ns/row ({:.1} GB/s)",
+            if private { "a thread" } else { "shared  " },
+            ROW * 8,
+            (ROW * 8) as f64 / ga
         );
     }
 }
@@ -950,9 +1126,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let want = |s: &str| args.is_empty() || args.iter().any(|a| a == s);
     println!(
-        "threads {}, reps {}, ifma env {:?}",
+        "threads {}, reps {} ({}), ifma env {:?}",
         rayon::current_num_threads(),
         reps(),
+        if best() { "best" } else { "median" },
         std::env::var("G16_BLS_MSM_IFMA").ok()
     );
     if want("field") {
@@ -960,6 +1137,9 @@ fn main() {
     }
     if want("inv") {
         inv();
+    }
+    if want("binv") {
+        binv();
     }
     if want("ports") {
         ports();

@@ -637,6 +637,12 @@ pub(crate) struct AccSet<'a> {
     pub stride: u32,
 }
 
+/// Whether `G16_BLS_METAL_PROFILE` is set: every kernel family then gets command buffers
+/// of its own.
+fn profile() -> bool {
+    std::env::var_os("G16_BLS_METAL_PROFILE").is_some()
+}
+
 /// Encodes one plan: its counting sort, then for each set its accumulations (one wide
 /// dispatch for all of a set's), merge and reduction. `scratch` must have been taken for
 /// the same sets, in order.
@@ -655,6 +661,12 @@ pub(crate) fn encode_plan(
     let np = plan.n_points();
     let constant = plan.dummy_rows > 0;
 
+    // `G16_BLS_METAL_PROFILE=1` gives the counting sort, each set's accumulation, its merge
+    // and its reduction buffers of their own, so `G16_METAL_CB_TIMES=1` times each.
+    let profile = profile();
+    if profile {
+        sub.cut();
+    }
     // The counting sort: a few scalar reads and atomics per point and window, charged as
     // a tenth of a mixed addition each.
     sub.charge(np * plan.n_windows / 10);
@@ -687,9 +699,11 @@ pub(crate) fn encode_plan(
     set_params(&enc, 4, &p);
     crate::enc::dispatch_1d(&enc, &pipes.scatter, np, 256);
 
-    let profile = std::env::var_os("G16_BLS_METAL_PROFILE").is_some();
     for (set, k) in sets.iter().zip(&scratch.sets) {
         debug_assert_eq!((set.bases.group, set.n), (k.group, k.n));
+        if profile {
+            sub.cut();
+        }
         let b = set.bases;
         let gp = pipes.group(b.group);
         // A full addition is about 1.5 mixed ones, and so is a complete one.
@@ -765,8 +779,6 @@ pub(crate) fn encode_plan(
             continue;
         }
 
-        // `G16_BLS_METAL_PROFILE=1` gives the merge and the reduction buffers of their own,
-        // so `G16_METAL_CB_TIMES=1` times each.
         if profile {
             sub.cut();
         }
@@ -877,6 +889,9 @@ pub(crate) fn encode_ones(
         return;
     }
     let gp = pipes.group(group);
+    if profile() {
+        sub.cut();
+    }
     sub.charge(n * if group == Group::G2 { G2_WEIGHT } else { 1 });
     let enc = sub.enc("bls msm ones");
     enc.setComputePipelineState(&gp.ones);
@@ -936,6 +951,9 @@ pub(crate) fn encode_presum(
     assert!(sets.len() <= 4, "at most four pre-sum sets a dispatch");
     let gp = pipes.group(group);
     let weight = if group == Group::G2 { G2_WEIGHT } else { 1 };
+    if profile() {
+        sub.cut();
+    }
     sub.charge(sets.len() * g.entries * weight);
     let enc = sub.enc("bls msm presum");
     enc.setComputePipelineState(&gp.presum);

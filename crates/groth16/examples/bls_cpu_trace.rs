@@ -13,8 +13,9 @@
 //!
 //! `segments` times, in `ROUNDS` interleaved rounds (default 11) in rotating order: the
 //! whole proof (stage split from `StageTimings`, every proof verified against vkey.json outside the timed
-//! region), one coset transform alone, and each MSM alone over the whole pool (A, B in
-//! G1, B in G2, the merged H+L, and H and L apart). Prints medians in ms. `PROOF_OUT=dir`
+//! region), one coset transform alone, and each MSM alone over the whole pool, planned for
+//! half of it as the proof plans its joined four (A, B in G1, B in G2, the merged H+L, and
+//! H and L apart). Prints medians in ms. `PROOF_OUT=dir`
 //! writes the first proof and public signals as snarkjs JSON for an outside check.
 //!
 //! `ntt LOG` instead of DIR times one BLS12-381 coset transform against BN254's on a
@@ -34,7 +35,7 @@ use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
 use snarkrs_formats::{Matrix, ProvingKeyOf};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
-use snarkrs_msm::bls12_381::{glv, msm_view_with, msm_with, G1Bases, G2Bases, Work};
+use snarkrs_msm::bls12_381::{glv, msm_view_on, G1Bases, G2Bases, Work};
 use snarkrs_ntt::bls12_381::CosetNtt;
 
 // Copies of snarkrs_msm::bls12_381's private constants.
@@ -353,8 +354,17 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
         + (t.side_madds + t.sum_madds) * madd
         + (t.sum_adds + combine_adds) * xadd
         + horner_dbl * xdbl;
-    // An IFMA row: x and y, 8 radix-2^52 limbs of 8 B per Fq.
-    let ifma_row = if g2 { 256 } else { 128 };
+    // A bucket and a base slot: x and y, on the IFMA fill 8 radix-2^52 limbs of 8 B per Fq,
+    // on the scalar one 6 limbs of 8 B.
+    let fq = if ifma_fill() { 64 } else { 48 };
+    let (row, layout) = (
+        if g2 { 4 * fq } else { 2 * fq },
+        if ifma_fill() {
+            "IFMA rows"
+        } else {
+            "affine x, y"
+        },
+    );
     println!(
         "  {name}: bases {} (infinity {inf}), scalars zero {zero} one {one} other {}; \
          GLV entries {m} ({:.2} per nonzero scalar)",
@@ -364,9 +374,9 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
     );
     println!(
         "    plan: c {c}, windows {windows}, ranges {r}, tasks {}, buckets/task {nb}, batch {batch}, \
-         bucket table/task {} KiB (IFMA rows)",
+         bucket table/task {} KiB ({layout})",
         windows * r,
-        nb * ifma_row / 1024
+        nb * row / 1024
     );
     println!(
         "    fill: inserts {} (first {} = {:.1}%), affine adds {}, inversion rounds {} \
@@ -411,8 +421,8 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
         fq_mults as f64 / 1e6,
         (t.adds * affine_add + t.side_madds * madd) as f64 / 1e6,
         (t.sum_madds * madd + t.sum_adds * xadd) as f64 / 1e6,
-        (t.inserts * ifma_row as u64) as f64 / (1 << 20) as f64,
-        ifma_row,
+        (t.inserts * row as u64) as f64 / (1 << 20) as f64,
+        row,
         (scan_bytes * windows as u64) as f64 / (1 << 20) as f64,
         windows,
         scan_bytes as f64 / (1 << 20) as f64
@@ -478,12 +488,15 @@ fn counts(pk: &ProvingKeyOf<Bls12_381>, w: &[Fr], h: &[Fr]) {
     println!(
         "segment 1  3 x intt_coset_ntt in parallel (rayon::join), each n/2 log n inverse + n coset + n/2 log n forward butterflies"
     );
+    // The scalar transform's coset table is two factors, one more multiply an element; the
+    // IFMA one keeps the whole table.
+    let coset = if ifma { 1 } else { 2 };
     println!(
-        "  per vector ({}): butterflies {}, Fr muls {} (1 a butterfly + n coset), {} wide passes each way \
+        "  per vector ({}): butterflies {}, Fr muls {} (1 a butterfly + {coset} n coset), {} wide passes each way \
          in {} sweeps over {} MiB + 1 fused sweep in {}-element blocks, {} sweeps in all; traffic ~{} MiB per vector",
         if ifma { "AVX-512 IFMA" } else { "scalar" },
         n as u64 * log,
-        n as u64 * log + n as u64,
+        n as u64 * log + coset * n as u64,
         wide,
         sweeps,
         (n * 32) >> 20,
@@ -491,7 +504,10 @@ fn counts(pk: &ProvingKeyOf<Bls12_381>, w: &[Fr], h: &[Fr]) {
         2 * sweeps + 1,
         ((2 * sweeps + 1) * 2 * n as u64 * 32) >> 20
     );
-    println!("  total Fr muls {}", 3 * (n as u64 * log + n as u64));
+    println!(
+        "  total Fr muls {}",
+        3 * (n as u64 * log + coset * n as u64)
+    );
     println!(
         "segment 2  pointwise H = A*B - C: {n} Fr muls, {} MiB read, {} MiB written",
         (3 * n * 32) >> 20,
@@ -566,6 +582,8 @@ fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381
     let ntt_input: Vec<Fr> = (0..n as u64).map(|i| Fr::from(i * 7 + 3)).collect();
     drop(pk2);
 
+    // BlsCpuBackend's msm_threads: an MSM alone is planned as the proof plans it.
+    let planned = rayon::current_num_threads().div_ceil(2);
     let mut rng = StdRng::seed_from_u64(7);
     let names = [
         "prove", "ntt x1", "ntt x3", "msm A", "msm B1", "msm B2", "msm HL", "msm H", "msm L",
@@ -624,35 +642,46 @@ fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381
             }
             3 => {
                 let s = Instant::now();
-                let _ = std::hint::black_box(msm_with(&a, w, Work::Variable));
+                let _ = std::hint::black_box(msm_view_on(a.all(), w, Work::Variable, planned));
                 ms(s)
             }
             4 => {
                 let s = Instant::now();
-                let _ = std::hint::black_box(msm_with(&b1, w, Work::Variable));
+                let _ = std::hint::black_box(msm_view_on(b1.all(), w, Work::Variable, planned));
                 ms(s)
             }
             5 => {
                 let s = Instant::now();
-                let _ = std::hint::black_box(msm_with(&b2, w, Work::Variable));
+                let _ = std::hint::black_box(msm_view_on(b2.all(), w, Work::Variable, planned));
                 ms(s)
             }
             6 => {
                 let s = Instant::now();
-                let _ = std::hint::black_box(msm_with(&hl, &hl_scalars, Work::Variable));
+                let _ = std::hint::black_box(msm_view_on(
+                    hl.all(),
+                    &hl_scalars,
+                    Work::Variable,
+                    planned,
+                ));
                 ms(s)
             }
             7 => {
                 let s = Instant::now();
-                let _ = std::hint::black_box(msm_view_with(hl.view(0..h_len), &h, Work::Variable));
+                let _ = std::hint::black_box(msm_view_on(
+                    hl.view(0..h_len),
+                    &h,
+                    Work::Variable,
+                    planned,
+                ));
                 ms(s)
             }
             _ => {
                 let s = Instant::now();
-                let _ = std::hint::black_box(msm_view_with(
+                let _ = std::hint::black_box(msm_view_on(
                     hl.view(h_len..hl.len()),
                     private,
                     Work::Variable,
+                    planned,
                 ));
                 ms(s)
             }
