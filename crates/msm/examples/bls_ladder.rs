@@ -49,17 +49,35 @@ fn run<P: BatchCurve>(name: &str, batch: usize, reps: usize, radix4: bool, secre
     }
     let sums = ends.len();
     let threads = rayon::current_num_threads();
-    let one = |st: &mut BatchState<P::F>| {
+    let run = |st: &mut BatchState<P::F>| {
         let mut out = vec![None; sums];
         if secret {
             batch::mul_batch_secret_in::<P>(st, &pts, &ks, &mut out);
         } else {
             batch::mul_sums_in::<P>(st, &pts, &ks, &ends, &mut out);
         }
-        std::hint::black_box(&out);
+        out
+    };
+    let one = |st: &mut BatchState<P::F>| {
+        std::hint::black_box(run(st));
     };
     let mut st = BatchState::default();
-    one(&mut st);
+    // The warm-up's sums against ark's: term `t` is over `proj[t]`, B's and C's two over A's
+    // neighbours.
+    let out = run(&mut st);
+    let mut start = 0;
+    for (j, &end) in ends.iter().enumerate() {
+        if j % (sums / 16).max(1) == 0 || j + 1 == sums {
+            let want: Projective<P> = (start..end)
+                .map(|t| proj[if radix4 && t % 5 >= 3 { t - 2 } else { t }] * ks[t])
+                .sum();
+            assert!(
+                out[j] == Some(P::raw_xy(&want.into_affine())),
+                "{name}: sum {j} differs from ark's"
+            );
+        }
+        start = end;
+    }
     let single = median(
         (0..reps)
             .map(|_| {

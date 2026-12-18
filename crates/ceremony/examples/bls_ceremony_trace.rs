@@ -31,7 +31,9 @@
 //! `segments` times each segment alone over the pool, a median of `REPS` (default 5), on
 //! the files a `cer.sh` round leaves in DIR: `pot_b.ptau` (one contribution and a beacon),
 //! `pot_final.ptau` (prepared) and `c0.zkey`. `phase2` does the same for the phase-2
-//! commands on the files `p2.sh` leaves: `pot_final.ptau`, `c0.zkey` and `cb.zkey`.
+//! commands on the files `p2.sh` leaves: `pot_final.ptau`, `c0.zkey` and `cb.zkey`, and
+//! holds what it times to something else: the composed sections to `c0.zkey`'s, the secret
+//! key scale to the public one, every multiexp to arkworks'.
 //!
 //! `synth` writes an r1cs with general coefficients, which the js_* circuits lack.
 //!
@@ -2023,6 +2025,17 @@ fn zkey_g2(body: &[u8]) -> Vec<Affine<g2::Config>> {
     binfile::decode_records(body, 192, Affine::identity(), |_, b| binfile::g2_of::<C>(b)).unwrap()
 }
 
+/// Panics unless `got` is arkworks' sum over the same bases and scalars.
+fn held<P: ark_ec::short_weierstrass::SWCurveConfig<ScalarField = Fr>>(
+    what: &str,
+    bases: &[Affine<P>],
+    scalars: &[Fr],
+    got: ark_ec::short_weierstrass::Projective<P>,
+) {
+    let want = snarkrs_ceremony::ark::msm("held", bases, scalars).unwrap();
+    assert!(got == want, "{what}: not arkworks' sum");
+}
+
 fn uniform128(n: usize, seed: u64) -> Vec<Fr> {
     let mut r = ChaCha20Rng::seed_from_u64(seed);
     (0..n)
@@ -2132,6 +2145,18 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
     compose_total += t;
     row("B2 compose (G2)", t);
     let b2 = compose_points_g2::<C>(acc.b.all(), &bases, &r1cs, msm).unwrap();
+    // The composed sections against the key `groth16 setup` wrote from them (delta is 1).
+    let made = BinFile::open(&dir.join("c0.zkey"), ZKEY_MAGIC, 2).expect("c0.zkey");
+    for (id, out) in [3, S_C, 5, 6].into_iter().zip(&outs1) {
+        assert!(
+            zkey_g1(made.unique_section(id).unwrap()) == *out,
+            "section {id} is not c0.zkey's"
+        );
+    }
+    assert!(
+        zkey_g2(made.unique_section(7).unwrap()) == b2,
+        "section 7 is not c0.zkey's"
+    );
     row(
         "H points (odd elements of the 2D block, decoded)",
         time(reps, || {
@@ -2238,6 +2263,18 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
                 std::hint::black_box(p);
             }
         });
+        // The two ladders against each other.
+        for p in &pts {
+            let (mut a, mut b) = (p.clone(), p.clone());
+            BlsCeremony
+                .apply_secret_key_g1(&mut a, k, Fr::one())
+                .unwrap();
+            BlsCeremony.apply_key_g1(&mut b, k, Fr::one()).unwrap();
+            assert!(
+                a == b,
+                "section {id}: the secret and public key scales differ"
+            );
+        }
         let mut out = vec![0u8; body.len()];
         let all: Vec<_> = pts.concat();
         let e = time(reps, || {
@@ -2300,6 +2337,14 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
             }
         }),
     );
+    for ((a, b), k) in c_init
+        .chunks(1 << 18)
+        .zip(c_fin.chunks(1 << 18))
+        .zip(l_k.chunks(1 << 18))
+    {
+        held("L check, init", a, k, bls::msm("l", msm, a, k).unwrap());
+        held("L check, final", b, k, bls::msm("l", msm, b, k).unwrap());
+    }
     // The H check.
     let n = domain - 1;
     row(
@@ -2326,6 +2371,12 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
         time(reps, || {
             let _ = std::hint::black_box(bls::msm("h", msm, &diff, &coeffs[..n]).unwrap());
         }),
+    );
+    held(
+        "H check, differences",
+        &diff,
+        &coeffs[..n],
+        bls::msm("h", msm, &diff, &coeffs[..n]).unwrap(),
     );
     let dom = DomainOf::<C>::new(domain).unwrap();
     let double = DomainOf::<C>::new(2 * domain).unwrap();
@@ -2356,6 +2407,12 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
             let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&hp, &shifted));
         }),
     );
+    held(
+        "H check, section 9",
+        &hp,
+        &shifted,
+        snarkrs_msm::bls12_381::msm_affine(&hp, &shifted),
+    );
 
     println!("\n## zkey verify r1cs --check=random, its own segments (on cb.zkey)");
     let full: Vec<Fr> = {
@@ -2375,6 +2432,18 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
             let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&tg2, &full));
         }),
     );
+    held(
+        "combine, tauG1",
+        &tg1,
+        &full,
+        snarkrs_msm::bls12_381::msm_affine(&tg1, &full),
+    );
+    held(
+        "combine, tauG2",
+        &tg2,
+        &full,
+        snarkrs_msm::bls12_381::msm_affine(&tg2, &full),
+    );
     let r128 = uniform128(n_vars, 8);
     for (id, label) in [(5u32, "A"), (6, "B1")] {
         let body = fz.unique_section(id).unwrap();
@@ -2388,6 +2457,12 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
         let m = time(reps, || {
             let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&p, &r128));
         });
+        held(
+            "reduce",
+            &p,
+            &r128,
+            snarkrs_msm::bls12_381::msm_affine(&p, &r128),
+        );
         let mut u = vec![0u8; p.len() * 96];
         let e = time(reps, || {
             u.par_chunks_exact_mut(96)
@@ -2410,6 +2485,12 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
     let m = time(reps, || {
         let _ = std::hint::black_box(snarkrs_msm::bls12_381::msm_affine(&p, &r128));
     });
+    held(
+        "reduce B2",
+        &p,
+        &r128,
+        snarkrs_msm::bls12_381::msm_affine(&p, &r128),
+    );
     let mut u = vec![0u8; p.len() * 192];
     let e = time(reps, || {
         u.par_chunks_exact_mut(192)
