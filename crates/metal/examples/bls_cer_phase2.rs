@@ -209,7 +209,7 @@ mod imp {
             "  a product is a thread: G1 a table of 7 XYZZ adds, 132 doublings and at most 66 adds (33 windows of 4 bits over two 128-bit halves); G2 7, 68 and at most 68 (17 windows over four base-z digits)"
         );
         println!(
-            "  terms of coefficient 1 or -1 are XYZZ mixed adds on the host's pool, the tasks of a batch side by side; slots under {} terms go to the CPU's ladders whole, as do calls under {} terms",
+            "  terms of coefficient 1 or -1 are XYZZ mixed adds on the host's pool, the tasks of a batch side by side; a multiexp under {} bases and a call under {} terms stay on the CPU",
             BlsMsmBackend::min_points(&metal),
             BlsMsmBackend::min_points(&metal)
         );
