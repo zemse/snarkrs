@@ -1914,10 +1914,16 @@ fn block_range(block: &[u8], stride: usize, range: Range<usize>) -> Result<&[u8]
         })
 }
 
-/// Terms per rayon task in [`compose`], counting a slot that goes to the multiexp as
+/// Most terms per rayon task in [`compose`], counting a slot that goes to the multiexp as
 /// none. The task's slots are one [`glv::mul_sums_xyzz_in`] batch, which shares an
 /// inversion per ladder step across all of them and holds a table per term.
 const TERMS_PER_TASK: usize = 4096;
+
+/// Tasks a thread that [`compose`] cuts a section into while they are no shorter than
+/// [`TERMS_PER_TASK_MIN`] terms: a section of three tasks leaves nine threads of twelve
+/// idle.
+const TASKS_PER_THREAD: usize = 4;
+const TERMS_PER_TASK_MIN: usize = 512;
 
 /// Most terms under one ladder in [`compose`]; a larger slot is several sums. The terms of
 /// a sum share its doublings, but each step of the batch takes as many inversion rounds as
@@ -1955,13 +1961,17 @@ where
         }
     };
     // Contiguous slot ranges of about `per_task` terms each.
+    let ladders = slots.iter().map(<[_]>::len);
+    let ladders: usize = ladders.filter(|&n| n < MULTIEXP_MIN_TERMS).sum();
+    let per_task = (ladders / (TASKS_PER_THREAD * rayon::current_num_threads()))
+        .clamp(TERMS_PER_TASK_MIN, TERMS_PER_TASK);
     let mut tasks = Vec::new();
     let (mut from, mut terms) = (0, 0);
     for (i, slot) in slots.iter().enumerate() {
         if slot.len() < MULTIEXP_MIN_TERMS {
             terms += slot.len();
         }
-        if terms >= TERMS_PER_TASK {
+        if terms >= per_task {
             tasks.push(from..i + 1);
             (from, terms) = (i + 1, 0);
         }
