@@ -37,7 +37,7 @@ use snarkrs_field::raw::RawField;
 use snarkrs_field::{AffineRepr, Bn254, CurveGroup, CurveId, FftField, Fr, One, PrimeField, Zero};
 use snarkrs_formats::binfile;
 use snarkrs_msm::glv::{self, GlvField};
-use snarkrs_msm::xyzz::{RawCurve, Xyzz};
+use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::{AccelError, MsmBackend};
 
 use crate::ptau::{self, PtauOf};
@@ -1932,7 +1932,8 @@ const TERMS_PER_TASK_MIN: usize = 512;
 const TERMS_PER_SUM: usize = 16;
 
 /// [`compose_points_g1`] over any group: `base` and `scalar` give a term's point and
-/// coefficient, `msm` takes the slots of at least `MULTIEXP_MIN_TERMS` terms.
+/// coefficient, `msm` takes what a slot of at least `MULTIEXP_MIN_TERMS` terms comes to
+/// ([`merged`]).
 ///
 /// The smaller slots go through batched ladders rather than one multiplication per term
 /// ([`glv::mul_sums_xyzz_in`]): the terms of a slot, up to [`TERMS_PER_SUM`] at a time,
@@ -2272,9 +2273,114 @@ where
         if let Some((_, e)) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(e);
         }
-        sum += combine(&points, &scalars, msm)?;
+        sum += merged(&points, &scalars, msm)?;
     }
     Ok(sum)
+}
+
+/// One piece of [`multiexp`]: the terms of one coefficient, up to its sign, as one term on
+/// the sum of their bases, as [`merge_slot`] has a ladder's, the wire ONE's slot being
+/// where a circuit's constants meet. Those of 1 and -1 are summed and no term at all, and
+/// what is left is `msm`'s from `MULTIEXP_MIN_TERMS` terms and ladders below. A sum that
+/// is the identity takes its terms with it, and a piece no two of whose coefficients agree
+/// goes to `msm` as it came.
+fn merged<P, M>(points: &[Affine<P>], scalars: &[Fr], msm: &M) -> Result<Projective<P>, AccelError>
+where
+    P: RawCurve<RF: GlvField>,
+    M: Fn(&[Affine<P>], &[Fr]) -> Result<Projective<P>, AccelError> + Sync,
+{
+    if points.len() != scalars.len() {
+        return combine(points, scalars, msm);
+    }
+    // The Montgomery form is as unique as the value: `k` and `-k` under one key, the
+    // lesser of the two, and a term is added where its coefficient is the key's.
+    let mut keyed: Vec<([u64; 4], u32)> = scalars
+        .par_iter()
+        .enumerate()
+        .with_min_len(GATHER_TASK)
+        .map(|(u, k)| (k.0 .0.min((-*k).0 .0), u as u32))
+        .collect();
+    keyed.par_sort_unstable();
+    if keyed.windows(2).all(|w| w[0].0 != w[1].0) {
+        return combine(points, scalars, msm);
+    }
+    // A run of one key is cut where the tasks are, and put together again below.
+    let parts: Vec<_> = keyed
+        .par_chunks(GATHER_TASK)
+        .map(|chunk| {
+            let mut sums: Vec<([u64; 4], Xyzz<P::RF>)> = Vec::new();
+            for &(key, u) in chunk {
+                if sums.last().is_none_or(|l| l.0 != key) {
+                    sums.push((key, Xyzz::ZERO));
+                }
+                let q = &points[u as usize];
+                if q.infinity {
+                    continue;
+                }
+                let (x, y) = P::raw_xy(q);
+                let y = if scalars[u as usize].0 .0 == key {
+                    y
+                } else {
+                    y.neg()
+                };
+                if let Some(l) = sums.last_mut() {
+                    l.1.madd(x, y);
+                }
+            }
+            sums
+        })
+        .collect();
+    let mut sums: Vec<([u64; 4], Xyzz<P::RF>)> = Vec::new();
+    for (key, sum) in parts.into_iter().flatten() {
+        match sums.last_mut() {
+            Some(l) if l.0 == key => l.1.add_assign(&sum),
+            _ => sums.push((key, sum)),
+        }
+    }
+    let unit = Fr::one().0 .0.min((-Fr::one()).0 .0);
+    let mut total = Xyzz::<P::RF>::ZERO;
+    let mut bases = Vec::with_capacity(sums.len());
+    let mut coefs = Vec::with_capacity(sums.len());
+    for (key, sum) in sums {
+        let k = Fr::new_unchecked(ark_ff::BigInt(key));
+        if sum.is_zero() || k.is_zero() {
+            continue;
+        }
+        if key == unit {
+            total.add_assign(&if k.is_one() {
+                sum
+            } else {
+                Xyzz {
+                    y: sum.y.neg(),
+                    ..sum
+                }
+            });
+        } else {
+            bases.push(sum);
+            coefs.push(k);
+        }
+    }
+    if bases.len() >= MULTIEXP_MIN_TERMS {
+        let mut affine = vec![Affine::<P>::identity(); bases.len()];
+        settle::<P>(&bases, &mut Vec::new(), &mut affine);
+        return Ok(combine(&affine, &coefs, msm)? + to_projective(&total));
+    }
+    let ends: Vec<usize> = (0..bases.len())
+        .step_by(TERMS_PER_SUM)
+        .map(|at| (at + TERMS_PER_SUM).min(bases.len()))
+        .collect();
+    let mut out = vec![Xyzz::ZERO; ends.len()];
+    glv::mul_sums_xyzz_in(
+        &mut glv::BatchState::default(),
+        &bases,
+        &coefs,
+        &ends,
+        &mut out,
+    );
+    for o in out.iter().filter(|o| !o.is_zero()) {
+        total.madd(o.x, o.y);
+    }
+    Ok(to_projective(&total))
 }
 
 /// snarkjs' multiexp branch (`zkey_new.js:476-481`) for a slot of at least
@@ -2298,7 +2404,6 @@ where
 mod tests {
     use super::*;
     use snarkrs_field::{G1Affine, G1Projective};
-    use snarkrs_msm::xyzz::to_projective;
 
     /// A circuit of three and a bit [`SCALAR_BLOCK`]s: the scalars of its rows taken in
     /// pieces, as [`combine_sections`] takes a large circuit's, are the ones taken whole,
@@ -2631,6 +2736,110 @@ mod tests {
             assert!(scalars.iter().all(|s| !s.is_zero()));
             assert!(points.iter().all(|p| !p.is_zero()));
         }
+    }
+
+    /// [`merged`] on a multiexp's slot: repeated, opposite, cancelling and unique
+    /// coefficients, units, zeros and bases at the identity sum to what they did, `msm`
+    /// is handed one term a coefficient and no identity once `MULTIEXP_MIN_TERMS` are
+    /// left and nothing under that, and a slot no two of whose coefficients agree as it
+    /// came.
+    fn merges<P: RawCurve<RF: GlvField, ScalarField = Fr>>(seed: u64) {
+        use ark_ff::UniformRand;
+        use rand_chacha::rand_core::SeedableRng;
+        use snarkrs_field::PrimeGroup;
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
+        let g = Projective::<P>::generator() * Fr::rand(&mut rng);
+        let point = |i: usize| (g * Fr::from(i as u64)).into_affine();
+        let literal = |b: &[Affine<P>], s: &[Fr]| -> Projective<P> {
+            b.iter().zip(s).map(|(b, s)| *b * *s).sum()
+        };
+        let seen = std::sync::Mutex::new(Vec::<(Vec<Affine<P>>, Vec<Fr>)>::new());
+        let msm = |b: &[Affine<P>], s: &[Fr]| -> Result<Projective<P>, AccelError> {
+            seen.lock().unwrap().push((b.to_vec(), s.to_vec()));
+            Ok(literal(b, s))
+        };
+        let run = |bases: &[Affine<P>], scalars: &[Fr]| {
+            seen.lock().unwrap().clear();
+            let got = merged(bases, scalars, &msm).unwrap();
+            assert_eq!(got.into_affine(), literal(bases, scalars).into_affine());
+            std::mem::take(&mut *seen.lock().unwrap())
+        };
+        let (one, identity) = (Fr::one(), Affine::<P>::identity());
+        let [a, c, d, e, f] = [(); 5].map(|()| Fr::rand(&mut rng));
+        // `a` on five bases and `-a` on two, one of them a base `a` is on; `c` on a base
+        // and its own negation, `d` on a base and on that base negated; `e` on one base
+        // twice; units of both signs, one base twice; the identity under a repeated
+        // coefficient, one of its own and a unit; a coefficient of zero.
+        let mut terms: Vec<(Affine<P>, Fr)> = (2..7).map(|i| (point(i), a)).collect();
+        terms.extend([(point(3), -a), (point(50), -a)]);
+        terms.extend([(point(60), c), (point(60), -c)]);
+        terms.extend([(point(61), d), ((-point(61).into_group()).into_affine(), d)]);
+        terms.extend([(point(70), e), (point(70), e)]);
+        terms.extend((0..40).map(|i| (point(100 + i), if i % 3 == 0 { -one } else { one })));
+        terms.extend([(point(100), -one), (point(101), one)]);
+        terms.extend([(identity, a), (identity, f), (identity, one)]);
+        terms.push((point(7), Fr::zero()));
+        let fixed = terms.len();
+        for unique in [0, 10, MULTIEXP_MIN_TERMS - 3, MULTIEXP_MIN_TERMS + 20] {
+            terms.truncate(fixed);
+            terms.extend((0..unique).map(|i| (point(1000 + i), Fr::rand(&mut rng))));
+            // The repeats apart from each other.
+            let n = terms.len();
+            let (bases, scalars): (Vec<_>, Vec<_>) = (0..n).map(|i| terms[i * 89 % n]).unzip();
+            let seen = run(&bases, &scalars);
+            // `a` and `e`, and each coefficient of its own.
+            if unique + 2 < MULTIEXP_MIN_TERMS {
+                assert!(seen.is_empty(), "{unique}");
+                continue;
+            }
+            assert_eq!(seen.len(), 1);
+            let (b, mut ks) = seen[0].clone();
+            assert_eq!((b.len(), ks.len()), (unique + 2, unique + 2));
+            assert!(b.iter().all(|b| !b.infinity));
+            ks.iter_mut().for_each(|k| *k = (*k).min(-*k));
+            ks.sort_unstable();
+            assert!(ks.windows(2).all(|w| w[0] != w[1]));
+            assert!(ks.iter().all(|k| !k.is_zero() && *k != one.min(-one)));
+        }
+        // Nothing to merge: the slot as it came.
+        let (bases, scalars): (Vec<_>, Vec<_>) = (0..MULTIEXP_MIN_TERMS + 5)
+            .map(|i| {
+                (
+                    if i == 9 { identity } else { point(i + 2) },
+                    Fr::rand(&mut rng),
+                )
+            })
+            .unzip();
+        assert_eq!(run(&bases, &scalars), [(bases.clone(), scalars.clone())]);
+        // Runs longer than a task, and a slot that cancels: nothing for `msm`.
+        let (bases, scalars): (Vec<_>, Vec<_>) = (0..5 * GATHER_TASK + 7)
+            .map(|i| match i % 5 {
+                0 | 1 => (point(2 + i % 300), a),
+                2 => (point(2 + i % 301), -one),
+                _ => (point(2 + i % 302), one),
+            })
+            .unzip();
+        assert!(run(&bases, &scalars).is_empty());
+        let (bases, scalars): (Vec<_>, Vec<_>) = (0..MULTIEXP_MIN_TERMS)
+            .map(|i| {
+                (
+                    point(2 + i / 2),
+                    [one, -one, a, -a][(i + i / 2) % 2 + i / 2 % 2 * 2],
+                )
+            })
+            .unzip();
+        assert!(run(&bases, &scalars).is_empty());
+        assert!(merged(&bases, &scalars, &msm).unwrap().is_zero());
+    }
+
+    #[test]
+    fn merged_keeps_the_sum_g1() {
+        merges::<snarkrs_field::g1::Config>(6);
+    }
+
+    #[test]
+    fn merged_keeps_the_sum_g2() {
+        merges::<snarkrs_field::g2::Config>(7);
     }
 
     #[test]
