@@ -37,7 +37,7 @@ use snarkrs_field::raw::RawField;
 use snarkrs_field::{AffineRepr, Bn254, CurveGroup, CurveId, FftField, Fr, One, PrimeField, Zero};
 use snarkrs_formats::binfile;
 use snarkrs_msm::glv::{self, GlvField};
-use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
+use snarkrs_msm::xyzz::{RawCurve, Xyzz};
 use snarkrs_msm::{AccelError, MsmBackend};
 
 use crate::ptau::{self, PtauOf};
@@ -1939,8 +1939,9 @@ const TERMS_PER_SUM: usize = 16;
 /// share their doublings, and the batch shares each step's inversion across the task. A
 /// coefficient of 1 or -1, which is most of them on some circuits, is an addition and no
 /// ladder, and the terms of a slot that share any other coefficient, up to its sign, are
-/// one ladder on the sum of their bases ([`merge_slot`]). An error is the one of the
-/// lowest failing slot, as a serial walk would report it.
+/// one ladder on the sum of their bases ([`merge_slot`]). A task's slots come out affine
+/// on one inversion ([`settle`]). An error is the one of the lowest failing slot, as a
+/// serial walk would report it.
 pub(crate) fn compose<P, B, S, M>(
     slots: SlotRange<'_>,
     base: B,
@@ -1979,7 +1980,7 @@ where
     if from < slots.len() {
         tasks.push(from..slots.len());
     }
-    let mut acc = vec![Projective::<P>::zero(); slots.len()];
+    let mut acc = vec![Affine::<P>::identity(); slots.len()];
     let mut rest = acc.as_mut_slice();
     let mut parts = Vec::with_capacity(tasks.len());
     for t in &tasks {
@@ -1991,7 +1992,7 @@ where
     // from task to task: freed and allocated each time, macOS malloc cached a hundred of
     // them, 270 MB of footprint that nothing was using.
     let init = || {
-        let (points, scalars, ends, which, sum, ladder, out, keyed) = Default::default();
+        let (points, scalars, ends, which, sum, out, keyed, den) = Default::default();
         TaskState::<P> {
             st: glv::BatchState::default(),
             points,
@@ -1999,9 +2000,9 @@ where
             ends,
             which,
             sum,
-            ladder,
             out,
             keyed,
+            den,
         }
     };
     parts
@@ -2014,9 +2015,9 @@ where
                 ends,
                 which,
                 sum,
-                ladder,
                 out,
                 keyed,
+                den,
             } = state;
             for v in [&mut *points, &mut *sum, &mut *out] {
                 v.clear();
@@ -2024,35 +2025,36 @@ where
             scalars.clear();
             ends.clear();
             which.clear();
-            ladder.clear();
             // Per slot: its terms of coefficient 1 or -1 (most of them on some circuits),
-            // added straight in, and then its ladders' sums.
+            // added straight in, and then its ladders' sums. A multiexp's slot keeps the
+            // identity here and has its point already.
             sum.resize(range.len(), Xyzz::<P::RF>::ZERO);
-            ladder.resize(range.len(), false);
             let minus_one = -Fr::one();
-            for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
+            'slots: for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
                 let i = range.start + k;
                 if slot.len() >= MULTIEXP_MIN_TERMS {
                     match multiexp(slot, &base, &scalar, &msm) {
-                        Ok(r) => acc[k] = r,
+                        Ok(r) => acc[k] = r.into_affine(),
                         Err(e) => fail(i, e),
                     }
                     continue;
                 }
-                let (p, s) = match gather(slot, &base, &scalar) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        fail(i, e);
-                        continue;
-                    }
-                };
-                ladder[k] = true;
                 let start = points.len();
-                for (q, s) in p.iter().zip(s) {
+                for term in slot {
+                    let (q, s) = match base(term).and_then(|q| Ok((q, scalar(term)?))) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            fail(i, e);
+                            points.truncate(start);
+                            scalars.truncate(start);
+                            sum[k] = Xyzz::ZERO;
+                            continue 'slots;
+                        }
+                    };
                     if q.infinity || s.is_zero() {
                         continue;
                     }
-                    let (x, y) = P::raw_xy(q);
+                    let (x, y) = P::raw_xy(&q);
                     if s.is_one() {
                         sum[k].madd(x, y);
                     } else if s == minus_one {
@@ -2082,16 +2084,41 @@ where
                     sum[k].madd(o.x, o.y);
                 }
             }
-            for (k, s) in sum.iter().enumerate() {
-                if ladder[k] {
-                    acc[k] = to_projective(s);
-                }
-            }
+            settle::<P>(sum, den, acc);
         });
     if let Some((_, e)) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(e);
     }
-    Ok(to_affine(&acc))
+    Ok(acc)
+}
+
+/// A task's sums as the affine points [`compose`] returns, where they are not the
+/// identity: a sum of one base is that base as it was read, and the rest share one
+/// inversion, of the product of every `ZZ ZZZ`.
+fn settle<P: RawCurve>(sum: &[Xyzz<P::RF>], den: &mut Vec<P::RF>, acc: &mut [Affine<P>]) {
+    let affine = |s: &Xyzz<P::RF>| s.zz == P::RF::ONE && s.zzz == P::RF::ONE;
+    // Before each sum that is divided, the product of those before it.
+    den.clear();
+    let mut all = P::RF::ONE;
+    for s in sum.iter().filter(|s| !s.is_zero() && !affine(s)) {
+        den.push(all);
+        all = all.mul(s.zz.mul(s.zzz));
+    }
+    let mut inv = if den.is_empty() { all } else { P::raw_inv(all) };
+    for (s, a) in sum.iter().zip(acc).rev() {
+        if s.is_zero() {
+            continue;
+        }
+        let (x, y) = if affine(s) {
+            (s.x, s.y)
+        } else {
+            let before = den.pop().expect("one product a divided sum");
+            let t = inv.mul(before);
+            inv = inv.mul(s.zz.mul(s.zzz));
+            (s.x.mul(s.zzz).mul(t), s.y.mul(s.zz).mul(t))
+        };
+        *a = Affine::new_unchecked(P::field_back(x), P::field_back(y));
+    }
 }
 
 /// The terms of [`compose`]'s ladders from `start` on, one slot's, those of one coefficient
@@ -2167,12 +2194,13 @@ struct TaskState<P: RawCurve<RF: GlvField>> {
     /// Where each sum of at most [`TERMS_PER_SUM`] terms ends in `points`, and its slot.
     ends: Vec<usize>,
     which: Vec<usize>,
-    /// Per slot of the task: its sum so far, and whether it is not a multiexp's.
+    /// Per slot of the task: its sum so far, the identity for a multiexp's.
     sum: Vec<Xyzz<P::RF>>,
-    ladder: Vec<bool>,
     out: Vec<Xyzz<P::RF>>,
     /// One slot's ladder terms by coefficient up to its sign, for [`merge_slot`].
     keyed: Vec<([u64; 4], u32)>,
+    /// [`settle`]'s running products.
+    den: Vec<P::RF>,
 }
 
 /// [`CurveGroup::normalize_batch`] a chunk at a time, into the one vector returned.
@@ -2188,25 +2216,6 @@ pub(crate) fn to_affine<P: CurveGroup>(acc: &[P]) -> Vec<P::Affine> {
     out
 }
 
-/// The bases and scalars of one slot, in term order.
-fn gather<P, B, S>(
-    slot: &[PointTerm],
-    base: &B,
-    scalar: &S,
-) -> Result<(Vec<P>, Vec<Fr>), CeremonyError>
-where
-    B: Fn(&PointTerm) -> Result<P, CeremonyError>,
-    S: Fn(&PointTerm) -> Result<Fr, CeremonyError>,
-{
-    let mut points = Vec::with_capacity(slot.len());
-    let mut scalars = Vec::with_capacity(slot.len());
-    for term in slot {
-        points.push(base(term)?);
-        scalars.push(scalar(term)?);
-    }
-    Ok((points, scalars))
-}
-
 /// Terms per multiexp in [`multiexp`]. The ONE signal's slot can hold a term for most
 /// constraints: on an 18.7M-constraint circuit, 18.6M in IC and 17.4M in B, whose bases
 /// and scalars gathered whole were 2.3 to 3.5 GB on top of the term lists. Pieces of 2^20
@@ -2220,7 +2229,7 @@ const GATHER_TASK: usize = 1 << 12;
 /// A slot of at least `MULTIEXP_MIN_TERMS` terms, as [`MSM_PIECE`]-term multiexps summed.
 /// The sum is the same point however the slot is split, and [`compose`] normalises it to
 /// the same affine bytes. A piece is gathered across the pool, and the error is the one of
-/// the lowest failing term, as [`gather`] would report it.
+/// the lowest failing term, as a serial walk would report it.
 fn multiexp<P, B, S, M>(
     slot: &[PointTerm],
     base: &B,
@@ -2289,6 +2298,7 @@ where
 mod tests {
     use super::*;
     use snarkrs_field::{G1Affine, G1Projective};
+    use snarkrs_msm::xyzz::to_projective;
 
     /// A circuit of three and a bit [`SCALAR_BLOCK`]s: the scalars of its rows taken in
     /// pieces, as [`combine_sections`] takes a large circuit's, are the ones taken whole,
