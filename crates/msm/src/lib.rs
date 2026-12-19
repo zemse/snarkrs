@@ -41,7 +41,7 @@ use snarkrs_field::raw::RawField;
 use xyzz::{to_projective, RawCurve, Xyzz};
 
 pub use accel::{AccelError, CheckedGroupFft, GroupFft, KeyScale};
-pub use grouped::Groups;
+pub use grouped::{GroupBases, Groups};
 pub use packed::{PackedBases, PackedG1, PackedG2};
 pub use shifted::{ShiftedBases, ShiftedG1, ShiftedG2};
 

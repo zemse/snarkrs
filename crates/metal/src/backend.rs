@@ -31,6 +31,12 @@
 //! GPU still runs every other stage, so the proof's time is still the GPU's. See
 //! [`g2_on_cpu`]. Where the pool is then what the proof waits on, the GPU takes the end
 //! of stage 6 back, see [`G2Tail`].
+//!
+//! A witness that repeats values changes the split, at 2^17 and up and never under
+//! constant work: the pool runs stage 6 grouped by witness value, each value's bases
+//! summed and one MSM over the distinct values, and where that leaves it time it takes
+//! stages 5 and 7, A and B in G1, the same way and the GPU keeps the transforms, L and
+//! H. See [`worth_grouping`] and [`pool_pays`].
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40,7 +46,7 @@ use std::time::Instant;
 use snarkrs_field::{Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_formats::{Coefficients, ProvingKey, ZkeyError};
 use snarkrs_groth16::{Backend, HPoly, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
-use snarkrs_msm::{CpuMsm, MsmBackend};
+use snarkrs_msm::{CpuMsm, Groups, MsmBackend};
 
 use crate::load::DeviceSink;
 use crate::msm::{G1Bases, G2Bases, Job, JobG1, JobG2, MetalMsm, ScalarBuf, Work};
@@ -260,6 +266,10 @@ pub struct MetalCircuit {
     h_bases: G1Bases,
     cost: PrepareCost,
     work: Work,
+    /// What the pool takes of a witness forced, `G16_METAL_GROUP=0|1|2` for
+    /// [`Pool::Plain`], [`Pool::G2`] and [`Pool::All`]; `None` leaves it to
+    /// [`worth_grouping`] and [`pool_pays`]. Plain under constant work whatever this says.
+    group: Option<Pool>,
 }
 
 impl MetalCircuit {
@@ -461,6 +471,12 @@ impl MetalCircuit {
             h_bases,
             cost,
             work,
+            group: match std::env::var("G16_METAL_GROUP").as_deref() {
+                Ok("0") => Some(Pool::Plain),
+                Ok("1") => Some(Pool::G2),
+                Ok("2") => Some(Pool::All),
+                _ => None,
+            },
         }
     }
 
@@ -484,15 +500,20 @@ impl MetalCircuit {
     /// short suffix of it, is what makes all four share a single counting sort inside
     /// `msm_batch`; a second upload would silently cost more digit pipelines as well as
     /// the copy.
-    /// `g2_share` is [`CpuG2::gpu_share`], the end of the B query the GPU takes.
-    fn witness_jobs<'a>(&'a self, w: &'a ScalarBuf, g2_share: usize) -> Vec<Job<'a>> {
-        let mut jobs = vec![Job::G1(JobG1 {
-            bases: &self.a_bases,
-            base_off: 0,
-            scalars: w,
-            scalar_off: 0,
-            n: self.pk.n_vars,
-        })];
+    /// `split` is what the pool left of them, see [`Split`]: L alone where it took A
+    /// and B.
+    fn witness_jobs<'a>(&'a self, w: &'a ScalarBuf, split: Split) -> Vec<Job<'a>> {
+        let g2_share = split.g2_share;
+        let mut jobs = Vec::new();
+        if split.pool != Pool::All {
+            jobs.push(Job::G1(JobG1 {
+                bases: &self.a_bases,
+                base_off: 0,
+                scalars: w,
+                scalar_off: 0,
+                n: self.pk.n_vars,
+            }));
+        }
         match &self.b_g2 {
             BG2::Gpu(bases) => jobs.push(Job::G2(JobG2 {
                 bases,
@@ -515,13 +536,15 @@ impl MetalCircuit {
             })),
             BG2::Cpu { .. } => {}
         }
-        jobs.push(Job::G1(JobG1 {
-            bases: &self.b_g1_bases,
-            base_off: 0,
-            scalars: w,
-            scalar_off: 0,
-            n: self.pk.n_vars,
-        }));
+        if split.pool != Pool::All {
+            jobs.push(Job::G1(JobG1 {
+                bases: &self.b_g1_bases,
+                base_off: 0,
+                scalars: w,
+                scalar_off: 0,
+                n: self.pk.n_vars,
+            }));
+        }
         jobs.push(Job::G1(JobG1 {
             bases: &self.l_bases,
             base_off: 0,
@@ -535,74 +558,180 @@ impl MetalCircuit {
         jobs
     }
 
+    /// The witness by value, if the pool is to run its MSMs grouped (see
+    /// [`worth_grouping`]): where the batch is split, and not under constant work, where
+    /// what the grouping does is the witness's.
+    fn groups(&self, witness: &[Fr]) -> Option<Groups> {
+        if self.work == Work::Constant {
+            return None;
+        }
+        match self.group {
+            Some(Pool::Plain) => None,
+            Some(_) => Groups::of(witness, |_, _| true),
+            None if overlap_pays(self.pk.domain_size) => Groups::of(witness, worth_grouping),
+            None => None,
+        }
+    }
+
+    /// What the pool takes of a witness grouped as `groups`: A and B in G1 beside B in
+    /// G2, whose bases are `b_g2`, if [`pool_pays`] says so of their additions.
+    fn pool_takes(&self, groups: &Groups, b_g2: &[G2Affine]) -> Pool {
+        if let Some(pool) = self.group {
+            return pool;
+        }
+        let ((a, b_g1), b_g2) = rayon::join(
+            || {
+                rayon::join(
+                    || groups.live(&self.a_bases, 0),
+                    || groups.live(&self.b_g1_bases, 0),
+                )
+            },
+            || groups.live(b_g2, 0),
+        );
+        if pool_pays(self.pk.domain_size, [a, b_g1, b_g2]) {
+            Pool::All
+        } else {
+            Pool::G2
+        }
+    }
+
+    /// The witness on the device for [`Self::witness_jobs`], and what `said` says the
+    /// pool left of them, waited for behind the upload; all of them without a pool.
+    fn upload_witness(
+        &self,
+        witness: &[Fr],
+        said: Option<Said>,
+    ) -> Result<(ScalarBuf, Split), ProveError> {
+        let w = self.msm.upload_scalars_with(witness, self.work)?;
+        // A pool that hung up panicked, and its join says so.
+        let split = said.and_then(|said| said.recv().ok()).unwrap_or_default();
+        Ok((w, split))
+    }
+
     /// Stage 6 on the CPU pool, started from `s` so it runs while the GPU has the other
     /// four; `None` when B in G2 is one of the [`Self::witness_jobs`]. With a
-    /// [`G2Tail`] the pool takes the query up to the share the GPU has this proof.
+    /// [`G2Tail`] the pool takes the query up to the share the GPU has this proof. A
+    /// witness that groups (see [`Self::groups`]) has all of B in G2 here, grouped, and
+    /// A and B in G1 too where [`Self::pool_takes`] them, read from the device's copy
+    /// of their bases. Which it is the pool says on the channel, as soon as it knows.
     fn b_g2_on_cpu<'s>(
         &'s self,
         s: &'s std::thread::Scope<'s, '_>,
         witness: &'s [Fr],
-    ) -> Option<CpuG2<'s>> {
+    ) -> Option<(CpuG2<'s>, Said)> {
         let BG2::Cpu { bases, pool, tail } = &self.b_g2 else {
             return None;
         };
-        let gpu_share = tail.as_ref().map_or(0, G2Tail::share);
-        let n = bases.len() - gpu_share;
+        let (said, split) = std::sync::mpsc::sync_channel(1);
         let thread = s.spawn(move || {
             let start = Instant::now();
-            let sum = pool.install(|| {
-                let cpu = match self.work {
-                    Work::Constant => CpuMsm::constant_work(),
-                    Work::Variable => CpuMsm::new(),
+            let (b_g2, g1) = pool.install(|| {
+                let groups = self.groups(witness);
+                let split = match (&groups, tail) {
+                    (Some(groups), _) => Split {
+                        g2_share: 0,
+                        pool: self.pool_takes(groups, bases),
+                    },
+                    (None, tail) => Split {
+                        g2_share: tail.as_ref().map_or(0, G2Tail::share),
+                        pool: Pool::Plain,
+                    },
                 };
-                cpu.msm_g2(&bases[..n], &witness[..n])
+                // The receiver is gone only if the proof has already failed.
+                let _ = said.send(split);
+                let Some(groups) = &groups else {
+                    let n = bases.len() - split.g2_share;
+                    let cpu = match self.work {
+                        Work::Constant => CpuMsm::constant_work(),
+                        Work::Variable => CpuMsm::new(),
+                    };
+                    return (cpu.msm_g2(&bases[..n], &witness[..n]), None);
+                };
+                let cpu = CpuMsm::new();
+                if split.pool != Pool::All {
+                    return (cpu.msm_g2_grouped(bases, groups, 0), None);
+                }
+                let (b_g2, g1) = rayon::join(
+                    || cpu.msm_g2_grouped(bases, groups, 0),
+                    || {
+                        rayon::join(
+                            || cpu.msm_g1_grouped_over(&self.a_bases, groups, 0),
+                            || cpu.msm_g1_grouped_over(&self.b_g1_bases, groups, 0),
+                        )
+                    },
+                );
+                (b_g2, Some(g1))
             });
-            (sum, start, Instant::now())
+            PoolSums {
+                b_g2,
+                g1,
+                start,
+                done: Instant::now(),
+            }
         });
-        Some(CpuG2 { thread, gpu_share })
+        Some((CpuG2 { thread }, split))
     }
 
     /// A, B in G2, B in G1 and L, from the [`Self::witness_jobs`] results in job order
-    /// and stage 6's CPU result when it ran there, the two summed when they shared it.
-    /// Called with every GPU result of the proof in hand, which is what the next
-    /// proof's share is steered by.
+    /// and the pool's: stage 6's when it ran there, the two summed when they shared it,
+    /// and A and B in G1 when it took them. Called with every GPU result of
+    /// the proof in hand, which is what the next proof's share is steered by.
     fn witness_results(
         &self,
         out: Vec<crate::msm::MsmResult>,
         cpu_b_g2: Option<CpuG2<'_>>,
+        split: Split,
     ) -> Result<(G1Projective, G2Projective, G1Projective, G1Projective), ProveError> {
         let gpu_done = Instant::now();
-        let on_gpu = cpu_b_g2.as_ref().is_none_or(|cpu| cpu.gpu_share > 0);
-        let want = 3 + usize::from(on_gpu);
+        let on_gpu = cpu_b_g2.is_none() || split.g2_share > 0;
+        let want = if split.pool == Pool::All { 1 } else { 3 } + usize::from(on_gpu);
         if out.len() != want {
             return Err(bad(format!(
                 "msm_batch returned {} witness results, want {want}",
                 out.len()
             )));
         }
+        let pool = cpu_b_g2.map(|cpu| {
+            cpu.thread
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))
+        });
         let mut out = out.into_iter();
         let mut next = || out.next().expect("length checked above");
-        let a_g1 = next().g1()?;
-        let mut b_g2 = if on_gpu {
-            next().g2()?
-        } else {
-            G2Projective::default()
+        let (a_g1, mut b_g2, b_g1) = match pool.as_ref().and_then(|pool| pool.g1) {
+            Some((a_g1, b_g1)) => (a_g1, G2Projective::default(), b_g1),
+            None => {
+                let a_g1 = next().g1()?;
+                let b_g2 = if on_gpu {
+                    next().g2()?
+                } else {
+                    G2Projective::default()
+                };
+                (a_g1, b_g2, next().g1()?)
+            }
         };
-        if let Some(cpu) = cpu_b_g2 {
-            let (sum, start, done) = cpu
-                .thread
-                .join()
-                .unwrap_or_else(|e| std::panic::resume_unwind(e));
-            b_g2 += sum;
-            if let BG2::Cpu {
-                tail: Some(tail), ..
-            } = &self.b_g2
+        let l_g1 = next().g1()?;
+        if let Some(pool) = pool {
+            b_g2 += pool.b_g2;
+            // With the command buffers' own times, see `cb::wait_ok`.
+            if split.pool != Pool::Plain && std::env::var_os("G16_METAL_CB_TIMES").is_some() {
+                eprintln!(
+                    "[g2] pool {:.2} ms with {:?} grouped, done {:+.2} ms after the GPU",
+                    pool.done.duration_since(pool.start).as_secs_f64() * 1e3,
+                    split.pool,
+                    late(pool.done, gpu_done) * 1e3,
+                );
+            }
+            if let (
+                BG2::Cpu {
+                    tail: Some(tail), ..
+                },
+                Pool::Plain,
+            ) = (&self.b_g2, split.pool)
             {
-                tail.steer(self.pk.n_vars, start, done, gpu_done);
+                tail.steer(self.pk.n_vars, pool.start, pool.done, gpu_done);
             }
         }
-        let b_g1 = next().g1()?;
-        let l_g1 = next().g1()?;
         Ok((a_g1, b_g2, b_g1, l_g1))
     }
 
@@ -627,25 +756,26 @@ impl MetalCircuit {
         let start = Instant::now();
 
         let (a_g1, b_g2, b_g1, l_g1, h_g1) = std::thread::scope(|s| {
-            let (w, cpu_b_g2) = match ahead {
+            let (w, split, cpu_b_g2) = match ahead {
                 Some(ahead) => ahead,
                 None => {
-                    let cpu_b_g2 = self.b_g2_on_cpu(s, witness);
-                    (self.msm.upload_scalars_with(witness, self.work)?, cpu_b_g2)
+                    let (cpu_b_g2, said) = self.b_g2_on_cpu(s, witness).unzip();
+                    let (w, split) = self.upload_witness(witness, said)?;
+                    (w, split, cpu_b_g2)
                 }
             };
             let h_scalars = self.h_scalars(h)?;
 
             // One command buffer for all of them. Order matches the stage numbering,
             // and `msm_batch` returns results in job order.
-            let mut jobs = self.witness_jobs(&w, gpu_share(&cpu_b_g2));
+            let mut jobs = self.witness_jobs(&w, split);
             jobs.push(self.h_job(&h_scalars));
             let mut out = self.msm.msm_batch(&jobs)?;
             let h_g1 = out
                 .pop()
                 .ok_or_else(|| bad("msm_batch returned no results"))?
                 .g1()?;
-            let (a_g1, b_g2, b_g1, l_g1) = self.witness_results(out, cpu_b_g2)?;
+            let (a_g1, b_g2, b_g1, l_g1) = self.witness_results(out, cpu_b_g2, split)?;
             Ok::<_, ProveError>((a_g1, b_g2, b_g1, l_g1, h_g1))
         })?;
         // One command buffer for the GPU's share, so `msm_split` stays `None`.
@@ -672,12 +802,11 @@ impl MetalCircuit {
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
-        w: std::thread::ScopedJoinHandle<'s, Result<ScalarBuf, ProveError>>,
+        w: std::thread::ScopedJoinHandle<'s, Result<(ScalarBuf, Split), ProveError>>,
         cpu_b_g2: Option<CpuG2<'s>>,
     ) -> Result<MsmOutputs, ProveError> {
         let start = Instant::now();
         let h_us = t.gather_us + t.ntt_us;
-        let g2_share = gpu_share(&cpu_b_g2);
 
         let mut upload = Some(w);
         let w = std::cell::OnceCell::new();
@@ -689,14 +818,15 @@ impl MetalCircuit {
                     .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
                 let _ = w.set(buf);
             }
-            let w = w.get().ok_or_else(|| bad("the witness upload failed"))?;
-            Ok(self.witness_jobs(w, g2_share))
+            let (w, split) = w.get().ok_or_else(|| bad("the witness upload failed"))?;
+            Ok(self.witness_jobs(w, *split))
         })?;
         let h_g1 = out
             .pop()
             .ok_or_else(|| bad("msm_batch returned no results"))?
             .g1()?;
-        let (a_g1, b_g2, b_g1, l_g1) = self.witness_results(out, cpu_b_g2)?;
+        let split = w.get().map_or(Split::default(), |w| w.1);
+        let (a_g1, b_g2, b_g1, l_g1) = self.witness_results(out, cpu_b_g2, split)?;
         // As in `h_and_msms`' split: `msm_us` is what the MSMs add beyond `compute_h`.
         let h_us = t.gather_us + t.ntt_us - h_us;
         t.msm_us += (start.elapsed().as_micros() as u64).saturating_sub(h_us);
@@ -807,19 +937,92 @@ impl MetalCircuit {
     }
 }
 
-/// The witness upload and stage 6's thread, when [`MetalCircuit::h_and_msms`] started
-/// them before `compute_h`.
-type WitnessAhead<'s> = (ScalarBuf, Option<CpuG2<'s>>);
+/// The witness upload, what the pool left the GPU and stage 6's thread, when
+/// [`MetalCircuit::h_and_msms`] started them before `compute_h`.
+type WitnessAhead<'s> = (ScalarBuf, Split, Option<CpuG2<'s>>);
 
-/// Stage 6's thread on the CPU pool: its sum with when it started and finished, and
-/// how much of the end of the query it left to the GPU, see [`G2Tail`].
+/// Stage 6's thread on the CPU pool.
 struct CpuG2<'s> {
-    thread: std::thread::ScopedJoinHandle<'s, (G2Projective, Instant, Instant)>,
-    gpu_share: usize,
+    thread: std::thread::ScopedJoinHandle<'s, PoolSums>,
 }
 
-fn gpu_share(cpu_b_g2: &Option<CpuG2<'_>>) -> usize {
-    cpu_b_g2.as_ref().map_or(0, |cpu| cpu.gpu_share)
+/// Where that thread says how the proof's witness MSMs are split, once it has looked
+/// at the witness.
+type Said = std::sync::mpsc::Receiver<Split>;
+
+/// What the pool summed: B in G2 up to the GPU's share, and A and B in G1 where it took
+/// them, with when it started and finished.
+struct PoolSums {
+    b_g2: G2Projective,
+    g1: Option<(G1Projective, G1Projective)>,
+    start: Instant,
+    done: Instant,
+}
+
+/// How one proof's witness MSMs are split between the pool and the GPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Split {
+    /// How much of the end of the B query the GPU takes, see [`G2Tail`]; none of a
+    /// grouped witness's.
+    g2_share: usize,
+    pool: Pool,
+}
+
+/// What the pool runs of a proof's witness MSMs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Pool {
+    /// B in G2 as [`CpuMsm`] takes any scalars, and the GPU A, B in G1 and L.
+    #[default]
+    Plain,
+    /// B in G2 grouped by witness value (`CpuMsm::msm_g2_grouped`).
+    G2,
+    /// A and B in G1 grouped as well, and the GPU's witness batch is L.
+    All,
+}
+
+/// How long after the GPU's last result the pool finished, in seconds; negative before.
+fn late(done: Instant, gpu_done: Instant) -> f64 {
+    if done >= gpu_done {
+        done.duration_since(gpu_done).as_secs_f64()
+    } else {
+        -gpu_done.duration_since(done).as_secs_f64()
+    }
+}
+
+/// Whether `groups` values over `members` witness entries that are not zero or one make
+/// the pool's grouped B in G2 the cheaper one: at most four groups to five members, the
+/// CPU prover's rule (`snarkrs_groth16::cpu`). What else the pool then takes is
+/// [`pool_pays`]'s to say. The proof pays for the grouping before its GPU has a witness
+/// job (3.3 ms at 138,292 entries), and still gains on synthetic witnesses of 80%
+/// distinct values and less (`examples/group_shape.rs`).
+fn worth_grouping(members: usize, groups: usize) -> bool {
+    members > 0 && 5 * (members - groups) >= members
+}
+
+/// Additions a group costs the pool's Pippenger beside the one each member costs its
+/// sum: one a window.
+const GROUP_WINDOWS: usize = 20;
+/// G1 additions a G2 one is taken at on the pool.
+const G2_ADDS: usize = 2;
+/// The pool's additions a domain entry up to which it takes A and B in G1.
+const POOL_ADDS_PER_DOMAIN: usize = 9;
+
+/// Whether the pool takes A and B in G1 beside B in G2, all three grouped, and leaves
+/// the GPU L and H: `live` is how many members and groups have a base in each query
+/// (`Groups::live`), A's, then B's in G1 and in G2.
+///
+/// The GPU sheds two of its three witness jobs, and the proof then waits on the pool
+/// if that is too much for it: an addition a member and [`GROUP_WINDOWS`] a group, a G2
+/// one [`G2_ADDS`] of G1's. On an M2 Max, synthetic witnesses by their additions a
+/// domain entry, ms with the pool taking the three and with B in G2 alone
+/// (`examples/group_shape.rs`): js_8x8_d32 31.4 and 32.5 at 10.1, 34.6 and 30.4 at
+/// 12.0; js_16x16_d32 54.0 and 52.5 at 10.0, 63.6 and 52.7 at 12.0; railgun-13x01 43.9
+/// and 51.2 at 8.0, 51.2 and 51.2 at 9.1, 52.1 and 51.4 at 9.9. Their own witnesses are
+/// at 8.7, 7.0 and 5.4.
+fn pool_pays(domain_size: usize, live: [(usize, usize); 3]) -> bool {
+    let adds = |(members, groups): (usize, usize)| members + GROUP_WINDOWS * groups;
+    let [a, b_g1, b_g2] = live.map(adds);
+    a + b_g1 + G2_ADDS * b_g2 <= POOL_ADDS_PER_DOMAIN * domain_size
 }
 
 /// The smallest domain where [`MetalCircuit::h_and_msms`] splits the five-job batch to
@@ -941,11 +1144,7 @@ impl G2Tail {
         if cpu <= 0.0 {
             return;
         }
-        let late = if done >= gpu_done {
-            done.duration_since(gpu_done).as_secs_f64()
-        } else {
-            -gpu_done.duration_since(done).as_secs_f64()
-        };
+        let late = late(done, gpu_done);
         let mut aim = aim.lock().unwrap_or_else(|e| e.into_inner());
         *aim = aim.after(self.bases.len(), n_vars, late / cpu);
         let grid = (self.bases.len() / G2_SHARE_GRID).max(1);
@@ -1177,12 +1376,12 @@ impl PreparedCircuit for MetalCircuit {
         self.check_witness(witness)?;
         if !overlap_pays(self.pk.domain_size) {
             return std::thread::scope(|s| {
-                let cpu_b_g2 = self.b_g2_on_cpu(s, witness);
-                let w = s.spawn(|| self.msm.upload_scalars_with(witness, self.work));
+                let (cpu_b_g2, said) = self.b_g2_on_cpu(s, witness).unzip();
+                let w = s.spawn(move || self.upload_witness(witness, said));
                 if self.work == Work::Constant {
                     let h = self.compute_h(witness, t)?;
-                    let w = w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
-                    return self.msms_with(witness, &h, t, Some((w, cpu_b_g2)));
+                    let (w, split) = w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                    return self.msms_with(witness, &h, t, Some((w, split, cpu_b_g2)));
                 }
                 self.msms_behind_h(witness, t, w, cpu_b_g2)
             });
@@ -1191,18 +1390,22 @@ impl PreparedCircuit for MetalCircuit {
 
         let mut compute_h_us = 0u64;
         let (h_out, wit_out) = std::thread::scope(|s| {
-            let cpu_b_g2 = self.b_g2_on_cpu(s, witness);
-            let g2_share = gpu_share(&cpu_b_g2);
+            let (cpu_b_g2, said) = self.b_g2_on_cpu(s, witness).unzip();
+            // What the last proofs left the tail, which is this one's unless the pool
+            // groups its witness.
+            let shared =
+                matches!(&self.b_g2, BG2::Cpu { tail: Some(tail), .. } if tail.share() > 0);
             #[cfg(any(test, feature = "fault-inject"))]
             let handoff = crate::cb::inject::handoff();
             let wit = s.spawn(move || {
                 #[cfg(any(test, feature = "fault-inject"))]
                 let _adopted = crate::cb::inject::Handoff::adopt(handoff);
-                let w = self.msm.upload_scalars_with(witness, self.work)?;
-                self.msm.msm_batch(&self.witness_jobs(&w, g2_share))
+                let (w, split) = self.upload_witness(witness, said)?;
+                let out = self.msm.msm_batch(&self.witness_jobs(&w, split))?;
+                Ok((out, split))
             });
             let h_out = (|| {
-                if self.work == Work::Variable && g2_share > 0 {
+                if self.work == Work::Variable && shared {
                     // Stage 9 goes out behind the transforms, as in `msms_behind_h`.
                     let h_us = t.gather_us + t.ntt_us;
                     let out = self.batch_behind_h(witness, t, &mut || Ok(Vec::new()))?;
@@ -1220,7 +1423,7 @@ impl PreparedCircuit for MetalCircuit {
             let wit_out = wit
                 .join()
                 .unwrap_or_else(|e| std::panic::resume_unwind(e))
-                .and_then(|out| self.witness_results(out, cpu_b_g2));
+                .and_then(|(out, split)| self.witness_results(out, cpu_b_g2, split));
             (h_out, wit_out)
         });
         let (a_g1, b_g2, b_g1, l_g1) = wit_out?;
@@ -1529,6 +1732,8 @@ mod tests {
                 Work::Variable,
             )
             .unwrap();
+            // A grouped witness leaves the GPU no share.
+            circuit.group = Some(Pool::Plain);
             let BG2::Cpu { bases, tail, .. } = &mut circuit.b_g2 else {
                 panic!("{name}: stage 6 is not on the pool");
             };
@@ -1558,6 +1763,93 @@ mod tests {
                 assert_eq!(out.b_g2, want, "{name}: share {share} of {n}, msms");
             }
         });
+    }
+
+    /// A witness the pool groups gives the five points of one it does not, in
+    /// `h_and_msms` and in `msms`, whatever the pool takes of it; constant work never
+    /// groups.
+    #[test]
+    fn a_grouped_witness_gives_the_same_points() {
+        let backend = MetalBackend::new().unwrap();
+        for_each("a_grouped_witness_gives_the_same_points", |name, dir| {
+            let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+            let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+            let mut circuit = MetalCircuit::new(
+                backend.stages.clone(),
+                backend.msm.clone(),
+                pk,
+                Work::Variable,
+            )
+            .unwrap();
+            let points = |out: &MsmOutputs| (out.a_g1, out.b_g2, out.b_g1, out.l_g1, out.h_g1);
+            circuit.group = Some(Pool::Plain);
+            assert!(circuit.groups(&witness).is_none(), "{name}");
+            let mut t = StageTimings::default();
+            let want = points(&circuit.h_and_msms(&witness, &mut t).unwrap());
+            for pool in [Pool::G2, Pool::All] {
+                circuit.group = Some(pool);
+                let groups = circuit.groups(&witness).expect("forced");
+                let BG2::Cpu { bases, .. } = &circuit.b_g2 else {
+                    panic!("{name}: stage 6 is not on the pool");
+                };
+                assert_eq!(circuit.pool_takes(&groups, bases), pool, "{name}");
+                let out = circuit.h_and_msms(&witness, &mut t).unwrap();
+                assert_eq!(points(&out), want, "{name}: {pool:?}, h_and_msms");
+                let h = circuit.compute_h(&witness, &mut t).unwrap();
+                let out = circuit.msms(&witness, &h, &mut t).unwrap();
+                assert_eq!(points(&out), want, "{name}: {pool:?}, msms");
+            }
+            circuit.work = Work::Constant;
+            assert!(circuit.groups(&witness).is_none(), "{name}");
+        });
+    }
+
+    /// The rules: the CPU prover's for the grouping, and the pool's additions against the
+    /// domain for what it takes. js_8x8_d32's witness passes both and keccak256's, of
+    /// bits, neither; below the split nothing groups.
+    #[test]
+    fn the_pool_takes_a_witness_by_the_rules() {
+        assert!(worth_grouping(100, 80) && !worth_grouping(100, 81));
+        assert!(!worth_grouping(0, 0) && !worth_grouping(7, 7));
+        let domain = 1 << 10;
+        let live = |members, groups| [(members, groups), (0, 0), (0, 0)];
+        assert!(pool_pays(domain, live(9 * domain, 0)));
+        assert!(!pool_pays(domain, live(9 * domain + 1, 0)));
+        assert!(pool_pays(domain, [(0, 0); 3]));
+        // A group is twenty additions and one in G2 two.
+        assert!(pool_pays(domain, live(domain, 8 * domain / 20)));
+        assert!(!pool_pays(domain, live(domain, 8 * domain / 20 + 1)));
+        assert!(pool_pays(domain, [(0, 0), (domain, 0), (4 * domain, 0)]));
+        assert!(!pool_pays(
+            domain,
+            [(0, 0), (domain, 0), (4 * domain + 1, 0)]
+        ));
+
+        let found = artifacts();
+        let backend = MetalBackend::new().unwrap();
+        let takes = |name: &str| {
+            let (_, dir) = found.iter().find(|(n, _)| n == name)?;
+            let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+            let circuit = backend.load(&dir.join("circuit.zkey")).unwrap();
+            assert_eq!(circuit.group, None, "G16_METAL_GROUP is set");
+            let BG2::Cpu { bases, .. } = &circuit.b_g2 else {
+                panic!("{name}: stage 6 is not on the pool");
+            };
+            let groups = circuit.groups(&witness);
+            Some(groups.map(|groups| circuit.pool_takes(&groups, bases)))
+        };
+        for (name, want) in [
+            ("js_8x8_d32", Some(Pool::All)),
+            ("keccak256", None),
+            ("js_2x2_d16", None),
+        ] {
+            match takes(name) {
+                Some(got) => assert_eq!(got, want, "{name}"),
+                None => resources::skip(format_args!(
+                    "the_pool_takes_a_witness_by_the_rules: missing {name}"
+                )),
+            }
+        }
     }
 
     /// The steering moves towards whichever of the two finished last, by a bounded

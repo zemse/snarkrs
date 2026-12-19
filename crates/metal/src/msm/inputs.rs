@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use snarkrs_field::raw::RawFq;
 use snarkrs_groth16::ProveError;
 
 use crate::layout::PackedG1Affine;
@@ -67,6 +68,30 @@ impl G1Bases {
         );
         (points, &mut self.inf)
     }
+}
+
+/// The pool's grouped MSMs read the device's copy: the same Montgomery limbs, and the
+/// only copy a loaded key has. Nothing writes it once the key is prepared.
+impl snarkrs_msm::GroupBases<snarkrs_field::g1::Config> for G1Bases {
+    #[inline(always)]
+    fn xy(&self, i: usize) -> Option<(RawFq, RawFq)> {
+        if self.inf[i] {
+            return None;
+        }
+        // SAFETY: `i` is in `inf`, which is as long as the buffer's points.
+        let p = unsafe { &*self.buf.contents().cast::<PackedG1Affine>().as_ptr().add(i) };
+        Some((RawFq(join(p.x.v)), RawFq(join(p.y.v))))
+    }
+    #[inline(always)]
+    fn finite(&self, i: usize) -> bool {
+        !self.inf[i]
+    }
+}
+
+/// A packed element's limbs as the host's.
+#[inline(always)]
+fn join(v: [u32; 8]) -> [u64; 4] {
+    core::array::from_fn(|k| u64::from(v[2 * k]) | u64::from(v[2 * k + 1]) << 32)
 }
 
 impl G2Bases {

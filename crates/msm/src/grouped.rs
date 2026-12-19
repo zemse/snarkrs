@@ -161,6 +161,29 @@ impl Groups {
         self.ones.len()
     }
 
+    /// What an MSM over `bases` from scalar `from` on has of the grouping: how many
+    /// members have a base that is not at infinity, an addition each, and how many groups
+    /// hold one, an entry in the windows each.
+    pub fn live<P: RawCurve>(
+        &self,
+        bases: &(impl GroupBases<P> + ?Sized),
+        from: usize,
+    ) -> (usize, usize) {
+        (0..self.len())
+            .into_par_iter()
+            .with_min_len(1024)
+            .map(|g| {
+                let members = self
+                    .group(g)
+                    .iter()
+                    .filter_map(|&m| (m as usize).checked_sub(from))
+                    .filter(|&i| bases.finite(i))
+                    .count();
+                (members, usize::from(members > 0))
+            })
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+
     /// Group `g`'s members.
     fn group(&self, g: usize) -> &[u32] {
         &self.members[self.start[g] as usize..self.start[g + 1] as usize]
@@ -180,6 +203,26 @@ impl Groups {
             out.push(lo..self.len());
         }
         out
+    }
+}
+
+/// Where a grouped MSM reads its bases: the key's vector, or a backend's own copy of it
+/// in the same Montgomery limbs.
+pub trait GroupBases<P: RawCurve>: Sync {
+    /// Base `i` as raw limbs, `None` at infinity.
+    fn xy(&self, i: usize) -> Option<(P::RF, P::RF)>;
+    /// Whether base `i` is not at infinity.
+    fn finite(&self, i: usize) -> bool;
+}
+
+impl<P: RawCurve> GroupBases<P> for [Affine<P>] {
+    #[inline(always)]
+    fn xy(&self, i: usize) -> Option<(P::RF, P::RF)> {
+        (!self[i].infinity).then(|| P::raw_xy(&self[i]))
+    }
+    #[inline(always)]
+    fn finite(&self, i: usize) -> bool {
+        !self[i].infinity
     }
 }
 
@@ -239,7 +282,11 @@ fn distinct(entries: &[(u64, u32)]) -> usize {
 /// below `from` having none; the identity where a group has no base or its bases cancel.
 /// Batched affine additions, a round a member: the groups of a task are of one length but
 /// for the bases at infinity, so a round holds one addition a group.
-fn sums<P: RawCurve>(bases: &[Affine<P>], groups: &Groups, from: usize) -> Wiped<Affine<P>> {
+fn sums<P: RawCurve, B: GroupBases<P> + ?Sized>(
+    bases: &B,
+    groups: &Groups,
+    from: usize,
+) -> Wiped<Affine<P>> {
     let mut out: Wiped<Affine<P>> = vec![Affine::identity(); groups.len()].into();
     let mut parts = Vec::new();
     let mut rest = &mut out[..];
@@ -259,8 +306,7 @@ fn sums<P: RawCurve>(bases: &[Affine<P>], groups: &Groups, from: usize) -> Wiped
                 let Some(i) = (m as usize).checked_sub(from) else {
                     continue;
                 };
-                if !bases[i].infinity {
-                    let (x, y) = P::raw_xy(&bases[i]);
+                if let Some((x, y)) = bases.xy(i) {
                     fill.insert(g - task.start, x, y);
                 }
             }
@@ -283,15 +329,18 @@ fn sums<P: RawCurve>(bases: &[Affine<P>], groups: &Groups, from: usize) -> Wiped
 
 /// The plain sum of the bases whose scalar is one, as [`prescan`] takes it: a chunk of
 /// the ones a task.
-fn ones_sum<P: FastFill>(bases: &[Affine<P>], groups: &Groups, from: usize) -> Projective<P> {
+fn ones_sum<P: FastFill, B: GroupBases<P> + ?Sized>(
+    bases: &B,
+    groups: &Groups,
+    from: usize,
+) -> Projective<P> {
     groups
         .ones
         .par_chunks(SCAN_CHUNK)
         .map(|chunk| {
             let mut ones = AnyOnes::<P>::new();
             for i in chunk.iter().filter_map(|&i| (i as usize).checked_sub(from)) {
-                if !bases[i].infinity {
-                    let (x, y) = P::raw_xy(&bases[i]);
+                if let Some((x, y)) = bases.xy(i) {
                     ones.add(x, y);
                 }
             }
@@ -302,8 +351,8 @@ fn ones_sum<P: FastFill>(bases: &[Affine<P>], groups: &Groups, from: usize) -> P
 
 /// `sum_i scalars[i] * bases[i - from]` over the scalars `groups` was made of, from scalar
 /// `from` on: the same point as [`pippenger`] over `scalars[from..]`.
-fn msm_grouped<P: FastFill>(
-    bases: &[Affine<P>],
+fn msm_grouped<P: FastFill, B: GroupBases<P> + ?Sized>(
+    bases: &B,
     groups: &Groups,
     from: usize,
     threads: usize,
@@ -331,6 +380,16 @@ impl CpuMsm {
 
     /// [`CpuMsm::msm_g1_grouped`] in G2.
     pub fn msm_g2_grouped(&self, bases: &[G2Affine], groups: &Groups, from: usize) -> G2Projective {
+        msm_grouped(bases, groups, from, self.threads)
+    }
+
+    /// [`CpuMsm::msm_g1_grouped`] over bases read through `bases`.
+    pub fn msm_g1_grouped_over(
+        &self,
+        bases: &(impl GroupBases<snarkrs_field::g1::Config> + ?Sized),
+        groups: &Groups,
+        from: usize,
+    ) -> G1Projective {
         msm_grouped(bases, groups, from, self.threads)
     }
 }
@@ -421,6 +480,15 @@ mod tests {
                 let want = pippenger(&b[..n - from], &s[from..], 3, Work::Variable);
                 let got = msm_grouped(&b[..n - from], &groups, from, 3);
                 assert_eq!(got, want, "{name} n {n} from {from}");
+                let based = |m: &&u32| **m as usize >= from && !b[**m as usize - from].infinity;
+                let members =
+                    (0..groups.len()).map(|g| groups.group(g).iter().filter(based).count());
+                let want = (members.clone().sum(), members.filter(|&m| m > 0).count());
+                assert_eq!(
+                    groups.live(&b[..n - from], from),
+                    want,
+                    "{name} n {n} from {from}"
+                );
             }
         }
     }
@@ -467,6 +535,6 @@ mod tests {
         let groups = Groups::of(&[k; 5], |_, _| true).unwrap();
         let sums = sums(&b[..4], &groups, 1);
         assert!(sums.len() == 1 && sums[0].infinity);
-        assert_eq!(msm_grouped(&b, &groups, 0, 1), p * k);
+        assert_eq!(msm_grouped(&b[..], &groups, 0, 1), p * k);
     }
 }
