@@ -12,7 +12,9 @@ use rayon::prelude::*;
 use snarkrs_field::raw::RawFr;
 use snarkrs_field::*;
 use snarkrs_formats::{HBasis, Matrix, ProvingKey};
-use snarkrs_msm::{CpuMsm, MsmBackend, PackedG1, PackedG2, ShiftedBases, ShiftedG1, ShiftedG2};
+use snarkrs_msm::{
+    CpuMsm, Groups, MsmBackend, PackedG1, PackedG2, ShiftedBases, ShiftedG1, ShiftedG2,
+};
 use snarkrs_ntt::CpuNtt;
 
 /// Montgomery one, for the gather's bit shortcut.
@@ -101,6 +103,20 @@ pub struct CpuCircuit {
     shifted: Shifted,
     /// The queries without a shifted table in the x86 IFMA fill's layout; see [`Packed`].
     packed: Packed,
+    /// The grouped witness MSMs forced on or off, `G16_CPU_GROUP=1|0`; `None` leaves it
+    /// to [`worth_grouping`]. Never on under constant work.
+    group: Option<bool>,
+}
+
+/// Whether `groups` values over `members` witness entries that are not zero or one make
+/// the grouped MSMs the cheaper ones: at most four groups to five members, BLS12-381's
+/// rule (`bls_cpu::worth_grouping`). A plain MSM is an addition a window a member, 17 to
+/// 20 of them, and a grouped one an addition a member and those windows a group, but its
+/// bases are read out of order and L leaves H's windows. On an M2 Max the four are level
+/// at 19 groups to 20 members from 10,194 members to 140,824 and at 17 to 20 at 3,373,
+/// alone (`examples/msm_shape.rs`, `SHARES`).
+fn worth_grouping(members: usize, groups: usize) -> bool {
+    members > 0 && 5 * (members - groups) >= members
 }
 
 /// How much memory a per-key precompute may take, from [`CpuBackend::with_shifted_bases`],
@@ -344,6 +360,22 @@ impl CpuCircuit {
             ntt: CpuNtt::new(),
             msm: CpuMsm::new(),
             constant_work: false,
+            group: match std::env::var("G16_CPU_GROUP").as_deref() {
+                Ok("0") => Some(false),
+                Ok("1") => Some(true),
+                _ => None,
+            },
+        })
+    }
+
+    /// The witness by value, if its MSMs are to run grouped: not under constant work,
+    /// where what the grouping does is the witness's.
+    fn groups(&self, witness: &[Fr]) -> Option<Groups> {
+        if self.constant_work || self.msm.constant_work || self.group == Some(false) {
+            return None;
+        }
+        Groups::of(witness, |members, groups| {
+            self.group == Some(true) || worth_grouping(members, groups)
         })
     }
 
@@ -654,7 +686,7 @@ impl PreparedCircuit for CpuCircuit {
             backend: "cpu",
             reason: "compute_h output came from another backend".to_string(),
         })?;
-        let h_msm = || {
+        let h_msm = |_| {
             stage!(
                 "s9 MSM H -> G1 (borrowed)",
                 self.msm.msm_g1(self.h_query(), h)
@@ -687,7 +719,7 @@ impl PreparedCircuit for CpuCircuit {
         };
         let len = h.len();
         if !merged {
-            let h_msm = || {
+            let h_msm = |_| {
                 stage!(
                     "s9 MSM H -> G1",
                     self.msm.msm_g1_in_place(self.h_query(), h)
@@ -698,12 +730,17 @@ impl PreparedCircuit for CpuCircuit {
                 self.msms_with(witness, len, h_msm, false, t)
             );
         }
-        let hl_msm = || {
+        let hl_msm = |grouped| {
             // Into the room `compute_h_with` left, so no reallocation leaves an unscrubbed
             // copy of H behind. `msms_with` has checked the private witness against
-            // `l_query` by now.
+            // `l_query` by now. With the witness grouped L is an MSM of its own, and zeros
+            // stand behind H, which the scan drops: H keeps `hl_query`'s table or rows.
             debug_assert!(h.capacity() >= len + n_priv);
-            h.extend_from_slice(&witness[self.pk.n_public + 1..]);
+            if grouped {
+                h.resize(len + n_priv, Fr::zero());
+            } else {
+                h.extend_from_slice(&witness[self.pk.n_public + 1..]);
+            }
             stage!(
                 "s8+9 MSM L and H -> G1",
                 match (&self.shifted.hl, &self.packed.hl) {
@@ -773,7 +810,7 @@ impl PreparedCircuit for CpuCircuit {
         match self.pk.h_basis {
             HBasis::SnarkjsOddCoset => {
                 let len = h.len();
-                let h_msm = || {
+                let h_msm = |_| {
                     stage!(
                         "s9 MSM H -> G1 (rows)",
                         self.msm.msm_g1_in_place(self.h_query(), h)
@@ -794,7 +831,7 @@ impl PreparedCircuit for CpuCircuit {
                 let len = n - 1;
                 // `-1/2` is `1 / t` on the odd coset, see `to_gnark_coefficients`.
                 let scale = -Fr::from(2u64).inverse().expect("2 is invertible mod r");
-                let h_msm = || {
+                let h_msm = |_| {
                     stage!(
                         "s9 MSM H -> G1 (gnark rows)",
                         self.msm.msm_g1_in_place(self.h_query(), &mut h[..len]) * scale
@@ -812,12 +849,13 @@ impl PreparedCircuit for CpuCircuit {
 impl CpuCircuit {
     /// Stages 5-9 once the caller has `H` in hand. `h_msm` is stage 9's MSM over the
     /// `h_len` coefficients, run only after every length below has been checked. With
-    /// `merged` it is stage 8's as well, its result goes out as `l_g1`, and `h_g1` is zero.
+    /// `merged` it is stage 8's as well, its result goes out as `l_g1`, and `h_g1` is zero,
+    /// unless the witness is grouped: `h_msm` is told so, and is then stage 9's alone.
     fn msms_with(
         &self,
         witness: &[Fr],
         h_len: usize,
-        h_msm: impl FnOnce() -> G1Projective + Send,
+        h_msm: impl FnOnce(bool) -> G1Projective + Send,
         merged: bool,
         t: &mut StageTimings,
     ) -> Result<MsmOutputs, ProveError> {
@@ -886,8 +924,20 @@ impl CpuCircuit {
             });
         }
 
+        // The witness MSMs share one grouping, when the witness repeats values enough.
+        let start = Instant::now();
+        let groups = self.groups(witness);
+        let groups = groups.as_ref();
+        let merged = merged && groups.is_none();
+        let n_pub = self.pk.n_public + 1;
+        let l_msm = || match groups {
+            Some(g) => self.msm.msm_g1_grouped(self.l_query(), g, n_pub),
+            None => self.msm.msm_g1(self.l_query(), l_scalars),
+        };
+
         // `G16_MSM_SERIAL` trades the overlap below for a per-MSM cost: the five run one
-        // after another, each still parallel over the pool, and `msm_us` becomes their sum.
+        // after another, each still parallel over the pool, and `msm_us` becomes their sum
+        // and the grouping's.
         // Overlapped, every MSM's thread steals the others' chunks while it waits, so all
         // five finish near the end and no per-MSM number would mean anything.
         if msm_serial() {
@@ -895,11 +945,12 @@ impl CpuCircuit {
                 !merged,
                 "h_and_msms does not merge L into H under G16_MSM_SERIAL"
             );
-            let (a_g1, a_us) = timed(|| self.msm_a(witness));
-            let (b_g2, b_g2_us) = timed(|| self.msm_b_g2(witness));
-            let (b_g1, b_g1_us) = timed(|| self.msm_b_g1(witness));
-            let (l_g1, l_us) = timed(|| self.msm.msm_g1(self.l_query(), l_scalars));
-            let (h_g1, h_us) = timed(h_msm);
+            let group_us = start.elapsed().as_micros() as u64;
+            let (a_g1, a_us) = timed(|| self.msm_a(witness, groups));
+            let (b_g2, b_g2_us) = timed(|| self.msm_b_g2(witness, groups));
+            let (b_g1, b_g1_us) = timed(|| self.msm_b_g1(witness, groups));
+            let (l_g1, l_us) = timed(l_msm);
+            let (h_g1, h_us) = timed(|| h_msm(groups.is_some()));
             let split = MsmSplit {
                 a_us,
                 b_g2_us,
@@ -907,7 +958,7 @@ impl CpuCircuit {
                 l_us,
                 h_us,
             };
-            t.msm_us += a_us + b_g2_us + b_g1_us + l_us + h_us;
+            t.msm_us += group_us + a_us + b_g2_us + b_g1_us + l_us + h_us;
             MsmSplit::accumulate(&mut t.msm_split, split);
             return Ok(MsmOutputs {
                 a_g1,
@@ -918,7 +969,6 @@ impl CpuCircuit {
             });
         }
 
-        let start = Instant::now();
         // The five MSMs overlap through nested joins. Not because four of them are cheap:
         // only 1.80% of witness scalars are 0 or 1 on the two largest circuits, 4.12% at
         // the sparsest point on the ladder, so none of them drains early
@@ -929,27 +979,27 @@ impl CpuCircuit {
         let ((a_g1, b_g2), ((b_g1, l_g1), h_g1)) = rayon::join(
             || {
                 rayon::join(
-                    || stage!("s5 MSM A -> G1", self.msm_a(witness)),
-                    || stage!("s6 MSM B -> G2", self.msm_b_g2(witness)),
+                    || stage!("s5 MSM A -> G1", self.msm_a(witness, groups)),
+                    || stage!("s6 MSM B -> G2", self.msm_b_g2(witness, groups)),
                 )
             },
             || {
                 rayon::join(
                     || {
                         rayon::join(
-                            || stage!("s7 MSM B -> G1", self.msm_b_g1(witness)),
+                            || stage!("s7 MSM B -> G1", self.msm_b_g1(witness, groups)),
                             || {
                                 if merged {
                                     return G1Projective::zero();
                                 }
-                                stage!("s8 MSM L -> G1", self.msm.msm_g1(self.l_query(), l_scalars))
+                                stage!("s8 MSM L -> G1", l_msm())
                             },
                         )
                     },
                     // Every one of the `domain_size` bases is used. The "only n-1 are
                     // nonzero" rule belongs to the coefficient-form convention; in
                     // snarkjs' evaluation form all n entries are generically nonzero.
-                    h_msm,
+                    || h_msm(groups.is_some()),
                 )
             },
         );
@@ -971,9 +1021,12 @@ impl CpuCircuit {
 }
 
 impl CpuCircuit {
-    /// Stage 5, through its shifted table or packed bases when there is one.
-    fn msm_a(&self, witness: &[Fr]) -> G1Projective {
+    /// Stage 5, grouped, or through its shifted table or packed bases when there is one.
+    fn msm_a(&self, witness: &[Fr], groups: Option<&Groups>) -> G1Projective {
         let q = &self.pk.a_query;
+        if let Some(g) = groups {
+            return self.msm.msm_g1_grouped(q, g, 0);
+        }
         match (&self.shifted.a, &self.packed.a) {
             (Some(s), _) => self.msm.msm_g1_shifted(q, s, witness),
             (None, Some(p)) => self.msm.msm_g1_packed(q, p, witness),
@@ -981,9 +1034,12 @@ impl CpuCircuit {
         }
     }
 
-    /// Stage 6, through its shifted table or packed bases when there is one.
-    fn msm_b_g2(&self, witness: &[Fr]) -> G2Projective {
+    /// Stage 6, grouped, or through its shifted table or packed bases when there is one.
+    fn msm_b_g2(&self, witness: &[Fr], groups: Option<&Groups>) -> G2Projective {
         let q = &self.pk.b_g2_query;
+        if let Some(g) = groups {
+            return self.msm.msm_g2_grouped(q, g, 0);
+        }
         match (&self.shifted.b_g2, &self.packed.b_g2) {
             (Some(s), _) => self.msm.msm_g2_shifted(q, s, witness),
             (None, Some(p)) => self.msm.msm_g2_packed(q, p, witness),
@@ -991,9 +1047,12 @@ impl CpuCircuit {
         }
     }
 
-    /// Stage 7, through its shifted table or packed bases when there is one.
-    fn msm_b_g1(&self, witness: &[Fr]) -> G1Projective {
+    /// Stage 7, grouped, or through its shifted table or packed bases when there is one.
+    fn msm_b_g1(&self, witness: &[Fr], groups: Option<&Groups>) -> G1Projective {
         let q = &self.pk.b_g1_query;
+        if let Some(g) = groups {
+            return self.msm.msm_g1_grouped(q, g, 0);
+        }
         match (&self.shifted.b_g1, &self.packed.b_g1) {
             (Some(s), _) => self.msm.msm_g1_shifted(q, s, witness),
             (None, Some(p)) => self.msm.msm_g1_packed(q, p, witness),
@@ -1373,6 +1432,89 @@ mod tests {
             (got.a_g1, got.b_g2, got.b_g1, got.l_g1 + got.h_g1),
             (want.a_g1, want.b_g2, want.b_g1, want.l_g1 + want.h_g1)
         );
+    }
+
+    /// The grouped witness MSMs are the plain ones' points, in `msms` and in the merged
+    /// `h_and_msms`, whose H and L only their sum compares; constant work never groups.
+    #[test]
+    fn grouped_msms_equal_plain() {
+        let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
+            return;
+        };
+        let mut plain = CpuCircuit::new(pk).unwrap();
+        let mut grouped = CpuCircuit::new(pk2).unwrap();
+        (plain.group, grouped.group) = (Some(false), Some(true));
+        let n = plain.n_vars();
+        let mut rng = ark_std::test_rng();
+        let v = Fr::rand(&mut rng);
+        let witnesses = [
+            vec![Fr::zero(); n],
+            vec![Fr::one(); n],
+            (0..n).map(|i| Fr::from((i % 2) as u64)).collect(),
+            (0..n).map(|_| Fr::rand(&mut rng)).collect::<Vec<_>>(),
+            vec![v; n],
+        ];
+        for mut w in witnesses {
+            w[0] = Fr::one();
+            assert!(plain.groups(&w).is_none());
+            assert!(grouped.groups(&w).is_some());
+            let mut t = StageTimings::default();
+            let a = crate::prove::prove_trace(&plain, &w, &mut t).unwrap();
+            let b = crate::prove::prove_trace(&grouped, &w, &mut t).unwrap();
+            assert!(crate::trace::diff(&a, &b).is_empty());
+            let a = plain.h_and_msms(&w, &mut t).unwrap();
+            let b = grouped.h_and_msms(&w, &mut t).unwrap();
+            assert_eq!((a.a_g1, a.b_g1, a.b_g2), (b.a_g1, b.b_g1, b.b_g2));
+            assert_eq!(a.l_g1 + a.h_g1, b.l_g1 + b.h_g1);
+        }
+        grouped.constant_work = true;
+        assert!(grouped.groups(&[v; 4]).is_none());
+        grouped.constant_work = false;
+        grouped.msm.constant_work = true;
+        assert!(grouped.groups(&[v; 4]).is_none());
+        assert!(worth_grouping(100, 80) && !worth_grouping(100, 81));
+        assert!(!worth_grouping(0, 0) && !worth_grouping(7, 7));
+    }
+
+    /// A real witness groups by the rule, and its grouped MSMs are the plain ones' points
+    /// with H on `hl_query`'s shifted table too; under constant work the forced grouping
+    /// is not built and the MSMs are the same points.
+    #[test]
+    fn a_real_witness_groups_and_proves_the_same() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/artifacts/js_2x2_d32");
+        if !dir.join("circuit.wtns").is_file() {
+            resources::skip("a_real_witness_groups_and_proves_the_same: missing js_2x2_d32");
+            return;
+        }
+        let load = || CpuCircuit::new(ProvingKey::load(&dir.join("circuit.zkey")).unwrap());
+        let witness = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
+            .unwrap()
+            .0;
+        let mut plain = load().unwrap();
+        plain.group = Some(false);
+        let mut grouped = load().unwrap();
+        grouped.group = None;
+        let groups = grouped.groups(&witness).expect("js_2x2_d32 repeats values");
+        assert!(worth_grouping(groups.members(), groups.len()));
+        let mut tabled = load().unwrap();
+        tabled.group = Some(true);
+        tabled.shifted = Shifted::build(&tabled, MemPolicy::Limit(usize::MAX));
+        tabled.packed = Packed::build(&tabled, MemPolicy::Auto);
+        let mut constant = load().unwrap();
+        constant.group = Some(true);
+        constant.constant_work = true;
+        constant.msm.constant_work = true;
+        assert!(constant.groups(&witness).is_none());
+        let mut t = StageTimings::default();
+        let want = plain.h_and_msms(&witness, &mut t).unwrap();
+        for circuit in [&grouped, &tabled, &constant] {
+            let got = circuit.h_and_msms(&witness, &mut t).unwrap();
+            assert_eq!(
+                (got.a_g1, got.b_g2, got.b_g1, got.l_g1 + got.h_g1),
+                (want.a_g1, want.b_g2, want.b_g1, want.l_g1 + want.h_g1)
+            );
+        }
     }
 
     #[test]

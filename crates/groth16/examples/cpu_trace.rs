@@ -6,7 +6,7 @@ use std::{env, error::Error, mem::size_of, path::PathBuf};
 use serde_json::{json, Value};
 use snarkrs_field::{AffineRepr, Fr, G1Affine, G2Affine, One, PrimeField, Zero};
 use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey};
-use snarkrs_msm::{window_size, RECODE_BITS};
+use snarkrs_msm::{window_size, Groups, RECODE_BITS};
 
 fn msm<A: AffineRepr>(name: &str, bases: &[A], scalars: &[Fr]) -> Value {
     let mut infinity = 0usize;
@@ -77,6 +77,7 @@ fn trace(pk: &ProvingKey, witness: &[Fr]) -> Result<Value, Box<dyn Error>> {
         }));
     }
     let h_width = window_size(n);
+    let groups = Groups::of(witness, |_, _| true).ok_or("the witness did not group")?;
     Ok(json!({
         "n_vars": pk.n_vars, "n_public": pk.n_public, "domain_size": n,
         "host_Fr_bytes": size_of::<Fr>(), "host_G1Affine_bytes": size_of::<G1Affine>(),
@@ -95,6 +96,11 @@ fn trace(pk: &ProvingKey, witness: &[Fr]) -> Result<Value, Box<dyn Error>> {
                 "logical_read_write_bytes": 4*n*size_of::<Fr>()},
             {"name": "scrub_B_C", "logical_write_bytes": 2*n*size_of::<Fr>()},
             {"name": "five_MSMs", "parallel": "nested joins after H; internal window work",
+                "witness_by_value": {"entries_not_zero_or_one": groups.members(),
+                    "groups": groups.len(), "ones": groups.ones(),
+                    "note": "A, B and L run an addition an entry and their windows over the \
+                        groups when at most four groups stand for five entries; the queries \
+                        below are the ungrouped MSMs'"},
                 "queries": [
                     msm("A_G1", &pk.a_query, witness),
                     msm("B_G2", &pk.b_g2_query, witness),

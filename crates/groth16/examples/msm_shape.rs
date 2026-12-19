@@ -18,14 +18,20 @@
 //! The overlap efficiency (serial sum / observed parallel time) is reported too, because a
 //! poor one is its own finding.
 //!
-//! `cargo run --release -p snarkrs-groth16 --example msm_shape -- bench/artifacts`
+//! Then the witness by value (`snarkrs_msm::Groups`): its nonzero entries and the groups
+//! they make, and the four witness MSMs joined, plain against grouped with the grouping,
+//! which is what `CpuCircuit`'s `worth_grouping` decides between. `SHARES=100,90,80` runs
+//! the same pair on synthetic witnesses of that percentage of distinct values, all
+//! nonzero, in `ROUNDS` interleaved rounds (default 7), medians.
+//!
+//! `cargo run --release -p snarkrs-groth16 --example msm_shape -- bench/artifacts [VARIANT..]`
 
 use std::time::Instant;
 
-use snarkrs_field::{AffineRepr, Fr, One, Zero};
+use snarkrs_field::{AffineRepr, Field, Fr, One, Zero};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, Backend, StageTimings};
-use snarkrs_msm::{window_size, CpuMsm, MsmBackend};
+use snarkrs_msm::{window_size, CpuMsm, Groups, MsmBackend};
 
 /// Largest |value| the review's proposed small-scalar fast path would catch.
 const SMALL: u64 = 8;
@@ -104,10 +110,41 @@ impl Shape {
     }
 }
 
+/// `n` nonzero scalars of which `share` percent are distinct values, the rest copies of
+/// those: a walk `x -> x * k + 1`, full width, and the copies picked by its low limb.
+fn synthetic(n: usize, share: usize) -> Vec<Fr> {
+    let k = Fr::from(0x9e37_79b9_7f4a_7c15u64).inverse().unwrap();
+    let distinct = (n * share / 100).max(1);
+    let mut x = k;
+    let mut w = Vec::with_capacity(n);
+    for i in 0..n {
+        x = x * k + Fr::one();
+        w.push(if i < distinct {
+            x
+        } else {
+            w[(x.0 .0[0] % distinct as u64) as usize]
+        });
+    }
+    w
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
 fn main() {
     let root = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "bench/artifacts".to_string());
+    let only: Vec<String> = std::env::args().skip(2).collect();
+    let shares: Vec<usize> = std::env::var("SHARES")
+        .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or_default();
+    let rounds: usize = std::env::var("ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(7);
     let reps: usize = std::env::var("REPS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -118,6 +155,7 @@ fn main() {
         .flatten()
         .map(|e| e.path())
         .filter(|d| d.join("circuit.zkey").is_file() && d.join("circuit.wtns").is_file())
+        .filter(|d| only.is_empty() || only.iter().any(|v| d.ends_with(v)))
         .collect();
     dirs.sort();
 
@@ -264,6 +302,74 @@ fn main() {
             println!(
                 "  {label:<6} {:>5.1}% of serial MSM work",
                 100.0 * ms / serial_total
+            );
+        }
+
+        // The four witness MSMs as the prover joins them, plain and grouped by value.
+        let plain = |w: &[Fr]| {
+            let l = &w[n_public + 1..];
+            let _ = std::hint::black_box(rayon::join(
+                || {
+                    rayon::join(
+                        || msm.msm_g1(&pk.a_query, w),
+                        || msm.msm_g2(&pk.b_g2_query, w),
+                    )
+                },
+                || rayon::join(|| msm.msm_g1(&pk.b_g1_query, w), || msm.msm_g1(&l_query, l)),
+            ));
+        };
+        let grouped = |w: &[Fr]| {
+            let g = &Groups::of(w, |_, _| true).unwrap();
+            let _ = std::hint::black_box(rayon::join(
+                || {
+                    rayon::join(
+                        || msm.msm_g1_grouped(&pk.a_query, g, 0),
+                        || msm.msm_g2_grouped(&pk.b_g2_query, g, 0),
+                    )
+                },
+                || {
+                    rayon::join(
+                        || msm.msm_g1_grouped(&pk.b_g1_query, g, 0),
+                        || msm.msm_g1_grouped(&l_query, g, n_public + 1),
+                    )
+                },
+            ));
+        };
+        let time = |f: &dyn Fn(&[Fr]), w: &[Fr]| {
+            let t = Instant::now();
+            f(w);
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        let pair = |w: &[Fr]| {
+            let (mut p, mut g, mut s) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..rounds {
+                p.push(time(&plain, w));
+                g.push(time(&grouped, w));
+                let t = Instant::now();
+                let groups = std::hint::black_box(Groups::of(w, |_, _| true).unwrap());
+                s.push(t.elapsed().as_secs_f64() * 1e3);
+                drop(groups);
+            }
+            (median(p), median(g), median(s))
+        };
+        let groups = Groups::of(&witness, |_, _| true).unwrap();
+        let (p, g, s) = pair(&witness);
+        println!(
+            "witness by value: {} entries not 0 or 1 in {} groups ({:.1}%)   four witness MSMs \
+             joined {p:.3} ms plain, {g:.3} grouped, the grouping {s:.3} of it",
+            groups.members(),
+            groups.len(),
+            100.0 * groups.len() as f64 / groups.members().max(1) as f64
+        );
+        for &share in &shares {
+            let w = synthetic(n_vars, share);
+            let groups = Groups::of(&w, |_, _| true).unwrap();
+            let (p, g, s) = pair(&w);
+            println!(
+                "  {share:>3}% distinct: {} entries in {} groups   plain {p:.3} ms, grouped \
+                 {g:.3}, the grouping {s:.3} of it",
+                groups.members(),
+                groups.len()
             );
         }
     }
