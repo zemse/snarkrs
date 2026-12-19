@@ -26,7 +26,7 @@ use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ec::CurveGroup;
 use ark_ff::{FftField, Field, One, PrimeField, Zero};
 use rayon::prelude::*;
-use snarkrs_field::bls12_381::point::{affine_add, affine_dbl, BlsCurve, Xyzz, GLV_LAMBDA};
+use snarkrs_field::bls12_381::point::{self, affine_add, affine_dbl, BlsCurve, Xyzz, GLV_LAMBDA};
 use snarkrs_field::bls12_381::raw::{BlsField, RawFq};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective};
 use snarkrs_field::DomainOf;
@@ -1712,6 +1712,7 @@ impl<P: BlsAccelGroup> NamedBufs<P> {
 
 /// [`compose`] in tasks of consecutive slots, for [`BlsMsmBackend::mul_sums_g1`], after the
 /// slots of [`TERMS_FIRST`] terms or more.
+/// A task's slots come out affine on one inversion ([`Gathered::settle`]).
 fn compose_tasks<P, B, S>(
     slots: SlotRange<'_>,
     base: B,
@@ -1769,7 +1770,7 @@ where
         tasks.push(from..slots.len());
         task_terms.push(terms);
     }
-    let mut acc = vec![Projective::<P>::zero(); slots.len()];
+    let mut acc = vec![Affine::<P>::identity(); slots.len()];
     let mut rest = acc.as_mut_slice();
     let mut parts = Vec::with_capacity(tasks.len());
     for t in &tasks {
@@ -1829,18 +1830,15 @@ where
             }
             g.merge();
         };
-    let finish = |g: &mut Gathered<P>,
-                  out: &mut dyn Iterator<Item = Pt<P::F>>,
-                  acc: &mut [Projective<P>]| {
-        for (o, &k) in out.zip(&g.which) {
-            if let Some([x, y]) = o {
-                g.sum[k].madd(x, y);
+    let finish =
+        |g: &mut Gathered<P>, out: &mut dyn Iterator<Item = Pt<P::F>>, acc: &mut [Affine<P>]| {
+            for (o, &k) in out.zip(&g.which) {
+                if let Some([x, y]) = o {
+                    g.sum[k].madd(x, y);
+                }
             }
-        }
-        for (k, (s, whole)) in g.sum.iter().zip(&g.whole).enumerate() {
-            acc[k] = whole.unwrap_or_else(|| P::projective(s));
-        }
-    };
+            g.settle(acc);
+        };
     let batch = msm.batch_terms();
     if batch == 0 {
         // A worker's tasks share its buffers, the CPU's ladders included, rather than
@@ -1921,7 +1919,7 @@ where
     if let Some((_, e)) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(e);
     }
-    Ok(crate::setup::to_affine(&acc))
+    Ok(acc)
 }
 
 /// What a task of [`compose`] gathered: each slot's sum of its terms of coefficient 1 or
@@ -1940,6 +1938,9 @@ struct Gathered<P: BlsAccelGroup> {
     /// The terms that stand for several of one coefficient, by their place in `points`,
     /// and the sum of those terms' bases, which [`Self::merge`] puts there.
     merged: Vec<(usize, Xyzz<P::F>)>,
+    /// [`Self::settle`]'s denominators and its inversion's products.
+    den: Vec<P::F>,
+    products: Vec<RawFq>,
 }
 
 impl<P: BlsAccelGroup> Default for Gathered<P> {
@@ -1954,6 +1955,8 @@ impl<P: BlsAccelGroup> Default for Gathered<P> {
             which: Vec::new(),
             keyed: Vec::new(),
             merged: Vec::new(),
+            den: Vec::new(),
+            products: Vec::new(),
         }
     }
 }
@@ -2043,6 +2046,29 @@ impl<P: BlsAccelGroup> Gathered<P> {
         let sums: Vec<Projective<P>> = self.merged.iter().map(|m| P::projective(&m.1)).collect();
         for (m, q) in self.merged.iter().zip(Projective::normalize_batch(&sums)) {
             self.points[m.0] = q;
+        }
+    }
+
+    /// The slots' sums as the affine points [`compose`] returns, where they are not the
+    /// identity: a multiexp's as it came, a sum of one base that base as it was read, and
+    /// the rest on one inversion, of every `ZZ ZZZ`.
+    fn settle(&mut self, acc: &mut [Affine<P>]) {
+        let affine = |s: &Xyzz<P::F>| s.zz == P::F::ONE && s.zzz == P::F::ONE;
+        let divided = |s: &&Xyzz<P::F>| !s.is_zero() && !affine(s);
+        self.den.clear();
+        self.den
+            .extend(self.sum.iter().filter(divided).map(|s| s.zz.mul(s.zzz)));
+        point::batch_invert_vartime(&mut self.den, &mut self.products);
+        let mut inv = self.den.iter();
+        for ((s, whole), a) in self.sum.iter().zip(&self.whole).zip(acc) {
+            if let Some(whole) = whole {
+                *a = (*whole).into();
+            } else if affine(s) {
+                *a = P::affine(Some([s.x, s.y]));
+            } else if !s.is_zero() {
+                let t = *inv.next().expect("an inverse a divided sum");
+                *a = P::affine(Some([s.x.mul(s.zzz).mul(t), s.y.mul(s.zz).mul(t)]));
+            }
         }
     }
 }
