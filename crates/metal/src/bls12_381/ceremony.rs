@@ -11,9 +11,11 @@
 //! The library is its own (the emitted field, G1 and G2, these kernels and the seal), not
 //! the prover's: a ceremony command needs none of the MSM, and the prover none of this.
 //! Work goes out in command buffers of about [`BUDGET`] G1 product-equivalents, each
-//! sealed, so macOS can preempt between them; an attempt is re-runnable whole, since no
-//! kernel writes what it reads ([`crate::cb::with_retry`]). The inverse FFT ping-pongs
-//! between two buffers, a pass an attempt, so a killed pass is re-run from its input.
+//! sealed, so macOS can preempt between them; an attempt is re-runnable whole, since it
+//! starts from inputs no kernel writes ([`crate::cb::with_retry`]). A piece of more products
+//! than that is cut in time ([`cuts`]): every thread of it in each buffer, for a run of
+//! the product's windows. The inverse FFT ping-pongs between two buffers, a pass an
+//! attempt, so a killed pass is re-run from its input.
 //!
 //! A key scale's points and a batch's slot sums go to both sides at once ([`Sides`]), as
 //! the secret key scale's do: the CPU's ladders take runs from the front and the device
@@ -63,16 +65,17 @@ pub const CEREMONY_MSL: &str = include_str!("../shaders/bls12_381/ceremony.metal
 /// The name the ceremony seams report, `--backend metal`'s spelling.
 pub const NAME: &str = "metal";
 
-/// G1 products a command buffer may hold, a G2 one counting [`CerGroup::WEIGHT`]: about
-/// 15 ms of G1 and 27 ms of G2 on the M2 Max. macOS kills a buffer that holds the GPU too
-/// long ("Impacting Interactivity"): at 2^16 (120 ms) a 2^20 prepare lost a pass to it
-/// every few seconds and ran 532 s against 697 on the CPU, and 2^15 still lost one in a
-/// 2^18 transform. Under 2^14 the device idles at each buffer's tail (430 k/s G1 against
-/// 550), a price the retries cost many times over.
+/// G1 products a command buffer may hold, a G2 one counting [`CerGroup::WEIGHT`], whole or
+/// as that many times a product's windows: 18 ms of G1 and 23 to 30 of G2 on the M2 Max.
+/// macOS kills a buffer that holds the GPU too long ("Impacting Interactivity"): at 2^16
+/// (120 ms) a 2^20 prepare lost a pass to it every few seconds and ran 532 s against 697
+/// on the CPU, and 2^15 still lost one in a 2^18 transform. Under 2^14 the device idles at
+/// each buffer's tail (430 k/s G1 against 550), a price the retries cost many times over.
 const BUDGET: usize = 1 << 13;
 
 /// [`BUDGET`], or `G16_BLS_CER_BUDGET`, in `G`'s products: the threads of a command buffer
-/// of the public kernels. The secret key scale's are its own (`secret::BUFFER_THREADS`).
+/// of the public kernels' whole products or butterflies. The secret key scale's are its
+/// own (`secret::BUFFER_THREADS`).
 fn budget<G: CerGroup>() -> usize {
     (env_usize("G16_BLS_CER_BUDGET", BUDGET) / G::WEIGHT).max(1)
 }
@@ -114,7 +117,10 @@ struct CerParams {
     span: u32,
     tw_off: u32,
     scaled: u32,
-    pad: [u32; 3],
+    /// A product's windows in this dispatch, `lo..hi`.
+    hi: u32,
+    lo: u32,
+    pad: u32,
 }
 const _: () = assert!(core::mem::size_of::<CerParams>() == 32);
 
@@ -191,11 +197,17 @@ pub(crate) trait CerGroup: GroupOf + BlsAccelGroup {
     const MSM: MsmGroup;
     /// Permille of a batch's slot-sum terms the CPU's ladders take beside the device, from
     /// the front, until a call has measured its own: about the CPU's share of the two's
-    /// throughput on the M2 Max. The variable fixes it, for sums and key scales alike.
+    /// throughput on the M2 Max with the device's pieces a buffer wide, which is what a
+    /// call too short to measure anything gets. The variable fixes it, for sums and key
+    /// scales alike.
     const SUMS_CPU_SHARE: usize;
     /// [`Self::SUMS_CPU_SHARE`] for a key scale's points, whose ladders share no doublings.
     const SCALE_CPU_SHARE: usize;
     const SHARE_VAR: &'static str;
+    /// Windows of a product, `BLS_CER_WINDOWS` or `BLS_CER_WINDOWS_G2` in ceremony.metal.
+    const WINDOWS: usize;
+    /// Most of them a dispatch runs: a chain of all of G2's is 40 ms at any width.
+    const CUT_WINDOWS: usize;
     fn upload(
         device: &DeviceRef,
         bases: &[ark_ec::short_weierstrass::Affine<Self>],
@@ -214,6 +226,8 @@ impl CerGroup for g1::Config {
     const SUMS_CPU_SHARE: usize = 500;
     const SCALE_CPU_SHARE: usize = 330;
     const SHARE_VAR: &'static str = "G16_BLS_METAL_CPU_SHARE_G1";
+    const WINDOWS: usize = 33;
+    const CUT_WINDOWS: usize = 33;
     fn upload(device: &DeviceRef, bases: &[G1Affine]) -> Result<Buffer, ProveError> {
         upload_g1(device, &[bases])
     }
@@ -237,6 +251,8 @@ impl CerGroup for g2::Config {
     const SUMS_CPU_SHARE: usize = 700;
     const SCALE_CPU_SHARE: usize = 600;
     const SHARE_VAR: &'static str = "G16_BLS_METAL_CPU_SHARE_G2";
+    const WINDOWS: usize = 17;
+    const CUT_WINDOWS: usize = 9;
     fn upload(device: &DeviceRef, bases: &[G2Affine]) -> Result<Buffer, ProveError> {
         upload_g2(device, bases)
     }
@@ -292,6 +308,9 @@ struct Kernels {
     /// Scratch between calls, a group's its own: a setup is tens of calls, and a piece's
     /// buffers are 10 MB to map and fault in.
     idle: [Mutex<Vec<Scratch>>; 2],
+    /// The tables of pieces cut in time ([`cuts`]), a group's its own: a worker's for as
+    /// long as its piece is on the device.
+    tabs: [Mutex<Vec<Buffer>>; 2],
 }
 
 /// The prover's library, for the multiexps: its Pippenger, pool and seal.
@@ -347,6 +366,7 @@ impl BlsMetalCeremony {
                     consts: crate::enc::buffer(device, &[CerConsts::new()])
                         .map_err(|e| e.to_string())?,
                     idle: Default::default(),
+                    tabs: Default::default(),
                 })
             })
             .as_ref()
@@ -387,38 +407,85 @@ impl BlsMetalCeremony {
         })
     }
 
-    /// One sealed submission of a piece: `ks[i] * pts[i]` for `i < n` into `out`, in XYZZ, a
-    /// command buffer `per` of them, re-run whole when a command buffer is killed.
+    /// A table for the pieces of a call of `threads` at most, off [`Kernels::tabs`] or new:
+    /// `P .. 8P` a thread, which only the device reads and writes.
+    fn table<G: CerGroup>(&self, k: &Kernels, threads: usize) -> Result<Buffer, ProveError> {
+        let bytes = crate::alloc::bytes(&[threads.max(1), 8, core::mem::size_of::<G::X>()])?;
+        let mut tabs = k.tabs[G::INDEX].lock().expect("no panic");
+        tabs.retain(|t| t.length() >= bytes);
+        match tabs.pop() {
+            Some(tab) => Ok(tab),
+            None => {
+                drop(tabs);
+                crate::alloc::shared(&self.device, bytes)
+            }
+        }
+    }
+
+    /// One sealed submission of a piece: `ks[i] * pts[i]` for `i < n` into `out`, in XYZZ,
+    /// re-run whole when a command buffer is killed. A run of at most `wide` products goes
+    /// through [`cuts`]' dispatches, a command buffer each and every thread in each, so a
+    /// buffer holds about `per` products of work whatever its width, with a table of
+    /// [`Kernels::tabs`] for `wide` threads where a run is cut: a device that only runs
+    /// whole products is not handed the 100 MB. A dispatch below the top reads the sums it
+    /// writes, which the top one writes from the points alone, so the attempt is still
+    /// re-runnable from its start.
     fn products<G: CerGroup>(
         &self,
         k: &Kernels,
         s: &Scratch,
         n: usize,
-        per: usize,
+        (per, wide): (usize, usize),
     ) -> Result<(), ProveError> {
         if n == 0 {
             return Ok(());
         }
+        let tab = match cuts::<G>(wide.min(n), per).len() {
+            1 => None,
+            _ => Some(self.table::<G>(k, wide)?),
+        };
+        let ran = self.submit::<G>(k, s, tab.as_ref(), n, (per, wide));
+        if let Some(tab) = tab {
+            k.tabs[G::INDEX].lock().expect("no panic").push(tab);
+        }
+        ran
+    }
+
+    /// [`Self::products`]' submission; a whole product touches no table, so without one
+    /// the kernel is handed its output in that place.
+    fn submit<G: CerGroup>(
+        &self,
+        k: &Kernels,
+        s: &Scratch,
+        tab: Option<&Buffer>,
+        n: usize,
+        (per, wide): (usize, usize),
+    ) -> Result<(), ProveError> {
         autoreleasepool(|_| {
             crate::cb::with_retry(&self.queue, |queue| {
                 let mut sub = Submit::new(queue, &k.seal);
                 let mut first = 0;
                 while first < n {
-                    let len = per.min(n - first);
-                    let enc = sub.enc("bls ceremony products");
-                    enc.setComputePipelineState(&k.mul[G::INDEX]);
-                    mtl::set_buffer(&enc, 0, &s.pts, 0);
-                    mtl::set_buffer(&enc, 1, &s.ks, 0);
-                    mtl::set_buffer(&enc, 2, &s.out, 0);
-                    let p = CerParams {
-                        n: len as u32,
-                        first: first as u32,
-                        ..CerParams::default()
-                    };
-                    set_params(&enc, 3, &p);
-                    mtl::set_buffer(&enc, 4, &k.consts, 0);
-                    crate::enc::dispatch_1d(&enc, &k.mul[G::INDEX], len, 64);
-                    sub.cut();
+                    let len = wide.min(n - first);
+                    for (hi, lo) in cuts::<G>(len, per) {
+                        let enc = sub.enc("bls ceremony products");
+                        enc.setComputePipelineState(&k.mul[G::INDEX]);
+                        mtl::set_buffer(&enc, 0, &s.pts, 0);
+                        mtl::set_buffer(&enc, 1, &s.ks, 0);
+                        mtl::set_buffer(&enc, 2, &s.out, 0);
+                        let p = CerParams {
+                            n: len as u32,
+                            first: first as u32,
+                            hi: hi as u32,
+                            lo: lo as u32,
+                            ..CerParams::default()
+                        };
+                        set_params(&enc, 3, &p);
+                        mtl::set_buffer(&enc, 4, &k.consts, 0);
+                        mtl::set_buffer(&enc, 5, tab.unwrap_or(&s.out), 0);
+                        crate::enc::dispatch_1d(&enc, &k.mul[G::INDEX], len, 64);
+                        sub.cut();
+                    }
                     first += len;
                 }
                 sub.finish()
@@ -528,7 +595,7 @@ impl BlsMetalCeremony {
                             span: half as u32,
                             tw_off: offsets[e as usize - 1] as u32,
                             scaled: u32::from(scaled),
-                            pad: [0; 3],
+                            ..CerParams::default()
                         };
                         set_params(&enc, 3, &p);
                         mtl::set_buffer(&enc, 4, &k.consts, 0);
@@ -660,7 +727,7 @@ impl BlsMetalCeremony {
         let t0 = std::time::Instant::now();
         let now = || t0.elapsed().as_micros() as u64;
         let per = budget::<G>();
-        let piece = per * PIECE_BUFFERS;
+        let piece = per * PIECE_BUDGETS;
         let cap = piece.min(points.len());
         let threads = rayon::current_num_threads();
         let queue = Mutex::new(Sides::new(ends, share, (per, piece), (threads, WORKERS)));
@@ -723,7 +790,7 @@ impl BlsMetalCeremony {
                             };
                             fill(&s.pts, &points[at.clone()], G::pack_affine);
                             fill(&s.ks, &scalars[at.clone()], Split::of::<G>);
-                            let ran = self.products::<G>(k, &s, n, per);
+                            let ran = self.products::<G>(k, &s, n, (per, cap));
                             (queue.lock().expect("no panic")).dev_finished(n, now());
                             last.device.fetch_max(now(), Ordering::Relaxed);
                             let (free, done, fail, last) = (&free, &done, &fail, &last);
@@ -811,6 +878,21 @@ struct Scratch {
     cap: usize,
 }
 
+/// The dispatches of `n` products cut in time, each the windows `lo..hi` of all of them,
+/// from the top down: as many windows a dispatch as keep it at `per` products of work and
+/// at most [`CerGroup::CUT_WINDOWS`], then spread evenly. One dispatch is the whole product.
+fn cuts<G: CerGroup>(n: usize, per: usize) -> Vec<(usize, usize)> {
+    let most = (G::WINDOWS * per / n.max(1)).clamp(1, G::CUT_WINDOWS);
+    let parts = G::WINDOWS.div_ceil(most);
+    let mut hi = G::WINDOWS;
+    (0..parts)
+        .map(|i| {
+            let lo = hi - (G::WINDOWS / parts + usize::from(i < G::WINDOWS % parts));
+            (core::mem::replace(&mut hi, lo), lo)
+        })
+        .collect()
+}
+
 /// A read piece's products summed over `ends`' ranges, the first from term `base`, which is
 /// the piece's first: affine.
 fn sums_of<G: CerGroup>(
@@ -894,7 +976,7 @@ struct Sides<'a> {
     fixed: Option<usize>,
     /// The CPU's permille until both sides have finished something.
     first: usize,
-    /// Products a command buffer holds, the most a piece is, and the pieces taken.
+    /// Products a command buffer holds whole, the most a piece is, and the pieces taken.
     per: usize,
     piece: usize,
     pieces: usize,
@@ -1021,15 +1103,21 @@ impl<'a> Sides<'a> {
     }
 
     /// The device's next piece, from the back, or nothing when its part is empty, which
-    /// is this thread's leave to go: at most half of its part, in whole buffers, so that
-    /// what it takes before a call has rates of its own is not the whole of a wrong guess,
-    /// and a call's first piece one buffer and its second two, so that the device is not
-    /// idle for as long as the whole of a piece takes to pack.
+    /// is this thread's leave to go: in whole buffers, at most half of its part until the
+    /// call has rates of its own, so that what it takes is not the whole of a wrong guess,
+    /// and all of it after, since a piece runs the faster the wider it is; and a call's
+    /// first piece two buffers and its second eight, so that the device is not idle for
+    /// as long as the whole of a piece takes to pack.
     fn back(&mut self) -> Option<Range<usize>> {
         let part = self.device_part();
-        let want = (part.div_ceil(2 * self.per) * self.per)
+        let halves = if self.cpu_done > 0 && self.dev_done > 0 {
+            1
+        } else {
+            2
+        };
+        let want = (part.div_ceil(halves * self.per) * self.per)
             .min(self.piece)
-            .min(self.per << self.pieces.min(16))
+            .min(self.per << (2 * self.pieces + 1).min(16))
             .min(part);
         if want == 0 {
             // Sums of no terms the CPU left behind.
@@ -1271,8 +1359,11 @@ const CPU_TASK: usize = 1024;
 /// The fewest, at a call's end, where a run is sized to be done before the device is.
 const CPU_MIN: usize = 64;
 
-/// Command buffers a piece of the device's is at most: what a worker submits at a time.
-const PIECE_BUFFERS: usize = 4;
+/// Command buffers' worth of products a piece of the device's is at most, what a worker
+/// submits at a time: 2^16 G1 products and 2^15 G2 ones, which the device runs in 1.65 and
+/// 6.1 us each cut in time ([`cuts`]) where a buffer of whole ones is 2.2 and 11.4 (the
+/// `cut_widths` test). Twice that is 1.61 and 5.5, for tables of 200 MB.
+const PIECE_BUDGETS: usize = 8;
 
 /// Threads that each keep a piece on the device.
 const WORKERS: usize = 2;
@@ -1398,6 +1489,57 @@ mod tests {
         check::<g2::Config>(&e, 10000, 4);
         check::<g1::Config>(&e, 1, 5);
         check::<g1::Config>(&e, 0, 6);
+    }
+
+    /// A sum longer than the widest piece goes to the device whole, in runs of that width
+    /// through one table.
+    #[test]
+    fn a_long_sum_matches_the_cpu() {
+        let Some(e) = engine() else { return };
+        fn check<P: CerGroup>(e: &BlsMetalCeremony, seed: u64) {
+            let n = 2 * budget::<P>() * PIECE_BUDGETS + 777;
+            let few = points::<P>(64);
+            let p: Vec<_> = (0..n).map(|i| few[(7 * i + i / 64) % 64]).collect();
+            let (k, ends) = (scalars(n, seed), [5, n - 3, n]);
+            let want = cpu_mul_sums("mul_sums", &p, &k, &ends).unwrap();
+            let got = e.mul_sums_with(&p, &k, &ends, Share::Fixed(0)).unwrap();
+            assert!(got == want);
+        }
+        check::<g1::Config>(&e, 7);
+        check::<g2::Config>(&e, 8);
+    }
+
+    /// A piece's dispatches take every window once, from the top down, a dispatch holds
+    /// `per` products of work or a window, and a piece of `per` or fewer is one dispatch
+    /// where the group allows a whole product.
+    #[test]
+    fn cuts_cover_every_window_once() {
+        fn check<G: CerGroup>() {
+            for per in [1, 100, 4096, 8192] {
+                for n in [0, 1, per - 1, per, per + 1, 3 * per, 8 * per, 40 * per] {
+                    let c = cuts::<G>(n, per);
+                    let mut at = G::WINDOWS;
+                    for &(hi, lo) in &c {
+                        assert!(hi == at && lo < hi, "{n} of {per}: {c:?}");
+                        let w = hi - lo;
+                        assert!(w <= G::CUT_WINDOWS && (w == 1 || w * n <= G::WINDOWS * per));
+                        at = lo;
+                    }
+                    assert_eq!(at, 0, "{n} of {per}: {c:?}");
+                    let (most, least) = (c[0].0 - c[0].1, c[c.len() - 1].0 - c[c.len() - 1].1);
+                    assert!(most - least <= 1);
+                    if n <= per && G::CUT_WINDOWS == G::WINDOWS {
+                        assert_eq!(c, [(G::WINDOWS, 0)]);
+                    }
+                }
+            }
+        }
+        check::<g1::Config>();
+        check::<g2::Config>();
+        assert_eq!(
+            cuts::<g2::Config>(1 << 14, 1 << 12),
+            [(17, 13), (13, 9), (9, 6), (6, 3), (3, 0)]
+        );
     }
 
     /// Whatever the clocks say and whoever asks next, every sum is one side's once, the
@@ -1559,6 +1701,120 @@ mod tests {
                 "round {round}: G1 ifft 2^{} metal {gpu:?} cpu {cpu:?}",
                 log - 1
             );
+        }
+    }
+
+    /// The device's products by width and by cut, no host work in the clock: GPU ms of a
+    /// piece of 2^`G16_BLS_CER_BENCH_LOG` and fewer threads (default 16, down to 2^10)
+    /// whole and cut into dispatches of
+    /// 1, 2, 3, 4, 6, 9 and 17 windows, where a buffer is expected under 45 ms, every scalar
+    /// full width. `G16_BLS_CER_BENCH_G1=1`
+    /// for G1. Timing only.
+    #[test]
+    #[ignore]
+    fn cut_widths() {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder};
+        let Some(e) = engine() else { return };
+        fn run<G: CerGroup>(e: &BlsMetalCeremony)
+        where
+            ark_ec::short_weierstrass::Projective<G>: PrimeGroup<ScalarField = Fr>,
+        {
+            let k = e.kernels().unwrap();
+            let max = env_usize("G16_BLS_CER_BENCH_LOG", 16);
+            let n_max = 1usize << max;
+            let base = points::<G>(1024);
+            let pts: Vec<_> = (0..n_max).map(|i| base[(i + 6) % 1024]).collect();
+            let ks: Vec<Fr> = (0..n_max as u64)
+                .map(|i| Fr::from(i + 3).pow([5]) + Fr::from(7u64).pow([i + 300]))
+                .collect();
+            let (s, whole) = (
+                e.scratch::<G>(n_max).unwrap(),
+                e.scratch::<G>(n_max).unwrap(),
+            );
+            fill(&s.pts, &pts, G::pack_affine);
+            fill(&s.ks, &ks, Split::of::<G>);
+            let tab = e.table::<G>(k, n_max).unwrap();
+            // One command buffer of one dispatch: its GPU ms.
+            let one = |dst: &Buffer, n: usize, (hi, lo): (usize, usize)| -> f64 {
+                autoreleasepool(|_| {
+                    let q = e.queue.get();
+                    let cb = crate::cb::command_buffer(&q);
+                    let enc = mtl::encoder(&cb);
+                    enc.setComputePipelineState(&k.mul[G::INDEX]);
+                    mtl::set_buffer(&enc, 0, &s.pts, 0);
+                    mtl::set_buffer(&enc, 1, &s.ks, 0);
+                    mtl::set_buffer(&enc, 2, dst, 0);
+                    let p = CerParams {
+                        n: n as u32,
+                        hi: hi as u32,
+                        lo: lo as u32,
+                        ..CerParams::default()
+                    };
+                    set_params(&enc, 3, &p);
+                    mtl::set_buffer(&enc, 4, &k.consts, 0);
+                    mtl::set_buffer(&enc, 5, &tab, 0);
+                    crate::enc::dispatch_1d(&enc, &k.mul[G::INDEX], n, 64);
+                    enc.endEncoding();
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3
+                })
+            };
+            let read = |b: &Buffer, n: usize| -> Vec<Xyzz<G::F>> {
+                // SAFETY: `n` points written by the completed buffers.
+                let got =
+                    unsafe { core::slice::from_raw_parts(b.contents().as_ptr() as *const G::X, n) };
+                got.iter().map(G::unpack_x).collect()
+            };
+            // A product's GPU us on a full device, a guess that keeps a buffer short.
+            let unit = if G::WINDOWS == 17 { 8.0 } else { 2.2 };
+            for log in 10..=max {
+                let n = 1usize << log;
+                let fits = |w: usize| n as f64 * unit * w as f64 / G::WINDOWS as f64 <= 4.5e4;
+                let want = fits(G::WINDOWS).then(|| {
+                    let mut t: Vec<f64> = (0..3)
+                        .map(|_| one(&whole.out, n, (G::WINDOWS, 0)))
+                        .collect();
+                    t.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    eprintln!(
+                        "2^{log} whole: {:.2} ms, {:.3} us a product",
+                        t[1],
+                        t[1] * 1e3 / n as f64
+                    );
+                    to_affine::<G>(&read(&whole.out, n))
+                });
+                for w in [1, 2, 3, 4, 6, 9, 17] {
+                    if w >= G::WINDOWS || !fits(w) {
+                        continue;
+                    }
+                    let mut runs: Vec<(f64, f64)> = (0..3)
+                        .map(|_| {
+                            let (mut sum, mut longest, mut hi) = (0.0, 0f64, G::WINDOWS);
+                            while hi > 0 {
+                                let lo = hi.saturating_sub(w);
+                                let t = one(&s.out, n, (hi, lo));
+                                (sum, longest, hi) = (sum + t, longest.max(t), lo);
+                            }
+                            (sum, longest)
+                        })
+                        .collect();
+                    runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let (sum, longest) = runs[1];
+                    eprintln!(
+                        "2^{log} in {} buffers of {w} windows: {sum:.2} ms, {:.3} us a product, the longest {longest:.2} ms",
+                        G::WINDOWS.div_ceil(w),
+                        sum * 1e3 / n as f64
+                    );
+                    if let Some(want) = &want {
+                        assert!(to_affine::<G>(&read(&s.out, n)) == *want);
+                    }
+                }
+            }
+        }
+        if std::env::var_os("G16_BLS_CER_BENCH_G1").is_some() {
+            run::<g1::Config>(&e);
+        } else {
+            run::<g2::Config>(&e);
         }
     }
 }

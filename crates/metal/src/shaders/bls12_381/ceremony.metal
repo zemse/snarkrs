@@ -14,7 +14,7 @@
 // by lambda only on the prime-order subgroup, so the host checks every input point there
 // first. 132 doublings and at most 66 additions a product, against 255 and 64 for the
 // plain 4-bit window. On G2 it is k's four base-z digits, two words each, through psi (see
-// the G2 `bcer_mul`): 68 doublings and at most 68 additions.
+// the G2 `bcer_windows`): 68 doublings and at most 68 additions.
 //
 // Few point-operation call sites on purpose (one table addition, one doubling, one
 // window addition per kernel body): each inlines a whole formula, and G2's are long.
@@ -34,9 +34,9 @@ struct BlsCerParams {
     uint span;      // a pass's butterflies per group, 2^(exp - 1)
     uint tw_off;    // where a pass's twiddles start in `scalars`
     uint scaled;    // whether a pass multiplies `lo` too, by scalars[tw_off + span]
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    uint hi;        // a product's windows in this dispatch, [lo, hi)
+    uint lo;
+    uint pad;
 };
 
 static_assert(sizeof(BlsCerParams) == 32, "BlsCerParams must match ceremony::CerParams");
@@ -104,16 +104,23 @@ inline BlsG2Xyzz bcer_psi(BlsG2Xyzz a, constant BlsCerConsts& cc)
     return r;
 }
 
-// k P on G1, k split along lambda as above at k[0..8].
-inline BlsG1Xyzz bcer_mul(BlsG1Xyzz p, thread const uint* k, constant BlsCerConsts& cc)
+// P, 2P .. 8P, the table a product's windows read.
+template <typename X>
+inline void bcer_table(X p, thread X* tab)
 {
-    BlsG1Xyzz tab[BLS_CER_TABLE];
     tab[0] = p;
     for (uint j = 1u; j < BLS_CER_TABLE; j++) {
         tab[j] = bcer_add(tab[j - 1u], p);
     }
-    BlsG1Xyzz acc = bls_g1_zero();
-    for (int w = int(BLS_CER_WINDOWS) - 1; w >= 0; w--) {
+}
+
+// Windows [lo, hi) of k P on G1 onto `acc`, from the top one down, k split along lambda as
+// above at k[0..8] and `tab` P's table: the whole product from the identity over
+// [0, BLS_CER_WINDOWS).
+inline BlsG1Xyzz bcer_windows(thread const BlsG1Xyzz* tab, BlsG1Xyzz acc, thread const uint* k,
+                              constant BlsCerConsts& cc, uint hi, uint lo)
+{
+    for (int w = int(hi) - 1; w >= int(lo); w--) {
         for (uint i = 0u; i < BLS_CER_WINDOW; i++) {
             acc = bcer_dbl(acc);
         }
@@ -135,18 +142,16 @@ inline BlsG1Xyzz bcer_mul(BlsG1Xyzz p, thread const uint* k, constant BlsCerCons
     return acc;
 }
 
-// k P on G2, k as its four base-z digits (the CPU's BatchCurve split), two words each at
-// k[0..8]: [z^d] P = (-1)^d psi^d(P), so a product is 17 windows over 65 bits of four
-// digits out of one table, psi applied to the entry, 68 doublings to the plain GLV's 132.
-inline BlsG2Xyzz bcer_mul(BlsG2Xyzz p, thread const uint* k, constant BlsCerConsts& cc)
+inline uint bcer_window_count(BlsG1Xyzz) { return BLS_CER_WINDOWS; }
+
+// Windows [lo, hi) of k P on G2 onto `acc`, k as its four base-z digits (the CPU's
+// BatchCurve split), two words each at k[0..8]: [z^d] P = (-1)^d psi^d(P), so a product is
+// 17 windows over 65 bits of four digits out of one table, psi applied to the entry, 68
+// doublings to the plain GLV's 132.
+inline BlsG2Xyzz bcer_windows(thread const BlsG2Xyzz* tab, BlsG2Xyzz acc, thread const uint* k,
+                              constant BlsCerConsts& cc, uint hi, uint lo)
 {
-    BlsG2Xyzz tab[BLS_CER_TABLE];
-    tab[0] = p;
-    for (uint j = 1u; j < BLS_CER_TABLE; j++) {
-        tab[j] = bcer_add(tab[j - 1u], p);
-    }
-    BlsG2Xyzz acc = bls_g2_zero();
-    for (int w = int(BLS_CER_WINDOWS_G2) - 1; w >= 0; w--) {
+    for (int w = int(hi) - 1; w >= int(lo); w--) {
         for (uint i = 0u; i < BLS_CER_WINDOW; i++) {
             acc = bcer_dbl(acc);
         }
@@ -169,6 +174,17 @@ inline BlsG2Xyzz bcer_mul(BlsG2Xyzz p, thread const uint* k, constant BlsCerCons
     return acc;
 }
 
+inline uint bcer_window_count(BlsG2Xyzz) { return BLS_CER_WINDOWS_G2; }
+
+// k P, either group.
+template <typename X>
+inline X bcer_mul(X p, thread const uint* k, constant BlsCerConsts& cc)
+{
+    X tab[BLS_CER_TABLE];
+    bcer_table(p, tab);
+    return bcer_windows(tab, bcer_zero(p), k, cc, bcer_window_count(p), 0u);
+}
+
 inline void bcer_load_k(device const uint* scalars, uint i, thread uint* k)
 {
     for (uint t = 0u; t < 8u; t++) {
@@ -176,10 +192,16 @@ inline void bcer_load_k(device const uint* scalars, uint i, thread uint* k)
     }
 }
 
-// out[i] = k_i P_i over affine points, i in [first, first + n).
+// Windows [lo, hi) of out[i] = k_i P_i over affine points, i in [first, first + n), from
+// the top window down: the whole product in one dispatch, or the product cut in time, a
+// dispatch a run of windows, every thread of a piece in each. Between two the sum so far
+// is in `out` and thread gid's table in `tabs`, which the top dispatch stores and the rest
+// load: a chain of 17 G2 windows is 40 ms however few threads run it, and the device runs
+// eight times the threads through an eighth of the windows in less.
 template <typename A, typename X>
 inline void bcer_mul_affine(device const A* pts, device const uint* scalars, device X* out,
-                            constant BlsCerParams& p, constant BlsCerConsts& cc, uint gid)
+                            device X* tabs, constant BlsCerParams& p,
+                            constant BlsCerConsts& cc, uint gid)
 {
     if (gid >= p.n) {
         return;
@@ -187,7 +209,22 @@ inline void bcer_mul_affine(device const A* pts, device const uint* scalars, dev
     uint i = p.first + gid;
     uint k[8];
     bcer_load_k(scalars, i, k);
-    out[i] = bcer_mul(bcer_from_affine(pts[i]), k, cc);
+    X tab[BLS_CER_TABLE];
+    X acc = bcer_zero(X());
+    if (p.hi == bcer_window_count(acc)) {
+        bcer_table(bcer_from_affine(pts[i]), tab);
+        if (p.lo != 0u) {
+            for (uint j = 0u; j < BLS_CER_TABLE; j++) {
+                tabs[BLS_CER_TABLE * gid + j] = tab[j];
+            }
+        }
+    } else {
+        for (uint j = 0u; j < BLS_CER_TABLE; j++) {
+            tab[j] = tabs[BLS_CER_TABLE * gid + j];
+        }
+        acc = out[i];
+    }
+    out[i] = bcer_windows(tab, acc, k, cc, p.hi, p.lo);
 }
 
 kernel void bls_cer_mul_g1(
@@ -196,9 +233,10 @@ kernel void bls_cer_mul_g1(
     device BlsG1Xyzz*      out       [[buffer(2)]],
     constant BlsCerParams& p         [[buffer(3)]],
     constant BlsCerConsts& cc      [[buffer(4)]],
+    device BlsG1Xyzz*      tabs      [[buffer(5)]],
     uint gid [[thread_position_in_grid]])
 {
-    bcer_mul_affine(pts, scalars, out, p, cc, gid);
+    bcer_mul_affine(pts, scalars, out, tabs, p, cc, gid);
 }
 
 kernel void bls_cer_mul_g2(
@@ -207,9 +245,10 @@ kernel void bls_cer_mul_g2(
     device BlsG2Xyzz*      out       [[buffer(2)]],
     constant BlsCerParams& p         [[buffer(3)]],
     constant BlsCerConsts& cc      [[buffer(4)]],
+    device BlsG2Xyzz*      tabs      [[buffer(5)]],
     uint gid [[thread_position_in_grid]])
 {
-    bcer_mul_affine(pts, scalars, out, p, cc, gid);
+    bcer_mul_affine(pts, scalars, out, tabs, p, cc, gid);
 }
 
 // One pass of the decimation-in-time inverse FFT from `src` into `dst`: butterfly j of

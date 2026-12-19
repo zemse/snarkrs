@@ -48,12 +48,15 @@ mod imp {
 
     /// `ceremony.rs`' and `ceremony/secret.rs`' own constants, which are private there:
     /// products a command buffer (a G2 one counts two), the CPU's first permille of a
-    /// batch of slot sums and of a public key scale, buffers a piece of either, and the
+    /// batch of slot sums and of a public key scale, a piece of either in buffers of whole
+    /// products and the windows of a G1 and a G2 product and of a G2 dispatch, and the
     /// secret key scale's threads a buffer, buffers a piece and first CPU permille.
     const BUDGET: usize = 1 << 13;
     const SUMS_SHARE: [usize; 2] = [500, 700];
     const SCALE_SHARE_G1: usize = 330;
-    const PIECE_BUFFERS: usize = 4;
+    const PIECE_BUDGETS: usize = 8;
+    const WINDOWS: [usize; 2] = [33, 17];
+    const CUT_WINDOWS: [usize; 2] = [33, 9];
     const SECRET_THREADS: usize = 1 << 13;
     const SECRET_PIECE_BUFFERS: usize = 4;
     const SECRET_SHARE_G1: usize = 320;
@@ -164,12 +167,25 @@ mod imp {
         }
     }
 
+    /// Command buffers of `n` products of group `g` in the widest pieces, each cut in time
+    /// as `ceremony.rs`' `cuts` cuts it: every thread in each buffer, for as many of the
+    /// product's windows as keep the buffer at `per` products of work.
+    fn buffers(g: usize, n: usize, per: usize) -> usize {
+        let cut = |n: usize| {
+            let most = (WINDOWS[g] * per / n.max(1)).clamp(1, CUT_WINDOWS[g]);
+            WINDOWS[g].div_ceil(most)
+        };
+        let wide = per * PIECE_BUDGETS;
+        n / wide * cut(wide) + n.div_ceil(wide).saturating_sub(n / wide) * cut(n % wide)
+    }
+
     fn print_calls(label: &str, slots: usize, g: usize, c: &Calls) {
         let per = (env("G16_BLS_CER_BUDGET", BUDGET) / (g + 1)).max(1);
+        let wide = per * PIECE_BUDGETS;
         let (aff, xyzz) = ([96usize, 192][g], [192usize, 384][g]);
         let terms: usize = c.sums.iter().map(|s| s.0).sum();
         let sums: usize = c.sums.iter().map(|s| s.1).sum();
-        let all: usize = c.sums.iter().map(|s| s.0.div_ceil(per)).sum();
+        let all: usize = c.sums.iter().map(|s| buffers(g, s.0, per)).sum();
         print!(
             "  {label}: {slots} slots; {} mul_sums calls of {terms} terms in {sums} sums: ",
             c.sums.len()
@@ -181,18 +197,21 @@ mod imp {
             let (mut subs, mut bufs) = (0, 0);
             for &(t, _, at) in &c.sums {
                 let left = t - at.unwrap_or(0);
-                subs += left.div_ceil(per * PIECE_BUFFERS);
-                bufs += left.div_ceil(per);
+                subs += left.div_ceil(wide);
+                bufs += buffers(g, left, per);
             }
             println!(
-                "cpu share {cpu} terms (ladder runs of 64 to 1024 terms on the pool), device {dev} products in {bufs} command buffers of at most {per} (one dispatch and one seal each), {subs} submissions of at most {PIECE_BUFFERS} buffers; up {} B of points and {} B of split scalars, down {} B of XYZZ; host after: {dev} XYZZ adds into the device's sums, one inversion a 1024 of them",
+                "cpu share {cpu} terms (ladder runs of 64 to 1024 terms on the pool), device {dev} products in {subs} submissions of at most {wide} and {bufs} command buffers were every piece but a call's last that wide (one dispatch and one seal each, every thread of the piece for a run of the product's {} windows, {per} products of work); up {} B of points and {} B of split scalars, down {} B of XYZZ; host after: {dev} XYZZ adds into the device's sums, one inversion a 1024 of them",
+                WINDOWS[g],
                 dev * aff,
                 dev * 32,
                 dev * xyzz,
             );
         } else {
             println!(
-                "the CPU's ladders take runs of 64 to 1024 terms from the front of a call while the device takes pieces of at most {PIECE_BUFFERS} command buffers of {per} products from the back, until they meet: the split follows the two sides' clocks ({} permille to the CPU before either has finished anything), so it is measured, not counted (`segments`); all on the device it would be {all} buffers, up {} B a term (affine and split), down {xyzz} B of XYZZ, the device's products added into its sums on the host, one inversion a 1024 of them",
+                "the CPU's ladders take runs of 64 to 1024 terms from the front of a call while the device takes pieces of at most {wide} products from the back, a piece of more than {per} cut in time (every thread in each command buffer, for a run of the product's {} windows, at most {} a buffer), until they meet: the split follows the two sides' clocks ({} permille to the CPU before either has finished anything), so it is measured, not counted (`segments`); all on the device in the widest pieces it would be {all} buffers, up {} B a term (affine and split), down {xyzz} B of XYZZ, the device's products added into its sums on the host, one inversion a 1024 of them",
+                WINDOWS[g],
+                CUT_WINDOWS[g],
                 SUMS_SHARE[g],
                 aff + 32,
             );
@@ -256,25 +275,25 @@ mod imp {
                 let len = CHUNK_POINTS.min(n - at);
                 calls += 1;
                 points += len;
-                all += len.div_ceil(per);
+                all += buffers(0, len, per);
                 if let Some(share) = fixed(0) {
                     let c = len * share / 1000;
                     cpu += c;
-                    bufs += (len - c).div_ceil(per);
+                    bufs += buffers(0, len - c, per);
                 }
             }
         }
         if fixed(0).is_some() {
             let dev = points - cpu;
             println!(
-                "  {calls} calls: cpu share {cpu} points (batches of 64 to 1024 on the pool), device {dev} products in {bufs} command buffers of at most {per}; {} B of powers made on the host, up {} B, down {} B, one inversion a 1024 points after",
+                "  {calls} calls: cpu share {cpu} points (batches of 64 to 1024 on the pool), device {dev} products in {bufs} command buffers of {per} products of work in the widest pieces; {} B of powers made on the host, up {} B, down {} B, one inversion a 1024 points after",
                 points * 32,
                 dev * (96 + 32),
                 dev * 192
             );
         } else {
             println!(
-                "  {calls} calls of {points} points, split as a batch of slot sums is, a sum a point ({SCALE_SHARE_G1} permille to the CPU before either side has finished anything): measured, not counted (`segments`); all on the device it would be {all} command buffers of at most {per}; {} B of powers made on the host, up {} B a point, down 192 B",
+                "  {calls} calls of {points} points, split as a batch of slot sums is, a sum a point ({SCALE_SHARE_G1} permille to the CPU before either side has finished anything): measured, not counted (`segments`); all on the device in the widest pieces it would be {all} command buffers of {per} products of work; {} B of powers made on the host, up {} B a point, down 192 B",
                 points * 32,
                 96 + 32
             );
