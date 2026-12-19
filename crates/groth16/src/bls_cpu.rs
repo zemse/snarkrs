@@ -19,8 +19,14 @@
 //! [`BlsCpuBackend::constant_work`] makes stage 0 and the MSMs follow the key and not the
 //! witness, as BN254's `CpuBackend::constant_work`: every nonzero of A and B is multiplied
 //! by its witness value, and every MSM runs under `snarkrs_msm::bls12_381::Work::Constant`.
+//!
+//! Otherwise the witness MSMs, A, B in both groups and L, run grouped by witness value
+//! (`snarkrs_msm::bls12_381::Groups`) when the witness repeats values enough; see
+//! [`worth_grouping`].
 
 use web_time::Instant;
+
+use ark_ec::short_weierstrass::Projective;
 
 use crate::cpu::{pick, spare_after, MemPolicy};
 use crate::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
@@ -30,7 +36,9 @@ use snarkrs_field::bls12_381::subgroup::{check_g1, check_g2, SubgroupError};
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
 use snarkrs_field::{DomainOf, Field, Zero};
 use snarkrs_formats::{HBasis, Matrix, ProvingKeyOf};
-use snarkrs_msm::bls12_381::{msm_view_on, G1Bases, G2Bases, Work};
+use snarkrs_msm::bls12_381::{
+    msm_grouped_on, msm_view_on, BasesView, G1Bases, G2Bases, Groups, MsmCurve, Work,
+};
 use snarkrs_ntt::bls12_381::CosetNtt;
 
 const NAME: &str = "bls-cpu";
@@ -49,6 +57,16 @@ fn bad(reason: String) -> ProveError {
 /// reductions the four MSMs' windows did not need.
 fn msm_threads() -> usize {
     rayon::current_num_threads().div_ceil(2)
+}
+
+/// Whether `groups` values over `members` nonzero witness entries make the grouped MSMs
+/// the cheaper ones: at most four groups to five members. A plain MSM is about 19 batched
+/// additions a member (two GLV halves over nine or ten windows) and a grouped one an
+/// addition a member and 19 a group, but its bases are read out of order and L leaves H's
+/// windows. On an M2 Max the four are level at nine groups to ten members, alone, from
+/// 3,373 members to 140,824, and L beside H is 3% of them.
+fn worth_grouping(members: usize, groups: usize) -> bool {
+    5 * (members - groups) >= members
 }
 
 /// The tuned BLS12-381 CPU backend. Its pool is the global rayon pool.
@@ -167,6 +185,9 @@ pub struct BlsCpuCircuit {
     h_len: usize,
     /// [`Work::Constant`] under [`BlsCpuBackend::constant_work`], for stage 0 too.
     work: Work,
+    /// The grouped witness MSMs forced on or off, `G16_BLS_CPU_GROUP=1|0`; `None` leaves
+    /// it to [`worth_grouping`]. Never on under [`Work::Constant`].
+    group: Option<bool>,
 }
 
 impl BlsCpuCircuit {
@@ -261,7 +282,37 @@ impl BlsCpuCircuit {
             hl,
             h_len,
             work: Work::Variable,
+            group: match std::env::var("G16_BLS_CPU_GROUP").as_deref() {
+                Ok("0") => Some(false),
+                Ok("1") => Some(true),
+                _ => None,
+            },
         })
+    }
+
+    /// The witness by value, if its MSMs are to run grouped: not under constant work,
+    /// where what the grouping does is the witness's, and not on the IFMA fill's rows.
+    fn groups(&self, witness: &[Fr]) -> Option<Groups> {
+        if self.work == Work::Constant || self.group == Some(false) || !self.a.raw() {
+            return None;
+        }
+        Groups::of(witness, |members, groups| {
+            self.group == Some(true) || worth_grouping(members, groups)
+        })
+    }
+
+    /// One witness MSM over `bases`, whose first base is witness entry `from`'s.
+    fn witness_msm<P: MsmCurve>(
+        &self,
+        bases: BasesView<'_, P>,
+        witness: &[Fr],
+        groups: Option<&Groups>,
+        from: usize,
+    ) -> Projective<P> {
+        let threads = msm_threads();
+        groups
+            .and_then(|g| msm_grouped_on(bases, g, from, threads))
+            .unwrap_or_else(|| msm_view_on(bases, &witness[from..], self.work, threads))
     }
 
     /// Row `c` of `matrix` times the witness, with `mul` for the terms that need a
@@ -470,29 +521,30 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
                 self.h_len
             )));
         }
-        let private = &witness[self.pk.n_public + 1..];
         let (hv, lv) = (
             self.hl.view(0..self.h_len),
             self.hl.view(self.h_len..self.hl.len()),
         );
         let (work, threads) = (self.work, msm_threads());
         let start = Instant::now();
+        let groups = self.groups(witness);
+        let (groups, n_pub) = (groups.as_ref(), self.pk.n_public + 1);
         let ((a_g1, b_g2), ((b_g1, l_g1), h_g1)): (
             (G1Projective, G2Projective),
             ((G1Projective, G1Projective), G1Projective),
         ) = rayon::join(
             || {
                 rayon::join(
-                    || msm_view_on(self.a.all(), witness, work, threads),
-                    || msm_view_on(self.b_g2.all(), witness, work, threads),
+                    || self.witness_msm(self.a.all(), witness, groups, 0),
+                    || self.witness_msm(self.b_g2.all(), witness, groups, 0),
                 )
             },
             || {
                 rayon::join(
                     || {
                         rayon::join(
-                            || msm_view_on(self.b_g1.all(), witness, work, threads),
-                            || msm_view_on(lv, private, work, threads),
+                            || self.witness_msm(self.b_g1.all(), witness, groups, 0),
+                            || self.witness_msm(lv, witness, groups, n_pub),
                         )
                     },
                     || msm_view_on(hv, h, work, threads),
@@ -510,7 +562,8 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
     }
 
     /// Stages 0-9 with stages 8 and 9 as one MSM over `hl`, the private witness copied in
-    /// behind H; `l_g1` carries their sum and `h_g1` is zero, which assembly only adds.
+    /// behind H; `l_g1` carries their sum and `h_g1` is zero, which assembly only adds. With
+    /// the witness grouped, L is an MSM over its groups and H one of its own.
     fn h_and_msms(
         &self,
         witness: &[Fr],
@@ -570,7 +623,7 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
 
 impl BlsCpuCircuit {
     /// Stages 5-9 with stages 8 and 9 as one MSM over `hl`: `h` is H's scalars for the H
-    /// query, and the private witness goes in behind them.
+    /// query, and the private witness goes in behind them, unless the witness is grouped.
     fn merged_msms(
         &self,
         witness: &[Fr],
@@ -584,37 +637,52 @@ impl BlsCpuCircuit {
                 self.h_len
             )));
         }
-        // Into the room left for it, so no reallocation leaves an unscrubbed copy of H
-        // behind; the caller's `HPolyOf` scrubs the whole buffer when it drops.
-        let n_priv = self.hl.len() - self.h_len;
-        debug_assert!(h.capacity() >= h.len() + n_priv);
-        h.extend_from_slice(&witness[self.pk.n_public + 1..]);
         let (work, threads) = (self.work, msm_threads());
         let start = Instant::now();
-        let ((a_g1, b_g2), (b_g1, l_g1)): (
-            (G1Projective, G2Projective),
-            (G1Projective, G1Projective),
-        ) = rayon::join(
+        let groups = self.groups(witness);
+        let (groups, n_pub) = (groups.as_ref(), self.pk.n_public + 1);
+        if groups.is_none() {
+            // Into the room left for it, so no reallocation leaves an unscrubbed copy of H
+            // behind; the caller's `HPolyOf` scrubs the whole buffer when it drops.
+            let n_priv = self.hl.len() - self.h_len;
+            debug_assert!(h.capacity() >= h.len() + n_priv);
+            h.extend_from_slice(&witness[n_pub..]);
+        }
+        let (hl, lv) = (
+            self.hl.view(0..h.len()),
+            self.hl.view(self.h_len..self.hl.len()),
+        );
+        let ((a_g1, b_g2), (b_g1, (hl_g1, l_g1))) = rayon::join(
             || {
                 rayon::join(
-                    || msm_view_on(self.a.all(), witness, work, threads),
-                    || msm_view_on(self.b_g2.all(), witness, work, threads),
+                    || self.witness_msm(self.a.all(), witness, groups, 0),
+                    || self.witness_msm(self.b_g2.all(), witness, groups, 0),
                 )
             },
             || {
                 rayon::join(
-                    || msm_view_on(self.b_g1.all(), witness, work, threads),
-                    || msm_view_on(self.hl.all(), h, work, threads),
+                    || self.witness_msm(self.b_g1.all(), witness, groups, 0),
+                    || {
+                        rayon::join(
+                            || msm_view_on(hl, h, work, threads),
+                            || groups.map(|g| self.witness_msm(lv, witness, Some(g), n_pub)),
+                        )
+                    },
                 )
             },
         );
         t.msm_us += start.elapsed().as_micros() as u64;
+        // `hl`'s sum is H and L's together where L was not grouped.
+        let (l_g1, h_g1) = match l_g1 {
+            Some(l) => (l, hl_g1),
+            None => (hl_g1, G1Projective::default()),
+        };
         Ok(MsmOutputsOf {
             a_g1,
             b_g2,
             b_g1,
             l_g1,
-            h_g1: G1Projective::default(),
+            h_g1,
         })
     }
 }
@@ -710,6 +778,45 @@ mod tests {
             glv_images([0, 10, 0, 10], MemPolicy::Limit(10), None),
             [true, true, true, false]
         );
+    }
+
+    /// The grouped witness MSMs are the plain ones' points, in `msms` and in the merged
+    /// `h_and_msms`, whose H and L only their sum compares; constant work never groups.
+    #[test]
+    fn grouped_msms_equal_plain() {
+        let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
+            return;
+        };
+        let mut plain = BlsCpuCircuit::new(pk).unwrap();
+        let mut grouped = BlsCpuCircuit::new(pk2).unwrap();
+        (plain.group, grouped.group) = (Some(false), Some(true));
+        let n = plain.pk.n_vars;
+        let mut rng = ark_std::test_rng();
+        let v = Fr::rand(&mut rng);
+        let witnesses = [
+            vec![Fr::zero(); n],
+            vec![Fr::one(); n],
+            (0..n).map(|i| Fr::from((i % 2) as u64)).collect(),
+            (0..n).map(|_| Fr::rand(&mut rng)).collect::<Vec<_>>(),
+            vec![v; n],
+        ];
+        for mut w in witnesses {
+            w[0] = Fr::one();
+            assert!(plain.groups(&w).is_none());
+            assert!(grouped.groups(&w).is_some());
+            let mut t = StageTimings::default();
+            let a = crate::prove::prove_trace(&plain, &w, &mut t).unwrap();
+            let b = crate::prove::prove_trace(&grouped, &w, &mut t).unwrap();
+            assert!(crate::trace::diff(&a, &b).is_empty());
+            let a = plain.h_and_msms(&w, &mut t).unwrap();
+            let b = grouped.h_and_msms(&w, &mut t).unwrap();
+            assert_eq!((a.a_g1, a.b_g1, a.b_g2), (b.a_g1, b.b_g1, b.b_g2));
+            assert_eq!(a.l_g1 + a.h_g1, b.l_g1 + b.h_g1);
+        }
+        grouped.work = Work::Constant;
+        assert!(grouped.groups(&[v; 4]).is_none());
+        assert!(worth_grouping(100, 80) && !worth_grouping(100, 81));
+        assert!(worth_grouping(0, 0) && !worth_grouping(7, 7));
     }
 
     /// Bases without their images prove what the stored ones do: the deterministic trace is

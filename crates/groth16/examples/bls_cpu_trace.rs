@@ -15,7 +15,9 @@
 //! whole proof (stage split from `StageTimings`, every proof verified against vkey.json outside the timed
 //! region), one coset transform alone, and each MSM alone over the whole pool, planned for
 //! half of it as the proof plans its joined four (A, B in G1, B in G2, the merged H+L, and
-//! H and L apart). Prints medians in ms. `PROOF_OUT=dir`
+//! H and L apart), then the witness by value (`Groups::of`) and A, B in both groups and L
+//! grouped under it, as the proof runs them when the witness repeats values. Prints medians
+//! in ms. `PROOF_OUT=dir`
 //! writes the first proof and public signals as snarkjs JSON for an outside check.
 //!
 //! `ntt LOG` instead of DIR times one BLS12-381 coset transform against BN254's on a
@@ -35,7 +37,7 @@ use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
 use snarkrs_formats::{Matrix, ProvingKeyOf};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
-use snarkrs_msm::bls12_381::{glv, msm_view_on, G1Bases, G2Bases, Work};
+use snarkrs_msm::bls12_381::{glv, msm_grouped_on, msm_view_on, G1Bases, G2Bases, Groups, Work};
 use snarkrs_ntt::bls12_381::CosetNtt;
 
 // Copies of snarkrs_msm::bls12_381's private constants.
@@ -587,7 +589,9 @@ fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381
     let mut rng = StdRng::seed_from_u64(7);
     let names = [
         "prove", "ntt x1", "ntt x3", "msm A", "msm B1", "msm B2", "msm HL", "msm H", "msm L",
+        "group", "grp A", "grp B1", "grp B2", "grp L",
     ];
+    let groups = Groups::of(w, |_, _| true).unwrap();
     let k = names.len();
     let mut times: Vec<Vec<f64>> = vec![Vec::new(); k];
     let mut stage: Vec<[f64; 5]> = Vec::new();
@@ -675,12 +679,44 @@ fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381
                 ));
                 ms(s)
             }
-            _ => {
+            8 => {
                 let s = Instant::now();
                 let _ = std::hint::black_box(msm_view_on(
                     hl.view(h_len..hl.len()),
                     private,
                     Work::Variable,
+                    planned,
+                ));
+                ms(s)
+            }
+            9 => {
+                let s = Instant::now();
+                let g = std::hint::black_box(Groups::of(w, |_, _| true).unwrap());
+                let e = ms(s);
+                drop(g);
+                e
+            }
+            10 => {
+                let s = Instant::now();
+                let _ = std::hint::black_box(msm_grouped_on(a.all(), &groups, 0, planned));
+                ms(s)
+            }
+            11 => {
+                let s = Instant::now();
+                let _ = std::hint::black_box(msm_grouped_on(b1.all(), &groups, 0, planned));
+                ms(s)
+            }
+            12 => {
+                let s = Instant::now();
+                let _ = std::hint::black_box(msm_grouped_on(b2.all(), &groups, 0, planned));
+                ms(s)
+            }
+            _ => {
+                let s = Instant::now();
+                let _ = std::hint::black_box(msm_grouped_on(
+                    hl.view(h_len..hl.len()),
+                    &groups,
+                    n_pub + 1,
                     planned,
                 ));
                 ms(s)
@@ -700,9 +736,12 @@ fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381
         }
     }
     println!(
-        "{} (n {n}, prepare {prep:.0} ms, {rounds} rounds, threads {}, proofs verified {verified}):",
+        "{} (n {n}, prepare {prep:.0} ms, {rounds} rounds, threads {}, proofs verified {verified}, \
+         {} nonzero witness entries in {} groups):",
         dir.display(),
-        rayon::current_num_threads()
+        rayon::current_num_threads(),
+        groups.members(),
+        groups.len()
     );
     for j in 0..k {
         let v = &mut times[j];

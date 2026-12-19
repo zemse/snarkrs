@@ -24,11 +24,13 @@
 pub mod accel;
 pub mod batch;
 pub mod glv;
+mod grouped;
 #[cfg(target_arch = "x86_64")]
 mod ifma;
 pub mod subgroup;
 
 pub use accel::{BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
+pub use grouped::{msm_grouped_on, Groups};
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ff::{PrimeField, Zero};
@@ -320,6 +322,12 @@ impl<P: BlsCurve> Bases<P> {
 
     pub fn is_empty(&self) -> bool {
         self.infinity.is_empty()
+    }
+
+    /// Whether the bases are held as raw coordinates, which [`msm_grouped_on`] sums, and
+    /// not as the IFMA fill's rows.
+    pub fn raw(&self) -> bool {
+        self.rows.is_empty()
     }
 
     /// Bytes held.
