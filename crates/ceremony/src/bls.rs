@@ -1243,8 +1243,16 @@ fn cpu_blocks(last: usize, min_block: usize, rate: usize) -> usize {
 // groth16 setup
 // ---------------------------------------------------------------------------
 
-/// Terms per rayon task in [`compose`], counting a slot that goes to the multiexp as none.
+/// Most terms per rayon task in [`compose`], counting a slot that goes to the multiexp as
+/// none.
 const TERMS_PER_TASK: usize = 4096;
+
+/// Tasks a thread that [`compose`] cuts a section into while they are no shorter than
+/// [`TERMS_PER_TASK_MIN`] terms: a section of three tasks leaves nine threads of twelve
+/// idle. A task's ladders share its inversions, about 2 ms of a thread a task of G1 on the
+/// M2 Max whatever its length, which is a fifth of a task of 512 terms.
+const TASKS_PER_THREAD: usize = 4;
+const TERMS_PER_TASK_MIN: usize = 512;
 
 /// A slot of this many terms or more, no fewer than [`MULTIEXP_MIN_TERMS`], is composed
 /// before the tasks, its multiexp the whole pool's: in a task it is one thread's while the
@@ -1262,8 +1270,8 @@ const TERMS_PER_SUM: usize = 16;
 /// failing slot. The bases must be in the prime-order subgroup, which setup checks of the
 /// whole Lagrange blocks when it opens them.
 ///
-/// The CPU gathers, ladders and sums a task of about [`TERMS_PER_TASK`] terms in one go on
-/// each thread. An engine with a [`BlsMsmBackend::batch_terms`] gets the tasks' terms together,
+/// The CPU gathers, ladders and sums a task of at most about [`TERMS_PER_TASK`] terms in one
+/// go on each thread. An engine with a [`BlsMsmBackend::batch_terms`] gets the tasks' terms together,
 /// that many or more a call: the tasks of a batch are gathered side by side, the batch goes
 /// out as one call, and its sums come back to the tasks.
 ///
@@ -1740,6 +1748,10 @@ where
         }
     }
     let first = first.as_slice();
+    let ladders = slots.iter().map(<[_]>::len);
+    let ladders: usize = ladders.filter(|&n| n < MULTIEXP_MIN_TERMS).sum();
+    let per_task = (ladders / (TASKS_PER_THREAD * rayon::current_num_threads()))
+        .clamp(TERMS_PER_TASK_MIN, TERMS_PER_TASK);
     let mut tasks = Vec::new();
     let mut task_terms = Vec::new();
     let (mut from, mut terms) = (0, 0);
@@ -1747,7 +1759,7 @@ where
         if slot.len() < MULTIEXP_MIN_TERMS {
             terms += slot.len();
         }
-        if terms >= TERMS_PER_TASK {
+        if terms >= per_task {
             tasks.push(from..i + 1);
             task_terms.push(terms);
             (from, terms) = (i + 1, 0);
