@@ -1932,8 +1932,9 @@ const TERMS_PER_SUM: usize = 16;
 /// ([`glv::mul_sums_xyzz_in`]): the terms of a slot, up to [`TERMS_PER_SUM`] at a time,
 /// share their doublings, and the batch shares each step's inversion across the task. A
 /// coefficient of 1 or -1, which is most of them on some circuits, is an addition and no
-/// ladder. An error is the one of the lowest failing slot, as a serial walk would report
-/// it.
+/// ladder, and the terms of a slot that share any other coefficient, up to its sign, are
+/// one ladder on the sum of their bases ([`merge_slot`]). An error is the one of the
+/// lowest failing slot, as a serial walk would report it.
 pub(crate) fn compose<P, B, S, M>(
     slots: SlotRange<'_>,
     base: B,
@@ -1980,7 +1981,7 @@ where
     // from task to task: freed and allocated each time, macOS malloc cached a hundred of
     // them, 270 MB of footprint that nothing was using.
     let init = || {
-        let (points, scalars, ends, which, sum, ladder, out) = Default::default();
+        let (points, scalars, ends, which, sum, ladder, out, keyed) = Default::default();
         TaskState::<P> {
             st: glv::BatchState::default(),
             points,
@@ -1990,6 +1991,7 @@ where
             sum,
             ladder,
             out,
+            keyed,
         }
     };
     parts
@@ -2004,6 +2006,7 @@ where
                 sum,
                 ladder,
                 out,
+                keyed,
             } = state;
             for v in [&mut *points, &mut *sum, &mut *out] {
                 v.clear();
@@ -2054,6 +2057,7 @@ where
                         scalars.push(s);
                     }
                 }
+                merge_slot(points, scalars, start, keyed);
                 let mut end = start;
                 while end < points.len() {
                     end = (end + TERMS_PER_SUM).min(points.len());
@@ -2080,6 +2084,70 @@ where
     Ok(to_affine(&acc))
 }
 
+/// The terms of [`compose`]'s ladders from `start` on, one slot's, those of one coefficient
+/// up to its sign as one term on the sum of their bases: `k P + k Q - k R` is
+/// `k (P + Q - R)`, an addition a base where each was a ladder. The term stands where the
+/// first of them stood, its base as the sum left it, which the ladders normalise with their
+/// own; a sum that is the identity takes its terms with it.
+fn merge_slot<F: RawField>(
+    points: &mut Vec<Xyzz<F>>,
+    scalars: &mut Vec<Fr>,
+    start: usize,
+    keyed: &mut Vec<([u64; 4], u32)>,
+) {
+    if points.len() - start < 2 {
+        return;
+    }
+    keyed.clear();
+    for (u, k) in scalars.iter().enumerate().skip(start) {
+        // The Montgomery form is as unique as the value: `k` and `-k` under one key.
+        keyed.push((k.0 .0.min((-*k).0 .0), u as u32));
+    }
+    keyed.sort_unstable();
+    if keyed.windows(2).all(|w| w[0].0 != w[1].0) {
+        return;
+    }
+    let mut at = 0;
+    while at < keyed.len() {
+        let run = keyed[at..]
+            .iter()
+            .take_while(|x| x.0 == keyed[at].0)
+            .count();
+        if run > 1 {
+            let first = keyed[at].1 as usize;
+            let k = scalars[first];
+            let mut sum = Xyzz::ZERO;
+            for &(_, u) in &keyed[at..at + run] {
+                let q = &points[u as usize];
+                sum.madd(
+                    q.x,
+                    if scalars[u as usize] == k {
+                        q.y
+                    } else {
+                        q.y.neg()
+                    },
+                );
+                // Zeroed, a term is dropped below.
+                scalars[u as usize] = Fr::zero();
+            }
+            if !sum.is_zero() {
+                (points[first], scalars[first]) = (sum, k);
+            }
+        }
+        at += run;
+    }
+    let mut to = start;
+    for u in start..points.len() {
+        if scalars[u].is_zero() {
+            continue;
+        }
+        (points[to], scalars[to]) = (points[u], scalars[u]);
+        to += 1;
+    }
+    points.truncate(to);
+    scalars.truncate(to);
+}
+
 /// What a task of [`compose`] works in, kept across the tasks of one worker.
 struct TaskState<P: RawCurve<RF: GlvField>> {
     st: glv::BatchState<P::RF>,
@@ -2093,6 +2161,8 @@ struct TaskState<P: RawCurve<RF: GlvField>> {
     sum: Vec<Xyzz<P::RF>>,
     ladder: Vec<bool>,
     out: Vec<Xyzz<P::RF>>,
+    /// One slot's ladder terms by coefficient up to its sign, for [`merge_slot`].
+    keyed: Vec<([u64; 4], u32)>,
 }
 
 /// [`CurveGroup::normalize_batch`] a chunk at a time, into the one vector returned.
@@ -2331,6 +2401,216 @@ mod tests {
             }
         }
         assert_eq!(plan_ranges(&counts, 1..20, grain, 10_000), vec![1..20]);
+    }
+
+    /// [`compose`] against the literal sums: empty slots, slots of one term, of units
+    /// alone, of a base twice, of the identity, slots for the multiexp, zero coefficients,
+    /// a coefficient on several terms of a slot with either sign, sums of them that
+    /// cancel, and bases shared by slots.
+    fn composes<P: RawCurve<RF: GlvField, ScalarField = Fr>>(n: usize, seed: u64) {
+        use ark_ff::UniformRand;
+        use rand_chacha::rand_core::{RngCore, SeedableRng};
+        use snarkrs_field::PrimeGroup;
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
+        let g = Projective::<P>::generator() * Fr::rand(&mut rng);
+        let tags = [BaseTag::TauG1, BaseTag::AlphaTauG1, BaseTag::BetaTauG1];
+        let points = 64;
+        let table: Vec<Affine<P>> = Projective::normalize_batch(
+            &(0..3 * points)
+                .map(|i| g * Fr::from(if i == 5 { 0 } else { i as u64 + 2 }))
+                .collect::<Vec<_>>(),
+        );
+        let mut coefs = vec![Fr::zero(), -Fr::one(), Fr::from(77u64)];
+        coefs.extend((0..40).map(|_| Fr::rand(&mut rng)));
+        coefs[9] = -coefs[8];
+        let mut pick = |m: usize| (rng.next_u32() as usize) % m;
+        let mut term = |near: usize| {
+            let index = if pick(3) == 0 {
+                pick(points)
+            } else {
+                (near + pick(4)) % points
+            };
+            let coef = match pick(8) {
+                0 => None,
+                1 => Some(1),
+                2 => Some(pick(3) as u64),
+                _ => Some(3 + pick(40) as u64),
+            };
+            PointTerm::new(tags[pick(3)], index as u32, coef)
+        };
+        let lists: Vec<Vec<PointTerm>> = (0..n)
+            .map(|i| {
+                let len = match i % 11 {
+                    0 => 0,
+                    1 | 2 => 1,
+                    3 => 2,
+                    7 if i % 77 == 7 => MULTIEXP_MIN_TERMS + 3,
+                    9 if i == 9 => TERMS_PER_TASK + 1,
+                    8 => 40,
+                    _ => 3 + i % 6,
+                };
+                let mut list: Vec<PointTerm> = (0..len).map(|_| term(i)).collect();
+                match i % 13 {
+                    // A base twice under one coefficient, and under opposite ones.
+                    4 if len > 1 => list[1] = list[0],
+                    5 if len > 1 => {
+                        list[0] = PointTerm::new(BaseTag::TauG1, 9, None);
+                        list[1] = PointTerm::new(BaseTag::TauG1, 9, Some(1));
+                    }
+                    6 => list.iter_mut().for_each(|t| {
+                        *t = PointTerm::new(t.tag(), t.index(), None);
+                    }),
+                    // One coefficient on three bases, one of them negated, and on one
+                    // base twice with opposite signs, alone and among others of it.
+                    7 if len > 3 => {
+                        for (j, k) in [8, 9, 8].into_iter().enumerate() {
+                            list[j] = PointTerm::new(list[j].tag(), list[j].index(), Some(k));
+                        }
+                    }
+                    8 if len > 1 => {
+                        list[0] = PointTerm::new(BaseTag::BetaTauG1, 11, Some(8));
+                        list[1] = PointTerm::new(BaseTag::BetaTauG1, 11, Some(9));
+                    }
+                    9 if len > 3 => {
+                        list[0] = PointTerm::new(BaseTag::BetaTauG1, 11, Some(8));
+                        list[2] = PointTerm::new(BaseTag::TauG1, 12, Some(8));
+                        list[3] = PointTerm::new(BaseTag::BetaTauG1, 11, Some(9));
+                    }
+                    // Every term of one coefficient, and no two of one.
+                    10 => list.iter_mut().for_each(|t| {
+                        *t = PointTerm::new(t.tag(), t.index(), Some(20));
+                    }),
+                    11 => list.iter_mut().enumerate().for_each(|(j, t)| {
+                        *t = PointTerm::new(t.tag(), t.index(), Some(10 + j as u64 % 30));
+                    }),
+                    _ => {}
+                }
+                list
+            })
+            .collect();
+        let slots = Slots::from_lists(&lists);
+        let base = |t: &PointTerm| {
+            let tag = tags.iter().position(|&x| x == t.tag()).expect("a G1 tag");
+            Ok(table[tag * points + t.index() as usize])
+        };
+        let scalar = |t: &PointTerm| Ok(t.coef_ptr().map_or(Fr::one(), |p| coefs[p as usize]));
+        let msm = |b: &[Affine<P>], s: &[Fr]| -> Result<Projective<P>, AccelError> {
+            assert!(b.len() >= MULTIEXP_MIN_TERMS, "small slot must stay on CPU");
+            Ok(b.iter().zip(s).map(|(b, s)| *b * *s).sum())
+        };
+        let want: Vec<Affine<P>> = Projective::normalize_batch(
+            &lists
+                .iter()
+                .map(|list| {
+                    list.iter()
+                        .map(|t| base(t).unwrap() * scalar(t).unwrap())
+                        .sum::<Projective<P>>()
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(compose(slots.all(), base, scalar, msm).unwrap(), want);
+        let some = slots.range(n / 3..n / 2);
+        assert_eq!(
+            compose(some, base, scalar, msm).unwrap(),
+            want[n / 3..n / 2]
+        );
+        // The lowest failing slot's error, from a ladder's slot and from a multiexp's.
+        let bad_at = |slot: usize| {
+            let first = lists[slot][0];
+            move |t: &PointTerm| {
+                if *t == first {
+                    return Err(CeremonyError::BadParams(format!("slot {slot}")));
+                }
+                base(t)
+            }
+        };
+        let (low, high) = (n / 2 + 1, n - 2);
+        assert!(!lists[low].is_empty() && !lists[high].is_empty());
+        let failing = |t: &PointTerm| bad_at(low)(t).and_then(|_| bad_at(high)(t));
+        let err = compose(slots.all(), failing, scalar, msm).unwrap_err();
+        let serial = lists
+            .iter()
+            .flatten()
+            .find_map(|t| failing(t).err())
+            .unwrap();
+        assert_eq!(err.to_string(), serial.to_string());
+        if n > 9 {
+            let err = compose(slots.all(), bad_at(9), scalar, msm).unwrap_err();
+            assert!(matches!(err, CeremonyError::BadParams(_)));
+        }
+    }
+
+    #[test]
+    fn compose_matches_the_literal_sums_g1() {
+        for (n, seed) in [(12, 1), (300, 2), (5000, 3)] {
+            composes::<snarkrs_field::g1::Config>(n, seed);
+        }
+    }
+
+    #[test]
+    fn compose_matches_the_literal_sums_g2() {
+        for (n, seed) in [(12, 4), (600, 5)] {
+            composes::<snarkrs_field::g2::Config>(n, seed);
+        }
+    }
+
+    /// [`merge_slot`] on a slot's ladder terms behind another's: repeated, opposite,
+    /// cancelling and unique coefficients sum to what they did, in fewer terms, and the
+    /// terms before `start` are left alone.
+    #[test]
+    fn merge_slot_keeps_the_sum() {
+        use snarkrs_field::{Field, PrimeGroup};
+        type F = <snarkrs_field::g1::Config as RawCurve>::RF;
+        let g = G1Projective::generator();
+        let affine = |i: u64| (g * Fr::from(i)).into_affine();
+        let term = |i: u64| {
+            let (x, y) = snarkrs_field::g1::Config::raw_xy(&affine(i));
+            let one = <F as RawField>::ONE;
+            Xyzz {
+                x,
+                y,
+                zz: one,
+                zzz: one,
+            }
+        };
+        let total = |points: &[Xyzz<F>], scalars: &[Fr]| -> G1Affine {
+            points
+                .iter()
+                .zip(scalars)
+                .map(|(p, s)| to_projective::<snarkrs_field::g1::Config>(p) * *s)
+                .sum::<G1Projective>()
+                .into_affine()
+        };
+        let (a, b, c, d) = (
+            Fr::from(5u64),
+            Fr::from(7u64).inverse().unwrap(),
+            Fr::from(11u64),
+            -Fr::from(13u64),
+        );
+        // (bases, coefficients, terms left): a slot of `a` thrice, once negated, `b` on a
+        // base and its own negation, `c` alone, `d` on one base twice.
+        let cases: [(&[u64], &[Fr], usize); 6] = [
+            (&[2, 3, 4, 5, 5, 6, 7, 7], &[a, -a, a, b, -b, c, d, d], 3),
+            (&[2, 3, 4], &[a, b, c], 3),
+            (&[2, 2], &[a, -a], 0),
+            (&[2, 3, 5], &[a, a, -a], 0),
+            (&[9], &[a], 1),
+            (&[], &[], 0),
+        ];
+        for (bases, coefs, left) in cases {
+            let mut points = vec![term(40), term(41)];
+            let mut scalars = vec![a, a];
+            points.extend(bases.iter().map(|&i| term(i)));
+            scalars.extend_from_slice(coefs);
+            let want = total(&points[2..], &scalars[2..]);
+            merge_slot(&mut points, &mut scalars, 2, &mut Vec::new());
+            assert_eq!(points.len(), 2 + left, "{bases:?}");
+            assert_eq!(scalars.len(), 2 + left);
+            assert_eq!(total(&points[2..], &scalars[2..]), want, "{bases:?}");
+            assert!(scalars[..2] == [a, a] && points[0].x == term(40).x);
+            assert!(scalars.iter().all(|s| !s.is_zero()));
+            assert!(points.iter().all(|p| !p.is_zero()));
+        }
     }
 
     #[test]
