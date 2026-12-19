@@ -23,6 +23,7 @@
 //! functions here that take one.
 
 use ark_ec::short_weierstrass::{Affine, Projective};
+use ark_ec::CurveGroup;
 use ark_ff::{FftField, Field, One, PrimeField, Zero};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{affine_add, affine_dbl, BlsCurve, Xyzz, GLV_LAMBDA};
@@ -1806,6 +1807,7 @@ where
                         g.scalars.push(s);
                     }
                 }
+                g.merge_slot(start);
                 let mut end = start;
                 while end < g.points.len() {
                     end = (end + TERMS_PER_SUM).min(g.points.len());
@@ -1813,6 +1815,7 @@ where
                     g.which.push(k);
                 }
             }
+            g.merge();
         };
     let finish = |g: &mut Gathered<P>,
                   out: &mut dyn Iterator<Item = Pt<P::F>>,
@@ -1920,6 +1923,11 @@ struct Gathered<P: BlsAccelGroup> {
     scalars: Vec<Fr>,
     ends: Vec<usize>,
     which: Vec<usize>,
+    /// One slot's terms by coefficient up to its sign, for [`Self::merge_slot`].
+    keyed: Vec<([u64; 4], u32)>,
+    /// The terms that stand for several of one coefficient, by their place in `points`,
+    /// and the sum of those terms' bases, which [`Self::merge`] puts there.
+    merged: Vec<(usize, Xyzz<P::F>)>,
 }
 
 impl<P: BlsAccelGroup> Default for Gathered<P> {
@@ -1932,6 +1940,8 @@ impl<P: BlsAccelGroup> Default for Gathered<P> {
             scalars: Vec::new(),
             ends: Vec::new(),
             which: Vec::new(),
+            keyed: Vec::new(),
+            merged: Vec::new(),
         }
     }
 }
@@ -1947,7 +1957,81 @@ impl<P: BlsAccelGroup> Gathered<P> {
         self.scalars.clear();
         self.ends.clear();
         self.which.clear();
+        self.merged.clear();
         self.range = range;
+    }
+
+    /// The terms from `start` on, one slot's, those of one coefficient up to its sign as
+    /// one term on the sum of their bases, as [`Merged`] has them: an addition a base
+    /// where each was a ladder. The term is the first one's, and its base comes in
+    /// [`Self::merge`]; a sum that is the identity takes its terms with it.
+    fn merge_slot(&mut self, start: usize) {
+        self.keyed.clear();
+        for (u, k) in self.scalars.iter().enumerate().skip(start) {
+            // The Montgomery form is as unique as the value: `k` and `-k` under one key.
+            self.keyed.push((k.0 .0.min((-*k).0 .0), u as u32));
+        }
+        self.keyed.sort_unstable();
+        if self.keyed.windows(2).all(|w| w[0].0 != w[1].0) {
+            return;
+        }
+        let from = self.merged.len();
+        let mut at = 0;
+        while at < self.keyed.len() {
+            let run = self.keyed[at..]
+                .iter()
+                .take_while(|x| x.0 == self.keyed[at].0)
+                .count();
+            if run > 1 {
+                let first = self.keyed[at].1 as usize;
+                let k = self.scalars[first];
+                let mut sum = Xyzz::ZERO;
+                for &(_, u) in &self.keyed[at..at + run] {
+                    let [x, y] = P::raw_xy(&self.points[u as usize]);
+                    sum.madd(
+                        x,
+                        if self.scalars[u as usize] == k {
+                            y
+                        } else {
+                            y.neg()
+                        },
+                    );
+                    // Zeroed, a term is dropped below.
+                    self.scalars[u as usize] = Fr::zero();
+                }
+                if !sum.is_zero() {
+                    self.scalars[first] = k;
+                    self.merged.push((first, sum));
+                }
+            }
+            at += run;
+        }
+        self.merged[from..].sort_unstable_by_key(|m| m.0);
+        let (mut to, mut next) = (start, from);
+        for u in start..self.points.len() {
+            if self.scalars[u].is_zero() {
+                continue;
+            }
+            if self.merged.get(next).is_some_and(|m| m.0 == u) {
+                self.merged[next].0 = to;
+                next += 1;
+            }
+            (self.points[to], self.scalars[to]) = (self.points[u], self.scalars[u]);
+            to += 1;
+        }
+        self.points.truncate(to);
+        self.scalars.truncate(to);
+    }
+
+    /// The bases of the merged terms, normalised together.
+    fn merge(&mut self) {
+        if self.merged.is_empty() {
+            return;
+        }
+        let sums: Vec<Projective<P>> = self.merged.iter().map(|m| P::projective(&m.1)).collect();
+        for (m, q) in self.merged.iter().zip(Projective::normalize_batch(&sums)) {
+            self.points[m.0] = q;
+        }
     }
 }
 
