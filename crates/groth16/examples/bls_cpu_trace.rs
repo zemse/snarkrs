@@ -17,7 +17,9 @@
 //! region), one coset transform alone, and each MSM alone over the whole pool, planned for
 //! half of it as the proof plans its joined four (A, B in G1, B in G2, the merged H+L, and
 //! H and L apart), then the witness by value (`Groups::of`) and A, B in both groups and L
-//! grouped under it, as the proof runs them when the witness repeats values. Prints medians
+//! grouped under it, as the proof runs them when the witness repeats values, and H through
+//! its shifted table (`sft H`, `BlsCpuBackend::with_shifted_bases`' MSM; the table's size
+//! and build time are printed, 0 where the IFMA fill runs). Prints medians
 //! in ms. `PROOF_OUT=dir`
 //! writes the first proof and public signals as snarkjs JSON for an outside check.
 //!
@@ -38,7 +40,9 @@ use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
 use snarkrs_formats::{Matrix, ProvingKeyOf};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
-use snarkrs_msm::bls12_381::{glv, msm_grouped_on, msm_view_on, G1Bases, G2Bases, Groups, Work};
+use snarkrs_msm::bls12_381::{
+    glv, msm_grouped_on, msm_shifted, msm_view_on, G1Bases, G2Bases, Groups, ShiftedG1, Work,
+};
 use snarkrs_ntt::bls12_381::CosetNtt;
 
 // Copies of snarkrs_msm::bls12_381's private constants.
@@ -623,8 +627,12 @@ fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381
     let mut rng = StdRng::seed_from_u64(7);
     let names = [
         "prove", "ntt x1", "ntt x3", "msm A", "msm B1", "msm B2", "msm HL", "msm H", "msm L",
-        "group", "grp A", "grp B1", "grp B2", "grp L",
+        "group", "grp A", "grp B1", "grp B2", "grp L", "sft H",
     ];
+    let start = Instant::now();
+    let c = ShiftedG1::window(h_len, rayon::current_num_threads());
+    let shifted = ShiftedG1::new(hl.view(0..h_len), c);
+    let shift = ms(start);
     let groups = Groups::of(w, |_, _| true).unwrap();
     let k = names.len();
     let mut times: Vec<Vec<f64>> = vec![Vec::new(); k];
@@ -745,13 +753,26 @@ fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381
                 let _ = std::hint::black_box(msm_grouped_on(b2.all(), &groups, 0, planned));
                 ms(s)
             }
-            _ => {
+            13 => {
                 let s = Instant::now();
                 let _ = std::hint::black_box(msm_grouped_on(
                     hl.view(h_len..hl.len()),
                     &groups,
                     n_pub + 1,
                     planned,
+                ));
+                ms(s)
+            }
+            _ => {
+                let Some(shifted) = &shifted else {
+                    return 0.0;
+                };
+                let s = Instant::now();
+                let _ = std::hint::black_box(msm_shifted(
+                    hl.view(0..h_len),
+                    shifted,
+                    &h,
+                    Work::Variable,
                 ));
                 ms(s)
             }
@@ -786,6 +807,12 @@ fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381
             med,
             v[0],
             v[v.len() - 1]
+        );
+    }
+    if let Some(shifted) = &shifted {
+        println!(
+            "  H's shifted table: c {c}, {} MiB, built in {shift:.0} ms",
+            shifted.bytes_held() >> 20
         );
     }
     let cols = ["gather", "ntt", "pointwise", "msm", "assemble"];

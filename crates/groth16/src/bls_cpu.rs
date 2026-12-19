@@ -37,7 +37,8 @@ use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
 use snarkrs_field::{DomainOf, Field, Zero};
 use snarkrs_formats::{HBasis, Matrix, ProvingKeyOf};
 use snarkrs_msm::bls12_381::{
-    msm_grouped_on, msm_view_on, BasesView, G1Bases, G2Bases, Groups, MsmCurve, Work,
+    msm_grouped_on, msm_shifted, msm_view_on, BasesView, G1Bases, G2Bases, Groups, MsmCurve,
+    ShiftedG1, Work,
 };
 use snarkrs_ntt::bls12_381::CosetNtt;
 
@@ -59,6 +60,11 @@ fn msm_threads() -> usize {
     rayon::current_num_threads().div_ceil(2)
 }
 
+/// Fewest bases of an H query that gets a shifted table. On an M2 Max the table takes 8 to
+/// 9% off a proof at 2^18 and 2^17 bases, nothing at 2^14, and adds 3% at 2^12, where its
+/// one bucket set a thread is as many additions as the plain MSM's windows.
+const SHIFTED_MIN: usize = 1 << 15;
+
 /// Whether `groups` values over `members` nonzero witness entries make the grouped MSMs
 /// the cheaper ones: at most four groups to five members. A plain MSM is about 19 batched
 /// additions a member (two GLV halves over nine or ten windows) and a grouped one an
@@ -73,11 +79,25 @@ fn worth_grouping(members: usize, groups: usize) -> bool {
 #[derive(Default)]
 pub struct BlsCpuBackend {
     constant_work: bool,
+    shifted: bool,
 }
 
 impl BlsCpuBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Precompute per-window shifted copies of the H query at prepare
+    /// (`snarkrs_msm::bls12_381::ShiftedBases`), if the memory free at the time allows, as
+    /// BN254's `CpuBackend::with_shifted_bases`: H's MSM then runs a fifth faster, a proof
+    /// 8 to 9%, and prepare takes 1.9 s instead of 40 ms at 2^18 constraints (M2 Max), for
+    /// 360 MiB, so it is for a circuit that proves many times.
+    /// `G16_BLS_MSM_SHIFTED` overrides it either way: `0` off, `auto` sized to free memory,
+    /// `1` built whatever is free, a number a limit in MiB. Neither builds anything where
+    /// the x86 IFMA fill runs, which never reads the table.
+    pub fn with_shifted_bases(mut self) -> Self {
+        self.shifted = true;
+        self
     }
 
     /// Stage 0 and the MSMs with no zero or one shortcut, so proving time does not reveal
@@ -86,6 +106,7 @@ impl BlsCpuBackend {
     pub fn constant_work() -> Self {
         Self {
             constant_work: true,
+            ..Self::default()
         }
     }
 }
@@ -103,6 +124,13 @@ impl Backend<Bls12_381> for BlsCpuBackend {
         if self.constant_work {
             circuit.work = Work::Constant;
         }
+        let fallback = if self.shifted {
+            MemPolicy::Auto
+        } else {
+            MemPolicy::Off
+        };
+        let policy = MemPolicy::from_env("G16_BLS_MSM_SHIFTED").unwrap_or(fallback);
+        circuit.h_shifted = circuit.shifted_h(policy);
         Ok(Box::new(circuit))
     }
 }
@@ -183,6 +211,10 @@ pub struct BlsCpuCircuit {
     hl: G1Bases,
     /// Where L starts in `hl`.
     h_len: usize,
+    /// The H query shifted for every window of a fixed-base MSM, if
+    /// [`BlsCpuBackend::with_shifted_bases`] or `G16_BLS_MSM_SHIFTED` asked and it fit. H
+    /// then runs alone through it, under either [`Work`], and L as a witness MSM.
+    h_shifted: Option<ShiftedG1>,
     /// [`Work::Constant`] under [`BlsCpuBackend::constant_work`], for stage 0 too.
     work: Work,
     /// The grouped witness MSMs forced on or off, `G16_BLS_CPU_GROUP=1|0`; `None` leaves
@@ -281,6 +313,7 @@ impl BlsCpuCircuit {
             b_g2,
             hl,
             h_len,
+            h_shifted: None,
             work: Work::Variable,
             group: match std::env::var("G16_BLS_CPU_GROUP").as_deref() {
                 Ok("0") => Some(false),
@@ -288,6 +321,45 @@ impl BlsCpuCircuit {
                 _ => None,
             },
         })
+    }
+
+    /// The H query's shifted table under `policy`: none for off, on the IFMA fill's rows,
+    /// under [`SHIFTED_MIN`] bases, or when it does not fit; under `auto`, what [`spare_after`] leaves once a proof's
+    /// working set is counted out (as [`key_glv_images`] counts it, and a bucket set a
+    /// thread for the table's MSM), nothing where the platform does not say.
+    fn shifted_h(&self, policy: MemPolicy) -> Option<ShiftedG1> {
+        if policy == MemPolicy::Off || !self.hl.raw() || self.h_len < SHIFTED_MIN {
+            return None;
+        }
+        let threads = rayon::current_num_threads();
+        let c = ShiftedG1::window(self.h_len, threads);
+        let budget = match policy {
+            MemPolicy::Off => 0,
+            MemPolicy::Limit(b) => b,
+            MemPolicy::Auto => {
+                let (n, m) = (self.domain.size() as u64, self.pk.n_vars as u64);
+                let bases = self.hl.len() + self.a.len() + self.b_g1.len() + self.b_g2.len();
+                let fills = (threads as u64 * 100) << (c - 1);
+                spare_after(3 * 32 * n + 32 * m + 40 * bases as u64 + fills + (256 << 20))
+                    .unwrap_or(0)
+            }
+        };
+        (ShiftedG1::bytes(self.h_len, c) <= budget)
+            .then(|| ShiftedG1::new(self.hl.view(0..self.h_len), c))
+            .flatten()
+    }
+
+    /// H's MSM over `bases`, the H query alone or with L's bases behind it: through the
+    /// shifted table where there is one, which only ever sees H alone.
+    fn h_msm(
+        &self,
+        bases: BasesView<'_, snarkrs_field::bls12_381::g1::Config>,
+        h: &[Fr],
+    ) -> G1Projective {
+        match &self.h_shifted {
+            Some(shifted) => msm_shifted(bases, shifted, h, self.work),
+            None => msm_view_on(bases, h, self.work, msm_threads()),
+        }
     }
 
     /// The witness by value, if its MSMs are to run grouped: not under constant work,
@@ -525,7 +597,6 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
             self.hl.view(0..self.h_len),
             self.hl.view(self.h_len..self.hl.len()),
         );
-        let (work, threads) = (self.work, msm_threads());
         let start = Instant::now();
         let groups = self.groups(witness);
         let (groups, n_pub) = (groups.as_ref(), self.pk.n_public + 1);
@@ -547,7 +618,7 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
                             || self.witness_msm(lv, witness, groups, n_pub),
                         )
                     },
-                    || msm_view_on(hv, h, work, threads),
+                    || self.h_msm(hv, h),
                 )
             },
         );
@@ -623,7 +694,8 @@ impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
 
 impl BlsCpuCircuit {
     /// Stages 5-9 with stages 8 and 9 as one MSM over `hl`: `h` is H's scalars for the H
-    /// query, and the private witness goes in behind them, unless the witness is grouped.
+    /// query, and the private witness goes in behind them, unless the witness is grouped
+    /// or H has a shifted table, which L's bases are not in.
     fn merged_msms(
         &self,
         witness: &[Fr],
@@ -637,11 +709,11 @@ impl BlsCpuCircuit {
                 self.h_len
             )));
         }
-        let (work, threads) = (self.work, msm_threads());
         let start = Instant::now();
         let groups = self.groups(witness);
         let (groups, n_pub) = (groups.as_ref(), self.pk.n_public + 1);
-        if groups.is_none() {
+        let merged = groups.is_none() && self.h_shifted.is_none();
+        if merged {
             // Into the room left for it, so no reallocation leaves an unscrubbed copy of H
             // behind; the caller's `HPolyOf` scrubs the whole buffer when it drops.
             let n_priv = self.hl.len() - self.h_len;
@@ -664,15 +736,15 @@ impl BlsCpuCircuit {
                     || self.witness_msm(self.b_g1.all(), witness, groups, 0),
                     || {
                         rayon::join(
-                            || msm_view_on(hl, h, work, threads),
-                            || groups.map(|g| self.witness_msm(lv, witness, Some(g), n_pub)),
+                            || self.h_msm(hl, h),
+                            || (!merged).then(|| self.witness_msm(lv, witness, groups, n_pub)),
                         )
                     },
                 )
             },
         );
         t.msm_us += start.elapsed().as_micros() as u64;
-        // `hl`'s sum is H and L's together where L was not grouped.
+        // `hl`'s sum is H and L's together where L went in behind H.
         let (l_g1, h_g1) = match l_g1 {
             Some(l) => (l, hl_g1),
             None => (hl_g1, G1Projective::default()),
@@ -842,6 +914,60 @@ mod tests {
             let a = crate::prove::prove_trace(&bare, &w, &mut t).unwrap();
             let b = crate::prove::prove_trace(&stored, &w, &mut t).unwrap();
             assert!(crate::trace::diff(&a, &b).is_empty(), "{work:?}");
+        }
+    }
+
+    /// H through its shifted table is the plain MSM's point: the deterministic trace is
+    /// equal under both kinds of work, with the witness grouped and not, and so are the
+    /// points of `msms` and the sums of `h_and_msms`. Off, a budget of nothing and a query
+    /// under [`SHIFTED_MIN`] build no table.
+    #[test]
+    fn shifted_h_trace_equals_plain() {
+        let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
+            return;
+        };
+        let mut plain = BlsCpuCircuit::new(pk).unwrap();
+        let mut shifted = BlsCpuCircuit::new(pk2).unwrap();
+        assert!(shifted.shifted_h(MemPolicy::Off).is_none());
+        assert!(shifted.shifted_h(MemPolicy::Limit(0)).is_none());
+        assert!(shifted.h_len < SHIFTED_MIN);
+        assert!(shifted.shifted_h(MemPolicy::Limit(usize::MAX)).is_none());
+        shifted.h_shifted = ShiftedG1::new(shifted.hl.view(0..shifted.h_len), 8);
+        assert_eq!(shifted.h_shifted.is_some(), shifted.hl.raw());
+        let n = plain.pk.n_vars;
+        let mut rng = ark_std::test_rng();
+        let v = Fr::rand(&mut rng);
+        let witnesses = [
+            (0..n).map(|_| Fr::rand(&mut rng)).collect::<Vec<_>>(),
+            (0..n).map(|i| Fr::from((i % 2) as u64)).collect(),
+            vec![v; n],
+        ];
+        for mut w in witnesses {
+            w[0] = Fr::one();
+            for (work, group) in [
+                (Work::Variable, Some(false)),
+                (Work::Variable, Some(true)),
+                (Work::Constant, None),
+            ] {
+                (plain.work, shifted.work) = (work, work);
+                (plain.group, shifted.group) = (group, group);
+                let mut t = StageTimings::default();
+                let a = crate::prove::prove_trace(&plain, &w, &mut t).unwrap();
+                let b = crate::prove::prove_trace(&shifted, &w, &mut t).unwrap();
+                assert!(crate::trace::diff(&a, &b).is_empty(), "{work:?} {group:?}");
+                let h = plain.compute_h(&w, &mut t).unwrap();
+                let a = plain.msms(&w, &h, &mut t).unwrap();
+                let b = shifted.msms(&w, &h, &mut t).unwrap();
+                assert_eq!(
+                    (a.a_g1, a.b_g1, a.b_g2, a.l_g1, a.h_g1),
+                    (b.a_g1, b.b_g1, b.b_g2, b.l_g1, b.h_g1),
+                    "{work:?} {group:?}"
+                );
+                let a = plain.h_and_msms(&w, &mut t).unwrap();
+                let b = shifted.h_and_msms(&w, &mut t).unwrap();
+                assert_eq!((a.a_g1, a.b_g1, a.b_g2), (b.a_g1, b.b_g1, b.b_g2));
+                assert_eq!(a.l_g1 + a.h_g1, b.l_g1 + b.h_g1, "{work:?} {group:?}");
+            }
         }
     }
 }

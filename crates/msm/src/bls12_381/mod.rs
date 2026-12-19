@@ -27,10 +27,12 @@ pub mod glv;
 mod grouped;
 #[cfg(target_arch = "x86_64")]
 mod ifma;
+mod shifted;
 pub mod subgroup;
 
 pub use accel::{BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
 pub use grouped::{msm_grouped_on, Groups};
+pub use shifted::{msm_shifted, ShiftedBases, ShiftedG1};
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ff::{PrimeField, Zero};

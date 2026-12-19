@@ -303,9 +303,22 @@ impl<P: BlsCurve> BucketFill<P> {
     /// one addition a bucket and one a group. `group` must be a power of two and divide
     /// [`Self::len`]. The side buckets are folded into the affine ones first.
     pub fn running_sum_grouped(&mut self, group: usize) -> Xyzz<P::F> {
+        self.settle_affine();
+        segmented_running_sum(&self.xy, &self.occupied, group, false).0
+    }
+
+    /// [`Self::running_sum`] and the plain sum of the buckets beside it, `sum_j B_j`, which
+    /// a range of a larger bucket set owes once for every bucket below it.
+    pub fn running_sums(&mut self) -> (Xyzz<P::F>, Xyzz<P::F>) {
+        self.settle_affine();
+        segmented_running_sum(&self.xy, &self.occupied, 1, true)
+    }
+
+    /// [`Self::settle`], then every side bucket folded into its affine one, so
+    /// [`Self::bucket`] has no side part.
+    pub fn settle_affine(&mut self) {
         self.settle();
         self.fold_side();
-        segmented_running_sum(&self.xy, &self.occupied, group)
     }
 
     /// Add every live side bucket into its affine bucket, so the running sum only sees
@@ -374,8 +387,13 @@ fn reduce_segment(n: usize) -> usize {
 }
 
 /// `sum_b (b / group + 1) B_b` over the occupied buckets in XYZZ: one dependent chain, a
-/// madd a bucket and an add a group (20M + 4S a bucket at `group` 1).
-fn xyzz_running_sum<F: BlsField>(xy: &[[F; 2]], occupied: &[bool], group: usize) -> Xyzz<F> {
+/// madd a bucket and an add a group (20M + 4S a bucket at `group` 1). The plain sum of the
+/// buckets comes with it.
+fn xyzz_running_sum<F: BlsField>(
+    xy: &[[F; 2]],
+    occupied: &[bool],
+    group: usize,
+) -> (Xyzz<F>, Xyzz<F>) {
     let mut running = Xyzz::<F>::ZERO;
     let mut total = Xyzz::<F>::ZERO;
     for b in (0..xy.len()).rev() {
@@ -386,7 +404,7 @@ fn xyzz_running_sum<F: BlsField>(xy: &[[F; 2]], occupied: &[bool], group: usize)
             total.add_assign(&running);
         }
     }
-    total
+    (total, running)
 }
 
 /// What one side of a segment's step needs from the shared inversion. A first point and a
@@ -412,7 +430,15 @@ enum Step {
 /// `s seg / group` times where a segment holds whole groups, which is this same sum over
 /// the segments and `log2(seg / group)` doublings, and where a group holds
 /// `group / seg` segments, this sum over the segments in groups of that many.
-fn segmented_running_sum<F: BlsField>(xy: &[[F; 2]], occupied: &[bool], group: usize) -> Xyzz<F> {
+///
+/// With `plain` the second point is the plain sum of the buckets, the segments' running
+/// sums added up; without, whatever the recursion's last level left there.
+fn segmented_running_sum<F: BlsField>(
+    xy: &[[F; 2]],
+    occupied: &[bool],
+    group: usize,
+    plain: bool,
+) -> (Xyzz<F>, Xyzz<F>) {
     debug_assert!(group.is_power_of_two());
     let n = xy.len();
     if n <= REDUCE_XYZZ {
@@ -540,12 +566,16 @@ fn segmented_running_sum<F: BlsField>(xy: &[[F; 2]], occupied: &[bool], group: u
         }
     }
     // Segment 0 owes nothing, and segment 1 is bucket 0 of the recursion.
-    let mut owed = segmented_running_sum(&run[1..], &run_occ[1..], (group / seg).max(1));
+    let (mut owed, mut all) =
+        segmented_running_sum(&run[1..], &run_occ[1..], (group / seg).max(1), plain);
     for _ in 0..(seg / group).max(1).trailing_zeros() {
         owed = owed.dbl();
     }
     sum.add_assign(&owed);
-    sum
+    if plain && run_occ[0] {
+        all.madd(run[0][0], run[0][1]);
+    }
+    (sum, all)
 }
 
 #[cfg(test)]
@@ -585,10 +615,17 @@ mod tests {
                     (occupied[b], occupied[near]) = (true, true);
                 }
                 for group in [1, 2, 8, 64, 1024] {
+                    let (want, want_plain) = xyzz_running_sum(&xy, &occupied, group);
+                    let (sum, plain) = segmented_running_sum(&xy, &occupied, group, true);
                     assert!(
-                        P::projective(&segmented_running_sum(&xy, &occupied, group))
-                            == P::projective(&xyzz_running_sum(&xy, &occupied, group)),
+                        P::projective(&sum) == P::projective(&want)
+                            && P::projective(&plain) == P::projective(&want_plain),
                         "n {n} fill {fill} group {group}"
+                    );
+                    assert!(
+                        P::projective(&segmented_running_sum(&xy, &occupied, group, false).0)
+                            == P::projective(&want),
+                        "n {n} fill {fill} group {group}, no plain sum"
                     );
                 }
             }
