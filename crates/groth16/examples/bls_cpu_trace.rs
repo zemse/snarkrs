@@ -5,11 +5,12 @@
 //! terms (witness 0 and 1 skip the multiply), the three coset transforms, the pointwise
 //! H, and per MSM the GLV entries, window `c`, ranges, and a replay of the batched fill's
 //! scheduling (first touches, affine additions, shared inversions, retries, side madds or,
-//! on the IFMA fill, entries sent to spare rows, running-sum additions). The replay copies
+//! on the IFMA fill, entries sent to spare rows, running-sum additions, which on the scalar
+//! fill are batched affine ones in segments). The replay copies
 //! `snarkrs_msm::bls12_381`'s `window_size`, `ranges`, `signed_digit`, `window_copies` and
 //! `BucketFill`'s busy/retry rules, with the IFMA fill's spare rows where the CPU runs
 //! that one, so re-check it against those when they change. Operation counts are a property of the key
-//! and witness only.
+//! and witness only, and are the ungrouped MSMs' (`G16_BLS_CPU_GROUP=0`).
 //!
 //! `segments` times, in `ROUNDS` interleaved rounds (default 11) in rotating order: the
 //! whole proof (stage split from `StageTimings`, every proof verified against vkey.json outside the timed
@@ -46,6 +47,8 @@ const MAX_WINDOW: u32 = 16;
 const BATCH: usize = 1024;
 const CHUNK_BUCKET_RATIO: usize = 8;
 const BUCKET_WEIGHT: u128 = 2;
+/// `snarkrs_field::bls12_381::fill`'s.
+const REDUCE_XYZZ: usize = 128;
 /// `snarkrs_ntt::bls12_381`'s fused block, on the scalar passes and on AVX-512 IFMA, and
 /// the wide passes the IFMA transform fuses into one sweep at most (its `GROUP_MAX`).
 const NTT_BLOCK: usize = 1 << 14;
@@ -133,6 +136,12 @@ struct Fill {
     sum_madds: u64,
     /// ... and an XYZZ addition per bucket, plus one per side bucket.
     sum_adds: u64,
+    /// The scalar fill's running sum past 128 buckets, segmented: a batched affine addition
+    /// per occupied bucket and one per group at most, the side buckets folded in first;
+    /// `sum_madds` and `sum_adds` then count the segments' totals and their own sum.
+    sum_affine: u64,
+    /// Its steps, one shared inversion each.
+    sum_rounds: u64,
 }
 
 impl Fill {
@@ -147,6 +156,24 @@ impl Fill {
         self.spare_rows += o.spare_rows;
         self.sum_madds += o.sum_madds;
         self.sum_adds += o.sum_adds;
+        self.sum_affine += o.sum_affine;
+        self.sum_rounds += o.sum_rounds;
+    }
+
+    /// `segmented_running_sum` over `n` buckets, `occupied` of them occupied, by its shape
+    /// only: every segment's running sum is taken as occupied.
+    fn running_sum(&mut self, n: usize, occupied: usize, group: usize) {
+        if n <= REDUCE_XYZZ {
+            self.sum_madds += occupied as u64;
+            self.sum_adds += n.div_ceil(group) as u64;
+            return;
+        }
+        let seg = 1usize << (n.next_power_of_two().trailing_zeros() / 2).saturating_sub(1);
+        let k = n.div_ceil(seg);
+        self.sum_affine += (occupied + n.div_ceil(group)) as u64;
+        self.sum_rounds += seg as u64 + 1;
+        self.sum_madds += k as u64;
+        self.running_sum(k - 1, k - 1, (group / seg).max(1));
     }
 }
 
@@ -277,8 +304,15 @@ fn replay(
     f.adds += f.spare_rows;
     let longest = spare.iter().map(|s| s.len()).max().unwrap_or(0);
     f.rounds += (usize::BITS - longest.leading_zeros()) as u64;
-    f.sum_madds = occupied[..n].iter().filter(|&&o| o).count() as u64;
-    f.sum_adds = (n / copies) as u64 + side.iter().filter(|&&s| s).count() as u64;
+    let live = occupied[..n].iter().filter(|&&o| o).count();
+    let sides = side.iter().filter(|&&s| s).count() as u64;
+    if ifma {
+        f.sum_madds = live as u64;
+        f.sum_adds = (n / copies) as u64 + sides;
+    } else {
+        f.sum_affine = sides;
+        f.running_sum(n, live, copies);
+    }
     f
 }
 
@@ -352,7 +386,7 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
     let xdbl = 6 * fm + 4 * fs;
     let horner_dbl = (windows as u64 - 1) * c as u64;
     let combine_adds = (windows * r) as u64 + windows as u64;
-    let fq_mults = t.adds * affine_add
+    let fq_mults = (t.adds + t.sum_affine) * affine_add
         + (t.side_madds + t.sum_madds) * madd
         + (t.sum_adds + combine_adds) * xadd
         + horner_dbl * xdbl;
@@ -395,8 +429,8 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
         t.spare_rows
     );
     println!(
-        "    running sum: madds {}, xyzz adds {}; combine adds {combine_adds}, Horner dbls {horner_dbl}",
-        t.sum_madds, t.sum_adds
+        "    running sum: affine adds {} in {} steps, madds {}, xyzz adds {}; combine adds {combine_adds}, Horner dbls {horner_dbl}",
+        t.sum_affine, t.sum_rounds, t.sum_madds, t.sum_adds
     );
     let bw = |g: fn(&Fill) -> u64| {
         by_window
@@ -422,7 +456,7 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
          scan read {:.0} MiB ({} windows x {:.1} MiB)",
         fq_mults as f64 / 1e6,
         (t.adds * affine_add + t.side_madds * madd) as f64 / 1e6,
-        (t.sum_madds * madd + t.sum_adds * xadd) as f64 / 1e6,
+        (t.sum_affine * affine_add + t.sum_madds * madd + t.sum_adds * xadd) as f64 / 1e6,
         (t.inserts * row as u64) as f64 / (1 << 20) as f64,
         row,
         (scan_bytes * windows as u64) as f64 / (1 << 20) as f64,

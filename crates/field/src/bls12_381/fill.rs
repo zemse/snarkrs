@@ -12,11 +12,15 @@
 //! round of them; past that it goes to an XYZZ side bucket, which bounds the degenerate
 //! case of a whole chunk landing in one bucket at one madd a point.
 //!
+//! The running sum over the filled buckets is batched the same way past 128 buckets: the
+//! bucket range in segments that step together, two affine additions a bucket behind one
+//! inversion a step ([`segmented_running_sum`]).
+//!
 //! Every input point must be finite and on the curve. Equal points, opposite points and
 //! repeated buckets are all handled: the case split runs before the inversion, so a zero
 //! never reaches it.
 
-use super::point::{affine_add, affine_dbl, BlsCurve, Xyzz};
+use super::point::{affine_add, affine_dbl, batch_invert, BlsCurve, Xyzz};
 use super::raw::{BlsField, RawFq};
 use crate::wipe::Wiped;
 
@@ -296,18 +300,58 @@ impl<P: BlsCurve> BucketFill<P> {
     }
 
     /// [`Self::running_sum`] with `B_j` the sum of buckets `j group` to `(j + 1) group - 1`:
-    /// one addition a bucket and one a group. `group` must divide [`Self::len`].
+    /// one addition a bucket and one a group. `group` must be a power of two and divide
+    /// [`Self::len`]. The side buckets are folded into the affine ones first.
     pub fn running_sum_grouped(&mut self, group: usize) -> Xyzz<P::F> {
         self.settle();
-        let mut running = Xyzz::<P::F>::ZERO;
-        let mut total = Xyzz::<P::F>::ZERO;
-        for b in (0..self.xy.len()).rev() {
-            self.add_bucket_to(b, &mut running);
-            if b % group == 0 {
-                total.add_assign(&running);
+        self.fold_side();
+        segmented_running_sum(&self.xy, &self.occupied, group)
+    }
+
+    /// Add every live side bucket into its affine bucket, so the running sum only sees
+    /// affine points. Two inversions for the lot: one takes the side points to affine, with
+    /// `1 / ZZ = (ZZ / ZZZ)^2` by the XYZZ invariant, the other is the additions'.
+    fn fold_side(&mut self) {
+        let Some(side) = self.side.take() else {
+            return;
+        };
+        let live: Wiped<u32> = (0..self.xy.len() as u32)
+            .filter(|&b| !side.points[side.slot[b as usize] as usize].is_zero())
+            .collect();
+        self.scratch.reserve(live.len());
+        let mut inv: Wiped<P::F> = live
+            .iter()
+            .map(|&b| side.points[side.slot[b as usize] as usize].zzz)
+            .collect();
+        batch_invert(&mut inv, &mut self.scratch);
+        let mut adds: Wiped<(u32, [P::F; 2], Op)> = Wiped::with_capacity(live.len());
+        let mut dens: Wiped<P::F> = Wiped::with_capacity(live.len());
+        for (&b, &izzz) in live.iter().zip(&inv) {
+            let s = &side.points[side.slot[b as usize] as usize];
+            let p = [s.x.mul(s.zz.mul(izzz).sqr()), s.y.mul(izzz)];
+            let a = self.xy[b as usize];
+            let dx = p[0].sub(a[0]);
+            if !self.occupied[b as usize] {
+                self.xy[b as usize] = p;
+                self.occupied[b as usize] = true;
+            } else if !dx.is_zero() {
+                adds.push((b, p, Op::Add));
+                dens.push(dx);
+            } else if p[1] == a[1] {
+                adds.push((b, p, Op::Dbl));
+                dens.push(a[1].double());
+            } else {
+                self.occupied[b as usize] = false;
             }
         }
-        total
+        batch_invert(&mut dens, &mut self.scratch);
+        for (&(b, p, op), &d_inv) in adds.iter().zip(&dens) {
+            let a = self.xy[b as usize];
+            self.xy[b as usize] = match op {
+                Op::Add => affine_add(a, p, d_inv),
+                _ => affine_dbl(a, d_inv),
+            };
+        }
     }
 
     /// Empty every bucket for reuse, keeping the allocations.
@@ -319,11 +363,274 @@ impl<P: BlsCurve> BucketFill<P> {
     }
 }
 
+/// A bucket range this short keeps the XYZZ running sum: the segmented one would pay an
+/// inversion a step for a handful of segments.
+const REDUCE_XYZZ: usize = 128;
+
+/// Segment length of [`segmented_running_sum`] over `n` buckets, a power of two near
+/// `sqrt(n) / 2`, as BN254's `reduce_segment`.
+fn reduce_segment(n: usize) -> usize {
+    1 << (n.next_power_of_two().trailing_zeros() / 2).saturating_sub(1)
+}
+
+/// `sum_b (b / group + 1) B_b` over the occupied buckets in XYZZ: one dependent chain, a
+/// madd a bucket and an add a group (20M + 4S a bucket at `group` 1).
+fn xyzz_running_sum<F: BlsField>(xy: &[[F; 2]], occupied: &[bool], group: usize) -> Xyzz<F> {
+    let mut running = Xyzz::<F>::ZERO;
+    let mut total = Xyzz::<F>::ZERO;
+    for b in (0..xy.len()).rev() {
+        if occupied[b] {
+            running.madd(xy[b][0], xy[b][1]);
+        }
+        if b % group == 0 {
+            total.add_assign(&running);
+        }
+    }
+    total
+}
+
+/// What one side of a segment's step needs from the shared inversion. A first point and a
+/// cancellation need nothing and are settled before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Skip,
+    Add,
+    Dbl,
+}
+
+/// [`xyzz_running_sum`] in affine coordinates past [`REDUCE_XYZZ`] buckets, as BN254's
+/// `segmented_running_sum_at`. The bucket range is cut into segments of
+/// [`reduce_segment`], each with its own running sum and total, and all segments step
+/// together: per bucket two affine additions, `running += B_b` and `total += running`,
+/// with one inversion shared by the whole step as in [`BucketFill::flush`]. That is
+/// 12M + 2S a bucket with every multiply independent of its neighbours. The total lags the
+/// running sum by a step, so both additions of a step read the same settled values; one
+/// last step catches it up.
+///
+/// A segment's total counts the groups from its own first bucket, so segment `s` still
+/// owes its final running sum `R_s` once for every group that starts below it:
+/// `s seg / group` times where a segment holds whole groups, which is this same sum over
+/// the segments and `log2(seg / group)` doublings, and where a group holds
+/// `group / seg` segments, this sum over the segments in groups of that many.
+fn segmented_running_sum<F: BlsField>(xy: &[[F; 2]], occupied: &[bool], group: usize) -> Xyzz<F> {
+    debug_assert!(group.is_power_of_two());
+    let n = xy.len();
+    if n <= REDUCE_XYZZ {
+        return xyzz_running_sum(xy, occupied, group);
+    }
+    let seg = reduce_segment(n);
+    let k = n.div_ceil(seg);
+    let mut run = Wiped::from(vec![[F::ZERO; 2]; k]);
+    let mut tot = Wiped::from(vec![[F::ZERO; 2]; k]);
+    let mut run_occ = Wiped::from(vec![false; k]);
+    let mut tot_occ = Wiped::from(vec![false; k]);
+    // The segments with an addition in the current step: segment, total side, running
+    // side. The two sides' denominators go to one product chain each.
+    let mut steps: Wiped<(u32, Step, Step)> = Wiped::with_capacity(k);
+    let mut dens: Wiped<[F; 2]> = Wiped::with_capacity(k);
+    let mut norms: Wiped<[RawFq; 2]> = Wiped::with_capacity(k);
+    let mut prefix: Wiped<[RawFq; 2]> = Wiped::with_capacity(k);
+
+    for t in 0..=seg {
+        steps.clear();
+        dens.clear();
+        for s in 0..k {
+            let [rx, ry] = run[s];
+            let (mut step_t, mut den_t) = (Step::Skip, F::ONE);
+            // The running sum as the step before left it, if a group starts at that
+            // step's bucket.
+            if run_occ[s] && (s * seg + seg - t).is_multiple_of(group) {
+                let [tx, ty] = tot[s];
+                let dx = rx.sub(tx);
+                if !tot_occ[s] {
+                    tot[s] = run[s];
+                    tot_occ[s] = true;
+                } else if !dx.is_zero() {
+                    (step_t, den_t) = (Step::Add, dx);
+                } else if ry == ty {
+                    (step_t, den_t) = (Step::Dbl, ty.double());
+                } else {
+                    tot_occ[s] = false;
+                }
+            }
+            let (mut step_r, mut den_r) = (Step::Skip, F::ONE);
+            // High bucket first; the last step has no bucket, it only settles the totals.
+            let b = s * seg + (seg - 1).wrapping_sub(t);
+            if t < seg && b < n && occupied[b] {
+                let [bx, by] = xy[b];
+                let dx = bx.sub(rx);
+                if !run_occ[s] {
+                    run[s] = xy[b];
+                    run_occ[s] = true;
+                } else if !dx.is_zero() {
+                    (step_r, den_r) = (Step::Add, dx);
+                } else if by == ry {
+                    (step_r, den_r) = (Step::Dbl, ry.double());
+                } else {
+                    // The xy stays: a pending total still reads it below.
+                    run_occ[s] = false;
+                }
+            }
+            if step_t != Step::Skip || step_r != Step::Skip {
+                steps.push((s as u32, step_t, step_r));
+                dens.push([den_t, den_r]);
+            }
+        }
+        if steps.is_empty() {
+            continue;
+        }
+
+        // Two product chains over the norms sharing the inversion, as in
+        // `BucketFill::flush`, so the backward walk holds a segment's two additions at once.
+        prefix.clear();
+        norms.clear();
+        let (mut a, mut c) = (RawFq::ONE, RawFq::ONE);
+        for d in &dens {
+            let nd = [d[0].norm(), d[1].norm()];
+            prefix.push([a, c]);
+            norms.push(nd);
+            a = a.mul(nd[0]);
+            c = c.mul(nd[1]);
+        }
+        let ac = a
+            .mul(c)
+            .inv()
+            .expect("a zero denominator reached the inversion");
+        let (mut ia, mut ic) = (ac.mul(c), ac.mul(a));
+        for i in (0..steps.len()).rev() {
+            let (s, step_t, step_r) = steps[i];
+            let s = s as usize;
+            let dt = dens[i][0].inv_from_norm(ia.mul(prefix[i][0]));
+            let dr = dens[i][1].inv_from_norm(ic.mul(prefix[i][1]));
+            ia = ia.mul(norms[i][0]);
+            ic = ic.mul(norms[i][1]);
+            let (r, tt) = (run[s], tot[s]);
+            if step_t == Step::Add && step_r == Step::Add {
+                // Both formulas interleaved, see `BucketFill::add2`.
+                let [bx, by] = xy[s * seg + seg - 1 - t];
+                let lt = r[1].sub(tt[1]).mul(dt);
+                let lr = by.sub(r[1]).mul(dr);
+                let st = lt.sqr();
+                let sr = lr.sqr();
+                let x3t = st.sub(tt[0]).sub(r[0]);
+                let x3r = sr.sub(r[0]).sub(bx);
+                let y3t = lt.mul(tt[0].sub(x3t)).sub(tt[1]);
+                let y3r = lr.mul(r[0].sub(x3r)).sub(r[1]);
+                tot[s] = [x3t, y3t];
+                run[s] = [x3r, y3r];
+                continue;
+            }
+            match step_t {
+                Step::Add => tot[s] = affine_add(tt, r, dt),
+                Step::Dbl => tot[s] = affine_dbl(tt, dt),
+                Step::Skip => {}
+            }
+            match step_r {
+                Step::Add => run[s] = affine_add(r, xy[s * seg + seg - 1 - t], dr),
+                Step::Dbl => run[s] = affine_dbl(r, dr),
+                Step::Skip => {}
+            }
+        }
+    }
+
+    let mut sum = Xyzz::<F>::ZERO;
+    for s in 0..k {
+        if tot_occ[s] {
+            sum.madd(tot[s][0], tot[s][1]);
+        }
+    }
+    // Segment 0 owes nothing, and segment 1 is bucket 0 of the recursion.
+    let mut owed = segmented_running_sum(&run[1..], &run_occ[1..], (group / seg).max(1));
+    for _ in 0..(seg / group).max(1).trailing_zeros() {
+        owed = owed.dbl();
+    }
+    sum.add_assign(&owed);
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bls12_381::{g1, G1Affine, G1Projective};
-    use crate::{AffineRepr, CurveGroup, Zero};
+    use crate::bls12_381::{g1, g2, G1Affine, G1Projective};
+    use crate::{AffineRepr, CurveGroup, PrimeGroup, Zero};
+    use ark_ec::short_weierstrass::Projective;
+    use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
+
+    /// The segmented running sum is the XYZZ one's point: over ranges past
+    /// [`REDUCE_XYZZ`] that are and are not whole segments, sparse and full, with equal and
+    /// opposite neighbours (a doubling and a cancellation on either side), and for groups
+    /// below, at and above a segment.
+    fn segmented_matches_xyzz<P: BlsCurve>(sizes: &[usize], seed: u64) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let g = Projective::<P>::generator();
+        for &n in sizes {
+            let mut acc = g;
+            let points: Vec<Projective<P>> = (0..n)
+                .map(|_| {
+                    acc += g;
+                    acc
+                })
+                .collect();
+            let points = Projective::<P>::normalize_batch(&points);
+            for fill in [1, 2, 10] {
+                let mut xy: Vec<[P::F; 2]> = points.iter().map(P::raw_xy).collect();
+                let mut occupied: Vec<bool> = (0..n).map(|_| rng.gen_range(0..10) < fill).collect();
+                for _ in 0..n / 8 {
+                    let b = rng.gen_range(1..n);
+                    let near = b - 1 - rng.gen_range(0..b.min(3));
+                    xy[near] = xy[b];
+                    if rng.gen() {
+                        xy[near][1] = xy[near][1].neg();
+                    }
+                    (occupied[b], occupied[near]) = (true, true);
+                }
+                for group in [1, 2, 8, 64, 1024] {
+                    assert!(
+                        P::projective(&segmented_running_sum(&xy, &occupied, group))
+                            == P::projective(&xyzz_running_sum(&xy, &occupied, group)),
+                        "n {n} fill {fill} group {group}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Buckets that took their points through the side buckets weigh in the running sum
+    /// as any other, on the XYZZ sum and on the segmented one.
+    #[test]
+    fn side_buckets_fold_into_the_running_sum() {
+        for n in [16, 256] {
+            let mut f = BucketFill::<g1::Config>::new(n, 4);
+            let g = G1Affine::generator();
+            let mut p = G1Projective::zero();
+            let mut want = G1Projective::zero();
+            for i in 0..200usize {
+                p += g;
+                let b = if i % 8 == 7 {
+                    i % n
+                } else {
+                    3 + (i % 2) * (n - 4)
+                };
+                for _ in 0..=b {
+                    want += p;
+                }
+                f.insert(b, g1::Config::raw_xy(&p.into_affine()));
+            }
+            f.settle();
+            assert!(f.side.is_some(), "no side bucket");
+            assert_eq!(g1::Config::projective(&f.running_sum()), want, "n {n}");
+        }
+    }
+
+    #[test]
+    fn segmented_matches_xyzz_g1() {
+        segmented_matches_xyzz::<g1::Config>(&[129, 256, 1000, 4096, 5000], 1);
+    }
+
+    #[test]
+    fn segmented_matches_xyzz_g2() {
+        segmented_matches_xyzz::<g2::Config>(&[130, 2048], 2);
+    }
 
     fn wiped<T: Copy>(_: &Wiped<T>) {}
 
