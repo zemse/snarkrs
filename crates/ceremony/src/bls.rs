@@ -1245,6 +1245,11 @@ fn cpu_blocks(last: usize, min_block: usize, rate: usize) -> usize {
 /// Terms per rayon task in [`compose`], counting a slot that goes to the multiexp as none.
 const TERMS_PER_TASK: usize = 4096;
 
+/// A slot of this many terms or more, no fewer than [`MULTIEXP_MIN_TERMS`], is composed
+/// before the tasks, its multiexp the whole pool's: in a task it is one thread's while the
+/// others have ladders to run, and the slots after it in the task wait behind it.
+const TERMS_FIRST: usize = TERMS_PER_TASK;
+
 /// Most terms under one ladder in [`compose`]; a larger slot is several sums, since a
 /// step of the batch takes as many inversion rounds as its busiest sum has digits there.
 const TERMS_PER_SUM: usize = 16;
@@ -1696,7 +1701,8 @@ impl<P: BlsAccelGroup> NamedBufs<P> {
     }
 }
 
-/// [`compose`] in tasks of consecutive slots, for [`BlsMsmBackend::mul_sums_g1`].
+/// [`compose`] in tasks of consecutive slots, for [`BlsMsmBackend::mul_sums_g1`], after the
+/// slots of [`TERMS_FIRST`] terms or more.
 fn compose_tasks<P, B, S>(
     slots: SlotRange<'_>,
     base: B,
@@ -1715,6 +1721,24 @@ where
             *slot = Some((i, e));
         }
     };
+    // By slot, in order. A slot that fails here is left to its task, which reports its
+    // first failing term.
+    let mut first = Vec::new();
+    for (i, slot) in slots.iter().enumerate() {
+        if slot.len() < TERMS_FIRST {
+            continue;
+        }
+        let gathered = slot
+            .par_iter()
+            .map(|term| Ok((base(term)?, scalar(term)?)))
+            .collect::<Result<(Vec<_>, Vec<_>), CeremonyError>>();
+        if let Ok((p, s)) = gathered {
+            if let Ok(sum) = multiexp(msm, &p, &s) {
+                first.push((i, sum));
+            }
+        }
+    }
+    let first = first.as_slice();
     let mut tasks = Vec::new();
     let mut task_terms = Vec::new();
     let (mut from, mut terms) = (0, 0);
@@ -1747,6 +1771,10 @@ where
             g.reset(range.clone());
             for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
                 let i = range.start + k;
+                if let Ok(at) = first.binary_search_by_key(&i, |f| f.0) {
+                    g.whole[k] = Some(first[at].1);
+                    continue;
+                }
                 p.clear();
                 s.clear();
                 let gathered = slot.iter().try_for_each(|term| {
@@ -1968,8 +1996,8 @@ mod tests {
 
     /// [`compose_named`] and [`compose_tasks`] against the literal sums: empty slots,
     /// slots of one term, of units alone, of a base twice, of the identity, a slot for the
-    /// multiexp, zero coefficients, a coefficient on several terms of a slot with either
-    /// sign, and bases shared by slots near and far.
+    /// multiexp and one for the multiexp before the tasks, zero coefficients, a coefficient
+    /// on several terms of a slot with either sign, and bases shared by slots near and far.
     fn composes<P: BlsAccelGroup>(n: usize, seed: u64) {
         use crate::setup::{BaseTag, Slots};
         use ark_ff::UniformRand;
@@ -2008,6 +2036,7 @@ mod tests {
                     1 | 2 => 1,
                     3 => 2,
                     7 if i % 77 == 7 => MULTIEXP_MIN_TERMS + 3,
+                    9 if i == 9 => TERMS_FIRST + 1,
                     8 => 40,
                     _ => 3 + i % 6,
                 };
@@ -2078,6 +2107,10 @@ mod tests {
         let failing = |t: &PointTerm| bad_at(low)(t).and_then(|_| bad_at(high)(t));
         let named = compose_named(slots.all(), failing, scalar, msm).unwrap_err();
         let tasks = compose_tasks(slots.all(), failing, scalar, msm).unwrap_err();
+        assert_eq!(named.to_string(), tasks.to_string());
+        // And from the slot composed before the tasks.
+        let named = compose_named(slots.all(), bad_at(9), scalar, msm).unwrap_err();
+        let tasks = compose_tasks(slots.all(), bad_at(9), scalar, msm).unwrap_err();
         assert_eq!(named.to_string(), tasks.to_string());
     }
 
