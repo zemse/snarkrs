@@ -1010,8 +1010,14 @@ trait Section: Sync {
     /// The largest block, `2^top` points.
     fn top(&self) -> usize;
     fn in_subgroup(&self) -> bool;
-    /// Block `p` transformed on `fft` and kept.
-    fn run(&self, fft: &dyn BlsGroupFft, p: usize) -> Result<(), CeremonyError>;
+    /// Block `p` transformed on `fft` and kept: on the pool's threads, or with `host`,
+    /// the device's side, with its input decoded on those and none of the pool's taken.
+    fn run(
+        &self,
+        fft: &dyn BlsGroupFft,
+        p: usize,
+        host: Option<&rayon::ThreadPool>,
+    ) -> Result<(), CeremonyError>;
     /// The section, every block in ascending order.
     fn write(&self, out: &mut BinFileWriter) -> Result<(), CeremonyError>;
 }
@@ -1068,8 +1074,19 @@ where
         self.blocks.in_subgroup
     }
 
-    fn run(&self, fft: &dyn BlsGroupFft, p: usize) -> Result<(), CeremonyError> {
-        let block = self.blocks.transform(fft, p)?;
+    fn run(
+        &self,
+        fft: &dyn BlsGroupFft,
+        p: usize,
+        host: Option<&rayon::ThreadPool>,
+    ) -> Result<(), CeremonyError> {
+        let block = match host {
+            Some(host) => {
+                let input = host.install(|| self.blocks.input(p))?;
+                transform::<G::Config>(fft, &input, self.blocks.in_subgroup)?
+            }
+            None => self.blocks.transform(fft, p)?,
+        };
         assert!(self.done[p].set(block).is_ok(), "a block is taken once");
         Ok(())
     }
@@ -1179,8 +1196,17 @@ fn together(sections: &[&dyn Section], fft: &dyn BlsGroupFft) -> Result<(), Cere
     let queue = std::sync::Mutex::new(Queue::new(sections, fft));
     let failed = FirstError::new();
     let stop = std::sync::atomic::AtomicBool::new(false);
+    // The device's side decodes its blocks on threads of its own: the pool's are the
+    // takers' transforms, which keep one another in work, so a decode queued behind them
+    // waited for seconds with the device idle.
+    let host = rayon::ThreadPoolBuilder::new()
+        .num_threads(2 * DEVICE_TAKERS)
+        .thread_name(|i| format!("ceremony-device-{i}"))
+        .build()
+        .map_err(|e| CeremonyError::Io(std::io::Error::other(e)))?;
     let side = |device: bool| {
         let engine: &dyn BlsGroupFft = if device { fft } else { &BlsCeremony };
+        let host = device.then_some(&host);
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             let got = {
                 let mut q = queue.lock().expect("no panic");
@@ -1191,7 +1217,7 @@ fn together(sections: &[&dyn Section], fft: &dyn BlsGroupFft) -> Result<(), Cere
                 }
             };
             let Some((i, p)) = got else { break };
-            if let Err(e) = sections[i].run(engine, p) {
+            if let Err(e) = sections[i].run(engine, p, host) {
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 failed.fail(i, e);
             }
@@ -1219,7 +1245,7 @@ fn together(sections: &[&dyn Section], fft: &dyn BlsGroupFft) -> Result<(), Cere
             .collect()
     };
     for (i, p) in rest {
-        sections[i].run(&BlsCeremony, p)?;
+        sections[i].run(&BlsCeremony, p, None)?;
     }
     Ok(())
 }
