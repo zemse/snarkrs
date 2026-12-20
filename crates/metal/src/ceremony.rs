@@ -270,8 +270,15 @@ impl MetalGroupFft {
 
     /// [`FftKernels::with_budget`], so a test can make a cheap file cross a
     /// command-buffer boundary that only a power-20 block would reach otherwise.
-    pub fn with_budget(mut self, ladders: usize) -> Self {
-        self.fft = self.fft.with_budget(ladders);
+    pub fn with_budget(mut self, threads: usize) -> Self {
+        self.fft = self.fft.with_budget(threads);
+        self
+    }
+
+    /// [`FftKernels::with_runs`], so a test can cut the passes of a cheap file in time as
+    /// only a block of 2^17 points would be otherwise.
+    pub fn with_runs(mut self, runs: usize) -> Self {
+        self.fft = self.fft.with_runs(runs);
         self
     }
 }

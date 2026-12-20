@@ -41,9 +41,13 @@
 //    disjoint and re-runnable. `fft.rs` fills its buffers that way, so the 0.149 ms round
 //    trip is spread across a whole round instead of paid per block.
 //
-//    A pass larger than the ladder budget is split further by `gid_off`. That is a
+//    A pass larger than the thread budget is split further by `gid_off`. That is a
 //    throughput and blast-radius knob, not a correctness one: the pieces stay idempotent
 //    because the source buffer is read-only for the whole pass.
+//
+//    What does keep a buffer short is cutting the pass in time (`fft_cut_impl`): the
+//    buffers of whole ladders, 125 ms at the median, were the ones killed, and a wide
+//    piece's ladders a few windows a buffer are not.
 //
 // 2. THE TWIDDLE COMES OUT OF A TABLE, NOT A RECURRENCE.
 //    snarkjs walks `W` forward one `Fr` multiply at a time (`build_fft.js:657-748`), which
@@ -110,6 +114,20 @@ struct FftParams {
     uint log_span; // exp - 1
     uint tw_shift; // bits - exp, the stride into the twiddle table
     uint gid_off;  // index of the first butterfly this dispatch owns
+};
+
+// A pass cut in time (`fft_cut_impl`). Mirrors `fft::FftCutParams` in fft.rs.
+struct FftCutParams {
+    uint n;        // points in this block, a power of two
+    uint span;     // butterflies per group in this pass; unread on a scaled one
+    uint log_span; // exp - 1
+    uint tw_shift; // bits - exp, the stride into the twiddle table
+    uint gid_off;  // index of the first butterfly this dispatch owns
+    uint w_lo;     // the ladder's windows this dispatch runs, [w_lo, w_hi) from the top
+    uint w_hi;
+    uint side;     // 0: the ladder on `in[hi]`; 1: `[s] in[lo]`, which a scaled pass runs first
+    uint scaled;   // the block's last pass, with `1/n` fused in
+    uint tab_off;  // this dispatch's first thread in the table buffer
 };
 
 // ---------------------------------------------------------------------------
@@ -349,8 +367,8 @@ inline void fft_mix_impl(device const Xyzz<F>* in,
 //
 // The last pass has exactly one group, so `lo` is `gid` and `hi` is `gid + n/2` with no
 // group arithmetic. Still out of place and read-only on `in`, so the retry story is
-// unchanged; each thread is two ladders, so `fft.rs` halves this pass's thread budget to
-// keep command-buffer duration flat.
+// unchanged; each thread is two ladders, which `fft.rs` counts when it decides whether
+// the pass's command buffer is too long to go whole.
 template <typename F, uint C>
 inline void fft_mix_scale_impl(device const Xyzz<F>* in,
                                device Xyzz<F>* out,
@@ -373,6 +391,138 @@ inline void fft_mix_scale_impl(device const Xyzz<F>* in,
     Xyzz<F> u = pt_mul_glv<F, C>(in[gid], s, stw[8]);
     out[gid] = pt_add(u, t);
     out[gid + half_n] = pt_add(u, pt_neg(t));
+}
+
+// ---------------------------------------------------------------------------
+// A pass cut in time
+// ---------------------------------------------------------------------------
+
+// Windows `[w_lo, w_hi)` of one ladder of a butterfly of `fft_mix_impl` or
+// `fft_mix_scale_impl`, thread for thread the butterfly those give it: a dispatch is a
+// run of the ladder's windows for every butterfly of a piece, and a piece is a dispatch
+// a run from the top window down, each in its own command buffer. A ladder is one chain
+// of some 200 point operations and a dispatch cannot end before its last thread's chain
+// has (4 ms over G1 on the M2 Max however few threads run it), so a buffer short enough
+// for macOS is either narrow, and mostly that latency, or wide and a part of the chain.
+//
+// Between two dispatches the sum so far is in `out` at the place of the ladder's point,
+// X, Y and Z in `x`, `y` and `zz`, which no other butterfly reads or writes, and the
+// thread's window table in `tabs`, which the top dispatch stores and every one reads in
+// place. On a scaled pass side 1 runs first and leaves `[s] in[lo]` at `lo`; the dispatch
+// that ends side 0 writes the butterfly, its `lo` from `out` there and from `in`
+// otherwise, and the ladderless `j == 0` butterflies with it. The top dispatch of a
+// piece reads `in` alone, so a piece is re-runnable from its start and not from the
+// middle: `fft.rs` retries it whole.
+//
+// A point at infinity needs no exit: `jac_from_xyzz` keeps it one, and so do the table
+// and every window.
+template <typename F, uint C>
+inline void fft_cut_impl(device const Xyzz<F>* in,
+                         device Xyzz<F>* out,
+                         device const uint* tw,
+                         constant FftCutParams& p,
+                         device Jac<F>* tabs,
+                         uint tid) {
+    uint d = tid + p.gid_off;
+    uint half_n = p.n >> 1u;
+    uint groups = half_n >> p.log_span;
+    uint lo;
+    uint hi;
+    uint base;
+    if (p.scaled != 0u) {
+        if (d >= half_n) {
+            return;
+        }
+        lo = d;
+        hi = d + half_n;
+        base = ((p.side != 0u) ? 0u : d) * GLV_WORDS;
+    } else {
+        if (d >= half_n - groups) {
+            return;
+        }
+        uint g = d / (p.span - 1u);
+        uint j = 1u + (d - g * (p.span - 1u));
+        lo = (g << (p.log_span + 1u)) + j;
+        hi = lo + p.span;
+        base = (j << p.tw_shift) * GLV_WORDS;
+    }
+    uint at = (p.side != 0u) ? lo : hi;
+
+    uint k[8];
+    for (uint i = 0; i < 8u; i++) {
+        k[i] = tw[base + i];
+    }
+    uint sign = tw[base + 8u];
+    bool flip = ((sign ^ (sign >> 1u)) & 1u) != 0u;
+
+    const uint entries = 1u << (C - 1u);
+    const uint nw = (GLV_RECODE_BITS + C - 1u) / C;
+    uint tb = (p.tab_off + tid) * entries;
+    Jac<F> acc;
+    if (p.w_lo == 0u) {
+        Jac<F> q = jac_from_xyzz(in[at]);
+        if ((sign & 1u) != 0u) {
+            q = jac_neg(q);
+        }
+        tabs[tb] = q;
+        Jac<F> prev = q;
+        for (uint i = 1u; i < entries; i++) {
+            Jac<F> half_of = tabs[tb + ((i - 1u) >> 1u)];
+            prev = ((i & 1u) != 0u) ? jac_dbl(half_of) : jac_add(prev, q);
+            tabs[tb + i] = prev;
+        }
+        acc = jac_zero<F>();
+    } else {
+        Xyzz<F> held = out[at];
+        acc.x = held.x;
+        acc.y = held.y;
+        acc.z = held.zz;
+    }
+
+    for (uint w = p.w_lo; w < p.w_hi; w++) {
+        for (uint j = 0; j < C; j++) {
+            acc = jac_dbl(acc);
+        }
+        uint mag;
+        bool neg;
+        glv_signed_digit(k, nw - 1u - w, C, mag, neg);
+        if (mag != 0u) {
+            Jac<F> t = tabs[tb + mag - 1u];
+            acc = jac_add(acc, neg ? jac_neg(t) : t);
+        }
+        glv_signed_digit(k + 4u, nw - 1u - w, C, mag, neg);
+        if (mag != 0u) {
+            Jac<F> t = jac_endo(tabs[tb + mag - 1u]);
+            acc = jac_add(acc, (neg != flip) ? jac_neg(t) : t);
+        }
+    }
+
+    if (p.w_hi != nw) {
+        Xyzz<F> held;
+        held.x = acc.x;
+        held.y = acc.y;
+        held.zz = acc.z;
+        f_set_zero(held.zzz);
+        out[at] = held;
+        return;
+    }
+    Xyzz<F> t = xyzz_from_jac(acc);
+    if (p.side != 0u) {
+        out[at] = t;
+        return;
+    }
+    Xyzz<F> u = (p.scaled != 0u) ? out[lo] : in[lo];
+    out[lo] = pt_add(u, t);
+    out[hi] = pt_add(u, pt_neg(t));
+
+    if (p.scaled == 0u && d < groups) {
+        uint lo0 = d << (p.log_span + 1u);
+        uint hi0 = lo0 + p.span;
+        Xyzz<F> u0 = in[lo0];
+        Xyzz<F> t0 = in[hi0];
+        out[lo0] = pt_add(u0, t0);
+        out[hi0] = pt_add(u0, pt_neg(t0));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -401,7 +551,7 @@ inline void fft_product_impl(device const Xyzz<F>* in,
 }
 
 // ---------------------------------------------------------------------------
-// The kernels, three per group per compiled window width.
+// The kernels, four per group per compiled window width.
 //
 // A macro rather than a template, for the reason `CER_LADDER_KERNELS` gives: MSL kernels
 // cannot be templates and the host selects a pipeline by name. `fft.rs` builds the same
@@ -422,6 +572,14 @@ inline void fft_product_impl(device const Xyzz<F>* in,
                                     constant FftParams& p [[buffer(3)]],     \
                                     uint tid [[thread_position_in_grid]]) {  \
         fft_mix_scale_impl<FT, C>(in, out, stw, p, tid);                     \
+    }                                                                        \
+    kernel void fft_cut_##SUF(device const PTT* in [[buffer(0)]],            \
+                              device PTT* out [[buffer(1)]],                 \
+                              device const uint* tw [[buffer(2)]],           \
+                              constant FftCutParams& p [[buffer(3)]],        \
+                              device Jac<FT>* tabs [[buffer(4)]],            \
+                              uint tid [[thread_position_in_grid]]) {        \
+        fft_cut_impl<FT, C>(in, out, tw, p, tabs, tid);                      \
     }                                                                        \
     kernel void fft_product_##SUF(device const PTT* in [[buffer(0)]],        \
                                   device PTT* out [[buffer(1)]],             \

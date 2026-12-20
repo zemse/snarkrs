@@ -91,6 +91,11 @@ const FFT_WINDOW_G2: u32 = 5;
 /// which is how the crossover is swept from the CLI without a rebuild.
 const MIN_BLOCK: usize = 1 << 12;
 
+/// Nanoseconds of ladders one command buffer may hold, by [`FftGroup::LADDER_NS`]. A
+/// batch over it is cut in time ([`FftKernels::dispatch_cut`]) into dispatches of this
+/// much.
+const CUT_NS: usize = 20_000_000;
+
 /// Threads per threadgroup asked for, clamped by [`dispatch_1d`] to what the pipeline
 /// reports. Same preference the ceremony ladders use: the kernel is one long dependent
 /// chain per thread, so occupancy comes from the grid, not the group.
@@ -114,12 +119,36 @@ const _: () = {
     assert!(core::mem::align_of::<FftParams>() == 4);
 };
 
+/// Mirrors `struct FftCutParams` in `shaders/fft.metal`: a dispatch of a pass cut in time.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct FftCutParams {
+    n: u32,
+    span: u32,
+    log_span: u32,
+    tw_shift: u32,
+    gid_off: u32,
+    w_lo: u32,
+    w_hi: u32,
+    side: u32,
+    scaled: u32,
+    tab_off: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FftCutParams>() == 40);
+    assert!(core::mem::align_of::<FftCutParams>() == 4);
+};
+
+/// Bits a magnitude of a twiddle is recoded over: `GLV_RECODE_BITS` in `shaders/fft.metal`,
+/// which a test below greps for.
+const GLV_RECODE_BITS: u32 = 128;
+
 /// One block's pass in a round: what [`FftKernels::run_round`] batches into command
 /// buffers, split across several if the round is bigger than the budget. `third` is the
 /// round's shared twiddle table for a mix pass and the block's own `1/n`-scaled table
-/// for the fused final pass. `ladders_per_thread` is the pass's weight against the
-/// ladder budget: 1 for a mix pass, 2 for the fused one, so a command buffer's duration
-/// does not double where every thread runs two ladders.
+/// for the fused final pass. `ladders_per_thread` is what a thread of the pass costs: 1
+/// for a mix pass, 2 for the fused one and 0 for the first, which multiplies nothing.
 struct Pass<'a> {
     pso: &'a ComputePipelineState,
     src: &'a Buffer,
@@ -153,6 +182,7 @@ struct Block {
 struct FftPipelines {
     mix: Vec<ComputePipelineState>,
     mix_scale: Vec<ComputePipelineState>,
+    cut: Vec<ComputePipelineState>,
 }
 
 /// What the two kernels need to know about a group, so the submission code is written
@@ -171,39 +201,30 @@ trait FftGroup {
 
     /// Names this group in an error, in the spelling [`snarkrs_msm::AccelError`] uses.
     const OP: &'static str;
-    /// Ladder invocations one command buffer may hold, summed across its pieces. See
-    /// [`FftKernels::run_round`].
+    /// Threads one batch of a round may hold, summed across its pieces: the width of a
+    /// command buffer. See [`FftKernels::run_round`].
     ///
-    /// Set by the duration it buys. `GPUStartTime` to `GPUEndTime` on every buffer of a
-    /// `ppot_0080_17.ptau` prepare on this M2 Max gives 0.559 us a G1 ladder and 1.994 us
-    /// a G2 ladder, both flat to within 5% from the 10th to the 90th percentile over the
-    /// buffers carrying at least 32k ladders, so a budget's duration is just the budget
-    /// times its group's rate and that rate is the whole of the difference between the two
-    /// numbers below.
+    /// A batch is as long as its ladders are and is cut in time when that is over
+    /// [`CUT_NS`] ([`FftKernels::dispatch_cut`]), so the width is no longer what keeps a
+    /// buffer short, as it was while a buffer held whole ladders (2^18 G1 and 2^16 G2
+    /// ladders a buffer were 146 and 131 ms on the M2 Max, and macOS killed them). What
+    /// the width costs is the ladder's own latency once a batch, 4 ms over G1 however
+    /// few its threads, and what it takes is the batch's window tables, 1,536 bytes a
+    /// G1 thread and 3,072 a G2 one at a window of 5. One block of 2^18 G1 points or
+    /// 2^16 G2 ones on that device, GPU time of all its buffers:
     ///
-    /// Those are the GLV ladder's rates, 32% and 30% under the ones the pair below was set
-    /// against, which were measured before it. The pair still stands: what a budget costs
-    /// is a function of its THREAD count, per the sweep below, and GLV changed how long a
-    /// thread takes and not how many threads a budget buys. So the same numbers now buy
-    /// shorter command buffers at the same price, which is the direction that helps.
-    ///
-    /// What a budget COSTS, though, does not depend on the group. `G16_METAL_FFT_BUDGET_G1`
-    /// and `_G2` swept one at a time over `ppot_0080_17.ptau`, each column that group's own
-    /// GPU-busy total against the same total at a budget loose enough not to bind there at
-    /// all (2^18 for G1, 2^17 for G2), medians of 3 round-robin:
-    ///
-    /// | budget | G1 | G2 |
+    /// | width | G1 2^18, ms | G2 2^16, ms |
     /// |---|---:|---:|
-    /// | 2^16 | +5.6% | +4.7% |
-    /// | 2^15 | +17.8% | +16.8% |
-    /// | 2^14 | +34.4% | +36.2% |
+    /// | whole ladders, 2^17 and 2^15 | 1,280 | 1,284 |
+    /// | cut, 2^17 and 2^15 | 1,258 | 1,074 |
+    /// | cut, G2 3 * 2^12 | | 1,117 |
     ///
-    /// The two columns agree because the loss is the ramp and drain of a dispatch that no
-    /// longer fills the device, which follows the thread count, and `ladders_per_thread` is
-    /// 1 or 2 in either group. So the price of a budget is its own value, not the group's,
-    /// and the 4:1 ratio the two constants keep buys equal duration per buffer at very
-    /// unequal cost: nearly all of what the shipped pair costs is G2's.
+    /// and three G1 blocks of 2^17 side by side 1,843 ms at 2^16, 1,794 at 2^17 and
+    /// 1,746 at 2^18, whose tables are 400 MB.
     const BUDGET: usize;
+    /// Nanoseconds of the device a ladder of this group takes in a dispatch wide enough
+    /// to fill it, for [`CUT_NS`].
+    const LADDER_NS: usize;
     /// Bytes one packed point takes, for the ping-pong scratch allocation.
     const SCRATCH: usize;
     /// Products a command buffer of [`ProductKernels`] may hold: about 30 ms of either
@@ -232,12 +253,9 @@ impl FftGroup for FftG1 {
     type Cfg = snarkrs_field::g1::Config;
 
     const OP: &'static str = "G1";
-    // 2^19 ladders was 428 ms a command buffer. Measured at power 19, where a 2^20-point
-    // block is the first to reach it: 132 buffers, 208 ms median, 422 ms at the top. 2^18
-    // caps the top at 216 ms, which is the median it already had, for +0.4% of G1's
-    // GPU-busy time there. Those are the pre-GLV ladder's; on this one 2^18 measured 74 ms
-    // median and 148 ms at the top over the 52 G1 buffers of a power-17 run.
-    const BUDGET: usize = 1 << 18;
+    // Tables of 201 MB.
+    const BUDGET: usize = 1 << 17;
+    const LADDER_NS: usize = 560;
     const SCRATCH: usize = core::mem::size_of::<PackedXyzzG1>();
     const PRODUCTS: usize = 3 << 14;
     const INDEX: usize = 0;
@@ -284,16 +302,9 @@ impl FftGroup for FftG2 {
     type Cfg = snarkrs_field::g2::Config;
 
     const OP: &'static str = "G2";
-    // A quarter of G1's, because a G2 ladder is 3.5 times a G1 one and the two are meant to
-    // produce the same buffer; see `FftG1::BUDGET`. 2^17 was 350 ms median and 390 ms at
-    // the top at power 19, and that is the size macOS objects to: at power 17 on a machine
-    // also driving a display it lost 5 of 6 runs to `ImpactingInteractivity` after all four
-    // attempts, where every budget at or below 2^16 finished 24 of 24 in the same window.
-    // 2^16 is 179 ms median, 210 ms at the top, for +3.7% of G2's GPU-busy time. Those are
-    // the pre-GLV ladder's too; on this one 2^16 measured 129 ms median and 141 ms at the
-    // top over the 33 G2 buffers of a power-17 run, and the 3.5x ratio that sets the pair
-    // is unchanged at 3.57.
-    const BUDGET: usize = 1 << 16;
+    // Tables of 101 MB.
+    const BUDGET: usize = 1 << 15;
+    const LADDER_NS: usize = 2200;
     const SCRATCH: usize = core::mem::size_of::<PackedXyzzG2>();
     const PRODUCTS: usize = 3 << 12;
     const INDEX: usize = 1;
@@ -353,6 +364,13 @@ pub struct FftKernels {
     min_block: usize,
     budget_g1: Option<usize>,
     budget_g2: Option<usize>,
+    /// Nanoseconds of ladders a command buffer may hold. See [`CUT_NS`].
+    cut_ns: usize,
+    /// Runs every piece with a ladder is cut into, for the tests.
+    runs: Option<usize>,
+    /// A group's window tables for a batch cut in time, one for each caller that has a
+    /// batch in flight, the idle ones kept.
+    tabs: [Mutex<Vec<Buffer>>; 2],
 }
 
 impl FftKernels {
@@ -379,11 +397,17 @@ impl FftKernels {
         let group = |g: &str| -> Result<FftPipelines, ProveError> {
             let mut mix = Vec::with_capacity(CER_WINDOWS.len());
             let mut mix_scale = Vec::with_capacity(CER_WINDOWS.len());
+            let mut cut = Vec::with_capacity(CER_WINDOWS.len());
             for c in CER_WINDOWS {
                 mix.push(pso(&format!("fft_mix_{g}_c{c}"))?);
                 mix_scale.push(pso(&format!("fft_mix_scale_{g}_c{c}"))?);
+                cut.push(pso(&format!("fft_cut_{g}_c{c}"))?);
             }
-            Ok(FftPipelines { mix, mix_scale })
+            Ok(FftPipelines {
+                mix,
+                mix_scale,
+                cut,
+            })
         };
 
         let g1 = group("g1")?;
@@ -401,6 +425,11 @@ impl FftKernels {
             min_block: env_min_block(),
             budget_g1: env_budget("G16_METAL_FFT_BUDGET_G1"),
             budget_g2: env_budget("G16_METAL_FFT_BUDGET_G2"),
+            cut_ns: env_usize("G16_METAL_FFT_CUT_MS")
+                .map_or(CUT_NS, |ms| ms.saturating_mul(1_000_000))
+                .max(1),
+            runs: None,
+            tabs: Default::default(),
         })
     }
 
@@ -423,16 +452,24 @@ impl FftKernels {
         self
     }
 
-    /// Overrides `FftGroup::BUDGET`, the ladders one command buffer may hold.
+    /// Overrides `FftGroup::BUDGET`, the threads one batch may hold.
     ///
     /// Both groups at once, which is what a test wants and a sweep does not; a sweep uses
     /// the two `env_budget` variables. The tests set it small because the shipped budget
-    /// is 2^18 ladders on G1, so a block big enough to split a pass across command buffers
-    /// on its own is a block too big to put in a unit test, and the `gid_off` arithmetic
-    /// would go untested at every size the suite can afford to run.
-    pub fn with_budget(mut self, ladders: usize) -> Self {
-        self.budget_g1 = Some(ladders.max(1));
-        self.budget_g2 = Some(ladders.max(1));
+    /// is 2^17 threads on G1, so a block big enough to split a pass across batches on its
+    /// own is a block too big to put in a unit test, and the `gid_off` arithmetic would
+    /// go untested at every size the suite can afford to run.
+    pub fn with_budget(mut self, threads: usize) -> Self {
+        self.budget_g1 = Some(threads.max(1));
+        self.budget_g2 = Some(threads.max(1));
+        self
+    }
+
+    /// Every piece with a ladder cut in time into `runs` dispatches of its windows (as
+    /// many as there are windows at most), whatever its size: the shipped cut is by a
+    /// piece's duration, which no block a unit test can afford reaches.
+    pub fn with_runs(mut self, runs: usize) -> Self {
+        self.runs = Some(runs.max(1));
         self
     }
 
@@ -639,7 +676,7 @@ impl FftKernels {
                                     gid_off: 0,
                                 },
                                 threads,
-                                ladders_per_thread: 1,
+                                ladders_per_thread: usize::from(exp != 1),
                                 root: primitive_root(exp),
                                 scale: None,
                             }
@@ -710,13 +747,15 @@ impl FftKernels {
     /// overwritten the first one's input; one pass each of several blocks is, because the
     /// pairs are disjoint.
     ///
-    /// [`FftGroup::BUDGET`] splits a round into command buffers of at most that many
-    /// summed ladders, a fused piece counting two a thread, a pass bigger than the
-    /// budget splitting on `gid_off`. Smaller buffers do not avoid the kill, so that is a
-    /// throughput and blast-radius knob rather than a safety one: what it decides is how
-    /// much work one kill throws away, against a floor with a measured reason. At 1,024
-    /// ladders a command buffer a 2^19-point G2 block takes 138 s against 16.6 s, because a
-    /// dispatch that small does not fill the device.
+    /// [`FftGroup::BUDGET`] splits a round into batches of at most that many threads,
+    /// equal ones, a pass bigger than a batch splitting on `gid_off`. A batch whose
+    /// ladders are under [`CUT_NS`] is one command buffer; a longer one is cut in time
+    /// ([`Self::dispatch_cut`]), since the buffers of whole ladders this used to submit,
+    /// 125 ms at the median and 250 at most in a power-17 prepare, were the ones macOS
+    /// killed: 22 times in 10 such prepares on this M2 Max with a video wallpaper on its
+    /// display, and not once in 20 at 18 ms. Narrow buffers are not the way to short
+    /// ones: at 1,024 ladders a command buffer a 2^19-point G2 block takes 138 s against
+    /// 16.6 s, because a dispatch that small does not fill the device.
     ///
     /// Every commit checks both status and a completion seal. A faulted buffer that went
     /// unnoticed would leave the previous pass's points in a `dst`, which is a wrong
@@ -725,27 +764,20 @@ impl FftKernels {
         let budget = G::budget(self).unwrap_or(G::BUDGET);
         let mut batch: Vec<(&Pass, FftParams, usize)> = Vec::new();
         let mut used = 0usize;
+        // A round over the budget goes in equal batches, so none is a narrow one left
+        // over.
+        let all: usize = round.iter().map(|pass| pass.threads).sum();
+        let budget = all.div_ceil(all.div_ceil(budget).max(1)).max(1);
         for pass in round {
             let mut done = 0usize;
             while done < pass.threads {
-                // Room in threads at this pass's weight, so a fused piece spends the
-                // budget twice as fast as a mix piece and a command buffer's duration
-                // stays flat across the mixture.
-                let take = ((budget - used) / pass.ladders_per_thread).min(pass.threads - done);
-                if take == 0 && !batch.is_empty() {
-                    self.dispatch_with_retry::<G>(&batch, curve_b)?;
-                    batch.clear();
-                    used = 0;
-                    continue;
-                }
-                // Floored at 1 so a test budget below one fused thread still advances.
-                let take = take.max(1);
+                let take = (budget - used).min(pass.threads - done);
                 let p = FftParams {
                     gid_off: done as u32,
                     ..pass.params
                 };
                 batch.push((pass, p, take));
-                used += take * pass.ladders_per_thread;
+                used += take;
                 done += take;
                 if used >= budget {
                     self.dispatch_with_retry::<G>(&batch, curve_b)?;
@@ -769,6 +801,24 @@ impl FftKernels {
         batch: &[(&Pass, FftParams, usize)],
         curve_b: G::Raw,
     ) -> Result<(), ProveError> {
+        // What the batch is in ladders, and the threads that run one.
+        let ladders: usize = (batch.iter())
+            .map(|(pass, _, threads)| threads * pass.ladders_per_thread)
+            .sum();
+        let wide: usize = (batch.iter())
+            .filter(|(pass, _, _)| pass.ladders_per_thread != 0)
+            .map(|(_, _, threads)| *threads)
+            .sum();
+        let runs = match self.runs {
+            Some(runs) if wide != 0 => runs,
+            None if ladders * G::LADDER_NS > self.cut_ns => {
+                (ladders * G::LADDER_NS).div_ceil(self.cut_ns)
+            }
+            _ => 0,
+        };
+        if runs != 0 {
+            return autoreleasepool(|_| self.dispatch_cut::<G>(batch, runs, wide, curve_b));
+        }
         let outputs: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = batch
             .iter()
             .map(|(pass, _, _)| NonNull::from(ProtocolObject::from_ref(&**pass.dst)))
@@ -809,6 +859,134 @@ impl FftKernels {
         })
     }
 
+    /// [`Self::dispatch_with_retry`] for a batch too long for one command buffer: its
+    /// ladders cut in time (`fft_cut_impl`), `runs` dispatches of a ladder's windows from
+    /// the top down, every thread of the batch in each and a command buffer a dispatch,
+    /// all committed at once and waited on in order. A fused piece runs its two ladders
+    /// one after the other, each in half the dispatches (so there are two at least with
+    /// one in the batch); a piece with no ladder goes whole in the first. `wide` is the
+    /// threads with a ladder.
+    ///
+    /// The retry is of the batch from its top dispatch: a later one adds to the sums the
+    /// one before left in the destinations, so it cannot be run twice.
+    fn dispatch_cut<G: FftGroup>(
+        &self,
+        batch: &[(&Pass, FftParams, usize)],
+        runs: usize,
+        wide: usize,
+        curve_b: G::Raw,
+    ) -> Result<(), ProveError> {
+        let c = G::window(self);
+        let cut = &G::pipelines(self).cut[window_index(c)];
+        let fused = batch.iter().any(|(pass, _, _)| pass.scale.is_some());
+        let whole = window_runs(c, runs.max(1 + usize::from(fused)));
+        let runs = whole.len() - 1;
+        // A fused piece's `[s] lo` in the first `first` dispatches, then its
+        // `[s w^j] hi`.
+        let first = runs.div_ceil(2);
+        let halves = [window_runs(c, runs - first), window_runs(c, first)];
+
+        // A Jacobian point is three of an XYZZ one's four coordinates.
+        let need = crate::alloc::bytes(&[wide, 1 << (c - 1), G::SCRATCH / 4 * 3])?;
+        let idle = || {
+            self.tabs[G::INDEX]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        };
+        let kept = {
+            let mut idle = idle();
+            let at = idle.iter().position(|t| t.length() >= need);
+            at.map(|at| idle.swap_remove(at)).or_else(|| idle.pop())
+        };
+        // The largest one too small is dropped for one that has the room.
+        let tab = match kept {
+            Some(tab) if tab.length() >= need => tab,
+            _ => crate::alloc::shared(&self.device, need)?,
+        };
+
+        let outputs: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = batch
+            .iter()
+            .map(|(pass, _, _)| NonNull::from(ProtocolObject::from_ref(&**pass.dst)))
+            .chain([NonNull::from(ProtocolObject::from_ref(&*tab))])
+            .collect();
+        let ran = crate::cb::with_retry(&self.queue, |queue| {
+            let mut waits = Vec::with_capacity(runs);
+            for run in 0..runs {
+                let cb = crate::cb::command_buffer(queue);
+                let enc = mtl::encoder_with(&cb, MTLDispatchType::Concurrent);
+                let mut tab_off = 0usize;
+                for (pass, p, threads) in batch {
+                    if pass.ladders_per_thread == 0 {
+                        if run == 0 {
+                            enc.setComputePipelineState(pass.pso);
+                            mtl::set_buffer(&enc, 0, pass.src, 0);
+                            mtl::set_buffer(&enc, 1, pass.dst, 0);
+                            mtl::set_buffer(&enc, 2, pass.third, 0);
+                            set_params(&enc, 3, p);
+                            dispatch_1d(&enc, pass.pso, *threads, THREADGROUP);
+                        }
+                        continue;
+                    }
+                    let at = tab_off;
+                    tab_off += threads;
+                    let (side, w) = match pass.scale {
+                        None => (0, &whole[run..]),
+                        Some(_) if run < first => (1, &halves[1][run..]),
+                        Some(_) => (0, &halves[0][run - first..]),
+                    };
+                    let cp = FftCutParams {
+                        n: p.n,
+                        span: p.span,
+                        log_span: p.log_span,
+                        tw_shift: p.tw_shift,
+                        gid_off: p.gid_off,
+                        w_lo: w[0],
+                        w_hi: w[1],
+                        side,
+                        scaled: u32::from(pass.scale.is_some()),
+                        tab_off: at as u32,
+                    };
+                    enc.setComputePipelineState(cut);
+                    mtl::set_buffer(&enc, 0, pass.src, 0);
+                    mtl::set_buffer(&enc, 1, pass.dst, 0);
+                    mtl::set_buffer(&enc, 2, pass.third, 0);
+                    set_params(&enc, 3, &cp);
+                    mtl::set_buffer(&enc, 4, &tab, 0);
+                    dispatch_1d(&enc, cut, *threads, THREADGROUP);
+                }
+                // SAFETY: `outputs` holds `outputs.len()` buffers, which `batch` and
+                // `tab` keep alive.
+                unsafe {
+                    enc.memoryBarrierWithResources_count(
+                        NonNull::from(outputs.as_slice()).cast(),
+                        outputs.len(),
+                    )
+                };
+                let token = self.seal.encode(&enc);
+                enc.endEncoding();
+                cb.commit();
+                waits.push((cb, token));
+            }
+            // Every buffer is waited on whatever the ones before it said, so none of a
+            // failed attempt is still writing when the next one encodes.
+            let mut ran = Ok(());
+            for (cb, token) in &waits {
+                let waited = self.seal.wait(cb, *token, GROUP_IFFT);
+                if ran.is_ok() {
+                    ran = waited;
+                }
+            }
+            ran?;
+            crate::cb::stored(batch[0].0.dst);
+            for (pass, p, take) in batch {
+                probe::<G>(pass, p, *take, curve_b)?;
+            }
+            Ok(())
+        });
+        idle().push(tab);
+        ran
+    }
+
     fn scratch(&self, factors: &[usize]) -> Result<Buffer, ProveError> {
         crate::alloc::shared(&self.device, crate::alloc::bytes(factors)?.max(1))
     }
@@ -816,6 +994,28 @@ impl FftKernels {
     fn buffer<T: Packed>(&self, items: &[T]) -> Result<Buffer, ProveError> {
         crate::enc::buffer(&self.device, items)
     }
+}
+
+/// The windows each of `runs` dispatches of a ladder cut in time takes at window `c`, as
+/// `runs + 1` bounds from 0 to the window count: equal shares of the ladder's work, the
+/// first dispatch's with the table in it, a window at least each, so `runs` is at most
+/// the windows there are.
+fn window_runs(c: u32, runs: usize) -> Vec<u32> {
+    let nw = GLV_RECODE_BITS.div_ceil(c) as usize;
+    let runs = runs.clamp(1, nw);
+    // The table's `2^(c-1) - 1` point operations in windows: one is `c` doublings of 7
+    // multiplies and two additions of 16, a table entry 12 or so.
+    let table = (((1usize << (c - 1)) - 1) * 12).div_ceil(7 * c as usize + 32);
+    (0..=runs)
+        .map(|i| match i {
+            0 => 0,
+            i if i == runs => nw as u32,
+            i => (i * (nw + table))
+                .div_ceil(runs)
+                .saturating_sub(table)
+                .clamp(i, nw - (runs - i)) as u32,
+        })
+        .collect()
 }
 
 const GROUP_IFFT: &str = "ceremony group inverse fft";
@@ -1721,7 +1921,7 @@ mod tests {
     }
 
     /// The `gid_off` split, which no block a unit test can afford to run would reach on
-    /// its own: the shipped budget is 2^18 ladders and the largest block here is 2^12
+    /// its own: the shipped budget is 2^17 threads and the largest block here is 2^12
     /// points, so without [`FftKernels::with_budget`] every pass fits in one command
     /// buffer and the offset is always zero.
     ///
@@ -1748,6 +1948,175 @@ mod tests {
             k.ifft_g1(&mut got).expect("ifft_g1");
             assert!(same_g1(&got, &want), "budget {budget} disagrees");
         }
+    }
+
+    /// Every way [`window_runs`] cuts a ladder covers each window once, in order, a
+    /// window at least a dispatch.
+    #[test]
+    fn window_runs_cover_every_window_once() {
+        for c in CER_WINDOWS {
+            let nw = GLV_RECODE_BITS.div_ceil(c);
+            for runs in 1..=nw as usize + 3 {
+                let bounds = window_runs(c, runs);
+                assert_eq!(bounds.len(), runs.min(nw as usize) + 1, "c={c} runs={runs}");
+                assert_eq!((bounds[0], *bounds.last().unwrap()), (0, nw));
+                assert!(bounds.windows(2).all(|w| w[0] < w[1]), "{bounds:?}");
+            }
+        }
+    }
+
+    /// A pass cut in time (`fft_cut_impl`, [`FftKernels::dispatch_cut`]) against the CPU,
+    /// which no block a unit test can afford reaches on its own: both groups, blocks of
+    /// 1 to 2^9 points side by side with points at infinity among them (the first of each
+    /// and every fourth), so a batch holds a pass with no ladder, mix passes and a fused
+    /// one; cut into one dispatch (the whole ladder through the cut kernel), two, three,
+    /// five and a window each; and under budgets that put a block's pass in a batch, split
+    /// it across several and leave a thread a batch.
+    #[test]
+    fn a_pass_cut_in_time_matches_the_cpu() {
+        let Some(_) = kernels() else { return };
+        let device = mtl::system_default().expect("device");
+        let sizes_g1 = [1usize, 2, 4, 8, 64, 512];
+        let sizes_g2 = [1usize, 2, 4, 16, 128];
+        let base_g1: Vec<_> = (sizes_g1.iter())
+            .map(|&n| block_g1(0x5eed_6000 + n as u64, n))
+            .collect();
+        let base_g2: Vec<_> = (sizes_g2.iter())
+            .map(|&n| block_g2(0x5eed_6100 + n as u64, n))
+            .collect();
+        let mut want_g1 = base_g1.clone();
+        let mut want_g2 = base_g2.clone();
+        for b in &mut want_g1 {
+            CpuGroupFft.ifft_g1(b).expect("cpu ifft_g1");
+        }
+        for b in &mut want_g2 {
+            CpuGroupFft.ifft_g2(b).expect("cpu ifft_g2");
+        }
+        for (runs, budget) in [
+            (1usize, None),
+            (2, None),
+            (3, Some(100usize)),
+            (5, Some(7)),
+            (usize::MAX, None),
+            (2, Some(1)),
+        ] {
+            let mut k = FftKernels::with_device(device.clone())
+                .expect("fft kernels")
+                .with_min_block(1)
+                .with_runs(runs);
+            if let Some(budget) = budget {
+                k = k.with_budget(budget);
+            }
+            let mut got = base_g1.clone();
+            k.ifft_g1_many(&mut got.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>())
+                .expect("ifft_g1_many");
+            for (g, w) in got.iter().zip(&want_g1) {
+                assert!(same_g1(g, w), "G1 2^{} at {runs} runs", g.len().ilog2());
+            }
+            // A buffer a butterfly of G2 is a long test and adds nothing to G1's.
+            if budget == Some(1) {
+                continue;
+            }
+            let mut got = base_g2.clone();
+            k.ifft_g2_many(&mut got.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>())
+                .expect("ifft_g2_many");
+            for (g, w) in got.iter().zip(&want_g2) {
+                assert!(same_g2(g, w), "G2 2^{} at {runs} runs", g.len().ilog2());
+            }
+        }
+        // Every compiled window's cut kernel, each with its own window count.
+        for c in CER_WINDOWS {
+            let mut k = FftKernels::with_device(device.clone())
+                .expect("fft kernels")
+                .with_runs(3);
+            k.window_g1 = c;
+            k.window_g2 = c;
+            let (mut got_g1, mut got_g2) = (base_g1[5].clone(), base_g2[4].clone());
+            k.ifft_g1(&mut got_g1).expect("ifft_g1");
+            k.ifft_g2(&mut got_g2).expect("ifft_g2");
+            assert!(same_g1(&got_g1, &want_g1[5]), "G1 disagrees at c={c}");
+            assert!(same_g2(&got_g2, &want_g2[4]), "G2 disagrees at c={c}");
+        }
+    }
+
+    /// A batch cut in time is run again from its top dispatch when any of its command
+    /// buffers is refused, comes back without its token or has a dispatch dropped, and
+    /// when a store under a good token is wrong: a later dispatch adds to what the one
+    /// before left, so nothing less than the batch can be repeated. Refused every time,
+    /// the call fails and the caller's points are as they were.
+    #[test]
+    fn a_cut_batch_is_run_again_from_its_top() {
+        use crate::cb::inject::{self, Fault, Rest};
+        let Some(k) = kernels() else { return };
+        let k = k.with_min_block(1).with_runs(3);
+        let base: Vec<Vec<_>> = [4usize, 8, 32]
+            .into_iter()
+            .map(|n| dense_g1(0x5eed_6200 + n as u64, n))
+            .collect();
+        let mut want = base.clone();
+        for block in &mut want {
+            CpuGroupFft.ifft_g1(block).unwrap();
+        }
+        let run = |got: &mut Vec<Vec<Xyzz<RawFq>>>| {
+            k.ifft_g1_many(&mut got.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>())
+        };
+        let same = |got: &[Vec<Xyzz<RawFq>>], want: &[Vec<Xyzz<RawFq>>]| {
+            got.iter().zip(want).all(|(g, w)| same_g1(g, w))
+        };
+        inject::arm(None);
+        let mut got = base.clone();
+        run(&mut got).unwrap();
+        assert!(same(&got, &want));
+        let (calls, dispatches) = (inject::calls(), inject::dispatches());
+        // Five rounds, the first with one batch of one buffer (a fused pass alone takes
+        // two) and the rest with three each.
+        assert!(calls >= 13, "{calls} waits");
+        for fault in [
+            Fault::Status,
+            Fault::Ignored,
+            Fault::Stale,
+            Fault::MissingToken,
+            Fault::WrongStore,
+        ] {
+            for at in 0..calls {
+                inject::arm_with(Some((at, fault)), false);
+                let mut got = base.clone();
+                run(&mut got).unwrap();
+                // A token goes missing at its encode, by the waits made before it, and a
+                // batch encodes all of its buffers before it waits on one: only its
+                // first's can. The dropped dispatches below take the token of the others.
+                let fired = inject::fired();
+                assert!(
+                    fired || fault == Fault::MissingToken,
+                    "wait {at}, {fault:?}"
+                );
+                assert!(
+                    !fired || inject::calls() > calls,
+                    "wait {at}, {fault:?}: no retry"
+                );
+                assert!(same(&got, &want), "wait {at}, {fault:?}");
+                inject::arm(None);
+            }
+        }
+        for rest in [Rest::Buffer, Rest::Attempt] {
+            for at in 0..dispatches {
+                inject::arm_cut(at, rest);
+                let mut got = base.clone();
+                run(&mut got).unwrap();
+                assert!(inject::fired(), "dispatch {at}, {rest:?}");
+                assert!(inject::calls() > calls, "dispatch {at}, {rest:?}: no retry");
+                assert!(same(&got, &want), "dispatch {at}, {rest:?}");
+                inject::arm(None);
+            }
+        }
+        inject::arm_with(Some((0, Fault::Status)), true);
+        let mut got = base.clone();
+        assert!(matches!(run(&mut got), Err(ProveError::Device { .. })));
+        assert!(same(&got, &base), "a failed call wrote its points");
+        inject::arm(None);
+        let mut got = base.clone();
+        run(&mut got).unwrap();
+        assert!(same(&got, &want));
     }
 
     /// A block that is not a power of two, and one past the two-adic subgroup, are refused

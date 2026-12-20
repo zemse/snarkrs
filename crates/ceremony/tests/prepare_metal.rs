@@ -183,6 +183,24 @@ fn prepare_is_byte_identical_across_backends() {
     }
 }
 
+/// Every pass with a ladder cut in time into three dispatches, a buffer each, on files
+/// whose own passes are far too short to be: both sides of the queue, the device from a
+/// two-point block up with its passes in one batch and in several.
+#[test]
+fn a_prepare_cut_in_time_is_byte_identical() {
+    let dir = tmp_dir("cut");
+    let inputs = inputs(&dir);
+    for (budget, label) in [(None, "cut"), (Some(300), "cut and split")] {
+        let Some(fft) = metal(Some(1), budget) else {
+            return;
+        };
+        let fft = fft.with_runs(3);
+        for (name, ptau) in inputs.iter().filter(|(name, _)| name != "local_13") {
+            compare(&dir, name, label, ptau, &fft);
+        }
+    }
+}
+
 /// The out-of-core transform with its sub-transforms on the device: a limit of 64 KiB
 /// spills every block from 2^8 of a power-10 file, whose columns and rows of 2^4 to 2^6
 /// reach the device at `min_block` 1, and the bytes must be the CPU's in-RAM ones.
