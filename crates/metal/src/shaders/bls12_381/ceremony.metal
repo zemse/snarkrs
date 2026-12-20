@@ -36,7 +36,7 @@ struct BlsCerParams {
     uint scaled;    // whether a pass multiplies `lo` too, by scalars[tw_off + span]
     uint hi;        // a product's windows in this dispatch, [lo, hi)
     uint lo;
-    uint pad;
+    uint side;      // which product of a pass's butterfly: 0 w_t hi, 1 s lo
 };
 
 static_assert(sizeof(BlsCerParams) == 32, "BlsCerParams must match ceremony::CerParams");
@@ -176,15 +176,6 @@ inline BlsG2Xyzz bcer_windows(thread const BlsG2Xyzz* tab, BlsG2Xyzz acc, thread
 
 inline uint bcer_window_count(BlsG2Xyzz) { return BLS_CER_WINDOWS_G2; }
 
-// k P, either group.
-template <typename X>
-inline X bcer_mul(X p, thread const uint* k, constant BlsCerConsts& cc)
-{
-    X tab[BLS_CER_TABLE];
-    bcer_table(p, tab);
-    return bcer_windows(tab, bcer_zero(p), k, cc, bcer_window_count(p), 0u);
-}
-
 inline void bcer_load_k(device const uint* scalars, uint i, thread uint* k)
 {
     for (uint t = 0u; t < 8u; t++) {
@@ -259,11 +250,21 @@ kernel void bls_cer_mul_g2(
 //
 // with w_t's split at scalars[tw_off + t] (the pass's root to the t, times s on a scaled
 // pass) and, on a scaled pass, s's split at scalars[tw_off + span]. A split of 1 (k1 = 1,
-// k2 = 0) multiplies nothing. Each product goes through the one inlined `bcer_mul`, and
-// both outputs through one addition.
+// k2 = 0) multiplies nothing.
+//
+// A dispatch is windows [lo, hi) of one of the two products, every butterfly of a piece
+// in it, as `bcer_mul_affine` cuts a product in time: side 0 is w_t hi and side 1, which a
+// scaled pass runs first, s lo. Between two dispatches the sum so far is in `dst` at the
+// place of the product's point, which no other butterfly reads or writes, and thread
+// gid's table in `tabs`. The dispatch that ends side 1 leaves s lo there; the one that
+// ends side 0 writes the butterfly, its lo from `dst` on a scaled pass and from `src`
+// otherwise. The top dispatch of a side reads `src` alone, so a pass is re-runnable from
+// its start. Each product goes through the one inlined `bcer_table` and `bcer_windows`,
+// and both outputs through one addition.
 template <typename X>
 inline void bcer_pass(device const X* src, device X* dst, device const uint* scalars,
-                      constant BlsCerParams& p, constant BlsCerConsts& cc, uint gid)
+                      device X* tabs, constant BlsCerParams& p, constant BlsCerConsts& cc,
+                      uint gid)
 {
     if (gid >= p.n) {
         return;
@@ -272,25 +273,47 @@ inline void bcer_pass(device const X* src, device X* dst, device const uint* sca
     uint t = j & (p.span - 1u);
     uint lo_i = ((j - t) << 1u) + t;
     uint hi_i = lo_i + p.span;
-    X lo = src[lo_i];
-    X v = src[hi_i];
-    uint products = p.scaled != 0u ? 2u : 1u;
-    for (uint r = 0u; r < products; r++) {
-        uint k[8];
-        bcer_load_k(scalars, p.tw_off + (r == 0u ? t : p.span), k);
-        bool one = k[0] == 1u;
-        for (uint i = 1u; i < 8u; i++) {
-            one = one && k[i] == 0u;
+    bool second = p.side != 0u;
+    uint at = second ? lo_i : hi_i;
+    uint k[8];
+    bcer_load_k(scalars, p.tw_off + (second ? p.span : t), k);
+    bool one = k[0] == 1u;
+    for (uint i = 1u; i < 8u; i++) {
+        one = one && k[i] == 0u;
+    }
+    X v;
+    if (one) {
+        if (p.lo != 0u) {
+            return;
         }
-        if (!one) {
-            X m = bcer_mul(r == 0u ? v : lo, k, cc);
-            if (r == 0u) {
-                v = m;
-            } else {
-                lo = m;
+        v = src[at];
+    } else {
+        X tab[BLS_CER_TABLE];
+        X acc = bcer_zero(X());
+        if (p.hi == bcer_window_count(acc)) {
+            bcer_table(src[at], tab);
+            if (p.lo != 0u) {
+                for (uint i = 0u; i < BLS_CER_TABLE; i++) {
+                    tabs[BLS_CER_TABLE * gid + i] = tab[i];
+                }
             }
+        } else {
+            for (uint i = 0u; i < BLS_CER_TABLE; i++) {
+                tab[i] = tabs[BLS_CER_TABLE * gid + i];
+            }
+            acc = dst[at];
+        }
+        v = bcer_windows(tab, acc, k, cc, p.hi, p.lo);
+        if (p.lo != 0u) {
+            dst[at] = v;
+            return;
         }
     }
+    if (second) {
+        dst[at] = v;
+        return;
+    }
+    X lo = p.scaled != 0u ? dst[lo_i] : src[lo_i];
     for (uint r = 0u; r < 2u; r++) {
         dst[r == 0u ? lo_i : hi_i] = bcer_add(lo, r == 0u ? v : bcer_neg(v));
     }
@@ -302,9 +325,10 @@ kernel void bls_cer_pass_g1(
     device BlsG1Xyzz*       dst      [[buffer(2)]],
     constant BlsCerParams&  p        [[buffer(3)]],
     constant BlsCerConsts& cc     [[buffer(4)]],
+    device BlsG1Xyzz*       tabs     [[buffer(5)]],
     uint gid [[thread_position_in_grid]])
 {
-    bcer_pass(src, dst, scalars, p, cc, gid);
+    bcer_pass(src, dst, scalars, tabs, p, cc, gid);
 }
 
 kernel void bls_cer_pass_g2(
@@ -313,9 +337,10 @@ kernel void bls_cer_pass_g2(
     device BlsG2Xyzz*       dst      [[buffer(2)]],
     constant BlsCerParams&  p        [[buffer(3)]],
     constant BlsCerConsts& cc     [[buffer(4)]],
+    device BlsG2Xyzz*       tabs     [[buffer(5)]],
     uint gid [[thread_position_in_grid]])
 {
-    bcer_pass(src, dst, scalars, p, cc, gid);
+    bcer_pass(src, dst, scalars, tabs, p, cc, gid);
 }
 
 #endif // G16_BLS_CEREMONY_METAL

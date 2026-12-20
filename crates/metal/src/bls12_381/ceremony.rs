@@ -15,7 +15,8 @@
 //! starts from inputs no kernel writes ([`crate::cb::with_retry`]). A piece of more products
 //! than that is cut in time ([`cuts`]): every thread of it in each buffer, for a run of
 //! the product's windows. The inverse FFT ping-pongs between two buffers, a pass an
-//! attempt, so a killed pass is re-run from its input.
+//! attempt, so a killed pass is re-run from its input; a pass's products are cut in time
+//! the same way, a piece of its butterflies at a time.
 //!
 //! A key scale's points and a batch's slot sums go to both sides at once ([`Sides`]), as
 //! the secret key scale's do: the CPU's ladders take runs from the front and the device
@@ -120,7 +121,8 @@ struct CerParams {
     /// A product's windows in this dispatch, `lo..hi`.
     hi: u32,
     lo: u32,
-    pad: u32,
+    /// Which product of a pass's butterfly: 0 the twiddle's, 1 the scale's.
+    side: u32,
 }
 const _: () = assert!(core::mem::size_of::<CerParams>() == 32);
 
@@ -532,6 +534,22 @@ impl BlsMetalCeremony {
         &self,
         points: &[ark_ec::short_weierstrass::Affine<G>],
     ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G>>, ProveError> {
+        let per = budget::<G>();
+        self.lagrange_with(points, (per, per * PIECE_BUDGETS))
+    }
+
+    /// [`Self::lagrange`] with a command buffer of `per` products of work and a piece of
+    /// `wide` butterflies at most. A pass goes a piece at a time, a piece's products cut
+    /// in time as [`Self::products`] cuts them: every butterfly of the piece in each
+    /// dispatch for a run of windows, a command buffer a dispatch, the sum so far in the
+    /// pass's output between two and the tables in one of [`Kernels::tabs`]. The scaled
+    /// pass runs its two products one after the other, `s lo` first. A pass is an attempt:
+    /// the top dispatch of a product reads the pass's input alone.
+    fn lagrange_with<G: CerGroup>(
+        &self,
+        points: &[ark_ec::short_weierstrass::Affine<G>],
+        (per, wide): (usize, usize),
+    ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G>>, ProveError> {
         let n = points.len();
         if !n.is_power_of_two() {
             return Err(bad(format!("a group FFT block of {n} points")));
@@ -571,42 +589,63 @@ impl BlsMetalCeremony {
             });
         }
         let butterflies = n / 2;
-        let per = budget::<G>();
-        for e in 1..=bits {
+        let wide = wide.clamp(1, butterflies);
+        let tab = match cuts::<G>(wide, per).len() {
+            1 => None,
+            _ => Some(self.table::<G>(k, wide)?),
+        };
+        let ran = (1..=bits).try_for_each(|e| {
             let (src, dst) = (&bufs[(e as usize - 1) % 2], &bufs[e as usize % 2]);
             let half = 1usize << (e - 1);
             let scaled = e == bits;
-            // A scaled butterfly is two products.
-            let per = if scaled { (per / 2).max(1) } else { per };
+            // A scaled butterfly is two products: `s lo` first, then `w hi` onto it.
+            let sides: &[u32] = if scaled { &[1, 0] } else { &[0] };
             autoreleasepool(|_| {
                 crate::cb::with_retry(&self.queue, |queue| {
                     let mut sub = Submit::new(queue, &k.seal);
                     let mut first = 0;
                     while first < butterflies {
-                        let len = per.min(butterflies - first);
-                        let enc = sub.enc("bls ceremony group fft pass");
-                        enc.setComputePipelineState(&k.pass[G::INDEX]);
-                        mtl::set_buffer(&enc, 0, src, 0);
-                        mtl::set_buffer(&enc, 1, &ks, 0);
-                        mtl::set_buffer(&enc, 2, dst, 0);
-                        let p = CerParams {
-                            n: len as u32,
-                            first: first as u32,
-                            span: half as u32,
-                            tw_off: offsets[e as usize - 1] as u32,
-                            scaled: u32::from(scaled),
-                            ..CerParams::default()
-                        };
-                        set_params(&enc, 3, &p);
-                        mtl::set_buffer(&enc, 4, &k.consts, 0);
-                        crate::enc::dispatch_1d(&enc, &k.pass[G::INDEX], len, 64);
-                        sub.cut();
+                        let len = wide.min(butterflies - first);
+                        for &side in sides {
+                            // The first pass multiplies nothing: one dispatch writes it.
+                            let whole = [(G::WINDOWS, 0)];
+                            let runs = match e {
+                                1 if !scaled => whole.to_vec(),
+                                _ => cuts::<G>(len, per),
+                            };
+                            for (hi, lo) in runs {
+                                let enc = sub.enc("bls ceremony group fft pass");
+                                enc.setComputePipelineState(&k.pass[G::INDEX]);
+                                mtl::set_buffer(&enc, 0, src, 0);
+                                mtl::set_buffer(&enc, 1, &ks, 0);
+                                mtl::set_buffer(&enc, 2, dst, 0);
+                                let p = CerParams {
+                                    n: len as u32,
+                                    first: first as u32,
+                                    span: half as u32,
+                                    tw_off: offsets[e as usize - 1] as u32,
+                                    scaled: u32::from(scaled),
+                                    hi: hi as u32,
+                                    lo: lo as u32,
+                                    side,
+                                };
+                                set_params(&enc, 3, &p);
+                                mtl::set_buffer(&enc, 4, &k.consts, 0);
+                                mtl::set_buffer(&enc, 5, tab.as_ref().unwrap_or(dst), 0);
+                                crate::enc::dispatch_1d(&enc, &k.pass[G::INDEX], len, 64);
+                                sub.cut();
+                            }
+                        }
                         first += len;
                     }
                     sub.finish()
                 })
-            })?;
+            })
+        });
+        if let Some(tab) = tab {
+            k.tabs[G::INDEX].lock().expect("no panic").push(tab);
         }
+        ran?;
         if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
             eprintln!(
                 "[bls-metal ceremony] group fft 2^{bits} of {} bytes a point in {:.1} ms",
@@ -1222,12 +1261,12 @@ impl BlsGroupFft for BlsMetalCeremony {
         self.min_block
     }
     /// The CPU's group FFT against this one's on the M2 Max, a butterfly of a 2^18 G1
-    /// block and of a 2^17 G2 one: 3.88 us against 2.29, and 5.54 against 12.50.
+    /// block and of a 2^17 G2 one: 3.88 us against 1.66, and 5.54 against 6.10.
     fn cpu_rate_g1(&self) -> usize {
-        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G1", 590)
+        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G1", 430)
     }
     fn cpu_rate_g2(&self) -> usize {
-        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G2", 2260)
+        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G2", 1100)
     }
     fn lagrange_g1(&self, points: &[G1Affine]) -> Result<Vec<G1Affine>, AccelError> {
         self.host
@@ -1634,6 +1673,42 @@ mod tests {
                 "G2 2^{bits}"
             );
         }
+    }
+
+    /// The passes cut in time: buffers of a few products, so that a pass is several
+    /// pieces, a piece several dispatches of a window or a few, and the scaled pass its two
+    /// products each cut, against the CPU's transform and the whole passes'.
+    #[test]
+    fn lagrange_cut_in_time_matches_the_ceremony_cpu() {
+        fn check<P: CerGroup>(e: &BlsMetalCeremony, bits: &[u32]) {
+            for &bits in bits {
+                let mut p = points::<P>(1 << bits);
+                // A point at infinity in each half, as tau's top block ends in one.
+                p[0] = ark_ec::short_weierstrass::Affine::<P>::identity();
+                let last = p.len() - 1;
+                p[last] = ark_ec::short_weierstrass::Affine::<P>::identity();
+                let want = snarkrs_ceremony::bls::lagrange_evaluations(&p).unwrap();
+                let cuts = [
+                    (1, 1),
+                    (1, 8),
+                    (3, 40),
+                    (16, 128),
+                    (64, 512),
+                    (1 << 13, 1 << 16),
+                ];
+                // A buffer a butterfly is thousands of them on the larger blocks.
+                for cut in cuts.into_iter().skip(if bits > 5 { 2 } else { 0 }) {
+                    assert_eq!(
+                        e.lagrange_with(&p, cut).unwrap(),
+                        want,
+                        "2^{bits} at {cut:?}"
+                    );
+                }
+            }
+        }
+        let Some(e) = engine() else { return };
+        check::<g1::Config>(&e, &[1, 2, 5, 9]);
+        check::<g2::Config>(&e, &[1, 3, 8]);
     }
 
     #[test]
