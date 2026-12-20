@@ -225,6 +225,23 @@ pub trait CeremonyCurve: Curve + Sized {
         spill: &Spill,
     ) -> Result<(), CeremonyError>;
 
+    /// The four prepared sections of `prepare phase2` in the file's order, `pairs` their
+    /// `(from, to)`: tau in G1, tau in G2, alpha tau and beta tau. One after another
+    /// unless the curve schedules them together.
+    fn prepare_sections(
+        src: &PtauOf<Self>,
+        out: &mut BinFileWriter,
+        pairs: [(u32, u32); 4],
+        fft: &Self::GroupFft<'_>,
+        spill: &Spill,
+    ) -> Result<(), CeremonyError> {
+        let [tau1, tau2, alpha, beta] = pairs;
+        Self::prepare_section_g1(src, out, tau1.0, tau1.1, fft, spill)?;
+        Self::prepare_section_g2(src, out, tau2.0, tau2.1, fft, spill)?;
+        Self::prepare_section_g1(src, out, alpha.0, alpha.1, fft, spill)?;
+        Self::prepare_section_g1(src, out, beta.0, beta.1, fft, spill)
+    }
+
     /// One output point per accumulator slot of `groth16 setup`: see
     /// [`crate::setup::compose_points_g1`].
     fn compose_g1<B, S>(
@@ -715,6 +732,16 @@ impl CeremonyCurve for Bls12_381 {
         spill: &Spill,
     ) -> Result<(), CeremonyError> {
         crate::bls::prepare_section::<crate::G2>(src, out, from, to, fft, spill)
+    }
+
+    fn prepare_sections(
+        src: &PtauOf<Self>,
+        out: &mut BinFileWriter,
+        pairs: [(u32, u32); 4],
+        fft: &Self::GroupFft<'_>,
+        spill: &Spill,
+    ) -> Result<(), CeremonyError> {
+        crate::bls::prepare_sections(src, out, pairs, fft, spill)
     }
 
     fn compose_g1<B, S>(

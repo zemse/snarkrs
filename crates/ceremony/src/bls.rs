@@ -941,6 +941,289 @@ where
     out.end_section()
 }
 
+/// `prepare phase2`'s four pairs of sections, in the file's order: `(from, to)` of tau in
+/// G1, tau in G2, alpha tau and beta tau.
+///
+/// On the CPU engine, and on a device without a rate ([`BlsGroupFft::cpu_rate_g1`]), a
+/// section after another through [`prepare_section`]. With a rate the device and the pool
+/// are two sides of one queue over every block of the four ([`Queue`]): each starts on the
+/// group it is better at by the two rates and neither waits for the other's section to
+/// end. The blocks are held until all are done and written in the file's order, so this
+/// takes the four sections' points in RAM at once; a file whose sections would not fit
+/// `spill`'s limit that way, or with a point outside the subgroup, goes a section after
+/// another as before.
+pub fn prepare_sections(
+    src: &PtauOf<Bls12_381>,
+    out: &mut BinFileWriter,
+    pairs: [(u32, u32); 4],
+    fft: &dyn BlsGroupFft,
+    spill: &Spill,
+) -> Result<(), CeremonyError> {
+    let [tau1, tau2, alpha, beta] = pairs;
+    if fft.cpu_rate_g1() != 0 && fft.cpu_rate_g2() != 0 {
+        let power = src.header().power;
+        if power < Fr::TWO_ADICITY && spill.policy.limit().is_none_or(|l| held_bytes(power) <= l) {
+            let lanes = (
+                Lane::<crate::G1>::open(src, tau1)?,
+                Lane::<crate::G2>::open(src, tau2)?,
+                Lane::<crate::G1>::open(src, alpha)?,
+                Lane::<crate::G1>::open(src, beta)?,
+            );
+            let all: [&dyn Section; 4] = [&lanes.0, &lanes.1, &lanes.2, &lanes.3];
+            if all.iter().all(|s| s.in_subgroup()) {
+                together(&all, fft)?;
+                return all.iter().try_for_each(|s| s.write(out));
+            }
+        }
+    }
+    prepare_section::<crate::G1>(src, out, tau1.0, tau1.1, fft, spill)?;
+    prepare_section::<crate::G2>(src, out, tau2.0, tau2.1, fft, spill)?;
+    prepare_section::<crate::G1>(src, out, alpha.0, alpha.1, fft, spill)?;
+    prepare_section::<crate::G1>(src, out, beta.0, beta.1, fft, spill)
+}
+
+/// Bytes [`prepare_sections`] holds at `power` with the blocks side by side: every block
+/// of the four sections transformed, in affine, and the ones in flight, for which it
+/// counts twelve times the points of tau's top block in G1 (a device's block is its
+/// input, the two buffers of its passes, the points read back in XYZZ and the affine ones,
+/// and the next block is there beside it) and four of G2's (the pool's, in [`Pt`] and
+/// affine).
+fn held_bytes(power: u32) -> u64 {
+    let g1 = size_of::<Affine<g1::Config>>() as u64;
+    let g2 = size_of::<Affine<g2::Config>>() as u64;
+    // The blocks of a section are twice its top one, less a point.
+    let done = ((2 * g1) << (power + 1)) + ((2 * g2) << power) + 2 * ((2 * g1) << power);
+    done + ((12 * g1) << (power + 1)) + ((4 * g2) << power)
+}
+
+/// Threads of the device's side of [`together`] that each keep a block on the engine, so
+/// it has one's passes to run while the other decodes its input or normalises its output.
+const DEVICE_TAKERS: usize = 2;
+
+/// Threads of the pool's side of [`together`] that each take a block: the passes of two
+/// more fill the threads one leaves idle at its pass barriers.
+const POOL_TAKERS: usize = 3;
+
+/// One section of [`prepare_sections`] with its blocks side by side, either group's.
+trait Section: Sync {
+    fn g2(&self) -> bool;
+    /// The largest block, `2^top` points.
+    fn top(&self) -> usize;
+    fn in_subgroup(&self) -> bool;
+    /// Block `p` transformed on `fft` and kept.
+    fn run(&self, fft: &dyn BlsGroupFft, p: usize) -> Result<(), CeremonyError>;
+    /// The section, every block in ascending order.
+    fn write(&self, out: &mut BinFileWriter) -> Result<(), CeremonyError>;
+}
+
+/// A section's blocks and each one's transform once it is done.
+struct Lane<'a, G: Group<Bls12_381>> {
+    blocks: Blocks<'a, G>,
+    to: u32,
+    #[allow(clippy::type_complexity)]
+    done: Vec<std::sync::OnceLock<Vec<Affine<G::Config>>>>,
+}
+
+impl<'a, G> Lane<'a, G>
+where
+    G: Group<Bls12_381>,
+    G::Config: BlsAccelGroup,
+{
+    fn open(src: &'a PtauOf<Bls12_381>, (from, to): (u32, u32)) -> Result<Self, CeremonyError> {
+        let power = src.header().power;
+        let top = if from == S_TAU_G1 { power + 1 } else { power };
+        let have = if top > power {
+            (1usize << top) - 1
+        } else {
+            1 << top
+        };
+        Ok(Lane {
+            blocks: Blocks {
+                src,
+                from,
+                have,
+                in_subgroup: section_in_subgroup::<G>(src, from, have)?,
+                group: std::marker::PhantomData,
+            },
+            to,
+            done: (0..=top).map(|_| std::sync::OnceLock::new()).collect(),
+        })
+    }
+}
+
+impl<G> Section for Lane<'_, G>
+where
+    G: Group<Bls12_381>,
+    G::Config: BlsAccelGroup,
+{
+    fn g2(&self) -> bool {
+        <G::Config as BatchCurve>::DIMS == 4
+    }
+
+    fn top(&self) -> usize {
+        self.done.len() - 1
+    }
+
+    fn in_subgroup(&self) -> bool {
+        self.blocks.in_subgroup
+    }
+
+    fn run(&self, fft: &dyn BlsGroupFft, p: usize) -> Result<(), CeremonyError> {
+        let block = self.blocks.transform(fft, p)?;
+        assert!(self.done[p].set(block).is_ok(), "a block is taken once");
+        Ok(())
+    }
+
+    fn write(&self, out: &mut BinFileWriter) -> Result<(), CeremonyError> {
+        out.start_section(self.to)?;
+        for block in &self.done {
+            G::write_slice(out, block.get().expect("every block was taken"))?;
+        }
+        out.end_section()
+    }
+}
+
+/// The blocks of [`prepare_sections`] nobody has taken: section `i`'s are
+/// `2^left[i].start .. 2^left[i].end`, the pool taking from the front and the device from
+/// the back.
+///
+/// A side takes the blocks of its own group first, the pool's being the one where its rate
+/// against the device is the higher, the pool the smallest there is and the device the
+/// largest. Out of those, it takes one of the other group's only if it would be done with
+/// it before the other side is with all that is left there by the rates, so that the last
+/// blocks are not held by the slower side while the faster one idles.
+struct Queue {
+    left: Vec<Range<usize>>,
+    g2: Vec<bool>,
+    /// Whether the pool's own group is G2.
+    pool_g2: bool,
+    /// The pool's throughput against the device's on G1 and on G2, permille.
+    rate: [usize; 2],
+    /// The smallest block the device takes, as a power.
+    min: usize,
+}
+
+impl Queue {
+    fn new(sections: &[&dyn Section], fft: &dyn BlsGroupFft) -> Self {
+        let rate = [fft.cpu_rate_g1(), fft.cpu_rate_g2()];
+        Queue {
+            left: sections.iter().map(|s| 0..s.top() + 1).collect(),
+            g2: sections.iter().map(|s| s.g2()).collect(),
+            pool_g2: rate[1] >= rate[0],
+            rate,
+            min: (fft.min_block().max(1) - 1)
+                .checked_ilog2()
+                .map_or(0, |b| b as usize + 1),
+        }
+    }
+
+    /// Butterflies of a block of `2^p`.
+    fn cost(p: usize) -> u128 {
+        (p.max(1) as u128) << p
+    }
+
+    /// The butterflies nobody has taken in the sections of one group.
+    fn unclaimed(&self, g2: bool) -> u128 {
+        (self.left.iter().zip(&self.g2))
+            .filter(|(_, &g)| g == g2)
+            .flat_map(|(r, _)| r.clone().map(Self::cost))
+            .sum()
+    }
+
+    /// The pool's next block, as (section, power).
+    fn pool(&mut self) -> Option<(usize, usize)> {
+        let pick = |q: &Self, g2: bool| {
+            (0..q.left.len())
+                .filter(|&i| q.g2[i] == g2 && !q.left[i].is_empty())
+                .min_by_key(|&i| q.left[i].start)
+        };
+        let i = pick(self, self.pool_g2).or_else(|| {
+            let other = !self.pool_g2;
+            let i = pick(self, other)?;
+            let p = self.left[i].start;
+            // The pool's time for it against the device's for all of them, in the
+            // device's units; a block under the device's crossover is the pool's anyway.
+            let mine = Self::cost(p) * 1000 / self.rate[usize::from(other)].max(1) as u128;
+            (p < self.min || mine < self.unclaimed(other)).then_some(i)
+        })?;
+        let p = self.left[i].start;
+        self.left[i].start += 1;
+        Some((i, p))
+    }
+
+    /// The device's next block, as (section, power).
+    fn device(&mut self) -> Option<(usize, usize)> {
+        let min = self.min;
+        let pick = |q: &Self, g2: bool| {
+            (0..q.left.len())
+                .filter(|&i| q.g2[i] == g2 && q.left[i].end > q.left[i].start.max(min))
+                // The largest, the earlier section on a tie.
+                .max_by_key(|&i| (q.left[i].end, std::cmp::Reverse(i)))
+        };
+        let i = pick(self, !self.pool_g2).or_else(|| {
+            let i = pick(self, self.pool_g2)?;
+            let p = self.left[i].end - 1;
+            let pools = self.unclaimed(self.pool_g2) * 1000
+                / self.rate[usize::from(self.pool_g2)].max(1) as u128;
+            (Self::cost(p) < pools).then_some(i)
+        })?;
+        self.left[i].end -= 1;
+        Some((i, self.left[i].end))
+    }
+}
+
+/// Every block of `sections` transformed, the device's and the pool's side by side off one
+/// [`Queue`]. A side that finds nothing to take while the other still has blocks in flight
+/// leaves: what is left is then the other's.
+fn together(sections: &[&dyn Section], fft: &dyn BlsGroupFft) -> Result<(), CeremonyError> {
+    let queue = std::sync::Mutex::new(Queue::new(sections, fft));
+    let failed = FirstError::new();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let side = |device: bool| {
+        let engine: &dyn BlsGroupFft = if device { fft } else { &BlsCeremony };
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let got = {
+                let mut q = queue.lock().expect("no panic");
+                if device {
+                    q.device()
+                } else {
+                    q.pool()
+                }
+            };
+            let Some((i, p)) = got else { break };
+            if let Err(e) = sections[i].run(engine, p) {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                failed.fail(i, e);
+            }
+        }
+    };
+    // The device's side is no thread of the pool: one waiting on the engine would take a
+    // pool taker meanwhile and keep the device's block until the pool's are all done.
+    std::thread::scope(|scope| {
+        let devices: Vec<_> = (0..DEVICE_TAKERS)
+            .map(|_| scope.spawn(|| side(true)))
+            .collect();
+        (0..POOL_TAKERS).into_par_iter().for_each(|_| side(false));
+        for device in devices {
+            if let Err(panic) = device.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    });
+    failed.take()?;
+    // What a side declined for the other and the other had left by then.
+    let rest: Vec<(usize, usize)> = {
+        let q = queue.lock().expect("no panic");
+        (0..sections.len())
+            .flat_map(|i| q.left[i].clone().map(move |p| (i, p)))
+            .collect()
+    };
+    for (i, p) in rest {
+        sections[i].run(&BlsCeremony, p)?;
+    }
+    Ok(())
+}
+
 /// Bytes the in-RAM path holds for a block of `points`: the block in [`Pt`], and the
 /// affine chunk [`Blocks::write_cpu`] converts through.
 fn in_ram_bytes<G>(points: usize) -> u64
@@ -2196,6 +2479,116 @@ mod tests {
         // A CPU a third as fast takes about a quarter: everything below the top two.
         assert_eq!(cpu_blocks(20, 1 << 10, 333), 19);
         assert!(cpu_blocks(20, 1 << 10, 50) < 19);
+    }
+
+    /// A queue over `prepare phase2`'s four sections at `power`, the device's crossover
+    /// 2^10.
+    fn queue(power: usize, rate: [usize; 2]) -> Queue {
+        Queue {
+            left: vec![0..power + 2, 0..power + 1, 0..power + 1, 0..power + 1],
+            g2: vec![false, true, false, false],
+            pool_g2: rate[1] >= rate[0],
+            rate,
+            min: 10,
+        }
+    }
+
+    /// Each side starts on its own group, the pool from the smallest block and the device
+    /// from the largest, and whatever the rates and the order the two come in, every block
+    /// is handed out once and none is left.
+    #[test]
+    fn queue_hands_out_every_block_once() {
+        let mut q = queue(17, [590, 2260]);
+        assert_eq!(q.pool(), Some((1, 0)));
+        assert_eq!(q.device(), Some((0, 18)));
+        assert_eq!(q.device(), Some((0, 17)));
+        assert_eq!(q.device(), Some((2, 17)));
+        let mut q = queue(17, [1500, 300]);
+        assert_eq!(q.pool(), Some((0, 0)));
+        assert_eq!(q.device(), Some((1, 17)));
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for rate in [
+            [590, 2260],
+            [2260, 590],
+            [1, 1],
+            [50, 60],
+            [100_000, 90_000],
+        ] {
+            for power in [1, 9, 10, 12, 17] {
+                let mut q = queue(power, rate);
+                let mut seen = std::collections::HashSet::new();
+                let (mut pool, mut device) = (true, true);
+                while pool || device {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let got = if pool && (!device || !seed.is_multiple_of(3)) {
+                        let got = q.pool();
+                        pool = got.is_some();
+                        got
+                    } else {
+                        let got = q.device();
+                        device = got.is_some();
+                        if let Some((_, p)) = got {
+                            assert!(p >= q.min, "a block of 2^{p} on the device");
+                        }
+                        got
+                    };
+                    if let Some(block) = got {
+                        assert!(seen.insert(block), "{block:?} twice at {rate:?}");
+                    }
+                }
+                assert!(
+                    q.left.iter().all(|r| r.is_empty()),
+                    "{:?} left at {rate:?}, power {power}",
+                    q.left
+                );
+                assert_eq!(seen.len(), 4 * power + 5);
+            }
+        }
+    }
+
+    /// Out of its own group, a side takes the other's blocks while it would be done with
+    /// one before the other is with all of them, and leaves the last ones to it.
+    #[test]
+    fn queue_leaves_the_other_side_its_last_blocks() {
+        // The pool at 0.59 of the device on G1: with G2 gone it takes G1 from the bottom,
+        // and not the last block.
+        let mut q = queue(17, [590, 2260]);
+        q.left[1] = 0..0;
+        q.left[0] = 18..19;
+        q.left[2] = 17..18;
+        q.left[3] = 17..18;
+        assert_eq!(q.pool(), Some((2, 17)));
+        assert_eq!(q.pool(), Some((3, 17)));
+        assert_eq!(q.pool(), None);
+        assert_eq!(q.device(), Some((0, 18)));
+        assert_eq!(q.device(), None);
+        // The device at 1 / 2.26 of the pool on G2: with G1 gone it takes a G2 block that
+        // is under 1 / 2.26 of what is left there, so not the top one of a whole section.
+        let mut q = queue(17, [590, 2260]);
+        for i in [0, 2, 3] {
+            q.left[i] = 0..0;
+        }
+        assert_eq!(q.device(), None);
+        q.left[1] = 0..17;
+        assert_eq!(q.device(), None);
+        q.left[1] = 0..16;
+        assert_eq!(q.device(), None);
+        let mut q = queue(17, [590, 400]);
+        for i in [0, 2, 3] {
+            q.left[i] = 0..0;
+        }
+        assert_eq!(q.device(), Some((1, 17)));
+    }
+
+    /// The gate of the side-by-side schedule grows with the file: four times a power more.
+    #[test]
+    fn held_bytes_follow_the_power() {
+        assert_eq!(held_bytes(19), 4 * held_bytes(17));
+        // 2^17: the four sections' 1.6 M points and the blocks in flight, under a GiB.
+        assert!((1 << 29..1 << 30).contains(&held_bytes(17)));
     }
 
     /// [`compose_named`] and [`compose_tasks`] against the literal sums: empty slots,

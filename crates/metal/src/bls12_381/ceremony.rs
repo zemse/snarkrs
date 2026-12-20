@@ -1221,13 +1221,13 @@ impl BlsGroupFft for BlsMetalCeremony {
     fn min_block(&self) -> usize {
         self.min_block
     }
-    /// The CPU's group FFT against this one's on the M2 Max: a 2^18 G1 block 15.2 s
-    /// against 5.5 s; G2 as its products, 89 k/s against 148 k/s.
+    /// The CPU's group FFT against this one's on the M2 Max, a butterfly of a 2^18 G1
+    /// block and of a 2^17 G2 one: 3.88 us against 2.29, and 5.54 against 12.50.
     fn cpu_rate_g1(&self) -> usize {
-        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G1", 350)
+        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G1", 590)
     }
     fn cpu_rate_g2(&self) -> usize {
-        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G2", 600)
+        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G2", 2260)
     }
     fn lagrange_g1(&self, points: &[G1Affine]) -> Result<Vec<G1Affine>, AccelError> {
         self.host

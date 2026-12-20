@@ -977,21 +977,15 @@ fn prepare_phase2_inner<C: CeremonyCurve>(
         out.write_section_verbatim(*id, src.section(*id)?)?;
     }
 
-    C::prepare_section_g1(&src, &mut out, S_TAU_G1, S_LAGRANGE_TAU_G1, fft, spill)?;
-    C::prepare_section_g2(&src, &mut out, S_TAU_G2, S_LAGRANGE_TAU_G2, fft, spill)?;
-    C::prepare_section_g1(
+    C::prepare_sections(
         &src,
         &mut out,
-        S_ALPHA_TAU_G1,
-        S_LAGRANGE_ALPHA_TAU_G1,
-        fft,
-        spill,
-    )?;
-    C::prepare_section_g1(
-        &src,
-        &mut out,
-        S_BETA_TAU_G1,
-        S_LAGRANGE_BETA_TAU_G1,
+        [
+            (S_TAU_G1, S_LAGRANGE_TAU_G1),
+            (S_TAU_G2, S_LAGRANGE_TAU_G2),
+            (S_ALPHA_TAU_G1, S_LAGRANGE_ALPHA_TAU_G1),
+            (S_BETA_TAU_G1, S_LAGRANGE_BETA_TAU_G1),
+        ],
         fft,
         spill,
     )?;
