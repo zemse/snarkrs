@@ -120,7 +120,9 @@ impl Drop for Fixture {
     }
 }
 
-/// Repeating x * 1 = y gives G1 and G2 slots above setup's 256-term crossover.
+/// Repeating x * 1 = y, scaled by a factor of its own each time, gives G1 and G2 slots
+/// above setup's 256-term crossover that no merge of equal coefficients or of units
+/// brings under it.
 fn write_r1cs(path: &Path) {
     let mut w = BinFileWriter::create(path, b"r1cs", 1, 3).unwrap();
     w.start_section(1).unwrap();
@@ -135,11 +137,11 @@ fn write_r1cs(path: &Path) {
     w.write_u32(257).unwrap();
     w.end_section().unwrap();
     w.start_section(2).unwrap();
-    for _ in 0..257 {
+    for factor in 2..259u64 {
         for signal in [2, 0, 1] {
             w.write_u32(1).unwrap();
             w.write_u32(signal).unwrap();
-            w.write_fr_plain(&Fr::from(1u64)).unwrap();
+            w.write_fr_plain(&Fr::from(factor)).unwrap();
         }
     }
     w.end_section().unwrap();
@@ -282,6 +284,157 @@ fn setup_late_errors_preserve_absent_and_existing_destinations() {
             result
         });
     }
+}
+
+/// A device whose ladders of one group are lost on every call, the other group's left to
+/// the pool.
+struct FailLadders {
+    op: &'static str,
+    calls: AtomicUsize,
+}
+
+impl FailLadders {
+    fn piece(&self, op: &'static str) -> usize {
+        if op == self.op {
+            LADDER_PIECE
+        } else {
+            0
+        }
+    }
+
+    fn lost<T>(&self, op: &'static str) -> Result<T, AccelError> {
+        assert_eq!(op, self.op);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Err(AccelError::device("fake", op, "injected device loss"))
+    }
+}
+
+impl MsmBackend for FailLadders {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    fn msm_g1(&self, bases: &[G1Affine], scalars: &[Fr]) -> G1Projective {
+        CpuMsm::new().msm_g1(bases, scalars)
+    }
+    fn msm_g2(&self, bases: &[G2Affine], scalars: &[Fr]) -> G2Projective {
+        CpuMsm::new().msm_g2(bases, scalars)
+    }
+    fn products(&self) -> Option<&dyn snarkrs_msm::Products> {
+        Some(self)
+    }
+}
+
+impl snarkrs_msm::Products for FailLadders {
+    fn piece_g1(&self) -> usize {
+        self.piece("products_g1")
+    }
+    fn piece_g2(&self) -> usize {
+        self.piece("products_g2")
+    }
+    fn nanos_g1(&self) -> usize {
+        1
+    }
+    fn nanos_g2(&self) -> usize {
+        1
+    }
+    fn products_g1(
+        &self,
+        _: &[snarkrs_msm::xyzz::Xyzz<snarkrs_field::raw::RawFq>],
+        _: &[Fr],
+    ) -> Result<Vec<snarkrs_msm::xyzz::Xyzz<snarkrs_field::raw::RawFq>>, AccelError> {
+        self.lost("products_g1")
+    }
+    fn products_g2(
+        &self,
+        _: &[snarkrs_msm::xyzz::Xyzz<snarkrs_field::raw::RawFq2>],
+        _: &[Fr],
+    ) -> Result<Vec<snarkrs_msm::xyzz::Xyzz<snarkrs_field::raw::RawFq2>>, AccelError> {
+        self.lost("products_g2")
+    }
+}
+
+/// Products a call of [`FailLadders`] asks for.
+const LADDER_PIECE: usize = 2048;
+
+/// 400 constraints whose A and B are 200 terms each over 1,000 private signals, no two
+/// coefficients equal: 80 ladders a slot in A and B and twice that in C, under setup's
+/// crossover, and 80,000 a section and more, so a device's takers have pieces to take.
+fn write_ladder_r1cs(path: &Path) {
+    let (constraints, terms, signals) = (400u32, 200u32, 1000u32);
+    let mut w = BinFileWriter::create(path, b"r1cs", 1, 3).unwrap();
+    w.start_section(1).unwrap();
+    w.write_u32(32).unwrap();
+    for limb in Fr::MODULUS.as_ref() {
+        w.write_u64(*limb).unwrap();
+    }
+    for value in [signals + 2, 1, 0, signals] {
+        w.write_u32(value).unwrap();
+    }
+    w.write_u64(u64::from(signals) + 2).unwrap();
+    w.write_u32(constraints).unwrap();
+    w.end_section().unwrap();
+    w.start_section(2).unwrap();
+    for c in 0..constraints {
+        for side in 0..2 {
+            w.write_u32(terms).unwrap();
+            for t in 0..terms {
+                let at = c * terms + t;
+                w.write_u32(2 + at % signals).unwrap();
+                let factor = 2 + at + side * constraints * terms;
+                w.write_fr_plain(&Fr::from(u64::from(factor))).unwrap();
+            }
+        }
+        w.write_u32(1).unwrap();
+        w.write_u32(1).unwrap();
+        w.write_fr_plain(&Fr::from(1u64)).unwrap();
+    }
+    w.end_section().unwrap();
+    w.start_section(3).unwrap();
+    for label in 0..u64::from(signals) + 2 {
+        w.write_u64(label).unwrap();
+    }
+    w.end_section().unwrap();
+    w.finish().unwrap();
+}
+
+/// A device's ladders beside the pool's: a call the device loses fails the setup with its
+/// error, in C for G1 and in B2, the last section, for G2. On a pool of one thread, which
+/// leaves the takers most of a section.
+#[test]
+fn setup_ladder_errors_preserve_absent_and_existing_destinations() {
+    let fixture = Fixture::new("publication-ladders");
+    let r1cs = fixture.dir.join("ladders.r1cs");
+    write_ladder_r1cs(&r1cs);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        for op in ["products_g1", "products_g2"] {
+            assert_preserved(&fixture.dir.join(op), |out| {
+                let device = FailLadders {
+                    op,
+                    calls: AtomicUsize::new(0),
+                };
+                let result = setup::setup(&r1cs, &fixture.ptau, out, &device).map(|_| ());
+                assert!(device.calls.load(Ordering::Relaxed) >= 1);
+                assert!(
+                    matches!(&result, Err(CeremonyError::Accel(AccelError::Device {
+                    op: actual, ..
+                })) if *actual == op)
+                );
+                result
+            });
+        }
+        // The circuit is one the pool alone sets up.
+        setup::setup(
+            &r1cs,
+            &fixture.ptau,
+            &fixture.dir.join("cpu"),
+            &CpuMsm::new(),
+        )
+        .unwrap();
+    });
 }
 
 struct LateScale(AtomicUsize);

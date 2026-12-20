@@ -25,8 +25,10 @@
 //! and `zkey verify`, the ladder, prefix and finish checks for the KeyScale operations,
 //! the probe and the final scan for the group FFT. The injector is per thread and `zkey
 //! setup` sends its slot MSMs from the rayon pool, so the whole run is installed on a
-//! one-thread pool. It needs no quiet machine, only a Metal device, so it runs with the
-//! rest of the `metal` feature's tests; about two minutes at power 10.
+//! one-thread pool. The circuit has no ladder, so no product of setup's goes to the
+//! device, whose takers are threads of their own. It needs no quiet machine, only a
+//! Metal device, so it runs with the rest of the `metal` feature's tests; about two
+//! minutes at power 10.
 //!
 //! `interrupted_*` is `#[ignore]`: a soak that wants the GPU to itself apart from the
 //! deliberate load. `G16_RECOVERY_ROUNDS` sets the round count (default 50 interrupted,
@@ -67,8 +69,9 @@ fn env_usize(name: &str, default: usize) -> usize {
     }
 }
 
-/// `x * 1 = y` repeated `m` times, so every slot of the key has `m` terms and setup's
-/// MSMs go to the backend rather than the small-slot path.
+/// `x * 1 = y` repeated `m` times, scaled by a factor of its own each time, so every slot
+/// of the key has `m` terms of `m` coefficients and setup's MSMs go to the backend rather
+/// than the small-slot path or the sums of the merge.
 fn write_r1cs(path: &Path, m: u32) {
     let mut w = BinFileWriter::create(path, b"r1cs", 1, 3).unwrap();
     w.start_section(1).unwrap();
@@ -83,11 +86,11 @@ fn write_r1cs(path: &Path, m: u32) {
     w.write_u32(m).unwrap();
     w.end_section().unwrap();
     w.start_section(2).unwrap();
-    for _ in 0..m {
+    for factor in 2..u64::from(m) + 2 {
         for signal in [2, 0, 1] {
             w.write_u32(1).unwrap();
             w.write_u32(signal).unwrap();
-            w.write_fr_plain(&Fr::from(1u64)).unwrap();
+            w.write_fr_plain(&Fr::from(factor)).unwrap();
         }
     }
     w.end_section().unwrap();
