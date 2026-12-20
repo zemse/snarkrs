@@ -106,6 +106,7 @@ pub mod bind {
     pub const X_FILL: u32 = 32;
     pub const X_KEYS: u32 = 33;
     pub const X_ENT: u32 = 34;
+    pub const G_ORDER: u32 = 35;
     // point modules
     pub const KEYS: u32 = 0;
     pub const ENT: u32 = 1;
@@ -162,6 +163,8 @@ fn bls_to_std(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw
 
 // ---- stage 0: A.w, B.w and their product, one thread a row ----
 // G_RP holds A's row pointers then B's; G_SV holds (signal, value id) pairs, A's then B's.
+// Thread t takes row G_ORDER[t], the rows by their terms: the threads that run together
+// then loop about as long as each other, where one long row held every row beside it.
 // `cw` 1 (constant work) multiplies every term, with no zero or one shortcut.
 struct GatherP { n: u32, rows_a: u32, rows_b: u32, rp_b: u32, cw: u32, p5: u32, p6: u32, p7: u32 }
 @group(0) @binding({{G_RP}}) var<storage, read> G_RP: array<u32>;
@@ -172,6 +175,7 @@ struct GatherP { n: u32, rows_a: u32, rows_b: u32, rp_b: u32, cw: u32, p5: u32, 
 @group(0) @binding({{G_B}}) var<storage, read_write> G_B: array<BlsFr>;
 @group(0) @binding({{G_C}}) var<storage, read_write> G_C: array<BlsFr>;
 @group(0) @binding({{G_P}}) var<uniform> G_P: GatherP;
+@group(0) @binding({{G_ORDER}}) var<storage, read> G_ORDER: array<u32>;
 
 fn bls_gather_row(lo: u32, hi: u32) -> BlsFr {
     var acc = bls_fr_zero();
@@ -197,8 +201,9 @@ fn bls_gather_row(lo: u32, hi: u32) -> BlsFr {
 @compute @workgroup_size({{WG}})
 fn bls_gather(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
               @builtin(local_invocation_index) lid: u32) {
-    let r = bls_lin(wid, nwg, lid, {{WG}}u);
-    if (r >= G_P.n) { return; }
+    let t = bls_lin(wid, nwg, lid, {{WG}}u);
+    if (t >= G_P.n) { return; }
+    let r = G_ORDER[t];
     var a = bls_fr_zero();
     var b = bls_fr_zero();
     if (r < G_P.rows_a) { a = bls_gather_row(G_RP[r], G_RP[r + 1u]); }
@@ -561,6 +566,7 @@ pub fn int_module(o: &Options, local_log: u32) -> String {
             ("{{G_B}}", b(G_B)),
             ("{{G_C}}", b(G_C)),
             ("{{G_P}}", b(G_P)),
+            ("{{G_ORDER}}", b(G_ORDER)),
             ("{{N_X}}", b(N_X)),
             ("{{N_TW}}", b(N_TW)),
             ("{{N_TWI}}", b(N_TWI)),

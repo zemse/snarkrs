@@ -37,6 +37,9 @@ pub struct HTables {
     rows_b: u32,
     rp_b: u32,
     rp: wgpu::Buffer,
+    /// The domain's rows by their terms in A and B together, most first: the row each
+    /// gather thread takes.
+    order: wgpu::Buffer,
     sv: wgpu::Buffer,
     values: wgpu::Buffer,
     tw: wgpu::Buffer,
@@ -111,6 +114,12 @@ impl HTables {
                 sv.push(v);
             }
         }
+        let terms = |rp: &[u32], r: usize| match rp.get(r + 1) {
+            Some(&end) => end - rp[r],
+            None => 0,
+        };
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        order.sort_by_key(|&r| std::cmp::Reverse(terms(ra, r as usize) + terms(rb, r as usize)));
         let tw = powers(domain.group_gen(), n / 2);
         let twi = powers(domain.group_gen_inv(), n / 2);
         let coset = bitrev_scaled(n, log, shift, domain.size_inv());
@@ -127,6 +136,7 @@ impl HTables {
             rows_b: rb.len().saturating_sub(1) as u32,
             rp_b: ra.len() as u32,
             rp: init(device, "bls csr row pointers", bytemuck::cast_slice(&rp)),
+            order: init(device, "bls csr row order", bytemuck::cast_slice(&order)),
             sv: init(device, "bls csr signal/value", bytemuck::cast_slice(&sv)),
             values: init(device, "bls csr values", as_bytes(&pack(&coeffs.values))),
             tw: init(device, "bls ntt twiddles", as_bytes(&pack(&tw))),
@@ -145,6 +155,7 @@ impl HTables {
     pub fn bytes(&self) -> u64 {
         [
             &self.rp,
+            &self.order,
             &self.sv,
             &self.values,
             &self.tw,
@@ -186,6 +197,7 @@ impl HTables {
                 (bind::G_B, whole(abc[1])),
                 (bind::G_C, whole(abc[2])),
                 (bind::G_P, uniform(pbuf, pg)),
+                (bind::G_ORDER, whole(&self.order)),
             ],
         )?;
         out.tag("gather");

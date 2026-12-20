@@ -43,12 +43,12 @@ const REFERENCE: Record<string, { snarkjs: number; webgpu: number; prepare: numb
   rsa2048: { snarkjs: 3610, webgpu: 489, prepare: 47 },
   keccak256: { snarkjs: 3110, webgpu: 260, prepare: 44 },
   // BLS12-381, M2 Max, warm. snarkjs: Chrome 158, median of 4. Ours: Chrome 159, median of
-  // six rounds of 5 (811, 434 and 110 ms before the witness MSMs ran grouped by value and
-  // a piece's submissions were cut in time). Our B in G2 runs on the GPU here (natively it
+  // six rounds of 5 in a visible tab (816, 444 and 109 ms before the witness MSMs ran
+  // grouped by value and a piece's submissions were cut in time). Our B in G2 runs on the GPU here (natively it
   // is on the CPU).
-  'bls12381/js_2x2_d16': { snarkjs: 1130, webgpu: 99, prepare: 8 },
-  'bls12381/js_8x8_d32': { snarkjs: 6135, webgpu: 184, prepare: 43 },
-  'bls12381/js_16x16_d32': { snarkjs: 11880, webgpu: 286, prepare: 91 }
+  'bls12381/js_2x2_d16': { snarkjs: 1130, webgpu: 100, prepare: 8 },
+  'bls12381/js_8x8_d32': { snarkjs: 6135, webgpu: 181, prepare: 43 },
+  'bls12381/js_16x16_d32': { snarkjs: 11880, webgpu: 281, prepare: 82 }
 };
 
 type Point = { c: number; ms: number };
