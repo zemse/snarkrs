@@ -11,6 +11,9 @@
 //! point operations three or more times over a 256-byte `Xyzz<Fq2>`, which is exactly the
 //! shape WebKit 323560 (filed by this project) miscompiles on iOS.
 
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+
 use objc2::rc::autoreleasepool;
 use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder};
 use rayon::prelude::*;
@@ -21,11 +24,11 @@ use snarkrs_field::{
 use snarkrs_groth16::ProveError;
 use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::Xyzz;
-use snarkrs_msm::{AccelError, GroupFft, KeyScale, MsmBackend};
+use snarkrs_msm::{AccelError, GroupFft, KeyScale, MsmBackend, Products};
 
 use crate::check::{self, CurveField, Reduced};
 use crate::enc::{dispatch_1d, read_back, set_params};
-use crate::fft::FftKernels;
+use crate::fft::{FftKernels, ProductKernels};
 use crate::kernels::{CEREMONY_MSL, FR_MSL, MSM_MSL, SEAL_MSL};
 use crate::layout::{
     Packed, PackedFq, PackedFq2, PackedFr, PackedG1Affine, PackedG2Affine, PackedScalar,
@@ -51,21 +54,40 @@ const BACKEND: &str = "metal";
 /// command.
 pub struct MetalMsmBackend {
     msm: MetalMsm,
+    products: Arc<OnceLock<Option<ProductKernels>>>,
+    /// The thread the first [`MsmBackend::products`] compiles them on.
+    compile: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// A compile still running is waited for: Metal caches a finished one, and a command
+/// shorter than a machine's first compile would otherwise start it again every run and
+/// never have the kernels.
+impl Drop for MetalMsmBackend {
+    fn drop(&mut self) {
+        let compile = self.compile.get_mut().unwrap_or_else(|p| p.into_inner());
+        if let Some(thread) = compile.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl MetalMsmBackend {
     /// Compiles the MSM library. Expensive (about 60 ms of runtime MSL compilation plus
     /// pipeline construction), so it belongs once at the top of a command.
     pub fn new() -> Result<Self, ProveError> {
-        Ok(Self {
-            msm: MetalMsm::new()?,
-        })
+        Ok(Self::from_msm(MetalMsm::new()?))
     }
 
     pub fn with_device(device: Device) -> Result<Self, ProveError> {
-        Ok(Self {
-            msm: MetalMsm::with_device(device)?,
-        })
+        Ok(Self::from_msm(MetalMsm::with_device(device)?))
+    }
+
+    fn from_msm(msm: MetalMsm) -> Self {
+        Self {
+            msm,
+            products: Arc::default(),
+            compile: Mutex::default(),
+        }
     }
 
     pub fn msm(&self) -> &MetalMsm {
@@ -129,6 +151,71 @@ impl MsmBackend for MetalMsmBackend {
         self.msm
             .msm_g2(&bases, &scalars)
             .map_err(|e| AccelError::device(BACKEND, "msm_g2", e.to_string()))
+    }
+
+    /// The first call starts the kernels' compile on a thread of its own and has nothing
+    /// yet, as every call has until that is done: milliseconds from the shader cache and
+    /// seconds on a binary's first run, which setup's pool does not wait for. A compile
+    /// that fails leaves the ladders to the pool for good.
+    fn products(&self) -> Option<&dyn Products> {
+        if std::env::var_os("G16_METAL_PRODUCTS").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let mut compile = self.compile.lock().unwrap_or_else(|p| p.into_inner());
+        if compile.is_none() {
+            let slot = Arc::clone(&self.products);
+            *compile = Some(std::thread::spawn(move || {
+                slot.get_or_init(|| {
+                    ProductKernels::new()
+                        .inspect_err(|e| eprintln!("metal: no product kernels, {e}"))
+                        .ok()
+                });
+            }));
+        }
+        drop(compile);
+        let k: &dyn Products = self.products.get()?.as_ref()?;
+        Some(k)
+    }
+}
+
+/// Nanoseconds a full-width product of [`ProductKernels`] on the M2 Max, a command buffer
+/// of [`Products::piece_g1`] or `_g2` and nothing else on the device.
+const PRODUCT_NANOS_G1: usize = 700;
+const PRODUCT_NANOS_G2: usize = 2560;
+
+impl Products for ProductKernels {
+    fn piece_g1(&self) -> usize {
+        ProductKernels::piece_g1(self)
+    }
+
+    fn piece_g2(&self) -> usize {
+        ProductKernels::piece_g2(self)
+    }
+
+    fn nanos_g1(&self) -> usize {
+        PRODUCT_NANOS_G1
+    }
+
+    fn nanos_g2(&self) -> usize {
+        PRODUCT_NANOS_G2
+    }
+
+    fn products_g1(
+        &self,
+        points: &[Xyzz<RawFq>],
+        scalars: &[Fr],
+    ) -> Result<Vec<Xyzz<RawFq>>, AccelError> {
+        ProductKernels::products_g1(self, points, scalars)
+            .map_err(|e| AccelError::device(BACKEND, "products_g1", e.to_string()))
+    }
+
+    fn products_g2(
+        &self,
+        points: &[Xyzz<RawFq2>],
+        scalars: &[Fr],
+    ) -> Result<Vec<Xyzz<RawFq2>>, AccelError> {
+        ProductKernels::products_g2(self, points, scalars)
+            .map_err(|e| AccelError::device(BACKEND, "products_g2", e.to_string()))
     }
 }
 

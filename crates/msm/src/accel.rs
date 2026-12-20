@@ -115,6 +115,37 @@ pub trait GroupFft: Send + Sync {
     }
 }
 
+/// A device's ladders for `groth16 setup`'s compose, which runs them beside the pool's:
+/// `out[i] = [scalars[i]] points[i]`, as curve points in any representative, since the
+/// caller's sums end affine. Points arriving as [`Xyzz::ZERO`] and zero scalars give
+/// [`Xyzz::ZERO`].
+///
+/// A call is one submission the caller waits on, from a thread that is not the pool's, and
+/// several threads call at once so the device has one's products while another's are
+/// packed and summed.
+pub trait Products: Sync {
+    /// Products a call should bring in each group: what a submission runs in tens of
+    /// milliseconds. A longer call is cut into that many at a time.
+    fn piece_g1(&self) -> usize;
+    fn piece_g2(&self) -> usize;
+
+    /// Nanoseconds a full-width product in each group, the device alone: where the
+    /// caller's split starts, before it has timed a piece.
+    fn nanos_g1(&self) -> usize;
+    fn nanos_g2(&self) -> usize;
+
+    fn products_g1(
+        &self,
+        points: &[Xyzz<RawFq>],
+        scalars: &[Fr],
+    ) -> Result<Vec<Xyzz<RawFq>>, AccelError>;
+    fn products_g2(
+        &self,
+        points: &[Xyzz<RawFq2>],
+        scalars: &[Fr],
+    ) -> Result<Vec<Xyzz<RawFq2>>, AccelError>;
+}
+
 /// A [`GroupFft`] that checks the block length before any backend sees it.
 ///
 /// The trait states that `a.len()` is a power of two and nothing enforces it: a device

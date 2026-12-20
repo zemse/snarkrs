@@ -1931,6 +1931,136 @@ const TERMS_PER_TASK_MIN: usize = 512;
 /// per term where its neighbours pay two or three.
 const TERMS_PER_SUM: usize = 16;
 
+/// A device's ladders beside the pool's in [`compose`]: one group's of
+/// [`snarkrs_msm::Products`].
+pub(crate) struct Ladders<'a, F> {
+    /// Products a call runs in one submission.
+    pub piece: usize,
+    /// Nanoseconds a full-width product, before a piece has been timed.
+    pub nanos: usize,
+    #[allow(clippy::type_complexity)]
+    pub run: &'a (dyn Fn(&[Xyzz<F>], &[Fr]) -> Result<Vec<Xyzz<F>>, AccelError> + Sync),
+}
+
+/// Threads of [`compose`] that take tasks for the device, each gathering a piece,
+/// waiting on its submission and summing what comes back, so the device has one's
+/// products while the others are on the host. They are not the pool's: a pool thread
+/// waiting on the device is a ladder thread lost.
+const DEVICE_TAKERS: usize = 4;
+
+/// How long a taker waits for the pool's first task before it takes one itself.
+const DEVICE_WAIT: Duration = Duration::from_millis(3);
+
+/// What the pool must have left, at its rate so far, for a taker to take a piece: less
+/// than a submission's round trip and the piece would be the last thing to finish.
+const DEVICE_LATENCY: Duration = Duration::from_millis(10);
+
+/// Fewest ladders of a piece that go to the device: under it the taker's own thread has
+/// them done before a submission would come back.
+const DEVICE_MIN_LADDERS: usize = 1024;
+
+/// Fewest terms of a section's ladders that start the takers at all.
+const DEVICE_MIN_TERMS: usize = 4 * DEVICE_MIN_LADDERS;
+
+/// Most of [`Ladders::piece`] a taker asks for in terms, where most of a section's terms
+/// are of coefficient 1 or -1 or merge and a piece of them is few ladders.
+const DEVICE_PIECE_TERMS: usize = 8;
+
+/// The tasks of a [`compose`] nobody has taken, and what its two sides have finished, in
+/// terms. The pool takes a task from the front and the device's takers a run of them from
+/// the back, as BLS12-381's `mul_sums` splits its sums on Metal: every term left is one
+/// side's to take, the device's what leaves both sides done together at the rates so far,
+/// so the last tasks are not held by the slower side while the other waits.
+struct Sides<'a, A> {
+    tasks: &'a [Range<usize>],
+    /// Each task's ladder terms.
+    terms: &'a [usize],
+    /// The tasks nobody has taken, `lo..hi`, their terms and their output.
+    lo: usize,
+    hi: usize,
+    left: usize,
+    rest: &'a mut [A],
+    start: Instant,
+    /// Terms the pool holds and has finished, and the tasks it has finished.
+    pool_flight: usize,
+    pool_done: usize,
+    pool_tasks: usize,
+    /// Terms the device's takers hold and have finished, and when the first was taken.
+    dev_flight: usize,
+    dev_done: usize,
+    dev_start: Option<Instant>,
+    /// [`Ladders::nanos`].
+    dev_nanos: usize,
+}
+
+impl<'a, A> Sides<'a, A> {
+    /// The pool's next task: its slots, their output and its terms.
+    fn front(&mut self) -> Option<(Range<usize>, &'a mut [A], usize)> {
+        if self.lo == self.hi {
+            return None;
+        }
+        let (range, terms) = (self.tasks[self.lo].clone(), self.terms[self.lo]);
+        let (head, tail) = std::mem::take(&mut self.rest).split_at_mut(range.len());
+        self.rest = tail;
+        self.lo += 1;
+        self.left -= terms;
+        self.pool_flight += terms;
+        Some((range, head, terms))
+    }
+
+    /// A taker's next tasks, about `want` terms of them, as one range of slots: `None`
+    /// once the device's part of what is left is under a quarter of that, or the pool
+    /// would be done with all of it within [`DEVICE_LATENCY`].
+    fn back(&mut self, want: usize) -> Option<(Range<usize>, &'a mut [A], usize)> {
+        let now = Instant::now();
+        // A task in flight counts as half done: after the first of a dozen side by side,
+        // what is finished alone is a twelfth of the pool's rate.
+        let pool = (self.pool_done + self.pool_flight / 2) as f64
+            / (now - self.start).as_secs_f64().max(1e-6);
+        let pool = if self.pool_tasks == 0 { 0.0 } else { pool };
+        let dev = match self.dev_start {
+            Some(t) if self.dev_done > 0 => {
+                self.dev_done as f64 / (now - t).as_secs_f64().max(1e-6)
+            }
+            _ => 1e9 / self.dev_nanos.max(1) as f64,
+        };
+        let all = (self.left + self.dev_flight) as f64;
+        let part = (all * dev / (dev + pool)) as usize;
+        let room = part.saturating_sub(self.dev_flight).min(want);
+        if room < want / 4 || (self.left as f64) < pool * DEVICE_LATENCY.as_secs_f64() {
+            return None;
+        }
+        let (mut from, mut terms) = (self.hi, 0);
+        while from > self.lo && (from == self.hi || terms < room) {
+            from -= 1;
+            terms += self.terms[from];
+        }
+        if from == self.hi {
+            return None;
+        }
+        let range = self.tasks[from].start..self.tasks[self.hi - 1].end;
+        let rest = std::mem::take(&mut self.rest);
+        let (head, tail) = rest.split_at_mut(rest.len() - range.len());
+        self.rest = head;
+        self.hi = from;
+        self.left -= terms;
+        self.dev_flight += terms;
+        self.dev_start.get_or_insert(now);
+        Some((range, tail, terms))
+    }
+
+    fn pool_finished(&mut self, terms: usize) {
+        self.pool_flight -= terms;
+        self.pool_done += terms;
+        self.pool_tasks += 1;
+    }
+
+    fn dev_finished(&mut self, terms: usize) {
+        self.dev_flight -= terms;
+        self.dev_done += terms;
+    }
+}
+
 /// [`compose_points_g1`] over any group: `base` and `scalar` give a term's point and
 /// coefficient, `msm` takes what a slot of at least `MULTIEXP_MIN_TERMS` terms comes to
 /// ([`merged`]).
@@ -1943,11 +2073,18 @@ const TERMS_PER_SUM: usize = 16;
 /// one ladder on the sum of their bases ([`merge_slot`]). A task's slots come out affine
 /// on one inversion ([`settle`]). An error is the one of the lowest failing slot, as a
 /// serial walk would report it.
+///
+/// With a `device` the tasks are a queue of two ends ([`Sides`]): the pool's threads take
+/// from the front as before, and [`DEVICE_TAKERS`] threads from the back, whose ladders
+/// are the device's, a product a term, summed on the taker. A multiexp's slot among a
+/// taker's is left for the pool, which gathers it across its threads, once the queue is
+/// empty.
 pub(crate) fn compose<P, B, S, M>(
     slots: SlotRange<'_>,
     base: B,
     scalar: S,
     msm: M,
+    device: Option<Ladders<'_, P::RF>>,
 ) -> Result<Vec<Affine<P>>, CeremonyError>
 where
     P: RawCurve<RF: GlvField>,
@@ -1967,28 +2104,38 @@ where
     let ladders: usize = ladders.filter(|&n| n < MULTIEXP_MIN_TERMS).sum();
     let per_task = (ladders / (TASKS_PER_THREAD * rayon::current_num_threads()))
         .clamp(TERMS_PER_TASK_MIN, TERMS_PER_TASK);
-    let mut tasks = Vec::new();
+    let (mut tasks, mut task_terms) = (Vec::new(), Vec::new());
     let (mut from, mut terms) = (0, 0);
     for (i, slot) in slots.iter().enumerate() {
         if slot.len() < MULTIEXP_MIN_TERMS {
             terms += slot.len();
         }
-        if terms >= per_task {
+        if terms >= per_task || i + 1 == slots.len() {
             tasks.push(from..i + 1);
+            task_terms.push(terms);
             (from, terms) = (i + 1, 0);
         }
     }
-    if from < slots.len() {
-        tasks.push(from..slots.len());
-    }
     let mut acc = vec![Affine::<P>::identity(); slots.len()];
-    let mut rest = acc.as_mut_slice();
-    let mut parts = Vec::with_capacity(tasks.len());
-    for t in &tasks {
-        let (head, tail) = rest.split_at_mut(t.len());
-        parts.push((t.clone(), head));
-        rest = tail;
-    }
+    let sides = std::sync::Mutex::new(Sides {
+        tasks: &tasks,
+        terms: &task_terms,
+        lo: 0,
+        hi: tasks.len(),
+        left: ladders,
+        rest: acc.as_mut_slice(),
+        start: Instant::now(),
+        pool_flight: 0,
+        pool_done: 0,
+        pool_tasks: 0,
+        dev_flight: 0,
+        dev_done: 0,
+        dev_start: None,
+        dev_nanos: device.as_ref().map_or(0, |d| d.nanos),
+    });
+    let sides = || sides.lock().unwrap_or_else(|p| p.into_inner());
+    // The multiexps' slots of the takers' tasks.
+    let late = std::sync::Mutex::new(Vec::new());
     // A task's vectors are megabytes and no two tasks' the same length, so they are kept
     // from task to task: freed and allocated each time, macOS malloc cached a hundred of
     // them, 270 MB of footprint that nothing was using.
@@ -2006,34 +2153,34 @@ where
             den,
         }
     };
-    parts
-        .into_par_iter()
-        .for_each_init(init, |state, (range, acc)| {
+    // The ladders of the slots `range`, and the sums of their terms of coefficient 1 or
+    // -1 (most of them on some circuits), added straight in. A multiexp's slot keeps the
+    // identity there and has its point in `acc` already, or is `late`'s.
+    let gather =
+        |range: Range<usize>, state: &mut TaskState<P>, acc: &mut [Affine<P>], pool: bool| {
             let TaskState {
-                st,
                 points,
                 scalars,
                 ends,
                 which,
                 sum,
-                out,
                 keyed,
-                den,
+                ..
             } = state;
-            for v in [&mut *points, &mut *sum, &mut *out] {
-                v.clear();
-            }
+            points.clear();
+            sum.clear();
             scalars.clear();
             ends.clear();
             which.clear();
-            // Per slot: its terms of coefficient 1 or -1 (most of them on some circuits),
-            // added straight in, and then its ladders' sums. A multiexp's slot keeps the
-            // identity here and has its point already.
             sum.resize(range.len(), Xyzz::<P::RF>::ZERO);
             let minus_one = -Fr::one();
             'slots: for (k, slot) in slots.sub(range.clone()).iter().enumerate() {
                 let i = range.start + k;
                 if slot.len() >= MULTIEXP_MIN_TERMS {
+                    if !pool {
+                        late.lock().unwrap_or_else(|p| p.into_inner()).push(i);
+                        continue;
+                    }
                     match multiexp(slot, &base, &scalar, &msm) {
                         Ok(r) => acc[k] = r.into_affine(),
                         Err(e) => fail(i, e),
@@ -2078,15 +2225,110 @@ where
                     which.push(k);
                 }
             }
-            out.resize(ends.len(), Xyzz::ZERO);
-            glv::mul_sums_xyzz_in(st, points, scalars, ends, out);
-            for (o, &k) in out.iter().zip(which.iter()) {
-                if !o.is_zero() {
-                    sum[k].madd(o.x, o.y);
+        };
+    // The pool's ladders of a gathered task, each sum affine.
+    let on_cpu = |state: &mut TaskState<P>| {
+        let TaskState {
+            st,
+            points,
+            scalars,
+            ends,
+            which,
+            sum,
+            out,
+            ..
+        } = state;
+        out.clear();
+        out.resize(ends.len(), Xyzz::ZERO);
+        glv::mul_sums_xyzz_in(st, points, scalars, ends, out);
+        for (o, &k) in out.iter().zip(which.iter()) {
+            if !o.is_zero() {
+                sum[k].madd(o.x, o.y);
+            }
+        }
+    };
+    let on_pool = || {
+        (0..rayon::current_num_threads())
+            .into_par_iter()
+            .for_each_init(init, |state, _| loop {
+                let got = sides().front();
+                let Some((range, acc, terms)) = got else {
+                    break;
+                };
+                gather(range, state, acc, true);
+                on_cpu(state);
+                settle::<P>(&state.sum, &mut state.den, acc);
+                sides().pool_finished(terms);
+            });
+    };
+    let on_device = |d: &Ladders<'_, P::RF>| {
+        // Until the pool has finished a task there is no rate to split by, and a section
+        // of additions and short ladders is done in the time a submission takes: its
+        // tasks are well under this wait, and a task longer than it is the device's kind.
+        let waited = Instant::now();
+        while sides().pool_tasks == 0 && waited.elapsed() < DEVICE_WAIT {
+            std::thread::sleep(DEVICE_WAIT / 16);
+        }
+        let mut state = init();
+        // Terms the taker asks for a ladder it expects of them, by its last piece.
+        let mut per_ladder = 1.0f64;
+        loop {
+            let want = ((d.piece as f64 * per_ladder) as usize)
+                .clamp(d.piece, DEVICE_PIECE_TERMS * d.piece);
+            let got = sides().back(want);
+            let Some((range, acc, terms)) = got else {
+                break;
+            };
+            let first = range.start;
+            gather(range, &mut state, acc, false);
+            per_ladder = terms as f64 / state.points.len().max(1) as f64;
+            if state.points.len() < DEVICE_MIN_LADDERS {
+                on_cpu(&mut state);
+            } else {
+                match (d.run)(&state.points, &state.scalars) {
+                    Ok(products) => {
+                        let mut at = 0;
+                        for (&end, &k) in state.ends.iter().zip(state.which.iter()) {
+                            for o in &products[at..end] {
+                                state.sum[k].add_assign(o);
+                            }
+                            at = end;
+                        }
+                    }
+                    Err(e) => fail(first, e.into()),
                 }
             }
-            settle::<P>(sum, den, acc);
-        });
+            settle::<P>(&state.sum, &mut state.den, acc);
+            sides().dev_finished(terms);
+        }
+    };
+    match &device {
+        Some(d) if d.piece > 0 && ladders >= DEVICE_MIN_TERMS => std::thread::scope(|scope| {
+            for _ in 0..DEVICE_TAKERS {
+                scope.spawn(|| on_device(d));
+            }
+            on_pool();
+        }),
+        _ => on_pool(),
+    }
+    let late = late.into_inner().unwrap_or_else(|p| p.into_inner());
+    let points: Vec<_> = late
+        .par_iter()
+        .map(|&i| {
+            let slot = slots
+                .sub(i..i + 1)
+                .iter()
+                .next()
+                .expect("a slot of the range");
+            multiexp(slot, &base, &scalar, &msm)
+        })
+        .collect();
+    for (i, r) in late.into_iter().zip(points) {
+        match r {
+            Ok(r) => acc[i] = r.into_affine(),
+            Err(e) => fail(i, e),
+        }
+    }
     if let Some((_, e)) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(e);
     }
@@ -2633,12 +2875,58 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
         );
-        assert_eq!(compose(slots.all(), base, scalar, msm).unwrap(), want);
+        assert_eq!(compose(slots.all(), base, scalar, msm, None).unwrap(), want);
         let some = slots.range(n / 3..n / 2);
         assert_eq!(
-            compose(some, base, scalar, msm).unwrap(),
+            compose(some, base, scalar, msm, None).unwrap(),
             want[n / 3..n / 2]
         );
+        // A device beside a pool of one thread, which leaves it most of the tasks: its
+        // products are the host's, in a representative that is not affine, and the points
+        // are the same; a product it fails is the compose's error.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let products = |p: &[Xyzz<P::RF>], k: &[Fr]| {
+            calls.fetch_add(p.len(), std::sync::atomic::Ordering::Relaxed);
+            let u = P::RF::ONE.double().add(P::RF::ONE);
+            let (zz, zzz) = (u.sqr(), u.sqr().mul(u));
+            Ok(p.iter()
+                .zip(k)
+                .map(|(p, k)| {
+                    let q = glv::mul(p, k);
+                    Xyzz {
+                        x: q.x.mul(zz),
+                        y: q.y.mul(zzz),
+                        zz: q.zz.mul(zz),
+                        zzz: q.zzz.mul(zzz),
+                    }
+                })
+                .collect())
+        };
+        let one = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for piece in [DEVICE_MIN_LADDERS, 8 * DEVICE_MIN_LADDERS] {
+            let device = Ladders {
+                piece,
+                nanos: 0,
+                run: &products,
+            };
+            let got = one.install(|| compose(slots.all(), base, scalar, msm, Some(device)));
+            assert_eq!(got.unwrap(), want, "piece {piece}");
+        }
+        if n >= 3000 {
+            assert!(calls.load(std::sync::atomic::Ordering::Relaxed) > 0);
+            let device = Ladders {
+                piece: DEVICE_MIN_LADDERS,
+                nanos: 0,
+                run: &|_: &[Xyzz<P::RF>], _: &[Fr]| {
+                    Err(AccelError::device("test", "products", "refused"))
+                },
+            };
+            let got = one.install(|| compose(slots.all(), base, scalar, msm, Some(device)));
+            assert!(matches!(got, Err(CeremonyError::Accel(_))), "{got:?}");
+        }
         // The lowest failing slot's error, from a ladder's slot and from a multiexp's.
         let bad_at = |slot: usize| {
             let first = lists[slot][0];
@@ -2652,7 +2940,7 @@ mod tests {
         let (low, high) = (n / 2 + 1, n - 2);
         assert!(!lists[low].is_empty() && !lists[high].is_empty());
         let failing = |t: &PointTerm| bad_at(low)(t).and_then(|_| bad_at(high)(t));
-        let err = compose(slots.all(), failing, scalar, msm).unwrap_err();
+        let err = compose(slots.all(), failing, scalar, msm, None).unwrap_err();
         let serial = lists
             .iter()
             .flatten()
@@ -2660,9 +2948,104 @@ mod tests {
             .unwrap();
         assert_eq!(err.to_string(), serial.to_string());
         if n > 9 {
-            let err = compose(slots.all(), bad_at(9), scalar, msm).unwrap_err();
+            let err = compose(slots.all(), bad_at(9), scalar, msm, None).unwrap_err();
             assert!(matches!(err, CeremonyError::BadParams(_)));
         }
+    }
+
+    /// [`Sides`] hands every task out once with the output that is its slots', the
+    /// pool's from the front and a taker's from the back as one range of about the terms
+    /// it asked for, and a taker has nothing left beside a pool that is far faster.
+    #[test]
+    fn sides_hand_out_every_task_once() {
+        use rand_chacha::rand_core::{RngCore, SeedableRng};
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(11);
+        for round in 0..40 {
+            let n = 1 + (rng.next_u32() as usize) % 60;
+            let (mut tasks, mut terms, mut at) = (Vec::new(), Vec::new(), 0);
+            for _ in 0..n {
+                let len = 1 + (rng.next_u32() as usize) % 9;
+                tasks.push(at..at + len);
+                terms.push((rng.next_u32() as usize) % 700);
+                at += len;
+            }
+            let mut out: Vec<usize> = (0..at).collect();
+            let mut sides = Sides {
+                tasks: &tasks,
+                terms: &terms,
+                lo: 0,
+                hi: n,
+                left: terms.iter().sum(),
+                rest: out.as_mut_slice(),
+                start: Instant::now(),
+                pool_flight: 0,
+                pool_done: 0,
+                pool_tasks: 0,
+                dev_flight: 0,
+                dev_done: 0,
+                dev_start: None,
+                dev_nanos: 700,
+            };
+            let mut seen = vec![false; at];
+            let (mut front, mut back) = (0, at);
+            loop {
+                let pool = rng.next_u32() % 3 == 0;
+                let want = 1 + (rng.next_u32() as usize) % 2000;
+                let got = if pool {
+                    sides.front()
+                } else {
+                    sides.back(want)
+                };
+                let Some((range, acc, took)) = got else {
+                    // A taker is refused what is too little for it, and the pool nothing.
+                    if sides.lo < sides.hi {
+                        assert!(!pool && sides.left < want / 4, "round {round}");
+                        continue;
+                    }
+                    break;
+                };
+                assert_eq!(acc.to_vec(), range.clone().collect::<Vec<_>>());
+                for i in range.clone() {
+                    assert!(!std::mem::replace(&mut seen[i], true), "slot {i} twice");
+                }
+                if pool {
+                    assert_eq!(std::mem::replace(&mut front, range.end), range.start);
+                    sides.pool_finished(took);
+                    // Nothing the pool did in the test's microseconds counts as a rate.
+                    (sides.pool_done, sides.pool_tasks) = (0, 0);
+                } else {
+                    assert_eq!(std::mem::replace(&mut back, range.start), range.end);
+                    let tasks = tasks.iter().filter(|t| range.contains(&t.start));
+                    assert!(took < want + 700 || tasks.count() == 1);
+                    sides.dev_finished(took);
+                    sides.dev_done = 0;
+                }
+            }
+            assert!(seen.iter().all(|&s| s) && front == back && sides.left == 0);
+        }
+        let (tasks, terms) = (vec![0..4, 4..8, 8..12], vec![5000; 3]);
+        let mut out = [0usize; 12];
+        let mut sides = Sides {
+            tasks: &tasks,
+            terms: &terms,
+            lo: 0,
+            hi: 3,
+            left: 15000,
+            rest: out.as_mut_slice(),
+            start: Instant::now(),
+            pool_flight: 0,
+            pool_done: 1 << 40,
+            pool_tasks: 1,
+            dev_flight: 0,
+            dev_done: 0,
+            dev_start: None,
+            dev_nanos: 700,
+        };
+        assert!(sides.back(4096).is_none());
+        (sides.pool_done, sides.pool_tasks) = (0, 0);
+        let (range, _, took) = sides.back(4096).unwrap();
+        assert_eq!((range, took), (8..12, 5000));
+        assert!(sides.front().is_some() && sides.front().is_some() && sides.front().is_none());
     }
 
     #[test]
@@ -2674,7 +3057,7 @@ mod tests {
 
     #[test]
     fn compose_matches_the_literal_sums_g2() {
-        for (n, seed) in [(12, 4), (600, 5)] {
+        for (n, seed) in [(12, 4), (600, 5), (3000, 6)] {
             composes::<snarkrs_field::g2::Config>(n, seed);
         }
     }
@@ -2862,7 +3245,7 @@ mod tests {
         let msm = |_: &[G1Affine], _: &[Fr]| -> Result<G1Projective, AccelError> {
             panic!("small slot must stay on CPU")
         };
-        let got = compose(slots, |_| Ok(g), three, msm).unwrap();
+        let got = compose(slots, |_| Ok(g), three, msm, None).unwrap();
         for (p, &n) in got.iter().zip(&len) {
             assert_eq!(*p, (g * Fr::from(3 * n as u64)).into_affine());
         }
@@ -2874,7 +3257,7 @@ mod tests {
             }
         };
         assert!(matches!(
-            compose(slots, bad, three, msm),
+            compose(slots, bad, three, msm, None),
             Err(CeremonyError::BadParams(_))
         ));
     }

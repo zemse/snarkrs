@@ -376,7 +376,32 @@ inline void fft_mix_scale_impl(device const Xyzz<F>* in,
 }
 
 // ---------------------------------------------------------------------------
-// The kernels, one pair per group per compiled window width.
+// Products, a ladder a thread
+// ---------------------------------------------------------------------------
+
+// `out[d] <- [k_d] in[d]` for `d < n`: `ks` holds a decomposed scalar a point, laid out as
+// the twiddle table's entries are. `groth16 setup`'s ladders (`fft.rs`, `ProductKernels`),
+// which the host sums. Out of place and read-only on `in`, as the passes are.
+template <typename F, uint C>
+inline void fft_product_impl(device const Xyzz<F>* in,
+                             device Xyzz<F>* out,
+                             device const uint* ks,
+                             constant FftParams& p,
+                             uint tid) {
+    uint d = tid + p.gid_off;
+    if (d >= p.n) {
+        return;
+    }
+    uint k[8];
+    uint base = d * GLV_WORDS;
+    for (uint i = 0; i < 8u; i++) {
+        k[i] = ks[base + i];
+    }
+    out[d] = pt_mul_glv<F, C>(in[d], k, ks[base + 8u]);
+}
+
+// ---------------------------------------------------------------------------
+// The kernels, three per group per compiled window width.
 //
 // A macro rather than a template, for the reason `CER_LADDER_KERNELS` gives: MSL kernels
 // cannot be templates and the host selects a pipeline by name. `fft.rs` builds the same
@@ -397,6 +422,13 @@ inline void fft_mix_scale_impl(device const Xyzz<F>* in,
                                     constant FftParams& p [[buffer(3)]],     \
                                     uint tid [[thread_position_in_grid]]) {  \
         fft_mix_scale_impl<FT, C>(in, out, stw, p, tid);                     \
+    }                                                                        \
+    kernel void fft_product_##SUF(device const PTT* in [[buffer(0)]],        \
+                                  device PTT* out [[buffer(1)]],             \
+                                  device const uint* ks [[buffer(2)]],       \
+                                  constant FftParams& p [[buffer(3)]],       \
+                                  uint tid [[thread_position_in_grid]]) {    \
+        fft_product_impl<FT, C>(in, out, ks, p, tid);                        \
     }
 
 FFT_KERNELS(g1_c2, Fq, PtG1, 2u)

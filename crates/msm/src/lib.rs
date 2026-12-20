@@ -40,7 +40,7 @@ use glv::GlvField;
 use snarkrs_field::raw::RawField;
 use xyzz::{to_projective, RawCurve, Xyzz};
 
-pub use accel::{AccelError, CheckedGroupFft, GroupFft, KeyScale};
+pub use accel::{AccelError, CheckedGroupFft, GroupFft, KeyScale, Products};
 pub use grouped::{GroupBases, Groups};
 pub use packed::{PackedBases, PackedG1, PackedG2};
 pub use shifted::{ShiftedBases, ShiftedG1, ShiftedG2};
@@ -89,6 +89,12 @@ pub trait MsmBackend: Send + Sync {
             });
         }
         Ok(self.msm_g2(bases, scalars))
+    }
+
+    /// The backend's ladders for `groth16 setup`'s compose, once it has them ready: `None`,
+    /// the default, leaves every ladder to the pool.
+    fn products(&self) -> Option<&dyn Products> {
+        None
     }
 }
 

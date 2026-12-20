@@ -20,8 +20,10 @@
 //! this file and there is nothing to keep in step.
 
 use std::ptr::NonNull;
+use std::sync::Mutex;
 
 use ark_ec::scalar_mul::glv::GLVConfig;
+use objc2::rc::autoreleasepool;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLDispatchType,
@@ -39,7 +41,7 @@ use crate::ceremony::{cer_err, env_window, window_index, CER_WINDOWS};
 use crate::check::{self, CurveField, Reduced};
 use crate::enc::{dispatch_1d, read_back, set_params};
 use crate::kernels::{CEREMONY_MSL, FFT_MSL, FR_MSL, MSM_MSL, SEAL_MSL};
-use crate::layout::{Packed, PackedFq, PackedFq2};
+use crate::layout::{Packed, PackedFq, PackedFq2, PackedGlv};
 use crate::msm::{PackedXyzzG1, PackedXyzzG2};
 use crate::mtl::{self, Buffer, ComputePipelineState, Device};
 
@@ -204,6 +206,15 @@ trait FftGroup {
     const BUDGET: usize;
     /// Bytes one packed point takes, for the ping-pong scratch allocation.
     const SCRATCH: usize;
+    /// Products a command buffer of [`ProductKernels`] may hold: about 30 ms of either
+    /// group on the M2 Max, under what macOS kills a buffer for.
+    const PRODUCTS: usize;
+    /// This group's place in [`ProductKernels`]' pipelines and scratch.
+    const INDEX: usize;
+
+    /// `k` through this group's lattice as `pt_mul_glv` reads it, by the CPU ladder's
+    /// own [`glv::decompose`], whose eigenvalue is G1's.
+    fn split(k: &Fr) -> PackedGlv;
 
     fn pack(p: &Xyzz<Self::Raw>) -> Self::PackedPoint;
     fn unpack(p: &Self::PackedPoint) -> Xyzz<Self::Raw>;
@@ -228,6 +239,13 @@ impl FftGroup for FftG1 {
     // median and 148 ms at the top over the 52 G1 buffers of a power-17 run.
     const BUDGET: usize = 1 << 18;
     const SCRATCH: usize = core::mem::size_of::<PackedXyzzG1>();
+    const PRODUCTS: usize = 3 << 14;
+    const INDEX: usize = 0;
+
+    fn split(k: &Fr) -> PackedGlv {
+        let (k1, k2) = glv::decompose(k);
+        packed_glv(k1, k2)
+    }
 
     fn pack(p: &Xyzz<RawFq>) -> PackedXyzzG1 {
         PackedXyzzG1 {
@@ -277,6 +295,15 @@ impl FftGroup for FftG2 {
     // is unchanged at 3.57.
     const BUDGET: usize = 1 << 16;
     const SCRATCH: usize = core::mem::size_of::<PackedXyzzG2>();
+    const PRODUCTS: usize = 3 << 12;
+    const INDEX: usize = 1;
+
+    // On G2 `phi` is `[lambda^2]`: `k lambda = c1 + c2 lambda` is `k = c2 + c1 lambda^2`,
+    // `lambda` being a cube root of one.
+    fn split(k: &Fr) -> PackedGlv {
+        let (c1, c2) = glv::decompose(&(*k * glv::LAMBDA));
+        packed_glv(c2, c1)
+    }
 
     fn pack(p: &Xyzz<RawFq2>) -> PackedXyzzG2 {
         PackedXyzzG2 {
@@ -792,6 +819,242 @@ impl FftKernels {
 }
 
 const GROUP_IFFT: &str = "ceremony group inverse fft";
+const PRODUCTS: &str = "ceremony products";
+
+/// `k1 + lambda k2` as the two magnitudes and the sign word of a [`PackedGlv`].
+fn packed_glv(k1: i128, k2: i128) -> PackedGlv {
+    let mut out = PackedGlv {
+        k: [0; 8],
+        sign: u32::from(k1 < 0) | (u32::from(k2 < 0) << 1),
+    };
+    for (half, mag) in [(0, k1.unsigned_abs()), (4, k2.unsigned_abs())] {
+        for i in 0..4 {
+            out.k[half + i] = (mag >> (32 * i)) as u32;
+        }
+    }
+    out
+}
+
+/// A piece's three buffers in [`ProductKernels`], one piece's after another's.
+struct ProductScratch {
+    src: Buffer,
+    ks: Buffer,
+    dst: Buffer,
+    /// Products it has room for.
+    cap: usize,
+}
+
+/// The ladders of `groth16 setup`'s compose on the device: `fft_product`, the group
+/// FFT's GLV ladder a thread, on scalars the host has put through the lattice.
+///
+/// Its own library and two pipelines rather than [`FftKernels`]' sixteen: setup holds no
+/// transform, and the pool composes while this compiles. Every readback is checked as
+/// [`crate::ceremony::CeremonyKernels::point_mul_g1`]'s is, each point against the curve
+/// and one of the piece against the host's ladder, on the calling thread: the pool is
+/// busy with the ladders it kept.
+pub struct ProductKernels {
+    device: Device,
+    queue: crate::cb::Queue,
+    seal: crate::cb::Seal,
+    pso: [ComputePipelineState; 2],
+    /// Products a command buffer holds, by group.
+    piece: [usize; 2],
+    idle: [Mutex<Vec<ProductScratch>>; 2],
+}
+
+impl ProductKernels {
+    pub fn new() -> Result<Self, ProveError> {
+        let device = mtl::system_default()
+            .ok_or_else(|| cer_err("no Metal device; this machine cannot run the metal backend"))?;
+        Self::with_device(device)
+    }
+
+    pub fn with_device(device: Device) -> Result<Self, ProveError> {
+        let source = format!("{FR_MSL}\n{MSM_MSL}\n{CEREMONY_MSL}\n{FFT_MSL}\n{SEAL_MSL}\n");
+        let library = mtl::library(&device, &source)
+            .map_err(|e| cer_err(format!("MSL compilation failed: {e}")))?;
+        let pso = |name: String| -> Result<ComputePipelineState, ProveError> {
+            let f = mtl::function(&library, &name)
+                .map_err(|e| cer_err(format!("kernel {name} not found: {e}")))?;
+            mtl::pipeline(&device, &f).map_err(|e| cer_err(format!("pipeline {name}: {e}")))
+        };
+        let c1 = env_window("G16_METAL_FFT_C_G1", FFT_WINDOW_G1);
+        let c2 = env_window("G16_METAL_FFT_C_G2", FFT_WINDOW_G2);
+        let pso = [
+            pso(format!("fft_product_g1_c{c1}"))?,
+            pso(format!("fft_product_g2_c{c2}"))?,
+        ];
+        let queue = crate::cb::Queue::new(&device);
+        let seal = crate::cb::Seal::new(&device, &library)?;
+        Ok(Self {
+            device,
+            queue,
+            seal,
+            pso,
+            piece: [product_budget::<FftG1>(), product_budget::<FftG2>()],
+            idle: Default::default(),
+        })
+    }
+
+    /// Products a command buffer, both groups: the tests', which cross it with a few.
+    pub fn with_piece(mut self, products: usize) -> Self {
+        self.piece = [products.max(1); 2];
+        self
+    }
+
+    /// Products a call of [`Self::products_g1`] runs in one command buffer.
+    pub fn piece_g1(&self) -> usize {
+        self.piece[0]
+    }
+
+    pub fn piece_g2(&self) -> usize {
+        self.piece[1]
+    }
+
+    /// `out[i] = [scalars[i]] points[i]`, as a curve point and not limb for limb: the
+    /// caller's sums end affine.
+    pub fn products_g1(
+        &self,
+        points: &[Xyzz<RawFq>],
+        scalars: &[Fr],
+    ) -> Result<Vec<Xyzz<RawFq>>, ProveError> {
+        self.products::<FftG1>(points, scalars)
+    }
+
+    pub fn products_g2(
+        &self,
+        points: &[Xyzz<RawFq2>],
+        scalars: &[Fr],
+    ) -> Result<Vec<Xyzz<RawFq2>>, ProveError> {
+        self.products::<FftG2>(points, scalars)
+    }
+
+    fn products<G: FftGroup>(
+        &self,
+        points: &[Xyzz<G::Raw>],
+        scalars: &[Fr],
+    ) -> Result<Vec<Xyzz<G::Raw>>, ProveError>
+    where
+        G::Raw: glv::GlvField,
+    {
+        if points.len() != scalars.len() {
+            return Err(cer_err(format!(
+                "products over {}: {} points against {} scalars",
+                G::OP,
+                points.len(),
+                scalars.len()
+            )));
+        }
+        let per = self.piece[G::INDEX];
+        let pso = &self.pso[G::INDEX];
+        let b = G::Raw::b();
+        let mut out = Vec::with_capacity(points.len());
+        for (ci, (pts, scs)) in points.chunks(per).zip(scalars.chunks(per)).enumerate() {
+            let n = pts.len();
+            let s = self.scratch::<G>(n.max(per.min(points.len())))?;
+            // SAFETY: room for `n` of each (`ProductScratch::cap`), and no command
+            // buffer that reads or writes the scratch is in flight: it is this call's.
+            let (src, ks) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut(
+                        s.src.contents().cast::<G::PackedPoint>().as_ptr(),
+                        n,
+                    ),
+                    core::slice::from_raw_parts_mut(
+                        s.ks.contents().cast::<PackedGlv>().as_ptr(),
+                        n,
+                    ),
+                )
+            };
+            for (d, p) in src.iter_mut().zip(pts) {
+                *d = G::pack(p);
+            }
+            for (d, k) in ks.iter_mut().zip(scs) {
+                *d = G::split(k);
+            }
+            let p = FftParams {
+                n: n as u32,
+                ..Default::default()
+            };
+            // One product of the piece on the host, to hold the readback to.
+            let at = check::spot(n, ci as u64 ^ (n as u64) << 32);
+            let want = glv::mul(&pts[at], &scs[at]);
+            let ran = autoreleasepool(|_| {
+                crate::cb::with_retry(&self.queue, |queue| {
+                    let cb = crate::cb::command_buffer(queue);
+                    let enc = mtl::encoder(&cb);
+                    enc.setComputePipelineState(pso);
+                    mtl::set_buffer(&enc, 0, &s.src, 0);
+                    mtl::set_buffer(&enc, 1, &s.dst, 0);
+                    mtl::set_buffer(&enc, 2, &s.ks, 0);
+                    set_params(&enc, 3, &p);
+                    dispatch_1d(&enc, pso, n, THREADGROUP);
+                    let token = self.seal.encode(&enc);
+                    enc.endEncoding();
+                    cb.commit();
+                    self.seal.wait(&cb, token, PRODUCTS)?;
+                    crate::cb::stored(&s.dst);
+                    // SAFETY: the command buffer completed, and `n` points of this type
+                    // is exactly what the kernel wrote.
+                    let got: &[G::PackedPoint] = unsafe { read_back(&s.dst, n) };
+                    let start = out.len();
+                    for (i, g) in got.iter().enumerate() {
+                        let q = G::unpack(g);
+                        if !g.reduced() || !check::xyzz_on_curve(&q, b) {
+                            out.truncate(start);
+                            return Err(check::wrong(
+                                PRODUCTS,
+                                format!("product {i} is not on the curve"),
+                            ));
+                        }
+                        out.push(q);
+                    }
+                    if !check::same_point(&out[start + at], &want) {
+                        out.truncate(start);
+                        return Err(check::wrong(
+                            PRODUCTS,
+                            format!("product {at} is not the host ladder's"),
+                        ));
+                    }
+                    Ok(())
+                })
+            });
+            self.idle[G::INDEX]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(s);
+            ran?;
+        }
+        Ok(out)
+    }
+
+    /// Scratch for `n` products: an idle one that has the room, or a new one.
+    fn scratch<G: FftGroup>(&self, n: usize) -> Result<ProductScratch, ProveError> {
+        let mut idle = self.idle[G::INDEX]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(at) = idle.iter().position(|s| s.cap >= n) {
+            return Ok(idle.swap_remove(at));
+        }
+        drop(idle);
+        let buf = |size: usize| {
+            crate::alloc::shared(&self.device, crate::alloc::bytes(&[n.max(1), size])?)
+        };
+        Ok(ProductScratch {
+            src: buf(G::SCRATCH)?,
+            ks: buf(core::mem::size_of::<PackedGlv>())?,
+            dst: buf(G::SCRATCH)?,
+            cap: n,
+        })
+    }
+}
+
+/// [`FftGroup::PRODUCTS`], or `G16_METAL_PRODUCTS_G1` and `_G2` for a sweep.
+fn product_budget<G: FftGroup>() -> usize {
+    env_usize(["G16_METAL_PRODUCTS_G1", "G16_METAL_PRODUCTS_G2"][G::INDEX])
+        .unwrap_or(G::PRODUCTS)
+        .max(1)
+}
 
 /// The primitive `2^bits`-th root of unity, the one `twiddle_table` raises to its powers.
 fn primitive_root(bits: u32) -> Fr {
@@ -1281,6 +1544,112 @@ mod tests {
 
     /// Every block size from 2^0 to 2^12, which is every size a ptau file below power 12
     /// contains and the shape of every pass count from zero to thirteen.
+    fn product_kernels() -> Option<ProductKernels> {
+        if mtl::system_default().is_none() {
+            resources::skip("product kernels: no Metal device");
+            return None;
+        }
+        Some(ProductKernels::new().expect("product kernels"))
+    }
+
+    /// The scalars the products run: the corners of the recoding and of the lattice, then
+    /// `extra` of the whole field.
+    fn product_scalars(seed: u64, extra: usize) -> Vec<Fr> {
+        use ark_ff::UniformRand;
+        use ark_std::rand::{rngs::StdRng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(seed);
+        let l = glv::LAMBDA;
+        let mut v = vec![
+            Fr::from(0u64),
+            Fr::ONE,
+            Fr::from(2u64),
+            Fr::from(3u64),
+            -Fr::ONE,
+            -Fr::from(2u64),
+            l,
+            -l,
+            l * l,
+            l + Fr::ONE,
+            Fr::from(u64::MAX),
+            Fr::from(u128::MAX),
+        ];
+        v.extend((0..extra).map(|_| Fr::rand(&mut rng)));
+        v
+    }
+
+    /// [`ProductKernels`] against the CPU's ladder in both groups: scalars of the whole
+    /// field and the corners, a point at infinity every fifth, representatives that are
+    /// not affine, in one command buffer and across several.
+    #[test]
+    fn products_match_the_cpu_ladder() {
+        let Some(k) = product_kernels() else { return };
+        let ks = product_scalars(0x5eed_4100, 90);
+        let mut rng = Lcg(0x5eed_4101);
+        let p1: Vec<Xyzz<RawFq>> = (0..ks.len())
+            .map(|i| match i % 5 {
+                4 => Xyzz::ZERO,
+                _ => scaled_g1(rng.fr(), rng.word()),
+            })
+            .collect();
+        let p2: Vec<Xyzz<RawFq2>> = (0..ks.len())
+            .map(|i| match i % 5 {
+                4 => Xyzz::ZERO,
+                _ => scaled_g2(rng.fr(), rng.word()),
+            })
+            .collect();
+        let want1: Vec<_> = p1.iter().zip(&ks).map(|(p, s)| glv::mul(p, s)).collect();
+        let want2: Vec<_> = p2.iter().zip(&ks).map(|(p, s)| glv::mul(p, s)).collect();
+        let mut k = k;
+        for piece in [1 << 15, 7, 1] {
+            k = k.with_piece(piece);
+            assert!(
+                same_g1(&k.products_g1(&p1, &ks).unwrap(), &want1),
+                "{piece}"
+            );
+            assert!(
+                same_g2(&k.products_g2(&p2, &ks).unwrap(), &want2),
+                "{piece}"
+            );
+        }
+        assert!(k.products_g1(&[], &[]).unwrap().is_empty());
+        assert!(k.products_g2(&p2[..2], &ks[..3]).is_err());
+    }
+
+    /// A refused submission of [`ProductKernels`] is re-run from its inputs, on a new
+    /// queue after an ignored one, and a store the device reported and did not make is
+    /// refused by the readback's checks and re-run; wrong on every attempt, the call fails.
+    #[test]
+    fn product_submissions_recover() {
+        use crate::cb::inject::{self, Fault};
+        let Some(k) = product_kernels() else { return };
+        let pts = vec![scaled_g1(Fr::from(7u64), 3), scaled_g1(Fr::from(9u64), 5)];
+        let ks = &[Fr::from(11u64), product_scalars(0x5eed_4200, 1)[12]];
+        let want: Vec<_> = pts.iter().zip(ks).map(|(p, s)| glv::mul(p, s)).collect();
+        for fault in [Fault::Status, Fault::Ignored, Fault::WrongStore] {
+            let queue = k.queue.get();
+            inject::arm_with(Some((0, fault)), false);
+            let got = k.products_g1(&pts, ks).unwrap();
+            assert!(inject::fired());
+            assert_eq!(inject::calls(), 2);
+            assert!(same_g1(&got, &want));
+            assert_eq!(
+                !std::ptr::eq(&*queue, &*k.queue.get()),
+                fault == Fault::Ignored
+            );
+            inject::arm(None);
+        }
+        for fault in [Fault::Ignored, Fault::WrongStore] {
+            inject::arm_with(Some((0, fault)), true);
+            assert!(matches!(
+                k.products_g1(&pts, ks),
+                Err(ProveError::Device { .. })
+            ));
+            assert_eq!(inject::calls(), crate::cb::RETRIES);
+            inject::arm(None);
+        }
+        assert!(same_g1(&k.products_g1(&pts, ks).unwrap(), &want));
+    }
+
     #[test]
     fn ifft_g1_matches_the_cpu_at_every_block_size() {
         let Some(k) = kernels() else { return };

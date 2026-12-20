@@ -86,6 +86,16 @@ for a public call, a beacon's key scale or a batch of setup's slot sums.
 `G16_BLS_METAL_PROFILE` prints each call's time and, for a secret one, its stages on stderr. A contribution checks the next batch of points while the key scale runs
 on this one, on a side pool of up to four threads, so the device does not wait on it.
 
+On BN254, `groth16 setup` and `zkey verify r1cs` on Metal run a section's ladders on the
+device beside the pool's: the pool takes the section's tasks from the front and four threads
+take them from the back for the device, a product a term, until the two meet, the device's
+part what the two rates so far leave it. Both read public data, the circuit's coefficients
+and a ptau's points. `G16_METAL_PRODUCTS_G1` and `_G2` (49152 and 12288) are the products a
+command buffer holds, and `G16_METAL_PRODUCTS=0` leaves every ladder to the pool. The
+kernels compile on a thread of their own, a few seconds on a binary's first run and
+milliseconds from the shader cache after: until they are ready the pool composes alone, and
+the command waits for a compile it started before it exits, so the next run has them.
+
 ## failure policies
 
 Checked `prove` verifies its proof before returning it. Backend-internal submission

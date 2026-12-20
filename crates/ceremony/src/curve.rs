@@ -476,7 +476,19 @@ impl CeremonyCurve for Bn254 {
         B: Fn(&PointTerm) -> Result<snarkrs_field::G1Affine, CeremonyError> + Sync,
         S: Fn(&PointTerm) -> Result<snarkrs_field::Fr, CeremonyError> + Sync,
     {
-        crate::setup::compose(slots, base, scalar, |b, s| msm.try_msm_g1(b, s))
+        let run;
+        let device = match msm.products() {
+            Some(d) => {
+                run = move |p: &[_], k: &[_]| d.products_g1(p, k);
+                Some(crate::setup::Ladders {
+                    piece: d.piece_g1(),
+                    nanos: d.nanos_g1(),
+                    run: &run,
+                })
+            }
+            None => None,
+        };
+        crate::setup::compose(slots, base, scalar, |b, s| msm.try_msm_g1(b, s), device)
     }
 
     fn compose_g2<B, S>(
@@ -489,7 +501,19 @@ impl CeremonyCurve for Bn254 {
         B: Fn(&PointTerm) -> Result<snarkrs_field::G2Affine, CeremonyError> + Sync,
         S: Fn(&PointTerm) -> Result<snarkrs_field::Fr, CeremonyError> + Sync,
     {
-        crate::setup::compose(slots, base, scalar, |b, s| msm.try_msm_g2(b, s))
+        let run;
+        let device = match msm.products() {
+            Some(d) => {
+                run = move |p: &[_], k: &[_]| d.products_g2(p, k);
+                Some(crate::setup::Ladders {
+                    piece: d.piece_g2(),
+                    nanos: d.nanos_g2(),
+                    run: &run,
+                })
+            }
+            None => None,
+        };
+        crate::setup::compose(slots, base, scalar, |b, s| msm.try_msm_g2(b, s), device)
     }
 
     fn secret_fr_mul(a: &snarkrs_field::Fr, b: &snarkrs_field::Fr) -> snarkrs_field::Fr {
