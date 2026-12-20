@@ -3,7 +3,8 @@
 //! BLS/BN254 ratio.
 //!
 //! `cargo run --release -p snarkrs-wgpu --example bls_wgpu_ab -- js_16x16_d32`
-//! Env: `ROUNDS` (default 6), `REPS` per round (3), `CPU=0` / `BN=0` to skip a row.
+//! Env: `ROUNDS` (default 6), `REPS` per round (3), `CPU=0` / `BN=0` to skip a row, `CW=1`
+//! for the wgpu prover under constant work.
 //! Prints per row the median of means, p25 and min of the warm `h_and_msms` + assembly.
 
 use std::path::Path;
@@ -52,7 +53,11 @@ fn main() {
     };
     let (pk, w) = load_bls();
     let t = Instant::now();
-    let gpu = BlsWgpuProver::new().unwrap();
+    let gpu = match env("CW", 0) {
+        1 => BlsWgpuProver::constant_work(),
+        _ => BlsWgpuProver::new(),
+    }
+    .unwrap();
     let wg = gpu.prepare(pk).unwrap();
     eprintln!(
         "bls-wgpu prepared in {:.0} ms (B in G2 on the {})",

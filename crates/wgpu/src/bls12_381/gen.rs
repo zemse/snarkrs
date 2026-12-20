@@ -12,12 +12,17 @@
 //! picks the operation (`PT_ADD`, `PT_MADD`, `PT_DBL`) as data. `tests/bls12_381_wgsl.rs`
 //! counts the call sites in every emitted entry point.
 //!
-//! The MSM is a counting sort followed by one segmented sum, used three ways:
+//! The MSM is a counting sort followed by one segmented sum, used three ways (and a fourth
+//! time before the sort, keyed by value, when the witness is grouped):
 //!
 //! * `seg0` walks the sorted entries in fixed-length slices, one thread a slice, with a
 //!   mixed addition per entry. A bucket run that lies inside one slice is complete and is
 //!   written to its bucket; a run that crosses a slice edge leaves a partial in one of the
-//!   slice's two spill slots, keyed by the bucket. The slots come out sorted by key.
+//!   slice's two spill slots, keyed by the bucket. The slots come out sorted by key. It can
+//!   run as several dispatches, each a few entries of every slice, a slice's sum kept on
+//!   the device between them (`SegP`), which is how a browser's submissions are cut.
+//!   `segx` is the same walk over XYZZ points with a full addition: a grouped witness's
+//!   sums as bases (`super::msm`).
 //! * `segp` is the same walk over (key, point) slots with a full addition, so the spill
 //!   slots of one level are the entries of the next, until one slice holds them all. A
 //!   bucket that 100,000 scalars equal to 1 land in costs a tree, not a serial chain, and
@@ -57,7 +62,7 @@ pub mod entry {
     pub const SCATTER: &str = "bls_scatter";
 }
 
-/// Point module entry point for `g`: `seg0`, `segp` or `reduce`.
+/// Point module entry point for `g`: `seg0`, `segx`, `segp` or `reduce`.
 pub fn point_entry(g: Group, which: &str) -> String {
     format!("{}_{which}", g.lo())
 }
@@ -115,6 +120,8 @@ pub mod bind {
     pub const BK: u32 = 10;
     pub const CNTR: u32 = 11;
     pub const RP: u32 = 12;
+    pub const XB: u32 = 13;
+    pub const STATE: u32 = 14;
 }
 
 /// The emitter options this backend generates with: the WGSL defaults (microcoded points,
@@ -588,9 +595,85 @@ pub fn int_module(o: &Options, local_log: u32) -> String {
     s
 }
 
+/// `seg0` and `segx`: one walk, two ways to load an entry's point.
+const SEG: &str = r#"{{DOC}}
+@compute @workgroup_size({{WG}})
+fn {{G}}_{{NAME}}(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
+              @builtin(local_invocation_index) lid: u32) {
+    let t = bls_lin(wid, nwg, lid, {{WG}}u);
+    if (t >= SP.slices) { return; }
+    let st = SP.soff + t;
+    if (SP.i0 == 0u) {
+        SKEYS[2u * st] = BLS_EMPTY;
+        SKEYS[2u * st + 1u] = BLS_EMPTY;
+    }
+    let total = min(TOT[0], SP.m);
+    let start = t * SP.l;
+    if (start >= total) { return; }
+    let end = min(start + SP.l, total);
+    // This dispatch's entries of the slice; an earlier one may have reached its end.
+    let ia = start + SP.i0;
+    if (SP.i0 > 0u && ia >= end) { return; }
+    let ib = min(start + (SP.i1 & 0x3fffffffu), end);
+    let cp = start > 0u && KEYS[start - 1u] == KEYS[start];
+    let cn = end < total && KEYS[end] == KEYS[end - 1u];
+    var cur = KEYS[start];
+    var acc = {{G}}_zero();
+    var first = true;
+    if (SP.i0 > 0u) {
+        // The keys are sorted, so the run in hand is the slice's first if it has its key.
+        cur = KEYS[ia - 1u];
+        first = cur == KEYS[start];
+        acc = STATE[2u * st + ((SP.i1 >> 30u) & 1u)];
+    }
+    var i = ia;
+    loop {
+        let at_end = i == end;
+        if (i == ib && !at_end) {
+            STATE[2u * st + (SP.i1 >> 31u)] = acc;
+            break;
+        }
+        var k = cur;
+        if (!at_end) { k = KEYS[i]; }
+        if (at_end || k != cur) {
+            if (first && cp) {
+                SKEYS[2u * st] = SP.a + cur;
+                SPTS[2u * st] = acc;
+                if (at_end && cn) {
+                    SKEYS[2u * st + 1u] = SP.a + cur;
+                    SPTS[2u * st + 1u] = {{G}}_zero();
+                }
+            } else if (at_end && cn) {
+                SKEYS[2u * st + 1u] = SP.a + cur;
+                SPTS[2u * st + 1u] = acc;
+            } else {
+                OUT[SP.a + cur] = acc;
+            }
+            if (at_end) { break; }
+            cur = k;
+            acc = {{G}}_zero();
+            first = false;
+        }
+        let e = ENT[i];
+{{LOAD}}
+        if ((e >> 31u) != 0u) { b.y = {{F}}_neg(b.y); }
+        acc = {{G}}_vm({{KIND}}u, acc, b);
+        i = i + 1u;
+    }
+}
+
+"#;
+
 const POINTS: &str = r#"
 const BLS_EMPTY: u32 = 0xffffffffu;
-struct SegP { l: u32, m: u32, slices: u32, coff: u32, cw: u32, p5: u32, p6: u32, p7: u32 }
+// A level 0 can be several dispatches, cut in time: one runs entries [i0, i1) of every
+// slice, and a slice it leaves unfinished keeps its sum in STATE, which the next takes up.
+// STATE has two halves: a dispatch reads the one bit 30 of `i1` names and writes the one
+// bit 31 names, which `Steps::settle` sets so that no dispatch of a submission writes what
+// the submission's first reads. Slice t's slots are at `soff + t` and its keys
+// `a + key`, so the level 0s of several jobs fill one run of slots and buckets and share
+// the levels after. For `segp`, `a` is 1 under constant work.
+struct SegP { l: u32, m: u32, slices: u32, coff: u32, a: u32, i0: u32, i1: u32, soff: u32 }
 @group(0) @binding({{KEYS}}) var<storage, read> KEYS: array<u32>;
 @group(0) @binding({{ENT}}) var<storage, read> ENT: array<u32>;
 @group(0) @binding({{BASES}}) var<storage, read> BASES: array<{{AFF}}>;
@@ -601,61 +684,10 @@ struct SegP { l: u32, m: u32, slices: u32, coff: u32, cw: u32, p5: u32, p6: u32,
 @group(0) @binding({{SP}}) var<uniform> SP: SegP;
 @group(0) @binding({{PKEYS}}) var<storage, read> PKEYS: array<u32>;
 @group(0) @binding({{PPTS}}) var<storage, read> PPTS: array<{{PT}}>;
+@group(0) @binding({{XB}}) var<storage, read> XB: array<{{PT}}>;
+@group(0) @binding({{STATE}}) var<storage, read_write> STATE: array<{{PT}}>;
 
-// Level 0 of the segmented sum: slice t of the sorted entries, one mixed addition an entry,
-// through the kernel's one vm call site.
-@compute @workgroup_size({{WG}})
-fn {{G}}_seg0(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-              @builtin(local_invocation_index) lid: u32) {
-    let t = bls_lin(wid, nwg, lid, {{WG}}u);
-    if (t >= SP.slices) { return; }
-    SKEYS[2u * t] = BLS_EMPTY;
-    SKEYS[2u * t + 1u] = BLS_EMPTY;
-    let total = min(TOT[0], SP.m);
-    let start = t * SP.l;
-    if (start >= total) { return; }
-    let end = min(start + SP.l, total);
-    let cp = start > 0u && KEYS[start - 1u] == KEYS[start];
-    let cn = end < total && KEYS[end] == KEYS[end - 1u];
-    var cur = KEYS[start];
-    var acc = {{G}}_zero();
-    var first = true;
-    var i = start;
-    loop {
-        let at_end = i == end;
-        var k = cur;
-        if (!at_end) { k = KEYS[i]; }
-        if (at_end || k != cur) {
-            if (first && cp) {
-                SKEYS[2u * t] = cur;
-                SPTS[2u * t] = acc;
-                if (at_end && cn) {
-                    SKEYS[2u * t + 1u] = cur;
-                    SPTS[2u * t + 1u] = {{G}}_zero();
-                }
-            } else if (at_end && cn) {
-                SKEYS[2u * t + 1u] = cur;
-                SPTS[2u * t + 1u] = acc;
-            } else {
-                OUT[cur] = acc;
-            }
-            if (at_end) { break; }
-            cur = k;
-            acc = {{G}}_zero();
-            first = false;
-        }
-        let e = ENT[i];
-        let p = BASES[SP.coff + (e & 0x7fffffffu)];
-        var b: {{PT}};
-        b.x = p.x;
-        b.y = p.y;
-        if ((e >> 31u) != 0u) { b.y = {{F}}_neg(p.y); }
-        acc = {{G}}_vm(1u, acc, b);
-        i = i + 1u;
-    }
-}
-
-// Levels 1 and up: the same walk over (key, point) slots with full additions. A run keyed
+{{SEG0}}{{SEGX}}// Levels 1 and up: the same walk over (key, point) slots with full additions. A run keyed
 // BLS_EMPTY is never written, and adds nothing unless `cw` (constant work) is 1, when every
 // slot costs its addition and an empty one's result is dropped.
 @compute @workgroup_size({{WG}})
@@ -700,7 +732,7 @@ fn {{G}}_segp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw
             acc = {{G}}_zero();
             first = false;
         }
-        if (cur != BLS_EMPTY || SP.cw == 1u) {
+        if (cur != BLS_EMPTY || SP.a == 1u) {
             let r = {{G}}_vm(0u, acc, PPTS[i]);
             if (cur != BLS_EMPTY) { acc = r; }
         }
@@ -712,7 +744,9 @@ fn {{G}}_segp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nw
 // S and T from the top (T = sum (k - lo + 1) B_k), then lo * S by double-and-add, then
 // T + lo * S, keyed by the window. One vm call site; the step picks kind and operands. An
 // empty bucket adds nothing unless `cw` (constant work) is 1, when it adds the identity.
-struct RedP { nb: u32, groups: u32, range: u32, nw: u32, cw: u32, p5: u32, p6: u32, p7: u32 }
+// `jobs` jobs' buckets back to back, `kstride` keys a job, under one sort's counts: thread t
+// is job (t / groups) / nw, window (t / groups) % nw, and its slot's key is t / groups.
+struct RedP { nb: u32, groups: u32, range: u32, nw: u32, cw: u32, jobs: u32, kstride: u32, p7: u32 }
 @group(0) @binding({{BK}}) var<storage, read> BK: array<{{PT}}>;
 @group(0) @binding({{CNTR}}) var<storage, read> CNTR: array<u32>;
 @group(0) @binding({{RP}}) var<uniform> RP: RedP;
@@ -721,8 +755,10 @@ struct RedP { nb: u32, groups: u32, range: u32, nw: u32, cw: u32, p5: u32, p6: u
 fn {{G}}_reduce(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
                 @builtin(local_invocation_index) lid: u32) {
     let t = bls_lin(wid, nwg, lid, {{WG}}u);
-    if (t >= RP.nw * RP.groups) { return; }
-    let w = t / RP.groups;
+    if (t >= RP.jobs * RP.nw * RP.groups) { return; }
+    let wj = t / RP.groups;
+    let w = wj % RP.nw;
+    let kb = (wj / RP.nw) * RP.kstride + w * RP.nb;
     let lo = (t % RP.groups) * RP.range;
     let hi = min(lo + RP.range, RP.nb);
     var s = {{G}}_zero();
@@ -747,7 +783,7 @@ fn {{G}}_reduce(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) 
             let empty = CNTR[w * RP.nb + k] == 0u;
             if (empty && RP.cw == 0u) { continue; }
             a = s;
-            b = BK[w * RP.nb + k];
+            b = BK[kb + k];
             if (empty) { b = {{G}}_zero(); }
         } else if (phase == 1u) {
             phase = 0u;
@@ -782,12 +818,13 @@ fn {{G}}_reduce(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) 
         let r = {{G}}_vm(kind, a, b);
         if (dst == 0u) { s = r; } else if (dst == 1u) { acc = r; } else { m = r; }
     }
-    SKEYS[t] = w;
+    SKEYS[t] = wj;
     SPTS[t] = acc;
 }
 "#;
 
-/// The point module for `g`: the field and curve preludes and `seg0`, `segp`, `reduce`.
+/// The point module for `g`: the field and curve preludes and `seg0`, `segx`, `segp`,
+/// `reduce`.
 pub fn point_module(o: &Options, g: Group) -> String {
     let mut s = format!("// snarkrs-wgpu BLS12-381 {} point module\n", g.lo());
     s.push_str(&emit::field(Dialect::Wgsl, o));
@@ -795,9 +832,34 @@ pub fn point_module(o: &Options, g: Group) -> String {
     s.push_str(LIN);
     let b = |v: u32| v.to_string();
     use bind::*;
+    let seg = |name: &str, doc: &str, load: &str, kind: u32| {
+        SEG.replace("{{NAME}}", name)
+            .replace("{{DOC}}", doc)
+            .replace("{{LOAD}}", load)
+            .replace("{{KIND}}", &kind.to_string())
+    };
+    let seg0 = seg(
+        "seg0",
+        "// Level 0 of the segmented sum: slice t of the sorted entries, one mixed addition an entry,\n\
+         // through the kernel's one vm call site.",
+        "        let p = BASES[SP.coff + (e & 0x7fffffffu)];\n        var b: {{PT}};\n        \
+         b.x = p.x;\n        b.y = p.y;",
+        emit::PT_MADD,
+    );
+    let segx = seg(
+        "segx",
+        "// Level 0 over XYZZ points, a grouped witness's sums: the same walk, one full addition an\n\
+         // entry.",
+        "        var b = XB[SP.coff + (e & 0x7fffffffu)];",
+        emit::PT_ADD,
+    );
     s.push_str(&fill(
         POINTS,
         &[
+            ("{{SEG0}}", seg0),
+            ("{{SEGX}}", segx),
+            ("{{XB}}", b(XB)),
+            ("{{STATE}}", b(STATE)),
             ("{{KEYS}}", b(KEYS)),
             ("{{ENT}}", b(ENT)),
             ("{{BASES}}", b(BASES)),
@@ -839,7 +901,7 @@ mod tests {
         let o = Options::default_for(Dialect::Wgsl);
         for g in [Group::G1, Group::G2] {
             let src = point_module(&o, g);
-            for which in ["seg0", "segp", "reduce"] {
+            for which in ["seg0", "segx", "segp", "reduce"] {
                 let e = point_entry(g, which);
                 let b = body(&src, &e);
                 let sites = b.matches(&format!("{}_vm(", g.lo())).count();

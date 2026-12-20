@@ -12,8 +12,22 @@
 //! its own, so a submission macOS cuts short under load is the only thing run again.
 //! Every submission is idempotent: it clears or fully rewrites everything it reads that an
 //! earlier attempt could have left half written. In a browser a piece over
-//! `msm::SUBMIT_MADDS` is cut into several submissions first, since Chrome loses the
-//! device on a kill rather than letting it be retried.
+//! `msm::SUBMIT_MADDS` is cut into several submissions, since Chrome loses the device on a
+//! kill rather than letting it be retried: the piece keeps its one sort and its one plan,
+//! a level 0 runs as dispatches of a few entries of every slice, and a submission ends
+//! between two of them or before a job's levels and reduction
+//! (`pipes::Steps::submissions`), the sorted entries, the slices' sums, the slots and the
+//! buckets staying on the device from one to the next.
+//!
+//! # The witness grouped by value
+//!
+//! Under variable work, when the planner's costs say so (`BlsWgpuCircuit::group_witness`),
+//! the witness MSMs do not run over the witness: its nonzero entries are grouped by value
+//! on the host (`msm::Grouping`), a pre-sum per query adds each value's bases on the
+//! device (one mixed addition a member, the same level 0 and levels keyed by group), and
+//! A, B in G1, L and the device's B in G2 are one piece over the distinct values' sort,
+//! their bases the pre-sums' XYZZ points (`segx`). H then runs alone. The points that come
+//! back are the same sums, so a proof is bit for bit what the plain path gives.
 //!
 //! # B in G2
 //!
@@ -37,8 +51,8 @@ use snarkrs_groth16::{HPolyOf, MsmOutputsOf, ProveError, StageTimings};
 use super::gen;
 use super::h::{encode_to_std, fr_buffer, witness_bytes, HTables};
 use super::msm::{
-    cut, encode_piece, horner_g1, horner_g2, pt_bytes, readback_bytes, witness_bits, BaseSet,
-    PieceJob, Plan, ScalarBits, Scalars, Scratch, Work,
+    encode_piece, grouping_pays, horner_g1, horner_g2, pt_bytes, readback_bytes, witness_bits,
+    BaseSet, Grouping, Grow, PieceJob, Plan, Presum, ScalarBits, Scalars, Scratch, Work,
 };
 use super::pipes::{self, Module, Params, Steps};
 use crate::device::{bad, WgpuBackend};
@@ -432,6 +446,33 @@ enum Out {
     L,
 }
 
+/// One job of a [`Piece`].
+struct Job<'a> {
+    out: Out,
+    module: &'a Module,
+    group: Group,
+    bases: wgpu::Buffer,
+    coff: u32,
+    xyzz: bool,
+}
+
+/// One sort and the jobs over it: a range of a query's bases under the witness or `H`, or
+/// the grouped witness's distinct values under every witness query.
+struct Piece<'a> {
+    /// Scalar `g` is `sa[g]` below `n1` and `sb[sb_off + g - n1]` from there.
+    sa: wgpu::Buffer,
+    sb: wgpu::Buffer,
+    n1: u32,
+    sb_off: u32,
+    start: u32,
+    len: u32,
+    /// Whether the scalars it reads include the witness's standard form.
+    reads_witness: bool,
+    plan: Plan,
+    presums: Vec<Presum<'a>>,
+    jobs: Vec<Job<'a>>,
+}
+
 /// Jobs over one scalar range that share one sort.
 struct SortGroup<'a> {
     jobs: Vec<(Out, &'a BaseSet, &'a Module)>,
@@ -537,8 +578,14 @@ impl BlsWgpuCircuit {
                 &h,
             )?;
             steps.copy(&h, 0, 4);
-            steps.record(dev, &mut enc, &st.seal)?;
             params.write(dev, &st.params);
+            if profile_steps() {
+                let (e, each) = steps.record_each(dev, &st.seal).await?;
+                enc = e;
+                profile_line(format!("bls-wgpu   steps {}", steps_line(&each)));
+            } else {
+                steps.record_all(dev, &mut enc, &st.seal)?;
+            }
             match st.seal.submit_and_read(dev, enc, 4).await {
                 Err(e) if is_aborted(&e) && attempt < ATTEMPTS => {
                     backoff("stages 0 to 4", &e, attempt);
@@ -625,7 +672,7 @@ impl BlsWgpuCircuit {
             // `bitrev(n - 1) = n - 1`: a gnark key's coefficient `n - 1`, which the H query
             // leaves out, is zero unless the arithmetic went wrong, as `bls-cpu` checks.
             steps.copy_at(&h, (n as u64 - 1) * 32, 0, 32);
-            steps.record(dev, &mut enc, &st.seal)?;
+            steps.record_all(dev, &mut enc, &st.seal)?;
             params.write(dev, &st.params);
             match st.seal.submit_and_read(dev, enc, 32).await {
                 Err(e) if is_aborted(&e) && attempt < ATTEMPTS => {
@@ -714,10 +761,21 @@ impl BlsWgpuCircuit {
             )));
         }
         let start = Instant::now();
+        let limits = dev.granted_limits();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         // Under constant work nothing on the host reads a scalar: the plans take lengths.
-        let bits = match self.work {
-            Work::Variable => witness_bits(witness),
-            Work::Constant => Vec::new(),
+        // A witness that may run grouped is grouped first, and its bit lengths are its
+        // values'.
+        let (mut grouping, bits) = match self.work {
+            Work::Variable if self.groupable() => {
+                let g = Grouping::of(witness, self.pk.n_public + 1);
+                let bits = g.witness_bits(witness.len());
+                (Some(g), bits)
+            }
+            Work::Variable => (None, witness_bits(witness)),
+            Work::Constant => (None, Vec::new()),
         };
         let npub = self.pk.n_public;
         let hn = self.h_len;
@@ -736,37 +794,73 @@ impl BlsWgpuCircuit {
             ),
             Work::Constant => (ScalarBits::constant(), ScalarBits::constant()),
         };
-        let mut groups = vec![SortGroup {
-            jobs: vec![(Out::A, &self.a, &*self.g1), (Out::B1, &self.b1, &*self.g1)],
-            range: 0..self.pk.n_vars,
-            group: Group::G1,
-            n1: 0,
-            sb_off: 0,
-            bits: wbits,
-        }];
-        let hl = |out, range| SortGroup {
-            jobs: vec![(out, &self.hl, &*self.g1)],
-            range,
-            group: Group::G1,
-            n1: hn as u32,
-            sb_off: (npub + 1) as u32,
-            bits: hlbits,
+        let b2_dev = match (&self.b2, &self.g2) {
+            (Some(b2), Some(g2)) if b2_from < self.pk.n_vars => Some((b2, &**g2)),
+            _ => None,
         };
-        if merged {
-            groups.push(hl(Out::L, 0..hn + self.n_priv));
-        } else {
-            groups.push(hl(Out::H, 0..hn));
-            groups.push(hl(Out::L, hn..hn + self.n_priv));
+        if let Some(g) = &grouping {
+            if !self.grouping_pays(g, &bits, b2_dev.is_some() && b2_from == 0, limit)? {
+                grouping = None;
+            }
         }
-        if let (Some(b2), Some(g2), true) = (&self.b2, &self.g2, b2_from < self.pk.n_vars) {
-            groups.push(SortGroup {
-                jobs: vec![(Out::B2, b2, &**g2)],
-                range: b2_from..self.pk.n_vars,
-                group: Group::G2,
-                n1: 0,
-                sb_off: 0,
-                bits: wbits,
-            });
+        if profile() {
+            profile_line(format!(
+                "bls-wgpu witness bits and grouping ({}): {:.2} ms",
+                match &grouping {
+                    Some(g) => format!("{} values of {} entries", g.groups(), g.keys.len()),
+                    None => "plain".to_string(),
+                },
+                start.elapsed().as_secs_f64() * 1e3
+            ));
+        }
+        let plain = |jobs, range, group, n1, sb_off, bits| SortGroup {
+            jobs,
+            range,
+            group,
+            n1,
+            sb_off,
+            bits,
+        };
+        let hl = |out, range| {
+            plain(
+                vec![(out, &self.hl, &*self.g1)],
+                range,
+                Group::G1,
+                hn as u32,
+                (npub + 1) as u32,
+                hlbits,
+            )
+        };
+        let mut groups = Vec::new();
+        if grouping.is_none() {
+            groups.push(plain(
+                vec![(Out::A, &self.a, &*self.g1), (Out::B1, &self.b1, &*self.g1)],
+                0..self.pk.n_vars,
+                Group::G1,
+                0,
+                0,
+                wbits,
+            ));
+        }
+        match (merged, grouping.is_some()) {
+            (true, false) => groups.push(hl(Out::L, 0..hn + self.n_priv)),
+            (false, false) => {
+                groups.push(hl(Out::H, 0..hn));
+                groups.push(hl(Out::L, hn..hn + self.n_priv));
+            }
+            // A grouped L leaves H's windows.
+            (_, true) => groups.push(hl(Out::H, 0..hn)),
+        }
+        // The device's B in G2 is grouped with the rest when it is all of it.
+        if let (Some((b2, g2)), false) = (b2_dev, grouping.is_some() && b2_from == 0) {
+            groups.push(plain(
+                vec![(Out::B2, b2, g2)],
+                b2_from..self.pk.n_vars,
+                Group::G2,
+                0,
+                0,
+                wbits,
+            ));
         }
 
         let mut out = MsmOutputsOf::<Bls12_381> {
@@ -776,138 +870,354 @@ impl BlsWgpuCircuit {
             l_g1: G1Projective::zero(),
             h_g1: G1Projective::zero(),
         };
-        let limits = dev.granted_limits();
-        let limit = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let st = &mut *guard;
-        dev.queue().write_buffer(
-            &st.wm,
-            0,
-            snarkrs_gpu_layout::as_bytes(&witness_bytes(witness)),
-        );
-        let mut need_std = true;
+
+        // Every piece: its scalars, its plan, and the jobs over its sort.
+        let mut pieces: Vec<Piece<'_>> = Vec::new();
+        if let Some(g) = &grouping {
+            pieces.push(self.grouped_piece(st, g, b2_dev.filter(|_| b2_from == 0), limit)?);
+        }
         for grp in &groups {
             let set0 = grp.jobs[0].1;
-            let mut subs = Vec::new();
-            for (ci, whole) in set0.pieces(grp.range.clone()) {
-                let cs = set0.chunks[ci].start;
-                let Some(budget) = submit_budget() else {
-                    subs.push((ci, whole));
-                    continue;
-                };
-                let range = cs + whole.start..cs + whole.end;
-                let hist = grp.bits.histogram(range.clone());
-                let plan = Plan::choose_with(&hist, grp.group, limit, self.work)?;
-                let parts = (plan.cost(grp.group, grp.jobs.len()) / budget).ceil() as usize;
-                for r in cut(&grp.bits, range, plan.c, parts) {
-                    subs.push((ci, r.start - cs..r.end - cs));
-                }
-            }
-            for (ci, local) in subs {
+            for (ci, local) in set0.pieces(grp.range.clone()) {
                 let chunk_start = set0.chunks[ci].start;
                 let gstart = chunk_start + local.start;
-                let len = local.len();
-                let hist = grp.bits.histogram(gstart..gstart + len);
+                let hist = grp.bits.histogram(gstart..gstart + local.len());
                 let plan = Plan::choose_with(&hist, grp.group, limit, self.work)?;
-                let rb = readback_bytes(&plan, grp.group);
                 let mut jobs = Vec::new();
-                for (k, (_, set, module)) in grp.jobs.iter().enumerate() {
+                for (o, set, module) in &grp.jobs {
                     let ch = &set.chunks[ci];
                     if ch.start != chunk_start || ch.len != set0.chunks[ci].len {
                         return Err(bad("jobs of one sort group are chunked differently"));
                     }
-                    jobs.push(PieceJob {
+                    jobs.push(Job {
+                        out: *o,
                         module,
                         group: grp.group,
-                        bases: &ch.buf,
+                        bases: ch.buf.clone(),
                         coff: local.start as u32,
-                        rb_off: k as u64 * rb,
+                        xyzz: false,
                     });
                 }
-                let mut attempt = 1;
-                let piece_start = Instant::now();
-                let bytes = loop {
-                    let mut params = Params::new(PARAM_SLOTS);
-                    let mut enc = dev.device().create_command_encoder(&Default::default());
-                    let mut steps = Steps::new();
-                    if need_std {
-                        encode_to_std(
-                            dev,
-                            &self.int,
-                            &mut params,
-                            &st.params,
-                            &mut steps,
-                            &st.wm,
-                            &st.ws,
-                            self.pk.n_vars as u32,
-                        )?;
-                    }
-                    let src = Scalars {
-                        sa: hbuf,
-                        sb: &st.ws,
-                        n1: grp.n1,
-                        sb_off: grp.sb_off,
-                    };
-                    encode_piece(
-                        dev,
-                        &self.int,
-                        &mut st.scratch,
-                        &mut params,
-                        &st.params,
-                        &mut steps,
-                        src,
-                        gstart as u32,
-                        len as u32,
-                        &plan,
-                        &jobs,
-                    )?;
-                    steps.record(dev, &mut enc, &st.rb)?;
-                    params.write(dev, &st.params);
-                    let total = rb * jobs.len() as u64;
-                    match st.rb.submit_and_read(dev, enc, total).await {
-                        Err(e) if is_aborted(&e) && attempt < ATTEMPTS => {
-                            backoff("an MSM piece", &e, attempt);
-                            attempt += 1;
-                        }
-                        r => break r?,
-                    }
-                };
-                need_std = false;
-                if grp.group == Group::G2 {
-                    *b2_us += piece_start.elapsed().as_micros() as u64;
-                }
-                if profile() {
-                    profile_line(format!(
-                        "bls-wgpu msm {:?} x{} len {len} c {} e {} l0 {} slices {} levels {}+{} groups {}: {:.2} ms",
-                        grp.jobs.iter().map(|j| j.0).collect::<Vec<_>>(),
-                        grp.jobs.len(),
-                        plan.c,
-                        plan.e,
-                        plan.l0,
-                        plan.slices0,
-                        plan.bucket_levels.len(),
-                        plan.window_levels.len(),
-                        plan.groups,
-                        piece_start.elapsed().as_secs_f64() * 1e3
-                    ));
-                }
-                for (k, (o, _, _)) in grp.jobs.iter().enumerate() {
-                    let b = &bytes[(k as u64 * rb) as usize..((k as u64 + 1) * rb) as usize];
-                    match o {
-                        Out::A => out.a_g1 += horner_g1(b, plan.c),
-                        Out::B1 => out.b_g1 += horner_g1(b, plan.c),
-                        Out::H => out.h_g1 += horner_g1(b, plan.c),
-                        Out::L => out.l_g1 += horner_g1(b, plan.c),
-                        Out::B2 => out.b_g2 += horner_g2(b, plan.c),
-                    }
-                }
-                debug_assert!(rb == u64::from(plan.nw) * pt_bytes(grp.group));
+                pieces.push(Piece {
+                    sa: hbuf.clone(),
+                    sb: st.ws.clone(),
+                    n1: grp.n1,
+                    sb_off: grp.sb_off,
+                    start: gstart as u32,
+                    len: local.len() as u32,
+                    // Only a piece that reaches past H's scalars reads the witness.
+                    reads_witness: gstart + local.len() > grp.n1 as usize,
+                    plan,
+                    presums: Vec::new(),
+                    jobs,
+                });
             }
+        }
+
+        let budget = submit_budget();
+        let mut need_std = true;
+        let mut horner = web_time::Duration::ZERO;
+        if pieces.iter().any(|p| p.reads_witness) {
+            dev.queue().write_buffer(
+                &st.wm,
+                0,
+                snarkrs_gpu_layout::as_bytes(&witness_bytes(witness)),
+            );
+        }
+        for piece in &pieces {
+            let plan = &piece.plan;
+            let piece_start = Instant::now();
+            let mut rb_off = Vec::new();
+            let mut total = 0;
+            for j in &piece.jobs {
+                rb_off.push(total);
+                total += readback_bytes(plan, j.group);
+            }
+            let jobs: Vec<PieceJob<'_>> = piece
+                .jobs
+                .iter()
+                .zip(&rb_off)
+                .map(|(j, &rb_off)| PieceJob {
+                    module: j.module,
+                    group: j.group,
+                    bases: &j.bases,
+                    coff: j.coff,
+                    rb_off,
+                    xyzz: j.xyzz,
+                })
+                .collect();
+            let mut params = Params::new(PARAM_SLOTS);
+            let mut steps = Steps::new();
+            if need_std && piece.reads_witness {
+                encode_to_std(
+                    dev,
+                    &self.int,
+                    &mut params,
+                    &st.params,
+                    &mut steps,
+                    &st.wm,
+                    &st.ws,
+                    self.pk.n_vars as u32,
+                )?;
+                need_std = false;
+            }
+            encode_piece(
+                dev,
+                &self.int,
+                &mut st.scratch,
+                &mut params,
+                &st.params,
+                &mut steps,
+                Scalars {
+                    sa: &piece.sa,
+                    sb: &piece.sb,
+                    n1: piece.n1,
+                    sb_off: piece.sb_off,
+                },
+                piece.start,
+                piece.len,
+                plan,
+                &piece.presums,
+                &jobs,
+                budget,
+                limit,
+            )?;
+            let subs = if profile_steps() {
+                steps.each()
+            } else {
+                steps.submissions(budget)
+            };
+            steps.settle(&subs, &mut params);
+            params.write(dev, &st.params);
+            let mut times = Vec::new();
+            let bytes = if profile_steps() {
+                let (enc, each) = steps.record_each(dev, &st.rb).await?;
+                profile_line(format!("bls-wgpu   steps {}", steps_line(&each)));
+                st.rb.submit_and_read(dev, enc, total).await?
+            } else {
+                let mut bytes = Vec::new();
+                for (k, sub) in subs.iter().enumerate() {
+                    // Every submission is read back, the last one for the window sums:
+                    // the seal's token is what says a submission ran to its end.
+                    let read = if k + 1 == subs.len() { total } else { 4 };
+                    let sub_start = Instant::now();
+                    let mut attempt = 1;
+                    bytes = loop {
+                        let mut enc = dev.device().create_command_encoder(&Default::default());
+                        steps.record(dev, &mut enc, &st.rb, sub.clone())?;
+                        match st.rb.submit_and_read(dev, enc, read).await {
+                            Err(e) if is_aborted(&e) && attempt < ATTEMPTS => {
+                                backoff("an MSM submission", &e, attempt);
+                                attempt += 1;
+                            }
+                            r => break r?,
+                        }
+                    };
+                    times.push((steps.cost(sub.clone()), sub_start.elapsed()));
+                }
+                bytes
+            };
+            if piece.jobs.iter().any(|j| j.out == Out::B2) {
+                *b2_us += piece_start.elapsed().as_micros() as u64;
+            }
+            if profile() {
+                profile_line(format!(
+                    "bls-wgpu msm {:?}{} len {} c {} e {} l0 {} slices {} levels {}+{} groups {}: {:.2} ms{}",
+                    piece.jobs.iter().map(|j| j.out).collect::<Vec<_>>(),
+                    match piece.presums.first() {
+                        Some(p) => format!(" grouped, {} members", p.m),
+                        None => String::new(),
+                    },
+                    piece.len,
+                    plan.c,
+                    plan.e,
+                    plan.l0,
+                    plan.slices0,
+                    plan.bucket_levels.len(),
+                    plan.window_levels.len(),
+                    plan.groups,
+                    piece_start.elapsed().as_secs_f64() * 1e3,
+                    if times.len() > 1 {
+                        format!(
+                            " in {} submissions ({})",
+                            times.len(),
+                            times
+                                .iter()
+                                .map(|(c, t)| format!(
+                                    "{:.1} ms for {:.2} M",
+                                    t.as_secs_f64() * 1e3,
+                                    c / 1e6
+                                ))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            let decode = Instant::now();
+            for (j, &off) in piece.jobs.iter().zip(&rb_off) {
+                let b = &bytes[off as usize..(off + readback_bytes(plan, j.group)) as usize];
+                match j.out {
+                    Out::A => out.a_g1 += horner_g1(b, plan.c),
+                    Out::B1 => out.b_g1 += horner_g1(b, plan.c),
+                    Out::H => out.h_g1 += horner_g1(b, plan.c),
+                    Out::L => out.l_g1 += horner_g1(b, plan.c),
+                    Out::B2 => out.b_g2 += horner_g2(b, plan.c),
+                }
+            }
+            horner += decode.elapsed();
+        }
+        if profile() {
+            profile_line(format!(
+                "bls-wgpu host Horner: {:.2} ms",
+                horner.as_secs_f64() * 1e3
+            ));
+        }
+        // H and a grouped L ran apart; `merged` still returns their sum as one.
+        if merged && grouping.is_some() {
+            out.l_g1 += std::mem::replace(&mut out.h_g1, G1Projective::zero());
         }
         t.msm_us += start.elapsed().as_micros() as u64;
         Ok(out)
+    }
+
+    /// Whether a witness may run grouped: under variable work (`G16_BLS_WGPU_GROUP=0`
+    /// says no natively), when every query the grouping reads is one buffer.
+    fn groupable(&self) -> bool {
+        self.work == Work::Variable
+            && group_knob() != Some(false)
+            && self.a.chunks.len() == 1
+            && self.b1.chunks.len() == 1
+            && self.b2.as_ref().is_none_or(|b| b.chunks.len() == 1)
+            && self.hl.pieces(self.h_len..self.h_len + self.n_priv).len() <= 1
+    }
+
+    /// Whether this proof's witness MSMs run over `g`: when its sums fit a binding and
+    /// [`grouping_pays`] (`G16_BLS_WGPU_GROUP=1` forces it natively). `bits`: the witness's
+    /// bit lengths; `b2`: B in G2 is one of the MSMs.
+    fn grouping_pays(
+        &self,
+        g: &Grouping,
+        bits: &[u8],
+        b2: bool,
+        limit: u64,
+    ) -> Result<bool, ProveError> {
+        // The three G1 pre-sums share a buffer.
+        if g.groups() == 0 || 3 * g.groups() as u64 * pt_bytes(Group::G2) > limit {
+            return Ok(false);
+        }
+        if group_knob() == Some(true) {
+            return Ok(true);
+        }
+        let whole = ScalarBits {
+            full: 0,
+            bits,
+            off: 0,
+        };
+        let plain = Plan::choose(&whole.histogram(0..bits.len()), Group::G1, limit, false)?;
+        let grouped = Plan::choose(&g.histogram(), Group::G1, limit, true)?;
+        Ok(grouping_pays(g.keys.len() as u32, plain.e, grouped.e, b2))
+    }
+
+    /// The grouped witness's piece: the grouping on the device, a pre-sum a job, and A, B
+    /// in G1, L and (with `b2`) B in G2 over the distinct values' sort.
+    fn grouped_piece<'a>(
+        &'a self,
+        st: &mut State,
+        g: &Grouping,
+        b2: Option<(&'a BaseSet, &'a Module)>,
+        limit: u64,
+    ) -> Result<Piece<'a>, ProveError> {
+        let dev = &*self.device;
+        let groups = g.groups() as u32;
+        let s = &mut st.scratch;
+        let up = |grow: &mut Grow, label: &str, data: &[u32]| {
+            let buf = grow.get(dev, label, data.len() as u64 * 4).clone();
+            dev.queue()
+                .write_buffer(&buf, 0, bytemuck::cast_slice(data));
+            buf
+        };
+        let [k0, k1] = &mut s.gkeys;
+        let [e0, e1] = &mut s.gent;
+        let keys = [
+            up(k0, "bls group keys", &g.keys),
+            up(k1, "bls group keys (L)", &g.lkeys),
+        ];
+        let ent = [
+            up(e0, "bls group members", &g.ent),
+            up(e1, "bls group members (L)", &g.lent),
+        ];
+        let vals = up(&mut s.gvals, "bls group values", &g.values);
+        up(&mut s.all, "bls all", &[u32::MAX]);
+        let hn = self.h_len;
+        let l_at = self
+            .hl
+            .pieces(hn..hn + self.n_priv)
+            .first()
+            .map_or((0, 0), |(ci, local)| (*ci, local.start as u32));
+        // (output, module, bases, offset of member 0, which member list)
+        let mut of: Vec<(Out, &'a Module, &wgpu::Buffer, u32, usize)> = vec![
+            (Out::A, &*self.g1, &self.a.chunks[0].buf, 0, 0),
+            (Out::B1, &*self.g1, &self.b1.chunks[0].buf, 0, 0),
+            (Out::L, &*self.g1, &self.hl.chunks[l_at.0].buf, l_at.1, 1),
+        ];
+        if let Some((set, module)) = b2 {
+            of.push((Out::B2, module, &set.chunks[0].buf, 0, 0));
+        }
+        let widest = if b2.is_some() { Group::G2 } else { Group::G1 };
+        let plan = Plan::choose(&g.histogram(), widest, limit, true)?;
+        // The G1 jobs' sums back to back in one buffer, B in G2's in another.
+        let [s1, s2] = &mut s.gsum;
+        let sums = [
+            s1.get(dev, "bls group sums", 3 * u64::from(groups) * 192)
+                .clone(),
+            s2.get(dev, "bls group sums (G2)", u64::from(groups) * 384)
+                .clone(),
+        ];
+        let mut presums = Vec::new();
+        let mut jobs = Vec::new();
+        for (i, (out, module, bases, coff, list)) in of.into_iter().enumerate() {
+            let (group, sums, koff, out_keys) = match out {
+                Out::B2 => (Group::G2, &sums[1], 0, groups),
+                _ => (Group::G1, &sums[0], i as u32 * groups, 3 * groups),
+            };
+            presums.push(Presum {
+                module,
+                group,
+                bases: bases.clone(),
+                coff,
+                keys: keys[list].clone(),
+                ent: ent[list].clone(),
+                m: [g.keys.len(), g.lkeys.len()][list] as u32,
+                koff,
+                out: sums.clone(),
+                out_keys,
+            });
+            jobs.push(Job {
+                out,
+                module,
+                group,
+                bases: sums.clone(),
+                coff: koff,
+                xyzz: true,
+            });
+        }
+        Ok(Piece {
+            sa: vals.clone(),
+            sb: vals,
+            n1: groups,
+            sb_off: 0,
+            start: 0,
+            len: groups,
+            reads_witness: false,
+            plan,
+            presums,
+            jobs,
+        })
     }
 
     /// `H` copied down, for traces.
@@ -935,8 +1245,8 @@ impl BlsWgpuCircuit {
     }
 }
 
-/// The work one MSM submission may hold, in [`Plan::cost`]'s units: a piece over it is
-/// [`cut`] into that many. [`super::msm::SUBMIT_MADDS`] in a browser
+/// The work one MSM submission may hold, in [`Plan::seg_cost`]'s units: a piece over it
+/// is several ([`Steps::submissions`]). [`super::msm::SUBMIT_MADDS`] in a browser
 /// ([`super::msm::SUBMIT_MADDS_IOS`] on iOS), where a killed submission loses the device;
 /// natively none, since the seal catches a kill and the piece runs again, unless `G16_BLS_SUBMIT` (millions) sets one.
 #[cfg(not(target_arch = "wasm32"))]
@@ -954,16 +1264,48 @@ fn submit_budget() -> Option<f64> {
     (b > 0.0).then_some(b)
 }
 
+/// `G16_BLS_WGPU_GROUP=1` / `0`: the witness MSMs grouped by value, or not, whatever the
+/// planner's costs say. Not read in a browser.
+fn group_knob() -> Option<bool> {
+    match std::env::var("G16_BLS_WGPU_GROUP").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    }
+}
+
 /// `G16_BLS_PROFILE=1`: one line per submission on stderr.
 #[cfg(not(target_arch = "wasm32"))]
 fn profile() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("G16_BLS_PROFILE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("G16_BLS_PROFILE").is_ok_and(|v| v == "1" || v == "2"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn profile_line(line: String) {
     eprintln!("{line}");
+}
+
+/// [`Steps::record_each`]'s times as a line: each kind's count and wall milliseconds.
+fn steps_line(each: &[(&'static str, u32, f64)]) -> String {
+    each.iter()
+        .map(|(t, n, ms)| format!("{t} x{n} {ms:.2}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `G16_BLS_PROFILE=2`: every dispatch of an MSM submission is submitted and waited for on
+/// its own, and a line gives the wall time of each run of dispatches of one kind. The
+/// proof is the same; its time is not, each dispatch paying a submission.
+#[cfg(not(target_arch = "wasm32"))]
+fn profile_steps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("G16_BLS_PROFILE").is_ok_and(|v| v == "2"))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn profile_steps() -> bool {
+    browser_profile::STEPS.with(|o| o.get())
 }
 
 /// The browser's `G16_BLS_PROFILE` and `G16_BLS_SUBMIT`, which has no environment:
@@ -975,6 +1317,8 @@ pub(crate) mod browser_profile {
 
     thread_local! {
         pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
+        /// [`profile_steps`], which `bls_set_profile_steps` turns on.
+        pub(crate) static STEPS: Cell<bool> = const { Cell::new(false) };
         pub(crate) static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         /// [`submit_budget`], which `bls_set_submit` moves; 0 is no cut.
         pub(crate) static SUBMIT: Cell<f64> = const { Cell::new(crate::bls12_381::msm::SUBMIT_MADDS) };

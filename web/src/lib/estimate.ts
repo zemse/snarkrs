@@ -42,12 +42,13 @@ const REFERENCE: Record<string, { snarkjs: number; webgpu: number; prepare: numb
   'railgun-13x01': { snarkjs: 4130, webgpu: 939, prepare: 41 },
   rsa2048: { snarkjs: 3610, webgpu: 489, prepare: 47 },
   keccak256: { snarkjs: 3110, webgpu: 260, prepare: 44 },
-  // BLS12-381, M2 Max, Chrome 158, warm, visible tab: our median of 7, snarkjs' of 4. Our
-  // B in G2 runs on the GPU here (natively it is on the CPU), and is what puts these at 2
-  // to 3.3 times BN254's on the same circuits.
-  'bls12381/js_2x2_d16': { snarkjs: 1130, webgpu: 107, prepare: 6 },
-  'bls12381/js_8x8_d32': { snarkjs: 6135, webgpu: 457, prepare: 60 },
-  'bls12381/js_16x16_d32': { snarkjs: 11880, webgpu: 811, prepare: 105 }
+  // BLS12-381, M2 Max, warm. snarkjs: Chrome 158, median of 4. Ours: Chrome 159, median of
+  // six rounds of 5 (811, 434 and 110 ms before the witness MSMs ran grouped by value and
+  // a piece's submissions were cut in time). Our B in G2 runs on the GPU here (natively it
+  // is on the CPU).
+  'bls12381/js_2x2_d16': { snarkjs: 1130, webgpu: 99, prepare: 8 },
+  'bls12381/js_8x8_d32': { snarkjs: 6135, webgpu: 184, prepare: 43 },
+  'bls12381/js_16x16_d32': { snarkjs: 11880, webgpu: 286, prepare: 91 }
 };
 
 type Point = { c: number; ms: number };

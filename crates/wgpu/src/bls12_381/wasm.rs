@@ -443,6 +443,14 @@ pub fn bls_set_profile(on: bool) {
     crate::bls12_381::backend::browser_profile::ON.with(|o| o.set(on));
 }
 
+/// The browser's `G16_BLS_PROFILE=2`: while on (with [`bls_set_profile`]), every dispatch of
+/// an MSM submission is submitted and waited for on its own and a line gives each kind's
+/// wall time. For splitting a submission's time, not for timing a proof.
+#[wasm_bindgen]
+pub fn bls_set_profile_steps(on: bool) {
+    crate::bls12_381::backend::browser_profile::STEPS.with(|o| o.set(on));
+}
+
 /// The browser's `G16_BLS_SUBMIT`: the work one MSM submission may hold, in millions of
 /// mixed G1 additions (default `msm::SUBMIT_MADDS`, `msm::SUBMIT_MADDS_IOS` on iOS), 0 for
 /// one submission a piece. For

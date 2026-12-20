@@ -188,7 +188,8 @@ impl HTables {
                 (bind::G_P, uniform(pbuf, pg)),
             ],
         )?;
-        out.push(int.pipeline(entry::GATHER)?, bg, n.div_ceil(WG));
+        out.tag("gather");
+        out.push(int.pipeline(entry::GATHER)?, bg, n.div_ceil(WG), 0.0);
         // `G16_BLS_H_UPTO=gather|wide|local`: a profiling cut, never set on a proving path.
         if std::env::var("G16_BLS_H_UPTO").is_ok_and(|v| v == "gather") {
             return Ok(());
@@ -364,7 +365,12 @@ impl HTables {
             ));
         }
         for (e, bg, g) in steps {
-            out.push(int.pipeline(e)?, bg, g);
+            out.tag(match e {
+                entry::NTT_LOCAL => "ntt local",
+                entry::POINTWISE => "pointwise",
+                _ => "ntt wide",
+            });
+            out.push(int.pipeline(e)?, bg, g, 0.0);
         }
         Ok(())
     }
@@ -404,7 +410,8 @@ pub(crate) fn encode_to_std<'m>(
             (bind::TS_P, uniform(pbuf, p)),
         ],
     )?;
-    out.push(int.pipeline(entry::TO_STD)?, bg, n.div_ceil(WG));
+    out.tag("to_std");
+    out.push(int.pipeline(entry::TO_STD)?, bg, n.div_ceil(WG), 0.0);
     Ok(())
 }
 

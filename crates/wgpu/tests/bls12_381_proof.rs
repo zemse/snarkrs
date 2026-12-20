@@ -135,6 +135,25 @@ fn trace_equals_bls_cpu_with_pieces_cut() {
 }
 
 /// snarkjs 0.7.6 as `SNARKJS` names it, or a skip.
+/// The witness MSMs over the witness grouped by value, and not, whatever the planner's
+/// costs say of each artifact, B in G2 on the device and beside the CPU pool; the grouped
+/// run cut into submissions too.
+#[test]
+fn trace_equals_bls_cpu_grouped_and_not() {
+    // SAFETY: as in `prover`; read per proof by the backend and nowhere else, and the
+    // grouping changes no result, so a test running beside this one is unaffected.
+    for group in ["1", "0"] {
+        unsafe { std::env::set_var("G16_BLS_WGPU_GROUP", group) };
+        trace_matches(false);
+        trace_matches(true);
+    }
+    unsafe { std::env::set_var("G16_BLS_WGPU_GROUP", "1") };
+    unsafe { std::env::set_var("G16_BLS_SUBMIT", "0.3") };
+    trace_matches(false);
+    unsafe { std::env::remove_var("G16_BLS_SUBMIT") };
+    unsafe { std::env::remove_var("G16_BLS_WGPU_GROUP") };
+}
+
 fn snarkjs(test: &str) -> Option<String> {
     let p = resources::snarkjs_bin();
     match resources::snarkjs_at(&p).arg("--version").output() {

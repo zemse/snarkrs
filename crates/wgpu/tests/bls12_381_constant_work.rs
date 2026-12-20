@@ -154,6 +154,18 @@ fn constant_work_trace_equals_bls_cpu_with_b_g2_split() {
     unsafe { std::env::remove_var("G16_BLS_G2_SHARE") };
 }
 
+/// Every MSM piece cut into submissions of at most 0.3 M additions, as a browser cuts them
+/// at its own budget: every level 0 several dispatches, its sums carried from one to the
+/// next, B in G2 on the device.
+#[test]
+fn constant_work_trace_equals_bls_cpu_with_pieces_cut() {
+    // SAFETY: as in `prover`; read per proof by the backend and nowhere else, and a cut
+    // changes no result, so a test running beside this one is unaffected.
+    unsafe { std::env::set_var("G16_BLS_SUBMIT", "0.3") };
+    trace_matches(false);
+    unsafe { std::env::remove_var("G16_BLS_SUBMIT") };
+}
+
 /// snarkjs 0.7.6 as `SNARKJS` names it, or a skip.
 fn snarkjs(test: &str) -> Option<String> {
     let p = resources::snarkjs_bin();
