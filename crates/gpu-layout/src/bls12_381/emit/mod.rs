@@ -111,11 +111,23 @@ pub struct Options {
     /// through naga, 2^18 threads of dependent chains: Fr 1,690 to 2,620 M/s, Fq 955 to
     /// 1,025, G1 madd 79 to 84, G2 madd 24.7 to 27.
     pub wgsl_split16: bool,
+    /// WGSL only: the microcoded VM's register file is a module-scope `var<private>` and not
+    /// a local of `bls_gN_vm`.
+    ///
+    /// Tint clamps every run-time index into a local array, and Apple's compiler then runs
+    /// a write to a clamped index of the 22-register G2 file at about 0.65 ns where an
+    /// unclamped one (naga's, or Chrome with `disable_robustness`) is 0.1. A private file is
+    /// clamped as well and costs nothing. Chrome 159 on the M2 Max, 2^18 chains: G2 madd
+    /// 11.7 to 26.7 M/s, G1 madd level at 101. Through naga the private file is the slower
+    /// one (G2 madd 27.7 to 26.7, a proof 4 to 7% longer), so only a wasm build defaults to
+    /// it.
+    pub wgsl_private_regs: bool,
 }
 
 impl Options {
     /// The shipping defaults: microcoded points and one-site `Fq2` on WGSL, straight code on
-    /// MSL and CUDA; a rolled Fq multiply on WGSL and MSL; 16-bit limbs on WGSL.
+    /// MSL and CUDA; a rolled Fq multiply on WGSL and MSL; 16-bit limbs on WGSL, and in a
+    /// browser the VM's private register file.
     pub const fn default_for(d: Dialect) -> Self {
         match d {
             Dialect::Wgsl => Self {
@@ -123,24 +135,27 @@ impl Options {
                 fq2_one_site: true,
                 fq_mul_rolled: true,
                 wgsl_split16: true,
+                wgsl_private_regs: cfg!(target_arch = "wasm32"),
             },
             Dialect::Msl => Self {
                 point_style: PointStyle::Straight,
                 fq2_one_site: false,
                 fq_mul_rolled: true,
                 wgsl_split16: false,
+                wgsl_private_regs: false,
             },
             Dialect::Cuda => Self {
                 point_style: PointStyle::Straight,
                 fq2_one_site: false,
                 fq_mul_rolled: false,
                 wgsl_split16: false,
+                wgsl_private_regs: false,
             },
         }
     }
 
-    /// [`Self::default_for`] with `G16_BLS_POINT_STYLE`, `G16_BLS_FQ2_MUL`, `G16_BLS_FQ_MUL`
-    /// and `G16_BLS_WGSL_MUL` applied on native targets.
+    /// [`Self::default_for`] with `G16_BLS_POINT_STYLE`, `G16_BLS_FQ2_MUL`, `G16_BLS_FQ_MUL`,
+    /// `G16_BLS_WGSL_MUL` and `G16_BLS_WGSL_REGS` applied on native targets.
     ///
     /// # Panics
     ///
@@ -178,15 +193,22 @@ impl Options {
                     _ => panic!("G16_BLS_WGSL_MUL={v}: expected cios or split16"),
                 };
             }
+            if let Ok(v) = std::env::var("G16_BLS_WGSL_REGS") {
+                o.wgsl_private_regs = match v.as_str() {
+                    "local" => false,
+                    "private" => d == Dialect::Wgsl,
+                    _ => panic!("G16_BLS_WGSL_REGS={v}: expected local or private"),
+                };
+            }
         }
         o
     }
 
     /// A short label, `points=vm fq2=site fqmul=rolled`, with ` limbs=16` after it under
-    /// [`Self::wgsl_split16`].
+    /// [`Self::wgsl_split16`] and ` regs=private` under [`Self::wgsl_private_regs`].
     pub fn tag(&self) -> String {
         format!(
-            "points={} fq2={} fqmul={}{}",
+            "points={} fq2={} fqmul={}{}{}",
             match self.point_style {
                 PointStyle::Straight => "straight",
                 PointStyle::Microcoded => "vm",
@@ -197,7 +219,12 @@ impl Options {
             } else {
                 "unrolled"
             },
-            if self.wgsl_split16 { " limbs=16" } else { "" }
+            if self.wgsl_split16 { " limbs=16" } else { "" },
+            if self.wgsl_private_regs {
+                " regs=private"
+            } else {
+                ""
+            }
         )
     }
 }

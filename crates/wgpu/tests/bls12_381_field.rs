@@ -241,6 +241,15 @@ fn bls12_381_wgsl_matches_the_cpu_default() {
     check(Options::default_for(Dialect::Wgsl));
 }
 
+/// The browser's default: the VM's register file a private variable of the module.
+#[test]
+fn bls12_381_wgsl_matches_the_cpu_private_registers() {
+    check(Options {
+        wgsl_private_regs: true,
+        ..Options::default_for(Dialect::Wgsl)
+    });
+}
+
 #[test]
 fn bls12_381_wgsl_matches_the_cpu_straight_inline() {
     check(Options {
@@ -248,14 +257,17 @@ fn bls12_381_wgsl_matches_the_cpu_straight_inline() {
         fq2_one_site: false,
         fq_mul_rolled: false,
         wgsl_split16: true,
+        wgsl_private_regs: false,
     });
 }
 
-/// The 32-bit CIOS words the 16-bit limbs replaced, rolled and not.
+/// The 32-bit CIOS words the 16-bit limbs replaced, rolled and not, the first over the
+/// VM's local register file.
 #[test]
 fn bls12_381_wgsl_matches_the_cpu_cios() {
     check(Options {
         wgsl_split16: false,
+        wgsl_private_regs: false,
         ..Options::default_for(Dialect::Wgsl)
     });
     check(Options {
@@ -263,6 +275,7 @@ fn bls12_381_wgsl_matches_the_cpu_cios() {
         fq2_one_site: false,
         fq_mul_rolled: false,
         wgsl_split16: false,
+        wgsl_private_regs: false,
     });
 }
 
@@ -362,6 +375,10 @@ fn bls12_381_wgsl_throughput() {
     for o in [
         Options::default_for(Dialect::Wgsl),
         Options {
+            wgsl_private_regs: true,
+            ..Options::default_for(Dialect::Wgsl)
+        },
+        Options {
             wgsl_split16: false,
             ..Options::default_for(Dialect::Wgsl)
         },
@@ -370,6 +387,7 @@ fn bls12_381_wgsl_throughput() {
             fq2_one_site: false,
             fq_mul_rolled: false,
             wgsl_split16: false,
+            wgsl_private_regs: false,
         },
         Options {
             fq_mul_rolled: false,
@@ -430,6 +448,6 @@ fn bls12_381_wgsl_throughput() {
 
     println!("\n{threads} threads, dependent chains, best of 5:");
     for (label, r) in &rows {
-        println!("  {label:<64} {:>9.1} M/s", r / 1e6);
+        println!("  {label:<78} {:>9.1} M/s", r / 1e6);
     }
 }

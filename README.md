@@ -217,8 +217,8 @@ js_16x16_d32 (2^18 domain):
 | --- | --- | --- |
 | cpu, M2 Max | ~0.9 s (under load) | ~0.56 s |
 | metal, M2 Max | 133 ms | 74 ms |
-| wgpu, M2 Max native | 198 ms | 175 ms |
-| wgpu, Chrome on M2 Max | 281 ms | 248 ms |
+| wgpu, M2 Max native | 166 ms | 175 ms |
+| wgpu, Chrome on M2 Max | 246 ms | 248 ms |
 | wgpu, Safari 27.2 on M2 Max | 829-909 ms | |
 | wgpu, Safari on iPhone 17 Pro (iOS 26.3) | 9.7 s | |
 | cuda, T4 | 136 ms | 75 ms |

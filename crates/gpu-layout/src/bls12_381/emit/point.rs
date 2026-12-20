@@ -471,9 +471,9 @@ fn out_stores(g: Group, name: &str, out: &[E; 4], val: impl Fn(usize) -> String)
     s
 }
 
-/// `R[reg]` for a value.
-fn r_(reg: &[usize]) -> impl Fn(usize) -> String + '_ {
-    move |v| format!("R[{}]", reg[v])
+/// `R[reg]` for a value, `rn` the register file's name.
+fn r_<'a>(rn: &'a str, reg: &'a [usize]) -> impl Fn(usize) -> String + 'a {
+    move |v| format!("{rn}[{}]", reg[v])
 }
 
 fn all_zero(f: &str, e: &E, val: impl Fn(usize) -> String) -> String {
@@ -540,7 +540,7 @@ pub(crate) fn emit(d: Dialect, o: &Options, g: Group) -> String {
 
     match o.point_style {
         PointStyle::Straight => straight(d, g, &mut s),
-        PointStyle::Microcoded => microcoded(d, g, &mut s),
+        PointStyle::Microcoded => microcoded(d, o, g, &mut s),
     }
     s
 }
@@ -680,7 +680,7 @@ fn straight(d: Dialect, g: Group, s: &mut String) {
 
 /// The table-driven form. One function, `bls_gN_vm`, holds the only `bls_fq_mul` call site
 /// for every point operation of the group.
-fn microcoded(d: Dialect, g: Group, s: &mut String) {
+fn microcoded(d: Dialect, o: &Options, g: Group, s: &mut String) {
     let (lo, aff, pt, f) = (g.lo(), g.aff(), g.pt(), g.f());
     let deg = g.deg();
     let up = lo.to_uppercase();
@@ -735,6 +735,14 @@ fn microcoded(d: Dialect, g: Group, s: &mut String) {
     .unwrap();
     s.push_str(&d.table(&format!("{up}_VM"), &words));
 
+    // Every register is written before it is read (the allocation is a linear scan over
+    // SSA values), so a file that outlives the call needs no clearing.
+    let private = d == Dialect::Wgsl && o.wgsl_private_regs;
+    let regs = format!("{up}_R");
+    let rn: &str = if private { &regs } else { "R" };
+    if private {
+        writeln!(s, "var<private> {rn}: array<BlsFq, {nregs}>;").unwrap();
+    }
     let u = d.u32();
     writeln!(
         s,
@@ -758,9 +766,11 @@ fn microcoded(d: Dialect, g: Group, s: &mut String) {
         "    if (kind == {PT_ADD}u) {{\n        if ({lo}_is_zero(a)) {{ return b; }}\n        if ({lo}_is_zero(b)) {{ return a; }}\n    }} else if (kind == {PT_MADD}u) {{\n        if ({f}_is_zero(b.x) && {f}_is_zero(b.y)) {{ return a; }}\n        if ({lo}_is_zero(a)) {{ return {lo}_from_xy(b.x, b.y); }}\n    }} else {{\n        if ({lo}_is_zero(a)) {{ return {lo}_zero(); }}\n    }}"
     )
     .unwrap();
-    writeln!(s, "    {}", d.array("BlsFq", "R", nregs)).unwrap();
+    if !private {
+        writeln!(s, "    {}", d.array("BlsFq", "R", nregs)).unwrap();
+    }
     for v in 0..8 * deg {
-        writeln!(s, "    R[{v}] = {};", input_path(g, v)).unwrap();
+        writeln!(s, "    {rn}[{v}] = {};", input_path(g, v)).unwrap();
     }
     writeln!(s, "    {}", d.var(u, "i", &format!("{}u", ap.0))).unwrap();
     writeln!(s, "    {}", d.var(u, "end", &format!("{}u", ap.1))).unwrap();
@@ -780,10 +790,10 @@ fn microcoded(d: Dialect, g: Group, s: &mut String) {
     writeln!(
         s,
         "            if (kind == {PT_ADD}u) {{\n                pz = {};\n                rz = {};\n            }} else {{\n                pz = {};\n                rz = {};\n            }}",
-        all_zero("bls_fq", &forms[0].check.0, r_(ra)),
-        all_zero("bls_fq", &forms[0].check.1, r_(ra)),
-        all_zero("bls_fq", &forms[1].check.0, r_(rm)),
-        all_zero("bls_fq", &forms[1].check.1, r_(rm)),
+        all_zero("bls_fq", &forms[0].check.0, r_(rn, ra)),
+        all_zero("bls_fq", &forms[0].check.1, r_(rn, ra)),
+        all_zero("bls_fq", &forms[1].check.0, r_(rn, rm)),
+        all_zero("bls_fq", &forms[1].check.1, r_(rn, rm)),
     )
     .unwrap();
     writeln!(s, "            if (pz && !rz) {{ return {lo}_zero(); }}").unwrap();
@@ -802,27 +812,32 @@ fn microcoded(d: Dialect, g: Group, s: &mut String) {
     writeln!(
         s,
         "            {}",
-        d.let_("BlsFq", "x", "R[(w >> 10u) & 1023u]")
+        d.let_("BlsFq", "x", &format!("{rn}[(w >> 10u) & 1023u]"))
     )
     .unwrap();
-    writeln!(s, "            {}", d.let_("BlsFq", "y", "R[w & 1023u]")).unwrap();
+    writeln!(
+        s,
+        "            {}",
+        d.let_("BlsFq", "y", &format!("{rn}[w & 1023u]"))
+    )
+    .unwrap();
     writeln!(s, "            {}", d.decl("BlsFq", "o")).unwrap();
     writeln!(
         s,
         "            if ((w >> 30u) == 0u) {{ o = bls_fq_mul(x, y); }} else if ((w >> 30u) == 1u) {{ o = bls_fq_add(x, y); }} else {{ o = bls_fq_sub(x, y); }}"
     )
     .unwrap();
-    writeln!(s, "            R[(w >> 20u) & 1023u] = o;").unwrap();
+    writeln!(s, "            {rn}[(w >> 20u) & 1023u] = o;").unwrap();
     writeln!(s, "            i = i + 1u;").unwrap();
     writeln!(s, "        }}\n    }}").unwrap();
     writeln!(s, "    {}", d.decl(pt, "r")).unwrap();
     writeln!(
         s,
         "    if (kind == {PT_MADD}u) {{\n        if (mode == 1u) {{{} }} else {{{} }}\n    }} else {{\n        if (mode == 1u) {{{} }} else {{{} }}\n    }}\n    return r;\n}}",
-        out_stores(g, "r", &forms[1].gen_out, r_(rm)),
-        out_stores(g, "r", &forms[1].dbl_out, r_(rm)),
-        out_stores(g, "r", &forms[0].gen_out, r_(ra)),
-        out_stores(g, "r", &forms[0].dbl_out, r_(ra)),
+        out_stores(g, "r", &forms[1].gen_out, r_(rn, rm)),
+        out_stores(g, "r", &forms[1].dbl_out, r_(rn, rm)),
+        out_stores(g, "r", &forms[0].gen_out, r_(rn, ra)),
+        out_stores(g, "r", &forms[0].dbl_out, r_(rn, ra)),
     )
     .unwrap();
 
