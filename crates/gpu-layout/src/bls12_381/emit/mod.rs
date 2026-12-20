@@ -101,33 +101,46 @@ pub struct Options {
     /// G2 41 -> 43 M/s) with a fraction of the code, and Fq is only ever used inside point
     /// code, so both default to rolled. CUDA is unmeasured and stays unrolled.
     pub fq_mul_rolled: bool,
+    /// WGSL only: `bls_fq_mul` and `bls_fr_mul` run on 16-bit limbs, each 16 x 16 product
+    /// split into its halves and summed into 32-bit columns with no carry until the end,
+    /// instead of CIOS over 32-bit words whose every product and carry is emulated.
+    /// `fq_mul_rolled` then rolls the 24 limbs of `b`.
+    ///
+    /// The 16 x 16 multiplies are as many (1,176 an Fq product against 1,164, 528 an Fr one
+    /// against 520); what goes is the compare and select of every emulated carry. Measured on the M2 Max
+    /// through naga, 2^18 threads of dependent chains: Fr 1,690 to 2,620 M/s, Fq 955 to
+    /// 1,025, G1 madd 79 to 84, G2 madd 24.7 to 27.
+    pub wgsl_split16: bool,
 }
 
 impl Options {
     /// The shipping defaults: microcoded points and one-site `Fq2` on WGSL, straight code on
-    /// MSL and CUDA; a rolled Fq multiply on WGSL and MSL.
+    /// MSL and CUDA; a rolled Fq multiply on WGSL and MSL; 16-bit limbs on WGSL.
     pub const fn default_for(d: Dialect) -> Self {
         match d {
             Dialect::Wgsl => Self {
                 point_style: PointStyle::Microcoded,
                 fq2_one_site: true,
                 fq_mul_rolled: true,
+                wgsl_split16: true,
             },
             Dialect::Msl => Self {
                 point_style: PointStyle::Straight,
                 fq2_one_site: false,
                 fq_mul_rolled: true,
+                wgsl_split16: false,
             },
             Dialect::Cuda => Self {
                 point_style: PointStyle::Straight,
                 fq2_one_site: false,
                 fq_mul_rolled: false,
+                wgsl_split16: false,
             },
         }
     }
 
-    /// [`Self::default_for`] with `G16_BLS_POINT_STYLE` and `G16_BLS_FQ2_MUL` applied on
-    /// native targets.
+    /// [`Self::default_for`] with `G16_BLS_POINT_STYLE`, `G16_BLS_FQ2_MUL`, `G16_BLS_FQ_MUL`
+    /// and `G16_BLS_WGSL_MUL` applied on native targets.
     ///
     /// # Panics
     ///
@@ -158,14 +171,22 @@ impl Options {
                     _ => panic!("G16_BLS_FQ_MUL={v}: expected unrolled or rolled"),
                 };
             }
+            if let Ok(v) = std::env::var("G16_BLS_WGSL_MUL") {
+                o.wgsl_split16 = match v.as_str() {
+                    "cios" => false,
+                    "split16" => d == Dialect::Wgsl,
+                    _ => panic!("G16_BLS_WGSL_MUL={v}: expected cios or split16"),
+                };
+            }
         }
         o
     }
 
-    /// A short label, `points=vm fq2=site fqmul=rolled`.
+    /// A short label, `points=vm fq2=site fqmul=rolled`, with ` limbs=16` after it under
+    /// [`Self::wgsl_split16`].
     pub fn tag(&self) -> String {
         format!(
-            "points={} fq2={} fqmul={}",
+            "points={} fq2={} fqmul={}{}",
             match self.point_style {
                 PointStyle::Straight => "straight",
                 PointStyle::Microcoded => "vm",
@@ -175,7 +196,8 @@ impl Options {
                 "rolled"
             } else {
                 "unrolled"
-            }
+            },
+            if self.wgsl_split16 { " limbs=16" } else { "" }
         )
     }
 }
@@ -492,11 +514,12 @@ pub fn field(d: Dialect, o: &Options) -> String {
     s.push_str(&d.struct_("BlsFq", &[(&l12, "v")], 48));
     s.push_str(&d.struct_("BlsFr", &[(&l8, "v")], 32));
     s.push_str(&d.struct_("BlsFq2", &[("BlsFq", "c0"), ("BlsFq", "c1")], 96));
-    if d == Dialect::Wgsl {
+    let split16 = d == Dialect::Wgsl && o.wgsl_split16;
+    if d == Dialect::Wgsl && !split16 {
         s.push_str(WGSL_MUL64);
     }
-    s.push_str(&FQ.ops(d, o.fq_mul_rolled));
-    s.push_str(&FR.ops(d, false));
+    s.push_str(&FQ.ops(d, o.fq_mul_rolled, split16));
+    s.push_str(&FR.ops(d, false, split16));
     s.push_str(&fq2(d, o));
     s
 }
@@ -534,7 +557,124 @@ impl Prime {
         self.ret_limbs(d, s, &l);
     }
 
-    fn ops(&self, d: Dialect, rolled: bool) -> String {
+    /// `bls_fN_mul` in WGSL on 16-bit limbs: the same no-final-carry Montgomery product as
+    /// the CIOS in [`Self::ops`] at half the word, so the same canonical result. Per limb
+    /// `b_i`, with `t` the 2n columns:
+    ///   p_j = a_j b_i;  m = (t_0 + lo p_0) n0 mod 2^16;  g_j = m q_j
+    ///   t_(j-1) = t_j + lo p_j + lo g_j + hi p_(j-1) + hi g_(j-1)
+    /// A column takes four halves a limb, so it stays under 2n 2^18 and no carry is looked
+    /// at until the one pass at the end; the trial subtraction borrows by the sign bit.
+    /// Nothing here compares, and the only select is the last one.
+    fn mul_split16(&self, s: &mut String, rolled: bool) {
+        let (n, lo, ty) = (self.n(), self.lo, self.ty);
+        let l = 2 * n;
+        let half = |x: &str, k: usize| {
+            if k.is_multiple_of(2) {
+                format!("{x}.v[{}] & 0xffffu", k / 2)
+            } else {
+                format!("{x}.v[{}] >> 16u", k / 2)
+            }
+        };
+        let q: Vec<u32> = (0..l)
+            .map(|k| (self.m[k / 2] >> (16 * (k % 2))) & 0xffff)
+            .collect();
+        writeln!(s, "fn {lo}_mul(a: {ty}, b: {ty}) -> {ty} {{").unwrap();
+        for k in 0..l {
+            writeln!(s, "    let a{k} = {};", half("a", k)).unwrap();
+        }
+        for k in 0..l {
+            writeln!(s, "    var t{k} = 0u;").unwrap();
+        }
+        // One limb of b. The names are block-scoped, so the block repeats as it is.
+        let limb = |s: &mut String, bi: &str, ind: &str| {
+            writeln!(s, "{ind}{{").unwrap();
+            writeln!(s, "{ind}    let bi = {bi};").unwrap();
+            writeln!(s, "{ind}    let p0 = a0 * bi;").unwrap();
+            writeln!(s, "{ind}    let s0 = t0 + (p0 & 0xffffu);").unwrap();
+            writeln!(
+                s,
+                "{ind}    let m = (s0 * 0x{:04x}u) & 0xffffu;",
+                self.n0 & 0xffff
+            )
+            .unwrap();
+            writeln!(s, "{ind}    let g0 = m * 0x{:04x}u;", q[0]).unwrap();
+            for (j, qj) in q.iter().enumerate().skip(1) {
+                writeln!(
+                    s,
+                    "{ind}    let p{j} = a{j} * bi; let g{j} = m * 0x{qj:04x}u;"
+                )
+                .unwrap();
+                let carry = if j == 1 {
+                    " + ((s0 + (g0 & 0xffffu)) >> 16u)"
+                } else {
+                    ""
+                };
+                writeln!(
+                    s,
+                    "{ind}    t{} = t{j} + (p{j} & 0xffffu) + (g{j} & 0xffffu) + (p{} >> 16u) + (g{} >> 16u){carry};",
+                    j - 1,
+                    j - 1,
+                    j - 1
+                )
+                .unwrap();
+            }
+            writeln!(
+                s,
+                "{ind}    t{} = (p{} >> 16u) + (g{} >> 16u);\n{ind}}}",
+                l - 1,
+                l - 1,
+                l - 1
+            )
+            .unwrap();
+        };
+        if rolled {
+            // The loop index only picks b's limb, from memory as WGSL has it.
+            writeln!(s, "    var bl: array<u32, {l}>;").unwrap();
+            for k in 0..l {
+                writeln!(s, "    bl[{k}] = {};", half("b", k)).unwrap();
+            }
+            writeln!(s, "    for (var i = 0u; i < {l}u; i = i + 1u) {{").unwrap();
+            limb(s, "bl[i]", "        ");
+            writeln!(s, "    }}").unwrap();
+        } else {
+            for i in 0..l {
+                writeln!(s, "    // limb {i}").unwrap();
+                limb(s, &half("b", i), "    ");
+            }
+        }
+        // The columns to 16-bit limbs r, then x = r - q with the borrow in bit 31.
+        writeln!(s, "    let r0 = t0 & 0xffffu;").unwrap();
+        for k in 1..l {
+            let prev = if k == 1 {
+                "t0".to_string()
+            } else {
+                format!("u{}", k - 1)
+            };
+            writeln!(
+                s,
+                "    let u{k} = t{k} + ({prev} >> 16u); let r{k} = u{k} & 0xffffu;"
+            )
+            .unwrap();
+        }
+        for (k, qk) in q.iter().enumerate() {
+            let bw = if k == 0 {
+                String::new()
+            } else {
+                format!(" - (x{} >> 31u)", k - 1)
+            };
+            writeln!(s, "    let x{k} = r{k} - 0x{qk:04x}u{bw};").unwrap();
+        }
+        writeln!(s, "    let take = (x{} >> 31u) == 0u;", l - 1).unwrap();
+        let limbs: Vec<String> = (0..n)
+            .map(|j| {
+                let (e, o) = (2 * j, 2 * j + 1);
+                format!("select(r{e} | (r{o} << 16u), (x{e} & 0xffffu) | (x{o} << 16u), take)")
+            })
+            .collect();
+        self.ret_limbs(Dialect::Wgsl, s, &limbs);
+    }
+
+    fn ops(&self, d: Dialect, rolled: bool, split16: bool) -> String {
         let (n, lo, ty) = (self.n(), self.lo, self.ty);
         // The no-final-carry CIOS below and the single correction in add both need the top
         // word under 2^31 - 1 (gnark-crypto's condition): q has 0x1a0111ea, r 0x73eda753.
@@ -680,104 +820,108 @@ impl Prime {
         let limbs: Vec<String> = (0..n).map(|j| format!("s{j}")).collect();
         self.ret_limbs(d, &mut s, &limbs);
 
-        // mul: no-final-carry CIOS (gnark-crypto; the CPU raw layer's algorithm at 32-bit
-        // words). Per outer word i:
-        //   (A, t0) = t0 + a0 b_i;  m = t0 n0;  (C, _) = t0 + m q0
-        //   (A, tj) = tj + aj b_i + A;  (C, t(j-1)) = tj + m qj + C   for j = 1..n-1
-        //   t(n-1) = C + A
-        // With q's top word below 2^31 - 1 the result stays below 2q in n words, so one
-        // conditional subtraction lands in [0, q). Every limb is a named scalar with literal
-        // indices: indexing a limb array by a loop variable is the WGSL cliff.
-        writeln!(
-            s,
-            "{}",
-            d.func(ty, &format!("{lo}_mul"), &[(ty, "a"), (ty, "b")])
-        )
-        .unwrap();
-        for j in 0..n {
-            writeln!(s, "    {}", d.var(u, &format!("t{j}"), "0u")).unwrap();
-        }
-        writeln!(s, "    {}", d.var(u, "A", "0u")).unwrap();
-        writeln!(s, "    {}", d.var(u, "C", "0u")).unwrap();
-        writeln!(s, "    {}", d.var(u, "m", "0u")).unwrap();
-        // One outer word: `bi` is that word of b.
-        let word = |s: &mut String, bi: &str, ind: &str| {
-            writeln!(
-                s,
-                "{ind}{}",
-                d.mac(Some("t0"), "A", "a.v[0]", bi, Some("t0"), None)
-            )
-            .unwrap();
-            writeln!(s, "{ind}m = t0 * {};", lit(self.n0)).unwrap();
-            writeln!(
-                s,
-                "{ind}{}",
-                d.mac(None, "C", "m", &lit(self.m[0]), Some("t0"), None)
-            )
-            .unwrap();
-            for j in 1..n {
-                let tj = format!("t{j}");
-                let aj = format!("a.v[{j}]");
-                writeln!(
-                    s,
-                    "{ind}{}",
-                    d.mac(Some(&tj), "A", &aj, bi, Some(&tj), Some("A"))
-                )
-                .unwrap();
-                let tp = format!("t{}", j - 1);
-                let mj = lit(self.m[j]);
-                writeln!(
-                    s,
-                    "{ind}{}",
-                    d.mac(Some(&tp), "C", "m", &mj, Some(&tj), Some("C"))
-                )
-                .unwrap();
-            }
-            writeln!(s, "{ind}t{} = C + A;", n - 1).unwrap();
-        };
-        if rolled {
-            // The loop index only picks b's word; every limb of a and t stays a literal.
-            // WGSL can index an array by a run-time value only in memory, hence the copy.
-            let bi = match d {
-                Dialect::Wgsl => {
-                    writeln!(s, "    var bv: array<u32, {n}> = b.v;").unwrap();
-                    "bv[i]"
-                }
-                Dialect::Msl => {
-                    writeln!(s, "    #pragma clang loop unroll(disable)").unwrap();
-                    "b.v[i]"
-                }
-                Dialect::Cuda => {
-                    writeln!(s, "    #pragma unroll 1").unwrap();
-                    "b.v[i]"
-                }
-            };
-            writeln!(s, "    {}", d.for_("i", &format!("{n}u"))).unwrap();
-            word(&mut s, bi, "        ");
-            writeln!(s, "    }}").unwrap();
+        if split16 {
+            self.mul_split16(&mut s, rolled);
         } else {
-            for i in 0..n {
-                writeln!(s, "    // word {i}").unwrap();
-                word(&mut s, &format!("b.v[{i}]"), "    ");
-            }
-        }
-        writeln!(s, "    {}", d.var(u, "bw", "0u")).unwrap();
-        for j in 0..n {
-            writeln!(s, "    {}", d.var(u, &format!("f{j}"), "0u")).unwrap();
-        }
-        for j in 0..n {
+            // mul: no-final-carry CIOS (gnark-crypto; the CPU raw layer's algorithm at 32-bit
+            // words). Per outer word i:
+            //   (A, t0) = t0 + a0 b_i;  m = t0 n0;  (C, _) = t0 + m q0
+            //   (A, tj) = tj + aj b_i + A;  (C, t(j-1)) = tj + m qj + C   for j = 1..n-1
+            //   t(n-1) = C + A
+            // With q's top word below 2^31 - 1 the result stays below 2q in n words, so one
+            // conditional subtraction lands in [0, q). Every limb is a named scalar with literal
+            // indices: indexing a limb array by a loop variable is the WGSL cliff.
             writeln!(
                 s,
-                "    {}",
-                d.sbb(&format!("f{j}"), "bw", &format!("t{j}"), &lit(self.m[j]))
+                "{}",
+                d.func(ty, &format!("{lo}_mul"), &[(ty, "a"), (ty, "b")])
             )
             .unwrap();
+            for j in 0..n {
+                writeln!(s, "    {}", d.var(u, &format!("t{j}"), "0u")).unwrap();
+            }
+            writeln!(s, "    {}", d.var(u, "A", "0u")).unwrap();
+            writeln!(s, "    {}", d.var(u, "C", "0u")).unwrap();
+            writeln!(s, "    {}", d.var(u, "m", "0u")).unwrap();
+            // One outer word: `bi` is that word of b.
+            let word = |s: &mut String, bi: &str, ind: &str| {
+                writeln!(
+                    s,
+                    "{ind}{}",
+                    d.mac(Some("t0"), "A", "a.v[0]", bi, Some("t0"), None)
+                )
+                .unwrap();
+                writeln!(s, "{ind}m = t0 * {};", lit(self.n0)).unwrap();
+                writeln!(
+                    s,
+                    "{ind}{}",
+                    d.mac(None, "C", "m", &lit(self.m[0]), Some("t0"), None)
+                )
+                .unwrap();
+                for j in 1..n {
+                    let tj = format!("t{j}");
+                    let aj = format!("a.v[{j}]");
+                    writeln!(
+                        s,
+                        "{ind}{}",
+                        d.mac(Some(&tj), "A", &aj, bi, Some(&tj), Some("A"))
+                    )
+                    .unwrap();
+                    let tp = format!("t{}", j - 1);
+                    let mj = lit(self.m[j]);
+                    writeln!(
+                        s,
+                        "{ind}{}",
+                        d.mac(Some(&tp), "C", "m", &mj, Some(&tj), Some("C"))
+                    )
+                    .unwrap();
+                }
+                writeln!(s, "{ind}t{} = C + A;", n - 1).unwrap();
+            };
+            if rolled {
+                // The loop index only picks b's word; every limb of a and t stays a literal.
+                // WGSL can index an array by a run-time value only in memory, hence the copy.
+                let bi = match d {
+                    Dialect::Wgsl => {
+                        writeln!(s, "    var bv: array<u32, {n}> = b.v;").unwrap();
+                        "bv[i]"
+                    }
+                    Dialect::Msl => {
+                        writeln!(s, "    #pragma clang loop unroll(disable)").unwrap();
+                        "b.v[i]"
+                    }
+                    Dialect::Cuda => {
+                        writeln!(s, "    #pragma unroll 1").unwrap();
+                        "b.v[i]"
+                    }
+                };
+                writeln!(s, "    {}", d.for_("i", &format!("{n}u"))).unwrap();
+                word(&mut s, bi, "        ");
+                writeln!(s, "    }}").unwrap();
+            } else {
+                for i in 0..n {
+                    writeln!(s, "    // word {i}").unwrap();
+                    word(&mut s, &format!("b.v[{i}]"), "    ");
+                }
+            }
+            writeln!(s, "    {}", d.var(u, "bw", "0u")).unwrap();
+            for j in 0..n {
+                writeln!(s, "    {}", d.var(u, &format!("f{j}"), "0u")).unwrap();
+            }
+            for j in 0..n {
+                writeln!(
+                    s,
+                    "    {}",
+                    d.sbb(&format!("f{j}"), "bw", &format!("t{j}"), &lit(self.m[j]))
+                )
+                .unwrap();
+            }
+            writeln!(s, "    {}", d.let_("bool", "take", "bw == 0u")).unwrap();
+            let limbs: Vec<String> = (0..n)
+                .map(|j| d.sel(&format!("t{j}"), &format!("f{j}"), "take"))
+                .collect();
+            self.ret_limbs(d, &mut s, &limbs);
         }
-        writeln!(s, "    {}", d.let_("bool", "take", "bw == 0u")).unwrap();
-        let limbs: Vec<String> = (0..n)
-            .map(|j| d.sel(&format!("t{j}"), &format!("f{j}"), "take"))
-            .collect();
-        self.ret_limbs(d, &mut s, &limbs);
 
         for (name, params, body) in [
             ("neg", vec![(ty, "a")], format!("{lo}_sub({lo}_zero(), a)")),

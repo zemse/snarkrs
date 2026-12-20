@@ -946,6 +946,7 @@ mod tests {
                 point_style: super::super::PointStyle::Microcoded,
                 fq2_one_site: true,
                 fq_mul_rolled: true,
+                ..Options::default_for(d)
             };
             for g in [super::super::Group::G1, super::super::Group::G2] {
                 let src = super::super::curve(d, &o, g);

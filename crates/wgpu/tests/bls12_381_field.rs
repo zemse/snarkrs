@@ -247,6 +247,22 @@ fn bls12_381_wgsl_matches_the_cpu_straight_inline() {
         point_style: PointStyle::Straight,
         fq2_one_site: false,
         fq_mul_rolled: false,
+        wgsl_split16: true,
+    });
+}
+
+/// The 32-bit CIOS words the 16-bit limbs replaced, rolled and not.
+#[test]
+fn bls12_381_wgsl_matches_the_cpu_cios() {
+    check(Options {
+        wgsl_split16: false,
+        ..Options::default_for(Dialect::Wgsl)
+    });
+    check(Options {
+        point_style: PointStyle::Straight,
+        fq2_one_site: false,
+        fq_mul_rolled: false,
+        wgsl_split16: false,
     });
 }
 
@@ -346,12 +362,22 @@ fn bls12_381_wgsl_throughput() {
     for o in [
         Options::default_for(Dialect::Wgsl),
         Options {
+            wgsl_split16: false,
+            ..Options::default_for(Dialect::Wgsl)
+        },
+        Options {
             point_style: PointStyle::Straight,
             fq2_one_site: false,
             fq_mul_rolled: false,
+            wgsl_split16: false,
         },
         Options {
             fq_mul_rolled: false,
+            ..Options::default_for(Dialect::Wgsl)
+        },
+        Options {
+            fq_mul_rolled: false,
+            wgsl_split16: false,
             ..Options::default_for(Dialect::Wgsl)
         },
     ] {
@@ -404,6 +430,6 @@ fn bls12_381_wgsl_throughput() {
 
     println!("\n{threads} threads, dependent chains, best of 5:");
     for (label, r) in &rows {
-        println!("  {label:<44} {:>9.1} M/s", r / 1e6);
+        println!("  {label:<64} {:>9.1} M/s", r / 1e6);
     }
 }
