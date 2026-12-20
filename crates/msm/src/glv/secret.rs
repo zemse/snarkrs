@@ -54,6 +54,7 @@ use super::batch::invert_pairs_by;
 use super::GlvField;
 use crate::xyzz::RawCurve;
 
+pub mod device;
 #[cfg(target_arch = "x86_64")]
 mod lanes;
 

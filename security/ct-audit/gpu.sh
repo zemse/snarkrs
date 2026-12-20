@@ -1,6 +1,7 @@
 #!/bin/sh
-# The device ladders (bls_sec_mul_g1, bls_sec_mul_g2) as LLVM IR and PTX, and the taint pass
-# over them: security/README.md, "Instruction-level audit of the constant-time paths".
+# The device ladders (bls_sec_mul_g1, bls_sec_mul_g2, and BN254's cer_sec_mul_g1 and
+# cer_sec_mul_g2 on Metal) as LLVM IR and PTX, and the taint pass over them:
+# security/README.md, "Instruction-level audit of the constant-time paths".
 #
 #   gpu.sh OUT_DIR
 #
@@ -60,5 +61,31 @@ for f in $(grep '^define' "$out/secret_msl.ll" | sed -e 's/.*@\([A-Za-z0-9_]*\)(
     *) a=%1,%2 ;;                 # (result, a, b) or (result, a)
     esac
     python3 "$here/ir_taint.py" "$out/secret_msl.ll" "$f" $a || status=1
+done
+
+# BN254 on Metal: shaders/ceremony_secret.metal after the Fr prelude and msm.metal down to
+# its kernels, as C++. The library the engine compiles holds all of msm.metal; the kernels
+# from MsmParams on use words the shim does not have, and the ladder calls none of them.
+shaders=$root/crates/metal/src/shaders
+(cat "$here/msl_shim.h"
+ (cat "$shaders/bn254_fr.metal"
+  sed '/^struct MsmParams/,$d' "$shaders/msm.metal"
+  echo '#endif'
+  cat "$shaders/ceremony_secret.metal") |
+     grep -v '^#include <metal_stdlib>\|^using namespace metal;') > "$out/bn_secret_msl.cpp"
+"${clang}++" -std=c++17 -O2 -S -emit-llvm -Wno-unknown-attributes -Wno-unused -fno-exceptions \
+    -target arm64-apple-macos -o "$out/bn_secret_msl.ll" "$out/bn_secret_msl.cpp"
+echo "BN254 Metal source as C++, clang, -O2"
+for f in $(grep '^define' "$out/bn_secret_msl.ll" | sed -e 's/.*@\([A-Za-z0-9_]*\)(.*/\1/'); do
+    case $f in
+    # (points, scalars, out, params, consts, gid): the scalars, and out, which holds the
+    # accumulator a ladder's later dispatch reads back.
+    *sec_mulI*) a=%1,%2 ;;
+    *cer_sec_mul_g*) a=%1,%2 ;;
+    *sec_endo*) a=%1 ;;          # (result, point, part, consts): the part is public
+    *sec_psel*) a=%1,%2,%3 ;;    # (result, mask, a, b)
+    *) a=%1,%2 ;;                # (result, a, b) or (result, a)
+    esac
+    python3 "$here/ir_taint.py" "$out/bn_secret_msl.ll" "$f" $a || status=1
 done
 exit $status

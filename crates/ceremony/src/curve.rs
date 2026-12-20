@@ -120,8 +120,8 @@ pub trait CeremonyCurve: Curve + Sized {
     ) -> Result<(), AccelError>;
     /// [`Self::apply_key_g1`] when `first` and `inc` are a contribution's private scalars
     /// (`contribute`, never `beacon`, whose key anyone recomputes): the constant-time
-    /// ladders of `snarkrs_msm::glv::secret` on BN254, on the CPU whatever `key` is, and
-    /// of `snarkrs_msm::bls12_381::batch` on BLS12-381 unless the engine brings its own.
+    /// ladders of `snarkrs_msm::glv::secret` on BN254 and of
+    /// `snarkrs_msm::bls12_381::batch` on BLS12-381, unless the engine brings its own.
     /// Every point must be on the curve and in the order-r subgroup: the callers go
     /// through [`crate::secret`], which checks.
     fn apply_secret_key_g1(
@@ -393,26 +393,24 @@ impl CeremonyCurve for Bn254 {
         key.apply_key_g2(points, first, inc)
     }
 
-    /// The CPU's constant-time ladders whatever `key` is: [`KeyScale`] has no path that
-    /// promises not to follow the scalar, so no device engine is handed a private one.
+    /// [`KeyScale::apply_secret_key_g1`]: the CPU's constant-time ladders unless `key` has
+    /// a path of its own that promises not to follow the scalar, as the Metal engine's does.
     fn apply_secret_key_g1(
-        _: &Self::KeyScale<'_>,
+        key: &Self::KeyScale<'_>,
         points: &mut [snarkrs_field::G1Affine],
         first: snarkrs_field::Fr,
         inc: snarkrs_field::Fr,
     ) -> Result<(), AccelError> {
-        glv::secret::scale_secret(points, first, inc);
-        Ok(())
+        key.apply_secret_key_g1(points, first, inc)
     }
 
     fn apply_secret_key_g2(
-        _: &Self::KeyScale<'_>,
+        key: &Self::KeyScale<'_>,
         points: &mut [snarkrs_field::G2Affine],
         first: snarkrs_field::Fr,
         inc: snarkrs_field::Fr,
     ) -> Result<(), AccelError> {
-        glv::secret::scale_secret(points, first, inc);
-        Ok(())
+        key.apply_secret_key_g2(points, first, inc)
     }
 
     #[inline]

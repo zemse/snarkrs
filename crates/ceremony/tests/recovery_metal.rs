@@ -200,7 +200,8 @@ const OPERATIONS: [&str; 8] = [
 ];
 
 /// The [`OPERATIONS`] that are contributions: their scalars are private, so they run on
-/// the CPU's constant-time ladders and never reach the engine they are given.
+/// constant-time ladders, the CPU's and the engine's own from threads of its own, and never
+/// reach the kernels a beacon's key does, which are submitted from this thread.
 const PRIVATE_SCALARS: [usize; 4] = [0, 4, 6, 7];
 
 fn run(op: usize, i: &Inputs, out: &Path, b: &Backends) -> Result<(), CeremonyError> {
@@ -398,6 +399,127 @@ fn time_metal_operations() {
     let _ = std::fs::remove_dir_all(&out_dir);
 }
 
+/// A contribution's key on the device's constant-time ladders, every call whole: the CPU's
+/// bytes, nothing through the public kernels, and a fault in a submission of its first
+/// call retried or the destination left as it was. The engine's side is a thread of its
+/// own, so the fault is handed to it.
+#[test]
+fn injected_faults_in_a_contribution_match_cpu_or_preserve_destination() {
+    let rounds = env_usize("G16_RECOVERY_ROUNDS", 4);
+    let power = env_usize("G16_RECOVERY_POWER", 10) as u32;
+    assert!((4..=16).contains(&power), "G16_RECOVERY_POWER={power}");
+    let key = match MetalKeyScale::new() {
+        Ok(key) => key.with_min_points(1).with_secret(1, 0),
+        Err(_) => {
+            resources::skip("no Metal device");
+            return;
+        }
+    };
+    let cpu_msm = CpuMsm::new();
+    let metal = Backends {
+        key: &key,
+        fft: &CpuGroupFft,
+        msm: &cpu_msm,
+    };
+    let cpu = Backends {
+        key: &CpuKeyScale,
+        fft: &CpuGroupFft,
+        msm: &cpu_msm,
+    };
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let inputs = Inputs::new("inject-secret", power);
+        let out_dir = inputs.dir.join("metal");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut problems = Vec::new();
+        for op in PRIVATE_SCALARS {
+            let name = OPERATIONS[op];
+            let want = inputs.dir.join(format!("cpu-{op}"));
+            run(op, &inputs, &want, &cpu).unwrap();
+            let want = std::fs::read(want).unwrap();
+            let out = out_dir.join(format!("out-{op}"));
+            inject::arm(None);
+            inject::arm_handoff(None, false);
+            run(op, &inputs, &out, &metal).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), want, "{name}: unfaulted");
+            assert!(
+                inject::calls() == 0 && inject::dispatches() == 0,
+                "{name}: a private scalar was submitted to Metal's public kernels"
+            );
+            let (submissions, dispatches) = (inject::handed().0, inject::handed_dispatches());
+            assert!(
+                submissions > 0 && dispatches > 0,
+                "{name}: no secret product was submitted to Metal"
+            );
+
+            let mut tallies: Vec<Tally> = ARMS.iter().map(|_| Tally::default()).collect();
+            for round in 0..rounds {
+                for (arm, tally) in ARMS.iter().zip(&mut tallies) {
+                    inject::arm(None);
+                    let at = match arm {
+                        Arm::Wait(f) => {
+                            let at = round as u32 % submissions;
+                            inject::arm_handoff(Some((at, *f)), false);
+                            at
+                        }
+                        Arm::Cut(r) => {
+                            let at = round as u32 % dispatches;
+                            inject::arm_handoff_cut(at, *r);
+                            at
+                        }
+                    };
+                    let what = format!("{name}, {} at {at}", arm.label());
+                    std::fs::write(&out, SENTINEL).unwrap();
+                    let before = entries(&out_dir);
+                    let result = run(op, &inputs, &out, &metal);
+                    if !inject::handed().1 {
+                        problems.push(format!("{what}: never reached"));
+                    }
+                    match result {
+                        Ok(()) if std::fs::read(&out).unwrap() == want => tally.retried += 1,
+                        Ok(()) => {
+                            tally.escaped += 1;
+                            problems.push(format!("{what}: Ok but differs from CPU"));
+                        }
+                        Err(CeremonyError::Accel(e)) => {
+                            tally.failed += 1;
+                            eprintln!("{what}: {e}");
+                            if std::fs::read(&out).unwrap() != SENTINEL {
+                                problems.push(format!("{what}: failed and replaced"));
+                            }
+                        }
+                        Err(e) => problems.push(format!("{what}: non-device error {e}")),
+                    }
+                    if entries(&out_dir) != before {
+                        problems.push(format!("{what}: directory changed"));
+                    }
+                }
+            }
+            inject::arm(None);
+            eprintln!(
+                "{name}: {submissions} submissions, {dispatches} dispatches on the engine's \
+                 thread; {}",
+                ARMS.iter()
+                    .zip(&tallies)
+                    .map(|(arm, t)| format!(
+                        "{} {} retried, {} escaped, {} failed",
+                        arm.label(),
+                        t.retried,
+                        t.escaped,
+                        t.failed
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    });
+}
+
 /// One of the injector's faults: behind a submission's wait, or at a dispatch.
 #[derive(Clone, Copy)]
 enum Arm {
@@ -508,7 +630,7 @@ fn injected_metal_faults_match_cpu_or_preserve_destination() {
             if PRIVATE_SCALARS.contains(&op) {
                 assert!(
                     submissions == 0 && dispatches == 0,
-                    "{name}: a private scalar was submitted to Metal"
+                    "{name}: a private scalar was submitted to Metal's public kernels"
                 );
                 continue;
             }

@@ -21,6 +21,10 @@ pub const MSM_MSL: &str = include_str!("shaders/msm.metal");
 /// multiplication, batch projective-to-affine, and the batch apply-key. Reuses the point
 /// arithmetic in `msm.metal`, so it must be concatenated after it.
 pub const CEREMONY_MSL: &str = include_str!("shaders/ceremony.metal");
+/// The ceremony's key scale for a contribution's secret scalars: a ladder with nothing
+/// that follows the scalar, over the complete formulas in `msm.metal`, so it must be
+/// concatenated after it. A library of its own.
+pub const CEREMONY_SECRET_MSL: &str = include_str!("shaders/ceremony_secret.metal");
 /// The group inverse FFT behind `ptau prepare`. Reuses the `pt_mul` ladder in
 /// `ceremony.metal`, so it must be concatenated after it.
 pub const FFT_MSL: &str = include_str!("shaders/fft.metal");

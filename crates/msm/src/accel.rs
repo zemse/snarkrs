@@ -218,4 +218,28 @@ pub trait KeyScale: Send + Sync {
     fn name(&self) -> &'static str;
     fn apply_key_g1(&self, points: &mut [G1Affine], first: Fr, inc: Fr) -> Result<(), AccelError>;
     fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError>;
+
+    /// [`Self::apply_key_g1`] when `first` and `inc` are a contribution's private scalars:
+    /// every point in the prime-order subgroup. The CPU's constant-time ladders
+    /// ([`crate::glv::secret::scale_secret`]) whatever the engine, unless it overrides
+    /// this with a path that makes the same promise.
+    fn apply_secret_key_g1(
+        &self,
+        points: &mut [G1Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        crate::glv::secret::scale_secret(points, first, inc);
+        Ok(())
+    }
+    /// [`Self::apply_secret_key_g1`] on G2.
+    fn apply_secret_key_g2(
+        &self,
+        points: &mut [G2Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        crate::glv::secret::scale_secret(points, first, inc);
+        Ok(())
+    }
 }

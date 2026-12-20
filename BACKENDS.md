@@ -86,6 +86,24 @@ for a public call, a beacon's key scale or a batch of setup's slot sums.
 `G16_BLS_METAL_PROFILE` prints each call's time and, for a secret one, its stages on stderr. A contribution checks the next batch of points while the key scale runs
 on this one, on a side pool of up to four threads, so the device does not wait on it.
 
+On BN254 a contribution's key scale runs constant time on the CPU and on Metal; CUDA has
+no BN254 key scale. Metal's kernels (`cer_sec_mul_*`) are the CPU's BN254 ladder a thread,
+built as the BLS12-381 ones are: the split along the endomorphisms on the host in
+fixed-length arithmetic (two halves on G1, four parts along `phi` and `psi` on G2, a
+part's sign a mask), every digit odd and nonzero, each table entry out of a masked scan of
+all eight, `msm.metal`'s complete formulas, and a dispatch whose shape follows the point
+count alone. The CPU's ladders and the device take a call's points from its two ends by the
+two sides' clocks, as above. The kernel a beacon keeps follows its scalar, which is why
+contributions ran on the CPU alone between `cbe46892` and this one; `gpu.sh` runs the same
+taint pass over this source and finds no secret branch or index. See the
+[BN254 key scale](crates/metal/src/ceremony/secret.rs). Its variables:
+`G16_METAL_SECRET_THREADS_G1` and `_G2` (24576 and 8192) are the threads a command buffer
+holds, `G16_METAL_SECRET_PHASES_G1` and `_G2` (1 and 2) the dispatches a ladder is cut
+into, `G16_METAL_SECRET_CPU_SHARE_G1` and `_G2` fix the permille of a call's points the
+CPU's ladders take, `G16_METAL_SECRET_MIN` (2048) is the fewest points a call brings the
+device, `G16_METAL_SECRET_WORKERS` (3) the threads that keep a piece each on it, and
+`G16_METAL_SECRET_PROFILE` prints each call's split and time on stderr.
+
 On BN254, `groth16 setup` and `zkey verify r1cs` on Metal run a section's ladders on the
 device beside the pool's: the pool takes the section's tasks from the front and four threads
 take them from the back for the device, a product a term, until the two meet, the device's

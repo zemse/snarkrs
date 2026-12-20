@@ -257,13 +257,12 @@ struct CeremonyBackend {
 }
 
 /// [`CeremonyBackend`] for the four contributions from your own entropy, whose key is
-/// secret: it is applied by a constant-time ladder, which on BN254 is the CPU's whatever
-/// the backend ([`contribution_key`] says so on stderr).
+/// secret: it is applied by a constant-time ladder on every backend.
 #[derive(clap::Args)]
 struct ContributeBackend {
-    /// Where the secret key is applied, by a constant-time ladder. On BN254 that is always
-    /// the CPU's, so metal opens the device and leaves it idle; on BLS12-381 metal and cuda
-    /// run their own. Every backend writes the same bytes.
+    /// Where the secret key is applied, by a constant-time ladder: the CPU's, or with metal
+    /// the device's own beside it (and with cuda, on BLS12-381). Every backend writes the
+    /// same bytes.
     #[arg(long, value_enum, default_value_t = CeremonyKind::Cpu)]
     backend: CeremonyKind,
 }
@@ -1300,7 +1299,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             backend,
         } => {
             let curve = curve_or_bn254(probe::ptau_curve(&ptau));
-            let key = contribution_key(curve, backend.backend)?;
+            let key = ceremony_key(curve, backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let name = contributor.name.as_deref();
             let report = match key {
@@ -1466,7 +1465,7 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             let curve = cli::check_curve(&curve)?;
             let response =
                 response.unwrap_or_else(|| cli::change_ext(&challenge, "response").into());
-            let key = contribution_key(curve, backend.backend)?;
+            let key = ceremony_key(curve, backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let challenge_path = Path::new(&challenge);
             let report = match key {
@@ -1638,7 +1637,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             backend,
         } => {
             let curve = curve_or_bn254(probe::zkey_curve(&zkey));
-            let key = contribution_key(curve, backend.backend)?;
+            let key = ceremony_key(curve, backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let name = contributor.name.as_deref();
             let report = match key {
@@ -1944,7 +1943,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                 },
         } => {
             let curve = cli::check_curve(&curve)?;
-            let key = contribution_key(curve, backend.backend)?;
+            let key = ceremony_key(curve, backend.backend)?;
             let entropy = entropy_or_prompt(entropy.entropy)?;
             let hash = match key {
                 CeremonyKey::Bls(key) => bellman::bellman_contribute_of::<Bls12_381>(
@@ -2017,19 +2016,6 @@ fn ceremony_key(curve: CurveId, backend: CeremonyKind) -> Result<CeremonyKey> {
         CurveId::Bn254 => CeremonyKey::Bn254(key_backend(backend.bn254())?),
         CurveId::Bls12_381 => CeremonyKey::Bls(bls_key_backend(backend)?),
     })
-}
-
-/// [`ceremony_key`] for a contribution's secret key. BN254 applies it on the CPU's
-/// constant-time ladder whatever the backend, so a device named there does no work, and
-/// stderr says so.
-fn contribution_key(curve: CurveId, backend: CeremonyKind) -> Result<CeremonyKey> {
-    if curve == CurveId::Bn254 && backend.bn254() == BackendKind::Metal {
-        log::warn(
-            "--backend metal: a BN254 contribution applies its secret key on the CPU's \
-             constant-time ladder, so metal does no work here",
-        );
-    }
-    ceremony_key(curve, backend)
 }
 
 /// The `--check random` tip after an exact r1cs check whose composing of A, B1 and B2 took

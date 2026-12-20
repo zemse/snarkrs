@@ -17,6 +17,7 @@ GROUPS = [
     ("BN254 IFMA lanes, G1", r"glv::secret::lanes::\w+::<\[core::core_arch::x86::__m512i; 5\]>"),
     ("BN254 IFMA lanes, G2", r"glv::secret::lanes::\w+::<snarkrs_msm::ifma::V2>|ifma::V2 as snarkrs_msm::glv::batch::lanes::Blk"),
     ("BN254 IFMA `invert_secret`, `leave`", r"snarkrs_msm::ifma::invert_secret|as snarkrs_msm::ifma::Lanes>::leave"),
+    ("BN254 device host: powers, split, normalize", r"glv::secret::device::|snarkrs_metal::ceremony::(secret::|CeremonyKernels>::secret_)"),
     ("BN254 ladder, G1", r"glv::secret::.*(bn254::curves::g1|RawFq[,>])"),
     ("BN254 ladder, G2", r"glv::secret::.*(bn254::curves::g2|RawFq2[,>])"),
     ("BN254 split", r"glv::decompose4?_limbs"),

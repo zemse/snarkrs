@@ -71,11 +71,13 @@ fn bench_path(rel: &str) -> PathBuf {
 /// A skip rather than a failure: this file is compiled by a feature, and the feature says
 /// "test the Metal path", not "this machine has a GPU". Every caller prints why.
 ///
-/// `min_points` of `None` leaves the shipped crossover alone.
+/// `min_points` of `None` leaves the shipped crossovers alone. Any other also sends a
+/// contribution's secret calls of that size whole to the device's constant-time ladders,
+/// where the shipped engine shares them with the CPU's by the two sides' clocks.
 fn metal(min_points: Option<usize>) -> Option<MetalKeyScale> {
     match MetalKeyScale::new() {
         Ok(k) => Some(match min_points {
-            Some(n) => k.with_min_points(n),
+            Some(n) => k.with_min_points(n).with_secret(n, 0),
             None => k,
         }),
         Err(e) => {

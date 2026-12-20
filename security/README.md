@@ -155,7 +155,10 @@ products and the same ladder (`7db3092`, `a3f7081`). Tests pin rounds, doublings
 lookups and GPU dispatch shapes as equal across small, near-r, random, all-fifteen-digit and
 edge scalars.
 Beacons keep the fast path, since their key is a public function of the beacon hash. BN254
-secret keys run on the CPU ladder only; Metal no longer receives them. Still following the
+secret keys ran on the CPU ladder only from `cbe4689`, when Metal stopped receiving them;
+Metal now runs `cer_sec_mul_g1/g2` beside it (`crates/metal/src/ceremony/secret.rs`), the
+construction of `bls_sec_mul_g1/g2` on BN254's split, with the same split of a call by the
+two sides' clocks (`G16_METAL_SECRET_CPU_SHARE_G1` and `_G2` fix it by count). Still following the
 secret: an addition that meets its own table entry (about 2^-120 for a random key) is redone
 by variable-time double-and-add on the CPU; `delta.is_zero()` before the inversion; the GPU
 engines branch on whether an output is the identity, which is the published result. The
@@ -314,7 +317,8 @@ and the `Blk` kernels that are not inlined into it), the splits (`decompose_limb
 `decompose4_limbs`, `split_lambda`, `split_z`), both safegcd inversions (`inv_mod_secret`,
 BLS12-381 `RawFq::inv`), the IFMA ladder (`run_secret`, `invert_fixed`, `pop`, `mul_wide`,
 `sqr_wide`, `leave`), what the device engines do on the host (`accel::secret::powers`,
-`split_words`, `normalize`, and the Metal and CUDA `ceremony::secret` modules), and the key
+`split_words`, `normalize`, their BN254 twins in `glv::secret::device`, and the Metal and
+CUDA `ceremony::secret` modules with the Metal engines' `secret_` methods), and the key
 itself (`fr_from_rng_of`, `calculate_pubkey`, `create_ptau_key_of`, `create_delta_key_of`,
 `secret_mul_g1/g2`, `secret::invert`). The field kernels are inlined into these. Callees
 outside the list were read from `branches.py --calls`: the allocator, the pool, panics, the
@@ -461,6 +465,48 @@ none secret; none in the complete addition and doubling; one loop counter in `bl
 no secret index. The same pass marks the three branches of `bsec_load` when the input point
 is called secret, so it does see them. What Apple's compiler and the GPU driver make of a
 `select` cannot be read from here.
+
+**Metal, BN254.** Added on 2026-12-21, with the engine. `cer_sec_mul_g1` and
+`cer_sec_mul_g2` in `shaders/ceremony_secret.metal`, compiled after `bn254_fr.metal` and
+`msm.metal`, whose field layer and complete formulas the constant-work MSM already runs on
+witness scalars. The kernels a beacon keeps (`cer_apply_key_*`, and `fft_product`) skip zero
+digits, index a table by the digit and add by formulas with cases, which is why `cbe4689`
+took contributions off this device; this one has none of the three. The source, read: every
+`if` and loop bound is over the thread's position, the part number, the digit's place or a
+constant; `sec_bits` indexes the split's words by the digit's place; a part's sign is a bit
+of its top word, moved into a mask and XORed into the digit's; the table is scanned by
+`sec_eq` masks; the field's conditional subtraction is `select(a, red, take)`. The same
+stand-in as above (`gpu.sh`, the text as C++17 through `msl_shim.h`, with `msm.metal` cut
+at `MsmParams`: its kernels use words the shim lacks and the ladder calls none of them)
+and `ir_taint.py` from the scalar words and `out`: 14 conditional branches in the G1 kernel
+body and 15 in G2, 9 and 20 variable indices, none secret; none in `pt_add` and `pt_dbl`;
+one loop counter in `fq_mul`; two branches on the part number in G2's `sec_endo`. Marking
+the input points secret instead flags the infinity test of the load, so the pass reads the
+body. What Apple's compiler and the driver make of it was not read, as for BLS12-381. On
+the device, a piece's wall time at 2^17 G1 and 2^15 G2 products was 835 to 881 k/s and 219
+to 220 k/s in each of the five scalar families of the CPU ladder's test, zero and the
+splits' edges among them (`secret_throughput`): a timing this coarse says the dispatch
+does not follow the scalar and no more.
+
+Its host side (`snarkrs_msm::glv::secret::device` and `snarkrs_metal::ceremony::secret`:
+the powers, `split_words`, `normalize`, the queue the two sides share and the readback's
+checks) is in `run.sh`, 0 secret and 0 unlisted on aarch64, the only target with Metal:
+34 bodies, 14,474 instructions, 893 conditional branches (97 loop, 204 check, 229 runtime,
+306 public, 57 documented) and 35 indirect transfers (32 runtime, 3 public). `split_words`
+has no conditional branch of its own; what is `documented` beside the spot check's ladder is
+`normalize`'s test of `Z` for the identity, which is the published result, and `Reduced`
+on a coordinate read back, a compare against `q` most significant limb first. Which side
+a point goes to follows the two sides' clocks, and both sides' ladders run the same
+operations whatever the scalar, so the clocks carry none of it. `functions.re` had named
+the Metal engines' secret paths by module, `ceremony::secret::`, which matches a free
+function and not a method of `BlsMetalCeremony` or `CeremonyKernels`, whose symbols carry
+the type's path: `secret_submit` and the workers' closures of the BLS12-381 engine, 41
+symbols on aarch64, were in no run before this one. The list now names both types'
+`secret_` methods, and with them read the BLS12-381 device host group on aarch64 is 219
+bodies and 65,945 instructions, against 133 and 50,997 by the old list on the same tree,
+nothing in it secret; the lines that turned up unlisted were `dispatch_1d`'s thread count,
+BN254's `from_affine` on an input point's infinity flag and `Reduced`. `run.sh` exits 0
+on this tree for both targets.
 
 **CUDA.** NVRTC needs a device, so its PTX was not inspected. `secret.cu` as
 `source_secret` assembles it was compiled by clang's NVPTX back end for sm_75 at `-O3`

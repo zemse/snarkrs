@@ -46,7 +46,7 @@ phase 1, powers of tau, run once for every circuit that follows:
 | command            | input    | g16 cpu (s) | g16 metal (s) | snarkjs (s) |
 | ------------------ | -------- | ----------: | ------------: | ----------: |
 | `ptau new`         | power 14 |**0.01** |         — |     0.5 |
-| `ptau contribute`  | power 19 |     7.4 |  **4.2**  |   162.3 |
+| `ptau contribute`  | power 19 |     7.4 |  **3.2**  |   162.3 |
 | `ptau beacon`      | power 19 |     7.5 |  **3.8**  |   162.0 |
 | `ptau prepare`     | power 20 |   241.2 | **84.9**  |  ~9,300 |
 | `ptau verify`      | power 20 |  **6.7** |         — |   140.0 |
@@ -58,7 +58,7 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 | command                     | domain | g16 cpu (s) | g16 metal (s) | snarkjs (s) |
 | --------------------------- | ------ | ----------: | ------------: | ----------: |
 | `setup` circom              | 2^21   |  **2.1** |       2.3 |   176.3 |
-| `zkey contribute`           | 2^21   |      8.4 |   **3.2** |   144.2 |
+| `zkey contribute`           | 2^21   |      8.4 |   **2.4** |   144.2 |
 | `zkey beacon`               | 2^21   |      8.5 |   **3.2** |   138.9 |
 | `zkey verify` r1cs, exact   | 2^21   |  **3.4** |       3.7 |   205.6 |
 | `zkey verify` r1cs, random  | 2^21   |      4.5 |   **3.6** |         |
@@ -70,9 +70,10 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 > slower. snarkjs has one `zkey verify` and no `--check`; it was stopped unfinished after
 > 45 minutes on the PPoT file. The `ptau new` to `ptau prepare` snarkjs cells are from
 > 2026-09 (snarkjs did not change); the rest are one run of snarkjs 0.7.6 on 2026-11-18.
-> The metal cells of the two `contribute` rows predate the constant-time ladder: a BN254
-> contribution now applies its secret key on the CPU's ladder whatever `--backend` says,
-> and `--backend metal` there prints a warning saying so.
+> The metal cells of the two `contribute` rows are from 2026-12-21: a BN254 contribution
+> applies its secret key by constant-time ladders, the device's own beside the CPU's.
+> They are medians of three rounds on a machine at load 32 to 39, where the CPU's runs
+> beside them took 9.3 and 10.2 s.
 
 ### g4dn.2xlarge
 

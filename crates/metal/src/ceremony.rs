@@ -36,6 +36,9 @@ use crate::layout::{
 use crate::msm::{MetalMsm, PackedXyzzG1, PackedXyzzG2};
 use crate::mtl::{self, Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device};
 
+pub mod secret;
+pub use secret::SecretDispatch;
+
 /// The name every error and every `name()` on this side reports, and the spelling
 /// `--backend metal` uses.
 const BACKEND: &str = "metal";
@@ -316,6 +319,10 @@ impl GroupFft for MetalGroupFft {
 pub struct MetalKeyScale {
     kernels: CeremonyKernels,
     min_points: usize,
+    /// The crossover of a secret call, and the CPU's permille of one when it is fixed
+    /// ([`secret`]).
+    secret_min_points: usize,
+    secret_cpu_share: Option<usize>,
 }
 
 /// Below this many points in one call the CPU wins and the device is not asked.
@@ -357,6 +364,8 @@ impl MetalKeyScale {
         Self {
             kernels,
             min_points: env_usize("G16_METAL_KEY_MIN", KEY_MIN_POINTS),
+            secret_min_points: env_usize("G16_METAL_SECRET_MIN", secret::MIN_POINTS),
+            secret_cpu_share: None,
         }
     }
 
@@ -377,6 +386,15 @@ impl MetalKeyScale {
     /// however short it is. Zero and one both mean "everything".
     pub fn with_min_points(mut self, n: usize) -> Self {
         self.min_points = n;
+        self
+    }
+
+    /// A secret call of `min_points` or more goes to the device's constant-time ladders
+    /// but for `cpu_permille` of its points, whatever the two sides' rates: for the tests
+    /// that need a short call on the device and the same dispatch every run.
+    pub fn with_secret(mut self, min_points: usize, cpu_permille: usize) -> Self {
+        self.secret_min_points = min_points;
+        self.secret_cpu_share = Some(cpu_permille.min(1000));
         self
     }
 
@@ -411,6 +429,29 @@ impl KeyScale for MetalKeyScale {
         self.kernels
             .apply_key_g2(points, first, inc)
             .map_err(|e| AccelError::device(BACKEND, "batch apply key over G2", e.to_string()))
+    }
+
+    /// The device's constant-time ladders beside the CPU's ([`secret`]).
+    fn apply_secret_key_g1(
+        &self,
+        points: &mut [G1Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        self.apply_secret_key(points, first, inc)
+            .map(|_| ())
+            .map_err(|e| AccelError::device(BACKEND, "secret key scale over G1", e.to_string()))
+    }
+
+    fn apply_secret_key_g2(
+        &self,
+        points: &mut [G2Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        self.apply_secret_key(points, first, inc)
+            .map(|_| ())
+            .map_err(|e| AccelError::device(BACKEND, "secret key scale over G2", e.to_string()))
     }
 }
 
@@ -734,6 +775,9 @@ pub struct CeremonyKernels {
     window_g1: u32,
     window_g2: u32,
     chunk: usize,
+    /// The secret key scale's library, built the first time a contribution's key reaches
+    /// the device.
+    secret: OnceLock<Result<secret::SecretKernels, String>>,
 }
 
 impl CeremonyKernels {
@@ -785,6 +829,7 @@ impl CeremonyKernels {
             window_g1: env_window("G16_METAL_CER_C_G1", WINDOW_G1),
             window_g2: env_window("G16_METAL_CER_C_G2", WINDOW_G2),
             chunk: DEFAULT_CHUNK,
+            secret: OnceLock::new(),
         })
     }
 

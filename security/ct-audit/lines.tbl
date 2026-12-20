@@ -12,33 +12,33 @@
 # not listed here is reported as `unlisted`.
 
 # BN254 ladder, crates/msm/src/glv/secret.rs
-crates/msm/src/glv/secret.rs:94-116 | position | select: the word loop; the mask through black_box; a branch here is a mask become control flow
-crates/msm/src/glv/secret.rs:120-133 | documented | zero_mask: a denominator that is zero, the flagged ladder
-crates/msm/src/glv/secret.rs:139-173 | position | recode: scalar count, parts and digits by position
-crates/msm/src/glv/secret.rs:220-303 | public | mul_batch_secret_in, mul_batch_secret_on: lengths, points at infinity, y of zero, lanes or not
-crates/msm/src/glv/secret.rs:304-306 | documented | a flagged ladder is redone by double-and-add
-crates/msm/src/glv/secret.rs:307-341 | public | results out, buffers zeroed
-crates/msm/src/glv/secret.rs:343-365 | public | fr_pow: the exponent's bits, public
-crates/msm/src/glv/secret.rs:371-410 | public | scale_secret: chunks of 1,024, 512 on the lanes, on the pool
-crates/msm/src/glv/secret.rs:413-420 | scan | lookup: the masked scan; a branch here picks an entry by the digit, as before select's black_box (finding 39)
-crates/msm/src/glv/secret.rs:425-437 | position | dbl_with, add_with: field calls
-crates/msm/src/glv/secret.rs:440-457 | public | invert_pairs: positions, whether a pair has a partner
-crates/msm/src/glv/secret.rs:460-537 | public | ladders: the table of odd multiples, from the points alone
-crates/msm/src/glv/secret.rs:538-541 | public | add_round: ladders by position
-crates/msm/src/glv/secret.rs:542 | documented | zero_mask of x(q) - x(acc): the flagged ladder
-crates/msm/src/glv/secret.rs:543 | public | positions, whether a pair has a partner
-crates/msm/src/glv/secret.rs:544 | position | select of a zeroed denominator: the flagged ladder's mask
-crates/msm/src/glv/secret.rs:545-570 | public | positions, the keep closure by pointer, whether a pair has a partner
-crates/msm/src/glv/secret.rs:571 | scan | the first lookup's call: a branch on the digit before select's black_box (finding 39); bounds checks apart
-crates/msm/src/glv/secret.rs:572-581 | public | rounds by position
-crates/msm/src/glv/secret.rs:582 | documented | zero_mask of 2y: the flagged ladder
-crates/msm/src/glv/secret.rs:583 | public | rounds by position
-crates/msm/src/glv/secret.rs:584 | position | select of a zeroed denominator: the flagged ladder's mask
-crates/msm/src/glv/secret.rs:585-605 | public | rounds, parts and ladders by position
-crates/msm/src/glv/secret.rs:606 | scan | a round's lookup call: a branch on the digit before select's black_box (finding 39); bounds checks apart
-crates/msm/src/glv/secret.rs:607-619 | public | rounds, parts and ladders by position
-crates/msm/src/glv/secret.rs:620 | position | the even correction: the part's sign as a mask
-crates/msm/src/glv/secret.rs:621-633 | public | rounds, parts and ladders by position; the even closure's bounds check on j
+crates/msm/src/glv/secret.rs:95-117 | position | select: the word loop; the mask through black_box; a branch here is a mask become control flow
+crates/msm/src/glv/secret.rs:121-134 | documented | zero_mask: a denominator that is zero, the flagged ladder
+crates/msm/src/glv/secret.rs:140-174 | position | recode: scalar count, parts and digits by position
+crates/msm/src/glv/secret.rs:221-304 | public | mul_batch_secret_in, mul_batch_secret_on: lengths, points at infinity, y of zero, lanes or not
+crates/msm/src/glv/secret.rs:305-307 | documented | a flagged ladder is redone by double-and-add
+crates/msm/src/glv/secret.rs:308-342 | public | results out, buffers zeroed
+crates/msm/src/glv/secret.rs:344-366 | public | fr_pow: the exponent's bits, public
+crates/msm/src/glv/secret.rs:372-411 | public | scale_secret: chunks of 1,024, 512 on the lanes, on the pool
+crates/msm/src/glv/secret.rs:414-421 | scan | lookup: the masked scan; a branch here picks an entry by the digit, as before select's black_box (finding 39)
+crates/msm/src/glv/secret.rs:426-438 | position | dbl_with, add_with: field calls
+crates/msm/src/glv/secret.rs:441-458 | public | invert_pairs: positions, whether a pair has a partner
+crates/msm/src/glv/secret.rs:461-538 | public | ladders: the table of odd multiples, from the points alone
+crates/msm/src/glv/secret.rs:539-542 | public | add_round: ladders by position
+crates/msm/src/glv/secret.rs:543 | documented | zero_mask of x(q) - x(acc): the flagged ladder
+crates/msm/src/glv/secret.rs:544 | public | positions, whether a pair has a partner
+crates/msm/src/glv/secret.rs:545 | position | select of a zeroed denominator: the flagged ladder's mask
+crates/msm/src/glv/secret.rs:546-571 | public | positions, the keep closure by pointer, whether a pair has a partner
+crates/msm/src/glv/secret.rs:572 | scan | the first lookup's call: a branch on the digit before select's black_box (finding 39); bounds checks apart
+crates/msm/src/glv/secret.rs:573-582 | public | rounds by position
+crates/msm/src/glv/secret.rs:583 | documented | zero_mask of 2y: the flagged ladder
+crates/msm/src/glv/secret.rs:584 | public | rounds by position
+crates/msm/src/glv/secret.rs:585 | position | select of a zeroed denominator: the flagged ladder's mask
+crates/msm/src/glv/secret.rs:586-606 | public | rounds, parts and ladders by position
+crates/msm/src/glv/secret.rs:607 | scan | a round's lookup call: a branch on the digit before select's black_box (finding 39); bounds checks apart
+crates/msm/src/glv/secret.rs:608-620 | public | rounds, parts and ladders by position
+crates/msm/src/glv/secret.rs:621 | position | the even correction: the part's sign as a mask
+crates/msm/src/glv/secret.rs:622-634 | public | rounds, parts and ladders by position; the even closure's bounds check on j
 crates/msm/src/glv/batch.rs:582-618 | public | invert_pairs_by: the count and its parity
 crates/msm/src/glv.rs:140-262 | public | field hooks: which endomorphism, by part
 crates/msm/src/glv.rs:353-410 | position | decompose_limbs, decompose4_limbs, mul_shift_round: fixed loops, the basis signs
@@ -123,8 +123,8 @@ crates/msm/src/bls12_381/accel.rs:99-127 | public | pow_public, powers: position
 crates/msm/src/bls12_381/accel.rs:130-143 | position | split_words: parts by position
 crates/msm/src/bls12_381/accel.rs:145-176 | documented | normalize: Z of zero is the identity, which is the published result
 crates/msm/src/bls12_381/accel.rs:320-380 | public | the thread's ladder state
-crates/ceremony/src/curve.rs:531-547 | public | secret_mul_g1, secret_mul_g2 on BN254: a batch of one
-crates/ceremony/src/curve.rs:809-819 | public | secret_mul_g1, secret_mul_g2 on BLS12-381: a batch of one
+crates/ceremony/src/curve.rs:529-545 | public | secret_mul_g1, secret_mul_g2 on BN254: a batch of one
+crates/ceremony/src/curve.rs:807-817 | public | secret_mul_g1, secret_mul_g2 on BLS12-381: a batch of one
 crates/ceremony/src/secret.rs:59-69 | documented | delta.is_zero() before the inversion
 crates/ceremony/src/transcript.rs:304-484 | public | CeremonyRng: buffer position, ChaCha rounds
 crates/ceremony/src/transcript.rs:597-608 | documented | sample_limbs: a draw against the modulus, most significant limb first; rejection sampling
@@ -137,6 +137,13 @@ crates/metal/src/bls12_381/ceremony/secret.rs:50-892 | public | counts, the two 
 crates/metal/src/bls12_381/ceremony.rs:1-1393 | public | counts, device errors
 crates/metal/src/bls12_381/msm.rs:395-410 | public | the open command buffer
 crates/metal/src/cb.rs:1-440 | public | command buffer status and retries
+crates/msm/src/glv/secret/device.rs:29-55 | public | pow_public, powers: positions
+crates/msm/src/glv/secret/device.rs:60-71 | position | split_words: parts and words by position, the sign as a mask
+crates/msm/src/glv/secret/device.rs:77-106 | documented | normalize: Z of zero is the identity, which is the published result
+crates/metal/src/ceremony/secret.rs:40-918 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results
+crates/metal/src/enc.rs:30-41 | public | dispatch_1d: the thread count against the pipeline's width
+crates/gpu-layout/src/lib.rs:462-474 | documented | Reduced::reduced on BN254: a device coordinate against q, most significant limb first
+crates/metal/src/ceremony.rs:435-456 | public | MetalKeyScale's apply_secret_key_g1, apply_secret_key_g2: the group, a device error
 crates/cuda/src/bls12_381/ceremony/secret.rs:50-320 | public | counts, dispatch shape, device errors, three spot checks on results
 crates/cuda/src/bls12_381/ceremony.rs:260-290 | public | the device lock, device errors
 crates/cuda/src/bls12_381/backend.rs:100-120 | public | the compiled unit, once
@@ -155,6 +162,8 @@ crates/msm/src/bls12_381/ifma/ladder.rs:0 | position | no source line: vectors o
 crates/msm/src/bls12_381/ifma.rs:0 | position | no source line: vectors on the stack
 crates/gpu-layout/src/bls12_381/mod.rs:60-80 | position | join: 32-bit limbs by position
 crates/gpu-layout/src/bls12_381/mod.rs:230-240 | position | to_raw
+crates/gpu-layout/src/lib.rs:360-373 | public | BN254 PackedG1Affine::from_affine: the infinity flag of an input point, which is public
+crates/gpu-layout/src/lib.rs:413-422 | public | BN254 PackedG2Affine::from_affine: the infinity flag of an input point, which is public
 crates/gpu-layout/src/bls12_381/mod.rs:363-372 | public | PackedG1Affine::from_affine: the infinity flag of an input point, which is public
 crates/gpu-layout/src/bls12_381/mod.rs:409-418 | public | PackedG2Affine::from_affine: the infinity flag of an input point, which is public
 ark-ff-0.5.0/src/fields/models/quadratic_extension.rs:117 | position | Fp2::new
