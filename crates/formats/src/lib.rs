@@ -20,6 +20,7 @@
 
 pub mod binfile;
 pub mod calldata;
+pub mod decimal;
 #[cfg(not(target_family = "wasm"))]
 pub mod export_json;
 #[cfg(not(target_family = "wasm"))]
@@ -31,6 +32,8 @@ pub mod probe;
 #[cfg(not(target_family = "wasm"))]
 pub mod stage;
 pub mod wtns;
+
+pub use decimal::Strictness;
 
 use binfile::FirstError;
 use binfile::*;
@@ -1642,21 +1645,8 @@ fn json_fq<C: Curve>(v: &serde_json::Value, what: &str) -> Result<C::BaseField, 
     let s = v
         .as_str()
         .ok_or_else(|| ZkeyError::BadJson(format!("{what} is not a string")))?;
-    let n: num_bigint::BigUint = s
-        .parse()
-        .map_err(|_| ZkeyError::BadJson(format!("{what} is not a decimal integer: {s:?}")))?;
-    let bits = 8 * C::N8Q as u64;
-    if n.bits() > bits {
-        return Err(ZkeyError::BadJson(format!(
-            "{what} does not fit in {bits} bits"
-        )));
-    }
-    if n >= <C::BaseField as PrimeField>::MODULUS.into() {
-        return Err(ZkeyError::BadJson(format!(
-            "{what} is not below the base field modulus: {s}"
-        )));
-    }
-    Ok(C::BaseField::from(n))
+    decimal::parse(s, what, Strictness::Compatible)
+        .map_err(|e| ZkeyError::BadJson(format!("{what}: {e}")))
 }
 
 /// snarkjs emits G1 as projective `[x, y, z]`. The z is not decoration: `[0, 1, 0]` is

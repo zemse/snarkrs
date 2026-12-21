@@ -261,7 +261,7 @@ fn a_vkey_names_its_curve() {
             .unwrap()
             .to_string();
         assert!(e.contains("expected bn128"), "{e}");
-        // a coordinate past 381 bits is refused by width, not reduced
+        // a coordinate past 381 bits is refused, not reduced
         let big = format!("\"{}\"", num_bigint::BigUint::from(1u8) << 384);
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         let x = v["vk_alpha_1"][0].to_string();
@@ -269,13 +269,13 @@ fn a_vkey_names_its_curve() {
             .err()
             .unwrap()
             .to_string();
-        assert!(e.contains("does not fit in 384 bits"), "{e}");
+        assert!(e.contains("not less than the field modulus"), "{e}");
         let q = format!("\"{}\"", num_bigint::BigUint::from(Fq::MODULUS));
         let e = bls12_381::VerifyingKey::from_json_str(&text.replacen(&x, &q, 1))
             .err()
             .unwrap()
             .to_string();
-        assert!(e.contains("not below the base field modulus"), "{e}");
+        assert!(e.contains("not less than the field modulus"), "{e}");
     }
 }
 
