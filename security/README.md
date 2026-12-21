@@ -121,6 +121,13 @@ Lane evidence only, not verified:
 | gnark-witness-3 | No store limits, and module-reported sizes trusted | Low | Fixed, `61406ad3` |
 | cli-supply-chain-9 | Release workflow: unpinned choco, actions pinned by tag, no attestation, `--clobber` | Low | Fixed, `f82b82f9` |
 
+Duplicates and leads folded into the rows above: gnark-witness-8 (formats-inputs-8),
+ceremony-phase2-setup-6 (formats-inputs-6), side-channel-secrets-2 (cli-supply-chain-5),
+arith-cpu-8 (side-channel-secrets-4, `f7a5b188`), gnark-witness-6 (gnark-witness-2) and
+wgpu-web-4 (formats-inputs-5). metal-7 is fixed with metal-2 in `5167ec74`; cuda-gpulayout-8
+only in part, since the group FFT readbacks still take an identity, which a sum can rightly
+be. wgpu-web-6 is metal-6's class on wgpu, info and **open**, caught by `prove`'s self-verify.
+
 Residual risks, plainly:
 
 - **Witness timing under `--constant-work`.** The CPU's constant work sends a zero digit
@@ -138,8 +145,8 @@ Residual risks, plainly:
   circuit that uses them gets a key that does not constrain those wires. Setup warns.
 - **GPU readback is sampled.** A key scale's products are refused when one comes back as the
   identity, but their values are compared with the CPU at sampled points only (the first,
-  middle and last of a secret readback), and contribute does not verify its own output; BN254 MSM partials are not checked at all. A
-  device fault or miscompile is caught downstream: by `prove`'s self-verify for a proof, and
+  middle and last of a secret readback), and contribute does not verify its own output;
+  BN254 MSM partials are not checked at all. A device fault or miscompile is caught downstream: by `prove`'s self-verify for a proof, and
   by the next party's `powersoftau verify` or `zkey verify` for a ceremony file.
 
 ## Found since the audit
