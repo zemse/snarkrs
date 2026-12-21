@@ -332,6 +332,8 @@ pub const VALUE_OPTIONS: &[&str] = &[
     "check",
     "max-beacon-exp",
     "max_beacon_exp",
+    "witness-timeout",
+    "witness_timeout",
 ];
 
 /// snarkjs' short option names (`-verbose|v`, `-entropy|e`, `-name|n`, and `wtns debug`'s
@@ -620,6 +622,10 @@ mod tests {
         assert_eq!(
             clap("ptv p.ptau --max-beacon-exp 40 --strict").join(" "),
             "powersoftau verify p.ptau --max-beacon-exp=40 --strict"
+        );
+        assert_eq!(
+            clap("wc c.wasm i.json w.wtns --witness-timeout 5").join(" "),
+            "wtns calculate c.wasm i.json w.wtns --witness-timeout=5"
         );
         // `--check-random` is a flag of its own, not `check` taking `-random`.
         assert_eq!(

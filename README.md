@@ -337,6 +337,7 @@ its name, and an executable is refused without `--native`, since it runs outside
 ```sh
 snarkrs wtns calculate circuit_js/circuit.wasm input.json witness.wtns
 snarkrs wtns calculate circuit_cpp/circuit input.json witness.wtns --native  # circuit.dat beside it
+snarkrs wtns calculate circuit_js/circuit.wasm input.json witness.wtns --witness-timeout 60
 snarkrs groth16 fullprove input.json circuit_js/circuit.wasm circuit_final.zkey \
         proof.json public.json [--backend cpu|wgpu|metal|cuda] [...groth16 prove's options]
 ```
@@ -345,8 +346,11 @@ The wasm runs in wasmtime, reads `input.json` the way snarkjs does, prints the c
 `log()` lines and its errors the way snarkjs does, and writes the same `.wtns` byte for
 byte. `fullprove` keeps that witness in memory. A native binary runs as a subprocess and
 `fullprove` hands it a private temp file that is zeroed and deleted once read. `wtns debug`
-is wasm only. `--no-default-features --features cpu,wgpu` builds without the
-`witness-wasm` feature: no wasmtime, native binaries only.
+is wasm only. `--witness-timeout SECS` on `wtns calculate`, `wtns debug` and `fullprove`
+stops the wasm with an error once it has run that long; a module compiled for it checks the
+clock in every loop and call, 15 to 20% slower, so there is no limit by default, and a
+native binary is refused with it. `--no-default-features --features cpu,wgpu` builds
+without the `witness-wasm` feature: no wasmtime, native binaries only.
 
 On a BLS12-381 key the binary is `circom --c -p bls12381`'s; the prime in the `.wtns` it
 writes is what tells the curves apart, and a binary for the other curve is refused by name.

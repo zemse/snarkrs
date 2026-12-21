@@ -17,10 +17,12 @@
 //!   snarkrs groth16 prove [circuit_final.zkey] [witness.wtns] [proof.json] [public.json]
 //!                                                                          (g16p)
 //!   snarkrs groth16 fullprove [input.json] [circuit.wasm] [circuit_final.zkey] [proof.json]
-//!                                                  [public.json] [--native] (g16f)
+//!                                                  [public.json] [--native]
+//!                                                  [--witness-timeout SECS] (g16f)
 //!   snarkrs groth16 verify [verification_key.json] [public.json] [proof.json] [--strict]
 //!                                                                          (g16v)
-//!   snarkrs wtns calculate [circuit.wasm] [input.json] [witness.wtns] [--native]  (wc)
+//!   snarkrs wtns calculate [circuit.wasm] [input.json] [witness.wtns] [--native]
+//!                                                  [--witness-timeout SECS] (wc)
 //!   snarkrs wtns debug [circuit.wasm] [input.json] [witness.wtns] [circuit.sym] [-g] [-s] [-t]
 //!                                                                          (wd)
 //!   snarkrs zkey contribute <in.zkey> <out.zkey> [-e=TEXT] [-n=NAME]       (zkc)
@@ -49,7 +51,9 @@
 //! `--constant-work` and `--threads N`, the ceremony commands take `--backend cpu|metal`
 //! (and `cuda` for `groth16 setup`, `zkey verify r1cs` and `ptau prepare`, and on BLS12-381
 //! for every ceremony command), `wtns calculate` and `fullprove` take `--native`, without
-//! which an executable generator that is not wasm is refused,
+//! which an executable generator that is not wasm is refused, and with `wtns debug`
+//! `--witness-timeout SECS`, which stops the wasm calculator after that long (none by
+//! default),
 //! `zkey verify` takes `--check exact|random` (or `--check-exact`, `--check-random`),
 //! `powersoftau verify` and `zkey verify` take `--strict`, which refuses a file of beacons
 //! alone where snarkjs takes it and we warn, and `--max-beacon-exp N`, the largest beacon
@@ -518,6 +522,30 @@ struct Native {
     /// is refused, whatever its name.
     #[arg(long)]
     native: bool,
+    #[command(flatten)]
+    timeout: WitnessTimeout,
+}
+
+/// `--witness-timeout`, for the commands that run circuit.wasm. Ours, not snarkjs'.
+#[derive(clap::Args)]
+struct WitnessTimeout {
+    /// Stop the wasm witness calculator once it has run this many seconds, as an error.
+    /// A module compiled for a limit checks the clock in every loop and call, which costs
+    /// 15 to 20% of the witness's time, so there is none by default. A native binary
+    /// cannot be stopped this way and is refused with it.
+    #[arg(
+        long,
+        alias = "witness_timeout",
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    witness_timeout: Option<u64>,
+}
+
+impl WitnessTimeout {
+    fn limit(&self) -> Option<std::time::Duration> {
+        self.witness_timeout.map(std::time::Duration::from_secs)
+    }
 }
 
 #[derive(Subcommand)]
@@ -1024,6 +1052,8 @@ enum WtnsCmd {
         /// Log every component start and finish. As `--get`.
         #[arg(short, long)]
         trigger: bool,
+        #[command(flatten)]
+        timeout: WitnessTimeout,
     },
     /// Export the witness as JSON.
     Export {
@@ -1723,12 +1753,12 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
             proof,
             public,
             opts,
-            native: Native { native },
+            native,
         } => match probe::zkey_curve(&zkey) {
             Ok(CurveId::Bls12_381) => {
-                run_fullprove::<Bls12_381>(&input, &wasm, native, &zkey, &proof, &public, &opts)
+                run_fullprove::<Bls12_381>(&input, &wasm, &native, &zkey, &proof, &public, &opts)
             }
-            _ => run_fullprove::<Bn254>(&input, &wasm, native, &zkey, &proof, &public, &opts),
+            _ => run_fullprove::<Bn254>(&input, &wasm, &native, &zkey, &proof, &public, &opts),
         },
         Groth16Cmd::Verify {
             vkey,
@@ -2288,24 +2318,45 @@ fn witness_failed(e: &WitnessError) -> u8 {
 }
 
 /// The witness for `input`, in memory, from either kind of generator; a native one only
-/// with `allow_native`.
+/// with `--native`.
 fn generate_witness<C: CliCurve>(
     generator: &Path,
-    allow_native: bool,
+    native: &Native,
     input: &Path,
 ) -> Result<Vec<C::ScalarField>, WitnessError> {
     // snarkjs reads the input before it opens the wasm, so a missing input is reported
     // first.
     let text = snarkrs_witness::read_file(input)?;
-    match native::detect(generator, allow_native)? {
-        native::Kind::Wasm => wasm_witness(&calculator(generator)?, &text, false),
+    match detect(generator, native)? {
+        native::Kind::Wasm => wasm_witness(
+            &calculator(generator, native.timeout.limit())?,
+            &text,
+            false,
+        ),
         native::Kind::Native => C::native_witness(generator, input),
     }
 }
 
+/// The generator's kind, a native binary only with `--native` and never under
+/// `--witness-timeout`, which only the wasm calculator can keep.
+fn detect(generator: &Path, native: &Native) -> Result<native::Kind, WitnessError> {
+    let kind = native::detect(generator, native.native)?;
+    if kind == native::Kind::Native && native.timeout.witness_timeout.is_some() {
+        return Err(WitnessError::Unsupported(format!(
+            "--witness-timeout stops the wasm witness calculator, and {} is a native binary, \
+             which it cannot stop. Drop the flag to run it without a limit",
+            generator.display()
+        )));
+    }
+    Ok(kind)
+}
+
 #[cfg(feature = "witness-wasm")]
-fn calculator(wasm: &Path) -> Result<snarkrs_witness::WitnessCalculator, WitnessError> {
-    snarkrs_witness::WitnessCalculator::from_file(wasm)
+fn calculator(
+    wasm: &Path,
+    limit: Option<std::time::Duration>,
+) -> Result<snarkrs_witness::WitnessCalculator, WitnessError> {
+    snarkrs_witness::WitnessCalculator::from_file_with_time_limit(wasm, limit)
 }
 
 /// The field `calc` computes in: a circuit compiled with circom's `-p bls12381` is
@@ -2334,7 +2385,7 @@ fn wasm_witness<F: snarkrs_field::PrimeField>(
 enum NoCalculator {}
 
 #[cfg(not(feature = "witness-wasm"))]
-fn calculator(wasm: &Path) -> Result<NoCalculator, WitnessError> {
+fn calculator(wasm: &Path, _: Option<std::time::Duration>) -> Result<NoCalculator, WitnessError> {
     Err(WitnessError::Unsupported(format!(
         "{} is a wasm witness calculator, and this snarkrs was built without the \
          `witness-wasm` feature. Pass the native binary circom --c builds, or rebuild with \
@@ -2356,11 +2407,12 @@ fn wasm_witness<F>(calc: &NoCalculator, _: &[u8], _: bool) -> Result<Vec<F>, Wit
 /// The wasm's witness for `input`, in its own curve's field, written to `out` and zeroed.
 fn wasm_witness_to_file(
     wasm: &Path,
+    limit: Option<std::time::Duration>,
     input: &[u8],
     sanity_check: bool,
     out: &Path,
 ) -> Result<(), WitnessError> {
-    let calc = calculator(wasm)?;
+    let calc = calculator(wasm, limit)?;
     match wasm_curve(&calc)? {
         CurveId::Bn254 => write_witness::<Bn254>(&calc, input, sanity_check, out),
         CurveId::Bls12_381 => write_witness::<Bls12_381>(&calc, input, sanity_check, out),
@@ -2390,16 +2442,16 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
             wasm,
             input,
             witness,
-            native: Native {
-                native: allow_native,
-            },
+            native,
         } => {
-            let done = snarkrs_witness::read_file(&input).and_then(|text| {
-                match native::detect(&wasm, allow_native)? {
-                    native::Kind::Wasm => wasm_witness_to_file(&wasm, &text, false, &witness),
+            let done =
+                snarkrs_witness::read_file(&input).and_then(|text| match detect(&wasm, &native)? {
+                    native::Kind::Wasm => {
+                        let limit = native.timeout.limit();
+                        wasm_witness_to_file(&wasm, limit, &text, false, &witness)
+                    }
                     native::Kind::Native => native::calculate_to_file(&wasm, &input, &witness),
-                }
-            });
+                });
             if let Err(e) = done {
                 return Ok(witness_failed(&e));
             }
@@ -2414,6 +2466,7 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
             get: _,
             set: _,
             trigger: _,
+            timeout,
         } => {
             let sym = sym.unwrap_or_else(|| cli::change_ext(&wasm.to_string_lossy(), "sym").into());
             let done = snarkrs_witness::read_file(&input).and_then(|text| {
@@ -2427,7 +2480,7 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
                 // snarkjs loads the symbols whatever the flags, so a missing .sym fails here
                 // too. A circom 2 module calls none of the hooks that would print them.
                 snarkrs_witness::read_file(&sym)?;
-                wasm_witness_to_file(&wasm, &text, true, &witness)
+                wasm_witness_to_file(&wasm, timeout.limit(), &text, true, &witness)
             });
             if let Err(e) = done {
                 return Ok(witness_failed(&e));
@@ -2508,14 +2561,13 @@ fn run_r1cs_of<C: CeremonyCurve>(cmd: R1csCmd) -> Result<u8> {
 fn run_fullprove<C: CliCurve>(
     input: &Path,
     generator: &Path,
-    allow_native: bool,
+    native: &Native,
     zkey: &Path,
     proof: &Path,
     public: &Path,
     opts: &ProveOpts,
 ) -> Result<u8> {
-    let generate =
-        || generate_witness::<C>(generator, allow_native, input).map_err(anyhow::Error::from);
+    let generate = || generate_witness::<C>(generator, native, input).map_err(anyhow::Error::from);
     match run_prove::<C>(
         zkey,
         WitnessFrom::Generate(Box::new(generate)),

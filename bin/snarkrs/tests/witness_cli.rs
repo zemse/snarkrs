@@ -562,3 +562,165 @@ fn wtns_calculate_leaves_no_core_file() {
     assert_eq!(std::fs::read_to_string(&limit).unwrap().trim(), "0");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A circom 2.1-shaped module over BN254's prime whose `init` loops forever:
+/// `readSharedRWMemory(j)` reads word `j` of memory, which holds the prime, so the curve is
+/// found and the witness starts. Encoded by hand, as `snarkrs-witness`'s own `fake` does
+/// with wasm-encoder.
+fn spinning_wasm() -> Vec<u8> {
+    use snarkrs_field::*;
+    fn leb(mut n: usize, out: &mut Vec<u8>) {
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            out.push(if n == 0 { b } else { b | 0x80 });
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    fn vec(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = Vec::new();
+        leb(items.len(), &mut v);
+        items.iter().for_each(|i| v.extend(i));
+        v
+    }
+    fn section(id: u8, body: Vec<u8>, out: &mut Vec<u8>) {
+        out.push(id);
+        leb(body.len(), out);
+        out.extend(body);
+    }
+    fn name(s: &str) -> Vec<u8> {
+        let mut v = Vec::new();
+        leb(s.len(), &mut v);
+        v.extend(s.as_bytes());
+        v
+    }
+    const I32: u8 = 0x7f;
+    let types = [
+        (vec![], vec![I32]),
+        (vec![], vec![]),
+        (vec![I32], vec![I32]),
+        (vec![I32, I32], vec![]),
+        (vec![I32], vec![]),
+        (vec![I32, I32, I32], vec![]),
+    ]
+    .map(|(p, r): (Vec<u8>, Vec<u8>)| {
+        let mut t = vec![0x60];
+        t.extend(vec(&p.iter().map(|&b| vec![b]).collect::<Vec<_>>()));
+        t.extend(vec(&r.iter().map(|&b| vec![b]).collect::<Vec<_>>()));
+        t
+    });
+    let konst = |v: u8| vec![0x41, v];
+    // (name, type, body): i32.const, local.get 0 * 4 then i32.load, and loop { br 0 }.
+    let funcs: Vec<(&str, u8, Vec<u8>)> = vec![
+        ("getVersion", 0, konst(2)),
+        ("getMinorVersion", 0, konst(1)),
+        ("getPatchVersion", 0, konst(0)),
+        ("getFieldNumLen32", 0, konst(8)),
+        ("getRawPrime", 1, vec![]),
+        (
+            "readSharedRWMemory",
+            2,
+            vec![0x20, 0, 0x41, 4, 0x6c, 0x28, 2, 0],
+        ),
+        ("writeSharedRWMemory", 3, vec![]),
+        ("init", 4, vec![0x03, 0x40, 0x0c, 0, 0x0b]),
+        ("setInputSignal", 5, vec![]),
+        ("getInputSize", 0, konst(0)),
+        ("getWitnessSize", 0, konst(1)),
+        ("getWitness", 4, vec![]),
+    ];
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    section(1, vec(&types), &mut m);
+    let fn_types: Vec<_> = funcs.iter().map(|f| vec![f.1]).collect();
+    section(3, vec(&fn_types), &mut m);
+    section(5, vec(&[vec![0x00, 1]]), &mut m);
+    let mut exports: Vec<_> = funcs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| [name(f.0), vec![0x00, i as u8]].concat())
+        .collect();
+    exports.push([name("memory"), vec![0x02, 0]].concat());
+    section(7, vec(&exports), &mut m);
+    let bodies: Vec<_> = funcs
+        .iter()
+        .map(|f| {
+            let body = [vec![0], f.2.clone(), vec![0x0b]].concat();
+            let mut b = Vec::new();
+            leb(body.len(), &mut b);
+            b.extend(body);
+            b
+        })
+        .collect();
+    section(10, vec(&bodies), &mut m);
+    let prime = Fr::MODULUS.to_bytes_le();
+    let mut segment = vec![0x00, 0x41, 0, 0x0b];
+    leb(prime.len(), &mut segment);
+    segment.extend(prime);
+    section(11, vec(&[segment]), &mut m);
+    m
+}
+
+/// `--witness-timeout` stops a wasm that never finishes, in `wtns calculate`, `wtns debug`
+/// and `groth16 fullprove`, where without it the same module runs on; it is refused for a
+/// native binary, which it could not stop, and must be at least a second.
+#[test]
+fn witness_timeout_stops_a_wasm_that_never_finishes() {
+    let Some(tiny) = tiny_mul() else { return };
+    let dir = scratch("timeout");
+    std::fs::write(dir.join("spin.wasm"), spinning_wasm()).unwrap();
+    std::fs::write(dir.join("spin.sym"), b"").unwrap();
+    std::fs::write(dir.join("input.json"), "{}").unwrap();
+    std::fs::copy(tiny.join("circuit.zkey"), dir.join("k.zkey")).unwrap();
+
+    for line in [
+        "wtns calculate spin.wasm input.json w.wtns --witness-timeout 1",
+        "wc spin.wasm input.json w.wtns -witness_timeout=1",
+        "wtns debug spin.wasm input.json w.wtns --witness-timeout 1",
+        "groth16 fullprove input.json spin.wasm k.zkey p.json s.json --witness-timeout 1",
+    ] {
+        let started = std::time::Instant::now();
+        let o = snarkrs(&dir, line);
+        expect(&o, 1, line);
+        assert!(err(&o).contains("time limit"), "{line}: {}", err(&o));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{line}"
+        );
+        for f in ["w.wtns", "p.json", "s.json"] {
+            assert!(!dir.join(f).exists(), "{line} wrote {f}");
+        }
+    }
+
+    // Without the flag the module is still running when it is killed.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_snarkrs"))
+        .args(["wc", "spin.wasm", "input.json", "w.wtns"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let still = child.try_wait().unwrap().is_none();
+    child.kill().ok();
+    child.wait().ok();
+    assert!(still, "the module stopped without a time limit");
+
+    #[cfg(unix)]
+    {
+        let bin = stand_in(&dir, "circuit", &tiny.join("circuit.wtns"));
+        let line = format!(
+            "wc {} input.json w.wtns --native --witness-timeout 5",
+            bin.display()
+        );
+        let o = snarkrs(&dir, &line);
+        expect(&o, 1, &line);
+        assert!(err(&o).contains("cannot stop"), "{line}: {}", err(&o));
+        assert!(!dir.join("w.wtns").exists());
+    }
+    let line = "wc spin.wasm input.json w.wtns --witness-timeout 0";
+    expect(&snarkrs(&dir, line), 99, line);
+    std::fs::remove_dir_all(&dir).ok();
+}
