@@ -361,7 +361,8 @@ pub fn scale_secret_in<P: BatchCurve>(
 
 /// `a b` by one Montgomery product on the raw limbs, whose reduction is a masked
 /// subtraction (`cmov` or `csel` in the assembly kernels, a blend in the portable one).
-/// ark's own product ends on a compare and branch against the modulus.
+/// ark's own product ends on a compare and branch against the modulus. No [`Dit`] of its
+/// own: setting it costs more than the product, so a caller outside a guard takes one.
 #[inline]
 pub fn fr_mul(a: &Fr, b: &Fr) -> Fr {
     RawFr::from_fr(a).mul(RawFr::from_fr(b)).to_fr()

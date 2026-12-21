@@ -587,6 +587,7 @@ fn process_sections<C: CeremonyCurve>(
         ahead = read?;
         behind = Some((*job, batch));
         // `t = Fr.mul(t, Fr.exp(inc, n))`, so the next chunk starts where this one ended.
+        let _dit = snarkrs_msm::glv::secret::Dit::on();
         t = C::secret_fr_mul(&t, &C::secret_fr_pow(&plan.inc, job.n as u64));
     }
     if let Some(b) = behind {

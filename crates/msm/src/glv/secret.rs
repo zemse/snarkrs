@@ -89,6 +89,7 @@ pub struct SecretWork {
 /// data-processing instructions the field layer runs on take a time independent of their
 /// operands, and on Apple's M3 and later the data memory-dependent prefetcher stays off.
 /// The secret entry points of this module and of `bls12_381::batch::secret` take one.
+/// x86_64 has no equivalent a process can set: DOITM is a bit of an MSR, the kernel's.
 pub struct Dit {
     #[cfg(target_arch = "aarch64")]
     prev: Option<bool>,
@@ -422,7 +423,8 @@ where
 
 /// `a b` by one Montgomery product on the raw limbs, whose reduction is a masked
 /// subtraction (`cmov` or `csel` in the assembly kernels, a blend in the portable one).
-/// ark's own product ends on a compare and branch against the modulus.
+/// ark's own product ends on a compare and branch against the modulus. No [`Dit`] of its
+/// own: setting it costs more than the product, so a caller outside a guard takes one.
 #[inline]
 pub fn fr_mul(a: &Fr, b: &Fr) -> Fr {
     RawFr::from_fr(a).mul(RawFr::from_fr(b)).to_fr()
