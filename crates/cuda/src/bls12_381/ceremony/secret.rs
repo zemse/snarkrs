@@ -680,9 +680,6 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    /// Products a second on the device over the scalar families at one size,
-    /// `G16_BLS_CER_BENCH_LOG` (G2 a quarter), three rounds, beside the variable-time
-    /// kernel and the CPU's constant-time ladders. Timing only.
     /// On the host, no device: a slab whose products are the CPU's passes, and the same
     /// slab with one product left as zeroed scratch where no spot check reads is refused,
     /// though the identity is on the curve. The identity point's product stays the
@@ -713,6 +710,9 @@ mod tests {
         assert!(e.to_string().contains("is the identity"), "{e}");
     }
 
+    /// Products a second on the device over the scalar families at one size,
+    /// `G16_BLS_CER_BENCH_LOG` (G2 a quarter), three rounds, beside the variable-time
+    /// kernel and the CPU's constant-time ladders. Timing only.
     #[test]
     #[ignore = "timing"]
     fn secret_throughput() {
