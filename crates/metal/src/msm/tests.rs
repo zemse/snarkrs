@@ -491,6 +491,107 @@ fn a_one_window_plan_finishes_on_the_host_and_matches_a_naive_sum() {
     assert_eq!(got2.into_affine(), want2.into_affine());
 }
 
+/// A partial sum read back is refused for a word past the modulus, also in an identity's
+/// coordinates, which the combine never reads, and for a point off the curve, in both
+/// groups; any representative of a point and the all-zero identity pass.
+#[test]
+fn a_partial_sum_past_the_modulus_or_off_the_curve_is_refused() {
+    use super::outputs::partial_fault;
+    use crate::check::CurveField;
+    use snarkrs_field::raw::{RawFq, RawFq2};
+    use snarkrs_field::{Fq, Fq2, PrimeGroup};
+    let p = (G1Projective::generator() * Fr::from(12_345u64)).into_affine();
+    let u = Fq::from(77u64);
+    let (zz, zzz) = (u * u, u * u * u);
+    let g1 = PackedXyzzG1 {
+        x: PackedFq::from_fq(&(p.x * zz)),
+        y: PackedFq::from_fq(&(p.y * zzz)),
+        zz: PackedFq::from_fq(&zz),
+        zzz: PackedFq::from_fq(&zzz),
+    };
+    let fault = |p: &PackedXyzzG1| partial_fault(p, PackedXyzzG1::raw, RawFq::b());
+    assert_eq!(fault(&g1), None);
+    assert_eq!(fault(&PackedXyzzG1::default()), None);
+    let mut identity = PackedXyzzG1::default();
+    identity.x.v[7] = 0xff00_0000;
+    assert!(fault(&identity).is_some());
+    let mut past = g1;
+    past.zzz.v[7] = 0xff00_0000;
+    assert!(fault(&past).is_some());
+    let off = PackedXyzzG1 {
+        x: PackedFq::from_fq(&(p.x * zz + Fq::from(1u64))),
+        ..g1
+    };
+    assert!(fault(&off).is_some());
+
+    let q = (G2Projective::generator() * Fr::from(54_321u64)).into_affine();
+    let u = Fq2::new(Fq::from(5u64), Fq::from(9u64));
+    let (zz, zzz) = (u * u, u * u * u);
+    let g2 = PackedXyzzG2 {
+        x: PackedFq2::from_fq2(&(q.x * zz)),
+        y: PackedFq2::from_fq2(&(q.y * zzz)),
+        zz: PackedFq2::from_fq2(&zz),
+        zzz: PackedFq2::from_fq2(&zzz),
+    };
+    let fault = |p: &PackedXyzzG2| partial_fault(p, PackedXyzzG2::raw, RawFq2::b());
+    assert_eq!(fault(&g2), None);
+    assert_eq!(fault(&PackedXyzzG2::default()), None);
+    let mut identity = PackedXyzzG2::default();
+    identity.y.c1.v[7] = 0xff00_0000;
+    assert!(fault(&identity).is_some());
+    let off = PackedXyzzG2 {
+        y: PackedFq2::from_fq2(&(q.y * zzz + Fq2::one())),
+        ..g2
+    };
+    assert!(fault(&off).is_some());
+}
+
+/// A wrong store in a partial sum that leaves the combined sum on the curve: every scalar
+/// is zero, so every partial is the identity and the injector sets the top byte of the
+/// first one's `x`, a word the combine never reads. The partial check refuses it and the
+/// batch is re-run, in both groups, where before the faulted batch came back as it was.
+#[test]
+fn a_wrong_store_in_an_identity_partial_is_retried() {
+    use crate::cb::inject;
+    use snarkrs_field::PrimeGroup;
+    let m = MetalMsm::new().expect("Metal device");
+    let n = 64usize;
+    let g1: Vec<G1Affine> = (1..=n as u64)
+        .map(|i| (G1Projective::generator() * Fr::from(i)).into_affine())
+        .collect();
+    let g2: Vec<G2Affine> = (1..=n as u64)
+        .map(|i| (G2Projective::generator() * Fr::from(i)).into_affine())
+        .collect();
+    let ds = m
+        .upload_scalars(&vec![Fr::zero(); n])
+        .expect("upload scalars");
+    let b1 = m.upload_g1_bases(&g1).expect("upload bases");
+    let b2 = m.upload_g2_bases(&g2).expect("upload bases");
+    inject::quick_retries(true);
+    for g2_job in [false, true] {
+        let run = || {
+            if g2_job {
+                m.msm_g2(&b2, &ds).map(|p| p.is_zero())
+            } else {
+                m.msm_g1(&b1, &ds).map(|p| p.is_zero())
+            }
+        };
+        inject::arm(None);
+        assert!(run().unwrap());
+        let clean = inject::calls();
+        inject::arm_with(Some((0, inject::Fault::WrongStore)), false);
+        assert!(run().unwrap(), "G2 {g2_job}: the identity");
+        assert!(inject::fired(), "G2 {g2_job}: no readback");
+        assert!(
+            inject::calls() > clean,
+            "G2 {g2_job}: {} waits against {clean}: the wrong store was not retried",
+            inject::calls()
+        );
+    }
+    inject::arm(None);
+    inject::quick_retries(false);
+}
+
 /// The device entry point cannot assume H never contains a one. Exercise both
 /// groups and reuse the scratch across zero, one, and mixed scalar vectors.
 #[test]

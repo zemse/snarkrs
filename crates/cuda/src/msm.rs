@@ -86,12 +86,14 @@ use cudarc::driver::{
     DevicePtr, DevicePtrMut, DeviceRepr, HostSlice, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 
+use snarkrs_field::raw::{RawFq, RawFq2};
 use snarkrs_field::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use snarkrs_formats::ProvingKey;
 use snarkrs_gpu_layout::{
     Packed, PackedFq, PackedFq2, PackedG1Affine, PackedG2Affine, PackedScalar,
 };
 use snarkrs_groth16::{HPoly, MsmOutputs, ProveError, StageTimings};
+use snarkrs_msm::xyzz::Xyzz;
 
 use crate::context::{
     bad, drv, elapsed_us, memory_trace_enabled, plan_lock, pool_bytes, trace_memory, upload_words,
@@ -4212,8 +4214,66 @@ impl Drop for Readbacks<'_> {
     }
 }
 
+/// A partial sum as [`horner`] reads it, for its readback check.
+trait Partial: Packed + Default + crate::check::Reduced {
+    type F: crate::check::CurveField;
+    /// `ZZ` is zero in every word, the identity whatever the other words hold.
+    fn at_infinity(&self) -> bool;
+    /// The raw-field point. Only after [`crate::check::Reduced::reduced`].
+    fn raw(&self) -> Xyzz<Self::F>;
+}
+
+impl Partial for PackedXyzzG1 {
+    type F = RawFq;
+    fn at_infinity(&self) -> bool {
+        self.zz.v.iter().all(|&w| w == 0)
+    }
+    fn raw(&self) -> Xyzz<RawFq> {
+        Xyzz {
+            x: RawFq::from_fq(&self.x.to_fq()),
+            y: RawFq::from_fq(&self.y.to_fq()),
+            zz: RawFq::from_fq(&self.zz.to_fq()),
+            zzz: RawFq::from_fq(&self.zzz.to_fq()),
+        }
+    }
+}
+
+impl Partial for PackedXyzzG2 {
+    type F = RawFq2;
+    fn at_infinity(&self) -> bool {
+        self.zz.c0.v.iter().chain(&self.zz.c1.v).all(|&w| w == 0)
+    }
+    fn raw(&self) -> Xyzz<RawFq2> {
+        Xyzz {
+            x: RawFq2::from_fq2(&self.x.to_fq2()),
+            y: RawFq2::from_fq2(&self.y.to_fq2()),
+            zz: RawFq2::from_fq2(&self.zz.to_fq2()),
+            zzz: RawFq2::from_fq2(&self.zzz.to_fq2()),
+        }
+    }
+}
+
+/// What is wrong with the first partial sum read back that fails, if any does: a point
+/// that is not the identity with a coordinate past the modulus, which the field's multiply
+/// takes on trust, or off the curve. An identity's other words go unread: the clear and
+/// the merge zero a bucket's `ZZ` alone and the reduce passes such a bucket on as it is.
+fn partials_fault<P: Partial>(pts: &[P]) -> Option<&'static str> {
+    let b = <P::F as crate::check::CurveField>::b();
+    pts.iter().find_map(|p| {
+        if p.at_infinity() {
+            None
+        } else if !p.reduced() {
+            Some("a partial sum's coordinate is not a reduced residue")
+        } else if !crate::check::xyzz_on_curve(&p.raw(), b) {
+            Some("a partial sum is off the curve")
+        } else {
+            None
+        }
+    })
+}
+
 /// The host half of [`Outputs::combine`] for points of one group, `op` naming it in an error.
-fn horner<P: Packed + Default, G: AdditiveGroup>(
+fn horner<P: Partial, G: AdditiveGroup>(
     w_words: &[u32],
     o_words: &[u32],
     plan: &Plan<'_>,
@@ -4231,6 +4291,9 @@ fn horner<P: Packed + Default, G: AdditiveGroup>(
         return Err(bad(format!(
             "{op} window sums are not one point a reduce block"
         )));
+    }
+    if let Some(what) = partials_fault(&partials).or_else(|| partials_fault(&o)) {
+        return Err(crate::check::wrong(&format!("MSM {op}"), what));
     }
     let w: Vec<G> = partials
         .chunks(plan.reduce_groups)
@@ -4320,6 +4383,57 @@ mod tests {
     use super::*;
     use crate::context::download;
     use snarkrs_gpu_layout::{FQ_MODULUS, FQ_N0};
+
+    /// A partial sum read back is refused for a coordinate past the modulus and for a point
+    /// off the curve, in both groups; any representative of a point passes, and so does an
+    /// identity whatever its other words hold, as a bucket cleared by `ZZ` alone leaves them.
+    /// On the host: no device runs.
+    #[test]
+    fn a_partial_sum_past_the_modulus_or_off_the_curve_is_refused() {
+        use snarkrs_field::{CurveGroup, Fq, Fq2, PrimeGroup};
+        let p = (G1Projective::generator() * Fr::from(12_345u64)).into_affine();
+        let u = Fq::from(77u64);
+        let (zz, zzz) = (u * u, u * u * u);
+        let g1 = PackedXyzzG1 {
+            x: PackedFq::from_fq(&(p.x * zz)),
+            y: PackedFq::from_fq(&(p.y * zzz)),
+            zz: PackedFq::from_fq(&zz),
+            zzz: PackedFq::from_fq(&zzz),
+        };
+        let mut stale = g1;
+        stale.zz = PackedFq::default();
+        stale.x.v[7] = 0xff00_0000;
+        assert_eq!(partials_fault(&[g1, PackedXyzzG1::default(), stale]), None);
+        let mut past = g1;
+        past.zzz.v[7] = 0xff00_0000;
+        assert!(partials_fault(&[g1, past]).is_some());
+        let off = PackedXyzzG1 {
+            x: PackedFq::from_fq(&(p.x * zz + Fq::from(1u64))),
+            ..g1
+        };
+        assert!(partials_fault(&[off]).is_some());
+
+        let q = (G2Projective::generator() * Fr::from(54_321u64)).into_affine();
+        let u = Fq2::new(Fq::from(5u64), Fq::from(9u64));
+        let (zz, zzz) = (u * u, u * u * u);
+        let g2 = PackedXyzzG2 {
+            x: PackedFq2::from_fq2(&(q.x * zz)),
+            y: PackedFq2::from_fq2(&(q.y * zzz)),
+            zz: PackedFq2::from_fq2(&zz),
+            zzz: PackedFq2::from_fq2(&zzz),
+        };
+        let mut stale = g2;
+        stale.zz = PackedFq2::default();
+        assert_eq!(partials_fault(&[g2, PackedXyzzG2::default(), stale]), None);
+        let mut past = g2;
+        past.x.c1.v[7] = 0xff00_0000;
+        assert!(partials_fault(&[past]).is_some());
+        let off = PackedXyzzG2 {
+            y: PackedFq2::from_fq2(&(q.y * zzz + Fq2::one())),
+            ..g2
+        };
+        assert!(partials_fault(&[off]).is_some());
+    }
 
     #[test]
     fn extra_vram_reserve_parses_bytes_without_changing_the_environment() {

@@ -622,15 +622,24 @@ impl MetalMsm {
         //
         // Independent per job, and each one is a serial Horner plus a partial sum, so
         // the five jobs split over the thread pool rather than queueing behind B_g2's
-        // G2 arithmetic. A result off the curve is a device fault, not an answer: the
-        // batch that produced it is re-run whole by the retry below, as a killed one is.
+        // G2 arithmetic. A partial sum that is not a reduced point of the curve, or a
+        // result off it, is a device fault, not an answer: the batch that produced it is
+        // re-run whole by the retry below, as a killed one is.
         let combine = || -> Result<Vec<MsmResult>, ProveError> {
             use rayon::prelude::*;
             let results: Vec<MsmResult> = outs
                 .par_iter()
                 .enumerate()
-                .map(|(i, out)| out.combine(self, &plans[job_plan[i]]))
-                .collect();
+                .map(|(i, out)| {
+                    let plan = &plans[job_plan[i]];
+                    match out.partials_fault(self, plan) {
+                        Some(what) => {
+                            Err(crate::check::wrong(&format!("MSM batch: job {i}"), what))
+                        }
+                        None => Ok(out.combine(self, plan)),
+                    }
+                })
+                .collect::<Result<_, _>>()?;
             if let Some(i) = results.iter().position(|r| !r.on_curve()) {
                 return Err(ProveError::Device {
                     backend: "metal",
@@ -865,8 +874,13 @@ impl MetalMsm {
                             .iter()
                             .enumerate()
                             .find_map(|(i, out)| out.fault_target(self, &plans[job_plan[i]]));
-                        let (buf, at) = target.unwrap_or((&outs[0].window_sums, 0));
-                        crate::cb::stored_at(buf, at);
+                        match target {
+                            Some((buf, at)) => crate::cb::stored_at(buf, at),
+                            None => {
+                                let (buf, at) = outs[0].identity_target(self, &plans[job_plan[0]]);
+                                crate::cb::stored_xor(buf, at, 0xff);
+                            }
+                        }
                     }
                     combine()
                 };

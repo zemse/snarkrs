@@ -3,10 +3,14 @@
 
 use ark_ff::{AdditiveGroup, Zero};
 use objc2_metal::{MTLBuffer, MTLComputeCommandEncoder, MTLComputePipelineState};
+use snarkrs_field::raw::RawField;
 use snarkrs_field::{G1Projective, G2Projective};
 use snarkrs_groth16::ProveError;
+use snarkrs_msm::xyzz::Xyzz;
 
+use crate::check::{xyzz_on_curve, CurveField, Reduced};
 use crate::enc::{dispatch_1d, read_back, set_params};
+use crate::layout::Packed;
 use crate::mtl::{self, Buffer, ComputeCommandEncoderRef};
 
 use super::jobs::{Job, MsmResult};
@@ -453,15 +457,7 @@ impl Outputs {
     /// them was no fault.
     #[cfg(any(test, feature = "fault-inject"))]
     pub(super) fn fault_target(&self, msm: &MetalMsm, plan: &Plan<'_>) -> Option<(&Buffer, usize)> {
-        let sums = if plan.host_tail {
-            (&self.buckets, plan.n_buckets, 1)
-        } else if self.is_g2 {
-            (&self.window_sums, plan.n_windows * plan.reduce_groups, 1)
-        } else {
-            let slots = msm.reduce_layout(plan).slots;
-            (&self.window_sums, plan.n_windows * slots * 2, 2)
-        };
-        [sums, (&self.ones, self.ones_groups, 1)]
+        [self.sums_read(msm, plan), (&self.ones, self.ones_groups, 1)]
             .into_iter()
             .find_map(|(buf, points, step)| {
                 // SAFETY: as in `combine`, `points` of them, written by the completed
@@ -481,6 +477,81 @@ impl Outputs {
                 };
                 first.map(|i| (buf, i * size))
             })
+    }
+
+    /// Where a test's wrong store goes when every point [`Self::combine`] adds is at
+    /// infinity: the top byte of the first partial sum's `x`, which the combine never
+    /// reads and which, xored with 0xff, is above the modulus's (0x30) whatever it held.
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub(super) fn identity_target(&self, msm: &MetalMsm, plan: &Plan<'_>) -> (&Buffer, usize) {
+        (self.sums_read(msm, plan).0, 31)
+    }
+
+    /// The partial sums [`Self::combine`] reads before the ones: the buffer, its points,
+    /// and the step that skips a G1 window's weights.
+    #[cfg(any(test, feature = "fault-inject"))]
+    fn sums_read(&self, msm: &MetalMsm, plan: &Plan<'_>) -> (&Buffer, usize, usize) {
+        if plan.host_tail {
+            (&self.buckets, plan.n_buckets, 1)
+        } else if self.is_g2 {
+            (&self.window_sums, plan.n_windows * plan.reduce_groups, 1)
+        } else {
+            let slots = msm.reduce_layout(plan).slots;
+            (&self.window_sums, plan.n_windows * slots * 2, 2)
+        }
+    }
+
+    /// [`partial_fault`] over every point [`Self::combine`] reads, before it reads any:
+    /// the ones partials, then the window partials, or in a host-tail plan the buckets
+    /// and the spilled runs it folds into them. `None` when every one holds.
+    pub(super) fn partials_fault(&self, msm: &MetalMsm, plan: &Plan<'_>) -> Option<&'static str> {
+        if self.is_g2 {
+            self.partials_fault_in(msm, plan, PackedXyzzG2::raw)
+        } else {
+            self.partials_fault_in(msm, plan, PackedXyzzG1::raw)
+        }
+    }
+
+    fn partials_fault_in<P: Packed + Reduced, F: CurveField>(
+        &self,
+        msm: &MetalMsm,
+        plan: &Plan<'_>,
+        raw: fn(&P) -> Xyzz<F>,
+    ) -> Option<&'static str> {
+        let b = F::b();
+        let fault = |p: &P| partial_fault(p, raw, b);
+        // SAFETY: every read here is one `combine` makes, at the length it makes it, off
+        // the batch `msm_batch` has already waited on.
+        let ones: &[P] = unsafe { read_back(&self.ones, self.ones_groups) };
+        if let Some(f) = ones.iter().find_map(fault) {
+            return Some(f);
+        }
+        if plan.host_tail {
+            // SAFETY: as in `combine`, one window's buckets and spill slots.
+            let buckets: &[P] = unsafe { read_back(&self.buckets, plan.n_buckets) };
+            if let Some(f) = buckets.iter().find_map(fault) {
+                return Some(f);
+            }
+            if plan.legacy() {
+                return None;
+            }
+            let slots = plan.spill_per_slice() * plan.slices;
+            let rows: &[u32] = unsafe { read_back(&self.spill_rows, slots) };
+            let pts: &[P] = unsafe { read_back(&self.spill_pts, slots) };
+            return rows
+                .iter()
+                .zip(pts)
+                .filter(|(r, _)| **r != MSM_NO_ROW)
+                .find_map(|(_, p)| fault(p));
+        }
+        let sums = if self.is_g2 {
+            plan.n_windows * plan.reduce_groups
+        } else {
+            plan.n_windows * msm.reduce_layout(plan).slots * 2
+        };
+        // SAFETY: the `window_sums` length `combine` reads for this group.
+        let w: &[P] = unsafe { read_back(&self.window_sums, sums) };
+        w.iter().find_map(fault)
     }
 
     pub(super) fn combine(&self, msm: &MetalMsm, plan: &Plan<'_>) -> MsmResult {
@@ -616,6 +687,24 @@ impl Outputs {
             }
             MsmResult::G1(acc)
         }
+    }
+}
+
+/// What is wrong with one partial sum read back, if anything: a coordinate that is not a
+/// reduced residue, which the field's multiply takes on trust, or a point that is neither
+/// the identity nor on the curve. The combined sum's curve check catches neither a word of
+/// an identity, which the combine never reads, nor a residue written past the modulus.
+pub(super) fn partial_fault<P: Reduced, F: RawField>(
+    p: &P,
+    raw: fn(&P) -> Xyzz<F>,
+    b: F,
+) -> Option<&'static str> {
+    if !p.reduced() {
+        Some("a partial sum's coordinate is not a reduced residue")
+    } else if !xyzz_on_curve(&raw(p), b) {
+        Some("a partial sum is off the curve")
+    } else {
+        None
     }
 }
 

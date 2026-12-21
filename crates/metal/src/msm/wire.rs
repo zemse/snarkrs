@@ -2,7 +2,9 @@
 //! `msm.metal`, and the conversion of the XYZZ points they hand back.
 
 use ark_ff::Zero;
+use snarkrs_field::raw::{RawFq, RawFq2};
 use snarkrs_field::{G1Projective, G2Projective};
+use snarkrs_msm::xyzz::Xyzz;
 
 use crate::layout::{Packed, PackedFq, PackedFq2};
 
@@ -79,6 +81,17 @@ impl PackedXyzzG1 {
         let zz2 = zz * zz;
         G1Projective::new_unchecked(x * zz2, y * zz2 * zz, zzz)
     }
+
+    /// The raw-field point, for the readback checks. Only after
+    /// [`Reduced::reduced`](crate::check::Reduced) said every word is a residue.
+    pub(crate) fn raw(&self) -> Xyzz<RawFq> {
+        Xyzz {
+            x: RawFq::from_fq(&self.x.to_fq()),
+            y: RawFq::from_fq(&self.y.to_fq()),
+            zz: RawFq::from_fq(&self.zz.to_fq()),
+            zzz: RawFq::from_fq(&self.zzz.to_fq()),
+        }
+    }
 }
 
 impl PackedXyzzG2 {
@@ -92,5 +105,15 @@ impl PackedXyzzG2 {
         let zzz = self.zzz.to_fq2();
         let zz2 = zz * zz;
         G2Projective::new_unchecked(x * zz2, y * zz2 * zz, zzz)
+    }
+
+    /// The G1 twin's [`PackedXyzzG1::raw`].
+    pub(crate) fn raw(&self) -> Xyzz<RawFq2> {
+        Xyzz {
+            x: RawFq2::from_fq2(&self.x.to_fq2()),
+            y: RawFq2::from_fq2(&self.y.to_fq2()),
+            zz: RawFq2::from_fq2(&self.zz.to_fq2()),
+            zzz: RawFq2::from_fq2(&self.zzz.to_fq2()),
+        }
     }
 }
