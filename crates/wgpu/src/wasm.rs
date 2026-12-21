@@ -984,8 +984,8 @@ fn reparse() -> Result<(ProvingKey, Vec<Fr>, String), JsError> {
 /// repeat: opening the adapter and compiling the shader modules. Those are page-lifetime costs
 /// and they are excluded on purpose, because snarkjs' equivalent (building its BN254 wasm
 /// module and spawning `hardwareConcurrency` workers) is amortised by the three warm-ups and
-/// is not in snarkjs' number either. They are reported separately as `module_ms` and
-/// `device_ms` and belong to neither prover's per-rep figure.
+/// is not in snarkjs' number either. The page reports them separately as `moduleMs` and
+/// `deviceMs` and they belong to neither prover's per-rep figure.
 ///
 /// What is inside the timed region: re-parsing the zkey, re-parsing the witness, building the
 /// circuit (which on this backend means uploading every base vector and both twiddle tables),

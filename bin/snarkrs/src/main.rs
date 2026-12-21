@@ -248,7 +248,8 @@ struct Entropy {
 /// cpu or metal, and cuda for `groth16 setup`, `zkey verify r1cs` and `ptau prepare` (on
 /// BLS12-381 for every command). Every one must write byte-identical output; that
 /// equivalence is what carries the snarkjs one.
-/// `auto` is Metal on BLS12-381 where it is built and opens, the CPU otherwise and on BN254.
+/// `auto` is Metal on BLS12-381 where it is built and opens, then CUDA for the group FFT and
+/// the key scaling, the CPU otherwise and on BN254.
 #[derive(clap::Args)]
 struct CeremonyBackend {
     /// Where the heavy primitive runs. Every backend writes the same bytes.

@@ -141,7 +141,7 @@ struct Pipelines {
     reduce_g1: ComputePipelineState,
     reduce_g2: ComputePipelineState,
     /// The reduce on the constant-work point operations, for plans with dummy rows;
-    /// see `pt_add_constant` in msm.metal.
+    /// see `pt_add` over `Proj` in msm.metal.
     reduce_constant_g1: ComputePipelineState,
     reduce_constant_g2: ComputePipelineState,
     ones_g1: ComputePipelineState,
