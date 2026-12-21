@@ -172,3 +172,42 @@ fn zkey_verify_strict_and_beacon_bound() {
     run(&dir, "zkvi k0.zkey p.ptau k2.zkey --max-beacon-exp 64", 99);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Each record's type follows its hash on stdout, newest first, in both forms.
+#[test]
+fn zkey_verify_prints_each_record_type() {
+    let r1cs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts/tiny_mul");
+    if !resources::complete_files(&r1cs, &["circuit.r1cs"], "verify_strict") {
+        return;
+    }
+    let r1cs = r1cs.join("circuit.r1cs");
+    let dir = scratch("types");
+    run(&dir, "ptn bn128 4 p0.ptau", 0);
+    run(&dir, "ptc p0.ptau p1.ptau -e=some", 0);
+    run(&dir, "pt2 p1.ptau p.ptau", 0);
+    run(&dir, &format!("g16s {} p.ptau k0.zkey", r1cs.display()), 0);
+    run(&dir, "zkc k0.zkey k1.zkey -e=other", 0);
+    run(&dir, &format!("zkb k1.zkey k2.zkey {HASH} 10"), 0);
+    for line in [
+        format!("zkey verify r1cs {} p.ptau k2.zkey", r1cs.display()),
+        "zkvi k0.zkey p.ptau k2.zkey".to_string(),
+    ] {
+        let o = snarkrs(&dir, &line);
+        expect(&o, 0, &line);
+        let out = String::from_utf8_lossy(&o.stdout);
+        let types: Vec<&str> = out.lines().filter(|l| l.starts_with("Type: ")).collect();
+        assert_eq!(
+            types,
+            ["Type: beacon", "Type: contribution"],
+            "{line}: {out}"
+        );
+        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{line}: {s}: {out}"));
+        assert!(at("contribution #2:") < at("Type: beacon"), "{line}: {out}");
+        assert!(at("Type: beacon") < at("contribution #1:"), "{line}: {out}");
+        assert!(
+            at("contribution #1:") < at("Type: contribution"),
+            "{line}: {out}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

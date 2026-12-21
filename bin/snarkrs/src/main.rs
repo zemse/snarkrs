@@ -101,7 +101,7 @@ use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
 use snarkrs_ceremony::{
     bellman, challenge, contribute as zkey_mpc, phase1, prepare, ptau as ptau_file, ptau_export,
     r1cs::R1csOf, r1cs_export, setup, solidity, spill::Spill, sym::Syms, vkey, wtns_check,
-    BlsCeremony, CeremonyCurve, CeremonyError,
+    BlsCeremony, CeremonyCurve, CeremonyError, ContributionKind,
 };
 use snarkrs_cli::curve::CliCurve;
 use snarkrs_cli::{
@@ -1948,10 +1948,19 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             if let Some(hint) = random_check_hint(report.check, &report.phases) {
                 log::tip(&hint);
             }
-            // Newest first, as `zkey_verify_frominit.js` prints them.
-            for (i, h) in report.contribution_hashes.iter().enumerate().rev() {
+            // Newest first, as `zkey_verify_frominit.js` prints them, each with its record's
+            // type, which no hash covers.
+            let records = report
+                .contribution_hashes
+                .iter()
+                .zip(&report.contribution_kinds);
+            for (i, (h, kind)) in records.enumerate().rev() {
                 log::info("-------------------------");
                 log::info(log::format_hash(h, &format!("contribution #{}:", i + 1)));
+                log::info(match kind {
+                    ContributionKind::Contribute => "Type: contribution",
+                    ContributionKind::Beacon => "Type: beacon",
+                });
             }
             log::info("-------------------------");
             if matches!(cmd, ZkeyVerifyCmd::Init { .. }) {
