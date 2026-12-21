@@ -65,6 +65,7 @@ pub mod ark_cpu;
 /// The tuned BLS12-381 CPU backend.
 pub mod bls_cpu;
 pub mod cpu;
+pub mod ct;
 /// snarkjs' `proof.json` and `public.json` encoding, which is the interop contract the whole
 /// benchmark rests on. Here rather than in the CLI because the browser prover has no
 /// filesystem and still has to hand `snarkjs.groth16.verify` exactly these bytes.
@@ -93,7 +94,12 @@ pub mod bls12_381 {
 
 /// A [`Curve`] this crate proves and verifies on: the per-curve pieces of verification,
 /// which on BN254 run on its raw-limb GLV and elsewhere on plain arkworks.
-pub trait Groth16Curve: Curve {
+pub trait Groth16Curve:
+    Curve<
+    G1Config: ct::CtConfig,
+    G2Config: ct::CtConfig<F: ct::Fe<Norm = <Self::G1Config as ct::CtConfig>::F>>,
+>
+{
     /// `IC[0] + sum_i public[i] * IC[i + 1]`, with `ic.len() == public.len() + 1`.
     fn aggregate_ic(ic: &[Self::G1Affine], public: &[Self::ScalarField]) -> Self::G1;
 
@@ -108,10 +114,6 @@ pub trait Groth16Curve: Curve {
     /// [`Groth16Curve::scale_g1_secret`] on G2, where ark's multiply is plain
     /// double-and-add.
     fn scale_g2_secret(points: &mut [Self::G2Affine], scalars: &[Self::ScalarField]);
-
-    /// `p` in affine form, its `z` inverted in constant time: ark's inversion is a binary
-    /// GCD whose steps follow the value.
-    fn affine_g1_secret(p: &Self::G1) -> Self::G1Affine;
 
     /// `a b` with a masked reduction, where ark's ends on a branch.
     fn fr_mul_secret(a: &Self::ScalarField, b: &Self::ScalarField) -> Self::ScalarField;
@@ -147,20 +149,6 @@ impl Groth16Curve for Bn254 {
     fn scale_g2_secret(points: &mut [G2Affine], scalars: &[Fr]) {
         use snarkrs_msm::glv::secret::{scale_secret_in, SecretState};
         scale_secret_in::<g2::Config>(&mut SecretState::default(), points, scalars);
-    }
-
-    fn affine_g1_secret(p: &G1Projective) -> G1Affine {
-        use snarkrs_field::raw::RawFq;
-        if p.z.is_zero() {
-            return G1Affine::identity();
-        }
-        let _dit = snarkrs_msm::glv::secret::Dit::on();
-        // Jacobian: `(X / Z^2, Y / Z^3)`.
-        let zi = RawFq::from_fq(&p.z).inv_secret();
-        let zi2 = zi.sqr();
-        let x = RawFq::from_fq(&p.x).mul(zi2);
-        let y = RawFq::from_fq(&p.y).mul(zi2.mul(zi));
-        G1Affine::new_unchecked(x.to_fq(), y.to_fq())
     }
 
     fn fr_mul_secret(a: &Fr, b: &Fr) -> Fr {
@@ -202,23 +190,6 @@ impl Groth16Curve for snarkrs_field::bls12_381::Bls12_381 {
         use snarkrs_field::bls12_381::g2;
         use snarkrs_msm::bls12_381::batch::{scale_secret_in, BatchState};
         scale_secret_in::<g2::Config>(&mut BatchState::default(), points, scalars);
-    }
-
-    fn affine_g1_secret(
-        p: &snarkrs_field::bls12_381::G1Projective,
-    ) -> snarkrs_field::bls12_381::G1Affine {
-        use snarkrs_field::bls12_381::raw::RawFq;
-        use snarkrs_field::bls12_381::G1Affine;
-        if p.z.is_zero() {
-            return G1Affine::identity();
-        }
-        let _dit = snarkrs_msm::glv::secret::Dit::on();
-        // Jacobian: `(X / Z^2, Y / Z^3)`. `inv` is the constant-time one here.
-        let zi = RawFq::from_fq(&p.z).inv().expect("z is nonzero");
-        let zi2 = zi.sqr();
-        let x = RawFq::from_fq(&p.x).mul(zi2);
-        let y = RawFq::from_fq(&p.y).mul(zi2.mul(zi));
-        G1Affine::new_unchecked(x.to_fq(), y.to_fq())
     }
 
     fn fr_mul_secret(

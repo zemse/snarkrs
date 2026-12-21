@@ -5,6 +5,7 @@
 // on every other target, so nothing native changes.
 use web_time::Instant;
 
+use crate::ct::{invert_norms, Pt};
 use crate::{Groth16Curve, MsmOutputsOf, PreparedCircuit, ProofOf, ProveError, StageTimings};
 use snarkrs_field::*;
 use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
@@ -358,10 +359,10 @@ fn spawn_terms<C: Groth16Curve, T>(
 struct BlinderTerms<C: Groth16Curve> {
     r: C::ScalarField,
     s: C::ScalarField,
-    delta_g1_r: C::G1,
-    delta_g1_s: C::G1,
-    delta_g1_rs: C::G1,
-    delta_g2_s: C::G2,
+    delta_g1_r: Pt<C::G1Config>,
+    delta_g1_s: Pt<C::G1Config>,
+    delta_g1_rs: Pt<C::G1Config>,
+    delta_g2_s: Pt<C::G2Config>,
 }
 
 impl<C: Groth16Curve> BlinderTerms<C> {
@@ -378,10 +379,10 @@ impl<C: Groth16Curve> BlinderTerms<C> {
             Self {
                 r,
                 s,
-                delta_g1_r: g1[0].into_group(),
-                delta_g1_s: g1[1].into_group(),
-                delta_g1_rs: g1[2].into_group(),
-                delta_g2_s: g2[0].into_group(),
+                delta_g1_r: Pt::from_affine(&g1[0]),
+                delta_g1_s: Pt::from_affine(&g1[1]),
+                delta_g1_rs: Pt::from_affine(&g1[2]),
+                delta_g2_s: Pt::from_affine(&g2[0]),
             }
         })
     }
@@ -450,34 +451,39 @@ fn assemble_from_terms<C: Groth16Curve>(
     // r*B1 with the double-counted r*s*delta subtracted back off. The one place a
     // transcription can go wrong is `s * pi_a`: that is the *blinded* A, not the raw
     // MSM, because the s*A term has to carry the alpha and r*delta pieces too.
-    let (pi_a, pi_b, pi_c) = stage!("s11 blind (2 scalar multiplications)", {
-        let pi_a = m.a_g1 + pk.alpha_g1 + terms.delta_g1_r;
-        let pi_b = m.b_g2 + pk.beta_g2 + terms.delta_g2_s;
-        let pib1 = m.b_g1 + pk.beta_g1 + terms.delta_g1_s;
+    let (a, b, c) = stage!("s11 blind (2 scalar multiplications)", {
+        let _dit = snarkrs_msm::glv::secret::Dit::on();
+        let (b3, b3_2) = (Pt::<C::G1Config>::b3(), Pt::<C::G2Config>::b3());
+        let g1 = |p: &C::G1| Pt::<C::G1Config>::from_jacobian(p);
+        let pi_a = g1(&m.a_g1)
+            .add(&Pt::from_affine(&pk.alpha_g1), b3)
+            .add(&terms.delta_g1_r, b3);
+        let pi_b = Pt::<C::G2Config>::from_jacobian(&m.b_g2)
+            .add(&Pt::from_affine(&pk.beta_g2), b3_2)
+            .add(&terms.delta_g2_s, b3_2);
+        let pib1 = g1(&m.b_g1)
+            .add(&Pt::from_affine(&pk.beta_g1), b3)
+            .add(&terms.delta_g1_s, b3);
         // One batch of two ladders, as constant time as the terms', from points made
-        // affine without a variable-time inversion: `pib1` is as secret as `s`.
+        // affine by one constant-time inversion: `pib1` is as secret as `s`.
+        let [na, nb1] = invert_norms([pi_a.z_norm(), pib1.z_norm()]);
         let mut ks = [s, r];
-        let mut ab = [C::affine_g1_secret(&pi_a), C::affine_g1_secret(&pib1)];
+        let mut ab = [pi_a.to_affine(na), pib1.to_affine(nb1)];
+        let a = ab[0];
         C::scale_g1_secret(&mut ab, &ks);
         zeroize::Zeroize::zeroize(&mut ks);
-        let pi_c = m.l_g1 + m.h_g1 + ab[0] + ab[1] - terms.delta_g1_rs;
-        (pi_a, pi_b, pi_c)
-    });
-
-    // Two batch normalisations rather than three separate inversions.
-    let (g1, g2) = stage!("s11 normalise (2 batch inversions)", {
-        (
-            C::G1::normalize_batch(&[pi_a, pi_c]),
-            C::G2::normalize_batch(&[pi_b]),
-        )
+        let pi_c = g1(&m.l_g1)
+            .add(&g1(&m.h_g1), b3)
+            .add(&Pt::from_affine(&ab[0]), b3)
+            .add(&Pt::from_affine(&ab[1]), b3)
+            .add(&terms.delta_g1_rs.neg(), b3);
+        // `C` and `B` share one inversion, `B`'s `z` through its norm.
+        let [zc, nb] = invert_norms([pi_c.z, pi_b.z_norm()]);
+        (a, pi_b.to_affine(nb), pi_c.to_affine_by(zc))
     });
     timings.assemble_us += start.elapsed().as_micros() as u64;
 
-    ProofOf {
-        a: g1[0],
-        b: g2[0],
-        c: g1[1],
-    }
+    ProofOf { a, b, c }
 }
 
 #[cfg(test)]
