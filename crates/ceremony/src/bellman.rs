@@ -372,7 +372,7 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
     for sg in [sg1, sg1, sg1, sg1, sg1, sg2] {
         let n = r.u32()? as usize;
         left = left.saturating_sub(4);
-        let len = (n * sg) as u64;
+        let len = n as u64 * sg as u64;
         if len > left {
             return Err(CeremonyError::malformed(
                 0,
