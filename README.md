@@ -484,6 +484,20 @@ Constant-work is not constant-time. CUDA's bounded Tesla T4 validation and measu
 [backend matrix](BACKENDS.md#evidence). The audit and its current status are in
 [`security/README.md`](security/README.md).
 
+What is left after the December 2026 audit:
+
+- Under `--constant-work` the CPU still proves a witness of mostly zeros and ones slower
+  than a dense one, because a zero digit's dummy addition costs more than a nonzero digit's
+  batched fill: 21% on a 2^16-point BN254 G1 MSM, 34% on BLS12-381. On every backend which
+  bucket an entry lands in follows the witness.
+- A ceremony record's kind and a beacon's parameters are covered by no hash, in snarkjs'
+  format as in ours. `powersoftau verify --strict` and `zkey verify --strict` refuse a chain
+  of beacons alone, which catches a mistake but not a relabelled record.
+- `groth16 setup` ignores circom's custom-gate sections, as snarkjs does, and says so.
+- GPU results are checked by sampling: a ceremony's device products are compared with the
+  CPU at a few points, and a proof is caught by `prove`'s self-verify. For a ceremony file
+  the backstop is the next party's `powersoftau verify` or `zkey verify`.
+
 ## References
 
 - [Remco Bloemen: The Groth16 prover, step by step](https://xn--2-umb.com/22/groth16/).
