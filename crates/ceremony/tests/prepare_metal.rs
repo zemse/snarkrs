@@ -16,7 +16,7 @@
 //! reaches the device and the test would be comparing the CPU against itself; hence the
 //! `device` pass at `min_block` 1. `host fallback` at `usize::MAX` is not redundant
 //! either, being the only case that runs `prepare::ifft_block`'s fallback arm
-//! (prepare.rs:352) on a backend that is not `CpuGroupFft`.
+//! (prepare.rs) on a backend that is not `CpuGroupFft`.
 //!
 //! The fourth crosses the command-buffer boundary. The backend runs one pass per command
 //! buffer and splits a pass larger than its ladder budget across several with a `gid_off`;
@@ -254,7 +254,7 @@ fn prepare_is_byte_identical_at_the_powers_that_matter() {
 }
 
 /// Section 12's `power+1` block, whose last input slot is the point at infinity
-/// (`powersoftau_preparephase2.js:78-81`, mirrored at prepare.rs:562), through the seam
+/// (`powersoftau_preparephase2.js:78-81`, mirrored in prepare.rs), through the seam
 /// rather than through a whole file.
 ///
 /// The file-level tests above already cover it, but only as one block in eighty-five: if

@@ -221,7 +221,7 @@ impl ProveError {
 }
 
 /// `Debug` delegates to `Display`, because `Debug` is what `.expect()` and `.unwrap()` print
-/// and the derived form throws the message away. `campaign.rs:279` reaches `prove` through an
+/// and the derived form throws the message away. `campaign.rs` reaches `prove` through an
 /// `.expect`, and with the derive in place a variant carrying three lines of instructions
 /// printed as the single word `Unoptimized`.
 impl core::fmt::Debug for ProveError {

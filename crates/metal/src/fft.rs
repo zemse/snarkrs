@@ -5,17 +5,17 @@
 //! submission, the twiddle table, and the two permutations that a kernel deliberately does
 //! not do.
 //!
-//! The CPU twin is `snarkrs_ceremony::prepare::ifft` (prepare.rs:320), and the reason only that
+//! The CPU twin is `snarkrs_ceremony::prepare::ifft` (prepare.rs), and the reason only that
 //! one function is ported is that a profile of the command put 99.2% of it inside
-//! `point_times_fr` (prepare.rs:149). `batch_to_affine` is 0.07% and the file I/O is
+//! `point_times_fr` (prepare.rs). `batch_to_affine` is 0.07% and the file I/O is
 //! 0.05%, so both stay on the host permanently; moving `batch_to_affine` would buy 0.07%
 //! and force a device field inversion into the design for it.
 //!
 //! The result agrees with the CPU as a curve point, not limb for limb, because the ladder
-//! here is GLV over a fixed signed window and the ladder there is wNAF over the whole
-//! 254-bit scalar, and XYZZ is projective on top of that. The
+//! here is GLV over a fixed signed window and the ladder there is two interleaved 127-bit
+//! wNAF ones (`glv::mul`), and XYZZ is projective on top of that. The
 //! ceremony's byte-identity survives that for one reason: `lagrange_evaluations`
-//! (prepare.rs:414) ends every path in `batch_to_affine`, and affine is canonical. So
+//! (prepare.rs) ends every path in `batch_to_affine`, and affine is canonical. So
 //! `cmp` of a `--backend cpu` output against a `--backend metal` one is a total check on
 //! this file and there is nothing to keep in step.
 
@@ -83,7 +83,7 @@ const FFT_WINDOW_G2: u32 = 5;
 /// 2^9-thread dispatch not filling 38 cores. The reason to stop caring at 2^12 is the
 /// distribution rather than the crossover: a section's work is concentrated in its top
 /// two blocks, the blocks under 2^12 are the same twelve at every power, and since
-/// `process_section` (prepare.rs:673) gives them their own worker thread they no longer
+/// `process_section` (prepare.rs) gives them their own worker thread they no longer
 /// serialize with the device at all. The threshold's only real job is to keep the GPU
 /// path from being embarrassing on a power-8 test file. [`FftKernels::with_min_block`]
 /// moves it, which is how the test suite forces the device path onto blocks a real ptau
@@ -482,7 +482,7 @@ impl FftKernels {
         self.window_g2
     }
 
-    /// In-place inverse FFT over G1, the whole of what `prepare::ifft` (prepare.rs:320)
+    /// In-place inverse FFT over G1, the whole of what `prepare::ifft` (prepare.rs)
     /// does and in the same order.
     pub fn ifft_g1(&self, a: &mut [Xyzz<RawFq>]) -> Result<(), ProveError> {
         self.ifft_many::<FftG1>(&mut [a])
@@ -592,11 +592,11 @@ impl FftKernels {
         let curve_b = G::Raw::b();
 
         // The input goes straight into the buffer rather than into a `Vec` that is then
-        // copied in. Metal buffers here are `StorageModeShared` (msm.rs:460), so the two
+        // copied in. Metal buffers here are `StorageModeShared`, so the two
         // are the same memory and the copy would be a second 268 MB of traffic per block
         // at power 20 for nothing.
         //
-        // `bit_reverse` (prepare.rs:256) is folded into that write, in gather form so
+        // `bit_reverse` (prepare.rs) is folded into that write, in gather form so
         // the loop splits over the pool: the permutation is an involution, so
         // `src[rev(i)] = a[i]` and `src[j] = a[rev(j)]` are the same map. Only this
         // direction is applied, and the rotation at the bottom is the one that is NOT
@@ -710,7 +710,7 @@ impl FftKernels {
             // `Packed`, so every bit pattern is valid.
             let got: &[G::PackedPoint] = unsafe { read_back(&b.src, b.n) };
 
-            // The `a[1..].reverse()` that finishes the inverse (prepare.rs:340), folded
+            // The `a[1..].reverse()` that finishes the inverse (prepare.rs), folded
             // into the read back: `ifft(a)[0] = X[0]/n` and `ifft(a)[i] = X[n-i]/n`.
             // Splitting this off from the scaling gives an answer that is a rotation away
             // from correct and still looks plausible, which is why the module doc there
@@ -1365,7 +1365,7 @@ fn blocks_on_curve<G: FftGroup>(live: &[Block], curve_b: G::Raw) -> Result<(), P
     Ok(())
 }
 
-/// `i` with its low `bits` bits reversed, the permutation `bit_reverse` (prepare.rs:256)
+/// `i` with its low `bits` bits reversed, the permutation `bit_reverse` (prepare.rs)
 /// applies by swapping in place.
 #[inline]
 fn bit_reverse_index(i: usize, bits: u32) -> usize {
@@ -1519,7 +1519,7 @@ mod tests {
     /// `n` points with every fourth one the point at infinity.
     ///
     /// Infinity is a live input, not a defensive one: ptau section 12's `power+1` block is
-    /// padded with it (prepare.rs:562), and after one butterfly it is also what a
+    /// padded with it (prepare.rs), and after one butterfly it is also what a
     /// cancellation leaves behind, so it has to survive the ladder, the addition and the
     /// scaling pass.
     fn block_g1(seed: u64, n: usize) -> Vec<Xyzz<RawFq>> {
@@ -1568,7 +1568,7 @@ mod tests {
     }
 
     /// The comparison the byte-identity claim rests on: affine, which is canonical, and
-    /// which is what `lagrange_evaluations` (prepare.rs:414) writes to the file.
+    /// which is what `lagrange_evaluations` (prepare.rs) writes to the file.
     fn same_g1(got: &[Xyzz<RawFq>], want: &[Xyzz<RawFq>]) -> bool {
         batch_to_affine::<snarkrs_field::g1::Config>(got)
             == batch_to_affine::<snarkrs_field::g1::Config>(want)

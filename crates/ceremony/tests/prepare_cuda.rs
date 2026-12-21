@@ -64,7 +64,7 @@ fn cuda(min_block: Option<usize>) -> Option<CudaGroupFft> {
 
 /// The shipped crossover, one that forces even a two-point block onto the device, and
 /// one that sends every block home, the only case that runs `prepare::ifft_block`'s
-/// fallback arm (prepare.rs:352) on a backend that is not `CpuGroupFft`.
+/// fallback arm (prepare.rs) on a backend that is not `CpuGroupFft`.
 const CROSSOVERS: [(Option<usize>, &str); 3] = [
     (None, "shipped"),
     (Some(1), "device"),
@@ -175,7 +175,7 @@ fn prepare_is_byte_identical_at_the_powers_that_matter() {
 }
 
 /// Section 12's `power+1` block, whose last input slot is the point at infinity
-/// (`powersoftau_preparephase2.js:78-81`, mirrored at prepare.rs:562), through the seam
+/// (`powersoftau_preparephase2.js:78-81`, mirrored in prepare.rs), through the seam
 /// rather than through a whole file, so a failure names the block instead of a byte
 /// offset in a 1.2 GB diff.
 #[test]

@@ -367,7 +367,7 @@ impl MsmBackend for CudaMsmBackend {
 ///
 /// A wrapper over [`FftKernels`], which owns the kernels, the twiddle tables and the
 /// submission. What the trait adds on top is the error mapping and the crossover:
-/// `min_block` is the backend's own number, so `prepare::ifft_block` (prepare.rs:352)
+/// `min_block` is the backend's own number, so `prepare::ifft_block` (prepare.rs)
 /// carries no backend-shaped branch and the threshold can move without touching the
 /// ceremony crate.
 pub struct CudaGroupFft {

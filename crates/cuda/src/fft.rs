@@ -50,7 +50,7 @@
 //! instantiates the whole variant set into the unit, once.
 //!
 //! The result agrees with the CPU as a curve point, not limb for limb, and the
-//! ceremony's byte identity survives because `lagrange_evaluations` (prepare.rs:414)
+//! ceremony's byte identity survives because `lagrange_evaluations` (prepare.rs)
 //! ends every path in `batch_to_affine`, and affine is canonical. So `cmp` of a
 //! `--backend cpu` output against a `--backend cuda` one is a total check on this file.
 
@@ -91,7 +91,7 @@ const FFT_WINDOW: u32 = 5;
 /// sits lower and only a sweep on a real card can say where. `G16_CUDA_FFT_MIN_BLOCK`
 /// moves it without a rebuild, and the threshold's real job is unchanged: the blocks
 /// under it are the same short handful at every power, and `process_section`
-/// (prepare.rs:673) runs them on their own worker thread concurrent with the device.
+/// (prepare.rs) runs them on their own worker thread concurrent with the device.
 const MIN_BLOCK: usize = 1 << 12;
 
 /// Threads per block. The ladder is one long dependent chain per thread, the same shape
@@ -531,7 +531,7 @@ impl FftKernels {
         self
     }
 
-    /// In-place inverse FFT over G1, the whole of what `prepare::ifft` (prepare.rs:320)
+    /// In-place inverse FFT over G1, the whole of what `prepare::ifft` (prepare.rs)
     /// does and in the same order.
     pub fn ifft_g1(&self, a: &mut [Xyzz<RawFq>]) -> Result<(), ProveError> {
         self.ifft_many::<FftG1>(&mut [a])
@@ -678,7 +678,7 @@ impl FftKernels {
         }
 
         for (b, got) in live.iter().zip(&got) {
-            // The `a[1..].reverse()` that finishes the inverse (prepare.rs:340), folded
+            // The `a[1..].reverse()` that finishes the inverse (prepare.rs), folded
             // into the read back: `ifft(a)[0] = X[0]/n` and `ifft(a)[i] = X[n-i]/n`.
             // Splitting this off from the scaling gives an answer that is a rotation
             // away from correct and still looks plausible, which is why the module doc
@@ -835,7 +835,7 @@ fn primitive_root(bits: u32) -> Fr {
 
 /// The caller's block into `src`, for one attempt.
 ///
-/// `bit_reverse` (prepare.rs:256) folded into the pack, in gather form so the loop
+/// `bit_reverse` (prepare.rs) folded into the pack, in gather form so the loop
 /// splits over the pool: the permutation is an involution, so `src[rev(i)] = a[i]` and
 /// `src[j] = a[rev(j)]` are the same map. Only this direction is applied; the rotation at
 /// the read back is the one that is NOT an involution. Unlike Metal the pack cannot land
@@ -1055,7 +1055,7 @@ fn check_block_len(op: &str, n: usize) -> Result<(), ProveError> {
     Ok(())
 }
 
-/// `i` with its low `bits` bits reversed, the permutation `bit_reverse` (prepare.rs:256)
+/// `i` with its low `bits` bits reversed, the permutation `bit_reverse` (prepare.rs)
 /// applies by swapping in place.
 #[inline]
 fn bit_reverse_index(i: usize, bits: u32) -> usize {
@@ -1336,7 +1336,7 @@ mod tests {
     /// `n` points with every fourth one the point at infinity.
     ///
     /// Infinity is a live input, not a defensive one: ptau section 12's `power+1` block is
-    /// padded with it (prepare.rs:562), and after one butterfly it is also what a
+    /// padded with it (prepare.rs), and after one butterfly it is also what a
     /// cancellation leaves behind, so it has to survive the ladder, the addition and the
     /// scaling pass.
     fn block_g1(seed: u64, n: usize) -> Vec<Xyzz<RawFq>> {
@@ -1410,7 +1410,7 @@ mod tests {
     }
 
     /// The comparison the byte-identity claim rests on: affine, which is canonical, and
-    /// which is what `lagrange_evaluations` (prepare.rs:414) writes to the file.
+    /// which is what `lagrange_evaluations` (prepare.rs) writes to the file.
     fn affine<P: RawCurve>(a: &[Xyzz<P::RF>]) -> Vec<Affine<P>> {
         Projective::normalize_batch(&a.iter().map(to_projective::<P>).collect::<Vec<_>>())
     }

@@ -74,7 +74,7 @@ unsafe impl Packed for PackedGlv {}
 /// That is the whole reason GLV is affordable in this kernel and not in the ceremony
 /// ladders next door, whose scalars are only known on the device.
 ///
-/// The walk is a serial recurrence, so it is chunked the way `ifft` (prepare.rs:273)
+/// The walk is a serial recurrence, so it is chunked the way `ifft` (prepare.rs)
 /// chunks its own: each chunk raises `root` to its own start index and walks from there.
 /// The chunking is not for the `Fr` multiply but for the decomposition, which is 1.1 us on
 /// this M2 Max against the multiply's tens of nanoseconds. A power-15 command decomposes

@@ -228,7 +228,7 @@ impl Products for ProductKernels {
 /// A wrapper over [`FftKernels`], which owns the kernels, the twiddle tables and the
 /// budgeted, retried submission. What the trait adds on top is the error mapping and
 /// the crossover: `min_block` is the backend's own number, so `prepare::ifft_block`
-/// (prepare.rs:352) carries no backend-shaped branch and the threshold can move without
+/// (prepare.rs) carries no backend-shaped branch and the threshold can move without
 /// touching the ceremony crate.
 pub struct MetalGroupFft {
     fft: FftKernels,
@@ -908,7 +908,7 @@ impl CeremonyKernels {
         self.window_g2
     }
 
-    /// `out[i] = [scalars[i]] points[i]`, the primitive `point_times_fr` (prepare.rs:149)
+    /// `out[i] = [scalars[i]] points[i]`, the primitive `point_times_fr` (prepare.rs)
     /// is on the CPU.
     ///
     /// The result agrees with the CPU as a curve point, not limb for limb: XYZZ is
@@ -932,7 +932,7 @@ impl CeremonyKernels {
     }
 
     /// Montgomery's trick over the whole vector, one inversion per chunk and that one on
-    /// the host. The CPU twin is `batch_to_affine` (prepare.rs:198).
+    /// the host. The CPU twin is `batch_to_affine` (prepare.rs).
     pub fn batch_to_affine_g1(&self, points: &[Xyzz<RawFq>]) -> Result<Vec<G1Affine>, ProveError> {
         self.batch_to_affine::<CerG1>(points)
     }
@@ -1345,7 +1345,7 @@ fn host_affine<G: CerGroup>(p: &Xyzz<G::Raw>) -> G::PackedAffine {
 /// it, which is the shape of bug this comment exists to stop coming back.
 ///
 /// So the host runs the same prefix, one inversion, suffix walk that
-/// `batch_to_affine_serial` (prepare.rs:198) runs over points, over `segments` values
+/// `batch_to_affine_serial` (prepare.rs) runs over points, over `segments` values
 /// instead. That is why no shader in this crate needs an `f_inv`.
 fn build_seeds<G: CerGroup>(segprod: &[G::PackedField]) -> Result<Vec<G::PackedField>, ProveError> {
     let mut prefix = Vec::with_capacity(segprod.len());
