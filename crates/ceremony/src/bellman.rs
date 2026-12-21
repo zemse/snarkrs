@@ -352,8 +352,11 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
     scale: &C::KeyScale<'_>,
 ) -> Result<Digest, CeremonyError> {
     let (sg1, sg2) = (C::SG1, C::SG2);
+    let input = File::open(input)?;
+    // What the file has left bounds each count before anything is allocated for it.
+    let mut left = input.metadata()?.len();
     let mut r = Reader {
-        inner: BufReader::new(File::open(input)?),
+        inner: BufReader::new(input),
     };
     let mut w = BufWriter::new(File::create(output)?);
 
@@ -361,12 +364,22 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
     // file is read before the key is drawn. `zkey contribute` streams instead, but it
     // reads the chain from section 10 first; this file offers no such order.
     let head = r.bytes(vk_bytes::<C>())?;
+    left -= vk_bytes::<C>() as u64;
     let alpha_beta_gamma = &head[..2 * sg1 + 2 * sg2];
     let delta1 = g1_from_uncompressed_of::<C>(&head[2 * sg1 + 2 * sg2..3 * sg1 + 2 * sg2])?;
     let delta2 = g2_from_uncompressed_of::<C>(&head[3 * sg1 + 2 * sg2..])?;
     let mut arrays = Vec::with_capacity(6);
     for sg in [sg1, sg1, sg1, sg1, sg1, sg2] {
         let n = r.u32()? as usize;
+        left = left.saturating_sub(4);
+        let len = (n * sg) as u64;
+        if len > left {
+            return Err(CeremonyError::malformed(
+                0,
+                format!("a count of {n} points is {len} bytes, past the {left} left in the file"),
+            ));
+        }
+        left -= len;
         arrays.push((n, r.bytes(n * sg)?));
     }
     let (cs_hash, prior) = r.contributions::<C>()?;
