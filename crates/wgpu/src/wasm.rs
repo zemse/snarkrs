@@ -932,13 +932,14 @@ fn result_json(
     ))
 }
 
-/// Re-parses the retained bytes, exactly as a cold rep must.
+/// Re-parses the retained bytes, exactly as a cold rep must. The witness is zeroed when
+/// the rep drops it, as the retained one is.
 ///
 /// Both `from_bytes` calls take their `Vec` by value and keep it, so this clones rather than
 /// consuming: the retained copy has to survive for the next rep. The clone is timed on its own
 /// and reported as `zkey_copy_us` / `wtns_copy_us`, because it is a cost of this API rather
 /// than a cost of proving. See [`zkey_retain`].
-fn reparse() -> Result<(ProvingKey, Vec<Fr>, String), JsError> {
+fn reparse() -> Result<(ProvingKey, zeroize::Zeroizing<Vec<Fr>>, String), JsError> {
     let (zbytes, wbytes, copy_us) = with_state(|s| {
         let t0 = Instant::now();
         let z = s
@@ -963,9 +964,11 @@ fn reparse() -> Result<(ProvingKey, Vec<Fr>, String), JsError> {
     // Out of the `Zeroizing` and into the parser, which scrubs the buffer once it has
     // decoded it.
     let mut wbytes = wbytes;
-    let witness = Witness::from_bytes(std::mem::take(&mut *wbytes))
-        .map_err(js)?
-        .0;
+    let witness = zeroize::Zeroizing::new(
+        Witness::from_bytes(std::mem::take(&mut *wbytes))
+            .map_err(js)?
+            .0,
+    );
     let wtns_parse_us = t0.elapsed().as_micros() as u64;
 
     Ok((

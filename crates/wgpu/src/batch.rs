@@ -1136,10 +1136,11 @@ impl MsmBatch {
                     None => sc.uploads.push(buf),
                 }
             }
-            let (words, _) = pack_scalars(xs);
+            let (mut words, _) = pack_scalars(xs);
             backend
                 .queue()
                 .write_buffer(&sc.uploads[n_uploads], 0, bytemuck::cast_slice(&words));
+            zeroize::Zeroize::zeroize(&mut words);
             upload_at[gi] = Some(n_uploads);
             n_uploads += 1;
         }
@@ -1376,12 +1377,13 @@ impl MsmBatch {
                         ring.flush(backend);
                         for (gi, g) in groups.iter().enumerate() {
                             if let (Source::Host(xs), Some(k)) = (&g.scalars, upload_at[gi]) {
-                                let (words, _) = pack_scalars(xs);
+                                let (mut words, _) = pack_scalars(xs);
                                 backend.queue().write_buffer(
                                     &sc.uploads[k],
                                     0,
                                     bytemuck::cast_slice(&words),
                                 );
+                                zeroize::Zeroize::zeroize(&mut words);
                             }
                         }
                     }

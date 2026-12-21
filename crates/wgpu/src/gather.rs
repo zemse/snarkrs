@@ -571,9 +571,10 @@ pub fn upload_fr(
     let count =
         u32::try_from(xs.len()).map_err(|_| bad(format!("{label}: {} elements", xs.len())))?;
     let buf = fr_buffer(backend, label, count)?;
+    let words = zeroize::Zeroizing::new(fr_words(xs));
     backend
         .queue()
-        .write_buffer(&buf, 0, bytemuck::cast_slice(&fr_words(xs)));
+        .write_buffer(&buf, 0, bytemuck::cast_slice(&words));
     Ok(buf)
 }
 

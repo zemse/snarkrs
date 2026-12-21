@@ -211,6 +211,17 @@ struct Scratch {
 
 type Pool = Arc<Mutex<Vec<Scratch>>>;
 
+/// The witness's limbs in `pack`, handed to `write`, then zeroed: `write_buffer` copies what
+/// it is given, and the staging keeps its capacity across proofs and not the witness.
+fn staged(pack: &mut Vec<u32>, witness: &[Fr], write: impl FnOnce(&[u32])) {
+    pack.clear();
+    for x in witness {
+        pack.extend_from_slice(&PackedFr::from_fr(x).v);
+    }
+    write(pack);
+    zeroize::Zeroize::zeroize(pack);
+}
+
 // ---------------------------------------------------------------------------
 // Per-key pipelines and tables
 // ---------------------------------------------------------------------------
@@ -410,13 +421,11 @@ impl HStages {
         // Host work, and all of it: a limb split per entry into a reused staging vector,
         // then one `write_buffer`. No Montgomery reduction anywhere; see the module docs.
         let start = Instant::now();
-        sc.pack.clear();
-        for x in witness {
-            sc.pack.extend_from_slice(&PackedFr::from_fr(x).v);
-        }
-        backend
-            .queue()
-            .write_buffer(&sc.witness, 0, bytemuck::cast_slice(&sc.pack));
+        staged(&mut sc.pack, witness, |words| {
+            backend
+                .queue()
+                .write_buffer(&sc.witness, 0, bytemuck::cast_slice(words))
+        });
 
         // Every parameter block for the whole call is pushed before the encoder exists and
         // uploaded in one `write_buffer`, which is design §3's rule and the reason `plan`
@@ -785,6 +794,34 @@ impl Drop for WgpuHandle {
     fn drop(&mut self) {
         if let Some(s) = self.scratch.take() {
             self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `write` sees the witness's limbs, and the staging is left empty with its capacity
+    /// and every word of that capacity zero, on a second witness as on the first.
+    #[test]
+    fn the_witness_staging_keeps_its_capacity_and_not_the_witness() {
+        let mut pack = Vec::with_capacity(8 * LIMBS);
+        for k in [3u64, 0xdead_beef] {
+            let witness: Vec<Fr> = (0..8).map(|i| Fr::from(k + i) * Fr::from(k)).collect();
+            let mut seen = Vec::new();
+            staged(&mut pack, &witness, |w| seen = w.to_vec());
+            let want: Vec<u32> = witness
+                .iter()
+                .flat_map(|x| PackedFr::from_fr(x).v)
+                .collect();
+            assert_eq!(seen, want);
+            assert!(pack.is_empty());
+            assert!(pack.capacity() >= 8 * LIMBS);
+            // SAFETY: `zeroize` wrote every word of the capacity, so all of it is
+            // initialised.
+            let all = unsafe { core::slice::from_raw_parts(pack.as_ptr(), pack.capacity()) };
+            assert!(all.iter().all(|&w| w == 0));
         }
     }
 }
