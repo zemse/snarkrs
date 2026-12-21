@@ -1819,6 +1819,12 @@ impl HHandle {
 
 impl Drop for HHandle {
     fn drop(&mut self) {
+        // Where the witness's zeros and ones sit, on the host.
+        self.witness_prefix.fill(0);
+        if let Some(ones) = self.witness_ones.as_mut() {
+            ones.fill(0);
+        }
+        self.witness_fold = 0;
         if let Some(mut s) = self.scratch.take() {
             // A scratch put back under a queued kernel or copy would be the next proof's
             // to overwrite; one the stream cannot drain is not put back at all.

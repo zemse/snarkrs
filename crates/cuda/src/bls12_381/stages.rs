@@ -110,24 +110,40 @@ pub(crate) fn upload_mont(
     stream: &Arc<CudaStream>,
     data: &[Fr],
 ) -> Result<CudaSlice<u32>, ProveError> {
-    let packed = PackedFr::pack_slice(data);
-    upload(stream, as_words(&packed))
+    let mut packed = PackedFr::pack_slice(data);
+    let up = upload(stream, as_words(&packed));
+    packed.fill(PackedFr::default());
+    up
 }
 
 /// `words` onto the device, one word at least (a zero-length allocation is refused), and
-/// waited on, so the caller may drop its source.
+/// waited on, so the caller may drop its source. A copy that cannot be waited on is
+/// zeroed before it is freed, best effort, since the free hands it to a pool unzeroed.
 pub(crate) fn upload(
     stream: &Arc<CudaStream>,
     words: &[u32],
 ) -> Result<CudaSlice<u32>, ProveError> {
     let src: &[u32] = if words.is_empty() { &[0] } else { words };
-    let buf = stream
+    let mut buf = stream
         .clone_htod(src)
         .map_err(|e| drv("upload to device", e))?;
-    stream
-        .synchronize()
-        .map_err(|e| drv("synchronize upload", e))?;
+    if let Err(e) = stream.synchronize() {
+        wipe(stream, [&mut buf]);
+        return Err(drv("synchronize upload", e));
+    }
     Ok(buf)
+}
+
+/// Zeroes `bufs` on `stream` and waits, best effort: on a stream that has failed nothing
+/// more runs, and a buffer freed after this is freed in the stream's order.
+pub(crate) fn wipe<'a>(
+    stream: &Arc<CudaStream>,
+    bufs: impl IntoIterator<Item = &'a mut CudaSlice<u32>>,
+) {
+    for b in bufs {
+        let _ = stream.memset_zeros(b);
+    }
+    let _ = stream.synchronize();
 }
 
 /// Everything stages 0 to 4 keep per key: both CSR matrices, the value table and the three

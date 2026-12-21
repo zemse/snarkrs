@@ -59,7 +59,7 @@ use super::msm::{
     ones_groups, projective, projective_g2, read_partials, read_points, upload_g1, upload_g2,
     AccSet, Bases, Group, Groups, MsmFns, Plan, PlanScratch, Points,
 };
-use super::stages::{upload, StageFns, StagesResident};
+use super::stages::{upload, wipe, StageFns, StagesResident};
 use super::{bad, dptr, drv, NAME};
 use crate::as_words;
 use crate::context::{Cuda, PoolTrim};
@@ -327,10 +327,7 @@ impl WitnessIn {
             g.values.fill(PackedScalar::default());
             bufs.extend([&mut g.members_dev, &mut g.values_dev]);
         }
-        for b in bufs.into_iter().chain(outs.iter_mut().map(|b| &mut **b)) {
-            let _ = s.memset_zeros(b);
-        }
-        let _ = s.synchronize();
+        wipe(s, bufs.into_iter().chain(outs.iter_mut().map(|b| &mut **b)));
         self.general.fill(0);
         self.ones.fill(0);
     }
@@ -503,22 +500,8 @@ impl BlsCudaCircuit {
                     .zip(witness.par_chunks(CHUNK))
                     .for_each(|(d, w)| PackedFr::pack_into(w, d));
             }
-            let s = self.stream();
-            let up = (|| {
-                Ok(WitnessIn {
-                    mont: mont.then(|| upload(s, as_words(&mont_host))).transpose()?,
-                    std_dev: upload(s, as_words(&std_host))?,
-                    general_dev: upload(s, &[])?,
-                    ones_dev: upload(s, &[])?,
-                    c: Classes::default(),
-                    general: Vec::new(),
-                    ones: Vec::new(),
-                    grouping: None,
-                })
-            })();
-            std_host.fill(PackedScalar::default());
-            mont_host.fill(PackedFr::default());
-            return up;
+            let classes = (Classes::default(), Vec::new(), Vec::new(), Ok(None));
+            return self.upload_witness(classes, &mut std_host, &mut mont_host, mont);
         }
         // Per chunk: (general, ones, widest, widest private) after packing it.
         let parts: Vec<(Vec<u32>, Vec<u32>, u32, u32)> = witness
@@ -556,33 +539,87 @@ impl BlsCudaCircuit {
         }
         let mut c = Classes::default();
         let (mut general, mut ones) = (Vec::new(), Vec::new());
-        for (g, o, bits, bits_priv) in parts {
+        for (mut g, mut o, bits, bits_priv) in parts {
             c.general_public += g.iter().filter(|&&i| i as usize <= n_pub).count();
             c.ones_public += o.iter().filter(|&&i| i as usize <= n_pub).count();
             general.extend_from_slice(&g);
             ones.extend_from_slice(&o);
+            g.fill(0);
+            o.fill(0);
             c.bits = c.bits.max(bits);
             c.bits_private = c.bits_private.max(bits_priv);
         }
         c.general = general.len();
         c.ones = ones.len();
+        let grouping = self.grouping(&c, &general, &std_host);
+        self.upload_witness(
+            (c, general, ones, grouping),
+            &mut std_host,
+            &mut mont_host,
+            mont,
+        )
+    }
+
+    /// The tail of [`Self::witness_in`]: its classes and grouping and the packed witness
+    /// onto the device. The packed witness is zeroed here, success or not; what the device
+    /// has is scrubbed with the proof, or here when an upload or the grouping fails, with
+    /// the index lists and the grouped values.
+    fn upload_witness(
+        &self,
+        (c, mut general, mut ones, grouping): (
+            Classes,
+            Vec<u32>,
+            Vec<u32>,
+            Result<Option<Grouping>, ProveError>,
+        ),
+        std_host: &mut [PackedScalar],
+        mont_host: &mut [PackedFr],
+        mont: bool,
+    ) -> Result<WitnessIn, ProveError> {
         let s = self.stream();
-        let up = self.grouping(&c, &general, &std_host).and_then(|grouping| {
-            Ok(WitnessIn {
-                mont: mont.then(|| upload(s, as_words(&mont_host))).transpose()?,
-                std_dev: upload(s, as_words(&std_host))?,
-                general_dev: upload(s, &general)?,
-                ones_dev: upload(s, &ones)?,
+        let (mut kept, mut mont_dev, mut std_dev) = (None, None, None);
+        let (mut general_dev, mut ones_dev) = (None, None);
+        let up = (|| -> Result<(), ProveError> {
+            kept = grouping?;
+            if mont {
+                mont_dev = Some(upload(s, as_words(mont_host))?);
+            }
+            std_dev = Some(upload(s, as_words(std_host))?);
+            general_dev = Some(upload(s, &general)?);
+            ones_dev = Some(upload(s, &ones)?);
+            Ok(())
+        })();
+        std_host.fill(PackedScalar::default());
+        mont_host.fill(PackedFr::default());
+        match (up, std_dev, general_dev, ones_dev) {
+            (Ok(()), Some(std_dev), Some(general_dev), Some(ones_dev)) => Ok(WitnessIn {
+                mont: mont_dev,
+                std_dev,
+                general_dev,
+                ones_dev,
                 c,
                 general,
                 ones,
-                grouping,
-            })
-        });
-        // What the device has is scrubbed with the proof; the host's copies go now.
-        std_host.fill(PackedScalar::default());
-        mont_host.fill(PackedFr::default());
-        up
+                grouping: kept,
+            }),
+            (up, mut std_dev, mut general_dev, mut ones_dev) => {
+                let mut bufs: Vec<&mut CudaSlice<u32>> = mont_dev.iter_mut().collect();
+                bufs.extend(std_dev.as_mut());
+                bufs.extend(general_dev.as_mut());
+                bufs.extend(ones_dev.as_mut());
+                if let Some(g) = kept.as_mut() {
+                    g.members.fill(0);
+                    g.values.fill(PackedScalar::default());
+                    bufs.extend([&mut g.members_dev, &mut g.values_dev]);
+                }
+                wipe(s, bufs);
+                general.fill(0);
+                ones.fill(0);
+                Err(up
+                    .err()
+                    .unwrap_or_else(|| bad("witness upload lost a buffer")))
+            }
+        }
     }
 
     /// The general entries grouped by value, a group cut after [`GROUP_CAP`] members, when
@@ -628,6 +665,7 @@ impl BlsCudaCircuit {
         let windows = (c.bits as usize + 1).div_ceil(13);
         let pays = 3 * windows * groups + 2 * c.general < 2 * windows * c.general;
         if !(pays || forced.as_deref() == Some("1")) {
+            sorted.fill(0);
             return Ok(None);
         }
         // Longest first, so a warp's threads walk chains of one length.
@@ -641,16 +679,33 @@ impl BlsCudaCircuit {
             members.extend_from_slice(&sorted[a as usize..b as usize]);
         }
         start.push(members.len() as u32);
+        sorted.fill(0);
         let s = self.stream();
-        Ok(Some(Grouping {
-            groups,
-            members_dev: upload(s, &members)?,
-            start_dev: upload(s, &start)?,
-            values_dev: upload(s, as_words(&values))?,
-            members,
-            start,
-            values,
-        }))
+        let (mut members_dev, mut start_dev) = (None, None);
+        let up = (|| {
+            members_dev = Some(upload(s, &members)?);
+            start_dev = Some(upload(s, &start)?);
+            upload(s, as_words(&values))
+        })();
+        match (up, members_dev, start_dev) {
+            (Ok(values_dev), Some(members_dev), Some(start_dev)) => Ok(Some(Grouping {
+                groups,
+                members_dev,
+                start_dev,
+                values_dev,
+                members,
+                start,
+                values,
+            })),
+            (up, mut members_dev, _) => {
+                wipe(s, members_dev.as_mut());
+                members.fill(0);
+                values.fill(PackedScalar::default());
+                Err(up
+                    .err()
+                    .unwrap_or_else(|| bad("grouping upload lost a buffer")))
+            }
+        }
     }
 
     /// Plans the witness MSMs of one proof: A, B-in-G1, L and the GPU's share of B-in-G2
