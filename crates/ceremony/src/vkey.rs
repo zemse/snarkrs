@@ -111,6 +111,7 @@ fn fields(zkey: &Path, allow_unblinded: bool) -> Result<Vec<(&'static str, Value
         .iter()
         .map(|b| Ok(snarkrs_formats::binfile::g1(b)?))
         .collect::<Result<_, CeremonyError>>()?;
+    crate::solidity::check_export_points(&header, &ic)?;
     Ok(key_fields(
         &header.alpha_g1,
         &header.beta_g2,

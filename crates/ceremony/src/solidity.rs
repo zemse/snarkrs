@@ -94,7 +94,46 @@ fn contract(zkey: &Path, allow_unblinded: bool) -> Result<String, CeremonyError>
         .iter()
         .map(|b| snarkrs_formats::binfile::g1(b))
         .collect::<Result<Vec<_>, _>>()?;
+    check_export_points(&header, &ic)?;
     Ok(render(&header, &ic))
+}
+
+/// The loader's gates for a verifier export ([`snarkrs_formats::ProvingKey::load`]): none
+/// of the six header points at infinity, and every IC point on the curve and in the
+/// order-r subgroup. [`Groth16HeaderOf::read`] has already checked the header points'
+/// curve and subgroup. A verifier exported without them can be given a key the loader
+/// refuses: with `alpha_1` at infinity a contract accepts `A = vk_x`, `B = gamma_2`,
+/// `C = 0` for any public input.
+pub(crate) fn check_export_points<C: CeremonyCurve>(
+    header: &Groth16HeaderOf<C>,
+    ic: &[C::G1Affine],
+) -> Result<(), CeremonyError> {
+    use snarkrs_field::AffineRepr;
+    for (zero, what) in [
+        (header.alpha_g1.is_zero(), "alpha_g1"),
+        (header.beta_g1.is_zero(), "beta_g1"),
+        (header.beta_g2.is_zero(), "beta_g2"),
+        (header.gamma_g2.is_zero(), "gamma_g2"),
+        (header.delta_g1.is_zero(), "delta_g1"),
+        (header.delta_g2.is_zero(), "delta_g2"),
+    ] {
+        if zero {
+            return Err(CeremonyError::malformed(
+                S_HEADER,
+                format!(
+                    "{what} is the point at infinity, which no honest setup produces; no \
+                     verifier is exported from this key"
+                ),
+            ));
+        }
+    }
+    match C::first_unsafe_g1(ic) {
+        None => Ok(()),
+        Some(i) => Err(CeremonyError::malformed(
+            S_IC,
+            format!("IC point {i} is off the curve or outside the order-r subgroup"),
+        )),
+    }
 }
 
 /// [`solidity_verifier`] written to `out`. Backs `snarkjs zkey export solidityverifier`.
@@ -277,6 +316,7 @@ fn solidity_verifier_bls12_381(
         .chunks_exact(sg1)
         .map(snarkrs_formats::binfile::g1_of::<Bls12_381>)
         .collect::<Result<Vec<_>, _>>()?;
+    check_export_points(&header, &ic)?;
     Ok(render_bls12_381(&header, &ic))
 }
 

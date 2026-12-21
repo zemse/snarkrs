@@ -1,4 +1,6 @@
-//! The exported Solidity verifier on a chain where a precompile is missing.
+//! The exported verifiers on keys and chains the loader refuses: the Solidity contract
+//! where a precompile is missing, and both exports on a key whose points fail the
+//! loader's gates.
 
 mod resources {
     include!(concat!(
@@ -185,4 +187,91 @@ fn the_bn254_verifier_fails_closed_without_its_precompiles() {
     }
     drop(anvil);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// formats-inputs-9: the vkey and Solidity exporters skipped the loader's point gates, so
+/// a key with `alpha_1` at infinity, which the loader refuses, exported a verifier that
+/// accepts `A = vk_x`, `B = gamma_2`, `C = 0` for any input. Every export now refuses it,
+/// and an IC point off the curve, on both curves; the untouched key still exports.
+#[test]
+fn the_exports_refuse_what_the_loader_refuses() {
+    for (curve, root) in [("bn254", "artifacts"), ("bls12-381", "artifacts-bls12381")] {
+        let zkey = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench")
+            .join(root)
+            .join("tiny_mul/circuit.zkey");
+        if !zkey.is_file() {
+            resources::skip(format_args!("no {}", zkey.display()));
+            continue;
+        }
+        let dir = tmp_dir(&format!("exports-{curve}"));
+        let file = snarkrs_formats::binfile::BinFile::open(&zkey, b"zkey", 2).unwrap();
+        let body = |id: u32| {
+            let s = file.sections().iter().find(|s| s.id == id).unwrap();
+            (s.start, s.len)
+        };
+        let ((header, _), (ic, ic_len)) = (body(2), body(3));
+        drop(file);
+        // `n8q`, q, `n8r`, r, then three u32 counts before alpha_1.
+        let pristine = std::fs::read(&zkey).unwrap();
+        let n8q = u32::from_le_bytes(pristine[header..header + 4].try_into().unwrap()) as usize;
+        let at = header + 4 + n8q;
+        let n8r = u32::from_le_bytes(pristine[at..at + 4].try_into().unwrap()) as usize;
+        let alpha = at + 4 + n8r + 12;
+        let g1 = 2 * n8q;
+        assert_eq!(ic_len % g1, 0);
+
+        let exports = |key: &Path| -> Vec<(&str, Result<(), String>)> {
+            let mut out = vec![
+                (
+                    "formats vkey",
+                    snarkrs_formats::export_json::zkey_export_verificationkey(key, Vec::new())
+                        .map_err(|e| e.to_string()),
+                ),
+                (
+                    "solidity",
+                    snarkrs_ceremony::solidity::solidity_verifier(key)
+                        .map(drop)
+                        .map_err(|e| e.to_string()),
+                ),
+            ];
+            if curve == "bn254" {
+                out.push((
+                    "ceremony vkey",
+                    snarkrs_ceremony::vkey::export_verification_key(key, &dir.join("vkey.json"))
+                        .map_err(|e| e.to_string()),
+                ));
+            }
+            out
+        };
+        for (what, got) in exports(&zkey) {
+            got.unwrap_or_else(|e| panic!("{curve}: {what}: the untouched key: {e}"));
+        }
+
+        let bad = dir.join("bad.zkey");
+        let mut bytes = pristine.clone();
+        bytes[alpha..alpha + g1].fill(0);
+        std::fs::write(&bad, &bytes).unwrap();
+        for (what, got) in exports(&bad) {
+            let err = got.expect_err(&format!("{curve}: {what} exported alpha at infinity"));
+            assert!(
+                err.contains("alpha_g1 is the point at infinity"),
+                "{curve}: {what}: {err}"
+            );
+        }
+
+        // The low bit of IC[1]'s y flipped: still below q, and off the curve.
+        let mut bytes = pristine.clone();
+        bytes[ic + g1 + n8q] ^= 1;
+        std::fs::write(&bad, &bytes).unwrap();
+        for (what, got) in exports(&bad) {
+            let err = got.expect_err(&format!("{curve}: {what} exported IC off the curve"));
+            assert!(
+                err.contains("ic[1] is not a valid G1 point")
+                    || err.contains("IC point 1 is off the curve"),
+                "{curve}: {what}: {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -244,11 +244,41 @@ fn write_vkey_on<C: Curve, W: Write>(
     let n_public = s2.u32()?;
     let _domain_size = s2.u32()?;
     let alpha_1 = s2.take(g1_bytes)?;
-    let _beta_1 = s2.take(g1_bytes)?;
+    let beta_1 = s2.take(g1_bytes)?;
     let beta_2 = s2.take(g2_bytes)?;
     let gamma_2 = s2.take(g2_bytes)?;
-    let _delta_1 = s2.take(g1_bytes)?;
+    let delta_1 = s2.take(g1_bytes)?;
     let delta_2 = s2.take(g2_bytes)?;
+    // The loader's gates on the six header points and on IC, so no verifier is exported
+    // from a key the loader refuses: an `alpha_1` at infinity takes `e(alpha, beta)` out of
+    // the equation, and a snarkjs verifier then accepts `A = vk_x`, `B = gamma_2`, `C = 0`.
+    for (b, what) in [
+        (alpha_1, "alpha_g1"),
+        (beta_1, "beta_g1"),
+        (delta_1, "delta_g1"),
+    ] {
+        let p = binfile::g1_of::<C>(b)?;
+        crate::check_g1::<C>(&p, 2, what)?;
+        if p.is_zero() {
+            return Err(at_infinity(what));
+        }
+    }
+    for (b, what) in [
+        (beta_2, "beta_g2"),
+        (gamma_2, "gamma_g2"),
+        (delta_2, "delta_g2"),
+    ] {
+        let p = binfile::g2_of::<C>(b)?;
+        crate::check_g2::<C>(&p, 2, what)?;
+        if p.is_zero() {
+            return Err(at_infinity(what));
+        }
+    }
+    let ic_bytes = file.unique_section(3)?;
+    binfile::expect_records(ic_bytes, n_public as usize + 1, g1_bytes, 3)?;
+    for (i, b) in ic_bytes.chunks_exact(g1_bytes).enumerate() {
+        crate::check_g1::<C>(&binfile::g1_of::<C>(b)?, 3, &format!("ic[{i}]"))?;
+    }
     if !allow_unblinded && binfile::g2_of::<C>(gamma_2)? == binfile::g2_of::<C>(delta_2)? {
         return Err(crate::unblinded_export_error());
     }
@@ -290,6 +320,16 @@ fn write_vkey_on<C: Curve, W: Write>(
     g1_section::<C, W>(w, file, 3, 0, n_public as usize + 1)?;
     w.end()?;
     Ok(())
+}
+
+fn at_infinity(what: &str) -> ZkeyError {
+    ZkeyError::Malformed {
+        section: 2,
+        reason: format!(
+            "{what} is the point at infinity, which no honest setup produces; no verifier is \
+             exported from this key"
+        ),
+    }
 }
 
 /// `snarkjs wtns export json <wtns> <json>`: every witness value as a decimal string.
