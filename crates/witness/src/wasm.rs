@@ -93,13 +93,15 @@ fn compile(
     wasm: &[u8],
     cache: Option<&std::path::Path>,
 ) -> Result<Module, WitnessError> {
-    let cached = cache.map(|dir| dir.join(format!("{}.cwasm", cache_key(wasm))));
-    if let Some(path) = cached.as_deref().filter(|p| p.is_file()) {
-        // SAFETY: `deserialize_file` trusts the file to be wasmtime's own output, and it is:
-        // `store` wrote it, into a directory nobody else can write, under a hash of the
-        // wasm it was compiled from. wasmtime refuses a file from another version or
-        // configuration, and that falls through to compiling.
-        if let Ok(m) = unsafe { Module::deserialize_file(engine, path) } {
+    let cached = cache.map(|dir| dir.join(format!("{}.cwasm", cache_key(engine, wasm))));
+    if let Some(file) = cached.as_deref().and_then(open_cached) {
+        // SAFETY: `deserialize_open_file` trusts the file to be wasmtime's own output, and
+        // it is: `store` wrote it, under a SHA-256 of the engine's configuration and the
+        // wasm it was compiled from, and `open_cached` takes it only as a regular file of
+        // this user's that nobody else can write and that has no other name, in a
+        // directory `cache_dir` checked the same way. wasmtime refuses a file from another
+        // version or configuration, and that falls through to compiling.
+        if let Ok(m) = unsafe { Module::deserialize_open_file(engine, file) } {
             return Ok(m);
         }
     }
@@ -121,22 +123,28 @@ fn compile(
 /// so a cache an older build wrote is not read back.
 const CACHE_FORMAT: &str = "1";
 
-/// Two 64-bit FNV-style lanes over the format, this crate's version and the wasm, and the
-/// wasm's length: the same key shape as snarkrs-cuda's PTX cache. It will not collide by
-/// accident; it is no defence against a wasm crafted to collide with one already cached,
-/// which would run the cached circuit's module instead, still in the sandbox, and whose
-/// wrong witness `prove`'s self-verify refuses.
-fn cache_key(wasm: &[u8]) -> String {
-    let mut lo: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut hi: u64 = 0x9e37_79b9_7f4a_7c15;
-    let tag = format!("{CACHE_FORMAT}|{}|", env!("CARGO_PKG_VERSION"));
-    for b in tag.as_bytes().iter().chain(wasm) {
-        lo ^= u64::from(*b);
-        lo = lo.wrapping_mul(0x0000_0100_0000_01b3);
-        hi = hi.rotate_left(7) ^ lo;
-        hi = hi.wrapping_mul(0x8864_3f65_ef0d_9b1d);
+/// SHA-256 over the format, this crate's version, the engine's compatibility hash (the
+/// target, the compiler's flags, the configuration and wasmtime's version) and the wasm.
+fn cache_key(engine: &Engine, wasm: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::hash::Hash;
+    /// A `Hasher` that feeds the digest, so the engine's `Hash` goes into the key whole.
+    struct Feed<'a>(&'a mut Sha256);
+    impl std::hash::Hasher for Feed<'_> {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+        fn finish(&self) -> u64 {
+            0
+        }
     }
-    format!("{lo:016x}{hi:016x}-{}", wasm.len())
+    let mut h = Sha256::new();
+    h.update(format!("{CACHE_FORMAT}|{}|", env!("CARGO_PKG_VERSION")));
+    engine
+        .precompile_compatibility_hash()
+        .hash(&mut Feed(&mut h));
+    h.update(wasm);
+    format!("{:x}-{}", h.finalize(), wasm.len())
 }
 
 /// `$G16_WASM_CACHE`, else `$XDG_CACHE_HOME/snarkrs-wasm`, else `$HOME/.cache/snarkrs-wasm`.
@@ -153,19 +161,56 @@ fn cache_dir() -> Option<std::path::PathBuf> {
                 std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/snarkrs-wasm"))
             })?,
     };
+    private_dir(dir)
+}
+
+/// `dir`, made if it is missing, or `None` unless it is a directory of this user's that
+/// nobody else can write.
+fn private_dir(dir: std::path::PathBuf) -> Option<std::path::PathBuf> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&dir).ok()?;
+    // `create` is Ok on a directory that was there already, or a symlink to one, whoever
+    // made it.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if std::fs::metadata(&dir).ok()?.mode() & 0o022 != 0 {
+        let meta = std::fs::symlink_metadata(&dir).ok()?;
+        if !meta.is_dir() || !private(&meta) {
             return None;
         }
     }
     Some(dir)
+}
+
+/// This user's, and writable by nobody else.
+#[cfg(unix)]
+fn private(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes nothing and cannot fail.
+    meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
+}
+
+/// The cache entry at `path`, opened without following a symlink and checked on the open
+/// file: a regular file, [`private`], with one link, so it is not another user's file nor
+/// a second name for one of this user's.
+#[cfg(unix)]
+fn open_cached(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && private(&meta) && meta.nlink() == 1).then_some(file)
+}
+
+#[cfg(not(unix))]
+fn open_cached(path: &std::path::Path) -> Option<std::fs::File> {
+    let file = std::fs::File::open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
 }
 
 /// Best effort: a cache that cannot be written costs the next run a compile, nothing more.
@@ -175,9 +220,24 @@ fn store(module: &Module, path: &std::path::Path) {
         return;
     };
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, path).is_err() {
+    // A new file, never one already at the name, or a symlink's target.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let written = opts
+        .open(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes));
+    if written.is_err() || std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// wasmtime's defaults: bounds-checked linear memory behind guard pages, no fuel, no WASI.
+/// The module gets the host functions [`WitnessCalculator::compiled`] links and nothing
+/// else.
+fn engine() -> Result<Engine, WitnessError> {
+    Engine::new(&Config::new()).map_err(wasm_err)
 }
 
 impl WitnessCalculator {
@@ -189,9 +249,7 @@ impl WitnessCalculator {
 
     /// [`WitnessCalculator::new`] with the compiled-module cache in `cache`, or none.
     fn compiled(wasm: &[u8], cache: Option<&std::path::Path>) -> Result<Self, WitnessError> {
-        // wasmtime's defaults: bounds-checked linear memory behind guard pages, no fuel, no
-        // WASI. The module gets the host functions below and nothing else.
-        let engine = Engine::new(&Config::new()).map_err(wasm_err)?;
+        let engine = engine()?;
         let module = compile(&engine, wasm, cache)?;
 
         if module.get_export("getVersion").is_none() {
@@ -696,7 +754,7 @@ mod tests {
         let cache = std::env::temp_dir().join(format!("snarkrs-wasm-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         std::fs::create_dir_all(&cache).unwrap();
-        let entry = cache.join(format!("{}.cwasm", cache_key(&bytes)));
+        let entry = cache.join(format!("{}.cwasm", cache_key(&engine().unwrap(), &bytes)));
         let want = WitnessCalculator::compiled(&bytes, None)
             .unwrap()
             .calculate(&input)
@@ -713,5 +771,94 @@ mod tests {
             assert!(std::fs::metadata(&entry).unwrap().len() > 64, "{case}");
         }
         std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    /// Another circuit's compiled module at the entry's name, as a symlink, as a file others
+    /// can write and as a second name for a file, is compiled over rather than run, and the
+    /// entry left behind is this run's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_entry_nobody_vouches_for_is_compiled_over() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts");
+        let dir = root.join("tiny_mul");
+        let (Ok(bytes), Ok(other)) = (
+            std::fs::read(dir.join("circuit_js/circuit.wasm")),
+            std::fs::read(root.join("js_1x1_d8/circuit_js/circuit.wasm")),
+        ) else {
+            eprintln!("SKIPPED: missing bench/artifacts");
+            return;
+        };
+        let input = Input::from_json_str(&std::fs::read_to_string(dir.join("input.json")).unwrap())
+            .unwrap();
+        let want = WitnessCalculator::compiled(&bytes, None)
+            .unwrap()
+            .calculate(&input)
+            .unwrap();
+        let engine = engine().unwrap();
+        let planted = Module::new(&engine, &other).unwrap().serialize().unwrap();
+        let scratch =
+            std::env::temp_dir().join(format!("snarkrs-wasm-untrusted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let cache = scratch.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let elsewhere = scratch.join("elsewhere.cwasm");
+        let entry = cache.join(format!("{}.cwasm", cache_key(&engine, &bytes)));
+        for case in ["symlink", "group-writable", "world-writable", "hard link"] {
+            let _ = std::fs::remove_file(&entry);
+            let _ = std::fs::remove_file(&elsewhere);
+            std::fs::write(&elsewhere, &planted).unwrap();
+            std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+            match case {
+                "symlink" => std::os::unix::fs::symlink(&elsewhere, &entry).unwrap(),
+                "hard link" => std::fs::hard_link(&elsewhere, &entry).unwrap(),
+                _ => {
+                    std::fs::rename(&elsewhere, &entry).unwrap();
+                    let mode = if case == "group-writable" {
+                        0o620
+                    } else {
+                        0o602
+                    };
+                    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode))
+                        .unwrap();
+                }
+            }
+            let got = WitnessCalculator::compiled(&bytes, Some(&cache))
+                .unwrap()
+                .calculate(&input);
+            assert_eq!(got.ok().as_ref(), Some(&want), "{case}");
+            let meta = std::fs::symlink_metadata(&entry).unwrap();
+            assert!(meta.is_file(), "{case}");
+            assert_eq!(meta.mode() & 0o777, 0o600, "{case}");
+            assert_eq!(meta.nlink(), 1, "{case}");
+        }
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// The cache directory is refused as a symlink to a directory and when others can write
+    /// it, and taken when it is this user's alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_directory_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch =
+            std::env::temp_dir().join(format!("snarkrs-wasm-cache-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let made = scratch.join("made");
+        assert_eq!(private_dir(made.clone()), Some(made.clone()));
+        let link = scratch.join("link");
+        std::os::unix::fs::symlink(&made, &link).unwrap();
+        assert_eq!(private_dir(link), None);
+        let open = scratch.join("open");
+        std::fs::create_dir(&open).unwrap();
+        for mode in [0o770, 0o707, 0o777] {
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(private_dir(open.clone()), None, "{mode:o}");
+        }
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(private_dir(open.clone()), Some(open));
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 }
