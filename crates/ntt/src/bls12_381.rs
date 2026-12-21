@@ -339,7 +339,13 @@ impl CosetNtt {
                 v.swap(i, j);
             }
         }
-        self.tw.forward(fr_slice_as_raw_mut(v));
+        let v = fr_slice_as_raw_mut(v);
+        // The IFMA kernels' build leaves the tree's tables out.
+        #[cfg(target_arch = "x86_64")]
+        if self.ifma.is_some() {
+            return ifma::Ifma::forward(&self.tw.full[..n / 2]).ntt(v);
+        }
+        self.tw.forward(v);
     }
 }
 
