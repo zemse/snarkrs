@@ -508,9 +508,9 @@ What is left after the December 2026 audit:
 - `groth16 setup` ignores circom's custom-gate sections, as snarkjs does, and says so;
   `--strict` refuses such a circuit.
 - GPU results are checked by sampling: a ceremony's device products are compared with the
-  CPU at a few points, Metal and CUDA MSM partials are held to the curve and FFT blocks to
-  their sum, and a proof is caught by `prove`'s self-verify. For a ceremony file the
-  backstop is the next party's `powersoftau verify` or `zkey verify`.
+  CPU at a few points, Metal and CUDA MSM partials are held to the curve and group FFT
+  blocks to their sum, and a proof is caught by `prove`'s self-verify. For a ceremony file
+  the backstop is the next party's `powersoftau verify` or `zkey verify`.
 
 ## References
 

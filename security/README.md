@@ -139,11 +139,11 @@ Metal and CUDA and BN254 G1 on CUDA. wgpu-web-6 is metal-6's class on wgpu, info
 A second skeptic pass on 2026-12-22, against `b3814ff8`, read the fixes and re-ran the fix
 tests and proofs of concept of nine rows above: groth16-soundness-3,
 ceremony-phase2-setup-10, ceremony-phase1-2, arith-cpu-2, arith-cpu-7, metal-2 and
-cli-supply-chain-6 held at low with their fixes as stated; formats-inputs-6 went to info (a
-weak low at most), a circuit author's own misuse and not an attacker's input;
-ceremony-phase1-10 held at low with its fix incomplete, as its row says. It also noted that
-the Solidity fix covers only contracts snarkrs writes, as snarkjs' template still reads no
-`returndatasize`.
+cli-supply-chain-6 held at low with their status as their rows give it; formats-inputs-6
+went to info (a weak low at most), a circuit author's own misuse and not an attacker's
+input; ceremony-phase1-10 held at low with its fix incomplete, as its row says. It also
+noted that the Solidity fix covers only contracts snarkrs writes, as snarkjs' template
+still reads no `returndatasize`.
 
 Residual risks, plainly:
 
