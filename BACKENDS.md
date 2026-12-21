@@ -35,8 +35,13 @@ Metal runs the B-in-G2 MSM on the CPU, on its own rayon pool sized like the glob
 while the GPU runs the other four MSMs. Variable work always does; constant work does
 only when the key's finite G2 bases are at most 5/8 of the domain (a property of the key,
 not the witness), and the CPU side then uses the CPU constant-work MSM.
-`G16_METAL_G2_CPU=0` or `=1` forces the route. Retain or reload the original key
-to prepare another backend; `key()` is not a re-preparation contract.
+`G16_METAL_G2_CPU=0` or `=1` forces the route. A witness that repeats values changes
+the split, from a 2^17 domain up and never under constant work: the pool runs B in G2
+grouped by witness value and, where that leaves it time, A and B in G1 the same way, the
+GPU keeping the transforms, L and H. `G16_METAL_GROUP=0`, `=1` or `=2` forces none of
+that, B in G2 alone or all three. On BLS12-381 Metal groups the witness MSMs by value on
+the device and runs B in G2 on the CPU, grouped the same way. Retain or reload the
+original key to prepare another backend; `key()` is not a re-preparation contract.
 
 Variable work is the default. Constant work fixes scalar-dependent MSM sizing and
 removes zero/one fast paths, but does not make GPU occupancy, contention or all other
@@ -76,7 +81,9 @@ Metal compiler, NVRTC and the drivers emit was not read. See the
 
 The Metal BLS12-381 ceremony reads a few tuning variables. `G16_BLS_CER_BUDGET` (8192) is
 the G1 products a command buffer of the public kernels holds, a G2 product counting two:
-a beacon's key scale, the other multiplications and the group FFT's passes.
+a beacon's key scale, the other multiplications and the group FFT's passes. A piece of
+more products than that, up to eight budgets, is cut in time: every product of it in each
+command buffer, for a run of its windows.
 `G16_BLS_CER_SECRET_THREADS` (8192) is the threads a command buffer of the secret key
 scale holds, in either group. `G16_BLS_METAL_SECRET_PHASES_G1` and `_G2` (1 and 2) cut a
 secret ladder into that many dispatches, and `G16_BLS_METAL_SECRET_CPU_SHARE_G1` and
@@ -85,6 +92,21 @@ otherwise sets from its measured rates; `G16_BLS_METAL_CPU_SHARE_G1` and `_G2` d
 for a public call, a beacon's key scale or a batch of setup's slot sums.
 `G16_BLS_METAL_PROFILE` prints each call's time and, for a secret one, its stages on stderr. A contribution checks the next batch of points while the key scale runs
 on this one, on a side pool of up to four threads, so the device does not wait on it.
+`G16_BLS_METAL_MIN_POINTS` (256) is the fewest points or terms a call brings the device,
+and `G16_BLS_METAL_HOST_THREADS` (4) the threads of the device side's host work.
+
+On BLS12-381, `powersoftau prepare phase2` on Metal runs the four sections off one queue of
+blocks, the device and the pool each on the group it is better at by the two rates: the
+device takes G1 from the largest block of every section, the pool takes G2 from the
+smallest and the blocks under `G16_BLS_METAL_FFT_MIN_BLOCK` (1024), and out of its own
+group a side takes one of the other's only when it would be done with it before the other
+side is with all that is left there, by `G16_BLS_METAL_FFT_CPU_RATE_G1` and `_G2` (430 and
+1100, the pool's rate against the device's, permille). The blocks are held until all are
+done and written in the file's order, so the four sections' points are in RAM at once (593
+MB at power 17, 19 GB at 22): a file whose sections would not fit `G16_CEREMONY_MEM` that
+way, or one with a point outside the subgroup, goes a section after another, as every file
+does on the CPU and on CUDA. A pass on the device goes a piece of 2^16 G1 or 2^15 G2
+butterflies at a time, cut in time as above.
 
 On BN254 a contribution's key scale runs constant time on the CPU and on Metal; CUDA has
 no BN254 key scale. Metal's kernels (`cer_sec_mul_*`) are the CPU's BN254 ladder a thread,
