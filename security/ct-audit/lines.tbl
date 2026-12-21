@@ -162,8 +162,18 @@ crates/groth16/src/ct.rs:211-236 | public | Fe on the raw fields: BLS12-381's in
 crates/groth16/src/ct.rs:270-396 | public | Pt: to_affine_by's test for the identity, on a point the proof publishes
 crates/groth16/src/ct.rs:400-416 | position | invert_norms: the prefix and back-substitution loops by position
 crates/groth16/src/ct.rs:426-454 | position | recode: the digits and limbs by position; the top digit's debug_assert, compiled out
-crates/groth16/src/ct.rs:456-480 | scan | Pt::table, Pt::lookup: the table built by position, every entry read under a mask; a branch here picks an entry by the digit
-crates/groth16/src/ct.rs:487-514 | position | mul_sum: the digits by position, the first digit's skipped doublings, the scalars and tables by position
+crates/groth16/src/ct.rs:456-466 | public | Pt::table: the odd multiples of the point, from the point alone and by position; copies of a point through memcpy
+crates/groth16/src/ct.rs:467-473 | scan | Pt::lookup: every entry read under a mask; a branch here picks an entry by the digit
+crates/groth16/src/ct.rs:474 | public | Pt::lookup: select is called for every entry, then a fixed copy of a point through memcpy
+crates/groth16/src/ct.rs:475-477 | scan | Pt::lookup: the sign under a mask; a branch here follows the digit
+crates/groth16/src/ct.rs:478 | public | Pt::lookup: the result's fixed copy through memcpy
+crates/groth16/src/ct.rs:479-480 | scan | Pt::lookup: a branch here follows the digit
+crates/groth16/src/ct.rs:487-491 | position | mul_sum: the tables and recoded scalars by position
+crates/groth16/src/ct.rs:492-495 | public | mul_sum: the digit loop's count, the first digit's skipped doublings, copies of a point through memcpy
+crates/groth16/src/ct.rs:496-498 | position | mul_sum: the tables and digits by position
+crates/groth16/src/ct.rs:499 | public | mul_sum: the digit loop's back edge, copies of a point through memcpy
+crates/groth16/src/ct.rs:500-514 | position | mul_sum: the even scalars' fix under a mask, the wipes by position
+crates/groth16/src/ct.rs:0 | position | no source line: a digit read by its place in the recoded scalar
 
 # Field arithmetic and conversions: limbs and elements by position, no branch
 crates/field/src/bls12_381/raw.rs:272-286 | position | from_fq, to_fq
