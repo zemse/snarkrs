@@ -211,7 +211,8 @@ fn cache_key(engine: &Engine, wasm: &[u8]) -> String {
 
 /// `$G16_WASM_CACHE`, else `$XDG_CACHE_HOME/snarkrs-wasm`, else `$HOME/.cache/snarkrs-wasm`.
 /// `G16_WASM_CACHE=0` turns the cache off. `None` also when the directory cannot be made
-/// private to this user, since whoever can write to it can run code in this process.
+/// private to this user, since whoever can write to it can run code in this process, and
+/// always off unix, where nothing checks who owns the directory or its entries.
 fn cache_dir() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
     let dir = match std::env::var_os("G16_WASM_CACHE") {
@@ -227,8 +228,11 @@ fn cache_dir() -> Option<std::path::PathBuf> {
 }
 
 /// `dir`, made if it is missing, or `None` unless it is a directory of this user's that
-/// nobody else can write.
+/// nobody else can write. Always `None` off unix.
 fn private_dir(dir: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    if cfg!(not(unix)) {
+        return None;
+    }
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -269,10 +273,10 @@ fn open_cached(path: &std::path::Path) -> Option<std::fs::File> {
     (meta.is_file() && private(&meta) && meta.nlink() == 1).then_some(file)
 }
 
+/// Off unix nothing checks who wrote the entry, so none is trusted.
 #[cfg(not(unix))]
-fn open_cached(path: &std::path::Path) -> Option<std::fs::File> {
-    let file = std::fs::File::open(path).ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
+fn open_cached(_: &std::path::Path) -> Option<std::fs::File> {
+    None
 }
 
 /// Best effort: a cache that cannot be written costs the next run a compile, nothing more.
@@ -1037,6 +1041,32 @@ mod tests {
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).unwrap();
         assert_eq!(private_dir(open.clone()), Some(open));
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// Off unix no cache directory is taken and no entry is read back, not even this
+    /// build's own module under its own key.
+    #[cfg(not(unix))]
+    #[test]
+    fn off_unix_the_cache_is_never_used() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts");
+        let Ok(bytes) = std::fs::read(root.join("tiny_mul/circuit_js/circuit.wasm")) else {
+            eprintln!("SKIPPED: missing bench/artifacts");
+            return;
+        };
+        let cache =
+            std::env::temp_dir().join(format!("snarkrs-wasm-off-unix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(&cache).unwrap();
+        assert_eq!(private_dir(cache.clone()), None);
+        let engine = engine(false).unwrap();
+        let entry = cache.join(format!("{}.cwasm", cache_key(&engine, &bytes)));
+        std::fs::write(
+            &entry,
+            Module::new(&engine, &bytes).unwrap().serialize().unwrap(),
+        )
+        .unwrap();
+        assert!(open_cached(&entry).is_none());
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 
     /// What a hand-built circom-shaped module does differently from a good one.
