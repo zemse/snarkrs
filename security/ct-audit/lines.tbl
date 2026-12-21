@@ -155,8 +155,8 @@ crates/cuda/src/lib.rs:95-105 | public | buffer lengths
 # Groth16 blinders, crates/groth16/src
 crates/groth16/src/lib.rs:139-148 | public | BN254's fr_limbs_secret, fr_mul_secret: one product on the raw limbs each
 crates/groth16/src/lib.rs:167-178 | public | BLS12-381's fr_limbs_secret, fr_mul_secret: one product on the raw limbs each
-crates/groth16/src/prove.rs:367-396 | public | BlinderTerms::new and drop: the fixed arrays, the DIT guard
-crates/groth16/src/prove.rs:446-491 | public | assemble_from_terms: the clock, the fixed arrays, the DIT guard
+crates/groth16/src/prove.rs:372-400 | public | BlinderTerms::new and drop: the fixed arrays, the DIT guard
+crates/groth16/src/prove.rs:448-493 | public | assemble_from_terms: the clock, the fixed arrays, the DIT guard
 crates/groth16/src/ct.rs:55-71 | position | mask, select_limbs, zero_mask_limbs: the word loops; the mask through black_box; a branch here is a mask become control flow
 crates/groth16/src/ct.rs:211-236 | public | Fe on the raw fields: BLS12-381's inv_secret tests for zero, which a product of nonzero norms never is
 crates/groth16/src/ct.rs:270-396 | public | Pt: to_affine_by's test for the identity, on a point the proof publishes

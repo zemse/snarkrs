@@ -313,27 +313,22 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
     w.write_all(&challenge_hash)?;
     rh.update(challenge_hash);
 
-    // No `?` between the copies and their zeroing.
     let key = transcript::create_ptau_key_of::<C>(&mut rng, &challenge_hash);
-    let mut tau = *key.tau.prv_key.expose();
-    let mut alpha = *key.alpha.prv_key.expose();
-    let mut beta = *key.beta.prv_key.expose();
-    let mut sections = || -> Result<(), CeremonyError> {
+    {
+        // The sections borrow the private scalars where the key holds them.
+        let (tau, alpha, beta) = (
+            key.tau.prv_key.expose(),
+            key.alpha.prv_key.expose(),
+            key.beta.prv_key.expose(),
+        );
         let io = (&mut input, &mut w, &mut rh);
-        let one = C::ScalarField::ONE;
+        let one = &C::ScalarField::ONE;
         apply_key_section::<C, G1>(io.0, io.1, io.2, n * 2 - 1, one, tau, "tauG1", scale)?;
         apply_key_section::<C, G2>(io.0, io.1, io.2, n, one, tau, "tauG2", scale)?;
         apply_key_section::<C, G1>(io.0, io.1, io.2, n, alpha, tau, "alphaTauG1", scale)?;
         apply_key_section::<C, G1>(io.0, io.1, io.2, n, beta, tau, "betaTauG1", scale)?;
         apply_key_section::<C, G2>(io.0, io.1, io.2, 1, beta, tau, "betaG2", scale)?;
-        Ok(())
-    };
-    let result = sections();
-    // The copies of the private scalars go whether or not the sections were written.
-    for s in [&mut tau, &mut alpha, &mut beta] {
-        zeroize::Zeroize::zeroize(s);
     }
-    result?;
 
     let pubkey = transcript::write_ptau_pubkey_of::<C>(&key.pubkeys(), false);
     w.write_all(&pubkey)?;
@@ -348,22 +343,24 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
 }
 
 /// `applyKeyToChallengeSection` with `COMPRESSED` output (`mpc_applykey.js:55-77`): read
-/// uncompressed, scale point `i` by `first * inc^i`, write and hash compressed.
+/// uncompressed, scale point `i` by `first * inc^i`, write and hash compressed. The running
+/// power is held in a zeroizing box; `apply_key` still takes it and `inc` by value, so a
+/// copy of each sits in its frame, as in the compiler's spills.
 #[allow(clippy::too_many_arguments)]
 fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
     input: &mut File,
     w: &mut impl Write,
     h: &mut Blake2b512,
     n_points: usize,
-    first: C::ScalarField,
-    inc: C::ScalarField,
+    first: &C::ScalarField,
+    inc: &C::ScalarField,
     what: &str,
     scale: &C::KeyScale<'_>,
 ) -> Result<(), CeremonyError> {
     let chunk = stream_chunk(G::SG).min(n_points.max(1));
     let mut u = vec![0u8; chunk * G::SG];
     let mut c = vec![0u8; chunk * G::SCG];
-    let mut t = first;
+    let mut t = zeroize::Zeroizing::new(*first);
     let mut done = 0usize;
     while done < n_points {
         let n = (n_points - done).min(chunk);
@@ -373,7 +370,7 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
             .par_chunks_exact(G::SG)
             .map(G::decode_uncompressed)
             .collect::<Result<Vec<Affine<G::Config>>, _>>()?;
-        crate::secret::apply_key::<C, G>(scale, &mut points, t, inc, 0, what, done)?;
+        crate::secret::apply_key::<C, G>(scale, &mut points, *t, *inc, 0, what, done)?;
         let out = &mut c[..n * G::SCG];
         points
             .par_iter()
@@ -382,9 +379,8 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
         w.write_all(out)?;
         h.update(&*out);
         done += n;
-        t = C::secret_fr_mul(&t, &C::secret_fr_pow(&inc, n as u64));
+        *t = C::secret_fr_mul(&t, &C::secret_fr_pow(inc, n as u64));
     }
-    zeroize::Zeroize::zeroize(&mut t);
     Ok(())
 }
 

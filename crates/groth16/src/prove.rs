@@ -114,11 +114,11 @@ pub fn prove_from_rows<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::ran
     rng: &mut R,
     timings: &mut StageTimings,
 ) -> Result<ProofOf<C>, ProveError> {
-    let (mut r, mut s) = sample_blinders(rng)?;
-    let proof = blinded_with(circuit, witness, r, s, timings, |t| {
+    let mut b = Blinders::default();
+    sample_blinders(rng, &mut b)?;
+    let proof = blinded_with(circuit, witness, &b, timings, |t| {
         circuit.h_and_msms_from_rows(witness, a_rows, b_rows, t)
     });
-    wipe(&mut r, &mut s);
     let proof = proof?;
     self_verify(
         circuit,
@@ -138,10 +138,9 @@ pub fn prove_unchecked<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::ran
     rng: &mut R,
     timings: &mut StageTimings,
 ) -> Result<ProofOf<C>, ProveError> {
-    let (mut r, mut s) = sample_blinders(rng)?;
-    let proof = prove_blinded(circuit, witness, r, s, timings);
-    wipe(&mut r, &mut s);
-    proof
+    let mut b = Blinders::default();
+    sample_blinders(rng, &mut b)?;
+    prove_blinded(circuit, witness, &b, timings)
 }
 
 /// Stage 10. The whole zero-knowledge property rests on these two, which is why the bound is
@@ -152,24 +151,35 @@ pub fn prove_unchecked<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::ran
 /// gets through, and that is exactly what the tests here do. What this can catch is the
 /// broken case: a CSPRNG gives zero with probability 2^-254 a draw, and `r = s = 0` is an
 /// unblinded proof that still verifies, so no later check would see it.
+///
+/// Drawn into the caller's holder, which every later stage borrows.
 fn sample_blinders<F: PrimeField, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     rng: &mut R,
-) -> Result<(F, F), ProveError> {
-    let mut r = F::rand(rng);
-    let mut s = F::rand(rng);
-    if r.is_zero() || s.is_zero() {
-        wipe(&mut r, &mut s);
+    b: &mut Blinders<F>,
+) -> Result<(), ProveError> {
+    b.r = F::rand(rng);
+    b.s = F::rand(rng);
+    if b.r.is_zero() || b.s.is_zero() {
         return Err(ProveError::ZeroBlinder);
     }
-    Ok((r, s))
+    Ok(())
 }
 
-/// Zero the caller's `r` and `s` once the proof is assembled: with them, `A`, `B` and `C`
-/// give the witness's MSM outputs back. Best effort: the field elements are `Copy`, so the
-/// copies stage 10 and 11 took by value stay in frames this never sees.
-fn wipe<F: zeroize::Zeroize>(r: &mut F, s: &mut F) {
-    r.zeroize();
-    s.zeroize();
+/// Stage 10's `r` and `s`, zeroed when the holder drops: with them, `A`, `B` and `C` give
+/// the witness's MSM outputs back. Stages 10 and 11 take it by reference, so no frame
+/// holds a copy of either; what is left is the compiler's own spills and the registers and
+/// stack slots of the field products, which nothing here sees.
+#[derive(Default)]
+struct Blinders<F: zeroize::Zeroize> {
+    r: F,
+    s: F,
+}
+
+impl<F: zeroize::Zeroize> Drop for Blinders<F> {
+    fn drop(&mut self) {
+        self.r.zeroize();
+        self.s.zeroize();
+    }
 }
 
 /// Refuse to prove in a build that would take tens of minutes to do it.
@@ -206,18 +216,17 @@ pub fn prove_with_blinders<C: Groth16Curve>(
     s: C::ScalarField,
     timings: &mut StageTimings,
 ) -> Result<ProofOf<C>, ProveError> {
-    prove_blinded(circuit, witness, r, s, timings)
+    prove_blinded(circuit, witness, &Blinders { r, s }, timings)
 }
 
 /// Stages 0 to 11 with blinders already drawn. The one body behind both public entry points.
 fn prove_blinded<C: Groth16Curve>(
     circuit: &dyn PreparedCircuit<C>,
     witness: &[C::ScalarField],
-    r: C::ScalarField,
-    s: C::ScalarField,
+    b: &Blinders<C::ScalarField>,
     timings: &mut StageTimings,
 ) -> Result<ProofOf<C>, ProveError> {
-    blinded_with(circuit, witness, r, s, timings, |t| {
+    blinded_with(circuit, witness, b, timings, |t| {
         circuit.h_and_msms(witness, t)
     })
 }
@@ -227,8 +236,7 @@ fn prove_blinded<C: Groth16Curve>(
 fn blinded_with<C: Groth16Curve>(
     circuit: &dyn PreparedCircuit<C>,
     witness: &[C::ScalarField],
-    r: C::ScalarField,
-    s: C::ScalarField,
+    b: &Blinders<C::ScalarField>,
     timings: &mut StageTimings,
     stages: impl FnOnce(&mut StageTimings) -> Result<MsmOutputsOf<C>, ProveError>,
 ) -> Result<ProofOf<C>, ProveError> {
@@ -249,7 +257,7 @@ fn blinded_with<C: Groth16Curve>(
     // that are all blocked on a device, and the five MSMs inside each one have nowhere
     // left to schedule: `audit_metal_vs_cpu` deadlocked for two days at 0% CPU. The
     // caller's own thread is the only safe place for a blocking wait.
-    let (m, terms) = spawn_terms(circuit.key(), r, s, || stages(timings));
+    let (m, terms) = spawn_terms(circuit.key(), b, || stages(timings));
     let m = m?;
     Ok(assemble_from_terms(circuit.key(), &m, &terms, timings))
 }
@@ -272,7 +280,7 @@ pub fn prove_trace<C: Groth16Curve>(
     let (r, s) = crate::trace::blinders_of();
     let h = circuit.compute_h(witness, timings)?;
     let m = circuit.msms(witness, &h, timings)?;
-    let proof = assemble_with(circuit.key(), &m, r, s, timings);
+    let proof = assemble_with(circuit.key(), &m, &Blinders { r, s }, timings);
     // After the MSMs, not before: a readback inserted ahead of them is an extra submit in
     // the middle of the sequence being investigated, and one hypothesis for the iPhone is
     // that the sequence itself is what goes wrong. The MSMs only read that buffer, so
@@ -317,14 +325,13 @@ fn check_witness_shape<C: Curve>(
 /// thread and the cheap half goes to a thread of its own. See [`prove_blinded`] for
 /// why a rayon worker is the wrong place for the blocking half.
 #[cfg(not(target_family = "wasm"))]
-fn spawn_terms<C: Groth16Curve, T: Send>(
+fn spawn_terms<'a, C: Groth16Curve, T: Send>(
     pk: &ProvingKeyOf<C>,
-    r: C::ScalarField,
-    s: C::ScalarField,
+    b: &'a Blinders<C::ScalarField>,
     stages: impl FnOnce() -> T,
-) -> (T, BlinderTerms<C>) {
+) -> (T, BlinderTerms<'a, C>) {
     std::thread::scope(|sc| {
-        let terms = sc.spawn(|| BlinderTerms::new(pk, r, s));
+        let terms = sc.spawn(|| BlinderTerms::new(pk, b));
         let out = stages();
         (
             out,
@@ -339,43 +346,40 @@ fn spawn_terms<C: Groth16Curve, T: Send>(
 /// they were always computed. The browser prover does not reach this function at all: it
 /// drives the stages itself and calls [`assemble`].
 #[cfg(target_family = "wasm")]
-fn spawn_terms<C: Groth16Curve, T>(
+fn spawn_terms<'a, C: Groth16Curve, T>(
     pk: &ProvingKeyOf<C>,
-    r: C::ScalarField,
-    s: C::ScalarField,
+    b: &'a Blinders<C::ScalarField>,
     stages: impl FnOnce() -> T,
-) -> (T, BlinderTerms<C>) {
+) -> (T, BlinderTerms<'a, C>) {
     let out = stages();
-    (out, BlinderTerms::new(pk, r, s))
+    (out, BlinderTerms::new(pk, b))
 }
 
 /// The three stage 11 products that need only the key and the blinders.
 ///
 /// Split out of [`assemble_from_terms`] so [`prove_blinded`] can compute them while
 /// stages 0 to 9 are still running: nothing here touches the witness or an MSM output, and
-/// these three are about 75% of stage 11's scalar arithmetic. `r` and `s` travel with the
+/// these three are about 75% of stage 11's scalar arithmetic. The blinders travel with the
 /// products so the combination cannot be handed terms built from different blinders than
 /// the ones it goes on to multiply by.
-struct BlinderTerms<C: Groth16Curve> {
-    r: C::ScalarField,
-    s: C::ScalarField,
+struct BlinderTerms<'a, C: Groth16Curve> {
+    b: &'a Blinders<C::ScalarField>,
     delta_g1_r: Pt<C::G1Config>,
     delta_g1_rs: Pt<C::G1Config>,
     delta_g2_s: Pt<C::G2Config>,
 }
 
-impl<C: Groth16Curve> BlinderTerms<C> {
+impl<'a, C: Groth16Curve> BlinderTerms<'a, C> {
     /// The products go through the constant-time ladder of [`crate::ct`]: `r` alone
     /// unblinds `A` and `s` alone `B`, against the public key.
-    fn new(pk: &ProvingKeyOf<C>, r: C::ScalarField, s: C::ScalarField) -> Self {
+    fn new(pk: &ProvingKeyOf<C>, b: &'a Blinders<C::ScalarField>) -> Self {
         stage!("s11 blind terms (3 scalar multiplications)", {
             let _dit = snarkrs_msm::glv::secret::Dit::on();
-            let mut rs = C::fr_mul_secret(&r, &s);
-            let mut ks = [r, s, rs].map(|k| C::fr_limbs_secret(&k));
+            let mut rs = C::fr_mul_secret(&b.r, &b.s);
+            let mut ks = [&b.r, &b.s, &rs].map(C::fr_limbs_secret);
             let d1 = Pt::from_affine(&pk.delta_g1);
             let terms = Self {
-                r,
-                s,
+                b,
                 delta_g1_r: mul_sum([&d1], [&ks[0]]),
                 delta_g1_rs: mul_sum([&d1], [&ks[2]]),
                 delta_g2_s: mul_sum([&Pt::from_affine(&pk.delta_g2)], [&ks[1]]),
@@ -387,7 +391,7 @@ impl<C: Groth16Curve> BlinderTerms<C> {
     }
 }
 
-impl<C: Groth16Curve> Drop for BlinderTerms<C> {
+impl<C: Groth16Curve> Drop for BlinderTerms<'_, C> {
     fn drop(&mut self) {
         self.delta_g1_r.wipe();
         self.delta_g1_rs.wipe();
@@ -410,10 +414,9 @@ pub fn assemble<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::Cryp
     rng: &mut R,
     timings: &mut StageTimings,
 ) -> Result<ProofOf<C>, ProveError> {
-    let (mut r, mut s) = sample_blinders(rng)?;
-    let proof = assemble_with(pk, m, r, s, timings);
-    wipe(&mut r, &mut s);
-    Ok(proof)
+    let mut b = Blinders::default();
+    sample_blinders(rng, &mut b)?;
+    Ok(assemble_with(pk, m, &b, timings))
 }
 
 /// [`assemble`] with [`crate::trace::blinders`], for a trace: the proof it returns is one
@@ -424,18 +427,17 @@ pub fn assemble_trace<C: Groth16Curve>(
     timings: &mut StageTimings,
 ) -> ProofOf<C> {
     let (r, s) = crate::trace::blinders_of();
-    assemble_with(pk, m, r, s, timings)
+    assemble_with(pk, m, &Blinders { r, s }, timings)
 }
 
 fn assemble_with<C: Groth16Curve>(
     pk: &ProvingKeyOf<C>,
     m: &MsmOutputsOf<C>,
-    r: C::ScalarField,
-    s: C::ScalarField,
+    b: &Blinders<C::ScalarField>,
     timings: &mut StageTimings,
 ) -> ProofOf<C> {
     let start = Instant::now();
-    let terms = BlinderTerms::new(pk, r, s);
+    let terms = BlinderTerms::new(pk, b);
     timings.assemble_us += start.elapsed().as_micros() as u64;
     assemble_from_terms(pk, m, &terms, timings)
 }
@@ -446,7 +448,7 @@ fn assemble_with<C: Groth16Curve>(
 fn assemble_from_terms<C: Groth16Curve>(
     pk: &ProvingKeyOf<C>,
     m: &MsmOutputsOf<C>,
-    terms: &BlinderTerms<C>,
+    terms: &BlinderTerms<'_, C>,
     timings: &mut StageTimings,
 ) -> ProofOf<C> {
     let start = Instant::now();
@@ -467,7 +469,7 @@ fn assemble_from_terms<C: Groth16Curve>(
         let pi_b = Pt::<C::G2Config>::from_jacobian(&m.b_g2)
             .add(&Pt::from_affine(&pk.beta_g2), b3_2)
             .add(&terms.delta_g2_s, b3_2);
-        let mut ks = [terms.s, terms.r].map(|k| C::fr_limbs_secret(&k));
+        let mut ks = [&terms.b.s, &terms.b.r].map(C::fr_limbs_secret);
         let mut cross = mul_sum([&a0, &b0], [&ks[0], &ks[1]]);
         zeroize::Zeroize::zeroize(&mut ks);
         let pi_c = g1(&m.l_g1)
@@ -846,7 +848,7 @@ mod tests {
                 }
                 _ => {}
             }
-            let got = assemble_with(&pk, &m, r, s, &mut StageTimings::default());
+            let got = assemble_with(&pk, &m, &Blinders { r, s }, &mut StageTimings::default());
             assert_eq!(got, ark(&m, r, s), "{} case {case}", C::ID);
         }
     }
@@ -875,8 +877,9 @@ mod tests {
             h_g1: g1(&mut rng),
         };
         let time = |r, s| {
+            let b = Blinders { r, s };
             let start = std::time::Instant::now();
-            std::hint::black_box(assemble_with(&pk, &m, r, s, &mut StageTimings::default()));
+            std::hint::black_box(assemble_with(&pk, &m, &b, &mut StageTimings::default()));
             start.elapsed().as_nanos()
         };
         let (mut small, mut random) = (Vec::new(), Vec::new());
@@ -925,7 +928,8 @@ mod tests {
             C::ScalarField::rand(&mut rng),
             C::ScalarField::rand(&mut rng),
         );
-        let terms = BlinderTerms::new(&pk, r, s);
+        let b = Blinders { r, s };
+        let terms = BlinderTerms::new(&pk, &b);
         let time = |f: &mut dyn FnMut()| {
             let start = std::time::Instant::now();
             f();
@@ -934,7 +938,7 @@ mod tests {
         let mut t: [Vec<u128>; 4] = Default::default();
         for _ in 0..41 {
             t[0].push(time(&mut || {
-                std::hint::black_box(BlinderTerms::new(&pk, r, s));
+                std::hint::black_box(BlinderTerms::new(&pk, &b));
             }));
             t[1].push(time(&mut || {
                 let mut timings = StageTimings::default();
@@ -967,6 +971,33 @@ mod tests {
     fn stage_11_costs_what_arks_products_did() {
         stage_11_cost_is_arks::<ark_bn254::Bn254>();
         stage_11_cost_is_arks::<snarkrs_field::bls12_381::Bls12_381>();
+    }
+
+    /// The holder stages 10 and 11 borrow zeroes `r` and `s` where they are when it
+    /// drops, and so do the terms built from them.
+    #[test]
+    fn blinders_and_their_terms_are_zeroed_on_drop() {
+        use std::mem::MaybeUninit;
+        let mut rng = StdRng::seed_from_u64(6);
+        let pk = blinding_key::<ark_bn254::Bn254>(&mut rng);
+        let mut b = MaybeUninit::new(Blinders::<Fr>::default());
+        // SAFETY: initialised just above; dropped in place once, and read after only as the
+        // plain limbs `Fr` is, which a drop that zeroes leaves valid.
+        unsafe {
+            sample_blinders(&mut rng, b.assume_init_mut()).unwrap();
+            let mut terms = MaybeUninit::new(BlinderTerms::new(&pk, b.assume_init_ref()));
+            assert!(!terms.assume_init_ref().delta_g1_r.z.is_zero());
+            std::ptr::drop_in_place(terms.as_mut_ptr());
+            let t = terms.assume_init_ref();
+            for p in [&t.delta_g1_r, &t.delta_g1_rs] {
+                assert!(p.x.is_zero() && p.y.is_zero() && p.z.is_zero());
+            }
+            assert!(t.delta_g2_s.z.is_zero());
+            assert!(!b.assume_init_ref().r.is_zero());
+            std::ptr::drop_in_place(b.as_mut_ptr());
+            let b = b.assume_init_ref();
+            assert!(b.r.is_zero() && b.s.is_zero());
+        }
     }
 
     #[test]
