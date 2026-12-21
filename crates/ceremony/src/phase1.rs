@@ -971,6 +971,29 @@ fn failed(what: impl Into<String>) -> CeremonyError {
     CeremonyError::Verification(what.into())
 }
 
+/// Refuse `points`, elements `at..` of section `id`, unless every one is on the curve and
+/// in the order-r subgroup ([`Group::first_unsafe`]). The random combinations below do not
+/// prove it: a pairing is blind to a part of order prime to r, and a 32-bit scalar sends
+/// BLS12-381's order-3 torsion to zero a third of the time.
+fn check_points<C: CeremonyCurve, G: Group<C>>(
+    points: &[Affine<G::Config>],
+    id: u32,
+    at: usize,
+) -> Result<(), CeremonyError> {
+    match G::first_unsafe(points) {
+        None => Ok(()),
+        Some(i) => Err(outside::<C, G>(id, at + i)),
+    }
+}
+
+/// [`check_points`]' refusal of element `at` of section `id`.
+fn outside<C: CeremonyCurve, G: Group<C>>(id: u32, at: usize) -> CeremonyError {
+    failed(format!(
+        "section {id}: {} point {at} is not on the curve or not in the prime-order subgroup",
+        G::NAME
+    ))
+}
+
 /// The RNG a beacon record's own parameters seed (`powersoftau_verify.js:31`): its
 /// `2^numIterationsExp` rounds of SHA-256 are the whole cost of checking a beacon, and
 /// they need nothing from the rest of the chain.
@@ -1114,6 +1137,7 @@ fn verify_powers<C: CeremonyCurve, G: Group<C>>(
     while done < n_points {
         let n = (n_points - done).min(VERIFY_CHUNK);
         let bases = file.points::<G>(id, done, n)?;
+        check_points::<C, G>(&bases, id, done)?;
 
         let u_out = &mut u[..n * G::SG];
         bases
@@ -1258,7 +1282,10 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
                                 G::decode_lem(b)
                             })?;
                         drop(bytes);
-                        transformed += G::msm(msm, &bases, s)?;
+                        if let Some(i) = G::first_unsafe(&bases) {
+                            return Err(outside::<C, G>(lagrange_section, n - 1 + runs.element(i)));
+                        }
+                        transformed += G::msm_in_subgroup(msm, &bases, s)?;
                         drop(bases);
                         spill::release_freed();
                         Ok(())
@@ -1268,7 +1295,7 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
             }
             _ => {
                 let scalars = draw(0, n);
-                let raw = chunked_msm::<C, G>(file, tau_section, 0, raw_len, &scalars, msm)?;
+                let raw = chunked_msm::<C, G>(file, tau_section, 0, raw_len, &scalars, msm, false)?;
 
                 // `Fr.fft` over the same random vector. snarkjs re-seeds the RNG to rebuild
                 // it rather than keeping it, which is why the zero at the top of the padded
@@ -1280,7 +1307,7 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
                 let section = lagrange_section;
                 (
                     raw,
-                    chunked_msm::<C, G>(file, section, n - 1, n, &scalars, msm)?,
+                    chunked_msm::<C, G>(file, section, n - 1, n, &scalars, msm, true)?,
                 )
             }
         };
@@ -1308,7 +1335,8 @@ const LAGRANGE_CHUNK: usize = 1 << 20;
 
 /// `sum_i P_i scalars[i]` over the `len` points of section `id` from element `offset`, a
 /// multiexp of [`LAGRANGE_CHUNK`] points at a time. Scalars past `len` are left out, which
-/// is the padded block's zero.
+/// is the padded block's zero. `check` puts each chunk through [`check_points`] first,
+/// which a raw section [`verify_powers`] has already been through does not need.
 fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
     file: &PtauOf<C>,
     id: u32,
@@ -1316,19 +1344,28 @@ fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
     len: usize,
     scalars: &[C::ScalarField],
     msm: &C::Msm<'_>,
+    check: bool,
 ) -> Result<Projective<G::Config>, CeremonyError> {
     let mut sum = Projective::<G::Config>::zero();
     for start in (0..len).step_by(LAGRANGE_CHUNK) {
         let m = LAGRANGE_CHUNK.min(len - start);
         let bases = file.points::<G>(id, offset + start, m)?;
-        sum += G::msm(msm, &bases, &scalars[start..start + m])?;
+        let scalars = &scalars[start..start + m];
+        sum += if check {
+            check_points::<C, G>(&bases, id, offset + start)?;
+            G::msm_in_subgroup(msm, &bases, scalars)?
+        } else {
+            G::msm(msm, &bases, scalars)?
+        };
     }
     Ok(sum)
 }
 
 /// `powersoftau verify`: walk the contribution chain, check each key's same-ratio pairs
 /// against the recomputed `g2_sp`, check the stored generators at the head of each
-/// section, and recompute the final next-challenge hash.
+/// section, and recompute the final next-challenge hash. Every point of sections 2 to 5
+/// and 12 to 15 is checked on the curve and in the order-r subgroup as it is read, which
+/// snarkjs does not do.
 ///
 /// Three long serial jobs run side by side: the first challenge hash, about 103 GB of
 /// BLAKE2b at `ceremonyPower` 28; each beacon's `2^numIterationsExp` rounds of SHA-256,
