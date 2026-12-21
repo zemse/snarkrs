@@ -162,18 +162,17 @@ impl Split {
         }
     }
 
-    /// `x *= lo[l] * hi[h]` over piece `h`. `hi[0]` is one.
+    /// `hi[h]`, leaf `h`'s own factor, for [`dif_leaf`] to carry; none where it is one.
     #[inline]
-    fn scale(&self, piece: &mut [RawFr], h: usize) {
-        if h == 0 {
-            for (x, s) in piece.iter_mut().zip(&self.lo) {
-                *x = x.mul(*s);
-            }
-            return;
-        }
-        let c = self.hi[h];
+    fn factor(&self, h: usize) -> Option<RawFr> {
+        (h != 0).then(|| self.hi[h])
+    }
+
+    /// `x *= lo[l]` over a leaf.
+    #[inline]
+    fn scale(&self, piece: &mut [RawFr]) {
         for (x, s) in piece.iter_mut().zip(&self.lo) {
-            *x = x.mul(*s).mul(c);
+            *x = x.mul(*s);
         }
     }
 }
@@ -300,8 +299,8 @@ impl CosetNtt {
         }
         let t = self.tw.table(self.tw.leaf);
         self.tw.node::<true, true, _>(v, 0, &|piece, h| {
-            dif_leaf(piece, t);
-            self.coset.scale(piece, h);
+            dif_leaf(piece, t, self.coset.factor(h));
+            self.coset.scale(piece);
             dit_leaf(piece, t);
         });
     }
@@ -320,8 +319,8 @@ impl CosetNtt {
         }
         let t = self.tw.table(self.tw.leaf);
         self.tw.node::<true, false, _>(v, 0, &|piece, h| {
-            dif_leaf(piece, t);
-            self.back.scale(piece, h);
+            dif_leaf(piece, t, self.back.factor(h));
+            self.back.scale(piece);
         });
     }
 
@@ -496,42 +495,82 @@ fn dit_pass(piece: &mut [RawFr], t: &[RawFr], len: usize) {
 }
 
 /// The inverse decimation-in-frequency passes of a leaf, span `piece.len()` down to 2, on
-/// `t`, the table of the transform of its size read mirrored as [`quad_dif`] reads one. The
-/// spans 8, 4 and 2 go as one kernel over every aligned run of eight: their twiddles are
-/// the eighth roots, so seven of the twelve multiplies the three passes would spend on a
-/// run are by one and are not done.
-fn dif_leaf(piece: &mut [RawFr], t: &[RawFr]) {
+/// `t`, the table of the transform of its size read mirrored as [`quad_dif`] reads one, and
+/// every element times `factor`. The spans 8, 4 and 2 go as one kernel over every aligned
+/// run of eight ([`dif_tail`]).
+///
+/// The factor rides the multiplies the passes spend anyway. A pass multiplies the upper half
+/// of each block by a twiddle, so the pass of span 16 takes its eight twiddles times the
+/// factor and leaves the upper run of every sixteen scaled; the lower run's kernel takes
+/// its three twiddles times the factor and multiplies the five values that meet none.
+/// 5 multiplies a sixteen where a pass over the leaf spends 16.
+fn dif_leaf(piece: &mut [RawFr], t: &[RawFr], factor: Option<RawFr>) {
     let m = piece.len();
     let mut len = m;
-    while len > 8 || (m < 8 && len >= 2) {
+    while len > 16 || (m < 16 && len >= 2) {
         dif_pass(piece, t, len);
         len /= 2;
     }
-    if m < 8 {
+    if m < 16 {
+        debug_assert!(factor.is_none(), "a domain of one leaf has no leaf factor");
         return;
     }
-    let (w1, w2, w3) = (t[3 * m / 8], t[m / 4], t[m / 8]);
-    for c in piece.as_chunks_mut::<8>().0 {
-        let x = *c;
-        let (u0, u4) = (x[0].add(x[4]), x[0].sub(x[4]));
-        let (u1, u5) = (x[1].add(x[5]), x[5].sub(x[1]).mul(w1));
-        let (u2, u6) = (x[2].add(x[6]), x[6].sub(x[2]).mul(w2));
-        let (u3, u7) = (x[3].add(x[7]), x[7].sub(x[3]).mul(w3));
-        let (v0, v2) = (u0.add(u2), u0.sub(u2));
-        let (v1, v3) = (u1.add(u3), u3.sub(u1).mul(w2));
-        let (v4, v6) = (u4.add(u6), u4.sub(u6));
-        let (v5, v7) = (u5.add(u7), u7.sub(u5).mul(w2));
-        *c = [
-            v0.add(v1),
-            v0.sub(v1),
-            v2.add(v3),
-            v2.sub(v3),
-            v4.add(v5),
-            v4.sub(v5),
-            v6.add(v7),
-            v6.sub(v7),
-        ];
+    let w = [t[3 * m / 8], t[m / 4], t[m / 8]];
+    let Some(c) = factor else {
+        for run in piece.as_chunks_mut::<16>().0 {
+            let (lo, hi) = run.split_at_mut(8);
+            for (j, (a, b)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
+                let (x, y) = (*a, *b);
+                *a = x.add(y);
+                *b = y.sub(x).mul(t[m / 2 - j * (m / 16)]);
+            }
+            dif_tail(lo, w, w[1], None);
+            dif_tail(hi, w, w[1], None);
+        }
+        return;
+    };
+    let wide: [RawFr; 8] = std::array::from_fn(|j| t[m / 2 - j * (m / 16)].mul(c));
+    let scaled = w.map(|x| x.mul(c));
+    for run in piece.as_chunks_mut::<16>().0 {
+        let (lo, hi) = run.split_at_mut(8);
+        for ((a, b), w) in lo.iter_mut().zip(hi.iter_mut()).zip(&wide) {
+            let (x, y) = (*a, *b);
+            *a = x.add(y);
+            *b = y.sub(x).mul(*w);
+        }
+        dif_tail(lo, scaled, w[1], Some(c));
+        dif_tail(hi, w, w[1], None);
     }
+}
+
+/// The inverse passes of span 8, 4 and 2 over one run of eight. Their twiddles are the
+/// eighth roots, mirrored, `w` for the first pass and `w2` for the second, so seven of the
+/// twelve multiplies the three passes would spend are by one and are not done. With `w`
+/// times a factor and the factor as `c`, the run comes out times the factor.
+#[inline(always)]
+fn dif_tail(run: &mut [RawFr], w: [RawFr; 3], w2: RawFr, c: Option<RawFr>) {
+    let x: &mut [RawFr; 8] = run.try_into().expect("a run of eight");
+    let (mut u0, mut u4) = (x[0].add(x[4]), x[0].sub(x[4]));
+    let (mut u1, u5) = (x[1].add(x[5]), x[5].sub(x[1]).mul(w[0]));
+    let (mut u2, u6) = (x[2].add(x[6]), x[6].sub(x[2]).mul(w[1]));
+    let (mut u3, u7) = (x[3].add(x[7]), x[7].sub(x[3]).mul(w[2]));
+    if let Some(c) = c {
+        (u0, u1, u2, u3, u4) = (u0.mul(c), u1.mul(c), u2.mul(c), u3.mul(c), u4.mul(c));
+    }
+    let (v0, v2) = (u0.add(u2), u0.sub(u2));
+    let (v1, v3) = (u1.add(u3), u3.sub(u1).mul(w2));
+    let (v4, v6) = (u4.add(u6), u4.sub(u6));
+    let (v5, v7) = (u5.add(u7), u7.sub(u5).mul(w2));
+    *x = [
+        v0.add(v1),
+        v0.sub(v1),
+        v2.add(v3),
+        v2.sub(v3),
+        v4.add(v5),
+        v4.sub(v5),
+        v6.add(v7),
+        v6.sub(v7),
+    ];
 }
 
 /// The decimation-in-time passes of a leaf, span 2 up to `piece.len()`: [`dif_leaf`]'s

@@ -130,6 +130,14 @@ impl CosetTable {
             *x = raw(x).mul(raw(s)).mul(c).to_fr();
         }
     }
+
+    /// `x *= lo[l]` over a block, for one whose `hi[h]` [`block_dif_scaled`] has carried.
+    #[inline]
+    fn scale_lo(&self, block: &mut [Fr]) {
+        for (x, s) in block.iter_mut().zip(&self.lo) {
+            mul_assign(x, s);
+        }
+    }
 }
 
 /// Multi-threaded CPU NTT, and the only slice-shaped transform in the workspace. The GPU
@@ -580,8 +588,12 @@ impl CpuNtt {
         a.par_chunks_mut(CACHE_BLOCK)
             .enumerate()
             .for_each(|(h, block)| {
-                block_dif::<true>(block, &local);
-                table.scale(block, h);
+                if h == 0 {
+                    block_dif::<true>(block, &local);
+                } else {
+                    block_dif_scaled(block, &local, raw(&table.hi[h]));
+                }
+                table.scale_lo(block);
                 block_dit::<false>(block, &local);
             });
         self.dit_outer_passes::<false>(a, &twiddles, CACHE_BLOCK);
@@ -854,6 +866,34 @@ fn block_dif<const INV: bool>(block: &mut [Fr], local: &[Fr]) {
     dif_tail::<INV>(block, local, CACHE_BLOCK / 8);
 }
 
+/// The inverse [`block_dif`] with every element times `c`, the block's own coset factor,
+/// which rides the multiplies the passes spend anyway. A pass multiplies the upper half of
+/// each of its blocks by a twiddle, so the pass at `half = 8` takes its eight twiddles
+/// times `c` and leaves the upper run of every sixteen scaled; the lower run's
+/// [`dif_tail_run`] takes its three twiddles times `c` and multiplies the five values that
+/// meet none. 5 multiplies a sixteen where a pass over the block spends 16.
+fn block_dif_scaled(block: &mut [Fr], local: &[Fr], c: RawFr) {
+    let mut h = CACHE_BLOCK / 2;
+    while h >= 16 {
+        serial_pass::<true, true>(block, h, local, CACHE_BLOCK / (2 * h));
+        h >>= 1;
+    }
+    let s8 = CACHE_BLOCK / 8;
+    let wide: [RawFr; 8] = std::array::from_fn(|j| tw::<true>(local, j * (s8 / 2)).mul(c));
+    let w = [1, 2, 3].map(|j| tw::<true>(local, j * s8));
+    let scaled = w.map(|x| x.mul(c));
+    for run in block.as_chunks_mut::<16>().0 {
+        let (lo, hi) = run.as_mut_slice().split_at_mut(8);
+        for ((x, y), w) in lo.iter_mut().zip(hi.iter_mut()).zip(&wide) {
+            let (a, b) = (raw(x), raw(y));
+            *x = a.add(b).to_fr();
+            *y = sub::<true>(a, b).mul(*w).to_fr();
+        }
+        dif_tail_run::<true>(lo, scaled, w[1], Some(c));
+        dif_tail_run::<true>(hi, w, w[1], None);
+    }
+}
+
 /// The DIT passes at `half` 1, 2 and 4 over every aligned run of eight, as one radix-8
 /// kernel. Their twiddles are the eighth roots `w^j = twiddles[j * s8]`, `w^0 = 1`, so of
 /// the twelve multiplies the three passes spend on a run, seven are by one and are
@@ -892,30 +932,37 @@ fn dit_head<const INV: bool>(a: &mut [Fr], twiddles: &[Fr], s8: usize) {
 /// The DIF passes at `half` 4, 2 and 1, the mirror of [`dit_head`].
 #[inline]
 fn dif_tail<const INV: bool>(a: &mut [Fr], twiddles: &[Fr], s8: usize) {
-    let (w1, w2, w3) = (
-        tw::<INV>(twiddles, s8),
-        tw::<INV>(twiddles, 2 * s8),
-        tw::<INV>(twiddles, 3 * s8),
-    );
+    let w = [1, 2, 3].map(|j| tw::<INV>(twiddles, j * s8));
     for c in a.as_chunks_mut::<8>().0 {
-        let x: [RawFr; 8] = std::array::from_fn(|i| raw(&c[i]));
-        let (u0, u4) = (x[0].add(x[4]), x[0].sub(x[4]));
-        let (u1, u5) = (x[1].add(x[5]), sub::<INV>(x[1], x[5]).mul(w1));
-        let (u2, u6) = (x[2].add(x[6]), sub::<INV>(x[2], x[6]).mul(w2));
-        let (u3, u7) = (x[3].add(x[7]), sub::<INV>(x[3], x[7]).mul(w3));
-        let (v0, v2) = (u0.add(u2), u0.sub(u2));
-        let (v1, v3) = (u1.add(u3), sub::<INV>(u1, u3).mul(w2));
-        let (v4, v6) = (u4.add(u6), u4.sub(u6));
-        let (v5, v7) = (u5.add(u7), sub::<INV>(u5, u7).mul(w2));
-        c[0] = v0.add(v1).to_fr();
-        c[1] = v0.sub(v1).to_fr();
-        c[2] = v2.add(v3).to_fr();
-        c[3] = v2.sub(v3).to_fr();
-        c[4] = v4.add(v5).to_fr();
-        c[5] = v4.sub(v5).to_fr();
-        c[6] = v6.add(v7).to_fr();
-        c[7] = v6.sub(v7).to_fr();
+        dif_tail_run::<INV>(c, w, w[1], None);
     }
+}
+
+/// [`dif_tail`] over one run of eight, `w` the first pass's twiddles and `w2` the second's.
+/// With `w` times a factor and the factor as `k`, the run comes out times the factor.
+#[inline(always)]
+fn dif_tail_run<const INV: bool>(run: &mut [Fr], w: [RawFr; 3], w2: RawFr, k: Option<RawFr>) {
+    let c: &mut [Fr; 8] = run.try_into().expect("a run of eight");
+    let x: [RawFr; 8] = std::array::from_fn(|i| raw(&c[i]));
+    let (mut u0, mut u4) = (x[0].add(x[4]), x[0].sub(x[4]));
+    let (mut u1, u5) = (x[1].add(x[5]), sub::<INV>(x[1], x[5]).mul(w[0]));
+    let (mut u2, u6) = (x[2].add(x[6]), sub::<INV>(x[2], x[6]).mul(w[1]));
+    let (mut u3, u7) = (x[3].add(x[7]), sub::<INV>(x[3], x[7]).mul(w[2]));
+    if let Some(k) = k {
+        (u0, u1, u2, u3, u4) = (u0.mul(k), u1.mul(k), u2.mul(k), u3.mul(k), u4.mul(k));
+    }
+    let (v0, v2) = (u0.add(u2), u0.sub(u2));
+    let (v1, v3) = (u1.add(u3), sub::<INV>(u1, u3).mul(w2));
+    let (v4, v6) = (u4.add(u6), u4.sub(u6));
+    let (v5, v7) = (u5.add(u7), sub::<INV>(u5, u7).mul(w2));
+    c[0] = v0.add(v1).to_fr();
+    c[1] = v0.sub(v1).to_fr();
+    c[2] = v2.add(v3).to_fr();
+    c[3] = v2.sub(v3).to_fr();
+    c[4] = v4.add(v5).to_fr();
+    c[5] = v4.sub(v5).to_fr();
+    c[6] = v6.add(v7).to_fr();
+    c[7] = v6.sub(v7).to_fr();
 }
 
 fn serial_pass<const DIF: bool, const INV: bool>(
@@ -1565,24 +1612,33 @@ mod tests {
 
     #[test]
     fn the_fused_pipeline_matches_its_three_stages() {
-        // Sizes on both sides of CACHE_BLOCK, so the fall-through composition and the
-        // fused middle are both exercised, plus the fused path at more than one depth
-        // of outer passes.
+        // Every size to 2^20: both sides of CACHE_BLOCK, so the fall-through composition
+        // and the fused middle are both exercised, the fused path at every depth of outer
+        // passes, and the block factor [`block_dif_scaled`] carries against the stage
+        // that multiplies by it. Edge vectors too, all zero and all `r - 1`.
         let ntt = CpuNtt::new();
-        for log in [4u32, 10, 11, 12, 14, 15] {
+        for log in 0..=20u32 {
             let n = 1usize << log;
             let d = domain(n);
             let shift = domain(2 * n).group_gen();
-            let x = sample(n, 0xF05E + log as u64);
+            let inputs = [
+                sample(n, 0xF05E + log as u64),
+                vec![Fr::ZERO; n],
+                vec![-Fr::ONE; n],
+            ];
+            for (which, x) in inputs.into_iter().enumerate() {
+                if log > 12 && which > 0 && log % 4 != 0 {
+                    continue;
+                }
+                let mut want = x.clone();
+                ntt.intt_to_bitrev(&d, &mut want);
+                ntt.coset_scale_bitrev(&d, &mut want, shift);
+                ntt.ntt_from_bitrev(&d, &mut want);
 
-            let mut want = x.clone();
-            ntt.intt_to_bitrev(&d, &mut want);
-            ntt.coset_scale_bitrev(&d, &mut want, shift);
-            ntt.ntt_from_bitrev(&d, &mut want);
-
-            let mut got = x.clone();
-            ntt.intt_coset_ntt(&d, &mut got, shift);
-            assert_eq!(got, want, "n = {n}");
+                let mut got = x;
+                ntt.intt_coset_ntt(&d, &mut got, shift);
+                assert!(got == want, "n = {n}, input {which}");
+            }
         }
     }
 
