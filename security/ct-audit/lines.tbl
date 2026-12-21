@@ -143,7 +143,7 @@ crates/msm/src/glv/secret/device.rs:77-106 | documented | normalize: Z of zero i
 crates/metal/src/ceremony/secret.rs:40-918 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results
 crates/metal/src/enc.rs:30-41 | public | dispatch_1d: the thread count against the pipeline's width
 crates/gpu-layout/src/lib.rs:462-474 | documented | Reduced::reduced on BN254: a device coordinate against q, most significant limb first
-crates/metal/src/ceremony.rs:470-491 | public | MetalKeyScale's apply_secret_key_g1, apply_secret_key_g2: the group, a device error
+crates/metal/src/ceremony.rs:489-510 | public | MetalKeyScale's apply_secret_key_g1, apply_secret_key_g2: the group, a device error
 crates/cuda/src/bls12_381/ceremony/secret.rs:50-320 | public | counts, dispatch shape, device errors, three spot checks on results
 crates/cuda/src/bls12_381/ceremony.rs:260-290 | public | the device lock, device errors
 crates/cuda/src/bls12_381/backend.rs:100-120 | public | the compiled unit, once

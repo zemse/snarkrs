@@ -126,6 +126,12 @@ device on every block from the crossover. A batch of a pass on the device is
 `G16_METAL_FFT_BUDGET_G1` and `_G2` threads wide (131072 and 32768) and is cut in time into
 command buffers of `G16_METAL_FFT_CUT_MS` (20) of ladders.
 
+A beacon's key scale on BN254, phase 1's and a zkey's, shares a call's points the same way
+and without a clock: the pool's ladders take batches from the front and four threads take
+pieces of 24,576 G1 or 6,144 G2 points from the back for the device, half of what is left
+at most. `G16_METAL_KEY_WHOLE=1` sends a call whole to the device, and
+`G16_METAL_KEY_PROFILE` prints each call's split and time on stderr.
+
 ## failure policies
 
 Checked `prove` verifies its proof before returning it. Backend-internal submission

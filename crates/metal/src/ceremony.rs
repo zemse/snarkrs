@@ -37,6 +37,7 @@ use crate::msm::{MetalMsm, PackedXyzzG1, PackedXyzzG2};
 use crate::mtl::{self, Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device};
 
 pub mod secret;
+mod shared;
 pub use secret::SecretDispatch;
 
 /// The name every error and every `name()` on this side reports, and the spelling
@@ -354,6 +355,11 @@ impl GroupFft for MetalGroupFft {
 pub struct MetalKeyScale {
     kernels: CeremonyKernels,
     min_points: usize,
+    /// Whether a public call goes whole to the device, where the shipped engine shares
+    /// it with the pool's ladders ([`shared`]).
+    whole: bool,
+    /// The threads a piece of a shared call does its host work on.
+    host: OnceLock<rayon::ThreadPool>,
     /// The crossover of a secret call, and the CPU's permille of one when it is fixed
     /// ([`secret`]).
     secret_min_points: usize,
@@ -399,6 +405,8 @@ impl MetalKeyScale {
         Self {
             kernels,
             min_points: env_usize("G16_METAL_KEY_MIN", KEY_MIN_POINTS),
+            whole: env_usize("G16_METAL_KEY_WHOLE", 0) != 0,
+            host: OnceLock::new(),
             secret_min_points: env_usize("G16_METAL_SECRET_MIN", secret::MIN_POINTS),
             secret_cpu_share: None,
         }
@@ -418,9 +426,12 @@ impl MetalKeyScale {
     }
 
     /// The crossover, for a sweep and for the tests that need every call on the device
-    /// however short it is. Zero and one both mean "everything".
+    /// however short it is. Zero and one both mean "everything". A call from the
+    /// crossover up then goes whole to the device, as `G16_METAL_KEY_WHOLE=1` sends it,
+    /// and none of it to the pool.
     pub fn with_min_points(mut self, n: usize) -> Self {
         self.min_points = n;
+        self.whole = true;
         self
     }
 
@@ -451,9 +462,13 @@ impl KeyScale for MetalKeyScale {
             apply_key_on_host(points, first, inc);
             return Ok(());
         }
-        self.kernels
-            .apply_key_g1(points, first, inc)
-            .map_err(|e| AccelError::device(BACKEND, "batch apply key over G1", e.to_string()))
+        let ran = if self.whole {
+            self.kernels.apply_key_g1(points, first, inc)
+        } else {
+            self.apply_key_beside::<CerG1>(points, first, inc)
+                .map(|_| ())
+        };
+        ran.map_err(|e| AccelError::device(BACKEND, "batch apply key over G1", e.to_string()))
     }
 
     fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
@@ -461,9 +476,13 @@ impl KeyScale for MetalKeyScale {
             apply_key_on_host(points, first, inc);
             return Ok(());
         }
-        self.kernels
-            .apply_key_g2(points, first, inc)
-            .map_err(|e| AccelError::device(BACKEND, "batch apply key over G2", e.to_string()))
+        let ran = if self.whole {
+            self.kernels.apply_key_g2(points, first, inc)
+        } else {
+            self.apply_key_beside::<CerG2>(points, first, inc)
+                .map(|_| ())
+        };
+        ran.map_err(|e| AccelError::device(BACKEND, "batch apply key over G2", e.to_string()))
     }
 
     /// The device's constant-time ladders beside the CPU's ([`secret`]).
