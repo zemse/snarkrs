@@ -140,10 +140,12 @@ export PACKAGE_PY
 publish-dry-run:
 	$(CARGO) publish --workspace --locked --dry-run
 
+# An archive already on the release is an error, never replaced: a published binary and its
+# checksum change only by deleting them on GitHub by hand.
 github-release:
 	@test -n "$(TAG)" || { echo "usage: make github-release TAG=vX.Y.Z"; exit 2; }
 	@if gh release view $(TAG) >/dev/null 2>&1; then \
-		gh release upload $(TAG) $(DIST)/*.tar.xz $(DIST)/*.sha256 --clobber; \
+		gh release upload $(TAG) $(DIST)/*.tar.xz $(DIST)/*.sha256; \
 	else \
 		gh release create $(TAG) $(DIST)/*.tar.xz $(DIST)/*.sha256 --verify-tag --title $(TAG) --generate-notes; \
 	fi
