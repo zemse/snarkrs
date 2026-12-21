@@ -63,22 +63,30 @@ impl Drop for Reset {
 
 #[test]
 fn faults_at_every_submission_and_dispatch_are_retried_to_the_cpu_result() {
-    faults_are_retried(BlsMetalBackend::new);
+    faults_are_retried(BlsMetalBackend::new, "tiny_mul");
 }
 
 #[test]
 fn constant_work_faults_are_retried_to_the_cpu_result() {
-    faults_are_retried(BlsMetalBackend::constant_work);
+    faults_are_retried(BlsMetalBackend::constant_work, "tiny_mul");
 }
 
-fn faults_are_retried(backend: fn() -> Result<BlsMetalBackend, ProveError>) {
-    let Some((pk, w)) = load("tiny_mul") else {
+/// The same on a witness the backend groups by value, where an attempt waits on the
+/// pre-sums' buffers, reads them back and encodes the witness plan behind H.
+#[test]
+fn grouped_witness_faults_are_retried_to_the_cpu_result() {
+    faults_are_retried(BlsMetalBackend::new, "js_2x2_d16");
+}
+
+fn faults_are_retried(backend: fn() -> Result<BlsMetalBackend, ProveError>, name: &str) {
+    let Some((pk, w)) = load(name) else {
         return;
     };
     let _reset = Reset;
+    inject::quick_retries(true);
     let want = merged(
         BlsCpuBackend::new()
-            .prepare(load("tiny_mul").unwrap().0)
+            .prepare(load(name).unwrap().0)
             .unwrap()
             .h_and_msms(&w, &mut StageTimings::default())
             .unwrap(),
@@ -102,7 +110,9 @@ fn faults_are_retried(backend: fn() -> Result<BlsMetalBackend, ProveError>) {
     ] {
         // A missing token is armed at encode time by the count of waits so far, and an
         // attempt encodes every buffer before its first wait, so only the first can be
-        // hit that way; the cuts below drop the token of every other buffer.
+        // hit that way; the cuts below drop the token of every other buffer. A grouped
+        // witness's plan is encoded after the pre-sums' waits, so its first buffer is
+        // hit that way too and the rest of the indices never fire.
         let ats = if fault == Fault::MissingToken {
             0..1
         } else {
@@ -130,9 +140,7 @@ fn faults_are_retried(backend: fn() -> Result<BlsMetalBackend, ProveError>) {
         inject::arm(None);
         assert_eq!(run(c, &w).unwrap(), want, "after {fault:?}");
     }
-    eprintln!(
-        "tiny_mul: {submissions} submissions and {dispatches} dispatches survive every fault"
-    );
+    eprintln!("{name}: {submissions} submissions and {dispatches} dispatches survive every fault");
 }
 
 /// One store behind each submission in turn wrong with status and token in place (BUG-28),
@@ -140,20 +148,29 @@ fn faults_are_retried(backend: fn() -> Result<BlsMetalBackend, ProveError>) {
 /// to the CPU's result, on both work modes and both paths.
 #[test]
 fn a_wrong_partial_is_retried_to_the_cpu_result() {
-    let Some((_, w)) = load("js_1x1_d8") else {
+    wrong_stores_are_retried("js_1x1_d8");
+}
+
+/// The same on a witness the backend groups by value: the pre-sums the host reads back
+/// and normalises are behind a wait of their own, and a wrong one is refused there.
+#[test]
+fn a_wrong_pre_sum_is_retried_to_the_cpu_result() {
+    wrong_stores_are_retried("js_2x2_d16");
+}
+
+fn wrong_stores_are_retried(name: &str) {
+    let Some((_, w)) = load(name) else {
         return;
     };
     let _reset = Reset;
     inject::quick_retries(true);
-    let cpu = BlsCpuBackend::new()
-        .prepare(load("js_1x1_d8").unwrap().0)
-        .unwrap();
+    let cpu = BlsCpuBackend::new().prepare(load(name).unwrap().0).unwrap();
     let mut t = StageTimings::default();
     let want = merged(cpu.h_and_msms(&w, &mut t).unwrap());
     let h_cpu = cpu.compute_h(&w, &mut t).unwrap();
     let want_two = cpu.msms(&w, &h_cpu, &mut t).unwrap();
     for backend in [BlsMetalBackend::new, BlsMetalBackend::constant_work] {
-        let pk = load("js_1x1_d8").unwrap().0;
+        let pk = load(name).unwrap().0;
         let c = backend().unwrap().prepare_circuit(pk).unwrap();
         let c: &dyn PreparedCircuit<Bls12_381> = &c;
         inject::arm(None);

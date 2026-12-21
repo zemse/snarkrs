@@ -135,7 +135,7 @@ crates/field/src/curve.rs:160-170 | documented | fr_from_montgomery_le: the draw
 crates/gpu-layout/src/bls12_381/mod.rs:570-585 | documented | Reduced::reduced: a device coordinate against p, most significant limb first
 crates/metal/src/bls12_381/ceremony/secret.rs:50-892 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results
 crates/metal/src/bls12_381/ceremony.rs:1-1393 | public | counts, device errors
-crates/metal/src/bls12_381/msm.rs:395-410 | public | the open command buffer
+crates/metal/src/bls12_381/msm.rs:398-413 | public | the open command buffer
 crates/metal/src/cb.rs:1-440 | public | command buffer status and retries
 crates/msm/src/glv/secret/device.rs:29-55 | public | pow_public, powers: positions
 crates/msm/src/glv/secret/device.rs:60-71 | position | split_words: parts and words by position, the sign as a mask

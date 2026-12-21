@@ -9,13 +9,16 @@
 //! runs over the distinct values for A, B-in-G1 and L at once. A witness that repeats too
 //! little for that to pay takes the plain plans instead. Then one attempt submits, back to
 //! back on one queue: stages 0 to 4 (four command buffers), the witness MSMs, the H MSM
-//! and the ones sums, the accumulations cut into command buffers of about 10 ms. B in G2
-//! runs meanwhile on the CPU (grouped the same way, then `snarkrs_msm::bls12_381`'s GLV
-//! Pippenger), where it is the shorter side on the circuits measured; a share of it goes to
-//! the GPU only when one is pinned there or the steering is asked for (see `steer`). A BLS
-//! G2 mixed addition is ~2.2x BN254's on this GPU, and G2's 384-byte XYZZ state is the
-//! shape that faults the M1 on macOS 13 (`G16_BLS_METAL_G2=cpu` leaves G2 out of the
-//! library there). The host then adds a few hundred window partials and runs Horner.
+//! and the ones sums, the accumulations cut into command buffers of about 10 ms. A grouped
+//! witness's pre-sums go ahead of H and its plan behind: the host waits on them alone,
+//! makes them affine while the device is in H (`msm::normalize_g1`), and the plan's
+//! accumulation over them is mixed additions. B in G2 runs meanwhile on the CPU (grouped
+//! the same way, then `snarkrs_msm::bls12_381`'s GLV Pippenger), where it is the shorter
+//! side on the circuits measured; a share of it goes to the GPU only when one is pinned
+//! there or the steering is asked for (see `steer`). A BLS G2 mixed addition is ~2.2x
+//! BN254's on this GPU, and G2's 384-byte XYZZ state is the shape that faults the M1 on
+//! macOS 13 (`G16_BLS_METAL_G2=cpu` leaves G2 out of the library there). The host then
+//! adds a few hundred window partials and runs Horner.
 //!
 //! [`PreparedCircuit::compute_h`] and [`PreparedCircuit::msms`] are the same kernels in two
 //! submissions, so a trace's `msm_h_g1` and `msm_l_g1` are each their own MSM as the CPU
@@ -40,14 +43,14 @@ use snarkrs_field::bls12_381::raw::RawFq2;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_field::{BigInteger, CurveGroup, One, PrimeField, Zero};
 use snarkrs_formats::ProvingKeyOf;
-use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar, FR_MODULUS};
+use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedG1Affine, PackedScalar, FR_MODULUS};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work};
 
 use super::msm::{
-    combine, combine_ones, encode_ones, encode_plan, encode_presum, ones_groups, projective,
-    projective_g2, upload_g1, upload_g2, AccSet, Bases, Group, Groups, MsmPipes, Plan, PlanScratch,
-    Points, Pool, Submit, Words,
+    combine, combine_ones, encode_ones, encode_plan, encode_presum, normalize_g1, ones_groups,
+    projective, projective_g2, upload_g1, upload_g2, AccSet, Bases, Group, Groups, MsmPipes, Plan,
+    PlanScratch, Points, Pool, Submit, Words,
 };
 use super::stages::{fr_buffer, StagePipes, StagesResident};
 use super::{bad, NAME};
@@ -612,6 +615,11 @@ impl BlsMetalCircuit {
                     }
                     let ps = PlanScratch::take(pool, &plan, &sets)?;
                     let agg = pool.take(3 * groups * Group::G1.xyzz())?;
+                    // `G16_BLS_METAL_PRESUM=xyzz` leaves the pre-sums as the device wrote
+                    // them, and the accumulation over them full additions ahead of H.
+                    let aff = (std::env::var("G16_BLS_METAL_PRESUM").as_deref() != Ok("xyzz"))
+                        .then(|| pool.take(3 * groups * core::mem::size_of::<PackedG1Affine>()))
+                        .transpose()?;
                     let agg_g2 = (sets.len() == 2)
                         .then(|| pool.take(groups * Group::G2.xyzz()))
                         .transpose()?;
@@ -620,6 +628,7 @@ impl BlsMetalCircuit {
                         ps,
                         groups,
                         agg,
+                        aff,
                         agg_g2,
                     }
                 }
@@ -665,12 +674,41 @@ impl BlsMetalCircuit {
         [0, nv, 2 * nv, (2 * nv + n).wrapping_sub(n_pub + 1)]
     }
 
-    /// Encodes the witness MSMs and their ones sums.
+    /// Encodes the grouped witness's pre-sums: each value's bases summed for A, B-in-G1 and
+    /// L, and for the GPU's share of B-in-G2. Nothing on any other plan.
+    fn encode_presums(&self, sub: &mut Submit<'_>, sc: &ProofScratch, job: &WitnessJob) {
+        let Mode::Grouped {
+            groups,
+            agg,
+            agg_g2,
+            ..
+        } = &job.mode
+        else {
+            return;
+        };
+        let g = &self.gpu;
+        let n_pub = self.pk.n_public as u32;
+        let nv = self.pk.n_vars as u32;
+        let [off_a, off_b1, _, off_l] = self.g1_offsets();
+        let gr = Groups {
+            members: &sc.members,
+            start: &sc.start,
+            groups: *groups,
+            entries: job.c.general,
+        };
+        let sets = [(0, nv, off_a), (0, nv, off_b1), (n_pub + 1, nv, off_l)];
+        encode_presum(&g.msm, sub, gr, &sets, Group::G1, &self.g1, agg);
+        if let (Some(out), Some(b2)) = (agg_g2, &self.b_g2_gpu) {
+            let set = [(job.split as u32, nv, 0)];
+            encode_presum(&g.msm, sub, gr, &set, Group::G2, b2, out);
+        }
+    }
+
+    /// Encodes the witness MSMs; the grouped ones read the pre-sums of
+    /// [`Self::encode_presums`], A's, B-in-G1's and L's as the host normalised them.
     fn encode_witness(&self, sub: &mut Submit<'_>, sc: &ProofScratch, job: &WitnessJob) {
         let g = &self.gpu;
         let c = &job.c;
-        let n_pub = self.pk.n_public as u32;
-        let nv = self.pk.n_vars as u32;
         let [off_a, off_b1, _, off_l] = self.g1_offsets();
         let g1 = |off| Bases::affine(&self.g1, off, Group::G1);
         let b2 = self
@@ -739,16 +777,9 @@ impl BlsMetalCircuit {
                 ps,
                 groups,
                 agg,
+                aff,
                 agg_g2,
             } => {
-                let gr = Groups {
-                    members: &sc.members,
-                    start: &sc.start,
-                    groups: *groups,
-                    entries: c.general,
-                };
-                let sets = [(0, nv, off_a), (0, nv, off_b1), (n_pub + 1, nv, off_l)];
-                encode_presum(&g.msm, sub, gr, &sets, Group::G1, &self.g1, agg);
                 let x = |buf, group| Bases {
                     buf,
                     off: 0,
@@ -756,13 +787,14 @@ impl BlsMetalCircuit {
                     xyzz: true,
                 };
                 let mut acc = vec![AccSet {
-                    bases: x(agg, Group::G1),
+                    bases: match aff {
+                        Some(aff) => Bases::affine(aff, 0, Group::G1),
+                        None => x(agg, Group::G1),
+                    },
                     n: 3,
                     stride: *groups as u32,
                 }];
-                if let (Some(out), Some(b2)) = (agg_g2, b2) {
-                    let set = [(job.split as u32, nv, 0)];
-                    encode_presum(&g.msm, sub, gr, &set, Group::G2, b2.buf, out);
+                if let Some(out) = agg_g2 {
                     acc.push(one(x(out, Group::G2)));
                 }
                 let points = Points {
@@ -774,6 +806,15 @@ impl BlsMetalCircuit {
                 encode_plan(&g.msm, sub, plan, points, &acc, ps);
             }
         }
+    }
+
+    /// Encodes the witness's ones sums.
+    fn encode_ones(&self, sub: &mut Submit<'_>, sc: &ProofScratch, job: &WitnessJob) {
+        let g = &self.gpu;
+        let c = &job.c;
+        let [off_a, off_b1, _, off_l] = self.g1_offsets();
+        let g1 = |off| Bases::affine(&self.g1, off, Group::G1);
+        let words = |buf, k: usize| Words { buf, off: 4 * k };
         let ones = |k| words(&sc.ones, k);
         let (n, n_l) = (c.ones, c.ones - c.ones_public);
         encode_ones(
@@ -804,7 +845,7 @@ impl BlsMetalCircuit {
             g1(off_l),
             &sc.ones_partials[2],
         );
-        if let Some(b2) = b2 {
+        if let Some(b2) = &self.b_g2_gpu {
             let n = c.ones - job.ones_g2;
             encode_ones(
                 &g.msm,
@@ -812,7 +853,7 @@ impl BlsMetalCircuit {
                 sub,
                 ones(job.ones_g2),
                 n,
-                b2,
+                Bases::affine(b2, 0, Group::G2),
                 &sc.ones_g2,
             );
         }
@@ -896,10 +937,14 @@ impl BlsMetalCircuit {
                 }
             }
             Mode::Grouped {
-                ps, agg, agg_g2, ..
+                ps,
+                agg,
+                aff,
+                agg_g2,
+                ..
             } => {
                 ps.give(pool);
-                pool.give(std::iter::once(agg).chain(agg_g2));
+                pool.give(std::iter::once(agg).chain(aff).chain(agg_g2));
             }
         }
     }
@@ -963,8 +1008,37 @@ impl BlsMetalCircuit {
                 crate::cb::with_retry(&g.queue, |queue| {
                     let mut sub = Submit::new(queue, &g.seal);
                     ahead(&mut sub);
-                    self.encode_witness(&mut sub, sc, &job);
-                    self.encode_h(&mut sub, sc, &h);
+                    if let Mode::Grouped {
+                        groups,
+                        agg,
+                        aff: Some(aff),
+                        ..
+                    } = &job.mode
+                    {
+                        // The pre-sums go first and H behind them, so the host has them
+                        // affine while the device is in H, and the witness's accumulation
+                        // after it is mixed additions.
+                        self.encode_presums(&mut sub, sc, &job);
+                        let presums = sub.mark();
+                        self.encode_ones(&mut sub, sc, &job);
+                        self.encode_h(&mut sub, sc, &h);
+                        sub.wait_committed(presums)?;
+                        let start = Instant::now();
+                        normalize_g1(agg, aff, 3 * groups)?;
+                        if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
+                            eprintln!(
+                                "[bls-metal] {} pre-sums affine in {:.2} ms",
+                                3 * groups,
+                                start.elapsed().as_secs_f64() * 1e3
+                            );
+                        }
+                        self.encode_witness(&mut sub, sc, &job);
+                    } else {
+                        self.encode_presums(&mut sub, sc, &job);
+                        self.encode_witness(&mut sub, sc, &job);
+                        self.encode_ones(&mut sub, sc, &job);
+                        self.encode_h(&mut sub, sc, &h);
+                    }
                     sub.finish()?;
                     if h_written {
                         self.h_in_field(sc)?;
@@ -1149,6 +1223,9 @@ enum Mode {
         groups: usize,
         /// The pre-sums for A, B1 and L, `groups` each, back to back.
         agg: Buffer,
+        /// The same as affine points, the host's normalisation of `agg`; `None` when the
+        /// accumulation reads `agg` itself.
+        aff: Option<Buffer>,
         agg_g2: Option<Buffer>,
     },
 }

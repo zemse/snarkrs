@@ -304,12 +304,17 @@ mod trace {
                 mib(nv * G1_AFF),
                 mib(3 * groups * G1_XYZZ)
             );
+            println!(
+                "  the pre-sums to affine on the host while the device is in H: {} points read                  back, an inversion a 1,024, {:.1} MiB of affine sums written",
+                3 * groups,
+                mib(3 * groups * G1_AFF)
+            );
             let plan = Plan::new(groups, 0, bits);
             plan_counts(
                 "witness plan over the groups",
                 &plan,
                 &values,
-                &[("A, B1, L in G1", 3, true)],
+                &[("A, B1, L in G1", 3, false)],
             );
         } else {
             let scalars: Vec<Fr> = general.iter().map(|&i| w[i]).collect();
@@ -397,12 +402,16 @@ mod trace {
                     num(line, "assemble "),
                 ];
                 p.share = num(line, "share ") as u32;
-                // The last plan encoded is H's.
+                // The last plan encoded is H's, or the first when the witness's pre-sums
+                // go to the host on the way to their plan (`G16_BLS_METAL_PRESUM`).
                 let last = cbs.iter().map(|c| c.0).max().unwrap_or(0);
+                let affine = std::env::var("G16_BLS_METAL_PRESUM").as_deref() != Ok("xyzz");
+                let presum = cbs.iter().any(|c| c.1.starts_with("witness pre-sum"));
+                let h = if affine && presum { 1 } else { last };
                 for (pl, label, gpu) in cbs {
                     let name = if pl == 0 {
                         label
-                    } else if pl == last {
+                    } else if pl == h {
                         format!("H {label}")
                     } else if last > 2 {
                         format!("witness {pl} {label}")

@@ -372,6 +372,8 @@ pub(crate) struct Submit<'a> {
     queue: &'a CommandQueueRef,
     seal: &'a Seal,
     done: Vec<(&'static str, CommandBuffer, Token)>,
+    /// Buffers of `done` already waited on, by [`Self::wait_committed`].
+    waited: usize,
     open: Option<(&'static str, CommandBuffer, ComputeCommandEncoder)>,
     spent: usize,
 }
@@ -382,6 +384,7 @@ impl<'a> Submit<'a> {
             queue,
             seal,
             done: Vec::new(),
+            waited: 0,
             open: None,
             spent: 0,
         }
@@ -418,15 +421,32 @@ impl<'a> Submit<'a> {
         self.spent += cost;
     }
 
+    /// Commits what is open and gives the count of buffers committed so far, for
+    /// [`Self::wait_committed`].
+    pub(crate) fn mark(&mut self) -> usize {
+        self.cut();
+        self.done.len()
+    }
+
+    /// Commits what is open and waits on the first `mark` buffers in order, so the host can
+    /// read what they wrote while the ones committed behind them run. More may be encoded
+    /// after it.
+    pub(crate) fn wait_committed(&mut self, mark: usize) -> Result<(), ProveError> {
+        self.cut();
+        while self.waited < mark {
+            let (label, cb, token) = &self.done[self.waited];
+            self.waited += 1;
+            self.seal.wait(cb, *token, label)?;
+        }
+        Ok(())
+    }
+
     /// Commits what is open and waits on the buffers in order, refusing at the first that
     /// failed. The rest are still waited on, by `Drop`, before this returns, so nothing of
     /// this attempt is running when a retry encodes against the same scratch.
     pub(crate) fn finish(mut self) -> Result<(), ProveError> {
-        self.cut();
-        for (label, cb, token) in &self.done {
-            self.seal.wait(cb, *token, label)?;
-        }
-        Ok(())
+        let all = self.mark();
+        self.wait_committed(all)
     }
 }
 
@@ -1053,17 +1073,7 @@ fn read_points<P: GroupOf>(
             count,
         )
     };
-    #[cfg(any(test, feature = "fault-inject"))]
-    if count > 0 {
-        let size = core::mem::size_of::<P::Packed>();
-        match s().iter().position(|p| !P::raw(p).is_zero()) {
-            // The first point the sum adds that is not the identity, whose flip is a fault.
-            Some(i) => crate::cb::stored_at(buf, (start + i) * size),
-            // Every one is the identity, whose x the sum never reads: the top byte of the
-            // first one's x, xored with 0xff, is above the modulus's (0x1a) whatever it held.
-            None => crate::cb::stored_xor(buf, start * size + 47, 0xff),
-        }
-    }
+    stored_points::<P>(buf, start, s());
     let s = s();
     if !s.iter().all(P::Packed::reduced) {
         return Err(wrong(what, "a coordinate is not a reduced residue"));
@@ -1073,6 +1083,61 @@ fn read_points<P: GroupOf>(
         return Err(wrong(what, "a point is off the curve"));
     }
     Ok(pts)
+}
+
+/// [`crate::cb::stored`] for the points `s` that `buf` holds from `start`, on a byte their
+/// reader's checks see. Outside tests and the `fault-inject` feature it is nothing.
+fn stored_points<P: GroupOf>(buf: &Buffer, start: usize, s: &[P::Packed]) {
+    #[cfg(any(test, feature = "fault-inject"))]
+    if !s.is_empty() {
+        let size = core::mem::size_of::<P::Packed>();
+        match s.iter().position(|p| !P::raw(p).is_zero()) {
+            // The first point the sum adds that is not the identity, whose flip is a fault.
+            Some(i) => crate::cb::stored_at(buf, (start + i) * size),
+            // Every one is the identity, whose x the sum never reads: the top byte of the
+            // first one's x, xored with 0xff, is above the modulus's (0x1a) whatever it held.
+            None => crate::cb::stored_xor(buf, start * size + 47, 0xff),
+        }
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    let _ = (buf, start, s);
+}
+
+/// Points a task of [`normalize_g1`] takes: one inversion each.
+const NORMALIZE_CHUNK: usize = 1024;
+
+/// The first `count` XYZZ points of `src`, which a completed submission wrote, as affine
+/// ones in `dst`, the identity as all zeros: the witness's pre-sums, so the accumulation
+/// over them is mixed additions. On the pool, an inversion a chunk, and held to
+/// [`read_points`]'s checks first: every coordinate a reduced residue, every point the
+/// identity or on the curve.
+pub(crate) fn normalize_g1(src: &Buffer, dst: &Buffer, count: usize) -> Result<(), ProveError> {
+    use rayon::prelude::*;
+    let what = "witness pre-sums";
+    // SAFETY: `src` holds at least `count` packed points in shared storage and every
+    // command buffer that wrote it has completed; `dst` has room for `count` affine ones
+    // and nothing committed reads or writes it.
+    let (s, d) = unsafe {
+        (
+            core::slice::from_raw_parts(src.contents().as_ptr() as *const PackedG1Xyzz, count),
+            core::slice::from_raw_parts_mut(dst.contents().as_ptr() as *mut PackedG1Affine, count),
+        )
+    };
+    stored_points::<g1::Config>(src, 0, s);
+    s.par_chunks(NORMALIZE_CHUNK)
+        .zip(d.par_chunks_mut(NORMALIZE_CHUNK))
+        .try_for_each(|(s, d)| {
+            if !s.iter().all(PackedG1Xyzz::reduced) {
+                return Err(wrong(what, "a coordinate is not a reduced residue"));
+            }
+            let proj: Vec<G1Projective> = s.iter().map(|p| projective(&p.to_raw())).collect();
+            let affine = G1Projective::normalize_batch(&proj);
+            if !affine.iter().all(|a| a.is_on_curve()) {
+                return Err(wrong(what, "a point is off the curve"));
+            }
+            PackedG1Affine::pack_into(&affine, d);
+            Ok(())
+        })
 }
 
 /// A readback that fails a check: a device fault, which the attempt's retry re-runs.
@@ -1210,6 +1275,110 @@ mod tests {
         check::<g1::Config>(&device, &wait);
         check::<g2::Config>(&device, &wait);
         inject::arm(None);
+    }
+
+    /// The pre-sums' way to affine: the CPU's points for sums with a `zz` of their own,
+    /// the identity among them (whatever its other coordinates hold) and alone, at counts
+    /// of 1, 2 and across a chunk's end; and a wrong store, a coordinate at the modulus and
+    /// a point off the curve each refused as a device fault.
+    #[test]
+    fn normalize_g1_is_the_cpu_and_refuses_what_the_gpu_did_not_write() {
+        use crate::cb::inject;
+        use ark_std::UniformRand;
+        use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder};
+        use snarkrs_field::bls12_381::Fr;
+        use snarkrs_field::PrimeGroup;
+        use snarkrs_gpu_layout::bls12_381::PackedFq;
+
+        let Some(device) = mtl::system_default() else {
+            return;
+        };
+        let queue = crate::mtl::command_queue(&device).unwrap();
+        let wait = || {
+            let cb = crate::cb::command_buffer(&queue);
+            crate::mtl::encoder(&cb).endEncoding();
+            cb.commit();
+            crate::cb::wait_ok(&cb, "empty").unwrap();
+        };
+        let mut rng = ark_std::test_rng();
+        let size = core::mem::size_of::<PackedG1Xyzz>();
+        let buffers = |n: usize| {
+            (
+                crate::alloc::shared(&device, n * size).unwrap(),
+                crate::alloc::shared(&device, n * size / 2).unwrap(),
+            )
+        };
+        let write = |buf: &Buffer, pts: &[PackedG1Xyzz]| {
+            // SAFETY: the test's own buffer, sized for `pts`, with nothing encoded on it.
+            unsafe {
+                core::slice::from_raw_parts_mut(
+                    buf.contents().as_ptr() as *mut PackedG1Xyzz,
+                    pts.len(),
+                )
+            }
+            .copy_from_slice(pts);
+        };
+        let read = |buf: &Buffer, n: usize| -> Vec<PackedG1Affine> {
+            // SAFETY: `n` affine points the call under test wrote.
+            unsafe {
+                core::slice::from_raw_parts(buf.contents().as_ptr() as *const PackedG1Affine, n)
+            }
+            .to_vec()
+        };
+        inject::arm(None);
+        for n in [1, 2, 7, NORMALIZE_CHUNK - 1, NORMALIZE_CHUNK + 3] {
+            for identities in [false, true] {
+                let proj: Vec<G1Projective> = (0..n)
+                    .map(|i| match (identities, i % 5) {
+                        (true, _) | (_, 3) => G1Projective::default(),
+                        // A product's `zz` is not one.
+                        _ => G1Projective::generator() * Fr::rand(&mut rng),
+                    })
+                    .collect();
+                let mut packed: Vec<PackedG1Xyzz> = proj
+                    .iter()
+                    .map(|p| PackedG1Xyzz::from_raw(&g1::Config::from_projective(p)))
+                    .collect();
+                // An identity as a kernel may leave it: `zz` zero, the rest anything reduced.
+                for p in packed.iter_mut().filter(|p| p.is_zero()).step_by(2) {
+                    p.x = PackedFq::from_fq(&7u64.into());
+                    p.y = PackedFq::from_fq(&9u64.into());
+                }
+                let (src, dst) = buffers(n);
+                write(&src, &packed);
+                wait();
+                normalize_g1(&src, &dst, n).unwrap_or_else(|e| panic!("{n}: {e}"));
+                assert!(!inject::fired());
+                let want = PackedG1Affine::pack_slice(&G1Projective::normalize_batch(&proj));
+                assert_eq!(read(&dst, n), want, "{n} points, identities {identities}");
+
+                inject::arm_with(Some((0, inject::Fault::WrongStore)), false);
+                wait();
+                let err = normalize_g1(&src, &dst, n).unwrap_err();
+                assert!(inject::fired(), "{n}: never reached");
+                assert!(err.is_device_fault(), "{err}");
+                inject::arm(None);
+            }
+        }
+        let n = NORMALIZE_CHUNK + 3;
+        let good = PackedG1Xyzz::from_raw(&g1::Config::from_projective(
+            &(G1Projective::generator() * Fr::from(5u64)),
+        ));
+        let (src, dst) = buffers(n);
+        for at in [0, NORMALIZE_CHUNK - 1, n - 1] {
+            let mut high = vec![good; n];
+            high[at].y = PackedFq {
+                v: snarkrs_gpu_layout::bls12_381::FQ_MODULUS,
+            };
+            let mut off = vec![good; n];
+            off[at].y = good.x;
+            for (bad, why) in [(high, "not a reduced residue"), (off, "off the curve")] {
+                write(&src, &bad);
+                let err = normalize_g1(&src, &dst, n).unwrap_err();
+                assert!(err.is_device_fault(), "{err}");
+                assert!(err.to_string().contains(why), "point {at}: {err}");
+            }
+        }
     }
 
     #[test]
