@@ -337,14 +337,14 @@ impl Transcript {
 
     /// The 216-byte resumable snapshot. Layout is 128 bytes of block buffer (stale bytes
     /// past `pos` included), then the eight chaining words as sixteen little-endian u32
-    /// lo/hi pairs, then `length - pos`, a zero, `pos`, and eight bytes of padding
-    /// (`misc.js:111-127`).
+    /// lo/hi pairs, then `length - pos` and `pos` as lo/hi pairs, and eight bytes of
+    /// padding (`misc.js:111-127`).
     ///
     /// The lo/hi pairs are just each chaining word little-endian, so this writes u64s.
     ///
-    /// snarkjs truncates `length - pos` to 32 bits, so a response hash that has absorbed
-    /// more than 4 GiB (roughly power 26 and up) resumes wrong. That is their bug, not
-    /// ours; match it if we ever have to interoperate at that size, and say so first.
+    /// snarkjs writes only the low half of `length - pos`, which past 4 GiB (BN254 power
+    /// 25, BLS12-381 24) resumes to a different response hash; the high half goes in word
+    /// 17 here, which `fromPartialHash` reads, so snarkjs resumes these right at any size.
     pub fn partial_hash(&self) -> [u8; PARTIAL_HASH_BYTES] {
         let mut out = [0u8; PARTIAL_HASH_BYTES];
         out[..BLOCK_BYTES].copy_from_slice(&self.buffer);
@@ -353,7 +353,7 @@ impl Transcript {
             out[at..at + 8].copy_from_slice(&word.to_le_bytes());
         }
         let compressed = self.length - self.pos as u64;
-        out[192..196].copy_from_slice(&(compressed as u32).to_le_bytes());
+        out[192..200].copy_from_slice(&compressed.to_le_bytes());
         out[200..204].copy_from_slice(&(self.pos as u32).to_le_bytes());
         out
     }
@@ -361,9 +361,9 @@ impl Transcript {
     /// Resume from a stored snapshot.
     ///
     /// `fromPartialHash` reads the byte count as `w16 + w17*2^32` and the buffer fill as
-    /// `w18 + w19*2^32`, then sets `length = count + pos` (`misc.js:100-106`). Words 17
-    /// and 19 are never written, so both high halves are always zero; they are read here
-    /// anyway, because a file written by something other than snarkjs may set them.
+    /// `w18 + w19*2^32`, then sets `length = count + pos` (`misc.js:100-106`). snarkjs
+    /// never writes words 17 and 19; [`Self::partial_hash`] writes 17 past 4 GiB, and 19
+    /// is zero for a `pos` of at most a block.
     pub fn from_partial_hash(blob: &[u8; PARTIAL_HASH_BYTES]) -> Result<Self, CeremonyError> {
         let mut h = [0u64; 8];
         for (i, word) in h.iter_mut().enumerate() {
