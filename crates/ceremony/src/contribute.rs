@@ -28,7 +28,7 @@ use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, Field, PrimeField, 
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::{KeyScale, MsmBackend};
 
-use crate::phase1::check_beacon;
+use crate::phase1::{check_beacon, BEACON_ITERATIONS_MAX, BEACON_VERIFY_EXP_MAX};
 use crate::ptau::PtauOf;
 use crate::setup::{
     Combined, Prepared, SetupSink, S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC,
@@ -605,6 +605,34 @@ pub struct ZkeyVerifyReport {
     pub check: Check,
     /// Wall time per stage, in run order.
     pub phases: Vec<(&'static str, Duration)>,
+    /// What produced each contribution, oldest first.
+    pub contribution_kinds: Vec<ContributionKind>,
+}
+
+/// What `zkey verify` accepts past snarkjs' own checks, as
+/// [`crate::phase1::PtauVerifyOptions`] is for `powersoftau verify`.
+#[derive(Clone, Copy, Debug)]
+pub struct ZkeyVerifyOptions {
+    /// Refuse a key whose every contribution is a beacon, which is otherwise a warning on
+    /// stderr: its delta follows from section 10's public hash and exponent, and anyone can
+    /// forge a proof against it. The record kind is not hashed into the chain, so this
+    /// catches a mistake, not someone who relabels a beacon.
+    pub strict: bool,
+    /// The largest beacon `numIterationsExp` recomputed. A record above it is refused
+    /// before any round runs, since snarkjs' bound of 63 is a verify that never returns and
+    /// the exponent is covered by no hash, so anyone can raise it on a key.
+    /// [`BEACON_VERIFY_EXP_MAX`] by default; up to [`BEACON_ITERATIONS_MAX`] means
+    /// everything snarkjs accepts.
+    pub max_beacon_exp: u8,
+}
+
+impl Default for ZkeyVerifyOptions {
+    fn default() -> Self {
+        Self {
+            strict: false,
+            max_beacon_exp: BEACON_VERIFY_EXP_MAX,
+        }
+    }
 }
 
 /// `zkey verify init` (`zkey_verify_frominit.js:32-231`), in six parts: the contribution
@@ -668,11 +696,33 @@ pub fn verify_from_init_spill_of<C: CeremonyCurve>(
     check: Check,
     spill: &Spill,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
+    verify_from_init_options_of::<C>(
+        init_zkey,
+        ptau,
+        final_zkey,
+        msm,
+        check,
+        spill,
+        &ZkeyVerifyOptions::default(),
+    )
+}
+
+/// [`verify_from_init_spill_of`] under `options`.
+pub fn verify_from_init_options_of<C: CeremonyCurve>(
+    init_zkey: &Path,
+    ptau: &Path,
+    final_zkey: &Path,
+    msm: &C::Msm<'_>,
+    check: Check,
+    spill: &Spill,
+    options: &ZkeyVerifyOptions,
+) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
     let file = BinFile::open(final_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&file)?;
     let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
     let mpc = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let beacons_only = check_options(&mpc, options)?;
 
     let init = BinFile::open(init_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&init)?;
@@ -734,6 +784,9 @@ pub fn verify_from_init_spill_of<C: CeremonyCurve>(
         &spill.dir_for(final_zkey),
     )?;
 
+    if beacons_only {
+        eprintln!("WARNING: {BEACONS_ONLY}");
+    }
     Ok(ZkeyVerifyReport {
         contribution_hashes,
         n_vars,
@@ -742,6 +795,7 @@ pub fn verify_from_init_spill_of<C: CeremonyCurve>(
         setup_backend: None,
         check,
         phases: vec![("L check", l_time), ("H check", at.elapsed() - l_time)],
+        contribution_kinds: mpc.contributions.iter().map(|c| c.kind).collect(),
     })
 }
 
@@ -890,12 +944,37 @@ pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
     check: Check,
     spill: &Spill,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
+    verify_from_r1cs_options_of::<C>(
+        r1cs,
+        ptau,
+        final_zkey,
+        setup_msm,
+        check_msm,
+        check,
+        spill,
+        &ZkeyVerifyOptions::default(),
+    )
+}
+
+/// [`verify_from_r1cs_spill_of`] under `options`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_from_r1cs_options_of<C: CeremonyCurve>(
+    r1cs: &Path,
+    ptau: &Path,
+    final_zkey: &Path,
+    setup_msm: &C::Msm<'_>,
+    check_msm: &C::Msm<'_>,
+    check: Check,
+    spill: &Spill,
+    options: &ZkeyVerifyOptions,
+) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
     let setup = Prepared::<C>::open(r1cs, ptau)?;
     let file = BinFile::open(final_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&file)?;
     let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
     let mpc = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let beacons_only = check_options(&mpc, options)?;
     let init_header = setup.header();
     let contribution_hashes = check_headers(&mpc, &header, init_header)?;
 
@@ -994,6 +1073,9 @@ pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
 
     let mut phases = report.phases;
     phases.push(("H check", at.elapsed()));
+    if beacons_only {
+        eprintln!("WARNING: {BEACONS_ONLY}");
+    }
     Ok(ZkeyVerifyReport {
         contribution_hashes,
         n_vars,
@@ -1002,6 +1084,7 @@ pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
         setup_backend: Some(C::msm_name(setup_msm)),
         check,
         phases,
+        contribution_kinds: mpc.contributions.iter().map(|c| c.kind).collect(),
     })
 }
 
@@ -1610,6 +1693,45 @@ fn l_points(n_vars: usize, n_public: usize) -> Option<usize> {
 fn fail(what: impl Into<String>) -> CeremonyError {
     CeremonyError::Verification(what.into())
 }
+
+/// [`ZkeyVerifyOptions`] on section 10, ahead of any work: a beacon over
+/// [`ZkeyVerifyOptions::max_beacon_exp`] is a verify that does not return, so it is refused
+/// before the chain runs a round. Returns whether every record is a beacon, which
+/// [`ZkeyVerifyOptions::strict`] refuses here and the caller otherwise warns about once the
+/// key has verified. `zkey verify` shows the chain is consistent, not that anyone kept a
+/// secret.
+fn check_options<C: CeremonyCurve>(
+    mpc: &MpcParamsOf<C>,
+    options: &ZkeyVerifyOptions,
+) -> Result<bool, CeremonyError> {
+    let beacon = |c: &ZkeyContributionOf<C>| c.kind == ContributionKind::Beacon;
+    let beacons_only = !mpc.contributions.is_empty() && mpc.contributions.iter().all(beacon);
+    if beacons_only && options.strict {
+        return Err(fail(BEACONS_ONLY));
+    }
+    for (i, c) in mpc.contributions.iter().enumerate() {
+        match c.params.num_iterations_exp {
+            // Past snarkjs' own bound the chain refuses the record by that bound's message,
+            // also before a round runs.
+            Some(exp) if exp > BEACON_ITERATIONS_MAX => {}
+            Some(exp) if beacon(c) && exp > options.max_beacon_exp => {
+                return Err(fail(format!(
+                    "the beacon in contribution #{} takes 2^{exp} rounds of SHA-256, over the \
+                     2^{} this verify recomputes; raise max_beacon_exp to check it",
+                    i + 1,
+                    options.max_beacon_exp
+                )))
+            }
+            _ => {}
+        }
+    }
+    Ok(beacons_only)
+}
+
+/// Why a phase 2 of beacons alone is no ceremony, [`ZkeyVerifyOptions::strict`]'s refusal
+/// and otherwise a warning.
+const BEACONS_ONLY: &str = "every contribution to this key is a beacon, so its delta \
+    follows from public values and anyone can forge a proof against it";
 
 /// The contribution chain: each record's transcript has to be the accumulated hash the
 /// record itself claims, its pubkey has to be self-consistent, and its `deltaAfter` has to
