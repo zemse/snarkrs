@@ -1,4 +1,4 @@
-//! Pippenger multi-scalar multiplication over BN254 G1 and G2.
+//! Pippenger multi-scalar multiplication over BN254 G1 and G2; BLS12-381's is [`bls12_381`].
 //!
 //! Five MSMs dominate the proof (~53% of a fast CPU prover's wall clock at 151K
 //! constraints, ~70% of a slow one's), so this is the crate that decides whether the

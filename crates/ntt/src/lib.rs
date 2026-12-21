@@ -4,6 +4,8 @@
 //! the domain into coefficient form, three forward NTTs to re-evaluate them on a disjoint
 //! coset. The coset shift between them is a pure elementwise map and is exposed
 //! separately so a backend can fuse it into an NTT epilogue.
+//!
+//! `Fr` here is BN254's. BLS12-381's coset transform is [`bls12_381`].
 
 use std::collections::HashMap;
 use std::hash::Hash;
