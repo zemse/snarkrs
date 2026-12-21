@@ -15,7 +15,9 @@
 //!   value. The order decides which error a bad file reports, and whether the circuit ran
 //!   (and logged) before it.
 
-use num_bigint::{BigInt, Sign};
+use std::collections::HashMap;
+
+use num_bigint::{BigInt, BigUint, Sign};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::{JsKind, WitnessError};
@@ -163,11 +165,15 @@ impl<'de> Deserialize<'de> for Json {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
                 let mut v: Vec<(String, Json)> = Vec::new();
+                let mut at: HashMap<String, usize> = HashMap::new();
                 while let Some((k, x)) = map.next_entry::<String, Json>()? {
                     // JSON.parse: a repeated key keeps its first position and its last value.
-                    match v.iter_mut().find(|(e, _)| *e == k) {
-                        Some(slot) => slot.1 = x,
-                        None => v.push((k, x)),
+                    match at.get(&k) {
+                        Some(&i) => v[i].1 = x,
+                        None => {
+                            at.insert(k.clone(), v.len());
+                            v.push((k, x));
+                        }
                     }
                 }
                 Ok(Json::Object(order_keys(v)))
@@ -221,6 +227,45 @@ pub(crate) fn to_bigint(v: &Json) -> Result<BigInt, WitnessError> {
         // `flatten` never yields one.
         Json::Array(_) => unreachable!("arrays are flattened before conversion"),
     }
+}
+
+/// circom_runtime's `normalize(BigInt(v), p)`: `BigInt(v) % p`, lifted to `[0, p)`. A
+/// signed decimal string is reduced as it is read, 19 digits at a time, which is linear in
+/// its length where `BigInt` of it is quadratic; the value is the same.
+pub(crate) fn to_field(v: &Json, p: &BigUint) -> Result<BigUint, WitnessError> {
+    let n = match v {
+        Json::String(s) => match decimal(s) {
+            Some((sign, digits)) => BigInt::from_biguint(sign, reduce_decimal(digits, p)),
+            None => to_bigint(v)? % BigInt::from(p.clone()),
+        },
+        _ => to_bigint(v)? % BigInt::from(p.clone()),
+    };
+    Ok(match n.sign() {
+        Sign::Minus => p - n.magnitude(),
+        _ => n.magnitude().clone(),
+    })
+}
+
+/// The sign and digits of a string `StringToBigInt` reads as decimal, `None` for every
+/// other string.
+fn decimal(s: &str) -> Option<(Sign, &str)> {
+    let t = s.trim_matches(is_js_space);
+    let (sign, digits) = match t.as_bytes().first()? {
+        b'-' => (Sign::Minus, &t[1..]),
+        b'+' => (Sign::Plus, &t[1..]),
+        _ => (Sign::Plus, t),
+    };
+    (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())).then_some((sign, digits))
+}
+
+/// ASCII decimal `digits` mod `p`.
+fn reduce_decimal(digits: &str, p: &BigUint) -> BigUint {
+    let mut acc = BigUint::default();
+    for chunk in digits.as_bytes().chunks(19) {
+        let word = chunk.iter().fold(0u64, |w, d| w * 10 + u64::from(d - b'0'));
+        acc = (acc * 10u64.pow(chunk.len() as u32) + word) % p;
+    }
+    acc
 }
 
 /// The exact integer value of an integral double.
@@ -408,5 +453,83 @@ mod tests {
         let v = serde_json::json!({"b": "1", "a": ["2"]});
         let i = Input::from_value(&v).unwrap();
         assert_eq!(i.names().collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    /// A key repeated among 200,000 keeps its first place and its last value, and the
+    /// object parses in time linear in its keys, where finding each key among those before
+    /// it took 32 s.
+    #[test]
+    fn many_keys_parse_in_linear_time() {
+        let n = 200_000;
+        let mut text = String::from("{");
+        for i in 0..n {
+            text.push_str(&format!("\"k{i}\":{i},"));
+        }
+        text.push_str("\"k7\":-1}");
+        let started = std::time::Instant::now();
+        let i = Input::from_json_str(&text).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(i.signals.len(), n);
+        assert_eq!(i.signals[7], ("k7".into(), Json::Number(-1.0)));
+        assert_eq!(i.signals[n - 1].0, format!("k{}", n - 1));
+    }
+
+    /// Decimal strings of every length to 2,000 digits, signed, zero-padded and spaced, are
+    /// `BigInt(s) % p` lifted, on both curves; so are the strings that are not decimal. A
+    /// 4 MB string reduces in time linear in its digits, where `BigInt` of it took 14 s.
+    #[test]
+    fn long_decimals_reduce_as_bigint_does() {
+        use snarkrs_field::{BigInteger, PrimeField};
+        let primes = [
+            BigUint::from_bytes_le(&snarkrs_field::Fr::MODULUS.to_bytes_le()),
+            BigUint::from_bytes_le(&snarkrs_field::bls12_381::Fr::MODULUS.to_bytes_le()),
+        ];
+        let normalize = |v: &Json, p: &BigUint| {
+            let p = BigInt::from(p.clone());
+            let mut n = to_bigint(v).unwrap() % &p;
+            if n.sign() == Sign::Minus {
+                n += &p;
+            }
+            n.magnitude().clone()
+        };
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut digit = || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            char::from(b'0' + (x >> 60) as u8 % 10)
+        };
+        let mut cases: Vec<String> = Vec::new();
+        for len in (1..=2000).step_by(37).chain([77, 78, 79, 154, 155]) {
+            let d: String = (0..len).map(|_| digit()).collect();
+            cases.extend([
+                d.clone(),
+                format!("-{d}"),
+                format!("+{d}"),
+                format!("000{d}"),
+                format!(" \t{d}\n"),
+            ]);
+        }
+        for p in &primes {
+            cases.extend([p.to_string(), format!("-{p}"), (p + 1u32).to_string()]);
+        }
+        cases.extend(["", " ", "0", "-0", "0x1F", "0b101", "0o17"].map(String::from));
+        for p in &primes {
+            for c in &cases {
+                let v = Json::String(c.clone());
+                assert_eq!(to_field(&v, p).unwrap(), normalize(&v, p), "{c:?}");
+            }
+            for v in [Json::Number(-3.0), Json::Bool(true)] {
+                assert_eq!(to_field(&v, p).unwrap(), normalize(&v, p));
+            }
+            for bad in ["abc", "-", "1e3", "- 5"] {
+                let e = to_field(&Json::String(bad.into()), p).unwrap_err();
+                assert_eq!(e.to_string(), format!("Cannot convert {bad} to a BigInt"));
+            }
+        }
+        let long = Json::String((0..4 << 20).map(|_| digit()).collect());
+        let started = std::time::Instant::now();
+        to_field(&long, &primes[0]).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
     }
 }

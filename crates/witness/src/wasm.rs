@@ -13,14 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use num_bigint::{BigInt, BigUint, Sign};
+use num_bigint::BigUint;
 use snarkrs_field::{BigInteger, CurveId, Fr, PrimeField};
 use wasmtime::{
     Caller, Config, Engine, Instance, InstancePre, Linker, Module, Store, StoreLimits,
     StoreLimitsBuilder, TypedFunc,
 };
 
-use crate::input::{flatten, fnv_hash, to_bigint};
+use crate::input::{flatten, fnv_hash, to_field};
 use crate::{Input, WitnessError};
 
 /// Where a circuit's `log()` lines and its exception reports go. snarkjs sends the first
@@ -682,7 +682,6 @@ impl Session {
                 self.n32
             )));
         }
-        let p = BigInt::from_biguint(Sign::Plus, self.prime.clone());
         self.init
             .call(&mut *store, sanity_check as i32)
             .map_err(|e| call_err(e, false))?;
@@ -706,12 +705,7 @@ impl Session {
                 }
             }
             for (i, v) in values.into_iter().enumerate() {
-                // `normalize`: BigInt's `%` keeps the dividend's sign, hence the lift.
-                let mut n = to_bigint(v)? % &p;
-                if n.sign() == Sign::Minus {
-                    n += &p;
-                }
-                let mut words = n.magnitude().to_u32_digits();
+                let mut words = to_field(v, &self.prime)?.to_u32_digits();
                 words.resize(self.n32, 0);
                 for (j, w) in words.iter().enumerate() {
                     self.write
