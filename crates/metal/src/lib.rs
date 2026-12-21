@@ -1,4 +1,4 @@
-//! Apple Metal backend for BN254 Groth16, stages 0-9.
+//! Apple Metal backend for BN254 Groth16, stages 0-9; BLS12-381's is the `bls12_381` module.
 //!
 //! Three facts about this platform shape the whole design, all verified on the M2 Max
 //! this is developed against:

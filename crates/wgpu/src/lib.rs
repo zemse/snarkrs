@@ -1,4 +1,5 @@
 //! A WebGPU backend for the BN254 Groth16 prover, through `wgpu`, on native and in a browser.
+//! BLS12-381's is the `bls12_381` module.
 //!
 //! # State: the whole prover, stages 0 to 9
 //!
