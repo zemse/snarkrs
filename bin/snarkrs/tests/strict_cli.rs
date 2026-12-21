@@ -106,3 +106,49 @@ fn groth16_verify_strict_refuses_leading_zeros() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `from` with an empty section 4, circom's custom-gate list, appended, at `to`. An iden3
+/// file's header counts its sections at byte 8, and a section is an id, a u64 size and its
+/// bytes.
+fn with_custom_gates(from: &Path, to: &Path) {
+    let mut bytes = std::fs::read(from).unwrap();
+    let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    bytes[8..12].copy_from_slice(&(n + 1).to_le_bytes());
+    bytes.extend(4u32.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    std::fs::write(to, bytes).unwrap();
+}
+
+/// A circuit with custom gates is set up with a warning, as snarkjs sets it up, and refused
+/// under `--strict`, which still sets up one without them.
+#[test]
+fn groth16_setup_strict_refuses_custom_gates() {
+    let Some(art) = artifacts(
+        "tiny_mul",
+        &["circuit.r1cs"],
+        "groth16_setup_strict_refuses_custom_gates",
+    ) else {
+        return;
+    };
+    let dir = scratch("setup");
+    std::fs::copy(art.join("circuit.r1cs"), dir.join("plain.r1cs")).unwrap();
+    with_custom_gates(&dir.join("plain.r1cs"), &dir.join("gates.r1cs"));
+    run(&dir, "ptn bn128 4 p0.ptau", 0);
+    run(&dir, "pt2 p0.ptau p.ptau", 0);
+
+    let e = run(&dir, "groth16 setup gates.r1cs p.ptau g.zkey", 0);
+    assert!(e.contains("has custom gates"), "{e}");
+    let e = run(&dir, "groth16 setup gates.r1cs p.ptau gs.zkey --strict", 1);
+    assert!(e.contains("--strict refuses it"), "{e}");
+    assert!(!dir.join("gs.zkey").exists());
+    run(&dir, "g16s gates.r1cs p.ptau gs.zkey -strict", 1);
+
+    let e = run(&dir, "groth16 setup plain.r1cs p.ptau k.zkey --strict", 0);
+    assert!(!e.contains("custom gates"), "{e}");
+    assert_eq!(
+        std::fs::read(dir.join("k.zkey")).unwrap(),
+        std::fs::read(dir.join("g.zkey")).unwrap(),
+        "the ignored section changed the key"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -12,7 +12,8 @@
 //!                                                                          (ptcc)
 //!   snarkrs powersoftau import response <old.ptau> <response> <new.ptau> [-n=NAME]
 //!                                                  [-nopoints]             (ptir)
-//!   snarkrs groth16 setup [circuit.r1cs] [powersoftau.ptau] [circuit_0000.zkey]   (g16s)
+//!   snarkrs groth16 setup [circuit.r1cs] [powersoftau.ptau] [circuit_0000.zkey] [--strict]
+//!                                                                          (g16s)
 //!   snarkrs groth16 prove [circuit_final.zkey] [witness.wtns] [proof.json] [public.json]
 //!                                                                          (g16p)
 //!   snarkrs groth16 fullprove [input.json] [circuit.wasm] [circuit_final.zkey] [proof.json]
@@ -54,7 +55,8 @@
 //! alone where snarkjs takes it and we warn, and `--max-beacon-exp N`, the largest beacon
 //! recomputed (36 by default, up to snarkjs' 63), `groth16 verify --strict` refuses a field
 //! string with leading zeros in public.json or proof.json, which snarkjs reads and we warn
-//! on, and
+//! on, `groth16 setup --strict` refuses a circuit with custom gates, which snarkjs sets up
+//! and we warn on, and
 //! `zkey export verificationkey` and `solidityverifier` take `--allow-unblinded`: without
 //! it they refuse a key with no phase-2 contribution, which snarkjs exports.
 //!
@@ -540,6 +542,11 @@ enum Groth16Cmd {
         out: PathBuf,
         #[command(flatten)]
         backend: CeremonyBackend,
+        /// Refuse a circuit with circom's custom gates (r1cs sections 4 and 5), which is
+        /// set up with a warning otherwise, as snarkjs sets it up: a Groth16 key cannot hold
+        /// them, so every relation they hold is left unconstrained.
+        #[arg(long)]
+        strict: bool,
     },
     /// Prove a witness: zkey + witness -> proof.json and public.json.
     Prove {
@@ -1641,10 +1648,29 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
             ptau,
             out,
             backend,
+            strict,
         } => {
             // The r1cs names the curve; a ptau on the other one is refused by name when the
             // setup opens it.
-            let report = match curve_or_bn254(probe::r1cs_curve(&r1cs)) {
+            let curve = curve_or_bn254(probe::r1cs_curve(&r1cs));
+            // A file that does not open is the setup's to report.
+            let custom_gates = strict
+                && match curve {
+                    CurveId::Bn254 => R1csOf::<Bn254>::open(&r1cs).map(|f| f.uses_custom_gates()),
+                    CurveId::Bls12_381 => {
+                        R1csOf::<Bls12_381>::open(&r1cs).map(|f| f.uses_custom_gates())
+                    }
+                }
+                .unwrap_or(false);
+            if custom_gates {
+                anyhow::bail!(
+                    "{} has custom gates (r1cs sections 4 and 5), which a Groth16 key cannot \
+                     hold, and --strict refuses it: every relation they hold would be left \
+                     unconstrained",
+                    r1cs.display()
+                );
+            }
+            let report = match curve {
                 CurveId::Bn254 => setup::setup(
                     &r1cs,
                     &ptau,

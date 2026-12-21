@@ -150,7 +150,7 @@ snarkrs powersoftau new bn128 12                              # powersOfTau12_00
 snarkrs powersoftau contribute powersOfTau12_0000.ptau pot_0001.ptau -e=... -n=me
 snarkrs powersoftau prepare phase2 pot_0001.ptau powersoftau.ptau
 snarkrs powersoftau truncate powersoftau.ptau [--power 8,10]  # powersoftau_01.ptau ... _11.ptau
-snarkrs groth16 setup circuit.r1cs powersoftau.ptau circuit_0000.zkey
+snarkrs groth16 setup circuit.r1cs powersoftau.ptau circuit_0000.zkey [--strict]
 snarkrs zkey contribute circuit_0000.zkey circuit_final.zkey -e=...
 snarkrs zkey verify circuit.r1cs powersoftau.ptau circuit_final.zkey [--check exact|random] [--strict]
 snarkrs zkey export verificationkey circuit_final.zkey verification_key.json
@@ -201,7 +201,8 @@ took over twice its H check prints a `tip:` naming `--check random` (`SNARKRS_NO
 hides it).
 
 `--strict` refuses what snarkjs takes and the default takes with a warning on stderr:
-`groth16 verify` a field string with leading zeros in public.json or proof.json.
+`groth16 verify` a field string with leading zeros in public.json or proof.json, `groth16
+setup` a circuit with circom's custom gates, which its key leaves unconstrained.
 
 ### BLS12-381
 
@@ -496,7 +497,8 @@ What is left after the December 2026 audit:
 - A ceremony record's kind and a beacon's parameters are covered by no hash, in snarkjs'
   format as in ours. `powersoftau verify --strict` and `zkey verify --strict` refuse a chain
   of beacons alone, which catches a mistake but not a relabelled record.
-- `groth16 setup` ignores circom's custom-gate sections, as snarkjs does, and says so.
+- `groth16 setup` ignores circom's custom-gate sections, as snarkjs does, and says so;
+  `--strict` refuses such a circuit.
 - GPU results are checked by sampling: a ceremony's device products are compared with the
   CPU at a few points, and a proof is caught by `prove`'s self-verify. For a ceremony file
   the backstop is the next party's `powersoftau verify` or `zkey verify`.
