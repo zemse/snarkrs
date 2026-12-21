@@ -491,6 +491,35 @@ struct Scratch {
     staging: Option<Staging>,
 }
 
+impl Scratch {
+    /// Zeroes every buffer that held the witness or anything computed from it: the pinned
+    /// staging, the witness in both forms, the three domain vectors, the transform's
+    /// scratch and H, on the device and then on the host. An error leaves some of it as it
+    /// was, and the caller does not pool a scratch it could not scrub.
+    fn scrub(&mut self, stream: &Arc<CudaStream>) -> Result<(), cudarc::driver::DriverError> {
+        for buf in [
+            &mut self.witness,
+            &mut self.witness_std,
+            &mut self.a,
+            &mut self.b,
+            &mut self.c,
+            &mut self.t,
+            &mut self.h_mont,
+            &mut self.h_std,
+        ] {
+            stream.memset_zeros(buf)?;
+        }
+        stream.synchronize()?;
+        self.host_witness.as_mut_slice()?.fill(0);
+        if let Some(st) = self.staging.as_mut() {
+            for buf in &mut st.bufs {
+                buf.as_mut_slice()?.fill(0);
+            }
+        }
+        Ok(())
+    }
+}
+
 type Pool = Arc<Mutex<Vec<Scratch>>>;
 
 // ---------------------------------------------------------------------------
@@ -1790,10 +1819,15 @@ impl HHandle {
 
 impl Drop for HHandle {
     fn drop(&mut self) {
-        if let Some(s) = self.scratch.take() {
+        if let Some(mut s) = self.scratch.take() {
             // A scratch put back under a queued kernel or copy would be the next proof's
             // to overwrite; one the stream cannot drain is not put back at all.
             if self.pending && self.stream.synchronize().is_err() {
+                return;
+            }
+            // Nor one still holding this proof's witness: the pool's buffers outlive the
+            // proof, and freed device memory goes back to a pool that is never released.
+            if s.scrub(&self.stream).is_err() {
                 return;
             }
             self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(s);

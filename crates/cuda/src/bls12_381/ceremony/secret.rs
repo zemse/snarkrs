@@ -221,7 +221,8 @@ impl BlsCudaCeremony {
     }
 
     /// One slab on the device: `ks[i] * points[i]`, affine, checked. The device's copies of
-    /// the split and of the results are zeroed whether or not the readback holds.
+    /// the split and of the results are zeroed whether or not the readback holds, and
+    /// whether or not the launch and the download got that far.
     fn secret_slab<P: SecGroup>(
         &self,
         kernel: &CudaFunction,
@@ -236,37 +237,44 @@ impl BlsCudaCeremony {
         let per = core::mem::size_of::<Proj<P::Co>>() / 4;
         let src = upload(s, input)?;
         let mut kb = upload(s, ks.as_flattened())?;
-        let cc = upload(s, as_words(core::slice::from_ref(consts)))?;
-        let mut dst: CudaSlice<u32> = alloc(s, n * per)?;
-        let (src_p, k_p, dst_p, cc_p, n32) = (
-            dptr(s, &src),
-            dptr(s, &kb),
-            dptr(s, &dst),
-            dptr(s, &cc),
-            n as u32,
-        );
-        let cfg = LaunchConfig {
-            grid_dim: (n32.div_ceil(FFT_THREADS).max(1), 1, 1),
-            block_dim: (FFT_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut lb = s.launch_builder(kernel);
-        lb.arg(&src_p).arg(&k_p).arg(&dst_p).arg(&cc_p).arg(&n32);
-        // SAFETY: the five parameters match `bls_sec_mul_*` in order and type; `src` holds
-        // `n` packed affines, `kb` `n` scalars of eight words, `dst` `n` projective points,
-        // `cc` the 240 bytes of `BlsSecConsts`, and the kernel guards its tail block.
-        unsafe { lb.launch(cfg) }.map_err(|e| drv("launch bls_sec_mul", e))?;
-        let words = s
-            .clone_dtoh(&dst.slice(..n * per))
-            .map_err(|e| drv("download the secret products", e));
+        let mut dst: Option<CudaSlice<u32>> = None;
+        // Every exit once the split is on the device goes through the wipe below.
+        let words = (|| {
+            let cc = upload(s, as_words(core::slice::from_ref(consts)))?;
+            let out = dst.insert(alloc(s, n * per)?);
+            let (src_p, k_p, dst_p, cc_p, n32) = (
+                dptr(s, &src),
+                dptr(s, &kb),
+                dptr(s, out),
+                dptr(s, &cc),
+                n as u32,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (n32.div_ceil(FFT_THREADS).max(1), 1, 1),
+                block_dim: (FFT_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut lb = s.launch_builder(kernel);
+            lb.arg(&src_p).arg(&k_p).arg(&dst_p).arg(&cc_p).arg(&n32);
+            // SAFETY: the five parameters match `bls_sec_mul_*` in order and type; `src`
+            // holds `n` packed affines, `kb` `n` scalars of eight words, `dst` `n`
+            // projective points, `cc` the 240 bytes of `BlsSecConsts`, and the kernel
+            // guards its tail block.
+            unsafe { lb.launch(cfg) }.map_err(|e| drv("launch bls_sec_mul", e))?;
+            s.clone_dtoh(&out.slice(..n * per))
+                .map_err(|e| drv("download the secret products", e))
+        })();
         // The split is the key, and a result's representative followed it.
         let wiped = s
             .memset_zeros(&mut kb)
-            .and_then(|()| s.memset_zeros(&mut dst))
+            .and_then(|()| dst.as_mut().map_or(Ok(()), |d| s.memset_zeros(d)))
             .and_then(|()| s.synchronize())
             .map_err(|e| drv("zero the secret key scale's buffers", e));
         let mut words = words?;
-        wiped?;
+        if let Err(e) = wiped {
+            words.fill(0);
+            return Err(e);
+        }
         crate::fault::stored(&mut words);
         let got = read::<P>(&words, points, scalars);
         words.fill(0);
@@ -287,6 +295,7 @@ fn read<P: SecGroup>(
     let mut packed =
         P::from_words(words).ok_or_else(|| super::super::msm::wrong(what, "length"))?;
     if !packed.par_iter().all(|p| p.0.iter().all(Reduced::reduced)) {
+        packed.fill(Proj::default());
         return Err(super::super::msm::wrong(
             what,
             "a coordinate is not a reduced residue",
@@ -315,8 +324,9 @@ fn read<P: SecGroup>(
     let mut at = vec![0, n / 2, n - 1];
     at.dedup();
     let mut want: Vec<Affine<P>> = at.iter().map(|&i| points[i]).collect();
-    let pick: Vec<RawFr> = at.iter().map(|&i| scalars[i]).collect();
+    let mut pick: Vec<RawFr> = at.iter().map(|&i| scalars[i]).collect();
     cpu::<P>(&mut want, &pick);
+    pick.fill(RawFr::ZERO);
     if at.iter().zip(&want).any(|(&i, w)| affine[i] != *w) {
         return Err(super::super::msm::wrong(
             what,

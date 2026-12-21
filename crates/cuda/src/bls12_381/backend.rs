@@ -313,6 +313,29 @@ struct WitnessIn {
     grouping: Option<Grouping>,
 }
 
+impl WitnessIn {
+    /// Zeroes the witness on the device, in every form a proof uploaded it, and its
+    /// classes and grouped values on the host, `outs` beside them: the device memory goes
+    /// back to a pool that hands it out again unzeroed. Best effort, as on the error path
+    /// of a proof whose stream has failed nothing more can be queued on it.
+    fn scrub(&mut self, s: &Arc<CudaStream>, outs: &mut [&mut CudaSlice<u32>]) {
+        let mut bufs: Vec<&mut CudaSlice<u32>> =
+            vec![&mut self.std_dev, &mut self.general_dev, &mut self.ones_dev];
+        bufs.extend(self.mont.as_mut());
+        if let Some(g) = self.grouping.as_mut() {
+            g.members.fill(0);
+            g.values.fill(PackedScalar::default());
+            bufs.extend([&mut g.members_dev, &mut g.values_dev]);
+        }
+        for b in bufs.into_iter().chain(outs.iter_mut().map(|b| &mut **b)) {
+            let _ = s.memset_zeros(b);
+        }
+        let _ = s.synchronize();
+        self.general.fill(0);
+        self.ones.fill(0);
+    }
+}
+
 /// The general entries grouped by value: `members[start[g] .. start[g + 1]]` share the
 /// scalar `values[g]`.
 struct Grouping {
@@ -481,16 +504,21 @@ impl BlsCudaCircuit {
                     .for_each(|(d, w)| PackedFr::pack_into(w, d));
             }
             let s = self.stream();
-            return Ok(WitnessIn {
-                mont: mont.then(|| upload(s, as_words(&mont_host))).transpose()?,
-                std_dev: upload(s, as_words(&std_host))?,
-                general_dev: upload(s, &[])?,
-                ones_dev: upload(s, &[])?,
-                c: Classes::default(),
-                general: Vec::new(),
-                ones: Vec::new(),
-                grouping: None,
-            });
+            let up = (|| {
+                Ok(WitnessIn {
+                    mont: mont.then(|| upload(s, as_words(&mont_host))).transpose()?,
+                    std_dev: upload(s, as_words(&std_host))?,
+                    general_dev: upload(s, &[])?,
+                    ones_dev: upload(s, &[])?,
+                    c: Classes::default(),
+                    general: Vec::new(),
+                    ones: Vec::new(),
+                    grouping: None,
+                })
+            })();
+            std_host.fill(PackedScalar::default());
+            mont_host.fill(PackedFr::default());
+            return up;
         }
         // Per chunk: (general, ones, widest, widest private) after packing it.
         let parts: Vec<(Vec<u32>, Vec<u32>, u32, u32)> = witness
@@ -538,18 +566,23 @@ impl BlsCudaCircuit {
         }
         c.general = general.len();
         c.ones = ones.len();
-        let grouping = self.grouping(&c, &general, &std_host)?;
         let s = self.stream();
-        Ok(WitnessIn {
-            mont: mont.then(|| upload(s, as_words(&mont_host))).transpose()?,
-            std_dev: upload(s, as_words(&std_host))?,
-            general_dev: upload(s, &general)?,
-            ones_dev: upload(s, &ones)?,
-            c,
-            general,
-            ones,
-            grouping,
-        })
+        let up = self.grouping(&c, &general, &std_host).and_then(|grouping| {
+            Ok(WitnessIn {
+                mont: mont.then(|| upload(s, as_words(&mont_host))).transpose()?,
+                std_dev: upload(s, as_words(&std_host))?,
+                general_dev: upload(s, &general)?,
+                ones_dev: upload(s, &ones)?,
+                c,
+                general,
+                ones,
+                grouping,
+            })
+        });
+        // What the device has is scrubbed with the proof; the host's copies go now.
+        std_host.fill(PackedScalar::default());
+        mont_host.fill(PackedFr::default());
+        up
     }
 
     /// The general entries grouped by value, a group cut after [`GROUP_CAP`] members, when
@@ -1223,6 +1256,15 @@ impl HHandle {
     }
 }
 
+impl Drop for HHandle {
+    /// H is the witness's image; the memory goes back to a pool that hands it out again
+    /// unzeroed. Best effort, as in [`WitnessIn::scrub`].
+    fn drop(&mut self) {
+        let _ = self.stream.memset_zeros(&mut self.h_std);
+        let _ = self.stream.synchronize();
+    }
+}
+
 impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
     fn backend_name(&self) -> &'static str {
         NAME
@@ -1248,22 +1290,37 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         let start = Instant::now();
-        let packed = PackedFr::pack_slice(witness);
-        let wit = upload(self.stream(), as_words(&packed))?;
+        let mut packed = PackedFr::pack_slice(witness);
+        let wit = upload(self.stream(), as_words(&packed));
+        packed.fill(PackedFr::default());
+        let mut wit = wit?;
         t.gather_us += start.elapsed().as_micros() as u64;
         let start = Instant::now();
-        let (vectors, h_std) = self.alloc_stage_out()?;
-        self.stages.launch(
-            &self.gpu.stages,
-            self.stream(),
-            &wit,
-            &vectors,
-            &h_std,
-            self.constant(),
-        )?;
-        self.stream()
-            .synchronize()
-            .map_err(|e| drv("synchronize stages 0 to 4", e))?;
+        let s = self.stream();
+        let (mut vectors, h_std) = match self.alloc_stage_out() {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = s.memset_zeros(&mut wit).and_then(|()| s.synchronize());
+                return Err(e);
+            }
+        };
+        let ran = self
+            .stages
+            .launch(&self.gpu.stages, s, &wit, &vectors, &h_std, self.constant())
+            .and_then(|()| {
+                s.synchronize()
+                    .map_err(|e| drv("synchronize stages 0 to 4", e))
+            });
+        // The witness and its three domain images; H goes with its handle.
+        let _ = s
+            .memset_zeros(&mut wit)
+            .and_then(|()| s.memset_zeros(&mut vectors))
+            .and_then(|()| s.synchronize());
+        if let Err(e) = ran {
+            let mut h_std = h_std;
+            let _ = s.memset_zeros(&mut h_std).and_then(|()| s.synchronize());
+            return Err(e);
+        }
         t.ntt_us += start.elapsed().as_micros() as u64;
         let n = self.n();
         Ok(HPolyOf::Device {
@@ -1309,8 +1366,10 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
             .map(|h| &h.h_std)
             .or(own.as_ref())
             .expect("one of the two");
-        let w = self.witness_in(witness, false)?;
+        let mut w = self.witness_in(witness, false)?;
         let r = self.run_msms(witness, &w, h_std, &|| Ok(()));
+        let mut own = own;
+        w.scrub(self.stream(), &mut own.iter_mut().collect::<Vec<_>>());
         t.msm_us += start.elapsed().as_micros() as u64;
         r
     }
@@ -1325,10 +1384,16 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         let start = Instant::now();
-        let w = self.witness_in(witness, true)?;
+        let mut w = self.witness_in(witness, true)?;
         t.gather_us += start.elapsed().as_micros() as u64;
         let start = Instant::now();
-        let (vectors, h_std) = self.alloc_stage_out()?;
+        let (mut vectors, mut h_std) = match self.alloc_stage_out() {
+            Ok(v) => v,
+            Err(e) => {
+                w.scrub(self.stream(), &mut []);
+                return Err(e);
+            }
+        };
         let wit = w.mont.as_ref().expect("packed in Montgomery form");
         let r = self.run_msms(witness, &w, &h_std, &|| {
             self.stages.launch(
@@ -1340,6 +1405,7 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
                 self.constant(),
             )
         });
+        w.scrub(self.stream(), &mut [&mut vectors, &mut h_std]);
         t.msm_us += start.elapsed().as_micros() as u64;
         r
     }
@@ -1371,15 +1437,22 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
             || PackedFr::pack_slice(b_rows),
         );
         let (ra, rb) = (upload(s, as_words(&ra))?, upload(s, as_words(&rb))?);
-        let w = self.witness_in(witness, false)?;
+        let mut w = self.witness_in(witness, false)?;
         t.gather_us += start.elapsed().as_micros() as u64;
         let start = Instant::now();
-        let (vectors, h_std) = self.alloc_stage_out()?;
+        let (mut vectors, mut h_std) = match self.alloc_stage_out() {
+            Ok(v) => v,
+            Err(e) => {
+                w.scrub(self.stream(), &mut []);
+                return Err(e);
+            }
+        };
         let rows = (&ra, &rb, a_rows.len());
         let r = self.run_msms(witness, &w, &h_std, &|| {
             self.stages
                 .launch_rows(&self.gpu.stages, self.stream(), rows, &vectors, &h_std)
         });
+        w.scrub(self.stream(), &mut [&mut vectors, &mut h_std]);
         t.msm_us += start.elapsed().as_micros() as u64;
         r
     }
