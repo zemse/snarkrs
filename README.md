@@ -326,12 +326,13 @@ query point, G1 and G2, at load instead, on either curve: on js_16x16_d32 that a
 
 ### witnesses
 
-`wtns calculate` and `groth16 fullprove` take circom's `circuit_js/circuit.wasm` or the
-native binary `circom --c` builds. The file's first bytes decide which, not its name:
+`wtns calculate` and `groth16 fullprove` take circom's `circuit_js/circuit.wasm` or, with
+`--native`, the native binary `circom --c` builds. The file's first bytes decide which, not
+its name, and an executable is refused without `--native`, since it runs outside the sandbox:
 
 ```sh
 snarkrs wtns calculate circuit_js/circuit.wasm input.json witness.wtns
-snarkrs wtns calculate circuit_cpp/circuit input.json witness.wtns   # circuit.dat beside it
+snarkrs wtns calculate circuit_cpp/circuit input.json witness.wtns --native  # circuit.dat beside it
 snarkrs groth16 fullprove input.json circuit_js/circuit.wasm circuit_final.zkey \
         proof.json public.json [--backend cpu|wgpu|metal|cuda] [...groth16 prove's options]
 ```

@@ -372,8 +372,8 @@ fn stand_in(dir: &Path, name: &str, fixture: &Path) -> PathBuf {
     bin
 }
 
-/// The same commands with a native binary where the wasm was: detected by content, not
-/// by name.
+/// The same commands with a native binary where the wasm was and `--native`: detected by
+/// content, not by name.
 #[cfg(unix)]
 #[test]
 fn native_binaries_work_where_the_wasm_did() {
@@ -385,7 +385,7 @@ fn native_binaries_work_where_the_wasm_did() {
     let input = tiny.join("input.json");
     let zkey = tiny.join("circuit.zkey");
 
-    let line = format!("wc circuit {} w.wtns", input.display());
+    let line = format!("wc circuit {} w.wtns --native", input.display());
     let o = snarkrs(&dir, &line);
     expect(&o, 0, &line);
     assert!(err(&o).starts_with(TIP), "{}", err(&o));
@@ -395,7 +395,7 @@ fn native_binaries_work_where_the_wasm_did() {
     );
 
     let line = format!(
-        "groth16 fullprove {} {} {} proof.json public.json",
+        "groth16 fullprove {} {} {} proof.json public.json --native",
         input.display(),
         bin.display(),
         zkey.display()
@@ -421,7 +421,7 @@ fn native_binaries_work_where_the_wasm_did() {
     std::fs::write(&other, snarkrs_witness::wtns_bytes(&w)).unwrap();
     let wrong = stand_in(&dir, "wrong", &other);
     let line = format!(
-        "g16f {} {} {} p2.json s2.json",
+        "g16f {} {} {} p2.json s2.json --native",
         input.display(),
         wrong.display(),
         zkey.display()
@@ -469,11 +469,54 @@ fn a_native_failure_forwards_its_stderr() {
     .unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(dir.join("circuit.dat"), b"").unwrap();
-    let o = snarkrs(&dir, "wc circuit input.json w.wtns");
+    let o = snarkrs(&dir, "wc circuit input.json w.wtns --native");
     expect(&o, 1, "wc");
     assert!(err_less_tip(&o).contains("Only 0 out of 2"), "{}", err(&o));
     assert!(err(&o).contains("killed by SIGABRT"), "{}", err(&o));
     assert!(!err(&o).contains(TIP));
     assert!(!dir.join("w.wtns").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// cli-supply-chain-4: an executable under the wasm's name, `circuit.wasm` with an empty
+/// `.dat` beside it, is not run by `wtns calculate` or `fullprove` without `--native`. The
+/// refusal names the flag and the script leaves no marker; with `--native` it runs.
+#[cfg(unix)]
+#[test]
+fn a_native_binary_runs_only_with_native() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("native-opt-in");
+    std::fs::write(dir.join("input.json"), "{}").unwrap();
+    let marker = dir.join("ran");
+    let bin = dir.join("circuit.wasm");
+    std::fs::write(
+        &bin,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("circuit.wasm.dat"), b"").unwrap();
+
+    for line in [
+        "wc",
+        "wtns calculate circuit.wasm input.json w.wtns",
+        "g16f",
+    ] {
+        let o = snarkrs(&dir, line);
+        expect(&o, 1, line);
+        assert!(err(&o).contains("--native"), "{line}: {}", err(&o));
+        assert!(
+            err(&o).contains("outside the wasm sandbox"),
+            "{line}: {}",
+            err(&o)
+        );
+        assert!(!marker.exists(), "{line} ran the executable");
+        assert!(!dir.join("w.wtns").exists());
+    }
+
+    let line = "wc circuit.wasm input.json w.wtns --native";
+    let o = snarkrs(&dir, line);
+    expect(&o, 1, line);
+    assert!(marker.exists(), "{line} did not run the executable");
     std::fs::remove_dir_all(&dir).ok();
 }

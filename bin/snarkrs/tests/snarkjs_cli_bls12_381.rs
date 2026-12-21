@@ -225,9 +225,9 @@ fn stand_in(dir: &Path, name: &str, fixture: &Path) -> PathBuf {
     bin
 }
 
-/// `wtns calculate` and `groth16 fullprove` take a native binary built with `circom --c -p
-/// bls12381`, here a stand-in writing snarkjs' witness, and refuse a BN254 one by name;
-/// snarkjs verifies the proof.
+/// `wtns calculate --native` and `groth16 fullprove --native` take a native binary built
+/// with `circom --c -p bls12381`, here a stand-in writing snarkjs' witness, and refuse a
+/// BN254 one by name; snarkjs verifies the proof.
 #[cfg(unix)]
 #[test]
 fn native_binaries_prove_on_bls12_381() {
@@ -242,8 +242,8 @@ fn native_binaries_prove_on_bls12_381() {
     stage(&dir, &art);
     stand_in(&dir, "circuit", &art.join("circuit.wtns"));
     for line in [
-        "wtns calculate circuit input.json w.wtns",
-        "g16f input.json circuit circuit.zkey f.json f_public.json",
+        "wtns calculate circuit input.json w.wtns --native",
+        "g16f input.json circuit circuit.zkey f.json f_public.json --native",
         "g16v vkey.json f_public.json f.json",
     ] {
         expect(&snarkrs(&dir, line), 0, line);
@@ -259,7 +259,7 @@ fn native_binaries_prove_on_bls12_381() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts/tiny_mul/circuit.wtns");
     if bn254.is_file() {
         stand_in(&dir, "bn", &bn254);
-        let line = "g16f input.json bn circuit.zkey p.json q.json";
+        let line = "g16f input.json bn circuit.zkey p.json q.json --native";
         let o = snarkrs(&dir, line);
         expect(&o, 1, line);
         assert!(

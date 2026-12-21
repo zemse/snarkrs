@@ -16,9 +16,9 @@
 //!   snarkrs groth16 prove [circuit_final.zkey] [witness.wtns] [proof.json] [public.json]
 //!                                                                          (g16p)
 //!   snarkrs groth16 fullprove [input.json] [circuit.wasm] [circuit_final.zkey] [proof.json]
-//!                                                  [public.json]           (g16f)
+//!                                                  [public.json] [--native] (g16f)
 //!   snarkrs groth16 verify [verification_key.json] [public.json] [proof.json]     (g16v)
-//!   snarkrs wtns calculate [circuit.wasm] [input.json] [witness.wtns]      (wc)
+//!   snarkrs wtns calculate [circuit.wasm] [input.json] [witness.wtns] [--native]  (wc)
 //!   snarkrs wtns debug [circuit.wasm] [input.json] [witness.wtns] [circuit.sym] [-g] [-s] [-t]
 //!                                                                          (wd)
 //!   snarkrs zkey contribute <in.zkey> <out.zkey> [-e=TEXT] [-n=NAME]       (zkc)
@@ -46,7 +46,8 @@
 //! `--stage-timings`, `--self-verify true|false`, `--vkey vkey.json`, `--fallback`,
 //! `--constant-work` and `--threads N`, the ceremony commands take `--backend cpu|metal`
 //! (and `cuda` for `groth16 setup`, `zkey verify r1cs` and `ptau prepare`, and on BLS12-381
-//! for every ceremony command),
+//! for every ceremony command), `wtns calculate` and `fullprove` take `--native`, without
+//! which an executable generator that is not wasm is refused,
 //! `zkey verify` takes `--check exact|random` (or `--check-exact`, `--check-random`), and
 //! `zkey export verificationkey` and `solidityverifier` take `--allow-unblinded`: without
 //! it they refuse a key with no phase-2 contribution, which snarkjs exports.
@@ -498,6 +499,16 @@ struct ProveOpts {
     subgroup_check: bool,
 }
 
+/// `--native`, for the commands that run a witness generator. Ours, not snarkjs'.
+#[derive(clap::Args)]
+struct Native {
+    /// Run the generator when it is an executable and not a wasm module: circom's --c
+    /// binary. It runs as you, outside the wasm sandbox, so without this flag such a file
+    /// is refused, whatever its name.
+    #[arg(long)]
+    native: bool,
+}
+
 #[derive(Subcommand)]
 enum Groth16Cmd {
     /// Phase 2 setup: circuit + prepared powers of tau -> an initial zkey.
@@ -543,8 +554,9 @@ enum Groth16Cmd {
     },
     /// Compute the witness and prove it: input.json -> proof.json and public.json.
     ///
-    /// The generator is circom's circuit.wasm or the native binary `circom --c` builds,
-    /// told apart by content. With the wasm the witness never touches the disk.
+    /// The generator is circom's circuit.wasm or, with --native, the native binary
+    /// `circom --c` builds, told apart by content. With the wasm the witness never touches
+    /// the disk.
     Fullprove {
         /// The circuit's input signals.
         #[arg(default_value = "input.json")]
@@ -565,6 +577,8 @@ enum Groth16Cmd {
         public: PathBuf,
         #[command(flatten)]
         opts: ProveOpts,
+        #[command(flatten)]
+        native: Native,
     },
     /// Verify a proof against snarkjs' verification_key.json.
     Verify {
@@ -904,8 +918,8 @@ enum R1csExportCmd {
 enum WtnsCmd {
     /// Compute the witness for an input, byte for byte the file snarkjs writes.
     ///
-    /// The generator is circom's circuit.wasm, or the native binary `circom --c` builds
-    /// (with its .dat beside it), told apart by content and not by name.
+    /// The generator is circom's circuit.wasm or, with --native, the native binary
+    /// `circom --c` builds (with its .dat beside it), told apart by content and not by name.
     Calculate {
         /// The witness generator: circom's wasm or native binary.
         #[arg(default_value = "circuit.wasm")]
@@ -916,6 +930,8 @@ enum WtnsCmd {
         /// Where the witness goes.
         #[arg(default_value = "witness.wtns")]
         witness: PathBuf,
+        #[command(flatten)]
+        native: Native,
     },
     /// Compute the witness with the module's own sanity checks on. Wasm only.
     Debug {
@@ -1616,11 +1632,12 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
             proof,
             public,
             opts,
+            native: Native { native },
         } => match probe::zkey_curve(&zkey) {
             Ok(CurveId::Bls12_381) => {
-                run_fullprove::<Bls12_381>(&input, &wasm, &zkey, &proof, &public, &opts)
+                run_fullprove::<Bls12_381>(&input, &wasm, native, &zkey, &proof, &public, &opts)
             }
-            _ => run_fullprove::<Bn254>(&input, &wasm, &zkey, &proof, &public, &opts),
+            _ => run_fullprove::<Bn254>(&input, &wasm, native, &zkey, &proof, &public, &opts),
         },
         Groth16Cmd::Verify {
             vkey,
@@ -2153,15 +2170,17 @@ fn witness_failed(e: &WitnessError) -> u8 {
     1
 }
 
-/// The witness for `input`, in memory, from either kind of generator.
+/// The witness for `input`, in memory, from either kind of generator; a native one only
+/// with `allow_native`.
 fn generate_witness<C: CliCurve>(
     generator: &Path,
+    allow_native: bool,
     input: &Path,
 ) -> Result<Vec<C::ScalarField>, WitnessError> {
     // snarkjs reads the input before it opens the wasm, so a missing input is reported
     // first.
     let text = snarkrs_witness::read_file(input)?;
-    match native::detect(generator, false)? {
+    match native::detect(generator, allow_native)? {
         native::Kind::Wasm => wasm_witness(&calculator(generator)?, &text, false),
         native::Kind::Native => C::native_witness(generator, input),
     }
@@ -2254,9 +2273,12 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
             wasm,
             input,
             witness,
+            native: Native {
+                native: allow_native,
+            },
         } => {
             let done = snarkrs_witness::read_file(&input).and_then(|text| {
-                match native::detect(&wasm, false)? {
+                match native::detect(&wasm, allow_native)? {
                     native::Kind::Wasm => wasm_witness_to_file(&wasm, &text, false, &witness),
                     native::Kind::Native => native::calculate_to_file(&wasm, &input, &witness),
                 }
@@ -2369,12 +2391,14 @@ fn run_r1cs_of<C: CeremonyCurve>(cmd: R1csCmd) -> Result<u8> {
 fn run_fullprove<C: CliCurve>(
     input: &Path,
     generator: &Path,
+    allow_native: bool,
     zkey: &Path,
     proof: &Path,
     public: &Path,
     opts: &ProveOpts,
 ) -> Result<u8> {
-    let generate = || generate_witness::<C>(generator, input).map_err(anyhow::Error::from);
+    let generate =
+        || generate_witness::<C>(generator, allow_native, input).map_err(anyhow::Error::from);
     match run_prove::<C>(
         zkey,
         WitnessFrom::Generate(Box::new(generate)),
