@@ -604,8 +604,8 @@ mod tests {
     #[test]
     fn our_value_options_take_the_next_token() {
         assert_eq!(
-            clap("g16p --backend metal c.zkey w.wtns --self-verify false -vkey v.json").join(" "),
-            "groth16 prove c.zkey w.wtns --backend=metal --self-verify=false --vkey=v.json"
+            clap("g16p --backend metal c.zkey w.wtns --self-verify true -vkey v.json").join(" "),
+            "groth16 prove c.zkey w.wtns --backend=metal --self-verify=true --vkey=v.json"
         );
         assert_eq!(
             clap("g16p -backend=cpu").join(" "),

@@ -221,3 +221,45 @@ fn constant_work_proves_on_every_enabled_backend() {
     }
     std::fs::remove_dir_all(&out).ok();
 }
+
+/// A witness that does not satisfy the circuit fails the self-verify, and the error points
+/// at the witness, the key and the backend, never at turning the check off: from a hostile
+/// key, the unverified proof is what carries the witness out. `--self-verify false` still
+/// writes it.
+#[test]
+fn a_failed_self_verify_does_not_suggest_turning_it_off() {
+    let Some(tiny) = artifact("tiny_mul") else {
+        resources::skip("self_verify: no tiny_mul");
+        return;
+    };
+    let out = scratch("self-verify");
+    let mut w = snarkrs_formats::wtns::Witness::load(&tiny.join("circuit.wtns"))
+        .unwrap()
+        .0;
+    let last = w.len() - 1;
+    w[last] += snarkrs_field::Fr::from(1u64);
+    let wtns = out.join("bad.wtns");
+    std::fs::write(&wtns, snarkrs_witness::wtns_bytes(&w)).unwrap();
+
+    let o = prove(&tiny.join("circuit.zkey"), &wtns, &out, None);
+    assert_eq!(o.status.code(), Some(1), "{}", said(&o));
+    let text = said(&o);
+    assert!(text.contains("Nothing has been written"), "{text}");
+    assert!(text.contains("zkey verify"), "{text}");
+    assert!(text.contains("--backend cpu"), "{text}");
+    assert!(!text.contains("self-verify"), "{text}");
+    assert!(!out.join("proof.json").exists());
+
+    let o = Command::new(env!("CARGO_BIN_EXE_snarkrs"))
+        .args(["groth16", "prove"])
+        .arg(tiny.join("circuit.zkey"))
+        .arg(&wtns)
+        .arg(out.join("proof.json"))
+        .arg(out.join("public.json"))
+        .args(["--self-verify", "false"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", said(&o));
+    assert!(out.join("proof.json").is_file());
+    std::fs::remove_dir_all(&out).ok();
+}

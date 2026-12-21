@@ -463,7 +463,9 @@ struct ProveOpts {
     #[arg(long)]
     stage_timings: bool,
     /// Verify the proof before writing it, and fail rather than emit one that does not
-    /// verify. On by default; the cost is under 3% of a proof.
+    /// verify. On by default; the cost is under 3% of a proof. Off, a key from someone
+    /// else can read the witness out of a proof that fails it, so keep it on for any key
+    /// `zkey verify` has not checked.
     #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
     self_verify: bool,
     /// The circuit's verification_key.json, from a source independent of the zkey.
@@ -2648,9 +2650,14 @@ fn run_prove<C: CliCurve>(
         } else {
             prove(circuit.as_ref(), w, &mut rng, &mut t).map_err(Into::into)
         };
+        // No hint to turn the check off: from a hostile key, an unverified proof is what
+        // carries the witness out (`prove`'s docs).
         attempt.map_err(|e| {
             e.context(
-                "Nothing has been written. Re-run with --self-verify=false to write it anyway.",
+                "Nothing has been written. A proof that fails its own key is a wrong witness, a \
+                 bad key or a faulty backend: check the witness with `snarkrs wtns check`, the \
+                 key with `snarkrs zkey verify` against the circuit and the ptau, and retry \
+                 with --backend cpu.",
             )
         })?
     } else {
