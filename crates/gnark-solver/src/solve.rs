@@ -11,6 +11,7 @@ use crate::hints::HintOf;
 use crate::r1cs::{gnark_text, uvarint, Op, CONSTANT};
 use crate::{GnarkR1csOf, RawOps, SolutionOf, SolveError, SolverField};
 use rayon::prelude::*;
+use snarkrs_field::wipe::Wiped;
 use snarkrs_field::Fr;
 use std::collections::BTreeMap;
 
@@ -386,7 +387,7 @@ impl<F: SolverField> Run<'_, F> {
         };
         let id = cd[1];
         let n_inputs = cd[2] as usize;
-        let mut inputs = Vec::with_capacity(n_inputs);
+        let mut inputs = Wiped::with_capacity(n_inputs);
         let mut j = 3;
         for _ in 0..n_inputs {
             let n = cd[j] as usize;
@@ -403,14 +404,14 @@ impl<F: SolverField> Run<'_, F> {
             j += 1 + 2 * n;
         }
         let (from, to) = (cd[j] as usize, cd[j + 1] as usize);
-        let mut outputs = vec![F::zero(); to - from];
+        let mut outputs = Wiped::from(vec![F::zero(); to - from]);
         let (name, f) = &self.hints[&id];
         f(&inputs, &mut outputs).map_err(|message| SolveError::Hint {
             id,
             name: name.clone(),
             message,
         })?;
-        for (i, v) in outputs.into_iter().enumerate() {
+        for (i, &v) in outputs.iter().enumerate() {
             // SAFETY: the reader gave these wires to this instruction alone.
             unsafe { self.w.set(from + i, v) };
         }

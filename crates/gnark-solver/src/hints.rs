@@ -74,14 +74,18 @@ pub fn ith_bit<F: PrimeField>(inputs: &[F], outputs: &mut [F]) -> Result<(), Str
     Ok(())
 }
 
-/// `bits.nTrits`: the low base-3 digits of the input, one per output.
+/// `bits.nTrits`: the low base-3 digits of the input, one per output. Divided by 3 in place,
+/// limb by limb, so no copy of the input goes to the heap.
 pub fn n_trits<F: PrimeField>(inputs: &[F], outputs: &mut [F]) -> Result<(), String> {
-    let mut n = num_bigint::BigUint::from_bytes_le(&one_input(inputs)?.into_bigint().to_bytes_le());
-    let three = num_bigint::BigUint::from(3u32);
+    let mut n = one_input(inputs)?.into_bigint();
     for o in outputs.iter_mut() {
-        let digit = &n % &three;
-        *o = F::from(digit.iter_u64_digits().next().unwrap_or(0));
-        n /= &three;
+        let mut digit = 0u128;
+        for limb in n.as_mut().iter_mut().rev() {
+            let x = (digit << 64) | u128::from(*limb);
+            *limb = (x / 3) as u64;
+            digit = x % 3;
+        }
+        *o = F::from(digit as u64);
     }
     Ok(())
 }
@@ -116,6 +120,16 @@ mod tests {
         assert_eq!(out, [0, 1, 1, 0, 1].map(|b: u64| Fr::from(b)));
         n_trits(&[Fr::from(5u64 + 2 * 9 + 81)], &mut out).unwrap();
         assert_eq!(out, [2, 1, 2, 0, 1].map(|b: u64| Fr::from(b)));
+        // A full-width input, against the integer's own base-3 digits.
+        let x = -Fr::from(12345u64);
+        let mut trits = [Fr::zero(); 161];
+        n_trits(&[x], &mut trits).unwrap();
+        let mut n = num_bigint::BigUint::from_bytes_le(&x.into_bigint().to_bytes_le());
+        for t in trits {
+            let digit = &n % 3u32;
+            assert_eq!(t, Fr::from(digit.iter_u64_digits().next().unwrap_or(0)));
+            n /= 3u32;
+        }
         let mut one = [Fr::zero()];
         ith_bit(&[Fr::from(8u64), Fr::from(3u64)], &mut one).unwrap();
         assert_eq!(one[0], Fr::from(1u64));

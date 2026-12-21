@@ -30,6 +30,7 @@ pub use r1cs::{GnarkR1cs, GnarkR1csOf};
 pub use solve::{Solver, SolverOf};
 pub use terms::Term;
 
+use snarkrs_field::wipe::{wipe, Wiped};
 use snarkrs_field::{Fr, PrimeField};
 
 /// A scalar field a gnark R1CS can be over: BN254's or BLS12-381's `Fr`, both four
@@ -122,13 +123,22 @@ solver_field!(
 pub type Solution = SolutionOf<Fr>;
 
 /// What gnark's `Solve` returns for an R1CS, less `C`, which the Groth16 prover never reads.
-pub struct SolutionOf<F> {
+/// Its vectors are zeroed when it drops.
+pub struct SolutionOf<F: Copy> {
     /// Every wire: the one wire, public, secret, internal.
     pub w: Vec<F>,
     /// Per constraint, `L·w`.
     pub a: Vec<F>,
     /// Per constraint, `R·w`.
     pub b: Vec<F>,
+}
+
+impl<F: Copy> Drop for SolutionOf<F> {
+    fn drop(&mut self) {
+        for v in [&mut self.w, &mut self.a, &mut self.b] {
+            wipe(v);
+        }
+    }
 }
 
 /// The marker gnark-crypto's `unsafe.WriteMarker` writes.
@@ -140,7 +150,7 @@ impl<F: SolverField> SolutionOf<F> {
     /// Montgomery limbs, little-endian.
     pub fn write_dump(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
         out.write_all(&DUMP_MARKER.to_le_bytes())?;
-        let mut buf = Vec::with_capacity(1 << 20);
+        let mut buf = Wiped::with_capacity(1 << 20);
         for v in [&self.w, &self.a, &self.b] {
             out.write_all(&(v.len() as u64).to_le_bytes())?;
             for chunk in v.chunks(1 << 15) {
