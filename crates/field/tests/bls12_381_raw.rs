@@ -182,6 +182,49 @@ fn fq2_matches_ark() {
     }
 }
 
+/// aarch64's `Fr` multiply takes a row's quotient word and the carry out of its low word
+/// without multiplying: every edge of that word, in each of the four rows.
+#[test]
+fn fr_mul_quotient_words_match_portable() {
+    let mut rng = StdRng::seed_from_u64(256);
+    // (2^32 + 1)^-1 mod 2^64, the low word whose quotient word is all ones.
+    let inv = (0..6).fold(1u64, |x, _| {
+        x.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul((1 << 32) + 1)))
+    });
+    assert_eq!(inv.wrapping_mul((1 << 32) + 1), 1);
+    let mut lows = vec![0, 1, 2, u64::MAX, u64::MAX - 1, inv, inv.wrapping_neg()];
+    for bit in [31, 32, 33, 63] {
+        lows.extend([1 << bit, (1 << bit) - 1, (1u64 << bit).wrapping_neg()]);
+    }
+    for &low in &lows {
+        for row in 0..4 {
+            // `b` is one word, so row `row` starts from `a` times it alone and the rows after
+            // it from what the reduction left.
+            for word in [1, 3, u64::MAX] {
+                let mut b = [0u64; 4];
+                b[row] = word;
+                if row == 3 {
+                    b[row] = word.min(FR_MOD[3] - 1);
+                }
+                let mut a = RawFr::from_fr(&Fr::rand(&mut rng));
+                // With random words over the low one, then alone.
+                for _ in 0..2 {
+                    a.0[0] = low;
+                    let (x, y) = (a, RawFr(b));
+                    assert_eq!(x.mul(y), portable::fr_mul(x, y), "{low:#x} row {row}");
+                    assert_eq!(y.mul(x), portable::fr_mul(y, x), "{low:#x} row {row}");
+                    assert_eq!(
+                        x.mul(y).to_fr(),
+                        x.to_fr() * y.to_fr(),
+                        "{low:#x} row {row}"
+                    );
+                    a.0[1..].fill(0);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn fr_matches_ark() {
     let mut rng = StdRng::seed_from_u64(255);

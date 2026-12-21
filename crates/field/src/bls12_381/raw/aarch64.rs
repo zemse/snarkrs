@@ -673,9 +673,15 @@ pub(super) fn mont_sqr6(a: [u64; 6], m: &[u64; 6], n0: u64) -> [u64; 6] {
     t
 }
 
-/// The 4-limb no-final-carry CIOS for Fr, a row per word of `b`.
+/// The 4-limb no-final-carry CIOS for Fr, a row per word of `b`, for Fr's modulus alone:
+/// `m[0]` is `2^64 - 2^32 + 1` and `n0` is `-(2^32 + 1)`, so a row's quotient word is
+/// `-(t0 + (t0 << 32))`, an add and a negation where the general row multiplies by `n0`, and
+/// `t0` plus the low word of its product with `m[0]` is zero with a carry exactly when `t0`
+/// is not zero, a compare with one where the general row multiplies and adds. 60 multiplies
+/// where it spends 68.
 #[inline(always)]
 pub(super) fn mont_mul4(a: [u64; 4], b: &[u64; 4], m: &[u64; 4], n0: u64) -> [u64; 4] {
+    debug_assert!(m[0] == 0xffff_ffff_0000_0001 && n0 == !(1u64 << 32));
     let mut t = [0u64; 4];
     // SAFETY: register arithmetic plus 4 loads from `b`, which is a valid `&[u64; 4]`;
     // no stores, no stack; flags clobbered.
@@ -694,9 +700,9 @@ pub(super) fn mont_mul4(a: [u64; 4], b: &[u64; 4], m: &[u64; 4], n0: u64) -> [u6
             "adcs {t3}, {t3}, {tmp}",
             "umulh {tmp}, {a3}, {bw}",
             "adc {t4}, {tmp}, xzr",
-            "mul {m}, {t0}, {inv}",
-            "mul {tmp}, {q0}, {m}",
-            "adds {t0}, {t0}, {tmp}",
+            "add {m}, {t0}, {t0}, lsl #32",
+            "neg {m}, {m}",
+            "cmp {t0}, #1",
             "mul {tmp}, {q1}, {m}",
             "adcs {t1}, {t1}, {tmp}",
             "mul {tmp}, {q2}, {m}",
@@ -715,7 +721,8 @@ pub(super) fn mont_mul4(a: [u64; 4], b: &[u64; 4], m: &[u64; 4], n0: u64) -> [u6
             "ldr {bw}, [{bp}, #8]",
             "mul {tmp}, {a0}, {bw}",
             "adds {t0}, {t0}, {tmp}",
-            "mul {m}, {t0}, {inv}",
+            "add {m}, {t0}, {t0}, lsl #32",
+            "neg {m}, {m}",
             "mul {tmp}, {a1}, {bw}",
             "adcs {t1}, {t1}, {tmp}",
             "mul {tmp}, {a2}, {bw}",
@@ -731,8 +738,7 @@ pub(super) fn mont_mul4(a: [u64; 4], b: &[u64; 4], m: &[u64; 4], n0: u64) -> [u6
             "adcs {t3}, {t3}, {tmp}",
             "umulh {tmp}, {a3}, {bw}",
             "adc {t4}, {t4}, {tmp}",
-            "mul {tmp}, {q0}, {m}",
-            "adds {t0}, {t0}, {tmp}",
+            "cmp {t0}, #1",
             "mul {tmp}, {q1}, {m}",
             "adcs {t1}, {t1}, {tmp}",
             "mul {tmp}, {q2}, {m}",
@@ -751,7 +757,8 @@ pub(super) fn mont_mul4(a: [u64; 4], b: &[u64; 4], m: &[u64; 4], n0: u64) -> [u6
             "ldr {bw}, [{bp}, #16]",
             "mul {tmp}, {a0}, {bw}",
             "adds {t0}, {t0}, {tmp}",
-            "mul {m}, {t0}, {inv}",
+            "add {m}, {t0}, {t0}, lsl #32",
+            "neg {m}, {m}",
             "mul {tmp}, {a1}, {bw}",
             "adcs {t1}, {t1}, {tmp}",
             "mul {tmp}, {a2}, {bw}",
@@ -767,8 +774,7 @@ pub(super) fn mont_mul4(a: [u64; 4], b: &[u64; 4], m: &[u64; 4], n0: u64) -> [u6
             "adcs {t3}, {t3}, {tmp}",
             "umulh {tmp}, {a3}, {bw}",
             "adc {t4}, {t4}, {tmp}",
-            "mul {tmp}, {q0}, {m}",
-            "adds {t0}, {t0}, {tmp}",
+            "cmp {t0}, #1",
             "mul {tmp}, {q1}, {m}",
             "adcs {t1}, {t1}, {tmp}",
             "mul {tmp}, {q2}, {m}",
@@ -787,7 +793,8 @@ pub(super) fn mont_mul4(a: [u64; 4], b: &[u64; 4], m: &[u64; 4], n0: u64) -> [u6
             "ldr {bw}, [{bp}, #24]",
             "mul {tmp}, {a0}, {bw}",
             "adds {t0}, {t0}, {tmp}",
-            "mul {m}, {t0}, {inv}",
+            "add {m}, {t0}, {t0}, lsl #32",
+            "neg {m}, {m}",
             "mul {tmp}, {a1}, {bw}",
             "adcs {t1}, {t1}, {tmp}",
             "mul {tmp}, {a2}, {bw}",
@@ -803,8 +810,7 @@ pub(super) fn mont_mul4(a: [u64; 4], b: &[u64; 4], m: &[u64; 4], n0: u64) -> [u6
             "adcs {t3}, {t3}, {tmp}",
             "umulh {tmp}, {a3}, {bw}",
             "adc {t4}, {t4}, {tmp}",
-            "mul {tmp}, {q0}, {m}",
-            "adds {t0}, {t0}, {tmp}",
+            "cmp {t0}, #1",
             "mul {tmp}, {q1}, {m}",
             "adcs {t1}, {t1}, {tmp}",
             "mul {tmp}, {q2}, {m}",
@@ -838,7 +844,6 @@ pub(super) fn mont_mul4(a: [u64; 4], b: &[u64; 4], m: &[u64; 4], n0: u64) -> [u6
             q1 = in(reg) m[1],
             q2 = in(reg) m[2],
             q3 = in(reg) m[3],
-            inv = in(reg) n0,
             t0 = out(reg) t[0],
             t1 = out(reg) t[1],
             t2 = out(reg) t[2],
