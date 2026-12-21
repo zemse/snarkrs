@@ -5,7 +5,7 @@
 //!   snarkrs powersoftau contribute <in.ptau> <out.ptau> [-e=TEXT] [-n=NAME] (ptc)
 //!   snarkrs powersoftau beacon <in.ptau> <out.ptau> <hashHex> <iterExp>    (ptb)
 //!   snarkrs powersoftau prepare phase2 <in.ptau> <out.ptau>                (pt2)
-//!   snarkrs powersoftau verify <in.ptau>                                   (ptv)
+//!   snarkrs powersoftau verify <in.ptau> [--strict] [--max-beacon-exp N]   (ptv)
 //!   snarkrs powersoftau truncate <in.ptau> [--power P]...                  (ptt)
 //!   snarkrs powersoftau export challenge <in.ptau> [challenge]            (ptec)
 //!   snarkrs powersoftau challenge contribute bn128 <challenge> [response] [-e=TEXT]
@@ -26,7 +26,7 @@
 //!   snarkrs zkey verify r1cs [circuit.r1cs] [powersoftau.ptau] [circuit_final.zkey] (zkv)
 //!   snarkrs zkey verify init [circuit_0000.zkey] [powersoftau.ptau] [circuit_final.zkey]
 //!                                                                          (zkvi)
-//!                  both forms: [--check exact|random]
+//!                  both forms: [--check exact|random] [--strict] [--max-beacon-exp N]
 //!   snarkrs zkey export verificationkey [circuit_final.zkey] [circuit_vk.json]    (zkev)
 //!   snarkrs zkey export solidityverifier [circuit_final.zkey] [verifier.sol]     (zkesv)
 //!   snarkrs zkey export bellman <in.zkey> [circuit.mpcparams]              (zkeb)
@@ -48,7 +48,10 @@
 //! (and `cuda` for `groth16 setup`, `zkey verify r1cs` and `ptau prepare`, and on BLS12-381
 //! for every ceremony command), `wtns calculate` and `fullprove` take `--native`, without
 //! which an executable generator that is not wasm is refused,
-//! `zkey verify` takes `--check exact|random` (or `--check-exact`, `--check-random`), and
+//! `zkey verify` takes `--check exact|random` (or `--check-exact`, `--check-random`),
+//! `powersoftau verify` and `zkey verify` take `--strict`, which refuses a file of beacons
+//! alone where snarkjs takes it and we warn, and `--max-beacon-exp N`, the largest beacon
+//! recomputed (36 by default, up to snarkjs' 63), and
 //! `zkey export verificationkey` and `solidityverifier` take `--allow-unblinded`: without
 //! it they refuse a key with no phase-2 contribution, which snarkjs exports.
 //!
@@ -92,8 +95,8 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
 use snarkrs_ceremony::{
     bellman, challenge, contribute as zkey_mpc, phase1, prepare, ptau as ptau_file, ptau_export,
-    r1cs::R1csOf, r1cs_export, setup, solidity, sym::Syms, vkey, wtns_check, BlsCeremony,
-    CeremonyCurve, CeremonyError,
+    r1cs::R1csOf, r1cs_export, setup, solidity, spill::Spill, sym::Syms, vkey, wtns_check,
+    BlsCeremony, CeremonyCurve, CeremonyError,
 };
 use snarkrs_cli::curve::CliCurve;
 use snarkrs_cli::{
@@ -339,6 +342,8 @@ enum PtauCmd {
     Verify {
         /// The ptau to check.
         ptau: PathBuf,
+        #[command(flatten)]
+        strict: VerifyStrict,
     },
     /// Write a prepared ptau at every smaller power.
     ///
@@ -715,6 +720,8 @@ enum ZkeyVerifyCmd {
         backend: CeremonyBackend,
         #[command(flatten)]
         check: VerifyCheck,
+        #[command(flatten)]
+        strict: VerifyStrict,
     },
     /// Check a zkey's chain from a given initial key.
     ///
@@ -735,6 +742,8 @@ enum ZkeyVerifyCmd {
         zkey: PathBuf,
         #[command(flatten)]
         check: VerifyCheck,
+        #[command(flatten)]
+        strict: VerifyStrict,
     },
 }
 
@@ -742,6 +751,50 @@ impl ZkeyVerifyCmd {
     fn check(&self) -> &VerifyCheck {
         match self {
             ZkeyVerifyCmd::R1cs { check, .. } | ZkeyVerifyCmd::Init { check, .. } => check,
+        }
+    }
+
+    fn strict(&self) -> &VerifyStrict {
+        match self {
+            ZkeyVerifyCmd::R1cs { strict, .. } | ZkeyVerifyCmd::Init { strict, .. } => strict,
+        }
+    }
+}
+
+/// What `powersoftau verify` and `zkey verify` refuse beyond snarkjs. Ours, not snarkjs'.
+#[derive(clap::Args)]
+struct VerifyStrict {
+    /// Refuse a file whose every contribution is a beacon, which verifies with a warning
+    /// otherwise, as in snarkjs: its secrets follow from public values, so anyone can
+    /// forge a proof against a key made from it. The record kind is covered by no hash,
+    /// so this catches a mistake, not someone who relabels a beacon.
+    #[arg(long)]
+    strict: bool,
+    /// The largest beacon exponent recomputed. A beacon that claims more rounds is
+    /// refused before any runs, since the exponent is covered by no hash. 2^36 rounds is
+    /// about 40 minutes of SHA-256; up to 63 checks everything snarkjs accepts.
+    #[arg(
+        long,
+        alias = "max_beacon_exp",
+        value_name = "N",
+        default_value_t = phase1::BEACON_VERIFY_EXP_MAX,
+        value_parser = clap::value_parser!(u8).range(..=phase1::BEACON_ITERATIONS_MAX as i64)
+    )]
+    max_beacon_exp: u8,
+}
+
+impl VerifyStrict {
+    fn ptau(&self) -> phase1::PtauVerifyOptions {
+        phase1::PtauVerifyOptions {
+            strict: self.strict,
+            max_beacon_exp: self.max_beacon_exp,
+        }
+    }
+
+    fn zkey(&self) -> zkey_mpc::ZkeyVerifyOptions {
+        zkey_mpc::ZkeyVerifyOptions {
+            strict: self.strict,
+            max_beacon_exp: self.max_beacon_exp,
         }
     }
 }
@@ -1390,10 +1443,11 @@ fn run_ptau(cmd: PtauCmd) -> Result<u8> {
             .with_context(|| format!("converting {}", ptau.display()))?;
             log::debug(format!("wrote {}", out.display()));
         }
-        PtauCmd::Verify { ptau } => {
+        PtauCmd::Verify { ptau, strict } => {
+            let options = strict.ptau();
             let verified = match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => phase1::verify(&ptau),
-                CurveId::Bls12_381 => phase1::verify_of::<Bls12_381>(&ptau),
+                CurveId::Bn254 => phase1::verify_with_of::<Bn254>(&ptau, &options),
+                CurveId::Bls12_381 => phase1::verify_with_of::<Bls12_381>(&ptau, &options),
             };
             let report = match verified {
                 Ok(r) => r,
@@ -1728,6 +1782,8 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             // points, and those compare equal, so `--backend cpu`, the default, is the
             // check that shares nothing with a GPU-built key.
             let method = cmd.check().method()?;
+            let options = cmd.strict().zkey();
+            let spill = Spill::from_env();
             // The final key names the curve; an r1cs, init key or ptau on the other one is
             // refused by name when the check opens it.
             let curve = match &cmd {
@@ -1749,13 +1805,15 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                     let check = msm_backend(BackendKind::Cpu)?;
                     let setup = msm_backend(backend.backend.bn254())?;
                     (
-                        zkey_mpc::verify_from_r1cs_with(
+                        zkey_mpc::verify_from_r1cs_options_of::<Bn254>(
                             r1cs,
                             ptau,
                             zkey,
                             setup.as_ref(),
                             check.as_ref(),
                             method,
+                            &spill,
+                            &options,
                         ),
                         zkey,
                     )
@@ -1772,13 +1830,15 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                 ) => {
                     let setup = bls_msm_backend(backend.backend)?;
                     (
-                        zkey_mpc::verify_from_r1cs_with_of::<Bls12_381>(
+                        zkey_mpc::verify_from_r1cs_options_of::<Bls12_381>(
                             r1cs,
                             ptau,
                             zkey,
                             setup.as_ref(),
                             &BlsCeremony,
                             method,
+                            &spill,
+                            &options,
                         ),
                         zkey,
                     )
@@ -1791,7 +1851,15 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                 ) => {
                     let check = msm_backend(BackendKind::Cpu)?;
                     (
-                        zkey_mpc::verify_from_init_with(init, ptau, zkey, check.as_ref(), method),
+                        zkey_mpc::verify_from_init_options_of::<Bn254>(
+                            init,
+                            ptau,
+                            zkey,
+                            check.as_ref(),
+                            method,
+                            &spill,
+                            &options,
+                        ),
                         zkey,
                     )
                 }
@@ -1801,12 +1869,14 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                     },
                     CurveId::Bls12_381,
                 ) => (
-                    zkey_mpc::verify_from_init_with_of::<Bls12_381>(
+                    zkey_mpc::verify_from_init_options_of::<Bls12_381>(
                         init,
                         ptau,
                         zkey,
                         &BlsCeremony,
                         method,
+                        &spill,
+                        &options,
                     ),
                     zkey,
                 ),

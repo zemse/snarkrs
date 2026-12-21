@@ -330,6 +330,8 @@ pub const VALUE_OPTIONS: &[&str] = &[
     "threads",
     "power",
     "check",
+    "max-beacon-exp",
+    "max_beacon_exp",
 ];
 
 /// snarkjs' short option names (`-verbose|v`, `-entropy|e`, `-name|n`, and `wtns debug`'s
@@ -614,6 +616,10 @@ mod tests {
         assert_eq!(
             clap("ptt p.ptau --power 17 -power=22").join(" "),
             "powersoftau truncate p.ptau --power=17 --power=22"
+        );
+        assert_eq!(
+            clap("ptv p.ptau --max-beacon-exp 40 --strict").join(" "),
+            "powersoftau verify p.ptau --max-beacon-exp=40 --strict"
         );
         // `--check-random` is a flag of its own, not `check` taking `-random`.
         assert_eq!(
