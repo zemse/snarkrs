@@ -189,11 +189,40 @@ impl BinFile {
     /// here are the only thing standing between a lying section length and a panic inside
     /// `unique_section`.
     fn index(
-        data: Backing,
+        mut data: Backing,
         magic: &[u8; 4],
         max_version: u32,
         scan: Scan,
     ) -> Result<Self, ZkeyError> {
+        match Self::chain(&data, magic, max_version, scan) {
+            Ok((sections, declared_sections, truncation)) => Ok(Self {
+                data,
+                sections,
+                declared_sections,
+                truncation,
+                #[cfg(not(target_family = "wasm"))]
+                file: None,
+            }),
+            Err(e) => {
+                // The buffer is not handed back, and a `.wtns` that fails here is still the
+                // witness.
+                #[allow(irrefutable_let_patterns)]
+                if let Backing::Owned(v) = &mut data {
+                    zeroize::Zeroize::zeroize(v);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The section chain of `data`: its entries, `nSections` and where a lenient scan
+    /// stopped.
+    fn chain(
+        data: &[u8],
+        magic: &[u8; 4],
+        max_version: u32,
+        scan: Scan,
+    ) -> Result<(Vec<Section>, usize, Option<Truncation>), ZkeyError> {
         if data.len() < 12 {
             return Err(ZkeyError::TooShort(data.len()));
         }
@@ -201,14 +230,14 @@ impl BinFile {
         if &got != magic {
             return Err(ZkeyError::BadMagic(got));
         }
-        let version = u32_at(&data, 4);
+        let version = u32_at(data, 4);
         if version > max_version {
             return Err(ZkeyError::Malformed {
                 section: 0,
                 reason: format!("version {version} exceeds supported {max_version}"),
             });
         }
-        let n_sections = u32_at(&data, 8) as usize;
+        let n_sections = u32_at(data, 8) as usize;
 
         // Bounded by the file: a lying `nSections` of 2^32-1 would otherwise reserve 96 GB
         // before the loop reads a byte. Twelve is the smallest an entry can be.
@@ -230,8 +259,8 @@ impl BinFile {
                     reason: format!("section header {i} runs past end of file"),
                 });
             }
-            let id = u32_at(&data, pos);
-            let len = u64_at(&data, pos + 4) as usize;
+            let id = u32_at(data, pos);
+            let len = u64_at(data, pos + 4) as usize;
             pos += 12;
             let end = pos.checked_add(len).ok_or_else(|| ZkeyError::Malformed {
                 section: id,
@@ -265,14 +294,7 @@ impl BinFile {
             pos = end;
         }
 
-        Ok(Self {
-            data,
-            sections,
-            declared_sections: n_sections,
-            truncation,
-            #[cfg(not(target_family = "wasm"))]
-            file: None,
-        })
+        Ok((sections, n_sections, truncation))
     }
 
     /// Every entry of the section chain, in file order, duplicates included.
@@ -672,6 +694,44 @@ where
     T: Copy + Send + Sync,
     E: Send,
 {
+    let (out, first_err) = collect_all(items, fallback);
+    first_err.map(|()| out)
+}
+
+/// [`decode_records`] for records that are secret, the `.wtns`: on a failure the vector,
+/// every record decoded before and after the one that failed, is zeroed before it is
+/// dropped.
+pub fn decode_secret_records<T, E, F>(
+    data: &[u8],
+    stride: usize,
+    fallback: T,
+    decode: F,
+) -> Result<Vec<T>, E>
+where
+    T: Copy + Send + Sync + zeroize::Zeroize,
+    E: Send,
+    F: Fn(usize, &[u8]) -> Result<T, E> + Sync,
+{
+    let (mut out, first_err) = collect_all(
+        data.par_chunks_exact(stride)
+            .with_min_len(MIN_TASK_BYTES.div_ceil(stride))
+            .enumerate()
+            .map(|(i, b)| decode(i, b)),
+        fallback,
+    );
+    if first_err.is_err() {
+        zeroize::Zeroize::zeroize(&mut out);
+    }
+    first_err.map(|()| out)
+}
+
+/// Every item, a failed one as `fallback`, and the error of the lowest that failed.
+fn collect_all<I, T, E>(items: I, fallback: T) -> (Vec<T>, Result<(), E>)
+where
+    I: IndexedParallelIterator<Item = Result<T, E>>,
+    T: Copy + Send + Sync,
+    E: Send,
+{
     let first_err = FirstError::default();
     let out = items
         .enumerate()
@@ -682,7 +742,7 @@ where
             })
         })
         .collect();
-    first_err.into_result().map(|()| out)
+    (out, first_err.into_result())
 }
 
 /// The error of the lowest-indexed item that failed, out of a parallel pass that keeps

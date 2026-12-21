@@ -55,14 +55,16 @@ impl<C: Curve> WitnessOf<C> {
 
         let data = file.unique_section(2)?;
         binfile::expect_records(data, n_witness, FR_BYTES, 2)?;
-        let values = binfile::decode_records(data, FR_BYTES, C::ScalarField::zero(), |_, b| {
-            binfile::fr_normal_of(b, 2)
-        })?;
+        let mut values =
+            binfile::decode_secret_records(data, FR_BYTES, C::ScalarField::zero(), |_, b| {
+                binfile::fr_normal_of(b, 2)
+            })?;
 
         // w[0] is the constant one wire. Every QAP row and the public-input part of the
         // verifier equation assume it, so a witness that fails here is unusable and the
         // failure is far cheaper to see now than as a proof that does not verify.
         if values.first() != Some(&C::ScalarField::ONE) {
+            zeroize::Zeroize::zeroize(&mut values);
             return Err(super::ZkeyError::Malformed {
                 section: 2,
                 reason: "witness[0] is not 1".into(),
