@@ -1,7 +1,8 @@
 # backends
 
-Scope: main `e338b8f`. Source support is not hardware
-validation. Historical benchmark tables are not current conformance evidence.
+Scope: the implementation sections were checked against main `99288e84` (2026-12-21); each
+evidence row names the run it records. Source support is not hardware validation.
+Historical benchmark tables are not current conformance evidence.
 
 ## implementation
 
