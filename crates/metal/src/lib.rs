@@ -18,9 +18,10 @@
 //!    device memory between passes.
 //!
 //! Apple's integer multiply is roughly 4x more expensive than NVIDIA's relative to
-//! everything else, so the honest ceiling here is 2-3x over the CPU sharing the same
-//! silicon, degrading toward 1.5-2x once witness generation is counted. This backend is
-//! for client-side proving, not server throughput. Measure, do not hope.
+//! everything else, so the gain here is modest: 2.8x to 4.5x over the CPU sharing the same
+//! silicon on the README's seven circuits, warm, and less once witness generation is
+//! counted. This backend is for client-side proving, not server throughput. Measure, do
+//! not hope.
 
 #[cfg(target_os = "macos")]
 pub(crate) mod alloc;

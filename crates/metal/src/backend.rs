@@ -20,7 +20,8 @@
 //! Both kernel sets are complete and both are checked against the CPU backend element by
 //! element, so no stage falls back and [`MetalCircuit::backend_name`] can honestly say
 //! "metal" for the whole proof. There is deliberately no size gate either: the GPU does
-//! lose to the CPU below roughly 3,400 constraints, but a gate that quietly ran the CPU
+//! lose to the CPU on the smallest circuits, and on larger ones when every proof pays a
+//! process's start (PERFORMANCE.md has both), but a gate that quietly ran the CPU
 //! would mean `snarkrs groth16 prove --backend metal` reported a number that belongs to the
 //! other backend, which is the exact failure this crate is meant to avoid. The crossover is
 //! a measurement to report, not a thing to hide.
