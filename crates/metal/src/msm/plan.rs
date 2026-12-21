@@ -165,11 +165,17 @@ impl<'a> Plan<'a> {
         }
     }
 
+    /// Whether this plan accumulates with the legacy kernel ([`legacy_accumulate`]): a
+    /// constant-work plan, the one with dummy rows, never does.
+    pub(super) fn legacy(&self) -> bool {
+        legacy_accumulate(self.dummy_rows > 0)
+    }
+
     /// The constant-work merge's levels, as (spill slots per window in, groups per
     /// window), from the accumulation's two slots per slice down to one group; empty on
     /// every other plan, which merges with `msm_merge_*`.
     pub(super) fn fold_levels(&self) -> Vec<(usize, usize)> {
-        if self.dummy_rows == 0 || legacy_accumulate() {
+        if self.dummy_rows == 0 {
             return Vec::new();
         }
         let len = fold_len();

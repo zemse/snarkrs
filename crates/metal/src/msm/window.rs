@@ -275,8 +275,23 @@ pub(super) fn scatter_split_rows() -> usize {
 /// `G16_METAL_MSM_LEGACY_ACC=1` swaps the segmented accumulation for the simple
 /// one-thread-per-bucket kernel. Kept only so the load-imbalance claim in
 /// `shaders/msm.metal` can be reproduced rather than taken on trust.
-pub(super) fn legacy_accumulate() -> bool {
-    std::env::var("G16_METAL_MSM_LEGACY_ACC").as_deref() == Ok("1")
+///
+/// Never for a `constant` plan: the legacy kernel's work follows the digits, which is what
+/// constant work exists to hide, so the variable is ignored there, with a note on stderr.
+pub(super) fn legacy_accumulate(constant: bool) -> bool {
+    let set = std::env::var("G16_METAL_MSM_LEGACY_ACC").as_deref() == Ok("1");
+    if set && constant {
+        static NOTE: std::sync::Once = std::sync::Once::new();
+        NOTE.call_once(|| {
+            eprintln!("metal: G16_METAL_MSM_LEGACY_ACC=1 is ignored for constant-work MSMs")
+        });
+    }
+    legacy_for(set, constant)
+}
+
+/// Whether a plan takes the legacy accumulation: asked for, and not `constant`.
+fn legacy_for(set: bool, constant: bool) -> bool {
+    set && !constant
 }
 
 /// Window width for `m` scalars that actually reach the buckets.
@@ -422,4 +437,18 @@ pub(super) fn ones_groups_for(n: usize) -> usize {
         .filter(|v| *v > 0)
         .unwrap_or(8);
     n.div_ceil(REDUCE_TG * spt).clamp(1, 256)
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::legacy_for;
+
+    /// The variable picks the legacy kernel for a variable plan only.
+    #[test]
+    fn constant_work_never_takes_the_legacy_accumulation() {
+        assert!(legacy_for(true, false));
+        assert!(!legacy_for(true, true));
+        assert!(!legacy_for(false, false));
+        assert!(!legacy_for(false, true));
+    }
 }

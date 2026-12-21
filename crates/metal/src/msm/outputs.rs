@@ -11,9 +11,7 @@ use crate::mtl::{self, Buffer, ComputeCommandEncoderRef};
 
 use super::jobs::{Job, MsmResult};
 use super::submit::barrier;
-use super::window::{
-    fold_len, legacy_accumulate, ones_groups_for, MERGE_TG, MSM_NO_ROW, REDUCE_TG,
-};
+use super::window::{fold_len, ones_groups_for, MERGE_TG, MSM_NO_ROW, REDUCE_TG};
 use super::wire::{MsmParams, PackedXyzzG1, PackedXyzzG2};
 use super::{MetalMsm, Plan};
 
@@ -235,7 +233,7 @@ impl Outputs {
         let mut p = self.params_for(plan);
         p.seg_first = first as u32;
         let rows = plan.n_windows * plan.n_buckets;
-        if legacy_accumulate() {
+        if plan.legacy() {
             let (acc_pso, bases) = match job {
                 Job::G1(j) => (&msm.pipelines.accumulate_g1, &j.bases.buf),
                 Job::G2(j) => (&msm.pipelines.accumulate_g2, &j.bases.buf),
@@ -333,7 +331,7 @@ impl Outputs {
             dispatch_1d(enc, pso, plan.n_windows * groups, 64);
             return !last;
         }
-        if level > 0 || legacy_accumulate() || plan.host_tail {
+        if level > 0 || plan.legacy() || plan.host_tail {
             return false;
         }
         let p = self.params_for(plan);
@@ -501,7 +499,7 @@ impl Outputs {
                 // `host_tail` implies a single window, so `n_buckets` is all of it.
                 let b: &[PackedXyzzG2] = unsafe { read_back(&self.buckets, plan.n_buckets) };
                 let mut buckets: Vec<G2Projective> = b.iter().map(|x| x.to_projective()).collect();
-                if !legacy_accumulate() {
+                if !plan.legacy() {
                     let slots = plan.spill_per_slice() * plan.slices;
                     // SAFETY: both spill arrays hold `spill_per_slice * n_windows *
                     // slices` slots and the single window again makes `slots` the whole
@@ -559,7 +557,7 @@ impl Outputs {
                 // SAFETY: `n_buckets` is the whole one-window bucket array.
                 let b: &[PackedXyzzG1] = unsafe { read_back(&self.buckets, plan.n_buckets) };
                 let mut buckets: Vec<G1Projective> = b.iter().map(|x| x.to_projective()).collect();
-                if !legacy_accumulate() {
+                if !plan.legacy() {
                     let slots = plan.spill_per_slice() * plan.slices;
                     // SAFETY: `slots` is the whole of each one-window spill array.
                     let rows: &[u32] = unsafe { read_back(&self.spill_rows, slots) };
