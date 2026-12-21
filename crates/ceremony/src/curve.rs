@@ -464,6 +464,16 @@ impl CeremonyCurve for Bn254 {
         crate::prepare::process_section::<snarkrs_field::g2::Config>(src, out, from, to, fft, spill)
     }
 
+    fn prepare_sections(
+        src: &crate::ptau::Ptau,
+        out: &mut BinFileWriter,
+        pairs: [(u32, u32); 4],
+        fft: &Self::GroupFft<'_>,
+        spill: &Spill,
+    ) -> Result<(), CeremonyError> {
+        crate::prepare::prepare_sections(src, out, pairs, fft, spill)
+    }
+
     fn compose_g1<B, S>(
         slots: SlotRange<'_>,
         base: B,

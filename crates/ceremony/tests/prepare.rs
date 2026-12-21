@@ -303,3 +303,112 @@ fn a_non_power_of_two_block_is_rejected() {
         Err(CeremonyError::BadParams(_))
     ));
 }
+
+/// The CPU's transform as a device with a rate and a crossover, counting its calls, or
+/// one that refuses every G1 block, the group the
+/// device's side starts on.
+struct Rated {
+    min: usize,
+    calls: std::sync::atomic::AtomicUsize,
+    refuse_g1: bool,
+}
+
+impl snarkrs_msm::GroupFft for Rated {
+    fn name(&self) -> &'static str {
+        "rated"
+    }
+    fn min_block(&self) -> usize {
+        self.min
+    }
+    fn cpu_rate_g1(&self) -> usize {
+        270
+    }
+    fn cpu_rate_g2(&self) -> usize {
+        720
+    }
+    fn ifft_g1(
+        &self,
+        a: &mut [snarkrs_msm::xyzz::Xyzz<snarkrs_field::raw::RawFq>],
+    ) -> Result<(), snarkrs_msm::AccelError> {
+        if self.refuse_g1 {
+            return Err(snarkrs_msm::AccelError::device(
+                "rated",
+                "group ifft over G1",
+                "refused",
+            ));
+        }
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        snarkrs_msm::GroupFft::ifft_g1(&CpuGroupFft, a)
+    }
+    fn ifft_g2(
+        &self,
+        a: &mut [snarkrs_msm::xyzz::Xyzz<snarkrs_field::raw::RawFq2>],
+    ) -> Result<(), snarkrs_msm::AccelError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        snarkrs_msm::GroupFft::ifft_g2(&CpuGroupFft, a)
+    }
+}
+
+/// A backend with a rate runs beside the pool off one queue of the four sections'
+/// blocks, and the file is the one the sections one after another give: a crossover
+/// that leaves it every block, the top ones or none, at a power whose blocks are all
+/// under a task and at one with passes of several. A backend that fails ends the command.
+#[test]
+fn a_backend_with_a_rate_beside_the_pool_writes_the_same_file() {
+    let dir = tmp_dir("rated");
+    for power in [1u32, 3, 9] {
+        let fresh = dir.join(format!("new_{power}.ptau"));
+        let input = dir.join(format!("in_{power}.ptau"));
+        let want = dir.join(format!("cpu_{power}.ptau"));
+        phase1::ptau_new(power, &fresh).unwrap();
+        phase1::beacon(
+            &fresh,
+            &input,
+            Some(BEACON_NAME),
+            &beacon_bytes(),
+            BEACON_ITERATIONS,
+            &CpuKeyScale,
+        )
+        .unwrap();
+        prepare_phase2(&input, &want, &CpuGroupFft).unwrap();
+        let want = std::fs::read(&want).unwrap();
+        for min in [1usize, 2, 16, 1 << 9, usize::MAX] {
+            let rated = Rated {
+                min,
+                calls: Default::default(),
+                refuse_g1: false,
+            };
+            let out = dir.join(format!("rated_{power}_{min}.ptau"));
+            prepare_phase2(&input, &out, &rated).unwrap();
+            assert_same_bytes(
+                &format!("power {power}, crossover {min}"),
+                &std::fs::read(&out).unwrap(),
+                &want,
+            );
+            // Every block from the crossover up is some side's, and with none under it
+            // the backend is the one that can take them all.
+            let calls = rated.calls.into_inner();
+            assert_eq!(calls == 0, min > 2 << power, "{calls} calls at {min}");
+        }
+        // The backend's error on a block it took ends the command with that error, the
+        // pool's blocks done or not, and no file is left.
+        let rated = Rated {
+            min: 1,
+            calls: Default::default(),
+            refuse_g1: true,
+        };
+        let out = dir.join(format!("refused_{power}.ptau"));
+        let refused = prepare_phase2(&input, &out, &rated);
+        assert!(
+            matches!(&refused, Err(e) if e.to_string().contains("refused")),
+            "power {power}: {refused:?}"
+        );
+        assert!(
+            !out.exists(),
+            "power {power}: a refused prepare left a file"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

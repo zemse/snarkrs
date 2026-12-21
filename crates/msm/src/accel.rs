@@ -91,6 +91,18 @@ pub trait GroupFft: Send + Sync {
         1
     }
 
+    /// The CPU's throughput on a G1 block against this backend's, permille. With one for
+    /// each group `prepare phase2` runs the pool beside the device off one queue of the
+    /// four sections' blocks, each side on the group it is better at. 0, the default,
+    /// is a section after another, the device on every block from [`Self::min_block`].
+    fn cpu_rate_g1(&self) -> usize {
+        0
+    }
+    /// [`Self::cpu_rate_g1`] on G2.
+    fn cpu_rate_g2(&self) -> usize {
+        0
+    }
+
     fn ifft_g1(&self, a: &mut [Xyzz<RawFq>]) -> Result<(), AccelError>;
     fn ifft_g2(&self, a: &mut [Xyzz<RawFq2>]) -> Result<(), AccelError>;
 
@@ -172,6 +184,14 @@ impl GroupFft for CheckedGroupFft<dyn GroupFft> {
 
     fn min_block(&self) -> usize {
         self.0.min_block()
+    }
+
+    fn cpu_rate_g1(&self) -> usize {
+        self.0.cpu_rate_g1()
+    }
+
+    fn cpu_rate_g2(&self) -> usize {
+        self.0.cpu_rate_g2()
     }
 
     fn ifft_g1(&self, a: &mut [Xyzz<RawFq>]) -> Result<(), AccelError> {

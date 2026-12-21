@@ -592,9 +592,11 @@ fn injected_metal_faults_match_cpu_or_preserve_destination() {
             return;
         }
     };
+    // No pool beside the device in `ptau prepare`: with one its transforms are submitted
+    // from threads of the device's side, which the injector on this one does not see.
     let metal = Backends {
         key: &key.with_min_points(1),
-        fft: &fft.with_min_block(1),
+        fft: &fft.with_min_block(1).with_cpu_rate(0, 0),
         msm: &msm,
     };
     let cpu_msm = CpuMsm::new();

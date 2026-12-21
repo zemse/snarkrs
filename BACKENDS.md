@@ -114,6 +114,18 @@ kernels compile on a thread of their own, a few seconds on a binary's first run 
 milliseconds from the shader cache after: until they are ready the pool composes alone, and
 the command waits for a compile it started before it exits, so the next run has them.
 
+On BN254, `powersoftau prepare phase2` on Metal runs the four sections off one queue of
+blocks, the device and the pool each on the group it is better at: the device takes G1 from
+the largest block, a size across the three sections at a time and from 2^15 down all that
+is left, the pool takes tau in G2 from its largest block and the blocks under
+`G16_METAL_FFT_MIN_BLOCK` (4096), and out of its own group a side takes the other's only
+when it would be done first by `G16_METAL_FFT_CPU_RATE_G1` and `_G2` (270 and 720, the
+pool's rate against the device's, permille). With either at 0, and on a file whose four
+sections would not fit `G16_CEREMONY_MEM` at once, the sections go one after another, the
+device on every block from the crossover. A batch of a pass on the device is
+`G16_METAL_FFT_BUDGET_G1` and `_G2` threads wide (131072 and 32768) and is cut in time into
+command buffers of `G16_METAL_FFT_CUT_MS` (20) of ladders.
+
 ## failure policies
 
 Checked `prove` verifies its proof before returning it. Backend-internal submission

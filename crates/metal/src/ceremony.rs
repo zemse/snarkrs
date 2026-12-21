@@ -231,24 +231,36 @@ impl Products for ProductKernels {
 /// touching the ceremony crate.
 pub struct MetalGroupFft {
     fft: FftKernels,
+    /// [`GroupFft::cpu_rate_g1`] and `_g2`.
+    cpu_rate: [usize; 2],
 }
+
+/// The pool's group FFT against this one's on the M2 Max, permille, G1 and G2: a ladder
+/// of a power-17 prepare 2.2 us on the pool and 0.59 here, and 3.1 against 2.2.
+const FFT_CPU_RATE: [usize; 2] = [270, 720];
 
 impl MetalGroupFft {
     /// Compiles the FFT library. Expensive (runtime MSL compilation plus 16 pipelines),
     /// so it belongs once at the top of a command, the same as [`MetalMsmBackend::new`].
     pub fn new() -> Result<Self, ProveError> {
-        Ok(Self {
-            fft: FftKernels::new()?,
-        })
+        Ok(Self::from_kernels(FftKernels::new()?))
     }
 
     /// Fallible, where the seam that stubbed this type had it infallible: the pipelines
     /// are built here now, and a pipeline that will not build has to be reported.
     /// [`MetalMsmBackend::with_device`] already had this signature for the same reason.
     pub fn with_device(device: Device) -> Result<Self, ProveError> {
-        Ok(Self {
-            fft: FftKernels::with_device(device)?,
-        })
+        Ok(Self::from_kernels(FftKernels::with_device(device)?))
+    }
+
+    fn from_kernels(fft: FftKernels) -> Self {
+        Self {
+            fft,
+            cpu_rate: [
+                env_usize("G16_METAL_FFT_CPU_RATE_G1", FFT_CPU_RATE[0]),
+                env_usize("G16_METAL_FFT_CPU_RATE_G2", FFT_CPU_RATE[1]),
+            ],
+        }
     }
 
     pub fn device(&self) -> &Device {
@@ -281,6 +293,14 @@ impl MetalGroupFft {
         self.fft = self.fft.with_runs(runs);
         self
     }
+
+    /// The pool's rates against the device's, for a sweep. 0 for either is no pool
+    /// beside the device: `ptau prepare` then runs a section after another with every
+    /// submission on its caller's thread, which a test that faults one needs.
+    pub fn with_cpu_rate(mut self, g1: usize, g2: usize) -> Self {
+        self.cpu_rate = [g1, g2];
+        self
+    }
 }
 
 impl GroupFft for MetalGroupFft {
@@ -290,6 +310,14 @@ impl GroupFft for MetalGroupFft {
 
     fn min_block(&self) -> usize {
         self.fft.min_block()
+    }
+
+    fn cpu_rate_g1(&self) -> usize {
+        self.cpu_rate[0]
+    }
+
+    fn cpu_rate_g2(&self) -> usize {
+        self.cpu_rate[1]
     }
 
     fn ifft_g1(&self, a: &mut [Xyzz<RawFq>]) -> Result<(), AccelError> {

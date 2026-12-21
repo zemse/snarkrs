@@ -123,8 +123,8 @@ crates/msm/src/bls12_381/accel.rs:99-127 | public | pow_public, powers: position
 crates/msm/src/bls12_381/accel.rs:130-143 | position | split_words: parts by position
 crates/msm/src/bls12_381/accel.rs:145-176 | documented | normalize: Z of zero is the identity, which is the published result
 crates/msm/src/bls12_381/accel.rs:320-380 | public | the thread's ladder state
-crates/ceremony/src/curve.rs:529-545 | public | secret_mul_g1, secret_mul_g2 on BN254: a batch of one
-crates/ceremony/src/curve.rs:807-817 | public | secret_mul_g1, secret_mul_g2 on BLS12-381: a batch of one
+crates/ceremony/src/curve.rs:539-555 | public | secret_mul_g1, secret_mul_g2 on BN254: a batch of one
+crates/ceremony/src/curve.rs:817-827 | public | secret_mul_g1, secret_mul_g2 on BLS12-381: a batch of one
 crates/ceremony/src/secret.rs:59-69 | documented | delta.is_zero() before the inversion
 crates/ceremony/src/transcript.rs:304-484 | public | CeremonyRng: buffer position, ChaCha rounds
 crates/ceremony/src/transcript.rs:597-608 | documented | sample_limbs: a draw against the modulus, most significant limb first; rejection sampling
@@ -143,7 +143,7 @@ crates/msm/src/glv/secret/device.rs:77-106 | documented | normalize: Z of zero i
 crates/metal/src/ceremony/secret.rs:40-918 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results
 crates/metal/src/enc.rs:30-41 | public | dispatch_1d: the thread count against the pipeline's width
 crates/gpu-layout/src/lib.rs:462-474 | documented | Reduced::reduced on BN254: a device coordinate against q, most significant limb first
-crates/metal/src/ceremony.rs:442-463 | public | MetalKeyScale's apply_secret_key_g1, apply_secret_key_g2: the group, a device error
+crates/metal/src/ceremony.rs:470-491 | public | MetalKeyScale's apply_secret_key_g1, apply_secret_key_g2: the group, a device error
 crates/cuda/src/bls12_381/ceremony/secret.rs:50-320 | public | counts, dispatch shape, device errors, three spot checks on results
 crates/cuda/src/bls12_381/ceremony.rs:260-290 | public | the device lock, device errors
 crates/cuda/src/bls12_381/backend.rs:100-120 | public | the compiled unit, once
