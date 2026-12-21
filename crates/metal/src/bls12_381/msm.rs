@@ -58,6 +58,14 @@ const SLICE_LEN: usize = 64;
 const SEG_TARGET_THREADS: usize = 8192;
 /// Reduction threads a plan aims for at least; above it a thread takes more buckets.
 const REDUCE_TARGET_THREADS: usize = 4096;
+/// The same for the G1 accumulations of a plan together ([`Plan::over`]). A lane's chain
+/// is two additions a bucket and then a double and add of its first bucket's index, 13
+/// doublings and up to 13 additions whatever the lane holds, so few lanes are long chains
+/// and many are mostly that tail: at 2^18 on the M2 Max H's 155,648 buckets reduce in 11.5
+/// ms over 2,432 lanes of 64, 7.9 over 4,864, 5.6 over 9,728 and 7.9 over 19,456, and the
+/// grouped witness's 73,728 in 6.2 over 2,304, 4.4 over 4,608, 3.5 over 9,216, 5.3 over
+/// 18,432 and 7.9 over 36,864.
+const REDUCE_LANES: usize = 6144;
 /// Threads per threadgroup in the reduction and the ones sum. Must equal `BLS_REDUCE_TG`.
 const REDUCE_TG: usize = 64;
 /// The reduction's threadgroup: one SIMD group, whose lanes fold by shuffles.
@@ -194,14 +202,10 @@ impl Plan {
             slice_len /= 2;
         }
         let slices = m.div_ceil(slice_len).max(1);
-        let mut reduce_len = 1;
-        let reduce_target = std::env::var("G16_BLS_METAL_REDUCE_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(REDUCE_TARGET_THREADS);
-        while reduce_len < 64 && n_windows * n_buckets / (2 * reduce_len) >= reduce_target {
-            reduce_len *= 2;
-        }
+        let reduce_len = reduce_len(
+            n_windows * n_buckets,
+            reduce_threads().unwrap_or(REDUCE_TARGET_THREADS),
+        );
         let reduce_groups = n_buckets.div_ceil(SIMD * reduce_len);
         Self {
             c,
@@ -219,12 +223,20 @@ impl Plan {
 
     /// The plan as `accs` accumulations in G1 run it at once (A, B-in-G1 and L over the
     /// grouped witness are three): slices halve, down to [`CUT_MAX`], while an accumulation
-    /// that is cut in time (see [`dispatches`]) would be under [`WIDE`] threads. Constant
-    /// work keeps its slices.
+    /// that is cut in time (see [`dispatches`]) would be under [`WIDE`] threads, and the
+    /// reduction's lanes are counted over all of them ([`REDUCE_LANES`]). Constant work
+    /// keeps its slices and lanes, and so does an accumulation in G2 that shares the plan
+    /// ([`Self::reduce_len_for`]).
     pub fn over(mut self, accs: usize) -> Self {
+        if self.dummy_rows > 0 {
+            return self;
+        }
+        if reduce_threads().is_none() {
+            self.reduce_len = reduce_len(accs * self.n_windows * self.n_buckets, REDUCE_LANES);
+            self.reduce_groups = self.n_buckets.div_ceil(SIMD * self.reduce_len);
+        }
         let m = self.n_points();
-        while self.dummy_rows == 0
-            && self.slice_len > CUT_MAX
+        while self.slice_len > CUT_MAX
             && accs * self.n_windows * self.slices < WIDE
             && accs * self.n_windows * self.slices * self.slice_len > SPLIT_BUDGET
         {
@@ -234,9 +246,21 @@ impl Plan {
         self
     }
 
+    /// Buckets a lane of the reduction takes in `group`: the plan's in G1, and in G2 what
+    /// one accumulation alone has, which [`Self::over`] leaves.
+    pub(crate) fn reduce_len_for(&self, group: Group) -> usize {
+        match group {
+            Group::G1 => self.reduce_len,
+            Group::G2 => reduce_len(
+                self.n_windows * self.n_buckets,
+                reduce_threads().unwrap_or(REDUCE_TARGET_THREADS),
+            ),
+        }
+    }
+
     /// Reduction threadgroups (SIMD groups) a window of one accumulation takes.
-    pub(crate) fn reduce_groups_for(&self, _: Group) -> usize {
-        self.n_buckets.div_ceil(SIMD * self.reduce_len)
+    pub(crate) fn reduce_groups_for(&self, group: Group) -> usize {
+        self.n_buckets.div_ceil(SIMD * self.reduce_len_for(group))
     }
 
     pub fn n_points(&self) -> usize {
@@ -297,6 +321,23 @@ impl Plan {
             ..MsmParams::default()
         }
     }
+}
+
+/// `G16_BLS_METAL_REDUCE_THREADS`, the reduction's thread target for every plan.
+fn reduce_threads() -> Option<usize> {
+    std::env::var("G16_BLS_METAL_REDUCE_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+}
+
+/// Buckets a lane of a reduction over `rows` bucket rows takes: the least power of two, 64
+/// at most, that leaves under twice `target` lanes.
+fn reduce_len(rows: usize, target: usize) -> usize {
+    let mut len = 1;
+    while len < 64 && rows / (2 * len) >= target {
+        len *= 2;
+    }
+    len
 }
 
 /// Which group a plan accumulates in.
@@ -854,6 +895,8 @@ pub(crate) fn encode_plan(
         p.base_off = b.off;
         p.n_acc = set.n as u32;
         p.base_stride = set.stride;
+        p.reduce_len = plan.reduce_len_for(b.group) as u32;
+        p.reduce_groups = plan.reduce_groups_for(b.group) as u32;
         let all_rows = set.n * rows;
         sub.charge(weight * all_rows / 8);
         let enc = sub.enc("bls msm accumulate");
@@ -1592,11 +1635,15 @@ mod tests {
                 ("small", (0..n).map(|i| Fr::from((i % 5) as u64)).collect()),
             ];
             let own = Plan::new(n, 0, 255);
+            // And G1's lanes of four buckets beside G2's own, as a shared plan has them.
             let long = Plan {
                 slice_len: SLICE_LEN,
                 slices: n.div_ceil(SLICE_LEN),
+                reduce_len: 4,
+                reduce_groups: own.n_buckets.div_ceil(SIMD * 4),
                 ..own
             };
+            assert_ne!(long.reduce_len_for(Group::G2), 4);
             let sets = [(Group::G1, 2), (Group::G1, 1), (Group::G2, 1)];
             for (name, scalars) in &patterns {
                 let sb = crate::alloc::shared(&device, n * 32).unwrap();
@@ -1734,6 +1781,40 @@ mod tests {
         // The grouped witness there: slices of 32, so 54,000 threads and not 27,000.
         let w = Plan::new(23_994, 0, 255).over(3);
         assert_eq!((w.slice_len, 3 * w.n_windows * w.slices), (32, 54_000));
+    }
+
+    /// The reduction's lanes are counted over the G1 accumulations that share a plan, a
+    /// G2 one beside them and a constant-work plan keep what one accumulation alone has,
+    /// and the partials cover every bucket either way.
+    #[test]
+    fn reduction_lanes_follow_the_accumulations_in_g1() {
+        for (n, accs, len) in [
+            (1usize << 18, 1usize, 16usize),
+            (23_994, 3, 8),
+            (1 << 17, 1, 8),
+        ] {
+            let alone = Plan::new(n, 0, 255);
+            let plan = alone.over(accs);
+            assert_eq!(plan.reduce_len, len, "{plan:?}");
+            let lanes = accs * plan.n_windows * plan.n_buckets / plan.reduce_len;
+            assert!(
+                (REDUCE_LANES..2 * REDUCE_LANES).contains(&lanes),
+                "{plan:?}"
+            );
+            assert_eq!(plan.reduce_len_for(Group::G1), len);
+            assert_eq!(plan.reduce_len_for(Group::G2), alone.reduce_len);
+            for g in [Group::G1, Group::G2] {
+                assert!(
+                    plan.reduce_groups_for(g) * SIMD * plan.reduce_len_for(g) >= plan.n_buckets,
+                    "{plan:?}"
+                );
+            }
+            assert_eq!(plan.reduce_groups, plan.reduce_groups_for(Group::G1));
+            let constant = Plan::constant(n);
+            assert_eq!(constant.over(accs), constant);
+        }
+        // Few buckets: a lane each, as before.
+        assert_eq!(Plan::new(0, 300, 64).over(2).reduce_len, 1);
     }
 
     /// Constant work's promise, checked where it is decided: plans over scalars of every
