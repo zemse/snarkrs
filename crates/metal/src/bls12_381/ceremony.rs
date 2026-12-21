@@ -485,6 +485,8 @@ impl BlsMetalCeremony {
                         set_params(&enc, 3, &p);
                         mtl::set_buffer(&enc, 4, &k.consts, 0);
                         mtl::set_buffer(&enc, 5, tab.unwrap_or(&s.out), 0);
+                        #[cfg(test)]
+                        let len = tests::short(len);
                         crate::enc::dispatch_1d(&enc, &k.mul[G::INDEX], len, 64);
                         sub.cut();
                     }
@@ -852,27 +854,8 @@ impl BlsMetalCeremony {
                                 Ok(m) => m,
                                 Err(e) => return fail(e),
                             };
-                            fill(&s.pts, &points[at.clone()], G::pack_affine);
-                            fill(&s.ks, &scalars[at.clone()], Split::of::<G>);
                             let (pts, ks) = (&points[at.clone()], &scalars[at.clone()]);
-                            let read = || {
-                                self.products::<G>(k, &s, n, (per, cap))
-                                    .map(|()| products_lost::<G>(&s, pts, ks))
-                            };
-                            // A readback that lost a product is run once more.
-                            let ran = match read() {
-                                Ok(true) => read(),
-                                r => r,
-                            }
-                            .and_then(|lost| match lost {
-                                true => Err(ProveError::Device {
-                                    backend: NAME,
-                                    reason: "ceremony products readback: a product of a point \
-                                             and a nonzero scalar is the identity"
-                                        .into(),
-                                }),
-                                false => Ok(()),
-                            });
+                            let ran = self.piece::<G>(k, &s, pts, ks, (per, cap));
                             (queue.lock().expect("no panic")).dev_finished(n, now());
                             last.device.fetch_max(now(), Ordering::Relaxed);
                             let (free, done, fail, last) = (&free, &done, &fail, &last);
@@ -921,6 +904,41 @@ impl BlsMetalCeremony {
         let mut done = done.into_inner().expect("no panic");
         done.sort_unstable_by_key(|d| d.0);
         Ok(done.into_iter().flat_map(|d| d.1).collect())
+    }
+
+    /// One piece of [`Self::mul_sums_with`]: `ks[i] * pts[i]` into `s`, refused when the
+    /// readback lost a product and run once more first. The output is zeroed before each
+    /// run, so a product the kernel never stored reads back as the identity, which
+    /// [`products_lost`] sees, and not as an earlier piece's product, which it cannot.
+    fn piece<G: CerGroup>(
+        &self,
+        k: &Kernels,
+        s: &Scratch,
+        pts: &[ark_ec::short_weierstrass::Affine<G>],
+        ks: &[Fr],
+        (per, cap): (usize, usize),
+    ) -> Result<(), ProveError> {
+        let n = pts.len();
+        fill(&s.pts, pts, G::pack_affine);
+        fill(&s.ks, ks, Split::of::<G>);
+        let read = || {
+            clear::<G::X>(&s.out, n);
+            self.products::<G>(k, s, n, (per, cap))
+                .map(|()| products_lost::<G>(s, pts, ks))
+        };
+        match read() {
+            Ok(true) => read(),
+            r => r,
+        }
+        .and_then(|lost| match lost {
+            true => Err(ProveError::Device {
+                backend: NAME,
+                reason: "ceremony products readback: a product of a point and a nonzero \
+                         scalar is the identity"
+                    .into(),
+            }),
+            false => Ok(()),
+        })
     }
 
     /// A shared buffer of `items` packed by `pack`, in parallel.
@@ -973,6 +991,16 @@ fn sums_to<G: CerGroup>(out: &[Xyzz<G::F>], first: &ark_ec::short_weierstrass::A
             },
         );
     to_affine::<G>(&[sum])[0] == *first
+}
+
+/// The first `n` values of `P` in `buf` zeroed, in parallel.
+fn clear<P>(buf: &Buffer, n: usize) {
+    let bytes = n * core::mem::size_of::<P>();
+    debug_assert!(buf.length() >= bytes);
+    // SAFETY: room for `n` values of `P`, and no command buffer that reads or writes it is
+    // in flight.
+    let dst = unsafe { core::slice::from_raw_parts_mut(buf.contents().as_ptr() as *mut u8, bytes) };
+    dst.par_chunks_mut(1 << 16).for_each(|c| c.fill(0));
 }
 
 /// A piece's three buffers, one piece's after another's.
@@ -1569,6 +1597,56 @@ mod tests {
             .map(|(p, k)| (G2Projective::from(*p) * k).into_affine())
             .collect();
         assert_eq!(got, want);
+    }
+
+    thread_local! {
+        /// Dispatches of [`BlsMetalCeremony::submit`] still to be encoded one thread short
+        /// on this thread, the last product of each never stored and the token intact.
+        static SHORT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// `len`, or one less while [`SHORT`] has dispatches left.
+    pub(super) fn short(len: usize) -> usize {
+        match SHORT.get() {
+            0 => len,
+            left => {
+                SHORT.set(left - 1);
+                len - 1
+            }
+        }
+    }
+
+    /// A piece the device runs short, its last product never stored, into scratch that
+    /// holds an earlier piece's products: run once more to the right products, and refused
+    /// when every run is short.
+    #[test]
+    fn a_short_piece_over_an_earlier_one_is_run_again() {
+        let Some(e) = engine() else { return };
+        // The last scalar is one of `scalars`' seeded ones, so the two pieces differ there.
+        let n = 103;
+        let k = e.kernels().unwrap();
+        let s = e.scratch::<g1::Config>(n).unwrap();
+        let pts = points::<g1::Config>(n);
+        let (a, b) = (scalars(n, 4), scalars(n, 5));
+        assert_ne!(a[n - 1], b[n - 1]);
+        let per = budget::<g1::Config>();
+        let dispatches = cuts::<g1::Config>(n, per).len() as u32;
+        e.piece::<g1::Config>(k, &s, &pts, &a, (per, n)).unwrap();
+        SHORT.set(dispatches);
+        e.piece::<g1::Config>(k, &s, &pts, &b, (per, n)).unwrap();
+        assert_eq!(SHORT.get(), 0, "the short dispatches were not reached");
+        let want: Vec<G1Affine> = pts
+            .iter()
+            .zip(&b)
+            .map(|(p, k)| (G1Projective::from(*p) * k).into_affine())
+            .collect();
+        let ends: Vec<usize> = (1..=n).collect();
+        assert_eq!(sums_of::<g1::Config>(&s, &ends, 0), want);
+        e.piece::<g1::Config>(k, &s, &pts, &a, (per, n)).unwrap();
+        SHORT.set(2 * dispatches);
+        let got = e.piece::<g1::Config>(k, &s, &pts, &b, (per, n));
+        SHORT.set(0);
+        assert!(matches!(got, Err(ProveError::Device { .. })), "{got:?}");
     }
 
     /// A transformed block read back with a wrong word, or with an output left as zeroed

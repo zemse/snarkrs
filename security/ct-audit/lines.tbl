@@ -135,7 +135,7 @@ crates/ceremony/src/transcript.rs:1189-1219 | public | create_delta_key_of: stru
 crates/field/src/curve.rs:160-170 | documented | fr_from_montgomery_le: the drawn limbs against the modulus again, as sample_limbs
 crates/gpu-layout/src/bls12_381/mod.rs:570-585 | documented | Reduced::reduced: a device coordinate against p, most significant limb first
 crates/metal/src/bls12_381/ceremony/secret.rs:50-908 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results, one verdict a readback on an identity product (check::lost)
-crates/metal/src/bls12_381/ceremony.rs:1-1478 | public | counts, device errors
+crates/metal/src/bls12_381/ceremony.rs:1-1506 | public | counts, device errors
 crates/metal/src/bls12_381/msm.rs:530-545 | public | the open command buffer
 crates/metal/src/cb.rs:1-459 | public | command buffer status and retries
 crates/msm/src/glv/secret/device.rs:29-55 | public | pow_public, powers: positions
