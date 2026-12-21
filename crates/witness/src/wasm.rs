@@ -711,15 +711,11 @@ impl Session {
             }
             for (i, v) in values.into_iter().enumerate() {
                 // The value is below the prime, which takes n32 words.
-                let digits = Zeroizing::new(to_field(v, &self.prime)?.to_u32_digits());
-                let mut words = Zeroizing::new(vec![0u32; self.n32]);
-                words
-                    .iter_mut()
-                    .zip(digits.iter())
-                    .for_each(|(w, d)| *w = *d);
-                for (j, w) in words.iter().enumerate() {
+                let value = Zeroizing::new(to_field::<F>(v)?.into_bigint());
+                for j in 0..self.n32 {
+                    let word = (value.as_ref()[j / 2] >> (32 * (j % 2))) as u32;
                     self.write
-                        .call(&mut *store, (j as i32, *w as i32))
+                        .call(&mut *store, (j as i32, word as i32))
                         .map_err(|e| call_err(e, false))?;
                 }
                 self.set_input
