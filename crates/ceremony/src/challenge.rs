@@ -305,15 +305,16 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
     let mut claimed_previous_response = [0u8; HASH_BYTES];
     input.read_exact(&mut claimed_previous_response)?;
 
-    let key = transcript::create_ptau_key_of::<C>(&mut rng, &challenge_hash);
-    let tau = *key.tau.prv_key.expose();
-    let alpha = *key.alpha.prv_key.expose();
-    let beta = *key.beta.prv_key.expose();
-
     let mut w = BufWriter::new(File::create(response)?);
     let mut rh = Blake2b512::new();
     w.write_all(&challenge_hash)?;
     rh.update(challenge_hash);
+
+    // No `?` between the copies and their zeroing.
+    let key = transcript::create_ptau_key_of::<C>(&mut rng, &challenge_hash);
+    let mut tau = *key.tau.prv_key.expose();
+    let mut alpha = *key.alpha.prv_key.expose();
+    let mut beta = *key.beta.prv_key.expose();
     let mut sections = || -> Result<(), CeremonyError> {
         let io = (&mut input, &mut w, &mut rh);
         let one = C::ScalarField::ONE;
@@ -326,8 +327,8 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
     };
     let result = sections();
     // The copies of the private scalars go whether or not the sections were written.
-    for mut s in [tau, alpha, beta] {
-        zeroize::Zeroize::zeroize(&mut s);
+    for s in [&mut tau, &mut alpha, &mut beta] {
+        zeroize::Zeroize::zeroize(s);
     }
     result?;
 

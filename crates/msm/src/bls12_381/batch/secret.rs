@@ -288,6 +288,9 @@ pub fn mul_batch_secret_in<P: BatchCurve>(
     s.live.clear();
     s.pts.clear();
     s.ks.clear();
+    // Room for every scalar up front: a push that grows the buffer frees the old one with
+    // the scalars before it still in it.
+    s.ks.reserve_exact(points.len());
     out.fill(None);
     for (i, p) in points.iter().enumerate() {
         if let Some(p) = p {
@@ -325,10 +328,11 @@ pub fn mul_batch_secret_in<P: BatchCurve>(
             out[i] = Some(s.res[j]);
         }
     }
-    // The digits are the key.
+    // The digits are the key, and the results' working copies follow it.
     dig.fill(0);
     even.fill(0);
     s.ks.fill(Fr::from(0u64));
+    s.res.fill([P::F::ZERO; 2]);
     s.dig = dig;
     s.even = even;
     work
@@ -521,6 +525,7 @@ fn ladders<P: BatchCurve>(st: &mut SecretState<P::F>, dig: &[u8], even: &[u8]) -
     let always = |_: usize| u64::MAX;
 
     st.acc.clear();
+    st.acc.reserve_exact(n);
     st.q.clear();
     st.q.resize(n, [P::F::ZERO; 2]);
     for j in 0..n {
@@ -682,6 +687,35 @@ mod tests {
             w.rounds,
             TABLE as u64 + (nd - 1) * WIN as u64 + nd * dims - 1 + dims
         );
+    }
+
+    /// The scalars' and the partial sums' buffers are sized before the first goes in, so
+    /// no push moves them and frees a buffer of the key's values unscrubbed: a buffer grown
+    /// by pushes would be at 8 for 5, not 5. The scalars and the results' working copies
+    /// are zero afterwards.
+    #[test]
+    fn secret_buffers_never_grow_under_a_key() {
+        let g = Projective::<g1::Config>::generator();
+        let pts: Vec<Affine<g1::Config>> = (1..=5u64)
+            .map(|i| (g * Fr::from(i)).into_affine())
+            .collect();
+        let ks: Vec<Fr> = (0..5u64).map(|i| Fr::from(1_000_003 + i)).collect();
+        let mut st = BatchState::default();
+        let mut got = pts.clone();
+        scale_secret_in(&mut st, &mut got, &ks);
+        let s = &st.secret;
+        assert_eq!(s.ks.capacity(), 5);
+        if s.acc.capacity() != 0 {
+            // Not the IFMA lanes, which keep their own.
+            assert_eq!(s.acc.capacity(), 5);
+        }
+        assert!(s.ks.iter().all(|k| k.is_zero()));
+        assert!(s.res.iter().all(|r| r[0].is_zero() && r[1].is_zero()));
+        for (i, (g, p)) in got.iter().zip(&pts).enumerate() {
+            let want =
+                ark_ec::scalar_mul::sw_double_and_add_affine(p, ks[i].into_bigint()).into_affine();
+            assert_eq!(*g, want);
+        }
     }
 
     #[test]

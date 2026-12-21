@@ -263,6 +263,9 @@ where
     st.live.clear();
     st.pts.clear();
     st.ks.clear();
+    // Room for every scalar up front: a push that grows the buffer frees the old one with
+    // the scalars before it still in it.
+    st.ks.reserve_exact(points.len());
     for (i, p) in points.iter().enumerate() {
         out[i] = Affine::identity();
         if p.infinity {
@@ -565,6 +568,7 @@ fn ladders<F: GlvField>(
     let always = |_: usize| u64::MAX;
 
     st.acc.clear();
+    st.acc.reserve_exact(n);
     st.q.clear();
     st.q.resize(n, [F::ZERO; 2]);
     for j in 0..n {
@@ -763,6 +767,27 @@ mod tests {
             w.rounds,
             TABLE as u64 + (nd - 1) * WIN as u64 + nd * dims - 1 + dims
         );
+    }
+
+    /// The scalars' and the partial sums' buffers are sized before the first goes in, so
+    /// no push moves them and frees a buffer of the key's values unscrubbed: a buffer grown
+    /// by pushes would be at 8 for 5, not 5. The scalars are zero afterwards.
+    #[test]
+    fn secret_buffers_never_grow_under_a_key() {
+        let g = Projective::<g1::Config>::generator();
+        let pts: Vec<Affine<g1::Config>> = (1..=5u64)
+            .map(|i| (g * Fr::from(i)).into_affine())
+            .collect();
+        let ks: Vec<Fr> = (0..5u64).map(|i| Fr::from(1_000_003 + i)).collect();
+        let mut st = SecretState::default();
+        let mut got = pts.clone();
+        scale_on(&mut st, &mut got, &ks, false);
+        assert_eq!((st.ks.capacity(), st.acc.capacity()), (5, 5));
+        assert!(st.ks.iter().all(|k| k.is_zero()));
+        assert!(st.acc.iter().all(|a| *a == [RawFq::ZERO; 2]));
+        for (i, (g, p)) in got.iter().zip(&pts).enumerate() {
+            assert_eq!(*g, exact(p, &ks[i]));
+        }
     }
 
     #[test]
