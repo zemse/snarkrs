@@ -69,6 +69,14 @@ pub const BEACON_ITERATIONS_MIN: u8 = 10;
 pub const BEACON_ITERATIONS_MAX: u8 = 63;
 pub const BEACON_HASH_MAX_BYTES: usize = 255;
 
+/// The largest `numIterationsExp` [`verify`] recomputes unless told otherwise
+/// ([`PtauVerifyOptions::max_beacon_exp`]): 2^36 rounds of SHA-256 are about 40 minutes on
+/// an M2 Max, where snarkjs' 63 would be ten million years. The PPoT beacon is 2^31.
+pub const BEACON_VERIFY_EXP_MAX: u8 = 36;
+
+/// Most threads [`verify`] recomputes beacons on, side by side with its own section checks.
+const BEACON_THREADS: usize = 4;
+
 /// `powersoftau new` refuses anything outside this (`cli.js:701`). 28 is also the
 /// two-adicity of `Fr`, so a larger accumulator could never be prepared for phase 2.
 pub const POWER_MIN: u32 = 1;
@@ -910,6 +918,30 @@ pub fn beacon_of<C: CeremonyCurve>(
     )
 }
 
+/// What `powersoftau verify` accepts past snarkjs' own checks.
+#[derive(Clone, Copy, Debug)]
+pub struct PtauVerifyOptions {
+    /// Refuse a chain whose every record is a beacon, which is otherwise a warning on
+    /// stderr: tau, alpha and beta are then public, and so is the toxic waste of any key
+    /// made from the file. The record kind is not hashed into the chain, so this catches a
+    /// mistake, not someone who relabels a beacon.
+    pub strict: bool,
+    /// The largest beacon `numIterationsExp` recomputed. A record above it is refused
+    /// before any round runs, since snarkjs' bound of 63 is a verify that never returns.
+    /// [`BEACON_VERIFY_EXP_MAX`] by default; up to [`BEACON_ITERATIONS_MAX`] means
+    /// everything snarkjs accepts.
+    pub max_beacon_exp: u8,
+}
+
+impl Default for PtauVerifyOptions {
+    fn default() -> Self {
+        Self {
+            strict: false,
+            max_beacon_exp: BEACON_VERIFY_EXP_MAX,
+        }
+    }
+}
+
 /// What `powersoftau verify` checked.
 #[derive(Clone, Debug)]
 pub struct PtauVerifyReport {
@@ -918,6 +950,8 @@ pub struct PtauVerifyReport {
     pub prepared: bool,
     /// One response hash per contribution, oldest first.
     pub contribution_hashes: Vec<Digest>,
+    /// Each contribution's record kind, oldest first, as the file labels it.
+    pub contribution_kinds: Vec<ContributionKind>,
     /// False when `power != ceremonyPower`, where the final next-challenge comparison is
     /// skipped because the points in the file are a prefix of the ones that were hashed
     /// (`powersoftau_verify.js:247-252`).
@@ -1369,11 +1403,15 @@ fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
 ///
 /// Three long serial jobs run side by side: the first challenge hash, about 103 GB of
 /// BLAKE2b at `ceremonyPower` 28; each beacon's `2^numIterationsExp` rounds of SHA-256,
-/// 2^31 of them on the PPoT beacon; and the section checks on this thread. Every one is
-/// joined before any verdict, and a failure is reported in snarkjs' order: the last
+/// 2^31 of them on the PPoT beacon, on at most [`BEACON_THREADS`] threads and refused
+/// unrun over [`BEACON_VERIFY_EXP_MAX`]; and the section checks on this thread. Every one
+/// is joined before any verdict, and a failure is reported in snarkjs' order: the last
 /// contribution first, because everything else in the file is checked against it, then
 /// the powers, then the earlier records, then the Lagrange sections
 /// (`powersoftau_verify.js:129-285`).
+///
+/// A chain of beacons alone verifies with a warning on stderr; [`verify_with_of`] takes
+/// the options that refuse it and that move the beacon bound.
 pub fn verify(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
     verify_of::<Bn254>(ptau)
 }
@@ -1383,11 +1421,28 @@ pub fn verify_of<C: CeremonyCurve>(ptau: &Path) -> Result<PtauVerifyReport, Cere
     verify_spill_of::<C>(ptau, &Spill::from_env())
 }
 
+/// [`verify_of`] under `options`.
+pub fn verify_with_of<C: CeremonyCurve>(
+    ptau: &Path,
+    options: &PtauVerifyOptions,
+) -> Result<PtauVerifyReport, CeremonyError> {
+    verify_spill_with_of::<C>(ptau, &Spill::from_env(), options)
+}
+
 /// [`verify_of`], holding what `spill` allows in RAM: the scalars of a prepared block that
 /// do not fit go through a scratch file beside `ptau` ([`verify_lagrange`]).
 pub fn verify_spill_of<C: CeremonyCurve>(
     ptau: &Path,
     spill: &Spill,
+) -> Result<PtauVerifyReport, CeremonyError> {
+    verify_spill_with_of::<C>(ptau, spill, &PtauVerifyOptions::default())
+}
+
+/// [`verify_spill_of`] under `options`.
+pub fn verify_spill_with_of<C: CeremonyCurve>(
+    ptau: &Path,
+    spill: &Spill,
+    options: &PtauVerifyOptions,
 ) -> Result<PtauVerifyReport, CeremonyError> {
     let file = PtauOf::<C>::open(ptau)?;
     let header = *file.header();
@@ -1398,16 +1453,47 @@ pub fn verify_spill_of<C: CeremonyCurve>(
             "this file has no contribution, it cannot be used in production",
         ));
     }
+    let beacons_only = contributions
+        .iter()
+        .all(|c| c.kind == ContributionKind::Beacon);
+    if beacons_only && options.strict {
+        return Err(failed(BEACONS_ONLY));
+    }
+    // Ahead of any work: a beacon over the bound is a verify that does not return.
+    let todo: Vec<usize> = (0..contributions.len())
+        .filter(|&i| contributions[i].kind == ContributionKind::Beacon)
+        .collect();
+    for &i in &todo {
+        match contributions[i].params.num_iterations_exp {
+            Some(exp) if exp > options.max_beacon_exp => {
+                return Err(failed(format!(
+                    "the beacon in contribution #{} takes 2^{exp} rounds of SHA-256, over the \
+                     2^{} this verify recomputes; raise max_beacon_exp to check it",
+                    i + 1,
+                    options.max_beacon_exp
+                )))
+            }
+            _ => {}
+        }
+    }
     let last = contributions.len() - 1;
     let cur = &contributions[last];
     let mut rng = rng_from_entropy("g16 ptau verify")?;
 
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let (mut beacons, sections, lagrange) = std::thread::scope(|s| {
-        let beacons: Vec<_> = contributions
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                (c.kind == ContributionKind::Beacon).then(|| s.spawn(move || beacon_rng(i + 1, c)))
+        let (todo, next, contributions) = (&todo, &next, &contributions);
+        let workers: Vec<_> = (0..BEACON_THREADS.min(todo.len()))
+            .map(|_| {
+                s.spawn(move || {
+                    let mut done = Vec::new();
+                    while let Some(&i) =
+                        todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        done.push((i, beacon_rng(i + 1, &contributions[i])));
+                    }
+                    done
+                })
             })
             .collect();
 
@@ -1419,10 +1505,12 @@ pub fn verify_spill_of<C: CeremonyCurve>(
             .is_ok()
             .then(|| verify_prepared(&file, header.power, &mut rng, spill, &spill.dir_for(ptau)));
 
-        let beacons: Vec<_> = beacons
-            .into_iter()
-            .map(|h| h.map(|h| h.join().expect("beacon worker panicked")))
-            .collect();
+        let mut beacons: Vec<Option<_>> = (0..contributions.len()).map(|_| None).collect();
+        for w in workers {
+            for (i, rng) in w.join().expect("beacon worker panicked") {
+                beacons[i] = Some(rng);
+            }
+        }
         (beacons, sections, lagrange)
     });
 
@@ -1442,15 +1530,24 @@ pub fn verify_spill_of<C: CeremonyCurve>(
         .iter()
         .map(|c| c.response_hash())
         .collect::<Result<Vec<_>, _>>()?;
+    if beacons_only {
+        eprintln!("WARNING: {BEACONS_ONLY}");
+    }
 
     Ok(PtauVerifyReport {
         power: header.power,
         ceremony_power: header.ceremony_power,
         prepared,
         contribution_hashes,
+        contribution_kinds: contributions.iter().map(|c| c.kind).collect(),
         next_challenge_checked,
     })
 }
+
+/// Why a chain of beacons alone is no ceremony, [`PtauVerifyOptions::strict`]'s refusal
+/// and otherwise a warning.
+const BEACONS_ONLY: &str = "every contribution to this file is a beacon, so its tau, alpha \
+    and beta follow from public values and no key made from it is secure";
 
 /// The point sections against the last contribution `cur`: each section's powers, the
 /// generators at its head, and the next-challenge hash over all of them
