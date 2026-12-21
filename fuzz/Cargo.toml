@@ -1,0 +1,122 @@
+[package]
+name = "snarkrs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+snarkrs-field = { path = "../crates/field" }
+snarkrs-formats = { path = "../crates/formats" }
+snarkrs-groth16 = { path = "../crates/groth16" }
+snarkrs-ceremony = { path = "../crates/ceremony" }
+snarkrs-gnark = { path = "../crates/gnark" }
+snarkrs-witness = { path = "../crates/witness" }
+
+# Its own workspace, so the root's `cargo build` never compiles libFuzzer.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "ptau"
+path = "fuzz_targets/ptau.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ptau_verify"
+path = "fuzz_targets/ptau_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zkey"
+path = "fuzz_targets/zkey.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "r1cs"
+path = "fuzz_targets/r1cs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wtns"
+path = "fuzz_targets/wtns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gnark_vk"
+path = "fuzz_targets/gnark_vk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gnark_proof"
+path = "fuzz_targets/gnark_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gnark_witness"
+path = "fuzz_targets/gnark_witness.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gnark_pk"
+path = "fuzz_targets/gnark_pk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_proof"
+path = "fuzz_targets/json_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_public"
+path = "fuzz_targets/json_public.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_vkey"
+path = "fuzz_targets/json_vkey.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "input_json"
+path = "fuzz_targets/input_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bellman"
+path = "fuzz_targets/bellman.rs"
+test = false
+doc = false
+bench = false

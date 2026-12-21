@@ -21,7 +21,7 @@ members = [
 ]
 # Its own workspace: it links a C++ witness generator and pulls rand, sha3 and
 # witnesscalc-adapter, and none of that belongs in a `cargo build` of the prover.
-exclude = ["bench/csp"]
+exclude = ["bench/csp", "fuzz"]
 
 [workspace.package]
 version = "0.2.0"
