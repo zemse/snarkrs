@@ -47,7 +47,7 @@ phase 1, powers of tau, run once for every circuit that follows:
 | ------------------ | -------- | ----------: | ------------: | ----------: |
 | `ptau new`         | power 14 |**0.01** |         — |     0.5 |
 | `ptau contribute`  | power 19 |     7.4 |  **3.2**  |   162.3 |
-| `ptau beacon`      | power 19 |     7.5 |  **3.8**  |   162.0 |
+| `ptau beacon`      | power 19 |     6.5 |  **3.1**  |   162.0 |
 | `ptau prepare`     | power 20 |   241.2 | **84.9**  |  ~9,300 |
 | `ptau verify`      | power 20 |  **6.7** |         — |   140.0 |
 | `ptau verify` PPoT | power 20 | **97.6** |         — |  > 2,700 |
@@ -57,7 +57,7 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 
 | command                     | domain | g16 cpu (s) | g16 metal (s) | snarkjs (s) |
 | --------------------------- | ------ | ----------: | ------------: | ----------: |
-| `setup` circom              | 2^21   |  **2.1** |       2.3 |   176.3 |
+| `setup` circom              | 2^21   |  **1.3** |       1.4 |   176.3 |
 | `zkey contribute`           | 2^21   |      8.4 |   **2.4** |   144.2 |
 | `zkey beacon`               | 2^21   |      8.5 |   **3.2** |   138.9 |
 | `zkey verify` r1cs, exact   | 2^21   |  **3.4** |       3.7 |   205.6 |
@@ -73,7 +73,15 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 > The metal cells of the two `contribute` rows are from 2026-12-21: a BN254 contribution
 > applies its secret key by constant-time ladders, the device's own beside the CPU's.
 > They are medians of three rounds on a machine at load 32 to 39, where the CPU's runs
-> beside them took 9.3 and 10.2 s.
+> beside them took 9.3 and 10.2 s. The `ptau beacon` row is from 2026-12-20 and 21, on a
+> power-19 file made for the run: the CPU's is one round at load 19 to 47, Metal's the
+> median of three at load 13 to 17, a beacon's key scale now shared between the pool's
+> ladders and the device's. The `setup` row is the median of three rounds on 2026-12-20 at
+> load 25 to 41, Metal running a section's ladders on the device beside the pool's. The
+> Metal cell of `ptau prepare`, the `zkey beacon` row and the two `zkey verify` rows are
+> older than the December changes to those commands and were not run again: at power 19
+> Metal's prepare is now 26.3 s (three rounds, load 14 to 18), and its exact verify of this
+> key 2.4 s.
 
 ### g4dn.2xlarge
 
@@ -172,8 +180,8 @@ the one that runs.
 The short aliases work too (`ptn`, `ptc`, `pt2`, `g16s`, `zkc`, `zkev`, `g16p`, `g16v`, ...),
 and the ceremony commands generally take `--backend cpu|metal`, or `auto`, which is Metal
 on BLS12-381 where it opens and the CPU on BN254. CUDA supports the
-`ptau prepare` group FFT and the MSM behind `groth16 setup` and `zkey verify r1cs`, not key
-scaling; WGPU supports none of those three ceremony seams. The output is what snarkjs expects, so the two are interchangeable
+`ptau prepare` group FFT and the MSM behind `groth16 setup` and `zkey verify r1cs`, and key
+scaling on BLS12-381 alone; WGPU supports none of those three ceremony seams. The output is what snarkjs expects, so the two are interchangeable
 in either direction:
 
 ```sh
@@ -216,8 +224,8 @@ js_16x16_d32 (2^18 domain):
 
 | backend | BLS12-381 | BN254 |
 | --- | --- | --- |
-| cpu, M2 Max | ~0.9 s (under load) | ~0.56 s |
-| metal, M2 Max | 133 ms | 74 ms |
+| cpu, M2 Max | 244 ms | 128 ms |
+| metal, M2 Max | 75 ms | 40-43 ms |
 | wgpu, M2 Max native | 166 ms | 175 ms |
 | wgpu, Chrome on M2 Max | 246 ms | 248 ms |
 | wgpu, Safari 27.2 on M2 Max | 829-909 ms | |
@@ -235,36 +243,42 @@ tiny_mul to js_8x8_d32, 7.7 s). iOS loses the device to long submissions sooner 
 so MSMs are cut at 1 M additions a submission there against 4 M elsewhere. The Safari and
 iPhone rows are from before wgpu ran the witness MSMs grouped by value and cut a piece's
 submissions in time (Chrome was 816 ms then, native 309), and have not been run again.
+The cpu and metal rows are `snarkrs bench` warm, medians of rounds of 15 proofs on
+2026-12-21 at load 4 to 12.
 
 gnark keys on BLS12-381 prove on Metal, CUDA and wgpu too, from gnark's A.w and B.w rows
 (js_16x16_d32 converted: wgpu 0.57 s against 2.5 s on the CPU, M2 Max under load 79-94).
 The ceremony runs on Metal with `--backend metal` (or `auto`, which on BLS12-381 is Metal
-where it is built and opens) and writes the CPU's bytes, so snarkjs' too. M2 Max, one interleaved run each,
-machine shared with other work (load 10 to 30, the CPU rows the more loaded):
+where it is built and opens) and writes the CPU's bytes, so snarkjs' too. M2 Max on
+2026-12-20 and 21, medians of three to eight interleaved rounds (the power 19 rows one
+round), machine shared with other work (load 6 to 39, so the CPU cells are upper bounds;
+`bench/results/survey-m2max-2026-12-20.md` has the method):
 
 | command | input | cpu (s) | metal (s) |
 | --- | --- | ---: | ---: |
-| `ptau beacon` | power 16 | 2.5-2.9 | 1.5 |
-| `ptau prepare phase2` | power 16 | 31.8-31.9 | 16.8-17.1 |
-| `ptau beacon` | power 20 | 39.8 | 20.6 |
-| `ptau prepare phase2` | power 20 | 601 | 408 |
-| `groth16 setup` js_16x16_d32 | power 20 ptau | 7.6 | 7.2 |
-| `zkey contribute` js_16x16_d32 | 2^18 | 2.3 | 0.8 |
-| `zkey verify` random js_16x16_d32 | 2^18 | 5.8 | 5.0 |
+| `ptau beacon` | power 17 | 3.9 | 1.9 |
+| `ptau beacon` | power 19 | 19.1 | 6.7 |
+| `ptau prepare phase2` | power 15 | 9.7 | 4.0 |
+| `ptau prepare phase2` | power 17 | 45.5 | 14.7 |
+| `groth16 setup` js_16x16_d32 | power 18 ptau | 3.9 | 2.9 |
+| `zkey beacon` js_16x16_d32 | 2^18 | 1.7 | 0.63 |
+| `zkey verify` exact js_16x16_d32 | 2^18 | 4.2 | 3.2 |
+| `zkey verify` random js_16x16_d32 | 2^18 | 3.1 | 2.5 |
 
-G2 holds most of a prepare: a G2 product on the GPU runs at about 1.7 times the CPU's, a G1
-one at about 3 times.
+A prepare on Metal shares its blocks between the two sides: the device takes G1, where a
+butterfly of the transform is 1.66 us against the pool's 3.88, and the pool takes G2, where
+the device's 6.10 us is behind its 5.54.
 
 A contribution's key is secret, so `contribute` takes constant-time ladders on the CPU and
 on Metal alike (a kernel of its own, `bls_sec_mul_*`: every digit odd and nonzero, the table
 read by a masked scan, complete formulas); a beacon's key is public and keeps the faster
-kernel. M2 Max under load 15 to 50, five interleaved rounds (three at power 19):
+kernel. M2 Max, the same runs:
 
 | command | input | cpu (s) | metal (s) |
 | --- | --- | ---: | ---: |
-| `ptau contribute` | power 16 | 3.97-4.13 | 1.18-1.25 |
-| `ptau contribute` | power 19 | 31.9-32.5 | 10.0-10.2 |
-| `zkey contribute` js_16x16_d32 | 2^18 | 3.99-4.13 | 1.01-1.08 |
+| `ptau contribute` | power 17 | 5.0 | 1.8 |
+| `ptau contribute` | power 19 | 28.2 | 7.6 |
+| `zkey contribute` js_16x16_d32 | 2^18 | 2.1 | 0.83 |
 
 The ceremony runs on CUDA too (`--backend cuda`; `auto` takes it for the group FFT where
 Metal is not built), again writing the CPU's bytes: the group FFT, the multiexp and setup's
@@ -346,7 +360,21 @@ make CC="c++ -I$(brew --prefix)/include -L$(brew --prefix)/lib"   # links -lgmp
 ```
 
 `--stage-timings` prints where the time went, which is the fastest way to find out whether
-a circuit is MSM-bound or transform-bound:
+a circuit is MSM-bound or transform-bound (`keccak256`, one `groth16 prove` on the CPU):
+
+```
+backend        cpu
+domain size    262144
+gather      us       1651
+ntt         us      36445
+pointwise   us        829
+msm         us      83335
+assemble    us        472
+verify      us       2874
+attributed  us     125606
+total       us     127098
+proved in 127.1 ms
+```
 
 ## using it as a library
 
