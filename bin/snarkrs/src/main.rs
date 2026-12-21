@@ -2158,7 +2158,7 @@ fn generate_witness<C: CliCurve>(
     // snarkjs reads the input before it opens the wasm, so a missing input is reported
     // first.
     let text = snarkrs_witness::read_file(input)?;
-    match native::detect(generator)? {
+    match native::detect(generator, false)? {
         native::Kind::Wasm => wasm_witness(&calculator(generator)?, &text, false),
         native::Kind::Native => C::native_witness(generator, input),
     }
@@ -2252,11 +2252,12 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
             input,
             witness,
         } => {
-            let done =
-                snarkrs_witness::read_file(&input).and_then(|text| match native::detect(&wasm)? {
+            let done = snarkrs_witness::read_file(&input).and_then(|text| {
+                match native::detect(&wasm, false)? {
                     native::Kind::Wasm => wasm_witness_to_file(&wasm, &text, false, &witness),
                     native::Kind::Native => native::calculate_to_file(&wasm, &input, &witness),
-                });
+                }
+            });
             if let Err(e) = done {
                 return Ok(witness_failed(&e));
             }
@@ -2274,7 +2275,7 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
         } => {
             let sym = sym.unwrap_or_else(|| cli::change_ext(&wasm.to_string_lossy(), "sym").into());
             let done = snarkrs_witness::read_file(&input).and_then(|text| {
-                if native::detect(&wasm)? == native::Kind::Native {
+                if native::detect(&wasm, true)? == native::Kind::Native {
                     return Err(WitnessError::Unsupported(format!(
                         "wtns debug runs the wasm witness calculator only, and {} is a native \
                          binary. Use wtns calculate with it, or pass circuit.wasm",

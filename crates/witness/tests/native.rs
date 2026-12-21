@@ -312,12 +312,12 @@ fn detect_goes_by_content() {
     let s = Scratch::new("detect");
     let wasm = s.0.join("circuit.bin");
     std::fs::write(&wasm, b"\0asm\x01\0\0\0").unwrap();
-    assert_eq!(native::detect(&wasm).unwrap(), native::Kind::Wasm);
+    assert_eq!(native::detect(&wasm, true).unwrap(), native::Kind::Wasm);
     let bin = s.bin("circuit.wasm", "exit 0", false);
-    assert_eq!(native::detect(&bin).unwrap(), native::Kind::Native);
-    let e = err(native::detect(&s.input()));
+    assert_eq!(native::detect(&bin, true).unwrap(), native::Kind::Native);
+    let e = err(native::detect(&s.input(), true));
     assert!(e.contains("neither a wasm module"), "{e}");
-    let e = err(native::detect(Path::new("no/such/file")));
+    let e = err(native::detect(Path::new("no/such/file"), true));
     assert!(e.contains("ENOENT"), "{e}");
 }
 
@@ -352,4 +352,25 @@ fn a_new_witness_follows_the_umask_and_an_existing_one_keeps_its_mode() {
     native::calculate_to_file(&bin, &s.input(), &dest).unwrap();
     assert_eq!(mode(&dest), 0o640);
     assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes(&witness(3)));
+}
+
+/// An executable named circuit.wasm, with the .dat beside it, is refused unless native
+/// binaries are asked for, and is not run to find out; a wasm module and a file that is
+/// neither are told apart as they were.
+#[test]
+fn a_native_binary_needs_the_opt_in() {
+    let s = Scratch::new("opt-in");
+    let ran = s.0.join("ran");
+    let bin = s.bin("circuit.wasm", &format!("touch '{}'", ran.display()), true);
+    let e = err(native::detect(&bin, false));
+    assert!(
+        e.contains("not a wasm module") && e.contains("--native"),
+        "{e}"
+    );
+    assert!(!ran.exists());
+    let wasm = s.0.join("module.wasm");
+    std::fs::write(&wasm, b"\0asm\x01\0\0\0").unwrap();
+    assert_eq!(native::detect(&wasm, false).unwrap(), native::Kind::Wasm);
+    let e = err(native::detect(&s.input(), false));
+    assert!(e.contains("neither a wasm module"), "{e}");
 }

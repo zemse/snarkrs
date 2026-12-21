@@ -40,8 +40,11 @@ pub enum Kind {
     Native,
 }
 
-/// Wasm by its magic number, native if it is an executable file, an error otherwise.
-pub fn detect(path: &Path) -> Result<Kind, WitnessError> {
+/// Wasm by its magic number, native if it is an executable file and `allow_native`, an
+/// error otherwise. A native binary runs with this user's rights and outside wasmtime's
+/// sandbox, so a file named `circuit.wasm` that only happens to be executable is refused
+/// unless the caller asked for native binaries (`--native` on the command line).
+pub fn detect(path: &Path, allow_native: bool) -> Result<Kind, WitnessError> {
     let mut f = std::fs::File::open(path).map_err(|e| WitnessError::Js {
         kind: crate::JsKind::Error,
         message: crate::node_open_error(path, &e),
@@ -55,6 +58,15 @@ pub fn detect(path: &Path) -> Result<Kind, WitnessError> {
         .metadata()
         .map_err(|e| WitnessError::io(format!("reading {}", path.display()), e))?;
     if meta.is_file() && is_executable(&meta) {
+        if !allow_native {
+            return Err(WitnessError::Unsupported(format!(
+                "{} is not a wasm module (it does not start with \\0asm) but an executable \
+                 file. A native witness binary runs as this user outside the wasm sandbox, so \
+                 it runs only when asked for: pass --native (allow_native in \
+                 snarkrs_witness::native::detect) if it is circom's --c binary and you trust it",
+                path.display()
+            )));
+        }
         return Ok(Kind::Native);
     }
     Err(WitnessError::Unsupported(format!(
