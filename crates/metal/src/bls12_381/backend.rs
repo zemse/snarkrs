@@ -9,9 +9,10 @@
 //! runs over the distinct values for A, B-in-G1 and L at once. A witness that repeats too
 //! little for that to pay takes the plain plans instead. Then one attempt submits, back to
 //! back on one queue: stages 0 to 4 (four command buffers), the witness MSMs, the H MSM
-//! and the ones sums, the accumulations cut into command buffers of about 10 ms. A grouped
-//! witness's pre-sums go ahead of H and its plan behind: the host waits on them alone,
-//! makes them affine while the device is in H (`msm::normalize_g1`), and the plan's
+//! and the ones sums, the accumulations cut into command buffers of about 10 ms. A proof
+//! with at most `ONES_HOST` ones sums them on the host instead, while the device runs. A
+//! grouped witness's pre-sums go ahead of H and its plan behind: the host waits on them
+//! alone, makes them affine while the device is in H (`msm::normalize_g1`), and the plan's
 //! accumulation over them is mixed additions. B in G2 runs meanwhile on the CPU (grouped
 //! the same way, then `snarkrs_msm::bls12_381`'s GLV Pippenger), where it is the shorter
 //! side on the circuits measured; a share of it goes to the GPU only when one is pinned
