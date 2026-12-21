@@ -161,3 +161,32 @@ fn damaged_files_are_errors() {
         matches!(GnarkR1cs::from_bytes(&b), Err(ReadError::UnsupportedVersion(v)) if v == "0.15.0")
     );
 }
+
+/// What [`GnarkR1cs::read`] checked is what the solver runs: the file rewritten in place
+/// after the read (every count and wire ID made huge), or truncated, changes nothing.
+#[test]
+fn a_file_changed_after_read_is_not_seen() {
+    let c = case("frontend");
+    let want = std::fs::read(testdata("frontend.solution.bin")).unwrap();
+    let tmp = std::env::temp_dir().join(format!("gnark-solver-reread-{}.r1cs", std::process::id()));
+    for truncate in [false, true] {
+        std::fs::copy(testdata("frontend.r1cs"), &tmp).unwrap();
+        let r1cs = GnarkR1cs::read(&tmp).unwrap();
+        let len = std::fs::metadata(&tmp).unwrap().len() as usize;
+        let mut f = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        if truncate {
+            f.set_len(0).unwrap();
+        } else {
+            let junk: Vec<u8> = [0xff, 0xff, 0xff, 0x7f]
+                .into_iter()
+                .cycle()
+                .take(len)
+                .collect();
+            std::io::Write::write_all(&mut f, &junk).unwrap();
+        }
+        f.sync_all().unwrap();
+        let got = dump("frontend", &r1cs, &c.public, &c.secret);
+        assert!(got == want, "truncate {truncate}");
+    }
+    let _ = std::fs::remove_file(&tmp);
+}

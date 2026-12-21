@@ -23,5 +23,6 @@ num-bigint.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[dev-dependencies]
+# tests/sp1.rs maps gnark's reference solution.
 memmap2.workspace = true

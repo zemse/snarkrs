@@ -11,9 +11,8 @@
 //! The table is a u64 count and each coefficient's four Montgomery limbs, little-endian,
 //! which is the in-memory layout of an arkworks `Fr`.
 //!
-//! The calldata stays as the file holds it, uvarints, and in the file: [`GnarkR1cs::read`]
-//! maps just that section, so the 592 million values of SP1's circuit are 1.5 GB of clean
-//! file pages rather than 2.4 GB of heap. The solver decodes them as it goes.
+//! The calldata stays as the file holds it, uvarints, so the 592 million values of SP1's
+//! circuit are 1.5 GB rather than 2.4 GB of u32s. The solver decodes them as it goes.
 
 use crate::cbor;
 use crate::intcomp;
@@ -110,37 +109,25 @@ pub struct GnarkR1csOf<F> {
 }
 
 impl<F: SolverField> GnarkR1csOf<F> {
-    /// Read a file `cs.WriteTo` wrote. The file is mapped to parse it, and only the
-    /// calldata section stays mapped once it is read.
+    /// Read a file `cs.WriteTo` wrote. The file is read once into memory, the copy is what
+    /// is checked, and only its calldata section is kept.
+    ///
+    /// Not a map: the solver's hot loop reads the calldata unchecked, on the strength of
+    /// this check, so it must be bytes no other process can change or truncate.
     #[cfg(not(target_family = "wasm"))]
     pub fn read(path: &std::path::Path) -> Result<Self, ReadError> {
-        let file = std::fs::File::open(path).map_err(|e| ReadError::io(path, e))?;
-        // SAFETY (both maps): read-only. Another process truncating or rewriting the file
-        // while it is mapped is outside what any reader of a file can defend against; the
-        // file is the one gnark wrote, and the parser bounds-checks every read of it.
-        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| ReadError::io(path, e))?;
-        let (parsed, range) = parse(&map)?;
-        drop(map);
-        let calldata = if range.is_empty() {
-            Backing::Owned(Vec::new())
-        } else {
-            Backing::Mapped(
-                unsafe {
-                    memmap2::MmapOptions::new()
-                        .offset(range.start as u64)
-                        .len(range.len())
-                        .map(&file)
-                }
-                .map_err(|e| ReadError::io(path, e))?,
-            )
-        };
-        Ok(parsed.with(Calldata(calldata)))
+        let mut bytes = std::fs::read(path).map_err(|e| ReadError::io(path, e))?;
+        let (parsed, range) = parse(&bytes)?;
+        bytes.truncate(range.end);
+        bytes.drain(..range.start);
+        bytes.shrink_to_fit();
+        Ok(parsed.with(Calldata(bytes)))
     }
 
     /// Parse the bytes of a file `cs.WriteTo` wrote. The calldata is copied out of them.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ReadError> {
         let (parsed, range) = parse(bytes)?;
-        Ok(parsed.with(Calldata(Backing::Owned(bytes[range].to_vec()))))
+        Ok(parsed.with(Calldata(bytes[range].to_vec())))
     }
 
     /// The gnark version the file was written by.
@@ -208,21 +195,11 @@ impl<F: SolverField> GnarkR1csOf<F> {
 }
 
 /// The calldata section's uvarints, every one a u32, as the reader checked.
-pub(crate) struct Calldata(Backing);
-
-enum Backing {
-    #[cfg(not(target_family = "wasm"))]
-    Mapped(memmap2::Mmap),
-    Owned(Vec<u8>),
-}
+pub(crate) struct Calldata(Vec<u8>);
 
 impl Calldata {
     pub(crate) fn bytes(&self) -> &[u8] {
-        match &self.0 {
-            #[cfg(not(target_family = "wasm"))]
-            Backing::Mapped(m) => m,
-            Backing::Owned(v) => v,
-        }
+        &self.0
     }
 
     /// A hint instruction's hint ID, its second value.
