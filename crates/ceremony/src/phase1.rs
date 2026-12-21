@@ -1172,14 +1172,20 @@ fn verify_powers<C: CeremonyCurve, G: Group<C>>(
     while done < n_points {
         let n = (n_points - done).min(VERIFY_CHUNK);
         let bases = file.points::<G>(id, done, n)?;
-        check_points::<C, G>(&bases, id, done)?;
 
+        // The hash is one thread's work: the check runs on the others meanwhile.
         let u_out = &mut u[..n * G::SG];
-        bases
-            .par_iter()
-            .zip(u_out.par_chunks_exact_mut(G::SG))
-            .for_each(|(p, dst)| G::encode_uncompressed(p, dst));
-        hasher.update(u_out);
+        let (checked, ()) = rayon::join(
+            || check_points::<C, G>(&bases, id, done),
+            || {
+                bases
+                    .par_iter()
+                    .zip(u_out.par_chunks_exact_mut(G::SG))
+                    .for_each(|(p, dst)| G::encode_uncompressed(p, dst));
+                hasher.update(u_out);
+            },
+        );
+        checked?;
 
         // 32-bit scalars, the width `misc.getRandomBytes(4*(n-1))` gives multiExpAffine.
         let scalars: Vec<C::ScalarField> = (0..n.saturating_sub(1))
