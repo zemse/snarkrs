@@ -875,7 +875,8 @@ impl CeremonyKernels {
     }
 
     /// The piece's results as affines: every coordinate a reduced residue, every point on
-    /// the curve, and the first, middle and last the CPU ladder's.
+    /// the curve, none the identity but where its point is or its scalar is zero, and the
+    /// first, middle and last the CPU ladder's.
     fn secret_checked<G: SecGroup>(
         &self,
         out: &Buffer,
@@ -885,6 +886,8 @@ impl CeremonyKernels {
     ) -> Result<Vec<Affine<G>>, ProveError> {
         let n = points.len();
         crate::cb::stored(out);
+        let size = core::mem::size_of::<[G::Co; 3]>();
+        crate::cb::stored_zero(out, size, size);
         // SAFETY: `n` points written by the completed submission, three coordinates each.
         let got =
             unsafe { core::slice::from_raw_parts(out.contents().as_ptr() as *const [G::Co; 3], n) };
@@ -899,6 +902,19 @@ impl CeremonyKernels {
         raw.fill([<G::RF as RawField>::ZERO; 3]);
         if !affine.iter().all(|a| a.infinity || a.is_on_curve()) {
             return Err(check::wrong(SECRET_PRODUCTS, "a point is off the curve"));
+        }
+        let lost = affine
+            .iter()
+            .zip(points)
+            .zip(scalars)
+            .fold(false, |l, ((a, p), k)| {
+                l | check::lost(a.infinity, p.infinity, &k.0)
+            });
+        if lost {
+            return Err(check::wrong(
+                SECRET_PRODUCTS,
+                "a product of a point and a nonzero scalar is the identity",
+            ));
         }
         let mut at = vec![0, n / 2, n - 1];
         at.dedup();
@@ -1125,7 +1141,8 @@ mod tests {
     /// A fault behind any wait of a piece, or a cut at any of its dispatches, is run again
     /// and the products are the unfaulted ones: a G2 piece of two command buffers a span
     /// and two spans, whose second reads the accumulators the first left. A store the
-    /// device reported and did not make is the readback's to catch.
+    /// device reported and did not make is the readback's to catch, a wrong byte or a
+    /// product left as zeroed scratch where no spot check reads.
     #[test]
     fn a_faulted_piece_is_run_again() {
         use crate::cb::inject::{self, Fault, Rest};
@@ -1146,6 +1163,7 @@ mod tests {
                 Fault::Stale,
                 Fault::MissingToken,
                 Fault::WrongStore,
+                Fault::ZeroStore,
             ] {
                 // A token is left out when it is encoded, and a piece's buffers are all
                 // encoded before its first wait.
@@ -1156,7 +1174,8 @@ mod tests {
                 let (got, work) = device::<g2::Config>(&e, &pts, ks);
                 assert!(inject::fired(), "{fault:?} at wait {at} never fired");
                 assert_eq!(got, want, "{fault:?} at wait {at}");
-                assert_eq!(work.retried, u64::from(fault == Fault::WrongStore));
+                let read = matches!(fault, Fault::WrongStore | Fault::ZeroStore);
+                assert_eq!(work.retried, u64::from(read));
             }
             for rest in [Rest::Buffer, Rest::Attempt] {
                 inject::arm_cut(at, rest);

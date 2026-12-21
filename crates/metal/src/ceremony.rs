@@ -20,6 +20,7 @@ use rayon::prelude::*;
 use snarkrs_field::raw::{RawField, RawFq, RawFq2};
 use snarkrs_field::{
     AffineRepr, CurveGroup, Field, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective,
+    Zero,
 };
 use snarkrs_groth16::ProveError;
 use snarkrs_msm::glv::{self, GlvField};
@@ -1031,10 +1032,13 @@ impl CeremonyKernels {
                     cb.commit();
                     self.seal.wait(&cb, token, POINT_MUL)?;
                     crate::cb::stored(&out_buf);
+                    let size = core::mem::size_of::<G::PackedPoint>();
+                    crate::cb::stored_zero(&out_buf, (at + 1) % n * size, size);
                     // SAFETY: the command buffer completed, and `n` points of this type
                     // is exactly what the kernel wrote.
                     let got: &[G::PackedPoint] = unsafe { read_back(&out_buf, n) };
                     points_on_curve::<G>(got, b, POINT_MUL)?;
+                    none_lost::<G>(got, |i| pts[i].is_zero() || scs[i].is_zero(), POINT_MUL)?;
                     if !check::same_point(&G::unpack_point(&got[at]), &want) {
                         return Err(check::wrong(
                             POINT_MUL,
@@ -1115,6 +1119,11 @@ impl CeremonyKernels {
                     first * inc.pow([(ci * chunk + at) as u64])
                 };
                 let want = G::pack_affine(&(block[at] * k).into_affine());
+                // `first * inc^j` is zero for every `j` or, with `inc` zero, past `j = 0`.
+                let input: &[G::Affine] = block;
+                let vanishes = |i: usize| {
+                    input[i].is_zero() || first.is_zero() || (inc.is_zero() && ci * chunk + i > 0)
+                };
 
                 // The ladder and the first batch-to-affine pass go into one command
                 // buffer: dispatches inside a serial compute encoder are ordered and
@@ -1127,7 +1136,13 @@ impl CeremonyKernels {
                     set_params(enc, 2, &p);
                     dispatch_1d(enc, pso, n, 64);
                 };
-                self.affine_from_device::<G>(&xyzz, &aff, n, Some(&ladder), (at, want))?;
+                self.affine_from_device::<G>(
+                    &xyzz,
+                    &aff,
+                    n,
+                    Some((&ladder, &vanishes)),
+                    (at, want),
+                )?;
 
                 // SAFETY: the command buffer completed and `n` affine points is what the
                 // finish pass wrote.
@@ -1144,14 +1159,16 @@ impl CeremonyKernels {
     /// The two batch-to-affine passes over a device-resident XYZZ buffer, with the one
     /// host inversion between them.
     ///
-    /// `pre` is encoded into the first command buffer ahead of the prefix pass, so a
-    /// caller that produced `pts` on the device pays one submission instead of two.
+    /// `pre`'s ladder is encoded into the first command buffer ahead of the prefix pass,
+    /// so a caller that produced `pts` on the device pays one submission instead of two;
+    /// its predicate names the points the ladder may leave as the identity.
     ///
     /// Each pass's readback is checked before its submission is allowed to succeed, so
     /// a wrong store is re-run where it happened (see [`crate::check`]): the prefix
     /// pass's segment products are recomputed from the points, and, when `pre` ran a
-    /// ladder into `pts`, its points are held to the curve first, since nothing after
-    /// this readback can tell a wrong ladder output from a right one. The finish pass's
+    /// ladder into `pts`, its points are held to the curve and refused as the identity
+    /// where the predicate says they cannot be first, since nothing after this readback
+    /// can tell a wrong ladder output from a right one. The finish pass's
     /// points are held to the inputs they normalise, and the one at `spot.0` to `spot.1`,
     /// the caller's own answer for it.
     fn affine_from_device<G: CerGroup>(
@@ -1159,7 +1176,7 @@ impl CeremonyKernels {
         pts: &Buffer,
         out: &Buffer,
         n: usize,
-        pre: Option<&dyn Fn(&ComputeCommandEncoderRef)>,
+        pre: Option<Ladder>,
         spot: (usize, G::PackedAffine),
     ) -> Result<(), ProveError> {
         if n == 0 {
@@ -1180,7 +1197,7 @@ impl CeremonyKernels {
         crate::cb::with_retry(&self.queue, |queue| {
             let cb = crate::cb::command_buffer(queue);
             let enc = mtl::encoder(&cb);
-            if let Some(pre) = pre {
+            if let Some((pre, _)) = pre {
                 pre(&enc);
             }
             enc.setComputePipelineState(&pipelines.affine_prefix);
@@ -1194,13 +1211,18 @@ impl CeremonyKernels {
             cb.commit();
             self.seal.wait(&cb, token, PREFIX_PASS)?;
             crate::cb::stored(&segprod);
+            if pre.is_some() {
+                let size = core::mem::size_of::<G::PackedPoint>();
+                crate::cb::stored_zero(pts, (spot.0 + 1) % n * size, size);
+            }
             // SAFETY: the command buffer completed; `pts` holds `n` points, written by
             // `pre` or uploaded by the caller, and the prefix pass wrote one field
             // element per segment.
             let points: &[G::PackedPoint] = unsafe { read_back(pts, n) };
             let got: &[G::PackedField] = unsafe { read_back(&segprod, segments) };
-            if pre.is_some() {
+            if let Some((_, vanishes)) = pre {
                 points_on_curve::<G>(points, b, PREFIX_PASS)?;
+                none_lost::<G>(points, vanishes, PREFIX_PASS)?;
             }
             segment_products::<G>(points, got, PREFIX_PASS)
         })?;
@@ -1241,6 +1263,13 @@ impl CeremonyKernels {
     }
 }
 
+/// A ladder encoded ahead of a prefix pass, and which of the points it writes may be the
+/// identity.
+type Ladder<'a> = (
+    &'a dyn Fn(&ComputeCommandEncoderRef),
+    &'a (dyn Fn(usize) -> bool + Sync),
+);
+
 const POINT_MUL: &str = "ceremony point scalar multiplication";
 const PREFIX_PASS: &str = "ceremony batch-to-affine, prefix pass";
 const FINISH_PASS: &str = "ceremony batch-to-affine, finish pass";
@@ -1261,6 +1290,27 @@ fn points_on_curve<G: CerGroup>(
         Some(i) => Err(check::wrong(
             context,
             format!("point {i} is not on the curve"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// No point of a readback of products is the identity but where `vanishes` says its
+/// input point is or its scalar is zero: an unwritten store in zeroed scratch is on the
+/// curve, and only this sees it where the spot check does not land.
+fn none_lost<G: CerGroup>(
+    got: &[G::PackedPoint],
+    vanishes: impl Fn(usize) -> bool + Sync,
+    context: &str,
+) -> Result<(), ProveError> {
+    let bad = got
+        .par_iter()
+        .enumerate()
+        .position_any(|(i, p)| G::unpack_point(p).is_zero() && !vanishes(i));
+    match bad {
+        Some(i) => Err(check::wrong(
+            context,
+            format!("point {i} is the identity, of a point and a nonzero scalar"),
         )),
         None => Ok(()),
     }
@@ -1776,6 +1826,30 @@ mod tests {
             assert_eq!(inject::calls(), 3, "wait {at}");
             assert_eq!(got, scaled, "wait {at}");
         }
+
+        // A ladder's product left as zeroed scratch, beside the one the host recomputes,
+        // is the identity on the curve: refused all the same.
+        inject::arm_with(Some((0, Fault::ZeroStore)), false);
+        let got = normalize(&k.point_mul_g1(&pts, &scalars).unwrap());
+        assert!(inject::fired());
+        assert_eq!(inject::calls(), 2);
+        assert_eq!(got, normalize(&want));
+        let mut got = bases.clone();
+        inject::arm_with(Some((0, Fault::ZeroStore)), false);
+        k.apply_key_g1(&mut got, first, inc).unwrap();
+        assert!(inject::fired());
+        assert_eq!(inject::calls(), 3);
+        assert_eq!(got, scaled);
+        // The identity stays the answer where the point is the identity or the scalar
+        // zero.
+        let zero_in = vec![Xyzz::ZERO, pts[1]];
+        let got = k.point_mul_g1(&zero_in, &scalars).unwrap();
+        assert!(got[0].is_zero());
+        let got = k.point_mul_g1(&pts, &[Fr::from(0u64), scalars[1]]).unwrap();
+        assert!(got[0].is_zero());
+        let mut got = bases.clone();
+        k.apply_key_g1(&mut got, first, Fr::from(0u64)).unwrap();
+        assert_eq!(got, vec![scaled[0], G1Affine::identity()]);
 
         inject::arm_with(Some((0, Fault::WrongStore)), true);
         assert!(matches!(

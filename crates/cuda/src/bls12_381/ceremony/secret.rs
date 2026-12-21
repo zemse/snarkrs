@@ -13,9 +13,10 @@
 //! device's copies of the split and of the projective results are zeroed once read.
 //!
 //! The unit is its own ([`super::super::source_secret`]), compiled the first time a secret
-//! key reaches the device. A slab's readback is held to reduced coordinates and to the
-//! curve, and three of its points to the CPU's ladder; a slab that fails is a device
-//! fault, run once more by the attempt loop.
+//! key reaches the device. A slab's readback is held to reduced coordinates, to the curve
+//! and to no identity product of a point and a nonzero scalar, and three of its points to
+//! the CPU's ladder; a slab that fails is a device fault, run once more by the attempt
+//! loop.
 //!
 //! What a call sends is a function of the point count and the group: [`SecretDispatch`].
 
@@ -274,7 +275,8 @@ impl BlsCudaCeremony {
 }
 
 /// The slab's results as affines: every coordinate a reduced residue, every point on the
-/// curve, and the first, middle and last the CPU ladder's.
+/// curve, none the identity but where its point is or its scalar is zero, and the first,
+/// middle and last the CPU ladder's.
 fn read<P: SecGroup>(
     words: &[u32],
     points: &[Affine<P>],
@@ -296,6 +298,19 @@ fn read<P: SecGroup>(
     raw.fill([P::F::ZERO; 3]);
     if !affine.par_iter().all(|a| a.infinity || a.is_on_curve()) {
         return Err(super::super::msm::wrong(what, "a point is off the curve"));
+    }
+    let lost = affine
+        .iter()
+        .zip(points)
+        .zip(scalars)
+        .fold(false, |l, ((a, p), k)| {
+            l | crate::check::lost(a.infinity, p.infinity, &k.0)
+        });
+    if lost {
+        return Err(super::super::msm::wrong(
+            what,
+            "a product of a point and a nonzero scalar is the identity",
+        ));
     }
     let mut at = vec![0, n / 2, n - 1];
     at.dedup();
@@ -658,6 +673,36 @@ mod tests {
     /// Products a second on the device over the scalar families at one size,
     /// `G16_BLS_CER_BENCH_LOG` (G2 a quarter), three rounds, beside the variable-time
     /// kernel and the CPU's constant-time ladders. Timing only.
+    /// On the host, no device: a slab whose products are the CPU's passes, and the same
+    /// slab with one product left as zeroed scratch where no spot check reads is refused,
+    /// though the identity is on the curve. The identity point's product stays the
+    /// identity and passes.
+    #[test]
+    fn a_product_left_unwritten_is_refused() {
+        let n = 100;
+        let pts = points::<g1::Config>(n);
+        let raw: Vec<RawFr> = families(n)[2].1.iter().map(RawFr::from_fr).collect();
+        let mut want = pts.clone();
+        cpu::<g1::Config>(&mut want, &raw);
+        let proj = |a: &Affine<g1::Config>| match a.infinity {
+            true => Proj::default(),
+            false => Proj([
+                PackedFq::from_raw(&RawFq::from_fq(&a.x)),
+                PackedFq::from_raw(&RawFq::from_fq(&a.y)),
+                PackedFq::from_raw(&RawFq::ONE),
+            ]),
+        };
+        let mut packed: Vec<Proj<PackedFq>> = want.iter().map(proj).collect();
+        assert!(packed[5].0.iter().all(|c| c.to_raw().is_zero()));
+        assert_eq!(
+            read::<g1::Config>(as_words(&packed), &pts, &raw).unwrap(),
+            want
+        );
+        packed[1] = Proj::default();
+        let e = read::<g1::Config>(as_words(&packed), &pts, &raw).unwrap_err();
+        assert!(e.to_string().contains("is the identity"), "{e}");
+    }
+
     #[test]
     #[ignore = "timing"]
     fn secret_throughput() {
@@ -680,7 +725,8 @@ mod tests {
                     device::<P>(e, &pts, ks);
                     let secret = t.elapsed().as_secs_f64();
                     let t = Instant::now();
-                    e.products("test", &pts, ks, read_affine::<P>).unwrap();
+                    e.products("test", &pts, ks, read_affine::<P>, |a| a.infinity)
+                        .unwrap();
                     let variable = t.elapsed().as_secs_f64();
                     line.push_str(&format!(
                         " {fam} {:.0} k/s (variable {:.0})",

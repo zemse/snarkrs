@@ -30,7 +30,7 @@ use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{batch_invert, BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Affine, G2Affine};
-use snarkrs_field::{BigInteger, DomainOf, Field, One, PrimeField};
+use snarkrs_field::{BigInteger, DomainOf, Field, One, PrimeField, Zero};
 use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group as EmitGroup, Options};
 use snarkrs_gpu_layout::bls12_381::{
     PackedFq, PackedFq2, PackedG1Affine, PackedG1Xyzz, PackedG2Affine, PackedG2Xyzz,
@@ -829,7 +829,25 @@ impl BlsMetalCeremony {
                             };
                             fill(&s.pts, &points[at.clone()], G::pack_affine);
                             fill(&s.ks, &scalars[at.clone()], Split::of::<G>);
-                            let ran = self.products::<G>(k, &s, n, (per, cap));
+                            let (pts, ks) = (&points[at.clone()], &scalars[at.clone()]);
+                            let read = || {
+                                self.products::<G>(k, &s, n, (per, cap))
+                                    .map(|()| products_lost::<G>(&s, pts, ks))
+                            };
+                            // A readback that lost a product is run once more.
+                            let ran = match read() {
+                                Ok(true) => read(),
+                                r => r,
+                            }
+                            .and_then(|lost| match lost {
+                                true => Err(ProveError::Device {
+                                    backend: NAME,
+                                    reason: "ceremony products readback: a product of a point \
+                                             and a nonzero scalar is the identity"
+                                        .into(),
+                                }),
+                                false => Ok(()),
+                            });
                             (queue.lock().expect("no panic")).dev_finished(n, now());
                             last.device.fetch_max(now(), Ordering::Relaxed);
                             let (free, done, fail, last) = (&free, &done, &fail, &last);
@@ -954,6 +972,24 @@ fn sums_of<G: CerGroup>(
         })
         .collect();
     to_affine::<G>(&sums)
+}
+
+/// Whether a piece's readback holds the identity for a product whose point is not the
+/// identity and whose scalar is not zero: a store the kernel never made, in scratch that
+/// was zero or held an earlier piece's identity.
+fn products_lost<G: CerGroup>(
+    s: &Scratch,
+    points: &[ark_ec::short_weierstrass::Affine<G>],
+    scalars: &[Fr],
+) -> bool {
+    // SAFETY: `points.len()` points written by the completed submission.
+    let got = unsafe {
+        core::slice::from_raw_parts(s.out.contents().as_ptr() as *const G::X, points.len())
+    };
+    got.par_iter()
+        .zip(points)
+        .zip(scalars)
+        .any(|((g, p), k)| G::unpack_x(g).is_zero() && !p.infinity && !k.is_zero())
 }
 
 /// The term sum `i` starts at.
@@ -1484,6 +1520,33 @@ mod tests {
             .map(|(p, k)| (G2Projective::from(*p) * k).into_affine())
             .collect();
         assert_eq!(got, want);
+    }
+
+    /// A readback left as zeroed scratch loses every product of a point and a nonzero
+    /// scalar, and a real one loses none, the identity products among them.
+    #[test]
+    fn an_unwritten_readback_loses_its_products() {
+        let Some(e) = engine() else { return };
+        let n = 100;
+        let pts = points::<g1::Config>(n);
+        let ks = scalars(n, 3);
+        let s = e.scratch::<g1::Config>(n).unwrap();
+        assert!(products_lost::<g1::Config>(&s, &pts, &ks));
+        let mut lone = vec![G1Affine::identity(); n];
+        lone[n - 2] = pts[n - 2];
+        assert!(products_lost::<g1::Config>(&s, &lone, &ks));
+        assert!(!products_lost::<g1::Config>(
+            &s,
+            &vec![G1Affine::identity(); n],
+            &ks
+        ));
+        assert!(!products_lost::<g1::Config>(&s, &pts, &vec![Fr::zero(); n]));
+        let k = e.kernels().unwrap();
+        fill(&s.pts, &pts, g1::Config::pack_affine);
+        fill(&s.ks, &ks, Split::of::<g1::Config>);
+        e.products::<g1::Config>(k, &s, n, (budget::<g1::Config>(), n))
+            .unwrap();
+        assert!(!products_lost::<g1::Config>(&s, &pts, &ks));
     }
 
     /// Sums of 0 to 40 terms, the ends of `n` terms.

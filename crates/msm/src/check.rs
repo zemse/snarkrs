@@ -9,7 +9,10 @@
 //! downstream). One point per readback is also recomputed on the host and compared
 //! exactly, which is what catches a readback that is on the curve and wrong: the previous
 //! pass's points left in a destination, or a buffer that was never written. The position
-//! comes from the readback, not from the OS, so a failure replays.
+//! comes from the readback, not from the OS, so a failure replays. A readback of products
+//! is held to one more: no product is the identity unless its point is or its scalar is
+//! zero, since a buffer the kernel never stored into reads back as the identity, which is
+//! on the curve, at every position the spot check does not land on.
 //!
 //! The range check that comes first is `snarkrs_gpu_layout::Reduced`; the error a failure
 //! is refused with stays in each backend, which names itself in it.
@@ -54,6 +57,18 @@ pub fn xyzz_on_curve<F: RawField>(p: &Xyzz<F>, b: F) -> bool {
         return false;
     }
     p.y.sqr() == p.x.sqr().mul(p.x).add(b.mul(zz3))
+}
+
+/// Whether a product `k P` read back as the identity although it cannot be: `P` is not
+/// the identity and `k`, in any word order, is not zero. In a group of prime order that
+/// product is never the identity, so it is a store the kernel did not make.
+///
+/// No branch on the scalar's words, which may be a secret's: a caller folds the answers
+/// of a whole readback with `|` and branches once on the result.
+#[inline]
+pub fn lost(out_zero: bool, in_zero: bool, scalar: &[u64; 4]) -> bool {
+    let nonzero = (scalar[0] | scalar[1] | scalar[2] | scalar[3]) != 0;
+    out_zero & !in_zero & nonzero
 }
 
 /// Whether two XYZZ representatives are the same point: `X1 ZZ2 == X2 ZZ1` and
@@ -164,6 +179,24 @@ mod tests {
                 },
                 b2
             ));
+        }
+    }
+
+    /// Only an identity product of a point that is not the identity and a scalar that is
+    /// not zero is lost, whichever word of the scalar is set.
+    #[test]
+    fn an_identity_product_is_lost_only_for_a_point_and_a_nonzero_scalar() {
+        for w in 0..4 {
+            let mut k = [0u64; 4];
+            k[w] = 1 << (17 * w);
+            assert!(lost(true, false, &k));
+            assert!(!lost(false, false, &k));
+            assert!(!lost(true, true, &k));
+            assert!(!lost(false, true, &k));
+        }
+        assert!(lost(true, false, &[u64::MAX; 4]));
+        for (out_zero, in_zero) in [(true, false), (true, true), (false, false)] {
+            assert!(!lost(out_zero, in_zero, &[0; 4]));
         }
     }
 

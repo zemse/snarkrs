@@ -843,7 +843,8 @@ impl BlsMetalCeremony {
     }
 
     /// The piece's results as affines: every coordinate a reduced residue, every point on
-    /// the curve, and the first, middle and last the CPU ladder's.
+    /// the curve, none the identity but where its point is or its scalar is zero, and the
+    /// first, middle and last the CPU ladder's.
     fn secret_checked<G: SecGroup>(
         &self,
         out: &Buffer,
@@ -851,6 +852,9 @@ impl BlsMetalCeremony {
         scalars: &[RawFr],
     ) -> Result<Vec<Affine<G>>, ProveError> {
         let n = points.len();
+        crate::cb::stored(out);
+        let size = core::mem::size_of::<[G::Co; 3]>();
+        crate::cb::stored_zero(out, size, size);
         // SAFETY: `n` points written by the completed submission, three coordinates each.
         let got =
             unsafe { core::slice::from_raw_parts(out.contents().as_ptr() as *const [G::Co; 3], n) };
@@ -868,6 +872,18 @@ impl BlsMetalCeremony {
             affine.par_iter().all(|a| a.infinity || a.is_on_curve())
         }) {
             return Err(wrong("a point is off the curve"));
+        }
+        let lost = affine
+            .iter()
+            .zip(points)
+            .zip(scalars)
+            .fold(false, |l, ((a, p), k)| {
+                l | snarkrs_msm::check::lost(a.infinity, p.infinity, &k.0)
+            });
+        if lost {
+            return Err(wrong(
+                "a product of a point and a nonzero scalar is the identity",
+            ));
         }
         let mut at = vec![0, n / 2, n - 1];
         at.dedup();
@@ -1041,6 +1057,32 @@ mod tests {
         for n in [1, 3, 700, BUFFER_THREADS / 2 + 5] {
             case::<g2::Config>(&e, n);
         }
+    }
+
+    /// A store the device reported and did not make is caught by the readback and the
+    /// piece run once more: a wrong byte, or a product left as zeroed scratch where no
+    /// spot check reads.
+    #[test]
+    fn a_wrong_store_is_run_again() {
+        use crate::cb::inject::{self, Fault};
+        let Some(e) = engine() else { return };
+        let n = BUFFER_THREADS + 9;
+        let pts = points::<g1::Config>(n);
+        let ks = &families(n)[2].1;
+        // The injector is per thread and the piece runs on the host pool: from inside it
+        // the piece runs on the thread that armed.
+        e.host.install(|| {
+            inject::arm(None);
+            let (want, _) = device::<g1::Config>(&e, &pts, ks);
+            for fault in [Fault::WrongStore, Fault::ZeroStore] {
+                inject::arm_with(Some((0, fault)), false);
+                let (got, work) = device::<g1::Config>(&e, &pts, ks);
+                assert!(inject::fired(), "{fault:?} never fired");
+                assert_eq!(got, want, "{fault:?}");
+                assert_eq!(work.retried, 1, "{fault:?}");
+            }
+            inject::arm(None);
+        });
     }
 
     /// The whole seam, both sides and their pieces included, against the CPU engine's

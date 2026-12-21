@@ -9,15 +9,15 @@
 //! re-run and a persistent one fails the operation with nothing written.
 //!
 //! The checks themselves are shared with Metal: the range check is
-//! `snarkrs_gpu_layout::Reduced`, the curve equation, the exact comparison and the spot
-//! position are `snarkrs_msm::check`. One thread per pass is the spot recomputed on the
+//! `snarkrs_gpu_layout::Reduced`, the curve equation, the lost product, the exact comparison
+//! and the spot position are `snarkrs_msm::check`. One thread per pass is the spot recomputed on the
 //! host. What stays here is `Reduced` for this crate's XYZZ wire structs and the error a
 //! failure is refused with.
 
 use snarkrs_groth16::ProveError;
 
 pub(crate) use snarkrs_gpu_layout::Reduced;
-pub(crate) use snarkrs_msm::check::{same_point, spot, xyzz_on_curve, CurveField};
+pub(crate) use snarkrs_msm::check::{lost, same_point, spot, xyzz_on_curve, CurveField};
 
 use crate::msm::{PackedXyzzG1, PackedXyzzG2};
 

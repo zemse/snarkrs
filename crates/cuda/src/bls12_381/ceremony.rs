@@ -45,7 +45,7 @@ use snarkrs_field::bls12_381::{
     g1, g2, Bls12_381, Fr, G1Affine, G1Projective, G2Affine, G2Projective,
 };
 use snarkrs_field::{BigInteger, CurveGroup, DomainOf, PrimeField};
-use snarkrs_field::{Field, One};
+use snarkrs_field::{Field, One, Zero};
 use snarkrs_gpu_layout::bls12_381::{PackedG1Affine, PackedG2Affine, PackedScalar};
 use snarkrs_groth16::ProveError;
 use snarkrs_msm::bls12_381::accel::check_terms;
@@ -442,14 +442,20 @@ impl BlsCudaCeremony {
 
 impl BlsCudaCeremony {
     /// `[k_i] P_i` for every point, on the device a slab at a time, each slab re-run once
-    /// when its readback fails the checks. `out` gets each slab's checked readback.
+    /// when its readback fails the checks. `out` gets each slab's checked readback, and
+    /// `zero` says which of its products is the identity: one is refused where its point
+    /// is not and its scalar is not zero.
     fn products<P: CeremonyGroup, T>(
         &self,
         op: &'static str,
         points: &[Affine<P>],
         scalars: &[Fr],
         out: impl Fn(&Arc<CudaStream>, &CudaSlice<u32>, usize) -> Result<Vec<T>, ProveError>,
-    ) -> Result<Vec<T>, AccelError> {
+        zero: impl Fn(&T) -> bool + Sync,
+    ) -> Result<Vec<T>, AccelError>
+    where
+        T: Sync,
+    {
         let Some(fns) = P::fft(self.gpu.fft_fns()) else {
             return Err(unimplemented_g2());
         };
@@ -478,7 +484,19 @@ impl BlsCudaCeremony {
                     // `src` holds `n` packed affines, `kb` `n` scalars of eight words, `dst`
                     // `n` XYZZ points, and the kernel guards its tail block.
                     unsafe { lb.launch(cfg) }.map_err(|e| drv("launch bls_cer_mul", e))?;
-                    out(s, &dst, n)
+                    let got = out(s, &dst, n)?;
+                    let lost = got
+                        .par_iter()
+                        .zip(p)
+                        .zip(k)
+                        .any(|((g, a), k)| zero(g) && !a.infinity && !k.is_zero());
+                    if lost {
+                        return Err(super::msm::wrong(
+                            "ceremony products",
+                            "a product of a point and a nonzero scalar is the identity",
+                        ));
+                    }
+                    Ok(got)
                 })
                 .map_err(|e| accel(op, e))?;
             all.extend(got);
@@ -501,7 +519,7 @@ impl BlsCudaCeremony {
         inc: Fr,
     ) -> Result<(), AccelError> {
         let scalars = geometric(first, inc, points.len());
-        let got = self.products(op, points, &scalars, read_affine::<P>)?;
+        let got = self.products(op, points, &scalars, read_affine::<P>, |a| a.infinity)?;
         points.copy_from_slice(&got);
         Ok(())
     }
@@ -516,9 +534,13 @@ impl BlsCudaCeremony {
         ends: &[usize],
     ) -> Result<Vec<Affine<P>>, AccelError> {
         check_terms(op, points.len(), scalars.len(), ends)?;
-        let prods = self.products(op, points, scalars, |s, buf, n| {
-            read_points::<P>(s, buf, n, "ceremony products")
-        })?;
+        let prods = self.products(
+            op,
+            points,
+            scalars,
+            |s, buf, n| read_points::<P>(s, buf, n, "ceremony products"),
+            Xyzz::is_zero,
+        )?;
         let sums: Vec<Projective<P>> = (0..ends.len())
             .into_par_iter()
             .map(|i| {
