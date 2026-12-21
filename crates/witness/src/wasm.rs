@@ -9,11 +9,16 @@
 //! (`printErrorMessage`) and to print a `log()` (`writeBufferMessage`,
 //! `showSharedRWMemory`), and those four are all it may import.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use num_bigint::{BigInt, BigUint, Sign};
 use snarkrs_field::{BigInteger, CurveId, Fr, PrimeField};
-use wasmtime::{Caller, Config, Engine, Instance, InstancePre, Linker, Module, Store, TypedFunc};
+use wasmtime::{
+    Caller, Config, Engine, Instance, InstancePre, Linker, Module, Store, StoreLimits,
+    StoreLimitsBuilder, TypedFunc,
+};
 
 use crate::input::{flatten, fnv_hash, to_bigint};
 use crate::{Input, WitnessError};
@@ -50,6 +55,23 @@ const IMPORTS: [&str; 4] = [
     "showSharedRWMemory",
 ];
 
+/// How often the clock behind the time limit ticks.
+const TICK: Duration = Duration::from_millis(100);
+
+/// The most linear memory a module may grow to: wasm32's whole 4 GiB.
+const MEMORY_LIMIT: usize = 4 << 30;
+
+/// The most elements a module's table may hold.
+const TABLE_ELEMENTS: usize = 1 << 20;
+
+/// The most 32-bit words a field element may take, `getFieldNumLen32`: a 2048-bit prime.
+/// The witness itself must take exactly its field's.
+const MAX_N32: usize = 64;
+
+/// The longest message the module may hand over, in UTF-16 units, and the longest `log()`
+/// line or error text it may build from them, in bytes.
+const MAX_MESSAGE: usize = 1 << 20;
+
 /// A compiled `circuit.wasm`, ready to compute witnesses. Compile once and call
 /// [`calculate`](Self::calculate) per input: each call gets a fresh instance, so nothing of
 /// one witness is left in the module's memory for the next.
@@ -57,6 +79,44 @@ pub struct WitnessCalculator {
     engine: Engine,
     pre: InstancePre<Host>,
     console: Arc<dyn Console>,
+    /// How long one witness may run, when the module was compiled with epoch checks.
+    time_limit: Option<Duration>,
+    /// Started by the first witness under a time limit, stopped when this drops.
+    ticker: OnceLock<Ticker>,
+}
+
+/// A thread that advances the engine's epoch every [`TICK`], so a store's epoch deadline is
+/// a time limit.
+struct Ticker {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Ticker {
+    fn start(engine: Engine) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("snarkrs-wasm-clock".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Acquire) {
+                    std::thread::park_timeout(TICK);
+                    engine.increment_epoch();
+                }
+            })
+            .ok();
+        Ticker { stop, thread }
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+    }
 }
 
 struct Host {
@@ -67,6 +127,7 @@ struct Host {
     err: String,
     /// major, minor, patch. Decides how `showSharedRWMemory` prints.
     version: (i32, i32, i32),
+    limits: StoreLimits,
 }
 
 /// An exception the circuit raised through `exceptionHandler`, carried out of the wasm
@@ -233,23 +294,43 @@ fn store(module: &Module, path: &std::path::Path) {
     }
 }
 
-/// wasmtime's defaults: bounds-checked linear memory behind guard pages, no fuel, no WASI.
-/// The module gets the host functions [`WitnessCalculator::compiled`] links and nothing
-/// else.
-fn engine() -> Result<Engine, WitnessError> {
-    Engine::new(&Config::new()).map_err(wasm_err)
+/// wasmtime's defaults, bounds-checked linear memory behind guard pages and no WASI, with
+/// one 32-bit memory: a circom module has one and is wasm32. `timed` puts an epoch check in
+/// every loop and function entry, which a time limit needs and which costs 15 to 20% of a
+/// witness's time. The module gets the host functions [`WitnessCalculator::compiled`]
+/// links and nothing else.
+fn engine(timed: bool) -> Result<Engine, WitnessError> {
+    let mut config = Config::new();
+    config
+        .epoch_interruption(timed)
+        .wasm_multi_memory(false)
+        .wasm_memory64(false);
+    Engine::new(&config).map_err(wasm_err)
 }
 
 impl WitnessCalculator {
     /// Compile a circom 2 `circuit.wasm`. A circom 1 module, or a module that imports
     /// anything circom 2 does not, is refused here rather than at the first witness.
     pub fn new(wasm: &[u8]) -> Result<Self, WitnessError> {
-        Self::compiled(wasm, cache_dir().as_deref())
+        Self::new_with_time_limit(wasm, None)
     }
 
-    /// [`WitnessCalculator::new`] with the compiled-module cache in `cache`, or none.
-    fn compiled(wasm: &[u8], cache: Option<&std::path::Path>) -> Result<Self, WitnessError> {
-        let engine = engine()?;
+    /// [`new`](Self::new), and every witness stopped once it has run for `limit`, as
+    /// [`WitnessError::Wasm`]. A module compiled for a time limit checks the clock in every
+    /// loop and call, which costs 15 to 20% of a witness's time, so `None` compiles it
+    /// without and never stops it.
+    pub fn new_with_time_limit(wasm: &[u8], limit: Option<Duration>) -> Result<Self, WitnessError> {
+        Self::compiled(wasm, cache_dir().as_deref(), limit)
+    }
+
+    /// [`WitnessCalculator::new_with_time_limit`] with the compiled-module cache in
+    /// `cache`, or none.
+    fn compiled(
+        wasm: &[u8],
+        cache: Option<&std::path::Path>,
+        time_limit: Option<Duration>,
+    ) -> Result<Self, WitnessError> {
+        let engine = engine(time_limit.is_some())?;
         let module = compile(&engine, wasm, cache)?;
 
         if module.get_export("getVersion").is_none() {
@@ -304,9 +385,9 @@ impl WitnessCalculator {
                 "printErrorMessage",
                 |mut caller: Caller<'_, Host>| -> wasmtime::Result<()> {
                     let m = message(&mut caller)?;
-                    caller.data_mut().err.push_str(&m);
-                    caller.data_mut().err.push('\n');
-                    Ok(())
+                    let err = &mut caller.data_mut().err;
+                    append(err, &m, false)?;
+                    append(err, "\n", false)
                 },
             )
             .map_err(wasm_err)?;
@@ -322,10 +403,7 @@ impl WitnessCalculator {
                         let line = std::mem::take(&mut host.msg);
                         host.console.log(&line);
                     } else {
-                        if !host.msg.is_empty() {
-                            host.msg.push(' ');
-                        }
-                        host.msg.push_str(&m);
+                        append(&mut host.msg, &m, true)?;
                     }
                     Ok(())
                 },
@@ -337,9 +415,10 @@ impl WitnessCalculator {
                 "showSharedRWMemory",
                 |mut caller: Caller<'_, Host>| -> wasmtime::Result<()> {
                     let n32 = export::<(), i32>(&mut caller, "getFieldNumLen32")?
-                        .call(&mut caller, ())? as u32;
+                        .call(&mut caller, ())?;
+                    let n32 = field_words(n32).map_err(wasmtime::Error::msg)?;
                     let read = export::<i32, i32>(&mut caller, "readSharedRWMemory")?;
-                    let mut words = Vec::with_capacity(n32 as usize);
+                    let mut words = Vec::with_capacity(n32);
                     for j in 0..n32 {
                         words.push(read.call(&mut caller, j as i32)? as u32);
                     }
@@ -349,10 +428,7 @@ impl WitnessCalculator {
                     // printed on a line of its own.
                     let (major, minor, patch) = host.version;
                     if major >= 2 && (minor >= 1 || patch >= 7) {
-                        if !host.msg.is_empty() {
-                            host.msg.push(' ');
-                        }
-                        host.msg.push_str(&value);
+                        append(&mut host.msg, &value, true)?;
                     } else {
                         host.console.log(&value);
                     }
@@ -365,12 +441,22 @@ impl WitnessCalculator {
             engine,
             pre,
             console: Arc::new(StdConsole),
+            time_limit,
+            ticker: OnceLock::new(),
         })
     }
 
     /// [`new`](Self::new) from a file, failing with node's message if it cannot be read.
     pub fn from_file(path: &std::path::Path) -> Result<Self, WitnessError> {
         Self::new(&crate::read_file(path)?)
+    }
+
+    /// [`new_with_time_limit`](Self::new_with_time_limit) from a file.
+    pub fn from_file_with_time_limit(
+        path: &std::path::Path,
+        limit: Option<Duration>,
+    ) -> Result<Self, WitnessError> {
+        Self::new_with_time_limit(&crate::read_file(path)?, limit)
     }
 
     /// Send `log()` output and exception reports somewhere other than stdout and stderr.
@@ -414,16 +500,34 @@ impl WitnessCalculator {
         Ok(CurveId::from_r_le(&s.prime_le()))
     }
 
+    /// A store for one instance: its memory, tables and instance count under the limits
+    /// above, and under a time limit its epoch deadline that limit from now.
     fn store(&self) -> Store<Host> {
-        Store::new(
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(MEMORY_LIMIT)
+            .table_elements(TABLE_ELEMENTS)
+            .memories(1)
+            .tables(1)
+            .instances(1)
+            .build();
+        let mut store = Store::new(
             &self.engine,
             Host {
                 console: self.console.clone(),
                 msg: String::new(),
                 err: String::new(),
                 version: (1, 0, 0),
+                limits,
             },
-        )
+        );
+        store.limiter(|h| &mut h.limits);
+        if let Some(limit) = self.time_limit {
+            self.ticker
+                .get_or_init(|| Ticker::start(self.engine.clone()));
+            let ticks = (limit.as_millis() / TICK.as_millis()).min(u64::MAX as u128 / 4) as u64;
+            store.set_epoch_deadline(ticks + 1);
+        }
+        store
     }
 
     fn run<F: PrimeField>(
@@ -506,7 +610,8 @@ impl Session {
                 .call(&mut *store, ())
                 .map_err(|e| call_err(e, false))
         };
-        let n32 = call0(store, "getFieldNumLen32")? as usize;
+        let n32 =
+            field_words(call0(store, "getFieldNumLen32")?).map_err(WitnessError::Malformed)?;
         typed::<(), ()>(store, inst, "getRawPrime")?
             .call(&mut *store, ())
             .map_err(|e| call_err(e, false))?;
@@ -569,6 +674,14 @@ impl Session {
         sanity_check: bool,
     ) -> Result<Vec<F>, WitnessError> {
         self.check_prime::<F>()?;
+        // The prime fits fewer words with its top ones zero; more would not fit `F::BigInt`.
+        let words = 2 * F::BigInt::default().as_ref().len();
+        if self.n32 > words {
+            return Err(WitnessError::Malformed(format!(
+                "the module reports field elements of {} 32-bit words, and its prime's take {words}",
+                self.n32
+            )));
+        }
         let p = BigInt::from_biguint(Sign::Plus, self.prime.clone());
         self.init
             .call(&mut *store, sanity_check as i32)
@@ -622,8 +735,23 @@ impl Session {
         let n = self
             .witness_size
             .call(&mut *store, ())
-            .map_err(|e| call_err(e, false))? as u32 as usize;
-        let mut w = Vec::with_capacity(n);
+            .map_err(|e| call_err(e, false))?;
+        // Every wire is a signal in the module's memory, so the memory bounds the count.
+        let held = self
+            .memory
+            .map_or(usize::MAX, |m| m.data_size(&*store) / (4 * self.n32));
+        let n = usize::try_from(n)
+            .ok()
+            .filter(|n| *n <= held)
+            .ok_or_else(|| {
+                WitnessError::Malformed(format!(
+                    "the module reports a witness of {n} wires, more than its memory holds"
+                ))
+            })?;
+        let mut w = Vec::new();
+        w.try_reserve_exact(n).map_err(|_| {
+            WitnessError::Malformed(format!("a witness of {n} wires does not fit in memory"))
+        })?;
         let mut limbs = vec![0u32; self.n32];
         for i in 0..n {
             self.get_witness
@@ -652,13 +780,10 @@ impl Session {
                     }
                 }
             }
-            let mut u = [0u64; 4];
-            for (k, pair) in limbs.chunks(2).enumerate() {
-                u[k] = pair[0] as u64 | (pair.get(1).copied().unwrap_or(0) as u64) << 32;
-            }
             let mut big = F::BigInt::default();
-            let n = big.as_mut().len();
-            big.as_mut().copy_from_slice(&u[..n]);
+            for (k, pair) in limbs.chunks(2).enumerate() {
+                big.as_mut()[k] = pair[0] as u64 | (pair.get(1).copied().unwrap_or(0) as u64) << 32;
+            }
             let x = F::from_bigint(big).ok_or_else(|| {
                 WitnessError::Malformed(format!(
                     "wire {i} of the witness is not below the field's prime"
@@ -700,7 +825,8 @@ where
         .typed::<P, R>(&*caller)
 }
 
-/// `getMessage`: `getMessageChar` until it returns 0, one UTF-16 unit each.
+/// `getMessage`: `getMessageChar` until it returns 0, one UTF-16 unit each, at most
+/// [`MAX_MESSAGE`] of them.
 fn message(caller: &mut Caller<'_, Host>) -> wasmtime::Result<String> {
     let next = export::<(), i32>(caller, "getMessageChar")?;
     let mut units = Vec::new();
@@ -709,9 +835,40 @@ fn message(caller: &mut Caller<'_, Host>) -> wasmtime::Result<String> {
         if c == 0 {
             break;
         }
+        if units.len() == MAX_MESSAGE {
+            return Err(too_long());
+        }
         units.push(c as u16);
     }
     Ok(String::from_utf16_lossy(&units))
+}
+
+/// `m` added to the line or error text being assembled, after a space if `spaced` and it
+/// is not empty, while the whole is at most [`MAX_MESSAGE`] bytes.
+fn append(line: &mut String, m: &str, spaced: bool) -> wasmtime::Result<()> {
+    let space = spaced && !line.is_empty();
+    if line.len() + usize::from(space) + m.len() > MAX_MESSAGE {
+        return Err(too_long());
+    }
+    if space {
+        line.push(' ');
+    }
+    line.push_str(m);
+    Ok(())
+}
+
+fn too_long() -> wasmtime::Error {
+    wasmtime::Error::msg(format!(
+        "the module's message is longer than {MAX_MESSAGE} characters"
+    ))
+}
+
+/// `getFieldNumLen32`, refused unless it is 1 to [`MAX_N32`].
+fn field_words(n32: i32) -> Result<usize, String> {
+    usize::try_from(n32)
+        .ok()
+        .filter(|n| (1..=MAX_N32).contains(n))
+        .ok_or_else(|| format!("the module reports field elements of {n32} 32-bit words"))
 }
 
 fn wasm_err(e: wasmtime::Error) -> WitnessError {
@@ -729,6 +886,9 @@ fn call_err(e: wasmtime::Error, in_set_input: bool) -> WitnessError {
         };
     }
     match e.downcast_ref::<wasmtime::Trap>() {
+        Some(wasmtime::Trap::Interrupt) => WitnessError::Wasm(format!(
+            "{wrap}RuntimeError: the witness ran past its time limit"
+        )),
         Some(trap) => WitnessError::Wasm(format!("{wrap}RuntimeError: {trap}")),
         None => WitnessError::Wasm(format!("{wrap}{e:#}")),
     }
@@ -739,7 +899,7 @@ mod tests {
     use super::*;
 
     /// A cold cache, a warm one and a corrupt entry all compute the uncached witness, and
-    /// the corrupt entry is replaced.
+    /// the corrupt entry is replaced; so does a module compiled for a time limit.
     #[test]
     fn the_compile_cache_gives_the_same_witness() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts");
@@ -754,16 +914,24 @@ mod tests {
         let cache = std::env::temp_dir().join(format!("snarkrs-wasm-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         std::fs::create_dir_all(&cache).unwrap();
-        let entry = cache.join(format!("{}.cwasm", cache_key(&engine().unwrap(), &bytes)));
-        let want = WitnessCalculator::compiled(&bytes, None)
+        let entry = cache.join(format!(
+            "{}.cwasm",
+            cache_key(&engine(false).unwrap(), &bytes)
+        ));
+        let want = WitnessCalculator::compiled(&bytes, None, None)
             .unwrap()
             .calculate(&input)
             .unwrap();
+        let timed = WitnessCalculator::compiled(&bytes, None, Some(Duration::from_secs(600)))
+            .unwrap()
+            .calculate(&input)
+            .unwrap();
+        assert_eq!(timed, want);
         for case in ["cold", "warm", "corrupt"] {
             if case == "corrupt" {
                 std::fs::write(&entry, b"not a module").unwrap();
             }
-            let got = WitnessCalculator::compiled(&bytes, Some(&cache))
+            let got = WitnessCalculator::compiled(&bytes, Some(&cache), None)
                 .unwrap()
                 .calculate(&input)
                 .unwrap();
@@ -791,11 +959,11 @@ mod tests {
         };
         let input = Input::from_json_str(&std::fs::read_to_string(dir.join("input.json")).unwrap())
             .unwrap();
-        let want = WitnessCalculator::compiled(&bytes, None)
+        let want = WitnessCalculator::compiled(&bytes, None, None)
             .unwrap()
             .calculate(&input)
             .unwrap();
-        let engine = engine().unwrap();
+        let engine = engine(false).unwrap();
         let planted = Module::new(&engine, &other).unwrap().serialize().unwrap();
         let scratch =
             std::env::temp_dir().join(format!("snarkrs-wasm-untrusted-{}", std::process::id()));
@@ -824,7 +992,7 @@ mod tests {
                         .unwrap();
                 }
             }
-            let got = WitnessCalculator::compiled(&bytes, Some(&cache))
+            let got = WitnessCalculator::compiled(&bytes, Some(&cache), None)
                 .unwrap()
                 .calculate(&input);
             assert_eq!(got.ok().as_ref(), Some(&want), "{case}");
@@ -860,5 +1028,181 @@ mod tests {
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).unwrap();
         assert_eq!(private_dir(open.clone()), Some(open));
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// What a hand-built circom-shaped module does differently from a good one.
+    #[derive(Clone, Copy, Default)]
+    struct Fake {
+        n32: i32,
+        witness_size: i32,
+        /// `init` loops forever.
+        spins: bool,
+        /// `init` hands over a message that never ends, then throws.
+        chatters: bool,
+        tables: u32,
+    }
+
+    /// A module with circom 2.1's exports over BN254's prime: `readSharedRWMemory(j)` reads
+    /// word `j` of memory, which holds the prime and then zeros, and `getWitness` does
+    /// nothing, so the first wire it reports is the prime itself.
+    fn fake(f: Fake) -> Vec<u8> {
+        use wasm_encoder::{
+            CodeSection, ConstExpr, DataSection, EntityType, ExportKind, ExportSection, Function,
+            FunctionSection, ImportSection, Instruction as I, MemArg, MemorySection, MemoryType,
+            RefType, TableSection, TableType, TypeSection, ValType,
+        };
+        let i32s = |n: usize| vec![ValType::I32; n];
+        let mut types = TypeSection::new();
+        for (params, results) in [(0, 1), (0, 0), (1, 1), (2, 0), (1, 0), (3, 0)] {
+            types.ty().function(i32s(params), i32s(results));
+        }
+        let mut imports = ImportSection::new();
+        imports.import("runtime", "printErrorMessage", EntityType::Function(1));
+        imports.import("runtime", "exceptionHandler", EntityType::Function(4));
+        let konst = |v: i32| vec![I::I32Const(v)];
+        let init = if f.spins {
+            vec![I::Loop(wasm_encoder::BlockType::Empty), I::Br(0), I::End]
+        } else if f.chatters {
+            vec![I::Call(0), I::I32Const(4), I::Call(1)]
+        } else {
+            vec![]
+        };
+        let load = vec![
+            I::LocalGet(0),
+            I::I32Const(4),
+            I::I32Mul,
+            I::I32Load(MemArg {
+                offset: 0,
+                align: 2,
+                memory_index: 0,
+            }),
+        ];
+        // (name, type, body), from function 2 on.
+        let funcs: Vec<(&str, u32, Vec<I>)> = vec![
+            ("getVersion", 0, konst(2)),
+            ("getMinorVersion", 0, konst(1)),
+            ("getPatchVersion", 0, konst(0)),
+            ("getFieldNumLen32", 0, konst(f.n32)),
+            ("getRawPrime", 1, vec![]),
+            ("readSharedRWMemory", 2, load),
+            ("writeSharedRWMemory", 3, vec![]),
+            ("init", 4, init),
+            ("setInputSignal", 5, vec![]),
+            ("getInputSize", 0, konst(0)),
+            ("getWitnessSize", 0, konst(f.witness_size)),
+            ("getWitness", 4, vec![]),
+            ("getMessageChar", 0, konst(0x61)),
+        ];
+        let mut functions = FunctionSection::new();
+        let mut exports = ExportSection::new();
+        let mut code = CodeSection::new();
+        for (i, (name, ty, body)) in funcs.iter().enumerate() {
+            functions.function(*ty);
+            exports.export(name, ExportKind::Func, 2 + i as u32);
+            let mut func = Function::new([]);
+            for ins in body {
+                func.instruction(ins);
+            }
+            func.instruction(&I::End);
+            code.function(&func);
+        }
+        exports.export("memory", ExportKind::Memory, 0);
+        let mut tables = TableSection::new();
+        for _ in 0..f.tables {
+            tables.table(TableType {
+                element_type: RefType::FUNCREF,
+                table64: false,
+                minimum: 1,
+                maximum: None,
+                shared: false,
+            });
+        }
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let prime = Fr::MODULUS.to_bytes_le();
+        let mut data = DataSection::new();
+        data.active(0, &ConstExpr::i32_const(0), prime);
+        let mut m = wasm_encoder::Module::new();
+        m.section(&types).section(&imports).section(&functions);
+        if f.tables > 0 {
+            m.section(&tables);
+        }
+        m.section(&memories)
+            .section(&exports)
+            .section(&code)
+            .section(&data);
+        m.finish()
+    }
+
+    fn fake_error(f: Fake) -> String {
+        let limit = f.spins.then_some(Duration::from_millis(300));
+        let calc = WitnessCalculator::compiled(&fake(f), None, limit).unwrap();
+        calc.calculate(&Input::from_json_str("{}").unwrap())
+            .unwrap_err()
+            .to_string()
+    }
+
+    /// A module that runs forever is stopped at its time limit, and one whose sizes or
+    /// messages are out of bounds is an error, where each was a hang, an abort or an
+    /// allocation without end.
+    #[test]
+    fn a_module_out_of_bounds_is_an_error() {
+        let good = Fake {
+            n32: 8,
+            witness_size: 1,
+            ..Fake::default()
+        };
+        // The baseline: the module runs to its first wire, which is the prime.
+        let e = fake_error(good);
+        assert!(e.contains("wire 0 of the witness is not below"), "{e}");
+
+        let started = std::time::Instant::now();
+        let e = fake_error(Fake {
+            spins: true,
+            ..good
+        });
+        assert!(e.contains("time limit"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        for n32 in [-1, 0, 65, i32::MAX] {
+            let e = fake_error(Fake { n32, ..good });
+            assert!(e.contains(&format!("{n32} 32-bit words")), "{n32}: {e}");
+        }
+        // Two zero words over the prime pass the prime check, and would not fit Fr.
+        let e = fake_error(Fake { n32: 10, ..good });
+        assert!(e.contains("its prime's take 8"), "{e}");
+
+        // One page of memory holds 2,048 wires of 8 words.
+        assert!(fake_error(Fake {
+            witness_size: 2048,
+            ..good
+        })
+        .contains("wire 0"));
+        for witness_size in [2049, -1, i32::MIN] {
+            let e = fake_error(Fake {
+                witness_size,
+                ..good
+            });
+            assert!(
+                e.contains("more than its memory holds"),
+                "{witness_size}: {e}"
+            );
+        }
+
+        let e = fake_error(Fake {
+            chatters: true,
+            ..good
+        });
+        assert!(e.contains("longer than"), "{e}");
+
+        assert!(fake_error(Fake { tables: 1, ..good }).contains("wire 0"));
+        let e = fake_error(Fake { tables: 2, ..good });
+        assert!(e.contains("table"), "{e}");
     }
 }

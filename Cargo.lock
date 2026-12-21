@@ -2229,6 +2229,7 @@ dependencies = [
  "snarkrs-field",
  "snarkrs-formats",
  "thiserror",
+ "wasm-encoder",
  "wasmparser",
  "wasmtime",
  "zeroize",

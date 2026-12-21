@@ -50,6 +50,11 @@ sha2 = { workspace = true, optional = true }
 # load-time rewrite in src/pow.rs finds byte ranges and leaves validation to wasmtime.
 wasmparser = { version = "0.236.0", optional = true, default-features = false }
 
+[dev-dependencies]
+# Hand-built modules for the sandbox's limits. The version wasmtime 36 builds with, so the
+# tree keeps one copy.
+wasm-encoder = "0.236.1"
+
 # geteuid and O_NOFOLLOW, for the compiled-module cache's checks. Already in the tree at this
 # version; declared because this crate calls it.
 [target.'cfg(unix)'.dependencies]
