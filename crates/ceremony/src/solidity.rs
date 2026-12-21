@@ -22,7 +22,11 @@
 //! * `A.y >= q` is refused explicitly, because `A` is negated in the contract and `q - y`
 //!   of an unreduced `y` wraps to a different value instead of failing;
 //! * every other coordinate goes to a precompile untouched, and those fail on a coordinate
-//!   `>= q`, a point off the curve, or (for `0x08`) a G2 point outside the subgroup.
+//!   `>= q`, a point off the curve, or (for `0x08`) a G2 point outside the subgroup;
+//! * a chain without the precompiles: a call to an empty account succeeds with no output,
+//!   which would leave the pairing's input word to be read as its answer, so every call's
+//!   `returndatasize` is checked and the pairing's word must be exactly 1. snarkjs' contract
+//!   checks neither.
 //!
 //! G2 coordinates are passed imaginary part first, EIP-197's order, which is also the
 //! order `soliditycalldata` writes `_pB` in. The verification key's own G2 points are
@@ -209,7 +213,9 @@ fn render(h: &Groth16Header, ic: &[G1Affine]) -> String {
         line!("                mstore(add(p, 0x60), IC{}_Y)", i + 1);
         line!("                mstore(add(p, 0x80), s)");
         line!("                ok := and(ok, staticcall(gas(), 0x07, add(p, 0x40), 0x60, add(p, 0x40), 0x40))");
+        line!("                ok := and(ok, eq(returndatasize(), 0x40))");
         line!("                ok := and(ok, staticcall(gas(), 0x06, p, 0x80, p, 0x40))");
+        line!("                ok := and(ok, eq(returndatasize(), 0x40))");
         line!("            }}");
     }
     line!();
@@ -243,8 +249,10 @@ fn render(h: &Groth16Header, ic: &[G1Affine]) -> String {
     line!("            mstore(add(p, 0x2c0), DELTA_Y1)");
     line!("            mstore(add(p, 0x2e0), DELTA_Y0)");
     line!();
+    line!("            // A precompile that is not there returns nothing and leaves vk_x.x at p.");
     line!("            ok := and(ok, staticcall(gas(), 0x08, p, 0x300, p, 0x20))");
-    line!("            valid := and(ok, mload(p))");
+    line!("            ok := and(ok, eq(returndatasize(), 0x20))");
+    line!("            valid := and(ok, eq(mload(p), 1))");
     line!("        }}");
     line!("    }}");
     line!("}}");
@@ -551,6 +559,46 @@ mod tests {
         assert!(src.contains("uint[2] calldata _pC) public view returns (bool valid)"));
         assert!(!src.contains("_pubSignals"));
         assert!(!src.contains("IC1_X"));
+    }
+
+    /// groth16-soundness-3: on a chain without a precompile the call succeeds with no
+    /// output, so every call's output length is checked and the pairing's word compared to
+    /// 1, as the BLS12-381 contract does.
+    #[test]
+    fn every_precompile_call_checks_its_output_length() {
+        let g1 = G1Affine::generator();
+        let g2 = G2Affine::generator();
+        let h = Groth16Header {
+            n_vars: 4,
+            n_public: 2,
+            domain_size: 4,
+            alpha_g1: g1,
+            beta_g1: g1,
+            beta_g2: g2,
+            gamma_g2: g2,
+            delta_g1: g1,
+            delta_g2: g2,
+        };
+        let src = render(&h, &[g1, g1, g1]);
+        let lines: Vec<&str> = src.lines().map(str::trim).collect();
+        let calls: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].contains("staticcall("))
+            .collect();
+        assert_eq!(calls.len(), 2 * 2 + 1);
+        for i in calls {
+            let len = if lines[i].contains("0x08") {
+                "0x20"
+            } else {
+                "0x40"
+            };
+            assert_eq!(
+                lines[i + 1],
+                format!("ok := and(ok, eq(returndatasize(), {len}))"),
+                "{}",
+                lines[i]
+            );
+        }
+        assert!(src.contains("valid := and(ok, eq(mload(p), 1))"));
     }
 
     /// r is what the range check compares against, so it is pinned to the published
