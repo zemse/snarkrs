@@ -49,6 +49,7 @@ impl CurveField for RawFq2 {
 /// `ZZZ^2 == ZZ^3`, the representation's invariant, and `Y^2 == X^3 + b ZZ^3`, the curve
 /// equation at `x = X/ZZ`, `y = Y/ZZZ` with the denominators cleared. Six multiplications.
 pub fn xyzz_on_curve<F: RawField>(p: &Xyzz<F>, b: F) -> bool {
+    // ZZZ is not held to 0: CUDA's and wgpu's MSM bucket clears zero ZZ alone.
     if p.is_zero() {
         return true;
     }

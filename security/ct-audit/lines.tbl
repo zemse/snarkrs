@@ -146,7 +146,7 @@ crates/metal/src/enc.rs:30-41 | public | dispatch_1d: the thread count against t
 crates/gpu-layout/src/lib.rs:462-474 | documented | Reduced::reduced on BN254: a device coordinate against q, most significant limb first
 crates/metal/src/ceremony.rs:490-511 | public | MetalKeyScale's apply_secret_key_g1, apply_secret_key_g2: the group, a device error
 crates/cuda/src/bls12_381/ceremony/secret.rs:51-345 | public | counts, dispatch shape, device errors, three spot checks on results, one verdict a readback on an identity product (check::lost)
-crates/msm/src/check.rs:70-72 | position | lost: a scalar's four words by position, ORed into one flag the readback folds
+crates/msm/src/check.rs:71-73 | position | lost: a scalar's four words by position, ORed into one flag the readback folds
 crates/cuda/src/bls12_381/ceremony.rs:260-290 | public | the device lock, device errors
 crates/cuda/src/bls12_381/backend.rs:100-120 | public | the compiled unit, once
 crates/cuda/src/bls12_381/mod.rs:55-160 | public | emitter options, device buffers
