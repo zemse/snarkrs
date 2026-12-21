@@ -4,7 +4,9 @@
 //! Three sections, magic `r1cs`, version 1 (`r1csfile.js:359`). Setup reads section 1 and
 //! the whole of section 2 (`zkey_new.js:47`, `:136`) and never opens section 3, the
 //! wire-to-label map. Sections 4 and 5 carry circom's PLONK custom gates; `zkey_new.js`
-//! does not look at `useCustomGates` at all, so `groth16 setup` silently ignores them.
+//! does not look at `useCustomGates` at all, so `groth16 setup` ignores them, as snarkjs
+//! does, and says so on stderr ([`R1csOf::uses_custom_gates`]): a key set up from such a
+//! file leaves every relation a custom gate holds unconstrained.
 //!
 //! Two traps in the header. `nOutputs` comes **before** `nPubInputs`, and swapping them is
 //! undetectable because both are u32 and only their sum reaches `nPublic`. And `prime` is
@@ -190,7 +192,38 @@ impl<C: CeremonyCurve> R1csOf<C> {
         // Section 2 is walked lazily, but a file without exactly one fails here. Coefficient
         // pointers are u64, so its size has no ceiling of its own: a 2^25 circuit's runs
         // past 4 GiB.
-        file.unique_section(S_CONSTRAINTS)?;
+        let constraints = file.unique_section(S_CONSTRAINTS)?.len();
+        // The counts size what setup allocates per constraint and per signal, so a header
+        // claiming more than the file can hold is refused before they do. Every constraint
+        // is at least its three term counts. Every signal is ONE, a public one, a term's or
+        // a record of section 3's map, which circom writes for every signal.
+        if header.n_constraints as usize > constraints / (3 * 4) {
+            return Err(CeremonyError::malformed(
+                S_HEADER,
+                format!(
+                    "{} constraints cannot fit in the {constraints} bytes of section 2",
+                    header.n_constraints
+                ),
+            ));
+        }
+        let labels = file
+            .sections()
+            .iter()
+            .filter(|s| s.id == S_WIRE_TO_LABEL)
+            .map(|s| s.len / 8)
+            .max()
+            .unwrap_or(0);
+        let described = (constraints / TERM_BYTES + header.n_public() + 1).max(labels);
+        if header.n_vars as usize > described {
+            return Err(CeremonyError::malformed(
+                S_HEADER,
+                format!(
+                    "{} signals is more than the file's {described} terms, public signals \
+                     and labels can name",
+                    header.n_vars
+                ),
+            ));
+        }
         Ok(Self {
             file,
             header,
@@ -200,6 +233,15 @@ impl<C: CeremonyCurve> R1csOf<C> {
 
     pub fn header(&self) -> &R1csHeader {
         &self.header
+    }
+
+    /// Whether the file has either of circom's custom-gate sections, which `groth16 setup`
+    /// ignores as snarkjs does.
+    pub fn uses_custom_gates(&self) -> bool {
+        self.file
+            .sections()
+            .iter()
+            .any(|s| s.id == S_CUSTOM_GATES_LIST || s.id == S_CUSTOM_GATES_USES)
     }
 
     /// The container, for a caller that needs a section this type does not expose.

@@ -217,6 +217,14 @@ impl<C: CeremonyCurve> Prepared<C> {
     pub(crate) fn open(r1cs_path: &Path, ptau_path: &Path) -> Result<Self, CeremonyError> {
         let ptau = PtauOf::<C>::open(ptau_path)?;
         let r1cs = R1csOf::<C>::open(r1cs_path)?;
+        if r1cs.uses_custom_gates() {
+            eprintln!(
+                "warning: {} has custom gates (r1cs sections 4 and 5), which a Groth16 key \
+                 cannot hold: they are ignored, as snarkjs ignores them, and every relation \
+                 they hold is left unconstrained",
+                r1cs_path.display()
+            );
+        }
         let cir_power = r1cs.header().cir_power();
 
         // Order matters only for the message a caller sees: snarkjs tests the power first

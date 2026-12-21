@@ -316,3 +316,88 @@ fn bls12_381_init_verify_refuses_an_a_point_outside_the_subgroup() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// formats-inputs-7: `nVars` and `nConstraints` sized setup's per-signal and
+/// per-constraint allocations with nothing tying them to the file, so a hundred-byte r1cs
+/// claiming 2^32 - 1 signals had setup touch about 48 GB. Both are now refused at open when
+/// the file cannot hold them, before anything is allocated.
+#[test]
+fn r1cs_counts_the_file_cannot_hold_are_refused_at_open() {
+    let Some(r1cs) = tiny_mul("artifacts") else {
+        return;
+    };
+    let (header, _) = section(&r1cs, b"r1cs", snarkrs_ceremony::r1cs::S_HEADER);
+    let pristine = std::fs::read(&r1cs).unwrap();
+    // `n8`, the prime, then nVars, nOutputs, nPubInputs, nPrvInputs, nLabels (u64) and
+    // nConstraints.
+    let n_vars_at = header + 4 + 32;
+    let n_constraints_at = n_vars_at + 4 * 4 + 8;
+    let parsed = snarkrs_ceremony::r1cs::R1cs::from_bytes(pristine.clone()).unwrap();
+    let (n_vars, n_constraints) = (parsed.header().n_vars, parsed.header().n_constraints);
+    assert!(!parsed.uses_custom_gates());
+    drop(parsed);
+    for (at, value, want) in [
+        (n_vars_at, u32::MAX, "signals is more than"),
+        (n_vars_at, n_vars + 64, "signals is more than"),
+        (n_constraints_at, u32::MAX, "constraints cannot fit"),
+        (
+            n_constraints_at,
+            n_constraints * 64,
+            "constraints cannot fit",
+        ),
+    ] {
+        let mut bytes = pristine.clone();
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        let err = snarkrs_ceremony::r1cs::R1cs::from_bytes(bytes)
+            .err()
+            .unwrap_or_else(|| panic!("{value} at {at} was accepted"))
+            .to_string();
+        assert!(err.contains(want), "{err}");
+    }
+    // A count the file can hold still opens, however far it is from the real one.
+    for (at, value) in [
+        (n_vars_at, n_vars + 1),
+        (n_constraints_at, n_constraints - 1),
+    ] {
+        let mut bytes = pristine.clone();
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        snarkrs_ceremony::r1cs::R1cs::from_bytes(bytes).unwrap();
+    }
+}
+
+/// formats-inputs-6: circom's custom-gate sections are ignored by setup, as by snarkjs, and
+/// now said to be; the key is the same bytes as without them.
+#[test]
+fn custom_gate_sections_are_reported_and_do_not_change_the_key() {
+    let Some(r1cs) = tiny_mul("artifacts") else {
+        return;
+    };
+    let ptau = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/ptau/local_13.ptau");
+    if !ptau.is_file() {
+        resources::skip(format_args!("no {}", ptau.display()));
+        return;
+    }
+    let dir = tmp_dir("custom-gates");
+    // Two more sections: a list of one gate and its uses, as bytes setup never reads.
+    let mut bytes = std::fs::read(&r1cs).unwrap();
+    let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    bytes[8..12].copy_from_slice(&(n + 2).to_le_bytes());
+    for id in [4u32, 5] {
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&4u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let gated = dir.join("gated.r1cs");
+    std::fs::write(&gated, &bytes).unwrap();
+    assert!(snarkrs_ceremony::r1cs::R1cs::open(&gated)
+        .unwrap()
+        .uses_custom_gates());
+    let msm = Bn254::cpu_msm();
+    setup::setup_of::<Bn254>(&r1cs, &ptau, &dir.join("plain.zkey"), msm.as_ref()).unwrap();
+    setup::setup_of::<Bn254>(&gated, &ptau, &dir.join("gated.zkey"), msm.as_ref()).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("plain.zkey")).unwrap(),
+        std::fs::read(dir.join("gated.zkey")).unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
