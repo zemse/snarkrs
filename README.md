@@ -502,12 +502,15 @@ What is left after the December 2026 audit:
   bucket an entry lands in follows the witness.
 - A ceremony record's kind and a beacon's parameters are covered by no hash, in snarkjs'
   format as in ours. `powersoftau verify --strict` and `zkey verify --strict` refuse a chain
-  of beacons alone, which catches a mistake but not a relabelled record.
+  of beacons alone, which catches a mistake but not a relabelled record. Only `powersoftau
+  verify` reads a ptau's kinds: `groth16 setup` and `zkey verify` take a ptau of beacons
+  alone with nothing said.
 - `groth16 setup` ignores circom's custom-gate sections, as snarkjs does, and says so;
   `--strict` refuses such a circuit.
 - GPU results are checked by sampling: a ceremony's device products are compared with the
-  CPU at a few points, and a proof is caught by `prove`'s self-verify. For a ceremony file
-  the backstop is the next party's `powersoftau verify` or `zkey verify`.
+  CPU at a few points, Metal and CUDA MSM partials are held to the curve and FFT blocks to
+  their sum, and a proof is caught by `prove`'s self-verify. For a ceremony file the
+  backstop is the next party's `powersoftau verify` or `zkey verify`.
 
 ## References
 

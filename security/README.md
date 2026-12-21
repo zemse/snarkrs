@@ -37,7 +37,7 @@ to that tree; the table that follows says what has landed since. The production 
 | 21, 22 | Infinity in a proof, degenerate key | Fixed, `d170f78` |
 | 23 | Empty IC panics | Fixed, `b46c3e8` |
 | 24 | `multi_pairing` unwraps | Fixed, `b48d1b7` |
-| 25 | No memory hygiene | Fixed where it can be on the CPU and Metal, `159c672`: scrubbed witness images, no core file from `prove`; the CPU's NTT scratch (`b56b776`, `e6bbdd0`, `be590f3`) and MSM scratch (`0e580d9`) zeroed before it is reused or freed, except the scalar BLS12-381 fill's in `crates/field`. No core file from any command since `c3ee7516`; CUDA's witness and key split as finding 14, `003f3280` (cuda-gpulayout-3, -6) |
+| 25 | No memory hygiene | Fixed where it can be on the CPU and Metal, `159c672`: scrubbed witness images, no core file from `prove`; the CPU's NTT scratch (`b56b776`, `e6bbdd0`, `be590f3`) and MSM scratch (`0e580d9`) zeroed before it is reused or freed, except the scalar BLS12-381 fill's in `crates/field`. No core file from any command since `c3ee7516`; CUDA's witness and key split as finding 14, `003f3280`, `de58591b` (cuda-gpulayout-3, -6) |
 | 26 | `prove_with_blinders` public | Fixed, `6841752`: behind a dev-only feature; `assemble` draws its own blinders |
 | 27 | Metal fragility items | Fixed, `dd21174` |
 | 28 | In-process witness not checked | Fixed, `3a610a5` |
@@ -67,22 +67,28 @@ re-read its proof of concept and set the final severity; low and info findings w
 verified. No finding was refuted, and nothing breaks soundness on an honestly made key. Not
 covered: no CUDA device (that lane is static), no GPU or browser proof of concept, compiled
 Metal and NVIDIA code unread, the constant-time scan on aarch64-apple-darwin and
-x86_64-linux only, no format fuzzing.
+x86_64-linux only, no format fuzzing. Since then the scan covers all four release targets
+(below) and the format readers have a fuzz harness, `a3df00d1`: 14 cargo-fuzz targets
+(ptau and its verify, zkey, r1cs, wtns, gnark's VK, proof, witness and proving key,
+proof.json, public.json, vkey.json, input.json through the wasm calculator, and bellman
+mpcparams, each on both curves), 300 s a target on 2026-12-22, about 70 minutes and 8.7
+million inputs in all, with no crash, panic, OOM or timeout (`fuzz/README.md`, `1fc809b2`).
+`bellman`, `ptau_verify` and `gnark_pk` ran at 47 to 168 inputs a second and want hours.
 
 Verified:
 
 | ID | Finding | Severity | Status |
 |---|---|---|---|
-| cli-supply-chain-2 | wasmtime 34.0.2 carried two Cranelift sandbox escapes (RUSTSEC-2026-0379, -0380) a hostile `circuit.wasm` reaches | High | Fixed, `e61f7eac` (wasmtime 36.0.25); CI fails on any RustSec advisory in `Cargo.lock`, `0721f9f0`; serde_json past three advisories, `15313696` |
-| ceremony-phase1-7 | BLS12-381 prepared ptau verify passed an order-3 point about 1 run in 3, and setup copied it into the key's H | Medium | Fixed, `b93e29f0`: verify checks every point of sections 2 to 5 and 12 to 15 on the curve and in the subgroup, both curves; `fb1c2a56`: setup checks every ptau point it puts in a key, the H block included |
-| gnark-witness-2 | The compiled-module cache was trusted on mode bits before an unsafe deserialize | Medium | Fixed, `28bc70a0`: owner, mode, one link, no symlink, directory checked the same way, SHA-256 key |
+| cli-supply-chain-2 | wasmtime 34.0.2 carried two Cranelift sandbox escapes (RUSTSEC-2026-0379, -0380) a hostile `circuit.wasm` reaches | High | Fixed, `e61f7eac` (wasmtime 36.0.25); CI fails on any RustSec advisory in `Cargo.lock`, `0721f9f0`; serde_json past three advisories, `15313696`; yanked serde and pin-project-lite moved, `4cbbdb0e` |
+| ceremony-phase1-7 | BLS12-381 prepared ptau verify passed an order-3 point about 1 run in 3, and setup copied it into the key's H | Medium | Fixed, `b93e29f0`: verify checks every point of sections 2 to 5 and 12 to 15 on the curve and in the subgroup, both curves; `fb1c2a56`: setup checks every ptau point it puts in a key, the H block included. Cost on a quiet M2 Max at 2^20: `powersoftau verify` 1.56 to 2.30 s on an unprepared BN254 file (+47%), 4.14 to 5.96 s on BLS12-381 (+44%), 15.68 to 17.49 s on a prepared BLS12-381 one (+12%); a prepared BN254 file's beacon hashing hides it in wall time (17 s more CPU). `a99f04f9` hashes each chunk beside its check and takes back about a fifth: 2.17, 5.59 and 17.21 s |
+| gnark-witness-2 | The compiled-module cache was trusted on mode bits before an unsafe deserialize | Medium | Fixed, `28bc70a0`: owner, mode, one link, no symlink, directory checked the same way, SHA-256 key; off unix, where none of that can be checked, the cache is never used, `1edb492f` |
 | formats-inputs-2 | `public.json` and `proof.json` field strings parsed in quadratic time before the range check | Medium | Fixed, `f524669d`: refused unparsed past the modulus's digit count |
 | formats-inputs-4 | `input.json` objects parsed in time quadratic in their keys | Medium | Fixed, `db1a013c` |
-| groth16-soundness-2 | A phase 2 of beacons alone passed every gate and is forgeable | Low (from medium) | Fixed as far as the format allows, `e2520649`, `76382573`: `zkey verify` reports each record's kind and warns; `--strict` refuses. The kind is not hashed, so this catches a mistake, not a relabelled record |
-| gnark-witness-5 | gnark-solver validates the r1cs through one mapping and solves through a second; a rewrite in between reaches unchecked reads and writes | Low (verifiers split) | **Open**. No CLI or wasm path calls `GnarkR1cs::read` |
+| groth16-soundness-2 | A phase 2 of beacons alone passed every gate and is forgeable | Low (from medium) | Fixed as far as the format allows, `e2520649`, `76382573`: `zkey verify` reports each record's kind and warns; `--strict` refuses. It prints each record's type since `0097d7c4`, and `zkey export verificationkey` and `solidityverifier` warn on such a key and refuse it under `--strict`, `e4eb896d`. The kind is not hashed, so this catches a mistake, not a relabelled record |
+| gnark-witness-5 | gnark-solver validates the r1cs through one mapping and solves through a second; a rewrite in between reaches unchecked reads and writes | Low (verifiers split) | Fixed, `af98c2b3`: `GnarkR1cs::read` reads the file once into memory, checks that copy and solves from it. No CLI or wasm path calls it |
 | cli-supply-chain-4 | An executable that is not wasm, under the name `circuit.wasm`, ran natively with no opt-in | Low (verifiers split) | Fixed, `07b69d8b`, `dc6142fb`: only under `--native` |
 | cli-supply-chain-3 | A failed self-verify told the user to re-run with `--self-verify=false` (finding 29) | Low (from medium) | Fixed, `b5f00748` |
-| side-channel-secrets-1 | Blinders `r`, `s` went through variable-time products, `delta_g2 * s` by double-and-add | Low (from medium) | Fixed, `866dbd83`: the ceremony's constant-time ladders, on every backend |
+| side-channel-secrets-1 | Blinders `r`, `s` went through variable-time products, `delta_g2 * s` by double-and-add | Low (from medium) | Fixed, `866dbd83`: the ceremony's constant-time ladders, on every backend. Stage 11's additions and normalisation after them branched on the blinded points until `8dafa914` (complete formulas, one constant-time inversion a batch); its products are one inversion-free constant-time ladder since `d7539055`, about a fifth of the cost |
 | formats-inputs-8 | `input.json` values parsed in quadratic time with no cap | Low (from medium) | Fixed, `db1a013c`: reduced mod p as read, linear |
 
 Lane evidence only, not verified:
@@ -90,43 +96,54 @@ Lane evidence only, not verified:
 | ID | Finding | Severity | Status |
 |---|---|---|---|
 | groth16-soundness-3 | The BN254 Solidity verifier read no `returndatasize`; on a chain without the precompiles its verdict was a bit of `vk_x` | Low | Fixed, `f8e19fee` |
-| ceremony-phase1-10 | A ptau of beacons alone verified with nothing said | Low | Fixed as far as the format allows, `10b0079f`, `76382573`: warns; `--strict` refuses |
+| ceremony-phase1-10 | A ptau of beacons alone verified with nothing said | Low | `powersoftau verify` fixed as far as the format allows, `10b0079f`, `76382573`: warns; `--strict` refuses. **Open** for its consumers: `groth16 setup` takes such a ptau with nothing said, and `zkey verify --strict` over it passes a key with a real phase 2 contribution, though tau, alpha and beta are public and the key is forgeable (second pass) |
 | ceremony-phase2-setup-10 | BN254 setup took ptau Lagrange G2 points with no subgroup check | Low | Fixed, `fb1c2a56` |
 | formats-inputs-9 | The vkey and Solidity exports skipped the loader's point gates, so `alpha` at infinity exported | Low | Fixed, `0af0c6e7` |
-| gnark-witness-4 | A gnark VK's IC point at infinity was taken silently, against its comment | Low | Fixed, `e4d20095`: warns naming the unbound input; `Strictness::Strict` refuses (library only; gnark writes such keys) |
-| formats-inputs-3 | Field strings took `+`, `_` and leading zeros, so `public.json` had many spellings | Low | Fixed, `f524669d`: digits only; leading zeros warn, `Strictness::Strict` refuses (library only) |
-| formats-inputs-6 | Setup ignores r1cs custom-gate sections 4 and 5, leaving those wires unconstrained | Low | Accepted, as snarkjs; setup says so on stderr since `1f6fb851` |
+| gnark-witness-4 | A gnark VK's IC point at infinity was taken silently, against its comment | Low | Fixed, `e4d20095`: warns naming the unbound input; `Strictness::Strict` refuses (no CLI command reads a gnark VK; gnark writes such keys) |
+| formats-inputs-3 | Field strings took `+`, `_` and leading zeros, so `public.json` had many spellings | Low | Fixed, `f524669d`: digits only; leading zeros warn, `Strictness::Strict` refuses, and `groth16 verify --strict` since `a67d1c8f` |
+| formats-inputs-6 | Setup ignores r1cs custom-gate sections 4 and 5, leaving those wires unconstrained | Info (from low, second pass) | Accepted, as snarkjs; setup says so on stderr since `1f6fb851`, and `groth16 setup --strict` refuses such a circuit, `a43ae01d` |
 | ceremony-phase1-2 | An unprepared BLS12-381 ptau with G1 torsion always verified | Low | Fixed, `b93e29f0` |
-| ceremony-phase1-4 | partialHash kept its byte count as a u32, so verify refused our own contributions from BN254 power 25 and BLS12-381 power 24 | Low | Fixed, `d4ca5c0c`: the high half in word 17 |
+| ceremony-phase1-4 | partialHash kept its byte count as a u32, so verify refused our own contributions from BN254 power 25 and BLS12-381 power 24 | Low | Fixed, `d4ca5c0c`: the high half in word 17; a file snarkjs wrote past 4 GiB, its count cut to 32 bits, verifies and exports its challenge since `50b4e1a5`, which recovers the count from the ceremony power |
 | ceremony-phase1-6, ceremony-phase2-setup-3 | Verify hung on a beacon claiming exponent 63 | Low | Fixed, `10b0079f`, `e2520649`: over 2^36 refused before any round; `--max-beacon-exp` moves the bound, `76382573` |
 | ceremony-phase1-9, ceremony-phase2-setup-4 | A record's kind and beacon parameters are covered by no hash | Low | Accepted: the snarkjs format; see residual risks |
 | formats-inputs-7 | r1cs `nVars` was not bounded by the file, about 48 GB touched for a 100-byte file | Low | Fixed, `1f6fb851` |
 | ceremony-phase1-11 | bellman contribute allocated from raw u32 counts | Info | Fixed, `587bf7da`, `ff41b1ea` |
 | ceremony-phase2-setup-5 | Verify spilled its secret coefficients to 0644 scratch files | Info | Fixed, `77b7d2ab`: 0600 and unlinked once open |
-| metal-2, metal-3, cuda-gpulayout-5, arith-cpu-4 | A key scale's readback took a zeroed product as the identity, and the secret readback compared 3 points | Low | Fixed, `5167ec74`: an identity out of a nonzero scalar is refused, both curves, Metal and CUDA. Values are still sampled |
+| metal-2, metal-3, cuda-gpulayout-5, arith-cpu-4 | A key scale's readback took a zeroed product as the identity, and the secret readback compared 3 points | Low | Fixed, `5167ec74`: an identity out of a nonzero scalar is refused, both curves, Metal and CUDA; a BLS12-381 Metal public products piece zeroes its output first, so scratch reused from an earlier piece cannot stand in for an unwritten product, `b3814ff8`. Values are still sampled: a secret readback compares 3 points with the CPU, the rest on the curve only |
 | metal-1 | The scrub trusted a bare Completed status | Low | Fixed, `7bb0bb61` |
 | cuda-gpulayout-2 | The PTX cache was loaded with no owner, mode or symlink check | Low | Fixed, `2b88207c` |
-| metal-6, cuda-gpulayout-4 | BN254 Metal and CUDA MSM partials are not range- or curve-checked | Info | **Open**; `prove`'s self-verify refuses a wrong proof |
-| metal-4, cuda-gpulayout-7 | A u32 index in `msm.metal` wraps at about 2^28 points; the BLS12-381 CUDA MSM has no u32 guard | Low, info | **Open** |
-| cuda-gpulayout-3, cuda-gpulayout-6 | CUDA left the BLS12-381 key split in device memory on error paths and never scrubbed the witness | Low | Fixed, `003f3280`; compile-checked, not run on a device |
+| metal-6, cuda-gpulayout-4 | BN254 Metal and CUDA MSM partials are not range- or curve-checked | Info | Fixed, `75f25aeb`: every partial the combine reads is held below the modulus and to the curve, a failure a device fault that re-runs the batch or falls back; CUDA's check host-tested only |
+| metal-4, cuda-gpulayout-7 | A u32 index in `msm.metal` wraps at about 2^28 points; the BLS12-381 CUDA MSM has no u32 guard | Low, info | Fixed, `10bce6db`: an MSM whose scalar, base or entry index would pass u32 is refused before anything is allocated, Metal BN254 and both backends' BLS12-381 |
+| cuda-gpulayout-3, cuda-gpulayout-6 | CUDA left the BLS12-381 key split in device memory on error paths and never scrubbed the witness | Low | Fixed, `003f3280`; BN254's H handle and a BLS12-381 witness upload that fails partway, `de58591b`; compile-checked, not run on a device |
 | wgpu-web-2, wgpu-web-5 | wgpu's pooled witness staging and the browser's cold-path copies were never zeroed | Low | Fixed, `25eaf7c0` |
-| side-channel-secrets-4 | Zeroize ran on copies; secret scalars stayed in buffers freed by growth | Low | Fixed, `f7a5b188` |
+| side-channel-secrets-4 | Zeroize ran on copies; secret scalars stayed in buffers freed by growth | Low | Fixed, `f7a5b188`; stages 10 and 11 borrow `r` and `s` from one holder zeroed on drop, and challenge contribute borrows tau, alpha and beta, `720de6b9`. The ladders under `secret::apply_key` still take the running power by value, and register spills are out of reach |
 | cli-supply-chain-5 | Core files were off for `prove` alone | Low | Fixed, `c3ee7516`: every command, from the first line of `main` |
-| cli-supply-chain-8 | The witness was written 0644 | Low | Fixed, `7bd8866d`: 0600 |
-| gnark-witness-9 | Scrub gaps in the wasm calculator and the gnark solver | Low | Wasm calculator fixed, `1924653c`; gnark-solver's `SolutionOf` and partial solves **open** |
+| cli-supply-chain-8 | The witness was written 0644 | Low | Fixed, `7bd8866d`: 0600; `wtns export json` too, `6743de58` |
+| gnark-witness-9 | Scrub gaps in the wasm calculator and the gnark solver | Low | Fixed: wasm calculator `1924653c`, input values read into the field with no BigUint `741abcc2`, gnark-solver's `SolutionOf`, partial solves and hint scratch `aade75dc`. wasmtime frees the module's own state unscrubbed |
 | formats-inputs-5 | `Witness::from_bytes` dropped its buffer unscrubbed on error | Low | Fixed, `f05bfe4d` |
 | cli-supply-chain-6 | `G16_METAL_MSM_LEGACY_ACC` overrode `--constant-work` on Metal | Low | Fixed, `bfffe910` |
-| side-channel-secrets-3 | DIT was never set | Low | Fixed, `1dcbcdcf`: set around the secret ladders on aarch64 with FEAT_DIT. M1 and M2 have no switch for their prefetcher |
+| side-channel-secrets-3 | DIT was never set | Low | Fixed, `1dcbcdcf`: set around the secret ladders on aarch64 with FEAT_DIT, and around contribute's step of the secret power from one chunk to the next, `f54ea7df`. M1 and M2 have no switch for their prefetcher; x86 has none a process can set |
 | arith-cpu-2, arith-cpu-7 | The CPU `--constant-work` MSM still runs slower on a sparse witness | Low | Accepted; see residual risks |
-| gnark-witness-3 | No store limits, and module-reported sizes trusted | Low | Fixed, `61406ad3` |
+| gnark-witness-3 | No store limits, and module-reported sizes trusted | Low | Fixed, `61406ad3`; `wtns calculate`, `wtns debug` and `groth16 fullprove` take `--witness-timeout SECS`, `7c0a4715` |
 | cli-supply-chain-9 | Release workflow: unpinned choco, actions pinned by tag, no attestation, `--clobber` | Low | Fixed, `f82b82f9` |
 
 Duplicates and leads folded into the rows above: gnark-witness-8 (formats-inputs-8),
 ceremony-phase2-setup-6 (formats-inputs-6), side-channel-secrets-2 (cli-supply-chain-5),
 arith-cpu-8 (side-channel-secrets-4, `f7a5b188`), gnark-witness-6 (gnark-witness-2) and
 wgpu-web-4 (formats-inputs-5). metal-7 is fixed with metal-2 in `5167ec74`; cuda-gpulayout-8
-only in part, since the group FFT readbacks still take an identity, which a sum can rightly
-be. wgpu-web-6 is metal-6's class on wgpu, info and **open**, caught by `prove`'s self-verify.
+with it in part and since `5e07fd1d` whole: a group FFT block read back, which can rightly
+sum to the identity, is refused unless its outputs sum to its first input, BLS12-381 on
+Metal and CUDA and BN254 G1 on CUDA. wgpu-web-6 is metal-6's class on wgpu, info and
+**open**, caught by `prove`'s self-verify.
+
+A second skeptic pass on 2026-12-22, against `b3814ff8`, read the fixes and re-ran the fix
+tests and proofs of concept of nine rows above: groth16-soundness-3,
+ceremony-phase2-setup-10, ceremony-phase1-2, arith-cpu-2, arith-cpu-7, metal-2 and
+cli-supply-chain-6 held at low with their fixes as stated; formats-inputs-6 went to info (a
+weak low at most), a circuit author's own misuse and not an attacker's input;
+ceremony-phase1-10 held at low with its fix incomplete, as its row says. It also noted that
+the Solidity fix covers only contracts snarkrs writes, as snarkjs' template still reads no
+`returndatasize`.
 
 Residual risks, plainly:
 
@@ -139,15 +156,20 @@ Residual risks, plainly:
   Constant work removes the zero and one shortcuts; it does not make proving constant time.
 - **Kind and parameters are unhashed.** A ptau or zkey record's kind and a beacon's hash and
   exponent are in no hash of the chain, in snarkjs' format as in ours. Anyone can relabel a
-  record, so `--strict` refuses an honest operator's chain of beacons alone and nothing more,
-  and `--max-beacon-exp` only bounds the work a relabelled exponent costs.
+  record, so `--strict` refuses an honest operator's chain of beacons alone and nothing
+  more, and `--max-beacon-exp` only bounds the work a relabelled exponent costs. Only
+  `powersoftau verify` reads a ptau's kinds: `groth16 setup` and `zkey verify` do not
+  (ceremony-phase1-10).
 - **Custom gates.** Setup ignores circom's custom-gate sections, as snarkjs does, so a
-  circuit that uses them gets a key that does not constrain those wires. Setup warns.
+  circuit that uses them gets a key that does not constrain those wires. Setup warns, and
+  `groth16 setup --strict` refuses.
 - **GPU readback is sampled.** A key scale's products are refused when one comes back as the
   identity, but their values are compared with the CPU at sampled points only (the first,
-  middle and last of a secret readback), and contribute does not verify its own output;
-  BN254 MSM partials are not checked at all. A device fault or miscompile is caught downstream: by `prove`'s self-verify for a proof, and
-  by the next party's `powersoftau verify` or `zkey verify` for a ceremony file.
+  middle and last of a secret readback), and contribute does not verify its own output.
+  BN254 MSM partials on Metal and CUDA are held below the modulus and to the curve, which
+  misses a wrong point on it; group FFT blocks are held to their sum. A device fault or
+  miscompile is caught downstream: by `prove`'s self-verify for a proof, and by the next
+  party's `powersoftau verify` or `zkey verify` for a ceremony file.
 
 ## Found since the audit
 
@@ -615,10 +637,14 @@ are not clang, so this is evidence about the source, not about the device.
 
 **Limits.** The CPU verdicts are a classification by source line, backed by reading, not a
 taint proof over machine code. Two of the Makefile's four release targets were built and
-read, `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`. The `aarch64-unknown-linux-gnu`
-and `x86_64-pc-windows-msvc` binaries ship too and were never read, and LLVM made a
-different shape of the same lookup on each target that was. The archives a release ships
-are built on CI runners, and none of them was disassembled. The x86_64 binary that was read
+read in this run, `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`, and LLVM made a
+different shape of the same lookup on each. The other two were first read on `d54db02a`:
+`aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-gnu` in place of the shipped
+`x86_64-pc-windows-msvc`, which does not link here (the same LLVM codegen and Win64 ABI
+under another linker and C runtime). On that tree, stage 11's constant-time ladder
+(`d7539055`) among its rows, `run.sh` exits 0 on all four builds, all 58 function group rows
+pass and `digit_scan.py` is clean on each. The archives a release ships are built on CI
+runners, and none of them was disassembled. The x86_64 binary that was read
 (rustc 1.99.1, cross-linked) is not the one that was timed and tested on the c7i (rustc
 1.100.1, built there with the same flags), which was never disassembled; reading that one
 is left for a later run on the box. Timing that depends on operand values inside one
@@ -631,6 +657,8 @@ microcode of the GPUs are out of scope.
 # CPU: build both targets, sort every branch, scan the digits and the lane masks, print the
 # table (exit 1 if anything is secret or unlisted; 0 on 339c5b0). About 12 minutes of builds.
 sh security/ct-audit/run.sh /tmp/ct-audit
+# The same with aarch64-unknown-linux-gnu and x86_64-pc-windows-gnu as well (0 on d54db02a).
+sh security/ct-audit/run.sh /tmp/ct-audit aarch64-linux windows
 # One line's instructions, for example the BLS12-381 lookup:
 python3 security/ct-audit/branches.py <binary> 'batch::secret::(mul_batch_secret_in|ladders)' \
     --lines --show=crates/msm/src/bls12_381/batch/secret.rs:563 --context=8
