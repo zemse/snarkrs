@@ -19,6 +19,7 @@ use wasmtime::{
     Caller, Config, Engine, Instance, InstancePre, Linker, Module, Store, StoreLimits,
     StoreLimitsBuilder, TypedFunc,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::input::{flatten, fnv_hash, to_field};
 use crate::{Input, WitnessError};
@@ -705,8 +706,13 @@ impl Session {
                 }
             }
             for (i, v) in values.into_iter().enumerate() {
-                let mut words = to_field(v, &self.prime)?.to_u32_digits();
-                words.resize(self.n32, 0);
+                // The value is below the prime, which takes n32 words.
+                let digits = Zeroizing::new(to_field(v, &self.prime)?.to_u32_digits());
+                let mut words = Zeroizing::new(vec![0u32; self.n32]);
+                words
+                    .iter_mut()
+                    .zip(digits.iter())
+                    .for_each(|(w, d)| *w = *d);
                 for (j, w) in words.iter().enumerate() {
                     self.write
                         .call(&mut *store, (j as i32, *w as i32))
@@ -742,11 +748,11 @@ impl Session {
                     "the module reports a witness of {n} wires, more than its memory holds"
                 ))
             })?;
-        let mut w = Vec::new();
-        w.try_reserve_exact(n).map_err(|_| {
+        let mut w = Partial(Vec::new());
+        w.0.try_reserve_exact(n).map_err(|_| {
             WitnessError::Malformed(format!("a witness of {n} wires does not fit in memory"))
         })?;
-        let mut limbs = vec![0u32; self.n32];
+        let mut limbs = Zeroizing::new(vec![0u32; self.n32]);
         for i in 0..n {
             self.get_witness
                 .call(&mut *store, i as i32)
@@ -783,13 +789,22 @@ impl Session {
                     "wire {i} of the witness is not below the field's prime"
                 ))
             })?;
-            w.push(x);
+            w.0.push(x);
         }
-        limbs.fill(0);
-        if w.first() != Some(&F::from(1u64)) {
+        if w.0.first() != Some(&F::from(1u64)) {
             return Err(WitnessError::Malformed("witness[0] is not 1".into()));
         }
-        Ok(w)
+        Ok(std::mem::take(&mut w.0))
+    }
+}
+
+/// A witness being read out of the module, zeroed if it is dropped before it is handed
+/// over: on every error between its first wire and its last check.
+struct Partial<F: Zeroize>(Vec<F>);
+
+impl<F: Zeroize> Drop for Partial<F> {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -1198,5 +1213,27 @@ mod tests {
         assert!(fake_error(Fake { tables: 1, ..good }).contains("wire 0"));
         let e = fake_error(Fake { tables: 2, ..good });
         assert!(e.contains("table"), "{e}");
+    }
+
+    /// Every wire of a partial witness is zeroed when it drops on an error, and none of a
+    /// witness handed over is.
+    #[test]
+    fn a_partial_witness_is_zeroed_unless_handed_over() {
+        use std::sync::atomic::AtomicUsize;
+        struct Probe(Arc<AtomicUsize>);
+        impl Zeroize for Probe {
+            fn zeroize(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let zeroed = Arc::new(AtomicUsize::new(0));
+        let wires = || (0..3).map(|_| Probe(zeroed.clone())).collect::<Vec<_>>();
+        drop(Partial(wires()));
+        assert_eq!(zeroed.load(Ordering::Relaxed), 3);
+        let mut w = Partial(wires());
+        let handed = std::mem::take(&mut w.0);
+        drop(w);
+        assert_eq!(zeroed.load(Ordering::Relaxed), 3);
+        assert_eq!(handed.len(), 3);
     }
 }
