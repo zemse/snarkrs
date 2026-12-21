@@ -178,7 +178,8 @@ pub fn scrub<P: ark_ff::FpConfig<4>>(w: &mut [ark_ff::Fp256<P>]) {
 ///
 /// The file is written to a stage beside `path` and renamed over it, so an error leaves
 /// `path` as it was; [`snarkrs_formats::stage`] states what that does and does not
-/// promise. A new file gets the umask's mode and an existing one keeps its own.
+/// promise. A new file is 0600 on Unix, since a witness is the prover's secret, and an
+/// existing one keeps its own mode.
 pub fn write_wtns(path: &std::path::Path, w: &[Fr]) -> Result<(), WitnessError> {
     write_wtns_of(path, w)
 }
@@ -206,19 +207,18 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-/// `write` given a stage beside `path`, then the stage renamed over `path`. A failure of
-/// the staging itself is `writing <path>`, as a direct write's would be.
+/// `write` given a stage beside `path`, then the stage renamed over `path`, the stage and a
+/// new `path` 0600 on Unix. A failure of the staging itself is `writing <path>`, as a
+/// direct write's would be.
 pub(crate) fn publish(
     path: &std::path::Path,
     write: impl FnOnce(&std::path::Path) -> Result<(), WitnessError>,
 ) -> Result<(), WitnessError> {
-    snarkrs_formats::stage::staged_all_default_mode(&[path], |stages| {
-        write(&stages[0]).map_err(Failure::Write)
-    })
-    .map_err(|f| match f {
-        Failure::Write(e) => e,
-        Failure::Stage(e) => WitnessError::io(format!("writing {}", path.display()), e),
-    })
+    snarkrs_formats::stage::staged_all(&[path], |stages| write(&stages[0]).map_err(Failure::Write))
+        .map_err(|f| match f {
+            Failure::Write(e) => e,
+            Failure::Stage(e) => WitnessError::io(format!("writing {}", path.display()), e),
+        })
 }
 
 #[cfg(test)]

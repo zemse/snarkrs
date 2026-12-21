@@ -1,5 +1,5 @@
 //! The witness file writers publish through a stage: a failure leaves the old file as it
-//! was with no stage behind, success replaces it, and a new file gets the umask's mode.
+//! was with no stage behind, success replaces it, and a new file is 0600.
 //! One test per binary sets the umask, which is process wide, so this file holds it.
 
 use std::path::{Path, PathBuf};
@@ -85,17 +85,20 @@ unsafe fn umask(mask: u32) -> u32 {
 
 #[cfg(unix)]
 #[test]
-fn a_new_witness_follows_the_umask_and_an_existing_one_keeps_its_mode() {
+fn a_new_witness_is_private_whatever_the_umask_and_an_existing_one_keeps_its_mode() {
     use std::os::unix::fs::PermissionsExt;
     let dir = dir("mode");
     let out = dir.join("witness.wtns");
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    // SAFETY: umask has no preconditions.
-    let old = unsafe { umask(0o022) };
-    let wrote = write_wtns(&out, &witness(3));
-    unsafe { umask(old) };
-    wrote.unwrap();
-    assert_eq!(mode(&out), 0o644);
+    for mask in [0o022, 0o000] {
+        let _ = std::fs::remove_file(&out);
+        // SAFETY: umask has no preconditions.
+        let old = unsafe { umask(mask) };
+        let wrote = write_wtns(&out, &witness(3));
+        unsafe { umask(old) };
+        wrote.unwrap();
+        assert_eq!(mode(&out), 0o600, "umask {mask:o}");
+    }
     std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
     write_wtns(&out, &witness(5)).unwrap();
     assert_eq!(mode(&out), 0o640);

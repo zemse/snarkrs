@@ -133,8 +133,8 @@ pub fn calculate_of<C: Curve>(
 /// stage beside `out`, checked, and renamed into place, so `out` is either the new witness
 /// or untouched; [`snarkrs_formats::stage`] states what that does and does not promise. A
 /// stage that fails the check is overwritten with zeros before it is removed. A new `out`
-/// gets the umask's mode and an existing one keeps its own. The witness may be on any
-/// curve snarkrs proves on.
+/// is 0600 on Unix and an existing one keeps its own mode. The witness may be on any curve
+/// snarkrs proves on.
 pub fn calculate_to_file(bin: &Path, input: &Path, out: &Path) -> Result<(), WitnessError> {
     if out.file_name().is_none() {
         return Err(WitnessError::Native(format!(

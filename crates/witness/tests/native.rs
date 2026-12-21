@@ -337,17 +337,20 @@ unsafe fn umask(mask: u32) -> u32 {
 
 /// The only test in this binary that sets the umask, which is process wide.
 #[test]
-fn a_new_witness_follows_the_umask_and_an_existing_one_keeps_its_mode() {
+fn a_new_witness_is_private_whatever_the_umask_and_an_existing_one_keeps_its_mode() {
     let s = Scratch::new("mode");
     let bin = s.bin("circuit", &writes(&s, &witness(3)), true);
     let dest = s.0.join("witness.wtns");
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    // SAFETY: umask has no preconditions.
-    let old = unsafe { umask(0o022) };
-    let wrote = native::calculate_to_file(&bin, &s.input(), &dest);
-    unsafe { umask(old) };
-    wrote.unwrap();
-    assert_eq!(mode(&dest), 0o644);
+    for mask in [0o022, 0o000] {
+        let _ = std::fs::remove_file(&dest);
+        // SAFETY: umask has no preconditions.
+        let old = unsafe { umask(mask) };
+        let wrote = native::calculate_to_file(&bin, &s.input(), &dest);
+        unsafe { umask(old) };
+        wrote.unwrap();
+        assert_eq!(mode(&dest), 0o600, "umask {mask:o}");
+    }
     std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o640)).unwrap();
     native::calculate_to_file(&bin, &s.input(), &dest).unwrap();
     assert_eq!(mode(&dest), 0o640);

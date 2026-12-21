@@ -208,8 +208,8 @@ fn snarkrs_umask_022(dir: &Path, args: &[&str]) -> Output {
     c.output().unwrap()
 }
 
-/// A new output is as readable as a plain write makes it, 0644 under umask 022, and an
-/// existing one keeps its own mode.
+/// A new output is as readable as a plain write makes it, 0644 under umask 022, but for a
+/// witness, which is 0600; an existing one keeps its own mode.
 #[cfg(unix)]
 #[test]
 fn new_outputs_follow_the_umask_and_existing_ones_keep_their_mode() {
@@ -263,7 +263,8 @@ fn new_outputs_follow_the_umask_and_existing_ones_keep_their_mode() {
         expect(&snarkrs_umask_022(&dir, args), 0);
     }
     for f in outputs {
-        assert_eq!(mode(f), 0o644, "new {f}");
+        let want = if f.ends_with(".wtns") { 0o600 } else { 0o644 };
+        assert_eq!(mode(f), want, "new {f}");
         std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o640)).unwrap();
     }
     for args in runs {
