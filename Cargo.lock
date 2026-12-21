@@ -1990,6 +1990,7 @@ dependencies = [
  "ark-ff",
  "ark-std",
  "cudarc",
+ "libc",
  "rayon",
  "snarkrs-ceremony",
  "snarkrs-field",

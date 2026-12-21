@@ -388,14 +388,29 @@ impl Cuda {
     ///
     /// A cache miss is never an error. A corrupt, truncated or unreadable entry falls
     /// through to a real compile, and a cache directory that cannot be written is ignored.
+    /// So does one another user could have written: whoever can put PTX in the directory
+    /// runs device code over this process's buffers, the key split of a contribution among
+    /// them, so the directory must be this user's and writable by nobody else, and an
+    /// entry a regular file of this user's, private, with one link, opened without
+    /// following a symlink (`private_dir`, `open_cached`).
     /// `G16_CUDA_NO_CACHE=1` bypasses only *this* cache; measuring a genuine cold compile
     /// also needs `~/.nv` cleared, and `CUDA_CACHE_DISABLE=1` disables only the driver's.
     pub fn compile(&self, unit: &'static str, src: &str) -> Result<Arc<CudaModule>, CudaError> {
         let key = cache_key(src, self.arch);
-        let path = cache_path(unit, &key);
+        let path = if cache_disabled() {
+            None
+        } else {
+            cache_path(unit, &key)
+        };
 
-        if let Some(p) = path.as_ref().filter(|_| !cache_disabled()) {
-            if let Ok(cached) = std::fs::read_to_string(p) {
+        if let Some(p) = path.as_ref() {
+            let read = open_cached(p).and_then(|mut f| {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut f, &mut text)
+                    .ok()
+                    .map(|_| text)
+            });
+            if let Some(cached) = read {
                 // Only a non-empty entry that ends the way NVRTC ends one is trusted. The
                 // write below is atomic, so a torn file should be impossible; this is here
                 // because "should be impossible" and "is impossible" differ on a machine
@@ -438,19 +453,27 @@ impl Cuda {
             })?;
         let nvrtc_ms = t_nvrtc.elapsed().as_secs_f64() * 1e3;
 
-        if let Some(p) = path.as_ref().filter(|_| !cache_disabled()) {
+        if let Some(p) = path.as_ref() {
             let text = ptx.to_src();
             if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
                 // Write to a unique temporary and rename, so two provers racing on the same
                 // cache entry cannot leave a half-written file for a third to read. Rename
                 // is atomic within a filesystem, and both paths are in the same directory.
+                // The temporary is a new file, never one already at the name or a
+                // symlink's target.
                 let tmp = dir.join(format!(
                     "{}.{}.tmp",
                     p.file_name().unwrap().to_string_lossy(),
                     std::process::id()
                 ));
-                if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, p).is_err() {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+                let written = opts
+                    .open(&tmp)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+                if written.is_err() || std::fs::rename(&tmp, p).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
             }
@@ -737,7 +760,8 @@ fn cache_key(src: &str, arch: &str) -> String {
 
 /// `$G16_CUDA_CACHE`, else `$XDG_CACHE_HOME/snarkrs-cuda`, else `$HOME/.cache/snarkrs-cuda`.
 /// `None` when none of those can be determined, which disables caching rather than
-/// guessing at a writable directory.
+/// guessing at a writable directory, and when the directory cannot be made private to
+/// this user.
 fn cache_path(unit: &str, key: &str) -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("G16_CUDA_CACHE")
         .map(std::path::PathBuf::from)
@@ -749,7 +773,56 @@ fn cache_path(unit: &str, key: &str) -> Option<std::path::PathBuf> {
             std::env::var_os("HOME")
                 .map(|h| std::path::PathBuf::from(h).join(".cache/snarkrs-cuda"))
         })?;
-    Some(dir.join(format!("{unit}-{key}.ptx")))
+    Some(private_dir(dir)?.join(format!("{unit}-{key}.ptx")))
+}
+
+/// `dir`, made if it is missing, or `None` unless it is a directory of this user's that
+/// nobody else can write.
+fn private_dir(dir: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir).ok()?;
+    // `create` is Ok on a directory that was there already, or a symlink to one, whoever
+    // made it.
+    #[cfg(unix)]
+    {
+        let meta = std::fs::symlink_metadata(&dir).ok()?;
+        if !meta.is_dir() || !private(&meta) {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// This user's, and writable by nobody else.
+#[cfg(unix)]
+fn private(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes nothing and cannot fail.
+    meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
+}
+
+/// The cache entry at `path`, opened without following a symlink and checked on the open
+/// file: a regular file, [`private`], with one link, so it is not another user's file nor
+/// a second name for one of this user's.
+#[cfg(unix)]
+fn open_cached(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && private(&meta) && meta.nlink() == 1).then_some(file)
+}
+
+#[cfg(not(unix))]
+fn open_cached(path: &std::path::Path) -> Option<std::fs::File> {
+    let file = std::fs::File::open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
 }
 
 /// Map a compute capability to the NVRTC `--gpu-architecture` value.
@@ -792,6 +865,49 @@ mod tests {
         // And anything older than Volta is refused rather than silently miscompiled.
         assert!(arch_flag((6, 1)).is_err());
         assert!(arch_flag((5, 0)).is_err());
+    }
+
+    /// A private directory and entry pass; a directory or entry another user could
+    /// write, a symlink to either, and a second name for an entry are refused.
+    #[cfg(unix)]
+    #[test]
+    fn the_cache_takes_only_private_entries() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |p: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let root = std::env::temp_dir().join(format!("snarkrs-cuda-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = private_dir(root.join("a/b")).expect("a new directory is private");
+        assert!(private_dir(dir.clone()).is_some());
+        let entry = dir.join("unit.ptx");
+        std::fs::write(&entry, "ptx").unwrap();
+        set(&entry, 0o600);
+        assert!(open_cached(&entry).is_some());
+        set(&entry, 0o620);
+        assert!(open_cached(&entry).is_none());
+        set(&entry, 0o602);
+        assert!(open_cached(&entry).is_none());
+        set(&entry, 0o644);
+        assert!(open_cached(&entry).is_some());
+        let link = dir.join("link.ptx");
+        std::os::unix::fs::symlink(&entry, &link).unwrap();
+        assert!(open_cached(&link).is_none());
+        let second = dir.join("second.ptx");
+        std::fs::hard_link(&entry, &second).unwrap();
+        assert!(open_cached(&entry).is_none());
+        assert!(open_cached(&second).is_none());
+        assert!(open_cached(&dir).is_none());
+        let shared = root.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        set(&shared, 0o777);
+        assert!(private_dir(shared.clone()).is_none());
+        set(&shared, 0o770);
+        assert!(private_dir(shared).is_none());
+        let to_dir = root.join("to-dir");
+        std::os::unix::fs::symlink(&dir, &to_dir).unwrap();
+        assert!(private_dir(to_dir).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

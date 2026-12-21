@@ -31,7 +31,7 @@ snarkrs-ceremony.workspace = true
 # crate COMPILES anywhere (cudarc's dynamic-loading feature dlopens libcuda/libnvrtc at
 # run time rather than linking them), and only RUNNING needs an NVIDIA GPU. That is what
 # lets the backend be developed and typechecked on the M2 Max.
-cuda = ["dep:cudarc", "dep:snarkrs-gnark", "dep:ark-std"]
+cuda = ["dep:cudarc", "dep:snarkrs-gnark", "dep:ark-std", "dep:libc"]
 # Compiles the per-thread fault injector into the library and exports it as `inject`, so a
 # test in another crate can corrupt a chosen readback of the group FFT. Its hook sits on
 # the FFT's download path and is nothing without this feature or `cfg(test)`.
@@ -63,6 +63,11 @@ cudarc = { version = "0.19", optional = true, default-features = false, features
     "dynamic-loading",
     "std",
 ] }
+
+# geteuid and O_NOFOLLOW, for the PTX cache's checks. Already in the tree at this version;
+# declared because this crate calls it.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [[example]]
 name = "gnark_prove"
