@@ -706,6 +706,8 @@ pub fn verify_from_init_spill_of<C: CeremonyCurve>(
             }
             (Check::Random, S_B2) => random_against_init::<C, G2>(ini, fin, what, &mut rng, msm)?,
             _ if fin != ini => return Err(fail(format!("{what} section is not identical"))),
+            (_, S_IC | S_A | S_B1) => exact_points::<C, G1>(fin, what)?,
+            (_, S_B2) => exact_points::<C, G2>(fin, what)?,
             _ => {}
         }
     }
@@ -1573,6 +1575,31 @@ fn random_against_init<C: CeremonyCurve, G: Group<C>>(
         }
         f => judge(Some(f), what, ini.sum),
     }
+}
+
+/// Refuse a point section the exact check found byte-identical to the init key's unless
+/// every point decodes, lies on the curve and is in the order-r subgroup. An init key
+/// written from a ptau whose Lagrange points carry a component of small order matches
+/// itself, and a proof's `A` or `B` would then carry the witness modulo that order. The
+/// r1cs form needs no such pass: setup's own bases are checked the same way
+/// ([`crate::setup::LagrangeBlocks::read`]), so a section equal to its composition is.
+fn exact_points<C: CeremonyCurve, G: Group<C>>(
+    body: &[u8],
+    what: &str,
+) -> Result<(), CeremonyError> {
+    if !body.len().is_multiple_of(G::SG) {
+        return Err(fail(format!("{what} section is not identical")));
+    }
+    for (k, bytes) in body.chunks(RANDOM_CHUNK * G::SG).enumerate() {
+        let points = binfile::decode_records(bytes, G::SG, Affine::identity(), |i, b| {
+            G::decode_lem(b).map_err(|_| i)
+        })
+        .map_err(|i| unsafe_point(what, k * RANDOM_CHUNK + i))?;
+        if let Some(i) = G::first_unsafe(&points) {
+            return Err(unsafe_point(what, k * RANDOM_CHUNK + i));
+        }
+    }
+    Ok(())
 }
 
 /// The private signals past ONE, which is the length of section 8 in points.

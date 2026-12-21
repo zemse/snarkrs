@@ -238,6 +238,18 @@ impl<C: CeremonyCurve> Prepared<C> {
         let alpha_g1 = ptau.g1_points(ptau::S_ALPHA_TAU_G1, 0, 1)?[0];
         let beta_g1 = ptau.g1_points(ptau::S_BETA_TAU_G1, 0, 1)?[0];
         let beta_g2 = ptau.g2_points(ptau::S_BETA_G2, 0, 1)?[0];
+        for (id, unsafe_point) in [
+            (ptau::S_ALPHA_TAU_G1, C::first_unsafe_g1(&[alpha_g1])),
+            (ptau::S_BETA_TAU_G1, C::first_unsafe_g1(&[beta_g1])),
+            (ptau::S_BETA_G2, C::first_unsafe_g2(&[beta_g2])),
+        ] {
+            if unsafe_point.is_some() {
+                return Err(CeremonyError::malformed(
+                    id,
+                    "point 0 is off the curve or outside the order-r subgroup",
+                ));
+            }
+        }
 
         let header = Groth16HeaderOf::<C> {
             n_vars: r1cs.header().n_vars,
@@ -3298,27 +3310,18 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
             beta_tau_g1: block(ptau::S_LAGRANGE_BETA_TAU_G1, C::SG1)?,
             curve: std::marker::PhantomData,
         };
-        if C::CHECKS_SUBGROUP {
-            blocks.check_subgroup()?;
-        }
+        blocks.check_subgroup()?;
         Ok(blocks)
     }
 
-    /// Every point of the four blocks in the order-r subgroup, which the curve's engines
-    /// need ([`CeremonyCurve::CHECKS_SUBGROUP`]). snarkjs checks nothing here and would
-    /// compose a key from such points; one cannot come out of a ptau that verifies, so
-    /// refusing it costs no honest file anything.
+    /// Every point of the four blocks on the curve and in the order-r subgroup, which the
+    /// curve's engines need where [`CeremonyCurve::CHECKS_SUBGROUP`] holds, and which on
+    /// BN254 keeps a G2 component of small order out of B2, where a proof's `B` would
+    /// carry the witness modulo its order. snarkjs checks nothing here and would compose a
+    /// key from such points. `powersoftau verify` is no substitute: its random
+    /// combinations miss a component of small order with a probability of one over that
+    /// order, and a ptau can reach setup without it.
     fn check_subgroup(&self) -> Result<(), CeremonyError> {
-        let outside = |id: u32, at: usize, i: Option<usize>| match i {
-            None => Ok(()),
-            Some(i) => Err(CeremonyError::malformed(
-                id,
-                format!(
-                    "Lagrange point {} is off the curve or outside the order-r subgroup",
-                    at + i
-                ),
-            )),
-        };
         for (id, block) in [
             (ptau::S_LAGRANGE_TAU_G1, self.tau_g1),
             (ptau::S_LAGRANGE_ALPHA_TAU_G1, self.alpha_tau_g1),
@@ -3329,7 +3332,7 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
                     binfile::decode_records(chunk, C::SG1, C::G1Affine::identity(), |_, b| {
                         binfile::g1_of::<C>(b)
                     })?;
-                outside(id, k * COMBINE_CHUNK, C::first_outside_g1(&points))?;
+                outside_subgroup(id, k * COMBINE_CHUNK, C::first_unsafe_g1(&points))?;
             }
         }
         for (k, chunk) in self.tau_g2.chunks(COMBINE_CHUNK * C::SG2).enumerate() {
@@ -3337,10 +3340,10 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
                 binfile::decode_records(chunk, C::SG2, C::G2Affine::identity(), |_, b| {
                     binfile::g2_of::<C>(b)
                 })?;
-            outside(
+            outside_subgroup(
                 ptau::S_LAGRANGE_TAU_G2,
                 k * COMBINE_CHUNK,
-                C::first_outside_g2(&points),
+                C::first_unsafe_g2(&points),
             )?;
         }
         Ok(())
@@ -3358,6 +3361,21 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
 
     fn tau_g2(&self, index: u32) -> Result<C::G2Affine, CeremonyError> {
         Ok(binfile::g2_of::<C>(element(self.tau_g2, C::SG2, index)?)?)
+    }
+}
+
+/// The error for point `at + i` of Lagrange section `id`, where `i` is what a
+/// `first_unsafe` check returned.
+fn outside_subgroup(id: u32, at: usize, i: Option<usize>) -> Result<(), CeremonyError> {
+    match i {
+        None => Ok(()),
+        Some(i) => Err(CeremonyError::malformed(
+            id,
+            format!(
+                "Lagrange point {} is off the curve or outside the order-r subgroup",
+                at + i
+            ),
+        )),
     }
 }
 
@@ -3390,12 +3408,28 @@ pub fn write_hs<C: CeremonyCurve>(
     Ok(out)
 }
 
-/// [`write_hs`] handed to `emit` [`SECTION_CHUNK`] points at a time, in order.
+/// [`write_hs`] handed to `emit` [`SECTION_CHUNK`] points at a time, in order, each chunk
+/// checked on the curve and in the order-r subgroup first, as the four blocks
+/// [`LagrangeBlocks::read`] opens are.
 fn h_points<C: CeremonyCurve>(
     ptau: &PtauOf<C>,
     domain_size: usize,
     mut emit: impl FnMut(&[C::G1Affine]) -> Result<(), CeremonyError>,
 ) -> Result<(), CeremonyError> {
+    let mut done = 0;
+    let mut emit = |points: &[C::G1Affine]| {
+        if let Some(i) = C::first_unsafe_g1(points) {
+            return Err(CeremonyError::malformed(
+                ptau::S_LAGRANGE_TAU_G1,
+                format!(
+                    "H point {} is off the curve or outside the order-r subgroup",
+                    done + i
+                ),
+            ));
+        }
+        done += points.len();
+        emit(points)
+    };
     let sg1 = C::SG1;
     let two_adicity = <C::ScalarField as FftField>::TWO_ADICITY;
     if !domain_size.is_power_of_two() {

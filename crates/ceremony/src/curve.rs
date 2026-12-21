@@ -56,8 +56,8 @@ pub trait CeremonyCurve: Curve + Sized {
     const SWEEP_PROVES_SUBGROUP: bool;
 
     /// Whether setup's engines need every Lagrange base in the order-r subgroup, as GLV
-    /// ladders do, so that setup checks the blocks it opens and refuses a ptau that fails.
-    /// False on BN254, whose checks are as they were.
+    /// ladders do. Setup checks the blocks it opens on every curve and refuses a ptau that
+    /// fails; this says only whether the multiexps may then skip their own check.
     const CHECKS_SUBGROUP: bool = false;
 
     /// `batchApplyKey`, both phases.
