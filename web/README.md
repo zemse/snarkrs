@@ -5,7 +5,7 @@ proves each circuit on the GPU through `crates/wgpu` compiled to wasm, proves th
 circuit with snarkjs, makes each prover verify the other's proof, and shows the ratio.
 
     npm install
-    npm run wasm      # builds crates/web into static/pkg
+    npm run wasm      # builds crates/web into static/pkg, and its BLS12-381 package beside it
     npm run dev       # http://localhost:5173
 
 `npm run build` writes a fully static `build/` directory. There is no server side.
@@ -166,7 +166,8 @@ WebGPU needs a secure context: HTTPS in production, with `localhost` and `127.0.
 Feature-detect `navigator.gpu` **and** null-check the adapter: browsers with the property
 and a blocklisted driver can hand back null. Browser version or API presence alone does
 not establish proof compatibility. The current smoke covers desktop Floor Chrome 154,
-both work modes, not phones, Safari or production assets; see
+both work modes, not phones, Safari or production assets; BLS12-381 proving has also run
+in Safari 27.2 and on two iPhones. See
 [executed evidence and its provenance limits](../BACKENDS.md#evidence).
 
 `.wasm` must be served as `application/wasm` or `WebAssembly.instantiateStreaming` refuses it.
@@ -179,3 +180,5 @@ symptom is new page code calling an export the cached glue has never heard of. R
 instead would fix the next visitor and not that one: `immutable` means a reload does not even
 ask. `scripts/build-wasm.sh` stamps the hash into `src/lib/pkg-version.ts`, which is generated
 and gitignored, so building the page without building the prover fails rather than ships.
+The BLS12-381 package in `static/pkg/bls12381`, which the worker fetches only when a
+BLS12-381 key arrives, carries a hash of its own the same way.
