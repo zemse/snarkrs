@@ -297,6 +297,11 @@ trait FftGroup {
 
     /// Names this group in an error, in the spelling `snarkrs_msm::AccelError` uses.
     const OP: &'static str;
+    /// Whether a finished block is held to [`sums_to`]: on G1 only, where every point of
+    /// the curve is in the subgroup. G2's cofactor lets a ptau carry a point outside it,
+    /// on which a GLV ladder is not the scalar's multiple, so its outputs need not sum to
+    /// the first input.
+    const CHECKSUM: bool;
 
     fn pack(p: &Xyzz<Self::Raw>) -> Self::PackedPoint;
     fn unpack(p: &Self::PackedPoint) -> Xyzz<Self::Raw>;
@@ -312,6 +317,7 @@ impl FftGroup for FftG1 {
     type Cfg = snarkrs_field::g1::Config;
 
     const OP: &'static str = "G1";
+    const CHECKSUM: bool = true;
 
     fn pack(p: &Xyzz<RawFq>) -> PackedXyzzG1 {
         PackedXyzzG1 {
@@ -342,6 +348,7 @@ impl FftGroup for FftG2 {
     type Cfg = snarkrs_field::g2::Config;
 
     const OP: &'static str = "G2";
+    const CHECKSUM: bool = false;
 
     fn pack(p: &Xyzz<RawFq2>) -> PackedXyzzG2 {
         PackedXyzzG2 {
@@ -659,7 +666,7 @@ impl FftKernels {
                 fill::<G>(b, &*blocks[b.idx])?;
             }
             self.run_rounds::<G>(pair, &mut live, &tw, max_bits, &mut times)?;
-            match read_back_checked::<G>(&live, curve_b) {
+            match read_back_checked::<G>(&live, blocks, curve_b) {
                 Ok(points) => {
                     got = points;
                     break;
@@ -945,6 +952,7 @@ fn read_back<P: Packed + Default>(
 /// stopping at the first refusal. Nothing of the caller's is written here.
 fn read_back_checked<G: FftGroup>(
     live: &[Block],
+    blocks: &[&mut [Xyzz<G::Raw>]],
     curve_b: G::Raw,
 ) -> Result<Vec<Vec<G::PackedPoint>>, Attempt> {
     let mut out = Vec::with_capacity(live.len());
@@ -956,6 +964,15 @@ fn read_back_checked<G: FftGroup>(
         let log = read_back::<G::PackedPoint>(&b.stream, &b.log)?;
         probe::<G>(b, &log, curve_b)?;
         scan::<G>(b, &got, curve_b)?;
+        if G::CHECKSUM && !sums_to::<G>(&got, &blocks[b.idx][0]) {
+            return Err(Attempt::Refused(check::wrong(
+                GROUP_IFFT,
+                format!(
+                    "the outputs of a {}-point block do not sum to its first input",
+                    b.n
+                ),
+            )));
+        }
         out.push(got);
     }
     Ok(out)
@@ -1032,6 +1049,31 @@ fn scan<G: FftGroup>(b: &Block, got: &[G::PackedPoint], curve_b: G::Raw) -> Resu
         )));
     }
     Ok(())
+}
+
+/// Whether a finished block `got`, `(1/n) sum_k a_k w^(-jk)` for each `j` in some order,
+/// sums to the block's first input `a_0`, as it does since `sum_j w^(-jk)` is `n` at
+/// `k = 0` and zero elsewhere. `n` additions on the host that see every output, where
+/// [`probe`] sees one thread a pass and [`scan`] passes an identity or an earlier pass's
+/// point: either moves the sum. After [`scan`], so every point is on the curve.
+fn sums_to<G: FftGroup>(got: &[G::PackedPoint], first: &Xyzz<G::Raw>) -> bool {
+    let sum = got
+        .par_iter()
+        .fold(
+            || Xyzz::<G::Raw>::ZERO,
+            |mut acc, p| {
+                acc.add_assign(&G::unpack(p));
+                acc
+            },
+        )
+        .reduce(
+            || Xyzz::<G::Raw>::ZERO,
+            |mut a, b| {
+                a.add_assign(&b);
+                a
+            },
+        );
+    check::same_point(&sum, first)
 }
 
 /// Refuses a block length the transform has no subgroup for, before anything touches the
@@ -1407,6 +1449,34 @@ mod tests {
     fn pool_g2(seed: u64) -> Vec<Xyzz<RawFq2>> {
         let mut rng = Lcg(seed);
         (0..3).map(|_| scaled_g2(rng.fr(), rng.word())).collect()
+    }
+
+    /// The textbook inverse transform sums to its first input, the identity among the
+    /// inputs; an output left as the identity, or as another output, does not.
+    #[test]
+    fn a_wrong_fft_output_is_off_the_checksum() {
+        let mut a: Vec<Xyzz<RawFq>> = (0..64u64)
+            .map(|i| scaled_g1(Fr::from(5 * i + 2), i))
+            .collect();
+        a[1] = Xyzz::ZERO;
+        let pack = |p: &G1Affine| match p.infinity {
+            true => FftG1::pack(&Xyzz::ZERO),
+            false => FftG1::pack(&Xyzz {
+                x: RawFq::from_fq(&p.x),
+                y: RawFq::from_fq(&p.y),
+                zz: RawFq::ONE,
+                zzz: RawFq::ONE,
+            }),
+        };
+        let out = dft_ref::<snarkrs_field::g1::Config>(&a, true);
+        let mut got: Vec<PackedXyzzG1> = out.iter().map(pack).collect();
+        assert!(sums_to::<FftG1>(&got, &a[0]));
+        got[2] = FftG1::pack(&Xyzz::ZERO);
+        assert!(!sums_to::<FftG1>(&got, &a[0]));
+        got[2] = got[3];
+        assert!(!sums_to::<FftG1>(&got, &a[0]));
+        let none = vec![FftG1::pack(&Xyzz::ZERO); 8];
+        assert!(sums_to::<FftG1>(&none, &Xyzz::ZERO));
     }
 
     /// The comparison the byte-identity claim rests on: affine, which is canonical, and

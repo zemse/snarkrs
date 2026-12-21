@@ -544,7 +544,8 @@ impl BlsMetalCeremony {
     /// dispatch for a run of windows, a command buffer a dispatch, the sum so far in the
     /// pass's output between two and the tables in one of [`Kernels::tabs`]. The scaled
     /// pass runs its two products one after the other, `s lo` first. A pass is an attempt:
-    /// the top dispatch of a product reads the pass's input alone.
+    /// the top dispatch of a product reads the pass's input alone. The readback is held to
+    /// [`sums_to`], and the transform run once more from `points` when it fails.
     fn lagrange_with<G: CerGroup>(
         &self,
         points: &[ark_ec::short_weierstrass::Affine<G>],
@@ -571,81 +572,110 @@ impl BlsMetalCeremony {
             crate::alloc::shared(&self.device, xbytes)?,
             crate::alloc::shared(&self.device, xbytes)?,
         ];
-        {
-            // SAFETY: room for `n` packed points, and nothing is encoded against it yet.
-            let dst = unsafe {
-                core::slice::from_raw_parts_mut(bufs[0].contents().as_ptr() as *mut G::X, n)
-            };
-            let log = bits;
-            dst.par_iter_mut().enumerate().for_each(|(i, d)| {
-                let j = (i as u32).reverse_bits() >> (32 - log);
-                let p = &points[j as usize];
-                *d = if p.infinity {
-                    G::pack_x(&Xyzz::ZERO)
-                } else {
-                    let [x, y] = G::raw_xy(p);
-                    G::pack_x(&Xyzz::from_affine(x, y))
-                };
-            });
-        }
         let butterflies = n / 2;
         let wide = wide.clamp(1, butterflies);
         let tab = match cuts::<G>(wide, per).len() {
             1 => None,
             _ => Some(self.table::<G>(k, wide)?),
         };
-        let ran = (1..=bits).try_for_each(|e| {
-            let (src, dst) = (&bufs[(e as usize - 1) % 2], &bufs[e as usize % 2]);
-            let half = 1usize << (e - 1);
-            let scaled = e == bits;
-            // A scaled butterfly is two products: `s lo` first, then `w hi` onto it.
-            let sides: &[u32] = if scaled { &[1, 0] } else { &[0] };
-            autoreleasepool(|_| {
-                crate::cb::with_retry(&self.queue, |queue| {
-                    let mut sub = Submit::new(queue, &k.seal);
-                    let mut first = 0;
-                    while first < butterflies {
-                        let len = wide.min(butterflies - first);
-                        for &side in sides {
-                            // The first pass multiplies nothing: one dispatch writes it.
-                            let whole = [(G::WINDOWS, 0)];
-                            let runs = match e {
-                                1 if !scaled => whole.to_vec(),
-                                _ => cuts::<G>(len, per),
-                            };
-                            for (hi, lo) in runs {
-                                let enc = sub.enc("bls ceremony group fft pass");
-                                enc.setComputePipelineState(&k.pass[G::INDEX]);
-                                mtl::set_buffer(&enc, 0, src, 0);
-                                mtl::set_buffer(&enc, 1, &ks, 0);
-                                mtl::set_buffer(&enc, 2, dst, 0);
-                                let p = CerParams {
-                                    n: len as u32,
-                                    first: first as u32,
-                                    span: half as u32,
-                                    tw_off: offsets[e as usize - 1] as u32,
-                                    scaled: u32::from(scaled),
-                                    hi: hi as u32,
-                                    lo: lo as u32,
-                                    side,
+        // One attempt at the transform from `points`: the input packed, the passes, and the
+        // last pass's output read back and held to the transform's checksum.
+        let run = || {
+            {
+                // SAFETY: room for `n` packed points, and nothing is encoded against it yet.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(bufs[0].contents().as_ptr() as *mut G::X, n)
+                };
+                let log = bits;
+                dst.par_iter_mut().enumerate().for_each(|(i, d)| {
+                    let j = (i as u32).reverse_bits() >> (32 - log);
+                    let p = &points[j as usize];
+                    *d = if p.infinity {
+                        G::pack_x(&Xyzz::ZERO)
+                    } else {
+                        let [x, y] = G::raw_xy(p);
+                        G::pack_x(&Xyzz::from_affine(x, y))
+                    };
+                });
+            }
+            (1..=bits).try_for_each(|e| {
+                let (src, dst) = (&bufs[(e as usize - 1) % 2], &bufs[e as usize % 2]);
+                let half = 1usize << (e - 1);
+                let scaled = e == bits;
+                // A scaled butterfly is two products: `s lo` first, then `w hi` onto it.
+                let sides: &[u32] = if scaled { &[1, 0] } else { &[0] };
+                autoreleasepool(|_| {
+                    crate::cb::with_retry(&self.queue, |queue| {
+                        let mut sub = Submit::new(queue, &k.seal);
+                        let mut first = 0;
+                        while first < butterflies {
+                            let len = wide.min(butterflies - first);
+                            for &side in sides {
+                                // The first pass multiplies nothing: one dispatch writes it.
+                                let whole = [(G::WINDOWS, 0)];
+                                let runs = match e {
+                                    1 if !scaled => whole.to_vec(),
+                                    _ => cuts::<G>(len, per),
                                 };
-                                set_params(&enc, 3, &p);
-                                mtl::set_buffer(&enc, 4, &k.consts, 0);
-                                mtl::set_buffer(&enc, 5, tab.as_ref().unwrap_or(dst), 0);
-                                crate::enc::dispatch_1d(&enc, &k.pass[G::INDEX], len, 64);
-                                sub.cut();
+                                for (hi, lo) in runs {
+                                    let enc = sub.enc("bls ceremony group fft pass");
+                                    enc.setComputePipelineState(&k.pass[G::INDEX]);
+                                    mtl::set_buffer(&enc, 0, src, 0);
+                                    mtl::set_buffer(&enc, 1, &ks, 0);
+                                    mtl::set_buffer(&enc, 2, dst, 0);
+                                    let p = CerParams {
+                                        n: len as u32,
+                                        first: first as u32,
+                                        span: half as u32,
+                                        tw_off: offsets[e as usize - 1] as u32,
+                                        scaled: u32::from(scaled),
+                                        hi: hi as u32,
+                                        lo: lo as u32,
+                                        side,
+                                    };
+                                    set_params(&enc, 3, &p);
+                                    mtl::set_buffer(&enc, 4, &k.consts, 0);
+                                    mtl::set_buffer(&enc, 5, tab.as_ref().unwrap_or(dst), 0);
+                                    crate::enc::dispatch_1d(&enc, &k.pass[G::INDEX], len, 64);
+                                    sub.cut();
+                                }
                             }
+                            first += len;
                         }
-                        first += len;
-                    }
-                    sub.finish()
+                        sub.finish()
+                    })
                 })
-            })
-        });
+            })?;
+            let last = &bufs[bits as usize % 2];
+            let size = core::mem::size_of::<G::X>();
+            crate::cb::stored(last);
+            crate::cb::stored_zero(last, size, size);
+            // SAFETY: `n` points written by the last completed pass.
+            let got =
+                unsafe { core::slice::from_raw_parts(last.contents().as_ptr() as *const G::X, n) };
+            let raw: Vec<Xyzz<G::F>> = got.par_iter().map(G::unpack_x).collect();
+            let lost = !sums_to::<G>(&raw, &points[0]);
+            Ok::<_, ProveError>((raw, lost))
+        };
+        // A readback off the checksum is run once more.
+        let ran = match run() {
+            Ok((_, true)) => run(),
+            r => r,
+        };
         if let Some(tab) = tab {
             k.tabs[G::INDEX].lock().expect("no panic").push(tab);
         }
-        ran?;
+        let raw = match ran? {
+            (_, true) => {
+                return Err(ProveError::Device {
+                    backend: NAME,
+                    reason: "ceremony group fft readback: the outputs do not sum to the \
+                             first input"
+                        .into(),
+                })
+            }
+            (raw, false) => raw,
+        };
         if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
             eprintln!(
                 "[bls-metal ceremony] group fft 2^{bits} of {} bytes a point in {:.1} ms",
@@ -653,11 +683,6 @@ impl BlsMetalCeremony {
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
-        let last = &bufs[bits as usize % 2];
-        // SAFETY: `n` points written by the last completed pass.
-        let got =
-            unsafe { core::slice::from_raw_parts(last.contents().as_ptr() as *const G::X, n) };
-        let raw: Vec<Xyzz<G::F>> = got.par_iter().map(G::unpack_x).collect();
         Ok(to_affine::<G>(&raw))
     }
 
@@ -924,6 +949,30 @@ fn fill<T: Sync, P: Send>(buf: &Buffer, items: &[T], pack: impl Fn(&T) -> P + Sy
     dst.par_iter_mut()
         .zip(items.par_iter())
         .for_each(|(d, s)| *d = pack(s));
+}
+
+/// Whether a group FFT block's outputs `out`, `(1/n) sum_k P_k w^(-jk)` for each `j`, sum
+/// to its first input `P_0`, as they do since `sum_j w^(-jk)` is `n` at `k = 0` and zero
+/// elsewhere. `n` additions on the host that see every output: an output the device left
+/// as the identity, or as an earlier pass's point, or with a wrong word, moves the sum.
+fn sums_to<G: CerGroup>(out: &[Xyzz<G::F>], first: &ark_ec::short_weierstrass::Affine<G>) -> bool {
+    let sum = out
+        .par_iter()
+        .fold(
+            || Xyzz::<G::F>::ZERO,
+            |mut acc, p| {
+                acc.add_assign(p);
+                acc
+            },
+        )
+        .reduce(
+            || Xyzz::<G::F>::ZERO,
+            |mut a, b| {
+                a.add_assign(&b);
+                a
+            },
+        );
+    to_affine::<G>(&[sum])[0] == *first
 }
 
 /// A piece's three buffers, one piece's after another's.
@@ -1520,6 +1569,35 @@ mod tests {
             .map(|(p, k)| (G2Projective::from(*p) * k).into_affine())
             .collect();
         assert_eq!(got, want);
+    }
+
+    /// A transformed block read back with a wrong word, or with an output left as zeroed
+    /// scratch, is run once more to the CPU's answer, and refused when every readback is.
+    #[test]
+    fn a_wrong_fft_readback_is_run_again() {
+        use crate::cb::inject::{self, Fault};
+        fn check<P: CerGroup>(e: &BlsMetalCeremony, bits: u32) {
+            let p = points::<P>(1 << bits);
+            let want = snarkrs_ceremony::bls::lagrange_evaluations(&p).unwrap();
+            for fault in [Fault::WrongStore, Fault::ZeroStore] {
+                inject::arm_with(Some((0, fault)), false);
+                let got = e.lagrange(&p);
+                assert!(inject::fired(), "{fault:?} never fired");
+                assert_eq!(got.unwrap(), want, "2^{bits} {fault:?}");
+                inject::arm_with(Some((0, fault)), true);
+                let got = e.lagrange(&p);
+                inject::arm(None);
+                assert!(
+                    matches!(got, Err(ProveError::Device { .. })),
+                    "2^{bits} {fault:?}: {got:?}"
+                );
+                assert_eq!(e.lagrange(&p).unwrap(), want, "2^{bits} after {fault:?}");
+            }
+        }
+        let Some(e) = engine() else { return };
+        check::<g1::Config>(&e, 3);
+        check::<g1::Config>(&e, 9);
+        check::<g2::Config>(&e, 4);
     }
 
     /// A readback left as zeroed scratch loses every product of a point and a nonzero

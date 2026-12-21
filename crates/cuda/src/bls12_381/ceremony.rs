@@ -379,7 +379,16 @@ impl BlsCudaCeremony {
             .collect();
         let input = P::pack(points);
         let out = self
-            .on_device(|| self.lagrange_run::<P>(fns, n, &input, &tw, domain.size_inv()))
+            .on_device(|| {
+                let out = self.lagrange_run::<P>(fns, n, &input, &tw, domain.size_inv())?;
+                match sums_to(&out, &points[0]) {
+                    true => Ok(out),
+                    false => Err(super::msm::wrong(
+                        "group FFT block",
+                        "the outputs do not sum to the first input",
+                    )),
+                }
+            })
             .map_err(|e| accel(op, e))?;
         let tl = &self.tally;
         tl.fft_calls.fetch_add(1, Ordering::Relaxed);
@@ -606,6 +615,19 @@ fn read_affine<P: CeremonyGroup>(
     Ok(affine)
 }
 
+/// Whether a group FFT block's outputs `out`, `(1/n) sum_k P_k w^(-jk)` for each `j`, sum
+/// to its first input `P_0`, as they do for points of the subgroup since `sum_j w^(-jk)`
+/// is `n` at `k = 0` and zero elsewhere. `n` additions on the host that see every output:
+/// an output the device left as the identity, or as an earlier pass's point, moves the
+/// sum, where the curve check passes both.
+fn sums_to<P: CeremonyGroup>(out: &[Affine<P>], first: &Affine<P>) -> bool {
+    let sum = out
+        .par_iter()
+        .fold(Projective::<P>::default, |acc, p| acc + p)
+        .reduce(Projective::<P>::default, |a, b| a + b);
+    sum == Projective::<P>::from(*first)
+}
+
 fn unimplemented_g2() -> AccelError {
     AccelError::Unimplemented {
         backend: NAME,
@@ -770,6 +792,34 @@ mod tests {
         }
         a.iter_mut().for_each(|x| *x = model_mul(*x, &s));
         Projective::normalize_batch(&a)
+    }
+
+    /// The CPU's transform sums to its first input, the identity among the inputs and
+    /// outputs; an output left as the identity, or as another output, does not.
+    #[test]
+    fn a_wrong_fft_output_is_off_the_checksum() {
+        fn check<P: CeremonyGroup + snarkrs_msm::bls12_381::BlsAccelGroup>(bits: u32) {
+            let g = Projective::<P>::generator();
+            let mut v: Vec<Projective<P>> = (0..1usize << bits)
+                .map(|i| g * Fr::from(5 * i as u64 + 2))
+                .collect();
+            v[1] = Projective::zero();
+            let x = Projective::normalize_batch(&v);
+            let mut out = snarkrs_ceremony::bls::lagrange_evaluations(&x).unwrap();
+            assert!(sums_to(&out, &x[0]), "bits={bits}");
+            let kept = out[2];
+            out[2] = Affine::<P>::identity();
+            assert!(!sums_to(&out, &x[0]), "bits={bits} identity");
+            out[2] = out[3];
+            assert!(!sums_to(&out, &x[0]), "bits={bits} repeat");
+            out[2] = kept;
+            let none = vec![Affine::<P>::identity(); 1 << bits];
+            assert!(sums_to(&none, &none[0]), "bits={bits} all identity");
+        }
+        for bits in [2, 5, 8] {
+            check::<g1::Config>(bits);
+        }
+        check::<g2::Config>(4);
     }
 
     #[test]
