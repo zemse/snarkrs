@@ -78,6 +78,22 @@ fn grouped_witness_faults_are_retried_to_the_cpu_result() {
     faults_are_retried(BlsMetalBackend::new, "js_2x2_d16");
 }
 
+/// The same with every accumulation cut in time, five entries of a slice a dispatch and
+/// the open runs in their state slots between two, which a circuit this small is not on
+/// its own: a retry runs over the state a stopped attempt left.
+#[test]
+fn cut_accumulation_faults_are_retried_to_the_cpu_result() {
+    struct Unforce;
+    impl Drop for Unforce {
+        fn drop(&mut self) {
+            super::msm::force_dispatches(None);
+        }
+    }
+    let _unforce = Unforce;
+    super::msm::force_dispatches(Some((usize::MAX, 5)));
+    faults_are_retried(BlsMetalBackend::new, "js_2x2_d16");
+}
+
 fn faults_are_retried(backend: fn() -> Result<BlsMetalBackend, ProveError>, name: &str) {
     let Some((pk, w)) = load(name) else {
         return;

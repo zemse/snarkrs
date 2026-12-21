@@ -608,7 +608,7 @@ impl BlsMetalCircuit {
             });
             match grouped {
                 Some(groups) => {
-                    let plan = Plan::new(groups, 0, c.bits);
+                    let plan = Plan::new(groups, 0, c.bits).over(3);
                     let mut sets = vec![(Group::G1, 3)];
                     if gpu_g2 && gen_g2 < c.general {
                         sets.push((Group::G2, 1));
@@ -638,7 +638,10 @@ impl BlsMetalCircuit {
                             if n == 0 {
                                 return Ok(None);
                             }
-                            let p = Plan::new(0, n, bits);
+                            let p = match set.0 {
+                                Group::G1 => Plan::new(0, n, bits).over(set.1),
+                                Group::G2 => Plan::new(0, n, bits),
+                            };
                             Ok(Some((p, PlanScratch::take(pool, &p, &[set])?)))
                         };
                     Mode::Plain {
@@ -953,7 +956,7 @@ impl BlsMetalCircuit {
     fn h_plan(&self) -> Result<(Plan, PlanScratch), ProveError> {
         let plan = match self.work {
             Work::Constant => Plan::constant(self.h_len()),
-            Work::Variable => Plan::new(self.h_len(), 0, 255),
+            Work::Variable => Plan::new(self.h_len(), 0, 255).over(1),
         };
         if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
             eprintln!("[bls-metal] h {plan:?}");

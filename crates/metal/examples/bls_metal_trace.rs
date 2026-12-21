@@ -309,7 +309,7 @@ mod trace {
                 3 * groups,
                 mib(3 * groups * G1_AFF)
             );
-            let plan = Plan::new(groups, 0, bits);
+            let plan = Plan::new(groups, 0, bits).over(3);
             plan_counts(
                 "witness plan over the groups",
                 &plan,
@@ -318,14 +318,14 @@ mod trace {
             );
         } else {
             let scalars: Vec<Fr> = general.iter().map(|&i| w[i]).collect();
-            let plan = Plan::new(0, general.len(), bits);
+            let plan = Plan::new(0, general.len(), bits).over(2);
             plan_counts(
                 "A and B1 plan",
                 &plan,
                 &scalars,
                 &[("A, B1 in G1", 2, false)],
             );
-            let plan = Plan::new(0, general.len() - general_pub, bits_priv);
+            let plan = Plan::new(0, general.len() - general_pub, bits_priv).over(1);
             plan_counts(
                 "L plan",
                 &plan,
@@ -343,7 +343,7 @@ mod trace {
         );
 
         println!("segment 5  H MSM on the device");
-        let plan = Plan::new(h.len(), 0, 255);
+        let plan = Plan::new(h.len(), 0, 255).over(1);
         plan_counts("H plan, dense", &plan, h, &[("H in G1", 1, false)]);
 
         println!(

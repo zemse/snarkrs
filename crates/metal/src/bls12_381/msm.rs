@@ -23,8 +23,9 @@
 //!   are merged by a threadgroup each (`bls_msm_merge_fat_*`), 42 ms to 3 on js_16x16_d32.
 //! - **Command buffers.** The accumulation is split across command buffers of at most
 //!   [`SPLIT_BUDGET`] mixed additions, about 10 ms on the M2 Max, so macOS can preempt
-//!   between them (BN254's interactivity kills); every buffer is sealed. Its dispatches are
-//!   equal pieces of at most [`PIECE`] entries, the slices the device runs at once.
+//!   between them (BN254's interactivity kills); every buffer is sealed. A long one is cut
+//!   in time: a dispatch runs a few entries of every slice of the plan (see
+//!   [`dispatches`]).
 
 use std::sync::Mutex;
 
@@ -77,12 +78,23 @@ const G2_WEIGHT: usize = 8;
 const G2_PIECE: usize = 4;
 /// Mixed additions one command buffer may hold.
 pub(crate) const SPLIT_BUDGET: usize = 1 << 20;
-/// Most entries one dispatch of the accumulation takes: 12,288 slices of 64. The M2 Max
-/// runs about 13,000 of those threads at once and the rest after them: 12,800 slices of H's
-/// mixed additions take 5.7 ms and 13,312 take 8.3, 25,600 take 11.2 and 26,624 take 13.5.
-/// By entries, as shorter slices lose by a cut at 12,288 threads (0.4 of 11.8 ms on
-/// js_1x1_d8's slices of 8, 1.1 of 54.4 on js_8x8_d32's witness slices of 32).
-const PIECE: usize = 12_288 * SLICE_LEN;
+/// Entries of a slice one dispatch of a long accumulation runs, at least and at most. The
+/// M2 Max runs about 13,000 threads of whole slices at once and the rest after them, 146 M
+/// mixed additions a second however the slices are cut into pieces of that width (H at
+/// 2^18: 34.2 ms in 6 pieces of 64, in 5 of 77, 4 of 128 or 3 of 192), where every thread
+/// of the plan in one dispatch of chains this short runs 166 to 176 M/s (31.1 ms at 32
+/// entries, 30.0 at 16, 28.3 at 8, as slices of those lengths). `G16_BLS_METAL_CUT` forces
+/// the length.
+const CUT_MIN: usize = 8;
+const CUT_MAX: usize = 16;
+/// Threads a cut accumulation aims for at least, three times what the M2 Max runs at once;
+/// below it slices shorten ([`Plan::over`]). Every dispatch of one ends with the threads
+/// past the last full 13,000, which take a chain's time however few they are: the grouped
+/// witness's 27,000 slices of 64 at 2^18 are 13.8 ms of accumulation and 2.3 of merge cut
+/// in time where its 54,000 of 32 are 11.2 and 3.4 and 108,000 of 16 are 10.5 and 2.5,
+/// while H's 77,824 of 64 are 32.0 and 2.6 against 31.8 and 4.4 at 32 and 30.3 and 7.1 at
+/// 16: past three times, the merge's spills cost what the wider dispatch saves.
+const WIDE: usize = 3 * 12_288;
 /// Sentinel of an empty spill slot, `BLS_NO_ROW`.
 #[cfg(test)]
 const NO_ROW: u32 = u32::MAX;
@@ -109,7 +121,10 @@ pub(crate) struct MsmParams {
     n_acc: u32,
     base_stride: u32,
     dummy_rows: u32,
-    pad: [u32; 3],
+    /// The entries of every slice an accumulation dispatch runs, from the slice's first.
+    cut_lo: u32,
+    cut_hi: u32,
+    pad: u32,
 }
 const _: () = assert!(core::mem::size_of::<MsmParams>() == 80);
 
@@ -202,6 +217,23 @@ impl Plan {
         }
     }
 
+    /// The plan as `accs` accumulations in G1 run it at once (A, B-in-G1 and L over the
+    /// grouped witness are three): slices halve, down to [`CUT_MAX`], while an accumulation
+    /// that is cut in time (see [`dispatches`]) would be under [`WIDE`] threads. Constant
+    /// work keeps its slices.
+    pub fn over(mut self, accs: usize) -> Self {
+        let m = self.n_points();
+        while self.dummy_rows == 0
+            && self.slice_len > CUT_MAX
+            && accs * self.n_windows * self.slices < WIDE
+            && accs * self.n_windows * self.slices * self.slice_len > SPLIT_BUDGET
+        {
+            self.slice_len /= 2;
+            self.slices = m.div_ceil(self.slice_len).max(1);
+        }
+        self
+    }
+
     /// Reduction threadgroups (SIMD groups) a window of one accumulation takes.
     pub(crate) fn reduce_groups_for(&self, _: Group) -> usize {
         self.n_buckets.div_ceil(SIMD * self.reduce_len)
@@ -282,6 +314,65 @@ impl Group {
             Group::G2 => core::mem::size_of::<PackedG2Xyzz>(),
         }
     }
+
+    /// An addition in G1 ones, for the command buffer budget.
+    fn weight(self) -> usize {
+        match self {
+            Group::G1 => 1,
+            Group::G2 => G2_WEIGHT,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own `(threads a dispatch, entries of a slice a dispatch)` for every
+    /// accumulation this thread plans and encodes, in place of [`dispatches`]' choice.
+    static FORCED: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets this thread's forced dispatch shape, `None` for [`dispatches`]' own.
+#[cfg(test)]
+pub(crate) fn force_dispatches(shape: Option<(usize, usize)>) {
+    FORCED.set(shape);
+}
+
+/// How an accumulation over `threads` slices of `plan` goes out, as `(threads a dispatch,
+/// entries of a slice a dispatch)`; `weight` is an entry's cost in half mixed additions.
+/// One that fits a buffer's budget is one dispatch of whole slices. A longer one is cut in
+/// time and not in width: every dispatch runs the next [`CUT_MIN`] to [`CUT_MAX`] entries
+/// of every slice, as many as the budget holds, a thread's open run kept in its state slot
+/// between two, and only a plan too wide for the budget at `CUT_MIN` goes in equal pieces
+/// of its slices as well. Constant work is not cut in time: its dispatches are equal
+/// pieces of whole slices, as many as the budget holds.
+fn dispatches(plan: &Plan, group: Group, weight: usize, threads: usize) -> (usize, usize) {
+    let budget = match group {
+        Group::G1 => SPLIT_BUDGET,
+        Group::G2 => G2_PIECE * SPLIT_BUDGET,
+    };
+    // Entries a dispatch may hold.
+    let fit = 2 * budget / weight;
+    let len = plan.slice_len;
+    let equal = |fit: usize| threads.div_ceil(threads.div_ceil(fit.max(1)).max(1)).max(1);
+    if plan.dummy_rows > 0 {
+        return (equal(fit / len), len);
+    }
+    #[cfg(test)]
+    if let Some((each, cut)) = FORCED.get() {
+        return (each.clamp(1, threads.max(1)), cut.clamp(1, len));
+    }
+    if threads * len <= fit {
+        return (threads.max(1), len);
+    }
+    let cut = std::env::var("G16_BLS_METAL_CUT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&l| l > 0)
+        .unwrap_or((fit / threads).clamp(CUT_MIN, CUT_MAX))
+        .min(len);
+    // Equal cuts, the last no shorter than the rest by more than one.
+    let cut = len.div_ceil(len.div_ceil(cut));
+    (equal(fit / cut), cut)
 }
 
 /// One group's accumulation, merge, reduction and ones-sum pipelines.
@@ -530,6 +621,9 @@ struct SetScratch {
     /// The constant-work fold's other side, points and rows: its levels ping-pong between
     /// these and the spill slots.
     fold: Option<(Buffer, Buffer)>,
+    /// A slot a slice for the open run's sum and row between two dispatches of an
+    /// accumulation cut in time (see [`dispatches`]); `None` when none of the set's is.
+    state: Option<(Buffer, Buffer)>,
 }
 
 /// One plan's device scratch: its counting sort, and one [`SetScratch`] per set of
@@ -565,6 +659,8 @@ impl PlanScratch {
                 .iter()
                 .map(|&(group, n)| {
                     let xyzz = group.xyzz();
+                    // At a full addition's weight, the heavier of the two a set may have.
+                    let (_, cut) = dispatches(plan, group, 3 * group.weight(), n * spills);
                     Ok(SetScratch {
                         group,
                         n,
@@ -582,6 +678,14 @@ impl PlanScratch {
                         fold: fold
                             .map(|f| -> Result<_, ProveError> {
                                 Ok((pool.take(b(&[n, f, xyzz])?)?, pool.take(b(&[n, f, 4])?)?))
+                            })
+                            .transpose()?,
+                        state: (cut < plan.slice_len)
+                            .then(|| -> Result<_, ProveError> {
+                                Ok((
+                                    pool.take(b(&[n, spills, xyzz])?)?,
+                                    pool.take(b(&[n, spills, 4])?)?,
+                                ))
                             })
                             .transpose()?,
                     })
@@ -611,6 +715,7 @@ impl PlanScratch {
                     ]
                     .into_iter()
                     .chain(k.fold.into_iter().flat_map(|(p, r)| [p, r]))
+                    .chain(k.state.into_iter().flat_map(|(p, r)| [p, r]))
                 })),
         );
     }
@@ -736,10 +841,7 @@ pub(crate) fn encode_plan(
         let gp = pipes.group(b.group);
         // In half mixed additions: a full addition is about 1.5 mixed ones, and so is a
         // complete one.
-        let weight = match b.group {
-            Group::G1 => 1,
-            Group::G2 => G2_WEIGHT,
-        } * if b.xyzz || constant { 3 } else { 2 };
+        let weight = b.group.weight() * if b.xyzz || constant { 3 } else { 2 };
         let segmented = if constant {
             assert!(!b.xyzz, "a constant-work plan over pre-summed bases");
             &gp.segmented_constant
@@ -760,41 +862,50 @@ pub(crate) fn encode_plan(
         set_params(&enc, 1, &p);
         crate::enc::dispatch_1d(&enc, &gp.clear, all_rows, 256);
 
-        // The accumulation, in equal pieces of at most a buffer's budget of slices. A piece
-        // the open buffer has no room for starts the next: one cut to the room left is a
-        // short dispatch that still takes a slice's whole chain.
+        // The accumulation: every slice's next few entries a dispatch, or whole slices in
+        // equal pieces (see `dispatches`). A dispatch the open buffer has no room for
+        // starts the next.
         let total = set.n * plan.n_windows * plan.slices;
-        let budget = match b.group {
-            Group::G1 => SPLIT_BUDGET,
-            Group::G2 => G2_PIECE * SPLIT_BUDGET,
+        let (each, cut) = dispatches(plan, b.group, weight, total);
+        // Read only past a slice's first cut: an accumulation in one dispatch has none.
+        debug_assert!(cut == plan.slice_len || k.state.is_some());
+        let (state_pts, state_rows) = match &k.state {
+            Some((pts, rows)) => (pts, rows),
+            None => (&k.spill_pts, &k.spill_rows),
         };
-        let fit = ((2 * budget / weight).min(PIECE) / plan.slice_len).max(1);
-        let each = total.div_ceil(total.div_ceil(fit).max(1));
         let mut first = 0;
         while first < total {
             let n = each.min(total - first);
-            sub.charge(weight * n * plan.slice_len / 2);
-            let enc = sub.enc("bls msm accumulate");
             p.seg_first = first as u32;
-            enc.setComputePipelineState(segmented);
-            if constant {
-                // Reads no cursor: the region is full and the slice bounds follow `n`.
-                mtl::set_buffer(&enc, 0, &scratch.entries, 0);
-                mtl::set_buffer(&enc, 1, b.buf, 0);
-                mtl::set_buffer(&enc, 2, &k.buckets, 0);
-                mtl::set_buffer(&enc, 3, &k.spill_pts, 0);
-                mtl::set_buffer(&enc, 4, &k.spill_rows, 0);
-                set_params(&enc, 5, &p);
-            } else {
-                mtl::set_buffer(&enc, 0, &scratch.entries, 0);
-                mtl::set_buffer(&enc, 1, b.buf, 0);
-                mtl::set_buffer(&enc, 2, &scratch.cursor, 0);
-                mtl::set_buffer(&enc, 3, &k.buckets, 0);
-                mtl::set_buffer(&enc, 4, &k.spill_pts, 0);
-                mtl::set_buffer(&enc, 5, &k.spill_rows, 0);
-                set_params(&enc, 6, &p);
+            let mut lo = 0;
+            while lo < plan.slice_len {
+                let hi = (lo + cut).min(plan.slice_len);
+                (p.cut_lo, p.cut_hi) = (lo as u32, hi as u32);
+                sub.charge(weight * n * (hi - lo) / 2);
+                let enc = sub.enc("bls msm accumulate");
+                enc.setComputePipelineState(segmented);
+                if constant {
+                    // Reads no cursor: the region is full and the slice bounds follow `n`.
+                    mtl::set_buffer(&enc, 0, &scratch.entries, 0);
+                    mtl::set_buffer(&enc, 1, b.buf, 0);
+                    mtl::set_buffer(&enc, 2, &k.buckets, 0);
+                    mtl::set_buffer(&enc, 3, &k.spill_pts, 0);
+                    mtl::set_buffer(&enc, 4, &k.spill_rows, 0);
+                    set_params(&enc, 5, &p);
+                } else {
+                    mtl::set_buffer(&enc, 0, &scratch.entries, 0);
+                    mtl::set_buffer(&enc, 1, b.buf, 0);
+                    mtl::set_buffer(&enc, 2, &scratch.cursor, 0);
+                    mtl::set_buffer(&enc, 3, &k.buckets, 0);
+                    mtl::set_buffer(&enc, 4, &k.spill_pts, 0);
+                    mtl::set_buffer(&enc, 5, &k.spill_rows, 0);
+                    mtl::set_buffer(&enc, 6, state_pts, 0);
+                    mtl::set_buffer(&enc, 7, state_rows, 0);
+                    set_params(&enc, 8, &p);
+                }
+                crate::enc::dispatch_1d(&enc, segmented, n, 64);
+                lo = hi;
             }
-            crate::enc::dispatch_1d(&enc, segmented, n, 64);
             first += n;
         }
         p.seg_first = 0;
@@ -1401,6 +1512,228 @@ mod tests {
             );
         }
         assert_eq!(NO_ROW, u32::MAX);
+    }
+
+    /// An accumulation cut in time against the CPU's sums, in both groups and over XYZZ
+    /// bases: 1, 2 and 3,000 points in slices of the plan's own length and of 64, whole
+    /// (what a plan this small gets), cut at every entry, at 3, 5, 13 and 16, and in pieces
+    /// of 7 and 100 threads as well. The bases hold the identity, a point beside itself and
+    /// beside its negative, so with one value for every scalar a run adds a point to
+    /// itself and back to the identity, across a cut when the cut is at every entry.
+    #[test]
+    fn an_accumulation_cut_in_time_is_the_cpus_sum() {
+        use ark_std::UniformRand;
+        use snarkrs_field::bls12_381::Fr;
+        use snarkrs_field::{CurveGroup, PrimeGroup};
+        use snarkrs_gpu_layout::bls12_381::emit::{Dialect, Options};
+        use snarkrs_gpu_layout::bls12_381::PackedScalar;
+
+        struct Unforce;
+        impl Drop for Unforce {
+            fn drop(&mut self) {
+                force_dispatches(None);
+            }
+        }
+        let _unforce = Unforce;
+        let Some(device) = mtl::system_default() else {
+            return;
+        };
+        let library = mtl::library(
+            &device,
+            &super::super::source(&Options::default_for(Dialect::Msl), true),
+        )
+        .expect("BLS library");
+        let pipes = MsmPipes::new(&device, &library, true).unwrap();
+        let seal = Seal::new(&device, &library).unwrap();
+        let queue = crate::cb::Queue::new(&device);
+        let pool = Pool::new(device.clone());
+        let mut rng = ark_std::test_rng();
+        for n in [1usize, 2, 3000] {
+            // Point i: the identity, the point before it, that point's negative, or new.
+            let mut g1: Vec<G1Affine> = Vec::with_capacity(3 * n);
+            for i in 0..3 * n {
+                g1.push(match (i % 97, i % 7, i % 11) {
+                    (5, _, _) => G1Affine::identity(),
+                    (_, 3, _) if i > 0 => g1[i - 1],
+                    (_, _, 5) if i > 0 => -g1[i - 1],
+                    _ => (G1Projective::generator() * Fr::rand(&mut rng)).into_affine(),
+                });
+            }
+            let mut g2: Vec<G2Affine> = Vec::with_capacity(n);
+            for i in 0..n {
+                g2.push(match (i % 89, i % 5, i % 13) {
+                    (7, _, _) => G2Affine::identity(),
+                    (_, 2, _) if i > 0 => g2[i - 1],
+                    (_, _, 6) if i > 0 => -g2[i - 1],
+                    _ => (G2Projective::generator() * Fr::rand(&mut rng)).into_affine(),
+                });
+            }
+            // The last `n` of G1 as XYZZ points with a `zz` of their own.
+            let q = G1Projective::generator() * Fr::rand(&mut rng);
+            let xs: Vec<PackedG1Xyzz> = g1[2 * n..]
+                .iter()
+                .map(|p| PackedG1Xyzz::from_raw(&g1::Config::from_projective(&(*p + q - q))))
+                .collect();
+            let bx =
+                crate::alloc::shared(&device, n * core::mem::size_of::<PackedG1Xyzz>()).unwrap();
+            // SAFETY: room for `n` points, and nothing is encoded against it yet.
+            unsafe {
+                core::slice::from_raw_parts_mut(bx.contents().as_ptr() as *mut PackedG1Xyzz, n)
+            }
+            .copy_from_slice(&xs);
+            let (b1, b2) = (
+                upload_g1(&device, &[&g1[..2 * n]]).unwrap(),
+                upload_g2(&device, &g2).unwrap(),
+            );
+            let v = Fr::rand(&mut rng);
+            let patterns: [(&str, Vec<Fr>); 3] = [
+                ("dense", (0..n).map(|_| Fr::rand(&mut rng)).collect()),
+                ("one value", vec![v; n]),
+                ("small", (0..n).map(|i| Fr::from((i % 5) as u64)).collect()),
+            ];
+            let own = Plan::new(n, 0, 255);
+            let long = Plan {
+                slice_len: SLICE_LEN,
+                slices: n.div_ceil(SLICE_LEN),
+                ..own
+            };
+            let sets = [(Group::G1, 2), (Group::G1, 1), (Group::G2, 1)];
+            for (name, scalars) in &patterns {
+                let sb = crate::alloc::shared(&device, n * 32).unwrap();
+                // SAFETY: room for `n` scalars, and nothing is encoded against it yet.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(sb.contents().as_ptr() as *mut PackedScalar, n)
+                };
+                PackedScalar::pack_into(scalars, dst);
+                let msm = |bases: &[G1Affine]| snarkrs_msm::bls12_381::msm_affine(bases, scalars);
+                let want = (msm(&g1[..n]), msm(&g1[n..2 * n]), msm(&g1[2 * n..]));
+                let want_g2 = snarkrs_msm::bls12_381::msm_affine(&g2, scalars);
+                let all = usize::MAX;
+                for plan in [own, long] {
+                    for forced in [
+                        None,
+                        Some((all, 1)),
+                        Some((all, 3)),
+                        Some((all, 5)),
+                        Some((all, 13)),
+                        Some((all, 16)),
+                        Some((7, 2)),
+                        Some((100, 13)),
+                    ] {
+                        force_dispatches(forced);
+                        let ps = PlanScratch::take(&pool, &plan, &sets).unwrap();
+                        let cut = forced.is_some_and(|(_, cut)| cut < plan.slice_len);
+                        assert!(ps.sets.iter().all(|k| k.state.is_some() == cut));
+                        let points = Points {
+                            scalars: &sb,
+                            scalar_off: 0,
+                            idx: Words { buf: &sb, off: 0 },
+                            idx_add: 0,
+                        };
+                        let acc = [
+                            AccSet {
+                                bases: Bases::affine(&b1, 0, Group::G1),
+                                n: 2,
+                                stride: n as u32,
+                            },
+                            AccSet {
+                                bases: Bases {
+                                    buf: &bx,
+                                    off: 0,
+                                    group: Group::G1,
+                                    xyzz: true,
+                                },
+                                n: 1,
+                                stride: 0,
+                            },
+                            AccSet {
+                                bases: Bases::affine(&b2, 0, Group::G2),
+                                n: 1,
+                                stride: 0,
+                            },
+                        ];
+                        let q = queue.get();
+                        let mut sub = Submit::new(&q, &seal);
+                        encode_plan(&pipes, &mut sub, &plan, points, &acc, &ps);
+                        sub.finish().unwrap();
+                        let what = format!("{n} points, {name}, {plan:?}, {forced:?}");
+                        let g = |set, i| {
+                            projective(&combine::<g1::Config>(&plan, &ps, set, i).unwrap())
+                        };
+                        assert_eq!((g(0, 0), g(0, 1), g(1, 0)), want, "{what}");
+                        assert_eq!(
+                            projective_g2(&combine::<g2::Config>(&plan, &ps, 2, 0).unwrap()),
+                            want_g2,
+                            "{what}"
+                        );
+                        ps.give(&pool);
+                    }
+                }
+                pool.give([sb]);
+            }
+        }
+    }
+
+    /// The shape [`dispatches`] gives: one dispatch of whole slices for what fits a buffer,
+    /// cuts of 8 to 16 entries as wide as the plan past that, pieces of threads only where
+    /// a cut of 8 is over the budget, and whole slices in equal pieces under constant work.
+    #[test]
+    fn a_long_accumulation_is_cut_in_time_and_a_short_one_is_not() {
+        let entries = |(each, cut): (usize, usize)| each * cut;
+        for (n, accs) in [
+            (1usize << 18, 1usize),
+            (1 << 17, 1),
+            (23_994, 3),
+            (1 << 20, 1),
+            (3000, 2),
+        ] {
+            let plan = Plan::new(n, 0, 255).over(accs);
+            let threads = accs * plan.n_windows * plan.slices;
+            for (group, weight) in [
+                (Group::G1, 2),
+                (Group::G1, 3),
+                (Group::G2, 16),
+                (Group::G2, 24),
+            ] {
+                let fit = 2 * match group {
+                    Group::G1 => SPLIT_BUDGET,
+                    Group::G2 => G2_PIECE * SPLIT_BUDGET,
+                } / weight;
+                let (each, cut) = dispatches(&plan, group, weight, threads);
+                let what = format!("{plan:?} {group:?} {weight}: {each} x {cut}");
+                assert!(
+                    (1..=threads).contains(&each) && (1..=plan.slice_len).contains(&cut),
+                    "{what}"
+                );
+                if threads * plan.slice_len <= fit {
+                    assert_eq!((each, cut), (threads, plan.slice_len), "{what}");
+                    continue;
+                }
+                assert!(
+                    cut <= CUT_MAX && cut >= CUT_MIN.min(plan.slice_len),
+                    "{what}"
+                );
+                // A dispatch holds the budget, give or take the rounding of an equal cut.
+                assert!(entries((each, cut - 1)) <= fit, "{what}");
+                assert!(each == threads || cut <= CUT_MIN + 1, "{what}");
+                let constant = Plan {
+                    dummy_rows: DUMMY_ROWS,
+                    ..plan
+                };
+                let (each, cut) = dispatches(&constant, group, weight, threads);
+                assert_eq!(cut, plan.slice_len, "{what}");
+                assert!(entries((each, cut)) <= fit + plan.slice_len, "{what}");
+            }
+        }
+        // H at 2^18 on the M2 Max: every slice in each of five dispatches.
+        let h = Plan::new(1 << 18, 0, 255).over(1);
+        assert_eq!(
+            dispatches(&h, Group::G1, 2, h.n_windows * h.slices),
+            (77_824, 13)
+        );
+        // The grouped witness there: slices of 32, so 54,000 threads and not 27,000.
+        let w = Plan::new(23_994, 0, 255).over(3);
+        assert_eq!((w.slice_len, 3 * w.n_windows * w.slices), (32, 54_000));
     }
 
     /// Constant work's promise, checked where it is decided: plans over scalars of every

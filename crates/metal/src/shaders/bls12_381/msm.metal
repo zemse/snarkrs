@@ -162,8 +162,8 @@ struct BlsMsmParams {
     uint base_stride;   // points between one accumulation's bases and the next's
     uint dummy_rows;    // constant work: rows per window, after every real bucket, that
                         // take the zero digits; 0 otherwise
-    uint pad0;
-    uint pad1;
+    uint cut_lo;        // an accumulation dispatch runs entries [cut_lo, cut_hi) of every
+    uint cut_hi;        // slice, counted from the slice's first
     uint pad2;
 };
 
@@ -365,6 +365,13 @@ inline void bls_msm_clear_impl(device P* buckets, constant BlsMsmParams& p, uint
 // Thread `gid` owns slice k of window w's entries for accumulation a. Runs that start
 // inside the slice belong to it and are stored straight to their bucket; the run at the
 // slice's head may continue an earlier slice's, so it goes to the slice's spill slot.
+//
+// A dispatch runs entries [cut_lo, cut_hi) of every slice, counted from the slice's first,
+// so a long accumulation goes out as a few dispatches as wide as the plan, each a short
+// chain, and not as pieces of whole slices. Between two the open run's sum is in the
+// thread's `state_pts` slot, and its row with whether it is still the head run (bit 0) in
+// `state_rows`. The first dispatch reads no state, and the one that reaches a slice's end
+// writes none.
 template <typename P, typename A>
 inline void bls_msm_segmented_impl(device const uint2* entries,
                                    device const A* bases,
@@ -372,6 +379,8 @@ inline void bls_msm_segmented_impl(device const uint2* entries,
                                    device P* buckets,
                                    device P* spill_pts,
                                    device uint* spill_rows,
+                                   device P* state_pts,
+                                   device uint* state_rows,
                                    constant BlsMsmParams& p,
                                    uint gid) {
     gid += p.seg_first;
@@ -387,17 +396,35 @@ inline void bls_msm_segmented_impl(device const uint2* entries,
     device P* bk = buckets + a * bls_stride(p);
     uint region = w * p.n_points;
     uint used = cursor[w * p.n_buckets + p.n_buckets - 1u] - region;
-    spill_rows[gid] = BLS_NO_ROW;
+    bool first = p.cut_lo == 0u;
+    if (first) {
+        spill_rows[gid] = BLS_NO_ROW;
+    }
     uint lo = k * p.slice_len;
     if (lo >= used) {
         return;
     }
-    uint hi = min(lo + p.slice_len, used);
-    uint cur = entries[region + lo].x;
+    uint end = min(lo + p.slice_len, used);
+    uint from = lo + p.cut_lo;
+    // The slice ended in an earlier dispatch.
+    if (from >= end) {
+        return;
+    }
+    uint hi = min(lo + p.cut_hi, end);
+    uint cur;
     P acc;
-    bpt_set_zero(acc);
-    bool head = true;
-    for (uint i = lo; i < hi; i++) {
+    bool head;
+    if (first) {
+        cur = entries[region + lo].x;
+        bpt_set_zero(acc);
+        head = true;
+    } else {
+        uint s = state_rows[gid];
+        cur = s >> 1;
+        head = (s & 1u) != 0u;
+        acc = state_pts[gid];
+    }
+    for (uint i = from; i < hi; i++) {
         uint2 e = entries[region + i];
         if (e.x != cur) {
             if (head) {
@@ -415,6 +442,11 @@ inline void bls_msm_segmented_impl(device const uint2* entries,
             pt = bpt_neg_aff(pt);
         }
         acc = bpt_madd(acc, pt);
+    }
+    if (hi < end) {
+        state_pts[gid] = acc;
+        state_rows[gid] = (cur << 1) | (head ? 1u : 0u);
+        return;
     }
     if (head) {
         spill_pts[gid] = acc;
@@ -929,9 +961,12 @@ kernel void bls_msm_segmented_g1(device const uint2* entries [[buffer(0)]],
                                  device BlsG1Xyzz* buckets [[buffer(3)]],
                                  device BlsG1Xyzz* spill_pts [[buffer(4)]],
                                  device uint* spill_rows [[buffer(5)]],
-                                 constant BlsMsmParams& p [[buffer(6)]],
+                                 device BlsG1Xyzz* state_pts [[buffer(6)]],
+                                 device uint* state_rows [[buffer(7)]],
+                                 constant BlsMsmParams& p [[buffer(8)]],
                                  uint gid [[thread_position_in_grid]]) {
-    bls_msm_segmented_impl(entries, bases, cursor, buckets, spill_pts, spill_rows, p, gid);
+    bls_msm_segmented_impl(entries, bases, cursor, buckets, spill_pts, spill_rows, state_pts,
+                           state_rows, p, gid);
 }
 
 kernel void bls_msm_segmented_x_g1(device const uint2* entries [[buffer(0)]],
@@ -940,9 +975,12 @@ kernel void bls_msm_segmented_x_g1(device const uint2* entries [[buffer(0)]],
                                    device BlsG1Xyzz* buckets [[buffer(3)]],
                                    device BlsG1Xyzz* spill_pts [[buffer(4)]],
                                    device uint* spill_rows [[buffer(5)]],
-                                   constant BlsMsmParams& p [[buffer(6)]],
+                                   device BlsG1Xyzz* state_pts [[buffer(6)]],
+                                   device uint* state_rows [[buffer(7)]],
+                                   constant BlsMsmParams& p [[buffer(8)]],
                                    uint gid [[thread_position_in_grid]]) {
-    bls_msm_segmented_impl(entries, bases, cursor, buckets, spill_pts, spill_rows, p, gid);
+    bls_msm_segmented_impl(entries, bases, cursor, buckets, spill_pts, spill_rows, state_pts,
+                           state_rows, p, gid);
 }
 
 kernel void bls_msm_merge_g1(device BlsG1Xyzz* buckets [[buffer(0)]],
@@ -1050,9 +1088,12 @@ kernel void bls_msm_segmented_g2(device const uint2* entries [[buffer(0)]],
                                  device BlsG2Xyzz* buckets [[buffer(3)]],
                                  device BlsG2Xyzz* spill_pts [[buffer(4)]],
                                  device uint* spill_rows [[buffer(5)]],
-                                 constant BlsMsmParams& p [[buffer(6)]],
+                                 device BlsG2Xyzz* state_pts [[buffer(6)]],
+                                 device uint* state_rows [[buffer(7)]],
+                                 constant BlsMsmParams& p [[buffer(8)]],
                                  uint gid [[thread_position_in_grid]]) {
-    bls_msm_segmented_impl(entries, bases, cursor, buckets, spill_pts, spill_rows, p, gid);
+    bls_msm_segmented_impl(entries, bases, cursor, buckets, spill_pts, spill_rows, state_pts,
+                           state_rows, p, gid);
 }
 
 kernel void bls_msm_segmented_x_g2(device const uint2* entries [[buffer(0)]],
@@ -1061,9 +1102,12 @@ kernel void bls_msm_segmented_x_g2(device const uint2* entries [[buffer(0)]],
                                    device BlsG2Xyzz* buckets [[buffer(3)]],
                                    device BlsG2Xyzz* spill_pts [[buffer(4)]],
                                    device uint* spill_rows [[buffer(5)]],
-                                   constant BlsMsmParams& p [[buffer(6)]],
+                                   device BlsG2Xyzz* state_pts [[buffer(6)]],
+                                   device uint* state_rows [[buffer(7)]],
+                                   constant BlsMsmParams& p [[buffer(8)]],
                                    uint gid [[thread_position_in_grid]]) {
-    bls_msm_segmented_impl(entries, bases, cursor, buckets, spill_pts, spill_rows, p, gid);
+    bls_msm_segmented_impl(entries, bases, cursor, buckets, spill_pts, spill_rows, state_pts,
+                           state_rows, p, gid);
 }
 
 kernel void bls_msm_merge_g2(device BlsG2Xyzz* buckets [[buffer(0)]],
