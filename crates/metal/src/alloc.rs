@@ -96,9 +96,10 @@ pub(crate) fn scrub(buf: &Buffer) {
 ///
 /// A host write to a page the GPU wrote maps that page into the process, so the CPU scrub
 /// of a keccak_2048 proof's scratch grew RSS by about 270 MB at an unchanged footprint; a
-/// fill leaves the pages where they are. Should the fill not complete, each buffer is
-/// zeroed from the host instead, and the queue is replaced, since a queue that refused one
-/// submission may refuse every later one. Same caller guarantee as [`scrub`].
+/// fill leaves the pages where they are. Should the fill not complete, or complete with an
+/// error or with a byte it was to zero left as it was, each buffer is zeroed from the host
+/// instead, and the queue is replaced, since a queue that refused one submission may refuse
+/// every later one. Same caller guarantee as [`scrub`].
 pub(crate) fn scrub_on_device(bufs: &[&Buffer]) {
     let Some(first) = bufs.first() else { return };
     if !fill_zero(&first.device(), bufs) {
@@ -111,7 +112,10 @@ pub(crate) fn scrub_on_device(bufs: &[&Buffer]) {
 /// The queue the fills go on, one per device, made on first use.
 static SCRUB_QUEUE: Mutex<Option<(Device, CommandQueue)>> = Mutex::new(None);
 
-/// Whether a fill of every buffer in `bufs` completed.
+/// Whether a fill of every buffer in `bufs` completed: the status `Completed`, no error,
+/// and each buffer's first, middle and last byte zero. Metal has returned `Completed` with
+/// no error for a buffer whose encoders never ran (BUG-28), so the status alone says
+/// nothing about the stores; three bytes a buffer map three pages at most.
 fn fill_zero(device: &Device, bufs: &[&Buffer]) -> bool {
     #[cfg(test)]
     if tests::FILL_FAILS.with(|f| f.get()) {
@@ -136,13 +140,22 @@ fn fill_zero(device: &Device, bufs: &[&Buffer]) -> bool {
     let Some(enc) = cb.blitCommandEncoder() else {
         return false;
     };
+    #[cfg(test)]
+    let skip = tests::FILL_SKIPPED.with(|f| f.get());
+    #[cfg(not(test))]
+    let skip = false;
     for b in bufs {
-        enc.fillBuffer_range_value(b, NSRange::new(0, b.length()), 0);
+        if !skip {
+            enc.fillBuffer_range_value(b, NSRange::new(0, b.length()), 0);
+        }
     }
     enc.endEncoding();
     cb.commit();
     cb.waitUntilCompleted();
-    if cb.status() == MTLCommandBufferStatus::Completed {
+    if cb.status() == MTLCommandBufferStatus::Completed
+        && cb.error().is_none()
+        && bufs.iter().all(|b| spot_zero(b))
+    {
         return true;
     }
     let mut slot = SCRUB_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -150,6 +163,18 @@ fn fill_zero(device: &Device, bufs: &[&Buffer]) -> bool {
         *slot = None;
     }
     false
+}
+
+/// Whether the first, middle and last byte of `buf` are zero.
+fn spot_zero(buf: &Buffer) -> bool {
+    let n = buf.length();
+    let p = buf.contents().cast::<u8>().as_ptr();
+    // SAFETY: a shared buffer of `n` bytes whose fill has completed, read at offsets
+    // under `n`.
+    n == 0
+        || [0, n / 2, n - 1]
+            .iter()
+            .all(|&i| unsafe { p.add(i).read_volatile() } == 0)
 }
 
 fn fits(device: &DeviceRef, bytes: usize) -> Result<(), ProveError> {
@@ -180,6 +205,9 @@ mod tests {
     thread_local! {
         /// Set, [`fill_zero`] reports a fill that did not complete, without submitting it.
         pub(super) static FILL_FAILS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        /// Set, [`fill_zero`] commits its command buffer with no fill in it, which
+        /// completes with no error and zeroes nothing.
+        pub(super) static FILL_SKIPPED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     fn filled(device: &DeviceRef, bytes: usize) -> Buffer {
@@ -223,6 +251,26 @@ mod tests {
         }
         FILL_FAILS.with(|f| f.set(false));
         scrub_on_device(&[]);
+    }
+
+    /// A fill that completes with no error and stores nothing is not a scrub: the host
+    /// zeroes every buffer.
+    #[test]
+    fn a_completed_fill_that_stored_nothing_is_not_trusted() {
+        let device = crate::mtl::system_default().expect("no Metal device");
+        FILL_SKIPPED.with(|f| f.set(true));
+        let bufs: Vec<Buffer> = [4usize, 4099, (1 << 20) + 12]
+            .iter()
+            .map(|&n| filled(&device, n))
+            .collect();
+        let refs: Vec<&Buffer> = bufs.iter().collect();
+        assert!(!fill_zero(&device, &refs));
+        assert!(bufs.iter().all(|b| !zeroed(b)));
+        scrub_on_device(&refs);
+        FILL_SKIPPED.with(|f| f.set(false));
+        for b in &bufs {
+            assert!(zeroed(b), "{} bytes", b.length());
+        }
     }
 
     #[test]
