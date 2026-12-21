@@ -5,10 +5,11 @@
     branches.py BINARY PATTERN [--closure] [--stop=REGEX] [--lines] [--calls] [--list]
                 [--table=FILE] [--only=REGEX] [--show=PATH:LINE[,..]] [--context=N] [--disasm]
 
-Disassembles BINARY (x86_64 ELF or arm64 Mach-O) with the llvm-objdump of the Rust
-toolchain's llvm-tools (or $OBJDUMP) and prints, for every function whose demangled name
-matches the regular expression PATTERN: instructions, conditional branches, indirect
-branches and calls, direct calls, and memory operands that carry an index register.
+Disassembles BINARY (x86_64 or aarch64 ELF, arm64 Mach-O, or an x86_64 PE) with the
+llvm-objdump of the Rust toolchain's llvm-tools (or $OBJDUMP) and prints, for every
+function whose demangled name matches the regular expression PATTERN: instructions,
+conditional branches, indirect branches and calls, direct calls, and memory operands that
+carry an index register.
 
   --closure  also every function reached from those by direct calls and tail calls, not
              descending into names that match --stop (default: the runtime, see STOP)
@@ -34,6 +35,13 @@ branches and calls, direct calls, and memory operands that carry an index regist
              transfer whose workspace line is one of PATH:LINE, N instructions each side
              (default 6)
   --disasm   the instructions of each function, one a line
+
+A PE that lld linked (cargo zigbuild for x86_64-pc-windows-gnu) has no symbol table, so
+its functions are the .pdata entries (llvm-readobj, $READOBJ) and the stretches between
+them, named by the linkage name the DWARF gives at their first instruction: build it with
+CARGO_PROFILE_RELEASE_DEBUG=limited, as line tables alone name a function by its last
+path segment. Its .debug_aranges leave most of the LTO unit out, so lines are read from
+a copy without them (llvm-objcopy, $OBJCOPY).
   --only     with --table: count only what has a frame matching REGEX in its inline
              stack (for a caller that is mostly file handling around inlined secret
              arithmetic)
@@ -44,6 +52,8 @@ What is counted:
   aarch64  conditional: b.cc, cbz, cbnz, tbz, tbnz    indirect: br, blr
            (csel, csinc, csetm and friends are data flow, not counted)
 """
+import atexit
+import bisect
 import collections
 import glob
 import json
@@ -52,6 +62,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 STOP = (
     r"^(core::panicking|core::slice::index|core::option::|core::result::|core::fmt|"
@@ -115,6 +126,7 @@ def classify(mn, ops):
 
 
 def short(path):
+    path = path.replace("\\", "/")
     m = re.search(r"/library/(.*)$", path)
     if m:
         return "std:" + m.group(1)
@@ -213,6 +225,53 @@ def sort_out(table, label, kind):
     return cls
 
 
+def pe_functions(binary, lines):
+    """[(start, name)] of a PE without symbols, named from `lines`, the copy of it without
+    .debug_aranges: each .pdata entry, and in the stretches between them (leaf functions,
+    which need no unwind entry) each 16-byte boundary where the DWARF's function changes."""
+    out = subprocess.run(
+        [tool("READOBJ", "llvm-readobj"), "--unwind", binary],
+        capture_output=True,
+        text=True,
+    ).stdout
+    pairs = re.findall(
+        r"StartAddress: \((0x[0-9A-Fa-f]+)\)\s+EndAddress: \((0x[0-9A-Fa-f]+)\)", out
+    )
+    ranges = sorted({(int(a, 16), int(b, 16)) for a, b in pairs})
+    starts = [a for a, _ in ranges]
+    gaps = []
+    for (_, b), (nxt, _) in zip(ranges, ranges[1:]):
+        gaps += range((b + 15) & ~15, nxt, 16)
+    addrs = starts + gaps
+    cmd = [
+        tool("SYMBOLIZER", "llvm-symbolizer"),
+        "--obj=" + lines,
+        "--functions=linkage",
+        "--no-inlines",
+        "--output-style=JSON",
+    ]
+    res = subprocess.run(
+        cmd,
+        input="\n".join("0x%x" % a for a in addrs) + "\n",
+        capture_output=True,
+        text=True,
+    ).stdout
+    names = {}
+    for line in res.split("\n"):
+        if line.startswith("{"):
+            j = json.loads(line)
+            frame = (j.get("Symbol") or [{}])[0]
+            names[int(j["Address"], 16)] = frame.get("FunctionName") or ""
+    funcs = [(a, names.get(a) or "fn_%x" % a) for a in starts]
+    last = None
+    for a in gaps:
+        n = names.get(a)
+        if n and n != last:
+            funcs.append((a, n))
+        last = n
+    return sorted(funcs)
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {
@@ -227,21 +286,47 @@ def main():
     ).stdout
     funcs = collections.OrderedDict()
     cur = None
+    heads = [m.group(1) for m in map(HEAD.match, out.split("\n")) if m]
+    pe, lines_of = [], binary
+    if heads and all(h.startswith(".") for h in heads):
+        tmp = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, tmp, True)
+        lines_of = os.path.join(tmp, "lines.exe")
+        strip = [tool("OBJCOPY", "llvm-objcopy"), "--remove-section=.debug_aranges"]
+        subprocess.run(strip + [binary, lines_of], check=True)
+        pe = pe_functions(binary, lines_of)
+    starts = dict(pe)
+    begins = [a for a, _ in pe]
+
+    def head(name):
+        # Local symbols can repeat a name: keep every copy apart.
+        key, k = name, 1
+        while key in funcs:
+            k += 1
+            key = "%s #%d" % (name, k)
+        funcs[key] = {"insns": [], "callees": collections.Counter(), "name": name}
+        return funcs[key]
+
     for line in out.split("\n"):
         m = HEAD.match(line)
         if m:
-            # Local symbols can repeat a name: keep every copy apart.
-            name, k = m.group(1), 1
-            while name in funcs:
-                k += 1
-                name = "%s #%d" % (m.group(1), k)
-            cur = funcs[name] = {"insns": [], "callees": collections.Counter()}
-            cur["name"] = m.group(1)
+            cur = None if pe else head(m.group(1))
             continue
         m = INSN.match(line)
-        if cur is None or not m:
+        if not m:
             continue
         addr, mn, ops = int(m.group(1), 16), m.group(2), m.group(3)
+        if addr in starts:
+            cur = head(starts[addr])
+        if pe and "<" in ops:
+            # No symbols to name a target by: the function holding its address.
+            t = re.search(r"(0x[0-9a-f]+) <", ops)
+            if t:
+                i = bisect.bisect_right(begins, int(t.group(1), 16)) - 1
+                if i >= 0:
+                    ops = ops[: ops.index("<")] + "<%s>" % pe[i][1]
+        if cur is None:
+            continue
         kind, index = classify(mn, ops)
         if kind == "jump":
             t = target(ops)
@@ -274,7 +359,7 @@ def main():
             for a, kind, index in funcs[n]["insns"]
             if kind in ("cond", "indirect") or index
         ]
-        labels = symbolize(binary, want)
+        labels = symbolize(lines_of, want)
 
     for n in picked:
         f = funcs[n]
