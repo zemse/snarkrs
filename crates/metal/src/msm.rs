@@ -89,7 +89,7 @@ mod wire;
 pub(crate) use inputs::{dense_entries_bytes, Lent};
 use inputs::{scalar_bits, CLASSIFY_CHUNK};
 pub use inputs::{G1Bases, G2Bases, ScalarBuf};
-use jobs::validate_job_ranges;
+use jobs::{validate_job_ranges, validate_u32_ends};
 pub use jobs::{Job, JobG1, JobG2, MsmResult};
 use outputs::{Outputs, ReduceLayout};
 use plan::{plan_starts, Plan};
@@ -564,6 +564,7 @@ impl MetalMsm {
                 Job::G2(j) => (j.scalars, j.scalar_off, j.n, j.bases.len, j.base_off),
             };
             validate_job_ranges(soff, n, sbuf.len, boff, bases_len)?;
+            validate_u32_ends(soff + n, boff + n)?;
             // Identity of the uploaded vector, not of its contents.
             ranges.push((sbuf, sbuf as *const ScalarBuf as usize, soff, n));
         }

@@ -112,6 +112,10 @@ struct FoldParams([u32; 4]);
 // SAFETY: `repr(C)`, four `u32`s, the layout msm.cu asserts.
 unsafe impl DeviceRepr for FoldParams {}
 
+/// The most points, and witness entries, a plan's kernels address: a point's scalar words
+/// are at `8 * point` and its entry carries `point << 1`, both in `u32`.
+pub(crate) const MAX_POINTS: usize = 1 << 29;
+
 /// The shape of one Pippenger: its point set, window and launch geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -192,6 +196,20 @@ impl Plan {
 
     pub fn n_points(&self) -> usize {
         self.dense + self.n_idx
+    }
+
+    /// Refuses a plan whose kernels would compute an index past `u32`: window `w` owns the
+    /// entries from `w * n_points`, so the last window's run to `n_windows * n_points`, and
+    /// a dense point past [`MAX_POINTS`] has its scalar's words past it.
+    pub(crate) fn check_indices(&self) -> Result<(), ProveError> {
+        let np = self.n_points();
+        match self.n_windows.checked_mul(np) {
+            Some(e) if e <= u32::MAX as usize && np <= MAX_POINTS => Ok(()),
+            _ => Err(super::bad(format!(
+                "{} windows of {np} points are past what the kernels index in u32",
+                self.n_windows
+            ))),
+        }
     }
 
     #[cfg(test)]
@@ -481,6 +499,7 @@ impl PlanScratch {
         plan: &Plan,
         sets: &[(Group, usize)],
     ) -> Result<Self, ProveError> {
+        plan.check_indices()?;
         let rows = plan.stride();
         let spills = plan.n_windows * plan.slices;
         let slots = spills * plan.spill_per_slice();
@@ -1113,6 +1132,33 @@ mod tests {
             );
         }
         assert_eq!(NO_ROW, u32::MAX);
+    }
+
+    /// A plan's entries run to `n_windows * n_points` and a dense point's scalar words to
+    /// `8 * n_points`, both in `u32`: from 2^28 points at 255 bits the entries wrap, and past
+    /// [`MAX_POINTS`] the scalar words do whatever the windows. Plans only, nothing allocated.
+    #[test]
+    fn plans_past_u32_indices_are_refused() {
+        for n in [
+            1usize,
+            1 << 20,
+            (1 << 28) - 1,
+            1 << 28,
+            1 << 29,
+            (1 << 29) + 1,
+        ] {
+            let p = Plan::new(n, 0, 255);
+            let fits = p.n_windows * n <= u32::MAX as usize && n <= MAX_POINTS;
+            assert_eq!(p.check_indices().is_ok(), fits, "{n} points");
+        }
+        assert!(Plan::new(1 << 28, 0, 255).check_indices().is_err());
+        assert!(Plan::constant(1 << 28).check_indices().is_err());
+        assert!(Plan::new(0, 1 << 28, 255).check_indices().is_err());
+        // One window: the entries fit and the scalar words do not.
+        let p = Plan::new(MAX_POINTS + 1, 0, 1);
+        assert_eq!(p.n_windows, 1);
+        assert!(p.check_indices().is_err());
+        assert!(Plan::new(MAX_POINTS, 0, 1).check_indices().is_ok());
     }
 
     /// Constant work's promise, checked where it is decided: plans over scalars of every

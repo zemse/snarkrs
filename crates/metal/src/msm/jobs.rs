@@ -66,6 +66,27 @@ pub(super) fn validate_job_ranges(
     Ok(())
 }
 
+/// The most scalars a job may reach: the shaders read a scalar's words at
+/// `8 * (scalar_off + i)` and carry its point in an entry as `i << 1`, both in `u32`.
+pub(super) const MAX_SCALARS: usize = 1 << 29;
+
+/// Refuses a job whose scalar or base indices the shaders would compute past `u32`, where
+/// they would wrap onto other scalars and bases. After [`validate_job_ranges`], so neither
+/// end overflows.
+pub(super) fn validate_u32_ends(scalar_end: usize, base_end: usize) -> Result<(), ProveError> {
+    if scalar_end > MAX_SCALARS {
+        return Err(err(format!(
+            "scalar range end {scalar_end} is past the {MAX_SCALARS} the shaders index in u32"
+        )));
+    }
+    if base_end > 1 << 32 {
+        return Err(err(format!(
+            "base range end {base_end} is past the bases the shaders index in u32"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum MsmResult {
     G1(G1Projective),

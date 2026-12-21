@@ -283,8 +283,10 @@ impl BlsMetalCircuit {
                 )));
             }
         }
-        if pk.n_vars >= 1 << 31 || pk.domain_size + n_priv >= 1 << 31 {
-            return Err(bad("more than 2^31 points do not fit the entry encoding"));
+        if pk.n_vars > super::msm::MAX_POINTS || pk.domain_size + n_priv >= 1 << 31 {
+            return Err(bad(
+                "more than 2^29 witness entries or 2^31 points do not fit the kernels' u32 indices",
+            ));
         }
         let stages = StagesResident::new(&gpu.device, &gpu.stages, &pk)?;
         let (g1, b_g2) = rayon::join(

@@ -366,8 +366,10 @@ impl BlsCudaCircuit {
                 )));
             }
         }
-        if pk.n_vars >= 1 << 31 || pk.domain_size + n_priv >= 1 << 31 {
-            return Err(bad("more than 2^31 points do not fit the entry encoding"));
+        if pk.n_vars > super::msm::MAX_POINTS || pk.domain_size + n_priv >= 1 << 31 {
+            return Err(bad(
+                "more than 2^29 witness entries or 2^31 points do not fit the kernels' u32 indices",
+            ));
         }
         let stream = gpu.stream().clone();
         let stages = StagesResident::new(&stream, &pk)?;

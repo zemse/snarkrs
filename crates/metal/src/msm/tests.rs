@@ -90,6 +90,33 @@ fn job_ranges_reject_out_of_bounds() {
     }
 }
 
+/// A scalar index is `8 * (scalar_off + i)` in `u32` and wraps from 2^29 scalars; a base
+/// index wraps from 2^32 bases; a window's entries start at `w * cap`. Each guard refuses
+/// one past its end and takes the end itself, with nothing allocated.
+#[test]
+fn u32_guards_refuse_indices_that_would_wrap() {
+    use super::jobs::{validate_u32_ends, MAX_SCALARS};
+    use super::plan::check_entries;
+    assert_eq!(MAX_SCALARS, 1 << 29);
+    assert!(validate_u32_ends(MAX_SCALARS, 1 << 32).is_ok());
+    assert!(validate_u32_ends(0, 0).is_ok());
+    for (scalar_end, base_end) in [(MAX_SCALARS + 1, 0), (0, (1 << 32) + 1), (usize::MAX, 0)] {
+        assert!(matches!(
+            validate_u32_ends(scalar_end, base_end),
+            Err(ProveError::Backend {
+                backend: "metal",
+                ..
+            })
+        ));
+    }
+    // 2^28 points at the 16 windows of c = 16 are 2^32 entries, one past what a u32 holds.
+    assert!(check_entries(16, 1 << 28).is_err());
+    assert!(check_entries(16, (1 << 28) - 1).is_ok());
+    assert!(check_entries(1, u32::MAX as usize).is_ok());
+    assert!(check_entries(1, u32::MAX as usize + 1).is_err());
+    assert!(check_entries(usize::MAX, 2).is_err());
+}
+
 #[test]
 fn job_ranges_accept_empty_and_exact_end() {
     for (soff, n, slen, boff, blen) in [

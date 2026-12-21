@@ -16,7 +16,7 @@ use super::window::{
     slice_len_for, window_size_for, Work, DUMMY_ROWS, HOST_TAIL_MAX_BUCKETS, RECODE_BITS, SCAN_TG,
 };
 use super::wire::MsmParams;
-use super::MetalMsm;
+use super::{err, MetalMsm};
 
 /// A job whose scalar range is a suffix of another job's in the same batch rides that
 /// job's digit pipeline when the prefix it skips is at most `1 / SHARE_MAX_SKIP` of the
@@ -53,6 +53,17 @@ pub(super) fn plan_starts(jobs: &[(usize, usize, usize)]) -> Vec<usize> {
             }
         })
         .collect()
+}
+
+/// Refuses a plan whose entries the shaders would index past `u32`: window `w` owns the
+/// entries from `w * cap`, so the last window's run to `n_windows * cap`.
+pub(super) fn check_entries(n_windows: usize, cap: usize) -> Result<(), ProveError> {
+    match n_windows.checked_mul(cap) {
+        Some(e) if e <= u32::MAX as usize => Ok(()),
+        _ => Err(err(format!(
+            "{n_windows} windows of {cap} entries are past the entries the shaders index in u32"
+        ))),
+    }
 }
 
 pub(super) struct Plan<'a> {
@@ -235,6 +246,7 @@ impl<'a> Plan<'a> {
     }
 
     pub(super) fn alloc(&mut self, pool: &Pool, keep: &mut Vec<Buffer>) -> Result<(), ProveError> {
+        check_entries(self.n_windows, self.cap)?;
         let rows = self.rows();
         let counts = pool.take(&[rows, 4])?;
         let cursor = pool.take(&[rows, 4])?;
