@@ -14,7 +14,7 @@
 
 use crate::{check_header_g1, check_header_g2, g1_compressed, GnarkCurve, GnarkError, Reader};
 use snarkrs_field::*;
-use snarkrs_formats::VerifyingKeyOf;
+use snarkrs_formats::{Strictness, VerifyingKeyOf};
 
 /// A BN254 [`GnarkVerifyingKeyOf`].
 pub type GnarkVerifyingKey = GnarkVerifyingKeyOf<Bn254>;
@@ -39,10 +39,25 @@ impl<C: GnarkCurve> GnarkVerifyingKeyOf<C> {
     /// Read a `WriteTo` or `WriteRawTo` file, every point checked on the curve and in the
     /// subgroup as gnark's own decoder checks them.
     pub fn read(path: &std::path::Path) -> Result<Self, GnarkError> {
-        Self::from_bytes(&crate::map(path)?)
+        Self::read_with(path, Strictness::Compatible)
+    }
+
+    /// [`GnarkVerifyingKeyOf::read`] under [`GnarkVerifyingKeyOf::from_bytes_with`]'s rules.
+    pub fn read_with(path: &std::path::Path, strictness: Strictness) -> Result<Self, GnarkError> {
+        Self::from_bytes_with(&crate::map(path)?, strictness)
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, GnarkError> {
+        Self::from_bytes_with(data, Strictness::Compatible)
+    }
+
+    /// [`GnarkVerifyingKeyOf::from_bytes`], with a `G1.K` point at infinity refused under
+    /// [`Strictness::Strict`] and taken with a warning otherwise.
+    ///
+    /// gnark writes one for a public input no constraint reads, which its compiler allows
+    /// under `IgnoreUnconstrainedInputs` and its own `IsDifferent` skips. Such an input is
+    /// bound to nothing, so a proof verifies whatever value it is given.
+    pub fn from_bytes_with(data: &[u8], strictness: Strictness) -> Result<Self, GnarkError> {
         let mut r = Reader::new(data, "verifying key");
         let alpha_g1 = r.g1::<C>("G1.Alpha")?;
         let beta_g1 = r.g1::<C>("G1.Beta")?;
@@ -78,6 +93,16 @@ impl<C: GnarkCurve> GnarkVerifyingKeyOf<C> {
         let mut k = Vec::with_capacity(n_k as usize);
         for i in 0..n_k {
             let p = r.g1::<C>(&format!("point {i}"))?;
+            if p.infinity {
+                let what = format!(
+                    "G1.K point {i} is the point at infinity, so public wire {i} is bound to \
+                     nothing and a proof verifies for any value of it"
+                );
+                if strictness == Strictness::Strict {
+                    return Err(r.bad(what));
+                }
+                eprintln!("warning: verifying key: {what}");
+            }
             k.push(p);
         }
 
@@ -109,8 +134,8 @@ impl<C: GnarkCurve> GnarkVerifyingKeyOf<C> {
             delta_g2,
             k,
         };
-        // The same structural refusals the zkey path makes: an empty or infinity-laden IC,
-        // and `gamma == delta`, which is a key anyone can forge against.
+        // The same structural refusals the zkey path makes: an empty IC, and `gamma ==
+        // delta`, which is a key anyone can forge against.
         vk.to_verifying_key()
             .check_structure()
             .map_err(|e| GnarkError::Malformed {
