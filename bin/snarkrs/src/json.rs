@@ -7,9 +7,9 @@
 
 pub use snarkrs_lib::json::{
     dec, parse_field, proof_from_str, proof_from_value, proof_to_string, public_from_str,
-    public_from_value, public_to_string, read_g1, read_g2, read_proof, read_proof_of, read_public,
-    read_public_of, write_proof, write_proof_of, write_public, write_public_of, FileError,
-    JsonError,
+    public_from_value, public_to_string, read_g1, read_g2, read_proof, read_proof_of,
+    read_proof_with, read_public, read_public_of, read_public_with, write_proof, write_proof_of,
+    write_public, write_public_of, FileError, JsonError,
 };
 
 #[cfg(test)]

@@ -10,9 +10,11 @@ use snarkrs_groth16::{Proof, ProofOf};
 use std::path::{Path, PathBuf};
 
 pub use snarkrs_groth16::json::{
-    dec, parse_field, proof_from_str, proof_from_str_of, proof_from_value, proof_from_value_of,
-    proof_to_string, public_from_str, public_from_str_of, public_from_value, public_from_value_of,
-    public_to_string, read_g1, read_g1_of, read_g2, read_g2_of, JsonError,
+    dec, parse_field, proof_from_str, proof_from_str_of, proof_from_str_with, proof_from_value,
+    proof_from_value_of, proof_from_value_with, proof_to_string, public_from_str,
+    public_from_str_of, public_from_str_with, public_from_value, public_from_value_of,
+    public_from_value_with, public_to_string, read_g1, read_g1_of, read_g2, read_g2_of, JsonError,
+    Strictness,
 };
 
 /// A `proof.json` or `public.json` that could not be read or written. The message names the
@@ -75,8 +77,17 @@ pub fn read_proof(path: &Path) -> Result<Proof, FileError> {
 
 /// [`read_proof`] on any curve. A `curve` tag that names another curve is refused.
 pub fn read_proof_of<C: Curve>(path: &Path) -> Result<ProofOf<C>, FileError> {
+    read_proof_with(path, Strictness::Compatible)
+}
+
+/// [`read_proof_of`], with what snarkjs accepts but never writes refused under
+/// [`Strictness::Strict`].
+pub fn read_proof_with<C: Curve>(
+    path: &Path,
+    strictness: Strictness,
+) -> Result<ProofOf<C>, FileError> {
     let text = std::fs::read_to_string(path).map_err(io("reading proof from", path))?;
-    proof_from_str_of(&text).map_err(parse(path))
+    proof_from_str_with(&text, strictness).map_err(parse(path))
 }
 
 pub fn read_public(path: &Path) -> Result<Vec<Fr>, FileError> {
@@ -85,6 +96,66 @@ pub fn read_public(path: &Path) -> Result<Vec<Fr>, FileError> {
 
 /// [`read_public`] in any scalar field.
 pub fn read_public_of<F: PrimeField>(path: &Path) -> Result<Vec<F>, FileError> {
+    read_public_with(path, Strictness::Compatible)
+}
+
+/// [`read_public_of`], with what snarkjs accepts but never writes refused under
+/// [`Strictness::Strict`].
+pub fn read_public_with<F: PrimeField>(
+    path: &Path,
+    strictness: Strictness,
+) -> Result<Vec<F>, FileError> {
     let text = std::fs::read_to_string(path).map_err(io("reading public signals from", path))?;
-    public_from_str_of(&text).map_err(parse(path))
+    public_from_str_with(&text, strictness).map_err(parse(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snarkrs_field::{AffineRepr, Bn254, G1Affine, G2Affine};
+
+    fn file(name: &str, text: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "snarkrs-lib-json-{name}-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// A leading zero reads compatibly and is refused strictly, naming the file; the same
+    /// value without it reads both ways.
+    #[test]
+    fn strict_readers_refuse_leading_zeros() {
+        let padded = file("public-padded", r#"["007","11"]"#);
+        let plain = file("public-plain", r#"["7","11"]"#);
+        let want = vec![Fr::from(7u64), Fr::from(11u64)];
+        assert_eq!(read_public_of::<Fr>(&padded).unwrap(), want);
+        let e = read_public_with::<Fr>(&padded, Strictness::Strict).unwrap_err();
+        assert!(e.to_string().contains("leading zeros"), "{e}");
+        assert!(e.to_string().contains(&padded.display().to_string()), "{e}");
+        assert_eq!(
+            read_public_with::<Fr>(&plain, Strictness::Strict).unwrap(),
+            want
+        );
+
+        let p = Proof {
+            a: G1Affine::generator(),
+            b: G2Affine::generator(),
+            c: G1Affine::generator(),
+        };
+        let text = proof_to_string(&p);
+        let plain_proof = file("proof-plain", &text);
+        let padded_proof = file("proof-padded", &text.replacen("\"1\"", "\"01\"", 1));
+        assert_eq!(read_proof_of::<Bn254>(&padded_proof).unwrap(), p);
+        let e = read_proof_with::<Bn254>(&padded_proof, Strictness::Strict).unwrap_err();
+        assert!(e.to_string().contains("leading zeros"), "{e}");
+        assert_eq!(
+            read_proof_with::<Bn254>(&plain_proof, Strictness::Strict).unwrap(),
+            p
+        );
+        for f in [padded, plain, plain_proof, padded_proof] {
+            std::fs::remove_file(f).ok();
+        }
+    }
 }

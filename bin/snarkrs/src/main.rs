@@ -17,7 +17,8 @@
 //!                                                                          (g16p)
 //!   snarkrs groth16 fullprove [input.json] [circuit.wasm] [circuit_final.zkey] [proof.json]
 //!                                                  [public.json] [--native] (g16f)
-//!   snarkrs groth16 verify [verification_key.json] [public.json] [proof.json]     (g16v)
+//!   snarkrs groth16 verify [verification_key.json] [public.json] [proof.json] [--strict]
+//!                                                                          (g16v)
 //!   snarkrs wtns calculate [circuit.wasm] [input.json] [witness.wtns] [--native]  (wc)
 //!   snarkrs wtns debug [circuit.wasm] [input.json] [witness.wtns] [circuit.sym] [-g] [-s] [-t]
 //!                                                                          (wd)
@@ -51,7 +52,9 @@
 //! `zkey verify` takes `--check exact|random` (or `--check-exact`, `--check-random`),
 //! `powersoftau verify` and `zkey verify` take `--strict`, which refuses a file of beacons
 //! alone where snarkjs takes it and we warn, and `--max-beacon-exp N`, the largest beacon
-//! recomputed (36 by default, up to snarkjs' 63), and
+//! recomputed (36 by default, up to snarkjs' 63), `groth16 verify --strict` refuses a field
+//! string with leading zeros in public.json or proof.json, which snarkjs reads and we warn
+//! on, and
 //! `zkey export verificationkey` and `solidityverifier` take `--allow-unblinded`: without
 //! it they refuse a key with no phase-2 contribution, which snarkjs exports.
 //!
@@ -108,7 +111,8 @@ use snarkrs_cli::{
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::{
-    calldata, export_json, probe, wtns::WitnessOf, ProvingKeyOf, VerifyingKeyOf, ZkeyError,
+    calldata, export_json, probe, wtns::WitnessOf, ProvingKeyOf, Strictness, VerifyingKeyOf,
+    ZkeyError,
 };
 use snarkrs_groth16::{
     prove::{prove, prove_trace, prove_unchecked},
@@ -596,6 +600,10 @@ enum Groth16Cmd {
         /// The proof.
         #[arg(default_value = "proof.json")]
         proof: PathBuf,
+        /// Refuse a field string in public.json or proof.json that snarkjs reads but never
+        /// writes, a leading zero, which is taken with a warning otherwise.
+        #[arg(long)]
+        strict: bool,
     },
 }
 
@@ -1700,7 +1708,8 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
             vkey,
             public,
             proof,
-        } => run_verify(&vkey, &public, &proof),
+            strict,
+        } => run_verify(&vkey, &public, &proof, strictness(strict)),
     }
 }
 
@@ -2884,9 +2893,18 @@ fn run_trace<C: CliCurve>(
     Ok(())
 }
 
+/// `--strict` as the readers take it.
+fn strictness(strict: bool) -> Strictness {
+    if strict {
+        Strictness::Strict
+    } else {
+        Strictness::Compatible
+    }
+}
+
 /// `groth16 verify`: the verdict on an INFO or ERROR line and in the exit code, worded as
 /// `groth16_verify.js` words it. A file that cannot be read is an error, not a verdict.
-fn run_verify(vkey: &Path, public: &Path, proof: &Path) -> Result<u8> {
+fn run_verify(vkey: &Path, public: &Path, proof: &Path, strictness: Strictness) -> Result<u8> {
     // The vkey's `curve`, as snarkjs' `getCurveFromName(vk_verifier.curve)` picks it. A
     // vkey that cannot be read or names no curve is the BN254 reader's to report.
     let curve = std::fs::read_to_string(vkey)
@@ -2894,16 +2912,21 @@ fn run_verify(vkey: &Path, public: &Path, proof: &Path) -> Result<u8> {
         .and_then(|text| serde_json::from_str(&text).ok())
         .and_then(|v| probe::json_curve(&v));
     match curve {
-        Some(CurveId::Bls12_381) => run_verify_on::<Bls12_381>(vkey, public, proof),
-        _ => run_verify_on::<Bn254>(vkey, public, proof),
+        Some(CurveId::Bls12_381) => run_verify_on::<Bls12_381>(vkey, public, proof, strictness),
+        _ => run_verify_on::<Bn254>(vkey, public, proof, strictness),
     }
 }
 
-fn run_verify_on<C: CliCurve>(vkey: &Path, public: &Path, proof: &Path) -> Result<u8> {
+fn run_verify_on<C: CliCurve>(
+    vkey: &Path,
+    public: &Path,
+    proof: &Path,
+    strictness: Strictness,
+) -> Result<u8> {
     let vk = VerifyingKeyOf::<C>::from_json(vkey)
         .with_context(|| format!("loading {}", vkey.display()))?;
-    let public = json::read_public_of::<C::ScalarField>(public)?;
-    let proof = json::read_proof_of::<C>(proof)?;
+    let public = json::read_public_with::<C::ScalarField>(public, strictness)?;
+    let proof = json::read_proof_with::<C>(proof, strictness)?;
     match verify(&vk, &public, &proof) {
         Ok(()) => {
             log::info("OK!");

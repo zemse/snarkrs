@@ -157,7 +157,7 @@ snarkrs zkey export verificationkey circuit_final.zkey verification_key.json
 snarkrs groth16 prove circuit_final.zkey witness.wtns proof.json public.json \
         [--backend auto|cpu|wgpu|metal|cuda] [--stage-timings] [--self-verify true|false] \
         [--vkey verification_key.json] [--constant-work]
-snarkrs groth16 verify verification_key.json public.json proof.json
+snarkrs groth16 verify verification_key.json public.json proof.json [--strict]
 snarkrs wtns check circuit.r1cs witness.wtns                  # exit 1 names the failing constraint
 
 snarkrs bench --artifacts <DIR> [--variant NAME]... [--reps N] \
@@ -199,6 +199,9 @@ instead of 5.1. On a circuit whose coefficients are mostly +-1 composing is chea
 random check is the slower one, so the default stays exact; an exact run whose composing
 took over twice its H check prints a `tip:` naming `--check random` (`SNARKRS_NO_TIPS=1`
 hides it).
+
+`--strict` refuses what snarkjs takes and the default takes with a warning on stderr:
+`groth16 verify` a field string with leading zeros in public.json or proof.json.
 
 ### BLS12-381
 
