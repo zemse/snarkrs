@@ -73,7 +73,7 @@ TARGET_RUSTFLAGS = $(if $(findstring x86_64,$(TARGET)), -C target-feature=+adx$(
 VERSION_CMD := cargo metadata --format-version 1 --no-deps --offline | $(PYTHON) -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "snarkrs"))'
 comma := ,
 
-.PHONY: release bump version release-build release-matrix check-tag publish-dry-run github-release publish-crates lint test
+.PHONY: release bump version release-build release-matrix check-tag publish-dry-run github-release publish-crates lint test deny
 
 # Crates go first and the tag last, so a tag on GitHub always means the crates are out.
 # Safe to run again after a failure: published crates are skipped and the tag is only
@@ -163,6 +163,7 @@ publish-crates:
 #
 #   make lint                       clippy on every target, native and wasm32, no warnings
 #   make test                       every crate's unit tests, no warnings
+#   make deny                       no RustSec advisory against a crate in Cargo.lock (deny.toml)
 WORKSPACE_FEATURES := $(subst $(comma),$(comma)snarkrs/,snarkrs/$(FEATURES))
 WASM_CRATES := snarkrs-field snarkrs-formats snarkrs-gpu-layout snarkrs-groth16 snarkrs-msm snarkrs-ntt snarkrs-wgpu snarkrs-web
 CI_LOG := target/ci.log
@@ -182,3 +183,8 @@ test:
 	@mkdir -p target
 	set -o pipefail; RUSTFLAGS="-D warnings" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 		$(CARGO) test --locked --release --no-fail-fast --workspace --lib --features $(WORKSPACE_FEATURES) $(NO_WARNINGS)
+
+# cargo-deny is no rustup component: CI installs a pinned release of it, a laptop uses
+# whatever `cargo install cargo-deny` put on PATH.
+deny:
+	cargo deny --locked check advisories

@@ -1,0 +1,9 @@
+# `cargo deny check advisories`, run by `make deny` and the ci workflow: fail on any RustSec
+# advisory against a crate in Cargo.lock, vulnerability, unsound or unmaintained.
+[graph]
+all-features = true
+
+[advisories]
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
