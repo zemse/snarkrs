@@ -40,6 +40,7 @@ use snarkrs_field::bls12_381::Fr;
 use super::{
     add_with, dbl_with, exact_sum, invert_pairs_by, BatchCurve, BatchState, Pt, MAX_DIMS, TABLE, Z,
 };
+use crate::glv::secret::Dit;
 
 /// Bits a digit: radix 16, odd digits, the eight odd multiples of [`TABLE`].
 pub(crate) const WIN: u32 = 4;
@@ -281,6 +282,7 @@ pub fn mul_batch_secret_in<P: BatchCurve>(
     scalars: &[Fr],
     out: &mut [Pt<P::F>],
 ) -> SecretWork {
+    let _dit = Dit::on();
     assert_eq!(points.len(), scalars.len(), "one scalar per point");
     assert_eq!(points.len(), out.len(), "one output per point");
     let s = &mut st.secret;
@@ -368,6 +370,7 @@ pub fn fr_mul(a: &Fr, b: &Fr) -> Fr {
 /// `base^exp` by [`fr_mul`], for a secret base. The exponent is public: which products
 /// run follows its bits and nothing else.
 pub fn fr_pow(base: &Fr, exp: &[u64]) -> Fr {
+    let _dit = Dit::on();
     let mut r = RawFr::ONE;
     let b = RawFr::from_fr(base);
     for i in (0..exp.len() * 64).rev() {
@@ -400,6 +403,7 @@ pub fn scale_secret_powers<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, i
         .par_chunks_mut(SECRET_TASK)
         .enumerate()
         .for_each_init(BatchState::default, |st, (k, chunk)| {
+            let _dit = Dit::on();
             let mut t = fr_mul(&first, &fr_pow(&inc, &[(k * SECRET_TASK) as u64]));
             let mut scalars: Vec<Fr> = (0..chunk.len())
                 .map(|_| {

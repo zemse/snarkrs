@@ -12,33 +12,34 @@
 # not listed here is reported as `unlisted`.
 
 # BN254 ladder, crates/msm/src/glv/secret.rs
-crates/msm/src/glv/secret.rs:95-117 | position | select: the word loop; the mask through black_box; a branch here is a mask become control flow
-crates/msm/src/glv/secret.rs:121-134 | documented | zero_mask: a denominator that is zero, the flagged ladder
-crates/msm/src/glv/secret.rs:140-174 | position | recode: scalar count, parts and digits by position
-crates/msm/src/glv/secret.rs:221-307 | public | mul_batch_secret_in, mul_batch_secret_on: lengths, points at infinity, y of zero, lanes or not
-crates/msm/src/glv/secret.rs:308-310 | documented | a flagged ladder is redone by double-and-add
-crates/msm/src/glv/secret.rs:311-345 | public | results out, buffers zeroed
-crates/msm/src/glv/secret.rs:347-369 | public | fr_pow: the exponent's bits, public
-crates/msm/src/glv/secret.rs:375-414 | public | scale_secret: chunks of 1,024, 512 on the lanes, on the pool
-crates/msm/src/glv/secret.rs:417-424 | scan | lookup: the masked scan; a branch here picks an entry by the digit, as before select's black_box (finding 39)
-crates/msm/src/glv/secret.rs:429-441 | position | dbl_with, add_with: field calls
-crates/msm/src/glv/secret.rs:444-461 | public | invert_pairs: positions, whether a pair has a partner
-crates/msm/src/glv/secret.rs:464-541 | public | ladders: the table of odd multiples, from the points alone
-crates/msm/src/glv/secret.rs:542-545 | public | add_round: ladders by position
-crates/msm/src/glv/secret.rs:546 | documented | zero_mask of x(q) - x(acc): the flagged ladder
-crates/msm/src/glv/secret.rs:547 | public | positions, whether a pair has a partner
-crates/msm/src/glv/secret.rs:548 | position | select of a zeroed denominator: the flagged ladder's mask
-crates/msm/src/glv/secret.rs:549-575 | public | positions, the keep closure by pointer, whether a pair has a partner
-crates/msm/src/glv/secret.rs:576 | scan | the first lookup's call: a branch on the digit before select's black_box (finding 39); bounds checks apart
-crates/msm/src/glv/secret.rs:577-586 | public | rounds by position
-crates/msm/src/glv/secret.rs:587 | documented | zero_mask of 2y: the flagged ladder
-crates/msm/src/glv/secret.rs:588 | public | rounds by position
-crates/msm/src/glv/secret.rs:589 | position | select of a zeroed denominator: the flagged ladder's mask
-crates/msm/src/glv/secret.rs:590-610 | public | rounds, parts and ladders by position
-crates/msm/src/glv/secret.rs:611 | scan | a round's lookup call: a branch on the digit before select's black_box (finding 39); bounds checks apart
-crates/msm/src/glv/secret.rs:612-624 | public | rounds, parts and ladders by position
-crates/msm/src/glv/secret.rs:625 | position | the even correction: the part's sign as a mask
-crates/msm/src/glv/secret.rs:626-638 | public | rounds, parts and ladders by position; the even closure's bounds check on j
+crates/msm/src/glv/secret.rs:87-161 | public | Dit: whether the core has FEAT_DIT, and the DIT the guard found and puts back
+crates/msm/src/glv/secret.rs:175-197 | position | select: the word loop; the mask through black_box; a branch here is a mask become control flow
+crates/msm/src/glv/secret.rs:201-214 | documented | zero_mask: a denominator that is zero, the flagged ladder
+crates/msm/src/glv/secret.rs:220-254 | position | recode: scalar count, parts and digits by position
+crates/msm/src/glv/secret.rs:301-388 | public | mul_batch_secret_in, mul_batch_secret_on: lengths, points at infinity, y of zero, lanes or not
+crates/msm/src/glv/secret.rs:389-391 | documented | a flagged ladder is redone by double-and-add
+crates/msm/src/glv/secret.rs:392-426 | public | results out, buffers zeroed
+crates/msm/src/glv/secret.rs:428-451 | public | fr_pow: the exponent's bits, public
+crates/msm/src/glv/secret.rs:457-497 | public | scale_secret: chunks of 1,024, 512 on the lanes, on the pool
+crates/msm/src/glv/secret.rs:500-507 | scan | lookup: the masked scan; a branch here picks an entry by the digit, as before select's black_box (finding 39)
+crates/msm/src/glv/secret.rs:512-524 | position | dbl_with, add_with: field calls
+crates/msm/src/glv/secret.rs:527-544 | public | invert_pairs: positions, whether a pair has a partner
+crates/msm/src/glv/secret.rs:547-624 | public | ladders: the table of odd multiples, from the points alone
+crates/msm/src/glv/secret.rs:625-628 | public | add_round: ladders by position
+crates/msm/src/glv/secret.rs:629 | documented | zero_mask of x(q) - x(acc): the flagged ladder
+crates/msm/src/glv/secret.rs:630 | public | positions, whether a pair has a partner
+crates/msm/src/glv/secret.rs:631 | position | select of a zeroed denominator: the flagged ladder's mask
+crates/msm/src/glv/secret.rs:632-658 | public | positions, the keep closure by pointer, whether a pair has a partner
+crates/msm/src/glv/secret.rs:659 | scan | the first lookup's call: a branch on the digit before select's black_box (finding 39); bounds checks apart
+crates/msm/src/glv/secret.rs:660-669 | public | rounds by position
+crates/msm/src/glv/secret.rs:670 | documented | zero_mask of 2y: the flagged ladder
+crates/msm/src/glv/secret.rs:671 | public | rounds by position
+crates/msm/src/glv/secret.rs:672 | position | select of a zeroed denominator: the flagged ladder's mask
+crates/msm/src/glv/secret.rs:673-693 | public | rounds, parts and ladders by position
+crates/msm/src/glv/secret.rs:694 | scan | a round's lookup call: a branch on the digit before select's black_box (finding 39); bounds checks apart
+crates/msm/src/glv/secret.rs:695-707 | public | rounds, parts and ladders by position
+crates/msm/src/glv/secret.rs:708 | position | the even correction: the part's sign as a mask
+crates/msm/src/glv/secret.rs:709-721 | public | rounds, parts and ladders by position; the even closure's bounds check on j
 crates/msm/src/glv/batch.rs:582-618 | public | invert_pairs_by: the count and its parity
 crates/msm/src/glv.rs:140-262 | public | field hooks: which endomorphism, by part
 crates/msm/src/glv.rs:353-410 | position | decompose_limbs, decompose4_limbs, mul_shift_round: fixed loops, the basis signs
@@ -67,29 +68,29 @@ crates/msm/src/ifma.rs:447-474 | position | invert_secret: lanes and limbs by po
 crates/msm/src/glv/batch/lanes.rs:33-107 | position | Blk for the two lane fields: limbs by position
 
 # BLS12-381 scalar ladder, crates/msm/src/bls12_381/batch/secret.rs
-crates/msm/src/bls12_381/batch/secret.rs:76-98 | position | select: the word loop; the mask through black_box; a branch here is a mask become control flow
-crates/msm/src/bls12_381/batch/secret.rs:102-199 | position | inv_secret, split_lambda, divrem_z, split_z: fixed loops
-crates/msm/src/bls12_381/batch/secret.rs:204-235 | position | recode: scalar count, parts and digits by position
-crates/msm/src/bls12_381/batch/secret.rs:278-323 | public | mul_batch_secret_in: lengths, points at infinity, y of zero, IFMA or not
-crates/msm/src/bls12_381/batch/secret.rs:324-326 | documented | a flagged ladder is redone by double-and-add
-crates/msm/src/bls12_381/batch/secret.rs:327-358 | public | results out, buffers zeroed
-crates/msm/src/bls12_381/batch/secret.rs:360-385 | public | fr_pow: the exponent's bits, public
-crates/msm/src/bls12_381/batch/secret.rs:393-414 | public | scale_secret_powers: chunks of 1,024 on the pool, a public exponent
-crates/msm/src/bls12_381/batch/secret.rs:418-425 | scan | lookup: the masked scan; a branch here picks an entry by the digit, as before select's black_box (finding 39)
-crates/msm/src/bls12_381/batch/secret.rs:429-500 | public | ladders: the table of odd multiples, from the points alone
-crates/msm/src/bls12_381/batch/secret.rs:501-502 | public | add_round: ladders by position
-crates/msm/src/bls12_381/batch/secret.rs:503 | documented | is_zero of x(q) - x(acc): the flagged ladder
-crates/msm/src/bls12_381/batch/secret.rs:504 | public | positions, whether a pair has a partner
-crates/msm/src/bls12_381/batch/secret.rs:505 | position | select of a zeroed denominator: the flagged ladder's mask
-crates/msm/src/bls12_381/batch/secret.rs:506-532 | public | positions, the keep closure by pointer, whether a pair has a partner
-crates/msm/src/bls12_381/batch/secret.rs:533 | scan | the first lookup's call: a branch on the digit before select's black_box (finding 39); bounds checks apart
-crates/msm/src/bls12_381/batch/secret.rs:534-543 | public | rounds by position
-crates/msm/src/bls12_381/batch/secret.rs:544 | documented | is_zero of 2y: the flagged ladder
-crates/msm/src/bls12_381/batch/secret.rs:545 | public | rounds by position
-crates/msm/src/bls12_381/batch/secret.rs:546 | position | select of a zeroed denominator: the flagged ladder's mask
-crates/msm/src/bls12_381/batch/secret.rs:547-567 | public | rounds, parts and ladders by position
-crates/msm/src/bls12_381/batch/secret.rs:568 | scan | a round's lookup call: a branch on the digit before select's black_box (finding 39); bounds checks apart
-crates/msm/src/bls12_381/batch/secret.rs:569-591 | public | rounds, parts and ladders by position; the even closure's bounds check on j
+crates/msm/src/bls12_381/batch/secret.rs:77-99 | position | select: the word loop; the mask through black_box; a branch here is a mask become control flow
+crates/msm/src/bls12_381/batch/secret.rs:103-200 | position | inv_secret, split_lambda, divrem_z, split_z: fixed loops
+crates/msm/src/bls12_381/batch/secret.rs:205-236 | position | recode: scalar count, parts and digits by position
+crates/msm/src/bls12_381/batch/secret.rs:279-325 | public | mul_batch_secret_in: lengths, points at infinity, y of zero, IFMA or not
+crates/msm/src/bls12_381/batch/secret.rs:326-328 | documented | a flagged ladder is redone by double-and-add
+crates/msm/src/bls12_381/batch/secret.rs:329-360 | public | results out, buffers zeroed
+crates/msm/src/bls12_381/batch/secret.rs:362-388 | public | fr_pow: the exponent's bits, public
+crates/msm/src/bls12_381/batch/secret.rs:396-418 | public | scale_secret_powers: chunks of 1,024 on the pool, a public exponent
+crates/msm/src/bls12_381/batch/secret.rs:422-429 | scan | lookup: the masked scan; a branch here picks an entry by the digit, as before select's black_box (finding 39)
+crates/msm/src/bls12_381/batch/secret.rs:433-504 | public | ladders: the table of odd multiples, from the points alone
+crates/msm/src/bls12_381/batch/secret.rs:505-506 | public | add_round: ladders by position
+crates/msm/src/bls12_381/batch/secret.rs:507 | documented | is_zero of x(q) - x(acc): the flagged ladder
+crates/msm/src/bls12_381/batch/secret.rs:508 | public | positions, whether a pair has a partner
+crates/msm/src/bls12_381/batch/secret.rs:509 | position | select of a zeroed denominator: the flagged ladder's mask
+crates/msm/src/bls12_381/batch/secret.rs:510-536 | public | positions, the keep closure by pointer, whether a pair has a partner
+crates/msm/src/bls12_381/batch/secret.rs:537 | scan | the first lookup's call: a branch on the digit before select's black_box (finding 39); bounds checks apart
+crates/msm/src/bls12_381/batch/secret.rs:538-547 | public | rounds by position
+crates/msm/src/bls12_381/batch/secret.rs:548 | documented | is_zero of 2y: the flagged ladder
+crates/msm/src/bls12_381/batch/secret.rs:549 | public | rounds by position
+crates/msm/src/bls12_381/batch/secret.rs:550 | position | select of a zeroed denominator: the flagged ladder's mask
+crates/msm/src/bls12_381/batch/secret.rs:551-571 | public | rounds, parts and ladders by position
+crates/msm/src/bls12_381/batch/secret.rs:572 | scan | a round's lookup call: a branch on the digit before select's black_box (finding 39); bounds checks apart
+crates/msm/src/bls12_381/batch/secret.rs:573-595 | public | rounds, parts and ladders by position; the even closure's bounds check on j
 crates/msm/src/bls12_381/batch.rs:150-180 | public | ifma_secret: whether the CPU has AVX-512 IFMA
 crates/msm/src/bls12_381/batch.rs:700-803 | public | add_with, dbl_with, invert_pairs_by: the count and its parity
 crates/field/src/bls12_381/raw.rs:287-311 | documented | RawFq::inv: its one test of the input for zero, never taken on a product of nonzero norms

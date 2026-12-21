@@ -43,6 +43,10 @@
 //! The Rust here is written without secret-dependent branches or indices, which the
 //! language does not promise to keep; the tests at the bottom pin the operation and round
 //! counts across scalars.
+//!
+//! The entry points hold [`Dit`] on aarch64. Apple's M1 and M2 have no switch for their
+//! data memory-dependent prefetcher, so there it still sees the ladders' values; x86's
+//! DOITM is the kernel's to set and is not touched.
 
 use ark_ec::short_weierstrass::Affine;
 use ark_ec::CurveGroup;
@@ -78,6 +82,82 @@ pub struct SecretWork {
     /// Ladders redone by double-and-add; zero unless a scalar is one of the values the
     /// module doc names.
     pub redone: u64,
+}
+
+/// PSTATE.DIT set on this thread for as long as the guard lives, on an aarch64 core that
+/// has FEAT_DIT, and put back as it was when it drops; nothing elsewhere. With it set, the
+/// data-processing instructions the field layer runs on take a time independent of their
+/// operands, and on Apple's M3 and later the data memory-dependent prefetcher stays off.
+/// The secret entry points of this module and of `bls12_381::batch::secret` take one.
+pub struct Dit {
+    #[cfg(target_arch = "aarch64")]
+    prev: Option<bool>,
+    /// PSTATE is the thread's: the guard must drop where it was made.
+    _thread: core::marker::PhantomData<*const ()>,
+}
+
+impl Dit {
+    #[inline]
+    pub fn on() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        let prev = std::arch::is_aarch64_feature_detected!("dit").then(|| {
+            // SAFETY: the core has FEAT_DIT, just checked, and the bit changes timing alone.
+            unsafe {
+                let prev = dit::get();
+                dit::set(true);
+                prev
+            }
+        });
+        Dit {
+            #[cfg(target_arch = "aarch64")]
+            prev,
+            _thread: core::marker::PhantomData,
+        }
+    }
+
+    /// Whether PSTATE.DIT is set on this thread; `false` where there is none.
+    pub fn is_set() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("dit") {
+            // SAFETY: as in `on`.
+            return unsafe { dit::get() };
+        }
+        false
+    }
+}
+
+impl Drop for Dit {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(prev) = self.prev {
+            // SAFETY: as in `on`; `prev` is only `Some` on a core with FEAT_DIT.
+            unsafe { dit::set(prev) }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod dit {
+    use core::arch::asm;
+
+    /// No `nomem`: the asm is then a compiler barrier, so loads and stores of the ladder are
+    /// not moved out of the window.
+    #[target_feature(enable = "dit")]
+    pub(super) unsafe fn get() -> bool {
+        let v: u64;
+        asm!("mrs {}, DIT", out(reg) v, options(nostack, preserves_flags));
+        v >> 24 & 1 == 1
+    }
+
+    #[target_feature(enable = "dit")]
+    pub(super) unsafe fn set(on: bool) {
+        if on {
+            asm!("msr DIT, #1", options(nostack, preserves_flags));
+        } else {
+            asm!("msr DIT, #0", options(nostack, preserves_flags));
+        }
+    }
 }
 
 /// Digits of a part on `F`.
@@ -237,6 +317,7 @@ where
     P: RawCurve + ark_ec::short_weierstrass::SWCurveConfig<ScalarField = Fr>,
     P::RF: GlvField,
 {
+    let _dit = Dit::on();
     #[cfg(target_arch = "x86_64")]
     let laned = lanes::available::<P::RF>();
     #[cfg(not(target_arch = "x86_64"))]
@@ -350,6 +431,7 @@ pub fn fr_mul(a: &Fr, b: &Fr) -> Fr {
 /// `base^exp` by [`fr_mul`], for a secret base. The exponent is public: which products
 /// run follows its bits and nothing else.
 pub fn fr_pow(base: &Fr, exp: &[u64]) -> Fr {
+    let _dit = Dit::on();
     let mut r = RawFr::from_fr(&<Fr as ark_ff::Field>::ONE);
     let b = RawFr::from_fr(base);
     for i in (0..exp.len() * 64).rev() {
@@ -398,6 +480,7 @@ where
     points.par_chunks_mut(task).enumerate().for_each_init(
         SecretState::default,
         |st, (k, chunk)| {
+            let _dit = Dit::on();
             let mut t = fr_mul(&first, &fr_pow(&inc, &[(k * task) as u64]));
             let mut scalars: Vec<Fr> = (0..chunk.len())
                 .map(|_| {
@@ -767,6 +850,53 @@ mod tests {
             w.rounds,
             TABLE as u64 + (nd - 1) * WIN as u64 + nd * dims - 1 + dims
         );
+    }
+
+    /// The guard sets DIT where the core has it and puts back what it found, whether that
+    /// was clear or set, nested or not, and the secret entry points leave it as they found it.
+    #[test]
+    fn dit_is_set_inside_and_restored_after() {
+        let has = {
+            #[cfg(target_arch = "aarch64")]
+            {
+                std::arch::is_aarch64_feature_detected!("dit")
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                false
+            }
+        };
+        let before = Dit::is_set();
+        {
+            let _outer = Dit::on();
+            assert_eq!(Dit::is_set(), has);
+            {
+                let _inner = Dit::on();
+                assert_eq!(Dit::is_set(), has);
+            }
+            assert_eq!(Dit::is_set(), has, "an inner guard keeps the outer's");
+        }
+        assert_eq!(Dit::is_set(), before);
+        if has {
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: the core has FEAT_DIT.
+            unsafe {
+                dit::set(true);
+                drop(Dit::on());
+                assert!(Dit::is_set(), "a guard over a set DIT leaves it set");
+                dit::set(false);
+                drop(Dit::on());
+                assert!(!Dit::is_set(), "a guard over a clear DIT leaves it clear");
+                dit::set(before);
+            }
+        }
+        let g = Projective::<g1::Config>::generator().into_affine();
+        let mut got = vec![g; 3];
+        scale_secret_in(&mut SecretState::default(), &mut got, &[Fr::from(5u64); 3]);
+        assert_eq!(got[0], (g * Fr::from(5u64)).into_affine());
+        assert_eq!(Dit::is_set(), before);
+        assert_eq!(fr_inv(&Fr::from(2u64)) * Fr::from(2u64), Fr::one());
+        assert_eq!(Dit::is_set(), before);
     }
 
     /// The scalars' and the partial sums' buffers are sized before the first goes in, so
