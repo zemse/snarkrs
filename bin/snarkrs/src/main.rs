@@ -1143,6 +1143,9 @@ fn with_tip(mut e: clap::Error) -> clap::Error {
 }
 
 fn main() -> ExitCode {
+    // Every command, before any secret is read: an entropy string, a contribution's key, a
+    // witness or the random check's scalars.
+    no_core_dumps();
     // A `+adx,+bmi2` build runs mulx everywhere; say so instead of dying on SIGILL.
     #[cfg(all(
         target_arch = "x86_64",
@@ -2478,10 +2481,6 @@ fn run_prove<C: CliCurve>(
         Some(_) => None,
         None => backend.kind().map(backend_of).transpose()?,
     };
-    // This process is about to hold the witness in the clear. `panic = "abort"` means a crash
-    // runs no destructor, so nothing below gets to scrub it, and a core file would write it
-    // to disk.
-    no_core_dumps();
     let load = || {
         match subgroup_check {
             true => ProvingKeyOf::<C>::load_subgroup_checked(zkey),
@@ -2750,11 +2749,12 @@ fn run_prove<C: CliCurve>(
     Ok(())
 }
 
-/// No core file for this process, so a crash while the witness is in memory cannot write it
-/// to disk. On Linux the process is also marked non-dumpable, which additionally stops
-/// another process of the same user from attaching to it or reading `/proc/<pid>/mem`.
-/// Best effort: failures are ignored, because refusing to prove would not make anything
-/// safer.
+/// No core file for this process or the witness binaries it runs, so a crash while a
+/// witness or a contribution's key is in memory cannot write it to disk: `panic = "abort"`
+/// means a crash runs no destructor, so nothing gets to scrub it first. On Linux the
+/// process is also marked non-dumpable, which additionally stops another process of the
+/// same user from attaching to it or reading `/proc/<pid>/mem`. Best effort: failures are
+/// ignored, because refusing to run would not make anything safer.
 fn no_core_dumps() {
     #[cfg(unix)]
     {

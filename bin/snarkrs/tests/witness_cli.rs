@@ -520,3 +520,45 @@ fn a_native_binary_runs_only_with_native() {
     assert!(marker.exists(), "{line} did not run the executable");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// cli-supply-chain-5: `wtns calculate` runs with no core file allowed, as `prove` always
+/// did, and so does the native binary it starts. The shell raises the soft limit first, so
+/// the binary would see it unless snarkrs had lowered it.
+#[cfg(unix)]
+#[test]
+fn wtns_calculate_leaves_no_core_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(tiny) = tiny_mul() else { return };
+    let dir = scratch("no-core");
+    let limit = dir.join("limit");
+    let bin = dir.join("circuit");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nulimit -c > '{}'\ncp '{}' \"$2\"\n",
+            limit.display(),
+            tiny.join("circuit.wtns").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("circuit.dat"), b"").unwrap();
+    let line = format!(
+        "ulimit -c 1024 || exit 77; exec '{}' wc circuit '{}' w.wtns --native",
+        env!("CARGO_BIN_EXE_snarkrs"),
+        tiny.join("input.json").display()
+    );
+    let o = Command::new("sh")
+        .args(["-c", &line])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    if o.status.code() == Some(77) {
+        resources::skip("the hard core-file limit is under 1024 blocks");
+        return;
+    }
+    expect(&o, 0, &line);
+    assert_eq!(std::fs::read_to_string(&limit).unwrap().trim(), "0");
+    std::fs::remove_dir_all(&dir).ok();
+}

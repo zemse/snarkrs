@@ -87,7 +87,7 @@ witness-wasm = ["snarkrs-witness/wasm", "snarkrs-lib/witness-wasm"]
 # dhat nor builds the binary that would install its allocator.
 dhat-heap = ["dep:dhat"]
 
-# setrlimit and prctl, so `prove` leaves no core file with the witness in it. Already in the
+# setrlimit and prctl, so no command leaves a core file with a secret in it. Already in the
 # tree; declared because this crate calls it.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
