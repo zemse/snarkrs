@@ -78,6 +78,61 @@ fn grouped_witness_faults_are_retried_to_the_cpu_result() {
     faults_are_retried(BlsMetalBackend::new, "js_2x2_d16");
 }
 
+/// Keeps the ones sums on the device until dropped.
+struct DeviceOnes;
+impl DeviceOnes {
+    fn new() -> Self {
+        super::backend::DEVICE_ONES.set(true);
+        Self
+    }
+}
+impl Drop for DeviceOnes {
+    fn drop(&mut self) {
+        super::backend::DEVICE_ONES.set(false);
+    }
+}
+
+/// The same with the ones sums on the device, where a proof with more ones than the host
+/// takes has them: their three dispatches and partials under every fault.
+#[test]
+fn device_ones_faults_are_retried_to_the_cpu_result() {
+    let _device = DeviceOnes::new();
+    faults_are_retried(BlsMetalBackend::new, "tiny_mul");
+}
+
+/// The ones sums on the host and on the device both give the CPU's MSMs, the host's with
+/// two or three dispatches fewer, and a wrong store behind any wait is still refused with the
+/// device's partials read back.
+#[test]
+fn ones_sums_agree_on_the_host_and_the_device() {
+    let _reset = Reset;
+    for name in ["tiny_mul", "js_1x1_d8", "js_2x2_d16"] {
+        let Some((pk, w)) = load(name) else {
+            return;
+        };
+        let want = merged(
+            BlsCpuBackend::new()
+                .prepare(load(name).unwrap().0)
+                .unwrap()
+                .h_and_msms(&w, &mut StageTimings::default())
+                .unwrap(),
+        );
+        let c = BlsMetalBackend::new().unwrap().prepare_circuit(pk).unwrap();
+        let c: &dyn PreparedCircuit<Bls12_381> = &c;
+        inject::arm(None);
+        assert_eq!(run(c, &w).unwrap(), want, "{name}, host");
+        let host = inject::dispatches();
+        let _device = DeviceOnes::new();
+        inject::arm(None);
+        assert_eq!(run(c, &w).unwrap(), want, "{name}, device");
+        // L's is not encoded when every one is public.
+        let more = inject::dispatches() - host;
+        assert!((2..=3).contains(&more), "{name}: {more}");
+    }
+    let _device = DeviceOnes::new();
+    wrong_stores_are_retried("js_1x1_d8");
+}
+
 /// The same with every accumulation cut in time, five entries of a slice a dispatch and
 /// the open runs in their state slots between two, which a circuit this small is not on
 /// its own: a retry runs over the state a stopped attempt left.

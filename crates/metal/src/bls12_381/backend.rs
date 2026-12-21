@@ -39,7 +39,7 @@ use objc2::rc::autoreleasepool;
 use objc2_metal::MTLBuffer;
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
-use snarkrs_field::bls12_381::raw::RawFq2;
+use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_field::{BigInteger, CurveGroup, One, PrimeField, Zero};
 use snarkrs_formats::ProvingKeyOf;
@@ -820,34 +820,36 @@ impl BlsMetalCircuit {
         let words = |buf, k: usize| Words { buf, off: 4 * k };
         let ones = |k| words(&sc.ones, k);
         let (n, n_l) = (c.ones, c.ones - c.ones_public);
-        encode_ones(
-            &g.msm,
-            Group::G1,
-            sub,
-            ones(0),
-            n,
-            g1(off_a),
-            &sc.ones_partials[0],
-        );
-        encode_ones(
-            &g.msm,
-            Group::G1,
-            sub,
-            ones(0),
-            n,
-            g1(off_b1),
-            &sc.ones_partials[1],
-        );
-        let l1 = ones(c.ones_public);
-        encode_ones(
-            &g.msm,
-            Group::G1,
-            sub,
-            l1,
-            n_l,
-            g1(off_l),
-            &sc.ones_partials[2],
-        );
+        if !host_ones(c) {
+            encode_ones(
+                &g.msm,
+                Group::G1,
+                sub,
+                ones(0),
+                n,
+                g1(off_a),
+                &sc.ones_partials[0],
+            );
+            encode_ones(
+                &g.msm,
+                Group::G1,
+                sub,
+                ones(0),
+                n,
+                g1(off_b1),
+                &sc.ones_partials[1],
+            );
+            let l1 = ones(c.ones_public);
+            encode_ones(
+                &g.msm,
+                Group::G1,
+                sub,
+                l1,
+                n_l,
+                g1(off_l),
+                &sc.ones_partials[2],
+            );
+        }
         if let Some(b2) = &self.b_g2_gpu {
             let n = c.ones - job.ones_g2;
             encode_ones(
@@ -862,17 +864,56 @@ impl BlsMetalCircuit {
         }
     }
 
-    /// A, B-in-G1, L and the GPU's share of B-in-G2, once the submission has completed.
+    /// The ones sums of A, B-in-G1 and L on this thread, from the bases the device holds:
+    /// what [`host_ones`] takes from the device's three dispatches.
+    fn ones_on_host(&self, sc: &ProofScratch, c: &Classes) -> [Xyzz<RawFq>; 3] {
+        let [off_a, off_b1, _, off_l] = self.g1_offsets();
+        // SAFETY: the key's bases, packed when the circuit was prepared and written by
+        // nothing since, and the ones this proof's pack listed.
+        let (bases, ones) = unsafe {
+            (
+                core::slice::from_raw_parts(
+                    self.g1.contents().as_ptr() as *const PackedG1Affine,
+                    self.g1.length() / core::mem::size_of::<PackedG1Affine>(),
+                ),
+                core::slice::from_raw_parts(sc.ones.contents().as_ptr() as *const u32, c.ones),
+            )
+        };
+        let sum = |ones: &[u32], off: u32| {
+            let mut acc = Xyzz::<RawFq>::ZERO;
+            for &i in ones {
+                let p = &bases[off.wrapping_add(i) as usize];
+                if !p.is_infinity() {
+                    acc.madd(p.x.to_raw(), p.y.to_raw());
+                }
+            }
+            acc
+        };
+        [
+            sum(ones, off_a),
+            sum(ones, off_b1),
+            sum(&ones[c.ones_public..], off_l),
+        ]
+    }
+
+    /// A, B-in-G1, L and the GPU's share of B-in-G2, once the submission has completed;
+    /// `ones` are the host's ones sums when it made them.
     /// A partial that fails the readback checks is a device fault (see `read_points`).
     fn witness_results(
         &self,
         sc: &ProofScratch,
         job: &WitnessJob,
+        ones: Option<[Xyzz<RawFq>; 3]>,
     ) -> Result<(G1Projective, G1Projective, G1Projective, G2Projective), ProveError> {
         let c = &job.c;
-        let mut a = combine_ones::<g1::Config>(&sc.ones_partials[0], c.ones)?;
-        let mut b = combine_ones::<g1::Config>(&sc.ones_partials[1], c.ones)?;
-        let mut l = combine_ones::<g1::Config>(&sc.ones_partials[2], c.ones - c.ones_public)?;
+        let [mut a, mut b, mut l] = match ones {
+            Some(sums) => sums,
+            None => [
+                combine_ones::<g1::Config>(&sc.ones_partials[0], c.ones)?,
+                combine_ones::<g1::Config>(&sc.ones_partials[1], c.ones)?,
+                combine_ones::<g1::Config>(&sc.ones_partials[2], c.ones - c.ones_public)?,
+            ],
+        };
         let mut b2 = match self.b_g2_gpu {
             Some(_) => combine_ones::<g2::Config>(&sc.ones_g2, c.ones - job.ones_g2)?,
             None => snarkrs_field::bls12_381::point::Xyzz::ZERO,
@@ -1042,11 +1083,16 @@ impl BlsMetalCircuit {
                         self.encode_ones(&mut sub, sc, &job);
                         self.encode_h(&mut sub, sc, &h);
                     }
+                    // A few ones are summed here while the device runs what is committed.
+                    let ones = host_ones(c).then(|| {
+                        sub.mark();
+                        self.ones_on_host(sc, c)
+                    });
                     sub.finish()?;
                     if h_written {
                         self.h_in_field(sc)?;
                     }
-                    let (a, b1, l, b2) = self.witness_results(sc, &job)?;
+                    let (a, b1, l, b2) = self.witness_results(sc, &job, ones)?;
                     let hg = projective(&combine::<g1::Config>(&h.0, &h.1, 0, 0)?);
                     Ok((a, b1, l, hg, b2))
                 })
@@ -1252,6 +1298,27 @@ impl Mode {
             Mode::Grouped { plan, groups, .. } => format!("grouped {groups} groups {plan:?}"),
         }
     }
+}
+
+/// Most ones a proof sums on the host. On the device a ones sum is a dispatch of chains
+/// and folds, 0.6 ms each of the three however few the ones (1.77 ms at 2^18 for 216 of
+/// them, 1.50 at 2^17 for 105); on the host it is a mixed addition a one on the thread
+/// that would otherwise wait on the device, 0.3 us each.
+const ONES_HOST: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's way to keep the ones sums on the device whatever their count.
+    pub(crate) static DEVICE_ONES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host sums the ones of A, B-in-G1 and L, and the device none of them.
+fn host_ones(c: &Classes) -> bool {
+    #[cfg(test)]
+    if DEVICE_ONES.get() {
+        return false;
+    }
+    c.ones <= ONES_HOST
 }
 
 /// Most members a group gets: a value repeated more often is split over several groups,
