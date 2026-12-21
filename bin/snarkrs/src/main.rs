@@ -33,6 +33,7 @@
 //!                  both forms: [--check exact|random] [--strict] [--max-beacon-exp N]
 //!   snarkrs zkey export verificationkey [circuit_final.zkey] [circuit_vk.json]    (zkev)
 //!   snarkrs zkey export solidityverifier [circuit_final.zkey] [verifier.sol]     (zkesv)
+//!                  both: [--allow-unblinded] [--strict]
 //!   snarkrs zkey export bellman <in.zkey> [circuit.mpcparams]              (zkeb)
 //!   snarkrs zkey bellman contribute bn128 <in.mpcparams> <out.mpcparams> [-e=TEXT] (zkbc)
 //!   snarkrs zkey import bellman <old.zkey> <in.mpcparams> <new.zkey> [-n=NAME]    (zkib)
@@ -62,7 +63,8 @@
 //! on, `groth16 setup --strict` refuses a circuit with custom gates, which snarkjs sets up
 //! and we warn on, and
 //! `zkey export verificationkey` and `solidityverifier` take `--allow-unblinded`: without
-//! it they refuse a key with no phase-2 contribution, which snarkjs exports.
+//! it they refuse a key with no phase-2 contribution, which snarkjs exports. They warn on
+//! a key whose phase 2 records no contribution or beacons alone, and `--strict` refuses it.
 //!
 //! The curve is the files', as in snarkjs: the zkey's header for `groth16 prove` and
 //! `fullprove`, the vkey's `curve` for `groth16 verify`, the wasm's prime for `wtns
@@ -842,6 +844,17 @@ impl VerifyStrict {
     }
 }
 
+/// What the verifier exports refuse beyond snarkjs. Ours, not snarkjs'.
+#[derive(clap::Args)]
+struct ExportStrict {
+    /// Refuse a key whose phase 2 records no contribution, or beacons alone, which is
+    /// exported with a warning otherwise, as snarkjs exports it: nothing in it shows that
+    /// anyone kept delta secret. The record kind is covered by no hash, so this catches a
+    /// mistake, not someone who relabels a beacon.
+    #[arg(long)]
+    strict: bool,
+}
+
 /// How `zkey verify` checks the A, B1 and B2 sections. Ours, not snarkjs'.
 #[derive(clap::Args)]
 struct VerifyCheck {
@@ -922,6 +935,8 @@ enum ZkeyExportCmd {
         /// exports it without asking. For development keys only.
         #[arg(long)]
         allow_unblinded: bool,
+        #[command(flatten)]
+        strict: ExportStrict,
     },
     /// Write a Solidity verifier with snarkjs' interface.
     ///
@@ -940,6 +955,8 @@ enum ZkeyExportCmd {
         /// exports it without asking. For development keys only.
         #[arg(long)]
         allow_unblinded: bool,
+        #[command(flatten)]
+        strict: ExportStrict,
     },
     /// Write the zkey as a bellman MPCParameters file for Zcash's phase2 tool.
     ///
@@ -2006,9 +2023,11 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                     zkey,
                     out,
                     allow_unblinded,
+                    strict,
                 },
         } => {
             log::info("EXPORT VERIFICATION KEY STARTED");
+            check_phase2(&zkey, strict.strict)?;
             match (probe::zkey_curve(&zkey), allow_unblinded) {
                 // The BN254 export is snarkrs-ceremony's; formats' writes the same file, on
                 // either curve.
@@ -2034,6 +2053,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
                     zkey,
                     out,
                     allow_unblinded,
+                    strict,
                 },
         } => {
             // snarkjs renders its BN254 template from any key, so on BLS12-381 it writes a
@@ -2043,6 +2063,7 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             // snarkjs builds the contract from the verification key, and prints that
             // export's three lines on the way.
             log::info("EXPORT VERIFICATION KEY STARTED");
+            check_phase2(&zkey, strict.strict)?;
             let source = if allow_unblinded {
                 solidity::solidity_verifier_allowing_unblinded(&zkey)
             } else {
@@ -2172,6 +2193,45 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
 /// the BN254 command, whose own open says what is wrong with it.
 fn curve_or_bn254(curve: Result<CurveId, ZkeyError>) -> CurveId {
     curve.unwrap_or(CurveId::Bn254)
+}
+
+/// A verifier export's warning, or under `--strict` its refusal, for a key whose phase 2
+/// records no contribution or beacons alone. A section 10 that does not read is the same.
+fn check_phase2(zkey: &Path, strict: bool) -> Result<()> {
+    let kinds = match curve_or_bn254(probe::zkey_curve(zkey)) {
+        CurveId::Bn254 => phase2_kinds::<Bn254>(zkey),
+        CurveId::Bls12_381 => phase2_kinds::<Bls12_381>(zkey),
+    };
+    let problem = match kinds {
+        Ok(kinds) if kinds.is_empty() => format!(
+            "{} records no phase-2 contribution, so nothing shows that anyone kept its delta \
+             secret",
+            zkey.display()
+        ),
+        Ok(kinds) if kinds.iter().all(|k| *k == ContributionKind::Beacon) => format!(
+            "every phase-2 contribution to {} is a beacon, so its delta follows from public \
+             values and anyone can forge a proof against it",
+            zkey.display()
+        ),
+        Ok(_) => return Ok(()),
+        Err(e) => format!(
+            "the phase-2 contributions of {} do not read: {e}",
+            zkey.display()
+        ),
+    };
+    if strict {
+        anyhow::bail!("{problem}; --strict refuses it");
+    }
+    log::warn(problem);
+    Ok(())
+}
+
+/// The kind of each record in `zkey`'s section 10, oldest first.
+fn phase2_kinds<C: CeremonyCurve>(zkey: &Path) -> Result<Vec<ContributionKind>> {
+    let file =
+        snarkrs_formats::binfile::BinFile::open(zkey, setup::ZKEY_MAGIC, setup::ZKEY_MAX_VERSION)?;
+    let mpc = zkey_mpc::MpcParamsOf::<C>::read(file.unique_section(setup::S_MPC_PARAMS)?)?;
+    Ok(mpc.contributions.iter().map(|c| c.kind).collect())
 }
 
 /// The key-scaling engine of a contribution, as `--backend` picks it on the key's curve.

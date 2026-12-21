@@ -152,3 +152,63 @@ fn groth16_setup_strict_refuses_custom_gates() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+const HASH: &str = "abababababababababababababababababababababababababababababababab";
+
+/// The verification key and Solidity exports warn on a phase 2 of beacons alone or of no
+/// contribution, and refuse it under `--strict`, writing nothing; a key with a contribution
+/// exports the same bytes either way.
+#[test]
+fn verifier_exports_strict_refuse_a_phase2_without_a_contribution() {
+    let Some(art) = artifacts(
+        "tiny_mul",
+        &["circuit.r1cs"],
+        "verifier_exports_strict_refuse_a_phase2_without_a_contribution",
+    ) else {
+        return;
+    };
+    let dir = scratch("export");
+    let r1cs = art.join("circuit.r1cs");
+    run(&dir, "ptn bn128 4 p0.ptau", 0);
+    run(&dir, "ptc p0.ptau p1.ptau -e=some", 0);
+    run(&dir, "pt2 p1.ptau p.ptau", 0);
+    run(&dir, &format!("g16s {} p.ptau k0.zkey", r1cs.display()), 0);
+    run(&dir, &format!("zkb k0.zkey b.zkey {HASH} 10"), 0);
+    run(&dir, "zkc k0.zkey k1.zkey -e=other", 0);
+
+    for (cmd, out) in [
+        ("zkey export verificationkey", "vk.json"),
+        ("zkey export solidityverifier", "v.sol"),
+    ] {
+        let e = run(&dir, &format!("{cmd} b.zkey {out}"), 0);
+        assert!(
+            e.contains("warning: every phase-2 contribution"),
+            "{cmd}: {e}"
+        );
+        std::fs::remove_file(dir.join(out)).unwrap();
+        let e = run(&dir, &format!("{cmd} b.zkey {out} --strict"), 1);
+        assert!(e.contains("is a beacon"), "{cmd}: {e}");
+        assert!(e.contains("--strict refuses it"), "{cmd}: {e}");
+        assert!(!dir.join(out).exists(), "{cmd} wrote {out}");
+
+        let e = run(&dir, &format!("{cmd} k0.zkey {out} --allow-unblinded"), 0);
+        assert!(e.contains("records no phase-2 contribution"), "{cmd}: {e}");
+        std::fs::remove_file(dir.join(out)).unwrap();
+        run(
+            &dir,
+            &format!("{cmd} k0.zkey {out} --allow-unblinded --strict"),
+            1,
+        );
+        assert!(!dir.join(out).exists(), "{cmd} wrote {out}");
+
+        let e = run(&dir, &format!("{cmd} k1.zkey {out}"), 0);
+        assert!(!e.contains("warning"), "{cmd}: {e}");
+        let plain = std::fs::read(dir.join(out)).unwrap();
+        let e = run(&dir, &format!("{cmd} k1.zkey {out} -strict"), 0);
+        assert!(!e.contains("warning"), "{cmd}: {e}");
+        assert_eq!(std::fs::read(dir.join(out)).unwrap(), plain, "{cmd}");
+    }
+    run(&dir, "zkev b.zkey vk.json --strict", 1);
+    run(&dir, "zkesv b.zkey v.sol --strict", 1);
+    std::fs::remove_dir_all(&dir).ok();
+}

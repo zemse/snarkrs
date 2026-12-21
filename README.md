@@ -153,7 +153,7 @@ snarkrs powersoftau truncate powersoftau.ptau [--power 8,10]  # powersoftau_01.p
 snarkrs groth16 setup circuit.r1cs powersoftau.ptau circuit_0000.zkey [--strict]
 snarkrs zkey contribute circuit_0000.zkey circuit_final.zkey -e=...
 snarkrs zkey verify circuit.r1cs powersoftau.ptau circuit_final.zkey [--check exact|random] [--strict]
-snarkrs zkey export verificationkey circuit_final.zkey verification_key.json
+snarkrs zkey export verificationkey circuit_final.zkey verification_key.json [--strict]
 snarkrs groth16 prove circuit_final.zkey witness.wtns proof.json public.json \
         [--backend auto|cpu|wgpu|metal|cuda] [--stage-timings] [--self-verify true|false] \
         [--vkey verification_key.json] [--constant-work]
@@ -202,7 +202,9 @@ hides it).
 
 `--strict` refuses what snarkjs takes and the default takes with a warning on stderr:
 `groth16 verify` a field string with leading zeros in public.json or proof.json, `groth16
-setup` a circuit with circom's custom gates, which its key leaves unconstrained.
+setup` a circuit with circom's custom gates, which its key leaves unconstrained, and `zkey
+export verificationkey` and `solidityverifier` a key whose phase 2 records no contribution
+or beacons alone, whose delta nobody can be shown to have kept secret.
 
 ### BLS12-381
 
