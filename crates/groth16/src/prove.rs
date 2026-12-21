@@ -239,8 +239,8 @@ fn blinded_with<C: Groth16Curve>(
     //
     // The blinder terms ride alongside: they need only the key and `(r, s)`, so nothing
     // in them waits on the witness, on `H` or on an MSM output, and on a GPU backend
-    // stages 0-9 leave every host core idle. That moves about 0.4 ms of stage 11's 0.55
-    // ms of scalar multiplication off the critical path.
+    // stages 0-9 leave every host core idle. That moves about 60% of stage 11's scalar
+    // multiplication off the critical path.
     //
     // A plain thread, not `rayon::join`. Called from outside the pool, `join` injects
     // both closures and parks the caller, so stages 0-9 would run *on* a rayon worker
@@ -316,7 +316,7 @@ fn check_witness_shape<C: Curve>(
 /// thread and the cheap half goes to a thread of its own. See [`prove_blinded`] for
 /// why a rayon worker is the wrong place for the blocking half.
 #[cfg(not(target_family = "wasm"))]
-fn spawn_terms<C: Curve, T: Send>(
+fn spawn_terms<C: Groth16Curve, T: Send>(
     pk: &ProvingKeyOf<C>,
     r: C::ScalarField,
     s: C::ScalarField,
@@ -338,7 +338,7 @@ fn spawn_terms<C: Curve, T: Send>(
 /// they were always computed. The browser prover does not reach this function at all: it
 /// drives the stages itself and calls [`assemble`].
 #[cfg(target_family = "wasm")]
-fn spawn_terms<C: Curve, T>(
+fn spawn_terms<C: Groth16Curve, T>(
     pk: &ProvingKeyOf<C>,
     r: C::ScalarField,
     s: C::ScalarField,
@@ -352,10 +352,10 @@ fn spawn_terms<C: Curve, T>(
 ///
 /// Split out of [`assemble_from_terms`] so [`prove_blinded`] can compute them while
 /// stages 0 to 9 are still running: nothing here touches the witness or an MSM output, and
-/// these four are about 70% of stage 11's scalar arithmetic. `r` and `s` travel with the
+/// these four are about 60% of stage 11's scalar arithmetic. `r` and `s` travel with the
 /// products so the combination cannot be handed terms built from different blinders than
 /// the ones it goes on to multiply by.
-struct BlinderTerms<C: Curve> {
+struct BlinderTerms<C: Groth16Curve> {
     r: C::ScalarField,
     s: C::ScalarField,
     delta_g1_r: C::G1,
@@ -364,16 +364,24 @@ struct BlinderTerms<C: Curve> {
     delta_g2_s: C::G2,
 }
 
-impl<C: Curve> BlinderTerms<C> {
+impl<C: Groth16Curve> BlinderTerms<C> {
+    /// The products go through the curve's constant-time ladders: `r` alone unblinds `A`
+    /// and `s` alone `B`, against the public key.
     fn new(pk: &ProvingKeyOf<C>, r: C::ScalarField, s: C::ScalarField) -> Self {
         stage!("s11 blind terms (4 scalar multiplications)", {
+            let mut ks = [r, s, C::fr_mul_secret(&r, &s)];
+            let mut g1 = [pk.delta_g1; 3];
+            C::scale_g1_secret(&mut g1, &ks);
+            let mut g2 = [pk.delta_g2];
+            C::scale_g2_secret(&mut g2, &ks[1..2]);
+            zeroize::Zeroize::zeroize(&mut ks);
             Self {
                 r,
                 s,
-                delta_g1_r: pk.delta_g1 * r,
-                delta_g1_s: pk.delta_g1 * s,
-                delta_g1_rs: pk.delta_g1 * (r * s),
-                delta_g2_s: pk.delta_g2 * s,
+                delta_g1_r: g1[0].into_group(),
+                delta_g1_s: g1[1].into_group(),
+                delta_g1_rs: g1[2].into_group(),
+                delta_g2_s: g2[0].into_group(),
             }
         })
     }
@@ -388,7 +396,7 @@ impl<C: Curve> BlinderTerms<C> {
 /// lines into that crate instead is how a transcription error gets into one backend and not
 /// the other, and the one term that invites it is `s * pi_a`: that is the *blinded* A, not
 /// the raw MSM.
-pub fn assemble<C: Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
+pub fn assemble<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     pk: &ProvingKeyOf<C>,
     m: &MsmOutputsOf<C>,
     rng: &mut R,
@@ -402,7 +410,7 @@ pub fn assemble<C: Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
 
 /// [`assemble`] with [`crate::trace::blinders`], for a trace: the proof it returns is one
 /// nobody may publish, for the reasons [`prove_trace`] gives.
-pub fn assemble_trace<C: Curve>(
+pub fn assemble_trace<C: Groth16Curve>(
     pk: &ProvingKeyOf<C>,
     m: &MsmOutputsOf<C>,
     timings: &mut StageTimings,
@@ -411,7 +419,7 @@ pub fn assemble_trace<C: Curve>(
     assemble_with(pk, m, r, s, timings)
 }
 
-fn assemble_with<C: Curve>(
+fn assemble_with<C: Groth16Curve>(
     pk: &ProvingKeyOf<C>,
     m: &MsmOutputsOf<C>,
     r: C::ScalarField,
@@ -427,7 +435,7 @@ fn assemble_with<C: Curve>(
 /// The combination half of stage 11. This is the one copy of the algebra: [`assemble_with`]
 /// and [`prove_blinded`] differ only in when [`BlinderTerms`] gets computed, never in
 /// what is combined.
-fn assemble_from_terms<C: Curve>(
+fn assemble_from_terms<C: Groth16Curve>(
     pk: &ProvingKeyOf<C>,
     m: &MsmOutputsOf<C>,
     terms: &BlinderTerms<C>,
@@ -446,9 +454,13 @@ fn assemble_from_terms<C: Curve>(
         let pi_a = m.a_g1 + pk.alpha_g1 + terms.delta_g1_r;
         let pi_b = m.b_g2 + pk.beta_g2 + terms.delta_g2_s;
         let pib1 = m.b_g1 + pk.beta_g1 + terms.delta_g1_s;
-        // These two wait on the MSM outputs but not on each other.
-        let (a_s, b1_r) = rayon::join(|| pi_a * s, || pib1 * r);
-        let pi_c = m.l_g1 + m.h_g1 + a_s + b1_r - terms.delta_g1_rs;
+        // One batch of two ladders, as constant time as the terms', from points made
+        // affine without a variable-time inversion: `pib1` is as secret as `s`.
+        let mut ks = [s, r];
+        let mut ab = [C::affine_g1_secret(&pi_a), C::affine_g1_secret(&pib1)];
+        C::scale_g1_secret(&mut ab, &ks);
+        zeroize::Zeroize::zeroize(&mut ks);
+        let pi_c = m.l_g1 + m.h_g1 + ab[0] + ab[1] - terms.delta_g1_rs;
         (pi_a, pi_b, pi_c)
     });
 
@@ -729,6 +741,156 @@ mod tests {
                 Err(VerifyError::PairingFailed)
             ));
         });
+    }
+
+    /// A key with random `alpha`, `beta` and `delta` and nothing else: all stage 11 reads.
+    fn blinding_key<C: Groth16Curve>(rng: &mut StdRng) -> ProvingKeyOf<C> {
+        let g1 = |rng: &mut StdRng| (C::G1::generator() * C::ScalarField::rand(rng)).into_affine();
+        let g2 = |rng: &mut StdRng| (C::G2::generator() * C::ScalarField::rand(rng)).into_affine();
+        ProvingKeyOf::<C> {
+            n_vars: 0,
+            n_public: 0,
+            domain_size: 0,
+            alpha_g1: g1(rng),
+            beta_g1: g1(rng),
+            beta_g2: g2(rng),
+            delta_g1: g1(rng),
+            delta_g2: g2(rng),
+            a_query: Vec::new(),
+            b_g1_query: Vec::new(),
+            b_g2_query: Vec::new(),
+            l_query: Vec::new(),
+            h_query: Vec::new(),
+            h_basis: snarkrs_formats::HBasis::SnarkjsOddCoset,
+            coeffs: snarkrs_formats::CoefficientsOf {
+                row_ptr: [Vec::new(), Vec::new()],
+                signal: [Vec::new(), Vec::new()],
+                value_id: [Vec::new(), Vec::new()],
+                values: Vec::new(),
+            },
+            vk: VerifyingKeyOf::<C> {
+                alpha_g1: C::G1Affine::identity(),
+                beta_g2: C::G2Affine::identity(),
+                gamma_g2: C::G2Affine::identity(),
+                delta_g2: C::G2Affine::identity(),
+                ic: Vec::new(),
+            },
+        }
+    }
+
+    /// Stage 11 on the constant-time ladders against ark's operators, as it was computed
+    /// before: the same proof bit for bit, for random keys, MSM outputs and blinders, for
+    /// the small blinders the tests here use, and for MSM outputs that make `pi_a`, `pib1`
+    /// or every output the identity.
+    fn stage_11_matches_ark<C: Groth16Curve>(seed: u64) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let k = |rng: &mut StdRng| C::ScalarField::rand(rng);
+        let g1 = |rng: &mut StdRng| C::G1::generator() * k(rng);
+        let g2 = |rng: &mut StdRng| C::G2::generator() * k(rng);
+        let pk = blinding_key::<C>(&mut rng);
+        let ark = |m: &MsmOutputsOf<C>, r: C::ScalarField, s: C::ScalarField| {
+            let pi_a = m.a_g1 + pk.alpha_g1 + pk.delta_g1 * r;
+            let pi_b = m.b_g2 + pk.beta_g2 + pk.delta_g2 * s;
+            let pib1 = m.b_g1 + pk.beta_g1 + pk.delta_g1 * s;
+            let pi_c = m.l_g1 + m.h_g1 + pi_a * s + pib1 * r - pk.delta_g1 * (r * s);
+            ProofOf::<C> {
+                a: pi_a.into_affine(),
+                b: pi_b.into_affine(),
+                c: pi_c.into_affine(),
+            }
+        };
+        let small = |x: i64| {
+            let v = C::ScalarField::from(x.unsigned_abs());
+            if x < 0 {
+                -v
+            } else {
+                v
+            }
+        };
+        for case in 0..12 {
+            let (r, s) = match case {
+                0 => (small(3), small(5)),
+                1 => (small(12345), small(67890)),
+                2 => (small(1), small(1)),
+                3 => (small(-1), small(2)),
+                _ => (k(&mut rng), k(&mut rng)),
+            };
+            let mut m = MsmOutputsOf::<C> {
+                a_g1: g1(&mut rng),
+                b_g2: g2(&mut rng),
+                b_g1: g1(&mut rng),
+                l_g1: g1(&mut rng),
+                h_g1: g1(&mut rng),
+            };
+            match case {
+                4 => m.a_g1 = -(pk.alpha_g1 + pk.delta_g1 * r),
+                5 => m.b_g1 = -(pk.beta_g1 + pk.delta_g1 * s),
+                6 => {
+                    m = MsmOutputsOf::<C> {
+                        a_g1: C::G1::zero(),
+                        b_g2: C::G2::zero(),
+                        b_g1: C::G1::zero(),
+                        l_g1: C::G1::zero(),
+                        h_g1: C::G1::zero(),
+                    }
+                }
+                _ => {}
+            }
+            let got = assemble_with(&pk, &m, r, s, &mut StageTimings::default());
+            assert_eq!(got, ark(&m, r, s), "{} case {case}", C::ID);
+        }
+    }
+
+    #[test]
+    fn stage_11_matches_ark_on_both_curves() {
+        stage_11_matches_ark::<ark_bn254::Bn254>(1);
+        stage_11_matches_ark::<snarkrs_field::bls12_381::Bls12_381>(2);
+    }
+
+    /// Stage 11 takes as long for blinders 3 and 5 as for random ones, on both curves.
+    /// On ark's operators it took about a twentieth: G1's GLV skips the zero bits of
+    /// both halves and G2's double-and-add runs the scalar's length, so the time read
+    /// out `r` and `s` (the audit's proof of concept: 2.1 us for `r = 3` against 51 to
+    /// 56 for a random one). Medians of interleaved runs, against a bound of a half.
+    fn stage_11_time_is_the_blinders_length_alone<C: Groth16Curve>() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let g1 = |rng: &mut StdRng| C::G1::generator() * C::ScalarField::rand(rng);
+        let g2 = |rng: &mut StdRng| C::G2::generator() * C::ScalarField::rand(rng);
+        let pk = blinding_key::<C>(&mut rng);
+        let m = MsmOutputsOf::<C> {
+            a_g1: g1(&mut rng),
+            b_g2: g2(&mut rng),
+            b_g1: g1(&mut rng),
+            l_g1: g1(&mut rng),
+            h_g1: g1(&mut rng),
+        };
+        let time = |r, s| {
+            let start = std::time::Instant::now();
+            std::hint::black_box(assemble_with(&pk, &m, r, s, &mut StageTimings::default()));
+            start.elapsed().as_nanos()
+        };
+        let (mut small, mut random) = (Vec::new(), Vec::new());
+        for _ in 0..41 {
+            small.push(time(C::ScalarField::from(3u64), C::ScalarField::from(5u64)));
+            random.push(time(
+                C::ScalarField::rand(&mut rng),
+                C::ScalarField::rand(&mut rng),
+            ));
+        }
+        small.sort_unstable();
+        random.sort_unstable();
+        let (small, random) = (small[20], random[20]);
+        assert!(
+            small * 2 > random,
+            "{}: {small} ns for r = 3, s = 5 against {random} for random blinders",
+            C::ID
+        );
+    }
+
+    #[test]
+    fn stage_11_time_does_not_follow_the_blinders() {
+        stage_11_time_is_the_blinders_length_alone::<ark_bn254::Bn254>();
+        stage_11_time_is_the_blinders_length_alone::<snarkrs_field::bls12_381::Bls12_381>();
     }
 
     #[test]

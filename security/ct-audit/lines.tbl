@@ -151,6 +151,11 @@ crates/cuda/src/bls12_381/backend.rs:100-120 | public | the compiled unit, once
 crates/cuda/src/bls12_381/mod.rs:55-160 | public | emitter options, device buffers
 crates/cuda/src/lib.rs:95-105 | public | buffer lengths
 
+# Groth16 blinders, crates/groth16/src
+crates/groth16/src/lib.rs:142-169 | public | BN254's scale_g1_secret, scale_g2_secret, affine_g1_secret: z of zero is the identity, a point of the MSM outputs
+crates/groth16/src/lib.rs:189-229 | public | BLS12-381's scale_g1_secret, scale_g2_secret, affine_g1_secret: z of zero is the identity, a point of the MSM outputs
+crates/groth16/src/prove.rs:367-388 | public | BlinderTerms::new: into_group's test of the infinity flag, never set for a nonzero blinder (sample_blinders)
+
 # Field arithmetic and conversions: limbs and elements by position, no branch
 crates/field/src/bls12_381/raw.rs:272-286 | position | from_fq, to_fq
 crates/field/src/bls12_381/raw.rs:313-410 | position | RawFq arithmetic

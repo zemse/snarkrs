@@ -99,6 +99,22 @@ pub trait Groth16Curve: Curve {
 
     /// This curve's cache of prepared verifying keys, see [`verify::verify_cached`].
     fn prepared_keys() -> &'static Mutex<Vec<Arc<verify::PreparedKey<Self>>>>;
+
+    /// `P_i *= k_i` on G1 for stage 11's blinders, every finite `P_i` in the prime-order
+    /// subgroup: the constant-time ladders the ceremony scales by its toxic waste with,
+    /// where ark's multiply is a GLV whose additions follow the scalar's bits.
+    fn scale_g1_secret(points: &mut [Self::G1Affine], scalars: &[Self::ScalarField]);
+
+    /// [`Groth16Curve::scale_g1_secret`] on G2, where ark's multiply is plain
+    /// double-and-add.
+    fn scale_g2_secret(points: &mut [Self::G2Affine], scalars: &[Self::ScalarField]);
+
+    /// `p` in affine form, its `z` inverted in constant time: ark's inversion is a binary
+    /// GCD whose steps follow the value.
+    fn affine_g1_secret(p: &Self::G1) -> Self::G1Affine;
+
+    /// `a b` with a masked reduction, where ark's ends on a branch.
+    fn fr_mul_secret(a: &Self::ScalarField, b: &Self::ScalarField) -> Self::ScalarField;
 }
 
 impl Groth16Curve for Bn254 {
@@ -122,6 +138,34 @@ impl Groth16Curve for Bn254 {
         static KEYS: Mutex<Vec<Arc<verify::PreparedKey<Bn254>>>> = Mutex::new(Vec::new());
         &KEYS
     }
+
+    fn scale_g1_secret(points: &mut [G1Affine], scalars: &[Fr]) {
+        use snarkrs_msm::glv::secret::{scale_secret_in, SecretState};
+        scale_secret_in::<g1::Config>(&mut SecretState::default(), points, scalars);
+    }
+
+    fn scale_g2_secret(points: &mut [G2Affine], scalars: &[Fr]) {
+        use snarkrs_msm::glv::secret::{scale_secret_in, SecretState};
+        scale_secret_in::<g2::Config>(&mut SecretState::default(), points, scalars);
+    }
+
+    fn affine_g1_secret(p: &G1Projective) -> G1Affine {
+        use snarkrs_field::raw::RawFq;
+        if p.z.is_zero() {
+            return G1Affine::identity();
+        }
+        let _dit = snarkrs_msm::glv::secret::Dit::on();
+        // Jacobian: `(X / Z^2, Y / Z^3)`.
+        let zi = RawFq::from_fq(&p.z).inv_secret();
+        let zi2 = zi.sqr();
+        let x = RawFq::from_fq(&p.x).mul(zi2);
+        let y = RawFq::from_fq(&p.y).mul(zi2.mul(zi));
+        G1Affine::new_unchecked(x.to_fq(), y.to_fq())
+    }
+
+    fn fr_mul_secret(a: &Fr, b: &Fr) -> Fr {
+        snarkrs_msm::glv::secret::fr_mul(a, b)
+    }
 }
 
 impl Groth16Curve for snarkrs_field::bls12_381::Bls12_381 {
@@ -140,6 +184,48 @@ impl Groth16Curve for snarkrs_field::bls12_381::Bls12_381 {
         static KEYS: Mutex<Vec<Arc<verify::PreparedKey<snarkrs_field::bls12_381::Bls12_381>>>> =
             Mutex::new(Vec::new());
         &KEYS
+    }
+
+    fn scale_g1_secret(
+        points: &mut [snarkrs_field::bls12_381::G1Affine],
+        scalars: &[snarkrs_field::bls12_381::Fr],
+    ) {
+        use snarkrs_field::bls12_381::g1;
+        use snarkrs_msm::bls12_381::batch::{scale_secret_in, BatchState};
+        scale_secret_in::<g1::Config>(&mut BatchState::default(), points, scalars);
+    }
+
+    fn scale_g2_secret(
+        points: &mut [snarkrs_field::bls12_381::G2Affine],
+        scalars: &[snarkrs_field::bls12_381::Fr],
+    ) {
+        use snarkrs_field::bls12_381::g2;
+        use snarkrs_msm::bls12_381::batch::{scale_secret_in, BatchState};
+        scale_secret_in::<g2::Config>(&mut BatchState::default(), points, scalars);
+    }
+
+    fn affine_g1_secret(
+        p: &snarkrs_field::bls12_381::G1Projective,
+    ) -> snarkrs_field::bls12_381::G1Affine {
+        use snarkrs_field::bls12_381::raw::RawFq;
+        use snarkrs_field::bls12_381::G1Affine;
+        if p.z.is_zero() {
+            return G1Affine::identity();
+        }
+        let _dit = snarkrs_msm::glv::secret::Dit::on();
+        // Jacobian: `(X / Z^2, Y / Z^3)`. `inv` is the constant-time one here.
+        let zi = RawFq::from_fq(&p.z).inv().expect("z is nonzero");
+        let zi2 = zi.sqr();
+        let x = RawFq::from_fq(&p.x).mul(zi2);
+        let y = RawFq::from_fq(&p.y).mul(zi2.mul(zi));
+        G1Affine::new_unchecked(x.to_fq(), y.to_fq())
+    }
+
+    fn fr_mul_secret(
+        a: &snarkrs_field::bls12_381::Fr,
+        b: &snarkrs_field::bls12_381::Fr,
+    ) -> snarkrs_field::bls12_381::Fr {
+        snarkrs_msm::bls12_381::batch::fr_mul(a, b)
     }
 }
 
