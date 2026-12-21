@@ -248,8 +248,13 @@ impl Source<'_> {
 
 /// A scratch file, removed when dropped, so an error or a panic part way through a
 /// transform leaves nothing behind.
+///
+/// Readable by its owner alone, and on Unix unlinked as soon as it is open, since `zkey
+/// verify` keeps the H check's random coefficients here, which whoever wrote the key must
+/// not learn before the check is done.
 pub(crate) struct Scratch {
-    path: PathBuf,
+    /// The file's name while it still has one.
+    path: Option<PathBuf>,
     file: File,
 }
 
@@ -277,11 +282,19 @@ impl Scratch {
             SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed)
         );
         let path = dir.join(name);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
+        // Windows refuses to unlink an open file, so there the name goes when it drops.
+        #[cfg(unix)]
+        let path = std::fs::remove_file(&path).err().map(|_| path);
+        #[cfg(not(unix))]
+        let path = Some(path);
         Ok(Scratch { path, file })
     }
 
@@ -321,7 +334,9 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -806,6 +821,27 @@ mod tests {
         assert_eq!(shape(1 << 20, 1 << 10), Some((1 << 10, 1 << 10)));
         assert_eq!(shape(1 << 21, 1 << 10), None);
         assert_eq!(shape(4, 2), Some((2, 2)));
+    }
+
+    /// ceremony-phase2-setup-5: the scratch was created 0644 beside the key and kept its
+    /// name, so another user could read the H check's coefficients while verify ran.
+    #[cfg(unix)]
+    #[test]
+    fn scratch_is_private_and_nameless() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("snarkrs-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = Scratch::create(&dir, 0).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let mode = scratch.file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        scratch.write_at(4096, b"coefficients").unwrap();
+        let mut back = [0u8; 12];
+        scratch.read_at(4096, &mut back).unwrap();
+        assert_eq!(&back, b"coefficients");
+        drop(scratch);
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
