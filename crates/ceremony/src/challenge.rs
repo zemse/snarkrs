@@ -125,7 +125,10 @@ fn export_challenge_inner<C: CeremonyCurve>(
             transcript::blake2b512(b""),
             phase1::first_challenge_hash_of::<C>(file.power()),
         ),
-        Some(c) => (c.response_hash()?, c.next_challenge),
+        Some(c) => (
+            c.response_hash_at(file.header().ceremony_power)?,
+            c.next_challenge,
+        ),
     };
 
     let mut w = BufWriter::new(File::create(out)?);

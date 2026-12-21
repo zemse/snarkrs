@@ -388,6 +388,25 @@ impl Transcript {
             length,
         })
     }
+
+    /// [`Self::from_partial_hash`] for a snapshot taken after `absorbed` bytes.
+    ///
+    /// A snapshot snarkjs writes past 4 GiB has word 17 zero and only the count's low
+    /// half in word 16. When the count `absorbed` implies is past 4 GiB and agrees with
+    /// that low half, it is taken whole; any other snapshot resumes as stored.
+    pub fn from_partial_hash_absorbed(
+        blob: &[u8; PARTIAL_HASH_BYTES],
+        absorbed: u64,
+    ) -> Result<Self, CeremonyError> {
+        let mut t = Self::from_partial_hash(blob)?;
+        let stored = t.length - t.pos as u64;
+        if let Some(count) = absorbed.checked_sub(t.pos as u64) {
+            if stored >> 32 == 0 && count >> 32 != 0 && count as u32 == stored as u32 {
+                t.length = absorbed;
+            }
+        }
+        Ok(t)
+    }
 }
 
 /// One-shot BLAKE2b-512. `blake2b512(b"")` is the "Blank Contribution Hash" the first

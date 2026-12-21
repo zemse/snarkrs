@@ -1528,7 +1528,7 @@ pub fn verify_spill_with_of<C: CeremonyCurve>(
 
     let contribution_hashes = contributions
         .iter()
-        .map(|c| c.response_hash())
+        .map(|c| c.response_hash_at(header.ceremony_power))
         .collect::<Result<Vec<_>, _>>()?;
     if beacons_only {
         eprintln!("WARNING: {BEACONS_ONLY}");
@@ -1568,7 +1568,7 @@ fn verify_sections<C: CeremonyCurve>(
     // The next-challenge hash is rebuilt from the file's own bytes, seeded with the last
     // contribution's reconstructed response hash.
     let mut hasher = Transcript::new();
-    hasher.update(&cur.response_hash()?);
+    hasher.update(&cur.response_hash_at(header.ceremony_power)?);
 
     let tau1 = verify_powers::<C, G1>(
         file,

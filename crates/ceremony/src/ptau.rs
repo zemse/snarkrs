@@ -131,6 +131,18 @@ pub const fn contribution_prefix_bytes<C: CeremonyCurve>() -> usize {
     3 * C::SG1 + 2 * C::SG2 + ptau_pubkey_bytes::<C>() + PARTIAL_HASH_BYTES + DIGEST_BYTES + 8
 }
 
+/// Bytes the response hash has absorbed when `partialHash` is taken in a ceremony of
+/// `power` on `C`: the previous challenge hash, then sections 2 to 6 compressed
+/// (`powersoftau_contribute.js:86`). `None` past [`POWER_MAX`].
+pub const fn response_bytes_before_pubkey<C: CeremonyCurve>(power: u32) -> Option<u64> {
+    if power > POWER_MAX {
+        return None;
+    }
+    let n = 1u64 << power;
+    let (g1, g2) = (C::SCG1 as u64, C::SCG2 as u64);
+    Some(DIGEST_BYTES as u64 + (2 * n - 1) * g1 + n * g2 + 2 * n * g1 + g2)
+}
+
 /// Offset of the `type` u32 inside a record, and of the `paramLength` u32 after it, from
 /// the record's prefix length. Both are read without decoding a single point, which is
 /// what lets [`Ptau::info`] and [`Ptau::last_challenge`] walk 62 records for free.
@@ -320,8 +332,25 @@ impl<C: CeremonyCurve> PtauContributionOf<C> {
     /// Resume from [`PtauContribution::partial_hash`], absorb the 768-byte uncompressed
     /// pubkey blob and digest. This is the "Contribution Response Hash" snarkjs prints and
     /// the value the next challenge hash is seeded with.
+    ///
+    /// The byte count is taken as stored, which is what snarkjs resumes; past 4 GiB a
+    /// record snarkjs wrote needs [`Self::response_hash_at`].
     pub fn response_hash(&self) -> Result<Digest, CeremonyError> {
         let mut hasher = Transcript::from_partial_hash(&self.partial_hash)?;
+        hasher.update(&write_ptau_pubkey_of::<C>(&self.pubkeys, false));
+        Ok(hasher.finalize())
+    }
+
+    /// [`Self::response_hash`] for a record made in a ceremony of `ceremony_power`.
+    /// snarkjs stores only the low 32 bits of the count, so a record it wrote past 4 GiB
+    /// of response resumes 2^32 short; the count [`response_bytes_before_pubkey`] gives is
+    /// taken when its low half is the one stored. Every other record hashes as in
+    /// [`Self::response_hash`].
+    pub fn response_hash_at(&self, ceremony_power: u32) -> Result<Digest, CeremonyError> {
+        let mut hasher = match response_bytes_before_pubkey::<C>(ceremony_power) {
+            Some(absorbed) => Transcript::from_partial_hash_absorbed(&self.partial_hash, absorbed)?,
+            None => Transcript::from_partial_hash(&self.partial_hash)?,
+        };
         hasher.update(&write_ptau_pubkey_of::<C>(&self.pubkeys, false));
         Ok(hasher.finalize())
     }
