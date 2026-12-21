@@ -43,8 +43,8 @@ crates/msm/src/glv/secret.rs:711-723 | public | rounds, parts and ladders by pos
 crates/msm/src/glv/batch.rs:582-618 | public | invert_pairs_by: the count and its parity
 crates/msm/src/glv.rs:140-262 | public | field hooks: which endomorphism, by part
 crates/msm/src/glv.rs:353-410 | position | decompose_limbs, decompose4_limbs, mul_shift_round: fixed loops, the basis signs
-crates/field/src/raw.rs:420-440 | documented | RawFq::inv and is_zero: variable time, on the table's public denominators
-crates/field/src/raw.rs:553 | documented | RawFq2::is_zero of a denominator: the flagged ladder
+crates/field/src/raw.rs:423-443 | documented | RawFq::inv and is_zero: variable time, on the table's public denominators
+crates/field/src/raw.rs:556 | documented | RawFq2::is_zero of a denominator: the flagged ladder
 crates/field/src/raw/inv.rs:80-260 | public | inv_mod, variable time: reached with the table's public denominators only
 crates/field/src/raw/inv.rs:262-330 | position | inv_mod_secret: limbs by position (its two loop counters are `loop`)
 
@@ -180,8 +180,8 @@ crates/field/src/bls12_381/raw.rs:272-286 | position | from_fq, to_fq
 crates/field/src/bls12_381/raw.rs:313-410 | position | RawFq arithmetic
 crates/field/src/bls12_381/raw.rs:412-457 | position | RawFq2 conversions and inverse from the norm
 crates/field/src/bls12_381/raw.rs:459-571 | position | RawFq2 arithmetic
-crates/field/src/raw.rs:300-419 | position | BN254 RawFq conversions and arithmetic
-crates/field/src/raw.rs:441-552 | position | BN254 RawFq2
+crates/field/src/raw.rs:303-422 | position | BN254 RawFq conversions and arithmetic
+crates/field/src/raw.rs:444-555 | position | BN254 RawFq2
 crates/msm/src/xyzz.rs:190-215 | position | RawCurve conversions
 crates/msm/src/bls12_381/ifma/ladder.rs:0 | position | no source line: vectors on the stack
 crates/msm/src/bls12_381/ifma.rs:0 | position | no source line: vectors on the stack
