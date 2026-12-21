@@ -5,7 +5,7 @@
 // on every other target, so nothing native changes.
 use web_time::Instant;
 
-use crate::ct::{invert_norms, Pt};
+use crate::ct::{invert_norms, mul_sum, Pt};
 use crate::{Groth16Curve, MsmOutputsOf, PreparedCircuit, ProofOf, ProveError, StageTimings};
 use snarkrs_field::*;
 use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
@@ -240,7 +240,7 @@ fn blinded_with<C: Groth16Curve>(
     //
     // The blinder terms ride alongside: they need only the key and `(r, s)`, so nothing
     // in them waits on the witness, on `H` or on an MSM output, and on a GPU backend
-    // stages 0-9 leave every host core idle. That moves about 60% of stage 11's scalar
+    // stages 0-9 leave every host core idle. That moves about 75% of stage 11's scalar
     // multiplication off the critical path.
     //
     // A plain thread, not `rayon::join`. Called from outside the pool, `join` injects
@@ -349,42 +349,49 @@ fn spawn_terms<C: Groth16Curve, T>(
     (out, BlinderTerms::new(pk, r, s))
 }
 
-/// The four stage 11 products that need only the key and the blinders.
+/// The three stage 11 products that need only the key and the blinders.
 ///
 /// Split out of [`assemble_from_terms`] so [`prove_blinded`] can compute them while
 /// stages 0 to 9 are still running: nothing here touches the witness or an MSM output, and
-/// these four are about 60% of stage 11's scalar arithmetic. `r` and `s` travel with the
+/// these three are about 75% of stage 11's scalar arithmetic. `r` and `s` travel with the
 /// products so the combination cannot be handed terms built from different blinders than
 /// the ones it goes on to multiply by.
 struct BlinderTerms<C: Groth16Curve> {
     r: C::ScalarField,
     s: C::ScalarField,
     delta_g1_r: Pt<C::G1Config>,
-    delta_g1_s: Pt<C::G1Config>,
     delta_g1_rs: Pt<C::G1Config>,
     delta_g2_s: Pt<C::G2Config>,
 }
 
 impl<C: Groth16Curve> BlinderTerms<C> {
-    /// The products go through the curve's constant-time ladders: `r` alone unblinds `A`
-    /// and `s` alone `B`, against the public key.
+    /// The products go through the constant-time ladder of [`crate::ct`]: `r` alone
+    /// unblinds `A` and `s` alone `B`, against the public key.
     fn new(pk: &ProvingKeyOf<C>, r: C::ScalarField, s: C::ScalarField) -> Self {
-        stage!("s11 blind terms (4 scalar multiplications)", {
-            let mut ks = [r, s, C::fr_mul_secret(&r, &s)];
-            let mut g1 = [pk.delta_g1; 3];
-            C::scale_g1_secret(&mut g1, &ks);
-            let mut g2 = [pk.delta_g2];
-            C::scale_g2_secret(&mut g2, &ks[1..2]);
-            zeroize::Zeroize::zeroize(&mut ks);
-            Self {
+        stage!("s11 blind terms (3 scalar multiplications)", {
+            let _dit = snarkrs_msm::glv::secret::Dit::on();
+            let mut rs = C::fr_mul_secret(&r, &s);
+            let mut ks = [r, s, rs].map(|k| C::fr_limbs_secret(&k));
+            let d1 = Pt::from_affine(&pk.delta_g1);
+            let terms = Self {
                 r,
                 s,
-                delta_g1_r: Pt::from_affine(&g1[0]),
-                delta_g1_s: Pt::from_affine(&g1[1]),
-                delta_g1_rs: Pt::from_affine(&g1[2]),
-                delta_g2_s: Pt::from_affine(&g2[0]),
-            }
+                delta_g1_r: mul_sum([&d1], [&ks[0]]),
+                delta_g1_rs: mul_sum([&d1], [&ks[2]]),
+                delta_g2_s: mul_sum([&Pt::from_affine(&pk.delta_g2)], [&ks[1]]),
+            };
+            zeroize::Zeroize::zeroize(&mut rs);
+            zeroize::Zeroize::zeroize(&mut ks);
+            terms
         })
+    }
+}
+
+impl<C: Groth16Curve> Drop for BlinderTerms<C> {
+    fn drop(&mut self) {
+        self.delta_g1_r.wipe();
+        self.delta_g1_rs.wipe();
+        self.delta_g2_s.wipe();
     }
 }
 
@@ -443,43 +450,40 @@ fn assemble_from_terms<C: Groth16Curve>(
     timings: &mut StageTimings,
 ) -> ProofOf<C> {
     let start = Instant::now();
-    let (r, s) = (terms.r, terms.s);
 
-    // Stage 11, in snarkjs' order (groth16_prove.js). Deriving it from the article's
-    // equation gives the same thing: A = alpha + sum(a_i w_i) + r*delta lives in G1,
-    // B = beta + sum(b_i w_i) + s*delta in G2, and C absorbs the cross terms s*A and
-    // r*B1 with the double-counted r*s*delta subtracted back off. The one place a
-    // transcription can go wrong is `s * pi_a`: that is the *blinded* A, not the raw
-    // MSM, because the s*A term has to carry the alpha and r*delta pieces too.
-    let (a, b, c) = stage!("s11 blind (2 scalar multiplications)", {
+    // Stage 11, snarkjs' (groth16_prove.js) with C rearranged. A = alpha + sum(a_i w_i)
+    // + r*delta lives in G1, B = beta + sum(b_i w_i) + s*delta in G2, and snarkjs' C is
+    // L + H + s*A + r*B1 - r*s*delta, with s*A the *blinded* A and B1 the blinded B in G1.
+    // Expanding the two blinded points, that is L + H + s*A0 + r*B0 + r*s*delta with
+    // A0 = alpha + sum(a_i w_i) and B0 = beta + sum(b_i w_i) in G1: the same point, and so
+    // the same bytes, from one double product whose doublings both scalars share.
+    let (a, b, c) = stage!("s11 blind (1 double scalar multiplication)", {
         let _dit = snarkrs_msm::glv::secret::Dit::on();
         let (b3, b3_2) = (Pt::<C::G1Config>::b3(), Pt::<C::G2Config>::b3());
         let g1 = |p: &C::G1| Pt::<C::G1Config>::from_jacobian(p);
-        let pi_a = g1(&m.a_g1)
-            .add(&Pt::from_affine(&pk.alpha_g1), b3)
-            .add(&terms.delta_g1_r, b3);
+        let mut a0 = g1(&m.a_g1).add(&Pt::from_affine(&pk.alpha_g1), b3);
+        let mut b0 = g1(&m.b_g1).add(&Pt::from_affine(&pk.beta_g1), b3);
+        let pi_a = a0.add(&terms.delta_g1_r, b3);
         let pi_b = Pt::<C::G2Config>::from_jacobian(&m.b_g2)
             .add(&Pt::from_affine(&pk.beta_g2), b3_2)
             .add(&terms.delta_g2_s, b3_2);
-        let pib1 = g1(&m.b_g1)
-            .add(&Pt::from_affine(&pk.beta_g1), b3)
-            .add(&terms.delta_g1_s, b3);
-        // One batch of two ladders, as constant time as the terms', from points made
-        // affine by one constant-time inversion: `pib1` is as secret as `s`.
-        let [na, nb1] = invert_norms([pi_a.z_norm(), pib1.z_norm()]);
-        let mut ks = [s, r];
-        let mut ab = [pi_a.to_affine(na), pib1.to_affine(nb1)];
-        let a = ab[0];
-        C::scale_g1_secret(&mut ab, &ks);
+        let mut ks = [terms.s, terms.r].map(|k| C::fr_limbs_secret(&k));
+        let mut cross = mul_sum([&a0, &b0], [&ks[0], &ks[1]]);
         zeroize::Zeroize::zeroize(&mut ks);
         let pi_c = g1(&m.l_g1)
             .add(&g1(&m.h_g1), b3)
-            .add(&Pt::from_affine(&ab[0]), b3)
-            .add(&Pt::from_affine(&ab[1]), b3)
-            .add(&terms.delta_g1_rs.neg(), b3);
-        // `C` and `B` share one inversion, `B`'s `z` through its norm.
-        let [zc, nb] = invert_norms([pi_c.z, pi_b.z_norm()]);
-        (a, pi_b.to_affine(nb), pi_c.to_affine_by(zc))
+            .add(&cross, b3)
+            .add(&terms.delta_g1_rs, b3);
+        for p in [&mut a0, &mut b0, &mut cross] {
+            p.wipe();
+        }
+        // One inversion for all three, `B`'s `z` through its norm.
+        let [za, zc, nb] = invert_norms([pi_a.z, pi_c.z, pi_b.z_norm()]);
+        (
+            pi_a.to_affine_by(za),
+            pi_b.to_affine(nb),
+            pi_c.to_affine_by(zc),
+        )
     });
     timings.assemble_us += start.elapsed().as_micros() as u64;
 
@@ -897,6 +901,72 @@ mod tests {
     fn stage_11_time_does_not_follow_the_blinders() {
         stage_11_time_is_the_blinders_length_alone::<ark_bn254::Bn254>();
         stage_11_time_is_the_blinders_length_alone::<snarkrs_field::bls12_381::Bls12_381>();
+    }
+
+    /// Stage 11 on the inversion-free ladder costs about what ark's variable-time products
+    /// did: the terms less than ark's three, the combination less than three of ark's G1
+    /// products. On the ceremony's affine ladders, a constant-time inversion a round shared
+    /// by two or three points, the terms took twice ark's three and the combination eight
+    /// G1 products (880 against 430 us and 520 against 66 on BN254). Medians of
+    /// interleaved runs.
+    fn stage_11_cost_is_arks<C: Groth16Curve>() {
+        let mut rng = StdRng::seed_from_u64(4);
+        let g1 = |rng: &mut StdRng| C::G1::generator() * C::ScalarField::rand(rng);
+        let g2 = |rng: &mut StdRng| C::G2::generator() * C::ScalarField::rand(rng);
+        let pk = blinding_key::<C>(&mut rng);
+        let m = MsmOutputsOf::<C> {
+            a_g1: g1(&mut rng),
+            b_g2: g2(&mut rng),
+            b_g1: g1(&mut rng),
+            l_g1: g1(&mut rng),
+            h_g1: g1(&mut rng),
+        };
+        let (r, s) = (
+            C::ScalarField::rand(&mut rng),
+            C::ScalarField::rand(&mut rng),
+        );
+        let terms = BlinderTerms::new(&pk, r, s);
+        let time = |f: &mut dyn FnMut()| {
+            let start = std::time::Instant::now();
+            f();
+            start.elapsed().as_nanos()
+        };
+        let mut t: [Vec<u128>; 4] = Default::default();
+        for _ in 0..41 {
+            t[0].push(time(&mut || {
+                std::hint::black_box(BlinderTerms::new(&pk, r, s));
+            }));
+            t[1].push(time(&mut || {
+                let mut timings = StageTimings::default();
+                std::hint::black_box(assemble_from_terms(&pk, &m, &terms, &mut timings));
+            }));
+            t[2].push(time(&mut || {
+                let _ = std::hint::black_box(pk.delta_g1 * r);
+            }));
+            t[3].push(time(&mut || {
+                let _ = std::hint::black_box(pk.delta_g2 * s);
+            }));
+        }
+        let [terms_ns, comb, ark_g1, ark_g2] = t.map(|mut v| {
+            v.sort_unstable();
+            v[20]
+        });
+        assert!(
+            terms_ns < 2 * ark_g1 + ark_g2,
+            "{}: terms {terms_ns} ns against ark's {ark_g1} a G1 product and {ark_g2} the G2",
+            C::ID
+        );
+        assert!(
+            comb < 3 * ark_g1,
+            "{}: combination {comb} ns against ark's {ark_g1} a G1 product",
+            C::ID
+        );
+    }
+
+    #[test]
+    fn stage_11_costs_what_arks_products_did() {
+        stage_11_cost_is_arks::<ark_bn254::Bn254>();
+        stage_11_cost_is_arks::<snarkrs_field::bls12_381::Bls12_381>();
     }
 
     #[test]

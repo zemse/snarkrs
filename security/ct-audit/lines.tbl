@@ -153,14 +153,17 @@ crates/cuda/src/bls12_381/mod.rs:55-160 | public | emitter options, device buffe
 crates/cuda/src/lib.rs:95-105 | public | buffer lengths
 
 # Groth16 blinders, crates/groth16/src
-crates/groth16/src/lib.rs:144-157 | public | BN254's scale_g1_secret, scale_g2_secret, fr_mul_secret: calls into the ladders and the product
-crates/groth16/src/lib.rs:177-200 | public | BLS12-381's scale_g1_secret, scale_g2_secret, fr_mul_secret: calls into the ladders and the product
-crates/groth16/src/prove.rs:368-389 | public | BlinderTerms::new: lengths of the fixed arrays handed to the ladders
-crates/groth16/src/prove.rs:439-487 | public | assemble_from_terms: the clock, the fixed arrays, the ladders' input points at infinity (into the ladder, where it is input data)
-crates/groth16/src/ct.rs:50-66 | position | mask, select_limbs, zero_mask_limbs: the word loops; the mask through black_box; a branch here is a mask become control flow
-crates/groth16/src/ct.rs:206-231 | public | Fe on the raw fields: BLS12-381's inv_secret tests for zero, which a product of nonzero norms never is
-crates/groth16/src/ct.rs:272-391 | public | Pt: to_affine_by's test for the identity, on a point the proof publishes or a ladder takes as input data
-crates/groth16/src/ct.rs:395-413 | position | invert_norms: the prefix and back-substitution loops by position
+crates/groth16/src/lib.rs:139-148 | public | BN254's fr_limbs_secret, fr_mul_secret: one product on the raw limbs each
+crates/groth16/src/lib.rs:167-178 | public | BLS12-381's fr_limbs_secret, fr_mul_secret: one product on the raw limbs each
+crates/groth16/src/prove.rs:367-396 | public | BlinderTerms::new and drop: the fixed arrays, the DIT guard
+crates/groth16/src/prove.rs:446-491 | public | assemble_from_terms: the clock, the fixed arrays, the DIT guard
+crates/groth16/src/ct.rs:55-71 | position | mask, select_limbs, zero_mask_limbs: the word loops; the mask through black_box; a branch here is a mask become control flow
+crates/groth16/src/ct.rs:211-236 | public | Fe on the raw fields: BLS12-381's inv_secret tests for zero, which a product of nonzero norms never is
+crates/groth16/src/ct.rs:270-396 | public | Pt: to_affine_by's test for the identity, on a point the proof publishes
+crates/groth16/src/ct.rs:400-416 | position | invert_norms: the prefix and back-substitution loops by position
+crates/groth16/src/ct.rs:426-454 | position | recode: the digits and limbs by position; the top digit's debug_assert, compiled out
+crates/groth16/src/ct.rs:456-480 | scan | Pt::table, Pt::lookup: the table built by position, every entry read under a mask; a branch here picks an entry by the digit
+crates/groth16/src/ct.rs:487-514 | position | mul_sum: the digits by position, the first digit's skipped doublings, the scalars and tables by position
 
 # Field arithmetic and conversions: limbs and elements by position, no branch
 crates/field/src/bls12_381/raw.rs:272-286 | position | from_fq, to_fq

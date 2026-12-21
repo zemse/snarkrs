@@ -9,6 +9,11 @@
 //! field layer is the raw one, which does not branch on a value. The one test left is
 //! whether a result is the identity, made on the proof itself, which is published.
 //!
+//! The products by `r`, `s` and `r s` run here too ([`mul_sum`]): a fixed window over
+//! the whole scalar, inversion-free, the same doublings, additions and table reads for every
+//! scalar. A batch of one to three costs less this way than on the ceremony's affine
+//! ladders, whose every round is a constant-time inversion shared by too few points.
+//!
 //! The formulas are complete on a curve with no point of order two, which holds for both
 //! groups of both curves here: their orders are odd.
 
@@ -410,6 +415,104 @@ pub fn invert_norms<N: Fe, const K: usize>(ns: [N; K]) -> [N; K] {
     out
 }
 
+/// Digits of a scalar below `2^255` made odd: 63 recoded in radix 16 and the top one.
+const DIGITS: usize = 64;
+/// Odd multiples in a table: `1, 3, .. 15`.
+const TABLE: usize = 8;
+
+/// `k + 1` for an even `k` and `k` for an odd one, `k` standard-form limbs below `2^255`,
+/// recoded with every digit odd in `-15 ..= 15`: entry `i` is digit `i`'s table index,
+/// bit 7 set for a negative one. The mask is all ones where one was added.
+fn recode(k: &[u64; 4]) -> ([u8; DIGITS], u64) {
+    let e = (k[0] & 1) ^ 1;
+    let mut v = *k;
+    // No carry out of the top limb: `k < 2^255`.
+    let mut c = e;
+    for w in v.iter_mut() {
+        let (s, o) = w.overflowing_add(c);
+        *w = s;
+        c = o as u64;
+    }
+    let mut dig = [0u8; DIGITS];
+    for d in dig[..DIGITS - 1].iter_mut() {
+        // An odd digit with `v - digit` a multiple of 32, then `(v - digit) / 16`.
+        let x = (v[0] & 31) as i32 - 16;
+        for j in 0..3 {
+            v[j] = v[j] >> 4 | v[j + 1] << 60;
+        }
+        v[3] >>= 4;
+        v[0] = (v[0] & !1) | 1;
+        let s = x >> 31;
+        let abs = ((x ^ s) - s) as u8;
+        *d = (abs >> 1) | (s as u8 & 1) << 7;
+    }
+    // What is left is odd and below 16.
+    debug_assert!(v[1..] == [0; 3] && v[0] < 16 && v[0] & 1 == 1);
+    dig[DIGITS - 1] = (v[0] as u8) >> 1;
+    zeroize::Zeroize::zeroize(&mut v);
+    (dig, e.wrapping_neg())
+}
+
+impl<P: CtConfig> Pt<P> {
+    /// `1 p, 3 p, .. 15 p`.
+    fn table(&self, b3: P::F) -> [Self; TABLE] {
+        let two = self.dbl(b3);
+        let mut t = [*self; TABLE];
+        for i in 1..TABLE {
+            t[i] = t[i - 1].add(&two, b3);
+        }
+        t
+    }
+
+    /// Entry `x & 127` of `t`, negated when bit 7 of `x` is set: every entry read, the one
+    /// wanted kept under a mask.
+    fn lookup(t: &[Self; TABLE], x: u8) -> Self {
+        let i = u64::from(x & 127);
+        let mut r = t[0];
+        for (j, e) in t.iter().enumerate().skip(1) {
+            let hit = ((i ^ j as u64).wrapping_sub(1) >> 63).wrapping_neg();
+            r = Self::select(hit, e, &r);
+        }
+        let neg = u64::from(x >> 7).wrapping_neg();
+        r.y = P::F::select(neg, &r.y.neg(), &r.y);
+        r
+    }
+}
+
+/// `sum_i [k_i] p_i` with the `k_i` secret, standard-form limbs below `2^255`: one chain of
+/// doublings shared by the `K` products (Straus), four doublings and `K` additions a digit
+/// for every scalar, every table entry read at every digit, and the even scalars' extra
+/// point taken off under a mask. No inversion, and no case left over: the formulas are
+/// complete, so a scalar of zero or a point at infinity takes the same path.
+pub fn mul_sum<P: CtConfig, const K: usize>(ps: [&Pt<P>; K], ks: [&[u64; 4]; K]) -> Pt<P> {
+    let b3 = Pt::<P>::b3();
+    let mut tabs: [[Pt<P>; TABLE]; K] = core::array::from_fn(|i| ps[i].table(b3));
+    let mut rec: [([u8; DIGITS], u64); K] = core::array::from_fn(|i| recode(ks[i]));
+    let mut acc = Pt::IDENTITY;
+    for d in (0..DIGITS).rev() {
+        if d != DIGITS - 1 {
+            for _ in 0..4 {
+                acc = acc.dbl(b3);
+            }
+        }
+        for (t, (dig, _)) in tabs.iter().zip(&rec) {
+            acc = acc.add(&Pt::lookup(t, dig[d]), b3);
+        }
+    }
+    for (p, (_, even)) in ps.iter().zip(&rec) {
+        let fixed = acc.add(&p.neg(), b3);
+        acc = Pt::select(*even, &fixed, &acc);
+    }
+    for t in tabs.iter_mut().flatten() {
+        t.wipe();
+    }
+    for (dig, even) in rec.iter_mut() {
+        zeroize::Zeroize::zeroize(dig);
+        zeroize::Zeroize::zeroize(even);
+    }
+    acc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +561,52 @@ mod tests {
         complete_formulas_match_ark::<snarkrs_field::g2::Config>(2);
         complete_formulas_match_ark::<snarkrs_field::bls12_381::g1::Config>(3);
         complete_formulas_match_ark::<snarkrs_field::bls12_381::g2::Config>(4);
+    }
+
+    /// [`mul_sum`] against ark for one and two products: random scalars, zero, one, two,
+    /// `r - 1` and `r - 2` (whose odd form is `r - 1`), and the identity as a point.
+    fn mul_sum_matches_ark<P: CtConfig>(seed: u64)
+    where
+        P::ScalarField: ark_ff::PrimeField,
+    {
+        use ark_ff::PrimeField;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let limbs = |k: &P::ScalarField| -> [u64; 4] {
+            let b = k.into_bigint();
+            core::array::from_fn(|i| b.as_ref()[i])
+        };
+        let mut ks: Vec<P::ScalarField> = (0..6).map(|_| P::ScalarField::rand(&mut rng)).collect();
+        ks.extend([0u64, 1, 2].map(P::ScalarField::from));
+        ks.push(-P::ScalarField::from(1u64));
+        ks.push(-P::ScalarField::from(2u64));
+        for (i, k) in ks.iter().enumerate() {
+            let p = Projective::<P>::generator() * P::ScalarField::rand(&mut rng);
+            let q = Projective::<P>::generator() * P::ScalarField::rand(&mut rng);
+            let l = ks[(i + 3) % ks.len()];
+            let (pp, qp) = (Pt::from_jacobian(&p), Pt::from_jacobian(&q));
+            let one = mul_sum([&pp], [&limbs(k)]);
+            assert_eq!(
+                affine(&one),
+                (p * k).into_affine(),
+                "one product, scalar {i}"
+            );
+            let two = mul_sum([&pp, &qp], [&limbs(k), &limbs(&l)]);
+            assert_eq!(
+                affine(&two),
+                (p * k + q * l).into_affine(),
+                "two products, scalar {i}"
+            );
+            let o = mul_sum([&Pt::<P>::IDENTITY, &qp], [&limbs(k), &limbs(&l)]);
+            assert_eq!(affine(&o), (q * l).into_affine(), "identity, scalar {i}");
+        }
+    }
+
+    #[test]
+    fn mul_sum_matches_ark_on_both_groups_of_both_curves() {
+        mul_sum_matches_ark::<snarkrs_field::g1::Config>(6);
+        mul_sum_matches_ark::<snarkrs_field::g2::Config>(7);
+        mul_sum_matches_ark::<snarkrs_field::bls12_381::g1::Config>(8);
+        mul_sum_matches_ark::<snarkrs_field::bls12_381::g2::Config>(9);
     }
 
     /// One shared inversion gives every inverse, and a zero stays zero without breaking

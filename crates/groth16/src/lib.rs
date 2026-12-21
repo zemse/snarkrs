@@ -106,14 +106,9 @@ pub trait Groth16Curve:
     /// This curve's cache of prepared verifying keys, see [`verify::verify_cached`].
     fn prepared_keys() -> &'static Mutex<Vec<Arc<verify::PreparedKey<Self>>>>;
 
-    /// `P_i *= k_i` on G1 for stage 11's blinders, every finite `P_i` in the prime-order
-    /// subgroup: the constant-time ladders the ceremony scales by its toxic waste with,
-    /// where ark's multiply is a GLV whose additions follow the scalar's bits.
-    fn scale_g1_secret(points: &mut [Self::G1Affine], scalars: &[Self::ScalarField]);
-
-    /// [`Groth16Curve::scale_g1_secret`] on G2, where ark's multiply is plain
-    /// double-and-add.
-    fn scale_g2_secret(points: &mut [Self::G2Affine], scalars: &[Self::ScalarField]);
+    /// `k` in standard form, out of Montgomery form by one product on the raw limbs: ark's
+    /// conversion ends on a branch. For [`ct::mul_sum`].
+    fn fr_limbs_secret(k: &Self::ScalarField) -> [u64; 4];
 
     /// `a b` with a masked reduction, where ark's ends on a branch.
     fn fr_mul_secret(a: &Self::ScalarField, b: &Self::ScalarField) -> Self::ScalarField;
@@ -141,14 +136,9 @@ impl Groth16Curve for Bn254 {
         &KEYS
     }
 
-    fn scale_g1_secret(points: &mut [G1Affine], scalars: &[Fr]) {
-        use snarkrs_msm::glv::secret::{scale_secret_in, SecretState};
-        scale_secret_in::<g1::Config>(&mut SecretState::default(), points, scalars);
-    }
-
-    fn scale_g2_secret(points: &mut [G2Affine], scalars: &[Fr]) {
-        use snarkrs_msm::glv::secret::{scale_secret_in, SecretState};
-        scale_secret_in::<g2::Config>(&mut SecretState::default(), points, scalars);
+    fn fr_limbs_secret(k: &Fr) -> [u64; 4] {
+        use snarkrs_field::raw::RawFr;
+        RawFr::from_fr(k).mul(RawFr([1, 0, 0, 0])).0
     }
 
     fn fr_mul_secret(a: &Fr, b: &Fr) -> Fr {
@@ -174,22 +164,9 @@ impl Groth16Curve for snarkrs_field::bls12_381::Bls12_381 {
         &KEYS
     }
 
-    fn scale_g1_secret(
-        points: &mut [snarkrs_field::bls12_381::G1Affine],
-        scalars: &[snarkrs_field::bls12_381::Fr],
-    ) {
-        use snarkrs_field::bls12_381::g1;
-        use snarkrs_msm::bls12_381::batch::{scale_secret_in, BatchState};
-        scale_secret_in::<g1::Config>(&mut BatchState::default(), points, scalars);
-    }
-
-    fn scale_g2_secret(
-        points: &mut [snarkrs_field::bls12_381::G2Affine],
-        scalars: &[snarkrs_field::bls12_381::Fr],
-    ) {
-        use snarkrs_field::bls12_381::g2;
-        use snarkrs_msm::bls12_381::batch::{scale_secret_in, BatchState};
-        scale_secret_in::<g2::Config>(&mut BatchState::default(), points, scalars);
+    fn fr_limbs_secret(k: &snarkrs_field::bls12_381::Fr) -> [u64; 4] {
+        use snarkrs_field::bls12_381::raw::RawFr;
+        RawFr::from_fr(k).mul(RawFr([1, 0, 0, 0])).0
     }
 
     fn fr_mul_secret(
