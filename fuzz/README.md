@@ -35,3 +35,26 @@ cargo test --release
 ```
 
 `corpus/`, `artifacts/` and `logs/` are not tracked.
+
+First run, 2026-12-22, `82ee279b` on an M2 Max under other load, 300 s a target, one job,
+`-rss_limit_mb=4096 -timeout=10`: no crash, panic, OOM or timeout on any target.
+
+| Target | Execs | exec/s | Coverage | Features | Corpus |
+|---|---|---|---|---|---|
+| `bellman` | 14,171 | 47 | 10,177 | 23,105 | 1,170 |
+| `gnark_pk` | 50,707 | 168 | 1,755 | 5,380 | 534 |
+| `gnark_proof` | 828,286 | 2,751 | 1,868 | 4,007 | 739 |
+| `gnark_vk` | 368,202 | 1,223 | 1,727 | 4,640 | 668 |
+| `gnark_witness` | 904,331 | 3,004 | 875 | 2,035 | 283 |
+| `input_json` | 988,787 | 3,285 | 5,769 | 10,502 | 1,226 |
+| `json_proof` | 992,563 | 3,297 | 2,168 | 6,404 | 918 |
+| `json_public` | 1,013,870 | 3,368 | 1,462 | 4,791 | 908 |
+| `json_vkey` | 964,267 | 3,203 | 2,216 | 7,507 | 916 |
+| `ptau` | 152,711 | 507 | 3,358 | 9,731 | 441 |
+| `ptau_verify` | 25,887 | 86 | 10,964 | 37,487 | 1,138 |
+| `r1cs` | 1,013,920 | 3,368 | 617 | 1,239 | 202 |
+| `wtns` | 1,026,672 | 3,410 | 613 | 825 | 101 |
+| `zkey` | 345,761 | 1,148 | 3,153 | 9,068 | 935 |
+
+`bellman`, `ptau_verify` and `gnark_pk` are the thin ones: a scratch file and pairings per
+input, or a 1.2 MB seed. They want hours, not minutes.
