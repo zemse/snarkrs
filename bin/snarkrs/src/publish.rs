@@ -5,7 +5,9 @@
 //!
 //! Every error names the destination, never the stage, so the messages are the ones a
 //! direct write gave. These files are meant to be read by others, so a new one gets the
-//! umask's mode, as a direct write gave it, not the ceremony outputs' 0600.
+//! umask's mode, as a direct write gave it, not the ceremony outputs' 0600. The one
+//! exception is [`publish_private_with`], for a witness in another form, which is 0600 as
+//! the witness itself is.
 
 use std::path::{Path, PathBuf};
 
@@ -59,6 +61,22 @@ pub fn publish_with(
 ) -> anyhow::Result<()> {
     publish_all(&[path], anyhow::Error::from, |stages| {
         write(std::fs::File::create(&stages[0])?)
+    })
+    .with_context(|| format!("writing {}", path.display()))
+}
+
+/// [`publish_with`] for a file that holds the witness: the stage and a new `path` are 0600
+/// on Unix whatever the umask, and an existing `path` keeps its mode.
+pub fn publish_private_with(
+    path: &Path,
+    write: impl FnOnce(std::fs::File) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    snarkrs_formats::stage::staged_all(&[path], |stages| {
+        write(std::fs::File::create(&stages[0])?).map_err(Failure::Write)
+    })
+    .map_err(|f| match f {
+        Failure::Write(e) => e,
+        Failure::Stage(e) => anyhow::Error::from(e),
     })
     .with_context(|| format!("writing {}", path.display()))
 }
@@ -128,6 +146,29 @@ mod tests {
         assert!(format!("{e:#}").starts_with(&format!("writing {}: ", taken.display())));
         assert!(taken.is_dir());
         assert_eq!(entries(&dir), ["out.sol", "taken"], "orphan stage");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A witness export is 0600 when new, where the umask would leave it readable by
+    /// others, and an existing one keeps its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_publish_is_0600_and_keeps_an_existing_mode() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir("private");
+        let out = dir.join("witness.json");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        publish_private_with(&out, |mut f| Ok(f.write_all(b"[]")?)).unwrap();
+        assert_eq!(mode(&out), 0o600);
+        assert_eq!(std::fs::read(&out).unwrap(), b"[]");
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
+        publish_private_with(&out, |mut f| Ok(f.write_all(b"[1]")?)).unwrap();
+        assert_eq!(mode(&out), 0o640);
+        let e = publish_private_with(&out, |_| Err(anyhow::anyhow!("injected"))).unwrap_err();
+        assert!(format!("{e:#}").starts_with(&format!("writing {}: ", out.display())));
+        assert_eq!(std::fs::read(&out).unwrap(), b"[1]");
+        assert_eq!(entries(&dir), ["witness.json"], "orphan stage");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

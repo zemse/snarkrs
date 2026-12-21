@@ -724,3 +724,37 @@ fn witness_timeout_stops_a_wasm_that_never_finishes() {
     expect(&snarkrs(&dir, line), 99, line);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `wtns export json` writes the witness 0600 whatever the umask, as `wtns calculate`
+/// writes the .wtns, and the bytes are snarkjs'.
+#[cfg(unix)]
+#[test]
+fn wtns_export_json_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(tiny) = tiny_mul() else { return };
+    let dir = scratch("export-mode");
+    let line = format!(
+        "umask 022; exec '{}' wtns export json '{}' w.json",
+        env!("CARGO_BIN_EXE_snarkrs"),
+        tiny.join("circuit.wtns").display()
+    );
+    let o = Command::new("sh")
+        .args(["-c", &line])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    expect(&o, 0, &line);
+    let mode = std::fs::metadata(dir.join("w.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    if tiny.join("wtns.json").is_file() {
+        assert_eq!(
+            std::fs::read(dir.join("w.json")).unwrap(),
+            std::fs::read(tiny.join("wtns.json")).unwrap()
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -1076,6 +1076,8 @@ enum WtnsCmd {
 #[derive(Subcommand)]
 enum WtnsExportCmd {
     /// Write the witness as a JSON array of decimal strings, byte for byte snarkjs'.
+    ///
+    /// A new file is readable by its owner alone, as the witness is.
     Json {
         /// The witness to export.
         #[arg(default_value = "witness.wtns")]
@@ -2490,7 +2492,7 @@ fn run_wtns(cmd: WtnsCmd) -> Result<u8> {
         WtnsCmd::Export {
             cmd: WtnsExportCmd::Json { witness, out },
         } => {
-            publish::publish_with(&out, |file| {
+            publish::publish_private_with(&out, |file| {
                 export_json::wtns_export_json(&witness, file).map_err(Into::into)
             })
             .with_context(|| format!("exporting from {}", witness.display()))?;
