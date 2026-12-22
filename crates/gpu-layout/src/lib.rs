@@ -453,7 +453,7 @@ impl PackedG2Affine {
 /// A G1 point in extended Jacobian coordinates, as the Metal and CUDA MSM kernels write
 /// it: 128 bytes, `x`, `y`, `zz`, `zzz`, with `x/zz` and `y/zzz` the affine coordinates.
 ///
-/// MSL and CUDA twin: `struct XyzzG1 { Fq x, y, zz, zzz; }`.
+/// MSL and CUDA twin: `Xyzz<Fq>` (`msm.metal`, `bn254_curve.cuh`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PackedXyzzG1 {
