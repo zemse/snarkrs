@@ -12,7 +12,7 @@ use snarkrs_cli::curve::CliCeremony;
 use snarkrs_cli::{cli, log, publish};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
-use snarkrs_formats::{calldata, export_json, probe};
+use snarkrs_formats::{calldata, export_json, probe, Blinding};
 
 use super::{
     curve_or_bn254, entropy_or_prompt, CeremonyBackend, ContributeBackend, Contributor, Entropy,
@@ -444,19 +444,15 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
         } => {
             log::info("EXPORT VERIFICATION KEY STARTED");
             check_phase2(&zkey, strict.strict)?;
-            match (probe::zkey_curve(&zkey), allow_unblinded) {
+            let blinding = blinding(allow_unblinded);
+            match probe::zkey_curve(&zkey) {
                 // The BN254 export is snarkrs-ceremony's; formats' writes the same file, on
                 // either curve.
-                (Ok(CurveId::Bls12_381), false) => publish::publish_with(&out, |file| {
-                    export_json::zkey_export_verificationkey(&zkey, file).map_err(Into::into)
-                }),
-                (Ok(CurveId::Bls12_381), true) => publish::publish_with(&out, |file| {
-                    export_json::zkey_export_verificationkey_allowing_unblinded(&zkey, file)
+                Ok(CurveId::Bls12_381) => publish::publish_with(&out, |file| {
+                    export_json::zkey_export_verificationkey_with(&zkey, file, blinding)
                         .map_err(Into::into)
                 }),
-                (_, false) => vkey::export_verification_key(&zkey, &out).map_err(Into::into),
-                (_, true) => vkey::export_verification_key_allowing_unblinded(&zkey, &out)
-                    .map_err(Into::into),
+                _ => vkey::export_verification_key_with(&zkey, &out, blinding).map_err(Into::into),
             }
             .with_context(|| format!("exporting from {}", zkey.display()))?;
             log::info("> Detected protocol: groth16");
@@ -480,12 +476,8 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
             // export's three lines on the way.
             log::info("EXPORT VERIFICATION KEY STARTED");
             check_phase2(&zkey, strict.strict)?;
-            let source = if allow_unblinded {
-                solidity::solidity_verifier_allowing_unblinded(&zkey)
-            } else {
-                solidity::solidity_verifier(&zkey)
-            }
-            .with_context(|| format!("exporting from {}", zkey.display()))?;
+            let source = solidity::solidity_verifier_with(&zkey, blinding(allow_unblinded))
+                .with_context(|| format!("exporting from {}", zkey.display()))?;
             log::info("> Detected protocol: groth16");
             log::info("EXPORT VERIFICATION KEY FINISHED");
             publish::publish(&out, source.as_bytes())?;
@@ -680,6 +672,15 @@ fn zkey_beacon<C: CliCeremony>(
     .with_context(|| format!("beaconing {}", zkey.display()))?;
     print_zkey_contribution(report.index, &report.hash, out);
     Ok(())
+}
+
+/// `--allow-unblinded`'s policy for the verifier exports.
+fn blinding(allow_unblinded: bool) -> Blinding {
+    if allow_unblinded {
+        Blinding::AllowForBenchmarks
+    } else {
+        Blinding::Require
+    }
 }
 
 /// What both zkey contribution commands print.
