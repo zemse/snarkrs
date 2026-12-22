@@ -206,20 +206,15 @@ impl RawCurve for snarkrs_field::g2::Config {
     }
 }
 
-/// XYZZ -> ark Jacobian, multiplication only (no inversion): with `Z = ZZ * ZZZ`,
-/// `Z^2 = ZZ^5` and `Z^3 = ZZZ^5` (both by `ZZZ^2 = ZZ^3`), so
-/// `X_j = x * Z^2 = X * ZZ^4` and `Y_j = y * Z^3 = Y * ZZZ^4`. Seven multiplies, run
-/// once per window chunk, not per point.
+/// XYZZ -> ark Jacobian, multiplication only (no inversion): `(X ZZ^2, Y ZZ^3, ZZZ)`, the
+/// same point because `ZZZ^2 = ZZ^3`, one square and three multiplies, as BLS12-381's
+/// `BlsCurve::projective`. Run once per window chunk, not per point.
 pub fn to_projective<P: RawCurve>(p: &Xyzz<P::RF>) -> Projective<P> {
     if p.is_zero() {
         return Projective::zero();
     }
     let zz2 = p.zz.sqr();
-    let zz4 = zz2.sqr();
-    let zzz2 = p.zzz.sqr();
-    let zzz4 = zzz2.sqr();
-    let xj = p.x.mul(zz4);
-    let yj = p.y.mul(zzz4);
-    let zj = p.zz.mul(p.zzz);
-    Projective::new_unchecked(P::field_back(xj), P::field_back(yj), P::field_back(zj))
+    let xj = p.x.mul(zz2);
+    let yj = p.y.mul(zz2.mul(p.zz));
+    Projective::new_unchecked(P::field_back(xj), P::field_back(yj), P::field_back(p.zzz))
 }
