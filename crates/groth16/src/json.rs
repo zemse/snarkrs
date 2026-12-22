@@ -30,27 +30,13 @@
 //! everything downstream, and `snarkrs-wgpu`'s wasm entry point turns errors into `JsError`.
 
 use crate::{Proof, ProofOf};
-use num_bigint::BigUint;
 use serde_json::Value;
 use snarkrs_field::*;
-use snarkrs_formats::decimal;
-pub use snarkrs_formats::Strictness;
-
-/// Anything wrong with a `proof.json` or a `public.json`.
-///
-/// One variant carrying a sentence, because every caller either prints it (the CLI) or
-/// converts it to a `JsError` (the browser), and nobody branches on the reason.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct JsonError(pub String);
+pub use snarkrs_formats::json::{dec, JsonError, Strictness};
+use snarkrs_formats::json::{read_fe, read_g1 as g1, read_g2 as g2};
 
 fn err<T>(msg: impl Into<String>) -> Result<T, JsonError> {
     Err(JsonError(msg.into()))
-}
-
-/// Normal-form decimal, the only representation snarkjs understands.
-pub fn dec<F: PrimeField>(x: F) -> String {
-    BigUint::from_bytes_le(&x.into_bigint().to_bytes_le()).to_string()
 }
 
 pub fn parse_field<F: PrimeField>(v: &Value, what: &str) -> Result<F, JsonError> {
@@ -64,22 +50,7 @@ pub fn parse_field_with<F: PrimeField>(
     what: &str,
     strictness: Strictness,
 ) -> Result<F, JsonError> {
-    let Some(s) = v.as_str() else {
-        return err(format!("{what}: expected a decimal string, got {v}"));
-    };
-    // Reducing silently would turn a malformed proof into a different, valid-looking
-    // one, which is precisely the class of bug a verifier must not have.
-    decimal::parse(s, what, strictness).map_err(|e| JsonError(format!("{what}: {e}")))
-}
-
-fn elements<'a>(v: &'a Value, n: usize, what: &str) -> Result<&'a [Value], JsonError> {
-    let Some(a) = v.as_array() else {
-        return err(format!("{what}: expected an array of {n}"));
-    };
-    if a.len() != n {
-        return err(format!("{what}: expected {n} entries, got {}", a.len()));
-    }
-    Ok(a)
+    read_fe(v, what, strictness)
 }
 
 fn g1_string<C: Curve>(p: &C::G1Affine) -> String {
@@ -127,45 +98,9 @@ pub fn public_to_string<F: PrimeField>(public: &[F]) -> String {
     format!("[\n {}\n]\n", items.join(",\n "))
 }
 
-fn checked_g1<C: Curve>(
-    x: C::BaseField,
-    y: C::BaseField,
-    what: &str,
-) -> Result<C::G1Affine, JsonError> {
-    let p = C::G1Affine::new_unchecked(x, y);
-    if !p.is_on_curve() {
-        return err(format!("{what}: point is not on the curve"));
-    }
-    if !p.is_in_correct_subgroup_assuming_on_curve() {
-        return err(format!("{what}: point is not in the prime-order subgroup"));
-    }
-    Ok(p)
-}
-
-fn checked_g2<C: Curve>(
-    x: ark_ff::Fp2<C::Fq2Config>,
-    y: ark_ff::Fp2<C::Fq2Config>,
-    what: &str,
-) -> Result<C::G2Affine, JsonError> {
-    let p = C::G2Affine::new_unchecked(x, y);
-    if !p.is_on_curve() {
-        return err(format!("{what}: point is not on the curve"));
-    }
-    // G2 has a large cofactor on both curves, so this check is doing real work here: an
-    // attacker-supplied off-subgroup B would otherwise reach the Miller loop.
-    if !p.is_in_correct_subgroup_assuming_on_curve() {
-        return err(format!("{what}: point is not in the prime-order subgroup"));
-    }
-    Ok(p)
-}
-
 /// `[x, y, z]` with `z` exactly `"1"`, or exactly `["0","1","0"]` for the point at
-/// infinity, which is what [`proof_to_string`] and snarkjs write.
-///
-/// Every coordinate is parsed before `z` is looked at. The reader used to return the
-/// identity on `z == 0` without reading `x` and `y`, so `[{"lol":1},[1,2,3],"0"]` was an
-/// accepted `pi_a`, and it divided through by any other nonzero `z`, which gave every
-/// proof about 2^254 accepted encodings. Neither is anything snarkjs writes.
+/// infinity, which is what [`proof_to_string`] and snarkjs write:
+/// [`snarkrs_formats::json::read_g1`] on BN254.
 pub fn read_g1(v: &Value, what: &str) -> Result<G1Affine, JsonError> {
     read_g1_of::<Bn254>(v, what)
 }
@@ -173,37 +108,6 @@ pub fn read_g1(v: &Value, what: &str) -> Result<G1Affine, JsonError> {
 /// [`read_g1`] on any curve.
 pub fn read_g1_of<C: Curve>(v: &Value, what: &str) -> Result<C::G1Affine, JsonError> {
     g1::<C>(v, what, Strictness::Compatible)
-}
-
-fn g1<C: Curve>(v: &Value, what: &str, strictness: Strictness) -> Result<C::G1Affine, JsonError> {
-    let a = elements(v, 3, what)?;
-    let x: C::BaseField = parse_field_with(&a[0], what, strictness)?;
-    let y: C::BaseField = parse_field_with(&a[1], what, strictness)?;
-    let z: C::BaseField = parse_field_with(&a[2], what, strictness)?;
-    if z.is_zero() {
-        if x.is_zero() && y.is_one() {
-            return Ok(C::G1Affine::identity());
-        }
-        return err(format!(
-            "{what}: z = 0 but (x, y) is not ffjavascript's (0, 1)"
-        ));
-    }
-    if !z.is_one() {
-        return err(format!("{what}: z = {}, expected 1", dec(z)));
-    }
-    checked_g1::<C>(x, y, what)
-}
-
-fn read_fq2<C: Curve>(
-    v: &Value,
-    what: &str,
-    strictness: Strictness,
-) -> Result<ark_ff::Fp2<C::Fq2Config>, JsonError> {
-    let a = elements(v, 2, what)?;
-    Ok(ark_ff::Fp2::new(
-        parse_field_with(&a[0], what, strictness)?,
-        parse_field_with(&a[1], what, strictness)?,
-    ))
 }
 
 /// `[x, y, z]` over `Fq2`, with `z` exactly `["1","0"]`, or the whole point exactly
@@ -215,25 +119,6 @@ pub fn read_g2(v: &Value, what: &str) -> Result<G2Affine, JsonError> {
 /// [`read_g2`] on any curve.
 pub fn read_g2_of<C: Curve>(v: &Value, what: &str) -> Result<C::G2Affine, JsonError> {
     g2::<C>(v, what, Strictness::Compatible)
-}
-
-fn g2<C: Curve>(v: &Value, what: &str, strictness: Strictness) -> Result<C::G2Affine, JsonError> {
-    let a = elements(v, 3, what)?;
-    let x = read_fq2::<C>(&a[0], what, strictness)?;
-    let y = read_fq2::<C>(&a[1], what, strictness)?;
-    let z = read_fq2::<C>(&a[2], what, strictness)?;
-    if z.is_zero() {
-        if x.is_zero() && y.is_one() {
-            return Ok(C::G2Affine::identity());
-        }
-        return err(format!(
-            "{what}: z = 0 but (x, y) is not ffjavascript's (0, 1)"
-        ));
-    }
-    if !z.is_one() {
-        return err(format!("{what}: z is not [1, 0]"));
-    }
-    checked_g2::<C>(x, y, what)
 }
 
 pub fn proof_from_value(v: &Value) -> Result<Proof, JsonError> {

@@ -613,9 +613,9 @@ fn snarkjs_reference_proof_verifies_under_the_parsed_key() {
         checked.set(checked.get() + 1);
         let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
         let p = json(&proof_path);
-        let pi_a = json_g1::<Bn254>(&p["pi_a"], "pi_a").unwrap();
-        let pi_b = json_g2::<Bn254>(&p["pi_b"], "pi_b").unwrap();
-        let pi_c = json_g1::<Bn254>(&p["pi_c"], "pi_c").unwrap();
+        let pi_a = json::read_g1::<Bn254>(&p["pi_a"], "pi_a", Strictness::Compatible).unwrap();
+        let pi_b = json::read_g2::<Bn254>(&p["pi_b"], "pi_b", Strictness::Compatible).unwrap();
+        let pi_c = json::read_g1::<Bn254>(&p["pi_c"], "pi_c", Strictness::Compatible).unwrap();
         let public = decimals(&json(&a.dir.join("public.json")));
 
         let mut vk_x = vk.ic[0].into_group();

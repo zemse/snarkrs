@@ -25,6 +25,7 @@ pub mod decimal;
 pub mod export_json;
 #[cfg(not(target_family = "wasm"))]
 pub mod file_info;
+pub mod json;
 pub mod json_out;
 pub mod memory;
 #[cfg(not(target_family = "wasm"))]
@@ -1628,9 +1629,7 @@ impl<C: Curve> VerifyingKeyOf<C> {
 
     /// Same as [`VerifyingKey::from_json`], on text the caller already has.
     pub fn from_json_str(text: &str) -> Result<Self, ZkeyError> {
-        let vk = Self::from_json_str_unchecked(text)?;
-        vk.check_structure()?;
-        Ok(vk)
+        Self::from_json_str_with(text, Strictness::Compatible, Blinding::Require)
     }
 
     /// Same as [`VerifyingKey::from_json_unchecked`], on text the caller already has.
@@ -1638,6 +1637,28 @@ impl<C: Curve> VerifyingKeyOf<C> {
     /// The page in `../webgpu-trial` cross-checks snarkjs' proofs against our own verifier,
     /// and it has `vkey.json` as a string from `fetch`, not as a path.
     pub fn from_json_str_unchecked(text: &str) -> Result<Self, ZkeyError> {
+        Self::parse_json(text, Strictness::Compatible)
+    }
+
+    /// [`VerifyingKey::from_json_str`] with the reading and the structure check spelled
+    /// out: coordinates through [`crate::json`] under `strictness`, then
+    /// [`VerifyingKey::check_structure_with`] under `blinding`.
+    ///
+    /// Under [`Strictness::Compatible`] a point with `z = 0` is the identity whatever its
+    /// `x` and `y`, as ffjavascript reads a projective zero, so every key snarkjs verifies
+    /// with reads here. [`Strictness::Strict`] takes only the `(0, 1, 0)` snarkjs writes,
+    /// the rule `proof.json` is always read under.
+    pub fn from_json_str_with(
+        text: &str,
+        strictness: Strictness,
+        blinding: Blinding,
+    ) -> Result<Self, ZkeyError> {
+        let vk = Self::parse_json(text, strictness)?;
+        vk.check_structure_with(blinding)?;
+        Ok(vk)
+    }
+
+    fn parse_json(text: &str, strictness: Strictness) -> Result<Self, ZkeyError> {
         let v: serde_json::Value =
             serde_json::from_str(text).map_err(|e| ZkeyError::BadJson(e.to_string()))?;
 
@@ -1682,16 +1703,27 @@ impl<C: Curve> VerifyingKeyOf<C> {
             )));
         }
 
+        let identity = match strictness {
+            Strictness::Compatible => json::Identity::AnyXy,
+            Strictness::Strict => json::Identity::Exact,
+        };
+        let bad = |e: json::JsonError| ZkeyError::BadJson(e.0);
+        let g1 = |p: &serde_json::Value, what: &str| {
+            json::g1::<C>(p, what, strictness, identity).map_err(bad)
+        };
+        let g2 = |p: &serde_json::Value, what: &str| {
+            json::g2::<C>(p, what, strictness, identity).map_err(bad)
+        };
         let mut ic = Vec::with_capacity(ic_json.len());
         for (i, p) in ic_json.iter().enumerate() {
-            ic.push(json_g1::<C>(p, &format!("IC[{i}]"))?);
+            ic.push(g1(p, &format!("IC[{i}]"))?);
         }
 
         Ok(Self {
-            alpha_g1: json_g1::<C>(field(&v, "vk_alpha_1")?, "vk_alpha_1")?,
-            beta_g2: json_g2::<C>(field(&v, "vk_beta_2")?, "vk_beta_2")?,
-            gamma_g2: json_g2::<C>(field(&v, "vk_gamma_2")?, "vk_gamma_2")?,
-            delta_g2: json_g2::<C>(field(&v, "vk_delta_2")?, "vk_delta_2")?,
+            alpha_g1: g1(field(&v, "vk_alpha_1")?, "vk_alpha_1")?,
+            beta_g2: g2(field(&v, "vk_beta_2")?, "vk_beta_2")?,
+            gamma_g2: g2(field(&v, "vk_gamma_2")?, "vk_gamma_2")?,
+            delta_g2: g2(field(&v, "vk_delta_2")?, "vk_delta_2")?,
             ic,
         })
     }
@@ -1700,79 +1732,6 @@ impl<C: Curve> VerifyingKeyOf<C> {
 fn field<'a>(v: &'a serde_json::Value, key: &str) -> Result<&'a serde_json::Value, ZkeyError> {
     v.get(key)
         .ok_or_else(|| ZkeyError::BadJson(format!("{key} is missing")))
-}
-
-/// A decimal string in *ordinary* form, the opposite convention to the binary sections.
-fn json_fq<C: Curve>(v: &serde_json::Value, what: &str) -> Result<C::BaseField, ZkeyError> {
-    let s = v
-        .as_str()
-        .ok_or_else(|| ZkeyError::BadJson(format!("{what} is not a string")))?;
-    decimal::parse(s, what, Strictness::Compatible)
-        .map_err(|e| ZkeyError::BadJson(format!("{what}: {e}")))
-}
-
-/// snarkjs emits G1 as projective `[x, y, z]`. The z is not decoration: `[0, 1, 0]` is
-/// how it writes the point at infinity, so ignoring z would turn infinity into a bogus
-/// affine `(0, 1)`.
-fn json_g1<C: Curve>(v: &serde_json::Value, what: &str) -> Result<C::G1Affine, ZkeyError> {
-    let a = v
-        .as_array()
-        .filter(|a| a.len() == 3)
-        .ok_or_else(|| ZkeyError::BadJson(format!("{what} is not a 3-element array")))?;
-    let x = json_fq::<C>(&a[0], what)?;
-    let y = json_fq::<C>(&a[1], what)?;
-    let z = json_fq::<C>(&a[2], what)?;
-    if z.is_zero() {
-        return Ok(C::G1Affine::identity());
-    }
-    if z != C::BaseField::ONE {
-        return Err(ZkeyError::BadJson(format!(
-            "{what} has z = {z}, expected 1 or 0"
-        )));
-    }
-    let p = C::G1Affine::new_unchecked(x, y);
-    if !valid_g1::<C>(&p) {
-        return Err(ZkeyError::BadJson(format!(
-            "{what} is not a valid G1 point"
-        )));
-    }
-    Ok(p)
-}
-
-/// `[[x0, x1], [y0, y1], [z0, z1]]`, with the `Fq2` components in `c0, c1` order.
-fn json_g2<C: Curve>(v: &serde_json::Value, what: &str) -> Result<C::G2Affine, ZkeyError> {
-    let a = v
-        .as_array()
-        .filter(|a| a.len() == 3)
-        .ok_or_else(|| ZkeyError::BadJson(format!("{what} is not a 3-element array")))?;
-    let comp = |i: usize| -> Result<ark_ff::Fp2<C::Fq2Config>, ZkeyError> {
-        let c = a[i]
-            .as_array()
-            .filter(|c| c.len() == 2)
-            .ok_or_else(|| ZkeyError::BadJson(format!("{what}[{i}] is not a 2-element array")))?;
-        Ok(ark_ff::Fp2::new(
-            json_fq::<C>(&c[0], what)?,
-            json_fq::<C>(&c[1], what)?,
-        ))
-    };
-    let x = comp(0)?;
-    let y = comp(1)?;
-    let z = comp(2)?;
-    if z.is_zero() {
-        return Ok(C::G2Affine::identity());
-    }
-    if !z.is_one() {
-        return Err(ZkeyError::BadJson(format!(
-            "{what} has z = {z}, expected [1, 0] or [0, 0]"
-        )));
-    }
-    let p = C::G2Affine::new_unchecked(x, y);
-    if !valid_g2::<C>(&p) {
-        return Err(ZkeyError::BadJson(format!(
-            "{what} is not a valid G2 point"
-        )));
-    }
-    Ok(p)
 }
 
 #[cfg(test)]
