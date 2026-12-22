@@ -84,6 +84,7 @@ fn verify(
 const STRICT: ZkeyVerifyOptions = ZkeyVerifyOptions {
     strict: true,
     max_beacon_exp: BEACON_VERIFY_EXP_MAX,
+    trust_ptau: false,
 };
 
 /// groth16-soundness-2: a key whose phase 2 is a beacon alone has a delta anyone can
@@ -214,6 +215,7 @@ fn a_beacon_exponent_over_the_verify_bound_is_refused_before_it_runs() {
     let at_bound = |max_beacon_exp| ZkeyVerifyOptions {
         strict: true,
         max_beacon_exp,
+        trust_ptau: false,
     };
     for report in verify(&r1cs, &ptau, &init, &beaconed, at_bound(BEACON_EXP)) {
         report.unwrap();

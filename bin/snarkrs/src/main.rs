@@ -577,6 +577,15 @@ enum Groth16Cmd {
         /// them, so every relation they hold is left unconstrained.
         #[arg(long)]
         strict: bool,
+        /// Skip checking that every ptau point the key is built from is on the curve and
+        /// in the order-r subgroup, for a ptau a run without this flag has already
+        /// accepted. The check stops a malformed or malicious ptau from making a key whose
+        /// proofs can be unsound, and it reads every point a second time: anon-aadhaar's
+        /// (2^21) CPU setup on an M2 Max is 2.3 s checked and 1.2 s trusted, and the saving
+        /// grows with the circuit, so trusting a ptau you have checked makes every later run
+        /// on it faster. A bad ptau trusted this way gives a bad key and no error.
+        #[arg(long)]
+        trust_ptau: bool,
     },
     /// Prove a witness: zkey + witness -> proof.json and public.json.
     Prove {
@@ -767,6 +776,15 @@ enum ZkeyVerifyCmd {
         check: VerifyCheck,
         #[command(flatten)]
         strict: VerifyStrict,
+        /// Skip checking that every ptau point the key is built from is on the curve and
+        /// in the order-r subgroup, for a ptau a run without this flag has already
+        /// accepted. The check stops a malformed or malicious ptau from making a key whose
+        /// proofs can be unsound, and it reads every point a second time: about 1.1 s of
+        /// anon-aadhaar's (2^21) recompute on an M2 Max, more on larger circuits, so trusting
+        /// a ptau you have checked makes every later verify on it faster. A bad ptau
+        /// trusted this way can let a bad key pass.
+        #[arg(long)]
+        trust_ptau: bool,
     },
     /// Check a zkey's chain from a given initial key.
     ///
@@ -840,6 +858,7 @@ impl VerifyStrict {
         zkey_mpc::ZkeyVerifyOptions {
             strict: self.strict,
             max_beacon_exp: self.max_beacon_exp,
+            trust_ptau: false,
         }
     }
 }
@@ -1698,6 +1717,7 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
             out,
             backend,
             strict,
+            trust_ptau,
         } => {
             // The r1cs names the curve; a ptau on the other one is refused by name when the
             // setup opens it.
@@ -1719,16 +1739,18 @@ fn run_groth16(cmd: Groth16Cmd) -> Result<u8> {
                     r1cs.display()
                 );
             }
+            let options = setup::SetupOptions { trust_ptau };
             let report = match curve {
-                CurveId::Bn254 => setup::setup(
+                CurveId::Bn254 => setup::setup_options_of::<Bn254>(
                     &r1cs,
                     &ptau,
                     &out,
                     msm_backend(backend.backend.bn254())?.as_ref(),
+                    &options,
                 ),
                 CurveId::Bls12_381 => {
                     let msm = bls_msm_backend(backend.backend)?;
-                    setup::setup_of::<Bls12_381>(&r1cs, &ptau, &out, msm.as_ref())
+                    setup::setup_options_of::<Bls12_381>(&r1cs, &ptau, &out, msm.as_ref(), &options)
                 }
             }
             .with_context(|| format!("setting up {}", r1cs.display()))?;
@@ -1866,7 +1888,16 @@ fn run_zkey(cmd: ZkeyCmd) -> Result<u8> {
             // points, and those compare equal, so `--backend cpu`, the default, is the
             // check that shares nothing with a GPU-built key.
             let method = cmd.check().method()?;
-            let options = cmd.strict().zkey();
+            let options = zkey_mpc::ZkeyVerifyOptions {
+                trust_ptau: matches!(
+                    cmd,
+                    ZkeyVerifyCmd::R1cs {
+                        trust_ptau: true,
+                        ..
+                    }
+                ),
+                ..cmd.strict().zkey()
+            };
             let spill = Spill::from_env();
             // The final key names the curve; an r1cs, init key or ptau on the other one is
             // refused by name when the check opens it.

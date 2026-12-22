@@ -401,3 +401,51 @@ fn custom_gate_sections_are_reported_and_do_not_change_the_key() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `SetupOptions::trust_ptau` skips the bulk point checks and nothing else: on a good ptau
+/// the key is byte for byte the checked one on both curves, and a ptau the checked setup
+/// refuses for a G2 torsion point in its Lagrange block sets up when trusted, because the
+/// caller said it was checked.
+#[test]
+fn a_trusted_ptau_sets_up_the_same_key_unchecked() {
+    let trusted = setup::SetupOptions { trust_ptau: true };
+    if let Some(r1cs) = tiny_mul("artifacts-bls12381") {
+        let dir = tmp_dir("trust-bls");
+        let ptau = prepared_ptau::<Bls12_381>(&dir, 6);
+        let msm = Bls12_381::cpu_msm();
+        let (checked, fast) = (dir.join("checked.zkey"), dir.join("trusted.zkey"));
+        setup::setup_of::<Bls12_381>(&r1cs, &ptau, &checked, msm.as_ref()).unwrap();
+        setup::setup_options_of::<Bls12_381>(&r1cs, &ptau, &fast, msm.as_ref(), &trusted).unwrap();
+        assert_eq!(
+            std::fs::read(&checked).unwrap(),
+            std::fs::read(&fast).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let Some(r1cs) = tiny_mul("artifacts") else {
+        return;
+    };
+    let dir = tmp_dir("trust-bn");
+    let ptau = prepared_ptau::<Bn254>(&dir, 5);
+    let msm = Bn254::cpu_msm();
+    let (checked, fast) = (dir.join("checked.zkey"), dir.join("trusted.zkey"));
+    setup::setup_of::<Bn254>(&r1cs, &ptau, &checked, msm.as_ref()).unwrap();
+    setup::setup_options_of::<Bn254>(&r1cs, &ptau, &fast, msm.as_ref(), &trusted).unwrap();
+    assert_eq!(
+        std::fs::read(&checked).unwrap(),
+        std::fs::read(&fast).unwrap()
+    );
+
+    let mut bytes = std::fs::read(&ptau).unwrap();
+    let lagrange = section(&ptau, b"ptau", ptau::S_LAGRANGE_TAU_G2);
+    add_at::<Bn254, G2>(&mut bytes, lagrange, 7, bn254_g2_torsion());
+    let bad = dir.join("bad.ptau");
+    std::fs::write(&bad, &bytes).unwrap();
+    assert_refused(
+        setup::setup_of::<Bn254>(&r1cs, &bad, &dir.join("bad.zkey"), msm.as_ref()),
+        "Lagrange point 0 is off the curve or outside the order-r subgroup",
+    );
+    setup::setup_options_of::<Bn254>(&r1cs, &bad, &dir.join("bad.zkey"), msm.as_ref(), &trusted)
+        .expect("a trusted ptau was checked");
+    let _ = std::fs::remove_dir_all(&dir);
+}

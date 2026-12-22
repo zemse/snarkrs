@@ -188,6 +188,37 @@ pub fn setup_of<C: CeremonyCurve>(
     setup_with::<C>(r1cs_path, ptau_path, out_path, msm, &Spill::from_env())
 }
 
+/// What a setup may leave unchecked. Every check is on by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetupOptions {
+    /// Skip the check that every ptau point the key is built from is on the curve and in
+    /// the order-r subgroup, which stops a malformed or malicious ptau from making a key
+    /// whose proofs can be unsound. The check reads every point a second time and is
+    /// most of a second of a 2^21 setup, more on larger circuits, so a ptau that one
+    /// checked run has already accepted makes every later setup on it faster with this
+    /// set. A bad ptau trusted this way gives a bad key and no error. The coordinates are
+    /// still range checked, and the header's three points still checked.
+    pub trust_ptau: bool,
+}
+
+/// [`setup_of`] under `options`.
+pub fn setup_options_of<C: CeremonyCurve>(
+    r1cs_path: &Path,
+    ptau_path: &Path,
+    out_path: &Path,
+    msm: &C::Msm<'_>,
+    options: &SetupOptions,
+) -> Result<SetupReport, CeremonyError> {
+    setup_with_options::<C>(
+        r1cs_path,
+        ptau_path,
+        out_path,
+        msm,
+        &Spill::from_env(),
+        options,
+    )
+}
+
 /// [`setup_of`], with term lists that would not fit `spill`'s limit in RAM kept in a
 /// scratch file beside the output and loaded a signal range at a time instead
 /// ([`SpilledTerms`]). The bytes are the same either way.
@@ -198,8 +229,27 @@ pub fn setup_with<C: CeremonyCurve>(
     msm: &C::Msm<'_>,
     spill: &Spill,
 ) -> Result<SetupReport, CeremonyError> {
+    setup_with_options::<C>(
+        r1cs_path,
+        ptau_path,
+        out_path,
+        msm,
+        spill,
+        &SetupOptions::default(),
+    )
+}
+
+/// [`setup_with`] under `options`.
+pub fn setup_with_options<C: CeremonyCurve>(
+    r1cs_path: &Path,
+    ptau_path: &Path,
+    out_path: &Path,
+    msm: &C::Msm<'_>,
+    spill: &Spill,
+    options: &SetupOptions,
+) -> Result<SetupReport, CeremonyError> {
     crate::write::staged(out_path, |stage| {
-        let setup = Prepared::<C>::open(r1cs_path, ptau_path)?;
+        let setup = Prepared::<C>::open(r1cs_path, ptau_path, options.trust_ptau)?;
         let mut file = FileSink::<C>::create(stage)?;
         setup.run(&mut file, msm, None, spill, &spill.dir_for(stage))
     })
@@ -211,10 +261,16 @@ pub(crate) struct Prepared<C: CeremonyCurve> {
     ptau: PtauOf<C>,
     r1cs: R1csOf<C>,
     header: Groth16HeaderOf<C>,
+    /// [`SetupOptions::trust_ptau`].
+    trust_ptau: bool,
 }
 
 impl<C: CeremonyCurve> Prepared<C> {
-    pub(crate) fn open(r1cs_path: &Path, ptau_path: &Path) -> Result<Self, CeremonyError> {
+    pub(crate) fn open(
+        r1cs_path: &Path,
+        ptau_path: &Path,
+        trust_ptau: bool,
+    ) -> Result<Self, CeremonyError> {
         let ptau = PtauOf::<C>::open(ptau_path)?;
         let r1cs = R1csOf::<C>::open(r1cs_path)?;
         if r1cs.uses_custom_gates() {
@@ -270,7 +326,12 @@ impl<C: CeremonyCurve> Prepared<C> {
             delta_g1: C::G1Affine::generator(),
             delta_g2: C::G2Affine::generator(),
         };
-        Ok(Self { ptau, r1cs, header })
+        Ok(Self {
+            ptau,
+            r1cs,
+            header,
+            trust_ptau,
+        })
     }
 
     /// Section 2 of the key [`Prepared::run`] produces.
@@ -295,7 +356,13 @@ impl<C: CeremonyCurve> Prepared<C> {
         spill: &Spill,
         dir: &Path,
     ) -> Result<SetupReport, CeremonyError> {
-        let Self { ptau, r1cs, header } = self;
+        let Self {
+            ptau,
+            r1cs,
+            header,
+            trust_ptau,
+        } = self;
+        let check_ptau = !*trust_ptau;
         let n_vars = r1cs.header().n_vars as usize;
         let n_public = r1cs.header().n_public();
         let n_constraints = r1cs.header().n_constraints as usize;
@@ -339,7 +406,7 @@ impl<C: CeremonyCurve> Prepared<C> {
                 sink.end()?;
                 Ok(terms)
             },
-            || LagrangeBlocks::<C>::read(ptau, domain_size),
+            || LagrangeBlocks::<C>::read_with(ptau, domain_size, check_ptau),
         );
         let mut terms = terms?;
         let bases = bases?;
@@ -353,7 +420,7 @@ impl<C: CeremonyCurve> Prepared<C> {
 
         if sink.wants(S_H) {
             sink.start(S_H)?;
-            h_points(ptau, domain_size, |points| sink.g1(points))?;
+            h_points(ptau, domain_size, check_ptau, |points| sink.g1(points))?;
             sink.end()?;
             phases.lap("H");
         }
@@ -3303,6 +3370,16 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
     /// all the decode they replace ever checked, so a block a term never reads still fails
     /// the same way it did.
     pub fn read(ptau: &'a PtauOf<C>, domain_size: usize) -> Result<Self, CeremonyError> {
+        Self::read_with(ptau, domain_size, true)
+    }
+
+    /// [`Self::read`], with the subgroup check only where `check_subgroup` is set
+    /// ([`SetupOptions::trust_ptau`] clears it). The range check always runs.
+    pub fn read_with(
+        ptau: &'a PtauOf<C>,
+        domain_size: usize,
+        check_subgroup: bool,
+    ) -> Result<Self, CeremonyError> {
         let block = |id: u32, stride: usize| -> Result<&'a [u8], CeremonyError> {
             let bytes = ptau.lagrange_block_bytes(id, stride, domain_size)?;
             bytes
@@ -3318,7 +3395,9 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
             beta_tau_g1: block(ptau::S_LAGRANGE_BETA_TAU_G1, C::SG1)?,
             curve: std::marker::PhantomData,
         };
-        blocks.check_subgroup()?;
+        if check_subgroup {
+            blocks.check_subgroup()?;
+        }
         Ok(blocks)
     }
 
@@ -3409,7 +3488,7 @@ pub fn write_hs<C: CeremonyCurve>(
     domain_size: usize,
 ) -> Result<Vec<C::G1Affine>, CeremonyError> {
     let mut out = Vec::with_capacity(domain_size);
-    h_points(ptau, domain_size, |points| {
+    h_points(ptau, domain_size, true, |points| {
         out.extend_from_slice(points);
         Ok(())
     })?;
@@ -3418,15 +3497,16 @@ pub fn write_hs<C: CeremonyCurve>(
 
 /// [`write_hs`] handed to `emit` [`SECTION_CHUNK`] points at a time, in order, each chunk
 /// checked on the curve and in the order-r subgroup first, as the four blocks
-/// [`LagrangeBlocks::read`] opens are.
+/// [`LagrangeBlocks::read`] opens are, unless `check` is false.
 fn h_points<C: CeremonyCurve>(
     ptau: &PtauOf<C>,
     domain_size: usize,
+    check: bool,
     mut emit: impl FnMut(&[C::G1Affine]) -> Result<(), CeremonyError>,
 ) -> Result<(), CeremonyError> {
     let mut done = 0;
     let mut emit = |points: &[C::G1Affine]| {
-        if let Some(i) = C::first_unsafe_g1(points) {
+        if let Some(i) = check.then(|| C::first_unsafe_g1(points)).flatten() {
             return Err(CeremonyError::malformed(
                 ptau::S_LAGRANGE_TAU_G1,
                 format!(

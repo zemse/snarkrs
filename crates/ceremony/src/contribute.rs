@@ -624,6 +624,10 @@ pub struct ZkeyVerifyOptions {
     /// [`BEACON_VERIFY_EXP_MAX`] by default; up to [`BEACON_ITERATIONS_MAX`] means
     /// everything snarkjs accepts.
     pub max_beacon_exp: u8,
+    /// The r1cs form's [`crate::setup::SetupOptions::trust_ptau`]: its recompute of the
+    /// initial key skips the ptau's curve and subgroup checks, which makes the verify
+    /// faster on a ptau a checked run has already accepted.
+    pub trust_ptau: bool,
 }
 
 impl Default for ZkeyVerifyOptions {
@@ -631,6 +635,7 @@ impl Default for ZkeyVerifyOptions {
         Self {
             strict: false,
             max_beacon_exp: BEACON_VERIFY_EXP_MAX,
+            trust_ptau: false,
         }
     }
 }
@@ -969,7 +974,7 @@ pub fn verify_from_r1cs_options_of<C: CeremonyCurve>(
     options: &ZkeyVerifyOptions,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
-    let setup = Prepared::<C>::open(r1cs, ptau)?;
+    let setup = Prepared::<C>::open(r1cs, ptau, options.trust_ptau)?;
     let file = BinFile::open(final_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&file)?;
     let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
