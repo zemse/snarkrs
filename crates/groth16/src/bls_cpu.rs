@@ -72,7 +72,7 @@ const SHIFTED_MIN: usize = 1 << 15;
 /// windows. On an M2 Max the four are level at nine groups to ten members, alone, from
 /// 3,373 members to 140,824, and L beside H is 3% of them.
 fn worth_grouping(members: usize, groups: usize) -> bool {
-    5 * (members - groups) >= members
+    members > 0 && 5 * (members - groups) >= members
 }
 
 /// The tuned BLS12-381 CPU backend. Its pool is the global rayon pool.
@@ -888,7 +888,7 @@ mod tests {
         grouped.work = Work::Constant;
         assert!(grouped.groups(&[v; 4]).is_none());
         assert!(worth_grouping(100, 80) && !worth_grouping(100, 81));
-        assert!(worth_grouping(0, 0) && !worth_grouping(7, 7));
+        assert!(!worth_grouping(0, 0) && !worth_grouping(7, 7));
     }
 
     /// Bases without their images prove what the stored ones do: the deterministic trace is
