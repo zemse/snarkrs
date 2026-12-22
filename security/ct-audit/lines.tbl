@@ -106,6 +106,7 @@ crates/field/src/bls12_381/raw.rs:471 | documented | RawFq2 equality in exact_su
 crates/field/src/bls12_381/raw.rs:533 | documented | RawFq2::is_zero, c0 then c1: as RawFq::is_zero
 crates/field/src/bls12_381/raw/inv.rs:1-487 | position | safegcd: limbs by position (its loop counters are `loop`)
 crates/field/src/bls12_381/point.rs:204-229 | public | affine: Some or None, a point at infinity
+crates/field/src/bls12_381/point.rs:319-327 | position | glv_endo, glv_mul_x: the two coordinates by position
 
 # BLS12-381 AVX-512 IFMA ladder
 crates/msm/src/bls12_381/ifma/ladder.rs:36-56 | public | Lad: rows by position
