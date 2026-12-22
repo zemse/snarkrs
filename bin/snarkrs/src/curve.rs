@@ -1,5 +1,6 @@
 //! What `groth16 prove` needs to know per curve: which backends exist on it, what `auto`
-//! picks, and where a native witness binary's output goes.
+//! picks, and where a native witness binary's output goes ([`CliCurve`]); and what a
+//! ceremony command's `--backend` builds on it ([`CliCeremony`]).
 //!
 //! BN254 has every engine. BLS12-381 proves on its own tuned CPU backend ([`BlsCpuBackend`])
 //! and on `snarkrs_wgpu::bls12_381` (`--backend wgpu`), with the `cuda` feature on its own
@@ -12,13 +13,14 @@
 use std::path::Path;
 
 use anyhow::Result;
+use snarkrs_ceremony::CeremonyCurve;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::Bn254;
 use snarkrs_formats::ProvingKeyOf;
 use snarkrs_groth16::{bls_cpu::BlsCpuBackend, Backend, Groth16Curve};
 use snarkrs_witness::WitnessError;
 
-use crate::{auto, log, BackendKind, OnePassLoad};
+use crate::{auto, log, BackendKind, CeremonyKind, OnePassLoad};
 
 /// A curve the CLI proves on.
 pub trait CliCurve: Groth16Curve {
@@ -144,6 +146,49 @@ impl CliCurve for Bls12_381 {
 
     fn native_witness(bin: &Path, input: &Path) -> Result<Vec<Self::ScalarField>, WitnessError> {
         snarkrs_witness::native::calculate_of::<Bls12_381>(bin, input, None)
+    }
+}
+
+/// A curve the ceremony commands run on: the engine behind each seam, as `--backend` picks
+/// it. `auto` is the CPU on BN254 and Metal, then CUDA, on BLS12-381 (see
+/// [`crate::bls_key_backend`]); a named backend is always the one that runs, or the error
+/// that says why it cannot.
+pub trait CliCeremony: CeremonyCurve {
+    /// The batch apply-key behind every contribute and beacon command.
+    fn key_scale(kind: CeremonyKind) -> Result<Box<Self::KeyScale<'static>>>;
+
+    /// The group inverse FFT behind `ptau prepare` and `ptau convert`.
+    fn group_fft(kind: CeremonyKind) -> Result<Box<Self::GroupFft<'static>>>;
+
+    /// The multiexp behind `setup` and `zkey verify r1cs`'s recompute.
+    fn msm(kind: CeremonyKind) -> Result<Box<Self::Msm<'static>>>;
+}
+
+impl CliCeremony for Bn254 {
+    fn key_scale(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::KeyScale>> {
+        crate::key_backend(kind.bn254())
+    }
+
+    fn group_fft(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::GroupFft>> {
+        crate::fft_backend(kind.bn254())
+    }
+
+    fn msm(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::MsmBackend>> {
+        crate::msm_backend(kind.bn254())
+    }
+}
+
+impl CliCeremony for Bls12_381 {
+    fn key_scale(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::bls12_381::BlsKeyScale>> {
+        crate::bls_key_backend(kind)
+    }
+
+    fn group_fft(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::bls12_381::BlsGroupFft>> {
+        crate::bls_fft_backend(kind)
+    }
+
+    fn msm(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::bls12_381::BlsMsmBackend>> {
+        crate::bls_msm_backend(kind)
     }
 }
 

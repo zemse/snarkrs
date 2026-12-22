@@ -44,7 +44,7 @@ use snarkrs_groth16::{
 use crate::artifacts::{self, Variant};
 use crate::auto::{self, Residency};
 use crate::curve::CliCurve;
-use crate::{HostInfo, ProveBackend};
+use crate::{load_key, one_pass_of, HostInfo, Key, ProveBackend};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Mode {
@@ -354,29 +354,25 @@ fn cold_inprocess<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Re
         };
         // A backend that loads the key in one pass (Metal on BN254) does, as `groth16
         // prove` does, so this row prices the same load the command pays.
-        let one_pass = match args.backend.kind() {
-            Some(kind) => C::one_pass(kind, args.constant_work)?,
-            None => None,
-        };
-        let (circuit, witness, public) = match one_pass {
-            Some(one_pass) => {
-                let circuit = one_pass
-                    .load(&v.zkey())
-                    .with_context(|| format!("{}: loading circuit.zkey", v.name))?;
-                let witness = load_witness()?;
-                let public = public_of(&witness, circuit.n_public())?;
-                (circuit, witness, public)
-            }
-            None => {
-                let pk = ProvingKeyOf::<C>::load(&v.zkey())
-                    .with_context(|| format!("{}: loading circuit.zkey", v.name))?;
-                let witness = load_witness()?;
-                // Before the prepare, so a witness too short for the key fails here rather
-                // than after a full proof. The copy is `n_public` field elements.
-                let public = public_of(&witness, pk.n_public)?;
-                let circuit =
-                    backend::<C>(args, &pk, &witness, Residency::OneShot, rep == 1)?.prepare(pk)?;
-                (circuit, witness, public)
+        // Never the CPU fallback `prove` has: this row prices the backend it names.
+        let one_pass = one_pass_of::<C>(args.backend.kind(), args.constant_work, false)?;
+        let context = || format!("{}: loading circuit.zkey", v.name);
+        let key = load_key(
+            &v.zkey(),
+            one_pass.as_deref(),
+            false,
+            false,
+            false,
+            &context,
+        )?;
+        let witness = load_witness()?;
+        // Before the prepare, so a witness too short for the key fails here rather than
+        // after a full proof. The copy is `n_public` field elements.
+        let public = public_of(&witness, key.n_public())?;
+        let circuit = match key {
+            Key::Prepared(circuit) => circuit,
+            Key::Loaded(pk) => {
+                backend::<C>(args, &pk, &witness, Residency::OneShot, rep == 1)?.prepare(*pk)?
             }
         };
         let prepare_ms = ms(start);

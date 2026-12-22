@@ -272,6 +272,104 @@ pub fn one_pass_backend(
     }
 }
 
+/// What a zkey is read into for proving: the key, for a backend to prepare, or the circuit
+/// itself where the backend loads a key in one pass ([`OnePassLoad`]).
+pub enum Key<C: curve::CliCurve> {
+    Loaded(Box<snarkrs_formats::ProvingKeyOf<C>>),
+    Prepared(Box<dyn snarkrs_groth16::PreparedCircuit<C>>),
+}
+
+impl<C: curve::CliCurve> Key<C> {
+    pub fn n_public(&self) -> usize {
+        match self {
+            Key::Loaded(pk) => pk.n_public,
+            Key::Prepared(circuit) => circuit.n_public(),
+        }
+    }
+
+    pub fn n_vars(&self) -> usize {
+        match self {
+            Key::Loaded(pk) => pk.n_vars,
+            Key::Prepared(circuit) => circuit.n_vars(),
+        }
+    }
+}
+
+/// The one-pass load of `backend` on `C` ([`curve::CliCurve::one_pass`]). `None` for `auto`,
+/// which needs the key and the witness to choose, and under `subgroup_check`: the one-pass
+/// load makes every check [`snarkrs_formats::ProvingKeyOf::load`] makes but that one, so
+/// the key is loaded, then prepared.
+pub fn one_pass_of<C: curve::CliCurve>(
+    backend: Option<BackendKind>,
+    constant_work: bool,
+    subgroup_check: bool,
+) -> Result<Option<Box<dyn OnePassLoad<C>>>> {
+    match backend {
+        Some(kind) if !subgroup_check => C::one_pass(kind, constant_work),
+        _ => Ok(None),
+    }
+}
+
+/// `zkey` loaded for a backend to prepare, with the subgroup check under `subgroup_check`;
+/// an error names the key by `context`.
+pub fn read_key<C: curve::CliCurve>(
+    zkey: &std::path::Path,
+    subgroup_check: bool,
+    context: &dyn Fn() -> String,
+) -> Result<snarkrs_formats::ProvingKeyOf<C>> {
+    use anyhow::Context;
+    match subgroup_check {
+        true => snarkrs_formats::ProvingKeyOf::<C>::load_subgroup_checked(zkey),
+        false => snarkrs_formats::ProvingKeyOf::<C>::load(zkey),
+    }
+    .with_context(context)
+}
+
+/// `zkey` read for proving, as `groth16 prove`, `bench` and `trace` read it: through
+/// `one_pass` where the backend has one ([`one_pass_of`]), else by [`read_key`]. Each caller
+/// prepares a [`Key::Loaded`] at its own point, `prove` and `bench` after their witness
+/// checks and `auto` after the witness is known.
+///
+/// Under `fallback` a key the one-pass device has no room for goes to the CPU, prepared
+/// with `constant_work`'s scheduling, with a warning, as `prove` sends a key refused for
+/// memory at prepare. `bench` never falls back: a benchmark that silently measures another
+/// backend is worse than no number.
+pub fn load_key<C: curve::CliCurve>(
+    zkey: &std::path::Path,
+    one_pass: Option<&dyn OnePassLoad<C>>,
+    subgroup_check: bool,
+    fallback: bool,
+    constant_work: bool,
+    context: &dyn Fn() -> String,
+) -> Result<Key<C>> {
+    use anyhow::Context;
+    let Some(one_pass) = one_pass else {
+        return read_key(zkey, subgroup_check, context).map(|pk| Key::Loaded(Box::new(pk)));
+    };
+    match one_pass.load(zkey) {
+        Err(e)
+            if fallback
+                && matches!(
+                    e.downcast_ref(),
+                    Some(snarkrs_groth16::ProveError::DeviceMemory { .. })
+                ) =>
+        {
+            let cause = fallback::Cause::DeviceMemory(e.to_string());
+            eprintln!(
+                "warning: the {} proof {cause}; proving on the cpu",
+                one_pass.name()
+            );
+            let cpu = C::backend(BackendKind::Cpu, constant_work)?;
+            Ok(Key::Prepared(cpu.prepare(read_key(
+                zkey,
+                subgroup_check,
+                context,
+            )?)?))
+        }
+        loaded => loaded.map(Key::Prepared).with_context(context),
+    }
+}
+
 /// CUDA has one fewer failure mode than Metal, and it is worth saying why.
 ///
 /// `snarkrs-cuda` uses `cudarc` with `dynamic-loading`, so it compiles on any target and
