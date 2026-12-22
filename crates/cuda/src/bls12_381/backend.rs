@@ -46,11 +46,12 @@ use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::RawFq2;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
-use snarkrs_field::{BigInteger, CurveGroup, One, PrimeField, Zero};
+use snarkrs_field::{CurveGroup, Zero};
 use snarkrs_formats::ProvingKeyOf;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::g2_split::{permille_from_env, G2Share};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
+use snarkrs_msm::bls12_381::device::{classify, Classes, CLASSIFY_CHUNK};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work};
 
 use super::ceremony::secret::SecretFns;
@@ -293,20 +294,6 @@ fn initial_g2_share(gpu: bool) -> u32 {
 /// of it; the steering moves the share down from here only where the CPU keeps up.
 const G2_SHARE: u32 = 1000;
 
-/// What one pass over the witness found.
-#[derive(Clone, Copy, Debug, Default)]
-struct Classes {
-    general: usize,
-    ones: usize,
-    /// How many of `general` / `ones` are public (index `<= n_public`): the private ones are
-    /// the lists' suffixes.
-    general_public: usize,
-    ones_public: usize,
-    /// The widest scalar among the general ones, all and private.
-    bits: u32,
-    bits_private: u32,
-}
-
 /// The witness on the host and on the device, as one proof uses it.
 struct WitnessIn {
     c: Classes,
@@ -469,7 +456,7 @@ impl BlsCudaCircuit {
     /// and the classes are empty.
     fn witness_in(&self, witness: &[Fr], mont: bool) -> Result<WitnessIn, ProveError> {
         let n_pub = self.pk.n_public;
-        const CHUNK: usize = 1 << 12;
+        const CHUNK: usize = CLASSIFY_CHUNK;
         let mut std_host = vec![PackedScalar::default(); witness.len()];
         let mut mont_host = if mont {
             vec![PackedFr::default(); witness.len()]
@@ -490,54 +477,19 @@ impl BlsCudaCircuit {
             let classes = (Classes::default(), Vec::new(), Vec::new(), Ok(None));
             return self.upload_witness(classes, &mut std_host, &mut mont_host, mont);
         }
-        // Per chunk: (general, ones, widest, widest private) after packing it.
-        let parts: Vec<(Vec<u32>, Vec<u32>, u32, u32)> = witness
-            .par_chunks(CHUNK)
-            .zip(std_host.par_chunks_mut(CHUNK))
-            .enumerate()
-            .map(|(ci, (w, s))| {
-                let (mut g, mut o) = (Vec::new(), Vec::new());
-                let (mut bits, mut bits_priv) = (0, 0);
-                for (j, (x, d)) in w.iter().zip(s.iter_mut()).enumerate() {
-                    let i = ci * CHUNK + j;
-                    *d = PackedScalar::from_fr(x);
-                    if x.is_zero() {
-                        continue;
-                    }
-                    if x.is_one() {
-                        o.push(i as u32);
-                        continue;
-                    }
-                    g.push(i as u32);
-                    let b = x.into_bigint().num_bits();
-                    bits = bits.max(b);
-                    if i > n_pub {
-                        bits_priv = bits_priv.max(b);
-                    }
-                }
-                (g, o, bits, bits_priv)
-            })
-            .collect();
-        if mont {
-            mont_host
-                .par_chunks_mut(CHUNK)
-                .zip(witness.par_chunks(CHUNK))
-                .for_each(|(d, s)| PackedFr::pack_into(s, d));
-        }
-        let mut c = Classes::default();
         let (mut general, mut ones) = (Vec::new(), Vec::new());
-        for (mut g, mut o, bits, bits_priv) in parts {
-            c.general_public += g.iter().filter(|&&i| i as usize <= n_pub).count();
-            c.ones_public += o.iter().filter(|&&i| i as usize <= n_pub).count();
-            general.extend_from_slice(&g);
-            ones.extend_from_slice(&o);
-            g.fill(0);
-            o.fill(0);
-            c.bits = c.bits.max(bits);
-            c.bits_private = c.bits_private.max(bits_priv);
-        }
-        c.general = general.len();
-        c.ones = ones.len();
+        let c = classify(
+            witness,
+            n_pub,
+            &mut std_host,
+            mont.then_some(&mut mont_host[..]),
+            PackedScalar::from_fr,
+            PackedFr::pack_into,
+            |g, o| {
+                general.extend_from_slice(g);
+                ones.extend_from_slice(o);
+            },
+        );
         let grouping = self.grouping(&c, &general, &std_host);
         self.upload_witness(
             (c, general, ones, grouping),

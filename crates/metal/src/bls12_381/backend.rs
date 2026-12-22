@@ -41,11 +41,12 @@ use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
-use snarkrs_field::{BigInteger, CurveGroup, One, PrimeField, Zero};
+use snarkrs_field::{CurveGroup, Zero};
 use snarkrs_formats::ProvingKeyOf;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedG1Affine, PackedScalar, FR_MODULUS};
 use snarkrs_groth16::g2_split::{permille_from_env, G2Share};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
+use snarkrs_msm::bls12_381::device::{classify, Classes, CLASSIFY_CHUNK};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work};
 
 use super::msm::{
@@ -262,20 +263,6 @@ fn g2_step(s: u32, gpu: f64, cpu: f64) -> u32 {
 /// Most scratch sets the pool keeps.
 const MAX_POOLED: usize = 4;
 
-/// What one pass over the witness found.
-#[derive(Clone, Copy, Debug, Default)]
-struct Classes {
-    general: usize,
-    ones: usize,
-    /// How many of `general` / `ones` are public (index `<= n_public`): the private ones are
-    /// the lists' suffixes.
-    general_public: usize,
-    ones_public: usize,
-    /// The widest scalar among the general ones, all and private.
-    bits: u32,
-    bits_private: u32,
-}
-
 impl BlsMetalCircuit {
     fn new(gpu: Arc<Gpu>, mut pk: ProvingKeyOf<Bls12_381>, work: Work) -> Result<Self, ProveError> {
         let n_priv = pk.n_vars.checked_sub(pk.n_public + 1).ok_or_else(|| {
@@ -421,7 +408,7 @@ impl BlsMetalCircuit {
                 core::slice::from_raw_parts_mut(sc.ones.contents().as_ptr() as *mut u32, nv),
             )
         };
-        const CHUNK: usize = 1 << 12;
+        const CHUNK: usize = CLASSIFY_CHUNK;
         if self.constant() {
             ws.par_chunks_mut(CHUNK)
                 .zip(wm.par_chunks_mut(CHUNK))
@@ -434,50 +421,21 @@ impl BlsMetalCircuit {
                 });
             return Classes::default();
         }
-        // Per chunk: (general, ones, widest) after packing it.
-        let parts: Vec<(Vec<u32>, Vec<u32>, u32, u32)> = witness
-            .par_chunks(CHUNK)
-            .zip(ws.par_chunks_mut(CHUNK))
-            .zip(wm.par_chunks_mut(CHUNK))
-            .enumerate()
-            .map(|(ci, ((w, s), m))| {
-                if mont {
-                    PackedFr::pack_into(w, m);
-                }
-                let (mut g, mut o) = (Vec::new(), Vec::new());
-                let (mut bits, mut bits_priv) = (0, 0);
-                for (j, (x, d)) in w.iter().zip(s.iter_mut()).enumerate() {
-                    let i = ci * CHUNK + j;
-                    *d = PackedScalar::from_fr(x);
-                    if x.is_zero() {
-                        continue;
-                    }
-                    if x.is_one() {
-                        o.push(i as u32);
-                        continue;
-                    }
-                    g.push(i as u32);
-                    let b = x.into_bigint().num_bits();
-                    bits = bits.max(b);
-                    if i > n_pub {
-                        bits_priv = bits_priv.max(b);
-                    }
-                }
-                (g, o, bits, bits_priv)
-            })
-            .collect();
-        let mut c = Classes::default();
-        for (g, o, bits, bits_priv) in parts {
-            gen[c.general..c.general + g.len()].copy_from_slice(&g);
-            ones[c.ones..c.ones + o.len()].copy_from_slice(&o);
-            c.general += g.len();
-            c.ones += o.len();
-            c.general_public += g.iter().filter(|&&i| i as usize <= n_pub).count();
-            c.ones_public += o.iter().filter(|&&i| i as usize <= n_pub).count();
-            c.bits = c.bits.max(bits);
-            c.bits_private = c.bits_private.max(bits_priv);
-        }
-        c
+        let (mut ng, mut no) = (0, 0);
+        classify(
+            witness,
+            n_pub,
+            ws,
+            mont.then_some(wm),
+            PackedScalar::from_fr,
+            PackedFr::pack_into,
+            |g, o| {
+                gen[ng..ng + g.len()].copy_from_slice(g);
+                ones[no..no + o.len()].copy_from_slice(o);
+                ng += g.len();
+                no += o.len();
+            },
+        )
     }
 
     /// Groups the general entries by value into `sc.members`, `sc.start` and `sc.values`,
