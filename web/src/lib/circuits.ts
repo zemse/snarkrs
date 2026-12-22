@@ -133,7 +133,7 @@ export const CIRCUITS: Circuit[] = [
 ];
 
 /// BLS12-381, from the synthetic ladder the native harness uses, under `bls12381/` beside the
-/// BN254 artifacts. Not in the default run: `?circuits=bls12381/js_2x2_d16,...` asks for them.
+/// BN254 artifacts. The default run's ladder unless the page's curve picker says BN254.
 /// Counts and sizes as above, from `bench/artifacts-bls12381`.
 export const BLS_CIRCUITS: Circuit[] = [
   {
@@ -168,16 +168,24 @@ export const BLS_CIRCUITS: Circuit[] = [
   }
 ];
 
-/// Every circuit, including any this device cannot hold. Those are shown as a skipped row
-/// rather than filtered out, which costs nothing (a skipped row downloads nothing) and keeps
-/// the prover's ceiling on the page. `?circuits=a,b` narrows it.
+/// The two ladders the page offers. BLS12-381 is the default.
+export type Curve = 'bls12381' | 'bn254';
+
+/// The curve a page load starts on: `?curve=bn254` or the default.
+export const initialCurve = (search: string): Curve =>
+  new URLSearchParams(search).get('curve') === 'bn254' ? 'bn254' : 'bls12381';
+
+/// Every circuit of the curve, including any this device cannot hold. Those are shown as a
+/// skipped row rather than filtered out, which costs nothing (a skipped row downloads
+/// nothing) and keeps the prover's ceiling on the page. `?circuits=a,b` narrows it, from
+/// either curve, and then the curve is ignored.
 ///
 /// A refusal is a result. Dropping the row would leave a page whose largest circuit is the
 /// largest one that happens to work, which is how a benchmark ends up flattering itself
 /// without anybody deciding to.
-export function selectCircuits(search: string): Circuit[] {
+export function selectCircuits(search: string, curve: Curve = initialCurve(search)): Circuit[] {
   const only = new URLSearchParams(search).get('circuits');
-  if (!only) return CIRCUITS;
+  if (!only) return curve === 'bls12381' ? BLS_CIRCUITS : CIRCUITS;
   const want = only.split(',').map((s) => s.trim());
   return [...CIRCUITS, ...BLS_CIRCUITS].filter((c) => want.includes(c.name));
 }

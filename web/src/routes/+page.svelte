@@ -67,8 +67,11 @@
   <header>
     <h1>Groth16 Speed Test</h1>
     <p class="sub">
-      How fast does your GPU prove a zkSNARK? This runs real deployed circuits through a
-      WebGPU prover and through
+      How fast does your GPU prove a zkSNARK? This runs {run.curveFixed
+        ? 'the chosen circuits'
+        : run.curve === 'bn254'
+          ? 'real deployed circuits'
+          : 'a ladder of BLS12-381 circuits'} through a WebGPU prover and through
       <a href="https://github.com/iden3/snarkjs" target="_blank" rel="noreferrer">snarkjs</a>,
       in this browser, on the same bytes, and makes each one verify the other's proof.
     </p>
@@ -136,6 +139,18 @@
         {/if}
       </button>
     </div>
+
+    {#if !run.curveFixed}
+      <div class="curve">
+        <label>
+          Curve
+          <select bind:value={run.curve} disabled={busy}>
+            <option value="bls12381">BLS12-381</option>
+            <option value="bn254">BN254</option>
+          </select>
+        </label>
+      </div>
+    {/if}
 
     <div class="work-mode">
       <label>
@@ -475,6 +490,15 @@
   }
   .cap.bad {
     color: var(--bad);
+  }
+
+  .curve {
+    margin-bottom: 0.75rem;
+  }
+  .curve select {
+    margin-left: 0.4rem;
+    font: inherit;
+    accent-color: var(--gpu);
   }
 
   .work-mode {

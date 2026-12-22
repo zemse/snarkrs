@@ -114,9 +114,11 @@ measured back to back on an M2 Max, `auto` and `raised` were within noise (1778 
 is refused, it can retry with Floor limits and reports the reason. This is a WebGPU limits
 fallback, not CPU proving.
 
-`?circuits=tornado,sha256` picks a subset, `?reps=5` changes the rep count, `?warmup=N` the
-number of untimed reps before it, and `?profile=floor|raised|auto` overrides the limits
-profile described above.
+The curve picker under the button chooses the ladder: BLS12-381 (the synthetic `js_*` ladder,
+the default) or BN254 (the deployed circuits); `?curve=bn254` starts on BN254.
+`?circuits=tornado,sha256` picks a subset from either curve and hides the picker, `?reps=5`
+changes the rep count, `?warmup=N` the number of untimed reps before it, and
+`?profile=floor|raised|auto` overrides the limits profile described above.
 
 ## Estimates
 

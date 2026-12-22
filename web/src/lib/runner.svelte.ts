@@ -10,9 +10,11 @@ import {
   CIRCUITS,
   FLOOR_STORAGE_BINDING,
   cannotRun,
+  initialCurve,
   selectCircuits,
   totalBytes,
-  type Circuit
+  type Circuit,
+  type Curve
 } from './circuits';
 import { Estimator } from './estimate';
 import { Prover } from './prover';
@@ -86,17 +88,19 @@ async function deadline<T>(work: () => Promise<T>, ms: number, expired: () => vo
   }
 }
 
+const rowsFor = (curve: Curve): Row[] =>
+  selectCircuits(q(), curve).map((circuit) => ({
+    circuit,
+    // Every row starts runnable. What this device can actually hold is not known until an
+    // adapter has been asked, so `plan()` is what marks rows skipped, and it is called
+    // again once the device reports what it really granted.
+    status: 'pending' as const,
+    downloaded: 0
+  }));
+
 export class Run {
-  rows = $state<Row[]>(
-    selectCircuits(typeof location === 'undefined' ? '' : location.search).map((circuit) => ({
-      circuit,
-      // Every row starts runnable. What this device can actually hold is not known until an
-      // adapter has been asked, so `plan()` is what marks rows skipped, and it is called
-      // again once the device reports what it really granted.
-      status: 'pending' as const,
-      downloaded: 0
-    }))
-  );
+  private selectedCurve = $state<Curve>(initialCurve(q()));
+  rows = $state<Row[]>(rowsFor(this.selectedCurve));
   phase = $state<'idle' | 'starting' | 'running' | 'done' | 'error'>('idle');
   /// One line under the ring saying what is happening right now.
   activity = $state('');
@@ -197,7 +201,7 @@ export class Run {
     (import.meta.env.DEV ? '/s3/artifacts' : 'https://gpu-snark-bench.s3.amazonaws.com/artifacts');
 
   get circuits() {
-    return selectCircuits(q());
+    return selectCircuits(q(), this.selectedCurve);
   }
   get totalDownload() {
     return totalBytes(this.circuits, this.bindingLimit);
@@ -267,6 +271,25 @@ export class Run {
 
   get supportsConstantWork() {
     return !this.traceMode && !this.stages;
+  }
+
+  get curve() {
+    return this.selectedCurve;
+  }
+
+  /// Swaps the ladder between runs. The rows are rebuilt, so the last run's results go with
+  /// the curve they were measured on.
+  set curve(c: Curve) {
+    if (this.busy || c === this.selectedCurve) return;
+    this.selectedCurve = c;
+    this.rows = rowsFor(c);
+    this.phase = 'idle';
+    this.plan(this.bindingLimit);
+  }
+
+  /// `?circuits=` names the rows itself, from either curve, so the picker has nothing to pick.
+  get curveFixed() {
+    return new URLSearchParams(q()).has('circuits');
   }
 
   get constantWork() {
