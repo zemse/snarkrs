@@ -1,10 +1,10 @@
-//! The tuned BLS12-381 CPU backend: stages 0-9 on `snarkrs_field::bls12_381`'s raw layer,
-//! `snarkrs_ntt::bls12_381`'s coset transform and `snarkrs_msm::bls12_381`'s Pippenger.
+//! The tuned BLS12-381 CPU backend: [`crate::cpu::CpuCircuitOf`] on
+//! `snarkrs_field::bls12_381`'s raw layer, `snarkrs_ntt::bls12_381`'s coset transform and
+//! `snarkrs_msm::bls12_381`'s Pippenger.
 //!
-//! Fresh for this curve, beside BN254's [`crate::cpu`], which it shares nothing with. Its
-//! output is bit for bit [`crate::ark_cpu::ArkCpuBackend`]'s on every BLS12-381 key: same
-//! H on snarkjs' odd coset (built from `DomainOf`'s `5^t` roots, not ark's), same five MSM
-//! results.
+//! Its output is bit for bit [`crate::ark_cpu::ArkCpuBackend`]'s on every BLS12-381 key:
+//! same H on snarkjs' odd coset (built from `DomainOf`'s `5^t` roots, not ark's), same five
+//! MSM results.
 //!
 //! A gnark key ([`HBasis::GnarkBitReversed`]) proves from A.w and B.w rows on gnark-crypto's
 //! domain ([`DomainOf::gnark`], ark's `7^t` roots, which its queries are Lagrange bases
@@ -22,31 +22,38 @@
 //!
 //! Otherwise the witness MSMs, A, B in both groups and L, run grouped by witness value
 //! (`snarkrs_msm::bls12_381::Groups`) when the witness repeats values enough; see
-//! [`worth_grouping`].
-
-use web_time::Instant;
+//! `worth_grouping` in [`crate::cpu`].
 
 use ark_ec::short_weierstrass::Projective;
 
-use crate::cpu::{pick, spare_after, worth_grouping, MemPolicy};
-use crate::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
-use rayon::prelude::*;
-use snarkrs_field::bls12_381::raw::{fr_slice_as_raw, RawFr};
+use crate::cpu::strategy::{CosetTransform, Strategy};
+use crate::cpu::{pick, spare_after, CpuBackendOf, CpuCircuitOf, CpuCurve, MemPolicy};
+use crate::{MsmOutputsOf, ProveError, StageTimings};
+use snarkrs_field::bls12_381::raw::RawFr;
 use snarkrs_field::bls12_381::subgroup::{check_g1, check_g2, SubgroupError};
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
-use snarkrs_field::{DomainOf, Field, Zero};
-use snarkrs_formats::{HBasis, Matrix, ProvingKeyOf};
+use snarkrs_field::{DomainOf, Field};
+use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_msm::bls12_381::{
     msm_grouped_on, msm_shifted, msm_view_on, BasesView, G1Bases, G2Bases, Groups, MsmCurve,
-    ShiftedG1, Work,
+    ShiftedG1,
 };
 use snarkrs_ntt::bls12_381::CosetNtt;
+use web_time::Instant;
 
-const NAME: &str = "bls-cpu";
+/// [`CpuBackendOf`] on BLS12-381.
+pub type BlsCpuBackend = CpuBackendOf<Bls12_381>;
+
+/// A key prepared by [`BlsCpuBackend`]: the coefficients, the coset tables and every query
+/// in the MSM's GLV layout. The key's own query vectors are dropped once copied, so
+/// [`crate::PreparedCircuit::key`] returns them empty.
+pub type BlsCpuCircuit = CpuCircuitOf<Bls12_381>;
+
+impl CpuCurve for Bls12_381 {}
 
 fn bad(reason: String) -> ProveError {
     ProveError::Backend {
-        backend: NAME,
+        backend: <Bls12_381 as Strategy>::NAME,
         reason,
     }
 }
@@ -64,64 +71,6 @@ fn msm_threads() -> usize {
 /// 9% off a proof at 2^18 and 2^17 bases, nothing at 2^14, and adds 3% at 2^12, where its
 /// one bucket set a thread is as many additions as the plain MSM's windows.
 const SHIFTED_MIN: usize = 1 << 15;
-
-/// The tuned BLS12-381 CPU backend. Its pool is the global rayon pool.
-#[derive(Default)]
-pub struct BlsCpuBackend {
-    work: Work,
-    shifted: bool,
-}
-
-impl BlsCpuBackend {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Precompute per-window shifted copies of the H query at prepare
-    /// (`snarkrs_msm::bls12_381::ShiftedBases`), if the memory free at the time allows, as
-    /// BN254's `CpuBackend::with_shifted_bases`: H's MSM then runs a fifth faster, a proof
-    /// 8 to 9%, and prepare takes 1.9 s instead of 40 ms at 2^18 constraints (M2 Max), for
-    /// 360 MiB, so it is for a circuit that proves many times.
-    /// `G16_BLS_MSM_SHIFTED` overrides it either way: `0` off, `auto` sized to free memory,
-    /// `1` built whatever is free, a number a limit in MiB. Neither builds anything where
-    /// the x86 IFMA fill runs, which never reads the table.
-    pub fn with_shifted_bases(mut self) -> Self {
-        self.shifted = true;
-        self
-    }
-
-    /// Stage 0 and the MSMs with no zero or one shortcut, so proving time does not reveal
-    /// how many witness entries are zero or one; see `snarkrs_msm::bls12_381::Work`. Same
-    /// proof as [`BlsCpuBackend::new`].
-    pub fn constant_work() -> Self {
-        Self {
-            work: Work::Constant,
-            ..Self::default()
-        }
-    }
-}
-
-impl Backend<Bls12_381> for BlsCpuBackend {
-    fn name(&self) -> &'static str {
-        NAME
-    }
-
-    fn prepare(
-        &self,
-        pk: ProvingKeyOf<Bls12_381>,
-    ) -> Result<Box<dyn PreparedCircuit<Bls12_381>>, ProveError> {
-        let mut circuit = BlsCpuCircuit::new(pk)?;
-        circuit.work = self.work;
-        let fallback = if self.shifted {
-            MemPolicy::Auto
-        } else {
-            MemPolicy::Off
-        };
-        let policy = MemPolicy::from_env("G16_BLS_MSM_SHIFTED").unwrap_or(fallback);
-        circuit.h_shifted = circuit.shifted_h(policy);
-        Ok(Box::new(circuit))
-    }
-}
 
 /// Which of the queries, H and L together, A, B in G2 and B in G1, keep their GLV images
 /// stored, from what each image set takes (`bytes`, zero where the IFMA rows carry them
@@ -184,62 +133,54 @@ pub fn check_key<R: ark_std::rand::RngCore + ?Sized>(
     check_g2(&pk.b_g2_query, rng).map_err(|e| (7, e))
 }
 
-/// A key prepared by [`BlsCpuBackend`]: the coefficients, the coset tables and every query
-/// in the MSM's GLV layout. The key's own query vectors are dropped once copied, so
-/// [`PreparedCircuit::key`] returns them empty.
-pub struct BlsCpuCircuit {
-    pk: ProvingKeyOf<Bls12_381>,
-    domain: DomainOf<Bls12_381>,
-    ntt: CosetNtt,
+/// BLS12-381's bases: every query in the MSM's GLV layout.
+pub(crate) struct BlsBases {
     a: G1Bases,
     b_g1: G1Bases,
     b_g2: G2Bases,
-    /// The H query then the L query, so [`PreparedCircuit::h_and_msms`] can run stages 8
-    /// and 9 as one Pippenger over both: one set of bucket reductions instead of two.
+    /// The H query then the L query, so `h_and_msms` can run stages 8 and 9 as one
+    /// Pippenger over both: one set of bucket reductions instead of two.
     hl: G1Bases,
-    /// Where L starts in `hl`.
-    h_len: usize,
     /// The H query shifted for every window of a fixed-base MSM, if
     /// [`BlsCpuBackend::with_shifted_bases`] or `G16_BLS_MSM_SHIFTED` asked and it fit. H
-    /// then runs alone through it, under either [`Work`], and L as a witness MSM.
+    /// then runs alone through it, under either `Work`, and L as a witness MSM.
     h_shifted: Option<ShiftedG1>,
-    /// [`Work::Constant`] under [`BlsCpuBackend::constant_work`], for stage 0 too.
-    work: Work,
-    /// The grouped witness MSMs forced on or off, `G16_BLS_CPU_GROUP=1|0`; `None` leaves
-    /// it to [`worth_grouping`]. Never on under [`Work::Constant`].
-    group: Option<bool>,
 }
 
-impl BlsCpuCircuit {
-    pub fn new(mut pk: ProvingKeyOf<Bls12_381>) -> Result<Self, ProveError> {
-        let gnark = pk.h_basis == HBasis::GnarkBitReversed;
-        let domain = if gnark {
-            DomainOf::<Bls12_381>::gnark(pk.domain_size)
-        } else {
-            DomainOf::<Bls12_381>::new(pk.domain_size)
-        }
-        .map_err(|e| bad(e.to_string()))?;
-        if domain.size() != pk.domain_size {
-            return Err(bad(format!(
-                "domain size {} is not a power of two",
-                pk.domain_size
-            )));
-        }
-        let shift = domain
-            .proving_coset_shift()
-            .map_err(|e| bad(format!("no 2n-th root of unity: {e}")))?;
-        // A gnark key carries no matrices; it proves from rows only.
-        if !gnark {
-            pk.coeffs
-                .check_structure(domain.size(), pk.n_vars)
-                .map_err(|e| bad(e.to_string()))?;
-        }
-        if pk.n_vars.checked_sub(pk.n_public + 1).is_none() {
-            return Err(bad(format!(
-                "n_public {} exceeds n_vars {}",
-                pk.n_public, pk.n_vars
-            )));
-        }
+impl CosetTransform<Fr> for &CosetNtt {
+    #[inline]
+    fn intt_coset_ntt(&self, v: &mut [Fr]) {
+        CosetNtt::intt_coset_ntt(self, v)
+    }
+}
+
+impl Strategy for Bls12_381 {
+    const NAME: &'static str = "bls-cpu";
+    const GROUP_VAR: &'static str = "G16_BLS_CPU_GROUP";
+    const SHIFTED_VAR: &'static str = "G16_BLS_MSM_SHIFTED";
+
+    type Raw = RawFr;
+    #[inline(always)]
+    fn raw(x: &Fr) -> RawFr {
+        RawFr::from_fr(x)
+    }
+    #[inline(always)]
+    fn fr(x: RawFr) -> Fr {
+        x.to_fr()
+    }
+
+    type Ntt = CosetNtt;
+    type Plan<'a> = &'a CosetNtt;
+    type Bases = BlsBases;
+    type Groups = Groups;
+
+    /// Every query's length checked against the key, then the coset tables (with the
+    /// coefficient table for a gnark key) and the GLV layouts built at once.
+    fn prepare(
+        pk: &mut ProvingKeyOf<Bls12_381>,
+        domain: &DomainOf<Bls12_381>,
+        shift: Fr,
+    ) -> Result<(CosetNtt, BlsBases), ProveError> {
         let lengths = [
             ("A", pk.a_query.len(), pk.n_vars),
             ("B1", pk.b_g1_query.len(), pk.n_vars),
@@ -254,7 +195,9 @@ impl BlsCpuCircuit {
                 )));
             }
         }
-        let [hl_images, a_images, b_g2_images, b_g1_images] = key_glv_images(&pk, domain.size());
+        let gnark = pk.h_basis == HBasis::GnarkBitReversed;
+        let [hl_images, a_images, b_g2_images, b_g1_images] = key_glv_images(pk, domain.size());
+        let q = &*pk;
         let ((ntt, (a, b_g1)), (b_g2, hl)) = rayon::join(
             || {
                 rayon::join(
@@ -262,27 +205,26 @@ impl BlsCpuCircuit {
                         if gnark {
                             // `1/t` on the odd coset is `-1/2`, folded into the coefficients.
                             let half = Fr::from(2u64).inverse().expect("2 is a unit mod r");
-                            CosetNtt::with_coefficients(&domain, shift, -half)
+                            CosetNtt::with_coefficients(domain, shift, -half)
                         } else {
-                            CosetNtt::new(&domain, shift)
+                            CosetNtt::new(domain, shift)
                         }
                     },
                     || {
                         rayon::join(
-                            || G1Bases::from_parts_with(&[&pk.a_query], a_images),
-                            || G1Bases::from_parts_with(&[&pk.b_g1_query], b_g1_images),
+                            || G1Bases::from_parts_with(&[&q.a_query], a_images),
+                            || G1Bases::from_parts_with(&[&q.b_g1_query], b_g1_images),
                         )
                     },
                 )
             },
             || {
                 rayon::join(
-                    || G2Bases::from_parts_with(&[&pk.b_g2_query], b_g2_images),
-                    || G1Bases::from_parts_with(&[&pk.h_query, &pk.l_query], hl_images),
+                    || G2Bases::from_parts_with(&[&q.b_g2_query], b_g2_images),
+                    || G1Bases::from_parts_with(&[&q.h_query, &q.l_query], hl_images),
                 )
             },
         );
-        let h_len = pk.h_query.len();
         for q in [
             &mut pk.a_query,
             &mut pk.b_g1_query,
@@ -292,31 +234,116 @@ impl BlsCpuCircuit {
             *q = Vec::new();
         }
         pk.b_g2_query = Vec::new();
-        Ok(Self {
-            pk,
-            domain,
+        Ok((
             ntt,
-            a,
-            b_g1,
-            b_g2,
-            hl,
-            h_len,
-            h_shifted: None,
-            work: Work::Variable,
-            group: match std::env::var("G16_BLS_CPU_GROUP").as_deref() {
-                Ok("0") => Some(false),
-                Ok("1") => Some(true),
-                _ => None,
+            BlsBases {
+                a,
+                b_g1,
+                b_g2,
+                hl,
+                h_shifted: None,
             },
+        ))
+    }
+
+    fn precompute(c: &mut BlsCpuCircuit, policy: MemPolicy) {
+        c.bases.h_shifted = c.shifted_h(policy);
+    }
+
+    fn plan(c: &BlsCpuCircuit) -> &CosetNtt {
+        &c.ntt
+    }
+
+    /// The transform's coefficient table carries the `-1/2`.
+    fn gnark_coefficients(c: &BlsCpuCircuit, h: &mut [Fr]) {
+        c.ntt.coset_to_coefficients(h);
+    }
+
+    /// Not on the IFMA fill's rows.
+    fn groupable(c: &BlsCpuCircuit) -> bool {
+        c.bases.a.raw()
+    }
+
+    fn groups_of(witness: &[Fr], worth: impl Fn(usize, usize) -> bool) -> Option<Groups> {
+        Groups::of(witness, worth)
+    }
+
+    /// Always: the owned MSMs decide per proof whether L goes in behind H.
+    fn merge_room(c: &BlsCpuCircuit, _: bool) -> Option<usize> {
+        Some(c.bases.hl.len() - c.h_len)
+    }
+
+    fn msms(
+        c: &BlsCpuCircuit,
+        witness: &[Fr],
+        h: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        if h.len() != c.h_len {
+            return Err(bad(format!(
+                "h has {} entries, domain size is {}",
+                h.len(),
+                c.h_len
+            )));
+        }
+        let b = &c.bases;
+        let (hv, lv) = (b.hl.view(0..c.h_len), b.hl.view(c.h_len..b.hl.len()));
+        let start = Instant::now();
+        let groups = c.groups(witness);
+        let (groups, n_pub) = (groups.as_ref(), c.pk.n_public + 1);
+        let ((a_g1, b_g2), ((b_g1, l_g1), h_g1)): (
+            (G1Projective, G2Projective),
+            ((G1Projective, G1Projective), G1Projective),
+        ) = rayon::join(
+            || {
+                rayon::join(
+                    || c.witness_msm(b.a.all(), witness, groups, 0),
+                    || c.witness_msm(b.b_g2.all(), witness, groups, 0),
+                )
+            },
+            || {
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || c.witness_msm(b.b_g1.all(), witness, groups, 0),
+                            || c.witness_msm(lv, witness, groups, n_pub),
+                        )
+                    },
+                    || c.h_msm(hv, h),
+                )
+            },
+        );
+        t.msm_us += start.elapsed().as_micros() as u64;
+        Ok(MsmOutputsOf {
+            a_g1,
+            b_g2,
+            b_g1,
+            l_g1,
+            h_g1,
         })
     }
 
+    fn msms_owned(
+        c: &BlsCpuCircuit,
+        witness: &[Fr],
+        h: &mut Vec<Fr>,
+        _: bool,
+        _: bool,
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+        c.merged_msms(witness, h, t)
+    }
+}
+
+impl BlsCpuCircuit {
     /// The H query's shifted table under `policy`: none for off, on the IFMA fill's rows,
-    /// under [`SHIFTED_MIN`] bases, or when it does not fit; under `auto`, what [`spare_after`] leaves once a proof's
-    /// working set is counted out (as [`key_glv_images`] counts it, and a bucket set a
-    /// thread for the table's MSM), nothing where the platform does not say.
+    /// under [`SHIFTED_MIN`] bases, or when it does not fit; under `auto`, what
+    /// [`spare_after`] leaves once a proof's working set is counted out (as
+    /// [`key_glv_images`] counts it, and a bucket set a thread for the table's MSM),
+    /// nothing where the platform does not say.
     fn shifted_h(&self, policy: MemPolicy) -> Option<ShiftedG1> {
-        if policy == MemPolicy::Off || !self.hl.raw() || self.h_len < SHIFTED_MIN {
+        let b = &self.bases;
+        if policy == MemPolicy::Off || !b.hl.raw() || self.h_len < SHIFTED_MIN {
             return None;
         }
         let threads = rayon::current_num_threads();
@@ -326,14 +353,14 @@ impl BlsCpuCircuit {
             MemPolicy::Limit(b) => b,
             MemPolicy::Auto => {
                 let (n, m) = (self.domain.size() as u64, self.pk.n_vars as u64);
-                let bases = self.hl.len() + self.a.len() + self.b_g1.len() + self.b_g2.len();
+                let bases = b.hl.len() + b.a.len() + b.b_g1.len() + b.b_g2.len();
                 let fills = (threads as u64 * 100) << (c - 1);
                 spare_after(3 * 32 * n + 32 * m + 40 * bases as u64 + fills + (256 << 20))
                     .unwrap_or(0)
             }
         };
         (ShiftedG1::bytes(self.h_len, c) <= budget)
-            .then(|| ShiftedG1::new(self.hl.view(0..self.h_len), c))
+            .then(|| ShiftedG1::new(b.hl.view(0..self.h_len), c))
             .flatten()
     }
 
@@ -344,21 +371,10 @@ impl BlsCpuCircuit {
         bases: BasesView<'_, snarkrs_field::bls12_381::g1::Config>,
         h: &[Fr],
     ) -> G1Projective {
-        match &self.h_shifted {
+        match &self.bases.h_shifted {
             Some(shifted) => msm_shifted(bases, shifted, h, self.work),
             None => msm_view_on(bases, h, self.work, msm_threads()),
         }
-    }
-
-    /// The witness by value, if its MSMs are to run grouped: not under constant work,
-    /// where what the grouping does is the witness's, and not on the IFMA fill's rows.
-    fn groups(&self, witness: &[Fr]) -> Option<Groups> {
-        if self.work == Work::Constant || self.group == Some(false) || !self.a.raw() {
-            return None;
-        }
-        Groups::of(witness, |members, groups| {
-            self.group == Some(true) || worth_grouping(members, groups)
-        })
     }
 
     /// One witness MSM over `bases`, whose first base is witness entry `from`'s.
@@ -375,292 +391,10 @@ impl BlsCpuCircuit {
             .unwrap_or_else(|| msm_view_on(bases, &witness[from..], self.work, threads))
     }
 
-    /// Row `c` of `matrix` times the witness, with `mul` for the terms that need a
-    /// multiply. Witness values 0 and 1, which are most of a bit-heavy circuit's, skip the
-    /// multiply; exact either way. Off under constant work, where the skip is the leak.
-    #[inline(always)]
-    fn row(
-        &self,
-        m: usize,
-        w: &[RawFr],
-        values: &[RawFr],
-        c: usize,
-        mul: &impl Fn(RawFr, RawFr) -> RawFr,
-    ) -> RawFr {
-        let coeffs = &self.pk.coeffs;
-        let lo = coeffs.row_ptr[m][c] as usize;
-        let hi = coeffs.row_ptr[m][c + 1] as usize;
-        let signal = &coeffs.signal[m][lo..hi];
-        let value_id = &coeffs.value_id[m][lo..hi];
-        let mut acc = RawFr::ZERO;
-        for (&s, &v) in signal.iter().zip(value_id) {
-            let x = w[s as usize];
-            if self.work == Work::Variable {
-                if x.is_zero() {
-                    continue;
-                }
-                if x == RawFr::ONE {
-                    acc = acc.add(values[v as usize]);
-                    continue;
-                }
-            }
-            acc = acc.add(mul(values[v as usize], x));
-        }
-        acc
-    }
-
-    /// Stage 0: A and B gathered and `C = A*B`, in one pass over the rows. `a` gets room
-    /// for `spare` more elements, where `h_and_msms` puts the private witness behind H.
-    fn gather_abc(
-        &self,
-        witness: &[Fr],
-        spare: usize,
-        mul: impl Fn(RawFr, RawFr) -> RawFr + Sync,
-    ) -> (Vec<Fr>, Vec<Fr>, Vec<Fr>) {
-        let n = self.domain.size();
-        let w = fr_slice_as_raw(witness);
-        let values = fr_slice_as_raw(&self.pk.coeffs.values);
-        let mut a = Vec::with_capacity(n + spare);
-        a.resize(n, Fr::from(0u64));
-        let (mut b, mut c) = (vec![Fr::from(0u64); n], vec![Fr::from(0u64); n]);
-        a.par_chunks_mut(1 << 10)
-            .zip(b.par_chunks_mut(1 << 10))
-            .zip(c.par_chunks_mut(1 << 10))
-            .enumerate()
-            .for_each(|(k, ((a, b), c))| {
-                for (j, ((x, y), z)) in a.iter_mut().zip(b).zip(c).enumerate() {
-                    let r = (k << 10) + j;
-                    let p = self.row(Matrix::A.index(), w, values, r, &mul);
-                    let q = self.row(Matrix::B.index(), w, values, r, &mul);
-                    *x = p.to_fr();
-                    *y = q.to_fr();
-                    *z = p.mul(q).to_fr();
-                }
-            });
-        (a, b, c)
-    }
-
-    /// [`PreparedCircuit::compute_h`], H's buffer with room for `spare` more elements.
-    fn compute_h_with(
-        &self,
-        witness: &[Fr],
-        t: &mut StageTimings,
-        spare: usize,
-    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
-        self.check_witness(witness)?;
-        self.refuse_gnark_key()?;
-        let start = Instant::now();
-        let (a, b, c) = self.gather_abc(witness, spare, |v, x| v.mul(x));
-        t.gather_us += start.elapsed().as_micros() as u64;
-
-        // Stage 4: `A*B - C` with no division, as snarkjs' joinABC; section 9's bases fold
-        // the vanishing polynomial in.
-        Ok(HPolyOf::Host(self.h_from_abc(a, b, c, t)?))
-    }
-
-    /// Stages 1-4 on stage 0's three vectors: `A*B - C` on the odd coset into `a`, which
-    /// for a gnark key then becomes H's coefficients over `t`, bit-reversed, the last one
-    /// (always zero) dropped. `b` and `c` are scrubbed.
-    fn h_from_abc(
-        &self,
-        mut a: Vec<Fr>,
-        mut b: Vec<Fr>,
-        mut c: Vec<Fr>,
-        t: &mut StageTimings,
-    ) -> Result<Vec<Fr>, ProveError> {
-        let start = Instant::now();
-        rayon::join(
-            || self.ntt.intt_coset_ntt(&mut a),
-            || {
-                rayon::join(
-                    || self.ntt.intt_coset_ntt(&mut b),
-                    || self.ntt.intt_coset_ntt(&mut c),
-                )
-            },
-        );
-        t.ntt_us += start.elapsed().as_micros() as u64;
-
-        let start = Instant::now();
-        a.par_iter_mut()
-            .zip(b.par_iter())
-            .zip(c.par_iter())
-            .for_each(|((x, y), z)| {
-                let (x0, y, z) = (RawFr::from_fr(x), RawFr::from_fr(y), RawFr::from_fr(z));
-                *x = x0.mul(y).sub(z).to_fr();
-            });
-        crate::scrub(&mut b);
-        crate::scrub(&mut c);
-        t.pointwise_us += start.elapsed().as_micros() as u64;
-        if self.pk.h_basis == HBasis::SnarkjsOddCoset {
-            return Ok(a);
-        }
-
-        let start = Instant::now();
-        self.ntt.coset_to_coefficients(&mut a);
-        t.ntt_us += start.elapsed().as_micros() as u64;
-        // `bitrev(n - 1) = n - 1`. `A*B - C` vanishes on the domain and has degree at most
-        // `2n - 2`, so its quotient has degree at most `n - 2`; a nonzero here is the
-        // arithmetic above gone wrong.
-        let n = a.len();
-        if !a[n - 1].is_zero() {
-            crate::scrub(&mut a);
-            return Err(bad(format!(
-                "H has a nonzero coefficient {}, so the quotient by the vanishing polynomial \
-                 is not exact",
-                n - 1
-            )));
-        }
-        a.truncate(n - 1);
-        Ok(a)
-    }
-}
-
-impl PreparedCircuit<Bls12_381> for BlsCpuCircuit {
-    fn backend_name(&self) -> &'static str {
-        NAME
-    }
-    fn n_vars(&self) -> usize {
-        self.pk.n_vars
-    }
-    fn n_public(&self) -> usize {
-        self.pk.n_public
-    }
-    fn domain_size(&self) -> usize {
-        self.domain.size()
-    }
-    fn key(&self) -> &ProvingKeyOf<Bls12_381> {
-        &self.pk
-    }
-
-    fn compute_h(
-        &self,
-        witness: &[Fr],
-        t: &mut StageTimings,
-    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
-        self.compute_h_with(witness, t, 0)
-    }
-
-    fn msms(
-        &self,
-        witness: &[Fr],
-        h: &HPolyOf<Bls12_381>,
-        t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
-        self.check_witness(witness)?;
-        self.refuse_gnark_key()?;
-        let h = h
-            .to_host()
-            .ok_or_else(|| bad("compute_h output came from another backend".into()))?;
-        if h.len() != self.h_len {
-            return Err(bad(format!(
-                "h has {} entries, domain size is {}",
-                h.len(),
-                self.h_len
-            )));
-        }
-        let (hv, lv) = (
-            self.hl.view(0..self.h_len),
-            self.hl.view(self.h_len..self.hl.len()),
-        );
-        let start = Instant::now();
-        let groups = self.groups(witness);
-        let (groups, n_pub) = (groups.as_ref(), self.pk.n_public + 1);
-        let ((a_g1, b_g2), ((b_g1, l_g1), h_g1)): (
-            (G1Projective, G2Projective),
-            ((G1Projective, G1Projective), G1Projective),
-        ) = rayon::join(
-            || {
-                rayon::join(
-                    || self.witness_msm(self.a.all(), witness, groups, 0),
-                    || self.witness_msm(self.b_g2.all(), witness, groups, 0),
-                )
-            },
-            || {
-                rayon::join(
-                    || {
-                        rayon::join(
-                            || self.witness_msm(self.b_g1.all(), witness, groups, 0),
-                            || self.witness_msm(lv, witness, groups, n_pub),
-                        )
-                    },
-                    || self.h_msm(hv, h),
-                )
-            },
-        );
-        t.msm_us += start.elapsed().as_micros() as u64;
-        Ok(MsmOutputsOf {
-            a_g1,
-            b_g2,
-            b_g1,
-            l_g1,
-            h_g1,
-        })
-    }
-
-    /// Stages 0-9 with stages 8 and 9 as one MSM over `hl`, the private witness copied in
-    /// behind H; `l_g1` carries their sum and `h_g1` is zero, which assembly only adds. With
-    /// the witness grouped, L is an MSM over its groups and H one of its own.
-    fn h_and_msms(
-        &self,
-        witness: &[Fr],
-        t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
-        let n_priv = self.hl.len() - self.h_len;
-        let mut h = self.compute_h_with(witness, t, n_priv)?;
-        let HPolyOf::Host(h) = &mut h else {
-            unreachable!("compute_h_with returns H on the host");
-        };
-        self.merged_msms(witness, h, t)
-    }
-
-    /// Stages 1-9 from the caller's rows, the only way a gnark key proves; a zkey proves
-    /// this way too. The rows are copied into domain-sized buffers, zero padded.
-    fn h_and_msms_from_rows(
-        &self,
-        witness: &[Fr],
-        a_rows: &[Fr],
-        b_rows: &[Fr],
-        t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
-        self.check_witness(witness)?;
-        let n = self.domain.size();
-        if a_rows.len() != b_rows.len() || a_rows.len() > n {
-            return Err(bad(format!(
-                "A.w has {} rows and B.w has {}; both must be one per constraint, at most the \
-                 domain size {n}",
-                a_rows.len(),
-                b_rows.len()
-            )));
-        }
-        // Stage 0, handed over: C is A*B on the rows, and the padding rows are zero in all
-        // three. H's buffer has room for the private witness behind it.
-        let start = Instant::now();
-        let n_priv = self.hl.len() - self.h_len;
-        let pad = |rows: &[Fr], spare: usize| {
-            let mut v = Vec::with_capacity(n + spare);
-            v.extend_from_slice(rows);
-            v.resize(n, Fr::from(0u64));
-            v
-        };
-        let (a, b) = rayon::join(|| pad(a_rows, n_priv), || pad(b_rows, 0));
-        let c: Vec<Fr> = a
-            .par_iter()
-            .zip(b.par_iter())
-            .map(|(x, y)| RawFr::from_fr(x).mul(RawFr::from_fr(y)).to_fr())
-            .collect();
-        t.gather_us += start.elapsed().as_micros() as u64;
-        let mut h = HPolyOf::<Bls12_381>::Host(self.h_from_abc(a, b, c, t)?);
-        let HPolyOf::Host(h) = &mut h else {
-            unreachable!("built on the host one line up");
-        };
-        self.merged_msms(witness, h, t)
-    }
-}
-
-impl BlsCpuCircuit {
     /// Stages 5-9 with stages 8 and 9 as one MSM over `hl`: `h` is H's scalars for the H
     /// query, and the private witness goes in behind them, unless the witness is grouped
-    /// or H has a shifted table, which L's bases are not in.
+    /// or H has a shifted table, which L's bases are not in. `l_g1` then carries their sum
+    /// and `h_g1` is zero, which assembly only adds.
     fn merged_msms(
         &self,
         witness: &[Fr],
@@ -674,31 +408,29 @@ impl BlsCpuCircuit {
                 self.h_len
             )));
         }
+        let b = &self.bases;
         let start = Instant::now();
         let groups = self.groups(witness);
         let (groups, n_pub) = (groups.as_ref(), self.pk.n_public + 1);
-        let merged = groups.is_none() && self.h_shifted.is_none();
+        let merged = groups.is_none() && b.h_shifted.is_none();
         if merged {
             // Into the room left for it, so no reallocation leaves an unscrubbed copy of H
             // behind; the caller's `HPolyOf` scrubs the whole buffer when it drops.
-            let n_priv = self.hl.len() - self.h_len;
+            let n_priv = b.hl.len() - self.h_len;
             debug_assert!(h.capacity() >= h.len() + n_priv);
             h.extend_from_slice(&witness[n_pub..]);
         }
-        let (hl, lv) = (
-            self.hl.view(0..h.len()),
-            self.hl.view(self.h_len..self.hl.len()),
-        );
+        let (hl, lv) = (b.hl.view(0..h.len()), b.hl.view(self.h_len..b.hl.len()));
         let ((a_g1, b_g2), (b_g1, (hl_g1, l_g1))) = rayon::join(
             || {
                 rayon::join(
-                    || self.witness_msm(self.a.all(), witness, groups, 0),
-                    || self.witness_msm(self.b_g2.all(), witness, groups, 0),
+                    || self.witness_msm(b.a.all(), witness, groups, 0),
+                    || self.witness_msm(b.b_g2.all(), witness, groups, 0),
                 )
             },
             || {
                 rayon::join(
-                    || self.witness_msm(self.b_g1.all(), witness, groups, 0),
+                    || self.witness_msm(b.b_g1.all(), witness, groups, 0),
                     || {
                         rayon::join(
                             || self.h_msm(hl, h),
@@ -727,8 +459,13 @@ impl BlsCpuCircuit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::worth_grouping;
+    use crate::PreparedCircuit;
     use ark_std::UniformRand;
     use snarkrs_field::One;
+    use snarkrs_field::Zero;
+    use snarkrs_formats::Matrix;
+    use snarkrs_msm::bls12_381::Work;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     mod resources {
@@ -776,12 +513,16 @@ mod tests {
             .sum();
         assert!(nnz > 0);
         for witness in &witnesses {
-            let want = variable.gather_abc(witness, 0, |v, x| v.mul(x));
+            let want = variable.gather_abc(witness, |v, x| v.mul(x), 0);
             let terms = AtomicUsize::new(0);
-            let got = constant.gather_abc(witness, 0, |v, x| {
-                terms.fetch_add(1, Ordering::Relaxed);
-                v.mul(x)
-            });
+            let got = constant.gather_abc(
+                witness,
+                |v, x| {
+                    terms.fetch_add(1, Ordering::Relaxed);
+                    v.mul(x)
+                },
+                0,
+            );
             assert_eq!(terms.into_inner(), nnz);
             assert_eq!(got, want);
         }
@@ -864,10 +605,10 @@ mod tests {
             return;
         };
         let mut bare = BlsCpuCircuit::new(pk).unwrap();
-        bare.a = G1Bases::from_parts_with(&[&pk2.a_query], false);
-        bare.b_g1 = G1Bases::from_parts_with(&[&pk2.b_g1_query], false);
-        bare.b_g2 = G2Bases::from_parts_with(&[&pk2.b_g2_query], false);
-        bare.hl = G1Bases::from_parts_with(&[&pk2.h_query, &pk2.l_query], false);
+        bare.bases.a = G1Bases::from_parts_with(&[&pk2.a_query], false);
+        bare.bases.b_g1 = G1Bases::from_parts_with(&[&pk2.b_g1_query], false);
+        bare.bases.b_g2 = G2Bases::from_parts_with(&[&pk2.b_g2_query], false);
+        bare.bases.hl = G1Bases::from_parts_with(&[&pk2.h_query, &pk2.l_query], false);
         let mut stored = BlsCpuCircuit::new(pk2).unwrap();
         let n = bare.pk.n_vars;
         let mut rng = ark_std::test_rng();
@@ -897,8 +638,8 @@ mod tests {
         assert!(shifted.shifted_h(MemPolicy::Limit(0)).is_none());
         assert!(shifted.h_len < SHIFTED_MIN);
         assert!(shifted.shifted_h(MemPolicy::Limit(usize::MAX)).is_none());
-        shifted.h_shifted = ShiftedG1::new(shifted.hl.view(0..shifted.h_len), 8);
-        assert_eq!(shifted.h_shifted.is_some(), shifted.hl.raw());
+        shifted.bases.h_shifted = ShiftedG1::new(shifted.bases.hl.view(0..shifted.h_len), 8);
+        assert_eq!(shifted.bases.h_shifted.is_some(), shifted.bases.hl.raw());
         let n = plain.pk.n_vars;
         let mut rng = ark_std::test_rng();
         let v = Fr::rand(&mut rng);
