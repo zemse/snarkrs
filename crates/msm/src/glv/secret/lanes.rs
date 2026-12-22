@@ -442,7 +442,7 @@ unsafe fn ladder<L: Sec>(c: &Call<L>) -> SecretWork {
 }
 
 /// The ladders of `st.pts`, as [`super::ladders`]. One symbol a group in a build: never
-/// inlined into [`run`], which has no target features.
+/// inlined into `GlvField::lanes_secret`, which has no target features.
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(in crate::glv) unsafe fn ladders<L: Sec>(
     st: &mut SecretState<L::Raw>,
