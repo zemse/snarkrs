@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use super::*;
+use crate::ceremony::secret::Queue;
 
 /// The secret key scale's kernels. Need the emitted field, both curves and both groups'
 /// complete formulas in front.
@@ -278,30 +279,6 @@ struct Ends {
     read: AtomicU64,
 }
 
-/// How a call's points go to the two sides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Share {
-    /// The CPU's ladders take the points from the front and the device's from the back
-    /// until they meet, each its part by the rates of the call so far, from
-    /// [`SecGroup::SECRET_CPU_SHARE`] before either has finished anything.
-    Measured,
-    /// This permille to the CPU, from the front, whatever the rates.
-    Fixed(usize),
-}
-
-impl Share {
-    /// [`Share::Fixed`] at [`SecGroup::SECRET_SHARE_VAR`] when it is set, measured otherwise.
-    fn of<G: SecGroup>() -> Self {
-        match std::env::var(G::SECRET_SHARE_VAR)
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-        {
-            Some(s) => Share::Fixed(s.min(1000)),
-            None => Share::Measured,
-        }
-    }
-}
-
 /// The CPU's constant-time ladders over `points` for scalars the caller has, a batch a
 /// task.
 #[cfg(test)]
@@ -333,171 +310,6 @@ fn spans(top: i32, phases: usize) -> Vec<(i32, i32)> {
             span
         })
         .collect()
-}
-
-/// A slab's points nobody has taken yet, and what the two sides have finished of it.
-///
-/// With the shares measured, every point left is one side's to take at any moment: the
-/// device's are what leaves both sides done together at the rates so far, in whole
-/// command buffers, and the CPU's the rest. A side whose part is empty leaves, and the
-/// last one there takes whatever is left, so the points run out whatever the rates do.
-struct Queue<'a, G: SecGroup> {
-    rest: &'a mut [Affine<G>],
-    /// Index of `rest`'s first point in the slab.
-    lo: usize,
-    /// Under [`Share::Fixed`], the index the CPU stops at and the device starts from.
-    fixed: Option<usize>,
-    /// Threads a command buffer holds, the most a piece is, and the pieces taken.
-    per: usize,
-    piece: usize,
-    pieces: usize,
-    /// Threads of each side still taking points.
-    cpu_live: usize,
-    dev_live: usize,
-    /// Points each side has taken and not finished.
-    cpu_flight: usize,
-    dev_flight: usize,
-    cpu_done: usize,
-    dev_done: usize,
-    /// Microseconds the CPU's threads spent on `cpu_done`, summed, and how far into the
-    /// slab the device finished `dev_done`.
-    cpu_micros: u64,
-    dev_micros: u64,
-    /// Threads of the CPU's at the start.
-    threads: usize,
-}
-
-impl<'a, G: SecGroup> Queue<'a, G> {
-    /// `slab` for `cpu_live` threads of the CPU's and `dev_live` of the device's, which
-    /// takes pieces of at most `piece` points in command buffers of `per`.
-    fn new(
-        slab: &'a mut [Affine<G>],
-        share: Share,
-        (per, piece): (usize, usize),
-        (cpu_live, dev_live): (usize, usize),
-    ) -> Self {
-        let n = slab.len();
-        Queue {
-            rest: slab,
-            lo: 0,
-            fixed: match share {
-                Share::Measured => None,
-                Share::Fixed(s) => Some(n * s / 1000),
-            },
-            per,
-            piece,
-            pieces: 0,
-            cpu_live,
-            dev_live,
-            cpu_flight: 0,
-            dev_flight: 0,
-            cpu_done: 0,
-            dev_done: 0,
-            cpu_micros: 0,
-            dev_micros: 0,
-            threads: cpu_live,
-        }
-    }
-
-    /// The CPU's part of the two sides' rate, as a fraction: its threads' points a second
-    /// over those and the device's, by the clock of what each has finished of this slab,
-    /// and [`SecGroup::SECRET_CPU_SHARE`] until both have finished something. Counts
-    /// would not do: a side's first points are done long after it took them.
-    fn cpu_rate(&self) -> (usize, usize) {
-        if self.cpu_micros == 0 || self.dev_micros == 0 {
-            return (G::SECRET_CPU_SHARE, 1000);
-        }
-        // Points a second, in units that keep the products below in a u128.
-        let cpu = self.cpu_done as u128 * self.threads as u128 * self.dev_micros as u128;
-        let dev = self.dev_done as u128 * self.cpu_micros as u128;
-        let unit = ((cpu + dev) >> 20).max(1);
-        ((cpu / unit) as usize, ((cpu + dev) / unit) as usize)
-    }
-
-    /// How many of the points left are the device's, from the back.
-    fn device_part(&self) -> usize {
-        let room = self.rest.len();
-        if let Some(cut) = self.fixed {
-            return room.min((self.lo + room).saturating_sub(cut));
-        }
-        if self.cpu_live == 0 || self.dev_live == 0 {
-            return if self.dev_live == 0 { 0 } else { room };
-        }
-        // What leaves both sides done together: the device has its unfinished pieces
-        // ahead of these points, the CPU its batches in flight, counted whole, since a
-        // point too many on the CPU costs several times one too many on the device.
-        let (cpu, all) = self.cpu_rate();
-        let left = room + self.cpu_flight;
-        let fair = ((left * (all - cpu)).saturating_sub(self.dev_flight * cpu) / all).min(room);
-        // In whole buffers, since a buffer's time is a thread's however few its threads:
-        // one more for the odd points when the device is through it before the CPU would
-        // be through them.
-        let odd = usize::from((fair % self.per) * all > self.per * cpu);
-        ((fair / self.per + odd) * self.per).min(room)
-    }
-
-    /// The next batch of the CPU's, from the front, and its index, or nothing when its
-    /// part is empty, which is this thread's leave to go: [`CPU_TASK`] points while a
-    /// thread has four times that many of its own left to do, fewer after, so the batches
-    /// in flight end before the device's last piece does.
-    fn front(&mut self) -> Option<(usize, &'a mut [Affine<G>])> {
-        let room = self.rest.len() - self.device_part();
-        if room == 0 {
-            self.cpu_live -= 1;
-            return None;
-        }
-        let mine = if self.fixed.is_none() {
-            let (cpu, all) = self.cpu_rate();
-            (self.rest.len() + self.dev_flight) * cpu / all
-        } else {
-            room
-        };
-        let len = (mine / (4 * self.threads.max(1)))
-            .clamp(CPU_MIN, CPU_TASK)
-            .min(room);
-        let (head, rest) = core::mem::take(&mut self.rest).split_at_mut(len);
-        self.rest = rest;
-        let at = self.lo;
-        self.lo += len;
-        self.cpu_flight += len;
-        Some((at, head))
-    }
-
-    /// The device's next piece, from the back, and its index, or nothing when its part is
-    /// empty, which is this thread's leave to go: at most half of its part, in whole
-    /// buffers, a slab's first piece one buffer and its second two, so that what it takes
-    /// before a slab has rates of its own is not the whole of a short one.
-    fn back(&mut self) -> Option<(usize, &'a mut [Affine<G>])> {
-        let part = self.device_part();
-        let want = (part.div_ceil(2 * self.per) * self.per)
-            .min(self.piece)
-            .min(self.per << self.pieces.min(16))
-            .min(part);
-        if want == 0 {
-            self.dev_live -= 1;
-            return None;
-        }
-        let keep = self.rest.len() - want;
-        let (rest, tail) = core::mem::take(&mut self.rest).split_at_mut(keep);
-        self.rest = rest;
-        self.pieces += 1;
-        self.dev_flight += want;
-        Some((self.lo + keep, tail))
-    }
-
-    /// A batch of the CPU's is done, `micros` after its thread took it.
-    fn cpu_finished(&mut self, n: usize, micros: u64) {
-        self.cpu_flight -= n;
-        self.cpu_done += n;
-        self.cpu_micros += micros.max(1);
-    }
-
-    /// A piece of the device's is, `micros` into the slab.
-    fn dev_finished(&mut self, n: usize, micros: u64) {
-        self.dev_flight -= n;
-        self.dev_done += n;
-        self.dev_micros = micros.max(1);
-    }
 }
 
 /// A piece's three buffers, one piece's after another's. The split is the key and a
@@ -558,7 +370,8 @@ impl BlsMetalCeremony {
         first: Fr,
         inc: Fr,
     ) -> Result<SecretDispatch, ProveError> {
-        self.apply_secret_key_with(points, first, inc, Share::of::<G>())
+        let share = Share::of(G::SECRET_SHARE_VAR, G::SECRET_CPU_SHARE);
+        self.apply_secret_key_with(points, first, inc, share)
     }
 
     /// [`Self::apply_secret_key`] with the two sides' shares as `share` says.
@@ -632,12 +445,8 @@ impl BlsMetalCeremony {
         let workers = env_parse::<usize>("G16_BLS_METAL_SECRET_WORKERS")
             .unwrap_or(WORKERS)
             .max(1);
-        let queue = Mutex::new(Queue::<G>::new(
-            slab,
-            share,
-            (per, piece),
-            (threads, workers),
-        ));
+        let queue = Queue::new(slab, share, (per, piece), (CPU_MIN, CPU_TASK), threads);
+        let queue = Mutex::new(queue.joined(workers));
         let sent = Mutex::new(SecretDispatch::default());
         let failed: Mutex<Option<ProveError>> = Mutex::new(None);
         let fail = |e: ProveError| {
@@ -1105,20 +914,23 @@ mod tests {
         let (n1, n2) = (5 * BUFFER_THREADS + 3000, BUFFER_THREADS + 600);
         let mut sent = Vec::new();
         for (first, inc) in keys {
-            for share in [Share::Measured, Share::Fixed(300)] {
+            for fixed in [None, Some(300)] {
+                let share = |first| fixed.map_or(Share::Measured(first), Share::Fixed);
                 let mut a = points::<g1::Config>(n1);
                 let mut b = a.clone();
-                let w1 = e.apply_secret_key_with(&mut a, first, inc, share).unwrap();
+                let share1 = share(<g1::Config as SecGroup>::SECRET_CPU_SHARE);
+                let w1 = e.apply_secret_key_with(&mut a, first, inc, share1).unwrap();
                 scale_secret(&mut b, first, inc);
                 assert_eq!(a, b);
                 assert_eq!(w1.cpu_points + w1.threads, n1 as u64);
                 let mut a = points::<g2::Config>(n2);
                 let mut b = a.clone();
-                let w2 = e.apply_secret_key_with(&mut a, first, inc, share).unwrap();
+                let share2 = share(<g2::Config as SecGroup>::SECRET_CPU_SHARE);
+                let w2 = e.apply_secret_key_with(&mut a, first, inc, share2).unwrap();
                 scale_secret(&mut b, first, inc);
                 assert_eq!(a, b);
                 assert_eq!(w2.cpu_points + w2.threads, n2 as u64);
-                if share != Share::Measured {
+                if fixed.is_some() {
                     sent.push((w1, w2));
                 }
             }
@@ -1149,20 +961,22 @@ mod tests {
     /// order its threads come and go in, and whichever side is left takes the rest.
     #[test]
     fn queue_hands_every_point_out_once() {
+        const G1_SHARE: usize = <g1::Config as SecGroup>::SECRET_CPU_SHARE;
         let (per, piece) = (BUFFER_THREADS, 4 * BUFFER_THREADS);
         for (n, share, cpus, devs) in [
-            (5 * BUFFER_THREADS + 777, Share::Measured, 3, 2),
+            (5 * BUFFER_THREADS + 777, Share::Measured(G1_SHARE), 3, 2),
             (5 * BUFFER_THREADS + 777, Share::Fixed(200), 3, 2),
-            (20 * BUFFER_THREADS + 1, Share::Measured, 12, 2),
-            (BUFFER_THREADS / 2, Share::Measured, 3, 2),
-            (700, Share::Measured, 3, 2),
+            (20 * BUFFER_THREADS + 1, Share::Measured(G1_SHARE), 12, 2),
+            (BUFFER_THREADS / 2, Share::Measured(G1_SHARE), 3, 2),
+            (700, Share::Measured(G1_SHARE), 3, 2),
             (700, Share::Fixed(0), 3, 2),
             (700, Share::Fixed(1000), 3, 2),
-            (3 * BUFFER_THREADS, Share::Measured, 0, 2),
-            (3 * BUFFER_THREADS, Share::Measured, 3, 0),
+            (3 * BUFFER_THREADS, Share::Measured(G1_SHARE), 0, 2),
+            (3 * BUFFER_THREADS, Share::Measured(G1_SHARE), 3, 0),
         ] {
             let mut slab = vec![G1Affine::identity(); n];
-            let mut q = Queue::<g1::Config>::new(&mut slab, share, (per, piece), (cpus, devs));
+            let q = Queue::new(&mut slab, share, (per, piece), (CPU_MIN, CPU_TASK), cpus);
+            let mut q = q.joined(devs);
             let mut seen = vec![0u8; n];
             let (mut cpu, mut dev) = (0, 0);
             // A thread a slot, the device's first: what it holds, and whether it has left.
@@ -1198,7 +1012,7 @@ mod tests {
                 if t < devs {
                     dev += len;
                     assert!(len <= piece);
-                    if share == Share::Measured && len % per != 0 {
+                    if matches!(share, Share::Measured(_)) && len % per != 0 {
                         assert!(q.rest.is_empty());
                     }
                 } else {

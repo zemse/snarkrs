@@ -257,26 +257,24 @@ struct Ends {
     read: AtomicU64,
 }
 
-/// How a call's points go to the two sides.
+/// How a call's points, or sums, go to the two sides: this module's secret key scale, the
+/// BLS12-381 one, and the BLS12-381 ceremony's weighted sums.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Share {
     /// The CPU's ladders take the points from the front and the device's from the back
-    /// until they meet, each its part by the rates of the call so far, from
-    /// [`SecGroup::SECRET_CPU_SHARE`] before either has finished anything.
-    Measured,
+    /// until they meet, each its part by the rates of the call so far, from this permille
+    /// to the CPU before either has finished anything.
+    Measured(usize),
     /// This permille to the CPU, from the front, whatever the rates.
     Fixed(usize),
 }
 
 impl Share {
-    /// [`Share::Fixed`] at [`SecGroup::SECRET_SHARE_VAR`] when it is set, measured otherwise.
-    fn of<G: SecGroup>() -> Self {
-        match std::env::var(G::SECRET_SHARE_VAR)
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-        {
+    /// [`Share::Fixed`] at `var` when it is set, measured from `first` otherwise.
+    pub(crate) fn of(var: &str, first: usize) -> Self {
+        match env_parse::<usize>(var) {
             Some(s) => Share::Fixed(s.min(1000)),
-            None => Share::Measured,
+            None => Share::Measured(first),
         }
     }
 }
@@ -308,14 +306,15 @@ fn spans(top: i32, phases: usize) -> Vec<(i32, i32)> {
         .collect()
 }
 
-/// A slab's points nobody has taken yet, and what the two sides have finished of it.
+/// A slab's points nobody has taken yet, and what the two sides have finished of it: the
+/// queue of this module's secret key scale and of the BLS12-381 one, over any point type.
 ///
 /// With the shares measured, every point left is one side's to take at any moment: the
 /// device's are what leaves both sides done together at the rates so far, in whole
 /// command buffers, and the CPU's the rest. A side whose part is empty leaves, and the
 /// last one there takes whatever is left, so the points run out whatever the rates do.
-struct Queue<'a, T> {
-    rest: &'a mut [T],
+pub(crate) struct Queue<'a, T> {
+    pub(crate) rest: &'a mut [T],
     /// Index of `rest`'s first point in the slab.
     lo: usize,
     /// Under [`Share::Fixed`], the index the CPU stops at and the device starts from.
@@ -326,17 +325,20 @@ struct Queue<'a, T> {
     per: usize,
     piece: usize,
     pieces: usize,
+    /// The fewest and the most points a batch of the CPU's takes.
+    cpu_min: usize,
+    cpu_task: usize,
     /// Threads of each side still taking points. The device's join once its library is
     /// compiled.
-    cpu_live: usize,
-    dev_live: usize,
+    pub(crate) cpu_live: usize,
+    pub(crate) dev_live: usize,
     /// Points each side has taken and not finished.
-    cpu_flight: usize,
-    dev_flight: usize,
-    cpu_done: usize,
+    pub(crate) cpu_flight: usize,
+    pub(crate) dev_flight: usize,
+    pub(crate) cpu_done: usize,
     dev_done: usize,
-    /// Microseconds the CPU's threads spent on `cpu_done`, summed, and how long after its
-    /// first thread joined the device finished `dev_done`.
+    /// Microseconds the CPU's threads spent on `cpu_done`, summed, and how far into its
+    /// run the device finished `dev_done`.
     cpu_micros: u64,
     dev_micros: u64,
     /// Threads of the CPU's at the start.
@@ -344,28 +346,31 @@ struct Queue<'a, T> {
 }
 
 impl<'a, T> Queue<'a, T> {
-    /// `slab` for `cpu_live` threads of the CPU's, and a device that takes pieces of at
-    /// most `piece` points in command buffers of `per`, whose `share` permille the CPU
-    /// starts from.
-    fn new(
+    /// `slab` for `cpu_live` threads of the CPU's, whose batches are `cpu_min` to
+    /// `cpu_task` points, and a device that takes pieces of at most `piece` points in
+    /// command buffers of `per` once its threads [`Self::join`].
+    pub(crate) fn new(
         slab: &'a mut [T],
-        fixed: Share,
-        share: usize,
+        share: Share,
         (per, piece): (usize, usize),
+        (cpu_min, cpu_task): (usize, usize),
         cpu_live: usize,
     ) -> Self {
         let n = slab.len();
+        let (fixed, share) = match share {
+            Share::Measured(first) => (None, first.min(1000)),
+            Share::Fixed(s) => (Some(n * s / 1000), s),
+        };
         Queue {
             rest: slab,
             lo: 0,
-            fixed: match fixed {
-                Share::Measured => None,
-                Share::Fixed(s) => Some(n * s / 1000),
-            },
+            fixed,
             share,
             per,
             piece,
             pieces: 0,
+            cpu_min,
+            cpu_task,
             cpu_live,
             dev_live: 0,
             cpu_flight: 0,
@@ -416,10 +421,10 @@ impl<'a, T> Queue<'a, T> {
     }
 
     /// The next batch of the CPU's, from the front, and its index, or nothing when its
-    /// part is empty, which is this thread's leave to go: [`CPU_TASK`] points while a
-    /// thread has four times that many of its own left to do, fewer after, so the batches
-    /// in flight end before the device's last piece does.
-    fn front(&mut self) -> Option<(usize, &'a mut [T])> {
+    /// part is empty, which is this thread's leave to go: `cpu_task` points while a thread
+    /// has four times that many of its own left to do, fewer after, so the batches in
+    /// flight end before the device's last piece does.
+    pub(crate) fn front(&mut self) -> Option<(usize, &'a mut [T])> {
         let room = self.rest.len() - self.device_part();
         if room == 0 {
             self.cpu_live -= 1;
@@ -432,7 +437,7 @@ impl<'a, T> Queue<'a, T> {
             room
         };
         let len = (mine / (4 * self.threads.max(1)))
-            .clamp(CPU_MIN, CPU_TASK)
+            .clamp(self.cpu_min, self.cpu_task)
             .min(room);
         let (head, rest) = core::mem::take(&mut self.rest).split_at_mut(len);
         self.rest = rest;
@@ -443,15 +448,21 @@ impl<'a, T> Queue<'a, T> {
     }
 
     /// A thread of the device's is ready to take pieces.
-    fn join(&mut self) {
+    pub(crate) fn join(&mut self) {
         self.dev_live += 1;
+    }
+
+    /// The queue with `n` threads of the device's already joined.
+    pub(crate) fn joined(mut self, n: usize) -> Self {
+        self.dev_live += n;
+        self
     }
 
     /// The device's next piece, from the back, and its index, or nothing when its part is
     /// empty, which is this thread's leave to go: at most half of its part, in whole
     /// buffers, a slab's first piece one buffer and its second two, so that what it takes
     /// before a slab has rates of its own is not the whole of a short one.
-    fn back(&mut self) -> Option<(usize, &'a mut [T])> {
+    pub(crate) fn back(&mut self) -> Option<(usize, &'a mut [T])> {
         let part = self.device_part();
         let want = (part.div_ceil(2 * self.per) * self.per)
             .min(self.piece)
@@ -470,14 +481,15 @@ impl<'a, T> Queue<'a, T> {
     }
 
     /// A batch of the CPU's is done, `micros` after its thread took it.
-    fn cpu_finished(&mut self, n: usize, micros: u64) {
+    pub(crate) fn cpu_finished(&mut self, n: usize, micros: u64) {
         self.cpu_flight -= n;
         self.cpu_done += n;
         self.cpu_micros += micros.max(1);
     }
 
-    /// A piece of the device's is, `micros` after its first thread joined.
-    fn dev_finished(&mut self, n: usize, micros: u64) {
+    /// A piece of the device's is, `micros` into its run: after its first thread joined
+    /// here, from the slab's start on BLS12-381.
+    pub(crate) fn dev_finished(&mut self, n: usize, micros: u64) {
         self.dev_flight -= n;
         self.dev_done += n;
         self.dev_micros = micros.max(1);
@@ -558,9 +570,10 @@ impl MetalKeyScale {
                 ..SecretDispatch::default()
             });
         }
-        let share = self
-            .secret_cpu_share
-            .map_or_else(Share::of::<G>, Share::Fixed);
+        let share = self.secret_cpu_share.map_or_else(
+            || Share::of(G::SECRET_SHARE_VAR, G::SECRET_CPU_SHARE),
+            Share::Fixed,
+        );
         self.kernels
             .apply_secret_key_with(points, first, inc, share)
     }
@@ -654,8 +667,8 @@ impl CeremonyKernels {
         let queue = Mutex::new(Queue::new(
             slab,
             share,
-            G::SECRET_CPU_SHARE,
             (per, piece),
+            (CPU_MIN, CPU_TASK),
             threads,
         ));
         let sent = Mutex::new(SecretDispatch::default());
@@ -1103,20 +1116,23 @@ mod tests {
         let n2 = g2::Config::BUFFER_THREADS + 600;
         let mut sent = Vec::new();
         for (first, inc) in keys {
-            for share in [Share::Measured, Share::Fixed(300)] {
+            for fixed in [None, Some(300)] {
+                let share = |first| fixed.map_or(Share::Measured(first), Share::Fixed);
                 let mut a = points::<g1::Config>(n1);
                 let mut b = a.clone();
-                let w1 = e.apply_secret_key_with(&mut a, first, inc, share).unwrap();
+                let share1 = share(g1::Config::SECRET_CPU_SHARE);
+                let w1 = e.apply_secret_key_with(&mut a, first, inc, share1).unwrap();
                 scale_secret(&mut b, first, inc);
                 assert_eq!(a, b);
                 assert_eq!(w1.cpu_points + w1.threads, n1 as u64);
                 let mut a = points::<g2::Config>(n2);
                 let mut b = a.clone();
-                let w2 = e.apply_secret_key_with(&mut a, first, inc, share).unwrap();
+                let share2 = share(g2::Config::SECRET_CPU_SHARE);
+                let w2 = e.apply_secret_key_with(&mut a, first, inc, share2).unwrap();
                 scale_secret(&mut b, first, inc);
                 assert_eq!(a, b);
                 assert_eq!(w2.cpu_points + w2.threads, n2 as u64);
-                if share != Share::Measured {
+                if fixed.is_some() {
                     sent.push((w1, w2));
                 }
             }
@@ -1212,21 +1228,21 @@ mod tests {
         let per = 1usize << 13;
         let piece = 2 * per;
         for (n, share, cpus, devs, late) in [
-            (5 * per + 777, Share::Measured, 3, 2, 0),
-            (5 * per + 777, Share::Measured, 3, 2, 40),
+            (5 * per + 777, Share::Measured(300), 3, 2, 0),
+            (5 * per + 777, Share::Measured(300), 3, 2, 40),
             (5 * per + 777, Share::Fixed(200), 3, 2, 0),
             (5 * per + 777, Share::Fixed(200), 3, 2, 500),
-            (20 * per + 1, Share::Measured, 12, 2, 7),
-            (per / 2, Share::Measured, 3, 2, 0),
-            (700, Share::Measured, 3, 2, 0),
-            (700, Share::Measured, 3, 2, 100_000),
+            (20 * per + 1, Share::Measured(300), 12, 2, 7),
+            (per / 2, Share::Measured(300), 3, 2, 0),
+            (700, Share::Measured(300), 3, 2, 0),
+            (700, Share::Measured(300), 3, 2, 100_000),
             (700, Share::Fixed(0), 3, 2, 3),
             (700, Share::Fixed(1000), 3, 2, 0),
-            (3 * per, Share::Measured, 0, 2, 0),
-            (3 * per, Share::Measured, 3, 0, 0),
+            (3 * per, Share::Measured(300), 0, 2, 0),
+            (3 * per, Share::Measured(300), 3, 0, 0),
         ] {
             let mut slab = vec![0u8; n];
-            let mut q = Queue::new(&mut slab, share, 300, (per, piece), cpus);
+            let mut q = Queue::new(&mut slab, share, (per, piece), (CPU_MIN, CPU_TASK), cpus);
             let mut seen = vec![0u8; n];
             let (mut cpu, mut dev) = (0, 0);
             // A thread a slot, the device's first: what it holds, and whether it has left.
@@ -1270,7 +1286,7 @@ mod tests {
                 if t < devs {
                     dev += len;
                     assert!(len <= piece);
-                    if share == Share::Measured && len % per != 0 {
+                    if matches!(share, Share::Measured(_)) && len % per != 0 {
                         assert!(q.rest.is_empty());
                     }
                 } else {

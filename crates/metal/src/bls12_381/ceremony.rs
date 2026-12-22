@@ -54,6 +54,7 @@ use super::msm::{
     MsmPipes, MsmTuning, Plan, PlanScratch, Points, Pool, Submit, Words,
 };
 use crate::cb::{Queue, Seal};
+use crate::ceremony::secret::Share;
 use crate::enc::set_params;
 use crate::env_parse;
 use crate::mtl::{self, Buffer, ComputePipelineState, Device, DeviceRef};
@@ -522,7 +523,7 @@ impl BlsMetalCeremony {
         first: Fr,
         inc: Fr,
     ) -> Result<(), ProveError> {
-        let share = Share::of::<G>(G::SCALE_CPU_SHARE);
+        let share = Share::of(G::SHARE_VAR, G::SCALE_CPU_SHARE);
         for (s, slab) in points.chunks_mut(SLAB).enumerate() {
             let start = first * inc.pow([(s * SLAB) as u64]);
             let scalars = geometric(start, inc, slab.len());
@@ -773,7 +774,12 @@ impl BlsMetalCeremony {
         scalars: &[Fr],
         ends: &[usize],
     ) -> Result<Vec<ark_ec::short_weierstrass::Affine<G>>, ProveError> {
-        self.mul_sums_with(points, scalars, ends, Share::of::<G>(G::SUMS_CPU_SHARE))
+        self.mul_sums_with(
+            points,
+            scalars,
+            ends,
+            Share::of(G::SHARE_VAR, G::SUMS_CPU_SHARE),
+        )
     }
 
     /// [`Self::mul_sums`] with the two sides' shares as `share` says: the CPU's ladders on
@@ -1091,31 +1097,6 @@ struct Last {
     cpu: AtomicU64,
     device: AtomicU64,
     read: AtomicU64,
-}
-
-/// How a call's terms go to the two sides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Share {
-    /// The CPU's ladders take the sums from the front and the device's from the back
-    /// until they meet, each its part by the rates of the call so far, from this permille
-    /// to the CPU before either has finished anything.
-    Measured(usize),
-    /// This permille to the CPU, from the front, whatever the rates.
-    Fixed(usize),
-}
-
-impl Share {
-    /// [`Share::Fixed`] at [`CerGroup::SHARE_VAR`] when it is set, measured from `first`
-    /// otherwise.
-    fn of<G: CerGroup>(first: usize) -> Self {
-        match std::env::var(G::SHARE_VAR)
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-        {
-            Some(s) => Share::Fixed(s.min(1000)),
-            None => Share::Measured(first),
-        }
-    }
 }
 
 /// A call's sums nobody has taken yet, and what the two sides have finished of it, in
