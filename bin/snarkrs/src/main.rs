@@ -2163,6 +2163,7 @@ fn check_phase2(zkey: &Path, strict: bool) -> Result<()> {
 fn phase2_kinds<C: CeremonyCurve>(zkey: &Path) -> Result<Vec<ContributionKind>> {
     let file =
         snarkrs_formats::binfile::BinFile::open(zkey, setup::ZKEY_MAGIC, setup::ZKEY_MAX_VERSION)?;
+    zkey_mpc::check_protocol(&file)?;
     let mpc = zkey_mpc::MpcParamsOf::<C>::read(file.unique_section(setup::S_MPC_PARAMS)?)?;
     Ok(mpc.contributions.iter().map(|c| c.kind).collect())
 }
@@ -3116,6 +3117,23 @@ mod tests {
         assert!(random_check_hint(zkey_mpc::Check::Random, &general).is_none());
         // The init form has no composing and its H check alone.
         assert!(random_check_hint(zkey_mpc::Check::Exact, &[("H check", s(1.4))]).is_none());
+    }
+
+    /// A plonk or fflonk key's section 10 is not a groth16 one, so the verifier exports'
+    /// phase-2 check names the protocol rather than reading it as broken contributions.
+    #[test]
+    fn phase2_kinds_refuses_another_protocol() {
+        let tiny = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts/tiny_mul");
+        let mut key = std::fs::read(tiny.join("circuit.zkey")).unwrap();
+        // Section 1 comes first: its id at 12, its size at 16, its one u32 at 24.
+        assert_eq!(key[12..16], 1u32.to_le_bytes());
+        assert!(phase2_kinds::<Bn254>(&tiny.join("circuit.zkey")).is_ok());
+        key[24..28].copy_from_slice(&2u32.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("snarkrs-plonk-{}.zkey", std::process::id()));
+        std::fs::write(&path, key).unwrap();
+        let e = phase2_kinds::<Bn254>(&path).unwrap_err().to_string();
+        std::fs::remove_file(&path).unwrap();
+        assert!(e.contains("protocol"), "{e}");
     }
 
     /// clap checks a derive tree only when asked, and a clash between a global `--verbose`
