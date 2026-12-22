@@ -39,12 +39,11 @@ use core::cell::RefCell;
 
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::raw::{RawFr, FR_MOD};
+use snarkrs_field::ifma::mont52::{deinterleave, interleave, k0, splat, split_52, to_52, MASK};
 use snarkrs_field::ifma::Kernel;
 
 /// Five radix-2^52 limbs, eight lanes.
 type V = [__m512i; 5];
-
-const MASK: u64 = (1 << 52) - 1;
 
 /// Elements a fused block holds, as a power of two: its scratch is 160 KiB.
 const BLOCK_LOG: u32 = 12;
@@ -61,16 +60,6 @@ pub(super) const MIN: usize = 64;
 
 // A forward block leaves its radix-8 head below 10 r and adds 2 r a pass.
 const _: () = assert!(10 + 2 * (BLOCK_LOG - 3) <= 34 && 2 + 2 * GROUP_MAX <= 34);
-
-const fn to_52(x: [u64; 4]) -> [u64; 5] {
-    [
-        x[0] & MASK,
-        (x[0] >> 52 | x[1] << 12) & MASK,
-        (x[1] >> 40 | x[2] << 24) & MASK,
-        (x[2] >> 28 | x[3] << 36) & MASK,
-        x[3] >> 16,
-    ]
-}
 
 /// `k r` in normalised limbs, `k <= 16` (`16 r < 2^259`).
 const fn times(k: u64) -> [u64; 5] {
@@ -103,25 +92,13 @@ const fn negated() -> [u64; 5] {
     out
 }
 
-/// `-r^{-1} mod 2^52`, by Newton's iteration on the 2-adic inverse.
-const fn k0() -> u64 {
-    let p0 = FR_MOD[0];
-    let mut inv: u64 = 1;
-    let mut i = 0;
-    while i < 7 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(p0.wrapping_mul(inv)));
-        i += 1;
-    }
-    inv.wrapping_neg() & MASK
-}
-
 const P: [u64; 5] = times(1);
 const C2: [u64; 5] = times(2);
 const C4: [u64; 5] = times(4);
 const C8: [u64; 5] = times(8);
 const C16: [u64; 5] = times(16);
 const RNEG: [u64; 5] = negated();
-const K0: u64 = k0();
+const K0: u64 = k0(FR_MOD[0]);
 
 /// [`reduce`]'s quotient estimate is `(v >> 247) QC >> 52`. `r >> 247` is 231, so dividing
 /// by 233 never overshoots `v / r`, and undershoots by less than 0.18 below `2^260`.
@@ -227,12 +204,6 @@ impl Tw<'_> {
 // ---------------------------------------------------------------------------
 // Lane-parallel lazy field arithmetic.
 // ---------------------------------------------------------------------------
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn splat(c: &[u64; 5]) -> V {
-    c.map(|x| _mm512_set1_epi64(x as i64))
-}
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -353,29 +324,6 @@ fn cond_sub(x: &V) -> V {
 // Moving between `[RawFr]` and lanes.
 // ---------------------------------------------------------------------------
 
-/// Four 64-bit limb vectors (lane `t` = element `t`'s limb) into radix 2^52.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn split_52(l: [__m512i; 4]) -> V {
-    let m = _mm512_set1_epi64(MASK as i64);
-    [
-        _mm512_and_si512(l[0], m),
-        _mm512_and_si512(
-            _mm512_or_si512(_mm512_srli_epi64::<52>(l[0]), _mm512_slli_epi64::<12>(l[1])),
-            m,
-        ),
-        _mm512_and_si512(
-            _mm512_or_si512(_mm512_srli_epi64::<40>(l[1]), _mm512_slli_epi64::<24>(l[2])),
-            m,
-        ),
-        _mm512_and_si512(
-            _mm512_or_si512(_mm512_srli_epi64::<28>(l[2]), _mm512_slli_epi64::<36>(l[3])),
-            m,
-        ),
-        _mm512_srli_epi64::<16>(l[3]),
-    ]
-}
-
 /// The inverse of [`split_52`]: a normalised value below `2^256`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -385,47 +333,6 @@ fn join_64(v: &V) -> [__m512i; 4] {
         _mm512_or_si512(_mm512_srli_epi64::<12>(v[1]), _mm512_slli_epi64::<40>(v[2])),
         _mm512_or_si512(_mm512_srli_epi64::<24>(v[2]), _mm512_slli_epi64::<28>(v[3])),
         _mm512_or_si512(_mm512_srli_epi64::<36>(v[3]), _mm512_slli_epi64::<16>(v[4])),
-    ]
-}
-
-/// Four registers of two elements each (`r[k]` = elements `2k, 2k + 1`, limbs in order)
-/// into four limb vectors.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn deinterleave(r: [__m512i; 4]) -> [__m512i; 4] {
-    let ia = _mm512_set_epi64(13, 9, 5, 1, 12, 8, 4, 0);
-    let ib = _mm512_set_epi64(15, 11, 7, 3, 14, 10, 6, 2);
-    let lo = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-    let hi = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
-    let t0 = _mm512_permutex2var_epi64(r[0], ia, r[1]);
-    let t1 = _mm512_permutex2var_epi64(r[0], ib, r[1]);
-    let t2 = _mm512_permutex2var_epi64(r[2], ia, r[3]);
-    let t3 = _mm512_permutex2var_epi64(r[2], ib, r[3]);
-    [
-        _mm512_permutex2var_epi64(t0, lo, t2),
-        _mm512_permutex2var_epi64(t0, hi, t2),
-        _mm512_permutex2var_epi64(t1, lo, t3),
-        _mm512_permutex2var_epi64(t1, hi, t3),
-    ]
-}
-
-/// The inverse of [`deinterleave`].
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn interleave(l: [__m512i; 4]) -> [__m512i; 4] {
-    let ia = _mm512_set_epi64(13, 9, 5, 1, 12, 8, 4, 0);
-    let ib = _mm512_set_epi64(15, 11, 7, 3, 14, 10, 6, 2);
-    let lo = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-    let hi = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
-    let t0 = _mm512_permutex2var_epi64(l[0], lo, l[1]);
-    let t2 = _mm512_permutex2var_epi64(l[0], hi, l[1]);
-    let t1 = _mm512_permutex2var_epi64(l[2], lo, l[3]);
-    let t3 = _mm512_permutex2var_epi64(l[2], hi, l[3]);
-    [
-        _mm512_permutex2var_epi64(t0, ia, t1),
-        _mm512_permutex2var_epi64(t0, ib, t1),
-        _mm512_permutex2var_epi64(t2, ia, t3),
-        _mm512_permutex2var_epi64(t2, ib, t3),
     ]
 }
 

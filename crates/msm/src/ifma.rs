@@ -26,6 +26,7 @@ use std::borrow::Cow;
 use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ff::{AdditiveGroup, BigInt, Field, PrimeField, Zero};
 use rayon::prelude::*;
+use snarkrs_field::ifma::mont52::{self as m52, to_52, Bn254Fq as Fq52, Modulus52, MASK};
 use snarkrs_field::ifma::Kernel;
 use snarkrs_field::raw::{RawField, RawFq, RawFq2, FQ_MOD};
 use snarkrs_field::{Fq, Fq2, Fr};
@@ -36,21 +37,9 @@ use crate::{signed_digit, FastFill, OnesSum, Prescan, SideBuckets, Work};
 
 type G1 = snarkrs_field::g1::Config;
 type G2 = snarkrs_field::g2::Config;
-pub(crate) type V = [__m512i; 5];
-
-const MASK: u64 = (1 << 52) - 1;
+pub(crate) use m52::{cond_sub, select, splat, V};
 /// Set on a scan index in the pending list when the point enters negated.
 const NEG: u32 = 1 << 31;
-
-const fn to_52(x: [u64; 4]) -> [u64; 5] {
-    [
-        x[0] & MASK,
-        (x[0] >> 52 | x[1] << 12) & MASK,
-        (x[1] >> 40 | x[2] << 24) & MASK,
-        (x[2] >> 28 | x[3] << 36) & MASK,
-        x[3] >> 16,
-    ]
-}
 
 /// Inverse of [`to_52`] for normalised limbs of a value below 2^256.
 const fn from_52(l: [u64; 5]) -> [u64; 4] {
@@ -104,31 +93,8 @@ const fn sub_4(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
     r
 }
 
-const fn twice_p() -> [u64; 4] {
-    let p = FQ_MOD;
-    [
-        p[0] << 1,
-        p[1] << 1 | p[0] >> 63,
-        p[2] << 1 | p[1] >> 63,
-        p[3] << 1 | p[2] >> 63,
-    ]
-}
-
-/// `-p^{-1} mod 2^52`, by Newton's iteration on the 2-adic inverse.
-const fn k0() -> u64 {
-    let p0 = FQ_MOD[0];
-    let mut inv: u64 = 1;
-    let mut i = 0;
-    while i < 7 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(p0.wrapping_mul(inv)));
-        i += 1;
-    }
-    inv.wrapping_neg() & MASK
-}
-
-const P: [u64; 5] = to_52(FQ_MOD);
-const P2: [u64; 5] = to_52(twice_p());
-const K0: u64 = k0();
+const P: [u64; 5] = <Fq52 as Modulus52>::P;
+const P2: [u64; 5] = <Fq52 as Modulus52>::P2;
 /// 1 in the 2^260 domain.
 pub(crate) const ONE: [u64; 5] = to_52(pow2_mod_p(260));
 /// Multiplying a 2^256-domain element by this lands it in the 2^260 domain.
@@ -142,165 +108,39 @@ pub(crate) fn available() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Lane-parallel field arithmetic. Every function carries the target features so
-// the intrinsics inline; callers must have checked [`available`].
+// Lane-parallel field arithmetic: the shared radix-2^52 core on `q`. Every function
+// carries the target features so the intrinsics inline; callers must have checked
+// [`available`].
 // ---------------------------------------------------------------------------
 
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-pub(crate) fn splat(c: &[u64; 5]) -> V {
-    [
-        _mm512_set1_epi64(c[0] as i64),
-        _mm512_set1_epi64(c[1] as i64),
-        _mm512_set1_epi64(c[2] as i64),
-        _mm512_set1_epi64(c[3] as i64),
-        _mm512_set1_epi64(c[4] as i64),
-    ]
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-pub(crate) fn select(m: __mmask8, if_set: &V, otherwise: &V) -> V {
-    let mut r = *otherwise;
-    for j in 0..5 {
-        r[j] = _mm512_mask_blend_epi64(m, otherwise[j], if_set[j]);
-    }
-    r
-}
-
-/// Montgomery product `a b / 2^260`. Inputs and output in `[0, 2p)`, limbs normalised.
-/// The probe this is taken from checked it against a bignum reference on 221,920
-/// products, edge values and 2000-step lazy chains included.
+/// Montgomery product `a b / 2^260` on `q`, [`m52::mul`]. Inputs and output in `[0, 2p)`,
+/// limbs normalised. The probe this is taken from checked it against a bignum reference
+/// on 221,920 products, edge values and 2000-step lazy chains included.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn mul(a: &V, b: &V) -> V {
-    let z = _mm512_setzero_si512();
-    let mask = _mm512_set1_epi64(MASK as i64);
-    let k0 = _mm512_set1_epi64(K0 as i64);
-    let p = splat(&P);
-    let mut t = [z; 6];
-    for &bi in b {
-        for j in 0..5 {
-            t[j] = _mm512_madd52lo_epu64(t[j], a[j], bi);
-        }
-        for j in 0..5 {
-            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], a[j], bi);
-        }
-        let m = _mm512_madd52lo_epu64(z, t[0], k0);
-        for j in 0..5 {
-            t[j] = _mm512_madd52lo_epu64(t[j], m, p[j]);
-        }
-        for j in 0..5 {
-            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], m, p[j]);
-        }
-        t[1] = _mm512_add_epi64(t[1], _mm512_srli_epi64::<52>(t[0]));
-        t = [t[1], t[2], t[3], t[4], t[5], z];
-    }
-    for j in 0..4 {
-        t[j + 1] = _mm512_add_epi64(t[j + 1], _mm512_srli_epi64::<52>(t[j]));
-        t[j] = _mm512_and_si512(t[j], mask);
-    }
-    [t[0], t[1], t[2], t[3], t[4]]
+    m52::mul::<Fq52>(a, b)
 }
 
-/// `a^2 / 2^260`, the same value [`mul`] gives for `mul(a, a)` and under the same input
-/// bounds, from 30 limb products instead of 50: the ten cross products are taken once and
-/// doubled. The product is summed in ten columns first and reduced after, row by row as
-/// in [`mul`], so the reduction is the same 55 products. No column overflows: each holds
-/// at most twelve terms below 2^53 (doubled cross terms) before its carry is taken.
+/// `a^2 / 2^260` on `q`, [`m52::sqr`].
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn sqr(a: &V) -> V {
-    let z = _mm512_setzero_si512();
-    let mask = _mm512_set1_epi64(MASK as i64);
-    let k0 = _mm512_set1_epi64(K0 as i64);
-    let p = splat(&P);
-    let mut t = [z; 10];
-    for i in 0..5 {
-        for j in i + 1..5 {
-            t[i + j] = _mm512_madd52lo_epu64(t[i + j], a[i], a[j]);
-            t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], a[i], a[j]);
-        }
-    }
-    for c in t.iter_mut() {
-        *c = _mm512_add_epi64(*c, *c);
-    }
-    for i in 0..5 {
-        t[2 * i] = _mm512_madd52lo_epu64(t[2 * i], a[i], a[i]);
-        t[2 * i + 1] = _mm512_madd52hi_epu64(t[2 * i + 1], a[i], a[i]);
-    }
-    for i in 0..5 {
-        let m = _mm512_madd52lo_epu64(z, t[i], k0);
-        for j in 0..5 {
-            t[i + j] = _mm512_madd52lo_epu64(t[i + j], m, p[j]);
-        }
-        for j in 0..5 {
-            t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], m, p[j]);
-        }
-        t[i + 1] = _mm512_add_epi64(t[i + 1], _mm512_srli_epi64::<52>(t[i]));
-    }
-    let mut r = [t[5], t[6], t[7], t[8], t[9]];
-    for j in 0..4 {
-        r[j + 1] = _mm512_add_epi64(r[j + 1], _mm512_srli_epi64::<52>(r[j]));
-        r[j] = _mm512_and_si512(r[j], mask);
-    }
-    r
+    m52::sqr::<Fq52>(a)
 }
 
-/// `x - m` where that does not borrow, else `x`. Normalised limbs in and out.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn cond_sub(x: &V, m: &[u64; 5]) -> V {
-    let mask = _mm512_set1_epi64(MASK as i64);
-    let mut d = *x;
-    let mut borrow = _mm512_setzero_si512();
-    for j in 0..5 {
-        let t = _mm512_sub_epi64(
-            _mm512_sub_epi64(x[j], _mm512_set1_epi64(m[j] as i64)),
-            borrow,
-        );
-        borrow = _mm512_srli_epi64::<63>(t);
-        d[j] = _mm512_and_si512(t, mask);
-    }
-    let keep = _mm512_test_epi64_mask(borrow, borrow);
-    select(keep, x, &d)
-}
-
-/// `a + b`, inputs and output in `[0, 2p)`.
+/// `a + b` on `q`, inputs and output in `[0, 2p)`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn add(a: &V, b: &V) -> V {
-    let mask = _mm512_set1_epi64(MASK as i64);
-    let mut s = [_mm512_setzero_si512(); 5];
-    let mut carry = _mm512_setzero_si512();
-    for j in 0..5 {
-        let t = _mm512_add_epi64(_mm512_add_epi64(a[j], b[j]), carry);
-        carry = _mm512_srli_epi64::<52>(t);
-        s[j] = if j < 4 { _mm512_and_si512(t, mask) } else { t };
-    }
-    cond_sub(&s, &P2)
+    m52::add::<Fq52>(a, b)
 }
 
-/// `a - b` as `a + 2p - b`, inputs and output in `[0, 2p)`.
+/// `a - b` as `a + 2p - b` on `q`, inputs and output in `[0, 2p)`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) fn sub(a: &V, b: &V) -> V {
-    let mask = _mm512_set1_epi64(MASK as i64);
-    let mut s = [_mm512_setzero_si512(); 5];
-    let mut carry = _mm512_setzero_si512();
-    for j in 0..5 {
-        let t = _mm512_add_epi64(
-            _mm512_sub_epi64(
-                _mm512_add_epi64(a[j], _mm512_set1_epi64(P2[j] as i64)),
-                b[j],
-            ),
-            carry,
-        );
-        // Arithmetic shift: a limb may go negative before the carry settles it.
-        carry = _mm512_srai_epi64::<52>(t);
-        s[j] = if j < 4 { _mm512_and_si512(t, mask) } else { t };
-    }
-    cond_sub(&s, &P2)
+    m52::sub::<Fq52>(a, b)
 }
 
 /// Lanes holding a multiple of `p`.

@@ -68,10 +68,11 @@ crates/msm/src/glv/secret/lanes.rs:401-430 | public | ladder: rounds, parts and 
 crates/msm/src/glv/secret/lanes.rs:431-436 | scan | the even correction: the bits of neg and even as lane masks
 crates/msm/src/glv/secret/lanes.rs:437-442 | public | ladder: the work counted
 crates/msm/src/glv/secret/lanes.rs:447-514 | public | ladders: sizes, buffers, results and flags out by position
-crates/msm/src/ifma.rs:140-142 | public | available: the CPU
-crates/field/src/ifma.rs:50-80 | public | cpu, on: the CPU, the environment switches
-crates/msm/src/ifma.rs:151-316 | position | lane arithmetic: limbs by position; select blends a table entry read by position
-crates/msm/src/ifma.rs:448-475 | position | invert_secret: lanes and limbs by position
+crates/msm/src/ifma.rs:106-108 | public | available: the CPU
+crates/field/src/ifma.rs:53-83 | public | cpu, on: the CPU, the environment switches
+crates/msm/src/ifma.rs:116-156 | position | lane arithmetic: limbs by position; select blends a table entry read by position
+crates/field/src/ifma/mont52.rs:1-287 | position | the radix-2^52 core under msm's lane arithmetic: limbs by position; select and cond_sub blend under masks
+crates/msm/src/ifma.rs:288-315 | position | invert_secret: lanes and limbs by position
 crates/msm/src/glv/batch/lanes.rs:30-104 | position | Blk for the two lane fields: limbs by position
 
 # BLS12-381 scalar ladder, crates/msm/src/bls12_381/batch/secret.rs

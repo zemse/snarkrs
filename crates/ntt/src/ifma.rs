@@ -27,49 +27,36 @@
 use core::arch::x86_64::*;
 use std::cell::RefCell;
 
+use snarkrs_field::ifma::mont52::{
+    self as m52, cond_sub, deinterleave, interleave, split_52, to_52, Bn254Fr as Fr52, Modulus52,
+};
 use snarkrs_field::ifma::Kernel;
-use snarkrs_field::raw::FR_MOD;
 use snarkrs_field::Fr;
 
-/// Five radix-2^52 limbs, eight lanes.
-pub(crate) type V = [__m512i; 5];
+pub(crate) use m52::V;
 
-const MASK: u64 = (1 << 52) - 1;
+const P: [u64; 5] = <Fr52 as Modulus52>::P;
 
-const fn to_52(x: [u64; 4]) -> [u64; 5] {
-    [
-        x[0] & MASK,
-        (x[0] >> 52 | x[1] << 12) & MASK,
-        (x[1] >> 40 | x[2] << 24) & MASK,
-        (x[2] >> 28 | x[3] << 36) & MASK,
-        x[3] >> 16,
-    ]
+/// [`m52::mul`] on `r`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn mul(a: &V, b: &V) -> V {
+    m52::mul::<Fr52>(a, b)
 }
 
-const fn twice(p: [u64; 4]) -> [u64; 4] {
-    [
-        p[0] << 1,
-        p[1] << 1 | p[0] >> 63,
-        p[2] << 1 | p[1] >> 63,
-        p[3] << 1 | p[2] >> 63,
-    ]
+/// [`m52::add`] on `r`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn add(a: &V, b: &V) -> V {
+    m52::add::<Fr52>(a, b)
 }
 
-/// `-r^{-1} mod 2^52`, by Newton's iteration on the 2-adic inverse.
-const fn k0() -> u64 {
-    let p0 = FR_MOD[0];
-    let mut inv: u64 = 1;
-    let mut i = 0;
-    while i < 7 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(p0.wrapping_mul(inv)));
-        i += 1;
-    }
-    inv.wrapping_neg() & MASK
+/// [`m52::sub`] on `r`: `a - b` as `a + 2r - b`.
+#[inline]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn sub_raw(a: &V, b: &V) -> V {
+    m52::sub::<Fr52>(a, b)
 }
-
-const P: [u64; 5] = to_52(FR_MOD);
-const P2: [u64; 5] = to_52(twice(FR_MOD));
-const K0: u64 = k0();
 
 /// Whether this machine runs the kernels: [`Kernel::Bn254Ntt`], whose `G16_NTT_IFMA=0`
 /// keeps the scalar butterflies, for A/B timing in one binary.
@@ -219,108 +206,9 @@ impl BlockTables {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
-fn splat(c: &[u64; 5]) -> V {
-    c.map(|x| _mm512_set1_epi64(x as i64))
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
 fn load_lanes(l: &Lanes) -> V {
     // SAFETY: `Lanes` is 64-byte aligned and each row is 64 bytes.
     std::array::from_fn(|j| unsafe { _mm512_load_si512(l.0[j].as_ptr() as *const _) })
-}
-
-/// Montgomery product `a b / 2^260`. Inputs and output in `[0, 2r)`, limbs normalised.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn mul(a: &V, b: &V) -> V {
-    let z = _mm512_setzero_si512();
-    let mask = _mm512_set1_epi64(MASK as i64);
-    let k0 = _mm512_set1_epi64(K0 as i64);
-    let p = splat(&P);
-    let mut t = [z; 6];
-    for &bi in b {
-        for j in 0..5 {
-            t[j] = _mm512_madd52lo_epu64(t[j], a[j], bi);
-        }
-        for j in 0..5 {
-            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], a[j], bi);
-        }
-        let m = _mm512_madd52lo_epu64(z, t[0], k0);
-        for j in 0..5 {
-            t[j] = _mm512_madd52lo_epu64(t[j], m, p[j]);
-        }
-        for j in 0..5 {
-            t[j + 1] = _mm512_madd52hi_epu64(t[j + 1], m, p[j]);
-        }
-        t[1] = _mm512_add_epi64(t[1], _mm512_srli_epi64::<52>(t[0]));
-        t = [t[1], t[2], t[3], t[4], t[5], z];
-    }
-    for j in 0..4 {
-        t[j + 1] = _mm512_add_epi64(t[j + 1], _mm512_srli_epi64::<52>(t[j]));
-        t[j] = _mm512_and_si512(t[j], mask);
-    }
-    [t[0], t[1], t[2], t[3], t[4]]
-}
-
-/// `x - m` where that does not borrow, else `x`. Normalised limbs in and out.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn cond_sub(x: &V, m: &[u64; 5]) -> V {
-    let mask = _mm512_set1_epi64(MASK as i64);
-    let mut d = *x;
-    let mut borrow = _mm512_setzero_si512();
-    for j in 0..5 {
-        let t = _mm512_sub_epi64(
-            _mm512_sub_epi64(x[j], _mm512_set1_epi64(m[j] as i64)),
-            borrow,
-        );
-        borrow = _mm512_srli_epi64::<63>(t);
-        d[j] = _mm512_and_si512(t, mask);
-    }
-    let keep = _mm512_test_epi64_mask(borrow, borrow);
-    let mut r = d;
-    for j in 0..5 {
-        r[j] = _mm512_mask_blend_epi64(keep, d[j], x[j]);
-    }
-    r
-}
-
-/// `a + b`, inputs and output in `[0, 2r)`.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn add(a: &V, b: &V) -> V {
-    let mask = _mm512_set1_epi64(MASK as i64);
-    let mut s = [_mm512_setzero_si512(); 5];
-    let mut carry = _mm512_setzero_si512();
-    for j in 0..5 {
-        let t = _mm512_add_epi64(_mm512_add_epi64(a[j], b[j]), carry);
-        carry = _mm512_srli_epi64::<52>(t);
-        s[j] = if j < 4 { _mm512_and_si512(t, mask) } else { t };
-    }
-    cond_sub(&s, &P2)
-}
-
-/// `a - b` as `a + 2r - b`, inputs and output in `[0, 2r)`.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn sub_raw(a: &V, b: &V) -> V {
-    let mask = _mm512_set1_epi64(MASK as i64);
-    let mut s = [_mm512_setzero_si512(); 5];
-    let mut carry = _mm512_setzero_si512();
-    for j in 0..5 {
-        let t = _mm512_add_epi64(
-            _mm512_sub_epi64(
-                _mm512_add_epi64(a[j], _mm512_set1_epi64(P2[j] as i64)),
-                b[j],
-            ),
-            carry,
-        );
-        // Arithmetic shift: a limb may go negative before the carry settles it.
-        carry = _mm512_srai_epi64::<52>(t);
-        s[j] = if j < 4 { _mm512_and_si512(t, mask) } else { t };
-    }
-    cond_sub(&s, &P2)
 }
 
 /// The scalar side's `add_sub::<INV>`.
@@ -349,29 +237,6 @@ fn sub<const INV: bool>(a: &V, b: &V) -> V {
 // Moving between `[Fr]` and lanes.
 // ---------------------------------------------------------------------------
 
-/// Four 64-bit limb vectors (lane `t` = element `t`'s limb) into radix 2^52.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn split_52(l: [__m512i; 4]) -> V {
-    let m = _mm512_set1_epi64(MASK as i64);
-    [
-        _mm512_and_si512(l[0], m),
-        _mm512_and_si512(
-            _mm512_or_si512(_mm512_srli_epi64::<52>(l[0]), _mm512_slli_epi64::<12>(l[1])),
-            m,
-        ),
-        _mm512_and_si512(
-            _mm512_or_si512(_mm512_srli_epi64::<40>(l[1]), _mm512_slli_epi64::<24>(l[2])),
-            m,
-        ),
-        _mm512_and_si512(
-            _mm512_or_si512(_mm512_srli_epi64::<28>(l[2]), _mm512_slli_epi64::<36>(l[3])),
-            m,
-        ),
-        _mm512_srli_epi64::<16>(l[3]),
-    ]
-}
-
 /// The inverse of [`split_52`], after reducing to `[0, r)`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512ifma")]
@@ -382,47 +247,6 @@ fn join_64(v: &V) -> [__m512i; 4] {
         _mm512_or_si512(_mm512_srli_epi64::<12>(v[1]), _mm512_slli_epi64::<40>(v[2])),
         _mm512_or_si512(_mm512_srli_epi64::<24>(v[2]), _mm512_slli_epi64::<28>(v[3])),
         _mm512_or_si512(_mm512_srli_epi64::<36>(v[3]), _mm512_slli_epi64::<16>(v[4])),
-    ]
-}
-
-/// Four registers of two elements each (`r[k]` = elements `2k, 2k + 1`, limbs in order)
-/// into four limb vectors.
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn deinterleave(r: [__m512i; 4]) -> [__m512i; 4] {
-    let ia = _mm512_set_epi64(13, 9, 5, 1, 12, 8, 4, 0);
-    let ib = _mm512_set_epi64(15, 11, 7, 3, 14, 10, 6, 2);
-    let lo = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-    let hi = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
-    let t0 = _mm512_permutex2var_epi64(r[0], ia, r[1]);
-    let t1 = _mm512_permutex2var_epi64(r[0], ib, r[1]);
-    let t2 = _mm512_permutex2var_epi64(r[2], ia, r[3]);
-    let t3 = _mm512_permutex2var_epi64(r[2], ib, r[3]);
-    [
-        _mm512_permutex2var_epi64(t0, lo, t2),
-        _mm512_permutex2var_epi64(t0, hi, t2),
-        _mm512_permutex2var_epi64(t1, lo, t3),
-        _mm512_permutex2var_epi64(t1, hi, t3),
-    ]
-}
-
-/// The inverse of [`deinterleave`].
-#[inline]
-#[target_feature(enable = "avx512f,avx512ifma")]
-fn interleave(l: [__m512i; 4]) -> [__m512i; 4] {
-    let ia = _mm512_set_epi64(13, 9, 5, 1, 12, 8, 4, 0);
-    let ib = _mm512_set_epi64(15, 11, 7, 3, 14, 10, 6, 2);
-    let lo = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-    let hi = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
-    let t0 = _mm512_permutex2var_epi64(l[0], lo, l[1]);
-    let t2 = _mm512_permutex2var_epi64(l[0], hi, l[1]);
-    let t1 = _mm512_permutex2var_epi64(l[2], lo, l[3]);
-    let t3 = _mm512_permutex2var_epi64(l[2], hi, l[3]);
-    [
-        _mm512_permutex2var_epi64(t0, ia, t1),
-        _mm512_permutex2var_epi64(t0, ib, t1),
-        _mm512_permutex2var_epi64(t2, ia, t3),
-        _mm512_permutex2var_epi64(t2, ib, t3),
     ]
 }
 

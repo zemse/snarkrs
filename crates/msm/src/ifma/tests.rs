@@ -48,7 +48,11 @@ fn constants_match_ark() {
         assert_eq!(from_52(got), two.pow([e]).into_bigint().0, "2^{e}");
     }
     assert_eq!(from_52(P), FQ_MOD);
-    assert_eq!(P[0].wrapping_mul(K0) & MASK, MASK, "k0 is -p^-1 mod 2^52");
+    assert_eq!(
+        P[0].wrapping_mul(<Fq52 as Modulus52>::K0) & MASK,
+        MASK,
+        "k0 is -p^-1 mod 2^52"
+    );
 }
 
 #[test]

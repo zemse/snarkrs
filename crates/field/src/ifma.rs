@@ -2,6 +2,9 @@
 //! switches that keep each kernel family on its scalar code for A/B timing in one binary,
 //! in one table. `false` for every kernel off x86_64.
 
+#[cfg(target_arch = "x86_64")]
+pub mod mont52;
+
 /// A family of IFMA kernels, by the crate and curve it serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
