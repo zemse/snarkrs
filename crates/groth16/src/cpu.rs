@@ -163,7 +163,7 @@ pub(crate) mod strategy {
         where
             Self: CpuCurve;
         /// `A*B - C` on the odd coset, in place, to the coefficients gnark's `pk.G1.Z` is a
-        /// basis for, in bit-reversed order, times [`Self::gnark_h_scale`]'s inverse.
+        /// basis for, in bit-reversed order, up to a constant [`Self::msms_owned`] takes out.
         fn gnark_coefficients(c: &CpuCircuitOf<Self>, h: &mut [Self::ScalarField])
         where
             Self: CpuCurve;
@@ -607,8 +607,8 @@ impl<C: CpuCurve> CpuCircuitOf<C> {
     }
 
     /// `A*B - C` on the odd coset, in place, to what gnark's `pk.G1.Z` is a basis for: the
-    /// coefficients of `(A*B - C) / t`, in bit-reversed order, times the inverse of the
-    /// curve's [`Strategy::gnark_coefficients`] scale, the last of them checked zero and
+    /// coefficients of `(A*B - C) / t`, in bit-reversed order, up to the constant
+    /// [`Strategy::gnark_coefficients`] leaves for stage 9, the last of them checked zero and
     /// dropped.
     ///
     /// On the odd coset `t(x) = x^n - 1 = -1 - 1 = -2`, so dividing by `t` there is a
