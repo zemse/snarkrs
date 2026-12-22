@@ -434,7 +434,7 @@ pub fn fr_mul(a: &Fr, b: &Fr) -> Fr {
 /// run follows its bits and nothing else.
 pub fn fr_pow(base: &Fr, exp: &[u64]) -> Fr {
     let _dit = Dit::on();
-    let mut r = RawFr::from_fr(&<Fr as ark_ff::Field>::ONE);
+    let mut r = RawFr::ONE;
     let b = RawFr::from_fr(base);
     for i in (0..exp.len() * 64).rev() {
         r = r.mul(r);

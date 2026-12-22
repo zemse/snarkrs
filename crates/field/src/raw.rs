@@ -738,6 +738,13 @@ pub struct RawFr(pub [u64; 4]);
 #[allow(clippy::should_implement_trait)]
 impl RawFr {
     pub const ZERO: RawFr = RawFr([0; 4]);
+    /// R mod r, the Montgomery representative of 1. Pinned against ark in tests.
+    pub const ONE: RawFr = RawFr([
+        0xac96341c4ffffffb,
+        0x36fc76959f60cd29,
+        0x666ea36f7879462e,
+        0x0e0a77c19a07df2f,
+    ]);
 
     #[inline(always)]
     pub fn from_fr(x: &Fr) -> Self {
@@ -766,6 +773,11 @@ impl RawFr {
     }
 
     #[inline(always)]
+    pub fn neg(self) -> Self {
+        RawFr::ZERO.sub(self)
+    }
+
+    #[inline(always)]
     pub fn mul(self, o: Self) -> Self {
         RawFr(mont_mul(self.0, o.0, &FR_MOD, FR_N0))
     }
@@ -773,6 +785,11 @@ impl RawFr {
     #[inline(always)]
     pub fn sqr(self) -> Self {
         self.mul(self)
+    }
+
+    #[inline(always)]
+    pub fn double(self) -> Self {
+        self.add(self)
     }
 }
 
@@ -837,6 +854,20 @@ mod tests {
         assert_eq!(RawFq::ONE.to_fq(), Fq::one());
         assert_eq!(RawFq2::ONE.to_fq2(), Fq2::one());
         assert_eq!(RawFq::ONE, <RawFq as RawField>::ONE);
+        assert_eq!(RawFr::ONE.to_fr(), Fr::one());
+    }
+
+    #[test]
+    fn fr_neg_and_double_match_ark() {
+        use ark_ff::{AdditiveGroup, UniformRand};
+        let mut rng = ark_std::test_rng();
+        let mut xs = vec![Fr::from(0u64), Fr::from(1u64), -Fr::from(1u64)];
+        xs.extend((0..2000).map(|_| Fr::rand(&mut rng)));
+        for x in xs {
+            let r = RawFr::from_fr(&x);
+            assert_eq!(r.neg().to_fr(), -x, "neg {x}");
+            assert_eq!(r.double().to_fr(), x.double(), "double {x}");
+        }
     }
 
     /// Limbs at the carry and borrow boundaries of the wide chains, plus random ones.
