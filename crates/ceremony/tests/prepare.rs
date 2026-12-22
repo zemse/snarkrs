@@ -37,12 +37,14 @@ use std::time::Instant;
 
 use sha2::{Digest as _, Sha256};
 use snarkrs_ceremony::prepare::{
-    group_ifft_g1, lagrange_evaluations_g1, prepare_phase2, prepared_element_count,
+    group_ifft_g1, lagrange_evaluations_g1, prepare_phase2_options_of, prepared_element_count,
+    PrepareOptions,
 };
 use snarkrs_ceremony::ptau::{Ptau, LAGRANGE_SECTIONS, PTAU_MAGIC, S_CONTRIBUTIONS};
 use snarkrs_ceremony::write::BinFileWriter;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{phase1, ptau, CeremonyError, CpuGroupFft, CpuKeyScale};
-use snarkrs_field::{CurveGroup, FftField, Fr, G1Projective, One, PrimeField, PrimeGroup};
+use snarkrs_field::{Bn254, CurveGroup, FftField, Fr, G1Projective, One, PrimeField, PrimeGroup};
 
 /// The beacon `tests/phase1.rs` pins its files against, `01 02 .. 20` at 2^12 iterations
 /// under the name "final beacon". Reused verbatim so the input to every case below is a
@@ -131,12 +133,14 @@ fn the_pinned_chain_reproduces_snarkjs_byte_for_byte() {
         let out = dir.join(format!("prepared_{power}.ptau"));
 
         phase1::ptau_new(power, &fresh).unwrap();
-        phase1::beacon(
+        phase1::contribute_source_of::<Bn254>(
             &fresh,
             &input,
             Some(BEACON_NAME),
-            &beacon_bytes(),
-            BEACON_ITERATIONS,
+            KeySource::Beacon {
+                hash: &beacon_bytes(),
+                exp: BEACON_ITERATIONS,
+            },
             &CpuKeyScale,
         )
         .unwrap();
@@ -147,7 +151,8 @@ fn the_pinned_chain_reproduces_snarkjs_byte_for_byte() {
         );
 
         let started = Instant::now();
-        prepare_phase2(&input, &out, &CpuGroupFft).unwrap();
+        prepare_phase2_options_of::<Bn254>(&input, &out, &CpuGroupFft, &PrepareOptions::default())
+            .unwrap();
         eprintln!("power {power} prepare: {:.2?}", started.elapsed());
 
         assert_eq!(
@@ -202,7 +207,8 @@ fn local_13_prepare_reproduces_the_snarkjs_file_byte_for_byte() {
     w.finish().unwrap();
 
     let started = Instant::now();
-    prepare_phase2(&raw, &mine, &CpuGroupFft).unwrap();
+    prepare_phase2_options_of::<Bn254>(&raw, &mine, &CpuGroupFft, &PrepareOptions::default())
+        .unwrap();
     eprintln!("power 13 prepare: {:.2?}", started.elapsed());
 
     assert_same_bytes(
@@ -363,16 +369,19 @@ fn a_backend_with_a_rate_beside_the_pool_writes_the_same_file() {
         let input = dir.join(format!("in_{power}.ptau"));
         let want = dir.join(format!("cpu_{power}.ptau"));
         phase1::ptau_new(power, &fresh).unwrap();
-        phase1::beacon(
+        phase1::contribute_source_of::<Bn254>(
             &fresh,
             &input,
             Some(BEACON_NAME),
-            &beacon_bytes(),
-            BEACON_ITERATIONS,
+            KeySource::Beacon {
+                hash: &beacon_bytes(),
+                exp: BEACON_ITERATIONS,
+            },
             &CpuKeyScale,
         )
         .unwrap();
-        prepare_phase2(&input, &want, &CpuGroupFft).unwrap();
+        prepare_phase2_options_of::<Bn254>(&input, &want, &CpuGroupFft, &PrepareOptions::default())
+            .unwrap();
         let want = std::fs::read(&want).unwrap();
         for min in [1usize, 2, 16, 1 << 9, usize::MAX] {
             let rated = Rated {
@@ -381,7 +390,8 @@ fn a_backend_with_a_rate_beside_the_pool_writes_the_same_file() {
                 refuse_g1: false,
             };
             let out = dir.join(format!("rated_{power}_{min}.ptau"));
-            prepare_phase2(&input, &out, &rated).unwrap();
+            prepare_phase2_options_of::<Bn254>(&input, &out, &rated, &PrepareOptions::default())
+                .unwrap();
             assert_same_bytes(
                 &format!("power {power}, crossover {min}"),
                 &std::fs::read(&out).unwrap(),
@@ -400,7 +410,8 @@ fn a_backend_with_a_rate_beside_the_pool_writes_the_same_file() {
             refuse_g1: true,
         };
         let out = dir.join(format!("refused_{power}.ptau"));
-        let refused = prepare_phase2(&input, &out, &rated);
+        let refused =
+            prepare_phase2_options_of::<Bn254>(&input, &out, &rated, &PrepareOptions::default());
         assert!(
             matches!(&refused, Err(e) if e.to_string().contains("refused")),
             "power {power}: {refused:?}"

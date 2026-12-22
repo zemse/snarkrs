@@ -12,7 +12,7 @@
 //!   a signal appears once and a multiexp when it appears more than once, then one
 //!   batch-to-affine over the chunk (`zkey_new.js:459-491`). The shape is per-signal and
 //!   the slots are tiny, so most of the arithmetic never reaches a multiexp at all. See
-//!   [`setup`] for the measured split and what it means for a device.
+//!   [`setup_options_of`] for the measured split and what it means for a device.
 //! * **Section 9 involves no arithmetic at all.** `writeHs` is a strided gather: read the
 //!   `2*domainSize` Lagrange block of ptau section 12 and take every odd element
 //!   (`zkey_new.js:186-191`). The `cirPower == Fr::TWO_ADICITY` case is different because
@@ -104,7 +104,7 @@ const DIFFERENCE_TASK: usize = 1024;
 /// more (55 terms on average), `compose_c` measured 2.14 s at 32, 1.81 at 128, 1.78 at 256
 /// and 1.77 at 512. A backend whose dispatch costs more than a few hundred terms of
 /// arithmetic wants a higher threshold still, and the trait has no way to say so. See
-/// [`setup`].
+/// [`setup_options_of`].
 pub(crate) const MULTIEXP_MIN_TERMS: usize = 256;
 
 /// What a setup produced, for the CLI to print and a test to assert on.
@@ -136,7 +136,35 @@ pub fn circuit_power(n_constraints: usize, n_public: usize) -> u32 {
     crate::floor_log2((n_constraints + n_public) as u64) + 1
 }
 
-/// Run the whole setup.
+/// What a setup may leave unchecked, and how much RAM it may hold. Every check is on by
+/// default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupOptions {
+    /// Skip the check that every ptau point the key is built from is on the curve and in
+    /// the order-r subgroup, which stops a malformed or malicious ptau from making a key
+    /// whose proofs can be unsound. The check reads every point a second time and is
+    /// most of a second of a 2^21 setup, more on larger circuits, so a ptau that one
+    /// checked run has already accepted makes every later setup on it faster with this
+    /// set. A bad ptau trusted this way gives a bad key and no error. The coordinates are
+    /// still range checked, and the header's three points still checked.
+    pub trust_ptau: bool,
+    /// Term lists that would not fit this limit in RAM are kept in a scratch file beside
+    /// the output and loaded a signal range at a time instead ([`SpilledTerms`]). The
+    /// bytes are the same either way. [`Spill::from_env`] by default.
+    pub spill: Spill,
+}
+
+impl Default for SetupOptions {
+    fn default() -> Self {
+        Self {
+            trust_ptau: false,
+            spill: Spill::from_env(),
+        }
+    }
+}
+
+/// Run the whole setup on `C`, the curve both the r1cs and the ptau have to be on, under
+/// `options`.
 ///
 /// # `msm` accelerates a minority of this command, and on a device it costs more than it saves
 ///
@@ -168,40 +196,6 @@ pub fn circuit_power(n_constraints: usize, n_public: usize) -> u32 {
 /// 3.00 s at 2^17 `--O1`, 28.2 s vs 9.5 s at 2^16 `--O2`, 144.5 s vs 46.8 s at 2^18 `--O2`.
 /// Every one of those pairs is byte-identical, which is the property that matters here; the
 /// numbers are why the backend that produced them is not the default.
-pub fn setup(
-    r1cs_path: &Path,
-    ptau_path: &Path,
-    out_path: &Path,
-    msm: &dyn MsmBackend,
-) -> Result<SetupReport, CeremonyError> {
-    setup_of::<Bn254>(r1cs_path, ptau_path, out_path, msm)
-}
-
-/// [`setup`] on `C`, the curve both the r1cs and the ptau have to be on, holding what
-/// [`Spill::from_env`] allows in RAM.
-pub fn setup_of<C: CeremonyCurve>(
-    r1cs_path: &Path,
-    ptau_path: &Path,
-    out_path: &Path,
-    msm: &C::Msm<'_>,
-) -> Result<SetupReport, CeremonyError> {
-    setup_with::<C>(r1cs_path, ptau_path, out_path, msm, &Spill::from_env())
-}
-
-/// What a setup may leave unchecked. Every check is on by default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SetupOptions {
-    /// Skip the check that every ptau point the key is built from is on the curve and in
-    /// the order-r subgroup, which stops a malformed or malicious ptau from making a key
-    /// whose proofs can be unsound. The check reads every point a second time and is
-    /// most of a second of a 2^21 setup, more on larger circuits, so a ptau that one
-    /// checked run has already accepted makes every later setup on it faster with this
-    /// set. A bad ptau trusted this way gives a bad key and no error. The coordinates are
-    /// still range checked, and the header's three points still checked.
-    pub trust_ptau: bool,
-}
-
-/// [`setup_of`] under `options`.
 pub fn setup_options_of<C: CeremonyCurve>(
     r1cs_path: &Path,
     ptau_path: &Path,
@@ -209,19 +203,50 @@ pub fn setup_options_of<C: CeremonyCurve>(
     msm: &C::Msm<'_>,
     options: &SetupOptions,
 ) -> Result<SetupReport, CeremonyError> {
-    setup_with_options::<C>(
+    let spill = &options.spill;
+    crate::write::staged(out_path, |stage| {
+        let setup = Prepared::<C>::open(r1cs_path, ptau_path, options.trust_ptau)?;
+        let mut file = FileSink::<C>::create(stage)?;
+        setup.run(&mut file, msm, spill, &spill.dir_for(stage))
+    })
+}
+
+/// [`setup_options_of`] on BN254 under the default options.
+#[deprecated(note = "use setup_options_of::<Bn254>(.., &SetupOptions::default())")]
+pub fn setup(
+    r1cs_path: &Path,
+    ptau_path: &Path,
+    out_path: &Path,
+    msm: &dyn MsmBackend,
+) -> Result<SetupReport, CeremonyError> {
+    setup_options_of::<Bn254>(
         r1cs_path,
         ptau_path,
         out_path,
         msm,
-        &Spill::from_env(),
-        options,
+        &SetupOptions::default(),
     )
 }
 
-/// [`setup_of`], with term lists that would not fit `spill`'s limit in RAM kept in a
-/// scratch file beside the output and loaded a signal range at a time instead
-/// ([`SpilledTerms`]). The bytes are the same either way.
+/// [`setup_options_of`] under the default options.
+#[deprecated(note = "use setup_options_of(.., &SetupOptions::default())")]
+pub fn setup_of<C: CeremonyCurve>(
+    r1cs_path: &Path,
+    ptau_path: &Path,
+    out_path: &Path,
+    msm: &C::Msm<'_>,
+) -> Result<SetupReport, CeremonyError> {
+    setup_options_of::<C>(
+        r1cs_path,
+        ptau_path,
+        out_path,
+        msm,
+        &SetupOptions::default(),
+    )
+}
+
+/// [`setup_options_of`] holding what `spill` allows in RAM.
+#[deprecated(note = "use setup_options_of with SetupOptions::spill")]
 pub fn setup_with<C: CeremonyCurve>(
     r1cs_path: &Path,
     ptau_path: &Path,
@@ -229,17 +254,15 @@ pub fn setup_with<C: CeremonyCurve>(
     msm: &C::Msm<'_>,
     spill: &Spill,
 ) -> Result<SetupReport, CeremonyError> {
-    setup_with_options::<C>(
-        r1cs_path,
-        ptau_path,
-        out_path,
-        msm,
-        spill,
-        &SetupOptions::default(),
-    )
+    let options = SetupOptions {
+        trust_ptau: false,
+        spill: spill.clone(),
+    };
+    setup_options_of::<C>(r1cs_path, ptau_path, out_path, msm, &options)
 }
 
-/// [`setup_with`] under `options`.
+/// [`setup_options_of`] holding what `spill` allows in RAM, whatever `options.spill` says.
+#[deprecated(note = "use setup_options_of with SetupOptions::spill")]
 pub fn setup_with_options<C: CeremonyCurve>(
     r1cs_path: &Path,
     ptau_path: &Path,
@@ -248,11 +271,11 @@ pub fn setup_with_options<C: CeremonyCurve>(
     spill: &Spill,
     options: &SetupOptions,
 ) -> Result<SetupReport, CeremonyError> {
-    crate::write::staged(out_path, |stage| {
-        let setup = Prepared::<C>::open(r1cs_path, ptau_path, options.trust_ptau)?;
-        let mut file = FileSink::<C>::create(stage)?;
-        setup.run(&mut file, msm, spill, &spill.dir_for(stage))
-    })
+    let options = SetupOptions {
+        spill: spill.clone(),
+        ..options.clone()
+    };
+    setup_options_of::<C>(r1cs_path, ptau_path, out_path, msm, &options)
 }
 
 /// A setup whose inputs are open and checked, and whose header is known, before any

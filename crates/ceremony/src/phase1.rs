@@ -46,13 +46,13 @@ use crate::spill::{self, Spill};
 use crate::transcript::{
     g1_uncompressed_into, g2_uncompressed_into, get_g2_sp_of, rng_from_beacon_params,
     rng_from_entropy, same_ratio_of, write_ptau_pubkey_of, BeaconIterations, CeremonyRng, Digest,
-    PtauKeyOf, PtauPubKeyOf, Transcript, PARTIAL_HASH_BYTES, PERSONALIZATION_ALPHA,
-    PERSONALIZATION_BETA, PERSONALIZATION_TAU,
+    PtauPubKeyOf, Transcript, PARTIAL_HASH_BYTES, PERSONALIZATION_ALPHA, PERSONALIZATION_BETA,
+    PERSONALIZATION_TAU,
 };
 use crate::write::BinFileWriter;
 use crate::{
-    CeremonyCurve, CeremonyError, ContainerError, ContributionKind, ContributionParams, Group, G1,
-    G2,
+    CeremonyCurve, CeremonyError, ContainerError, ContributionKind, ContributionParams, Group,
+    KeySource, Provenance, G1, G2,
 };
 
 mod first_challenge;
@@ -638,24 +638,26 @@ pub(crate) fn hash_section_u<C: CeremonyCurve, G: Group<C>>(
 fn apply_contribution<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
-    kind: ContributionKind,
-    params: ContributionParams,
-    make_key: impl FnOnce(&Digest) -> PtauKeyOf<C>,
+    provenance: Provenance,
     scale: &C::KeyScale<'_>,
 ) -> Result<Phase1Report, CeremonyError> {
     crate::write::staged(ptau_out, |stage| {
-        apply_contribution_inner::<C>(ptau_in, stage, kind, params, make_key, scale)
+        apply_contribution_inner::<C>(ptau_in, stage, provenance, scale)
     })
 }
 
 fn apply_contribution_inner<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
-    kind: ContributionKind,
-    params: ContributionParams,
-    make_key: impl FnOnce(&Digest) -> PtauKeyOf<C>,
+    provenance: Provenance,
     scale: &C::KeyScale<'_>,
 ) -> Result<Phase1Report, CeremonyError> {
+    let secret = provenance.is_secret();
+    let Provenance {
+        kind,
+        params,
+        mut rng,
+    } = provenance;
     let ptau = PtauOf::<C>::open(ptau_in)?;
     let header = *ptau.header();
     // A truncated file's points are a prefix of the ones the chain hashed, so a
@@ -674,7 +676,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     let power = header.power;
     let n = 1usize << power;
     let last_challenge = ptau.last_challenge()?;
-    let key = make_key(&last_challenge);
+    let key = crate::transcript::create_ptau_key_of::<C>(&mut rng, &last_challenge);
 
     // Section 7 is copied forward verbatim rather than re-encoded. snarkjs rebuilds every
     // record from its parsed form (`writeContributions`), which silently re-truncates a
@@ -690,7 +692,6 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     );
     let prior_records = &prior[4..];
 
-    let secret = kind != ContributionKind::Beacon;
     let plans = [
         SectionPlan {
             id: ptau::S_TAU_G1,
@@ -811,12 +812,28 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     })
 }
 
-/// `powersoftau contribute`: draw tau, alpha and beta from the contributor's entropy,
-/// rescale every point section, and append a record.
+/// `powersoftau contribute` and `powersoftau beacon`: draw tau, alpha and beta from
+/// `source`, rescale every point section, and append a record named `name`.
 ///
 /// The RNG draw order is load-bearing and is `Fr, Fr, Fr, G1, G1, G1`: the three private
 /// scalars in tau/alpha/beta order, then one `g1_s` per key in the same order
-/// (`keypair.js:61-74`).
+/// (`keypair.js:61-74`). [`KeySource::Entropy`] mixes 64 OS-random bytes into its seed
+/// and is deliberately not reproducible; [`KeySource::Rng`] is the hook a run is held
+/// against snarkjs' bytes with. A [`KeySource::Beacon`] is the only part of a ceremony
+/// anyone can reproduce.
+pub fn contribute_source_of<C: CeremonyCurve>(
+    ptau_in: &Path,
+    ptau_out: &Path,
+    name: Option<&str>,
+    source: KeySource<'_>,
+    key: &C::KeyScale<'_>,
+) -> Result<Phase1Report, CeremonyError> {
+    let provenance = source.open(name)?;
+    apply_contribution::<C>(ptau_in, ptau_out, provenance, key)
+}
+
+/// [`contribute_source_of`] on BN254 from the contributor's entropy.
+#[deprecated(note = "use contribute_source_of::<Bn254>(.., KeySource::Entropy(..), ..)")]
 pub fn contribute(
     ptau_in: &Path,
     ptau_out: &Path,
@@ -824,10 +841,11 @@ pub fn contribute(
     entropy: &str,
     key: &dyn KeyScale,
 ) -> Result<Phase1Report, CeremonyError> {
-    contribute_of::<Bn254>(ptau_in, ptau_out, name, entropy, key)
+    contribute_source_of::<Bn254>(ptau_in, ptau_out, name, KeySource::Entropy(entropy), key)
 }
 
-/// [`contribute`] on `C`.
+/// [`contribute_source_of`] from the contributor's entropy.
+#[deprecated(note = "use contribute_source_of(.., KeySource::Entropy(..), ..)")]
 pub fn contribute_of<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
@@ -835,16 +853,11 @@ pub fn contribute_of<C: CeremonyCurve>(
     entropy: &str,
     key: &C::KeyScale<'_>,
 ) -> Result<Phase1Report, CeremonyError> {
-    let params = ContributionParams {
-        name: name.map(str::to_owned),
-        ..Default::default()
-    };
-    contribute_with_of::<C>(ptau_in, ptau_out, params, rng_from_entropy(entropy)?, key)
+    contribute_source_of::<C>(ptau_in, ptau_out, name, KeySource::Entropy(entropy), key)
 }
 
-/// [`contribute`] with the RNG supplied, so a run can be held against snarkjs' bytes.
-/// `powersoftau contribute` mixes 64 OS-random bytes into its seed and is deliberately not
-/// reproducible otherwise; [`crate::transcript::rng_from_entropy_with`] is the hook.
+/// A contribution on BN254 with the RNG supplied and `params` written as given.
+#[deprecated(note = "use contribute_source_of::<Bn254>(.., KeySource::Rng(..), ..)")]
 pub fn contribute_with(
     ptau_in: &Path,
     ptau_out: &Path,
@@ -852,29 +865,25 @@ pub fn contribute_with(
     rng: CeremonyRng,
     key: &dyn KeyScale,
 ) -> Result<Phase1Report, CeremonyError> {
-    contribute_with_of::<Bn254>(ptau_in, ptau_out, params, rng, key)
+    let provenance = Provenance::of(ContributionKind::Contribute, params, rng);
+    apply_contribution::<Bn254>(ptau_in, ptau_out, provenance, key)
 }
 
-/// [`contribute_with`] on `C`.
+/// A contribution with the RNG supplied and `params` written as given. Kept undeprecated
+/// while metal's examples call it.
 pub fn contribute_with_of<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     params: ContributionParams,
-    mut rng: CeremonyRng,
+    rng: CeremonyRng,
     key: &C::KeyScale<'_>,
 ) -> Result<Phase1Report, CeremonyError> {
-    apply_contribution::<C>(
-        ptau_in,
-        ptau_out,
-        ContributionKind::Contribute,
-        params,
-        |challenge| crate::transcript::create_ptau_key_of::<C>(&mut rng, challenge),
-        key,
-    )
+    let provenance = Provenance::of(ContributionKind::Contribute, params, rng);
+    apply_contribution::<C>(ptau_in, ptau_out, provenance, key)
 }
 
-/// `powersoftau beacon`: the same contribution with a key derived from a public beacon,
-/// and the only part of a ceremony anyone can reproduce.
+/// [`contribute_source_of`] on BN254 from a beacon.
+#[deprecated(note = "use contribute_source_of::<Bn254>(.., KeySource::Beacon { .. }, ..)")]
 pub fn beacon(
     ptau_in: &Path,
     ptau_out: &Path,
@@ -883,17 +892,15 @@ pub fn beacon(
     num_iterations_exp: u8,
     key: &dyn KeyScale,
 ) -> Result<Phase1Report, CeremonyError> {
-    beacon_of::<Bn254>(
-        ptau_in,
-        ptau_out,
-        name,
-        beacon_hash,
-        num_iterations_exp,
-        key,
-    )
+    let source = KeySource::Beacon {
+        hash: beacon_hash,
+        exp: num_iterations_exp,
+    };
+    contribute_source_of::<Bn254>(ptau_in, ptau_out, name, source, key)
 }
 
-/// [`beacon`] on `C`.
+/// [`contribute_source_of`] from a beacon.
+#[deprecated(note = "use contribute_source_of(.., KeySource::Beacon { .. }, ..)")]
 pub fn beacon_of<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
@@ -902,25 +909,15 @@ pub fn beacon_of<C: CeremonyCurve>(
     num_iterations_exp: u8,
     key: &C::KeyScale<'_>,
 ) -> Result<Phase1Report, CeremonyError> {
-    let iterations = check_beacon(beacon_hash, num_iterations_exp)?;
-    let params = ContributionParams {
-        name: name.map(str::to_owned),
-        num_iterations_exp: Some(num_iterations_exp),
-        beacon_hash: Some(beacon_hash.to_vec()),
+    let source = KeySource::Beacon {
+        hash: beacon_hash,
+        exp: num_iterations_exp,
     };
-    let mut rng = rng_from_beacon_params(beacon_hash, iterations);
-    apply_contribution::<C>(
-        ptau_in,
-        ptau_out,
-        ContributionKind::Beacon,
-        params,
-        |challenge| crate::transcript::create_ptau_key_of::<C>(&mut rng, challenge),
-        key,
-    )
+    contribute_source_of::<C>(ptau_in, ptau_out, name, source, key)
 }
 
-/// What `powersoftau verify` accepts past snarkjs' own checks.
-#[derive(Clone, Copy, Debug)]
+/// What `powersoftau verify` accepts past snarkjs' own checks, and how much RAM it may hold.
+#[derive(Clone, Debug)]
 pub struct PtauVerifyOptions {
     /// Refuse a chain whose every record is a beacon, which is otherwise a warning on
     /// stderr: tau, alpha and beta are then public, and so is the toxic waste of any key
@@ -932,6 +929,9 @@ pub struct PtauVerifyOptions {
     /// [`BEACON_VERIFY_EXP_MAX`] by default; up to [`BEACON_ITERATIONS_MAX`] means
     /// everything snarkjs accepts.
     pub max_beacon_exp: u8,
+    /// The scalars of a prepared block that do not fit this limit go through a scratch
+    /// file beside the ptau ([`verify_lagrange`]). [`Spill::from_env`] by default.
+    pub spill: Spill,
 }
 
 impl Default for PtauVerifyOptions {
@@ -939,6 +939,7 @@ impl Default for PtauVerifyOptions {
         Self {
             strict: false,
             max_beacon_exp: BEACON_VERIFY_EXP_MAX,
+            spill: Spill::from_env(),
         }
     }
 }
@@ -1402,6 +1403,54 @@ fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
     Ok(sum)
 }
 
+/// [`verify_options_of`] on BN254 under the default options.
+#[deprecated(note = "use verify_options_of::<Bn254>(.., &PtauVerifyOptions::default())")]
+pub fn verify(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
+    verify_options_of::<Bn254>(ptau, &PtauVerifyOptions::default())
+}
+
+/// [`verify_options_of`] under the default options.
+#[deprecated(note = "use verify_options_of(.., &PtauVerifyOptions::default())")]
+pub fn verify_of<C: CeremonyCurve>(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
+    verify_options_of::<C>(ptau, &PtauVerifyOptions::default())
+}
+
+/// [`verify_options_of`], renamed.
+#[deprecated(note = "renamed verify_options_of")]
+pub fn verify_with_of<C: CeremonyCurve>(
+    ptau: &Path,
+    options: &PtauVerifyOptions,
+) -> Result<PtauVerifyReport, CeremonyError> {
+    verify_options_of::<C>(ptau, options)
+}
+
+/// [`verify_options_of`] holding what `spill` allows in RAM.
+#[deprecated(note = "use verify_options_of with PtauVerifyOptions::spill")]
+pub fn verify_spill_of<C: CeremonyCurve>(
+    ptau: &Path,
+    spill: &Spill,
+) -> Result<PtauVerifyReport, CeremonyError> {
+    let options = PtauVerifyOptions {
+        spill: spill.clone(),
+        ..PtauVerifyOptions::default()
+    };
+    verify_options_of::<C>(ptau, &options)
+}
+
+/// [`verify_options_of`] holding what `spill` allows in RAM, whatever `options.spill` says.
+#[deprecated(note = "use verify_options_of with PtauVerifyOptions::spill")]
+pub fn verify_spill_with_of<C: CeremonyCurve>(
+    ptau: &Path,
+    spill: &Spill,
+    options: &PtauVerifyOptions,
+) -> Result<PtauVerifyReport, CeremonyError> {
+    let options = PtauVerifyOptions {
+        spill: spill.clone(),
+        ..options.clone()
+    };
+    verify_options_of::<C>(ptau, &options)
+}
+
 /// `powersoftau verify`: walk the contribution chain, check each key's same-ratio pairs
 /// against the recomputed `g2_sp`, check the stored generators at the head of each
 /// section, and recompute the final next-challenge hash. Every point of sections 2 to 5
@@ -1417,40 +1466,13 @@ fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
 /// the powers, then the earlier records, then the Lagrange sections
 /// (`powersoftau_verify.js:129-285`).
 ///
-/// A chain of beacons alone verifies with a warning on stderr; [`verify_with_of`] takes
-/// the options that refuse it and that move the beacon bound.
-pub fn verify(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
-    verify_of::<Bn254>(ptau)
-}
-
-/// [`verify`] on `C`.
-pub fn verify_of<C: CeremonyCurve>(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
-    verify_spill_of::<C>(ptau, &Spill::from_env())
-}
-
-/// [`verify_of`] under `options`.
-pub fn verify_with_of<C: CeremonyCurve>(
+/// A chain of beacons alone verifies with a warning on stderr; `options` can refuse it
+/// and move the beacon bound.
+pub fn verify_options_of<C: CeremonyCurve>(
     ptau: &Path,
     options: &PtauVerifyOptions,
 ) -> Result<PtauVerifyReport, CeremonyError> {
-    verify_spill_with_of::<C>(ptau, &Spill::from_env(), options)
-}
-
-/// [`verify_of`], holding what `spill` allows in RAM: the scalars of a prepared block that
-/// do not fit go through a scratch file beside `ptau` ([`verify_lagrange`]).
-pub fn verify_spill_of<C: CeremonyCurve>(
-    ptau: &Path,
-    spill: &Spill,
-) -> Result<PtauVerifyReport, CeremonyError> {
-    verify_spill_with_of::<C>(ptau, spill, &PtauVerifyOptions::default())
-}
-
-/// [`verify_spill_of`] under `options`.
-pub fn verify_spill_with_of<C: CeremonyCurve>(
-    ptau: &Path,
-    spill: &Spill,
-    options: &PtauVerifyOptions,
-) -> Result<PtauVerifyReport, CeremonyError> {
+    let spill = &options.spill;
     let file = PtauOf::<C>::open(ptau)?;
     let header = *file.header();
     let first_challenge = first_challenge_hash_of::<C>(header.ceremony_power);
@@ -1848,7 +1870,13 @@ mod tests {
         let raw = dir.join("raw.ptau");
         let prepared = dir.join("prepared.ptau");
         ptau_new(2, &raw).unwrap();
-        crate::prepare::prepare_phase2(&raw, &prepared, &crate::CpuGroupFft).unwrap();
+        crate::prepare::prepare_phase2_options_of::<Bn254>(
+            &raw,
+            &prepared,
+            &crate::CpuGroupFft,
+            &crate::prepare::PrepareOptions::default(),
+        )
+        .unwrap();
         let file = crate::ptau::Ptau::open(&prepared).unwrap();
         for fail_at in [1, 2] {
             for powers in [true, false] {

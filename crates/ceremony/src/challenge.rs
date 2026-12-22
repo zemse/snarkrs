@@ -54,7 +54,9 @@ use crate::transcript::{
     PERSONALIZATION_BETA, PERSONALIZATION_TAU,
 };
 use crate::write::BinFileWriter;
-use crate::{CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, G1, G2};
+use crate::{
+    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, KeySource, G1, G2,
+};
 
 /// The `nextChallenge` a `-nopoints` import stores, since without the points there is
 /// nothing to hash (`powersoftau_import.js:28-29`).
@@ -229,54 +231,65 @@ pub fn response_bytes_of<C: CeremonyCurve>(power: u32) -> u64 {
         + 2 * n * C::SCG1 as u64
 }
 
-/// Contribute to the challenge at `challenge` with the contributor's entropy, writing the
+/// Contribute to the challenge at `challenge` with the key `source` gives, writing the
 /// response to `response`. Backs `snarkjs powersoftau challenge contribute`.
+/// A [`KeySource::Beacon`] is refused: the format records no kind, and snarkjs has no
+/// beacon form of the command. [`KeySource::Rng`] is the hook a run is held against
+/// snarkjs' bytes with.
+pub fn challenge_contribute_source_of<C: CeremonyCurve>(
+    challenge: &Path,
+    response: &Path,
+    source: KeySource<'_>,
+    scale: &C::KeyScale<'_>,
+) -> Result<ChallengeResponse, CeremonyError> {
+    let rng = source.secret_rng("powersoftau challenge contribute")?;
+    crate::write::staged(response, |stage| {
+        challenge_contribute_inner::<C>(challenge, stage, rng, scale)
+    })
+}
+
+/// [`challenge_contribute_source_of`] on BN254 from the contributor's entropy.
+#[deprecated(note = "use challenge_contribute_source_of::<Bn254>(.., KeySource::Entropy(..), ..)")]
 pub fn challenge_contribute(
     challenge: &Path,
     response: &Path,
     entropy: &str,
     scale: &dyn KeyScale,
 ) -> Result<ChallengeResponse, CeremonyError> {
-    challenge_contribute_of::<Bn254>(challenge, response, entropy, scale)
+    challenge_contribute_source_of::<Bn254>(challenge, response, KeySource::Entropy(entropy), scale)
 }
 
-/// [`challenge_contribute`] on `C`, the curve `challenge contribute <curve>` names: a
-/// challenge file has no header to read it from.
+/// [`challenge_contribute_source_of`] from the contributor's entropy.
+#[deprecated(note = "use challenge_contribute_source_of(.., KeySource::Entropy(..), ..)")]
 pub fn challenge_contribute_of<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,
     entropy: &str,
     scale: &C::KeyScale<'_>,
 ) -> Result<ChallengeResponse, CeremonyError> {
-    challenge_contribute_with_of::<C>(
-        challenge,
-        response,
-        transcript::rng_from_entropy(entropy)?,
-        scale,
-    )
+    challenge_contribute_source_of::<C>(challenge, response, KeySource::Entropy(entropy), scale)
 }
 
-/// [`challenge_contribute`] with the RNG supplied, so a run can be held against snarkjs'
-/// bytes. Backs `snarkjs powersoftau challenge contribute`.
+/// [`challenge_contribute_source_of`] on BN254 with the RNG supplied.
+#[deprecated(note = "use challenge_contribute_source_of::<Bn254>(.., KeySource::Rng(..), ..)")]
 pub fn challenge_contribute_with(
     challenge: &Path,
     response: &Path,
     rng: CeremonyRng,
     scale: &dyn KeyScale,
 ) -> Result<ChallengeResponse, CeremonyError> {
-    challenge_contribute_with_of::<Bn254>(challenge, response, rng, scale)
+    challenge_contribute_source_of::<Bn254>(challenge, response, KeySource::Rng(rng), scale)
 }
 
-/// [`challenge_contribute_with`] on `C`.
+/// [`challenge_contribute_source_of`] with the RNG supplied.
+#[deprecated(note = "use challenge_contribute_source_of(.., KeySource::Rng(..), ..)")]
 pub fn challenge_contribute_with_of<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,
     rng: CeremonyRng,
     scale: &C::KeyScale<'_>,
 ) -> Result<ChallengeResponse, CeremonyError> {
-    crate::write::staged(response, |stage| {
-        challenge_contribute_inner::<C>(challenge, stage, rng, scale)
-    })
+    challenge_contribute_source_of::<C>(challenge, response, KeySource::Rng(rng), scale)
 }
 
 fn challenge_contribute_inner<C: CeremonyCurve>(

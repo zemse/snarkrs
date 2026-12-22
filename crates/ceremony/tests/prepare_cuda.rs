@@ -31,9 +31,10 @@ use common::beacon_bytes;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{phase1, prepare, CpuGroupFft, CpuKeyScale};
 use snarkrs_cuda::CudaGroupFft;
-use snarkrs_field::{AffineRepr, G1Affine};
+use snarkrs_field::{AffineRepr, Bn254, G1Affine};
 
 fn tmp_dir(test: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("g16-prepare-cuda-{test}-{}", std::process::id()));
@@ -96,11 +97,23 @@ fn compare(dir: &Path, name: &str, label: &str, ptau: &Path, fft: &CudaGroupFft)
     let gpu = dir.join(format!("{name}.{label}.cuda.ptau"));
 
     let t = Instant::now();
-    prepare::prepare_phase2(ptau, &cpu, &CpuGroupFft).unwrap();
+    prepare::prepare_phase2_options_of::<Bn254>(
+        ptau,
+        &cpu,
+        &CpuGroupFft,
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
     let cpu_s = t.elapsed().as_secs_f64();
 
     let t = Instant::now();
-    prepare::prepare_phase2(ptau, &gpu, fft).unwrap();
+    prepare::prepare_phase2_options_of::<Bn254>(
+        ptau,
+        &gpu,
+        fft,
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
     let gpu_s = t.elapsed().as_secs_f64();
 
     eprintln!(
@@ -119,7 +132,17 @@ fn inputs(dir: &Path) -> Vec<(String, PathBuf)> {
     let fresh = dir.join("new_10.ptau");
     phase1::ptau_new(10, &fresh).unwrap();
     let beaconed = dir.join("beacon_10.ptau");
-    phase1::beacon(&fresh, &beaconed, None, &beacon_bytes(), 10, &CpuKeyScale).unwrap();
+    phase1::contribute_source_of::<Bn254>(
+        &fresh,
+        &beaconed,
+        None,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: 10,
+        },
+        &CpuKeyScale,
+    )
+    .unwrap();
 
     let mut out = vec![
         ("new_10".to_owned(), fresh),

@@ -46,9 +46,15 @@ fn chain<C: CeremonyCurve>(dir: &Path, power: u32) -> (PathBuf, PathBuf) {
         C::cpu_key_scale(),
     )
     .unwrap();
-    phase1::verify_of::<C>(&c1).unwrap();
-    prepare::prepare_phase2_of::<C>(&c1, &prep, C::cpu_group_fft()).unwrap();
-    phase1::verify_of::<C>(&prep).unwrap();
+    phase1::verify_options_of::<C>(&c1, &phase1::PtauVerifyOptions::default()).unwrap();
+    prepare::prepare_phase2_options_of::<C>(
+        &c1,
+        &prep,
+        C::cpu_group_fft(),
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
+    phase1::verify_options_of::<C>(&prep, &phase1::PtauVerifyOptions::default()).unwrap();
     (c1, prep)
 }
 
@@ -101,9 +107,15 @@ fn fix_next_challenge<C: CeremonyCurve>(path: &Path) {
 
 /// The verdict on `path` is a refusal naming the subgroup, whatever the verifier's coins.
 fn refused<C: CeremonyCurve>(path: &Path, spill: &Spill, what: &str) {
-    let err = phase1::verify_spill_of::<C>(path, spill)
-        .expect_err(what)
-        .to_string();
+    let err = phase1::verify_options_of::<C>(
+        path,
+        &phase1::PtauVerifyOptions {
+            spill: spill.clone(),
+            ..phase1::PtauVerifyOptions::default()
+        },
+    )
+    .expect_err(what)
+    .to_string();
     assert!(err.contains("prime-order subgroup"), "{what}: {err}");
 }
 

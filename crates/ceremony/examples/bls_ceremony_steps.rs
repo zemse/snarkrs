@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use snarkrs_ceremony::contribute::{self, Check};
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{phase1, prepare, setup, CeremonyCurve, ContributionParams};
 use snarkrs_field::bls12_381::Bls12_381;
 
@@ -51,40 +52,57 @@ fn main() -> Result<(), Box<dyn Error>> {
             )?;
         }
         "beacon" => {
-            phase1::beacon_of::<C>(
+            phase1::contribute_source_of::<C>(
                 arg(1)?,
                 arg(2)?,
                 Some("bench beacon"),
-                &BEACON,
-                10,
+                KeySource::Beacon {
+                    hash: &BEACON,
+                    exp: 10,
+                },
                 C::cpu_key_scale(),
             )?;
         }
-        "prepare" => prepare::prepare_phase2_of::<C>(arg(1)?, arg(2)?, C::cpu_group_fft())?,
+        "prepare" => prepare::prepare_phase2_options_of::<C>(
+            arg(1)?,
+            arg(2)?,
+            C::cpu_group_fft(),
+            &prepare::PrepareOptions::default(),
+        )?,
         "verify" => {
-            phase1::verify_of::<C>(arg(1)?)?;
+            phase1::verify_options_of::<C>(arg(1)?, &phase1::PtauVerifyOptions::default())?;
         }
         "setup" => {
-            setup::setup_of::<C>(arg(1)?, arg(2)?, arg(3)?, C::cpu_msm().as_ref())?;
+            setup::setup_options_of::<C>(
+                arg(1)?,
+                arg(2)?,
+                arg(3)?,
+                C::cpu_msm().as_ref(),
+                &setup::SetupOptions::default(),
+            )?;
         }
         "zkey-contribute" => {
-            contribute::contribute_with_of::<C>(
+            contribute::contribute_source_of::<C>(
                 arg(1)?,
                 arg(2)?,
                 Some("bench"),
-                rng_from_entropy_with(&os_bytes, "bench zkey entropy"),
+                KeySource::Rng(rng_from_entropy_with(&os_bytes, "bench zkey entropy")),
                 C::cpu_key_scale(),
             )?;
         }
         "zkey-verify" => {
             let msm = C::cpu_msm();
-            contribute::verify_from_r1cs_with_of::<C>(
-                arg(1)?,
+            contribute::verify_options_of::<C>(
+                contribute::ZkeyVerifyFrom::R1cs {
+                    r1cs: arg(1)?,
+                    setup_msm: msm.as_ref(),
+                    trust_ptau: false,
+                },
                 arg(2)?,
                 arg(3)?,
                 msm.as_ref(),
-                msm.as_ref(),
                 Check::Random,
+                &contribute::ZkeyVerifyOptions::default(),
             )?;
         }
         _ => return Err(format!("unknown step {step}").into()),

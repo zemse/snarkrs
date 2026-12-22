@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use snarkrs_ceremony::contribute::{self, Check};
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{
     phase1, prepare, ptau, setup, CeremonyCurve, CeremonyError, ContributionParams, Group, G1, G2,
 };
@@ -63,7 +64,13 @@ fn prepared_ptau<C: CeremonyCurve>(dir: &Path, power: u32) -> PathBuf {
         C::cpu_key_scale(),
     )
     .unwrap();
-    prepare::prepare_phase2_of::<C>(&contributed, &prepared, C::cpu_group_fft()).unwrap();
+    prepare::prepare_phase2_options_of::<C>(
+        &contributed,
+        &prepared,
+        C::cpu_group_fft(),
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
     prepared
 }
 
@@ -138,8 +145,14 @@ fn setup_refuses_a_bls12_381_h_point_outside_the_subgroup() {
     let dir = tmp_dir("bls-h");
     let ptau = prepared_ptau::<Bls12_381>(&dir, 6);
     let msm = Bls12_381::cpu_msm();
-    let good = setup::setup_of::<Bls12_381>(&r1cs, &ptau, &dir.join("good.zkey"), msm.as_ref())
-        .expect("the untouched ptau sets up");
+    let good = setup::setup_options_of::<Bls12_381>(
+        &r1cs,
+        &ptau,
+        &dir.join("good.zkey"),
+        msm.as_ref(),
+        &setup::SetupOptions::default(),
+    )
+    .expect("the untouched ptau sets up");
     let n = good.domain_size;
     let pristine = std::fs::read(&ptau).unwrap();
     let block = section(&ptau, b"ptau", ptau::S_LAGRANGE_TAU_G1);
@@ -150,15 +163,27 @@ fn setup_refuses_a_bls12_381_h_point_outside_the_subgroup() {
         add_at::<Bls12_381, G1>(&mut bytes, block, 2 * n + 2 * j, bls_g1_torsion());
         std::fs::write(&bad, &bytes).unwrap();
         assert_refused(
-            setup::setup_of::<Bls12_381>(&r1cs, &bad, &dir.join("bad.zkey"), msm.as_ref()),
+            setup::setup_options_of::<Bls12_381>(
+                &r1cs,
+                &bad,
+                &dir.join("bad.zkey"),
+                msm.as_ref(),
+                &setup::SetupOptions::default(),
+            ),
             &format!("H point {j} is off the curve or outside the order-r subgroup"),
         );
         // An even element of the block is not read, and is not refused.
         let mut bytes = pristine.clone();
         add_at::<Bls12_381, G1>(&mut bytes, block, 2 * n - 1 + 2 * j, bls_g1_torsion());
         std::fs::write(&bad, &bytes).unwrap();
-        setup::setup_of::<Bls12_381>(&r1cs, &bad, &dir.join("even.zkey"), msm.as_ref())
-            .expect("an element setup does not read was refused");
+        setup::setup_options_of::<Bls12_381>(
+            &r1cs,
+            &bad,
+            &dir.join("even.zkey"),
+            msm.as_ref(),
+            &setup::SetupOptions::default(),
+        )
+        .expect("an element setup does not read was refused");
         assert_eq!(
             std::fs::read(dir.join("even.zkey")).unwrap(),
             std::fs::read(dir.join("good.zkey")).unwrap()
@@ -195,7 +220,13 @@ fn bn254_g2_torsion_is_refused_by_setup_and_by_every_verify() {
     for bytes in [all, one] {
         std::fs::write(&bad, &bytes).unwrap();
         assert_refused(
-            setup::setup_of::<Bn254>(&r1cs, &bad, &dir.join("bad.zkey"), msm.as_ref()),
+            setup::setup_options_of::<Bn254>(
+                &r1cs,
+                &bad,
+                &dir.join("bad.zkey"),
+                msm.as_ref(),
+                &setup::SetupOptions::default(),
+            ),
             "Lagrange point 0 is off the curve or outside the order-r subgroup",
         );
     }
@@ -204,19 +235,45 @@ fn bn254_g2_torsion_is_refused_by_setup_and_by_every_verify() {
     add_at::<Bn254, G2>(&mut bytes, section(&ptau, b"ptau", ptau::S_BETA_G2), 0, t);
     std::fs::write(&bad, &bytes).unwrap();
     assert_refused(
-        setup::setup_of::<Bn254>(&r1cs, &bad, &dir.join("bad.zkey"), msm.as_ref()),
+        setup::setup_options_of::<Bn254>(
+            &r1cs,
+            &bad,
+            &dir.join("bad.zkey"),
+            msm.as_ref(),
+            &setup::SetupOptions::default(),
+        ),
         "point 0 is off the curve or outside the order-r subgroup",
     );
 
     // An init key carrying the point all the same, as another setup would write it.
     let init = dir.join("init.zkey");
-    setup::setup_of::<Bn254>(&r1cs, &ptau, &init, msm.as_ref()).unwrap();
+    setup::setup_options_of::<Bn254>(
+        &r1cs,
+        &ptau,
+        &init,
+        msm.as_ref(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
     let good = dir.join("good.zkey");
-    contribute::contribute_of::<Bn254>(&init, &good, Some("c"), "ent", Bn254::cpu_key_scale())
-        .unwrap();
+    contribute::contribute_source_of::<Bn254>(
+        &init,
+        &good,
+        Some("c"),
+        KeySource::Entropy("ent"),
+        Bn254::cpu_key_scale(),
+    )
+    .unwrap();
     for check in [Check::Exact, Check::Random] {
-        contribute::verify_from_init_with_of::<Bn254>(&init, &ptau, &good, msm.as_ref(), check)
-            .expect("the untouched key verifies");
+        contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::Init(&init),
+            &ptau,
+            &good,
+            msm.as_ref(),
+            check,
+            &contribute::ZkeyVerifyOptions::default(),
+        )
+        .expect("the untouched key verifies");
     }
     let b2 = section(&init, b"zkey", 7);
     let mut bytes = std::fs::read(&init).unwrap();
@@ -227,21 +284,22 @@ fn bn254_g2_torsion_is_refused_by_setup_and_by_every_verify() {
     let bad_init = dir.join("bad-init.zkey");
     std::fs::write(&bad_init, &bytes).unwrap();
     let contributed = dir.join("c1.zkey");
-    contribute::contribute_of::<Bn254>(
+    contribute::contribute_source_of::<Bn254>(
         &bad_init,
         &contributed,
         Some("c"),
-        "ent",
+        KeySource::Entropy("ent"),
         Bn254::cpu_key_scale(),
     )
     .unwrap();
     assert_refused(
-        contribute::verify_from_init_with_of::<Bn254>(
-            &bad_init,
+        contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::Init(&bad_init),
             &ptau,
             &contributed,
             msm.as_ref(),
             Check::Exact,
+            &contribute::ZkeyVerifyOptions::default(),
         ),
         &format!(
             "B2 section does not match: point {first} is off the curve or outside the order-r \
@@ -249,23 +307,28 @@ fn bn254_g2_torsion_is_refused_by_setup_and_by_every_verify() {
         ),
     );
     assert_refused(
-        contribute::verify_from_init_with_of::<Bn254>(
-            &bad_init,
+        contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::Init(&bad_init),
             &ptau,
             &contributed,
             msm.as_ref(),
             Check::Random,
+            &contribute::ZkeyVerifyOptions::default(),
         ),
         "outside the order-r subgroup",
     );
     for check in [Check::Exact, Check::Random] {
-        assert!(contribute::verify_from_r1cs_with_of::<Bn254>(
-            &r1cs,
+        assert!(contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::R1cs {
+                r1cs: &r1cs,
+                setup_msm: msm.as_ref(),
+                trust_ptau: false
+            },
             &ptau,
             &contributed,
             msm.as_ref(),
-            msm.as_ref(),
             check,
+            &contribute::ZkeyVerifyOptions::default()
         )
         .is_err());
     }
@@ -282,7 +345,14 @@ fn bls12_381_init_verify_refuses_an_a_point_outside_the_subgroup() {
     let ptau = prepared_ptau::<Bls12_381>(&dir, 6);
     let msm = Bls12_381::cpu_msm();
     let init = dir.join("init.zkey");
-    setup::setup_of::<Bls12_381>(&r1cs, &ptau, &init, msm.as_ref()).unwrap();
+    setup::setup_options_of::<Bls12_381>(
+        &r1cs,
+        &ptau,
+        &init,
+        msm.as_ref(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
     let a = section(&init, b"zkey", 5);
     let sg1 = Bls12_381::SG1;
     let mut bytes = std::fs::read(&init).unwrap();
@@ -293,21 +363,22 @@ fn bls12_381_init_verify_refuses_an_a_point_outside_the_subgroup() {
     let bad_init = dir.join("bad-init.zkey");
     std::fs::write(&bad_init, &bytes).unwrap();
     let contributed = dir.join("c1.zkey");
-    contribute::contribute_of::<Bls12_381>(
+    contribute::contribute_source_of::<Bls12_381>(
         &bad_init,
         &contributed,
         Some("c"),
-        "ent",
+        KeySource::Entropy("ent"),
         Bls12_381::cpu_key_scale(),
     )
     .unwrap();
     assert_refused(
-        contribute::verify_from_init_with_of::<Bls12_381>(
-            &bad_init,
+        contribute::verify_options_of::<Bls12_381>(
+            contribute::ZkeyVerifyFrom::Init(&bad_init),
             &ptau,
             &contributed,
             msm.as_ref(),
             Check::Exact,
+            &contribute::ZkeyVerifyOptions::default(),
         ),
         &format!(
             "A section does not match: point {first} is off the curve or outside the order-r \
@@ -393,8 +464,22 @@ fn custom_gate_sections_are_reported_and_do_not_change_the_key() {
         .unwrap()
         .uses_custom_gates());
     let msm = Bn254::cpu_msm();
-    setup::setup_of::<Bn254>(&r1cs, &ptau, &dir.join("plain.zkey"), msm.as_ref()).unwrap();
-    setup::setup_of::<Bn254>(&gated, &ptau, &dir.join("gated.zkey"), msm.as_ref()).unwrap();
+    setup::setup_options_of::<Bn254>(
+        &r1cs,
+        &ptau,
+        &dir.join("plain.zkey"),
+        msm.as_ref(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
+    setup::setup_options_of::<Bn254>(
+        &gated,
+        &ptau,
+        &dir.join("gated.zkey"),
+        msm.as_ref(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
         std::fs::read(dir.join("plain.zkey")).unwrap(),
         std::fs::read(dir.join("gated.zkey")).unwrap()
@@ -408,13 +493,23 @@ fn custom_gate_sections_are_reported_and_do_not_change_the_key() {
 /// caller said it was checked.
 #[test]
 fn a_trusted_ptau_sets_up_the_same_key_unchecked() {
-    let trusted = setup::SetupOptions { trust_ptau: true };
+    let trusted = setup::SetupOptions {
+        trust_ptau: true,
+        ..Default::default()
+    };
     if let Some(r1cs) = tiny_mul("artifacts-bls12381") {
         let dir = tmp_dir("trust-bls");
         let ptau = prepared_ptau::<Bls12_381>(&dir, 6);
         let msm = Bls12_381::cpu_msm();
         let (checked, fast) = (dir.join("checked.zkey"), dir.join("trusted.zkey"));
-        setup::setup_of::<Bls12_381>(&r1cs, &ptau, &checked, msm.as_ref()).unwrap();
+        setup::setup_options_of::<Bls12_381>(
+            &r1cs,
+            &ptau,
+            &checked,
+            msm.as_ref(),
+            &setup::SetupOptions::default(),
+        )
+        .unwrap();
         setup::setup_options_of::<Bls12_381>(&r1cs, &ptau, &fast, msm.as_ref(), &trusted).unwrap();
         assert_eq!(
             std::fs::read(&checked).unwrap(),
@@ -429,7 +524,14 @@ fn a_trusted_ptau_sets_up_the_same_key_unchecked() {
     let ptau = prepared_ptau::<Bn254>(&dir, 5);
     let msm = Bn254::cpu_msm();
     let (checked, fast) = (dir.join("checked.zkey"), dir.join("trusted.zkey"));
-    setup::setup_of::<Bn254>(&r1cs, &ptau, &checked, msm.as_ref()).unwrap();
+    setup::setup_options_of::<Bn254>(
+        &r1cs,
+        &ptau,
+        &checked,
+        msm.as_ref(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
     setup::setup_options_of::<Bn254>(&r1cs, &ptau, &fast, msm.as_ref(), &trusted).unwrap();
     assert_eq!(
         std::fs::read(&checked).unwrap(),
@@ -442,7 +544,13 @@ fn a_trusted_ptau_sets_up_the_same_key_unchecked() {
     let bad = dir.join("bad.ptau");
     std::fs::write(&bad, &bytes).unwrap();
     assert_refused(
-        setup::setup_of::<Bn254>(&r1cs, &bad, &dir.join("bad.zkey"), msm.as_ref()),
+        setup::setup_options_of::<Bn254>(
+            &r1cs,
+            &bad,
+            &dir.join("bad.zkey"),
+            msm.as_ref(),
+            &setup::SetupOptions::default(),
+        ),
         "Lagrange point 0 is off the curve or outside the order-r subgroup",
     );
     setup::setup_options_of::<Bn254>(&r1cs, &bad, &dir.join("bad.zkey"), msm.as_ref(), &trusted)

@@ -26,7 +26,9 @@ use snarkrs_ceremony::challenge::{self, NO_HASH};
 use snarkrs_ceremony::phase1;
 use snarkrs_ceremony::ptau::Ptau;
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{ContributionParams, CpuKeyScale};
+use snarkrs_field::Bn254;
 
 const POWER: u32 = 3;
 
@@ -119,7 +121,7 @@ fn fixtures(dir: &Path) -> (PathBuf, PathBuf) {
     let p0 = dir.join("p0.ptau");
     let p1 = dir.join("p1.ptau");
     phase1::ptau_new(POWER, &p0).unwrap();
-    phase1::contribute_with(
+    phase1::contribute_with_of::<Bn254>(
         &p0,
         &p1,
         ContributionParams {
@@ -135,7 +137,8 @@ fn fixtures(dir: &Path) -> (PathBuf, PathBuf) {
 
 /// Both implementations' `powersoftau verify` accept `ptau`, and snarkjs names `names`.
 fn assert_verifies(bin: &str, ptau: &Path, names: &[&str]) {
-    let report = phase1::verify(ptau).unwrap();
+    let report =
+        phase1::verify_options_of::<Bn254>(ptau, &phase1::PtauVerifyOptions::default()).unwrap();
     assert_eq!(
         report.contribution_hashes.len(),
         names.len(),
@@ -185,10 +188,10 @@ fn contribute_and_import_are_byte_identical_to_snarkjs() {
     let c1 = dir.join("c1.challenge");
     challenge::export_challenge(&p1, &c1).unwrap();
     let r1 = dir.join("r1.ours.response");
-    let resp = challenge::challenge_contribute_with(
+    let resp = challenge::challenge_contribute_source_of::<Bn254>(
         &c1,
         &r1,
-        rng_from_entropy_with(&os_bytes(7), "pinned entropy"),
+        KeySource::Rng(rng_from_entropy_with(&os_bytes(7), "pinned entropy")),
         &CpuKeyScale,
     )
     .unwrap();
@@ -270,10 +273,10 @@ await curve.terminate();
     let c2 = dir.join("c2.challenge");
     challenge::export_challenge(&ours, &c2).unwrap();
     let r2 = dir.join("r2.response");
-    challenge::challenge_contribute_with(
+    challenge::challenge_contribute_source_of::<Bn254>(
         &c2,
         &r2,
-        rng_from_entropy_with(&os_bytes(9), "round two"),
+        KeySource::Rng(rng_from_entropy_with(&os_bytes(9), "round two")),
         &CpuKeyScale,
     )
     .unwrap();
@@ -328,7 +331,13 @@ fn responses_cross_import_between_snarkjs_and_ours() {
 
     // We respond, snarkjs imports.
     let r_ours = dir.join("ours.response");
-    challenge::challenge_contribute(&c0, &r_ours, "our entropy", &CpuKeyScale).unwrap();
+    challenge::challenge_contribute_source_of::<Bn254>(
+        &c0,
+        &r_ours,
+        KeySource::Entropy("our entropy"),
+        &CpuKeyScale,
+    )
+    .unwrap();
     let p_theirs = dir.join("imported_by_snarkjs.ptau");
     snarkjs(
         &bin,

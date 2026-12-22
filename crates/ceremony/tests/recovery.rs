@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use snarkrs_ceremony::write::BinFileWriter;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{
-    contribute, phase1, prepare, setup, transcript, CeremonyError, ContributionParams, CpuGroupFft,
-    CpuKeyScale,
+    contribute, phase1, prepare, setup, transcript, CeremonyError, CpuGroupFft, CpuKeyScale,
 };
+use snarkrs_field::Bn254;
 use snarkrs_field::{Fr, G1Affine, G1Projective, G2Affine, G2Projective, PrimeField, Zero};
 use snarkrs_msm::{AccelError, CpuMsm, MsmBackend};
 
@@ -101,15 +102,24 @@ impl Fixture {
         let raw = dir.join("new.ptau");
         let contributed = dir.join("contributed.ptau");
         phase1::ptau_new(9, &raw).unwrap();
-        phase1::contribute_with(
+        phase1::contribute_source_of::<Bn254>(
             &raw,
             &contributed,
-            ContributionParams::default(),
-            transcript::rng_from_entropy_with(&[7; 64], "recovery phase1"),
+            None,
+            KeySource::Rng(transcript::rng_from_entropy_with(
+                &[7; 64],
+                "recovery phase1",
+            )),
             &CpuKeyScale,
         )
         .unwrap();
-        prepare::prepare_phase2(&contributed, &ptau, &CpuGroupFft).unwrap();
+        prepare::prepare_phase2_options_of::<Bn254>(
+            &contributed,
+            &ptau,
+            &CpuGroupFft,
+            &prepare::PrepareOptions::default(),
+        )
+        .unwrap();
         Self { dir, r1cs, ptau }
     }
 }
@@ -164,11 +174,12 @@ fn setup_propagates_g1_and_g2_errors_above_crossover() {
     let fixture = Fixture::new("setup-errors");
     for op in ["msm_g1", "msm_g2"] {
         let msm = FailMsm::new(op, 1);
-        let error = setup::setup(
+        let error = setup::setup_options_of::<Bn254>(
             &fixture.r1cs,
             &fixture.ptau,
             &fixture.dir.join(format!("{op}.zkey")),
             &msm,
+            &setup::SetupOptions::default(),
         )
         .unwrap_err();
         assert_device(error, op);
@@ -182,23 +193,56 @@ fn cpu_setup_matches_reference_and_verifies() {
     let fixture = Fixture::new("reference");
     let cpu = fixture.dir.join("cpu.zkey");
     let reference = fixture.dir.join("reference.zkey");
-    setup::setup(&fixture.r1cs, &fixture.ptau, &cpu, &CpuMsm::new()).unwrap();
-    setup::setup(&fixture.r1cs, &fixture.ptau, &reference, &ReferenceMsm).unwrap();
+    setup::setup_options_of::<Bn254>(
+        &fixture.r1cs,
+        &fixture.ptau,
+        &cpu,
+        &CpuMsm::new(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
+    setup::setup_options_of::<Bn254>(
+        &fixture.r1cs,
+        &fixture.ptau,
+        &reference,
+        &ReferenceMsm,
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
         std::fs::read(&cpu).unwrap(),
         std::fs::read(&reference).unwrap()
     );
     let final_key = fixture.dir.join("final.zkey");
-    contribute::contribute_with(
+    contribute::contribute_source_of::<Bn254>(
         &cpu,
         &final_key,
         None,
-        transcript::rng_from_entropy_with(&[9; 64], "recovery phase2"),
+        KeySource::Rng(transcript::rng_from_entropy_with(
+            &[9; 64],
+            "recovery phase2",
+        )),
         &CpuKeyScale,
     )
     .unwrap();
-    contribute::verify_from_init(&cpu, &fixture.ptau, &final_key, &CpuMsm::new()).unwrap();
-    contribute::verify_from_init(&reference, &fixture.ptau, &final_key, &ReferenceMsm).unwrap();
+    contribute::verify_options_of::<Bn254>(
+        contribute::ZkeyVerifyFrom::Init(&cpu),
+        &fixture.ptau,
+        &final_key,
+        &CpuMsm::new(),
+        contribute::Check::Exact,
+        &contribute::ZkeyVerifyOptions::default(),
+    )
+    .unwrap();
+    contribute::verify_options_of::<Bn254>(
+        contribute::ZkeyVerifyFrom::Init(&reference),
+        &fixture.ptau,
+        &final_key,
+        &ReferenceMsm,
+        contribute::Check::Exact,
+        &contribute::ZkeyVerifyOptions::default(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -206,24 +250,49 @@ fn zkey_verification_propagates_each_of_four_msm_errors() {
     let fixture = Fixture::new("verify-errors");
     let init = fixture.dir.join("init.zkey");
     let final_key = fixture.dir.join("final.zkey");
-    setup::setup(&fixture.r1cs, &fixture.ptau, &init, &CpuMsm::new()).unwrap();
-    contribute::contribute_with(
+    setup::setup_options_of::<Bn254>(
+        &fixture.r1cs,
+        &fixture.ptau,
+        &init,
+        &CpuMsm::new(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
+    contribute::contribute_source_of::<Bn254>(
         &init,
         &final_key,
         None,
-        transcript::rng_from_entropy_with(&[9; 64], "recovery phase2"),
+        KeySource::Rng(transcript::rng_from_entropy_with(
+            &[9; 64],
+            "recovery phase2",
+        )),
         &CpuKeyScale,
     )
     .unwrap();
     for fail_at in 1..=4 {
         let msm = FailMsm::new("msm_g1", fail_at);
-        let error =
-            contribute::verify_from_init(&init, &fixture.ptau, &final_key, &msm).unwrap_err();
+        let error = contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::Init(&init),
+            &fixture.ptau,
+            &final_key,
+            &msm,
+            contribute::Check::Exact,
+            &contribute::ZkeyVerifyOptions::default(),
+        )
+        .unwrap_err();
         assert_device(error, "msm_g1");
         assert_eq!(msm.calls.load(Ordering::Relaxed), fail_at);
     }
     let msm = FailMsm::new("msm_g1", usize::MAX);
-    contribute::verify_from_init(&init, &fixture.ptau, &final_key, &msm).unwrap();
+    contribute::verify_options_of::<Bn254>(
+        contribute::ZkeyVerifyFrom::Init(&init),
+        &fixture.ptau,
+        &final_key,
+        &msm,
+        contribute::Check::Exact,
+        &contribute::ZkeyVerifyOptions::default(),
+    )
+    .unwrap();
     assert_eq!(msm.calls.load(Ordering::Relaxed), 4);
 }
 
@@ -279,7 +348,14 @@ fn setup_late_errors_preserve_absent_and_existing_destinations() {
     for (op, fail_at) in [("msm_g1", 2), ("msm_g2", 1)] {
         assert_preserved(&fixture.dir.join(op), |out| {
             let msm = FailMsm::new(op, fail_at);
-            let result = setup::setup(&fixture.r1cs, &fixture.ptau, out, &msm).map(|_| ());
+            let result = setup::setup_options_of::<Bn254>(
+                &fixture.r1cs,
+                &fixture.ptau,
+                out,
+                &msm,
+                &setup::SetupOptions::default(),
+            )
+            .map(|_| ());
             assert!(msm.calls.load(Ordering::Relaxed) >= fail_at);
             result
         });
@@ -416,7 +492,14 @@ fn setup_ladder_errors_preserve_absent_and_existing_destinations() {
                     op,
                     calls: AtomicUsize::new(0),
                 };
-                let result = setup::setup(&r1cs, &fixture.ptau, out, &device).map(|_| ());
+                let result = setup::setup_options_of::<Bn254>(
+                    &r1cs,
+                    &fixture.ptau,
+                    out,
+                    &device,
+                    &setup::SetupOptions::default(),
+                )
+                .map(|_| ());
                 assert!(device.calls.load(Ordering::Relaxed) >= 1);
                 assert!(
                     matches!(&result, Err(CeremonyError::Accel(AccelError::Device {
@@ -427,11 +510,12 @@ fn setup_ladder_errors_preserve_absent_and_existing_destinations() {
             });
         }
         // The circuit is one the pool alone sets up.
-        setup::setup(
+        setup::setup_options_of::<Bn254>(
             &r1cs,
             &fixture.ptau,
             &fixture.dir.join("cpu"),
             &CpuMsm::new(),
+            &setup::SetupOptions::default(),
         )
         .unwrap();
     });
@@ -496,10 +580,11 @@ impl snarkrs_msm::GroupFft for LateFft {
 fn prepare_late_error_preserves_absent_and_existing_destinations() {
     let fixture = Fixture::new("publication-prepare");
     assert_preserved(&fixture.dir.join("output.ptau"), |out| {
-        prepare::prepare_phase2(
+        prepare::prepare_phase2_options_of::<Bn254>(
             &fixture.dir.join("contributed.ptau"),
             out,
             &LateFft(AtomicUsize::new(0)),
+            &prepare::PrepareOptions::default(),
         )
     });
 }
@@ -513,15 +598,52 @@ fn scale_operation(
     let rng = transcript::rng_from_entropy_with(&[11; 64], "publication");
     let beacon = [1; 32];
     match kind {
-        0 => phase1::contribute_with(input, output, ContributionParams::default(), rng, scale)
+        0 => phase1::contribute_source_of::<Bn254>(input, output, None, KeySource::Rng(rng), scale)
             .map(|_| ()),
-        1 => phase1::beacon(input, output, None, &beacon, 10, scale).map(|_| ()),
-        2 => contribute::contribute_with(input, output, None, rng, scale).map(|_| ()),
-        3 => contribute::beacon(input, output, None, &beacon, 10, scale).map(|_| ()),
-        4 => snarkrs_ceremony::challenge::challenge_contribute_with(input, output, rng, scale)
-            .map(|_| ()),
-        5 => snarkrs_ceremony::bellman::bellman_contribute_with(input, output, rng, scale)
-            .map(|_| ()),
+        1 => phase1::contribute_source_of::<Bn254>(
+            input,
+            output,
+            None,
+            KeySource::Beacon {
+                hash: &beacon,
+                exp: 10,
+            },
+            scale,
+        )
+        .map(|_| ()),
+        2 => contribute::contribute_source_of::<Bn254>(
+            input,
+            output,
+            None,
+            KeySource::Rng(rng),
+            scale,
+        )
+        .map(|_| ()),
+        3 => contribute::contribute_source_of::<Bn254>(
+            input,
+            output,
+            None,
+            KeySource::Beacon {
+                hash: &beacon,
+                exp: 10,
+            },
+            scale,
+        )
+        .map(|_| ()),
+        4 => snarkrs_ceremony::challenge::challenge_contribute_source_of::<Bn254>(
+            input,
+            output,
+            KeySource::Rng(rng),
+            scale,
+        )
+        .map(|_| ()),
+        5 => snarkrs_ceremony::bellman::bellman_contribute_source_of::<Bn254>(
+            input,
+            output,
+            KeySource::Rng(rng),
+            scale,
+        )
+        .map(|_| ()),
         _ => unreachable!(),
     }
 }
@@ -537,7 +659,14 @@ fn scale_inputs(fixture: &Fixture) -> [PathBuf; 6] {
     let init = fixture.dir.join("init.zkey");
     let challenge = fixture.dir.join("challenge");
     let bellman = fixture.dir.join("bellman");
-    setup::setup(&fixture.r1cs, &fixture.ptau, &init, &CpuMsm::new()).unwrap();
+    setup::setup_options_of::<Bn254>(
+        &fixture.r1cs,
+        &fixture.ptau,
+        &init,
+        &CpuMsm::new(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
     snarkrs_ceremony::challenge::export_challenge(&raw, &challenge).unwrap();
     snarkrs_ceremony::bellman::export_bellman(&init, &bellman).unwrap();
     [raw.clone(), raw, init.clone(), init, challenge, bellman]
@@ -599,13 +728,26 @@ fn successful_in_place_operations_match_separate_outputs() {
     }
     let alias = fixture.dir.join("prepare-alias");
     std::fs::copy(fixture.dir.join("contributed.ptau"), &alias).unwrap();
-    prepare::prepare_phase2(&alias, &alias, &CpuGroupFft).unwrap();
+    prepare::prepare_phase2_options_of::<Bn254>(
+        &alias,
+        &alias,
+        &CpuGroupFft,
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
         std::fs::read(&alias).unwrap(),
         std::fs::read(&fixture.ptau).unwrap()
     );
     let expected = fixture.dir.join("setup-expected");
-    setup::setup(&fixture.r1cs, &fixture.ptau, &expected, &CpuMsm::new()).unwrap();
+    setup::setup_options_of::<Bn254>(
+        &fixture.r1cs,
+        &fixture.ptau,
+        &expected,
+        &CpuMsm::new(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
     for source in [&fixture.r1cs, &fixture.ptau] {
         let alias = fixture.dir.join("setup-alias");
         std::fs::copy(source, &alias).unwrap();
@@ -614,7 +756,14 @@ fn successful_in_place_operations_match_separate_outputs() {
         } else {
             (&fixture.r1cs, &alias)
         };
-        setup::setup(r1cs, ptau, &alias, &CpuMsm::new()).unwrap();
+        setup::setup_options_of::<Bn254>(
+            r1cs,
+            ptau,
+            &alias,
+            &CpuMsm::new(),
+            &setup::SetupOptions::default(),
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(&alias).unwrap(),
             std::fs::read(&expected).unwrap()
@@ -706,10 +855,22 @@ fn indirect_in_place_operations_match_separate_outputs_or_preserve_input() {
         .enumerate()
     {
         let before = entries(&fixture.dir);
-        let error = prepare::prepare_phase2(&from, &to, &LateFft(AtomicUsize::new(0))).unwrap_err();
+        let error = prepare::prepare_phase2_options_of::<Bn254>(
+            &from,
+            &to,
+            &LateFft(AtomicUsize::new(0)),
+            &prepare::PrepareOptions::default(),
+        )
+        .unwrap_err();
         assert!(fake_device(&error), "prepare alias {i}: {error}");
         assert_eq!(std::fs::read(&file).unwrap(), original, "prepare alias {i}");
-        prepare::prepare_phase2(&from, &to, &CpuGroupFft).unwrap();
+        prepare::prepare_phase2_options_of::<Bn254>(
+            &from,
+            &to,
+            &CpuGroupFft,
+            &prepare::PrepareOptions::default(),
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), expected, "prepare alias {i}");
         assert_eq!(entries(&fixture.dir), before, "prepare alias {i}");
     }
@@ -775,10 +936,13 @@ fn import_and_export_point_errors_preserve_destinations() {
     let challenge = fixture.dir.join("challenge");
     let response = fixture.dir.join("response");
     snarkrs_ceremony::challenge::export_challenge(&contributed, &challenge).unwrap();
-    snarkrs_ceremony::challenge::challenge_contribute_with(
+    snarkrs_ceremony::challenge::challenge_contribute_source_of::<Bn254>(
         &challenge,
         &response,
-        transcript::rng_from_entropy_with(&[13; 64], "publication response"),
+        KeySource::Rng(transcript::rng_from_entropy_with(
+            &[13; 64],
+            "publication response",
+        )),
         &CpuKeyScale,
     )
     .unwrap();
@@ -801,7 +965,14 @@ fn import_and_export_point_errors_preserve_destinations() {
 
     let init = fixture.dir.join("init.zkey");
     let mpcparams = fixture.dir.join("mpcparams");
-    setup::setup(&fixture.r1cs, &fixture.ptau, &init, &CpuMsm::new()).unwrap();
+    setup::setup_options_of::<Bn254>(
+        &fixture.r1cs,
+        &fixture.ptau,
+        &init,
+        &CpuMsm::new(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
     snarkrs_ceremony::bellman::export_bellman(&init, &mpcparams).unwrap();
     // Six header points, the two-point IC array, then the H count and its first point.
     let h_count = 2 * 64 + 2 * 128 + 64 + 128 + 4 + 2 * 64;
@@ -821,7 +992,14 @@ fn unaccelerated_writers_replace_destinations_without_leftovers() {
     let out = fixture.dir.join("out");
     std::fs::create_dir_all(&out).unwrap();
     let init = fixture.dir.join("init.zkey");
-    setup::setup(&fixture.r1cs, &fixture.ptau, &init, &CpuMsm::new()).unwrap();
+    setup::setup_options_of::<Bn254>(
+        &fixture.r1cs,
+        &fixture.ptau,
+        &init,
+        &CpuMsm::new(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
     let ptau = snarkrs_ceremony::ptau::Ptau::open(&fixture.ptau).unwrap();
     let template = out.join("truncated_").to_str().unwrap().to_owned();
     let mut names: Vec<String> = [
@@ -983,30 +1161,56 @@ fn verify_from_r1cs_leaves_neighbouring_files_alone() {
     let key = dir.join("final.zkey");
     let neighbour = dir.join("final.verify-init.zkey");
     let init = fixture.dir.join("init.zkey");
-    setup::setup(&fixture.r1cs, &fixture.ptau, &init, &CpuMsm::new()).unwrap();
-    contribute::contribute_with(
+    setup::setup_options_of::<Bn254>(
+        &fixture.r1cs,
+        &fixture.ptau,
+        &init,
+        &CpuMsm::new(),
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
+    contribute::contribute_source_of::<Bn254>(
         &init,
         &key,
         None,
-        transcript::rng_from_entropy_with(&[9; 64], "recovery phase2"),
+        KeySource::Rng(transcript::rng_from_entropy_with(
+            &[9; 64],
+            "recovery phase2",
+        )),
         &CpuKeyScale,
     )
     .unwrap();
     std::fs::write(&neighbour, b"user file").unwrap();
     let before = entries(&dir);
-    contribute::verify_from_r1cs(
-        &fixture.r1cs,
+    contribute::verify_options_of::<Bn254>(
+        contribute::ZkeyVerifyFrom::R1cs {
+            r1cs: &fixture.r1cs,
+            setup_msm: &CpuMsm::new(),
+            trust_ptau: false,
+        },
         &fixture.ptau,
         &key,
         &CpuMsm::new(),
-        &CpuMsm::new(),
+        contribute::Check::Exact,
+        &contribute::ZkeyVerifyOptions::default(),
     )
     .unwrap();
     assert_eq!(std::fs::read(&neighbour).unwrap(), b"user file");
     assert_eq!(entries(&dir), before, "scratch key left behind");
     let msm = FailMsm::new("msm_g1", 1);
-    let error =
-        contribute::verify_from_r1cs(&fixture.r1cs, &fixture.ptau, &key, &msm, &msm).unwrap_err();
+    let error = contribute::verify_options_of::<Bn254>(
+        contribute::ZkeyVerifyFrom::R1cs {
+            r1cs: &fixture.r1cs,
+            setup_msm: &msm,
+            trust_ptau: false,
+        },
+        &fixture.ptau,
+        &key,
+        &msm,
+        contribute::Check::Exact,
+        &contribute::ZkeyVerifyOptions::default(),
+    )
+    .unwrap_err();
     assert!(fake_device(&error), "unexpected error: {error}");
     assert_eq!(std::fs::read(&neighbour).unwrap(), b"user file");
     assert_eq!(entries(&dir), before, "scratch key left behind on failure");

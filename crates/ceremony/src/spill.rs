@@ -118,7 +118,7 @@ impl RamPolicy {
 
 /// Where a step may spill and how much it may hold: [`RamPolicy`] and a scratch directory,
 /// the output's own when `dir` is `None`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spill {
     pub policy: RamPolicy,
     pub dir: Option<PathBuf>,

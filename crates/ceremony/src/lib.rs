@@ -311,6 +311,97 @@ impl ContributionParams {
     }
 }
 
+/// Where a contribution's key comes from, for the commands that write one. The record a
+/// file carries stays a [`ContributionParams`], which any third-party file decodes into;
+/// this is the write side, where the source also decides the ladder the key is applied on.
+/// Built once a command, so the RNG's size is left inline.
+#[allow(clippy::large_enum_variant)]
+pub enum KeySource<'a> {
+    /// The contributor's entropy, mixed with 64 OS-random bytes, so two runs with the same
+    /// string draw different keys. Secret.
+    Entropy(&'a str),
+    /// A supplied RNG, so a run can be held against another one or against snarkjs' bytes
+    /// ([`crate::transcript::rng_from_entropy_with`] is the hook). Secret.
+    Rng(transcript::CeremonyRng),
+    /// A public beacon: `2^exp` rounds of SHA-256 over `hash`, raw bytes rather than hex,
+    /// under the bounds snarkjs enforces. Anyone can recompute the key, so it is public.
+    Beacon { hash: &'a [u8], exp: u8 },
+}
+
+/// A [`KeySource`] opened: the record kind and params a contribution writes, and the RNG
+/// its key is drawn from.
+pub(crate) struct Provenance {
+    pub kind: ContributionKind,
+    pub params: ContributionParams,
+    pub rng: transcript::CeremonyRng,
+}
+
+impl KeySource<'_> {
+    /// The provenance of a contribution named `name`, the beacon's bounds checked and its
+    /// rounds run.
+    pub(crate) fn open(self, name: Option<&str>) -> Result<Provenance, CeremonyError> {
+        let name = name.map(str::to_owned);
+        Ok(match self {
+            KeySource::Entropy(entropy) => {
+                Provenance::secret(name, transcript::rng_from_entropy(entropy)?)
+            }
+            KeySource::Rng(rng) => Provenance::secret(name, rng),
+            KeySource::Beacon { hash, exp } => {
+                let iterations = phase1::check_beacon(hash, exp)?;
+                Provenance {
+                    kind: ContributionKind::Beacon,
+                    params: ContributionParams {
+                        name,
+                        num_iterations_exp: Some(exp),
+                        beacon_hash: Some(hash.to_vec()),
+                    },
+                    rng: transcript::rng_from_beacon_params(hash, iterations),
+                }
+            }
+        })
+    }
+
+    /// The RNG of a source that is not a beacon, for the formats that record no kind
+    /// (`challenge contribute`, `zkey bellman contribute`), which `what` names.
+    pub(crate) fn secret_rng(self, what: &str) -> Result<transcript::CeremonyRng, CeremonyError> {
+        match self {
+            KeySource::Beacon { .. } => Err(CeremonyError::BadParams(format!(
+                "{what} has no beacon form"
+            ))),
+            source => Ok(source.open(None)?.rng),
+        }
+    }
+}
+
+impl Provenance {
+    /// A contribution's provenance: kind 0, named `name`, keyed from `rng`.
+    pub(crate) fn secret(name: Option<String>, rng: transcript::CeremonyRng) -> Self {
+        Self::of(
+            ContributionKind::Contribute,
+            ContributionParams {
+                name,
+                ..Default::default()
+            },
+            rng,
+        )
+    }
+
+    /// `kind` and `params` as given, keyed from `rng`.
+    pub(crate) fn of(
+        kind: ContributionKind,
+        params: ContributionParams,
+        rng: transcript::CeremonyRng,
+    ) -> Self {
+        Self { kind, params, rng }
+    }
+
+    /// Whether the key is a secret, and goes on the constant-work ladders. Every source but
+    /// a beacon is.
+    pub(crate) fn is_secret(&self) -> bool {
+        self.kind == ContributionKind::Contribute
+    }
+}
+
 /// zkey section 2, the groth16 header, [`snarkrs_formats::zkey::Header`] on BN254.
 pub type Groth16Header = Groth16HeaderOf<Bn254>;
 
@@ -427,3 +518,51 @@ pub fn floor_log2(n: u64) -> u32 {
 /// Re-exported so the ceremony's own error type can absorb a container failure without
 /// every module importing `snarkrs_formats` for the one name.
 pub type ContainerError = ZkeyError;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every source but a beacon keys a secret, and so the constant-work ladders; the
+    /// record each writes is the one the old per-source functions wrote.
+    #[test]
+    fn key_source_picks_the_ladder() {
+        let rng = || transcript::rng_from_entropy_with(&[7; 64], "x");
+        let entropy = KeySource::Entropy("x").open(Some("n")).unwrap();
+        assert!(entropy.is_secret());
+        assert_eq!(entropy.kind, ContributionKind::Contribute);
+        assert_eq!(entropy.params.name.as_deref(), Some("n"));
+        assert!(entropy.params.beacon_hash.is_none());
+
+        let supplied = KeySource::Rng(rng()).open(None).unwrap();
+        assert!(supplied.is_secret());
+        assert_eq!(supplied.kind, ContributionKind::Contribute);
+        assert!(supplied.params.name.is_none() && supplied.params.num_iterations_exp.is_none());
+
+        let hash = [1u8, 2, 3];
+        let beacon = KeySource::Beacon {
+            hash: &hash,
+            exp: 10,
+        }
+        .open(None)
+        .unwrap();
+        assert!(!beacon.is_secret());
+        assert_eq!(beacon.kind, ContributionKind::Beacon);
+        assert_eq!(beacon.params.num_iterations_exp, Some(10));
+        assert_eq!(beacon.params.beacon_hash.as_deref(), Some(&hash[..]));
+
+        let bounds = KeySource::Beacon {
+            hash: &hash,
+            exp: 9,
+        }
+        .open(None);
+        assert!(matches!(bounds, Err(CeremonyError::BadParams(_))));
+        let bellman = KeySource::Beacon {
+            hash: &hash,
+            exp: 10,
+        }
+        .secret_rng("x");
+        assert!(matches!(bellman, Err(CeremonyError::BadParams(_))));
+        assert!(KeySource::Rng(rng()).secret_rng("x").is_ok());
+    }
+}

@@ -30,6 +30,7 @@ use std::time::Instant;
 use common::{beacon_bytes, BEACON_HEX};
 use snarkrs_ceremony::contribute::{self, Check};
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{phase1, prepare, setup, CeremonyCurve, ContributionParams};
 use snarkrs_field::bls12_381::{g1, Bls12_381, Fr, G1Projective};
 use snarkrs_field::{AffineRepr, CurveGroup, PrimeGroup};
@@ -147,21 +148,25 @@ fn small_ceremony_on_metal_matches_cpu_and_snarkjs() {
         &f("c1.cpu.ptau"),
     );
 
-    phase1::beacon_of::<C>(
+    phase1::contribute_source_of::<C>(
         &f("c1.cpu.ptau"),
         &f("b2.metal.ptau"),
         Some("b"),
-        &beacon_bytes(),
-        10,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: 10,
+        },
         key,
     )
     .unwrap();
-    phase1::beacon_of::<C>(
+    phase1::contribute_source_of::<C>(
         &f("c1.cpu.ptau"),
         &f("b2.cpu.ptau"),
         Some("b"),
-        &beacon_bytes(),
-        10,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: 10,
+        },
         cpu_key,
     )
     .unwrap();
@@ -188,9 +193,20 @@ fn small_ceremony_on_metal_matches_cpu_and_snarkjs() {
         &f("b2.sj.ptau"),
     );
 
-    prepare::prepare_phase2_of::<C>(&f("b2.cpu.ptau"), &f("prep.metal.ptau"), fft).unwrap();
-    prepare::prepare_phase2_of::<C>(&f("b2.cpu.ptau"), &f("prep.cpu.ptau"), C::cpu_group_fft())
-        .unwrap();
+    prepare::prepare_phase2_options_of::<C>(
+        &f("b2.cpu.ptau"),
+        &f("prep.metal.ptau"),
+        fft,
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
+    prepare::prepare_phase2_options_of::<C>(
+        &f("b2.cpu.ptau"),
+        &f("prep.cpu.ptau"),
+        C::cpu_group_fft(),
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
     sj(
         &sjs,
         &[
@@ -214,7 +230,14 @@ fn small_ceremony_on_metal_matches_cpu_and_snarkjs() {
 
     let r1cs = tiny.join("circuit.r1cs");
     let ptau = f("prep.cpu.ptau");
-    setup::setup_of::<C>(&r1cs, &ptau, &f("init.metal.zkey"), msm).unwrap();
+    setup::setup_options_of::<C>(
+        &r1cs,
+        &ptau,
+        &f("init.metal.zkey"),
+        msm,
+        &setup::SetupOptions::default(),
+    )
+    .unwrap();
     sj(
         &sjs,
         &[
@@ -233,20 +256,28 @@ fn small_ceremony_on_metal_matches_cpu_and_snarkjs() {
 
     for (name, k) in [("z1.metal.zkey", key), ("z1.cpu.zkey", cpu_key)] {
         let rng = rng_from_entropy_with(&os_bytes(), "zkey entropy");
-        contribute::contribute_with_of::<C>(&f("init.sj.zkey"), &f(name), Some("m"), rng, k)
-            .unwrap();
+        contribute::contribute_source_of::<C>(
+            &f("init.sj.zkey"),
+            &f(name),
+            Some("m"),
+            KeySource::Rng(rng),
+            k,
+        )
+        .unwrap();
     }
     same(
         "zkey contribute, metal vs cpu",
         &f("z1.metal.zkey"),
         &f("z1.cpu.zkey"),
     );
-    contribute::beacon_of::<C>(
+    contribute::contribute_source_of::<C>(
         &f("z1.cpu.zkey"),
         &f("z2.metal.zkey"),
         Some("b"),
-        &beacon_bytes(),
-        10,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: 10,
+        },
         key,
     )
     .unwrap();
@@ -268,13 +299,17 @@ fn small_ceremony_on_metal_matches_cpu_and_snarkjs() {
         &f("z2.sj.zkey"),
     );
     for check in [Check::Exact, Check::Random] {
-        contribute::verify_from_r1cs_with_of::<C>(
-            &r1cs,
+        contribute::verify_options_of::<C>(
+            contribute::ZkeyVerifyFrom::R1cs {
+                r1cs: &r1cs,
+                setup_msm: msm,
+                trust_ptau: false,
+            },
             &ptau,
             &f("z2.metal.zkey"),
             msm,
-            msm,
             check,
+            &contribute::ZkeyVerifyOptions::default(),
         )
         .unwrap();
     }
@@ -301,10 +336,18 @@ fn setup_on_metal_matches_cpu() {
             dir.join(format!("{name}.cpu.zkey")),
         );
         let t = Instant::now();
-        setup::setup_of::<C>(&r1cs, &ptau, &a, &metal).unwrap();
+        setup::setup_options_of::<C>(&r1cs, &ptau, &a, &metal, &setup::SetupOptions::default())
+            .unwrap();
         let tm = t.elapsed();
         let t = Instant::now();
-        setup::setup_of::<C>(&r1cs, &ptau, &b, cpu.as_ref()).unwrap();
+        setup::setup_options_of::<C>(
+            &r1cs,
+            &ptau,
+            &b,
+            cpu.as_ref(),
+            &setup::SetupOptions::default(),
+        )
+        .unwrap();
         let tc = t.elapsed();
         same(&format!("{name} setup, metal vs cpu"), &a, &b);
         eprintln!("{name}: setup metal {tm:?}, cpu {tc:?}");
@@ -314,26 +357,49 @@ fn setup_on_metal_matches_cpu() {
         );
         let t = Instant::now();
         let rng = rng_from_entropy_with(&os_bytes(), "zkey entropy");
-        contribute::contribute_with_of::<C>(&a, &za, Some("m"), rng, &metal).unwrap();
+        contribute::contribute_source_of::<C>(&a, &za, Some("m"), KeySource::Rng(rng), &metal)
+            .unwrap();
         let tm = t.elapsed();
         let t = Instant::now();
         let rng = rng_from_entropy_with(&os_bytes(), "zkey entropy");
-        contribute::contribute_with_of::<C>(&b, &zb, Some("m"), rng, C::cpu_key_scale()).unwrap();
+        contribute::contribute_source_of::<C>(
+            &b,
+            &zb,
+            Some("m"),
+            KeySource::Rng(rng),
+            C::cpu_key_scale(),
+        )
+        .unwrap();
         let tc = t.elapsed();
         same(&format!("{name} zkey contribute, metal vs cpu"), &za, &zb);
         eprintln!("{name}: zkey contribute metal {tm:?}, cpu {tc:?}");
         let t = Instant::now();
-        contribute::verify_from_r1cs_with_of::<C>(&r1cs, &ptau, &za, &metal, &metal, Check::Random)
-            .unwrap();
+        contribute::verify_options_of::<C>(
+            contribute::ZkeyVerifyFrom::R1cs {
+                r1cs: &r1cs,
+                setup_msm: &metal,
+                trust_ptau: false,
+            },
+            &ptau,
+            &za,
+            &metal,
+            Check::Random,
+            &contribute::ZkeyVerifyOptions::default(),
+        )
+        .unwrap();
         let tm = t.elapsed();
         let t = Instant::now();
-        contribute::verify_from_r1cs_with_of::<C>(
-            &r1cs,
+        contribute::verify_options_of::<C>(
+            contribute::ZkeyVerifyFrom::R1cs {
+                r1cs: &r1cs,
+                setup_msm: cpu.as_ref(),
+                trust_ptau: false,
+            },
             &ptau,
             &za,
             cpu.as_ref(),
-            cpu.as_ref(),
             Check::Random,
+            &contribute::ZkeyVerifyOptions::default(),
         )
         .unwrap();
         eprintln!(

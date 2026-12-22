@@ -53,11 +53,13 @@ use crate::contribute::{
     accumulated_transcript, contribution_hash, MpcParamsOf, ZkeyContributionOf,
 };
 use crate::transcript::{
-    self, create_delta_key_of, g1_from_uncompressed_of, g1_uncompressed_into,
-    g2_from_uncompressed_of, g2_uncompressed_into, CeremonyRng, Digest,
+    create_delta_key_of, g1_from_uncompressed_of, g1_uncompressed_into, g2_from_uncompressed_of,
+    g2_uncompressed_into, CeremonyRng, Digest,
 };
 use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC, S_MPC_PARAMS};
-use crate::{CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Groth16HeaderOf};
+use crate::{
+    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Groth16HeaderOf, KeySource,
+};
 
 /// Points per read or write while streaming a query. A buffering choice only: nothing
 /// hashes these bytes.
@@ -293,50 +295,66 @@ impl<R: Read> Reader<R> {
     }
 }
 
-/// Contribute to the `.mpcparams` at `input` with the contributor's entropy, writing the
+/// Contribute to the `.mpcparams` at `input` with the key `source` gives, writing the
 /// result to `output` and returning the contribution hash. Backs `snarkjs zkey bellman
 /// contribute`.
+/// A [`KeySource::Beacon`] is refused: the format records no kind, and snarkjs has no
+/// beacon form of the command. [`KeySource::Rng`] is the hook a run is held against
+/// snarkjs' bytes with.
+pub fn bellman_contribute_source_of<C: CeremonyCurve>(
+    input: &Path,
+    output: &Path,
+    source: KeySource<'_>,
+    scale: &C::KeyScale<'_>,
+) -> Result<Digest, CeremonyError> {
+    let rng = source.secret_rng("zkey bellman contribute")?;
+    crate::write::staged(output, |stage| {
+        bellman_contribute_inner::<C>(input, stage, rng, scale)
+    })
+}
+
+/// [`bellman_contribute_source_of`] on BN254 from the contributor's entropy.
+#[deprecated(note = "use bellman_contribute_source_of::<Bn254>(.., KeySource::Entropy(..), ..)")]
 pub fn bellman_contribute(
     input: &Path,
     output: &Path,
     entropy: &str,
     scale: &dyn KeyScale,
 ) -> Result<Digest, CeremonyError> {
-    bellman_contribute_of::<Bn254>(input, output, entropy, scale)
+    bellman_contribute_source_of::<Bn254>(input, output, KeySource::Entropy(entropy), scale)
 }
 
-/// [`bellman_contribute`] on `C`, the curve `zkey bellman contribute <curve>` names: an
-/// `.mpcparams` file has no header to read it from.
+/// [`bellman_contribute_source_of`] from the contributor's entropy.
+#[deprecated(note = "use bellman_contribute_source_of(.., KeySource::Entropy(..), ..)")]
 pub fn bellman_contribute_of<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     entropy: &str,
     scale: &C::KeyScale<'_>,
 ) -> Result<Digest, CeremonyError> {
-    bellman_contribute_with_of::<C>(input, output, transcript::rng_from_entropy(entropy)?, scale)
+    bellman_contribute_source_of::<C>(input, output, KeySource::Entropy(entropy), scale)
 }
 
-/// [`bellman_contribute`] with the RNG supplied, so a run can be held against snarkjs'
-/// bytes. Backs `snarkjs zkey bellman contribute`.
+/// [`bellman_contribute_source_of`] on BN254 with the RNG supplied.
+#[deprecated(note = "use bellman_contribute_source_of::<Bn254>(.., KeySource::Rng(..), ..)")]
 pub fn bellman_contribute_with(
     input: &Path,
     output: &Path,
     rng: CeremonyRng,
     scale: &dyn KeyScale,
 ) -> Result<Digest, CeremonyError> {
-    bellman_contribute_with_of::<Bn254>(input, output, rng, scale)
+    bellman_contribute_source_of::<Bn254>(input, output, KeySource::Rng(rng), scale)
 }
 
-/// [`bellman_contribute_with`] on `C`.
+/// [`bellman_contribute_source_of`] with the RNG supplied.
+#[deprecated(note = "use bellman_contribute_source_of(.., KeySource::Rng(..), ..)")]
 pub fn bellman_contribute_with_of<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     rng: CeremonyRng,
     scale: &C::KeyScale<'_>,
 ) -> Result<Digest, CeremonyError> {
-    crate::write::staged(output, |stage| {
-        bellman_contribute_inner::<C>(input, stage, rng, scale)
-    })
+    bellman_contribute_source_of::<C>(input, output, KeySource::Rng(rng), scale)
 }
 
 fn bellman_contribute_inner<C: CeremonyCurve>(

@@ -16,10 +16,10 @@ use std::path::{Path, PathBuf};
 use common::beacon_bytes;
 use snarkrs_ceremony::contribute::{self, Check, ZkeyVerifyOptions};
 use snarkrs_ceremony::phase1::BEACON_VERIFY_EXP_MAX;
-use snarkrs_ceremony::spill::Spill;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{CeremonyError, ContributionKind, CpuKeyScale};
 use snarkrs_field::Bn254;
-use snarkrs_msm::CpuMsm;
+use snarkrs_msm::{CpuMsm, MsmBackend};
 
 const BEACON_EXP: u8 = 10;
 
@@ -56,36 +56,25 @@ fn verify(
     key: &Path,
     options: ZkeyVerifyOptions,
 ) -> [Result<contribute::ZkeyVerifyReport, CeremonyError>; 2] {
-    let msm = CpuMsm::new();
-    let spill = Spill::from_env();
-    [
-        contribute::verify_from_init_options_of::<Bn254>(
-            init,
-            ptau,
-            key,
-            &msm,
-            Check::Exact,
-            &spill,
-            &options,
-        ),
-        contribute::verify_from_r1cs_options_of::<Bn254>(
-            r1cs,
-            ptau,
-            key,
-            &msm,
-            &msm,
-            Check::Exact,
-            &spill,
-            &options,
-        ),
-    ]
+    let msm: &dyn MsmBackend = &CpuMsm::new();
+    let r1cs = contribute::ZkeyVerifyFrom::R1cs {
+        r1cs,
+        setup_msm: msm,
+        trust_ptau: false,
+    };
+    let init = contribute::ZkeyVerifyFrom::Init(init);
+    [init, r1cs].map(|from| {
+        contribute::verify_options_of::<Bn254>(from, ptau, key, msm, Check::Exact, &options)
+    })
 }
 
-const STRICT: ZkeyVerifyOptions = ZkeyVerifyOptions {
-    strict: true,
-    max_beacon_exp: BEACON_VERIFY_EXP_MAX,
-    trust_ptau: false,
-};
+/// [`ZkeyVerifyOptions::strict`] set, everything else at its default.
+fn strict() -> ZkeyVerifyOptions {
+    ZkeyVerifyOptions {
+        strict: true,
+        ..Default::default()
+    }
+}
 
 /// groth16-soundness-2: a key whose phase 2 is a beacon alone has a delta anyone can
 /// recompute, and passed every check. It still verifies by default, as in snarkjs, with a
@@ -98,14 +87,23 @@ fn a_beacon_only_key_is_warned_about_and_refused_under_strict() {
     };
     let dir = tmp_dir("beacon-only");
     let init = dir.join("init.zkey");
-    snarkrs_ceremony::setup::setup(&r1cs, &ptau, &init, &CpuMsm::new()).unwrap();
+    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+        &r1cs,
+        &ptau,
+        &init,
+        &CpuMsm::new(),
+        &snarkrs_ceremony::setup::SetupOptions::default(),
+    )
+    .unwrap();
     let beaconed = dir.join("beacon.zkey");
-    contribute::beacon(
+    contribute::contribute_source_of::<Bn254>(
         &init,
         &beaconed,
         None,
-        &beacon_bytes(),
-        BEACON_EXP,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: BEACON_EXP,
+        },
         &CpuKeyScale,
     )
     .unwrap();
@@ -113,7 +111,7 @@ fn a_beacon_only_key_is_warned_about_and_refused_under_strict() {
         let report = report.expect("a beacon-only key verifies by default");
         assert_eq!(report.contribution_kinds, [ContributionKind::Beacon]);
     }
-    for verdict in verify(&r1cs, &ptau, &init, &beaconed, STRICT) {
+    for verdict in verify(&r1cs, &ptau, &init, &beaconed, strict()) {
         let err = verdict.expect_err("strict accepted a beacon-only key");
         assert!(
             matches!(&err, CeremonyError::Verification(s)
@@ -123,18 +121,27 @@ fn a_beacon_only_key_is_warned_about_and_refused_under_strict() {
     }
 
     let contributed = dir.join("c1.zkey");
-    contribute::contribute(&init, &contributed, None, "zkey audit", &CpuKeyScale).unwrap();
-    let both = dir.join("c1-beacon.zkey");
-    contribute::beacon(
+    contribute::contribute_source_of::<Bn254>(
+        &init,
         &contributed,
-        &both,
         None,
-        &beacon_bytes(),
-        BEACON_EXP,
+        KeySource::Entropy("zkey audit"),
         &CpuKeyScale,
     )
     .unwrap();
-    for options in [ZkeyVerifyOptions::default(), STRICT] {
+    let both = dir.join("c1-beacon.zkey");
+    contribute::contribute_source_of::<Bn254>(
+        &contributed,
+        &both,
+        None,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: BEACON_EXP,
+        },
+        &CpuKeyScale,
+    )
+    .unwrap();
+    for options in [ZkeyVerifyOptions::default(), strict()] {
         for report in verify(&r1cs, &ptau, &init, &both, options) {
             let report = report.expect("a contributed key verifies");
             assert_eq!(
@@ -158,16 +165,32 @@ fn a_beacon_exponent_over_the_verify_bound_is_refused_before_it_runs() {
     };
     let dir = tmp_dir("beacon-cap");
     let init = dir.join("init.zkey");
-    snarkrs_ceremony::setup::setup(&r1cs, &ptau, &init, &CpuMsm::new()).unwrap();
+    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+        &r1cs,
+        &ptau,
+        &init,
+        &CpuMsm::new(),
+        &snarkrs_ceremony::setup::SetupOptions::default(),
+    )
+    .unwrap();
     let contributed = dir.join("c1.zkey");
-    contribute::contribute(&init, &contributed, None, "zkey audit", &CpuKeyScale).unwrap();
+    contribute::contribute_source_of::<Bn254>(
+        &init,
+        &contributed,
+        None,
+        KeySource::Entropy("zkey audit"),
+        &CpuKeyScale,
+    )
+    .unwrap();
     let beaconed = dir.join("beacon.zkey");
-    contribute::beacon(
+    contribute::contribute_source_of::<Bn254>(
         &contributed,
         &beaconed,
         None,
-        &beacon_bytes(),
-        BEACON_EXP,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: BEACON_EXP,
+        },
         &CpuKeyScale,
     )
     .unwrap();
@@ -195,7 +218,7 @@ fn a_beacon_exponent_over_the_verify_bound_is_refused_before_it_runs() {
         bytes[at] = exp;
         std::fs::write(&raised, bytes).unwrap();
         let at = std::time::Instant::now();
-        for options in [ZkeyVerifyOptions::default(), STRICT] {
+        for options in [ZkeyVerifyOptions::default(), strict()] {
             for verdict in verify(&r1cs, &ptau, &init, &raised, options) {
                 let err = verdict.expect_err("a raised beacon exponent was accepted");
                 assert!(
@@ -215,7 +238,7 @@ fn a_beacon_exponent_over_the_verify_bound_is_refused_before_it_runs() {
     let at_bound = |max_beacon_exp| ZkeyVerifyOptions {
         strict: true,
         max_beacon_exp,
-        trust_ptau: false,
+        ..Default::default()
     };
     for report in verify(&r1cs, &ptau, &init, &beaconed, at_bound(BEACON_EXP)) {
         report.unwrap();

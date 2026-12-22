@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use snarkrs_ceremony::{r1cs::R1csOf, setup};
+use snarkrs_ceremony::{r1cs::R1csOf, setup, spill::Spill};
 use snarkrs_cli::curve::{CliCeremony, CliCurve};
 use snarkrs_cli::{json, log, ProveBackend};
 use snarkrs_field::bls12_381::Bls12_381;
@@ -178,7 +178,10 @@ pub(crate) fn run(cmd: Groth16Cmd) -> Result<u8> {
         } => {
             // The r1cs names the curve; a ptau on the other one is refused by name when the
             // setup opens it.
-            let options = setup::SetupOptions { trust_ptau };
+            let options = setup::SetupOptions {
+                trust_ptau,
+                spill: Spill::from_env(),
+            };
             match curve_or_bn254(probe::r1cs_curve(&r1cs)) {
                 CurveId::Bn254 => {
                     groth16_setup::<Bn254>(&r1cs, &ptau, &out, backend, strict, &options)

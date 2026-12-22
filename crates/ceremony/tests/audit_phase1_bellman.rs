@@ -7,6 +7,7 @@ use snarkrs_ceremony::bellman;
 use snarkrs_ceremony::transcript::{
     g1_uncompressed_into, g2_uncompressed_into, rng_from_entropy_with,
 };
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{CeremonyCurve, CpuKeyScale};
 use snarkrs_field::{AffineRepr, Bn254, G1Affine, G2Affine};
 
@@ -55,10 +56,10 @@ fn counts_past_the_end_of_the_file_are_refused_before_allocating() {
     ] {
         let (input, output) = (dir.join(format!("{name}.params")), dir.join("out.params"));
         std::fs::write(&input, mpcparams(&counts, points)).unwrap();
-        let err = bellman::bellman_contribute_with(
+        let err = bellman::bellman_contribute_source_of::<Bn254>(
             &input,
             &output,
-            rng_from_entropy_with(&[3u8; 64], "e"),
+            KeySource::Rng(rng_from_entropy_with(&[3u8; 64], "e")),
             &CpuKeyScale,
         )
         .unwrap_err()

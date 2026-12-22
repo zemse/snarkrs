@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use snarkrs_ceremony::{
-    challenge, phase1, prepare, ptau as ptau_file, ptau_export, CeremonyCurve, CeremonyError,
+    challenge, phase1, prepare, ptau as ptau_file, ptau_export, spill::Spill, CeremonyCurve,
+    CeremonyError, KeySource,
 };
 use snarkrs_cli::curve::CliCeremony;
 use snarkrs_cli::{cli, log, publish, CeremonyKind};
@@ -270,8 +271,8 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
         PtauCmd::Verify { ptau, strict } => {
             let options = strict.ptau();
             let verified = match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => phase1::verify_with_of::<Bn254>(&ptau, &options),
-                CurveId::Bls12_381 => phase1::verify_with_of::<Bls12_381>(&ptau, &options),
+                CurveId::Bn254 => phase1::verify_options_of::<Bn254>(&ptau, &options),
+                CurveId::Bls12_381 => phase1::verify_options_of::<Bls12_381>(&ptau, &options),
             };
             let report = match verified {
                 Ok(r) => r,
@@ -451,8 +452,14 @@ fn ptau_contribute<C: CliCeremony>(
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    let report = phase1::contribute_of::<C>(ptau, out, name, &entropy, key.as_ref())
-        .with_context(|| format!("contributing to {}", ptau.display()))?;
+    let report = phase1::contribute_source_of::<C>(
+        ptau,
+        out,
+        name,
+        KeySource::Entropy(&entropy),
+        key.as_ref(),
+    )
+    .with_context(|| format!("contributing to {}", ptau.display()))?;
     print_phase1(&report, out);
     Ok(())
 }
@@ -466,8 +473,14 @@ fn ptau_beacon<C: CliCeremony>(
     backend: CeremonyBackend,
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
-    let report = phase1::beacon_of::<C>(ptau, out, name, hash, exp, key.as_ref())
-        .with_context(|| format!("beaconing {}", ptau.display()))?;
+    let report = phase1::contribute_source_of::<C>(
+        ptau,
+        out,
+        name,
+        KeySource::Beacon { hash, exp },
+        key.as_ref(),
+    )
+    .with_context(|| format!("beaconing {}", ptau.display()))?;
     print_phase1(&report, out);
     Ok(())
 }
@@ -475,7 +488,10 @@ fn ptau_beacon<C: CliCeremony>(
 /// `powersoftau prepare phase2` on `C`.
 fn prepare_phase2<C: CliCeremony>(ptau: &Path, out: &Path, backend: CeremonyKind) -> Result<()> {
     let fft = C::group_fft(backend)?;
-    prepare::prepare_phase2_of::<C>(ptau, out, fft.as_ref())
+    let options = prepare::PrepareOptions {
+        spill: Spill::from_env(),
+    };
+    prepare::prepare_phase2_options_of::<C>(ptau, out, fft.as_ref(), &options)
         .with_context(|| format!("preparing {}", ptau.display()))
 }
 
@@ -504,8 +520,13 @@ fn challenge_contribute<C: CliCeremony>(
 ) -> Result<challenge::ChallengeResponse> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    challenge::challenge_contribute_of::<C>(Path::new(challenge), response, &entropy, key.as_ref())
-        .with_context(|| format!("contributing to {challenge}"))
+    challenge::challenge_contribute_source_of::<C>(
+        Path::new(challenge),
+        response,
+        KeySource::Entropy(&entropy),
+        key.as_ref(),
+    )
+    .with_context(|| format!("contributing to {challenge}"))
 }
 
 /// `powersoftau truncate` on `C`.

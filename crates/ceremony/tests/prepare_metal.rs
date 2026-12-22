@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use snarkrs_ceremony::spill::{RamPolicy, Spill};
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{phase1, prepare, CpuGroupFft, CpuKeyScale};
 use snarkrs_field::{AffineRepr, Bn254, G1Affine};
 use snarkrs_metal::MetalGroupFft;
@@ -120,11 +121,23 @@ fn compare(dir: &Path, name: &str, label: &str, ptau: &Path, fft: &MetalGroupFft
     let gpu = dir.join(format!("{name}.{label}.metal.ptau"));
 
     let t = Instant::now();
-    prepare::prepare_phase2(ptau, &cpu, &CpuGroupFft).unwrap();
+    prepare::prepare_phase2_options_of::<Bn254>(
+        ptau,
+        &cpu,
+        &CpuGroupFft,
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
     let cpu_s = t.elapsed().as_secs_f64();
 
     let t = Instant::now();
-    prepare::prepare_phase2(ptau, &gpu, fft).unwrap();
+    prepare::prepare_phase2_options_of::<Bn254>(
+        ptau,
+        &gpu,
+        fft,
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
     let gpu_s = t.elapsed().as_secs_f64();
 
     eprintln!(
@@ -148,7 +161,17 @@ fn inputs(dir: &Path) -> Vec<(String, PathBuf)> {
     let fresh = dir.join("new_10.ptau");
     phase1::ptau_new(10, &fresh).unwrap();
     let beaconed = dir.join("beacon_10.ptau");
-    phase1::beacon(&fresh, &beaconed, None, &beacon_bytes(), 10, &CpuKeyScale).unwrap();
+    phase1::contribute_source_of::<Bn254>(
+        &fresh,
+        &beaconed,
+        None,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: 10,
+        },
+        &CpuKeyScale,
+    )
+    .unwrap();
 
     let mut out = vec![
         ("new_10".to_owned(), fresh),
@@ -213,12 +236,26 @@ fn a_spilled_prepare_on_the_device_is_the_cpus_bytes() {
     let (_, ptau) = inputs(&dir).swap_remove(1);
     let cpu = dir.join("cpu.ptau");
     let gpu = dir.join("spilled.metal.ptau");
-    prepare::prepare_phase2(&ptau, &cpu, &CpuGroupFft).unwrap();
+    prepare::prepare_phase2_options_of::<Bn254>(
+        &ptau,
+        &cpu,
+        &CpuGroupFft,
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
     let spill = Spill {
         policy: RamPolicy::Limit(64 << 10),
         dir: None,
     };
-    prepare::prepare_phase2_with::<Bn254>(&ptau, &gpu, &fft, &spill).unwrap();
+    prepare::prepare_phase2_options_of::<Bn254>(
+        &ptau,
+        &gpu,
+        &fft,
+        &prepare::PrepareOptions {
+            spill: spill.clone(),
+        },
+    )
+    .unwrap();
     assert_same_bytes("spilled prepare on metal", &cpu, &gpu);
 }
 
@@ -316,7 +353,13 @@ fn snarkjs_verifies_a_metal_prepared_ptau() {
     }
     let dir = tmp_dir("snarkjs");
     let out = dir.join("local_13.metal.ptau");
-    prepare::prepare_phase2(&ptau, &out, &fft).unwrap();
+    prepare::prepare_phase2_options_of::<Bn254>(
+        &ptau,
+        &out,
+        &fft,
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
 
     let res = resources::snarkjs_at(&bin)
         .args(["powersoftau", "verify", out.to_str().unwrap()])

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Subcommand};
 use snarkrs_ceremony::{
-    bellman, contribute as zkey_mpc, phase1, setup, solidity, spill::Spill, vkey, CeremonyCurve,
-    CeremonyError, ContributionKind,
+    bellman, contribute as zkey_mpc, phase1, setup, solidity, vkey, CeremonyCurve, CeremonyError,
+    ContributionKind, KeySource,
 };
 use snarkrs_cli::curve::CliCeremony;
 use snarkrs_cli::{cli, log, publish};
@@ -369,17 +369,7 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
             // points, and those compare equal, so `--backend cpu`, the default, is the
             // check that shares nothing with a GPU-built key.
             let method = cmd.check().method()?;
-            let options = zkey_mpc::ZkeyVerifyOptions {
-                trust_ptau: matches!(
-                    cmd,
-                    ZkeyVerifyCmd::R1cs {
-                        trust_ptau: true,
-                        ..
-                    }
-                ),
-                ..cmd.strict().zkey()
-            };
-            let spill = Spill::from_env();
+            let options = cmd.strict().zkey();
             // The final key names the curve; an r1cs, init key or ptau on the other one is
             // refused by name when the check opens it.
             let curve = match &cmd {
@@ -388,8 +378,8 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
                 }
             };
             let (report, zkey) = match curve {
-                CurveId::Bn254 => zkey_verify::<Bn254>(&cmd, method, &spill, &options),
-                CurveId::Bls12_381 => zkey_verify::<Bls12_381>(&cmd, method, &spill, &options),
+                CurveId::Bn254 => zkey_verify::<Bn254>(&cmd, method, &options),
+                CurveId::Bls12_381 => zkey_verify::<Bls12_381>(&cmd, method, &options),
             }?;
             let report = match report {
                 Ok(r) => r,
@@ -659,8 +649,14 @@ fn zkey_contribute<C: CliCeremony>(
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    let report = zkey_mpc::contribute_of::<C>(zkey, out, name, &entropy, key.as_ref())
-        .with_context(|| format!("contributing to {}", zkey.display()))?;
+    let report = zkey_mpc::contribute_source_of::<C>(
+        zkey,
+        out,
+        name,
+        KeySource::Entropy(&entropy),
+        key.as_ref(),
+    )
+    .with_context(|| format!("contributing to {}", zkey.display()))?;
     print_zkey_contribution(report.index, &report.hash, out);
     Ok(())
 }
@@ -674,8 +670,14 @@ fn zkey_beacon<C: CliCeremony>(
     backend: CeremonyBackend,
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
-    let report = zkey_mpc::beacon_of::<C>(zkey, out, name, hash, exp, key.as_ref())
-        .with_context(|| format!("beaconing {}", zkey.display()))?;
+    let report = zkey_mpc::contribute_source_of::<C>(
+        zkey,
+        out,
+        name,
+        KeySource::Beacon { hash, exp },
+        key.as_ref(),
+    )
+    .with_context(|| format!("beaconing {}", zkey.display()))?;
     print_zkey_contribution(report.index, &report.hash, out);
     Ok(())
 }
@@ -694,7 +696,6 @@ fn print_zkey_contribution(index: usize, hash: &snarkrs_ceremony::transcript::Di
 fn zkey_verify<'a, C: CliCeremony>(
     cmd: &'a ZkeyVerifyCmd,
     method: zkey_mpc::Check,
-    spill: &Spill,
     options: &zkey_mpc::ZkeyVerifyOptions,
 ) -> Result<(
     Result<zkey_mpc::ZkeyVerifyReport, CeremonyError>,
@@ -707,37 +708,27 @@ fn zkey_verify<'a, C: CliCeremony>(
             ptau,
             zkey,
             backend,
+            trust_ptau,
             ..
         } => {
             let setup = C::msm(backend.backend)?;
-            Ok((
-                zkey_mpc::verify_from_r1cs_options_of::<C>(
-                    r1cs,
-                    ptau,
-                    zkey,
-                    setup.as_ref(),
-                    check.as_ref(),
-                    method,
-                    spill,
-                    options,
-                ),
-                zkey,
-            ))
+            let from = zkey_mpc::ZkeyVerifyFrom::R1cs {
+                r1cs,
+                setup_msm: setup.as_ref(),
+                trust_ptau: *trust_ptau,
+            };
+            let report =
+                zkey_mpc::verify_options_of::<C>(from, ptau, zkey, check.as_ref(), method, options);
+            Ok((report, zkey))
         }
         ZkeyVerifyCmd::Init {
             init, ptau, zkey, ..
-        } => Ok((
-            zkey_mpc::verify_from_init_options_of::<C>(
-                init,
-                ptau,
-                zkey,
-                check.as_ref(),
-                method,
-                spill,
-                options,
-            ),
-            zkey,
-        )),
+        } => {
+            let from = zkey_mpc::ZkeyVerifyFrom::Init(init);
+            let report =
+                zkey_mpc::verify_options_of::<C>(from, ptau, zkey, check.as_ref(), method, options);
+            Ok((report, zkey))
+        }
     }
 }
 
@@ -750,8 +741,13 @@ fn bellman_contribute<C: CliCeremony>(
 ) -> Result<snarkrs_ceremony::transcript::Digest> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    bellman::bellman_contribute_of::<C>(input, output, &entropy, key.as_ref())
-        .with_context(|| format!("contributing to {}", input.display()))
+    bellman::bellman_contribute_source_of::<C>(
+        input,
+        output,
+        KeySource::Entropy(&entropy),
+        key.as_ref(),
+    )
+    .with_context(|| format!("contributing to {}", input.display()))
 }
 
 /// The `--check random` tip after an exact r1cs check whose composing of A, B1 and B2 took

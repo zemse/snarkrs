@@ -912,36 +912,69 @@ pub fn prepared_element_count(section: u32, power: u32) -> Option<usize> {
     ptau::expected_section_elements(section, power).map(|n| n as usize)
 }
 
-/// Run the whole command: read sections 2 to 5, write 12 to 15, and copy everything else
-/// through. The output declares 11 sections.
+/// How much RAM `prepare phase2` may hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrepareOptions {
+    /// A block that would not fit this limit in RAM is transformed through a scratch file
+    /// instead ([`crate::spill`]). The bytes are the same either way.
+    /// [`Spill::from_env`] by default.
+    pub spill: Spill,
+}
+
+impl Default for PrepareOptions {
+    fn default() -> Self {
+        Self {
+            spill: Spill::from_env(),
+        }
+    }
+}
+
+/// Run the whole command on `C` under `options`: read sections 2 to 5, write 12 to 15, and
+/// copy everything else through. The output declares 11 sections.
+pub fn prepare_phase2_options_of<C: CeremonyCurve>(
+    ptau_in: &Path,
+    ptau_out: &Path,
+    fft: &C::GroupFft<'_>,
+    options: &PrepareOptions,
+) -> Result<(), CeremonyError> {
+    crate::write::staged(ptau_out, |stage| {
+        prepare_phase2_inner::<C>(ptau_in, stage, fft, &options.spill)
+    })
+}
+
+/// [`prepare_phase2_options_of`] on BN254 under the default options.
+#[deprecated(note = "use prepare_phase2_options_of::<Bn254>(.., &PrepareOptions::default())")]
 pub fn prepare_phase2(
     ptau_in: &Path,
     ptau_out: &Path,
     fft: &dyn GroupFft,
 ) -> Result<(), CeremonyError> {
-    prepare_phase2_of::<snarkrs_field::Bn254>(ptau_in, ptau_out, fft)
+    let options = PrepareOptions::default();
+    prepare_phase2_options_of::<snarkrs_field::Bn254>(ptau_in, ptau_out, fft, &options)
 }
 
-/// [`prepare_phase2`] on `C`, holding what [`Spill::from_env`] allows in RAM.
+/// [`prepare_phase2_options_of`] under the default options.
+#[deprecated(note = "use prepare_phase2_options_of(.., &PrepareOptions::default())")]
 pub fn prepare_phase2_of<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     fft: &C::GroupFft<'_>,
 ) -> Result<(), CeremonyError> {
-    prepare_phase2_with::<C>(ptau_in, ptau_out, fft, &Spill::from_env())
+    prepare_phase2_options_of::<C>(ptau_in, ptau_out, fft, &PrepareOptions::default())
 }
 
-/// [`prepare_phase2_of`], a block that would not fit `spill`'s limit in RAM transformed
-/// through a scratch file instead ([`crate::spill`]). The bytes are the same either way.
+/// [`prepare_phase2_options_of`] holding what `spill` allows in RAM.
+#[deprecated(note = "use prepare_phase2_options_of with PrepareOptions::spill")]
 pub fn prepare_phase2_with<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     fft: &C::GroupFft<'_>,
     spill: &Spill,
 ) -> Result<(), CeremonyError> {
-    crate::write::staged(ptau_out, |stage| {
-        prepare_phase2_inner::<C>(ptau_in, stage, fft, spill)
-    })
+    let options = PrepareOptions {
+        spill: spill.clone(),
+    };
+    prepare_phase2_options_of::<C>(ptau_in, ptau_out, fft, &options)
 }
 
 fn prepare_phase2_inner<C: CeremonyCurve>(

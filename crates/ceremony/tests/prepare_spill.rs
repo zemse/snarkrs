@@ -15,8 +15,9 @@ use common::beacon_bytes;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
-use snarkrs_ceremony::prepare::prepare_phase2_with;
+use snarkrs_ceremony::prepare::{prepare_phase2_options_of, PrepareOptions};
 use snarkrs_ceremony::spill::{RamPolicy, Spill};
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{phase1, CeremonyCurve, CpuGroupFft, CpuKeyScale};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::Bn254;
@@ -77,18 +78,28 @@ fn bn254_spilled_prepare_is_snarkjs_byte_for_byte() {
         let fresh = dir.join(format!("new_{power}.ptau"));
         let input = dir.join(format!("in_{power}.ptau"));
         phase1::ptau_new(power, &fresh).unwrap();
-        phase1::beacon(
+        phase1::contribute_source_of::<Bn254>(
             &fresh,
             &input,
             Some("final beacon"),
-            &beacon_bytes(),
-            12,
+            KeySource::Beacon {
+                hash: &beacon_bytes(),
+                exp: 12,
+            },
             &CpuKeyScale,
         )
         .unwrap();
         for kib in [16u64, 64, 256, 1024] {
             let out = dir.join(format!("prepared_{power}_{kib}.ptau"));
-            prepare_phase2_with::<Bn254>(&input, &out, &CpuGroupFft, &limit(kib << 10)).unwrap();
+            prepare_phase2_options_of::<Bn254>(
+                &input,
+                &out,
+                &CpuGroupFft,
+                &PrepareOptions {
+                    spill: limit(kib << 10),
+                },
+            )
+            .unwrap();
             assert_eq!(digest_of(&out), want, "power {power}, limit {kib} KiB");
         }
     }
@@ -106,21 +117,39 @@ fn bls12_381_spilled_prepare_is_the_in_ram_bytes() {
         let fresh = dir.join(format!("new_{power}.ptau"));
         let input = dir.join(format!("in_{power}.ptau"));
         phase1::ptau_new_of::<C>(power, &fresh).unwrap();
-        phase1::beacon_of::<C>(
+        phase1::contribute_source_of::<C>(
             &fresh,
             &input,
             Some("final beacon"),
-            &beacon_bytes(),
-            10,
+            KeySource::Beacon {
+                hash: &beacon_bytes(),
+                exp: 10,
+            },
             C::cpu_key_scale(),
         )
         .unwrap();
         let ram = dir.join(format!("ram_{power}.ptau"));
-        prepare_phase2_with::<C>(&input, &ram, C::cpu_group_fft(), &Spill::off()).unwrap();
+        prepare_phase2_options_of::<C>(
+            &input,
+            &ram,
+            C::cpu_group_fft(),
+            &PrepareOptions {
+                spill: Spill::off(),
+            },
+        )
+        .unwrap();
         let want = digest_of(&ram);
         for kib in [16u64, 32, 256] {
             let out = dir.join(format!("spilled_{power}_{kib}.ptau"));
-            prepare_phase2_with::<C>(&input, &out, C::cpu_group_fft(), &limit(kib << 10)).unwrap();
+            prepare_phase2_options_of::<C>(
+                &input,
+                &out,
+                C::cpu_group_fft(),
+                &PrepareOptions {
+                    spill: limit(kib << 10),
+                },
+            )
+            .unwrap();
             assert_eq!(digest_of(&out), want, "power {power}, limit {kib} KiB");
         }
     }
@@ -136,9 +165,25 @@ fn a_limit_too_small_to_split_is_an_error() {
     let fresh = dir.join("new.ptau");
     let input = dir.join("in.ptau");
     phase1::ptau_new(8, &fresh).unwrap();
-    phase1::beacon(&fresh, &input, None, &beacon_bytes(), 10, &CpuKeyScale).unwrap();
+    phase1::contribute_source_of::<Bn254>(
+        &fresh,
+        &input,
+        None,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: 10,
+        },
+        &CpuKeyScale,
+    )
+    .unwrap();
     let out = dir.join("out.ptau");
-    let err = prepare_phase2_with::<Bn254>(&input, &out, &CpuGroupFft, &limit(64)).unwrap_err();
+    let err = prepare_phase2_options_of::<Bn254>(
+        &input,
+        &out,
+        &CpuGroupFft,
+        &PrepareOptions { spill: limit(64) },
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("cannot be split"), "{err}");
     assert!(!out.exists());
     assert_no_scratch(&dir);
@@ -154,17 +199,34 @@ fn spilled_verify_of_a_prepared_file_is_the_in_ram_verdict() {
     fn case<C: CeremonyCurve>(dir: &Path, power: u32) {
         let f = |name: &str| dir.join(format!("{}_{power}_{name}.ptau", C::SG1));
         phase1::ptau_new_of::<C>(power, &f("new")).unwrap();
-        phase1::beacon_of::<C>(
+        phase1::contribute_source_of::<C>(
             &f("new"),
             &f("in"),
             Some("final beacon"),
-            &beacon_bytes(),
-            10,
+            KeySource::Beacon {
+                hash: &beacon_bytes(),
+                exp: 10,
+            },
             C::cpu_key_scale(),
         )
         .unwrap();
-        prepare_phase2_with::<C>(&f("in"), &f("good"), C::cpu_group_fft(), &Spill::off()).unwrap();
-        let want = phase1::verify_spill_of::<C>(&f("good"), &Spill::off()).unwrap();
+        prepare_phase2_options_of::<C>(
+            &f("in"),
+            &f("good"),
+            C::cpu_group_fft(),
+            &PrepareOptions {
+                spill: Spill::off(),
+            },
+        )
+        .unwrap();
+        let want = phase1::verify_options_of::<C>(
+            &f("good"),
+            &phase1::PtauVerifyOptions {
+                spill: Spill::off(),
+                ..phase1::PtauVerifyOptions::default()
+            },
+        )
+        .unwrap();
         assert!(want.prepared);
 
         // Sections 12 to 15 hold their blocks back to back, block `p` from element
@@ -187,17 +249,36 @@ fn spilled_verify_of_a_prepared_file_is_the_in_ram_verdict() {
 
         for kib in [0u64, 1, 16] {
             let spill = limit(kib << 10);
-            let got = phase1::verify_spill_of::<C>(&f("good"), &spill).unwrap();
+            let got = phase1::verify_options_of::<C>(
+                &f("good"),
+                &phase1::PtauVerifyOptions {
+                    spill: spill.clone(),
+                    ..phase1::PtauVerifyOptions::default()
+                },
+            )
+            .unwrap();
             assert_eq!(got.contribution_hashes, want.contribution_hashes);
             assert_eq!(got.next_challenge_checked, want.next_challenge_checked);
             for (id, changed) in &bad {
                 std::fs::write(f("bad"), changed).unwrap();
-                let ram = phase1::verify_spill_of::<C>(&f("bad"), &Spill::off())
-                    .expect_err("a changed Lagrange block")
-                    .to_string();
-                let spilled = phase1::verify_spill_of::<C>(&f("bad"), &spill)
-                    .expect_err("a changed Lagrange block")
-                    .to_string();
+                let ram = phase1::verify_options_of::<C>(
+                    &f("bad"),
+                    &phase1::PtauVerifyOptions {
+                        spill: Spill::off(),
+                        ..phase1::PtauVerifyOptions::default()
+                    },
+                )
+                .expect_err("a changed Lagrange block")
+                .to_string();
+                let spilled = phase1::verify_options_of::<C>(
+                    &f("bad"),
+                    &phase1::PtauVerifyOptions {
+                        spill: spill.clone(),
+                        ..phase1::PtauVerifyOptions::default()
+                    },
+                )
+                .expect_err("a changed Lagrange block")
+                .to_string();
                 let block = format!("section {id} does not match the powers of tau at 2^");
                 assert!(ram.contains(&block), "{ram}");
                 assert_eq!(spilled, ram, "section {id}, limit {kib} KiB");

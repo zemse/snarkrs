@@ -12,7 +12,9 @@ use std::time::Duration;
 use snarkrs_ceremony::phase1::{self, PtauVerifyOptions, BEACON_VERIFY_EXP_MAX};
 use snarkrs_ceremony::spill::Spill;
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{ContributionKind, ContributionParams, CpuKeyScale};
+use snarkrs_field::Bn254;
 
 fn tmp_dir(test: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -25,7 +27,7 @@ fn tmp_dir(test: &str) -> PathBuf {
 }
 
 fn contribute(from: &Path, to: &Path) {
-    phase1::contribute_with(
+    phase1::contribute_with_of::<Bn254>(
         from,
         to,
         ContributionParams {
@@ -39,7 +41,17 @@ fn contribute(from: &Path, to: &Path) {
 }
 
 fn beacon(from: &Path, to: &Path) {
-    phase1::beacon(from, to, None, &beacon_bytes(), 10, &CpuKeyScale).unwrap();
+    phase1::contribute_source_of::<Bn254>(
+        from,
+        to,
+        None,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: 10,
+        },
+        &CpuKeyScale,
+    )
+    .unwrap();
 }
 
 /// Verify `path` on a thread of its own, or panic if it takes longer than a minute: a
@@ -48,8 +60,11 @@ fn verify(path: &Path, options: PtauVerifyOptions) -> Result<phase1::PtauVerifyR
     let (tx, rx) = mpsc::channel();
     let path = path.to_owned();
     std::thread::spawn(move || {
-        let r =
-            phase1::verify_spill_with_of::<snarkrs_field::Bn254>(&path, &Spill::off(), &options);
+        let options = PtauVerifyOptions {
+            spill: Spill::off(),
+            ..options
+        };
+        let r = phase1::verify_options_of::<snarkrs_field::Bn254>(&path, &options);
         let _ = tx.send(r.map_err(|e| e.to_string()));
     });
     rx.recv_timeout(Duration::from_secs(60))
@@ -163,7 +178,7 @@ fn a_chain_of_beacons_alone_is_refused_under_strict() {
         strict: true,
         ..Default::default()
     };
-    let err = verify(&b, strict).unwrap_err();
+    let err = verify(&b, strict.clone()).unwrap_err();
     assert!(
         err.contains("every contribution to this file is a beacon"),
         "{err}"

@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::bellman;
 use snarkrs_ceremony::phase1::{self, PtauVerifyOptions};
 use snarkrs_ceremony::ptau::PtauOf;
@@ -92,10 +93,11 @@ pub fn ptau_verify(data: &[u8]) {
     let options = PtauVerifyOptions {
         strict: false,
         max_beacon_exp: 12,
+        ..Default::default()
     };
     let path = write_scratch("verify.ptau", data);
-    let _ = phase1::verify_with_of::<Bn254>(&path, &options);
-    let _ = phase1::verify_with_of::<Bls12_381>(&path, &options);
+    let _ = phase1::verify_options_of::<Bn254>(&path, &options);
+    let _ = phase1::verify_options_of::<Bls12_381>(&path, &options);
 }
 
 pub fn zkey(data: &[u8]) {
@@ -259,14 +261,14 @@ pub fn bellman(data: &[u8]) {
         include_bytes!("../fixtures/tiny_mul_bn254.zkey.bin"),
     );
     let _ = bellman::import_bellman_of::<Bn254>(&zkey, &mpc, &zkey_new, Some("fuzz"));
-    let _ = bellman::bellman_contribute_with_of::<Bn254>(&mpc, &out, rng(), &CpuKeyScale);
+    let _ = bellman::bellman_contribute_source_of::<Bn254>(&mpc, &out, KeySource::Rng(rng()), &CpuKeyScale);
 
     let zkey = write_scratch(
         "bls12_381.zkey",
         include_bytes!("../fixtures/tiny_mul_bls12_381.zkey.bin"),
     );
     let _ = bellman::import_bellman_of::<Bls12_381>(&zkey, &mpc, &zkey_new, Some("fuzz"));
-    let _ = bellman::bellman_contribute_with_of::<Bls12_381>(&mpc, &out, rng(), &BlsCeremony);
+    let _ = bellman::bellman_contribute_source_of::<Bls12_381>(&mpc, &out, KeySource::Rng(rng()), &BlsCeremony);
 }
 
 fn rng() -> CeremonyRng {

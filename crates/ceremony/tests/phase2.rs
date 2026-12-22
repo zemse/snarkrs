@@ -33,7 +33,9 @@ use std::path::{Path, PathBuf};
 use snarkrs_ceremony::contribute::{self, Check, MpcParams};
 use snarkrs_ceremony::vkey;
 use snarkrs_ceremony::write::g2_lem;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{CeremonyError, CpuKeyScale, Groth16Header};
+use snarkrs_field::Bn254;
 use snarkrs_field::G2Affine;
 use snarkrs_msm::CpuMsm;
 
@@ -288,12 +290,14 @@ fn beacon_output_is_byte_identical_to_snarkjs() {
             }
             expect_snarkjs(&bin, &args);
 
-            let report = contribute::beacon(
+            let report = contribute::contribute_source_of::<Bn254>(
                 input,
                 &ours,
                 label,
-                &beacon_bytes(),
-                BEACON_EXP,
+                KeySource::Beacon {
+                    hash: &beacon_bytes(),
+                    exp: BEACON_EXP,
+                },
                 &CpuKeyScale,
             )
             .unwrap();
@@ -333,11 +337,11 @@ fn a_contribution_is_pinned_by_the_beacon_that_follows_it() {
         for source in ["ours", "snarkjs"] {
             let c1 = dir.join(format!("{name}-{source}-c1.zkey"));
             if source == "ours" {
-                contribute::contribute(
+                contribute::contribute_source_of::<Bn254>(
                     input,
                     &c1,
                     Some("alice"),
-                    "phase2 test entropy",
+                    KeySource::Entropy("phase2 test entropy"),
                     &CpuKeyScale,
                 )
                 .unwrap();
@@ -369,12 +373,14 @@ fn a_contribution_is_pinned_by_the_beacon_that_follows_it() {
                     "-n=final",
                 ],
             );
-            contribute::beacon(
+            contribute::contribute_source_of::<Bn254>(
                 &c1,
                 &ours,
                 Some("final"),
-                &beacon_bytes(),
-                BEACON_EXP,
+                KeySource::Beacon {
+                    hash: &beacon_bytes(),
+                    exp: BEACON_EXP,
+                },
                 &CpuKeyScale,
             )
             .unwrap();
@@ -464,11 +470,11 @@ fn both_verifiers_accept_every_chain_and_reject_a_tampered_one() {
     ] {
         let c1 = dir.join(format!("{chain}-c1.zkey"));
         if by_us[0] {
-            contribute::contribute(
+            contribute::contribute_source_of::<Bn254>(
                 &init,
                 &c1,
                 Some("alice"),
-                "phase2 verify entropy",
+                KeySource::Entropy("phase2 verify entropy"),
                 &CpuKeyScale,
             )
             .unwrap();
@@ -488,12 +494,14 @@ fn both_verifiers_accept_every_chain_and_reject_a_tampered_one() {
 
         let c2 = dir.join(format!("{chain}-c2.zkey"));
         if by_us[1] {
-            contribute::beacon(
+            contribute::contribute_source_of::<Bn254>(
                 &c1,
                 &c2,
                 Some("final"),
-                &beacon_bytes(),
-                BEACON_EXP,
+                KeySource::Beacon {
+                    hash: &beacon_bytes(),
+                    exp: BEACON_EXP,
+                },
                 &CpuKeyScale,
             )
             .unwrap();
@@ -512,8 +520,15 @@ fn both_verifiers_accept_every_chain_and_reject_a_tampered_one() {
             );
         }
 
-        let report = contribute::verify_from_init(&init, &ptau, &c2, &msm)
-            .unwrap_or_else(|e| panic!("{chain}: our verify rejected the chain: {e}"));
+        let report = contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::Init(&init),
+            &ptau,
+            &c2,
+            &msm,
+            contribute::Check::Exact,
+            &contribute::ZkeyVerifyOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{chain}: our verify rejected the chain: {e}"));
         assert_eq!(report.contribution_hashes.len(), 2, "{chain}");
         let init_header = Groth16Header::read(
             snarkrs_formats::binfile::BinFile::open(&init, b"zkey", 2)
@@ -564,7 +579,15 @@ fn both_verifiers_accept_every_chain_and_reject_a_tampered_one() {
         let broken = dir.join(format!("broken-{id}.zkey"));
         std::fs::copy(dir.join("ours-c2.zkey"), &broken).unwrap();
         swap_two_points(&broken, id);
-        let err = contribute::verify_from_init(&init, &ptau, &broken, &msm).expect_err(&format!(
+        let err = contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::Init(&init),
+            &ptau,
+            &broken,
+            &msm,
+            contribute::Check::Exact,
+            &contribute::ZkeyVerifyOptions::default(),
+        )
+        .expect_err(&format!(
             "a swapped pair in section {id} ({what}) was accepted"
         ));
         eprintln!("section {id} tampered: {err}");
@@ -647,9 +670,23 @@ fn an_uncontributed_key_does_not_verify_against_itself() {
     }
     let msm = CpuMsm::new();
     let init = tmp_dir("uncontributed").join("init.zkey");
-    snarkrs_ceremony::setup::setup(&r1cs, &ptau, &init, &msm).unwrap();
-    let err = contribute::verify_from_init(&init, &ptau, &init, &msm)
-        .expect_err("an init key verified as a finished one");
+    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+        &r1cs,
+        &ptau,
+        &init,
+        &msm,
+        &snarkrs_ceremony::setup::SetupOptions::default(),
+    )
+    .unwrap();
+    let err = contribute::verify_options_of::<Bn254>(
+        contribute::ZkeyVerifyFrom::Init(&init),
+        &ptau,
+        &init,
+        &msm,
+        contribute::Check::Exact,
+        &contribute::ZkeyVerifyOptions::default(),
+    )
+    .expect_err("an init key verified as a finished one");
     assert!(
         matches!(&err, CeremonyError::Verification(s) if s.contains("no contribution")),
         "{err}"
@@ -727,12 +764,14 @@ fn off_subgroup_g2() -> G2Affine {
 fn a_beacon_exponent_outside_the_bounds_is_refused_before_the_file_is_opened() {
     let dir = tmp_dir("beacon-bounds");
     for exp in [0u8, 9, 64, 100, 128, 255] {
-        let err = contribute::beacon(
+        let err = contribute::contribute_source_of::<Bn254>(
             &dir.join("no-such-input.zkey"),
             &dir.join("out.zkey"),
             None,
-            &beacon_bytes(),
-            exp,
+            KeySource::Beacon {
+                hash: &beacon_bytes(),
+                exp,
+            },
             &CpuKeyScale,
         )
         .expect_err("an exponent outside 10..=63 was accepted");
@@ -760,19 +799,35 @@ fn a_beacon_record_with_an_unbounded_exponent_is_refused_by_the_verifier() {
     }
     let dir = tmp_dir("hostile-beacon");
     let init = dir.join("init.zkey");
-    snarkrs_ceremony::setup::setup(&r1cs, &ptau, &init, &CpuMsm::new()).unwrap();
+    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+        &r1cs,
+        &ptau,
+        &init,
+        &CpuMsm::new(),
+        &snarkrs_ceremony::setup::SetupOptions::default(),
+    )
+    .unwrap();
     let beaconed = dir.join("beacon.zkey");
-    contribute::beacon(
+    contribute::contribute_source_of::<Bn254>(
         &init,
         &beaconed,
         None,
-        &beacon_bytes(),
-        BEACON_EXP,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: BEACON_EXP,
+        },
         &CpuKeyScale,
     )
     .unwrap();
-    contribute::verify_from_init(&init, &ptau, &beaconed, &CpuMsm::new())
-        .expect("the unedited beacon verifies");
+    contribute::verify_options_of::<Bn254>(
+        contribute::ZkeyVerifyFrom::Init(&init),
+        &ptau,
+        &beaconed,
+        &CpuMsm::new(),
+        contribute::Check::Exact,
+        &contribute::ZkeyVerifyOptions::default(),
+    )
+    .expect("the unedited beacon verifies");
 
     // The beacon is the only record and carries no name, so its params blob is the last
     // 36 bytes of section 10: `2, exp, 3, 32`, then the hash.
@@ -789,8 +844,15 @@ fn a_beacon_record_with_an_unbounded_exponent_is_refused_by_the_verifier() {
     bytes[at] = 100;
     std::fs::write(&beaconed, bytes).unwrap();
 
-    let err = contribute::verify_from_init(&init, &ptau, &beaconed, &CpuMsm::new())
-        .expect_err("a numIterationsExp of 100 was accepted");
+    let err = contribute::verify_options_of::<Bn254>(
+        contribute::ZkeyVerifyFrom::Init(&init),
+        &ptau,
+        &beaconed,
+        &CpuMsm::new(),
+        contribute::Check::Exact,
+        &contribute::ZkeyVerifyOptions::default(),
+    )
+    .expect_err("a numIterationsExp of 100 was accepted");
     assert!(
         matches!(&err, CeremonyError::Verification(s) if s.contains("numIterationsExp")),
         "{err}"
@@ -1130,10 +1192,46 @@ type Verdicts = [Result<contribute::ZkeyVerifyReport, CeremonyError>; 4];
 fn verify_all(r1cs: &Path, ptau: &Path, init: &Path, key: &Path) -> Verdicts {
     let msm = CpuMsm::new();
     [
-        contribute::verify_from_init_with(init, ptau, key, &msm, Check::Exact),
-        contribute::verify_from_r1cs_with(r1cs, ptau, key, &msm, &msm, Check::Exact),
-        contribute::verify_from_init_with(init, ptau, key, &msm, Check::Random),
-        contribute::verify_from_r1cs_with(r1cs, ptau, key, &msm, &msm, Check::Random),
+        contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::Init(init),
+            ptau,
+            key,
+            &msm,
+            Check::Exact,
+            &contribute::ZkeyVerifyOptions::default(),
+        ),
+        contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::R1cs {
+                r1cs,
+                setup_msm: &msm,
+                trust_ptau: false,
+            },
+            ptau,
+            key,
+            &msm,
+            Check::Exact,
+            &contribute::ZkeyVerifyOptions::default(),
+        ),
+        contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::Init(init),
+            ptau,
+            key,
+            &msm,
+            Check::Random,
+            &contribute::ZkeyVerifyOptions::default(),
+        ),
+        contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::R1cs {
+                r1cs,
+                setup_msm: &msm,
+                trust_ptau: false,
+            },
+            ptau,
+            key,
+            &msm,
+            Check::Random,
+            &contribute::ZkeyVerifyOptions::default(),
+        ),
     ]
 }
 
@@ -1180,8 +1278,22 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
         let dir = tmp_dir(&format!("r1cs-form-{circuit}"));
         let init = dir.join("init.zkey");
         let good = dir.join("good.zkey");
-        snarkrs_ceremony::setup::setup(&r1cs, &ptau, &init, &msm).unwrap();
-        contribute::contribute(&init, &good, None, "r1cs form", &CpuKeyScale).unwrap();
+        snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+            &r1cs,
+            &ptau,
+            &init,
+            &msm,
+            &snarkrs_ceremony::setup::SetupOptions::default(),
+        )
+        .unwrap();
+        contribute::contribute_source_of::<Bn254>(
+            &init,
+            &good,
+            None,
+            KeySource::Entropy("r1cs form"),
+            &CpuKeyScale,
+        )
+        .unwrap();
         for (verdict, check) in verify_all(&r1cs, &ptau, &init, &good).into_iter().zip([
             Check::Exact,
             Check::Exact,
@@ -1192,7 +1304,19 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
             assert_eq!(report.contribution_hashes.len(), 1);
             assert_eq!(report.check, check);
         }
-        let report = contribute::verify_from_r1cs(&r1cs, &ptau, &good, &msm, &msm).unwrap();
+        let report = contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::R1cs {
+                r1cs: &r1cs,
+                setup_msm: &msm,
+                trust_ptau: false,
+            },
+            &ptau,
+            &good,
+            &msm,
+            contribute::Check::Exact,
+            &contribute::ZkeyVerifyOptions::default(),
+        )
+        .unwrap();
         assert_eq!(report.setup_backend, Some("cpu"));
         assert_eq!(report.check, Check::Exact);
 
@@ -1265,8 +1389,19 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
         }
         let other_r1cs = dir.join("other.r1cs");
         std::fs::write(&other_r1cs, other).unwrap();
-        let err = contribute::verify_from_r1cs(&other_r1cs, &ptau, &good, &msm, &msm)
-            .expect_err("a key verified against a different circuit");
+        let err = contribute::verify_options_of::<Bn254>(
+            contribute::ZkeyVerifyFrom::R1cs {
+                r1cs: &other_r1cs,
+                setup_msm: &msm,
+                trust_ptau: false,
+            },
+            &ptau,
+            &good,
+            &msm,
+            contribute::Check::Exact,
+            &contribute::ZkeyVerifyOptions::default(),
+        )
+        .expect_err("a key verified against a different circuit");
         assert!(err.to_string().contains("circuit does not match"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1284,10 +1419,35 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
     let dir = tmp_dir("r1cs-form-shape");
     let init = dir.join("init.zkey");
     let key = dir.join("key.zkey");
-    snarkrs_ceremony::setup::setup(&small, &ptau, &init, &msm).unwrap();
-    contribute::contribute(&init, &key, None, "shape", &CpuKeyScale).unwrap();
-    let err = contribute::verify_from_r1cs(&big, &ptau, &key, &msm, &msm)
-        .expect_err("a key verified against a circuit of another shape");
+    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+        &small,
+        &ptau,
+        &init,
+        &msm,
+        &snarkrs_ceremony::setup::SetupOptions::default(),
+    )
+    .unwrap();
+    contribute::contribute_source_of::<Bn254>(
+        &init,
+        &key,
+        None,
+        KeySource::Entropy("shape"),
+        &CpuKeyScale,
+    )
+    .unwrap();
+    let err = contribute::verify_options_of::<Bn254>(
+        contribute::ZkeyVerifyFrom::R1cs {
+            r1cs: &big,
+            setup_msm: &msm,
+            trust_ptau: false,
+        },
+        &ptau,
+        &key,
+        &msm,
+        contribute::Check::Exact,
+        &contribute::ZkeyVerifyOptions::default(),
+    )
+    .expect_err("a key verified against a circuit of another shape");
     assert!(
         err.to_string().contains("different circuit parameters"),
         "{err}"

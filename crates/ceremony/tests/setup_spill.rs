@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use snarkrs_ceremony::contribute::{self, Check};
 use snarkrs_ceremony::setup;
 use snarkrs_ceremony::spill::{RamPolicy, Spill};
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{CeremonyCurve, CpuKeyScale};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::Bn254;
@@ -81,8 +82,28 @@ fn spilled_setup_is_the_in_ram_bytes() {
         let dir = tmp_dir(circuit);
         let ram = dir.join("ram.zkey");
         let spilled = dir.join("spilled.zkey");
-        let want = setup::setup_with::<Bn254>(&r1cs, &ptau, &ram, &msm, &Spill::off()).unwrap();
-        let got = setup::setup_with::<Bn254>(&r1cs, &ptau, &spilled, &msm, &limit(1)).unwrap();
+        let want = setup::setup_options_of::<Bn254>(
+            &r1cs,
+            &ptau,
+            &ram,
+            &msm,
+            &setup::SetupOptions {
+                spill: Spill::off(),
+                ..setup::SetupOptions::default()
+            },
+        )
+        .unwrap();
+        let got = setup::setup_options_of::<Bn254>(
+            &r1cs,
+            &ptau,
+            &spilled,
+            &msm,
+            &setup::SetupOptions {
+                spill: limit(1),
+                ..setup::SetupOptions::default()
+            },
+        )
+        .unwrap();
         assert_eq!(got.cs_hash, want.cs_hash, "{circuit}: csHash");
         assert_eq!(got.n_coefs, want.n_coefs, "{circuit}: coefficients");
         assert!(
@@ -143,13 +164,54 @@ fn verify_cases<C: CeremonyCurve>(
     let dir = tmp_dir(test);
     let init = dir.join("init.zkey");
     let good = dir.join("good.zkey");
-    setup::setup_with::<C>(r1cs, ptau, &init, msm, &Spill::off()).unwrap();
-    contribute::contribute_of::<C>(&init, &good, None, "spilled verify", key).unwrap();
+    setup::setup_options_of::<C>(
+        r1cs,
+        ptau,
+        &init,
+        msm,
+        &setup::SetupOptions {
+            spill: Spill::off(),
+            ..setup::SetupOptions::default()
+        },
+    )
+    .unwrap();
+    contribute::contribute_source_of::<C>(
+        &init,
+        &good,
+        None,
+        KeySource::Entropy("spilled verify"),
+        key,
+    )
+    .unwrap();
     let verify = |key: &Path, check: Check, spill: &Spill| {
-        contribute::verify_from_r1cs_spill_of::<C>(r1cs, ptau, key, msm, msm, check, spill)
+        contribute::verify_options_of::<C>(
+            contribute::ZkeyVerifyFrom::R1cs {
+                r1cs,
+                setup_msm: msm,
+                trust_ptau: false,
+            },
+            ptau,
+            key,
+            msm,
+            check,
+            &contribute::ZkeyVerifyOptions {
+                spill: spill.clone(),
+                ..contribute::ZkeyVerifyOptions::default()
+            },
+        )
     };
     let verify_init = |key: &Path, check: Check, spill: &Spill| {
-        contribute::verify_from_init_spill_of::<C>(&init, ptau, key, msm, check, spill)
+        contribute::verify_options_of::<C>(
+            contribute::ZkeyVerifyFrom::Init(&init),
+            ptau,
+            key,
+            msm,
+            check,
+            &contribute::ZkeyVerifyOptions {
+                spill: spill.clone(),
+                ..contribute::ZkeyVerifyOptions::default()
+            },
+        )
     };
     for check in [Check::Exact, Check::Random] {
         for spill in [Spill::off(), limit(1)] {

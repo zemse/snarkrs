@@ -24,6 +24,8 @@ use snarkrs_ceremony::bellman;
 use snarkrs_ceremony::contribute;
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
 use snarkrs_ceremony::CpuKeyScale;
+use snarkrs_ceremony::KeySource;
+use snarkrs_field::Bn254;
 use snarkrs_msm::CpuMsm;
 
 fn bench() -> PathBuf {
@@ -123,12 +125,19 @@ fn fixtures(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     }
     let init = dir.join("init.zkey");
     let z1 = dir.join("z1.zkey");
-    snarkrs_ceremony::setup::setup(&r1cs, &ptau, &init, &CpuMsm::new()).unwrap();
-    contribute::contribute_with(
+    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+        &r1cs,
+        &ptau,
+        &init,
+        &CpuMsm::new(),
+        &snarkrs_ceremony::setup::SetupOptions::default(),
+    )
+    .unwrap();
+    contribute::contribute_source_of::<Bn254>(
         &init,
         &z1,
         Some("first"),
-        rng_from_entropy_with(&os_bytes(0), "fixture"),
+        KeySource::Rng(rng_from_entropy_with(&os_bytes(0), "fixture")),
         &CpuKeyScale,
     )
     .unwrap();
@@ -136,7 +145,15 @@ fn fixtures(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
 }
 
 fn assert_verifies(bin: &str, ptau: &Path, init: &Path, zkey: &Path, names: &[&str]) {
-    let report = contribute::verify_from_init(init, ptau, zkey, &CpuMsm::new()).unwrap();
+    let report = contribute::verify_options_of::<Bn254>(
+        contribute::ZkeyVerifyFrom::Init(init),
+        ptau,
+        zkey,
+        &CpuMsm::new(),
+        contribute::Check::Exact,
+        &contribute::ZkeyVerifyOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
         report.contribution_hashes.len(),
         names.len(),
@@ -195,10 +212,10 @@ fn contribute_and_import_are_byte_identical_to_snarkjs() {
     bellman::export_bellman(&z1, &mp).unwrap();
 
     let resp = dir.join("resp.ours.mpcparams");
-    bellman::bellman_contribute_with(
+    bellman::bellman_contribute_source_of::<Bn254>(
         &mp,
         &resp,
-        rng_from_entropy_with(&os_bytes(5), "bellman entropy"),
+        KeySource::Rng(rng_from_entropy_with(&os_bytes(5), "bellman entropy")),
         &CpuKeyScale,
     )
     .unwrap();
@@ -287,7 +304,13 @@ fn responses_cross_import_between_snarkjs_and_ours() {
     assert_verifies(&bin, &ptau, &init, &z_ours, &["first", "from snarkjs"]);
 
     let r_ours = dir.join("ours.mpcparams");
-    bellman::bellman_contribute(&mp, &r_ours, "our entropy", &CpuKeyScale).unwrap();
+    bellman::bellman_contribute_source_of::<Bn254>(
+        &mp,
+        &r_ours,
+        KeySource::Entropy("our entropy"),
+        &CpuKeyScale,
+    )
+    .unwrap();
     let z_theirs = dir.join("imported_by_snarkjs.zkey");
     snarkjs(
         &bin,
@@ -306,11 +329,11 @@ fn responses_cross_import_between_snarkjs_and_ours() {
     // A response built on a different chain is refused: this sibling of z1 has a
     // different first contribution.
     let sibling = dir.join("sibling.zkey");
-    contribute::contribute_with(
+    contribute::contribute_source_of::<Bn254>(
         &init,
         &sibling,
         Some("first"),
-        rng_from_entropy_with(&os_bytes(1), "fixture"),
+        KeySource::Rng(rng_from_entropy_with(&os_bytes(1), "fixture")),
         &CpuKeyScale,
     )
     .unwrap();

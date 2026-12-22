@@ -35,8 +35,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{contribute, phase1};
 use snarkrs_ceremony::{ContributionParams, CpuKeyScale};
+use snarkrs_field::Bn254;
 use snarkrs_metal::MetalKeyScale;
 use snarkrs_msm::KeyScale;
 
@@ -138,9 +140,28 @@ fn zkey_beacon_is_byte_identical_across_backends() {
         for (name, zkey) in &inputs {
             let cpu = dir.join(format!("{name}.{label}.cpu.zkey"));
             let gpu = dir.join(format!("{name}.{label}.metal.zkey"));
-            let a =
-                contribute::beacon(zkey, &cpu, None, &beacon_bytes(), 10, &CpuKeyScale).unwrap();
-            let b = contribute::beacon(zkey, &gpu, None, &beacon_bytes(), 10, &key).unwrap();
+            let a = contribute::contribute_source_of::<Bn254>(
+                zkey,
+                &cpu,
+                None,
+                KeySource::Beacon {
+                    hash: &beacon_bytes(),
+                    exp: 10,
+                },
+                &CpuKeyScale,
+            )
+            .unwrap();
+            let b = contribute::contribute_source_of::<Bn254>(
+                zkey,
+                &gpu,
+                None,
+                KeySource::Beacon {
+                    hash: &beacon_bytes(),
+                    exp: 10,
+                },
+                &key,
+            )
+            .unwrap();
             assert_eq!(a.hash, b.hash, "{name} ({label}): contribution hash");
             assert_same_bytes(&format!("zkey beacon {name} ({label})"), &cpu, &gpu);
         }
@@ -160,8 +181,22 @@ fn zkey_contribute_is_byte_identical_across_backends() {
             // The same pinned stream to both, so the two runs draw the same delta and any
             // difference left in the file is the arithmetic.
             let rng = || rng_from_entropy_with(&os_bytes(), "metal comparison");
-            let a = contribute::contribute_with(zkey, &cpu, None, rng(), &CpuKeyScale).unwrap();
-            let b = contribute::contribute_with(zkey, &gpu, None, rng(), &key).unwrap();
+            let a = contribute::contribute_source_of::<Bn254>(
+                zkey,
+                &cpu,
+                None,
+                KeySource::Rng(rng()),
+                &CpuKeyScale,
+            )
+            .unwrap();
+            let b = contribute::contribute_source_of::<Bn254>(
+                zkey,
+                &gpu,
+                None,
+                KeySource::Rng(rng()),
+                &key,
+            )
+            .unwrap();
             assert_eq!(a.hash, b.hash, "{name} ({label}): contribution hash");
             assert_same_bytes(&format!("zkey contribute {name} ({label})"), &cpu, &gpu);
         }
@@ -194,8 +229,28 @@ fn ptau_beacon_is_byte_identical_across_backends() {
         for (name, ptau) in &inputs {
             let cpu = dir.join(format!("{name}.{label}.cpu.ptau"));
             let gpu = dir.join(format!("{name}.{label}.metal.ptau"));
-            let a = phase1::beacon(ptau, &cpu, None, &beacon_bytes(), 10, &CpuKeyScale).unwrap();
-            let b = phase1::beacon(ptau, &gpu, None, &beacon_bytes(), 10, &key).unwrap();
+            let a = phase1::contribute_source_of::<Bn254>(
+                ptau,
+                &cpu,
+                None,
+                KeySource::Beacon {
+                    hash: &beacon_bytes(),
+                    exp: 10,
+                },
+                &CpuKeyScale,
+            )
+            .unwrap();
+            let b = phase1::contribute_source_of::<Bn254>(
+                ptau,
+                &gpu,
+                None,
+                KeySource::Beacon {
+                    hash: &beacon_bytes(),
+                    exp: 10,
+                },
+                &key,
+            )
+            .unwrap();
             assert_eq!(
                 a.response_hash, b.response_hash,
                 "{name} ({label}): response hash"
@@ -223,8 +278,9 @@ fn ptau_contribute_is_byte_identical_across_backends() {
                 name: Some("metal comparison".into()),
                 ..Default::default()
             };
-            let a = phase1::contribute_with(ptau, &cpu, params(), rng(), &CpuKeyScale).unwrap();
-            let b = phase1::contribute_with(ptau, &gpu, params(), rng(), &key).unwrap();
+            let a = phase1::contribute_with_of::<Bn254>(ptau, &cpu, params(), rng(), &CpuKeyScale)
+                .unwrap();
+            let b = phase1::contribute_with_of::<Bn254>(ptau, &gpu, params(), rng(), &key).unwrap();
             assert_eq!(
                 a.response_hash, b.response_hash,
                 "{name} ({label}): response hash"
@@ -320,15 +376,25 @@ fn snarkjs_verifies_a_metal_ptau_chain() {
     let contributed = dir.join("c_10.ptau");
     let final_ = dir.join("cb_10.ptau");
     phase1::ptau_new(10, &fresh).unwrap();
-    phase1::contribute_with(
+    phase1::contribute_source_of::<Bn254>(
         &fresh,
         &contributed,
-        ContributionParams::default(),
-        rng_from_entropy_with(&os_bytes(), "metal comparison"),
+        None,
+        KeySource::Rng(rng_from_entropy_with(&os_bytes(), "metal comparison")),
         &key,
     )
     .unwrap();
-    phase1::beacon(&contributed, &final_, None, &beacon_bytes(), 10, &key).unwrap();
+    phase1::contribute_source_of::<Bn254>(
+        &contributed,
+        &final_,
+        None,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: 10,
+        },
+        &key,
+    )
+    .unwrap();
     expect_snarkjs(&bin, &["powersoftau", "verify", final_.to_str().unwrap()]);
 }
 
@@ -365,20 +431,22 @@ fn snarkjs_verifies_a_metal_zkey_contribution() {
 
     let contributed = dir.join("c1.zkey");
     let final_ = dir.join("c2.zkey");
-    contribute::contribute_with(
+    contribute::contribute_source_of::<Bn254>(
         &init,
         &contributed,
         Some("metal comparison"),
-        rng_from_entropy_with(&os_bytes(), "metal comparison"),
+        KeySource::Rng(rng_from_entropy_with(&os_bytes(), "metal comparison")),
         &key,
     )
     .unwrap();
-    contribute::beacon(
+    contribute::contribute_source_of::<Bn254>(
         &contributed,
         &final_,
         Some("final"),
-        &beacon_bytes(),
-        10,
+        KeySource::Beacon {
+            hash: &beacon_bytes(),
+            exp: 10,
+        },
         &key,
     )
     .unwrap();

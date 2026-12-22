@@ -12,7 +12,7 @@ pub(crate) mod zkey;
 
 use anyhow::Result;
 use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
-use snarkrs_ceremony::{contribute as zkey_mpc, phase1};
+use snarkrs_ceremony::{contribute as zkey_mpc, phase1, spill::Spill};
 use snarkrs_cli::{log, CeremonyKind};
 use snarkrs_field::CurveId;
 use snarkrs_formats::ZkeyError;
@@ -132,6 +132,7 @@ impl VerifyStrict {
         phase1::PtauVerifyOptions {
             strict: self.strict,
             max_beacon_exp: self.max_beacon_exp,
+            spill: Spill::from_env(),
         }
     }
 
@@ -139,7 +140,8 @@ impl VerifyStrict {
         zkey_mpc::ZkeyVerifyOptions {
             strict: self.strict,
             max_beacon_exp: self.max_beacon_exp,
-            trust_ptau: false,
+            spill: Spill::from_env(),
+            ..zkey_mpc::ZkeyVerifyOptions::default()
         }
     }
 }

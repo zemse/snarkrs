@@ -33,6 +33,7 @@ use snarkrs_ceremony::contribute::{self, Check};
 use snarkrs_ceremony::ptau::PtauOf;
 use snarkrs_ceremony::ptau_export::ptau_convert;
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
+use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{phase1, prepare, setup, CeremonyCurve, ContributionParams};
 use snarkrs_cuda::bls12_381::BlsCudaCeremony;
 use snarkrs_cuda::inject;
@@ -300,12 +301,14 @@ fn contribute_and_beacon_are_the_cpus_bytes() {
         phase1::contribute_with_of::<C>(&src, &f(&format!("{tag}.c.ptau")), params(), rng(), key)
             .unwrap();
         let hash = [0x5au8; 32];
-        phase1::beacon_of::<C>(
+        phase1::contribute_source_of::<C>(
             &f(&format!("{tag}.c.ptau")),
             &f(&format!("{tag}.b.ptau")),
             Some("bls-cuda beacon"),
-            &hash,
-            10,
+            KeySource::Beacon {
+                hash: &hash,
+                exp: 10,
+            },
             key,
         )
         .unwrap();
@@ -328,20 +331,22 @@ fn contribute_and_beacon_are_the_cpus_bytes() {
         (C::cpu_key_scale(), "cpu"),
         (&gpu as &dyn BlsKeyScale, "gpu"),
     ] {
-        contribute::contribute_with_of::<C>(
+        contribute::contribute_source_of::<C>(
             &zkey,
             &f(&format!("{tag}.z1.zkey")),
             Some("bls-cuda"),
-            rng(),
+            KeySource::Rng(rng()),
             key,
         )
         .unwrap();
-        contribute::beacon_of::<C>(
+        contribute::contribute_source_of::<C>(
             &f(&format!("{tag}.z1.zkey")),
             &f(&format!("{tag}.z2.zkey")),
             Some("bls-cuda beacon"),
-            &[0xa5u8; 32],
-            10,
+            KeySource::Beacon {
+                hash: &[0xa5u8; 32],
+                exp: 10,
+            },
             key,
         )
         .unwrap();
@@ -384,7 +389,13 @@ fn prepare_and_convert_are_the_cpus_bytes() {
     let src = phase1_ptau(&dir);
     let f = |n: &str| dir.join(n);
     let t = Instant::now();
-    prepare::prepare_phase2_of::<C>(&src, &f("cpu.ptau"), C::cpu_group_fft()).unwrap();
+    prepare::prepare_phase2_options_of::<C>(
+        &src,
+        &f("cpu.ptau"),
+        C::cpu_group_fft(),
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
     let cpu_s = t.elapsed().as_secs_f64();
     // convert re-derives section 12 of a prepared ptau.
     let ptau = PtauOf::<C>::open(&f("cpu.ptau")).unwrap();
@@ -399,7 +410,13 @@ fn prepare_and_convert_are_the_cpus_bytes() {
     let all = BlsCudaCeremony::new().unwrap().with_min_block(1);
     for (fft, tag) in [(&gpu, format!("shipped {min_block}")), (&all, "1".into())] {
         let t = Instant::now();
-        prepare::prepare_phase2_of::<C>(&src, &f("gpu.ptau"), fft).unwrap();
+        prepare::prepare_phase2_options_of::<C>(
+            &src,
+            &f("gpu.ptau"),
+            fft,
+            &prepare::PrepareOptions::default(),
+        )
+        .unwrap();
         eprintln!(
             "prepare at min_block {tag}: cuda {:.2} s, cpu {cpu_s:.2} s",
             t.elapsed().as_secs_f64()
@@ -439,10 +456,18 @@ fn setup_and_verify_are_the_cpus() {
         }
         let (a, b) = (dir.join("cpu.zkey"), dir.join("gpu.zkey"));
         let t = Instant::now();
-        setup::setup_of::<C>(&r1cs, &ptau, &a, cpu.as_ref()).unwrap();
+        setup::setup_options_of::<C>(
+            &r1cs,
+            &ptau,
+            &a,
+            cpu.as_ref(),
+            &setup::SetupOptions::default(),
+        )
+        .unwrap();
         let cpu_s = t.elapsed().as_secs_f64();
         let t = Instant::now();
-        setup::setup_of::<C>(&r1cs, &ptau, &b, &gpu).unwrap();
+        setup::setup_options_of::<C>(&r1cs, &ptau, &b, &gpu, &setup::SetupOptions::default())
+            .unwrap();
         eprintln!(
             "{name}: setup cuda {:.2} s, cpu {cpu_s:.2} s",
             t.elapsed().as_secs_f64()
@@ -450,17 +475,28 @@ fn setup_and_verify_are_the_cpus() {
         assert_same_file(&format!("setup {name}"), &a, &b);
         // verify refuses a key with no contribution.
         let z1 = dir.join("z1.zkey");
-        contribute::contribute_with_of::<C>(
+        contribute::contribute_source_of::<C>(
             &b,
             &z1,
             Some("bls-cuda"),
-            rng_from_entropy_with(&[9u8; 64], "zkey entropy"),
+            KeySource::Rng(rng_from_entropy_with(&[9u8; 64], "zkey entropy")),
             C::cpu_key_scale(),
         )
         .unwrap();
         for check in [Check::Exact, Check::Random] {
-            contribute::verify_from_r1cs_with_of::<C>(&r1cs, &ptau, &z1, &gpu, &gpu, check)
-                .unwrap();
+            contribute::verify_options_of::<C>(
+                contribute::ZkeyVerifyFrom::R1cs {
+                    r1cs: &r1cs,
+                    setup_msm: &gpu,
+                    trust_ptau: false,
+                },
+                &ptau,
+                &z1,
+                &gpu,
+                check,
+                &contribute::ZkeyVerifyOptions::default(),
+            )
+            .unwrap();
         }
     }
     std::fs::remove_dir_all(dir).ok();
