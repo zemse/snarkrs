@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ark_ff::BigInt;
-use snarkrs_field::{AffineRepr, BigInteger, Field, Fq, Fr, G1Affine, G2Affine, PrimeField};
+use snarkrs_field::{BigInteger, Bn254, Field, Fq, Fr, G1Affine, G2Affine, PrimeField};
 
 use crate::{CeremonyCurve, CeremonyError, N8, SG1, SG2};
 
@@ -587,8 +587,11 @@ fn limbs_le(b: &BigInt<4>) -> [u8; N8] {
 
 /// `x * R mod q`, little-endian: the Montgomery limbs as ffjavascript stores them, and the
 /// exact inverse of [`snarkrs_formats::binfile::fq`].
+#[inline]
 pub fn fq_lem(v: &Fq) -> [u8; N8] {
-    limbs_le(&v.0)
+    let mut out = [0u8; N8];
+    fq_lem_into::<Bn254>(v, &mut out);
+    out
 }
 
 /// The ordinary value, little-endian. No Montgomery.
@@ -603,35 +606,30 @@ pub fn fr_plain(v: &Fr) -> [u8; N8] {
 /// the limbs rather than the value. Round-trips against
 /// [`snarkrs_formats::binfile::fr_double_montgomery`], which reads the limbs back as Montgomery
 /// (landing on `v * R`) and multiplies by `R^-1`.
+#[inline]
 pub fn fr_double_montgomery(v: &Fr) -> [u8; N8] {
-    limbs_le(&(*v * r_value()).0)
+    let mut out = [0u8; N8];
+    fr_double_montgomery_into::<Bn254>(v, r_value(), &mut out);
+    out
 }
 
 /// Affine `x` then `y`, each [`fq_lem`]. The point at infinity is all zero bytes, which is
 /// not a curve point and carries no flag bit: `g1m_isZeroAffine` tests `x == 0 && y == 0`
 /// (`build_curve_jacobian_a0.js:50-71`), and `0 * R = 0` so Montgomery form does not
 /// change it.
+#[inline]
 pub fn g1_lem(p: &G1Affine) -> [u8; SG1] {
     let mut out = [0u8; SG1];
-    if p.is_zero() {
-        return out;
-    }
-    out[..N8].copy_from_slice(&fq_lem(&p.x));
-    out[N8..].copy_from_slice(&fq_lem(&p.y));
+    g1_lem_into::<Bn254>(p, &mut out);
     out
 }
 
 /// `x.c0, x.c1, y.c0, y.c1`, each [`fq_lem`]. Note `c0` first: the big-endian hashing form
 /// in [`crate::transcript`] puts `c1` first, and the two orders are one function apart.
+#[inline]
 pub fn g2_lem(p: &G2Affine) -> [u8; SG2] {
     let mut out = [0u8; SG2];
-    if p.is_zero() {
-        return out;
-    }
-    out[..N8].copy_from_slice(&fq_lem(&p.x.c0));
-    out[N8..2 * N8].copy_from_slice(&fq_lem(&p.x.c1));
-    out[2 * N8..3 * N8].copy_from_slice(&fq_lem(&p.y.c0));
-    out[3 * N8..].copy_from_slice(&fq_lem(&p.y.c1));
+    g2_lem_into::<Bn254>(p, &mut out);
     out
 }
 

@@ -487,22 +487,17 @@ pub fn bigint(b: &[u8]) -> BigInt<4> {
 /// # Panics
 ///
 /// Panics unless `b` is at least [`FQ_BYTES`] long.
+#[inline]
 pub fn fq(b: &[u8]) -> Result<Fq, ZkeyError> {
-    let limbs = bigint(b);
-    if limbs >= Fq::MODULUS {
-        return Err(ZkeyError::NonCanonical("base field"));
-    }
-    Ok(Fq::new_unchecked(limbs))
+    fq_of::<Bn254>(b)
 }
 
 /// A scalar stored in ordinary (non-Montgomery) form. Rejects a value at or above the
 /// modulus rather than reducing it, because a witness that needs reducing is a bug
 /// upstream, not something to paper over.
+#[inline]
 pub fn fr_normal(b: &[u8], section: u32) -> Result<Fr, ZkeyError> {
-    Fr::from_bigint(bigint(b)).ok_or_else(|| ZkeyError::Malformed {
-        section,
-        reason: "field element is not below the scalar modulus".into(),
-    })
+    fr_normal_of::<Fr>(b, section)
 }
 
 /// A section-4 coefficient: the stored integer is `v * R^2`, so one `new_unchecked`
@@ -516,12 +511,9 @@ pub fn fr_normal(b: &[u8], section: u32) -> Result<Fr, ZkeyError> {
 /// # Panics
 ///
 /// Panics unless `b` is at least [`FR_BYTES`] long.
+#[inline]
 pub fn fr_double_montgomery(b: &[u8], r_inv: &Fr) -> Result<Fr, ZkeyError> {
-    let limbs = bigint(b);
-    if limbs >= Fr::MODULUS {
-        return Err(ZkeyError::NonCanonical("scalar field"));
-    }
-    Ok(Fr::new_unchecked(limbs) * r_inv)
+    fr_double_montgomery_of::<Bn254>(b, r_inv)
 }
 
 /// The element whose *value* is `R^-1 mod r`: limbs `1` reinterpreted as Montgomery.
@@ -536,14 +528,9 @@ pub fn r_inv() -> Fr {
 /// # Panics
 ///
 /// Panics unless `b` is at least [`G1_BYTES`] long.
+#[inline]
 pub fn g1(b: &[u8]) -> Result<G1Affine, ZkeyError> {
-    let x = fq(&b[..FQ_BYTES])?;
-    let y = fq(&b[FQ_BYTES..G1_BYTES])?;
-    Ok(if x.is_zero() && y.is_zero() {
-        G1Affine::identity()
-    } else {
-        G1Affine::new_unchecked(x, y)
-    })
+    g1_of::<Bn254>(&b[..G1_BYTES])
 }
 
 /// `Fq2` components are stored `c0` then `c1`, matching the `[[x0, x1], ...]` order in
@@ -552,17 +539,9 @@ pub fn g1(b: &[u8]) -> Result<G1Affine, ZkeyError> {
 /// # Panics
 ///
 /// Panics unless `b` is at least [`G2_BYTES`] long.
+#[inline]
 pub fn g2(b: &[u8]) -> Result<G2Affine, ZkeyError> {
-    let x = Fq2::new(fq(&b[..FQ_BYTES])?, fq(&b[FQ_BYTES..2 * FQ_BYTES])?);
-    let y = Fq2::new(
-        fq(&b[2 * FQ_BYTES..3 * FQ_BYTES])?,
-        fq(&b[3 * FQ_BYTES..G2_BYTES])?,
-    );
-    Ok(if x.is_zero() && y.is_zero() {
-        G2Affine::identity()
-    } else {
-        G2Affine::new_unchecked(x, y)
-    })
+    g2_of::<Bn254>(&b[..G2_BYTES])
 }
 
 /// [`fq`] on any curve: `C::N8Q` bytes of Montgomery limbs.
