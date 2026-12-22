@@ -26,6 +26,7 @@ use std::borrow::Cow;
 use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ff::{AdditiveGroup, BigInt, Field, PrimeField, Zero};
 use rayon::prelude::*;
+use snarkrs_field::ifma::Kernel;
 use snarkrs_field::raw::{RawField, RawFq, RawFq2, FQ_MOD};
 use snarkrs_field::{Fq, Fq2, Fr};
 
@@ -135,9 +136,9 @@ const INTO: [u64; 5] = to_52(pow2_mod_p(264));
 /// And this takes a 2^260-domain element back to the 2^256 domain.
 const OUT_OF: [u64; 5] = to_52(pow2_mod_p(256));
 
-/// Whether this machine runs the kernels. `is_x86_feature_detected!` caches the probe.
+/// Whether this machine runs the kernels: [`Kernel::Bn254Msm`], the CPU alone.
 pub(crate) fn available() -> bool {
-    is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512ifma")
+    snarkrs_field::ifma::on(Kernel::Bn254Msm)
 }
 
 // ---------------------------------------------------------------------------

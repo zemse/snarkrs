@@ -16,10 +16,7 @@
 //! On this lane domain see `crate::ifma`: values are lazy in `[0, 2p)`, and `is_zero` tests
 //! for a multiple of `p`.
 
-use core::any::TypeId;
 use core::arch::x86_64::*;
-
-use snarkrs_field::raw::{RawFq, RawFq2};
 
 use super::{BatchState, Pt, TABLE};
 use crate::glv::GlvField;
@@ -106,36 +103,9 @@ impl Blk for V2 {
     }
 }
 
-/// Whether [`run`] takes batches of `F` on this machine.
+/// Whether [`ladder`] takes batches of `F` on this machine.
 pub(super) fn available<F: GlvField>() -> bool {
-    let t = TypeId::of::<F>();
-    (t == TypeId::of::<RawFq>() || t == TypeId::of::<RawFq2>()) && ifma::available()
-}
-
-/// The tables and the ladder here; the caller has checked [`available`]. Leaves `gone`,
-/// the accumulators, `acc_zero` and `ok` of `st` as the portable tables and ladder do.
-pub(super) fn run<F: GlvField>(
-    st: &mut BatchState<F>,
-    base: &[Option<Pt<F>>],
-    n: usize,
-    m: usize,
-    steps: usize,
-) {
-    if TypeId::of::<F>() == TypeId::of::<RawFq>() {
-        // SAFETY: `F` is `RawFq`, so these are the same types.
-        let st = unsafe { &mut *(st as *mut BatchState<F> as *mut BatchState<RawFq>) };
-        let base = unsafe { &*(base as *const [Option<Pt<F>>] as *const [Option<Pt<RawFq>>]) };
-        // SAFETY: `available` checked the target features.
-        unsafe { ladder::<V>(st, base, n, m, steps) };
-    } else if TypeId::of::<F>() == TypeId::of::<RawFq2>() {
-        // SAFETY: as above.
-        let st = unsafe { &mut *(st as *mut BatchState<F> as *mut BatchState<RawFq2>) };
-        let base = unsafe { &*(base as *const [Option<Pt<F>>] as *const [Option<Pt<RawFq2>>]) };
-        // SAFETY: as above.
-        unsafe { ladder::<V2>(st, base, n, m, steps) };
-    } else {
-        unreachable!("run without available");
-    }
+    F::LANES && ifma::available()
 }
 
 /// The working memory of one ladder, kept in [`BatchState`] between calls.
@@ -254,7 +224,7 @@ unsafe fn pick_rows(tab: &[u64], lim: usize, rows: &[u32; 8], mask: u8, x: *mut 
 }
 
 #[target_feature(enable = "avx512f,avx512ifma")]
-unsafe fn ladder<L: Blk>(
+pub(in crate::glv) unsafe fn ladder<L: Blk>(
     st: &mut BatchState<L::Raw>,
     base: &[Option<Pt<L::Raw>>],
     n: usize,

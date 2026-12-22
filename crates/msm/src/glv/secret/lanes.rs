@@ -18,11 +18,9 @@
 //! denominators' norms. The tables are multiples of the points alone and take the
 //! variable-time inversion.
 
-use core::any::TypeId;
 use core::arch::x86_64::*;
-use std::sync::OnceLock;
 
-use snarkrs_field::raw::{RawFq, RawFq2};
+use snarkrs_field::ifma::Kernel;
 
 use super::{digits, SecretState, SecretWork, TABLE, WIN};
 use crate::glv::batch::lanes::Blk;
@@ -68,41 +66,16 @@ impl Sec for V2 {
     }
 }
 
-/// Whether [`run`] can take the ladders of `F` on this machine.
+/// Whether [`ladders`] can take the ladders of `F` on this machine.
 pub(super) fn supported<F: GlvField>() -> bool {
-    let t = TypeId::of::<F>();
-    (t == TypeId::of::<RawFq>() || t == TypeId::of::<RawFq2>()) && ifma::available()
+    F::LANES && ifma::available()
 }
 
-/// Whether it does: [`supported`], and `G16_GLV_SECRET_IFMA=0` keeps the scalar ladders,
-/// for A/B timing in one binary. Read once a process.
+/// Whether it does: [`supported`], and [`Kernel::Bn254SecretLadder`]'s
+/// `G16_GLV_SECRET_IFMA=0` keeps the scalar ladders, for A/B timing in one binary. Read
+/// once a process.
 pub(super) fn available<F: GlvField>() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    supported::<F>()
-        && *ON.get_or_init(|| std::env::var_os("G16_GLV_SECRET_IFMA").is_none_or(|v| v != "0"))
-}
-
-/// The ladders of `st.pts` here, into `st.acc` and `st.flag` as [`super::ladders`] leaves
-/// them; the caller has checked [`available`].
-pub(super) fn run<F: GlvField>(
-    st: &mut SecretState<F>,
-    dig: &[u8],
-    even: &[u8],
-    neg: &[u8],
-) -> SecretWork {
-    if TypeId::of::<F>() == TypeId::of::<RawFq>() {
-        // SAFETY: `F` is `RawFq`, so these are the same types.
-        let st = unsafe { &mut *(st as *mut SecretState<F> as *mut SecretState<RawFq>) };
-        // SAFETY: `available` checked the target features.
-        unsafe { ladders::<V>(st, dig, even, neg) }
-    } else if TypeId::of::<F>() == TypeId::of::<RawFq2>() {
-        // SAFETY: as above.
-        let st = unsafe { &mut *(st as *mut SecretState<F> as *mut SecretState<RawFq2>) };
-        // SAFETY: as above.
-        unsafe { ladders::<V2>(st, dig, even, neg) }
-    } else {
-        unreachable!("run without available");
-    }
+    supported::<F>() && snarkrs_field::ifma::on(Kernel::Bn254SecretLadder)
 }
 
 /// The working memory of the lane ladders, kept in [`SecretState`] between calls.
@@ -471,7 +444,7 @@ unsafe fn ladder<L: Sec>(c: &Call<L>) -> SecretWork {
 /// The ladders of `st.pts`, as [`super::ladders`]. One symbol a group in a build: never
 /// inlined into [`run`], which has no target features.
 #[target_feature(enable = "avx512f,avx512ifma")]
-unsafe fn ladders<L: Sec>(
+pub(in crate::glv) unsafe fn ladders<L: Sec>(
     st: &mut SecretState<L::Raw>,
     dig: &[u8],
     even: &[u8],
@@ -545,6 +518,7 @@ mod tests {
     use super::*;
     use ark_ff::UniformRand;
     use ark_std::rand::{rngs::StdRng, SeedableRng};
+    use snarkrs_field::raw::RawFq;
     use snarkrs_field::Fq;
 
     /// The constant-time lane inversion against the variable one, and zero for a zero.

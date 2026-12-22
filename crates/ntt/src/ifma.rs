@@ -27,6 +27,7 @@
 use core::arch::x86_64::*;
 use std::cell::RefCell;
 
+use snarkrs_field::ifma::Kernel;
 use snarkrs_field::raw::FR_MOD;
 use snarkrs_field::Fr;
 
@@ -70,12 +71,10 @@ const P: [u64; 5] = to_52(FR_MOD);
 const P2: [u64; 5] = to_52(twice(FR_MOD));
 const K0: u64 = k0();
 
-/// Whether this machine runs the kernels. `is_x86_feature_detected!` caches the probe.
-/// `G16_NTT_IFMA=0` keeps the scalar butterflies, for A/B timing in one binary.
+/// Whether this machine runs the kernels: [`Kernel::Bn254Ntt`], whose `G16_NTT_IFMA=0`
+/// keeps the scalar butterflies, for A/B timing in one binary.
 pub(crate) fn available() -> bool {
-    is_x86_feature_detected!("avx512f")
-        && is_x86_feature_detected!("avx512ifma")
-        && std::env::var_os("G16_NTT_IFMA").is_none_or(|v| v != "0")
+    snarkrs_field::ifma::on(Kernel::Bn254Ntt)
 }
 
 /// An `Fr` as the `R' = 2^260` twiddle operand: `w 2^256 * 16 = w 2^260`, canonical.

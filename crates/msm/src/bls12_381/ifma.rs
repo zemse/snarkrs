@@ -30,7 +30,6 @@
 //! contributes ONE and writes its bucket's old row back.
 
 use core::arch::x86_64::*;
-use std::sync::OnceLock;
 
 use ark_ec::short_weierstrass::Affine;
 use ark_ff::{BigInt, Field};
@@ -38,6 +37,7 @@ use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2, FQ_MOD, FQ_N0};
 use snarkrs_field::bls12_381::{g1, g2, Fq};
+use snarkrs_field::ifma::Kernel;
 
 use super::{signed_digit, BasesView, Work};
 use crate::wipe::Wiped;
@@ -190,16 +190,12 @@ const INTO: [u64; N] = to_52(pow2_mod_p(448));
 /// And this takes a 2^416-domain element back to the 2^384 domain.
 const OUT_OF: [u64; N] = to_52(pow2_mod_p(384));
 
-/// Whether this machine runs the kernels, probed once. `G16_BLS_MSM_IFMA=0` keeps the
-/// scalar fill, for A/B timing in one binary; it is read once a process, when the first
-/// key's bases are built, so changing it later does not switch the fill.
+/// Whether this machine runs the kernels: [`Kernel::Bls12381Msm`], probed once.
+/// `G16_BLS_MSM_IFMA=0` keeps the scalar fill, for A/B timing in one binary; it is read
+/// once a process, when the first key's bases are built, so changing it later does not
+/// switch the fill.
 pub(crate) fn available() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512ifma")
-            && std::env::var_os("G16_BLS_MSM_IFMA").is_none_or(|v| v != "0")
-    })
+    snarkrs_field::ifma::on(Kernel::Bls12381Msm)
 }
 
 // ---------------------------------------------------------------------------

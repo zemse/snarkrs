@@ -61,7 +61,7 @@ use crate::xyzz::RawCurve;
 
 pub mod device;
 #[cfg(target_arch = "x86_64")]
-mod lanes;
+pub(super) mod lanes;
 
 /// Bits a digit: radix 16, odd digits, the eight odd multiples of [`TABLE`].
 const WIN: u32 = 4;
@@ -256,7 +256,7 @@ where
     st.flag.resize(n, 0);
     #[cfg(target_arch = "x86_64")]
     let mut work = if laned {
-        lanes::run(st, &dig, &even, &neg)
+        P::RF::lanes_secret(st, &dig, &even, &neg)
     } else {
         ladders::<P::RF>(st, &dig, &even, &neg)
     };

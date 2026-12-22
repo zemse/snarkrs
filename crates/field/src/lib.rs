@@ -9,6 +9,7 @@
 
 pub mod ct;
 pub mod curve;
+pub mod ifma;
 pub mod raw;
 pub mod wipe;
 pub mod work;

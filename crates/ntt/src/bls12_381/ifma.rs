@@ -39,6 +39,7 @@ use core::cell::RefCell;
 
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::raw::{RawFr, FR_MOD};
+use snarkrs_field::ifma::Kernel;
 
 /// Five radix-2^52 limbs, eight lanes.
 type V = [__m512i; 5];
@@ -127,12 +128,10 @@ const K0: u64 = k0();
 const QC: u64 = (1 << 52) / 233;
 const _: () = assert!(FR_MOD[3] >> 55 == 231);
 
-/// Whether this machine runs the kernels. `is_x86_feature_detected!` caches the probe.
+/// Whether this machine runs the kernels: [`Kernel::Bls12381Ntt`], whose
 /// `G16_BLS_NTT_IFMA=0` keeps the scalar butterflies, for A/B timing in one binary.
 pub(super) fn available() -> bool {
-    is_x86_feature_detected!("avx512f")
-        && is_x86_feature_detected!("avx512ifma")
-        && std::env::var_os("G16_BLS_NTT_IFMA").is_none_or(|v| v != "0")
+    snarkrs_field::ifma::on(Kernel::Bls12381Ntt)
 }
 
 /// An `Fr` as the `R' = 2^260` multiplier: `w 2^256 * 16`, reduced.

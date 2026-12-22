@@ -30,8 +30,10 @@ pub(super) fn lanes_available<F: GlvField>() -> bool {
     lanes::available::<F>()
 }
 
+/// An affine point on raw limbs, the batch's working form.
+#[doc(hidden)]
 #[derive(Clone, Copy)]
-struct Pt<F> {
+pub struct Pt<F> {
     x: F,
     y: F,
 }
@@ -318,7 +320,7 @@ pub fn mul_sums_xyzz_in<F: GlvField>(
     fill(&mut st.count, n, 0);
     #[cfg(target_arch = "x86_64")]
     if laned {
-        lanes::run(st, &base, n, m, steps);
+        F::lanes_batch(st, &base, n, m, steps);
     }
     for s in (0..if laned { 0 } else { steps }).rev() {
         st.idx.clear();

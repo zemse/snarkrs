@@ -45,32 +45,34 @@ crates/msm/src/glv/secret.rs:561 | scan | a round's lookup call: a branch on the
 crates/msm/src/glv/secret.rs:562-574 | public | rounds, parts and ladders by position
 crates/msm/src/glv/secret.rs:575 | position | the even correction: the part's sign as a mask
 crates/msm/src/glv/secret.rs:576-588 | public | rounds, parts and ladders by position; the even closure's bounds check on j
-crates/msm/src/glv/batch.rs:582-618 | public | invert_pairs_by: the count and its parity
-crates/msm/src/glv.rs:153-276 | public | field hooks: which endomorphism, by part
-crates/msm/src/glv.rs:367-424 | position | decompose_limbs, decompose4_limbs, mul_shift_round: fixed loops, the basis signs
+crates/msm/src/glv/batch.rs:584-620 | public | invert_pairs_by: the count and its parity
+crates/msm/src/glv.rs:186-212 | public | lane hooks: forwards to the lane ladders
+crates/msm/src/glv.rs:217-344 | public | field hooks: which endomorphism, by part
+crates/msm/src/glv.rs:435-492 | position | decompose_limbs, decompose4_limbs, mul_shift_round: fixed loops, the basis signs
 crates/field/src/raw.rs:423-455 | documented | RawFq::inv_vartime and is_zero: variable time, on the table's public denominators
 crates/field/src/raw.rs:584 | documented | RawFq2::is_zero of a denominator: the flagged ladder
 crates/field/src/raw/inv.rs:80-260 | public | inv_mod, variable time: reached with the table's public denominators only
 crates/field/src/raw/inv.rs:262-330 | position | inv_mod_secret: limbs by position (its two loop counters are `loop`)
 
 # BN254 AVX-512 IFMA lane ladder, crates/msm/src/glv/secret/lanes.rs (df19963f)
-crates/msm/src/glv/secret/lanes.rs:72-83 | public | supported, available: the CPU, G16_GLV_SECRET_IFMA
-crates/msm/src/glv/secret/lanes.rs:128-132 | public | room: buffer lengths
-crates/msm/src/glv/secret/lanes.rs:157-189 | position | Call: lanes, entries and the bits of even and neg by position
-crates/msm/src/glv/secret/lanes.rs:197-236 | position | round: groups and the four chains by position
-crates/msm/src/glv/secret/lanes.rs:241-257 | position | dbl_with, add_with: lane arithmetic
-crates/msm/src/glv/secret/lanes.rs:264-337 | public | tables: built from the points alone, variable time
-crates/msm/src/glv/secret/lanes.rs:343-360 | scan | scan: every entry of every lane, digits by position; a branch here would pick by the digit
-crates/msm/src/glv/secret/lanes.rs:364-383 | scan | dbl_round: is_zero's mask into the group's byte; a branch here would follow 2y
-crates/msm/src/glv/secret/lanes.rs:389-422 | scan | add_round: is_zero's mask into the group's byte, the keep mask; a branch here would follow x(q) - x(acc)
-crates/msm/src/glv/secret/lanes.rs:428-457 | public | ladder: rounds, parts and groups by position; two fixed copies of 640 bytes through memcpy
-crates/msm/src/glv/secret/lanes.rs:458-463 | scan | the even correction: the bits of neg and even as lane masks
-crates/msm/src/glv/secret/lanes.rs:464-469 | public | ladder: the work counted
-crates/msm/src/glv/secret/lanes.rs:474-541 | public | ladders: sizes, buffers, results and flags out by position
-crates/msm/src/ifma.rs:139-141 | public | available: the CPU
-crates/msm/src/ifma.rs:150-315 | position | lane arithmetic: limbs by position; select blends a table entry read by position
-crates/msm/src/ifma.rs:447-474 | position | invert_secret: lanes and limbs by position
-crates/msm/src/glv/batch/lanes.rs:33-107 | position | Blk for the two lane fields: limbs by position
+crates/msm/src/glv/secret/lanes.rs:70-78 | public | supported, available: the CPU, G16_GLV_SECRET_IFMA
+crates/msm/src/glv/secret/lanes.rs:101-105 | public | room: buffer lengths
+crates/msm/src/glv/secret/lanes.rs:130-162 | position | Call: lanes, entries and the bits of even and neg by position
+crates/msm/src/glv/secret/lanes.rs:170-209 | position | round: groups and the four chains by position
+crates/msm/src/glv/secret/lanes.rs:214-230 | position | dbl_with, add_with: lane arithmetic
+crates/msm/src/glv/secret/lanes.rs:237-310 | public | tables: built from the points alone, variable time
+crates/msm/src/glv/secret/lanes.rs:316-333 | scan | scan: every entry of every lane, digits by position; a branch here would pick by the digit
+crates/msm/src/glv/secret/lanes.rs:337-356 | scan | dbl_round: is_zero's mask into the group's byte; a branch here would follow 2y
+crates/msm/src/glv/secret/lanes.rs:362-395 | scan | add_round: is_zero's mask into the group's byte, the keep mask; a branch here would follow x(q) - x(acc)
+crates/msm/src/glv/secret/lanes.rs:401-430 | public | ladder: rounds, parts and groups by position; two fixed copies of 640 bytes through memcpy
+crates/msm/src/glv/secret/lanes.rs:431-436 | scan | the even correction: the bits of neg and even as lane masks
+crates/msm/src/glv/secret/lanes.rs:437-442 | public | ladder: the work counted
+crates/msm/src/glv/secret/lanes.rs:447-514 | public | ladders: sizes, buffers, results and flags out by position
+crates/msm/src/ifma.rs:140-142 | public | available: the CPU
+crates/field/src/ifma.rs:50-80 | public | cpu, on: the CPU, the environment switches
+crates/msm/src/ifma.rs:151-316 | position | lane arithmetic: limbs by position; select blends a table entry read by position
+crates/msm/src/ifma.rs:448-475 | position | invert_secret: lanes and limbs by position
+crates/msm/src/glv/batch/lanes.rs:30-104 | position | Blk for the two lane fields: limbs by position
 
 # BLS12-381 scalar ladder, crates/msm/src/bls12_381/batch/secret.rs
 crates/msm/src/bls12_381/batch/secret.rs:73-170 | position | inv_secret, split_lambda, divrem_z, split_z: fixed loops
@@ -110,18 +112,18 @@ crates/msm/src/bls12_381/ifma/ladder.rs:57-58 | scan | zero_in: every limb of ev
 crates/msm/src/bls12_381/ifma/ladder.rs:59-61 | public | zero_in: the multiples of p compared, a constant range
 crates/msm/src/bls12_381/ifma/ladder.rs:62-70 | scan | zero_in, as line 57
 crates/msm/src/bls12_381/ifma/ladder.rs:71-158 | public | Lad for the two lane fields: rows by position
-crates/msm/src/bls12_381/ifma/ladder.rs:230-315 | public | on, push, pop, room: the CPU, buffer lengths
-crates/msm/src/bls12_381/ifma/ladder.rs:430-613 | public | tables: built from the points alone
-crates/msm/src/bls12_381/ifma/ladder.rs:921-1003 | public | invert_fixed, run_secret: lanes and groups by position
-crates/msm/src/bls12_381/ifma/ladder.rs:1004-1036 | public | scan: every row of every lane, digits by position
-crates/msm/src/bls12_381/ifma/ladder.rs:1037-1063 | public | finish, add_round: groups by position, closures by pointer
-crates/msm/src/bls12_381/ifma/ladder.rs:1064-1066 | scan | the exit test of an addition: zero_in's mask into the group's byte and the select; a branch here would follow x(q) - x(acc) (finding 40)
-crates/msm/src/bls12_381/ifma/ladder.rs:1067-1081 | public | rounds by position
-crates/msm/src/bls12_381/ifma/ladder.rs:1082-1084 | scan | the exit test of a doubling, as line 1064, on y (finding 40)
-crates/msm/src/bls12_381/ifma/ladder.rs:1085-1132 | public | rounds, parts, lanes by position; even[] and the groups' bytes read by position
-crates/msm/src/bls12_381/ifma.rs:1-1219 | position | lane arithmetic: limbs by position
-crates/msm/src/bls12_381/ifma.rs:421-429 | public | sub: the multiple of p lent, a constant index into LENT
-crates/msm/src/bls12_381/ifma.rs:914-924 | public | leave: lanes by position
+crates/msm/src/bls12_381/ifma/ladder.rs:230-313 | public | on, push, pop, room: the CPU, buffer lengths
+crates/msm/src/bls12_381/ifma/ladder.rs:428-611 | public | tables: built from the points alone
+crates/msm/src/bls12_381/ifma/ladder.rs:919-1001 | public | invert_fixed, run_secret: lanes and groups by position
+crates/msm/src/bls12_381/ifma/ladder.rs:1002-1034 | public | scan: every row of every lane, digits by position
+crates/msm/src/bls12_381/ifma/ladder.rs:1035-1061 | public | finish, add_round: groups by position, closures by pointer
+crates/msm/src/bls12_381/ifma/ladder.rs:1062-1064 | scan | the exit test of an addition: zero_in's mask into the group's byte and the select; a branch here would follow x(q) - x(acc) (finding 40)
+crates/msm/src/bls12_381/ifma/ladder.rs:1065-1079 | public | rounds by position
+crates/msm/src/bls12_381/ifma/ladder.rs:1080-1082 | scan | the exit test of a doubling, as line 1062, on y (finding 40)
+crates/msm/src/bls12_381/ifma/ladder.rs:1083-1130 | public | rounds, parts, lanes by position; even[] and the groups' bytes read by position
+crates/msm/src/bls12_381/ifma.rs:1-1215 | position | lane arithmetic: limbs by position
+crates/msm/src/bls12_381/ifma.rs:417-425 | public | sub: the multiple of p lent, a constant index into LENT
+crates/msm/src/bls12_381/ifma.rs:910-920 | public | leave: lanes by position
 
 # Host side of the device ladders, the powers, the header and the key
 crates/msm/src/bls12_381/accel.rs:99-127 | public | pow_public, powers: positions

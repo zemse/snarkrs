@@ -227,13 +227,11 @@ pub struct State {
     pub(crate) gone: Vec<bool>,
 }
 
-/// Whether [`mul_sums`] runs here: [`available`], and `G16_BLS_LADDER_IFMA=0` keeps the
-/// scalar ladder, for A/B timing in one binary. Read once a process.
+/// Whether [`mul_sums`] runs here: [`Kernel::Bls12381Ladder`], under [`available`], and
+/// `G16_BLS_LADDER_IFMA=0` keeps the scalar ladder, for A/B timing in one binary. Read
+/// once a process.
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        available() && std::env::var_os("G16_BLS_LADDER_IFMA").is_none_or(|v| v != "0")
-    })
+    snarkrs_field::ifma::on(Kernel::Bls12381Ladder)
 }
 
 /// The multiples of `p` the partial sums stay under, per Fq component: `x` below `XB p`

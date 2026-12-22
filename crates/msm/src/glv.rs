@@ -146,10 +146,76 @@ pub trait GlvField: RawField + 'static {
             ..*p
         }
     }
+
+    /// Whether this field has AVX-512 IFMA lanes for the batch and secret ladders
+    /// ([`Self::lanes_batch`], [`Self::lanes_secret`]): `RawFq` and `RawFq2`.
+    #[doc(hidden)]
+    const LANES: bool = false;
+
+    /// The batch ladder of `st` on this field's lanes, from the tables up; the caller has
+    /// checked [`Self::LANES`] and the CPU.
+    #[doc(hidden)]
+    #[cfg(target_arch = "x86_64")]
+    fn lanes_batch(
+        st: &mut batch::BatchState<Self>,
+        base: &[Option<batch::Pt<Self>>],
+        n: usize,
+        m: usize,
+        steps: usize,
+    ) {
+        let _ = (st, base, n, m, steps);
+        unreachable!("lanes_batch without LANES");
+    }
+
+    /// The secret ladders of `st` on this field's lanes; the caller has checked
+    /// [`Self::LANES`] and the CPU.
+    #[doc(hidden)]
+    #[cfg(target_arch = "x86_64")]
+    fn lanes_secret(
+        st: &mut secret::SecretState<Self>,
+        dig: &[u8],
+        even: &[u8],
+        neg: &[u8],
+    ) -> secret::SecretWork {
+        let _ = (st, dig, even, neg);
+        unreachable!("lanes_secret without LANES");
+    }
+}
+
+/// [`GlvField`]'s lane hooks on a field whose lane vector is `$v`.
+macro_rules! lanes {
+    ($v:ty) => {
+        const LANES: bool = true;
+
+        #[cfg(target_arch = "x86_64")]
+        fn lanes_batch(
+            st: &mut batch::BatchState<Self>,
+            base: &[Option<batch::Pt<Self>>],
+            n: usize,
+            m: usize,
+            steps: usize,
+        ) {
+            // SAFETY: the caller checked the target features.
+            unsafe { batch::lanes::ladder::<$v>(st, base, n, m, steps) }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        fn lanes_secret(
+            st: &mut secret::SecretState<Self>,
+            dig: &[u8],
+            even: &[u8],
+            neg: &[u8],
+        ) -> secret::SecretWork {
+            // SAFETY: as above.
+            unsafe { secret::lanes::ladders::<$v>(st, dig, even, neg) }
+        }
+    };
 }
 
 impl GlvField for RawFq {
     const DIMS: usize = 2;
+
+    lanes!(crate::ifma::V);
 
     #[inline(always)]
     fn endo_x(x: RawFq) -> RawFq {
@@ -207,6 +273,8 @@ impl GlvField for RawFq {
 
 impl GlvField for RawFq2 {
     const DIMS: usize = 4;
+
+    lanes!(crate::ifma::V2);
 
     #[inline(always)]
     fn endo_x(x: RawFq2) -> RawFq2 {
