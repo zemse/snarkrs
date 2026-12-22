@@ -132,10 +132,52 @@ export const CIRCUITS: Circuit[] = [
   }
 ];
 
-/// BLS12-381, from the synthetic ladder the native harness uses, under `bls12381/` beside the
-/// BN254 artifacts. The default run's ladder unless the page's curve picker says BN254.
-/// Counts and sizes as above, from `bench/artifacts-bls12381`.
+/// BLS12-381, under `bls12381/` beside the BN254 artifacts: the real circuits above compiled
+/// with `-p bls12381` by `gen-real-bls12381.sh`, then the synthetic ladder the native harness
+/// uses. The default run's ladder unless the page's curve picker says BN254. Counts and sizes
+/// as above, from `bench/artifacts-bls12381`. Railgun has no twin: its EdDSA is on BabyJubJub,
+/// which is not a group over this field.
 export const BLS_CIRCUITS: Circuit[] = [
+  {
+    name: 'bls12381/tornado',
+    label: 'BLS12-381 Tornado Cash',
+    blurb: 'The Merkle membership proof on BLS12-381. Its MiMC and Pedersen keep BN254 constants, so a benchmark, not a secure hash.',
+    constraints: 28275,
+    wires: 28300,
+    zkeyBytes: 20540568,
+    wtnsBytes: 905676,
+    curve: 'bls12381'
+  },
+  {
+    name: 'bls12381/sha256',
+    label: 'BLS12-381 SHA-256',
+    blurb: 'The same SHA-256 circuit on BLS12-381, 59k constraints.',
+    constraints: 59281,
+    wires: 59170,
+    zkeyBytes: 45433104,
+    wtnsBytes: 1893516,
+    curve: 'bls12381'
+  },
+  {
+    name: 'bls12381/rsa2048',
+    label: 'BLS12-381 RSA-2048',
+    blurb: 'The 2048-bit RSA signature check on BLS12-381, 191k constraints.',
+    constraints: 190945,
+    wires: 190035,
+    zkeyBytes: 142325684,
+    wtnsBytes: 6081196,
+    curve: 'bls12381'
+  },
+  {
+    name: 'bls12381/keccak256',
+    label: 'BLS12-381 Keccak-256',
+    blurb: 'Ethereum\u2019s hash on BLS12-381, 239k constraints and a 155 MB key.',
+    constraints: 239176,
+    wires: 240257,
+    zkeyBytes: 154943272,
+    wtnsBytes: 7688300,
+    curve: 'bls12381'
+  },
   {
     name: 'bls12381/js_2x2_d16',
     label: 'BLS12-381 2x2',
