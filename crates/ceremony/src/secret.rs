@@ -15,6 +15,8 @@
 use ark_ec::short_weierstrass::Affine;
 use ark_ff::Zero;
 
+use snarkrs_msm::KeyScale;
+
 use crate::{CeremonyCurve, CeremonyError, Group};
 
 /// Refuse `points`, which start at point `at` of `what` in section `section` (0 for a file
@@ -43,7 +45,7 @@ pub(crate) fn check<C: CeremonyCurve, G: Group<C>>(
 /// `P_i *= first * inc^i` in place for a contribution's private `first` and `inc`, after
 /// [`check`] on the points.
 pub(crate) fn apply_key<C: CeremonyCurve, G: Group<C>>(
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
     points: &mut [Affine<G::Config>],
     first: C::ScalarField,
     inc: C::ScalarField,

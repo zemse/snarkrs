@@ -20,14 +20,13 @@ mod imp {
     use snarkrs_ceremony::{contribute, phase1, ContributionParams};
     use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Affine, G2Affine};
     use snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony;
-    use snarkrs_msm::bls12_381::BlsKeyScale;
-    use snarkrs_msm::AccelError;
+    use snarkrs_msm::{AccelError, KeyScale};
 
     type C = Bls12_381;
 
     /// A key scale with its secret calls timed.
     struct Timed<'a> {
-        inner: &'a dyn BlsKeyScale,
+        inner: &'a dyn KeyScale<C>,
         ns: AtomicU64,
         calls: AtomicU64,
     }
@@ -43,7 +42,7 @@ mod imp {
         }
     }
 
-    impl BlsKeyScale for Timed<'_> {
+    impl KeyScale<C> for Timed<'_> {
         fn name(&self) -> &'static str {
             self.inner.name()
         }
@@ -81,7 +80,7 @@ mod imp {
         };
         let (input, output) = (Path::new(input), Path::new(output));
         let metal;
-        let inner: &dyn BlsKeyScale = match backend.as_str() {
+        let inner: &dyn KeyScale<C> = match backend.as_str() {
             "cpu" => &BlsCeremony,
             "metal" => {
                 metal = BlsMetalCeremony::new()?;

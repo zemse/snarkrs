@@ -240,7 +240,7 @@ pub fn challenge_contribute_source_of<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,
     source: KeySource<'_>,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<ChallengeResponse, CeremonyError> {
     let rng = source.secret_rng("powersoftau challenge contribute")?;
     crate::write::staged(response, |stage| {
@@ -265,7 +265,7 @@ pub fn challenge_contribute_of<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,
     entropy: &str,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<ChallengeResponse, CeremonyError> {
     challenge_contribute_source_of::<C>(challenge, response, KeySource::Entropy(entropy), scale)
 }
@@ -287,7 +287,7 @@ pub fn challenge_contribute_with_of<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,
     rng: CeremonyRng,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<ChallengeResponse, CeremonyError> {
     challenge_contribute_source_of::<C>(challenge, response, KeySource::Rng(rng), scale)
 }
@@ -296,7 +296,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,
     mut rng: CeremonyRng,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<ChallengeResponse, CeremonyError> {
     let mut input = File::open(challenge)?;
     let size = input.metadata()?.len();
@@ -368,7 +368,7 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
     first: &C::ScalarField,
     inc: &C::ScalarField,
     what: &str,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<(), CeremonyError> {
     let chunk = stream_chunk(G::SG).min(n_points.max(1));
     let mut u = vec![0u8; chunk * G::SG];

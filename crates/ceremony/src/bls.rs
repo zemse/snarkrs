@@ -32,10 +32,8 @@ use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective};
 use snarkrs_field::DomainOf;
 use snarkrs_msm::bls12_381::accel::cpu_mul_sums;
 use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, Pt};
-use snarkrs_msm::bls12_381::{
-    subgroup, BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend, MsmCurve,
-};
-use snarkrs_msm::AccelError;
+use snarkrs_msm::bls12_381::{subgroup, BlsAccelGroup, BlsGroupFft, BlsMsmBackend, MsmCurve};
+use snarkrs_msm::{AccelError, KeyScale};
 
 use crate::ptau::{PtauOf, S_TAU_G1};
 use crate::setup::{PointTerm, SlotRange, MULTIEXP_MIN_TERMS};
@@ -56,7 +54,7 @@ impl BlsCeremony {
     pub const NAME: &'static str = "cpu";
 }
 
-impl BlsKeyScale for BlsCeremony {
+impl KeyScale<Bls12_381> for BlsCeremony {
     fn name(&self) -> &'static str {
         Self::NAME
     }
@@ -194,9 +192,10 @@ pub fn apply_key<P: BlsAccelGroup>(points: &mut [Affine<P>], first: Fr, inc: Fr)
 }
 
 /// `P_i *= first * inc^i` in place on `key`, or on [`crate::ark`]'s literal arithmetic
-/// when a point is outside the subgroup.
+/// when a point is outside the subgroup: [`crate::Group::apply_key`]'s policy, for a
+/// caller generic over the curve config rather than the group.
 pub fn apply_key_with<P: BlsAccelGroup>(
-    key: &dyn BlsKeyScale,
+    key: &dyn KeyScale<Bls12_381>,
     points: &mut [Affine<P>],
     first: Fr,
     inc: Fr,
@@ -218,7 +217,7 @@ pub fn apply_key_with<P: BlsAccelGroup>(
 /// [`crate::secret`] checks before it calls this: there is no literal path here, since a
 /// point outside the subgroup must never meet the secret.
 pub fn apply_secret_key_with<P: BlsAccelGroup>(
-    key: &dyn BlsKeyScale,
+    key: &dyn KeyScale<Bls12_381>,
     points: &mut [Affine<P>],
     first: Fr,
     inc: Fr,

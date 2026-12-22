@@ -314,7 +314,7 @@ pub fn contribute_source_of<C: CeremonyCurve>(
     zkey_out: &Path,
     name: Option<&str>,
     source: KeySource<'_>,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     let provenance = source.open(name)?;
     apply::<C>(zkey_in, zkey_out, provenance, key)
@@ -339,7 +339,7 @@ pub fn contribute_of<C: CeremonyCurve>(
     zkey_out: &Path,
     name: Option<&str>,
     entropy: &str,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     contribute_source_of::<C>(zkey_in, zkey_out, name, KeySource::Entropy(entropy), key)
 }
@@ -363,7 +363,7 @@ pub fn contribute_with_of<C: CeremonyCurve>(
     zkey_out: &Path,
     name: Option<&str>,
     rng: CeremonyRng,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     contribute_source_of::<C>(zkey_in, zkey_out, name, KeySource::Rng(rng), key)
 }
@@ -393,7 +393,7 @@ pub fn beacon_of<C: CeremonyCurve>(
     name: Option<&str>,
     beacon_hash: &[u8],
     num_iterations_exp: u8,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     let source = KeySource::Beacon {
         hash: beacon_hash,
@@ -409,7 +409,7 @@ fn apply<C: CeremonyCurve>(
     zkey_in: &Path,
     zkey_out: &Path,
     provenance: Provenance,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     crate::write::staged(zkey_out, |stage| {
         apply_inner::<C>(zkey_in, stage, provenance, key)
@@ -420,7 +420,7 @@ fn apply_inner<C: CeremonyCurve>(
     zkey_in: &Path,
     zkey_out: &Path,
     provenance: Provenance,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     let secret = provenance.is_secret();
     let Provenance {
@@ -505,7 +505,7 @@ fn apply_key_to_section<C: CeremonyCurve>(
     id: u32,
     k: C::ScalarField,
     secret: bool,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<(), CeremonyError> {
     let sg1 = C::SG1;
     if !body.len().is_multiple_of(sg1) {

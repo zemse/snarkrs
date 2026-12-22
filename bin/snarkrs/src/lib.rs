@@ -18,7 +18,7 @@ pub mod publish;
 use anyhow::Result;
 use snarkrs_ceremony::{BlsCeremony, CpuGroupFft, CpuKeyScale};
 use snarkrs_groth16::{cpu::CpuBackend, Backend};
-use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsMsmBackend};
 use snarkrs_msm::{AccelError, CheckedGroupFft, CpuMsm, GroupFft, KeyScale, MsmBackend};
 
 /// Whether CPUID reports BMI2 (leaf 7 EBX bit 8) and ADX (bit 19), given the highest
@@ -646,7 +646,9 @@ pub fn bls_fft_backend(kind: CeremonyKind) -> Result<Box<dyn BlsGroupFft>> {
 /// `ptau beacon` takes 3.4 s on CUDA against 20.8 on the CPU at power 16 and 0.56 against
 /// 1.38 at power 12; only a key as small as js_1x1_d8's pays more for the context than it
 /// saves (`zkey beacon` 0.54 s against 0.45).
-pub fn bls_key_backend(kind: CeremonyKind) -> Result<Box<dyn BlsKeyScale>> {
+pub fn bls_key_backend(
+    kind: CeremonyKind,
+) -> Result<Box<dyn KeyScale<snarkrs_field::bls12_381::Bls12_381>>> {
     match kind.named() {
         None => Ok(match bls_metal_auto() {
             Some(m) => m,

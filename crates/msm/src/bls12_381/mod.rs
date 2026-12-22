@@ -31,7 +31,9 @@ mod ifma;
 mod shifted;
 pub mod subgroup;
 
-pub use accel::{BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
+#[allow(deprecated)]
+pub use accel::BlsKeyScale;
+pub use accel::{BlsAccelGroup, BlsGroupFft, BlsMsmBackend};
 pub use grouped::{msm_grouped_on, Groups};
 pub use shifted::{msm_shifted, ShiftedBases, ShiftedG1};
 

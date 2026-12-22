@@ -305,7 +305,7 @@ pub fn bellman_contribute_source_of<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     source: KeySource<'_>,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<Digest, CeremonyError> {
     let rng = source.secret_rng("zkey bellman contribute")?;
     crate::write::staged(output, |stage| {
@@ -330,7 +330,7 @@ pub fn bellman_contribute_of<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     entropy: &str,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<Digest, CeremonyError> {
     bellman_contribute_source_of::<C>(input, output, KeySource::Entropy(entropy), scale)
 }
@@ -352,7 +352,7 @@ pub fn bellman_contribute_with_of<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     rng: CeremonyRng,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<Digest, CeremonyError> {
     bellman_contribute_source_of::<C>(input, output, KeySource::Rng(rng), scale)
 }
@@ -361,7 +361,7 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     mut rng: CeremonyRng,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<Digest, CeremonyError> {
     let (sg1, sg2) = (C::SG1, C::SG2);
     let input = File::open(input)?;

@@ -5,10 +5,11 @@
 //! keeps the tuned paths it had before there was a second curve (raw-limb GLV ladders,
 //! the XYZZ group FFT, and whatever [`KeyScale`], [`GroupFft`] or [`MsmBackend`] a caller
 //! hands in), so its machine code and its output are the same. BLS12-381's seams are
-//! [`BlsKeyScale`], [`BlsGroupFft`] and [`BlsMsmBackend`]: [`BlsCeremony`] on the CPU, or a device
-//! engine, behind [`crate::bls`]'s subgroup checks, with [`crate::ark`]'s literal
-//! arithmetic for a point outside the subgroup. A contribution's private scalars are the
-//! exception on both curves: [`crate::secret`] refuses such a point.
+//! [`KeyScale<Bls12_381>`](KeyScale), [`BlsGroupFft`] and [`BlsMsmBackend`]: [`BlsCeremony`]
+//! on the CPU, or a device engine, behind [`crate::bls`]'s subgroup checks, with
+//! [`crate::ark`]'s literal arithmetic for a point outside the subgroup. A contribution's
+//! private scalars are the exception on both curves: [`crate::secret`] refuses such a
+//! point.
 
 use ark_ec::short_weierstrass::Affine;
 use ark_ec::CurveGroup;
@@ -16,8 +17,9 @@ use ark_ff::Zero;
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, Curve, DomainOf};
-use snarkrs_msm::bls12_381::{batch, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
-use snarkrs_msm::{glv, AccelError, GroupFft, KeyScale, MsmBackend};
+pub use snarkrs_msm::accel::{G1, G2};
+use snarkrs_msm::bls12_381::{batch, BlsGroupFft, BlsMsmBackend};
+use snarkrs_msm::{glv, AccelError, GroupFft, KeyScale, MsmBackend, SeamCurve, SeamGroup};
 
 use crate::bls::BlsCeremony;
 use crate::ptau::PtauOf;
@@ -29,11 +31,13 @@ use crate::CeremonyError;
 
 /// A pairing curve the ceremony runs on, with the engine behind each of its three seams.
 ///
-/// The seams are associated types rather than trait objects of one shape, because BN254's
-/// are the `snarkrs-msm` traits over raw limbs that the Metal and CUDA crates implement,
-/// and nothing implements them for another curve. A command takes `&C::KeyScale<'_>` and so on,
-/// and [`CeremonyCurve::cpu_key_scale`] and its siblings are the CPU engine of each.
-pub trait CeremonyCurve: Curve + Sized {
+/// The key scale is one trait on both curves, [`KeyScale<C>`](KeyScale), so a command takes
+/// `&dyn KeyScale<C>`. The group FFT and the multiexp are associated types rather than
+/// trait objects of one shape, because BN254's are the `snarkrs-msm` traits over raw limbs
+/// that the Metal and CUDA crates implement, and nothing implements them for another
+/// curve; a command takes `&C::GroupFft<'_>` and `&C::Msm<'_>`.
+/// [`CeremonyCurve::cpu_key_scale`] and its siblings are the CPU engine of each.
+pub trait CeremonyCurve: Curve + SeamCurve + Sized {
     /// Bytes per uncompressed G1 point on disk, snarkjs' `sG1`.
     const SG1: usize = 2 * Self::N8Q;
     /// Bytes per uncompressed G2 point on disk, snarkjs' `sG2`.
@@ -57,11 +61,11 @@ pub trait CeremonyCurve: Curve + Sized {
 
     /// Whether setup's engines need every Lagrange base in the order-r subgroup, as GLV
     /// ladders do. Setup checks the blocks it opens on every curve and refuses a ptau that
-    /// fails; this says only whether the multiexps may then skip their own check.
+    /// fails; this says only whether the multiexps may then skip their own check. Where it
+    /// holds, [`Group::apply_key`] also checks its points and hands a batch outside the
+    /// subgroup to [`crate::ark`]'s literal arithmetic; where it does not, there is no scan.
     const CHECKS_SUBGROUP: bool = false;
 
-    /// `batchApplyKey`, both phases.
-    type KeyScale<'a>: ?Sized + Sync + 'a;
     /// `G.lagrangeEvaluations`, `prepare phase2` and `convert`.
     type GroupFft<'a>: ?Sized + Sync + 'a;
     /// The multiexp of `ptau verify`, `zkey verify` and `groth16 setup`.
@@ -69,11 +73,15 @@ pub trait CeremonyCurve: Curve + Sized {
     /// The scalar NTT `ptau verify` and `zkey verify` take, with whatever it caches.
     type Ntt;
 
-    fn cpu_key_scale() -> &'static Self::KeyScale<'static>;
+    /// `batchApplyKey` on the CPU, both phases.
+    fn cpu_key_scale() -> &'static dyn KeyScale<Self>;
     fn cpu_group_fft() -> &'static Self::GroupFft<'static>;
     fn cpu_msm() -> Box<Self::Msm<'static>>;
     fn msm_name(msm: &Self::Msm<'_>) -> &'static str;
-    fn key_scale_name(key: &Self::KeyScale<'_>) -> &'static str;
+    #[deprecated(note = "call `key.name()`")]
+    fn key_scale_name(key: &dyn KeyScale<Self>) -> &'static str {
+        key.name()
+    }
     fn new_ntt() -> Self::Ntt;
     /// In-place forward NTT over snarkjs' roots, natural order in and out.
     fn ntt_forward(ntt: &Self::Ntt, domain: &DomainOf<Self>, a: &mut [Self::ScalarField]);
@@ -105,41 +113,47 @@ pub trait CeremonyCurve: Curve + Sized {
         a
     }
 
-    /// `P_i *= first * inc^i` in place.
+    /// `P_i *= first * inc^i` in place: [`Group::apply_key`] on [`G1`].
+    #[inline]
     fn apply_key_g1(
-        key: &Self::KeyScale<'_>,
-        points: &mut [Self::G1Affine],
-        first: Self::ScalarField,
-        inc: Self::ScalarField,
-    ) -> Result<(), AccelError>;
-    fn apply_key_g2(
-        key: &Self::KeyScale<'_>,
-        points: &mut [Self::G2Affine],
-        first: Self::ScalarField,
-        inc: Self::ScalarField,
-    ) -> Result<(), AccelError>;
-    /// [`Self::apply_key_g1`] when `first` and `inc` are a contribution's private scalars
-    /// (`contribute`, never `beacon`, whose key anyone recomputes): the constant-time
-    /// ladders of `snarkrs_msm::glv::secret` on BN254 and of
-    /// `snarkrs_msm::bls12_381::batch` on BLS12-381, unless the engine brings its own.
-    /// Every point must be on the curve and in the order-r subgroup: the callers go
-    /// through [`crate::secret`], which checks.
-    fn apply_secret_key_g1(
-        key: &Self::KeyScale<'_>,
+        key: &dyn KeyScale<Self>,
         points: &mut [Self::G1Affine],
         first: Self::ScalarField,
         inc: Self::ScalarField,
     ) -> Result<(), AccelError> {
-        Self::apply_key_g1(key, points, first, inc)
+        <G1 as Group<Self>>::apply_key(key, points, first, inc)
+    }
+    /// [`Self::apply_key_g1`] on G2.
+    #[inline]
+    fn apply_key_g2(
+        key: &dyn KeyScale<Self>,
+        points: &mut [Self::G2Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    ) -> Result<(), AccelError> {
+        <G2 as Group<Self>>::apply_key(key, points, first, inc)
+    }
+    /// [`Self::apply_key_g1`] when `first` and `inc` are a contribution's private scalars
+    /// (`contribute`, never `beacon`, whose key anyone recomputes):
+    /// [`Group::apply_secret_key`] on [`G1`].
+    #[inline]
+    fn apply_secret_key_g1(
+        key: &dyn KeyScale<Self>,
+        points: &mut [Self::G1Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    ) -> Result<(), AccelError> {
+        <G1 as Group<Self>>::apply_secret_key(key, points, first, inc)
     }
     /// [`Self::apply_secret_key_g1`] on G2.
+    #[inline]
     fn apply_secret_key_g2(
-        key: &Self::KeyScale<'_>,
+        key: &dyn KeyScale<Self>,
         points: &mut [Self::G2Affine],
         first: Self::ScalarField,
         inc: Self::ScalarField,
     ) -> Result<(), AccelError> {
-        Self::apply_key_g2(key, points, first, inc)
+        <G2 as Group<Self>>::apply_secret_key(key, points, first, inc)
     }
 
     fn msm_g1(
@@ -258,7 +272,7 @@ pub trait CeremonyCurve: Curve + Sized {
     /// inverse is a binary GCD whose steps follow the value.
     fn secret_fr_inv(x: &Self::ScalarField) -> Self::ScalarField;
     /// `p * k` for a private `k` and a `p` on the curve and in the order-r subgroup: the
-    /// constant-time ladder of [`Self::apply_secret_key_g1`], a batch of one, on the CPU.
+    /// constant-time ladder of [`SeamCurve::scale_secret_g1`], a batch of one.
     fn secret_mul_g1(p: &Self::G1Affine, k: &Self::ScalarField) -> Self::G1Affine;
     /// [`Self::secret_mul_g1`] on G2.
     fn secret_mul_g2(p: &Self::G2Affine, k: &Self::ScalarField) -> Self::G2Affine;
@@ -309,12 +323,11 @@ impl CeremonyCurve for Bn254 {
     const G2_COFACTOR: &'static [u64] = &BN254_G2_COFACTOR;
     const SWEEP_PROVES_SUBGROUP: bool = true;
 
-    type KeyScale<'a> = dyn KeyScale + 'a;
     type GroupFft<'a> = dyn GroupFft + 'a;
     type Msm<'a> = dyn MsmBackend + 'a;
     type Ntt = snarkrs_ntt::CpuNtt;
 
-    fn cpu_key_scale() -> &'static (dyn KeyScale + 'static) {
+    fn cpu_key_scale() -> &'static dyn KeyScale {
         &crate::CpuKeyScale
     }
 
@@ -330,10 +343,6 @@ impl CeremonyCurve for Bn254 {
         msm.name()
     }
 
-    fn key_scale_name(key: &Self::KeyScale<'_>) -> &'static str {
-        key.name()
-    }
-
     fn new_ntt() -> snarkrs_ntt::CpuNtt {
         snarkrs_ntt::CpuNtt::new()
     }
@@ -345,46 +354,6 @@ impl CeremonyCurve for Bn254 {
         a: &mut [snarkrs_field::Fr],
     ) {
         ntt.ntt(domain, a, snarkrs_ntt::Direction::Forward);
-    }
-
-    #[inline]
-    fn apply_key_g1(
-        key: &Self::KeyScale<'_>,
-        points: &mut [snarkrs_field::G1Affine],
-        first: snarkrs_field::Fr,
-        inc: snarkrs_field::Fr,
-    ) -> Result<(), AccelError> {
-        key.apply_key_g1(points, first, inc)
-    }
-
-    #[inline]
-    fn apply_key_g2(
-        key: &Self::KeyScale<'_>,
-        points: &mut [snarkrs_field::G2Affine],
-        first: snarkrs_field::Fr,
-        inc: snarkrs_field::Fr,
-    ) -> Result<(), AccelError> {
-        key.apply_key_g2(points, first, inc)
-    }
-
-    /// [`KeyScale::apply_secret_key_g1`]: the CPU's constant-time ladders unless `key` has
-    /// a path of its own that promises not to follow the scalar, as the Metal engine's does.
-    fn apply_secret_key_g1(
-        key: &Self::KeyScale<'_>,
-        points: &mut [snarkrs_field::G1Affine],
-        first: snarkrs_field::Fr,
-        inc: snarkrs_field::Fr,
-    ) -> Result<(), AccelError> {
-        key.apply_secret_key_g1(points, first, inc)
-    }
-
-    fn apply_secret_key_g2(
-        key: &Self::KeyScale<'_>,
-        points: &mut [snarkrs_field::G2Affine],
-        first: snarkrs_field::Fr,
-        inc: snarkrs_field::Fr,
-    ) -> Result<(), AccelError> {
-        key.apply_secret_key_g2(points, first, inc)
     }
 
     #[inline]
@@ -552,12 +521,11 @@ impl CeremonyCurve for Bls12_381 {
     const CHECKS_SUBGROUP: bool = true;
     const H_COEFF_BOUND: Option<u128> = Some(snarkrs_field::bls12_381::point::GLV_LAMBDA);
 
-    type KeyScale<'a> = dyn BlsKeyScale + 'a;
     type GroupFft<'a> = dyn BlsGroupFft + 'a;
     type Msm<'a> = dyn BlsMsmBackend + 'a;
     type Ntt = ();
 
-    fn cpu_key_scale() -> &'static (dyn BlsKeyScale + 'static) {
+    fn cpu_key_scale() -> &'static dyn KeyScale<Bls12_381> {
         &BlsCeremony
     }
 
@@ -571,10 +539,6 @@ impl CeremonyCurve for Bls12_381 {
 
     fn msm_name(msm: &Self::Msm<'_>) -> &'static str {
         msm.name()
-    }
-
-    fn key_scale_name(key: &Self::KeyScale<'_>) -> &'static str {
-        key.name()
     }
 
     fn first_outside_g1(points: &[Self::G1Affine]) -> Option<usize> {
@@ -615,42 +579,6 @@ impl CeremonyCurve for Bls12_381 {
         a: Vec<Self::ScalarField>,
     ) -> Vec<Self::ScalarField> {
         snarkrs_ntt::bls12_381::coset_ntt(domain, inc, first, a)
-    }
-
-    fn apply_key_g1(
-        key: &Self::KeyScale<'_>,
-        points: &mut [Self::G1Affine],
-        first: Self::ScalarField,
-        inc: Self::ScalarField,
-    ) -> Result<(), AccelError> {
-        crate::bls::apply_key_with(key, points, first, inc)
-    }
-
-    fn apply_key_g2(
-        key: &Self::KeyScale<'_>,
-        points: &mut [Self::G2Affine],
-        first: Self::ScalarField,
-        inc: Self::ScalarField,
-    ) -> Result<(), AccelError> {
-        crate::bls::apply_key_with(key, points, first, inc)
-    }
-
-    fn apply_secret_key_g1(
-        key: &Self::KeyScale<'_>,
-        points: &mut [Self::G1Affine],
-        first: Self::ScalarField,
-        inc: Self::ScalarField,
-    ) -> Result<(), AccelError> {
-        crate::bls::apply_secret_key_with(key, points, first, inc)
-    }
-
-    fn apply_secret_key_g2(
-        key: &Self::KeyScale<'_>,
-        points: &mut [Self::G2Affine],
-        first: Self::ScalarField,
-        inc: Self::ScalarField,
-    ) -> Result<(), AccelError> {
-        crate::bls::apply_secret_key_with(key, points, first, inc)
     }
 
     fn msm_g1(
@@ -769,16 +697,11 @@ impl CeremonyCurve for Bls12_381 {
     }
 }
 
-/// G1, as a parameter of the code [`Group`] makes generic over the two groups.
-pub struct G1;
-/// G2, likewise.
-pub struct G2;
-
-/// The two groups a ceremony file holds points of, with the encodings and engine calls
-/// that differ between them. Every per-group loop in the crate is one function over this
-/// rather than a pair.
-pub trait Group<C: CeremonyCurve>: Send + Sync + 'static {
-    type Config: ark_ec::short_weierstrass::SWCurveConfig<ScalarField = C::ScalarField>;
+/// The two groups a ceremony file holds points of, [`G1`] and [`G2`], with the encodings
+/// and engine calls that differ between them. Every per-group loop in the crate is one
+/// function over this rather than a pair. The key scale's fan-out to `_g1` or `_g2` is
+/// [`SeamGroup`]'s, shared with code outside the ceremony.
+pub trait Group<C: CeremonyCurve>: SeamGroup<C> {
     /// `sG`, bytes on disk; the uncompressed hash form is the same width.
     const SG: usize;
     /// `scG`, bytes compressed.
@@ -806,19 +729,43 @@ pub trait Group<C: CeremonyCurve>: Send + Sync + 'static {
         rng: &mut CeremonyRng,
         sums: &mut [ark_ec::short_weierstrass::Projective<Self::Config>],
     );
+    /// `P_i *= first * inc^i` in place on `key`, its CPU path below
+    /// [`KeyScale::min_points`] ([`CeremonyCurve::cpu_key_scale`]), or [`crate::ark`]'s
+    /// literal arithmetic for a batch with a point outside the subgroup where
+    /// [`CeremonyCurve::CHECKS_SUBGROUP`] holds, since the engines' GLV ladders are right
+    /// only inside it. BN254 takes neither: its engines run every call, unchecked.
+    #[inline]
     fn apply_key(
-        key: &C::KeyScale<'_>,
+        key: &dyn KeyScale<C>,
         points: &mut [Affine<Self::Config>],
         first: C::ScalarField,
         inc: C::ScalarField,
-    ) -> Result<(), AccelError>;
-    /// [`CeremonyCurve::apply_secret_key_g1`] or `_g2`.
+    ) -> Result<(), AccelError> {
+        if C::CHECKS_SUBGROUP && Self::first_outside(points).is_some() {
+            crate::ark::apply_key(points, first, inc);
+            return Ok(());
+        }
+        let key = if points.len() < key.min_points() {
+            C::cpu_key_scale()
+        } else {
+            key
+        };
+        Self::apply_key_on(key, points, first, inc)
+    }
+    /// [`Self::apply_key`] when `first` and `inc` are a contribution's private scalars:
+    /// `key`'s constant-time path: the ladders of `snarkrs_msm::glv::secret` on BN254 and
+    /// of `snarkrs_msm::bls12_381::batch` on BLS12-381, unless the engine brings its own.
+    /// Every point must be on the curve and in the order-r subgroup: the callers go
+    /// through [`crate::secret`], which checks, so there is no literal path here.
+    #[inline]
     fn apply_secret_key(
-        key: &C::KeyScale<'_>,
+        key: &dyn KeyScale<C>,
         points: &mut [Affine<Self::Config>],
         first: C::ScalarField,
         inc: C::ScalarField,
-    ) -> Result<(), AccelError>;
+    ) -> Result<(), AccelError> {
+        Self::apply_secret_key_on(key, points, first, inc)
+    }
     fn msm(
         msm: &C::Msm<'_>,
         bases: &[Affine<Self::Config>],
@@ -837,7 +784,6 @@ pub trait Group<C: CeremonyCurve>: Send + Sync + 'static {
 }
 
 impl<C: CeremonyCurve> Group<C> for G1 {
-    type Config = C::G1Config;
     const SG: usize = C::SG1;
     const SCG: usize = C::SCG1;
     const NAME: &'static str = "G1";
@@ -872,24 +818,6 @@ impl<C: CeremonyCurve> Group<C> for G1 {
         crate::ark::sweep(points, rng, sums)
     }
     #[inline]
-    fn apply_key(
-        key: &C::KeyScale<'_>,
-        points: &mut [C::G1Affine],
-        first: C::ScalarField,
-        inc: C::ScalarField,
-    ) -> Result<(), AccelError> {
-        C::apply_key_g1(key, points, first, inc)
-    }
-    #[inline]
-    fn apply_secret_key(
-        key: &C::KeyScale<'_>,
-        points: &mut [C::G1Affine],
-        first: C::ScalarField,
-        inc: C::ScalarField,
-    ) -> Result<(), AccelError> {
-        C::apply_secret_key_g1(key, points, first, inc)
-    }
-    #[inline]
     fn msm(
         msm: &C::Msm<'_>,
         bases: &[C::G1Affine],
@@ -916,7 +844,6 @@ impl<C: CeremonyCurve> Group<C> for G1 {
 }
 
 impl<C: CeremonyCurve> Group<C> for G2 {
-    type Config = C::G2Config;
     const SG: usize = C::SG2;
     const SCG: usize = C::SCG2;
     const NAME: &'static str = "G2";
@@ -953,24 +880,6 @@ impl<C: CeremonyCurve> Group<C> for G2 {
     }
     fn sweep(points: &[C::G2Affine], rng: &mut CeremonyRng, sums: &mut [C::G2]) {
         C::sweep_g2(points, rng, sums)
-    }
-    #[inline]
-    fn apply_key(
-        key: &C::KeyScale<'_>,
-        points: &mut [C::G2Affine],
-        first: C::ScalarField,
-        inc: C::ScalarField,
-    ) -> Result<(), AccelError> {
-        C::apply_key_g2(key, points, first, inc)
-    }
-    #[inline]
-    fn apply_secret_key(
-        key: &C::KeyScale<'_>,
-        points: &mut [C::G2Affine],
-        first: C::ScalarField,
-        inc: C::ScalarField,
-    ) -> Result<(), AccelError> {
-        C::apply_secret_key_g2(key, points, first, inc)
     }
     #[inline]
     fn msm(

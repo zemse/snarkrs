@@ -354,8 +354,8 @@ impl Job {
 
 /// A job's points, in whichever group its section holds.
 enum Batch<C: CeremonyCurve> {
-    G1(Vec<Affine<<G1 as Group<C>>::Config>>),
-    G2(Vec<Affine<<G2 as Group<C>>::Config>>),
+    G1(Vec<Affine<C::G1Config>>),
+    G2(Vec<Affine<C::G2Config>>),
 }
 
 /// [`Group`] with its points in a [`Batch`].
@@ -404,7 +404,7 @@ fn read_job<C: CeremonyCurve, G: Batched<C>>(
 
 /// `P_i *= t * inc^i` on a job's points, which [`read_job`] has checked.
 fn scale_job<C: CeremonyCurve, G: Batched<C>>(
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
     job: &Job,
     batch: &mut Batch<C>,
     t: C::ScalarField,
@@ -479,11 +479,11 @@ fn kept_point<C: CeremonyCurve, G: Batched<C>, F: zeroize::Zeroize>(
 
 /// What [`process_sections`] keeps for the contribution record.
 struct Kept<C: CeremonyCurve> {
-    tau_g1: Affine<<G1 as Group<C>>::Config>,
-    tau_g2: Affine<<G2 as Group<C>>::Config>,
-    alpha_g1: Affine<<G1 as Group<C>>::Config>,
-    beta_g1: Affine<<G1 as Group<C>>::Config>,
-    beta_g2: Affine<<G2 as Group<C>>::Config>,
+    tau_g1: Affine<C::G1Config>,
+    tau_g2: Affine<C::G2Config>,
+    alpha_g1: Affine<C::G1Config>,
+    beta_g1: Affine<C::G1Config>,
+    beta_g2: Affine<C::G2Config>,
 }
 
 /// Transform the five sections into the new file, hashing the compressed form into the
@@ -500,7 +500,7 @@ fn process_sections<C: CeremonyCurve>(
     w: &mut BinFileWriter,
     plans: &[SectionPlan<C::ScalarField>; 5],
     response: &mut Transcript,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<Kept<C>, CeremonyError> {
     let jobs = Job::split(plans, C::SG1, C::SG2);
     let width = |job: &Job, g1: usize, g2: usize| job.n * if job.g2 { g2 } else { g1 };
@@ -640,7 +640,7 @@ fn apply_contribution<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     provenance: Provenance,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<Phase1Report, CeremonyError> {
     crate::write::staged(ptau_out, |stage| {
         apply_contribution_inner::<C>(ptau_in, stage, provenance, scale)
@@ -651,7 +651,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     provenance: Provenance,
-    scale: &C::KeyScale<'_>,
+    scale: &dyn KeyScale<C>,
 ) -> Result<Phase1Report, CeremonyError> {
     let secret = provenance.is_secret();
     let Provenance {
@@ -827,7 +827,7 @@ pub fn contribute_source_of<C: CeremonyCurve>(
     ptau_out: &Path,
     name: Option<&str>,
     source: KeySource<'_>,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<Phase1Report, CeremonyError> {
     let provenance = source.open(name)?;
     apply_contribution::<C>(ptau_in, ptau_out, provenance, key)
@@ -852,7 +852,7 @@ pub fn contribute_of<C: CeremonyCurve>(
     ptau_out: &Path,
     name: Option<&str>,
     entropy: &str,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<Phase1Report, CeremonyError> {
     contribute_source_of::<C>(ptau_in, ptau_out, name, KeySource::Entropy(entropy), key)
 }
@@ -877,7 +877,7 @@ pub fn contribute_with_of<C: CeremonyCurve>(
     ptau_out: &Path,
     params: ContributionParams,
     rng: CeremonyRng,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<Phase1Report, CeremonyError> {
     let provenance = Provenance::of(ContributionKind::Contribute, params, rng);
     apply_contribution::<C>(ptau_in, ptau_out, provenance, key)
@@ -908,7 +908,7 @@ pub fn beacon_of<C: CeremonyCurve>(
     name: Option<&str>,
     beacon_hash: &[u8],
     num_iterations_exp: u8,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) -> Result<Phase1Report, CeremonyError> {
     let source = KeySource::Beacon {
         hash: beacon_hash,

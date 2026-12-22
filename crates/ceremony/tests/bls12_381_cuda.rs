@@ -40,7 +40,8 @@ use snarkrs_cuda::inject;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr};
 use snarkrs_field::{AffineRepr, CurveGroup, PrimeGroup, Zero};
 use snarkrs_msm::bls12_381::accel::cpu_mul_sums;
-use snarkrs_msm::bls12_381::{BlsAccelGroup, BlsGroupFft, BlsKeyScale, BlsMsmBackend};
+use snarkrs_msm::bls12_381::{BlsAccelGroup, BlsGroupFft, BlsMsmBackend};
+use snarkrs_msm::KeyScale;
 
 type C = Bls12_381;
 
@@ -295,7 +296,7 @@ fn contribute_and_beacon_are_the_cpus_bytes() {
     let rng = || rng_from_entropy_with(&[11u8; 64], "bls cuda key entropy");
     for (key, tag) in [
         (C::cpu_key_scale(), "cpu"),
-        (&gpu as &dyn BlsKeyScale, "gpu"),
+        (&gpu as &dyn KeyScale<C>, "gpu"),
     ] {
         let t = Instant::now();
         phase1::contribute_with_of::<C>(&src, &f(&format!("{tag}.c.ptau")), params(), rng(), key)
@@ -329,7 +330,7 @@ fn contribute_and_beacon_are_the_cpus_bytes() {
     }
     for (key, tag) in [
         (C::cpu_key_scale(), "cpu"),
-        (&gpu as &dyn BlsKeyScale, "gpu"),
+        (&gpu as &dyn KeyScale<C>, "gpu"),
     ] {
         contribute::contribute_source_of::<C>(
             &zkey,

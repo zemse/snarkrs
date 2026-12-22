@@ -43,8 +43,8 @@ use snarkrs_msm::bls12_381::accel::check_terms;
 use snarkrs_msm::bls12_381::accel::cpu_mul_sums;
 use snarkrs_msm::bls12_381::batch::{self, BatchCurve};
 use snarkrs_msm::bls12_381::BlsAccelGroup;
-use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
-use snarkrs_msm::AccelError;
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsMsmBackend};
+use snarkrs_msm::{AccelError, KeyScale};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1315,7 +1315,7 @@ fn shape(op: &'static str, points: usize, scalars: usize) -> Result<(), AccelErr
     Ok(())
 }
 
-impl BlsKeyScale for BlsMetalCeremony {
+impl KeyScale<Bls12_381> for BlsMetalCeremony {
     fn name(&self) -> &'static str {
         NAME
     }

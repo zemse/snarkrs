@@ -35,7 +35,8 @@ use snarkrs_ceremony::{phase1, prepare, setup, CeremonyCurve, ContributionParams
 use snarkrs_field::bls12_381::{g1, Bls12_381, Fr, G1Projective};
 use snarkrs_field::{AffineRepr, CurveGroup, PrimeGroup};
 use snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony;
-use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsMsmBackend};
+use snarkrs_msm::KeyScale;
 
 type C = Bls12_381;
 
@@ -127,7 +128,7 @@ fn small_ceremony_on_metal_matches_cpu_and_snarkjs() {
         return;
     };
     let metal = metal.with_min_block(2).with_min_points(1);
-    let (key, fft, msm): (&dyn BlsKeyScale, &dyn BlsGroupFft, &dyn BlsMsmBackend) =
+    let (key, fft, msm): (&dyn KeyScale<C>, &dyn BlsGroupFft, &dyn BlsMsmBackend) =
         (&metal, &metal, &metal);
     let cpu_key = C::cpu_key_scale();
     let dir = scratch("small");

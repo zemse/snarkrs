@@ -68,7 +68,8 @@ use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr};
 use snarkrs_field::DomainOf;
 use snarkrs_formats::binfile::{self, BinFile};
 use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, SecretWork};
-use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale};
+use snarkrs_msm::bls12_381::BlsGroupFft;
+use snarkrs_msm::KeyScale;
 
 type C = Bls12_381;
 

@@ -1,19 +1,21 @@
-//! The three seams of BLS12-381's ceremony, beside BN254's [`crate::KeyScale`],
-//! [`crate::GroupFft`] and [`crate::MsmBackend`].
+//! The seams of BLS12-381's ceremony that keep a shape of their own, beside BN254's
+//! [`crate::GroupFft`] and [`crate::MsmBackend`]; the key scale is [`crate::KeyScale`] on
+//! both curves.
 //!
 //! Here rather than in `snarkrs-ceremony` for the reason [`crate::accel`] gives: a backend
 //! crate implements them without depending on the ceremony's file readers. They take ark
 //! affines, not BN254's raw XYZZ, which the BLS raw layer converts for free, and are cut
 //! where a device wants them:
 //!
-//! - [`BlsKeyScale`]: `P_i *= first * inc^i`, every contribute and beacon.
+//! - [`KeyScale<Bls12_381>`](KeyScale): `P_i *= first * inc^i`, every contribute and
+//!   beacon, the seam BN254's engines implement too.
 //! - [`BlsGroupFft`]: one whole block of `G.lagrangeEvaluations`, `prepare phase2` and
 //!   `convert`.
 //! - [`BlsMsmBackend`]: the multiexp of `ptau verify`, `zkey verify` and setup's large
 //!   slots, and [`BlsMsmBackend::mul_sums_g1`], setup's millions of small ones: N terms in,
 //!   one sum per slot out, which on BLS12-381 is most of `groth16 setup`.
 //!
-//! Each says how much work is worth it ([`BlsKeyScale::min_points`],
+//! Each says how much work is worth it ([`KeyScale::min_points`],
 //! [`BlsGroupFft::min_block`], [`BlsMsmBackend::min_points`]); the ceremony keeps anything
 //! shorter on its CPU path, and the defaults (`usize::MAX`) send nothing, which is what the
 //! CPU engine wants. Whatever reaches an engine has passed the ceremony's subgroup check
@@ -25,48 +27,21 @@ use std::cell::RefCell;
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
-use snarkrs_field::bls12_381::{g1, g2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::bls12_381::{
+    g1, g2, Bls12_381, Fr, G1Affine, G1Projective, G2Affine, G2Projective,
+};
 
 use super::batch::{self, BatchCurve, BatchState};
 use super::MsmCurve;
-use crate::AccelError;
+use crate::{AccelError, KeyScale};
 
-/// `batchApplyKey`: replace `P_i` by `P_i * (first * inc^i)` in place, affine out.
-pub trait BlsKeyScale: Send + Sync {
-    fn name(&self) -> &'static str;
+/// BLS12-381's [`KeyScale`], under the name it had before the seam took the curve as a
+/// parameter: every `KeyScale<Bls12_381>` is one.
+#[deprecated(note = "use `snarkrs_msm::KeyScale<Bls12_381>`")]
+pub trait BlsKeyScale: KeyScale<Bls12_381> {}
 
-    /// The fewest points a call should bring; shorter ones stay on the CPU.
-    fn min_points(&self) -> usize {
-        usize::MAX
-    }
-
-    fn apply_key_g1(&self, points: &mut [G1Affine], first: Fr, inc: Fr) -> Result<(), AccelError>;
-    fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError>;
-
-    /// [`Self::apply_key_g1`] when `first` and `inc` are a contribution's private scalars:
-    /// every point in the prime-order subgroup. The CPU's constant-time ladders
-    /// ([`scale_secret`]) whatever the engine, unless it overrides this with a path that
-    /// makes the same promise.
-    fn apply_secret_key_g1(
-        &self,
-        points: &mut [G1Affine],
-        first: Fr,
-        inc: Fr,
-    ) -> Result<(), AccelError> {
-        scale_secret(points, first, inc);
-        Ok(())
-    }
-    /// [`Self::apply_secret_key_g1`] on G2.
-    fn apply_secret_key_g2(
-        &self,
-        points: &mut [G2Affine],
-        first: Fr,
-        inc: Fr,
-    ) -> Result<(), AccelError> {
-        scale_secret(points, first, inc);
-        Ok(())
-    }
-}
+#[allow(deprecated)]
+impl<T: KeyScale<Bls12_381> + ?Sized> BlsKeyScale for T {}
 
 /// `P_i *= first * inc^i` in place for secret `first` and `inc`, every point in the
 /// prime-order subgroup: [`batch::scale_secret_powers`], whose scalars are raw Montgomery
@@ -75,7 +50,7 @@ pub fn scale_secret<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr)
     batch::scale_secret_powers(points, first, inc)
 }
 
-/// What a device engine's own secret key scale ([`BlsKeyScale::apply_secret_key_g1`]) does
+/// What a device engine's own secret key scale ([`KeyScale::apply_secret_key_g1`]) does
 /// on the host, so the engines share it: the scalars, their split and the way back to
 /// affine, none of it following a scalar.
 pub mod secret {
@@ -262,14 +237,14 @@ pub trait BlsAccelGroup: BatchCurve + MsmCurve {
     /// [`BlsGroupFft::cpu_rate_g1`] or `_g2`.
     fn accel_cpu_rate(fft: &dyn BlsGroupFft) -> usize;
     fn accel_apply_key(
-        key: &dyn BlsKeyScale,
+        key: &dyn KeyScale<Bls12_381>,
         points: &mut [Affine<Self>],
         first: Fr,
         inc: Fr,
     ) -> Result<(), AccelError>;
-    /// [`BlsKeyScale::apply_secret_key_g1`] or `_g2`.
+    /// [`KeyScale::apply_secret_key_g1`] or `_g2`.
     fn accel_apply_secret_key(
-        key: &dyn BlsKeyScale,
+        key: &dyn KeyScale<Bls12_381>,
         points: &mut [Affine<Self>],
         first: Fr,
         inc: Fr,
@@ -309,7 +284,7 @@ impl BlsAccelGroup for g1::Config {
         fft.cpu_rate_g1()
     }
     fn accel_apply_key(
-        key: &dyn BlsKeyScale,
+        key: &dyn KeyScale<Bls12_381>,
         points: &mut [G1Affine],
         first: Fr,
         inc: Fr,
@@ -317,7 +292,7 @@ impl BlsAccelGroup for g1::Config {
         key.apply_key_g1(points, first, inc)
     }
     fn accel_apply_secret_key(
-        key: &dyn BlsKeyScale,
+        key: &dyn KeyScale<Bls12_381>,
         points: &mut [G1Affine],
         first: Fr,
         inc: Fr,
@@ -355,7 +330,7 @@ impl BlsAccelGroup for g2::Config {
         fft.cpu_rate_g2()
     }
     fn accel_apply_key(
-        key: &dyn BlsKeyScale,
+        key: &dyn KeyScale<Bls12_381>,
         points: &mut [G2Affine],
         first: Fr,
         inc: Fr,
@@ -363,7 +338,7 @@ impl BlsAccelGroup for g2::Config {
         key.apply_key_g2(points, first, inc)
     }
     fn accel_apply_secret_key(
-        key: &dyn BlsKeyScale,
+        key: &dyn KeyScale<Bls12_381>,
         points: &mut [G2Affine],
         first: Fr,
         inc: Fr,

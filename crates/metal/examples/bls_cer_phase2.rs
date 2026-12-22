@@ -41,8 +41,8 @@ mod imp {
     };
     use snarkrs_formats::binfile::{self, BinFile};
     use snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony;
-    use snarkrs_msm::bls12_381::{BlsKeyScale, BlsMsmBackend};
-    use snarkrs_msm::AccelError;
+    use snarkrs_msm::bls12_381::BlsMsmBackend;
+    use snarkrs_msm::{AccelError, KeyScale};
 
     type C = Bls12_381;
 
@@ -401,7 +401,7 @@ mod imp {
             || compose_points_g2::<C>(acc.b.all(), &bases, &r1cs, dev).unwrap(),
         );
         for (id, chunks) in &sections {
-            let run = |key: &dyn BlsKeyScale, secret: bool| -> Vec<Vec<G1Affine>> {
+            let run = |key: &dyn KeyScale<C>, secret: bool| -> Vec<Vec<G1Affine>> {
                 chunks
                     .iter()
                     .map(|c| {

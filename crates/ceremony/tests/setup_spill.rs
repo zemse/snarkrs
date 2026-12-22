@@ -22,7 +22,7 @@ use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{CeremonyCurve, CpuKeyScale};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::Bn254;
-use snarkrs_msm::CpuMsm;
+use snarkrs_msm::{CpuMsm, KeyScale};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -159,7 +159,7 @@ fn verify_cases<C: CeremonyCurve>(
     r1cs: &Path,
     ptau: &Path,
     msm: &C::Msm<'_>,
-    key: &C::KeyScale<'_>,
+    key: &dyn KeyScale<C>,
 ) {
     let dir = tmp_dir(test);
     let init = dir.join("init.zkey");

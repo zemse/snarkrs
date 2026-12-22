@@ -155,7 +155,7 @@ impl CliCurve for Bls12_381 {
 /// that says why it cannot.
 pub trait CliCeremony: CeremonyCurve {
     /// The batch apply-key behind every contribute and beacon command.
-    fn key_scale(kind: CeremonyKind) -> Result<Box<Self::KeyScale<'static>>>;
+    fn key_scale(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::KeyScale<Self>>>;
 
     /// The group inverse FFT behind `ptau prepare` and `ptau convert`.
     fn group_fft(kind: CeremonyKind) -> Result<Box<Self::GroupFft<'static>>>;
@@ -179,7 +179,7 @@ impl CliCeremony for Bn254 {
 }
 
 impl CliCeremony for Bls12_381 {
-    fn key_scale(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::bls12_381::BlsKeyScale>> {
+    fn key_scale(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::KeyScale<Bls12_381>>> {
         crate::bls_key_backend(kind)
     }
 

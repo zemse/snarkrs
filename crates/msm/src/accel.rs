@@ -22,8 +22,10 @@
 //! kernel that would not build, never a numeric one, so the error carries which backend and
 //! which primitive rather than anything about the input.
 
+use ark_ec::short_weierstrass::{Affine, SWCurveConfig};
+use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::raw::{RawFq, RawFq2};
-use snarkrs_field::{Fr, G1Affine, G2Affine};
+use snarkrs_field::{Bn254, Curve, Fr};
 
 use crate::xyzz::Xyzz;
 
@@ -219,8 +221,62 @@ impl GroupFft for CheckedGroupFft<dyn GroupFft> {
     }
 }
 
+/// A curve the ceremony seams take: what [`KeyScale`]'s defaults need of it beyond
+/// [`Curve`], the CPU's constant-time ladders and the shortest call worth an engine.
+pub trait SeamCurve: Curve {
+    /// [`KeyScale::min_points`]' default: 0 on BN254, whose engines take every call they
+    /// are given, and `usize::MAX` on BLS12-381, where the ceremony keeps everything on its
+    /// CPU path unless the engine opts in.
+    const KEY_MIN_POINTS: usize;
+
+    /// `P_i *= first * inc^i` in place for secret `first` and `inc`, every point in the
+    /// prime-order subgroup: [`crate::glv::secret::scale_secret`] on BN254 and
+    /// [`crate::bls12_381::accel::scale_secret`] on BLS12-381.
+    fn scale_secret_g1(
+        points: &mut [Self::G1Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    );
+    /// [`Self::scale_secret_g1`] on G2.
+    fn scale_secret_g2(
+        points: &mut [Self::G2Affine],
+        first: Self::ScalarField,
+        inc: Self::ScalarField,
+    );
+}
+
+impl SeamCurve for Bn254 {
+    const KEY_MIN_POINTS: usize = 0;
+
+    fn scale_secret_g1(points: &mut [snarkrs_field::G1Affine], first: Fr, inc: Fr) {
+        crate::glv::secret::scale_secret(points, first, inc)
+    }
+    fn scale_secret_g2(points: &mut [snarkrs_field::G2Affine], first: Fr, inc: Fr) {
+        crate::glv::secret::scale_secret(points, first, inc)
+    }
+}
+
+impl SeamCurve for Bls12_381 {
+    const KEY_MIN_POINTS: usize = usize::MAX;
+
+    fn scale_secret_g1(
+        points: &mut [snarkrs_field::bls12_381::G1Affine],
+        first: snarkrs_field::bls12_381::Fr,
+        inc: snarkrs_field::bls12_381::Fr,
+    ) {
+        crate::bls12_381::accel::scale_secret(points, first, inc)
+    }
+    fn scale_secret_g2(
+        points: &mut [snarkrs_field::bls12_381::G2Affine],
+        first: snarkrs_field::bls12_381::Fr,
+        inc: snarkrs_field::bls12_381::Fr,
+    ) {
+        crate::bls12_381::accel::scale_secret(points, first, inc)
+    }
+}
+
 /// `batchApplyKey` (`build_curve_jacobian_a0.js:1289-1310`): replace `P_i` by
-/// `P_i * (first * inc^i)` in place.
+/// `P_i * (first * inc^i)` in place, on either curve; `dyn KeyScale` is BN254's.
 ///
 /// `inc == 1` is the constant-scalar case both zkey commands use, and it is not a separate
 /// entry point because it is not a separate kernel: `Fr::one().pow(k)` is exactly one, so
@@ -234,32 +290,121 @@ impl GroupFft for CheckedGroupFft<dyn GroupFft> {
 /// command. Montgomery's trick needs exactly one inversion per batch, so a backend with no
 /// device-side inverse can legitimately take the single accumulated product back to the
 /// host for it.
-pub trait KeyScale: Send + Sync {
+pub trait KeyScale<C: SeamCurve = Bn254>: Send + Sync {
     fn name(&self) -> &'static str;
-    fn apply_key_g1(&self, points: &mut [G1Affine], first: Fr, inc: Fr) -> Result<(), AccelError>;
-    fn apply_key_g2(&self, points: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError>;
+
+    /// The fewest points a call should bring; the ceremony keeps shorter ones on its CPU
+    /// path. [`SeamCurve::KEY_MIN_POINTS`] unless the engine says otherwise.
+    fn min_points(&self) -> usize {
+        C::KEY_MIN_POINTS
+    }
+
+    fn apply_key_g1(
+        &self,
+        points: &mut [C::G1Affine],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError>;
+    fn apply_key_g2(
+        &self,
+        points: &mut [C::G2Affine],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError>;
 
     /// [`Self::apply_key_g1`] when `first` and `inc` are a contribution's private scalars:
     /// every point in the prime-order subgroup. The CPU's constant-time ladders
-    /// ([`crate::glv::secret::scale_secret`]) whatever the engine, unless it overrides
-    /// this with a path that makes the same promise.
+    /// ([`SeamCurve::scale_secret_g1`]) whatever the engine, unless it overrides this with
+    /// a path that makes the same promise.
     fn apply_secret_key_g1(
         &self,
-        points: &mut [G1Affine],
-        first: Fr,
-        inc: Fr,
+        points: &mut [C::G1Affine],
+        first: C::ScalarField,
+        inc: C::ScalarField,
     ) -> Result<(), AccelError> {
-        crate::glv::secret::scale_secret(points, first, inc);
+        C::scale_secret_g1(points, first, inc);
         Ok(())
     }
     /// [`Self::apply_secret_key_g1`] on G2.
     fn apply_secret_key_g2(
         &self,
-        points: &mut [G2Affine],
-        first: Fr,
-        inc: Fr,
+        points: &mut [C::G2Affine],
+        first: C::ScalarField,
+        inc: C::ScalarField,
     ) -> Result<(), AccelError> {
-        crate::glv::secret::scale_secret(points, first, inc);
+        C::scale_secret_g2(points, first, inc);
         Ok(())
+    }
+}
+
+/// G1, as a parameter of the code [`SeamGroup`] makes generic over the two groups.
+pub struct G1;
+/// G2, likewise.
+pub struct G2;
+
+/// One group of `C`'s call into [`KeyScale`], so code generic over the group reaches the
+/// method of its own: `_g1` for [`G1`], `_g2` for [`G2`], on either curve.
+pub trait SeamGroup<C: SeamCurve>: Send + Sync + 'static {
+    type Config: SWCurveConfig<ScalarField = C::ScalarField>;
+
+    /// [`KeyScale::apply_key_g1`] or `_g2`.
+    fn apply_key_on(
+        key: &dyn KeyScale<C>,
+        points: &mut [Affine<Self::Config>],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError>;
+    /// [`KeyScale::apply_secret_key_g1`] or `_g2`.
+    fn apply_secret_key_on(
+        key: &dyn KeyScale<C>,
+        points: &mut [Affine<Self::Config>],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError>;
+}
+
+impl<C: SeamCurve> SeamGroup<C> for G1 {
+    type Config = C::G1Config;
+
+    #[inline]
+    fn apply_key_on(
+        key: &dyn KeyScale<C>,
+        points: &mut [Affine<C::G1Config>],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError> {
+        key.apply_key_g1(points, first, inc)
+    }
+    #[inline]
+    fn apply_secret_key_on(
+        key: &dyn KeyScale<C>,
+        points: &mut [Affine<C::G1Config>],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError> {
+        key.apply_secret_key_g1(points, first, inc)
+    }
+}
+
+impl<C: SeamCurve> SeamGroup<C> for G2 {
+    type Config = C::G2Config;
+
+    #[inline]
+    fn apply_key_on(
+        key: &dyn KeyScale<C>,
+        points: &mut [Affine<C::G2Config>],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError> {
+        key.apply_key_g2(points, first, inc)
+    }
+    #[inline]
+    fn apply_secret_key_on(
+        key: &dyn KeyScale<C>,
+        points: &mut [Affine<C::G2Config>],
+        first: C::ScalarField,
+        inc: C::ScalarField,
+    ) -> Result<(), AccelError> {
+        key.apply_secret_key_g2(points, first, inc)
     }
 }

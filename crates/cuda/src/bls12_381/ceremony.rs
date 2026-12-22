@@ -1,7 +1,7 @@
 //! BLS12-381's ceremony seams on CUDA: [`BlsMsmBackend`] behind `groth16 setup` and `zkey
-//! verify`, [`BlsGroupFft`] behind `ptau prepare` and `ptau convert`, [`BlsKeyScale`] behind
-//! every contribute and beacon command. The BN254 twin is `crate::ceremony`, which has no
-//! apply-key kernel.
+//! verify`, [`BlsGroupFft`] behind `ptau prepare` and `ptau convert`,
+//! [`KeyScale<Bls12_381>`](KeyScale) behind every contribute and beacon command. The BN254
+//! twin is `crate::ceremony`, which has no apply-key kernel.
 //!
 //! Both run on the prover's unit (`kernels/bls12_381/{msm,fft}.cu`), so a box that has
 //! proved a BLS key loads it from the caches:
@@ -49,8 +49,8 @@ use snarkrs_field::{Field, One, Zero};
 use snarkrs_gpu_layout::bls12_381::{PackedG1Affine, PackedG2Affine, PackedScalar};
 use snarkrs_groth16::ProveError;
 use snarkrs_msm::bls12_381::accel::check_terms;
-use snarkrs_msm::bls12_381::{BlsGroupFft, BlsKeyScale, BlsMsmBackend};
-use snarkrs_msm::AccelError;
+use snarkrs_msm::bls12_381::{BlsGroupFft, BlsMsmBackend};
+use snarkrs_msm::{AccelError, KeyScale};
 
 use super::backend::{BlsCudaBackend, Gpu};
 use super::msm::{
@@ -662,7 +662,7 @@ impl BlsMsmBackend for BlsCudaCeremony {
     }
 }
 
-impl BlsKeyScale for BlsCudaCeremony {
+impl KeyScale<Bls12_381> for BlsCudaCeremony {
     fn name(&self) -> &'static str {
         "cuda"
     }
