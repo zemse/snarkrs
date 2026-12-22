@@ -237,7 +237,7 @@ js_16x16_d32 (2^18 domain):
 | cpu, M2 Max | 244 ms | 128 ms |
 | metal, M2 Max | 75 ms | 37 ms |
 | wgpu, M2 Max native | 161 ms | 146 ms |
-| wgpu, Chrome on M2 Max | 246 ms | 248 ms |
+| wgpu, Chrome on M2 Max | 257 ms | 248 ms |
 | wgpu, Safari 27.2 on M2 Max | 829-909 ms | |
 | wgpu, Safari on iPhone 17 Pro (iOS 26.3) | 9.7 s | |
 | cuda, T4 | 136 ms | 75 ms |
@@ -254,7 +254,9 @@ so MSMs are cut at 1 M additions a submission there against 4 M elsewhere. The S
 iPhone rows are from before wgpu ran the witness MSMs grouped by value and cut a piece's
 submissions in time (Chrome was 816 ms then, native 309), and have not been run again.
 The cpu, metal and native wgpu rows are `snarkrs bench` warm, medians of three interleaved
-rounds of 15 proofs on 2026-12-22 at `7e1ec06b`.
+rounds of 15 proofs on 2026-12-22 at `7e1ec06b`; Chrome's BLS12-381 cell is the speed test
+page's warm median the same day, and its BN254 cell is from 2026-12-09, as js_16x16_d32 is
+not on the page's BN254 ladder.
 
 gnark keys on BLS12-381 prove on Metal, CUDA and wgpu too, from gnark's A.w and B.w rows
 (js_16x16_d32 converted: wgpu 0.57 s against 2.5 s on the CPU, M2 Max under load 79-94).
