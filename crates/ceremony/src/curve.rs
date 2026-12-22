@@ -203,44 +203,18 @@ pub trait CeremonyCurve: Curve + Sized {
         fft: &Self::GroupFft<'_>,
     ) -> Result<Vec<Self::G1Affine>, CeremonyError>;
 
-    /// One prepared section, every block of it: `processSection` of
-    /// `powersoftau_preparephase2.js:52-70`, from section `from` into the open-to-be
-    /// section `to`.
-    /// A block too big for `spill`'s limit goes through a scratch file
-    /// ([`crate::spill`]).
-    fn prepare_section_g1(
-        src: &PtauOf<Self>,
-        out: &mut BinFileWriter,
-        from: u32,
-        to: u32,
-        fft: &Self::GroupFft<'_>,
-        spill: &Spill,
-    ) -> Result<(), CeremonyError>;
-    fn prepare_section_g2(
-        src: &PtauOf<Self>,
-        out: &mut BinFileWriter,
-        from: u32,
-        to: u32,
-        fft: &Self::GroupFft<'_>,
-        spill: &Spill,
-    ) -> Result<(), CeremonyError>;
-
     /// The four prepared sections of `prepare phase2` in the file's order, `pairs` their
-    /// `(from, to)`: tau in G1, tau in G2, alpha tau and beta tau. One after another
-    /// unless the curve schedules them together.
+    /// `(from, to)`: tau in G1, tau in G2, alpha tau and beta tau, each `processSection` of
+    /// `powersoftau_preparephase2.js:52-70` from section `from` into the open-to-be section
+    /// `to`. A block too big for `spill`'s limit goes through a scratch file
+    /// ([`crate::spill`]).
     fn prepare_sections(
         src: &PtauOf<Self>,
         out: &mut BinFileWriter,
         pairs: [(u32, u32); 4],
         fft: &Self::GroupFft<'_>,
         spill: &Spill,
-    ) -> Result<(), CeremonyError> {
-        let [tau1, tau2, alpha, beta] = pairs;
-        Self::prepare_section_g1(src, out, tau1.0, tau1.1, fft, spill)?;
-        Self::prepare_section_g2(src, out, tau2.0, tau2.1, fft, spill)?;
-        Self::prepare_section_g1(src, out, alpha.0, alpha.1, fft, spill)?;
-        Self::prepare_section_g1(src, out, beta.0, beta.1, fft, spill)
-    }
+    ) -> Result<(), CeremonyError>;
 
     /// One output point per accumulator slot of `groth16 setup`: see
     /// [`crate::setup::compose_points_g1`].
@@ -440,28 +414,6 @@ impl CeremonyCurve for Bn254 {
         fft: &Self::GroupFft<'_>,
     ) -> Result<Vec<snarkrs_field::G1Affine>, CeremonyError> {
         crate::prepare::lagrange_evaluations_g1(points, fft)
-    }
-
-    fn prepare_section_g1(
-        src: &crate::ptau::Ptau,
-        out: &mut BinFileWriter,
-        from: u32,
-        to: u32,
-        fft: &Self::GroupFft<'_>,
-        spill: &Spill,
-    ) -> Result<(), CeremonyError> {
-        crate::prepare::process_section::<snarkrs_field::g1::Config>(src, out, from, to, fft, spill)
-    }
-
-    fn prepare_section_g2(
-        src: &crate::ptau::Ptau,
-        out: &mut BinFileWriter,
-        from: u32,
-        to: u32,
-        fft: &Self::GroupFft<'_>,
-        spill: &Spill,
-    ) -> Result<(), CeremonyError> {
-        crate::prepare::process_section::<snarkrs_field::g2::Config>(src, out, from, to, fft, spill)
     }
 
     fn prepare_sections(
@@ -742,28 +694,6 @@ impl CeremonyCurve for Bls12_381 {
         fft: &Self::GroupFft<'_>,
     ) -> Result<Vec<Self::G1Affine>, CeremonyError> {
         crate::bls::lagrange_evaluations_with(fft, points)
-    }
-
-    fn prepare_section_g1(
-        src: &PtauOf<Self>,
-        out: &mut BinFileWriter,
-        from: u32,
-        to: u32,
-        fft: &Self::GroupFft<'_>,
-        spill: &Spill,
-    ) -> Result<(), CeremonyError> {
-        crate::bls::prepare_section::<crate::G1>(src, out, from, to, fft, spill)
-    }
-
-    fn prepare_section_g2(
-        src: &PtauOf<Self>,
-        out: &mut BinFileWriter,
-        from: u32,
-        to: u32,
-        fft: &Self::GroupFft<'_>,
-        spill: &Spill,
-    ) -> Result<(), CeremonyError> {
-        crate::bls::prepare_section::<crate::G2>(src, out, from, to, fft, spill)
     }
 
     fn prepare_sections(

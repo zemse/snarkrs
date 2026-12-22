@@ -52,8 +52,8 @@
 //! not catch.
 //!
 //! Everything below the command is BN254's tuned transform. [`prepare_phase2_of`] runs the
-//! command on any [`CeremonyCurve`], whose `prepare_section_g1`/`_g2` pick the transform:
-//! this one on BN254, [`crate::ark`]'s on BLS12-381.
+//! command on any [`CeremonyCurve`], whose `prepare_sections` picks the transform: this one
+//! on BN254, [`crate::bls`]'s on BLS12-381.
 
 use std::ops::Range;
 use std::path::Path;
