@@ -13,7 +13,7 @@ use cudarc::driver::sys::{self, CUctx_flags, CUresult};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DriverError,
 };
-use snarkrs_groth16::ProveError;
+use snarkrs_groth16::{FaultKind, ProveError};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -113,17 +113,14 @@ pub(crate) fn elapsed_us(start: &CudaEvent, end: &CudaEvent) -> Result<u64, Prov
 
 /// A driver failure as a [`ProveError`]: [`ProveError::Device`] when [`is_device_fault`]
 /// says the device failed, [`ProveError::Backend`] when this crate misused the driver. A
-/// sticky code's reason also says the context is gone, because nothing here rebuilds it.
+/// sticky code is [`FaultKind::Sticky`] and its reason also says the context is gone,
+/// because nothing here rebuilds it.
 pub(crate) fn fault(reason: String, e: DriverError) -> ProveError {
     if is_device_fault(e.0) {
-        let reason = if is_sticky(e.0) {
-            format!("{reason}; {STICKY}")
+        if is_sticky(e.0) {
+            ProveError::device(BACKEND, FaultKind::Sticky, format!("{reason}; {STICKY}"))
         } else {
-            reason
-        };
-        ProveError::Device {
-            backend: BACKEND,
-            reason,
+            ProveError::device(BACKEND, FaultKind::Other, reason)
         }
     } else {
         bad(reason)
@@ -961,6 +958,11 @@ mod tests {
             assert!(e.is_device_fault(), "{code:?} gave {e}");
             assert_eq!(
                 e.to_string().contains(STICKY),
+                is_sticky(code),
+                "{code:?} gave {e}"
+            );
+            assert_eq!(
+                e.fault_kind() == Some(FaultKind::Sticky),
                 is_sticky(code),
                 "{code:?} gave {e}"
             );

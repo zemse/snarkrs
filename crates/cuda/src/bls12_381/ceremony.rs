@@ -58,14 +58,11 @@ use super::msm::{
     PlanScratch, Points,
 };
 use super::stages::upload;
-use super::{dptr, drv, NAME};
+use super::{dptr, drv, with_retry, NAME};
 use crate::as_words;
 
 pub mod secret;
 pub use secret::SecretDispatch;
-
-/// Attempts a call gets when a readback fails its checks.
-const ATTEMPTS: usize = 2;
 
 /// The longest multiexp run one launch set takes: 2^21 G2 bases are 256 MiB packed, and
 /// the plan's entries another 2^21 per window.
@@ -267,18 +264,10 @@ impl BlsCudaCeremony {
         self.gpu.stream()
     }
 
-    /// `f` under the one-call lock, re-run while it fails with a device error, up to
-    /// [`ATTEMPTS`] in all.
-    fn on_device<T>(&self, mut f: impl FnMut() -> Result<T, ProveError>) -> Result<T, ProveError> {
+    /// `f` under the one-call lock, through [`with_retry`].
+    fn on_device<T>(&self, f: impl FnMut() -> Result<T, ProveError>) -> Result<T, ProveError> {
         let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
-        let mut last = None;
-        for _ in 0..ATTEMPTS {
-            match f() {
-                Err(e @ ProveError::Device { .. }) => last = Some(e),
-                other => return other,
-            }
-        }
-        Err(last.expect("at least one attempt"))
+        with_retry(f)
     }
 
     fn msm<P: CeremonyGroup>(

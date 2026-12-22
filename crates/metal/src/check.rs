@@ -16,7 +16,7 @@
 //! with their `Reduced` impls are `snarkrs_gpu_layout`'s. What stays here is the error a
 //! failure is refused with.
 
-use snarkrs_groth16::ProveError;
+use snarkrs_groth16::{FaultKind, ProveError};
 
 pub(crate) use snarkrs_gpu_layout::Reduced;
 pub(crate) use snarkrs_msm::check::{lost, same_point, spot, xyzz_on_curve, CurveField};
@@ -25,8 +25,9 @@ pub(crate) use snarkrs_msm::check::{lost, same_point, spot, xyzz_on_curve, Curve
 /// backend one, so [`crate::cb::with_retry`] re-runs the submission; the reason names the
 /// submission and what was wrong, in the spelling the MSM's check uses.
 pub(crate) fn wrong(context: &str, what: impl std::fmt::Display) -> ProveError {
-    ProveError::Device {
-        backend: "metal",
-        reason: format!("{context}: {what}: a value read back is not one the GPU wrote"),
-    }
+    ProveError::device(
+        "metal",
+        FaultKind::BadReadback,
+        format!("{context}: {what}: a value read back is not one the GPU wrote"),
+    )
 }

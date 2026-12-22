@@ -34,7 +34,7 @@ use objc2_metal::{
     MTLCommandBufferEncoderInfoErrorKey, MTLCommandBufferErrorOption, MTLCommandBufferStatus,
     MTLCommandEncoderErrorState, MTLCommandQueue, MTLComputeCommandEncoder, MTLSize,
 };
-use snarkrs_groth16::ProveError;
+use snarkrs_groth16::{FaultKind, ProveError};
 
 use crate::mtl::{
     Buffer, CommandBuffer, CommandBufferRef, CommandQueue, CommandQueueRef,
@@ -200,32 +200,35 @@ pub(crate) fn wait_ok(cb: &CommandBufferRef, context: &str) -> Result<(), ProveE
     let status = cb.status();
     #[cfg(any(test, feature = "fault-inject"))]
     if inject::fires() {
-        return Err(ProveError::Device {
-            backend: "metal",
-            reason: format!(
+        return Err(ProveError::device(
+            "metal",
+            FaultKind::Other,
+            format!(
                 "{context}: injected fault (status {})",
                 crate::mtl::status_name(status)
             ),
-        });
+        ));
     }
     #[cfg(any(test, feature = "fault-inject"))]
     if inject::ignored_fires() {
-        return Err(ProveError::Device {
-            backend: "metal",
-            reason: format!("{context}: injected ErrorSubmissionsIgnored"),
-        });
+        return Err(ProveError::device(
+            "metal",
+            FaultKind::QueueRefused,
+            format!("{context}: injected ErrorSubmissionsIgnored"),
+        ));
     }
     if status == MTLCommandBufferStatus::Completed {
         return Ok(());
     }
-    Err(ProveError::Device {
-        backend: "metal",
-        reason: format!(
-            "{context}: command buffer did not complete (status {}){}",
+    let text = error_text(cb);
+    Err(ProveError::device(
+        "metal",
+        fault_kind(&text),
+        format!(
+            "{context}: command buffer did not complete (status {}){text}",
             crate::mtl::status_name(status),
-            error_text(cb)
         ),
-    })
+    ))
 }
 
 /// Attempts at one submission before giving up, counting the first. The ceremony FFT's
@@ -242,39 +245,24 @@ pub(crate) fn backoff(attempt: u32) -> std::time::Duration {
 }
 
 /// What the driver said about a refused submission, read from the `kIOGPU...` name in
-/// its NSError text. The NSError code does not tell them apart (1 for a kill and for a
-/// victim alike), and the text is not an API, so anything unrecognised is [`Self::Other`]
-/// and takes the blind retry.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Refusal {
-    /// `ImpactingInteractivity`: stopped so the display could have the GPU.
-    Kill,
-    /// `InnocentVictim`: discarded by the recovery from another buffer's hang.
-    Victim,
-    /// `Hang`: this buffer was running when the GPU hung.
-    Hang,
-    /// `SubmissionsIgnored`: never run, because its queue had caused GPU errors before.
-    Ignored,
-    /// Anything else: a missing token, H off the field, an unrecognised status.
-    Other,
-}
-
-impl Refusal {
-    pub(crate) fn of(e: &ProveError) -> Self {
-        let ProveError::Device { reason, .. } = e else {
-            return Self::Other;
-        };
-        if reason.contains("ErrorSubmissionsIgnored") {
-            Self::Ignored
-        } else if reason.contains("ErrorImpactingInteractivity") {
-            Self::Kill
-        } else if reason.contains("ErrorInnocentVictim") {
-            Self::Victim
-        } else if reason.contains("ErrorHang") {
-            Self::Hang
-        } else {
-            Self::Other
-        }
+/// its NSError text ([`error_text`]). The NSError code does not tell them apart (1 for a
+/// kill and for a victim alike), and the text is not an API, so anything unrecognised is
+/// [`FaultKind::Other`] and takes the blind retry.
+///
+/// `ImpactingInteractivity` (stopped so the display could have the GPU) and
+/// `InnocentVictim` (discarded by the recovery from another buffer's hang) are
+/// [`FaultKind::Interrupted`], `Hang` (this buffer was running when the GPU hung) is
+/// [`FaultKind::Hang`], and `SubmissionsIgnored` (never run, because its queue had caused GPU
+/// errors before) is [`FaultKind::QueueRefused`].
+fn fault_kind(text: &str) -> FaultKind {
+    if text.contains("ErrorSubmissionsIgnored") {
+        FaultKind::QueueRefused
+    } else if text.contains("ErrorImpactingInteractivity") || text.contains("ErrorInnocentVictim") {
+        FaultKind::Interrupted
+    } else if text.contains("ErrorHang") {
+        FaultKind::Hang
+    } else {
+        FaultKind::Other
     }
 }
 
@@ -368,19 +356,19 @@ pub(crate) fn with_retry<T>(
             Err(e) => {
                 #[cfg(any(test, feature = "fault-inject"))]
                 inject::attempt_failed();
-                let refusal = Refusal::of(&e);
+                let ignored = e.fault_kind() == Some(FaultKind::QueueRefused);
                 let thread = std::thread::current();
                 eprintln!(
                     "metal: attempt {} of {RETRIES} failed on thread {}: {e}{}",
                     attempt + 1,
                     thread.name().unwrap_or("unnamed"),
-                    if refusal == Refusal::Ignored {
+                    if ignored {
                         "; retrying on a new command queue"
                     } else {
                         ""
                     }
                 );
-                wait = refusal != Refusal::Ignored;
+                wait = !ignored;
                 if !wait {
                     queue.renew(&q);
                 }
@@ -514,9 +502,10 @@ impl Seal {
         if got == token.epoch {
             return Ok(());
         }
-        Err(ProveError::Device {
-            backend: "metal",
-            reason: format!(
+        Err(ProveError::device(
+            "metal",
+            FaultKind::Aborted,
+            format!(
                 "{context}: command buffer completed (status {}) but its completion \
                  token is {got:#x}, this submission's is {:#x}: the GPU did not run it to \
                  its end{}",
@@ -524,7 +513,7 @@ impl Seal {
                 token.epoch,
                 error_text(cb)
             ),
-        })
+        ))
     }
 }
 
@@ -983,12 +972,13 @@ mod tests {
     }
 
     fn refused(status: &str) -> ProveError {
-        ProveError::Device {
-            backend: "metal",
-            reason: format!(
+        ProveError::device(
+            "metal",
+            fault_kind(status),
+            format!(
                 "stages 0-1 (gather): command buffer did not complete (status Error): {status}"
             ),
-        }
+        )
     }
 
     /// The four statuses as the driver words them, from the BUG-28 and BUG-29 burst logs.
@@ -997,23 +987,23 @@ mod tests {
         for (status, want) in [
             (
                 "Impacting Interactivity (0000000e:kIOGPUCommandBufferCallbackErrorImpactingInteractivity)",
-                Refusal::Kill,
+                FaultKind::Interrupted,
             ),
             (
                 "Discarded (victim of GPU error/recovery) (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)",
-                Refusal::Victim,
+                FaultKind::Interrupted,
             ),
             (
                 "Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)",
-                Refusal::Hang,
+                FaultKind::Hang,
             ),
             (
                 "Ignored (for causing prior/excessive GPU errors) (00000004:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored)",
-                Refusal::Ignored,
+                FaultKind::QueueRefused,
             ),
-            ("injected fault (status Completed)", Refusal::Other),
+            ("injected fault (status Completed)", FaultKind::Other),
         ] {
-            assert_eq!(Refusal::of(&refused(status)), want, "{status}");
+            assert_eq!(refused(status).fault_kind(), Some(want), "{status}");
         }
     }
 

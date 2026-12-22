@@ -675,12 +675,11 @@ impl BlsMetalCeremony {
         }
         let raw = match ran? {
             (_, true) => {
-                return Err(ProveError::Device {
-                    backend: NAME,
-                    reason: "ceremony group fft readback: the outputs do not sum to the \
-                             first input"
-                        .into(),
-                })
+                return Err(ProveError::device(
+                    NAME,
+                    snarkrs_groth16::FaultKind::BadReadback,
+                    "ceremony group fft readback: the outputs do not sum to the first input",
+                ))
             }
             (raw, false) => raw,
         };
@@ -943,12 +942,12 @@ impl BlsMetalCeremony {
             r => r,
         }
         .and_then(|lost| match lost {
-            true => Err(ProveError::Device {
-                backend: NAME,
-                reason: "ceremony products readback: a product of a point and a nonzero \
-                         scalar is the identity"
-                    .into(),
-            }),
+            true => Err(ProveError::device(
+                NAME,
+                snarkrs_groth16::FaultKind::BadReadback,
+                "ceremony products readback: a product of a point and a nonzero scalar is \
+                 the identity",
+            )),
             false => Ok(()),
         })
     }

@@ -910,14 +910,15 @@ impl BlsMetalCircuit {
         let n = self.n();
         match crate::stages::off_field(&sc.h_std, n, &FR_MODULUS) {
             None => Ok(()),
-            Some((count, first)) => Err(ProveError::Device {
-                backend: NAME,
-                reason: format!(
+            Some((count, first)) => Err(ProveError::device(
+                NAME,
+                snarkrs_groth16::FaultKind::BadReadback,
+                format!(
                     "stages 2-4: {count} of {n} H words are outside the field, the first at \
                      index {first}: the GPU reported the buffer complete but its writes are \
                      not there"
                 ),
-            }),
+            )),
         }
     }
 

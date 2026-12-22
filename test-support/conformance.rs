@@ -173,10 +173,11 @@ mod tests {
             backend: "wgpu",
             reason: expected.into(),
         });
-        let fault: Result<(), ProveError> = Err(ProveError::Device {
-            backend: "wgpu",
-            reason: expected.into(),
-        });
+        let fault: Result<(), ProveError> = Err(ProveError::device(
+            "wgpu",
+            snarkrs_groth16::FaultKind::Lost,
+            expected,
+        ));
         let unrelated: Result<(), ProveError> = Err(ProveError::Backend {
             backend: "wgpu",
             reason: "device unavailable".into(),

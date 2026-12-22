@@ -715,10 +715,11 @@ impl BlsMetalCeremony {
 
 /// A readback that failed its checks.
 fn wrong(what: &str) -> ProveError {
-    ProveError::Device {
-        backend: NAME,
-        reason: format!("secret key scale readback: {what}"),
-    }
+    ProveError::device(
+        NAME,
+        snarkrs_groth16::FaultKind::BadReadback,
+        format!("secret key scale readback: {what}"),
+    )
 }
 
 #[cfg(test)]

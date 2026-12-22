@@ -62,12 +62,9 @@ use super::msm::{
     AccSet, Bases, Group, Groups, MsmFns, MsmTuning, Plan, PlanScratch, Points,
 };
 use super::stages::{upload, wipe, StageFns, StagesResident};
-use super::{bad, dptr, drv, NAME};
+use super::{bad, dptr, drv, with_retry, NAME};
 use crate::as_words;
 use crate::context::{Cuda, PoolTrim};
-
-/// Attempts a proof gets when a readback fails its checks.
-const ATTEMPTS: usize = 2;
 
 /// Context, stream and every kernel, compiled once per process.
 pub(crate) struct Gpu {
@@ -1022,14 +1019,15 @@ impl BlsCudaCircuit {
         s.synchronize()
             .map_err(|e| drv("synchronize H coefficient n - 1", e))?;
         if last.iter().any(|&w| w != 0) {
-            return Err(ProveError::Device {
-                backend: NAME,
-                reason: format!(
+            return Err(ProveError::device(
+                NAME,
+                snarkrs_groth16::FaultKind::BadReadback,
+                format!(
                     "H has a nonzero coefficient {}, so the quotient by the vanishing \
                      polynomial is not exact",
                     n - 1
                 ),
-            });
+            ));
         }
         Ok(())
     }
@@ -1133,20 +1131,6 @@ impl BlsCudaCircuit {
             alloc(self.stream(), n * 8)?,
         ))
     }
-}
-
-/// `f`, run again while it fails with a device error, up to [`ATTEMPTS`] in all. A driver
-/// fault that poisons the context fails the second attempt at its first call; a readback
-/// that failed its checks gets a clean re-run.
-fn with_retry<T>(mut f: impl FnMut() -> Result<T, ProveError>) -> Result<T, ProveError> {
-    let mut last = None;
-    for _ in 0..ATTEMPTS {
-        match f() {
-            Err(e @ ProveError::Device { .. }) => last = Some(e),
-            other => return other,
-        }
-    }
-    Err(last.expect("at least one attempt"))
 }
 
 /// The witness MSMs of one proof, planned; see [`BlsCudaCircuit::witness_job`].

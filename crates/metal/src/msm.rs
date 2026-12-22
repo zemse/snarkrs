@@ -641,13 +641,14 @@ impl MetalMsm {
                 })
                 .collect::<Result<_, _>>()?;
             if let Some(i) = results.iter().position(|r| !r.on_curve()) {
-                return Err(ProveError::Device {
-                    backend: "metal",
-                    reason: format!(
+                return Err(ProveError::device(
+                    "metal",
+                    snarkrs_groth16::FaultKind::BadReadback,
+                    format!(
                         "MSM batch: job {i}'s sum is not a point on the curve: a partial \
                          sum read back is not one the GPU wrote"
                     ),
-                });
+                ));
             }
             Ok(results)
         };

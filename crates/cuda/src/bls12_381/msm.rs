@@ -917,10 +917,11 @@ pub(crate) fn read_points<P: GroupOf>(
 
 /// A readback that fails a check: a device fault, which the backend's attempt loop re-runs.
 pub(crate) fn wrong(what: &str, why: &str) -> ProveError {
-    ProveError::Device {
-        backend: NAME,
-        reason: format!("{what}: {why}: a value read back is not one the GPU wrote"),
-    }
+    ProveError::device(
+        NAME,
+        snarkrs_groth16::FaultKind::BadReadback,
+        format!("{what}: {why}: a value read back is not one the GPU wrote"),
+    )
 }
 
 /// Partials of one plan's set, downloaded and checked: every accumulation's, in order.

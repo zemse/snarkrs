@@ -23,8 +23,9 @@ pub(crate) use snarkrs_msm::check::{lost, same_point, spot, xyzz_on_curve, Curve
 /// backend one, the variant `g16 prove --fallback` retries; the reason names the
 /// operation and what was wrong, in the spelling the Metal checks use.
 pub(crate) fn wrong(context: &str, what: impl std::fmt::Display) -> ProveError {
-    ProveError::Device {
-        backend: crate::context::BACKEND,
-        reason: format!("{context}: {what}: a value read back is not one the GPU wrote"),
-    }
+    ProveError::device(
+        crate::context::BACKEND,
+        snarkrs_groth16::FaultKind::BadReadback,
+        format!("{context}: {what}: a value read back is not one the GPU wrote"),
+    )
 }

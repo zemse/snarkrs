@@ -137,13 +137,34 @@ pub(crate) fn bad(reason: impl Into<String>) -> snarkrs_groth16::ProveError {
 /// fault ([`snarkrs_groth16::ProveError::Device`]) or this crate's misuse.
 pub(crate) fn drv(what: &str, e: cudarc::driver::DriverError) -> snarkrs_groth16::ProveError {
     match crate::context::drv(what, e) {
-        snarkrs_groth16::ProveError::Device { reason, .. } => snarkrs_groth16::ProveError::Device {
-            backend: NAME,
-            reason,
-        },
+        snarkrs_groth16::ProveError::Device { kind, reason, .. } => {
+            snarkrs_groth16::ProveError::device(NAME, kind, reason)
+        }
         snarkrs_groth16::ProveError::Backend { reason, .. } => bad(reason),
         other => other,
     }
+}
+
+/// Attempts a proof or a ceremony call gets when a readback fails its checks.
+const ATTEMPTS: usize = 2;
+
+/// `f`, run again while it fails with a device error, up to [`ATTEMPTS`] in all; a
+/// readback that failed its checks gets a clean re-run. A sticky fault is returned at once,
+/// since the context it poisoned fails the next attempt at its first call.
+pub(crate) fn with_retry<T>(
+    mut f: impl FnMut() -> Result<T, snarkrs_groth16::ProveError>,
+) -> Result<T, snarkrs_groth16::ProveError> {
+    use snarkrs_groth16::{FaultKind, ProveError};
+    let mut last = None;
+    for _ in 0..ATTEMPTS {
+        match f() {
+            Err(e @ ProveError::Device { .. }) if e.fault_kind() != Some(FaultKind::Sticky) => {
+                last = Some(e)
+            }
+            other => return other,
+        }
+    }
+    Err(last.expect("at least one attempt"))
 }
 
 /// `buf`'s device address, as the `u64` a kernel's pointer parameter takes. Every launch

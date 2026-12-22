@@ -56,20 +56,27 @@
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use snarkrs_groth16::ProveError;
+use snarkrs_groth16::{FaultKind, ProveError};
 
 use crate::device::{bad, WgpuBackend};
 use crate::gather::storage_entry;
 
-/// How [`Seal::verify`]'s error begins, so [`is_aborted`] can tell it from the other
-/// [`ProveError::Device`] this backend raises, a lost device, which a retry in the same
-/// process cannot bring back.
+/// How [`Seal::verify`]'s error begins.
 const ABORTED: &str = "the GPU did not run this submission to its end";
 
-/// Whether `e` is a submission the GPU cut short, which is the one device fault worth
-/// running again unchanged. See [`Seal`].
+/// Whether `e` is a submission the GPU cut short ([`FaultKind::Aborted`]), which is the one
+/// device fault worth running again unchanged. The other [`ProveError::Device`] this backend
+/// raises is a lost device ([`FaultKind::Lost`]), which a retry in the same process cannot
+/// bring back. See [`Seal`].
 pub fn is_aborted(e: &ProveError) -> bool {
-    matches!(e, ProveError::Device { backend: "wgpu", reason } if reason.starts_with(ABORTED))
+    matches!(
+        e,
+        ProveError::Device {
+            backend: "wgpu",
+            kind: FaultKind::Aborted,
+            ..
+        }
+    )
 }
 
 /// Which of the next 32 submissions to refuse as if the GPU had cut them short: bit `i`
@@ -384,16 +391,17 @@ impl Seal {
         if got != sealed.epoch {
             // `Device` and not `Backend`, so `snarkrs`'s fallback treats it as the
             // transient it is once the retry in `crate::backend` has given up.
-            return Err(ProveError::Device {
-                backend: "wgpu",
-                reason: format!(
+            return Err(ProveError::device(
+                "wgpu",
+                FaultKind::Aborted,
+                format!(
                     "{ABORTED}: the completion token is {got:#x}, this submission's is \
                      {:#x}. On macOS that is a compute pass aborted for impacting \
                      interactivity while another process held the GPU, which wgpu does \
                      not report",
                     sealed.epoch
                 ),
-            });
+            ));
         }
         Ok(())
     }

@@ -466,10 +466,7 @@ impl WgpuBackend {
         if !self.lost.load(Ordering::SeqCst) {
             return bad(reason);
         }
-        ProveError::Device {
-            backend: "wgpu",
-            reason: reason.into(),
-        }
+        ProveError::device("wgpu", snarkrs_groth16::FaultKind::Lost, reason)
     }
 
     /// Exclusive use of this device for one proof's GPU section: hold it from before the

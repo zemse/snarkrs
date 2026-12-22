@@ -1188,10 +1188,11 @@ pub(crate) fn normalize_g1(src: &Buffer, dst: &Buffer, count: usize) -> Result<(
 
 /// A readback that fails a check: a device fault, which the attempt's retry re-runs.
 pub(crate) fn wrong(what: &str, why: &str) -> ProveError {
-    ProveError::Device {
-        backend: NAME,
-        reason: format!("{what}: {why}: a value read back is not one the GPU wrote"),
-    }
+    ProveError::device(
+        NAME,
+        snarkrs_groth16::FaultKind::BadReadback,
+        format!("{what}: {why}: a value read back is not one the GPU wrote"),
+    )
 }
 
 /// The MSM's value from accumulation `i` of set `set` of `plan`: each window's partials

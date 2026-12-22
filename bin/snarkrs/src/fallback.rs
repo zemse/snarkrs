@@ -15,14 +15,17 @@
 //!
 //! Only those two are retried ([`ProveError::SelfVerify`] and
 //! [`ProveError::is_device_fault`]). A proof the device refused for want of memory
-//! ([`ProveError::DeviceMemory`]) would be refused again, so it goes straight to the CPU and
-//! blames no device. Every other error is deterministic, and a witness that does not satisfy
-//! the circuit fails on the CPU too, which is how the last message tells the two apart.
+//! ([`ProveError::DeviceMemory`]) would be refused again, and a sticky fault
+//! ([`FaultKind::Sticky`], a CUDA context gone for the rest of the process) fails the retry at
+//! its first call, so both go straight to the CPU and blame no device. Every other error is
+//! deterministic, and a witness that does not satisfy the circuit fails on the CPU too, which
+//! is how the last message tells the two apart.
 
 use anyhow::{ensure, Result};
 use snarkrs_field::Fr;
 use snarkrs_groth16::{
-    prove::prove, Groth16Curve, PreparedCircuit, Proof, ProofOf, ProveError, StageTimings,
+    prove::prove, FaultKind, Groth16Curve, PreparedCircuit, Proof, ProofOf, ProveError,
+    StageTimings,
 };
 
 /// The CPU backends' names: there is nowhere further to fall back from one.
@@ -68,7 +71,8 @@ impl std::fmt::Display for Cause {
 pub enum Fallback {
     /// The first proof on `backend` failed; proving again there.
     Retry { backend: &'static str, cause: Cause },
-    /// `backend` refused the proof for want of memory; proving on the CPU without a retry.
+    /// `backend` refused the proof for want of memory, or hit a sticky fault no retry on it
+    /// clears; proving on the CPU without a retry.
     Refused { backend: &'static str, cause: Cause },
     /// The second one failed too; proving on the CPU.
     Cpu { backend: &'static str, cause: Cause },
@@ -78,7 +82,7 @@ pub enum Fallback {
 
 /// [`prove`], retried once on the same backend and then on the CPU when the proof fails its
 /// self-verify or the device faults, and on the CPU at once when the device has too little
-/// memory for it. `cpu` builds the CPU circuit only if it is needed: the
+/// memory for it or its fault is sticky. `cpu` builds the CPU circuit only if it is needed: the
 /// key has usually moved into the accelerator at prepare, so the caller reloads it.
 /// `timings` describe the attempt that produced the proof.
 pub fn prove_with_fallback<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
@@ -111,8 +115,10 @@ pub fn prove_with_fallback_of<
         _ => return Ok(attempt?),
     };
 
-    // Only a device that failed the same proof twice is suspect; one short of memory is not.
-    let suspect = if matches!(cause, Cause::DeviceMemory(_)) {
+    // Only a device that failed the same proof twice is suspect; one short of memory is not,
+    // and one whose context a sticky fault took has failed it once.
+    let sticky = matches!(&attempt, Err(e) if e.fault_kind() == Some(FaultKind::Sticky));
+    let suspect = if sticky || matches!(cause, Cause::DeviceMemory(_)) {
         report(Fallback::Refused { backend, cause });
         false
     } else {
@@ -186,6 +192,8 @@ mod tests {
         Wrong,
         /// A command buffer the OS killed, past the backend's own retries.
         Device,
+        /// A fault that leaves the device context unusable, as a CUDA sticky error does.
+        Sticky,
         /// A batch refused before it ran, for want of device memory.
         Memory,
         /// A wrong proof, then a refusal.
@@ -247,13 +255,21 @@ mod tests {
                         reason: "an MSM batch needs 10 bytes and 9 are available".to_string(),
                     })
                 }
+                Fault::Sticky => {
+                    return Err(ProveError::device(
+                        "faulty",
+                        FaultKind::Sticky,
+                        "msm: launch failed; the context is unusable",
+                    ))
+                }
                 Fault::Device | Fault::DeviceThenKey
                     if left > 1 || matches!(self.fault, Fault::Device) =>
                 {
-                    return Err(ProveError::Device {
-                        backend: "faulty",
-                        reason: "msm: command buffer did not complete".to_string(),
-                    })
+                    return Err(ProveError::device(
+                        "faulty",
+                        FaultKind::Other,
+                        "msm: command buffer did not complete",
+                    ))
                 }
                 Fault::Key | Fault::DeviceThenKey | Fault::Device => {
                     return Err(ProveError::Backend {
@@ -485,6 +501,29 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// A sticky fault fails a retry on the same backend at its first call, so the proof goes
+    /// to the CPU at once, and the device, having failed it once, is not called suspect.
+    #[test]
+    fn a_sticky_fault_goes_straight_to_the_cpu() {
+        let Some(dir) = tiny("a_sticky_fault_goes_straight_to_the_cpu") else {
+            return;
+        };
+        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let (out, steps, built) = run(Fault::Sticky, 2, &w, &dir);
+        assert!(out.is_ok());
+        assert!(built);
+        assert_eq!(
+            steps,
+            [Fallback::Refused {
+                backend: "faulty",
+                cause: Cause::Device(
+                    "backend faulty: device fault: msm: launch failed; the context is unusable"
+                        .to_string()
+                )
+            }]
+        );
     }
 
     /// A device short of memory refuses the same proof again, so the proof goes to the CPU

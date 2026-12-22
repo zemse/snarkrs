@@ -189,10 +189,13 @@ pub enum ProveError {
     },
     /// Work the backend accepted did not complete: a Metal command buffer macOS killed, a
     /// lost wgpu device. Unlike [`Self::Backend`] it says nothing about the witness or the
-    /// key, so the same proof may succeed on a second attempt.
+    /// key, so the same proof may succeed on a second attempt, unless `kind` says otherwise.
+    /// Built with [`Self::device`].
     #[error("backend {backend}: device fault: {reason}")]
+    #[non_exhaustive]
     Device {
         backend: &'static str,
+        kind: FaultKind,
         reason: String,
     },
     /// Work the backend refused before running any of it, because the device has too
@@ -245,12 +248,58 @@ pub enum ProveError {
     Unoptimized,
 }
 
+/// What a [`ProveError::Device`] says the device did, read by the backend where it read the
+/// status, so a retry decision never parses the reason text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FaultKind {
+    /// Stopped or discarded for something outside the work: a Metal command buffer macOS
+    /// killed so the display could have the GPU, or one discarded by the recovery from
+    /// another buffer's hang. A retry runs it again.
+    Interrupted,
+    /// The work was running when the GPU hung.
+    Hang,
+    /// The queue the work went to runs nothing any more: a Metal queue macOS ignores after
+    /// its buffers hung the GPU. A retry on a fresh queue runs it.
+    QueueRefused,
+    /// The work reported complete but did not run to its end: its completion token was
+    /// never written.
+    Aborted,
+    /// A value read back fails its check: off the field, off the curve, or not what the
+    /// host recomputes.
+    BadReadback,
+    /// The device context is unusable for the rest of the process, a CUDA sticky error: a
+    /// retry on the same backend fails the same way.
+    Sticky,
+    /// The device is lost, as wgpu reports it.
+    Lost,
+    /// Any other fault: a status nothing above names, a driver fault that is not sticky.
+    Other,
+}
+
 impl ProveError {
+    /// A [`Self::Device`] from `backend`.
+    pub fn device(backend: &'static str, kind: FaultKind, reason: impl Into<String>) -> Self {
+        Self::Device {
+            backend,
+            kind,
+            reason: reason.into(),
+        }
+    }
+
     /// Whether the device failed, rather than anything the caller passed. Every other variant
     /// fails the same way on a second attempt, and all but [`Self::DeviceMemory`] on the CPU
     /// too.
     pub fn is_device_fault(&self) -> bool {
         matches!(self, Self::Device { .. })
+    }
+
+    /// The kind of a [`Self::Device`], `None` for every other variant.
+    pub fn fault_kind(&self) -> Option<FaultKind> {
+        match self {
+            Self::Device { kind, .. } => Some(*kind),
+            _ => None,
+        }
     }
 }
 

@@ -424,13 +424,14 @@ fn canonical(v: &[u32; 8], modulus: &[u32; 8]) -> bool {
 }
 
 fn off_field_error(context: &str, count: usize, n: usize, first: usize) -> ProveError {
-    ProveError::Device {
-        backend: "metal",
-        reason: format!(
+    ProveError::device(
+        "metal",
+        snarkrs_groth16::FaultKind::BadReadback,
+        format!(
             "{context}: {count} of {n} H words are outside the field, the first at index \
              {first}: the GPU reported the buffer complete but its writes are not there"
         ),
-    }
+    )
 }
 
 type Pool = Arc<Mutex<Vec<Scratch>>>;

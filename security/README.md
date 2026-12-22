@@ -869,7 +869,8 @@ dispatch of any submission is exact by test (`CUT_NEXT`, and `inject::arm_cut` o
 `ee4ced5`). Metal fills every buffer by memcpy into Shared storage and has no blits, so it is
 not exposed to this. CUDA device faults (ECC, watchdog, kernel exceptions, out of
 memory) take the same path since `23354b9`, untested on an NVIDIA GPU; a sticky CUDA error
-leaves the context unusable, so the GPU retry fails at once and the proof falls to the CPU.
+leaves the context unusable, so it is `FaultKind::Sticky`, no retry on the GPU is made, and the
+proof goes straight to the CPU.
 
 **8. `[S]` `proof.json` has no canonical encoding, and our two JSON readers disagree.**
 `json.rs:130-146` and `:156-169` accept any nonzero Jacobian `z` and normalise, so there
