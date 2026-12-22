@@ -194,7 +194,8 @@ fn write_zkey_on<C: Curve, W: Write>(
 /// `vk_alphabeta_12` is `e(alpha_1, beta_2)` in `F12`, nested 2 x 3 x 2 by the tower
 /// `Fq12 = Fq6[w]`, `Fq6 = Fq2[v]` (`engine.js:30-33`).
 ///
-/// `snarkrs-ceremony`'s `vkey` writes the same file for BN254, from decoded points.
+/// The text is [`crate::VerifyingKeyOf::write_snarkjs_json`]'s, which `snarkrs-ceremony`'s
+/// `vkey` writes too.
 ///
 /// A key with `gamma_2 == delta_2`, no phase-2 contribution, is refused before anything is
 /// written ([`crate::unblinded_export_error`]): a verifier given that key accepts forged
@@ -285,47 +286,141 @@ fn write_vkey_on<C: Curve, W: Write>(
     for (i, b) in ic_bytes.chunks_exact(g1_bytes).enumerate() {
         crate::check_g1::<C>(&binfile::g1_of::<C>(b)?, 3, &format!("ic[{i}]"))?;
     }
-    if !allow_unblinded && binfile::g2_of::<C>(gamma_2)? == binfile::g2_of::<C>(delta_2)? {
+    let gamma_g2 = binfile::g2_of::<C>(gamma_2)?;
+    let delta_g2 = binfile::g2_of::<C>(delta_2)?;
+    if !allow_unblinded && gamma_g2 == delta_g2 {
         return Err(crate::unblinded_export_error());
     }
+    let vk = crate::VerifyingKeyOf::<C> {
+        alpha_g1: binfile::g1_of::<C>(alpha_1)?,
+        beta_g2: binfile::g2_of::<C>(beta_2)?,
+        gamma_g2,
+        delta_g2,
+        ic: ic_bytes
+            .chunks_exact(g1_bytes)
+            .map(binfile::g1_of::<C>)
+            .collect::<Result<_, _>>()?,
+    };
+    vk.write_snarkjs_json_on(w)?;
+    Ok(())
+}
 
-    w.begin_object()?;
-    w.field_string("protocol", "groth16")?;
-    w.field_string("curve", C::ID.snarkjs_name())?;
-    w.field_raw("nPublic", &n_public.to_string())?;
-    w.key("vk_alpha_1")?;
-    g1_object::<C, W>(w, alpha_1)?;
-    for (name, p) in [
-        ("vk_beta_2", beta_2),
-        ("vk_gamma_2", gamma_2),
-        ("vk_delta_2", delta_2),
-    ] {
-        w.key(name)?;
-        g2_object::<C, W>(w, p)?;
+impl<C: Curve> crate::VerifyingKeyOf<C> {
+    /// `verification_key.json` as `snarkjs zkey export verificationkey` writes it for a
+    /// zkey holding this key, byte for byte: `zkey_export_verificationkey.js:55-89` builds
+    /// the object and `cli.js:589-601` writes it with bfj at one space, no trailing newline.
+    ///
+    /// Key order is snarkjs' insertion order: `protocol`, `curve`, `nPublic` (a JSON number,
+    /// the one field `stringifyBigInts` leaves alone, `ic.len() - 1`), `vk_alpha_1`,
+    /// `vk_beta_2`, `vk_gamma_2`, `vk_delta_2`, `vk_alphabeta_12`, `IC`. Points are
+    /// `toObject` triples of normal-form decimals, G2 `c0` first, and the identity is
+    /// `["0", "1", "0"]` (`wasm_curve.js:338-356`). `vk_alphabeta_12` is `e(alpha_1,
+    /// beta_2)` in `F12`, nested 2 x 3 x 2 by the tower `Fq12 = Fq6[w]`, `Fq6 = Fq2[v]`
+    /// (`engine.js:30-33`).
+    ///
+    /// No check runs here: the key is written as it is. The zkey exports gate it first.
+    pub fn write_snarkjs_json<W: Write>(&self, out: W) -> std::io::Result<()> {
+        let mut w = JsonWriter::new(BufWriter::new(out));
+        self.write_snarkjs_json_on(&mut w)?;
+        w.finish()?;
+        Ok(())
     }
-    let ab = C::pairing(binfile::g1_of::<C>(alpha_1)?, binfile::g2_of::<C>(beta_2)?).0;
-    let ab: Vec<String> = ab
-        .to_base_prime_field_elements()
-        .map(|x| x.into_bigint().to_string())
-        .collect();
-    w.key("vk_alphabeta_12")?;
-    w.begin_array()?;
-    for half in ab.chunks(6) {
+
+    /// [`Self::write_snarkjs_json`] as a `String`.
+    pub fn to_snarkjs_json(&self) -> String {
+        let mut out = Vec::new();
+        self.write_snarkjs_json(&mut out)
+            .expect("writing to a Vec cannot fail");
+        String::from_utf8(out).expect("the writer emits UTF-8")
+    }
+
+    fn write_snarkjs_json_on<W: Write>(&self, w: &mut JsonWriter<W>) -> std::io::Result<()> {
+        w.begin_object()?;
+        w.field_string("protocol", "groth16")?;
+        w.field_string("curve", C::ID.snarkjs_name())?;
+        w.field_raw("nPublic", &self.ic.len().saturating_sub(1).to_string())?;
+        w.key("vk_alpha_1")?;
+        g1_point::<C, W>(w, &self.alpha_g1)?;
+        for (name, p) in [
+            ("vk_beta_2", &self.beta_g2),
+            ("vk_gamma_2", &self.gamma_g2),
+            ("vk_delta_2", &self.delta_g2),
+        ] {
+            w.key(name)?;
+            g2_point::<C, W>(w, p)?;
+        }
+        let ab: Vec<String> = C::pairing(self.alpha_g1, self.beta_g2)
+            .0
+            .to_base_prime_field_elements()
+            .map(|x| x.into_bigint().to_string())
+            .collect();
+        w.key("vk_alphabeta_12")?;
         w.begin_array()?;
-        for pair in half.chunks(2) {
+        for half in ab.chunks(6) {
             w.begin_array()?;
-            for c in pair {
-                w.string(c)?;
+            for pair in half.chunks(2) {
+                w.begin_array()?;
+                for c in pair {
+                    w.string(c)?;
+                }
+                w.end()?;
             }
             w.end()?;
         }
         w.end()?;
+        w.key("IC")?;
+        w.begin_array()?;
+        for p in &self.ic {
+            g1_point::<C, W>(w, p)?;
+        }
+        w.end()?;
+        w.end()
     }
-    w.end()?;
-    w.key("IC")?;
-    g1_section::<C, W>(w, file, 3, 0, n_public as usize + 1)?;
-    w.end()?;
-    Ok(())
+}
+
+/// `G1.toObject` of a decoded point, as [`g1_object`] writes a stored one.
+fn g1_point<C: Curve, W: Write>(w: &mut JsonWriter<W>, p: &C::G1Affine) -> std::io::Result<()> {
+    w.begin_array()?;
+    match p.xy() {
+        None => {
+            for c in ["0", "1", "0"] {
+                w.string(c)?;
+            }
+        }
+        Some((x, y)) => {
+            w.string(&x.into_bigint().to_string())?;
+            w.string(&y.into_bigint().to_string())?;
+            w.string("1")?;
+        }
+    }
+    w.end()
+}
+
+/// `G2.toObject` of a decoded point, as [`g2_object`] writes a stored one.
+fn g2_point<C: Curve, W: Write>(w: &mut JsonWriter<W>, p: &C::G2Affine) -> std::io::Result<()> {
+    let pairs: [[String; 2]; 3] = match p.xy() {
+        None => [["0", "0"], ["1", "0"], ["0", "0"]].map(|c| c.map(String::from)),
+        Some((x, y)) => [
+            [
+                x.c0.into_bigint().to_string(),
+                x.c1.into_bigint().to_string(),
+            ],
+            [
+                y.c0.into_bigint().to_string(),
+                y.c1.into_bigint().to_string(),
+            ],
+            ["1".into(), "0".into()],
+        ],
+    };
+    w.begin_array()?;
+    for pair in &pairs {
+        w.begin_array()?;
+        for c in pair {
+            w.string(c)?;
+        }
+        w.end()?;
+    }
+    w.end()
 }
 
 fn at_infinity(what: &str) -> ZkeyError {
@@ -470,4 +565,31 @@ pub(crate) fn g2_object<C: Curve, W: Write>(
 /// `misc.js:53-56`, a floor log2 over 32 bits that returns 0 for 0.
 fn js_log2(v: u32) -> u32 {
     v.checked_ilog2().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The identity is the one point whose encoding no artifact pins, because no
+    /// well-formed key carries one. Both spellings are ffjavascript's `toObject`
+    /// (`wasm_curve.js:338-345`), which is what `zkey export verificationkey` writes
+    /// through.
+    #[test]
+    fn the_identity_is_the_projective_zero_in_both_groups() {
+        let vk = crate::VerifyingKey {
+            alpha_g1: G1Affine::identity(),
+            beta_g2: G2Affine::identity(),
+            gamma_g2: G2Affine::identity(),
+            delta_g2: G2Affine::identity(),
+            ic: vec![G1Affine::identity()],
+        };
+        let v: serde_json::Value = serde_json::from_str(&vk.to_snarkjs_json()).unwrap();
+        assert_eq!(v["IC"], serde_json::json!([["0", "1", "0"]]));
+        assert_eq!(
+            v["vk_beta_2"],
+            serde_json::json!([["0", "0"], ["1", "0"], ["0", "0"]])
+        );
+        assert_eq!(v["nPublic"], serde_json::json!(0));
+    }
 }

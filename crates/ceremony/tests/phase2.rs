@@ -122,6 +122,7 @@ fn exports_refuse_a_key_with_no_phase2_contribution() {
         "export_solidity_verifier",
         solidity::export_solidity_verifier(&c0, &dir.join("v.sol")).unwrap_err(),
     );
+    #[allow(deprecated)]
     refused(
         "verification_key_json",
         vkey::verification_key_json(&c0).unwrap_err(),

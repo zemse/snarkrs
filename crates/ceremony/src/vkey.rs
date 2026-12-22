@@ -2,8 +2,8 @@
 //! IC, as snarkjs' `verification_key.json`.
 //!
 //! `zkey_export_verificationkey.js:55-89` builds the object and `cli.js:589-601` writes it
-//! with one space of indentation per level. Key order is JS object insertion order, so
-//! `IC` is last because `vKey.IC` is assigned after the literal. `vk_beta_1` and
+//! with bfj at one space of indentation per level. Key order is JS object insertion order,
+//! so `IC` is last because `vKey.IC` is assigned after the literal. `vk_beta_1` and
 //! `vk_delta_1` are **not** exported: only the four points a verifier needs, plus IC.
 //!
 //! Three encoding details, none of them the same as anything on disk:
@@ -19,123 +19,32 @@
 //! `vk_alphabeta_12` is `e(alpha_1, beta_2)` in `F12`, nested 2 x 3 x 2 for twelve decimal
 //! strings (`engine.js:30-33`). It is redundant, a precomputed pairing verifiers may use.
 //!
-//! This crate already reads a `verification_key.json` on the proving side
-//! ([`snarkrs_formats::VerifyingKey::from_json`]), so the two must agree on field names. The file
-//! written here is byte-identical to snarkjs' for all thirteen artifacts, whitespace
-//! included: `bfj` at `{space: 1}` is `JSON.stringify(v, null, 1)` and ends without a
-//! trailing newline.
+//! The text is [`snarkrs_formats::VerifyingKeyOf::write_snarkjs_json`]'s, the one writer of
+//! this file, byte-identical to snarkjs' for all thirteen artifacts, whitespace included.
+//! bfj's layout is `JSON.stringify(v, null, 1)`'s except on an empty container, which a
+//! verification key never holds ([`snarkrs_formats::json_out`]).
 
 use std::path::Path;
 
 use serde_json::Value;
-use snarkrs_field::{Bn254, Fq, Fq2, G1Affine, G2Affine, Pairing};
+use snarkrs_field::Bn254;
+use snarkrs_formats::VerifyingKeyOf;
 
-use crate::CeremonyError;
+use crate::{CeremonyCurve, CeremonyError};
 
-/// A coordinate as snarkjs writes it: the normal-form integer in decimal.
-///
-/// arkworks' `Display` for a field element is `into_bigint().to_string()`, which is
-/// exactly that, so this is the same value `snarkrs_groth16::json::dec` produces. That helper is
-/// not reachable from here (`snarkrs-groth16` is not a dependency of this crate, and the manifest
-/// is fixed), and one `to_string` is not worth a dependency edge.
-fn dec<F: std::fmt::Display>(x: F) -> Value {
-    Value::String(x.to_string())
-}
-
-/// `[x, y, "1"]`, ffjavascript's projective triple with `z` normalised.
-///
-/// The identity is `[0, 1, 0]` and not the affine `(0, 0)` on disk: the affine zero is not
-/// a point on the curve, and a verifier that reads it back would reject it. An `IC` entry
-/// is the identity when a public signal appears in no constraint, which is rare but not
-/// impossible.
-fn g1_json(p: &G1Affine) -> Value {
-    if p.infinity {
-        Value::Array(vec![
-            dec(Fq::from(0u64)),
-            dec(Fq::from(1u64)),
-            dec(Fq::from(0u64)),
-        ])
-    } else {
-        Value::Array(vec![dec(p.x), dec(p.y), dec(Fq::from(1u64))])
-    }
-}
-
-/// `[c0, c1]`, the opposite of the `c1`-first order the same coordinate takes in a
-/// transcript hash ([`crate::transcript::g2_uncompressed`]).
-fn fq2_json(x: &Fq2) -> Value {
-    Value::Array(vec![dec(x.c0), dec(x.c1)])
-}
-
-/// [`g1_json`] over Fq2, so the identity is `[[0,0], [1,0], [0,0]]`: ffjavascript's
-/// `toObject` returns `[F.zero, F.one, F.zero]` for the zero point
-/// (`wasm_curve.js:338-345`) and `F.one` over Fq2 is `[1, 0]`. Unreachable from a
-/// well-formed header, where none of `vk_beta_2`, `vk_gamma_2` and `vk_delta_2` is ever
-/// the identity.
-fn g2_json(p: &G2Affine) -> Value {
-    if p.infinity {
-        Value::Array(vec![
-            fq2_json(&Fq2::new(Fq::from(0u64), Fq::from(0u64))),
-            fq2_json(&Fq2::new(Fq::from(1u64), Fq::from(0u64))),
-            fq2_json(&Fq2::new(Fq::from(0u64), Fq::from(0u64))),
-        ])
-    } else {
-        Value::Array(vec![
-            fq2_json(&p.x),
-            fq2_json(&p.y),
-            fq2_json(&Fq2::new(Fq::from(1u64), Fq::from(0u64))),
-        ])
-    }
-}
-
-/// The keys in snarkjs' insertion order, which is the order they appear in the file.
-///
-/// `serde_json::Value`'s map is a `BTreeMap` here (the `preserve_order` feature is off in
-/// this workspace), so the order cannot live in the `Value` and has to be carried
-/// alongside it. [`verification_key_json`] hands back the `Value` for callers that only
-/// read fields; [`export_verification_key`] formats from this list so the file matches.
-fn fields(zkey: &Path, allow_unblinded: bool) -> Result<Vec<(&'static str, Value)>, CeremonyError> {
-    let (header, ic) = crate::solidity::export_points::<Bn254>(zkey, allow_unblinded)?;
-    Ok(key_fields(
-        &header.alpha_g1,
-        &header.beta_g2,
-        &header.gamma_g2,
-        &header.delta_g2,
-        &ic,
-    ))
-}
-
-/// [`fields`] for the points themselves, wherever they came from. `nPublic` is
-/// `ic.len() - 1`, which is what section 2 holds for any key whose section 3 parsed.
-fn key_fields(
-    alpha_g1: &G1Affine,
-    beta_g2: &G2Affine,
-    gamma_g2: &G2Affine,
-    delta_g2: &G2Affine,
-    ic: &[G1Affine],
-) -> Vec<(&'static str, Value)> {
-    // `e(alpha_1, beta_2)` in F12, nested 2 x 3 x 2 by the tower Fq12 = Fq2(Fq6(Fq2)).
-    // Redundant, and only ever a precomputation a verifier may skip the pairing with.
-    let ab = Bn254::pairing(*alpha_g1, *beta_g2).0;
-    let alphabeta = Value::Array(
-        [ab.c0, ab.c1]
-            .iter()
-            .map(|c| Value::Array([c.c0, c.c1, c.c2].iter().map(fq2_json).collect()))
-            .collect(),
-    );
-
-    vec![
-        ("protocol", Value::String("groth16".into())),
-        ("curve", Value::String("bn128".into())),
-        // The one field that is not a string: `stringifyBigInts` passes a plain number
-        // through untouched (`ffjavascript/src/utils_bigint.js:23-25`).
-        ("nPublic", Value::from(ic.len().saturating_sub(1))),
-        ("vk_alpha_1", g1_json(alpha_g1)),
-        ("vk_beta_2", g2_json(beta_g2)),
-        ("vk_gamma_2", g2_json(gamma_g2)),
-        ("vk_delta_2", g2_json(delta_g2)),
-        ("vk_alphabeta_12", alphabeta),
-        ("IC", Value::Array(ic.iter().map(g1_json).collect())),
-    ]
+/// The verifying key in `zkey`, through [`crate::solidity::export_points`]'s gates.
+fn verifying_key<C: CeremonyCurve>(
+    zkey: &Path,
+    allow_unblinded: bool,
+) -> Result<VerifyingKeyOf<C>, CeremonyError> {
+    let (header, ic) = crate::solidity::export_points::<C>(zkey, allow_unblinded)?;
+    Ok(VerifyingKeyOf {
+        alpha_g1: header.alpha_g1,
+        beta_g2: header.beta_g2,
+        gamma_g2: header.gamma_g2,
+        delta_g2: header.delta_g2,
+        ic,
+    })
 }
 
 /// Build the JSON object from a zkey's section 2 and section 3.
@@ -146,24 +55,20 @@ fn key_fields(
 /// A key with `gamma_g2 == delta_g2`, no phase-2 contribution, is refused
 /// ([`snarkrs_formats::unblinded_export_error`]): a verifier given it accepts forged
 /// proofs. snarkjs exports it.
+#[deprecated(note = "parse the text `VerifyingKeyOf::to_snarkjs_json` writes instead")]
 pub fn verification_key_json(zkey: &Path) -> Result<Value, CeremonyError> {
-    Ok(Value::Object(
-        fields(zkey, false)?
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect(),
-    ))
+    let text = verifying_key::<Bn254>(zkey, false)?.to_snarkjs_json();
+    Ok(serde_json::from_str(&text)?)
 }
 
-/// [`verification_key_json`] written to `out`, byte-identical to `snarkjs zkey export
-/// verificationkey`.
+/// `verification_key.json` for `zkey` written to `out`, byte-identical to `snarkjs zkey
+/// export verificationkey`.
 ///
-/// `cli.js:594` writes with `bfj` at `{space: 1}`, which is `JSON.stringify(v, null, 1)`
-/// with no trailing newline.
-///
-/// Refuses a key with no phase-2 contribution, as [`verification_key_json`] does.
+/// Refuses a key with `gamma_g2 == delta_g2`, no phase-2 contribution
+/// ([`snarkrs_formats::unblinded_export_error`]): a verifier given it accepts forged
+/// proofs. snarkjs exports it.
 pub fn export_verification_key(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
-    let text = render_fields(&fields(zkey, false)?);
+    let text = verifying_key::<Bn254>(zkey, false)?.to_snarkjs_json();
     crate::write::staged(out, |stage| Ok(std::fs::write(stage, text)?))
 }
 
@@ -173,130 +78,20 @@ pub fn export_verification_key_allowing_unblinded(
     zkey: &Path,
     out: &Path,
 ) -> Result<(), CeremonyError> {
-    let text = render_fields(&fields(zkey, true)?);
+    let text = verifying_key::<Bn254>(zkey, true)?.to_snarkjs_json();
     crate::write::staged(out, |stage| Ok(std::fs::write(stage, text)?))
 }
 
 /// The text [`export_verification_key`] writes, for a key held in memory rather than read
 /// from a zkey, such as one converted from gnark's.
 pub fn verification_key_text(vk: &snarkrs_formats::VerifyingKey) -> String {
-    render_fields(&key_fields(
-        &vk.alpha_g1,
-        &vk.beta_g2,
-        &vk.gamma_g2,
-        &vk.delta_g2,
-        &vk.ic,
-    ))
+    vk.to_snarkjs_json()
 }
 
 /// [`verification_key_text`] on any curve, the `curve` name and the widths `C`'s: byte for
-/// byte what `snarkjs zkey export verificationkey` writes for a zkey holding `vk`. The
-/// BN254 functions above are left as they are; a test holds the two to the same text.
+/// byte what `snarkjs zkey export verificationkey` writes for a zkey holding `vk`.
 pub fn verification_key_text_of<C: snarkrs_field::Curve>(
     vk: &snarkrs_formats::VerifyingKeyOf<C>,
 ) -> String {
-    use ark_ff::{Field, PrimeField};
-    use snarkrs_field::AffineRepr;
-    let dec = |x: C::BaseField| Value::String(x.to_string());
-    let zero = || dec(C::BaseField::from(0u64));
-    let one = || dec(C::BaseField::from(1u64));
-    let g1 = |p: &C::G1Affine| {
-        Value::Array(match p.xy() {
-            None => vec![zero(), one(), zero()],
-            Some((x, y)) => vec![dec(x), dec(y), one()],
-        })
-    };
-    let pair = |c0: Value, c1: Value| Value::Array(vec![c0, c1]);
-    let g2 = |p: &C::G2Affine| {
-        Value::Array(match p.xy() {
-            None => vec![
-                pair(zero(), zero()),
-                pair(one(), zero()),
-                pair(zero(), zero()),
-            ],
-            Some((x, y)) => vec![
-                pair(dec(x.c0), dec(x.c1)),
-                pair(dec(y.c0), dec(y.c1)),
-                pair(one(), zero()),
-            ],
-        })
-    };
-    // `e(alpha_1, beta_2)` in F12, nested 2 x 3 x 2 by the tower, which is the order of
-    // its base prime field elements.
-    let ab: Vec<Value> = C::pairing(vk.alpha_g1, vk.beta_g2)
-        .0
-        .to_base_prime_field_elements()
-        .map(|x| Value::String(x.into_bigint().to_string()))
-        .collect();
-    let alphabeta = Value::Array(
-        ab.chunks(6)
-            .map(|half| Value::Array(half.chunks(2).map(|c| Value::Array(c.to_vec())).collect()))
-            .collect(),
-    );
-    render_fields(&[
-        ("protocol", Value::String("groth16".into())),
-        ("curve", Value::String(C::ID.snarkjs_name().into())),
-        ("nPublic", Value::from(vk.ic.len().saturating_sub(1))),
-        ("vk_alpha_1", g1(&vk.alpha_g1)),
-        ("vk_beta_2", g2(&vk.beta_g2)),
-        ("vk_gamma_2", g2(&vk.gamma_g2)),
-        ("vk_delta_2", g2(&vk.delta_g2)),
-        ("vk_alphabeta_12", alphabeta),
-        ("IC", Value::Array(vk.ic.iter().map(g1).collect())),
-    ])
-}
-
-fn render_fields(fields: &[(&'static str, Value)]) -> String {
-    let mut text = String::from("{\n");
-    for (i, (key, value)) in fields.iter().enumerate() {
-        text.push_str(&format!(" \"{key}\": "));
-        render(value, 1, &mut text);
-        text.push_str(if i + 1 == fields.len() { "\n" } else { ",\n" });
-    }
-    text.push('}');
-    text
-}
-
-/// `JSON.stringify` at one space of indent, for the string / number / array tree
-/// [`fields`] builds.
-///
-/// `serde_json::to_string_pretty` is fixed at two spaces, and reaching its formatter needs
-/// `serde::Serialize` in scope, which is a transitive dependency here rather than a
-/// declared one. Nine lines is cheaper than the dependency edge.
-fn render(v: &Value, depth: usize, out: &mut String) {
-    match v {
-        Value::Array(items) if items.is_empty() => out.push_str("[]"),
-        Value::Array(items) => {
-            out.push_str("[\n");
-            for (i, item) in items.iter().enumerate() {
-                out.push_str(&" ".repeat(depth + 1));
-                render(item, depth + 1, out);
-                out.push_str(if i + 1 == items.len() { "\n" } else { ",\n" });
-            }
-            out.push_str(&" ".repeat(depth));
-            out.push(']');
-        }
-        other => out.push_str(&other.to_string()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The identity is the one point whose encoding no artifact pins, because no
-    /// well-formed key carries one. Both spellings are ffjavascript's `toObject`
-    /// (`wasm_curve.js:338-345`), which is what `zkey export verificationkey` writes
-    /// through.
-    #[test]
-    fn the_identity_is_the_projective_zero_in_both_groups() {
-        assert_eq!(
-            g1_json(&G1Affine::identity()),
-            serde_json::json!(["0", "1", "0"])
-        );
-        assert_eq!(
-            g2_json(&G2Affine::identity()),
-            serde_json::json!([["0", "0"], ["1", "0"], ["0", "0"]])
-        );
-    }
+    vk.to_snarkjs_json()
 }
