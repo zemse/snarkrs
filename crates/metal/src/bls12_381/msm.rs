@@ -139,36 +139,37 @@ pub(crate) struct MsmParams {
 }
 const _: () = assert!(core::mem::size_of::<MsmParams>() == 80);
 
-/// Dummy rows per window under constant work, after every real bucket: where the zero
-/// digits go, so every point puts one entry in every window. A power of two (a thread's
-/// row is its index masked), several only to spread the atomics; BN254's `DUMMY_ROWS`.
-const DUMMY_ROWS: usize = 64;
-const _: () = assert!(DUMMY_ROWS.is_power_of_two());
-/// Spill slots one thread of `bls_msm_fold_*` takes per level, BN254's `FOLD_LEN`: the
-/// longer the group the longer each thread's dependent chain, the shorter the more levels.
-const FOLD_LEN: usize = 8;
+#[cfg(test)]
+use snarkrs_msm::bls12_381::device::DUMMY_ROWS;
+pub(crate) use snarkrs_msm::bls12_381::device::MAX_POINTS;
+use snarkrs_msm::bls12_381::device::{DeviceShape, Over, FOLD_LEN};
 
-/// The most points, and witness entries, a plan's kernels address: a point's scalar words
-/// are at `8 * point` and its entry carries `point << 1`, both in `u32`.
-pub(crate) const MAX_POINTS: usize = 1 << 29;
-
-/// The shape of one Pippenger: its point set, window and dispatch geometry.
+/// The M2 Max's geometry for the shared planner, with [`Plan::over`]'s on top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Plan {
-    pub c: u32,
-    pub n_windows: usize,
-    pub n_buckets: usize,
-    pub dense: usize,
-    pub n_idx: usize,
-    pub slice_len: usize,
-    pub slices: usize,
-    pub reduce_len: usize,
-    pub reduce_groups: usize,
-    /// [`DUMMY_ROWS`] on a constant-work plan ([`Self::constant`]), 0 otherwise.
-    pub dummy_rows: usize,
-    /// What [`Self::over`], [`Self::reduce_len_for`] and [`dispatches`] plan with.
-    tuning: MsmTuning,
+pub struct MetalShape;
+
+impl DeviceShape for MetalShape {
+    const MAX_WINDOW: u32 = MAX_WINDOW;
+    const BUCKET_WEIGHT: u64 = BUCKET_WEIGHT;
+    const SLICE_LEN: usize = SLICE_LEN;
+    const SEG_TARGET_THREADS: usize = SEG_TARGET_THREADS;
+    const REDUCE_TARGET_THREADS: usize = REDUCE_TARGET_THREADS;
+    const LANE: usize = SIMD;
+    const OVER: Option<Over> = Some(Over {
+        reduce_lanes: REDUCE_LANES,
+        cut_max: CUT_MAX,
+        wide: WIDE,
+        split_budget: SPLIT_BUDGET,
+    });
+
+    fn tuning_from_env() -> MsmTuning {
+        tuning_from_env()
+    }
 }
+
+/// The shape of one Pippenger: the shared planner's, over [`MetalShape`]. `Plan::over`
+/// cuts its slices in time where an accumulation would be narrow (see [`dispatches`]).
+pub type Plan = snarkrs_msm::bls12_381::device::Plan<MetalShape>;
 
 /// The planner's overrides as the environment gives them: `G16_BLS_METAL_C` the window,
 /// `G16_BLS_METAL_L` the slice length, `G16_BLS_METAL_REDUCE_THREADS` the reduction's
@@ -184,167 +185,32 @@ pub fn tuning_from_env() -> MsmTuning {
     }
 }
 
-impl Plan {
-    /// `n` dense points under constant work: every scalar planned at 255 bits whatever
-    /// its value, a zero digit counted, scattered and accumulated into a dummy row, so
-    /// the window, the entry count (`n` a window), every buffer and every dispatch follow
-    /// `n` alone. The accumulation is `bls_msm_segmented_constant_*`, the merge the fixed
-    /// tree of `bls_msm_fold_*` ([`Self::fold_levels`]) and the reduce
-    /// `bls_msm_reduce_constant_*`, all on the complete formulas.
-    pub fn constant(n: usize) -> Self {
-        Self::constant_with(tuning_from_env(), n)
-    }
-
-    /// [`Self::constant`] with the overrides a backend read when it was built.
-    pub fn constant_with(tuning: MsmTuning, n: usize) -> Self {
-        Self {
-            dummy_rows: DUMMY_ROWS,
-            ..Self::with(tuning, n, 0, 255)
-        }
-    }
-
-    /// `dense + n_idx` points whose scalars are below `2^bits`, with the overrides the
-    /// environment gives now ([`tuning_from_env`]).
-    pub fn new(dense: usize, n_idx: usize, bits: u32) -> Self {
-        Self::with(tuning_from_env(), dense, n_idx, bits)
-    }
-
-    /// [`Self::new`] with the overrides a backend read when it was built.
-    pub fn with(tuning: MsmTuning, dense: usize, n_idx: usize, bits: u32) -> Self {
-        let m = dense + n_idx;
-        let need = bits as usize + 1;
-        let forced = tuning.c.filter(|c| (2..=MAX_WINDOW).contains(c));
-        let c = forced.unwrap_or_else(|| {
-            (2..=MAX_WINDOW)
-                .min_by_key(|&c| {
-                    let w = need.div_ceil(c as usize) as u64;
-                    w * (m as u64 + BUCKET_WEIGHT * (1u64 << (c - 1)))
-                })
-                .expect("a non-empty range")
-        });
-        let n_windows = need.div_ceil(c as usize);
-        let n_buckets = 1usize << (c - 1);
-        let mut slice_len = tuning.slice_len.filter(|&l| l > 0).unwrap_or(SLICE_LEN);
-        while slice_len > 8 && n_windows * m.div_ceil(slice_len) < SEG_TARGET_THREADS {
-            slice_len /= 2;
-        }
-        let slices = m.div_ceil(slice_len).max(1);
-        let reduce_len = reduce_len(
-            n_windows * n_buckets,
-            tuning.reduce_threads.unwrap_or(REDUCE_TARGET_THREADS),
-        );
-        let reduce_groups = n_buckets.div_ceil(SIMD * reduce_len);
-        Self {
-            c,
-            n_windows,
-            n_buckets,
-            dense,
-            n_idx,
-            slice_len,
-            slices,
-            reduce_len,
-            reduce_groups,
-            dummy_rows: 0,
-            tuning,
-        }
-    }
-
-    /// The plan as `accs` accumulations in G1 run it at once (A, B-in-G1 and L over the
-    /// grouped witness are three): slices halve, down to [`CUT_MAX`], while an accumulation
-    /// that is cut in time (see [`dispatches`]) would be under [`WIDE`] threads, and the
-    /// reduction's lanes are counted over all of them ([`REDUCE_LANES`]). Constant work
-    /// keeps its slices and lanes, and so does an accumulation in G2 that shares the plan
-    /// ([`Self::reduce_len_for`]).
-    pub fn over(mut self, accs: usize) -> Self {
-        if self.dummy_rows > 0 {
-            return self;
-        }
-        if self.tuning.reduce_threads.is_none() {
-            self.reduce_len = reduce_len(accs * self.n_windows * self.n_buckets, REDUCE_LANES);
-            self.reduce_groups = self.n_buckets.div_ceil(SIMD * self.reduce_len);
-        }
-        let m = self.n_points();
-        while self.slice_len > CUT_MAX
-            && accs * self.n_windows * self.slices < WIDE
-            && accs * self.n_windows * self.slices * self.slice_len > SPLIT_BUDGET
-        {
-            self.slice_len /= 2;
-            self.slices = m.div_ceil(self.slice_len).max(1);
-        }
-        self
-    }
-
+/// What this backend's kernels read of a [`Plan`].
+pub(crate) trait MetalPlan {
     /// Buckets a lane of the reduction takes in `group`: the plan's in G1, and in G2 what
-    /// one accumulation alone has, which [`Self::over`] leaves.
-    pub(crate) fn reduce_len_for(&self, group: Group) -> usize {
+    /// one accumulation alone has, which [`Plan::over`] leaves.
+    fn reduce_len_for(&self, group: Group) -> usize;
+    /// Reduction threadgroups (SIMD groups) a window of one accumulation takes.
+    fn reduce_groups_for(&self, group: Group) -> usize;
+    /// Refuses a plan whose kernels would compute an index past `u32`.
+    fn check_indices(&self) -> Result<(), ProveError>;
+    fn params(&self) -> MsmParams;
+}
+
+impl MetalPlan for Plan {
+    fn reduce_len_for(&self, group: Group) -> usize {
         match group {
             Group::G1 => self.reduce_len,
-            Group::G2 => reduce_len(
-                self.n_windows * self.n_buckets,
-                self.tuning.reduce_threads.unwrap_or(REDUCE_TARGET_THREADS),
-            ),
+            Group::G2 => self.reduce_len_alone(),
         }
     }
 
-    /// Reduction threadgroups (SIMD groups) a window of one accumulation takes.
-    pub(crate) fn reduce_groups_for(&self, group: Group) -> usize {
+    fn reduce_groups_for(&self, group: Group) -> usize {
         self.n_buckets.div_ceil(SIMD * self.reduce_len_for(group))
     }
 
-    pub fn n_points(&self) -> usize {
-        self.dense + self.n_idx
-    }
-
-    /// Refuses a plan whose kernels would compute an index past `u32`: window `w` owns the
-    /// entries from `w * n_points`, so the last window's run to `n_windows * n_points`, and
-    /// a dense point past [`MAX_POINTS`] has its scalar's words past it.
-    pub(crate) fn check_indices(&self) -> Result<(), ProveError> {
-        let np = self.n_points();
-        match self.n_windows.checked_mul(np) {
-            Some(e) if e <= u32::MAX as usize && np <= MAX_POINTS => Ok(()),
-            _ => Err(bad(format!(
-                "{} windows of {np} points are past what the kernels index in u32",
-                self.n_windows
-            ))),
-        }
-    }
-
-    #[cfg(test)]
-    fn rows(&self) -> usize {
-        self.n_windows * self.n_buckets
-    }
-
-    /// Bucket rows an accumulation owns: the real ones, then the dummy ones.
-    fn stride(&self) -> usize {
-        self.n_windows * (self.n_buckets + self.dummy_rows)
-    }
-
-    /// Spill slots a slice writes: its head run's, and under constant work its last run's
-    /// too, since there the fold rather than the accumulation finishes a bucket.
-    fn spill_per_slice(&self) -> usize {
-        if self.dummy_rows > 0 {
-            2
-        } else {
-            1
-        }
-    }
-
-    /// The constant-work fold's levels, `(slots per window in, groups per window)`, the
-    /// last spanning each window in one group; empty on any other plan.
-    pub(crate) fn fold_levels(&self) -> Vec<(usize, usize)> {
-        if self.dummy_rows == 0 {
-            return Vec::new();
-        }
-        let mut levels = Vec::new();
-        let mut m = 2 * self.slices;
-        loop {
-            let groups = m.div_ceil(FOLD_LEN);
-            levels.push((m, groups));
-            if groups == 1 {
-                return levels;
-            }
-            m = 2 * groups;
-        }
+    fn check_indices(&self) -> Result<(), ProveError> {
+        self.index_fault().map_or(Ok(()), |e| Err(bad(e)))
     }
 
     fn params(&self) -> MsmParams {
@@ -363,16 +229,6 @@ impl Plan {
             ..MsmParams::default()
         }
     }
-}
-
-/// Buckets a lane of a reduction over `rows` bucket rows takes: the least power of two, 64
-/// at most, that leaves under twice `target` lanes.
-fn reduce_len(rows: usize, target: usize) -> usize {
-    let mut len = 1;
-    while len < 64 && rows / (2 * len) >= target {
-        len *= 2;
-    }
-    len
 }
 
 /// Which group a plan accumulates in.
@@ -1713,13 +1569,11 @@ mod tests {
             ];
             let own = Plan::new(n, 0, 255);
             // And G1's lanes of four buckets beside G2's own, as a shared plan has them.
-            let long = Plan {
-                slice_len: SLICE_LEN,
-                slices: n.div_ceil(SLICE_LEN),
-                reduce_len: 4,
-                reduce_groups: own.n_buckets.div_ceil(SIMD * 4),
-                ..own
-            };
+            let mut long = own;
+            long.slice_len = SLICE_LEN;
+            long.slices = n.div_ceil(SLICE_LEN);
+            long.reduce_len = 4;
+            long.reduce_groups = own.n_buckets.div_ceil(SIMD * 4);
             assert_ne!(long.reduce_len_for(Group::G2), 4);
             let sets = [(Group::G1, 2), (Group::G1, 1), (Group::G2, 1)];
             for (name, scalars) in &patterns {
@@ -1840,10 +1694,8 @@ mod tests {
                 // A dispatch holds the budget, give or take the rounding of an equal cut.
                 assert!(entries((each, cut - 1)) <= fit, "{what}");
                 assert!(each == threads || cut <= CUT_MIN + 1, "{what}");
-                let constant = Plan {
-                    dummy_rows: DUMMY_ROWS,
-                    ..plan
-                };
+                let mut constant = plan;
+                constant.dummy_rows = DUMMY_ROWS;
                 let (each, cut) = dispatches(&constant, group, weight, threads);
                 assert_eq!(cut, plan.slice_len, "{what}");
                 assert!(entries((each, cut)) <= fit + plan.slice_len, "{what}");
@@ -1977,9 +1829,10 @@ mod tests {
         assert!(plan.n_windows * plan.c as usize > 255);
         assert_eq!(plan.dummy_rows, DUMMY_ROWS);
         assert_eq!(
-            Plan {
-                dummy_rows: 0,
-                ..plan
+            {
+                let mut variable = plan;
+                variable.dummy_rows = 0;
+                variable
             },
             Plan::new(n, 0, 255)
         );
