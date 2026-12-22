@@ -479,7 +479,7 @@ impl PointCheck {
     /// Whether a G1 query point passes: on the curve, and in the subgroup where that is a
     /// separate question and this mode asks it. On BN254, whose G1 cofactor is 1, the two
     /// are one check. On BLS12-381 the subgroup half is ark's endomorphism test at about
-    /// 70 us a point, 3.9 s of load on js_16x16_d32 against 14 ms without it, so `Full`
+    /// 70 us a point, 3.9 s of load on js_16x16_d32 against 14 ms without it, so `Curve`
     /// leaves it to [`ProvingKey::load_subgroup_checked`].
     #[inline(always)]
     fn g1<C: Curve>(self, p: &C::G1Affine) -> bool {
@@ -493,8 +493,7 @@ impl PointCheck {
 
     /// The check each point gets on its own when a whole decoded section is at hand:
     /// [`PointCheck::Subgroup`] leaves the subgroup to one batched [`Curve`] test of the
-    /// section
-    /// and checks the curve per point, as `Full` does.
+    /// section and checks the curve per point, as [`PointCheck::Curve`] does.
     #[inline(always)]
     fn per_point(self) -> PointCheck {
         match self {
