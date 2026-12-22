@@ -506,7 +506,11 @@ impl CpuNtt {
     /// built in natural order, permuted once, and cached; `shift` is fixed per circuit.
     pub fn coset_scale_bitrev(&self, domain: &Domain, a: &mut [Fr], shift: Fr) {
         check_domain(domain, a.len());
-        let table = self.coset_table(domain, shift);
+        self.scale_by(&self.coset_table(domain, shift), a);
+    }
+
+    /// `a[p] *= table[p]`, the body of [`Self::coset_scale_bitrev`].
+    fn scale_by(&self, table: &CosetTable, a: &mut [Fr]) {
         let block = table.lo.len();
         if a.len() < PARALLEL_THRESHOLD {
             for (h, part) in a.chunks_mut(block).enumerate() {
@@ -519,24 +523,55 @@ impl CpuNtt {
             .for_each(|(h, part)| table.scale(part, h));
     }
 
-    /// Builds the domain-sized tables [`Self::intt_coset_ntt`] reads. The cache lets
-    /// concurrent callers race on a cold entry, which costs nothing in correctness and a
-    /// lot in memory: the prover runs three pipelines at once, so a cold proof built every
-    /// table three times, and on anon-aadhaar (2^21) the two losing copies of each were
-    /// 256 MiB that malloc then kept resident. Call it before fanning out; on a warm cache
-    /// it is two lookups.
+    /// Builds the domain-sized tables [`Self::intt_coset_ntt`] reads: [`Self::coset_plan`],
+    /// dropped. The cache lets concurrent callers race on a cold entry, which costs nothing
+    /// in correctness and a lot in memory: the prover runs three pipelines at once, so a
+    /// cold proof built every table three times, and on anon-aadhaar (2^21) the two losing
+    /// copies of each were 256 MiB that malloc then kept resident. Call it before fanning
+    /// out; on a warm cache it is lookups only.
     pub fn prepare_intt_coset_ntt(&self, domain: &Domain, shift: Fr) {
+        self.coset_plan(domain, shift);
+    }
+
+    /// The tables of stages 1-3 for one domain and shift, looked up or built once, from
+    /// the caches here: a [`CosetPlan`] runs [`Self::intt_coset_ntt`] on every vector of
+    /// that size with no further lookup, as BLS12-381's [`bls12_381::CosetNtt`] does.
+    pub fn coset_plan<'a>(&'a self, domain: &'a Domain, shift: Fr) -> CosetPlan<'a> {
+        let n = domain.size();
+        let fused = !unfused(n);
         #[cfg(target_arch = "x86_64")]
         if let Some(x) = &self.ifma {
-            if domain.size() > CACHE_BLOCK && domain.size() >= PARALLEL_THRESHOLD {
-                rayon::join(
-                    || self.ifma_prepare(x, &self.twiddles(domain), domain.size()),
+            if fused {
+                let ((twiddles, bt), c16) = rayon::join(
+                    || {
+                        let twiddles = self.twiddles(domain);
+                        self.ifma_prepare(x, &twiddles, n);
+                        let bt = Self::ifma_blocks(x, &self.block_twiddles(&twiddles, n));
+                        (twiddles, bt)
+                    },
                     || self.ifma_coset(x, domain, shift),
                 );
-                return;
+                return CosetPlan {
+                    ntt: self,
+                    domain,
+                    twiddles,
+                    tables: Tables::Ifma { c16, bt },
+                };
             }
         }
-        rayon::join(|| self.twiddles(domain), || self.coset_table(domain, shift));
+        let (twiddles, table) =
+            rayon::join(|| self.twiddles(domain), || self.coset_table(domain, shift));
+        let local = if fused {
+            self.block_twiddles(&twiddles, n)
+        } else {
+            Arc::default()
+        };
+        CosetPlan {
+            ntt: self,
+            domain,
+            twiddles,
+            tables: Tables::Scalar { table, local },
+        }
     }
 
     /// [`Self::coset_table`] times 16, the form the IFMA multiply takes a factor in.
@@ -556,49 +591,7 @@ impl CpuNtt {
     /// dispatch and the hand-off costs one trip through memory instead of three.
     pub fn intt_coset_ntt(&self, domain: &Domain, a: &mut [Fr], shift: Fr) {
         check_domain(domain, a.len());
-        let n = a.len();
-        if n <= CACHE_BLOCK || n < PARALLEL_THRESHOLD {
-            // Below the block size the three stages are one cache-resident sweep each
-            // anyway, so the composition is the fused path.
-            self.intt_to_bitrev(domain, a);
-            self.coset_scale_bitrev(domain, a, shift);
-            self.ntt_from_bitrev(domain, a);
-            return;
-        }
-
-        let twiddles = self.twiddles(domain);
-        #[cfg(target_arch = "x86_64")]
-        if let Some(x) = &self.ifma {
-            let c16 = self.ifma_coset(x, domain, shift);
-            let bt = Self::ifma_blocks(x, &self.block_twiddles(&twiddles, n));
-            self.dif_outer_passes::<true>(a, &twiddles, CACHE_BLOCK / 2);
-            a.par_chunks_mut(CACHE_BLOCK)
-                .zip(c16.par_chunks(CACHE_BLOCK))
-                .for_each(|(block, tab)| {
-                    // SAFETY: as in `dit_passes`; the table has one entry per element.
-                    ifma::with_scratch(CACHE_BLOCK / 8, |s| unsafe {
-                        ifma::block_fused(block, tab, s, &bt)
-                    })
-                });
-            self.dit_outer_passes::<false>(a, &twiddles, CACHE_BLOCK);
-            return;
-        }
-        let table = self.coset_table(domain, shift);
-        let local = self.block_twiddles(&twiddles, n);
-
-        self.dif_outer_passes::<true>(a, &twiddles, CACHE_BLOCK / 2);
-        a.par_chunks_mut(CACHE_BLOCK)
-            .enumerate()
-            .for_each(|(h, block)| {
-                if h == 0 {
-                    block_dif::<true>(block, &local);
-                } else {
-                    block_dif_scaled(block, &local, raw(&table.hi[h]));
-                }
-                table.scale_lo(block);
-                block_dit::<false>(block, &local);
-            });
-        self.dit_outer_passes::<false>(a, &twiddles, CACHE_BLOCK);
+        self.coset_plan(domain, shift).intt_coset_ntt(a);
     }
 
     /// Cached [`CosetTable`] for [`Self::coset_scale_bitrev`], built and raced exactly like
@@ -666,6 +659,98 @@ impl CpuNtt {
 impl Default for CpuNtt {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Whether stages 1-3 at size `n` run as three sweeps rather than the fused block path.
+fn unfused(n: usize) -> bool {
+    n <= CACHE_BLOCK || n < PARALLEL_THRESHOLD
+}
+
+/// The tables a [`CosetPlan`] holds: the IFMA kernel's factors and block tables, or the
+/// portable path's coset table and block twiddles (empty below the fused size).
+enum Tables {
+    #[cfg(target_arch = "x86_64")]
+    Ifma {
+        c16: Arc<Vec<Fr>>,
+        bt: Arc<ifma::BlockTables>,
+    },
+    Scalar {
+        table: Arc<CosetTable>,
+        local: Arc<Vec<Fr>>,
+    },
+}
+
+/// Stages 1-3 for one domain and shift, from [`CpuNtt::coset_plan`]: the twiddles and the
+/// coset tables in hand, so each vector's [`CosetPlan::intt_coset_ntt`] is the transform
+/// alone.
+pub struct CosetPlan<'a> {
+    ntt: &'a CpuNtt,
+    domain: &'a Domain,
+    twiddles: Arc<Vec<Fr>>,
+    tables: Tables,
+}
+
+impl CosetPlan<'_> {
+    /// The domain size this plan transforms.
+    pub fn size(&self) -> usize {
+        self.domain.size()
+    }
+
+    /// [`CpuNtt::intt_coset_ntt`] on this plan's domain and shift.
+    pub fn intt_coset_ntt(&self, a: &mut [Fr]) {
+        let (ntt, domain) = (self.ntt, self.domain);
+        check_domain(domain, a.len());
+        let n = a.len();
+        if unfused(n) {
+            // Below the block size the three stages are one cache-resident sweep each
+            // anyway, so the composition is the fused path.
+            let table = match &self.tables {
+                Tables::Scalar { table, .. } => table,
+                #[cfg(target_arch = "x86_64")]
+                Tables::Ifma { .. } => unreachable!("an IFMA plan below the fused size"),
+            };
+            let parallel = n >= PARALLEL_THRESHOLD;
+            if n > 1 {
+                ntt.dif_passes::<true>(a, &self.twiddles, parallel);
+            }
+            ntt.scale_by(table, a);
+            if n > 1 {
+                ntt.dit_passes::<false>(a, &self.twiddles, parallel);
+            }
+            return;
+        }
+        let twiddles = &self.twiddles;
+        match &self.tables {
+            #[cfg(target_arch = "x86_64")]
+            Tables::Ifma { c16, bt } => {
+                ntt.dif_outer_passes::<true>(a, twiddles, CACHE_BLOCK / 2);
+                a.par_chunks_mut(CACHE_BLOCK)
+                    .zip(c16.par_chunks(CACHE_BLOCK))
+                    .for_each(|(block, tab)| {
+                        // SAFETY: as in `dit_passes`; the table has one entry per element.
+                        ifma::with_scratch(CACHE_BLOCK / 8, |s| unsafe {
+                            ifma::block_fused(block, tab, s, bt)
+                        })
+                    });
+                ntt.dit_outer_passes::<false>(a, twiddles, CACHE_BLOCK);
+            }
+            Tables::Scalar { table, local } => {
+                ntt.dif_outer_passes::<true>(a, twiddles, CACHE_BLOCK / 2);
+                a.par_chunks_mut(CACHE_BLOCK)
+                    .enumerate()
+                    .for_each(|(h, block)| {
+                        if h == 0 {
+                            block_dif::<true>(block, local);
+                        } else {
+                            block_dif_scaled(block, local, raw(&table.hi[h]));
+                        }
+                        table.scale_lo(block);
+                        block_dit::<false>(block, local);
+                    });
+                ntt.dit_outer_passes::<false>(a, twiddles, CACHE_BLOCK);
+            }
+        }
     }
 }
 
