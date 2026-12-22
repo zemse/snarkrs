@@ -210,6 +210,25 @@ export const BLS_CIRCUITS: Circuit[] = [
   }
 ];
 
+/// Rows only `?circuits=` reaches, never a default run. Anon Aadhaar's BLS12-381 key is 897 MB,
+/// and the worker holds it twice at once (the wasm copy it parses and the bytes kept for
+/// snarkjs), so about 1.8 GB before any GPU buffer: past what a phone tab survives. Its
+/// circuit is the vendored anon-aadhaar and zk-email sources, 37,808 constraints more than
+/// the BN254 key was built from, and its Poseidon keeps BN254's constants, so a benchmark
+/// instance, not a secure one.
+export const OPT_IN_CIRCUITS: Circuit[] = [
+  {
+    name: 'bls12381/anon-aadhaar',
+    label: 'BLS12-381 Anon Aadhaar',
+    blurb: 'India\u2019s identity circuit on BLS12-381. 1.15M constraints and an 897 MB key; Poseidon keeps BN254 constants.',
+    constraints: 1152888,
+    wires: 1138550,
+    zkeyBytes: 897468740,
+    wtnsBytes: 36433676,
+    curve: 'bls12381'
+  }
+];
+
 /// The two ladders the page offers. BLS12-381 is the default.
 export type Curve = 'bls12381' | 'bn254';
 
@@ -220,7 +239,7 @@ export const initialCurve = (search: string): Curve =>
 /// Every circuit of the curve, including any this device cannot hold. Those are shown as a
 /// skipped row rather than filtered out, which costs nothing (a skipped row downloads
 /// nothing) and keeps the prover's ceiling on the page. `?circuits=a,b` narrows it, from
-/// either curve, and then the curve is ignored.
+/// either curve and the opt-in rows, and then the curve is ignored.
 ///
 /// A refusal is a result. Dropping the row would leave a page whose largest circuit is the
 /// largest one that happens to work, which is how a benchmark ends up flattering itself
@@ -229,7 +248,7 @@ export function selectCircuits(search: string, curve: Curve = initialCurve(searc
   const only = new URLSearchParams(search).get('circuits');
   if (!only) return curve === 'bls12381' ? BLS_CIRCUITS : CIRCUITS;
   const want = only.split(',').map((s) => s.trim());
-  return [...CIRCUITS, ...BLS_CIRCUITS].filter((c) => want.includes(c.name));
+  return [...CIRCUITS, ...BLS_CIRCUITS, ...OPT_IN_CIRCUITS].filter((c) => want.includes(c.name));
 }
 
 /// What a run will actually fetch on a device with this binding limit. The rows that cannot
