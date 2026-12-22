@@ -37,7 +37,7 @@ pub struct MsmTuning {
 }
 
 /// A device's Pippenger geometry, as the planner weighs it.
-pub trait DeviceShape: Copy + core::fmt::Debug + PartialEq + Eq {
+pub trait DeviceShape: Copy + PartialEq + Eq {
     /// Widest window.
     const MAX_WINDOW: u32;
     /// A bucket's share of a window's cost, in mixed additions.
@@ -84,7 +84,7 @@ pub const FOLD_LEN: usize = 8;
 pub const MAX_POINTS: usize = 1 << 29;
 
 /// The shape of one Pippenger: its point set, window and dispatch geometry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Plan<D: DeviceShape> {
     pub c: u32,
     pub n_windows: usize,
@@ -100,6 +100,24 @@ pub struct Plan<D: DeviceShape> {
     /// What the plan was made with, for what a backend plans from it later.
     pub tuning: MsmTuning,
     shape: PhantomData<D>,
+}
+
+/// The geometry alone, as the backends' profile lines have always printed a plan.
+impl<D: DeviceShape> core::fmt::Debug for Plan<D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Plan")
+            .field("c", &self.c)
+            .field("n_windows", &self.n_windows)
+            .field("n_buckets", &self.n_buckets)
+            .field("dense", &self.dense)
+            .field("n_idx", &self.n_idx)
+            .field("slice_len", &self.slice_len)
+            .field("slices", &self.slices)
+            .field("reduce_len", &self.reduce_len)
+            .field("reduce_groups", &self.reduce_groups)
+            .field("dummy_rows", &self.dummy_rows)
+            .finish()
+    }
 }
 
 impl<D: DeviceShape> Plan<D> {
@@ -413,5 +431,33 @@ mod tests {
         let mut none = vec![Fr::from(0u64); n];
         let d = classify::<_, Fr>(&w, n_public, &mut none, None, |x| *x, |_, _| {}, |_, _| {});
         assert_eq!(d, c);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Shape;
+
+    impl DeviceShape for Shape {
+        const MAX_WINDOW: u32 = 16;
+        const BUCKET_WEIGHT: u64 = 3;
+        const SLICE_LEN: usize = 64;
+        const SEG_TARGET_THREADS: usize = 8192;
+        const REDUCE_TARGET_THREADS: usize = 4096;
+        const LANE: usize = 32;
+
+        fn tuning_from_env() -> MsmTuning {
+            MsmTuning::default()
+        }
+    }
+
+    /// A plan prints its geometry alone, in the spelling the backends' profile lines had
+    /// before the planner was shared.
+    #[test]
+    fn a_plan_prints_its_geometry_alone() {
+        let p = Plan::<Shape>::with(MsmTuning::default(), 23_994, 0, 255);
+        assert_eq!(
+            format!("{p:?}"),
+            "Plan { c: 11, n_windows: 24, n_buckets: 1024, dense: 23994, n_idx: 0, \
+             slice_len: 64, slices: 375, reduce_len: 4, reduce_groups: 8, dummy_rows: 0 }"
+        );
     }
 }
