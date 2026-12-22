@@ -271,6 +271,13 @@ rounds of 15 proofs on 2026-12-22 at `7e1ec06b`, the T4's too; Chrome's BLS12-38
 page's warm median the same day, and its BN254 cell is from 2026-12-09, as js_16x16_d32 is
 not on the page's BN254 ladder.
 
+`bench/scripts/gen-real-bls12381.sh` builds BLS12-381 twins of the real circuits, sha256,
+keccak256, rsa2048, tornado and anon-aadhaar, from the same circom sources with the BN254
+builds' constraint counts (anon-aadhaar's from the vendored sources), on local single-party
+ptaus. Tornado's MiMC and Pedersen and anon-aadhaar's Poseidon keep circomlib's BN254
+constants, so those two are benchmark instances, not secure hashes. Railgun has no twin: its
+EdDSA is on BabyJubJub, which is not a group over the BLS12-381 scalar field.
+
 gnark keys on BLS12-381 prove on Metal, CUDA and wgpu too, from gnark's A.w and B.w rows
 (js_16x16_d32 converted: wgpu 0.57 s against 2.5 s on the CPU, M2 Max under load 79-94).
 The ceremony runs on Metal with `--backend metal` (or `auto`, which on BLS12-381 is Metal

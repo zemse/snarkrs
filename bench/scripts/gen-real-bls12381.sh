@@ -14,6 +14,11 @@
 # gives the same 28,275 constraints and 28,300 wires and accepts the BN254 input.json. Its
 # root and nullifier hash are recomputed for this field by tornado.js.
 #
+# anon-aadhaar is 1,152,888 constraints here, against the BN254 key's 1,115,080. The vendored
+# anon-aadhaar and zk-email-verify (@zk-email/circuits 6.3.3) give 1,152,888 on BN254 as well,
+# so the gap is the sources, not the field: the BN254 build resolved @zk-email/circuits
+# through a node_modules that is gone.
+#
 # Setup, contribution and beacon run on snarkrs; the witness, r1cs info, verification key
 # and a reference proof on snarkjs 0.7.6. Every key then proves on snarkrs' cpu and metal
 # backends, each proof verifies on both provers, and `zkey verify` checks the key against
@@ -65,7 +70,7 @@ esac
 mkdir -p "$OUT" "$PTAU_DIR"
 
 log() { printf '\n=== %s %s ===\n' "$(date +%T)" "$*"; }
-timed() { local t0=$SECONDS; "$@"; echo "$(date +%T) ${*:1:3}: $((SECONDS - t0)) s" >> "$OUT/timings.txt"; }
+timed() { local t0=$SECONDS; "$@"; echo "$(date +%T) $(basename "$1") ${*:2:2}: $((SECONDS - t0)) s" >> "$OUT/timings.txt"; }
 
 big_ptau() {
   [ -f "$BIG_PTAU" ] && return
