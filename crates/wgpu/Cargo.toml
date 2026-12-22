@@ -142,11 +142,21 @@ wasm-bls12-381 = ["wasm"]
 # shipped packages: a trace pins stage 10's blinders to public constants, so its MSM and proof
 # rows are a function of the witness alone and confirm a guessed witness offline.
 debug-trace = ["wasm"]
+# `REFUSE_NEXT`, `CUT_NEXT` and `CUTS`, the knobs that refuse or cut a chosen submission for
+# the retry tests (tests/proof.rs, tests/constant_work.rs). Their hooks sit on every dispatch
+# and seal, so no default build or shipping package enables it.
+fault-inject = []
+# `DISPATCHES` and `WORKGROUPS`, the process-wide dispatch counters tests/constant_work.rs
+# holds two witnesses' geometry to. Off in production, which never reads them.
+audit = []
 
 [dev-dependencies]
 # `prove_with_blinders`, for the tests that compare proofs bit for bit at pinned blinders.
 # Dev-only, so the feature never reaches a shipping build of this crate.
 snarkrs-groth16 = { workspace = true, features = ["deterministic-blinders"] }
+# This crate with its test knobs on, for tests/proof.rs's and tests/constant_work.rs's
+# refusals, cuts and dispatch counts. Dev-only, so neither feature reaches a shipping build.
+snarkrs-wgpu = { path = ".", features = ["fault-inject", "audit"] }
 # `flock`, for the cross-process GPU lock in tests/gpulock. `cargo test` runs each test
 # binary as its own process, so the per-process Mutex the timing tests used could never have
 # serialised them against each other. Test-only and never reaches wasm.

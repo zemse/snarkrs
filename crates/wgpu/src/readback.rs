@@ -52,7 +52,9 @@
 //! KiB or so this reads, that is several hundred times clear. If a readback ever grows past
 //! a megabyte, this function is the wrong tool and `as_uint8array()` is the right one.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(any(test, feature = "fault-inject", feature = "audit"))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use snarkrs_groth16::ProveError;
 
@@ -76,7 +78,8 @@ pub fn is_aborted(e: &ProveError) -> bool {
 /// close shifts it down one bit, so 0 is the normal state. A test knob for the retry paths
 /// in `crate::stages` and `crate::batch`, which have to give the same answer on the attempt
 /// after a refusal as they would have on the first; the GPU only produces a refusal under
-/// another process's load, and never on demand.
+/// another process's load, and never on demand. Only with `fault-inject` or under test.
+#[cfg(any(test, feature = "fault-inject"))]
 pub static REFUSE_NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// Which upcoming submission to cut short the way the GPU does, and where: `(closes << 32)
@@ -90,29 +93,40 @@ pub static REFUSE_NEXT: AtomicU32 = AtomicU32::new(0);
 /// end, which tests the retry over consistent buffers and nothing else. This one is for
 /// what BUG-33 asks: that a retry started over buffers a half-run pass left behind gives
 /// the same answer, at every point the pass can stop.
+#[cfg(any(test, feature = "fault-inject"))]
 pub static CUT_NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// Submissions [`CUT_NEXT`] has left the seal out of, so a test can tell a `k` past the end
 /// of a pass, which cuts nothing, from one that cut.
+#[cfg(any(test, feature = "fault-inject"))]
 pub static CUTS: AtomicU32 = AtomicU32::new(0);
 
 /// Dispatches of the submission [`CUT_NEXT`] is cutting that have gone through
 /// [`dispatch`] so far.
+#[cfg(any(test, feature = "fault-inject"))]
 static CUT_ENCODED: AtomicU32 = AtomicU32::new(0);
 
 /// Every dispatch that has gone through `dispatch` since the process started, cut or
 /// not, and the workgroups they asked for. What `tests/constant_work.rs` holds two
-/// witnesses' geometry to, since every proving dispatch passes here.
+/// witnesses' geometry to, since every proving dispatch passes here. Only with `audit` or
+/// under test; process-global, as dispatches come from more than one thread.
+#[cfg(any(test, feature = "audit"))]
 pub static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "audit"))]
 pub static WORKGROUPS: AtomicU64 = AtomicU64::new(0);
 
 /// `pass.dispatch_workgroups(x, 1, 1)`, unless [`CUT_NEXT`] leaves it out. Every dispatch
 /// on the proving path goes through here so the knob sees them all; returns whether the
 /// dispatch was encoded whole.
 pub(crate) fn dispatch(pass: &mut wgpu::ComputePass<'_>, x: u32) -> bool {
-    DISPATCHES.fetch_add(1, Ordering::Relaxed);
-    WORKGROUPS.fetch_add(u64::from(x), Ordering::Relaxed);
+    #[cfg(any(test, feature = "audit"))]
+    {
+        DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        WORKGROUPS.fetch_add(u64::from(x), Ordering::Relaxed);
+    }
+    #[cfg(any(test, feature = "fault-inject"))]
     let cut = CUT_NEXT.load(Ordering::Relaxed);
+    #[cfg(any(test, feature = "fault-inject"))]
     if cut != 0 && (cut >> 32) == 0 {
         let k = (cut as u32) - 1;
         let n = CUT_ENCODED.fetch_add(1, Ordering::Relaxed);
@@ -291,7 +305,9 @@ impl Seal {
             .write_buffer(&self.src, 0, &epoch.to_le_bytes());
         pass.set_pipeline(&backend.seal_kernel().pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
-        if !dispatch(pass, 1) {
+        let _whole = dispatch(pass, 1);
+        #[cfg(any(test, feature = "fault-inject"))]
+        if !_whole {
             CUTS.fetch_add(1, Ordering::Relaxed);
         }
         self.armed.store(epoch, Ordering::Relaxed);
@@ -316,26 +332,29 @@ impl Seal {
         // The knob: a later `write_buffer` of the same word lands after the one `dispatch`
         // made, so the thread copies 0 and `verify` refuses it, as `tests/device.rs` does by
         // hand.
-        let refuse = REFUSE_NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |m| Some(m >> 1))
-            .unwrap_or(0);
-        if refuse & 1 != 0 {
-            backend
-                .queue()
-                .write_buffer(&self.src, 0, &0u32.to_le_bytes());
+        #[cfg(any(test, feature = "fault-inject"))]
+        {
+            let refuse = REFUSE_NEXT
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |m| Some(m >> 1))
+                .unwrap_or(0);
+            if refuse & 1 != 0 {
+                backend
+                    .queue()
+                    .write_buffer(&self.src, 0, &0u32.to_le_bytes());
+            }
+            // The other knob: this close counts down to the submission it cuts, and the cut
+            // one clears it so the retry is whole.
+            let _ = CUT_NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                Some(if c == 0 {
+                    0
+                } else if c >> 32 == 0 {
+                    CUT_ENCODED.store(0, Ordering::Relaxed);
+                    0
+                } else {
+                    c - (1 << 32)
+                })
+            });
         }
-        // The other knob: this close counts down to the submission it cuts, and the cut one
-        // clears it so the retry is whole.
-        let _ = CUT_NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-            Some(if c == 0 {
-                0
-            } else if c >> 32 == 0 {
-                CUT_ENCODED.store(0, Ordering::Relaxed);
-                0
-            } else {
-                c - (1 << 32)
-            })
-        });
         enc.copy_buffer_to_buffer(&self.dst, 0, &self.map, 0, 4);
         let (tx, rx) = flume::bounded(1);
         enc.map_buffer_on_submit(&self.map, wgpu::MapMode::Read, 0..4, move |r| {

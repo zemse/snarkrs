@@ -2209,6 +2209,7 @@ dependencies = [
  "snarkrs-groth16",
  "snarkrs-msm",
  "snarkrs-ntt",
+ "snarkrs-wgpu",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

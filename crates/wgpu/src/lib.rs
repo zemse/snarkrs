@@ -116,9 +116,10 @@ pub use points::{
     PointBinds, PointBuffers, PointCurve, PointOffsets, PointPlan,
 };
 pub use pointwise::{HJoin, HJoinParams};
-pub use readback::{
-    is_aborted, Readback, Seal, SealKernel, Sealed, CUTS, CUT_NEXT, DISPATCHES, REFUSE_NEXT,
-    WORKGROUPS,
-};
+pub use readback::{is_aborted, Readback, Seal, SealKernel, Sealed};
+#[cfg(any(test, feature = "fault-inject"))]
+pub use readback::{CUTS, CUT_NEXT, REFUSE_NEXT};
+#[cfg(any(test, feature = "audit"))]
+pub use readback::{DISPATCHES, WORKGROUPS};
 pub use selftest::Check;
 pub use stages::{HStages, Stage4, WgpuHandle};
