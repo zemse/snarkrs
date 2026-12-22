@@ -26,7 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, Curve, CurveId, Fr};
-use snarkrs_formats::wtns::WitnessOf;
+use snarkrs_formats::binfile::BinFile;
+use snarkrs_formats::wtns::{self, WitnessOf};
 use snarkrs_formats::ZkeyError;
 
 use crate::WitnessError;
@@ -161,20 +162,23 @@ fn run_into(bin: &Path, input: &Path, out: &Path) -> Result<(), WitnessError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(no_output(bin)),
         Err(e) => Err(WitnessError::io(format!("reading {}", out.display()), e)),
     };
-    // BN254 first, so a file on neither curve is reported as it always was. `from_bytes`
-    // zeroes the buffer it is given, so the other curve reads the file again.
-    match WitnessOf::<Bn254>::from_bytes(read()?) {
-        Ok(mut w) => crate::scrub(&mut w.0),
-        Err(ZkeyError::WrongCurve {
-            found: Some(CurveId::Bls12_381),
-            ..
-        }) => {
-            let mut w = WitnessOf::<Bls12_381>::from_bytes(read()?)
+    // The header names the curve; a file on neither is read as BN254, so it is reported
+    // as it always was. `from_bytes` and `from_binfile` zero the bytes they are given.
+    let file = BinFile::from_bytes(read()?, wtns::MAGIC, wtns::VERSION)
+        .map_err(|e| malformed(bin, CurveId::Bn254, e))?;
+    match wtns::Header::read(&file).ok().and_then(|h| h.curve()) {
+        Some(CurveId::Bls12_381) => {
+            let mut w = WitnessOf::<Bls12_381>::from_binfile(file)
                 .map_err(|e| malformed(bin, CurveId::Bls12_381, e))?
                 .0;
             crate::scrub(&mut w);
         }
-        Err(e) => return Err(malformed(bin, CurveId::Bn254, e)),
+        _ => {
+            let mut w = WitnessOf::<Bn254>::from_binfile(file)
+                .map_err(|e| malformed(bin, CurveId::Bn254, e))?
+                .0;
+            crate::scrub(&mut w);
+        }
     }
     Ok(())
 }

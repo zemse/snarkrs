@@ -52,8 +52,6 @@ use crate::ZkeyError;
 const ZKEY_EXPORT_MAX_VERSION: u32 = 1;
 /// `zkey_export_verificationkey.js` reads the header with `readBinFile`'s default, 2.
 const ZKEY_VKEY_MAX_VERSION: u32 = 2;
-/// `wtns_utils.js:read` opens with `maxVersion = 2`.
-const WTNS_MAX_VERSION: u32 = 2;
 
 /// `snarkjs zkey export json <zkey> <json>`: write the groth16 key as `zkey_export_json.js`
 /// does. Streams; nothing is held beyond the mapped file and one point.
@@ -435,7 +433,7 @@ fn at_infinity(what: &str) -> ZkeyError {
 
 /// `snarkjs wtns export json <wtns> <json>`: every witness value as a decimal string.
 pub fn wtns_export_json<W: Write>(wtns: &Path, out: W) -> Result<(), ZkeyError> {
-    let mut file = BinFile::open(wtns, b"wtns", WTNS_MAX_VERSION)?;
+    let mut file = BinFile::open(wtns, crate::wtns::MAGIC, crate::wtns::VERSION)?;
     let mut w = JsonWriter::new(BufWriter::new(out));
     let written = write_wtns(&file, &mut w);
     // The witness is secret; see `Witness::parse`. A mapped file has no copy to scrub, so
@@ -447,11 +445,14 @@ pub fn wtns_export_json<W: Write>(wtns: &Path, out: W) -> Result<(), ZkeyError> 
 }
 
 fn write_wtns<W: Write>(file: &BinFile, w: &mut JsonWriter<W>) -> Result<(), ZkeyError> {
-    let mut header = Cursor::new(file.unique_section(1)?, 1);
-    let n8 = header.u32()? as usize;
-    header.take(n8)?;
-    let n_witness = header.u32()? as usize;
-    trailing(&header, 1)?;
+    let header = crate::wtns::Header::read(file)?;
+    if header.trailing != 0 {
+        return Err(ZkeyError::Malformed {
+            section: 1,
+            reason: format!("{} bytes left after reading the section", header.trailing),
+        });
+    }
+    let (n8, n_witness) = (header.n8 as usize, header.n_witness as usize);
     let data = file.unique_section(2)?;
     // `endReadSection` refuses a section whose length is not exactly what was read.
     binfile::expect_records(data, n_witness, n8, 2)?;

@@ -28,7 +28,7 @@ pub use input::{Input, Json};
 #[cfg(feature = "wasm")]
 pub use wasm::{Console, StdConsole, WitnessCalculator};
 
-use snarkrs_field::{BigInteger, Fr, PrimeField};
+use snarkrs_field::{Fr, PrimeField};
 
 /// The JavaScript error class snarkjs' message would carry. snarkjs prints a thrown error
 /// as `<class>: <message>`, so the class is part of the line a script sees.
@@ -134,33 +134,12 @@ pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, WitnessError> {
     })
 }
 
-/// The `.wtns` snarkjs writes for `w`: version 2, two sections, the field's byte size and
-/// prime, then every value as a plain little-endian integer. Byte for byte what
-/// circom_runtime's `calculateWTNSBin` builds.
+/// The `.wtns` snarkjs writes for `w`, [`wtns_bytes_of`] on BN254.
 pub fn wtns_bytes(w: &[Fr]) -> Vec<u8> {
     wtns_bytes_of(w)
 }
 
-/// [`wtns_bytes`] over any 32-byte scalar field: BN254's or BLS12-381's, told apart by the
-/// prime in the header.
-pub fn wtns_bytes_of<F: PrimeField>(w: &[F]) -> Vec<u8> {
-    const N8: usize = 32;
-    let mut b = Vec::with_capacity(4 * 11 + N8 + N8 * w.len());
-    b.extend_from_slice(b"wtns");
-    b.extend_from_slice(&2u32.to_le_bytes());
-    b.extend_from_slice(&2u32.to_le_bytes());
-    b.extend_from_slice(&1u32.to_le_bytes());
-    b.extend_from_slice(&(8 + N8 as u64).to_le_bytes());
-    b.extend_from_slice(&(N8 as u32).to_le_bytes());
-    b.extend_from_slice(&F::MODULUS.to_bytes_le());
-    b.extend_from_slice(&(w.len() as u32).to_le_bytes());
-    b.extend_from_slice(&2u32.to_le_bytes());
-    b.extend_from_slice(&((N8 * w.len()) as u64).to_le_bytes());
-    for x in w {
-        b.extend_from_slice(&x.into_bigint().to_bytes_le());
-    }
-    b
-}
+pub use snarkrs_formats::wtns::wtns_bytes_of;
 
 /// Zero a witness in place, through volatile writes the optimiser cannot drop. Any of
 /// snarkrs' scalar fields; BN254's [`Fr`] is one.

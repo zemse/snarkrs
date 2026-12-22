@@ -24,15 +24,13 @@
 use std::path::Path;
 
 use snarkrs_field::{Bn254, PrimeField, Zero};
-use snarkrs_formats::binfile::{BinFile, Cursor};
+use snarkrs_formats::binfile::BinFile;
+use snarkrs_formats::wtns;
 
 use crate::r1cs::{R1csOf, S_CUSTOM_GATES_LIST, S_CUSTOM_GATES_USES};
 use crate::r1cs_export::{for_each_constraint, LinearCombinationOf};
 use crate::snarkjs_log::SnarkjsLog;
 use crate::{CeremonyCurve, CeremonyError, N8};
-
-/// `readBinFile(wtnsFilename, "wtns", 2, ...)` (`wtns_check.js:43`).
-const WTNS_MAX_VERSION: u32 = 2;
 
 /// `··· processing` is logged every this many constraints (`wtns_check.js:78`).
 const PROGRESS_EVERY: u32 = 500_000;
@@ -57,19 +55,16 @@ pub fn wtns_check_of<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     log.info("> Reading r1cs file")?;
     let r1cs = R1csOf::<C>::open(r1cs_path)?;
     log.info("> Reading witness file")?;
-    let wtns = BinFile::open(wtns_path, b"wtns", WTNS_MAX_VERSION)?;
-    let mut header = Cursor::new(wtns.unique_section(1)?, 1);
-    let n8 = header.u32()? as usize;
-    let q = header.take(n8)?;
-    header.u32()?;
+    let wtns = BinFile::open(wtns_path, wtns::MAGIC, wtns::VERSION)?;
+    let header = wtns::Header::read(&wtns)?;
     // `readHeader` closes the section with `endReadSection`, which refuses leftovers.
-    if header.remaining() != 0 {
+    if header.trailing != 0 {
         return Err(CeremonyError::malformed(
             1,
-            format!("{} bytes left after the witness header", header.remaining()),
+            format!("{} bytes left after the witness header", header.trailing),
         ));
     }
-    if !same_integer(q, &C::ID.r_le()) {
+    if !same_integer(header.prime, &C::ID.r_le()) {
         return Err(CeremonyError::WitnessCurveMismatch);
     }
     let witness = wtns.unique_section(2)?;
