@@ -22,6 +22,7 @@
 //! to the caller.
 
 use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
 
 /// logplease's levels, lowest first. Ordering is the filter: a line is printed when its
 /// level is at or above the logger's.
@@ -78,6 +79,63 @@ impl SnarkjsLog for Vec<(Level, String)> {
         Ok(())
     }
 }
+
+/// Each message on stderr as it is, whatever its level: the text a ceremony step's warnings
+/// have always been printed as, label included.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stderr;
+
+impl SnarkjsLog for Stderr {
+    fn log(&mut self, _: Level, msg: &str) -> io::Result<()> {
+        writeln!(io::stderr().lock(), "{msg}")
+    }
+}
+
+/// The [`SnarkjsLog`] a ceremony step's options carry, shared so the options stay `Clone`:
+/// a step's warnings (a chain of beacons alone, custom gates a key cannot hold) go to it
+/// rather than straight to stderr. [`Stderr`] by default. Two sinks are equal when they
+/// are the same log.
+#[derive(Clone)]
+pub struct LogSink(Arc<Mutex<dyn SnarkjsLog + Send>>);
+
+impl LogSink {
+    /// Into `log`, which the caller keeps a handle on to read back.
+    pub fn shared<L: SnarkjsLog + Send + 'static>(log: Arc<Mutex<L>>) -> Self {
+        Self(log)
+    }
+
+    /// Into [`Stderr`].
+    pub fn stderr() -> Self {
+        Self(Arc::new(Mutex::new(Stderr)))
+    }
+
+    /// `msg` at [`Level::Warn`]. A log that fails to write, or one a panic poisoned, loses
+    /// the line rather than the step.
+    pub(crate) fn warn(&self, msg: &str) {
+        let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = log.warn(msg);
+    }
+}
+
+impl Default for LogSink {
+    fn default() -> Self {
+        Self::stderr()
+    }
+}
+
+impl std::fmt::Debug for LogSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LogSink")
+    }
+}
+
+impl PartialEq for LogSink {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LogSink {}
 
 /// snarkjs' own logger: coloured lines at or above `level`, onto one writer.
 pub struct Logplease<W: Write> {

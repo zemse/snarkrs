@@ -133,6 +133,7 @@ impl VerifyStrict {
             strict: self.strict,
             max_beacon_exp: self.max_beacon_exp,
             spill: Spill::from_env(),
+            ..phase1::PtauVerifyOptions::default()
         }
     }
 

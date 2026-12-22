@@ -42,6 +42,7 @@ use snarkrs_msm::{AccelError, MsmBackend};
 
 use crate::ptau::{self, PtauOf};
 use crate::r1cs::{Matrix, R1csOf, S_CONSTRAINTS, TERM_BYTES};
+use crate::snarkjs_log::LogSink;
 use crate::spill::{Scratch, Spill};
 use crate::transcript::{self, Digest, Transcript};
 use crate::write::BinFileWriter;
@@ -152,6 +153,10 @@ pub struct SetupOptions {
     /// the output and loaded a signal range at a time instead ([`SpilledTerms`]). The
     /// bytes are the same either way. [`Spill::from_env`] by default.
     pub spill: Spill,
+    /// What a circuit with custom gates gets. [`CustomGates::Warn`] by default.
+    pub custom_gates: CustomGates,
+    /// Where the custom gates warning goes.
+    pub log: LogSink,
 }
 
 impl Default for SetupOptions {
@@ -159,8 +164,36 @@ impl Default for SetupOptions {
         Self {
             trust_ptau: false,
             spill: Spill::from_env(),
+            custom_gates: CustomGates::Warn,
+            log: LogSink::default(),
         }
     }
+}
+
+/// What setup does with an r1cs that has custom gates (sections 4 and 5), which a Groth16
+/// key cannot hold: every relation they hold is left unconstrained.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CustomGates {
+    /// Ignore them, as snarkjs does, with a warning.
+    #[default]
+    Warn,
+    /// Refuse the circuit with [`CeremonyError::CustomGates`] before any section is made.
+    Refuse,
+}
+
+/// The names [`SetupReport::phases`] and [`crate::contribute::ZkeyVerifyReport::phases`]
+/// give the stages a caller may time.
+pub mod laps {
+    /// Section 5, composed.
+    pub const A: &str = "A";
+    /// Section 6, composed.
+    pub const B1: &str = "B1";
+    /// Section 7, composed.
+    pub const B2: &str = "B2";
+    /// `zkey verify`'s check of section 8 against the init key's.
+    pub const L_CHECK: &str = "L check";
+    /// `zkey verify`'s check of section 9 against the ptau.
+    pub const H_CHECK: &str = "H check";
 }
 
 /// Run the whole setup on `C`, the curve both the r1cs and the ptau have to be on, under
@@ -205,7 +238,13 @@ pub fn setup_options_of<C: CeremonyCurve>(
 ) -> Result<SetupReport, CeremonyError> {
     let spill = &options.spill;
     crate::write::staged(out_path, |stage| {
-        let setup = Prepared::<C>::open(r1cs_path, ptau_path, options.trust_ptau)?;
+        let setup = Prepared::<C>::open(
+            r1cs_path,
+            ptau_path,
+            options.trust_ptau,
+            options.custom_gates,
+            &options.log,
+        )?;
         let mut file = FileSink::<C>::create(stage)?;
         setup.run(&mut file, msm, spill, &spill.dir_for(stage))
     })
@@ -255,8 +294,8 @@ pub fn setup_with<C: CeremonyCurve>(
     spill: &Spill,
 ) -> Result<SetupReport, CeremonyError> {
     let options = SetupOptions {
-        trust_ptau: false,
         spill: spill.clone(),
+        ..SetupOptions::default()
     };
     setup_options_of::<C>(r1cs_path, ptau_path, out_path, msm, &options)
 }
@@ -293,16 +332,21 @@ impl<C: CeremonyCurve> Prepared<C> {
         r1cs_path: &Path,
         ptau_path: &Path,
         trust_ptau: bool,
+        custom_gates: CustomGates,
+        log: &LogSink,
     ) -> Result<Self, CeremonyError> {
         let ptau = PtauOf::<C>::open(ptau_path)?;
         let r1cs = R1csOf::<C>::open(r1cs_path)?;
         if r1cs.uses_custom_gates() {
-            eprintln!(
+            if custom_gates == CustomGates::Refuse {
+                return Err(CeremonyError::CustomGates(r1cs_path.to_path_buf()));
+            }
+            log.warn(&format!(
                 "warning: {} has custom gates (r1cs sections 4 and 5), which a Groth16 key \
                  cannot hold: they are ignored, as snarkjs ignores them, and every relation \
                  they hold is left unconstrained",
                 r1cs_path.display()
-            );
+            ));
         }
         let cir_power = r1cs.header().cir_power();
 
@@ -479,17 +523,17 @@ impl<C: CeremonyCurve> Prepared<C> {
             let a = terms.section(List::A, 0..n_vars);
             point_section::<C, _, _, _>(sink, &cs, S_A, &a, g1, emit_g1::<C, S>)?;
             drop(a);
-            phases.lap("A");
+            phases.lap(laps::A);
             terms.release(List::A);
             let b1 = terms.section(List::B, 0..n_vars);
             point_section::<C, _, _, _>(sink, &cs, S_B1, &b1, g1, emit_g1::<C, S>)?;
             drop(b1);
-            phases.lap("B1");
+            phases.lap(laps::B1);
             let b2 = terms.section(List::B, 0..n_vars);
             let g2 = |slots: SlotRange<'_>| compose_points_g2(slots, &bases, r1cs, msm);
             point_section::<C, _, _, _>(sink, &cs, S_B2, &b2, g2, emit_g2::<C, S>)?;
             drop(b2);
-            phases.lap("B2");
+            phases.lap(laps::B2);
         }
         let n_coefs = terms.n_coefs();
         let spilled = matches!(terms, Terms::Spilled(_));

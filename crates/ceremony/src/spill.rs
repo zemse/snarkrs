@@ -165,6 +165,18 @@ impl Spill {
     }
 }
 
+/// `prepare phase2`'s line on stderr for section `from`'s block of `2^p` points, which
+/// needs `need` bytes in RAM and goes through a scratch file in `dir` under `budget`.
+pub(crate) fn announce(from: u32, p: usize, need: u64, budget: u64, dir: &Path) {
+    eprintln!(
+        "prepare: section {from}'s block of 2^{p} points needs {} MiB in RAM against a limit \
+         of {} MiB; transforming it through a scratch file in {}",
+        need >> 20,
+        budget >> 20,
+        dir.display()
+    );
+}
+
 /// Blocks [`release_freed`] allocates, and the bytes of each: on macOS 27 a freed block
 /// over 2 MB goes to a cache of about 128 entries, whatever its size, so this many push
 /// every older entry out.

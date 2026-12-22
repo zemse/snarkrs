@@ -1638,13 +1638,7 @@ fn spill_block<P: PrepareCurve>(
         fft,
         group: std::marker::PhantomData,
     };
-    eprintln!(
-        "prepare: section {from}'s block of 2^{p} points needs {} MiB in RAM against a limit \
-         of {} MiB; transforming it through a scratch file in {}",
-        in_ram_bytes::<P>(n) >> 20,
-        budget >> 20,
-        dir.display()
-    );
+    spill::announce(from, p as usize, in_ram_bytes::<P>(n), budget, dir);
     out.write_region((n * P::SG) as u64, |region| {
         spill_into(&g, bytes, n, p > Fr::TWO_ADICITY, region, budget, dir)
     })

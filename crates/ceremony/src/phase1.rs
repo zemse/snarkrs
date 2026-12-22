@@ -42,6 +42,7 @@ use snarkrs_formats::binfile;
 use snarkrs_msm::KeyScale;
 
 use crate::ptau::{self, PtauContributionOf, PtauHeader, PtauOf};
+use crate::snarkjs_log::LogSink;
 use crate::spill::{self, Spill};
 use crate::transcript::{
     g1_uncompressed_into, g2_uncompressed_into, get_g2_sp_of, rng_from_beacon_params,
@@ -919,10 +920,10 @@ pub fn beacon_of<C: CeremonyCurve>(
 /// What `powersoftau verify` accepts past snarkjs' own checks, and how much RAM it may hold.
 #[derive(Clone, Debug)]
 pub struct PtauVerifyOptions {
-    /// Refuse a chain whose every record is a beacon, which is otherwise a warning on
-    /// stderr: tau, alpha and beta are then public, and so is the toxic waste of any key
-    /// made from the file. The record kind is not hashed into the chain, so this catches a
-    /// mistake, not someone who relabels a beacon.
+    /// Refuse a chain whose every record is a beacon, which is otherwise a warning to
+    /// [`PtauVerifyOptions::log`]: tau, alpha and beta are then public, and so is the toxic
+    /// waste of any key made from the file. The record kind is not hashed into the chain,
+    /// so this catches a mistake, not someone who relabels a beacon.
     pub strict: bool,
     /// The largest beacon `numIterationsExp` recomputed. A record above it is refused
     /// before any round runs, since snarkjs' bound of 63 is a verify that never returns.
@@ -932,6 +933,8 @@ pub struct PtauVerifyOptions {
     /// The scalars of a prepared block that do not fit this limit go through a scratch
     /// file beside the ptau ([`verify_lagrange`]). [`Spill::from_env`] by default.
     pub spill: Spill,
+    /// Where the beacons-only warning goes.
+    pub log: LogSink,
 }
 
 impl Default for PtauVerifyOptions {
@@ -940,6 +943,7 @@ impl Default for PtauVerifyOptions {
             strict: false,
             max_beacon_exp: BEACON_VERIFY_EXP_MAX,
             spill: Spill::from_env(),
+            log: LogSink::default(),
         }
     }
 }
@@ -1466,8 +1470,8 @@ pub fn verify_spill_with_of<C: CeremonyCurve>(
 /// the powers, then the earlier records, then the Lagrange sections
 /// (`powersoftau_verify.js:129-285`).
 ///
-/// A chain of beacons alone verifies with a warning on stderr; `options` can refuse it
-/// and move the beacon bound.
+/// A chain of beacons alone verifies with a warning to [`PtauVerifyOptions::log`];
+/// `options` can refuse it and move the beacon bound.
 pub fn verify_options_of<C: CeremonyCurve>(
     ptau: &Path,
     options: &PtauVerifyOptions,
@@ -1560,7 +1564,7 @@ pub fn verify_options_of<C: CeremonyCurve>(
         .map(|c| c.response_hash_at(header.ceremony_power))
         .collect::<Result<Vec<_>, _>>()?;
     if beacons_only {
-        eprintln!("WARNING: {BEACONS_ONLY}");
+        options.log.warn(&format!("WARNING: {BEACONS_ONLY}"));
     }
 
     Ok(PtauVerifyReport {

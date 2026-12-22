@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use snarkrs_ceremony::{r1cs::R1csOf, setup, spill::Spill};
+use snarkrs_ceremony::{setup, spill::Spill, CeremonyError};
 use snarkrs_cli::curve::{CliCeremony, CliCurve};
 use snarkrs_cli::{json, log, ProveBackend};
 use snarkrs_field::bls12_381::Bls12_381;
@@ -181,13 +181,17 @@ pub(crate) fn run(cmd: Groth16Cmd) -> Result<u8> {
             let options = setup::SetupOptions {
                 trust_ptau,
                 spill: Spill::from_env(),
+                custom_gates: if strict {
+                    setup::CustomGates::Refuse
+                } else {
+                    setup::CustomGates::Warn
+                },
+                ..setup::SetupOptions::default()
             };
             match curve_or_bn254(probe::r1cs_curve(&r1cs)) {
-                CurveId::Bn254 => {
-                    groth16_setup::<Bn254>(&r1cs, &ptau, &out, backend, strict, &options)
-                }
+                CurveId::Bn254 => groth16_setup::<Bn254>(&r1cs, &ptau, &out, backend, &options),
                 CurveId::Bls12_381 => {
-                    groth16_setup::<Bls12_381>(&r1cs, &ptau, &out, backend, strict, &options)
+                    groth16_setup::<Bls12_381>(&r1cs, &ptau, &out, backend, &options)
                 }
             }
         }
@@ -239,24 +243,17 @@ fn groth16_setup<C: CliCeremony>(
     ptau: &Path,
     out: &Path,
     backend: CeremonyBackend,
-    strict: bool,
     options: &setup::SetupOptions,
 ) -> Result<u8> {
-    // A file that does not open is the setup's to report.
-    let custom_gates = strict
-        && R1csOf::<C>::open(r1cs)
-            .map(|f| f.uses_custom_gates())
-            .unwrap_or(false);
-    if custom_gates {
-        anyhow::bail!(
+    let msm = C::msm(backend.backend)?;
+    let report = match setup::setup_options_of::<C>(r1cs, ptau, out, msm.as_ref(), options) {
+        Err(CeremonyError::CustomGates(r1cs)) => anyhow::bail!(
             "{} has custom gates (r1cs sections 4 and 5), which a Groth16 key cannot hold, and \
              --strict refuses it: every relation they hold would be left unconstrained",
             r1cs.display()
-        );
-    }
-    let msm = C::msm(backend.backend)?;
-    let report = setup::setup_options_of::<C>(r1cs, ptau, out, msm.as_ref(), options)
-        .with_context(|| format!("setting up {}", r1cs.display()))?;
+        ),
+        report => report.with_context(|| format!("setting up {}", r1cs.display()))?,
+    };
     log::debug(format!(
         "constraints {}, vars {}, public {}, domain size {} (2^{}), coefficients {}",
         report.n_constraints,

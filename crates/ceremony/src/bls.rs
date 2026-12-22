@@ -1421,14 +1421,7 @@ where
         let bytes = self
             .src
             .section_elements(self.from, G::SG, 0, n.min(self.have))?;
-        eprintln!(
-            "prepare: section {}'s block of 2^{p} points needs {} MiB in RAM against a \
-             limit of {} MiB; transforming it through a scratch file in {}",
-            self.from,
-            in_ram_bytes::<G>(n) >> 20,
-            budget >> 20,
-            dir.display()
-        );
+        spill::announce(self.from, p, in_ram_bytes::<G>(n), budget, dir);
         let g = BlsSpill::<G> {
             fft,
             group: std::marker::PhantomData,

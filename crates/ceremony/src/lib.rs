@@ -141,6 +141,14 @@ pub enum CeremonyError {
     /// beacon hash, `numIterationsExp` outside `10..=63`, an over-long contributor name.
     #[error("{0}")]
     BadParams(String),
+
+    /// [`setup::CustomGates::Refuse`]'s refusal.
+    #[error(
+        "{} has custom gates (r1cs sections 4 and 5), which a Groth16 key cannot hold: every \
+         relation they hold would be left unconstrained",
+        .0.display()
+    )]
+    CustomGates(std::path::PathBuf),
     /// A check inside `ptau verify` or `zkey verify` failed. The string names the check,
     /// not the fix, in the shape snarkjs prints.
     #[error("verification failed: {0}")]

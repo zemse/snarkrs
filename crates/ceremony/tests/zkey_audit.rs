@@ -12,10 +12,12 @@ mod resources {
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use common::beacon_bytes;
 use snarkrs_ceremony::contribute::{self, Check, ZkeyVerifyOptions};
 use snarkrs_ceremony::phase1::BEACON_VERIFY_EXP_MAX;
+use snarkrs_ceremony::snarkjs_log::{Level, LogSink};
 use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{CeremonyError, ContributionKind, CpuKeyScale};
 use snarkrs_field::Bn254;
@@ -107,10 +109,20 @@ fn a_beacon_only_key_is_warned_about_and_refused_under_strict() {
         &CpuKeyScale,
     )
     .unwrap();
-    for report in verify(&r1cs, &ptau, &init, &beaconed, ZkeyVerifyOptions::default()) {
+    let lines = Arc::new(Mutex::new(Vec::<(Level, String)>::new()));
+    let logged = ZkeyVerifyOptions {
+        log: LogSink::shared(lines.clone()),
+        ..Default::default()
+    };
+    for report in verify(&r1cs, &ptau, &init, &beaconed, logged) {
         let report = report.expect("a beacon-only key verifies by default");
         assert_eq!(report.contribution_kinds, [ContributionKind::Beacon]);
     }
+    // One warning a form, word for word what stderr has always shown.
+    let warning = "WARNING: every contribution to this key is a beacon, so its delta follows \
+                   from public values and anyone can forge a proof against it";
+    let want = vec![(Level::Warn, warning.to_string()); 2];
+    assert_eq!(*lines.lock().unwrap(), want);
     for verdict in verify(&r1cs, &ptau, &init, &beaconed, strict()) {
         let err = verdict.expect_err("strict accepted a beacon-only key");
         assert!(

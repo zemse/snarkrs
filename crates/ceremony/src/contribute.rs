@@ -30,7 +30,8 @@ use snarkrs_msm::{KeyScale, MsmBackend};
 
 use crate::phase1::{check_beacon, BEACON_ITERATIONS_MAX, BEACON_VERIFY_EXP_MAX};
 use crate::ptau::PtauOf;
-use crate::setup::{Combined, Prepared, SetupSink};
+use crate::setup::{laps, Combined, CustomGates, Prepared, SetupSink};
+use crate::snarkjs_log::LogSink;
 use crate::spill::{self, RamPolicy, Spill};
 use crate::transcript::{
     self, create_delta_key_of, hash_to_g2_of, same_ratio_of, CeremonyRng, Digest, Transcript,
@@ -575,10 +576,10 @@ pub struct ZkeyVerifyReport {
 /// may hold.
 #[derive(Clone, Debug)]
 pub struct ZkeyVerifyOptions {
-    /// Refuse a key whose every contribution is a beacon, which is otherwise a warning on
-    /// stderr: its delta follows from section 10's public hash and exponent, and anyone can
-    /// forge a proof against it. The record kind is not hashed into the chain, so this
-    /// catches a mistake, not someone who relabels a beacon.
+    /// Refuse a key whose every contribution is a beacon, which is otherwise a warning to
+    /// [`ZkeyVerifyOptions::log`]: its delta follows from section 10's public hash and
+    /// exponent, and anyone can forge a proof against it. The record kind is not hashed
+    /// into the chain, so this catches a mistake, not someone who relabels a beacon.
     pub strict: bool,
     /// The largest beacon `numIterationsExp` recomputed. A record above it is refused
     /// before any round runs, since snarkjs' bound of 63 is a verify that never returns and
@@ -594,6 +595,8 @@ pub struct ZkeyVerifyOptions {
     /// limit are kept in a scratch file beside the final key ([`check_h_section`]).
     /// [`Spill::from_env`] by default.
     pub spill: Spill,
+    /// Where the beacons-only warning goes, and the custom gates one of the r1cs form.
+    pub log: LogSink,
 }
 
 #[allow(deprecated)]
@@ -604,6 +607,7 @@ impl Default for ZkeyVerifyOptions {
             max_beacon_exp: BEACON_VERIFY_EXP_MAX,
             trust_ptau: false,
             spill: Spill::from_env(),
+            log: LogSink::default(),
         }
     }
 }
@@ -816,7 +820,7 @@ fn from_init<C: CeremonyCurve>(
     )?;
 
     if beacons_only {
-        eprintln!("WARNING: {BEACONS_ONLY}");
+        options.log.warn(&format!("WARNING: {BEACONS_ONLY}"));
     }
     Ok(ZkeyVerifyReport {
         contribution_hashes,
@@ -825,7 +829,10 @@ fn from_init<C: CeremonyCurve>(
         domain_size,
         setup_backend: None,
         check,
-        phases: vec![("L check", l_time), ("H check", at.elapsed() - l_time)],
+        phases: vec![
+            (laps::L_CHECK, l_time),
+            (laps::H_CHECK, at.elapsed() - l_time),
+        ],
         contribution_kinds: mpc.contributions.iter().map(|c| c.kind).collect(),
     })
 }
@@ -1053,7 +1060,7 @@ fn from_r1cs<C: CeremonyCurve>(
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
     let spill = &options.spill;
-    let setup = Prepared::<C>::open(r1cs, ptau, trust_ptau)?;
+    let setup = Prepared::<C>::open(r1cs, ptau, trust_ptau, CustomGates::Warn, &options.log)?;
     let zkey = crate::zkey::ZkeyFile::<C>::open(final_zkey)?;
     let (file, header, mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
     let beacons_only = check_options(&mpc, options)?;
@@ -1140,9 +1147,9 @@ fn from_r1cs<C: CeremonyCurve>(
     )?;
 
     let mut phases = report.phases;
-    phases.push(("H check", at.elapsed()));
+    phases.push((laps::H_CHECK, at.elapsed()));
     if beacons_only {
-        eprintln!("WARNING: {BEACONS_ONLY}");
+        options.log.warn(&format!("WARNING: {BEACONS_ONLY}"));
     }
     Ok(ZkeyVerifyReport {
         contribution_hashes,

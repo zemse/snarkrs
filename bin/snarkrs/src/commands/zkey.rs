@@ -768,8 +768,8 @@ fn random_check_hint(
             .map(|(_, t)| t.as_secs_f64())
             .sum()
     };
-    let compose = secs(&["A", "B1", "B2"]);
-    let h = secs(&["H check"]);
+    let compose = secs(&[setup::laps::A, setup::laps::B1, setup::laps::B2]);
+    let h = secs(&[setup::laps::H_CHECK]);
     (check == zkey_mpc::Check::Exact && h > 0.0 && compose > 2.0 * h).then(|| {
         format!(
             "composing A, B1 and B2 took {compose:.1} s; --check random holds one random \
