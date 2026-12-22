@@ -6,7 +6,7 @@
 //! (`1, 2, 4, 3, 9, 8, 5, 6, 7, 10`, `zkey_new.js:76-168`).
 
 use crate::binfile::{self, BinFile, Cursor};
-use crate::ZkeyError;
+use crate::{Blinding, ZkeyError};
 use snarkrs_field::*;
 
 /// `.zkey` magic.
@@ -220,17 +220,17 @@ impl<C: Curve> Header<C> {
 
 /// What every verifier export reads from a zkey on `C`, `file` opened as a zkey: the
 /// protocol, the header, IC, and the gates that keep a verifier from being exported out of
-/// a key the loader refuses. A key with `gamma_g2 == delta_g2` is refused unless
-/// `allow_unblinded`; none of the six header points may be at infinity (with `alpha_1` at
+/// a key the loader refuses. A key with `gamma_g2 == delta_g2` is refused under
+/// [`Blinding::Require`]; none of the six header points may be at infinity (with `alpha_1` at
 /// infinity a verifier accepts `A = vk_x`, `B = gamma_2`, `C = 0` for any input); every IC
 /// point must be on the curve and in the order-r subgroup.
 pub fn export_points<C: Curve>(
     file: &BinFile,
-    allow_unblinded: bool,
+    blinding: Blinding,
 ) -> Result<(Header<C>, Vec<C::G1Affine>), ZkeyError> {
     check_protocol(file)?;
     let header = Header::<C>::read(file.unique_section(S_HEADER)?)?;
-    if !allow_unblinded {
+    if blinding == Blinding::Require {
         header.check_blinded()?;
     }
     let g1 = 2 * C::N8Q;

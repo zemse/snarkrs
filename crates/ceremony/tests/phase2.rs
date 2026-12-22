@@ -145,7 +145,12 @@ fn exports_refuse_a_key_with_no_phase2_contribution() {
     );
     assert!(!dir.join("v.sol").exists() && !dir.join("v.json").exists());
 
-    solidity::export_solidity_verifier_allowing_unblinded(&c0, &dir.join("v.sol")).unwrap();
+    solidity::export_solidity_verifier_with(
+        &c0,
+        &dir.join("v.sol"),
+        snarkrs_formats::Blinding::AllowForBenchmarks,
+    )
+    .unwrap();
     vkey::export_verification_key_allowing_unblinded(&c0, &dir.join("v.json")).unwrap();
     snarkrs_formats::export_json::zkey_export_verificationkey_allowing_unblinded(
         &c0,

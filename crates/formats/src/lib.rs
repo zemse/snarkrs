@@ -440,23 +440,41 @@ pub type ZkeyError = FormatError;
 /// Section 4 record: three u32 indices then one 32-byte scalar.
 const COEF_RECORD: usize = 12 + FR_BYTES;
 
-/// How much of a key the parser validates. See [`ProvingKey::load`] for what the checked
-/// mode adds, [`ProvingKey::load_unchecked`] for what skipping it gives up and
-/// [`ProvingKey::load_allowing_unblinded`] for the one refusal the third mode drops.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Check {
-    Full,
-    /// `Full` without the `gamma_g2 != delta_g2` refusal. Only the native loader takes it.
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    AllowUnblinded,
-    /// `Full` with every query point of sections 5 to 9 checked in the prime-order
+/// How much of a key's points a load checks. See [`ProvingKey::load`] for what the
+/// default adds and [`ProvingKey::load_unchecked`] for what skipping it gives up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointCheck {
+    /// No per-point check on sections 5 to 9. The container, header, IC and infinity
+    /// gates still run.
+    None,
+    /// Every point of sections 5 to 9 on the curve, and in the subgroup where the two are
+    /// one check (BN254 G1).
+    #[default]
+    Curve,
+    /// `Curve` with every query point of sections 5 to 9 checked in the prime-order
     /// subgroup, G1 and G2. See [`ProvingKey::load_subgroup_checked`].
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     Subgroup,
-    Unchecked,
 }
 
-impl Check {
+/// Whether a key with `gamma_g2 == delta_g2`, no phase-2 contribution, is refused. Anyone
+/// can forge a proof against such a key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Blinding {
+    #[default]
+    Require,
+    /// Accept it, so published benchmark keys can be timed. Never for a proof or a
+    /// verifier anyone relies on.
+    AllowForBenchmarks,
+}
+
+/// What a [`ProvingKeyOf`] load validates. The default is the checked [`ProvingKey::load`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadOptions {
+    pub points: PointCheck,
+    pub blinding: Blinding,
+}
+
+impl PointCheck {
     /// Whether a G1 query point passes: on the curve, and in the subgroup where that is a
     /// separate question and this mode asks it. On BN254, whose G1 cofactor is 1, the two
     /// are one check. On BLS12-381 the subgroup half is ark's endomorphism test at about
@@ -465,34 +483,54 @@ impl Check {
     #[inline(always)]
     fn g1<C: Curve>(self, p: &C::G1Affine) -> bool {
         match self {
-            Check::Unchecked => true,
-            Check::Subgroup => valid_g1::<C>(p),
-            Check::Full | Check::AllowUnblinded if C::G1_COFACTOR_ONE => valid_g1::<C>(p),
-            Check::Full | Check::AllowUnblinded => p.is_on_curve(),
+            PointCheck::None => true,
+            PointCheck::Subgroup => valid_g1::<C>(p),
+            PointCheck::Curve if C::G1_COFACTOR_ONE => valid_g1::<C>(p),
+            PointCheck::Curve => p.is_on_curve(),
         }
     }
 
     /// The check each point gets on its own when a whole decoded section is at hand:
-    /// [`Check::Subgroup`] leaves the subgroup to one batched [`Curve`] test of the section
+    /// [`PointCheck::Subgroup`] leaves the subgroup to one batched [`Curve`] test of the
+    /// section
     /// and checks the curve per point, as `Full` does.
     #[inline(always)]
-    fn per_point(self) -> Check {
+    fn per_point(self) -> PointCheck {
         match self {
-            Check::Subgroup => Check::Full,
+            PointCheck::Subgroup => PointCheck::Curve,
             other => other,
         }
     }
 
-    /// [`Check::g1`] for a G2 query point, which only [`Check::Subgroup`] subgroup checks.
+    /// [`PointCheck::g1`] for a G2 query point, which only [`PointCheck::Subgroup`]
+    /// subgroup checks.
     #[inline(always)]
     fn g2<C: Curve>(self, p: &C::G2Affine) -> bool {
         match self {
-            Check::Unchecked => true,
-            Check::Subgroup => valid_g2::<C>(p),
-            Check::Full | Check::AllowUnblinded => p.is_on_curve(),
+            PointCheck::None => true,
+            PointCheck::Subgroup => valid_g2::<C>(p),
+            PointCheck::Curve => p.is_on_curve(),
         }
     }
 }
+
+/// [`ProvingKey::load_unchecked`]'s options: no per-point checks and no blinding refusal.
+const UNCHECKED: LoadOptions = LoadOptions {
+    points: PointCheck::None,
+    blinding: Blinding::AllowForBenchmarks,
+};
+/// [`ProvingKey::load_subgroup_checked`]'s options.
+#[cfg(not(target_family = "wasm"))]
+const SUBGROUP: LoadOptions = LoadOptions {
+    points: PointCheck::Subgroup,
+    blinding: Blinding::Require,
+};
+/// [`ProvingKey::load_allowing_unblinded`]'s options.
+#[cfg(not(target_family = "wasm"))]
+const ALLOW_UNBLINDED: LoadOptions = LoadOptions {
+    points: PointCheck::Curve,
+    blinding: Blinding::AllowForBenchmarks,
+};
 
 impl<C: Curve> ProvingKeyOf<C> {
     /// Parse a `.zkey` by mmap and validate it. Must not copy the point sections more than
@@ -523,11 +561,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// uses [`ProvingKey::from_bytes`] instead.
     #[cfg(not(target_family = "wasm"))]
     pub fn load(path: &std::path::Path) -> Result<Self, ZkeyError> {
-        Self::parse(
-            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
-            Check::Full,
-            &mut Keep,
-        )
+        Self::load_with(path, LoadOptions::default(), &mut Keep)
     }
 
     /// [`ProvingKey::load`] with every query point of sections 5 to 9, G1 and G2, checked
@@ -539,11 +573,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// G2 point is still ark's per-point test, 70 to 90 us, spread over the rayon pool.
     #[cfg(not(target_family = "wasm"))]
     pub fn load_subgroup_checked(path: &std::path::Path) -> Result<Self, ZkeyError> {
-        Self::parse(
-            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
-            Check::Subgroup,
-            &mut Keep,
-        )
+        Self::load_with(path, SUBGROUP, &mut Keep)
     }
 
     /// [`ProvingKey::load`] without the per-point curve checks on sections 5 to 9 and
@@ -555,11 +585,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// proof element, which the checked `prove` in `snarkrs-groth16` still refuses to return.
     #[cfg(not(target_family = "wasm"))]
     pub fn load_unchecked(path: &std::path::Path) -> Result<Self, ZkeyError> {
-        Self::parse(
-            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
-            Check::Unchecked,
-            &mut Keep,
-        )
+        Self::load_with(path, UNCHECKED, &mut Keep)
     }
 
     /// [`ProvingKey::load`] that accepts a key whose `gamma_g2` equals its `delta_g2`, and
@@ -570,11 +596,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// `prove_allowing_unblinded`, since the checked `prove` refuses the key too.
     #[cfg(not(target_family = "wasm"))]
     pub fn load_allowing_unblinded(path: &std::path::Path) -> Result<Self, ZkeyError> {
-        Self::parse(
-            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
-            Check::AllowUnblinded,
-            &mut Keep,
-        )
+        Self::load_with(path, ALLOW_UNBLINDED, &mut Keep)
     }
 
     /// [`ProvingKey::load`] that decodes the G1 query sections 5, 6, 8 and 9 and both
@@ -586,11 +608,7 @@ impl<C: Curve> ProvingKeyOf<C> {
         path: &std::path::Path,
         sink: &mut S,
     ) -> Result<Self, ZkeyError> {
-        Self::parse(
-            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
-            Check::Full,
-            sink,
-        )
+        Self::load_with(path, LoadOptions::default(), sink)
     }
 
     /// [`ProvingKey::load_allowing_unblinded`] into a [`KeySink`], as
@@ -600,11 +618,7 @@ impl<C: Curve> ProvingKeyOf<C> {
         path: &std::path::Path,
         sink: &mut S,
     ) -> Result<Self, ZkeyError> {
-        Self::parse(
-            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
-            Check::AllowUnblinded,
-            sink,
-        )
+        Self::load_with(path, ALLOW_UNBLINDED, sink)
     }
 
     /// Parse and validate a `.zkey` that is already in memory, for the browser, where the
@@ -616,25 +630,52 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// exists. In a 4 GiB wasm32 address space that doubling is worth avoiding on its own,
     /// and the caller has no use for the bytes afterwards anyway.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, ZkeyError> {
-        Self::parse(
-            BinFile::from_bytes(bytes, zkey::MAGIC, zkey::MAX_VERSION)?,
-            Check::Full,
-            &mut Keep,
-        )
+        Self::from_bytes_with(bytes, LoadOptions::default(), &mut Keep)
     }
 
     /// [`ProvingKey::from_bytes`] with the checks [`ProvingKey::load_unchecked`] skips.
     pub fn from_bytes_unchecked(bytes: Vec<u8>) -> Result<Self, ZkeyError> {
+        Self::from_bytes_with(bytes, UNCHECKED, &mut Keep)
+    }
+
+    /// Parse and validate a `.zkey` as `options` says, the sections a [`KeySink`] takes
+    /// decoded into `sink` (pass [`Keep`] to keep them all in the key). Every other loader
+    /// is this with fixed options; [`LoadOptions::default`] is [`ProvingKey::load`].
+    #[cfg(not(target_family = "wasm"))]
+    pub fn load_with<S: KeySink<C>>(
+        path: &std::path::Path,
+        options: LoadOptions,
+        sink: &mut S,
+    ) -> Result<Self, ZkeyError> {
         Self::parse(
-            BinFile::from_bytes(bytes, zkey::MAGIC, zkey::MAX_VERSION)?,
-            Check::Unchecked,
-            &mut Keep,
+            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
+            options,
+            sink,
         )
     }
 
-    /// Everything after the container is opened, shared by all seven constructors so the
-    /// paths cannot diverge on a single validation.
-    fn parse<S: KeySink<C>>(file: BinFile, check: Check, sink: &mut S) -> Result<Self, ZkeyError> {
+    /// [`ProvingKey::load_with`] on a `.zkey` already in memory, as
+    /// [`ProvingKey::from_bytes`] is to `load`.
+    pub fn from_bytes_with<S: KeySink<C>>(
+        bytes: Vec<u8>,
+        options: LoadOptions,
+        sink: &mut S,
+    ) -> Result<Self, ZkeyError> {
+        Self::parse(
+            BinFile::from_bytes(bytes, zkey::MAGIC, zkey::MAX_VERSION)?,
+            options,
+            sink,
+        )
+    }
+
+    /// Everything after the container is opened, shared by every constructor so the paths
+    /// cannot diverge on a single validation.
+    fn parse<S: KeySink<C>>(
+        file: BinFile,
+        options: LoadOptions,
+        sink: &mut S,
+    ) -> Result<Self, ZkeyError> {
+        let check = options.points;
         zkey::check_protocol(&file)?;
 
         let mut s2 = Cursor::new(file.unique_section(zkey::S_HEADER)?, zkey::S_HEADER);
@@ -697,7 +738,7 @@ impl<C: Curve> ProvingKeyOf<C> {
 
         // Unchecked here because every IC point gets the full check further down, in both
         // modes: there are `n_public + 1` of them and the verifier depends on them.
-        let ic = read_g1_section::<C, _>(&file, 3, n_ic, Check::Unchecked, &mut Keep)?.points;
+        let ic = read_g1_section::<C, _>(&file, 3, n_ic, PointCheck::None, &mut Keep)?.points;
         let coeffs = read_coefficients::<C, S>(&file.map_section(4)?, n_vars, domain_size, sink)?;
         let a_query = read_g1_section::<C, S>(&file, 5, n_vars, check, sink)?;
         let b_g1_query = read_g1_section::<C, S>(&file, 6, n_vars, check, sink)?;
@@ -805,7 +846,7 @@ impl<C: Curve> ProvingKeyOf<C> {
         for (i, p) in ic.iter().enumerate() {
             check_g1::<C>(p, 3, &format!("ic[{i}]"))?;
         }
-        if matches!(check, Check::Full | Check::Subgroup) && gamma_g2 == delta_g2 {
+        if options.blinding == Blinding::Require && gamma_g2 == delta_g2 {
             return Err(ZkeyError::Malformed {
                 section: 2,
                 reason: "gamma_g2 equals delta_g2, which is what a key with no phase-2 \
@@ -940,7 +981,7 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
     file: &BinFile,
     id: u32,
     n: usize,
-    check: Check,
+    check: PointCheck,
     sink: &mut S,
 ) -> Result<G1Section<C::G1Affine>, ZkeyError> {
     let section = file.map_section(id)?;
@@ -951,7 +992,7 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
     // materialised as an intermediate buffer. The curve check rides in the same pass,
     // while the point is still in cache, which is what makes it close to free. BN254 G1
     // has cofactor 1, so on the curve is in the subgroup. BLS12-381's does not, and there
-    // the subgroup check would be the bulk of the pass; see `Check::g1`.
+    // the subgroup check would be the bulk of the pass; see `PointCheck::g1`.
     let decode = |i: usize, b: &[u8]| {
         let p = g1_of::<C>(b)?;
         if !check.g1::<C>(&p) {
@@ -988,7 +1029,7 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
             all_infinity: !finite,
         });
     }
-    // The whole section is decoded here, so the subgroup half of `Check::Subgroup` runs once
+    // The whole section is decoded here, so the subgroup half of `PointCheck::Subgroup` runs once
     // over it, batched (`Curve::first_outside_subgroup_g1`), and each point only gets the
     // curve check in the pass.
     let per_point = check.per_point();
@@ -999,7 +1040,7 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
         }
         Ok(p)
     })?;
-    if check == Check::Subgroup {
+    if check == PointCheck::Subgroup {
         if let Some(i) = C::first_outside_subgroup_g1(&points) {
             return Err(invalid_point(id, i, true));
         }
@@ -1015,7 +1056,7 @@ fn read_g2_section<C: Curve>(
     file: &BinFile,
     id: u32,
     n: usize,
-    check: Check,
+    check: PointCheck,
 ) -> Result<Vec<C::G2Affine>, ZkeyError> {
     let section = file.map_section(id)?;
     let data = &*section;
@@ -1031,7 +1072,7 @@ fn read_g2_section<C: Curve>(
         }
         Ok(p)
     })?;
-    if check == Check::Subgroup {
+    if check == PointCheck::Subgroup {
         if let Some(i) = C::first_outside_subgroup_g2(&points) {
             return Err(invalid_point(id, i, true));
         }
@@ -1039,7 +1080,7 @@ fn read_g2_section<C: Curve>(
     Ok(points)
 }
 
-/// A query point a [`Check`] refused: off the curve, or on it and outside the subgroup.
+/// A query point a [`PointCheck`] refused: off the curve, or on it and outside the subgroup.
 fn invalid_point(section: u32, i: usize, on_curve: bool) -> ZkeyError {
     match on_curve {
         false => off_curve(section, i),
@@ -1527,17 +1568,20 @@ impl<C: Curve> VerifyingKeyOf<C> {
     ///   `C = -L` then verifies for any public input. See [`ProvingKey::load`].
     /// * An empty `ic`, which has no constant-wire point.
     pub fn check_structure(&self) -> Result<(), ZkeyError> {
-        self.structure(false)
+        self.check_structure_with(Blinding::Require)
     }
 
-    /// [`VerifyingKey::check_structure`] without the `gamma_g2 != delta_g2` refusal, for a
-    /// key [`ProvingKey::load_allowing_unblinded`] loaded. Benchmark only, for the same
-    /// reason: anyone can forge a proof that passes against such a key.
+    /// [`VerifyingKey::check_structure`] with [`Blinding::AllowForBenchmarks`], for a key
+    /// [`ProvingKey::load_allowing_unblinded`] loaded. Benchmark only, for the same reason:
+    /// anyone can forge a proof that passes against such a key.
     pub fn check_structure_allowing_unblinded(&self) -> Result<(), ZkeyError> {
-        self.structure(true)
+        self.check_structure_with(Blinding::AllowForBenchmarks)
     }
 
-    fn structure(&self, allow_unblinded: bool) -> Result<(), ZkeyError> {
+    /// [`VerifyingKey::check_structure`], the `gamma_g2 != delta_g2` refusal as `blinding`
+    /// says.
+    pub fn check_structure_with(&self, blinding: Blinding) -> Result<(), ZkeyError> {
+        let allow_unblinded = blinding == Blinding::AllowForBenchmarks;
         let bad = |what| Err(ZkeyError::UnsafeVerifyingKey(what));
         if self.alpha_g1.infinity {
             return bad("alpha_g1 is the point at infinity");

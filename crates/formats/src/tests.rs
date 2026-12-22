@@ -753,6 +753,50 @@ fn an_unblinded_key_loads_only_through_the_benchmark_opt_in() {
     );
 }
 
+/// The blinding refusal is its own axis of [`LoadOptions`]: it holds with the point checks
+/// off, which no named loader offered, and the bytes path applies the same options.
+#[test]
+fn blinding_is_independent_of_point_checks() {
+    fn unchecked_but_blinded(path: &Path) -> Result<ProvingKey, ZkeyError> {
+        let options = LoadOptions {
+            points: PointCheck::None,
+            blinding: Blinding::Require,
+        };
+        ProvingKey::load_with(path, options, &mut Keep)
+    }
+    fn subgroup_unblinded(path: &Path) -> Result<ProvingKey, ZkeyError> {
+        let options = LoadOptions {
+            points: PointCheck::Subgroup,
+            blinding: Blinding::AllowForBenchmarks,
+        };
+        let bytes = std::fs::read(path)?;
+        ProvingKey::from_bytes_with(bytes, options, &mut Keep)
+    }
+    for_each_artifact("blinding_is_independent_of_point_checks", |a| {
+        let err = load_mutated_with("unchecked-blinded", &a.dir, unchecked_but_blinded, |b| {
+            unblind(b)
+        })
+        .err()
+        .unwrap_or_else(|| panic!("{}: an unblinded key must be refused", a.name));
+        assert!(
+            err.to_string().contains("gamma_g2 equals delta_g2"),
+            "{err}"
+        );
+        load_mutated_with(
+            "unchecked-blinded-ok",
+            &a.dir,
+            unchecked_but_blinded,
+            |_| {},
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", a.name));
+        let pk = load_mutated_with("subgroup-unblinded", &a.dir, subgroup_unblinded, |b| {
+            unblind(b)
+        })
+        .unwrap_or_else(|e| panic!("{}: {e}", a.name));
+        assert!(pk.vk.gamma_g2 == pk.vk.delta_g2, "{}", a.name);
+    });
+}
+
 /// The opt-in drops one refusal and no other: an unblinded key that is also broken some
 /// other way is still refused, by the infinity gate and by the per-point curve check.
 #[test]

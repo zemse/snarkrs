@@ -28,16 +28,16 @@ use std::path::Path;
 
 use serde_json::Value;
 use snarkrs_field::Bn254;
-use snarkrs_formats::VerifyingKeyOf;
+use snarkrs_formats::{Blinding, VerifyingKeyOf};
 
 use crate::{CeremonyCurve, CeremonyError};
 
 /// The verifying key in `zkey`, through [`crate::solidity::export_points`]'s gates.
 fn verifying_key<C: CeremonyCurve>(
     zkey: &Path,
-    allow_unblinded: bool,
+    blinding: Blinding,
 ) -> Result<VerifyingKeyOf<C>, CeremonyError> {
-    let (header, ic) = crate::solidity::export_points::<C>(zkey, allow_unblinded)?;
+    let (header, ic) = crate::solidity::export_points::<C>(zkey, blinding)?;
     Ok(VerifyingKeyOf {
         alpha_g1: header.alpha_g1,
         beta_g2: header.beta_g2,
@@ -57,7 +57,7 @@ fn verifying_key<C: CeremonyCurve>(
 /// proofs. snarkjs exports it.
 #[deprecated(note = "parse the text `VerifyingKeyOf::to_snarkjs_json` writes instead")]
 pub fn verification_key_json(zkey: &Path) -> Result<Value, CeremonyError> {
-    let text = verifying_key::<Bn254>(zkey, false)?.to_snarkjs_json();
+    let text = verifying_key::<Bn254>(zkey, Blinding::Require)?.to_snarkjs_json();
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -68,8 +68,7 @@ pub fn verification_key_json(zkey: &Path) -> Result<Value, CeremonyError> {
 /// ([`snarkrs_formats::unblinded_export_error`]): a verifier given it accepts forged
 /// proofs. snarkjs exports it.
 pub fn export_verification_key(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
-    let text = verifying_key::<Bn254>(zkey, false)?.to_snarkjs_json();
-    crate::write::staged(out, |stage| Ok(std::fs::write(stage, text)?))
+    export_verification_key_with(zkey, out, Blinding::Require)
 }
 
 /// [`export_verification_key`] without the `gamma_g2 != delta_g2` refusal, for a
@@ -78,7 +77,16 @@ pub fn export_verification_key_allowing_unblinded(
     zkey: &Path,
     out: &Path,
 ) -> Result<(), CeremonyError> {
-    let text = verifying_key::<Bn254>(zkey, true)?.to_snarkjs_json();
+    export_verification_key_with(zkey, out, Blinding::AllowForBenchmarks)
+}
+
+/// [`export_verification_key`], the `gamma_g2 != delta_g2` refusal as `blinding` says.
+pub fn export_verification_key_with(
+    zkey: &Path,
+    out: &Path,
+    blinding: Blinding,
+) -> Result<(), CeremonyError> {
+    let text = verifying_key::<Bn254>(zkey, blinding)?.to_snarkjs_json();
     crate::write::staged(out, |stage| Ok(std::fs::write(stage, text)?))
 }
 

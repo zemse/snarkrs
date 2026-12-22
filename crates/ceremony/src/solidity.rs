@@ -46,6 +46,7 @@ use std::path::Path;
 
 use snarkrs_field::{BigInteger, Fq, Fr, G1Affine, G2Affine, PrimeField};
 use snarkrs_formats::binfile::BinFile;
+use snarkrs_formats::Blinding;
 
 use crate::zkey::{MAGIC, MAX_VERSION};
 use crate::{CeremonyCurve, CeremonyError, Groth16Header, Groth16HeaderOf};
@@ -61,57 +62,64 @@ use crate::{CeremonyCurve, CeremonyError, Groth16Header, Groth16HeaderOf};
 /// ([`snarkrs_formats::unblinded_export_error`]): its contract accepts `A = alpha`,
 /// `B = beta`, `C = -L` for any public input. snarkjs writes it anyway.
 pub fn solidity_verifier(zkey: &Path) -> Result<String, CeremonyError> {
-    contract(zkey, false)
+    solidity_verifier_with(zkey, Blinding::Require)
 }
 
 /// [`solidity_verifier`] without the `gamma_g2 != delta_g2` refusal, for a development
 /// key. Anyone can forge a proof the contract accepts.
 pub fn solidity_verifier_allowing_unblinded(zkey: &Path) -> Result<String, CeremonyError> {
-    contract(zkey, true)
+    solidity_verifier_with(zkey, Blinding::AllowForBenchmarks)
 }
 
-fn contract(zkey: &Path, allow_unblinded: bool) -> Result<String, CeremonyError> {
+/// [`solidity_verifier`], the `gamma_g2 != delta_g2` refusal as `blinding` says.
+pub fn solidity_verifier_with(zkey: &Path, blinding: Blinding) -> Result<String, CeremonyError> {
     let curve = snarkrs_formats::probe::zkey_curve(zkey)?;
     if curve == snarkrs_field::CurveId::Bls12_381 {
-        return solidity_verifier_bls12_381(zkey, allow_unblinded);
+        return solidity_verifier_bls12_381(zkey, blinding);
     }
     if curve != snarkrs_field::CurveId::Bn254 {
         return Err(CeremonyError::BadParams(format!(
             "no Solidity verifier for a {curve} key"
         )));
     }
-    let (header, ic) = export_points::<snarkrs_field::Bn254>(zkey, allow_unblinded)?;
+    let (header, ic) = export_points::<snarkrs_field::Bn254>(zkey, blinding)?;
     Ok(render(&header, &ic))
 }
 
 /// [`snarkrs_formats::zkey::export_points`] for the zkey at `zkey`, which must be on `C`:
 /// the header and IC every verifier export reads, through the protocol check, the
-/// `gamma_g2 != delta_g2` refusal unless `allow_unblinded`, and the loader's gates on the
+/// `gamma_g2 != delta_g2` refusal as `blinding` says, and the loader's gates on the
 /// header points and IC.
 pub(crate) fn export_points<C: CeremonyCurve>(
     zkey: &Path,
-    allow_unblinded: bool,
+    blinding: Blinding,
 ) -> Result<(Groth16HeaderOf<C>, Vec<C::G1Affine>), CeremonyError> {
     let file = BinFile::open(zkey, MAGIC, MAX_VERSION)?;
-    Ok(snarkrs_formats::zkey::export_points::<C>(
-        &file,
-        allow_unblinded,
-    )?)
+    Ok(snarkrs_formats::zkey::export_points::<C>(&file, blinding)?)
 }
 
 /// [`solidity_verifier`] written to `out`. Backs `snarkjs zkey export solidityverifier`.
 pub fn export_solidity_verifier(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
-    let source = solidity_verifier(zkey)?;
+    export_solidity_verifier_with(zkey, out, Blinding::Require)
+}
+
+/// [`solidity_verifier_with`] written to `out`.
+pub fn export_solidity_verifier_with(
+    zkey: &Path,
+    out: &Path,
+    blinding: Blinding,
+) -> Result<(), CeremonyError> {
+    let source = solidity_verifier_with(zkey, blinding)?;
     crate::write::staged(out, |stage| Ok(std::fs::write(stage, source)?))
 }
 
 /// [`solidity_verifier_allowing_unblinded`] written to `out`.
+#[deprecated(note = "use export_solidity_verifier_with(.., Blinding::AllowForBenchmarks)")]
 pub fn export_solidity_verifier_allowing_unblinded(
     zkey: &Path,
     out: &Path,
 ) -> Result<(), CeremonyError> {
-    let source = solidity_verifier_allowing_unblinded(zkey)?;
-    crate::write::staged(out, |stage| Ok(std::fs::write(stage, source)?))
+    export_solidity_verifier_with(zkey, out, Blinding::AllowForBenchmarks)
 }
 
 /// The identity is `(0, 0)` to the precompiles, which is also arkworks' affine zero.
@@ -262,11 +270,8 @@ fn render(h: &Groth16Header, ic: &[G1Affine]) -> String {
 }
 
 /// The BLS12-381 contract's source for the zkey at `zkey`, which must be on BLS12-381.
-fn solidity_verifier_bls12_381(
-    zkey: &Path,
-    allow_unblinded: bool,
-) -> Result<String, CeremonyError> {
-    let (header, ic) = export_points::<snarkrs_field::bls12_381::Bls12_381>(zkey, allow_unblinded)?;
+fn solidity_verifier_bls12_381(zkey: &Path, blinding: Blinding) -> Result<String, CeremonyError> {
+    let (header, ic) = export_points::<snarkrs_field::bls12_381::Bls12_381>(zkey, blinding)?;
     Ok(render_bls12_381(&header, &ic))
 }
 

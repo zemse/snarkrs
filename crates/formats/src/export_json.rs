@@ -46,7 +46,7 @@ use snarkrs_field::*;
 
 use crate::binfile::{self, BinFile, Cursor};
 use crate::json_out::JsonWriter;
-use crate::ZkeyError;
+use crate::{Blinding, ZkeyError};
 
 /// `readZKey` opens with `maxVersion = 1` (`zkey_utils.js:342`).
 const ZKEY_EXPORT_MAX_VERSION: u32 = 1;
@@ -199,7 +199,7 @@ fn write_zkey_on<C: Curve, W: Write>(
 /// written ([`crate::unblinded_export_error`]): a verifier given that key accepts forged
 /// proofs. snarkjs exports it. [`zkey_export_verificationkey_allowing_unblinded`] does too.
 pub fn zkey_export_verificationkey<W: Write>(zkey: &Path, out: W) -> Result<(), ZkeyError> {
-    vkey_export(zkey, out, false)
+    zkey_export_verificationkey_with(zkey, out, Blinding::Require)
 }
 
 /// [`zkey_export_verificationkey`] without the `gamma_2 != delta_2` refusal, for a
@@ -208,10 +208,15 @@ pub fn zkey_export_verificationkey_allowing_unblinded<W: Write>(
     zkey: &Path,
     out: W,
 ) -> Result<(), ZkeyError> {
-    vkey_export(zkey, out, true)
+    zkey_export_verificationkey_with(zkey, out, Blinding::AllowForBenchmarks)
 }
 
-fn vkey_export<W: Write>(zkey: &Path, out: W, allow_unblinded: bool) -> Result<(), ZkeyError> {
+/// [`zkey_export_verificationkey`], the `gamma_2 != delta_2` refusal as `blinding` says.
+pub fn zkey_export_verificationkey_with<W: Write>(
+    zkey: &Path,
+    out: W,
+    blinding: Blinding,
+) -> Result<(), ZkeyError> {
     let file = BinFile::open(zkey, crate::zkey::MAGIC, ZKEY_VKEY_MAX_VERSION)?;
     crate::zkey::check_protocol(&file)?;
     let mut s2 = Cursor::new(file.unique_section(2)?, 2);
@@ -221,10 +226,10 @@ fn vkey_export<W: Write>(zkey: &Path, out: W, allow_unblinded: bool) -> Result<(
     let r_le = s2.take(n8r)?;
     match (CurveId::from_q_le(q_le), CurveId::from_r_le(r_le)) {
         (Some(CurveId::Bn254), Some(CurveId::Bn254)) => {
-            write_vkey_on::<Bn254, _>(&file, out, allow_unblinded)
+            write_vkey_on::<Bn254, _>(&file, out, blinding)
         }
         (Some(CurveId::Bls12_381), Some(CurveId::Bls12_381)) => {
-            write_vkey_on::<bls12_381::Bls12_381, _>(&file, out, allow_unblinded)
+            write_vkey_on::<bls12_381::Bls12_381, _>(&file, out, blinding)
         }
         _ => Err(ZkeyError::UnsupportedCurve),
     }
@@ -235,9 +240,9 @@ fn vkey_export<W: Write>(zkey: &Path, out: W, allow_unblinded: bool) -> Result<(
 fn write_vkey_on<C: Curve, W: Write>(
     file: &BinFile,
     out: W,
-    allow_unblinded: bool,
+    blinding: Blinding,
 ) -> Result<(), ZkeyError> {
-    let (header, ic) = crate::zkey::export_points::<C>(file, allow_unblinded)?;
+    let (header, ic) = crate::zkey::export_points::<C>(file, blinding)?;
     let vk = crate::VerifyingKeyOf::<C> {
         alpha_g1: header.alpha_g1,
         beta_g2: header.beta_g2,

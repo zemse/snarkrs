@@ -843,9 +843,10 @@ fn unaccelerated_writers_replace_destinations_without_leftovers() {
     snarkrs_ceremony::bellman::export_bellman(&init, &out.join("bellman")).unwrap();
     // `init` has no phase-2 contribution, which the default exports refuse; this test is
     // about the staged writer, not that check.
-    snarkrs_ceremony::solidity::export_solidity_verifier_allowing_unblinded(
+    snarkrs_ceremony::solidity::export_solidity_verifier_with(
         &init,
         &out.join("verifier.sol"),
+        snarkrs_formats::Blinding::AllowForBenchmarks,
     )
     .unwrap();
     snarkrs_ceremony::vkey::export_verification_key_allowing_unblinded(
