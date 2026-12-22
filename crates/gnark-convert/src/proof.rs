@@ -5,10 +5,10 @@
 //! [`snarkrs_gnark`]'s and [`snarkrs_groth16::json`]'s, which take both of gnark's forms and
 //! check every point; this module adds the writers neither has.
 //!
-//! gnark's compressed form ([`snarkrs_gnark::compressed_g1_of`], [`snarkrs_gnark::compressed_g2_of`]) is the big-endian `X`,
-//! for G2 `A1` before `A0`, with the top two bits of the first byte `10` when `Y` is the
-//! lexicographically smaller root and `11` when it is the larger, and `01` and nothing
-//! else for infinity. `VerifyingKey.WriteTo` and `Proof.WriteTo` write it, `WriteRawTo`
+//! gnark's compressed form ([`snarkrs_gnark::compressed_g1_of`],
+//! [`snarkrs_gnark::compressed_g2_of`]) is the big-endian `X`, for G2 `A1` before `A0`, with
+//! the top two bits of the first byte `10` when `Y` is the lexicographically smaller root and
+//! `11` when it is the larger, and `01` and nothing else for infinity. `VerifyingKey.WriteTo` and `Proof.WriteTo` write it, `WriteRawTo`
 //! the raw form, and `ReadFrom` takes either. On BLS12-381 the flags are three bits and
 //! the coordinates 48 bytes ([`snarkrs_gnark::GnarkCurve`]); the writers here that take a
 //! key or a proof are generic and write its curve's form.

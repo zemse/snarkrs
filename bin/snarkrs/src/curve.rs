@@ -162,7 +162,8 @@ pub fn bls_cpu_points(domain_size: usize, witness: &[snarkrs_field::bls12_381::F
 /// What `--backend auto` tries on BLS12-381, in order, before the CPU: Metal from
 /// [`BLS_METAL_AUTO_MIN_DOMAIN`] where this binary has it, then CUDA where the CPU's share
 /// per thread is above [`BLS_CUDA_AUTO_MIN_POINTS`]. Nothing under `--constant-work`, whose
-/// crossovers are unmeasured (every backend has it on this curve). Never wgpu; see [`BLS_CUDA_AUTO_MIN_POINTS`].
+/// crossovers are unmeasured (every backend has it on this curve). Never wgpu; see
+/// [`BLS_CUDA_AUTO_MIN_POINTS`].
 pub fn bls_auto_order(
     domain_size: usize,
     cpu_points: usize,
