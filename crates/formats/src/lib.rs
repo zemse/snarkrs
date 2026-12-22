@@ -32,6 +32,7 @@ pub mod probe;
 #[cfg(not(target_family = "wasm"))]
 pub mod stage;
 pub mod wtns;
+pub mod zkey;
 
 pub use decimal::Strictness;
 
@@ -436,9 +437,6 @@ pub enum FormatError {
 /// [`FormatError`] under the name it had when the zkey was the only format read.
 pub type ZkeyError = FormatError;
 
-/// snarkjs' groth16 protocol id in section 1.
-const PROTOCOL_GROTH16: u32 = 1;
-
 /// Section 4 record: three u32 indices then one 32-byte scalar.
 const COEF_RECORD: usize = 12 + FR_BYTES;
 
@@ -525,7 +523,11 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// uses [`ProvingKey::from_bytes`] instead.
     #[cfg(not(target_family = "wasm"))]
     pub fn load(path: &std::path::Path) -> Result<Self, ZkeyError> {
-        Self::parse(BinFile::open(path, b"zkey", 2)?, Check::Full, &mut Keep)
+        Self::parse(
+            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
+            Check::Full,
+            &mut Keep,
+        )
     }
 
     /// [`ProvingKey::load`] with every query point of sections 5 to 9, G1 and G2, checked
@@ -537,7 +539,11 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// G2 point is still ark's per-point test, 70 to 90 us, spread over the rayon pool.
     #[cfg(not(target_family = "wasm"))]
     pub fn load_subgroup_checked(path: &std::path::Path) -> Result<Self, ZkeyError> {
-        Self::parse(BinFile::open(path, b"zkey", 2)?, Check::Subgroup, &mut Keep)
+        Self::parse(
+            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
+            Check::Subgroup,
+            &mut Keep,
+        )
     }
 
     /// [`ProvingKey::load`] without the per-point curve checks on sections 5 to 9 and
@@ -550,7 +556,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     #[cfg(not(target_family = "wasm"))]
     pub fn load_unchecked(path: &std::path::Path) -> Result<Self, ZkeyError> {
         Self::parse(
-            BinFile::open(path, b"zkey", 2)?,
+            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
             Check::Unchecked,
             &mut Keep,
         )
@@ -565,7 +571,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     #[cfg(not(target_family = "wasm"))]
     pub fn load_allowing_unblinded(path: &std::path::Path) -> Result<Self, ZkeyError> {
         Self::parse(
-            BinFile::open(path, b"zkey", 2)?,
+            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
             Check::AllowUnblinded,
             &mut Keep,
         )
@@ -580,7 +586,11 @@ impl<C: Curve> ProvingKeyOf<C> {
         path: &std::path::Path,
         sink: &mut S,
     ) -> Result<Self, ZkeyError> {
-        Self::parse(BinFile::open(path, b"zkey", 2)?, Check::Full, sink)
+        Self::parse(
+            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
+            Check::Full,
+            sink,
+        )
     }
 
     /// [`ProvingKey::load_allowing_unblinded`] into a [`KeySink`], as
@@ -591,7 +601,7 @@ impl<C: Curve> ProvingKeyOf<C> {
         sink: &mut S,
     ) -> Result<Self, ZkeyError> {
         Self::parse(
-            BinFile::open(path, b"zkey", 2)?,
+            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
             Check::AllowUnblinded,
             sink,
         )
@@ -607,7 +617,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// and the caller has no use for the bytes afterwards anyway.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, ZkeyError> {
         Self::parse(
-            BinFile::from_bytes(bytes, b"zkey", 2)?,
+            BinFile::from_bytes(bytes, zkey::MAGIC, zkey::MAX_VERSION)?,
             Check::Full,
             &mut Keep,
         )
@@ -616,7 +626,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// [`ProvingKey::from_bytes`] with the checks [`ProvingKey::load_unchecked`] skips.
     pub fn from_bytes_unchecked(bytes: Vec<u8>) -> Result<Self, ZkeyError> {
         Self::parse(
-            BinFile::from_bytes(bytes, b"zkey", 2)?,
+            BinFile::from_bytes(bytes, zkey::MAGIC, zkey::MAX_VERSION)?,
             Check::Unchecked,
             &mut Keep,
         )
@@ -625,13 +635,9 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// Everything after the container is opened, shared by all seven constructors so the
     /// paths cannot diverge on a single validation.
     fn parse<S: KeySink<C>>(file: BinFile, check: Check, sink: &mut S) -> Result<Self, ZkeyError> {
-        let mut s1 = Cursor::new(file.unique_section(1)?, 1);
-        let protocol = s1.u32()?;
-        if protocol != PROTOCOL_GROTH16 {
-            return Err(ZkeyError::UnsupportedProtocol(protocol));
-        }
+        zkey::check_protocol(&file)?;
 
-        let mut s2 = Cursor::new(file.unique_section(2)?, 2);
+        let mut s2 = Cursor::new(file.unique_section(zkey::S_HEADER)?, zkey::S_HEADER);
         check_modulus::<C>(&mut s2, Modulus::Q)?;
         check_modulus::<C>(&mut s2, Modulus::R)?;
         let n_vars = s2.u32()? as usize;
@@ -874,7 +880,7 @@ fn check_domain_size<C: Curve>(domain_size: usize) -> Result<(), ZkeyError> {
 
 /// Which modulus [`check_modulus`] reads.
 #[derive(Clone, Copy)]
-enum Modulus {
+pub(crate) enum Modulus {
     Q,
     R,
 }
@@ -896,7 +902,7 @@ impl Modulus {
 
 /// Reads `u32 n8, modulus[n8]` and rejects anything but `C`'s prime. A modulus of the
 /// other curve is named in the error.
-fn check_modulus<C: Curve>(c: &mut Cursor<'_>, which: Modulus) -> Result<(), ZkeyError> {
+pub(crate) fn check_modulus<C: Curve>(c: &mut Cursor<'_>, which: Modulus) -> Result<(), ZkeyError> {
     let want = which.of(C::ID);
     let wrong = |found| {
         Err(ZkeyError::WrongCurve {
@@ -1051,7 +1057,7 @@ fn off_curve(section: u32, i: usize) -> ZkeyError {
     }
 }
 
-fn valid_g1<C: Curve>(p: &C::G1Affine) -> bool {
+pub(crate) fn valid_g1<C: Curve>(p: &C::G1Affine) -> bool {
     p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve()
 }
 
@@ -1059,7 +1065,9 @@ fn valid_g2<C: Curve>(p: &C::G2Affine) -> bool {
     p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve()
 }
 
-fn check_g1<C: Curve>(p: &C::G1Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
+/// Refuse `p` unless it is on the curve and in the prime-order subgroup, naming it as
+/// `what` in section `section`.
+pub fn check_g1<C: Curve>(p: &C::G1Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
     if !valid_g1::<C>(p) {
         return Err(ZkeyError::Malformed {
             section,
@@ -1069,7 +1077,8 @@ fn check_g1<C: Curve>(p: &C::G1Affine, section: u32, what: &str) -> Result<(), Z
     Ok(())
 }
 
-fn check_g2<C: Curve>(p: &C::G2Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
+/// [`check_g1`] for G2.
+pub fn check_g2<C: Curve>(p: &C::G2Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
     if !valid_g2::<C>(p) {
         return Err(ZkeyError::Malformed {
             section,

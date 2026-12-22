@@ -16,7 +16,7 @@ use crate::ZkeyError;
 
 /// A zkey's curve, from `n8q, q` at the head of section 2.
 pub fn zkey_curve(path: &Path) -> Result<CurveId, ZkeyError> {
-    let file = BinFile::open(path, b"zkey", 2)?;
+    let file = BinFile::open(path, crate::zkey::MAGIC, crate::zkey::MAX_VERSION)?;
     modulus(&file, 2, CurveId::from_q_le)
 }
 
@@ -35,7 +35,7 @@ pub fn r1cs_curve(path: &Path) -> Result<CurveId, ZkeyError> {
 
 /// A wtns's curve, from `n8, prime` at the head of section 1.
 pub fn wtns_curve(path: &Path) -> Result<CurveId, ZkeyError> {
-    let file = BinFile::open(path, b"wtns", 2)?;
+    let file = BinFile::open(path, crate::wtns::MAGIC, crate::wtns::VERSION)?;
     modulus(&file, 1, CurveId::from_r_le)
 }
 

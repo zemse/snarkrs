@@ -635,37 +635,7 @@ pub fn g2_lem(p: &G2Affine) -> [u8; SG2] {
     out
 }
 
-/// [`fq_lem`] on any curve, into `out[..C::N8Q]`.
-#[inline(always)]
-pub fn fq_lem_into<C: CeremonyCurve>(v: &C::BaseField, out: &mut [u8]) {
-    C::fq_to_montgomery_le(v, out)
-}
-
-/// [`g1_lem`] on any curve, into `out[..C::SG1]`.
-#[inline(always)]
-pub fn g1_lem_into<C: CeremonyCurve>(p: &C::G1Affine, out: &mut [u8]) {
-    let n = C::N8Q;
-    if p.is_zero() {
-        out[..2 * n].fill(0);
-        return;
-    }
-    fq_lem_into::<C>(&p.x, &mut out[..n]);
-    fq_lem_into::<C>(&p.y, &mut out[n..2 * n]);
-}
-
-/// [`g2_lem`] on any curve, into `out[..C::SG2]`.
-#[inline(always)]
-pub fn g2_lem_into<C: CeremonyCurve>(p: &C::G2Affine, out: &mut [u8]) {
-    let n = C::N8Q;
-    if p.is_zero() {
-        out[..4 * n].fill(0);
-        return;
-    }
-    fq_lem_into::<C>(&p.x.c0, &mut out[..n]);
-    fq_lem_into::<C>(&p.x.c1, &mut out[n..2 * n]);
-    fq_lem_into::<C>(&p.y.c0, &mut out[2 * n..3 * n]);
-    fq_lem_into::<C>(&p.y.c1, &mut out[3 * n..4 * n]);
-}
+pub use snarkrs_formats::binfile::{fq_lem_into, g1_lem_into, g2_lem_into};
 
 /// [`g1_lem`] on any curve, as a vector.
 pub fn g1_lem_of<C: CeremonyCurve>(p: &C::G1Affine) -> Vec<u8> {
@@ -686,33 +656,21 @@ pub fn fr_plain_of<C: CeremonyCurve>(v: &C::ScalarField) -> Vec<u8> {
     v.into_bigint().to_bytes_le()
 }
 
-/// The element whose value is `R mod r` on `C`, [`fr_double_montgomery_of`]'s second
-/// argument. One inversion; a caller encoding many coefficients takes it once.
-pub fn r_value_of<C: CeremonyCurve>() -> C::ScalarField {
-    snarkrs_formats::binfile::r_inv_of::<C>()
-        .inverse()
-        .expect("R is a unit mod r")
-}
-
-/// [`fr_double_montgomery`] on any curve, into `out[..C::N8R]`: the limbs of `v * R`, with
-/// `r` from [`r_value_of`].
-#[inline]
-pub fn fr_double_montgomery_into<C: CeremonyCurve>(
-    v: &C::ScalarField,
-    r: &C::ScalarField,
-    out: &mut [u8],
-) {
-    let vr = *v * r;
-    for (i, limb) in vr.0 .0.iter().enumerate() {
-        out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_le_bytes());
-    }
-}
+pub use snarkrs_formats::binfile::{fr_double_montgomery_into, r_value_of};
 
 /// [`fr_double_montgomery_into`] as a vector, inverting `R` on the spot.
 pub fn fr_double_montgomery_of<C: CeremonyCurve>(v: &C::ScalarField) -> Vec<u8> {
     let mut out = vec![0u8; C::N8R];
     fr_double_montgomery_into::<C>(v, &r_value_of::<C>(), &mut out);
     out
+}
+
+/// [`snarkrs_formats::zkey::Header::write`] straight into a started section.
+impl snarkrs_formats::zkey::SectionWrite for BinFileWriter {
+    type Error = CeremonyError;
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CeremonyError> {
+        BinFileWriter::write_bytes(self, bytes)
+    }
 }
 
 #[cfg(test)]

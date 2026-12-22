@@ -30,15 +30,13 @@ use snarkrs_msm::{KeyScale, MsmBackend};
 
 use crate::phase1::{check_beacon, BEACON_ITERATIONS_MAX, BEACON_VERIFY_EXP_MAX};
 use crate::ptau::PtauOf;
-use crate::setup::{
-    Combined, Prepared, SetupSink, S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC,
-    S_MPC_PARAMS, S_PROTOCOL, ZKEY_MAGIC, ZKEY_MAX_VERSION, ZKEY_SECTIONS, ZKEY_VERSION,
-};
+use crate::setup::{Combined, Prepared, SetupSink};
 use crate::spill::{self, RamPolicy, Spill};
 use crate::transcript::{
     self, create_delta_key_of, hash_to_g2_of, same_ratio_of, CeremonyRng, Digest, Transcript,
 };
 use crate::write::{g1_lem_into, g2_lem_into, BinFileWriter};
+use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
 use crate::{
     CeremonyCurve, CeremonyError, ContainerError, ContributionKind, ContributionParams,
     Groth16HeaderOf, Group, G1, G2,
@@ -452,10 +450,8 @@ fn apply_inner<C: CeremonyCurve>(
     rng: &mut CeremonyRng,
     key: &C::KeyScale<'_>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
-    let file = BinFile::open(zkey_in, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
-    check_protocol(&file)?;
-    let mut header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
-    let mut mpc = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let zkey = crate::zkey::ZkeyFile::<C>::open(zkey_in)?;
+    let (file, mut header, mut mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
 
     let (delta, digest) = create_delta_key_of::<C>(rng, accumulated_transcript(&mpc));
 
@@ -483,13 +479,7 @@ fn apply_inner<C: CeremonyCurve>(
     // Unlike a fresh zkey, whose sections go out `1, 2, 4, 3, 9, 8, 5, 6, 7, 10`, a
     // contribution writes them in id order: `writeHeader` then five `copySection` calls
     // then two `applyKeyToSection` calls then `writeMPCParams`.
-    let mut w = BinFileWriter::create(zkey_out, ZKEY_MAGIC, ZKEY_VERSION, ZKEY_SECTIONS)?;
-    w.start_section(S_PROTOCOL)?;
-    w.write_u32(crate::PROTOCOL_GROTH16)?;
-    w.end_section()?;
-    w.start_section(S_HEADER)?;
-    header.write(&mut w)?;
-    w.end_section()?;
+    let mut w = crate::zkey::create::<C>(zkey_out, &header)?;
     for id in [S_IC, S_COEFFS, S_A, S_B1, S_B2] {
         w.write_section_verbatim(id, file.unique_section(id)?)?;
     }
@@ -517,16 +507,11 @@ fn apply_inner<C: CeremonyCurve>(
     })
 }
 
-/// Section 1 holds one u32 and nothing else. Checked before the header, because a plonk
-/// or fflonk zkey has a different section 2 that would otherwise parse far enough to give
-/// a confusing error.
+/// [`snarkrs_formats::zkey::check_protocol`]: section 1 must name groth16, checked before
+/// the header, because a plonk or fflonk zkey has a different section 2 that would
+/// otherwise parse far enough to give a confusing error.
 pub fn check_protocol(file: &BinFile) -> Result<(), CeremonyError> {
-    let mut cur = Cursor::new(file.unique_section(S_PROTOCOL)?, S_PROTOCOL);
-    let id = cur.u32()?;
-    if id != crate::PROTOCOL_GROTH16 {
-        return Err(snarkrs_formats::ZkeyError::UnsupportedProtocol(id).into());
-    }
-    Ok(())
+    Ok(snarkrs_formats::zkey::check_protocol(file)?)
 }
 
 /// `applyKeyToSection` with `inc = 1` (`mpc_applykey.js:29-51`): one constant scalar over
@@ -723,16 +708,13 @@ pub fn verify_from_init_options_of<C: CeremonyCurve>(
     options: &ZkeyVerifyOptions,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
-    let file = BinFile::open(final_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
-    check_protocol(&file)?;
-    let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
-    let mpc = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let zkey = crate::zkey::ZkeyFile::<C>::open(final_zkey)?;
+    let (file, header, mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
     let beacons_only = check_options(&mpc, options)?;
 
-    let init = BinFile::open(init_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
-    check_protocol(&init)?;
-    let init_header = Groth16HeaderOf::<C>::read(init.unique_section(S_HEADER)?)?;
-    let init_mpc = MpcParamsOf::<C>::read(init.unique_section(S_MPC_PARAMS)?)?;
+    let init_file = crate::zkey::ZkeyFile::<C>::open(init_zkey)?;
+    let (init, init_header, init_mpc) =
+        (init_file.file(), init_file.header.clone(), init_file.mpc()?);
 
     let contribution_hashes = check_headers(&mpc, &header, &init_header)?;
     if mpc.cs_hash != init_mpc.cs_hash {
@@ -975,10 +957,8 @@ pub fn verify_from_r1cs_options_of<C: CeremonyCurve>(
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
     let setup = Prepared::<C>::open(r1cs, ptau, options.trust_ptau)?;
-    let file = BinFile::open(final_zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
-    check_protocol(&file)?;
-    let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
-    let mpc = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let zkey = crate::zkey::ZkeyFile::<C>::open(final_zkey)?;
+    let (file, header, mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
     let beacons_only = check_options(&mpc, options)?;
     let init_header = setup.header();
     let contribution_hashes = check_headers(&mpc, &header, init_header)?;
@@ -994,7 +974,7 @@ pub fn verify_from_r1cs_options_of<C: CeremonyCurve>(
         let r = random_raw(&mut rng, init_header.n_vars as usize);
         (r, sweep_seed(&mut rng))
     });
-    let mut sink = Recompute::<C>::new(&file, l_len, &mut rng, check_msm);
+    let mut sink = Recompute::<C>::new(file, l_len, &mut rng, check_msm);
     sink.random = combine.as_ref().map(|(r, seed)| Random {
         r,
         seed: *seed,

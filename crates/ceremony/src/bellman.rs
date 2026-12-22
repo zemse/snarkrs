@@ -46,21 +46,17 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, FftField, Field};
-use snarkrs_formats::binfile::{self, BinFile};
+use snarkrs_formats::binfile;
 use snarkrs_msm::KeyScale;
 
 use crate::contribute::{
-    accumulated_transcript, check_protocol, contribution_hash, MpcParamsOf, ZkeyContributionOf,
-};
-use crate::setup::{
-    S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC, S_MPC_PARAMS, S_PROTOCOL, ZKEY_MAGIC,
-    ZKEY_MAX_VERSION, ZKEY_SECTIONS, ZKEY_VERSION,
+    accumulated_transcript, contribution_hash, MpcParamsOf, ZkeyContributionOf,
 };
 use crate::transcript::{
     self, create_delta_key_of, g1_from_uncompressed_of, g1_uncompressed_into,
     g2_from_uncompressed_of, g2_uncompressed_into, CeremonyRng, Digest,
 };
-use crate::write::BinFileWriter;
+use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC, S_MPC_PARAMS};
 use crate::{CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Groth16HeaderOf};
 
 /// Points per read or write while streaming a query. A buffering choice only: nothing
@@ -204,10 +200,8 @@ pub fn export_bellman_of<C: CeremonyCurve>(zkey: &Path, out: &Path) -> Result<()
 
 fn export_bellman_inner<C: CeremonyCurve>(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
     let (sg1, sg2) = (C::SG1, C::SG2);
-    let file = BinFile::open(zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
-    check_protocol(&file)?;
-    let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
-    let mpc = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let zkey = crate::zkey::ZkeyFile::<C>::open(zkey)?;
+    let (file, header, mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
     let power = log2_domain(&header)?;
     let h = export_h::<C>(file.unique_section(S_H)?, power)?;
 
@@ -488,10 +482,8 @@ fn import_bellman_inner<C: CeremonyCurve>(
     name: Option<&str>,
 ) -> Result<BellmanImport, CeremonyError> {
     let (sg1, sg2) = (C::SG1, C::SG2);
-    let file = BinFile::open(zkey_old, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
-    check_protocol(&file)?;
-    let mut header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
-    let old = MpcParamsOf::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
+    let zkey = crate::zkey::ZkeyFile::<C>::open(zkey_old)?;
+    let (file, mut header, old) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
     let power = log2_domain(&header)?;
     let n_vars = header.n_vars as usize;
     let n_public = header.n_public as usize;
@@ -573,13 +565,7 @@ fn import_bellman_inner<C: CeremonyCurve>(
         Ok(())
     };
 
-    let mut w = BinFileWriter::create(zkey_new, ZKEY_MAGIC, ZKEY_VERSION, ZKEY_SECTIONS)?;
-    w.start_section(S_PROTOCOL)?;
-    w.write_u32(crate::PROTOCOL_GROTH16)?;
-    w.end_section()?;
-    w.start_section(S_HEADER)?;
-    header.write(&mut w)?;
-    w.end_section()?;
+    let mut w = crate::zkey::create::<C>(zkey_new, &header)?;
 
     expect(r.u32()?, n_public + 1, "IC")?;
     r.bytes(sg1 * (n_public + 1))?;

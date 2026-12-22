@@ -26,11 +26,8 @@
 
 use crate::{mismatch, ConvertCurve, ConvertError, RowMap};
 use rayon::prelude::*;
-use snarkrs_ceremony::setup::{
-    S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC, S_MPC_PARAMS, S_PROTOCOL, ZKEY_MAGIC,
-    ZKEY_SECTIONS, ZKEY_VERSION,
-};
 use snarkrs_ceremony::write::{fr_double_montgomery_into, r_value_of, BinFileWriter};
+use snarkrs_ceremony::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
 use snarkrs_ceremony::Groth16HeaderOf;
 use snarkrs_gnark::{GnarkProvingKey, GnarkProvingKeyOf, GnarkVerifyingKey, GnarkVerifyingKeyOf};
 use snarkrs_gnark_solver::{GnarkR1cs, GnarkR1csOf, Term};
@@ -123,13 +120,7 @@ pub fn write_zkey_unstaged_of<C: ConvertCurve>(
         delta_g1: pk.delta_g1,
         delta_g2: pk.delta_g2,
     };
-    let mut w = BinFileWriter::create(out, ZKEY_MAGIC, ZKEY_VERSION, ZKEY_SECTIONS)?;
-    w.start_section(S_PROTOCOL)?;
-    w.write_u32(snarkrs_ceremony::PROTOCOL_GROTH16)?;
-    w.end_section()?;
-    w.start_section(S_HEADER)?;
-    header.write(&mut w)?;
-    w.end_section()?;
+    let mut w = snarkrs_ceremony::zkey::create::<C>(out, &header)?;
     write_coefficients::<C>(&mut w, r1cs, report.n_coefficients, rows)?;
     for (id, points) in [
         (S_IC, &vk.k),

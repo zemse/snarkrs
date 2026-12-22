@@ -47,7 +47,7 @@ use std::path::Path;
 use snarkrs_field::{BigInteger, Fq, Fr, G1Affine, G2Affine, PrimeField};
 use snarkrs_formats::binfile::BinFile;
 
-use crate::setup::{S_HEADER, S_IC, ZKEY_MAX_VERSION};
+use crate::zkey::{MAGIC, MAX_VERSION};
 use crate::{CeremonyCurve, CeremonyError, Groth16Header, Groth16HeaderOf};
 
 /// The verifier contract's source for the zkey at `zkey`. Backs `snarkjs zkey export
@@ -84,65 +84,19 @@ fn contract(zkey: &Path, allow_unblinded: bool) -> Result<String, CeremonyError>
     Ok(render(&header, &ic))
 }
 
-/// What every verifier export reads from a zkey: the header and IC, through the protocol
-/// check, the `gamma_g2 != delta_g2` refusal unless `allow_unblinded`, and
-/// [`check_export_points`]. The zkey must be on `C`.
+/// [`snarkrs_formats::zkey::export_points`] for the zkey at `zkey`, which must be on `C`:
+/// the header and IC every verifier export reads, through the protocol check, the
+/// `gamma_g2 != delta_g2` refusal unless `allow_unblinded`, and the loader's gates on the
+/// header points and IC.
 pub(crate) fn export_points<C: CeremonyCurve>(
     zkey: &Path,
     allow_unblinded: bool,
 ) -> Result<(Groth16HeaderOf<C>, Vec<C::G1Affine>), CeremonyError> {
-    let file = BinFile::open(zkey, b"zkey", ZKEY_MAX_VERSION)?;
-    crate::contribute::check_protocol(&file)?;
-    let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
-    if !allow_unblinded {
-        header.check_blinded()?;
-    }
-    let ic_bytes = file.unique_section(S_IC)?;
-    snarkrs_formats::binfile::expect_records(ic_bytes, header.n_public as usize + 1, C::SG1, S_IC)?;
-    let ic = ic_bytes
-        .chunks_exact(C::SG1)
-        .map(snarkrs_formats::binfile::g1_of::<C>)
-        .collect::<Result<Vec<_>, _>>()?;
-    check_export_points(&header, &ic)?;
-    Ok((header, ic))
-}
-
-/// The loader's gates for a verifier export ([`snarkrs_formats::ProvingKey::load`]): none
-/// of the six header points at infinity, and every IC point on the curve and in the
-/// order-r subgroup. [`Groth16HeaderOf::read`] has already checked the header points'
-/// curve and subgroup. A verifier exported without them can be given a key the loader
-/// refuses: with `alpha_1` at infinity a contract accepts `A = vk_x`, `B = gamma_2`,
-/// `C = 0` for any public input.
-pub(crate) fn check_export_points<C: CeremonyCurve>(
-    header: &Groth16HeaderOf<C>,
-    ic: &[C::G1Affine],
-) -> Result<(), CeremonyError> {
-    use snarkrs_field::AffineRepr;
-    for (zero, what) in [
-        (header.alpha_g1.is_zero(), "alpha_g1"),
-        (header.beta_g1.is_zero(), "beta_g1"),
-        (header.beta_g2.is_zero(), "beta_g2"),
-        (header.gamma_g2.is_zero(), "gamma_g2"),
-        (header.delta_g1.is_zero(), "delta_g1"),
-        (header.delta_g2.is_zero(), "delta_g2"),
-    ] {
-        if zero {
-            return Err(CeremonyError::malformed(
-                S_HEADER,
-                format!(
-                    "{what} is the point at infinity, which no honest setup produces; no \
-                     verifier is exported from this key"
-                ),
-            ));
-        }
-    }
-    match C::first_unsafe_g1(ic) {
-        None => Ok(()),
-        Some(i) => Err(CeremonyError::malformed(
-            S_IC,
-            format!("IC point {i} is off the curve or outside the order-r subgroup"),
-        )),
-    }
+    let file = BinFile::open(zkey, MAGIC, MAX_VERSION)?;
+    Ok(snarkrs_formats::zkey::export_points::<C>(
+        &file,
+        allow_unblinded,
+    )?)
 }
 
 /// [`solidity_verifier`] written to `out`. Backs `snarkjs zkey export solidityverifier`.

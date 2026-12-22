@@ -212,14 +212,8 @@ pub fn zkey_export_verificationkey_allowing_unblinded<W: Write>(
 }
 
 fn vkey_export<W: Write>(zkey: &Path, out: W, allow_unblinded: bool) -> Result<(), ZkeyError> {
-    let file = BinFile::open(zkey, b"zkey", ZKEY_VKEY_MAX_VERSION)?;
-    // A plonk or fflonk section 2 would otherwise parse far enough to give a confusing
-    // error.
-    let protocol = Cursor::new(file.unique_section(1)?, 1).u32()?;
-    if protocol != 1 {
-        return Err(ZkeyError::UnsupportedProtocol(protocol));
-    }
-    let mut w = JsonWriter::new(BufWriter::new(out));
+    let file = BinFile::open(zkey, crate::zkey::MAGIC, ZKEY_VKEY_MAX_VERSION)?;
+    crate::zkey::check_protocol(&file)?;
     let mut s2 = Cursor::new(file.unique_section(2)?, 2);
     let n8q = s2.u32()? as usize;
     let q_le = s2.take(n8q)?;
@@ -227,79 +221,31 @@ fn vkey_export<W: Write>(zkey: &Path, out: W, allow_unblinded: bool) -> Result<(
     let r_le = s2.take(n8r)?;
     match (CurveId::from_q_le(q_le), CurveId::from_r_le(r_le)) {
         (Some(CurveId::Bn254), Some(CurveId::Bn254)) => {
-            write_vkey_on::<Bn254, _>(&file, &mut w, s2, allow_unblinded)
+            write_vkey_on::<Bn254, _>(&file, out, allow_unblinded)
         }
         (Some(CurveId::Bls12_381), Some(CurveId::Bls12_381)) => {
-            write_vkey_on::<bls12_381::Bls12_381, _>(&file, &mut w, s2, allow_unblinded)
+            write_vkey_on::<bls12_381::Bls12_381, _>(&file, out, allow_unblinded)
         }
         _ => Err(ZkeyError::UnsupportedCurve),
-    }?;
-    w.finish()?;
-    Ok(())
+    }
 }
 
+/// [`crate::zkey::export_points`]'s gates, so no verifier is exported from a key the loader
+/// refuses, then the one writer. Nothing reaches `out` before the gates pass.
 fn write_vkey_on<C: Curve, W: Write>(
     file: &BinFile,
-    w: &mut JsonWriter<W>,
-    mut s2: Cursor<'_>,
+    out: W,
     allow_unblinded: bool,
 ) -> Result<(), ZkeyError> {
-    let (g1_bytes, g2_bytes) = (2 * C::N8Q, 4 * C::N8Q);
-    let _n_vars = s2.u32()?;
-    let n_public = s2.u32()?;
-    let _domain_size = s2.u32()?;
-    let alpha_1 = s2.take(g1_bytes)?;
-    let beta_1 = s2.take(g1_bytes)?;
-    let beta_2 = s2.take(g2_bytes)?;
-    let gamma_2 = s2.take(g2_bytes)?;
-    let delta_1 = s2.take(g1_bytes)?;
-    let delta_2 = s2.take(g2_bytes)?;
-    // The loader's gates on the six header points and on IC, so no verifier is exported
-    // from a key the loader refuses: an `alpha_1` at infinity takes `e(alpha, beta)` out of
-    // the equation, and a snarkjs verifier then accepts `A = vk_x`, `B = gamma_2`, `C = 0`.
-    for (b, what) in [
-        (alpha_1, "alpha_g1"),
-        (beta_1, "beta_g1"),
-        (delta_1, "delta_g1"),
-    ] {
-        let p = binfile::g1_of::<C>(b)?;
-        crate::check_g1::<C>(&p, 2, what)?;
-        if p.is_zero() {
-            return Err(at_infinity(what));
-        }
-    }
-    for (b, what) in [
-        (beta_2, "beta_g2"),
-        (gamma_2, "gamma_g2"),
-        (delta_2, "delta_g2"),
-    ] {
-        let p = binfile::g2_of::<C>(b)?;
-        crate::check_g2::<C>(&p, 2, what)?;
-        if p.is_zero() {
-            return Err(at_infinity(what));
-        }
-    }
-    let ic_bytes = file.unique_section(3)?;
-    binfile::expect_records(ic_bytes, n_public as usize + 1, g1_bytes, 3)?;
-    for (i, b) in ic_bytes.chunks_exact(g1_bytes).enumerate() {
-        crate::check_g1::<C>(&binfile::g1_of::<C>(b)?, 3, &format!("ic[{i}]"))?;
-    }
-    let gamma_g2 = binfile::g2_of::<C>(gamma_2)?;
-    let delta_g2 = binfile::g2_of::<C>(delta_2)?;
-    if !allow_unblinded && gamma_g2 == delta_g2 {
-        return Err(crate::unblinded_export_error());
-    }
+    let (header, ic) = crate::zkey::export_points::<C>(file, allow_unblinded)?;
     let vk = crate::VerifyingKeyOf::<C> {
-        alpha_g1: binfile::g1_of::<C>(alpha_1)?,
-        beta_g2: binfile::g2_of::<C>(beta_2)?,
-        gamma_g2,
-        delta_g2,
-        ic: ic_bytes
-            .chunks_exact(g1_bytes)
-            .map(binfile::g1_of::<C>)
-            .collect::<Result<_, _>>()?,
+        alpha_g1: header.alpha_g1,
+        beta_g2: header.beta_g2,
+        gamma_g2: header.gamma_g2,
+        delta_g2: header.delta_g2,
+        ic,
     };
-    vk.write_snarkjs_json_on(w)?;
+    vk.write_snarkjs_json(out)?;
     Ok(())
 }
 
@@ -419,16 +365,6 @@ fn g2_point<C: Curve, W: Write>(w: &mut JsonWriter<W>, p: &C::G2Affine) -> std::
         w.end()?;
     }
     w.end()
-}
-
-fn at_infinity(what: &str) -> ZkeyError {
-    ZkeyError::Malformed {
-        section: 2,
-        reason: format!(
-            "{what} is the point at infinity, which no honest setup produces; no verifier is \
-             exported from this key"
-        ),
-    }
 }
 
 /// `snarkjs wtns export json <wtns> <json>`: every witness value as a decimal string.

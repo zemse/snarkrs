@@ -66,6 +66,7 @@ pub mod transcript;
 pub mod vkey;
 pub mod write;
 pub mod wtns_check;
+pub mod zkey;
 
 use ark_ec::short_weierstrass::{Affine, SWCurveConfig};
 use snarkrs_field::{BigInteger, Bn254, CurveId, Fq, Fr, PrimeField};
@@ -76,8 +77,6 @@ pub use accel::{CpuGroupFft, CpuKeyScale};
 pub use ark::ArkCeremony;
 pub use bls::BlsCeremony;
 pub use curve::{CeremonyCurve, Group, G1, G2};
-
-use write::BinFileWriter;
 
 /// Bytes per uncompressed G1 point on disk, snarkjs' `sG1`, on BN254. Generic code reads
 /// [`CeremonyCurve::SG1`] and its siblings instead.
@@ -93,7 +92,7 @@ pub const SCG2: usize = 64;
 pub const N8: usize = 32;
 
 /// snarkjs' groth16 protocol id, zkey section 1 (`zkey_constants.js:3`).
-pub const PROTOCOL_GROTH16: u32 = 1;
+pub use snarkrs_formats::zkey::PROTOCOL_GROTH16;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -312,148 +311,12 @@ impl ContributionParams {
     }
 }
 
-/// zkey section 2, the groth16 header.
-///
-/// [`Groth16HeaderOf`] on BN254.
+/// zkey section 2, the groth16 header, [`snarkrs_formats::zkey::Header`] on BN254.
 pub type Groth16Header = Groth16HeaderOf<Bn254>;
 
-/// Point order is `alpha1, beta1, beta2, gamma2, delta1, delta2`. The comment block at
-/// `zkey_utils.js:24-37` lists `alpha1, beta1, delta1, beta2, gamma2, delta2` and is
-/// simply wrong; both writers (`zkey_new.js:102-129`, `zkey_utils.js:82-87`) and the
-/// reader (`zkey_utils.js:249-254`) agree with the order here.
-///
-/// In a freshly generated zkey `gamma_g2`, `delta_g1` and `delta_g2` are the plain
-/// generators: setup performs no division, and `zkey contribute` is what later scales
-/// them (`zkey_contribute.js:63-64`).
-#[derive(Clone, Debug)]
-pub struct Groth16HeaderOf<C: CeremonyCurve> {
-    pub n_vars: u32,
-    /// `nOutputs + nPubInputs`, so the constant ONE signal is excluded.
-    pub n_public: u32,
-    pub domain_size: u32,
-    pub alpha_g1: C::G1Affine,
-    pub beta_g1: C::G1Affine,
-    pub beta_g2: C::G2Affine,
-    pub gamma_g2: C::G2Affine,
-    pub delta_g1: C::G1Affine,
-    pub delta_g2: C::G2Affine,
-}
-
-impl Groth16HeaderOf<Bn254> {
-    /// Bytes of section 2 on BN254: `4 + 32 + 4 + 32 + 12` of scalars, then `3*sG1 +
-    /// 3*sG2` of points.
-    pub const BYTES: usize = 84 + 3 * SG1 + 3 * SG2;
-}
-
-impl<C: CeremonyCurve> Groth16HeaderOf<C> {
-    /// Bytes of section 2 on `C`: [`Groth16Header::BYTES`] with `C`'s widths.
-    pub fn bytes() -> usize {
-        12 + C::N8Q + C::N8R + 12 + 3 * C::SG1 + 3 * C::SG2
-    }
-
-    /// Parse section 2, rejecting a `q` or `r` that is not `C`'s.
-    pub fn read(section: &[u8]) -> Result<Self, CeremonyError> {
-        let mut cur = Cursor::new(section, 2);
-        check_modulus_of::<C>(&mut cur, &C::ID.q_le())?;
-        check_modulus_of::<C>(&mut cur, &C::ID.r_le())?;
-        let n_vars = cur.u32()?;
-        let n_public = cur.u32()?;
-        let domain_size = cur.u32()?;
-        // The three counts are the only header fields anything computes with, and both
-        // expressions `zkey verify` builds from them underflow on a hostile file:
-        // `SG1 * (n_vars - n_public - 1)` for the L section length, and
-        // `coeffs[domain_size - 1] = 0` in the H check. Debug panics on the subtraction and
-        // release wraps to `usize::MAX` and panics on the index, so a verifier - the one
-        // component that owes its caller an `Err` on hostile input - aborts in both
-        // profiles. Checked here so every reader of section 2 gets it, `vkey`'s
-        // `n_public + 1` included.
-        let n_ic = n_public.checked_add(1).ok_or_else(|| {
-            CeremonyError::malformed(2, format!("n_public {n_public} is impossibly large"))
-        })?;
-        if n_vars < n_ic {
-            return Err(CeremonyError::malformed(
-                2,
-                format!("n_vars {n_vars} does not cover 1 + n_public {n_public}"),
-            ));
-        }
-        // `zkey_new.js:199` only ever writes `1 << cirPower`, and the H check evaluates on
-        // a domain of exactly this size. Zero is not a power of two, so it is this test.
-        if !domain_size.is_power_of_two() {
-            return Err(CeremonyError::malformed(
-                2,
-                format!("domain size {domain_size} is not a power of two"),
-            ));
-        }
-        let g1 = |cur: &mut Cursor| -> Result<C::G1Affine, CeremonyError> {
-            Ok(snarkrs_formats::binfile::g1_of::<C>(cur.take(C::SG1)?)?)
-        };
-        let g2 = |cur: &mut Cursor| -> Result<C::G2Affine, CeremonyError> {
-            Ok(snarkrs_formats::binfile::g2_of::<C>(cur.take(C::SG2)?)?)
-        };
-        let alpha_g1 = g1(&mut cur)?;
-        let beta_g1 = g1(&mut cur)?;
-        let beta_g2 = g2(&mut cur)?;
-        let gamma_g2 = g2(&mut cur)?;
-        let delta_g1 = g1(&mut cur)?;
-        let delta_g2 = g2(&mut cur)?;
-        for (p, what) in [
-            (&alpha_g1, "alpha_g1"),
-            (&beta_g1, "beta_g1"),
-            (&delta_g1, "delta_g1"),
-        ] {
-            check_g1(p, 2, what)?;
-        }
-        for (p, what) in [
-            (&beta_g2, "beta_g2"),
-            (&gamma_g2, "gamma_g2"),
-            (&delta_g2, "delta_g2"),
-        ] {
-            check_g2(p, 2, what)?;
-        }
-        if cur.remaining() != 0 {
-            return Err(CeremonyError::malformed(
-                2,
-                format!("{} bytes left after the header", cur.remaining()),
-            ));
-        }
-        Ok(Self {
-            n_vars,
-            n_public,
-            domain_size,
-            alpha_g1,
-            beta_g1,
-            beta_g2,
-            gamma_g2,
-            delta_g1,
-            delta_g2,
-        })
-    }
-
-    /// Refuse a key with `gamma_g2 == delta_g2`, which is what a key with no phase-2
-    /// contribution looks like, before a verifier is exported from it. Reading such a header
-    /// is fine: setup writes one and `zkey contribute` reads it.
-    pub fn check_blinded(&self) -> Result<(), CeremonyError> {
-        if self.gamma_g2 == self.delta_g2 {
-            return Err(snarkrs_formats::unblinded_export_error().into());
-        }
-        Ok(())
-    }
-
-    /// Write section 2 into an already-started section.
-    pub fn write(&self, w: &mut BinFileWriter) -> Result<(), CeremonyError> {
-        w.write_prime(&C::ID.q_le())?;
-        w.write_prime(&C::ID.r_le())?;
-        w.write_u32(self.n_vars)?;
-        w.write_u32(self.n_public)?;
-        w.write_u32(self.domain_size)?;
-        w.write_g1_of::<C>(&self.alpha_g1)?;
-        w.write_g1_of::<C>(&self.beta_g1)?;
-        w.write_g2_of::<C>(&self.beta_g2)?;
-        w.write_g2_of::<C>(&self.gamma_g2)?;
-        w.write_g1_of::<C>(&self.delta_g1)?;
-        w.write_g2_of::<C>(&self.delta_g2)
-    }
-}
+/// zkey section 2, the groth16 header: [`snarkrs_formats::zkey::Header`], read, checked and
+/// written there, under the name this crate has always used.
+pub type Groth16HeaderOf<C> = snarkrs_formats::zkey::Header<C>;
 
 /// Reject a point that is not on the curve or lies outside the prime-order subgroup.
 ///

@@ -638,6 +638,54 @@ pub fn g2_of<C: Curve>(b: &[u8]) -> Result<C::G2Affine, ZkeyError> {
     })
 }
 
+/// The inverse of [`fq_of`]: `v`'s Montgomery limbs into `out[..C::N8Q]`.
+#[inline(always)]
+pub fn fq_lem_into<C: Curve>(v: &C::BaseField, out: &mut [u8]) {
+    C::fq_to_montgomery_le(v, out)
+}
+
+/// The inverse of [`g1_of`], into `out[..2 * C::N8Q]`, the identity as all zero bytes.
+#[inline(always)]
+pub fn g1_lem_into<C: Curve>(p: &C::G1Affine, out: &mut [u8]) {
+    let n = C::N8Q;
+    if p.is_zero() {
+        out[..2 * n].fill(0);
+        return;
+    }
+    fq_lem_into::<C>(&p.x, &mut out[..n]);
+    fq_lem_into::<C>(&p.y, &mut out[n..2 * n]);
+}
+
+/// The inverse of [`g2_of`], into `out[..4 * C::N8Q]`.
+#[inline(always)]
+pub fn g2_lem_into<C: Curve>(p: &C::G2Affine, out: &mut [u8]) {
+    let n = C::N8Q;
+    if p.is_zero() {
+        out[..4 * n].fill(0);
+        return;
+    }
+    fq_lem_into::<C>(&p.x.c0, &mut out[..n]);
+    fq_lem_into::<C>(&p.x.c1, &mut out[n..2 * n]);
+    fq_lem_into::<C>(&p.y.c0, &mut out[2 * n..3 * n]);
+    fq_lem_into::<C>(&p.y.c1, &mut out[3 * n..4 * n]);
+}
+
+/// The element whose value is `R mod r` on `C`, [`fr_double_montgomery_into`]'s second
+/// argument. One inversion; a caller encoding many coefficients takes it once.
+pub fn r_value_of<C: Curve>() -> C::ScalarField {
+    r_inv_of::<C>().inverse().expect("R is a unit mod r")
+}
+
+/// The inverse of [`fr_double_montgomery_of`], into `out[..C::N8R]`: the limbs of `v * R`,
+/// with `r` from [`r_value_of`].
+#[inline]
+pub fn fr_double_montgomery_into<C: Curve>(v: &C::ScalarField, r: &C::ScalarField, out: &mut [u8]) {
+    let vr = *v * r;
+    for (i, limb) in vr.0 .0.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_le_bytes());
+    }
+}
+
 /// Checks a section holds exactly `n` records of `stride` bytes. Getting this wrong is
 /// how an off-by-one in one section quietly shifts every later one.
 pub fn expect_records(data: &[u8], n: usize, stride: usize, section: u32) -> Result<(), ZkeyError> {
