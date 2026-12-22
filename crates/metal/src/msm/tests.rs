@@ -509,7 +509,7 @@ fn a_partial_sum_past_the_modulus_or_off_the_curve_is_refused() {
         zz: PackedFq::from_fq(&zz),
         zzz: PackedFq::from_fq(&zzz),
     };
-    let fault = |p: &PackedXyzzG1| partial_fault(p, PackedXyzzG1::raw, RawFq::b());
+    let fault = |p: &PackedXyzzG1| partial_fault(p, super::wire::raw_g1, RawFq::b());
     assert_eq!(fault(&g1), None);
     assert_eq!(fault(&PackedXyzzG1::default()), None);
     let mut identity = PackedXyzzG1::default();
@@ -533,7 +533,7 @@ fn a_partial_sum_past_the_modulus_or_off_the_curve_is_refused() {
         zz: PackedFq2::from_fq2(&zz),
         zzz: PackedFq2::from_fq2(&zzz),
     };
-    let fault = |p: &PackedXyzzG2| partial_fault(p, PackedXyzzG2::raw, RawFq2::b());
+    let fault = |p: &PackedXyzzG2| partial_fault(p, super::wire::raw_g2, RawFq2::b());
     assert_eq!(fault(&g2), None);
     assert_eq!(fault(&PackedXyzzG2::default()), None);
     let mut identity = PackedXyzzG2::default();

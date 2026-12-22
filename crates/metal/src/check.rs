@@ -12,27 +12,14 @@
 //!
 //! The checks themselves are shared with CUDA: the range check is
 //! `snarkrs_gpu_layout::Reduced`, the curve equation, the lost product, the exact
-//! comparison and the spot position are `snarkrs_msm::check`. What stays here is `Reduced`
-//! for this crate's XYZZ wire structs and the error a failure is refused with.
+//! comparison and the spot position are `snarkrs_msm::check`, and the XYZZ wire structs
+//! with their `Reduced` impls are `snarkrs_gpu_layout`'s. What stays here is the error a
+//! failure is refused with.
 
 use snarkrs_groth16::ProveError;
 
 pub(crate) use snarkrs_gpu_layout::Reduced;
 pub(crate) use snarkrs_msm::check::{lost, same_point, spot, xyzz_on_curve, CurveField};
-
-use crate::msm::{PackedXyzzG1, PackedXyzzG2};
-
-impl Reduced for PackedXyzzG1 {
-    fn reduced(&self) -> bool {
-        self.x.reduced() && self.y.reduced() && self.zz.reduced() && self.zzz.reduced()
-    }
-}
-
-impl Reduced for PackedXyzzG2 {
-    fn reduced(&self) -> bool {
-        self.x.reduced() && self.y.reduced() && self.zz.reduced() && self.zzz.reduced()
-    }
-}
 
 /// The error a readback that fails a check is refused with. A device fault rather than a
 /// backend one, so [`crate::cb::with_retry`] re-runs the submission; the reason names the

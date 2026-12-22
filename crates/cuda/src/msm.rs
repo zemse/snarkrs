@@ -89,9 +89,7 @@ use cudarc::driver::{
 use snarkrs_field::raw::{RawFq, RawFq2};
 use snarkrs_field::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use snarkrs_formats::ProvingKey;
-use snarkrs_gpu_layout::{
-    Packed, PackedFq, PackedFq2, PackedG1Affine, PackedG2Affine, PackedScalar,
-};
+use snarkrs_gpu_layout::{Packed, PackedG1Affine, PackedG2Affine, PackedScalar};
 use snarkrs_groth16::{HPoly, MsmOutputs, ProveError, StageTimings};
 use snarkrs_msm::xyzz::Xyzz;
 
@@ -1436,81 +1434,14 @@ struct MsmEntry {
     point_and_sign: u32,
 }
 
-/// A G1 point in extended Jacobian coordinates, as the kernels write it: 128 bytes,
-/// `x`, `y`, `zz`, `zzz`, with `x/zz` and `y/zzz` the affine coordinates.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PackedXyzzG1 {
-    pub x: PackedFq,
-    pub y: PackedFq,
-    pub zz: PackedFq,
-    pub zzz: PackedFq,
-}
-
-/// The G2 twin, 256 bytes.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PackedXyzzG2 {
-    pub x: PackedFq2,
-    pub y: PackedFq2,
-    pub zz: PackedFq2,
-    pub zzz: PackedFq2,
-}
+/// The XYZZ wire structs are `snarkrs_gpu_layout`'s, shared with Metal.
+pub use snarkrs_gpu_layout::{PackedXyzzG1, PackedXyzzG2};
 
 const _: () = {
     assert!(core::mem::size_of::<MsmParams>() == 52);
     assert!(core::mem::size_of::<FoldParams>() == 16);
     assert!(core::mem::size_of::<MsmEntry>() == 8);
-    assert!(core::mem::size_of::<PackedXyzzG1>() == 128);
-    assert!(core::mem::size_of::<PackedXyzzG2>() == 256);
 };
-
-// SAFETY: both are `repr(C)` aggregates of `PackedFq`, itself eight `u32` with no padding
-// and every bit pattern valid, so each is a whole number of `u32` and any word sequence off
-// the device is a legal value.
-unsafe impl Packed for PackedXyzzG1 {}
-unsafe impl Packed for PackedXyzzG2 {}
-
-/// XYZZ to arkworks' Jacobian, with no field inversion.
-///
-/// XYZZ carries the invariant `ZZ^3 = ZZZ^2`, so setting the Jacobian `Z = ZZZ` gives
-/// `Z^2 = ZZ^3` and the point `(X * ZZ^2, Y * ZZ^3, ZZZ)` has `x = X*ZZ^2 / ZZ^3 = X/ZZ`
-/// and `y = Y*ZZ^3 / ZZZ^3 = Y/ZZZ`, which is exactly the XYZZ point. Three
-/// multiplications, versus two inversions if this went through affine, and there are
-/// hundreds of these per proof.
-// `&self` rather than `self`, against clippy's `wrong_self_convention`, for two reasons:
-// these are 128 and 256 byte values, so a reference is what you want at the call site
-// anyway, and the Metal twin declares the identical signature, which keeps the two files a
-// readable diff.
-#[allow(clippy::wrong_self_convention)]
-impl PackedXyzzG1 {
-    pub fn to_projective(&self) -> G1Projective {
-        let zz = self.zz.to_fq();
-        if zz.is_zero() {
-            return G1Projective::zero();
-        }
-        let x = self.x.to_fq();
-        let y = self.y.to_fq();
-        let zzz = self.zzz.to_fq();
-        let zz2 = zz * zz;
-        G1Projective::new_unchecked(x * zz2, y * zz2 * zz, zzz)
-    }
-}
-
-#[allow(clippy::wrong_self_convention)]
-impl PackedXyzzG2 {
-    pub fn to_projective(&self) -> G2Projective {
-        let zz = self.zz.to_fq2();
-        if zz.is_zero() {
-            return G2Projective::zero();
-        }
-        let x = self.x.to_fq2();
-        let y = self.y.to_fq2();
-        let zzz = self.zzz.to_fq2();
-        let zz2 = zz * zz;
-        G2Projective::new_unchecked(x * zz2, y * zz2 * zz, zzz)
-    }
-}
 
 const G1_WORDS: usize = core::mem::size_of::<PackedXyzzG1>() / 4;
 const G2_WORDS: usize = core::mem::size_of::<PackedXyzzG2>() / 4;
@@ -4379,7 +4310,7 @@ mod tests {
 
     use super::*;
     use crate::context::download;
-    use snarkrs_gpu_layout::{FQ_MODULUS, FQ_N0};
+    use snarkrs_gpu_layout::{PackedFq, PackedFq2, FQ_MODULUS, FQ_N0};
 
     /// A partial sum read back is refused for a coordinate past the modulus and for a point
     /// off the curve, in both groups; any representative of a point passes, and so does an

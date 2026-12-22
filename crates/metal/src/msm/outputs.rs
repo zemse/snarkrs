@@ -506,9 +506,9 @@ impl Outputs {
     /// and the spilled runs it folds into them. `None` when every one holds.
     pub(super) fn partials_fault(&self, msm: &MetalMsm, plan: &Plan<'_>) -> Option<&'static str> {
         if self.is_g2 {
-            self.partials_fault_in(msm, plan, PackedXyzzG2::raw)
+            self.partials_fault_in(msm, plan, super::wire::raw_g2)
         } else {
-            self.partials_fault_in(msm, plan, PackedXyzzG1::raw)
+            self.partials_fault_in(msm, plan, super::wire::raw_g1)
         }
     }
 

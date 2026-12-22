@@ -45,8 +45,8 @@
 //! and neither converts into the other.
 use core::mem::{align_of, size_of};
 
-use ark_ff::{BigInt, PrimeField};
-use snarkrs_field::{Fq, Fq2, Fr, G1Affine, G2Affine};
+use ark_ff::{BigInt, PrimeField, Zero};
+use snarkrs_field::{Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 
 /// The GLV twiddle table behind `ptau prepare`'s group FFT: the 36-byte decomposed-scalar
 /// layout and the host-side lattice work that fills it, shared by the Metal and CUDA FFT
@@ -450,6 +450,73 @@ impl PackedG2Affine {
     }
 }
 
+/// A G1 point in extended Jacobian coordinates, as the Metal and CUDA MSM kernels write
+/// it: 128 bytes, `x`, `y`, `zz`, `zzz`, with `x/zz` and `y/zzz` the affine coordinates.
+///
+/// MSL and CUDA twin: `struct XyzzG1 { Fq x, y, zz, zzz; }`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackedXyzzG1 {
+    pub x: PackedFq,
+    pub y: PackedFq,
+    pub zz: PackedFq,
+    pub zzz: PackedFq,
+}
+
+/// The G2 twin, 256 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackedXyzzG2 {
+    pub x: PackedFq2,
+    pub y: PackedFq2,
+    pub zz: PackedFq2,
+    pub zzz: PackedFq2,
+}
+
+const _: () = {
+    assert!(size_of::<PackedXyzzG1>() == 128);
+    assert!(size_of::<PackedXyzzG2>() == 256);
+};
+
+/// XYZZ to arkworks' Jacobian, with no field inversion.
+///
+/// XYZZ carries the invariant `ZZ^3 = ZZZ^2`, so setting the Jacobian `Z = ZZZ` gives
+/// `Z^2 = ZZ^3` and the point `(X * ZZ^2, Y * ZZ^3, ZZZ)` has `x = X*ZZ^2 / ZZ^3 = X/ZZ`
+/// and `y = Y*ZZ^3 / ZZZ^3 = Y/ZZZ`, which is exactly the XYZZ point. Three
+/// multiplications, versus two inversions if this went through affine, and there are
+/// hundreds of these per proof.
+// `&self` rather than `self`, against clippy's `wrong_self_convention`: these are 128 and
+// 256 byte values, so a reference is what you want at the call site anyway.
+#[allow(clippy::wrong_self_convention)]
+impl PackedXyzzG1 {
+    pub fn to_projective(&self) -> G1Projective {
+        let zz = self.zz.to_fq();
+        if zz.is_zero() {
+            return G1Projective::zero();
+        }
+        let x = self.x.to_fq();
+        let y = self.y.to_fq();
+        let zzz = self.zzz.to_fq();
+        let zz2 = zz * zz;
+        G1Projective::new_unchecked(x * zz2, y * zz2 * zz, zzz)
+    }
+}
+
+#[allow(clippy::wrong_self_convention)]
+impl PackedXyzzG2 {
+    pub fn to_projective(&self) -> G2Projective {
+        let zz = self.zz.to_fq2();
+        if zz.is_zero() {
+            return G2Projective::zero();
+        }
+        let x = self.x.to_fq2();
+        let y = self.y.to_fq2();
+        let zzz = self.zzz.to_fq2();
+        let zz2 = zz * zz;
+        G2Projective::new_unchecked(x * zz2, y * zz2 * zz, zzz)
+    }
+}
+
 /// A wire struct whose every field element is in `[0, p)`.
 ///
 /// `PackedFq::to_fq` is `new_unchecked` over the device's words, and the raw layer's
@@ -487,6 +554,20 @@ impl Reduced for PackedG2Affine {
     }
 }
 
+impl Reduced for PackedXyzzG1 {
+    #[inline]
+    fn reduced(&self) -> bool {
+        self.x.reduced() && self.y.reduced() && self.zz.reduced() && self.zzz.reduced()
+    }
+}
+
+impl Reduced for PackedXyzzG2 {
+    #[inline]
+    fn reduced(&self) -> bool {
+        self.x.reduced() && self.y.reduced() && self.zz.reduced() && self.zzz.reduced()
+    }
+}
+
 /// Marker for a type whose in-memory bytes are exactly what the GPU should see.
 ///
 /// # Safety
@@ -503,6 +584,8 @@ unsafe impl Packed for PackedFq {}
 unsafe impl Packed for PackedFq2 {}
 unsafe impl Packed for PackedG1Affine {}
 unsafe impl Packed for PackedG2Affine {}
+unsafe impl Packed for PackedXyzzG1 {}
+unsafe impl Packed for PackedXyzzG2 {}
 // A bare `u32` meets the contract trivially, and each backend's MSM has a word buffer
 // that goes through the same reader its points do (the host-tail combine's spill row
 // indices).
