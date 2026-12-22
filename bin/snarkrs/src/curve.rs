@@ -83,9 +83,6 @@ impl CliCurve for Bn254 {
 
 impl CliCurve for Bls12_381 {
     fn backend(kind: BackendKind, constant_work: bool) -> Result<Box<dyn Backend<Self>>> {
-        if constant_work {
-            bls_constant_work(kind)?;
-        }
         match kind {
             BackendKind::Cpu if constant_work => Ok(Box::new(BlsCpuBackend::constant_work())),
             BackendKind::Cpu => Ok(Box::new(BlsCpuBackend::new())),
@@ -162,20 +159,10 @@ pub fn bls_cpu_points(domain_size: usize, witness: &[snarkrs_field::bls12_381::F
             .count()
 }
 
-/// Whether BLS12-381's `kind` backend has `--constant-work`, one arm a backend, checked
-/// before the backend is built or opened so a refusal would be the same on every binary.
-/// Every backend has it now.
-fn bls_constant_work(kind: BackendKind) -> Result<()> {
-    match kind {
-        BackendKind::Cpu | BackendKind::Metal | BackendKind::Wgpu | BackendKind::Cuda => Ok(()),
-    }
-}
-
 /// What `--backend auto` tries on BLS12-381, in order, before the CPU: Metal from
 /// [`BLS_METAL_AUTO_MIN_DOMAIN`] where this binary has it, then CUDA where the CPU's share
 /// per thread is above [`BLS_CUDA_AUTO_MIN_POINTS`]. Nothing under `--constant-work`, whose
-/// crossovers are unmeasured (every backend has it on this curve, see
-/// [`bls_constant_work`]). Never wgpu; see [`BLS_CUDA_AUTO_MIN_POINTS`].
+/// crossovers are unmeasured (every backend has it on this curve). Never wgpu; see [`BLS_CUDA_AUTO_MIN_POINTS`].
 pub fn bls_auto_order(
     domain_size: usize,
     cpu_points: usize,
@@ -302,11 +289,8 @@ mod tests {
     /// Every backend has `--constant-work` on BLS12-381, CUDA the last to lift its arm; a
     /// binary without CUDA still says so rather than refusing the flag.
     #[test]
-    fn bls_constant_work_is_per_backend() {
-        use BackendKind::{Cpu, Cuda, Metal, Wgpu};
-        for kind in [Cpu, Metal, Wgpu, Cuda] {
-            assert!(bls_constant_work(kind).is_ok(), "{}", kind.as_str());
-        }
+    fn bls_backend_takes_constant_work() {
+        use BackendKind::{Cpu, Cuda};
         assert!(Bls12_381::backend(Cpu, true).is_ok());
         if !cfg!(feature = "cuda") {
             let e = Bls12_381::backend(Cuda, true).err().unwrap().to_string();
