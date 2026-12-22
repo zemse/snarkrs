@@ -362,18 +362,6 @@ impl BlsMetalCircuit {
         self.pk.h_basis.bases(self.n())
     }
 
-    /// The zkey paths gather from the key's matrices and take H on the odd coset; a gnark
-    /// key has neither, as `bls-cpu` says.
-    fn refuse_gnark_key(&self) -> Result<(), ProveError> {
-        if self.stages.gnark() {
-            return Err(bad(
-                "a gnark key carries no constraint matrices; prove it from A.w and B.w with \
-                 `h_and_msms_from_rows`",
-            ));
-        }
-        Ok(())
-    }
-
     fn take_scratch(&self) -> Result<ProofScratch, ProveError> {
         if let Some(s) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Ok(s);
@@ -398,16 +386,6 @@ impl BlsMetalCircuit {
             start: u32s(nv + 1)?,
             values: fr_buffer(dev, nv)?,
         })
-    }
-
-    fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
-        if witness.len() != self.pk.n_vars {
-            return Err(ProveError::WitnessLength {
-                got: witness.len(),
-                want: self.pk.n_vars,
-            });
-        }
-        Ok(())
     }
 
     /// The witness into `sc`: Montgomery when `mont`, standard form, and the two index

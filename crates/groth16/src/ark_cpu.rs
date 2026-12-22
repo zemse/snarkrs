@@ -117,16 +117,6 @@ impl<C: Groth16Curve> ArkCpuCircuit<C> {
             .collect()
     }
 
-    fn check_witness(&self, witness: &[C::ScalarField]) -> Result<(), ProveError> {
-        if witness.len() != self.pk.n_vars {
-            return Err(ProveError::WitnessLength {
-                got: witness.len(),
-                want: self.pk.n_vars,
-            });
-        }
-        Ok(())
-    }
-
     /// Evaluations on the domain to evaluations on snarkjs' odd coset: iNTT, scale
     /// coefficient `i` by `shift^i`, NTT.
     fn to_coset(&self, v: &mut [C::ScalarField]) {

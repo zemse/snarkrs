@@ -520,26 +520,14 @@ impl BlsWgpuCircuit {
         self.work
     }
 
+    /// `PreparedCircuit::check_witness`, which this circuit does not implement on wasm32.
     fn check_witness(&self, w: &[Fr]) -> Result<(), ProveError> {
-        if w.len() != self.pk.n_vars {
-            return Err(ProveError::WitnessLength {
-                got: w.len(),
-                want: self.pk.n_vars,
-            });
-        }
-        Ok(())
+        snarkrs_groth16::check_witness_len(w.len(), self.pk.n_vars)
     }
 
-    /// The zkey paths gather from the key's matrices and take H on the odd coset; a gnark
-    /// key has neither, as `bls-cpu` says.
+    /// `PreparedCircuit::refuse_gnark_key`, which this circuit does not implement on wasm32.
     fn refuse_gnark_key(&self) -> Result<(), ProveError> {
-        if self.tables.gnark() {
-            return Err(bad(
-                "a gnark key carries no constraint matrices; prove it from A.w and B.w with \
-                 `h_and_msms_from_rows`",
-            ));
-        }
-        Ok(())
+        snarkrs_groth16::refuse_gnark_key(NAME, self.pk.h_basis)
     }
 
     /// Stages 0 to 4: `H` on the coset, left on the device.

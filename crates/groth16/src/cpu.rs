@@ -106,16 +106,48 @@ pub struct CpuCircuit {
     /// The grouped witness MSMs forced on or off, `G16_CPU_GROUP=1|0`; `None` leaves it
     /// to [`worth_grouping`]. Never on under constant work.
     group: Option<bool>,
+    /// The five MSMs one after another, `G16_MSM_SERIAL=1`; see `msms_with`.
+    serial: bool,
 }
 
-/// Whether `groups` values over `members` witness entries that are not zero or one make
-/// the grouped MSMs the cheaper ones: at most four groups to five members, BLS12-381's
-/// rule (`bls_cpu::worth_grouping`). A plain MSM is an addition a window a member, 17 to
-/// 20 of them, and a grouped one an addition a member and those windows a group, but its
-/// bases are read out of order and L leaves H's windows. On an M2 Max the four are level
-/// at 19 groups to 20 members from 10,194 members to 140,824 and at 17 to 20 at 3,373,
-/// alone (`examples/msm_shape.rs`, `SHARES`).
-fn worth_grouping(members: usize, groups: usize) -> bool {
+/// The environment's CPU prover knobs, read once when a circuit is built rather than on
+/// every proof, so a test that sets one builds a circuit after it.
+struct CpuTuning {
+    /// `G16_CPU_GROUP`: `1` forces the grouped witness MSMs on, `0` off.
+    group: Option<bool>,
+    /// `G16_MSM_SERIAL=1`.
+    serial: bool,
+}
+
+impl CpuTuning {
+    fn from_env() -> Self {
+        Self {
+            group: match std::env::var("G16_CPU_GROUP").as_deref() {
+                Ok("0") => Some(false),
+                Ok("1") => Some(true),
+                _ => None,
+            },
+            serial: std::env::var_os("G16_MSM_SERIAL").is_some_and(|v| v == "1"),
+        }
+    }
+}
+
+/// Whether `groups` values over `members` witness entries make the grouped MSMs the cheaper
+/// ones: at most four groups to five members, and never with no members. The members are
+/// the entries that are not zero or one on BN254 and the nonzero ones on BLS12-381.
+///
+/// On BN254 a plain MSM is an addition a window a member, 17 to 20 of them, and a grouped
+/// one an addition a member and those windows a group, but its bases are read out of order
+/// and L leaves H's windows. On an M2 Max the four are level at 19 groups to 20 members from
+/// 10,194 members to 140,824 and at 17 to 20 at 3,373, alone (`examples/msm_shape.rs`,
+/// `SHARES`).
+///
+/// On BLS12-381 a plain MSM is about 19 batched additions a member (two GLV halves over nine
+/// or ten windows) and a grouped one an addition a member and 19 a group, but its bases are
+/// read out of order and L leaves H's windows. On an M2 Max the four are level at nine
+/// groups to ten members, alone, from 3,373 members to 140,824, and L beside H is 3% of
+/// them.
+pub(crate) fn worth_grouping(members: usize, groups: usize) -> bool {
     members > 0 && 5 * (members - groups) >= members
 }
 
@@ -348,6 +380,7 @@ impl CpuCircuit {
             hl_query.extend_from_slice(q);
             crate::malloc::release(std::mem::take(q));
         }
+        let CpuTuning { group, serial } = CpuTuning::from_env();
         Ok(Self {
             hl_query,
             h_len,
@@ -360,11 +393,8 @@ impl CpuCircuit {
             ntt: CpuNtt::new(),
             msm: CpuMsm::new(),
             work: Work::Variable,
-            group: match std::env::var("G16_CPU_GROUP").as_deref() {
-                Ok("0") => Some(false),
-                Ok("1") => Some(true),
-                _ => None,
-            },
+            group,
+            serial,
         })
     }
 
@@ -528,20 +558,6 @@ impl CpuCircuit {
         Ok(HPoly::Host(self.coset_h(a, b, c, t)))
     }
 
-    /// `compute_h` and `msms` are the zkey path: stage 0 gathers from the key's matrices,
-    /// and stage 9 takes `H` on the odd coset. A gnark key has neither.
-    fn refuse_gnark_key(&self) -> Result<(), ProveError> {
-        if self.pk.h_basis == HBasis::GnarkBitReversed {
-            return Err(ProveError::Backend {
-                backend: "cpu",
-                reason: "a gnark key carries no constraint matrices; prove it from A.w and B.w \
-                         with `h_and_msms_from_rows`"
-                    .to_string(),
-            });
-        }
-        Ok(())
-    }
-
     /// Stages 1-4 on stage 0's three vectors, `H` on the odd coset into `a`'s buffer.
     fn coset_h(
         &self,
@@ -642,16 +658,6 @@ impl CpuCircuit {
         }
         Ok(())
     }
-
-    fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
-        if witness.len() != self.pk.n_vars {
-            return Err(ProveError::WitnessLength {
-                got: witness.len(),
-                want: self.pk.n_vars,
-            });
-        }
-        Ok(())
-    }
 }
 
 impl PreparedCircuit for CpuCircuit {
@@ -709,7 +715,7 @@ impl PreparedCircuit for CpuCircuit {
     /// `G16_MSM_SERIAL` keep the two apart.
     fn h_and_msms(&self, witness: &[Fr], t: &mut StageTimings) -> Result<MsmOutputs, ProveError> {
         let n_priv = self.pk.n_vars.saturating_sub(self.pk.n_public + 1);
-        let merged = !msm_serial()
+        let merged = !self.serial
             && self.pk.h_basis == HBasis::SnarkjsOddCoset
             && self.merged_query().len() == self.domain.size() + n_priv;
         let spare = if merged { n_priv } else { 0 };
@@ -943,7 +949,7 @@ impl CpuCircuit {
         // and the grouping's.
         // Overlapped, every MSM's thread steals the others' chunks while it waits, so all
         // five finish near the end and no per-MSM number would mean anything.
-        if msm_serial() {
+        if self.serial {
             debug_assert!(
                 !merged,
                 "h_and_msms does not merge L into H under G16_MSM_SERIAL"
@@ -1062,11 +1068,6 @@ impl CpuCircuit {
             (None, None) => self.msm.msm_g1(q, witness),
         }
     }
-}
-
-/// `G16_MSM_SERIAL=1`, see `msms_with`.
-fn msm_serial() -> bool {
-    std::env::var_os("G16_MSM_SERIAL").is_some_and(|v| v == "1")
 }
 
 /// `f`'s result and its wall time in microseconds.

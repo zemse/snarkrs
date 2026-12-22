@@ -28,7 +28,7 @@ use web_time::Instant;
 
 use ark_ec::short_weierstrass::Projective;
 
-use crate::cpu::{pick, spare_after, MemPolicy};
+use crate::cpu::{pick, spare_after, worth_grouping, MemPolicy};
 use crate::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::raw::{fr_slice_as_raw, RawFr};
@@ -64,16 +64,6 @@ fn msm_threads() -> usize {
 /// 9% off a proof at 2^18 and 2^17 bases, nothing at 2^14, and adds 3% at 2^12, where its
 /// one bucket set a thread is as many additions as the plain MSM's windows.
 const SHIFTED_MIN: usize = 1 << 15;
-
-/// Whether `groups` values over `members` nonzero witness entries make the grouped MSMs
-/// the cheaper ones: at most four groups to five members. A plain MSM is about 19 batched
-/// additions a member (two GLV halves over nine or ten windows) and a grouped one an
-/// addition a member and 19 a group, but its bases are read out of order and L leaves H's
-/// windows. On an M2 Max the four are level at nine groups to ten members, alone, from
-/// 3,373 members to 140,824, and L beside H is 3% of them.
-fn worth_grouping(members: usize, groups: usize) -> bool {
-    members > 0 && 5 * (members - groups) >= members
-}
 
 /// The tuned BLS12-381 CPU backend. Its pool is the global rayon pool.
 #[derive(Default)]
@@ -466,29 +456,6 @@ impl BlsCpuCircuit {
         // Stage 4: `A*B - C` with no division, as snarkjs' joinABC; section 9's bases fold
         // the vanishing polynomial in.
         Ok(HPolyOf::Host(self.h_from_abc(a, b, c, t)?))
-    }
-
-    fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
-        if witness.len() != self.pk.n_vars {
-            return Err(ProveError::WitnessLength {
-                got: witness.len(),
-                want: self.pk.n_vars,
-            });
-        }
-        Ok(())
-    }
-
-    /// `compute_h`, `msms` and `h_and_msms` are the zkey path: stage 0 gathers from the
-    /// key's matrices, and stage 9 takes `H` on the odd coset. A gnark key has neither.
-    fn refuse_gnark_key(&self) -> Result<(), ProveError> {
-        if self.pk.h_basis == HBasis::GnarkBitReversed {
-            return Err(bad(
-                "a gnark key carries no constraint matrices; prove it from A.w and B.w with \
-                 `h_and_msms_from_rows`"
-                    .into(),
-            ));
-        }
-        Ok(())
     }
 
     /// Stages 1-4 on stage 0's three vectors: `A*B - C` on the odd coset into `a`, which

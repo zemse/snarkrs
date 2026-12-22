@@ -486,16 +486,6 @@ impl MetalCircuit {
         self.cost
     }
 
-    fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
-        if witness.len() != self.pk.n_vars {
-            return Err(ProveError::WitnessLength {
-                got: witness.len(),
-                want: self.pk.n_vars,
-            });
-        }
-        Ok(())
-    }
-
     /// Stages 5-8: the four MSM jobs whose scalars are the witness. One upload of the
     /// witness serves all four. Passing the same `ScalarBuf`, over the same range or a
     /// short suffix of it, is what makes all four share a single counting sort inside

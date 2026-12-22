@@ -453,30 +453,8 @@ impl BlsCudaCircuit {
         self.pk.h_basis.bases(self.n())
     }
 
-    /// `compute_h`, `msms` and `h_and_msms` gather from the key's matrices and take H on the
-    /// odd coset; a gnark key has neither.
-    fn refuse_gnark_key(&self) -> Result<(), ProveError> {
-        if self.stages.rows_only() {
-            return Err(bad(
-                "a gnark key carries no constraint matrices; prove it from A.w and B.w with \
-                 `h_and_msms_from_rows`",
-            ));
-        }
-        Ok(())
-    }
-
     fn stream(&self) -> &Arc<CudaStream> {
         self.gpu.stream()
-    }
-
-    fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
-        if witness.len() != self.pk.n_vars {
-            return Err(ProveError::WitnessLength {
-                got: witness.len(),
-                want: self.pk.n_vars,
-            });
-        }
-        Ok(())
     }
 
     /// The witness packed, classified and grouped on the host, and uploaded: Montgomery

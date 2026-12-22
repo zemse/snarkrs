@@ -521,16 +521,6 @@ impl CudaCircuit {
         }
         Ok(())
     }
-
-    fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
-        if witness.len() != self.pk.n_vars {
-            return Err(ProveError::WitnessLength {
-                got: witness.len(),
-                want: self.pk.n_vars,
-            });
-        }
-        Ok(())
-    }
 }
 
 impl PreparedCircuit for CudaCircuit {

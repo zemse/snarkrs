@@ -656,14 +656,9 @@ impl WgpuCircuit {
         self.stages.compute_h(&self.device, witness, t).await
     }
 
+    /// `PreparedCircuit::check_witness`, which this circuit does not implement on wasm32.
     fn check_witness(&self, witness: &[Fr]) -> Result<(), ProveError> {
-        if witness.len() != self.pk.n_vars {
-            return Err(ProveError::WitnessLength {
-                got: witness.len(),
-                want: self.pk.n_vars,
-            });
-        }
-        Ok(())
+        snarkrs_groth16::check_witness_len(witness.len(), self.pk.n_vars)
     }
 }
 

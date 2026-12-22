@@ -488,6 +488,35 @@ pub trait Backend<C: Curve = Bn254>: Send + Sync {
     fn prepare(&self, pk: ProvingKeyOf<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError>;
 }
 
+/// [`ProveError::WitnessLength`] unless a witness of `len` entries fits a circuit of `n_vars`:
+/// [`PreparedCircuit::check_witness`], for a circuit that does not implement the trait.
+pub fn check_witness_len(len: usize, n_vars: usize) -> Result<(), ProveError> {
+    if len != n_vars {
+        return Err(ProveError::WitnessLength {
+            got: len,
+            want: n_vars,
+        });
+    }
+    Ok(())
+}
+
+/// [`PreparedCircuit::refuse_gnark_key`] for backend `backend` over a key of `h_basis`, for a
+/// circuit that does not implement the trait.
+pub fn refuse_gnark_key(
+    backend: &'static str,
+    h_basis: snarkrs_formats::HBasis,
+) -> Result<(), ProveError> {
+    if h_basis == snarkrs_formats::HBasis::GnarkBitReversed {
+        return Err(ProveError::Backend {
+            backend,
+            reason: "a gnark key carries no constraint matrices; prove it from A.w and B.w with \
+                     `h_and_msms_from_rows`"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// A circuit whose witness-independent data is loaded and (on GPU) device-resident.
 /// Must be safe to call from multiple threads against the same instance.
 pub trait PreparedCircuit<C: Curve = Bn254>: Send + Sync {
@@ -505,6 +534,18 @@ pub trait PreparedCircuit<C: Curve = Bn254>: Send + Sync {
     /// be released after upload. This is not guaranteed to be a complete proving key
     /// reusable to prepare another backend; retain or reload the original key for that.
     fn key(&self) -> &ProvingKeyOf<C>;
+
+    /// [`ProveError::WitnessLength`] unless `witness` has [`Self::n_vars`] entries. Every
+    /// stage entry point checks it, as a circuit can be driven without [`prove::prove`].
+    fn check_witness(&self, witness: &[C::ScalarField]) -> Result<(), ProveError> {
+        check_witness_len(witness.len(), self.n_vars())
+    }
+
+    /// Refuses a gnark key on the zkey paths (`compute_h`, `msms`, `h_and_msms`), which
+    /// gather from the key's matrices and take H on the odd coset: a gnark key has neither.
+    fn refuse_gnark_key(&self) -> Result<(), ProveError> {
+        refuse_gnark_key(self.backend_name(), self.key().h_basis)
+    }
 
     /// Stages 0-4. Returns `H` evaluated on the coset, length `domain_size`.
     fn compute_h(

@@ -307,12 +307,7 @@ fn check_witness_shape<C: Curve>(
     circuit: &dyn PreparedCircuit<C>,
     witness: &[C::ScalarField],
 ) -> Result<(), ProveError> {
-    if witness.len() != circuit.n_vars() {
-        return Err(ProveError::WitnessLength {
-            got: witness.len(),
-            want: circuit.n_vars(),
-        });
-    }
+    circuit.check_witness(witness)?;
     if !witness[0].is_one() {
         return Err(ProveError::ConstantWire);
     }
