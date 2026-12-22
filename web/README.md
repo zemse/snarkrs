@@ -114,8 +114,10 @@ measured back to back on an M2 Max, `auto` and `raised` were within noise (1778 
 is refused, it can retry with Floor limits and reports the reason. This is a WebGPU limits
 fallback, not CPU proving.
 
-The curve picker under the button chooses the ladder: BLS12-381 (the synthetic `js_*` ladder,
-the default) or BN254 (the deployed circuits); `?curve=bn254` starts on BN254.
+The curve picker under the button chooses the ladder: BLS12-381 (the default: Tornado Cash,
+SHA-256, RSA-2048 and Keccak-256 compiled for BLS12-381, then the synthetic `js_16x16_d32`) or
+BN254 (the deployed circuits); `?curve=bn254` starts on BN254. BLS12-381 Anon Aadhaar, an
+897 MB key, runs only when `?circuits=bls12381/anon-aadhaar` names it.
 `?circuits=tornado,sha256` picks a subset from either curve and hides the picker, `?reps=5`
 changes the rep count, `?warmup=N` the number of untimed reps before it, and
 `?profile=floor|raised|auto` overrides the limits profile described above.

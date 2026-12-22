@@ -133,8 +133,9 @@ export const CIRCUITS: Circuit[] = [
 ];
 
 /// BLS12-381, under `bls12381/` beside the BN254 artifacts: the real circuits above compiled
-/// with `-p bls12381` by `gen-real-bls12381.sh`, then the synthetic ladder the native harness
-/// uses. The default run's ladder unless the page's curve picker says BN254. Counts and sizes
+/// with `-p bls12381` by `gen-real-bls12381.sh`, then the largest of the synthetic ladder the
+/// native harness uses, the one README's Chrome figure is measured on. The default run's ladder
+/// unless the page's curve picker says BN254. Counts and sizes
 /// as above, from `bench/artifacts-bls12381`. Railgun has no twin: its EdDSA is on BabyJubJub,
 /// which is not a group over this field.
 export const BLS_CIRCUITS: Circuit[] = [
@@ -179,29 +180,9 @@ export const BLS_CIRCUITS: Circuit[] = [
     curve: 'bls12381'
   },
   {
-    name: 'bls12381/js_2x2_d16',
-    label: 'BLS12-381 2x2',
-    blurb: 'The synthetic ladder on BLS12-381, 10k constraints.',
-    constraints: 10153,
-    wires: 10194,
-    zkeyBytes: 9242443,
-    wtnsBytes: 326284,
-    curve: 'bls12381'
-  },
-  {
-    name: 'bls12381/js_8x8_d32',
-    label: 'BLS12-381 8x8',
-    blurb: 'The synthetic ladder on BLS12-381, 70k constraints.',
-    constraints: 70357,
-    wires: 70640,
-    zkeyBytes: 62805019,
-    wtnsBytes: 2260556,
-    curve: 'bls12381'
-  },
-  {
     name: 'bls12381/js_16x16_d32',
     label: 'BLS12-381 16x16',
-    blurb: 'The synthetic ladder on BLS12-381, 140k constraints and a 125 MB key.',
+    blurb: 'A synthetic shielded transfer on BLS12-381, 140k constraints and a 125 MB key.',
     constraints: 140261,
     wires: 140824,
     zkeyBytes: 125319643,

@@ -71,7 +71,7 @@
         ? 'the chosen circuits'
         : run.curve === 'bn254'
           ? 'real deployed circuits'
-          : 'a ladder of BLS12-381 circuits'} through a WebGPU prover and through
+          : 'real circuits compiled for BLS12-381'} through a WebGPU prover and through
       <a href="https://github.com/iden3/snarkjs" target="_blank" rel="noreferrer">snarkjs</a>,
       in this browser, on the same bytes, and makes each one verify the other's proof.
     </p>
