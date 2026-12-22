@@ -330,7 +330,7 @@ impl BlsCudaCeremony {
         }
         let b = upload(s, &P::pack(bases))?;
         let k = upload(s, as_words(&packed))?;
-        let plan = Plan::new(bases.len(), 0, bits);
+        let plan = Plan::with(self.gpu.tuning(), bases.len(), 0, bits);
         let ps = PlanScratch::new(s, &plan, &[(P::GROUP, 1)])?;
         let points = Points {
             scalars: dptr(s, &k),

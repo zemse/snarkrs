@@ -51,10 +51,11 @@ use std::sync::{Mutex, OnceLock};
 
 use super::msm::{
     combine, encode_plan, upload_g1, upload_g2, AccSet, Bases, Group as MsmGroup, GroupOf,
-    MsmPipes, Plan, PlanScratch, Points, Pool, Submit, Words,
+    MsmPipes, MsmTuning, Plan, PlanScratch, Points, Pool, Submit, Words,
 };
 use crate::cb::{Queue, Seal};
 use crate::enc::set_params;
+use crate::env_parse;
 use crate::mtl::{self, Buffer, ComputePipelineState, Device, DeviceRef};
 
 pub mod secret;
@@ -78,7 +79,7 @@ const BUDGET: usize = 1 << 13;
 /// of the public kernels' whole products or butterflies. The secret key scale's are its
 /// own (`secret::BUFFER_THREADS`).
 fn budget<G: CerGroup>() -> usize {
-    (env_usize("G16_BLS_CER_BUDGET", BUDGET) / G::WEIGHT).max(1)
+    (env_parse::<usize>("G16_BLS_CER_BUDGET").unwrap_or(BUDGET) / G::WEIGHT).max(1)
 }
 
 /// Points a key-scale or multiplication attempt takes; a longer input is several.
@@ -320,6 +321,8 @@ struct MsmGpu {
     pipes: MsmPipes,
     pool: Pool,
     seal: Seal,
+    /// The planner's overrides, read when the kernels are built.
+    tuning: MsmTuning,
 }
 
 impl BlsMetalCeremony {
@@ -337,11 +340,13 @@ impl BlsMetalCeremony {
             queue: Queue::new(&device),
             kernels: OnceLock::new(),
             secret: OnceLock::new(),
-            min_block: env_usize("G16_BLS_METAL_FFT_MIN_BLOCK", MIN_BLOCK),
-            min_points: env_usize("G16_BLS_METAL_MIN_POINTS", MIN_POINTS),
+            min_block: env_parse::<usize>("G16_BLS_METAL_FFT_MIN_BLOCK").unwrap_or(MIN_BLOCK),
+            min_points: env_parse::<usize>("G16_BLS_METAL_MIN_POINTS").unwrap_or(MIN_POINTS),
             msm: OnceLock::new(),
             host: rayon::ThreadPoolBuilder::new()
-                .num_threads(env_usize("G16_BLS_METAL_HOST_THREADS", HOST_THREADS))
+                .num_threads(
+                    env_parse::<usize>("G16_BLS_METAL_HOST_THREADS").unwrap_or(HOST_THREADS),
+                )
                 .thread_name(|i| format!("bls-metal-host-{i}"))
                 .build()
                 .map_err(|e| bad(format!("host thread pool: {e}")))?,
@@ -700,6 +705,7 @@ impl BlsMetalCeremony {
                         .map_err(|e| e.to_string())?,
                     pool: Pool::new(self.device.clone()),
                     seal: Seal::new(&self.device, &library).map_err(|e| e.to_string())?,
+                    tuning: super::msm::tuning_from_env(),
                 })
             })
             .as_ref()
@@ -733,7 +739,7 @@ impl BlsMetalCeremony {
             }
             let base_buf = G::upload(&self.device, b)?;
             let sc = self.packed(k, PackedScalar::from_fr)?;
-            let plan = Plan::new(b.len(), 0, bits);
+            let plan = Plan::with(gpu.tuning, b.len(), 0, bits);
             let ps = PlanScratch::take(&gpu.pool, &plan, &[(G::MSM, 1)])?;
             let points = Points {
                 scalars: &sc,
@@ -1376,10 +1382,10 @@ impl BlsGroupFft for BlsMetalCeremony {
     /// The CPU's group FFT against this one's on the M2 Max, a butterfly of a 2^18 G1
     /// block and of a 2^17 G2 one: 3.88 us against 1.66, and 5.54 against 6.10.
     fn cpu_rate_g1(&self) -> usize {
-        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G1", 430)
+        env_parse::<usize>("G16_BLS_METAL_FFT_CPU_RATE_G1").unwrap_or(430)
     }
     fn cpu_rate_g2(&self) -> usize {
-        env_usize("G16_BLS_METAL_FFT_CPU_RATE_G2", 1100)
+        env_parse::<usize>("G16_BLS_METAL_FFT_CPU_RATE_G2").unwrap_or(1100)
     }
     fn lagrange_g1(&self, points: &[G1Affine]) -> Result<Vec<G1Affine>, AccelError> {
         self.host
@@ -1519,13 +1525,6 @@ const PIECE_BUDGETS: usize = 8;
 
 /// Threads that each keep a piece on the device.
 const WORKERS: usize = 2;
-
-fn env_usize(var: &str, default: usize) -> usize {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
 
 #[cfg(test)]
 mod tests {
@@ -1952,7 +1951,7 @@ mod tests {
     #[ignore]
     fn throughput() {
         let Some(e) = engine() else { return };
-        let log = env_usize("G16_BLS_CER_BENCH_LOG", 17);
+        let log = env_parse::<usize>("G16_BLS_CER_BENCH_LOG").unwrap_or(17);
         let (first, inc) = (Fr::from(5u64), Fr::from(1234567u64).inverse().unwrap());
         fn rate(n: usize, f: impl FnOnce()) -> f64 {
             let t = std::time::Instant::now();
@@ -2014,7 +2013,7 @@ mod tests {
             ark_ec::short_weierstrass::Projective<G>: PrimeGroup<ScalarField = Fr>,
         {
             let k = e.kernels().unwrap();
-            let max = env_usize("G16_BLS_CER_BENCH_LOG", 16);
+            let max = env_parse::<usize>("G16_BLS_CER_BENCH_LOG").unwrap_or(16);
             let n_max = 1usize << max;
             let base = points::<G>(1024);
             let pts: Vec<_> = (0..n_max).map(|i| base[(i + 6) % 1024]).collect();

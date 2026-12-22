@@ -40,6 +40,7 @@ use snarkrs_msm::xyzz::Xyzz;
 use crate::ceremony::{cer_err, env_window, window_index, CER_WINDOWS};
 use crate::check::{self, CurveField, Reduced};
 use crate::enc::{dispatch_1d, read_back, set_params};
+use crate::env_parse;
 use crate::kernels::{CEREMONY_MSL, FFT_MSL, FR_MSL, MSM_MSL, SEAL_MSL};
 use crate::layout::{Packed, PackedFq, PackedFq2, PackedGlv};
 use crate::msm::{PackedXyzzG1, PackedXyzzG2};
@@ -425,7 +426,7 @@ impl FftKernels {
             min_block: env_min_block(),
             budget_g1: env_budget("G16_METAL_FFT_BUDGET_G1"),
             budget_g2: env_budget("G16_METAL_FFT_BUDGET_G2"),
-            cut_ns: env_usize("G16_METAL_FFT_CUT_MS")
+            cut_ns: env_parse::<usize>("G16_METAL_FFT_CUT_MS")
                 .map_or(CUT_NS, |ms| ms.saturating_mul(1_000_000))
                 .max(1),
             runs: None,
@@ -1251,7 +1252,7 @@ impl ProductKernels {
 
 /// [`FftGroup::PRODUCTS`], or `G16_METAL_PRODUCTS_G1` and `_G2` for a sweep.
 fn product_budget<G: FftGroup>() -> usize {
-    env_usize(["G16_METAL_PRODUCTS_G1", "G16_METAL_PRODUCTS_G2"][G::INDEX])
+    env_parse::<usize>(["G16_METAL_PRODUCTS_G1", "G16_METAL_PRODUCTS_G2"][G::INDEX])
         .unwrap_or(G::PRODUCTS)
         .max(1)
 }
@@ -1376,7 +1377,7 @@ fn bit_reverse_index(i: usize, bits: u32) -> usize {
 /// the workspace sets it: the tests move the crossover through
 /// [`FftKernels::with_min_block`] instead.
 fn env_min_block() -> usize {
-    env_usize("G16_METAL_FFT_MIN_BLOCK").unwrap_or(MIN_BLOCK)
+    env_parse::<usize>("G16_METAL_FFT_MIN_BLOCK").unwrap_or(MIN_BLOCK)
 }
 
 /// `G16_METAL_FFT_BUDGET_G1` and `_G2` override [`FftGroup::BUDGET`] for one group and
@@ -1386,15 +1387,9 @@ fn env_min_block() -> usize {
 /// holds one of them still while the other moves. Floored at 1, since `run_round` advances
 /// by at most the budget and a budget of 0 would hang the command.
 fn env_budget(var: &str) -> Option<usize> {
-    env_usize(var)
-        .or_else(|| env_usize("G16_METAL_FFT_BUDGET"))
+    env_parse::<usize>(var)
+        .or_else(|| env_parse::<usize>("G16_METAL_FFT_BUDGET"))
         .map(|n| n.max(1))
-}
-
-fn env_usize(var: &str) -> Option<usize> {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
 }
 
 #[cfg(test)]

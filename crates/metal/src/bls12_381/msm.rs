@@ -39,9 +39,12 @@ use snarkrs_gpu_layout::bls12_381::{PackedG1Affine, PackedG1Xyzz, PackedG2Affine
 use snarkrs_gpu_layout::Reduced;
 use snarkrs_groth16::ProveError;
 
+pub use snarkrs_msm::bls12_381::device::MsmTuning;
+
 use super::{bad, NAME};
 use crate::cb::{Seal, Token};
 use crate::enc::set_params;
+use crate::env_parse;
 use crate::mtl::{
     self, Buffer, CommandBuffer, CommandQueueRef, ComputeCommandEncoder, ComputePipelineState,
     Device, DeviceRef, Library,
@@ -163,6 +166,22 @@ pub struct Plan {
     pub reduce_groups: usize,
     /// [`DUMMY_ROWS`] on a constant-work plan ([`Self::constant`]), 0 otherwise.
     pub dummy_rows: usize,
+    /// What [`Self::over`], [`Self::reduce_len_for`] and [`dispatches`] plan with.
+    tuning: MsmTuning,
+}
+
+/// The planner's overrides as the environment gives them: `G16_BLS_METAL_C` the window,
+/// `G16_BLS_METAL_L` the slice length, `G16_BLS_METAL_REDUCE_THREADS` the reduction's
+/// thread target and `G16_BLS_METAL_CUT` the entries a cut accumulation dispatch runs. A
+/// backend reads them once, when it is built.
+pub fn tuning_from_env() -> MsmTuning {
+    MsmTuning {
+        c: env_parse("G16_BLS_METAL_C"),
+        slice_len: env_parse("G16_BLS_METAL_L"),
+        seg_threads: None,
+        reduce_threads: env_parse("G16_BLS_METAL_REDUCE_THREADS"),
+        cut: env_parse("G16_BLS_METAL_CUT"),
+    }
 }
 
 impl Plan {
@@ -173,20 +192,28 @@ impl Plan {
     /// tree of `bls_msm_fold_*` ([`Self::fold_levels`]) and the reduce
     /// `bls_msm_reduce_constant_*`, all on the complete formulas.
     pub fn constant(n: usize) -> Self {
+        Self::constant_with(tuning_from_env(), n)
+    }
+
+    /// [`Self::constant`] with the overrides a backend read when it was built.
+    pub fn constant_with(tuning: MsmTuning, n: usize) -> Self {
         Self {
             dummy_rows: DUMMY_ROWS,
-            ..Self::new(n, 0, 255)
+            ..Self::with(tuning, n, 0, 255)
         }
     }
 
-    /// `dense + n_idx` points whose scalars are below `2^bits`.
+    /// `dense + n_idx` points whose scalars are below `2^bits`, with the overrides the
+    /// environment gives now ([`tuning_from_env`]).
     pub fn new(dense: usize, n_idx: usize, bits: u32) -> Self {
+        Self::with(tuning_from_env(), dense, n_idx, bits)
+    }
+
+    /// [`Self::new`] with the overrides a backend read when it was built.
+    pub fn with(tuning: MsmTuning, dense: usize, n_idx: usize, bits: u32) -> Self {
         let m = dense + n_idx;
         let need = bits as usize + 1;
-        let forced = std::env::var("G16_BLS_METAL_C")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|c| (2..=MAX_WINDOW).contains(c));
+        let forced = tuning.c.filter(|c| (2..=MAX_WINDOW).contains(c));
         let c = forced.unwrap_or_else(|| {
             (2..=MAX_WINDOW)
                 .min_by_key(|&c| {
@@ -197,18 +224,14 @@ impl Plan {
         });
         let n_windows = need.div_ceil(c as usize);
         let n_buckets = 1usize << (c - 1);
-        let mut slice_len = std::env::var("G16_BLS_METAL_L")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&l| l > 0)
-            .unwrap_or(SLICE_LEN);
+        let mut slice_len = tuning.slice_len.filter(|&l| l > 0).unwrap_or(SLICE_LEN);
         while slice_len > 8 && n_windows * m.div_ceil(slice_len) < SEG_TARGET_THREADS {
             slice_len /= 2;
         }
         let slices = m.div_ceil(slice_len).max(1);
         let reduce_len = reduce_len(
             n_windows * n_buckets,
-            reduce_threads().unwrap_or(REDUCE_TARGET_THREADS),
+            tuning.reduce_threads.unwrap_or(REDUCE_TARGET_THREADS),
         );
         let reduce_groups = n_buckets.div_ceil(SIMD * reduce_len);
         Self {
@@ -222,6 +245,7 @@ impl Plan {
             reduce_len,
             reduce_groups,
             dummy_rows: 0,
+            tuning,
         }
     }
 
@@ -235,7 +259,7 @@ impl Plan {
         if self.dummy_rows > 0 {
             return self;
         }
-        if reduce_threads().is_none() {
+        if self.tuning.reduce_threads.is_none() {
             self.reduce_len = reduce_len(accs * self.n_windows * self.n_buckets, REDUCE_LANES);
             self.reduce_groups = self.n_buckets.div_ceil(SIMD * self.reduce_len);
         }
@@ -257,7 +281,7 @@ impl Plan {
             Group::G1 => self.reduce_len,
             Group::G2 => reduce_len(
                 self.n_windows * self.n_buckets,
-                reduce_threads().unwrap_or(REDUCE_TARGET_THREADS),
+                self.tuning.reduce_threads.unwrap_or(REDUCE_TARGET_THREADS),
             ),
         }
     }
@@ -341,13 +365,6 @@ impl Plan {
     }
 }
 
-/// `G16_BLS_METAL_REDUCE_THREADS`, the reduction's thread target for every plan.
-fn reduce_threads() -> Option<usize> {
-    std::env::var("G16_BLS_METAL_REDUCE_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-}
-
 /// Buckets a lane of a reduction over `rows` bucket rows takes: the least power of two, 64
 /// at most, that leaves under twice `target` lanes.
 fn reduce_len(rows: usize, target: usize) -> usize {
@@ -423,9 +440,9 @@ fn dispatches(plan: &Plan, group: Group, weight: usize, threads: usize) -> (usiz
     if threads * len <= fit {
         return (threads.max(1), len);
     }
-    let cut = std::env::var("G16_BLS_METAL_CUT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+    let cut = plan
+        .tuning
+        .cut
         .filter(|&l| l > 0)
         .unwrap_or((fit / threads).clamp(CUT_MIN, CUT_MAX))
         .min(len);
@@ -1574,6 +1591,47 @@ mod tests {
             );
         }
         assert_eq!(NO_ROW, u32::MAX);
+    }
+
+    /// The planner reads no environment: a plan follows the overrides it is handed, an
+    /// override it refuses is none, and the reduction lanes of [`Plan::over`] and of a G2
+    /// accumulation follow the reduction's override too.
+    #[test]
+    fn plans_follow_the_tuning_they_are_given() {
+        let none = MsmTuning::default();
+        let base = Plan::with(none, 1 << 14, 0, 255);
+        let c = Plan::with(MsmTuning { c: Some(7), ..none }, 1 << 14, 0, 255);
+        assert_eq!((c.c, c.n_buckets), (7, 64));
+        for bad in [0, 1, MAX_WINDOW + 1] {
+            let p = Plan::with(
+                MsmTuning {
+                    c: Some(bad),
+                    ..none
+                },
+                1 << 14,
+                0,
+                255,
+            );
+            assert_eq!(p.c, base.c);
+        }
+        let l = Plan::with(
+            MsmTuning {
+                slice_len: Some(0),
+                ..none
+            },
+            1 << 14,
+            0,
+            255,
+        );
+        assert_eq!(l.slice_len, base.slice_len);
+        let r = MsmTuning {
+            reduce_threads: Some(1),
+            ..none
+        };
+        let p = Plan::with(r, 1 << 14, 0, 255).over(3);
+        assert_eq!(p.reduce_len, 64);
+        assert_eq!(p.reduce_len_for(Group::G2), 64);
+        assert_eq!(Plan::constant_with(none, 300).dummy_rows, DUMMY_ROWS);
     }
 
     /// An accumulation cut in time against the CPU's sums, in both groups and over XYZZ

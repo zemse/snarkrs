@@ -53,6 +53,13 @@ pub mod msm;
 #[cfg(feature = "cuda")]
 pub mod stages;
 
+/// `var` parsed as a `T`, or `None` when it is unset or does not parse: the reader of the
+/// measurement knobs that fall back to their default on a typo rather than fail a proof.
+#[cfg(feature = "cuda")]
+pub(crate) fn env_parse<T: std::str::FromStr>(var: &str) -> Option<T> {
+    std::env::var(var).ok().and_then(|v| v.parse().ok())
+}
+
 #[cfg(feature = "cuda")]
 pub use backend::{CudaBackend, CudaCircuit, PrepareCost, MSM_CHUNK};
 #[cfg(feature = "cuda")]

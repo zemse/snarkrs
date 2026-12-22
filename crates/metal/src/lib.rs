@@ -65,6 +65,14 @@ pub mod stages;
 
 #[cfg(target_os = "macos")]
 pub use backend::{LoadError, MetalBackend, MetalCircuit, PrepareCost};
+
+/// `var` parsed as a `T`, or `None` when it is unset or does not parse. The one reader of
+/// this crate's numeric knobs, which fall back to their measured default on a typo rather
+/// than fail a proof.
+#[cfg(target_os = "macos")]
+pub(crate) fn env_parse<T: std::str::FromStr>(var: &str) -> Option<T> {
+    std::env::var(var).ok().and_then(|v| v.parse().ok())
+}
 /// The per-thread fault injector behind every submission, for a test in another crate
 /// that fails, cuts or corrupts a chosen one. Only with the `fault-inject` feature, which
 /// no default build or shipping binary enables.

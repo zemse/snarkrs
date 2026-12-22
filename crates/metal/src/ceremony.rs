@@ -29,6 +29,7 @@ use snarkrs_msm::{AccelError, GroupFft, KeyScale, MsmBackend, Products};
 
 use crate::check::{self, CurveField, Reduced};
 use crate::enc::{dispatch_1d, read_back, set_params};
+use crate::env_parse;
 use crate::fft::{FftKernels, ProductKernels};
 use crate::kernels::{CEREMONY_MSL, FR_MSL, MSM_MSL, SEAL_MSL};
 use crate::layout::{
@@ -259,8 +260,8 @@ impl MetalGroupFft {
         Self {
             fft,
             cpu_rate: [
-                env_usize("G16_METAL_FFT_CPU_RATE_G1", FFT_CPU_RATE[0]),
-                env_usize("G16_METAL_FFT_CPU_RATE_G2", FFT_CPU_RATE[1]),
+                env_parse::<usize>("G16_METAL_FFT_CPU_RATE_G1").unwrap_or(FFT_CPU_RATE[0]),
+                env_parse::<usize>("G16_METAL_FFT_CPU_RATE_G2").unwrap_or(FFT_CPU_RATE[1]),
             ],
         }
     }
@@ -405,10 +406,11 @@ impl MetalKeyScale {
     fn from_kernels(kernels: CeremonyKernels) -> Self {
         Self {
             kernels,
-            min_points: env_usize("G16_METAL_KEY_MIN", KEY_MIN_POINTS),
-            whole: env_usize("G16_METAL_KEY_WHOLE", 0) != 0,
+            min_points: env_parse::<usize>("G16_METAL_KEY_MIN").unwrap_or(KEY_MIN_POINTS),
+            whole: env_parse::<usize>("G16_METAL_KEY_WHOLE").unwrap_or(0) != 0,
             host: OnceLock::new(),
-            secret_min_points: env_usize("G16_METAL_SECRET_MIN", secret::MIN_POINTS),
+            secret_min_points: env_parse::<usize>("G16_METAL_SECRET_MIN")
+                .unwrap_or(secret::MIN_POINTS),
             secret_cpu_share: None,
         }
     }
@@ -1432,15 +1434,6 @@ pub(crate) fn env_window(var: &str, default: u32) -> u32 {
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|c| CER_WINDOWS.contains(c))
-        .unwrap_or(default)
-}
-
-/// `G16_METAL_KEY_MIN` overrides the apply-key crossover, for the same sweep and on the
-/// same terms as [`env_window`].
-fn env_usize(var: &str, default: usize) -> usize {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default)
 }
 

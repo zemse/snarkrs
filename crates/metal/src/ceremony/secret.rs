@@ -145,12 +145,16 @@ pub(crate) trait SecGroup: RawCurve + SWCurveConfig<ScalarField = Fr> {
 
 /// [`SecGroup::BUFFER_THREADS`], or its environment override.
 fn buffer_threads<G: SecGroup>() -> usize {
-    env_usize(G::BUFFER_THREADS_VAR, G::BUFFER_THREADS).max(1)
+    env_parse::<usize>(G::BUFFER_THREADS_VAR)
+        .unwrap_or(G::BUFFER_THREADS)
+        .max(1)
 }
 
 /// [`SecGroup::SECRET_PHASES`], or its environment override.
 fn phases<G: SecGroup>() -> usize {
-    env_usize(G::SECRET_PHASES_VAR, G::SECRET_PHASES).max(1)
+    env_parse::<usize>(G::SECRET_PHASES_VAR)
+        .unwrap_or(G::SECRET_PHASES)
+        .max(1)
 }
 
 impl SecGroup for g1::Config {
@@ -644,7 +648,9 @@ impl CeremonyKernels {
         let piece = per * PIECE_BUFFERS;
         let cap = piece.min(slab.len());
         let threads = rayon::current_num_threads();
-        let workers = env_usize("G16_METAL_SECRET_WORKERS", WORKERS).max(1);
+        let workers = env_parse::<usize>("G16_METAL_SECRET_WORKERS")
+            .unwrap_or(WORKERS)
+            .max(1);
         let queue = Mutex::new(Queue::new(
             slab,
             share,
@@ -1290,7 +1296,7 @@ mod tests {
     #[ignore]
     fn secret_throughput() {
         let Some(e) = engine() else { return };
-        let log = env_usize("G16_METAL_SECRET_BENCH_LOG", 17);
+        let log = env_parse::<usize>("G16_METAL_SECRET_BENCH_LOG").unwrap_or(17);
         fn run<P: SecGroup>(e: &CeremonyKernels, n: usize)
         where
             Projective<P>: PrimeGroup<ScalarField = Fr>,
@@ -1329,7 +1335,7 @@ mod tests {
     #[ignore]
     fn secret_buffer_sizes() {
         let Some(e) = engine() else { return };
-        let log = env_usize("G16_METAL_SECRET_BENCH_LOG", 17);
+        let log = env_parse::<usize>("G16_METAL_SECRET_BENCH_LOG").unwrap_or(17);
         fn run<P: SecGroup>(e: &CeremonyKernels, log: usize)
         where
             Projective<P>: PrimeGroup<ScalarField = Fr>,

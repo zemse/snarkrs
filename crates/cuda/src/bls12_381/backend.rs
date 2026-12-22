@@ -57,7 +57,7 @@ use super::ceremony::FftFns;
 use super::msm::{
     alloc, alloc_zeros, combine, combine_ones, launch_ones, launch_plan, launch_presum,
     ones_groups, projective, projective_g2, read_partials, read_points, upload_g1, upload_g2,
-    AccSet, Bases, Group, Groups, MsmFns, Plan, PlanScratch, Points,
+    AccSet, Bases, Group, Groups, MsmFns, MsmTuning, Plan, PlanScratch, Points,
 };
 use super::stages::{upload, wipe, StageFns, StagesResident};
 use super::{bad, dptr, drv, NAME};
@@ -78,9 +78,18 @@ pub(crate) struct Gpu {
     /// the device.
     secret: OnceLock<Result<SecretFns, String>>,
     compile_us: u64,
+    /// The planner's overrides, read when the backend is built.
+    tuning: MsmTuning,
+    /// `G16_BLS_CUDA_GROUP`, read when the backend is built.
+    group: Option<String>,
 }
 
 impl Gpu {
+    /// The MSM planner's overrides, read when the backend was built.
+    pub(crate) fn tuning(&self) -> MsmTuning {
+        self.tuning
+    }
+
     pub(crate) fn stream(&self) -> &Arc<CudaStream> {
         self.cuda.stream()
     }
@@ -196,6 +205,8 @@ impl BlsCudaBackend {
             _module: module,
             cuda,
             compile_us,
+            tuning: super::msm::tuning_from_env(),
+            group: std::env::var("G16_BLS_CUDA_GROUP").ok(),
         };
         Ok(Self {
             gpu: Arc::new(gpu),
@@ -614,7 +625,7 @@ impl BlsCudaCircuit {
         let forced = match self.grouping.load(Ordering::Relaxed) {
             1 => Some("0".to_string()),
             2 => Some("1".to_string()),
-            _ => std::env::var("G16_BLS_CUDA_GROUP").ok(),
+            _ => self.gpu.group.clone(),
         };
         if c.general == 0 || forced.as_deref() == Some("0") {
             return Ok(None);
@@ -710,7 +721,7 @@ impl BlsCudaCircuit {
                     if n == 0 {
                         return Ok(None);
                     }
-                    let p = Plan::constant(n);
+                    let p = Plan::constant_with(self.gpu.tuning, n);
                     Ok(Some((p, PlanScratch::new(s, &p, &[set])?)))
                 };
                 Mode::Constant {
@@ -724,7 +735,7 @@ impl BlsCudaCircuit {
             }
             _ if c.general == 0 => Mode::None,
             Some(g) => {
-                let plan = Plan::new(g.groups, 0, c.bits);
+                let plan = Plan::with(self.gpu.tuning, g.groups, 0, c.bits);
                 let mut sets = vec![(Group::G1, 3)];
                 if gpu_g2 && gen_g2 < c.general {
                     sets.push((Group::G2, 1));
@@ -746,7 +757,7 @@ impl BlsCudaCircuit {
                     if n == 0 {
                         return Ok(None);
                     }
-                    let p = Plan::new(0, n, bits);
+                    let p = Plan::with(self.gpu.tuning, 0, n, bits);
                     Ok(Some((p, PlanScratch::new(s, &p, &[set])?)))
                 };
                 Mode::Plain {
@@ -983,8 +994,8 @@ impl BlsCudaCircuit {
     /// The H plan, dense over the H query, and its scratch.
     fn h_plan(&self) -> Result<(Plan, PlanScratch), ProveError> {
         let plan = match self.work {
-            Work::Constant => Plan::constant(self.h_len()),
-            Work::Variable => Plan::new(self.h_len(), 0, 255),
+            Work::Constant => Plan::constant_with(self.gpu.tuning, self.h_len()),
+            Work::Variable => Plan::with(self.gpu.tuning, self.h_len(), 0, 255),
         };
         if std::env::var_os("G16_BLS_CUDA_PROFILE").is_some() {
             eprintln!("[bls-cuda] h {plan:?}");

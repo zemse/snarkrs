@@ -50,8 +50,8 @@ use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work}
 
 use super::msm::{
     combine, combine_ones, encode_ones, encode_plan, encode_presum, normalize_g1, ones_groups,
-    projective, projective_g2, upload_g1, upload_g2, AccSet, Bases, Group, Groups, MsmPipes, Plan,
-    PlanScratch, Points, Pool, Submit, Words,
+    projective, projective_g2, upload_g1, upload_g2, AccSet, Bases, Group, Groups, MsmPipes,
+    MsmTuning, Plan, PlanScratch, Points, Pool, Submit, Words,
 };
 use super::stages::{fr_buffer, StagePipes, StagesResident};
 use super::{bad, NAME};
@@ -66,6 +66,13 @@ pub(crate) struct Gpu {
     stages: StagePipes,
     msm: MsmPipes,
     pool: Pool,
+    /// The planner's overrides, read when the backend is built.
+    tuning: MsmTuning,
+    /// `G16_BLS_METAL_GROUP`, read when the backend is built: `0` never groups the witness,
+    /// `1` always does, anything else lets [`BlsMetalCircuit`] weigh it.
+    group: Option<String>,
+    /// `G16_BLS_METAL_PRESUM=xyzz`, read when the backend is built.
+    presum_xyzz: bool,
 }
 
 /// The BLS12-381 Metal backend. Construction compiles the kernels (the emitted prelude
@@ -128,6 +135,9 @@ impl BlsMetalBackend {
             stages: StagePipes::new(&device, &library)?,
             msm: MsmPipes::new(&device, &library, g2)?,
             pool: Pool::new(device.clone()),
+            tuning: super::msm::tuning_from_env(),
+            group: std::env::var("G16_BLS_METAL_GROUP").ok(),
+            presum_xyzz: std::env::var("G16_BLS_METAL_PRESUM").as_deref() == Ok("xyzz"),
             device,
         };
         Ok(Self {
@@ -555,14 +565,15 @@ impl BlsMetalCircuit {
         let gen_g2 = gen.partition_point(|&i| (i as usize) < split);
         let ones_g2 = ones.partition_point(|&i| (i as usize) < split);
         let pool = &self.gpu.pool;
-        let forced = std::env::var("G16_BLS_METAL_GROUP").ok();
+        let forced = &self.gpu.group;
+        let tuning = self.gpu.tuning;
         let mode = if self.constant() {
             let n_priv = nv - self.pk.n_public - 1;
             let take = |n: usize, set: (Group, usize)| -> Result<_, ProveError> {
                 if n == 0 {
                     return Ok(None);
                 }
-                let p = Plan::constant(n);
+                let p = Plan::constant_with(tuning, n);
                 Ok(Some((p, PlanScratch::take(pool, &p, &[set])?)))
             };
             Mode::Constant {
@@ -589,7 +600,7 @@ impl BlsMetalCircuit {
             });
             match grouped {
                 Some(groups) => {
-                    let plan = Plan::new(groups, 0, c.bits).over(3);
+                    let plan = Plan::with(tuning, groups, 0, c.bits).over(3);
                     let mut sets = vec![(Group::G1, 3)];
                     if gpu_g2 && gen_g2 < c.general {
                         sets.push((Group::G2, 1));
@@ -598,7 +609,7 @@ impl BlsMetalCircuit {
                     let agg = pool.take(3 * groups * Group::G1.xyzz())?;
                     // `G16_BLS_METAL_PRESUM=xyzz` leaves the pre-sums as the device wrote
                     // them, and the accumulation over them full additions ahead of H.
-                    let aff = (std::env::var("G16_BLS_METAL_PRESUM").as_deref() != Ok("xyzz"))
+                    let aff = (!self.gpu.presum_xyzz)
                         .then(|| pool.take(3 * groups * core::mem::size_of::<PackedG1Affine>()))
                         .transpose()?;
                     let agg_g2 = (sets.len() == 2)
@@ -620,8 +631,8 @@ impl BlsMetalCircuit {
                                 return Ok(None);
                             }
                             let p = match set.0 {
-                                Group::G1 => Plan::new(0, n, bits).over(set.1),
-                                Group::G2 => Plan::new(0, n, bits),
+                                Group::G1 => Plan::with(tuning, 0, n, bits).over(set.1),
+                                Group::G2 => Plan::with(tuning, 0, n, bits),
                             };
                             Ok(Some((p, PlanScratch::take(pool, &p, &[set])?)))
                         };
@@ -977,8 +988,8 @@ impl BlsMetalCircuit {
     /// The H plan, dense over the H query.
     fn h_plan(&self) -> Result<(Plan, PlanScratch), ProveError> {
         let plan = match self.work {
-            Work::Constant => Plan::constant(self.h_len()),
-            Work::Variable => Plan::new(self.h_len(), 0, 255).over(1),
+            Work::Constant => Plan::constant_with(self.gpu.tuning, self.h_len()),
+            Work::Variable => Plan::with(self.gpu.tuning, self.h_len(), 0, 255).over(1),
         };
         if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
             eprintln!("[bls-metal] h {plan:?}");

@@ -125,8 +125,9 @@ pub fn pt_bytes(g: Group) -> u64 {
     2 * aff_bytes(g)
 }
 
-fn env_u32(name: &str) -> Option<u32> {
-    std::env::var(name).ok().and_then(|v| v.parse().ok())
+/// `var` parsed as a `T`, or `None` when it is unset or does not parse.
+fn env_parse<T: std::str::FromStr>(var: &str) -> Option<T> {
+    std::env::var(var).ok().and_then(|v| v.parse().ok())
 }
 
 /// Target threads for `seg0`: the slice length is the entries over this, at least
@@ -348,7 +349,9 @@ pub struct Seg {
 
 impl Seg {
     pub fn new(e: u32) -> Self {
-        let t0 = env_u32("G16_BLS_SEG_THREADS").unwrap_or(SEG_THREADS).max(1);
+        let t0 = env_parse::<u32>("G16_BLS_SEG_THREADS")
+            .unwrap_or(SEG_THREADS)
+            .max(1);
         let lp = lp();
         let l0 = e.div_ceil(t0).max(L0_MIN);
         let slices0 = e.div_ceil(l0).max(1);
@@ -480,7 +483,7 @@ impl Plan {
             Group::G1 => C_MAX_G1,
             Group::G2 => C_MAX_G2,
         };
-        let forced = env_u32("G16_BLS_C");
+        let forced = env_parse::<u32>("G16_BLS_C");
         let mut best: Option<(f64, u32, u64)> = None;
         for c in C_MIN..=max_c {
             if forced.is_some_and(|f| f != c) {
@@ -519,7 +522,9 @@ impl Plan {
         let nw = windows(c);
         let nb = 1u32 << (c - 1);
         let lp = lp();
-        let red = env_u32("G16_BLS_RED_THREADS").unwrap_or(RED_THREADS).max(1);
+        let red = env_parse::<u32>("G16_BLS_RED_THREADS")
+            .unwrap_or(RED_THREADS)
+            .max(1);
         let Seg {
             l0,
             slices0,
@@ -566,7 +571,7 @@ impl BaseSet {
         let l = device.granted_limits();
         let limit = l.max_storage_buffer_binding_size.min(l.max_buffer_size);
         let cap = (limit / aff_bytes(g)) as usize;
-        match env_u32("G16_BLS_CHUNK") {
+        match env_parse::<u32>("G16_BLS_CHUNK") {
             Some(c) if c > 0 => cap.min(c as usize),
             _ => cap,
         }
@@ -1125,7 +1130,7 @@ fn batches<'m>(
 
 /// Slots one `segp` thread folds: [`LP`], or `G16_BLS_SEGP_LEN`.
 fn lp() -> u32 {
-    env_u32("G16_BLS_SEGP_LEN").unwrap_or(LP).max(3)
+    env_parse::<u32>("G16_BLS_SEGP_LEN").unwrap_or(LP).max(3)
 }
 
 fn fq(w: &[u32]) -> PackedFq {

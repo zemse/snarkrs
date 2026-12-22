@@ -65,7 +65,9 @@ const BUFFER_THREADS: usize = 1 << 13;
 
 /// [`BUFFER_THREADS`], or its environment override.
 fn buffer_threads() -> usize {
-    env_usize("G16_BLS_CER_SECRET_THREADS", BUFFER_THREADS).max(1)
+    env_parse::<usize>("G16_BLS_CER_SECRET_THREADS")
+        .unwrap_or(BUFFER_THREADS)
+        .max(1)
 }
 
 /// Command buffers a piece of the device's is, [`BUFFER_THREADS`] threads each: what a worker
@@ -143,7 +145,9 @@ pub(crate) trait SecGroup: CerGroup {
 
 /// [`SecGroup::SECRET_PHASES`], or its environment override.
 fn phases<G: SecGroup>() -> usize {
-    env_usize(G::SECRET_PHASES_VAR, G::SECRET_PHASES).max(1)
+    env_parse::<usize>(G::SECRET_PHASES_VAR)
+        .unwrap_or(G::SECRET_PHASES)
+        .max(1)
 }
 
 impl SecGroup for g1::Config {
@@ -625,7 +629,9 @@ impl BlsMetalCeremony {
         let piece = per * (PIECE_BUFFERS / spans.len()).max(1);
         let cap = piece.min(slab.len());
         let threads = rayon::current_num_threads();
-        let workers = env_usize("G16_BLS_METAL_SECRET_WORKERS", WORKERS).max(1);
+        let workers = env_parse::<usize>("G16_BLS_METAL_SECRET_WORKERS")
+            .unwrap_or(WORKERS)
+            .max(1);
         let queue = Mutex::new(Queue::<G>::new(
             slab,
             share,
@@ -1219,7 +1225,7 @@ mod tests {
     #[ignore]
     fn secret_throughput() {
         let Some(e) = engine() else { return };
-        let log = env_usize("G16_BLS_CER_BENCH_LOG", 17);
+        let log = env_parse::<usize>("G16_BLS_CER_BENCH_LOG").unwrap_or(17);
         fn run<P: SecGroup>(e: &BlsMetalCeremony, n: usize)
         where
             Projective<P>: PrimeGroup<ScalarField = Fr>,
@@ -1273,7 +1279,7 @@ mod tests {
     #[ignore]
     fn secret_buffer_sizes() {
         let Some(e) = engine() else { return };
-        let log = env_usize("G16_BLS_CER_BENCH_LOG", 17);
+        let log = env_parse::<usize>("G16_BLS_CER_BENCH_LOG").unwrap_or(17);
         fn run<P: SecGroup>(e: &BlsMetalCeremony, log: usize)
         where
             Projective<P>: PrimeGroup<ScalarField = Fr>,

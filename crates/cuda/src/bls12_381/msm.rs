@@ -116,6 +116,23 @@ unsafe impl DeviceRepr for FoldParams {}
 /// are at `8 * point` and its entry carries `point << 1`, both in `u32`.
 pub(crate) const MAX_POINTS: usize = 1 << 29;
 
+pub use snarkrs_msm::bls12_381::device::MsmTuning;
+
+/// The planner's overrides as the environment gives them: `G16_BLS_CUDA_C` the window,
+/// `G16_BLS_CUDA_L` the slice length, `G16_BLS_CUDA_SEG_THREADS` the accumulation's thread
+/// target and `G16_BLS_CUDA_REDUCE_THREADS` the reduction's lane target. A backend reads
+/// them once, when it is built.
+pub fn tuning_from_env() -> MsmTuning {
+    let env = |k: &str| crate::env_parse::<usize>(k);
+    MsmTuning {
+        c: env("G16_BLS_CUDA_C").map(|c| c as u32),
+        slice_len: env("G16_BLS_CUDA_L"),
+        seg_threads: env("G16_BLS_CUDA_SEG_THREADS"),
+        reduce_threads: env("G16_BLS_CUDA_REDUCE_THREADS"),
+        cut: None,
+    }
+}
+
 /// The shape of one Pippenger: its point set, window and launch geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -140,22 +157,28 @@ impl Plan {
     /// tree of `bls_msm_fold_*` ([`Self::fold_levels`]) and the reduce
     /// `bls_msm_reduce_constant_*`, all on the complete formulas.
     pub fn constant(n: usize) -> Self {
+        Self::constant_with(tuning_from_env(), n)
+    }
+
+    /// [`Self::constant`] with the overrides a backend read when it was built.
+    pub fn constant_with(tuning: MsmTuning, n: usize) -> Self {
         Self {
             dummy_rows: DUMMY_ROWS,
-            ..Self::new(n, 0, 255)
+            ..Self::with(tuning, n, 0, 255)
         }
     }
 
-    /// `dense + n_idx` points whose scalars are below `2^bits`. `G16_BLS_CUDA_C` forces the
-    /// window, `G16_BLS_CUDA_L` the slice length, `G16_BLS_CUDA_REDUCE_THREADS` the
-    /// reduction's lane target.
+    /// `dense + n_idx` points whose scalars are below `2^bits`, with the overrides the
+    /// environment gives now ([`tuning_from_env`]).
     pub fn new(dense: usize, n_idx: usize, bits: u32) -> Self {
+        Self::with(tuning_from_env(), dense, n_idx, bits)
+    }
+
+    /// [`Self::new`] with the overrides a backend read when it was built.
+    pub fn with(tuning: MsmTuning, dense: usize, n_idx: usize, bits: u32) -> Self {
         let m = dense + n_idx;
         let need = bits as usize + 1;
-        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
-        let forced = env("G16_BLS_CUDA_C")
-            .map(|c| c as u32)
-            .filter(|c| (2..=MAX_WINDOW).contains(c));
+        let forced = tuning.c.filter(|c| (2..=MAX_WINDOW).contains(c));
         let c = forced.unwrap_or_else(|| {
             (2..=MAX_WINDOW)
                 .min_by_key(|&c| {
@@ -166,16 +189,14 @@ impl Plan {
         });
         let n_windows = need.div_ceil(c as usize);
         let n_buckets = 1usize << (c - 1);
-        let mut slice_len = env("G16_BLS_CUDA_L")
-            .filter(|&l| l > 0)
-            .unwrap_or(SLICE_LEN);
-        let seg_target = env("G16_BLS_CUDA_SEG_THREADS").unwrap_or(SEG_TARGET_THREADS);
+        let mut slice_len = tuning.slice_len.filter(|&l| l > 0).unwrap_or(SLICE_LEN);
+        let seg_target = tuning.seg_threads.unwrap_or(SEG_TARGET_THREADS);
         while slice_len > 8 && n_windows * m.div_ceil(slice_len) < seg_target {
             slice_len /= 2;
         }
         let slices = m.div_ceil(slice_len).max(1);
         let mut reduce_len = 1;
-        let reduce_target = env("G16_BLS_CUDA_REDUCE_THREADS").unwrap_or(REDUCE_TARGET_THREADS);
+        let reduce_target = tuning.reduce_threads.unwrap_or(REDUCE_TARGET_THREADS);
         while reduce_len < 64 && n_windows * n_buckets / (2 * reduce_len) >= reduce_target {
             reduce_len *= 2;
         }

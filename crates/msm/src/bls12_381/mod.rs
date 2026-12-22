@@ -23,6 +23,7 @@
 
 pub mod accel;
 pub mod batch;
+pub mod device;
 pub mod glv;
 mod grouped;
 #[cfg(target_arch = "x86_64")]
