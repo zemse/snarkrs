@@ -32,6 +32,9 @@
 use super::{Fq, Fq2, Fr};
 use ark_ff::{BigInt, Field};
 
+use crate::mont::MontField;
+use crate::raw::RawField;
+
 /// BLS12-381 base field modulus, little-endian u64 limbs.
 pub const FQ_MOD: [u64; 6] = [
     0xb9feffffffffaaab,
@@ -229,7 +232,9 @@ pub mod portable {
 // over `RawFq2`.
 // ---------------------------------------------------------------------------
 
-/// A BLS12-381 base field (`Fq` or `Fq2`) on raw limbs.
+/// A BLS12-381 base field (`Fq` or `Fq2`) on raw limbs: [`MontField`] with its norm in
+/// this `Fq`, under its old name and with its old methods, kept for a release. Every
+/// method forwards to [`MontField`]'s.
 pub trait BlsField: Copy + PartialEq + Send + Sync + core::fmt::Debug + 'static {
     const ZERO: Self;
     /// The Montgomery representative of 1.
@@ -259,6 +264,64 @@ pub trait BlsField: Copy + PartialEq + Send + Sync + core::fmt::Debug + 'static 
     fn norm(self) -> RawFq;
     /// `1 / x` from `1 / norm(x)`: `n` itself on `Fq`, `conj(x) n` on `Fq2`.
     fn inv_from_norm(self, n: RawFq) -> Self;
+}
+
+impl<T: MontField<Norm = RawFq>> BlsField for T {
+    const ZERO: Self = <T as RawField>::ZERO;
+    const ONE: Self = <T as RawField>::ONE;
+    type Ark = <T as MontField>::Ark;
+    #[inline(always)]
+    fn from_ark(x: &Self::Ark) -> Self {
+        MontField::from_ark(x)
+    }
+    #[inline(always)]
+    fn to_ark(self) -> Self::Ark {
+        MontField::to_ark(self)
+    }
+    #[inline(always)]
+    fn is_zero(&self) -> bool {
+        RawField::is_zero(self)
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        RawField::add(self, o)
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        RawField::sub(self, o)
+    }
+    #[inline(always)]
+    fn neg(self) -> Self {
+        RawField::neg(self)
+    }
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        RawField::mul(self, o)
+    }
+    #[inline(always)]
+    fn sqr(self) -> Self {
+        RawField::sqr(self)
+    }
+    #[inline(always)]
+    fn double(self) -> Self {
+        RawField::double(self)
+    }
+    #[inline(always)]
+    fn inv_ct(self) -> Self {
+        MontField::inv_ct(self)
+    }
+    #[inline(always)]
+    fn inv_vartime(self) -> Self {
+        MontField::inv_vartime(self)
+    }
+    #[inline(always)]
+    fn norm(self) -> RawFq {
+        MontField::norm(self)
+    }
+    #[inline(always)]
+    fn inv_from_norm(self, n: RawFq) -> Self {
+        MontField::inv_from_norm(self, n)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -364,18 +427,9 @@ impl RawFq {
     }
 }
 
-impl BlsField for RawFq {
+impl RawField for RawFq {
     const ZERO: Self = RawFq::ZERO;
     const ONE: Self = RawFq::ONE;
-    type Ark = Fq;
-    #[inline(always)]
-    fn from_ark(x: &Fq) -> Self {
-        RawFq::from_fq(x)
-    }
-    #[inline(always)]
-    fn to_ark(self) -> Fq {
-        self.to_fq()
-    }
     #[inline(always)]
     fn is_zero(&self) -> bool {
         RawFq::is_zero(self)
@@ -404,21 +458,10 @@ impl BlsField for RawFq {
     fn double(self) -> Self {
         RawFq::double(self)
     }
-    fn inv_ct(self) -> Self {
-        RawFq::inv_ct(self)
-    }
-    fn inv_vartime(self) -> Self {
-        RawFq::inv_vartime(self).unwrap_or(RawFq::ZERO)
-    }
-    #[inline(always)]
-    fn norm(self) -> RawFq {
-        self
-    }
-    #[inline(always)]
-    fn inv_from_norm(self, n: RawFq) -> Self {
-        n
-    }
 }
+
+crate::mont::base_field!(RawFq, Fq, |x: RawFq| RawFq::inv_vartime(x)
+    .unwrap_or(RawFq::ZERO));
 
 // ---------------------------------------------------------------------------
 // RawFq2 = Fq[u] / (u^2 + 1)
@@ -566,18 +609,9 @@ impl RawFq2 {
     }
 }
 
-impl BlsField for RawFq2 {
+impl RawField for RawFq2 {
     const ZERO: Self = RawFq2::ZERO;
     const ONE: Self = RawFq2::ONE;
-    type Ark = Fq2;
-    #[inline(always)]
-    fn from_ark(x: &Fq2) -> Self {
-        RawFq2::from_fq2(x)
-    }
-    #[inline(always)]
-    fn to_ark(self) -> Fq2 {
-        self.to_fq2()
-    }
     #[inline(always)]
     fn is_zero(&self) -> bool {
         RawFq2::is_zero(self)
@@ -606,21 +640,10 @@ impl BlsField for RawFq2 {
     fn double(self) -> Self {
         RawFq2::double(self)
     }
-    fn inv_ct(self) -> Self {
-        RawFq2::inv_ct(self)
-    }
-    fn inv_vartime(self) -> Self {
-        RawFq2::inv_vartime(self).unwrap_or(RawFq2::ZERO)
-    }
-    #[inline(always)]
-    fn norm(self) -> RawFq {
-        RawFq2::norm(self)
-    }
-    #[inline(always)]
-    fn inv_from_norm(self, n: RawFq) -> Self {
-        self.inv_with(n)
-    }
 }
+
+crate::mont::quadratic_field!(RawFq2, RawFq, Fq2, |x: RawFq2| RawFq2::inv_vartime(x)
+    .unwrap_or(RawFq2::ZERO));
 
 // ---------------------------------------------------------------------------
 // RawFr

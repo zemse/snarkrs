@@ -46,9 +46,9 @@ crates/msm/src/glv/secret.rs:562-574 | public | rounds, parts and ladders by pos
 crates/msm/src/glv/secret.rs:575 | position | the even correction: the part's sign as a mask
 crates/msm/src/glv/secret.rs:576-588 | public | rounds, parts and ladders by position; the even closure's bounds check on j
 crates/msm/src/glv/batch.rs:584-620 | public | invert_pairs_by: the count and its parity
-crates/msm/src/glv.rs:186-212 | public | lane hooks: forwards to the lane ladders
-crates/msm/src/glv.rs:217-344 | public | field hooks: which endomorphism, by part
-crates/msm/src/glv.rs:435-492 | position | decompose_limbs, decompose4_limbs, mul_shift_round: fixed loops, the basis signs
+crates/msm/src/glv.rs:188-214 | public | lane hooks: forwards to the lane ladders
+crates/msm/src/glv.rs:219-341 | public | field hooks: which endomorphism, by part
+crates/msm/src/glv.rs:432-489 | position | decompose_limbs, decompose4_limbs, mul_shift_round: fixed loops, the basis signs
 crates/field/src/raw.rs:423-455 | documented | RawFq::inv_vartime and is_zero: variable time, on the table's public denominators
 crates/field/src/raw.rs:584 | documented | RawFq2::is_zero of a denominator: the flagged ladder
 crates/field/src/raw/inv.rs:80-260 | public | inv_mod, variable time: reached with the table's public denominators only
@@ -99,10 +99,10 @@ crates/msm/src/bls12_381/batch/secret.rs:530 | scan | a round's lookup call: a b
 crates/msm/src/bls12_381/batch/secret.rs:531-553 | public | rounds, parts and ladders by position; the even closure's bounds check on j
 crates/msm/src/bls12_381/batch.rs:150-180 | public | ifma_secret: whether the CPU has AVX-512 IFMA
 crates/msm/src/bls12_381/batch.rs:700-803 | public | add_with, dbl_with, invert_pairs_by: the count and its parity
-crates/field/src/bls12_381/raw.rs:294-325 | documented | RawFq::inv_ct tests nothing; inv_vartime's test for zero is on the table's public denominators, and the deprecated inv's is never taken on a product of nonzero norms
-crates/field/src/bls12_381/raw.rs:326 | documented | RawFq::is_zero of a denominator: the flagged ladder; of Z in normalize: the published identity
-crates/field/src/bls12_381/raw.rs:428 | documented | RawFq2 equality in exact_sum's callers, on results
-crates/field/src/bls12_381/raw.rs:490 | documented | RawFq2::is_zero, c0 then c1: as RawFq::is_zero
+crates/field/src/bls12_381/raw.rs:357-388 | documented | RawFq::inv_ct tests nothing; inv_vartime's test for zero is on the table's public denominators, and the deprecated inv's is never taken on a product of nonzero norms
+crates/field/src/bls12_381/raw.rs:389 | documented | RawFq::is_zero of a denominator: the flagged ladder; of Z in normalize: the published identity
+crates/field/src/bls12_381/raw.rs:471 | documented | RawFq2 equality in exact_sum's callers, on results
+crates/field/src/bls12_381/raw.rs:533 | documented | RawFq2::is_zero, c0 then c1: as RawFq::is_zero
 crates/field/src/bls12_381/raw/inv.rs:1-487 | position | safegcd: limbs by position (its loop counters are `loop`)
 crates/field/src/bls12_381/point.rs:204-229 | public | affine: Some or None, a point at infinity
 
@@ -163,28 +163,31 @@ crates/groth16/src/lib.rs:139-145 | public | BN254's fr_limbs_secret, fr_mul_sec
 crates/groth16/src/lib.rs:166-175 | public | BLS12-381's fr_limbs_secret, fr_mul_secret: one product on the raw limbs each
 crates/groth16/src/prove.rs:367-395 | public | BlinderTerms::new and drop: the fixed arrays, the DIT guard
 crates/groth16/src/prove.rs:443-488 | public | assemble_from_terms: the clock, the fixed arrays, the DIT guard
-crates/groth16/src/ct.rs:192-215 | public | Fe on the raw fields: inv_secret is inv_ct on both curves, with no test of the value
-crates/groth16/src/ct.rs:249-375 | public | Pt: to_affine_by's test for the identity, on a point the proof publishes
-crates/groth16/src/ct.rs:379-395 | position | invert_norms: the prefix and back-substitution loops by position
-crates/groth16/src/ct.rs:405-433 | position | recode: the digits and limbs by position; the top digit's debug_assert, compiled out
-crates/groth16/src/ct.rs:435-445 | public | Pt::table: the odd multiples of the point, from the point alone and by position; copies of a point through memcpy
-crates/groth16/src/ct.rs:446-452 | scan | Pt::lookup: every entry read under a mask; a branch here picks an entry by the digit
-crates/groth16/src/ct.rs:453 | public | Pt::lookup: select is called for every entry, then a fixed copy of a point through memcpy
-crates/groth16/src/ct.rs:454-456 | scan | Pt::lookup: the sign under a mask; a branch here follows the digit
-crates/groth16/src/ct.rs:457 | public | Pt::lookup: the result's fixed copy through memcpy
-crates/groth16/src/ct.rs:458-459 | scan | Pt::lookup: a branch here follows the digit
-crates/groth16/src/ct.rs:466-470 | position | mul_sum: the tables and recoded scalars by position
-crates/groth16/src/ct.rs:471-474 | public | mul_sum: the digit loop's count, the first digit's skipped doublings, copies of a point through memcpy
-crates/groth16/src/ct.rs:475-477 | position | mul_sum: the tables and digits by position
-crates/groth16/src/ct.rs:478 | public | mul_sum: the digit loop's back edge, copies of a point through memcpy
-crates/groth16/src/ct.rs:479-493 | position | mul_sum: the even scalars' fix under a mask, the wipes by position
+crates/groth16/src/ct.rs:60-186 | public | Pt: to_affine_by's test for the identity, on a point the proof publishes
+crates/groth16/src/ct.rs:190-206 | position | invert_norms: the prefix and back-substitution loops by position
+crates/groth16/src/ct.rs:216-244 | position | recode: the digits and limbs by position; the top digit's debug_assert, compiled out
+crates/groth16/src/ct.rs:246-256 | public | Pt::table: the odd multiples of the point, from the point alone and by position; copies of a point through memcpy
+crates/groth16/src/ct.rs:257-263 | scan | Pt::lookup: every entry read under a mask; a branch here picks an entry by the digit
+crates/groth16/src/ct.rs:264 | public | Pt::lookup: select is called for every entry, then a fixed copy of a point through memcpy
+crates/groth16/src/ct.rs:265-267 | scan | Pt::lookup: the sign under a mask; a branch here follows the digit
+crates/groth16/src/ct.rs:268 | public | Pt::lookup: the result's fixed copy through memcpy
+crates/groth16/src/ct.rs:269-270 | scan | Pt::lookup: a branch here follows the digit
+crates/groth16/src/ct.rs:277-281 | position | mul_sum: the tables and recoded scalars by position
+crates/groth16/src/ct.rs:282-285 | public | mul_sum: the digit loop's count, the first digit's skipped doublings, copies of a point through memcpy
+crates/groth16/src/ct.rs:286-288 | position | mul_sum: the tables and digits by position
+crates/groth16/src/ct.rs:289 | public | mul_sum: the digit loop's back edge, copies of a point through memcpy
+crates/groth16/src/ct.rs:290-304 | position | mul_sum: the even scalars' fix under a mask, the wipes by position
 crates/groth16/src/ct.rs:0 | position | no source line: a digit read by its place in the recoded scalar
 
 # Field arithmetic and conversions: limbs and elements by position, no branch
-crates/field/src/bls12_381/raw.rs:279-293 | position | from_fq, to_fq
-crates/field/src/bls12_381/raw.rs:327-427 | position | RawFq arithmetic
-crates/field/src/bls12_381/raw.rs:429-489 | position | RawFq2 conversions and inverse from the norm
-crates/field/src/bls12_381/raw.rs:491-603 | position | RawFq2 arithmetic
+crates/field/src/bls12_381/raw.rs:342-356 | position | from_fq, to_fq
+crates/field/src/bls12_381/raw.rs:390-470 | position | RawFq arithmetic
+crates/field/src/bls12_381/raw.rs:472-532 | position | RawFq2 conversions and inverse from the norm
+crates/field/src/bls12_381/raw.rs:534-637 | position | RawFq2 arithmetic
+crates/field/src/bls12_381/raw.rs:638-647 | position | RawField for RawFq2
+crates/field/src/bls12_381/raw.rs:269-325 | position | BlsField: forwards to MontField
+crates/field/src/mont.rs:43-144 | documented | MontField on the four raw fields: inv_ct tests nothing, as Fe's inv_secret did; inv_vartime's test for zero (BN254's expect, BLS12-381's unwrap_or) is on public denominators only; select, zero_mask and the volatile wipe by position
+crates/field/src/raw.rs:729-732 | documented | MontField's inv_vartime on BN254: the expect on zero, public denominators only
 crates/field/src/raw.rs:303-422 | position | BN254 RawFq conversions and arithmetic
 crates/field/src/raw.rs:456-583 | position | BN254 RawFq2
 crates/msm/src/xyzz.rs:193-210 | position | RawCurve conversions

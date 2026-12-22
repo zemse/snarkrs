@@ -726,6 +726,11 @@ impl RawField for RawFq2 {
     }
 }
 
+crate::mont::base_field!(RawFq, Fq, |x: RawFq| RawFq::inv_vartime(x)
+    .expect("inverse of zero"));
+crate::mont::quadratic_field!(RawFq2, RawFq, Fq2, |x: RawFq2| RawFq2::inv_vartime(x)
+    .expect("inverse of zero"));
+
 // ---------------------------------------------------------------------------
 // RawFr
 // ---------------------------------------------------------------------------

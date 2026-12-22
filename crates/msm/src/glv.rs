@@ -23,6 +23,7 @@
 
 use ark_ec::short_weierstrass::Affine;
 use ark_ff::{MontFp, PrimeField};
+use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::{RawField, RawFq, RawFq2};
 use snarkrs_field::{Fq, Fq2, Fr};
 
@@ -80,7 +81,8 @@ pub(crate) const DIGITS: usize = 130;
 
 /// The coordinate field of a group with the endomorphism: G1's `RawFq` or G2's `RawFq2`.
 /// Keyed on the field rather than the curve so code generic over [`RawField`], like the
-/// group FFT, can call it.
+/// group FFT, can call it. Its field half (both inverses, the norm) forwards to
+/// [`MontField`], the one implementation, on both groups.
 pub trait GlvField: RawField + 'static {
     /// How many parts [`GlvField::split`] cuts a scalar into, for [`mul_batch_xyzz`]: two
     /// on G1, four on G2, which also has `psi`.
@@ -223,20 +225,18 @@ impl GlvField for RawFq {
     }
 
     fn inv_vartime(self) -> RawFq {
-        // Inherent `RawFq::inv_vartime` (safegcd, crates/field/src/raw/inv.rs), not this
-        // trait method.
-        RawFq::inv_vartime(self).expect("inverse of zero")
+        MontField::inv_vartime(self)
     }
 
     fn inv_ct(self) -> RawFq {
-        RawFq::inv_ct(self)
+        MontField::inv_ct(self)
     }
 
     type Norm = RawFq;
 
     #[inline(always)]
     fn norm(self) -> RawFq {
-        self
+        MontField::norm(self)
     }
 
     #[inline(always)]
@@ -246,7 +246,7 @@ impl GlvField for RawFq {
 
     #[inline(always)]
     fn inv_from_norm(self, n: RawFq) -> RawFq {
-        n
+        MontField::inv_from_norm(self, n)
     }
 
     fn split(k: &Fr) -> [i128; 4] {
@@ -286,18 +286,18 @@ impl GlvField for RawFq2 {
     }
 
     fn inv_vartime(self) -> RawFq2 {
-        RawFq2::inv_vartime(self).expect("inverse of zero")
+        MontField::inv_vartime(self)
     }
 
     fn inv_ct(self) -> RawFq2 {
-        self.inv_from_norm(RawFq2::norm(self).inv_ct())
+        MontField::inv_ct(self)
     }
 
     type Norm = RawFq;
 
     #[inline(always)]
     fn norm(self) -> RawFq {
-        RawFq2::norm(self)
+        MontField::norm(self)
     }
 
     #[inline(always)]
@@ -309,10 +309,7 @@ impl GlvField for RawFq2 {
 
     #[inline(always)]
     fn inv_from_norm(self, n: RawFq) -> RawFq2 {
-        RawFq2 {
-            c0: self.c0.mul(n),
-            c1: self.c1.mul(n).neg(),
-        }
+        MontField::inv_from_norm(self, n)
     }
 
     fn split(k: &Fr) -> [i128; 4] {
