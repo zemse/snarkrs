@@ -47,6 +47,8 @@ use snarkrs_field::{DomainOf, PrimeField, Zero};
 use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_gpu_layout::bls12_381::emit::{Group, Options};
 use snarkrs_gpu_layout::bls12_381::PackedFr;
+#[cfg(not(target_arch = "wasm32"))]
+use snarkrs_groth16::g2_split::G2Share;
 use snarkrs_groth16::{HPolyOf, MsmOutputsOf, ProveError, StageTimings};
 
 use super::gen;
@@ -313,13 +315,14 @@ impl BlsWgpuProver {
             prepare_us: start.elapsed().as_micros() as u64,
             work: self.work,
             #[cfg(not(target_arch = "wasm32"))]
-            g2_share: std::sync::atomic::AtomicU64::new(
+            g2_share: G2Share::new(
                 g2_pin()
                     .unwrap_or(match self.work {
                         Work::Variable => G2_SHARE_START,
                         Work::Constant => 0.0,
                     })
                     .to_bits(),
+                false,
             ),
         })
     }
@@ -415,7 +418,7 @@ pub struct BlsWgpuCircuit {
     /// Share of B in G2 the device takes (its tail) when the CPU pool runs the rest, as
     /// `f64` bits; steered after each proof towards both finishing together.
     #[cfg(not(target_arch = "wasm32"))]
-    g2_share: std::sync::atomic::AtomicU64,
+    g2_share: G2Share,
 }
 
 /// Where the steered share starts: B in G2 on this M2 Max's device is about 0.6 of the
@@ -1392,7 +1395,6 @@ impl BlsWgpuCircuit {
         h_from: HFrom<'_>,
         t: &mut StageTimings,
     ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
-        use std::sync::atomic::Ordering;
         self.check_witness(witness)?;
         let nv = self.pk.n_vars;
         let Some((pool, bases)) = &self.cpu_g2 else {
@@ -1401,7 +1403,7 @@ impl BlsWgpuCircuit {
             return pollster::block_on(self.h_then_msms(witness, h_from, 0, &mut b2_us, t));
         };
         let share = if self.b2.is_some() {
-            f64::from_bits(self.g2_share.load(Ordering::Relaxed))
+            f64::from_bits(self.g2_share.get())
         } else {
             0.0
         };
@@ -1434,7 +1436,7 @@ impl BlsWgpuCircuit {
             t.msm_us += wait.elapsed().as_micros() as u64;
             out.b_g2 += b2;
             // The clock follows the witness, which constant work must not show.
-            if self.b2.is_some() && g2_pin().is_none() && self.work == Work::Variable {
+            if self.b2.is_some() && g2_pin().is_none() && self.g2_share.steers(self.work) {
                 self.steer(
                     share,
                     cpu_t.as_secs_f64(),
@@ -1450,21 +1452,7 @@ impl BlsWgpuCircuit {
     /// section end together: CPU time scales with `1 - share`, the device's B-G2 time with
     /// `share`, and the rest of the device's time is fixed.
     fn steer(&self, share: f64, cpu: f64, gpu: f64, gpu_b2: f64) {
-        use std::sync::atomic::Ordering;
-        let rc = cpu / (1.0 - share).max(1e-3);
-        let rg = if share > 0.01 && gpu_b2 > 0.0 {
-            gpu_b2 / share
-        } else {
-            0.6 * rc
-        };
-        let fixed = (gpu - gpu_b2).max(0.0);
-        let target = ((rc - fixed) / (rc + rg)).clamp(0.0, G2_SHARE_MAX);
-        // A sort and its levels cost the device about 30 ms whatever the share, so a share
-        // too small to repay that is none.
-        let next = match 0.5 * share + 0.5 * target {
-            x if x < G2_SHARE_MIN => 0.0,
-            x => x,
-        };
+        let next = g2_step(share, cpu, gpu, gpu_b2);
         if profile() {
             profile_line(format!(
                 "bls-wgpu B-G2 share {share:.3}: cpu {:.1} ms, device {:.1} ms (B-G2 {:.1}) -> {next:.3}",
@@ -1473,7 +1461,27 @@ impl BlsWgpuCircuit {
                 gpu_b2 * 1e3
             ));
         }
-        self.g2_share.store(next.to_bits(), Ordering::Relaxed);
+        self.g2_share.set(next.to_bits());
+    }
+}
+
+/// [`BlsWgpuCircuit::steer`]'s law: the share halfway to the one the two sides' rates say
+/// ends them together, none when that is under [`G2_SHARE_MIN`].
+#[cfg(not(target_arch = "wasm32"))]
+fn g2_step(share: f64, cpu: f64, gpu: f64, gpu_b2: f64) -> f64 {
+    let rc = cpu / (1.0 - share).max(1e-3);
+    let rg = if share > 0.01 && gpu_b2 > 0.0 {
+        gpu_b2 / share
+    } else {
+        0.6 * rc
+    };
+    let fixed = (gpu - gpu_b2).max(0.0);
+    let target = ((rc - fixed) / (rc + rg)).clamp(0.0, G2_SHARE_MAX);
+    // A sort and its levels cost the device about 30 ms whatever the share, so a share
+    // too small to repay that is none.
+    match 0.5 * share + 0.5 * target {
+        x if x < G2_SHARE_MIN => 0.0,
+        x => x,
     }
 }
 
@@ -1538,5 +1546,46 @@ impl snarkrs_groth16::PreparedCircuit<Bls12_381> for BlsWgpuCircuit {
     fn h_to_host(&self, h: &HPolyOf<Bls12_381>) -> Option<Vec<Fr>> {
         let _gpu = self.device.exclusive();
         pollster::block_on(self.h_to_host_async(h))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod g2_steering {
+    use super::*;
+
+    /// The shares a sequence of proofs steered to from [`G2_SHARE_START`], `(cpu, gpu,
+    /// gpu_b2)` seconds each, recorded as `f64` bits from `steer`'s law before it became
+    /// [`g2_step`] over the shared `G2Share`: bit for bit.
+    #[test]
+    fn the_g2_law_replays_its_recorded_sequence() {
+        let obs = [
+            (0.2, 0.15, 0.02),
+            (0.18, 0.16, 0.03),
+            (0.3, 0.1, 0.0),
+            (0.1, 0.3, 0.05),
+            (0.12, 0.2, 0.04),
+            (0.25, 0.25, 0.05),
+            (0.4, 0.1, 0.01),
+            (0.05, 0.5, 0.1),
+        ];
+        let recorded: [u64; 8] = [
+            0x3fcbe17f748fcbb6,
+            0x3fcf5c48c54fc6c0,
+            0x3fd6ce8b50f0195f,
+            0x3fc6ce8b50f0195f,
+            0x3fb6ce8b50f0195f,
+            0x3fb6ce8b50f0195e,
+            0x3fd60d049d51365f,
+            0x3fc60d049d51365f,
+        ];
+        let mut share = G2_SHARE_START;
+        let shares: Vec<u64> = obs
+            .iter()
+            .map(|&(cpu, gpu, gpu_b2)| {
+                share = g2_step(share, cpu, gpu, gpu_b2);
+                share.to_bits()
+            })
+            .collect();
+        assert_eq!(shares, recorded);
     }
 }

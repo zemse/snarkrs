@@ -40,12 +40,12 @@
 //! H. See [`worth_grouping`] and [`pool_pays`].
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use snarkrs_field::{Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_formats::{Coefficients, ProvingKey, ZkeyError};
+use snarkrs_groth16::g2_split::{late, G2Aim, G2Law, G2Share};
 use snarkrs_groth16::{Backend, HPoly, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::{CpuMsm, Groups, MsmBackend};
 
@@ -971,15 +971,6 @@ enum Pool {
     All,
 }
 
-/// How long after the GPU's last result the pool finished, in seconds; negative before.
-fn late(done: Instant, gpu_done: Instant) -> f64 {
-    if done >= gpu_done {
-        done.duration_since(gpu_done).as_secs_f64()
-    } else {
-        -gpu_done.duration_since(done).as_secs_f64()
-    }
-}
-
 /// Whether `groups` values over `members` witness entries that are not zero or one make
 /// the pool's grouped B in G2 the cheaper one: at most four groups to five members, the
 /// CPU prover's rule (`snarkrs_groth16::cpu`). What else the pool then takes is
@@ -1089,11 +1080,10 @@ enum BG2 {
 /// `G16_METAL_G2_SHARE` pins it, in thousandths of the query, for re-measuring.
 struct G2Tail {
     bases: G2Bases,
-    /// How many of them the next proof gives the GPU.
-    share: AtomicUsize,
-    /// The share [`Self::steer`] is at, before rounding; `None` when
-    /// `G16_METAL_G2_SHARE` pins the share.
-    aim: Option<Mutex<G2Aim>>,
+    /// How many of them the next proof gives the GPU; pinned by `G16_METAL_G2_SHARE`.
+    share: G2Share,
+    /// The share [`Self::steer`] is at, before rounding.
+    aim: Mutex<G2Aim>,
 }
 
 impl G2Tail {
@@ -1108,13 +1098,13 @@ impl G2Tail {
         }
         Ok(Some(Self {
             bases: msm.upload_g2_bases(&v[v.len() - len..])?,
-            share: AtomicUsize::new(pinned.unwrap_or(0)),
-            aim: pinned.is_none().then(|| Mutex::new(G2Aim::default())),
+            share: G2Share::new(pinned.unwrap_or(0) as u64, pinned.is_some()),
+            aim: Mutex::new(G2Aim::new(G2_LAW)),
         }))
     }
 
     fn share(&self) -> usize {
-        self.share.load(Ordering::Relaxed)
+        self.share.get() as usize
     }
 
     /// Moves the share towards the one where the pool and the GPU finish together,
@@ -1124,23 +1114,20 @@ impl G2Tail {
     /// One proof says little. On a shared machine the two finished 8 ms apart either
     /// way at an unchanged share, and a share set from each proof alone, or from the
     /// median of four, swung between 2% and 15% of js_16x16_d32's query. So a proof
-    /// moves the aim by [`G2_STEER_GAIN`] of its lateness and by no more than
-    /// [`G2_STEER_CLAMP`] of it, and only when the proof before agrees with it (see
-    /// [`G2Aim::after`]).
+    /// moves the aim by [`G2_LAW`]'s gain of its lateness and by no more than its clamp,
+    /// and only when the proof before agrees with it (see [`G2Aim::after`]).
     fn steer(&self, n_vars: usize, start: Instant, done: Instant, gpu_done: Instant) {
-        let Some(aim) = &self.aim else {
+        if self.share.pinned() {
             return;
-        };
+        }
         let cpu = done.duration_since(start).as_secs_f64();
         if cpu <= 0.0 {
             return;
         }
         let late = late(done, gpu_done);
-        let mut aim = aim.lock().unwrap_or_else(|e| e.into_inner());
-        *aim = aim.after(self.bases.len(), n_vars, late / cpu);
-        let grid = (self.bases.len() / G2_SHARE_GRID).max(1);
-        let share = (aim.at / grid as f64).round() as usize * grid;
-        let share = share.min(self.bases.len());
+        let mut aim = self.aim.lock().unwrap_or_else(|e| e.into_inner());
+        *aim = aim.after(n_vars, self.bases.len(), late / cpu);
+        let share = aim.share(self.bases.len());
         // With the command buffers' own times, see `cb::wait_ok`: the share this proof
         // ran at is the previous line's.
         if std::env::var_os("G16_METAL_CB_TIMES").is_some() {
@@ -1150,37 +1137,7 @@ impl G2Tail {
                 late * 1e3,
             );
         }
-        self.share.store(share, Ordering::Relaxed);
-    }
-}
-
-/// Where [`G2Tail::steer`] is: the share it aims at, in bases and before the grid,
-/// and how late the pool was in the proof before, as [`Self::after`] takes it.
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
-struct G2Aim {
-    at: f64,
-    late: f64,
-}
-
-impl G2Aim {
-    /// The aim after one more proof, for a tail of `len` of the `n_vars`: `late` is how
-    /// long after the GPU's last result the pool finished, over how long the pool ran.
-    ///
-    /// It moves only when this proof and the one before agree on which of the two
-    /// finished last. One proof that another process held up says the pool was late
-    /// on a circuit whose GPU finishes 14 ms after it: railgun-13x01, 80 proofs at
-    /// load 7 to 12, left a share of none three times without this, each time for one
-    /// proof. The clamp is near what a proof at the wrong share reads (5 ms of 65 on
-    /// js_16x16_d32), so that a proof the GPU lost 20 ms on moves the aim no further
-    /// than an ordinary one: at 0.15 the share fell twice as fast as it rose.
-    fn after(self, len: usize, n_vars: usize, late: f64) -> Self {
-        let at = if late * self.late > 0.0 {
-            let step = late.clamp(-G2_STEER_CLAMP, G2_STEER_CLAMP);
-            (self.at + G2_STEER_GAIN * n_vars as f64 * step).clamp(0.0, len as f64)
-        } else {
-            self.at
-        };
-        Self { at, late }
+        self.share.set(share as u64);
     }
 }
 
@@ -1188,12 +1145,23 @@ impl G2Aim {
 const G2_TAIL_DIV: usize = 8;
 /// The domain from which a key gets no [`G2Tail`].
 const G2_TAIL_MAX_DOMAIN: usize = 1 << 20;
-/// Steps of the share across a [`G2Tail`].
-const G2_SHARE_GRID: usize = 32;
-/// How much of the query one proof moves the aim by, per unit of [`G2Aim::after`]'s `late`.
-const G2_STEER_GAIN: f64 = 0.2;
-/// The most `late` one proof is taken at, either way.
-const G2_STEER_CLAMP: f64 = 0.08;
+/// How [`G2Tail::steer`] moves the share: by 0.2 of the query per unit of
+/// [`G2Aim::after`]'s `late`, with `late` taken at no more than 0.08 either way, in 32
+/// steps across the tail.
+///
+/// [`G2Aim::after`] moves only when this proof and the one before agree on which of the
+/// two finished last. One proof that another process held up says the pool was late on a
+/// circuit whose GPU finishes 14 ms after it: railgun-13x01, 80 proofs at load 7 to 12,
+/// left a share of none three times without this, each time for one proof. The clamp is
+/// near what a proof at the wrong share reads (5 ms of 65 on js_16x16_d32), so that a
+/// proof the GPU lost 20 ms on moves the aim no further than an ordinary one: at 0.15 the
+/// share fell twice as fast as it rose.
+const G2_LAW: G2Law = G2Law {
+    gain: 0.2,
+    clamp: 0.08,
+    dead: 0.0,
+    grid: 32,
+};
 
 impl BG2 {
     /// Where stage 6 runs for this key, see [`g2_on_cpu`], with the bases put there.
@@ -1732,8 +1700,8 @@ mod tests {
             let want = CpuMsm::new().msm_g2(bases, &witness);
             *tail = Some(G2Tail {
                 bases: backend.msm.upload_g2_bases(bases).unwrap(),
-                share: AtomicUsize::new(0),
-                aim: None,
+                share: G2Share::new(0, true),
+                aim: Mutex::new(G2Aim::new(G2_LAW)),
             });
             let mut shares = vec![0, 1, 2, n / 7, n / 2, n - 1, n];
             shares.retain(|&share| share <= n);
@@ -1745,7 +1713,7 @@ mod tests {
                 else {
                     unreachable!("set above");
                 };
-                tail.share.store(share, Ordering::Relaxed);
+                tail.share.set(share as u64);
                 let mut t = StageTimings::default();
                 let out = circuit.h_and_msms(&witness, &mut t).unwrap();
                 assert_eq!(out.b_g2, want, "{name}: share {share} of {n}, h_and_msms");
@@ -1848,21 +1816,49 @@ mod tests {
     #[test]
     fn the_g2_share_is_steered_towards_the_later_finisher() {
         let (len, n) = (250, 1000);
-        let aim = |at: f64, late: f64| G2Aim { at, late };
-        let step = G2_STEER_GAIN * 50.0;
-        assert_eq!(aim(0.0, 0.05).after(len, n, 0.05).at, step);
-        assert_eq!(aim(50.0, -0.05).after(len, n, -0.05).at, 50.0 - step);
+        let aim = |at: f64, late: f64| G2Aim {
+            law: G2_LAW,
+            at,
+            late,
+        };
+        let step = G2_LAW.gain * 50.0;
+        assert_eq!(aim(0.0, 0.05).after(n, len, 0.05).at, step);
+        assert_eq!(aim(50.0, -0.05).after(n, len, -0.05).at, 50.0 - step);
         // The first proof, and one that disagrees with the proof before, move nothing
         // and are remembered.
-        assert_eq!(G2Aim::default().after(len, n, 0.05), aim(0.0, 0.05));
-        assert_eq!(aim(50.0, -0.05).after(len, n, 0.05), aim(50.0, 0.05));
-        assert_eq!(aim(50.0, 0.05).after(len, n, -0.05), aim(50.0, -0.05));
+        assert_eq!(G2Aim::new(G2_LAW).after(n, len, 0.05), aim(0.0, 0.05));
+        assert_eq!(aim(50.0, -0.05).after(n, len, 0.05), aim(50.0, 0.05));
+        assert_eq!(aim(50.0, 0.05).after(n, len, -0.05), aim(50.0, -0.05));
         // One proof that another process held up moves it no further than this.
-        let most = G2_STEER_GAIN * 1000.0 * G2_STEER_CLAMP;
-        assert_eq!(aim(0.0, 0.05).after(len, n, 5.0).at, most);
-        assert_eq!(aim(100.0, -0.05).after(len, n, -5.0).at, 100.0 - most);
-        assert_eq!(aim(1.0, -0.05).after(len, n, -0.05).at, 0.0);
-        assert_eq!(aim(249.0, 0.05).after(len, n, 0.05).at, 250.0);
+        let most = G2_LAW.gain * 1000.0 * G2_LAW.clamp;
+        assert_eq!(aim(0.0, 0.05).after(n, len, 5.0).at, most);
+        assert_eq!(aim(100.0, -0.05).after(n, len, -5.0).at, 100.0 - most);
+        assert_eq!(aim(1.0, -0.05).after(n, len, -0.05).at, 0.0);
+        assert_eq!(aim(249.0, 0.05).after(n, len, 0.05).at, 250.0);
+    }
+
+    /// The shares a sequence of proofs steered to before the law moved to
+    /// `snarkrs_groth16::g2_split`, recorded from the old `G2Aim` at 10,000 variables
+    /// and a tail of 1,250: the same law gives the same shares, bit for bit.
+    #[test]
+    fn the_g2_share_replays_its_recorded_sequence() {
+        let lates = [
+            0.05, 0.05, 0.12, -0.03, -0.04, 0.2, 0.2, 0.01, -0.5, -0.5, 0.07, 0.07, 0.07, 0.09,
+            -0.02, -0.02, 0.3, 0.3, 0.3, -0.06, 0.15, 0.15, -0.15, -0.15, -0.15,
+        ];
+        let recorded = [
+            0, 117, 273, 273, 195, 195, 351, 351, 351, 195, 195, 351, 468, 624, 624, 585, 585, 741,
+            936, 936, 936, 1092, 1092, 936, 741,
+        ];
+        let mut aim = G2Aim::new(G2_LAW);
+        let shares: Vec<usize> = lates
+            .iter()
+            .map(|&l| {
+                aim = aim.after(10_000, 1250, l);
+                aim.share(1250)
+            })
+            .collect();
+        assert_eq!(shares, recorded);
     }
 
     /// Zero blinders remove the masking, so the H evaluations are the only thing between

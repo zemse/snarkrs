@@ -32,7 +32,6 @@
 //! inside one call. Every attempt is re-runnable from the host-written buffers, which no
 //! kernel writes, so [`crate::cb::with_retry`] re-runs a killed submission whole.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -45,6 +44,7 @@ use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2
 use snarkrs_field::{BigInteger, CurveGroup, One, PrimeField, Zero};
 use snarkrs_formats::ProvingKeyOf;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedG1Affine, PackedScalar, FR_MODULUS};
+use snarkrs_groth16::g2_split::{permille_from_env, G2Share};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work};
 
@@ -186,9 +186,8 @@ pub struct BlsMetalCircuit {
     /// The same bases on the device, when the library has G2.
     b_g2_gpu: Option<Buffer>,
     /// Permille of stage 6's bases, from the top, the GPU takes; see [`Self::steer`].
-    g2_share: AtomicU32,
-    /// Whether the share stays put: until [`Self::pin_g2_share`] asks for the steering.
-    g2_pinned: AtomicBool,
+    /// Pinned until [`Self::pin_g2_share`] asks for the steering.
+    g2_share: G2Share,
     pool: Arc<Mutex<Vec<ProofScratch>>>,
     /// [`Work::Constant`] under [`BlsMetalBackend::constant_work`], for stage 0 too.
     work: Work,
@@ -241,10 +240,7 @@ fn initial_g2_share(gpu: bool) -> u32 {
     if !gpu {
         return 0;
     }
-    std::env::var("G16_BLS_METAL_G2_SHARE")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .map_or(G2_SHARE, |v| v.min(1000))
+    permille_from_env("G16_BLS_METAL_G2_SHARE").unwrap_or(G2_SHARE)
 }
 
 /// The GPU's share of stage 6, permille: none, and pinned. On js_16x16_d32 (M2 Max) the
@@ -254,6 +250,14 @@ fn initial_g2_share(gpu: bool) -> u32 {
 /// the CPU side is the one waited on, a steered share took 191 ms a proof against 161 pinned
 /// and 166 against 184 on the first, 166 against 167 and 236 against 176 on the second.
 const G2_SHARE: u32 = 0;
+
+/// [`BlsMetalCircuit::steer`]'s law: the GPU's share `s`, permille, moved by 300 permille
+/// times the two sides' relative gap.
+fn g2_step(s: u32, gpu: f64, cpu: f64) -> u32 {
+    let s = s as f64;
+    let next = (s + 300.0 * (cpu - gpu) / (cpu + gpu).max(1e-9)).clamp(0.0, 1000.0);
+    next.round() as u32
+}
 
 /// Most scratch sets the pool keeps.
 const MAX_POOLED: usize = 4;
@@ -336,8 +340,7 @@ impl BlsMetalCircuit {
             g1,
             b_g2,
             b_g2_host,
-            g2_share: AtomicU32::new(initial_g2_share(b_g2_gpu.is_some())),
-            g2_pinned: AtomicBool::new(true),
+            g2_share: G2Share::new(initial_g2_share(b_g2_gpu.is_some()).into(), true),
             b_g2_gpu,
             pool: Arc::new(Mutex::new(Vec::new())),
             work,
@@ -352,15 +355,12 @@ impl BlsMetalCircuit {
     /// (0 is all CPU, 1000 all GPU), `None` lets the proofs steer it from where it is.
     /// Ignored when the library has no G2.
     pub fn pin_g2_share(&self, permille: Option<u32>) {
-        if let Some(p) = permille {
-            self.g2_share.store(p.min(1000), Ordering::Relaxed);
-        }
-        self.g2_pinned.store(permille.is_some(), Ordering::Relaxed);
+        self.g2_share.pin(permille.map(|p| p.min(1000).into()));
     }
 
     /// The GPU's current share of stage 6, permille.
     pub fn g2_share(&self) -> u32 {
-        self.g2_share.load(Ordering::Relaxed)
+        self.g2_share.get() as u32
     }
 
     fn n(&self) -> usize {
@@ -547,7 +547,7 @@ impl BlsMetalCircuit {
         let nv = self.pk.n_vars;
         let gpu_g2 = self.b_g2_gpu.is_some();
         let share = if gpu_g2 {
-            self.g2_share.load(Ordering::Relaxed) as usize
+            self.g2_share.get() as usize
         } else {
             0
         };
@@ -1106,12 +1106,11 @@ impl BlsMetalCircuit {
     /// GPU's side is the whole of its work, so the step is a fraction of the gap and not a
     /// solve; a pinned share stays put, and so does any share under constant work.
     fn steer(&self, gpu: f64, cpu: f64) {
-        if self.b_g2_gpu.is_none() || self.g2_pinned.load(Ordering::Relaxed) || self.constant() {
+        if self.b_g2_gpu.is_none() || !self.g2_share.steers(self.work) {
             return;
         }
-        let s = self.g2_share.load(Ordering::Relaxed) as f64;
-        let next = (s + 300.0 * (cpu - gpu) / (cpu + gpu).max(1e-9)).clamp(0.0, 1000.0);
-        self.g2_share.store(next.round() as u32, Ordering::Relaxed);
+        let next = g2_step(self.g2_share.get() as u32, gpu, cpu);
+        self.g2_share.set(next.into());
     }
 
     /// The CPU's share of stage 6 (entries below `split`), and `gpu` on this thread
@@ -1557,5 +1556,41 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
             HPolyOf::Host(v) => Some(v.clone()),
             HPolyOf::Device { .. } => h.device_handle::<HHandle>(NAME)?.to_host(),
         }
+    }
+}
+
+#[cfg(test)]
+mod g2_steering {
+    use super::*;
+
+    /// The permilles a sequence of proofs steered to, `(gpu, cpu)` seconds each, recorded
+    /// from `steer`'s law before it became [`g2_step`] over the shared `G2Share`: bit for
+    /// bit.
+    #[test]
+    fn the_g2_law_replays_its_recorded_sequence() {
+        let obs = [
+            (0.09, 0.058),
+            (0.08, 0.06),
+            (0.05, 0.11),
+            (0.05, 0.12),
+            (0.2, 0.03),
+            (0.07, 0.07),
+            (0.01, 0.3),
+            (0.3, 0.01),
+            (0.06, 0.061),
+            (0.0, 0.0),
+            (0.12, 0.05),
+            (0.04, 0.09),
+        ];
+        let recorded = [0, 0, 113, 237, 15, 15, 296, 15, 17, 17, 0, 115];
+        let mut s = 0;
+        let shares: Vec<u32> = obs
+            .iter()
+            .map(|&(gpu, cpu)| {
+                s = g2_step(s, gpu, cpu);
+                s
+            })
+            .collect();
+        assert_eq!(shares, recorded);
     }
 }

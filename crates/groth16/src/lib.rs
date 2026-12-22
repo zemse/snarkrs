@@ -66,6 +66,8 @@ pub mod ark_cpu;
 pub mod bls_cpu;
 pub mod cpu;
 pub mod ct;
+/// The split of B in G2 between the CPU and a GPU: its cell and BN254's steering law.
+pub mod g2_split;
 /// snarkjs' `proof.json` and `public.json` encoding, which is the interop contract the whole
 /// benchmark rests on. Here rather than in the CLI because the browser prover has no
 /// filesystem and still has to hand `snarkjs.groth16.verify` exactly these bytes.

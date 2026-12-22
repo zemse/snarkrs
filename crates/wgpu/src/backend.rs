@@ -52,7 +52,7 @@
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, Ordering},
     Mutex,
 };
 // Not `std::time`: `Instant::now()` panics at run time on wasm32-unknown-unknown, and every
@@ -84,6 +84,8 @@ use crate::readback::is_aborted;
 use crate::device::LimitsProfile;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::stages::Stage4;
+#[cfg(not(target_arch = "wasm32"))]
+use snarkrs_groth16::g2_split::{late, G2Aim, G2Law, G2Share};
 #[cfg(not(target_arch = "wasm32"))]
 use snarkrs_groth16::{Backend, PreparedCircuit};
 
@@ -273,8 +275,8 @@ impl Backend for WgpuProver {
         circuit.cpu_g2 = self.cpu_g2.clone().map(|pool| G2Split {
             pool,
             pin: Arc::clone(&self.g2_pin),
-            share: AtomicUsize::new(0),
-            aim: Mutex::new(G2Aim::default()),
+            share: G2Share::new(0, false),
+            aim: Mutex::new(G2Aim::new(G2_LAW)),
             tail_live: Mutex::new(None),
         });
         // The key lands in a sealed submission of its own, and one the GPU cut short is
@@ -920,14 +922,14 @@ impl G2Pin {
 /// `snarkrs-metal`'s `G2Tail` does, each proof moves the share towards the one where the
 /// two finish together ([`G2Aim::after`]). The whole B query is on the device already, so
 /// unlike Metal's the share may reach all of it, and the step is larger
-/// ([`G2_STEER_CLAMP`]) to get there in a few proofs. Variable work only: the share follows
+/// ([`G2_LAW`]) to get there in a few proofs. Variable work only: the share follows
 /// the clock and so the witness, which constant work must not show.
 #[cfg(not(target_arch = "wasm32"))]
 struct G2Split {
     pool: Arc<rayon::ThreadPool>,
     pin: Arc<G2Pin>,
     /// How many bases at the end of the query the next proof gives the device.
-    share: AtomicUsize,
+    share: G2Share,
     aim: Mutex<G2Aim>,
     /// The device job's live index for the share it was built at, as `(from, index)`.
     tail_live: Mutex<Option<(usize, Arc<Live>)>>,
@@ -942,7 +944,7 @@ impl G2Split {
         }
         match self.pin.get() {
             Some(share) => ((share * n as f64).round() as usize).min(n),
-            None => self.share.load(Ordering::Relaxed).min(n),
+            None => (self.share.get() as usize).min(n),
         }
     }
 
@@ -983,15 +985,10 @@ impl G2Split {
         if cpu <= 0.0 {
             return;
         }
-        let late = if done >= gpu_done {
-            done.duration_since(gpu_done).as_secs_f64()
-        } else {
-            -gpu_done.duration_since(done).as_secs_f64()
-        };
+        let late = late(done, gpu_done);
         let mut aim = self.aim.lock().unwrap_or_else(|e| e.into_inner());
-        *aim = aim.after(n, late / cpu);
-        let grid = (n / G2_SHARE_GRID).max(1);
-        let share = ((aim.at / grid as f64).round() as usize * grid).min(n);
+        *aim = aim.after(n, n, late / cpu);
+        let share = aim.share(n);
         if std::env::var_os("G16_WGPU_G2_TRACE").is_some() {
             eprintln!(
                 "[g2] pool {:.2} ms, done {:+.2} ms after the device: share {share} of {n}",
@@ -999,59 +996,27 @@ impl G2Split {
                 late * 1e3,
             );
         }
-        self.share.store(share, Ordering::Relaxed);
+        self.share.set(share as u64);
     }
 }
 
-/// Where [`G2Split::steer`] is: the share it aims at, in bases and before the grid, and
-/// how late the pool was in the proof before, as [`Self::after`] takes it.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
-struct G2Aim {
-    at: f64,
-    late: f64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl G2Aim {
-    /// The aim after one more proof over a query of `n`: `late` is how long after the
-    /// device's last result the pool finished, over how long the pool ran. It moves only
-    /// when this proof and the one before agree on which of the two finished last, by
-    /// [`G2_STEER_GAIN`] of the query per unit of `late` and by no more than
-    /// [`G2_STEER_CLAMP`] of it, so one proof another process held up moves it no further
-    /// than an ordinary late one. `snarkrs-metal`'s `G2Aim::after` gives the reasons. A
-    /// proof within [`G2_STEER_DEAD`] of even counts as even.
-    fn after(self, n: usize, late: f64) -> Self {
-        let late = if late.abs() < G2_STEER_DEAD {
-            0.0
-        } else {
-            late
-        };
-        let at = if late * self.late > 0.0 {
-            let step = late.clamp(-G2_STEER_CLAMP, G2_STEER_CLAMP);
-            (self.at + G2_STEER_GAIN * n as f64 * step).clamp(0.0, n as f64)
-        } else {
-            self.at
-        };
-        Self { at, late }
-    }
-}
-
-/// Steps of [`G2Split`]'s share across the query.
-#[cfg(not(target_arch = "wasm32"))]
-const G2_SHARE_GRID: usize = 64;
-/// How much of the query one proof moves the aim by, per unit of [`G2Aim::after`]'s `late`.
-#[cfg(not(target_arch = "wasm32"))]
-const G2_STEER_GAIN: f64 = 0.2;
-/// The `late` under which a proof counts as even. A share the device takes costs it a sort
-/// and a G2 point stage of their own, and under light load (12 spinning threads) a steering
+/// How [`G2Split::steer`] moves the share, by `snarkrs-metal`'s rule ([`G2Aim::after`]
+/// gives the reasons) with its own constants: 0.2 of the query per unit of `late`, `late`
+/// taken at no more than 0.25 either way (5% of the query a proof at most), and 64 steps
+/// across the query. The whole B query is on the device already, so unlike Metal's the
+/// share may reach all of it, and the step is larger to get there in a few proofs.
+///
+/// A proof within 0.1 of even counts as even. A share the device takes costs it a sort and
+/// a G2 point stage of their own, and under light load (12 spinning threads) a steering
 /// without it settled at 6 to 9% of js_16x16_d32's query with the pool still 10 to 50 ms
 /// late, and the proof slower than at none.
 #[cfg(not(target_arch = "wasm32"))]
-const G2_STEER_DEAD: f64 = 0.1;
-/// The most `late` one proof is taken at, either way: 5% of the query a proof at most.
-#[cfg(not(target_arch = "wasm32"))]
-const G2_STEER_CLAMP: f64 = 0.25;
+const G2_LAW: G2Law = G2Law {
+    gain: 0.2,
+    clamp: 0.25,
+    dead: 0.1,
+    grid: 64,
+};
 
 /// The pool [`PreparedCircuit::h_and_msms`] runs B in G2 on, or `None` to keep it on the
 /// device. `G16_WGPU_CPU_G2=1` or `0` forces it; otherwise it is on for every adapter that
@@ -1608,24 +1573,52 @@ mod tests {
     #[test]
     fn the_g2_share_is_steered_towards_the_later_finisher() {
         let n = 1000;
-        let aim = |at: f64, late: f64| G2Aim { at, late };
-        let step = G2_STEER_GAIN * 1000.0 * 0.15;
-        assert_eq!(aim(0.0, 0.15).after(n, 0.15).at, step);
-        assert_eq!(aim(50.0, -0.15).after(n, -0.15).at, 50.0 - step);
+        let aim = |at: f64, late: f64| G2Aim {
+            law: G2_LAW,
+            at,
+            late,
+        };
+        let step = G2_LAW.gain * 1000.0 * 0.15;
+        assert_eq!(aim(0.0, 0.15).after(n, n, 0.15).at, step);
+        assert_eq!(aim(50.0, -0.15).after(n, n, -0.15).at, 50.0 - step);
         // The first proof, and one that disagrees with the proof before, move nothing and
         // are remembered.
-        assert_eq!(G2Aim::default().after(n, 0.15), aim(0.0, 0.15));
-        assert_eq!(aim(50.0, -0.15).after(n, 0.15), aim(50.0, 0.15));
-        assert_eq!(aim(50.0, 0.15).after(n, -0.15), aim(50.0, -0.15));
+        assert_eq!(G2Aim::new(G2_LAW).after(n, n, 0.15), aim(0.0, 0.15));
+        assert_eq!(aim(50.0, -0.15).after(n, n, 0.15), aim(50.0, 0.15));
+        assert_eq!(aim(50.0, 0.15).after(n, n, -0.15), aim(50.0, -0.15));
         // A proof within the dead zone is even, and the next one cannot agree with it.
-        assert_eq!(aim(50.0, 0.15).after(n, 0.05), aim(50.0, 0.0));
-        assert_eq!(aim(50.0, 0.0).after(n, 0.15), aim(50.0, 0.15));
+        assert_eq!(aim(50.0, 0.15).after(n, n, 0.05), aim(50.0, 0.0));
+        assert_eq!(aim(50.0, 0.0).after(n, n, 0.15), aim(50.0, 0.15));
         // One proof that another process held up moves it no further than this.
-        let most = G2_STEER_GAIN * 1000.0 * G2_STEER_CLAMP;
-        assert_eq!(aim(0.0, 0.15).after(n, 5.0).at, most);
-        assert_eq!(aim(100.0, -0.15).after(n, -5.0).at, 100.0 - most);
-        assert_eq!(aim(1.0, -0.15).after(n, -0.15).at, 0.0);
-        assert_eq!(aim(999.0, 0.15).after(n, 0.15).at, 1000.0);
+        let most = G2_LAW.gain * 1000.0 * G2_LAW.clamp;
+        assert_eq!(aim(0.0, 0.15).after(n, n, 5.0).at, most);
+        assert_eq!(aim(100.0, -0.15).after(n, n, -5.0).at, 100.0 - most);
+        assert_eq!(aim(1.0, -0.15).after(n, n, -0.15).at, 0.0);
+        assert_eq!(aim(999.0, 0.15).after(n, n, 0.15).at, 1000.0);
+    }
+
+    /// The shares a sequence of proofs steered to before the law moved to
+    /// `snarkrs_groth16::g2_split`, recorded from the old `G2Aim` over 10,000 bases: the
+    /// same law gives the same shares, bit for bit.
+    #[test]
+    fn the_g2_share_replays_its_recorded_sequence() {
+        let lates = [
+            0.05, 0.05, 0.12, -0.03, -0.04, 0.2, 0.2, 0.01, -0.5, -0.5, 0.07, 0.07, 0.07, 0.09,
+            -0.02, -0.02, 0.3, 0.3, 0.3, -0.06, 0.15, 0.15, -0.15, -0.15, -0.15,
+        ];
+        let recorded = [
+            0, 0, 0, 0, 0, 0, 468, 468, 468, 0, 0, 0, 0, 0, 0, 0, 0, 468, 936, 936, 936, 1248,
+            1248, 936, 624,
+        ];
+        let mut aim = G2Aim::new(G2_LAW);
+        let shares: Vec<usize> = lates
+            .iter()
+            .map(|&l| {
+                aim = aim.after(10_000, 10_000, l);
+                aim.share(10_000)
+            })
+            .collect();
+        assert_eq!(shares, recorded);
     }
 
     #[test]
