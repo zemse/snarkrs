@@ -5,7 +5,7 @@
 //! [`snarkrs_gnark`]'s and [`snarkrs_groth16::json`]'s, which take both of gnark's forms and
 //! check every point; this module adds the writers neither has.
 //!
-//! gnark's compressed form ([`compressed_g1`], [`compressed_g2`]) is the big-endian `X`,
+//! gnark's compressed form ([`snarkrs_gnark::compressed_g1_of`], [`snarkrs_gnark::compressed_g2_of`]) is the big-endian `X`,
 //! for G2 `A1` before `A0`, with the top two bits of the first byte `10` when `Y` is the
 //! lexicographically smaller root and `11` when it is the larger, and `01` and nothing
 //! else for infinity. `VerifyingKey.WriteTo` and `Proof.WriteTo` write it, `WriteRawTo`
@@ -34,62 +34,20 @@ use snarkrs_groth16::ProofOf;
 /// and a compressed-infinity `CommitmentPok`.
 pub const COMPRESSED_PROOF_BYTES: usize = 2 * G1_COMPRESSED + G2_COMPRESSED + 4 + G1_COMPRESSED;
 
-const COMPRESSED_INFINITY: u8 = 0b01 << 6;
-const COMPRESSED_SMALLEST: u8 = 0b10 << 6;
-const COMPRESSED_LARGEST: u8 = 0b11 << 6;
-
-fn fq_be(x: &Fq) -> [u8; 32] {
-    x.into_bigint()
-        .to_bytes_be()
-        .try_into()
-        .expect("a BN254 base-field element is 32 bytes")
-}
-
-/// gnark's `LexicographicallyLargest`: above `(q - 1) / 2` as an integer.
-fn fq_largest(y: &Fq) -> bool {
-    y.into_bigint() > Fq::MODULUS_MINUS_ONE_DIV_TWO
-}
-
-/// gnark's `E2.LexicographicallyLargest`: decided by `A1`, or by `A0` when `A1` is zero.
-fn fq2_largest(y: &Fq2) -> bool {
-    if y.c1.is_zero() {
-        fq_largest(&y.c0)
-    } else {
-        fq_largest(&y.c1)
-    }
-}
-
 /// `p` as gnark's `G1Affine.Bytes`.
+#[deprecated(note = "use snarkrs_gnark::compressed_g1_of::<Bn254>")]
 pub fn compressed_g1(p: &G1Affine) -> [u8; G1_COMPRESSED] {
-    let mut out = [0u8; G1_COMPRESSED];
-    if p.infinity {
-        out[0] = COMPRESSED_INFINITY;
-        return out;
-    }
-    out.copy_from_slice(&fq_be(&p.x));
-    out[0] |= if fq_largest(&p.y) {
-        COMPRESSED_LARGEST
-    } else {
-        COMPRESSED_SMALLEST
-    };
-    out
+    compressed_g1_of::<Bn254>(p)
+        .try_into()
+        .expect("a compressed BN254 G1 point is 32 bytes")
 }
 
 /// `p` as gnark's `G2Affine.Bytes`: `X.A1` then `X.A0`.
+#[deprecated(note = "use snarkrs_gnark::compressed_g2_of::<Bn254>")]
 pub fn compressed_g2(p: &G2Affine) -> [u8; G2_COMPRESSED] {
-    let mut out = [0u8; G2_COMPRESSED];
-    if p.infinity {
-        out[0] = COMPRESSED_INFINITY;
-        return out;
-    }
-    out[..32].copy_from_slice(&fq_be(&p.x.c1));
-    out[32..].copy_from_slice(&fq_be(&p.x.c0));
-    out[0] |= if fq2_largest(&p.y) {
-        COMPRESSED_LARGEST
-    } else {
-        COMPRESSED_SMALLEST
-    };
-    out
+    compressed_g2_of::<Bn254>(p)
+        .try_into()
+        .expect("a compressed BN254 G2 point is 64 bytes")
 }
 
 /// Bytes of a `WriteTo` proof on `C` without commitments.
@@ -235,16 +193,17 @@ mod tests {
     /// which the toy fixture holds to gnark's own bytes.
     #[test]
     fn compressed_points_decode_to_themselves() {
+        let (g1c, g2c) = (compressed_g1_of::<Bn254>, compressed_g2_of::<Bn254>);
         let mut g1 = G1Projective::from(G1Affine::generator());
         let mut g2 = G2Projective::from(G2Affine::generator());
         let (mut large, mut small) = (0, 0);
         for _ in 0..64 {
             let (p, q) = (g1.into_affine(), g2.into_affine());
-            assert_eq!(encoded_g1(&compressed_g1(&p)).unwrap(), p);
-            assert_eq!(encoded_g1(&compressed_g1(&-p)).unwrap(), -p);
-            assert_eq!(encoded_g2(&compressed_g2(&q)).unwrap(), q);
-            assert_eq!(encoded_g2(&compressed_g2(&-q)).unwrap(), -q);
-            if fq_largest(&p.y) {
+            assert_eq!(encoded_g1(&g1c(&p)).unwrap(), p);
+            assert_eq!(encoded_g1(&g1c(&-p)).unwrap(), -p);
+            assert_eq!(encoded_g2(&g2c(&q)).unwrap(), q);
+            assert_eq!(encoded_g2(&g2c(&-q)).unwrap(), -q);
+            if g1c(&p)[0] >> 6 == 0b11 {
                 large += 1;
             } else {
                 small += 1;
@@ -254,11 +213,11 @@ mod tests {
         }
         assert!(large > 0 && small > 0);
         assert_eq!(
-            encoded_g1(&compressed_g1(&G1Affine::identity())).unwrap(),
+            encoded_g1(&g1c(&G1Affine::identity())).unwrap(),
             G1Affine::identity()
         );
         assert_eq!(
-            encoded_g2(&compressed_g2(&G2Affine::identity())).unwrap(),
+            encoded_g2(&g2c(&G2Affine::identity())).unwrap(),
             G2Affine::identity()
         );
     }
