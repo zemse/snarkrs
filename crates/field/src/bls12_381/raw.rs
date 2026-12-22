@@ -712,6 +712,39 @@ impl RawFr {
     }
 }
 
+impl RawField for RawFr {
+    const ZERO: Self = RawFr::ZERO;
+    const ONE: Self = RawFr::ONE;
+    #[inline(always)]
+    fn is_zero(&self) -> bool {
+        RawFr::is_zero(self)
+    }
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        RawFr::add(self, o)
+    }
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        RawFr::sub(self, o)
+    }
+    #[inline(always)]
+    fn neg(self) -> Self {
+        RawFr::neg(self)
+    }
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        RawFr::mul(self, o)
+    }
+    #[inline(always)]
+    fn sqr(self) -> Self {
+        RawFr::sqr(self)
+    }
+    #[inline(always)]
+    fn double(self) -> Self {
+        RawFr::double(self)
+    }
+}
+
 /// The `Fr` slice's limbs, in place: [`RawFr`] is `repr(transparent)` over the same
 /// `[u64; 4]` ark stores.
 #[inline(always)]
