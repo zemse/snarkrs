@@ -81,6 +81,14 @@ pub enum WitnessError {
     /// A witness the module or the binary produced that is not a witness.
     #[error("{0}")]
     Malformed(String),
+    /// A file the binary wrote that the `.wtns` reader refuses, with the reader's error to
+    /// match on. Not a `source`: the message already carries it, and a chain printer such
+    /// as anyhow's `{:#}` would print it twice.
+    #[error("{context}: {error}")]
+    Format {
+        context: String,
+        error: snarkrs_formats::FormatError,
+    },
     /// A native witness binary that could not run or did not finish.
     #[error("{0}")]
     Native(String),

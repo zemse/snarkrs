@@ -228,7 +228,10 @@ impl BinFile {
         }
         let got: [u8; 4] = data[0..4].try_into().expect("slice is 4 bytes");
         if &got != magic {
-            return Err(ZkeyError::BadMagic(got));
+            return Err(ZkeyError::BadMagic {
+                expected: *magic,
+                found: got,
+            });
         }
         let version = u32_at(data, 4);
         if version > max_version {

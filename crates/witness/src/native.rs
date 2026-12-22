@@ -256,10 +256,13 @@ fn no_output(bin: &Path) -> WitnessError {
 }
 
 fn malformed(bin: &Path, curve: CurveId, e: ZkeyError) -> WitnessError {
-    WitnessError::Malformed(format!(
-        "the witness generator {} wrote a file that is not a {curve} witness: {e}",
-        bin.display()
-    ))
+    WitnessError::Format {
+        context: format!(
+            "the witness generator {} wrote a file that is not a {curve} witness",
+            bin.display()
+        ),
+        error: e,
+    }
 }
 
 #[cfg(unix)]

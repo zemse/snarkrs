@@ -101,7 +101,8 @@ pub enum CeremonyError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     /// Everything the shared container reader already reports: bad magic, a version past
-    /// the supported one, a missing or duplicated section, a short section body.
+    /// the supported one, a missing or duplicated section, a short section body, a header
+    /// on another curve or none, a protocol other than groth16.
     #[error(transparent)]
     Zkey(#[from] snarkrs_formats::ZkeyError),
     #[error("json: {0}")]
@@ -113,8 +114,6 @@ pub enum CeremonyError {
     /// `section: 0` means the value did not come from a numbered section.
     #[error("malformed section {section}: {reason}")]
     Malformed { section: u32, reason: String },
-    #[error("missing section {0}")]
-    MissingSection(u32),
     /// The section chain does not reach the end of the file, or a declared length runs
     /// past it. Only [`ptau::Ptau::open_lenient`] produces this instead of failing.
     #[error("truncated: section {section:?} declares {declared} bytes, {present} present")]
@@ -123,15 +122,6 @@ pub enum CeremonyError {
         declared: u64,
         present: u64,
     },
-    /// A `.ptau`, `.zkey` or `.r1cs` header names a prime that is neither BN254's nor
-    /// BLS12-381's.
-    #[error("unsupported curve: the header's prime is neither BN254's nor BLS12-381's")]
-    UnsupportedCurve,
-    /// The file is on a curve, just not the one the command was run for.
-    #[error("the file is on {found}, expected {expected}")]
-    WrongCurve { expected: CurveId, found: CurveId },
-    #[error("unsupported protocol id {0} (only groth16 = 1)")]
-    UnsupportedProtocol(u32),
     /// `zkey_new.js:61-64`. Not a warning: the Lagrange block the setup needs does not
     /// exist in a smaller ptau.
     #[error("circuit needs 2^{needed} powers of tau, this file has 2^{have}")]
@@ -517,7 +507,7 @@ pub(crate) fn check_g2<P: SWCurveConfig>(
 pub fn check_modulus(cur: &mut Cursor, expected_le: &[u8]) -> Result<(), CeremonyError> {
     let n8 = cur.u32()? as usize;
     if n8 != expected_le.len() || cur.take(n8)? != expected_le {
-        return Err(CeremonyError::UnsupportedCurve);
+        return Err(ZkeyError::UnsupportedCurve.into());
     }
     Ok(())
 }
@@ -537,12 +527,13 @@ pub fn check_modulus_of<C: CeremonyCurve>(
         .into_iter()
         .find(|id| prime == id.q_le() || prime == id.r_le());
     Err(match found {
-        Some(found) if found != C::ID => CeremonyError::WrongCurve {
+        Some(found) if found != C::ID => ZkeyError::WrongCurve {
             expected: C::ID,
-            found,
+            found: Some(found),
         },
-        _ => CeremonyError::UnsupportedCurve,
-    })
+        _ => ZkeyError::UnsupportedCurve,
+    }
+    .into())
 }
 
 /// BN254's base field modulus, plain little-endian, as both headers store it.

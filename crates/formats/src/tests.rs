@@ -1120,8 +1120,16 @@ fn the_byte_path_rejects_what_the_mmap_path_rejects() {
     // Right length, wrong magic.
     assert!(matches!(
         ProvingKey::from_bytes(b"wtns\x02\0\0\0\0\0\0\0".to_vec()),
-        Err(ZkeyError::BadMagic(m)) if &m == b"wtns"
+        Err(ZkeyError::BadMagic { expected, found }) if &expected == b"zkey" && &found == b"wtns"
     ));
+    // The message names the kind the reader wanted, not always a zkey.
+    assert_eq!(
+        crate::wtns::Witness::from_bytes(b"zkey\x02\0\0\0\0\0\0\0".to_vec())
+            .err()
+            .unwrap()
+            .to_string(),
+        "not a wtns file (bad magic [122, 107, 101, 121])"
+    );
     // Version 3 is past what this reader claims to understand.
     assert!(matches!(
         ProvingKey::from_bytes(b"zkey\x03\0\0\0\0\0\0\0".to_vec()),

@@ -524,7 +524,7 @@ pub fn check_protocol(file: &BinFile) -> Result<(), CeremonyError> {
     let mut cur = Cursor::new(file.unique_section(S_PROTOCOL)?, S_PROTOCOL);
     let id = cur.u32()?;
     if id != crate::PROTOCOL_GROTH16 {
-        return Err(CeremonyError::UnsupportedProtocol(id));
+        return Err(snarkrs_formats::ZkeyError::UnsupportedProtocol(id).into());
     }
     Ok(())
 }

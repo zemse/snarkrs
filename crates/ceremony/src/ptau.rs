@@ -512,14 +512,7 @@ impl<C: CeremonyCurve> PtauOf<C> {
 
     /// A whole section, by id.
     pub fn section(&self, id: u32) -> Result<&[u8], CeremonyError> {
-        match self.file.unique_section(id) {
-            Ok(data) => Ok(data),
-            // Raised as this crate's own arm rather than passed through, so a caller can
-            // tell "no such section" from "the section is there and wrong" without
-            // reaching into `ZkeyError`.
-            Err(ZkeyError::MissingSection(id)) => Err(CeremonyError::MissingSection(id)),
-            Err(e) => Err(e.into()),
-        }
+        Ok(self.file.unique_section(id)?)
     }
 
     /// `n` elements of `stride` bytes starting at element `offset` of section `id`. Bounds
@@ -672,7 +665,7 @@ impl<C: CeremonyCurve> PtauOf<C> {
     ) -> Result<Vec<PtauContributionOf<C>>, CeremonyError> {
         let section = match self.section(S_CONTRIBUTIONS) {
             Ok(data) => data,
-            Err(CeremonyError::MissingSection(_)) => return Ok(Vec::new()),
+            Err(CeremonyError::Zkey(ZkeyError::MissingSection(_))) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
         let mut data = section;
@@ -710,7 +703,7 @@ impl<C: CeremonyCurve> PtauOf<C> {
     pub fn last_challenge(&self) -> Result<Digest, CeremonyError> {
         let section = match self.section(S_CONTRIBUTIONS) {
             Ok(data) => data,
-            Err(CeremonyError::MissingSection(_)) => {
+            Err(CeremonyError::Zkey(ZkeyError::MissingSection(_))) => {
                 return Ok(crate::phase1::first_challenge_hash_of::<C>(
                     self.header.power,
                 ))
@@ -812,11 +805,7 @@ impl<C: CeremonyCurve> PtauOf<C> {
 /// Section 1, with the same "consumed bytes must equal the declared size" assertion
 /// `readPTauHeader` makes (`powersoftau_utils.js:66-68`).
 fn read_header<C: CeremonyCurve>(file: &BinFile) -> Result<PtauHeader, CeremonyError> {
-    let section = match file.unique_section(S_HEADER) {
-        Ok(data) => data,
-        Err(ZkeyError::MissingSection(id)) => return Err(CeremonyError::MissingSection(id)),
-        Err(e) => return Err(e.into()),
-    };
+    let section = file.unique_section(S_HEADER)?;
     let mut cur = Cursor::new(section, S_HEADER);
     check_modulus_of::<C>(&mut cur, &C::ID.q_le())?;
     let power = cur.u32()?;

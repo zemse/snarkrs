@@ -390,13 +390,19 @@ pub struct VerifyingKeyOf<C: Curve> {
     pub ic: Vec<C::G1Affine>,
 }
 
+/// What reading any snarkjs file can fail with: the binfile container and every format
+/// on it (zkey, wtns, r1cs and ptau probes, calldata) and the snarkjs JSON files.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum ZkeyError {
+pub enum FormatError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error("not a zkey file (bad magic {0:?})")]
-    BadMagic([u8; 4]),
+    /// The first four bytes are not the magic the reader opened the file as.
+    #[error(
+        "not a {} file (bad magic {found:?})",
+        String::from_utf8_lossy(expected)
+    )]
+    BadMagic { expected: [u8; 4], found: [u8; 4] },
     #[error("file is {0} bytes, too short for a binfile header")]
     TooShort(usize),
     #[error("unsupported protocol id {0} (only groth16 = 1)")]
@@ -426,6 +432,9 @@ pub enum ZkeyError {
     #[error("unsafe verifying key: {0}")]
     UnsafeVerifyingKey(&'static str),
 }
+
+/// [`FormatError`] under the name it had when the zkey was the only format read.
+pub type ZkeyError = FormatError;
 
 /// snarkjs' groth16 protocol id in section 1.
 const PROTOCOL_GROTH16: u32 = 1;
