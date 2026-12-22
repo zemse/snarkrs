@@ -593,9 +593,9 @@ mod tests {
         crate::json::proof_from_str(&text).unwrap()
     }
 
-    fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit>, Vec<Fr>) {
+    fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit>, Witness) {
         let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap();
         let circuit = CpuBackend::new().prepare(pk).unwrap();
         (circuit, witness)
     }
@@ -1072,7 +1072,7 @@ mod tests {
             // One wire changed, which is the smallest thing a miscomputed stage can look
             // like. Not the public prefix: that would move the shape block too and the
             // point here is that a matching shape does not imply a matching execution.
-            let mut bent = witness.clone();
+            let mut bent = witness.to_vec();
             let last = bent.len() - 1;
             bent[last] += Fr::one();
             let bad = prove_trace(circuit.as_ref(), &bent, &mut t).unwrap();

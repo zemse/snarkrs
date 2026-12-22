@@ -90,14 +90,14 @@ fn small_variants() -> Vec<Variant> {
 
 struct Case {
     circuit: Box<dyn PreparedCircuit>,
-    witness: Vec<Fr>,
+    witness: Witness,
     vk: VerifyingKey,
     public: Vec<Fr>,
 }
 
 fn load(dir: &Path) -> Case {
     let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-    let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    let witness = Witness::load(&dir.join("circuit.wtns")).unwrap();
     let circuit = CpuBackend::new().prepare(pk).unwrap();
     let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
     let public: Vec<Fr> = serde_json::from_str::<Vec<String>>(
@@ -175,7 +175,7 @@ fn a_constant_one_wire_that_is_not_one_never_yields_a_verifying_proof() {
             ("two", Fr::from(2u64)),
             ("r-1", -Fr::one()),
         ] {
-            let mut w = case.witness.clone();
+            let mut w = case.witness.to_vec();
             assert_eq!(w[0], Fr::one(), "{name}: fixture w[0] was not 1");
             w[0] = v;
             let got = outcome(case, &w);
@@ -293,9 +293,9 @@ fn a_witness_of_the_wrong_length_is_a_clean_error() {
         let mut t = StageTimings::default();
         let good_h = case.circuit.compute_h(&case.witness, &mut t).unwrap();
 
-        let mut too_long = case.witness.clone();
+        let mut too_long = case.witness.to_vec();
         too_long.push(Fr::one());
-        let mut way_too_long = case.witness.clone();
+        let mut way_too_long = case.witness.to_vec();
         way_too_long.extend(std::iter::repeat_n(Fr::zero(), n));
 
         let bad: Vec<(&str, Vec<Fr>)> = vec![
@@ -509,7 +509,7 @@ fn field_boundary_values_in_a_constrained_wire_do_not_verify() {
                     eprintln!("  w[{pos}] is already {label}, skipping");
                     continue;
                 }
-                let mut w = case.witness.clone();
+                let mut w = case.witness.to_vec();
                 w[pos] = v;
                 let got = outcome(case, &w);
                 eprintln!("  w[{pos}] = {label}: {got:?}");
@@ -544,7 +544,7 @@ fn field_boundary_values_in_a_constrained_wire_do_not_verify() {
 fn a_public_wire_that_disagrees_with_the_published_signal_does_not_verify() {
     each("public_disagrees", small_variants(), |name, case| {
         assert!(case.circuit.n_public() >= 1);
-        let mut w = case.witness.clone();
+        let mut w = case.witness.to_vec();
         w[1] += Fr::one();
         let got = outcome(case, &w);
         eprintln!("  w[1] += 1: {got:?}");

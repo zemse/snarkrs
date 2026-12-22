@@ -50,9 +50,9 @@ fn artifacts(test: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn load(dir: &Path) -> (ProvingKey, Vec<Fr>) {
+fn load(dir: &Path) -> (ProvingKey, Witness) {
     let pk = ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
-    let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    let w = Witness::load(&dir.join("circuit.wtns")).unwrap();
     (pk, w)
 }
 
@@ -109,7 +109,7 @@ fn constant_work_trace_equals_variable() {
         let n = w.len();
         let v = Fr::rand(&mut rng);
         let patterns: Vec<(&str, Vec<Fr>)> = vec![
-            ("witness", w),
+            ("witness", w.to_vec()),
             ("zeros", vec![Fr::from(0u64); n]),
             ("ones", vec![Fr::from(1u64); n]),
             ("bits", (0..n).map(|i| Fr::from((i % 2) as u64)).collect()),

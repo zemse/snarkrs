@@ -83,7 +83,7 @@ mod ab {
             };
             let w = snarkrs_formats::bls12_381::Witness::load(&dir.join("circuit.wtns"))
                 .unwrap()
-                .0;
+                .to_vec();
             let start = Instant::now();
             let gpu = metal.prepare(pk()).unwrap();
             let prep = start.elapsed().as_secs_f64() * 1e3;
@@ -106,7 +106,7 @@ mod ab {
                     snarkrs_formats::ProvingKey::load_unchecked(&bn.join("circuit.zkey")).unwrap();
                 let w = snarkrs_formats::wtns::Witness::load(&bn.join("circuit.wtns"))
                     .unwrap()
-                    .0;
+                    .to_vec();
                 if let Some(m) = &bn_metal_cw {
                     let pk = snarkrs_formats::ProvingKey::load_unchecked(&bn.join("circuit.zkey"))
                         .unwrap();

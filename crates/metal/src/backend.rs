@@ -1566,16 +1566,16 @@ mod tests {
     /// The public signals are the witness prefix, which is what snarkjs publishes. Taken
     /// from the witness rather than parsed out of `public.json` so this crate needs no
     /// JSON dependency to test the whole pipeline.
-    fn load(dir: &Path) -> (Box<dyn PreparedCircuit>, Vec<Fr>, VerifyingKey) {
+    fn load(dir: &Path) -> (Box<dyn PreparedCircuit>, Witness, VerifyingKey) {
         load_on(dir, MetalBackend::new().unwrap())
     }
 
     fn load_on(
         dir: &Path,
         backend: MetalBackend,
-    ) -> (Box<dyn PreparedCircuit>, Vec<Fr>, VerifyingKey) {
+    ) -> (Box<dyn PreparedCircuit>, Witness, VerifyingKey) {
         let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap();
         let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
         let circuit = backend.prepare(pk).unwrap();
         (circuit, witness, vk)

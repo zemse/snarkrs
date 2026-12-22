@@ -70,7 +70,7 @@ struct Fixture {
     name: String,
     cuda: Box<dyn PreparedCircuit>,
     cpu: Box<dyn PreparedCircuit>,
-    witness: Vec<Fr>,
+    witness: Witness,
     vk: VerifyingKey,
 }
 
@@ -276,8 +276,7 @@ fn fixtures() -> Option<&'static [Fixture]> {
             let pk = ProvingKey::load(&dir.join("circuit.zkey"))
                 .unwrap_or_else(|e| panic!("{name}: loading circuit.zkey: {e}"));
             let witness = Witness::load(&dir.join("circuit.wtns"))
-                .unwrap_or_else(|e| panic!("{name}: loading circuit.wtns: {e}"))
-                .0;
+                .unwrap_or_else(|e| panic!("{name}: loading circuit.wtns: {e}"));
             let vk = VerifyingKey::from_json(&dir.join("vkey.json"))
                 .unwrap_or_else(|e| panic!("{name}: loading vkey.json: {e}"));
             let load_ms = t.elapsed().as_secs_f64() * 1000.0;

@@ -11,6 +11,7 @@
 //! `wtns export json` and `wtns check` read as loosely as snarkjs does.
 
 use crate::binfile::{self, BinFile, Cursor, FR_BYTES};
+use snarkrs_field::wipe::Wiped;
 use snarkrs_field::*;
 
 /// `.wtns` magic.
@@ -81,8 +82,29 @@ pub fn wtns_bytes_of<F: PrimeField>(w: &[F]) -> Vec<u8> {
 /// The full BN254 witness vector `w = (1, public..., private...)`, length `n_vars`.
 pub type Witness = WitnessOf<Bn254>;
 
-/// [`Witness`] on curve `C`.
-pub struct WitnessOf<C: Curve>(pub Vec<C::ScalarField>);
+/// [`Witness`] on curve `C`. The values are zeroed when it drops, on every path, so no
+/// holder has to remember to; it reads as a slice through `Deref`.
+pub struct WitnessOf<C: Curve>(pub Wiped<C::ScalarField>);
+
+impl<C: Curve> core::ops::Deref for WitnessOf<C> {
+    type Target = [C::ScalarField];
+    fn deref(&self) -> &[C::ScalarField] {
+        &self.0
+    }
+}
+
+impl<C: Curve> core::ops::DerefMut for WitnessOf<C> {
+    fn deref_mut(&mut self) -> &mut [C::ScalarField] {
+        &mut self.0
+    }
+}
+
+/// A witness built in memory, which from here on wipes itself.
+impl<C: Curve> From<Vec<C::ScalarField>> for WitnessOf<C> {
+    fn from(v: Vec<C::ScalarField>) -> Self {
+        Self(v.into())
+    }
+}
 
 impl<C: Curve> WitnessOf<C> {
     /// Native only; the browser has no filesystem, so it uses [`Witness::from_bytes`].
@@ -127,7 +149,7 @@ impl<C: Curve> WitnessOf<C> {
 
         let data = file.unique_section(S_VALUES)?;
         binfile::expect_records(data, n_witness, FR_BYTES, S_VALUES)?;
-        let mut values =
+        let values =
             binfile::decode_secret_records(data, FR_BYTES, C::ScalarField::zero(), |_, b| {
                 binfile::fr_normal_of(b, 2)
             })?;
@@ -135,14 +157,14 @@ impl<C: Curve> WitnessOf<C> {
         // w[0] is the constant one wire. Every QAP row and the public-input part of the
         // verifier equation assume it, so a witness that fails here is unusable and the
         // failure is far cheaper to see now than as a proof that does not verify.
+        let values = Self::from(values);
         if values.first() != Some(&C::ScalarField::ONE) {
-            zeroize::Zeroize::zeroize(&mut values);
             return Err(super::ZkeyError::Malformed {
                 section: 2,
                 reason: "witness[0] is not 1".into(),
             });
         }
 
-        Ok(Self(values))
+        Ok(values)
     }
 }

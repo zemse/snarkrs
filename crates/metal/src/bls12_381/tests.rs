@@ -22,7 +22,7 @@ use snarkrs_groth16::{Backend, MsmOutputsOf, PreparedCircuit, ProveError, StageT
 use super::BlsMetalBackend;
 use crate::cb::inject::{self, Fault, Rest};
 
-fn load(name: &str) -> Option<(ProvingKey, Vec<Fr>)> {
+fn load(name: &str) -> Option<(ProvingKey, Witness)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../bench/artifacts-bls12381")
         .join(name);
@@ -32,7 +32,7 @@ fn load(name: &str) -> Option<(ProvingKey, Vec<Fr>)> {
     }
     Some((
         ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap(),
-        Witness::load(&dir.join("circuit.wtns")).unwrap().0,
+        Witness::load(&dir.join("circuit.wtns")).unwrap(),
     ))
 }
 

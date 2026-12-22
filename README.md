@@ -448,7 +448,7 @@ let pk = ProvingKey::load("circuit.zkey".as_ref())?;
 let n_public = pk.n_public;
 let circuit = snarkrs_lib::metal::MetalBackend::new()?.prepare(pk)?;
 
-let w = Witness::load("circuit.wtns".as_ref())?.0;
+let w = Witness::load("circuit.wtns".as_ref())?;
 let mut t = StageTimings::default();
 let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut t)?;
 

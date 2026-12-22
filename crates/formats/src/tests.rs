@@ -1146,7 +1146,7 @@ fn the_byte_path_and_the_mmap_path_parse_identically() {
         let wtns = a.dir.join("circuit.wtns");
         let w_mapped = wtns::Witness::load(&wtns).unwrap();
         let w_owned = wtns::Witness::from_bytes(std::fs::read(&wtns).unwrap()).unwrap();
-        assert_eq!(w_mapped.0, w_owned.0, "{n}: witness");
+        assert_eq!(w_mapped[..], w_owned[..], "{n}: witness");
     });
 }
 

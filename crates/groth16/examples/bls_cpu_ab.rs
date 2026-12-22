@@ -77,7 +77,7 @@ fn main() {
         };
         let w = snarkrs_formats::bls12_381::Witness::load(&dir.join("circuit.wtns"))
             .unwrap()
-            .0;
+            .to_vec();
         let start = Instant::now();
         let bls = BlsCpuBackend::new().prepare(pk()).unwrap();
         let prep = start.elapsed().as_secs_f64() * 1e3;
@@ -95,7 +95,7 @@ fn main() {
             let pk = snarkrs_formats::ProvingKey::load_unchecked(&bn.join("circuit.zkey")).unwrap();
             let w = snarkrs_formats::wtns::Witness::load(&bn.join("circuit.wtns"))
                 .unwrap()
-                .0;
+                .to_vec();
             backends.push((
                 "bn254-cpu",
                 Circuit::Bn(CpuBackend::new().prepare(pk).unwrap(), w),

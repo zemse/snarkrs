@@ -55,7 +55,7 @@ fn run<C: ConvertCurve>(
     std::fs::create_dir_all(out)?;
 
     if let Some(wtns) = wtns {
-        let w = WitnessOf::<C>::load(wtns)?.0;
+        let w = WitnessOf::<C>::load(wtns)?.to_vec();
         // In gnark's row order, which on BLS12-381 is not the zkey's.
         let [a, b] = gnark_rows(&zkey, &w)?;
         let solution = SolutionOf { w, a, b };

@@ -47,9 +47,9 @@ fn artifacts(test: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn load(dir: &Path) -> (ProvingKey, Vec<Fr>) {
+fn load(dir: &Path) -> (ProvingKey, Witness) {
     let pk = ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
-    let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    let w = Witness::load(&dir.join("circuit.wtns")).unwrap();
     (pk, w)
 }
 

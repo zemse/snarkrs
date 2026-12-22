@@ -30,7 +30,7 @@ fn root() -> PathBuf {
     )
 }
 
-fn load(name: &str) -> Option<(ProvingKey, Vec<Fr>)> {
+fn load(name: &str) -> Option<(ProvingKey, Witness)> {
     let dir = root().join(name);
     if !dir.join("circuit.zkey").is_file() {
         resources::skip(format_args!("no {}", dir.display()));
@@ -38,7 +38,7 @@ fn load(name: &str) -> Option<(ProvingKey, Vec<Fr>)> {
     }
     Some((
         ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap(),
-        Witness::load(&dir.join("circuit.wtns")).unwrap().0,
+        Witness::load(&dir.join("circuit.wtns")).unwrap(),
     ))
 }
 

@@ -58,15 +58,6 @@ pub(crate) enum WitnessFrom<'a, F> {
     Generate(Box<dyn FnOnce() -> Result<Vec<F>> + 'a>),
 }
 
-/// A witness that is zeroed when it drops, on the error paths as well.
-struct Scrubbed<P: ark_ff::FpConfig<4>>(Vec<ark_ff::Fp256<P>>);
-
-impl<P: ark_ff::FpConfig<4>> Drop for Scrubbed<P> {
-    fn drop(&mut self) {
-        snarkrs_groth16::scrub(&mut self.0);
-    }
-}
-
 pub(crate) fn run_prove<C: CliCurve>(
     zkey: &Path,
     witness: WitnessFrom<C::ScalarField>,
@@ -120,7 +111,7 @@ pub(crate) fn run_prove<C: CliCurve>(
         WitnessFrom::Generate(generate) => {
             let (w, pk) = std::thread::scope(|s| {
                 let pk = s.spawn(load_key);
-                let w = generate().map(Scrubbed);
+                let w = generate().map(WitnessOf::<C>::from);
                 (w, pk.join().expect("the key load does not panic"))
             });
             (Some(w?), None, pk?)
@@ -164,22 +155,20 @@ pub(crate) fn run_prove<C: CliCurve>(
             // A generator built from another circuit, which a .wtns cannot be checked for
             // until the prover trips over it.
             anyhow::ensure!(
-                w.0.len() == n_vars,
+                w.len() == n_vars,
                 "the witness generator produced {} wires and the zkey has {}: they are not \
                  the same circuit",
-                w.0.len(),
+                w.len(),
                 n_vars
             );
             w
         }
-        (None, Some(path)) => Scrubbed(
-            WitnessOf::<C>::load(path)
-                .with_context(|| format!("loading {}", path.display()))?
-                .0,
-        ),
+        (None, Some(path)) => {
+            WitnessOf::<C>::load(path).with_context(|| format!("loading {}", path.display()))?
+        }
         (None, None) => unreachable!("a witness is either a file or generated"),
     };
-    let w: &[C::ScalarField] = &owned.0;
+    let w: &[C::ScalarField] = &owned;
     // Checked here, not at the slice below, so a witness that does not match the key costs
     // the load and nothing else. On a large circuit the proof is tens of seconds.
     anyhow::ensure!(
@@ -301,7 +290,7 @@ pub(crate) fn run_prove<C: CliCurve>(
     // As one set, so a failure on public.json does not leave a new proof beside the old
     // signals, as snarkjs can.
     publish::publish_proof(proof_out, &proof, public_out, public)?;
-    // Written out, so the in-memory copy has nothing left to do. `Scrubbed` zeroes it as
+    // Written out, so the in-memory copy has nothing left to do. `WitnessOf` zeroes it as
     // it drops, and the backend's own scratch (H, stage 0's B and C) is zeroed by
     // `snarkrs-groth16` as it drops.
 

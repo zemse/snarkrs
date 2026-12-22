@@ -113,7 +113,7 @@ fn native_executable(path: &Path) -> Result<()> {
 struct Fixture {
     name: &'static str,
     key: ProvingKey,
-    witness: Vec<Fr>,
+    witness: Witness,
     vk: VerifyingKey,
     public: Vec<Fr>,
     vkey_path: PathBuf,
@@ -122,7 +122,7 @@ struct Fixture {
 fn load_fixture(root: &Path, name: &'static str) -> Result<Fixture> {
     let dir = root.join(name);
     let key = ProvingKey::load(&dir.join("circuit.zkey"))?;
-    let witness = Witness::load(&dir.join("circuit.wtns"))?.0;
+    let witness = Witness::load(&dir.join("circuit.wtns"))?;
     let vkey_path = dir.join("vkey.json");
     let vk = VerifyingKey::from_json(&vkey_path)?;
     if witness.len() != key.n_vars

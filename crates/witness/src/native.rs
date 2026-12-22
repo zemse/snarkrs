@@ -111,14 +111,12 @@ pub fn calculate_of<C: Curve>(
     if bytes.is_empty() {
         return Err(no_output(bin));
     }
-    // `from_bytes` zeroes the buffer whether or not it parses.
-    let w = WitnessOf::<C>::from_bytes(std::mem::take(&mut bytes))
-        .map_err(|e| malformed(bin, C::ID, e))?
-        .0;
+    // `from_bytes` zeroes the buffer whether or not it parses, and the witness zeroes
+    // itself on the way out unless it is handed back.
+    let mut w = WitnessOf::<C>::from_bytes(std::mem::take(&mut bytes))
+        .map_err(|e| malformed(bin, C::ID, e))?;
     if let Some(n) = n_vars {
         if w.len() != n {
-            let mut w = w;
-            crate::scrub(&mut w);
             return Err(WitnessError::Malformed(format!(
                 "{} wrote a witness of {} wires and the zkey has {n}: the binary and the \
                  zkey are not the same circuit",
@@ -127,7 +125,7 @@ pub fn calculate_of<C: Curve>(
             )));
         }
     }
-    Ok(w)
+    Ok(std::mem::take(&mut *w.0))
 }
 
 /// Run `bin` on `input` and put the witness at `out`. It is written to a fresh, empty
@@ -163,21 +161,18 @@ fn run_into(bin: &Path, input: &Path, out: &Path) -> Result<(), WitnessError> {
         Err(e) => Err(WitnessError::io(format!("reading {}", out.display()), e)),
     };
     // The header names the curve; a file on neither is read as BN254, so it is reported
-    // as it always was. `from_bytes` and `from_binfile` zero the bytes they are given.
+    // as it always was. `from_bytes` and `from_binfile` zero the bytes they are given, and
+    // the witness zeroes itself as it drops.
     let file = BinFile::from_bytes(read()?, wtns::MAGIC, wtns::VERSION)
         .map_err(|e| malformed(bin, CurveId::Bn254, e))?;
     match wtns::Header::read(&file).ok().and_then(|h| h.curve()) {
         Some(CurveId::Bls12_381) => {
-            let mut w = WitnessOf::<Bls12_381>::from_binfile(file)
-                .map_err(|e| malformed(bin, CurveId::Bls12_381, e))?
-                .0;
-            crate::scrub(&mut w);
+            WitnessOf::<Bls12_381>::from_binfile(file)
+                .map_err(|e| malformed(bin, CurveId::Bls12_381, e))?;
         }
         _ => {
-            let mut w = WitnessOf::<Bn254>::from_binfile(file)
-                .map_err(|e| malformed(bin, CurveId::Bn254, e))?
-                .0;
-            crate::scrub(&mut w);
+            WitnessOf::<Bn254>::from_binfile(file)
+                .map_err(|e| malformed(bin, CurveId::Bn254, e))?;
         }
     }
     Ok(())

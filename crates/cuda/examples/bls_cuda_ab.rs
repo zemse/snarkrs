@@ -92,7 +92,7 @@ fn main() {
         };
         let mut w = snarkrs_formats::bls12_381::Witness::load(&dir.join("circuit.wtns"))
             .unwrap()
-            .0;
+            .to_vec();
         if let Some(p) = &pattern {
             use snarkrs_field::bls12_381::Fr;
             let mut rng = ark_std::test_rng();
@@ -128,7 +128,7 @@ fn main() {
             let pk = snarkrs_formats::ProvingKey::load_unchecked(&bn.join("circuit.zkey")).unwrap();
             let w = snarkrs_formats::wtns::Witness::load(&bn.join("circuit.wtns"))
                 .unwrap()
-                .0;
+                .to_vec();
             backends.push(("bn254-cuda", Circuit::Bn(m.prepare(pk).unwrap(), w)));
         }
         let mut t = StageTimings::default();

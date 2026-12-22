@@ -78,7 +78,7 @@ fn reps_for(domain_size: usize) -> usize {
 struct Loaded {
     circuit: Box<dyn PreparedCircuit>,
     vk: VerifyingKey,
-    witness: Vec<Fr>,
+    witness: Witness,
     public: Vec<Fr>,
 }
 
@@ -91,9 +91,7 @@ struct Loaded {
 /// of the file uses the witness slice.
 fn load(v: &Variant, backend: BackendKind) -> Loaded {
     let pk = ProvingKey::load(&v.zkey()).unwrap_or_else(|e| panic!("{}: zkey: {e}", v.name));
-    let witness = Witness::load(&v.wtns())
-        .unwrap_or_else(|e| panic!("{}: wtns: {e}", v.name))
-        .0;
+    let witness = Witness::load(&v.wtns()).unwrap_or_else(|e| panic!("{}: wtns: {e}", v.name));
     let vk = VerifyingKey::from_json(&v.vkey()).unwrap_or_else(|e| panic!("{}: vkey: {e}", v.name));
     let circuit = make_backend(backend)
         .unwrap_or_else(|e| panic!("{}: backend: {e}", v.name))

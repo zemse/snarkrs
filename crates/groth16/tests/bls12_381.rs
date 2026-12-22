@@ -48,9 +48,9 @@ fn artifacts(test: &str, files: &[&str]) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit<Bls12_381>>, Vec<Fr>) {
+fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit<Bls12_381>>, Witness) {
     let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-    let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    let w = Witness::load(&dir.join("circuit.wtns")).unwrap();
     (ArkCpuBackend::new().prepare(pk).unwrap(), w)
 }
 

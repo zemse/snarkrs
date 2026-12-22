@@ -112,10 +112,8 @@ impl Artifact {
     fn key(&self) -> ProvingKey {
         ProvingKey::load(&self.dir.join("circuit.zkey")).expect("circuit.zkey")
     }
-    fn witness(&self) -> Vec<Fr> {
-        Witness::load(&self.dir.join("circuit.wtns"))
-            .expect("circuit.wtns")
-            .0
+    fn witness(&self) -> Witness {
+        Witness::load(&self.dir.join("circuit.wtns")).expect("circuit.wtns")
     }
     fn vkey(&self) -> VerifyingKey {
         VerifyingKey::from_json(&self.dir.join("vkey.json")).expect("vkey.json")
@@ -728,7 +726,7 @@ fn wrong_witness_lengths_are_all_rejected() {
         let mut t = StageTimings::default();
 
         for bad in [0usize, 1, n - 1, n + 1] {
-            let mut w = witness.clone();
+            let mut w = witness.to_vec();
             w.resize(bad, Fr::from(1u64));
             assert!(
                 matches!(

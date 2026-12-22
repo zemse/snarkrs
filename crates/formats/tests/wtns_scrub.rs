@@ -1,4 +1,5 @@
-//! A `.wtns` that fails to read leaves no copy of the witness behind.
+//! A `.wtns` that fails to read leaves no copy of the witness behind, and one that reads
+//! leaves none once the witness drops.
 //!
 //! Its own test binary, because the check is an allocator: every block of a watched size
 //! is searched for the witness's bytes as it is freed, which is the last moment anything
@@ -91,7 +92,7 @@ fn a_refused_wtns_is_scrubbed() {
     two[0] = 2;
     let good = wtns(one, secret());
     assert_eq!(
-        WitnessOf::<Bn254>::from_bytes(good.clone()).unwrap().0[N - 1],
+        WitnessOf::<Bn254>::from_bytes(good.clone()).unwrap()[N - 1],
         Fr::from_le_bytes_mod_order(&secret())
     );
     let raw: [u8; 8] = secret()[..8].try_into().unwrap();
@@ -121,4 +122,17 @@ fn a_refused_wtns_is_scrubbed() {
         let size = bytes.len();
         assert_eq!(freed(bytes, size, raw), (1, 0), "{case}: the file");
     }
+
+    // Read, then dropped: the witness zeroes its own buffer, with no holder's help.
+    SIZE.store(32 * N, Ordering::SeqCst);
+    NEEDLE.store(u64::from_le_bytes(limbs), Ordering::SeqCst);
+    FREED.store(0, Ordering::SeqCst);
+    DIRTY.store(0, Ordering::SeqCst);
+    drop(WitnessOf::<Bn254>::from_bytes(good.clone()).unwrap());
+    SIZE.store(0, Ordering::SeqCst);
+    let (n, dirty) = (FREED.load(Ordering::SeqCst), DIRTY.load(Ordering::SeqCst));
+    assert!(
+        n >= 1 && dirty == 0,
+        "a read witness: {n} freed, {dirty} dirty"
+    );
 }

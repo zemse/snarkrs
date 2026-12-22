@@ -49,7 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let t = Instant::now();
             let w = calc.calculate(&input)?;
             ms.push(t.elapsed().as_secs_f64() * 1e3);
-            if w != want {
+            if w[..] != want[..] {
                 return Err(format!("{}: witness differs from circuit.wtns", dir.display()).into());
             }
         }

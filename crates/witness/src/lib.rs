@@ -215,7 +215,7 @@ mod tests {
         let bytes = wtns_bytes(&w);
         assert_eq!(bytes.len(), 44 + 32 + 32 * 3);
         let back = snarkrs_formats::wtns::Witness::from_bytes(bytes).unwrap().0;
-        assert_eq!(back, w);
+        assert_eq!(back[..], w[..]);
     }
 
     #[test]

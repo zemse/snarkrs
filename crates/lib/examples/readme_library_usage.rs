@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let n_public = pk.n_public;
     let circuit = snarkrs_lib::metal::MetalBackend::new()?.prepare(pk)?;
 
-    let w = Witness::load("circuit.wtns".as_ref())?.0;
+    let w = Witness::load("circuit.wtns".as_ref())?;
     let mut t = StageTimings::default();
     let proof = prove(
         circuit.as_ref(),

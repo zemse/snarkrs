@@ -50,9 +50,9 @@ fn artifacts(test: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn load(dir: &Path) -> (ProvingKey, Vec<Fr>) {
+fn load(dir: &Path) -> (ProvingKey, Witness) {
     let pk = ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
-    let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    let w = Witness::load(&dir.join("circuit.wtns")).unwrap();
     (pk, w)
 }
 
@@ -107,7 +107,7 @@ fn trace_matches(cpu_g2: bool) {
         let cpu_cw = BlsCpuBackend::constant_work()
             .prepare(load(&dir).0)
             .unwrap();
-        for (pattern, w) in patterns(w) {
+        for (pattern, w) in patterns(w.to_vec()) {
             let mut t = StageTimings::default();
             let a = prove::prove_trace(wg.as_ref(), &w, &mut t).unwrap();
             for oracle in [&cpu, &cpu_cw] {
@@ -249,7 +249,7 @@ fn constant_work_timing_follows_the_key() {
         ("constant", cw.prepare(pk).unwrap()),
         ("variable", var.prepare(load(&dir).0).unwrap()),
     ];
-    let pats = patterns(w);
+    let pats = patterns(w.to_vec());
     let mut times = vec![vec![Vec::new(); pats.len()]; circuits.len()];
     for round in 0..reps + 2 {
         for (pi, (_, w)) in pats.iter().enumerate() {

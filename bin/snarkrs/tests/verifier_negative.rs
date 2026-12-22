@@ -72,7 +72,7 @@ struct Fixture {
     vk: VerifyingKey,
     public: Vec<Fr>,
     circuit: Box<dyn PreparedCircuit>,
-    witness: Vec<Fr>,
+    witness: Witness,
 }
 
 impl Fixture {
@@ -103,7 +103,7 @@ fn load(name: &str) -> Option<Fixture> {
         return None;
     }
     let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-    let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    let witness = Witness::load(&dir.join("circuit.wtns")).unwrap();
     let circuit = CpuBackend::new().prepare(pk).unwrap();
     Some(Fixture {
         name: name.to_string(),

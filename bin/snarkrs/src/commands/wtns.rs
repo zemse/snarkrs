@@ -218,10 +218,8 @@ fn write_witness<C: CliCurve>(
     sanity_check: bool,
     out: &Path,
 ) -> Result<(), WitnessError> {
-    let mut w: Vec<C::ScalarField> = wasm_witness(calc, input, sanity_check)?;
-    let r = snarkrs_witness::write_wtns_of(out, &w);
-    snarkrs_groth16::scrub(&mut w);
-    r
+    let w = snarkrs_formats::wtns::WitnessOf::<C>::from(wasm_witness(calc, input, sanity_check)?);
+    snarkrs_witness::write_wtns_of(out, &w)
 }
 
 pub(crate) fn run(cmd: WtnsCmd) -> Result<u8> {

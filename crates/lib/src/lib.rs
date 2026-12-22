@@ -33,7 +33,7 @@
 //! let n_public = pk.n_public;
 //! let circuit = CpuBackend::new().prepare(pk)?;
 //!
-//! let w = Witness::load("circuit.wtns".as_ref())?.0;
+//! let w = Witness::load("circuit.wtns".as_ref())?;
 //! let mut t = StageTimings::default();
 //! let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut t)?;
 //!
@@ -66,7 +66,7 @@
 //! let n_public = pk.n_public;
 //! let circuit = bls12_381::CpuBackend::new().prepare(pk)?;
 //!
-//! let w = bls12_381::Witness::load("circuit.wtns".as_ref())?.0;
+//! let w = bls12_381::Witness::load("circuit.wtns".as_ref())?;
 //! let mut t = StageTimings::default();
 //! let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut t)?;
 //! verify(&circuit.key().vk, &w[1..=n_public], &proof)?;

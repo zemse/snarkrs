@@ -78,10 +78,8 @@ impl Artifact {
     fn key(&self) -> ProvingKey {
         ProvingKey::load(&self.dir.join("circuit.zkey")).expect("circuit.zkey")
     }
-    fn witness(&self) -> Vec<Fr> {
-        Witness::load(&self.dir.join("circuit.wtns"))
-            .expect("circuit.wtns")
-            .0
+    fn witness(&self) -> Witness {
+        Witness::load(&self.dir.join("circuit.wtns")).expect("circuit.wtns")
     }
     fn vkey(&self) -> VerifyingKey {
         VerifyingKey::from_json(&self.dir.join("vkey.json")).expect("vkey.json")
