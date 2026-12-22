@@ -261,7 +261,7 @@ fn affine<P: MsmCurve>(p: &Xyzz<P::F>) -> Option<[P::F; 2]> {
     if p.is_zero() {
         return None;
     }
-    Some([p.x.mul(p.zz.inv()), p.y.mul(p.zzz.inv())])
+    Some([p.x.mul(p.zz.inv_ct()), p.y.mul(p.zzz.inv_ct())])
 }
 
 /// `sum_i scalars[i] * bases[i - from]` over the scalars `groups` was made of, from scalar

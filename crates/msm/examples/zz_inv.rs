@@ -22,7 +22,7 @@ fn main() {
     let mut r = snarkrs_field::raw::RawFq::from_fq(&x);
     let t = Instant::now();
     for _ in 0..20000 {
-        r = r.inv().unwrap().add(snarkrs_field::raw::RawFq::ONE);
+        r = r.inv_vartime().unwrap().add(snarkrs_field::raw::RawFq::ONE);
     }
     eprintln!(
         "RawFq inv {:.0} ns {:?}",

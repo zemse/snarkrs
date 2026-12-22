@@ -29,7 +29,7 @@ GROUPS = [
     ("BLS12-381 scalar ladder, G1", r"bls12_381::batch::secret::.*g1::Config"),
     ("BLS12-381 scalar ladder, G2", r"bls12_381::batch::secret::.*g2::Config"),
     ("BLS12-381 split", r"bls12_381::batch::secret::split_(lambda|z)"),
-    ("BLS12-381 safegcd `RawFq::inv`", r"bls12_381::raw::RawFq>::inv$"),
+    ("BLS12-381 safegcd `RawFq::inv_ct`", r"bls12_381::raw::RawFq>::inv_ct$"),
     ("Device host: powers, split, normalize", r"bls12_381::accel::secret::|(metal|cuda)::bls12_381::ceremony"),
     ("Key and header: draw, pubkey, delta, 1/delta", r"snarkrs_ceremony::(secret::invert|transcript::)|CeremonyCurve>::secret_"),
     ("CPU dispatch `apply_secret_key`", r"apply_secret_key"),

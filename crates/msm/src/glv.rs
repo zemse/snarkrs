@@ -89,12 +89,25 @@ pub trait GlvField: RawField + 'static {
     /// `phi` on an affine `x`: a multiplication by the cube root of unity.
     fn endo_x(x: Self) -> Self;
 
-    /// The inverse of a nonzero element, through arkworks. Once per batch, never per point.
-    fn inv(self) -> Self;
+    /// The inverse of a nonzero element in variable time, by the safegcd of
+    /// [`RawFq::inv_vartime`]: for public values only. Once per batch, never per point.
+    fn inv_vartime(self) -> Self;
 
-    /// The inverse of a nonzero element in constant time ([`RawFq::inv_secret`]), for a
-    /// value that follows a secret scalar ([`secret`]).
-    fn inv_secret(self) -> Self;
+    /// The inverse of a nonzero element in constant time ([`RawFq::inv_ct`]), for a value
+    /// that follows a secret scalar ([`secret`]).
+    fn inv_ct(self) -> Self;
+
+    /// [`Self::inv_vartime`] under the name that hides its timing.
+    #[deprecated(note = "variable time: call `inv_vartime`, or `inv_ct` for a secret")]
+    fn inv(self) -> Self {
+        self.inv_vartime()
+    }
+
+    /// [`Self::inv_ct`] under its old name.
+    #[deprecated(note = "renamed `inv_ct`")]
+    fn inv_secret(self) -> Self {
+        self.inv_ct()
+    }
 
     /// The field a batch inversion runs in: `Fq` on both groups. G2 inverts the norms of
     /// its denominators, a third of the multiplies of inverting them in `Fq2`.
@@ -143,13 +156,14 @@ impl GlvField for RawFq {
         x.mul(RawFq(BETA.0 .0))
     }
 
-    fn inv(self) -> RawFq {
-        // Inherent `RawFq::inv` (safegcd, crates/field/src/raw/inv.rs), not this trait method.
-        RawFq::inv(self).expect("inverse of zero")
+    fn inv_vartime(self) -> RawFq {
+        // Inherent `RawFq::inv_vartime` (safegcd, crates/field/src/raw/inv.rs), not this
+        // trait method.
+        RawFq::inv_vartime(self).expect("inverse of zero")
     }
 
-    fn inv_secret(self) -> RawFq {
-        RawFq::inv_secret(self)
+    fn inv_ct(self) -> RawFq {
+        RawFq::inv_ct(self)
     }
 
     type Norm = RawFq;
@@ -203,12 +217,12 @@ impl GlvField for RawFq2 {
         }
     }
 
-    fn inv(self) -> RawFq2 {
-        RawFq2::inv(self).expect("inverse of zero")
+    fn inv_vartime(self) -> RawFq2 {
+        RawFq2::inv_vartime(self).expect("inverse of zero")
     }
 
-    fn inv_secret(self) -> RawFq2 {
-        self.inv_from_norm(RawFq2::norm(self).inv_secret())
+    fn inv_ct(self) -> RawFq2 {
+        self.inv_from_norm(RawFq2::norm(self).inv_ct())
     }
 
     type Norm = RawFq;

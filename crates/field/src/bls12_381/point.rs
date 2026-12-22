@@ -177,7 +177,7 @@ pub fn affine_dbl<F: BlsField>(a: [F; 2], d_inv: F) -> [F; 2] {
 /// Invert every element of `v` in place with one field inversion (Montgomery's trick),
 /// the product chain over the norms in `Fq`. Every element must be nonzero.
 pub fn batch_invert<F: BlsField>(v: &mut [F], scratch: &mut Vec<RawFq>) {
-    batch_invert_by(v, scratch, RawFq::inv)
+    batch_invert_by(v, scratch, |x| (!x.is_zero()).then(|| x.inv_ct()))
 }
 
 /// [`batch_invert`] on the variable-time [`RawFq::inv_vartime`], for public values only.

@@ -418,8 +418,8 @@ impl RawFq {
     }
 
     /// The inverse, `None` for zero. Variable time, as ark's `Field::inverse` is, and three
-    /// times faster than it (see `raw/inv.rs`).
-    pub fn inv(self) -> Option<Self> {
+    /// times faster than it (see `raw/inv.rs`): for public values only.
+    pub fn inv_vartime(self) -> Option<Self> {
         if self.is_zero() {
             return None;
         }
@@ -430,9 +430,21 @@ impl RawFq {
 
     /// The inverse in constant time, zero for zero: the fixed count of divsteps of
     /// `raw/inv.rs`, for a value that follows a secret.
-    pub fn inv_secret(self) -> Self {
+    pub fn inv_ct(self) -> Self {
         let x = inv::inv_mod_secret(&self.0, &FQ_INV);
         RawFq(mont_mul(x, FQ_R3, &FQ_MOD, FQ_N0))
+    }
+
+    /// [`Self::inv_vartime`] under the name that hides its timing.
+    #[deprecated(note = "variable time: call `inv_vartime`, or `inv_ct` for a secret")]
+    pub fn inv(self) -> Option<Self> {
+        self.inv_vartime()
+    }
+
+    /// [`Self::inv_ct`] under its old name.
+    #[deprecated(note = "renamed `inv_ct`")]
+    pub fn inv_secret(self) -> Self {
+        self.inv_ct()
     }
 
     #[inline(always)]
@@ -541,14 +553,30 @@ impl RawFq2 {
         Fq2::new(self.c0.to_fq(), self.c1.to_fq())
     }
 
-    /// The inverse, `None` for zero: `(c0 - c1 u) / (c0^2 + c1^2)`, one [`RawFq::inv`].
-    /// Variable time.
-    pub fn inv(self) -> Option<Self> {
-        let t = self.c0.sqr().add(self.c1.sqr()).inv()?;
+    /// The inverse, `None` for zero: `(c0 - c1 u) / (c0^2 + c1^2)`, one
+    /// [`RawFq::inv_vartime`]. Variable time: for public values only.
+    pub fn inv_vartime(self) -> Option<Self> {
+        let t = self.c0.sqr().add(self.c1.sqr()).inv_vartime()?;
         Some(RawFq2 {
             c0: self.c0.mul(t),
             c1: self.c1.mul(t).neg(),
         })
+    }
+
+    /// The inverse in constant time, zero for zero: `conj(x)` times [`RawFq::inv_ct`] of
+    /// the norm.
+    pub fn inv_ct(self) -> Self {
+        let t = self.norm().inv_ct();
+        RawFq2 {
+            c0: self.c0.mul(t),
+            c1: self.c1.mul(t).neg(),
+        }
+    }
+
+    /// [`Self::inv_vartime`] under the name that hides its timing.
+    #[deprecated(note = "variable time: call `inv_vartime`, or `inv_ct` for a secret")]
+    pub fn inv(self) -> Option<Self> {
+        self.inv_vartime()
     }
 
     #[inline(always)]
@@ -775,30 +803,32 @@ mod tests {
         ];
         for limbs in edge {
             let x = RawFq(limbs);
-            assert_eq!(x.inv().unwrap().to_fq(), x.to_fq().inverse().unwrap());
-            assert_eq!(x.inv_secret().to_fq(), x.to_fq().inverse().unwrap());
+            assert_eq!(
+                x.inv_vartime().unwrap().to_fq(),
+                x.to_fq().inverse().unwrap()
+            );
+            assert_eq!(x.inv_ct().to_fq(), x.to_fq().inverse().unwrap());
         }
         for _ in 0..20000 {
             let x = Fq::rand(&mut rng);
             assert_eq!(
-                RawFq::from_fq(&x).inv().unwrap().to_fq(),
+                RawFq::from_fq(&x).inv_vartime().unwrap().to_fq(),
                 x.inverse().unwrap()
             );
-            assert_eq!(
-                RawFq::from_fq(&x).inv_secret().to_fq(),
-                x.inverse().unwrap()
-            );
+            assert_eq!(RawFq::from_fq(&x).inv_ct().to_fq(), x.inverse().unwrap());
         }
         for _ in 0..2000 {
             let x = Fq2::rand(&mut rng);
             assert_eq!(
-                RawFq2::from_fq2(&x).inv().unwrap().to_fq2(),
+                RawFq2::from_fq2(&x).inv_vartime().unwrap().to_fq2(),
                 x.inverse().unwrap()
             );
+            assert_eq!(RawFq2::from_fq2(&x).inv_ct().to_fq2(), x.inverse().unwrap());
         }
-        assert!(RawFq::ZERO.inv().is_none());
-        assert!(RawFq::ZERO.inv_secret().is_zero());
-        assert!(RawFq2::ZERO.inv().is_none());
+        assert!(RawFq::ZERO.inv_vartime().is_none());
+        assert!(RawFq::ZERO.inv_ct().is_zero());
+        assert!(RawFq2::ZERO.inv_vartime().is_none());
+        assert!(RawFq2::ZERO.inv_ct().is_zero());
     }
 
     #[test]

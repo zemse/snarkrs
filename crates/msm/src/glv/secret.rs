@@ -19,7 +19,7 @@
 //! - A table entry is read by scanning all eight entries of its part under masks, and its
 //!   sign applied under a mask.
 //! - The round's shared inversion is the constant-time safegcd of
-//!   [`RawFq::inv_secret`](snarkrs_field::raw::RawFq::inv_secret).
+//!   [`RawFq::inv_ct`](snarkrs_field::raw::RawFq::inv_ct).
 //!
 //! What is left: an addition whose two points share an `x` cannot be done by the slope
 //! formula. Its ladder is flagged, carries on with a harmless denominator and is redone at
@@ -562,7 +562,7 @@ fn ladders<F: GlvField>(
     let at = |j: usize, d: usize| (j * dims + d) * TABLE;
 
     // The tables, from the points alone: variable time is fine here.
-    let vartime = |x: F::Norm| x.inv();
+    let vartime = |x: F::Norm| x.inv_vartime();
     if st.tab.len() < n * dims * TABLE {
         st.tab.resize(n * dims * TABLE, [F::ZERO; 2]);
     }
@@ -641,7 +641,7 @@ fn ladders<F: GlvField>(
             &st.den,
             &mut st.norm,
             &mut st.pre,
-            F::Norm::inv_secret,
+            F::Norm::inv_ct,
             |j, inv, other| {
                 step(j, inv);
                 if let Some((j2, inv2)) = other {
@@ -678,7 +678,7 @@ fn ladders<F: GlvField>(
                     &st.den,
                     &mut st.norm,
                     &mut st.pre,
-                    F::Norm::inv_secret,
+                    F::Norm::inv_ct,
                     |j, inv, other| {
                         acc[j] = dbl_with(acc[j], inv);
                         if let Some((j2, inv2)) = other {

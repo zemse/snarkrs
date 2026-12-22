@@ -121,7 +121,7 @@ fn shift_chunk<P: RawCurve>(inp: &[Affine<P>], outs: Vec<&mut [Affine<P>]>, c: u
                 acc = acc.mul(z[i]);
             }
         }
-        let mut inv = P::raw_inv(acc);
+        let mut inv = acc.inv_vartime();
         for i in (0..k).rev() {
             if z[i].is_zero() {
                 continue;

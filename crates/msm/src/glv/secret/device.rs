@@ -92,7 +92,7 @@ pub fn normalize<P: RawCurve>(v: &[[P::RF; 3]]) -> Vec<Affine<P>> {
             pre.push(acc);
             acc = acc.mul(norm(p));
         }
-        let mut inv = acc.inv_secret();
+        let mut inv = acc.inv_ct();
         for ((p, pre), o) in c.iter().zip(&pre).zip(out.iter_mut()).rev() {
             let z = p[2].inv_from_norm(inv.mul(*pre));
             inv = inv.mul(norm(p));

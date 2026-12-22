@@ -194,10 +194,10 @@ impl<P: BlsCurve> BucketFill<P> {
             pre[n - 1] = c;
             c = c.mul(self.dens[n - 1].norm());
         }
-        let ac = a
-            .mul(c)
-            .inv()
-            .expect("a zero denominator reached the inversion");
+        let ac = Some(a.mul(c))
+            .filter(|ac| !ac.is_zero())
+            .expect("a zero denominator reached the inversion")
+            .inv_ct();
         let (mut ia, mut ic) = (ac.mul(c), ac.mul(a));
         if n % 2 == 1 {
             let d = self.dens[n - 1];
@@ -518,10 +518,10 @@ fn segmented_running_sum<F: BlsField>(
             a = a.mul(nd[0]);
             c = c.mul(nd[1]);
         }
-        let ac = a
-            .mul(c)
-            .inv()
-            .expect("a zero denominator reached the inversion");
+        let ac = Some(a.mul(c))
+            .filter(|ac| !ac.is_zero())
+            .expect("a zero denominator reached the inversion")
+            .inv_ct();
         let (mut ia, mut ic) = (ac.mul(c), ac.mul(a));
         for i in (0..steps.len()).rev() {
             let (s, step_t, step_r) = steps[i];

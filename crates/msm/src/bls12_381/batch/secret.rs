@@ -15,7 +15,7 @@
 //!   per part a digit, for every ladder.
 //! - A table entry is read by scanning all eight entries of its part under masks, and its
 //!   sign applied under a mask.
-//! - The round's shared inversion is the constant-time safegcd of [`RawFq::inv`].
+//! - The round's shared inversion is the constant-time safegcd of [`RawFq::inv_ct`].
 //!
 //! What is left: an addition whose two points share an `x` cannot be done by the slope
 //! formula. Its ladder is flagged, carries on with a harmless denominator and is redone at
@@ -97,11 +97,11 @@ fn select<T: Copy>(m: u64, a: &T, b: &T) -> T {
     r
 }
 
-/// The inverse of a nonzero `x` by the constant-time safegcd of [`RawFq::inv`]: the same
-/// divsteps for every `x`. Its one test of the value is for zero, which a product of
-/// nonzero norms never is.
+/// The inverse of a nonzero `x` by the constant-time safegcd of [`RawFq::inv_ct`]: the
+/// same divsteps for every `x`, and no test of the value, zero going to zero, which a
+/// product of nonzero norms never is.
 pub(crate) fn inv_secret(x: RawFq) -> RawFq {
-    x.inv().expect("a product of nonzero norms")
+    x.inv_ct()
 }
 
 /// `floor(2^256 / lambda)`, 129 bits, little-endian, as `glv`'s.
@@ -443,7 +443,7 @@ fn ladders<P: BatchCurve>(st: &mut SecretState<P::F>, dig: &[u8], even: &[u8]) -
     let at = |j: usize, d: usize| (j * dims + d) * TABLE;
 
     // The tables, from the points alone: variable time is fine here.
-    let vartime = |x: RawFq| x.inv().expect("a product of nonzero norms");
+    let vartime = |x: RawFq| x.inv_vartime().expect("a product of nonzero norms");
     if st.tab.len() < n * dims * TABLE {
         st.tab.resize(n * dims * TABLE, [P::F::ZERO; 2]);
     }

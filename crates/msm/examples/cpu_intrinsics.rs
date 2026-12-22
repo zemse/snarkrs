@@ -9,6 +9,7 @@ use snarkrs_field::{
     AffineRepr, CurveGroup, Field, Fq, Fq2, Fr, G1Projective, G2Projective, PrimeField,
     UniformRand,
 };
+use snarkrs_msm::glv::GlvField;
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 
 #[path = "cpu_intrinsics/parallel.rs"]
@@ -198,7 +199,7 @@ fn field_probes(cfg: &Config) -> ProbeResult {
     primitive(
         "RawFq.raw_inv_bridge_reciprocal_chain",
         fq,
-        <g1::Config as RawCurve>::raw_inv,
+        <RawFq as GlvField>::inv_vartime,
         fq_hash,
         cfg,
     )?;
@@ -209,7 +210,7 @@ fn field_probes(cfg: &Config) -> ProbeResult {
     primitive(
         "RawFq2.raw_inv_bridge_reciprocal_chain",
         fq2,
-        <g2::Config as RawCurve>::raw_inv,
+        <RawFq2 as GlvField>::inv_vartime,
         fq2_hash,
         cfg,
     )?;
@@ -364,7 +365,7 @@ fn correctness() {
         assert_eq!(x.sqr().to_fq(), a.square());
         assert_eq!(x.add(y).to_fq(), a + b);
         assert_eq!(
-            <g1::Config as RawCurve>::raw_inv(x).to_fq(),
+            <RawFq as GlvField>::inv_vartime(x).to_fq(),
             a.inverse().unwrap()
         );
         let a = Fq2::rand(&mut rng);
@@ -375,7 +376,7 @@ fn correctness() {
         assert_eq!(x.sqr().to_fq2(), a.square());
         assert_eq!(x.add(y).to_fq2(), a + b);
         assert_eq!(
-            <g2::Config as RawCurve>::raw_inv(x).to_fq2(),
+            <RawFq2 as GlvField>::inv_vartime(x).to_fq2(),
             a.inverse().unwrap()
         );
     }

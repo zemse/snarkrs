@@ -574,7 +574,7 @@ fn invert_pairs_in<F: GlvField>(
     pre: &mut Vec<F>,
     f: impl FnMut(usize, F, Option<(usize, F)>),
 ) {
-    invert_pairs_by(den, pre, F::inv, f)
+    invert_pairs_by(den, pre, F::inv_vartime, f)
 }
 
 /// [`invert_pairs_in`] with the one field inversion done by `inv`.
@@ -642,7 +642,7 @@ mod tests {
             let mut seen = vec![false; n];
             invert_each(&den, &mut norm, &mut pre, |k, i| {
                 assert!(den[k].mul(i) == G::ONE, "n = {n}, k = {k}");
-                assert!(i == den[k].inv(), "n = {n}, k = {k}");
+                assert!(i == den[k].inv_vartime(), "n = {n}, k = {k}");
                 seen[k] = true;
             });
             assert!(seen.iter().all(|&s| s), "n = {n}");

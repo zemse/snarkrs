@@ -1633,14 +1633,14 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
     let mut x = RawFq::ONE.add(RawFq::ONE);
     let inv = time(reps, || {
         for _ in 0..k {
-            x = BlsField::inv(x.add(RawFq::ONE));
+            x = BlsField::inv_ct(x.add(RawFq::ONE));
         }
         std::hint::black_box(x);
     });
     let mut y = RawFq2::ONE.add(RawFq2::ONE);
     let inv2 = time(reps, || {
         for _ in 0..k {
-            y = BlsField::inv(y.add(RawFq2::ONE));
+            y = BlsField::inv_ct(y.add(RawFq2::ONE));
         }
         std::hint::black_box(y);
     });

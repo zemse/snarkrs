@@ -1007,8 +1007,8 @@ mod tests {
 
             // madd against an affine base, including base == acc and base == -acc
             let aff = |p: &Xyzz<RawFq>| {
-                let x = p.x.mul(p.zz.inv().unwrap());
-                let y = p.y.mul(p.zzz.inv().unwrap());
+                let x = p.x.mul(p.zz.inv_ct());
+                let y = p.y.mul(p.zzz.inv_ct());
                 (x, y)
             };
             let (bx, by) = aff(&b);
@@ -1050,8 +1050,8 @@ mod tests {
                 let (x, y) = if label == "gen" {
                     (x, y)
                 } else {
-                    let ux = a.x.mul(a.zz.inv().unwrap());
-                    let uy = a.y.mul(a.zzz.inv().unwrap());
+                    let ux = a.x.mul(a.zz.inv_ct());
+                    let uy = a.y.mul(a.zzz.inv_ct());
                     (ux, if label == "dbl" { uy } else { uy.neg() })
                 };
                 let mut want = a;

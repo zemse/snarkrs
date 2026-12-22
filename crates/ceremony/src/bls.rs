@@ -793,7 +793,7 @@ fn plus_minus_special<F: BlsField>(u: Pt<F>, t: Pt<F>) -> (Pt<F>, Pt<F>) {
         (u, None) => (u, u),
         (Some(u), Some(t)) => {
             // Same `x`: `t = u` or `t = -u`. No point of either group has `y = 0`.
-            let inv = u[1].double().inv();
+            let inv = u[1].double().inv_ct();
             let xx = u[0].sqr();
             let l = xx.double().add(xx).mul(inv);
             let x3 = l.sqr().sub(u[0].double());

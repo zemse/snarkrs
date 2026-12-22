@@ -433,14 +433,14 @@ on `589e4aad`, were 293 bodies and 394,425 instructions, and 244 and 358,657.
 from them, the BN254 lane ladder (`glv::secret::lanes`, with `ifma::invert_secret`, `leave`
 and the `Blk` kernels that are not inlined into it), the splits (`decompose_limbs`,
 `decompose4_limbs`, `split_lambda`, `split_z`), both safegcd inversions (`inv_mod_secret`,
-BLS12-381 `RawFq::inv`), the IFMA ladder (`run_secret`, `invert_fixed`, `pop`, `mul_wide`,
+BLS12-381 `RawFq::inv_ct`), the IFMA ladder (`run_secret`, `invert_fixed`, `pop`, `mul_wide`,
 `sqr_wide`, `leave`), what the device engines do on the host (`accel::secret::powers`,
 `split_words`, `normalize`, their BN254 twins in `glv::secret::device`, and the Metal and
 CUDA `ceremony::secret` modules with the Metal engines' `secret_` methods), and the key
 itself (`fr_from_rng_of`, `calculate_pubkey`, `create_ptau_key_of`, `create_delta_key_of`,
 `secret_mul_g1/g2`, `secret::invert`). The field kernels are inlined into these. Callees
 outside the list were read from `branches.py --calls`: the allocator, the pool, panics, the
-variable-time `RawFq::inv` and `ifma::invert` (reached from the table of odd multiples only,
+variable-time `RawFq::inv_vartime` and `ifma::invert` (reached from the table of odd multiples only,
 which is built from the points), and `exact` and `exact_sum`, finding 36's redo path. No
 division instruction appears outside the pool's chunk arithmetic.
 

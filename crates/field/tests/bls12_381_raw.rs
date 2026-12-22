@@ -138,8 +138,10 @@ fn fq_matches_ark() {
         check(w[0], w[1]);
     }
     for a in &v[..edges + 100] {
-        let inv = RawFq::from_fq(a).inv().map(|x| x.to_fq());
-        assert_eq!(inv, a.inverse(), "inv {a}");
+        let inv = RawFq::from_fq(a).inv_vartime().map(|x| x.to_fq());
+        assert_eq!(inv, a.inverse(), "inv_vartime {a}");
+        let inv = RawFq::from_fq(a).inv_ct().to_fq();
+        assert_eq!(inv, a.inverse().unwrap_or_default(), "inv_ct {a}");
     }
     // Chains, each result the next operand: outputs of the assembly, not ark's, as inputs.
     for a in &v[..edges + 100] {
@@ -173,10 +175,16 @@ fn fq2_matches_ark() {
         assert_eq!(x.mul(y).to_fq2(), a * b, "mul {a} {b}");
         assert_eq!(x.neg().to_fq2(), -a, "neg {a}");
         assert_eq!(x.sqr().to_fq2(), a.square(), "sqr {a}");
-        assert_eq!(x.inv().map(|z| z.to_fq2()), a.inverse(), "inv {a}");
+        assert_eq!(
+            x.inv_vartime().map(|z| z.to_fq2()),
+            a.inverse(),
+            "inv_vartime {a}"
+        );
+        let inv = x.inv_ct().to_fq2();
+        assert_eq!(inv, a.inverse().unwrap_or_default(), "inv_ct {a}");
         let n = BlsField::norm(x);
         if !a.is_zero() {
-            let ni = n.inv().unwrap();
+            let ni = n.inv_ct();
             assert_eq!(x.inv_from_norm(ni).to_fq2(), a.inverse().unwrap());
         }
     }

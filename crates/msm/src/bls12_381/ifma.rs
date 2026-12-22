@@ -651,7 +651,7 @@ fn put_lane(cols: &mut [[u64; 8]; N], l: usize, x: &Fq) {
 /// factor 2^64 turns `v^-1 2^-32` into `v^-1 2^32`, which is `v^-1` in the 2^416 domain.
 #[target_feature(enable = "avx512f,avx512ifma")]
 fn invert(x: &V) -> V {
-    invert_by(x, RawFq::inv)
+    invert_by(x, |x| (!x.is_zero()).then(|| x.inv_ct()))
 }
 
 /// [`invert`] on the variable-time [`RawFq::inv_vartime`], for lanes that hold public

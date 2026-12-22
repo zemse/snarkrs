@@ -585,7 +585,7 @@ impl<P: RawCurve> OnesFold<P> {
                 acc = acc.mul(dx);
             }
         }
-        let mut inv = P::raw_inv(acc);
+        let mut inv = acc.inv_vartime();
         for k in (0..half).rev() {
             let (lower, upper) = (self.xy[k], self.xy[k + half]);
             let dx = upper[0].sub(lower[0]);
@@ -1114,7 +1114,7 @@ impl<P: RawCurve> BatchFill<P> {
             prefix[n - 1] = c;
             c = c.mul(norms[n - 1]);
         }
-        let ac = a.mul(c).inv();
+        let ac = a.mul(c).inv_vartime();
         let (mut ia, mut ic) = (ac.mul(c), ac.mul(a));
         if n % 2 == 1 {
             self.apply(n - 1, dens[n - 1].inv_from_norm(ic.mul(prefix[n - 1])));
@@ -1440,7 +1440,7 @@ fn segmented_running_sums_at<P: RawCurve>(
             a = a.mul(nd[0]);
             c = c.mul(nd[1]);
         }
-        let ac = a.mul(c).inv();
+        let ac = a.mul(c).inv_vartime();
         let (mut ia, mut ic) = (ac.mul(c), ac.mul(a));
         for i in (0..steps.len()).rev() {
             let (s, step_t, step_r) = steps[i];
@@ -1533,7 +1533,7 @@ fn batch_invert<P: RawCurve>(v: &mut [P::RF]) {
         prefix.push(acc);
         acc = acc.mul(*d);
     }
-    let mut inv = P::raw_inv(acc);
+    let mut inv = acc.inv_vartime();
     for (d, &p) in v.iter_mut().zip(prefix.iter()).rev() {
         let next = inv.mul(*d);
         *d = inv.mul(p);

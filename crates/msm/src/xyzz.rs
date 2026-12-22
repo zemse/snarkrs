@@ -174,9 +174,12 @@ pub trait RawCurve: SWCurveConfig + Sized {
     /// `(x, y)` as raw limbs. Caller must have excluded the point at infinity.
     fn raw_xy(p: &Affine<Self>) -> (Self::RF, Self::RF);
     fn field_back(f: Self::RF) -> Self::BaseField;
-    /// Inverse of a nonzero element, variable time (`RawFq::inv`). Off the hot path:
-    /// the batch-affine fill calls it once per shared-inversion round, never per point.
-    fn raw_inv(f: Self::RF) -> Self::RF;
+    /// [`GlvField::inv_vartime`](crate::glv::GlvField::inv_vartime), which callers now
+    /// name.
+    #[deprecated(note = "call `GlvField::inv_vartime` on the field")]
+    fn raw_inv(f: Self::RF) -> Self::RF {
+        crate::glv::GlvField::inv_vartime(f)
+    }
 }
 
 impl RawCurve for snarkrs_field::g1::Config {
@@ -189,10 +192,6 @@ impl RawCurve for snarkrs_field::g1::Config {
     fn field_back(f: RawFq) -> snarkrs_field::Fq {
         f.to_fq()
     }
-    fn raw_inv(f: RawFq) -> RawFq {
-        f.inv()
-            .expect("raw_inv is only called on a nonzero denominator")
-    }
 }
 
 impl RawCurve for snarkrs_field::g2::Config {
@@ -204,10 +203,6 @@ impl RawCurve for snarkrs_field::g2::Config {
     #[inline(always)]
     fn field_back(f: RawFq2) -> snarkrs_field::Fq2 {
         f.to_fq2()
-    }
-    fn raw_inv(f: RawFq2) -> RawFq2 {
-        f.inv()
-            .expect("raw_inv is only called on a nonzero denominator")
     }
 }
 

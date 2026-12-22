@@ -245,8 +245,15 @@ pub trait BlsField: Copy + PartialEq + Send + Sync + core::fmt::Debug + 'static 
     fn mul(self, o: Self) -> Self;
     fn sqr(self) -> Self;
     fn double(self) -> Self;
-    /// The inverse, zero for zero.
-    fn inv(self) -> Self;
+    /// The inverse in constant time, zero for zero.
+    fn inv_ct(self) -> Self;
+    /// The inverse in variable time, zero for zero: for public values only.
+    fn inv_vartime(self) -> Self;
+    /// [`Self::inv_ct`] under the name that hides its timing.
+    #[deprecated(note = "call `inv_ct`, or `inv_vartime` for a public value")]
+    fn inv(self) -> Self {
+        self.inv_ct()
+    }
     /// `x conj(x)` down in `Fq`: `x` itself on `Fq`, `c0^2 + c1^2` on `Fq2`. Lets a batch
     /// inversion run its product chain in `Fq` on both groups.
     fn norm(self) -> RawFq;
@@ -289,22 +296,29 @@ impl RawFq {
         Fq::new_unchecked(BigInt::new(self.0))
     }
 
-    /// The inverse, `None` for zero. Constant time for a nonzero element (`inv`); the hot
-    /// loops amortise one over a batch.
-    pub fn inv(self) -> Option<Self> {
-        if self.is_zero() {
-            return None;
-        }
-        Some(RawFq(inv::fq_inv(&self.0)))
+    /// The inverse in constant time, zero for zero (`raw/inv.rs`); the hot loops amortise
+    /// one over a batch.
+    pub fn inv_ct(self) -> Self {
+        RawFq(inv::fq_inv(&self.0))
     }
 
-    /// [`Self::inv`] in variable time, about twice as fast: its time follows the value, so
-    /// it is for public values only, never one a contributor's secret or a witness enters.
+    /// The inverse, `None` for zero, in variable time and about twice as fast as
+    /// [`Self::inv_ct`]: its time follows the value, so it is for public values only, never
+    /// one a contributor's secret or a witness enters.
     pub fn inv_vartime(self) -> Option<Self> {
         if self.is_zero() {
             return None;
         }
         Some(RawFq(inv::fq_inv_vartime(&self.0)))
+    }
+
+    /// [`Self::inv_ct`], `None` for zero, under the name that hides its timing.
+    #[deprecated(note = "call `inv_ct`, or `inv_vartime` for a public value")]
+    pub fn inv(self) -> Option<Self> {
+        if self.is_zero() {
+            return None;
+        }
+        Some(self.inv_ct())
     }
 
     #[inline(always)]
@@ -390,8 +404,11 @@ impl BlsField for RawFq {
     fn double(self) -> Self {
         RawFq::double(self)
     }
-    fn inv(self) -> Self {
-        RawFq::inv(self).unwrap_or(RawFq::ZERO)
+    fn inv_ct(self) -> Self {
+        RawFq::inv_ct(self)
+    }
+    fn inv_vartime(self) -> Self {
+        RawFq::inv_vartime(self).unwrap_or(RawFq::ZERO)
     }
     #[inline(always)]
     fn norm(self) -> RawFq {
@@ -439,10 +456,25 @@ impl RawFq2 {
         Fq2::new(self.c0.to_fq(), self.c1.to_fq())
     }
 
-    /// The inverse, `None` for zero: `conj(x) / norm(x)`.
-    pub fn inv(self) -> Option<Self> {
-        let n = self.norm().inv()?;
+    /// The inverse in constant time, zero for zero: `conj(x) / norm(x)`.
+    pub fn inv_ct(self) -> Self {
+        self.inv_with(self.norm().inv_ct())
+    }
+
+    /// The inverse, `None` for zero, in variable time: for public values only.
+    pub fn inv_vartime(self) -> Option<Self> {
+        let n = self.norm().inv_vartime()?;
         Some(self.inv_with(n))
+    }
+
+    /// [`Self::inv_ct`], `None` for zero, under the name that hides its timing.
+    #[deprecated(note = "call `inv_ct`, or `inv_vartime` for a public value")]
+    pub fn inv(self) -> Option<Self> {
+        let n = self.norm();
+        if n.is_zero() {
+            return None;
+        }
+        Some(self.inv_with(n.inv_ct()))
     }
 
     #[inline(always)]
@@ -574,8 +606,11 @@ impl BlsField for RawFq2 {
     fn double(self) -> Self {
         RawFq2::double(self)
     }
-    fn inv(self) -> Self {
-        RawFq2::inv(self).unwrap_or(RawFq2::ZERO)
+    fn inv_ct(self) -> Self {
+        RawFq2::inv_ct(self)
+    }
+    fn inv_vartime(self) -> Self {
+        RawFq2::inv_vartime(self).unwrap_or(RawFq2::ZERO)
     }
     #[inline(always)]
     fn norm(self) -> RawFq {

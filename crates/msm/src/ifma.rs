@@ -442,7 +442,7 @@ fn invert8<F: Field + From<u64>>(f: &[F; 8], inverse: impl Fn(F) -> F) -> [F; 8]
 
 /// [`Lanes::invert`] on `Fq` with nothing that follows the values: the lanes joined by
 /// raw Montgomery products and the one inversion the constant-time safegcd of
-/// [`RawFq::inv_secret`]. A lane that is a multiple of `p` zeroes every lane.
+/// [`RawFq::inv_ct`]. A lane that is a multiple of `p` zeroes every lane.
 #[target_feature(enable = "avx512f,avx512ifma")]
 pub(crate) unsafe fn invert_secret(x: &V) -> V {
     let cols = store_lanes(&cond_sub(x, &P));
@@ -461,7 +461,7 @@ pub(crate) unsafe fn invert_secret(x: &V) -> V {
     // As `invert8`: `v^-1 2^-4` to `v^-1 2^4` by a factor 2^8, whose 2^256-domain limbs
     // are 2^264.
     const TWO_8: RawFq = RawFq(pow2_mod_p(264));
-    let mut inv = acc.inv_secret().mul(TWO_8);
+    let mut inv = acc.inv_ct().mul(TWO_8);
     let mut out = [[0u64; 8]; 5];
     for l in (0..8).rev() {
         let limbs = to_52(inv.mul(prefix[l]).0);
@@ -548,7 +548,10 @@ impl Lanes for V {
             *fl = lane_fq(&cols, l);
         }
         let inv = invert8(&f, |x| {
-            RawFq::from_fq(&x).inv().expect("inverse of zero").to_fq()
+            RawFq::from_fq(&x)
+                .inv_vartime()
+                .expect("inverse of zero")
+                .to_fq()
         });
         let mut out = [[0u64; 8]; 5];
         for (l, il) in inv.iter().enumerate() {
@@ -641,7 +644,7 @@ impl Lanes for V2 {
         }
         let inv = invert8(&f, |x| {
             RawFq2::from_fq2(&x)
-                .inv()
+                .inv_vartime()
                 .expect("inverse of zero")
                 .to_fq2()
         });

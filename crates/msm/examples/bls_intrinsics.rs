@@ -272,7 +272,7 @@ fn inv() {
     let raw = |t: usize| {
         let mut y = RawFq::from_fq(&(x + Fq::from(t as u64)));
         for _ in 0..N {
-            y = y.inv().unwrap().add(RawFq::ONE);
+            y = y.inv_ct().add(RawFq::ONE);
         }
         black_box(y);
     };

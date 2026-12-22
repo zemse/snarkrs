@@ -1383,7 +1383,7 @@ fn host_affine<G: CerGroup>(p: &Xyzz<G::Raw>) -> G::PackedAffine {
     if p.is_zero() || p.zzz.is_zero() {
         return G::affine_from_raw(G::Raw::ZERO, G::Raw::ZERO);
     }
-    G::affine_from_raw(p.x.mul(p.zz.inv()), p.y.mul(p.zzz.inv()))
+    G::affine_from_raw(p.x.mul(p.zz.inv_vartime()), p.y.mul(p.zzz.inv_vartime()))
 }
 
 /// The inverse of each segment's own accumulator, from ONE inversion.

@@ -2434,7 +2434,11 @@ fn settle<P: RawCurve>(sum: &[Xyzz<P::RF>], den: &mut Vec<P::RF>, acc: &mut [Aff
         den.push(all);
         all = all.mul(s.zz.mul(s.zzz));
     }
-    let mut inv = if den.is_empty() { all } else { P::raw_inv(all) };
+    let mut inv = if den.is_empty() {
+        all
+    } else {
+        all.inv_vartime()
+    };
     for (s, a) in sum.iter().zip(acc).rev() {
         if s.is_zero() {
             continue;

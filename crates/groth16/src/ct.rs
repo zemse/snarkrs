@@ -213,21 +213,19 @@ base_field!(
     snarkrs_field::Fq,
     from_fq,
     to_fq,
-    snarkrs_field::raw::RawFq::inv_secret
+    snarkrs_field::raw::RawFq::inv_ct
 );
 quadratic_field!(
     snarkrs_field::raw::RawFq2,
     snarkrs_field::raw::RawFq,
     snarkrs_field::Fq2
 );
-// BLS12-381's `RawFq::inv` is the constant-time safegcd; its one test is for zero, which
-// a product of nonzero norms never is.
 base_field!(
     snarkrs_field::bls12_381::raw::RawFq,
     snarkrs_field::bls12_381::Fq,
     from_fq,
     to_fq,
-    |x: snarkrs_field::bls12_381::raw::RawFq| x.inv().expect("a product of nonzero norms")
+    snarkrs_field::bls12_381::raw::RawFq::inv_ct
 );
 quadratic_field!(
     snarkrs_field::bls12_381::raw::RawFq2,
