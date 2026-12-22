@@ -46,6 +46,7 @@ pub use packed::{PackedBases, PackedG1, PackedG2};
 pub use shifted::{ShiftedBases, ShiftedG1, ShiftedG2};
 
 mod grouped;
+mod groups;
 mod packed;
 mod shifted;
 use snarkrs_field::wipe::{self, Wiped};
@@ -118,7 +119,7 @@ const MAX_WINDOW: u32 = 16;
 
 /// Prescan granularity. Small enough to balance, large enough that the two output vectors
 /// are worth appending rather than merging element by element.
-const SCAN_CHUNK: usize = 1 << 12;
+pub(crate) const SCAN_CHUNK: usize = 1 << 12;
 
 /// A point chunk must be at least this many times the bucket count to be worth splitting
 /// off: every extra chunk pays another full bucket reduction, `2 * 2^(c-1)` additions,
