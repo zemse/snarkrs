@@ -48,7 +48,7 @@ use snarkrs_field::{BigInteger, Fq, Fr, G1Affine, G2Affine, PrimeField};
 use snarkrs_formats::binfile::BinFile;
 
 use crate::setup::{S_HEADER, S_IC, ZKEY_MAX_VERSION};
-use crate::{CeremonyCurve, CeremonyError, Groth16Header, Groth16HeaderOf, SG1};
+use crate::{CeremonyCurve, CeremonyError, Groth16Header, Groth16HeaderOf};
 
 /// The verifier contract's source for the zkey at `zkey`. Backs `snarkjs zkey export
 /// solidityverifier`.
@@ -80,23 +80,31 @@ fn contract(zkey: &Path, allow_unblinded: bool) -> Result<String, CeremonyError>
             "no Solidity verifier for a {curve} key"
         )));
     }
+    let (header, ic) = export_points::<snarkrs_field::Bn254>(zkey, allow_unblinded)?;
+    Ok(render(&header, &ic))
+}
+
+/// What every verifier export reads from a zkey: the header and IC, through the protocol
+/// check, the `gamma_g2 != delta_g2` refusal unless `allow_unblinded`, and
+/// [`check_export_points`]. The zkey must be on `C`.
+pub(crate) fn export_points<C: CeremonyCurve>(
+    zkey: &Path,
+    allow_unblinded: bool,
+) -> Result<(Groth16HeaderOf<C>, Vec<C::G1Affine>), CeremonyError> {
     let file = BinFile::open(zkey, b"zkey", ZKEY_MAX_VERSION)?;
     crate::contribute::check_protocol(&file)?;
-    let header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
+    let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
     if !allow_unblinded {
         header.check_blinded()?;
     }
     let ic_bytes = file.unique_section(S_IC)?;
-    let n_ic = header.n_public as usize + 1;
-    snarkrs_formats::binfile::expect_records(ic_bytes, n_ic, SG1, S_IC)?;
+    snarkrs_formats::binfile::expect_records(ic_bytes, header.n_public as usize + 1, C::SG1, S_IC)?;
     let ic = ic_bytes
-        .as_chunks::<SG1>()
-        .0
-        .iter()
-        .map(|b| snarkrs_formats::binfile::g1(b))
+        .chunks_exact(C::SG1)
+        .map(snarkrs_formats::binfile::g1_of::<C>)
         .collect::<Result<Vec<_>, _>>()?;
     check_export_points(&header, &ic)?;
-    Ok(render(&header, &ic))
+    Ok((header, ic))
 }
 
 /// The loader's gates for a verifier export ([`snarkrs_formats::ProvingKey::load`]): none
@@ -304,21 +312,7 @@ fn solidity_verifier_bls12_381(
     zkey: &Path,
     allow_unblinded: bool,
 ) -> Result<String, CeremonyError> {
-    use snarkrs_field::bls12_381::Bls12_381;
-    let file = BinFile::open(zkey, b"zkey", ZKEY_MAX_VERSION)?;
-    crate::contribute::check_protocol(&file)?;
-    let header = Groth16HeaderOf::<Bls12_381>::read(file.unique_section(S_HEADER)?)?;
-    if !allow_unblinded {
-        header.check_blinded()?;
-    }
-    let ic_bytes = file.unique_section(S_IC)?;
-    let sg1 = <Bls12_381 as CeremonyCurve>::SG1;
-    snarkrs_formats::binfile::expect_records(ic_bytes, header.n_public as usize + 1, sg1, S_IC)?;
-    let ic = ic_bytes
-        .chunks_exact(sg1)
-        .map(snarkrs_formats::binfile::g1_of::<Bls12_381>)
-        .collect::<Result<Vec<_>, _>>()?;
-    check_export_points(&header, &ic)?;
+    let (header, ic) = export_points::<snarkrs_field::bls12_381::Bls12_381>(zkey, allow_unblinded)?;
     Ok(render_bls12_381(&header, &ic))
 }
 

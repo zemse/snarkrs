@@ -29,10 +29,8 @@ use std::path::Path;
 
 use serde_json::Value;
 use snarkrs_field::{Bn254, Fq, Fq2, G1Affine, G2Affine, Pairing};
-use snarkrs_formats::binfile::BinFile;
 
-use crate::setup::{S_HEADER, S_IC};
-use crate::{CeremonyError, Groth16Header, SG1};
+use crate::CeremonyError;
 
 /// A coordinate as snarkjs writes it: the normal-form integer in decimal.
 ///
@@ -96,23 +94,7 @@ fn g2_json(p: &G2Affine) -> Value {
 /// alongside it. [`verification_key_json`] hands back the `Value` for callers that only
 /// read fields; [`export_verification_key`] formats from this list so the file matches.
 fn fields(zkey: &Path, allow_unblinded: bool) -> Result<Vec<(&'static str, Value)>, CeremonyError> {
-    let file = BinFile::open(zkey, b"zkey", crate::setup::ZKEY_MAX_VERSION)?;
-    crate::contribute::check_protocol(&file)?;
-    let header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
-    if !allow_unblinded {
-        header.check_blinded()?;
-    }
-
-    let ic_bytes = file.unique_section(S_IC)?;
-    let n_ic = header.n_public as usize + 1;
-    snarkrs_formats::binfile::expect_records(ic_bytes, n_ic, SG1, S_IC)?;
-    let ic: Vec<G1Affine> = ic_bytes
-        .as_chunks::<SG1>()
-        .0
-        .iter()
-        .map(|b| Ok(snarkrs_formats::binfile::g1(b)?))
-        .collect::<Result<_, CeremonyError>>()?;
-    crate::solidity::check_export_points(&header, &ic)?;
+    let (header, ic) = crate::solidity::export_points::<Bn254>(zkey, allow_unblinded)?;
     Ok(key_fields(
         &header.alpha_g1,
         &header.beta_g2,
