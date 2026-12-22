@@ -97,13 +97,13 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 <tr><th align="right">g16 cuda (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td><code>railgun-01x01</code></td><td align="right">20,135</td><td align="right">22.7</td><td align="right">118.4</td><td align="right">171.6</td><td align="right"></td></tr>
-<tr><td><code>tornado</code></td><td align="right">28,275</td><td align="right">31.0</td><td align="right">196.9</td><td align="right">300.5</td><td align="right"></td></tr>
-<tr><td><code>sha256</code></td><td align="right">59,281</td><td align="right">15.5</td><td align="right">98.0</td><td align="right">177.0</td><td align="right"></td></tr>
-<tr><td><code>railgun-13x01</code></td><td align="right">141,276</td><td align="right">115.0</td><td align="right">692.0</td><td align="right">1180.2</td><td align="right"></td></tr>
-<tr><td><code>rsa2048</code></td><td align="right">190,945</td><td align="right">51.7</td><td align="right">371.4</td><td align="right">774.7</td><td align="right"></td></tr>
-<tr><td><code>keccak256</code></td><td align="right">239,176</td><td align="right">41.1</td><td align="right">350.7</td><td align="right">665.7</td><td align="right"></td></tr>
-<tr><td><code>anon-aadhaar</code></td><td align="right">1,115,080</td><td align="right">309.6</td><td align="right">2526.7</td><td align="right">5371.4</td><td align="right"></td></tr>
+<tr><td><code>railgun-01x01</code></td><td align="right">20,135</td><td align="right">13.4</td><td align="right">100.2</td><td align="right">139.3</td><td align="right"></td></tr>
+<tr><td><code>tornado</code></td><td align="right">28,275</td><td align="right">18.9</td><td align="right">164.5</td><td align="right">225.6</td><td align="right"></td></tr>
+<tr><td><code>sha256</code></td><td align="right">59,281</td><td align="right">11.6</td><td align="right">83.6</td><td align="right">128.2</td><td align="right"></td></tr>
+<tr><td><code>railgun-13x01</code></td><td align="right">141,276</td><td align="right">58.8</td><td align="right">427.9</td><td align="right">905.1</td><td align="right"></td></tr>
+<tr><td><code>rsa2048</code></td><td align="right">190,945</td><td align="right">37.2</td><td align="right">320.4</td><td align="right">510.7</td><td align="right"></td></tr>
+<tr><td><code>keccak256</code></td><td align="right">239,176</td><td align="right">30.5</td><td align="right">302.5</td><td align="right">475.8</td><td align="right"></td></tr>
+<tr><td><code>anon-aadhaar</code></td><td align="right">1,115,080</td><td align="right">213.9</td><td align="right">2377.9</td><td align="right">3894.8</td><td align="right"></td></tr>
 </tbody>
 </table>
 
@@ -111,6 +111,19 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 > process per proof. Its cold numbers are in `bench/results/machines/`.
 
 > note: g16 cpu here is built with `RUSTFLAGS="-C target-feature=+adx,+bmi2"`, as the x86_64 release binaries are. A build without the flags now runs the same field assembly, choosing the mulx multiply at run time when CPUID reports ADX and BMI2, and measured 1.5% to 3.0% slower on this box. Before that dispatch it was 1.5x to 1.6x slower and lost to rapidsnark on the two smallest circuits.
+
+**proving (warm), BLS12-381 against BN254** on the same circuits, as on the M2 Max:
+
+| program        | constraints | BLS12-381 cuda (ms) | BLS12-381 cpu (ms) | BN254 cuda (ms) | BN254 cpu (ms) |
+| -------------- | ----------: | ------------------: | -----------------: | --------------: | -------------: |
+| `js_2x2_d16`   |      10,153 |                33.0 |              102.0 |            11.1 |           61.5 |
+| `js_8x8_d32`   |      70,357 |                81.8 |              439.9 |            42.1 |          251.2 |
+| `js_16x16_d32` |     140,261 |               130.4 |              795.2 |            75.9 |          434.2 |
+
+> both tables at `7e1ec06b` on 2026-12-22, built with `+adx,+bmi2`. The BLS12-381 table is
+> medians of three interleaved rounds of 15 verified proofs. rapidsnark was built from its
+> upstream `9f2d959` for this run, so its column moved with it (19% to 33% faster than the
+> 98eb883 record) and compares only with g16 from the same session.
 
 > note: constraint count is a poor predictor of proving time. e.g. `railgun-13x01` has fewer constraints than `keccak256` but takes more to prove.
 
@@ -240,7 +253,7 @@ js_16x16_d32 (2^18 domain):
 | wgpu, Chrome on M2 Max | 257 ms | 248 ms |
 | wgpu, Safari 27.2 on M2 Max | 829-909 ms | |
 | wgpu, Safari on iPhone 17 Pro (iOS 26.3) | 9.7 s | |
-| cuda, T4 | 136 ms | 75 ms |
+| cuda, T4 (g4dn.2xlarge) | 130 ms | 76 ms |
 
 `--backend auto` picks Metal from a 2^15 domain where it is built, then CUDA once the CPU's
 share passes about 3,500 points a thread (between js_1x1_d8 and js_2x2_d16 on a T4's four
@@ -254,7 +267,7 @@ so MSMs are cut at 1 M additions a submission there against 4 M elsewhere. The S
 iPhone rows are from before wgpu ran the witness MSMs grouped by value and cut a piece's
 submissions in time (Chrome was 816 ms then, native 309), and have not been run again.
 The cpu, metal and native wgpu rows are `snarkrs bench` warm, medians of three interleaved
-rounds of 15 proofs on 2026-12-22 at `7e1ec06b`; Chrome's BLS12-381 cell is the speed test
+rounds of 15 proofs on 2026-12-22 at `7e1ec06b`, the T4's too; Chrome's BLS12-381 cell is the speed test
 page's warm median the same day, and its BN254 cell is from 2026-12-09, as js_16x16_d32 is
 not on the page's BN254 ladder.
 
