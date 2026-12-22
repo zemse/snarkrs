@@ -81,6 +81,7 @@ fn contract(zkey: &Path, allow_unblinded: bool) -> Result<String, CeremonyError>
         )));
     }
     let file = BinFile::open(zkey, b"zkey", ZKEY_MAX_VERSION)?;
+    crate::contribute::check_protocol(&file)?;
     let header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
     if !allow_unblinded {
         header.check_blinded()?;
@@ -305,6 +306,7 @@ fn solidity_verifier_bls12_381(
 ) -> Result<String, CeremonyError> {
     use snarkrs_field::bls12_381::Bls12_381;
     let file = BinFile::open(zkey, b"zkey", ZKEY_MAX_VERSION)?;
+    crate::contribute::check_protocol(&file)?;
     let header = Groth16HeaderOf::<Bls12_381>::read(file.unique_section(S_HEADER)?)?;
     if !allow_unblinded {
         header.check_blinded()?;

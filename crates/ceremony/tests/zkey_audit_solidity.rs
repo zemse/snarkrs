@@ -275,3 +275,57 @@ fn the_exports_refuse_what_the_loader_refuses() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A plonk or fflonk zkey has its own section 2, which the verifier exports read far
+/// enough to give a confusing error before they skipped the protocol id. Section 1
+/// patched to plonk's 2 is now refused as that, by every export, on both curves.
+#[test]
+fn the_exports_refuse_a_key_of_another_protocol() {
+    for (curve, root) in [("bn254", "artifacts"), ("bls12-381", "artifacts-bls12381")] {
+        let zkey = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench")
+            .join(root)
+            .join("tiny_mul/circuit.zkey");
+        if !zkey.is_file() {
+            resources::skip(format_args!("no {}", zkey.display()));
+            continue;
+        }
+        let dir = tmp_dir(&format!("protocol-{curve}"));
+        let file = snarkrs_formats::binfile::BinFile::open(&zkey, b"zkey", 2).unwrap();
+        let s1 = file.sections().iter().find(|s| s.id == 1).unwrap().start;
+        drop(file);
+        let mut bytes = std::fs::read(&zkey).unwrap();
+        bytes[s1..s1 + 4].copy_from_slice(&2u32.to_le_bytes());
+        let bad = dir.join("plonk.zkey");
+        std::fs::write(&bad, &bytes).unwrap();
+
+        let mut got = vec![
+            (
+                "formats vkey",
+                snarkrs_formats::export_json::zkey_export_verificationkey(&bad, Vec::new())
+                    .map_err(|e| e.to_string()),
+            ),
+            (
+                "solidity",
+                snarkrs_ceremony::solidity::solidity_verifier(&bad)
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+            ),
+        ];
+        if curve == "bn254" {
+            got.push((
+                "ceremony vkey",
+                snarkrs_ceremony::vkey::export_verification_key(&bad, &dir.join("vkey.json"))
+                    .map_err(|e| e.to_string()),
+            ));
+        }
+        for (what, got) in got {
+            let err = got.expect_err(&format!("{curve}: {what} exported a plonk key"));
+            assert!(
+                err.contains("unsupported protocol id 2"),
+                "{curve}: {what}: {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

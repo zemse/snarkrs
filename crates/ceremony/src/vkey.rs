@@ -97,6 +97,7 @@ fn g2_json(p: &G2Affine) -> Value {
 /// read fields; [`export_verification_key`] formats from this list so the file matches.
 fn fields(zkey: &Path, allow_unblinded: bool) -> Result<Vec<(&'static str, Value)>, CeremonyError> {
     let file = BinFile::open(zkey, b"zkey", crate::setup::ZKEY_MAX_VERSION)?;
+    crate::contribute::check_protocol(&file)?;
     let header = Groth16Header::read(file.unique_section(S_HEADER)?)?;
     if !allow_unblinded {
         header.check_blinded()?;

@@ -214,6 +214,12 @@ pub fn zkey_export_verificationkey_allowing_unblinded<W: Write>(
 
 fn vkey_export<W: Write>(zkey: &Path, out: W, allow_unblinded: bool) -> Result<(), ZkeyError> {
     let file = BinFile::open(zkey, b"zkey", ZKEY_VKEY_MAX_VERSION)?;
+    // A plonk or fflonk section 2 would otherwise parse far enough to give a confusing
+    // error.
+    let protocol = Cursor::new(file.unique_section(1)?, 1).u32()?;
+    if protocol != 1 {
+        return Err(ZkeyError::UnsupportedProtocol(protocol));
+    }
     let mut w = JsonWriter::new(BufWriter::new(out));
     let mut s2 = Cursor::new(file.unique_section(2)?, 2);
     let n8q = s2.u32()? as usize;
