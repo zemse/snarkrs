@@ -7,6 +7,7 @@
 //! The root re-exports are BN254's. BLS12-381 is reached through [`bls12_381`], and code
 //! that serves both is generic over [`Curve`].
 
+pub mod ct;
 pub mod curve;
 pub mod raw;
 pub mod wipe;

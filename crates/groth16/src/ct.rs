@@ -18,6 +18,7 @@
 //! groups of both curves here: their orders are odd.
 
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
+use snarkrs_field::ct::{mask, select, zero_mask};
 
 /// A field element on raw Montgomery limbs: the operations stage 11 runs, none of which
 /// branches on a value.
@@ -48,26 +49,6 @@ pub trait Fe: Copy + Send + Sync + 'static {
     fn inv_secret(self) -> Self;
     /// Zero the limbs where they are, past the optimiser.
     fn wipe(&mut self);
-}
-
-/// All ones for `true`.
-#[inline(always)]
-pub(crate) fn mask(b: bool) -> u64 {
-    (b as u64).wrapping_neg()
-}
-
-#[inline(always)]
-fn select_limbs<const N: usize>(m: u64, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
-    // Through `black_box`: a mask the compiler can see is all ones or zero makes the blend
-    // a select, and a select a branch.
-    let m = core::hint::black_box(m);
-    core::array::from_fn(|i| b[i] ^ ((a[i] ^ b[i]) & m))
-}
-
-#[inline(always)]
-fn zero_mask_limbs<const N: usize>(a: &[u64; N]) -> u64 {
-    let or = a.iter().fold(0, |acc, w| acc | w);
-    ((or | or.wrapping_neg()) >> 63).wrapping_sub(1)
 }
 
 macro_rules! base_field {
@@ -111,11 +92,11 @@ macro_rules! base_field {
             }
             #[inline(always)]
             fn select(m: u64, a: &Self, b: &Self) -> Self {
-                Self(select_limbs(m, &a.0, &b.0))
+                Self(select(m, &a.0, &b.0))
             }
             #[inline(always)]
             fn zero_mask(&self) -> u64 {
-                zero_mask_limbs(&self.0)
+                zero_mask(&self.0)
             }
             #[inline(always)]
             fn norm(self) -> Self {

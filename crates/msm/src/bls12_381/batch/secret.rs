@@ -34,13 +34,13 @@
 
 use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::point::GLV_LAMBDA;
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFr, FR_MOD};
+use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFr};
 use snarkrs_field::bls12_381::Fr;
+use snarkrs_field::ct::{self, mask, select, Dit};
 
 use super::{
     add_with, dbl_with, exact_sum, invert_pairs_by, BatchCurve, BatchState, Pt, MAX_DIMS, TABLE, Z,
 };
-use crate::glv::secret::Dit;
 
 /// Bits a digit: radix 16, odd digits, the eight odd multiples of [`TABLE`].
 pub(crate) const WIN: u32 = 4;
@@ -65,36 +65,6 @@ pub struct SecretWork {
 /// Digits of a part of `P`.
 pub(crate) fn digits<P: BatchCurve>() -> usize {
     (P::PART_BITS / WIN) as usize + 1
-}
-
-/// All ones for `true`.
-#[inline(always)]
-fn mask(b: bool) -> u64 {
-    (b as u64).wrapping_neg()
-}
-
-/// `a` where `m` is all ones, `b` where it is zero, word by word.
-#[inline(always)]
-fn select<T: Copy>(m: u64, a: &T, b: &T) -> T {
-    const {
-        assert!(size_of::<T>().is_multiple_of(8) && align_of::<T>() == 8);
-    }
-    let mut r = *b;
-    // Through `black_box`: a mask the compiler can see is all ones or zero makes the blend
-    // a select, and a run of selects over a table a branch on the digit that picks them.
-    let m = core::hint::black_box(m);
-    // SAFETY: `T` is `Copy`, made of whole u64 words with no padding (limb arrays and
-    // structs of them), so every word is initialised and any word pattern taken from two
-    // valid values word-wise is read back only as one of the two.
-    unsafe {
-        let n = size_of::<T>() / 8;
-        let (pa, pr) = (a as *const T as *const u64, &mut r as *mut T as *mut u64);
-        for i in 0..n {
-            let (x, y) = (pa.add(i).read(), pr.add(i).read());
-            pr.add(i).write(y ^ ((x ^ y) & m));
-        }
-    }
-    r
 }
 
 /// The inverse of a nonzero `x` by the constant-time safegcd of [`RawFq::inv_ct`]: the
@@ -359,37 +329,24 @@ pub fn scale_secret_in<P: BatchCurve>(
     work
 }
 
-/// `a b` by one Montgomery product on the raw limbs, whose reduction is a masked
-/// subtraction (`cmov` or `csel` in the assembly kernels, a blend in the portable one).
-/// ark's own product ends on a compare and branch against the modulus. No [`Dit`] of its
-/// own: setting it costs more than the product, so a caller outside a guard takes one.
+/// `a b` with a masked reduction: [`snarkrs_field::ct::fr_mul`] on BLS12-381.
 #[inline]
 pub fn fr_mul(a: &Fr, b: &Fr) -> Fr {
-    RawFr::from_fr(a).mul(RawFr::from_fr(b)).to_fr()
+    ct::fr_mul(a, b)
 }
 
-/// `base^exp` by [`fr_mul`], for a secret base. The exponent is public: which products
-/// run follows its bits and nothing else.
+/// `base^exp` for a secret base and a public exponent: [`snarkrs_field::ct::fr_pow`] on
+/// BLS12-381.
+#[inline]
 pub fn fr_pow(base: &Fr, exp: &[u64]) -> Fr {
-    let _dit = Dit::on();
-    let mut r = RawFr::ONE;
-    let b = RawFr::from_fr(base);
-    for i in (0..exp.len() * 64).rev() {
-        r = r.mul(r);
-        if exp[i / 64] >> (i % 64) & 1 == 1 {
-            r = r.mul(b);
-        }
-    }
-    r.to_fr()
+    ct::fr_pow(base, exp)
 }
 
-/// `1 / x` for a secret nonzero `x`, as `x^(r - 2)` by [`fr_pow`]: the same products for
-/// every `x`, where ark's inverse is a binary GCD whose steps follow the value. Zero
-/// comes back as zero.
+/// `1 / x` for a secret nonzero `x`, zero for zero: [`snarkrs_field::ct::fr_inv`] on
+/// BLS12-381.
+#[inline]
 pub fn fr_inv(x: &Fr) -> Fr {
-    let mut e = FR_MOD;
-    e[0] -= 2;
-    fr_pow(x, &e)
+    ct::fr_inv(x)
 }
 
 /// Points per task of [`scale_secret`], which is also the batch its ladders share an

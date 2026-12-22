@@ -51,7 +51,8 @@
 use ark_ec::short_weierstrass::Affine;
 use ark_ec::CurveGroup;
 use ark_ff::PrimeField;
-use snarkrs_field::raw::{RawField, RawFr, FR_MOD};
+use snarkrs_field::ct::{self, mask, select, zero_mask};
+use snarkrs_field::raw::{RawField, RawFr};
 use snarkrs_field::Fr;
 
 use super::batch::invert_pairs_by;
@@ -84,134 +85,12 @@ pub struct SecretWork {
     pub redone: u64,
 }
 
-/// PSTATE.DIT set on this thread for as long as the guard lives, on an aarch64 core that
-/// has FEAT_DIT, and put back as it was when it drops; nothing elsewhere. With it set, the
-/// data-processing instructions the field layer runs on take a time independent of their
-/// operands, and on Apple's M3 and later the data memory-dependent prefetcher stays off.
-/// The secret entry points of this module and of `bls12_381::batch::secret` take one.
-/// x86_64 has no equivalent a process can set: DOITM is a bit of an MSR, the kernel's.
-pub struct Dit {
-    #[cfg(target_arch = "aarch64")]
-    prev: Option<bool>,
-    /// PSTATE is the thread's: the guard must drop where it was made.
-    _thread: core::marker::PhantomData<*const ()>,
-}
-
-impl Dit {
-    #[inline]
-    pub fn on() -> Self {
-        #[cfg(target_arch = "aarch64")]
-        let prev = std::arch::is_aarch64_feature_detected!("dit").then(|| {
-            // SAFETY: the core has FEAT_DIT, just checked, and the bit changes timing alone.
-            unsafe {
-                let prev = dit::get();
-                dit::set(true);
-                prev
-            }
-        });
-        Dit {
-            #[cfg(target_arch = "aarch64")]
-            prev,
-            _thread: core::marker::PhantomData,
-        }
-    }
-
-    /// Whether PSTATE.DIT is set on this thread; `false` where there is none.
-    pub fn is_set() -> bool {
-        #[cfg(target_arch = "aarch64")]
-        if std::arch::is_aarch64_feature_detected!("dit") {
-            // SAFETY: as in `on`.
-            return unsafe { dit::get() };
-        }
-        false
-    }
-}
-
-impl Drop for Dit {
-    #[inline]
-    fn drop(&mut self) {
-        #[cfg(target_arch = "aarch64")]
-        if let Some(prev) = self.prev {
-            // SAFETY: as in `on`; `prev` is only `Some` on a core with FEAT_DIT.
-            unsafe { dit::set(prev) }
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-mod dit {
-    use core::arch::asm;
-
-    /// No `nomem`: the asm is then a compiler barrier, so loads and stores of the ladder are
-    /// not moved out of the window.
-    #[target_feature(enable = "dit")]
-    pub(super) unsafe fn get() -> bool {
-        let v: u64;
-        asm!("mrs {}, DIT", out(reg) v, options(nostack, preserves_flags));
-        v >> 24 & 1 == 1
-    }
-
-    #[target_feature(enable = "dit")]
-    pub(super) unsafe fn set(on: bool) {
-        if on {
-            asm!("msr DIT, #1", options(nostack, preserves_flags));
-        } else {
-            asm!("msr DIT, #0", options(nostack, preserves_flags));
-        }
-    }
-}
+/// The PSTATE.DIT guard, at its old path: [`snarkrs_field::ct::Dit`].
+pub use snarkrs_field::ct::Dit;
 
 /// Digits of a part on `F`.
 pub fn digits<F: GlvField>() -> usize {
     (F::PART_BITS / WIN) as usize + 1
-}
-
-/// All ones for `true`.
-#[inline(always)]
-fn mask(b: bool) -> u64 {
-    (b as u64).wrapping_neg()
-}
-
-/// `a` where `m` is all ones, `b` where it is zero, word by word.
-#[inline(always)]
-fn select<T: Copy>(m: u64, a: &T, b: &T) -> T {
-    const {
-        assert!(size_of::<T>().is_multiple_of(8) && align_of::<T>() == 8);
-    }
-    let mut r = *b;
-    // Through `black_box`: a mask the compiler can see is all ones or zero makes the blend
-    // a select, and a run of selects over a table a branch on the digit that picks them.
-    let m = core::hint::black_box(m);
-    // SAFETY: `T` is `Copy`, made of whole u64 words with no padding (limb arrays and
-    // structs of them), so every word is initialised and any word pattern taken from two
-    // valid values word-wise is read back only as one of the two.
-    unsafe {
-        let n = size_of::<T>() / 8;
-        let (pa, pr) = (a as *const T as *const u64, &mut r as *mut T as *mut u64);
-        for i in 0..n {
-            let (x, y) = (pa.add(i).read(), pr.add(i).read());
-            pr.add(i).write(y ^ ((x ^ y) & m));
-        }
-    }
-    r
-}
-
-/// All ones when every word of `x` is zero: a field element's test for zero without the
-/// early exit a comparison may take.
-#[inline(always)]
-fn zero_mask<T: Copy>(x: &T) -> u64 {
-    const {
-        assert!(size_of::<T>().is_multiple_of(8) && align_of::<T>() == 8);
-    }
-    let mut or = 0u64;
-    // SAFETY: as in `select`, `T` is whole initialised u64 words.
-    unsafe {
-        let p = x as *const T as *const u64;
-        for i in 0..size_of::<T>() / 8 {
-            or |= p.add(i).read();
-        }
-    }
-    ((or | or.wrapping_neg()) >> 63).wrapping_sub(1)
 }
 
 /// The digits of every ladder: `dig[(j dims + d) digits + i]` is digit `i` of part `d` of
@@ -421,37 +300,23 @@ where
     mul_batch_secret_in(st, &input, scalars, points)
 }
 
-/// `a b` by one Montgomery product on the raw limbs, whose reduction is a masked
-/// subtraction (`cmov` or `csel` in the assembly kernels, a blend in the portable one).
-/// ark's own product ends on a compare and branch against the modulus. No [`Dit`] of its
-/// own: setting it costs more than the product, so a caller outside a guard takes one.
+/// `a b` with a masked reduction: [`snarkrs_field::ct::fr_mul`] on BN254.
 #[inline]
 pub fn fr_mul(a: &Fr, b: &Fr) -> Fr {
-    RawFr::from_fr(a).mul(RawFr::from_fr(b)).to_fr()
+    ct::fr_mul(a, b)
 }
 
-/// `base^exp` by [`fr_mul`], for a secret base. The exponent is public: which products
-/// run follows its bits and nothing else.
+/// `base^exp` for a secret base and a public exponent: [`snarkrs_field::ct::fr_pow`] on
+/// BN254.
+#[inline]
 pub fn fr_pow(base: &Fr, exp: &[u64]) -> Fr {
-    let _dit = Dit::on();
-    let mut r = RawFr::ONE;
-    let b = RawFr::from_fr(base);
-    for i in (0..exp.len() * 64).rev() {
-        r = r.mul(r);
-        if exp[i / 64] >> (i % 64) & 1 == 1 {
-            r = r.mul(b);
-        }
-    }
-    r.to_fr()
+    ct::fr_pow(base, exp)
 }
 
-/// `1 / x` for a secret nonzero `x`, as `x^(r - 2)` by [`fr_pow`]: the same products for
-/// every `x`, where ark's inverse is a binary GCD whose steps follow the value. Zero
-/// comes back as zero.
+/// `1 / x` for a secret nonzero `x`, zero for zero: [`snarkrs_field::ct::fr_inv`] on BN254.
+#[inline]
 pub fn fr_inv(x: &Fr) -> Fr {
-    let mut e = FR_MOD;
-    e[0] -= 2;
-    fr_pow(x, &e)
+    ct::fr_inv(x)
 }
 
 /// Points per task of [`scale_secret`], which is also the batch its ladders share an
@@ -854,44 +719,11 @@ mod tests {
         );
     }
 
-    /// The guard sets DIT where the core has it and puts back what it found, whether that
-    /// was clear or set, nested or not, and the secret entry points leave it as they found it.
+    /// The secret entry points leave DIT as they found it (the guard's own nesting is
+    /// `snarkrs_field::ct`'s test).
     #[test]
-    fn dit_is_set_inside_and_restored_after() {
-        let has = {
-            #[cfg(target_arch = "aarch64")]
-            {
-                std::arch::is_aarch64_feature_detected!("dit")
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                false
-            }
-        };
+    fn dit_is_restored_after_the_entry_points() {
         let before = Dit::is_set();
-        {
-            let _outer = Dit::on();
-            assert_eq!(Dit::is_set(), has);
-            {
-                let _inner = Dit::on();
-                assert_eq!(Dit::is_set(), has);
-            }
-            assert_eq!(Dit::is_set(), has, "an inner guard keeps the outer's");
-        }
-        assert_eq!(Dit::is_set(), before);
-        if has {
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: the core has FEAT_DIT.
-            unsafe {
-                dit::set(true);
-                drop(Dit::on());
-                assert!(Dit::is_set(), "a guard over a set DIT leaves it set");
-                dit::set(false);
-                drop(Dit::on());
-                assert!(!Dit::is_set(), "a guard over a clear DIT leaves it clear");
-                dit::set(before);
-            }
-        }
         let g = Projective::<g1::Config>::generator().into_affine();
         let mut got = vec![g; 3];
         scale_secret_in(&mut SecretState::default(), &mut got, &[Fr::from(5u64); 3]);

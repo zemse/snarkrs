@@ -137,12 +137,11 @@ impl Groth16Curve for Bn254 {
     }
 
     fn fr_limbs_secret(k: &Fr) -> [u64; 4] {
-        use snarkrs_field::raw::RawFr;
-        RawFr::from_fr(k).mul(RawFr([1, 0, 0, 0])).0
+        snarkrs_field::ct::fr_limbs(k)
     }
 
     fn fr_mul_secret(a: &Fr, b: &Fr) -> Fr {
-        snarkrs_msm::glv::secret::fr_mul(a, b)
+        snarkrs_field::ct::fr_mul(a, b)
     }
 }
 
@@ -165,15 +164,14 @@ impl Groth16Curve for snarkrs_field::bls12_381::Bls12_381 {
     }
 
     fn fr_limbs_secret(k: &snarkrs_field::bls12_381::Fr) -> [u64; 4] {
-        use snarkrs_field::bls12_381::raw::RawFr;
-        RawFr::from_fr(k).mul(RawFr([1, 0, 0, 0])).0
+        snarkrs_field::ct::fr_limbs(k)
     }
 
     fn fr_mul_secret(
         a: &snarkrs_field::bls12_381::Fr,
         b: &snarkrs_field::bls12_381::Fr,
     ) -> snarkrs_field::bls12_381::Fr {
-        snarkrs_msm::bls12_381::batch::fr_mul(a, b)
+        snarkrs_field::ct::fr_mul(a, b)
     }
 }
 
