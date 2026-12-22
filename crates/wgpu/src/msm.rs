@@ -66,44 +66,39 @@ pub const RECODE_BITS: u32 = 255;
 /// WGSL leaves indeterminate.
 pub const MAX_WINDOW: u32 = 16;
 
-/// Whether an MSM's cost may depend on the scalar values. The wgpu twin of `snarkrs_msm`'s
-/// and `snarkrs_metal::msm::Work`, decided per [`crate::batch::Group`] and inherited by the
-/// plans built over it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Work {
-    /// No scalar is classified or skipped: every one of the `n` scalars emits one entry per
-    /// window, a zero digit into one of [`DUMMY_ROWS`] rows behind the real buckets that
-    /// nothing reads, and the window is priced for `n` scalars. The ones pass is off and
-    /// the merge is the fixed tree of `msm_fold_*` rather than a walk per bucket. The
-    /// window width, every buffer, every dispatch and the number of mixed additions then
-    /// follow the key (`n`, and which bases are at infinity) and not the witness.
-    ///
-    /// That closes the channel of "Remote Side-Channel Attacks on Anonymous Transactions"
-    /// (USENIX Security 2020), which recovered Zcash witness sparsity from proving time.
-    /// The accumulation is `msm_segmented_constant_*`, which decides nothing by branching
-    /// on an entry (a run boundary, a padded iteration, a base at infinity and a digit's
-    /// sign are all selects) and adds with the complete formulas
-    /// (`gen::points::proj_ops`); the merge is the fixed tree of `msm_fold_*`, written the
-    /// same way; and the reduce adds with the complete formulas too. So every thread's
-    /// instruction stream, loads, stores and field products are the key's, and an empty
-    /// bucket or slot costs what a full one does. It is not constant time in the strict
-    /// sense: which bucket a digit names still follows its value, so the digit pipeline's
-    /// atomics contend by occupancy and the accumulation's and fold's stores land on
-    /// witness-chosen addresses, as in every Pippenger over a bucket layout; see
-    /// `crate::backend::WgpuProver::constant_work` for what that leaves and measures.
-    /// Stages 0 to 4 were fixed-shape already: the gather multiplies every term and the
-    /// field prelude reduces with `select`.
-    ///
-    /// What it costs is what the zeros and ones were saving, so it is priced per circuit
-    /// on `crate::backend::WgpuProver::constant_work`.
-    Constant,
-    /// Zero scalars are dropped, one scalars go to the ones pass or, where the host counted
-    /// few of them, to the buckets ([`DigitPlan::ones_in_buckets`]), the window is sized for
-    /// the rest. Running time, buffer sizes and the dispatch geometry then follow how many
-    /// witness entries are zero or one.
-    #[default]
-    Variable,
-}
+/// The MSM policy, as the wgpu MSM plans it, decided per [`crate::batch::Group`] and
+/// inherited by the plans built over it.
+///
+/// [`Work::Constant`]: no scalar is classified or skipped. Every one of the `n` scalars emits
+/// one entry per window, a zero digit into one of [`DUMMY_ROWS`] rows behind the real buckets
+/// that nothing reads, and the window is priced for `n` scalars. The ones pass is off and the
+/// merge is the fixed tree of `msm_fold_*` rather than a walk per bucket. The window width,
+/// every buffer, every dispatch and the number of mixed additions then follow the key (`n`,
+/// and which bases are at infinity) and not the witness.
+///
+/// That closes the channel of "Remote Side-Channel Attacks on Anonymous Transactions"
+/// (USENIX Security 2020), which recovered Zcash witness sparsity from proving time. The
+/// accumulation is `msm_segmented_constant_*`, which decides nothing by branching on an
+/// entry (a run boundary, a padded iteration, a base at infinity and a digit's sign are all
+/// selects) and adds with the complete formulas (`gen::points::proj_ops`); the merge is the
+/// fixed tree of `msm_fold_*`, written the same way; and the reduce adds with the complete
+/// formulas too. So every thread's instruction stream, loads, stores and field products are
+/// the key's, and an empty bucket or slot costs what a full one does. It is not constant time
+/// in the strict sense: which bucket a digit names still follows its value, so the digit
+/// pipeline's atomics contend by occupancy and the accumulation's and fold's stores land on
+/// witness-chosen addresses, as in every Pippenger over a bucket layout; see
+/// `crate::backend::WgpuProver::constant_work` for what that leaves and measures. Stages 0 to
+/// 4 were fixed-shape already: the gather multiplies every term and the field prelude
+/// reduces with `select`.
+///
+/// What it costs is what the zeros and ones were saving, so it is priced per circuit on
+/// `crate::backend::WgpuProver::constant_work`.
+///
+/// [`Work::Variable`]: zero scalars are dropped, one scalars go to the ones pass or, where
+/// the host counted few of them, to the buckets ([`DigitPlan::ones_in_buckets`]), the window
+/// is sized for the rest. Running time, buffer sizes and the dispatch geometry then follow
+/// how many witness entries are zero or one.
+pub use snarkrs_field::Work;
 
 /// Dummy rows per window under [`Work::Constant`]. A power of two, so a scalar's row is
 /// its index masked; several rather than one only so the zero digits' atomics spread over

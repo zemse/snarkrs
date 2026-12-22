@@ -78,7 +78,7 @@ fn worth_grouping(members: usize, groups: usize) -> bool {
 /// The tuned BLS12-381 CPU backend. Its pool is the global rayon pool.
 #[derive(Default)]
 pub struct BlsCpuBackend {
-    constant_work: bool,
+    work: Work,
     shifted: bool,
 }
 
@@ -105,7 +105,7 @@ impl BlsCpuBackend {
     /// proof as [`BlsCpuBackend::new`].
     pub fn constant_work() -> Self {
         Self {
-            constant_work: true,
+            work: Work::Constant,
             ..Self::default()
         }
     }
@@ -121,9 +121,7 @@ impl Backend<Bls12_381> for BlsCpuBackend {
         pk: ProvingKeyOf<Bls12_381>,
     ) -> Result<Box<dyn PreparedCircuit<Bls12_381>>, ProveError> {
         let mut circuit = BlsCpuCircuit::new(pk)?;
-        if self.constant_work {
-            circuit.work = Work::Constant;
-        }
+        circuit.work = self.work;
         let fallback = if self.shifted {
             MemPolicy::Auto
         } else {

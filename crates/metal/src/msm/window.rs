@@ -9,42 +9,37 @@ const _: () = assert!(RECODE_BITS == snarkrs_msm::RECODE_BITS);
 /// Caps the bucket array at 2^15 points per window.
 const MAX_WINDOW: u32 = 16;
 
-/// Whether an MSM's cost may depend on the scalar values. The Metal twin of
-/// `snarkrs_msm`'s, decided per scalar upload so a plan built over the buffer inherits it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Work {
-    /// No scalar is classified or skipped: every one of the `n` scalars emits one entry
-    /// per window, a zero digit into one of [`DUMMY_ROWS`] rows behind the real buckets
-    /// that nothing reads, and the window is priced for `n` scalars over the full 255
-    /// bits. The window width, every buffer, every dispatch and the number of mixed
-    /// additions then follow the key (`n`, and which bases are at infinity) and not the
-    /// witness.
-    ///
-    /// That closes the channel of "Remote Side-Channel Attacks on Anonymous
-    /// Transactions" (USENIX Security 2020), which recovered Zcash witness sparsity from
-    /// proving time. The accumulation is `msm_segmented_constant_*`, which decides
-    /// nothing by branching on an entry (a run boundary, a skipped point, a base at
-    /// infinity and a digit's sign are all selects) and adds with the complete
-    /// formulas (`Proj` in msm.metal); the merge is the fixed tree of `msm_fold_*`
-    /// rather than a walk per bucket, written the same way; and the reduce adds with the
-    /// complete formulas too. So every thread's instruction stream, loads, stores and
-    /// field products are the key's, and an empty bucket or slot costs what a full one
-    /// does. It is not constant time in the strict sense: which bucket a digit names
-    /// still follows its value, so the digit pipeline's atomics contend by occupancy
-    /// and the accumulation's and fold's stores land on witness-chosen addresses, as in
-    /// every Pippenger over a bucket layout; see
-    /// [`MetalBackend::constant_work`](crate::MetalBackend::constant_work) for what that
-    /// leaves and measures.
-    ///
-    /// What it costs is what the zeros and ones were saving, so it is priced per
-    /// circuit in `MetalBackend::constant_work`: about a quarter on a dense witness,
-    /// 2.7-4.2x on a bit-heavy one.
-    Constant,
-    /// Zero scalars are dropped, one scalars go to the ones gather, the window is sized
-    /// for the rest over the bits they actually use. Running time, buffer sizes and the
-    /// dispatch geometry then follow how many witness entries are zero or one.
-    Variable,
-}
+/// The MSM policy, as the Metal MSM plans it, decided per scalar upload so a plan built over
+/// the buffer inherits it.
+///
+/// [`Work::Constant`]: no scalar is classified or skipped. Every one of the `n` scalars emits
+/// one entry per window, a zero digit into one of [`DUMMY_ROWS`] rows behind the real buckets
+/// that nothing reads, and the window is priced for `n` scalars over the full 255 bits. The
+/// window width, every buffer, every dispatch and the number of mixed additions then follow
+/// the key (`n`, and which bases are at infinity) and not the witness.
+///
+/// That closes the channel of "Remote Side-Channel Attacks on Anonymous Transactions"
+/// (USENIX Security 2020), which recovered Zcash witness sparsity from proving time. The
+/// accumulation is `msm_segmented_constant_*`, which decides nothing by branching on an
+/// entry (a run boundary, a skipped point, a base at infinity and a digit's sign are all
+/// selects) and adds with the complete formulas (`Proj` in msm.metal); the merge is the
+/// fixed tree of `msm_fold_*` rather than a walk per bucket, written the same way; and the
+/// reduce adds with the complete formulas too. So every thread's instruction stream, loads,
+/// stores and field products are the key's, and an empty bucket or slot costs what a full
+/// one does. It is not constant time in the strict sense: which bucket a digit names still
+/// follows its value, so the digit pipeline's atomics contend by occupancy and the
+/// accumulation's and fold's stores land on witness-chosen addresses, as in every Pippenger
+/// over a bucket layout; see [`MetalBackend::constant_work`](crate::MetalBackend::constant_work)
+/// for what that leaves and measures.
+///
+/// What it costs is what the zeros and ones were saving, so it is priced per circuit in
+/// `MetalBackend::constant_work`: about a quarter on a dense witness, 2.7-4.2x on a
+/// bit-heavy one.
+///
+/// [`Work::Variable`]: zero scalars are dropped, one scalars go to the ones gather, the
+/// window is sized for the rest over the bits they actually use. Running time, buffer sizes
+/// and the dispatch geometry then follow how many witness entries are zero or one.
+pub use snarkrs_field::Work;
 
 /// Dummy rows per window under [`Work::Constant`]. A power of two, so a thread's row is
 /// its index masked; several rather than one only so the zero digits' atomics spread

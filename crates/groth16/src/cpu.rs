@@ -25,7 +25,7 @@ const RAW_ONE: RawFr = RawFr(Fr::ONE.0 .0);
 /// `RAYON_NUM_THREADS` or build a `ThreadPoolBuilder` instead.
 #[derive(Default)]
 pub struct CpuBackend {
-    constant_work: bool,
+    work: Work,
     shifted: bool,
 }
 
@@ -50,7 +50,7 @@ impl CpuBackend {
     /// on a bit-heavy one; see `snarkrs_msm::CpuMsm::constant_work`.
     pub fn constant_work() -> Self {
         Self {
-            constant_work: true,
+            work: Work::Constant,
             ..Self::default()
         }
     }
@@ -62,8 +62,8 @@ impl Backend for CpuBackend {
     }
     fn prepare(&self, pk: ProvingKey) -> Result<Box<dyn PreparedCircuit>, ProveError> {
         let mut circuit = CpuCircuit::new(pk)?;
-        circuit.constant_work = self.constant_work;
-        circuit.msm.constant_work = self.constant_work;
+        circuit.work = self.work;
+        circuit.msm.constant_work = self.work == Work::Constant;
         let fallback = if self.shifted {
             MemPolicy::Auto
         } else {
@@ -93,7 +93,7 @@ pub struct CpuCircuit {
     msm: CpuMsm,
     /// Stage 0 multiplies every term, with no zero or one shortcut, as Metal's gather does
     /// under `Work::Constant`. The MSMs read their own copy in `msm`.
-    constant_work: bool,
+    work: Work,
     /// `h_query` then `l_query`, the key's only copy of either. `h_and_msms` runs one MSM
     /// over all of it with the private witness behind H, as the proof only uses the sum.
     hl_query: Vec<G1Affine>,
@@ -359,7 +359,7 @@ impl CpuCircuit {
             coset_shift_inv: coset_shift.inverse().expect("a root of unity is nonzero"),
             ntt: CpuNtt::new(),
             msm: CpuMsm::new(),
-            constant_work: false,
+            work: Work::Variable,
             group: match std::env::var("G16_CPU_GROUP").as_deref() {
                 Ok("0") => Some(false),
                 Ok("1") => Some(true),
@@ -371,7 +371,10 @@ impl CpuCircuit {
     /// The witness by value, if its MSMs are to run grouped: not under constant work,
     /// where what the grouping does is the witness's.
     fn groups(&self, witness: &[Fr]) -> Option<Groups> {
-        if self.constant_work || self.msm.constant_work || self.group == Some(false) {
+        if self.work == Work::Constant
+            || self.msm.work() == Work::Constant
+            || self.group == Some(false)
+        {
             return None;
         }
         Groups::of(witness, |members, groups| {
@@ -488,7 +491,7 @@ impl CpuCircuit {
             // is the leak.
             let w = RawFr::from_fr(&witness[signal[k] as usize]);
             let v = RawFr::from_fr(&values[value_id[k] as usize]);
-            if !self.constant_work {
+            if self.work == Work::Variable {
                 if w.is_zero() {
                     continue;
                 }
@@ -1359,7 +1362,7 @@ mod tests {
         };
         let variable = CpuCircuit::new(pk).unwrap();
         let mut constant = CpuCircuit::new(pk2).unwrap();
-        constant.constant_work = true;
+        constant.work = Work::Constant;
         let n = variable.n_vars();
         let mut rng = ark_std::test_rng();
         let witnesses = [
@@ -1467,9 +1470,9 @@ mod tests {
             assert_eq!((a.a_g1, a.b_g1, a.b_g2), (b.a_g1, b.b_g1, b.b_g2));
             assert_eq!(a.l_g1 + a.h_g1, b.l_g1 + b.h_g1);
         }
-        grouped.constant_work = true;
+        grouped.work = Work::Constant;
         assert!(grouped.groups(&[v; 4]).is_none());
-        grouped.constant_work = false;
+        grouped.work = Work::Variable;
         grouped.msm.constant_work = true;
         assert!(grouped.groups(&[v; 4]).is_none());
         assert!(worth_grouping(100, 80) && !worth_grouping(100, 81));
@@ -1503,7 +1506,7 @@ mod tests {
         tabled.packed = Packed::build(&tabled, MemPolicy::Auto);
         let mut constant = load().unwrap();
         constant.group = Some(true);
-        constant.constant_work = true;
+        constant.work = Work::Constant;
         constant.msm.constant_work = true;
         assert!(constant.groups(&witness).is_none());
         let mut t = StageTimings::default();

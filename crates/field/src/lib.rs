@@ -10,9 +10,11 @@
 pub mod curve;
 pub mod raw;
 pub mod wipe;
+pub mod work;
 
 pub use ark_bn254::{g1, g2, Bn254, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 pub use curve::{Curve, CurveId};
+pub use work::Work;
 
 /// BLS12-381's types, named as the root names BN254's.
 pub mod bls12_381 {

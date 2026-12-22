@@ -146,27 +146,24 @@ const WIDE_MERGE_BLOCKS: usize = 640;
 /// the card from there; see [`variable_slice_len`].
 const SLICE_LEN: usize = 64;
 
-/// Whether scalar values may change the MSM schedule.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Work {
-    /// Classify zeros and ones and size the plan for the general scalars.
-    #[default]
-    Variable,
-    /// Port of Metal/WebGPU constant work: every scalar emits in every window,
-    /// zero digits accumulate into dummy rows, and a fixed complete-addition tree
-    /// folds spills. No separate ones pass or host classification is performed. The
-    /// accumulation is `msm_segmented_constant_*`, which decides nothing by branching on
-    /// an entry (a run boundary, a padded iteration, a base at infinity and a digit's sign
-    /// are all selects) and adds with the complete formulas; the fold is written the same
-    /// way and the reduce adds with the complete formulas too, so every thread's
-    /// instruction stream, loads, stores and field products are the key's. See
-    /// [`CudaMsm::constant_work`] for what that leaves and what it costs.
-    ///
-    /// This is not constant time. Which bucket a digit names still follows its value, so
-    /// the digit pipeline's atomics contend by occupancy and the accumulation's and fold's
-    /// stores land on witness-chosen addresses; the host combine tests for the identity.
-    Constant,
-}
+/// The MSM policy, as the CUDA MSM plans it.
+///
+/// [`Work::Variable`]: classify zeros and ones and size the plan for the general scalars.
+///
+/// [`Work::Constant`]: the port of Metal/WebGPU constant work. Every scalar emits in every
+/// window, zero digits accumulate into dummy rows, and a fixed complete-addition tree folds
+/// spills. No separate ones pass or host classification is performed. The accumulation is
+/// `msm_segmented_constant_*`, which decides nothing by branching on an entry (a run
+/// boundary, a padded iteration, a base at infinity and a digit's sign are all selects) and
+/// adds with the complete formulas; the fold is written the same way and the reduce adds
+/// with the complete formulas too, so every thread's instruction stream, loads, stores and
+/// field products are the key's. See [`CudaMsm::constant_work`] for what that leaves and
+/// what it costs.
+///
+/// This is not constant time. Which bucket a digit names still follows its value, so the
+/// digit pipeline's atomics contend by occupancy and the accumulation's and fold's stores
+/// land on witness-chosen addresses; the host combine tests for the identity.
+pub use snarkrs_field::Work;
 
 const DUMMY_ROWS: usize = 64;
 

@@ -367,26 +367,22 @@ impl<P: BlsCurve> Bases<P> {
     }
 }
 
-/// Whether an MSM's cost may depend on the scalar values, as BN254's
-/// `CpuMsm::constant_work`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Work {
-    /// Both GLV halves of every scalar whose base is not at infinity go through the bucket
-    /// loop, a zero half included, and a zero digit costs a mixed addition into a bucket
-    /// nobody reads. Which bases are at infinity is fixed by the key, so the entry count,
-    /// the window width, the ranges, every allocation and the number of additions depend on
-    /// the key and not on the witness.
-    ///
-    /// Not constant time: the batched fill's conflict rounds, the order of bucket hits and
-    /// the GLV split's final correction (zero to two subtractions) still follow the scalar
-    /// values, and a dummy addition is an XYZZ madd where a bucket visit is a batched
-    /// affine one.
-    Constant,
-    /// Zero scalars, zero halves and zero digits are skipped, so running time and
-    /// allocation size follow how many witness entries are zero.
-    #[default]
-    Variable,
-}
+/// The MSM policy, as the BLS12-381 CPU MSM plans it, which BN254's
+/// `CpuMsm::constant_work` also picks.
+///
+/// [`Work::Constant`]: both GLV halves of every scalar whose base is not at infinity go
+/// through the bucket loop, a zero half included, and a zero digit costs a mixed addition
+/// into a bucket nobody reads. Which bases are at infinity is fixed by the key, so the entry
+/// count, the window width, the ranges, every allocation and the number of additions depend
+/// on the key and not on the witness.
+///
+/// Not constant time: the batched fill's conflict rounds, the order of bucket hits and the
+/// GLV split's final correction (zero to two subtractions) still follow the scalar values,
+/// and a dummy addition is an XYZZ madd where a bucket visit is a batched affine one.
+///
+/// [`Work::Variable`]: zero scalars, zero halves and zero digits are skipped, so running
+/// time and allocation size follow how many witness entries are zero.
+pub use snarkrs_field::Work;
 
 /// The scalars that reach the buckets: `idx[k]` is the slot in [`Bases::xy`] that the
 /// half-scalar `val[k]` multiplies. Bases at infinity are already gone, and under

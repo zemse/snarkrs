@@ -231,7 +231,8 @@ impl CpuMsm {
         }
     }
 
-    fn work(&self) -> Work {
+    /// The `constant_work` field as the [`Work`] the MSMs plan under.
+    pub fn work(&self) -> Work {
         if self.constant_work {
             Work::Constant
         } else {
@@ -240,30 +241,28 @@ impl CpuMsm {
     }
 }
 
-/// Whether the MSM's cost may depend on the scalar values.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Work {
-    /// Every scalar whose base is not the point at infinity goes through the bucket loop,
-    /// and a zero digit costs a mixed addition into a bucket nobody reads. Which bases are
-    /// at infinity is fixed by the key, so the scalar count, the window width, every
-    /// allocation and the number of additions depend on the key and not on the witness.
-    ///
-    /// That closes the channel of "Remote Side-Channel Attacks on Anonymous Transactions"
-    /// (USENIX Security 2020), which recovered Zcash witness sparsity from proving time. It
-    /// is not constant time in the strict sense: the batched fill's conflict rounds and the
-    /// order of bucket hits still depend on the digit values, as in every Pippenger.
-    ///
-    /// What it costs is what the witness's zeros and ones were saving, so it is priced per
-    /// circuit. Warm CPU proofs on the M2 Max, 15 reps, three alternating rounds against the
-    /// variable-time path: js_16x16_d32 399-404 ms against 390-392 (+2.5%), keccak256
-    /// 520-534 against 161-162 (3.3x), rsa2048 668-700 against 169-170 (about 4x). The
-    /// earlier "under 2%" held for the dense circuits only.
-    Constant,
-    /// Zero scalars are dropped, one scalars cost one addition in total, and the window is
-    /// sized for the rest. Running time, allocation size and the number of Montgomery
-    /// reductions then follow how many witness entries are zero or one.
-    Variable,
-}
+/// The MSM policy, as the BN254 CPU MSM plans it.
+///
+/// [`Work::Constant`]: every scalar whose base is not the point at infinity goes through the
+/// bucket loop, and a zero digit costs a mixed addition into a bucket nobody reads. Which
+/// bases are at infinity is fixed by the key, so the scalar count, the window width, every
+/// allocation and the number of additions depend on the key and not on the witness.
+///
+/// That closes the channel of "Remote Side-Channel Attacks on Anonymous Transactions"
+/// (USENIX Security 2020), which recovered Zcash witness sparsity from proving time. It is
+/// not constant time in the strict sense: the batched fill's conflict rounds and the order of
+/// bucket hits still depend on the digit values, as in every Pippenger.
+///
+/// What it costs is what the witness's zeros and ones were saving, so it is priced per
+/// circuit. Warm CPU proofs on the M2 Max, 15 reps, three alternating rounds against the
+/// variable-time path: js_16x16_d32 399-404 ms against 390-392 (+2.5%), keccak256 520-534
+/// against 161-162 (3.3x), rsa2048 668-700 against 169-170 (about 4x). The earlier "under 2%"
+/// held for the dense circuits only.
+///
+/// [`Work::Variable`]: zero scalars are dropped, one scalars cost one addition in total, and
+/// the window is sized for the rest. Running time, allocation size and the number of
+/// Montgomery reductions then follow how many witness entries are zero or one.
+pub use snarkrs_field::Work;
 
 impl Default for CpuMsm {
     fn default() -> Self {
