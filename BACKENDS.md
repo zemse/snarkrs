@@ -60,7 +60,7 @@ BLS12-381, constant work runs on the CPU, Metal, WGPU and CUDA
 These are capability boundaries, not a promise that every ceremony command uses a GPU.
 Unsupported CLI selections fail before input/output work or entropy prompts rather than
 silently substituting CPU. Supported accelerators still require their build feature and
-runtime. See the [selection gates](bin/snarkrs/src/main.rs) and
+runtime. See the [selection gates](bin/snarkrs/src/lib.rs) and
 [prepared-circuit contract](crates/groth16/src/lib.rs).
 
 On BLS12-381 the key scale of a contribution (`powersoftau contribute`, `challenge
