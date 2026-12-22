@@ -150,15 +150,10 @@ pub fn wtns_bytes(w: &[Fr]) -> Vec<u8> {
 pub use snarkrs_formats::wtns::wtns_bytes_of;
 
 /// Zero a witness in place, through volatile writes the optimiser cannot drop. Any of
-/// snarkrs' scalar fields; BN254's [`Fr`] is one.
+/// snarkrs' scalar fields; BN254's [`Fr`] is one. [`snarkrs_field::wipe::scrub_slice`].
+#[inline]
 pub fn scrub<P: ark_ff::FpConfig<4>>(w: &mut [ark_ff::Fp256<P>]) {
-    for x in w.iter_mut() {
-        for limb in x.0 .0.iter_mut() {
-            // SAFETY: `limb` is a valid, aligned, exclusive `&mut u64`.
-            unsafe { core::ptr::write_volatile(limb, 0) };
-        }
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    snarkrs_field::wipe::scrub_slice(w);
 }
 
 /// [`wtns_bytes`] to a file. The byte image is zeroed once it is written.

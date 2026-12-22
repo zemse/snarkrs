@@ -383,23 +383,11 @@ impl<C: Curve> Drop for HPolyOf<C> {
     }
 }
 
-/// Zero a witness-derived vector so the stores survive: volatile writes the optimiser may
-/// not drop as dead, then one fence.
-///
-/// Not `zeroize`'s slice impl, which is correct and costs a fence per element on one
-/// thread: 4-7% of a warm CPU proof on js_16x16_d32 and keccak256 for H plus stage 0's B
-/// and C. This is the same writes spread over the pool, with the fence paid once.
+/// Zero a witness-derived vector so the stores survive, [`snarkrs_field::wipe::scrub_slice`]
+/// on a 4-limb field.
+#[inline]
 pub fn scrub<P: ark_ff::FpConfig<4>>(v: &mut [ark_ff::Fp256<P>]) {
-    use rayon::prelude::*;
-    v.par_chunks_mut(1 << 12).for_each(|chunk| {
-        for x in chunk {
-            for limb in x.0 .0.iter_mut() {
-                // SAFETY: `limb` is a valid, aligned, exclusive `&mut u64`.
-                unsafe { core::ptr::write_volatile(limb, 0) };
-            }
-        }
-    });
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    snarkrs_field::wipe::scrub_slice(v);
 }
 
 impl<C: Curve> HPolyOf<C> {

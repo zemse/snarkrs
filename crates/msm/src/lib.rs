@@ -513,7 +513,7 @@ impl<P: SWCurveConfig> Drop for Prescan<'_, P> {
 }
 
 /// Zero `v` through volatile writes spread over the pool, then one fence. The same writes
-/// as `snarkrs_groth16::scrub`, over `BigInt` rather than `Fr`.
+/// as `snarkrs_field::wipe::scrub_slice`, over `BigInt` rather than `Fr`.
 fn scrub(v: &mut [BigInt]) {
     v.par_chunks_mut(SCAN_CHUNK).for_each(|chunk| {
         for x in chunk {
