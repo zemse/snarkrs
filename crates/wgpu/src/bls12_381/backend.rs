@@ -11,10 +11,11 @@
 //! their own; B-in-G2 its own when it runs on the device), each sealed and read back on
 //! its own, so a submission macOS cuts short under load is the only thing run again.
 //! Every submission is idempotent: it clears or fully rewrites everything it reads that an
-//! earlier attempt could have left half written. In a browser a piece over
-//! `msm::SUBMIT_MADDS` is cut into several submissions, since Chrome loses the device on a
-//! kill rather than letting it be retried: the piece keeps its one sort and its one plan,
-//! a level 0 runs as dispatches of a few entries of every slice, and a submission ends
+//! earlier attempt could have left half written. A piece over `msm::SUBMIT_MADDS` is cut
+//! into several submissions, since Chrome loses the device on a kill rather than letting
+//! it be retried, and natively an uncut level 0 is one dispatch of tens of milliseconds
+//! that macOS kills beside another GPU client (`submit_budget`): the piece keeps its one
+//! sort and its one plan, a level 0 runs as dispatches of a few entries of every slice, and a submission ends
 //! between two of them or before a job's levels and reduction
 //! (`pipes::Steps::submissions`), the sorted entries, the slices' sums, the slots and the
 //! buckets staying on the device from one to the next.
@@ -1247,15 +1248,26 @@ impl BlsWgpuCircuit {
 
 /// The work one MSM submission may hold, in [`Plan::seg_cost`]'s units: a piece over it
 /// is several ([`Steps::submissions`]). [`super::msm::SUBMIT_MADDS`] in a browser
-/// ([`super::msm::SUBMIT_MADDS_IOS`] on iOS), where a killed submission loses the device;
-/// natively none, since the seal catches a kill and the piece runs again, unless `G16_BLS_SUBMIT` (millions) sets one.
+/// ([`super::msm::SUBMIT_MADDS_IOS`] on iOS), where a killed submission loses the device,
+/// and natively, where the seal catches a kill and the submission runs again;
+/// `G16_BLS_SUBMIT` (millions, 0 for one submission a piece) sets another natively.
+///
+/// Natively uncut, a 2^18 piece's level 0 is one dispatch of 62 to 69 ms on an M2 Max
+/// (rsa2048's L, js_16x16_d32's H). Beside Chrome proving the same circuits, 40 warm
+/// proofs of each of five real BLS12-381 circuits ran 14, 0 and 0 submissions again in
+/// three runs uncut, and none in three at 4 M; a kill comes in bursts, so a calm run says
+/// little. Warm, alone, the cut costs nothing measurable: js_16x16_d32 165.2 ms uncut
+/// against 160.8 at 4 M, keccak256 110.4 against 107.4, rsa2048 113.4 against 114.3
+/// (medians of 15).
 #[cfg(not(target_arch = "wasm32"))]
 fn submit_budget() -> Option<f64> {
-    std::env::var("G16_BLS_SUBMIT")
+    match std::env::var("G16_BLS_SUBMIT")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
-        .filter(|m| *m > 0.0)
-        .map(|m| m * 1e6)
+    {
+        Some(m) => (m > 0.0).then_some(m * 1e6),
+        None => Some(super::msm::SUBMIT_MADDS),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

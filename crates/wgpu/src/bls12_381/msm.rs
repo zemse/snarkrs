@@ -72,10 +72,11 @@ pub const ADD_PER_MADD: f64 = 1.35;
 /// The sort's count and scatter per entry, against one mixed addition.
 pub const SORT_PER_ENTRY: f64 = 0.05;
 
-/// The work one browser submission may hold, in mixed G1 additions by [`Plan::seg_cost`]
-/// and [`Plan::tail_cost`]. Chrome's Metal kills a command buffer that holds the GPU from
-/// the compositor too long, as macOS does natively, but Dawn reports it as an internal
-/// error and the device is lost, so there is no retry to fall back on.
+/// The work one MSM submission may hold, in mixed G1 additions by [`Plan::seg_cost`]
+/// and [`Plan::tail_cost`], in a browser and natively (`backend::submit_budget`).
+/// Chrome's Metal kills a command buffer that holds the GPU from the compositor too long,
+/// as macOS does natively, but Dawn reports it as an internal error and the device is
+/// lost, so there is no retry to fall back on.
 ///
 /// With a piece cut by its scalars, each part a sort and a reduction of its own,
 /// js_16x16_d32 in a visible tab, runs of 15 proofs on a fresh page: unsplit (one 385 ms
