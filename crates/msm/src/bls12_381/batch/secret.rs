@@ -45,22 +45,9 @@ use super::{
 /// Bits a digit: radix 16, odd digits, the eight odd multiples of [`TABLE`].
 pub(crate) const WIN: u32 = 4;
 
-/// What a secret-path call did. A function of the batch's size and of which points are
-/// finite, never of a scalar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SecretWork {
-    /// Ladders that ran: finite points.
-    pub ladders: u64,
-    /// Shared inversions, one a round.
-    pub rounds: u64,
-    pub doublings: u64,
-    pub additions: u64,
-    /// Table entries read, each by a scan of its part's eight.
-    pub lookups: u64,
-    /// Ladders redone by double-and-add; zero unless a scalar is one of the values the
-    /// module doc names.
-    pub redone: u64,
-}
+/// What a secret-path call did: BN254's [`crate::glv::secret::SecretWork`], one type for
+/// both curves' ladders.
+pub use crate::glv::secret::SecretWork;
 
 /// Digits of a part of `P`.
 pub(crate) fn digits<P: BatchCurve>() -> usize {
