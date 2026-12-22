@@ -15,8 +15,8 @@
 //! into several submissions, since Chrome loses the device on a kill rather than letting
 //! it be retried, and natively an uncut level 0 is one dispatch of tens of milliseconds
 //! that macOS kills beside another GPU client (`submit_budget`): the piece keeps its one
-//! sort and its one plan, a level 0 runs as dispatches of a few entries of every slice, and a submission ends
-//! between two of them or before a job's levels and reduction
+//! sort and its one plan, a level 0 runs as dispatches of a few entries of every slice,
+//! and a submission ends between two of them or before a job's levels and reduction
 //! (`pipes::Steps::submissions`), the sorted entries, the slices' sums, the slots and the
 //! buckets staying on the device from one to the next.
 //!
