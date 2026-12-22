@@ -141,6 +141,18 @@ impl Spill {
         }
     }
 
+    /// This spill with `bytes` the caller holds meanwhile taken off a [`RamPolicy::Limit`].
+    /// `Auto` reads free memory with them already resident, so it stays as it is.
+    pub(crate) fn reserve(&self, bytes: u64) -> Spill {
+        Spill {
+            policy: match self.policy {
+                RamPolicy::Limit(limit) => RamPolicy::Limit(limit.saturating_sub(bytes)),
+                policy => policy,
+            },
+            dir: self.dir.clone(),
+        }
+    }
+
     /// The directory a scratch file beside `out` goes in.
     pub(crate) fn dir_for(&self, out: &Path) -> PathBuf {
         match &self.dir {

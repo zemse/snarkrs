@@ -974,31 +974,17 @@ pub fn verify_from_r1cs_options_of<C: CeremonyCurve>(
         let r = random_raw(&mut rng, init_header.n_vars as usize);
         (r, sweep_seed(&mut rng))
     });
-    let mut sink = Recompute::<C>::new(file, l_len, &mut rng, check_msm);
-    sink.random = combine.as_ref().map(|(r, seed)| Random {
-        r,
-        seed: *seed,
-        msm: check_msm,
-        a: None,
-        b1: None,
-        b2: None,
-        combined: None,
-    });
+    let random = combine
+        .as_ref()
+        .map(|(r, seed)| Random::new(r, *seed, check_msm));
+    let mut sink = Recompute::<C>::new(file, l_len, &mut rng, check_msm, random);
     // The random check's scalars, 16 bytes a signal, are held for all of setup, so its
-    // lists get what the limit leaves beside them. `Auto` reads free memory with them
-    // already resident, so it stays as it is.
+    // lists get what the limit leaves beside them.
     let held = combine.as_ref().map_or(0, |(r, _)| size_of_val(&r[..]));
-    let setup_spill = Spill {
-        policy: match spill.policy {
-            RamPolicy::Limit(limit) => RamPolicy::Limit(limit.saturating_sub(held as u64)),
-            policy => policy,
-        },
-        dir: spill.dir.clone(),
-    };
+    let setup_spill = spill.reserve(held as u64);
     let report = setup.run(
         &mut sink,
         setup_msm,
-        combine.as_ref().map(|(r, _)| &r[..]),
         &setup_spill,
         &spill.dir_for(final_zkey),
     )?;
@@ -1093,8 +1079,15 @@ struct Recompute<'a, 'm, C: CeremonyCurve> {
 
 impl<'a, 'm, C: CeremonyCurve> Recompute<'a, 'm, C> {
     /// `l_len` is the byte length the final key's section 8 must have; one of any other
-    /// length fails its size check, so the L sums skip it.
-    fn new(file: &'a BinFile, l_len: usize, rng: &'a mut CeremonyRng, msm: &'a C::Msm<'m>) -> Self {
+    /// length fails its size check, so the L sums skip it. `random` is the state of a
+    /// [`Check::Random`] run, whose scalars setup combines sections 5 to 7 under.
+    fn new(
+        file: &'a BinFile,
+        l_len: usize,
+        rng: &'a mut CeremonyRng,
+        msm: &'a C::Msm<'m>,
+        random: Option<Random<'a, 'm, C>>,
+    ) -> Self {
         let body = file
             .unique_section(S_C)
             .ok()
@@ -1111,7 +1104,7 @@ impl<'a, 'm, C: CeremonyCurve> Recompute<'a, 'm, C> {
                 rng,
                 msm,
             },
-            random: None,
+            random,
         }
     }
 
@@ -1120,7 +1113,7 @@ impl<'a, 'm, C: CeremonyCurve> Recompute<'a, 'm, C> {
     }
 }
 
-impl<C: CeremonyCurve> SetupSink<C> for Recompute<'_, '_, C> {
+impl<'a, C: CeremonyCurve> SetupSink<'a, C> for Recompute<'a, '_, C> {
     /// Section 9 is rescaled by every contribution, and the H check reads the final key's
     /// copy against the ptau, so the recomputed one would be compared against nothing.
     fn wants(&self, id: u32) -> bool {
@@ -1182,6 +1175,10 @@ impl<C: CeremonyCurve> SetupSink<C> for Recompute<'_, '_, C> {
 
     fn finish(&mut self, _: &Digest) -> Result<(), CeremonyError> {
         Ok(())
+    }
+
+    fn combine(&self) -> Option<&'a [u128]> {
+        self.random.as_ref().map(|random| random.r)
     }
 
     fn supply(&mut self, id: u32, hash: &(dyn Fn(Vec<u8>) + Sync)) -> Result<(), CeremonyError> {
@@ -1576,7 +1573,20 @@ struct Random<'a, 'm, C: CeremonyCurve> {
     combined: Option<Combined<C>>,
 }
 
-impl<C: CeremonyCurve> Random<'_, '_, C> {
+impl<'a, 'm, C: CeremonyCurve> Random<'a, 'm, C> {
+    /// Nothing reduced or combined yet, under scalars `r` and the sweep's `seed`.
+    fn new(r: &'a [u128], seed: [u32; 8], msm: &'a C::Msm<'m>) -> Self {
+        Self {
+            r,
+            seed,
+            msm,
+            a: None,
+            b1: None,
+            b2: None,
+            combined: None,
+        }
+    }
+
     /// The verdict on each section, by id.
     fn finish(self) -> Vec<(u32, Result<(), CeremonyError>)> {
         let Some(want) = self.combined else {

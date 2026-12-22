@@ -251,7 +251,7 @@ pub fn setup_with_options<C: CeremonyCurve>(
     crate::write::staged(out_path, |stage| {
         let setup = Prepared::<C>::open(r1cs_path, ptau_path, options.trust_ptau)?;
         let mut file = FileSink::<C>::create(stage)?;
-        setup.run(&mut file, msm, None, spill, &spill.dir_for(stage))
+        setup.run(&mut file, msm, spill, &spill.dir_for(stage))
     })
 }
 
@@ -341,18 +341,17 @@ impl<C: CeremonyCurve> Prepared<C> {
 
     /// Produce every section into `sink`, in write order.
     ///
-    /// With `combine`, one scalar per signal below 2^128, sections 5 to 7 are not composed
-    /// at all: [`SetupSink::combined`] gets what each would sum to under those scalars, from
-    /// the Lagrange bases ([`combine_sections`]), and [`SetupSink::supply`] the points
-    /// csHash hashes in their place.
+    /// When the sink has [`SetupSink::combine`] scalars, one per signal below 2^128,
+    /// sections 5 to 7 are not composed at all: [`SetupSink::combined`] gets what each would
+    /// sum to under those scalars, from the Lagrange bases ([`combine_sections`]), and
+    /// [`SetupSink::supply`] the points csHash hashes in their place.
     ///
     /// The term lists are held in RAM unless `spill`'s limit says they do not fit, and
     /// then go through a scratch file in `dir` a signal range at a time ([`SpilledTerms`]).
-    pub(crate) fn run<S: SetupSink<C>>(
+    pub(crate) fn run<'r, S: SetupSink<'r, C>>(
         &self,
         sink: &mut S,
         msm: &C::Msm<'_>,
-        combine: Option<&[u128]>,
         spill: &Spill,
         dir: &Path,
     ) -> Result<SetupReport, CeremonyError> {
@@ -384,6 +383,7 @@ impl<C: CeremonyCurve> Prepared<C> {
 
         // The r1cs walks are serial and the Lagrange check is not, so they run side by
         // side; an r1cs error still wins, as it would have run first.
+        let combine = sink.combine();
         let ab = combine.is_none();
         let key_bytes = if sink.writes() {
             key_bytes::<C>(r1cs, domain_size)
@@ -520,7 +520,7 @@ impl Phases {
 /// Sections arrive in write order, each as [`SetupSink::start`], its body in any number of
 /// pieces, then [`SetupSink::end`]. A point section arrives [`SECTION_CHUNK`] points at a
 /// time, so neither side ever holds a whole one.
-pub(crate) trait SetupSink<C: CeremonyCurve>: Send {
+pub(crate) trait SetupSink<'r, C: CeremonyCurve>: Send {
     /// False for a section whose body the sink ignores, so it is never produced. Only
     /// section 9 is optional, because it alone is not hashed.
     fn wants(&self, _id: u32) -> bool {
@@ -539,6 +539,11 @@ pub(crate) trait SetupSink<C: CeremonyCurve>: Send {
     fn end(&mut self) -> Result<(), CeremonyError>;
     /// Section 10, once the hash is known.
     fn finish(&mut self, cs_hash: &Digest) -> Result<(), CeremonyError>;
+    /// One scalar per signal, below 2^128, when [`Prepared::run`] is to combine sections 5
+    /// to 7 under them rather than compose them.
+    fn combine(&self) -> Option<&'r [u128]> {
+        None
+    }
     /// Section `id`, one of 5 to 7, when [`Prepared::run`] combines them rather than
     /// composing them: the sink checks the points it has for it, and sends their
     /// uncompressed encoding to `hash`, in order, for csHash.
@@ -547,7 +552,7 @@ pub(crate) trait SetupSink<C: CeremonyCurve>: Send {
             "this sink has no points to supply for section {id}"
         )))
     }
-    /// What sections 5 to 7 combine to under the scalars [`Prepared::run`] was given.
+    /// What sections 5 to 7 combine to under the [`SetupSink::combine`] scalars.
     fn combined(&mut self, _sums: Combined<C>) -> Result<(), CeremonyError> {
         Err(CeremonyError::BadParams(
             "this sink takes no combined sections".into(),
@@ -595,7 +600,7 @@ impl<C: CeremonyCurve> FileSink<C> {
     }
 }
 
-impl<C: CeremonyCurve> SetupSink<C> for FileSink<C> {
+impl<C: CeremonyCurve> SetupSink<'_, C> for FileSink<C> {
     fn writes(&self) -> bool {
         true
     }
@@ -656,7 +661,7 @@ const SECTION_CHUNK: usize = 1 << 18;
 ///
 /// snarkjs interleaves the writing and the hashing chunk by chunk (`zkey_new.js:369-377`)
 /// but nothing else touches the hasher in between, so the byte stream is the same.
-fn point_section<C, T, S, F>(
+fn point_section<'r, C, T, S, F>(
     sink: &mut S,
     cs: &CsHash,
     id: u32,
@@ -667,7 +672,7 @@ fn point_section<C, T, S, F>(
 where
     T: Send,
     C: CeremonyCurve,
-    S: SetupSink<C>,
+    S: SetupSink<'r, C>,
     F: Fn(SlotRange<'_>) -> Result<Vec<T>, CeremonyError> + Sync,
 {
     let n = slots.len();
@@ -698,7 +703,7 @@ where
 }
 
 /// A G1 chunk to the sink, then to the hasher.
-fn emit_g1<C: CeremonyCurve, S: SetupSink<C>>(
+fn emit_g1<'r, C: CeremonyCurve, S: SetupSink<'r, C>>(
     sink: &mut S,
     cs: &CsHash,
     points: Vec<C::G1Affine>,
@@ -709,7 +714,7 @@ fn emit_g1<C: CeremonyCurve, S: SetupSink<C>>(
 }
 
 /// [`emit_g1`] for section 7.
-fn emit_g2<C: CeremonyCurve, S: SetupSink<C>>(
+fn emit_g2<'r, C: CeremonyCurve, S: SetupSink<'r, C>>(
     sink: &mut S,
     cs: &CsHash,
     points: Vec<C::G2Affine>,
