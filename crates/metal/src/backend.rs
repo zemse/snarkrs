@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use snarkrs_field::{Fr, G1Projective, G2Affine, G2Projective};
-use snarkrs_formats::{Coefficients, ProvingKey, ZkeyError};
+use snarkrs_formats::{Blinding, Coefficients, LoadOptions, ProvingKey, ZkeyError};
 use snarkrs_groth16::g2_split::{late, G2Aim, G2Law, G2Share};
 use snarkrs_groth16::{Backend, HPoly, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::{CpuMsm, Groups, MsmBackend};
@@ -169,23 +169,19 @@ impl MetalBackend {
     /// what this skips is the vectors' writes to fresh pages and the serial repack of
     /// each into its buffer.
     pub fn load(&self, path: &Path) -> Result<MetalCircuit, LoadError> {
-        self.load_with(path, false)
+        self.load_with(path, Blinding::Require)
     }
 
-    /// [`Self::load`] through [`ProvingKey::load_allowing_unblinded`]. Benchmark only, for
-    /// the reason given there.
-    pub fn load_allowing_unblinded(&self, path: &Path) -> Result<MetalCircuit, LoadError> {
-        self.load_with(path, true)
-    }
-
-    fn load_with(&self, path: &Path, allow_unblinded: bool) -> Result<MetalCircuit, LoadError> {
+    /// [`Self::load`], the `gamma_g2 != delta_g2` refusal as `blinding` says.
+    /// [`Blinding::AllowForBenchmarks`] is benchmark only: anyone can forge a proof against
+    /// a key with no phase-2 contribution.
+    pub fn load_with(&self, path: &Path, blinding: Blinding) -> Result<MetalCircuit, LoadError> {
         let mut sink = DeviceSink::new(self.device());
-        let loaded = if allow_unblinded {
-            ProvingKey::load_allowing_unblinded_into(path, &mut sink)
-        } else {
-            ProvingKey::load_into(path, &mut sink)
+        let options = LoadOptions {
+            blinding,
+            ..LoadOptions::default()
         };
-        let pk = match loaded {
+        let pk = match ProvingKey::load_with(path, options, &mut sink) {
             Ok(pk) => pk,
             Err(e) => {
                 return Err(sink

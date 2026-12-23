@@ -505,7 +505,7 @@ already trust. This is not a claim that every entry point has an unchecked twin:
 | --- | --- | --- |
 | `ProvingKey::load`, `from_bytes` | every point on the curve; refuses a key with no phase-2 contribution | `load_unchecked`, `from_bytes_unchecked` |
 | `VerifyingKey::from_json` | refuses a key anyone can forge against | `from_json_unchecked` |
-| `solidity_verifier`, `export_verification_key`, `zkey export solidityverifier` and `verificationkey` | refuse a key with no phase-2 contribution, which snarkjs exports | `_allowing_unblinded`, `--allow-unblinded` |
+| `solidity_verifier`, `export_verification_key`, `zkey export solidityverifier` and `verificationkey` | refuse a key with no phase-2 contribution, which snarkjs exports | `_with(.., Blinding::AllowForBenchmarks)`, `--allow-unblinded` |
 | `verify` | proof points on the curve, in the subgroup, not infinity | `verify_unchecked` |
 | `prove` | verifies its own proof before returning it | `prove_unchecked` |
 

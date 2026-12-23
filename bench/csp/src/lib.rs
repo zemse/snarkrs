@@ -23,7 +23,7 @@
 
 use anyhow::Context;
 use snarkrs_field::Fr;
-use snarkrs_formats::{ProvingKey, VerifyingKey};
+use snarkrs_formats::{Blinding, Keep, LoadOptions, ProvingKey, VerifyingKey};
 use snarkrs_groth16::{PreparedCircuit, Proof, StageTimings};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -235,7 +235,11 @@ pub enum KeyPolicy {
 /// `Checked` either way.
 pub fn load_key(zkey: &Path, allow_unblinded: bool) -> anyhow::Result<(ProvingKey, KeyPolicy)> {
     let loaded = if allow_unblinded {
-        ProvingKey::load_allowing_unblinded(zkey)
+        let options = LoadOptions {
+            blinding: Blinding::AllowForBenchmarks,
+            ..LoadOptions::default()
+        };
+        ProvingKey::load_with(zkey, options, &mut Keep)
     } else {
         ProvingKey::load(zkey)
     };
@@ -249,8 +253,16 @@ pub fn load_key(zkey: &Path, allow_unblinded: bool) -> anyhow::Result<(ProvingKe
 }
 
 impl KeyPolicy {
-    /// The checked `prove`, or the twin that skips only the `gamma_g2 != delta_g2` refusal
-    /// in its self-verify.
+    /// What the prove and verify checks do with `gamma_g2 == delta_g2`.
+    pub fn blinding(self) -> Blinding {
+        match self {
+            KeyPolicy::Checked => Blinding::Require,
+            KeyPolicy::Unblinded => Blinding::AllowForBenchmarks,
+        }
+    }
+
+    /// The checked `prove`, skipping only the `gamma_g2 != delta_g2` refusal in its
+    /// self-verify when the key is [`KeyPolicy::Unblinded`].
     pub fn prove(
         self,
         circuit: &dyn PreparedCircuit,
@@ -258,27 +270,17 @@ impl KeyPolicy {
         timings: &mut StageTimings,
     ) -> Result<Proof, snarkrs_groth16::ProveError> {
         let rng = &mut ark_std::rand::thread_rng();
-        match self {
-            KeyPolicy::Checked => snarkrs_groth16::prove::prove(circuit, witness, rng, timings),
-            KeyPolicy::Unblinded => {
-                snarkrs_groth16::prove::prove_allowing_unblinded(circuit, witness, rng, timings)
-            }
-        }
+        snarkrs_groth16::prove::prove_with(circuit, witness, rng, timings, self.blinding())
     }
 
-    /// The checked `verify`, or its twin as [`KeyPolicy::prove`] picks.
+    /// The checked `verify`, under the same [`KeyPolicy::blinding`].
     pub fn verify(
         self,
         vk: &VerifyingKey,
         public: &[Fr],
         proof: &Proof,
     ) -> Result<(), snarkrs_groth16::verify::VerifyError> {
-        match self {
-            KeyPolicy::Checked => snarkrs_groth16::verify::verify(vk, public, proof),
-            KeyPolicy::Unblinded => {
-                snarkrs_groth16::verify::verify_allowing_unblinded(vk, public, proof)
-            }
-        }
+        snarkrs_groth16::verify::verify_with(vk, public, proof, self.blinding())
     }
 }
 
@@ -307,7 +309,7 @@ pub fn load_prepared(
         let prepare = t.elapsed();
         let t = Instant::now();
         let loaded = if allow_unblinded {
-            metal.load_allowing_unblinded(zkey)
+            metal.load_with(zkey, Blinding::AllowForBenchmarks)
         } else {
             metal.load(zkey)
         };

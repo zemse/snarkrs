@@ -14,7 +14,7 @@ mod resources {
 use std::path::{Path, PathBuf};
 
 use snarkrs_field::Fr;
-use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
+use snarkrs_formats::{wtns::Witness, Blinding, ProvingKey, VerifyingKey};
 use snarkrs_groth16::{
     cpu::CpuBackend, prove::prove_with_blinders, verify::verify, Backend, PreparedCircuit,
     StageTimings,
@@ -201,7 +201,7 @@ fn the_fused_load_refuses_what_the_loader_refuses() {
 
     let path = mutated(&dir, "unblinded", |b| unblind(b));
     let refused = metal.load(&path);
-    let taken = metal.load_allowing_unblinded(&path);
+    let taken = metal.load_with(&path, Blinding::AllowForBenchmarks);
     let _ = std::fs::remove_file(&path);
     match refused {
         Err(LoadError::Key(e)) => assert!(

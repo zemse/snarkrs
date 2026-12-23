@@ -737,17 +737,12 @@ fn an_unblinded_key_loads_only_through_the_benchmark_opt_in() {
                 a.name
             );
 
-            let pk = load_mutated_with(
-                "unblinded-opt-in",
-                &a.dir,
-                ProvingKey::load_allowing_unblinded,
-                |b| unblind(b),
-            )
-            .unwrap_or_else(|e| panic!("{}: opt-in refused an unblinded key: {e}", a.name));
+            let pk = load_mutated_with("unblinded-opt-in", &a.dir, load_unblinded, |b| unblind(b))
+                .unwrap_or_else(|e| panic!("{}: opt-in refused an unblinded key: {e}", a.name));
             assert!(pk.vk.gamma_g2 == pk.vk.delta_g2, "{}", a.name);
             assert!(pk.vk.check_structure().is_err(), "{}", a.name);
             pk.vk
-                .check_structure_allowing_unblinded()
+                .check_structure_with(Blinding::AllowForBenchmarks)
                 .unwrap_or_else(|e| panic!("{}: {e}", a.name));
         },
     );
@@ -804,16 +799,11 @@ fn the_unblinded_opt_in_still_refuses_an_otherwise_invalid_key() {
     for_each_artifact(
         "the_unblinded_opt_in_still_refuses_an_otherwise_invalid_key",
         |a| {
-            let err = load_mutated_with(
-                "unblinded-zeroed",
-                &a.dir,
-                ProvingKey::load_allowing_unblinded,
-                |b| {
-                    unblind(b);
-                    let at = locate(b).beta_g1_at;
-                    b[at..at + 64].fill(0);
-                },
-            )
+            let err = load_mutated_with("unblinded-zeroed", &a.dir, load_unblinded, |b| {
+                unblind(b);
+                let at = locate(b).beta_g1_at;
+                b[at..at + 64].fill(0);
+            })
             .err()
             .unwrap_or_else(|| panic!("{}: zeroed beta_g1 accepted", a.name));
             let msg = err.to_string();
@@ -825,16 +815,11 @@ fn the_unblinded_opt_in_still_refuses_an_otherwise_invalid_key() {
 
             // One bit of the first A query point's y. That leaves a canonical coordinate
             // off the curve, which only the per-point check sees.
-            let err = load_mutated_with(
-                "unblinded-off-curve",
-                &a.dir,
-                ProvingKey::load_allowing_unblinded,
-                |b| {
-                    unblind(b);
-                    let at = locate(b).a_query_at + FQ_BYTES;
-                    b[at] ^= 1;
-                },
-            )
+            let err = load_mutated_with("unblinded-off-curve", &a.dir, load_unblinded, |b| {
+                unblind(b);
+                let at = locate(b).a_query_at + FQ_BYTES;
+                b[at] ^= 1;
+            })
             .err()
             .unwrap_or_else(|| panic!("{}: off-curve A query point accepted", a.name));
             let msg = err.to_string();
@@ -1251,7 +1236,7 @@ fn csr_into((row_ptr, signal, value): &mut CsrVecs) -> CsrInto<'_, Fr> {
     }
 }
 
-/// What `load_into` leaves in the sink and the key together is exactly what `load`
+/// What `load_with` leaves in the sink and the key together is exactly what `load`
 /// returns, and the key keeps nothing the sink took.
 #[test]
 fn the_sink_path_parses_what_the_vector_path_parses() {
@@ -1259,7 +1244,7 @@ fn the_sink_path_parses_what_the_vector_path_parses() {
         let path = a.dir.join("circuit.zkey");
         let plain = ProvingKey::load(&path).unwrap();
         let mut sink = VecSink::default();
-        let sunk = ProvingKey::load_into(&path, &mut sink).unwrap();
+        let sunk = ProvingKey::load_with(&path, LoadOptions::default(), &mut sink).unwrap();
 
         let n = &a.name;
         assert_eq!(sunk.n_vars, plain.n_vars, "{n}: n_vars");
@@ -1332,12 +1317,22 @@ fn section_at(bytes: &[u8], id: u32) -> (usize, usize) {
     panic!("no section {id}");
 }
 
+/// Every check [`ProvingKey::load`] runs but the `gamma_g2 != delta_g2` refusal.
+const UNBLINDED: LoadOptions = LoadOptions {
+    points: PointCheck::Curve,
+    blinding: Blinding::AllowForBenchmarks,
+};
+
+fn load_unblinded(path: &Path) -> Result<ProvingKey, ZkeyError> {
+    ProvingKey::load_with(path, UNBLINDED, &mut Keep)
+}
+
 fn load_sunk(path: &Path) -> Result<ProvingKey, ZkeyError> {
-    ProvingKey::load_into(path, &mut VecSink::default())
+    ProvingKey::load_with(path, LoadOptions::default(), &mut VecSink::default())
 }
 
 fn load_unblinded_sunk(path: &Path) -> Result<ProvingKey, ZkeyError> {
-    ProvingKey::load_allowing_unblinded_into(path, &mut VecSink::default())
+    ProvingKey::load_with(path, UNBLINDED, &mut VecSink::default())
 }
 
 /// Every refusal of the vector path is a refusal of the sink path, with the same message:
@@ -1405,10 +1400,10 @@ fn the_sink_path_refuses_what_the_vector_path_refuses() {
                 .unwrap_or_else(|| panic!("{}: {what} accepted by load", a.name));
             let sunk = load_mutated_with(&file, &a.dir, load_sunk, edit)
                 .err()
-                .unwrap_or_else(|| panic!("{}: {what} accepted by load_into", a.name));
+                .unwrap_or_else(|| panic!("{}: {what} accepted by the sink path", a.name));
             assert_eq!(sunk.to_string(), plain.to_string(), "{}: {what}", a.name);
 
-            let plain = load_mutated_with(&file, &a.dir, ProvingKey::load_allowing_unblinded, edit);
+            let plain = load_mutated_with(&file, &a.dir, load_unblinded, edit);
             let sunk = load_mutated_with(&file, &a.dir, load_unblinded_sunk, edit);
             match (plain, sunk) {
                 (Err(p), Err(s)) => {

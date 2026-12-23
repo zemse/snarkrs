@@ -107,8 +107,9 @@ establish current readiness.
   them, and `ProvingKey::load` and the checked `prove` refuse them. Default runs keep that
   refusal. `--allow-unblinded-zkey` on `bench`, `artifacts`, `list` and
   `snarkrs-csp-mem` (`G16_CSP_ALLOW_UNBLINDED=1` in `csp-bench.sh`) loads with
-  `ProvingKey::load_allowing_unblinded` and verifies (and in `snarkrs-csp-mem` proves)
-  with the matching `_allowing_unblinded` functions, which drop that one comparison and run
+  `ProvingKey::load_with` under `Blinding::AllowForBenchmarks` and verifies (and in
+  `snarkrs-csp-mem` proves) with `verify_with` and `prove_with` under the same `Blinding`,
+  which drop that one comparison and run
   every other check: the container, header, infinity, curve and IC checks at load, and the
   proof element checks and pairing in the verify. It applies only to a key that has that
   shape; any other key in the same run loads the default way. A row measured under it

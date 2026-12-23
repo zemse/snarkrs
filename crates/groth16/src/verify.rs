@@ -8,7 +8,7 @@ use crate::{Groth16Curve, ProofOf};
 use ark_ec::pairing::MillerLoopOutput;
 use rayon::prelude::*;
 use snarkrs_field::*;
-use snarkrs_formats::VerifyingKeyOf;
+use snarkrs_formats::{Blinding, VerifyingKeyOf};
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -49,8 +49,7 @@ pub fn verify<C: Groth16Curve>(
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
-    vk.check_structure()?;
-    checked_pairing(vk, public, proof)
+    verify_with(vk, public, proof, Blinding::Require)
 }
 
 /// [`check_proof`], then the pairing check, with `B`'s subgroup check run beside the Miller
@@ -69,16 +68,17 @@ fn checked_pairing<C: Groth16Curve>(
     pairing
 }
 
-/// [`verify`] for a key with no phase-2 contribution: every check but the `gamma_g2 !=
-/// delta_g2` refusal, see [`VerifyingKey::check_structure_allowing_unblinded`]. Benchmark
-/// only. Passing it proves nothing, since anyone can forge a proof against such a key; it
-/// still catches a proof the prover got wrong.
-pub fn verify_allowing_unblinded<C: Groth16Curve>(
+/// [`verify`], the `gamma_g2 != delta_g2` refusal as `blinding` says, see
+/// [`VerifyingKey::check_structure_with`]. [`Blinding::AllowForBenchmarks`] is benchmark
+/// only: passing it proves nothing, since anyone can forge a proof against a key with no
+/// phase-2 contribution; it still catches a proof the prover got wrong.
+pub fn verify_with<C: Groth16Curve>(
     vk: &VerifyingKeyOf<C>,
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
+    blinding: Blinding,
 ) -> Result<(), VerifyError> {
-    vk.check_structure_allowing_unblinded()?;
+    vk.check_structure_with(blinding)?;
     checked_pairing(vk, public, proof)
 }
 
@@ -147,17 +147,17 @@ pub fn verify_cached<C: Groth16Curve>(
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
-    vk.check_structure()?;
-    checked_pairing_cached(vk, public, proof)
+    verify_cached_with(vk, public, proof, Blinding::Require)
 }
 
-/// [`verify_allowing_unblinded`] with the cache of [`verify_cached`].
-pub fn verify_allowing_unblinded_cached<C: Groth16Curve>(
+/// [`verify_with`] with the cache of [`verify_cached`].
+pub fn verify_cached_with<C: Groth16Curve>(
     vk: &VerifyingKeyOf<C>,
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
+    blinding: Blinding,
 ) -> Result<(), VerifyError> {
-    vk.check_structure_allowing_unblinded()?;
+    vk.check_structure_with(blinding)?;
     checked_pairing_cached(vk, public, proof)
 }
 
@@ -333,13 +333,14 @@ mod tests {
         }
     }
 
-    /// Why `verify_allowing_unblinded` is benchmark only. With `gamma_g2 == delta_g2`, the
+    /// Why `Blinding::AllowForBenchmarks` is benchmark only. With `gamma_g2 == delta_g2`, the
     /// proof `A = alpha`, `B = beta`, `C = -L_bar` passes the pairing for any public input.
     /// `verify` refuses the key; the opt-in accepts the forgery, and still refuses a key or
     /// a proof that fails any other check.
     #[test]
     fn the_unblinded_opt_in_accepts_a_forgery_and_nothing_else_it_should_not() {
         use snarkrs_field::{AffineRepr, CurveGroup};
+        const ALLOW: Blinding = Blinding::AllowForBenchmarks;
         let g1 = |k: u64| (G1Affine::generator() * Fr::from(k)).into_affine();
         let g2 = |k: u64| (G2Affine::generator() * Fr::from(k)).into_affine();
         let key = |alpha_g1| VerifyingKey {
@@ -361,29 +362,29 @@ mod tests {
             verify(&vk, &public, &forged),
             Err(VerifyError::UnsafeKey(_))
         ));
-        verify_allowing_unblinded(&vk, &public, &forged).unwrap();
-        verify_allowing_unblinded_cached(&vk, &public, &forged).unwrap();
+        verify_with(&vk, &public, &forged, ALLOW).unwrap();
+        verify_cached_with(&vk, &public, &forged, ALLOW).unwrap();
         assert!(matches!(
             verify_cached(&vk, &public, &forged),
             Err(VerifyError::UnsafeKey(_))
         ));
 
         assert!(matches!(
-            verify_allowing_unblinded(&key(G1Affine::identity()), &public, &forged),
+            verify_with(&key(G1Affine::identity()), &public, &forged, ALLOW),
             Err(VerifyError::UnsafeKey(_))
         ));
         let mut bad_proof = forged.clone();
         bad_proof.a = G1Affine::identity();
         assert!(matches!(
-            verify_allowing_unblinded(&vk, &public, &bad_proof),
+            verify_with(&vk, &public, &bad_proof, ALLOW),
             Err(VerifyError::InvalidProof(_))
         ));
         assert!(matches!(
-            verify_allowing_unblinded(&vk, &[Fr::from(43u64)], &forged),
+            verify_with(&vk, &[Fr::from(43u64)], &forged, ALLOW),
             Err(VerifyError::PairingFailed)
         ));
         assert!(matches!(
-            verify_allowing_unblinded_cached(&vk, &[Fr::from(43u64)], &forged),
+            verify_cached_with(&vk, &[Fr::from(43u64)], &forged, ALLOW),
             Err(VerifyError::PairingFailed)
         ));
     }

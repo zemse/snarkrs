@@ -8,7 +8,7 @@ use web_time::Instant;
 use crate::ct::{invert_norms, mul_sum, Pt};
 use crate::{Groth16Curve, MsmOutputsOf, PreparedCircuit, ProofOf, ProveError, StageTimings};
 use snarkrs_field::*;
-use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
+use snarkrs_formats::{Blinding, ProvingKeyOf};
 
 /// Full proof: stages 0-11, then a check of the result. `rng` supplies the
 /// zero-knowledge blinders `r` and `s`.
@@ -38,47 +38,22 @@ pub fn prove<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoR
     rng: &mut R,
     timings: &mut StageTimings,
 ) -> Result<ProofOf<C>, ProveError> {
-    prove_then(circuit, witness, rng, timings, crate::verify::verify_cached)
+    prove_with(circuit, witness, rng, timings, Blinding::Require)
 }
 
-/// [`prove`] with the check of the result done by
-/// [`crate::verify::verify_allowing_unblinded`], for a key loaded with
-/// `ProvingKey::load_allowing_unblinded`. Benchmark only: it times the same work as
-/// [`prove`] on a published key with no phase-2 contribution, which [`prove`] refuses
-/// because anyone can forge a proof against it.
-pub fn prove_allowing_unblinded<
-    C: Groth16Curve,
-    R: ark_std::rand::RngCore + ark_std::rand::CryptoRng,
->(
+/// [`prove`] with the check of the result done by [`crate::verify::verify_cached_with`]
+/// under `blinding`. [`Blinding::AllowForBenchmarks`] is for a key loaded the same way,
+/// benchmark only: it times the same work as [`prove`] on a published key with no phase-2
+/// contribution, which [`prove`] refuses because anyone can forge a proof against it.
+pub fn prove_with<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     circuit: &dyn PreparedCircuit<C>,
     witness: &[C::ScalarField],
     rng: &mut R,
     timings: &mut StageTimings,
-) -> Result<ProofOf<C>, ProveError> {
-    prove_then(
-        circuit,
-        witness,
-        rng,
-        timings,
-        crate::verify::verify_allowing_unblinded_cached,
-    )
-}
-
-type Check<C> = fn(
-    &VerifyingKeyOf<C>,
-    &[<C as Pairing>::ScalarField],
-    &ProofOf<C>,
-) -> Result<(), crate::verify::VerifyError>;
-
-fn prove_then<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
-    circuit: &dyn PreparedCircuit<C>,
-    witness: &[C::ScalarField],
-    rng: &mut R,
-    timings: &mut StageTimings,
-    check: Check<C>,
+    blinding: Blinding,
 ) -> Result<ProofOf<C>, ProveError> {
     let proof = prove_unchecked(circuit, witness, rng, timings)?;
-    self_verify(circuit, witness, proof, timings, check)
+    self_verify(circuit, witness, proof, timings, blinding)
 }
 
 /// The check [`prove`] makes of its result, once stages 0 to 11 have refused a witness of
@@ -88,11 +63,11 @@ fn self_verify<C: Groth16Curve>(
     witness: &[C::ScalarField],
     proof: ProofOf<C>,
     timings: &mut StageTimings,
-    check: Check<C>,
+    blinding: Blinding,
 ) -> Result<ProofOf<C>, ProveError> {
     let public = &witness[1..=circuit.n_public()];
     let start = Instant::now();
-    let checked = check(&circuit.key().vk, public, &proof);
+    let checked = crate::verify::verify_cached_with(&circuit.key().vk, public, &proof, blinding);
     timings.verify_us += start.elapsed().as_micros() as u64;
     checked.map_err(ProveError::SelfVerify)?;
     Ok(proof)
@@ -120,13 +95,7 @@ pub fn prove_from_rows<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::ran
         circuit.h_and_msms_from_rows(witness, a_rows, b_rows, t)
     });
     let proof = proof?;
-    self_verify(
-        circuit,
-        witness,
-        proof,
-        timings,
-        crate::verify::verify_cached,
-    )
+    self_verify(circuit, witness, proof, timings, Blinding::Require)
 }
 
 /// [`prove`] without the check of the result. For a benchmark that verifies outside its
@@ -501,7 +470,7 @@ mod tests {
     use crate::verify::{aggregate_public, verify, VerifyError};
     use crate::{Backend, Proof};
     use ark_std::rand::{rngs::StdRng, SeedableRng};
-    use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
+    use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey, VerifyingKeyOf};
     use std::path::{Path, PathBuf};
 
     struct Artifact {

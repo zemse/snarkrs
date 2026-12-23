@@ -155,9 +155,10 @@ fn exports_refuse_a_key_with_no_phase2_contribution() {
         snarkrs_formats::Blinding::AllowForBenchmarks,
     )
     .unwrap();
-    snarkrs_formats::export_json::zkey_export_verificationkey_allowing_unblinded(
+    snarkrs_formats::export_json::zkey_export_verificationkey_with(
         &c0,
         &mut streamed,
+        snarkrs_formats::Blinding::AllowForBenchmarks,
     )
     .unwrap();
     assert_eq!(streamed, std::fs::read(dir.join("v.json")).unwrap());

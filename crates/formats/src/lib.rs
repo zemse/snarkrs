@@ -303,7 +303,7 @@ impl<F: PrimeField> CoefficientsOf<F> {
     }
 }
 
-/// Memory of a backend's own that [`ProvingKey::load_into`] decodes the bulk of a key
+/// Memory of a backend's own that [`ProvingKey::load_with`] decodes the bulk of a key
 /// straight into, in place of the key's vectors: the four G1 query sections 5, 6, 8 and
 /// 9, and both CSR matrices of section 4. Every check the loader makes runs exactly as it
 /// does for [`ProvingKey::load`]; only where a validated value is written changes. It
@@ -352,7 +352,7 @@ pub struct CsrInto<'a, T> {
 }
 
 /// The sink every plain load uses: it takes nothing, so every section stays in the key.
-struct Keep;
+pub struct Keep;
 
 impl<C: Curve> KeySink<C> for Keep {
     type G1 = C::G1Affine;
@@ -525,12 +525,6 @@ const SUBGROUP: LoadOptions = LoadOptions {
     points: PointCheck::Subgroup,
     blinding: Blinding::Require,
 };
-/// [`ProvingKey::load_allowing_unblinded`]'s options.
-#[cfg(not(target_family = "wasm"))]
-const ALLOW_UNBLINDED: LoadOptions = LoadOptions {
-    points: PointCheck::Curve,
-    blinding: Blinding::AllowForBenchmarks,
-};
 
 impl<C: Curve> ProvingKeyOf<C> {
     /// Parse a `.zkey` by mmap and validate it. Must not copy the point sections more than
@@ -586,39 +580,6 @@ impl<C: Curve> ProvingKeyOf<C> {
     #[cfg(not(target_family = "wasm"))]
     pub fn load_unchecked(path: &std::path::Path) -> Result<Self, ZkeyError> {
         Self::load_with(path, UNCHECKED, &mut Keep)
-    }
-
-    /// [`ProvingKey::load`] that accepts a key whose `gamma_g2` equals its `delta_g2`, and
-    /// runs every other check `load` does, the per-point curve checks included. Benchmark
-    /// only: it exists so published benchmark keys with no phase-2 contribution can be
-    /// timed. Anyone can forge a proof against such a key, so a key loaded this way must
-    /// never back a proof anyone relies on. Pair it with `snarkrs-groth16`'s
-    /// `prove_allowing_unblinded`, since the checked `prove` refuses the key too.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn load_allowing_unblinded(path: &std::path::Path) -> Result<Self, ZkeyError> {
-        Self::load_with(path, ALLOW_UNBLINDED, &mut Keep)
-    }
-
-    /// [`ProvingKey::load`] that decodes the G1 query sections 5, 6, 8 and 9 and both
-    /// section 4 matrices into `sink` instead of the key, with every check `load` runs.
-    /// Each section the sink takes is left empty in the returned key, so that key is the
-    /// header, the verifying key, the G2 query and whatever the sink declined.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn load_into<S: KeySink<C>>(
-        path: &std::path::Path,
-        sink: &mut S,
-    ) -> Result<Self, ZkeyError> {
-        Self::load_with(path, LoadOptions::default(), sink)
-    }
-
-    /// [`ProvingKey::load_allowing_unblinded`] into a [`KeySink`], as
-    /// [`ProvingKey::load_into`] is to `load`. Benchmark only, for the same reason.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn load_allowing_unblinded_into<S: KeySink<C>>(
-        path: &std::path::Path,
-        sink: &mut S,
-    ) -> Result<Self, ZkeyError> {
-        Self::load_with(path, ALLOW_UNBLINDED, sink)
     }
 
     /// Parse and validate a `.zkey` that is already in memory, for the browser, where the
@@ -1551,8 +1512,7 @@ pub fn unblinded_export_error() -> ZkeyError {
         section: 2,
         reason: "gamma_g2 equals delta_g2, which is what a key with no phase-2 contribution \
                  looks like; a verifier exported from it accepts forged proofs. Contribute to \
-                 phase 2, or export it with `--allow-unblinded` (the `_allowing_unblinded` \
-                 functions) for development"
+                 phase 2, or export it with `--allow-unblinded` for development"
             .into(),
     }
 }
@@ -1571,15 +1531,9 @@ impl<C: Curve> VerifyingKeyOf<C> {
         self.check_structure_with(Blinding::Require)
     }
 
-    /// [`VerifyingKey::check_structure`] with [`Blinding::AllowForBenchmarks`], for a key
-    /// [`ProvingKey::load_allowing_unblinded`] loaded. Benchmark only, for the same reason:
-    /// anyone can forge a proof that passes against such a key.
-    pub fn check_structure_allowing_unblinded(&self) -> Result<(), ZkeyError> {
-        self.check_structure_with(Blinding::AllowForBenchmarks)
-    }
-
     /// [`VerifyingKey::check_structure`], the `gamma_g2 != delta_g2` refusal as `blinding`
-    /// says.
+    /// says. [`Blinding::AllowForBenchmarks`] is for a key loaded the same way, benchmark
+    /// only: anyone can forge a proof that passes against such a key.
     pub fn check_structure_with(&self, blinding: Blinding) -> Result<(), ZkeyError> {
         let allow_unblinded = blinding == Blinding::AllowForBenchmarks;
         let bad = |what| Err(ZkeyError::UnsafeVerifyingKey(what));
