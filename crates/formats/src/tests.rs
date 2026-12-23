@@ -35,7 +35,7 @@ fn le32(decimal: &str) -> [u8; 32] {
 fn r_constants_are_the_arkworks_montgomery_radix() {
     // `r_inv()` claims to be the element whose value is R^-1, so its inverse is R and
     // R^2 is the integer a real zkey stores for a section-4 coefficient of 1.
-    let r = r_inv().inverse().unwrap();
+    let r = r_inv::<Bn254>().inverse().unwrap();
     assert_eq!((r * r).into_bigint().to_bytes_le(), le32(R2_MOD_R).to_vec());
     // Same identity in the base field, where the radix is taken mod q instead of r.
     let rq = Fq::new_unchecked(ark_ff::BigInt::new([1, 0, 0, 0]))
@@ -47,16 +47,16 @@ fn r_constants_are_the_arkworks_montgomery_radix() {
 #[test]
 fn fq_reads_snarkjs_montgomery_limbs() {
     // Stored limbs of `R mod q` are the Montgomery representation of exactly 1.
-    assert_eq!(binfile::fq(&le32(R_MOD_Q)).unwrap(), Fq::ONE);
+    assert_eq!(binfile::fq::<Bn254>(&le32(R_MOD_Q)).unwrap(), Fq::ONE);
     // And the naive reading, the one that silently breaks provers, is not 1.
     assert_ne!(Fq::from_le_bytes_mod_order(&le32(R_MOD_Q)), Fq::ONE);
 }
 
 #[test]
 fn section4_values_are_double_montgomery() {
-    let inv = r_inv();
+    let inv = r_inv::<Bn254>();
     assert_eq!(
-        binfile::fr_double_montgomery(&le32(R2_MOD_R), &inv).unwrap(),
+        binfile::fr_double_montgomery::<Bn254>(&le32(R2_MOD_R), &inv).unwrap(),
         Fr::ONE
     );
     // Single-Montgomery reading, the mistake this decoder exists to avoid, gives R.
@@ -69,11 +69,11 @@ fn section4_values_are_double_montgomery() {
 #[test]
 fn zero_coordinates_decode_to_the_identity() {
     assert_eq!(
-        binfile::g1(&[0u8; binfile::G1_BYTES]).unwrap(),
+        binfile::g1::<Bn254>(&[0u8; binfile::G1_BYTES]).unwrap(),
         G1Affine::identity()
     );
     assert_eq!(
-        binfile::g2(&[0u8; binfile::G2_BYTES]).unwrap(),
+        binfile::g2::<Bn254>(&[0u8; binfile::G2_BYTES]).unwrap(),
         G2Affine::identity()
     );
     // The literal affine pair (0, 0) is not on the curve, so anything that forwarded it
@@ -92,12 +92,12 @@ fn limbs_at_or_above_the_modulus_are_refused() {
     let q = Fq::MODULUS.to_bytes_le();
     let r = Fr::MODULUS.to_bytes_le();
     assert!(matches!(
-        binfile::fq(&q),
+        binfile::fq::<Bn254>(&q),
         Err(ZkeyError::NonCanonical("base field"))
     ));
-    assert!(binfile::fq(&[0xff; FQ_BYTES]).is_err());
+    assert!(binfile::fq::<Bn254>(&[0xff; FQ_BYTES]).is_err());
     assert!(matches!(
-        binfile::fr_double_montgomery(&r, &r_inv()),
+        binfile::fr_double_montgomery::<Bn254>(&r, &r_inv::<Bn254>()),
         Err(ZkeyError::NonCanonical("scalar field"))
     ));
 
@@ -105,15 +105,15 @@ fn limbs_at_or_above_the_modulus_are_refused() {
     // applied to only one of them would still show up here.
     let mut p1 = [0u8; G1_BYTES];
     p1[FQ_BYTES..].copy_from_slice(&q);
-    assert!(binfile::g1(&p1).is_err());
+    assert!(binfile::g1::<Bn254>(&p1).is_err());
     let mut p2 = [0u8; G2_BYTES];
     p2[3 * FQ_BYTES..].copy_from_slice(&q);
-    assert!(binfile::g2(&p2).is_err());
+    assert!(binfile::g2::<Bn254>(&p2).is_err());
 
     // `q - 1` is the largest coordinate a real file can carry, and it must still decode.
     let mut just_below = q.clone();
     just_below[0] -= 1;
-    assert!(binfile::fq(&just_below).is_ok());
+    assert!(binfile::fq::<Bn254>(&just_below).is_ok());
 }
 
 /// `n * stride` used to be a plain multiply. `n` comes straight out of the header, so on a
@@ -139,7 +139,7 @@ fn decode_records_reports_the_lowest_bad_record() {
     for i in 0..n {
         data[i * FR_BYTES..][..8].copy_from_slice(&(i as u64).to_le_bytes());
     }
-    let decode = |_: usize, b: &[u8]| binfile::fr_normal(b, 2);
+    let decode = |_: usize, b: &[u8]| binfile::fr_normal::<Fr>(b, 2);
     let got = decode_records(&data, FR_BYTES, Fr::zero(), decode).unwrap();
     assert_eq!(got, (0..n as u64).map(Fr::from).collect::<Vec<_>>());
 
@@ -147,7 +147,7 @@ fn decode_records_reports_the_lowest_bad_record() {
         data[bad * FR_BYTES..][..FR_BYTES].fill(0xff);
     }
     let err = decode_records(&data, FR_BYTES, Fr::zero(), |i, b| {
-        binfile::fr_normal(b, 2).map_err(|_| ZkeyError::Malformed {
+        binfile::fr_normal::<Fr>(b, 2).map_err(|_| ZkeyError::Malformed {
             section: 2,
             reason: format!("record {i}"),
         })
@@ -158,7 +158,7 @@ fn decode_records_reports_the_lowest_bad_record() {
 
 /// Encodes `v` the way snarkjs writes a section-4 coefficient: the limbs of `v * R^2`.
 fn encode_coef(v: u64) -> [u8; 32] {
-    let r = r_inv().inverse().unwrap();
+    let r = r_inv::<Bn254>().inverse().unwrap();
     let stored = (Fr::from(v) * r).0.to_bytes_le();
     let mut out = [0u8; 32];
     out[..stored.len().min(32)].copy_from_slice(&stored[..stored.len().min(32)]);
@@ -555,7 +555,7 @@ fn coefficients_csr_reproduces_the_raw_section() {
         let file = BinFile::open(&a.dir.join("circuit.zkey"), b"zkey", 2).unwrap();
         let raw = file.unique_section(4).unwrap();
         let n = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
-        let inv = r_inv();
+        let inv = r_inv::<Bn254>();
         let mut want: Vec<(u32, u32, u32, Fr)> = (0..n)
             .map(|i| {
                 let b = 4 + i * COEF_RECORD;
@@ -564,7 +564,7 @@ fn coefficients_csr_reproduces_the_raw_section() {
                     rd(b),
                     rd(b + 4),
                     rd(b + 8),
-                    binfile::fr_double_montgomery(&raw[b + 12..b + 44], &inv).unwrap(),
+                    binfile::fr_double_montgomery::<Bn254>(&raw[b + 12..b + 44], &inv).unwrap(),
                 )
             })
             .collect();

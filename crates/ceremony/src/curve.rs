@@ -744,7 +744,7 @@ impl<C: CeremonyCurve> Group<C> for G1 {
 
     #[inline(always)]
     fn decode_lem(b: &[u8]) -> Result<C::G1Affine, snarkrs_formats::ZkeyError> {
-        snarkrs_formats::binfile::g1_of::<C>(b)
+        snarkrs_formats::binfile::g1::<C>(b)
     }
     #[inline(always)]
     fn encode_lem(p: &C::G1Affine, out: &mut [u8]) {
@@ -808,7 +808,7 @@ impl<C: CeremonyCurve> Group<C> for G2 {
 
     #[inline(always)]
     fn decode_lem(b: &[u8]) -> Result<C::G2Affine, snarkrs_formats::ZkeyError> {
-        snarkrs_formats::binfile::g2_of::<C>(b)
+        snarkrs_formats::binfile::g2::<C>(b)
     }
     #[inline(always)]
     fn encode_lem(p: &C::G2Affine, out: &mut [u8]) {

@@ -1970,17 +1970,15 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
         let d = time(reps, || {
             for c in body.chunks((1 << 18) * 96) {
                 std::hint::black_box(
-                    binfile::decode_records(c, 96, Affine::identity(), |_, b| {
-                        binfile::g1_of::<C>(b)
-                    })
-                    .unwrap(),
+                    binfile::decode_records(c, 96, Affine::identity(), |_, b| binfile::g1::<C>(b))
+                        .unwrap(),
                 );
             }
         });
         let pts: Vec<Vec<Affine<g1::Config>>> = body
             .chunks((1 << 18) * 96)
             .map(|c| {
-                binfile::decode_records(c, 96, Affine::identity(), |_, b| binfile::g1_of::<C>(b))
+                binfile::decode_records(c, 96, Affine::identity(), |_, b| binfile::g1::<C>(b))
                     .unwrap()
             })
             .collect();
@@ -2020,11 +2018,11 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
 // ---------------------------------------------------------------------------
 
 fn zkey_g1(body: &[u8]) -> Vec<Affine<g1::Config>> {
-    binfile::decode_records(body, 96, Affine::identity(), |_, b| binfile::g1_of::<C>(b)).unwrap()
+    binfile::decode_records(body, 96, Affine::identity(), |_, b| binfile::g1::<C>(b)).unwrap()
 }
 
 fn zkey_g2(body: &[u8]) -> Vec<Affine<g2::Config>> {
-    binfile::decode_records(body, 192, Affine::identity(), |_, b| binfile::g2_of::<C>(b)).unwrap()
+    binfile::decode_records(body, 192, Affine::identity(), |_, b| binfile::g2::<C>(b)).unwrap()
 }
 
 /// Panics unless `got` is arkworks' sum over the same bases and scalars.

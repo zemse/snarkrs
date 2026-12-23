@@ -322,7 +322,7 @@ mod imp {
     }
 
     fn zkey_g1(body: &[u8]) -> Vec<Affine<g1::Config>> {
-        binfile::decode_records(body, 96, Affine::identity(), |_, b| binfile::g1_of::<C>(b))
+        binfile::decode_records(body, 96, Affine::identity(), |_, b| binfile::g1::<C>(b))
             .expect("G1 section")
     }
 

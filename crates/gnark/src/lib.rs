@@ -22,7 +22,7 @@
 //!   slice's memory verbatim: `fp.Element` is four (BN254) or six (BLS12-381) Montgomery
 //!   limbs, little-endian, `fr.Element` four on both, and a G2 coordinate is `A0` before
 //!   `A1`. That is the layout snarkjs writes for zkey points, so
-//!   [`snarkrs_formats::binfile::g1_of`] and `g2_of` decode it unchanged, the point at
+//!   [`snarkrs_formats::binfile::g1`] and `g2` decode it unchanged, the point at
 //!   infinity being `(0, 0)` in both.
 //!
 //! BLS12-381's G1 and G2 both have cofactors, so every point read from a gnark file is

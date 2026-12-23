@@ -648,12 +648,12 @@ impl<C: Curve> ProvingKeyOf<C> {
         // Order here is alpha1, beta1, beta2, gamma2, delta1, delta2. Section 2 is one
         // packed blob, so a single swapped pair shifts every later point.
         let (g1_bytes, g2_bytes) = (2 * C::N8Q, 4 * C::N8Q);
-        let alpha_g1 = g1_of::<C>(s2.take(g1_bytes)?)?;
-        let beta_g1 = g1_of::<C>(s2.take(g1_bytes)?)?;
-        let beta_g2 = g2_of::<C>(s2.take(g2_bytes)?)?;
-        let gamma_g2 = g2_of::<C>(s2.take(g2_bytes)?)?;
-        let delta_g1 = g1_of::<C>(s2.take(g1_bytes)?)?;
-        let delta_g2 = g2_of::<C>(s2.take(g2_bytes)?)?;
+        let alpha_g1 = g1::<C>(s2.take(g1_bytes)?)?;
+        let beta_g1 = g1::<C>(s2.take(g1_bytes)?)?;
+        let beta_g2 = g2::<C>(s2.take(g2_bytes)?)?;
+        let gamma_g2 = g2::<C>(s2.take(g2_bytes)?)?;
+        let delta_g1 = g1::<C>(s2.take(g1_bytes)?)?;
+        let delta_g2 = g2::<C>(s2.take(g2_bytes)?)?;
         if s2.remaining() != 0 {
             return Err(ZkeyError::Malformed {
                 section: 2,
@@ -955,7 +955,7 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
     // has cofactor 1, so on the curve is in the subgroup. BLS12-381's does not, and there
     // the subgroup check would be the bulk of the pass; see `PointCheck::g1`.
     let decode = |i: usize, b: &[u8]| {
-        let p = g1_of::<C>(b)?;
+        let p = g1::<C>(b)?;
         if !check.g1::<C>(&p) {
             return Err(invalid_point(id, i, p.is_on_curve()));
         }
@@ -995,7 +995,7 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
     // curve check in the pass.
     let per_point = check.per_point();
     let points = decode_records(data, g1_bytes, C::G1Affine::identity(), |i, b| {
-        let p = g1_of::<C>(b)?;
+        let p = g1::<C>(b)?;
         if !per_point.g1::<C>(&p) {
             return Err(invalid_point(id, i, p.is_on_curve()));
         }
@@ -1027,7 +1027,7 @@ fn read_g2_section<C: Curve>(
     // checked on the proof rather than on each of these points.
     let per_point = check.per_point();
     let points = decode_records(data, g2_bytes, C::G2Affine::identity(), |i, b| {
-        let p = g2_of::<C>(b)?;
+        let p = g2::<C>(b)?;
         if !per_point.g2::<C>(&p) {
             return Err(invalid_point(id, i, p.is_on_curve()));
         }
@@ -1178,10 +1178,10 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
     // decode of each value then runs in parallel per slot.
     let mut source = [vec![0u32; totals[0]], vec![0u32; totals[1]]];
 
-    let r_inv = r_inv_of::<C>();
+    let r_inv = r_inv::<C>();
     let value_of = |i: usize| {
         let off = 4 + i * COEF_RECORD + 12;
-        fr_double_montgomery_of::<C>(&data[off..off + FR_BYTES], &r_inv)
+        fr_double_montgomery::<C>(&data[off..off + FR_BYTES], &r_inv)
     };
     // The serial loop decoded values in record order, so a bad value before a bad index
     // was the error reported. Keep that order.
@@ -1264,7 +1264,7 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
                     distinct
                         .par_iter()
                         .with_min_len(MIN_TASK_BYTES / FR_BYTES)
-                        .map(|b| fr_double_montgomery_of::<C>(&b[..], &r_inv)),
+                        .map(|b| fr_double_montgomery::<C>(&b[..], &r_inv)),
                     C::ScalarField::zero(),
                 );
                 let values = match values {

@@ -188,7 +188,7 @@ impl PrepareCurve for snarkrs_field::g1::Config {
     }
     const SG: usize = SG1;
     fn decode(b: &[u8]) -> Result<G1Affine, ZkeyError> {
-        binfile::g1(b)
+        binfile::g1::<Bn254>(b)
     }
     fn encode(p: &G1Affine, out: &mut [u8]) {
         crate::write::g1_lem_into::<Bn254>(p, out);
@@ -217,7 +217,7 @@ impl PrepareCurve for snarkrs_field::g2::Config {
     }
     const SG: usize = SG2;
     fn decode(b: &[u8]) -> Result<G2Affine, ZkeyError> {
-        binfile::g2(b)
+        binfile::g2::<Bn254>(b)
     }
     fn encode(p: &G2Affine, out: &mut [u8]) {
         crate::write::g2_lem_into::<Bn254>(p, out);

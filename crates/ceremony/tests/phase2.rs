@@ -716,7 +716,7 @@ fn a_header_point_off_the_curve_or_off_the_subgroup_is_refused() {
     let mut edited = body.clone();
     edited[84] ^= 1;
     assert!(
-        !snarkrs_formats::binfile::g1(&edited[84..84 + 64])
+        !snarkrs_formats::binfile::g1::<Bn254>(&edited[84..84 + 64])
             .unwrap()
             .is_on_curve(),
         "the edit has to move alpha_1 off the curve for this to test anything"
@@ -1114,7 +1114,7 @@ fn order_10069_point() -> snarkrs_field::G2Projective {
 /// rejects for certain.
 fn small_subgroup_b2(bytes: &mut [u8], table: &Table) {
     let at = body(table, 7).0 + first_finite(bytes, table, 7, 128) * 128;
-    let p = snarkrs_formats::binfile::g2(&bytes[at..at + 128]).unwrap();
+    let p = snarkrs_formats::binfile::g2::<Bn254>(&bytes[at..at + 128]).unwrap();
     let moved = snarkrs_field::CurveGroup::into_affine(p + order_10069_point());
     bytes[at..at + 128].copy_from_slice(&g2_lem::<Bn254>(&moved));
 }
@@ -1128,7 +1128,7 @@ fn cancel_pair_a(bytes: &mut [u8], table: &Table) {
     let g = snarkrs_field::G1Affine::generator();
     for (i, sign) in [(first, true), (first + 1, false)] {
         let at = start + i * 64;
-        let p = snarkrs_formats::binfile::g1(&bytes[at..at + 64]).unwrap();
+        let p = snarkrs_formats::binfile::g1::<Bn254>(&bytes[at..at + 64]).unwrap();
         let moved = if sign { p + g } else { p - g }.into_affine();
         bytes[at..at + 64].copy_from_slice(&snarkrs_ceremony::write::g1_lem::<Bn254>(&moved));
     }

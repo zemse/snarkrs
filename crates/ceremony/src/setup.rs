@@ -1879,7 +1879,7 @@ fn combine_sections<C: CeremonyCurve>(
             block_range(bases.tau_g1, C::SG1, from..to)?,
             C::SG1,
             C::G1Affine::identity(),
-            |_, b| binfile::g1_of::<C>(b),
+            |_, b| binfile::g1::<C>(b),
         )?;
         // `LagrangeBlocks::read` checked these bytes against the subgroup where the
         // engines need it, so the multiexps do not check them again.
@@ -1890,7 +1890,7 @@ fn combine_sections<C: CeremonyCurve>(
             block_range(bases.tau_g2, C::SG2, from..to)?,
             C::SG2,
             C::G2Affine::identity(),
-            |_, b| binfile::g2_of::<C>(b),
+            |_, b| binfile::g2::<C>(b),
         )?;
         sums.b2 += C::msm_g2_in_subgroup(msm, &g2, &b)?;
         from = to;
@@ -3395,7 +3395,7 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
             bytes
                 .par_chunks(C::N8Q)
                 .with_min_len(1 << 14)
-                .try_for_each(|f| binfile::fq_of::<C>(f).map(drop))?;
+                .try_for_each(|f| binfile::fq::<C>(f).map(drop))?;
             Ok(bytes)
         };
         let blocks = Self {
@@ -3427,7 +3427,7 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
             for (k, chunk) in block.chunks(COMBINE_CHUNK * C::SG1).enumerate() {
                 let points =
                     binfile::decode_records(chunk, C::SG1, C::G1Affine::identity(), |_, b| {
-                        binfile::g1_of::<C>(b)
+                        binfile::g1::<C>(b)
                     })?;
                 outside_subgroup(id, k * COMBINE_CHUNK, C::first_unsafe_g1(&points))?;
             }
@@ -3435,7 +3435,7 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
         for (k, chunk) in self.tau_g2.chunks(COMBINE_CHUNK * C::SG2).enumerate() {
             let points =
                 binfile::decode_records(chunk, C::SG2, C::G2Affine::identity(), |_, b| {
-                    binfile::g2_of::<C>(b)
+                    binfile::g2::<C>(b)
                 })?;
             outside_subgroup(
                 ptau::S_LAGRANGE_TAU_G2,
@@ -3453,11 +3453,11 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
             BaseTag::BetaTauG1 => self.beta_tau_g1,
             BaseTag::TauG2 => return Err(wrong_group(term)),
         };
-        Ok(binfile::g1_of::<C>(element(block, C::SG1, term.index())?)?)
+        Ok(binfile::g1::<C>(element(block, C::SG1, term.index())?)?)
     }
 
     fn tau_g2(&self, index: u32) -> Result<C::G2Affine, CeremonyError> {
-        Ok(binfile::g2_of::<C>(element(self.tau_g2, C::SG2, index)?)?)
+        Ok(binfile::g2::<C>(element(self.tau_g2, C::SG2, index)?)?)
     }
 }
 
@@ -3546,7 +3546,7 @@ fn h_points<C: CeremonyCurve>(
                 chunk,
                 2 * sg1,
                 C::G1Affine::identity(),
-                |_, b| binfile::g1_of::<C>(&b[sg1..]),
+                |_, b| binfile::g1::<C>(&b[sg1..]),
             )?)?;
         }
         Ok(())
@@ -3566,7 +3566,7 @@ fn h_points<C: CeremonyCurve>(
                 chunk,
                 sg1,
                 C::G1Affine::identity(),
-                |_, b| binfile::g1_of::<C>(b),
+                |_, b| binfile::g1::<C>(b),
             )?)?;
         }
         Ok(())
@@ -3693,7 +3693,7 @@ fn h_differences<C: CeremonyCurve>(
     }
     let mut wrapped = Vec::new();
     for (i, (hi, lo)) in hi.chunks_exact(sg1).zip(lo.chunks_exact(sg1)).enumerate() {
-        match (binfile::g1_of::<C>(hi), binfile::g1_of::<C>(lo)) {
+        match (binfile::g1::<C>(hi), binfile::g1::<C>(lo)) {
             (Ok(hi), Ok(lo)) => (a[i], b[i]) = (hi, lo),
             _ => wrapped.push((i, noncanonical_h_difference::<C>(hi, lo))),
         }

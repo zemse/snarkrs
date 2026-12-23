@@ -471,7 +471,8 @@ pub fn bigint(b: &[u8]) -> BigInt<4> {
     BigInt::new(limbs)
 }
 
-/// A base-field coordinate as snarkjs stores it: the Montgomery limbs verbatim.
+/// A base-field coordinate as snarkjs stores it: the Montgomery limbs verbatim, `C::N8Q`
+/// bytes.
 ///
 /// Limbs at or above `q` are rejected rather than installed. arkworks holds the invariant
 /// that an element's stored `BigInt` is below the modulus, and its arithmetic is written
@@ -486,18 +487,24 @@ pub fn bigint(b: &[u8]) -> BigInt<4> {
 ///
 /// # Panics
 ///
-/// Panics unless `b` is at least [`FQ_BYTES`] long.
-#[inline]
-pub fn fq(b: &[u8]) -> Result<Fq, ZkeyError> {
-    fq_of::<Bn254>(b)
+/// Panics unless `b` is at least `C::N8Q` long.
+#[inline(always)]
+pub fn fq<C: Curve>(b: &[u8]) -> Result<C::BaseField, ZkeyError> {
+    C::fq_from_montgomery_le(b).ok_or(ZkeyError::NonCanonical("base field"))
 }
 
-/// A scalar stored in ordinary (non-Montgomery) form. Rejects a value at or above the
-/// modulus rather than reducing it, because a witness that needs reducing is a bug
-/// upstream, not something to paper over.
-#[inline]
-pub fn fr_normal(b: &[u8], section: u32) -> Result<Fr, ZkeyError> {
-    fr_normal_of::<Fr>(b, section)
+/// A scalar stored in ordinary (non-Montgomery) form, over any prime field of up to
+/// `8 * limbs` bytes. Rejects a value at or above the modulus rather than reducing it,
+/// because a witness that needs reducing is a bug upstream, not something to paper over.
+pub fn fr_normal<F: PrimeField>(b: &[u8], section: u32) -> Result<F, ZkeyError> {
+    let mut limbs = F::BigInt::default();
+    for (i, limb) in limbs.as_mut().iter_mut().enumerate() {
+        *limb = u64_at(b, i * 8);
+    }
+    F::from_bigint(limbs).ok_or_else(|| ZkeyError::Malformed {
+        section,
+        reason: "field element is not below the scalar modulus".into(),
+    })
 }
 
 /// A section-4 coefficient: the stored integer is `v * R^2`, so one `new_unchecked`
@@ -510,65 +517,9 @@ pub fn fr_normal(b: &[u8], section: u32) -> Result<Fr, ZkeyError> {
 ///
 /// # Panics
 ///
-/// Panics unless `b` is at least [`FR_BYTES`] long.
-#[inline]
-pub fn fr_double_montgomery(b: &[u8], r_inv: &Fr) -> Result<Fr, ZkeyError> {
-    fr_double_montgomery_of::<Bn254>(b, r_inv)
-}
-
-/// The element whose *value* is `R^-1 mod r`: limbs `1` reinterpreted as Montgomery.
-pub fn r_inv() -> Fr {
-    Fr::new_unchecked(BigInt::new([1, 0, 0, 0]))
-}
-
-/// snarkjs writes the point at infinity as the affine pair `(0, 0)`, which is not on the
-/// curve. Every other decoder in the pipeline would then reject or, worse, silently
-/// mangle it, so the mapping has to happen here.
-///
-/// # Panics
-///
-/// Panics unless `b` is at least [`G1_BYTES`] long.
-#[inline]
-pub fn g1(b: &[u8]) -> Result<G1Affine, ZkeyError> {
-    g1_of::<Bn254>(&b[..G1_BYTES])
-}
-
-/// `Fq2` components are stored `c0` then `c1`, matching the `[[x0, x1], ...]` order in
-/// `verification_key.json`.
-///
-/// # Panics
-///
-/// Panics unless `b` is at least [`G2_BYTES`] long.
-#[inline]
-pub fn g2(b: &[u8]) -> Result<G2Affine, ZkeyError> {
-    g2_of::<Bn254>(&b[..G2_BYTES])
-}
-
-/// [`fq`] on any curve: `C::N8Q` bytes of Montgomery limbs.
-///
-/// # Panics
-///
-/// Panics unless `b` is at least `C::N8Q` long.
+/// Panics unless `b` is at least `C::N8R` long.
 #[inline(always)]
-pub fn fq_of<C: Curve>(b: &[u8]) -> Result<C::BaseField, ZkeyError> {
-    C::fq_from_montgomery_le(b).ok_or(ZkeyError::NonCanonical("base field"))
-}
-
-/// [`fr_normal`] over any prime field of up to `8 * limbs` bytes.
-pub fn fr_normal_of<F: PrimeField>(b: &[u8], section: u32) -> Result<F, ZkeyError> {
-    let mut limbs = F::BigInt::default();
-    for (i, limb) in limbs.as_mut().iter_mut().enumerate() {
-        *limb = u64_at(b, i * 8);
-    }
-    F::from_bigint(limbs).ok_or_else(|| ZkeyError::Malformed {
-        section,
-        reason: "field element is not below the scalar modulus".into(),
-    })
-}
-
-/// [`fr_double_montgomery`] on any curve.
-#[inline(always)]
-pub fn fr_double_montgomery_of<C: Curve>(
+pub fn fr_double_montgomery<C: Curve>(
     b: &[u8],
     r_inv: &C::ScalarField,
 ) -> Result<C::ScalarField, ZkeyError> {
@@ -576,23 +527,25 @@ pub fn fr_double_montgomery_of<C: Curve>(
     Ok(v * r_inv)
 }
 
-/// [`r_inv`] on any curve.
-pub fn r_inv_of<C: Curve>() -> C::ScalarField {
+/// The element whose *value* is `R^-1 mod r`: limbs `1` reinterpreted as Montgomery.
+pub fn r_inv<C: Curve>() -> C::ScalarField {
     let mut one = vec![0u8; C::N8R];
     one[0] = 1;
     C::fr_from_montgomery_le(&one).expect("1 is below the modulus")
 }
 
-/// [`g1`] on any curve: `2 * C::N8Q` bytes, `(0, 0)` for the point at infinity.
+/// A G1 point, `2 * C::N8Q` bytes. snarkjs writes the point at infinity as the affine pair
+/// `(0, 0)`, which is not on the curve. Every other decoder in the pipeline would then
+/// reject or, worse, silently mangle it, so the mapping has to happen here.
 ///
 /// # Panics
 ///
 /// Panics unless `b` is at least `2 * C::N8Q` long.
 #[inline(always)]
-pub fn g1_of<C: Curve>(b: &[u8]) -> Result<C::G1Affine, ZkeyError> {
+pub fn g1<C: Curve>(b: &[u8]) -> Result<C::G1Affine, ZkeyError> {
     let n = C::N8Q;
-    let x = fq_of::<C>(&b[..n])?;
-    let y = fq_of::<C>(&b[n..2 * n])?;
+    let x = fq::<C>(&b[..n])?;
+    let y = fq::<C>(&b[n..2 * n])?;
     Ok(if x.is_zero() && y.is_zero() {
         C::G1Affine::identity()
     } else {
@@ -600,16 +553,17 @@ pub fn g1_of<C: Curve>(b: &[u8]) -> Result<C::G1Affine, ZkeyError> {
     })
 }
 
-/// [`g2`] on any curve: `4 * C::N8Q` bytes, each `Fq2` coordinate `c0` then `c1`.
+/// A G2 point, `4 * C::N8Q` bytes. `Fq2` components are stored `c0` then `c1`, matching the
+/// `[[x0, x1], ...]` order in `verification_key.json`.
 ///
 /// # Panics
 ///
 /// Panics unless `b` is at least `4 * C::N8Q` long.
 #[inline(always)]
-pub fn g2_of<C: Curve>(b: &[u8]) -> Result<C::G2Affine, ZkeyError> {
+pub fn g2<C: Curve>(b: &[u8]) -> Result<C::G2Affine, ZkeyError> {
     let n = C::N8Q;
-    let x = ark_ff::Fp2::new(fq_of::<C>(&b[..n])?, fq_of::<C>(&b[n..2 * n])?);
-    let y = ark_ff::Fp2::new(fq_of::<C>(&b[2 * n..3 * n])?, fq_of::<C>(&b[3 * n..4 * n])?);
+    let x = ark_ff::Fp2::new(fq::<C>(&b[..n])?, fq::<C>(&b[n..2 * n])?);
+    let y = ark_ff::Fp2::new(fq::<C>(&b[2 * n..3 * n])?, fq::<C>(&b[3 * n..4 * n])?);
     Ok(if x.is_zero() && y.is_zero() {
         C::G2Affine::identity()
     } else {
@@ -617,13 +571,13 @@ pub fn g2_of<C: Curve>(b: &[u8]) -> Result<C::G2Affine, ZkeyError> {
     })
 }
 
-/// The inverse of [`fq_of`]: `v`'s Montgomery limbs into `out[..C::N8Q]`.
+/// The inverse of [`fq`]: `v`'s Montgomery limbs into `out[..C::N8Q]`.
 #[inline(always)]
 pub fn fq_lem_into<C: Curve>(v: &C::BaseField, out: &mut [u8]) {
     C::fq_to_montgomery_le(v, out)
 }
 
-/// The inverse of [`g1_of`], into `out[..2 * C::N8Q]`, the identity as all zero bytes.
+/// The inverse of [`g1`], into `out[..2 * C::N8Q]`, the identity as all zero bytes.
 #[inline(always)]
 pub fn g1_lem_into<C: Curve>(p: &C::G1Affine, out: &mut [u8]) {
     let n = C::N8Q;
@@ -635,7 +589,7 @@ pub fn g1_lem_into<C: Curve>(p: &C::G1Affine, out: &mut [u8]) {
     fq_lem_into::<C>(&p.y, &mut out[n..2 * n]);
 }
 
-/// The inverse of [`g2_of`], into `out[..4 * C::N8Q]`.
+/// The inverse of [`g2`], into `out[..4 * C::N8Q]`.
 #[inline(always)]
 pub fn g2_lem_into<C: Curve>(p: &C::G2Affine, out: &mut [u8]) {
     let n = C::N8Q;
@@ -652,10 +606,10 @@ pub fn g2_lem_into<C: Curve>(p: &C::G2Affine, out: &mut [u8]) {
 /// The element whose value is `R mod r` on `C`, [`fr_double_montgomery_into`]'s second
 /// argument. One inversion; a caller encoding many coefficients takes it once.
 pub fn r_value_of<C: Curve>() -> C::ScalarField {
-    r_inv_of::<C>().inverse().expect("R is a unit mod r")
+    r_inv::<C>().inverse().expect("R is a unit mod r")
 }
 
-/// The inverse of [`fr_double_montgomery_of`], into `out[..C::N8R]`: the limbs of `v * R`,
+/// The inverse of [`fr_double_montgomery`], into `out[..C::N8R]`: the limbs of `v * R`,
 /// with `r` from [`r_value_of`].
 #[inline]
 pub fn fr_double_montgomery_into<C: Curve>(v: &C::ScalarField, r: &C::ScalarField, out: &mut [u8]) {

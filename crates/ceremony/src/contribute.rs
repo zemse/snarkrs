@@ -173,10 +173,10 @@ impl<C: CeremonyCurve> MpcParams<C> {
         // makes a short section an error here instead of a panic.
         let mut contributions = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
-            let delta_after = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
-            let g1_s = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
-            let g1_sx = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
-            let g2_spx = binfile::g2_of::<C>(cur.take(C::SG2)?)?;
+            let delta_after = binfile::g1::<C>(cur.take(C::SG1)?)?;
+            let g1_s = binfile::g1::<C>(cur.take(C::SG1)?)?;
+            let g1_sx = binfile::g1::<C>(cur.take(C::SG1)?)?;
+            let g2_spx = binfile::g2::<C>(cur.take(C::SG2)?)?;
             for (p, what) in [
                 (&delta_after, "delta_after"),
                 (&g1_s, "g1_s"),
@@ -430,7 +430,7 @@ fn apply_key_to_section<C: CeremonyCurve>(
     w.start_section(id)?;
     let scale = |chunk: &[u8]| -> Result<Vec<C::G1Affine>, CeremonyError> {
         let mut points = binfile::decode_records(chunk, sg1, C::G1Affine::identity(), |_, b| {
-            binfile::g1_of::<C>(b)
+            binfile::g1::<C>(b)
         })?;
         if secret {
             let at = (chunk.as_ptr() as usize - body.as_ptr() as usize) / sg1;
@@ -1886,7 +1886,7 @@ fn check_h_section<C: CeremonyCurve>(
 
 fn decode_g1<C: CeremonyCurve>(body: &[u8]) -> Result<Vec<C::G1Affine>, FormatError> {
     binfile::decode_records(body, C::SG1, C::G1Affine::identity(), |_, b| {
-        binfile::g1_of::<C>(b)
+        binfile::g1::<C>(b)
     })
 }
 

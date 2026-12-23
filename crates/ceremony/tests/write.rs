@@ -315,21 +315,22 @@ fn typed_writers_are_the_inverse_of_the_binfile_decoders() {
 
     let body = &f.bytes()[s[1].start..s[1].start + s[1].len];
     assert_eq!(body.len(), frs.len() * N8);
-    let r_inv = binfile::r_inv();
+    let r_inv = binfile::r_inv::<Bn254>();
     for (i, want) in frs.iter().enumerate() {
-        let got = binfile::fr_double_montgomery(&body[i * N8..(i + 1) * N8], &r_inv).unwrap();
+        let got =
+            binfile::fr_double_montgomery::<Bn254>(&body[i * N8..(i + 1) * N8], &r_inv).unwrap();
         assert_eq!(got, *want, "double Montgomery coefficient {i}");
     }
 
     let body = &f.bytes()[s[2].start..s[2].start + s[2].len];
     assert_eq!(body.len(), (frs.len() + fqs.len()) * N8);
     for (i, want) in frs.iter().enumerate() {
-        let got = binfile::fr_normal(&body[i * N8..(i + 1) * N8], 3).unwrap();
+        let got = binfile::fr_normal::<Fr>(&body[i * N8..(i + 1) * N8], 3).unwrap();
         assert_eq!(got, *want, "plain scalar {i}");
     }
     let off = frs.len() * N8;
     for (i, want) in fqs.iter().enumerate() {
-        let got = binfile::fq(&body[off + i * N8..off + (i + 1) * N8]).unwrap();
+        let got = binfile::fq::<Bn254>(&body[off + i * N8..off + (i + 1) * N8]).unwrap();
         assert_eq!(got, *want, "base field coordinate {i}");
     }
 
@@ -342,7 +343,7 @@ fn typed_writers_are_the_inverse_of_the_binfile_decoders() {
     let mut at = 0;
     for (i, want) in g1s.iter().enumerate() {
         assert_eq!(
-            binfile::g1(&body[at..at + SG1]).unwrap(),
+            binfile::g1::<Bn254>(&body[at..at + SG1]).unwrap(),
             *want,
             "g1 slice {i}"
         );
@@ -350,7 +351,7 @@ fn typed_writers_are_the_inverse_of_the_binfile_decoders() {
     }
     for (i, want) in g2s.iter().enumerate() {
         assert_eq!(
-            binfile::g2(&body[at..at + SG2]).unwrap(),
+            binfile::g2::<Bn254>(&body[at..at + SG2]).unwrap(),
             *want,
             "g2 slice {i}"
         );
@@ -361,7 +362,7 @@ fn typed_writers_are_the_inverse_of_the_binfile_decoders() {
         "G1 infinity is all zero bytes"
     );
     assert_eq!(
-        binfile::g1(&body[at..at + SG1]).unwrap(),
+        binfile::g1::<Bn254>(&body[at..at + SG1]).unwrap(),
         G1Affine::identity()
     );
     at += SG1;
@@ -370,7 +371,7 @@ fn typed_writers_are_the_inverse_of_the_binfile_decoders() {
         "G2 infinity is all zero bytes"
     );
     assert_eq!(
-        binfile::g2(&body[at..at + SG2]).unwrap(),
+        binfile::g2::<Bn254>(&body[at..at + SG2]).unwrap(),
         G2Affine::identity()
     );
     at += SG2;
@@ -384,7 +385,7 @@ fn typed_writers_are_the_inverse_of_the_binfile_decoders() {
     );
     for i in [0usize, 1, POINT_BATCH - 1, POINT_BATCH, repeat - 1] {
         assert_eq!(
-            binfile::g1(&body[i * SG1..(i + 1) * SG1]).unwrap(),
+            binfile::g1::<Bn254>(&body[i * SG1..(i + 1) * SG1]).unwrap(),
             g1(3),
             "repeat {i}"
         );
@@ -392,7 +393,7 @@ fn typed_writers_are_the_inverse_of_the_binfile_decoders() {
     let off = repeat * SG1;
     for i in 0..5 {
         assert_eq!(
-            binfile::g2(&body[off + i * SG2..off + (i + 1) * SG2]).unwrap(),
+            binfile::g2::<Bn254>(&body[off + i * SG2..off + (i + 1) * SG2]).unwrap(),
             g2(4),
             "g2 repeat {i}"
         );
@@ -484,7 +485,7 @@ fn the_encoders_reproduce_snarkjs_bytes_on_a_real_zkey() {
                 "{name}: section {id} is not whole points"
             );
             for (i, chunk) in body.chunks(SG1).enumerate() {
-                let p = binfile::g1(chunk).unwrap();
+                let p = binfile::g1::<Bn254>(chunk).unwrap();
                 assert_eq!(
                     &g1_lem::<Bn254>(&p)[..],
                     chunk,
@@ -496,7 +497,7 @@ fn the_encoders_reproduce_snarkjs_bytes_on_a_real_zkey() {
         let body = f.unique_section(7).unwrap();
         assert_eq!(body.len() % SG2, 0, "{name}: section 7 is not whole points");
         for (i, chunk) in body.chunks(SG2).enumerate() {
-            let p = binfile::g2(chunk).unwrap();
+            let p = binfile::g2::<Bn254>(chunk).unwrap();
             assert_eq!(
                 &g2_lem::<Bn254>(&p)[..],
                 chunk,
@@ -515,11 +516,11 @@ fn the_encoders_reproduce_snarkjs_bytes_on_a_real_zkey() {
             4 + n_coefs * COEF_RECORD,
             "{name}: section 4 size"
         );
-        let r_inv = binfile::r_inv();
+        let r_inv = binfile::r_inv::<Bn254>();
         for i in 0..n_coefs {
             let at = 4 + i * COEF_RECORD + 12;
             let raw = &body[at..at + N8];
-            let v = binfile::fr_double_montgomery(raw, &r_inv).unwrap();
+            let v = binfile::fr_double_montgomery::<Bn254>(raw, &r_inv).unwrap();
             assert_eq!(
                 &fr_double_montgomery::<Bn254>(&v)[..],
                 raw,

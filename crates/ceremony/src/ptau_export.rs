@@ -53,7 +53,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use snarkrs_field::{FftField, PrimeField};
-use snarkrs_formats::binfile::r_inv_of;
+use snarkrs_formats::binfile::r_inv;
 use snarkrs_formats::json_out::JsonWriter;
 
 use crate::ptau::{
@@ -99,7 +99,7 @@ impl<C: CeremonyCurve> Pop1<C> {
 /// Montgomery-form `Fr`, take them out of Montgomery (`value * R^-1 mod r`, fully reduced
 /// even for an input above `r`, because the input is below `r * R`), print in decimal.
 pub fn fr_to_string<C: CeremonyCurve>(b: &[u8; N8]) -> String {
-    (C::ScalarField::from_le_bytes_mod_order(b) * r_inv_of::<C>())
+    (C::ScalarField::from_le_bytes_mod_order(b) * r_inv::<C>())
         .into_bigint()
         .to_string()
 }

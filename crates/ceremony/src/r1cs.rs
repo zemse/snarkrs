@@ -29,7 +29,7 @@
 use std::marker::PhantomData;
 use std::path::Path;
 
-use snarkrs_formats::binfile::{expect_records, fr_normal_of, BinFile, Cursor};
+use snarkrs_formats::binfile::{expect_records, fr_normal, BinFile, Cursor};
 
 use crate::{CeremonyCurve, CeremonyError};
 
@@ -384,7 +384,7 @@ impl<C: CeremonyCurve> R1cs<C> {
     /// Montgomery parses cleanly and produces a zkey that fails verification with no other
     /// symptom.
     pub fn coef(&self, coef_ptr: u64) -> Result<C::ScalarField, CeremonyError> {
-        Ok(fr_normal_of(self.coef_bytes(coef_ptr)?, S_CONSTRAINTS)?)
+        Ok(fr_normal(self.coef_bytes(coef_ptr)?, S_CONSTRAINTS)?)
     }
 
     /// Section 3, the `nVars` u64 label ids. Setup never reads it; `g16 r1cs info` would.

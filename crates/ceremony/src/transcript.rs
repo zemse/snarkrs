@@ -1016,13 +1016,13 @@ pub fn read_ptau_pubkey<C: CeremonyCurve>(
     ];
     const G2_NAMES: [&str; 3] = ["tau g2_spx", "alpha g2_spx", "beta g2_spx"];
     let g1 = |i: usize| {
-        let p = snarkrs_formats::binfile::g1_of::<C>(&bytes[i * C::SG1..(i + 1) * C::SG1])?;
+        let p = snarkrs_formats::binfile::g1::<C>(&bytes[i * C::SG1..(i + 1) * C::SG1])?;
         crate::check_g1(&p, 7, G1_NAMES[i])?;
         Ok::<_, CeremonyError>(p)
     };
     let g2 = |i: usize| {
         let at = 6 * C::SG1 + i * C::SG2;
-        let p = snarkrs_formats::binfile::g2_of::<C>(&bytes[at..at + C::SG2])?;
+        let p = snarkrs_formats::binfile::g2::<C>(&bytes[at..at + C::SG2])?;
         crate::check_g2(&p, 7, G2_NAMES[i])?;
         Ok::<_, CeremonyError>(p)
     };
@@ -1125,7 +1125,7 @@ fn fq_be_into<F: PrimeField>(x: &F, out: &mut [u8]) {
 fn fq_from_be<F: PrimeField>(b: &[u8], what: &str) -> Result<F, CeremonyError> {
     let mut le = b.to_vec();
     le.reverse();
-    snarkrs_formats::binfile::fr_normal_of::<F>(&le, 0).map_err(|_| {
+    snarkrs_formats::binfile::fr_normal::<F>(&le, 0).map_err(|_| {
         CeremonyError::malformed(0, format!("{what} is not below the base field modulus"))
     })
 }

@@ -151,7 +151,7 @@ impl<C: Curve> WitnessOf<C> {
         binfile::expect_records(data, n_witness, FR_BYTES, S_VALUES)?;
         let values =
             binfile::decode_secret_records(data, FR_BYTES, C::ScalarField::zero(), |_, b| {
-                binfile::fr_normal_of(b, 2)
+                binfile::fr_normal(b, 2)
             })?;
 
         // w[0] is the constant one wire. Every QAP row and the public-input part of the

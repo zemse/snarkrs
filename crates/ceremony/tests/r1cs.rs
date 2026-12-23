@@ -196,7 +196,7 @@ fn derived_sizes_match_the_zkey_snarkjs_built() {
 
 #[test]
 fn coefficients_replay_zkey_section_4() {
-    let r_inv = r_inv();
+    let r_inv = r_inv::<Bn254>();
     let mut checked = 0;
     for (name, path, dir) in artifacts() {
         let zkey = dir.join("circuit.zkey");
@@ -225,7 +225,8 @@ fn coefficients_replay_zkey_section_4() {
                 rd(base),
                 rd(base + 4),
                 rd(base + 8),
-                fr_double_montgomery(&s4[base + 12..base + 12 + FR_BYTES], &r_inv).unwrap(),
+                fr_double_montgomery::<Bn254>(&s4[base + 12..base + 12 + FR_BYTES], &r_inv)
+                    .unwrap(),
             )
         };
 

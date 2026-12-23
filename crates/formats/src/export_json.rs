@@ -140,7 +140,7 @@ fn write_zkey_on<C: Curve, W: Write>(
     let mut c4 = Cursor::new(s4, 4);
     let n_coefs = c4.u32()? as usize;
     binfile::expect_records(&s4[4..], n_coefs, 12 + n8r as usize, 4)?;
-    let r_inv2 = binfile::r_inv_of::<C>().square();
+    let r_inv2 = binfile::r_inv::<C>().square();
     w.key("ccoefs")?;
     w.begin_array()?;
     for _ in 0..n_coefs {
@@ -442,7 +442,7 @@ fn g1_section<C: Curve, W: Write>(
 
 /// One coordinate out of Montgomery, as a decimal string.
 fn fq_dec<C: Curve>(b: &[u8]) -> Result<String, ZkeyError> {
-    Ok(binfile::fq_of::<C>(b)?.into_bigint().to_string())
+    Ok(binfile::fq::<C>(b)?.into_bigint().to_string())
 }
 
 /// `G1.toObject` (`wasm_curve.js:338-355`) of a stored LEM point.

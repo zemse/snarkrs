@@ -133,7 +133,7 @@ impl<C: GnarkCurve> GnarkProvingKeyOf<C> {
         let (g1_bytes, g2_bytes) = (2 * C::N8Q, 4 * C::N8Q);
         let g1 = |part: &'static str| {
             move |i: usize, b: &[u8]| -> Result<C::G1Affine, GnarkError> {
-                let p = binfile::g1_of::<C>(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
+                let p = binfile::g1::<C>(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
                 // A compile-time branch: BN254 checks the subgroup here as it always has,
                 // BLS12-381 checks it batched below.
                 let ok = if C::G1_COFACTOR_ONE {
@@ -148,7 +148,7 @@ impl<C: GnarkCurve> GnarkProvingKeyOf<C> {
             }
         };
         let g2 = |i: usize, b: &[u8]| -> Result<C::G2Affine, GnarkError> {
-            let p = binfile::g2_of::<C>(b).map_err(|e| bad("G2.B", format!("point {i}: {e}")))?;
+            let p = binfile::g2::<C>(b).map_err(|e| bad("G2.B", format!("point {i}: {e}")))?;
             if !p.is_on_curve() {
                 return Err(bad("G2.B", format!("point {i} is not on the curve")));
             }
@@ -529,7 +529,7 @@ impl<C: GnarkCurve> GnarkDumpOf<C> {
         // one at a time. BLS12-381's points are kept for the batched subgroup check.
         let check = |i: usize, b: &[u8], g1: &mut Vec<C::G1Affine>, g2: &mut Vec<C::G2Affine>| {
             if q == Query::G2B {
-                let p = binfile::g2_of::<C>(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
+                let p = binfile::g2::<C>(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
                 if !p.is_on_curve() {
                     return Err(bad(part, format!("point {i} is not on the curve")));
                 }
@@ -538,7 +538,7 @@ impl<C: GnarkCurve> GnarkDumpOf<C> {
                 }
                 Ok(!p.infinity)
             } else {
-                let p = binfile::g1_of::<C>(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
+                let p = binfile::g1::<C>(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
                 let ok = if C::G1_COFACTOR_ONE {
                     p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve()
                 } else {

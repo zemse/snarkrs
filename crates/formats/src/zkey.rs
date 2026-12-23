@@ -137,12 +137,12 @@ impl<C: Curve> Header<C> {
             )));
         }
         let (g1, g2) = (2 * C::N8Q, 4 * C::N8Q);
-        let alpha_g1 = binfile::g1_of::<C>(cur.take(g1)?)?;
-        let beta_g1 = binfile::g1_of::<C>(cur.take(g1)?)?;
-        let beta_g2 = binfile::g2_of::<C>(cur.take(g2)?)?;
-        let gamma_g2 = binfile::g2_of::<C>(cur.take(g2)?)?;
-        let delta_g1 = binfile::g1_of::<C>(cur.take(g1)?)?;
-        let delta_g2 = binfile::g2_of::<C>(cur.take(g2)?)?;
+        let alpha_g1 = binfile::g1::<C>(cur.take(g1)?)?;
+        let beta_g1 = binfile::g1::<C>(cur.take(g1)?)?;
+        let beta_g2 = binfile::g2::<C>(cur.take(g2)?)?;
+        let gamma_g2 = binfile::g2::<C>(cur.take(g2)?)?;
+        let delta_g1 = binfile::g1::<C>(cur.take(g1)?)?;
+        let delta_g2 = binfile::g2::<C>(cur.take(g2)?)?;
         for (p, what) in [
             (&alpha_g1, "alpha_g1"),
             (&beta_g1, "beta_g1"),
@@ -238,7 +238,7 @@ pub fn export_points<C: Curve>(
     binfile::expect_records(ic_bytes, header.n_public as usize + 1, g1, S_IC)?;
     let ic = ic_bytes
         .chunks_exact(g1)
-        .map(binfile::g1_of::<C>)
+        .map(binfile::g1::<C>)
         .collect::<Result<Vec<_>, _>>()?;
     for (zero, what) in [
         (header.alpha_g1.is_zero(), "alpha_g1"),

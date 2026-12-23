@@ -103,7 +103,7 @@ fn decode_g1<C: CeremonyCurve>(body: &[u8], id: u32) -> Result<Vec<C::G1Affine>,
         body,
         C::SG1,
         C::G1Affine::identity(),
-        |_, b| binfile::g1_of::<C>(b),
+        |_, b| binfile::g1::<C>(b),
     )?)
 }
 
@@ -148,9 +148,9 @@ fn export_array<C: CeremonyCurve>(
             .zip(dst.par_chunks_exact_mut(sg))
             .try_for_each(|(src, dst)| -> Result<(), CeremonyError> {
                 if sg == C::SG1 {
-                    g1_uncompressed_into::<C>(&binfile::g1_of::<C>(src)?, dst);
+                    g1_uncompressed_into::<C>(&binfile::g1::<C>(src)?, dst);
                 } else {
-                    g2_uncompressed_into::<C>(&binfile::g2_of::<C>(src)?, dst);
+                    g2_uncompressed_into::<C>(&binfile::g2::<C>(src)?, dst);
                 }
                 Ok(())
             })?;

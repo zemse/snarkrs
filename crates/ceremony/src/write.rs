@@ -492,7 +492,7 @@ pub use snarkrs_formats::binfile::{fq_lem_into, g1_lem_into, g2_lem_into};
 pub use snarkrs_formats::binfile::{fr_double_montgomery_into, r_value_of};
 
 /// `x * R mod q`, little-endian: the Montgomery limbs as ffjavascript stores them, and the
-/// exact inverse of [`snarkrs_formats::binfile::fq_of`]. `C::N8Q` bytes.
+/// exact inverse of [`snarkrs_formats::binfile::fq`]. `C::N8Q` bytes.
 pub fn fq_lem<C: CeremonyCurve>(v: &C::BaseField) -> Vec<u8> {
     let mut out = vec![0u8; C::N8Q];
     fq_lem_into::<C>(v, &mut out);
@@ -510,7 +510,7 @@ pub fn fr_plain<C: CeremonyCurve>(v: &C::ScalarField) -> Vec<u8> {
 /// The stored integer is the Montgomery representation of the element whose *value* is
 /// `v * R`, since a Montgomery representation is `value * R`. So multiply by `R` and take
 /// the limbs rather than the value. Round-trips against
-/// [`snarkrs_formats::binfile::fr_double_montgomery_of`], which reads the limbs back as
+/// [`snarkrs_formats::binfile::fr_double_montgomery`], which reads the limbs back as
 /// Montgomery (landing on `v * R`) and multiplies by `R^-1`. Inverts `R` on the spot.
 pub fn fr_double_montgomery<C: CeremonyCurve>(v: &C::ScalarField) -> Vec<u8> {
     let mut out = vec![0u8; C::N8R];

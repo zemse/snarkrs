@@ -255,11 +255,11 @@ impl<C: CeremonyCurve> PtauContribution<C> {
     pub fn read(data: &mut &[u8], prev_challenge: &Digest) -> Result<Self, CeremonyError> {
         let head = take(data, contribution_prefix_bytes::<C>())?;
         let mut cur = Cursor::new(head, S_CONTRIBUTIONS);
-        let tau_g1 = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
-        let tau_g2 = binfile::g2_of::<C>(cur.take(C::SG2)?)?;
-        let alpha_g1 = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
-        let beta_g1 = binfile::g1_of::<C>(cur.take(C::SG1)?)?;
-        let beta_g2 = binfile::g2_of::<C>(cur.take(C::SG2)?)?;
+        let tau_g1 = binfile::g1::<C>(cur.take(C::SG1)?)?;
+        let tau_g2 = binfile::g2::<C>(cur.take(C::SG2)?)?;
+        let alpha_g1 = binfile::g1::<C>(cur.take(C::SG1)?)?;
+        let beta_g1 = binfile::g1::<C>(cur.take(C::SG1)?)?;
+        let beta_g2 = binfile::g2::<C>(cur.take(C::SG2)?)?;
         for (p, what) in [
             (&tau_g1, "tau_g1"),
             (&alpha_g1, "alpha_g1"),
@@ -562,7 +562,7 @@ impl<C: CeremonyCurve> Ptau<C> {
             data,
             C::SG1,
             C::G1Affine::identity(),
-            |_, b| binfile::g1_of::<C>(b),
+            |_, b| binfile::g1::<C>(b),
         )?)
     }
 
@@ -578,7 +578,7 @@ impl<C: CeremonyCurve> Ptau<C> {
             data,
             C::SG2,
             C::G2Affine::identity(),
-            |_, b| binfile::g2_of::<C>(b),
+            |_, b| binfile::g2::<C>(b),
         )?)
     }
 
