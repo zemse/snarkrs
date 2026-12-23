@@ -822,7 +822,7 @@ three-process overload the GPU hung and recovered, and one unchecked proof came 
 out, or wgpu loses the device, the error is `ProveError::Device`, and `snarkrs groth16 prove`'s fallback
 retries it once on the device and then proves on the CPU instead of failing.
 
-The same kill reaches the wgpu backend, and wgpu 30 does not report it: wgpu-hal's Metal fence
+The same kill reaches the wgpu backend, and wgpu (30 and 31) does not report it: wgpu-hal's Metal fence
 treats an errored command buffer as completed, so the readback held the previous proof's window
 sums (29 of 40 CLI proofs wrong under load). Since `4ce2c96` every wgpu submission ends with a
 token written by its last dispatch, and a readback without it is refused, retried up to four

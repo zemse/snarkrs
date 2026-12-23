@@ -362,10 +362,7 @@ async fn read_back(
         let _ = tx.send(r);
     });
     backend.submit([enc.finish()]);
-    backend
-        .device()
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| format!("poll: {e}"))?;
+    backend.poll_wait().map_err(|e| format!("poll: {e}"))?;
     rx.recv_async()
         .await
         .map_err(|_| "the map callback was dropped".to_string())?

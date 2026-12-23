@@ -3,8 +3,9 @@
 //!
 //! # Why there is exactly one of these and why it is async
 //!
-//! `Device::poll` is documented as a no-op on WebGPU ("Devices are automatically polled",
-//! `wgpu-30.0.1/src/backend/webgpu.rs:2698`) and `PollType::Wait` has no effect there either.
+//! `Device::poll` does nothing on WebGPU ("Device is polled automatically",
+//! `wgpu-31.0.1/src/backend/webgpu.rs:2926`) and `PollType::Wait` is refused there with
+//! `PollError::CantWait`.
 //! The only thing that ever fires a `map_async` callback in a browser is a yield to the JS
 //! event loop, so any code that blocks a thread waiting for the GPU deadlocks the tab. That
 //! rules out a synchronous readback, and `pollster::block_on` compiles for wasm32 and then
@@ -14,7 +15,7 @@
 //!
 //! Design §8 U4 says to build this on `CommandEncoder::map_buffer_on_submit` "plus an async
 //! channel", and adds that `device.poll` "cannot be the mechanism". The first half is right
-//! and the API exists (wgpu 30.0.1, `src/api/command_buffer_actions.rs:103`, from
+//! and the API exists (wgpu 31.0.1, `src/api/command_buffer_actions.rs:103`, from
 //! [wgpu#8125](https://github.com/gfx-rs/wgpu/pull/8125)). The second half is only right for
 //! the web.
 //!
@@ -30,8 +31,8 @@
 //! the one the design gives: it removes the submit-then-map ordering hazard, where a
 //! `map_async` issued before the submit is a validation error and one issued after has to be
 //! sequenced by hand. The `poll` stays, unconditionally, with no `cfg`: it is what makes the
-//! callback fire on native and it is a documented no-op on the web, which is exactly the
-//! shape "one function correct on both targets" needs.
+//! callback fire on native and `WgpuBackend::poll_wait` takes the web's refusal as done,
+//! which is exactly the shape "one function correct on both targets" needs.
 //!
 //! This was tested rather than reasoned about. Deleting the `poll` below and running
 //! `tests/device.rs::one_uniform_ring_feeds_three_dispatches_from_three_dynamic_offsets`
@@ -158,9 +159,9 @@ pub(crate) fn dispatch(pass: &mut wgpu::ComputePass<'_>, x: u32) -> bool {
 ///
 /// macOS aborts a Metal command buffer that keeps the GPU from the compositor for too long
 /// (`kIOGPUCommandBufferCallbackErrorImpactingInteractivity`; `snarkrs-metal`'s `cb.rs` and
-/// `fft.rs` carry the measurements), and wgpu 30 does not say so: `wgpu-hal`'s Metal fence
+/// `fft.rs` carry the measurements), and wgpu 31 does not say so: `wgpu-hal`'s Metal fence
 /// advances on `MTLCommandBufferStatus::Error` exactly as on `Completed`
-/// (`wgpu-hal-30.0.1/src/metal/mod.rs`, `Fence::get_latest`), nothing reads the command
+/// (`wgpu-hal-31.0.1/src/metal/mod.rs`, the completion block in `Queue::submit`), nothing reads the command
 /// buffer's `error`, and neither `on_uncaptured_error` nor the device-lost callback fires.
 /// `poll` returns, the map callback fires, and the readback holds whatever the buffers held
 /// before: the previous proof's window sums, or a test's sentinel. Measured by reading the
@@ -548,11 +549,10 @@ impl Readback {
         backend.submit([enc.finish()]);
 
         // Native: this is what runs the callback, and without it the await below never
-        // resolves. Web: a documented no-op, and the browser event loop runs the callback
-        // while the await is suspended. See the module docs.
+        // resolves. Web: a refused wait that `poll_wait` treats as done, and the browser
+        // event loop runs the callback while the await is suspended. See the module docs.
         backend
-            .device()
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll_wait()
             .map_err(|e| backend.fault(format!("waiting for the GPU failed: {e}")))?;
 
         rx.recv_async()

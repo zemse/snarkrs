@@ -547,12 +547,28 @@ impl WgpuBackend {
     /// `queue.write_buffer` is deliberately not counted. It is a queue *write*, staged and
     /// flushed with the next submit rather than a submission of its own, so counting it
     /// would report a number the design's budget is not in terms of.
+    ///
+    /// `None` is what wgpu returns for a submission that never reached the driver, and on
+    /// the web for every submission, since that backend cannot wait on one.
     pub fn submit(
         &self,
         buffers: impl IntoIterator<Item = wgpu::CommandBuffer>,
-    ) -> wgpu::SubmissionIndex {
+    ) -> Option<wgpu::SubmissionIndex> {
         self.submits.fetch_add(1, Ordering::Relaxed);
         self.queue.submit(buffers)
+    }
+
+    /// `device.poll(PollType::wait_indefinitely())`, which is what fires a `map_async` or
+    /// `on_submitted_work_done` callback on native. The web backend answers every wait with
+    /// `PollError::CantWait` (since wgpu 31; 30 returned `Ok`), and there the browser event
+    /// loop fires the callback while the caller's await is suspended, so that answer is not
+    /// a failure.
+    pub fn poll_wait(&self) -> Result<(), wgpu::PollError> {
+        match self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            Ok(_) => Ok(()),
+            Err(wgpu::PollError::CantWait) if cfg!(target_arch = "wasm32") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Submissions made through [`Self::submit`] since this backend was created.
@@ -565,8 +581,9 @@ impl WgpuBackend {
     /// The same two-target shape as [`crate::readback::Readback::submit_and_read`] and for
     /// the same reason: `on_submitted_work_done`'s own documentation says the callback runs
     /// only when `submit`, `poll_all` or `device.poll` is called elsewhere, so the `poll`
-    /// below is what fires it on native, and on the web it is a documented no-op and the
-    /// browser event loop fires it while this future is suspended. One function, no `cfg`.
+    /// below is what fires it on native, and on the web [`Self::poll_wait`] takes the refused
+    /// wait as done and the browser event loop fires it while this future is suspended. One
+    /// function, no `cfg`.
     ///
     /// `compute_h` awaits this so that its `ntt_us` is a GPU wall time rather than an
     /// encode time. The cost is one fence, measured at 22 to 24 microseconds in release and
@@ -583,8 +600,7 @@ impl WgpuBackend {
         self.queue.on_submitted_work_done(move || {
             let _ = tx.send(());
         });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
+        self.poll_wait()
             .map_err(|e| self.fault(format!("waiting for the GPU failed: {e}")))?;
         rx.recv_async()
             .await
@@ -595,12 +611,13 @@ impl WgpuBackend {
     ///
     /// # Why this exists on top of `on_uncaptured_error`
     ///
-    /// Because on Safari 26.6 the uncaptured-error channel reports nothing at all, for any
-    /// error, ever. `wgpu` installs its handler by assigning `device.onuncapturederror`
-    /// (`wgpu-30.0.1/src/backend/webgpu.rs:2641`) and Safari does not implement that IDL
-    /// attribute: `"onuncapturederror" in device` is `false` there, so the assignment makes
-    /// an ordinary expando property and nothing ever calls it. `addEventListener` works, and
-    /// wgpu does not use it.
+    /// Because on Safari 26.6 the uncaptured-error channel reported nothing at all, for any
+    /// error, ever. `wgpu` 30 installed its handler by assigning `device.onuncapturederror`
+    /// and Safari does not implement that IDL attribute: `"onuncapturederror" in device` is
+    /// `false` there, so the assignment made an ordinary expando property and nothing ever
+    /// called it. wgpu 31 listens with `addEventListener` instead
+    /// (`wgpu-31.0.1/src/backend/webgpu.rs:2846`), and the scope stays because it is the
+    /// channel that is specified to answer, below.
     ///
     /// That is what made the WGSL bug in `gen::field::Field::ret_limbs` cost a day. Every
     /// `createComputePipeline` in the prover failed, every submit became a no-op,

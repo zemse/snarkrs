@@ -65,7 +65,7 @@ flume = { version = "0.12", default-features = false, features = ["async"] }
 web-time = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wgpu = { version = "30.0.1", features = ["wgsl"] }
+wgpu = { version = "31.0.1", features = ["wgsl"] }
 # B in G2 on the CPU beside the device, natively (`backend::cpu_g2_pool`), as
 # snarkrs-metal does. Not on wasm, where there is one thread to run it on.
 snarkrs-msm.workspace = true
@@ -82,7 +82,7 @@ pollster = "1.0.3"
 # the native ones. `fragile-send-sync-non-atomic-wasm` is what makes `wgpu::Device` satisfy
 # `Backend: Send + Sync`, and it is sound only without `+atomics`, which is why the whole
 # prover runs in one dedicated worker.
-wgpu = { version = "30.0.1", default-features = false, features = [
+wgpu = { version = "31.0.1", default-features = false, features = [
     "wgsl",
     "webgpu",
     "std",
@@ -92,20 +92,23 @@ wgpu = { version = "30.0.1", default-features = false, features = [
 # `cargo build --target wasm32-unknown-unknown -p snarkrs-wgpu` (which the CI wasm check runs)
 # still compiles none of it.
 #
-# `=0.2.127` is an exact pin and it is not tidiness. wgpu's WebGPU backend vendors its own
+# `=0.2.130` is an exact pin and it is not tidiness. wgpu's WebGPU backend vendors its own
 # generated bindings against one wasm-bindgen version, and a skew fails **quietly** at
 # `requestAdapter()` rather than at compile time: the adapter request resolves to nothing and
 # the page reports "no wgpu adapter on this machine" on a Mac that plainly has one. The
 # wasm-bindgen-cli that runs bindgen has to be the same version, which is why `build.sh`
-# checks it rather than trusting whatever wasm-pack cached.
-wasm-bindgen = { version = "=0.2.127", optional = true }
-# `pub async fn` in a `#[wasm_bindgen]` block lowers to a JS Promise through this.
-wasm-bindgen-futures = { version = "0.4", optional = true }
+# checks it rather than trusting whatever wasm-pack cached. 0.2.130 is what wgpu 31.0.1's own
+# Cargo.lock builds and tests the backend with; its manifest only asks for `^0.2.127`.
+wasm-bindgen = { version = "=0.2.130", optional = true }
+# `pub async fn` in a `#[wasm_bindgen]` block lowers to a JS Promise through this. This and
+# js-sys and web-sys each pin `wasm-bindgen = "=0.2.130"` at these versions, so they move with
+# the pin above.
+wasm-bindgen-futures = { version = "0.4.80", optional = true }
 # `global()`, for a `crypto` handle that resolves in a Worker as well as a Window, and
 # `Reflect::get` to read it.
-js-sys = { version = "0.3", optional = true }
+js-sys = { version = "0.3.107", optional = true }
 # `Crypto` only. wgpu already turns on the WorkerGlobalScope feature this build runs inside.
-web-sys = { version = "0.3", optional = true, features = ["Crypto"] }
+web-sys = { version = "0.3.107", optional = true, features = ["Crypto"] }
 # A Rust panic in a Web Worker without this is `unreachable executed`, no message and no
 # stack. It cost more time while the browser prover was built than any other single thing.
 console_error_panic_hook = { version = "0.1", optional = true }

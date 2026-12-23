@@ -457,12 +457,13 @@ fn no_generated_module_uses_a_construct_the_browser_lacks() {
         ),
         (
             "enable ",
-            "wgpu 30's browser FEATURES_MAPPING has 16 entries and no directive this \
-                     crate needs is among them",
+            "the device is requested with no features, so every directive is one the \
+                     browser grants only on request and may not have",
         ),
         (
             "subgroup",
-            "not reachable through wgpu in a browser; naga rejects the directive",
+            "an optional feature: wgpu 31 reports `subgroups` only where the browser \
+                     does, and the device is requested without it",
         ),
         (
             "mulExtended",
