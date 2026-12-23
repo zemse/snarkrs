@@ -132,14 +132,14 @@ crates/msm/src/bls12_381/accel.rs:99-127 | public | pow_public, powers: position
 crates/msm/src/bls12_381/accel.rs:130-143 | position | split_words: parts by position
 crates/msm/src/bls12_381/accel.rs:145-176 | documented | normalize: Z of zero is the identity, which is the published result
 crates/msm/src/bls12_381/accel.rs:320-380 | public | the thread's ladder state
-crates/ceremony/src/curve.rs:491-507 | public | secret_mul_g1, secret_mul_g2 on BN254: a batch of one
-crates/ceremony/src/curve.rs:747-757 | public | secret_mul_g1, secret_mul_g2 on BLS12-381: a batch of one
+crates/ceremony/src/curve.rs:413-429 | public | secret_mul_g1, secret_mul_g2 on BN254: a batch of one
+crates/ceremony/src/curve.rs:628-638 | public | secret_mul_g1, secret_mul_g2 on BLS12-381: a batch of one
 crates/ceremony/src/secret.rs:59-69 | documented | delta.is_zero() before the inversion
-crates/ceremony/src/transcript.rs:304-503 | public | CeremonyRng: buffer position, ChaCha rounds
-crates/ceremony/src/transcript.rs:616-627 | documented | sample_limbs: a draw against the modulus, most significant limb first; rejection sampling
-crates/ceremony/src/transcript.rs:633-640 | public | fr_from_rng_of: limbs by position
-crates/ceremony/src/transcript.rs:979-1039 | public | calculate_pubkey, create_ptau_key_of: structs moved
-crates/ceremony/src/transcript.rs:1189-1219 | public | create_delta_key_of: structs moved
+crates/ceremony/src/transcript.rs:278-477 | public | CeremonyRng: buffer position, ChaCha rounds
+crates/ceremony/src/transcript.rs:590-601 | documented | sample_limbs: a draw against the modulus, most significant limb first; rejection sampling
+crates/ceremony/src/transcript.rs:607-614 | public | fr_from_rng: limbs by position
+crates/ceremony/src/transcript.rs:899-951 | public | calculate_pubkey, create_ptau_key: structs moved
+crates/ceremony/src/transcript.rs:1089-1112 | public | create_delta_key: structs moved
 crates/field/src/curve.rs:160-170 | documented | fr_from_montgomery_le: the drawn limbs against the modulus again, as sample_limbs
 crates/gpu-layout/src/bls12_381/mod.rs:570-585 | documented | Reduced::reduced: a device coordinate against p, most significant limb first
 crates/metal/src/bls12_381/ceremony/secret.rs:50-908 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results, one verdict a readback on an identity product (check::lost)

@@ -211,9 +211,9 @@ proving against such a key, but `zkey export solidityverifier` and `zkey export
 verificationkey` still read only the header and wrote `gamma == delta` out with exit 0, on
 both curves, so `tiny_mul/c0.zkey` became a contract anyone can forge against with `A =
 alpha`, `B = beta`, `C = -L`. Every verifier export now refuses it in the wording `prove`
-uses: `solidity_verifier`, `vkey::export_verification_key` and `verification_key_json`, and
-formats' `zkey_export_verificationkey`. `--allow-unblinded` on the CLI and the
-`_allowing_unblinded` functions export it for development. snarkjs exports it without
+uses: `solidity_verifier`, `vkey::export_verification_key` and formats'
+`zkey_export_verificationkey`. `--allow-unblinded` on the CLI and the
+`Blinding::AllowForBenchmarks` forms export it for development. snarkjs exports it without
 asking, so this is a deliberate divergence; with the opt-in the bytes are snarkjs' again
 (`exports_refuse_a_key_with_no_phase2_contribution`), and every contributed key exports as
 before. gnark keys need nothing new: gnark's verifying key reader already runs
@@ -437,7 +437,7 @@ BLS12-381 `RawFq::inv_ct`), the IFMA ladder (`run_secret`, `invert_fixed`, `pop`
 `sqr_wide`, `leave`), what the device engines do on the host (`accel::secret::powers`,
 `split_words`, `normalize`, their BN254 twins in `glv::secret::device`, and the Metal and
 CUDA `ceremony::secret` modules with the Metal engines' `secret_` methods), and the key
-itself (`fr_from_rng_of`, `calculate_pubkey`, `create_ptau_key_of`, `create_delta_key_of`,
+itself (`fr_from_rng`, `calculate_pubkey`, `create_ptau_key`, `create_delta_key`,
 `secret_mul_g1/g2`, `secret::invert`). The field kernels are inlined into these. Callees
 outside the list were read from `branches.py --calls`: the allocator, the pool, panics, the
 variable-time `RawFq::inv_vartime` and `ifma::invert` (reached from the table of odd multiples only,
