@@ -9,10 +9,11 @@ use snarkrs_field::{Curve, PrimeField};
 use snarkrs_groth16::ProofOf;
 use std::path::{Path, PathBuf};
 
+use snarkrs_formats::Strictness;
 pub use snarkrs_groth16::json::{
     dec, parse_field, proof_from_str, proof_from_str_with, proof_from_value, proof_from_value_with,
     proof_to_string, public_from_str, public_from_str_with, public_from_value,
-    public_from_value_with, public_to_string, read_g1, read_g2, JsonError, Strictness,
+    public_from_value_with, public_to_string, read_g1, read_g2, JsonError,
 };
 
 /// A `proof.json` or `public.json` that could not be read or written. The message names the

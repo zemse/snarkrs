@@ -10,8 +10,7 @@ use num_bigint::BigUint;
 use serde_json::Value;
 use snarkrs_field::*;
 
-use crate::decimal;
-pub use crate::decimal::Strictness;
+use crate::decimal::{self, Strictness};
 
 /// Anything wrong with a snarkjs JSON value.
 ///

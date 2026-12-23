@@ -32,8 +32,9 @@
 use crate::ProofOf;
 use serde_json::Value;
 use snarkrs_field::*;
-pub use snarkrs_formats::json::{dec, JsonError, Strictness};
+pub use snarkrs_formats::json::{dec, JsonError};
 use snarkrs_formats::json::{read_fe, read_g1 as g1, read_g2 as g2};
+use snarkrs_formats::Strictness;
 
 fn err<T>(msg: impl Into<String>) -> Result<T, JsonError> {
     Err(JsonError(msg.into()))
