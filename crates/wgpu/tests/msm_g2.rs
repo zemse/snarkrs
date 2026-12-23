@@ -155,8 +155,8 @@ fn run_msm(
     let general = general_count(&all_scalars[scalar_off as usize..(scalar_off + n) as usize]);
 
     let dplan = match c {
-        Some(c) => DigitPlan::with_c(n, scalar_off, Some(general), c),
-        None => DigitPlan::new(n, scalar_off, Some(general)),
+        Some(c) => DigitPlan::with_c(n, scalar_off, Some(general), c, Work::Variable),
+        None => DigitPlan::new(n, scalar_off, Some(general), Work::Variable),
     }
     .expect("digit plan");
     let pplan = PointPlan::new(&dplan, base_off, p.workgroups().tg, p.curve()).expect("point plan");
@@ -307,7 +307,7 @@ fn a_g2_bucket_array_wider_than_the_storage_binding_floor_is_rejected_by_name() 
     // count is 524,288 and the array is 134,217,728 bytes, which is exactly at the limit, so
     // one slack element is what puts it over. Use two windows' worth of slack so the message
     // is about the curve and not about rounding.
-    let dplan = DigitPlan::with_c(1 << 16, 0, Some(1 << 16), 16).expect("plan");
+    let dplan = DigitPlan::with_c(1 << 16, 0, Some(1 << 16), 16, Work::Variable).expect("plan");
     let pplan = PointPlan::new(&dplan, 0, p.workgroups().tg, p.curve()).expect("point plan");
     let err = match PointBuffers::new(b, &dplan, &pplan, 1, p.curve()) {
         Err(e) => e,
@@ -504,7 +504,14 @@ fn the_wide_g2_accumulation_matches_cpu_pippenger() {
     let n = 100_001usize;
     let bases = walk_bases(n, &mut rng);
     let scalars = general_scalars(n, &mut rng);
-    let dplan = DigitPlan::with_c(n as u32, 0, Some(general_count(&scalars)), 8).expect("plan");
+    let dplan = DigitPlan::with_c(
+        n as u32,
+        0,
+        Some(general_count(&scalars)),
+        8,
+        Work::Variable,
+    )
+    .expect("plan");
     let threads = points()
         .plan_points(&dplan, 0)
         .expect("point plan")
@@ -676,7 +683,7 @@ impl Bench {
         let bases = walk_bases(n as usize, &mut rng);
         let scalars = general_scalars(n as usize, &mut rng);
         let (words, general) = pack_scalars(&scalars);
-        let dplan = DigitPlan::with_c(n, 0, Some(general), c).expect("plan");
+        let dplan = DigitPlan::with_c(n, 0, Some(general), c, Work::Variable).expect("plan");
         let sbuf = storage_words(b, "u10 bench scalars", &words);
         let sort = DigitBuffers::new(b, &dplan, 0).expect("digit buffers");
 
@@ -1088,7 +1095,7 @@ fn the_slice_length_is_measured() {
 
 #[test]
 fn the_point_plan_derives_its_shape_once() {
-    let d = DigitPlan::with_c(1000, 0, Some(1000), 12).expect("plan");
+    let d = DigitPlan::with_c(1000, 0, Some(1000), 12, Work::Variable).expect("plan");
     let p = PointPlan::new(&d, 0, 32, wgsl::G2).expect("point plan");
     let sl = slice_len_for(wgsl::G2, d.n_windows(), d.cap());
     assert_eq!(p.slice_len(), sl);
@@ -1136,7 +1143,7 @@ fn the_point_plan_derives_its_shape_once() {
     }
     for sorted in [
         d.ones_in_buckets(),
-        DigitPlan::with_work_c(1000, 0, None, 12, Work::Constant).expect("plan"),
+        DigitPlan::with_c(1000, 0, None, 12, Work::Constant).expect("plan"),
     ] {
         assert!(!sorted.ones_pass());
         assert_eq!(sorted.params(1000, 0).ones_groups, 0);
@@ -1152,7 +1159,7 @@ fn the_point_plan_derives_its_shape_once() {
 
     // An empty window still gets one slice, because the segmented pass tags its spill slots
     // before it tests for an empty window.
-    let empty = DigitPlan::with_c(500, 0, Some(0), 12).expect("plan");
+    let empty = DigitPlan::with_c(500, 0, Some(0), 12, Work::Variable).expect("plan");
     assert_eq!(empty.cap(), 1);
     assert_eq!(PointPlan::new(&empty, 0, 32, wgsl::G2).unwrap().slices(), 1);
 
@@ -1178,7 +1185,7 @@ fn the_point_plan_derives_its_shape_once() {
 fn a_plan_built_for_the_wrong_reduction_width_is_refused() {
     let b = floor();
     let p = points();
-    let d = DigitPlan::with_c(64, 0, Some(64), 8).expect("plan");
+    let d = DigitPlan::with_c(64, 0, Some(64), 8, Work::Variable).expect("plan");
     let wrong = p.workgroups().tg * 2;
     let pplan = PointPlan::new(&d, 0, wrong, wgsl::G2).expect("point plan");
     let sort = DigitBuffers::new(b, &d, 0).expect("digit buffers");

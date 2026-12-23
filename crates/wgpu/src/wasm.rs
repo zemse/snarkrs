@@ -456,7 +456,7 @@ pub async fn prepare() -> Result<String, JsError> {
     // modules, and a pipeline the browser rejects is only reported inside a scope.
     let mut circuit = device
         .scoped("building the stage 0 to 4 shader modules", || {
-            WgpuCircuit::new(Arc::clone(&device), Arc::clone(&msm), pk)
+            WgpuCircuit::new(Arc::clone(&device), Arc::clone(&msm), pk, Work::Variable)
         })
         .await
         .map_err(js)?;

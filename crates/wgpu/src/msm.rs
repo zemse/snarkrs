@@ -343,25 +343,10 @@ impl DigitPlan {
     /// the entry array, and WebGPU drops an out-of-range storage write in silence, so a `cap`
     /// below the true general count loses entries with no error anywhere. That is why this
     /// takes a count rather than a hint, and why `None` means `n` rather than a guess.
-    pub fn new(n: u32, scalar_off: u32, general: Option<u32>) -> Result<Self, ProveError> {
-        Self::with_work(n, scalar_off, general, Work::Variable)
-    }
-
-    /// Same, at a forced window width. For the acceptance sweep over several `c`, and for
-    /// tests that need a specific one without going through `G16_WGPU_MSM_C`.
-    pub fn with_c(
-        n: u32,
-        scalar_off: u32,
-        general: Option<u32>,
-        c: u32,
-    ) -> Result<Self, ProveError> {
-        Self::with_work_c(n, scalar_off, general, c, Work::Variable)
-    }
-
-    /// [`Self::new`] with the work mode chosen. Under [`Work::Constant`] `general` is
-    /// ignored: the plan prices `n` scalars whatever the caller knows about them, so
-    /// nothing in its shape depends on a value.
-    pub fn with_work(
+    ///
+    /// Under [`Work::Constant`] `general` is ignored: the plan prices `n` scalars whatever
+    /// the caller knows about them, so nothing in its shape depends on a value.
+    pub fn new(
         n: u32,
         scalar_off: u32,
         general: Option<u32>,
@@ -370,7 +355,7 @@ impl DigitPlan {
         Self::for_jobs(n, scalar_off, general, work, Jobs::G1)
     }
 
-    /// [`Self::with_work`] for a sort that feeds `jobs`, which is what the window width is
+    /// [`Self::new`] for a sort that feeds `jobs`, which is what the window width is
     /// chosen for; see [`window_size_for`].
     pub fn for_jobs(
         n: u32,
@@ -384,8 +369,9 @@ impl DigitPlan {
         Self::at(n, scalar_off, general, c, work)
     }
 
-    /// [`Self::with_c`] with the work mode chosen.
-    pub fn with_work_c(
+    /// Same, at a forced window width. For the acceptance sweep over several `c`, and for
+    /// tests that need a specific one without going through `G16_WGPU_MSM_C`.
+    pub fn with_c(
         n: u32,
         scalar_off: u32,
         general: Option<u32>,

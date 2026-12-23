@@ -182,18 +182,14 @@ impl WgpuProver {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_profile(profile: LimitsProfile) -> Result<Self, ProveError> {
         let device = pollster::block_on(WgpuBackend::with_profile(profile))?;
-        Self::with_device(Arc::new(device))
+        Self::with_device(Arc::new(device), Work::Variable)
     }
 
-    /// Same, on a device the caller already opened. `tests/proof.rs` uses it to share one
-    /// adapter across every artifact in a binary, which is 5 fewer device creations.
-    pub fn with_device(device: Arc<WgpuBackend>) -> Result<Self, ProveError> {
-        Self::with_device_and_work(device, Work::Variable)
-    }
-
-    /// Same, with the work mode chosen. The three MSM modules carry both modes, so a
+    /// Same, on a device the caller already opened, with the work mode chosen.
+    /// `tests/proof.rs` uses it to share one adapter across every artifact in a binary, which
+    /// is 5 fewer device creations. The three MSM modules carry both modes, so a
     /// constant-work prover and a variable one on the same device compile nothing twice.
-    pub fn with_device_and_work(device: Arc<WgpuBackend>, work: Work) -> Result<Self, ProveError> {
+    pub fn with_device(device: Arc<WgpuBackend>, work: Work) -> Result<Self, ProveError> {
         let start = Instant::now();
         let msm = MsmBatch::new(&device)?;
         let cost = msm.cost();
@@ -263,7 +259,7 @@ impl Backend for WgpuProver {
 
     fn prepare(&self, pk: ProvingKey) -> Result<Box<dyn PreparedCircuit>, ProveError> {
         let _gpu = self.device.exclusive();
-        let mut circuit = WgpuCircuit::with_work(
+        let mut circuit = WgpuCircuit::new(
             Arc::clone(&self.device),
             Arc::clone(&self.msm),
             pk,
@@ -335,17 +331,9 @@ pub struct WgpuCircuit {
 impl WgpuCircuit {
     /// Uploads everything witness independent. `pub` because `crate::wasm` builds a circuit
     /// without going through `Backend::prepare`, whose return type is a boxed
-    /// `PreparedCircuit` and therefore native only.
+    /// `PreparedCircuit` and therefore native only. `work` is the mode
+    /// `PreparedCircuit::msms` proves under.
     pub fn new(
-        device: Arc<WgpuBackend>,
-        msm: Arc<MsmBatch>,
-        pk: ProvingKey,
-    ) -> Result<Self, ProveError> {
-        Self::with_work(device, msm, pk, Work::Variable)
-    }
-
-    /// Same, with the work mode `PreparedCircuit::msms` proves under.
-    pub fn with_work(
         device: Arc<WgpuBackend>,
         msm: Arc<MsmBatch>,
         pk: ProvingKey,
@@ -1712,6 +1700,7 @@ mod tests {
             Arc::clone(&prover.device),
             Arc::clone(&prover.msm),
             ProvingKey::load(&path).expect("tiny_mul key"),
+            Work::Variable,
         )
         .unwrap();
         pollster::block_on(circuit.key_landed()).unwrap();

@@ -99,7 +99,8 @@ fn device() -> &'static Arc<WgpuBackend> {
 fn prover() -> &'static WgpuProver {
     static P: OnceLock<WgpuProver> = OnceLock::new();
     P.get_or_init(|| {
-        WgpuProver::with_device(Arc::clone(device())).expect("the wgpu backend did not build")
+        WgpuProver::with_device(Arc::clone(device()), Work::Variable)
+            .expect("the wgpu backend did not build")
     })
 }
 
@@ -1237,7 +1238,8 @@ fn a_group_cut_into_sub_msms_matches_the_cpu() {
             },
         ];
         let got =
-            pollster::block_on(batch.run_with_binding_limit(b, None, &groups, LIMIT)).expect("run");
+            pollster::block_on(batch.run_with_limits(b, None, &groups, LIMIT, batch.budget_us()))
+                .expect("run");
         let (g1, g2) = batch.last_sub_msms();
         assert!(
             g1 >= 5 && g2 >= 2,

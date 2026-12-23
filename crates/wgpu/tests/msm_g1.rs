@@ -228,8 +228,8 @@ fn run_msm_on(
     let general = general_count(&all_scalars[scalar_off as usize..(scalar_off + n) as usize]);
 
     let dplan = match c {
-        Some(c) => DigitPlan::with_c(n, scalar_off, Some(general), c),
-        None => DigitPlan::new(n, scalar_off, Some(general)),
+        Some(c) => DigitPlan::with_c(n, scalar_off, Some(general), c, Work::Variable),
+        None => DigitPlan::new(n, scalar_off, Some(general), Work::Variable),
     }
     .expect("digit plan");
     let pplan = p.plan_points(&dplan, base_off).expect("point plan");
@@ -378,7 +378,7 @@ fn the_widest_window_g2_cannot_hold_fits_over_g1() {
     // Over G1 that is 524,288 rows of 128 bytes = 67,108,864, half the 128 MiB floor, so it
     // is allocated rather than refused. The point is that the check is a byte count and not
     // a hard-coded curve rule.
-    let dplan = DigitPlan::with_c(1 << 16, 0, Some(1 << 16), 16).expect("plan");
+    let dplan = DigitPlan::with_c(1 << 16, 0, Some(1 << 16), 16, Work::Variable).expect("plan");
     let pplan = p.plan_points(&dplan, 0).expect("point plan");
     let bufs = PointBuffers::new(b, &dplan, &pplan, 1, p.curve()).expect("a G1 c = 16 array");
     assert_eq!(
@@ -603,7 +603,7 @@ fn the_ones_window_is_aligned_even_when_n_windows_is_odd() {
     let p = points();
     let mut odd = 0;
     for c in 2u32..=16 {
-        let dplan = DigitPlan::with_c(64, 0, Some(64), c).expect("plan");
+        let dplan = DigitPlan::with_c(64, 0, Some(64), c, Work::Variable).expect("plan");
         let pplan = p.plan_points(&dplan, 0).expect("point plan");
         let bufs = PointBuffers::new(b, &dplan, &pplan, 0, p.curve()).expect("buffers");
         // One partial per window per reduce group, so the sums are `sum_points` long.
@@ -968,7 +968,7 @@ impl Bench {
         let bases = walk_bases(n as usize, &mut rng);
         let scalars = general_scalars(n as usize, &mut rng);
         let (words, general) = pack_scalars(&scalars);
-        let dplan = DigitPlan::with_c(n, 0, Some(general), c).expect("plan");
+        let dplan = DigitPlan::with_c(n, 0, Some(general), c, Work::Variable).expect("plan");
         let sbuf = storage_words(b, "u9 bench scalars", &words);
         let sort = DigitBuffers::new(b, &dplan, 0).expect("digit buffers");
 
@@ -1381,7 +1381,7 @@ fn the_window_width_follows_the_jobs_and_the_pass_size() {
 
 #[test]
 fn the_point_plan_derives_its_shape_once() {
-    let d = DigitPlan::with_c(1000, 0, Some(1000), 12).expect("plan");
+    let d = DigitPlan::with_c(1000, 0, Some(1000), 12, Work::Variable).expect("plan");
     let p = PointPlan::new(&d, 0, 32, wgsl::G1).expect("point plan");
     // Derived from the constant, never retyped: the G2 suite shipped two stale expectations
     // written as literals and both had to be fixed when a constant moved under them.
@@ -1431,7 +1431,7 @@ fn the_point_plan_derives_its_shape_once() {
     }
     for sorted in [
         d.ones_in_buckets(),
-        DigitPlan::with_work_c(1000, 0, None, 12, Work::Constant).expect("plan"),
+        DigitPlan::with_c(1000, 0, None, 12, Work::Constant).expect("plan"),
     ] {
         assert!(!sorted.ones_pass());
         assert_eq!(sorted.params(1000, 0).ones_groups, 0);
@@ -1447,7 +1447,7 @@ fn the_point_plan_derives_its_shape_once() {
 
     // An empty window still gets one slice, because the segmented pass tags its spill slots
     // before it tests for an empty window.
-    let empty = DigitPlan::with_c(500, 0, Some(0), 12).expect("plan");
+    let empty = DigitPlan::with_c(500, 0, Some(0), 12, Work::Variable).expect("plan");
     assert_eq!(empty.cap(), 1);
     assert_eq!(PointPlan::new(&empty, 0, 32, wgsl::G1).unwrap().slices(), 1);
 
@@ -1471,7 +1471,7 @@ fn the_point_plan_derives_its_shape_once() {
 fn a_plan_built_for_the_wrong_reduction_width_is_refused() {
     let b = floor();
     let p = points();
-    let d = DigitPlan::with_c(64, 0, Some(64), 8).expect("plan");
+    let d = DigitPlan::with_c(64, 0, Some(64), 8, Work::Variable).expect("plan");
     let wrong = p.workgroups().tg / 2;
     let pplan = PointPlan::new(&d, 0, wrong, wgsl::G1).expect("point plan");
     let sort = DigitBuffers::new(b, &d, 0).expect("digit buffers");
@@ -1501,7 +1501,7 @@ fn a_short_buffer_is_refused_rather_than_read_as_zero() {
     // length check in `bind_all` is here because nothing downstream would notice.
     let b = floor();
     let p = points();
-    let d = DigitPlan::with_c(64, 0, Some(64), 8).expect("plan");
+    let d = DigitPlan::with_c(64, 0, Some(64), 8, Work::Variable).expect("plan");
     let pplan = p.plan_points(&d, 0).expect("point plan");
     let sort = DigitBuffers::new(b, &d, 0).expect("digit buffers");
     let pts = PointBuffers::new(b, &d, &pplan, 0, p.curve()).expect("point buffers");

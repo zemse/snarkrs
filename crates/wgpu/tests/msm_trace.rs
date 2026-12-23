@@ -535,7 +535,7 @@ fn pieces(
             let boundary = (u64::from(lo) / u64::from(chunk) + 1) * u64::from(chunk);
             let hi = u64::from(lo.saturating_add(cap).min(n)).min(boundary) as u32;
             let len = hi - lo;
-            let dplan = DigitPlan::with_work(
+            let dplan = DigitPlan::new(
                 len,
                 scalar_off + lo,
                 general.map(|x| x.min(len)),
@@ -693,7 +693,7 @@ fn where_a_large_msm_stage_goes() {
     }
     let profile = LimitsProfile::from_env().expect("G16_WGPU_LIMITS");
     let b = Arc::new(pollster::block_on(WgpuBackend::with_profile(profile)).expect("device"));
-    let prover = WgpuProver::with_device(Arc::clone(&b)).expect("prover");
+    let prover = WgpuProver::with_device(Arc::clone(&b), Work::Variable).expect("prover");
     let limit = b.granted_limits().max_storage_buffer_binding_size;
     let chunk = base_chunk_elems(&b);
 
@@ -903,7 +903,7 @@ fn sweep_segmented<C: PointCurve>(
     let scalars: Vec<snarkrs_field::Fr> = (0..n).map(|_| snarkrs_field::Fr::rand(rng)).collect();
     let (words, general) = snarkrs_wgpu::msm::pack_scalars(&scalars);
     let sbuf = storage(b, "scalars", bytemuck::cast_slice(&words));
-    let dplan = DigitPlan::new(n, 0, Some(general)).unwrap();
+    let dplan = DigitPlan::new(n, 0, Some(general), Work::Variable).unwrap();
     let d = snarkrs_wgpu::MsmDigits::new(b).unwrap();
     let sort = DigitBuffers::new(b, &dplan, 0).unwrap();
     let sizes = [32u32, 64, 128, 256];

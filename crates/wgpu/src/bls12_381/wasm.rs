@@ -162,7 +162,7 @@ pub async fn bls_create_prover(profile: Option<String>) -> Result<(), JsError> {
     let device = Arc::new(WgpuBackend::with_profile(profile).await.map_err(js)?);
     let prover = device
         .scoped("the BLS12-381 point module", || {
-            BlsWgpuProver::with_device(device.clone())
+            BlsWgpuProver::with_device(device.clone(), Work::Variable)
         })
         .await
         .map_err(js)?;
@@ -226,7 +226,7 @@ pub async fn bls_prepare(constant_work: Option<bool>) -> Result<String, JsError>
             let constant = Rc::new(
                 device
                     .scoped("the BLS12-381 constant-work point module", || {
-                        BlsWgpuProver::with_device_and_work(device.clone(), Work::Constant)
+                        BlsWgpuProver::with_device(device.clone(), Work::Constant)
                     })
                     .await
                     .map_err(js)?,

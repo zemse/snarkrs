@@ -951,23 +951,12 @@ impl MsmBatch {
             .await
     }
 
-    /// Same, cutting the pieces for a binding limit of the caller's choosing rather than the
-    /// device's. Public so a test can run the cut path on a key that fits: the pieces are
-    /// planned against `limit` and allocated against the device, so a limit above the
-    /// device's is refused at allocation as it would be without this.
-    pub async fn run_with_binding_limit(
-        &self,
-        backend: &WgpuBackend,
-        mont: Option<MontConvert<'_>>,
-        groups: &[Group<'_>],
-        limit: u64,
-    ) -> Result<Vec<MsmResult>, ProveError> {
-        self.run_with_limits(backend, mont, groups, limit, self.budget_us())
-            .await
-    }
-
-    /// Same, with the submission budget of the caller's choosing as well. Public so a test
-    /// can force a key that fits one submission into one per window.
+    /// Same, cutting the pieces for a binding limit and pacing submissions at a budget of the
+    /// caller's choosing rather than the device's. Public so a test can run the cut path on
+    /// a key that fits, or force a key that fits one submission into one per window: the
+    /// pieces are planned against `limit` and allocated against the device, so a limit above
+    /// the device's is refused at allocation as it would be without this. [`Self::budget_us`]
+    /// is the budget `run` passes.
     pub async fn run_with_limits(
         &self,
         backend: &WgpuBackend,

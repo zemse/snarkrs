@@ -48,7 +48,7 @@ use snarkrs_gpu_layout::testrng::SplitMix64;
 use snarkrs_gpu_layout::{PackedFr, PackedScalar, LIMBS};
 use snarkrs_wgpu::gen::msm as wgsl;
 use snarkrs_wgpu::msm::{DigitBuffers, DigitPlan, ModuleShape, MsmDigits};
-use snarkrs_wgpu::{LimitsProfile, ParamRing, Readback, WgpuBackend};
+use snarkrs_wgpu::{LimitsProfile, ParamRing, Readback, WgpuBackend, Work};
 
 #[path = "gpulock/mod.rs"]
 mod gpulock;
@@ -466,7 +466,8 @@ fn the_counting_sort_matches_a_host_reference_at_every_window_width() {
         let n = all.len() - off;
         let words: Vec<u32> = all.iter().flat_map(std_words).collect();
 
-        let plan = DigitPlan::with_c(n as u32, off as u32, Some(n as u32), c).expect("plan");
+        let plan = DigitPlan::with_c(n as u32, off as u32, Some(n as u32), c, Work::Variable)
+            .expect("plan");
         let slack = 3;
         let (run, scratch) = run_sort_reporting(d, &plan, &words, slack);
         let r = reference(&all, off, n, c, plan.cap());
@@ -509,7 +510,7 @@ fn the_scan_alone_produces_the_exclusive_prefix_the_scatter_needs() {
         let all = general(&mut rng, 1500);
         let n = all.len() as u32;
         let words: Vec<u32> = all.iter().flat_map(std_words).collect();
-        let plan = DigitPlan::with_c(n, 0, Some(n), c).expect("plan");
+        let plan = DigitPlan::with_c(n, 0, Some(n), c, Work::Variable).expect("plan");
 
         let scalars = storage_words(b, "scan scalars", &words);
         let bufs = DigitBuffers::new(b, &plan, 2).expect("bufs");
@@ -663,7 +664,7 @@ fn the_device_recoding_agrees_with_the_host_on_r_minus_one_and_the_extremes() {
 
     let mut line = String::new();
     for c in [2u32, 3, 5, 7, 8, 11, 13, 16] {
-        let plan = DigitPlan::with_c(n, 0, Some(general_count), c).expect("plan");
+        let plan = DigitPlan::with_c(n, 0, Some(general_count), c, Work::Variable).expect("plan");
         let run = run_sort(d, &plan, &words, 2);
         let r = reference(&all, 0, n as usize, c, plan.cap());
         let checked = check_against_reference(&run, &r, &plan, 2, &format!("adversarial c={c}"));
@@ -742,7 +743,7 @@ fn the_degenerate_witnesses_a_real_circuit_contains() {
         // The design's "c is chosen from m, not from the input length", checked rather than
         // assumed: a 4096-long witness with 43 general scalars is a 43 scalar problem.
         let c = snarkrs_wgpu::window_size(general_count as usize);
-        let plan = DigitPlan::new(n as u32, 0, Some(general_count)).expect("plan");
+        let plan = DigitPlan::new(n as u32, 0, Some(general_count), Work::Variable).expect("plan");
         assert_eq!(plan.c(), c);
         assert_eq!(
             plan.n_windows(),
@@ -1046,7 +1047,7 @@ fn the_counting_sort_survives_being_split_across_dispatches() {
             wgpd,
         )
         .expect("pipelines");
-        let plan = DigitPlan::with_c(n, 0, Some(n), c).expect("plan");
+        let plan = DigitPlan::with_c(n, 0, Some(n), c, Work::Variable).expect("plan");
         let mut ring = ParamRing::new(b, "chunk ring", d.sort_slots(&plan) + 4).unwrap();
         let offsets = d.plan_sort(&plan, &mut ring).unwrap();
         let run = run_sort(&d, &plan, &words, 2);
@@ -1112,7 +1113,7 @@ fn the_split_module_shape_runs_the_same_sort_and_the_same_conversion() {
     let n = all.len() as u32;
     let words: Vec<u32> = all.iter().flat_map(std_words).collect();
     let c = 9;
-    let plan = DigitPlan::with_c(n, 0, Some(n), c).expect("plan");
+    let plan = DigitPlan::with_c(n, 0, Some(n), c, Work::Variable).expect("plan");
     let run = run_sort(&d, &plan, &words, 2);
     let r = reference(&all, 0, n as usize, c, plan.cap());
     let checked = check_against_reference(&run, &r, &plan, 2, "Split");
@@ -1211,7 +1212,7 @@ fn measure(kern: Kern, wg: wgsl::Workgroups, pick: wgsl::LimbPick, n: u32) -> Op
     let all = general(&mut rng, n as usize);
     let words: Vec<u32> = all.iter().flat_map(std_words).collect();
     let mont: Vec<u32> = all.iter().flat_map(|x| PackedFr::from_fr(x).v).collect();
-    let plan = DigitPlan::with_c(n, 0, Some(n), 13).expect("plan");
+    let plan = DigitPlan::with_c(n, 0, Some(n), 13, Work::Variable).expect("plan");
 
     let scalars = storage_words(b, "sweep scalars", &words);
     let src = storage_words(b, "sweep mont", &mont);

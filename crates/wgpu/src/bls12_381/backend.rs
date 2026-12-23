@@ -91,7 +91,7 @@ impl BlsWgpuProver {
     pub fn new() -> Result<Self, ProveError> {
         let profile = crate::device::LimitsProfile::from_env()?;
         let device = pollster::block_on(WgpuBackend::with_profile(profile))?;
-        Self::with_device(Arc::new(device))
+        Self::with_device(Arc::new(device), Work::Variable)
     }
 
     /// [`Self::new`] with MSMs and a stage 0 whose work follows the key and not the
@@ -120,7 +120,7 @@ impl BlsWgpuProver {
     pub fn constant_work() -> Result<Self, ProveError> {
         let profile = crate::device::LimitsProfile::from_env()?;
         let device = pollster::block_on(WgpuBackend::with_profile(profile))?;
-        Self::with_device_and_work(Arc::new(device), Work::Constant)
+        Self::with_device(Arc::new(device), Work::Constant)
     }
 
     /// Whether this prover runs [`Work::Constant`].
@@ -128,15 +128,10 @@ impl BlsWgpuProver {
         self.work
     }
 
-    /// A prover on `device`. Natively, B in G2 goes to the CPU on a non-discrete adapter
-    /// unless `G16_WGPU_CPU_G2` says otherwise.
-    pub fn with_device(device: Arc<WgpuBackend>) -> Result<Self, ProveError> {
-        Self::with_device_and_work(device, Work::Variable)
-    }
-
-    /// Same, with the work mode chosen. Under [`Work::Constant`] B in G2 stays on the
-    /// device unless `G16_WGPU_CPU_G2=1`.
-    pub fn with_device_and_work(device: Arc<WgpuBackend>, work: Work) -> Result<Self, ProveError> {
+    /// A prover on `device` at `work`. Natively, B in G2 goes to the CPU on a non-discrete
+    /// adapter unless `G16_WGPU_CPU_G2` says otherwise, and under [`Work::Constant`] it stays
+    /// on the device unless `G16_WGPU_CPU_G2=1`.
+    pub fn with_device(device: Arc<WgpuBackend>, work: Work) -> Result<Self, ProveError> {
         let opts = gen::options();
         let g1 = Arc::new(pipes::point_module(&device, &opts, Group::G1)?);
         #[cfg(not(target_arch = "wasm32"))]

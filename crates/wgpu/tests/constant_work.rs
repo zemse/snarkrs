@@ -57,14 +57,15 @@ fn device() -> &'static Arc<WgpuBackend> {
 fn prover() -> &'static WgpuProver {
     static P: OnceLock<WgpuProver> = OnceLock::new();
     P.get_or_init(|| {
-        WgpuProver::with_device(Arc::clone(device())).expect("the wgpu backend did not build")
+        WgpuProver::with_device(Arc::clone(device()), Work::Variable)
+            .expect("the wgpu backend did not build")
     })
 }
 
 fn constant_prover() -> &'static WgpuProver {
     static P: OnceLock<WgpuProver> = OnceLock::new();
     P.get_or_init(|| {
-        WgpuProver::with_device_and_work(Arc::clone(device()), Work::Constant)
+        WgpuProver::with_device(Arc::clone(device()), Work::Constant)
             .expect("the wgpu backend did not build")
     })
 }
@@ -316,8 +317,8 @@ fn constant_work_msms_match_the_cpu_on_every_sparsity() {
                 live: None,
             },
         ];
-        let got =
-            pollster::block_on(batch.run_with_binding_limit(b, None, &gs, LIMIT)).expect("run");
+        let got = pollster::block_on(batch.run_with_limits(b, None, &gs, LIMIT, batch.budget_us()))
+            .expect("run");
         check("cut into sub-MSMs", &got);
         let (s1, s2) = batch.last_sub_msms();
         assert!(
@@ -451,8 +452,14 @@ fn a_live_index_sorts_only_the_bases_not_at_infinity() {
                     },
                 ];
                 let limit = limit.min(b.granted_limits().max_storage_buffer_binding_size);
-                let got = pollster::block_on(batch.run_with_binding_limit(b, None, &gs, limit))
-                    .expect("run");
+                let got = pollster::block_on(batch.run_with_limits(
+                    b,
+                    None,
+                    &gs,
+                    limit,
+                    batch.budget_us(),
+                ))
+                .expect("run");
                 assert_eq!(got.len(), 3, "{work:?}, {label}, {what}");
                 assert_eq!(g1_of(&got[0]), want1, "{work:?}, {label}, {what}: G1");
                 assert_eq!(g2_of(&got[1]), want2, "{work:?}, {label}, {what}: G2");
@@ -850,7 +857,7 @@ fn constant_work_geometry_ignores_the_witness() {
     let mut seen = Vec::new();
     for scalars in [&sparse, &dense] {
         // The plans, and everything sized from them.
-        let dplan = DigitPlan::with_work(n, 0, None, Work::Constant).expect("digit plan");
+        let dplan = DigitPlan::new(n, 0, None, Work::Constant).expect("digit plan");
         let p1 = batch.g1().plan_points(&dplan, 0).expect("g1 plan");
         let p2 = batch.g2().plan_points(&dplan, 0).expect("g2 plan");
         assert_eq!(dplan.dummy_rows(), DUMMY_ROWS);
@@ -952,8 +959,8 @@ fn constant_work_geometry_ignores_the_witness() {
     );
 
     let general = |xs: &[Fr]| xs.iter().filter(|x| !(x.is_zero() || x.is_one())).count() as u32;
-    let sparse_v = DigitPlan::new(n, 0, Some(general(&sparse))).expect("plan");
-    let dense_v = DigitPlan::new(n, 0, Some(general(&dense))).expect("plan");
+    let sparse_v = DigitPlan::new(n, 0, Some(general(&sparse)), Work::Variable).expect("plan");
+    let dense_v = DigitPlan::new(n, 0, Some(general(&dense)), Work::Variable).expect("plan");
     assert_ne!(
         sparse_v, dense_v,
         "the variable path should size its plan from the witness"
@@ -1081,7 +1088,7 @@ fn constant_work_phase_occupancy() {
 
     for group in ["g1", "g2"] {
         for (label, scalars) in &sets {
-            let dplan = DigitPlan::with_work(n as u32, 0, None, Work::Constant).expect("plan");
+            let dplan = DigitPlan::new(n as u32, 0, None, Work::Constant).expect("plan");
             let (words, _) = pack_scalars(scalars);
             let sbuf = storage_words(b, "probe scalars", &words);
             let sort = DigitBuffers::new(b, &dplan, 0).expect("sort buffers");
@@ -1207,8 +1214,7 @@ fn constant_work_phase_flatness() {
             let planned: Vec<Probe> = sets
                 .iter()
                 .map(|(_, scalars)| {
-                    let dplan =
-                        DigitPlan::with_work(n as u32, 0, None, Work::Constant).expect("plan");
+                    let dplan = DigitPlan::new(n as u32, 0, None, Work::Constant).expect("plan");
                     let (words, _) = pack_scalars(scalars);
                     let sbuf = storage_words(b, "probe scalars", &words);
                     let sort = DigitBuffers::new(b, &dplan, 0).expect("sort buffers");

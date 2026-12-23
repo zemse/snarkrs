@@ -35,7 +35,7 @@ use snarkrs_groth16::prove::{assemble_trace, prove_with_blinders};
 use snarkrs_groth16::verify::verify;
 use snarkrs_groth16::{Backend, PreparedCircuit, StageTimings};
 use snarkrs_wgpu::backend::WgpuProver;
-use snarkrs_wgpu::{LimitsProfile, WgpuBackend};
+use snarkrs_wgpu::{LimitsProfile, WgpuBackend, Work};
 
 fn env_or(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -85,7 +85,7 @@ fn stages_0_to_4_retried_after_a_real_abort_are_exact() {
         pollster::block_on(WgpuBackend::with_profile(LimitsProfile::Floor))
             .expect("no wgpu device at the Floor profile"),
     );
-    let prover = WgpuProver::with_device(Arc::clone(&device)).expect("wgpu prover");
+    let prover = WgpuProver::with_device(Arc::clone(&device), Work::Variable).expect("wgpu prover");
 
     let (mut aborted, mut h_wrong, mut proof_wrong, mut proof_differs) = (0, 0, 0, 0);
     for i in 0..iters {

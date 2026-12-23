@@ -53,7 +53,7 @@ use snarkrs_gpu_layout::{PackedG1Affine, PackedG2Affine};
 use snarkrs_wgpu::gen::points as wgsl;
 use snarkrs_wgpu::msm::{pack_scalars, DigitBuffers, DigitPlan, MsmDigits};
 use snarkrs_wgpu::points::{MsmPointsG1, MsmPointsG2, PointBuffers};
-use snarkrs_wgpu::{LimitsProfile, ParamRing, WgpuBackend};
+use snarkrs_wgpu::{LimitsProfile, ParamRing, WgpuBackend, Work};
 
 #[path = "msmcommon/mod.rs"]
 mod common;
@@ -107,7 +107,7 @@ fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 /// too few to fill the device, so `slice_len_for` puts each at its floor; asked of the
 /// rule rather than retyped, and `widest_run_slices` holds the tests to it.
 fn slice_len(curve: wgsl::Curve) -> u32 {
-    let d = DigitPlan::new(1000, 0, Some(1000)).expect("plan");
+    let d = DigitPlan::new(1000, 0, Some(1000), Work::Variable).expect("plan");
     snarkrs_wgpu::points::slice_len_for(curve, d.n_windows(), d.cap())
 }
 
@@ -256,8 +256,8 @@ macro_rules! run_msm_words {
 
         let general: u32 = $general;
         let dplan = match $c {
-            Some(c) => DigitPlan::with_c(n, 0, Some(general), c),
-            None => DigitPlan::new(n, 0, Some(general)),
+            Some(c) => DigitPlan::with_c(n, 0, Some(general), c, Work::Variable),
+            None => DigitPlan::new(n, 0, Some(general), Work::Variable),
         }
         .expect("digit plan");
         let pplan = p.plan_points(&dplan, 0).expect("point plan");
@@ -932,7 +932,7 @@ fn the_msm_is_the_same_point_when_every_kernel_is_split_across_dispatches() {
     split.assert_no_overrun(wgsl::G1.point_bytes, 2, "chunked");
     // And it really was split, which is the premise: without this the test passes if
     // `with_shape` quietly ignored the cap.
-    let dplan = DigitPlan::new(n as u32, 0, Some(general)).expect("plan");
+    let dplan = DigitPlan::new(n as u32, 0, Some(general), Work::Variable).expect("plan");
     let pplan = p.plan_points(&dplan, 0).expect("point plan");
     let dispatches = p.slots(&dplan, &pplan);
     assert!(
@@ -1059,7 +1059,8 @@ fn floor_pieces_g1(scalars: &[Fr], c: u32) -> Vec<std::ops::Range<usize>> {
     let fits = |r: &std::ops::Range<usize>| {
         let s = &scalars[r.clone()];
         let n = s.len() as u32;
-        let dplan = DigitPlan::with_c(n, 0, Some(general_count(s)), c).expect("digit plan");
+        let dplan =
+            DigitPlan::with_c(n, 0, Some(general_count(s)), c, Work::Variable).expect("digit plan");
         let pplan = g1().plan_points(&dplan, 0).expect("point plan");
         dplan.largest_binding() <= limit
             && pplan.largest_binding(&dplan, wgsl::G1) <= limit
