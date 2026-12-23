@@ -8,8 +8,9 @@
 
 use ark_ff::{AdditiveGroup, BigInt, Field, UniformRand, Zero};
 use ark_std::rand::{rngs::StdRng, SeedableRng};
-use snarkrs_field::bls12_381::raw::{portable, BlsField, RawFq, RawFq2, RawFr, FQ_MOD, FR_MOD};
+use snarkrs_field::bls12_381::raw::{portable, RawFq, RawFq2, RawFr, FQ_MOD, FR_MOD};
 use snarkrs_field::bls12_381::{Fq, Fq2, Fr};
+use snarkrs_field::mont::MontField;
 
 /// Limb patterns at the boundaries of the carry and borrow chains, every one below `m`.
 fn limb_edges<const N: usize>(m: [u64; N]) -> Vec<[u64; N]> {
@@ -182,7 +183,7 @@ fn fq2_matches_ark() {
         );
         let inv = x.inv_ct().to_fq2();
         assert_eq!(inv, a.inverse().unwrap_or_default(), "inv_ct {a}");
-        let n = BlsField::norm(x);
+        let n = MontField::norm(x);
         if !a.is_zero() {
             let ni = n.inv_ct();
             assert_eq!(x.inv_from_norm(ni).to_fq2(), a.inverse().unwrap());

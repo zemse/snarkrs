@@ -3,9 +3,7 @@
 //! constant-time points are written over it, each inverse named by its timing.
 //!
 //! [`crate::raw::RawField`] is its arithmetic, and stays the trait that names `ZERO` and
-//! `ONE`. `snarkrs_msm::glv::GlvField` extends it with the endomorphism, and
-//! [`crate::bls12_381::raw::BlsField`] and `snarkrs_groth16::ct::Fe` are this trait under
-//! their old names, kept for a release.
+//! `ONE`. `snarkrs_msm::glv::GlvField` extends it with the endomorphism.
 
 use crate::raw::RawField;
 

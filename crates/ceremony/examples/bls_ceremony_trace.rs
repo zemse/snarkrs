@@ -63,8 +63,9 @@ use snarkrs_ceremony::setup::{
 use snarkrs_ceremony::transcript::Transcript;
 use snarkrs_ceremony::{phase1, CeremonyCurve, Group, G1, G2};
 use snarkrs_field::bls12_381::point::GLV_LAMBDA;
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2};
+use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr};
+use snarkrs_field::mont::MontField;
 use snarkrs_field::DomainOf;
 use snarkrs_formats::binfile::{self, BinFile};
 use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, SecretWork};
@@ -1634,14 +1635,14 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
     let mut x = RawFq::ONE.add(RawFq::ONE);
     let inv = time(reps, || {
         for _ in 0..k {
-            x = BlsField::inv_ct(x.add(RawFq::ONE));
+            x = MontField::inv_ct(x.add(RawFq::ONE));
         }
         std::hint::black_box(x);
     });
     let mut y = RawFq2::ONE.add(RawFq2::ONE);
     let inv2 = time(reps, || {
         for _ in 0..k {
-            y = BlsField::inv_ct(y.add(RawFq2::ONE));
+            y = MontField::inv_ct(y.add(RawFq2::ONE));
         }
         std::hint::black_box(y);
     });

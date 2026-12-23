@@ -27,8 +27,10 @@ use ark_ec::CurveGroup;
 use ark_ff::{FftField, Field, One, PrimeField, Zero};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{self, affine_add, affine_dbl, BlsCurve, Xyzz, GLV_LAMBDA};
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq};
+use snarkrs_field::bls12_381::raw::RawFq;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective};
+use snarkrs_field::mont::MontField;
+use snarkrs_field::raw::RawField;
 use snarkrs_field::DomainOf;
 use snarkrs_msm::bls12_381::accel::cpu_mul_sums;
 use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, Pt};
@@ -314,7 +316,7 @@ fn below_lambda(k: &Fr) -> bool {
 // ---------------------------------------------------------------------------
 
 /// A pass task's working memory, kept per rayon worker.
-struct Work<F: BlsField> {
+struct Work<F: MontField<Norm = RawFq>> {
     batch: BatchState<F>,
     pts: Vec<Pt<F>>,
     ks: Vec<Fr>,
@@ -330,7 +332,7 @@ struct Work<F: BlsField> {
     pre: Vec<RawFq>,
 }
 
-impl<F: BlsField> Default for Work<F> {
+impl<F: MontField<Norm = RawFq>> Default for Work<F> {
     fn default() -> Self {
         Work {
             batch: BatchState::default(),
@@ -734,7 +736,7 @@ fn butterflies<P: BatchCurve>(
 
 /// `res[i] = (us[i] + ts[i], us[i] - ts[i])` for every `i`, the generic pairs sharing one
 /// inversion: the sum and the difference have the one denominator `t.x - u.x`.
-fn pm_batch<F: BlsField>(st: &mut Work<F>) {
+fn pm_batch<F: MontField<Norm = RawFq>>(st: &mut Work<F>) {
     st.res.clear();
     st.den.clear();
     st.who.clear();
@@ -771,7 +773,7 @@ fn pm_batch<F: BlsField>(st: &mut Work<F>) {
 
 /// `(u + t, u - t)` where an input is the identity or the two share an `x`, which the
 /// shared denominator cannot take.
-fn plus_minus_special<F: BlsField>(u: Pt<F>, t: Pt<F>) -> (Pt<F>, Pt<F>) {
+fn plus_minus_special<F: MontField<Norm = RawFq>>(u: Pt<F>, t: Pt<F>) -> (Pt<F>, Pt<F>) {
     let neg = |p: Pt<F>| p.map(|[x, y]| [x, y.neg()]);
     match (u, t) {
         (None, t) => (t, neg(t)),

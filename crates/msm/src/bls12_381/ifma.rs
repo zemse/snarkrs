@@ -35,9 +35,11 @@ use ark_ec::short_weierstrass::Affine;
 use ark_ff::{BigInt, Field};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz};
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2, FQ_MOD, FQ_N0};
+use snarkrs_field::bls12_381::raw::{RawFq, RawFq2, FQ_MOD, FQ_N0};
 use snarkrs_field::bls12_381::{g1, g2, Fq};
 use snarkrs_field::ifma::Kernel;
+use snarkrs_field::mont::MontField;
+use snarkrs_field::raw::RawField;
 
 use super::{signed_digit, BasesView, Work};
 use crate::wipe::Wiped;
@@ -576,7 +578,7 @@ pub(crate) trait Lanes: Copy + Send + Sync {
     const MUL_B: usize;
     /// And a square.
     const SQR_B: usize;
-    type Raw: BlsField;
+    type Raw: MontField<Norm = RawFq>;
     /// A canonical row element's `LIMBS` limbs as the raw element they spell, which is
     /// `2^32` times the value: the row is in the 2^416 domain.
     fn raw(row: &[u64]) -> Self::Raw;

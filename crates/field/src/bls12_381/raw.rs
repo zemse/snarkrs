@@ -30,9 +30,8 @@
 //! 41.4 and 31.9. Every other target runs the portable `u128` code below.
 
 use super::{Fq, Fq2, Fr};
-use ark_ff::{BigInt, Field};
+use ark_ff::BigInt;
 
-use crate::mont::MontField;
 use crate::raw::RawField;
 
 /// BLS12-381 base field modulus, little-endian u64 limbs.
@@ -228,103 +227,6 @@ pub mod portable {
 }
 
 // ---------------------------------------------------------------------------
-// The operation surface the curve code is written against, for G1 over `RawFq` and G2
-// over `RawFq2`.
-// ---------------------------------------------------------------------------
-
-/// A BLS12-381 base field (`Fq` or `Fq2`) on raw limbs: [`MontField`] with its norm in
-/// this `Fq`, under its old name and with its old methods, kept for a release. Every
-/// method forwards to [`MontField`]'s.
-pub trait BlsField: Copy + PartialEq + Send + Sync + core::fmt::Debug + 'static {
-    const ZERO: Self;
-    /// The Montgomery representative of 1.
-    const ONE: Self;
-    /// The ark element this wraps.
-    type Ark: Field;
-    fn from_ark(x: &Self::Ark) -> Self;
-    fn to_ark(self) -> Self::Ark;
-    fn is_zero(&self) -> bool;
-    fn add(self, o: Self) -> Self;
-    fn sub(self, o: Self) -> Self;
-    fn neg(self) -> Self;
-    fn mul(self, o: Self) -> Self;
-    fn sqr(self) -> Self;
-    fn double(self) -> Self;
-    /// The inverse in constant time, zero for zero.
-    fn inv_ct(self) -> Self;
-    /// The inverse in variable time, zero for zero: for public values only.
-    fn inv_vartime(self) -> Self;
-    /// [`Self::inv_ct`] under the name that hides its timing.
-    #[deprecated(note = "call `inv_ct`, or `inv_vartime` for a public value")]
-    fn inv(self) -> Self {
-        self.inv_ct()
-    }
-    /// `x conj(x)` down in `Fq`: `x` itself on `Fq`, `c0^2 + c1^2` on `Fq2`. Lets a batch
-    /// inversion run its product chain in `Fq` on both groups.
-    fn norm(self) -> RawFq;
-    /// `1 / x` from `1 / norm(x)`: `n` itself on `Fq`, `conj(x) n` on `Fq2`.
-    fn inv_from_norm(self, n: RawFq) -> Self;
-}
-
-impl<T: MontField<Norm = RawFq>> BlsField for T {
-    const ZERO: Self = <T as RawField>::ZERO;
-    const ONE: Self = <T as RawField>::ONE;
-    type Ark = <T as MontField>::Ark;
-    #[inline(always)]
-    fn from_ark(x: &Self::Ark) -> Self {
-        MontField::from_ark(x)
-    }
-    #[inline(always)]
-    fn to_ark(self) -> Self::Ark {
-        MontField::to_ark(self)
-    }
-    #[inline(always)]
-    fn is_zero(&self) -> bool {
-        RawField::is_zero(self)
-    }
-    #[inline(always)]
-    fn add(self, o: Self) -> Self {
-        RawField::add(self, o)
-    }
-    #[inline(always)]
-    fn sub(self, o: Self) -> Self {
-        RawField::sub(self, o)
-    }
-    #[inline(always)]
-    fn neg(self) -> Self {
-        RawField::neg(self)
-    }
-    #[inline(always)]
-    fn mul(self, o: Self) -> Self {
-        RawField::mul(self, o)
-    }
-    #[inline(always)]
-    fn sqr(self) -> Self {
-        RawField::sqr(self)
-    }
-    #[inline(always)]
-    fn double(self) -> Self {
-        RawField::double(self)
-    }
-    #[inline(always)]
-    fn inv_ct(self) -> Self {
-        MontField::inv_ct(self)
-    }
-    #[inline(always)]
-    fn inv_vartime(self) -> Self {
-        MontField::inv_vartime(self)
-    }
-    #[inline(always)]
-    fn norm(self) -> RawFq {
-        MontField::norm(self)
-    }
-    #[inline(always)]
-    fn inv_from_norm(self, n: RawFq) -> Self {
-        MontField::inv_from_norm(self, n)
-    }
-}
-
-// ---------------------------------------------------------------------------
 // RawFq
 // ---------------------------------------------------------------------------
 
@@ -373,15 +275,6 @@ impl RawFq {
             return None;
         }
         Some(RawFq(inv::fq_inv_vartime(&self.0)))
-    }
-
-    /// [`Self::inv_ct`], `None` for zero, under the name that hides its timing.
-    #[deprecated(note = "call `inv_ct`, or `inv_vartime` for a public value")]
-    pub fn inv(self) -> Option<Self> {
-        if self.is_zero() {
-            return None;
-        }
-        Some(self.inv_ct())
     }
 
     #[inline(always)]
@@ -508,16 +401,6 @@ impl RawFq2 {
     pub fn inv_vartime(self) -> Option<Self> {
         let n = self.norm().inv_vartime()?;
         Some(self.inv_with(n))
-    }
-
-    /// [`Self::inv_ct`], `None` for zero, under the name that hides its timing.
-    #[deprecated(note = "call `inv_ct`, or `inv_vartime` for a public value")]
-    pub fn inv(self) -> Option<Self> {
-        let n = self.norm();
-        if n.is_zero() {
-            return None;
-        }
-        Some(self.inv_with(n.inv_ct()))
     }
 
     #[inline(always)]

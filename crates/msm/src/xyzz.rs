@@ -174,12 +174,6 @@ pub trait RawCurve: SWCurveConfig + Sized {
     /// `(x, y)` as raw limbs. Caller must have excluded the point at infinity.
     fn raw_xy(p: &Affine<Self>) -> (Self::RF, Self::RF);
     fn field_back(f: Self::RF) -> Self::BaseField;
-    /// [`GlvField::inv_vartime`](crate::glv::GlvField::inv_vartime), which callers now
-    /// name.
-    #[deprecated(note = "call `GlvField::inv_vartime` on the field")]
-    fn raw_inv(f: Self::RF) -> Self::RF {
-        crate::glv::GlvField::inv_vartime(f)
-    }
 }
 
 impl RawCurve for snarkrs_field::g1::Config {

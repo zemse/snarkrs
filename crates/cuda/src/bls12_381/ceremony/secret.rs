@@ -21,7 +21,8 @@
 //! What a call sends is a function of the point count and the group: [`SecretDispatch`].
 
 use snarkrs_field::bls12_381::point::{psi, BlsCurve};
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2, RawFr};
+use snarkrs_field::bls12_381::raw::{RawFq, RawFq2, RawFr};
+use snarkrs_field::raw::RawField;
 use snarkrs_gpu_layout::bls12_381::{PackedFq, PackedFq2};
 use snarkrs_gpu_layout::{Packed, Reduced};
 use snarkrs_msm::bls12_381::accel::secret as host;

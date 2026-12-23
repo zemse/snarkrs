@@ -52,7 +52,7 @@ command and dirty-tree state alongside the output. No cycles inferred from GHz.
 ## measurements
 
 - Actual Fr, RawFq and RawFq2 multiply, square and add; actual raw-inverse bridges
-  through `RawCurve::raw_inv`; G1/G2 `Xyzz::madd` on the public production types.
+  through `GlvField::inv_vartime`; G1/G2 `Xyzz::madd` on the public production types.
   No visibility changes or source copies. Raw inverse measurements include the
   bridge to ark fields, exactly as batch-affine rounds use it.
 - One dependent chain measures latency including loop cost. Four/eight chains are

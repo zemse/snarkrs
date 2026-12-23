@@ -21,7 +21,9 @@
 //! never reaches it.
 
 use super::point::{affine_add, affine_dbl, batch_invert, BlsCurve, Xyzz};
-use super::raw::{BlsField, RawFq};
+use super::raw::RawFq;
+use crate::mont::MontField;
+use crate::raw::RawField;
 use crate::wipe::Wiped;
 
 /// What one pending entry is, decided before the shared inversion and replayed after it.
@@ -39,7 +41,7 @@ struct Side<F: Copy> {
     points: Wiped<Xyzz<F>>,
 }
 
-impl<F: BlsField> Side<F> {
+impl<F: MontField<Norm = RawFq>> Side<F> {
     fn new(n: usize) -> Self {
         Side {
             slot: vec![0; n].into(),
@@ -389,7 +391,7 @@ fn reduce_segment(n: usize) -> usize {
 /// `sum_b (b / group + 1) B_b` over the occupied buckets in XYZZ: one dependent chain, a
 /// madd a bucket and an add a group (20M + 4S a bucket at `group` 1). The plain sum of the
 /// buckets comes with it.
-fn xyzz_running_sum<F: BlsField>(
+fn xyzz_running_sum<F: MontField<Norm = RawFq>>(
     xy: &[[F; 2]],
     occupied: &[bool],
     group: usize,
@@ -433,7 +435,7 @@ enum Step {
 ///
 /// With `plain` the second point is the plain sum of the buckets, the segments' running
 /// sums added up; without, whatever the recursion's last level left there.
-fn segmented_running_sum<F: BlsField>(
+fn segmented_running_sum<F: MontField<Norm = RawFq>>(
     xy: &[[F; 2]],
     occupied: &[bool],
     group: usize,

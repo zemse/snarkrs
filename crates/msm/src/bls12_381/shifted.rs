@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use snarkrs_field::bls12_381::point::batch_invert;
+use snarkrs_field::bls12_381::raw::RawFq;
 
 use super::*;
 
@@ -163,7 +164,7 @@ fn shift_chunk<P: BlsCurve>(
 
 /// dbl-2009-l with `a = 0`, 2M + 5S.
 #[inline(always)]
-fn jacobian_dbl<F: BlsField>([x, y, z]: [F; 3]) -> [F; 3] {
+fn jacobian_dbl<F: MontField<Norm = RawFq>>([x, y, z]: [F; 3]) -> [F; 3] {
     let dbl = |v: F| v.add(v);
     let a = x.sqr();
     let b = y.sqr();

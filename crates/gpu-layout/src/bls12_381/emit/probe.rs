@@ -401,8 +401,9 @@ mod oracle {
     use crate::testrng::SplitMix64;
     use ark_ff::{BigInt, PrimeField};
     use snarkrs_field::bls12_381::point::Xyzz;
-    use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2, RawFr};
+    use snarkrs_field::bls12_381::raw::{RawFq, RawFq2, RawFr};
     use snarkrs_field::bls12_381::{Fq, Fr, G1Projective, G2Projective};
+    use snarkrs_field::mont::MontField;
     use snarkrs_field::{CurveGroup, PrimeGroup};
 
     fn join<const N: usize, const M: usize>(v: [u32; M]) -> [u64; N] {
@@ -579,7 +580,7 @@ mod oracle {
     }
 
     /// The coordinate fields of the two groups, as the oracle needs them.
-    trait Coord: BlsField + W {
+    trait Coord: MontField<Norm = RawFq> + W {
         fn rand(rng: &mut SplitMix64) -> Self;
         fn points(n: usize, rng: &mut SplitMix64) -> Vec<[Self; 2]>;
     }

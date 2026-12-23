@@ -22,8 +22,10 @@ use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ec::CurveGroup;
 use ark_ff::{PrimeField, Zero};
 use snarkrs_field::bls12_381::point::{glv_endo, psi, BlsCurve};
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2};
+use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Fr};
+use snarkrs_field::mont::MontField;
+use snarkrs_field::raw::RawField;
 
 use super::glv;
 
@@ -250,7 +252,7 @@ pub type Pt<F> = Option<[F; 2]>;
 
 /// The working memory of [`mul_sums_in`], kept between calls so a pass of batches does not
 /// fault its tables in afresh each time.
-pub struct BatchState<F: BlsField> {
+pub struct BatchState<F: MontField<Norm = RawFq>> {
     dig: Vec<i8>,
     neg: Vec<bool>,
     tab: Vec<[F; 2]>,
@@ -274,7 +276,7 @@ pub struct BatchState<F: BlsField> {
     ifma: super::ifma::ladder::State,
 }
 
-impl<F: BlsField> Default for BatchState<F> {
+impl<F: MontField<Norm = RawFq>> Default for BatchState<F> {
     fn default() -> Self {
         BatchState {
             dig: Vec::new(),
@@ -627,7 +629,12 @@ pub(crate) fn wnaf_sparse_w(mut k: u128, w: u32, mut f: impl FnMut(usize, i8)) -
 
 /// `a[i] = 2 a[i]` for `i` in `idx`. Neither group has a point of order two, so `2y` is
 /// never zero on a finite point; one is marked not `ok` rather than divided by.
-fn batch_dbl<F: BlsField>(a: &mut [[F; 2]], idx: &[usize], ok: &mut [bool], s: &mut Scratch<F>) {
+fn batch_dbl<F: MontField<Norm = RawFq>>(
+    a: &mut [[F; 2]],
+    idx: &[usize],
+    ok: &mut [bool],
+    s: &mut Scratch<F>,
+) {
     s.den.clear();
     s.who.clear();
     for &i in idx {
@@ -662,7 +669,7 @@ fn batch_dbl<F: BlsField>(a: &mut [[F; 2]], idx: &[usize], ok: &mut [bool], s: &
 }
 
 #[inline(always)]
-fn dbl_with<F: BlsField>(p: [F; 2], inv: F) -> [F; 2] {
+fn dbl_with<F: MontField<Norm = RawFq>>(p: [F; 2], inv: F) -> [F; 2] {
     let xx = p[0].sqr();
     let l = xx.double().add(xx).mul(inv);
     let x3 = l.sqr().sub(p[0].double());
@@ -671,7 +678,7 @@ fn dbl_with<F: BlsField>(p: [F; 2], inv: F) -> [F; 2] {
 
 /// `a[i] += q` for each `(i, q)` in `adds`, at most one per `i`. Into the identity is a
 /// copy; a shared `x` is the exceptional case and marks `i` not `ok`.
-fn batch_add<F: BlsField>(
+fn batch_add<F: MontField<Norm = RawFq>>(
     a: &mut [[F; 2]],
     zero: &mut [bool],
     adds: &[(usize, [F; 2])],
@@ -716,7 +723,7 @@ fn batch_add<F: BlsField>(
 }
 
 #[inline(always)]
-fn add_with<F: BlsField>(p: [F; 2], q: [F; 2], inv: F) -> [F; 2] {
+fn add_with<F: MontField<Norm = RawFq>>(p: [F; 2], q: [F; 2], inv: F) -> [F; 2] {
     let l = q[1].sub(p[1]).mul(inv);
     let x3 = l.sqr().sub(p[0]).sub(q[0]);
     [x3, l.mul(p[0].sub(x3)).sub(p[1])]
@@ -734,7 +741,7 @@ fn add_with<F: BlsField>(p: [F; 2], q: [F; 2], inv: F) -> [F; 2] {
 /// The inversion is the variable-time [`RawFq::inv_vartime`]: for public values, as the
 /// ladders of this module are. The secret ones bring their own.
 #[inline(always)]
-pub fn invert_pairs<F: BlsField>(
+pub fn invert_pairs<F: MontField<Norm = RawFq>>(
     den: &[F],
     norm: &mut Vec<RawFq>,
     pre: &mut Vec<RawFq>,
@@ -746,7 +753,7 @@ pub fn invert_pairs<F: BlsField>(
 
 /// [`invert_pairs`] with the one field inversion done by `inv`.
 #[inline(always)]
-fn invert_pairs_by<F: BlsField>(
+fn invert_pairs_by<F: MontField<Norm = RawFq>>(
     den: &[F],
     norm: &mut Vec<RawFq>,
     pre: &mut Vec<RawFq>,

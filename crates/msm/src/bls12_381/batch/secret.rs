@@ -34,9 +34,11 @@
 
 use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::point::GLV_LAMBDA;
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFr};
+use snarkrs_field::bls12_381::raw::{RawFq, RawFr};
 use snarkrs_field::bls12_381::Fr;
 use snarkrs_field::ct::{self, mask, select, Dit};
+use snarkrs_field::mont::MontField;
+use snarkrs_field::raw::RawField;
 
 use super::{
     add_with, dbl_with, exact_sum, invert_pairs_by, BatchCurve, BatchState, Pt, MAX_DIMS, TABLE, Z,
@@ -364,7 +366,7 @@ pub fn scale_secret_powers<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, i
 
 /// Entry `x & 127` of the eight at `tab`, negated when bit 7 of `x` is set.
 #[inline(always)]
-fn lookup<F: BlsField>(tab: &[[F; 2]], x: u8) -> [F; 2] {
+fn lookup<F: MontField<Norm = RawFq>>(tab: &[[F; 2]], x: u8) -> [F; 2] {
     let idx = u64::from(x & 127);
     let mut r = tab[0];
     for (e, t) in tab.iter().enumerate().skip(1) {

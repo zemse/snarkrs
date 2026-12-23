@@ -9,8 +9,10 @@
 //! Every formula is checked against `ark_ec` in `tests/bls12_381_point.rs`, the doubling and
 //! cancellation corners included.
 
-use super::raw::{BlsField, RawFq, RawFq2};
+use super::raw::{RawFq, RawFq2};
 use super::{g1, g2, Fq, Fq2};
+use crate::mont::MontField;
+use crate::raw::RawField;
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
 use ark_ff::{MontFp, Zero};
 
@@ -23,7 +25,7 @@ pub struct Xyzz<F> {
     pub zzz: F,
 }
 
-impl<F: BlsField> Xyzz<F> {
+impl<F: MontField<Norm = RawFq>> Xyzz<F> {
     pub const ZERO: Xyzz<F> = Xyzz {
         x: F::ZERO,
         y: F::ZERO,
@@ -159,7 +161,7 @@ impl<F: BlsField> Xyzz<F> {
 
 /// `a + p` for affine `a != ±p`, with `d_inv = 1 / (p.x - a.x)` in hand: 2M + 1S.
 #[inline(always)]
-pub fn affine_add<F: BlsField>(a: [F; 2], p: [F; 2], d_inv: F) -> [F; 2] {
+pub fn affine_add<F: MontField<Norm = RawFq>>(a: [F; 2], p: [F; 2], d_inv: F) -> [F; 2] {
     let lambda = p[1].sub(a[1]).mul(d_inv);
     let x3 = lambda.sqr().sub(a[0]).sub(p[0]);
     [x3, lambda.mul(a[0].sub(x3)).sub(a[1])]
@@ -167,7 +169,7 @@ pub fn affine_add<F: BlsField>(a: [F; 2], p: [F; 2], d_inv: F) -> [F; 2] {
 
 /// `2a` for finite affine `a`, with `d_inv = 1 / (2 a.y)` in hand: 2M + 2S.
 #[inline(always)]
-pub fn affine_dbl<F: BlsField>(a: [F; 2], d_inv: F) -> [F; 2] {
+pub fn affine_dbl<F: MontField<Norm = RawFq>>(a: [F; 2], d_inv: F) -> [F; 2] {
     let xx = a[0].sqr();
     let lambda = xx.double().add(xx).mul(d_inv);
     let x3 = lambda.sqr().sub(a[0].double());
@@ -176,17 +178,17 @@ pub fn affine_dbl<F: BlsField>(a: [F; 2], d_inv: F) -> [F; 2] {
 
 /// Invert every element of `v` in place with one field inversion (Montgomery's trick),
 /// the product chain over the norms in `Fq`. Every element must be nonzero.
-pub fn batch_invert<F: BlsField>(v: &mut [F], scratch: &mut Vec<RawFq>) {
+pub fn batch_invert<F: MontField<Norm = RawFq>>(v: &mut [F], scratch: &mut Vec<RawFq>) {
     batch_invert_by(v, scratch, |x| (!x.is_zero()).then(|| x.inv_ct()))
 }
 
 /// [`batch_invert`] on the variable-time [`RawFq::inv_vartime`], for public values only.
-pub fn batch_invert_vartime<F: BlsField>(v: &mut [F], scratch: &mut Vec<RawFq>) {
+pub fn batch_invert_vartime<F: MontField<Norm = RawFq>>(v: &mut [F], scratch: &mut Vec<RawFq>) {
     batch_invert_by(v, scratch, RawFq::inv_vartime)
 }
 
 #[inline(always)]
-fn batch_invert_by<F: BlsField>(
+fn batch_invert_by<F: MontField<Norm = RawFq>>(
     v: &mut [F],
     scratch: &mut Vec<RawFq>,
     inv: fn(RawFq) -> Option<RawFq>,
@@ -207,7 +209,7 @@ fn batch_invert_by<F: BlsField>(
 
 /// The per-group glue between ark's types and the raw layer.
 pub trait BlsCurve: SWCurveConfig + 'static {
-    type F: BlsField<Ark = Self::BaseField>;
+    type F: MontField<Norm = RawFq, Ark = Self::BaseField>;
 
     /// `(x, y)` of a finite point as raw limbs.
     #[inline(always)]

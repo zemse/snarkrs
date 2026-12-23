@@ -37,8 +37,9 @@ use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::fill::BucketFill;
 use snarkrs_field::bls12_381::point::{batch_invert, batch_invert_vartime, BlsCurve, Xyzz};
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2, RawFr};
+use snarkrs_field::bls12_381::raw::{RawFq, RawFq2, RawFr};
 use snarkrs_field::bls12_381::{g1, g2, Fq, Fq2, Fr};
+use snarkrs_field::mont::MontField;
 use snarkrs_msm::bls12_381::{msm, Bases, MsmCurve};
 
 fn reps() -> usize {
@@ -302,7 +303,7 @@ fn inv() {
 
 /// The shared inversion per element at the fill's batch: `N` nonzero elements inverted in
 /// place, single thread and on every pool thread at once.
-fn binv_probe<F: BlsField>(name: &str, src: Vec<F>) {
+fn binv_probe<F: MontField<Norm = RawFq>>(name: &str, src: Vec<F>) {
     const ROUNDS: usize = 64;
     let run = |f: fn(&mut [F], &mut Vec<RawFq>)| {
         let one = |t: usize| {

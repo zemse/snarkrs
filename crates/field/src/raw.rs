@@ -435,18 +435,6 @@ impl RawFq {
         RawFq(mont_mul(x, FQ_R3, &FQ_MOD, FQ_N0))
     }
 
-    /// [`Self::inv_vartime`] under the name that hides its timing.
-    #[deprecated(note = "variable time: call `inv_vartime`, or `inv_ct` for a secret")]
-    pub fn inv(self) -> Option<Self> {
-        self.inv_vartime()
-    }
-
-    /// [`Self::inv_ct`] under its old name.
-    #[deprecated(note = "renamed `inv_ct`")]
-    pub fn inv_secret(self) -> Self {
-        self.inv_ct()
-    }
-
     #[inline(always)]
     pub fn is_zero(&self) -> bool {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
@@ -571,12 +559,6 @@ impl RawFq2 {
             c0: self.c0.mul(t),
             c1: self.c1.mul(t).neg(),
         }
-    }
-
-    /// [`Self::inv_vartime`] under the name that hides its timing.
-    #[deprecated(note = "variable time: call `inv_vartime`, or `inv_ct` for a secret")]
-    pub fn inv(self) -> Option<Self> {
-        self.inv_vartime()
     }
 
     #[inline(always)]

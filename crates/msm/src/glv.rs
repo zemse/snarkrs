@@ -99,18 +99,6 @@ pub trait GlvField: RawField + 'static {
     /// that follows a secret scalar ([`secret`]).
     fn inv_ct(self) -> Self;
 
-    /// [`Self::inv_vartime`] under the name that hides its timing.
-    #[deprecated(note = "variable time: call `inv_vartime`, or `inv_ct` for a secret")]
-    fn inv(self) -> Self {
-        self.inv_vartime()
-    }
-
-    /// [`Self::inv_ct`] under its old name.
-    #[deprecated(note = "renamed `inv_ct`")]
-    fn inv_secret(self) -> Self {
-        self.inv_ct()
-    }
-
     /// The field a batch inversion runs in: `Fq` on both groups. G2 inverts the norms of
     /// its denominators, a third of the multiplies of inverting them in `Fq2`.
     type Norm: GlvField;

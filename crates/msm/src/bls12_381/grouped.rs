@@ -15,8 +15,9 @@ use ark_ff::Zero;
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::fill::BucketFill;
 use snarkrs_field::bls12_381::point::{glv_endo, Xyzz};
-use snarkrs_field::bls12_381::raw::BlsField;
 use snarkrs_field::bls12_381::Fr;
+use snarkrs_field::mont::MontField;
+use snarkrs_field::raw::RawField;
 
 use super::{msm_scan, prescan, BasesView, MsmCurve, Work, BATCH, RECODE_BITS};
 #[cfg(test)]

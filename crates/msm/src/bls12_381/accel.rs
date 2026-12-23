@@ -35,14 +35,6 @@ use super::batch::{self, BatchCurve, BatchState};
 use super::MsmCurve;
 use crate::{AccelError, KeyScale};
 
-/// BLS12-381's [`KeyScale`], under the name it had before the seam took the curve as a
-/// parameter: every `KeyScale<Bls12_381>` is one.
-#[deprecated(note = "use `snarkrs_msm::KeyScale<Bls12_381>`")]
-pub trait BlsKeyScale: KeyScale<Bls12_381> {}
-
-#[allow(deprecated)]
-impl<T: KeyScale<Bls12_381> + ?Sized> BlsKeyScale for T {}
-
 /// `P_i *= first * inc^i` in place for secret `first` and `inc`, every point in the
 /// prime-order subgroup: [`batch::scale_secret_powers`], whose scalars are raw Montgomery
 /// products too.
@@ -56,8 +48,10 @@ pub fn scale_secret<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr)
 pub mod secret {
     use ark_ec::short_weierstrass::Affine;
     use rayon::prelude::*;
-    use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFr};
+    use snarkrs_field::bls12_381::raw::{RawFq, RawFr};
     use snarkrs_field::bls12_381::Fr;
+    use snarkrs_field::mont::MontField;
+    use snarkrs_field::raw::RawField;
 
     use super::super::batch::secret::{digits, inv_secret, WIN};
     use super::super::batch::BatchCurve;

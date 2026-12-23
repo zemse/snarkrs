@@ -302,7 +302,7 @@ where
 }
 
 /// The same point: the lane running sum comes out in another XYZZ form.
-fn same<F: BlsField>(a: &Xyzz<F>, b: &Xyzz<F>) -> bool {
+fn same<F: MontField<Norm = RawFq>>(a: &Xyzz<F>, b: &Xyzz<F>) -> bool {
     if a.is_zero() || b.is_zero() {
         return a.is_zero() && b.is_zero();
     }

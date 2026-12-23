@@ -31,8 +31,6 @@ mod ifma;
 mod shifted;
 pub mod subgroup;
 
-#[allow(deprecated)]
-pub use accel::BlsKeyScale;
 pub use accel::{BlsAccelGroup, BlsGroupFft, BlsMsmBackend};
 pub use grouped::{msm_grouped_on, Groups};
 pub use shifted::{msm_shifted, ShiftedBases, ShiftedG1};
@@ -42,9 +40,10 @@ use ark_ff::{PrimeField, Zero};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::fill::BucketFill;
 use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz, GLV_LAMBDA};
-use snarkrs_field::bls12_381::raw::BlsField;
 use snarkrs_field::bls12_381::subgroup::SubgroupError;
 use snarkrs_field::bls12_381::{g1, g2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::mont::MontField;
+use snarkrs_field::raw::RawField;
 
 use crate::wipe::Wiped;
 

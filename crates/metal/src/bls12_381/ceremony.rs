@@ -28,8 +28,9 @@ use objc2::rc::autoreleasepool;
 use objc2_metal::{MTLBuffer, MTLComputeCommandEncoder};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{batch_invert, BlsCurve, Xyzz};
-use snarkrs_field::bls12_381::raw::{BlsField, RawFq, RawFq2};
+use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Affine, G2Affine};
+use snarkrs_field::raw::RawField;
 use snarkrs_field::{BigInteger, DomainOf, Field, One, PrimeField, Zero};
 use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group as EmitGroup, Options};
 use snarkrs_gpu_layout::bls12_381::{
