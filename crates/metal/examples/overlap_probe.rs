@@ -21,6 +21,7 @@ mod probe {
     use std::path::Path;
     use std::time::Instant;
 
+    use snarkrs_field::Bn254;
     use snarkrs_formats::{wtns::Witness, ProvingKey};
     use snarkrs_groth16::StageTimings;
     use snarkrs_metal::msm::{G1Bases, G2Bases, Job, JobG1, JobG2, MetalMsm, MsmResult, Work};
@@ -86,8 +87,8 @@ mod probe {
     }
 
     fn run_dir(stages: &HStages, msm: &MetalMsm, dir: &Path) {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let resident: HResident = stages.prepare(&pk).unwrap();
         let bases = Bases {
             a: msm.upload_g1_bases(&pk.a_query).expect("upload bases"),

@@ -361,8 +361,10 @@ fn h_std_is_h_mont_divided_by_r_in_an_independent_arithmetic() {
     assert_eq!((&r * &r_inv) % &modulus, BigUint::from(1u32));
 
     for (name, dir) in found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-        let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+            .expect("wtns")
+            .0;
         let stages = HStages::new(b, &pk).expect("stages");
         let h = pollster::block_on(stages.compute_h(b, &w, &mut StageTimings::default()))
             .expect("compute_h");
@@ -419,8 +421,10 @@ fn one_circuit_proves_concurrently_on_a_real_key() {
     let Some((name, dir)) = artifacts().into_iter().find(|(n, _)| n == "js_1x1_d8") else {
         panic!("js_1x1_d8 is missing from bench/artifacts");
     };
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-    let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
+    let w = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+        .expect("wtns")
+        .0;
 
     // Six distinct witnesses, so a proof that picked up another thread's scratch or another
     // thread's parameter block produces a different answer rather than the same one.
@@ -442,7 +446,7 @@ fn one_circuit_proves_concurrently_on_a_real_key() {
         "the six witnesses are not distinct"
     );
 
-    let cpu = CpuCircuit::new(ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey"))
+    let cpu = CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey"))
         .expect("cpu circuit");
     let want: Vec<Vec<u32>> = ws
         .iter()
@@ -499,8 +503,10 @@ fn h_is_a_times_b_minus_c_against_the_three_buffers_the_kernel_was_bound_to() {
     let found = artifacts();
     assert!(!found.is_empty(), "no artifacts under bench/artifacts");
     for (name, dir) in found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-        let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+            .expect("wtns")
+            .0;
         let n = pk.domain_size;
         let stages = HStages::new(b, &pk).expect("stages");
         let h = pollster::block_on(stages.compute_h(b, &w, &mut StageTimings::default()))
@@ -516,8 +522,9 @@ fn h_is_a_times_b_minus_c_against_the_three_buffers_the_kernel_was_bound_to() {
             bytemuck::cast_slice::<u8, u32>(&raw).to_vec()
         };
         let (a, bv, h_std) = (read(ba), read(bb), read(bc));
-        let cpu = CpuCircuit::new(ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey"))
-            .expect("cpu circuit");
+        let cpu =
+            CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey"))
+                .expect("cpu circuit");
         // C is A*B on the domain, as stage 0 forms it.
         let mut c_host: Vec<Fr> = cpu
             .gather(Matrix::A, &w)

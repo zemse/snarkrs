@@ -70,15 +70,13 @@ fn seeds_reach_the_readers() {
         ptau.expect("bls12381 ptau").contributions().unwrap().len(),
         2
     );
-    snarkrs_formats::ProvingKeyOf::<Bn254>::from_bytes(seed("zkey", "tiny_mul_bn254")).unwrap();
-    snarkrs_formats::ProvingKeyOf::<Bls12_381>::from_bytes(seed("zkey", "tiny_mul_bls12_381"))
+    snarkrs_formats::ProvingKey::<Bn254>::from_bytes(seed("zkey", "tiny_mul_bn254")).unwrap();
+    snarkrs_formats::ProvingKey::<Bls12_381>::from_bytes(seed("zkey", "tiny_mul_bls12_381"))
         .unwrap();
     let r1cs = snarkrs_ceremony::r1cs::R1cs::<Bn254>::from_bytes(seed("r1cs", "tiny_mul_bn254"));
     assert_eq!(r1cs.unwrap().constraints().unwrap().len(), 2);
-    let w = snarkrs_formats::wtns::WitnessOf::<Bls12_381>::from_bytes(seed(
-        "wtns",
-        "tiny_mul_bls12_381",
-    ));
+    let w =
+        snarkrs_formats::wtns::Witness::<Bls12_381>::from_bytes(seed("wtns", "tiny_mul_bls12_381"));
     assert_eq!(w.unwrap().0.len(), 6);
     snarkrs_gnark::GnarkVerifyingKeyOf::<Bls12_381>::from_bytes(&seed("gnark_vk", "toy_bls12_381"))
         .unwrap();
@@ -86,7 +84,7 @@ fn seeds_reach_the_readers() {
     snarkrs_gnark::GnarkWitnessOf::<Bn254>::from_bytes(&seed("gnark_witness", "toy_bn254_small"))
         .unwrap();
     let text = String::from_utf8(seed("json_vkey", "tiny_mul_bn254")).unwrap();
-    snarkrs_formats::VerifyingKeyOf::<Bn254>::from_json_str(&text).unwrap();
+    snarkrs_formats::VerifyingKey::<Bn254>::from_json_str(&text).unwrap();
     let text = String::from_utf8(seed("json_proof", "tiny_mul_bls12_381")).unwrap();
     snarkrs_groth16::json::proof_from_str::<Bls12_381>(&text).unwrap();
     let text = String::from_utf8(seed("input_json", "tiny_mul")).unwrap();

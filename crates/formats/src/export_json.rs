@@ -192,7 +192,7 @@ fn write_zkey_on<C: Curve, W: Write>(
 /// `vk_alphabeta_12` is `e(alpha_1, beta_2)` in `F12`, nested 2 x 3 x 2 by the tower
 /// `Fq12 = Fq6[w]`, `Fq6 = Fq2[v]` (`engine.js:30-33`).
 ///
-/// The text is [`crate::VerifyingKeyOf::write_snarkjs_json`]'s, which `snarkrs-ceremony`'s
+/// The text is [`crate::VerifyingKey::write_snarkjs_json`]'s, which `snarkrs-ceremony`'s
 /// `vkey` writes too.
 ///
 /// A key with `gamma_2 == delta_2`, no phase-2 contribution, is refused before anything is
@@ -237,7 +237,7 @@ fn write_vkey_on<C: Curve, W: Write>(
     blinding: Blinding,
 ) -> Result<(), FormatError> {
     let (header, ic) = crate::zkey::export_points::<C>(file, blinding)?;
-    let vk = crate::VerifyingKeyOf::<C> {
+    let vk = crate::VerifyingKey::<C> {
         alpha_g1: header.alpha_g1,
         beta_g2: header.beta_g2,
         gamma_g2: header.gamma_g2,
@@ -248,7 +248,7 @@ fn write_vkey_on<C: Curve, W: Write>(
     Ok(())
 }
 
-impl<C: Curve> crate::VerifyingKeyOf<C> {
+impl<C: Curve> crate::VerifyingKey<C> {
     /// `verification_key.json` as `snarkjs zkey export verificationkey` writes it for a
     /// zkey holding this key, byte for byte: `zkey_export_verificationkey.js:55-89` builds
     /// the object and `cli.js:589-601` writes it with bfj at one space, no trailing newline.
@@ -513,7 +513,7 @@ mod tests {
     /// through.
     #[test]
     fn the_identity_is_the_projective_zero_in_both_groups() {
-        let vk = crate::VerifyingKey {
+        let vk = crate::VerifyingKey::<Bn254> {
             alpha_g1: G1Affine::identity(),
             beta_g2: G2Affine::identity(),
             gamma_g2: G2Affine::identity(),

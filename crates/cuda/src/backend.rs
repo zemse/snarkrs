@@ -719,6 +719,7 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::context::pool_bytes;
+    use snarkrs_field::Bn254;
     use snarkrs_formats::Matrix;
 
     /// `G16_ARTIFACTS` first: CARGO_MANIFEST_DIR is baked in at compile time and does not
@@ -746,7 +747,7 @@ mod tests {
     #[ignore = "requires a CUDA device and tiny_mul/circuit.zkey under G16_ARTIFACTS or bench/artifacts"]
     fn a_key_over_the_vram_budget_is_refused_before_anything_is_allocated() {
         let path = tiny_mul_zkey();
-        let pk = ProvingKey::load(&path).expect("tiny_mul key");
+        let pk = ProvingKey::<Bn254>::load(&path).expect("tiny_mul key");
         let need = resident_bytes(&pk);
         let backend = CudaBackend::new()
             .expect("CUDA device")
@@ -765,7 +766,7 @@ mod tests {
         assert_eq!(free_now(backend.cuda()), before, "the refusal allocated");
 
         let backend = backend.with_vram_limit(need);
-        let pk = ProvingKey::load(&path).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&path).unwrap();
         let witness: Vec<Fr> = (0..pk.n_vars as u64).map(Fr::from).collect();
         let circuit = backend
             .prepare_circuit(pk)
@@ -775,7 +776,7 @@ mod tests {
         circuit.msms(&witness, &h, &mut t).unwrap();
         drop(h);
 
-        let pk = ProvingKey::load(&path).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&path).unwrap();
         let scratch: u64 = CudaStages::scratch_buffers(pk.domain_size, pk.n_vars)
             .iter()
             .sum();
@@ -804,7 +805,7 @@ mod tests {
         drop(PoolTrim(stream.clone()));
         let pool_before = pool_bytes(ctx).unwrap();
 
-        let pk = ProvingKey::load(&tiny_mul_zkey()).expect("tiny_mul key");
+        let pk = ProvingKey::<Bn254>::load(&tiny_mul_zkey()).expect("tiny_mul key");
         let witness: Vec<Fr> = (0..pk.n_vars as u64).map(Fr::from).collect();
         let circuit = backend.prepare_circuit(pk).unwrap();
         let prove = || {
@@ -832,12 +833,12 @@ mod tests {
     #[ignore = "requires a CUDA device and tiny_mul/circuit.zkey under G16_ARTIFACTS or bench/artifacts"]
     fn key_retention_releases_only_cuda_bulk_storage() {
         let path = tiny_mul_zkey();
-        let expected = ProvingKey::load(&path).expect("tiny_mul key");
+        let expected = ProvingKey::<Bn254>::load(&path).expect("tiny_mul key");
         assert!(!expected.a_query.is_empty());
         assert!(!expected.vk.ic.is_empty());
         let circuit = CudaBackend::new()
             .expect("CUDA device")
-            .prepare(ProvingKey::load(&path).unwrap())
+            .prepare(ProvingKey::<Bn254>::load(&path).unwrap())
             .unwrap();
         let key = circuit.key();
         let dimensions = (expected.n_vars, expected.n_public, expected.domain_size);

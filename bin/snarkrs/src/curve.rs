@@ -16,7 +16,7 @@ use anyhow::Result;
 use snarkrs_ceremony::CeremonyCurve;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::Bn254;
-use snarkrs_formats::ProvingKeyOf;
+use snarkrs_formats::ProvingKey;
 use snarkrs_groth16::{bls_cpu::BlsCpuBackend, Backend, Groth16Curve};
 use snarkrs_witness::WitnessError;
 
@@ -31,7 +31,7 @@ pub trait CliCurve: Groth16Curve {
     /// The backend `--backend auto` picks for this key and witness on a pool of `threads`,
     /// and its kind. `residency` is whether the prepared key serves one proof or many.
     fn auto(
-        pk: &ProvingKeyOf<Self>,
+        pk: &ProvingKey<Self>,
         witness: &[Self::ScalarField],
         constant_work: bool,
         residency: auto::Residency,
@@ -61,7 +61,7 @@ impl CliCurve for Bn254 {
     }
 
     fn auto(
-        pk: &ProvingKeyOf<Bn254>,
+        pk: &ProvingKey<Bn254>,
         witness: &[snarkrs_field::Fr],
         constant_work: bool,
         residency: auto::Residency,
@@ -99,7 +99,7 @@ impl CliCurve for Bls12_381 {
     /// `--constant-work` gets. The crossovers were measured one proof per process, and a
     /// resident key only moves them further from the CPU, so `residency` is not weighed.
     fn auto(
-        pk: &ProvingKeyOf<Self>,
+        pk: &ProvingKey<Self>,
         witness: &[Self::ScalarField],
         constant_work: bool,
         _residency: auto::Residency,

@@ -9,7 +9,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use snarkrs_field::{Bn254, CurveId, Fr, PrimeField};
-use snarkrs_formats::wtns::WitnessOf;
+use snarkrs_formats::wtns::Witness;
 
 struct Watch;
 
@@ -77,7 +77,7 @@ fn freed(bytes: Vec<u8>, size: usize, needle: [u8; 8]) -> (usize, usize) {
     NEEDLE.store(u64::from_le_bytes(needle), Ordering::SeqCst);
     FREED.store(0, Ordering::SeqCst);
     DIRTY.store(0, Ordering::SeqCst);
-    let refused = WitnessOf::<Bn254>::from_bytes(bytes).is_err();
+    let refused = Witness::<Bn254>::from_bytes(bytes).is_err();
     SIZE.store(0, Ordering::SeqCst);
     assert!(refused);
     (FREED.load(Ordering::SeqCst), DIRTY.load(Ordering::SeqCst))
@@ -92,7 +92,7 @@ fn a_refused_wtns_is_scrubbed() {
     two[0] = 2;
     let good = wtns(one, secret());
     assert_eq!(
-        WitnessOf::<Bn254>::from_bytes(good.clone()).unwrap()[N - 1],
+        Witness::<Bn254>::from_bytes(good.clone()).unwrap()[N - 1],
         Fr::from_le_bytes_mod_order(&secret())
     );
     let raw: [u8; 8] = secret()[..8].try_into().unwrap();
@@ -128,7 +128,7 @@ fn a_refused_wtns_is_scrubbed() {
     NEEDLE.store(u64::from_le_bytes(limbs), Ordering::SeqCst);
     FREED.store(0, Ordering::SeqCst);
     DIRTY.store(0, Ordering::SeqCst);
-    drop(WitnessOf::<Bn254>::from_bytes(good.clone()).unwrap());
+    drop(Witness::<Bn254>::from_bytes(good.clone()).unwrap());
     SIZE.store(0, Ordering::SeqCst);
     let (n, dirty) = (FREED.load(Ordering::SeqCst), DIRTY.load(Ordering::SeqCst));
     assert!(

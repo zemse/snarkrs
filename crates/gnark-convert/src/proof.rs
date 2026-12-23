@@ -22,7 +22,7 @@
 
 use crate::ConvertError;
 use snarkrs_field::*;
-use snarkrs_formats::VerifyingKeyOf;
+use snarkrs_formats::VerifyingKey;
 use snarkrs_gnark::proof::proof_bytes;
 use snarkrs_gnark::{
     compressed_g1, compressed_g2, raw_g1, raw_g2, GnarkCurve, GnarkVerifyingKeyOf,
@@ -90,7 +90,7 @@ pub fn gnark_vk<C: GnarkCurve>(vk: &GnarkVerifyingKeyOf<C>, compressed: bool) ->
 /// A snarkjs verifying key as gnark's, `beta_g1` and `delta_g1` from the zkey's header when
 /// the caller has it and the point at infinity when not. See the module docs.
 pub fn gnark_vk_from_snarkjs<C: GnarkCurve>(
-    vk: &VerifyingKeyOf<C>,
+    vk: &VerifyingKey<C>,
     beta_g1: Option<C::G1Affine>,
     delta_g1: Option<C::G1Affine>,
 ) -> GnarkVerifyingKeyOf<C> {

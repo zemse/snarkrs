@@ -53,7 +53,7 @@ fn proof(c: &dyn PreparedCircuit, w: &[Fr], r: Fr, s: Fr) -> snarkrs_groth16::Pr
 }
 
 fn tiny_guards(b: &dyn Backend, c: &dyn PreparedCircuit, dir: &Path, w: &[Fr]) {
-    let load = || ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+    let load = || ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
     type Mutation = fn(&mut ProvingKey);
     let queries: [(&str, Mutation); 2] = [
         ("a_query", |k| {
@@ -157,7 +157,7 @@ fn tiny_guards(b: &dyn Backend, c: &dyn PreparedCircuit, dir: &Path, w: &[Fr]) {
         .unwrap()
         .prepare(load())
         .unwrap();
-    let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+    let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
     assert_eq!(c.n_public(), cpu.n_public());
     let references = [(2u64, 3u64, 5u64), (7, 11, 13)].map(|(a, b, d)| {
         let w = [1, a * b * d, a, b, d, a * b].map(Fr::from);
@@ -248,9 +248,9 @@ fn required_backend_conformance() {
     let mut completed = 0;
     for name in REQUIRED {
         let dir = root.join(name);
-        let load = || ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let load = || ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
+        let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
         let cpu = cpu_backend.prepare(load()).unwrap();
         let c = b.prepare(load()).unwrap();
         assert_eq!(c.backend_name(), s.backend);

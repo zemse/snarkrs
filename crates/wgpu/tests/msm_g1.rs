@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ark_std::{rand::Rng, test_rng, UniformRand};
-use snarkrs_field::{CurveGroup, Fr, G1Affine, G1Projective, One, Zero};
+use snarkrs_field::{Bn254, CurveGroup, Fr, G1Affine, G1Projective, One, Zero};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_gpu_layout::{PackedG1Affine, LIMBS};
 use snarkrs_msm::{CpuMsm, MsmBackend};
@@ -689,8 +689,10 @@ fn real_witnesses_from_the_artifacts_match_the_cpu_pippenger() {
     let mut saw_mostly_general = None::<String>;
     let mut saw_mostly_bits = None::<String>;
     for (name, dir) in found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-        let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+            .expect("wtns")
+            .0;
         assert_eq!(pk.a_query.len(), pk.n_vars);
         assert!(w.len() >= pk.n_vars);
         let w = &w[..pk.n_vars];

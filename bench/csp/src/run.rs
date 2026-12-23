@@ -109,7 +109,7 @@ fn proof_iteration(
             // generation: it is our deserialiser, not the generator's, and upstream pays
             // the same cost in `parse_bigints_to_witness` after the thread join.
             let t = Instant::now();
-            let witness = Witness::from_bytes(wtns)
+            let witness = Witness::<Bn254>::from_bytes(wtns)
                 .with_context(|| format!("{}: parsing generated witness", variant.name()))?
                 .0;
             let public = public_of(&witness, circuit.n_public())?;

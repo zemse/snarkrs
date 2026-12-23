@@ -164,7 +164,7 @@ mod tests {
 
     use super::*;
     use ark_std::rand::{rngs::StdRng, SeedableRng};
-    use snarkrs_field::{Fr, G1Projective, PrimeGroup};
+    use snarkrs_field::{Bn254, Fr, G1Projective, PrimeGroup};
     use snarkrs_formats::{wtns::Witness, ProvingKey};
     use snarkrs_groth16::{cpu::CpuBackend, Backend, HPoly, MsmOutputs, Proof};
     use std::path::{Path, PathBuf};
@@ -285,7 +285,7 @@ mod tests {
     }
 
     fn cpu(dir: &Path) -> Box<dyn PreparedCircuit> {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         CpuBackend::new().prepare(pk).unwrap()
     }
 
@@ -340,11 +340,11 @@ mod tests {
         let Some(dir) = tiny("replacement_must_be_cpu_and_bind_the_original_statement") else {
             return;
         };
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         for case in 0..17 {
             let circuit = faulty(&dir, "faulty", 2);
             let mut replacement = faulty(&dir, "cpu", 0);
-            let mut key = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+            let mut key = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
             match case {
                 0 => replacement.backend = "another-gpu",
                 1 => replacement.dimensions = Some((key.n_vars + 1, key.n_public, key.domain_size)),
@@ -397,7 +397,7 @@ mod tests {
         else {
             return;
         };
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         for case in 0..3 {
             let circuit = faulty(&dir, "faulty", 2);
             let mut steps = Vec::new();
@@ -447,7 +447,7 @@ mod tests {
         let Some(dir) = tiny("one_fault_is_absorbed_by_the_retry_and_two_by_the_cpu") else {
             return;
         };
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let backend = "faulty";
 
         let cases: [(Fault, fn() -> Cause); 2] = [
@@ -496,7 +496,7 @@ mod tests {
         let Some(dir) = tiny("a_sticky_fault_goes_straight_to_the_cpu") else {
             return;
         };
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let (out, steps, built) = run(Fault::Sticky, 2, &w, &dir);
         assert!(out.is_ok());
         assert!(built);
@@ -520,7 +520,7 @@ mod tests {
         else {
             return;
         };
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let refused = || {
             Cause::DeviceMemory(
                 "backend faulty: not enough device memory: an MSM batch needs 10 bytes and 9 \
@@ -566,7 +566,7 @@ mod tests {
         let Some(dir) = tiny("a_deterministic_error_is_not_retried") else {
             return;
         };
-        let mut w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let mut w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let (out, steps, built) = run(Fault::Key, 1, &w, &dir);
         let e = out.unwrap_err();
         assert!(e.to_string().contains("h_query has 3 bases"), "{e}");
@@ -600,7 +600,7 @@ mod tests {
         else {
             return;
         };
-        let mut w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let mut w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let last = w.len() - 1;
         w[last] += Fr::from(1u64);
         let (out, steps, _) = run(Fault::Wrong, 0, &w, &dir);

@@ -17,7 +17,7 @@ mod probe {
     use std::path::Path;
     use std::time::Instant;
 
-    use snarkrs_field::{Field, Fr, One, Zero};
+    use snarkrs_field::{Bn254, Field, Fr, One, Zero};
     use snarkrs_formats::wtns::Witness;
     use snarkrs_groth16::{PreparedCircuit, StageTimings};
     use snarkrs_metal::{MetalBackend, MetalCircuit};
@@ -90,8 +90,11 @@ mod probe {
         for dir in dirs {
             let dir = Path::new(&dir);
             let circuits = ["0", "1", "2"].map(|group| load(&backend, dir, group));
-            let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
-            let pk = snarkrs_formats::ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+            let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
+            let pk = snarkrs_formats::ProvingKey::<snarkrs_field::Bn254>::load(
+                &dir.join("circuit.zkey"),
+            )
+            .unwrap();
             println!(
                 "{} (domain 2^{}, {} wires)",
                 dir.file_name().unwrap().to_string_lossy(),

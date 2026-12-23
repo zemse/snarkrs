@@ -16,8 +16,8 @@ use common::*;
 use snarkrs_ceremony::CeremonyCurve;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{CurveGroup, Field};
-use snarkrs_formats::wtns::WitnessOf;
-use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
+use snarkrs_formats::wtns::Witness;
+use snarkrs_formats::{ProvingKey, VerifyingKey};
 use snarkrs_gnark::proof::write_public;
 use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
 use snarkrs_gnark_convert::proof::{gnark_proof, gnark_vk};
@@ -30,7 +30,7 @@ use snarkrs_metal::bls12_381::BlsMetalBackend;
 
 type Pk = GnarkProvingKeyOf<Bls12_381>;
 type Vk = GnarkVerifyingKeyOf<Bls12_381>;
-type Zkey = ProvingKeyOf<Bls12_381>;
+type Zkey = ProvingKey<Bls12_381>;
 type Circuit = Box<dyn PreparedCircuit<Bls12_381>>;
 
 fn rows(
@@ -176,7 +176,7 @@ fn bls_circom_zkeys_prove_on_metals_gnark_path() {
             continue;
         };
         let zkey = || Zkey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
-        let w = WitnessOf::<Bls12_381>::load(&dir.join("circuit.wtns"))
+        let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns"))
             .unwrap()
             .0;
 
@@ -219,7 +219,7 @@ fn bls_circom_zkeys_prove_on_metals_gnark_path() {
         let mut rng = StdRng::seed_from_u64(13);
         let proof =
             snarkrs_gnark::prove(&*gpu, &witness, &mut rng, &mut StageTimings::default()).unwrap();
-        let vkey = VerifyingKeyOf::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
+        let vkey = VerifyingKey::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
         let public = snarkrs_groth16::json::public_from_str::<Fr>(
             &std::fs::read_to_string(dir.join("public.json")).unwrap(),
         )

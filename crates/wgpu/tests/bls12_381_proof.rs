@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ark_std::rand::{rngs::StdRng, SeedableRng};
-use snarkrs_field::bls12_381::Fr;
-use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
+use snarkrs_field::bls12_381::{Bls12_381, Fr};
+use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
 use snarkrs_wgpu::bls12_381::BlsWgpuProver;
@@ -47,9 +47,9 @@ fn artifacts(test: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn load(dir: &Path) -> (ProvingKey, Witness) {
-    let pk = ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
-    let w = Witness::load(&dir.join("circuit.wtns")).unwrap();
+fn load(dir: &Path) -> (ProvingKey<Bls12_381>, Witness<Bls12_381>) {
+    let pk = ProvingKey::<Bls12_381>::load_unchecked(&dir.join("circuit.zkey")).unwrap();
+    let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns")).unwrap();
     (pk, w)
 }
 
@@ -178,7 +178,7 @@ fn proofs_verify_here_and_in_snarkjs() {
         }
         let (pk, w) = load(&dir);
         let circuit = gpu.prepare(pk).unwrap();
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let vk = VerifyingKey::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
         let mut t = StageTimings::default();
         let start = std::time::Instant::now();
         let proof = prove::prove(circuit.as_ref(), &w, &mut rng, &mut t).unwrap();

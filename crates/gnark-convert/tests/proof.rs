@@ -40,7 +40,7 @@ fn a_snarkjs_vk_survives_gnarks_form() {
             continue;
         };
         let text = std::fs::read_to_string(dir.join("vkey.json")).unwrap();
-        let vk = VerifyingKey::from_json_str(&text).unwrap();
+        let vk = VerifyingKey::<Bn254>::from_json_str(&text).unwrap();
         let gnark = gnark_vk_from_snarkjs(&vk, None, None);
         assert_eq!(snarkjs_vk(&gnark), text, "{name}");
     }
@@ -54,11 +54,11 @@ fn a_snarkjs_proof_passes_gnark_verify() {
             continue;
         };
         let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
-        let vk = VerifyingKey::from_json_str(&read("vkey.json")).unwrap();
+        let vk = VerifyingKey::<Bn254>::from_json_str(&read("vkey.json")).unwrap();
         let proof = proof_from_str::<Bn254>(&read("proof.json")).unwrap();
         let public = public_from_str::<Fr>(&read("public.json")).unwrap();
         verify(&vk, &public, &proof).unwrap();
-        let zkey = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+        let zkey = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
 
         let out = scratch(&format!("to-gnark-{name}"));
         let write = |f: &str, b: &[u8]| {
@@ -113,7 +113,7 @@ fn a_gnark_proof_passes_snarkjs_verify() {
     let (proof_json, public_json) = (proof_to_string(&proof), public_to_string(&public));
     // snarkrs' snarkjs path, from the JSON alone.
     verify(
-        &VerifyingKey::from_json_str(&vk_json).unwrap(),
+        &VerifyingKey::<Bn254>::from_json_str(&vk_json).unwrap(),
         &public_from_str::<Fr>(&public_json).unwrap(),
         &proof_from_str::<Bn254>(&proof_json).unwrap(),
     )

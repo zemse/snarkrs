@@ -32,8 +32,7 @@ mod trace {
     use ark_std::rand::{rngs::StdRng, SeedableRng};
     use snarkrs_field::bls12_381::{Bls12_381, Fr};
     use snarkrs_field::{BigInteger, One, PrimeField, Zero};
-    use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
-    use snarkrs_formats::{Matrix, ProvingKeyOf};
+    use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey, VerifyingKey};
     use snarkrs_groth16::bls_cpu::BlsCpuBackend;
     use snarkrs_groth16::{prove, verify, Backend, PreparedCircuit, StageTimings};
     use snarkrs_metal::bls12_381::msm::Plan;
@@ -177,7 +176,7 @@ mod trace {
         }
     }
 
-    fn counts(pk: &ProvingKeyOf<Bls12_381>, w: &[Fr], h: &[Fr]) {
+    fn counts(pk: &ProvingKey<Bls12_381>, w: &[Fr], h: &[Fr]) {
         let (nv, n_pub, n) = (pk.n_vars, pk.n_public, pk.domain_size);
         let log = n.trailing_zeros();
         println!("trace: n_vars {nv}, n_public {n_pub}, domain 2^{log} = {n}");
@@ -472,9 +471,11 @@ mod trace {
     }
 
     fn child(dir: &Path) {
-        let pk = ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let pk = ProvingKey::<Bls12_381>::load_unchecked(&dir.join("circuit.zkey")).unwrap();
+        let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns"))
+            .unwrap()
+            .0;
+        let vk = VerifyingKey::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
         let circuit = BlsMetalBackend::new().unwrap().prepare_circuit(pk).unwrap();
         let public = w[1..=circuit.n_public()].to_vec();
         let mut rng = StdRng::seed_from_u64(7);
@@ -611,8 +612,10 @@ mod trace {
             return child(&dir);
         }
         if mode == "counts" || mode == "both" {
-            let pk = || ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
-            let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+            let pk = || ProvingKey::<Bls12_381>::load_unchecked(&dir.join("circuit.zkey")).unwrap();
+            let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns"))
+                .unwrap()
+                .0;
             // H from the CPU backend: the scalars the device's H plan sorts.
             let circuit = BlsCpuBackend::new().prepare(pk()).unwrap();
             let mut t = StageTimings::default();

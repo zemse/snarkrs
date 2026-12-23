@@ -53,7 +53,7 @@ struct Seen {
 
 fn read(r1cs: &Path, path: &Path) -> Seen {
     Seen {
-        prove: snarkrs_formats::wtns::Witness::load(path)
+        prove: snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(path)
             .map(|w| w.0.len())
             .map_err(|e| e.to_string()),
         export: {
@@ -77,7 +77,8 @@ fn each_reader_keeps_its_acceptance() {
         return;
     }
     let r1cs = dir.join("circuit.r1cs");
-    let w = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns")).unwrap();
+    let w = snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&dir.join("circuit.wtns"))
+        .unwrap();
     let values: Vec<Vec<u8>> =
         w.0.iter()
             .map(|x| {
@@ -131,7 +132,7 @@ fn each_reader_keeps_its_acceptance() {
         s.check.unwrap_err(),
         "Curve of the witness does not match the curve of the proving key"
     );
-    assert!(snarkrs_formats::wtns::WitnessOf::<Bls12_381>::load(&tmp.join("bls.wtns")).is_ok());
+    assert!(snarkrs_formats::wtns::Witness::<Bls12_381>::load(&tmp.join("bls.wtns")).is_ok());
 
     // A count one past the values: every reader refuses section 2's length.
     let mut short = wtns(32, &r, 0, &values);

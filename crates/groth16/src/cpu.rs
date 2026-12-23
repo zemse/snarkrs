@@ -18,7 +18,7 @@ use crate::{
 use rayon::prelude::*;
 use snarkrs_field::raw::{RawField, RawFr};
 use snarkrs_field::*;
-use snarkrs_formats::{HBasis, Matrix, ProvingKey, ProvingKeyOf};
+use snarkrs_formats::{HBasis, Matrix, ProvingKey};
 use snarkrs_msm::{
     CpuMsm, Groups, MsmBackend, PackedG1, PackedG2, ShiftedBases, ShiftedG1, ShiftedG2,
 };
@@ -91,7 +91,7 @@ impl<C: CpuCurve> Backend<C> for CpuBackendOf<C> {
     fn name(&self) -> &'static str {
         C::NAME
     }
-    fn prepare(&self, pk: ProvingKeyOf<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError> {
+    fn prepare(&self, pk: ProvingKey<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError> {
         let mut circuit = CpuCircuitOf::new(pk)?;
         circuit.work = self.work;
         let fallback = if self.shifted {
@@ -150,7 +150,7 @@ pub(crate) mod strategy {
         /// `shift`: `pk`'s query vectors move into the bases, and a query of the wrong
         /// length may be refused here.
         fn prepare(
-            pk: &mut ProvingKeyOf<Self>,
+            pk: &mut ProvingKey<Self>,
             domain: &Domain<Self>,
             shift: Self::ScalarField,
         ) -> Result<(Self::Ntt, Self::Bases), ProveError>;
@@ -213,7 +213,7 @@ use strategy::{CosetTransform, Strategy};
 /// `l_query` move into the bases, so [`PreparedCircuit::key`] returns them empty (on
 /// BLS12-381 every query, dropped once copied into the GLV layout).
 pub struct CpuCircuitOf<C: CpuCurve> {
-    pub(crate) pk: ProvingKeyOf<C>,
+    pub(crate) pk: ProvingKey<C>,
     pub(crate) domain: Domain<C>,
     /// One instance for the life of the circuit: rebuilding the tables would cost more
     /// than the transforms.
@@ -334,7 +334,7 @@ impl<C: CpuCurve> CpuCircuitOf<C> {
     /// testing one stage in isolation needs the CPU circuit as a concrete type, and
     /// `Backend::prepare` hands back a `Box<dyn PreparedCircuit>` that has no stage 0 on it.
     /// A prover still goes through `prepare`.
-    pub fn new(mut pk: ProvingKeyOf<C>) -> Result<Self, ProveError> {
+    pub fn new(mut pk: ProvingKey<C>) -> Result<Self, ProveError> {
         let bad = |reason: String| ProveError::Backend {
             backend: C::NAME,
             reason,
@@ -648,7 +648,7 @@ impl<C: CpuCurve> PreparedCircuit<C> for CpuCircuitOf<C> {
     fn domain_size(&self) -> usize {
         self.domain.size()
     }
-    fn key(&self) -> &ProvingKeyOf<C> {
+    fn key(&self) -> &ProvingKey<C> {
         &self.pk
     }
 
@@ -1510,7 +1510,7 @@ mod tests {
             resources::skip("CPU circuit tests: missing bench/artifacts/tiny_mul/circuit.zkey");
             return None;
         }
-        Some(ProvingKey::load(&path).unwrap())
+        Some(ProvingKey::<Bn254>::load(&path).unwrap())
     }
 
     #[test]
@@ -1639,10 +1639,12 @@ mod tests {
             resources::skip("shifted_bases_give_the_same_msms: missing js_2x2_d32");
             return;
         }
-        let load = || CpuCircuit::new(ProvingKey::load(&dir.join("circuit.zkey")).unwrap());
-        let witness = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
-            .unwrap()
-            .0;
+        let load =
+            || CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap());
+        let witness =
+            snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&dir.join("circuit.wtns"))
+                .unwrap()
+                .0;
         let plain = load().unwrap();
         let mut shifted = load().unwrap();
         let none = Shifted::build(&shifted, MemPolicy::Limit(1 << 10));
@@ -1719,10 +1721,12 @@ mod tests {
             resources::skip("a_real_witness_groups_and_proves_the_same: missing js_2x2_d32");
             return;
         }
-        let load = || CpuCircuit::new(ProvingKey::load(&dir.join("circuit.zkey")).unwrap());
-        let witness = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
-            .unwrap()
-            .0;
+        let load =
+            || CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap());
+        let witness =
+            snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&dir.join("circuit.wtns"))
+                .unwrap()
+                .0;
         let mut plain = load().unwrap();
         plain.group = Some(false);
         let mut grouped = load().unwrap();
@@ -1761,10 +1765,12 @@ mod tests {
                 resources::skip(format!("trace_equals_ark_cpu: missing {name}"));
                 continue;
             }
-            let load = || ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-            let witness = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
-                .unwrap()
-                .0;
+            let load = || ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+            let witness = snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(
+                &dir.join("circuit.wtns"),
+            )
+            .unwrap()
+            .0;
             let ark = crate::ark_cpu::ArkCpuBackend::<Bn254>::new()
                 .prepare(load())
                 .unwrap();
@@ -1816,7 +1822,7 @@ mod tests {
             return;
         }
         let mut circuit =
-            CpuCircuit::new(ProvingKey::load(&dir.join("circuit.zkey")).unwrap()).unwrap();
+            CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap()).unwrap();
         let built = |p: &Packed| {
             [
                 p.hl.is_some(),
@@ -1836,9 +1842,10 @@ mod tests {
             let want = if ifma { want } else { [false; 4] };
             assert_eq!(built(&Packed::build(&circuit, policy)), want, "{policy:?}");
         }
-        let witness = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
-            .unwrap()
-            .0;
+        let witness =
+            snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&dir.join("circuit.wtns"))
+                .unwrap()
+                .0;
         let mut t = StageTimings::default();
         circuit.bases.packed = Packed::build(&circuit, MemPolicy::Limit(usize::MAX));
         let want = circuit.h_and_msms(&witness, &mut t).unwrap();

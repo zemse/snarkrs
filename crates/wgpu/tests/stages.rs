@@ -36,7 +36,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use snarkrs_field::{AffineRepr as _, Fr, G1Affine, G2Affine, Zero as _};
+use snarkrs_field::{AffineRepr as _, Bn254, Fr, G1Affine, G2Affine, Zero as _};
 use snarkrs_formats::{wtns::Witness, Coefficients, HBasis, ProvingKey, VerifyingKey};
 use snarkrs_gpu_layout::testrng::SplitMix64;
 use snarkrs_gpu_layout::{PackedScalar, LIMBS};
@@ -240,8 +240,10 @@ fn compute_h_matches_the_cpu_backend_on_every_artifact() {
     );
 
     for (name, dir) in found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-        let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+            .expect("wtns")
+            .0;
         let domain_size = pk.domain_size;
         let n_vars = pk.n_vars;
 
@@ -287,7 +289,7 @@ fn compute_h_matches_the_cpu_backend_on_every_artifact() {
 /// Row lengths follow different patterns per matrix, including empty rows and singletons,
 /// and values and signals come from one stream so no value in A appears in B. A swap of the
 /// two matrices has to change the answer.
-fn synthetic_coeffs(rng: &mut SplitMix64, n_rows: usize, n_vars: usize) -> Coefficients {
+fn synthetic_coeffs(rng: &mut SplitMix64, n_rows: usize, n_vars: usize) -> Coefficients<Fr> {
     let mut row_ptr = [
         Vec::with_capacity(n_rows + 1),
         Vec::with_capacity(n_rows + 1),
@@ -316,7 +318,7 @@ fn synthetic_coeffs(rng: &mut SplitMix64, n_rows: usize, n_vars: usize) -> Coeff
             row_ptr[m].push(signal[m].len() as u32);
         }
     }
-    Coefficients::from_values(row_ptr, signal, value)
+    Coefficients::<Fr>::from_values(row_ptr, signal, value)
 }
 
 /// A proving key carrying only what stages 0 to 4 read.

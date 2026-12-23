@@ -8,7 +8,7 @@ use web_time::Instant;
 use crate::ct::{invert_norms, mul_sum, Pt};
 use crate::{Groth16Curve, MsmOutputsOf, PreparedCircuit, ProofOf, ProveError, StageTimings};
 use snarkrs_field::*;
-use snarkrs_formats::{Blinding, ProvingKeyOf};
+use snarkrs_formats::{Blinding, ProvingKey};
 
 /// Full proof: stages 0-11, then a check of the result. `rng` supplies the
 /// zero-knowledge blinders `r` and `s`.
@@ -290,7 +290,7 @@ fn check_witness_shape<C: Curve>(
 /// why a rayon worker is the wrong place for the blocking half.
 #[cfg(not(target_family = "wasm"))]
 fn spawn_terms<'a, C: Groth16Curve, T: Send>(
-    pk: &ProvingKeyOf<C>,
+    pk: &ProvingKey<C>,
     b: &'a Blinders<C::ScalarField>,
     stages: impl FnOnce() -> T,
 ) -> (T, BlinderTerms<'a, C>) {
@@ -311,7 +311,7 @@ fn spawn_terms<'a, C: Groth16Curve, T: Send>(
 /// drives the stages itself and calls [`assemble`].
 #[cfg(target_family = "wasm")]
 fn spawn_terms<'a, C: Groth16Curve, T>(
-    pk: &ProvingKeyOf<C>,
+    pk: &ProvingKey<C>,
     b: &'a Blinders<C::ScalarField>,
     stages: impl FnOnce() -> T,
 ) -> (T, BlinderTerms<'a, C>) {
@@ -336,7 +336,7 @@ struct BlinderTerms<'a, C: Groth16Curve> {
 impl<'a, C: Groth16Curve> BlinderTerms<'a, C> {
     /// The products go through the constant-time ladder of [`crate::ct`]: `r` alone
     /// unblinds `A` and `s` alone `B`, against the public key.
-    fn new(pk: &ProvingKeyOf<C>, b: &'a Blinders<C::ScalarField>) -> Self {
+    fn new(pk: &ProvingKey<C>, b: &'a Blinders<C::ScalarField>) -> Self {
         stage!("s11 blind terms (3 scalar multiplications)", {
             let _dit = snarkrs_msm::glv::secret::Dit::on();
             let mut rs = C::fr_mul_secret(&b.r, &b.s);
@@ -373,7 +373,7 @@ impl<C: Groth16Curve> Drop for BlinderTerms<'_, C> {
 /// the other, and the one term that invites it is `s * pi_a`: that is the *blinded* A, not
 /// the raw MSM.
 pub fn assemble<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
-    pk: &ProvingKeyOf<C>,
+    pk: &ProvingKey<C>,
     m: &MsmOutputsOf<C>,
     rng: &mut R,
     timings: &mut StageTimings,
@@ -386,7 +386,7 @@ pub fn assemble<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::Cryp
 /// [`assemble`] with [`crate::trace::blinders_of`], for a trace: the proof it returns is one
 /// nobody may publish, for the reasons [`prove_trace`] gives.
 pub fn assemble_trace<C: Groth16Curve>(
-    pk: &ProvingKeyOf<C>,
+    pk: &ProvingKey<C>,
     m: &MsmOutputsOf<C>,
     timings: &mut StageTimings,
 ) -> ProofOf<C> {
@@ -395,7 +395,7 @@ pub fn assemble_trace<C: Groth16Curve>(
 }
 
 fn assemble_with<C: Groth16Curve>(
-    pk: &ProvingKeyOf<C>,
+    pk: &ProvingKey<C>,
     m: &MsmOutputsOf<C>,
     b: &Blinders<C::ScalarField>,
     timings: &mut StageTimings,
@@ -410,7 +410,7 @@ fn assemble_with<C: Groth16Curve>(
 /// and [`prove_blinded`] differ only in when [`BlinderTerms`] gets computed, never in
 /// what is combined.
 fn assemble_from_terms<C: Groth16Curve>(
-    pk: &ProvingKeyOf<C>,
+    pk: &ProvingKey<C>,
     m: &MsmOutputsOf<C>,
     terms: &BlinderTerms<'_, C>,
     timings: &mut StageTimings,
@@ -470,7 +470,7 @@ mod tests {
     use crate::verify::{aggregate_public, verify, VerifyError};
     use crate::{Backend, Proof};
     use ark_std::rand::{rngs::StdRng, SeedableRng};
-    use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey, VerifyingKeyOf};
+    use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
     use std::path::{Path, PathBuf};
 
     struct Artifact {
@@ -562,9 +562,9 @@ mod tests {
         crate::json::proof_from_str::<Bn254>(&text).unwrap()
     }
 
-    fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit>, Witness) {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap();
+    fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit>, Witness<Bn254>) {
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap();
         let circuit = CpuBackend::new().prepare(pk).unwrap();
         (circuit, witness)
     }
@@ -606,7 +606,7 @@ mod tests {
                 return;
             }
             checked.set(checked.get() + 1);
-            let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+            let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             let public = public_inputs(&a.dir);
             verify(&vk, &public, &reference_proof(&a.dir)).unwrap();
         });
@@ -620,7 +620,7 @@ mod tests {
     fn end_to_end_our_proof_verifies() {
         for_each_artifact("end_to_end_our_proof_verifies", |a| {
             let (circuit, witness) = prepared(&a.dir);
-            let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+            let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             let public = public_inputs(&a.dir);
 
             let mut t = StageTimings::default();
@@ -639,7 +639,7 @@ mod tests {
     fn one_prepared_circuit_proves_concurrently() {
         for_each_artifact("one_prepared_circuit_proves_concurrently", |a| {
             let (circuit, witness) = prepared(&a.dir);
-            let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+            let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             let public = public_inputs(&a.dir);
             let circuit = circuit.as_ref();
             let (witness, vk, public) = (&witness, &vk, &public);
@@ -679,7 +679,7 @@ mod tests {
     fn verifier_rejects_a_flipped_public_input() {
         for_each_artifact("verifier_rejects_a_flipped_public_input", |a| {
             let (circuit, witness) = prepared(&a.dir);
-            let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+            let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             let mut t = StageTimings::default();
             let mut rng = StdRng::from_seed([9u8; 32]);
             let proof = prove(circuit.as_ref(), &witness, &mut rng, &mut t).unwrap();
@@ -704,7 +704,7 @@ mod tests {
     fn verifier_rejects_a_negated_a() {
         for_each_artifact("verifier_rejects_a_negated_a", |a| {
             let (circuit, witness) = prepared(&a.dir);
-            let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+            let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             let public = public_inputs(&a.dir);
             let mut t = StageTimings::default();
             let mut rng = StdRng::from_seed([11u8; 32]);
@@ -720,10 +720,10 @@ mod tests {
     }
 
     /// A key with random `alpha`, `beta` and `delta` and nothing else: all stage 11 reads.
-    fn blinding_key<C: Groth16Curve>(rng: &mut StdRng) -> ProvingKeyOf<C> {
+    fn blinding_key<C: Groth16Curve>(rng: &mut StdRng) -> ProvingKey<C> {
         let g1 = |rng: &mut StdRng| (C::G1::generator() * C::ScalarField::rand(rng)).into_affine();
         let g2 = |rng: &mut StdRng| (C::G2::generator() * C::ScalarField::rand(rng)).into_affine();
-        ProvingKeyOf::<C> {
+        ProvingKey::<C> {
             n_vars: 0,
             n_public: 0,
             domain_size: 0,
@@ -738,13 +738,13 @@ mod tests {
             l_query: Vec::new(),
             h_query: Vec::new(),
             h_basis: snarkrs_formats::HBasis::SnarkjsOddCoset,
-            coeffs: snarkrs_formats::CoefficientsOf {
+            coeffs: snarkrs_formats::Coefficients {
                 row_ptr: [Vec::new(), Vec::new()],
                 signal: [Vec::new(), Vec::new()],
                 value_id: [Vec::new(), Vec::new()],
                 values: Vec::new(),
             },
-            vk: VerifyingKeyOf::<C> {
+            vk: VerifyingKey::<C> {
                 alpha_g1: C::G1Affine::identity(),
                 beta_g2: C::G2Affine::identity(),
                 gamma_g2: C::G2Affine::identity(),
@@ -974,7 +974,7 @@ mod tests {
             let p2 = prove_with_blinders(circuit.as_ref(), &witness, r, s, &mut t).unwrap();
             assert_eq!(p1, p2);
 
-            let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+            let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             verify(&vk, &public_inputs(&a.dir), &p1).unwrap();
         });
     }
@@ -1005,7 +1005,7 @@ mod tests {
 
             let (r, s) = crate::trace::blinders_of::<Fr>();
             let proof = prove_with_blinders(circuit.as_ref(), &witness, r, s, &mut t).unwrap();
-            let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+            let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             verify(&vk, &public_inputs(&a.dir), &proof).unwrap();
         });
     }
@@ -1067,7 +1067,7 @@ mod tests {
     fn distinct_blinders_give_distinct_proofs_that_both_verify() {
         for_each_artifact("distinct_blinders_give_distinct_proofs", |a| {
             let (circuit, witness) = prepared(&a.dir);
-            let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+            let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             let public = public_inputs(&a.dir);
 
             let mut t = StageTimings::default();
@@ -1092,7 +1092,7 @@ mod tests {
     fn zero_blinders_still_verify() {
         for_each_artifact("zero_blinders_still_verify", |a| {
             let (circuit, witness) = prepared(&a.dir);
-            let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+            let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             let mut t = StageTimings::default();
             let proof =
                 prove_with_blinders(circuit.as_ref(), &witness, Fr::zero(), Fr::zero(), &mut t)
@@ -1107,8 +1107,10 @@ mod tests {
     #[test]
     fn h_has_one_nonzero_scalar_per_h_query_base() {
         for_each_artifact("h_has_one_nonzero_scalar_per_h_query_base", |a| {
-            let pk = ProvingKey::load(&a.dir.join("circuit.zkey")).unwrap();
-            let witness = Witness::load(&a.dir.join("circuit.wtns")).unwrap().0;
+            let pk = ProvingKey::<Bn254>::load(&a.dir.join("circuit.zkey")).unwrap();
+            let witness = Witness::<Bn254>::load(&a.dir.join("circuit.wtns"))
+                .unwrap()
+                .0;
             let circuit = crate::cpu::CpuCircuit::new(pk).unwrap();
             let mut t = StageTimings::default();
             let h = circuit.compute_h(&witness, &mut t).unwrap();
@@ -1136,7 +1138,7 @@ mod tests {
     #[test]
     fn aggregate_public_is_the_ic_combination() {
         for_each_artifact("aggregate_public_is_the_ic_combination", |a| {
-            let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+            let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             let public = public_inputs(&a.dir);
             let got = aggregate_public(&vk, &public).unwrap();
 
@@ -1165,8 +1167,8 @@ mod tests {
             resources::skip("shifted_l_query: missing bench/artifacts/js_1x1_d8/circuit.zkey");
             return;
         }
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
-        let n_public = ProvingKey::load(&dir.join("circuit.zkey"))
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
+        let n_public = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey"))
             .unwrap()
             .n_public;
         // L covers the private wires, which start after the constant and the public inputs.
@@ -1181,13 +1183,13 @@ mod tests {
         let e = G1Projective::generator() * Fr::from(0x5eedu64);
 
         let hostile = |j: usize| {
-            let mut pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+            let mut pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
             let k = j - first_private;
             pk.l_query[k] = (pk.l_query[k] + e).into_affine();
             CpuBackend::new().prepare(pk).unwrap()
         };
         let honest = CpuBackend::new()
-            .prepare(ProvingKey::load(&dir.join("circuit.zkey")).unwrap())
+            .prepare(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
             .unwrap();
         let (r, s) = (Fr::from(3u64), Fr::from(5u64));
         let mut t = StageTimings::default();

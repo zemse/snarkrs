@@ -33,7 +33,7 @@ mod resources {
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use snarkrs_field::{Fr, One, PrimeField, Zero};
+use snarkrs_field::{Bn254, Fr, One, PrimeField, Zero};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::prove::{prove, prove_with_blinders};
@@ -90,16 +90,16 @@ fn small_variants() -> Vec<Variant> {
 
 struct Case {
     circuit: Box<dyn PreparedCircuit>,
-    witness: Witness,
-    vk: VerifyingKey,
+    witness: Witness<Bn254>,
+    vk: VerifyingKey<Bn254>,
     public: Vec<Fr>,
 }
 
 fn load(dir: &Path) -> Case {
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-    let witness = Witness::load(&dir.join("circuit.wtns")).unwrap();
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap();
     let circuit = CpuBackend::new().prepare(pk).unwrap();
-    let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+    let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
     let public: Vec<Fr> = serde_json::from_str::<Vec<String>>(
         &std::fs::read_to_string(dir.join("public.json")).unwrap(),
     )

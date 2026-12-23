@@ -60,9 +60,6 @@ impl SectionWrite for Vec<u8> {
     }
 }
 
-/// zkey section 2, the groth16 header, on BN254.
-pub type Groth16Header = Header<Bn254>;
-
 /// zkey section 2, the groth16 header.
 ///
 /// Point order is `alpha1, beta1, beta2, gamma2, delta1, delta2`. The comment block at

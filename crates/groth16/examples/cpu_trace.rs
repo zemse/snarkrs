@@ -4,7 +4,7 @@
 use std::{env, error::Error, mem::size_of, path::PathBuf};
 
 use serde_json::{json, Value};
-use snarkrs_field::{AffineRepr, Fr, G1Affine, G2Affine, One, PrimeField, Zero};
+use snarkrs_field::{AffineRepr, Bn254, Fr, G1Affine, G2Affine, One, PrimeField, Zero};
 use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey};
 use snarkrs_msm::{window_size, Groups, RECODE_BITS};
 
@@ -121,8 +121,8 @@ fn trace(pk: &ProvingKey, witness: &[Fr]) -> Result<Value, Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let dir = PathBuf::from(env::var("PROBE_FIXTURE")?);
-    let pk = ProvingKey::load(&dir.join("circuit.zkey"))?;
-    let witness = Witness::load(&dir.join("circuit.wtns"))?.0;
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey"))?;
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))?.0;
     let checksum = witness
         .iter()
         .flat_map(|w| w.into_bigint().0)

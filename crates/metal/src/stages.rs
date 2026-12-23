@@ -617,7 +617,7 @@ impl HResident {
                     core::slice::from_raw_parts(c.signal.contents().cast::<u32>().as_ptr(), c.nnz),
                 )
             };
-            Coefficients::check_matrix(matrix, rp, sig, c.nnz, domain.size(), n_vars)
+            Coefficients::<Fr>::check_matrix(matrix, rp, sig, c.nnz, domain.size(), n_vars)
                 .map_err(|e| bad(e.to_string()))?;
         }
         // The loader wrote a value per nonzero; only the distinct ones stay resident.
@@ -1324,7 +1324,7 @@ mod tests {
             resources::skip(format_args!("no tiny_mul artifact at {}", path.display()));
             return None;
         }
-        Some(ProvingKey::load(&path).unwrap())
+        Some(ProvingKey::<Bn254>::load(&path).unwrap())
     }
 
     /// Scratch shares the dead NTT vectors with H's entries, and only four idle sets
@@ -1591,10 +1591,11 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../bench/artifacts")
             .join(&name);
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let own = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
-            .unwrap()
-            .0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let own =
+            snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&dir.join("circuit.wtns"))
+                .unwrap()
+                .0;
         let st = HStages::new().expect("Metal device");
         let res = st.prepare(&pk).unwrap();
         let n = res.domain.size();

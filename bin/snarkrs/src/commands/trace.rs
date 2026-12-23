@@ -7,7 +7,7 @@ use snarkrs_cli::curve::CliCurve;
 use snarkrs_cli::{publish, BackendKind, Key};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
-use snarkrs_formats::{probe, wtns::WitnessOf};
+use snarkrs_formats::{probe, wtns::Witness};
 use snarkrs_groth16::{prove::prove_trace, StageTimings};
 
 use super::curve_or_bn254;
@@ -47,7 +47,7 @@ fn run_trace<C: CliCurve>(
             Key::Prepared(circuit) => circuit,
             Key::Loaded(pk) => C::backend(backend, false)?.prepare(*pk)?,
         };
-    let w = WitnessOf::<C>::load(witness)
+    let w = Witness::<C>::load(witness)
         .with_context(|| format!("loading {}", witness.display()))?
         .0;
     let mut t = StageTimings::default();

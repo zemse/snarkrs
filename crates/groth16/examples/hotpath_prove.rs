@@ -41,8 +41,8 @@ fn main() {
     );
     let reps: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(10);
 
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("loading circuit.zkey");
-    let witness = Witness::load(&dir.join("circuit.wtns"))
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("loading circuit.zkey");
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
         .expect("loading circuit.wtns")
         .0;
     let circuit = CpuBackend::new().prepare(pk).expect("prepare");

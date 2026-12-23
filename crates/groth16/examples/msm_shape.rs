@@ -28,7 +28,7 @@
 
 use std::time::Instant;
 
-use snarkrs_field::{AffineRepr, Field, Fr, One, Zero};
+use snarkrs_field::{AffineRepr, Bn254, Field, Fr, One, Zero};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, Backend, StageTimings};
 use snarkrs_msm::{window_size, CpuMsm, Groups, MsmBackend};
@@ -161,8 +161,8 @@ fn main() {
 
     for dir in dirs {
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let (n_vars, n_public, domain) = (pk.n_vars, pk.n_public, pk.domain_size);
 
         // The prepared circuit keeps these two in one buffer and its key without them.

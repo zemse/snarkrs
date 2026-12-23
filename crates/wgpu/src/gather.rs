@@ -104,7 +104,7 @@ pub struct CsrHost {
 impl CsrHost {
     /// Concatenates and validates. `O(domain_size + nnz)`, paid once per key.
     pub fn build(
-        coeffs: &Coefficients,
+        coeffs: &Coefficients<Fr>,
         domain_size: usize,
         n_vars: usize,
     ) -> Result<Self, ProveError> {
@@ -414,7 +414,7 @@ impl CsrTables {
     /// Build and upload in one step, which is what `prepare` calls.
     pub fn from_coefficients(
         backend: &WgpuBackend,
-        coeffs: &Coefficients,
+        coeffs: &Coefficients<Fr>,
         domain_size: usize,
         n_vars: usize,
     ) -> Result<Self, ProveError> {
@@ -893,7 +893,7 @@ pub(crate) fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLay
 mod tests {
     use super::*;
 
-    fn coefficients() -> Coefficients {
+    fn coefficients() -> Coefficients<Fr> {
         Coefficients {
             row_ptr: [vec![0, 1, 1, 2, 2], vec![0, 1, 1, 2, 2]],
             signal: [vec![0, 1], vec![0, 1]],

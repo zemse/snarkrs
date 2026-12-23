@@ -89,9 +89,9 @@ fn main() {
         .build();
 
     let start = Snap::now();
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("loading circuit.zkey");
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("loading circuit.zkey");
     let after_zkey = Snap::now();
-    let witness = Witness::load(&dir.join("circuit.wtns"))
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
         .expect("loading circuit.wtns")
         .0;
     let after_wtns = Snap::now();

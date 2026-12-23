@@ -22,7 +22,7 @@ mod common;
 
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
-use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
+use snarkrs_formats::{ProvingKey, VerifyingKey};
 use snarkrs_gnark::proof::{read_proof, read_public, write_public};
 use snarkrs_gnark::GnarkVerifyingKeyOf;
 use snarkrs_gnark_convert::proof::*;
@@ -44,13 +44,13 @@ fn run<C: ConvertCurve>(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let paths: Vec<PathBuf> = args.iter().skip(1).map(PathBuf::from).collect();
     match (args.first().map(String::as_str), &paths[..]) {
         (Some("to-gnark"), [vk, proof, public, out, zkey @ ..]) if zkey.len() <= 1 => {
-            let vk = VerifyingKeyOf::<C>::from_json(vk)?;
+            let vk = VerifyingKey::<C>::from_json(vk)?;
             let proof = proof_from_str::<C>(&std::fs::read_to_string(proof)?)?;
             let public = public_from_str(&std::fs::read_to_string(public)?)?;
             verify(&vk, &public, &proof)?;
             let (beta, delta) = match zkey.first() {
                 Some(z) => {
-                    let z = ProvingKeyOf::<C>::load(z)?;
+                    let z = ProvingKey::<C>::load(z)?;
                     if z.vk.ic != vk.ic || z.vk.delta_g2 != vk.delta_g2 {
                         return Err("the zkey is not the verifying key's".into());
                     }

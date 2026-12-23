@@ -15,8 +15,8 @@
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::probe::zkey_curve;
-use snarkrs_formats::wtns::WitnessOf;
-use snarkrs_formats::ProvingKeyOf;
+use snarkrs_formats::wtns::Witness;
+use snarkrs_formats::ProvingKey;
 use snarkrs_gnark_convert::proof::gnark_vk;
 use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
 use snarkrs_gnark_convert::{gnark_rows, ConvertCurve};
@@ -44,7 +44,7 @@ fn run<C: ConvertCurve>(
     wtns: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
-    let zkey = ProvingKeyOf::<C>::load(zkey_path)?;
+    let zkey = ProvingKey::<C>::load(zkey_path)?;
     println!(
         "{} zkey loaded in {:.2} s: {} wires, domain {}",
         C::ID.display_name(),
@@ -55,7 +55,7 @@ fn run<C: ConvertCurve>(
     std::fs::create_dir_all(out)?;
 
     if let Some(wtns) = wtns {
-        let w = WitnessOf::<C>::load(wtns)?.to_vec();
+        let w = Witness::<C>::load(wtns)?.to_vec();
         // In gnark's row order, which on BLS12-381 is not the zkey's.
         let [a, b] = gnark_rows(&zkey, &w)?;
         let solution = SolutionOf { w, a, b };

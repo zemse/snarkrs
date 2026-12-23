@@ -29,6 +29,7 @@ mod resources {
 use std::path::Path;
 use std::sync::Arc;
 
+use snarkrs_field::Bn254;
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuCircuit;
 use snarkrs_groth16::prove::{assemble_trace, prove_with_blinders};
@@ -59,14 +60,14 @@ fn stages_0_to_4_retried_after_a_real_abort_are_exact() {
         ));
         return;
     }
-    let witness = Witness::load(&dir.join("circuit.wtns"))
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
         .expect("circuit.wtns")
         .0;
-    let vkey = VerifyingKey::from_json(&dir.join("vkey.json")).expect("vkey.json");
+    let vkey = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).expect("vkey.json");
     let (r, s) = snarkrs_groth16::trace::blinders_of::<snarkrs_field::Fr>();
 
     // The oracle: the CPU's H and the CPU's proof at the trace blinders.
-    let cpu = CpuCircuit::new(ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey"))
+    let cpu = CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey"))
         .expect("cpu circuit");
     let mut t = StageTimings::default();
     let cpu_h = cpu
@@ -89,7 +90,7 @@ fn stages_0_to_4_retried_after_a_real_abort_are_exact() {
 
     let (mut aborted, mut h_wrong, mut proof_wrong, mut proof_differs) = (0, 0, 0, 0);
     for i in 0..iters {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
         let circuit = prover.prepare(pk).expect("prepare");
         let mut t = StageTimings::default();
         let mut attempts = 0u64;

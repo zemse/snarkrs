@@ -14,7 +14,7 @@ mod resources {
 
 use std::path::{Path, PathBuf};
 
-use snarkrs_field::{CurveGroup, Fr};
+use snarkrs_field::{Bn254, CurveGroup, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::{
     cpu::CpuBackend, prove::prove_with_blinders, verify::verify, Backend, HPoly, PreparedCircuit,
@@ -77,11 +77,11 @@ fn every_stage_of_the_metal_backend_matches_the_cpu() {
     let mut h_total = 0usize;
     let mut pt_total = 0usize;
     for (name, dir) in &found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let cpu = CpuBackend::new().prepare(pk).unwrap();
 
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         let gpu = metal.prepare(pk).unwrap();
         assert_eq!(gpu.backend_name(), "metal");
 
@@ -151,7 +151,7 @@ fn every_stage_of_the_metal_backend_matches_the_cpu() {
             (pg.a, pg.b, pg.c),
             "{name}: proof differs"
         );
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
         let public = witness[1..=gpu.n_public()].to_vec();
         verify(&vk, &public, &pg).unwrap();
         println!("PROOF {name:<14} byte-identical to the CPU proof, and verifies");
@@ -165,8 +165,8 @@ fn every_stage_of_the_metal_backend_matches_the_cpu() {
 fn proving_the_same_witness_twice_is_stable() {
     let metal = MetalBackend::new().unwrap();
     for (name, dir) in artifacts_for("proving_the_same_witness_twice_is_stable") {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let c = metal.prepare(pk).unwrap();
         let mut t = StageTimings::default();
 
@@ -194,8 +194,8 @@ fn proving_the_same_witness_twice_is_stable() {
 fn wrong_witness_lengths_are_all_rejected() {
     let metal = MetalBackend::new().unwrap();
     for (name, dir) in artifacts_for("wrong_witness_lengths_are_all_rejected") {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let c = metal.prepare(pk).unwrap();
         let n = witness.len();
         let mut t = StageTimings::default();
@@ -237,9 +237,9 @@ fn wrong_witness_lengths_are_all_rejected() {
 fn eight_concurrent_proofs_on_one_circuit() {
     let metal = MetalBackend::new().unwrap();
     for (name, dir) in artifacts_for("eight_concurrent_proofs_on_one_circuit") {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
+        let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
         let c = metal.prepare(pk).unwrap();
         let public = witness[1..=c.n_public()].to_vec();
         let c: &dyn PreparedCircuit = c.as_ref();
@@ -290,8 +290,8 @@ fn where_the_msm_time_actually_goes() {
 
     let msm = MetalMsm::new().unwrap();
     for (name, dir) in artifacts_for("where_the_msm_time_actually_goes") {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let a = msm.upload_g1_bases(&pk.a_query).expect("upload bases");
         let b1 = msm.upload_g1_bases(&pk.b_g1_query).expect("upload bases");
         let b2 = msm.upload_g2_bases(&pk.b_g2_query).expect("upload bases");
@@ -385,9 +385,9 @@ fn two_circuits_share_one_backend_under_load() {
     let found = artifacts_for("two_circuits_share_one_backend_under_load");
     let mut loaded = Vec::new();
     for (name, dir) in &found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
+        let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
         let c = metal.prepare(pk).unwrap();
         let public = witness[1..=c.n_public()].to_vec();
         let mut t = StageTimings::default();
@@ -452,7 +452,7 @@ fn adversarial_scalars_agree_with_arkworks() {
         .into_iter()
         .find(|(n, _)| n == "js_8x8_d32")
         .expect("js_8x8_d32");
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
     let msm = MetalMsm::new().unwrap();
 
     let n = 4096usize;

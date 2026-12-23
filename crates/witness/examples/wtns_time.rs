@@ -10,7 +10,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::wtns::Witness;
 use snarkrs_witness::{Input, WitnessCalculator};
 
@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let dir = Path::new(&dir);
         let wasm = std::fs::read(wasm_in(dir)?)?;
         let input = Input::from_json_str(&std::fs::read_to_string(dir.join("input.json"))?)?;
-        let want = Witness::load(&dir.join("circuit.wtns"))?.0;
+        let want = Witness::<Bn254>::load(&dir.join("circuit.wtns"))?.0;
 
         let t = Instant::now();
         let calc = WitnessCalculator::new(&wasm)?;

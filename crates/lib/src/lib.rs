@@ -25,15 +25,15 @@
 //! Proving from memory, with the witness already a `Vec<Fr>`:
 //!
 //! ```no_run
-//! use snarkrs_lib::{prove, verify, Backend, CpuBackend, ProvingKey, StageTimings, Witness};
+//! use snarkrs_lib::{prove, verify, Backend, Bn254, CpuBackend, ProvingKey, StageTimings, Witness};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! // Parse and prepare once, prove many times: on a GPU backend `prepare` is the upload.
-//! let pk = ProvingKey::load("circuit.zkey".as_ref())?;
+//! let pk = ProvingKey::<Bn254>::load("circuit.zkey".as_ref())?;
 //! let n_public = pk.n_public;
-//! let circuit = CpuBackend::new().prepare(pk)?;
+//! let circuit = CpuBackend::<Bn254>::new().prepare(pk)?;
 //!
-//! let w = Witness::load("circuit.wtns".as_ref())?;
+//! let w = Witness::<Bn254>::load("circuit.wtns".as_ref())?;
 //! let mut t = StageTimings::default();
 //! let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut t)?;
 //!
@@ -50,23 +50,26 @@
 //!
 //! # BLS12-381
 //!
-//! The unsuffixed types are BN254's. [`bls12_381`] names the same types on BLS12-381, which
-//! proves on its own tuned CPU backend (`bls12_381::CpuBackend`), with `metal` on macOS on
-//! its own Metal backend (`bls12_381::MetalBackend`) and with `cuda` on its own CUDA backend
-//! (`bls12_381::CudaBackend`). [`formats::probe`] reads which curve a file is on, as snarkjs does, so a caller
+//! The key, witness, proof and backend types take the curve as a parameter, and
+//! `ProvingKey`, `Proof` and `CpuBackend` default it to BN254. On BLS12-381 name it:
+//! `ProvingKey<Bls12_381>` proves on its own tuned CPU backend (`CpuBackend<Bls12_381>`), with
+//! `metal` on macOS on its own Metal backend (`bls12_381::MetalBackend`) and with `cuda` on its
+//! own CUDA backend (`bls12_381::CudaBackend`). [`formats::probe`] reads which curve a file is on, as snarkjs does, so a caller
 //! that takes either can dispatch on it:
 //!
 //! ```no_run
-//! use snarkrs_lib::{bls12_381, formats::probe, prove, verify, Backend, CurveId, StageTimings};
+//! use snarkrs_lib::bls12_381::Bls12_381;
+//! use snarkrs_lib::{formats::probe, prove, verify, Backend, CpuBackend, CurveId, ProvingKey};
+//! use snarkrs_lib::{StageTimings, Witness};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let zkey = std::path::Path::new("circuit.zkey");
 //! assert_eq!(probe::zkey_curve(zkey)?, CurveId::Bls12_381);
-//! let pk = bls12_381::ProvingKey::load(zkey)?;
+//! let pk = ProvingKey::<Bls12_381>::load(zkey)?;
 //! let n_public = pk.n_public;
-//! let circuit = bls12_381::CpuBackend::new().prepare(pk)?;
+//! let circuit = CpuBackend::<Bls12_381>::new().prepare(pk)?;
 //!
-//! let w = bls12_381::Witness::load("circuit.wtns".as_ref())?;
+//! let w = Witness::<Bls12_381>::load("circuit.wtns".as_ref())?;
 //! let mut t = StageTimings::default();
 //! let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut t)?;
 //! verify(&circuit.key().vk, &w[1..=n_public], &proof)?;
@@ -99,11 +102,8 @@ pub use snarkrs_witness as witness;
 pub use ark_std::rand;
 
 pub use json::{read_proof, read_public, write_proof, write_public};
-pub use snarkrs_field::{Curve, CurveId, Fr};
-pub use snarkrs_formats::{
-    wtns::{Witness, WitnessOf},
-    FormatError, ProvingKey, ProvingKeyOf, VerifyingKey, VerifyingKeyOf,
-};
+pub use snarkrs_field::{Bn254, Curve, CurveId, Fr};
+pub use snarkrs_formats::{wtns::Witness, FormatError, ProvingKey, VerifyingKey};
 pub use snarkrs_groth16::{
     ark_cpu::ArkCpuBackend,
     cpu::CpuBackend,
@@ -112,17 +112,9 @@ pub use snarkrs_groth16::{
     Backend, Groth16Curve, MsmSplit, PreparedCircuit, Proof, ProofOf, ProveError, StageTimings,
 };
 
-/// BLS12-381's types, named as the crate root names BN254's.
+/// BLS12-381's curve types and its GPU backends.
 pub mod bls12_381 {
     pub use snarkrs_field::bls12_381::{Bls12_381, Fr};
-    pub use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
-
-    /// A BLS12-381 proof.
-    pub type Proof = snarkrs_groth16::ProofOf<Bls12_381>;
-
-    /// The CPU backend for BLS12-381, tuned for this curve; `ArkCpuBackend<Bls12_381>` is
-    /// the plain arkworks reference.
-    pub type CpuBackend = snarkrs_groth16::bls_cpu::BlsCpuBackend;
 
     /// The Metal backend for BLS12-381: its own kernels, B in G2 split with the CPU.
     #[cfg(all(feature = "metal", target_os = "macos"))]

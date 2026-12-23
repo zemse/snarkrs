@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use ark_std::UniformRand;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_formats::bls12_381::{ProvingKey, Witness};
+use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::{Backend, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 
@@ -30,15 +30,15 @@ fn root() -> PathBuf {
     )
 }
 
-fn load(name: &str) -> Option<(ProvingKey, Witness)> {
+fn load(name: &str) -> Option<(ProvingKey<Bls12_381>, Witness<Bls12_381>)> {
     let dir = root().join(name);
     if !dir.join("circuit.zkey").is_file() {
         resources::skip(format_args!("no {}", dir.display()));
         return None;
     }
     Some((
-        ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap(),
-        Witness::load(&dir.join("circuit.wtns")).unwrap(),
+        ProvingKey::<Bls12_381>::load_unchecked(&dir.join("circuit.zkey")).unwrap(),
+        Witness::<Bls12_381>::load(&dir.join("circuit.wtns")).unwrap(),
     ))
 }
 

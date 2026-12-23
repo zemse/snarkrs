@@ -334,7 +334,7 @@ fn csr_rejects_records_outside_the_domain_or_witness() {
 }
 
 /// Rebuilds the flat `(matrix, constraint, signal, value)` list from CSR.
-fn flatten(c: &Coefficients) -> Vec<(u32, u32, u32, Fr)> {
+fn flatten(c: &Coefficients<Fr>) -> Vec<(u32, u32, u32, Fr)> {
     let mut out = Vec::new();
     for m in 0..2usize {
         for row in 0..c.row_ptr[m].len() - 1 {
@@ -346,7 +346,7 @@ fn flatten(c: &Coefficients) -> Vec<(u32, u32, u32, Fr)> {
     out
 }
 
-fn assert_row_ptr(c: &Coefficients, domain_size: usize, totals: &[usize; 2]) {
+fn assert_row_ptr(c: &Coefficients<Fr>, domain_size: usize, totals: &[usize; 2]) {
     for (m, &total) in totals.iter().enumerate() {
         assert_eq!(c.row_ptr[m].len(), domain_size + 1, "matrix {m}");
         assert_eq!(c.row_ptr[m][0], 0, "matrix {m}");
@@ -440,8 +440,8 @@ fn decimals(v: &serde_json::Value) -> Vec<Fr> {
 #[test]
 fn zkey_montgomery_agrees_with_the_decimal_vkey_json() {
     for_each_artifact("zkey_vs_vkey_json", |a| {
-        let pk = ProvingKey::load(&a.dir.join("circuit.zkey")).unwrap();
-        let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&a.dir.join("circuit.zkey")).unwrap();
+        let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
 
         assert_eq!(pk.vk.alpha_g1, vk.alpha_g1, "{}: alpha_g1", a.name);
         assert_eq!(pk.vk.beta_g2, vk.beta_g2, "{}: beta_g2", a.name);
@@ -458,7 +458,7 @@ fn zkey_montgomery_agrees_with_the_decimal_vkey_json() {
 #[test]
 fn every_parsed_point_is_on_curve_and_in_the_prime_subgroup() {
     for_each_artifact("point_validity", |a| {
-        let pk = ProvingKey::load(&a.dir.join("circuit.zkey")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&a.dir.join("circuit.zkey")).unwrap();
 
         let g1_sections: [(&str, &Vec<G1Affine>); 5] = [
             ("ic", &pk.vk.ic),
@@ -515,7 +515,7 @@ fn every_parsed_point_is_on_curve_and_in_the_prime_subgroup() {
 #[test]
 fn section_lengths_follow_the_header() {
     for_each_artifact("section_lengths", |a| {
-        let pk = ProvingKey::load(&a.dir.join("circuit.zkey")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&a.dir.join("circuit.zkey")).unwrap();
         assert_eq!(pk.a_query.len(), pk.n_vars, "{}", a.name);
         assert_eq!(pk.b_g1_query.len(), pk.n_vars, "{}", a.name);
         assert_eq!(pk.b_g2_query.len(), pk.n_vars, "{}", a.name);
@@ -531,8 +531,8 @@ fn section_lengths_follow_the_header() {
 #[test]
 fn witness_starts_with_one_and_matches_public_json() {
     for_each_artifact("witness_vs_public_json", |a| {
-        let pk = ProvingKey::load(&a.dir.join("circuit.zkey")).unwrap();
-        let w = wtns::Witness::load(&a.dir.join("circuit.wtns")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&a.dir.join("circuit.zkey")).unwrap();
+        let w = wtns::Witness::<snarkrs_field::Bn254>::load(&a.dir.join("circuit.wtns")).unwrap();
 
         assert_eq!(w.0.len(), pk.n_vars, "{}: witness length", a.name);
         assert_eq!(w.0[0], Fr::ONE, "{}: witness[0]", a.name);
@@ -548,7 +548,7 @@ fn witness_starts_with_one_and_matches_public_json() {
 #[test]
 fn coefficients_csr_reproduces_the_raw_section() {
     for_each_artifact("coefficients_csr", |a| {
-        let pk = ProvingKey::load(&a.dir.join("circuit.zkey")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&a.dir.join("circuit.zkey")).unwrap();
 
         // Re-read section 4 independently of the CSR builder, so the comparison is
         // against the file rather than against the same code path twice.
@@ -611,7 +611,7 @@ fn snarkjs_reference_proof_verifies_under_the_parsed_key() {
             return;
         }
         checked.set(checked.get() + 1);
-        let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
+        let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
         let p = json(&proof_path);
         let pi_a = json::read_g1::<Bn254>(&p["pi_a"], "pi_a", Strictness::Compatible).unwrap();
         let pi_b = json::read_g2::<Bn254>(&p["pi_b"], "pi_b", Strictness::Compatible).unwrap();
@@ -692,7 +692,7 @@ fn load_mutated(
     base: &std::path::Path,
     edit: impl Fn(&mut Vec<u8>),
 ) -> Result<(), FormatError> {
-    load_mutated_with(name, base, ProvingKey::load, edit).map(|_| ())
+    load_mutated_with(name, base, ProvingKey::<Bn254>::load, edit).map(|_| ())
 }
 
 fn load_mutated_with(
@@ -757,7 +757,7 @@ fn blinding_is_independent_of_point_checks() {
             points: PointCheck::None,
             blinding: Blinding::Require,
         };
-        ProvingKey::load_with(path, options, &mut Keep)
+        ProvingKey::<Bn254>::load_with(path, options, &mut Keep)
     }
     fn subgroup_unblinded(path: &Path) -> Result<ProvingKey, FormatError> {
         let options = LoadOptions {
@@ -765,7 +765,7 @@ fn blinding_is_independent_of_point_checks() {
             blinding: Blinding::AllowForBenchmarks,
         };
         let bytes = std::fs::read(path)?;
-        ProvingKey::from_bytes_with(bytes, options, &mut Keep)
+        ProvingKey::<Bn254>::from_bytes_with(bytes, options, &mut Keep)
     }
     for_each_artifact("blinding_is_independent_of_point_checks", |a| {
         let err = load_mutated_with("unchecked-blinded", &a.dir, unchecked_but_blinded, |b| {
@@ -925,7 +925,7 @@ fn the_genuine_key_still_loads_after_the_infinity_gates() {
     for_each_artifact(
         "the_genuine_key_still_loads_after_the_infinity_gates",
         |a| {
-            ProvingKey::load(&a.dir.join("circuit.zkey"))
+            ProvingKey::<Bn254>::load(&a.dir.join("circuit.zkey"))
                 .unwrap_or_else(|e| panic!("{}: genuine key rejected: {e}", a.name));
         },
     );
@@ -1057,7 +1057,7 @@ fn a_vkey_claiming_an_impossible_npublic_is_refused() {
             let path = dir.join("vkey.json");
             std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
 
-            let got = VerifyingKey::from_json(&path);
+            let got = VerifyingKey::<Bn254>::from_json(&path);
             let _ = std::fs::remove_dir_all(&dir);
 
             let err = match got {
@@ -1092,8 +1092,8 @@ fn a_vkey_claiming_an_impossible_npublic_is_refused() {
 fn the_byte_path_and_the_mmap_path_parse_identically() {
     for_each_artifact("byte_path_vs_mmap_path", |a| {
         let path = a.dir.join("circuit.zkey");
-        let mapped = ProvingKey::load(&path).unwrap();
-        let owned = ProvingKey::from_bytes(std::fs::read(&path).unwrap()).unwrap();
+        let mapped = ProvingKey::<Bn254>::load(&path).unwrap();
+        let owned = ProvingKey::<Bn254>::from_bytes(std::fs::read(&path).unwrap()).unwrap();
 
         let n = &a.name;
         assert_eq!(mapped.n_vars, owned.n_vars, "{n}: n_vars");
@@ -1132,8 +1132,10 @@ fn the_byte_path_and_the_mmap_path_parse_identically() {
 
         // The witness reader shares the same container, so it shares the same risk.
         let wtns = a.dir.join("circuit.wtns");
-        let w_mapped = wtns::Witness::load(&wtns).unwrap();
-        let w_owned = wtns::Witness::from_bytes(std::fs::read(&wtns).unwrap()).unwrap();
+        let w_mapped = wtns::Witness::<snarkrs_field::Bn254>::load(&wtns).unwrap();
+        let w_owned =
+            wtns::Witness::<snarkrs_field::Bn254>::from_bytes(std::fs::read(&wtns).unwrap())
+                .unwrap();
         assert_eq!(w_mapped[..], w_owned[..], "{n}: witness");
     });
 }
@@ -1146,30 +1148,32 @@ fn the_byte_path_rejects_what_the_mmap_path_rejects() {
     // Shorter than the 12-byte magic + version + nSections header. These four bytes are
     // the right magic, so the error must not claim otherwise.
     assert!(matches!(
-        ProvingKey::from_bytes(b"zkey".to_vec()),
+        ProvingKey::<Bn254>::from_bytes(b"zkey".to_vec()),
         Err(FormatError::TooShort(4))
     ));
     // Right length, wrong magic.
     assert!(matches!(
-        ProvingKey::from_bytes(b"wtns\x02\0\0\0\0\0\0\0".to_vec()),
+        ProvingKey::<Bn254>::from_bytes(b"wtns\x02\0\0\0\0\0\0\0".to_vec()),
         Err(FormatError::BadMagic { expected, found }) if &expected == b"zkey" && &found == b"wtns"
     ));
     // The message names the kind the reader wanted, not always a zkey.
     assert_eq!(
-        crate::wtns::Witness::from_bytes(b"zkey\x02\0\0\0\0\0\0\0".to_vec())
-            .err()
-            .unwrap()
-            .to_string(),
+        crate::wtns::Witness::<snarkrs_field::Bn254>::from_bytes(
+            b"zkey\x02\0\0\0\0\0\0\0".to_vec()
+        )
+        .err()
+        .unwrap()
+        .to_string(),
         "not a wtns file (bad magic [122, 107, 101, 121])"
     );
     // Version 3 is past what this reader claims to understand.
     assert!(matches!(
-        ProvingKey::from_bytes(b"zkey\x03\0\0\0\0\0\0\0".to_vec()),
+        ProvingKey::<Bn254>::from_bytes(b"zkey\x03\0\0\0\0\0\0\0".to_vec()),
         Err(FormatError::Malformed { section: 0, .. })
     ));
     // One section header promised, zero bytes of it present.
     assert!(matches!(
-        ProvingKey::from_bytes(b"zkey\x02\0\0\0\x01\0\0\0".to_vec()),
+        ProvingKey::<Bn254>::from_bytes(b"zkey\x02\0\0\0\x01\0\0\0".to_vec()),
         Err(FormatError::Malformed { section: 0, .. })
     ));
     // A section claiming 2^40 bytes inside a 24-byte file, which is the check that keeps
@@ -1177,7 +1181,7 @@ fn the_byte_path_rejects_what_the_mmap_path_rejects() {
     let mut lying = b"zkey\x02\0\0\0\x01\0\0\0\x01\0\0\0".to_vec();
     lying.extend_from_slice(&(1u64 << 40).to_le_bytes());
     assert!(matches!(
-        ProvingKey::from_bytes(lying),
+        ProvingKey::<Bn254>::from_bytes(lying),
         Err(FormatError::Malformed { section: 1, .. })
     ));
 }
@@ -1245,9 +1249,10 @@ fn csr_into((row_ptr, signal, value): &mut CsrVecs) -> CsrInto<'_, Fr> {
 fn the_sink_path_parses_what_the_vector_path_parses() {
     for_each_artifact("the_sink_path_parses_what_the_vector_path_parses", |a| {
         let path = a.dir.join("circuit.zkey");
-        let plain = ProvingKey::load(&path).unwrap();
+        let plain = ProvingKey::<Bn254>::load(&path).unwrap();
         let mut sink = VecSink::default();
-        let sunk = ProvingKey::load_with(&path, LoadOptions::default(), &mut sink).unwrap();
+        let sunk =
+            ProvingKey::<Bn254>::load_with(&path, LoadOptions::default(), &mut sink).unwrap();
 
         let n = &a.name;
         assert_eq!(sunk.n_vars, plain.n_vars, "{n}: n_vars");
@@ -1327,15 +1332,15 @@ const UNBLINDED: LoadOptions = LoadOptions {
 };
 
 fn load_unblinded(path: &Path) -> Result<ProvingKey, FormatError> {
-    ProvingKey::load_with(path, UNBLINDED, &mut Keep)
+    ProvingKey::<Bn254>::load_with(path, UNBLINDED, &mut Keep)
 }
 
 fn load_sunk(path: &Path) -> Result<ProvingKey, FormatError> {
-    ProvingKey::load_with(path, LoadOptions::default(), &mut VecSink::default())
+    ProvingKey::<Bn254>::load_with(path, LoadOptions::default(), &mut VecSink::default())
 }
 
 fn load_unblinded_sunk(path: &Path) -> Result<ProvingKey, FormatError> {
-    ProvingKey::load_with(path, UNBLINDED, &mut VecSink::default())
+    ProvingKey::<Bn254>::load_with(path, UNBLINDED, &mut VecSink::default())
 }
 
 /// Every refusal of the vector path is a refusal of the sink path, with the same message:
@@ -1398,7 +1403,7 @@ fn the_sink_path_refuses_what_the_vector_path_refuses() {
         for (what, edit) in edits {
             // Named apart from the other mutation tests, which run beside this one.
             let file = format!("sink-{what}");
-            let plain = load_mutated_with(&file, &a.dir, ProvingKey::load, edit)
+            let plain = load_mutated_with(&file, &a.dir, ProvingKey::<Bn254>::load, edit)
                 .err()
                 .unwrap_or_else(|| panic!("{}: {what} accepted by load", a.name));
             let sunk = load_mutated_with(&file, &a.dir, load_sunk, edit)

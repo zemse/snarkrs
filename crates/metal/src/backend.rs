@@ -43,7 +43,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use snarkrs_field::{Fr, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::{Bn254, Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_formats::{Blinding, Coefficients, FormatError, LoadOptions, ProvingKey};
 use snarkrs_groth16::g2_split::{late, G2Aim, G2Law, G2Share};
 use snarkrs_groth16::{Backend, HPoly, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
@@ -181,7 +181,7 @@ impl MetalBackend {
             blinding,
             ..LoadOptions::default()
         };
-        let pk = match ProvingKey::load_with(path, options, &mut sink) {
+        let pk = match ProvingKey::<Bn254>::load_with(path, options, &mut sink) {
             Ok(pk) => pk,
             Err(e) => {
                 return Err(sink
@@ -1427,12 +1427,12 @@ mod tests {
     fn key_retention_releases_only_metal_bulk_storage() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../bench/artifacts/tiny_mul/circuit.zkey");
-        let expected = ProvingKey::load(&path).expect("tiny_mul key");
+        let expected = ProvingKey::<Bn254>::load(&path).expect("tiny_mul key");
         assert!(!expected.a_query.is_empty());
         assert!(!expected.vk.ic.is_empty());
         let circuit = MetalBackend::new()
             .expect("Metal device")
-            .prepare(ProvingKey::load(&path).unwrap())
+            .prepare(ProvingKey::<Bn254>::load(&path).unwrap())
             .unwrap();
         let key = circuit.key();
         let dimensions = (expected.n_vars, expected.n_public, expected.domain_size);
@@ -1555,17 +1555,27 @@ mod tests {
     /// The public signals are the witness prefix, which is what snarkjs publishes. Taken
     /// from the witness rather than parsed out of `public.json` so this crate needs no
     /// JSON dependency to test the whole pipeline.
-    fn load(dir: &Path) -> (Box<dyn PreparedCircuit>, Witness, VerifyingKey) {
+    fn load(
+        dir: &Path,
+    ) -> (
+        Box<dyn PreparedCircuit>,
+        Witness<Bn254>,
+        VerifyingKey<Bn254>,
+    ) {
         load_on(dir, MetalBackend::new().unwrap())
     }
 
     fn load_on(
         dir: &Path,
         backend: MetalBackend,
-    ) -> (Box<dyn PreparedCircuit>, Witness, VerifyingKey) {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap();
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+    ) -> (
+        Box<dyn PreparedCircuit>,
+        Witness<Bn254>,
+        VerifyingKey<Bn254>,
+    ) {
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap();
+        let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
         let circuit = backend.prepare(pk).unwrap();
         (circuit, witness, vk)
     }
@@ -1635,7 +1645,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name}: no H"));
             assert_eq!(host.len(), circuit.domain_size(), "{name}");
             let cpu = snarkrs_groth16::cpu::CpuBackend::new()
-                .prepare(ProvingKey::load(&dir.join("circuit.zkey")).unwrap())
+                .prepare(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
                 .unwrap();
             let want = cpu.compute_h(&witness, &mut t).unwrap();
             assert_eq!(host.as_slice(), want.to_host().expect("cpu h"), "{name}");
@@ -1671,8 +1681,8 @@ mod tests {
     fn a_g2_share_gives_the_same_point() {
         let backend = MetalBackend::new().unwrap();
         for_each("a_g2_share_gives_the_same_point", |name, dir| {
-            let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-            let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+            let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+            let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
             let mut circuit = MetalCircuit::new(
                 backend.stages.clone(),
                 backend.msm.clone(),
@@ -1720,8 +1730,8 @@ mod tests {
     fn a_grouped_witness_gives_the_same_points() {
         let backend = MetalBackend::new().unwrap();
         for_each("a_grouped_witness_gives_the_same_points", |name, dir| {
-            let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-            let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+            let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+            let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
             let mut circuit = MetalCircuit::new(
                 backend.stages.clone(),
                 backend.msm.clone(),
@@ -1777,7 +1787,7 @@ mod tests {
         let backend = MetalBackend::new().unwrap();
         let takes = |name: &str| {
             let (_, dir) = found.iter().find(|(n, _)| n == name)?;
-            let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+            let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
             let circuit = backend.load(&dir.join("circuit.zkey")).unwrap();
             assert_eq!(circuit.group, None, "G16_METAL_GROUP is set");
             let BG2::Cpu { bases, .. } = &circuit.b_g2 else {
@@ -2311,7 +2321,7 @@ mod tests {
         );
         for (name, dir) in artifacts() {
             let t = Instant::now();
-            let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+            let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
             let zkey_ms = ms(t);
             let t = Instant::now();
             let circuit = MetalCircuit::new(

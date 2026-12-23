@@ -1543,6 +1543,7 @@ const _: () = {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use snarkrs_field::Bn254;
     use snarkrs_formats::Matrix;
 
     /// The steering moves towards whichever of the two finished last, by a bounded step,
@@ -1603,12 +1604,14 @@ mod tests {
     fn key_retention_releases_only_wgpu_bulk_storage() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../bench/artifacts/tiny_mul/circuit.zkey");
-        let expected = ProvingKey::load(&path).expect("tiny_mul key");
+        let expected = ProvingKey::<Bn254>::load(&path).expect("tiny_mul key");
         assert!(!expected.a_query.is_empty());
         assert!(!expected.vk.ic.is_empty());
         let prover = WgpuProver::new().expect("WebGPU device");
         let b_g2_on_cpu = prover.b_g2_on_cpu();
-        let circuit = prover.prepare(ProvingKey::load(&path).unwrap()).unwrap();
+        let circuit = prover
+            .prepare(ProvingKey::<Bn254>::load(&path).unwrap())
+            .unwrap();
         let key = circuit.key();
         let dimensions = (expected.n_vars, expected.n_public, expected.domain_size);
         assert_eq!((key.n_vars, key.n_public, key.domain_size), dimensions);
@@ -1703,7 +1706,7 @@ mod tests {
         let mut circuit = WgpuCircuit::new(
             Arc::clone(&prover.device),
             Arc::clone(&prover.msm),
-            ProvingKey::load(&path).expect("tiny_mul key"),
+            ProvingKey::<Bn254>::load(&path).expect("tiny_mul key"),
             Work::Variable,
         )
         .unwrap();

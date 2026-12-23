@@ -51,7 +51,7 @@ use std::time::Instant;
 
 use snarkrs_cuda::stages::{HHandle, TAG};
 use snarkrs_cuda::CudaBackend;
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::prove::prove_with_blinders;
@@ -70,8 +70,8 @@ struct Fixture {
     name: String,
     cuda: Box<dyn PreparedCircuit>,
     cpu: Box<dyn PreparedCircuit>,
-    witness: Witness,
-    vk: VerifyingKey,
+    witness: Witness<Bn254>,
+    vk: VerifyingKey<Bn254>,
 }
 
 impl Fixture {
@@ -273,11 +273,11 @@ fn fixtures() -> Option<&'static [Fixture]> {
         let mut out = Vec::new();
         for (name, dir) in dirs {
             let t = Instant::now();
-            let pk = ProvingKey::load(&dir.join("circuit.zkey"))
+            let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey"))
                 .unwrap_or_else(|e| panic!("{name}: loading circuit.zkey: {e}"));
-            let witness = Witness::load(&dir.join("circuit.wtns"))
+            let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
                 .unwrap_or_else(|e| panic!("{name}: loading circuit.wtns: {e}"));
-            let vk = VerifyingKey::from_json(&dir.join("vkey.json"))
+            let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json"))
                 .unwrap_or_else(|e| panic!("{name}: loading vkey.json: {e}"));
             let load_ms = t.elapsed().as_secs_f64() * 1000.0;
 
@@ -292,7 +292,7 @@ fn fixtures() -> Option<&'static [Fixture]> {
             // nothing.
             let cpu_circuit = cpu
                 .prepare(
-                    ProvingKey::load(&dir.join("circuit.zkey"))
+                    ProvingKey::<Bn254>::load(&dir.join("circuit.zkey"))
                         .unwrap_or_else(|e| panic!("{name}: reloading circuit.zkey: {e}")),
                 )
                 .unwrap_or_else(|e| panic!("{name}: cpu prepare: {e}"));
@@ -368,7 +368,7 @@ fn constant_work_proof_and_resident_h_match_cpu_and_variable() {
     let cpu = CpuBackend::new();
     let mut fixtures = Vec::new();
     for (name, dir) in dirs {
-        let load = || ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+        let load = || ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         let variable = variable.prepare(load()).unwrap();
         let cpu = cpu.prepare(load()).unwrap();
         fixtures.push((name, dir, variable, cpu));
@@ -376,10 +376,10 @@ fn constant_work_proof_and_resident_h_match_cpu_and_variable() {
     let constant = CudaBackend::constant_work().expect("NVIDIA proof gate requires CUDA");
     for (name, dir, variable, cpu) in fixtures {
         let circuit = constant
-            .prepare(ProvingKey::load(&dir.join("circuit.zkey")).unwrap())
+            .prepare(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
             .unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
+        let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
         let mut t = StageTimings::default();
         let h = circuit.compute_h(&witness, &mut t).unwrap();
         let handle = h

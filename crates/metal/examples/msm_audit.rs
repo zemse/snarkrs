@@ -10,7 +10,7 @@
 mod audit {
     use std::path::Path;
 
-    use snarkrs_field::{AffineRepr, BigInteger, Fr, One, PrimeField, Zero};
+    use snarkrs_field::{AffineRepr, BigInteger, Bn254, Fr, One, PrimeField, Zero};
     use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey};
     use snarkrs_groth16::{cpu::CpuBackend, Backend, StageTimings};
     use snarkrs_metal::msm::window_size_for;
@@ -174,8 +174,8 @@ mod audit {
         for dir in dirs {
             let dir = Path::new(&dir);
             println!("CIRCUIT,{}", dir.display());
-            let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-            let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+            let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+            let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
             gather(&pk, &witness);
             plan("A_g1", &pk.a_query, &witness, 0, false);
             plan("B_g2", &pk.b_g2_query, &witness, 0, false);

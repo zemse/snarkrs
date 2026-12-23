@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use ark_std::rand::{rngs::StdRng, SeedableRng};
-use snarkrs_field::{Fr, One, Zero};
+use snarkrs_field::{Bn254, Fr, One, Zero};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::prove::{prove, prove_with_blinders};
@@ -111,13 +111,13 @@ struct Artifact {
 
 impl Artifact {
     fn key(&self) -> ProvingKey {
-        ProvingKey::load(&self.dir.join("circuit.zkey")).expect("circuit.zkey")
+        ProvingKey::<Bn254>::load(&self.dir.join("circuit.zkey")).expect("circuit.zkey")
     }
-    fn witness(&self) -> Witness {
-        Witness::load(&self.dir.join("circuit.wtns")).expect("circuit.wtns")
+    fn witness(&self) -> Witness<Bn254> {
+        Witness::<Bn254>::load(&self.dir.join("circuit.wtns")).expect("circuit.wtns")
     }
-    fn vkey(&self) -> VerifyingKey {
-        VerifyingKey::from_json(&self.dir.join("vkey.json")).expect("vkey.json")
+    fn vkey(&self) -> VerifyingKey<Bn254> {
+        VerifyingKey::<Bn254>::from_json(&self.dir.join("vkey.json")).expect("vkey.json")
     }
     /// Constraint count from snarkjs' `r1cs-info.txt`, the same field
     /// `snarkrs_cli::artifacts::Variant::constraints` reads, so the crossover this file publishes

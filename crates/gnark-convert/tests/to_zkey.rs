@@ -43,7 +43,7 @@ fn the_toy_zkey_proves_against_gnarks_own_vk() {
     assert_eq!((report.n_public, report.domain_size), (4, 4096));
 
     // Every check `load` makes, curve checks and the gamma != delta refusal included.
-    let key = ProvingKey::load(&zkey).unwrap();
+    let key = ProvingKey::<Bn254>::load(&zkey).unwrap();
     assert!(key.vk.ic == vk.k && key.vk.gamma_g2 == vk.gamma_g2);
 
     // Section 4 is gnark's L and R: its rows on the gnark witness are gnark's A.w and B.w.

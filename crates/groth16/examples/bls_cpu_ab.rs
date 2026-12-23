@@ -72,12 +72,16 @@ fn main() {
     for name in names {
         let dir = root.join("artifacts-bls12381").join(&name);
         let pk = || {
-            snarkrs_formats::bls12_381::ProvingKey::load_unchecked(&dir.join("circuit.zkey"))
-                .unwrap()
-        };
-        let w = snarkrs_formats::bls12_381::Witness::load(&dir.join("circuit.wtns"))
+            snarkrs_formats::ProvingKey::<snarkrs_field::bls12_381::Bls12_381>::load_unchecked(
+                &dir.join("circuit.zkey"),
+            )
             .unwrap()
-            .to_vec();
+        };
+        let w = snarkrs_formats::wtns::Witness::<snarkrs_field::bls12_381::Bls12_381>::load(
+            &dir.join("circuit.wtns"),
+        )
+        .unwrap()
+        .to_vec();
         let start = Instant::now();
         let bls = BlsCpuBackend::new().prepare(pk()).unwrap();
         let prep = start.elapsed().as_secs_f64() * 1e3;
@@ -92,10 +96,15 @@ fn main() {
         }
         let bn = root.join("artifacts").join(&name);
         if with_bn && bn.join("circuit.zkey").is_file() {
-            let pk = snarkrs_formats::ProvingKey::load_unchecked(&bn.join("circuit.zkey")).unwrap();
-            let w = snarkrs_formats::wtns::Witness::load(&bn.join("circuit.wtns"))
-                .unwrap()
-                .to_vec();
+            let pk = snarkrs_formats::ProvingKey::<snarkrs_field::Bn254>::load_unchecked(
+                &bn.join("circuit.zkey"),
+            )
+            .unwrap();
+            let w = snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(
+                &bn.join("circuit.wtns"),
+            )
+            .unwrap()
+            .to_vec();
             backends.push((
                 "bn254-cpu",
                 Circuit::Bn(CpuBackend::new().prepare(pk).unwrap(), w),

@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .parse()?;
     for dir in args {
         let dir = Path::new(&dir);
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json"))?;
+        let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json"))?;
         let public = public_from_str::<Fr>(&std::fs::read_to_string(dir.join("public.json"))?)?;
         let proof = proof_from_str::<Bn254>(&std::fs::read_to_string(dir.join("proof.json"))?)?;
         verify(&vk, &public, &proof).map_err(|e| format!("{}: {e}", dir.display()))?;

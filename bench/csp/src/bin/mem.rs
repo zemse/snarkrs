@@ -9,6 +9,7 @@
 use anyhow::Result;
 use clap::Parser;
 use snarkrs_csp::{circuits, inputs, Backend, Target, Variant};
+use snarkrs_field::Bn254;
 use snarkrs_formats::wtns::Witness;
 use std::path::PathBuf;
 
@@ -50,7 +51,7 @@ fn main() -> Result<()> {
     };
     let prepared = snarkrs_csp::load_prepared(backend, &zkey, args.allow_unblinded_zkey)?;
     let (circuit, key) = (prepared.circuit, prepared.key);
-    let witness = Witness::from_bytes(wtns)?.0;
+    let witness = Witness::<Bn254>::from_bytes(wtns)?.0;
     let proof = key.prove(
         circuit.as_ref(),
         &witness,

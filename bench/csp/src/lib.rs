@@ -22,7 +22,7 @@
 //! What is deliberately *not* reproduced is criterion's sampling ramp; see [`run`].
 
 use anyhow::Context;
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::{Blinding, Keep, LoadOptions, ProvingKey, VerifyingKey};
 use snarkrs_groth16::{PreparedCircuit, Proof, StageTimings};
 use std::path::{Path, PathBuf};
@@ -239,9 +239,9 @@ pub fn load_key(zkey: &Path, allow_unblinded: bool) -> anyhow::Result<(ProvingKe
             blinding: Blinding::AllowForBenchmarks,
             ..LoadOptions::default()
         };
-        ProvingKey::load_with(zkey, options, &mut Keep)
+        ProvingKey::<Bn254>::load_with(zkey, options, &mut Keep)
     } else {
-        ProvingKey::load(zkey)
+        ProvingKey::<Bn254>::load(zkey)
     };
     let pk = loaded.with_context(|| format!("loading {}", zkey.display()))?;
     let key = if allow_unblinded && pk.vk.gamma_g2 == pk.vk.delta_g2 {
@@ -276,7 +276,7 @@ impl KeyPolicy {
     /// The checked `verify`, under the same [`KeyPolicy::blinding`].
     pub fn verify(
         self,
-        vk: &VerifyingKey,
+        vk: &VerifyingKey<Bn254>,
         public: &[Fr],
         proof: &Proof,
     ) -> Result<(), snarkrs_groth16::verify::VerifyError> {
@@ -354,8 +354,8 @@ pub fn load_prepared_vetted(
         return load_prepared(backend, zkey, key == KeyPolicy::Unblinded);
     }
     let t = Instant::now();
-    let pk =
-        ProvingKey::load_unchecked(zkey).with_context(|| format!("loading {}", zkey.display()))?;
+    let pk = ProvingKey::<Bn254>::load_unchecked(zkey)
+        .with_context(|| format!("loading {}", zkey.display()))?;
     let load = t.elapsed();
     let t = Instant::now();
     let circuit = make_backend(backend)?.prepare(pk)?;

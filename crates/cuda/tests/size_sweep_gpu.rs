@@ -180,7 +180,7 @@ fn synthetic_key(log: u32, n_vars: usize) -> ProvingKey {
         l_query: multiples(n_vars - n_public - 1, 5 << 32, g1),
         h_query: multiples(domain, 7 << 32, g1),
         h_basis: HBasis::SnarkjsOddCoset,
-        coeffs: Coefficients::from_values([rp0, rp1], [sg0, sg1], [v0, v1]),
+        coeffs: Coefficients::<Fr>::from_values([rp0, rp1], [sg0, sg1], [v0, v1]),
         vk: VerifyingKey {
             alpha_g1: one,
             beta_g2: one2,

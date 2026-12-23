@@ -19,7 +19,7 @@
 //! `vk_alphabeta_12` is `e(alpha_1, beta_2)` in `F12`, nested 2 x 3 x 2 for twelve decimal
 //! strings (`engine.js:30-33`). It is redundant, a precomputed pairing verifiers may use.
 //!
-//! The text is [`snarkrs_formats::VerifyingKeyOf::write_snarkjs_json`]'s, the one writer of
+//! The text is [`snarkrs_formats::VerifyingKey::write_snarkjs_json`]'s, the one writer of
 //! this file, byte-identical to snarkjs' for all thirteen artifacts, whitespace included.
 //! bfj's layout is `JSON.stringify(v, null, 1)`'s except on an empty container, which a
 //! verification key never holds ([`snarkrs_formats::json_out`]).
@@ -27,7 +27,7 @@
 use std::path::Path;
 
 use snarkrs_field::Bn254;
-use snarkrs_formats::{Blinding, VerifyingKeyOf};
+use snarkrs_formats::{Blinding, VerifyingKey};
 
 use crate::{CeremonyCurve, CeremonyError};
 
@@ -35,9 +35,9 @@ use crate::{CeremonyCurve, CeremonyError};
 fn verifying_key<C: CeremonyCurve>(
     zkey: &Path,
     blinding: Blinding,
-) -> Result<VerifyingKeyOf<C>, CeremonyError> {
+) -> Result<VerifyingKey<C>, CeremonyError> {
     let (header, ic) = crate::solidity::export_points::<C>(zkey, blinding)?;
-    Ok(VerifyingKeyOf {
+    Ok(VerifyingKey {
         alpha_g1: header.alpha_g1,
         beta_g2: header.beta_g2,
         gamma_g2: header.gamma_g2,
@@ -70,7 +70,7 @@ pub fn export_verification_key_with(
 /// from a zkey, such as one converted from gnark's: the `curve` name and the widths `C`'s,
 /// byte for byte what `snarkjs zkey export verificationkey` writes for a zkey holding `vk`.
 pub fn verification_key_text<C: snarkrs_field::Curve>(
-    vk: &snarkrs_formats::VerifyingKeyOf<C>,
+    vk: &snarkrs_formats::VerifyingKey<C>,
 ) -> String {
     vk.to_snarkjs_json()
 }

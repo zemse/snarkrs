@@ -82,7 +82,7 @@ pub mod trace;
 pub mod verify;
 
 use snarkrs_field::*;
-use snarkrs_formats::ProvingKeyOf;
+use snarkrs_formats::ProvingKey;
 use std::sync::{Arc, Mutex};
 
 /// A [`Curve`] this crate proves and verifies on: the per-curve pieces of verification,
@@ -508,7 +508,7 @@ pub trait Backend<C: Curve = Bn254>: Send + Sync {
     /// backend upload every base vector and keep it resident. This is the whole of the
     /// "warm vs cold" distinction, and it is why a prover that calls this per proof
     /// measures its own key upload instead of its arithmetic.
-    fn prepare(&self, pk: ProvingKeyOf<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError>;
+    fn prepare(&self, pk: ProvingKey<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError>;
 }
 
 /// [`ProveError::WitnessLength`] unless a witness of `len` entries fits a circuit of `n_vars`:
@@ -556,7 +556,7 @@ pub trait PreparedCircuit<C: Curve = Bn254>: Send + Sync {
     /// Bulk storage (`coeffs` and the five query vectors) is backend-dependent and may
     /// be released after upload. This is not guaranteed to be a complete proving key
     /// reusable to prepare another backend; retain or reload the original key for that.
-    fn key(&self) -> &ProvingKeyOf<C>;
+    fn key(&self) -> &ProvingKey<C>;
 
     /// [`ProveError::WitnessLength`] unless `witness` has [`Self::n_vars`] entries. Every
     /// stage entry point checks it, as a circuit can be driven without [`prove::prove`].

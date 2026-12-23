@@ -79,34 +79,32 @@ pub fn wtns_bytes_of<F: PrimeField>(w: &[F]) -> Vec<u8> {
     b
 }
 
-/// The full BN254 witness vector `w = (1, public..., private...)`, length `n_vars`.
-pub type Witness = WitnessOf<Bn254>;
-
-/// [`Witness`] on curve `C`. The values are zeroed when it drops, on every path, so no
+/// The full witness vector `w = (1, public..., private...)` on curve `C`, length `n_vars`.
+/// The values are zeroed when it drops, on every path, so no
 /// holder has to remember to; it reads as a slice through `Deref`.
-pub struct WitnessOf<C: Curve>(pub Wiped<C::ScalarField>);
+pub struct Witness<C: Curve>(pub Wiped<C::ScalarField>);
 
-impl<C: Curve> core::ops::Deref for WitnessOf<C> {
+impl<C: Curve> core::ops::Deref for Witness<C> {
     type Target = [C::ScalarField];
     fn deref(&self) -> &[C::ScalarField] {
         &self.0
     }
 }
 
-impl<C: Curve> core::ops::DerefMut for WitnessOf<C> {
+impl<C: Curve> core::ops::DerefMut for Witness<C> {
     fn deref_mut(&mut self) -> &mut [C::ScalarField] {
         &mut self.0
     }
 }
 
 /// A witness built in memory, which from here on wipes itself.
-impl<C: Curve> From<Vec<C::ScalarField>> for WitnessOf<C> {
+impl<C: Curve> From<Vec<C::ScalarField>> for Witness<C> {
     fn from(v: Vec<C::ScalarField>) -> Self {
         Self(v.into())
     }
 }
 
-impl<C: Curve> WitnessOf<C> {
+impl<C: Curve> Witness<C> {
     /// Native only; the browser has no filesystem, so it uses [`Witness::from_bytes`].
     #[cfg(not(target_family = "wasm"))]
     pub fn load(path: &std::path::Path) -> Result<Self, super::FormatError> {

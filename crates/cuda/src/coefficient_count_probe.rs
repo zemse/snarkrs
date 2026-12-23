@@ -20,7 +20,7 @@ struct Counts {
 }
 
 impl Counts {
-    fn new(c: &Coefficients, witness: &[Fr], n: usize, cap: u32) -> Result<Self, ProveError> {
+    fn new(c: &Coefficients<Fr>, witness: &[Fr], n: usize, cap: u32) -> Result<Self, ProveError> {
         let (batches, _) = probe_coefficient_schedule(n, cap)?;
         if witness.is_empty() || u32::try_from(witness.len()).is_err() {
             return Err(bad(

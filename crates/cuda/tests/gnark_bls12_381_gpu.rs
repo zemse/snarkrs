@@ -31,8 +31,8 @@ use snarkrs_ceremony::CeremonyCurve;
 use snarkrs_cuda::bls12_381::BlsCudaBackend;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{CurveGroup, Field};
-use snarkrs_formats::wtns::WitnessOf;
-use snarkrs_formats::ProvingKeyOf;
+use snarkrs_formats::wtns::Witness;
+use snarkrs_formats::ProvingKey;
 use snarkrs_gnark::proof::write_public;
 use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
 use snarkrs_gnark_convert::gnark_rows;
@@ -74,7 +74,7 @@ fn backend() -> Option<BlsCudaBackend> {
     }
 }
 
-fn toy_key() -> (ProvingKeyOf<Bls12_381>, Vk) {
+fn toy_key() -> (ProvingKey<Bls12_381>, Vk) {
     let vk = Vk::read(&toy("vk.bin")).unwrap();
     let pk = Pk::read_dump(&toy("pk.dump"))
         .unwrap()
@@ -254,8 +254,8 @@ fn converted_circom_keys_prove_as_bls_cpu_does() {
             resources::skip(format_args!("no {}", dir.display()));
             continue;
         }
-        let zkey = ProvingKeyOf::<Bls12_381>::load(&dir.join("circuit.zkey")).unwrap();
-        let w = WitnessOf::<Bls12_381>::load(&dir.join("circuit.wtns"))
+        let zkey = ProvingKey::<Bls12_381>::load(&dir.join("circuit.zkey")).unwrap();
+        let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns"))
             .unwrap()
             .0;
         let [aw, bw] = gnark_rows(&zkey, &w).unwrap();

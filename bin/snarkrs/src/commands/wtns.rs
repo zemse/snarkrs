@@ -218,7 +218,7 @@ fn write_witness<C: CliCurve>(
     sanity_check: bool,
     out: &Path,
 ) -> Result<(), WitnessError> {
-    let w = snarkrs_formats::wtns::WitnessOf::<C>::from(wasm_witness(calc, input, sanity_check)?);
+    let w = snarkrs_formats::wtns::Witness::<C>::from(wasm_witness(calc, input, sanity_check)?);
     snarkrs_witness::write_wtns(out, &w)
 }
 

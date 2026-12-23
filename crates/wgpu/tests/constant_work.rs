@@ -36,6 +36,7 @@ mod common;
 mod gpulock;
 
 use common::{exclusive, median, read_words, storage_words, submit_sealed};
+use snarkrs_field::Bn254;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -77,13 +78,13 @@ struct Artifact {
 
 impl Artifact {
     fn key(&self) -> ProvingKey {
-        ProvingKey::load(&self.dir.join("circuit.zkey")).expect("circuit.zkey")
+        ProvingKey::<Bn254>::load(&self.dir.join("circuit.zkey")).expect("circuit.zkey")
     }
-    fn witness(&self) -> Witness {
-        Witness::load(&self.dir.join("circuit.wtns")).expect("circuit.wtns")
+    fn witness(&self) -> Witness<Bn254> {
+        Witness::<Bn254>::load(&self.dir.join("circuit.wtns")).expect("circuit.wtns")
     }
-    fn vkey(&self) -> VerifyingKey {
-        VerifyingKey::from_json(&self.dir.join("vkey.json")).expect("vkey.json")
+    fn vkey(&self) -> VerifyingKey<Bn254> {
+        VerifyingKey::<Bn254>::from_json(&self.dir.join("vkey.json")).expect("vkey.json")
     }
 }
 

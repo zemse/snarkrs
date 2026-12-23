@@ -414,9 +414,10 @@ fn native_binaries_work_where_the_wasm_did() {
 
     // A binary from another circuit: the witness has the wrong number of wires.
     let other = dir.join("other.wtns");
-    let mut w = snarkrs_formats::wtns::Witness::load(&tiny.join("circuit.wtns"))
-        .unwrap()
-        .0;
+    let mut w =
+        snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&tiny.join("circuit.wtns"))
+            .unwrap()
+            .0;
     w.push(w[1]);
     std::fs::write(&other, snarkrs_witness::wtns_bytes_of(&w)).unwrap();
     let wrong = stand_in(&dir, "wrong", &other);

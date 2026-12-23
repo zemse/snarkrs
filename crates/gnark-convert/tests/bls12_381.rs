@@ -12,8 +12,8 @@ use common::*;
 use snarkrs_ceremony::CeremonyCurve;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{Bn254, Field, Zero};
-use snarkrs_formats::wtns::WitnessOf;
-use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
+use snarkrs_formats::wtns::Witness;
+use snarkrs_formats::{ProvingKey, VerifyingKey};
 use snarkrs_gnark::proof::{read_proof, write_public};
 use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
 use snarkrs_gnark_convert::proof::*;
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 type Pk = GnarkProvingKeyOf<Bls12_381>;
 type Vk = GnarkVerifyingKeyOf<Bls12_381>;
-type Zkey = ProvingKeyOf<Bls12_381>;
+type Zkey = ProvingKey<Bls12_381>;
 
 fn fft() -> &'static <Bls12_381 as CeremonyCurve>::GroupFft<'static> {
     Bls12_381::cpu_group_fft()
@@ -232,7 +232,7 @@ fn bls_circom_zkeys_prove_on_the_gnark_path() {
             continue;
         };
         let zkey = Zkey::load(&dir.join("circuit.zkey")).unwrap();
-        let w = WitnessOf::<Bls12_381>::load(&dir.join("circuit.wtns"))
+        let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns"))
             .unwrap()
             .0;
         let [aw, bw] = gnark_rows(&zkey, &w).unwrap();
@@ -257,7 +257,7 @@ fn bls_circom_zkeys_prove_on_the_gnark_path() {
             snarkrs_gnark::prove(&*circuit, &witness, &mut rng, &mut StageTimings::default())
                 .unwrap();
 
-        let vkey = VerifyingKeyOf::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
+        let vkey = VerifyingKey::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
         let public_json = std::fs::read_to_string(dir.join("public.json")).unwrap();
         let public = public_from_str::<Fr>(&public_json).unwrap();
         verify(&vkey, &public, &proof).unwrap();
@@ -291,7 +291,7 @@ fn bls_proofs_and_keys_cross_both_ways() {
             continue;
         };
         let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
-        let vk = VerifyingKeyOf::<Bls12_381>::from_json_str(&read("vkey.json")).unwrap();
+        let vk = VerifyingKey::<Bls12_381>::from_json_str(&read("vkey.json")).unwrap();
         assert_eq!(
             snarkjs_vk(&gnark_vk_from_snarkjs(&vk, None, None)),
             read("vkey.json")

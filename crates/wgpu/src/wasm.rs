@@ -234,7 +234,7 @@ pub fn bytes_free(ptr: *mut u8, len: usize) -> Result<(), JsError> {
 #[wasm_bindgen]
 pub fn zkey_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
     let bytes = take(ptr, len)?;
-    let pk = ProvingKey::from_bytes(bytes).map_err(js)?;
+    let pk = ProvingKey::<Bn254>::from_bytes(bytes).map_err(js)?;
     with_state(|s| {
         s.pk = Some(pk);
         // A new key invalidates the uploaded one. Silently keeping the old circuit is how a
@@ -265,7 +265,7 @@ pub fn unload() -> Result<(), JsError> {
 #[wasm_bindgen]
 pub fn wtns_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
     let bytes = take(ptr, len)?;
-    let w = Witness::from_bytes(bytes).map_err(js)?;
+    let w = Witness::<Bn254>::from_bytes(bytes).map_err(js)?;
     with_state(|s| {
         s.witness = Some(Rc::new(w.0));
         Ok(())
@@ -902,7 +902,7 @@ pub fn cpu_prepare() -> Result<String, JsError> {
 /// with the prover is the only oracle that catches the two of them being wrong together.
 #[wasm_bindgen]
 pub fn verify(vkey_json: &str, public_json: &str, proof_json: &str) -> Result<bool, JsError> {
-    let vk = VerifyingKey::from_json_str(vkey_json).map_err(js)?;
+    let vk = VerifyingKey::<Bn254>::from_json_str(vkey_json).map_err(js)?;
     let public = json::public_from_str::<Fr>(public_json).map_err(js)?;
     let proof = json::proof_from_str::<Bn254>(proof_json).map_err(js)?;
     // Only a failed pairing is `false`. The wrong number of public signals, or a key with no

@@ -36,8 +36,7 @@ use ark_std::rand::{rngs::StdRng, SeedableRng};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{Bn254, Domain, One, PrimeField, Zero};
-use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
-use snarkrs_formats::{Matrix, ProvingKeyOf};
+use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey, VerifyingKey};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
 use snarkrs_msm::bls12_381::{
@@ -469,7 +468,7 @@ fn msm_counts(name: &str, g2: bool, infinity: &[bool], scalars: &[Fr], threads: 
     );
 }
 
-fn counts(pk: &ProvingKeyOf<Bls12_381>, w: &[Fr], h: &[Fr]) {
+fn counts(pk: &ProvingKey<Bls12_381>, w: &[Fr], h: &[Fr]) {
     let threads = rayon::current_num_threads();
     let n = pk.domain_size;
     let log = n.trailing_zeros() as u64;
@@ -590,7 +589,7 @@ fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1e3
 }
 
-fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381>, w: &[Fr]) {
+fn segments(dir: &Path, pk: ProvingKey<Bls12_381>, pk2: ProvingKey<Bls12_381>, w: &[Fr]) {
     let rounds: usize = std::env::var("ROUNDS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -601,7 +600,7 @@ fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381
     let n = circuit.domain_size();
     let n_pub = circuit.n_public();
     let public = w[1..=n_pub].to_vec();
-    let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+    let vk = VerifyingKey::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
     let mut t = StageTimings::default();
     let h = circuit
         .compute_h(w, &mut t)
@@ -914,8 +913,10 @@ fn main() {
     }
     let dir = std::path::PathBuf::from(first);
     let mode = args.next().unwrap_or_else(|| "both".into());
-    let pk = || ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
-    let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    let pk = || ProvingKey::<Bls12_381>::load_unchecked(&dir.join("circuit.zkey")).unwrap();
+    let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns"))
+        .unwrap()
+        .0;
     if mode == "counts" || mode == "both" {
         let key = pk();
         let circuit = BlsCpuBackend::new().prepare(pk()).unwrap();

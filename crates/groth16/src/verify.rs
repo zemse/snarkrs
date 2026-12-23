@@ -8,7 +8,7 @@ use crate::{Groth16Curve, ProofOf};
 use ark_ec::pairing::MillerLoopOutput;
 use rayon::prelude::*;
 use snarkrs_field::*;
-use snarkrs_formats::{Blinding, VerifyingKeyOf};
+use snarkrs_formats::{Blinding, VerifyingKey};
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +45,7 @@ pub enum VerifyError {
 ///
 /// A proof that verifies is malleable. See [`Proof`] for why that matters to the caller.
 pub fn verify<C: Groth16Curve>(
-    vk: &VerifyingKeyOf<C>,
+    vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
@@ -56,7 +56,7 @@ pub fn verify<C: Groth16Curve>(
 /// loops rather than before them. A proof that fails the points check is refused with that
 /// error whatever the pairing says.
 fn checked_pairing<C: Groth16Curve>(
-    vk: &VerifyingKeyOf<C>,
+    vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
@@ -73,7 +73,7 @@ fn checked_pairing<C: Groth16Curve>(
 /// only: passing it proves nothing, since anyone can forge a proof against a key with no
 /// phase-2 contribution; it still catches a proof the prover got wrong.
 pub fn verify_with<C: Groth16Curve>(
-    vk: &VerifyingKeyOf<C>,
+    vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
     blinding: Blinding,
@@ -116,7 +116,7 @@ pub fn check_proof<C: Curve>(proof: &ProofOf<C>) -> Result<(), VerifyError> {
 /// of BN254 and of arkworks' arithmetic, not something this signature promises. A key
 /// with every pair degenerate makes it accept everything.
 pub fn verify_unchecked<C: Groth16Curve>(
-    vk: &VerifyingKeyOf<C>,
+    vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
@@ -143,7 +143,7 @@ pub fn verify_unchecked<C: Groth16Curve>(
 /// key-only parts taken from a per-process cache of the last few keys rather than
 /// recomputed on every call. The first call on a key pays for building its entry.
 pub fn verify_cached<C: Groth16Curve>(
-    vk: &VerifyingKeyOf<C>,
+    vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
@@ -152,7 +152,7 @@ pub fn verify_cached<C: Groth16Curve>(
 
 /// [`verify_with`] with the cache of [`verify_cached`].
 pub fn verify_cached_with<C: Groth16Curve>(
-    vk: &VerifyingKeyOf<C>,
+    vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
     blinding: Blinding,
@@ -162,7 +162,7 @@ pub fn verify_cached_with<C: Groth16Curve>(
 }
 
 fn checked_pairing_cached<C: Groth16Curve>(
-    vk: &VerifyingKeyOf<C>,
+    vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
     proof: &ProofOf<C>,
 ) -> Result<(), VerifyError> {
@@ -206,7 +206,7 @@ pub struct PreparedKey<C: Pairing> {
 const PREPARED_KEYS: usize = 8;
 
 impl<C: Groth16Curve> PreparedKey<C> {
-    fn cached(vk: &VerifyingKeyOf<C>) -> Arc<Self> {
+    fn cached(vk: &VerifyingKey<C>) -> Arc<Self> {
         let points = (vk.alpha_g1, vk.beta_g2, vk.gamma_g2, vk.delta_g2);
         let found = C::prepared_keys()
             .lock()
@@ -249,7 +249,7 @@ fn miller_loop<C: Pairing>(pairs: [(C::G1Affine, C::G2Affine); 4]) -> MillerLoop
 /// Aggregate the public inputs: `L_bar = sum_i w_i * IC[i]`. An MSM over `n_public + 1`
 /// points, small enough that one scalar multiplication per point is the right choice.
 pub fn aggregate_public<C: Groth16Curve>(
-    vk: &VerifyingKeyOf<C>,
+    vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
 ) -> Result<C::G1, VerifyError> {
     // `VerifyingKey`'s fields are public, so a key reaching here need not have come through
@@ -285,7 +285,7 @@ mod tests {
     /// turned that bounds check into a SIGABRT. It must be an error instead.
     #[test]
     fn an_empty_ic_is_an_error_and_not_a_panic() {
-        let vk = VerifyingKey {
+        let vk = VerifyingKey::<Bn254> {
             alpha_g1: G1Affine::identity(),
             beta_g2: G2Affine::identity(),
             gamma_g2: G2Affine::identity(),
@@ -343,7 +343,7 @@ mod tests {
         const ALLOW: Blinding = Blinding::AllowForBenchmarks;
         let g1 = |k: u64| (G1Affine::generator() * Fr::from(k)).into_affine();
         let g2 = |k: u64| (G2Affine::generator() * Fr::from(k)).into_affine();
-        let key = |alpha_g1| VerifyingKey {
+        let key = |alpha_g1| VerifyingKey::<Bn254> {
             alpha_g1,
             beta_g2: g2(5),
             gamma_g2: g2(7),

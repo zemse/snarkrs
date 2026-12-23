@@ -22,7 +22,7 @@ use std::process::Command;
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{AffineRepr, CurveGroup, PrimeField};
-use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
+use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::ark_cpu::ArkCpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, PreparedCircuit, StageTimings};
 
@@ -48,9 +48,9 @@ fn artifacts(test: &str, files: &[&str]) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit<Bls12_381>>, Witness) {
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-    let w = Witness::load(&dir.join("circuit.wtns")).unwrap();
+fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit<Bls12_381>>, Witness<Bls12_381>) {
+    let pk = ProvingKey::<Bls12_381>::load(&dir.join("circuit.zkey")).unwrap();
+    let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns")).unwrap();
     (ArkCpuBackend::new().prepare(pk).unwrap(), w)
 }
 
@@ -156,7 +156,7 @@ fn proofs_verify_both_ways() {
         &["circuit.wtns", "vkey.json", "public.json", "proof.json"],
     ) {
         let (circuit, w) = prepared(&dir);
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let vk = VerifyingKey::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
         let mut t = StageTimings::default();
         let start = std::time::Instant::now();
         let proof = prove::prove(circuit.as_ref(), &w, &mut rng, &mut t).unwrap();
@@ -241,10 +241,14 @@ fn ark_cpu_on_bn254_is_the_cpu_backend() {
             continue;
         }
         found += 1;
-        let pk = || snarkrs_formats::ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let w = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
-            .unwrap()
-            .0;
+        let pk = || {
+            snarkrs_formats::ProvingKey::<snarkrs_field::Bn254>::load(&dir.join("circuit.zkey"))
+                .unwrap()
+        };
+        let w =
+            snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&dir.join("circuit.wtns"))
+                .unwrap()
+                .0;
         let fast = CpuBackend::new().prepare(pk()).unwrap();
         let ark = ArkCpuBackend::new().prepare(pk()).unwrap();
         let mut t = StageTimings::default();

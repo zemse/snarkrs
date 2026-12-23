@@ -199,7 +199,9 @@ mod tests {
         let w = vec![Fr::from(1u64), Fr::from(21u64), -Fr::from(1u64)];
         let bytes = wtns_bytes_of(&w);
         assert_eq!(bytes.len(), 44 + 32 + 32 * 3);
-        let back = snarkrs_formats::wtns::Witness::from_bytes(bytes).unwrap().0;
+        let back = snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::from_bytes(bytes)
+            .unwrap()
+            .0;
         assert_eq!(back[..], w[..]);
     }
 

@@ -36,7 +36,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId, ADX_BMI2};
-use snarkrs_formats::{probe, wtns::WitnessOf, ProvingKeyOf, VerifyingKeyOf};
+use snarkrs_formats::{probe, wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::{
     prove::prove_unchecked, verify::verify, Backend, MsmSplit, ProofOf, StageTimings,
 };
@@ -244,7 +244,7 @@ fn run_mode<C: CliCurve>(
 /// mode, at its first rep.
 fn backend<C: CliCurve>(
     args: &Args,
-    pk: &ProvingKeyOf<C>,
+    pk: &ProvingKey<C>,
     witness: &[C::ScalarField],
     residency: Residency,
     first: bool,
@@ -338,7 +338,7 @@ fn check_foreign_verify_output(out: &std::process::Output) -> Result<()> {
 fn cold_inprocess<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> {
     // The verifying key is not part of proving, so it is loaded once and stays out of
     // every timed region in both modes.
-    let vk = VerifyingKeyOf::<C>::from_json(&v.vkey())
+    let vk = VerifyingKey::<C>::from_json(&v.vkey())
         .with_context(|| format!("{}: loading vkey.json", v.name))?;
     let mut rng = ark_std::rand::thread_rng();
     let mut rows = Vec::with_capacity(args.reps);
@@ -348,7 +348,7 @@ fn cold_inprocess<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Re
         let start = Instant::now();
 
         let load_witness = || {
-            WitnessOf::<C>::load(&v.wtns())
+            Witness::<C>::load(&v.wtns())
                 .with_context(|| format!("{}: loading circuit.wtns", v.name))
                 .map(|w| w.0)
         };
@@ -411,11 +411,11 @@ fn cold_inprocess<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Re
 }
 
 fn cold_process<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> {
-    let vk = VerifyingKeyOf::<C>::from_json(&v.vkey())
+    let vk = VerifyingKey::<C>::from_json(&v.vkey())
         .with_context(|| format!("{}: loading vkey.json", v.name))?;
     // The expected public signals come from the witness, read once outside the timed
     // region: the child has to prove this witness, not merely produce a valid proof.
-    let witness = WitnessOf::<C>::load(&v.wtns())
+    let witness = Witness::<C>::load(&v.wtns())
         .with_context(|| format!("{}: loading circuit.wtns", v.name))?
         .0;
     let public = public_of(&witness, vk.ic.len().saturating_sub(1))?;
@@ -512,15 +512,15 @@ fn prove_command(
 }
 
 fn warm<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Result<Vec<Row>> {
-    let vk = VerifyingKeyOf::<C>::from_json(&v.vkey())
+    let vk = VerifyingKey::<C>::from_json(&v.vkey())
         .with_context(|| format!("{}: loading vkey.json", v.name))?;
     let mut rng = ark_std::rand::thread_rng();
 
     let start = Instant::now();
-    let pk = ProvingKeyOf::<C>::load(&v.zkey())
+    let pk = ProvingKey::<C>::load(&v.zkey())
         .with_context(|| format!("{}: loading circuit.zkey", v.name))?;
     let n_public = pk.n_public;
-    let witness = WitnessOf::<C>::load(&v.wtns())
+    let witness = Witness::<C>::load(&v.wtns())
         .with_context(|| format!("{}: loading circuit.wtns", v.name))?
         .0;
     let circuit = backend::<C>(args, &pk, &witness, Residency::Resident, true)?.prepare(pk)?;

@@ -14,13 +14,13 @@ mod resources {
 
 use std::path::{Path, PathBuf};
 
-use snarkrs_field::bls12_381::{Fq, Fr};
+use snarkrs_field::bls12_381::{Bls12_381, Fq, Fr};
 use snarkrs_field::{CurveId, PrimeField};
 use snarkrs_formats::export_json::{
     wtns_export_json, zkey_export_json, zkey_export_verificationkey,
 };
 use snarkrs_formats::probe;
-use snarkrs_formats::{bls12_381, FormatError};
+use snarkrs_formats::{wtns::Witness, FormatError, ProvingKey, VerifyingKey};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts-bls12381")
@@ -89,7 +89,7 @@ fn the_key_is_what_snarkjs_exports() {
         "the_key_is_what_snarkjs_exports",
         &["zkey.json", "vkey.json"],
     ) {
-        let pk = bls12_381::ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+        let pk = ProvingKey::<Bls12_381>::load(&dir.join("circuit.zkey")).unwrap();
         let z = json(&dir.join("zkey.json"));
         assert_eq!(z["n8q"], 48);
         assert_eq!(pk.n_vars, z["nVars"].as_u64().unwrap() as usize);
@@ -159,7 +159,7 @@ fn the_key_is_what_snarkjs_exports() {
         theirs.sort();
         assert_eq!(ours, theirs, "{} section 4", dir.display());
 
-        let vk = bls12_381::VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let vk = VerifyingKey::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
         assert_eq!(vk.alpha_g1, pk.vk.alpha_g1);
         assert_eq!(vk.beta_g2, pk.vk.beta_g2);
         assert_eq!(vk.gamma_g2, pk.vk.gamma_g2);
@@ -171,7 +171,7 @@ fn the_key_is_what_snarkjs_exports() {
 #[test]
 fn the_witness_is_what_snarkjs_exports() {
     for dir in artifacts("the_witness_is_what_snarkjs_exports", &["wtns.json"]) {
-        let w = bls12_381::Witness::load(&dir.join("circuit.wtns"))
+        let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns"))
             .unwrap()
             .0;
         let theirs: Vec<String> = serde_json::from_value(json(&dir.join("wtns.json"))).unwrap();
@@ -185,8 +185,8 @@ fn the_witness_is_what_snarkjs_exports() {
 fn every_artifact_loads_checked() {
     for dir in artifacts("every_artifact_loads_checked", &["circuit.wtns"]) {
         let t = std::time::Instant::now();
-        let pk = bls12_381::ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let w = bls12_381::Witness::load(&dir.join("circuit.wtns"))
+        let pk = ProvingKey::<Bls12_381>::load(&dir.join("circuit.zkey")).unwrap();
+        let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns"))
             .unwrap()
             .0;
         eprintln!(
@@ -217,18 +217,21 @@ fn a_file_of_the_other_curve_is_refused_by_name() {
             other => panic!("{}: {other}", dir.display()),
         };
         let bn = |e| wrong(e, CurveId::Bn254, CurveId::Bls12_381);
-        bn(snarkrs_formats::ProvingKey::load(&dir.join("circuit.zkey"))
-            .err()
-            .unwrap());
         bn(
-            snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
+            snarkrs_formats::ProvingKey::<snarkrs_field::Bn254>::load(&dir.join("circuit.zkey"))
                 .err()
                 .unwrap(),
         );
-        let e = snarkrs_formats::ProvingKey::load(&dir.join("circuit.zkey"))
-            .err()
-            .unwrap()
-            .to_string();
+        bn(
+            snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&dir.join("circuit.wtns"))
+                .err()
+                .unwrap(),
+        );
+        let e =
+            snarkrs_formats::ProvingKey::<snarkrs_field::Bn254>::load(&dir.join("circuit.zkey"))
+                .err()
+                .unwrap()
+                .to_string();
         assert_eq!(
             e,
             "unsupported curve: expected BN254, the file is on BLS12-381"
@@ -236,7 +239,7 @@ fn a_file_of_the_other_curve_is_refused_by_name() {
     }
     let bn254 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts/tiny_mul");
     if bn254.join("circuit.zkey").is_file() {
-        match bls12_381::ProvingKey::load(&bn254.join("circuit.zkey")) {
+        match ProvingKey::<Bls12_381>::load(&bn254.join("circuit.zkey")) {
             Err(FormatError::WrongCurve { expected, found }) => {
                 assert_eq!(
                     (expected, found),
@@ -246,7 +249,7 @@ fn a_file_of_the_other_curve_is_refused_by_name() {
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("a BN254 key loaded as BLS12-381"),
         }
-        assert!(bls12_381::Witness::load(&bn254.join("circuit.wtns")).is_err());
+        assert!(Witness::<Bls12_381>::load(&bn254.join("circuit.wtns")).is_err());
     }
 }
 
@@ -256,7 +259,7 @@ fn a_vkey_names_its_curve() {
     for dir in artifacts("a_vkey_names_its_curve", &["vkey.json"]) {
         let text = std::fs::read_to_string(dir.join("vkey.json")).unwrap();
         assert!(text.contains("\"curve\": \"bls12381\""));
-        let e = snarkrs_formats::VerifyingKey::from_json_str(&text)
+        let e = snarkrs_formats::VerifyingKey::<snarkrs_field::Bn254>::from_json_str(&text)
             .err()
             .unwrap()
             .to_string();
@@ -265,13 +268,13 @@ fn a_vkey_names_its_curve() {
         let big = format!("\"{}\"", num_bigint::BigUint::from(1u8) << 384);
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         let x = v["vk_alpha_1"][0].to_string();
-        let e = bls12_381::VerifyingKey::from_json_str(&text.replacen(&x, &big, 1))
+        let e = VerifyingKey::<Bls12_381>::from_json_str(&text.replacen(&x, &big, 1))
             .err()
             .unwrap()
             .to_string();
         assert!(e.contains("not less than the field modulus"), "{e}");
         let q = format!("\"{}\"", num_bigint::BigUint::from(Fq::MODULUS));
-        let e = bls12_381::VerifyingKey::from_json_str(&text.replacen(&x, &q, 1))
+        let e = VerifyingKey::<Bls12_381>::from_json_str(&text.replacen(&x, &q, 1))
             .err()
             .unwrap()
             .to_string();
@@ -362,7 +365,7 @@ fn section_offset(bytes: &[u8], id: u32) -> usize {
 #[test]
 fn the_default_load_checks_the_curve_and_the_opt_in_the_subgroup() {
     use ark_ec::short_weierstrass::Affine;
-    use snarkrs_field::bls12_381::{g1, Bls12_381};
+    use snarkrs_field::bls12_381::g1;
     use snarkrs_field::{AffineRepr, Curve};
     // One artifact is enough; the rest only add load time.
     let Some(dir) = artifacts(
@@ -374,7 +377,7 @@ fn the_default_load_checks_the_curve_and_the_opt_in_the_subgroup() {
         return;
     };
     let zkey = dir.join("circuit.zkey");
-    bls12_381::ProvingKey::load_subgroup_checked(&zkey).unwrap();
+    ProvingKey::<Bls12_381>::load_subgroup_checked(&zkey).unwrap();
     let point = (1u64..)
         .find_map(|x| {
             Affine::<g1::Config>::get_point_from_x_unchecked(Fq::from(x), false)
@@ -390,8 +393,8 @@ fn the_default_load_checks_the_curve_and_the_opt_in_the_subgroup() {
     std::fs::create_dir_all(&dir).unwrap();
     let bad = dir.join("bad.zkey");
     std::fs::write(&bad, &bytes).unwrap();
-    bls12_381::ProvingKey::load(&bad).unwrap();
-    let e = bls12_381::ProvingKey::load_subgroup_checked(&bad)
+    ProvingKey::<Bls12_381>::load(&bad).unwrap();
+    let e = ProvingKey::<Bls12_381>::load_subgroup_checked(&bad)
         .err()
         .unwrap()
         .to_string();

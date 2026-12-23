@@ -20,7 +20,7 @@ use crate::{mismatch, ConvertCurve, ConvertError};
 use rayon::prelude::*;
 use snarkrs_ceremony::write::{g1_lem_into, g2_lem_into};
 use snarkrs_field::*;
-use snarkrs_formats::{HBasis, ProvingKeyOf};
+use snarkrs_formats::{HBasis, ProvingKey};
 use snarkrs_gnark::pk::DumpHeader;
 use snarkrs_gnark::{raw_g1, raw_g2, GnarkProvingKeyOf, GnarkVerifyingKeyOf, DUMP_MARKER};
 use std::io::Write;
@@ -36,7 +36,7 @@ const WRITE_BATCH: usize = 1 << 16;
 ///
 /// Any [`ConvertCurve`]: `fft` is the ceremony's group FFT for `C`.
 pub fn gnark_keys<C: ConvertCurve>(
-    pk: &ProvingKeyOf<C>,
+    pk: &ProvingKey<C>,
     fft: &C::GroupFft<'_>,
 ) -> Result<(GnarkProvingKeyOf<C>, GnarkVerifyingKeyOf<C>), ConvertError> {
     if pk.h_basis != HBasis::SnarkjsOddCoset {

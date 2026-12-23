@@ -18,7 +18,7 @@
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{powers, Domain, Field};
-use snarkrs_formats::CoefficientsOf;
+use snarkrs_formats::Coefficients;
 use snarkrs_gpu_layout::as_bytes;
 use snarkrs_gpu_layout::bls12_381::PackedFr;
 use snarkrs_groth16::ProveError;
@@ -92,7 +92,7 @@ impl HTables {
         device: &WgpuBackend,
         domain: &Domain<Bls12_381>,
         shift: Fr,
-        coeffs: &CoefficientsOf<Fr>,
+        coeffs: &Coefficients<Fr>,
         gnark: bool,
         work: Work,
     ) -> Result<Self, ProveError> {

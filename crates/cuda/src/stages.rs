@@ -385,7 +385,7 @@ impl Drop for Staging {
 /// Whether every nonzero's value id is its own position, A's then B's, over a table of
 /// exactly those values: a key the loader did not intern. The gather then indexes the table
 /// by position and the ids stay on the host.
-fn ids_are_positions(c: &Coefficients) -> bool {
+fn ids_are_positions(c: &Coefficients<Fr>) -> bool {
     use rayon::prelude::*;
     let [a, b] = &c.value_id;
     c.values.len() == a.len() + b.len()
@@ -2046,10 +2046,12 @@ mod tests {
         let f = |x: u64| Fr::from(x);
         let rp = || [vec![0, 2, 3], vec![0, 1, 1]];
         let sg = || [vec![0, 1, 1], vec![2]];
-        let distinct = Coefficients::from_values(rp(), sg(), [vec![f(1), f(2), f(3)], vec![f(4)]]);
+        let distinct =
+            Coefficients::<Fr>::from_values(rp(), sg(), [vec![f(1), f(2), f(3)], vec![f(4)]]);
         assert_eq!(distinct.value_id, [vec![0, 1, 2], vec![3]]);
         assert!(ids_are_positions(&distinct));
-        let shared = Coefficients::from_values(rp(), sg(), [vec![f(1), f(2), f(1)], vec![f(2)]]);
+        let shared =
+            Coefficients::<Fr>::from_values(rp(), sg(), [vec![f(1), f(2), f(1)], vec![f(2)]]);
         assert_eq!(shared.values.len(), 2);
         assert!(!ids_are_positions(&shared));
         let with = |value_id: [Vec<u32>; 2]| Coefficients {
@@ -2061,8 +2063,11 @@ mod tests {
         assert!(ids_are_positions(&with([vec![0, 1, 2], vec![3]])));
         assert!(!ids_are_positions(&with([vec![1, 0, 2], vec![3]])));
         assert!(!ids_are_positions(&with([vec![0, 1, 2], vec![0]])));
-        let empty =
-            Coefficients::from_values(Default::default(), Default::default(), Default::default());
+        let empty = Coefficients::<Fr>::from_values(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
         assert!(ids_are_positions(&empty));
     }
 
@@ -2084,14 +2089,16 @@ mod tests {
         };
         for name in ["tiny_mul", "sha256"] {
             let dir = root.join(name);
-            let mut pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("proving key");
-            let w = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
-                .expect("witness")
-                .0;
+            let mut pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("proving key");
+            let w = snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(
+                &dir.join("circuit.wtns"),
+            )
+            .expect("witness")
+            .0;
             let c = &pk.coeffs;
             let dense = [c.dense(0), c.dense(1)];
             let interned =
-                Coefficients::from_values(c.row_ptr.clone(), c.signal.clone(), dense.clone());
+                Coefficients::<Fr>::from_values(c.row_ptr.clone(), c.signal.clone(), dense.clone());
             let n_a = dense[0].len() as u32;
             let positional = Coefficients {
                 row_ptr: c.row_ptr.clone(),
@@ -2138,10 +2145,12 @@ mod tests {
         let unfused = std::env::var_os("G16_CUDA_UNFUSED").is_some();
         for name in ["tiny_mul", "sha256"] {
             let dir = root.join(name);
-            let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("proving key");
-            let w = snarkrs_formats::wtns::Witness::load(&dir.join("circuit.wtns"))
-                .expect("witness")
-                .0;
+            let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("proving key");
+            let w = snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(
+                &dir.join("circuit.wtns"),
+            )
+            .expect("witness")
+            .0;
             let stages = CudaStages::new(&cuda, &pk).unwrap();
             for _ in 0..2 {
                 let before = stages.launches.load(Ordering::Relaxed);

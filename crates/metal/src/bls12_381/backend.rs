@@ -42,7 +42,7 @@ use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_field::{CurveGroup, Zero};
-use snarkrs_formats::ProvingKeyOf;
+use snarkrs_formats::ProvingKey;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedG1Affine, PackedScalar, FR_MODULUS};
 use snarkrs_groth16::g2_split::{permille_from_env, G2Share};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
@@ -155,7 +155,7 @@ impl Backend<Bls12_381> for BlsMetalBackend {
 
     fn prepare(
         &self,
-        pk: ProvingKeyOf<Bls12_381>,
+        pk: ProvingKey<Bls12_381>,
     ) -> Result<Box<dyn PreparedCircuit<Bls12_381>>, ProveError> {
         Ok(Box::new(self.prepare_circuit(pk)?))
     }
@@ -165,7 +165,7 @@ impl BlsMetalBackend {
     /// [`Backend::prepare`], unboxed.
     pub fn prepare_circuit(
         &self,
-        pk: ProvingKeyOf<Bls12_381>,
+        pk: ProvingKey<Bls12_381>,
     ) -> Result<BlsMetalCircuit, ProveError> {
         BlsMetalCircuit::new(self.gpu.clone(), pk, self.work)
     }
@@ -176,7 +176,7 @@ impl BlsMetalBackend {
 /// MSM's GLV layout. The key's query vectors and coefficients are dropped once uploaded,
 /// so [`PreparedCircuit::key`] returns them empty.
 pub struct BlsMetalCircuit {
-    pk: ProvingKeyOf<Bls12_381>,
+    pk: ProvingKey<Bls12_381>,
     gpu: Arc<Gpu>,
     stages: StagesResident,
     /// Every G1 base: A, B-in-G1, H, then L, so one dispatch can reach any of them.
@@ -264,7 +264,7 @@ fn g2_step(s: u32, gpu: f64, cpu: f64) -> u32 {
 const MAX_POOLED: usize = 4;
 
 impl BlsMetalCircuit {
-    fn new(gpu: Arc<Gpu>, mut pk: ProvingKeyOf<Bls12_381>, work: Work) -> Result<Self, ProveError> {
+    fn new(gpu: Arc<Gpu>, mut pk: ProvingKey<Bls12_381>, work: Work) -> Result<Self, ProveError> {
         let n_priv = pk.n_vars.checked_sub(pk.n_public + 1).ok_or_else(|| {
             bad(format!(
                 "n_public {} exceeds n_vars {}",
@@ -314,7 +314,7 @@ impl BlsMetalCircuit {
             *q = Vec::new();
         }
         let b_g2_host = std::mem::take(&mut pk.b_g2_query);
-        pk.coeffs = snarkrs_formats::CoefficientsOf {
+        pk.coeffs = snarkrs_formats::Coefficients {
             row_ptr: Default::default(),
             signal: Default::default(),
             value_id: Default::default(),
@@ -1326,7 +1326,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
     fn domain_size(&self) -> usize {
         self.n()
     }
-    fn key(&self) -> &ProvingKeyOf<Bls12_381> {
+    fn key(&self) -> &ProvingKey<Bls12_381> {
         &self.pk
     }
 

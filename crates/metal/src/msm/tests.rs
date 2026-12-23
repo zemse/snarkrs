@@ -39,7 +39,7 @@ use super::window::{
 use super::*;
 use crate::layout::as_bytes;
 use objc2_metal::{MTLBuffer, MTLCommandQueue};
-use snarkrs_field::CurveGroup;
+use snarkrs_field::{Bn254, CurveGroup};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, Backend, StageTimings};
 use std::path::PathBuf;
@@ -1143,8 +1143,10 @@ fn five_msms_against_cpu(name: &str) {
         resources::skip(format_args!("five_msms_against_cpu: no {name} artifact"));
         return;
     };
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-    let witness = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+        .expect("wtns")
+        .0;
 
     // The prepared circuit keeps these two in one buffer and its key without them.
 
@@ -1289,8 +1291,10 @@ fn measure_against_cpu() {
         let Some(dir) = artifact(name) else {
             continue;
         };
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-        let witness = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+            .expect("wtns")
+            .0;
         // The prepared circuit keeps these two in one buffer and its key without them.
         let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
         let circuit = CpuBackend::new().prepare(pk).expect("prepare");
@@ -1419,8 +1423,10 @@ fn measure_per_msm() {
     let m = MetalMsm::new().expect("Metal device");
     for name in ["js_2x2_d16", "js_2x2_d32", "js_8x8_d32", "js_16x16_d32"] {
         let Some(dir) = artifact(name) else { continue };
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-        let witness = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+            .expect("wtns")
+            .0;
         // The prepared circuit keeps these two in one buffer and its key without them.
         let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
         let circuit = CpuBackend::new().prepare(pk).expect("prepare");

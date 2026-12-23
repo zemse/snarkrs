@@ -36,7 +36,7 @@ use ark_serialize::CanonicalSerialize;
 use ark_std::rand::{rngs::StdRng, thread_rng, SeedableRng};
 use snarkrs_cli::artifacts::{variants, Variant};
 use snarkrs_cli::{make_backend, BackendKind};
-use snarkrs_field::{Fr, PrimeField, UniformRand};
+use snarkrs_field::{Bn254, Fr, PrimeField, UniformRand};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::prove::{prove, prove_unchecked, prove_with_blinders};
 use snarkrs_groth16::verify::verify;
@@ -77,8 +77,8 @@ fn reps_for(domain_size: usize) -> usize {
 
 struct Loaded {
     circuit: Box<dyn PreparedCircuit>,
-    vk: VerifyingKey,
-    witness: Witness,
+    vk: VerifyingKey<Bn254>,
+    witness: Witness<Bn254>,
     public: Vec<Fr>,
 }
 
@@ -90,9 +90,12 @@ struct Loaded {
 /// statement nobody asserted. So they are compared here, once per variant, and the rest
 /// of the file uses the witness slice.
 fn load(v: &Variant, backend: BackendKind) -> Loaded {
-    let pk = ProvingKey::load(&v.zkey()).unwrap_or_else(|e| panic!("{}: zkey: {e}", v.name));
-    let witness = Witness::load(&v.wtns()).unwrap_or_else(|e| panic!("{}: wtns: {e}", v.name));
-    let vk = VerifyingKey::from_json(&v.vkey()).unwrap_or_else(|e| panic!("{}: vkey: {e}", v.name));
+    let pk =
+        ProvingKey::<Bn254>::load(&v.zkey()).unwrap_or_else(|e| panic!("{}: zkey: {e}", v.name));
+    let witness =
+        Witness::<Bn254>::load(&v.wtns()).unwrap_or_else(|e| panic!("{}: wtns: {e}", v.name));
+    let vk = VerifyingKey::<Bn254>::from_json(&v.vkey())
+        .unwrap_or_else(|e| panic!("{}: vkey: {e}", v.name));
     let circuit = make_backend(backend)
         .unwrap_or_else(|e| panic!("{}: backend: {e}", v.name))
         .prepare(pk)

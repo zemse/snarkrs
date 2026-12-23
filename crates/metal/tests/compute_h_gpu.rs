@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use objc2_metal::MTLDevice;
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, Backend, HPoly, StageTimings};
 use snarkrs_metal::msm::Work;
@@ -83,8 +83,8 @@ fn gpu_compute_h_matches_the_cpu_backend() {
 
     let mut total = 0usize;
     for (name, dir) in found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
 
         // The CPU oracle, on the same witness.
         let cpu = CpuBackend::new().prepare(pk).unwrap();
@@ -92,7 +92,7 @@ fn gpu_compute_h_matches_the_cpu_backend() {
         let want = cpu.compute_h(&w, &mut tc).unwrap();
         let want = want.to_host().unwrap().to_vec();
 
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         let res = stages.prepare(&pk).unwrap();
         // The premise the one-thread-per-row gather is built on, restated from the key
         // itself rather than quoted. Short ragged rows with many empties is what rules
@@ -175,8 +175,8 @@ fn a_short_witness_is_rejected() {
         return;
     };
     let stages = HStages::new().expect("Metal device");
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-    let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+    let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
     let res = stages.prepare(&pk).unwrap();
     let mut t = StageTimings::default();
     assert!(res.compute_h(&stages, &w[..w.len() - 1], &mut t).is_err());
@@ -192,10 +192,10 @@ fn a_short_witness_is_rejected() {
 fn gpu_compute_h_timing() {
     let stages = HStages::new().expect("Metal device");
     for (name, dir) in artifacts() {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let res = stages.prepare(&pk).unwrap();
-        let cpu_pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+        let cpu_pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         let cpu = CpuBackend::new().prepare(cpu_pk).unwrap();
 
         // The two loops are separate, not interleaved. Interleaving looks fairer and is
@@ -260,8 +260,8 @@ fn gpu_compute_h_timing() {
 fn stage_four_fusion_ab() {
     let stages = HStages::new().expect("Metal device");
     for (name, dir) in artifacts() {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let res = stages.prepare(&pk).unwrap();
 
         let mut fused = Vec::new();

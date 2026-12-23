@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ark_std::rand::rngs::OsRng;
 use snarkrs_cuda::CudaBackend;
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::{json_out::JsonWriter, wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::json::{proof_to_string, public_from_str, public_to_string};
 use snarkrs_groth16::prove::prove_unchecked;
@@ -113,18 +113,18 @@ fn native_executable(path: &Path) -> Result<()> {
 struct Fixture {
     name: &'static str,
     key: ProvingKey,
-    witness: Witness,
-    vk: VerifyingKey,
+    witness: Witness<Bn254>,
+    vk: VerifyingKey<Bn254>,
     public: Vec<Fr>,
     vkey_path: PathBuf,
 }
 
 fn load_fixture(root: &Path, name: &'static str) -> Result<Fixture> {
     let dir = root.join(name);
-    let key = ProvingKey::load(&dir.join("circuit.zkey"))?;
-    let witness = Witness::load(&dir.join("circuit.wtns"))?;
+    let key = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey"))?;
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))?;
     let vkey_path = dir.join("vkey.json");
-    let vk = VerifyingKey::from_json(&vkey_path)?;
+    let vk = VerifyingKey::<Bn254>::from_json(&vkey_path)?;
     if witness.len() != key.n_vars
         || key.n_public >= witness.len()
         || vk.ic.len() != key.n_public + 1

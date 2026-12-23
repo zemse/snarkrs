@@ -48,7 +48,7 @@ pub mod to_zkey;
 
 use snarkrs_ceremony::CeremonyCurve;
 use snarkrs_field::{Curve, Domain, Field, One};
-use snarkrs_formats::ProvingKeyOf;
+use snarkrs_formats::ProvingKey;
 use snarkrs_gnark::GnarkCurve;
 use snarkrs_gnark_solver::SolverField;
 
@@ -198,7 +198,7 @@ pub(crate) fn bitrev(j: usize, bits: u32) -> usize {
 /// order. Rows past the constraints are zero. [`gnark_rows`] is the order a gnark-style
 /// prover of the converted key takes.
 pub fn zkey_rows<C: Curve>(
-    pk: &ProvingKeyOf<C>,
+    pk: &ProvingKey<C>,
     witness: &[C::ScalarField],
 ) -> [Vec<C::ScalarField>; 2] {
     use rayon::prelude::*;
@@ -221,7 +221,7 @@ pub fn zkey_rows<C: Curve>(
 /// the vectors a gnark-style prover of it takes, row `c` being zkey row [`RowMap::zkey_row`]
 /// of `c`. The same as [`zkey_rows`] on BN254.
 pub fn gnark_rows<C: Curve>(
-    pk: &ProvingKeyOf<C>,
+    pk: &ProvingKey<C>,
     witness: &[C::ScalarField],
 ) -> Result<[Vec<C::ScalarField>; 2], ConvertError> {
     use rayon::prelude::*;

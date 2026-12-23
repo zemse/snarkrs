@@ -233,9 +233,10 @@ fn a_failed_self_verify_does_not_suggest_turning_it_off() {
         return;
     };
     let out = scratch("self-verify");
-    let mut w = snarkrs_formats::wtns::Witness::load(&tiny.join("circuit.wtns"))
-        .unwrap()
-        .0;
+    let mut w =
+        snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&tiny.join("circuit.wtns"))
+            .unwrap()
+            .0;
     let last = w.len() - 1;
     w[last] += snarkrs_field::Fr::from(1u64);
     let wtns = out.join("bad.wtns");

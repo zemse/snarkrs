@@ -441,14 +441,14 @@ build compiles only the backend it runs on:
 | `witness-wasm` | `witness` plus circom's `circuit.wasm` on wasmtime |
 
 ```rust
-use snarkrs_lib::{prove, verify, Backend, ProvingKey, StageTimings, Witness};
+use snarkrs_lib::{prove, verify, Backend, Bn254, ProvingKey, StageTimings, Witness};
 
 // warm pk once for repeated proving the same circuit
 let pk = ProvingKey::load("circuit.zkey".as_ref())?;
 let n_public = pk.n_public;
 let circuit = snarkrs_lib::metal::MetalBackend::new()?.prepare(pk)?;
 
-let w = Witness::load("circuit.wtns".as_ref())?;
+let w = Witness::<Bn254>::load("circuit.wtns".as_ref())?;
 let mut t = StageTimings::default();
 let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut t)?;
 

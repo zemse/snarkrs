@@ -17,7 +17,7 @@
 use objc2_metal::{MTLBuffer, MTLComputeCommandEncoder, MTLDevice};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{Domain, Field};
-use snarkrs_formats::{HBasis, ProvingKeyOf};
+use snarkrs_formats::{HBasis, ProvingKey};
 use snarkrs_gpu_layout::bls12_381::PackedFr;
 use snarkrs_groth16::ProveError;
 
@@ -144,7 +144,7 @@ impl StagesResident {
     pub(crate) fn new(
         device: &DeviceRef,
         pipes: &StagePipes,
-        pk: &ProvingKeyOf<Bls12_381>,
+        pk: &ProvingKey<Bls12_381>,
     ) -> Result<Self, ProveError> {
         let gnark = pk.h_basis == HBasis::GnarkBitReversed;
         let domain = if gnark {

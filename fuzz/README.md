@@ -10,15 +10,15 @@ compiles libFuzzer.
 |---|---|
 | `ptau` | `Ptau::from_bytes`, then the header, `info`, the contribution chain and the first points of every section |
 | `ptau_verify` | `phase1::verify`, beacons above 2^12 refused |
-| `zkey` | `ProvingKeyOf::from_bytes` and `from_bytes_unchecked` |
+| `zkey` | `ProvingKey::from_bytes` and `from_bytes_unchecked` |
 | `r1cs` | `R1cs::from_bytes`, the constraints, nonzeros, labels and every coefficient |
-| `wtns` | `WitnessOf::from_bytes` |
+| `wtns` | `Witness::from_bytes` |
 | `gnark_vk` | `GnarkVerifyingKeyOf::from_bytes_with`, compatible and strict |
 | `gnark_proof` | `read_proof` and `read_public` |
 | `gnark_witness` | `GnarkWitnessOf::from_bytes` |
 | `gnark_pk` | `GnarkProvingKeyOf::from_bytes` |
 | `json_proof`, `json_public` | `proof_from_str_with`, `public_from_str_with`, compatible and strict |
-| `json_vkey` | `VerifyingKeyOf::from_json_str_unchecked`, then `check_structure` |
+| `json_vkey` | `VerifyingKey::from_json_str_unchecked`, then `check_structure` |
 | `input_json` | `Input::from_json_str`, then tiny_mul's calculator on each curve |
 | `bellman` | `import_bellman` onto tiny_mul's key, and `bellman_contribute` |
 

@@ -14,7 +14,7 @@
 
 use crate::{check_header_g1, check_header_g2, g1_compressed, GnarkCurve, GnarkError, Reader};
 use snarkrs_field::*;
-use snarkrs_formats::{Strictness, VerifyingKeyOf};
+use snarkrs_formats::{Strictness, VerifyingKey};
 
 /// A BN254 [`GnarkVerifyingKeyOf`].
 pub type GnarkVerifyingKey = GnarkVerifyingKeyOf<Bn254>;
@@ -151,8 +151,8 @@ impl<C: GnarkCurve> GnarkVerifyingKeyOf<C> {
     }
 
     /// snarkrs' verifying key: gnark's `G1.K` is snarkjs' IC, constant wire first.
-    pub fn to_verifying_key(&self) -> VerifyingKeyOf<C> {
-        VerifyingKeyOf {
+    pub fn to_verifying_key(&self) -> VerifyingKey<C> {
+        VerifyingKey {
             alpha_g1: self.alpha_g1,
             beta_g2: self.beta_g2,
             gamma_g2: self.gamma_g2,

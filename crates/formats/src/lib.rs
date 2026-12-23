@@ -43,21 +43,8 @@ use rayon::prelude::*;
 use snarkrs_field::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// BLS12-381's key and witness types, named as the crate root names BN254's.
-pub mod bls12_381 {
-    use snarkrs_field::bls12_381::{Bls12_381, Fr};
-
-    pub type ProvingKey = crate::ProvingKeyOf<Bls12_381>;
-    pub type VerifyingKey = crate::VerifyingKeyOf<Bls12_381>;
-    pub type Coefficients = crate::CoefficientsOf<Fr>;
-    pub type Witness = crate::wtns::WitnessOf<Bls12_381>;
-}
-
-/// A BN254 [`ProvingKeyOf`].
-pub type ProvingKey = ProvingKeyOf<Bn254>;
-
-/// Everything needed to prove, as parsed from a `.zkey` on curve `C`.
-pub struct ProvingKeyOf<C: Curve> {
+/// Everything needed to prove, as parsed from a `.zkey` on curve `C` (BN254 unless named).
+pub struct ProvingKey<C: Curve = Bn254> {
     pub n_vars: usize,
     pub n_public: usize,
     pub domain_size: usize,
@@ -85,8 +72,8 @@ pub struct ProvingKeyOf<C: Curve> {
     /// [`HBasis::SnarkjsOddCoset`].
     pub h_basis: HBasis,
     /// Section 4, already sorted into CSR by constraint index. See [`Coefficients`].
-    pub coeffs: CoefficientsOf<C::ScalarField>,
-    pub vk: VerifyingKeyOf<C>,
+    pub coeffs: Coefficients<C::ScalarField>,
+    pub vk: VerifyingKey<C>,
 }
 
 /// What a key's H query is a basis for, and so what stage 9 multiplies it by. The two
@@ -163,11 +150,8 @@ impl Matrix {
 /// re-check these at prepare time with [`Coefficients::check_structure`] because a key
 /// built by hand is still reachable.
 ///
-/// Over BN254's `Fr`; [`CoefficientsOf`] is the same over any scalar field.
-pub type Coefficients = CoefficientsOf<Fr>;
-
-/// [`Coefficients`] over the scalar field `F`.
-pub struct CoefficientsOf<F> {
+/// `F` is the scalar field.
+pub struct Coefficients<F> {
     /// `row_ptr[m][c]..row_ptr[m][c+1]` indexes into `signal`/`value_id`, for matrix `m`,
     /// indexed by [`Matrix::index`]. Transposing them is silent and produces a proof
     /// that does not verify.
@@ -179,7 +163,7 @@ pub struct CoefficientsOf<F> {
     pub values: Vec<F>,
 }
 
-impl<F: PrimeField> CoefficientsOf<F> {
+impl<F: PrimeField> Coefficients<F> {
     /// A key built by hand, one value per nonzero, interned.
     pub fn from_values(row_ptr: [Vec<u32>; 2], signal: [Vec<u32>; 2], value: [Vec<F>; 2]) -> Self {
         let mut ids = std::collections::HashMap::new();
@@ -380,10 +364,7 @@ impl<C: Curve> KeySink<C> for Keep {
     }
 }
 
-/// A BN254 [`VerifyingKeyOf`].
-pub type VerifyingKey = VerifyingKeyOf<Bn254>;
-
-pub struct VerifyingKeyOf<C: Curve> {
+pub struct VerifyingKey<C: Curve> {
     pub alpha_g1: C::G1Affine,
     pub beta_g2: C::G2Affine,
     pub gamma_g2: C::G2Affine,
@@ -465,7 +446,7 @@ pub enum Blinding {
     AllowForBenchmarks,
 }
 
-/// What a [`ProvingKeyOf`] load validates. The default is the checked [`ProvingKey::load`].
+/// What a [`ProvingKey`] load validates. The default is the checked [`ProvingKey::load`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoadOptions {
     pub points: PointCheck,
@@ -523,7 +504,7 @@ const SUBGROUP: LoadOptions = LoadOptions {
     blinding: Blinding::Require,
 };
 
-impl<C: Curve> ProvingKeyOf<C> {
+impl<C: Curve> ProvingKey<C> {
     /// Parse a `.zkey` by mmap and validate it. Must not copy the point sections more than
     /// once.
     ///
@@ -831,7 +812,7 @@ impl<C: Curve> ProvingKeyOf<C> {
             h_query: h_query.points,
             h_basis: HBasis::SnarkjsOddCoset,
             coeffs,
-            vk: VerifyingKeyOf {
+            vk: VerifyingKey {
                 alpha_g1,
                 beta_g2,
                 gamma_g2,
@@ -1108,7 +1089,7 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
     n_vars: usize,
     domain_size: usize,
     sink: &mut S,
-) -> Result<CoefficientsOf<C::ScalarField>, FormatError> {
+) -> Result<Coefficients<C::ScalarField>, FormatError> {
     let mut c = Cursor::new(data, 4);
     let n_coefs = c.u32()? as usize;
     expect_records(&data[4..], n_coefs, COEF_RECORD, 4)?;
@@ -1301,7 +1282,7 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
                 (value_id, values)
             }
         };
-        return Ok(CoefficientsOf {
+        return Ok(Coefficients {
             row_ptr,
             signal: kept,
             value_id,
@@ -1322,7 +1303,7 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
         first_err.into_result()?;
         d.row_ptr.copy_from_slice(&row_ptr[m]);
     }
-    Ok(CoefficientsOf {
+    Ok(Coefficients {
         row_ptr: Default::default(),
         signal: Default::default(),
         value_id: Default::default(),
@@ -1517,7 +1498,7 @@ pub fn unblinded_export_error() -> FormatError {
     }
 }
 
-impl<C: Curve> VerifyingKeyOf<C> {
+impl<C: Curve> VerifyingKey<C> {
     /// Refuse a key that no honest setup produces and that breaks soundness. O(1), so the
     /// checked `verify` in `snarkrs-groth16` runs it on every call: the fields are `pub`, and a
     /// key built by hand or over FFI never went through a loader.
@@ -1691,7 +1672,7 @@ fn field<'a>(v: &'a serde_json::Value, key: &str) -> Result<&'a serde_json::Valu
 mod csr_tests {
     use super::*;
 
-    fn coefficients() -> Coefficients {
+    fn coefficients() -> Coefficients<Fr> {
         Coefficients {
             row_ptr: [vec![0, 1, 1, 2, 2], vec![0, 1, 1, 2, 2]],
             signal: [vec![0, 1], vec![0, 1]],
@@ -1700,7 +1681,7 @@ mod csr_tests {
         }
     }
 
-    fn rejects(c: &Coefficients, m: usize, message: &str) {
+    fn rejects(c: &Coefficients<Fr>, m: usize, message: &str) {
         let FormatError::Malformed { section, reason } = c.check_structure(4, 2).unwrap_err()
         else {
             panic!("expected a malformed CSR error");
@@ -1796,7 +1777,7 @@ mod csr_tests {
             c.value_id[m].clear();
             assert!(c.check_structure(4, 2).is_ok());
         }
-        let c = Coefficients {
+        let c = Coefficients::<Fr> {
             row_ptr: [vec![0; 5], vec![0; 5]],
             signal: [vec![], vec![]],
             value_id: [vec![], vec![]],

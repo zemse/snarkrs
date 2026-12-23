@@ -23,7 +23,7 @@ mod resources {
 use std::path::{Path, PathBuf};
 
 use objc2_metal::MTLBuffer;
-use snarkrs_field::{CurveGroup, Fr};
+use snarkrs_field::{Bn254, CurveGroup, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::{
     cpu::CpuBackend, prove::prove_with_blinders, verify::verify, Backend, PreparedCircuit,
@@ -86,8 +86,8 @@ fn artifacts_for(test: &str) -> Vec<(String, PathBuf)> {
 fn distinct_witnesses_concurrently_do_not_cross_talk() {
     let metal = MetalBackend::new().unwrap();
     for (name, dir) in artifacts_for("distinct_witnesses_concurrently_do_not_cross_talk") {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let base = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let base = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let c = metal.prepare(pk).unwrap();
 
         // Eight distinct inputs: the real witness, then seven perturbations at
@@ -171,12 +171,12 @@ fn dump_h_and_points() {
     std::fs::create_dir_all(&out).unwrap();
     let metal = MetalBackend::new().unwrap();
     for (name, dir) in artifacts() {
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let cpu = CpuBackend::new()
-            .prepare(ProvingKey::load(&dir.join("circuit.zkey")).unwrap())
+            .prepare(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
             .unwrap();
         let gpu = metal
-            .prepare(ProvingKey::load(&dir.join("circuit.zkey")).unwrap())
+            .prepare(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
             .unwrap();
 
         for (tag, c) in [("cpu", &cpu), ("metal", &gpu)] {
@@ -213,9 +213,9 @@ fn dump_h_and_points() {
 fn gpu_output_is_load_bearing() {
     let metal = MetalBackend::new().unwrap();
     for (name, dir) in artifacts_for("gpu_output_is_load_bearing") {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
+        let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
         let c = metal.prepare(pk).unwrap();
         let public = witness[1..=c.n_public()].to_vec();
         let mut t = StageTimings::default();

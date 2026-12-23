@@ -16,8 +16,8 @@ use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{BlsCeremony, CeremonyCurve, CpuKeyScale};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, Curve};
-use snarkrs_formats::wtns::WitnessOf;
-use snarkrs_formats::{ProvingKeyOf, Strictness, VerifyingKeyOf};
+use snarkrs_formats::wtns::Witness;
+use snarkrs_formats::{ProvingKey, Strictness, VerifyingKey};
 use snarkrs_gnark::{GnarkCurve, GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
 use snarkrs_groth16::json;
 use snarkrs_witness::{Console, Input, WitnessCalculator};
@@ -106,11 +106,11 @@ pub fn zkey(data: &[u8]) {
 }
 
 fn zkey_of<C: Curve>(data: &[u8]) {
-    if let Ok(pk) = ProvingKeyOf::<C>::from_bytes_unchecked(data.to_vec()) {
+    if let Ok(pk) = ProvingKey::<C>::from_bytes_unchecked(data.to_vec()) {
         let _ = pk.vk.check_structure();
         let _ = pk.coeffs.check_structure(pk.domain_size, pk.n_vars);
     }
-    let _ = ProvingKeyOf::<C>::from_bytes(data.to_vec());
+    let _ = ProvingKey::<C>::from_bytes(data.to_vec());
 }
 
 pub fn r1cs(data: &[u8]) {
@@ -138,8 +138,8 @@ fn r1cs_of<C: CeremonyCurve>(data: &[u8]) {
 }
 
 pub fn wtns(data: &[u8]) {
-    let _ = WitnessOf::<Bn254>::from_bytes(data.to_vec());
-    let _ = WitnessOf::<Bls12_381>::from_bytes(data.to_vec());
+    let _ = Witness::<Bn254>::from_bytes(data.to_vec());
+    let _ = Witness::<Bls12_381>::from_bytes(data.to_vec());
 }
 
 pub fn gnark_vk(data: &[u8]) {
@@ -210,7 +210,7 @@ pub fn json_vkey(data: &[u8]) {
 }
 
 fn json_vkey_of<C: Curve>(text: &str) {
-    if let Ok(vk) = VerifyingKeyOf::<C>::from_json_str_unchecked(text) {
+    if let Ok(vk) = VerifyingKey::<C>::from_json_str_unchecked(text) {
         let _ = vk.check_structure();
     }
 }

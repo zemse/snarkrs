@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 
 use ark_std::UniformRand;
 use snarkrs_cuda::bls12_381::BlsCudaBackend;
-use snarkrs_field::bls12_381::Fr;
-use snarkrs_formats::bls12_381::{ProvingKey, Witness};
+use snarkrs_field::bls12_381::{Bls12_381, Fr};
+use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::{prove, verify, Backend, PreparedCircuit, StageTimings};
 
@@ -55,9 +55,9 @@ fn artifacts(test: &str) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn load(dir: &Path) -> (ProvingKey, Witness) {
-    let pk = ProvingKey::load_unchecked(&dir.join("circuit.zkey")).unwrap();
-    let w = Witness::load(&dir.join("circuit.wtns")).unwrap();
+fn load(dir: &Path) -> (ProvingKey<Bls12_381>, Witness<Bls12_381>) {
+    let pk = ProvingKey::<Bls12_381>::load_unchecked(&dir.join("circuit.zkey")).unwrap();
+    let w = Witness::<Bls12_381>::load(&dir.join("circuit.wtns")).unwrap();
     (pk, w)
 }
 

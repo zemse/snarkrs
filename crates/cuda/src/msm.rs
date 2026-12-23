@@ -4201,6 +4201,7 @@ mod tests {
 
     use super::*;
     use crate::context::download;
+    use snarkrs_field::Bn254;
     use snarkrs_gpu_layout::{PackedFq, PackedFq2, FQ_MODULUS, FQ_N0};
 
     /// A partial sum read back is refused for a coordinate past the modulus and for a point
@@ -6218,7 +6219,7 @@ mod tests {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts")
             })
             .join("sha256/circuit.zkey");
-        let pk = ProvingKey::load(&path).expect("sha256 key");
+        let pk = ProvingKey::<Bn254>::load(&path).expect("sha256 key");
         let mut seed = 0x0C0C_0C0Cu64;
         let mut fr = || Fr::from(splitmix(&mut seed));
         let witness: Vec<Fr> = (0..pk.n_vars).map(|_| fr()).collect();
@@ -6269,7 +6270,7 @@ mod tests {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts")
             })
             .join("sha256/circuit.zkey");
-        let pk = ProvingKey::load(&path).expect("sha256 key");
+        let pk = ProvingKey::<Bn254>::load(&path).expect("sha256 key");
         let mut seed = 0x11FE_0000_0000_0001u64;
         let mut fr = || match splitmix(&mut seed) % 4 {
             0 => Fr::zero(),

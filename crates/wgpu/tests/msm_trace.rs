@@ -33,7 +33,7 @@ use std::sync::Arc;
 use ark_ff::UniformRand;
 use ark_std::test_rng;
 use msmcommon::{median, submit_sealed};
-use snarkrs_field::{CurveGroup, Fq, Fq2, G1Projective, G2Projective, One, Zero};
+use snarkrs_field::{Bn254, CurveGroup, Fq, Fq2, G1Projective, G2Projective, One, Zero};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_gpu_layout::{as_bytes, PackedFq, PackedFq2, PackedG1Affine, PackedG2Affine};
 use snarkrs_groth16::{Backend, StageTimings};
@@ -697,8 +697,8 @@ fn where_a_large_msm_stage_goes() {
     let limit = b.granted_limits().max_storage_buffer_binding_size;
     let chunk = base_chunk_elems(&b);
 
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("circuit.zkey");
-    let witness = Witness::load(&dir.join("circuit.wtns"))
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("circuit.zkey");
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
         .expect("circuit.wtns")
         .0;
     let n_vars = pk.n_vars as u32;

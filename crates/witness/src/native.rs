@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, Curve, CurveId};
 use snarkrs_formats::binfile::BinFile;
-use snarkrs_formats::wtns::{self, WitnessOf};
+use snarkrs_formats::wtns::{self, Witness};
 use snarkrs_formats::FormatError;
 
 use crate::WitnessError;
@@ -109,7 +109,7 @@ pub fn calculate<C: Curve>(
     }
     // `from_bytes` zeroes the buffer whether or not it parses, and the witness zeroes
     // itself on the way out unless it is handed back.
-    let mut w = WitnessOf::<C>::from_bytes(std::mem::take(&mut bytes))
+    let mut w = Witness::<C>::from_bytes(std::mem::take(&mut bytes))
         .map_err(|e| malformed(bin, C::ID, e))?;
     if let Some(n) = n_vars {
         if w.len() != n {
@@ -163,12 +163,11 @@ fn run_into(bin: &Path, input: &Path, out: &Path) -> Result<(), WitnessError> {
         .map_err(|e| malformed(bin, CurveId::Bn254, e))?;
     match wtns::Header::read(&file).ok().and_then(|h| h.curve()) {
         Some(CurveId::Bls12_381) => {
-            WitnessOf::<Bls12_381>::from_binfile(file)
+            Witness::<Bls12_381>::from_binfile(file)
                 .map_err(|e| malformed(bin, CurveId::Bls12_381, e))?;
         }
         _ => {
-            WitnessOf::<Bn254>::from_binfile(file)
-                .map_err(|e| malformed(bin, CurveId::Bn254, e))?;
+            Witness::<Bn254>::from_binfile(file).map_err(|e| malformed(bin, CurveId::Bn254, e))?;
         }
     }
     Ok(())

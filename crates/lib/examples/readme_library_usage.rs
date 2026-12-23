@@ -6,7 +6,7 @@
 //! snippet and the real API disagree. The witness snippet also needs `witness-wasm`. Off macOS
 //! `metal` is empty, so there it compiles to nothing.
 #[cfg(target_os = "macos")]
-use snarkrs_lib::{prove, verify, Backend, ProvingKey, StageTimings, Witness};
+use snarkrs_lib::{prove, verify, Backend, Bn254, ProvingKey, StageTimings, Witness};
 
 #[cfg(not(target_os = "macos"))]
 fn main() {}
@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let n_public = pk.n_public;
     let circuit = snarkrs_lib::metal::MetalBackend::new()?.prepare(pk)?;
 
-    let w = Witness::load("circuit.wtns".as_ref())?;
+    let w = Witness::<Bn254>::load("circuit.wtns".as_ref())?;
     let mut t = StageTimings::default();
     let proof = prove(
         circuit.as_ref(),

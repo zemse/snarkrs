@@ -44,11 +44,15 @@ fn main() {
 
     let load_bls = || {
         (
-            snarkrs_formats::bls12_381::ProvingKey::load_unchecked(&bls.join("circuit.zkey"))
-                .unwrap(),
-            snarkrs_formats::bls12_381::Witness::load(&bls.join("circuit.wtns"))
-                .unwrap()
-                .0,
+            snarkrs_formats::ProvingKey::<snarkrs_field::bls12_381::Bls12_381>::load_unchecked(
+                &bls.join("circuit.zkey"),
+            )
+            .unwrap(),
+            snarkrs_formats::wtns::Witness::<snarkrs_field::bls12_381::Bls12_381>::load(
+                &bls.join("circuit.wtns"),
+            )
+            .unwrap()
+            .0,
         )
     };
     let (pk, w) = load_bls();
@@ -66,10 +70,14 @@ fn main() {
     );
     let cpu = (env("CPU", 1) == 1).then(|| BlsCpuBackend::new().prepare(load_bls().0).unwrap());
     let bn254 = (env("BN", 1) == 1 && bn.join("circuit.zkey").is_file()).then(|| {
-        let pk = snarkrs_formats::ProvingKey::load_unchecked(&bn.join("circuit.zkey")).unwrap();
-        let w = snarkrs_formats::wtns::Witness::load(&bn.join("circuit.wtns"))
-            .unwrap()
-            .0;
+        let pk = snarkrs_formats::ProvingKey::<snarkrs_field::Bn254>::load_unchecked(
+            &bn.join("circuit.zkey"),
+        )
+        .unwrap();
+        let w =
+            snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&bn.join("circuit.wtns"))
+                .unwrap()
+                .0;
         let p = snarkrs_wgpu::WgpuProver::new().unwrap();
         (p.prepare(pk).unwrap(), w)
     });

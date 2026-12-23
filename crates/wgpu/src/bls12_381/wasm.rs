@@ -27,8 +27,8 @@ use web_time::Instant;
 
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::wipe::Wiped;
-use snarkrs_formats::wtns::WitnessOf;
-use snarkrs_formats::ProvingKeyOf;
+use snarkrs_formats::wtns::Witness;
+use snarkrs_formats::ProvingKey;
 use snarkrs_groth16::{json, ProveError, StageTimings};
 
 use crate::bls12_381::{selftest, BlsWgpuCircuit, BlsWgpuProver};
@@ -41,7 +41,7 @@ struct State {
     /// The constant-work prover, made by the first `bls_prepare(true)`.
     constant: Option<Rc<BlsWgpuProver>>,
     crypto: web_sys::Crypto,
-    pk: Option<ProvingKeyOf<Bls12_381>>,
+    pk: Option<ProvingKey<Bls12_381>>,
     circuit: Option<Rc<BlsWgpuCircuit>>,
     witness: Option<SharedWitness>,
     busy: bool,
@@ -194,7 +194,7 @@ fn is_ios(global: &JsValue) -> bool {
 /// Parses the zkey the page streamed into [`bls_alloc`]'s bytes, fully checked.
 #[wasm_bindgen]
 pub fn bls_zkey_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
-    let pk = ProvingKeyOf::<Bls12_381>::from_bytes(take(ptr, len)?).map_err(js)?;
+    let pk = ProvingKey::<Bls12_381>::from_bytes(take(ptr, len)?).map_err(js)?;
     with_state(|s| {
         s.pk = Some(pk);
         s.circuit = None;
@@ -204,7 +204,7 @@ pub fn bls_zkey_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
 
 #[wasm_bindgen]
 pub fn bls_wtns_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
-    let w = WitnessOf::<Bls12_381>::from_bytes(take(ptr, len)?).map_err(js)?;
+    let w = Witness::<Bls12_381>::from_bytes(take(ptr, len)?).map_err(js)?;
     with_state(|s| {
         s.witness = Some(Rc::new(w.0));
         Ok(())
@@ -282,7 +282,7 @@ pub fn bls_unload() -> Result<(), JsError> {
 /// mismatched input throws.
 #[wasm_bindgen]
 pub fn bls_verify(vkey_json: &str, public_json: &str, proof_json: &str) -> Result<bool, JsError> {
-    let vk = snarkrs_formats::VerifyingKeyOf::<Bls12_381>::from_json_str(vkey_json).map_err(js)?;
+    let vk = snarkrs_formats::VerifyingKey::<Bls12_381>::from_json_str(vkey_json).map_err(js)?;
     let public = json::public_from_str::<Fr>(public_json).map_err(js)?;
     let proof = json::proof_from_str::<Bls12_381>(proof_json).map_err(js)?;
     match snarkrs_groth16::verify::verify(&vk, &public, &proof) {

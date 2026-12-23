@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ark_ff::Zero as _;
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::{wtns::Witness, Coefficients, Matrix, ProvingKey};
 use snarkrs_gpu_layout::testrng::SplitMix64;
 use snarkrs_gpu_layout::LIMBS;
@@ -120,7 +120,7 @@ struct Run {
 /// under 2^23 rows. `nz_per_chunk` of `None` is the device's own binding limit, which is one
 /// CSR chunk for anything under 4.19 million nonzeros.
 fn run_gather(
-    coeffs: &Coefficients,
+    coeffs: &Coefficients<Fr>,
     witness: &[Fr],
     domain_size: usize,
     rows_per_dispatch: Option<u32>,
@@ -287,8 +287,10 @@ fn the_gather_matches_the_cpu_backend_on_every_artifact() {
     );
 
     for (name, dir) in found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-        let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+            .expect("wtns")
+            .0;
         let domain_size = pk.domain_size;
         let n_vars = pk.n_vars;
 
@@ -430,7 +432,7 @@ fn the_gather_pipeline_layout_declares_at_most_eight_storage_buffers() {
 /// long row per matrix at a different index, so a swap of the two matrices' bases cannot
 /// produce the same answer. Values and signals are drawn from one stream, so no value in A
 /// appears in B.
-fn synthetic(rng: &mut SplitMix64, n_rows: usize, n_vars: usize) -> Coefficients {
+fn synthetic(rng: &mut SplitMix64, n_rows: usize, n_vars: usize) -> Coefficients<Fr> {
     let mut row_ptr = [
         Vec::with_capacity(n_rows + 1),
         Vec::with_capacity(n_rows + 1),
@@ -467,12 +469,12 @@ fn synthetic(rng: &mut SplitMix64, n_rows: usize, n_vars: usize) -> Coefficients
             row_ptr[m].push(signal[m].len() as u32);
         }
     }
-    Coefficients::from_values(row_ptr, signal, value)
+    Coefficients::<Fr>::from_values(row_ptr, signal, value)
 }
 
 /// The gather, written the obvious way with arkworks, as an oracle independent of
 /// `snarkrs_groth16::cpu` for the synthetic case.
-fn reference(coeffs: &Coefficients, w: &[Fr], m: usize, n_rows: usize) -> Vec<Fr> {
+fn reference(coeffs: &Coefficients<Fr>, w: &[Fr], m: usize, n_rows: usize) -> Vec<Fr> {
     (0..n_rows)
         .map(|c| {
             let lo = coeffs.row_ptr[m][c] as usize;
@@ -600,7 +602,7 @@ fn the_gather_matches_the_cpu_backend_with_the_csr_in_chunks() {
     let mut found: Vec<_> = found
         .into_iter()
         .map(|(name, dir)| {
-            let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
+            let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
             (name, dir, pk)
         })
         .filter(|(_, _, pk)| pk.coeffs.signal[0].len() + pk.coeffs.signal[1].len() >= 4096)
@@ -611,7 +613,9 @@ fn the_gather_matches_the_cpu_backend_with_the_csr_in_chunks() {
         "fewer than two artifacts with 4096 nonzeros"
     );
     for (name, dir, pk) in found.into_iter().take(2) {
-        let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+            .expect("wtns")
+            .0;
         let domain_size = pk.domain_size;
         let nnz = pk.coeffs.signal[0].len() + pk.coeffs.signal[1].len();
         // About seven chunks, never fewer than the longest row.
@@ -697,7 +701,7 @@ fn a_csr_the_device_would_read_out_of_bounds_is_refused_on_the_host() {
     let good = synthetic(&mut rng, ROWS, VARS);
     assert!(CsrHost::build(&good, ROWS, VARS).is_ok());
 
-    let msg = |c: &Coefficients, rows: usize, vars: usize| -> String {
+    let msg = |c: &Coefficients<Fr>, rows: usize, vars: usize| -> String {
         CsrHost::build(c, rows, vars)
             .err()
             .map(|e| e.to_string())
@@ -875,8 +879,10 @@ fn sweep_once() -> Vec<(String, f64, f64)> {
     let mut worst_at = String::new();
     let mut judged = Vec::new();
     for (name, dir) in &found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-        let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey");
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
+            .expect("wtns")
+            .0;
         let domain_size = pk.domain_size;
         let cpu = CpuCircuit::new(pk).expect("cpu circuit");
         let want_a = cpu.gather(Matrix::A, &w);

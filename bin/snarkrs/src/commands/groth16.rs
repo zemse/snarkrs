@@ -9,7 +9,7 @@ use snarkrs_cli::curve::{CliCeremony, CliCurve};
 use snarkrs_cli::{json, log, ProveBackend};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
-use snarkrs_formats::{probe, Strictness, VerifyingKeyOf};
+use snarkrs_formats::{probe, Strictness, VerifyingKey};
 use snarkrs_groth16::verify::{verify, VerifyError};
 
 use super::prove::{run_fullprove, run_prove, WitnessFrom};
@@ -304,7 +304,7 @@ fn run_verify_on<C: CliCurve>(
     proof: &Path,
     strictness: Strictness,
 ) -> Result<u8> {
-    let vk = VerifyingKeyOf::<C>::from_json(vkey)
+    let vk = VerifyingKey::<C>::from_json(vkey)
         .with_context(|| format!("loading {}", vkey.display()))?;
     let public = json::read_public_with::<C::ScalarField>(public, strictness)?;
     let proof = json::read_proof_with::<C>(proof, strictness)?;

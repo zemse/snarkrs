@@ -22,6 +22,7 @@ mod resources {
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use snarkrs_field::Bn254;
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, Backend, StageTimings};
 use snarkrs_metal::MetalBackend;
@@ -42,10 +43,10 @@ fn bench_one(name: &str, dir: PathBuf) {
         resources::skip(format_args!("MSM-FLOOR {name}: no artifact"));
         return;
     }
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
     let domain = pk.domain_size;
     let n_vars = pk.n_vars;
-    let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
 
     let metal = MetalBackend::new().unwrap();
     let c = metal.prepare(pk).unwrap();
@@ -77,7 +78,7 @@ fn bench_one(name: &str, dir: PathBuf) {
     // pairing verify sits between proofs. If the GPU is dropping to a low power state
     // between submissions, this is where it shows.
     let cpu = CpuBackend::default();
-    let pk2 = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+    let pk2 = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
     let ccpu = cpu.prepare(pk2).unwrap();
     let mut gapped = Vec::new();
     for _ in 0..40 {

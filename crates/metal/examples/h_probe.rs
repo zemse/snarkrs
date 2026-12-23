@@ -22,7 +22,7 @@ mod probe {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use objc2_metal::MTLBuffer;
-    use snarkrs_field::Fr;
+    use snarkrs_field::{Bn254, Fr};
     use snarkrs_formats::{wtns::Witness, ProvingKey};
     use snarkrs_groth16::{cpu::CpuBackend, Backend, MsmOutputs, PreparedCircuit, StageTimings};
     use snarkrs_metal::layout::{PackedFr, PackedScalar, FR_MODULUS};
@@ -240,15 +240,15 @@ mod probe {
                     continue;
                 }
             }
-            let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+            let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
             if pk.domain_size.trailing_zeros() > max_log {
                 continue;
             }
-            let base = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+            let base = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
             let n = pk.domain_size;
             let c = metal.prepare(pk).unwrap();
             let ref_c = cpu
-                .prepare(ProvingKey::load(&dir.join("circuit.zkey")).unwrap())
+                .prepare(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
                 .unwrap();
 
             let mut inputs: Vec<Vec<Fr>> = vec![base.clone()];

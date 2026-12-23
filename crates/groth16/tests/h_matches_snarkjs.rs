@@ -17,7 +17,7 @@ mod resources {
     ));
 }
 
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::binfile::{BinFile, Cursor};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, Backend, StageTimings};
@@ -104,8 +104,8 @@ fn h_matches_snarkjs_element_by_element() {
         return;
     }
     for (name, dir) in found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let circuit = CpuBackend::new().prepare(pk).unwrap();
         let mut t = StageTimings::default();
         let got = circuit.compute_h(&w, &mut t).unwrap();

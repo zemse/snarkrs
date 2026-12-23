@@ -13,7 +13,7 @@ mod resources {
 
 use std::path::{Path, PathBuf};
 
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::{wtns::Witness, Blinding, ProvingKey, VerifyingKey};
 use snarkrs_groth16::{
     cpu::CpuBackend, prove::prove_with_blinders, verify::verify, Backend, PreparedCircuit,
@@ -79,9 +79,9 @@ fn the_fused_load_proves_what_the_cpu_proves() {
     let constant = MetalBackend::constant_work().expect("Metal device");
     for (name, dir) in artifacts("the_fused_load_proves_what_the_cpu_proves") {
         let zkey = dir.join("circuit.zkey");
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let cpu = CpuBackend::new()
-            .prepare(ProvingKey::load(&zkey).unwrap())
+            .prepare(ProvingKey::<Bn254>::load(&zkey).unwrap())
             .unwrap();
         let want = proof_of(cpu.as_ref(), &witness);
         drop(cpu);
@@ -102,7 +102,7 @@ fn the_fused_load_proves_what_the_cpu_proves() {
             &mut StageTimings::default(),
         )
         .unwrap();
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
         verify(&vk, &witness[1..=fused.n_public()], &p)
             .unwrap_or_else(|e| panic!("{name}: fused proof rejected by vkey.json: {e}"));
         drop(fused);
@@ -186,7 +186,7 @@ fn the_fused_load_refuses_what_the_loader_refuses() {
     ];
     for (what, edit) in edits {
         let path = mutated(&dir, what, edit);
-        let want = ProvingKey::load(&path)
+        let want = ProvingKey::<Bn254>::load(&path)
             .err()
             .expect("load accepted it")
             .to_string();

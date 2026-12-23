@@ -33,7 +33,7 @@ use snarkrs_field::bls12_381::raw::RawFr;
 use snarkrs_field::bls12_381::subgroup::{check_g1, check_g2, SubgroupError};
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
 use snarkrs_field::{Domain, Field};
-use snarkrs_formats::{HBasis, ProvingKeyOf};
+use snarkrs_formats::{HBasis, ProvingKey};
 use snarkrs_msm::bls12_381::{
     msm_grouped_on, msm_shifted, msm_view_on, BasesView, G1Bases, G2Bases, Groups, MsmCurve,
     ShiftedG1,
@@ -88,7 +88,7 @@ fn glv_images(bytes: [usize; 4], policy: MemPolicy, spare: Option<usize>) -> [bo
 /// proof's working set is counted out: stage 0's three vectors, the private witness behind
 /// H, the scans' two 20-byte entries a base, the bases' own coordinates (as many bytes as
 /// their images) and room for the bucket arrays.
-fn key_glv_images(pk: &ProvingKeyOf<Bls12_381>, n: usize) -> [bool; 4] {
+fn key_glv_images(pk: &ProvingKey<Bls12_381>, n: usize) -> [bool; 4] {
     let hl = pk.h_query.len() + pk.l_query.len();
     let bytes = [
         G1Bases::image_bytes(hl),
@@ -113,7 +113,7 @@ fn key_glv_images(pk: &ProvingKeyOf<Bls12_381>, n: usize) -> [bool; 4] {
 /// zkey section number of the first failure. `rng` must be unpredictable to whoever made
 /// the key.
 pub fn check_key<R: ark_std::rand::RngCore + ?Sized>(
-    pk: &ProvingKeyOf<Bls12_381>,
+    pk: &ProvingKey<Bls12_381>,
     rng: &mut R,
 ) -> Result<(), (u32, SubgroupError)> {
     let g1 = [
@@ -172,7 +172,7 @@ impl Strategy for Bls12_381 {
     /// Every query's length checked against the key, then the coset tables (with the
     /// coefficient table for a gnark key) and the GLV layouts built at once.
     fn prepare(
-        pk: &mut ProvingKeyOf<Bls12_381>,
+        pk: &mut ProvingKey<Bls12_381>,
         domain: &Domain<Bls12_381>,
         shift: Fr,
     ) -> Result<(CosetNtt, BlsBases), ProveError> {
@@ -470,7 +470,7 @@ mod tests {
         ));
     }
 
-    fn tiny_key() -> Option<ProvingKeyOf<Bls12_381>> {
+    fn tiny_key() -> Option<ProvingKey<Bls12_381>> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../bench/artifacts-bls12381/tiny_mul/circuit.zkey");
         if !path.is_file() {
@@ -479,7 +479,12 @@ mod tests {
             );
             return None;
         }
-        Some(snarkrs_formats::bls12_381::ProvingKey::load_unchecked(&path).unwrap())
+        Some(
+            snarkrs_formats::ProvingKey::<snarkrs_field::bls12_381::Bls12_381>::load_unchecked(
+                &path,
+            )
+            .unwrap(),
+        )
     }
 
     /// Under constant work every nonzero of both matrices reaches the multiply, whatever the

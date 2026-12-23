@@ -69,10 +69,10 @@ fn artifacts_root() -> PathBuf {
 
 struct Fixture {
     name: String,
-    vk: VerifyingKey,
+    vk: VerifyingKey<Bn254>,
     public: Vec<Fr>,
     circuit: Box<dyn PreparedCircuit>,
-    witness: Witness,
+    witness: Witness<Bn254>,
 }
 
 impl Fixture {
@@ -102,12 +102,12 @@ fn load(name: &str) -> Option<Fixture> {
         resources::skip(format_args!("{name}: no artifacts under {}", dir.display()));
         return None;
     }
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-    let witness = Witness::load(&dir.join("circuit.wtns")).unwrap();
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap();
     let circuit = CpuBackend::new().prepare(pk).unwrap();
     Some(Fixture {
         name: name.to_string(),
-        vk: VerifyingKey::from_json(&dir.join("vkey.json")).unwrap(),
+        vk: VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap(),
         public: read_public::<Fr>(&dir.join("public.json")).unwrap(),
         circuit,
         witness,

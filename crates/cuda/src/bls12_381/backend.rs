@@ -47,7 +47,7 @@ use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::RawFq2;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_field::{CurveGroup, Zero};
-use snarkrs_formats::ProvingKeyOf;
+use snarkrs_formats::ProvingKey;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::g2_split::{permille_from_env, G2Share};
 use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
@@ -228,10 +228,7 @@ impl BlsCudaBackend {
     }
 
     /// [`Backend::prepare`], unboxed.
-    pub fn prepare_circuit(
-        &self,
-        pk: ProvingKeyOf<Bls12_381>,
-    ) -> Result<BlsCudaCircuit, ProveError> {
+    pub fn prepare_circuit(&self, pk: ProvingKey<Bls12_381>) -> Result<BlsCudaCircuit, ProveError> {
         BlsCudaCircuit::new(self.gpu.clone(), pk, self.work)
     }
 }
@@ -243,7 +240,7 @@ impl Backend<Bls12_381> for BlsCudaBackend {
 
     fn prepare(
         &self,
-        pk: ProvingKeyOf<Bls12_381>,
+        pk: ProvingKey<Bls12_381>,
     ) -> Result<Box<dyn PreparedCircuit<Bls12_381>>, ProveError> {
         Ok(Box::new(self.prepare_circuit(pk)?))
     }
@@ -254,7 +251,7 @@ impl Backend<Bls12_381> for BlsCudaBackend {
 /// and, when the unit has G2, on the device too. The key's query vectors and coefficients
 /// are dropped once uploaded, so [`PreparedCircuit::key`] returns them empty.
 pub struct BlsCudaCircuit {
-    pk: ProvingKeyOf<Bls12_381>,
+    pk: ProvingKey<Bls12_381>,
     gpu: Arc<Gpu>,
     stages: StagesResident,
     /// Every G1 base: A, B-in-G1, H, then L, so one launch can reach any of them.
@@ -338,7 +335,7 @@ struct Grouping {
 }
 
 impl BlsCudaCircuit {
-    fn new(gpu: Arc<Gpu>, mut pk: ProvingKeyOf<Bls12_381>, work: Work) -> Result<Self, ProveError> {
+    fn new(gpu: Arc<Gpu>, mut pk: ProvingKey<Bls12_381>, work: Work) -> Result<Self, ProveError> {
         let n_priv = pk.n_vars.checked_sub(pk.n_public + 1).ok_or_else(|| {
             bad(format!(
                 "n_public {} exceeds n_vars {}",
@@ -384,7 +381,7 @@ impl BlsCudaCircuit {
             *q = Vec::new();
         }
         let b_g2_host = std::mem::take(&mut pk.b_g2_query);
-        pk.coeffs = snarkrs_formats::CoefficientsOf {
+        pk.coeffs = snarkrs_formats::Coefficients {
             row_ptr: Default::default(),
             signal: Default::default(),
             value_id: Default::default(),
@@ -1263,7 +1260,7 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
     fn domain_size(&self) -> usize {
         self.n()
     }
-    fn key(&self) -> &ProvingKeyOf<Bls12_381> {
+    fn key(&self) -> &ProvingKey<Bls12_381> {
         &self.pk
     }
 

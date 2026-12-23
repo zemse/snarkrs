@@ -29,7 +29,7 @@ use crate::{
 use rayon::prelude::*;
 use snarkrs_field::*;
 use snarkrs_formats::binfile;
-use snarkrs_formats::{CoefficientsOf, HBasis, ProvingKeyOf};
+use snarkrs_formats::{Coefficients, HBasis, ProvingKey};
 use std::ops::Range;
 
 /// The largest `log2(domain)` this crate accepts on `C`. The CPU provers evaluate on the
@@ -274,7 +274,7 @@ impl<C: GnarkCurve> GnarkProvingKeyOf<C> {
     pub fn into_proving_key(
         self,
         vk: &GnarkVerifyingKeyOf<C>,
-    ) -> Result<ProvingKeyOf<C>, GnarkError> {
+    ) -> Result<ProvingKey<C>, GnarkError> {
         let points = (
             [self.alpha_g1, self.beta_g1, self.delta_g1],
             [self.beta_g2, self.delta_g2],
@@ -295,7 +295,7 @@ fn proving_key<C: GnarkCurve>(
     header: &DumpHeader,
     points: ([C::G1Affine; 3], [C::G2Affine; 2]),
     vk: &GnarkVerifyingKeyOf<C>,
-) -> Result<ProvingKeyOf<C>, GnarkError> {
+) -> Result<ProvingKey<C>, GnarkError> {
     let ([alpha_g1, beta_g1, delta_g1], [beta_g2, delta_g2]) = points;
     let mismatch = |what: &str| GnarkError::Mismatch {
         part: "verifying key",
@@ -326,7 +326,7 @@ fn proving_key<C: GnarkCurve>(
             ),
         });
     }
-    Ok(ProvingKeyOf {
+    Ok(ProvingKey {
         n_vars: header.n_wires,
         n_public: public_wires - 1,
         domain_size: header.domain_size,
@@ -341,7 +341,7 @@ fn proving_key<C: GnarkCurve>(
         l_query: Vec::new(),
         h_query: Vec::new(),
         h_basis: HBasis::GnarkBitReversed,
-        coeffs: CoefficientsOf {
+        coeffs: Coefficients {
             row_ptr: Default::default(),
             signal: Default::default(),
             value_id: Default::default(),
@@ -453,7 +453,7 @@ impl<C: GnarkCurve> GnarkDumpOf<C> {
     /// The key [`GnarkProvingKey::into_proving_key`] gives, checked against `vk` the same
     /// way, but with every query empty: the five header points, the dimensions and `vk`
     /// are what proving needs on the host once the queries live elsewhere.
-    pub fn proving_key(&self, vk: &GnarkVerifyingKeyOf<C>) -> Result<ProvingKeyOf<C>, GnarkError> {
+    pub fn proving_key(&self, vk: &GnarkVerifyingKeyOf<C>) -> Result<ProvingKey<C>, GnarkError> {
         proving_key::<C>(&self.header, self.points, vk)
     }
 

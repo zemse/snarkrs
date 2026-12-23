@@ -21,7 +21,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use snarkrs_field::{Fr, G1Affine, G1Projective};
+use snarkrs_field::{Bn254, Fr, G1Affine, G1Projective};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, Backend, MsmOutputs, StageTimings};
 use snarkrs_msm::{CpuMsm, MsmBackend};
@@ -70,8 +70,8 @@ fn stats(label: &str, ms: &mut [f64]) {
 }
 
 fn run(dir: &Path) {
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-    let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
     // The prepared circuit keeps these two in one buffer and its key without them.
     let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
     let circuit = CpuBackend::new().prepare(pk).unwrap();

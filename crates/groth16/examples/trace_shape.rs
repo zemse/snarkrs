@@ -7,7 +7,7 @@
 //!
 //! `cargo run --release -p snarkrs-groth16 --example trace_shape -- bench/artifacts/csp`
 
-use snarkrs_field::{AffineRepr, Fr, One, Zero};
+use snarkrs_field::{AffineRepr, Bn254, Fr, One, Zero};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_msm::window_size;
 
@@ -44,8 +44,8 @@ fn main() {
 
     for dir in dirs {
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let n = pk.domain_size;
         let log_n = n.trailing_zeros();
 

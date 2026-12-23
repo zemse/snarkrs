@@ -181,13 +181,13 @@ fn every_backend_proves_the_large_artifacts() {
     let mut completed = 0;
     for name in REQUIRED {
         let dir = root.join(name);
-        let key = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
+        let key = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         assert_eq!(
             key.domain_size, DOMAIN,
             "UNAVAILABLE: unexpected required domain"
         );
-        let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
-        let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
+        let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
         let reference = json::read_public::<Fr>(&dir.join("public.json")).unwrap();
         let mut timings = StageTimings::default();
         let (proof, public) = proof_on_backend(backend.as_ref(), key, &witness, &mut timings)

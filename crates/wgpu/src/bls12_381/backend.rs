@@ -44,7 +44,7 @@ use web_time::Instant;
 
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
 use snarkrs_field::{Domain, PrimeField, Zero};
-use snarkrs_formats::{HBasis, ProvingKeyOf};
+use snarkrs_formats::{HBasis, ProvingKey};
 use snarkrs_gpu_layout::bls12_381::emit::{Group, Options};
 use snarkrs_gpu_layout::bls12_381::PackedFr;
 #[cfg(not(target_arch = "wasm32"))]
@@ -186,7 +186,7 @@ impl BlsWgpuProver {
     /// dropped once on the device (and, for B in G2 on the CPU, in its GLV layout).
     pub fn prepare_circuit(
         &self,
-        mut pk: ProvingKeyOf<Bls12_381>,
+        mut pk: ProvingKey<Bls12_381>,
     ) -> Result<BlsWgpuCircuit, ProveError> {
         let start = Instant::now();
         let gnark = pk.h_basis == HBasis::GnarkBitReversed;
@@ -284,7 +284,7 @@ impl BlsWgpuProver {
             *q = Vec::new();
         }
         pk.b_g2_query = Vec::new();
-        pk.coeffs = snarkrs_formats::CoefficientsOf {
+        pk.coeffs = snarkrs_formats::Coefficients {
             row_ptr: [Vec::new(), Vec::new()],
             signal: [Vec::new(), Vec::new()],
             value_id: [Vec::new(), Vec::new()],
@@ -331,7 +331,7 @@ impl snarkrs_groth16::Backend<Bls12_381> for BlsWgpuProver {
 
     fn prepare(
         &self,
-        pk: ProvingKeyOf<Bls12_381>,
+        pk: ProvingKey<Bls12_381>,
     ) -> Result<Box<dyn snarkrs_groth16::PreparedCircuit<Bls12_381>>, ProveError> {
         Ok(Box::new(self.prepare_circuit(pk)?))
     }
@@ -359,7 +359,7 @@ pub struct BlsWgpuCircuit {
     int: Arc<Module>,
     g1: Arc<Module>,
     g2: Option<Arc<Module>>,
-    pk: ProvingKeyOf<Bls12_381>,
+    pk: ProvingKey<Bls12_381>,
     n: usize,
     /// Bases in the H query: the domain, or one fewer for a gnark key.
     h_len: usize,
@@ -453,7 +453,7 @@ impl BlsWgpuCircuit {
 
     /// The key, its query vectors and coefficients dropped: what assembly and verification
     /// read.
-    pub fn pk(&self) -> &ProvingKeyOf<Bls12_381> {
+    pub fn pk(&self) -> &ProvingKey<Bls12_381> {
         &self.pk
     }
 
@@ -1431,7 +1431,7 @@ impl snarkrs_groth16::PreparedCircuit<Bls12_381> for BlsWgpuCircuit {
     fn domain_size(&self) -> usize {
         self.n
     }
-    fn key(&self) -> &ProvingKeyOf<Bls12_381> {
+    fn key(&self) -> &ProvingKey<Bls12_381> {
         &self.pk
     }
 

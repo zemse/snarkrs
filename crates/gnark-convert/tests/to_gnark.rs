@@ -9,7 +9,7 @@ mod common;
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use common::*;
 use snarkrs_ceremony::CpuGroupFft;
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::wtns::Witness;
 use snarkrs_formats::{ProvingKey, VerifyingKey};
 use snarkrs_gnark::proof::write_public;
@@ -43,7 +43,8 @@ fn gnark_to_zkey_and_back_is_the_identity() {
     let out = scratch("round-trip");
     let zkey = out.join("toy.zkey");
     snarkrs_gnark_convert::to_zkey::write_zkey(&pk, &vk, &r1cs, &zkey, &CpuGroupFft).unwrap();
-    let (back, back_vk) = gnark_keys(&ProvingKey::load(&zkey).unwrap(), &CpuGroupFft).unwrap();
+    let (back, back_vk) =
+        gnark_keys(&ProvingKey::<Bn254>::load(&zkey).unwrap(), &CpuGroupFft).unwrap();
     let mut dump = Vec::new();
     write_dump(&back, &mut dump).unwrap();
     assert!(
@@ -64,8 +65,8 @@ fn circom_zkeys_prove_on_the_gnark_path() {
         let Some(dir) = artifact(name, &files) else {
             continue;
         };
-        let zkey = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
-        let w = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
+        let zkey = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
+        let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let [aw, bw] = zkey_rows(&zkey, &w);
         let (pk, vk) = gnark_keys(&zkey, &CpuGroupFft).unwrap();
         drop(zkey);
@@ -93,7 +94,7 @@ fn circom_zkeys_prove_on_the_gnark_path() {
                 .unwrap();
 
         // The original key's verifiers.
-        let vkey = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
+        let vkey = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
         let public_json = std::fs::read_to_string(dir.join("public.json")).unwrap();
         let public = public_from_str::<Fr>(&public_json).unwrap();
         verify(&vkey, &public, &proof).unwrap();

@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use snarkrs_cli::curve::CliCurve;
 use snarkrs_cli::{log, publish, BackendKind, Key, ProveBackend};
-use snarkrs_formats::{wtns::WitnessOf, VerifyingKeyOf};
+use snarkrs_formats::{wtns::Witness, VerifyingKey};
 use snarkrs_groth16::{
     prove::{prove, prove_unchecked},
     verify::verify,
@@ -111,7 +111,7 @@ pub(crate) fn run_prove<C: CliCurve>(
         WitnessFrom::Generate(generate) => {
             let (w, pk) = std::thread::scope(|s| {
                 let pk = s.spawn(load_key);
-                let w = generate().map(WitnessOf::<C>::from);
+                let w = generate().map(Witness::<C>::from);
                 (w, pk.join().expect("the key load does not panic"))
             });
             (Some(w?), None, pk?)
@@ -125,7 +125,7 @@ pub(crate) fn run_prove<C: CliCurve>(
     let vk = vkey
         .as_deref()
         .map(|path| {
-            VerifyingKeyOf::<C>::from_json(path)
+            VerifyingKey::<C>::from_json(path)
                 .with_context(|| format!("loading {}", path.display()))
         })
         .transpose()?;
@@ -164,7 +164,7 @@ pub(crate) fn run_prove<C: CliCurve>(
             w
         }
         (None, Some(path)) => {
-            WitnessOf::<C>::load(path).with_context(|| format!("loading {}", path.display()))?
+            Witness::<C>::load(path).with_context(|| format!("loading {}", path.display()))?
         }
         (None, None) => unreachable!("a witness is either a file or generated"),
     };
@@ -290,7 +290,7 @@ pub(crate) fn run_prove<C: CliCurve>(
     // As one set, so a failure on public.json does not leave a new proof beside the old
     // signals, as snarkjs can.
     publish::publish_proof(proof_out, &proof, public_out, public)?;
-    // Written out, so the in-memory copy has nothing left to do. `WitnessOf` zeroes it as
+    // Written out, so the in-memory copy has nothing left to do. `Witness` zeroes it as
     // it drops, and the backend's own scratch (H, stage 0's B and C) is zeroed by
     // `snarkrs-groth16` as it drops.
 

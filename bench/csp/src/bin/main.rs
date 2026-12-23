@@ -174,7 +174,8 @@ fn artifacts(a: ArtifactArgs) -> Result<()> {
         let input_json = snarkrs_csp::inputs::json(v.target, v.input_size);
         let wtns = snarkrs_csp::circuits::witness(v, input_json.clone())?;
         let (pk, key) = snarkrs_csp::load_key(&zkey, a.allow_unblinded_zkey)?;
-        let witness = snarkrs_formats::wtns::Witness::from_bytes(wtns.clone())?.0;
+        let witness =
+            snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::from_bytes(wtns.clone())?.0;
         let public = &witness[1..=pk.n_public];
 
         std::fs::write(dir.join("input.json"), &input_json)?;

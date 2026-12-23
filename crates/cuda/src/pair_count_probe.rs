@@ -1,5 +1,6 @@
 //! Host-only inventory prerequisite for a serial pair, not a complete workload trace.
 
+use snarkrs_field::Bn254;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -163,10 +164,10 @@ fn fixture_inventory(
     profile: crate::msm::count_probe::Profile,
 ) -> Result<String, String> {
     let dir = root.join(name);
-    let pk = ProvingKey::load(&dir.join("circuit.zkey")).map_err(|e| e.to_string())?;
+    let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).map_err(|e| e.to_string())?;
     let inventory = Inventory::new(&pk, cap)?;
-    let witness = Witness::load(&dir.join("circuit.wtns")).map_err(|e| e.to_string())?;
-    let vk = VerifyingKey::from_json(&dir.join("vkey.json")).map_err(|e| e.to_string())?;
+    let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).map_err(|e| e.to_string())?;
+    let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).map_err(|e| e.to_string())?;
     if witness.0.len() != pk.n_vars || vk.ic.len() != pk.n_public + 1 {
         return Err(format!(
             "{name}: witness or verifying key dimensions disagree"

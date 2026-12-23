@@ -40,6 +40,7 @@ mod resources {
     ));
 }
 
+use snarkrs_field::Bn254;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -366,8 +367,8 @@ struct Fixture {
     name: String,
     cuda: Box<dyn PreparedCircuit>,
     cpu: Box<dyn PreparedCircuit>,
-    witness: Witness,
-    vk: VerifyingKey,
+    witness: Witness<Bn254>,
+    vk: VerifyingKey<Bn254>,
 }
 
 impl Fixture {
@@ -446,18 +447,18 @@ fn world() -> Option<&'static World> {
         let cpu = CpuBackend::new();
         let mut fixtures = Vec::new();
         for (name, dir) in dirs {
-            let pk = ProvingKey::load(&dir.join("circuit.zkey"))
+            let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey"))
                 .unwrap_or_else(|e| panic!("{name}: loading circuit.zkey: {e}"));
-            let witness = Witness::load(&dir.join("circuit.wtns"))
+            let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
                 .unwrap_or_else(|e| panic!("{name}: loading circuit.wtns: {e}"));
-            let vk = VerifyingKey::from_json(&dir.join("vkey.json"))
+            let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json"))
                 .unwrap_or_else(|e| panic!("{name}: loading vkey.json: {e}"));
             let cuda = backend
                 .prepare(pk)
                 .unwrap_or_else(|e| panic!("{name}: cuda prepare: {e}"));
             let cpu = cpu
                 .prepare(
-                    ProvingKey::load(&dir.join("circuit.zkey"))
+                    ProvingKey::<Bn254>::load(&dir.join("circuit.zkey"))
                         .unwrap_or_else(|e| panic!("{name}: reloading circuit.zkey: {e}")),
                 )
                 .unwrap_or_else(|e| panic!("{name}: cpu prepare: {e}"));
@@ -1349,7 +1350,7 @@ fn synthetic_key(domain_size: usize, n_vars: usize, seed: &mut u64) -> ProvingKe
         l_query: g1(n_vars - n_public - 1),
         h_query: g1(domain_size),
         h_basis: HBasis::SnarkjsOddCoset,
-        coeffs: Coefficients::from_values([rp0, rp1], [sg0, sg1], [v0, v1]),
+        coeffs: Coefficients::<Fr>::from_values([rp0, rp1], [sg0, sg1], [v0, v1]),
         vk: VerifyingKey {
             alpha_g1: one,
             beta_g2: one2,

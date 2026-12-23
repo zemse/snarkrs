@@ -219,10 +219,10 @@ fn metal_backend() -> Result<Box<dyn Backend>> {
     Err(no_metal())
 }
 
-/// A backend that reads a key file straight into its own buffers: [`ProvingKeyOf::load`]
+/// A backend that reads a key file straight into its own buffers: [`ProvingKey::load`]
 /// and [`Backend::prepare`] in one pass, with every check `load` makes.
 ///
-/// [`ProvingKeyOf::load`]: snarkrs_formats::ProvingKeyOf::load
+/// [`ProvingKey::load`]: snarkrs_formats::ProvingKey::load
 pub trait OnePassLoad<C: snarkrs_groth16::Groth16Curve = snarkrs_field::Bn254>:
     Send + Sync
 {
@@ -275,7 +275,7 @@ pub fn one_pass_backend(
 /// What a zkey is read into for proving: the key, for a backend to prepare, or the circuit
 /// itself where the backend loads a key in one pass ([`OnePassLoad`]).
 pub enum Key<C: curve::CliCurve> {
-    Loaded(Box<snarkrs_formats::ProvingKeyOf<C>>),
+    Loaded(Box<snarkrs_formats::ProvingKey<C>>),
     Prepared(Box<dyn snarkrs_groth16::PreparedCircuit<C>>),
 }
 
@@ -297,7 +297,7 @@ impl<C: curve::CliCurve> Key<C> {
 
 /// The one-pass load of `backend` on `C` ([`curve::CliCurve::one_pass`]). `None` for `auto`,
 /// which needs the key and the witness to choose, and under `subgroup_check`: the one-pass
-/// load makes every check [`snarkrs_formats::ProvingKeyOf::load`] makes but that one, so
+/// load makes every check [`snarkrs_formats::ProvingKey::load`] makes but that one, so
 /// the key is loaded, then prepared.
 pub fn one_pass_of<C: curve::CliCurve>(
     backend: Option<BackendKind>,
@@ -316,11 +316,11 @@ pub fn read_key<C: curve::CliCurve>(
     zkey: &std::path::Path,
     subgroup_check: bool,
     context: &dyn Fn() -> String,
-) -> Result<snarkrs_formats::ProvingKeyOf<C>> {
+) -> Result<snarkrs_formats::ProvingKey<C>> {
     use anyhow::Context;
     match subgroup_check {
-        true => snarkrs_formats::ProvingKeyOf::<C>::load_subgroup_checked(zkey),
-        false => snarkrs_formats::ProvingKeyOf::<C>::load(zkey),
+        true => snarkrs_formats::ProvingKey::<C>::load_subgroup_checked(zkey),
+        false => snarkrs_formats::ProvingKey::<C>::load(zkey),
     }
     .with_context(context)
 }

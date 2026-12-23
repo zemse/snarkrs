@@ -14,7 +14,7 @@ use crate::{
 use ark_ec::VariableBaseMSM;
 use rayon::prelude::*;
 use snarkrs_field::*;
-use snarkrs_formats::{HBasis, Matrix, ProvingKeyOf};
+use snarkrs_formats::{HBasis, Matrix, ProvingKey};
 
 /// The plain arkworks backend on curve `C`.
 pub struct ArkCpuBackend<C>(core::marker::PhantomData<C>);
@@ -45,20 +45,20 @@ impl<C: Groth16Curve> Backend<C> for ArkCpuBackend<C> {
         NAME
     }
 
-    fn prepare(&self, pk: ProvingKeyOf<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError> {
+    fn prepare(&self, pk: ProvingKey<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError> {
         Ok(Box::new(ArkCpuCircuit::new(pk)?))
     }
 }
 
 /// A key prepared by [`ArkCpuBackend`]: the key itself and its domain.
 pub struct ArkCpuCircuit<C: Curve> {
-    pk: ProvingKeyOf<C>,
+    pk: ProvingKey<C>,
     domain: Domain<C>,
     coset_shift: C::ScalarField,
 }
 
 impl<C: Groth16Curve> ArkCpuCircuit<C> {
-    pub fn new(pk: ProvingKeyOf<C>) -> Result<Self, ProveError> {
+    pub fn new(pk: ProvingKey<C>) -> Result<Self, ProveError> {
         if pk.h_basis != HBasis::SnarkjsOddCoset {
             return Err(bad("only snarkjs keys are proved here".into()));
         }
@@ -195,7 +195,7 @@ impl<C: Groth16Curve> PreparedCircuit<C> for ArkCpuCircuit<C> {
     fn domain_size(&self) -> usize {
         self.domain.size()
     }
-    fn key(&self) -> &ProvingKeyOf<C> {
+    fn key(&self) -> &ProvingKey<C> {
         &self.pk
     }
 
