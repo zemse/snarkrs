@@ -98,7 +98,7 @@ pub mod stages;
 pub mod wasm;
 
 pub use backend::{CircuitCost, WgpuCircuit, WgpuProver};
-pub use batch::{G1Bases, G2Bases, Group, Job, Live, MontConvert, MsmBatch, MsmResult, Source};
+pub use batch::{Bases, Group, Job, Live, MontConvert, MsmBatch, MsmResult, Source};
 pub use device::{LimitsProfile, WgpuBackend};
 pub use gather::{CsrHost, CsrTables, GatherAbc, GatherParams};
 pub use msm::{

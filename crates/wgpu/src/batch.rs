@@ -133,14 +133,15 @@
 //! that costs and what it leaves to occupancy is on [`Work`]. The submission cut and the
 //! retry are the same, and so is everything about the readback.
 
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 // Not `std::time`: `Instant::now()` panics at run time on wasm32-unknown-unknown.
 use web_time::Instant;
 
-use snarkrs_field::{Fr, G1Affine, G1Projective, G2Affine, G2Projective, Zero};
-use snarkrs_gpu_layout::{as_bytes, Packed, PackedG1Affine, PackedG2Affine, LIMBS};
+use snarkrs_field::{Fr, G1Projective, G2Projective, Zero};
+use snarkrs_gpu_layout::{as_bytes, Packed, LIMBS};
 use snarkrs_groth16::ProveError;
 
 use crate::device::{bad, WgpuBackend};
@@ -149,7 +150,9 @@ use crate::msm::{
     pack_scalars, storage_buffer, DigitBuffers, DigitPlan, Jobs, LiveRun, MsmDigits, Work,
 };
 use crate::params::ParamRing;
-use crate::points::{MsmPointsG1, MsmPointsG2, PointBuffers, PointPlan};
+use crate::points::{
+    G1Curve, G2Curve, MsmPointsG1, MsmPointsG2, PointBuffers, PointCurve, PointPlan,
+};
 use crate::readback::{is_aborted, Readback};
 
 /// Bytes one scalar occupies on the device, in either encoding.
@@ -366,27 +369,28 @@ impl BaseChunks {
     }
 }
 
-/// One G1 base vector, resident on the device for the life of the key.
+/// One base vector of curve `C`, resident on the device for the life of the key.
 ///
 /// This is the "warm versus cold" cost of stages 5 to 9 and it is the larger half of a
 /// `prepare`: `js_16x16_d32` has 140,824 A bases, 140,824 B-G1 bases, 140,823 L bases and
-/// 262,144 H bases, 43 MB of G1 at 64 bytes a point, plus 18 MB of G2. A prover that uploaded
-/// them per proof would measure its own key upload.
+/// 262,144 H bases, 43 MB of G1 at 64 bytes a point, plus 18 MB of G2 at 128. A prover that
+/// uploaded them per proof would measure its own key upload.
 ///
 /// Repacking, not casting: `ark_ec::G1Affine` is 72 bytes on this arkworks, is not `repr(C)`,
-/// and carries an infinity flag that [`PackedG1Affine`] encodes as all-zero coordinates
-/// instead. The A query really does contain points at infinity, 1,187 of `js_16x16_d32`'s
-/// 140,824, so this is a live case and not a theoretical one.
+/// and carries an infinity flag that [`PointCurve::pack_bases`] encodes as all-zero
+/// coordinates instead. The A query really does contain points at infinity, 1,187 of
+/// `js_16x16_d32`'s 140,824, so this is a live case and not a theoretical one.
 ///
 /// Held in buffers of [`base_chunk_elems`] points each, so a vector over the storage binding
 /// limit (the H query at a 2^22 domain is 256 MiB) is several buffers and a job over it is
 /// several sub-MSMs. A vector that fits is one buffer.
-pub struct G1Bases {
+pub struct Bases<C: PointCurve> {
     chunks: BaseChunks,
+    curve: PhantomData<C>,
 }
 
-impl G1Bases {
-    pub fn upload(backend: &WgpuBackend, ps: &[G1Affine]) -> Result<Self, ProveError> {
+impl<C: PointCurve> Bases<C> {
+    pub fn upload(backend: &WgpuBackend, ps: &[C::Affine]) -> Result<Self, ProveError> {
         Self::upload_chunked(backend, ps, base_chunk_elems(backend))
     }
 
@@ -394,17 +398,12 @@ impl G1Bases {
     /// path on a key that would otherwise fit in one.
     pub fn upload_chunked(
         backend: &WgpuBackend,
-        ps: &[G1Affine],
+        ps: &[C::Affine],
         chunk_elems: u32,
     ) -> Result<Self, ProveError> {
         Ok(Self {
-            chunks: BaseChunks::upload(
-                backend,
-                "g16 msm g1 bases",
-                ps,
-                chunk_elems,
-                PackedG1Affine::pack_slice,
-            )?,
+            chunks: BaseChunks::upload(backend, C::BASES_LABEL, ps, chunk_elems, C::pack_bases)?,
+            curve: PhantomData,
         })
     }
 
@@ -427,53 +426,6 @@ impl G1Bases {
         self.chunks.bufs.len()
     }
     /// Buffer `i`, holding points `i * chunk_elems..`.
-    pub fn chunk(&self, i: usize) -> &wgpu::Buffer {
-        &self.chunks.bufs[i]
-    }
-}
-
-/// One G2 base vector. 128 bytes a point, so the B-G2 query is twice the bytes of a G1 one of
-/// the same length and its MSM is 3.05x the arithmetic. See [`G1Bases`].
-pub struct G2Bases {
-    chunks: BaseChunks,
-}
-
-impl G2Bases {
-    pub fn upload(backend: &WgpuBackend, ps: &[G2Affine]) -> Result<Self, ProveError> {
-        Self::upload_chunked(backend, ps, base_chunk_elems(backend))
-    }
-
-    pub fn upload_chunked(
-        backend: &WgpuBackend,
-        ps: &[G2Affine],
-        chunk_elems: u32,
-    ) -> Result<Self, ProveError> {
-        Ok(Self {
-            chunks: BaseChunks::upload(
-                backend,
-                "g16 msm g2 bases",
-                ps,
-                chunk_elems,
-                PackedG2Affine::pack_slice,
-            )?,
-        })
-    }
-
-    pub fn len(&self) -> usize {
-        self.chunks.len
-    }
-    pub fn is_empty(&self) -> bool {
-        self.chunks.len == 0
-    }
-    pub fn bytes(&self) -> u64 {
-        self.chunks.bytes()
-    }
-    pub fn chunk_elems(&self) -> u32 {
-        self.chunks.chunk
-    }
-    pub fn chunks(&self) -> usize {
-        self.chunks.bufs.len()
-    }
     pub fn chunk(&self, i: usize) -> &wgpu::Buffer {
         &self.chunks.bufs[i]
     }
@@ -541,8 +493,14 @@ impl Live {
 /// The scalars are not here. They are on the [`Group`], because the grouping *is* the
 /// statement that several jobs share one counting sort.
 pub enum Job<'a> {
-    G1 { bases: &'a G1Bases, base_off: u32 },
-    G2 { bases: &'a G2Bases, base_off: u32 },
+    G1 {
+        bases: &'a Bases<G1Curve>,
+        base_off: u32,
+    },
+    G2 {
+        bases: &'a Bases<G2Curve>,
+        base_off: u32,
+    },
 }
 
 impl Job<'_> {

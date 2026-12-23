@@ -25,7 +25,7 @@ use snarkrs_msm::{CpuMsm, MsmBackend};
 use snarkrs_wgpu::backend::WgpuProver;
 use snarkrs_wgpu::msm::{pack_scalars, Jobs};
 use snarkrs_wgpu::{
-    DigitBuffers, DigitPlan, G1Bases, G2Bases, Group, Job, LimitsProfile, Live, MsmResult,
+    Bases, DigitBuffers, DigitPlan, G1Curve, G2Curve, Group, Job, LimitsProfile, Live, MsmResult,
     ParamRing, PointBinds, PointBuffers, PointOffsets, PointPlan, SortBinds, SortOffsets, Source,
     WgpuBackend, Work, DUMMY_ROWS,
 };
@@ -223,11 +223,11 @@ fn constant_work_msms_match_the_cpu_on_every_sparsity() {
     let b = device();
     let batch = prover().msm();
     let (g1, g2) = bases_with_infinity(N);
-    let b1 = G1Bases::upload(b, &g1).expect("g1 bases");
-    let b2 = G2Bases::upload(b, &g2).expect("g2 bases");
+    let b1 = Bases::<G1Curve>::upload(b, &g1).expect("g1 bases");
+    let b2 = Bases::<G2Curve>::upload(b, &g2).expect("g2 bases");
     let chunk = ((N as u32) / 7).max(3) | 1;
-    let c1 = G1Bases::upload_chunked(b, &g1, chunk).expect("g1 chunks");
-    let c2 = G2Bases::upload_chunked(b, &g2, chunk).expect("g2 chunks");
+    let c1 = Bases::<G1Curve>::upload_chunked(b, &g1, chunk).expect("g1 chunks");
+    let c2 = Bases::<G2Curve>::upload_chunked(b, &g2, chunk).expect("g2 chunks");
     assert!(c1.chunks() >= 2);
     let cpu = CpuMsm::new();
     let off = 5usize;
@@ -402,11 +402,11 @@ fn a_live_index_sorts_only_the_bases_not_at_infinity() {
     );
     let live = Live::upload(b, positions.clone()).expect("live");
     let live_off = Live::upload(b, live_from(off)).expect("live");
-    let b1 = G1Bases::upload(b, &g1).expect("g1 bases");
-    let b2 = G2Bases::upload(b, &g2).expect("g2 bases");
+    let b1 = Bases::<G1Curve>::upload(b, &g1).expect("g1 bases");
+    let b2 = Bases::<G2Curve>::upload(b, &g2).expect("g2 bases");
     let chunk = ((N as u32) / 7).max(3) | 1;
-    let c1 = G1Bases::upload_chunked(b, &g1, chunk).expect("g1 chunks");
-    let c2 = G2Bases::upload_chunked(b, &g2, chunk).expect("g2 chunks");
+    let c1 = Bases::<G1Curve>::upload_chunked(b, &g1, chunk).expect("g1 chunks");
+    let c2 = Bases::<G2Curve>::upload_chunked(b, &g2, chunk).expect("g2 chunks");
     let cpu = CpuMsm::new();
     let n = N as u32;
 
@@ -543,8 +543,8 @@ fn counted_ones_are_sorted_with_the_rest_where_they_fit() {
         .collect();
     assert!(positions.len() < N);
     let live = Live::upload(b, positions.clone()).expect("live");
-    let b1 = G1Bases::upload(b, &g1).expect("g1 bases");
-    let b2 = G2Bases::upload(b, &g2).expect("g2 bases");
+    let b1 = Bases::<G1Curve>::upload(b, &g1).expect("g1 bases");
+    let b2 = Bases::<G2Curve>::upload(b, &g2).expect("g2 bases");
     let cpu = CpuMsm::new();
     let jobs = [
         Job::G1 {
@@ -739,8 +739,8 @@ fn constant_work_matches_the_cpu_on_bucket_collisions() {
     let cpu = CpuMsm::new();
     for n in [3usize, 70, 1500, 20_011] {
         let (g1, g2) = colliding_bases(n);
-        let b1 = G1Bases::upload(b, &g1).expect("g1 bases");
-        let b2 = G2Bases::upload(b, &g2).expect("g2 bases");
+        let b1 = Bases::<G1Curve>::upload(b, &g1).expect("g1 bases");
+        let b2 = Bases::<G2Curve>::upload(b, &g2).expect("g2 bases");
         let off = n.min(5);
         for (label, scalars) in adversarial_scalars(n) {
             let whole = [
@@ -848,8 +848,8 @@ fn constant_work_geometry_ignores_the_witness() {
     let batch = prover().msm();
     let d = batch.digits();
     let (g1, g2) = bases_with_infinity(N);
-    let b1 = G1Bases::upload(b, &g1).expect("g1 bases");
-    let b2 = G2Bases::upload(b, &g2).expect("g2 bases");
+    let b1 = Bases::<G1Curve>::upload(b, &g1).expect("g1 bases");
+    let b2 = Bases::<G2Curve>::upload(b, &g2).expect("g2 bases");
     let n = N as u32;
     let sparse: Vec<Fr> = (0..N).map(|i| Fr::from((i % 2) as u64)).collect();
     let dense: Vec<Fr> = (0..N).map(|i| -Fr::from(i as u64 * 7919 + 3)).collect();
@@ -1068,8 +1068,8 @@ fn constant_work_phase_occupancy() {
     let batch = prover().msm();
     let d = batch.digits();
     let (g1, g2) = bases_with_infinity(n);
-    let b1 = G1Bases::upload(b, &g1).expect("g1 bases");
-    let b2 = G2Bases::upload(b, &g2).expect("g2 bases");
+    let b1 = Bases::<G1Curve>::upload(b, &g1).expect("g1 bases");
+    let b2 = Bases::<G2Curve>::upload(b, &g2).expect("g2 bases");
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let bits: Vec<Fr> = (0..n).map(|_| Fr::from(xorshift(&mut seed) & 1)).collect();
     let dense = random_scalars(n, &mut seed);
@@ -1185,8 +1185,8 @@ fn constant_work_phase_flatness() {
     let batch = prover().msm();
     let d = batch.digits();
     let (g1, g2) = bases_with_infinity(n);
-    let b1 = G1Bases::upload(b, &g1).expect("g1 bases");
-    let b2 = G2Bases::upload(b, &g2).expect("g2 bases");
+    let b1 = Bases::<G1Curve>::upload(b, &g1).expect("g1 bases");
+    let b2 = Bases::<G2Curve>::upload(b, &g2).expect("g2 bases");
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let bits: Vec<Fr> = (0..n).map(|_| Fr::from(xorshift(&mut seed) & 1)).collect();
     let dense = random_scalars(n, &mut seed);

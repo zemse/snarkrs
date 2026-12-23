@@ -42,7 +42,7 @@ use snarkrs_wgpu::gen::field::Variant;
 use snarkrs_wgpu::gen::points as wgsl;
 use snarkrs_wgpu::stages::{WgpuHandle, TAG};
 use snarkrs_wgpu::{
-    DigitBuffers, DigitPlan, G1Bases, G2Bases, Kernels, LimitsProfile, MsmPoints, ParamRing,
+    Bases, DigitBuffers, DigitPlan, G1Curve, G2Curve, Kernels, LimitsProfile, MsmPoints, ParamRing,
     PointBuffers, PointCurve, WgpuBackend, WgpuProver, Work,
 };
 
@@ -722,11 +722,11 @@ fn where_a_large_msm_stage_goes() {
         limit >> 20
     );
 
-    let a_bases = G1Bases::upload(&b, &pk.a_query).unwrap();
-    let b_g1_bases = G1Bases::upload(&b, &pk.b_g1_query).unwrap();
-    let b_g2_bases = G2Bases::upload(&b, &pk.b_g2_query).unwrap();
-    let l_bases = G1Bases::upload(&b, &pk.l_query).unwrap();
-    let h_bases = G1Bases::upload(&b, &pk.h_query).unwrap();
+    let a_bases = Bases::<G1Curve>::upload(&b, &pk.a_query).unwrap();
+    let b_g1_bases = Bases::<G1Curve>::upload(&b, &pk.b_g1_query).unwrap();
+    let b_g2_bases = Bases::<G2Curve>::upload(&b, &pk.b_g2_query).unwrap();
+    let l_bases = Bases::<G1Curve>::upload(&b, &pk.l_query).unwrap();
+    let h_bases = Bases::<G1Curve>::upload(&b, &pk.h_query).unwrap();
     let circuit = prover.prepare(pk).expect("prepare");
 
     // ---- the stage whole, through the prover ----
@@ -767,10 +767,10 @@ fn where_a_large_msm_stage_goes() {
         jobs: Vec<(&'static str, wgsl::Curve, &'a wgpu::Buffer)>,
         chunks: Vec<Vec<&'a wgpu::Buffer>>,
     }
-    fn chunks_g1(x: &G1Bases) -> Vec<&wgpu::Buffer> {
+    fn chunks_g1(x: &Bases<G1Curve>) -> Vec<&wgpu::Buffer> {
         (0..x.chunks()).map(|i| x.chunk(i)).collect()
     }
-    fn chunks_g2(x: &G2Bases) -> Vec<&wgpu::Buffer> {
+    fn chunks_g2(x: &Bases<G2Curve>) -> Vec<&wgpu::Buffer> {
         (0..x.chunks()).map(|i| x.chunk(i)).collect()
     }
     let groups = [

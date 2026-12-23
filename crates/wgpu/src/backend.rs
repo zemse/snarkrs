@@ -64,9 +64,10 @@ use snarkrs_field::{AffineRepr, Fr, One, Zero};
 use snarkrs_formats::{Coefficients, ProvingKey};
 use snarkrs_groth16::{malloc::release, HPoly, MsmOutputs, ProveError, StageTimings};
 
-use crate::batch::{G1Bases, G2Bases, Group, Job, Live, MontConvert, MsmBatch, Source};
+use crate::batch::{Bases, Group, Job, Live, MontConvert, MsmBatch, Source};
 use crate::device::{bad, WgpuBackend};
 use crate::msm::Work;
+use crate::points::{G1Curve, G2Curve};
 use crate::readback::Seal;
 use crate::stages::{HStages, WgpuHandle};
 #[cfg(not(target_arch = "wasm32"))]
@@ -304,11 +305,11 @@ pub struct WgpuCircuit {
     device: Arc<WgpuBackend>,
     msm: Arc<MsmBatch>,
     stages: HStages,
-    a_bases: G1Bases,
-    b_g1_bases: G1Bases,
-    b_g2_bases: G2Bases,
-    l_bases: G1Bases,
-    h_bases: G1Bases,
+    a_bases: Bases<G1Curve>,
+    b_g1_bases: Bases<G1Curve>,
+    b_g2_bases: Bases<G2Curve>,
+    l_bases: Bases<G1Curve>,
+    h_bases: Bases<G1Curve>,
     /// The positions of the A query, and of the B query in either group, that are not at
     /// infinity, when [`live_index`] found enough that are to sort A and B apart.
     a_live: Option<Live>,
@@ -409,7 +410,13 @@ impl WgpuCircuit {
     ) -> Result<
         (
             HStages,
-            (G1Bases, G1Bases, G2Bases, G1Bases, G1Bases),
+            (
+                Bases<G1Curve>,
+                Bases<G1Curve>,
+                Bases<G2Curve>,
+                Bases<G1Curve>,
+                Bases<G1Curve>,
+            ),
             (Option<Live>, Option<Live>),
             CircuitCost,
         ),
@@ -425,11 +432,11 @@ impl WgpuCircuit {
         let stages_us = t0.elapsed().as_micros() as u64;
 
         let t1 = Instant::now();
-        let a_bases = G1Bases::upload(device, &pk.a_query)?;
-        let b_g1_bases = G1Bases::upload(device, &pk.b_g1_query)?;
-        let b_g2_bases = G2Bases::upload(device, &pk.b_g2_query)?;
-        let l_bases = G1Bases::upload(device, &pk.l_query)?;
-        let h_bases = G1Bases::upload(device, &pk.h_query)?;
+        let a_bases = Bases::<G1Curve>::upload(device, &pk.a_query)?;
+        let b_g1_bases = Bases::<G1Curve>::upload(device, &pk.b_g1_query)?;
+        let b_g2_bases = Bases::<G2Curve>::upload(device, &pk.b_g2_query)?;
+        let l_bases = Bases::<G1Curve>::upload(device, &pk.l_query)?;
+        let h_bases = Bases::<G1Curve>::upload(device, &pk.h_query)?;
         let a_live = live_index(device, pk.n_vars, |i| !pk.a_query[i].is_zero())?;
         let b_live = live_index(device, pk.n_vars, |i| {
             !(pk.b_g1_query[i].is_zero() && pk.b_g2_query[i].is_zero())

@@ -22,7 +22,7 @@ use snarkrs_groth16::prove::{prove, prove_with_blinders};
 use snarkrs_groth16::verify::verify;
 use snarkrs_groth16::{Backend, HPoly, ProveError, StageTimings};
 use snarkrs_wgpu::backend::WgpuProver;
-use snarkrs_wgpu::{G1Bases, G2Bases, Group, Job, MontConvert, MsmResult, Source};
+use snarkrs_wgpu::{Bases, G1Curve, G2Curve, Group, Job, MontConvert, MsmResult, Source};
 use snarkrs_wgpu::{LimitsProfile, WgpuBackend, Work};
 
 #[path = "gpulock/mod.rs"]
@@ -813,9 +813,9 @@ fn an_empty_group_dispatches_nothing_and_keeps_its_result_slots() {
             let n_vars = pk.n_vars as u32;
             let b = device();
             let batch = prover().msm();
-            let a_bases = G1Bases::upload(b, &pk.a_query).expect("a bases");
-            let l_bases = G1Bases::upload(b, &pk.l_query).expect("l bases");
-            let g2_bases = G2Bases::upload(b, &pk.b_g2_query).expect("b_g2 bases");
+            let a_bases = Bases::<G1Curve>::upload(b, &pk.a_query).expect("a bases");
+            let l_bases = Bases::<G1Curve>::upload(b, &pk.l_query).expect("l bases");
+            let g2_bases = Bases::<G2Curve>::upload(b, &pk.b_g2_query).expect("b_g2 bases");
 
             let first = [Job::G1 {
                 bases: &a_bases,
@@ -1167,10 +1167,10 @@ fn a_group_cut_into_sub_msms_matches_the_cpu() {
         let batch = prover().msm();
 
         let chunk = (n_vars / 7).max(3) | 1;
-        let a_bases = G1Bases::upload_chunked(b, &pk.a_query, chunk).expect("a");
-        let b_g1_bases = G1Bases::upload_chunked(b, &pk.b_g1_query, chunk).expect("b_g1");
-        let b_g2_bases = G2Bases::upload_chunked(b, &pk.b_g2_query, chunk).expect("b_g2");
-        let l_bases = G1Bases::upload_chunked(b, &pk.l_query, chunk + 2).expect("l");
+        let a_bases = Bases::<G1Curve>::upload_chunked(b, &pk.a_query, chunk).expect("a");
+        let b_g1_bases = Bases::<G1Curve>::upload_chunked(b, &pk.b_g1_query, chunk).expect("b_g1");
+        let b_g2_bases = Bases::<G2Curve>::upload_chunked(b, &pk.b_g2_query, chunk).expect("b_g2");
+        let l_bases = Bases::<G1Curve>::upload_chunked(b, &pk.l_query, chunk + 2).expect("l");
         assert!(
             a_bases.chunks() >= 2,
             "{} buffers of {chunk}",
@@ -1317,9 +1317,9 @@ fn a_point_stage_cut_into_one_window_per_submission_matches_the_cpu() {
             let batch = prover().msm();
             let limit = b.granted_limits().max_storage_buffer_binding_size;
 
-            let a_bases = G1Bases::upload(b, &pk.a_query).expect("a");
-            let b_g2_bases = G2Bases::upload(b, &pk.b_g2_query).expect("b_g2");
-            let l_bases = G1Bases::upload(b, &pk.l_query).expect("l");
+            let a_bases = Bases::<G1Curve>::upload(b, &pk.a_query).expect("a");
+            let b_g2_bases = Bases::<G2Curve>::upload(b, &pk.b_g2_query).expect("b_g2");
+            let l_bases = Bases::<G1Curve>::upload(b, &pk.l_query).expect("l");
             let w_jobs = [
                 Job::G1 {
                     bases: &a_bases,
@@ -1433,8 +1433,8 @@ fn a_gpu_slower_than_the_constants_gets_shorter_submissions_and_the_same_answer(
         .map(|_| G2Projective::rand(&mut rng).into())
         .collect();
     let scalars: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
-    let g1_bases = G1Bases::upload(b, &g1).expect("g1");
-    let g2_bases = G2Bases::upload(b, &g2).expect("g2");
+    let g1_bases = Bases::<G1Curve>::upload(b, &g1).expect("g1");
+    let g2_bases = Bases::<G2Curve>::upload(b, &g2).expect("g2");
     let jobs = [
         Job::G1 {
             bases: &g1_bases,
@@ -1509,8 +1509,8 @@ fn a_new_witness_reuses_the_pooled_scratch_of_the_last_one() {
     let g2: Vec<G2Affine> = (0..n)
         .map(|_| G2Projective::rand(&mut rng).into())
         .collect();
-    let g1_bases = G1Bases::upload(b, &g1).expect("g1");
-    let g2_bases = G2Bases::upload(b, &g2).expect("g2");
+    let g1_bases = Bases::<G1Curve>::upload(b, &g1).expect("g1");
+    let g2_bases = Bases::<G2Curve>::upload(b, &g2).expect("g2");
     let jobs = [
         Job::G1 {
             bases: &g1_bases,
@@ -1631,11 +1631,11 @@ fn where_the_msm_time_goes() {
 
         let b = device();
         let batch = prover().msm();
-        let a_bases = G1Bases::upload(b, &pk.a_query).expect("a");
-        let b_g1_bases = G1Bases::upload(b, &pk.b_g1_query).expect("b_g1");
-        let b_g2_bases = G2Bases::upload(b, &pk.b_g2_query).expect("b_g2");
-        let l_bases = G1Bases::upload(b, &pk.l_query).expect("l");
-        let h_bases = G1Bases::upload(b, &pk.h_query).expect("h");
+        let a_bases = Bases::<G1Curve>::upload(b, &pk.a_query).expect("a");
+        let b_g1_bases = Bases::<G1Curve>::upload(b, &pk.b_g1_query).expect("b_g1");
+        let b_g2_bases = Bases::<G2Curve>::upload(b, &pk.b_g2_query).expect("b_g2");
+        let l_bases = Bases::<G1Curve>::upload(b, &pk.l_query).expect("l");
+        let h_bases = Bases::<G1Curve>::upload(b, &pk.h_query).expect("h");
 
         // Stage 4's own output, so the H group reads the buffer the prover would.
         let circuit = prover().prepare(a.key()).expect("prepare");

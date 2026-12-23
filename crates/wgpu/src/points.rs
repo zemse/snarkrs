@@ -53,8 +53,8 @@ use std::marker::PhantomData;
 use std::ops::Range;
 
 use ark_ff::AdditiveGroup;
-use snarkrs_field::{Fq, Fq2, G1Projective, G2Projective, Zero};
-use snarkrs_gpu_layout::{PackedFq, PackedFq2, LIMBS};
+use snarkrs_field::{Fq, Fq2, G1Affine, G1Projective, G2Affine, G2Projective, Zero};
+use snarkrs_gpu_layout::{Packed, PackedFq, PackedFq2, PackedG1Affine, PackedG2Affine, LIMBS};
 use snarkrs_groth16::ProveError;
 
 use crate::device::{bad, WgpuBackend};
@@ -809,6 +809,14 @@ pub trait PointCurve {
     type Projective: AdditiveGroup;
     /// One `Xyzz<F>` as the kernel wrote it to a projective point, with no field inversion.
     fn from_xyzz_bytes(raw: &[u8]) -> Result<Self::Projective, ProveError>;
+    /// The arkworks affine type of one base.
+    type Affine;
+    /// One base as the kernels read it.
+    type PackedBase: Packed;
+    /// The debug label of a [`crate::batch::Bases`] buffer.
+    const BASES_LABEL: &'static str;
+    /// Bases into their wire form, the infinity flag as all-zero coordinates.
+    fn pack_bases(ps: &[Self::Affine]) -> Vec<Self::PackedBase>;
 }
 
 /// BN254's G1: the A, B-G1, L and H MSMs, four of a proof's five.
@@ -825,6 +833,12 @@ impl PointCurve for G1Curve {
     fn from_xyzz_bytes(raw: &[u8]) -> Result<G1Projective, ProveError> {
         xyzz_g1_from_bytes(raw)
     }
+    type Affine = G1Affine;
+    type PackedBase = PackedG1Affine;
+    const BASES_LABEL: &'static str = "g16 msm g1 bases";
+    fn pack_bases(ps: &[G1Affine]) -> Vec<PackedG1Affine> {
+        PackedG1Affine::pack_slice(ps)
+    }
 }
 
 impl PointCurve for G2Curve {
@@ -832,6 +846,12 @@ impl PointCurve for G2Curve {
     type Projective = G2Projective;
     fn from_xyzz_bytes(raw: &[u8]) -> Result<G2Projective, ProveError> {
         xyzz_g2_from_bytes(raw)
+    }
+    type Affine = G2Affine;
+    type PackedBase = PackedG2Affine;
+    const BASES_LABEL: &'static str = "g16 msm g2 bases";
+    fn pack_bases(ps: &[G2Affine]) -> Vec<PackedG2Affine> {
+        PackedG2Affine::pack_slice(ps)
     }
 }
 
