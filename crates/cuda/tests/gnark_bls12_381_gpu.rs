@@ -34,7 +34,7 @@ use snarkrs_field::{CurveGroup, Field};
 use snarkrs_formats::wtns::Witness;
 use snarkrs_formats::ProvingKey;
 use snarkrs_gnark::proof::write_public;
-use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
+use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
 use snarkrs_gnark_convert::gnark_rows;
 use snarkrs_gnark_convert::proof::{gnark_proof, gnark_vk};
 use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
@@ -42,8 +42,8 @@ use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::verify::verify;
 use snarkrs_groth16::{Backend, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 
-type Vk = GnarkVerifyingKeyOf<Bls12_381>;
-type Pk = GnarkProvingKeyOf<Bls12_381>;
+type Vk = GnarkVerifyingKey<Bls12_381>;
+type Pk = GnarkProvingKey<Bls12_381>;
 
 fn harness() -> PathBuf {
     std::env::var_os("G16_GNARK_HARNESS")
@@ -85,7 +85,7 @@ fn toy_key() -> (ProvingKey<Bls12_381>, Vk) {
 
 fn rows(
     c: &dyn PreparedCircuit<Bls12_381>,
-    w: &GnarkWitnessOf<'_, Bls12_381>,
+    w: &GnarkWitness<'_, Bls12_381>,
 ) -> MsmOutputsOf<Bls12_381> {
     c.h_and_msms_from_rows(w.w(), w.aw(), w.bw(), &mut StageTimings::default())
         .unwrap()
@@ -147,7 +147,7 @@ fn prove_and_keep(
     circuit: &dyn PreparedCircuit<Bls12_381>,
     vk: &Vk,
     vk_bin: &[u8],
-    w: &GnarkWitnessOf<'_, Bls12_381>,
+    w: &GnarkWitness<'_, Bls12_381>,
 ) {
     let mut rng = StdRng::seed_from_u64(31);
     let proof = snarkrs_gnark::prove(circuit, w, &mut rng, &mut StageTimings::default()).unwrap();
@@ -176,7 +176,7 @@ fn prove_and_keep(
 fn the_toy_key_proves_as_bls_cpu_does() {
     let Some(b) = backend() else { return };
     let (pk, vk) = toy_key();
-    let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bls12_381>::read_dump(&toy("witness.bin")).unwrap();
     let want = rows(
         &*BlsCpuBackend::new().prepare(toy_key().0).unwrap(),
         &witness,
@@ -216,7 +216,7 @@ fn the_toy_key_proves_as_bls_cpu_does() {
         ("private wire", &w[..], witness.aw()),
         ("A.w row", witness.w(), &aw[..]),
     ] {
-        let t = GnarkWitnessOf::<Bls12_381>::from_parts(w, aw, witness.bw()).unwrap();
+        let t = GnarkWitness::<Bls12_381>::from_parts(w, aw, witness.bw()).unwrap();
         let got = snarkrs_gnark::prove(&circuit, &t, &mut rng, &mut StageTimings::default());
         assert!(
             matches!(got, Err(ProveError::SelfVerify(_))),
@@ -276,7 +276,7 @@ fn converted_circom_keys_prove_as_bls_cpu_does() {
         .unwrap();
         drop(gpk);
         let key = || Pk::read_dump(&dump).unwrap().into_proving_key(&vk).unwrap();
-        let witness = GnarkWitnessOf::<Bls12_381>::from_parts(&w, &aw, &bw).unwrap();
+        let witness = GnarkWitness::<Bls12_381>::from_parts(&w, &aw, &bw).unwrap();
 
         let want = rows(&*BlsCpuBackend::new().prepare(key()).unwrap(), &witness);
         let circuit = b.prepare_circuit(key()).unwrap();

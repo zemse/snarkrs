@@ -26,7 +26,7 @@ use snarkrs_groth16::{Backend, StageTimings};
 #[test]
 fn a_dump_rewrites_to_gnarks_bytes() {
     let bytes = std::fs::read(toy("pk.dump")).unwrap();
-    let pk = GnarkProvingKey::from_bytes(&bytes).unwrap();
+    let pk = GnarkProvingKey::<Bn254>::from_bytes(&bytes).unwrap();
     let mut out = Vec::new();
     write_dump(&pk, &mut out).unwrap();
     assert!(out == bytes, "the rewritten dump differs from gnark's");
@@ -37,8 +37,8 @@ fn a_dump_rewrites_to_gnarks_bytes() {
 #[test]
 fn gnark_to_zkey_and_back_is_the_identity() {
     let bytes = std::fs::read(toy("pk.dump")).unwrap();
-    let pk = GnarkProvingKey::from_bytes(&bytes).unwrap();
-    let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
+    let pk = GnarkProvingKey::<Bn254>::from_bytes(&bytes).unwrap();
+    let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
     let r1cs = GnarkR1cs::read(&toy("circuit.r1cs")).unwrap();
     let out = scratch("round-trip");
     let zkey = out.join("toy.zkey");
@@ -81,13 +81,13 @@ fn circom_zkeys_prove_on_the_gnark_path() {
         std::fs::write(&vk_bin, gnark_vk(&vk, true)).unwrap();
 
         // Back through snarkrs-gnark's checked readers, as any gnark key is proved.
-        let vk = GnarkVerifyingKey::read(&vk_bin).unwrap();
-        let key = GnarkProvingKey::read_dump(&dump)
+        let vk = GnarkVerifyingKey::<Bn254>::read(&vk_bin).unwrap();
+        let key = GnarkProvingKey::<Bn254>::read_dump(&dump)
             .unwrap()
             .into_proving_key(&vk)
             .unwrap();
         let circuit = CpuBackend::new().prepare(key).unwrap();
-        let witness = GnarkWitness::from_parts(&w, &aw, &bw).unwrap();
+        let witness = GnarkWitness::<Bn254>::from_parts(&w, &aw, &bw).unwrap();
         let mut rng = StdRng::seed_from_u64(5);
         let proof =
             snarkrs_gnark::prove(&*circuit, &witness, &mut rng, &mut StageTimings::default())

@@ -46,12 +46,12 @@ fn toy(name: &str) -> PathBuf {
     harness().join("toy").join(name)
 }
 
-fn vk() -> GnarkVerifyingKey {
-    GnarkVerifyingKey::read(&toy("vk.bin")).unwrap()
+fn vk() -> GnarkVerifyingKey<Bn254> {
+    GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap()
 }
 
 fn cpu() -> Box<dyn PreparedCircuit> {
-    let pk = GnarkProvingKey::read_dump(&toy("pk.dump"))
+    let pk = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump"))
         .unwrap()
         .into_proving_key(&vk())
         .unwrap();
@@ -69,7 +69,7 @@ fn prover() -> Option<GnarkProver> {
     }
 }
 
-fn rows(circuit: &dyn PreparedCircuit, w: &GnarkWitness<'_>) -> MsmOutputs {
+fn rows(circuit: &dyn PreparedCircuit, w: &GnarkWitness<'_, Bn254>) -> MsmOutputs {
     circuit
         .h_and_msms_from_rows(w.w(), w.aw(), w.bw(), &mut StageTimings::default())
         .unwrap()
@@ -96,7 +96,7 @@ fn assert_same(got: &MsmOutputs, want: &MsmOutputs, what: &str) {
 #[test]
 fn the_cuda_rows_path_is_the_cpus() {
     let Some(prover) = prover() else { return };
-    let witness = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let want = rows(&*cpu(), &witness);
     assert_same(&rows(prover.circuit(), &witness), &want, "GnarkProver");
     // Twice, so the second proof runs on the pooled scratch and the arena's buffers.
@@ -106,7 +106,7 @@ fn the_cuda_rows_path_is_the_cpus() {
         "GnarkProver again",
     );
 
-    let pk = GnarkProvingKey::read_dump(&toy("pk.dump"))
+    let pk = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump"))
         .unwrap()
         .into_proving_key(&vk())
         .unwrap();
@@ -144,7 +144,7 @@ fn gnark_verify(dir: &Path, public: &[u8], proof: &[u8]) -> Option<bool> {
 fn a_gnark_prover_proof_passes_gnark_verify() {
     let Some(prover) = prover() else { return };
     let vk = vk();
-    let witness = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let mut rng = StdRng::seed_from_u64(11);
     let mut t = StageTimings::default();
     let proof = prover.prove(&witness, &mut rng, &mut t).unwrap();
@@ -161,7 +161,7 @@ fn a_gnark_prover_proof_passes_gnark_verify() {
 
     let mut aw = witness.aw().to_vec();
     aw[0] += Fr::ONE;
-    let tampered = GnarkWitness::from_parts(witness.w(), &aw, witness.bw()).unwrap();
+    let tampered = GnarkWitness::<Bn254>::from_parts(witness.w(), &aw, witness.bw()).unwrap();
     let got = prover.prove(&tampered, &mut rng, &mut StageTimings::default());
     assert!(
         matches!(got, Err(ProveError::SelfVerify(_))),
@@ -181,7 +181,7 @@ fn the_boxed_circuit_proves_through_snarkrs_gnark() {
     let circuit: Box<dyn PreparedCircuit> =
         snarkrs_cuda::gnark::prepare(0, &toy("pk.dump"), &vk).unwrap();
     assert!(circuit.key().a_query.is_empty() && circuit.key().h_query.is_empty());
-    let witness = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let mut rng = StdRng::seed_from_u64(12);
     let proof =
         snarkrs_gnark::prove(&*circuit, &witness, &mut rng, &mut StageTimings::default()).unwrap();

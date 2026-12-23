@@ -17,21 +17,18 @@ use snarkrs_field::*;
 use snarkrs_formats::binfile::{bigint, decode_records};
 use std::borrow::Cow;
 
-/// A BN254 [`GnarkWitnessOf`].
-pub type GnarkWitness<'a> = GnarkWitnessOf<'a, Bn254>;
-
 /// A solved witness on `C`: the wires and the two constraint-row vectors the prover needs.
 ///
 /// Owned when it came from [`GnarkWitness::read_dump`], and then scrubbed on drop like every
 /// other witness image in snarkrs. Borrowed when it came from [`GnarkWitness::from_parts`],
 /// which copies nothing: the buffers stay the caller's, to scrub when it is done with them.
-pub struct GnarkWitnessOf<'a, C: Curve> {
+pub struct GnarkWitness<'a, C: Curve> {
     w: Cow<'a, [C::ScalarField]>,
     aw: Cow<'a, [C::ScalarField]>,
     bw: Cow<'a, [C::ScalarField]>,
 }
 
-impl<C: Curve> GnarkWitnessOf<'static, C> {
+impl<C: Curve> GnarkWitness<'static, C> {
     /// Map a witness dump and decode it. 1.5 GB for SP1's circuit, read once and decoded in
     /// parallel straight into the three vectors.
     pub fn read_dump(path: &std::path::Path) -> Result<Self, GnarkError> {
@@ -67,7 +64,7 @@ impl<C: Curve> GnarkWitnessOf<'static, C> {
     }
 }
 
-impl<'a, C: Curve> GnarkWitnessOf<'a, C> {
+impl<'a, C: Curve> GnarkWitness<'a, C> {
     /// A witness in the caller's memory, borrowed and not copied. `aw` and `bw` must have
     /// one entry per constraint, and `w[0]` must be the constant one.
     ///
@@ -145,7 +142,7 @@ impl<'a, C: Curve> GnarkWitnessOf<'a, C> {
 }
 
 /// Only what this witness owns is scrubbed. A borrowed buffer is the caller's.
-impl<C: Curve> Drop for GnarkWitnessOf<'_, C> {
+impl<C: Curve> Drop for GnarkWitness<'_, C> {
     fn drop(&mut self) {
         for v in [&mut self.w, &mut self.aw, &mut self.bw] {
             if let Cow::Owned(v) = v {

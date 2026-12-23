@@ -24,9 +24,7 @@ use crate::ConvertError;
 use snarkrs_field::*;
 use snarkrs_formats::VerifyingKey;
 use snarkrs_gnark::proof::proof_bytes;
-use snarkrs_gnark::{
-    compressed_g1, compressed_g2, raw_g1, raw_g2, GnarkCurve, GnarkVerifyingKeyOf,
-};
+use snarkrs_gnark::{compressed_g1, compressed_g2, raw_g1, raw_g2, GnarkCurve, GnarkVerifyingKey};
 use snarkrs_groth16::ProofOf;
 
 /// Bytes of a `WriteTo` proof on `C` without commitments: three compressed points, a zero
@@ -70,7 +68,7 @@ pub fn gnark_proof<C: GnarkCurve>(proof: &ProofOf<C>, compressed: bool) -> Vec<u
 /// `vk` as gnark's `VerifyingKey.WriteTo` (`compressed`) or `WriteRawTo` writes it, with no
 /// commitments: the six points, `G1.K` as a `u32` BE count and its points, then an empty
 /// `PublicAndCommitmentCommitted` and a zero commitment-key count, a `u32` BE each.
-pub fn gnark_vk<C: GnarkCurve>(vk: &GnarkVerifyingKeyOf<C>, compressed: bool) -> Vec<u8> {
+pub fn gnark_vk<C: GnarkCurve>(vk: &GnarkVerifyingKey<C>, compressed: bool) -> Vec<u8> {
     let mut out = Vec::new();
     put_g1::<C>(&mut out, &vk.alpha_g1, compressed);
     put_g1::<C>(&mut out, &vk.beta_g1, compressed);
@@ -93,8 +91,8 @@ pub fn gnark_vk_from_snarkjs<C: GnarkCurve>(
     vk: &VerifyingKey<C>,
     beta_g1: Option<C::G1Affine>,
     delta_g1: Option<C::G1Affine>,
-) -> GnarkVerifyingKeyOf<C> {
-    GnarkVerifyingKeyOf {
+) -> GnarkVerifyingKey<C> {
+    GnarkVerifyingKey {
         alpha_g1: vk.alpha_g1,
         beta_g1: beta_g1.unwrap_or_else(C::G1Affine::identity),
         beta_g2: vk.beta_g2,
@@ -108,7 +106,7 @@ pub fn gnark_vk_from_snarkjs<C: GnarkCurve>(
 /// gnark's verifying key as snarkjs' `verification_key.json`, byte for byte what `snarkjs
 /// zkey export verificationkey` writes for a zkey holding the same key, on any curve,
 /// `curve` named as snarkjs names it.
-pub fn snarkjs_vk<C: GnarkCurve>(vk: &GnarkVerifyingKeyOf<C>) -> String {
+pub fn snarkjs_vk<C: GnarkCurve>(vk: &GnarkVerifyingKey<C>) -> String {
     snarkrs_ceremony::vkey::verification_key_text(&vk.to_verifying_key())
 }
 

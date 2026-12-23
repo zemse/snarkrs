@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let free_before = Cuda::new_private(device)?.context().mem_get_info()?.0;
     reset_peak();
     let t = Instant::now();
-    let vk = GnarkVerifyingKey::read(&vk_path)?;
+    let vk = GnarkVerifyingKey::<Bn254>::read(&vk_path)?;
     let config = GnarkProverConfig {
         device,
         msm_chunk,
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     reset_peak();
     let t = Instant::now();
-    let witness = GnarkWitness::read_dump(&w_path)?;
+    let witness = GnarkWitness::<Bn254>::read_dump(&w_path)?;
     println!(
         "witness: {} wires, {} rows, read in {:.0} ms; host RSS now {}",
         witness.w().len(),
@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ms(t),
         rss()
     );
-    let borrowed = GnarkWitness::from_parts(witness.w(), witness.aw(), witness.bw())?;
+    let borrowed = GnarkWitness::<Bn254>::from_parts(witness.w(), witness.aw(), witness.bw())?;
 
     let mut rng = ark_std::rand::thread_rng();
     let mut proof = None;

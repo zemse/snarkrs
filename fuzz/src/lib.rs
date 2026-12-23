@@ -18,7 +18,7 @@ use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, Curve};
 use snarkrs_formats::wtns::Witness;
 use snarkrs_formats::{ProvingKey, Strictness, VerifyingKey};
-use snarkrs_gnark::{GnarkCurve, GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
+use snarkrs_gnark::{GnarkCurve, GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
 use snarkrs_groth16::json;
 use snarkrs_witness::{Console, Input, WitnessCalculator};
 
@@ -148,11 +148,11 @@ pub fn gnark_vk(data: &[u8]) {
 }
 
 fn gnark_vk_of<C: GnarkCurve>(data: &[u8]) {
-    if let Ok(vk) = GnarkVerifyingKeyOf::<C>::from_bytes_with(data, Strictness::Compatible) {
+    if let Ok(vk) = GnarkVerifyingKey::<C>::from_bytes_with(data, Strictness::Compatible) {
         let _ = vk.n_public();
         let _ = vk.to_verifying_key().check_structure();
     }
-    let _ = GnarkVerifyingKeyOf::<C>::from_bytes_with(data, Strictness::Strict);
+    let _ = GnarkVerifyingKey::<C>::from_bytes_with(data, Strictness::Strict);
 }
 
 pub fn gnark_proof(data: &[u8]) {
@@ -168,7 +168,7 @@ pub fn gnark_witness(data: &[u8]) {
 }
 
 fn gnark_witness_of<C: Curve>(data: &[u8]) {
-    if let Ok(w) = GnarkWitnessOf::<C>::from_bytes(data) {
+    if let Ok(w) = GnarkWitness::<C>::from_bytes(data) {
         let _ = w.n_constraints();
         for n in [0, 1, w.w().len()] {
             let _ = w.public(n);
@@ -177,8 +177,8 @@ fn gnark_witness_of<C: Curve>(data: &[u8]) {
 }
 
 pub fn gnark_pk(data: &[u8]) {
-    let _ = GnarkProvingKeyOf::<Bn254>::from_bytes(data);
-    let _ = GnarkProvingKeyOf::<Bls12_381>::from_bytes(data);
+    let _ = GnarkProvingKey::<Bn254>::from_bytes(data);
+    let _ = GnarkProvingKey::<Bls12_381>::from_bytes(data);
 }
 
 pub fn json_proof(data: &[u8]) {

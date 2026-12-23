@@ -18,16 +18,16 @@ use ark_std::rand::{rngs::StdRng, SeedableRng};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{Domain, Field};
 use snarkrs_gnark::proof::{read_proof, read_public, write_proof, write_public};
-use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
+use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::verify::verify;
 use snarkrs_groth16::{Backend, PreparedCircuit, ProveError, StageTimings};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-type Vk = GnarkVerifyingKeyOf<Bls12_381>;
-type Pk = GnarkProvingKeyOf<Bls12_381>;
-type Witness = GnarkWitnessOf<'static, Bls12_381>;
+type Vk = GnarkVerifyingKey<Bls12_381>;
+type Pk = GnarkProvingKey<Bls12_381>;
+type Witness = GnarkWitness<'static, Bls12_381>;
 
 fn harness() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-support/gnark")
@@ -168,7 +168,7 @@ fn a_tampered_witness_does_not_prove() {
         if let Some(i) = row_b {
             bw[i] += Fr::ONE;
         }
-        let tampered = GnarkWitnessOf::<Bls12_381>::from_parts(&w, &aw, &bw).unwrap();
+        let tampered = GnarkWitness::<Bls12_381>::from_parts(&w, &aw, &bw).unwrap();
         let got =
             snarkrs_gnark::prove(&*circuit, &tampered, &mut rng, &mut StageTimings::default());
         assert!(
@@ -223,8 +223,12 @@ fn what_the_bls_backend_refuses() {
 /// A BN254 reader refuses the BLS12-381 files rather than misreading them.
 #[test]
 fn the_bn254_readers_refuse_bls_files() {
-    assert!(snarkrs_gnark::GnarkVerifyingKey::read(&toy("vk.bin")).is_err());
-    assert!(snarkrs_gnark::GnarkProvingKey::read_dump(&toy("pk.dump")).is_err());
+    assert!(
+        snarkrs_gnark::GnarkVerifyingKey::<snarkrs_field::Bn254>::read(&toy("vk.bin")).is_err()
+    );
+    assert!(
+        snarkrs_gnark::GnarkProvingKey::<snarkrs_field::Bn254>::read_dump(&toy("pk.dump")).is_err()
+    );
     assert!(snarkrs_gnark::proof::read_proof::<snarkrs_field::Bn254>(
         &std::fs::read(toy("proof.bin")).unwrap()
     )

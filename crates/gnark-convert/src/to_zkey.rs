@@ -29,7 +29,7 @@ use rayon::prelude::*;
 use snarkrs_ceremony::write::{fr_double_montgomery_into, r_value_of, BinFileWriter};
 use snarkrs_ceremony::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
 use snarkrs_formats::zkey::Header;
-use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf};
+use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey};
 use snarkrs_gnark_solver::{GnarkR1csOf, Term};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -63,8 +63,8 @@ pub struct ZkeyReport {
 ///
 /// Any [`ConvertCurve`]: `fft` is the ceremony's group FFT for `C`.
 pub fn write_zkey<C: ConvertCurve>(
-    pk: &GnarkProvingKeyOf<C>,
-    vk: &GnarkVerifyingKeyOf<C>,
+    pk: &GnarkProvingKey<C>,
+    vk: &GnarkVerifyingKey<C>,
     r1cs: &GnarkR1csOf<C::ScalarField>,
     out: &Path,
     fft: &C::GroupFft<'_>,
@@ -78,8 +78,8 @@ pub fn write_zkey<C: ConvertCurve>(
 /// leaves whatever was written. For `/dev/null`, when only the cost of a conversion is
 /// wanted, or a caller with staging of its own.
 pub fn write_zkey_unstaged<C: ConvertCurve>(
-    pk: &GnarkProvingKeyOf<C>,
-    vk: &GnarkVerifyingKeyOf<C>,
+    pk: &GnarkProvingKey<C>,
+    vk: &GnarkVerifyingKey<C>,
     r1cs: &GnarkR1csOf<C::ScalarField>,
     out: &Path,
     fft: &C::GroupFft<'_>,
@@ -125,8 +125,8 @@ pub fn write_zkey_unstaged<C: ConvertCurve>(
 
 /// Every refusal [`write_zkey`] makes, and the section 4 record counts.
 fn check<C: ConvertCurve>(
-    pk: &GnarkProvingKeyOf<C>,
-    vk: &GnarkVerifyingKeyOf<C>,
+    pk: &GnarkProvingKey<C>,
+    vk: &GnarkVerifyingKey<C>,
     r1cs: &GnarkR1csOf<C::ScalarField>,
 ) -> Result<ZkeyReport, ConvertError> {
     for (same, what) in [

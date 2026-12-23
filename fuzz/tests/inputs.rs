@@ -78,10 +78,10 @@ fn seeds_reach_the_readers() {
     let w =
         snarkrs_formats::wtns::Witness::<Bls12_381>::from_bytes(seed("wtns", "tiny_mul_bls12_381"));
     assert_eq!(w.unwrap().0.len(), 6);
-    snarkrs_gnark::GnarkVerifyingKeyOf::<Bls12_381>::from_bytes(&seed("gnark_vk", "toy_bls12_381"))
+    snarkrs_gnark::GnarkVerifyingKey::<Bls12_381>::from_bytes(&seed("gnark_vk", "toy_bls12_381"))
         .unwrap();
     snarkrs_gnark::proof::read_proof::<Bn254>(&seed("gnark_proof", "toy_bn254")).unwrap();
-    snarkrs_gnark::GnarkWitnessOf::<Bn254>::from_bytes(&seed("gnark_witness", "toy_bn254_small"))
+    snarkrs_gnark::GnarkWitness::<Bn254>::from_bytes(&seed("gnark_witness", "toy_bn254_small"))
         .unwrap();
     let text = String::from_utf8(seed("json_vkey", "tiny_mul_bn254")).unwrap();
     snarkrs_formats::VerifyingKey::<Bn254>::from_json_str(&text).unwrap();

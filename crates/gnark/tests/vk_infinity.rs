@@ -4,7 +4,7 @@
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::Bn254;
 use snarkrs_formats::Strictness;
-use snarkrs_gnark::{GnarkCurve, GnarkVerifyingKeyOf};
+use snarkrs_gnark::{GnarkCurve, GnarkVerifyingKey};
 use std::path::PathBuf;
 
 fn vk(dir: &str) -> Vec<u8> {
@@ -19,16 +19,16 @@ fn vk(dir: &str) -> Vec<u8> {
 /// bits of the first byte and every other byte zero.
 fn check<C: GnarkCurve>(dir: &str, g1: usize, flag: u8) {
     let b = vk(dir);
-    let honest = GnarkVerifyingKeyOf::<C>::from_bytes_with(&b, Strictness::Strict).unwrap();
+    let honest = GnarkVerifyingKey::<C>::from_bytes_with(&b, Strictness::Strict).unwrap();
     assert!(honest.k.len() > 1 && honest.k.iter().all(|p| !p.infinity));
 
     let at = 3 * g1 + 3 * 2 * g1 + 4 + g1;
     let mut b = b;
     b[at..at + g1].fill(0);
     b[at] = flag;
-    let read = GnarkVerifyingKeyOf::<C>::from_bytes(&b).unwrap();
+    let read = GnarkVerifyingKey::<C>::from_bytes(&b).unwrap();
     assert!(read.k[1].infinity && read.k[0] == honest.k[0], "{dir}");
-    let e = GnarkVerifyingKeyOf::<C>::from_bytes_with(&b, Strictness::Strict)
+    let e = GnarkVerifyingKey::<C>::from_bytes_with(&b, Strictness::Strict)
         .err()
         .unwrap()
         .to_string();

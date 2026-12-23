@@ -181,7 +181,7 @@ pub struct GnarkProver {
 
 impl GnarkProver {
     /// [`Self::open_with`] on device 0 with runs of [`MSM_CHUNK`].
-    pub fn open(pk_dump: &Path, vk: &GnarkVerifyingKey) -> Result<Self, ProveError> {
+    pub fn open(pk_dump: &Path, vk: &GnarkVerifyingKey<Bn254>) -> Result<Self, ProveError> {
         Self::open_with(pk_dump, vk, GnarkProverConfig::default())
     }
 
@@ -192,11 +192,11 @@ impl GnarkProver {
     /// with everything allocated so far released.
     pub fn open_with(
         pk_dump: &Path,
-        vk: &GnarkVerifyingKey,
+        vk: &GnarkVerifyingKey<Bn254>,
         config: GnarkProverConfig,
     ) -> Result<Self, ProveError> {
         let t_all = Instant::now();
-        let dump = GnarkDump::open(pk_dump).map_err(gnark)?;
+        let dump = GnarkDump::<Bn254>::open(pk_dump).map_err(gnark)?;
         let header = dump.header().clone();
         let pk = dump.proving_key(vk).map_err(gnark)?;
         let budget = required_device_bytes(&header, config.msm_chunk)?;
@@ -321,7 +321,7 @@ impl GnarkProver {
     /// `timings`; `msm_us` there is wall clock over every MSM batch.
     pub fn prove<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
         &self,
-        witness: &GnarkWitness<'_>,
+        witness: &GnarkWitness<'_, Bn254>,
         rng: &mut R,
         timings: &mut StageTimings,
     ) -> Result<Proof, ProveError> {
@@ -366,7 +366,7 @@ impl GnarkProver {
 pub fn prepare(
     device: usize,
     pk_dump: &Path,
-    vk: &GnarkVerifyingKey,
+    vk: &GnarkVerifyingKey<Bn254>,
 ) -> Result<Box<dyn PreparedCircuit>, ProveError> {
     let config = GnarkProverConfig {
         device,
@@ -429,7 +429,7 @@ impl PreparedCircuit for GnarkProver {
 /// One query read from the dump into a device buffer of its own, a staging chunk at a
 /// time, and refused if it is all identity as `read_dump` refuses it.
 fn upload_query(
-    dump: &GnarkDump,
+    dump: &GnarkDump<Bn254>,
     q: Query,
     stream: &std::sync::Arc<CudaStream>,
     staging: &mut Staging,
@@ -510,8 +510,8 @@ mod tests {
     /// without repacking.
     #[test]
     fn a_dumped_point_is_its_packed_layout() {
-        let pk = GnarkProvingKey::read_dump(&toy("pk.dump")).unwrap();
-        let dump = GnarkDump::open(&toy("pk.dump")).unwrap();
+        let pk = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump")).unwrap();
+        let dump = GnarkDump::<Bn254>::open(&toy("pk.dump")).unwrap();
         for (q, packed) in [
             (
                 Query::G1A,

@@ -30,9 +30,9 @@ fn toy(name: &str) -> PathBuf {
     harness().join("toy").join(name)
 }
 
-fn circuit() -> (Box<dyn PreparedCircuit>, GnarkVerifyingKey) {
-    let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
-    let pk = GnarkProvingKey::read_dump(&toy("pk.dump"))
+fn circuit() -> (Box<dyn PreparedCircuit>, GnarkVerifyingKey<Bn254>) {
+    let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
+    let pk = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump"))
         .unwrap()
         .into_proving_key(&vk)
         .unwrap();
@@ -67,7 +67,7 @@ fn scratch(name: &str) -> PathBuf {
 #[test]
 fn a_snarkrs_proof_passes_gnark_verify() {
     let (circuit, vk) = circuit();
-    let witness = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let mut rng = StdRng::seed_from_u64(7);
     // `prove` checks the proof against the circuit's key, which is gnark's vk, so a proof
     // that comes back has already passed snarkrs' verifier once.
@@ -96,8 +96,8 @@ fn a_snarkrs_proof_passes_gnark_verify() {
 /// same witness passes snarkrs' verifier against the same key.
 #[test]
 fn a_gnark_proof_passes_snarkrs_verify() {
-    let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
-    let witness = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
+    let witness = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let proof = read_proof::<Bn254>(&std::fs::read(toy("proof.bin")).unwrap()).unwrap();
     verify(
         &vk.to_verifying_key(),
@@ -110,7 +110,7 @@ fn a_gnark_proof_passes_snarkrs_verify() {
 #[test]
 fn a_tampered_witness_does_not_prove() {
     let (circuit, _) = circuit();
-    let witness = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let mut rng = StdRng::seed_from_u64(8);
 
     // A private wire, a public wire, and one row of each of A.w and B.w: every one leaves a
@@ -136,7 +136,7 @@ fn a_tampered_witness_does_not_prove() {
         if let Some(i) = row_b {
             bw[i] += Fr::ONE;
         }
-        let tampered = GnarkWitness::from_parts(&w, &aw, &bw).unwrap();
+        let tampered = GnarkWitness::<Bn254>::from_parts(&w, &aw, &bw).unwrap();
         let got =
             snarkrs_gnark::prove(&*circuit, &tampered, &mut rng, &mut StageTimings::default());
         assert!(
@@ -151,7 +151,7 @@ fn a_tampered_witness_does_not_prove() {
 #[test]
 fn rows_that_do_not_fit_the_domain_are_refused() {
     let (circuit, _) = circuit();
-    let witness = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let too_many = vec![Fr::ONE; circuit.domain_size() + 1];
     let err = circuit
         .h_and_msms_from_rows(
@@ -179,7 +179,7 @@ fn rows_that_do_not_fit_the_domain_are_refused() {
 #[test]
 fn the_zkey_path_refuses_a_gnark_key() {
     let (circuit, _) = circuit();
-    let witness = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let err = circuit
         .compute_h(witness.w(), &mut StageTimings::default())
         .err()
@@ -189,10 +189,10 @@ fn the_zkey_path_refuses_a_gnark_key() {
 
 #[test]
 fn a_verifying_key_from_another_setup_is_refused() {
-    let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
+    let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
     let mut other = vk.clone();
     other.alpha_g1 = (other.alpha_g1 + other.alpha_g1).into_affine();
-    let pk = GnarkProvingKey::read_dump(&toy("pk.dump")).unwrap();
+    let pk = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump")).unwrap();
     let err = pk.into_proving_key(&other).err().unwrap().to_string();
     assert!(err.contains("G1.Alpha"), "{err}");
 }

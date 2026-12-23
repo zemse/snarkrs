@@ -19,7 +19,7 @@ use snarkrs_field::{CurveGroup, Field};
 use snarkrs_formats::wtns::Witness;
 use snarkrs_formats::{ProvingKey, VerifyingKey};
 use snarkrs_gnark::proof::write_public;
-use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
+use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
 use snarkrs_gnark_convert::proof::{gnark_proof, gnark_vk};
 use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
 use snarkrs_gnark_convert::{gnark_rows, zkey_rows};
@@ -28,8 +28,8 @@ use snarkrs_groth16::verify::verify;
 use snarkrs_groth16::{Backend, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_wgpu::bls12_381::BlsWgpuProver;
 
-type Pk = GnarkProvingKeyOf<Bls12_381>;
-type Vk = GnarkVerifyingKeyOf<Bls12_381>;
+type Pk = GnarkProvingKey<Bls12_381>;
+type Vk = GnarkVerifyingKey<Bls12_381>;
 type Zkey = ProvingKey<Bls12_381>;
 type Circuit = Box<dyn PreparedCircuit<Bls12_381>>;
 
@@ -108,7 +108,7 @@ fn the_toy_key_proves_on_wgpu() {
 fn toy_key_proves(cpu_g2: bool) {
     let wgpu = prover(cpu_g2);
     let (gpu, cpu, vk) = toy_circuits(&wgpu);
-    let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
     let (w, aw, bw) = (witness.w(), witness.aw(), witness.bw());
     let want = rows(&*cpu, w, aw, bw);
     assert_same(&rows(&*gpu, w, aw, bw), &want, "toy");
@@ -141,7 +141,7 @@ fn toy_key_proves(cpu_g2: bool) {
 fn the_toy_key_proves_on_wgpu_under_constant_work() {
     let wgpu = with_cpu_g2(true, || BlsWgpuProver::constant_work().unwrap());
     let (gpu, cpu, vk) = toy_circuits(&wgpu);
-    let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
     let (w, aw, bw) = (witness.w(), witness.aw(), witness.bw());
     assert_same(&rows(&*gpu, w, aw, bw), &rows(&*cpu, w, aw, bw), "toy");
     let mut rng = StdRng::seed_from_u64(14);
@@ -168,7 +168,7 @@ fn the_toy_key_proves_on_wgpu_under_constant_work() {
 fn what_a_gnark_key_refuses_on_wgpu() {
     let wgpu = prover(true);
     let (gpu, _, _) = toy_circuits(&wgpu);
-    let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
     let w = witness.w();
     let mut t = StageTimings::default();
     for err in [
@@ -202,7 +202,7 @@ fn what_a_gnark_key_refuses_on_wgpu() {
         if let Some(i) = row_a {
             aw[i] += Fr::ONE;
         }
-        let tampered = GnarkWitnessOf::<Bls12_381>::from_parts(&w, &aw, witness.bw()).unwrap();
+        let tampered = GnarkWitness::<Bls12_381>::from_parts(&w, &aw, witness.bw()).unwrap();
         let got = snarkrs_gnark::prove(&*gpu, &tampered, &mut rng, &mut t);
         assert!(
             matches!(
@@ -268,7 +268,7 @@ fn bls_circom_zkeys_prove_on_wgpus_gnark_path() {
             &format!("{name} as gnark"),
         );
 
-        let witness = GnarkWitnessOf::<Bls12_381>::from_parts(&w, &aw, &bw).unwrap();
+        let witness = GnarkWitness::<Bls12_381>::from_parts(&w, &aw, &bw).unwrap();
         let mut rng = StdRng::seed_from_u64(13);
         let proof =
             snarkrs_gnark::prove(&*gpu, &witness, &mut rng, &mut StageTimings::default()).unwrap();

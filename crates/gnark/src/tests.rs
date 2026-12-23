@@ -34,7 +34,7 @@ fn after_flags(pk: &[u8]) -> usize {
 
 #[test]
 fn reads_the_toy_dump() {
-    let pk = GnarkProvingKey::read_dump(&toy("pk.dump")).unwrap();
+    let pk = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump")).unwrap();
     let h = &pk.header;
     assert_eq!(h.domain_size, 4096);
     assert_eq!(h.n_wires, 3072);
@@ -64,8 +64,8 @@ fn reads_the_toy_dump() {
 
 #[test]
 fn the_verifying_key_matches_the_proving_key() {
-    let pk = GnarkProvingKey::read_dump(&toy("pk.dump")).unwrap();
-    let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
+    let pk = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump")).unwrap();
+    let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
     assert_eq!(vk.alpha_g1, pk.alpha_g1);
     assert_eq!(vk.beta_g1, pk.beta_g1);
     assert_eq!(vk.delta_g1, pk.delta_g1);
@@ -77,7 +77,7 @@ fn the_verifying_key_matches_the_proving_key() {
 
 #[test]
 fn compressed_and_raw_points_decode_alike() {
-    let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
+    let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
     for p in vk.k.iter().chain([&vk.alpha_g1, &vk.beta_g1, &vk.delta_g1]) {
         assert_eq!(encoded_g1::<Bn254>(&raw_g1::<Bn254>(p)).unwrap(), *p);
     }
@@ -108,7 +108,7 @@ fn compressed_and_raw_points_decode_alike() {
 
 #[test]
 fn reads_the_toy_witness() {
-    let w = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let w = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     assert_eq!(w.w().len(), 3072);
     assert_eq!(w.n_constraints(), 2071);
     assert_eq!(w.bw().len(), 2071);
@@ -128,21 +128,21 @@ fn every_truncation_is_refused() {
     let step = (pk.len() / 997).max(1);
     for cut in (0..pk.len()).step_by(step).chain([pk.len() - 1]) {
         assert!(
-            GnarkProvingKey::from_bytes(&pk[..cut]).is_err(),
+            GnarkProvingKey::<Bn254>::from_bytes(&pk[..cut]).is_err(),
             "pk cut at {cut}"
         );
     }
     let vk = bytes("vk.bin");
     for cut in 0..vk.len() {
         assert!(
-            GnarkVerifyingKey::from_bytes(&vk[..cut]).is_err(),
+            GnarkVerifyingKey::<Bn254>::from_bytes(&vk[..cut]).is_err(),
             "vk cut at {cut}"
         );
     }
     let w = bytes("witness.bin");
     for cut in (0..w.len()).step_by(97).chain([w.len() - 1]) {
         assert!(
-            GnarkWitness::from_bytes(&w[..cut]).is_err(),
+            GnarkWitness::<Bn254>::from_bytes(&w[..cut]).is_err(),
             "witness cut at {cut}"
         );
     }
@@ -154,9 +154,9 @@ fn trailing_bytes_are_refused() {
         let mut b = bytes(name);
         b.push(0);
         let err = match name {
-            "pk.dump" => GnarkProvingKey::from_bytes(&b).err(),
-            "vk.bin" => GnarkVerifyingKey::from_bytes(&b).err(),
-            _ => GnarkWitness::from_bytes(&b).err(),
+            "pk.dump" => GnarkProvingKey::<Bn254>::from_bytes(&b).err(),
+            "vk.bin" => GnarkVerifyingKey::<Bn254>::from_bytes(&b).err(),
+            _ => GnarkWitness::<Bn254>::from_bytes(&b).err(),
         };
         assert!(err.unwrap().to_string().contains("trailing"), "{name}");
     }
@@ -170,12 +170,18 @@ fn oversized_lengths_are_refused_without_allocating() {
     for huge in [u64::MAX, 1 << 40, (pk.len() as u64) / 64 + 1] {
         let mut b = pk.clone();
         b[WIRES..WIRES + 8].copy_from_slice(&huge.to_be_bytes());
-        assert!(GnarkProvingKey::from_bytes(&b).is_err(), "nbWires {huge}");
+        assert!(
+            GnarkProvingKey::<Bn254>::from_bytes(&b).is_err(),
+            "nbWires {huge}"
+        );
 
         let mut b = pk.clone();
         let at = after_flags(&pk) + 4;
         b[at..at + 8].copy_from_slice(&huge.to_le_bytes());
-        let err = GnarkProvingKey::from_bytes(&b).err().unwrap().to_string();
+        let err = GnarkProvingKey::<Bn254>::from_bytes(&b)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("G1.A"), "{err}");
     }
 
@@ -183,7 +189,10 @@ fn oversized_lengths_are_refused_without_allocating() {
     for huge in [u64::MAX, 1 << 40] {
         let mut b = w.clone();
         b[8..16].copy_from_slice(&huge.to_le_bytes());
-        assert!(GnarkWitness::from_bytes(&b).is_err(), "W length {huge}");
+        assert!(
+            GnarkWitness::<Bn254>::from_bytes(&b).is_err(),
+            "W length {huge}"
+        );
     }
 
     let vk = bytes("vk.bin");
@@ -192,7 +201,10 @@ fn oversized_lengths_are_refused_without_allocating() {
     for huge in [u32::MAX, 1 << 24] {
         let mut b = vk.clone();
         b[at..at + 4].copy_from_slice(&huge.to_be_bytes());
-        let err = GnarkVerifyingKey::from_bytes(&b).err().unwrap().to_string();
+        let err = GnarkVerifyingKey::<Bn254>::from_bytes(&b)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("G1.K"), "{err}");
     }
 }
@@ -204,12 +216,18 @@ fn a_slice_length_that_disagrees_with_the_flags_is_refused() {
     let n = wires(&b);
     let i = (0..n).find(|&i| b[FLAGS + i] == 0).unwrap();
     b[FLAGS + i] = 1;
-    let err = GnarkProvingKey::from_bytes(&b).err().unwrap().to_string();
+    let err = GnarkProvingKey::<Bn254>::from_bytes(&b)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(err.contains("InfinityA"), "{err}");
     // And a flag that is not a bool.
     let mut b = bytes("pk.dump");
     b[FLAGS] = 2;
-    let err = GnarkProvingKey::from_bytes(&b).err().unwrap().to_string();
+    let err = GnarkProvingKey::<Bn254>::from_bytes(&b)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(err.contains("not a bool"), "{err}");
 }
 
@@ -219,14 +237,14 @@ fn commitments_are_refused() {
     let at = after_flags(&b);
     b[at..at + 4].copy_from_slice(&1u32.to_be_bytes());
     assert!(matches!(
-        GnarkProvingKey::from_bytes(&b),
+        GnarkProvingKey::<Bn254>::from_bytes(&b),
         Err(GnarkError::Commitments { count: 1, .. })
     ));
     let mut b = bytes("vk.bin");
     let at = b.len() - 4;
     b[at..].copy_from_slice(&1u32.to_be_bytes());
     assert!(matches!(
-        GnarkVerifyingKey::from_bytes(&b),
+        GnarkVerifyingKey::<Bn254>::from_bytes(&b),
         Err(GnarkError::Commitments { count: 1, .. })
     ));
 }
@@ -235,11 +253,17 @@ fn commitments_are_refused() {
 fn a_foreign_domain_is_refused() {
     let mut b = bytes("pk.dump");
     b[GENERATOR + 31] ^= 1;
-    let err = GnarkProvingKey::from_bytes(&b).err().unwrap().to_string();
+    let err = GnarkProvingKey::<Bn254>::from_bytes(&b)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(err.contains("Generator"), "{err}");
     let mut b = bytes("pk.dump");
     b[DOMAIN..DOMAIN + 8].copy_from_slice(&3000u64.to_be_bytes());
-    let err = GnarkProvingKey::from_bytes(&b).err().unwrap().to_string();
+    let err = GnarkProvingKey::<Bn254>::from_bytes(&b)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(err.contains("power of two"), "{err}");
 }
 
@@ -249,8 +273,8 @@ fn a_bad_marker_is_refused() {
         let mut b = bytes(name);
         b[..8].copy_from_slice(&0xdead_beef_u64.to_be_bytes());
         let err = match name {
-            "pk.dump" => GnarkProvingKey::from_bytes(&b).err(),
-            _ => GnarkWitness::from_bytes(&b).err(),
+            "pk.dump" => GnarkProvingKey::<Bn254>::from_bytes(&b).err(),
+            _ => GnarkWitness::<Bn254>::from_bytes(&b).err(),
         };
         assert!(matches!(err, Some(GnarkError::BadMarker(_))), "{name}");
     }
@@ -261,7 +285,10 @@ fn a_zeroed_header_point_is_refused() {
     let mut b = bytes("pk.dump");
     // G1.Beta, the second raw header point.
     b[ALPHA + 64..ALPHA + 128].fill(0);
-    let err = GnarkProvingKey::from_bytes(&b).err().unwrap().to_string();
+    let err = GnarkProvingKey::<Bn254>::from_bytes(&b)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(err.contains("G1.Beta is the point at infinity"), "{err}");
 }
 
@@ -271,7 +298,10 @@ fn an_off_curve_query_point_is_refused() {
     // The first point of G1.A: its x limb 0, one past the slice length.
     let at = after_flags(&b) + 4 + 8;
     b[at] ^= 1;
-    let err = GnarkProvingKey::from_bytes(&b).err().unwrap().to_string();
+    let err = GnarkProvingKey::<Bn254>::from_bytes(&b)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(
         err.contains("G1.A") && err.contains("not on the curve"),
         "{err}"
@@ -285,18 +315,18 @@ fn an_off_curve_vk_point_is_refused() {
     // until one is refused.
     let refused = (0..=255u8).any(|v| {
         b[31] = v;
-        GnarkVerifyingKey::from_bytes(&b).is_err()
+        GnarkVerifyingKey::<Bn254>::from_bytes(&b).is_err()
     });
     assert!(refused);
 }
 
 #[test]
 fn witness_shape_is_checked() {
-    let w = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let w = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let (mut ww, aw, bw) = (w.w().to_vec(), w.aw().to_vec(), w.bw().to_vec());
-    assert!(GnarkWitness::from_parts(&ww, &aw, &bw[1..]).is_err());
+    assert!(GnarkWitness::<Bn254>::from_parts(&ww, &aw, &bw[1..]).is_err());
     ww[0] = Fr::from(2u64);
-    let err = GnarkWitness::from_parts(&ww, &aw, &bw)
+    let err = GnarkWitness::<Bn254>::from_parts(&ww, &aw, &bw)
         .err()
         .unwrap()
         .to_string();
@@ -305,7 +335,10 @@ fn witness_shape_is_checked() {
     // An element at the modulus, from the file and from memory.
     let mut b = bytes("witness.bin");
     b[16..48].copy_from_slice(&Fr::MODULUS.to_bytes_le());
-    let err = GnarkWitness::from_bytes(&b).err().unwrap().to_string();
+    let err = GnarkWitness::<Bn254>::from_bytes(&b)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(err.contains("not below the scalar modulus"), "{err}");
     assert!(fr_slice(&[Fr::MODULUS.0]).is_none());
 }
@@ -314,7 +347,7 @@ fn witness_shape_is_checked() {
 /// limbs and reinterpreted in place, are the same `Fr` values the decoder produces.
 #[test]
 fn dumped_bytes_reinterpret_as_fr() {
-    let w = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let w = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let b = bytes("witness.bin");
     let limbs = |off: usize, n: usize| -> Vec<[u64; 4]> {
         b[off..off + 32 * n]
@@ -341,7 +374,7 @@ fn dumped_bytes_reinterpret_as_fr() {
     assert_eq!(bwv, w.bw());
     assert_eq!(wv[0], Fr::ONE);
     // The borrowed witness points at the caller's memory, not a copy of it.
-    let borrowed = GnarkWitness::from_parts(wv, awv, bwv).unwrap();
+    let borrowed = GnarkWitness::<Bn254>::from_parts(wv, awv, bwv).unwrap();
     assert_eq!(borrowed.w().as_ptr(), w_limbs.as_ptr().cast());
     // And the values are the field elements, not just the same bits: the public X is 5.
     assert_eq!(wv[1] * wv[1], Fr::from(25u64));
@@ -352,13 +385,13 @@ fn dumped_bytes_reinterpret_as_fr() {
 /// expands, with the identity as zero bytes in the flagged slots.
 #[test]
 fn a_streamed_dump_reads_what_read_dump_decodes() {
-    let pk = GnarkProvingKey::read_dump(&toy("pk.dump")).unwrap();
+    let pk = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump")).unwrap();
     // The toy key is smaller than one `EXPAND_BLOCK`, so a small block is what makes the
     // runs cross block boundaries, partway into a block and exactly at one.
     for block in [1 << 14, 1000, 1] {
         streamed_matches(
             &pk,
-            &GnarkDump::open_blocked(&toy("pk.dump"), block).unwrap(),
+            &GnarkDump::<Bn254>::open_blocked(&toy("pk.dump"), block).unwrap(),
         );
     }
 }
@@ -386,7 +419,7 @@ fn dumped_g2<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
     out
 }
 
-fn streamed_matches<C: GnarkCurve>(pk: &GnarkProvingKeyOf<C>, dump: &GnarkDumpOf<C>) {
+fn streamed_matches<C: GnarkCurve>(pk: &GnarkProvingKey<C>, dump: &GnarkDump<C>) {
     assert_eq!(dump.header(), &pk.header);
     for q in Query::ALL {
         let stride = q.stride::<C>();
@@ -433,7 +466,7 @@ fn streamed_matches<C: GnarkCurve>(pk: &GnarkProvingKeyOf<C>, dump: &GnarkDumpOf
 /// A run past the end, or one that is not whole points, is refused rather than read short.
 #[test]
 fn a_streamed_run_out_of_range_is_refused() {
-    let dump = GnarkDump::open(&toy("pk.dump")).unwrap();
+    let dump = GnarkDump::<Bn254>::open(&toy("pk.dump")).unwrap();
     let n = dump.len(Query::G1Z);
     assert!(dump.read_points(Query::G1Z, n, &mut [0u8; 64]).is_err());
     assert!(dump.read_points(Query::G1Z, 0, &mut [0u8; 65]).is_err());
@@ -443,12 +476,12 @@ fn a_streamed_run_out_of_range_is_refused() {
 /// The header-only key is `into_proving_key`'s with the queries left out.
 #[test]
 fn a_streamed_dump_gives_the_key_without_its_queries() {
-    let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
-    let full = GnarkProvingKey::read_dump(&toy("pk.dump"))
+    let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
+    let full = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump"))
         .unwrap()
         .into_proving_key(&vk)
         .unwrap();
-    let key = GnarkDump::open(&toy("pk.dump"))
+    let key = GnarkDump::<Bn254>::open(&toy("pk.dump"))
         .unwrap()
         .proving_key(&vk)
         .unwrap();
@@ -476,7 +509,7 @@ fn a_streamed_off_curve_point_is_refused() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pk.dump");
     std::fs::write(&path, &b).unwrap();
-    let dump = GnarkDump::open(&path).unwrap();
+    let dump = GnarkDump::<Bn254>::open(&path).unwrap();
     let mut out = vec![0u8; dump.len(Query::G1A) * 64];
     let err = dump
         .read_points(Query::G1A, 0, &mut out)
@@ -497,8 +530,8 @@ mod bls12_381 {
     use super::*;
     use snarkrs_field::bls12_381::{Bls12_381, Fq, Fq2, Fr, G1Affine, G2Affine};
 
-    type Pk = GnarkProvingKeyOf<Bls12_381>;
-    type Vk = GnarkVerifyingKeyOf<Bls12_381>;
+    type Pk = GnarkProvingKey<Bls12_381>;
+    type Vk = GnarkVerifyingKey<Bls12_381>;
 
     fn toy(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -579,7 +612,7 @@ mod bls12_381 {
         );
         assert_eq!((vk.beta_g2, vk.delta_g2), (pk.beta_g2, pk.delta_g2));
         assert_eq!(vk.n_public(), 4);
-        let w = GnarkWitnessOf::<Bls12_381>::read_dump(&toy("witness.bin")).unwrap();
+        let w = GnarkWitness::<Bls12_381>::read_dump(&toy("witness.bin")).unwrap();
         assert_eq!((w.w().len(), w.n_constraints()), (3072, 2071));
         assert_eq!(w.public(4).unwrap()[0], Fr::from(5u64));
     }
@@ -701,11 +734,11 @@ mod bls12_381 {
         for block in [1 << 14, 1000, 1] {
             streamed_matches(
                 &pk,
-                &GnarkDumpOf::<Bls12_381>::open_blocked(&toy("pk.dump"), block).unwrap(),
+                &GnarkDump::<Bls12_381>::open_blocked(&toy("pk.dump"), block).unwrap(),
             );
         }
         let vk = Vk::read(&toy("vk.bin")).unwrap();
-        let key = GnarkDumpOf::<Bls12_381>::open(&toy("pk.dump"))
+        let key = GnarkDump::<Bls12_381>::open(&toy("pk.dump"))
             .unwrap()
             .proving_key(&vk)
             .unwrap();
@@ -742,7 +775,7 @@ mod bls12_381 {
             b[at..at + point.len()].copy_from_slice(&point);
             let path = dir.join("pk.dump");
             std::fs::write(&path, &b).unwrap();
-            let dump = GnarkDumpOf::<Bls12_381>::open(&path).unwrap();
+            let dump = GnarkDump::<Bls12_381>::open(&path).unwrap();
             let stride = q.stride::<Bls12_381>();
             let mut out = vec![0u8; dump.len(q) * stride];
             let err = dump.read_points(q, 0, &mut out).unwrap_err().to_string();
@@ -783,7 +816,7 @@ mod bls12_381 {
                 let refused = match name {
                     "vk.bin" => Vk::from_bytes(cut).is_err(),
                     "proof.bin" => crate::proof::read_proof::<Bls12_381>(cut).is_err(),
-                    _ => GnarkWitnessOf::<Bls12_381>::from_bytes(cut).is_err(),
+                    _ => GnarkWitness::<Bls12_381>::from_bytes(cut).is_err(),
                 };
                 assert!(refused, "{name} cut at {len}");
             }

@@ -23,7 +23,7 @@
 //! power of 7, not snarkjs' 5, and the queries are Lagrange bases over it.
 
 use crate::{
-    check_header_g1, check_header_g2, GnarkCurve, GnarkError, GnarkVerifyingKeyOf, Reader,
+    check_header_g1, check_header_g2, GnarkCurve, GnarkError, GnarkVerifyingKey, Reader,
     DUMP_MARKER,
 };
 use rayon::prelude::*;
@@ -43,7 +43,7 @@ fn max_log_domain<C: Curve>() -> u32 {
 /// pool, large enough that the per-block count is noise next to the decode.
 const EXPAND_BLOCK: usize = 1 << 14;
 
-/// Points below which [`GnarkDumpOf::read_points`] tests each point of a piece in the
+/// Points below which [`GnarkDump::read_points`] tests each point of a piece in the
 /// subgroup itself: the batched check ends in single-point tests of its 64 subset sums, so
 /// on fewer points it costs more than testing them.
 const BATCHED_FROM: usize = 64;
@@ -72,11 +72,8 @@ impl DumpHeader {
     }
 }
 
-/// A BN254 [`GnarkProvingKeyOf`].
-pub type GnarkProvingKey = GnarkProvingKeyOf<Bn254>;
-
 /// A gnark proving key on `C`, every query re-expanded to snarkrs' one-base-per-wire layout.
-pub struct GnarkProvingKeyOf<C: GnarkCurve> {
+pub struct GnarkProvingKey<C: GnarkCurve> {
     pub header: DumpHeader,
     pub alpha_g1: C::G1Affine,
     pub beta_g1: C::G1Affine,
@@ -109,7 +106,7 @@ struct Layout<'a, C: GnarkCurve> {
     g2_b: &'a [u8],
 }
 
-impl<C: GnarkCurve> GnarkProvingKeyOf<C> {
+impl<C: GnarkCurve> GnarkProvingKey<C> {
     /// Map a dump and decode it, every check below included.
     ///
     /// Every query point is checked on the curve, which for BN254's G1 is the subgroup too.
@@ -261,7 +258,7 @@ fn check_subgroups<C: GnarkCurve>(
     }
 }
 
-impl<C: GnarkCurve> GnarkProvingKeyOf<C> {
+impl<C: GnarkCurve> GnarkProvingKey<C> {
     /// snarkrs' proving key, with `vk` supplying what the dump does not hold: `gamma` and
     /// the public wires' `K`, which is snarkjs' IC. The five points both files hold must
     /// agree, and `vk` must have one `K` point per public wire.
@@ -271,10 +268,7 @@ impl<C: GnarkCurve> GnarkProvingKeyOf<C> {
     /// gnark's `nbPublic` counts the constant wire and snarkjs' `n_public` does not; and
     /// `G1.Z` goes in the H query under [`HBasis::GnarkBitReversed`]. The key carries no
     /// constraint matrices, so it proves only from A.w and B.w rows.
-    pub fn into_proving_key(
-        self,
-        vk: &GnarkVerifyingKeyOf<C>,
-    ) -> Result<ProvingKey<C>, GnarkError> {
+    pub fn into_proving_key(self, vk: &GnarkVerifyingKey<C>) -> Result<ProvingKey<C>, GnarkError> {
         let points = (
             [self.alpha_g1, self.beta_g1, self.delta_g1],
             [self.beta_g2, self.delta_g2],
@@ -294,7 +288,7 @@ impl<C: GnarkCurve> GnarkProvingKeyOf<C> {
 fn proving_key<C: GnarkCurve>(
     header: &DumpHeader,
     points: ([C::G1Affine; 3], [C::G2Affine; 2]),
-    vk: &GnarkVerifyingKeyOf<C>,
+    vk: &GnarkVerifyingKey<C>,
 ) -> Result<ProvingKey<C>, GnarkError> {
     let ([alpha_g1, beta_g1, delta_g1], [beta_g2, delta_g2]) = points;
     let mismatch = |what: &str| GnarkError::Mismatch {
@@ -388,18 +382,15 @@ impl Query {
     }
 }
 
-/// A BN254 [`GnarkDumpOf`].
-pub type GnarkDump = GnarkDumpOf<Bn254>;
-
 /// A mapped dump on `C` with its header checked and not one query point decoded, for a
 /// prover that streams the queries somewhere else a chunk at a time and so never holds a
-/// decoded copy. [`GnarkProvingKeyOf::read_dump`] is the same parse with everything decoded
+/// decoded copy. [`GnarkProvingKey::read_dump`] is the same parse with everything decoded
 /// at once.
 ///
 /// [`Self::read_points`] writes the dumped bytes themselves, re-expanded: Montgomery
 /// little-endian `x` then `y` per point (for G2 `A0` before `A1` in each), the identity as
 /// all zero bytes. Every point it writes passes the checks `read_dump` makes of it.
-pub struct GnarkDumpOf<C: GnarkCurve> {
+pub struct GnarkDump<C: GnarkCurve> {
     map: memmap2::Mmap,
     header: DumpHeader,
     points: ([C::G1Affine; 3], [C::G2Affine; 2]),
@@ -415,7 +406,7 @@ pub struct GnarkDumpOf<C: GnarkCurve> {
     block: usize,
 }
 
-impl<C: GnarkCurve> GnarkDumpOf<C> {
+impl<C: GnarkCurve> GnarkDump<C> {
     /// Map a dump and check everything [`DumpHeader::read`] checks.
     pub fn open(path: &std::path::Path) -> Result<Self, GnarkError> {
         Self::open_blocked(path, EXPAND_BLOCK)
@@ -453,7 +444,7 @@ impl<C: GnarkCurve> GnarkDumpOf<C> {
     /// The key [`GnarkProvingKey::into_proving_key`] gives, checked against `vk` the same
     /// way, but with every query empty: the five header points, the dimensions and `vk`
     /// are what proving needs on the host once the queries live elsewhere.
-    pub fn proving_key(&self, vk: &GnarkVerifyingKeyOf<C>) -> Result<ProvingKey<C>, GnarkError> {
+    pub fn proving_key(&self, vk: &GnarkVerifyingKey<C>) -> Result<ProvingKey<C>, GnarkError> {
         proving_key::<C>(&self.header, self.points, vk)
     }
 
@@ -469,7 +460,7 @@ impl<C: GnarkCurve> GnarkDumpOf<C> {
 
     /// Points `start..start + out.len() / q.stride::<C>()` of `q`, re-expanded, written
     /// into `out` as the dump holds them, with every one checked as
-    /// [`GnarkProvingKeyOf::read_dump`] checks it: on BLS12-381 the subgroup check is the
+    /// [`GnarkProvingKey::read_dump`] checks it: on BLS12-381 the subgroup check is the
     /// batched one over each piece of the run, point by point on a piece under
     /// [`BATCHED_FROM`] points. Returns how many of them are not the identity, so a caller
     /// that reads a whole query can refuse one that is all identity with

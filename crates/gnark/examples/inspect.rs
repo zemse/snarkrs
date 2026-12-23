@@ -28,11 +28,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let t = Instant::now();
-    let pk = GnarkProvingKey::read_dump(pk_path)?;
+    let pk = GnarkProvingKey::<Bn254>::read_dump(pk_path)?;
     println!("proving key decoded and checked in {:.0} ms", ms(t));
 
     if let Some(vk_path) = args.get(1) {
-        let vk = GnarkVerifyingKey::read(vk_path)?;
+        let vk = GnarkVerifyingKey::<Bn254>::read(vk_path)?;
         println!("verifying key: {} K points", vk.k.len());
         let same = vk.alpha_g1 == pk.alpha_g1
             && vk.beta_g1 == pk.beta_g1
@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(w_path) = args.get(2) {
         let t = Instant::now();
-        let w = GnarkWitness::read_dump(w_path)?;
+        let w = GnarkWitness::<Bn254>::read_dump(w_path)?;
         println!(
             "witness decoded in {:.0} ms: {} wires, {} constraint rows",
             ms(t),

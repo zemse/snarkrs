@@ -15,7 +15,7 @@
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_gnark::proof::{write_proof, write_public};
-use snarkrs_gnark::{GnarkCurve, GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
+use snarkrs_gnark::{GnarkCurve, GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{Backend, StageTimings};
@@ -52,8 +52,8 @@ fn run<C: GnarkCurve>(
     out: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
-    let vk = GnarkVerifyingKeyOf::<C>::read(vk_path)?;
-    let pk = GnarkProvingKeyOf::<C>::read_dump(pk_path)?.into_proving_key(&vk)?;
+    let vk = GnarkVerifyingKey::<C>::read(vk_path)?;
+    let pk = GnarkProvingKey::<C>::read_dump(pk_path)?.into_proving_key(&vk)?;
     println!("{} key loaded in {:.0} ms", C::ID.display_name(), ms(t));
 
     let t = Instant::now();
@@ -61,7 +61,7 @@ fn run<C: GnarkCurve>(
     println!("prepared in {:.0} ms", ms(t));
 
     let t = Instant::now();
-    let witness = GnarkWitnessOf::<C>::read_dump(w_path)?;
+    let witness = GnarkWitness::<C>::read_dump(w_path)?;
     println!("witness loaded in {:.0} ms", ms(t));
 
     let mut timings = StageTimings::default();

@@ -13,15 +13,11 @@
 //! which is snarkjs' IC.
 
 use crate::{check_header_g1, check_header_g2, g1_compressed, GnarkCurve, GnarkError, Reader};
-use snarkrs_field::*;
 use snarkrs_formats::{Strictness, VerifyingKey};
-
-/// A BN254 [`GnarkVerifyingKeyOf`].
-pub type GnarkVerifyingKey = GnarkVerifyingKeyOf<Bn254>;
 
 /// A gnark verifying key on `C`, without commitments.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GnarkVerifyingKeyOf<C: GnarkCurve> {
+pub struct GnarkVerifyingKey<C: GnarkCurve> {
     pub alpha_g1: C::G1Affine,
     /// Unused by the verifier; gnark keeps it "for compatibility purposes". Checked against
     /// the proving key's.
@@ -35,14 +31,14 @@ pub struct GnarkVerifyingKeyOf<C: GnarkCurve> {
     pub k: Vec<C::G1Affine>,
 }
 
-impl<C: GnarkCurve> GnarkVerifyingKeyOf<C> {
+impl<C: GnarkCurve> GnarkVerifyingKey<C> {
     /// Read a `WriteTo` or `WriteRawTo` file, every point checked on the curve and in the
     /// subgroup as gnark's own decoder checks them.
     pub fn read(path: &std::path::Path) -> Result<Self, GnarkError> {
         Self::read_with(path, Strictness::Compatible)
     }
 
-    /// [`GnarkVerifyingKeyOf::read`] under [`GnarkVerifyingKeyOf::from_bytes_with`]'s rules.
+    /// [`GnarkVerifyingKey::read`] under [`GnarkVerifyingKey::from_bytes_with`]'s rules.
     pub fn read_with(path: &std::path::Path, strictness: Strictness) -> Result<Self, GnarkError> {
         Self::from_bytes_with(&crate::map(path)?, strictness)
     }
@@ -51,7 +47,7 @@ impl<C: GnarkCurve> GnarkVerifyingKeyOf<C> {
         Self::from_bytes_with(data, Strictness::Compatible)
     }
 
-    /// [`GnarkVerifyingKeyOf::from_bytes`], with a `G1.K` point at infinity refused under
+    /// [`GnarkVerifyingKey::from_bytes`], with a `G1.K` point at infinity refused under
     /// [`Strictness::Strict`] and taken with a warning otherwise.
     ///
     /// gnark writes one for a public input no constraint reads, which its compiler allows

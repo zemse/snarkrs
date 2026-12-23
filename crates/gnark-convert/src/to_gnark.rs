@@ -22,7 +22,7 @@ use snarkrs_ceremony::write::{g1_lem_into, g2_lem_into};
 use snarkrs_field::*;
 use snarkrs_formats::{HBasis, ProvingKey};
 use snarkrs_gnark::pk::DumpHeader;
-use snarkrs_gnark::{raw_g1, raw_g2, GnarkProvingKeyOf, GnarkVerifyingKeyOf, DUMP_MARKER};
+use snarkrs_gnark::{raw_g1, raw_g2, GnarkProvingKey, GnarkVerifyingKey, DUMP_MARKER};
 use std::io::Write;
 
 /// Points encoded per buffered write of a dumped slice.
@@ -38,7 +38,7 @@ const WRITE_BATCH: usize = 1 << 16;
 pub fn gnark_keys<C: ConvertCurve>(
     pk: &ProvingKey<C>,
     fft: &C::GroupFft<'_>,
-) -> Result<(GnarkProvingKeyOf<C>, GnarkVerifyingKeyOf<C>), ConvertError> {
+) -> Result<(GnarkProvingKey<C>, GnarkVerifyingKey<C>), ConvertError> {
     if pk.h_basis != HBasis::SnarkjsOddCoset {
         return Err(mismatch(
             "zkey",
@@ -67,7 +67,7 @@ pub fn gnark_keys<C: ConvertCurve>(
         g1_k: pk.l_query.len(),
         g2_b: pk.n_vars - count(&pk.b_g1_query),
     };
-    let gpk = GnarkProvingKeyOf {
+    let gpk = GnarkProvingKey {
         header,
         alpha_g1: pk.alpha_g1,
         beta_g1: pk.beta_g1,
@@ -80,7 +80,7 @@ pub fn gnark_keys<C: ConvertCurve>(
         z,
         k: pk.l_query.clone(),
     };
-    let gvk = GnarkVerifyingKeyOf {
+    let gvk = GnarkVerifyingKey {
         alpha_g1: pk.alpha_g1,
         beta_g1: pk.beta_g1,
         beta_g2: pk.beta_g2,
@@ -93,12 +93,12 @@ pub fn gnark_keys<C: ConvertCurve>(
 }
 
 /// `pk` as `ProvingKey.WriteDump` writes it, which gnark's `ReadDump` and
-/// [`GnarkProvingKeyOf::read_dump`] read. A wire is flagged in `InfinityA` (`InfinityB`)
+/// [`GnarkProvingKey::read_dump`] read. A wire is flagged in `InfinityA` (`InfinityB`)
 /// exactly when its `G1.A` (`G1.B`) point is infinity, which is how gnark's setup flags
 /// them: a zero scalar, and no other scalar, gives that point. Any [`ConvertCurve`], the
 /// domain gnark-crypto's for `C`.
 pub fn write_dump<C: ConvertCurve>(
-    pk: &GnarkProvingKeyOf<C>,
+    pk: &GnarkProvingKey<C>,
     mut out: impl Write,
 ) -> Result<(), ConvertError> {
     let n = pk.header.domain_size;

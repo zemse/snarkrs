@@ -16,7 +16,7 @@ mod common;
 
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
-use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
+use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
 use snarkrs_gnark_convert::to_zkey::{write_zkey, write_zkey_unstaged};
 use snarkrs_gnark_convert::ConvertCurve;
 use snarkrs_gnark_solver::GnarkR1csOf;
@@ -52,8 +52,8 @@ fn run<C: ConvertCurve>(
     wtns: Option<(&Path, &Path)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
-    let vk = GnarkVerifyingKeyOf::<C>::read(vk_path)?;
-    let pk = GnarkProvingKeyOf::<C>::read_dump(pk_path)?;
+    let vk = GnarkVerifyingKey::<C>::read(vk_path)?;
+    let pk = GnarkProvingKey::<C>::read_dump(pk_path)?;
     println!("{} key loaded in {:.2} s", C::ID.display_name(), secs(t));
     let t = Instant::now();
     let r1cs = GnarkR1csOf::<C::ScalarField>::read(r1cs_path)?;
@@ -75,7 +75,7 @@ fn run<C: ConvertCurve>(
 
     if let Some((w, wtns)) = wtns {
         let t = Instant::now();
-        let witness = GnarkWitnessOf::<C>::read_dump(w)?;
+        let witness = GnarkWitness::<C>::read_dump(w)?;
         snarkrs_witness::write_wtns(wtns, witness.w())?;
         println!("wtns written in {:.2} s", secs(t));
     }

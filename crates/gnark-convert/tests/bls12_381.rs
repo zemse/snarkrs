@@ -15,7 +15,7 @@ use snarkrs_field::{Bn254, Field, Zero};
 use snarkrs_formats::wtns::Witness;
 use snarkrs_formats::{ProvingKey, VerifyingKey};
 use snarkrs_gnark::proof::{read_proof, write_public};
-use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
+use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
 use snarkrs_gnark_convert::proof::*;
 use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
 use snarkrs_gnark_convert::to_zkey::write_zkey;
@@ -27,8 +27,8 @@ use snarkrs_groth16::verify::verify;
 use snarkrs_groth16::{Backend, StageTimings};
 use std::path::{Path, PathBuf};
 
-type Pk = GnarkProvingKeyOf<Bls12_381>;
-type Vk = GnarkVerifyingKeyOf<Bls12_381>;
+type Pk = GnarkProvingKey<Bls12_381>;
+type Vk = GnarkVerifyingKey<Bls12_381>;
 type Zkey = ProvingKey<Bls12_381>;
 
 fn fft() -> &'static <Bls12_381 as CeremonyCurve>::GroupFft<'static> {
@@ -141,7 +141,7 @@ fn the_bls_toy_zkey_proves_against_gnarks_own_vk() {
     let key = Zkey::load_subgroup_checked(&zkey).unwrap();
     assert!(key.vk.ic == vk.k && key.vk.gamma_g2 == vk.gamma_g2);
 
-    let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
     let w = witness.w().to_vec();
     let [aw, bw] = zkey_rows(&key, &w);
     let map = RowMap::new::<Bls12_381>(4096).unwrap();
@@ -251,7 +251,7 @@ fn bls_circom_zkeys_prove_on_the_gnark_path() {
         let vk = Vk::read(&vk_bin).unwrap();
         let key = Pk::read_dump(&dump).unwrap().into_proving_key(&vk).unwrap();
         let circuit = BlsCpuBackend::new().prepare(key).unwrap();
-        let witness = GnarkWitnessOf::<Bls12_381>::from_parts(&w, &aw, &bw).unwrap();
+        let witness = GnarkWitness::<Bls12_381>::from_parts(&w, &aw, &bw).unwrap();
         let mut rng = StdRng::seed_from_u64(5);
         let proof =
             snarkrs_gnark::prove(&*circuit, &witness, &mut rng, &mut StageTimings::default())
@@ -327,7 +327,7 @@ fn bls_proofs_and_keys_cross_both_ways() {
 
     let vk = Vk::read(&toy_bls("vk.bin")).unwrap();
     let proof = read_proof::<Bls12_381>(&std::fs::read(toy_bls("proof.bin")).unwrap()).unwrap();
-    let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
     let public = witness.public(vk.n_public()).unwrap();
     let out = scratch("bls-gnark-proof");
     let vkey = write(&out, "vkey.json", snarkjs_vk(&vk).as_bytes());

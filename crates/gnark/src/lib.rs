@@ -3,8 +3,8 @@
 //! `unsafe.WriteSlice` of W, A.w and B.w).
 //!
 //! The types are generic over [`GnarkCurve`] as `XOf<C>`, and the plain names are BN254's
-//! (`GnarkProvingKey = GnarkProvingKeyOf<Bn254>`), as in `snarkrs-formats`. Free functions
-//! whose curve their arguments do not name have an `_of::<C>` twin. [`GnarkDumpOf`], the
+//! (`GnarkProvingKey = GnarkProvingKey<Bn254>`), as in `snarkrs-formats`. Free functions
+//! whose curve their arguments do not name have an `_of::<C>` twin. [`GnarkDump`], the
 //! streaming reader the CUDA prover uses, is generic too.
 //!
 //! gnark writes two unrelated encodings, and every reader here has to know which one it is
@@ -39,9 +39,9 @@ pub mod proof;
 pub mod vk;
 pub mod witness;
 
-pub use pk::{GnarkDump, GnarkDumpOf, GnarkProvingKey, GnarkProvingKeyOf, Query};
-pub use vk::{GnarkVerifyingKey, GnarkVerifyingKeyOf};
-pub use witness::{GnarkWitness, GnarkWitnessOf};
+pub use pk::{GnarkDump, GnarkProvingKey, Query};
+pub use vk::GnarkVerifyingKey;
+pub use witness::GnarkWitness;
 
 use ark_ec::short_weierstrass::SWCurveConfig;
 use ark_ff::Fp2;
@@ -544,7 +544,7 @@ pub(crate) fn check_header_g2<C: Curve>(
 /// BN254, and Metal, CUDA and wgpu on BLS12-381; every other backend refuses it.
 pub fn prove<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     circuit: &dyn snarkrs_groth16::PreparedCircuit<C>,
-    witness: &GnarkWitnessOf<'_, C>,
+    witness: &GnarkWitness<'_, C>,
     rng: &mut R,
     timings: &mut snarkrs_groth16::StageTimings,
 ) -> Result<snarkrs_groth16::ProofOf<C>, snarkrs_groth16::ProveError> {

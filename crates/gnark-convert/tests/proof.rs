@@ -16,10 +16,10 @@ use snarkrs_groth16::verify::verify;
 #[test]
 fn gnark_files_reencode_to_gnarks_own_bytes() {
     let vk_bytes = std::fs::read(toy("vk.bin")).unwrap();
-    let vk = GnarkVerifyingKey::from_bytes(&vk_bytes).unwrap();
+    let vk = GnarkVerifyingKey::<Bn254>::from_bytes(&vk_bytes).unwrap();
     assert_eq!(gnark_vk(&vk, true), vk_bytes, "WriteTo");
     assert_eq!(
-        GnarkVerifyingKey::from_bytes(&gnark_vk(&vk, false)).unwrap(),
+        GnarkVerifyingKey::<Bn254>::from_bytes(&gnark_vk(&vk, false)).unwrap(),
         vk,
         "WriteRawTo"
     );
@@ -105,7 +105,7 @@ fn a_snarkjs_proof_passes_gnark_verify() {
 
 #[test]
 fn a_gnark_proof_passes_snarkjs_verify() {
-    let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
+    let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
     let proof = read_proof::<Bn254>(&std::fs::read(toy("proof.bin")).unwrap()).unwrap();
     let public = read_public::<Bn254>(&std::fs::read(toy("public.bin")).unwrap()).unwrap();
 

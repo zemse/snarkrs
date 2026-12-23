@@ -20,9 +20,9 @@ use snarkrs_groth16::json::proof_from_str;
 use snarkrs_groth16::{Backend, StageTimings};
 use std::path::Path;
 
-fn toy_keys() -> (GnarkProvingKey, GnarkVerifyingKey, GnarkR1cs) {
-    let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
-    let pk = GnarkProvingKey::read_dump(&toy("pk.dump")).unwrap();
+fn toy_keys() -> (GnarkProvingKey<Bn254>, GnarkVerifyingKey<Bn254>, GnarkR1cs) {
+    let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
+    let pk = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump")).unwrap();
     let r1cs = GnarkR1cs::read(&toy("circuit.r1cs")).unwrap();
     (pk, vk, r1cs)
 }
@@ -47,7 +47,7 @@ fn the_toy_zkey_proves_against_gnarks_own_vk() {
     assert!(key.vk.ic == vk.k && key.vk.gamma_g2 == vk.gamma_g2);
 
     // Section 4 is gnark's L and R: its rows on the gnark witness are gnark's A.w and B.w.
-    let witness = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
+    let witness = GnarkWitness::<Bn254>::read_dump(&toy("witness.bin")).unwrap();
     let w = witness.w().to_vec();
     let [aw, bw] = zkey_rows(&key, &w);
     let nc = witness.n_constraints();
