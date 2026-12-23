@@ -167,7 +167,7 @@ fn main() {
 
         // The prepared circuit keeps these two in one buffer and its key without them.
         let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
-        let circuit = CpuBackend::new().prepare(pk).unwrap();
+        let circuit = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
         let mut t = StageTimings::default();
         let h = circuit.compute_h(&witness, &mut t).unwrap();
         let h = h.to_host().unwrap().to_vec();

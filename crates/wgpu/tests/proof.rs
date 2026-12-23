@@ -242,7 +242,9 @@ fn cpu_and_wgpu_proofs_are_bit_identical_at_pinned_blinders() {
             let (r, s) = (Fr::from(12345u64), Fr::from(67890u64));
 
             let mut t = StageTimings::default();
-            let cpu = CpuBackend::new().prepare(a.key()).expect("cpu prepare");
+            let cpu = CpuBackend::<Bn254>::new()
+                .prepare(a.key())
+                .expect("cpu prepare");
             let want =
                 prove_with_blinders(cpu.as_ref(), &witness, r, s, &mut t).expect("cpu prove");
 
@@ -291,7 +293,9 @@ fn a_share_of_b_in_g2_on_the_device_gives_the_same_proof() {
             let witness = a.witness();
             let (r, s) = (Fr::from(12345u64), Fr::from(67890u64));
             let mut t = StageTimings::default();
-            let cpu = CpuBackend::new().prepare(a.key()).expect("cpu prepare");
+            let cpu = CpuBackend::<Bn254>::new()
+                .prepare(a.key())
+                .expect("cpu prepare");
             let want =
                 prove_with_blinders(cpu.as_ref(), &witness, r, s, &mut t).expect("cpu prove");
             let gpu = prover().prepare(a.key()).expect("wgpu prepare");
@@ -768,7 +772,9 @@ fn the_device_msms_finish_a_cpu_computed_h() {
         let witness = a.witness();
         let mut t = StageTimings::default();
 
-        let cpu = CpuBackend::new().prepare(a.key()).expect("cpu prepare");
+        let cpu = CpuBackend::<Bn254>::new()
+            .prepare(a.key())
+            .expect("cpu prepare");
         let h = cpu.compute_h(&witness, &mut t).expect("cpu compute_h");
         assert!(h.to_host().is_some(), "the CPU backend stopped being Host");
 
@@ -2042,7 +2048,9 @@ fn an_off_curve_base_is_no_worse_on_the_device_than_on_the_cpu() {
     let n_public = a.key().n_public;
 
     let mut t = StageTimings::default();
-    let cpu = CpuBackend::new().prepare(poisoned()).expect("cpu prepare");
+    let cpu = CpuBackend::<Bn254>::new()
+        .prepare(poisoned())
+        .expect("cpu prepare");
     let cpu_proof = prove_with_blinders(cpu.as_ref(), &witness, r, s, &mut t).expect("cpu prove");
     let gpu = prover().prepare(poisoned()).expect("wgpu prepare");
     let gpu_proof = prove_with_blinders(gpu.as_ref(), &witness, r, s, &mut t).expect("wgpu prove");

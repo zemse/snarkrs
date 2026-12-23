@@ -43,7 +43,7 @@
 //! need to be: the two sides of this comparison are two runs of our own code, not an
 //! adversary, and the alternative was a dependency this workspace does not otherwise have.
 
-use crate::{MsmOutputsOf, ProofOf};
+use crate::{MsmOutputs, Proof};
 use snarkrs_field::*;
 
 /// Stage 10's `r`, pinned. An arbitrary constant, and arbitrary is the point: a value with
@@ -113,8 +113,8 @@ impl Trace {
         domain_size: usize,
         witness: &[C::ScalarField],
         h: Option<&[C::ScalarField]>,
-        m: &MsmOutputsOf<C>,
-        proof: &ProofOf<C>,
+        m: &MsmOutputs<C>,
+        proof: &Proof<C>,
     ) -> Self {
         // `.min` alone still panics on an empty witness: the range becomes `1..0`, and a
         // slice range whose start runs past its end is not empty, it is out of bounds.
@@ -397,14 +397,14 @@ mod tests {
     #[test]
     fn the_shape_block_carries_no_private_witness_digest() {
         use ark_ec::{AffineRepr, CurveGroup};
-        let m = MsmOutputsOf::<Bn254> {
+        let m = MsmOutputs::<Bn254> {
             a_g1: G1Affine::generator().into_group(),
             b_g2: G2Affine::generator().into_group(),
             b_g1: G1Affine::generator().into_group(),
             l_g1: G1Affine::generator().into_group(),
             h_g1: G1Affine::generator().into_group(),
         };
-        let proof = ProofOf::<Bn254> {
+        let proof = Proof::<Bn254> {
             a: m.a_g1.into_affine(),
             b: m.b_g2.into_affine(),
             c: m.l_g1.into_affine(),

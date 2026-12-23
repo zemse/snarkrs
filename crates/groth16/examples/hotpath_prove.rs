@@ -45,7 +45,7 @@ fn main() {
     let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns"))
         .expect("loading circuit.wtns")
         .0;
-    let circuit = CpuBackend::new().prepare(pk).expect("prepare");
+    let circuit = CpuBackend::<Bn254>::new().prepare(pk).expect("prepare");
 
     eprintln!("{} x {reps} reps, warm (key prepared once)", dir.display());
 

@@ -28,7 +28,7 @@
 //! # Concurrency
 //!
 //! Per-proof scratch comes from a pool behind a mutex and goes back when the proof (or the
-//! [`HPolyOf::Device`] handle carrying it) is dropped; command buffers and encoders live
+//! [`HPoly::Device`] handle carrying it) is dropped; command buffers and encoders live
 //! inside one call. Every attempt is re-runnable from the host-written buffers, which no
 //! kernel writes, so [`crate::cb::with_retry`] re-runs a killed submission whole.
 
@@ -45,7 +45,7 @@ use snarkrs_field::{CurveGroup, Zero};
 use snarkrs_formats::ProvingKey;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedG1Affine, PackedScalar, FR_MODULUS};
 use snarkrs_groth16::g2_split::{permille_from_env, G2Share};
-use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
+use snarkrs_groth16::{Backend, HPoly, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::bls12_381::device::{classify, Classes, CLASSIFY_CHUNK};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work};
 
@@ -988,7 +988,7 @@ impl BlsMetalCircuit {
         c: &Classes,
         h_written: bool,
         ahead: &dyn Fn(&mut Submit<'_>),
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         let job = self.witness_job(sc, c)?;
         let h = match self.h_plan() {
             Ok(h) => h,
@@ -1052,7 +1052,7 @@ impl BlsMetalCircuit {
         self.give_job(job);
         h.1.give(&g.pool);
         let ((a_g1, b_g1, l_g1, h_g1, b2_gpu), b2_cpu) = r?;
-        Ok(MsmOutputsOf {
+        Ok(MsmOutputs {
             a_g1,
             b_g2: b2_cpu + b2_gpu,
             b_g1,
@@ -1275,7 +1275,7 @@ fn host_ones(c: &Classes) -> bool {
 /// so no pre-sum thread walks a long chain.
 const GROUP_CAP: usize = 32;
 
-/// What [`HPolyOf::Device`] carries out of [`PreparedCircuit::compute_h`]: the proof's
+/// What [`HPoly::Device`] carries out of [`PreparedCircuit::compute_h`]: the proof's
 /// scratch, H in standard form in `h_std`. Back to the pool on drop.
 pub struct HHandle {
     scratch: Option<ProofScratch>,
@@ -1334,7 +1334,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
+    ) -> Result<HPoly<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         let start = Instant::now();
@@ -1364,7 +1364,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
             return Err(e);
         }
         let n = self.n();
-        Ok(HPolyOf::Device {
+        Ok(HPoly::Device {
             tag: NAME,
             len: n,
             data: Arc::new(HHandle {
@@ -1378,9 +1378,9 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
     fn msms(
         &self,
         witness: &[Fr],
-        h: &HPolyOf<Bls12_381>,
+        h: &HPoly<Bls12_381>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         let n = self.n();
@@ -1428,7 +1428,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         let start = Instant::now();
@@ -1462,7 +1462,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         a_rows: &[Fr],
         b_rows: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         let n = self.n();
         if a_rows.len() != b_rows.len() || a_rows.len() > n {
@@ -1510,10 +1510,10 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
         r
     }
 
-    fn h_to_host(&self, h: &HPolyOf<Bls12_381>) -> Option<Vec<Fr>> {
+    fn h_to_host(&self, h: &HPoly<Bls12_381>) -> Option<Vec<Fr>> {
         match h {
-            HPolyOf::Host(v) => Some(v.clone()),
-            HPolyOf::Device { .. } => h.device_handle::<HHandle>(NAME)?.to_host(),
+            HPoly::Host(v) => Some(v.clone()),
+            HPoly::Device { .. } => h.device_handle::<HHandle>(NAME)?.to_host(),
         }
     }
 }

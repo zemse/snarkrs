@@ -1,4 +1,4 @@
-//! `BlsCpuBackend`'s prove on one BLS12-381 artifact as an abstract trace, and each of its
+//! `CpuBackend<Bls12_381>`'s prove on one BLS12-381 artifact as an abstract trace, and each of its
 //! segments timed on its own. Measurement only; the prover is untouched.
 //!
 //! `counts` prints per segment the operation counts and bytes moved, no timings: stage 0's
@@ -18,7 +18,7 @@
 //! half of it as the proof plans its joined four (A, B in G1, B in G2, the merged H+L, and
 //! H and L apart), then the witness by value (`Groups::of`) and A, B in both groups and L
 //! grouped under it, as the proof runs them when the witness repeats values, and H through
-//! its shifted table (`sft H`, `BlsCpuBackend::with_shifted_bases`' MSM; the table's size
+//! its shifted table (`sft H`, `CpuBackend::<Bls12_381>::with_shifted_bases`' MSM; the table's size
 //! and build time are printed, 0 where the IFMA fill runs). Prints medians
 //! in ms. `PROOF_OUT=dir`
 //! writes the first proof and public signals as snarkjs JSON for an outside check.
@@ -37,7 +37,7 @@ use rayon::prelude::*;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{Bn254, Domain, One, PrimeField, Zero};
 use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey, VerifyingKey};
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
 use snarkrs_msm::bls12_381::{
     glv, msm_grouped_on, msm_shifted, msm_view_on, G1Bases, G2Bases, Groups, ShiftedG1, Work,
@@ -552,7 +552,7 @@ fn counts(pk: &ProvingKey<Bls12_381>, w: &[Fr], h: &[Fr]) {
         (3 * n * 32) >> 20,
         (n * 32) >> 20
     );
-    // BlsCpuBackend's msm_threads: the joined MSMs plan for half the pool.
+    // CpuBackend<Bls12_381>'s msm_threads: the joined MSMs plan for half the pool.
     let threads = threads.div_ceil(2);
     println!(
         "segment 3  four MSMs concurrently (rayon::join), each planned for half the pool \
@@ -595,7 +595,7 @@ fn segments(dir: &Path, pk: ProvingKey<Bls12_381>, pk2: ProvingKey<Bls12_381>, w
         .and_then(|v| v.parse().ok())
         .unwrap_or(11);
     let start = Instant::now();
-    let circuit = BlsCpuBackend::new().prepare(pk).unwrap();
+    let circuit = CpuBackend::<Bls12_381>::new().prepare(pk).unwrap();
     let prep = ms(start);
     let n = circuit.domain_size();
     let n_pub = circuit.n_public();
@@ -621,7 +621,7 @@ fn segments(dir: &Path, pk: ProvingKey<Bls12_381>, pk2: ProvingKey<Bls12_381>, w
     let ntt_input: Vec<Fr> = (0..n as u64).map(|i| Fr::from(i * 7 + 3)).collect();
     drop(pk2);
 
-    // BlsCpuBackend's msm_threads: an MSM alone is planned as the proof plans it.
+    // CpuBackend<Bls12_381>'s msm_threads: an MSM alone is planned as the proof plans it.
     let planned = rayon::current_num_threads().div_ceil(2);
     let mut rng = StdRng::seed_from_u64(7);
     let names = [
@@ -919,7 +919,7 @@ fn main() {
         .0;
     if mode == "counts" || mode == "both" {
         let key = pk();
-        let circuit = BlsCpuBackend::new().prepare(pk()).unwrap();
+        let circuit = CpuBackend::<Bls12_381>::new().prepare(pk()).unwrap();
         let mut t = StageTimings::default();
         let h = circuit
             .compute_h(&w, &mut t)

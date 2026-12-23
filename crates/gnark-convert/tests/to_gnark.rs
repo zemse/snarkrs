@@ -86,7 +86,7 @@ fn circom_zkeys_prove_on_the_gnark_path() {
             .unwrap()
             .into_proving_key(&vk)
             .unwrap();
-        let circuit = CpuBackend::new().prepare(key).unwrap();
+        let circuit = CpuBackend::<Bn254>::new().prepare(key).unwrap();
         let witness = GnarkWitness::<Bn254>::from_parts(&w, &aw, &bw).unwrap();
         let mut rng = StdRng::seed_from_u64(5);
         let proof =

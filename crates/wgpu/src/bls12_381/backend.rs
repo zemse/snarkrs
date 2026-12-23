@@ -49,7 +49,7 @@ use snarkrs_gpu_layout::bls12_381::emit::{Group, Options};
 use snarkrs_gpu_layout::bls12_381::PackedFr;
 #[cfg(not(target_arch = "wasm32"))]
 use snarkrs_groth16::g2_split::G2Share;
-use snarkrs_groth16::{HPolyOf, MsmOutputsOf, ProveError, StageTimings};
+use snarkrs_groth16::{HPoly, MsmOutputs, ProveError, StageTimings};
 
 use super::gen;
 use super::h::{encode_to_std, fr_buffer, witness_bytes, HTables};
@@ -501,7 +501,7 @@ impl BlsWgpuCircuit {
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
+    ) -> Result<HPoly<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         let dev = &*self.device;
@@ -556,7 +556,7 @@ impl BlsWgpuCircuit {
                 start.elapsed().as_secs_f64() * 1e3
             ));
         }
-        Ok(HPolyOf::Device {
+        Ok(HPoly::Device {
             tag: NAME,
             len: self.n,
             data: Arc::new(BlsHandle { buf: h }),
@@ -574,7 +574,7 @@ impl BlsWgpuCircuit {
         a_rows: &[Fr],
         b_rows: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
+    ) -> Result<HPoly<Bls12_381>, ProveError> {
         let n = self.n;
         if a_rows.len() != b_rows.len() || a_rows.len() > n {
             return Err(bad(format!(
@@ -649,7 +649,7 @@ impl BlsWgpuCircuit {
                 start.elapsed().as_secs_f64() * 1e3
             ));
         }
-        Ok(HPolyOf::Device {
+        Ok(HPoly::Device {
             tag: NAME,
             len: n,
             data: Arc::new(BlsHandle { buf: h }),
@@ -666,10 +666,10 @@ impl BlsWgpuCircuit {
     pub async fn msms_async(
         &self,
         witness: &[Fr],
-        h: &HPolyOf<Bls12_381>,
+        h: &HPoly<Bls12_381>,
         merged: bool,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.refuse_gnark_key()?;
         let mut b2_us = 0;
         self.msms_from(witness, h, merged, 0, &mut b2_us, t).await
@@ -681,12 +681,12 @@ impl BlsWgpuCircuit {
     async fn msms_from(
         &self,
         witness: &[Fr],
-        h: &HPolyOf<Bls12_381>,
+        h: &HPoly<Bls12_381>,
         merged: bool,
         b2_from: usize,
         b2_us: &mut u64,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         let dev = &*self.device;
         // A host `H` (from another backend's compute_h) is uploaded in standard form.
@@ -814,7 +814,7 @@ impl BlsWgpuCircuit {
             ));
         }
 
-        let mut out = MsmOutputsOf::<Bls12_381> {
+        let mut out = MsmOutputs::<Bls12_381> {
             a_g1: G1Projective::zero(),
             b_g2: G2Projective::zero(),
             b_g1: G1Projective::zero(),
@@ -1172,7 +1172,7 @@ impl BlsWgpuCircuit {
     }
 
     /// `H` copied down, for traces.
-    pub async fn h_to_host_async(&self, h: &HPolyOf<Bls12_381>) -> Option<Vec<Fr>> {
+    pub async fn h_to_host_async(&self, h: &HPoly<Bls12_381>) -> Option<Vec<Fr>> {
         let handle: &BlsHandle = h.device_handle(NAME)?;
         let dev = &*self.device;
         let bytes = self.n as u64 * 32;
@@ -1288,7 +1288,7 @@ fn backoff(_what: &str, _e: &ProveError, _attempt: u32) {}
 #[derive(Clone, Copy)]
 enum HFrom<'a> {
     /// The caller's, from `compute_h`; H and L stay two MSMs.
-    Given(&'a HPolyOf<Bls12_381>),
+    Given(&'a HPoly<Bls12_381>),
     /// Stages 0 to 4 on the witness first, H and L merged.
     Witness,
     /// Stages 1 to 4 on the caller's A.w and B.w first, H and L merged.
@@ -1305,7 +1305,7 @@ impl BlsWgpuCircuit {
         b2_from: usize,
         b2_us: &mut u64,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         let h = match from {
             HFrom::Given(h) => {
                 self.refuse_gnark_key()?;
@@ -1326,7 +1326,7 @@ impl BlsWgpuCircuit {
         witness: &[Fr],
         h_from: HFrom<'_>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         let nv = self.pk.n_vars;
         let Some((pool, bases)) = &self.cpu_g2 else {
@@ -1439,7 +1439,7 @@ impl snarkrs_groth16::PreparedCircuit<Bls12_381> for BlsWgpuCircuit {
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
+    ) -> Result<HPoly<Bls12_381>, ProveError> {
         let _gpu = self.device.exclusive();
         pollster::block_on(self.compute_h_async(witness, t))
     }
@@ -1447,9 +1447,9 @@ impl snarkrs_groth16::PreparedCircuit<Bls12_381> for BlsWgpuCircuit {
     fn msms(
         &self,
         witness: &[Fr],
-        h: &HPolyOf<Bls12_381>,
+        h: &HPoly<Bls12_381>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.prove_blocking(witness, HFrom::Given(h), t)
     }
 
@@ -1459,7 +1459,7 @@ impl snarkrs_groth16::PreparedCircuit<Bls12_381> for BlsWgpuCircuit {
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.prove_blocking(witness, HFrom::Witness, t)
     }
 
@@ -1471,11 +1471,11 @@ impl snarkrs_groth16::PreparedCircuit<Bls12_381> for BlsWgpuCircuit {
         a_rows: &[Fr],
         b_rows: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.prove_blocking(witness, HFrom::Rows(a_rows, b_rows), t)
     }
 
-    fn h_to_host(&self, h: &HPolyOf<Bls12_381>) -> Option<Vec<Fr>> {
+    fn h_to_host(&self, h: &HPoly<Bls12_381>) -> Option<Vec<Fr>> {
         let _gpu = self.device.exclusive();
         pollster::block_on(self.h_to_host_async(h))
     }

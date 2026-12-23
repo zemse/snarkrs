@@ -106,7 +106,7 @@ fn h_matches_snarkjs_element_by_element() {
     for (name, dir) in found {
         let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
-        let circuit = CpuBackend::new().prepare(pk).unwrap();
+        let circuit = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
         let mut t = StageTimings::default();
         let got = circuit.compute_h(&w, &mut t).unwrap();
         let got = got.to_host().unwrap();

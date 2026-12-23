@@ -33,7 +33,7 @@ fn witness_msms(
     pk: &snarkrs_formats::ProvingKey,
     l_query: &[G1Affine],
     witness: &[Fr],
-) -> MsmOutputs {
+) -> MsmOutputs<Bn254> {
     let l_scalars = &witness[pk.n_public + 1..];
     // Same nesting as the prover's, minus the H job.
     let ((a_g1, b_g2), (b_g1, l_g1)) = rayon::join(
@@ -74,7 +74,7 @@ fn run(dir: &Path) {
     let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
     // The prepared circuit keeps these two in one buffer and its key without them.
     let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
-    let circuit = CpuBackend::new().prepare(pk).unwrap();
+    let circuit = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
     let pk = circuit.key();
     let msm = CpuMsm::new();
     println!(

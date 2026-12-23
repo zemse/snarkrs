@@ -2,7 +2,7 @@
 //! `bench/artifacts-bls12381`.
 //!
 //! The deterministic trace (H, the five MSM results, the proof at the trace's blinders)
-//! must equal `BlsCpuBackend`'s row for row, B in G2 both on the CPU pool and on the
+//! must equal `CpuBackend<Bls12_381>`'s row for row, B in G2 both on the CPU pool and on the
 //! device; the merged `h_and_msms` path must give the same proof as `compute_h` then
 //! `msms`; a randomly blinded proof must verify, and with `SNARKJS` set to snarkjs 0.7.6,
 //! verify there too.
@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
 use snarkrs_wgpu::bls12_381::BlsWgpuProver;
 
@@ -77,7 +77,9 @@ fn trace_matches(cpu_g2: bool) {
     for (name, dir) in artifacts("trace_equals_bls_cpu") {
         let (pk, w) = load(&dir);
         let wg = gpu.prepare(pk).unwrap();
-        let cpu = BlsCpuBackend::new().prepare(load(&dir).0).unwrap();
+        let cpu = CpuBackend::<Bls12_381>::new()
+            .prepare(load(&dir).0)
+            .unwrap();
         let mut t = StageTimings::default();
         let a = prove::prove_trace(wg.as_ref(), &w, &mut t).unwrap();
         let b = prove::prove_trace(cpu.as_ref(), &w, &mut t).unwrap();
@@ -260,7 +262,9 @@ fn repeated_msms_agree_with_the_cpu() {
     };
     let (pk, w) = load(&dir);
     let wg = gpu.prepare(pk).unwrap();
-    let cpu = BlsCpuBackend::new().prepare(load(&dir).0).unwrap();
+    let cpu = CpuBackend::<Bls12_381>::new()
+        .prepare(load(&dir).0)
+        .unwrap();
     let mut t = StageTimings::default();
     let h = cpu.compute_h(&w, &mut t).unwrap();
     let want = cpu.msms(&w, &h, &mut t).unwrap();

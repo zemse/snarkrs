@@ -8,9 +8,7 @@
 
 use web_time::Instant;
 
-use crate::{
-    Backend, Groth16Curve, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings,
-};
+use crate::{Backend, Groth16Curve, HPoly, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
 use ark_ec::VariableBaseMSM;
 use rayon::prelude::*;
 use snarkrs_field::*;
@@ -203,7 +201,7 @@ impl<C: Groth16Curve> PreparedCircuit<C> for ArkCpuCircuit<C> {
         &self,
         witness: &[C::ScalarField],
         t: &mut StageTimings,
-    ) -> Result<HPolyOf<C>, ProveError> {
+    ) -> Result<HPoly<C>, ProveError> {
         self.check_witness(witness)?;
         let start = Instant::now();
         let (mut a, mut b) = rayon::join(
@@ -228,15 +226,15 @@ impl<C: Groth16Curve> PreparedCircuit<C> for ArkCpuCircuit<C> {
         snarkrs_field::wipe::scrub_slice(&mut b);
         snarkrs_field::wipe::scrub_slice(&mut c);
         t.pointwise_us += start.elapsed().as_micros() as u64;
-        Ok(HPolyOf::Host(a))
+        Ok(HPoly::Host(a))
     }
 
     fn msms(
         &self,
         witness: &[C::ScalarField],
-        h: &HPolyOf<C>,
+        h: &HPoly<C>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<C>, ProveError> {
+    ) -> Result<MsmOutputs<C>, ProveError> {
         self.check_witness(witness)?;
         let h = h
             .to_host()
@@ -264,7 +262,7 @@ impl<C: Groth16Curve> PreparedCircuit<C> for ArkCpuCircuit<C> {
             },
         );
         t.msm_us += start.elapsed().as_micros() as u64;
-        Ok(MsmOutputsOf {
+        Ok(MsmOutputs {
             a_g1,
             b_g2,
             b_g1,

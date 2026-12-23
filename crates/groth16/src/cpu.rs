@@ -1,6 +1,6 @@
 //! The CPU backend: composes `snarkrs-ntt` and `snarkrs-msm` into stages 0-9.
 //!
-//! One circuit, [`CpuCircuitOf`], proves on both curves: stage 0, the transforms' skeleton,
+//! One circuit, [`CpuCircuit`], proves on both curves: stage 0, the transforms' skeleton,
 //! stage 4, gnark's coefficients and the five entry points are written once here, and
 //! [`CpuCurve`] carries what differs per curve, the NTT plan, the MSM bases and their
 //! precomputes. BN254's MSM layout is in this file and BLS12-381's in [`crate::bls_cpu`].
@@ -12,8 +12,7 @@
 use web_time::Instant;
 
 use crate::{
-    Backend, Groth16Curve, HPolyOf, MsmOutputs, MsmOutputsOf, MsmSplit, PreparedCircuit,
-    ProveError, StageTimings,
+    Backend, Groth16Curve, HPoly, MsmOutputs, MsmSplit, PreparedCircuit, ProveError, StageTimings,
 };
 use rayon::prelude::*;
 use snarkrs_field::raw::{RawField, RawFr};
@@ -25,22 +24,18 @@ use snarkrs_msm::{
 use snarkrs_ntt::{CosetPlan, CpuNtt};
 use std::marker::PhantomData;
 
-/// The tuned CPU backend on curve `C`, [`CpuBackend`] on BN254 and
-/// [`crate::bls_cpu::BlsCpuBackend`] on BLS12-381.
+/// The tuned CPU backend on curve `C`, BN254 unless named.
 ///
 /// No pool size of its own: the NTT and MSM crates both size their task counts against
 /// the global rayon pool, so a knob here would describe a pool nobody uses. Set
 /// `RAYON_NUM_THREADS` or build a `ThreadPoolBuilder` instead.
-pub struct CpuBackendOf<C: CpuCurve> {
+pub struct CpuBackend<C: CpuCurve = Bn254> {
     work: Work,
     shifted: bool,
     curve: PhantomData<fn() -> C>,
 }
 
-/// [`CpuBackendOf`] on BN254.
-pub type CpuBackend = CpuBackendOf<Bn254>;
-
-impl<C: CpuCurve> Default for CpuBackendOf<C> {
+impl<C: CpuCurve> Default for CpuBackend<C> {
     fn default() -> Self {
         Self {
             work: Work::Variable,
@@ -50,7 +45,7 @@ impl<C: CpuCurve> Default for CpuBackendOf<C> {
     }
 }
 
-impl<C: CpuCurve> CpuBackendOf<C> {
+impl<C: CpuCurve> CpuBackend<C> {
     pub fn new() -> Self {
         Self::default()
     }
@@ -87,12 +82,12 @@ impl<C: CpuCurve> CpuBackendOf<C> {
     }
 }
 
-impl<C: CpuCurve> Backend<C> for CpuBackendOf<C> {
+impl<C: CpuCurve> Backend<C> for CpuBackend<C> {
     fn name(&self) -> &'static str {
         C::NAME
     }
     fn prepare(&self, pk: ProvingKey<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError> {
-        let mut circuit = CpuCircuitOf::new(pk)?;
+        let mut circuit = CpuCircuit::new(pk)?;
         circuit.work = self.work;
         let fallback = if self.shifted {
             MemPolicy::Auto
@@ -105,14 +100,14 @@ impl<C: CpuCurve> Backend<C> for CpuBackendOf<C> {
     }
 }
 
-/// A curve [`CpuCircuitOf`] proves on, BN254 and BLS12-381. Sealed: what differs per curve
+/// A curve [`CpuCircuit`] proves on, BN254 and BLS12-381. Sealed: what differs per curve
 /// is in a crate-private supertrait.
 #[allow(private_bounds)]
 pub trait CpuCurve: strategy::Strategy {}
 
 impl CpuCurve for Bn254 {}
 
-/// What [`CpuCircuitOf`] leaves to its curve. Every hook is called once per stage group,
+/// What [`CpuCircuit`] leaves to its curve. Every hook is called once per stage group,
 /// never per element, and is monomorphised; stage 0 and stage 4 run on [`Strategy::Raw`],
 /// whose arithmetic is inlined.
 pub(crate) mod strategy {
@@ -129,7 +124,7 @@ pub(crate) mod strategy {
         const NAME: &'static str;
         /// `1` forces the grouped witness MSMs on, `0` off.
         const GROUP_VAR: &'static str;
-        /// Overrides [`CpuBackendOf::with_shifted_bases`].
+        /// Overrides [`CpuBackend::with_shifted_bases`].
         const SHIFTED_VAR: &'static str;
 
         /// The scalar field on its Montgomery limbs.
@@ -155,20 +150,20 @@ pub(crate) mod strategy {
             shift: Self::ScalarField,
         ) -> Result<(Self::Ntt, Self::Bases), ProveError>;
         /// The per-key precomputes, sized by `policy`, once `work` is set.
-        fn precompute(c: &mut CpuCircuitOf<Self>, policy: MemPolicy)
+        fn precompute(c: &mut CpuCircuit<Self>, policy: MemPolicy)
         where
             Self: CpuCurve;
-        fn plan(c: &CpuCircuitOf<Self>) -> Self::Plan<'_>
+        fn plan(c: &CpuCircuit<Self>) -> Self::Plan<'_>
         where
             Self: CpuCurve;
         /// `A*B - C` on the odd coset, in place, to the coefficients gnark's `pk.G1.Z` is a
         /// basis for, in bit-reversed order, up to a constant [`Self::msms_owned`] takes out.
-        fn gnark_coefficients(c: &CpuCircuitOf<Self>, h: &mut [Self::ScalarField])
+        fn gnark_coefficients(c: &CpuCircuit<Self>, h: &mut [Self::ScalarField])
         where
             Self: CpuCurve;
 
         /// Whether the bases allow the grouped MSMs at all.
-        fn groupable(c: &CpuCircuitOf<Self>) -> bool
+        fn groupable(c: &CpuCircuit<Self>) -> bool
         where
             Self: CpuCurve;
         fn groups_of(
@@ -179,28 +174,28 @@ pub(crate) mod strategy {
         /// Room behind H for the private witness, if the owned MSMs put it there: in
         /// [`PreparedCircuit::h_and_msms`], or with `rows` in
         /// [`PreparedCircuit::h_and_msms_from_rows`].
-        fn merge_room(c: &CpuCircuitOf<Self>, rows: bool) -> Option<usize>
+        fn merge_room(c: &CpuCircuit<Self>, rows: bool) -> Option<usize>
         where
             Self: CpuCurve;
         /// Stages 5-9 with H borrowed, [`PreparedCircuit::msms`].
         fn msms(
-            c: &CpuCircuitOf<Self>,
+            c: &CpuCircuit<Self>,
             witness: &[Self::ScalarField],
             h: &[Self::ScalarField],
             t: &mut StageTimings,
-        ) -> Result<MsmOutputsOf<Self>, ProveError>
+        ) -> Result<MsmOutputs<Self>, ProveError>
         where
             Self: CpuCurve;
         /// Stages 5-9 with H owned, which `merge` says has [`Self::merge_room`]'s room, and
         /// `rows` that it came from the caller's rows.
         fn msms_owned(
-            c: &CpuCircuitOf<Self>,
+            c: &CpuCircuit<Self>,
             witness: &[Self::ScalarField],
             h: &mut Vec<Self::ScalarField>,
             merge: bool,
             rows: bool,
             t: &mut StageTimings,
-        ) -> Result<MsmOutputsOf<Self>, ProveError>
+        ) -> Result<MsmOutputs<Self>, ProveError>
         where
             Self: CpuCurve;
     }
@@ -208,11 +203,13 @@ pub(crate) mod strategy {
 
 use strategy::{CosetTransform, Strategy};
 
-/// A key prepared by [`CpuBackendOf`], [`CpuCircuit`] on BN254: the coefficients, the
+/// A key prepared by [`CpuBackend`]: the coefficients, the
 /// transform state and the queries in the curve's MSM layout. The key's own `h_query` and
 /// `l_query` move into the bases, so [`PreparedCircuit::key`] returns them empty (on
-/// BLS12-381 every query, dropped once copied into the GLV layout).
-pub struct CpuCircuitOf<C: CpuCurve> {
+/// BLS12-381 every query, dropped once copied into the GLV layout). The CPU keeps the host
+/// key: gather and MSMs read its coefficient and query vectors per proof, and on BN254
+/// [`CpuCircuit::h_query`] and [`CpuCircuit::l_query`] read the two it moved.
+pub struct CpuCircuit<C: CpuCurve> {
     pub(crate) pk: ProvingKey<C>,
     pub(crate) domain: Domain<C>,
     /// One instance for the life of the circuit: rebuilding the tables would cost more
@@ -229,11 +226,6 @@ pub struct CpuCircuitOf<C: CpuCurve> {
     /// work.
     pub(crate) group: Option<bool>,
 }
-
-/// [`CpuCircuitOf`] on BN254. The CPU keeps the host key: gather and MSMs read its
-/// coefficient and query vectors per proof, and [`CpuCircuit::h_query`] and
-/// [`CpuCircuit::l_query`] read the two it moved.
-pub type CpuCircuit = CpuCircuitOf<Bn254>;
 
 /// A `1` or `0` in `var` forcing a knob on or off, read once when a circuit is built rather
 /// than on every proof, so a test that sets one builds a circuit after it.
@@ -264,7 +256,7 @@ pub(crate) fn worth_grouping(members: usize, groups: usize) -> bool {
     members > 0 && 5 * (members - groups) >= members
 }
 
-/// How much memory a per-key precompute may take, from [`CpuBackendOf::with_shifted_bases`],
+/// How much memory a per-key precompute may take, from [`CpuBackend::with_shifted_bases`],
 /// `G16_MSM_SHIFTED`, `G16_MSM_PACKED` or BLS12-381's `G16_BLS_MSM_SHIFTED` and
 /// `G16_BLS_GLV_IMAGES`: none, as much as the memory free allows ([`spare_after`]), or up to
 /// a byte count (everything, for `1`).
@@ -292,7 +284,7 @@ impl MemPolicy {
     }
 
     /// The bytes to spend, `unknown` where [`spare_memory`] cannot tell; `None` for off.
-    fn budget(self, circuit: &CpuCircuit, unknown: usize) -> Option<usize> {
+    fn budget(self, circuit: &CpuCircuit<Bn254>, unknown: usize) -> Option<usize> {
         match self {
             MemPolicy::Off => None,
             MemPolicy::Auto => Some(spare_memory(circuit).unwrap_or(unknown)),
@@ -329,8 +321,8 @@ pub(crate) fn pick(bytes: [usize; 4], mut budget: usize) -> [bool; 4] {
 /// Stage 0's A, B and C.
 type Abc<F> = (Vec<F>, Vec<F>, Vec<F>);
 
-impl<C: CpuCurve> CpuCircuitOf<C> {
-    /// Public alongside [`CpuCircuitOf::gather`], and for the same reason: a GPU backend
+impl<C: CpuCurve> CpuCircuit<C> {
+    /// Public alongside [`CpuCircuit::gather`], and for the same reason: a GPU backend
     /// testing one stage in isolation needs the CPU circuit as a concrete type, and
     /// `Backend::prepare` hands back a `Box<dyn PreparedCircuit>` that has no stage 0 on it.
     /// A prover still goes through `prepare`.
@@ -525,7 +517,7 @@ impl<C: CpuCurve> CpuCircuitOf<C> {
         witness: &[C::ScalarField],
         t: &mut StageTimings,
         spare: usize,
-    ) -> Result<HPolyOf<C>, ProveError> {
+    ) -> Result<HPoly<C>, ProveError> {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
 
@@ -539,7 +531,7 @@ impl<C: CpuCurve> CpuCircuitOf<C> {
         );
         t.gather_us += start.elapsed().as_micros() as u64;
 
-        Ok(HPolyOf::Host(self.coset_h(a, b, c, t)))
+        Ok(HPoly::Host(self.coset_h(a, b, c, t)))
     }
 
     /// Stages 1-4 on stage 0's three vectors, `H` on the odd coset into `a`'s buffer.
@@ -635,7 +627,7 @@ impl<C: CpuCurve> CpuCircuitOf<C> {
     }
 }
 
-impl<C: CpuCurve> PreparedCircuit<C> for CpuCircuitOf<C> {
+impl<C: CpuCurve> PreparedCircuit<C> for CpuCircuit<C> {
     fn backend_name(&self) -> &'static str {
         C::NAME
     }
@@ -656,16 +648,16 @@ impl<C: CpuCurve> PreparedCircuit<C> for CpuCircuitOf<C> {
         &self,
         witness: &[C::ScalarField],
         t: &mut StageTimings,
-    ) -> Result<HPolyOf<C>, ProveError> {
+    ) -> Result<HPoly<C>, ProveError> {
         self.compute_h_with(witness, t, 0)
     }
 
     fn msms(
         &self,
         witness: &[C::ScalarField],
-        h: &HPolyOf<C>,
+        h: &HPoly<C>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<C>, ProveError> {
+    ) -> Result<MsmOutputs<C>, ProveError> {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         // The CPU backend has nowhere else to keep H, so a device handle here can only
@@ -678,7 +670,7 @@ impl<C: CpuCurve> PreparedCircuit<C> for CpuCircuitOf<C> {
 
     /// Stages 0-9 with `H` owned here, so stage 9 converts it in place rather than holding
     /// a standard-form copy beside it for the whole MSM: 64 MiB on a 2^21 domain. What is
-    /// left in the buffer is still witness-derived, and the `HPolyOf` scrubs it on drop.
+    /// left in the buffer is still witness-derived, and the `HPoly` scrubs it on drop.
     ///
     /// Where the curve merges them, stages 8 and 9 are one MSM, over H's bases then L's
     /// with the private witness copied in behind H, and `l_g1` carries their sum with `h_g1`
@@ -688,13 +680,13 @@ impl<C: CpuCurve> PreparedCircuit<C> for CpuCircuitOf<C> {
         &self,
         witness: &[C::ScalarField],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<C>, ProveError> {
+    ) -> Result<MsmOutputs<C>, ProveError> {
         let merge = C::merge_room(self, false);
         let mut h = stage!(
             "stages 0-4 compute_h",
             self.compute_h_with(witness, t, merge.unwrap_or(0))
         )?;
-        let HPolyOf::Host(h) = &mut h else {
+        let HPoly::Host(h) = &mut h else {
             unreachable!("the CPU backend's compute_h returns H on the host");
         };
         stage!(
@@ -712,7 +704,7 @@ impl<C: CpuCurve> PreparedCircuit<C> for CpuCircuitOf<C> {
         a_rows: &[C::ScalarField],
         b_rows: &[C::ScalarField],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<C>, ProveError> {
+    ) -> Result<MsmOutputs<C>, ProveError> {
         self.check_witness(witness)?;
         let n = self.domain.size();
         if a_rows.len() != b_rows.len() || a_rows.len() > n {
@@ -749,8 +741,8 @@ impl<C: CpuCurve> PreparedCircuit<C> for CpuCircuitOf<C> {
         t.gather_us += start.elapsed().as_micros() as u64;
 
         // Wrapped at once, so `H` is scrubbed on every return below.
-        let mut h = HPolyOf::<C>::Host(self.coset_h(a, b, c, t));
-        let HPolyOf::Host(h) = &mut h else {
+        let mut h = HPoly::<C>::Host(self.coset_h(a, b, c, t));
+        let HPoly::Host(h) = &mut h else {
             unreachable!("built on the host one line up");
         };
         if self.pk.h_basis == HBasis::GnarkBitReversed {
@@ -854,14 +846,14 @@ impl Strategy for Bn254 {
         Ok((ntt, bases))
     }
 
-    fn precompute(c: &mut CpuCircuit, policy: MemPolicy) {
+    fn precompute(c: &mut CpuCircuit<Bn254>, policy: MemPolicy) {
         c.bases.msm.constant_work = c.work == Work::Constant;
         c.bases.shifted = Shifted::build(c, policy);
         let policy = MemPolicy::from_env("G16_MSM_PACKED").unwrap_or(MemPolicy::Auto);
         c.bases.packed = Packed::build(c, policy);
     }
 
-    fn plan(c: &CpuCircuit) -> CosetPlan<'_> {
+    fn plan(c: &CpuCircuit<Bn254>) -> CosetPlan<'_> {
         c.ntt.cpu.coset_plan(&c.domain, c.ntt.shift)
     }
 
@@ -869,12 +861,12 @@ impl Strategy for Bn254 {
     /// `shift^bitrev(p)` along with the deferred `1/n`: stage 9 multiplies its result by
     /// `-1/2`, one scalar multiplication of the MSM output instead of `n` field
     /// multiplications here.
-    fn gnark_coefficients(c: &CpuCircuit, h: &mut [Fr]) {
+    fn gnark_coefficients(c: &CpuCircuit<Bn254>, h: &mut [Fr]) {
         c.ntt.cpu.intt_to_bitrev(&c.domain, h);
         c.ntt.cpu.coset_scale_bitrev(&c.domain, h, c.ntt.shift_inv);
     }
 
-    fn groupable(c: &CpuCircuit) -> bool {
+    fn groupable(c: &CpuCircuit<Bn254>) -> bool {
         c.bases.msm.work() == Work::Variable
     }
 
@@ -885,7 +877,7 @@ impl Strategy for Bn254 {
     /// The private witness goes behind H for a zkey whose H and L queries are both whole,
     /// in `h_and_msms` only: `msms`, which the trace runs, the rows and `G16_MSM_SERIAL`
     /// keep the two apart.
-    fn merge_room(c: &CpuCircuit, rows: bool) -> Option<usize> {
+    fn merge_room(c: &CpuCircuit<Bn254>, rows: bool) -> Option<usize> {
         let n_priv = c.pk.n_vars.saturating_sub(c.pk.n_public + 1);
         let merged = !rows
             && !c.bases.serial
@@ -895,11 +887,11 @@ impl Strategy for Bn254 {
     }
 
     fn msms(
-        c: &CpuCircuit,
+        c: &CpuCircuit<Bn254>,
         witness: &[Fr],
         h: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         let h_msm = |_| {
             stage!(
                 "s9 MSM H -> G1 (borrowed)",
@@ -910,13 +902,13 @@ impl Strategy for Bn254 {
     }
 
     fn msms_owned(
-        c: &CpuCircuit,
+        c: &CpuCircuit<Bn254>,
         witness: &[Fr],
         h: &mut Vec<Fr>,
         merge: bool,
         rows: bool,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         let len = h.len();
         let msm = &c.bases.msm;
         if c.pk.h_basis == HBasis::GnarkBitReversed {
@@ -969,7 +961,7 @@ impl Strategy for Bn254 {
 /// What a per-key precompute may take on BN254, [`spare_after`] a proof's working set:
 /// stage 0's three vectors, the private witness behind H, the three scalar copies the A
 /// and B prescans keep, and room for the MSMs' bucket arrays.
-fn spare_memory(circuit: &CpuCircuit) -> Option<usize> {
+fn spare_memory(circuit: &CpuCircuit<Bn254>) -> Option<usize> {
     let n = circuit.domain.size() as u64;
     let m = circuit.pk.n_vars as u64;
     spare_after(3 * 32 * n + 32 * m + 3 * 36 * m + (256 << 20))
@@ -992,7 +984,7 @@ struct Shifted {
 
 impl Shifted {
     /// Under `auto`, nothing where the platform does not say how much memory is free.
-    fn build(circuit: &CpuCircuit, policy: MemPolicy) -> Self {
+    fn build(circuit: &CpuCircuit<Bn254>, policy: MemPolicy) -> Self {
         if snarkrs_msm::ifma_fill() {
             return Self::default();
         }
@@ -1044,7 +1036,7 @@ struct Packed {
 impl Packed {
     /// Under `auto`, everything where the platform does not say how much memory is free,
     /// as before there was a budget: it is about one more copy of the queries.
-    fn build(circuit: &CpuCircuit, policy: MemPolicy) -> Self {
+    fn build(circuit: &CpuCircuit<Bn254>, policy: MemPolicy) -> Self {
         if !snarkrs_msm::ifma_fill() {
             return Self::default();
         }
@@ -1081,7 +1073,7 @@ impl Packed {
     }
 }
 
-impl CpuCircuit {
+impl CpuCircuit<Bn254> {
     /// The key's `h_query`, which [`PreparedCircuit::key`] no longer holds.
     pub fn h_query(&self) -> &[G1Affine] {
         &self.bases.hl_query[..self.h_len]
@@ -1112,7 +1104,7 @@ impl CpuCircuit {
         h_msm: impl FnOnce(bool) -> G1Projective + Send,
         merged: bool,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         let n = self.domain.size();
         let want_h = self.pk.h_basis.bases(n);
         if h_len != want_h {
@@ -1409,7 +1401,7 @@ mod tests {
             h_g1: G1Projective::zero(),
         };
         let expected = crate::prove::assemble_trace(&pk, &msms, &mut StageTimings::default());
-        let circuit = CpuCircuit::new(pk).unwrap();
+        let circuit = CpuCircuit::<Bn254>::new(pk).unwrap();
         let key = circuit.key();
         assert_eq!((key.n_vars, key.n_public, key.domain_size), dimensions);
         assert_eq!(
@@ -1474,7 +1466,7 @@ mod tests {
     fn rejects_csr_origin(m: usize) {
         let mut pk = csr_key();
         pk.coeffs.row_ptr[m][0] = 1;
-        let Err(err) = CpuCircuit::new(pk) else {
+        let Err(err) = CpuCircuit::<Bn254>::new(pk) else {
             panic!("accepted matrix {m} with a nonzero CSR origin");
         };
         assert!(matches!(err, ProveError::Backend { backend: "cpu", .. }));
@@ -1493,7 +1485,7 @@ mod tests {
 
     #[test]
     fn csr_accepts_empty_rows() {
-        let circuit = CpuCircuit::new(csr_key()).unwrap();
+        let circuit = CpuCircuit::<Bn254>::new(csr_key()).unwrap();
         let witness = [Fr::from(2u64), Fr::from(3u64)];
         for m in Matrix::BOTH {
             assert_eq!(
@@ -1518,7 +1510,7 @@ mod tests {
         for size in [0, 3, 3072] {
             let Some(mut pk) = tiny_key() else { return };
             pk.domain_size = size;
-            let Err(err) = CpuCircuit::new(pk) else {
+            let Err(err) = CpuCircuit::<Bn254>::new(pk) else {
                 panic!("accepted domain size {size}");
             };
             assert!(err.to_string().contains("not a power of two"), "{err}");
@@ -1539,7 +1531,7 @@ mod tests {
             .find(|&c| rp[c] > rp[c - 1])
             .expect("matrix A has no nonzeros");
         rp[c - 1] = rp[c] + 1;
-        let Err(err) = CpuCircuit::new(pk) else {
+        let Err(err) = CpuCircuit::<Bn254>::new(pk) else {
             panic!("accepted a non-monotone row_ptr");
         };
         assert!(err.to_string().contains("not monotone"), "{err}");
@@ -1552,7 +1544,7 @@ mod tests {
     fn rejects_a_key_with_more_public_inputs_than_wires() {
         let Some(mut pk) = tiny_key() else { return };
         pk.n_public = pk.n_vars;
-        let Err(err) = CpuCircuit::new(pk) else {
+        let Err(err) = CpuCircuit::<Bn254>::new(pk) else {
             panic!("accepted n_public == n_vars");
         };
         assert!(err.to_string().contains("exceeds n_vars"), "{err}");
@@ -1561,7 +1553,7 @@ mod tests {
     #[test]
     fn gather_bit_shortcuts_match_multiplication() {
         let Some(pk) = tiny_key() else { return };
-        let circuit = CpuCircuit::new(pk).unwrap();
+        let circuit = CpuCircuit::<Bn254>::new(pk).unwrap();
         let mut rng = ark_std::test_rng();
         for value in [Fr::zero(), Fr::one(), -Fr::one(), Fr::rand(&mut rng)] {
             let witness = vec![value; circuit.n_vars()];
@@ -1589,8 +1581,8 @@ mod tests {
         let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
             return;
         };
-        let variable = CpuCircuit::new(pk).unwrap();
-        let mut constant = CpuCircuit::new(pk2).unwrap();
+        let variable = CpuCircuit::<Bn254>::new(pk).unwrap();
+        let mut constant = CpuCircuit::<Bn254>::new(pk2).unwrap();
         constant.work = Work::Constant;
         let n = variable.n_vars();
         let mut rng = ark_std::test_rng();
@@ -1639,8 +1631,9 @@ mod tests {
             resources::skip("shifted_bases_give_the_same_msms: missing js_2x2_d32");
             return;
         }
-        let load =
-            || CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap());
+        let load = || {
+            CpuCircuit::<Bn254>::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
+        };
         let witness =
             snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&dir.join("circuit.wtns"))
                 .unwrap()
@@ -1675,8 +1668,8 @@ mod tests {
         let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
             return;
         };
-        let mut plain = CpuCircuit::new(pk).unwrap();
-        let mut grouped = CpuCircuit::new(pk2).unwrap();
+        let mut plain = CpuCircuit::<Bn254>::new(pk).unwrap();
+        let mut grouped = CpuCircuit::<Bn254>::new(pk2).unwrap();
         (plain.group, grouped.group) = (Some(false), Some(true));
         let n = plain.n_vars();
         let mut rng = ark_std::test_rng();
@@ -1721,8 +1714,9 @@ mod tests {
             resources::skip("a_real_witness_groups_and_proves_the_same: missing js_2x2_d32");
             return;
         }
-        let load =
-            || CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap());
+        let load = || {
+            CpuCircuit::<Bn254>::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
+        };
         let witness =
             snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&dir.join("circuit.wtns"))
                 .unwrap()
@@ -1776,7 +1770,10 @@ mod tests {
                 .unwrap();
             let mut t = StageTimings::default();
             let want = crate::prove::prove_trace(ark.as_ref(), &witness, &mut t).unwrap();
-            for backend in [CpuBackend::new(), CpuBackend::constant_work()] {
+            for backend in [
+                CpuBackend::<Bn254>::new(),
+                CpuBackend::<Bn254>::constant_work(),
+            ] {
                 let fast = backend.prepare(load()).unwrap();
                 let got = crate::prove::prove_trace(fast.as_ref(), &witness, &mut t).unwrap();
                 assert_eq!(
@@ -1822,7 +1819,8 @@ mod tests {
             return;
         }
         let mut circuit =
-            CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap()).unwrap();
+            CpuCircuit::<Bn254>::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
+                .unwrap();
         let built = |p: &Packed| {
             [
                 p.hl.is_some(),

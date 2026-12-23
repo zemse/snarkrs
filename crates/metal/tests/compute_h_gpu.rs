@@ -51,7 +51,7 @@ fn artifacts() -> Vec<(String, PathBuf)> {
 
 /// The GPU's H, unpacked. `h_std` is validated as a canonical residue on the way out,
 /// so a broken `fr_from_mont` cannot hide behind a silent reduction.
-fn read_back(h: &HPoly) -> Vec<Fr> {
+fn read_back(h: &HPoly<Bn254>) -> Vec<Fr> {
     h.device_handle::<HHandle>(TAG)
         .expect("compute_h returned something other than a metal device handle")
         .to_host()
@@ -87,7 +87,7 @@ fn gpu_compute_h_matches_the_cpu_backend() {
         let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
 
         // The CPU oracle, on the same witness.
-        let cpu = CpuBackend::new().prepare(pk).unwrap();
+        let cpu = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
         let mut tc = StageTimings::default();
         let want = cpu.compute_h(&w, &mut tc).unwrap();
         let want = want.to_host().unwrap().to_vec();
@@ -196,7 +196,7 @@ fn gpu_compute_h_timing() {
         let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
         let res = stages.prepare(&pk).unwrap();
         let cpu_pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
-        let cpu = CpuBackend::new().prepare(cpu_pk).unwrap();
+        let cpu = CpuBackend::<Bn254>::new().prepare(cpu_pk).unwrap();
 
         // The two loops are separate, not interleaved. Interleaving looks fairer and is
         // not: the CPU backend saturates all twelve cores with rayon, and a GPU rep that

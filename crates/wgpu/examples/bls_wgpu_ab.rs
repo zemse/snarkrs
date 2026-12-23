@@ -1,4 +1,4 @@
-//! Interleaved warm A/B: the BLS12-381 wgpu prover against `BlsCpuBackend` on one BLS
+//! Interleaved warm A/B: the BLS12-381 wgpu prover against `CpuBackend<Bls12_381>` on one BLS
 //! artifact, and BN254's wgpu prover on the BN254 artifact of the same name, for the
 //! BLS/BN254 ratio.
 //!
@@ -7,11 +7,12 @@
 //! for the wgpu prover under constant work.
 //! Prints per row the median of means, p25 and min of the warm `h_and_msms` + assembly.
 
+use snarkrs_field::bls12_381::Bls12_381;
 use std::path::Path;
 use std::time::Instant;
 
 use ark_std::rand::{rngs::StdRng, SeedableRng};
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{prove, Backend, StageTimings};
 use snarkrs_wgpu::bls12_381::BlsWgpuProver;
 
@@ -68,7 +69,11 @@ fn main() {
         t.elapsed().as_secs_f64() * 1e3,
         if gpu.g2_on_device() { "device" } else { "CPU" }
     );
-    let cpu = (env("CPU", 1) == 1).then(|| BlsCpuBackend::new().prepare(load_bls().0).unwrap());
+    let cpu = (env("CPU", 1) == 1).then(|| {
+        CpuBackend::<Bls12_381>::new()
+            .prepare(load_bls().0)
+            .unwrap()
+    });
     let bn254 = (env("BN", 1) == 1 && bn.join("circuit.zkey").is_file()).then(|| {
         let pk = snarkrs_formats::ProvingKey::<snarkrs_field::Bn254>::load_unchecked(
             &bn.join("circuit.zkey"),

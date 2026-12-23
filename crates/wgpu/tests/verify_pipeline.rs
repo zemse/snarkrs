@@ -446,8 +446,10 @@ fn one_circuit_proves_concurrently_on_a_real_key() {
         "the six witnesses are not distinct"
     );
 
-    let cpu = CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey"))
-        .expect("cpu circuit");
+    let cpu = CpuCircuit::<Bn254>::new(
+        ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey"),
+    )
+    .expect("cpu circuit");
     let want: Vec<Vec<u32>> = ws
         .iter()
         .map(
@@ -522,9 +524,10 @@ fn h_is_a_times_b_minus_c_against_the_three_buffers_the_kernel_was_bound_to() {
             bytemuck::cast_slice::<u8, u32>(&raw).to_vec()
         };
         let (a, bv, h_std) = (read(ba), read(bb), read(bc));
-        let cpu =
-            CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey"))
-                .expect("cpu circuit");
+        let cpu = CpuCircuit::<Bn254>::new(
+            ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey"),
+        )
+        .expect("cpu circuit");
         // C is A*B on the domain, as stage 0 forms it.
         let mut c_host: Vec<Fr> = cpu
             .gather(Matrix::A, &w)

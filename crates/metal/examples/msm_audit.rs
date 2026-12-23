@@ -182,7 +182,7 @@ mod audit {
             plan("B_g1", &pk.b_g1_query, &witness, 0, false);
             plan("L_g1", &pk.l_query, &witness, pk.n_public + 1, false);
             let h_bases = pk.h_query.clone();
-            let cpu = CpuBackend::new().prepare(pk).unwrap();
+            let cpu = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
             let h = cpu
                 .compute_h(&witness, &mut StageTimings::default())
                 .unwrap();

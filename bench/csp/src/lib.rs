@@ -373,7 +373,9 @@ pub fn load_prepared_vetted(
 pub fn make_backend(kind: Backend) -> anyhow::Result<Box<dyn snarkrs_groth16::Backend>> {
     match kind {
         Backend::Auto => anyhow::bail!("`auto` is resolved per circuit before a backend is made"),
-        Backend::Cpu => Ok(Box::new(snarkrs_groth16::cpu::CpuBackend::new())),
+        Backend::Cpu => Ok(Box::new(snarkrs_groth16::cpu::CpuBackend::<
+            snarkrs_field::Bn254,
+        >::new())),
         #[cfg(feature = "metal")]
         Backend::Metal => Ok(Box::new(snarkrs_metal::MetalBackend::new()?)),
         #[cfg(not(feature = "metal"))]

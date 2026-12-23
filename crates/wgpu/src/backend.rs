@@ -60,7 +60,7 @@ use std::sync::{
 // `std::time` on native, so no number on this machine changes.
 use web_time::Instant;
 
-use snarkrs_field::{AffineRepr, Fr, One, Zero};
+use snarkrs_field::{AffineRepr, Bn254, Fr, One, Zero};
 use snarkrs_formats::{Coefficients, ProvingKey};
 use snarkrs_groth16::{malloc::release, HPoly, MsmOutputs, ProveError, StageTimings};
 
@@ -634,7 +634,7 @@ impl WgpuCircuit {
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<HPoly, ProveError> {
+    ) -> Result<HPoly<Bn254>, ProveError> {
         self.stages.compute_h(&self.device, witness, t).await
     }
 
@@ -768,7 +768,7 @@ impl PreparedCircuit for WgpuCircuit {
         &self.pk
     }
 
-    fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly, ProveError> {
+    fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly<Bn254>, ProveError> {
         let _gpu = self.device.exclusive();
         retry_aborted("stages 0 to 4", t, |t| {
             pollster::block_on(self.compute_h_async(witness, t))
@@ -778,9 +778,9 @@ impl PreparedCircuit for WgpuCircuit {
     fn msms(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         // The guard first, then the clock, and the order is the whole point. The reason is
         // the long comment in `msms_async`, which is where the clock starts.
         // No `retry_aborted` here: the batch retries each of its own submissions, which is
@@ -789,7 +789,7 @@ impl PreparedCircuit for WgpuCircuit {
         pollster::block_on(self.msms_async(witness, h, t))
     }
 
-    fn h_to_host(&self, h: &HPoly) -> Option<Vec<Fr>> {
+    fn h_to_host(&self, h: &HPoly<Bn254>) -> Option<Vec<Fr>> {
         let _gpu = self.device.exclusive();
         pollster::block_on(self.h_to_host_async(h))
     }
@@ -807,7 +807,11 @@ impl PreparedCircuit for WgpuCircuit {
     /// threads. Both parts are exact, so the proof is the same bit for bit whatever the
     /// split (`cpu_and_wgpu_proofs_are_bit_identical_at_pinned_blinders`,
     /// `a_share_of_b_in_g2_on_the_device_gives_the_same_proof`).
-    fn h_and_msms(&self, witness: &[Fr], t: &mut StageTimings) -> Result<MsmOutputs, ProveError> {
+    fn h_and_msms(
+        &self,
+        witness: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         let Some(split) = &self.cpu_g2 else {
             let h = self.compute_h(witness, t)?;
             return self.msms(witness, &h, t);
@@ -1081,9 +1085,9 @@ impl WgpuCircuit {
     pub async fn msms_async(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.msms_async_with(witness, h, self.work, t).await
     }
 
@@ -1096,10 +1100,10 @@ impl WgpuCircuit {
     pub async fn msms_async_with(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         work: Work,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.msms_on_device(witness, h, work, G2Job::Whole, t).await
     }
 
@@ -1108,11 +1112,11 @@ impl WgpuCircuit {
     async fn msms_on_device(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         work: Work,
         g2: G2Job,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.check_witness(witness)?;
         if h.len() != self.pk.domain_size {
             return Err(bad(format!(
@@ -1402,7 +1406,7 @@ impl WgpuCircuit {
     /// `None` only for another backend's device handle, rather than a guess at how to read
     /// somebody else's pointer. A host `HPoly` is copied straight out: [`Self::msms_async`]
     /// accepts one, so it reaches here whenever stages 0 to 4 ran elsewhere.
-    pub async fn h_to_host_async(&self, h: &HPoly) -> Option<Vec<Fr>> {
+    pub async fn h_to_host_async(&self, h: &HPoly<Bn254>) -> Option<Vec<Fr>> {
         match h.require_handle::<WgpuHandle>(crate::stages::TAG) {
             Ok(Some(handle)) => handle.to_host(&self.device).await.ok(),
             Ok(None) => h.to_host().map(<[Fr]>::to_vec),
@@ -1424,7 +1428,7 @@ impl WgpuCircuit {
     pub async fn msm_probe_async(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         which: &str,
     ) -> Result<u64, ProveError> {
         self.check_witness(witness)?;
@@ -1543,7 +1547,6 @@ const _: () = {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use snarkrs_field::Bn254;
     use snarkrs_formats::Matrix;
 
     /// The steering moves towards whichever of the two finished last, by a bounded step,

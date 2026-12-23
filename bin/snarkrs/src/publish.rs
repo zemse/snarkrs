@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use snarkrs_field::{Curve, PrimeField};
-use snarkrs_groth16::ProofOf;
+use snarkrs_groth16::Proof;
 
 use crate::json::{self, FileError};
 
@@ -84,7 +84,7 @@ pub fn publish_private_with(
 /// `proof.json` and `public.json` as one set: neither is replaced unless both are written.
 pub fn publish_proof<C: Curve>(
     proof_out: &Path,
-    proof: &ProofOf<C>,
+    proof: &Proof<C>,
     public_out: &Path,
     public: &[impl PrimeField],
 ) -> anyhow::Result<()> {
@@ -177,7 +177,7 @@ mod tests {
         let dir = dir("proof");
         let (proof_out, public_out) = (dir.join("proof.json"), dir.join("public.json"));
         use snarkrs_field::{AffineRepr, Fr, G1Affine, G2Affine};
-        let proof = snarkrs_groth16::Proof {
+        let proof = snarkrs_groth16::Proof::<snarkrs_field::Bn254> {
             a: G1Affine::generator(),
             b: G2Affine::generator(),
             c: G1Affine::generator(),

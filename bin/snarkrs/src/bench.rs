@@ -38,7 +38,7 @@ use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId, ADX_BMI2};
 use snarkrs_formats::{probe, wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::{
-    prove::prove_unchecked, verify::verify, Backend, MsmSplit, ProofOf, StageTimings,
+    prove::prove_unchecked, verify::verify, Backend, MsmSplit, Proof, StageTimings,
 };
 
 use crate::artifacts::{self, Variant};
@@ -281,7 +281,7 @@ fn public_of<F: Copy>(witness: &[F], n_public: usize) -> Result<Vec<F>> {
 fn foreign_verify<C: CliCurve>(
     args: &Args,
     v: &Variant,
-    proof: &ProofOf<C>,
+    proof: &Proof<C>,
     public: &[C::ScalarField],
     mode: &str,
 ) -> Result<()> {

@@ -133,7 +133,7 @@ mod tests {
     /// which is not a curve point and would fail the reader's own check.
     #[test]
     fn identity_round_trips() {
-        let p = Proof {
+        let p = Proof::<Bn254> {
             a: G1Affine::identity(),
             b: G2Affine::identity(),
             c: G1Affine::identity(),

@@ -21,7 +21,7 @@ use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
 use snarkrs_gnark_convert::to_zkey::write_zkey;
 use snarkrs_gnark_convert::{gnark_rows, zkey_rows, RowMap};
 use snarkrs_gnark_solver::GnarkR1cs;
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::json::{proof_from_str, proof_to_string, public_from_str, public_to_string};
 use snarkrs_groth16::verify::verify;
 use snarkrs_groth16::{Backend, StageTimings};
@@ -162,7 +162,7 @@ fn the_bls_toy_zkey_proves_against_gnarks_own_vk() {
     let [gaw, gbw] = gnark_rows(&key, &w).unwrap();
     assert!(gaw[..nc] == *witness.aw() && gbw[..nc] == *witness.bw());
 
-    let circuit = BlsCpuBackend::new().prepare(key).unwrap();
+    let circuit = CpuBackend::<Bls12_381>::new().prepare(key).unwrap();
     let mut rng = StdRng::seed_from_u64(11);
     let proof =
         snarkrs_groth16::prove::prove(&*circuit, &w, &mut rng, &mut StageTimings::default())
@@ -250,7 +250,7 @@ fn bls_circom_zkeys_prove_on_the_gnark_path() {
 
         let vk = Vk::read(&vk_bin).unwrap();
         let key = Pk::read_dump(&dump).unwrap().into_proving_key(&vk).unwrap();
-        let circuit = BlsCpuBackend::new().prepare(key).unwrap();
+        let circuit = CpuBackend::<Bls12_381>::new().prepare(key).unwrap();
         let witness = GnarkWitness::<Bls12_381>::from_parts(&w, &aw, &bw).unwrap();
         let mut rng = StdRng::seed_from_u64(5);
         let proof =

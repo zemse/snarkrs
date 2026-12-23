@@ -33,7 +33,7 @@ mod trace {
     use snarkrs_field::bls12_381::{Bls12_381, Fr};
     use snarkrs_field::{BigInteger, One, PrimeField, Zero};
     use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey, VerifyingKey};
-    use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+    use snarkrs_groth16::cpu::CpuBackend;
     use snarkrs_groth16::{prove, verify, Backend, PreparedCircuit, StageTimings};
     use snarkrs_metal::bls12_381::msm::Plan;
     use snarkrs_metal::bls12_381::BlsMetalBackend;
@@ -617,7 +617,7 @@ mod trace {
                 .unwrap()
                 .0;
             // H from the CPU backend: the scalars the device's H plan sorts.
-            let circuit = BlsCpuBackend::new().prepare(pk()).unwrap();
+            let circuit = CpuBackend::<Bls12_381>::new().prepare(pk()).unwrap();
             let mut t = StageTimings::default();
             let h = circuit
                 .compute_h(&w, &mut t)

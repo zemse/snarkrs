@@ -1,4 +1,4 @@
-//! The tuned BLS12-381 CPU backend: [`crate::cpu::CpuCircuitOf`] on
+//! The tuned BLS12-381 CPU backend: [`crate::cpu::CpuCircuit`] on
 //! `snarkrs_field::bls12_381`'s raw layer, `snarkrs_ntt::bls12_381`'s coset transform and
 //! `snarkrs_msm::bls12_381`'s Pippenger.
 //!
@@ -16,8 +16,8 @@
 //! Pippenger (both are then meaningless). [`check_key`] runs the batched subgroup check on
 //! every query section.
 //!
-//! [`BlsCpuBackend::constant_work`] makes stage 0 and the MSMs follow the key and not the
-//! witness, as BN254's `CpuBackend::constant_work`: every nonzero of A and B is multiplied
+//! On BLS12-381 [`CpuBackend::constant_work`](crate::cpu::CpuBackend::constant_work) makes stage 0 and the MSMs follow the key and
+//! not the witness, as it does on BN254: every nonzero of A and B is multiplied
 //! by its witness value, and every MSM runs under `snarkrs_msm::bls12_381::Work::Constant`.
 //!
 //! Otherwise the witness MSMs, A, B in both groups and L, run grouped by witness value
@@ -27,8 +27,8 @@
 use ark_ec::short_weierstrass::Projective;
 
 use crate::cpu::strategy::{CosetTransform, Strategy};
-use crate::cpu::{pick, spare_after, CpuBackendOf, CpuCircuitOf, CpuCurve, MemPolicy};
-use crate::{MsmOutputsOf, ProveError, StageTimings};
+use crate::cpu::{pick, spare_after, CpuCircuit, CpuCurve, MemPolicy};
+use crate::{MsmOutputs, ProveError, StageTimings};
 use snarkrs_field::bls12_381::raw::RawFr;
 use snarkrs_field::bls12_381::subgroup::{check_g1, check_g2, SubgroupError};
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
@@ -40,9 +40,6 @@ use snarkrs_msm::bls12_381::{
 };
 use snarkrs_ntt::bls12_381::CosetNtt;
 use web_time::Instant;
-
-/// [`CpuBackendOf`] on BLS12-381.
-pub type BlsCpuBackend = CpuBackendOf<Bls12_381>;
 
 impl CpuCurve for Bls12_381 {}
 
@@ -137,7 +134,7 @@ pub(crate) struct BlsBases {
     /// Pippenger over both: one set of bucket reductions instead of two.
     hl: G1Bases,
     /// The H query shifted for every window of a fixed-base MSM, if
-    /// [`BlsCpuBackend::with_shifted_bases`] or `G16_BLS_MSM_SHIFTED` asked and it fit. H
+    /// [`CpuBackend::with_shifted_bases`](crate::cpu::CpuBackend::with_shifted_bases) or `G16_BLS_MSM_SHIFTED` asked and it fit. H
     /// then runs alone through it, under either `Work`, and L as a witness MSM.
     h_shifted: Option<ShiftedG1>,
 }
@@ -241,21 +238,21 @@ impl Strategy for Bls12_381 {
         ))
     }
 
-    fn precompute(c: &mut CpuCircuitOf<Bls12_381>, policy: MemPolicy) {
+    fn precompute(c: &mut CpuCircuit<Bls12_381>, policy: MemPolicy) {
         c.bases.h_shifted = c.shifted_h(policy);
     }
 
-    fn plan(c: &CpuCircuitOf<Bls12_381>) -> &CosetNtt {
+    fn plan(c: &CpuCircuit<Bls12_381>) -> &CosetNtt {
         &c.ntt
     }
 
     /// The transform's coefficient table carries the `-1/2`.
-    fn gnark_coefficients(c: &CpuCircuitOf<Bls12_381>, h: &mut [Fr]) {
+    fn gnark_coefficients(c: &CpuCircuit<Bls12_381>, h: &mut [Fr]) {
         c.ntt.coset_to_coefficients(h);
     }
 
     /// Not on the IFMA fill's rows.
-    fn groupable(c: &CpuCircuitOf<Bls12_381>) -> bool {
+    fn groupable(c: &CpuCircuit<Bls12_381>) -> bool {
         c.bases.a.raw()
     }
 
@@ -264,16 +261,16 @@ impl Strategy for Bls12_381 {
     }
 
     /// Always: the owned MSMs decide per proof whether L goes in behind H.
-    fn merge_room(c: &CpuCircuitOf<Bls12_381>, _: bool) -> Option<usize> {
+    fn merge_room(c: &CpuCircuit<Bls12_381>, _: bool) -> Option<usize> {
         Some(c.bases.hl.len() - c.h_len)
     }
 
     fn msms(
-        c: &CpuCircuitOf<Bls12_381>,
+        c: &CpuCircuit<Bls12_381>,
         witness: &[Fr],
         h: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         if h.len() != c.h_len {
             return Err(bad(format!(
                 "h has {} entries, domain size is {}",
@@ -309,7 +306,7 @@ impl Strategy for Bls12_381 {
             },
         );
         t.msm_us += start.elapsed().as_micros() as u64;
-        Ok(MsmOutputsOf {
+        Ok(MsmOutputs {
             a_g1,
             b_g2,
             b_g1,
@@ -319,18 +316,18 @@ impl Strategy for Bls12_381 {
     }
 
     fn msms_owned(
-        c: &CpuCircuitOf<Bls12_381>,
+        c: &CpuCircuit<Bls12_381>,
         witness: &[Fr],
         h: &mut Vec<Fr>,
         _: bool,
         _: bool,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         c.merged_msms(witness, h, t)
     }
 }
 
-impl CpuCircuitOf<Bls12_381> {
+impl CpuCircuit<Bls12_381> {
     /// The H query's shifted table under `policy`: none for off, on the IFMA fill's rows,
     /// under [`SHIFTED_MIN`] bases, or when it does not fit; under `auto`, what
     /// [`spare_after`] leaves once a proof's working set is counted out (as
@@ -395,7 +392,7 @@ impl CpuCircuitOf<Bls12_381> {
         witness: &[Fr],
         h: &mut Vec<Fr>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         if h.len() != self.h_len {
             return Err(bad(format!(
                 "h has {} entries, the H query {}",
@@ -410,7 +407,7 @@ impl CpuCircuitOf<Bls12_381> {
         let merged = groups.is_none() && b.h_shifted.is_none();
         if merged {
             // Into the room left for it, so no reallocation leaves an unscrubbed copy of H
-            // behind; the caller's `HPolyOf` scrubs the whole buffer when it drops.
+            // behind; the caller's `HPoly` scrubs the whole buffer when it drops.
             let n_priv = b.hl.len() - self.h_len;
             debug_assert!(h.capacity() >= h.len() + n_priv);
             h.extend_from_slice(&witness[n_pub..]);
@@ -441,7 +438,7 @@ impl CpuCircuitOf<Bls12_381> {
             Some(l) => (l, hl_g1),
             None => (hl_g1, G1Projective::default()),
         };
-        Ok(MsmOutputsOf {
+        Ok(MsmOutputs {
             a_g1,
             b_g2,
             b_g1,
@@ -494,8 +491,8 @@ mod tests {
         let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
             return;
         };
-        let variable = CpuCircuitOf::<Bls12_381>::new(pk).unwrap();
-        let mut constant = CpuCircuitOf::<Bls12_381>::new(pk2).unwrap();
+        let variable = CpuCircuit::<Bls12_381>::new(pk).unwrap();
+        let mut constant = CpuCircuit::<Bls12_381>::new(pk2).unwrap();
         constant.work = Work::Constant;
         let n = variable.pk.n_vars;
         let mut rng = ark_std::test_rng();
@@ -565,8 +562,8 @@ mod tests {
         let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
             return;
         };
-        let mut plain = CpuCircuitOf::<Bls12_381>::new(pk).unwrap();
-        let mut grouped = CpuCircuitOf::<Bls12_381>::new(pk2).unwrap();
+        let mut plain = CpuCircuit::<Bls12_381>::new(pk).unwrap();
+        let mut grouped = CpuCircuit::<Bls12_381>::new(pk2).unwrap();
         (plain.group, grouped.group) = (Some(false), Some(true));
         let n = plain.pk.n_vars;
         let mut rng = ark_std::test_rng();
@@ -604,12 +601,12 @@ mod tests {
         let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
             return;
         };
-        let mut bare = CpuCircuitOf::<Bls12_381>::new(pk).unwrap();
+        let mut bare = CpuCircuit::<Bls12_381>::new(pk).unwrap();
         bare.bases.a = G1Bases::from_parts_with(&[&pk2.a_query], false);
         bare.bases.b_g1 = G1Bases::from_parts_with(&[&pk2.b_g1_query], false);
         bare.bases.b_g2 = G2Bases::from_parts_with(&[&pk2.b_g2_query], false);
         bare.bases.hl = G1Bases::from_parts_with(&[&pk2.h_query, &pk2.l_query], false);
-        let mut stored = CpuCircuitOf::<Bls12_381>::new(pk2).unwrap();
+        let mut stored = CpuCircuit::<Bls12_381>::new(pk2).unwrap();
         let n = bare.pk.n_vars;
         let mut rng = ark_std::test_rng();
         let mut w: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
@@ -632,8 +629,8 @@ mod tests {
         let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
             return;
         };
-        let mut plain = CpuCircuitOf::<Bls12_381>::new(pk).unwrap();
-        let mut shifted = CpuCircuitOf::<Bls12_381>::new(pk2).unwrap();
+        let mut plain = CpuCircuit::<Bls12_381>::new(pk).unwrap();
+        let mut shifted = CpuCircuit::<Bls12_381>::new(pk2).unwrap();
         assert!(shifted.shifted_h(MemPolicy::Off).is_none());
         assert!(shifted.shifted_h(MemPolicy::Limit(0)).is_none());
         assert!(shifted.h_len < SHIFTED_MIN);

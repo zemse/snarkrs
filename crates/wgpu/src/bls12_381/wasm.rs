@@ -332,8 +332,8 @@ async fn msms(
     t: &mut StageTimings,
 ) -> Result<
     (
-        snarkrs_groth16::HPolyOf<Bls12_381>,
-        snarkrs_groth16::MsmOutputsOf<Bls12_381>,
+        snarkrs_groth16::HPoly<Bls12_381>,
+        snarkrs_groth16::MsmOutputs<Bls12_381>,
     ),
     ProveError,
 > {

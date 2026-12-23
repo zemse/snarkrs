@@ -172,7 +172,7 @@ fn dump_h_and_points() {
     let metal = MetalBackend::new().unwrap();
     for (name, dir) in artifacts() {
         let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
-        let cpu = CpuBackend::new()
+        let cpu = CpuBackend::<Bn254>::new()
             .prepare(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
             .unwrap();
         let gpu = metal

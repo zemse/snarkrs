@@ -6,7 +6,7 @@
 //! prover has no filesystem and needs the encoding without these.
 
 use snarkrs_field::{Curve, PrimeField};
-use snarkrs_groth16::ProofOf;
+use snarkrs_groth16::Proof;
 use std::path::{Path, PathBuf};
 
 use snarkrs_formats::Strictness;
@@ -52,7 +52,7 @@ fn publish(path: &Path, text: String) -> std::io::Result<()> {
 
 /// `proof.json` at `path`; `curve` is the name snarkjs writes for `C`. A failed write leaves
 /// the old file as it was.
-pub fn write_proof<C: Curve>(path: &Path, p: &ProofOf<C>) -> Result<(), FileError> {
+pub fn write_proof<C: Curve>(path: &Path, p: &Proof<C>) -> Result<(), FileError> {
     publish(path, proof_to_string(p)).map_err(io("writing proof to", path))
 }
 
@@ -62,7 +62,7 @@ pub fn write_public<F: PrimeField>(path: &Path, public: &[F]) -> Result<(), File
 }
 
 /// `proof.json` at `path`, on curve `C`. A `curve` tag that names another curve is refused.
-pub fn read_proof<C: Curve>(path: &Path) -> Result<ProofOf<C>, FileError> {
+pub fn read_proof<C: Curve>(path: &Path) -> Result<Proof<C>, FileError> {
     read_proof_with(path, Strictness::Compatible)
 }
 
@@ -71,7 +71,7 @@ pub fn read_proof<C: Curve>(path: &Path) -> Result<ProofOf<C>, FileError> {
 pub fn read_proof_with<C: Curve>(
     path: &Path,
     strictness: Strictness,
-) -> Result<ProofOf<C>, FileError> {
+) -> Result<Proof<C>, FileError> {
     let text = std::fs::read_to_string(path).map_err(io("reading proof from", path))?;
     proof_from_str_with(&text, strictness).map_err(parse(path))
 }

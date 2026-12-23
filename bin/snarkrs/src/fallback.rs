@@ -23,7 +23,7 @@
 
 use anyhow::{ensure, Result};
 use snarkrs_groth16::{
-    prove::prove, FaultKind, Groth16Curve, PreparedCircuit, ProofOf, ProveError, StageTimings,
+    prove::prove, FaultKind, Groth16Curve, PreparedCircuit, Proof, ProveError, StageTimings,
 };
 
 /// The CPU backends' names: there is nowhere further to fall back from one.
@@ -44,7 +44,7 @@ pub enum Cause {
 }
 
 impl Cause {
-    fn of<C: Groth16Curve>(attempt: &Result<ProofOf<C>, ProveError>) -> Option<Self> {
+    fn of<C: Groth16Curve>(attempt: &Result<Proof<C>, ProveError>) -> Option<Self> {
         match attempt {
             Err(ProveError::SelfVerify(_)) => Some(Self::SelfVerify),
             Err(e) if e.is_device_fault() => Some(Self::Device(e.to_string())),
@@ -93,7 +93,7 @@ pub fn prove_with_fallback<
     timings: &mut StageTimings,
     cpu: impl FnOnce() -> Result<Box<dyn PreparedCircuit<C>>>,
     report: &mut dyn FnMut(Fallback),
-) -> Result<ProofOf<C>> {
+) -> Result<Proof<C>> {
     let backend = circuit.backend_name();
     let attempt = prove(circuit, witness, rng, timings);
     let cause = match Cause::of(&attempt) {
@@ -216,15 +216,15 @@ mod tests {
         fn key(&self) -> &ProvingKey {
             self.metadata.as_ref().unwrap_or_else(|| self.inner.key())
         }
-        fn compute_h(&self, w: &[Fr], t: &mut StageTimings) -> Result<HPoly, ProveError> {
+        fn compute_h(&self, w: &[Fr], t: &mut StageTimings) -> Result<HPoly<Bn254>, ProveError> {
             self.inner.compute_h(w, t)
         }
         fn msms(
             &self,
             w: &[Fr],
-            h: &HPoly,
+            h: &HPoly<Bn254>,
             t: &mut StageTimings,
-        ) -> Result<MsmOutputs, ProveError> {
+        ) -> Result<MsmOutputs<Bn254>, ProveError> {
             let mut m = self.inner.msms(w, h, t)?;
             let left = self.faults.load(Ordering::SeqCst);
             if left == 0 {
@@ -286,7 +286,7 @@ mod tests {
 
     fn cpu(dir: &Path) -> Box<dyn PreparedCircuit> {
         let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
-        CpuBackend::new().prepare(pk).unwrap()
+        CpuBackend::<Bn254>::new().prepare(pk).unwrap()
     }
 
     /// The outcome, the steps reported, and whether the CPU circuit was built.

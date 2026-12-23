@@ -6,7 +6,7 @@
 use web_time::Instant;
 
 use crate::ct::{invert_norms, mul_sum, Pt};
-use crate::{Groth16Curve, MsmOutputsOf, PreparedCircuit, ProofOf, ProveError, StageTimings};
+use crate::{Groth16Curve, MsmOutputs, PreparedCircuit, Proof, ProveError, StageTimings};
 use snarkrs_field::*;
 use snarkrs_formats::{Blinding, ProvingKey};
 
@@ -37,7 +37,7 @@ pub fn prove<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoR
     witness: &[C::ScalarField],
     rng: &mut R,
     timings: &mut StageTimings,
-) -> Result<ProofOf<C>, ProveError> {
+) -> Result<Proof<C>, ProveError> {
     prove_with(circuit, witness, rng, timings, Blinding::Require)
 }
 
@@ -51,7 +51,7 @@ pub fn prove_with<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::Cr
     rng: &mut R,
     timings: &mut StageTimings,
     blinding: Blinding,
-) -> Result<ProofOf<C>, ProveError> {
+) -> Result<Proof<C>, ProveError> {
     let proof = prove_unchecked(circuit, witness, rng, timings)?;
     self_verify(circuit, witness, proof, timings, blinding)
 }
@@ -61,10 +61,10 @@ pub fn prove_with<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::Cr
 fn self_verify<C: Groth16Curve>(
     circuit: &dyn PreparedCircuit<C>,
     witness: &[C::ScalarField],
-    proof: ProofOf<C>,
+    proof: Proof<C>,
     timings: &mut StageTimings,
     blinding: Blinding,
-) -> Result<ProofOf<C>, ProveError> {
+) -> Result<Proof<C>, ProveError> {
     let public = &witness[1..=circuit.n_public()];
     let start = Instant::now();
     let checked = crate::verify::verify_cached_with(&circuit.key().vk, public, &proof, blinding);
@@ -88,7 +88,7 @@ pub fn prove_from_rows<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::ran
     b_rows: &[C::ScalarField],
     rng: &mut R,
     timings: &mut StageTimings,
-) -> Result<ProofOf<C>, ProveError> {
+) -> Result<Proof<C>, ProveError> {
     let mut b = Blinders::default();
     sample_blinders(rng, &mut b)?;
     let proof = blinded_with(circuit, witness, &b, timings, |t| {
@@ -106,7 +106,7 @@ pub fn prove_unchecked<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::ran
     witness: &[C::ScalarField],
     rng: &mut R,
     timings: &mut StageTimings,
-) -> Result<ProofOf<C>, ProveError> {
+) -> Result<Proof<C>, ProveError> {
     let mut b = Blinders::default();
     sample_blinders(rng, &mut b)?;
     prove_blinded(circuit, witness, &b, timings)
@@ -184,7 +184,7 @@ pub fn prove_with_blinders<C: Groth16Curve>(
     r: C::ScalarField,
     s: C::ScalarField,
     timings: &mut StageTimings,
-) -> Result<ProofOf<C>, ProveError> {
+) -> Result<Proof<C>, ProveError> {
     prove_blinded(circuit, witness, &Blinders { r, s }, timings)
 }
 
@@ -194,7 +194,7 @@ fn prove_blinded<C: Groth16Curve>(
     witness: &[C::ScalarField],
     b: &Blinders<C::ScalarField>,
     timings: &mut StageTimings,
-) -> Result<ProofOf<C>, ProveError> {
+) -> Result<Proof<C>, ProveError> {
     blinded_with(circuit, witness, b, timings, |t| {
         circuit.h_and_msms(witness, t)
     })
@@ -207,8 +207,8 @@ fn blinded_with<C: Groth16Curve>(
     witness: &[C::ScalarField],
     b: &Blinders<C::ScalarField>,
     timings: &mut StageTimings,
-    stages: impl FnOnce(&mut StageTimings) -> Result<MsmOutputsOf<C>, ProveError>,
-) -> Result<ProofOf<C>, ProveError> {
+    stages: impl FnOnce(&mut StageTimings) -> Result<MsmOutputs<C>, ProveError>,
+) -> Result<Proof<C>, ProveError> {
     refuse_if_unoptimized()?;
     check_witness_shape(circuit, witness)?;
     // One call for stages 0-9 rather than `compute_h` then `msms`: only stage 9 needs
@@ -374,10 +374,10 @@ impl<C: Groth16Curve> Drop for BlinderTerms<'_, C> {
 /// the raw MSM.
 pub fn assemble<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
     pk: &ProvingKey<C>,
-    m: &MsmOutputsOf<C>,
+    m: &MsmOutputs<C>,
     rng: &mut R,
     timings: &mut StageTimings,
-) -> Result<ProofOf<C>, ProveError> {
+) -> Result<Proof<C>, ProveError> {
     let mut b = Blinders::default();
     sample_blinders(rng, &mut b)?;
     Ok(assemble_with(pk, m, &b, timings))
@@ -387,19 +387,19 @@ pub fn assemble<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::Cryp
 /// nobody may publish, for the reasons [`prove_trace`] gives.
 pub fn assemble_trace<C: Groth16Curve>(
     pk: &ProvingKey<C>,
-    m: &MsmOutputsOf<C>,
+    m: &MsmOutputs<C>,
     timings: &mut StageTimings,
-) -> ProofOf<C> {
+) -> Proof<C> {
     let (r, s) = crate::trace::blinders_of();
     assemble_with(pk, m, &Blinders { r, s }, timings)
 }
 
 fn assemble_with<C: Groth16Curve>(
     pk: &ProvingKey<C>,
-    m: &MsmOutputsOf<C>,
+    m: &MsmOutputs<C>,
     b: &Blinders<C::ScalarField>,
     timings: &mut StageTimings,
-) -> ProofOf<C> {
+) -> Proof<C> {
     let start = Instant::now();
     let terms = BlinderTerms::new(pk, b);
     timings.assemble_us += start.elapsed().as_micros() as u64;
@@ -411,10 +411,10 @@ fn assemble_with<C: Groth16Curve>(
 /// what is combined.
 fn assemble_from_terms<C: Groth16Curve>(
     pk: &ProvingKey<C>,
-    m: &MsmOutputsOf<C>,
+    m: &MsmOutputs<C>,
     terms: &BlinderTerms<'_, C>,
     timings: &mut StageTimings,
-) -> ProofOf<C> {
+) -> Proof<C> {
     let start = Instant::now();
 
     // Stage 11, snarkjs' (groth16_prove.js) with C rearranged. A = alpha + sum(a_i w_i)
@@ -453,7 +453,7 @@ fn assemble_from_terms<C: Groth16Curve>(
     });
     timings.assemble_us += start.elapsed().as_micros() as u64;
 
-    ProofOf { a, b, c }
+    Proof { a, b, c }
 }
 
 #[cfg(test)]
@@ -565,7 +565,7 @@ mod tests {
     fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit>, Witness<Bn254>) {
         let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap();
-        let circuit = CpuBackend::new().prepare(pk).unwrap();
+        let circuit = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
         (circuit, witness)
     }
 
@@ -764,12 +764,12 @@ mod tests {
         let g1 = |rng: &mut StdRng| C::G1::generator() * k(rng);
         let g2 = |rng: &mut StdRng| C::G2::generator() * k(rng);
         let pk = blinding_key::<C>(&mut rng);
-        let ark = |m: &MsmOutputsOf<C>, r: C::ScalarField, s: C::ScalarField| {
+        let ark = |m: &MsmOutputs<C>, r: C::ScalarField, s: C::ScalarField| {
             let pi_a = m.a_g1 + pk.alpha_g1 + pk.delta_g1 * r;
             let pi_b = m.b_g2 + pk.beta_g2 + pk.delta_g2 * s;
             let pib1 = m.b_g1 + pk.beta_g1 + pk.delta_g1 * s;
             let pi_c = m.l_g1 + m.h_g1 + pi_a * s + pib1 * r - pk.delta_g1 * (r * s);
-            ProofOf::<C> {
+            Proof::<C> {
                 a: pi_a.into_affine(),
                 b: pi_b.into_affine(),
                 c: pi_c.into_affine(),
@@ -791,7 +791,7 @@ mod tests {
                 3 => (small(-1), small(2)),
                 _ => (k(&mut rng), k(&mut rng)),
             };
-            let mut m = MsmOutputsOf::<C> {
+            let mut m = MsmOutputs::<C> {
                 a_g1: g1(&mut rng),
                 b_g2: g2(&mut rng),
                 b_g1: g1(&mut rng),
@@ -802,7 +802,7 @@ mod tests {
                 4 => m.a_g1 = -(pk.alpha_g1 + pk.delta_g1 * r),
                 5 => m.b_g1 = -(pk.beta_g1 + pk.delta_g1 * s),
                 6 => {
-                    m = MsmOutputsOf::<C> {
+                    m = MsmOutputs::<C> {
                         a_g1: C::G1::zero(),
                         b_g2: C::G2::zero(),
                         b_g1: C::G1::zero(),
@@ -833,7 +833,7 @@ mod tests {
         let g1 = |rng: &mut StdRng| C::G1::generator() * C::ScalarField::rand(rng);
         let g2 = |rng: &mut StdRng| C::G2::generator() * C::ScalarField::rand(rng);
         let pk = blinding_key::<C>(&mut rng);
-        let m = MsmOutputsOf::<C> {
+        let m = MsmOutputs::<C> {
             a_g1: g1(&mut rng),
             b_g2: g2(&mut rng),
             b_g1: g1(&mut rng),
@@ -881,7 +881,7 @@ mod tests {
         let g1 = |rng: &mut StdRng| C::G1::generator() * C::ScalarField::rand(rng);
         let g2 = |rng: &mut StdRng| C::G2::generator() * C::ScalarField::rand(rng);
         let pk = blinding_key::<C>(&mut rng);
-        let m = MsmOutputsOf::<C> {
+        let m = MsmOutputs::<C> {
             a_g1: g1(&mut rng),
             b_g2: g2(&mut rng),
             b_g1: g1(&mut rng),
@@ -1111,7 +1111,7 @@ mod tests {
             let witness = Witness::<Bn254>::load(&a.dir.join("circuit.wtns"))
                 .unwrap()
                 .0;
-            let circuit = crate::cpu::CpuCircuit::new(pk).unwrap();
+            let circuit = crate::cpu::CpuCircuit::<snarkrs_field::Bn254>::new(pk).unwrap();
             let mut t = StageTimings::default();
             let h = circuit.compute_h(&witness, &mut t).unwrap();
             assert_eq!(h.len(), circuit.domain_size());
@@ -1186,9 +1186,9 @@ mod tests {
             let mut pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
             let k = j - first_private;
             pk.l_query[k] = (pk.l_query[k] + e).into_affine();
-            CpuBackend::new().prepare(pk).unwrap()
+            CpuBackend::<Bn254>::new().prepare(pk).unwrap()
         };
-        let honest = CpuBackend::new()
+        let honest = CpuBackend::<Bn254>::new()
             .prepare(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
             .unwrap();
         let (r, s) = (Fr::from(3u64), Fr::from(5u64));

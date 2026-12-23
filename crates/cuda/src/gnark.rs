@@ -398,7 +398,7 @@ impl PreparedCircuit for GnarkProver {
     }
 
     /// Refused, as for any gnark key: it has no constraint matrices.
-    fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly, ProveError> {
+    fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly<Bn254>, ProveError> {
         self.circuit.compute_h(witness, t)
     }
 
@@ -406,9 +406,9 @@ impl PreparedCircuit for GnarkProver {
     fn msms(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.circuit.msms(witness, h, t)
     }
 
@@ -418,7 +418,7 @@ impl PreparedCircuit for GnarkProver {
         a_rows: &[Fr],
         b_rows: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = CurrentContext::save();
         self.circuit

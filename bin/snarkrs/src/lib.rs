@@ -17,6 +17,7 @@ pub mod publish;
 
 use anyhow::Result;
 use snarkrs_ceremony::{BlsCeremony, CpuGroupFft, CpuKeyScale};
+use snarkrs_field::Bn254;
 use snarkrs_groth16::{cpu::CpuBackend, Backend};
 use snarkrs_msm::bls12_381::{BlsGroupFft, BlsMsmBackend};
 use snarkrs_msm::{AccelError, CheckedGroupFft, CpuMsm, GroupFft, KeyScale, MsmBackend};
@@ -123,7 +124,7 @@ fn not_built(kind: BackendKind) -> anyhow::Error {
 /// worse than no number at all.
 pub fn make_backend(kind: BackendKind) -> Result<Box<dyn Backend>> {
     match kind {
-        BackendKind::Cpu => Ok(Box::new(CpuBackend::new())),
+        BackendKind::Cpu => Ok(Box::new(CpuBackend::<Bn254>::new())),
         BackendKind::Wgpu => wgpu_backend(),
         BackendKind::Metal => metal_backend(),
         BackendKind::Cuda => cuda_backend(),
@@ -134,7 +135,7 @@ pub fn make_backend(kind: BackendKind) -> Result<Box<dyn Backend>> {
 /// This is not a constant-time guarantee; see each backend's work-mode contract.
 pub fn make_constant_work_backend(kind: BackendKind) -> Result<Box<dyn Backend>> {
     match kind {
-        BackendKind::Cpu => Ok(Box::new(CpuBackend::constant_work())),
+        BackendKind::Cpu => Ok(Box::new(CpuBackend::<Bn254>::constant_work())),
         BackendKind::Wgpu => wgpu_constant_work_backend(),
         BackendKind::Metal => metal_constant_work_backend(),
         BackendKind::Cuda => cuda_constant_work_backend(),

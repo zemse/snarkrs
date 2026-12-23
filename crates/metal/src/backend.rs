@@ -720,10 +720,10 @@ impl MetalCircuit {
     fn msms_with(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         t: &mut StageTimings,
         ahead: Option<WitnessAhead<'_>>,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.check_witness(witness)?;
         if h.len() != self.pk.domain_size {
             return Err(bad(format!(
@@ -784,7 +784,7 @@ impl MetalCircuit {
         t: &mut StageTimings,
         w: std::thread::ScopedJoinHandle<'s, Result<(ScalarBuf, Split), ProveError>>,
         cpu_b_g2: Option<CpuG2<'s>>,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         let start = Instant::now();
         let h_us = t.gather_us + t.ntt_us;
 
@@ -873,7 +873,7 @@ impl MetalCircuit {
     /// The returned `ScalarBuf` reads the buffer `h` owns, so `h` (and with it the
     /// scratch behind the handle) must outlive the `msm_batch` that consumes it; that
     /// is the lifetime `scalars_from_device_std` requires.
-    fn h_scalars(&self, h: &HPoly) -> Result<ScalarBuf, ProveError> {
+    fn h_scalars(&self, h: &HPoly<Bn254>) -> Result<ScalarBuf, ProveError> {
         match h.require_handle::<HHandle>(crate::stages::TAG)? {
             Some(handle) => {
                 if handle.len() != self.pk.domain_size {
@@ -1267,7 +1267,7 @@ impl PreparedCircuit for MetalCircuit {
         &self.pk
     }
 
-    fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly, ProveError> {
+    fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly<Bn254>, ProveError> {
         self.resident
             .compute_h_with(&self.stages, witness, self.work, t)
     }
@@ -1275,16 +1275,16 @@ impl PreparedCircuit for MetalCircuit {
     fn msms(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.msms_with(witness, h, t, None)
     }
 
     /// Without this the trait default reports "no H" for every device handle, so
     /// `snarkrs trace` on this backend would print the H rows empty. Debugging seam only:
     /// it costs a full-domain readback, which is the round trip [`HPoly`] exists to avoid.
-    fn h_to_host(&self, h: &HPoly) -> Option<Vec<Fr>> {
+    fn h_to_host(&self, h: &HPoly<Bn254>) -> Option<Vec<Fr>> {
         match h.require_handle::<HHandle>(crate::stages::TAG) {
             Ok(Some(handle)) => handle.to_host(),
             Ok(None) => h.to_host().map(<[Fr]>::to_vec),
@@ -1320,7 +1320,11 @@ impl PreparedCircuit for MetalCircuit {
     /// after it, since neither reads `h`. The CPU backend keeps the sequential default
     /// everywhere: there the same overlap measured even, since work stealing already
     /// absorbs the witness MSMs either way.
-    fn h_and_msms(&self, witness: &[Fr], t: &mut StageTimings) -> Result<MsmOutputs, ProveError> {
+    fn h_and_msms(
+        &self,
+        witness: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.check_witness(witness)?;
         if !overlap_pays(self.pk.domain_size) {
             return std::thread::scope(|s| {
@@ -1644,7 +1648,7 @@ mod tests {
                 .h_to_host(&h)
                 .unwrap_or_else(|| panic!("{name}: no H"));
             assert_eq!(host.len(), circuit.domain_size(), "{name}");
-            let cpu = snarkrs_groth16::cpu::CpuBackend::new()
+            let cpu = snarkrs_groth16::cpu::CpuBackend::<snarkrs_field::Bn254>::new()
                 .prepare(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap())
                 .unwrap();
             let want = cpu.compute_h(&witness, &mut t).unwrap();
@@ -1739,7 +1743,8 @@ mod tests {
                 Work::Variable,
             )
             .unwrap();
-            let points = |out: &MsmOutputs| (out.a_g1, out.b_g2, out.b_g1, out.l_g1, out.h_g1);
+            let points =
+                |out: &MsmOutputs<Bn254>| (out.a_g1, out.b_g2, out.b_g1, out.l_g1, out.h_g1);
             circuit.group = Some(Pool::Plain);
             assert!(circuit.groups(&witness).is_none(), "{name}");
             let mut t = StageTimings::default();

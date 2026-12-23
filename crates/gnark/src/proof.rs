@@ -10,7 +10,7 @@
 
 use crate::{g1_uncompressed, g2_uncompressed, raw_g1, raw_g2, GnarkCurve, GnarkError, Reader};
 use snarkrs_field::*;
-use snarkrs_groth16::ProofOf;
+use snarkrs_groth16::Proof;
 
 /// Bytes of a `WriteRawTo` proof on `C` without commitments.
 pub const fn proof_bytes<C: GnarkCurve>() -> usize {
@@ -19,7 +19,7 @@ pub const fn proof_bytes<C: GnarkCurve>() -> usize {
 
 /// `proof` as gnark's `Proof.WriteRawTo` writes it on its curve, which gnark's `ReadFrom`
 /// reads.
-pub fn write_proof<C: GnarkCurve>(proof: &ProofOf<C>) -> Vec<u8> {
+pub fn write_proof<C: GnarkCurve>(proof: &Proof<C>) -> Vec<u8> {
     let mut out = Vec::with_capacity(proof_bytes::<C>());
     out.extend_from_slice(&raw_g1::<C>(&proof.a));
     out.extend_from_slice(&raw_g2::<C>(&proof.b));
@@ -32,7 +32,7 @@ pub fn write_proof<C: GnarkCurve>(proof: &ProofOf<C>) -> Vec<u8> {
 /// A gnark proof on `C`, raw or compressed. Refused if it carries commitments. The points
 /// are checked on the curve and as gnark's decoder checks them (B in the subgroup, and on
 /// BLS12-381 A and C too); `snarkrs_groth16::verify` checks the rest.
-pub fn read_proof<C: GnarkCurve>(data: &[u8]) -> Result<ProofOf<C>, GnarkError> {
+pub fn read_proof<C: GnarkCurve>(data: &[u8]) -> Result<Proof<C>, GnarkError> {
     let mut r = Reader::new(data, "proof");
     let a = r.g1::<C>("Ar")?;
     let b = r.g2::<C>("Bs")?;
@@ -48,7 +48,7 @@ pub fn read_proof<C: GnarkCurve>(data: &[u8]) -> Result<ProofOf<C>, GnarkError> 
         return Err(r.bad("CommitmentPok is not infinity on a proof with no commitments".into()));
     }
     r.finish()?;
-    Ok(ProofOf { a, b, c })
+    Ok(Proof { a, b, c })
 }
 
 /// Public inputs as 32-byte big-endian canonical scalars, the layout the harness in

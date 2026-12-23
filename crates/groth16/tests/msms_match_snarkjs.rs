@@ -138,7 +138,7 @@ fn five_msms_match_snarkjs() {
     for (name, dir) in found {
         let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         let w = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
-        let circuit = CpuBackend::new().prepare(pk).unwrap();
+        let circuit = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
         let mut t = StageTimings::default();
         let h = circuit.compute_h(&w, &mut t).unwrap();
         let m = circuit.msms(&w, &h, &mut t).unwrap();

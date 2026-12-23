@@ -1,7 +1,7 @@
 //! The BLS12-381 CUDA prover against the BLS CPU backend, on every artifact under
 //! `G16_BLS_ARTIFACTS` (default `bench/artifacts-bls12381`): the deterministic trace (H chunk
 //! by chunk, all five MSM results, the proof under the trace's fixed blinders) equals
-//! `BlsCpuBackend`'s row for row with B in G2 on the CPU, on the GPU and split, over plain
+//! `CpuBackend<Bls12_381>`'s row for row with B in G2 on the CPU, on the GPU and split, over plain
 //! and grouped witness plans; the one-launch path (`h_and_msms`, H and L merged) gives the
 //! CPU's points while the split steers; proofs under other blinders verify; and proofs from
 //! several threads on one circuit agree. The same for `BlsCudaBackend::constant_work`, on the
@@ -24,7 +24,7 @@ use ark_std::UniformRand;
 use snarkrs_cuda::bls12_381::BlsCudaBackend;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{prove, verify, Backend, PreparedCircuit, StageTimings};
 
 fn root() -> PathBuf {
@@ -78,7 +78,9 @@ fn trace_equals_bls_cpu() {
     };
     for (name, dir) in artifacts("trace_equals_bls_cpu") {
         let w = load(&dir).1;
-        let cpu = BlsCpuBackend::new().prepare(load(&dir).0).unwrap();
+        let cpu = CpuBackend::<Bls12_381>::new()
+            .prepare(load(&dir).0)
+            .unwrap();
         let mut t = StageTimings::default();
         let want = prove::prove_trace(cpu.as_ref(), &w, &mut t).unwrap();
         let gpu = cuda.prepare_circuit(load(&dir).0).unwrap();
@@ -190,7 +192,9 @@ fn constant_work_trace_equals_bls_cpu() {
     for (name, dir) in artifacts("constant_work_trace_equals_bls_cpu") {
         let (pk, w) = load(&dir);
         let gpu = cuda.prepare_circuit(pk).unwrap();
-        let cpu = BlsCpuBackend::new().prepare(load(&dir).0).unwrap();
+        let cpu = CpuBackend::<Bls12_381>::new()
+            .prepare(load(&dir).0)
+            .unwrap();
         let mut rng = ark_std::test_rng();
         let n = w.len();
         let v = Fr::rand(&mut rng);

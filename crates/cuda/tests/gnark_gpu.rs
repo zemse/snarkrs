@@ -55,7 +55,7 @@ fn cpu() -> Box<dyn PreparedCircuit> {
         .unwrap()
         .into_proving_key(&vk())
         .unwrap();
-    CpuBackend::new().prepare(pk).unwrap()
+    CpuBackend::<Bn254>::new().prepare(pk).unwrap()
 }
 
 /// The toy key on [`GnarkProver`], or `None` with the reason when there is no device.
@@ -69,13 +69,13 @@ fn prover() -> Option<GnarkProver> {
     }
 }
 
-fn rows(circuit: &dyn PreparedCircuit, w: &GnarkWitness<'_, Bn254>) -> MsmOutputs {
+fn rows(circuit: &dyn PreparedCircuit, w: &GnarkWitness<'_, Bn254>) -> MsmOutputs<Bn254> {
     circuit
         .h_and_msms_from_rows(w.w(), w.aw(), w.bw(), &mut StageTimings::default())
         .unwrap()
 }
 
-fn assert_same(got: &MsmOutputs, want: &MsmOutputs, what: &str) {
+fn assert_same(got: &MsmOutputs<Bn254>, want: &MsmOutputs<Bn254>, what: &str) {
     assert_eq!(got.a_g1.into_affine(), want.a_g1.into_affine(), "{what}: A");
     assert_eq!(
         got.b_g2.into_affine(),

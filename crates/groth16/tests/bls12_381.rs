@@ -21,7 +21,7 @@ use std::process::Command;
 
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::{AffineRepr, CurveGroup, PrimeField};
+use snarkrs_field::{AffineRepr, Bn254, CurveGroup, PrimeField};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::ark_cpu::ArkCpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, PreparedCircuit, StageTimings};
@@ -249,7 +249,7 @@ fn ark_cpu_on_bn254_is_the_cpu_backend() {
             snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::load(&dir.join("circuit.wtns"))
                 .unwrap()
                 .0;
-        let fast = CpuBackend::new().prepare(pk()).unwrap();
+        let fast = CpuBackend::<Bn254>::new().prepare(pk()).unwrap();
         let ark = ArkCpuBackend::new().prepare(pk()).unwrap();
         let mut t = StageTimings::default();
         let a = prove::prove_trace(fast.as_ref(), &w, &mut t).unwrap();

@@ -2,7 +2,7 @@
 //! picks, and where a native witness binary's output goes ([`CliCurve`]); and what a
 //! ceremony command's `--backend` builds on it ([`CliCeremony`]).
 //!
-//! BN254 has every engine. BLS12-381 proves on its own tuned CPU backend ([`BlsCpuBackend`])
+//! BN254 has every engine. BLS12-381 proves on its own tuned CPU backend ([`CpuBackend<Bls12_381>`])
 //! and on `snarkrs_wgpu::bls12_381` (`--backend wgpu`), with the `cuda` feature on its own
 //! CUDA backend (`snarkrs_cuda::bls12_381::BlsCudaBackend`, `--backend cuda`), and, on macOS
 //! with the `metal` feature, on its own Metal backend
@@ -17,7 +17,7 @@ use snarkrs_ceremony::CeremonyCurve;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::Bn254;
 use snarkrs_formats::ProvingKey;
-use snarkrs_groth16::{bls_cpu::BlsCpuBackend, Backend, Groth16Curve};
+use snarkrs_groth16::{cpu::CpuBackend, Backend, Groth16Curve};
 use snarkrs_witness::WitnessError;
 
 use crate::{auto, log, BackendKind, CeremonyKind, OnePassLoad};
@@ -86,8 +86,10 @@ impl CliCurve for Bn254 {
 impl CliCurve for Bls12_381 {
     fn backend(kind: BackendKind, constant_work: bool) -> Result<Box<dyn Backend<Self>>> {
         match kind {
-            BackendKind::Cpu if constant_work => Ok(Box::new(BlsCpuBackend::constant_work())),
-            BackendKind::Cpu => Ok(Box::new(BlsCpuBackend::new())),
+            BackendKind::Cpu if constant_work => {
+                Ok(Box::new(CpuBackend::<Bls12_381>::constant_work()))
+            }
+            BackendKind::Cpu => Ok(Box::new(CpuBackend::<Bls12_381>::new())),
             BackendKind::Wgpu => bls_wgpu_backend(constant_work),
             BackendKind::Metal => bls_metal_backend(constant_work),
             BackendKind::Cuda => bls_cuda_backend(constant_work),

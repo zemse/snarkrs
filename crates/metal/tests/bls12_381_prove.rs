@@ -1,6 +1,6 @@
 //! The BLS12-381 Metal prover against the BLS CPU backend, on every artifact under
 //! `bench/artifacts-bls12381`: the deterministic trace (H chunk by chunk, all five MSM
-//! results, the proof under the trace's fixed blinders) equals `BlsCpuBackend`'s row for row,
+//! results, the proof under the trace's fixed blinders) equals `CpuBackend<Bls12_381>`'s row for row,
 //! the one-submission path (`h_and_msms`, H and L merged) gives the CPU's points, and a
 //! proof under other blinders verifies. The same for `BlsMetalBackend::constant_work`, on
 //! the real witness and five patterned ones.
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use ark_std::UniformRand;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{prove, verify, Backend, StageTimings};
 use snarkrs_metal::bls12_381::BlsMetalBackend;
 
@@ -56,7 +56,9 @@ fn trace_equals_bls_cpu() {
     for (name, dir) in artifacts("trace_equals_bls_cpu") {
         let (pk, w) = load(&dir);
         let gpu = metal.prepare(pk).unwrap();
-        let cpu = BlsCpuBackend::new().prepare(load(&dir).0).unwrap();
+        let cpu = CpuBackend::<Bls12_381>::new()
+            .prepare(load(&dir).0)
+            .unwrap();
         let mut t = StageTimings::default();
         let a = prove::prove_trace(gpu.as_ref(), &w, &mut t).unwrap();
         let b = prove::prove_trace(cpu.as_ref(), &w, &mut t).unwrap();
@@ -111,7 +113,9 @@ fn constant_work_trace_equals_bls_cpu() {
     for (name, dir) in artifacts("constant_work_trace_equals_bls_cpu") {
         let (pk, w) = load(&dir);
         let gpu = metal.prepare(pk).unwrap();
-        let cpu = BlsCpuBackend::new().prepare(load(&dir).0).unwrap();
+        let cpu = CpuBackend::<Bls12_381>::new()
+            .prepare(load(&dir).0)
+            .unwrap();
         let mut rng = ark_std::test_rng();
         let n = w.len();
         let v = Fr::rand(&mut rng);

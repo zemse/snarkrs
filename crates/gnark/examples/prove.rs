@@ -16,7 +16,6 @@ use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_gnark::proof::{write_proof, write_public};
 use snarkrs_gnark::{GnarkCurve, GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{Backend, StageTimings};
 use std::path::{Path, PathBuf};
@@ -39,8 +38,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     };
     match curve {
-        CurveId::Bn254 => run::<Bn254>(&CpuBackend::new(), pk, vk, w, out),
-        CurveId::Bls12_381 => run::<Bls12_381>(&BlsCpuBackend::new(), pk, vk, w, out),
+        CurveId::Bn254 => run::<Bn254>(&CpuBackend::<Bn254>::new(), pk, vk, w, out),
+        CurveId::Bls12_381 => run::<Bls12_381>(&CpuBackend::<Bls12_381>::new(), pk, vk, w, out),
     }
 }
 

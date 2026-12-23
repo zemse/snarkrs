@@ -962,7 +962,11 @@ impl CudaStages {
     /// stream, so each one's events also span whatever the other queued in between. The
     /// results stay correct (the two proofs own disjoint scratch), but the timings are only
     /// meaningful when proofs are run serially, which is how the benchmark runs them.
-    pub fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly, ProveError> {
+    pub fn compute_h(
+        &self,
+        witness: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<HPoly<Bn254>, ProveError> {
         let mut handle = self.queue_h(witness, &mut || Ok(()))?;
         // The one wait. Everything was queued without the host blocking.
         self.stream
@@ -1716,7 +1720,7 @@ pub struct HHandle {
 
 impl HHandle {
     /// This handle as stage 4's output.
-    pub(crate) fn into_poly(self) -> HPoly {
+    pub(crate) fn into_poly(self) -> HPoly<Bn254> {
         HPoly::Device {
             tag: TAG,
             len: self.len,

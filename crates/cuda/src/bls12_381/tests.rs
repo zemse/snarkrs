@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use ark_std::UniformRand;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
-use snarkrs_groth16::{Backend, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
+use snarkrs_groth16::cpu::CpuBackend;
+use snarkrs_groth16::{Backend, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
 
 use super::msm::launches;
 use super::BlsCudaBackend;
@@ -58,18 +58,15 @@ fn open(make: fn() -> Result<BlsCudaBackend, ProveError>) -> Option<BlsCudaBacke
 
 /// The MSM results with `l_g1 + h_g1` folded into `l_g1`, so two backends that split them
 /// differently compare equal.
-fn merged(m: MsmOutputsOf<Bls12_381>) -> MsmOutputsOf<Bls12_381> {
-    MsmOutputsOf {
+fn merged(m: MsmOutputs<Bls12_381>) -> MsmOutputs<Bls12_381> {
+    MsmOutputs {
         l_g1: m.l_g1 + m.h_g1,
         h_g1: Default::default(),
         ..m
     }
 }
 
-fn run(
-    c: &dyn PreparedCircuit<Bls12_381>,
-    w: &[Fr],
-) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+fn run(c: &dyn PreparedCircuit<Bls12_381>, w: &[Fr]) -> Result<MsmOutputs<Bls12_381>, ProveError> {
     c.h_and_msms(w, &mut StageTimings::default()).map(merged)
 }
 
@@ -100,7 +97,7 @@ fn wrong_words_are_retried(make: fn() -> Result<BlsCudaBackend, ProveError>) {
     };
     let _reset = Reset;
     let want = merged(
-        BlsCpuBackend::new()
+        CpuBackend::<Bls12_381>::new()
             .prepare(load("js_1x1_d8").unwrap().0)
             .unwrap()
             .h_and_msms(&w, &mut StageTimings::default())
@@ -145,7 +142,7 @@ fn the_two_call_path_gives_the_cpu_results() {
     let Some(gpu) = backend() else {
         return;
     };
-    let cpu = BlsCpuBackend::new()
+    let cpu = CpuBackend::<Bls12_381>::new()
         .prepare(load("js_1x1_d8").unwrap().0)
         .unwrap();
     let mut t = StageTimings::default();
@@ -194,7 +191,7 @@ fn constant_work_launches_the_same_on_every_witness() {
             return;
         };
         let _reset = Reset;
-        let cpu = BlsCpuBackend::constant_work()
+        let cpu = CpuBackend::<Bls12_381>::constant_work()
             .prepare(load(name).unwrap().0)
             .unwrap();
         let constant = gpu.prepare_circuit(pk).unwrap();

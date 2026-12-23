@@ -302,7 +302,7 @@ impl HStages {
         backend: &WgpuBackend,
         witness: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<HPoly, ProveError> {
+    ) -> Result<HPoly<Bn254>, ProveError> {
         if witness.len() != self.n_vars {
             return Err(ProveError::WitnessLength {
                 got: witness.len(),

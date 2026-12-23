@@ -250,7 +250,7 @@ fn compute_h_matches_the_cpu_backend_on_every_artifact() {
         let stages = HStages::new(b, &pk).expect("stages 0 to 4 did not build");
         let got = run(&stages, &w);
 
-        let cpu = CpuCircuit::new(pk).expect("cpu circuit");
+        let cpu = CpuCircuit::<Bn254>::new(pk).expect("cpu circuit");
         let mut cpu_t = StageTimings::default();
         let want = match cpu.compute_h(&w, &mut cpu_t).expect("cpu compute_h") {
             HPoly::Host(ref v) => v.clone(),
@@ -395,7 +395,7 @@ fn compute_h_matches_the_cpu_backend_at_every_small_domain() {
         let stages = HStages::new(b, &pk).expect("stages 0 to 4 did not build");
         let got = run_inner(&stages, &w, degenerate);
 
-        let cpu = CpuCircuit::new(pk).expect("cpu circuit");
+        let cpu = CpuCircuit::<Bn254>::new(pk).expect("cpu circuit");
         let mut t = StageTimings::default();
         let want = match cpu.compute_h(&w, &mut t).unwrap() {
             HPoly::Host(ref v) => v.clone(),
@@ -474,7 +474,7 @@ fn a_key_with_no_coefficients_still_binds() {
         // where the shader expects 32")`.
         let run = run_inner(&stages, &w, true);
 
-        let cpu = CpuCircuit::new(pk).expect("cpu circuit");
+        let cpu = CpuCircuit::<Bn254>::new(pk).expect("cpu circuit");
         let want = match cpu
             .compute_h(&w, &mut StageTimings::default())
             .expect("cpu compute_h")
@@ -578,7 +578,7 @@ fn the_pooled_scratch_is_exclusive_per_handle_and_returns_on_drop() {
         "witnesses collided"
     );
 
-    let cpu = CpuCircuit::new(synthetic_key(&mut SplitMix64(0x9001), n, n_vars)).unwrap();
+    let cpu = CpuCircuit::<Bn254>::new(synthetic_key(&mut SplitMix64(0x9001), n, n_vars)).unwrap();
     let host = |w: &[Fr]| match cpu.compute_h(w, &mut StageTimings::default()).unwrap() {
         HPoly::Host(ref v) => v.clone(),
         HPoly::Device { .. } => unreachable!(),
@@ -642,7 +642,8 @@ fn one_circuit_computes_h_concurrently() {
     let pk = synthetic_key(&mut rng, n, n_vars);
     let ws: Vec<Vec<Fr>> = (0..4).map(|_| witness(&mut rng, n_vars)).collect();
 
-    let cpu = CpuCircuit::new(synthetic_key(&mut SplitMix64(0x00c0_11de), n, n_vars)).unwrap();
+    let cpu =
+        CpuCircuit::<Bn254>::new(synthetic_key(&mut SplitMix64(0x00c0_11de), n, n_vars)).unwrap();
     let want: Vec<Vec<u32>> = ws
         .iter()
         .map(
@@ -983,7 +984,7 @@ fn a_handle_under_another_tag_is_not_a_wgpu_handle() {
     // the ones a debugging session reaches for, and `to_host_std` returning `None` is the
     // only signal that `fr_from_mont` produced a non-canonical residue.
     let g = h.device_handle::<WgpuHandle>(TAG).expect("handle");
-    let cpu = CpuCircuit::new(synthetic_key(&mut SplitMix64(0x7a6), n, n_vars)).unwrap();
+    let cpu = CpuCircuit::<Bn254>::new(synthetic_key(&mut SplitMix64(0x7a6), n, n_vars)).unwrap();
     let want = match cpu.compute_h(&w, &mut StageTimings::default()).unwrap() {
         HPoly::Host(ref v) => v.clone(),
         HPoly::Device { .. } => unreachable!(),
@@ -1002,7 +1003,7 @@ fn a_handle_under_another_tag_is_not_a_wgpu_handle() {
     );
     // And the reverse: a foreign handle under our own tag is still not a WgpuHandle,
     // because the downcast is on the type as well as on the tag.
-    let foreign = HPoly::Device {
+    let foreign = HPoly::<Bn254>::Device {
         tag: TAG,
         len: n,
         data: std::sync::Arc::new(vec![0u8; 4]),

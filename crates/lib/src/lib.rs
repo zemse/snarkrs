@@ -109,7 +109,7 @@ pub use snarkrs_groth16::{
     cpu::CpuBackend,
     prove::prove,
     verify::{verify, VerifyError},
-    Backend, Groth16Curve, MsmSplit, PreparedCircuit, Proof, ProofOf, ProveError, StageTimings,
+    Backend, Groth16Curve, MsmSplit, PreparedCircuit, Proof, ProveError, StageTimings,
 };
 
 /// BLS12-381's curve types and its GPU backends.

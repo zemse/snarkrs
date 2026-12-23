@@ -25,7 +25,7 @@ use snarkrs_field::*;
 use snarkrs_formats::VerifyingKey;
 use snarkrs_gnark::proof::proof_bytes;
 use snarkrs_gnark::{compressed_g1, compressed_g2, raw_g1, raw_g2, GnarkCurve, GnarkVerifyingKey};
-use snarkrs_groth16::ProofOf;
+use snarkrs_groth16::Proof;
 
 /// Bytes of a `WriteTo` proof on `C` without commitments: three compressed points, a zero
 /// count and a compressed-infinity `CommitmentPok`.
@@ -51,7 +51,7 @@ fn put_g2<C: GnarkCurve>(out: &mut Vec<u8>, p: &C::G2Affine, compressed: bool) {
 }
 
 /// `proof` as gnark's `Proof.WriteTo` (`compressed`) or `WriteRawTo` writes it on its curve.
-pub fn gnark_proof<C: GnarkCurve>(proof: &ProofOf<C>, compressed: bool) -> Vec<u8> {
+pub fn gnark_proof<C: GnarkCurve>(proof: &Proof<C>, compressed: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(if compressed {
         compressed_proof_bytes::<C>()
     } else {

@@ -1,4 +1,4 @@
-//! Warm proofs of BLS12-381 artifacts on `BlsMetalBackend` and `BlsCpuBackend`, and of the
+//! Warm proofs of BLS12-381 artifacts on `BlsMetalBackend` and `CpuBackend<Bls12_381>`, and of the
 //! BN254 artifact of the same name on BN254's `MetalBackend`, interleaved: `ROUNDS` rounds
 //! (default 6), each proving `REPS` times (default 3) per backend in a rotating order. Per
 //! backend: the median of the round medians, p25 of all proofs, and the min, in ms.
@@ -14,7 +14,7 @@ mod ab {
     use std::time::Instant;
 
     use snarkrs_field::bls12_381::Bls12_381;
-    use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+    use snarkrs_groth16::cpu::CpuBackend;
     use snarkrs_groth16::{prove, Backend, PreparedCircuit, StageTimings};
     use snarkrs_metal::bls12_381::BlsMetalBackend;
     use snarkrs_metal::MetalBackend;
@@ -98,7 +98,7 @@ mod ab {
                 backends.push(("bls-metal-cw", Circuit::Bls(cw, w.clone())));
             }
             if with_cpu {
-                let cpu = BlsCpuBackend::new().prepare(pk()).unwrap();
+                let cpu = CpuBackend::<Bls12_381>::new().prepare(pk()).unwrap();
                 backends.push(("bls-cpu", Circuit::Bls(cpu, w.clone())));
             }
             let bn = root.join("artifacts").join(&name);

@@ -98,7 +98,7 @@ struct Case {
 fn load(dir: &Path) -> Case {
     let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
     let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap();
-    let circuit = CpuBackend::new().prepare(pk).unwrap();
+    let circuit = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
     let vk = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap();
     let public: Vec<Fr> = serde_json::from_str::<Vec<String>>(
         &std::fs::read_to_string(dir.join("public.json")).unwrap(),

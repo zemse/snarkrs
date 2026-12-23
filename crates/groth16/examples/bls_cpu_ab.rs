@@ -1,4 +1,4 @@
-//! Warm proofs of BLS12-381 artifacts on `ArkCpuBackend` and `BlsCpuBackend`, and of the
+//! Warm proofs of BLS12-381 artifacts on `ArkCpuBackend` and `CpuBackend<Bls12_381>`, and of the
 //! BN254 artifact of the same name on the tuned BN254 `CpuBackend`, interleaved: `ROUNDS`
 //! rounds (default 6), each proving `REPS` times (default 3) per backend in a rotating
 //! order. Per backend: the median of the round medians, p25 of all proofs, and the min,
@@ -6,15 +6,15 @@
 //!
 //! `cargo run --release -p snarkrs-groth16 --example bls_cpu_ab -- [NAME...]`
 //! (default js_2x2_d16 js_8x8_d32 js_16x16_d32). `ARK=0` skips the arkworks backend, `BN=0`
-//! the BN254 one, and `CW=1` adds `BlsCpuBackend::constant_work` as `bls-cpu-cw`.
+//! the BN254 one, and `CW=1` adds `CpuBackend::<Bls12_381>::constant_work` as `bls-cpu-cw`.
 
+use snarkrs_field::Bn254;
 use std::path::Path;
 use std::time::Instant;
 
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_groth16::ark_cpu::ArkCpuBackend;
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{prove, Backend, PreparedCircuit, StageTimings};
 
@@ -83,11 +83,13 @@ fn main() {
         .unwrap()
         .to_vec();
         let start = Instant::now();
-        let bls = BlsCpuBackend::new().prepare(pk()).unwrap();
+        let bls = CpuBackend::<Bls12_381>::new().prepare(pk()).unwrap();
         let prep = start.elapsed().as_secs_f64() * 1e3;
         let mut backends: Vec<(&str, Circuit)> = vec![("bls-cpu", Circuit::Bls(bls, w.clone()))];
         if with_cw {
-            let cw = BlsCpuBackend::constant_work().prepare(pk()).unwrap();
+            let cw = CpuBackend::<Bls12_381>::constant_work()
+                .prepare(pk())
+                .unwrap();
             backends.push(("bls-cpu-cw", Circuit::Bls(cw, w.clone())));
         }
         if with_ark {
@@ -107,7 +109,7 @@ fn main() {
             .to_vec();
             backends.push((
                 "bn254-cpu",
-                Circuit::Bn(CpuBackend::new().prepare(pk).unwrap(), w),
+                Circuit::Bn(CpuBackend::<Bn254>::new().prepare(pk).unwrap(), w),
             ));
         }
         let mut rng = StdRng::seed_from_u64(1);

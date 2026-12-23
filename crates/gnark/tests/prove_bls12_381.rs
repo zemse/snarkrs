@@ -19,7 +19,7 @@ use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{Domain, Field};
 use snarkrs_gnark::proof::{read_proof, read_public, write_proof, write_public};
 use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::verify::verify;
 use snarkrs_groth16::{Backend, PreparedCircuit, ProveError, StageTimings};
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ fn circuit() -> (Box<dyn PreparedCircuit<Bls12_381>>, Vk) {
         .unwrap()
         .into_proving_key(&vk)
         .unwrap();
-    (BlsCpuBackend::new().prepare(pk).unwrap(), vk)
+    (CpuBackend::<Bls12_381>::new().prepare(pk).unwrap(), vk)
 }
 
 /// `go run . -curve bls12-381 verify` in the harness: `Some(true)` when gnark accepts,

@@ -85,7 +85,7 @@ use cudarc::driver::{
 };
 
 use snarkrs_field::raw::{RawFq, RawFq2};
-use snarkrs_field::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::{Bn254, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use snarkrs_formats::ProvingKey;
 use snarkrs_gpu_layout::{Packed, PackedG1Affine, PackedG2Affine, PackedScalar};
 use snarkrs_groth16::{HPoly, MsmOutputs, ProveError, StageTimings};
@@ -3031,9 +3031,9 @@ impl CudaMsm {
     pub fn msms(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.msms_reserved(witness, h, t, self.reserve()?)
     }
 
@@ -3055,10 +3055,10 @@ impl CudaMsm {
     pub(crate) fn msms_reserved(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         t: &mut StageTimings,
         reserved: Reservation<'_>,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         if witness.len() != self.n_vars {
             return Err(ProveError::WitnessLength {
                 got: witness.len(),
@@ -3099,7 +3099,7 @@ impl CudaMsm {
         let run = |w: Scalars<'_>,
                    budget: Option<u64>,
                    queued: &mut dyn FnMut()|
-         -> Result<MsmOutputs, ProveError> {
+         -> Result<MsmOutputs<Bn254>, ProveError> {
             let (wa, a_n, _) = w.select(self.a_live.as_ref(), 0..n);
             let (wb, b_n, _) = w.select(self.b_live.as_ref(), 0..n);
             let jobs = vec![
@@ -3162,7 +3162,7 @@ impl CudaMsm {
         };
         // The fallback: the witness packed and uploaded again, when the handle cannot
         // vouch for the copy it holds.
-        let upload = || -> Result<(MsmOutputs, u64), ProveError> {
+        let upload = || -> Result<(MsmOutputs<Bn254>, u64), ProveError> {
             let t0 = Instant::now();
             let owned = self.upload_scalars(witness)?;
             let upload_us = t0.elapsed().as_micros() as u64;
@@ -3311,7 +3311,7 @@ impl CudaMsm {
         h: Scalars<'_>,
         h_len: usize,
         run: usize,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         let mut out = MsmOutputs {
             a_g1: G1Projective::zero(),
             b_g2: G2Projective::zero(),
@@ -3360,7 +3360,7 @@ impl CudaMsm {
         h_std: &CudaSlice<u32>,
         h_len: usize,
         chunk: usize,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         let w = Scalars::device_std(witness_std, self.n_vars)?;
         let h = Scalars::device_std(h_std, h_len)?.dense();
         let _plan = self.plan_guard();
@@ -4201,7 +4201,6 @@ mod tests {
 
     use super::*;
     use crate::context::download;
-    use snarkrs_field::Bn254;
     use snarkrs_gpu_layout::{PackedFq, PackedFq2, FQ_MODULUS, FQ_N0};
 
     /// A partial sum read back is refused for a coordinate past the modulus and for a point

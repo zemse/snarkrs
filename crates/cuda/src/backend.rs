@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cudarc::driver::CudaModule;
-use snarkrs_field::{Field, Fr};
+use snarkrs_field::{Bn254, Field, Fr};
 use snarkrs_formats::{Coefficients, HBasis, ProvingKey};
 use snarkrs_groth16::{Backend, HPoly, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
 
@@ -535,16 +535,16 @@ impl PreparedCircuit for CudaCircuit {
         &self.pk
     }
 
-    fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly, ProveError> {
+    fn compute_h(&self, witness: &[Fr], t: &mut StageTimings) -> Result<HPoly<Bn254>, ProveError> {
         self.stages.compute_h(witness, t)
     }
 
     fn msms(
         &self,
         witness: &[Fr],
-        h: &HPoly,
+        h: &HPoly<Bn254>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.check_witness(witness)?;
         self.check_odd_coset()?;
         // Checked here rather than left to `msm_batch`'s bounds check, which only rejects
@@ -570,7 +570,11 @@ impl PreparedCircuit for CudaCircuit {
     ///
     /// `msm_us` is what the MSMs add past stages 0 to 4, as Metal's overlapped path counts
     /// it.
-    fn h_and_msms(&self, witness: &[Fr], t: &mut StageTimings) -> Result<MsmOutputs, ProveError> {
+    fn h_and_msms(
+        &self,
+        witness: &[Fr],
+        t: &mut StageTimings,
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.check_witness(witness)?;
         self.check_odd_coset()?;
         if !Arc::ptr_eq(self.stages.stream(), self.msm.stream()) {
@@ -610,7 +614,7 @@ impl PreparedCircuit for CudaCircuit {
         a_rows: &[Fr],
         b_rows: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputs, ProveError> {
+    ) -> Result<MsmOutputs<Bn254>, ProveError> {
         self.check_witness(witness)?;
         let gnark = self.pk.h_basis == HBasis::GnarkBitReversed;
         let handle = self
@@ -634,7 +638,7 @@ impl PreparedCircuit for CudaCircuit {
     /// `None` only for another backend's device handle. A host `HPoly` is copied straight
     /// out, as the trait default does, because [`Self::msms`] accepts one and so it reaches
     /// here whenever stages 0 to 4 ran elsewhere.
-    fn h_to_host(&self, h: &HPoly) -> Option<Vec<Fr>> {
+    fn h_to_host(&self, h: &HPoly<Bn254>) -> Option<Vec<Fr>> {
         match h.require_handle::<HHandle>(TAG) {
             Ok(Some(handle)) => handle.to_host().ok(),
             Ok(None) => h.to_host().map(<[Fr]>::to_vec),
@@ -719,7 +723,6 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::context::pool_bytes;
-    use snarkrs_field::Bn254;
     use snarkrs_formats::Matrix;
 
     /// `G16_ARTIFACTS` first: CARGO_MANIFEST_DIR is baked in at compile time and does not

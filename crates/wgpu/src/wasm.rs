@@ -82,7 +82,7 @@ struct State {
     /// competitor, a control: it is the only row in the page that isolates what the GPU
     /// contributes, because it shares every line of stage 0 to 11 with the wgpu row and
     /// differs only in where the arithmetic runs.
-    cpu: Option<Rc<CpuCircuit>>,
+    cpu: Option<Rc<CpuCircuit<Bn254>>>,
     /// Zeroed when the last handle goes, so an unloaded or replaced witness does not stay in
     /// the tab's heap for whatever allocates there next.
     witness: Option<Rc<Wiped<Fr>>>,
@@ -810,7 +810,7 @@ async fn prove_inner(circuit: &WgpuCircuit, witness: &[Fr], work: Work) -> Resul
 fn seal(
     pk: &ProvingKey,
     witness: &[Fr],
-    m: &snarkrs_groth16::MsmOutputs,
+    m: &snarkrs_groth16::MsmOutputs<snarkrs_field::Bn254>,
     t: &mut StageTimings,
 ) -> Result<Proof, JsError> {
     let mut rng = with_state(|st| {
@@ -877,7 +877,7 @@ pub fn cpu_prepare() -> Result<String, JsError> {
     })?;
     let t0 = Instant::now();
     let (n_vars, n_public, domain) = (pk.n_vars, pk.n_public, pk.domain_size);
-    let circuit = CpuCircuit::new(pk).map_err(js)?;
+    let circuit = CpuCircuit::<Bn254>::new(pk).map_err(js)?;
     let total_us = t0.elapsed().as_micros() as u64;
     with_state(|s| {
         s.cpu = Some(Rc::new(circuit));

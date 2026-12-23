@@ -36,7 +36,7 @@ fn circuit() -> (Box<dyn PreparedCircuit>, GnarkVerifyingKey<Bn254>) {
         .unwrap()
         .into_proving_key(&vk)
         .unwrap();
-    (CpuBackend::new().prepare(pk).unwrap(), vk)
+    (CpuBackend::<Bn254>::new().prepare(pk).unwrap(), vk)
 }
 
 /// `go run . verify` in the harness: `Some(true)` when gnark accepts, `None` without Go.

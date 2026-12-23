@@ -80,7 +80,7 @@ fn the_fused_load_proves_what_the_cpu_proves() {
     for (name, dir) in artifacts("the_fused_load_proves_what_the_cpu_proves") {
         let zkey = dir.join("circuit.zkey");
         let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
-        let cpu = CpuBackend::new()
+        let cpu = CpuBackend::<Bn254>::new()
             .prepare(ProvingKey::<Bn254>::load(&zkey).unwrap())
             .unwrap();
         let want = proof_of(cpu.as_ref(), &witness);

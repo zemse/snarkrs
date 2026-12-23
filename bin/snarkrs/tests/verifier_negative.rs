@@ -104,7 +104,7 @@ fn load(name: &str) -> Option<Fixture> {
     }
     let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
     let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap();
-    let circuit = CpuBackend::new().prepare(pk).unwrap();
+    let circuit = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
     Some(Fixture {
         name: name.to_string(),
         vk: VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).unwrap(),

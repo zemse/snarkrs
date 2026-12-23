@@ -1,5 +1,5 @@
 //! The machine's BLS12-381 primitives, not a proving benchmark: what the floors of
-//! `BlsCpuBackend`'s segments are computed from. Prints one line per measurement, in ns
+//! `CpuBackend<Bls12_381>`'s segments are computed from. Prints one line per measurement, in ns
 //! per operation (lower is better) or GB/s, single thread and over the whole rayon pool.
 //!
 //! - Fq, Fq2 and Fr on the raw layer and on ark-ff: multiply latency (one dependent chain),

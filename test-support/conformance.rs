@@ -1,3 +1,4 @@
+use snarkrs_field::Bn254;
 use std::path::Path;
 
 use snarkrs_cli::{make_backend, make_constant_work_backend, BackendKind};
@@ -77,7 +78,7 @@ pub fn backend(s: Selection<'_>) -> Box<dyn Backend> {
     p
 }
 
-pub fn h_location(h: &HPoly, backend: &str) -> bool {
+pub fn h_location(h: &HPoly<Bn254>, backend: &str) -> bool {
     match (backend, h) {
         ("cpu", HPoly::Host(_)) => true,
         ("metal" | "wgpu" | "cuda", HPoly::Device { tag, .. }) => *tag == backend,

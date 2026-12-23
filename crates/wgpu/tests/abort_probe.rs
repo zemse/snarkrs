@@ -67,8 +67,10 @@ fn stages_0_to_4_retried_after_a_real_abort_are_exact() {
     let (r, s) = snarkrs_groth16::trace::blinders_of::<snarkrs_field::Fr>();
 
     // The oracle: the CPU's H and the CPU's proof at the trace blinders.
-    let cpu = CpuCircuit::new(ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey"))
-        .expect("cpu circuit");
+    let cpu = CpuCircuit::<Bn254>::new(
+        ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).expect("zkey"),
+    )
+    .expect("cpu circuit");
     let mut t = StageTimings::default();
     let cpu_h = cpu
         .compute_h(&witness, &mut t)

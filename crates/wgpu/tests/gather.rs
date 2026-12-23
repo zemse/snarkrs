@@ -312,7 +312,7 @@ fn the_gather_matches_the_cpu_backend_on_every_artifact() {
 
         let run = run_gather(&pk.coeffs, &w, domain_size, None, None, None);
 
-        let cpu = CpuCircuit::new(pk).expect("cpu circuit");
+        let cpu = CpuCircuit::<Bn254>::new(pk).expect("cpu circuit");
         let want_a = cpu.gather(Matrix::A, &w);
         let want_b = cpu.gather(Matrix::B, &w);
         let want_c: Vec<Fr> = want_a.iter().zip(&want_b).map(|(x, y)| *x * y).collect();
@@ -626,7 +626,7 @@ fn the_gather_matches_the_cpu_backend_with_the_csr_in_chunks() {
             "{name}: {nnz} nonzeros in {nz} per chunk is one chunk"
         );
 
-        let cpu = CpuCircuit::new(pk).expect("cpu circuit");
+        let cpu = CpuCircuit::<Bn254>::new(pk).expect("cpu circuit");
         let want_a = cpu.gather(Matrix::A, &w);
         let want_b = cpu.gather(Matrix::B, &w);
         let want_c: Vec<Fr> = want_a.iter().zip(&want_b).map(|(x, y)| *x * y).collect();
@@ -884,7 +884,7 @@ fn sweep_once() -> Vec<(String, f64, f64)> {
             .expect("wtns")
             .0;
         let domain_size = pk.domain_size;
-        let cpu = CpuCircuit::new(pk).expect("cpu circuit");
+        let cpu = CpuCircuit::<Bn254>::new(pk).expect("cpu circuit");
         let want_a = cpu.gather(Matrix::A, &w);
         let want_b = cpu.gather(Matrix::B, &w);
 

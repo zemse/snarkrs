@@ -547,7 +547,7 @@ pub fn prove<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoR
     witness: &GnarkWitness<'_, C>,
     rng: &mut R,
     timings: &mut snarkrs_groth16::StageTimings,
-) -> Result<snarkrs_groth16::ProofOf<C>, snarkrs_groth16::ProveError> {
+) -> Result<snarkrs_groth16::Proof<C>, snarkrs_groth16::ProveError> {
     snarkrs_groth16::prove::prove_from_rows(
         circuit,
         witness.w(),

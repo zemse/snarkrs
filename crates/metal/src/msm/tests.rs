@@ -1152,7 +1152,7 @@ fn five_msms_against_cpu(name: &str) {
 
     let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
 
-    let circuit = CpuBackend::new().prepare(pk).expect("prepare");
+    let circuit = CpuBackend::<Bn254>::new().prepare(pk).expect("prepare");
     let mut t = StageTimings::default();
     let h = circuit.compute_h(&witness, &mut t).expect("compute_h");
     let cpu = circuit.msms(&witness, &h, &mut t).expect("cpu msms");
@@ -1297,7 +1297,7 @@ fn measure_against_cpu() {
             .0;
         // The prepared circuit keeps these two in one buffer and its key without them.
         let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
-        let circuit = CpuBackend::new().prepare(pk).expect("prepare");
+        let circuit = CpuBackend::<Bn254>::new().prepare(pk).expect("prepare");
         let mut t = StageTimings::default();
         let h = circuit.compute_h(&witness, &mut t).expect("compute_h");
         let h_scalars = h.to_host().unwrap().to_vec();
@@ -1429,7 +1429,7 @@ fn measure_per_msm() {
             .0;
         // The prepared circuit keeps these two in one buffer and its key without them.
         let (l_query, h_query) = (pk.l_query.clone(), pk.h_query.clone());
-        let circuit = CpuBackend::new().prepare(pk).expect("prepare");
+        let circuit = CpuBackend::<Bn254>::new().prepare(pk).expect("prepare");
         let mut t = StageTimings::default();
         let h = circuit.compute_h(&witness, &mut t).expect("compute_h");
         let h_scalars = h.to_host().unwrap().to_vec();

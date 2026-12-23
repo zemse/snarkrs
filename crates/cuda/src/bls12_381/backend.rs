@@ -50,7 +50,7 @@ use snarkrs_field::{CurveGroup, Zero};
 use snarkrs_formats::ProvingKey;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::g2_split::{permille_from_env, G2Share};
-use snarkrs_groth16::{Backend, HPolyOf, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
+use snarkrs_groth16::{Backend, HPoly, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::bls12_381::device::{classify, Classes, CLASSIFY_CHUNK};
 use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work};
 
@@ -976,7 +976,7 @@ impl BlsCudaCircuit {
         w: &WitnessIn,
         h_std: &CudaSlice<u32>,
         ahead: &dyn Fn() -> Result<(), ProveError>,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         let job = self.witness_job(w)?;
         let h = self.h_plan()?;
         let r = self.beside_g2(witness, w, &job, || {
@@ -994,7 +994,7 @@ impl BlsCudaCircuit {
             })
         });
         let ((a_g1, b_g1, l_g1, h_g1, b2_gpu), b2_cpu) = r?;
-        Ok(MsmOutputsOf {
+        Ok(MsmOutputs {
             a_g1,
             b_g2: b2_cpu + b2_gpu,
             b_g1,
@@ -1217,7 +1217,7 @@ const STEP: f64 = 50.0;
 /// so no pre-sum thread walks a long chain.
 const GROUP_CAP: usize = 32;
 
-/// What [`HPolyOf::Device`] carries out of [`PreparedCircuit::compute_h`]: H in standard
+/// What [`HPoly::Device`] carries out of [`PreparedCircuit::compute_h`]: H in standard
 /// form on the device.
 pub struct HHandle {
     h_std: CudaSlice<u32>,
@@ -1268,7 +1268,7 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<HPolyOf<Bls12_381>, ProveError> {
+    ) -> Result<HPoly<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         let start = Instant::now();
@@ -1305,7 +1305,7 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         }
         t.ntt_us += start.elapsed().as_micros() as u64;
         let n = self.n();
-        Ok(HPolyOf::Device {
+        Ok(HPoly::Device {
             tag: NAME,
             len: n,
             data: Arc::new(HHandle {
@@ -1319,9 +1319,9 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
     fn msms(
         &self,
         witness: &[Fr],
-        h: &HPolyOf<Bls12_381>,
+        h: &HPoly<Bls12_381>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         let n = self.n();
@@ -1362,7 +1362,7 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         &self,
         witness: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         self.refuse_gnark_key()?;
         let start = Instant::now();
@@ -1401,7 +1401,7 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         a_rows: &[Fr],
         b_rows: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<Bls12_381>, ProveError> {
+    ) -> Result<MsmOutputs<Bls12_381>, ProveError> {
         self.check_witness(witness)?;
         let n = self.n();
         if a_rows.len() != b_rows.len() || a_rows.len() > n {
@@ -1439,10 +1439,10 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
         r
     }
 
-    fn h_to_host(&self, h: &HPolyOf<Bls12_381>) -> Option<Vec<Fr>> {
+    fn h_to_host(&self, h: &HPoly<Bls12_381>) -> Option<Vec<Fr>> {
         match h {
-            HPolyOf::Host(v) => Some(v.clone()),
-            HPolyOf::Device { .. } => h.device_handle::<HHandle>(NAME)?.to_host(),
+            HPoly::Host(v) => Some(v.clone()),
+            HPoly::Device { .. } => h.device_handle::<HHandle>(NAME)?.to_host(),
         }
     }
 }

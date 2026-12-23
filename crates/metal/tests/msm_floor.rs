@@ -77,7 +77,7 @@ fn bench_one(name: &str, dir: PathBuf) {
     // Same again, but with a chunk of host work between reps, the way the bench loop's
     // pairing verify sits between proofs. If the GPU is dropping to a low power state
     // between submissions, this is where it shows.
-    let cpu = CpuBackend::default();
+    let cpu = CpuBackend::<Bn254>::default();
     let pk2 = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
     let ccpu = cpu.prepare(pk2).unwrap();
     let mut gapped = Vec::new();

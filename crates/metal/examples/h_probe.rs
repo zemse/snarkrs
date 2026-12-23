@@ -90,10 +90,10 @@ mod probe {
     struct Reference {
         std: Vec<[u32; 8]>,
         mont: Vec<[u32; 8]>,
-        msm: MsmOutputs,
+        msm: MsmOutputs<Bn254>,
     }
 
-    fn msm_diff(got: &MsmOutputs, want: &MsmOutputs) -> Vec<&'static str> {
+    fn msm_diff(got: &MsmOutputs<Bn254>, want: &MsmOutputs<Bn254>) -> Vec<&'static str> {
         let mut d = Vec::new();
         if got.a_g1 != want.a_g1 {
             d.push("A");
@@ -114,7 +114,7 @@ mod probe {
     }
 
     /// Which of the five points satisfy their curve equation.
-    fn on_curve(m: &MsmOutputs) -> [bool; 5] {
+    fn on_curve(m: &MsmOutputs<Bn254>) -> [bool; 5] {
         use snarkrs_field::CurveGroup;
         [
             m.a_g1.into_affine().is_on_curve(),
@@ -225,7 +225,7 @@ mod probe {
         }
 
         let metal = MetalBackend::new().unwrap();
-        let cpu = CpuBackend::new();
+        let cpu = CpuBackend::<Bn254>::new();
         let out = Mutex::new(());
         let wrong_total = AtomicUsize::new(0);
         let total = AtomicUsize::new(0);

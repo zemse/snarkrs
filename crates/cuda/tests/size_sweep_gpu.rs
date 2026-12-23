@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use snarkrs_cuda::{Cuda, CudaBackend, CudaCircuit};
-use snarkrs_field::{CurveGroup, Fr, G1Projective, G2Projective, PrimeField, PrimeGroup};
+use snarkrs_field::{Bn254, CurveGroup, Fr, G1Projective, G2Projective, PrimeField, PrimeGroup};
 use snarkrs_formats::{Coefficients, HBasis, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::prove::prove_with_blinders;
@@ -275,7 +275,7 @@ fn size_sweep_point() {
         "cuda" => cuda_phase(pk, &w, r, s, &proof_path, &mut rec).map(|_| ()),
         "cpu" => {
             let t = Instant::now();
-            let cpu = CpuBackend::new().prepare(pk).expect("cpu prepare");
+            let cpu = CpuBackend::<Bn254>::new().prepare(pk).expect("cpu prepare");
             let mut st = StageTimings::default();
             let p = prove_with_blinders(cpu.as_ref(), &w, r, s, &mut st).expect("cpu prove");
             rec.num("cpu_prove_s", format!("{:.1}", t.elapsed().as_secs_f64()));
@@ -353,7 +353,7 @@ fn cuda_phase(
             return clean(&e);
         }
     };
-    let batch = |c: &CudaCircuit, h: &HPoly, st: &mut StageTimings| {
+    let batch = |c: &CudaCircuit, h: &HPoly<Bn254>, st: &mut StageTimings| {
         let before = free();
         sampler.reset();
         let t = Instant::now();

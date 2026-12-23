@@ -1,4 +1,4 @@
-//! The BLS12-381 WebGPU prover under constant work, against `BlsCpuBackend` on every
+//! The BLS12-381 WebGPU prover under constant work, against `CpuBackend<Bls12_381>` on every
 //! artifact under `bench/artifacts-bls12381`.
 //!
 //! The deterministic trace (H, the five MSM results, the proof at the trace's blinders)
@@ -22,7 +22,7 @@ use ark_std::rand::{rngs::StdRng, SeedableRng};
 use ark_std::UniformRand;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
 use snarkrs_wgpu::bls12_381::BlsWgpuProver;
 use snarkrs_wgpu::msm::Work;
@@ -103,8 +103,10 @@ fn trace_matches(cpu_g2: bool) {
     for (name, dir) in artifacts("constant_work_trace_equals_bls_cpu") {
         let (pk, w) = load(&dir);
         let wg = gpu.prepare(pk).unwrap();
-        let cpu = BlsCpuBackend::new().prepare(load(&dir).0).unwrap();
-        let cpu_cw = BlsCpuBackend::constant_work()
+        let cpu = CpuBackend::<Bls12_381>::new()
+            .prepare(load(&dir).0)
+            .unwrap();
+        let cpu_cw = CpuBackend::<Bls12_381>::constant_work()
             .prepare(load(&dir).0)
             .unwrap();
         for (pattern, w) in patterns(w.to_vec()) {

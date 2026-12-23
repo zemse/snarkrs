@@ -79,7 +79,7 @@ fn every_stage_of_the_metal_backend_matches_the_cpu() {
     for (name, dir) in &found {
         let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         let witness = Witness::<Bn254>::load(&dir.join("circuit.wtns")).unwrap().0;
-        let cpu = CpuBackend::new().prepare(pk).unwrap();
+        let cpu = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
 
         let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();
         let gpu = metal.prepare(pk).unwrap();
@@ -298,7 +298,7 @@ fn where_the_msm_time_actually_goes() {
         let l = msm.upload_g1_bases(&pk.l_query).expect("upload bases");
         let hq = msm.upload_g1_bases(&pk.h_query).expect("upload bases");
 
-        let cpu = CpuBackend::new().prepare(pk).unwrap();
+        let cpu = CpuBackend::<Bn254>::new().prepare(pk).unwrap();
         let mut t = StageTimings::default();
         let h = cpu.compute_h(&witness, &mut t).unwrap();
         let h_host = h.to_host().unwrap().to_vec();

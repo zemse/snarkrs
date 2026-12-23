@@ -735,7 +735,7 @@ impl HResident {
         st: &HStages,
         witness: &[Fr],
         t: &mut StageTimings,
-    ) -> Result<HPoly, ProveError> {
+    ) -> Result<HPoly<Bn254>, ProveError> {
         self.compute_h_with(st, witness, Work::Variable, t)
     }
 
@@ -748,7 +748,7 @@ impl HResident {
         witness: &[Fr],
         work: Work,
         t: &mut StageTimings,
-    ) -> Result<HPoly, ProveError> {
+    ) -> Result<HPoly<Bn254>, ProveError> {
         self.compute_h_ahead_of(st, witness, work, t, &mut |_, _, wait| wait())
     }
 
@@ -768,7 +768,7 @@ impl HResident {
         work: Work,
         t: &mut StageTimings,
         behind: &mut Behind<'_>,
-    ) -> Result<HPoly, ProveError> {
+    ) -> Result<HPoly<Bn254>, ProveError> {
         if witness.len() != self.n_vars {
             return Err(ProveError::WitnessLength {
                 got: witness.len(),
@@ -1134,7 +1134,7 @@ impl HResident {
 /// queue they are on, `H`, and the wait on them.
 pub(crate) type Behind<'a> = dyn FnMut(
         &crate::mtl::CommandQueueRef,
-        &HPoly,
+        &HPoly<Bn254>,
         &mut dyn FnMut() -> Result<(), ProveError>,
     ) -> Result<(), ProveError>
     + 'a;

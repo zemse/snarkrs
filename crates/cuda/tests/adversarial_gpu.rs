@@ -444,7 +444,7 @@ fn world() -> Option<&'static World> {
             eprintln!("SKIPPING every adversarial cuda test: no artifacts under bench/artifacts");
             return None;
         }
-        let cpu = CpuBackend::new();
+        let cpu = CpuBackend::<Bn254>::new();
         let mut fixtures = Vec::new();
         for (name, dir) in dirs {
             let pk = ProvingKey::<Bn254>::load(&dir.join("circuit.zkey"))
@@ -1186,7 +1186,7 @@ fn concurrent_msms_with_distinct_inputs_do_not_mix() {
             let n_vars = fx.cuda.n_vars();
             let domain = fx.cuda.domain_size();
             let mut seed = 0xBEEF_1234_ABCD_0002u64;
-            let inputs: Vec<(Vec<Fr>, snarkrs_groth16::HPoly)> = (0..THREADS)
+            let inputs: Vec<(Vec<Fr>, snarkrs_groth16::HPoly<snarkrs_field::Bn254>)> = (0..THREADS)
                 .map(|_| {
                     (
                         (0..n_vars).map(|_| rand_fr(&mut seed)).collect(),
@@ -1384,7 +1384,7 @@ fn every_domain_size_agrees_with_the_cpu() {
             return;
         }
     };
-    let cpu = CpuBackend::new();
+    let cpu = CpuBackend::<Bn254>::new();
     for log in [
         0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19,
     ] {
@@ -1445,7 +1445,7 @@ fn every_domain_size_agrees_with_the_cpu() {
 /// 6.4 MB against H's 7.8 MB whole, so 7 MB is the limit that cuts it.
 #[test]
 fn a_vram_limit_cuts_the_msms_into_runs_or_refuses_them() {
-    let cpu = CpuBackend::new();
+    let cpu = CpuBackend::<Bn254>::new();
     on_device(
         "a_vram_limit_cuts_the_msms_into_runs_or_refuses_them",
         |cuda| {

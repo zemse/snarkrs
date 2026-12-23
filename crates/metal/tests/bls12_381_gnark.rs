@@ -23,9 +23,9 @@ use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
 use snarkrs_gnark_convert::proof::{gnark_proof, gnark_vk};
 use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
 use snarkrs_gnark_convert::{gnark_rows, zkey_rows};
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::verify::verify;
-use snarkrs_groth16::{Backend, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
+use snarkrs_groth16::{Backend, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_metal::bls12_381::BlsMetalBackend;
 
 type Pk = GnarkProvingKey<Bls12_381>;
@@ -38,13 +38,13 @@ fn rows(
     w: &[Fr],
     aw: &[Fr],
     bw: &[Fr],
-) -> MsmOutputsOf<Bls12_381> {
+) -> MsmOutputs<Bls12_381> {
     c.h_and_msms_from_rows(w, aw, bw, &mut StageTimings::default())
         .unwrap()
 }
 
 /// The five results as points, H and L summed: `bls-cpu` merges them into `l_g1`.
-fn assert_same(got: &MsmOutputsOf<Bls12_381>, want: &MsmOutputsOf<Bls12_381>, what: &str) {
+fn assert_same(got: &MsmOutputs<Bls12_381>, want: &MsmOutputs<Bls12_381>, what: &str) {
     assert_eq!(got.a_g1.into_affine(), want.a_g1.into_affine(), "{what}: A");
     assert_eq!(
         got.b_g1.into_affine(),
@@ -72,7 +72,7 @@ fn toy_circuits(metal: &BlsMetalBackend) -> (Circuit, Circuit, Vk) {
             .unwrap()
     };
     let gpu = metal.prepare(key()).unwrap();
-    let cpu = BlsCpuBackend::new().prepare(key()).unwrap();
+    let cpu = CpuBackend::<Bls12_381>::new().prepare(key()).unwrap();
     (gpu, cpu, vk)
 }
 
@@ -183,7 +183,7 @@ fn bls_circom_zkeys_prove_on_metals_gnark_path() {
         // The zkey from its own rows.
         let z = zkey();
         let [zaw, zbw] = zkey_rows(&z, &w);
-        let cpu = BlsCpuBackend::new().prepare(zkey()).unwrap();
+        let cpu = CpuBackend::<Bls12_381>::new().prepare(zkey()).unwrap();
         let gpu = metal.prepare(z).unwrap();
         let want = rows(&*cpu, &w, &zaw, &zbw);
         assert_same(&rows(&*gpu, &w, &zaw, &zbw), &want, name);
@@ -206,7 +206,7 @@ fn bls_circom_zkeys_prove_on_metals_gnark_path() {
         std::fs::write(&vk_bin, gnark_vk(&vk, true)).unwrap();
         let vk = Vk::read(&vk_bin).unwrap();
         let key = || Pk::read_dump(&dump).unwrap().into_proving_key(&vk).unwrap();
-        let cpu = BlsCpuBackend::new().prepare(key()).unwrap();
+        let cpu = CpuBackend::<Bls12_381>::new().prepare(key()).unwrap();
         let gpu = metal.prepare(key()).unwrap();
         let want = rows(&*cpu, &w, &aw, &bw);
         assert_same(

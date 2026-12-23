@@ -262,7 +262,7 @@ fn fixtures() -> Option<&'static [Fixture]> {
                 return Vec::new();
             }
         };
-        let cpu = CpuBackend::new();
+        let cpu = CpuBackend::<Bn254>::new();
 
         let dirs = artifact_dirs();
         if dirs.is_empty() {
@@ -365,7 +365,7 @@ fn constant_work_proof_and_resident_h_match_cpu_and_variable() {
     );
     let mut completed = Vec::new();
     let variable = CudaBackend::new().expect("NVIDIA proof gate requires CUDA");
-    let cpu = CpuBackend::new();
+    let cpu = CpuBackend::<Bn254>::new();
     let mut fixtures = Vec::new();
     for (name, dir) in dirs {
         let load = || ProvingKey::<Bn254>::load(&dir.join("circuit.zkey")).unwrap();

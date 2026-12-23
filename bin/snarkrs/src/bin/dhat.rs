@@ -98,7 +98,7 @@ fn main() {
 
     let n_vars = pk.n_vars;
     let domain = pk.domain_size;
-    let circuit = CpuBackend::new().prepare(pk).expect("prepare");
+    let circuit = CpuBackend::<Bn254>::new().prepare(pk).expect("prepare");
     let after_prepare = Snap::now();
 
     let mut t = StageTimings::default();

@@ -1,4 +1,4 @@
-//! Warm proofs of BLS12-381 artifacts on `BlsCudaBackend` and `BlsCpuBackend`, and of the
+//! Warm proofs of BLS12-381 artifacts on `BlsCudaBackend` and `CpuBackend<Bls12_381>`, and of the
 //! BN254 artifact of the same name on BN254's `CudaBackend`, interleaved: `ROUNDS` rounds
 //! (default 6), each proving `REPS` times (default 3) per backend in a rotating order. Per
 //! backend: the median of the round medians, p25 of all proofs, and the min, in ms.
@@ -18,7 +18,7 @@ use ark_std::UniformRand;
 use snarkrs_cuda::bls12_381::BlsCudaBackend;
 use snarkrs_cuda::CudaBackend;
 use snarkrs_field::bls12_381::Bls12_381;
-use snarkrs_groth16::bls_cpu::BlsCpuBackend;
+use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{prove, Backend, PreparedCircuit, StageTimings};
 
 enum Circuit {
@@ -121,7 +121,7 @@ fn main() {
             backends.push(("bls-cuda-cw", Circuit::Bls(c, w.clone())));
         }
         if with_cpu {
-            let cpu = BlsCpuBackend::new().prepare(pk()).unwrap();
+            let cpu = CpuBackend::<Bls12_381>::new().prepare(pk()).unwrap();
             backends.push(("bls-cpu", Circuit::Bls(cpu, w.clone())));
         }
         let bn = bn_root.join(&name);

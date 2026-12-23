@@ -327,11 +327,8 @@ impl core::fmt::Debug for ProveError {
 /// This is pinned by a regression test rather than left as folklore, because it is the sort
 /// of property that reads as a bug and gets "fixed" by someone adding a uniqueness check
 /// that does not work.
-pub type Proof = ProofOf<Bn254>;
-
-/// [`Proof`] on curve `C`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProofOf<C: Curve> {
+pub struct Proof<C: Curve = Bn254> {
     pub a: C::G1Affine,
     pub b: C::G2Affine,
     pub c: C::G1Affine,
@@ -350,10 +347,7 @@ pub struct ProofOf<C: Curve> {
 /// `PreparedCircuit` is `&self` and explicitly safe to prove with concurrently. A circuit
 /// holding "the last H buffer" would race between two in-flight proofs, and the race would
 /// produce a proof that simply fails to verify, with nothing else to go on.
-pub type HPoly = HPolyOf<Bn254>;
-
-/// [`HPoly`] on curve `C`.
-pub enum HPolyOf<C: Curve> {
+pub enum HPoly<C: Curve> {
     /// Coefficients in host memory.
     Host(Vec<C::ScalarField>),
     /// Coefficients in backend-owned memory. `tag` identifies the owning backend so a
@@ -368,19 +362,19 @@ pub enum HPolyOf<C: Curve> {
 
 /// `H` is a linear image of the witness, so a host copy is zeroed when it goes rather than
 /// left in the heap for the next allocation. A device copy is the owning backend's to scrub.
-impl<C: Curve> Drop for HPolyOf<C> {
+impl<C: Curve> Drop for HPoly<C> {
     fn drop(&mut self) {
-        if let HPolyOf::Host(v) = self {
+        if let HPoly::Host(v) = self {
             snarkrs_field::wipe::scrub_slice(v);
         }
     }
 }
 
-impl<C: Curve> HPolyOf<C> {
+impl<C: Curve> HPoly<C> {
     pub fn len(&self) -> usize {
         match self {
-            HPolyOf::Host(v) => v.len(),
-            HPolyOf::Device { len, .. } => *len,
+            HPoly::Host(v) => v.len(),
+            HPoly::Device { len, .. } => *len,
         }
     }
 
@@ -393,8 +387,8 @@ impl<C: Curve> HPolyOf<C> {
     /// copy is exactly the round trip the enum exists to avoid.
     pub fn to_host(&self) -> Option<&[C::ScalarField]> {
         match self {
-            HPolyOf::Host(v) => Some(v),
-            HPolyOf::Device { .. } => None,
+            HPoly::Host(v) => Some(v),
+            HPoly::Device { .. } => None,
         }
     }
 
@@ -403,7 +397,7 @@ impl<C: Curve> HPolyOf<C> {
     /// than misinterpret someone else's pointer.
     pub fn device_handle<T: std::any::Any + Send + Sync>(&self, want: &'static str) -> Option<&T> {
         match self {
-            HPolyOf::Device { tag, data, .. } if *tag == want => data.downcast_ref::<T>(),
+            HPoly::Device { tag, data, .. } if *tag == want => data.downcast_ref::<T>(),
             _ => None,
         }
     }
@@ -421,15 +415,15 @@ impl<C: Curve> HPolyOf<C> {
             reason,
         };
         match self {
-            HPolyOf::Host(_) => Ok(None),
-            HPolyOf::Device { tag, data, .. } if *tag == want => {
+            HPoly::Host(_) => Ok(None),
+            HPoly::Device { tag, data, .. } if *tag == want => {
                 data.downcast_ref::<T>().map(Some).ok_or_else(|| {
                     bad(format!(
                         "H carries the \"{want}\" tag but not the backend's own handle type"
                     ))
                 })
             }
-            HPolyOf::Device { tag, .. } => Err(bad(format!(
+            HPoly::Device { tag, .. } => Err(bad(format!(
                 "H is a device handle tagged \"{tag}\", which this backend cannot read; \
                  it came from another backend's compute_h"
             ))),
@@ -438,11 +432,8 @@ impl<C: Curve> HPolyOf<C> {
 }
 
 /// The five MSM results, stages 5-9.
-pub type MsmOutputs = MsmOutputsOf<Bn254>;
-
-/// [`MsmOutputs`] on curve `C`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MsmOutputsOf<C: Curve> {
+pub struct MsmOutputs<C: Curve> {
     pub a_g1: C::G1,
     pub b_g2: C::G2,
     pub b_g1: C::G1,
@@ -575,7 +566,7 @@ pub trait PreparedCircuit<C: Curve = Bn254>: Send + Sync {
         &self,
         witness: &[C::ScalarField],
         t: &mut StageTimings,
-    ) -> Result<HPolyOf<C>, ProveError>;
+    ) -> Result<HPoly<C>, ProveError>;
 
     /// Stages 5-9. `h` must be the value [`Self::compute_h`] returned on this same
     /// circuit; passing one from a different circuit is a caller error and backends are
@@ -583,9 +574,9 @@ pub trait PreparedCircuit<C: Curve = Bn254>: Send + Sync {
     fn msms(
         &self,
         witness: &[C::ScalarField],
-        h: &HPolyOf<C>,
+        h: &HPoly<C>,
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<C>, ProveError>;
+    ) -> Result<MsmOutputs<C>, ProveError>;
 
     /// Stages 0-9 in one call, which is the shape [`prove::prove`] drives.
     ///
@@ -600,7 +591,7 @@ pub trait PreparedCircuit<C: Curve = Bn254>: Send + Sync {
         &self,
         witness: &[C::ScalarField],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<C>, ProveError> {
+    ) -> Result<MsmOutputs<C>, ProveError> {
         let h = stage!("stages 0-4 compute_h (generic)", self.compute_h(witness, t))?;
         stage!("stages 5-9 msms (generic)", self.msms(witness, &h, t))
     }
@@ -618,7 +609,7 @@ pub trait PreparedCircuit<C: Curve = Bn254>: Send + Sync {
         a_rows: &[C::ScalarField],
         b_rows: &[C::ScalarField],
         t: &mut StageTimings,
-    ) -> Result<MsmOutputsOf<C>, ProveError> {
+    ) -> Result<MsmOutputs<C>, ProveError> {
         let _ = (witness, a_rows, b_rows, t);
         Err(ProveError::Backend {
             backend: self.backend_name(),
@@ -632,7 +623,7 @@ pub trait PreparedCircuit<C: Curve = Bn254>: Send + Sync {
     /// implemented it: `None`, rather than a silent empty vector that would read as "H is
     /// fine" in a trace. Forcing the copy is the round trip [`HPoly`] exists to avoid, and
     /// [`crate::trace`] is the only caller.
-    fn h_to_host(&self, h: &HPolyOf<C>) -> Option<Vec<C::ScalarField>> {
+    fn h_to_host(&self, h: &HPoly<C>) -> Option<Vec<C::ScalarField>> {
         h.to_host().map(<[C::ScalarField]>::to_vec)
     }
 }
@@ -642,7 +633,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    fn device(tag: &'static str, data: Arc<dyn std::any::Any + Send + Sync>) -> HPoly {
+    fn device(tag: &'static str, data: Arc<dyn std::any::Any + Send + Sync>) -> HPoly<Bn254> {
         HPoly::Device { tag, len: 4, data }
     }
 
@@ -662,7 +653,7 @@ mod tests {
     fn require_handle_accepts_own_handle_and_host_vectors() {
         let own = device("cuda", Arc::new(7u32));
         assert_eq!(own.require_handle::<u32>("cuda").unwrap(), Some(&7));
-        let host = HPoly::Host(vec![]);
+        let host = HPoly::<Bn254>::Host(vec![]);
         assert!(host.require_handle::<u32>("cuda").unwrap().is_none());
     }
 

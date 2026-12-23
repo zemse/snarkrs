@@ -59,7 +59,7 @@ fn the_toy_zkey_proves_against_gnarks_own_vk() {
     assert!(aw[nc..].iter().chain(&bw[nc..]).all(Zero::is_zero));
 
     // snarkrs' zkey path. `prove` checks the result against the zkey's own vk.
-    let circuit = CpuBackend::new().prepare(key).unwrap();
+    let circuit = CpuBackend::<Bn254>::new().prepare(key).unwrap();
     let mut rng = StdRng::seed_from_u64(11);
     let proof =
         snarkrs_groth16::prove::prove(&*circuit, &w, &mut rng, &mut StageTimings::default())

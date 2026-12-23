@@ -4,7 +4,7 @@
 //! 4-pair multi-Miller loop with `A` negated so the check is `product == 1` and only one
 //! final exponentiation is needed.
 
-use crate::{Groth16Curve, ProofOf};
+use crate::{Groth16Curve, Proof};
 use ark_ec::pairing::MillerLoopOutput;
 use rayon::prelude::*;
 use snarkrs_field::*;
@@ -47,7 +47,7 @@ pub enum VerifyError {
 pub fn verify<C: Groth16Curve>(
     vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
-    proof: &ProofOf<C>,
+    proof: &Proof<C>,
 ) -> Result<(), VerifyError> {
     verify_with(vk, public, proof, Blinding::Require)
 }
@@ -58,7 +58,7 @@ pub fn verify<C: Groth16Curve>(
 fn checked_pairing<C: Groth16Curve>(
     vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
-    proof: &ProofOf<C>,
+    proof: &Proof<C>,
 ) -> Result<(), VerifyError> {
     let (points, pairing) = rayon::join(
         || check_proof(proof),
@@ -75,7 +75,7 @@ fn checked_pairing<C: Groth16Curve>(
 pub fn verify_with<C: Groth16Curve>(
     vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
-    proof: &ProofOf<C>,
+    proof: &Proof<C>,
     blinding: Blinding,
 ) -> Result<(), VerifyError> {
     vk.check_structure_with(blinding)?;
@@ -83,7 +83,7 @@ pub fn verify_with<C: Groth16Curve>(
 }
 
 /// The three proof elements, checked as [`verify`] documents.
-pub fn check_proof<C: Curve>(proof: &ProofOf<C>) -> Result<(), VerifyError> {
+pub fn check_proof<C: Curve>(proof: &Proof<C>) -> Result<(), VerifyError> {
     let bad = |what| Err(VerifyError::InvalidProof(what));
     if proof.a.infinity {
         return bad("A is the point at infinity");
@@ -118,7 +118,7 @@ pub fn check_proof<C: Curve>(proof: &ProofOf<C>) -> Result<(), VerifyError> {
 pub fn verify_unchecked<C: Groth16Curve>(
     vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
-    proof: &ProofOf<C>,
+    proof: &Proof<C>,
 ) -> Result<(), VerifyError> {
     let l_bar = aggregate_public(vk, public)?;
 
@@ -145,7 +145,7 @@ pub fn verify_unchecked<C: Groth16Curve>(
 pub fn verify_cached<C: Groth16Curve>(
     vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
-    proof: &ProofOf<C>,
+    proof: &Proof<C>,
 ) -> Result<(), VerifyError> {
     verify_cached_with(vk, public, proof, Blinding::Require)
 }
@@ -154,7 +154,7 @@ pub fn verify_cached<C: Groth16Curve>(
 pub fn verify_cached_with<C: Groth16Curve>(
     vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
-    proof: &ProofOf<C>,
+    proof: &Proof<C>,
     blinding: Blinding,
 ) -> Result<(), VerifyError> {
     vk.check_structure_with(blinding)?;
@@ -164,7 +164,7 @@ pub fn verify_cached_with<C: Groth16Curve>(
 fn checked_pairing_cached<C: Groth16Curve>(
     vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
-    proof: &ProofOf<C>,
+    proof: &Proof<C>,
 ) -> Result<(), VerifyError> {
     let (points, pairing) = rayon::join(
         || check_proof(proof),
@@ -400,7 +400,7 @@ mod tests {
         // delta = d and IC = [k0, k1] in the exponent, `A = a + b`, `B = 1` and
         // `C = (A - a*b - g*(k0 + k1*x)) / d` satisfy the check for public input x.
         let (a, b, g, d, k0, k1) = (3u64, 5, 7, 11, 13, 17);
-        let key = |shift: u64| VerifyingKey {
+        let key = |shift: u64| VerifyingKey::<Bn254> {
             alpha_g1: g1(a),
             beta_g2: g2(b),
             gamma_g2: g2(g + shift),

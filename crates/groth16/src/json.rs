@@ -29,7 +29,7 @@
 //! `anyhow` does not appear here. A library that returns `anyhow::Error` forces the choice on
 //! everything downstream, and `snarkrs-wgpu`'s wasm entry point turns errors into `JsError`.
 
-use crate::ProofOf;
+use crate::Proof;
 use serde_json::Value;
 use snarkrs_field::*;
 pub use snarkrs_formats::json::{dec, JsonError};
@@ -83,7 +83,7 @@ fn g2_string<C: Curve>(p: &C::G2Affine) -> String {
 /// `proof.json` in snarkjs' key order. Written by hand rather than through `serde_json`
 /// because `serde_json`'s default map is sorted, which would emit `curve` first and make
 /// a diff against snarkjs' own output unreadable. The bytes are still ordinary JSON.
-pub fn proof_to_string<C: Curve>(p: &ProofOf<C>) -> String {
+pub fn proof_to_string<C: Curve>(p: &Proof<C>) -> String {
     format!(
         "{{\n \"pi_a\": {},\n \"pi_b\": {},\n \"pi_c\": {},\n \"protocol\": \"groth16\",\n \"curve\": \"{}\"\n}}\n",
         g1_string::<C>(&p.a),
@@ -114,7 +114,7 @@ pub fn read_g2<C: Curve>(v: &Value, what: &str) -> Result<C::G2Affine, JsonError
 
 /// A proof as snarkjs writes it, on curve `C`. The `curve` tag, when present, must be the
 /// name snarkjs writes for `C`.
-pub fn proof_from_value<C: Curve>(v: &Value) -> Result<ProofOf<C>, JsonError> {
+pub fn proof_from_value<C: Curve>(v: &Value) -> Result<Proof<C>, JsonError> {
     proof_from_value_with::<C>(v, Strictness::Compatible)
 }
 
@@ -122,7 +122,7 @@ pub fn proof_from_value<C: Curve>(v: &Value) -> Result<ProofOf<C>, JsonError> {
 pub fn proof_from_value_with<C: Curve>(
     v: &Value,
     strictness: Strictness,
-) -> Result<ProofOf<C>, JsonError> {
+) -> Result<Proof<C>, JsonError> {
     // The protocol/curve tags are cheap to check and turn "the pairing failed" into
     // "you handed me a plonk proof", which is a different bug entirely.
     match v.get("protocol").and_then(Value::as_str) {
@@ -139,7 +139,7 @@ pub fn proof_from_value_with<C: Curve>(
         v.get(k)
             .ok_or_else(|| JsonError(format!("proof has no {k}")))
     };
-    Ok(ProofOf {
+    Ok(Proof {
         a: g1::<C>(field("pi_a")?, "pi_a", strictness)?,
         b: g2::<C>(field("pi_b")?, "pi_b", strictness)?,
         c: g1::<C>(field("pi_c")?, "pi_c", strictness)?,
@@ -166,7 +166,7 @@ pub fn public_from_value_with<F: PrimeField>(
 }
 
 /// Parse a whole `proof.json` document, on curve `C`.
-pub fn proof_from_str<C: Curve>(text: &str) -> Result<ProofOf<C>, JsonError> {
+pub fn proof_from_str<C: Curve>(text: &str) -> Result<Proof<C>, JsonError> {
     proof_from_str_with::<C>(text, Strictness::Compatible)
 }
 
@@ -174,7 +174,7 @@ pub fn proof_from_str<C: Curve>(text: &str) -> Result<ProofOf<C>, JsonError> {
 pub fn proof_from_str_with<C: Curve>(
     text: &str,
     strictness: Strictness,
-) -> Result<ProofOf<C>, JsonError> {
+) -> Result<Proof<C>, JsonError> {
     let v: Value = serde_json::from_str(text)
         .map_err(|e| JsonError(format!("proof is not valid JSON: {e}")))?;
     proof_from_value_with::<C>(&v, strictness)

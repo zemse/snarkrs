@@ -4,7 +4,7 @@
 //! the key; the deterministic trace (H chunk by chunk, all five MSM results, the proof
 //! under the trace's fixed blinders) equals `ArkCpuBackend`'s row for row; a randomly
 //! blinded proof verifies here and, with `SNARKJS` set to 0.7.6, in snarkjs. The same for
-//! `BlsCpuBackend::constant_work`, whose trace equals the variable backend's.
+//! `CpuBackend::<Bls12_381>::constant_work`, whose trace equals the variable backend's.
 //! `G16_BLS_ARTIFACTS` names another directory of artifacts.
 
 mod resources {
@@ -21,7 +21,7 @@ use ark_std::UniformRand;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::ark_cpu::ArkCpuBackend;
-use snarkrs_groth16::bls_cpu::{check_key, BlsCpuBackend};
+use snarkrs_groth16::{bls_cpu::check_key, cpu::CpuBackend};
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
 
 /// Every artifact under `G16_BLS_ARTIFACTS`, else the checkout's `bench/artifacts-bls12381`;
@@ -74,7 +74,7 @@ fn keys_pass_the_batched_subgroup_check() {
 fn trace_equals_ark_cpu() {
     for (name, dir) in artifacts("trace_equals_ark_cpu") {
         let (pk, w) = load(&dir);
-        let fast = BlsCpuBackend::new().prepare(pk).unwrap();
+        let fast = CpuBackend::<Bls12_381>::new().prepare(pk).unwrap();
         let ark = ArkCpuBackend::<Bls12_381>::new()
             .prepare(load(&dir).0)
             .unwrap();
@@ -103,8 +103,12 @@ fn trace_equals_ark_cpu() {
 fn constant_work_trace_equals_variable() {
     for (name, dir) in artifacts("constant_work_trace_equals_variable") {
         let (pk, w) = load(&dir);
-        let constant = BlsCpuBackend::constant_work().prepare(pk).unwrap();
-        let variable = BlsCpuBackend::new().prepare(load(&dir).0).unwrap();
+        let constant = CpuBackend::<Bls12_381>::constant_work()
+            .prepare(pk)
+            .unwrap();
+        let variable = CpuBackend::<Bls12_381>::new()
+            .prepare(load(&dir).0)
+            .unwrap();
         let mut rng = StdRng::seed_from_u64(0xc0);
         let n = w.len();
         let v = Fr::rand(&mut rng);
@@ -155,9 +159,14 @@ fn proofs_verify_here_and_in_snarkjs() {
         for constant_work in [false, true] {
             let (pk, w) = load(&dir);
             let (circuit, name) = match constant_work {
-                false => (BlsCpuBackend::new().prepare(pk).unwrap(), name.clone()),
+                false => (
+                    CpuBackend::<Bls12_381>::new().prepare(pk).unwrap(),
+                    name.clone(),
+                ),
                 true => (
-                    BlsCpuBackend::constant_work().prepare(pk).unwrap(),
+                    CpuBackend::<Bls12_381>::constant_work()
+                        .prepare(pk)
+                        .unwrap(),
                     format!("{name}-constant"),
                 ),
             };
