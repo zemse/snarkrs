@@ -273,7 +273,7 @@ fn a_vkey_names_its_curve() {
             .unwrap()
             .to_string();
         assert!(e.contains("not less than the field modulus"), "{e}");
-        let q = format!("\"{}\"", num_bigint::BigUint::from(Fq::MODULUS));
+        let q = format!("\"{}\"", snarkrs_field::biguint::modulus::<Fq>());
         let e = VerifyingKey::<Bls12_381>::from_json_str(&text.replacen(&x, &q, 1))
             .err()
             .unwrap()

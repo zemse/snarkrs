@@ -25,7 +25,7 @@ use std::process::{Child, Command, Stdio};
 use ark_ec::short_weierstrass::SWCurveConfig;
 use num_bigint::BigUint;
 use snarkrs_field::bls12_381::{g1, g2, Fq, Fq2, Fr, G1Affine, G2Affine};
-use snarkrs_field::{Field, PrimeField};
+use snarkrs_field::Field;
 
 /// anvil's first well-known dev account.
 const DEV_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
@@ -259,11 +259,11 @@ impl Calldata {
 }
 
 fn p() -> BigUint {
-    Fq::MODULUS.into()
+    snarkrs_field::biguint::modulus::<Fq>()
 }
 
 fn r() -> BigUint {
-    Fr::MODULUS.into()
+    snarkrs_field::biguint::modulus::<Fr>()
 }
 
 /// An `Fp` as calldata's `(hi, lo)`.
@@ -276,7 +276,7 @@ fn join(hi: &BigUint, lo: &BigUint) -> BigUint {
 }
 
 fn fp_words(x: &Fq) -> [BigUint; 2] {
-    split(&x.into_bigint().into())
+    split(&snarkrs_field::biguint::to_biguint(x))
 }
 
 /// A point on `y^2 = x^3 + b` outside the order-r subgroup, from the smallest `x` that

@@ -60,7 +60,7 @@ fn public(dir: &Path) -> Vec<Fr> {
 
 fn decimal(s: &serde_json::Value) -> Fr {
     let n: num_bigint::BigUint = s.as_str().unwrap().parse().unwrap();
-    Fr::from(n)
+    snarkrs_field::biguint::from_biguint(&n)
 }
 
 /// snarkjs 0.7.6 as `SNARKJS` names it, or a skip.

@@ -75,7 +75,7 @@ pub fn parse<F: PrimeField>(
             excerpt(s)
         );
     }
-    let modulus: BigUint = F::MODULUS.into();
+    let modulus = snarkrs_field::biguint::modulus::<F>();
     if digits.len() > modulus.to_string().len() {
         return Err(DecimalError::NotBelowModulus(excerpt(s)));
     }
@@ -83,7 +83,7 @@ pub fn parse<F: PrimeField>(
     if n >= modulus {
         return Err(DecimalError::NotBelowModulus(excerpt(s)));
     }
-    Ok(F::from(n))
+    Ok(snarkrs_field::biguint::from_biguint(&n))
 }
 
 #[cfg(test)]

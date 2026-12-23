@@ -21,6 +21,7 @@ ark-ec.workspace = true
 ark-std.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
+num-bigint.workspace = true
 
 # `bls12_381::subgroup::os_rng`'s seed. Not on wasm32-unknown-unknown, where getrandom has
 # no source without its `wasm_js` feature and `os_rng` refuses instead. Declared because this

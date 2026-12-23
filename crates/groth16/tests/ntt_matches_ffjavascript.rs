@@ -35,7 +35,7 @@ fn vector_dir() -> Option<PathBuf> {
 
 fn fr(s: &str) -> Fr {
     let n: num_bigint::BigUint = s.parse().unwrap();
-    Fr::from(n)
+    snarkrs_field::biguint::from_biguint(&n)
 }
 
 #[test]

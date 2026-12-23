@@ -114,7 +114,7 @@ fn main() {
         }
         let mut x = num_bigint::BigUint::from_bytes_le(&le);
         x %= num_bigint::BigUint::from(1u8) << bits;
-        w.push(Fr::from(x.clone()));
+        w.push(snarkrs_field::biguint::from_biguint::<Fr>(&x));
         let mut sum: Lc = Vec::with_capacity(bits);
         let mut pow = one;
         for j in 0..bits {

@@ -422,7 +422,7 @@ fn boundary_blinders_still_produce_verifying_proofs() {
     // are the same element and that nothing in the pipeline treats the top of the range
     // specially.
     let r_minus_1 = {
-        let m: num_bigint::BigUint = Fr::MODULUS.into();
+        let m = snarkrs_field::biguint::modulus::<Fr>();
         Fr::from_le_bytes_mod_order(&(m - 1u32).to_bytes_le())
     };
     assert_eq!(r_minus_1, minus_one, "r-1 and -1 are the same element");

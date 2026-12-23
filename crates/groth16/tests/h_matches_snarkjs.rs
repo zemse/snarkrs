@@ -116,7 +116,7 @@ fn h_matches_snarkjs_element_by_element() {
         assert_eq!(got.len(), want.len(), "{name}: H length");
         for (i, (g, wexp)) in got.iter().zip(&want).enumerate() {
             let n: num_bigint::BigUint = wexp.parse().unwrap();
-            let expected = Fr::from(n);
+            let expected = snarkrs_field::biguint::from_biguint::<Fr>(&n);
             assert_eq!(*g, expected, "{name}: H[{i}]");
         }
         eprintln!("{name}: H matches snarkjs at all {} indices", got.len());

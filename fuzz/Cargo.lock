@@ -80,7 +80,7 @@ dependencies = [
  "fnv",
  "hashbrown 0.15.5",
  "itertools 0.13.0",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
  "zeroize",
@@ -100,7 +100,7 @@ dependencies = [
  "digest",
  "educe",
  "itertools 0.13.0",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-traits",
  "paste",
  "zeroize",
@@ -122,7 +122,7 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09be120733ee33f7693ceaa202ca41accd5653b779563608f1234f78ae07c4b3"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-traits",
  "proc-macro2",
  "quote",
@@ -154,7 +154,7 @@ dependencies = [
  "ark-std",
  "arrayvec",
  "digest",
- "num-bigint",
+ "num-bigint 0.4.8",
 ]
 
 [[package]]
@@ -764,6 +764,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "num-integer"
 version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1085,6 +1095,7 @@ dependencies = [
  "ark-ff",
  "ark-std",
  "getrandom",
+ "num-bigint 0.5.1",
  "rayon",
  "thiserror",
 ]
@@ -1096,7 +1107,7 @@ dependencies = [
  "ark-ff",
  "libc",
  "memmap2",
- "num-bigint",
+ "num-bigint 0.5.1",
  "rayon",
  "serde_json",
  "snarkrs-field",
@@ -1139,7 +1150,7 @@ dependencies = [
  "ark-ec",
  "ark-ff",
  "ark-std",
- "num-bigint",
+ "num-bigint 0.5.1",
  "rayon",
  "serde_json",
  "snarkrs-field",
@@ -1176,7 +1187,7 @@ name = "snarkrs-witness"
 version = "0.3.0"
 dependencies = [
  "libc",
- "num-bigint",
+ "num-bigint 0.5.1",
  "serde",
  "serde_json",
  "sha2",
