@@ -112,10 +112,9 @@ impl Kernels {
     /// Same, with a separate pipeline layout per entry point.
     ///
     /// One module, several layouts, which is what design §4's "one entry point per mode"
-    /// needs: `ntt_head_plain` declares 4 storage buffers and `ntt_head_join` declares 7, and
-    /// giving both the union of 8 would put the pair exactly at the browser floor with no
-    /// margin, which is the situation the split exists to escape. The module is still
-    /// compiled once, which matters because the shared `Fr` prelude is most of its bytes.
+    /// needs: `ntt_head` declares 4 storage buffers and `ntt_tail` declares 2, and each binds
+    /// only what it declares. The module is still compiled once, which matters because the
+    /// shared `Fr` prelude is most of its bytes.
     pub fn build_with_layouts(
         backend: &WgpuBackend,
         label: &str,

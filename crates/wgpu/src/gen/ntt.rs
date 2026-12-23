@@ -1,10 +1,6 @@
 //! Stages 1 to 3 in WGSL: the six NTTs, the bit-reverse, the `1/n` normalisation and the
-//! coset shift, plus the stage 4 epilogue.
-//!
-//! The `*_join_*` entry points are generated, tested and **not what the prover dispatches**.
-//! U7 measured the fusion against the standalone `h_join` kernel and it lost by 5% to 9% on
-//! every artifact; the table and the mechanism are on [`crate::stages::Stage4`]. They stay
-//! because the ranking is one machine's naga-to-MSL measurement and U14 re-runs it in Chrome.
+//! coset shift. Stage 4 is the standalone `h_join` kernel in [`crate::gen::pointwise`]: a
+//! join fused into the store of C's last batch measured 5% to 9% slower on every artifact.
 //!
 //! The algorithm is `snarkrs_ntt::CpuNtt`'s, and was `crates/metal/src/shaders/ntt.metal`'s
 //! until Metal moved to a DIF inverse and a DIT forward with no permuted load (e6a3465):
@@ -14,7 +10,7 @@
 //! butterfly order. What follows is about the four places WGSL forces a different *shape*
 //! from the MSL this was ported from, the head and tail kernels before e6a3465.
 //!
-//! # 1. One entry point per mode, because the Metal head needs eight storage buffers
+//! # 1. One entry point per mode, because the Metal head needed eight storage buffers
 //!
 //! `ntt.metal` had one head and one tail kernel taking `store_mode` as an argument (now one
 //! `g16_ntt_pass` with seven buffers, the Montgomery `h_mont` gone since BUG-31). Metal's
@@ -25,24 +21,15 @@
 //! `crate::device` measured that even the `Raised` profile on this M2 Max only reports 9
 //! under strict WebGPU compliance.
 //!
-//! Generating four entry points instead removes the dead bindings and the dispatch-uniform
-//! branch together, and costs nothing because the source is emitted anyway. Measured storage
-//! buffers per pipeline layout, counted by [`storage_buffers`] from the same table
-//! [`crate::ntt`] builds the layouts from:
+//! Generating a head and a tail entry point instead removes the dead bindings and the
+//! dispatch-uniform branch together, and costs nothing because the source is emitted
+//! anyway. Storage buffers per pipeline layout, counted by [`storage_buffers`] from the same
+//! table [`crate::ntt`] builds the layouts from:
 //!
-//! | entry point | storage buffers | design §4 claimed |
-//! |---|---|---|
-//! | `ntt_head_plain_k{K}` | 4 | 4 |
-//! | `ntt_head_join_k{K}` | **7** | 6 |
-//! | `ntt_tail_plain_k{K}` | 2 | 2 |
-//! | `ntt_tail_join_k{K}` | 6 | 6 |
-//!
-//! **The design is wrong about `ntt_head_join`, by one.** It counted `src`, `join_a`,
-//! `join_b`, `h_mont`, `h_std` and the twiddles and forgot the coset-power table. The head
-//! is the *only* batch of a transform whenever `log_n <= K`, so on any domain of 2^9 or
-//! smaller the joined batch is also the batch carrying the stage 2 coset shift and it has to
-//! read `ptab`. Seven is still one under the floor, so nothing has to change, but a design
-//! that says six leaves no margin for the reader who adds an eighth.
+//! | entry point | storage buffers |
+//! |---|---|
+//! | `ntt_head_k{K}` | 4 |
+//! | `ntt_tail_k{K}` | 2 |
 //!
 //! # 2. The tile size is a compile-time constant, so there is one pipeline per distinct `k`
 //!
@@ -74,7 +61,7 @@
 //!
 //! `unrestricted_pointer_parameters` ships in Chrome and Safari and is unimplemented in
 //! naga, so `g16_ntt_batch` cannot be a shared function the way it is in MSL. The batch body
-//! is emitted inline into each of the four entry points instead. It is about twenty lines;
+//! is emitted inline into both entry points instead. It is about twenty lines;
 //! the expensive code is behind `fr_mul` and `fr_add`, which are ordinary functions and are
 //! emitted once.
 //!
@@ -198,52 +185,23 @@ pub const BIND_SRC: u32 = 1;
 pub const BIND_DST: u32 = 2;
 pub const BIND_TW: u32 = 3;
 pub const BIND_PTAB: u32 = 4;
-pub const BIND_JOIN_A: u32 = 5;
-pub const BIND_JOIN_B: u32 = 6;
-pub const BIND_H_MONT: u32 = 7;
-pub const BIND_H_STD: u32 = 8;
 
-/// Which of the four entry points.
+/// Which of the two entry points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Mode {
     /// First batch of a transform: out of place, bit-reverse and load scale fused in.
     pub head: bool,
-    /// Last batch of C's forward transform: writes `H = a*b - x` instead of `x`.
-    pub join: bool,
 }
 
 impl Mode {
-    pub const HEAD_PLAIN: Self = Self {
-        head: true,
-        join: false,
-    };
-    pub const HEAD_JOIN: Self = Self {
-        head: true,
-        join: true,
-    };
-    pub const TAIL_PLAIN: Self = Self {
-        head: false,
-        join: false,
-    };
-    pub const TAIL_JOIN: Self = Self {
-        head: false,
-        join: true,
-    };
-    /// All four, in a fixed order, so a test can iterate them.
-    pub const ALL: [Self; 4] = [
-        Self::HEAD_PLAIN,
-        Self::HEAD_JOIN,
-        Self::TAIL_PLAIN,
-        Self::TAIL_JOIN,
-    ];
+    pub const HEAD: Self = Self { head: true };
+    pub const TAIL: Self = Self { head: false };
+    /// Both, in a fixed order, so a test can iterate them.
+    pub const ALL: [Self; 2] = [Self::HEAD, Self::TAIL];
 
     /// The entry point name at tile size `k`.
     pub fn entry(self, k: u32) -> String {
-        format!(
-            "ntt_{}_{}_k{k}",
-            if self.head { "head" } else { "tail" },
-            if self.join { "join" } else { "plain" }
-        )
+        format!("ntt_{}_k{k}", if self.head { "head" } else { "tail" })
     }
 
     /// Binding numbers this mode's pipeline layout must declare, params first.
@@ -255,18 +213,10 @@ impl Mode {
         let mut v = vec![BIND_PARAMS];
         if self.head {
             v.push(BIND_SRC);
-            if !self.join {
-                v.push(BIND_DST);
-            }
-        } else {
-            v.push(BIND_DST);
         }
-        v.push(BIND_TW);
+        v.extend([BIND_DST, BIND_TW]);
         if self.head {
             v.push(BIND_PTAB);
-        }
-        if self.join {
-            v.extend([BIND_JOIN_A, BIND_JOIN_B, BIND_H_MONT, BIND_H_STD]);
         }
         v
     }
@@ -278,7 +228,7 @@ impl Mode {
     }
 }
 
-/// Storage buffers the busiest of the four entry points declares. 7, see the module docs.
+/// Storage buffers the busier of the two entry points declares. 4, see the module docs.
 pub fn storage_buffers() -> u32 {
     Mode::ALL.iter().map(|m| m.storage_buffers()).max().unwrap()
 }
@@ -291,7 +241,7 @@ pub fn workgroup_bytes(k: u32, v: Variant) -> u64 {
     (v.bytes_per_elem() as u64) << k
 }
 
-/// The whole stages 1 to 3 module: the `Fr` prelude, then four entry points for each `k` in
+/// The whole stages 1 to 3 module: the `Fr` prelude, then both entry points for each `k` in
 /// `ks`, each at the workgroup size [`workgroup_for`] measured for its own tile.
 pub fn ntt_module(v: Variant, ks: &[u32]) -> String {
     ntt_module_at(v, ks, None)
@@ -373,12 +323,12 @@ pub fn ntt_module_at(v: Variant, ks: &[u32], workgroup: Option<u32>) -> String {
     s
 }
 
-/// Every module-scope declaration the four entry points draw from.
+/// Every module-scope declaration the two entry points draw from.
 ///
-/// All nine bindings are declared once even though no entry point uses more than eight of
-/// them. WebGPU validates a pipeline layout against the entry point's *static* resource
-/// interface, so a variable a given entry point never reads costs it nothing and does not
-/// have to appear in its layout. That is what makes the split worth doing at all.
+/// All five bindings are declared once even though the tail uses three of them. WebGPU
+/// validates a pipeline layout against the entry point's *static* resource interface, so a
+/// variable a given entry point never reads costs it nothing and does not have to appear in
+/// its layout. That is what makes the split worth doing at all.
 fn prelude() -> String {
     format!(
         "
@@ -414,11 +364,6 @@ struct NttParams {{
 // shift^j for j in [0, n), a primitive 2n-th root's powers. NOT the twiddles; see
 // snarkrs_groth16::cpu::CpuCircuit::new for why that specific element.
 @group(0) @binding({BIND_PTAB}) var<storage, read> PTAB: array<Fr>;
-// Join only: the two coset vectors stage 4 multiplies, and H in both encodings.
-@group(0) @binding({BIND_JOIN_A}) var<storage, read> JOIN_A: array<Fr>;
-@group(0) @binding({BIND_JOIN_B}) var<storage, read> JOIN_B: array<Fr>;
-@group(0) @binding({BIND_H_MONT}) var<storage, read_write> H_MONT: array<Fr>;
-@group(0) @binding({BIND_H_STD}) var<storage, read_write> H_STD: array<Fr>;
 
 // Built limb by limb and not as `Fr(P.ks0, ..)`. Safari emits a WGSL array value
 // constructor as a Metal `array<unsigned, 8>(..)`, which does not compile, and every
@@ -604,32 +549,7 @@ fn entry_point(m: Mode, k: u32, workgroup: u32) -> String {
     } else {
         "base + (m << P.s0)"
     };
-    if m.join {
-        writeln!(s, "        let i = {index};").unwrap();
-        writeln!(
-            s,
-            "        // Stage 4, fused. No division by Z(coset): snarkjs' joinABC computes\n\
-             \x20       // exactly a*b - c and the Z is already folded into the zkey's\n\
-             \x20       // section 9 bases. See crates/metal/src/shaders/pointwise.metal."
-        )
-        .unwrap();
-        writeln!(
-            s,
-            "        let h = fr_sub(fr_mul(JOIN_A[i], JOIN_B[i]), SH{k}[m]);"
-        )
-        .unwrap();
-        writeln!(s, "        H_MONT[i] = h;").unwrap();
-        writeln!(
-            s,
-            "        // Standard form for stage 9: a window digit of a Montgomery\n\
-             \x20       // representative is a digit of a*R mod r, a different number.\n\
-             \x20       // fr_from_mont is a Montgomery multiply by the integer 1."
-        )
-        .unwrap();
-        writeln!(s, "        H_STD[i] = fr_from_mont(h);").unwrap();
-    } else {
-        writeln!(s, "        DST[{index}] = SH{k}[m];").unwrap();
-    }
+    writeln!(s, "        DST[{index}] = SH{k}[m];").unwrap();
     s.push_str(&sf);
     writeln!(s, "}}").unwrap();
     s

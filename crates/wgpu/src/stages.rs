@@ -26,8 +26,8 @@
 //! Note the 20 and not Metal's 13. Two differences, both measured rather than chosen: the
 //! NTT tile here is 8 rather than Metal's 10, so a 2^18 transform is 6 + 6 + 6 rather than
 //! 9 + 9 (`gen::ntt::PREFERRED_FUSED`, where filling the workgroup budget measured 5x
-//! slower), and stage 4 is its own dispatch rather than fused ([`Stage4`], where the fusion
-//! measured 5% to 9% slower).
+//! slower), and stage 4 is its own `h_join` dispatch rather than fused into the store of
+//! C's last batch, which measured 5% to 9% slower on every artifact above 2^3.
 //!
 //! # What the host still does per proof
 //!
@@ -41,14 +41,13 @@
 //! Everything else the kernels read is witness independent and is uploaded once in
 //! [`HStages::new`]: the concatenated CSR, both twiddle tables and the coset power table.
 //!
-//! # Ordering, which is this module's responsibility on both paths
+//! # Ordering, which is this module's responsibility
 //!
 //! Stage 4 computes `H[i] = A[i]*B[i] - C[i]` where `A` and `B` must already hold their
 //! **coset evaluations**. The encoder runs A's chain, then B's, then C's, and WebGPU orders
 //! dispatches within one compute pass and makes each one's writes visible to the next, so by
-//! the time stage 4 runs the other two are finished. Nothing in [`crate::ntt`] can check
-//! this: `Epilogue::Join` will happily join against a half-transformed A, and `h_join` will
-//! happily read one.
+//! the time stage 4 runs the other two are finished. Nothing in [`crate::pointwise`] can
+//! check this: `h_join` will happily read a half-transformed A.
 
 use std::sync::{Arc, Mutex};
 
@@ -60,7 +59,7 @@ use web_time::Instant;
 
 use crate::device::{bad, WgpuBackend};
 use crate::gather::{fr_buffer, fr_from_words, CsrTables, GatherAbc};
-use crate::ntt::{Direction, Epilogue, Ntt, NttTables, Scale, Transform};
+use crate::ntt::{Direction, Ntt, NttTables, Scale, Transform};
 use crate::params::ParamRing;
 use crate::pointwise::HJoin;
 use crate::readback::{Readback, Seal};
@@ -75,80 +74,13 @@ pub const TAG: &str = "wgpu";
 /// Bytes one `Fr` occupies on the device.
 const FR_BYTES: u64 = (LIMBS * 4) as u64;
 
-/// Which implementation of stage 4 runs.
-///
-/// # The default is not the one design §4 and §8 specify, because the fusion loses
-///
-/// Both are implemented, both are checked against `snarkrs_groth16::cpu` on every artifact, and
-/// the design says to ship [`Self::Fused`]. Measured GPU wall time for one whole
-/// `compute_h`, interleaved, nine reps each, medians, M2 Max through naga to MSL,
-/// `tests/stages.rs::the_fusion_is_measured_and_not_assumed`:
-///
-/// ```text
-/// artifact       domain  batches   fused us   alone us   ratio
-/// tiny_mul       2^3           1        744        739   1.007
-/// js_1x1_d8      2^12          2       2832       2693   1.052
-/// js_2x2_d16     2^14          2       3138       2933   1.070
-/// js_2x2_d32     2^15          2       5002       4596   1.088
-/// js_8x8_d32     2^17          3      13949      12857   1.085
-/// js_16x16_d32   2^18          3      22469      20783   1.081
-/// ```
-///
-/// The fusion is 5.2% to 8.8% slower on every artifact above 2^3, reproducibly. Six runs
-/// (three debug, three release) put the median between 1.072 and 1.081 and none has put any
-/// artifact above 2^3 below 1.04. The 2^3 row is nearly all fence and dispatch overhead (an
-/// empty submit plus its fence measures 22 us in release and 70 in debug) and has swung
-/// between 1.01 and 2.04 across runs, so it is printed and not read. The rows that carry
-/// the result are 2^17 and 2^18, which have reproduced at 1.08 in every run.
-///
-/// This is the fourth design decision in a row inherited from `snarkrs-metal` that did not
-/// survive being measured, after `gather_abc`'s workgroup size, the NTT's, and the NTT's
-/// fused-pass count.
-///
-/// The mechanism is in the doc comment on that test. The short version is that the design
-/// counts bytes moved and the last batch of a multi-batch transform is **strided**, so the
-/// four extra streams the join adds are uncoalesced where `h_join` reads and writes them
-/// contiguously. That is a hypothesis with the right sign, not a proof.
-///
-/// naga to MSL on Apple silicon. Chrome compiles through Tint, so U14 re-runs this; the test
-/// asserts that the *default* is the faster of the two rather than asserting today's answer,
-/// so a flip fails loudly instead of shipping quietly.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Stage4 {
-    /// Fused into the store epilogue of the last batch of C's forward transform.
-    ///
-    /// Saves one write of C and one read of A, B and C on paper, one dispatch, and the
-    /// whole `h_join` module. Measured slower anyway; see the table above. Kept, selectable
-    /// and tested, because the ranking is a naga-to-MSL measurement on one machine and
-    /// because it is the shape `snarkrs-metal` ships.
-    Fused,
-    /// The standalone `h_join` kernel, with C's forward transform written out in full first.
-    ///
-    /// The default, on the measurement above. Also the only device implementation of stage 4
-    /// that shares nothing with the NTT but the `Fr` prelude, which is what makes running
-    /// both paths in `tests/stages.rs` two independent statements rather than one repeated.
-    ///
-    /// The cost it does carry is at prepare time, not per proof: its module is 30.3 KiB and
-    /// takes **76 ms of naga cold and 2.2 ms warm**, against 1.7 ms saved per proof at 2^18.
-    /// Both numbers are real and they measure different things: Metal keeps an on-disk
-    /// function cache, so 76 ms is what a shader nobody has ever compiled on this machine
-    /// costs and 2.2 ms is every run after that. U6 hit the same 25x gap on the NTT module.
-    /// Break-even against the fused path is one proof warm and about 45 cold. In Chrome,
-    /// where a 30 KiB module measures 7 to 9 ms, it is under 5 either
-    /// way. A prover that only ever proves once, on a cold cache, natively, would be better
-    /// off with [`Self::Fused`] and no `HJoin` at all; U11 can make that call with a
-    /// whole-proof denominator in front of it.
-    #[default]
-    Standalone,
-}
-
 // ---------------------------------------------------------------------------
 // Per-proof scratch, pooled
 // ---------------------------------------------------------------------------
 
 /// One in-flight proof's device memory: the three domain vectors, one transform temporary,
-/// the packed witness and the parameter ring. The standalone join writes its two H outputs
-/// over the temporary and C, both dead by then.
+/// the packed witness and the parameter ring. The join writes its two H outputs over the
+/// temporary and C, both dead by then.
 ///
 /// **`t` is not an optimisation, it is required.** The NTT head reads `SRC[reverse(i)]` and
 /// writes `DST[i]`, and the reversed index of one workgroup's slice lands in another's, so
@@ -182,21 +114,14 @@ struct Scratch {
     witness_std: wgpu::Buffer,
     a: wgpu::Buffer,
     b: wgpu::Buffer,
-    /// Also `H` in standard form, the buffer stage 9 reads, after the standalone `h_join`:
+    /// Also `H` in standard form, the buffer stage 9 reads, after `h_join`:
     /// it writes each element over the `C` it has just read. 134 MB at 2^22.
     c: wgpu::Buffer,
     /// The inverse transforms' output and the forward ones' input, dead once the last
-    /// forward transform has read it. So the standalone `h_join` writes `H` in Montgomery
+    /// forward transform has read it. So `h_join` writes `H` in Montgomery
     /// form here rather than into a buffer of its own: the MSM reads `h_std`, and the
     /// Montgomery copy is for [`WgpuHandle::to_host`] alone. 134 MB at 2^22.
     t: wgpu::Buffer,
-    /// `H` in Montgomery and in standard form on the [`Stage4::Fused`] path, whose last
-    /// transform still reads `t` while it writes `H`, and never materialises `C`.
-    /// Allocated the first time that path runs.
-    h_fused: Option<(wgpu::Buffer, wgpu::Buffer)>,
-    /// Whether the last proof on this set ran [`Stage4::Fused`], so which of `t` and `c`
-    /// or `h_fused` holds its `H`.
-    fused: bool,
     ring: ParamRing,
     /// Refuses an `H` the GPU did not finish computing. See [`Seal`].
     seal: Seal,
@@ -305,32 +230,26 @@ impl HStages {
         self.ntt.batches().iter().map(|b| (b.s0, b.k)).collect()
     }
 
-    /// Dispatches one [`Self::compute_h`] encodes at `mode`.
+    /// Dispatches one [`Self::compute_h`] encodes.
     ///
     /// The gather is one dispatch below a 2^23 domain on a CSR that fits one storage binding
-    /// (one per row chunk past that, see [`CsrTables`]) and the standalone join one below a
-    /// 2^24 one (128 threads against 256), but both are computed rather than assumed so the
-    /// number stays right when a bigger artifact arrives.
-    pub fn dispatches(&self, mode: Stage4) -> u32 {
+    /// (one per row chunk past that, see [`CsrTables`]) and the join one below a 2^24 one
+    /// (128 threads against 256), but both are computed rather than assumed so the number
+    /// stays right when a bigger artifact arrives.
+    pub fn dispatches(&self) -> u32 {
         let n = self.domain.size() as u32;
-        let joins = match mode {
-            Stage4::Fused => 0,
-            Stage4::Standalone => self.join.dispatches(n),
-        };
-        self.gather.dispatches(&self.csr) + 6 * self.ntt.dispatches() as u32 + joins
+        self.gather.dispatches(&self.csr)
+            + 6 * self.ntt.dispatches() as u32
+            + self.join.dispatches(n)
     }
 
     /// Parameter ring slots one proof consumes. Same count as [`Self::dispatches`], because
     /// every dispatch takes exactly one block.
     fn ring_slots(&self) -> u32 {
-        self.dispatches(Stage4::Standalone).max(1)
+        self.dispatches().max(1)
     }
 
     /// Scratch for one proof, from the pool or newly allocated.
-    ///
-    /// Sized for the standalone path's ring even when the fused path runs, because a pooled
-    /// scratch outlives the mode it was first created under and a ring that is one slot
-    /// short fails at `push` rather than at allocation.
     ///
     /// The flag is whether the set is new, so its first submission also pays the device's
     /// zeroing of every buffer in it.
@@ -346,8 +265,6 @@ impl HStages {
             b: fr_buffer(backend, "g16 b", n)?,
             c: fr_buffer(backend, "g16 c", n)?,
             t: fr_buffer(backend, "g16 t", n)?,
-            h_fused: None,
-            fused: false,
             ring: ParamRing::new(backend, "g16 stage 0-4 params", self.ring_slots())?,
             seal: Seal::new(backend, "g16 stages 0-4 seal")?,
             pack: Vec::with_capacity(self.n_vars * LIMBS),
@@ -355,25 +272,13 @@ impl HStages {
         Ok((sc, true))
     }
 
-    /// Device bytes one pooled scratch set holds on the standalone path: four domain
-    /// vectors plus the witness in both encodings, at 32 bytes an element. 40.6 MiB at
-    /// `js_16x16_d32`. The fused path adds two.
+    /// Device bytes one pooled scratch set holds: four domain vectors plus the witness in
+    /// both encodings, at 32 bytes an element. 40.6 MiB at `js_16x16_d32`.
     pub fn scratch_bytes(&self) -> u64 {
         (4 * self.domain.size() as u64 + 2 * self.n_vars as u64) * FR_BYTES
     }
 
-    /// Stages 0 to 4 in one submit, at [`Stage4::default`]. `H` stays on the device.
-    pub async fn compute_h(
-        &self,
-        backend: &WgpuBackend,
-        witness: &[Fr],
-        t: &mut StageTimings,
-    ) -> Result<HPoly, ProveError> {
-        self.compute_h_with(backend, witness, Stage4::default(), t)
-            .await
-    }
-
-    /// Same, with stage 4's implementation chosen.
+    /// Stages 0 to 4 in one submit. `H` stays on the device.
     ///
     /// # Timing attribution, stated because it would otherwise be invented
     ///
@@ -383,22 +288,19 @@ impl HStages {
     /// * `gather_us` is **all** the host work: the witness limb split, the `write_buffer`,
     ///   the parameter blocks and the bind groups, and the encoding.
     /// * `ntt_us` is submit to fence, so it is GPU wall time and nothing else.
-    /// * `pointwise_us` is **zero on both paths**, because stage 4 is not a separate
-    ///   submission on either.
+    /// * `pointwise_us` is **zero**, because stage 4 is not a separate submission.
     ///
     /// The host half is not a rounding error and lumping it into `ntt_us` produced a wrong
-    /// conclusion once already while this unit was being written: with the two together, the
-    /// fused path measured slower than the standalone one at 2^3, where there is no GPU work
+    /// conclusion once already while this unit was being written: at 2^3 there is no GPU work
     /// to speak of and the whole number is host time.
     ///
     /// Per-stage numbers need GPU timestamp queries, which is U11's, and design §7 already
     /// records that Dawn quantises resolved timestamps to 65,536 ns so even those will not
     /// resolve a sub-millisecond stage.
-    pub async fn compute_h_with(
+    pub async fn compute_h(
         &self,
         backend: &WgpuBackend,
         witness: &[Fr],
-        mode: Stage4,
         t: &mut StageTimings,
     ) -> Result<HPoly, ProveError> {
         if witness.len() != self.n_vars {
@@ -408,15 +310,7 @@ impl HStages {
             });
         }
         let n = self.domain.size() as u32;
-        let (mut sc, mut fresh) = self.take_scratch(backend)?;
-        sc.fused = mode == Stage4::Fused;
-        if sc.fused && sc.h_fused.is_none() {
-            sc.h_fused = Some((
-                fr_buffer(backend, "g16 h_mont", n)?,
-                fr_buffer(backend, "g16 h_std", n)?,
-            ));
-            fresh = true;
-        }
+        let (mut sc, fresh) = self.take_scratch(backend)?;
 
         // Host work, and all of it: a limb split per entry into a reused staging vector,
         // then one `write_buffer`. No Montgomery reduction anywhere; see the module docs.
@@ -442,8 +336,7 @@ impl HStages {
             &sc.c,
         )?;
 
-        // The six transforms, in the order the fusion depends on: A's pair, then B's, then
-        // C's, so that A and B hold their coset evaluations before C's last batch joins.
+        // The six transforms: A's pair, then B's, then C's, all before the join reads them.
         let mut planned = Vec::with_capacity(6);
         for vi in 0..3usize {
             let v = match vi {
@@ -464,12 +357,10 @@ impl HStages {
                     scale: Scale::SizeInv,
                     src: v,
                     dst: &sc.t,
-                    epilogue: Epilogue::Plain,
                 },
             )?);
             // Stages 2 and 3: the coset shift applied on load, then the forward transform
-            // back into v. Stage 4 rides out on the last store of the last vector.
-            let join = mode == Stage4::Fused && vi == 2;
+            // back into v.
             planned.push(self.ntt.plan(
                 backend,
                 &self.tables,
@@ -479,29 +370,14 @@ impl HStages {
                     scale: Scale::CosetPowers,
                     src: &sc.t,
                     dst: v,
-                    epilogue: if join {
-                        Epilogue::Join {
-                            a: &sc.a,
-                            b: &sc.b,
-                            h_mont: &sc.h_fused.as_ref().expect("allocated above").0,
-                            h_std: &sc.h_fused.as_ref().expect("allocated above").1,
-                        }
-                    } else {
-                        Epilogue::Plain
-                    },
                 },
             )?);
         }
 
-        let standalone = (mode == Stage4::Standalone)
-            .then(|| -> Result<_, ProveError> {
-                let offsets = self.join.plan(n, &mut sc.ring)?;
-                let bind = self
-                    .join
-                    .bind(backend, &sc.ring, n, &sc.a, &sc.b, &sc.c, &sc.t)?;
-                Ok((offsets, bind))
-            })
-            .transpose()?;
+        let join_offsets = self.join.plan(n, &mut sc.ring)?;
+        let join_bind = self
+            .join
+            .bind(backend, &sc.ring, n, &sc.a, &sc.b, &sc.c, &sc.t)?;
 
         sc.ring.flush(backend);
 
@@ -523,9 +399,7 @@ impl HStages {
             for p in &planned {
                 self.ntt.encode(&mut pass, p)?;
             }
-            if let Some((offsets, bind)) = &standalone {
-                self.join.encode(&mut pass, bind, n, offsets)?;
-            }
+            self.join.encode(&mut pass, &join_bind, n, &join_offsets)?;
             // Last, so the token is present only if the join's last store is.
             sc.seal.dispatch(backend, &mut pass);
         }
@@ -662,25 +536,17 @@ impl WgpuHandle {
     /// built from the wrong one is wrong by a factor of R and fails verification with
     /// nothing else to go on.
     ///
-    /// On the standalone path this is the vector `C` was, which the join overwrites.
+    /// This is the vector `C` was, which the join overwrites.
     pub fn h_std(&self) -> &wgpu::Buffer {
-        let sc = self.sc();
-        match (&sc.h_fused, sc.fused) {
-            (Some((_, h)), true) => h,
-            _ => &sc.c,
-        }
+        &self.sc().c
     }
 
     /// `H` in **Montgomery form**, which is `snarkrs_gpu_layout::PackedFr` and arkworks' own
     /// internal representation. For further field arithmetic and for host comparisons.
     ///
-    /// On the standalone path this is the NTT scratch `t`, which the join overwrites.
+    /// This is the NTT scratch `t`, which the join overwrites.
     pub fn h_mont(&self) -> &wgpu::Buffer {
-        let sc = self.sc();
-        match (&sc.h_fused, sc.fused) {
-            (Some((h, _)), true) => h,
-            _ => &sc.t,
-        }
+        &self.sc().t
     }
 
     /// The witness stage 0 uploaded, in **Montgomery form**, `n_vars` elements.
@@ -706,11 +572,8 @@ impl WgpuHandle {
 
     /// The three coset vectors A, B and C, for a debugging dump.
     ///
-    /// C never holds its finished forward transform once stages 0 to 4 are done. On the
-    /// [`Stage4::Standalone`] path the join writes `H` in standard form over it
-    /// ([`Self::h_std`]); on the fused path the last batch writes `H` instead of C, which is
-    /// the write the fusion exists to save, so C holds the half-transformed vector (or, on a
-    /// single-batch domain, the raw gather output).
+    /// C never holds its finished forward transform once stages 0 to 4 are done: the join
+    /// writes `H` in standard form over it ([`Self::h_std`]).
     pub fn coset(&self) -> (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) {
         let s = self.sc();
         (&s.a, &s.b, &s.c)

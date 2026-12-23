@@ -1845,7 +1845,7 @@ fn eight_proofs_in_parallel_on_one_prepared_circuit_all_verify() {
 /// `StageTimings::msm_us` must not be charged for the time this proof spent waiting for
 /// another proof's GPU section.
 ///
-/// `compute_h` starts its clock inside `HStages::compute_h_with`, after the guard, so it is
+/// `compute_h` starts its clock inside `HStages::compute_h`, after the guard, so it is
 /// already honest. `msms` started its clock in `crate::backend` **before**
 /// `WgpuBackend::exclusive`, so a proof that queued behind another one billed itself for the
 /// other one's whole GPU section: at `js_16x16_d32` that is 900 ms of somebody else's MSM in

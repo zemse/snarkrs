@@ -11,15 +11,12 @@
 //! 2. **The coset shift**, which is the one part of stages 1 to 3 that is not a transform.
 //!    Checked as the whole `iNTT -> shift -> NTT` chain the prover runs, against the CPU
 //!    backend doing the same three steps.
-//! 3. **The fused stage 4 epilogue.** U7 owns wiring it, but this unit generates it, and a
-//!    kernel that ships untested until the unit after next is a kernel nobody checks.
-//! 4. **The floor, programmatically.** Workgroup storage, workgroup size and storage buffers
+//! 3. **The floor, programmatically.** Workgroup storage, workgroup size and storage buffers
 //!    per pipeline layout, computed from the generator rather than observed to work here.
 //!
 //! # The input rules, which exist because the last round's verifier found bugs that hid
 //!
-//! **Never symmetric.** The join test's `a` and `b` are different vectors, so an operand
-//! swap or an `a*a` has to change a number. The transform inputs are pseudo-random from a
+//! **Never constant.** The transform inputs are pseudo-random from a
 //! fixed seed, never constant and never a delta, because a constant vector transforms to
 //! `(n*c, 0, 0, ...)` and a wrong twiddle index is invisible on the zeros.
 //!
@@ -38,9 +35,7 @@ use snarkrs_ntt::{CpuNtt, Direction as CpuDirection};
 use snarkrs_wgpu::gather::{fr_buffer, fr_words};
 use snarkrs_wgpu::gen::ntt as wgsl;
 use snarkrs_wgpu::gen::ntt::Mode;
-use snarkrs_wgpu::{
-    Direction, Epilogue, LimitsProfile, Ntt, NttTables, ParamRing, Planned, Readback,
-};
+use snarkrs_wgpu::{Direction, LimitsProfile, Ntt, NttTables, ParamRing, Planned, Readback};
 use snarkrs_wgpu::{Scale, Transform, WgpuBackend};
 
 #[path = "gpulock/mod.rs"]
@@ -206,7 +201,6 @@ fn run_chain(
                     scale: s.1,
                     src,
                     dst,
-                    epilogue: Epilogue::Plain,
                 },
             )
             .expect("plan"),
@@ -447,149 +441,7 @@ fn every_pass_split_computes_the_same_transform() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. The fused stage 4 epilogue
-// ---------------------------------------------------------------------------
-
-#[test]
-fn the_fused_join_epilogue_writes_h_in_both_encodings() {
-    let b = floor();
-    // 2^7 is a single batch at the floor, so the head itself joins; 2^13 is two, so the
-    // joined batch is a strided tail. Both paths, and they are different entry points.
-    for log_n in [7u32, 13] {
-        let n = 1usize << log_n;
-        let nn = n as u32;
-        let domain = Domain::new(n).unwrap();
-        let coset_shift = Domain::new(2 * n).unwrap().group_gen();
-
-        // Deliberately three different vectors. The last round's Fq2 bug survived because
-        // every test input had a == b.
-        let x = sample(n, 0x101 ^ log_n as u64);
-        let ja = sample(n, 0x202 ^ log_n as u64);
-        let jb = sample(n, 0x303 ^ log_n as u64);
-        assert!(
-            ja.iter().zip(&jb).all(|(p, q)| p != q),
-            "ja == jb somewhere"
-        );
-
-        let ntt = Ntt::new(b, log_n).expect("ntt pipelines");
-        let tables = NttTables::new(b, n).expect("ntt tables");
-        assert_eq!(
-            ntt.dispatches() == 1,
-            log_n <= Ntt::preferred_fused(b),
-            "2^{log_n}: the batch count is not what this test assumed"
-        );
-
-        let src = scratch("join src", nn, Some(&x));
-        let dst = scratch("join dst", nn, None);
-        let a = scratch("join a", nn, Some(&ja));
-        let bb = scratch("join b", nn, Some(&jb));
-        let h_mont = scratch("h_mont", nn, None);
-        let h_std = scratch("h_std", nn, None);
-
-        let mut ring = ParamRing::new(b, "join params", ntt.dispatches() as u32).expect("ring");
-        let plan = ntt
-            .plan(
-                b,
-                &tables,
-                &mut ring,
-                &Transform {
-                    dir: Direction::Forward,
-                    scale: Scale::CosetPowers,
-                    src: &src,
-                    dst: &dst,
-                    epilogue: Epilogue::Join {
-                        a: &a,
-                        b: &bb,
-                        h_mont: &h_mont,
-                        h_std: &h_std,
-                    },
-                },
-            )
-            .expect("plan");
-        ring.flush(b);
-
-        let mut enc = b.device().create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            ntt.encode(&mut pass, &plan).expect("encode");
-        }
-        b.queue().submit([enc.finish()]);
-        b.device()
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("poll");
-        if let Some(e) = b.take_error() {
-            panic!("device error on the join path: {e}");
-        }
-
-        // The transform the join replaced, computed by the CPU, then stage 4 on top.
-        let transformed = cpu_chain(
-            &domain,
-            coset_shift,
-            &x,
-            &[Step(Direction::Forward, Scale::CosetPowers)],
-        );
-        let want_mont: Vec<Fr> = transformed
-            .iter()
-            .zip(&ja)
-            .zip(&jb)
-            .map(|((c, p), q)| *p * q - c)
-            .collect();
-
-        let (mont, mont_slack) = read(&h_mont, nn);
-        let (std, std_slack) = read(&h_std, nn);
-        compare(&format!("2^{log_n} h_mont"), &mont, &want_mont);
-        check_slack(&format!("2^{log_n} h_mont"), &mont_slack);
-        check_slack(&format!("2^{log_n} h_std"), &std_slack);
-
-        // h_std is the same value out of Montgomery form, which is what a window digit of a
-        // Pippenger scalar has to be taken from. Compared against arkworks' own
-        // `into_bigint`, not against a second device kernel.
-        for (i, (w, got)) in want_mont.iter().zip(std.as_chunks::<LIMBS>().0).enumerate() {
-            let want: Vec<u32> = snarkrs_gpu_layout::PackedScalar::from_fr(w).v.to_vec();
-            assert_eq!(
-                got,
-                &want[..],
-                "2^{log_n} h_std: element {i} is {got:08x?}, standard form is {want:08x?}"
-            );
-        }
-
-        // The saving the fusion claims is one whole write of C. What that means depends on
-        // the batch count, so both cases are checked rather than the convenient one:
-        //
-        //   single batch  the head itself joins, so DST is never written at all;
-        //   two batches   the head writes the half-transformed vector into DST and the
-        //                 joined tail reads it and writes only H, so DST must hold neither
-        //                 the sentinel nor the finished transform.
-        let (dst_words, _) = read(&dst, nn);
-        let all_sentinel = dst_words.iter().all(|&w| w == SENTINEL);
-        if ntt.dispatches() == 1 {
-            assert!(
-                all_sentinel,
-                "2^{log_n}: the single joined batch also wrote DST, so it is not saving the \
-                 write it claims to"
-            );
-        } else {
-            assert!(!all_sentinel, "2^{log_n}: the head wrote nothing into DST");
-            let finished = snarkrs_wgpu::gather::fr_words(&transformed);
-            assert_ne!(
-                dst_words, finished,
-                "2^{log_n}: DST holds the finished transform, so the joined tail wrote it \
-                 as well and the fusion saved nothing"
-            );
-        }
-
-        // An operand swap or an a*a would have to change these, so state that they are not
-        // accidentally equal.
-        assert_ne!(want_mont, transformed, "2^{log_n}: H equals C");
-        println!(
-            "2^{log_n}: join over {n} points, {} dispatches",
-            ntt.dispatches()
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 5. The floor, computed from the generator
+// 4. The floor, computed from the generator
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -661,20 +513,15 @@ fn every_generated_kernel_fits_the_browser_floor() {
             m.entry(9)
         );
     }
-    // The correction to design §4, asserted rather than left as prose: the head's join
-    // variant needs seven, not the six the design tabulates, because on a domain of 2^9 or
-    // smaller the joined batch is also the batch carrying the coset shift and so reads PTAB.
-    assert_eq!(Mode::HEAD_JOIN.storage_buffers(), 7);
-    assert_eq!(Mode::HEAD_PLAIN.storage_buffers(), 4);
-    assert_eq!(Mode::TAIL_PLAIN.storage_buffers(), 2);
-    assert_eq!(Mode::TAIL_JOIN.storage_buffers(), 6);
+    assert_eq!(Mode::HEAD.storage_buffers(), 4);
+    assert_eq!(Mode::TAIL.storage_buffers(), 2);
 
     // Cross-check against the emitted text, so neither the table above nor the shader can
     // grow one without the other.
     let src = wgsl::ntt_module(v, &[0, 1, 8, 9]);
     assert_eq!(
         src.matches("var<storage").count(),
-        8,
+        4,
         "the module declares a different number of storage bindings than Mode::bindings maps"
     );
     for k in [0u32, 1, 8, 9] {
@@ -692,7 +539,7 @@ fn every_generated_kernel_fits_the_browser_floor() {
         .match_indices("@workgroup_size(")
         .map(|(i, _)| &src[i..])
         .collect();
-    assert_eq!(sizes.len(), 16, "4 modes x 4 tile sizes");
+    assert_eq!(sizes.len(), 8, "2 modes x 4 tile sizes");
     for s in sizes {
         let n: u32 = s["@workgroup_size(".len()..]
             .split(')')
@@ -716,7 +563,7 @@ fn every_generated_kernel_fits_the_browser_floor() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. A tile that does not fit is rejected by the generator, not by the driver
+// 5. A tile that does not fit is rejected by the generator, not by the driver
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -737,7 +584,7 @@ fn a_max_fused_over_the_granted_budget_is_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. The shape, measured rather than inherited
+// 6. The shape, measured rather than inherited
 // ---------------------------------------------------------------------------
 
 /// One `iNTT -> coset -> NTT` chain at a given shape, planned once so that [`chains_us`]
@@ -774,7 +621,6 @@ impl Chain {
                     scale: Scale::SizeInv,
                     src: v,
                     dst: t,
-                    epilogue: Epilogue::Plain,
                 },
             )
             .expect("plan");
@@ -788,7 +634,6 @@ impl Chain {
                     scale: Scale::CosetPowers,
                     src: t,
                     dst: v,
-                    epilogue: Epilogue::Plain,
                 },
             )
             .expect("plan");

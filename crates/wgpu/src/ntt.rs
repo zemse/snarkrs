@@ -2,7 +2,7 @@
 //! and the encoding of one transform as a chain of batch dispatches.
 //!
 //! [`crate::gen::ntt`] explains the kernels. This file is the other half: what is uploaded
-//! once per key, how eighteen passes become three dispatches, and the bind groups the four
+//! once per key, how eighteen passes become three dispatches, and the bind groups the two
 //! entry points need.
 //!
 //! # Why passes are batched at all
@@ -166,28 +166,6 @@ pub enum Scale {
     CosetPowers,
 }
 
-/// Where the last batch of a transform writes.
-#[derive(Clone, Copy)]
-pub enum Epilogue<'a> {
-    /// The transform's own buffer.
-    Plain,
-    /// Stage 4 fused in: write `H = a*b - x` to `h_mont` and `from_mont(H)` to `h_std`,
-    /// and do not write the transform's own buffer at all.
-    ///
-    /// Legal only on the last transform of the three, because `a` and `b` must already hold
-    /// their coset evaluations by then. [`crate::stages`] owns that ordering; this module
-    /// only provides the kernel and checks it against a host oracle.
-    ///
-    /// Not the path the prover takes. The standalone `crate::pointwise::HJoin` measured 5% to
-    /// 9% faster on every artifact; see [`crate::stages::Stage4`].
-    Join {
-        a: &'a wgpu::Buffer,
-        b: &'a wgpu::Buffer,
-        h_mont: &'a wgpu::Buffer,
-        h_std: &'a wgpu::Buffer,
-    },
-}
-
 // ---------------------------------------------------------------------------
 // Per-key tables
 // ---------------------------------------------------------------------------
@@ -308,19 +286,13 @@ pub struct Transform<'a> {
     pub src: &'a wgpu::Buffer,
     /// The head's output, and every later batch's in-place buffer.
     pub dst: &'a wgpu::Buffer,
-    /// What the last batch does instead of writing `dst`.
-    pub epilogue: Epilogue<'a>,
 }
 
 /// One transform's bind groups and parameter offsets, ready to encode.
 pub struct Planned {
     head: wgpu::BindGroup,
     /// `None` when the transform is a single batch, so the head is also the last.
-    tail_plain: Option<wgpu::BindGroup>,
-    /// `None` unless the epilogue is a join and there is more than one batch.
-    tail_join: Option<wgpu::BindGroup>,
-    head_mode: Mode,
-    join: bool,
+    tail: Option<wgpu::BindGroup>,
     offsets: Vec<u32>,
 }
 
@@ -331,15 +303,15 @@ impl Planned {
     }
 }
 
-/// The stages 1 to 3 module, its four pipeline layouts, and one pipeline per
+/// The stages 1 to 3 module, its two pipeline layouts, and one pipeline per
 /// `(mode, tile size)`.
 ///
 /// Built for a specific `log_n`, because the tile sizes are compile-time constants. Two
 /// distinct tile sizes at most, since [`split_passes`] only ever emits `base` and `base + 1`.
 pub struct Ntt {
     kernels: Kernels,
-    layouts: [wgpu::BindGroupLayout; 4],
-    _pipeline_layouts: [wgpu::PipelineLayout; 4],
+    layouts: [wgpu::BindGroupLayout; 2],
+    _pipeline_layouts: [wgpu::PipelineLayout; 2],
     batches: Vec<Batch>,
     log_n: u32,
     n: u32,
@@ -461,20 +433,20 @@ impl Ntt {
         ks.dedup();
 
         let device = backend.device();
-        let layouts: [wgpu::BindGroupLayout; 4] = std::array::from_fn(|i| {
+        let layouts: [wgpu::BindGroupLayout; 2] = std::array::from_fn(|i| {
             let m = Mode::ALL[i];
             let entries: Vec<wgpu::BindGroupLayoutEntry> =
                 m.bindings().into_iter().map(layout_entry).collect();
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(&format!(
-                    "g16 ntt {}{}",
-                    if m.head { "head " } else { "tail " },
-                    if m.join { "join" } else { "plain" }
-                )),
+                label: Some(if m.head {
+                    "g16 ntt head"
+                } else {
+                    "g16 ntt tail"
+                }),
                 entries: &entries,
             })
         });
-        let pipeline_layouts: [wgpu::PipelineLayout; 4] = std::array::from_fn(|i| {
+        let pipeline_layouts: [wgpu::PipelineLayout; 2] = std::array::from_fn(|i| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("g16 ntt"),
                 bind_group_layouts: &[Some(&layouts[i])],
@@ -486,7 +458,7 @@ impl Ntt {
         let source_len = source.len();
         let names: Vec<(String, usize)> = ks
             .iter()
-            .flat_map(|&k| (0..4).map(move |i| (Mode::ALL[i].entry(k), i)))
+            .flat_map(|&k| (0..Mode::ALL.len()).map(move |i| (Mode::ALL[i].entry(k), i)))
             .collect();
         let entries: Vec<(&str, &wgpu::PipelineLayout)> = names
             .iter()
@@ -574,19 +546,9 @@ impl Ntt {
                 self.log_n
             )));
         }
-        let join = matches!(tf.epilogue, Epilogue::Join { .. });
-        let single = self.batches.len() == 1;
-        let head_mode = Mode {
-            head: true,
-            join: join && single,
-        };
-
-        let head = self.bind(backend, tables, ring, head_mode, tf, tf.epilogue)?;
-        let tail_plain = (!single)
-            .then(|| self.bind(backend, tables, ring, Mode::TAIL_PLAIN, tf, Epilogue::Plain))
-            .transpose()?;
-        let tail_join = (!single && join)
-            .then(|| self.bind(backend, tables, ring, Mode::TAIL_JOIN, tf, tf.epilogue))
+        let head = self.bind(backend, tables, ring, Mode::HEAD, tf)?;
+        let tail = (self.batches.len() > 1)
+            .then(|| self.bind(backend, tables, ring, Mode::TAIL, tf))
             .transpose()?;
 
         let kscale = match tf.scale {
@@ -622,10 +584,7 @@ impl Ntt {
 
         Ok(Planned {
             head,
-            tail_plain,
-            tail_join,
-            head_mode,
-            join,
+            tail,
             offsets,
         })
     }
@@ -639,21 +598,13 @@ impl Ntt {
                 self.batches.len()
             )));
         }
-        let last = self.batches.len() - 1;
         for (bi, b) in self.batches.iter().enumerate() {
             let (mode, bind) = if bi == 0 {
-                (t.head_mode, &t.head)
-            } else if bi == last && t.join {
-                (
-                    Mode::TAIL_JOIN,
-                    t.tail_join.as_ref().ok_or_else(|| {
-                        bad("a joined transform was planned without its join tail bind group")
-                    })?,
-                )
+                (Mode::HEAD, &t.head)
             } else {
                 (
-                    Mode::TAIL_PLAIN,
-                    t.tail_plain.as_ref().ok_or_else(|| {
+                    Mode::TAIL,
+                    t.tail.as_ref().ok_or_else(|| {
                         bad("a multi-batch transform was planned without its tail bind group")
                     })?,
                 )
@@ -666,10 +617,6 @@ impl Ntt {
     }
 
     /// One mode's bind group.
-    ///
-    /// `epilogue` is taken separately from `tf.epilogue` because a multi-batch joined
-    /// transform still needs a *plain* tail bind group for its middle batches, and that one
-    /// must not carry the join buffers.
     fn bind(
         &self,
         backend: &WgpuBackend,
@@ -677,7 +624,6 @@ impl Ntt {
         ring: &ParamRing,
         m: Mode,
         tf: &Transform<'_>,
-        epilogue: Epilogue<'_>,
     ) -> Result<wgpu::BindGroup, ProveError> {
         let dst = tf.dst;
         let src = m.head.then_some(tf.src);
@@ -689,22 +635,6 @@ impl Ntt {
         let mut need: Vec<(&str, &wgpu::Buffer, u64)> = vec![("dst", dst, want)];
         if let Some(s) = src {
             need.push(("src", s, want));
-        }
-        if let Epilogue::Join {
-            a,
-            b,
-            h_mont,
-            h_std,
-        } = epilogue
-        {
-            if m.join {
-                need.extend([
-                    ("join_a", a, want),
-                    ("join_b", b, want),
-                    ("h_mont", h_mont, want),
-                    ("h_std", h_std, want),
-                ]);
-            }
         }
         for (name, buf, bytes) in need {
             if buf.size() < bytes {
@@ -729,23 +659,7 @@ impl Ntt {
                     wgsl::BIND_DST => dst.as_entire_binding(),
                     wgsl::BIND_TW => tw.as_entire_binding(),
                     wgsl::BIND_PTAB => tables.coset_pows.as_entire_binding(),
-                    other => match epilogue {
-                        Epilogue::Join {
-                            a,
-                            b,
-                            h_mont,
-                            h_std,
-                        } => match other {
-                            wgsl::BIND_JOIN_A => a.as_entire_binding(),
-                            wgsl::BIND_JOIN_B => b.as_entire_binding(),
-                            wgsl::BIND_H_MONT => h_mont.as_entire_binding(),
-                            wgsl::BIND_H_STD => h_std.as_entire_binding(),
-                            _ => unreachable!("Mode::bindings emits no other binding"),
-                        },
-                        Epilogue::Plain => {
-                            unreachable!("Mode::bindings lists the join buffers only when joining")
-                        }
-                    },
+                    _ => unreachable!("Mode::bindings emits no other binding"),
                 };
                 wgpu::BindGroupEntry { binding, resource }
             })
@@ -770,10 +684,7 @@ fn layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     if binding == wgsl::BIND_PARAMS {
         return ParamRing::layout_entry(binding);
     }
-    let read_only = !matches!(
-        binding,
-        wgsl::BIND_DST | wgsl::BIND_H_MONT | wgsl::BIND_H_STD
-    );
+    let read_only = binding != wgsl::BIND_DST;
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,

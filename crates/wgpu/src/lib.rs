@@ -13,9 +13,8 @@
 //! six transforms with the bit-reverse, the `1/n` normalisation and the coset shift fused
 //! into their loads. [`stages`] drives all of stages 0 to 4 into **one submit**
 //! and hands back [`snarkrs_groth16::HPoly::Device`] carrying a [`stages::WgpuHandle`], so `H`
-//! never touches the host. [`pointwise`] and [`gen::pointwise`] are stage 4, and they are
-//! what the prover dispatches: the fused NTT epilogue the design specifies is implemented
-//! and tested here too, and it measured slower. See [`stages::Stage4`]. [`msm`] and
+//! never touches the host. [`pointwise`] and [`gen::pointwise`] are stage 4, a standalone
+//! dispatch because the fused NTT epilogue the design specifies measured slower. [`msm`] and
 //! [`gen::msm`] are the front half of stages 5 to 9: the signed-digit recoding, the 0/1
 //! classification and the counting sort that makes one thread own one bucket by construction,
 //! so no 64-bit atomic is ever needed. It touches no curve arithmetic.
@@ -107,7 +106,7 @@ pub use msm::{
     SortBinds, SortOffsets, Work, DUMMY_ROWS,
 };
 pub use ntt::{
-    split_passes, Batch, Direction, Epilogue, Ntt, NttParams, NttTables, Planned, Scale, Transform,
+    split_passes, Batch, Direction, Ntt, NttParams, NttTables, Planned, Scale, Transform,
 };
 pub use params::ParamRing;
 pub use pipelines::{Kernels, PrepareCost};
@@ -122,4 +121,4 @@ pub use readback::{CUTS, CUT_NEXT, REFUSE_NEXT};
 #[cfg(any(test, feature = "audit"))]
 pub use readback::{DISPATCHES, WORKGROUPS};
 pub use selftest::Check;
-pub use stages::{HStages, Stage4, WgpuHandle};
+pub use stages::{HStages, WgpuHandle};

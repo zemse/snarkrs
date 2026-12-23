@@ -3,24 +3,11 @@
 //! [`crate::gen::pointwise`] explains the kernel. This file is the other half, and it is
 //! small on purpose: one pipeline, one bind group, one parameter block per dispatch.
 //!
-//! # What this is for
+//! # Why standalone
 //!
-//! Two things, and the first one changed while U7 was being written.
-//!
-//! **It is the path the prover takes.** Design §4 and §8 both say to fuse stage 4 into the
-//! last NTT batch, and measuring the two put the fusion 5% to 9% behind on every
-//! artifact. [`crate::stages::Stage4`] carries the table. Both paths ship.
-//!
-//! **It is the independent implementation the fused one is checked against.** The fused path
-//! writes `H` out of the store epilogue of the last NTT batch, so the only thing that ever
-//! sees `H` there is the same kernel that computed the transform, and comparing that path
-//! against itself would prove nothing. `h_join` shares the `Fr` prelude with the NTT and
-//! nothing else, so running both in
-//! `tests/stages.rs::compute_h_matches_the_cpu_backend_on_every_artifact` is two independent
-//! statements rather than one repeated.
-//!
-//! It is also the only way to get the three coset vectors materialised on the device, since
-//! the fused path deliberately never writes C's final transform.
+//! Design §4 and §8 both say to fuse stage 4 into the last NTT batch, and measuring the two
+//! put the fusion 5% to 9% behind on every artifact above 2^3, so the fused path is gone.
+//! `h_join` shares the `Fr` prelude with the NTT and nothing else.
 
 use bytemuck::{Pod, Zeroable};
 use snarkrs_gpu_layout::LIMBS;

@@ -49,8 +49,8 @@ use snarkrs_groth16::{HPoly, PreparedCircuit as _, StageTimings};
 use snarkrs_wgpu::gather::{fr_buffer, fr_words};
 use snarkrs_wgpu::stages::TAG;
 use snarkrs_wgpu::{
-    Direction, Epilogue, HStages, LimitsProfile, Ntt, NttTables, ParamRing, Readback, Scale,
-    Stage4, Transform, WgpuBackend, WgpuHandle,
+    Direction, HStages, LimitsProfile, Ntt, NttTables, ParamRing, Readback, Scale, Transform,
+    WgpuBackend, WgpuHandle,
 };
 
 // ---------------------------------------------------------------------------
@@ -187,7 +187,6 @@ fn device_chain(log_n: u32, x: &[Fr], steps: &[(Direction, Scale)]) -> (Vec<u32>
                     scale,
                     src,
                     dst,
-                    epilogue: Epilogue::Plain,
                 },
             )
             .expect("plan"),
@@ -365,64 +364,57 @@ fn h_std_is_h_mont_divided_by_r_in_an_independent_arithmetic() {
         let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
         let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
         let stages = HStages::new(b, &pk).expect("stages");
-        for mode in [Stage4::Standalone, Stage4::Fused] {
-            let h = pollster::block_on(stages.compute_h_with(
-                b,
-                &w,
-                mode,
-                &mut StageTimings::default(),
-            ))
+        let h = pollster::block_on(stages.compute_h(b, &w, &mut StageTimings::default()))
             .expect("compute_h");
-            let g = h.device_handle::<WgpuHandle>(TAG).expect("wgpu handle");
-            let mont = pollster::block_on(g.h_mont_words(b)).expect("h_mont");
-            let std = pollster::block_on(g.h_std_words(b)).expect("h_std");
-            assert_eq!(mont.len(), std.len());
+        let g = h.device_handle::<WgpuHandle>(TAG).expect("wgpu handle");
+        let mont = pollster::block_on(g.h_mont_words(b)).expect("h_mont");
+        let std = pollster::block_on(g.h_std_words(b)).expect("h_std");
+        assert_eq!(mont.len(), std.len());
 
-            let mut differed = 0usize;
-            for (i, (m, s)) in mont
-                .as_chunks::<LIMBS>()
-                .0
-                .iter()
-                .zip(std.as_chunks::<LIMBS>().0)
-                .enumerate()
-            {
-                let mb = to_big(m);
-                let sb = to_big(s);
-                assert!(
-                    mb < modulus && sb < modulus,
-                    "{name} {mode:?}: element {i} is not a canonical residue"
-                );
-                assert_eq!(
-                    sb,
-                    (&mb * &r_inv) % &modulus,
-                    "{name} {mode:?}: element {i}: h_std is not h_mont / R. A swap of the two \
-                     buffers is a proof wrong by a factor of R that verifies as false with \
-                     nothing else to go on."
-                );
-                if m != s {
-                    differed += 1;
-                }
-            }
-            // Without this the assertion above would also pass on a kernel that wrote the
-            // same thing into both buffers, if H happened to be zero everywhere.
+        let mut differed = 0usize;
+        for (i, (m, s)) in mont
+            .as_chunks::<LIMBS>()
+            .0
+            .iter()
+            .zip(std.as_chunks::<LIMBS>().0)
+            .enumerate()
+        {
+            let mb = to_big(m);
+            let sb = to_big(s);
             assert!(
-                differed * 2 > mont.len() / LIMBS,
-                "{name} {mode:?}: only {differed} of {} elements differ between the two \
-                 encodings, so this check is nearly vacuous",
-                mont.len() / LIMBS
+                mb < modulus && sb < modulus,
+                "{name}: element {i} is not a canonical residue"
             );
-            drop(h);
+            assert_eq!(
+                sb,
+                (&mb * &r_inv) % &modulus,
+                "{name}: element {i}: h_std is not h_mont / R. A swap of the two \
+                 buffers is a proof wrong by a factor of R that verifies as false with \
+                 nothing else to go on."
+            );
+            if m != s {
+                differed += 1;
+            }
         }
-        println!("{name}: h_std == h_mont * R^-1 mod r on both stage 4 paths");
+        // Without this the assertion above would also pass on a kernel that wrote the
+        // same thing into both buffers, if H happened to be zero everywhere.
+        assert!(
+            differed * 2 > mont.len() / LIMBS,
+            "{name}: only {differed} of {} elements differ between the two \
+             encodings, so this check is nearly vacuous",
+            mont.len() / LIMBS
+        );
+        drop(h);
+        println!("{name}: h_std == h_mont * R^-1 mod r");
     }
 }
 
 // ---------------------------------------------------------------------------
-// 4. Concurrency, across both stage 4 paths at once
+// 4. Concurrency, on a real key
 // ---------------------------------------------------------------------------
 
 #[test]
-fn one_circuit_proves_concurrently_across_both_stage_four_paths() {
+fn one_circuit_proves_concurrently_on_a_real_key() {
     let b = floor();
     let Some((name, dir)) = artifacts().into_iter().find(|(n, _)| n == "js_1x1_d8") else {
         panic!("js_1x1_d8 is missing from bench/artifacts");
@@ -470,32 +462,16 @@ fn one_circuit_proves_concurrently_across_both_stage_four_paths() {
     std::thread::scope(|s| {
         for (k, (w, want)) in ws.iter().zip(&want).enumerate() {
             s.spawn(move || {
-                // Alternating modes, so the two dispatch shapes and the two ring-slot
-                // counts are in flight at the same time.
-                let mode = if k % 2 == 0 {
-                    Stage4::Standalone
-                } else {
-                    Stage4::Fused
-                };
-                let h = pollster::block_on(stages.compute_h_with(
-                    b,
-                    w,
-                    mode,
-                    &mut StageTimings::default(),
-                ))
-                .expect("compute_h");
+                let h = pollster::block_on(stages.compute_h(b, w, &mut StageTimings::default()))
+                    .expect("compute_h");
                 let g = h.device_handle::<WgpuHandle>(TAG).unwrap();
                 let got = pollster::block_on(g.h_mont_words(b)).unwrap();
-                assert_eq!(
-                    &got, want,
-                    "thread {k} ({mode:?}) disagreed with the CPU backend"
-                );
+                assert_eq!(&got, want, "thread {k} disagreed with the CPU backend");
             });
         }
     });
     println!(
-        "{name}: 6 concurrent proofs, alternating Fused and Standalone, {} scratch sets \
-         pooled after",
+        "{name}: 6 concurrent proofs, {} scratch sets pooled after",
         stages.pooled()
     );
 }
@@ -527,16 +503,8 @@ fn h_is_a_times_b_minus_c_against_the_three_buffers_the_kernel_was_bound_to() {
         let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
         let n = pk.domain_size;
         let stages = HStages::new(b, &pk).expect("stages");
-        // Standalone and not Fused, because only the standalone path leaves C holding its
-        // finished forward transform. The fused path writes H instead of C, which is the
-        // write the fusion exists to save, so there would be no C to compare against.
-        let h = pollster::block_on(stages.compute_h_with(
-            b,
-            &w,
-            Stage4::Standalone,
-            &mut StageTimings::default(),
-        ))
-        .expect("compute_h");
+        let h = pollster::block_on(stages.compute_h(b, &w, &mut StageTimings::default()))
+            .expect("compute_h");
         let g = h.device_handle::<WgpuHandle>(TAG).expect("handle");
         let (ba, bb, bc) = g.coset();
         let bytes = n as u64 * (LIMBS * 4) as u64;

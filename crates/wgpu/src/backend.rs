@@ -75,15 +75,12 @@ use snarkrs_msm::{CpuMsm, MsmBackend};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::readback::is_aborted;
 
-// `Backend` and `PreparedCircuit` are the synchronous traits, `Stage4` is only reachable
-// through the synchronous `compute_h_with`, and `LimitsProfile::from_env` reads an
-// environment a browser does not have. All four are native only, and importing them
+// `Backend` and `PreparedCircuit` are the synchronous traits, and `LimitsProfile::from_env`
+// reads an environment a browser does not have. All three are native only, and importing them
 // unconditionally is an unused-import warning on wasm32 rather than an error, which is
 // exactly the kind of warning that gets ignored until it hides a real one.
 #[cfg(not(target_arch = "wasm32"))]
 use crate::device::LimitsProfile;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::stages::Stage4;
 #[cfg(not(target_arch = "wasm32"))]
 use snarkrs_groth16::g2_split::{late, G2Aim, G2Law, G2Share};
 #[cfg(not(target_arch = "wasm32"))]
@@ -630,18 +627,6 @@ impl WgpuCircuit {
         self.work
     }
 
-    /// Stages 0 to 4 with stage 4's implementation chosen, for the test that runs both.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn compute_h_with(
-        &self,
-        witness: &[Fr],
-        mode: Stage4,
-        t: &mut StageTimings,
-    ) -> Result<HPoly, ProveError> {
-        let _gpu = self.device.exclusive();
-        pollster::block_on(self.stages.compute_h_with(&self.device, witness, mode, t))
-    }
-
     /// Stages 0 to 4, awaited. The real implementation behind `PreparedCircuit::compute_h`.
     ///
     /// **Takes no lock, and the caller must.** [`crate::device::WgpuBackend::exclusive`] is
@@ -1146,7 +1131,7 @@ impl WgpuCircuit {
         }
         // The guard first, then the clock, and the order is the whole point.
         //
-        // `compute_h` starts its clock inside `HStages::compute_h_with`, which is after the
+        // `compute_h` starts its clock inside `HStages::compute_h`, which is after the
         // guard, so it reports this proof's own work. With the clock started first here,
         // `msms` reported this proof's work **plus** however long it waited behind another
         // proof: at `js_16x16_d32` that is 900 ms of somebody else's MSM landing in a number

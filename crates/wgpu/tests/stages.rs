@@ -3,10 +3,7 @@
 //!
 //! # What is being pinned
 //!
-//! 1. **`compute_h` matches the CPU backend elementwise on every artifact, through both the
-//!    fused epilogue and the standalone `h_join` kernel.** Two paths because the fused one
-//!    is inside the NTT store and cannot be checked against itself; `h_join` shares the `Fr`
-//!    prelude with it and nothing else.
+//! 1. **`compute_h` matches the CPU backend elementwise on every artifact.**
 //! 2. **Stages 0 to 4 are exactly one submit.** Counted through
 //!    `WgpuBackend::submit`, not asserted in a comment. Design §3 measures an empty submit
 //!    plus its fence at 0.1 to 0.3 ms against 2 to 3 microseconds for an extra dispatch, so
@@ -48,9 +45,7 @@ use snarkrs_groth16::{HPoly, PreparedCircuit as _, StageTimings};
 use snarkrs_wgpu::gather::{fr_words, upload_fr};
 use snarkrs_wgpu::gen::pointwise as wgsl;
 use snarkrs_wgpu::stages::TAG;
-use snarkrs_wgpu::{
-    HJoin, HStages, LimitsProfile, ParamRing, Readback, Stage4, WgpuBackend, WgpuHandle,
-};
+use snarkrs_wgpu::{HJoin, HStages, LimitsProfile, ParamRing, Readback, WgpuBackend, WgpuHandle};
 
 #[path = "gpulock/mod.rs"]
 mod gpulock;
@@ -121,16 +116,16 @@ struct Run {
     timings: StageTimings,
 }
 
-fn run(stages: &HStages, witness: &[Fr], mode: Stage4) -> Run {
-    run_inner(stages, witness, mode, false)
+fn run(stages: &HStages, witness: &[Fr]) -> Run {
+    run_inner(stages, witness, false)
 }
 
-fn run_inner(stages: &HStages, witness: &[Fr], mode: Stage4, want_coset: bool) -> Run {
+fn run_inner(stages: &HStages, witness: &[Fr], want_coset: bool) -> Run {
     let b = floor();
     let mut timings = StageTimings::default();
     let before = b.submits();
-    let h = pollster::block_on(stages.compute_h_with(b, witness, mode, &mut timings))
-        .expect("compute_h failed");
+    let h =
+        pollster::block_on(stages.compute_h(b, witness, &mut timings)).expect("compute_h failed");
     // Counted before any readback, because a readback is a submit of its own and would
     // otherwise be charged to stages 0 to 4.
     let submits = b.submits() - before;
@@ -230,7 +225,7 @@ fn check_both_encodings(what: &str, run: &Run, want: &[Fr], expect_nonzero: bool
 }
 
 // ---------------------------------------------------------------------------
-// 1. Every artifact, both stage 4 paths, against the CPU backend
+// 1. Every artifact against the CPU backend
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -251,8 +246,7 @@ fn compute_h_matches_the_cpu_backend_on_every_artifact() {
         let n_vars = pk.n_vars;
 
         let stages = HStages::new(b, &pk).expect("stages 0 to 4 did not build");
-        let fused = run(&stages, &w, Stage4::Fused);
-        let standalone = run(&stages, &w, Stage4::Standalone);
+        let got = run(&stages, &w);
 
         let cpu = CpuCircuit::new(pk).expect("cpu circuit");
         let mut cpu_t = StageTimings::default();
@@ -261,42 +255,23 @@ fn compute_h_matches_the_cpu_backend_on_every_artifact() {
             HPoly::Device { .. } => unreachable!("the cpu backend has nowhere to put a device H"),
         };
 
-        check_both_encodings(&format!("{name} fused"), &fused, &want, true);
-        check_both_encodings(&format!("{name} standalone"), &standalone, &want, true);
+        check_both_encodings(&name, &got, &want, true);
 
-        // The two device paths share the NTT and nothing else about stage 4, so byte
-        // equality between them is a statement about stage 4 rather than about the
-        // transform.
+        // Acceptance: exactly one submit for stages 0 to 4.
         assert_eq!(
-            fused.mont, standalone.mont,
-            "{name}: the fused epilogue and the standalone h_join disagree on h_mont"
-        );
-        assert_eq!(fused.std, standalone.std, "{name}: they disagree on h_std");
-
-        // Acceptance: exactly one submit for stages 0 to 4, on both paths.
-        assert_eq!(
-            fused.submits, 1,
-            "{name}: the fused path took {} submits, design §3 budgets one",
-            fused.submits
-        );
-        assert_eq!(
-            standalone.submits, 1,
-            "{name}: the standalone path took {} submits",
-            standalone.submits
+            got.submits, 1,
+            "{name}: compute_h took {} submits, design §3 budgets one",
+            got.submits
         );
 
         println!(
-            "{name}: n_vars {n_vars} domain 2^{} batches {:?}  \
-             fused {} dispatches, standalone {}  \
-             pack {} us, gpu {} us (fused) / {} us (standalone), cpu {} us  \
-             scratch {:.1} MiB",
+            "{name}: n_vars {n_vars} domain 2^{} batches {:?}  {} dispatches  \
+             pack {} us, gpu {} us, cpu {} us  scratch {:.1} MiB",
             domain_size.trailing_zeros(),
             stages.pass_batches(),
-            stages.dispatches(Stage4::Fused),
-            stages.dispatches(Stage4::Standalone),
-            fused.timings.gather_us,
-            fused.timings.ntt_us,
-            standalone.timings.ntt_us,
+            stages.dispatches(),
+            got.timings.gather_us,
+            got.timings.ntt_us,
             cpu_t.gather_us + cpu_t.ntt_us + cpu_t.pointwise_us,
             stages.scratch_bytes() as f64 / (1024.0 * 1024.0),
         );
@@ -393,7 +368,7 @@ fn compute_h_matches_the_cpu_backend_at_every_small_domain() {
     // From 2^0 up. A one-point domain is `split_passes(0, _) == [(s0 0, k 0)]`, so it is
     // the only thing that ever compiles and dispatches the `k = 0` entry points, which U6
     // generated and left with no caller. 2^9 is the first domain that needs two batches at
-    // the shipped tile of 8, so the joined tail runs too.
+    // the shipped tile of 8, so the strided tail runs too.
     for log_n in [0u32, 1, 2, 3, 4, 7, 8, 9, 12] {
         let n = 1usize << log_n;
         let n_vars = (n * 2 + 7).max(3);
@@ -416,8 +391,7 @@ fn compute_h_matches_the_cpu_backend_at_every_small_domain() {
         let degenerate = log_n == 0;
 
         let stages = HStages::new(b, &pk).expect("stages 0 to 4 did not build");
-        let fused = run_inner(&stages, &w, Stage4::Fused, degenerate);
-        let standalone = run(&stages, &w, Stage4::Standalone);
+        let got = run_inner(&stages, &w, degenerate);
 
         let cpu = CpuCircuit::new(pk).expect("cpu circuit");
         let mut t = StageTimings::default();
@@ -431,28 +405,20 @@ fn compute_h_matches_the_cpu_backend_at_every_small_domain() {
             "2^{log_n}: the oracle's H is not the shape this test expects"
         );
 
-        check_both_encodings(&format!("2^{log_n} fused"), &fused, &want, !degenerate);
-        check_both_encodings(
-            &format!("2^{log_n} standalone"),
-            &standalone,
-            &want,
-            !degenerate,
-        );
+        check_both_encodings(&format!("2^{log_n}"), &got, &want, !degenerate);
         if degenerate {
-            let a = fused.coset_a.as_ref().expect("coset A was not read");
+            let a = got.coset_a.as_ref().expect("coset A was not read");
             assert!(
                 a.iter().any(|&x| x != 0),
                 "2^{log_n}: A's coset evaluation is all zero, so nothing ran and the \
                  all-zero H above proves nothing"
             );
         }
-        assert_eq!(fused.mont, standalone.mont, "2^{log_n}: paths disagree");
-        assert_eq!(fused.submits, 1);
-        assert_eq!(standalone.submits, 1);
+        assert_eq!(got.submits, 1);
         println!(
-            "2^{log_n}: {n} rows, {n_vars} vars, batches {:?}, {} dispatches fused",
+            "2^{log_n}: {n} rows, {n_vars} vars, batches {:?}, {} dispatches",
             stages.pass_batches(),
-            stages.dispatches(Stage4::Fused)
+            stages.dispatches()
         );
     }
 }
@@ -504,7 +470,7 @@ fn a_key_with_no_coefficients_still_binds() {
         // `Ok` here *is* the assertion for the both-empty case: without the 32-byte pad this
         // is `Err("device error in stages 0 to 4: Validation Error ... bound with size 4
         // where the shader expects 32")`.
-        let run = run_inner(&stages, &w, Stage4::Fused, true);
+        let run = run_inner(&stages, &w, true);
 
         let cpu = CpuCircuit::new(pk).expect("cpu circuit");
         let want = match cpu
@@ -553,24 +519,22 @@ fn stages_zero_to_four_are_exactly_one_submit() {
     let stages = HStages::new(b, &pk).expect("stages");
 
     assert!(
-        stages.dispatches(Stage4::Fused) > 1,
+        stages.dispatches() > 1,
         "this test is meant to count a multi-dispatch encode"
     );
 
-    for mode in [Stage4::Fused, Stage4::Standalone] {
-        let mut t = StageTimings::default();
-        let before = b.submits();
-        let h = pollster::block_on(stages.compute_h_with(b, &w, mode, &mut t)).expect("compute_h");
-        let after = b.submits();
-        assert_eq!(
-            after - before,
-            1,
-            "{mode:?}: {} dispatches went out in {} submits, design §3 budgets one",
-            stages.dispatches(mode),
-            after - before
-        );
-        drop(h);
-    }
+    let mut t = StageTimings::default();
+    let before = b.submits();
+    let h = pollster::block_on(stages.compute_h(b, &w, &mut t)).expect("compute_h");
+    let after = b.submits();
+    assert_eq!(
+        after - before,
+        1,
+        "{} dispatches went out in {} submits, design §3 budgets one",
+        stages.dispatches(),
+        after - before
+    );
+    drop(h);
 
     // A rejected witness must not reach the queue at all: the length check is the one thing
     // standing between a short witness and an out-of-range read that WGSL answers with zero.
@@ -589,10 +553,8 @@ fn stages_zero_to_four_are_exactly_one_submit() {
         "the error does not name the witness: {err}"
     );
     println!(
-        "2^10: {} dispatches fused / {} standalone, one submit each; a short witness \
-         submits nothing",
-        stages.dispatches(Stage4::Fused),
-        stages.dispatches(Stage4::Standalone)
+        "2^10: {} dispatches in one submit; a short witness submits nothing",
+        stages.dispatches()
     );
 }
 
@@ -709,149 +671,6 @@ fn one_circuit_computes_h_concurrently() {
         "4 concurrent proofs on one circuit over {n} points, {} scratch sets pooled after",
         stages.pooled()
     );
-}
-
-// ---------------------------------------------------------------------------
-// 4b. Does the fusion actually pay? It does not, and that is design §4's claim
-// ---------------------------------------------------------------------------
-
-/// One `compute_h`, returning (GPU wall time, host time) in microseconds.
-fn once_us(stages: &HStages, w: &[Fr], mode: Stage4) -> (u64, u64) {
-    let b = floor();
-    let mut t = StageTimings::default();
-    drop(pollster::block_on(stages.compute_h_with(b, w, mode, &mut t)).expect("compute_h"));
-    (t.ntt_us, t.gather_us)
-}
-
-/// Median GPU and host microseconds for each mode, measured **interleaved**.
-///
-/// Two things this shape is defending against, both of which bit while it was written.
-/// A freshly allocated scratch set is 52 MiB at 2^18 and its first touch is a page fault,
-/// which is the cost the pool exists to pay once, so the first call of one mode against the
-/// second call of the other measures the allocator: hence the warm-up. And a block of one
-/// mode followed by a block of the other attributes any drift over the run (thermal, another
-/// test contending for the GPU) entirely to the second block: hence the interleave.
-fn compare_modes(stages: &HStages, w: &[Fr], reps: usize) -> [(u64, u64); 2] {
-    for _ in 0..2 {
-        once_us(stages, w, Stage4::Fused);
-        once_us(stages, w, Stage4::Standalone);
-    }
-    let mut got: [Vec<(u64, u64)>; 2] = [Vec::new(), Vec::new()];
-    for _ in 0..reps {
-        got[0].push(once_us(stages, w, Stage4::Fused));
-        got[1].push(once_us(stages, w, Stage4::Standalone));
-    }
-    std::array::from_fn(|i| {
-        let mut gpu: Vec<u64> = got[i].iter().map(|r| r.0).collect();
-        let mut host: Vec<u64> = got[i].iter().map(|r| r.1).collect();
-        gpu.sort_unstable();
-        host.sort_unstable();
-        (gpu[reps / 2], host[reps / 2])
-    })
-}
-
-/// **Design §4 and §8 both say to fuse stage 4 into the last NTT batch, and on this machine
-/// the fusion is a pessimisation.** This test is the measurement and the reason
-/// [`Stage4::default`] is what it is.
-///
-/// The design's argument is that the fusion saves a whole write of C and a whole read of A,
-/// B and C. Counting the streams the last batch of C's forward transform touches, in units
-/// of one domain vector:
-///
-/// ```text
-/// standalone   plain tail:  read DST, write DST                        2
-///              h_join:      read A, B, C, write h_mont, h_std          5   total 7
-/// fused        join tail:   read DST, A, B, write h_mont, h_std        5   total 5
-/// ```
-///
-/// So the fusion moves 29% less data and is measured slower. The reason is the one thing
-/// that count leaves out: **on any domain that needs more than one batch the last batch is
-/// strided.** Its element index is `base + (m << s0)`, so with `s0 = 12` at 2^18 consecutive
-/// threads touch addresses 128 KiB apart, and the four streams the join adds are all
-/// uncoalesced where `h_join` reads and writes them contiguously. At 32 useful bytes per
-/// 128-byte line that is a 4x amplification, which turns 5 strided streams (20) against
-/// 2 strided plus 5 contiguous (13) and puts the fused path ahead in bytes moved and behind
-/// in bytes fetched.
-///
-/// That is a hypothesis with the right sign and the right order of magnitude, not a proof:
-/// the measured penalty on the joined batch alone is about 2.3x where the line-fetch count
-/// predicts 1.5x, so something else (register pressure from inlining two more unrolled CIOS
-/// multiplies into a kernel that already holds a workgroup tile) is probably also in it.
-/// Nobody has isolated the two and this comment does not pretend otherwise.
-///
-/// **`snarkrs-metal` has the same shape and, as far as this repo records, has never measured
-/// it**: its 2^18 split is 9 + 9, so its joined batch also runs at `s0 = 9`. Filed in
-/// `TASKS.local.md`.
-#[test]
-fn the_fusion_is_measured_and_not_assumed() {
-    // Timing. Takes the cross-process lock, because cargo runs the test binaries in
-    // parallel and a sibling binary saturating the GPU makes every number here fiction.
-    let _gpu_timing = gpulock::exclusive_gpu();
-    let _gpu = exclusive();
-    let b = floor();
-    let found = artifacts();
-    assert!(!found.is_empty(), "no artifacts under bench/artifacts");
-
-    let mut ratios: Vec<f64> = Vec::new();
-    println!("artifact          domain  batches  fused gpu  alone gpu  ratio   host us  fence us");
-    for (name, dir) in found {
-        let pk = ProvingKey::load(&dir.join("circuit.zkey")).expect("zkey");
-        let w = Witness::load(&dir.join("circuit.wtns")).expect("wtns").0;
-        let log_n = pk.domain_size.trailing_zeros();
-        let stages = HStages::new(b, &pk).expect("stages");
-        let nb = stages.pass_batches().len();
-
-        let [(fused, host_f), (alone, host_a)] = compare_modes(&stages, &w, 9);
-        let ratio = fused as f64 / alone as f64;
-        ratios.push(ratio);
-        println!(
-            "{name:<18}2^{log_n:<6}{nb:>7}{fused:>11}{alone:>11}{ratio:>7.3}{:>10}{:>10}",
-            host_f.max(host_a),
-            empty_submit_us()
-        );
-    }
-    ratios.sort_by(f64::total_cmp);
-    let median = ratios[ratios.len() / 2];
-
-    // Self-correcting rather than a snapshot of today's answer: it asserts that the mode
-    // this crate *defaults to* is the faster one, whichever that turns out to be. If Tint
-    // or a later kernel change flips the ranking, this fails and the default has to move,
-    // rather than the crate quietly shipping the slower path. 5% of slack, because at the
-    // two smallest artifacts the whole GPU number is mostly the fence.
-    let (name, ok) = match Stage4::default() {
-        Stage4::Standalone => ("Standalone", median >= 0.95),
-        Stage4::Fused => ("Fused", median <= 1.05),
-    };
-    println!(
-        "median fused/standalone {median:.3}; the shipped default is {name}, \
-         empty submit plus fence {} us",
-        empty_submit_us()
-    );
-    assert!(
-        ok,
-        "Stage4::default() is {name} and the median fused/standalone ratio is {median:.3}, \
-         so the crate defaults to the slower of the two"
-    );
-}
-
-/// Microseconds for an empty submit plus its fence, so the small-domain rows above can be
-/// read for what they are.
-///
-/// Design §3 puts this at 0.1 to 0.3 ms from an earlier scouting measurement. It is measured
-/// here rather than quoted, because at 2^3 it *is* the whole number.
-fn empty_submit_us() -> u64 {
-    let b = floor();
-    let mut us: Vec<u64> = (0..7)
-        .map(|_| {
-            let enc = b.device().create_command_encoder(&Default::default());
-            let t0 = std::time::Instant::now();
-            b.submit([enc.finish()]);
-            pollster::block_on(b.wait_for_submitted_work()).unwrap();
-            t0.elapsed().as_micros() as u64
-        })
-        .collect();
-    us.sort_unstable();
-    us[3]
 }
 
 // ---------------------------------------------------------------------------
