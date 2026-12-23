@@ -285,7 +285,7 @@ fn eight_concurrent_proofs_on_one_circuit() {
 /// means.
 #[test]
 fn where_the_msm_time_actually_goes() {
-    use snarkrs_metal::msm::{Job, JobG1, JobG2, MetalMsm};
+    use snarkrs_metal::msm::{Job, JobG1, JobG2, MetalMsm, Work};
     use std::time::Instant;
 
     let msm = MetalMsm::new().unwrap();
@@ -311,8 +311,12 @@ fn where_the_msm_time_actually_goes() {
         let mut batch_ms = Vec::new();
         for rep in 0..9 {
             let s = Instant::now();
-            let w = msm.upload_scalars(&witness).expect("upload scalars");
-            let hs = msm.upload_scalars(&h_host).expect("upload scalars");
+            let w = msm
+                .upload_scalars(&witness, Work::Variable)
+                .expect("upload scalars");
+            let hs = msm
+                .upload_scalars(&h_host, Work::Variable)
+                .expect("upload scalars");
             let p = s.elapsed().as_secs_f64() * 1e3;
 
             let s = Instant::now();
@@ -442,7 +446,7 @@ fn two_circuits_share_one_backend_under_load() {
 fn adversarial_scalars_agree_with_arkworks() {
     use ark_ec::VariableBaseMSM;
     use ark_ff::{BigInteger, PrimeField};
-    use snarkrs_metal::msm::MetalMsm;
+    use snarkrs_metal::msm::{MetalMsm, Work};
 
     let (_, dir) = artifacts()
         .into_iter()
@@ -536,7 +540,9 @@ fn adversarial_scalars_agree_with_arkworks() {
     for (label, scalars) in &cases {
         let m = scalars.len();
         let want = snarkrs_field::G1Projective::msm(&bases[..m], scalars).unwrap();
-        let sb = msm.upload_scalars(scalars).expect("upload scalars");
+        let sb = msm
+            .upload_scalars(scalars, Work::Variable)
+            .expect("upload scalars");
         // `msm_g1` refuses a length mismatch, so the short cases upload their own prefix
         // rather than leaning on the full-length buffer.
         let short;

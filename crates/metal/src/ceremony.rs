@@ -35,7 +35,7 @@ use crate::kernels::{CEREMONY_MSL, FR_MSL, MSM_MSL, SEAL_MSL};
 use crate::layout::{
     Packed, PackedFq, PackedFq2, PackedFr, PackedG1Affine, PackedG2Affine, PackedScalar,
 };
-use crate::msm::{MetalMsm, PackedXyzzG1, PackedXyzzG2};
+use crate::msm::{MetalMsm, PackedXyzzG1, PackedXyzzG2, Work};
 use crate::mtl::{self, Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device};
 
 pub mod secret;
@@ -132,7 +132,7 @@ impl MsmBackend for MetalMsmBackend {
             .map_err(|e| AccelError::device(BACKEND, "msm_g1 upload bases", e.to_string()))?;
         let scalars = self
             .msm
-            .upload_scalars(scalars)
+            .upload_scalars(scalars, Work::Variable)
             .map_err(|e| AccelError::device(BACKEND, "msm_g1 upload scalars", e.to_string()))?;
         self.msm
             .msm_g1(&bases, &scalars)
@@ -152,7 +152,7 @@ impl MsmBackend for MetalMsmBackend {
             .map_err(|e| AccelError::device(BACKEND, "msm_g2 upload bases", e.to_string()))?;
         let scalars = self
             .msm
-            .upload_scalars(scalars)
+            .upload_scalars(scalars, Work::Variable)
             .map_err(|e| AccelError::device(BACKEND, "msm_g2 upload scalars", e.to_string()))?;
         self.msm
             .msm_g2(&bases, &scalars)
@@ -268,12 +268,6 @@ impl MetalGroupFft {
 
     pub fn device(&self) -> &Device {
         self.fft.device()
-    }
-
-    /// The kernel layer, for a measurement that wants to set a window or a block size
-    /// without going through `ptau prepare`.
-    pub fn kernels(&self) -> &FftKernels {
-        &self.fft
     }
 
     /// [`FftKernels::with_min_block`], so a test can put a file the shipped crossover
@@ -419,10 +413,6 @@ impl MetalKeyScale {
         self.kernels.device()
     }
 
-    pub fn kernels(&self) -> &CeremonyKernels {
-        &self.kernels
-    }
-
     /// The crossover this instance uses. See `KEY_MIN_POINTS`.
     pub fn min_points(&self) -> usize {
         self.min_points
@@ -444,13 +434,6 @@ impl MetalKeyScale {
     pub fn with_secret(mut self, min_points: usize, cpu_permille: usize) -> Self {
         self.secret_min_points = min_points;
         self.secret_cpu_share = Some(cpu_permille.min(1000));
-        self
-    }
-
-    /// Points per command buffer, forwarded to [`CeremonyKernels::with_chunk`]. Only the
-    /// tests move it.
-    pub fn with_chunk(mut self, chunk: usize) -> Self {
-        self.kernels = self.kernels.with_chunk(chunk);
         self
     }
 }
@@ -893,7 +876,8 @@ impl CeremonyKernels {
     /// Points per command buffer. Only the tests move this: they need a chunk small
     /// enough that a cheap vector still crosses it, because the chunk boundary is where a
     /// wrong `index_off` or a segment seed off by one shows up.
-    pub fn with_chunk(mut self, chunk: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_chunk(mut self, chunk: usize) -> Self {
         self.chunk = chunk.max(1);
         self
     }

@@ -12,7 +12,7 @@
 //! actually dominates is not the copy, it is the two runtime MSL compiles: the field
 //! prelude plus the stage kernels, and the field prelude again plus the MSM kernels.
 //! Both are paid once per process in [`MetalBackend::new`], never per key and never per
-//! proof. Set `G16_METAL_PREPARE=1` to have the breakdown printed to stderr rather than
+//! proof. [`MetalCircuit::prepare_cost`] reports the breakdown rather than leaving it
 //! guessed at.
 //!
 //! # Why there is no CPU fallback path
@@ -453,13 +453,6 @@ impl MetalCircuit {
             bases_us,
             total_us: t_all.elapsed().as_micros() as u64,
         };
-        if std::env::var_os("G16_METAL_PREPARE").is_some() {
-            eprintln!(
-                "metal prepare: stages {} us, bases {} us, total {} us (domain {}, n_vars {})",
-                cost.stages_us, cost.bases_us, cost.total_us, pk.domain_size, pk.n_vars,
-            );
-        }
-
         Self {
             pk,
             stages,
@@ -593,7 +586,7 @@ impl MetalCircuit {
         witness: &[Fr],
         said: Option<Said>,
     ) -> Result<(ScalarBuf, Split), ProveError> {
-        let w = self.msm.upload_scalars_with(witness, self.work)?;
+        let w = self.msm.upload_scalars(witness, self.work)?;
         // A pool that hung up panicked, and its join says so.
         let split = said.and_then(|said| said.recv().ok()).unwrap_or_default();
         Ok((w, split))
@@ -904,14 +897,14 @@ impl MetalCircuit {
                 // with, rather than a buffer of their own from the MSM pool.
                 Ok(self
                     .msm
-                    .scalars_from_device_std_with(handle.h_std(), handle.len(), self.work)
+                    .scalars_from_device_std(handle.h_std(), handle.len(), self.work)
                     .with_lent(handle.lend_entries()))
             }
             None => {
                 let HPoly::Host(host) = h else {
                     unreachable!("require_handle returns None only for a host vector")
                 };
-                self.msm.upload_scalars_with(host, self.work)
+                self.msm.upload_scalars(host, self.work)
             }
         }
     }

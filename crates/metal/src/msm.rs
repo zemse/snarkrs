@@ -292,14 +292,11 @@ impl MetalMsm {
     /// Each chunk counts its own generals and builds its stretch of the prefix locally;
     /// a serial fix-up then shifts every stretch by the chunks before it, which is one
     /// add per scalar against the reduction the parallel pass just paid.
-    pub fn upload_scalars(&self, scalars: &[Fr]) -> Result<ScalarBuf, ProveError> {
-        self.upload_scalars_with(scalars, Work::Variable)
-    }
-
-    /// [`Self::upload_scalars`] with the work mode chosen. [`Work::Constant`] packs and
-    /// nothing else: no prefix, no ones list, no bit bound, so nothing on the host
-    /// depends on a scalar's value and the plan built over the buffer cannot either.
-    pub fn upload_scalars_with(&self, scalars: &[Fr], work: Work) -> Result<ScalarBuf, ProveError> {
+    ///
+    /// [`Work::Constant`] packs and nothing else: no prefix, no ones list, no bit bound,
+    /// so nothing on the host depends on a scalar's value and the plan built over the
+    /// buffer cannot either.
+    pub fn upload_scalars(&self, scalars: &[Fr], work: Work) -> Result<ScalarBuf, ProveError> {
         use rayon::prelude::*;
 
         let n = scalars.len();
@@ -442,15 +439,9 @@ impl MetalMsm {
     ///
     /// Like the Montgomery entry point, no host classification is possible without a
     /// readback, so every scalar reports as general. Right for H, whose evaluations are
-    /// dense.
-    pub fn scalars_from_device_std(&self, std: &Buffer, len: usize) -> ScalarBuf {
-        self.scalars_from_device_std_with(std, len, Work::Variable)
-    }
-
-    /// [`Self::scalars_from_device_std`] with the work mode chosen. Unclassified either
-    /// way; what [`Work::Constant`] changes for H is that its kernels stop skipping the
-    /// zero scalars and zero digits.
-    pub fn scalars_from_device_std_with(&self, std: &Buffer, len: usize, work: Work) -> ScalarBuf {
+    /// dense. Unclassified under either `work`; what [`Work::Constant`] changes for H is
+    /// that its kernels stop skipping the zero scalars and zero digits.
+    pub fn scalars_from_device_std(&self, std: &Buffer, len: usize, work: Work) -> ScalarBuf {
         ScalarBuf {
             buf: std.clone(),
             len,

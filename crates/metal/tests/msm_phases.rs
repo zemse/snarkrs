@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use snarkrs_field::{AffineRepr, CurveGroup, Fr};
-use snarkrs_metal::msm::{Job, JobG1, JobG2, MetalMsm};
+use snarkrs_metal::msm::{Job, JobG1, JobG2, MetalMsm, Work};
 use snarkrs_metal::mtl;
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -53,7 +53,9 @@ fn msm_stage_intercept() {
 
         // warm
         for _ in 0..5 {
-            let s = msm.upload_scalars(&scalars).expect("upload scalars");
+            let s = msm
+                .upload_scalars(&scalars, Work::Variable)
+                .expect("upload scalars");
             let _ = msm
                 .msm_batch(&[Job::G1(JobG1 {
                     bases: &b1,
@@ -70,7 +72,9 @@ fn msm_stage_intercept() {
         let mut b1t = Vec::new();
         for _ in 0..30 {
             let t = Instant::now();
-            let s = msm.upload_scalars(&scalars).expect("upload scalars");
+            let s = msm
+                .upload_scalars(&scalars, Work::Variable)
+                .expect("upload scalars");
             up.push(ms(t));
 
             let t = Instant::now();

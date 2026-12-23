@@ -64,7 +64,9 @@ fn review_plan_shape() {
         .msm_g1(&bases, &scalars)
         .into_affine();
     let b = m.upload_g1_bases(&bases).expect("upload bases");
-    let s = m.upload_scalars(&scalars).expect("upload scalars");
+    let s = m
+        .upload_scalars(&scalars, Work::Variable)
+        .expect("upload scalars");
     let plan = Plan::new(&s, 0, n);
     println!(
         "shape n={n} bits={bits} c={} w={} slice={} wide_rows={} host_tail={}",
@@ -451,7 +453,9 @@ fn lane_scatter_body() {
                 Fr::from_le_bytes_mod_order(&bytes)
             })
             .collect();
-        let s = m.upload_scalars(&scalars).expect("upload scalars");
+        let s = m
+            .upload_scalars(&scalars, Work::Variable)
+            .expect("upload scalars");
         let mut plan = Plan::new(&s, 0, n);
         let mut keep = Vec::new();
         plan.alloc(&m.pool, &mut keep).expect("plan scratch");
@@ -621,7 +625,7 @@ fn constant_work_phase_occupancy() {
     };
     for group in ["g1", "g2"] {
         for (label, scalars) in &sets {
-            let s = m.upload_scalars_with(scalars, Work::Constant).unwrap();
+            let s = m.upload_scalars(scalars, Work::Constant).unwrap();
             let job = if group == "g1" {
                 Job::G1(JobG1 {
                     bases: &b1,
@@ -749,7 +753,7 @@ fn constant_work_phase_flatness() {
     for group in ["g1", "g2"] {
         let scalars: Vec<ScalarBuf> = sets
             .iter()
-            .map(|(_, s)| m.upload_scalars_with(s, Work::Constant).unwrap())
+            .map(|(_, s)| m.upload_scalars(s, Work::Constant).unwrap())
             .collect();
         let jobs: Vec<Job<'_>> = scalars
             .iter()

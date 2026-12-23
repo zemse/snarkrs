@@ -213,7 +213,7 @@ fn a_lent_buffer_fits_the_dense_plan_it_is_lent_to() {
     for log_n in 0..=26 {
         let n = 1usize << log_n;
         for work in [Work::Variable, Work::Constant] {
-            let h = m.scalars_from_device_std_with(&std, n, work);
+            let h = m.scalars_from_device_std(&std, n, work);
             let plan = Plan::new(&h, 0, n);
             assert_eq!(
                 plan.n_windows * plan.cap * 8,
@@ -328,7 +328,9 @@ fn small_g1_msm_matches_a_naive_sum() {
             .zip(&scalars)
             .fold(G1Projective::zero(), |a, (b, s)| a + *b * s);
         let db = m.upload_g1_bases(&bases).expect("upload bases");
-        let ds = m.upload_scalars(&scalars).expect("upload scalars");
+        let ds = m
+            .upload_scalars(&scalars, Work::Variable)
+            .expect("upload scalars");
         let got = m.msm_g1(&db, &ds).unwrap();
         assert_eq!(got.into_affine(), want.into_affine(), "n = {n}");
     }
@@ -372,7 +374,9 @@ fn doubling_cancellation_and_infinity_inside_one_bucket_match_a_naive_sum() {
 
         let want1 = g1.iter().fold(G1Projective::zero(), |a, b| a + *b * s);
         let want2 = g2.iter().fold(G2Projective::zero(), |a, b| a + *b * s);
-        let ds = m.upload_scalars(&scalars).expect("upload scalars");
+        let ds = m
+            .upload_scalars(&scalars, Work::Variable)
+            .expect("upload scalars");
         let got1 = m.msm_g1(&m.upload_g1_bases(&g1).unwrap(), &ds).unwrap();
         let got2 = m.msm_g2(&m.upload_g2_bases(&g2).unwrap(), &ds).unwrap();
         assert_eq!(got1.into_affine(), want1.into_affine(), "G1, n = {n}");
@@ -392,7 +396,9 @@ fn a_length_mismatch_is_an_error_not_a_shorter_msm() {
         .collect();
     let scalars: Vec<Fr> = (0..5).map(|i| Fr::from(i as u64 + 1)).collect();
     let db = m.upload_g1_bases(&bases).expect("upload bases");
-    let ds = m.upload_scalars(&scalars).expect("upload scalars");
+    let ds = m
+        .upload_scalars(&scalars, Work::Variable)
+        .expect("upload scalars");
     let e = m.msm_g1(&db, &ds).expect_err("8 bases against 5 scalars");
     let text = e.to_string();
     assert!(text.contains('8') && text.contains('5'), "{text}");
@@ -407,7 +413,9 @@ fn a_length_mismatch_is_an_error_not_a_shorter_msm_g2() {
         .collect();
     let scalars: Vec<Fr> = (0..9).map(|i| Fr::from(i as u64 + 1)).collect();
     let db = m.upload_g2_bases(&bases).expect("upload bases");
-    let ds = m.upload_scalars(&scalars).expect("upload scalars");
+    let ds = m
+        .upload_scalars(&scalars, Work::Variable)
+        .expect("upload scalars");
     let e = m.msm_g2(&db, &ds).expect_err("4 bases against 9 scalars");
     let text = e.to_string();
     assert!(text.contains('4') && text.contains('9'), "{text}");
@@ -433,7 +441,9 @@ fn small_g2_msm_matches_a_naive_sum() {
         .zip(&scalars)
         .fold(G2Projective::zero(), |a, (b, s)| a + *b * s);
     let db = m.upload_g2_bases(&bases).expect("upload bases");
-    let ds = m.upload_scalars(&scalars).expect("upload scalars");
+    let ds = m
+        .upload_scalars(&scalars, Work::Variable)
+        .expect("upload scalars");
     let got = m.msm_g2(&db, &ds).unwrap();
     assert_eq!(got.into_affine(), want.into_affine());
 }
@@ -467,7 +477,9 @@ fn a_one_window_plan_finishes_on_the_host_and_matches_a_naive_sum() {
         // gather and the spill fold on the path together.
         scalars.push(Fr::from((i % 200) as u64));
     }
-    let ds = m.upload_scalars(&scalars).expect("upload scalars");
+    let ds = m
+        .upload_scalars(&scalars, Work::Variable)
+        .expect("upload scalars");
     let plan = Plan::new(&ds, 0, n);
     assert!(
         plan.host_tail,
@@ -563,7 +575,7 @@ fn a_wrong_store_in_an_identity_partial_is_retried() {
         .map(|i| (G2Projective::generator() * Fr::from(i)).into_affine())
         .collect();
     let ds = m
-        .upload_scalars(&vec![Fr::zero(); n])
+        .upload_scalars(&vec![Fr::zero(); n], Work::Variable)
         .expect("upload scalars");
     let b1 = m.upload_g1_bases(&g1).expect("upload bases");
     let b2 = m.upload_g2_bases(&g2).expect("upload bases");
@@ -615,8 +627,10 @@ fn unclassified_ones_and_zeros_match_both_cpu_groups() {
                 _ => Fr::from((i % 5) as u64),
             })
             .collect();
-        let uploaded = m.upload_scalars(&scalars).expect("upload scalars");
-        let device = m.scalars_from_device_std(&uploaded.buf, n);
+        let uploaded = m
+            .upload_scalars(&scalars, Work::Variable)
+            .expect("upload scalars");
+        let device = m.scalars_from_device_std(&uploaded.buf, n, Work::Variable);
         let want1 = g1
             .iter()
             .zip(&scalars)
@@ -715,9 +729,11 @@ fn constant_work_matches_the_cpu_on_every_sparsity() {
     let off = 5;
     for (label, scalars) in scalars_of_every_sparsity(n) {
         let constant = m
-            .upload_scalars_with(&scalars, Work::Constant)
+            .upload_scalars(&scalars, Work::Constant)
             .expect("upload scalars");
-        let variable = m.upload_scalars(&scalars).expect("upload scalars");
+        let variable = m
+            .upload_scalars(&scalars, Work::Variable)
+            .expect("upload scalars");
         let want1 = cpu.msm_g1(&g1, &scalars).into_affine();
         let want2 = cpu.msm_g2(&g2, &scalars).into_affine();
         assert_eq!(
@@ -828,7 +844,7 @@ fn constant_work_matches_the_cpu_on_bucket_collisions() {
         let off = n.min(5);
         for (label, scalars) in adversarial_scalars(n) {
             let s = m
-                .upload_scalars_with(&scalars, Work::Constant)
+                .upload_scalars(&scalars, Work::Constant)
                 .expect("upload scalars");
             assert_eq!(
                 m.msm_g1(&b1, &s).unwrap().into_affine(),
@@ -880,9 +896,7 @@ fn a_suffix_sharing_the_wider_plan_matches_the_cpu() {
         let want1 = cpu.msm_g1(&g1[off..], &scalars[off..]).into_affine();
         let want2 = cpu.msm_g2(&g2[off..], &scalars[off..]).into_affine();
         for work in [Work::Constant, Work::Variable] {
-            let s = m
-                .upload_scalars_with(&scalars, work)
-                .expect("upload scalars");
+            let s = m.upload_scalars(&scalars, work).expect("upload scalars");
             let got = m
                 .msm_batch(&[
                     Job::G1(JobG1 {
@@ -941,7 +955,9 @@ fn a_suffix_on_a_pipeline_of_its_own_matches_the_cpu() {
     let (_, g2) = bases_with_infinity(n);
     let b2 = m.upload_g2_bases(&g2).expect("upload bases");
     for (label, scalars) in scalars_of_every_sparsity(n) {
-        let s = m.upload_scalars(&scalars).expect("upload scalars");
+        let s = m
+            .upload_scalars(&scalars, Work::Variable)
+            .expect("upload scalars");
         for off in [5, n / 2, n - 1] {
             let job = |plan_off| {
                 m.msm_batch(&[Job::G2(JobG2 {
@@ -1006,7 +1022,7 @@ fn constant_work_geometry_ignores_the_witness() {
     let mut seen = Vec::new();
     for (_, scalars) in scalars_of_every_sparsity(n) {
         let s = m
-            .upload_scalars_with(&scalars, Work::Constant)
+            .upload_scalars(&scalars, Work::Constant)
             .expect("upload scalars");
         let mut plan = Plan::new(&s, 0, n);
         let mut keep = Vec::new();
@@ -1065,8 +1081,12 @@ fn constant_work_geometry_ignores_the_witness() {
     // cannot hide.
     assert_ne!(seen[0].2, seen[1].2);
 
-    let sparse_v = m.upload_scalars(&sparse).expect("upload scalars");
-    let dense_v = m.upload_scalars(&dense).expect("upload scalars");
+    let sparse_v = m
+        .upload_scalars(&sparse, Work::Variable)
+        .expect("upload scalars");
+    let dense_v = m
+        .upload_scalars(&dense, Work::Variable)
+        .expect("upload scalars");
     assert_ne!(
         shape(&Plan::new(&sparse_v, 0, n)),
         shape(&Plan::new(&dense_v, 0, n)),
@@ -1099,7 +1119,11 @@ fn device_resident_montgomery_scalars_agree_with_host_packing() {
 
     let db = m.upload_g1_bases(&bases).expect("upload bases");
     let from_host = m
-        .msm_g1(&db, &m.upload_scalars(&scalars).expect("upload scalars"))
+        .msm_g1(
+            &db,
+            &m.upload_scalars(&scalars, Work::Variable)
+                .expect("upload scalars"),
+        )
         .unwrap();
     let from_device = m
         .msm_g1(&db, &m.scalars_from_device_mont(&mont, n).unwrap())
@@ -1140,8 +1164,12 @@ fn five_msms_against_cpu(name: &str) {
     let b2_bases = m.upload_g2_bases(&pk.b_g2_query).expect("upload bases");
     let l_bases = m.upload_g1_bases(&l_query).expect("upload bases");
     let h_bases = m.upload_g1_bases(&h_query).expect("upload bases");
-    let w_scalars = m.upload_scalars(&witness).expect("upload scalars");
-    let h_dev = m.upload_scalars(h_scalars).expect("upload scalars");
+    let w_scalars = m
+        .upload_scalars(&witness, Work::Variable)
+        .expect("upload scalars");
+    let h_dev = m
+        .upload_scalars(h_scalars, Work::Variable)
+        .expect("upload scalars");
 
     let n = witness.len();
     let l_off = n_public + 1;
@@ -1282,7 +1310,9 @@ fn measure_against_cpu() {
         let upload_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let general = {
-            let s = m.upload_scalars(&witness).expect("upload scalars");
+            let s = m
+                .upload_scalars(&witness, Work::Variable)
+                .expect("upload scalars");
             s.general_in(&(0..n))
         };
 
@@ -1296,8 +1326,12 @@ fn measure_against_cpu() {
             let cpu_ms = t0.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            let w_scalars = m.upload_scalars(&witness).expect("upload scalars");
-            let h_dev = m.upload_scalars(&h_scalars).expect("upload scalars");
+            let w_scalars = m
+                .upload_scalars(&witness, Work::Variable)
+                .expect("upload scalars");
+            let h_dev = m
+                .upload_scalars(&h_scalars, Work::Variable)
+                .expect("upload scalars");
             let pack_ms = t0.elapsed().as_secs_f64() * 1e3;
             let t1 = Instant::now();
             let jobs = vec![
@@ -1401,8 +1435,12 @@ fn measure_per_msm() {
         let b2_bases = m.upload_g2_bases(&pk.b_g2_query).expect("upload bases");
         let l_bases = m.upload_g1_bases(&l_query).expect("upload bases");
         let h_bases = m.upload_g1_bases(&h_query).expect("upload bases");
-        let w_scalars = m.upload_scalars(&witness).expect("upload scalars");
-        let h_dev = m.upload_scalars(&h_scalars).expect("upload scalars");
+        let w_scalars = m
+            .upload_scalars(&witness, Work::Variable)
+            .expect("upload scalars");
+        let h_dev = m
+            .upload_scalars(&h_scalars, Work::Variable)
+            .expect("upload scalars");
 
         println!("--- {name}");
         for (label, scalars_slice, job) in [

@@ -23,7 +23,7 @@ mod probe {
 
     use snarkrs_formats::{wtns::Witness, ProvingKey};
     use snarkrs_groth16::StageTimings;
-    use snarkrs_metal::msm::{G1Bases, G2Bases, Job, JobG1, JobG2, MetalMsm, MsmResult};
+    use snarkrs_metal::msm::{G1Bases, G2Bases, Job, JobG1, JobG2, MetalMsm, MsmResult, Work};
     use snarkrs_metal::mtl;
     use snarkrs_metal::stages::{HResident, HStages};
 
@@ -117,8 +117,11 @@ mod probe {
             let handle = h
                 .device_handle::<snarkrs_metal::stages::HHandle>(snarkrs_metal::stages::TAG)
                 .unwrap();
-            let w = msm.upload_scalars(&witness).expect("upload scalars");
-            let h_scalars = msm.scalars_from_device_std(handle.h_std(), handle.len());
+            let w = msm
+                .upload_scalars(&witness, Work::Variable)
+                .expect("upload scalars");
+            let h_scalars =
+                msm.scalars_from_device_std(handle.h_std(), handle.len(), Work::Variable);
             let [j0, j1, j2, j3] = witness_jobs(&pk, &bases, &w);
             let jobs = [
                 j0,
@@ -141,7 +144,9 @@ mod probe {
             let start = Instant::now();
             let (h_out, wit_out) = std::thread::scope(|s| {
                 let wit = s.spawn(|| {
-                    let w = msm.upload_scalars(&witness).expect("upload scalars");
+                    let w = msm
+                        .upload_scalars(&witness, Work::Variable)
+                        .expect("upload scalars");
                     let jobs = witness_jobs(&pk, &bases, &w);
                     msm.msm_batch(&jobs).unwrap()
                 });
@@ -150,7 +155,8 @@ mod probe {
                 let handle = h
                     .device_handle::<snarkrs_metal::stages::HHandle>(snarkrs_metal::stages::TAG)
                     .unwrap();
-                let h_scalars = msm.scalars_from_device_std(handle.h_std(), handle.len());
+                let h_scalars =
+                    msm.scalars_from_device_std(handle.h_std(), handle.len(), Work::Variable);
                 let jobs = [Job::G1(JobG1 {
                     bases: &bases.h,
                     base_off: 0,

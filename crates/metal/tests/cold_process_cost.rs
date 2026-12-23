@@ -1,4 +1,4 @@
-// The `metal` crate is a macOS-only dependency, so on any other target `snarkrs_metal`
+// objc2-metal is a macOS-only dependency, so on any other target `snarkrs_metal`
 // exports nothing and this file cannot compile. Gate the whole test crate rather
 // than each test: `cargo test --workspace` is run on Linux by the EC2 sweep, and a
 // macOS-only test crate breaking it there hides real failures behind a build error.

@@ -76,6 +76,15 @@ const FFT_WINDOW_G1: u32 = 5;
 /// See [`FFT_WINDOW_G1`]; G2 wants the same width and gains about as much from it.
 const FFT_WINDOW_G2: u32 = 5;
 
+/// The product kernels' windows, G1 then G2: `G16_METAL_FFT_C_G1` and `_G2` over the
+/// defaults. One reader, so [`FftKernels`] and [`ProductKernels`] name the same pipelines.
+fn fft_windows() -> (u32, u32) {
+    (
+        env_window("G16_METAL_FFT_C_G1", FFT_WINDOW_G1),
+        env_window("G16_METAL_FFT_C_G2", FFT_WINDOW_G2),
+    )
+}
+
 /// Blocks shorter than this go back to the CPU.
 ///
 /// Not a crossover measurement, and deliberately not tuned to one. On paper the GPU is
@@ -415,14 +424,15 @@ impl FftKernels {
         let g2 = group("g2")?;
         let queue = crate::cb::Queue::new(&device);
         let seal = crate::cb::Seal::new(&device, &library)?;
+        let (window_g1, window_g2) = fft_windows();
         Ok(Self {
             device,
             queue,
             seal,
             g1,
             g2,
-            window_g1: env_window("G16_METAL_FFT_C_G1", FFT_WINDOW_G1),
-            window_g2: env_window("G16_METAL_FFT_C_G2", FFT_WINDOW_G2),
+            window_g1,
+            window_g2,
             min_block: env_min_block(),
             budget_g1: env_budget("G16_METAL_FFT_BUDGET_G1"),
             budget_g2: env_budget("G16_METAL_FFT_BUDGET_G2"),
@@ -1079,8 +1089,7 @@ impl ProductKernels {
                 .map_err(|e| cer_err(format!("kernel {name} not found: {e}")))?;
             mtl::pipeline(&device, &f).map_err(|e| cer_err(format!("pipeline {name}: {e}")))
         };
-        let c1 = env_window("G16_METAL_FFT_C_G1", FFT_WINDOW_G1);
-        let c2 = env_window("G16_METAL_FFT_C_G2", FFT_WINDOW_G2);
+        let (c1, c2) = fft_windows();
         let pso = [
             pso(format!("fft_product_g1_c{c1}"))?,
             pso(format!("fft_product_g2_c{c2}"))?,
@@ -1098,7 +1107,8 @@ impl ProductKernels {
     }
 
     /// Products a command buffer, both groups: the tests', which cross it with a few.
-    pub fn with_piece(mut self, products: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_piece(mut self, products: usize) -> Self {
         self.piece = [products.max(1); 2];
         self
     }
