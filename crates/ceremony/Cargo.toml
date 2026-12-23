@@ -31,9 +31,9 @@ blake2.workspace = true
 sha2 = { workspace = true, features = ["compress"] }
 rand_chacha.workspace = true
 # The 64 OS-random bytes behind every contribution and every verify's challenge scalars, on
-# every OS including Windows, where there is no /dev/urandom. Already in the tree at this
-# version through ark-std; declared because this crate calls it.
-getrandom = "0.2.17"
+# every OS including Windows, where there is no /dev/urandom. Declared because this crate
+# calls it.
+getrandom = "0.4.4"
 
 # statvfs, for the free space a spill to disk checks before it starts. Already in the tree
 # at this version; declared because this crate calls it.

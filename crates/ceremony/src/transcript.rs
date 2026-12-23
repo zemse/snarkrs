@@ -488,7 +488,7 @@ impl Drop for CeremonyRng {
 /// which draw only local challenge scalars, pass their own command name.
 pub fn rng_from_entropy(entropy: &str) -> Result<CeremonyRng, CeremonyError> {
     let mut os_bytes = zeroize::Zeroizing::new([0u8; 64]);
-    getrandom::getrandom(&mut *os_bytes)
+    getrandom::fill(&mut *os_bytes)
         .map_err(|e| std::io::Error::other(format!("no system entropy: {e}")))?;
     Ok(rng_from_entropy_with(&os_bytes, entropy))
 }

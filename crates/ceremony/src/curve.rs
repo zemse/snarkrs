@@ -433,7 +433,7 @@ impl CeremonyCurve for Bn254 {
             return Some(i);
         }
         let mut seed = [0u8; 32];
-        if let Err(e) = getrandom::getrandom(&mut seed) {
+        if let Err(e) = getrandom::fill(&mut seed) {
             // A predictable seed lets whoever wrote the points pick ones that pass.
             panic!("no OS entropy for the subgroup check: {e}");
         }

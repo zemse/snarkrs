@@ -97,7 +97,7 @@ pub fn os_rng() -> StdRng {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         let mut seed = [0u8; 32];
-        if let Err(e) = getrandom::getrandom(&mut seed) {
+        if let Err(e) = getrandom::fill(&mut seed) {
             panic!("no OS entropy for the subgroup check: {e}");
         }
         StdRng::from_seed(seed)
