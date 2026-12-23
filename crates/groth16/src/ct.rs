@@ -19,15 +19,12 @@
 
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
 use snarkrs_field::ct::mask;
+use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::RawField;
-
-/// A field element on raw Montgomery limbs: the operations stage 11 runs, none of which
-/// branches on a value. [`snarkrs_field::mont::MontField`] under this module's old name.
-pub use snarkrs_field::mont::MontField as Fe;
 
 /// A group whose points stage 11 adds here.
 pub trait CtConfig: SWCurveConfig {
-    type F: Fe<Ark = Self::BaseField>;
+    type F: MontField<Ark = Self::BaseField>;
 }
 
 impl CtConfig for snarkrs_field::g1::Config {
@@ -160,12 +157,12 @@ impl<P: CtConfig> Pt<P> {
     }
 
     /// `z`'s norm, the identity's taken as zero.
-    pub fn z_norm(&self) -> <P::F as Fe>::Norm {
+    pub fn z_norm(&self) -> <P::F as MontField>::Norm {
         self.z.norm()
     }
 
     /// The affine point from `1 / norm(z)`, as [`invert_norms`] gives it.
-    pub fn to_affine(&self, n_inv: <P::F as Fe>::Norm) -> Affine<P> {
+    pub fn to_affine(&self, n_inv: <P::F as MontField>::Norm) -> Affine<P> {
         self.to_affine_by(self.z.inv_from_norm(n_inv))
     }
 
@@ -187,7 +184,7 @@ impl<P: CtConfig> Pt<P> {
 
 /// Every `n_i` inverted by one constant-time inversion of their product, a zero left zero
 /// under a mask: Montgomery's trick with the same products whatever the values.
-pub fn invert_norms<N: Fe, const K: usize>(ns: [N; K]) -> [N; K] {
+pub fn invert_norms<N: MontField, const K: usize>(ns: [N; K]) -> [N; K] {
     let zero: [u64; K] = core::array::from_fn(|i| ns[i].zero_mask());
     let v: [N; K] = core::array::from_fn(|i| N::select(zero[i], &N::ONE, &ns[i]));
     // `pre[i]` is the product of `v[..i]`.

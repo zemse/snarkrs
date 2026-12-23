@@ -99,7 +99,9 @@ pub mod bls12_381 {
 pub trait Groth16Curve:
     Curve<
     G1Config: ct::CtConfig,
-    G2Config: ct::CtConfig<F: ct::Fe<Norm = <Self::G1Config as ct::CtConfig>::F>>,
+    G2Config: ct::CtConfig<
+        F: snarkrs_field::mont::MontField<Norm = <Self::G1Config as ct::CtConfig>::F>,
+    >,
 >
 {
     /// `IC[0] + sum_i public[i] * IC[i + 1]`, with `ic.len() == public.len() + 1`.
