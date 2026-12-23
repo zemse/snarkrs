@@ -1,12 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Run } from '$lib/runner.svelte';
-  import { bytes, count, duration, ms, ratioLabel } from '$lib/format';
-  import { checkSupport, type Support } from '$lib/support';
+  import { Run } from '#lib/runner.svelte.ts';
+  import { bytes, count, duration, ms, ratioLabel } from '#lib/format.ts';
+  import { checkSupport, type Support } from '#lib/support.ts';
 
   const run = new Run();
 
-  // null while the check is in flight. See $lib/support for what it actually tests and why
+  // null while the check is in flight. See #lib/support for what it actually tests and why
   // checking `navigator.gpu` alone is not enough.
   let support = $state<Support | null>(null);
   const supported = $derived(support === null ? null : support.ok);
@@ -89,7 +89,7 @@
               x2="160"
               y2={i % 5 === 0 ? 26 : 21}
               transform="rotate({deg - 90} 160 160)"
-              class:major={i % 5 === 0}
+              class={{ major: i % 5 === 0 }}
             />
           {/each}
         </g>
@@ -103,9 +103,7 @@
           transform="rotate(135 160 160)"
         />
         <circle
-          class="fill"
-          class:done={run.phase === 'done'}
-          class:empty={progress <= 0}
+          class={['fill', { done: run.phase === 'done', empty: progress <= 0 }]}
           cx="160"
           cy="160"
           r={R}
@@ -115,8 +113,7 @@
       </svg>
 
       <button
-        class="go"
-        class:busy
+        class={['go', { busy }]}
         disabled={supported === false || busy}
         onclick={() => run.start()}
       >
@@ -128,7 +125,7 @@
           <span class="word">GO</span>
         {:else if run.phase === 'done' && verdict}
           <span class="num">{verdict.x.split('x')[0]}<em>x</em></span>
-          <span class="cap" class:bad={!verdict.faster}>{verdict.faster ? 'faster' : 'slower'}</span>
+          <span class={['cap', { bad: !verdict.faster }]}>{verdict.faster ? 'faster' : 'slower'}</span>
         {:else if run.phase === 'done'}
           <span class="word small">no result</span>
         {:else if run.etaMs != null}
@@ -203,7 +200,7 @@
   </section>
 
   {#if run.phase === 'done' && verdict}
-    {@const t = run.totals}
+    {const t = $derived(run.totals)}
     <section class="verdict">
       <div class="side sj">
         <h2>snarkjs</h2>
@@ -211,7 +208,7 @@
         <p class="fine">wasm on {workers ?? '?'} workers</p>
       </div>
       <div class="mid">
-        <span class="x" class:bad={!verdict.faster}>{verdict.x}</span>
+        <span class={['x', { bad: !verdict.faster }]}>{verdict.x}</span>
         <span class="fine">median across circuits</span>
       </div>
       <div class="side gpu">
@@ -256,8 +253,8 @@
               <td class="n dim">{ms(row.prepareMs)}</td>
               <td class="n">
                 {#if row.status === 'done' && row.snarkjsMs && row.webgpuMs}
-                  {@const l = ratioLabel(row.snarkjsMs / row.webgpuMs)}
-                  <span class="pill" class:bad={!l.faster}>{l.x}</span>
+                  {const l = $derived(ratioLabel(row.snarkjsMs / row.webgpuMs))}
+                  <span class={['pill', { bad: !l.faster }]}>{l.x}</span>
                   {#if row.crossVerified}<span class="fine ok">both verified</span>{/if}
                 {:else if row.status === 'downloading'}
                   <span class="fine">{bytes(row.downloaded)} of {bytes(row.circuit.zkeyBytes + row.circuit.wtnsBytes)}</span>

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
-import ts from 'typescript';
+import { stripTypeScriptTypes } from 'node:module';
 import { compile, compileModule } from 'svelte/compiler';
 import { render } from 'svelte/server';
 
@@ -26,9 +26,9 @@ function modules(globals = {}, imports = {}, wasm = {}) {
     if (url.pathname.endsWith('.svelte')) {
       code = compile(text, { filename: url.pathname, generate: 'server' }).js.code;
     } else {
-      code = ts.transpileModule(text, {
-        compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }
-      }).outputText;
+      // Node's own stripper, since TypeScript 7 ships no JS API. `transform` and not `strip`
+      // because src/lib/visibility.ts has a parameter property.
+      code = stripTypeScriptTypes(text, { mode: 'transform' });
       if (url.pathname.endsWith('.svelte.ts')) {
         code = compileModule(code, { filename: url.pathname, generate: 'server' }).js.code;
       }
@@ -382,9 +382,9 @@ test('page renders the selection, lock, warning and actual result mode', async (
   await f.run.start();
   f.run.constantWork = false;
   const load = modules({}, {
-    '$lib/runner.svelte': { Run: class { constructor() { return f.run; } } },
-    '$lib/support': { checkSupport: async () => ({ ok: false }) },
-    '$lib/format': await importFormat()
+    '#lib/runner.svelte.ts': { Run: class { constructor() { return f.run; } } },
+    '#lib/support.ts': { checkSupport: async () => ({ ok: false }) },
+    '#lib/format.ts': await importFormat()
   });
   const { default: Page } = await load('routes/+page.svelte');
   const html = render(Page).body;

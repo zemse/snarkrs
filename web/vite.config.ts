@@ -1,5 +1,17 @@
+import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig, type Plugin } from 'vite';
+
+// adapter-static, not adapter-auto. The whole page is one prerendered HTML file plus a wasm
+// bundle, and there is no server side to it: every byte the benchmark touches is either in
+// static/ or fetched from S3 at runtime. Vercel, Netlify, Cloudflare Pages and GitHub Pages
+// all take the resulting build/ directory as-is, and none of them needs a Node runtime for it.
+// Passed to `sveltekit()` because SvelteKit 3 no longer reads a `svelte.config.js`.
+const kit = sveltekit({
+  preprocess: vitePreprocess(),
+  adapter: adapter({ pages: 'build', assets: 'build', fallback: 'index.html', precompress: false })
+});
 
 // The artifact bucket is a different origin, so every fetch of a zkey is a CORS request.
 // In production that is the bucket's problem and it is solved by the rule in s3-cors.json.
@@ -76,7 +88,7 @@ export default defineConfig(async () => {
   // load and then report that this browser has no WebGPU.
   const lan = { host: https ? true : undefined, https };
   return {
-    plugins: [sveltekit(), reportSink],
+    plugins: [kit, reportSink],
     server: {
       ...lan,
       proxy: {
