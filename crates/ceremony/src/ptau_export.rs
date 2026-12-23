@@ -22,7 +22,7 @@
 //! It gets stranger for a buffer shorter than 32 bytes, which only a beacon hash can be.
 //! `op1` copies the buffer over `pOp1` and reduces the 32 bytes there
 //! (`wasm_field1.js:89-93`), so the bytes past the hash are whatever the previous
-//! conversion left: the start of that contribution's `responseHash`. [`Pop1`] carries
+//! conversion left: the start of that contribution's `responseHash`. `Pop1` carries
 //! those 32 bytes through the walk in the order `stringifyBigIntsWithField` visits them.
 //!
 //! The Lagrange sections are exported one block per power `0 ..= power`, so section 12's

@@ -8,7 +8,7 @@
 //! [`KeyScale<Bls12_381>`](KeyScale), [`BlsGroupFft`] and [`BlsMsmBackend`]: [`BlsCeremony`]
 //! on the CPU, or a device engine, behind [`crate::bls`]'s subgroup checks, with
 //! [`crate::ark`]'s literal arithmetic for a point outside the subgroup. A contribution's
-//! private scalars are the exception on both curves: [`crate::secret`] refuses such a
+//! private scalars are the exception on both curves: `crate::secret` refuses such a
 //! point.
 
 use ark_ec::short_weierstrass::Affine;
@@ -231,10 +231,10 @@ pub trait CeremonyCurve: Curve + SeamCurve + Sized {
     fn secret_mul_g2(p: &Self::G2Affine, k: &Self::ScalarField) -> Self::G2Affine;
 
     /// The first point of `points` a contribution must not multiply by its secret, one off
-    /// the curve or outside the order-r subgroup, or `None`: what [`crate::secret`] asks
+    /// the curve or outside the order-r subgroup, or `None`: what `crate::secret` asks
     /// before any private scalar meets a point. On the curve is tested per point on both
     /// curves. BN254's G1 has prime order, so that is the whole test there; its G2 takes
-    /// [`crate::contribute::SWEEPS`] random combinations with 13-bit scalars seeded from
+    /// `crate::contribute::SWEEPS` random combinations with 13-bit scalars seeded from
     /// the OS, which miss a point outside the subgroup with probability at most `2^-130`
     /// (`reduce` in [`crate::contribute`] has the argument). BLS12-381 takes the batched
     /// check of [`snarkrs_field::bls12_381::subgroup`] in both groups, `2^-64` a call.
@@ -709,7 +709,7 @@ pub trait Group<C: CeremonyCurve>: SeamGroup<C> {
     /// `key`'s constant-time path: the ladders of `snarkrs_msm::glv::secret` on BN254 and
     /// of `snarkrs_msm::bls12_381::batch` on BLS12-381, unless the engine brings its own.
     /// Every point must be on the curve and in the order-r subgroup: the callers go
-    /// through [`crate::secret`], which checks, so there is no literal path here.
+    /// through `crate::secret`, which checks, so there is no literal path here.
     #[inline]
     fn apply_secret_key(
         key: &dyn KeyScale<C>,

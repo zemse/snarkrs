@@ -29,7 +29,7 @@
 //! 2. **Rows**, `r` at a time, read contiguously from the scratch file, transformed, and
 //!    written into the output section at `j2 + n2 j1`, one run of `r` points per `j1`.
 //!
-//! The sub-transforms are the in-RAM path's own, many at once ([`SpillGroup::ifft_each`]),
+//! The sub-transforms are the in-RAM path's own, many at once (`SpillGroup::ifft_each`),
 //! so a device backend keeps the work through the same seam and a sub-transform fits its
 //! memory. The twiddles are `n` more products on top of the transform's `n/2 log n`.
 //! Disk traffic is the block twice each way, which next to a scalar multiplication per
@@ -44,10 +44,10 @@
 //! The verifiers hold a block of scalars where `prepare` holds points: `ptau verify` checks
 //! a prepared block as `<raw, r> = <lagrange, fft(r)>` and `zkey verify`'s H check is the
 //! same shape, so each keeps `r` (32 bytes a point) and its NTT's twiddles (16) for the
-//! whole domain. [`scalar_ntt`] is the same split for them, forward and over the field:
-//! the scalars go to a [`ScalarFile`] as they are drawn, and the transform's output is
+//! whole domain. `scalar_ntt` is the same split for them, forward and over the field:
+//! the scalars go to a `ScalarFile` as they are drawn, and the transform's output is
 //! never assembled, only handed out a piece at a time with the positions it belongs to
-//! ([`Runs`]), which is all an inner product with a mapped section needs. The sums are the
+//! (`Runs`), which is all an inner product with a mapped section needs. The sums are the
 //! same group elements, so the verdict is the in-RAM one.
 
 use std::fs::{File, OpenOptions};

@@ -39,7 +39,7 @@
 //! pragma's lower bound holds; the output is checked to compile on 0.6.12 and 0.8.20.
 //!
 //! A BLS12-381 key gets its own contract, on the EIP-2537 precompiles (live on mainnet
-//! since Pectra, May 2025); see [`render_bls12_381`].
+//! since Pectra, May 2025); see `render_bls12_381`.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -56,7 +56,7 @@ use crate::{CeremonyCurve, CeremonyError};
 /// solidityverifier`.
 ///
 /// A BN254 key gets the EIP-196/197 contract above. A BLS12-381 key gets
-/// [`render_bls12_381`]'s, where snarkjs renders its BN254 template for it anyway and
+/// `render_bls12_381`'s, where snarkjs renders its BN254 template for it anyway and
 /// writes a contract that cannot verify anything.
 ///
 /// A key with `gamma_g2 == delta_g2`, no phase-2 contribution, is refused

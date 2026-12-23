@@ -35,7 +35,7 @@
 //! `G::fromRng` is try-and-increment on a fresh random `x`, with a `greatest` bool drawn
 //! after `x` and before the square test, so a failed attempt still consumes it. Fq's
 //! `sqrt` normalises its sign and Fp2's does not, but the two conventions collapse to one
-//! rule, proved in [`select_root`], so no Tonelli-Shanks port is needed. Each group then
+//! rule, proved in `select_root`, so no Tonelli-Shanks port is needed. Each group then
 //! clears ffjavascript's cofactor, if the curve sets one, with a literal scalar
 //! multiplication rather than a psi-based map: BN254 sets one only for G2, BLS12-381 for
 //! both.
@@ -1277,7 +1277,7 @@ pub fn g2_compressed_into<C: CeremonyCurve>(p: &C::G2Affine, out: &mut [u8]) {
 }
 
 /// `_CtoLEM` (`build_curve_jacobian_a0.js:1257-1320`). Its four-way branch on
-/// `sign(sqrt)` and `greatest` reduces to the same rule as [`select_root`]: the recovered
+/// `sign(sqrt)` and `greatest` reduces to the same rule as `select_root`: the recovered
 /// `y` is the root whose sign is `greatest`.
 pub fn g1_from_compressed<C: CeremonyCurve>(bytes: &[u8]) -> Result<C::G1Affine, CeremonyError> {
     let n = C::N8Q;

@@ -852,7 +852,7 @@ pub struct PtauVerifyOptions {
     /// everything snarkjs accepts.
     pub max_beacon_exp: u8,
     /// The scalars of a prepared block that do not fit this limit go through a scratch
-    /// file beside the ptau ([`verify_lagrange`]). [`Spill::from_env`] by default.
+    /// file beside the ptau (`verify_lagrange`). [`Spill::from_env`] by default.
     pub spill: Spill,
     /// Where the beacons-only warning goes.
     pub log: LogSink,
@@ -1336,7 +1336,7 @@ fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
 ///
 /// Three long serial jobs run side by side: the first challenge hash, about 103 GB of
 /// BLAKE2b at `ceremonyPower` 28; each beacon's `2^numIterationsExp` rounds of SHA-256,
-/// 2^31 of them on the PPoT beacon, on at most [`BEACON_THREADS`] threads and refused
+/// 2^31 of them on the PPoT beacon, on at most `BEACON_THREADS` threads and refused
 /// unrun over [`BEACON_VERIFY_EXP_MAX`]; and the section checks on this thread. Every one
 /// is joined before any verdict, and a failure is reported in snarkjs' order: the last
 /// contribution first, because everything else in the file is checked against it, then

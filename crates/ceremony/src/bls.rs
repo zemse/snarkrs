@@ -9,7 +9,7 @@
 //! a point) and hand a batch that fails to [`crate::ark`]'s literal arithmetic, which is
 //! snarkjs' answer on any point. Setup instead refuses a ptau whose Lagrange blocks fail
 //! it, and so does a contribution, whose secret must not meet such a point at all
-//! ([`crate::secret`]). On a subgroup point the two agree, and every output is affine,
+//! (`crate::secret`). On a subgroup point the two agree, and every output is affine,
 //! which is canonical, so the bytes are the same either way.
 //!
 //! The group FFT keeps every point affine between passes: a butterfly `u +- t` shares the
@@ -878,7 +878,7 @@ pub fn group_ifft_g1(a: &mut [G1Projective]) -> Result<(), CeremonyError> {
 /// the whole section beside it.
 ///
 /// The blocks below `fft`'s [`BlsGroupFft::min_block`] are the CPU's, side by side up to
-/// [`CONCURRENT_MAX`]; the rest go to `fft` one at a time. A block too big for `spill`'s
+/// `CONCURRENT_MAX`; the rest go to `fft` one at a time. A block too big for `spill`'s
 /// limit goes through a scratch file ([`crate::spill`]) after them, unless a point is
 /// outside the subgroup: the literal transform that takes those has no out-of-core form.
 pub fn prepare_section<G>(
@@ -931,7 +931,7 @@ where
 ///
 /// On the CPU engine, and on a device without a rate ([`BlsGroupFft::cpu_rate_g1`]), a
 /// section after another through [`prepare_section`]. With a rate the device and the pool
-/// are two sides of one queue over every block of the four ([`Queue`]): each starts on the
+/// are two sides of one queue over every block of the four (`Queue`): each starts on the
 /// group it is better at by the two rates and neither waits for the other's section to
 /// end. The blocks are held until all are done and written in the file's order, so this
 /// takes the four sections' points in RAM at once; a file whose sections would not fit
@@ -1551,19 +1551,19 @@ const TERMS_FIRST: usize = TERMS_PER_TASK;
 const TERMS_PER_SUM: usize = 16;
 
 /// One output point per slot of `groth16 setup`, each the sum of its terms: a coefficient
-/// of 1 or -1 an addition, a slot of [`MULTIEXP_MIN_TERMS`] or more one multiexp on `msm`,
-/// and the rest [`BlsMsmBackend::mul_sums_g1`] on it, at most [`TERMS_PER_SUM`] terms a sum (the
+/// of 1 or -1 an addition, a slot of `MULTIEXP_MIN_TERMS` or more one multiexp on `msm`,
+/// and the rest [`BlsMsmBackend::mul_sums_g1`] on it, at most `TERMS_PER_SUM` terms a sum (the
 /// CPU's batched ladders share a sum's doublings). An error is the one of the lowest
 /// failing slot. The bases must be in the prime-order subgroup, which setup checks of the
 /// whole Lagrange blocks when it opens them.
 ///
-/// The CPU gathers, ladders and sums a task of at most about [`TERMS_PER_TASK`] terms in one
+/// The CPU gathers, ladders and sums a task of at most about `TERMS_PER_TASK` terms in one
 /// go on each thread. An engine with a [`BlsMsmBackend::batch_terms`] gets the tasks' terms together,
 /// that many or more a call: the tasks of a batch are gathered side by side, the batch goes
 /// out as one call, and its sums come back to the tasks.
 ///
 /// Where the CPU's ladders share a base's table ([`batch::mul_sums_of_shares`]) and no
-/// engine asks for the terms, the slots go to [`compose_named`] instead. `base` must then
+/// engine asks for the terms, the slots go to `compose_named` instead. `base` must then
 /// give one point for a tag and an index, whatever the term's coefficient.
 pub fn compose<P, B, S>(
     slots: SlotRange<'_>,

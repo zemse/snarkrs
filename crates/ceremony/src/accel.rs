@@ -35,7 +35,7 @@ const KEY_SUBCHUNK: usize = 2048;
 /// than 8192 or 2048, and leaves `zkey contribute`'s 2^18-point chunk 64 tasks to spread.
 const FIXED_SUBCHUNK: usize = 4096;
 
-/// The group FFT on the CPU: [`crate::prepare::ifft`] behind the trait.
+/// The group FFT on the CPU: `crate::prepare::ifft` behind the trait.
 pub struct CpuGroupFft;
 
 impl GroupFft for CpuGroupFft {

@@ -136,7 +136,7 @@ fn shift() -> Fr {
 /// The two directions [`RawCurve`] does not carry, because the MSM's bucket loop needs
 /// neither: a base field element back into raw limbs, and a single inversion.
 ///
-/// Both are per batch, not per point. `invert` runs once per [`AFFINE_BATCH`] points and
+/// Both are per batch, not per point. `invert` runs once per `AFFINE_BATCH` points and
 /// goes through arkworks rather than [`snarkrs_field::raw`], which has no inversion at all.
 pub trait PrepareCurve: RawCurve<RF: GlvField> {
     fn raw(f: &Self::BaseField) -> Self::RF;
@@ -151,7 +151,7 @@ pub trait PrepareCurve: RawCurve<RF: GlvField> {
         blocks: &mut [&mut [Xyzz<Self::RF>]],
     ) -> Result<(), AccelError>;
     /// The section read and write, which [`Ptau`] and [`BinFileWriter`] also split per
-    /// group. Carried here so [`process_section`] is one function rather than a pair.
+    /// group. Carried here so `process_section` is one function rather than a pair.
     fn read_points(
         src: &Ptau<Bn254>,
         id: u32,
@@ -257,7 +257,7 @@ fn negated<F: RawField>(p: &Xyzz<F>) -> Xyzz<F> {
 // Batch projective to affine
 // ---------------------------------------------------------------------------
 
-/// Montgomery's trick over a whole vector: one field inversion per [`AFFINE_BATCH`]
+/// Montgomery's trick over a whole vector: one field inversion per `AFFINE_BATCH`
 /// points instead of one per point.
 ///
 /// XYZZ needs both `ZZ^-1` and `ZZZ^-1`, which looks like two inversions a point until

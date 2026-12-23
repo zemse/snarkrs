@@ -501,7 +501,7 @@ pub struct ZkeyVerifyOptions {
     /// everything snarkjs accepts.
     pub max_beacon_exp: u8,
     /// The r1cs form's setup term lists, and either form's H check scalars, past this
-    /// limit are kept in a scratch file beside the final key ([`check_h_section`]).
+    /// limit are kept in a scratch file beside the final key (`check_h_section`).
     /// [`Spill::from_env`] by default.
     pub spill: Spill,
     /// Where the beacons-only warning goes, and the custom gates one of the r1cs form.
@@ -1102,7 +1102,7 @@ pub enum Check {
     Exact,
     /// One random linear combination per section, held against the same combination of
     /// what the section has to hold, after every point of it is decoded and checked. See
-    /// [`reduce`] for what that proves and with what error.
+    /// `reduce` for what that proves and with what error.
     Random,
 }
 

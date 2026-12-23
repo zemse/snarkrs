@@ -151,7 +151,7 @@ pub struct SetupOptions {
     /// still range checked, and the header's three points still checked.
     pub trust_ptau: bool,
     /// Term lists that would not fit this limit in RAM are kept in a scratch file beside
-    /// the output and loaded a signal range at a time instead ([`SpilledTerms`]). The
+    /// the output and loaded a signal range at a time instead (`SpilledTerms`). The
     /// bytes are the same either way. [`Spill::from_env`] by default.
     pub spill: Spill,
     /// What a circuit with custom gates gets. [`CustomGates::Warn`] by default.
@@ -205,7 +205,7 @@ pub mod laps {
 /// The five [`compose_points_g1`] and [`compose_points_g2`] calls are 97.5% to 98.7% of the
 /// run: the r1cs parse, the ptau read, the section-4 encode, the H gather and every write
 /// together are under 2.5%. So the command is compute bound. What it is *not* is multiexp
-/// bound, because [`MULTIEXP_MIN_TERMS`] sends almost everything to the loop below it:
+/// bound, because `MULTIEXP_MIN_TERMS` sends almost everything to the loop below it:
 ///
 /// | circuit | domain | terms in slots >= 32 | share of compose the MSM path holds |
 /// |---|---|---:|---:|
@@ -220,7 +220,7 @@ pub mod laps {
 /// thirty terms each, which is a different kernel and would need a different seam: N terms
 /// in, N products out, reduced per slot, rather than one multiexp per output point. (The
 /// table and timings here are from when the threshold was 32 and the loop multiplied one
-/// term at a time; [`compose`] is now that seam, and the threshold is 256.)
+/// term at a time; `compose` is now that seam, and the threshold is 256.)
 ///
 /// A device behind *this* parameter loses, and the reason is the per-slot dispatch. A
 /// `--backend metal` run measures 1.15 ms per `msm_g1` call against 0.149 ms for a bare
@@ -913,7 +913,7 @@ impl<'a> SlotRange<'a> {
 /// serialises as all-zero bytes.
 ///
 /// Section 4's records are not kept: they are handed out in push order while the lists
-/// fill (see [`TermCounts::fill`]), and only their count stays.
+/// fill (see `TermCounts::fill`), and only their count stays.
 pub struct Accumulators {
     /// Section 5, one slot per signal.
     pub a: Slots,
@@ -3592,7 +3592,7 @@ fn h_points<C: CeremonyCurve>(
 /// why the reads below go through the whole-file buffer and the section's start offset
 /// rather than [`Ptau::section_elements`]: a bounds-checked read would refuse the last
 /// chunk of exactly the case that matters, and why the subtraction goes through
-/// [`h_differences`] rather than straight to arkworks.
+/// `h_differences` rather than straight to arkworks.
 ///
 /// The overrun affects only that one point, which is worth knowing because it is not
 /// obvious: `batchToAffine` chains all 16384 z values through a single inversion, so a
@@ -3714,7 +3714,7 @@ fn noncanonical_h_difference<C: CeremonyCurve>(hi: &[u8], lo: &[u8]) -> C::G1 {
     }
 }
 
-/// `hi[i] - lo[i]`, affine, a task of [`DIFFERENCE_TASK`] under one inversion.
+/// `hi[i] - lo[i]`, affine, a task of `DIFFERENCE_TASK` under one inversion.
 pub fn g1_differences<C: CeremonyCurve>(
     hi: &[C::G1Affine],
     lo: &[C::G1Affine],
