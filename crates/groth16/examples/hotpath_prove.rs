@@ -24,7 +24,7 @@
 
 use std::path::PathBuf;
 
-use snarkrs_field::{BigInteger, Fr, PrimeField};
+use snarkrs_field::{BigInteger, Bn254, Fr, PrimeField};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, prove::prove_with_blinders, Backend, StageTimings};
 
