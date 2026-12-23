@@ -25,11 +25,10 @@
 //! * **Order is not id order.** A fresh zkey's sections go out `1, 2, 4, 3, 9, 8, 5, 6,
 //!   7, 10` (`zkey_new.js:76-168`), and both the file layout and `csHash` depend on it.
 //!
-//! Every command runs on BN254 and on BLS12-381, generic over [`CeremonyCurve`]: the `_of`
-//! functions and `XOf<C>` types take the curve, and the names without the suffix are their
-//! BN254 instances, which is what they were before there was a second curve. BN254 keeps
-//! its tuned engines; BLS12-381 runs on its own ([`bls`]), over the plain-arkworks
-//! reference ([`ark`]). A file's curve is named
+//! Every command runs on BN254 and on BLS12-381, generic over [`CeremonyCurve`]: the
+//! functions and types take the curve as a type parameter with no default, so a BN254
+//! caller writes `::<Bn254>`. BN254 keeps its tuned engines; BLS12-381 runs on its own
+//! ([`bls`]), over the plain-arkworks reference ([`ark`]). A file's curve is named
 //! only by the prime in its header, which `snarkrs_formats::probe` reads for a caller that
 //! has to pick the instance.
 //!

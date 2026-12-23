@@ -40,8 +40,7 @@
 //! multiplication rather than a psi-based map: BN254 sets one only for G2, BLS12-381 for
 //! both.
 //!
-//! The `_of` functions take the curve; the names without the suffix are their BN254
-//! instances.
+//! The functions take the curve as a type parameter: `fr_from_rng::<Bn254>`.
 //!
 //! Every function here is pinned to a byte vector printed by snarkjs 0.7.6 itself; the
 //! scripts that produced them are quoted at the top of `tests/transcript.rs` and
