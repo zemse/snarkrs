@@ -16,9 +16,10 @@
 //! Pippenger (both are then meaningless). [`check_key`] runs the batched subgroup check on
 //! every query section.
 //!
-//! On BLS12-381 [`CpuBackend::constant_work`](crate::cpu::CpuBackend::constant_work) makes stage 0 and the MSMs follow the key and
-//! not the witness, as it does on BN254: every nonzero of A and B is multiplied
-//! by its witness value, and every MSM runs under `snarkrs_msm::bls12_381::Work::Constant`.
+//! On BLS12-381 [`CpuBackend::constant_work`](crate::cpu::CpuBackend::constant_work)
+//! makes stage 0 and the MSMs follow the key and not the witness, as it does on BN254:
+//! every nonzero of A and B is multiplied by its witness value, and every MSM runs under
+//! `snarkrs_msm::bls12_381::Work::Constant`.
 //!
 //! Otherwise the witness MSMs, A, B in both groups and L, run grouped by witness value
 //! (`snarkrs_msm::bls12_381::Groups`) when the witness repeats values enough; see
@@ -134,8 +135,9 @@ pub(crate) struct BlsBases {
     /// Pippenger over both: one set of bucket reductions instead of two.
     hl: G1Bases,
     /// The H query shifted for every window of a fixed-base MSM, if
-    /// [`CpuBackend::with_shifted_bases`](crate::cpu::CpuBackend::with_shifted_bases) or `G16_BLS_MSM_SHIFTED` asked and it fit. H
-    /// then runs alone through it, under either `Work`, and L as a witness MSM.
+    /// [`CpuBackend::with_shifted_bases`](crate::cpu::CpuBackend::with_shifted_bases) or
+    /// `G16_BLS_MSM_SHIFTED` asked and it fit. H then runs alone through it, under either
+    /// `Work`, and L as a witness MSM.
     h_shifted: Option<ShiftedG1>,
 }
 

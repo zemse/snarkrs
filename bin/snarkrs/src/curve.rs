@@ -2,8 +2,8 @@
 //! picks, and where a native witness binary's output goes ([`CliCurve`]); and what a
 //! ceremony command's `--backend` builds on it ([`CliCeremony`]).
 //!
-//! BN254 has every engine. BLS12-381 proves on its own tuned CPU backend ([`CpuBackend<Bls12_381>`])
-//! and on `snarkrs_wgpu::bls12_381` (`--backend wgpu`), with the `cuda` feature on its own
+//! BN254 has every engine. BLS12-381 proves on its own tuned CPU backend
+//! ([`CpuBackend<Bls12_381>`]) and on `snarkrs_wgpu::bls12_381` (`--backend wgpu`), with the `cuda` feature on its own
 //! CUDA backend (`snarkrs_cuda::bls12_381::BlsCudaBackend`, `--backend cuda`), and, on macOS
 //! with the `metal` feature, on its own Metal backend
 //! (`snarkrs_metal::bls12_381::BlsMetalBackend`), which `auto` picks from the crossover up. An explicit `--backend` it has no engine for is an

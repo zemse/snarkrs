@@ -54,8 +54,8 @@
 //! `ProvingKey`, `Proof` and `CpuBackend` default it to BN254. On BLS12-381 name it:
 //! `ProvingKey<Bls12_381>` proves on its own tuned CPU backend (`CpuBackend<Bls12_381>`), with
 //! `metal` on macOS on its own Metal backend (`bls12_381::MetalBackend`) and with `cuda` on its
-//! own CUDA backend (`bls12_381::CudaBackend`). [`formats::probe`] reads which curve a file is on, as snarkjs does, so a caller
-//! that takes either can dispatch on it:
+//! own CUDA backend (`bls12_381::CudaBackend`). [`formats::probe`] reads which curve a file
+//! is on, as snarkjs does, so a caller that takes either can dispatch on it:
 //!
 //! ```no_run
 //! use snarkrs_lib::bls12_381::Bls12_381;

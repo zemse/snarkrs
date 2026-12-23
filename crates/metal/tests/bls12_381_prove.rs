@@ -1,8 +1,8 @@
 //! The BLS12-381 Metal prover against the BLS CPU backend, on every artifact under
 //! `bench/artifacts-bls12381`: the deterministic trace (H chunk by chunk, all five MSM
-//! results, the proof under the trace's fixed blinders) equals `CpuBackend<Bls12_381>`'s row for row,
-//! the one-submission path (`h_and_msms`, H and L merged) gives the CPU's points, and a
-//! proof under other blinders verifies. The same for `BlsMetalBackend::constant_work`, on
+//! results, the proof under the trace's fixed blinders) equals `CpuBackend<Bls12_381>`'s
+//! row for row, the one-submission path (`h_and_msms`, H and L merged) gives the CPU's
+//! points, and a proof under other blinders verifies. The same for `BlsMetalBackend::constant_work`, on
 //! the real witness and five patterned ones.
 
 #![cfg(target_os = "macos")]
