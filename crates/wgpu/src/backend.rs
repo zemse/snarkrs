@@ -968,15 +968,7 @@ impl G2Split {
         let late = late(done, gpu_done);
         let mut aim = self.aim.lock().unwrap_or_else(|e| e.into_inner());
         *aim = aim.after(n, n, late / cpu);
-        let share = aim.share(n);
-        if std::env::var_os("G16_WGPU_G2_TRACE").is_some() {
-            eprintln!(
-                "[g2] pool {:.2} ms, done {:+.2} ms after the device: share {share} of {n}",
-                cpu * 1e3,
-                late * 1e3,
-            );
-        }
-        self.share.set(share as u64);
+        self.share.set(aim.share(n) as u64);
     }
 }
 

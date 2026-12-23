@@ -52,8 +52,6 @@ pub mod entry {
     pub const GATHER: &str = "bls_gather";
     pub const DIF_WIDE: &str = "bls_ntt_dif_wide";
     pub const DIT_WIDE: &str = "bls_ntt_dit_wide";
-    pub const DIF_WIDE4: &str = "bls_ntt_dif_wide4";
-    pub const DIT_WIDE4: &str = "bls_ntt_dit_wide4";
     pub const NTT_LOCAL: &str = "bls_ntt_local";
     pub const POINTWISE: &str = "bls_pointwise";
     pub const COUNT: &str = "bls_count";
@@ -252,57 +250,6 @@ fn bls_ntt_dit_wide(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgrou
     let v = bls_fr_mul(N_X[i1], N_TW[j * (N_P.n / N_P.len)]);
     N_X[i0] = bls_fr_add(u, v);
     N_X[i1] = bls_fr_sub(u, v);
-}
-
-// Two wide passes in one dispatch: block length `len` then `len / 2` (inverse), or `len / 2`
-// then `len` (forward), four elements a thread, so a pair of passes reads and writes the
-// vector once.
-@compute @workgroup_size({{WG}})
-fn bls_ntt_dif_wide4(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-                     @builtin(local_invocation_index) lid: u32) {
-    let t = bls_lin(wid, nwg, lid, {{WG}}u);
-    if (t >= N_P.n / 4u) { return; }
-    let q = N_P.len / 4u;
-    let j = t % q;
-    let e0 = (t / q) * N_P.len + j;
-    let s1 = N_P.n / N_P.len;
-    var x0 = N_X[e0];
-    var x1 = N_X[e0 + q];
-    var x2 = N_X[e0 + 2u * q];
-    var x3 = N_X[e0 + 3u * q];
-    let a0 = bls_fr_add(x0, x2);
-    let a2 = bls_fr_mul(bls_fr_sub(x0, x2), N_TWI[j * s1]);
-    let a1 = bls_fr_add(x1, x3);
-    let a3 = bls_fr_mul(bls_fr_sub(x1, x3), N_TWI[(j + q) * s1]);
-    let w = N_TWI[j * 2u * s1];
-    N_X[e0] = bls_fr_add(a0, a1);
-    N_X[e0 + q] = bls_fr_mul(bls_fr_sub(a0, a1), w);
-    N_X[e0 + 2u * q] = bls_fr_add(a2, a3);
-    N_X[e0 + 3u * q] = bls_fr_mul(bls_fr_sub(a2, a3), w);
-}
-
-@compute @workgroup_size({{WG}})
-fn bls_ntt_dit_wide4(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-                     @builtin(local_invocation_index) lid: u32) {
-    let t = bls_lin(wid, nwg, lid, {{WG}}u);
-    if (t >= N_P.n / 4u) { return; }
-    let q = N_P.len / 4u;
-    let j = t % q;
-    let e0 = (t / q) * N_P.len + j;
-    let s1 = N_P.n / N_P.len;
-    let w = N_TW[j * 2u * s1];
-    let x0 = N_X[e0];
-    let x1 = bls_fr_mul(N_X[e0 + q], w);
-    let x2 = N_X[e0 + 2u * q];
-    let x3 = bls_fr_mul(N_X[e0 + 3u * q], w);
-    let a0 = bls_fr_add(x0, x1);
-    let a1 = bls_fr_sub(x0, x1);
-    let a2 = bls_fr_mul(bls_fr_add(x2, x3), N_TW[j * s1]);
-    let a3 = bls_fr_mul(bls_fr_sub(x2, x3), N_TW[(j + q) * s1]);
-    N_X[e0] = bls_fr_add(a0, a2);
-    N_X[e0 + 2u * q] = bls_fr_sub(a0, a2);
-    N_X[e0 + q] = bls_fr_add(a1, a3);
-    N_X[e0 + 3u * q] = bls_fr_sub(a1, a3);
 }
 
 // The last log2(BL) inverse passes, the coset scale and the first log2(BL) forward passes

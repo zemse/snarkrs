@@ -202,10 +202,6 @@ impl HTables {
         )?;
         out.tag("gather");
         out.push(int.pipeline(entry::GATHER)?, bg, n.div_ceil(WG), 0.0);
-        // `G16_BLS_H_UPTO=gather|wide|local`: a profiling cut, never set on a proving path.
-        if std::env::var("G16_BLS_H_UPTO").is_ok_and(|v| v == "gather") {
-            return Ok(());
-        }
         self.encode_transforms(device, int, params, pbuf, out, abc, h)
     }
 
@@ -229,63 +225,33 @@ impl HTables {
         let n = self.n;
         let groups = n.div_ceil(WG);
         let mut steps: Vec<(&str, wgpu::BindGroup, u32)> = Vec::new();
-        let upto = std::env::var("G16_BLS_H_UPTO").unwrap_or_default();
         let bl = 1u32 << self.local_log;
         let half = (n / 2).div_ceil(WG);
-        let quarter = (n / 4).div_ceil(WG);
         // The wide passes, inverse order (len = n down to 2 BL), one radix-2 dispatch each.
-        // `G16_BLS_NTT_RADIX=4` pairs them into radix-4 dispatches (half the dispatches and
-        // the traffic), which measured slower: stages 0 to 4 at js_16x16_d32, best of 4
-        // under the bench lock at load 7 to 13, 27 to 30 ms radix 2 against 36 to 38.
-        let radix4 = std::env::var("G16_BLS_NTT_RADIX").is_ok_and(|v| v == "4");
-        let mut wide_p: Vec<(bool, u64)> = Vec::new();
+        // Pairing them into radix-4 dispatches (half the dispatches and the traffic)
+        // measured slower: stages 0 to 4 at js_16x16_d32, best of 4 under the bench lock at
+        // load 7 to 13, 27 to 30 ms radix 2 against 36 to 38.
+        let mut wide_p: Vec<u64> = Vec::new();
         let mut len = n;
         while len > bl {
-            if radix4 && len / 2 > bl {
-                wide_p.push((true, params.push([n, len, 0, 0, 0, 0, 0, 0])?));
-                len /= 4;
-            } else {
-                wide_p.push((false, params.push([n, len, 0, 0, 0, 0, 0, 0])?));
-                len /= 2;
-            }
+            wide_p.push(params.push([n, len, 0, 0, 0, 0, 0, 0])?);
+            len /= 2;
         }
         let pl = params.push([n, 0, 0, 0, 0, 0, 0, 0])?;
         for x in abc {
-            if upto == "local" {
+            for &p in &wide_p {
                 steps.push((
-                    entry::NTT_LOCAL,
+                    entry::DIF_WIDE,
                     int.bind(
                         device,
-                        entry::NTT_LOCAL,
-                        &[
-                            (bind::N_X, whole(x)),
-                            (bind::N_TW, whole(&self.tw)),
-                            (bind::N_TWI, whole(&self.twi)),
-                            (bind::N_COSET, whole(&self.coset)),
-                            (bind::N_P, uniform(pbuf, pl)),
-                        ],
-                    )?,
-                    n / bl,
-                ));
-                continue;
-            }
-            for &(four, p) in &wide_p {
-                let (e, g) = match four {
-                    true => (entry::DIF_WIDE4, quarter),
-                    false => (entry::DIF_WIDE, half),
-                };
-                steps.push((
-                    e,
-                    int.bind(
-                        device,
-                        e,
+                        entry::DIF_WIDE,
                         &[
                             (bind::N_X, whole(x)),
                             (bind::N_TWI, whole(&self.twi)),
                             (bind::N_P, uniform(pbuf, p)),
                         ],
                     )?,
-                    g,
+                    half,
                 ));
             }
             steps.push((
@@ -303,23 +269,19 @@ impl HTables {
                 )?,
                 n / bl,
             ));
-            for &(four, p) in wide_p.iter().rev() {
-                let (e, g) = match four {
-                    true => (entry::DIT_WIDE4, quarter),
-                    false => (entry::DIT_WIDE, half),
-                };
+            for &p in wide_p.iter().rev() {
                 steps.push((
-                    e,
+                    entry::DIT_WIDE,
                     int.bind(
                         device,
-                        e,
+                        entry::DIT_WIDE,
                         &[
                             (bind::N_X, whole(x)),
                             (bind::N_TW, whole(&self.tw)),
                             (bind::N_P, uniform(pbuf, p)),
                         ],
                     )?,
-                    g,
+                    half,
                 ));
             }
         }
@@ -340,23 +302,19 @@ impl HTables {
             groups,
         ));
         if let Some(back) = &self.back {
-            for &(four, p) in &wide_p {
-                let (e, g) = match four {
-                    true => (entry::DIF_WIDE4, quarter),
-                    false => (entry::DIF_WIDE, half),
-                };
+            for &p in &wide_p {
                 steps.push((
-                    e,
+                    entry::DIF_WIDE,
                     int.bind(
                         device,
-                        e,
+                        entry::DIF_WIDE,
                         &[
                             (bind::N_X, whole(h)),
                             (bind::N_TWI, whole(&self.twi)),
                             (bind::N_P, uniform(pbuf, p)),
                         ],
                     )?,
-                    g,
+                    half,
                 ));
             }
             let pi = params.push([n, 0, 1, 0, 0, 0, 0, 0])?;
