@@ -207,7 +207,7 @@ impl WgpuProver {
         }
         Ok(Self {
             #[cfg(not(target_arch = "wasm32"))]
-            cpu_g2: cpu_g2_pool(&device)?,
+            cpu_g2: cpu_g2_pool(&device, true, "wgpu-b-g2")?,
             #[cfg(not(target_arch = "wasm32"))]
             g2_pin: Arc::new(G2Pin::from_env()?),
             device,
@@ -999,9 +999,10 @@ const G2_LAW: G2Law = G2Law {
 };
 
 /// The pool [`PreparedCircuit::h_and_msms`] runs B in G2 on, or `None` to keep it on the
-/// device. `G16_WGPU_CPU_G2=1` or `0` forces it; otherwise it is on for every adapter that
-/// is not a discrete GPU, with one thread fewer than the machine has so the thread driving
-/// the device keeps a core.
+/// device, for both curves. `G16_WGPU_CPU_G2=1` or `0` forces it; otherwise it is on when
+/// `allowed` (BLS12-381 passes false under constant work) for every adapter that is not a
+/// discrete GPU, with one thread fewer than the machine has so the thread driving the device
+/// keeps a core. Its threads are named `{name}-{i}`.
 ///
 /// B in G2 is the costliest job per entry on the device (30 against 7 ns, `crate::batch`)
 /// and WGSL multiplies at 44% of what MSL does on the same M2 Max, so the CPU is about as
@@ -1010,7 +1011,11 @@ const G2_LAW: G2Law = G2Law {
 /// other way (a T4 about ten times the CPU), so it keeps the job. Native only: the browser
 /// has one thread.
 #[cfg(not(target_arch = "wasm32"))]
-fn cpu_g2_pool(device: &WgpuBackend) -> Result<Option<Arc<rayon::ThreadPool>>, ProveError> {
+pub(crate) fn cpu_g2_pool(
+    device: &WgpuBackend,
+    allowed: bool,
+    name: &'static str,
+) -> Result<Option<Arc<rayon::ThreadPool>>, ProveError> {
     let on = match std::env::var("G16_WGPU_CPU_G2").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
@@ -1019,7 +1024,7 @@ fn cpu_g2_pool(device: &WgpuBackend) -> Result<Option<Arc<rayon::ThreadPool>>, P
                 "G16_WGPU_CPU_G2 is {v:?}; it takes 1 (B in G2 on the CPU) or 0 (on the device)"
             )))
         }
-        Err(_) => device.adapter_info().device_type != wgpu::DeviceType::DiscreteGpu,
+        Err(_) => allowed && device.adapter_info().device_type != wgpu::DeviceType::DiscreteGpu,
     };
     if !on {
         return Ok(None);
@@ -1030,7 +1035,7 @@ fn cpu_g2_pool(device: &WgpuBackend) -> Result<Option<Arc<rayon::ThreadPool>>, P
         .max(1);
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
-        .thread_name(|i| format!("wgpu-b-g2-{i}"))
+        .thread_name(move |i| format!("{name}-{i}"))
         .build()
         .map(|p| Some(Arc::new(p)))
         .map_err(|e| bad(format!("the B-G2 thread pool did not start: {e}")))

@@ -135,7 +135,7 @@ impl BlsWgpuProver {
         let opts = gen::options();
         let g1 = Arc::new(pipes::point_module(&device, &opts, Group::G1)?);
         #[cfg(not(target_arch = "wasm32"))]
-        let cpu_g2 = cpu_g2_pool(&device, work)?;
+        let cpu_g2 = crate::backend::cpu_g2_pool(&device, work == Work::Variable, "bls-wgpu-b-g2")?;
         #[cfg(not(target_arch = "wasm32"))]
         let g2_on_device = cpu_g2.is_none();
         #[cfg(target_arch = "wasm32")]
@@ -335,42 +335,6 @@ impl snarkrs_groth16::Backend<Bls12_381> for BlsWgpuProver {
     ) -> Result<Box<dyn snarkrs_groth16::PreparedCircuit<Bls12_381>>, ProveError> {
         Ok(Box::new(self.prepare_circuit(pk)?))
     }
-}
-
-/// The pool B in G2 runs on natively, or `None` to keep it on the device: forced by
-/// `G16_WGPU_CPU_G2=1` / `0`, otherwise on for every adapter that is not a discrete GPU
-/// under variable work, one thread fewer than the machine has.
-#[cfg(not(target_arch = "wasm32"))]
-fn cpu_g2_pool(
-    device: &WgpuBackend,
-    work: Work,
-) -> Result<Option<Arc<rayon::ThreadPool>>, ProveError> {
-    let on = match std::env::var("G16_WGPU_CPU_G2").as_deref() {
-        Ok("1") => true,
-        Ok("0") => false,
-        Ok(v) => {
-            return Err(bad(format!(
-                "G16_WGPU_CPU_G2 is {v:?}; it takes 1 (B in G2 on the CPU) or 0 (on the device)"
-            )))
-        }
-        Err(_) => {
-            work == Work::Variable
-                && device.adapter_info().device_type != wgpu::DeviceType::DiscreteGpu
-        }
-    };
-    if !on {
-        return Ok(None);
-    }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .saturating_sub(1)
-        .max(1);
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(|i| format!("bls-wgpu-b-g2-{i}"))
-        .build()
-        .map(|p| Some(Arc::new(p)))
-        .map_err(|e| bad(format!("the B-G2 thread pool did not start: {e}")))
 }
 
 /// Per-circuit device scratch, behind one lock.
