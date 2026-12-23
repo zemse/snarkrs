@@ -1927,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "ark-ec",
@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-ceremony"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-ec",
  "ark-ff",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-cuda"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-ec",
  "ark-ff",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-field"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-bls12-381",
  "ark-bn254",
@@ -2014,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-formats"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-ec",
  "ark-ff",
@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-gnark"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-ec",
  "ark-ff",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-gnark-convert"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-ff",
  "ark-std",
@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-gnark-solver"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-ff",
  "memmap2",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-gpu-layout"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-ec",
  "ark-ff",
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-groth16"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-lib"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-std",
  "snarkrs-ceremony",
@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-metal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-ec",
  "ark-ff",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-msm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-ntt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-ff",
  "rayon",
@@ -2170,14 +2170,14 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "snarkrs-wgpu",
 ]
 
 [[package]]
 name = "snarkrs-wgpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ark-ff",
  "ark-std",
@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-witness"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "num-bigint",
