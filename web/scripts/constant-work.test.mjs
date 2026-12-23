@@ -125,14 +125,6 @@ test('worker defaults omitted options to variable-work and rejects non-booleans'
   assert.deepEqual(w.calls, [false]);
 });
 
-test('cold proving is not exposed by the worker without a retained-input loader', async () => {
-  const w = await worker();
-  const result = await w.message('prove_cold', { constantWork: true });
-  assert.equal(result.ok, false);
-  assert.match(result.error, /unknown message type "prove_cold"/);
-  assert.deepEqual(w.calls, []);
-});
-
 // A BLS12-381 key: the worker reads n8q = 48 at the head of section 2 and loads the second
 // package, here the same stub.
 async function blsWorker() {

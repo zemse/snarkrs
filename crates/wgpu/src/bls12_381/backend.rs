@@ -1263,8 +1263,16 @@ fn submit_budget() -> Option<f64> {
 
 #[cfg(target_arch = "wasm32")]
 fn submit_budget() -> Option<f64> {
-    let b = browser_profile::SUBMIT.with(|b| b.get());
+    let b = BROWSER_SUBMIT.with(|b| b.get());
     (b > 0.0).then_some(b)
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// The browser's [`submit_budget`], which has no environment: `bls_create_prover` lowers
+    /// it on iOS; 0 is no cut.
+    pub(crate) static BROWSER_SUBMIT: std::cell::Cell<f64> =
+        const { std::cell::Cell::new(crate::bls12_381::msm::SUBMIT_MADDS) };
 }
 
 /// `G16_BLS_WGPU_GROUP=1` / `0`: the witness MSMs grouped by value, or not, whatever the
@@ -1277,14 +1285,12 @@ fn group_knob() -> Option<bool> {
     }
 }
 
-/// `G16_BLS_PROFILE=1`: one line per submission on stderr.
-#[cfg(not(target_arch = "wasm32"))]
+/// `G16_BLS_PROFILE=1`: one line per submission on stderr. Not read in a browser.
 fn profile() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("G16_BLS_PROFILE").is_ok_and(|v| v == "1" || v == "2"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn profile_line(line: String) {
     eprintln!("{line}");
 }
@@ -1300,42 +1306,9 @@ fn steps_line(each: &[(&'static str, u32, f64)]) -> String {
 /// `G16_BLS_PROFILE=2`: every dispatch of an MSM submission is submitted and waited for on
 /// its own, and a line gives the wall time of each run of dispatches of one kind. The
 /// proof is the same; its time is not, each dispatch paying a submission.
-#[cfg(not(target_arch = "wasm32"))]
 fn profile_steps() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("G16_BLS_PROFILE").is_ok_and(|v| v == "2"))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn profile_steps() -> bool {
-    browser_profile::STEPS.with(|o| o.get())
-}
-
-/// The browser's `G16_BLS_PROFILE` and `G16_BLS_SUBMIT`, which has no environment:
-/// `bls_set_profile` turns the first on and `bls_take_profile` drains its lines;
-/// `bls_set_submit` sets the second.
-#[cfg(target_arch = "wasm32")]
-pub(crate) mod browser_profile {
-    use std::cell::{Cell, RefCell};
-
-    thread_local! {
-        pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
-        /// [`profile_steps`], which `bls_set_profile_steps` turns on.
-        pub(crate) static STEPS: Cell<bool> = const { Cell::new(false) };
-        pub(crate) static LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-        /// [`submit_budget`], which `bls_set_submit` moves; 0 is no cut.
-        pub(crate) static SUBMIT: Cell<f64> = const { Cell::new(crate::bls12_381::msm::SUBMIT_MADDS) };
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn profile() -> bool {
-    browser_profile::ON.with(|o| o.get())
-}
-
-#[cfg(target_arch = "wasm32")]
-fn profile_line(line: String) {
-    browser_profile::LINES.with(|l| l.borrow_mut().push(line));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

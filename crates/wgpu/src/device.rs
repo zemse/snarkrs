@@ -616,8 +616,8 @@ impl WgpuBackend {
     /// That method argues error scopes cannot attribute a *proof's* errors, because the scope
     /// stack is device-wide and two proofs in flight would nest each other's. That argument
     /// stands and this does not contradict it: **the caller must hold the device exclusively
-    /// for the whole of `f`**, which is why every caller is a build path (`create_prover`,
-    /// `prepare`, and the circuit build inside `prove_cold`), each of which either runs
+    /// for the whole of `f`**, which is why every caller is a build path (`create_prover`
+    /// and `prepare`), each of which either runs
     /// before any proof exists on this device or holds the worker's `busy` claim for its
     /// whole length. Do not reach for this inside `compute_h` or `msms`.
     ///

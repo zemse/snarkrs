@@ -156,7 +156,7 @@ pub async fn bls_create_prover(profile: Option<String>) -> Result<(), JsError> {
         .dyn_into()
         .map_err(|_| JsError::new("`crypto` is not a Crypto object"))?;
     if is_ios(&global) {
-        crate::bls12_381::backend::browser_profile::SUBMIT
+        crate::bls12_381::backend::BROWSER_SUBMIT
             .with(|b| b.set(crate::bls12_381::msm::SUBMIT_MADDS_IOS));
     }
     let device = Arc::new(WgpuBackend::with_profile(profile).await.map_err(js)?);
@@ -435,39 +435,6 @@ pub async fn bls_selftest(random: Option<u32>) -> Result<String, JsError> {
         .await
         .map_err(js)?;
     Ok(r.to_json())
-}
-
-/// The browser's `G16_BLS_PROFILE=1`: while on, every submission of a proof adds a line
-/// (what it ran, its wall time) for [`bls_take_profile`].
-#[wasm_bindgen]
-pub fn bls_set_profile(on: bool) {
-    crate::bls12_381::backend::browser_profile::ON.with(|o| o.set(on));
-}
-
-/// The browser's `G16_BLS_PROFILE=2`: while on (with [`bls_set_profile`]), every dispatch of
-/// an MSM submission is submitted and waited for on its own and a line gives each kind's
-/// wall time. For splitting a submission's time, not for timing a proof.
-#[wasm_bindgen]
-pub fn bls_set_profile_steps(on: bool) {
-    crate::bls12_381::backend::browser_profile::STEPS.with(|o| o.set(on));
-}
-
-/// The browser's `G16_BLS_SUBMIT`: the work one MSM submission may hold, in millions of
-/// mixed G1 additions (default `msm::SUBMIT_MADDS`, `msm::SUBMIT_MADDS_IOS` on iOS), 0 for
-/// one submission a piece. For
-/// measuring what the cut costs and for tuning it on another GPU; a submission Chrome
-/// kills loses the device.
-#[wasm_bindgen]
-pub fn bls_set_submit(millions: f64) {
-    crate::bls12_381::backend::browser_profile::SUBMIT.with(|b| b.set(millions.max(0.0) * 1e6));
-}
-
-/// The profile lines since the last call, one per line.
-#[wasm_bindgen]
-pub fn bls_take_profile() -> String {
-    crate::bls12_381::backend::browser_profile::LINES
-        .with(|l| std::mem::take(&mut *l.borrow_mut()))
-        .join("\n")
 }
 
 /// `crypto.getRandomValues` as an `ark_std` RNG, as [`crate::wasm`] has it.

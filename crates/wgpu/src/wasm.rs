@@ -54,9 +54,9 @@ use snarkrs_field::wipe::Wiped;
 use snarkrs_field::Fr;
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuCircuit;
+use snarkrs_groth16::json;
 use snarkrs_groth16::verify::{verify as verify_proof, verify_cached};
-use snarkrs_groth16::{json, prove::prove as cpu_prove_all};
-use snarkrs_groth16::{PreparedCircuit, Proof, ProveError, StageTimings};
+use snarkrs_groth16::{Proof, ProveError, StageTimings};
 use wasm_bindgen::prelude::*;
 use web_time::Instant;
 
@@ -75,15 +75,6 @@ struct State {
     crypto: web_sys::Crypto,
     /// Parsed but not yet uploaded. Taken by [`prepare`] or [`cpu_prepare`], which consume it.
     pk: Option<ProvingKey>,
-    /// The zkey bytes, kept whole, for the cold loop only. A cold rep re-parses them, so it
-    /// has to have them; the warm path never sets this and never pays for it. See
-    /// [`zkey_retain`] on why a cold rep costs one extra copy of the key and what that costs.
-    zkey_raw: Option<Vec<u8>>,
-    /// The witness bytes, same reason. snarkjs re-parses its `.wtns` inside every `prove()`
-    /// because the argument is a byte array, so a cold rep of ours that did not would be
-    /// comparing against a snarkjs that does.
-    /// Zeroed on drop, like `witness`: these bytes are the witness.
-    wtns_raw: Option<zeroize::Zeroizing<Vec<u8>>>,
     /// `Rc` so [`prove`] can clone a handle out of the `RefCell` and drop the borrow before
     /// it awaits. Holding a `Ref` across an `.await` is how a re-entrant call panics.
     circuit: Option<Rc<WgpuCircuit>>,
@@ -250,46 +241,6 @@ pub fn zkey_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
         // benchmark reports the wrong artifact's time.
         s.circuit = None;
         s.cpu = None;
-        // And it invalidates the cold loop's copy, which would otherwise sit there whole for
-        // the length of a warm run: 94 MB of the largest key, held for nothing, because the
-        // page ran cold before warm on the same artifact.
-        s.zkey_raw = None;
-        Ok(())
-    })
-}
-
-/// Keeps the zkey bytes whole, unparsed, for the cold loop.
-///
-/// [`zkey_take`] parses once and the raw bytes are gone; a cold rep has to parse inside its
-/// own timed region, every rep, so it needs the bytes to still be there. Only the cold path
-/// calls this and only the cold path pays for it.
-///
-/// **A cold rep therefore costs one extra copy of the key**, because
-/// [`ProvingKey::from_bytes`] takes the `Vec` by value and keeps it (the point sections are
-/// views into it), so the rep clones this buffer rather than consuming it. That copy is
-/// measured and reported on its own as `zkey_copy_us`, because it is an artifact of this
-/// API and not of proving: snarkjs reads its sections straight out of the `Uint8Array` the
-/// caller already owns and never copies the whole thing. Subtract it before quoting a
-/// cold-against-cold ratio if you want to be generous to us; the published ratio does not.
-#[wasm_bindgen]
-pub fn zkey_retain(ptr: *mut u8, len: usize) -> Result<(), JsError> {
-    let bytes = take(ptr, len)?;
-    with_state(|s| {
-        s.zkey_raw = Some(bytes);
-        s.circuit = None;
-        s.cpu = None;
-        s.pk = None;
-        Ok(())
-    })
-}
-
-/// Keeps the witness bytes whole, unparsed, for the cold loop. See [`zkey_retain`].
-#[wasm_bindgen]
-pub fn wtns_retain(ptr: *mut u8, len: usize) -> Result<(), JsError> {
-    let bytes = take(ptr, len)?;
-    with_state(|s| {
-        s.wtns_raw = Some(zeroize::Zeroizing::new(bytes));
-        s.witness = None;
         Ok(())
     })
 }
@@ -303,8 +254,6 @@ pub fn wtns_retain(ptr: *mut u8, len: usize) -> Result<(), JsError> {
 pub fn unload() -> Result<(), JsError> {
     with_state(|s| {
         s.pk = None;
-        s.zkey_raw = None;
-        s.wtns_raw = None;
         s.circuit = None;
         s.cpu = None;
         s.witness = None;
@@ -319,7 +268,6 @@ pub fn wtns_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
     let w = Witness::from_bytes(bytes).map_err(js)?;
     with_state(|s| {
         s.witness = Some(Rc::new(w.0));
-        s.wtns_raw = None;
         Ok(())
     })
 }
@@ -393,8 +341,6 @@ pub async fn create_prover(profile: Option<String>) -> Result<(), JsError> {
             msm,
             crypto,
             pk: None,
-            zkey_raw: None,
-            wtns_raw: None,
             circuit: None,
             cpu: None,
             witness: None,
@@ -695,7 +641,7 @@ pub fn cpu_prove_trace() -> Result<String, JsError> {
     let t0 = Instant::now();
     let mut t = StageTimings::default();
     let trace = snarkrs_groth16::prove::prove_trace(
-        circuit.as_ref() as &dyn PreparedCircuit,
+        circuit.as_ref() as &dyn snarkrs_groth16::PreparedCircuit,
         &witness,
         &mut t,
     )
@@ -851,7 +797,7 @@ async fn prove_inner(circuit: &WgpuCircuit, witness: &[Fr], work: Work) -> Resul
     let proof = seal(circuit.key(), witness, &m, &mut t)?;
     let total_us = t0.elapsed().as_micros() as u64;
 
-    result_json(circuit.key(), witness, &proof, &t, total_us, "")
+    result_json(circuit.key(), witness, &proof, &t, total_us)
 }
 
 /// Stages 10 and 11, then the check of the result: the part of `snarkrs_groth16::prove::prove`
@@ -885,16 +831,14 @@ fn seal(
     Ok(proof)
 }
 
-/// The one shape every prove entry point in this module returns, so a warm row, a cold row and
-/// a CPU row cannot disagree about what a column means. `extra` is spliced in as raw JSON
-/// members and is `""` for a warm rep, which has nothing extra to say.
+/// The proof, its public signals and the stage timings, as the one JSON object [`prove`]
+/// returns.
 fn result_json(
     pk: &ProvingKey,
     witness: &[Fr],
     proof: &Proof,
     t: &StageTimings,
     total_us: u64,
-    extra: &str,
 ) -> Result<String, JsError> {
     let n_public = pk.n_public;
     if witness.len() < n_public + 1 {
@@ -906,7 +850,7 @@ fn result_json(
     let public = &witness[1..=n_public];
 
     Ok(format!(
-        r#"{{"proof":{},"publicSignals":{},"timings":{{"gather_us":{},"ntt_us":{},"pointwise_us":{},"msm_us":{},"assemble_us":{},"verify_us":{},"total_us":{}{}}}}}"#,
+        r#"{{"proof":{},"publicSignals":{},"timings":{{"gather_us":{},"ntt_us":{},"pointwise_us":{},"msm_us":{},"assemble_us":{},"verify_us":{},"total_us":{}}}}}"#,
         json::proof_to_string(proof).trim_end(),
         json::public_to_string(public).trim_end(),
         t.gather_us,
@@ -916,154 +860,12 @@ fn result_json(
         t.assemble_us,
         t.verify_us,
         total_us,
-        extra,
     ))
-}
-
-/// Re-parses the retained bytes, exactly as a cold rep must. The witness is zeroed when
-/// the rep drops it, as the retained one is.
-///
-/// Both `from_bytes` calls take their `Vec` by value and keep it, so this clones rather than
-/// consuming: the retained copy has to survive for the next rep. The clone is timed on its own
-/// and reported as `zkey_copy_us` / `wtns_copy_us`, because it is a cost of this API rather
-/// than a cost of proving. See [`zkey_retain`].
-fn reparse() -> Result<(ProvingKey, Wiped<Fr>, String), JsError> {
-    let (zbytes, wbytes, copy_us) = with_state(|s| {
-        let t0 = Instant::now();
-        let z = s
-            .zkey_raw
-            .as_ref()
-            .ok_or_else(|| JsError::new("no retained zkey; call zkey_alloc and zkey_retain"))?
-            .clone();
-        let zc = t0.elapsed().as_micros() as u64;
-        let t1 = Instant::now();
-        let w = s
-            .wtns_raw
-            .as_ref()
-            .ok_or_else(|| JsError::new("no retained witness; call wtns_alloc and wtns_retain"))?
-            .clone();
-        Ok((z, w, (zc, t1.elapsed().as_micros() as u64)))
-    })?;
-
-    let t0 = Instant::now();
-    let pk = ProvingKey::from_bytes(zbytes).map_err(js)?;
-    let zkey_parse_us = t0.elapsed().as_micros() as u64;
-    let t0 = Instant::now();
-    // Out of the `Zeroizing` and into the parser, which scrubs the buffer once it has
-    // decoded it.
-    let mut wbytes = wbytes;
-    let witness = Witness::from_bytes(std::mem::take(&mut *wbytes))
-        .map_err(js)?
-        .0;
-    let wtns_parse_us = t0.elapsed().as_micros() as u64;
-
-    Ok((
-        pk,
-        witness,
-        format!(
-            r#","zkey_copy_us":{},"zkey_parse_us":{},"wtns_copy_us":{},"wtns_parse_us":{}"#,
-            copy_us.0, zkey_parse_us, copy_us.1, wtns_parse_us
-        ),
-    ))
-}
-
-/// One **cold** proof: everything a rep can pay for, it pays for, and nothing survives it.
-///
-/// This is `bin/snarkrs/src/bench.rs`'s cold mode, minus the one thing a browser cannot
-/// repeat: opening the adapter and compiling the shader modules. Those are page-lifetime costs
-/// and they are excluded on purpose, because snarkjs' equivalent (building its BN254 wasm
-/// module and spawning `hardwareConcurrency` workers) is amortised by the three warm-ups and
-/// is not in snarkjs' number either. The page reports them separately as `moduleMs` and
-/// `deviceMs` and they belong to neither prover's per-rep figure.
-///
-/// What is inside the timed region: re-parsing the zkey, re-parsing the witness, building the
-/// circuit (which on this backend means uploading every base vector and both twiddle tables),
-/// stages 0 to 11, and dropping all of it. That is the row to compare against snarkjs, because
-/// snarkjs re-reads zkey sections 4 through 9 inside every `prove()` and has no `prepare()`.
-/// `constant_work` is as on [`prove`].
-#[wasm_bindgen]
-pub async fn prove_cold(constant_work: Option<bool>) -> Result<String, JsError> {
-    let (device, msm) = with_state(|s| {
-        if s.busy {
-            return Err(JsError::new(
-                "a proof is already running in this worker; prove_cold() is not re-entrant",
-            ));
-        }
-        s.busy = true;
-        Ok((Arc::clone(&s.device), Arc::clone(&s.msm)))
-    })?;
-
-    let out = prove_cold_inner(device, msm, work_of(constant_work)).await;
-    with_state(|s| {
-        s.busy = false;
-        Ok(())
-    })?;
-    out
-}
-
-async fn prove_cold_inner(
-    device: Arc<WgpuBackend>,
-    msm: Arc<MsmBatch>,
-    work: Work,
-) -> Result<String, JsError> {
-    let mut t = StageTimings::default();
-    let t_all = Instant::now();
-
-    let (pk, witness, mut extra) = reparse()?;
-
-    let t0 = Instant::now();
-    // The same scope discipline as `prepare`, and for the same reason: this builds the
-    // gather, NTT and h_join modules, and on Safari a pipeline the browser rejects is
-    // reported through no other channel, which is how a 3 ms cold row that snarkjs rejects
-    // gets published as a measurement. `scoped` wants the device held exclusively for the
-    // whole of `f`, which the `busy` handshake in `prove_cold` above is.
-    let mut circuit = device
-        .scoped("building the stage 0 to 4 shader modules", || {
-            WgpuCircuit::new(Arc::clone(&device), Arc::clone(&msm), pk)
-        })
-        .await
-        .map_err(js)?;
-    circuit.key_landed().await.map_err(js)?;
-    circuit.release_host_key();
-    extra.push_str(&format!(
-        r#","prepare_us":{}"#,
-        t0.elapsed().as_micros() as u64
-    ));
-
-    let h = circuit
-        .compute_h_async(&witness, &mut t)
-        .await
-        .map_err(js)?;
-    let m = circuit
-        .msms_async_with(&witness, &h, work, &mut t)
-        .await
-        .map_err(js)?;
-    let proof = seal(circuit.key(), &witness, &m, &mut t)?;
-    let total_us = t_all.elapsed().as_micros() as u64;
-
-    let out = result_json(circuit.key(), &witness, &proof, &t, total_us, &extra);
-    // Explicit, because the whole meaning of "cold" is that nothing survives a rep. Dropping
-    // the circuit releases every device buffer it uploaded.
-    drop(circuit);
-    out
 }
 
 // ---------------------------------------------------------------------------------------
 // The CPU control.
 // ---------------------------------------------------------------------------------------
-
-/// How many threads the `cpu` backend actually has here. Expect 1.
-///
-/// rayon-core's `default_global_registry` cannot spawn a thread on
-/// `wasm32-unknown-unknown` and falls back to a one-thread pool that runs on the calling
-/// thread, so `rayon::join` becomes "do the first, then the second" and every `par_iter`
-/// becomes a serial iterator. Nothing panics and nothing warns, which is exactly why this is
-/// exported and printed on the row: a CPU row that silently ran on 1 thread when the reader
-/// assumed 12 is worse than no CPU row.
-#[wasm_bindgen]
-pub fn cpu_threads() -> usize {
-    rayon::current_num_threads()
-}
 
 /// Builds the `cpu` backend's circuit from the parsed key: the CSR sort and the twiddles, and
 /// no upload, because there is nowhere to upload to. Consumes the key, like [`prepare`].
@@ -1091,56 +893,6 @@ pub fn cpu_prepare() -> Result<String, JsError> {
         rayon::current_num_threads(),
         wasm_memory_bytes(),
     ))
-}
-
-/// One **warm** CPU proof. Synchronous from start to finish, which is the point: this is the
-/// same `snarkrs_groth16::prove` the CLI runs, with nothing awaited and no device involved.
-#[wasm_bindgen]
-pub fn cpu_prove() -> Result<String, JsError> {
-    let (circuit, witness) = with_state(|s| {
-        let c = s
-            .cpu
-            .clone()
-            .ok_or_else(|| JsError::new("not prepared; call cpu_prepare() first"))?;
-        let w = s
-            .witness
-            .clone()
-            .ok_or_else(|| JsError::new("no witness; call wtns_alloc and wtns_take first"))?;
-        Ok((c, w))
-    })?;
-    cpu_run(circuit.as_ref(), &witness, Instant::now(), String::new())
-}
-
-/// One **cold** CPU proof, under the same rules as [`prove_cold`].
-#[wasm_bindgen]
-pub fn cpu_prove_cold() -> Result<String, JsError> {
-    let t_all = Instant::now();
-    let (pk, witness, mut extra) = reparse()?;
-    let t0 = Instant::now();
-    let circuit = CpuCircuit::new(pk).map_err(js)?;
-    extra.push_str(&format!(
-        r#","prepare_us":{}"#,
-        t0.elapsed().as_micros() as u64
-    ));
-    let out = cpu_run(&circuit, &witness, t_all, extra);
-    drop(circuit);
-    out
-}
-
-fn cpu_run(
-    circuit: &CpuCircuit,
-    witness: &[Fr],
-    started: Instant,
-    extra: String,
-) -> Result<String, JsError> {
-    let mut t = StageTimings::default();
-    let mut rng = BrowserRng {
-        crypto: with_state(|s| Ok(s.crypto.clone()))?,
-    };
-    let proof =
-        cpu_prove_all(circuit as &dyn PreparedCircuit, witness, &mut rng, &mut t).map_err(js)?;
-    let total_us = started.elapsed().as_micros() as u64;
-    result_json(circuit.key(), witness, &proof, &t, total_us, &extra)
 }
 
 /// Our own verifier, over snarkjs' own JSON. Returns `true` only if the pairing check holds.
