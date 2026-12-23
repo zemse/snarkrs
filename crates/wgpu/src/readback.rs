@@ -161,8 +161,9 @@ pub(crate) fn dispatch(pass: &mut wgpu::ComputePass<'_>, x: u32) -> bool {
 /// (`kIOGPUCommandBufferCallbackErrorImpactingInteractivity`; `snarkrs-metal`'s `cb.rs` and
 /// `fft.rs` carry the measurements), and wgpu 31 does not say so: `wgpu-hal`'s Metal fence
 /// advances on `MTLCommandBufferStatus::Error` exactly as on `Completed`
-/// (`wgpu-hal-31.0.1/src/metal/mod.rs`, the completion block in `Queue::submit`), nothing reads the command
-/// buffer's `error`, and neither `on_uncaptured_error` nor the device-lost callback fires.
+/// (`wgpu-hal-31.0.1/src/metal/mod.rs`, the completion block in `Queue::submit`), nothing
+/// reads the command buffer's `error`, and neither `on_uncaptured_error` nor the device-lost
+/// callback fires.
 /// `poll` returns, the map callback fires, and the readback holds whatever the buffers held
 /// before: the previous proof's window sums, or a test's sentinel. Measured by reading the
 /// command buffers' own status through the Objective-C runtime while three other processes
