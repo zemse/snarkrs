@@ -12,8 +12,8 @@ use crate::mtl::{self, Buffer, ComputeCommandEncoderRef};
 use super::inputs::ScalarBuf;
 use super::pool::Pool;
 use super::window::{
-    fold_len, legacy_accumulate, merge_wide_min_span, reduce_groups_for, scatter_split_rows,
-    slice_len_for, window_size_for, Work, DUMMY_ROWS, HOST_TAIL_MAX_BUCKETS, RECODE_BITS, SCAN_TG,
+    fold_len, merge_wide_min_span, reduce_groups_for, scatter_split_rows, slice_len_for,
+    window_size_for, Work, DUMMY_ROWS, HOST_TAIL_MAX_BUCKETS, RECODE_BITS, SCAN_TG,
 };
 use super::wire::MsmParams;
 use super::{err, MetalMsm};
@@ -174,12 +174,6 @@ impl<'a> Plan<'a> {
             cursor: None,
             entries: None,
         }
-    }
-
-    /// Whether this plan accumulates with the legacy kernel ([`legacy_accumulate`]): a
-    /// constant-work plan, the one with dummy rows, never does.
-    pub(super) fn legacy(&self) -> bool {
-        legacy_accumulate(self.dummy_rows > 0)
     }
 
     /// The constant-work merge's levels, as (spill slots per window in, groups per

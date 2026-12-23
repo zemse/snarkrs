@@ -28,13 +28,7 @@ impl Profile {
 fn supported_controls(env: impl IntoIterator<Item = (String, String)>) -> Result<(), ProveError> {
     for (key, value) in env {
         if key.starts_with("G16_CUDA_MSM_")
-            && !matches!(
-                (key.as_str(), value.as_str()),
-                (
-                    "G16_CUDA_MSM_FULL_CLEAR" | "G16_CUDA_MSM_LEGACY_ACC" | "G16_CUDA_MSM_POISON",
-                    "0"
-                )
-            )
+            && !matches!((key.as_str(), value.as_str()), ("G16_CUDA_MSM_POISON", "0"))
         {
             return Err(bad(format!(
                 "count model supports shipped variable shapes only, unset {key}"
@@ -188,8 +182,6 @@ pub(crate) fn canonical_json(
         json.field_raw("fit_verified", "false")?;
         num(json, "caller_supplied_l2_bytes", profile.l2_bytes)?;
         json.field_raw("hardware_profile_observed", "false")?;
-        json.field_raw("full_clear", "false")?;
-        json.field_raw("legacy_accumulator", "false")?;
         json.field_raw("poison", "false")?;
         json.field_raw("arena", "false")?;
         num(
@@ -541,7 +533,7 @@ fn profile_rejects_unsupported_budget_modes_and_hidden_controls() {
         assert!(Profile::parse(l2, Some("assumed-single-batch")).is_err());
     }
     assert!(Profile::parse(Some("1"), Some("assumed-single-batch")).is_ok());
-    assert!(supported_controls([("G16_CUDA_MSM_FULL_CLEAR".into(), "0".into())]).is_ok());
+    assert!(supported_controls([("G16_CUDA_MSM_POISON".into(), "0".into())]).is_ok());
     for name in ["G16_CUDA_MSM_C", "G16_CUDA_MSM_WIDE", "G16_CUDA_MSM_POISON"] {
         assert!(supported_controls([(name.into(), "1".into())]).is_err());
     }

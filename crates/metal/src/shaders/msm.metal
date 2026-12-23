@@ -35,8 +35,7 @@
 //    uniform whatever the digit distribution does. A run that starts inside its slice
 //    has no earlier slice writing its bucket, so it is written straight there with no
 //    synchronisation; the run at the slice's start goes to the slice's spill slot and
-//    `msm_merge_*` folds it in. One thread per bucket is `msm_accumulate_*`, kept behind
-//    `G16_METAL_MSM_LEGACY_ACC=1` as the baseline the imbalance is measured against.
+//    `msm_merge_*` folds it in.
 //
 // 2. THE SCALARS 0 AND 1 NEVER REACH A BUCKET.
 //    Four of the five MSMs take the witness as scalars, and in a bit-heavy circuit over
@@ -86,8 +85,7 @@
 //
 //    Identity is ZZ == 0, which is what a freshly allocated Metal buffer already
 //    contains. Bucket arrays are pooled rather than freshly allocated, so
-//    `msm_clear_*` zeroes every coordinate across the array before every accumulation,
-//    segmented or legacy.
+//    `msm_clear_*` zeroes every coordinate across the array before every accumulation.
 //
 // 4. THE WINDOW REDUCTION ENDS ON THE HOST.
 //    `msm_reduce_g2` collapses each window's 2^(c-1) buckets through a per-thread
@@ -1204,73 +1202,7 @@ kernel void msm_scatter(device const uint* scalars [[buffer(0)]],
     }
 }
 
-// Stage 4, the simple form: one thread owns one bucket, exclusively, so there is nothing
-// to synchronise. Correct, and a third of the code of the segmented form below, but the
-// dispatch finishes when the fattest bucket does.
-//
-// MEASURED on this machine, and the numbers are why the segmented kernel exists. On
-// js_2x2_d32 at c=11 the busiest bucket holds 11,758 entries against a mean of 17.02, a
-// 691x imbalance; this kernel takes 200.99 ms for that MSM and the segmented one takes
-// 8.00 ms on identical inputs. End to end over all five MSMs at the tuned window widths,
-// this kernel gives 455.9 ms on js_16x16_d32 against 126.8 ms segmented, which is the
-// difference between losing to the CPU and beating it 4.2x.
-//
-// Kept behind G16_METAL_MSM_LEGACY_ACC=1 so that comparison stays reproducible instead
-// of being a claim in a comment.
-template <typename F>
-inline void msm_accumulate_impl(device const uint2* entries,
-                                device const Aff<F>* bases,
-                                device const uint* counts,
-                                device const uint* cursor,
-                                device Xyzz<F>* buckets,
-                                constant MsmParams& p,
-                                uint gid) {
-    uint total = p.n_windows * p.n_buckets;
-    if (gid >= total) {
-        return;
-    }
-    uint end = cursor[gid];
-    uint cnt = counts[gid];
-    uint start = end - cnt;
-    Xyzz<F> acc = pt_zero<F>();
-    for (uint i = start; i < end; i++) {
-        uint e = entries[i].y;
-        if ((e >> 1) < p.skip) {
-            continue;
-        }
-        Aff<F> b = bases[p.base_off + (e >> 1) - p.skip];
-        if ((e & 1u) != 0u) {
-            b.y = f_neg(b.y);
-        }
-        acc = pt_madd(acc, b);
-    }
-    // A constant-work plan's reduce reads packed projective buckets. This kernel is not
-    // the one such a plan runs (see `msm_segmented_constant_impl`), but the override
-    // that selects it must still give a correct sum.
-    buckets[gid] = (p.dummy_rows != 0u) ? proj_pack(proj_from_xyzz(acc)) : acc;
-}
-
-kernel void msm_accumulate_g1(device const uint2* entries [[buffer(0)]],
-                              device const AffG1* bases [[buffer(1)]],
-                              device const uint* counts [[buffer(2)]],
-                              device const uint* cursor [[buffer(3)]],
-                              device PtG1* buckets [[buffer(4)]],
-                              constant MsmParams& p [[buffer(5)]],
-                              uint gid [[thread_position_in_grid]]) {
-    msm_accumulate_impl<Fq>(entries, bases, counts, cursor, buckets, p, gid);
-}
-
-kernel void msm_accumulate_g2(device const uint2* entries [[buffer(0)]],
-                              device const AffG2* bases [[buffer(1)]],
-                              device const uint* counts [[buffer(2)]],
-                              device const uint* cursor [[buffer(3)]],
-                              device PtG2* buckets [[buffer(4)]],
-                              constant MsmParams& p [[buffer(5)]],
-                              uint gid [[thread_position_in_grid]]) {
-    msm_accumulate_impl<Fq2>(entries, bases, counts, cursor, buckets, p, gid);
-}
-
-// Stage 4, the load-balanced form. This is the kernel the backend actually uses.
+// Stage 4, the accumulation, in a load-balanced form.
 //
 // THE PROBLEM IT SOLVES, measured rather than assumed. One thread per bucket makes
 // per-thread work proportional to bucket occupancy, and occupancy is not uniform: a

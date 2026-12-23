@@ -49,9 +49,7 @@
 //! uninitialised memory, a fresh block or a reused one. The count histogram is cleared by
 //! `zero_u32` before `msm_count` accumulates onto it, and every bucket array is run through
 //! `msm_clear_g1`/`msm_clear_g2` before an accumulation writes into it (all of a
-//! constant-work plan's packed projective identity, `zz` alone otherwise). The opt-in
-//! `G16_CUDA_MSM_FULL_CLEAR=1` uses `zero_u32` for all active variable-work bucket words
-//! instead. Every other buffer is written before it is read: `msm_scan` writes every cursor
+//! constant-work plan's packed projective identity, `zz` alone otherwise). Every other buffer is written before it is read: `msm_scan` writes every cursor
 //! row, the scatter fills each window's entries up to where the accumulation stops reading,
 //! and every spill,
 //! fold, window-sum and ones slot a later kernel reads is stored first, or carries a
@@ -608,13 +606,6 @@ fn poison() -> bool {
 /// The byte [`poison`] fills with: `0xa5a5a5a5` limbs are no reduced field element, and
 /// a row of them is no valid tag.
 const POISON: u8 = 0xa5;
-
-/// `G16_CUDA_MSM_LEGACY_ACC=1` swaps the segmented accumulation for the simple
-/// one-thread-per-bucket kernel. Kept only so the load-imbalance claim at the top of
-/// `kernels/msm.cu` can be reproduced on NVIDIA rather than taken on trust from an M2 Max.
-fn legacy_accumulate() -> bool {
-    std::env::var("G16_CUDA_MSM_LEGACY_ACC").as_deref() == Ok("1")
-}
 
 /// How many of a plan's jobs run in each group.
 ///
@@ -2029,7 +2020,6 @@ struct Kernels {
 /// The point kernels of one group, `msm_*_g1` or `msm_*_g2`.
 struct GroupKernels {
     clear: Kernel,
-    accumulate: Kernel,
     segmented: Kernel,
     merge: Kernel,
     merge_wide: Kernel,
@@ -2074,22 +2064,6 @@ const WIDE_BLOCK: u32 = 256;
 /// spread, e.g. G2 at 2^20 dense 284.6 / 284.6 / 285.7 ms. Not a lever.
 const POINT_BLOCK: u32 = 128;
 
-fn full_clear_enabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value == Some(std::ffi::OsStr::new("1"))
-}
-
-/// The existing zero kernel indexes u32 words; larger typed-point buffers keep the
-/// original clear. Arena capacity is deliberately not part of the launch length.
-fn full_clear_words(enabled: bool, geometry: &Geometry, group: Group) -> Option<u32> {
-    if !enabled || geometry.dummy_rows != 0 {
-        return None;
-    }
-    geometry
-        .rows()
-        .checked_mul(group.words())
-        .and_then(|words| u32::try_from(words).ok())
-}
-
 // ---------------------------------------------------------------------------
 // The backend object
 // ---------------------------------------------------------------------------
@@ -2112,8 +2086,6 @@ pub struct CudaMsm {
     window: Option<u32>,
     /// The launch shapes every plan of this object takes; see [`Shapes`].
     shapes: Shapes,
-    /// Experimental contiguous clear of variable-work buckets only.
-    full_bucket_clear: bool,
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     /// Kept alive explicitly. `CudaFunction` holds an `Arc<CudaModule>` internally, so this
@@ -2167,7 +2139,6 @@ struct TestActivity {
     ones_allocations: AtomicU64,
     ones_launches: AtomicU64,
     ones_readbacks: AtomicU64,
-    legacy_launches: AtomicU64,
     segmented_launches: AtomicU64,
     constant_launches: AtomicU64,
     fold_launches: AtomicU64,
@@ -2293,16 +2264,6 @@ impl CudaMsm {
         self
     }
 
-    /// Opt in to clearing every active variable-work bucket word with `zero_u32`.
-    ///
-    /// The per-object form of `G16_CUDA_MSM_FULL_CLEAR=1`. Off by default and unmeasured:
-    /// the extra stores may hurt later phases. Constant-work projective identities and
-    /// the legacy accumulation path are unchanged.
-    pub fn with_full_bucket_clear(mut self, enabled: bool) -> Self {
-        self.full_bucket_clear = enabled;
-        self
-    }
-
     /// Compiles `kernels::unit_msm()` and uploads all five repacked base vectors.
     pub fn new(cuda: &Cuda, pk: &ProvingKey) -> Result<Self, ProveError> {
         Self::without_key(cuda)?.with_key(pk)
@@ -2367,7 +2328,6 @@ impl CudaMsm {
             scatter: Kernel::load(&module, "msm_scatter")?,
             g1: GroupKernels {
                 clear: Kernel::load(&module, "msm_clear_g1")?,
-                accumulate: Kernel::load(&module, "msm_accumulate_g1")?,
                 segmented: Kernel::load(&module, "msm_segmented_g1")?,
                 merge: Kernel::load(&module, "msm_merge_g1")?,
                 merge_wide: Kernel::load(&module, "msm_merge_wide_g1")?,
@@ -2377,7 +2337,6 @@ impl CudaMsm {
             },
             g2: GroupKernels {
                 clear: Kernel::load(&module, "msm_clear_g2")?,
-                accumulate: Kernel::load(&module, "msm_accumulate_g2")?,
                 segmented: Kernel::load(&module, "msm_segmented_g2")?,
                 merge: Kernel::load(&module, "msm_merge_g2")?,
                 merge_wide: Kernel::load(&module, "msm_merge_wide_g2")?,
@@ -2397,9 +2356,6 @@ impl CudaMsm {
             work: Work::Variable,
             window: None,
             shapes: Shapes::from_env(l2_bytes(&ctx), cuda.sm_count().max(1) as usize),
-            full_bucket_clear: full_clear_enabled(
-                std::env::var_os("G16_CUDA_MSM_FULL_CLEAR").as_deref(),
-            ),
             a: G1Bases::from_device(upload_words(&stream, &[])?, 0)?,
             b_g2: G2Bases::from_device(upload_words(&stream, &[])?, 0)?,
             b_g1: G1Bases::from_device(upload_words(&stream, &[])?, 0)?,
@@ -3549,14 +3505,9 @@ impl CudaMsm {
     /// its own; a proof runs them back to back on the stream with no wait between.
     fn launch_points(&self, job: &Job<'_>, out: &Outputs, p: &Plan<'_>) -> Result<(), ProveError> {
         let params = self.point_params(out, p);
-        // A legacy override never weakens a constant-work plan.
-        if p.dummy_rows == 0 && legacy_accumulate() {
-            self.launch_legacy(job, out, p, &params)?;
-        } else {
-            self.launch_clear(job, out, p, &params)?;
-            self.launch_accumulate(job, out, p, &params)?;
-            self.launch_merge(job, out, p, &params)?;
-        }
+        self.launch_clear(job, out, p, &params)?;
+        self.launch_accumulate(job, out, p, &params)?;
+        self.launch_merge(job, out, p, &params)?;
         self.launch_reduce(job, out, p, &params)?;
         self.launch_ones(job, out, p, &params)
     }
@@ -3566,34 +3517,6 @@ impl CudaMsm {
         params.base_off = out.base_off as u32;
         params.ones_groups = out.ones_groups as u32;
         params
-    }
-
-    /// `G16_CUDA_MSM_LEGACY_ACC=1` on a variable-work plan: one thread per bucket, no
-    /// clear and no merge, since every bucket is written in full.
-    fn launch_legacy(
-        &self,
-        job: &Job<'_>,
-        out: &Outputs,
-        p: &Plan<'_>,
-        params: &MsmParams,
-    ) -> Result<(), ProveError> {
-        let acc = &self.k.group(job.group()).accumulate;
-        let cfg = acc.cfg_1d(p.rows(), POINT_BLOCK);
-        let mut lb = self.stream.launch_builder(&acc.f);
-        lb.arg(&p.entries)
-            .arg(job.bases().0)
-            .arg(&p.counts)
-            .arg(&p.cursor)
-            .arg(&out.buckets)
-            .arg(params);
-        // SAFETY: six parameters in order; one thread owns one bucket row exclusively,
-        // and the kernel guards `row < n_windows * n_buckets`.
-        unsafe { lb.launch(cfg) }.map_err(|e| drv("launch msm_accumulate", e))?;
-        #[cfg(test)]
-        self.activity
-            .legacy_launches
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(())
     }
 
     /// A bucket that no slice writes directly still has to read as the identity, which on
@@ -3607,19 +3530,6 @@ impl CudaMsm {
         p: &Plan<'_>,
         params: &MsmParams,
     ) -> Result<(), ProveError> {
-        if let Some(len) = full_clear_words(self.full_bucket_clear, p, job.group()) {
-            if len == 0 {
-                return Ok(());
-            }
-            let zero = &self.k.zero_u32;
-            let cfg = zero.cfg_1d(len as usize, WIDE_BLOCK);
-            let mut lb = self.stream.launch_builder(&zero.f);
-            lb.arg(&out.buckets).arg(&len);
-            // SAFETY: two parameters in order; buckets holds at least the active words,
-            // len fits u32, and zero_u32 guards gid < len. Same stream as every phase.
-            unsafe { lb.launch(cfg) }.map_err(|e| drv("launch bucket zero_u32", e))?;
-            return Ok(());
-        }
         // A variable-work plan's merges write every row the accumulation does not.
         if p.dummy_rows == 0 {
             return Ok(());
@@ -5426,8 +5336,6 @@ mod tests {
             "msm_scatter",
             "msm_clear_g1",
             "msm_clear_g2",
-            "msm_accumulate_g1",
-            "msm_accumulate_g2",
             "msm_segmented_g1",
             "msm_segmented_g2",
             "msm_segmented_constant_g1",
@@ -5723,9 +5631,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // The older optional on-device checks skip loudly without NVIDIA. The mandatory
     // constant-work gates fail instead: a Rust build does not validate NVRTC/PTX or math.
-    // Run the two configurations in separate processes, without changing global state:
-    // G16_CUDA_MSM_LEGACY_ACC=0 cargo test -p snarkrs-cuda --features cuda --lib msm::tests::constant_work_device_ -- --ignored --test-threads=1 --nocapture
-    // G16_CUDA_MSM_LEGACY_ACC=1 cargo test -p snarkrs-cuda --features cuda --lib msm::tests::constant_work_legacy_override_gate -- --ignored --exact --test-threads=1 --nocapture
+    // cargo test -p snarkrs-cuda --features cuda --lib msm::tests::constant_work_device_ -- --ignored --test-threads=1 --nocapture
     // All device tests remain ignored by default. The CPU oracles below need no device.
     // -----------------------------------------------------------------------
 
@@ -5753,56 +5659,6 @@ mod tests {
             values.extend([value - Fr::one(), value, value + Fr::one()]);
         }
         values
-    }
-
-    #[test]
-    fn full_clear_opt_in_is_exact() {
-        use std::ffi::OsStr;
-        assert!(!full_clear_enabled(None));
-        for value in ["", "0", "true", "01", "1 ", "2"] {
-            assert!(!full_clear_enabled(Some(OsStr::new(value))));
-        }
-        assert!(full_clear_enabled(Some(OsStr::new("1"))));
-    }
-
-    #[test]
-    fn full_clear_active_words_all_widths_and_work_modes() {
-        for c in 2..=MAX_WINDOW {
-            for n in [0, 1, 2, 65, 65536] {
-                for work in [Work::Variable, Work::Constant] {
-                    let g = Geometry::new(n, 0, n, c, 64, work).unwrap();
-                    for group in [Group::G1, Group::G2] {
-                        assert_eq!(full_clear_words(false, &g, group), None);
-                        let words = full_clear_words(true, &g, group);
-                        if work == Work::Constant {
-                            assert_eq!(words, None);
-                        } else {
-                            let active = g.n_windows * g.n_buckets * group.words();
-                            assert_eq!(words, Some(u32::try_from(active).unwrap()));
-                            if c == 13 {
-                                assert_eq!(g.rows(), 81920);
-                                assert_eq!(
-                                    active,
-                                    if group == Group::G1 { 2621440 } else { 5242880 }
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn full_clear_word_index_limit_keeps_typed_point_path() {
-        let mut g = Geometry::new(2, 0, 2, 16, 64, Work::Variable).unwrap();
-        // Synthetic larger geometry: the old clear indexes points, not words.
-        g.n_windows = (u32::MAX as usize / g.n_buckets / G2_WORDS) + 1;
-        assert!(g.rows() < u32::MAX as usize);
-        assert!(full_clear_words(true, &g, Group::G1).is_some());
-        assert_eq!(full_clear_words(true, &g, Group::G2), None);
-        g.n_windows *= 2;
-        assert_eq!(full_clear_words(true, &g, Group::G1), None);
     }
 
     #[test]
@@ -5840,13 +5696,12 @@ mod tests {
         }
     }
 
-    fn gate_activity(m: &CudaMsm) -> [u64; 7] {
+    fn gate_activity(m: &CudaMsm) -> [u64; 6] {
         let a = &m.activity;
         [
             &a.ones_allocations,
             &a.ones_launches,
             &a.ones_readbacks,
-            &a.legacy_launches,
             &a.segmented_launches,
             &a.constant_launches,
             &a.fold_launches,
@@ -5991,10 +5846,10 @@ mod tests {
         dummy_sums
     }
 
-    fn gate_device_case(m: &CudaMsm, values: &[Fr], c: u32, len: usize, legacy: bool) {
+    fn gate_device_case(m: &CudaMsm, values: &[Fr], c: u32, len: usize) {
         use snarkrs_field::{CurveGroup, PrimeGroup};
         eprintln!(
-            "CUDA work gate: {:?}, n={}, c={c}, slice={len}, legacy={legacy}",
+            "CUDA work gate: {:?}, n={}, c={c}, slice={len}",
             m.work,
             values.len()
         );
@@ -6098,27 +5953,21 @@ mod tests {
             let after = gate_activity(m);
             let delta: Vec<_> = after.iter().zip(before).map(|(a, b)| a - b).collect();
             let expected = if m.work == Work::Constant {
-                [0, 0, 0, 0, 0, 1, p.fold_levels().count() as u64]
-            } else if legacy {
-                [1, 1, 1, 1, 0, 0, 0]
+                [0, 0, 0, 0, 1, p.fold_levels().count() as u64]
             } else {
-                [1, 1, 1, 0, 1, 0, 0]
+                [1, 1, 1, 1, 0, 0]
             };
             assert_eq!(delta, expected, "allocation/launch/readback accounting");
         }
     }
 
     #[test]
-    #[ignore = "opt-in NVIDIA full-clear scope gate; fails without device"]
-    fn full_clear_device_poisoned_scope() {
+    #[ignore = "NVIDIA bucket clear scope gate; fails without device"]
+    fn clear_device_poisoned_scope() {
         use snarkrs_field::{Fq, Fq2};
-        assert!(full_clear_enabled(
-            std::env::var_os("G16_CUDA_MSM_FULL_CLEAR").as_deref()
-        ));
-        let cuda = Cuda::new(0).expect("NVIDIA full-clear gate requires CUDA");
+        let cuda = Cuda::new(0).expect("NVIDIA clear gate requires CUDA");
         let module = CudaMsm::compile_with(&cuda, Work::Constant).unwrap();
         let mut m = CudaMsm::from_module(&cuda, module).unwrap();
-        assert!(m.full_bucket_clear, "constructor must receive the opt-in");
         let scalars = m.upload_scalars(&[Fr::from(7u64); 2]).unwrap();
         let b1 = m.upload_g1_bases(&[G1Affine::identity(); 2]).unwrap();
         let b2 = m.upload_g2_bases(&[G2Affine::identity(); 2]).unwrap();
@@ -6159,40 +6008,35 @@ mod tests {
                         }])
                         .to_vec(),
                     };
-                    for enabled in [false, true] {
-                        m = m.with_full_bucket_clear(enabled);
-                        for byte in [0xa5u8, 0x3c] {
-                            let bytes = out.buckets.len() * 4;
-                            {
-                                let (ptr, _record) = out.buckets.device_ptr_mut(&m.stream);
-                                // SAFETY: the allocation owns bytes bytes, and poison and clear
-                                // are ordered on the same stream, including on buffer reuse.
-                                unsafe {
-                                    cudarc::driver::result::memset_d8_async(
-                                        ptr,
-                                        byte,
-                                        bytes,
-                                        m.stream.cu_stream(),
-                                    )
-                                }
-                                .unwrap();
+                    for byte in [0xa5u8, 0x3c] {
+                        let bytes = out.buckets.len() * 4;
+                        {
+                            let (ptr, _record) = out.buckets.device_ptr_mut(&m.stream);
+                            // SAFETY: the allocation owns bytes bytes, and poison and clear
+                            // are ordered on the same stream, including on buffer reuse.
+                            unsafe {
+                                cudarc::driver::result::memset_d8_async(
+                                    ptr,
+                                    byte,
+                                    bytes,
+                                    m.stream.cu_stream(),
+                                )
                             }
-                            let params = m.point_params(&out, &p);
-                            m.launch_clear(&job, &out, &p, &params).unwrap();
-                            let words = download(&m.stream, &out.buckets, "full clear").unwrap();
-                            let poison = u32::from_ne_bytes([byte; 4]);
-                            assert!(words[active..].iter().all(|w| *w == poison));
-                            let mut want = vec![poison; pw];
-                            if work == Work::Constant {
-                                want.copy_from_slice(&identity);
-                            } else if enabled {
-                                want.fill(0);
-                            }
-                            // Without the opt-in a variable plan is not cleared at all: its
-                            // merges write every row the accumulation did not.
-                            for row in words[..active].chunks_exact(pw) {
-                                assert_eq!(row, want, "c={c}, work={work:?}, enabled={enabled}");
-                            }
+                            .unwrap();
+                        }
+                        let params = m.point_params(&out, &p);
+                        m.launch_clear(&job, &out, &p, &params).unwrap();
+                        let words = download(&m.stream, &out.buckets, "clear").unwrap();
+                        let poison = u32::from_ne_bytes([byte; 4]);
+                        assert!(words[active..].iter().all(|w| *w == poison));
+                        let mut want = vec![poison; pw];
+                        if work == Work::Constant {
+                            want.copy_from_slice(&identity);
+                        }
+                        // A variable plan is not cleared at all: its merges write every
+                        // row the accumulation did not.
+                        for row in words[..active].chunks_exact(pw) {
+                            assert_eq!(row, want, "c={c}, work={work:?}");
                         }
                     }
                 }
@@ -6200,7 +6044,7 @@ mod tests {
         }
     }
 
-    fn full_clear_gate_scalars(kind: &str, work: Work) -> Vec<Fr> {
+    fn poison_gate_scalars(kind: &str, work: Work) -> Vec<Fr> {
         let mut values = review_scalars(65, kind);
         if work == Work::Constant {
             // Indices 0 and 64 share dummy row 0 and both have base weight +1.
@@ -6210,11 +6054,11 @@ mod tests {
     }
 
     #[test]
-    fn full_clear_gate_fixtures_exercise_dummy_arithmetic() {
+    fn poison_gate_fixtures_exercise_dummy_arithmetic() {
         for kind in ["uniform", "mixed"] {
             let original = review_scalars(65, kind);
             for work in [Work::Variable, Work::Constant] {
-                let values = full_clear_gate_scalars(kind, work);
+                let values = poison_gate_scalars(kind, work);
                 assert_eq!(values.len(), 65);
                 if work == Work::Variable {
                     assert_eq!(values, original);
@@ -6270,17 +6114,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "opt-in NVIDIA full-clear MSM gate; requires poisoned scratch"]
-    fn full_clear_device_msms() {
-        assert!(full_clear_enabled(
-            std::env::var_os("G16_CUDA_MSM_FULL_CLEAR").as_deref()
-        ));
+    #[ignore = "NVIDIA poisoned-scratch MSM gate; requires G16_CUDA_MSM_POISON=1"]
+    fn poisoned_device_msms() {
         assert!(poison(), "run with G16_CUDA_MSM_POISON=1");
-        assert!(!legacy_accumulate(), "run with G16_CUDA_MSM_LEGACY_ACC=0");
-        let cuda = Cuda::new(0).expect("NVIDIA full-clear gate requires CUDA");
+        let cuda = Cuda::new(0).expect("NVIDIA poisoned-scratch gate requires CUDA");
         let module = CudaMsm::compile_with(&cuda, Work::Constant).unwrap();
         let mut m = CudaMsm::from_module(&cuda, module).unwrap();
-        assert!(m.full_bucket_clear, "constructor must receive the opt-in");
         for work in [Work::Variable, Work::Constant] {
             m.work = work;
             for c in 2..=MAX_WINDOW {
@@ -6289,7 +6128,7 @@ mod tests {
                     vec![Fr::from(7u64)],
                     vec![Fr::from(7u64), -Fr::from(7u64)],
                 ] {
-                    gate_device_case(&m, &values, c, 64, false);
+                    gate_device_case(&m, &values, c, 64);
                 }
             }
             for c in [2, 3, 8, 13, 16] {
@@ -6298,10 +6137,10 @@ mod tests {
                     vec![Fr::zero(); 65],
                     vec![Fr::one(); 65],
                     carry,
-                    full_clear_gate_scalars("uniform", work),
-                    full_clear_gate_scalars("mixed", work),
+                    poison_gate_scalars("uniform", work),
+                    poison_gate_scalars("mixed", work),
                 ] {
-                    gate_device_case(&m, &values, c, 64, false);
+                    gate_device_case(&m, &values, c, 64);
                 }
             }
         }
@@ -6311,10 +6150,6 @@ mod tests {
     #[ignore = "mandatory NVIDIA work-property gate; fails without device"]
     fn constant_work_device_accounting() {
         use snarkrs_field::PrimeField;
-        assert!(
-            !legacy_accumulate(),
-            "run this gate with G16_CUDA_MSM_LEGACY_ACC=0"
-        );
         let cuda = Cuda::new(0).expect("NVIDIA work gate requires CUDA");
         let variable = CudaMsm::from_module(&cuda, CudaMsm::compile(&cuda).unwrap()).unwrap();
         let module = CudaMsm::compile_with(&cuda, Work::Constant).unwrap();
@@ -6339,18 +6174,14 @@ mod tests {
                 .collect(),
         ];
         for values in cases {
-            gate_device_case(&constant, &values, 3, 3, false);
-            gate_device_case(&variable, &values, 3, 3, false);
+            gate_device_case(&constant, &values, 3, 3);
+            gate_device_case(&variable, &values, 3, 3);
         }
     }
 
     #[test]
     #[ignore = "mandatory NVIDIA fold/recoding boundary gate; fails without device"]
     fn constant_work_device_boundaries() {
-        assert!(
-            !legacy_accumulate(),
-            "run this gate with G16_CUDA_MSM_LEGACY_ACC=0"
-        );
         let cuda = Cuda::new(0).expect("NVIDIA boundary gate requires CUDA");
         let variable = CudaMsm::from_module(&cuda, CudaMsm::compile(&cuda).unwrap()).unwrap();
         let module = CudaMsm::compile_with(&cuda, Work::Constant).unwrap();
@@ -6369,30 +6200,9 @@ mod tests {
         ] {
             let corpus = gate_carry_scalars(c);
             let values: Vec<_> = corpus.into_iter().cycle().take(n).collect();
-            gate_device_case(&constant, &values, c, len, false);
-            gate_device_case(&variable, &values, c, len, false);
+            gate_device_case(&constant, &values, c, len);
+            gate_device_case(&variable, &values, c, len);
         }
-    }
-
-    #[test]
-    #[ignore = "mandatory separate-process G16_CUDA_MSM_LEGACY_ACC=1 NVIDIA gate"]
-    fn constant_work_legacy_override_gate() {
-        // The environment is supplied to this process, never mutated by a test.
-        assert!(
-            legacy_accumulate(),
-            "run this gate with G16_CUDA_MSM_LEGACY_ACC=1"
-        );
-        let cuda = Cuda::new(0).expect("NVIDIA legacy override gate requires CUDA");
-        let variable = CudaMsm::from_module(&cuda, CudaMsm::compile(&cuda).unwrap()).unwrap();
-        let module = CudaMsm::compile_with(&cuda, Work::Constant).unwrap();
-        let constant = CudaMsm::from_module(&cuda, module).unwrap().constant_work();
-        let values: Vec<_> = gate_carry_scalars(3)
-            .into_iter()
-            .cycle()
-            .take(129)
-            .collect();
-        gate_device_case(&constant, &values, 3, 3, true);
-        gate_device_case(&variable, &values, 3, 3, true);
     }
 
     fn device() -> Option<Cuda> {

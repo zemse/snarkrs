@@ -111,7 +111,7 @@ G16_T4=/path/to/t4.sh bash bench/aws/cuda-gate.sh --ceremony-only   # the ceremo
 Cross-builds the CUDA test binaries and the CLI, ships them with tiny_mul, sha256 and the
 gnark toy harness, and runs cuda-gate-guest.sh on a T4 leased through t4.sh. The helper owns
 the instance and lives outside the repo; the gate never calls aws, and it releases the lease
-on exit. The lib's legacy accumulator gate runs in its own process, and the CLI proves with
+on exit. The lib's poisoned-scratch gates run in their own processes, and the CLI proves with
 --fallback false, so a proof the GPU did not make fails. Prints GATE PASSED or names the
 failed steps; full output is in out/ on the box.
 

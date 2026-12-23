@@ -274,12 +274,12 @@ fn the_library_compiles_and_every_kernel_has_a_pipeline() {
     // Occupancy is a measured property, not an assumption. Print it so a change in
     // register pressure shows up in the test log rather than as a mystery slowdown.
     eprintln!(
-        "max threads/threadgroup: count {} scatter {} accumulate_g1 {} accumulate_g2 {} \
+        "max threads/threadgroup: count {} scatter {} segmented_g1 {} segmented_g2 {} \
          reduce_g1 {} reduce_g2 {} (simd width {})",
         m.pipelines.count.maxTotalThreadsPerThreadgroup(),
         m.pipelines.scatter.maxTotalThreadsPerThreadgroup(),
-        m.pipelines.accumulate_g1.maxTotalThreadsPerThreadgroup(),
-        m.pipelines.accumulate_g2.maxTotalThreadsPerThreadgroup(),
+        m.pipelines.segmented_g1.maxTotalThreadsPerThreadgroup(),
+        m.pipelines.segmented_g2.maxTotalThreadsPerThreadgroup(),
         m.pipelines.reduce_g1.maxTotalThreadsPerThreadgroup(),
         m.pipelines.reduce_g2.maxTotalThreadsPerThreadgroup(),
         m.pipelines.count.threadExecutionWidth(),
@@ -1376,8 +1376,8 @@ fn measure_against_cpu() {
 /// entries, so per-thread work is uniform whatever the histogram says, and the spill
 /// slots plus `msm_merge_*` exist to stitch back together the runs a fat bucket
 /// spreads over several slices. The max-to-average ratio printed here is what that
-/// machinery is paid for: `G16_METAL_MSM_LEGACY_ACC=1` gives one thread one bucket
-/// instead, and then the dispatch finishes when the fattest bucket does.
+/// machinery is paid for: with one thread per bucket the dispatch would finish when the
+/// fattest bucket does.
 #[test]
 #[ignore = "measurement, not a check"]
 fn measure_per_msm() {

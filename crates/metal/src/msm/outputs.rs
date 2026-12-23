@@ -190,10 +190,7 @@ impl Outputs {
         p
     }
 
-    /// A bucket that no slice writes directly has to read as the identity. Dispatched on
-    /// the legacy accumulation too, although that one writes every row: skipping it there
-    /// made the legacy path correct only while that kernel stays unconditional, and the
-    /// clear is about 0.1 ms.
+    /// A bucket that no slice writes directly has to read as the identity.
     pub(super) fn encode_clear(
         &self,
         msm: &MetalMsm,
@@ -223,8 +220,7 @@ impl Outputs {
     }
 
     /// The accumulation over `count` slices from global slice `first`, so a split
-    /// submission can hand out whole windows a command buffer at a time. The legacy
-    /// kernel owns rows, not slices, and ignores the range.
+    /// submission can hand out whole windows a command buffer at a time.
     pub(super) fn encode_accumulate_slices(
         &self,
         msm: &MetalMsm,
@@ -236,21 +232,7 @@ impl Outputs {
     ) {
         let mut p = self.params_for(plan);
         p.seg_first = first as u32;
-        let rows = plan.n_windows * plan.n_buckets;
-        if plan.legacy() {
-            let (acc_pso, bases) = match job {
-                Job::G1(j) => (&msm.pipelines.accumulate_g1, &j.bases.buf),
-                Job::G2(j) => (&msm.pipelines.accumulate_g2, &j.bases.buf),
-            };
-            enc.setComputePipelineState(acc_pso);
-            mtl::set_buffer(enc, 0, plan.entries.as_ref().unwrap(), 0);
-            mtl::set_buffer(enc, 1, bases, 0);
-            mtl::set_buffer(enc, 2, plan.counts.as_ref().unwrap(), 0);
-            mtl::set_buffer(enc, 3, plan.cursor.as_ref().unwrap(), 0);
-            mtl::set_buffer(enc, 4, &self.buckets, 0);
-            set_params(enc, 5, &p);
-            dispatch_1d(enc, acc_pso, rows, 64);
-        } else if plan.dummy_rows > 0 {
+        if plan.dummy_rows > 0 {
             // Reads no cursor: the region is full and the slice bounds follow `n`.
             let (seg_pso, bases) = match job {
                 Job::G1(j) => (&msm.pipelines.segmented_constant_g1, &j.bases.buf),
@@ -335,7 +317,7 @@ impl Outputs {
             dispatch_1d(enc, pso, plan.n_windows * groups, 64);
             return !last;
         }
-        if level > 0 || plan.legacy() || plan.host_tail {
+        if level > 0 || plan.host_tail {
             return false;
         }
         let p = self.params_for(plan);
@@ -532,9 +514,6 @@ impl Outputs {
             if let Some(f) = buckets.iter().find_map(fault) {
                 return Some(f);
             }
-            if plan.legacy() {
-                return None;
-            }
             let slots = plan.spill_per_slice() * plan.slices;
             let rows: &[u32] = unsafe { read_back(&self.spill_rows, slots) };
             let pts: &[P] = unsafe { read_back(&self.spill_pts, slots) };
@@ -570,17 +549,15 @@ impl Outputs {
                 // `host_tail` implies a single window, so `n_buckets` is all of it.
                 let b: &[PackedXyzzG2] = unsafe { read_back(&self.buckets, plan.n_buckets) };
                 let mut buckets: Vec<G2Projective> = b.iter().map(|x| x.to_projective()).collect();
-                if !plan.legacy() {
-                    let slots = plan.spill_per_slice() * plan.slices;
-                    // SAFETY: both spill arrays hold `spill_per_slice * n_windows *
-                    // slices` slots and the single window again makes `slots` the whole
-                    // of each. The accumulation writes every slot, sentinel row included.
-                    let rows: &[u32] = unsafe { read_back(&self.spill_rows, slots) };
-                    let pts: &[PackedXyzzG2] = unsafe { read_back(&self.spill_pts, slots) };
-                    for (r, pt) in rows.iter().zip(pts) {
-                        if *r != MSM_NO_ROW {
-                            buckets[*r as usize] += pt.to_projective();
-                        }
+                let slots = plan.spill_per_slice() * plan.slices;
+                // SAFETY: both spill arrays hold `spill_per_slice * n_windows *
+                // slices` slots and the single window again makes `slots` the whole
+                // of each. The accumulation writes every slot, sentinel row included.
+                let rows: &[u32] = unsafe { read_back(&self.spill_rows, slots) };
+                let pts: &[PackedXyzzG2] = unsafe { read_back(&self.spill_pts, slots) };
+                for (r, pt) in rows.iter().zip(pts) {
+                    if *r != MSM_NO_ROW {
+                        buckets[*r as usize] += pt.to_projective();
                     }
                 }
                 let mut run = G2Projective::zero();
@@ -628,15 +605,13 @@ impl Outputs {
                 // SAFETY: `n_buckets` is the whole one-window bucket array.
                 let b: &[PackedXyzzG1] = unsafe { read_back(&self.buckets, plan.n_buckets) };
                 let mut buckets: Vec<G1Projective> = b.iter().map(|x| x.to_projective()).collect();
-                if !plan.legacy() {
-                    let slots = plan.spill_per_slice() * plan.slices;
-                    // SAFETY: `slots` is the whole of each one-window spill array.
-                    let rows: &[u32] = unsafe { read_back(&self.spill_rows, slots) };
-                    let pts: &[PackedXyzzG1] = unsafe { read_back(&self.spill_pts, slots) };
-                    for (r, pt) in rows.iter().zip(pts) {
-                        if *r != MSM_NO_ROW {
-                            buckets[*r as usize] += pt.to_projective();
-                        }
+                let slots = plan.spill_per_slice() * plan.slices;
+                // SAFETY: `slots` is the whole of each one-window spill array.
+                let rows: &[u32] = unsafe { read_back(&self.spill_rows, slots) };
+                let pts: &[PackedXyzzG1] = unsafe { read_back(&self.spill_pts, slots) };
+                for (r, pt) in rows.iter().zip(pts) {
+                    if *r != MSM_NO_ROW {
+                        buckets[*r as usize] += pt.to_projective();
                     }
                 }
                 let mut run = G1Projective::zero();

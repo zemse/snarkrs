@@ -335,15 +335,16 @@ G1/G2, and proof/resident-H comparison. Mandatory fixtures were exactly tiny_mul
 (domain 8) and sha256 (domain 65536), not optional fixture discovery. The proof gate
 compared CPU H and all five MSMs, resident versus host H, and zero/nonzero pinned
 proofs in variable and constant modes. Our verifier accepted every pinned GPU proof.
+The legacy override test went in 0.3.0 with the one-thread-per-bucket accumulator it
+checked, so the commands below are the other three.
 
 ```sh
 export G16_ARTIFACTS=/absolute/path/to/fixtures
 export G16_CUDA_REQUIRED_FIXTURES=tiny_mul,sha256
 export G16_CUDA_WITNESS_REUSE=1
-G16_CUDA_MSM_LEGACY_ACC=0 cargo test --release --locked -p snarkrs-cuda --features cuda --lib msm::tests::constant_work_device_ -- --ignored --nocapture --test-threads=1
-G16_CUDA_MSM_LEGACY_ACC=1 cargo test --release --locked -p snarkrs-cuda --features cuda --lib msm::tests::constant_work_legacy_override_gate -- --ignored --exact --nocapture --test-threads=1
-G16_CUDA_MSM_LEGACY_ACC=0 cargo test --release --locked -p snarkrs-cuda --features cuda --test adversarial_gpu constant_work_matches_cpu_and_variable_for_both_groups -- --ignored --exact --nocapture --test-threads=1
-G16_CUDA_MSM_LEGACY_ACC=0 cargo test --release --locked -p snarkrs-cuda --features cuda --test pipeline_gpu constant_work_proof_and_resident_h_match_cpu_and_variable -- --ignored --exact --nocapture --test-threads=1
+cargo test --release --locked -p snarkrs-cuda --features cuda --lib msm::tests::constant_work_device_ -- --ignored --nocapture --test-threads=1
+cargo test --release --locked -p snarkrs-cuda --features cuda --test adversarial_gpu constant_work_matches_cpu_and_variable_for_both_groups -- --ignored --exact --nocapture --test-threads=1
+cargo test --release --locked -p snarkrs-cuda --features cuda --test pipeline_gpu constant_work_proof_and_resident_h_match_cpu_and_variable -- --ignored --exact --nocapture --test-threads=1
 ```
 
 The retained run used prebuilt test binaries with those exact filters, not Cargo on

@@ -565,72 +565,7 @@ extern "C" __global__ void msm_scatter(const u32* scalars, u32* cursor, MsmEntry
     }
 }
 
-// Stage 4, the simple form: one thread owns one bucket, exclusively, so there is nothing
-// to synchronise. Correct, and a third of the code of the segmented form below, but the
-// dispatch finishes when the fattest bucket does.
-//
-// MEASURED on the Metal side, and the numbers are why the segmented kernel exists. On
-// js_2x2_d32 at c=11 the busiest bucket holds 11,758 entries against a mean of 17.02, a
-// 691x imbalance; this kernel takes 200.99 ms for that MSM and the segmented one takes
-// 8.00 ms on identical inputs. End to end over all five MSMs at the tuned window widths,
-// this kernel gives 455.9 ms on js_16x16_d32 against 126.8 ms segmented.
-//
-// Kept so the same comparison can be re-run here rather than assumed to carry over from
-// Apple silicon. The imbalance is a property of the witness and does carry over; what it
-// costs is a property of the machine and does not.
-template <typename F>
-__device__ __forceinline__ void msm_accumulate_impl(const MsmEntry* entries,
-                                                    const Aff<F>* bases,
-                                                    const u32* counts,
-                                                    const u32* cursor,
-                                                    Xyzz<F>* buckets,
-                                                    MsmParams p,
-                                                    u32 gid) {
-    u32 total = p.n_windows * p.n_buckets;
-    if (gid >= total) {
-        return;
-    }
-    u32 end = cursor[gid];
-    u32 cnt = counts[gid];
-    u32 start = end - cnt;
-    Xyzz<F> acc = pt_zero<F>();
-    for (u32 i = start; i < end; i++) {
-        u32 e = entries[i].y;
-        Aff<F> b = bases[p.base_off + (e >> 1)];
-        if ((e & 1u) != 0u) {
-            b.y = f_neg(b.y);
-        }
-        acc = pt_madd(acc, b);
-    }
-    // A constant-work plan's reduce reads packed projective buckets. The host never selects
-    // this kernel for such a plan (G16_CUDA_MSM_LEGACY_ACC only swaps the variable-work
-    // accumulation), but it stays a correct accumulation for one.
-    buckets[gid] = (p.dummy_rows != 0u) ? proj_pack(proj_from_xyzz(acc)) : acc;
-}
-
-// A templated function cannot itself be `extern "C" __global__`, which is why every entry
-// point below is a thin instantiating wrapper. Same pattern as the MSL twin.
-extern "C" __global__ void msm_accumulate_g1(const MsmEntry* entries,
-                                             const AffG1* bases,
-                                             const u32* counts,
-                                             const u32* cursor,
-                                             PtG1* buckets,
-                                             MsmParams p) {
-    u32 gid = blockIdx.x * blockDim.x + threadIdx.x;
-    msm_accumulate_impl<Fq>(entries, bases, counts, cursor, buckets, p, gid);
-}
-
-extern "C" __global__ void msm_accumulate_g2(const MsmEntry* entries,
-                                             const AffG2* bases,
-                                             const u32* counts,
-                                             const u32* cursor,
-                                             PtG2* buckets,
-                                             MsmParams p) {
-    u32 gid = blockIdx.x * blockDim.x + threadIdx.x;
-    msm_accumulate_impl<Fq2>(entries, bases, counts, cursor, buckets, p, gid);
-}
-
-// Stage 4, the load-balanced form. This is the kernel the backend actually uses.
+// Stage 4, the accumulation, in a load-balanced form.
 //
 // THE PROBLEM IT SOLVES, measured rather than assumed. One thread per bucket makes
 // per-thread work proportional to bucket occupancy, and occupancy is not uniform: a
@@ -674,9 +609,8 @@ __constant__ u32 MSM_NO_ROW = 0xffffffffu;
 //
 // A constant-work plan's buckets are packed projective points, whose identity is
 // (0 : 1 : 0), so every coordinate is written there.
-// THIS KERNEL IS MANDATORY HERE under constant work. A variable-work plan does not run it
-// unless `G16_CUDA_MSM_FULL_CLEAR` asks: its merges start every row the accumulation did
-// not write from the identity. On Metal it only matters for a reused buffer.
+// THIS KERNEL IS MANDATORY HERE under constant work. A variable-work plan does not run it:
+// its merges start every row the accumulation did not write from the identity. On Metal it only matters for a reused buffer.
 template <typename F>
 __device__ __forceinline__ void msm_clear_impl(Xyzz<F>* buckets, MsmParams p, u32 gid) {
     if (gid < p.n_windows * (p.n_buckets + p.dummy_rows)) {
@@ -690,6 +624,8 @@ __device__ __forceinline__ void msm_clear_impl(Xyzz<F>* buckets, MsmParams p, u3
     }
 }
 
+// A templated function cannot itself be `extern "C" __global__`, which is why every entry
+// point below is a thin instantiating wrapper. Same pattern as the MSL twin.
 extern "C" __global__ void msm_clear_g1(PtG1* buckets, MsmParams p) {
     u32 gid = blockIdx.x * blockDim.x + threadIdx.x;
     msm_clear_impl<Fq>(buckets, p, gid);
