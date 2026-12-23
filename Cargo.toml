@@ -26,7 +26,7 @@ exclude = ["bench/csp", "fuzz"]
 [workspace.package]
 version = "0.3.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 authors = ["Soham Zemse <soham@zemse.in>"]
 repository = "https://github.com/zemse/snarkrs"

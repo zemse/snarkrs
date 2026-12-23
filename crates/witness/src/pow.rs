@@ -84,21 +84,28 @@ pub(crate) fn trim_exponent(wasm: &[u8]) -> Option<Vec<u8>> {
                 if *encoding != Encoding::Module {
                     return None;
                 }
-                prev_end = range.end;
+                prev_end = usize::try_from(range.end).ok()?;
             }
             Payload::ImportSection(s) => {
-                for i in s.clone() {
-                    if matches!(i.ok()?.ty, TypeRef::Func(_)) {
+                for i in s.clone().into_imports() {
+                    if matches!(i.ok()?.ty, TypeRef::Func(_) | TypeRef::FuncExact(_)) {
                         imported += 1;
                     }
                 }
             }
-            Payload::CodeSectionStart { range, .. } => {
-                let mut r = BinaryReader::new(&wasm[range.clone()], range.start);
+            Payload::CodeSectionStart {
+                unchecked_range, ..
+            } => {
+                let range = usize_range(unchecked_range)?;
+                let mut r = BinaryReader::new(wasm.get(range.clone())?, range.start as u64);
                 r.read_var_u32().ok()?;
-                code = Some((prev_end, range.clone(), r.original_position()));
+                code = Some((
+                    prev_end,
+                    range,
+                    usize::try_from(r.original_position()).ok()?,
+                ));
             }
-            Payload::CodeSectionEntry(body) => bodies.push(body.range()),
+            Payload::CodeSectionEntry(body) => bodies.push(usize_range(&body.range())?),
             Payload::CustomSection(c) => {
                 if let KnownCustom::Name(n) = c.as_known() {
                     for sub in n {
@@ -114,7 +121,7 @@ pub(crate) fn trim_exponent(wasm: &[u8]) -> Option<Vec<u8>> {
             _ => {}
         }
         if let Some((_, range)) = payload.as_section() {
-            prev_end = range.end;
+            prev_end = usize::try_from(range.end).ok()?;
         }
     }
 
@@ -126,7 +133,8 @@ pub(crate) fn trim_exponent(wasm: &[u8]) -> Option<Vec<u8>> {
         0 => first,
         _ => bodies[exp - 1].end,
     };
-    if wasm[body.clone()] != EXP_BODY || EXP_CALLS.iter().any(|(n, i)| names.get(n) != Some(i)) {
+    if wasm.get(body.clone())? != EXP_BODY || EXP_CALLS.iter().any(|(n, i)| names.get(n) != Some(i))
+    {
         return None;
     }
 
@@ -140,6 +148,11 @@ pub(crate) fn trim_exponent(wasm: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&PROLOGUE);
     out.extend_from_slice(&wasm[body.start + AT..]);
     Some(out)
+}
+
+/// wasmparser's byte offsets, which are `u64`, as a range to index `wasm` with.
+fn usize_range(r: &std::ops::Range<u64>) -> Option<std::ops::Range<usize>> {
+    Some(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?)
 }
 
 fn leb128(out: &mut Vec<u8>, mut v: u32) {
@@ -254,9 +267,9 @@ mod tests {
             let payload = payload.unwrap();
             if let Some((_, range)) = payload.as_section() {
                 if !matches!(payload, Payload::CustomSection(_)) {
-                    stripped.extend_from_slice(&wasm[prev_end..range.end]);
+                    stripped.extend_from_slice(&wasm[prev_end..range.end as usize]);
                 }
-                prev_end = range.end;
+                prev_end = range.end as usize;
             }
         }
         assert!(stripped.len() < wasm.len());

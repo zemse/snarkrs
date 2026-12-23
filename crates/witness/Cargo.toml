@@ -29,13 +29,13 @@ thiserror.workspace = true
 # Scrubs the byte images of a witness. Already in the tree through snarkrs-formats.
 zeroize = "1.9"
 
-# 36 is a long-term-support line; 36.0.19 and up carry the fixes for RUSTSEC-2026-0379 and
-# RUSTSEC-2026-0380, Cranelift miscompiles a hostile module reaches. No default features:
-# Cranelift to compile the module, the runtime to run it, `std`, and rayon-backed parallel
-# compilation, which is what a 10 MB circuit wasm needs. No WASI, component model, cache,
-# profiling, async or GC: a circom module imports four host functions and nothing else, and
-# the sandbox gets nothing beyond them.
-wasmtime = { version = "36.0.25", optional = true, default-features = false, features = [
+# 52 needs rustc 1.98, the workspace's rust-version, and carries the fixes for
+# RUSTSEC-2026-0379 and RUSTSEC-2026-0380, Cranelift miscompiles a hostile module reaches.
+# No default features: Cranelift to compile the module, the runtime to run it, `std`, and
+# rayon-backed parallel compilation, which is what a 10 MB circuit wasm needs. No WASI,
+# component model, cache, profiling, async or GC: a circom module imports four host functions
+# and nothing else, and the sandbox gets nothing beyond them.
+wasmtime = { version = "52.0.1", optional = true, default-features = false, features = [
     "cranelift",
     "runtime",
     "std",
@@ -45,14 +45,14 @@ wasmtime = { version = "36.0.25", optional = true, default-features = false, fea
 # The compiled-module cache's key.
 sha2 = { workspace = true, optional = true }
 
-# The version wasmtime 36 parses with, so the tree keeps one copy. Only its parser: the
+# The version wasmtime 52 parses with, so the tree keeps one copy. Only its parser: the
 # load-time rewrite in src/pow.rs finds byte ranges and leaves validation to wasmtime.
-wasmparser = { version = "0.236.0", optional = true, default-features = false }
+wasmparser = { version = "0.264.0", optional = true, default-features = false }
 
 [dev-dependencies]
-# Hand-built modules for the sandbox's limits. The version wasmtime 36 builds with, so the
+# Hand-built modules for the sandbox's limits. The version wasmtime 52 builds with, so the
 # tree keeps one copy.
-wasm-encoder = "0.236.1"
+wasm-encoder = "0.264.0"
 
 # geteuid and O_NOFOLLOW, for the compiled-module cache's checks. Already in the tree at this
 # version; declared because this crate calls it.

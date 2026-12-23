@@ -1074,8 +1074,8 @@ mod tests {
     fn fake(f: Fake) -> Vec<u8> {
         use wasm_encoder::{
             CodeSection, ConstExpr, DataSection, EntityType, ExportKind, ExportSection, Function,
-            FunctionSection, ImportSection, Instruction as I, MemArg, MemorySection, MemoryType,
-            RefType, TableSection, TableType, TypeSection, ValType,
+            FunctionSection, ImportSection, Instruction as I, MemArg, MemArgTarget, MemorySection,
+            MemoryType, RefType, TableSection, TableType, TypeSection, ValType,
         };
         let i32s = |n: usize| vec![ValType::I32; n];
         let mut types = TypeSection::new();
@@ -1100,7 +1100,8 @@ mod tests {
             I::I32Load(MemArg {
                 offset: 0,
                 align: 2,
-                memory_index: 0,
+                target: MemArgTarget::Memory(0),
+                ordering: None,
             }),
         ];
         // (name, type, body), from function 2 on.
