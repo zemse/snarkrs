@@ -46,7 +46,8 @@ getrandom = "0.4.4"
 # `mul_assign` and `square_in_place` with a copy of that cfg, which then reads
 # `feature = "asm"` of ark-bn254. That crate has the feature since 0.6, forwarding to
 # ark-ff's, and nothing here turns it on. Checked: with `+adx,+bmi2`, an `Fq` product
-# compiles to mulx and no adcx; with `ark-bn254/asm` it is ark's adcx/adox kernel. The x86_64 release builds set `+adx,+bmi2` (`TARGET_RUSTFLAGS` in the
-# Makefile), which buys LLVM's mulx in the generic multiply and nothing more.
+# compiles to mulx and no adcx; with `ark-bn254/asm` it is ark's adcx/adox kernel. The
+# x86_64 release builds set `+adx,+bmi2` (`TARGET_RUSTFLAGS` in the Makefile), which buys
+# LLVM's mulx in the generic multiply and nothing more.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 ark-ff = { workspace = true, features = ["asm"] }

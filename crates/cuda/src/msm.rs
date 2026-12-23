@@ -1465,9 +1465,10 @@ pub(crate) fn scalar_prefix(scalars: &[Fr], work: Work) -> Option<Vec<u32>> {
 /// Built once per key in `prepare` and never per proof. The repack is not optional:
 /// arkworks' `G1Affine` is not `repr(C)` and holds Montgomery limbs, so a byte cast would
 /// rely on a layout it does not promise (under ark-ec 0.5 it was 72 bytes with an infinity
-/// flag, against the kernel's 64). [`PackedG1Affine::from_affine`] asks ark for the identity and maps it onto the
-/// all-zero encoding that `aff_is_inf` tests for; snarkjs zkeys really do contain points at
-/// infinity in the query vectors, so that is a live path and not a defensive one.
+/// flag, against the kernel's 64). [`PackedG1Affine::from_affine`] asks ark for the
+/// identity and maps it onto the all-zero encoding that `aff_is_inf` tests for; snarkjs
+/// zkeys really do contain points at infinity in the query vectors, so that is a live path
+/// and not a defensive one.
 pub struct G1Bases {
     buf: CudaSlice<u32>,
     len: usize,
