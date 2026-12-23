@@ -10,7 +10,7 @@
 //! witness holds - but it does decide whether the witness satisfies the R1CS at all, and
 //! a proof over a witness that does not is the one benchmark result that means nothing.
 
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, SeedableRng};
 use sha2::{Digest, Sha256};
 use sha3::Keccak256;
 
@@ -69,15 +69,16 @@ pub struct Signature {
 /// different witnesses.
 pub fn ecdsa() -> Signature {
     use k256::ecdsa::signature::hazmat::PrehashSigner;
+    use k256::elliptic_curve::Generate;
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xecd5a);
-    let key = k256::ecdsa::SigningKey::random(&mut rng);
-    let point = key.verifying_key().to_encoded_point(false);
+    let key = k256::ecdsa::SigningKey::generate_from_rng(&mut rng);
+    let point = key.verifying_key().to_sec1_point(false);
     let coordinate = |b: Option<&k256::FieldBytes>| b.expect("uncompressed point").to_vec();
 
     let (_, msghash) = sha256(128);
     let sig: k256::ecdsa::Signature = key.sign_prehash(&msghash).expect("a 32 byte prehash");
-    let sig = sig.normalize_s().unwrap_or(sig);
+    let sig = sig.normalize_s();
     let bytes = sig.to_bytes();
     let (r, s) = bytes.split_at(32);
 
@@ -156,22 +157,22 @@ mod tests {
     #[test]
     fn the_signature_verifies_under_its_own_key() {
         use k256::ecdsa::signature::hazmat::PrehashVerifier;
-        use k256::elliptic_curve::sec1::FromEncodedPoint;
+        use k256::elliptic_curve::sec1::FromSec1Point;
 
         let signature = ecdsa();
-        let point = k256::EncodedPoint::from_affine_coordinates(
-            k256::FieldBytes::from_slice(&signature.pubkey_x),
-            k256::FieldBytes::from_slice(&signature.pubkey_y),
+        let point = k256::Sec1Point::from_affine_coordinates(
+            &k256::FieldBytes::try_from(signature.pubkey_x.as_slice()).unwrap(),
+            &k256::FieldBytes::try_from(signature.pubkey_y.as_slice()).unwrap(),
             false,
         );
-        let q = k256::AffinePoint::from_encoded_point(&point).unwrap();
+        let q = k256::AffinePoint::from_sec1_point(&point).unwrap();
         let key = k256::ecdsa::VerifyingKey::from_affine(q).unwrap();
 
         let mut bytes = signature.r.clone();
         bytes.extend_from_slice(&signature.s);
         let sig = k256::ecdsa::Signature::from_slice(&bytes).unwrap();
         assert!(key.verify_prehash(&signature.msghash, &sig).is_ok());
-        assert_eq!(sig.to_bytes(), sig.normalize_s().unwrap_or(sig).to_bytes());
+        assert_eq!(sig.to_bytes(), sig.normalize_s().to_bytes());
     }
 
     /// 2^64 + 5 is `[5, 1, 0, 0]`, not `[0, 0, 1, 5]`: the bigint templates read the low

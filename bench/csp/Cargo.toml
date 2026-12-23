@@ -19,16 +19,17 @@ snarkrs-cuda  = { path = "../../crates/cuda", optional = true }
 
 witnesscalc-adapter = "0.1"
 
-# rand 0.8, not 0.9, and the pin is load bearing. The benchmark inputs are whatever
-# `StdRng::seed_from_u64(n)` produces, and 0.9 replaced StdRng's ChaCha12 stream plumbing,
-# so a bump here silently changes every message we hash.
-rand = "0.8"
-sha2 = "0.10"
-sha3 = "0.10"
+# The benchmark inputs are whatever `StdRng::seed_from_u64(n)` produces, as in the
+# upstream generator, which uses rand 0.8. 0.10's StdRng is the same ChaCha12 stream from
+# the same seed expansion: every message, every poseidon draw and the ECDSA key below come
+# out byte for byte as under 0.8, so a bump that changed that would change what we hash.
+rand = "0.10"
+sha2 = "0.11"
+sha3 = "0.12"
 
-# 0.13 speaks rand_core 0.6, which is the one rand 0.8 implements, so the seeded StdRng
-# goes straight into `SigningKey::random` and the benchmark signature stays reproducible.
-k256 = "0.13"
+# 0.14 speaks rand_core 0.10, the one rand 0.10 implements, so the seeded StdRng goes
+# straight into `SigningKey::random` and the benchmark signature stays reproducible.
+k256 = "0.14"
 
 ark-std = { version = "0.6", default-features = false, features = ["std", "getrandom"] }
 anyhow = "1"
