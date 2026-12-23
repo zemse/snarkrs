@@ -37,7 +37,7 @@ use snarkrs_ceremony::snarkjs_log::Logplease;
 use snarkrs_ceremony::spill::{RamPolicy, Spill};
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
 use snarkrs_ceremony::write::BinFileWriter;
-use snarkrs_ceremony::wtns_check::wtns_check_of;
+use snarkrs_ceremony::wtns_check::wtns_check;
 use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{
     bellman, challenge, phase1, prepare, setup, CeremonyCurve, CeremonyError, ContributionParams,
@@ -160,7 +160,7 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
     let pw = POWER.to_string();
 
     // new: no randomness at all, so the files are one file.
-    phase1::ptau_new_of::<C>(POWER, &f("new.ptau")).unwrap();
+    phase1::ptau_new::<C>(POWER, &f("new.ptau")).unwrap();
     sj(&["powersoftau", "new", "bls12381", &pw, p(&f("new.sj.ptau"))]);
     assert_same_file("powersoftau new", &f("new.ptau"), &f("new.sj.ptau"));
 
@@ -169,7 +169,7 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
         name: Some("snarkrs".into()),
         ..Default::default()
     };
-    phase1::contribute_with_of::<C>(
+    phase1::contribute_with_params::<C>(
         &f("new.ptau"),
         &f("c1.ptau"),
         params,
@@ -188,13 +188,11 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
         "-n=snarkjs",
         "-e=snarkjs entropy",
     ]);
-    let report =
-        phase1::verify_options_of::<C>(&f("c2.ptau"), &phase1::PtauVerifyOptions::default())
-            .unwrap();
+    let report = phase1::verify::<C>(&f("c2.ptau"), &phase1::PtauVerifyOptions::default()).unwrap();
     assert_eq!(report.contribution_hashes.len(), 2);
 
     // beacon: deterministic, so byte for byte.
-    phase1::contribute_source_of::<C>(
+    phase1::contribute::<C>(
         &f("c2.ptau"),
         &f("b3.ptau"),
         Some("beacon"),
@@ -218,7 +216,7 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
 
     // The challenge exchange: export both ways, one response from each side, each
     // imported by both.
-    challenge::export_challenge_of::<C>(&f("b3.ptau"), &f("challenge")).unwrap();
+    challenge::export_challenge::<C>(&f("b3.ptau"), &f("challenge")).unwrap();
     sj(&[
         "powersoftau",
         "export",
@@ -228,7 +226,7 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
     ]);
     assert_same_file("export challenge", &f("challenge"), &f("challenge.sj"));
 
-    challenge::challenge_contribute_source_of::<C>(
+    challenge::challenge_contribute::<C>(
         &f("challenge"),
         &f("response"),
         KeySource::Rng(rng_from_entropy_with(&os_bytes(), "challenge entropy")),
@@ -247,14 +245,8 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
     for (response, tag) in [("response", "ours"), ("response.sj", "snarkjs'")] {
         let ours = f(&format!("i4-{response}.ptau"));
         let theirs = f(&format!("i4-{response}.sj.ptau"));
-        challenge::import_response_of::<C>(
-            &f("b3.ptau"),
-            &f(response),
-            &ours,
-            Some("imported"),
-            true,
-        )
-        .unwrap();
+        challenge::import_response::<C>(&f("b3.ptau"), &f(response), &ours, Some("imported"), true)
+            .unwrap();
         sj(&[
             "powersoftau",
             "import",
@@ -271,14 +263,14 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
         );
     }
     sj(&["powersoftau", "verify", p(&f("i4-response.ptau"))]);
-    phase1::verify_options_of::<C>(
+    phase1::verify::<C>(
         &f("i4-response.sj.ptau"),
         &phase1::PtauVerifyOptions::default(),
     )
     .unwrap();
 
     // prepare, then the three commands that reshape a prepared file.
-    prepare::prepare_phase2_options_of::<C>(
+    prepare::prepare_phase2::<C>(
         &f("i4-response.ptau"),
         &f("prepared.ptau"),
         C::cpu_group_fft(),
@@ -298,8 +290,7 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
         &f("prepared.sj.ptau"),
     );
     let report =
-        phase1::verify_options_of::<C>(&f("prepared.ptau"), &phase1::PtauVerifyOptions::default())
-            .unwrap();
+        phase1::verify::<C>(&f("prepared.ptau"), &phase1::PtauVerifyOptions::default()).unwrap();
     assert!(report.prepared);
     sj(&["powersoftau", "verify", p(&f("prepared.ptau"))]);
 
@@ -362,7 +353,7 @@ fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
     let msm = C::cpu_msm();
 
     // setup: deterministic, byte for byte.
-    setup::setup_options_of::<C>(
+    setup::setup::<C>(
         &r1cs,
         ptau,
         &f("init.zkey"),
@@ -374,7 +365,7 @@ fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
     assert_same_file("groth16 setup", &f("init.zkey"), &f("init.sj.zkey"));
 
     // contribute here, verify there; contribute there, verify here.
-    contribute::contribute_source_of::<C>(
+    contribute::contribute::<C>(
         &f("init.zkey"),
         &f("z1.zkey"),
         Some("snarkrs"),
@@ -392,7 +383,7 @@ fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
         "-e=snarkjs zkey entropy",
     ]);
     for check in [Check::Exact, Check::Random] {
-        contribute::verify_options_of::<C>(
+        contribute::verify::<C>(
             contribute::ZkeyVerifyFrom::R1cs {
                 r1cs: &r1cs,
                 setup_msm: msm.as_ref(),
@@ -405,7 +396,7 @@ fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
             &contribute::ZkeyVerifyOptions::default(),
         )
         .unwrap();
-        contribute::verify_options_of::<C>(
+        contribute::verify::<C>(
             contribute::ZkeyVerifyFrom::Init(&f("init.zkey")),
             ptau,
             &f("z2.zkey"),
@@ -417,7 +408,7 @@ fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
     }
 
     // beacon: byte for byte.
-    contribute::contribute_source_of::<C>(
+    contribute::contribute::<C>(
         &f("z2.zkey"),
         &f("z3.zkey"),
         Some("beacon"),
@@ -440,7 +431,7 @@ fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
     assert_same_file("zkey beacon", &f("z3.zkey"), &f("z3.sj.zkey"));
 
     // bellman: export byte for byte, then a contribution from each side imported by both.
-    bellman::export_bellman_of::<C>(&f("z3.zkey"), &f("z3.mpc")).unwrap();
+    bellman::export_bellman::<C>(&f("z3.zkey"), &f("z3.mpc")).unwrap();
     sj(&[
         "zkey",
         "export",
@@ -449,7 +440,7 @@ fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
         p(&f("z3.sj.mpc")),
     ]);
     assert_same_file("zkey export bellman", &f("z3.mpc"), &f("z3.sj.mpc"));
-    bellman::bellman_contribute_source_of::<C>(
+    bellman::bellman_contribute::<C>(
         &f("z3.mpc"),
         &f("z4.mpc"),
         KeySource::Rng(rng_from_entropy_with(&os_bytes(), "bellman entropy")),
@@ -468,7 +459,7 @@ fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
     for (mpc, tag) in [("z4.mpc", "ours"), ("z4.sj.mpc", "snarkjs'")] {
         let ours = f(&format!("z5-{mpc}.zkey"));
         let theirs = f(&format!("z5-{mpc}.sj.zkey"));
-        bellman::import_bellman_of::<C>(&f("z3.zkey"), &f(mpc), &ours, Some("bellman")).unwrap();
+        bellman::import_bellman::<C>(&f("z3.zkey"), &f(mpc), &ours, Some("bellman")).unwrap();
         sj(&[
             "zkey",
             "import",
@@ -486,7 +477,7 @@ fn phase2_against_snarkjs(dir: &Path, circuit: &Path, ptau: &Path) {
     }
     let last = f("z5-z4.mpc.zkey");
     sj(&["zkey", "verify", p(&r1cs), p(ptau), p(&last)]);
-    contribute::verify_options_of::<C>(
+    contribute::verify::<C>(
         contribute::ZkeyVerifyFrom::R1cs {
             r1cs: &r1cs,
             setup_msm: msm.as_ref(),
@@ -559,12 +550,12 @@ fn local_ptau_18(test: &str) -> PathBuf {
     // Beside the file and named by process, so a test binary running at the same time
     // makes its own and the rename leaves one whole file either way.
     let f = |step: &str| dir.join(format!("bls12381_local_18.{step}-{}", std::process::id()));
-    phase1::ptau_new_of::<C>(18, &f("new")).unwrap();
+    phase1::ptau_new::<C>(18, &f("new")).unwrap();
     let params = ContributionParams {
         name: Some("bench".into()),
         ..Default::default()
     };
-    phase1::contribute_with_of::<C>(
+    phase1::contribute_with_params::<C>(
         &f("new"),
         &f("c1"),
         params,
@@ -572,7 +563,7 @@ fn local_ptau_18(test: &str) -> PathBuf {
         C::cpu_key_scale(),
     )
     .unwrap();
-    prepare::prepare_phase2_options_of::<C>(
+    prepare::prepare_phase2::<C>(
         &f("c1"),
         &f("prepared"),
         C::cpu_group_fft(),
@@ -660,7 +651,7 @@ fn r1cs_and_wtns_commands_match_snarkjs() {
         let wtns = c.join("circuit.wtns");
         let theirs = sj(&["wtns", "check", p(&path), p(&wtns)]);
         let mut log = Logplease::new(Vec::new());
-        assert!(wtns_check_of::<C, _>(&path, &wtns, &mut log).unwrap());
+        assert!(wtns_check::<C, _>(&path, &wtns, &mut log).unwrap());
         assert_same(&format!("{name} wtns check"), &log.out, &theirs);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -678,7 +669,7 @@ fn files_name_their_curve_and_bn254_refuses_them() {
     let r1cs = tiny.join("circuit.r1cs");
     let dir = scratch("names");
     let ptau = dir.join("new.ptau");
-    phase1::ptau_new_of::<C>(4, &ptau).unwrap();
+    phase1::ptau_new::<C>(4, &ptau).unwrap();
 
     assert_eq!(
         snarkrs_formats::probe::ptau_curve(&ptau).unwrap(),
@@ -715,10 +706,7 @@ fn files_name_their_curve_and_bn254_refuses_them() {
             .err()
             .unwrap(),
     );
-    wrong(
-        phase1::verify_options_of::<Bn254>(&ptau, &phase1::PtauVerifyOptions::default())
-            .unwrap_err(),
-    );
+    wrong(phase1::verify::<Bn254>(&ptau, &phase1::PtauVerifyOptions::default()).unwrap_err());
     let sol = snarkrs_ceremony::solidity::solidity_verifier(&zkey).unwrap();
     assert!(sol.contains("PAIRING_CHECK"), "{sol}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -816,7 +804,7 @@ fn exact_power_setup_matches_snarkjs() {
         ("init.zkey", Spill::off()),
         ("init.spill.zkey", spilled.clone()),
     ] {
-        setup::setup_options_of::<C>(
+        setup::setup::<C>(
             &r1cs,
             &ptau,
             &f(name),
@@ -835,7 +823,7 @@ fn exact_power_setup_matches_snarkjs() {
     }
     // A contribution on each side, since a key with none is refused here; csHash, which
     // carries the overrun, is what both verifiers recompute from the r1cs and the ptau.
-    contribute::contribute_source_of::<C>(
+    contribute::contribute::<C>(
         &f("init.zkey"),
         &f("z1.zkey"),
         Some("snarkrs"),
@@ -854,7 +842,7 @@ fn exact_power_setup_matches_snarkjs() {
     ]);
     for spill in [Spill::off(), spilled] {
         for check in [Check::Exact, Check::Random] {
-            contribute::verify_options_of::<C>(
+            contribute::verify::<C>(
                 contribute::ZkeyVerifyFrom::R1cs {
                     r1cs: &r1cs,
                     setup_msm: msm,
@@ -911,7 +899,7 @@ fn zkey_verify_refuses_an_l_or_h_point_outside_the_subgroup() {
     let r1cs = circuit.join("circuit.r1cs");
     let msm = C::cpu_msm();
     let msm = msm.as_ref();
-    setup::setup_options_of::<C>(
+    setup::setup::<C>(
         &r1cs,
         &ptau,
         &f("init.zkey"),
@@ -919,7 +907,7 @@ fn zkey_verify_refuses_an_l_or_h_point_outside_the_subgroup() {
         &setup::SetupOptions::default(),
     )
     .unwrap();
-    contribute::contribute_source_of::<C>(
+    contribute::contribute::<C>(
         &f("init.zkey"),
         &f("z1.zkey"),
         Some("snarkrs"),
@@ -927,7 +915,7 @@ fn zkey_verify_refuses_an_l_or_h_point_outside_the_subgroup() {
         C::cpu_key_scale(),
     )
     .unwrap();
-    contribute::contribute_source_of::<C>(
+    contribute::contribute::<C>(
         &f("z1.zkey"),
         &f("final.zkey"),
         Some("beacon"),
@@ -943,7 +931,7 @@ fn zkey_verify_refuses_an_l_or_h_point_outside_the_subgroup() {
         for check in [Check::Exact, Check::Random] {
             out.push((
                 format!("init, {}", check.name()),
-                contribute::verify_options_of::<C>(
+                contribute::verify::<C>(
                     contribute::ZkeyVerifyFrom::Init(&f("init.zkey")),
                     &ptau,
                     key,
@@ -954,7 +942,7 @@ fn zkey_verify_refuses_an_l_or_h_point_outside_the_subgroup() {
             ));
             out.push((
                 format!("r1cs, {}", check.name()),
-                contribute::verify_options_of::<C>(
+                contribute::verify::<C>(
                     contribute::ZkeyVerifyFrom::R1cs {
                         r1cs: &r1cs,
                         setup_msm: msm,

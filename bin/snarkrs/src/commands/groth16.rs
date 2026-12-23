@@ -246,7 +246,7 @@ fn groth16_setup<C: CliCeremony>(
     options: &setup::SetupOptions,
 ) -> Result<u8> {
     let msm = C::msm(backend.backend)?;
-    let report = match setup::setup_options_of::<C>(r1cs, ptau, out, msm.as_ref(), options) {
+    let report = match setup::setup::<C>(r1cs, ptau, out, msm.as_ref(), options) {
         Err(CeremonyError::CustomGates(r1cs)) => anyhow::bail!(
             "{} has custom gates (r1cs sections 4 and 5), which a Groth16 key cannot hold, and \
              --strict refuses it: every relation they hold would be left unconstrained",

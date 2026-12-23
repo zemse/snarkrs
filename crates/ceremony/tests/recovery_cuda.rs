@@ -79,9 +79,9 @@ fn cuda(min_block: Option<usize>) -> Option<CudaGroupFft> {
 /// is what gives every section points other than the generator.
 fn beaconed_input(dir: &Path, power: u32) -> PathBuf {
     let raw = dir.join("raw.ptau");
-    phase1::ptau_new(power, &raw).unwrap();
+    phase1::ptau_new::<Bn254>(power, &raw).unwrap();
     let input = dir.join("beacon.ptau");
-    phase1::contribute_source_of::<Bn254>(
+    phase1::contribute::<Bn254>(
         &raw,
         &input,
         None,
@@ -105,7 +105,7 @@ fn injected_cuda_wrong_stores_match_cpu_or_preserve_destination() {
     let dir = tmp_dir("injected");
     let input = beaconed_input(&dir, power);
     let cpu = dir.join("cpu.ptau");
-    prepare::prepare_phase2_options_of::<Bn254>(
+    prepare::prepare_phase2::<Bn254>(
         &input,
         &cpu,
         &CpuGroupFft,
@@ -118,12 +118,7 @@ fn injected_cuda_wrong_stores_match_cpu_or_preserve_destination() {
     let out = dir.join("out.ptau");
     let run = || {
         std::fs::write(&out, SENTINEL).unwrap();
-        prepare::prepare_phase2_options_of::<Bn254>(
-            &input,
-            &out,
-            &fft,
-            &prepare::PrepareOptions::default(),
-        )
+        prepare::prepare_phase2::<Bn254>(&input, &out, &fft, &prepare::PrepareOptions::default())
     };
 
     inject::arm(None);
@@ -216,13 +211,8 @@ fn time_cuda_prepare() {
     for round in 0..rounds {
         let _ = std::fs::remove_file(&out);
         let t = Instant::now();
-        prepare::prepare_phase2_options_of::<Bn254>(
-            &input,
-            &out,
-            &fft,
-            &prepare::PrepareOptions::default(),
-        )
-        .unwrap();
+        prepare::prepare_phase2::<Bn254>(&input, &out, &fft, &prepare::PrepareOptions::default())
+            .unwrap();
         eprintln!(
             "timing power {power} round {round}: prepare phase2: {:.3} s",
             t.elapsed().as_secs_f64()

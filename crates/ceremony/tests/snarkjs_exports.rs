@@ -341,7 +341,7 @@ fn wtns_check_matches_snarkjs() {
             ]));
             assert_eq!(o.status.success(), want, "{name}: snarkjs said {o:?}");
             let mut log = Logplease::new(Vec::new());
-            let got = wtns_check(&r1cs, &wtns, &mut log).unwrap();
+            let got = wtns_check::<Bn254, _>(&r1cs, &wtns, &mut log).unwrap();
             assert_eq!(got, want, "{} {name}", dir.display());
             assert_same(
                 &format!("{} {name} wtns check", dir.display()),
@@ -380,7 +380,7 @@ fn wtns_check_refuses_another_curve_like_snarkjs() {
     ]));
     assert!(!o.status.success());
     let mut log = Logplease::new(Vec::new());
-    let err = wtns_check(&r1cs, &wtns, &mut log).unwrap_err();
+    let err = wtns_check::<Bn254, _>(&r1cs, &wtns, &mut log).unwrap_err();
     assert!(matches!(err, CeremonyError::WitnessCurveMismatch), "{err}");
     let theirs = String::from_utf8_lossy(&o.stdout);
     let ours = String::from_utf8(log.out).unwrap();

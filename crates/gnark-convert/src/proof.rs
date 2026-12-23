@@ -128,12 +128,12 @@ pub fn gnark_vk_from_snarkjs<C: GnarkCurve>(
 /// gnark's verifying key as snarkjs' `verification_key.json`, byte for byte what `snarkjs
 /// zkey export verificationkey` writes for a zkey holding the same key.
 pub fn snarkjs_vk(vk: &snarkrs_gnark::GnarkVerifyingKey) -> String {
-    snarkrs_ceremony::vkey::verification_key_text(&vk.to_verifying_key())
+    snarkrs_ceremony::vkey::verification_key_text::<Bn254>(&vk.to_verifying_key())
 }
 
 /// [`snarkjs_vk`] on any curve, `curve` named as snarkjs names it.
 pub fn snarkjs_vk_of<C: GnarkCurve>(vk: &GnarkVerifyingKeyOf<C>) -> String {
-    snarkrs_ceremony::vkey::verification_key_text_of(&vk.to_verifying_key())
+    snarkrs_ceremony::vkey::verification_key_text(&vk.to_verifying_key())
 }
 
 /// Public inputs as gnark's `witness.MarshalBinary` writes a public witness: `u32` BE

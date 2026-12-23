@@ -57,9 +57,9 @@ use snarkrs_formats::binfile::r_inv_of;
 use snarkrs_formats::json_out::JsonWriter;
 
 use crate::ptau::{
-    contribution_prefix_bytes, expected_section_bytes_of, Ptau, PTAU_MAGIC, S_ALPHA_TAU_G1,
-    S_BETA_G2, S_BETA_TAU_G1, S_CONTRIBUTIONS, S_HEADER, S_LAGRANGE_ALPHA_TAU_G1,
-    S_LAGRANGE_BETA_TAU_G1, S_LAGRANGE_TAU_G1, S_LAGRANGE_TAU_G2, S_TAU_G1, S_TAU_G2,
+    contribution_prefix_bytes, expected_section_bytes, Ptau, PTAU_MAGIC, S_ALPHA_TAU_G1, S_BETA_G2,
+    S_BETA_TAU_G1, S_CONTRIBUTIONS, S_HEADER, S_LAGRANGE_ALPHA_TAU_G1, S_LAGRANGE_BETA_TAU_G1,
+    S_LAGRANGE_TAU_G1, S_LAGRANGE_TAU_G2, S_TAU_G1, S_TAU_G2,
 };
 use crate::snarkjs_log::SnarkjsLog;
 use crate::transcript::{ptau_pubkey_bytes, PARTIAL_HASH_BYTES};
@@ -357,7 +357,7 @@ fn truncate_one<C: CeremonyCurve>(
         let body = ptau.section(id)?;
         // Section 7 goes whole; every other section's prefix is exactly the full size
         // of that section at power `p` (`powersoftau_truncate.js:48-57`).
-        let len = match expected_section_bytes_of::<C>(id, p) {
+        let len = match expected_section_bytes::<C>(id, p) {
             Some(len) => len as usize,
             None => body.len(),
         };

@@ -120,8 +120,8 @@ fn assert_same_bytes(what: &str, ours: &Path, theirs: &Path) {
 fn fixtures(dir: &Path) -> (PathBuf, PathBuf) {
     let p0 = dir.join("p0.ptau");
     let p1 = dir.join("p1.ptau");
-    phase1::ptau_new(POWER, &p0).unwrap();
-    phase1::contribute_with_of::<Bn254>(
+    phase1::ptau_new::<Bn254>(POWER, &p0).unwrap();
+    phase1::contribute_with_params::<Bn254>(
         &p0,
         &p1,
         ContributionParams {
@@ -137,8 +137,7 @@ fn fixtures(dir: &Path) -> (PathBuf, PathBuf) {
 
 /// Both implementations' `powersoftau verify` accept `ptau`, and snarkjs names `names`.
 fn assert_verifies(bin: &str, ptau: &Path, names: &[&str]) {
-    let report =
-        phase1::verify_options_of::<Bn254>(ptau, &phase1::PtauVerifyOptions::default()).unwrap();
+    let report = phase1::verify::<Bn254>(ptau, &phase1::PtauVerifyOptions::default()).unwrap();
     assert_eq!(
         report.contribution_hashes.len(),
         names.len(),
@@ -162,7 +161,7 @@ fn export_challenge_is_byte_identical_to_snarkjs() {
     for (what, ptau) in [("fresh", &p0), ("contributed", &p1)] {
         let ours = dir.join(format!("{what}.ours.challenge"));
         let theirs = dir.join(format!("{what}.snarkjs.challenge"));
-        let got = challenge::export_challenge(ptau, &ours).unwrap();
+        let got = challenge::export_challenge::<Bn254>(ptau, &ours).unwrap();
         snarkjs(
             &bin,
             &["powersoftau", "export", "challenge", s(ptau), s(&theirs)],
@@ -186,9 +185,9 @@ fn contribute_and_import_are_byte_identical_to_snarkjs() {
     let (_, p1) = fixtures(&dir);
 
     let c1 = dir.join("c1.challenge");
-    challenge::export_challenge(&p1, &c1).unwrap();
+    challenge::export_challenge::<Bn254>(&p1, &c1).unwrap();
     let r1 = dir.join("r1.ours.response");
-    let resp = challenge::challenge_contribute_source_of::<Bn254>(
+    let resp = challenge::challenge_contribute::<Bn254>(
         &c1,
         &r1,
         KeySource::Rng(rng_from_entropy_with(&os_bytes(7), "pinned entropy")),
@@ -233,7 +232,7 @@ await curve.terminate();
     // With points, and named.
     let ours = dir.join("p2.ours.ptau");
     let theirs = dir.join("p2.snarkjs.ptau");
-    let rep = challenge::import_response(&p1, &r1, &ours, Some("second"), true).unwrap();
+    let rep = challenge::import_response::<Bn254>(&p1, &r1, &ours, Some("second"), true).unwrap();
     assert_eq!(rep.response_hash, resp.response_hash);
     snarkjs(
         &bin,
@@ -253,7 +252,7 @@ await curve.terminate();
     // `-nopoints`, unnamed.
     let np_ours = dir.join("p2np.ours.ptau");
     let np_theirs = dir.join("p2np.snarkjs.ptau");
-    let rep = challenge::import_response(&p1, &r1, &np_ours, None, false).unwrap();
+    let rep = challenge::import_response::<Bn254>(&p1, &r1, &np_ours, None, false).unwrap();
     assert_eq!(rep.next_challenge, NO_HASH);
     snarkjs(
         &bin,
@@ -271,9 +270,9 @@ await curve.terminate();
 
     // The next round comes from the full file and is imported onto the `-nopoints` one.
     let c2 = dir.join("c2.challenge");
-    challenge::export_challenge(&ours, &c2).unwrap();
+    challenge::export_challenge::<Bn254>(&ours, &c2).unwrap();
     let r2 = dir.join("r2.response");
-    challenge::challenge_contribute_source_of::<Bn254>(
+    challenge::challenge_contribute::<Bn254>(
         &c2,
         &r2,
         KeySource::Rng(rng_from_entropy_with(&os_bytes(9), "round two")),
@@ -282,7 +281,7 @@ await curve.terminate();
     .unwrap();
     let np3_ours = dir.join("p3np.ours.ptau");
     let np3_theirs = dir.join("p3np.snarkjs.ptau");
-    challenge::import_response(&np_ours, &r2, &np3_ours, Some("third"), false).unwrap();
+    challenge::import_response::<Bn254>(&np_ours, &r2, &np3_ours, Some("third"), false).unwrap();
     snarkjs(
         &bin,
         &[
@@ -309,7 +308,7 @@ fn responses_cross_import_between_snarkjs_and_ours() {
     let dir = tmp_dir("cross");
     let (p0, _) = fixtures(&dir);
     let c0 = dir.join("c0.challenge");
-    challenge::export_challenge(&p0, &c0).unwrap();
+    challenge::export_challenge::<Bn254>(&p0, &c0).unwrap();
 
     // snarkjs responds, we import.
     let r_theirs = dir.join("theirs.response");
@@ -326,12 +325,13 @@ fn responses_cross_import_between_snarkjs_and_ours() {
         ],
     );
     let p_ours = dir.join("imported_by_us.ptau");
-    challenge::import_response(&p0, &r_theirs, &p_ours, Some("from snarkjs"), true).unwrap();
+    challenge::import_response::<Bn254>(&p0, &r_theirs, &p_ours, Some("from snarkjs"), true)
+        .unwrap();
     assert_verifies(&bin, &p_ours, &["from snarkjs"]);
 
     // We respond, snarkjs imports.
     let r_ours = dir.join("ours.response");
-    challenge::challenge_contribute_source_of::<Bn254>(
+    challenge::challenge_contribute::<Bn254>(
         &c0,
         &r_ours,
         KeySource::Entropy("our entropy"),
@@ -355,8 +355,8 @@ fn responses_cross_import_between_snarkjs_and_ours() {
 
     // A response to an older challenge is refused.
     let p1 = dir.join("p1.ptau");
-    let err =
-        challenge::import_response(&p1, &r_ours, &dir.join("x.ptau"), None, true).unwrap_err();
+    let err = challenge::import_response::<Bn254>(&p1, &r_ours, &dir.join("x.ptau"), None, true)
+        .unwrap_err();
     assert!(
         err.to_string().contains("not based on the previous hash"),
         "{err}"

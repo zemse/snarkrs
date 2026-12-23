@@ -147,7 +147,7 @@ fn ptau_new_reproduces_snarkjs_byte_for_byte() {
     let dir = tmp_dir("new");
     for (power, file_digest, challenge) in cases {
         let out = dir.join(format!("new_{power}.ptau"));
-        let got = phase1::ptau_new(power, &out).unwrap();
+        let got = phase1::ptau_new::<Bn254>(power, &out).unwrap();
         assert_eq!(
             hex(&got),
             challenge.replace(' ', ""),
@@ -171,7 +171,7 @@ fn ptau_new_reproduces_snarkjs_byte_for_byte() {
 fn a_fresh_file_reports_the_first_challenge_as_its_last() {
     let dir = tmp_dir("first-challenge");
     let out = dir.join("new_8.ptau");
-    let challenge = phase1::ptau_new(8, &out).unwrap();
+    let challenge = phase1::ptau_new::<Bn254>(8, &out).unwrap();
     let ptau = Ptau::<Bn254>::open(&out).unwrap();
     assert_eq!(ptau.last_challenge().unwrap(), challenge);
     assert!(ptau.contributions().unwrap().is_empty());
@@ -186,7 +186,7 @@ fn ptau_new_rejects_a_power_snarkjs_would_reject() {
         let out = dir.join(format!("bad_{power}.ptau"));
         assert!(
             matches!(
-                phase1::ptau_new(power, &out),
+                phase1::ptau_new::<Bn254>(power, &out),
                 Err(CeremonyError::BadParams(_))
             ),
             "power {power} should be refused"
@@ -226,8 +226,8 @@ fn beacon_on_a_fresh_file_reproduces_snarkjs() {
     for (power, oracle) in cases {
         let fresh = dir.join(format!("new_{power}.ptau"));
         let out = dir.join(format!("beacon_{power}.ptau"));
-        phase1::ptau_new(power, &fresh).unwrap();
-        let report = phase1::contribute_source_of::<Bn254>(
+        phase1::ptau_new::<Bn254>(power, &fresh).unwrap();
+        let report = phase1::contribute::<Bn254>(
             &fresh,
             &out,
             Some("final beacon"),
@@ -276,12 +276,12 @@ fn contribute_with_pinned_entropy_reproduces_snarkjs() {
     for (power, oracle) in cases {
         let fresh = dir.join(format!("new_{power}.ptau"));
         let out = dir.join(format!("contrib_{power}.ptau"));
-        phase1::ptau_new(power, &fresh).unwrap();
+        phase1::ptau_new::<Bn254>(power, &fresh).unwrap();
         let params = ContributionParams {
             name: Some("phase1 test".into()),
             ..Default::default()
         };
-        let report = phase1::contribute_with_of::<Bn254>(
+        let report = phase1::contribute_with_params::<Bn254>(
             &fresh,
             &out,
             params,
@@ -310,13 +310,13 @@ fn a_contribution_then_a_beacon_reproduces_snarkjs() {
     let fresh = dir.join("new_8.ptau");
     let first = dir.join("c_8.ptau");
     let second = dir.join("cb_8.ptau");
-    phase1::ptau_new(8, &fresh).unwrap();
+    phase1::ptau_new::<Bn254>(8, &fresh).unwrap();
 
     let params = ContributionParams {
         name: Some("phase1 test".into()),
         ..Default::default()
     };
-    phase1::contribute_with_of::<Bn254>(
+    phase1::contribute_with_params::<Bn254>(
         &fresh,
         &first,
         params,
@@ -327,7 +327,7 @@ fn a_contribution_then_a_beacon_reproduces_snarkjs() {
 
     // snarkjs was called with `null` for the name here, so the beacon record's params are
     // just the two beacon fields and there is no type-1 entry.
-    let report = phase1::contribute_source_of::<Bn254>(
+    let report = phase1::contribute::<Bn254>(
         &first,
         &second,
         None,
@@ -382,8 +382,8 @@ fn the_record_holds_the_points_the_verifier_looks_for() {
     let dir = tmp_dir("record-points");
     let fresh = dir.join("new_8.ptau");
     let out = dir.join("beacon_8.ptau");
-    phase1::ptau_new(8, &fresh).unwrap();
-    phase1::contribute_source_of::<Bn254>(
+    phase1::ptau_new::<Bn254>(8, &fresh).unwrap();
+    phase1::contribute::<Bn254>(
         &fresh,
         &out,
         None,
@@ -428,8 +428,8 @@ fn the_same_entropy_twice_reuses_the_key_but_still_moves_the_accumulator() {
     let fresh = dir.join("new_8.ptau");
     let one = dir.join("one.ptau");
     let two = dir.join("two.ptau");
-    phase1::ptau_new(8, &fresh).unwrap();
-    let a = phase1::contribute_source_of::<Bn254>(
+    phase1::ptau_new::<Bn254>(8, &fresh).unwrap();
+    let a = phase1::contribute::<Bn254>(
         &fresh,
         &one,
         None,
@@ -437,7 +437,7 @@ fn the_same_entropy_twice_reuses_the_key_but_still_moves_the_accumulator() {
         &CpuKeyScale,
     )
     .unwrap();
-    let b = phase1::contribute_source_of::<Bn254>(
+    let b = phase1::contribute::<Bn254>(
         &one,
         &two,
         None,
@@ -474,7 +474,7 @@ fn multi_chunk_sections_reproduce_snarkjs() {
     let first = dir.join("c_14.ptau");
     let second = dir.join("cb_14.ptau");
 
-    phase1::ptau_new(14, &fresh).unwrap();
+    phase1::ptau_new::<Bn254>(14, &fresh).unwrap();
     assert_eq!(
         digest_of(&fresh),
         "6dcf0303754e8c8a2b8fbd40f808d0308db1f52c29447caa16e08488f0b8d84e"
@@ -484,7 +484,7 @@ fn multi_chunk_sections_reproduce_snarkjs() {
         name: Some("phase1 test".into()),
         ..Default::default()
     };
-    let report = phase1::contribute_with_of::<Bn254>(
+    let report = phase1::contribute_with_params::<Bn254>(
         &fresh,
         &first,
         params,
@@ -503,7 +503,7 @@ fn multi_chunk_sections_reproduce_snarkjs() {
         },
     );
 
-    let report = phase1::contribute_source_of::<Bn254>(
+    let report = phase1::contribute::<Bn254>(
         &first,
         &second,
         None,
@@ -537,8 +537,8 @@ fn a_chain(dir: &Path) -> PathBuf {
     let fresh = dir.join("new_8.ptau");
     let first = dir.join("c_8.ptau");
     let second = dir.join("cb_8.ptau");
-    phase1::ptau_new(8, &fresh).unwrap();
-    phase1::contribute_with_of::<Bn254>(
+    phase1::ptau_new::<Bn254>(8, &fresh).unwrap();
+    phase1::contribute_with_params::<Bn254>(
         &fresh,
         &first,
         ContributionParams {
@@ -549,7 +549,7 @@ fn a_chain(dir: &Path) -> PathBuf {
         &CpuKeyScale,
     )
     .unwrap();
-    phase1::contribute_source_of::<Bn254>(
+    phase1::contribute::<Bn254>(
         &first,
         &second,
         None,
@@ -567,8 +567,7 @@ fn a_chain(dir: &Path) -> PathBuf {
 fn verify_accepts_a_chain_we_built() {
     let dir = tmp_dir("verify-ok");
     let chain = a_chain(&dir);
-    let report =
-        phase1::verify_options_of::<Bn254>(&chain, &phase1::PtauVerifyOptions::default()).unwrap();
+    let report = phase1::verify::<Bn254>(&chain, &phase1::PtauVerifyOptions::default()).unwrap();
     assert_eq!(report.power, 8);
     assert_eq!(report.ceremony_power, 8);
     assert!(!report.prepared);
@@ -586,9 +585,9 @@ fn verify_accepts_a_chain_we_built() {
 fn verify_refuses_a_file_with_no_contribution() {
     let dir = tmp_dir("verify-empty");
     let fresh = dir.join("new_8.ptau");
-    phase1::ptau_new(8, &fresh).unwrap();
+    phase1::ptau_new::<Bn254>(8, &fresh).unwrap();
     assert!(matches!(
-        phase1::verify_options_of::<Bn254>(&fresh, &phase1::PtauVerifyOptions::default()),
+        phase1::verify::<Bn254>(&fresh, &phase1::PtauVerifyOptions::default()),
         Err(CeremonyError::Verification(_))
     ));
 }
@@ -612,8 +611,7 @@ fn verify_catches_a_replaced_point_in_the_powers() {
     // its 44 bytes, and its own 12-byte entry: element 5 is 5 * 64 bytes into that.
     let at = 12 + 12 + 44 + 12 + 5 * 64;
     let broken = tampered(&chain, &dir.join("broken.ptau"), at, &[0u8; 64]);
-    let err = phase1::verify_options_of::<Bn254>(&broken, &phase1::PtauVerifyOptions::default())
-        .unwrap_err();
+    let err = phase1::verify::<Bn254>(&broken, &phase1::PtauVerifyOptions::default()).unwrap_err();
     assert!(
         matches!(&err, CeremonyError::Verification(m) if m.contains("tauG1")),
         "expected a tauG1 powers failure, got {err}"
@@ -658,8 +656,7 @@ fn verify_catches_a_rewritten_contribution_record() {
     // Swap the beacon's `tauG1` for the earlier contribution's, which is a real point from
     // the same ceremony rather than random bytes.
     let broken = tampered(&chain, &dir.join("record.ptau"), second, &first_tau_g1);
-    let err = phase1::verify_options_of::<Bn254>(&broken, &phase1::PtauVerifyOptions::default())
-        .unwrap_err();
+    let err = phase1::verify::<Bn254>(&broken, &phase1::PtauVerifyOptions::default()).unwrap_err();
     assert!(
         matches!(&err, CeremonyError::Verification(_)),
         "expected a verification failure, got {err}"
@@ -703,8 +700,7 @@ fn verify_catches_an_altered_beacon_parameter() {
             .position(|w| w == hash)
             .expect("beacon hash not in the record's params");
     let broken = tampered(&chain, &dir.join("beacon.ptau"), at, &[hash[0] ^ 1]);
-    let err = phase1::verify_options_of::<Bn254>(&broken, &phase1::PtauVerifyOptions::default())
-        .unwrap_err();
+    let err = phase1::verify::<Bn254>(&broken, &phase1::PtauVerifyOptions::default()).unwrap_err();
     assert!(
         matches!(&err, CeremonyError::Verification(m) if m.contains("BEACON key") && m.contains("#2")),
         "expected a beacon key failure on record 2, got {err}"
@@ -722,8 +718,7 @@ fn verify_catches_a_corrupted_contribution_key() {
     let [first, _] = records(&data);
     let alpha_g1_s = &data[first + PUBKEY_AT + 128..first + PUBKEY_AT + 192];
     let broken = tampered(&chain, &dir.join("key.ptau"), first + PUBKEY_AT, alpha_g1_s);
-    let err = phase1::verify_options_of::<Bn254>(&broken, &phase1::PtauVerifyOptions::default())
-        .unwrap_err();
+    let err = phase1::verify::<Bn254>(&broken, &phase1::PtauVerifyOptions::default()).unwrap_err();
     assert!(
         matches!(&err, CeremonyError::Verification(m) if m == "INVALID key (tau) in contribution #1"),
         "expected an invalid tau key on record 1, got {err}"
@@ -751,8 +746,7 @@ fn verify_reports_the_failure_snarkjs_reaches_first() {
         12 + 12 + 44 + 12 + 5 * 64,
         &[0u8; 64],
     );
-    let err = phase1::verify_options_of::<Bn254>(&point, &phase1::PtauVerifyOptions::default())
-        .unwrap_err();
+    let err = phase1::verify::<Bn254>(&point, &phase1::PtauVerifyOptions::default()).unwrap_err();
     assert!(
         matches!(&err, CeremonyError::Verification(m) if m.contains("tauG1")),
         "expected the tauG1 powers failure ahead of record 1's key, got {err}"
@@ -766,8 +760,7 @@ fn verify_reports_the_failure_snarkjs_reaches_first() {
             .position(|w| w == hash)
             .unwrap();
     let all = tampered(&point, &dir.join("all.ptau"), at, &[hash[0] ^ 1]);
-    let err = phase1::verify_options_of::<Bn254>(&all, &phase1::PtauVerifyOptions::default())
-        .unwrap_err();
+    let err = phase1::verify::<Bn254>(&all, &phase1::PtauVerifyOptions::default()).unwrap_err();
     assert!(
         matches!(&err, CeremonyError::Verification(m) if m.contains("BEACON key")),
         "expected the beacon failure ahead of the powers, got {err}"
@@ -789,8 +782,7 @@ fn verify_checks_the_lagrange_sections_of_a_prepared_file() {
         ));
         return;
     }
-    let report =
-        phase1::verify_options_of::<Bn254>(&local, &phase1::PtauVerifyOptions::default()).unwrap();
+    let report = phase1::verify::<Bn254>(&local, &phase1::PtauVerifyOptions::default()).unwrap();
     assert_eq!(report.power, 13);
     assert!(report.prepared);
     assert!(report.next_challenge_checked);
@@ -816,7 +808,7 @@ fn a_truncated_ceremony_refuses_both_commands() {
     let dir = tmp_dir("truncated");
     let out = dir.join("nope.ptau");
     assert!(matches!(
-        phase1::contribute_source_of::<Bn254>(
+        phase1::contribute::<Bn254>(
             &ppot,
             &out,
             None,
@@ -832,7 +824,7 @@ fn a_truncated_ceremony_refuses_both_commands() {
         })
     ));
     assert!(matches!(
-        phase1::contribute_source_of::<Bn254>(
+        phase1::contribute::<Bn254>(
             &ppot,
             &out,
             None,
@@ -882,7 +874,7 @@ fn the_beacon_entry_point_rechecks_its_own_bounds() {
     let dir = tmp_dir("beacon-bounds");
     let fresh = dir.join("new_8.ptau");
     let out = dir.join("nope.ptau");
-    phase1::ptau_new(8, &fresh).unwrap();
+    phase1::ptau_new::<Bn254>(8, &fresh).unwrap();
     for (hash, exp) in [
         (vec![], 10u8),
         (vec![1u8; 256], 10),
@@ -891,7 +883,7 @@ fn the_beacon_entry_point_rechecks_its_own_bounds() {
     ] {
         assert!(
             matches!(
-                phase1::contribute_source_of::<Bn254>(
+                phase1::contribute::<Bn254>(
                     &fresh,
                     &out,
                     None,
@@ -919,13 +911,13 @@ fn a_long_name_is_truncated_the_way_snarkjs_truncates_it() {
     let dir = tmp_dir("long-name");
     let fresh = dir.join("new_8.ptau");
     let out = dir.join("named.ptau");
-    phase1::ptau_new(8, &fresh).unwrap();
+    phase1::ptau_new::<Bn254>(8, &fresh).unwrap();
     let name: String = std::iter::repeat_n('\u{1F600}', 64).collect();
     let params = ContributionParams {
         name: Some(name),
         ..Default::default()
     };
-    phase1::contribute_with_of::<Bn254>(
+    phase1::contribute_with_params::<Bn254>(
         &fresh,
         &out,
         params,
@@ -958,7 +950,9 @@ fn the_first_challenge_starts_from_the_blank_hash() {
          d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
     );
     // Distinct per power, so a file cannot be replayed at a different size.
-    let hashes: Vec<Digest> = (8..=12).map(phase1::first_challenge_hash).collect();
+    let hashes: Vec<Digest> = (8..=12)
+        .map(phase1::first_challenge_hash::<Bn254>)
+        .collect();
     for (i, a) in hashes.iter().enumerate() {
         for b in hashes.iter().skip(i + 1) {
             assert_ne!(a, b);

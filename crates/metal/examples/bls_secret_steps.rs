@@ -17,7 +17,7 @@ mod imp {
 
     use snarkrs_ceremony::bls::BlsCeremony;
     use snarkrs_ceremony::transcript::rng_from_entropy_with;
-    use snarkrs_ceremony::{contribute, phase1, ContributionParams};
+    use snarkrs_ceremony::{contribute, phase1, ContributionParams, KeySource};
     use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Affine, G2Affine};
     use snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony;
     use snarkrs_msm::{AccelError, KeyScale};
@@ -101,7 +101,7 @@ mod imp {
                     name: Some("bench".into()),
                     ..Default::default()
                 };
-                phase1::contribute_with_of::<C>(
+                phase1::contribute_with_params::<C>(
                     input,
                     output,
                     params,
@@ -110,11 +110,11 @@ mod imp {
                 )?;
             }
             "zkey-contribute" => {
-                contribute::contribute_with_of::<C>(
+                contribute::contribute::<C>(
                     input,
                     output,
                     Some("bench"),
-                    rng_from_entropy_with(&os_bytes, "bench zkey entropy"),
+                    KeySource::Rng(rng_from_entropy_with(&os_bytes, "bench zkey entropy")),
                     &key,
                 )?;
             }

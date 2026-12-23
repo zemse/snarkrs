@@ -97,7 +97,7 @@ fn compare(dir: &Path, name: &str, label: &str, ptau: &Path, fft: &CudaGroupFft)
     let gpu = dir.join(format!("{name}.{label}.cuda.ptau"));
 
     let t = Instant::now();
-    prepare::prepare_phase2_options_of::<Bn254>(
+    prepare::prepare_phase2::<Bn254>(
         ptau,
         &cpu,
         &CpuGroupFft,
@@ -107,13 +107,7 @@ fn compare(dir: &Path, name: &str, label: &str, ptau: &Path, fft: &CudaGroupFft)
     let cpu_s = t.elapsed().as_secs_f64();
 
     let t = Instant::now();
-    prepare::prepare_phase2_options_of::<Bn254>(
-        ptau,
-        &gpu,
-        fft,
-        &prepare::PrepareOptions::default(),
-    )
-    .unwrap();
+    prepare::prepare_phase2::<Bn254>(ptau, &gpu, fft, &prepare::PrepareOptions::default()).unwrap();
     let gpu_s = t.elapsed().as_secs_f64();
 
     eprintln!(
@@ -130,9 +124,9 @@ fn compare(dir: &Path, name: &str, label: &str, ptau: &Path, fft: &CudaGroupFft)
 /// opposite.
 fn inputs(dir: &Path) -> Vec<(String, PathBuf)> {
     let fresh = dir.join("new_10.ptau");
-    phase1::ptau_new(10, &fresh).unwrap();
+    phase1::ptau_new::<Bn254>(10, &fresh).unwrap();
     let beaconed = dir.join("beacon_10.ptau");
-    phase1::contribute_source_of::<Bn254>(
+    phase1::contribute::<Bn254>(
         &fresh,
         &beaconed,
         None,

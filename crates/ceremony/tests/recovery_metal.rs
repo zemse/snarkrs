@@ -167,8 +167,8 @@ impl Inputs {
         // With its two public signals the circuit's domain is then 2^(power - 1), inside
         // the ptau, and every slot is over setup's MSM crossover from power 10 up.
         write_r1cs(&i.r1cs, (1 << (power - 1)) - 2);
-        phase1::ptau_new(power, &i.raw).unwrap();
-        phase1::contribute_source_of::<Bn254>(
+        phase1::ptau_new::<Bn254>(power, &i.raw).unwrap();
+        phase1::contribute::<Bn254>(
             &i.raw,
             &i.contributed,
             None,
@@ -176,14 +176,14 @@ impl Inputs {
             &CpuKeyScale,
         )
         .unwrap();
-        prepare::prepare_phase2_options_of::<Bn254>(
+        prepare::prepare_phase2::<Bn254>(
             &i.contributed,
             &i.prepared,
             &CpuGroupFft,
             &prepare::PrepareOptions::default(),
         )
         .unwrap();
-        setup::setup_options_of::<Bn254>(
+        setup::setup::<Bn254>(
             &i.r1cs,
             &i.prepared,
             &i.init,
@@ -191,8 +191,8 @@ impl Inputs {
             &setup::SetupOptions::default(),
         )
         .unwrap();
-        challenge::export_challenge(&i.contributed, &i.challenge).unwrap();
-        bellman::export_bellman(&i.init, &i.bellman).unwrap();
+        challenge::export_challenge::<Bn254>(&i.contributed, &i.challenge).unwrap();
+        bellman::export_bellman::<Bn254>(&i.init, &i.bellman).unwrap();
         i
     }
 }
@@ -225,9 +225,15 @@ fn run(op: usize, i: &Inputs, out: &Path, b: &Backends) -> Result<(), CeremonyEr
     let beacon = common::beacon_bytes();
     let params = ContributionParams::default;
     match op {
-        0 => phase1::contribute_with_of::<Bn254>(&i.contributed, out, params(), rng("ptau"), b.key)
-            .map(|_| ()),
-        1 => phase1::contribute_source_of::<Bn254>(
+        0 => phase1::contribute_with_params::<Bn254>(
+            &i.contributed,
+            out,
+            params(),
+            rng("ptau"),
+            b.key,
+        )
+        .map(|_| ()),
+        1 => phase1::contribute::<Bn254>(
             &i.raw,
             out,
             None,
@@ -238,13 +244,13 @@ fn run(op: usize, i: &Inputs, out: &Path, b: &Backends) -> Result<(), CeremonyEr
             b.key,
         )
         .map(|_| ()),
-        2 => prepare::prepare_phase2_options_of::<Bn254>(
+        2 => prepare::prepare_phase2::<Bn254>(
             &i.contributed,
             out,
             b.fft,
             &prepare::PrepareOptions::default(),
         ),
-        3 => setup::setup_options_of::<Bn254>(
+        3 => setup::setup::<Bn254>(
             &i.r1cs,
             &i.prepared,
             out,
@@ -252,15 +258,11 @@ fn run(op: usize, i: &Inputs, out: &Path, b: &Backends) -> Result<(), CeremonyEr
             &setup::SetupOptions::default(),
         )
         .map(|_| ()),
-        4 => contribute::contribute_source_of::<Bn254>(
-            &i.init,
-            out,
-            None,
-            KeySource::Rng(rng("zkey")),
-            b.key,
-        )
-        .map(|_| ()),
-        5 => contribute::contribute_source_of::<Bn254>(
+        4 => {
+            contribute::contribute::<Bn254>(&i.init, out, None, KeySource::Rng(rng("zkey")), b.key)
+                .map(|_| ())
+        }
+        5 => contribute::contribute::<Bn254>(
             &i.init,
             out,
             None,
@@ -271,14 +273,14 @@ fn run(op: usize, i: &Inputs, out: &Path, b: &Backends) -> Result<(), CeremonyEr
             b.key,
         )
         .map(|_| ()),
-        6 => challenge::challenge_contribute_source_of::<Bn254>(
+        6 => challenge::challenge_contribute::<Bn254>(
             &i.challenge,
             out,
             KeySource::Rng(rng("challenge")),
             b.key,
         )
         .map(|_| ()),
-        7 => bellman::bellman_contribute_source_of::<Bn254>(
+        7 => bellman::bellman_contribute::<Bn254>(
             &i.bellman,
             out,
             KeySource::Rng(rng("bellman")),
@@ -387,7 +389,7 @@ fn interrupted_metal_ceremony_outputs_match_cpu_or_preserve_destination() {
                 problems.push(format!("round {round} {name}: directory changed"));
             }
         }
-        match contribute::verify_options_of::<Bn254>(
+        match contribute::verify::<Bn254>(
             contribute::ZkeyVerifyFrom::Init(&inputs.init),
             &inputs.prepared,
             &final_key,
@@ -768,7 +770,7 @@ fn injected_metal_faults_match_cpu_or_preserve_destination() {
         }
 
         inject::arm(None);
-        contribute::verify_options_of::<Bn254>(contribute::ZkeyVerifyFrom::Init(&inputs.init), &inputs.prepared, &final_key, metal.msm, contribute::Check::Exact, &contribute::ZkeyVerifyOptions::default()).unwrap();
+        contribute::verify::<Bn254>(contribute::ZkeyVerifyFrom::Init(&inputs.init), &inputs.prepared, &final_key, metal.msm, contribute::Check::Exact, &contribute::ZkeyVerifyOptions::default()).unwrap();
         let (submissions, dispatches) = (inject::calls(), inject::dispatches());
         let mut tally = Tally::default();
         for round in 0..rounds {
@@ -776,7 +778,7 @@ fn injected_metal_faults_match_cpu_or_preserve_destination() {
                 let at = arm.arm(round, submissions, dispatches);
                 let what = format!("zkey verify, {} at {at}", arm.label());
                 let result =
-                    contribute::verify_options_of::<Bn254>(contribute::ZkeyVerifyFrom::Init(&inputs.init), &inputs.prepared, &final_key, metal.msm, contribute::Check::Exact, &contribute::ZkeyVerifyOptions::default());
+                    contribute::verify::<Bn254>(contribute::ZkeyVerifyFrom::Init(&inputs.init), &inputs.prepared, &final_key, metal.msm, contribute::Check::Exact, &contribute::ZkeyVerifyOptions::default());
                 let fired = inject::fired();
                 inject::arm(None);
                 if !fired {

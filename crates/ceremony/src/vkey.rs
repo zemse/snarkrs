@@ -76,14 +76,9 @@ pub fn export_verification_key_with(
 }
 
 /// The text [`export_verification_key`] writes, for a key held in memory rather than read
-/// from a zkey, such as one converted from gnark's.
-pub fn verification_key_text(vk: &snarkrs_formats::VerifyingKey) -> String {
-    vk.to_snarkjs_json()
-}
-
-/// [`verification_key_text`] on any curve, the `curve` name and the widths `C`'s: byte for
-/// byte what `snarkjs zkey export verificationkey` writes for a zkey holding `vk`.
-pub fn verification_key_text_of<C: snarkrs_field::Curve>(
+/// from a zkey, such as one converted from gnark's: the `curve` name and the widths `C`'s,
+/// byte for byte what `snarkjs zkey export verificationkey` writes for a zkey holding `vk`.
+pub fn verification_key_text<C: snarkrs_field::Curve>(
     vk: &snarkrs_formats::VerifyingKeyOf<C>,
 ) -> String {
     vk.to_snarkjs_json()

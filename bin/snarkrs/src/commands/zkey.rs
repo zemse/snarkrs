@@ -487,8 +487,8 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
             cmd: ZkeyExportCmd::Bellman { zkey, out },
         } => {
             match curve_or_bn254(probe::zkey_curve(&zkey)) {
-                CurveId::Bn254 => bellman::export_bellman_of::<Bn254>(&zkey, &out),
-                CurveId::Bls12_381 => bellman::export_bellman_of::<Bls12_381>(&zkey, &out),
+                CurveId::Bn254 => bellman::export_bellman::<Bn254>(&zkey, &out),
+                CurveId::Bls12_381 => bellman::export_bellman::<Bls12_381>(&zkey, &out),
             }
             .with_context(|| format!("exporting from {}", zkey.display()))?;
             log::debug(format!("wrote {}", out.display()));
@@ -560,11 +560,9 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
         } => {
             let name = contributor.name.as_deref();
             let imported = match curve_or_bn254(probe::zkey_curve(&zkey)) {
-                CurveId::Bn254 => {
-                    bellman::import_bellman_of::<Bn254>(&zkey, &mpcparams, &out, name)
-                }
+                CurveId::Bn254 => bellman::import_bellman::<Bn254>(&zkey, &mpcparams, &out, name),
                 CurveId::Bls12_381 => {
-                    bellman::import_bellman_of::<Bls12_381>(&zkey, &mpcparams, &out, name)
+                    bellman::import_bellman::<Bls12_381>(&zkey, &mpcparams, &out, name)
                 }
             };
             match imported {
@@ -641,14 +639,9 @@ fn zkey_contribute<C: CliCeremony>(
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    let report = zkey_mpc::contribute_source_of::<C>(
-        zkey,
-        out,
-        name,
-        KeySource::Entropy(&entropy),
-        key.as_ref(),
-    )
-    .with_context(|| format!("contributing to {}", zkey.display()))?;
+    let report =
+        zkey_mpc::contribute::<C>(zkey, out, name, KeySource::Entropy(&entropy), key.as_ref())
+            .with_context(|| format!("contributing to {}", zkey.display()))?;
     print_zkey_contribution(report.index, &report.hash, out);
     Ok(())
 }
@@ -662,7 +655,7 @@ fn zkey_beacon<C: CliCeremony>(
     backend: CeremonyBackend,
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
-    let report = zkey_mpc::contribute_source_of::<C>(
+    let report = zkey_mpc::contribute::<C>(
         zkey,
         out,
         name,
@@ -718,16 +711,14 @@ fn zkey_verify<'a, C: CliCeremony>(
                 setup_msm: setup.as_ref(),
                 trust_ptau: *trust_ptau,
             };
-            let report =
-                zkey_mpc::verify_options_of::<C>(from, ptau, zkey, check.as_ref(), method, options);
+            let report = zkey_mpc::verify::<C>(from, ptau, zkey, check.as_ref(), method, options);
             Ok((report, zkey))
         }
         ZkeyVerifyCmd::Init {
             init, ptau, zkey, ..
         } => {
             let from = zkey_mpc::ZkeyVerifyFrom::Init(init);
-            let report =
-                zkey_mpc::verify_options_of::<C>(from, ptau, zkey, check.as_ref(), method, options);
+            let report = zkey_mpc::verify::<C>(from, ptau, zkey, check.as_ref(), method, options);
             Ok((report, zkey))
         }
     }
@@ -742,13 +733,8 @@ fn bellman_contribute<C: CliCeremony>(
 ) -> Result<snarkrs_ceremony::transcript::Digest> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    bellman::bellman_contribute_source_of::<C>(
-        input,
-        output,
-        KeySource::Entropy(&entropy),
-        key.as_ref(),
-    )
-    .with_context(|| format!("contributing to {}", input.display()))
+    bellman::bellman_contribute::<C>(input, output, KeySource::Entropy(&entropy), key.as_ref())
+        .with_context(|| format!("contributing to {}", input.display()))
 }
 
 /// The `--check random` tip after an exact r1cs check whose composing of A, B1 and B2 took

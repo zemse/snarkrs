@@ -214,8 +214,8 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
                 .ok_or_else(|| anyhow::anyhow!("Power must be between 1 and 28"))?;
             let out = out.unwrap_or_else(|| format!("powersOfTau{power}_0000.ptau").into());
             let challenge = match curve {
-                CurveId::Bn254 => phase1::ptau_new_of::<Bn254>(power, &out),
-                CurveId::Bls12_381 => phase1::ptau_new_of::<Bls12_381>(power, &out),
+                CurveId::Bn254 => phase1::ptau_new::<Bn254>(power, &out),
+                CurveId::Bls12_381 => phase1::ptau_new::<Bls12_381>(power, &out),
             }
             .with_context(|| format!("writing {}", out.display()))?;
             log::info(log::format_hash(&challenge, "First Contribution Hash:"));
@@ -271,8 +271,8 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
         PtauCmd::Verify { ptau, strict } => {
             let options = strict.ptau();
             let verified = match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => phase1::verify_options_of::<Bn254>(&ptau, &options),
-                CurveId::Bls12_381 => phase1::verify_options_of::<Bls12_381>(&ptau, &options),
+                CurveId::Bn254 => phase1::verify::<Bn254>(&ptau, &options),
+                CurveId::Bls12_381 => phase1::verify::<Bls12_381>(&ptau, &options),
             };
             let report = match verified {
                 Ok(r) => r,
@@ -329,8 +329,8 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
             cmd: PtauExportCmd::Challenge { ptau, out },
         } => {
             let report = match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => challenge::export_challenge_of::<Bn254>(&ptau, &out),
-                CurveId::Bls12_381 => challenge::export_challenge_of::<Bls12_381>(&ptau, &out),
+                CurveId::Bn254 => challenge::export_challenge::<Bn254>(&ptau, &out),
+                CurveId::Bls12_381 => challenge::export_challenge::<Bls12_381>(&ptau, &out),
             }
             .with_context(|| format!("exporting from {}", ptau.display()))?;
             log::info(log::format_hash(
@@ -403,11 +403,11 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
             let name = contributor.name.as_deref();
             let report = match curve_or_bn254(probe::ptau_curve(&ptau)) {
                 CurveId::Bn254 => {
-                    challenge::import_response_of::<Bn254>(&ptau, &response, &out, name, !nopoints)
+                    challenge::import_response::<Bn254>(&ptau, &response, &out, name, !nopoints)
                 }
-                CurveId::Bls12_381 => challenge::import_response_of::<Bls12_381>(
-                    &ptau, &response, &out, name, !nopoints,
-                ),
+                CurveId::Bls12_381 => {
+                    challenge::import_response::<Bls12_381>(&ptau, &response, &out, name, !nopoints)
+                }
             }
             .with_context(|| format!("importing {}", response.display()))?;
             // Without the points there is no next challenge to hash, only the `0xff`
@@ -452,14 +452,9 @@ fn ptau_contribute<C: CliCeremony>(
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    let report = phase1::contribute_source_of::<C>(
-        ptau,
-        out,
-        name,
-        KeySource::Entropy(&entropy),
-        key.as_ref(),
-    )
-    .with_context(|| format!("contributing to {}", ptau.display()))?;
+    let report =
+        phase1::contribute::<C>(ptau, out, name, KeySource::Entropy(&entropy), key.as_ref())
+            .with_context(|| format!("contributing to {}", ptau.display()))?;
     print_phase1(&report, out);
     Ok(())
 }
@@ -473,7 +468,7 @@ fn ptau_beacon<C: CliCeremony>(
     backend: CeremonyBackend,
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
-    let report = phase1::contribute_source_of::<C>(
+    let report = phase1::contribute::<C>(
         ptau,
         out,
         name,
@@ -491,7 +486,7 @@ fn prepare_phase2<C: CliCeremony>(ptau: &Path, out: &Path, backend: CeremonyKind
     let options = prepare::PrepareOptions {
         spill: Spill::from_env(),
     };
-    prepare::prepare_phase2_options_of::<C>(ptau, out, fft.as_ref(), &options)
+    prepare::prepare_phase2::<C>(ptau, out, fft.as_ref(), &options)
         .with_context(|| format!("preparing {}", ptau.display()))
 }
 
@@ -520,7 +515,7 @@ fn challenge_contribute<C: CliCeremony>(
 ) -> Result<challenge::ChallengeResponse> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    challenge::challenge_contribute_source_of::<C>(
+    challenge::challenge_contribute::<C>(
         Path::new(challenge),
         response,
         KeySource::Entropy(&entropy),

@@ -34,8 +34,8 @@ fn chain<C: CeremonyCurve>(dir: &Path, power: u32) -> (PathBuf, PathBuf) {
         dir.join("c1.ptau"),
         dir.join("prep.ptau"),
     );
-    phase1::ptau_new_of::<C>(power, &new).unwrap();
-    phase1::contribute_with_of::<C>(
+    phase1::ptau_new::<C>(power, &new).unwrap();
+    phase1::contribute_with_params::<C>(
         &new,
         &c1,
         ContributionParams {
@@ -46,15 +46,15 @@ fn chain<C: CeremonyCurve>(dir: &Path, power: u32) -> (PathBuf, PathBuf) {
         C::cpu_key_scale(),
     )
     .unwrap();
-    phase1::verify_options_of::<C>(&c1, &phase1::PtauVerifyOptions::default()).unwrap();
-    prepare::prepare_phase2_options_of::<C>(
+    phase1::verify::<C>(&c1, &phase1::PtauVerifyOptions::default()).unwrap();
+    prepare::prepare_phase2::<C>(
         &c1,
         &prep,
         C::cpu_group_fft(),
         &prepare::PrepareOptions::default(),
     )
     .unwrap();
-    phase1::verify_options_of::<C>(&prep, &phase1::PtauVerifyOptions::default()).unwrap();
+    phase1::verify::<C>(&prep, &phase1::PtauVerifyOptions::default()).unwrap();
     (c1, prep)
 }
 
@@ -107,7 +107,7 @@ fn fix_next_challenge<C: CeremonyCurve>(path: &Path) {
 
 /// The verdict on `path` is a refusal naming the subgroup, whatever the verifier's coins.
 fn refused<C: CeremonyCurve>(path: &Path, spill: &Spill, what: &str) {
-    let err = phase1::verify_options_of::<C>(
+    let err = phase1::verify::<C>(
         path,
         &phase1::PtauVerifyOptions {
             spill: spill.clone(),

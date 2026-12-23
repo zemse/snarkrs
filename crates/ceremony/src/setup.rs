@@ -12,7 +12,7 @@
 //!   a signal appears once and a multiexp when it appears more than once, then one
 //!   batch-to-affine over the chunk (`zkey_new.js:459-491`). The shape is per-signal and
 //!   the slots are tiny, so most of the arithmetic never reaches a multiexp at all. See
-//!   [`setup_options_of`] for the measured split and what it means for a device.
+//!   [`setup`] for the measured split and what it means for a device.
 //! * **Section 9 involves no arithmetic at all.** `writeHs` is a strided gather: read the
 //!   `2*domainSize` Lagrange block of ptau section 12 and take every odd element
 //!   (`zkey_new.js:186-191`). The `cirPower == Fr::TWO_ADICITY` case is different because
@@ -106,7 +106,7 @@ const DIFFERENCE_TASK: usize = 1024;
 /// more (55 terms on average), `compose_c` measured 2.14 s at 32, 1.81 at 128, 1.78 at 256
 /// and 1.77 at 512. A backend whose dispatch costs more than a few hundred terms of
 /// arithmetic wants a higher threshold still, and the trait has no way to say so. See
-/// [`setup_options_of`].
+/// [`setup`].
 pub(crate) const MULTIEXP_MIN_TERMS: usize = 256;
 
 /// What a setup produced, for the CLI to print and a test to assert on.
@@ -230,7 +230,7 @@ pub mod laps {
 /// 3.00 s at 2^17 `--O1`, 28.2 s vs 9.5 s at 2^16 `--O2`, 144.5 s vs 46.8 s at 2^18 `--O2`.
 /// Every one of those pairs is byte-identical, which is the property that matters here; the
 /// numbers are why the backend that produced them is not the default.
-pub fn setup_options_of<C: CeremonyCurve>(
+pub fn setup<C: CeremonyCurve>(
     r1cs_path: &Path,
     ptau_path: &Path,
     out_path: &Path,

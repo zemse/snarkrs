@@ -43,7 +43,7 @@ use std::path::Path;
 use ark_ec::short_weierstrass::Affine;
 use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
-use snarkrs_field::{Bn254, Field};
+use snarkrs_field::Field;
 use snarkrs_msm::KeyScale;
 
 use crate::phase1::{self, Phase1Report, PTAU_NEW_SECTIONS};
@@ -97,18 +97,13 @@ pub struct ExportedChallenge {
     pub challenge_hash: Digest,
 }
 
-/// Write the challenge for the next contribution to `ptau`. Backs `snarkjs powersoftau
-/// export challenge`.
+/// Write the challenge for the next contribution to `ptau`, on `C`. Backs `snarkjs
+/// powersoftau export challenge`.
 ///
 /// Fails when the digest of what was written is not the `nextChallenge` the ptau
 /// declares: the points were changed after the record that hashed them. snarkjs leaves
 /// that file at `out`; here it is discarded and an existing `out` is left as it was.
-pub fn export_challenge(ptau: &Path, out: &Path) -> Result<ExportedChallenge, CeremonyError> {
-    export_challenge_of::<Bn254>(ptau, out)
-}
-
-/// [`export_challenge`] on `C`.
-pub fn export_challenge_of<C: CeremonyCurve>(
+pub fn export_challenge<C: CeremonyCurve>(
     ptau: &Path,
     out: &Path,
 ) -> Result<ExportedChallenge, CeremonyError> {
@@ -125,7 +120,7 @@ fn export_challenge_inner<C: CeremonyCurve>(
     let (last_response_hash, declared) = match contributions.last() {
         None => (
             transcript::blake2b512(b""),
-            phase1::first_challenge_hash_of::<C>(file.power()),
+            phase1::first_challenge_hash::<C>(file.power()),
         ),
         Some(c) => (
             c.response_hash_at(file.header().ceremony_power)?,
@@ -198,15 +193,10 @@ pub struct ChallengeResponse {
     pub response_hash: Digest,
 }
 
-/// The power a challenge of `size` bytes was exported at, or `None` when no power gives
-/// that size: `64 + (2n-1) sG1 + n sG2 + 2n sG1 + sG2`, solved for `n`
+/// The power a challenge of `size` bytes on `C` was exported at, or `None` when no power
+/// gives that size: `64 + (2n-1) sG1 + n sG2 + 2n sG1 + sG2`, solved for `n`
 /// (`powersoftau_challenge_contribute.js:49-59`).
-pub fn challenge_power(size: u64) -> Option<u32> {
-    challenge_power_of::<Bn254>(size)
-}
-
-/// [`challenge_power`] on `C`.
-pub fn challenge_power_of<C: CeremonyCurve>(size: u64) -> Option<u32> {
+pub(crate) fn challenge_power<C: CeremonyCurve>(size: u64) -> Option<u32> {
     let per = (4 * C::SG1 + C::SG2) as u64;
     let num = (size + C::SG1 as u64).checked_sub((HASH_BYTES + C::SG2) as u64)?;
     if num % per != 0 {
@@ -216,14 +206,9 @@ pub fn challenge_power_of<C: CeremonyCurve>(size: u64) -> Option<u32> {
     n.is_power_of_two().then(|| n.trailing_zeros())
 }
 
-/// Bytes of a response at `power`, the size `import response` insists on
+/// Bytes of a response on `C` at `power`, the size `import response` insists on
 /// (`powersoftau_import.js:45-53`).
-pub fn response_bytes(power: u32) -> u64 {
-    response_bytes_of::<Bn254>(power)
-}
-
-/// [`response_bytes`] on `C`.
-pub fn response_bytes_of<C: CeremonyCurve>(power: u32) -> u64 {
+pub(crate) fn response_bytes<C: CeremonyCurve>(power: u32) -> u64 {
     let n = 1u64 << power;
     (HASH_BYTES + ptau_pubkey_bytes::<C>() + C::SCG2) as u64
         + (2 * n - 1) * C::SCG1 as u64
@@ -236,7 +221,7 @@ pub fn response_bytes_of<C: CeremonyCurve>(power: u32) -> u64 {
 /// A [`KeySource::Beacon`] is refused: the format records no kind, and snarkjs has no
 /// beacon form of the command. [`KeySource::Rng`] is the hook a run is held against
 /// snarkjs' bytes with.
-pub fn challenge_contribute_source_of<C: CeremonyCurve>(
+pub fn challenge_contribute<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,
     source: KeySource<'_>,
@@ -256,7 +241,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
 ) -> Result<ChallengeResponse, CeremonyError> {
     let mut input = File::open(challenge)?;
     let size = input.metadata()?.len();
-    let power = challenge_power_of::<C>(size)
+    let power = challenge_power::<C>(size)
         .ok_or_else(|| CeremonyError::BadParams("invalid challenge file size".into()))?;
     phase1::check_power(power)?;
     let n = 1usize << power;
@@ -365,21 +350,10 @@ const fn import_chunk(sg: usize, scg: usize, import_points: bool) -> usize {
     }
 }
 
-/// Import the response at `response` onto `ptau_in`, writing `ptau_out` with a new
+/// Import the response at `response` onto `ptau_in`, on `C`, writing `ptau_out` with a new
 /// contribution record. Backs `snarkjs powersoftau import response`; `import_points =
 /// false` is its `-nopoints`.
-pub fn import_response(
-    ptau_in: &Path,
-    response: &Path,
-    ptau_out: &Path,
-    name: Option<&str>,
-    import_points: bool,
-) -> Result<Phase1Report, CeremonyError> {
-    import_response_of::<Bn254>(ptau_in, response, ptau_out, name, import_points)
-}
-
-/// [`import_response`] on `C`, the curve of `ptau_in`.
-pub fn import_response_of<C: CeremonyCurve>(
+pub fn import_response<C: CeremonyCurve>(
     ptau_in: &Path,
     response: &Path,
     ptau_out: &Path,
@@ -410,7 +384,7 @@ fn import_response_inner<C: CeremonyCurve>(
     params.encode()?;
 
     let mut resp = File::open(response)?;
-    if resp.metadata()?.len() != response_bytes_of::<C>(power) {
+    if resp.metadata()?.len() != response_bytes::<C>(power) {
         return Err(CeremonyError::BadParams(
             "size of the contribution is invalid".into(),
         ));
@@ -651,6 +625,7 @@ mod tests {
     use super::*;
     use crate::transcript::PTAU_PUBKEY_BYTES;
     use crate::{SG1, SG2};
+    use snarkrs_field::Bn254;
 
     /// The size formula and its inverse agree, and a size between two powers is refused.
     #[test]
@@ -662,10 +637,10 @@ mod tests {
                 + n * SG2 as u64
                 + 2 * n * SG1 as u64
                 + SG2 as u64;
-            assert_eq!(challenge_power(size), Some(power));
-            assert_eq!(challenge_power(size + 1), None);
+            assert_eq!(challenge_power::<Bn254>(size), Some(power));
+            assert_eq!(challenge_power::<Bn254>(size + 1), None);
         }
-        assert_eq!(challenge_power(0), None);
+        assert_eq!(challenge_power::<Bn254>(0), None);
     }
 
     #[test]

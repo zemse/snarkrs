@@ -9,7 +9,7 @@ compiles libFuzzer.
 | Target | Reader |
 |---|---|
 | `ptau` | `Ptau::from_bytes`, then the header, `info`, the contribution chain and the first points of every section |
-| `ptau_verify` | `phase1::verify_options_of`, beacons above 2^12 refused |
+| `ptau_verify` | `phase1::verify`, beacons above 2^12 refused |
 | `zkey` | `ProvingKeyOf::from_bytes` and `from_bytes_unchecked` |
 | `r1cs` | `R1cs::from_bytes`, the constraints, nonzeros, labels and every coefficient |
 | `wtns` | `WitnessOf::from_bytes` |
@@ -20,7 +20,7 @@ compiles libFuzzer.
 | `json_proof`, `json_public` | `proof_from_str_with`, `public_from_str_with`, compatible and strict |
 | `json_vkey` | `VerifyingKeyOf::from_json_str_unchecked`, then `check_structure` |
 | `input_json` | `Input::from_json_str`, then tiny_mul's calculator on each curve |
-| `bellman` | `import_bellman_of` onto tiny_mul's key, and `bellman_contribute_with_of` |
+| `bellman` | `import_bellman` onto tiny_mul's key, and `bellman_contribute` |
 
 `seeds/<target>` holds the starting corpus: tiny_mul's files on both curves, gnark's toy
 files, and power-2 ptaus from snarkjs 0.7.6 (fresh, one contribution, a beacon, prepared).

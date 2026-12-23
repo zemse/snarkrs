@@ -100,6 +100,7 @@ fn seeds_reach_the_readers() {
     let (zkey, mpc) = (dir.join("old.zkey"), dir.join("in.mpcparams"));
     std::fs::write(&zkey, include_bytes!("../fixtures/tiny_mul_bn254.zkey.bin")).unwrap();
     std::fs::write(&mpc, seed("bellman", "tiny_mul_bn254")).unwrap();
-    snarkrs_ceremony::bellman::import_bellman(&zkey, &mpc, &dir.join("new.zkey"), None).unwrap();
+    snarkrs_ceremony::bellman::import_bellman::<Bn254>(&zkey, &mpc, &dir.join("new.zkey"), None)
+        .unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

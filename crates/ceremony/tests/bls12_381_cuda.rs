@@ -299,10 +299,16 @@ fn contribute_and_beacon_are_the_cpus_bytes() {
         (&gpu as &dyn KeyScale<C>, "gpu"),
     ] {
         let t = Instant::now();
-        phase1::contribute_with_of::<C>(&src, &f(&format!("{tag}.c.ptau")), params(), rng(), key)
-            .unwrap();
+        phase1::contribute_with_params::<C>(
+            &src,
+            &f(&format!("{tag}.c.ptau")),
+            params(),
+            rng(),
+            key,
+        )
+        .unwrap();
         let hash = [0x5au8; 32];
-        phase1::contribute_source_of::<C>(
+        phase1::contribute::<C>(
             &f(&format!("{tag}.c.ptau")),
             &f(&format!("{tag}.b.ptau")),
             Some("bls-cuda beacon"),
@@ -332,7 +338,7 @@ fn contribute_and_beacon_are_the_cpus_bytes() {
         (C::cpu_key_scale(), "cpu"),
         (&gpu as &dyn KeyScale<C>, "gpu"),
     ] {
-        contribute::contribute_source_of::<C>(
+        contribute::contribute::<C>(
             &zkey,
             &f(&format!("{tag}.z1.zkey")),
             Some("bls-cuda"),
@@ -340,7 +346,7 @@ fn contribute_and_beacon_are_the_cpus_bytes() {
             key,
         )
         .unwrap();
-        contribute::contribute_source_of::<C>(
+        contribute::contribute::<C>(
             &f(&format!("{tag}.z1.zkey")),
             &f(&format!("{tag}.z2.zkey")),
             Some("bls-cuda beacon"),
@@ -365,9 +371,9 @@ fn phase1_ptau(dir: &Path) -> PathBuf {
         .and_then(|v| v.parse().ok())
         .unwrap_or(10);
     let new = dir.join("new.ptau");
-    phase1::ptau_new_of::<C>(power, &new).unwrap();
+    phase1::ptau_new::<C>(power, &new).unwrap();
     let out = dir.join("c1.ptau");
-    phase1::contribute_with_of::<C>(
+    phase1::contribute_with_params::<C>(
         &new,
         &out,
         ContributionParams {
@@ -390,7 +396,7 @@ fn prepare_and_convert_are_the_cpus_bytes() {
     let src = phase1_ptau(&dir);
     let f = |n: &str| dir.join(n);
     let t = Instant::now();
-    prepare::prepare_phase2_options_of::<C>(
+    prepare::prepare_phase2::<C>(
         &src,
         &f("cpu.ptau"),
         C::cpu_group_fft(),
@@ -411,7 +417,7 @@ fn prepare_and_convert_are_the_cpus_bytes() {
     let all = BlsCudaCeremony::new().unwrap().with_min_block(1);
     for (fft, tag) in [(&gpu, format!("shipped {min_block}")), (&all, "1".into())] {
         let t = Instant::now();
-        prepare::prepare_phase2_options_of::<C>(
+        prepare::prepare_phase2::<C>(
             &src,
             &f("gpu.ptau"),
             fft,
@@ -457,7 +463,7 @@ fn setup_and_verify_are_the_cpus() {
         }
         let (a, b) = (dir.join("cpu.zkey"), dir.join("gpu.zkey"));
         let t = Instant::now();
-        setup::setup_options_of::<C>(
+        setup::setup::<C>(
             &r1cs,
             &ptau,
             &a,
@@ -467,8 +473,7 @@ fn setup_and_verify_are_the_cpus() {
         .unwrap();
         let cpu_s = t.elapsed().as_secs_f64();
         let t = Instant::now();
-        setup::setup_options_of::<C>(&r1cs, &ptau, &b, &gpu, &setup::SetupOptions::default())
-            .unwrap();
+        setup::setup::<C>(&r1cs, &ptau, &b, &gpu, &setup::SetupOptions::default()).unwrap();
         eprintln!(
             "{name}: setup cuda {:.2} s, cpu {cpu_s:.2} s",
             t.elapsed().as_secs_f64()
@@ -476,7 +481,7 @@ fn setup_and_verify_are_the_cpus() {
         assert_same_file(&format!("setup {name}"), &a, &b);
         // verify refuses a key with no contribution.
         let z1 = dir.join("z1.zkey");
-        contribute::contribute_source_of::<C>(
+        contribute::contribute::<C>(
             &b,
             &z1,
             Some("bls-cuda"),
@@ -485,7 +490,7 @@ fn setup_and_verify_are_the_cpus() {
         )
         .unwrap();
         for check in [Check::Exact, Check::Random] {
-            contribute::verify_options_of::<C>(
+            contribute::verify::<C>(
                 contribute::ZkeyVerifyFrom::R1cs {
                     r1cs: &r1cs,
                     setup_msm: &gpu,

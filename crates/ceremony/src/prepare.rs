@@ -51,7 +51,7 @@
 //! that is a rotation away from correct, which is a shape a spot check on element 0 does
 //! not catch.
 //!
-//! Everything below the command is BN254's tuned transform. [`prepare_phase2_of`] runs the
+//! Everything below the command is BN254's tuned transform. [`prepare_phase2`] runs the
 //! command on any [`CeremonyCurve`], whose `prepare_sections` picks the transform: this one
 //! on BN254, [`crate::bls`]'s on BLS12-381.
 
@@ -934,7 +934,7 @@ impl Default for PrepareOptions {
 
 /// Run the whole command on `C` under `options`: read sections 2 to 5, write 12 to 15, and
 /// copy everything else through. The output declares 11 sections.
-pub fn prepare_phase2_options_of<C: CeremonyCurve>(
+pub fn prepare_phase2<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     fft: &C::GroupFft<'_>,

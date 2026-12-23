@@ -286,7 +286,7 @@ fn beacon_output_is_byte_identical_to_snarkjs() {
             }
             expect_snarkjs(&bin, &args);
 
-            let report = contribute::contribute_source_of::<Bn254>(
+            let report = contribute::contribute::<Bn254>(
                 input,
                 &ours,
                 label,
@@ -333,7 +333,7 @@ fn a_contribution_is_pinned_by_the_beacon_that_follows_it() {
         for source in ["ours", "snarkjs"] {
             let c1 = dir.join(format!("{name}-{source}-c1.zkey"));
             if source == "ours" {
-                contribute::contribute_source_of::<Bn254>(
+                contribute::contribute::<Bn254>(
                     input,
                     &c1,
                     Some("alice"),
@@ -369,7 +369,7 @@ fn a_contribution_is_pinned_by_the_beacon_that_follows_it() {
                     "-n=final",
                 ],
             );
-            contribute::contribute_source_of::<Bn254>(
+            contribute::contribute::<Bn254>(
                 &c1,
                 &ours,
                 Some("final"),
@@ -466,7 +466,7 @@ fn both_verifiers_accept_every_chain_and_reject_a_tampered_one() {
     ] {
         let c1 = dir.join(format!("{chain}-c1.zkey"));
         if by_us[0] {
-            contribute::contribute_source_of::<Bn254>(
+            contribute::contribute::<Bn254>(
                 &init,
                 &c1,
                 Some("alice"),
@@ -490,7 +490,7 @@ fn both_verifiers_accept_every_chain_and_reject_a_tampered_one() {
 
         let c2 = dir.join(format!("{chain}-c2.zkey"));
         if by_us[1] {
-            contribute::contribute_source_of::<Bn254>(
+            contribute::contribute::<Bn254>(
                 &c1,
                 &c2,
                 Some("final"),
@@ -516,7 +516,7 @@ fn both_verifiers_accept_every_chain_and_reject_a_tampered_one() {
             );
         }
 
-        let report = contribute::verify_options_of::<Bn254>(
+        let report = contribute::verify::<Bn254>(
             contribute::ZkeyVerifyFrom::Init(&init),
             &ptau,
             &c2,
@@ -575,7 +575,7 @@ fn both_verifiers_accept_every_chain_and_reject_a_tampered_one() {
         let broken = dir.join(format!("broken-{id}.zkey"));
         std::fs::copy(dir.join("ours-c2.zkey"), &broken).unwrap();
         swap_two_points(&broken, id);
-        let err = contribute::verify_options_of::<Bn254>(
+        let err = contribute::verify::<Bn254>(
             contribute::ZkeyVerifyFrom::Init(&init),
             &ptau,
             &broken,
@@ -666,7 +666,7 @@ fn an_uncontributed_key_does_not_verify_against_itself() {
     }
     let msm = CpuMsm::new();
     let init = tmp_dir("uncontributed").join("init.zkey");
-    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+    snarkrs_ceremony::setup::setup::<Bn254>(
         &r1cs,
         &ptau,
         &init,
@@ -674,7 +674,7 @@ fn an_uncontributed_key_does_not_verify_against_itself() {
         &snarkrs_ceremony::setup::SetupOptions::default(),
     )
     .unwrap();
-    let err = contribute::verify_options_of::<Bn254>(
+    let err = contribute::verify::<Bn254>(
         contribute::ZkeyVerifyFrom::Init(&init),
         &ptau,
         &init,
@@ -760,7 +760,7 @@ fn off_subgroup_g2() -> G2Affine {
 fn a_beacon_exponent_outside_the_bounds_is_refused_before_the_file_is_opened() {
     let dir = tmp_dir("beacon-bounds");
     for exp in [0u8, 9, 64, 100, 128, 255] {
-        let err = contribute::contribute_source_of::<Bn254>(
+        let err = contribute::contribute::<Bn254>(
             &dir.join("no-such-input.zkey"),
             &dir.join("out.zkey"),
             None,
@@ -795,7 +795,7 @@ fn a_beacon_record_with_an_unbounded_exponent_is_refused_by_the_verifier() {
     }
     let dir = tmp_dir("hostile-beacon");
     let init = dir.join("init.zkey");
-    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+    snarkrs_ceremony::setup::setup::<Bn254>(
         &r1cs,
         &ptau,
         &init,
@@ -804,7 +804,7 @@ fn a_beacon_record_with_an_unbounded_exponent_is_refused_by_the_verifier() {
     )
     .unwrap();
     let beaconed = dir.join("beacon.zkey");
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &init,
         &beaconed,
         None,
@@ -815,7 +815,7 @@ fn a_beacon_record_with_an_unbounded_exponent_is_refused_by_the_verifier() {
         &CpuKeyScale,
     )
     .unwrap();
-    contribute::verify_options_of::<Bn254>(
+    contribute::verify::<Bn254>(
         contribute::ZkeyVerifyFrom::Init(&init),
         &ptau,
         &beaconed,
@@ -840,7 +840,7 @@ fn a_beacon_record_with_an_unbounded_exponent_is_refused_by_the_verifier() {
     bytes[at] = 100;
     std::fs::write(&beaconed, bytes).unwrap();
 
-    let err = contribute::verify_options_of::<Bn254>(
+    let err = contribute::verify::<Bn254>(
         contribute::ZkeyVerifyFrom::Init(&init),
         &ptau,
         &beaconed,
@@ -1188,7 +1188,7 @@ type Verdicts = [Result<contribute::ZkeyVerifyReport, CeremonyError>; 4];
 fn verify_all(r1cs: &Path, ptau: &Path, init: &Path, key: &Path) -> Verdicts {
     let msm = CpuMsm::new();
     [
-        contribute::verify_options_of::<Bn254>(
+        contribute::verify::<Bn254>(
             contribute::ZkeyVerifyFrom::Init(init),
             ptau,
             key,
@@ -1196,7 +1196,7 @@ fn verify_all(r1cs: &Path, ptau: &Path, init: &Path, key: &Path) -> Verdicts {
             Check::Exact,
             &contribute::ZkeyVerifyOptions::default(),
         ),
-        contribute::verify_options_of::<Bn254>(
+        contribute::verify::<Bn254>(
             contribute::ZkeyVerifyFrom::R1cs {
                 r1cs,
                 setup_msm: &msm,
@@ -1208,7 +1208,7 @@ fn verify_all(r1cs: &Path, ptau: &Path, init: &Path, key: &Path) -> Verdicts {
             Check::Exact,
             &contribute::ZkeyVerifyOptions::default(),
         ),
-        contribute::verify_options_of::<Bn254>(
+        contribute::verify::<Bn254>(
             contribute::ZkeyVerifyFrom::Init(init),
             ptau,
             key,
@@ -1216,7 +1216,7 @@ fn verify_all(r1cs: &Path, ptau: &Path, init: &Path, key: &Path) -> Verdicts {
             Check::Random,
             &contribute::ZkeyVerifyOptions::default(),
         ),
-        contribute::verify_options_of::<Bn254>(
+        contribute::verify::<Bn254>(
             contribute::ZkeyVerifyFrom::R1cs {
                 r1cs,
                 setup_msm: &msm,
@@ -1274,7 +1274,7 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
         let dir = tmp_dir(&format!("r1cs-form-{circuit}"));
         let init = dir.join("init.zkey");
         let good = dir.join("good.zkey");
-        snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+        snarkrs_ceremony::setup::setup::<Bn254>(
             &r1cs,
             &ptau,
             &init,
@@ -1282,7 +1282,7 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
             &snarkrs_ceremony::setup::SetupOptions::default(),
         )
         .unwrap();
-        contribute::contribute_source_of::<Bn254>(
+        contribute::contribute::<Bn254>(
             &init,
             &good,
             None,
@@ -1300,7 +1300,7 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
             assert_eq!(report.contribution_hashes.len(), 1);
             assert_eq!(report.check, check);
         }
-        let report = contribute::verify_options_of::<Bn254>(
+        let report = contribute::verify::<Bn254>(
             contribute::ZkeyVerifyFrom::R1cs {
                 r1cs: &r1cs,
                 setup_msm: &msm,
@@ -1385,7 +1385,7 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
         }
         let other_r1cs = dir.join("other.r1cs");
         std::fs::write(&other_r1cs, other).unwrap();
-        let err = contribute::verify_options_of::<Bn254>(
+        let err = contribute::verify::<Bn254>(
             contribute::ZkeyVerifyFrom::R1cs {
                 r1cs: &other_r1cs,
                 setup_msm: &msm,
@@ -1415,7 +1415,7 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
     let dir = tmp_dir("r1cs-form-shape");
     let init = dir.join("init.zkey");
     let key = dir.join("key.zkey");
-    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+    snarkrs_ceremony::setup::setup::<Bn254>(
         &small,
         &ptau,
         &init,
@@ -1423,15 +1423,9 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
         &snarkrs_ceremony::setup::SetupOptions::default(),
     )
     .unwrap();
-    contribute::contribute_source_of::<Bn254>(
-        &init,
-        &key,
-        None,
-        KeySource::Entropy("shape"),
-        &CpuKeyScale,
-    )
-    .unwrap();
-    let err = contribute::verify_options_of::<Bn254>(
+    contribute::contribute::<Bn254>(&init, &key, None, KeySource::Entropy("shape"), &CpuKeyScale)
+        .unwrap();
+    let err = contribute::verify::<Bn254>(
         contribute::ZkeyVerifyFrom::R1cs {
             r1cs: &big,
             setup_msm: &msm,

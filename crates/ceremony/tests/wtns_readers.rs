@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use snarkrs_ceremony::wtns_check::wtns_check;
 use snarkrs_field::bls12_381::Bls12_381;
+use snarkrs_field::Bn254;
 use snarkrs_field::CurveId;
 
 /// `n8`, the prime in `n8` bytes and the count, then `extra` zero bytes in section 1, then
@@ -61,7 +62,7 @@ fn read(r1cs: &Path, path: &Path) -> Seen {
                 .map(|()| out.len())
                 .map_err(|e| e.to_string())
         },
-        check: wtns_check(r1cs, path, &mut Vec::new()).map_err(|e| e.to_string()),
+        check: wtns_check::<Bn254, _>(r1cs, path, &mut Vec::new()).map_err(|e| e.to_string()),
     }
 }
 

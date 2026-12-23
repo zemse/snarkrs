@@ -37,7 +37,7 @@ use std::path::Path;
 use ark_ec::short_weierstrass::{Affine, Projective};
 use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
-use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, Field, PrimeField, Zero};
+use snarkrs_field::{AffineRepr, CurveGroup, DomainOf, Field, PrimeField, Zero};
 use snarkrs_formats::binfile;
 use snarkrs_formats::FormatError;
 use snarkrs_msm::KeyScale;
@@ -115,21 +115,16 @@ const fn challenge_chunk(sg: usize) -> usize {
 }
 
 /// `calculateFirstChallengeHash` (`powersoftau_utils.js:312-358`), the challenge a file
-/// with no contributions starts from.
+/// on `C` with no contributions starts from.
 ///
 /// Read from a table for every power `powersoftau new` accepts (`first_challenge.rs`);
-/// [`compute_first_challenge_hash_of`] is the computation the table holds the output of.
-pub fn first_challenge_hash(power: u32) -> Digest {
-    first_challenge_hash_of::<Bn254>(power)
-}
-
-/// [`first_challenge_hash`] on `C`.
-pub fn first_challenge_hash_of<C: CeremonyCurve>(power: u32) -> Digest {
+/// [`compute_first_challenge_hash`] is the computation the table holds the output of.
+pub fn first_challenge_hash<C: CeremonyCurve>(power: u32) -> Digest {
     first_challenge::lookup(C::ID, power)
-        .unwrap_or_else(|| compute_first_challenge_hash_of::<C>(power))
+        .unwrap_or_else(|| compute_first_challenge_hash::<C>(power))
 }
 
-/// [`first_challenge_hash_of`] computed rather than looked up.
+/// [`first_challenge_hash`] computed rather than looked up.
 ///
 /// It absorbs `blake2b512("")` and then the **uncompressed generators repeated**:
 /// `2^power * 2 - 1` G1, `2^power` G2, `2^power` G1, `2^power` G1, one G2. Note it hashes
@@ -141,7 +136,7 @@ pub fn first_challenge_hash_of<C: CeremonyCurve>(power: u32) -> Digest {
 /// hash, so the only thing that matters is the digest, and at power 28 this absorbs
 /// `384 * 2^28` bytes, about 103 GB, of repeated generator that our hand-driven
 /// compression loop has no reason to be slow over.
-pub fn compute_first_challenge_hash_of<C: CeremonyCurve>(power: u32) -> Digest {
+pub fn compute_first_challenge_hash<C: CeremonyCurve>(power: u32) -> Digest {
     let mut h = Blake2b512::new();
     h.update(crate::transcript::blake2b512(b""));
     let n = 1u64 << power;
@@ -199,14 +194,9 @@ pub(crate) fn check_power(power: u32) -> Result<(), CeremonyError> {
     Ok(())
 }
 
-/// `powersoftau new`: write a fresh accumulator at `power` and return its first challenge
-/// hash.
-pub fn ptau_new(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
-    ptau_new_of::<Bn254>(power, out)
-}
-
-/// [`ptau_new`] on `C`: `powersoftau new <curve>`.
-pub fn ptau_new_of<C: CeremonyCurve>(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
+/// `powersoftau new <curve>`: write a fresh accumulator on `C` at `power` and return its
+/// first challenge hash.
+pub fn ptau_new<C: CeremonyCurve>(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
     check_power(power)?;
     crate::write::staged(out, |stage| ptau_new_inner::<C>(power, stage))
 }
@@ -254,7 +244,7 @@ fn ptau_new_inner<C: CeremonyCurve>(power: u32, out: &Path) -> Result<Digest, Ce
     w.end_section()?;
 
     w.finish()?;
-    Ok(first_challenge_hash_of::<C>(power))
+    Ok(first_challenge_hash::<C>(power))
 }
 
 /// What a phase-1 contribution produced.
@@ -823,7 +813,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
 /// and is deliberately not reproducible; [`KeySource::Rng`] is the hook a run is held
 /// against snarkjs' bytes with. A [`KeySource::Beacon`] is the only part of a ceremony
 /// anyone can reproduce.
-pub fn contribute_source_of<C: CeremonyCurve>(
+pub fn contribute<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     name: Option<&str>,
@@ -834,9 +824,10 @@ pub fn contribute_source_of<C: CeremonyCurve>(
     apply_contribution::<C>(ptau_in, ptau_out, provenance, key)
 }
 
-/// A contribution with the RNG supplied and `params` written as given. Kept undeprecated
-/// while metal's examples call it.
-pub fn contribute_with_of<C: CeremonyCurve>(
+/// A contribution with the RNG supplied and `params` written into the record as given,
+/// where [`contribute`] derives them from its [`KeySource`]. The hook a test or a benchmark
+/// pins both the key and the record with.
+pub fn contribute_with_params<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     params: ContributionParams,
@@ -1354,14 +1345,14 @@ fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
 ///
 /// A chain of beacons alone verifies with a warning to [`PtauVerifyOptions::log`];
 /// `options` can refuse it and move the beacon bound.
-pub fn verify_options_of<C: CeremonyCurve>(
+pub fn verify<C: CeremonyCurve>(
     ptau: &Path,
     options: &PtauVerifyOptions,
 ) -> Result<PtauVerifyReport, CeremonyError> {
     let spill = &options.spill;
     let file = Ptau::<C>::open(ptau)?;
     let header = *file.header();
-    let first_challenge = first_challenge_hash_of::<C>(header.ceremony_power);
+    let first_challenge = first_challenge_hash::<C>(header.ceremony_power);
     let contributions = file.contributions_from(&first_challenge)?;
     if contributions.is_empty() {
         return Err(failed(
@@ -1702,6 +1693,7 @@ pub fn parse_beacon_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snarkrs_field::Bn254;
     use snarkrs_field::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
     use snarkrs_msm::{AccelError, CpuMsm, MsmBackend};
     use snarkrs_ntt::CpuNtt;
@@ -1755,8 +1747,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let raw = dir.join("raw.ptau");
         let prepared = dir.join("prepared.ptau");
-        ptau_new(2, &raw).unwrap();
-        crate::prepare::prepare_phase2_options_of::<Bn254>(
+        ptau_new::<Bn254>(2, &raw).unwrap();
+        crate::prepare::prepare_phase2::<Bn254>(
             &raw,
             &prepared,
             &crate::CpuGroupFft,

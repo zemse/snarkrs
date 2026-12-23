@@ -285,11 +285,9 @@ pub(crate) fn run(cmd: WtnsCmd) -> Result<u8> {
         WtnsCmd::Check { r1cs, witness } => {
             // The r1cs names the curve; a witness on the other one is snarkjs' own refusal.
             let ok = match curve_or_bn254(probe::r1cs_curve(&r1cs)) {
-                CurveId::Bn254 => {
-                    wtns_check::wtns_check_of::<Bn254, _>(&r1cs, &witness, &mut CliLog)
-                }
+                CurveId::Bn254 => wtns_check::wtns_check::<Bn254, _>(&r1cs, &witness, &mut CliLog),
                 CurveId::Bls12_381 => {
-                    wtns_check::wtns_check_of::<Bls12_381, _>(&r1cs, &witness, &mut CliLog)
+                    wtns_check::wtns_check::<Bls12_381, _>(&r1cs, &witness, &mut CliLog)
                 }
             }
             .with_context(|| {

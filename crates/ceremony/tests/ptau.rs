@@ -194,7 +194,7 @@ fn section_table_matches_the_formulas() {
     assert_eq!(got, want);
     for &(id, len) in want {
         // Section 7 is the one length that is not a function of `power`.
-        let expected = expected_section_bytes(id, 13);
+        let expected = expected_section_bytes::<Bn254>(id, 13);
         if id == 7 {
             assert_eq!(expected, None);
         } else {
@@ -394,7 +394,7 @@ fn pick_names_the_smallest_sufficient_file() {
         resources::skip(format_args!("missing {}", dir.display()));
         return;
     }
-    let candidates = scan_dir(&dir).expect("scan");
+    let candidates = scan_dir::<Bn254>(&dir).expect("scan");
     assert!(!candidates.is_empty());
     assert!(
         candidates.windows(2).all(|w| w[0].power <= w[1].power),
@@ -416,7 +416,9 @@ fn pick_names_the_smallest_sufficient_file() {
     // A circuit past the biggest file has no answer, and that is not an error.
     assert!(pick(&candidates, largest + 1).is_none());
     assert_eq!(
-        pick_in_dir(&dir, smallest).expect("pick").map(|c| c.power),
+        pick_in_dir::<Bn254>(&dir, smallest)
+            .expect("pick")
+            .map(|c| c.power),
         Some(smallest)
     );
 }
@@ -474,7 +476,7 @@ fn recomputed_g2_sp_matches_the_stored_pubkey() {
 fn a_header_power_outside_the_ceremony_range_is_refused() {
     let dir = tmp_dir("header-power");
     let good = dir.join("good.ptau");
-    phase1::ptau_new(2, &good).unwrap();
+    phase1::ptau_new::<Bn254>(2, &good).unwrap();
     let bytes = std::fs::read(&good).unwrap();
     // 12 bytes of preamble and 12 of section framing, then `n8` and `q`, puts `power` at
     // 60 and `ceremonyPower` at 64.

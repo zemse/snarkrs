@@ -23,7 +23,7 @@
 
 use std::path::Path;
 
-use snarkrs_field::{Bn254, PrimeField, Zero};
+use snarkrs_field::{PrimeField, Zero};
 use snarkrs_formats::binfile::BinFile;
 use snarkrs_formats::wtns;
 
@@ -35,18 +35,10 @@ use crate::{CeremonyCurve, CeremonyError, N8};
 /// `··· processing` is logged every this many constraints (`wtns_check.js:78`).
 const PROGRESS_EVERY: u32 = 500_000;
 
-/// `snarkjs wtns check <circuit.r1cs> <witness.wtns>`: log what snarkjs logs and return
-/// whether the witness satisfies the circuit. snarkjs exits 0 on `true`, 1 on `false`.
-pub fn wtns_check<L: SnarkjsLog + ?Sized>(
-    r1cs_path: &Path,
-    wtns_path: &Path,
-    log: &mut L,
-) -> Result<bool, CeremonyError> {
-    wtns_check_of::<Bn254, L>(r1cs_path, wtns_path, log)
-}
-
-/// [`wtns_check`] for a circuit on `C`.
-pub fn wtns_check_of<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+/// `snarkjs wtns check <circuit.r1cs> <witness.wtns>` for a circuit on `C`: log what
+/// snarkjs logs and return whether the witness satisfies the circuit. snarkjs exits 0 on
+/// `true`, 1 on `false`.
+pub fn wtns_check<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     r1cs_path: &Path,
     wtns_path: &Path,
     log: &mut L,

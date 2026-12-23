@@ -178,16 +178,15 @@ fn refused<T: std::fmt::Debug>(
 fn phase1_refuses<C: CeremonyCurve>(tag: &str) {
     let dir = scratch(&format!("phase1-{tag}"));
     let clean = dir.join("clean.ptau");
-    phase1::ptau_new_of::<C>(POWER, &clean).unwrap();
+    phase1::ptau_new::<C>(POWER, &clean).unwrap();
     let key = C::cpu_key_scale();
     // A clean file still takes a contribution.
     let ok = dir.join("ok.ptau");
-    phase1::contribute_source_of::<C>(&clean, &ok, None, KeySource::Entropy("entropy"), key)
-        .unwrap();
+    phase1::contribute::<C>(&clean, &ok, None, KeySource::Entropy("entropy"), key).unwrap();
     assert!(ok.exists());
 
     let clean_challenge = dir.join("clean.challenge");
-    challenge::export_challenge_of::<C>(&ok, &clean_challenge).unwrap();
+    challenge::export_challenge::<C>(&ok, &clean_challenge).unwrap();
 
     for Bad {
         label,
@@ -209,13 +208,7 @@ fn phase1_refuses<C: CeremonyCurve>(tag: &str) {
             tamper(&ok, &bad, id, index, &bytes);
 
             let out = dir.join("out.ptau");
-            let got = phase1::contribute_source_of::<C>(
-                &bad,
-                &out,
-                None,
-                KeySource::Entropy("entropy"),
-                key,
-            );
+            let got = phase1::contribute::<C>(&bad, &out, None, KeySource::Entropy("entropy"), key);
             refused(
                 &format!("powersoftau contribute, {what}"),
                 got,
@@ -228,7 +221,7 @@ fn phase1_refuses<C: CeremonyCurve>(tag: &str) {
             let chal = dir.join("challenge");
             tamper_challenge::<C>(&clean_challenge, &chal, id, index, &uncompressed);
             let resp = dir.join("response");
-            let got = challenge::challenge_contribute_source_of::<C>(
+            let got = challenge::challenge_contribute::<C>(
                 &chal,
                 &resp,
                 KeySource::Entropy("entropy"),
@@ -268,8 +261,7 @@ fn phase2_refuses<C: CeremonyCurve>(tag: &str, artifacts: &str) {
     let dir = scratch(&format!("phase2-{tag}"));
     let key = C::cpu_key_scale();
     let ok = dir.join("ok.zkey");
-    contribute::contribute_source_of::<C>(&zkey, &ok, None, KeySource::Entropy("entropy"), key)
-        .unwrap();
+    contribute::contribute::<C>(&zkey, &ok, None, KeySource::Entropy("entropy"), key).unwrap();
     assert!(ok.exists());
 
     for Bad {
@@ -288,13 +280,8 @@ fn phase2_refuses<C: CeremonyCurve>(tag: &str, artifacts: &str) {
             let bad = dir.join("bad.zkey");
             tamper(&ok, &bad, id, 1, &bytes);
             let out = dir.join("out.zkey");
-            let got = contribute::contribute_source_of::<C>(
-                &bad,
-                &out,
-                None,
-                KeySource::Entropy("entropy"),
-                key,
-            );
+            let got =
+                contribute::contribute::<C>(&bad, &out, None, KeySource::Entropy("entropy"), key);
             refused(
                 &format!("zkey contribute, {what}"),
                 got,
@@ -306,9 +293,9 @@ fn phase2_refuses<C: CeremonyCurve>(tag: &str, artifacts: &str) {
             // `export bellman` copies L as it is.
             if id == 8 {
                 let params = dir.join("bad.mpcparams");
-                bellman::export_bellman_of::<C>(&bad, &params).unwrap();
+                bellman::export_bellman::<C>(&bad, &params).unwrap();
                 let out = dir.join("out.mpcparams");
-                let got = bellman::bellman_contribute_source_of::<C>(
+                let got = bellman::bellman_contribute::<C>(
                     &params,
                     &out,
                     KeySource::Entropy("entropy"),

@@ -107,7 +107,7 @@ fn inputs(case: &Case) -> Option<(PathBuf, PathBuf, PathBuf)> {
 
 fn run(case: &Case, out: &Path) -> SetupReport {
     let (r1cs, ptau, _) = inputs(case).expect("checked by the caller");
-    setup::setup_options_of::<Bn254>(
+    setup::setup::<Bn254>(
         &r1cs,
         &ptau,
         out,
@@ -254,7 +254,7 @@ fn refuses_a_ptau_it_cannot_use() {
         // js_1x1_d8 needs 2^12, which local_13 has; js_16x16_d32 needs 2^18, which it does
         // not.
         let big = root().join("bench/artifacts/js_16x16_d32/circuit.r1cs");
-        let err = setup::setup_options_of::<Bn254>(
+        let err = setup::setup::<Bn254>(
             &big,
             &small,
             &dir.join("x.zkey"),
@@ -274,7 +274,7 @@ fn refuses_a_ptau_it_cannot_use() {
         );
         // And the same ptau does serve a circuit that fits, so the rejection is about the
         // power and not about the file.
-        setup::setup_options_of::<Bn254>(
+        setup::setup::<Bn254>(
             &r1cs,
             &small,
             &dir.join("y.zkey"),

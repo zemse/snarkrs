@@ -304,7 +304,7 @@ impl<C: CeremonyCurve> std::fmt::Debug for ContributionReport<C> {
 /// parser the CLI hands them through); the bounds snarkjs enforces
 /// (`10 <= exp <= 63`, and a hash of 1 to 255 bytes) are checked here, so they hold for a
 /// caller that is not a command.
-pub fn contribute_source_of<C: CeremonyCurve>(
+pub fn contribute<C: CeremonyCurve>(
     zkey_in: &Path,
     zkey_out: &Path,
     name: Option<&str>,
@@ -313,18 +313,6 @@ pub fn contribute_source_of<C: CeremonyCurve>(
 ) -> Result<ContributionReport<C>, CeremonyError> {
     let provenance = source.open(name)?;
     apply::<C>(zkey_in, zkey_out, provenance, key)
-}
-
-/// [`contribute_source_of`] with the RNG supplied. Kept undeprecated while metal's
-/// examples call it.
-pub fn contribute_with_of<C: CeremonyCurve>(
-    zkey_in: &Path,
-    zkey_out: &Path,
-    name: Option<&str>,
-    rng: CeremonyRng,
-    key: &dyn KeyScale<C>,
-) -> Result<ContributionReport<C>, CeremonyError> {
-    contribute_source_of::<C>(zkey_in, zkey_out, name, KeySource::Rng(rng), key)
 }
 
 /// The body both commands share. They differ only in where the key came from and what goes
@@ -576,7 +564,7 @@ pub enum ZkeyVerifyFrom<'a, 'm, C: CeremonyCurve> {
 /// header a setup would write. A key that fails one fails in seconds instead of after a
 /// full setup, with the same message. Everything else is reported in the init form's
 /// order once the recompute is done.
-pub fn verify_options_of<C: CeremonyCurve>(
+pub fn verify<C: CeremonyCurve>(
     from: ZkeyVerifyFrom<'_, '_, C>,
     ptau: &Path,
     final_zkey: &Path,
@@ -598,7 +586,7 @@ pub fn verify_options_of<C: CeremonyCurve>(
     }
 }
 
-/// [`verify_options_of`]'s init form.
+/// [`verify`]'s init form.
 fn from_init<C: CeremonyCurve>(
     init_zkey: &Path,
     ptau: &Path,
@@ -746,7 +734,7 @@ fn check_headers<C: CeremonyCurve>(
     Ok(contribution_hashes)
 }
 
-/// [`verify_options_of`]'s r1cs form.
+/// [`verify`]'s r1cs form.
 #[allow(clippy::too_many_arguments)]
 fn from_r1cs<C: CeremonyCurve>(
     r1cs: &Path,
@@ -869,7 +857,7 @@ fn from_r1cs<C: CeremonyCurve>(
 /// Each compared section is matched a chunk at a time against the final key's mapped
 /// bytes, and section 8, which the contributions rescaled, goes straight into the L
 /// check's random combination. What stays is a verdict per section, for
-/// the r1cs form of [`verify_options_of`] to report in snarkjs' order once `csHash` is known.
+/// the r1cs form of [`verify`] to report in snarkjs' order once `csHash` is known.
 struct Recompute<'a, 'm, C: CeremonyCurve> {
     file: &'a BinFile,
     /// The section being produced, and the comparison of it if it is one of [`COMPARED`].

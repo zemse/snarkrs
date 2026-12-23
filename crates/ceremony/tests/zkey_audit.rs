@@ -65,9 +65,8 @@ fn verify(
         trust_ptau: false,
     };
     let init = contribute::ZkeyVerifyFrom::Init(init);
-    [init, r1cs].map(|from| {
-        contribute::verify_options_of::<Bn254>(from, ptau, key, msm, Check::Exact, &options)
-    })
+    [init, r1cs]
+        .map(|from| contribute::verify::<Bn254>(from, ptau, key, msm, Check::Exact, &options))
 }
 
 /// [`ZkeyVerifyOptions::strict`] set, everything else at its default.
@@ -89,7 +88,7 @@ fn a_beacon_only_key_is_warned_about_and_refused_under_strict() {
     };
     let dir = tmp_dir("beacon-only");
     let init = dir.join("init.zkey");
-    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+    snarkrs_ceremony::setup::setup::<Bn254>(
         &r1cs,
         &ptau,
         &init,
@@ -98,7 +97,7 @@ fn a_beacon_only_key_is_warned_about_and_refused_under_strict() {
     )
     .unwrap();
     let beaconed = dir.join("beacon.zkey");
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &init,
         &beaconed,
         None,
@@ -133,7 +132,7 @@ fn a_beacon_only_key_is_warned_about_and_refused_under_strict() {
     }
 
     let contributed = dir.join("c1.zkey");
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &init,
         &contributed,
         None,
@@ -142,7 +141,7 @@ fn a_beacon_only_key_is_warned_about_and_refused_under_strict() {
     )
     .unwrap();
     let both = dir.join("c1-beacon.zkey");
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &contributed,
         &both,
         None,
@@ -177,7 +176,7 @@ fn a_beacon_exponent_over_the_verify_bound_is_refused_before_it_runs() {
     };
     let dir = tmp_dir("beacon-cap");
     let init = dir.join("init.zkey");
-    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+    snarkrs_ceremony::setup::setup::<Bn254>(
         &r1cs,
         &ptau,
         &init,
@@ -186,7 +185,7 @@ fn a_beacon_exponent_over_the_verify_bound_is_refused_before_it_runs() {
     )
     .unwrap();
     let contributed = dir.join("c1.zkey");
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &init,
         &contributed,
         None,
@@ -195,7 +194,7 @@ fn a_beacon_exponent_over_the_verify_bound_is_refused_before_it_runs() {
     )
     .unwrap();
     let beaconed = dir.join("beacon.zkey");
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &contributed,
         &beaconed,
         None,

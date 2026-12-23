@@ -211,7 +211,7 @@ const fn nibble(c: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phase1::{compute_first_challenge_hash_of, POWER_MAX, POWER_MIN};
+    use crate::phase1::{compute_first_challenge_hash, POWER_MAX, POWER_MIN};
     use rayon::prelude::*;
     use snarkrs_field::bls12_381::Bls12_381;
     use snarkrs_field::Bn254;
@@ -222,8 +222,8 @@ mod tests {
 
     fn compute(curve: CurveId, power: u32) -> Digest {
         match curve {
-            CurveId::Bn254 => compute_first_challenge_hash_of::<Bn254>(power),
-            CurveId::Bls12_381 => compute_first_challenge_hash_of::<Bls12_381>(power),
+            CurveId::Bn254 => compute_first_challenge_hash::<Bn254>(power),
+            CurveId::Bls12_381 => compute_first_challenge_hash::<Bls12_381>(power),
         }
     }
 

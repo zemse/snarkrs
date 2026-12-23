@@ -56,7 +56,7 @@ fn counts_past_the_end_of_the_file_are_refused_before_allocating() {
     ] {
         let (input, output) = (dir.join(format!("{name}.params")), dir.join("out.params"));
         std::fs::write(&input, mpcparams(&counts, points)).unwrap();
-        let err = bellman::bellman_contribute_source_of::<Bn254>(
+        let err = bellman::bellman_contribute::<Bn254>(
             &input,
             &output,
             KeySource::Rng(rng_from_entropy_with(&[3u8; 64], "e")),

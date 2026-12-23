@@ -101,8 +101,8 @@ impl Fixture {
         write_r1cs(&r1cs);
         let raw = dir.join("new.ptau");
         let contributed = dir.join("contributed.ptau");
-        phase1::ptau_new(9, &raw).unwrap();
-        phase1::contribute_source_of::<Bn254>(
+        phase1::ptau_new::<Bn254>(9, &raw).unwrap();
+        phase1::contribute::<Bn254>(
             &raw,
             &contributed,
             None,
@@ -113,7 +113,7 @@ impl Fixture {
             &CpuKeyScale,
         )
         .unwrap();
-        prepare::prepare_phase2_options_of::<Bn254>(
+        prepare::prepare_phase2::<Bn254>(
             &contributed,
             &ptau,
             &CpuGroupFft,
@@ -174,7 +174,7 @@ fn setup_propagates_g1_and_g2_errors_above_crossover() {
     let fixture = Fixture::new("setup-errors");
     for op in ["msm_g1", "msm_g2"] {
         let msm = FailMsm::new(op, 1);
-        let error = setup::setup_options_of::<Bn254>(
+        let error = setup::setup::<Bn254>(
             &fixture.r1cs,
             &fixture.ptau,
             &fixture.dir.join(format!("{op}.zkey")),
@@ -193,7 +193,7 @@ fn cpu_setup_matches_reference_and_verifies() {
     let fixture = Fixture::new("reference");
     let cpu = fixture.dir.join("cpu.zkey");
     let reference = fixture.dir.join("reference.zkey");
-    setup::setup_options_of::<Bn254>(
+    setup::setup::<Bn254>(
         &fixture.r1cs,
         &fixture.ptau,
         &cpu,
@@ -201,7 +201,7 @@ fn cpu_setup_matches_reference_and_verifies() {
         &setup::SetupOptions::default(),
     )
     .unwrap();
-    setup::setup_options_of::<Bn254>(
+    setup::setup::<Bn254>(
         &fixture.r1cs,
         &fixture.ptau,
         &reference,
@@ -214,7 +214,7 @@ fn cpu_setup_matches_reference_and_verifies() {
         std::fs::read(&reference).unwrap()
     );
     let final_key = fixture.dir.join("final.zkey");
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &cpu,
         &final_key,
         None,
@@ -225,7 +225,7 @@ fn cpu_setup_matches_reference_and_verifies() {
         &CpuKeyScale,
     )
     .unwrap();
-    contribute::verify_options_of::<Bn254>(
+    contribute::verify::<Bn254>(
         contribute::ZkeyVerifyFrom::Init(&cpu),
         &fixture.ptau,
         &final_key,
@@ -234,7 +234,7 @@ fn cpu_setup_matches_reference_and_verifies() {
         &contribute::ZkeyVerifyOptions::default(),
     )
     .unwrap();
-    contribute::verify_options_of::<Bn254>(
+    contribute::verify::<Bn254>(
         contribute::ZkeyVerifyFrom::Init(&reference),
         &fixture.ptau,
         &final_key,
@@ -250,7 +250,7 @@ fn zkey_verification_propagates_each_of_four_msm_errors() {
     let fixture = Fixture::new("verify-errors");
     let init = fixture.dir.join("init.zkey");
     let final_key = fixture.dir.join("final.zkey");
-    setup::setup_options_of::<Bn254>(
+    setup::setup::<Bn254>(
         &fixture.r1cs,
         &fixture.ptau,
         &init,
@@ -258,7 +258,7 @@ fn zkey_verification_propagates_each_of_four_msm_errors() {
         &setup::SetupOptions::default(),
     )
     .unwrap();
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &init,
         &final_key,
         None,
@@ -271,7 +271,7 @@ fn zkey_verification_propagates_each_of_four_msm_errors() {
     .unwrap();
     for fail_at in 1..=4 {
         let msm = FailMsm::new("msm_g1", fail_at);
-        let error = contribute::verify_options_of::<Bn254>(
+        let error = contribute::verify::<Bn254>(
             contribute::ZkeyVerifyFrom::Init(&init),
             &fixture.ptau,
             &final_key,
@@ -284,7 +284,7 @@ fn zkey_verification_propagates_each_of_four_msm_errors() {
         assert_eq!(msm.calls.load(Ordering::Relaxed), fail_at);
     }
     let msm = FailMsm::new("msm_g1", usize::MAX);
-    contribute::verify_options_of::<Bn254>(
+    contribute::verify::<Bn254>(
         contribute::ZkeyVerifyFrom::Init(&init),
         &fixture.ptau,
         &final_key,
@@ -348,7 +348,7 @@ fn setup_late_errors_preserve_absent_and_existing_destinations() {
     for (op, fail_at) in [("msm_g1", 2), ("msm_g2", 1)] {
         assert_preserved(&fixture.dir.join(op), |out| {
             let msm = FailMsm::new(op, fail_at);
-            let result = setup::setup_options_of::<Bn254>(
+            let result = setup::setup::<Bn254>(
                 &fixture.r1cs,
                 &fixture.ptau,
                 out,
@@ -493,7 +493,7 @@ fn setup_ladder_errors_preserve_absent_and_existing_destinations() {
                     op,
                     calls: AtomicUsize::new(0),
                 };
-                let result = setup::setup_options_of::<Bn254>(
+                let result = setup::setup::<Bn254>(
                     &r1cs,
                     &fixture.ptau,
                     out,
@@ -511,7 +511,7 @@ fn setup_ladder_errors_preserve_absent_and_existing_destinations() {
             });
         }
         // The circuit is one the pool alone sets up.
-        setup::setup_options_of::<Bn254>(
+        setup::setup::<Bn254>(
             &r1cs,
             &fixture.ptau,
             &fixture.dir.join("cpu"),
@@ -581,7 +581,7 @@ impl snarkrs_msm::GroupFft for LateFft {
 fn prepare_late_error_preserves_absent_and_existing_destinations() {
     let fixture = Fixture::new("publication-prepare");
     assert_preserved(&fixture.dir.join("output.ptau"), |out| {
-        prepare::prepare_phase2_options_of::<Bn254>(
+        prepare::prepare_phase2::<Bn254>(
             &fixture.dir.join("contributed.ptau"),
             out,
             &LateFft(AtomicUsize::new(0)),
@@ -599,9 +599,23 @@ fn scale_operation(
     let rng = transcript::rng_from_entropy_with(&[11; 64], "publication");
     let beacon = [1; 32];
     match kind {
-        0 => phase1::contribute_source_of::<Bn254>(input, output, None, KeySource::Rng(rng), scale)
+        0 => {
+            phase1::contribute::<Bn254>(input, output, None, KeySource::Rng(rng), scale).map(|_| ())
+        }
+        1 => phase1::contribute::<Bn254>(
+            input,
+            output,
+            None,
+            KeySource::Beacon {
+                hash: &beacon,
+                exp: 10,
+            },
+            scale,
+        )
+        .map(|_| ()),
+        2 => contribute::contribute::<Bn254>(input, output, None, KeySource::Rng(rng), scale)
             .map(|_| ()),
-        1 => phase1::contribute_source_of::<Bn254>(
+        3 => contribute::contribute::<Bn254>(
             input,
             output,
             None,
@@ -612,33 +626,14 @@ fn scale_operation(
             scale,
         )
         .map(|_| ()),
-        2 => contribute::contribute_source_of::<Bn254>(
-            input,
-            output,
-            None,
-            KeySource::Rng(rng),
-            scale,
-        )
-        .map(|_| ()),
-        3 => contribute::contribute_source_of::<Bn254>(
-            input,
-            output,
-            None,
-            KeySource::Beacon {
-                hash: &beacon,
-                exp: 10,
-            },
-            scale,
-        )
-        .map(|_| ()),
-        4 => snarkrs_ceremony::challenge::challenge_contribute_source_of::<Bn254>(
+        4 => snarkrs_ceremony::challenge::challenge_contribute::<Bn254>(
             input,
             output,
             KeySource::Rng(rng),
             scale,
         )
         .map(|_| ()),
-        5 => snarkrs_ceremony::bellman::bellman_contribute_source_of::<Bn254>(
+        5 => snarkrs_ceremony::bellman::bellman_contribute::<Bn254>(
             input,
             output,
             KeySource::Rng(rng),
@@ -660,7 +655,7 @@ fn scale_inputs(fixture: &Fixture) -> [PathBuf; 6] {
     let init = fixture.dir.join("init.zkey");
     let challenge = fixture.dir.join("challenge");
     let bellman = fixture.dir.join("bellman");
-    setup::setup_options_of::<Bn254>(
+    setup::setup::<Bn254>(
         &fixture.r1cs,
         &fixture.ptau,
         &init,
@@ -668,8 +663,8 @@ fn scale_inputs(fixture: &Fixture) -> [PathBuf; 6] {
         &setup::SetupOptions::default(),
     )
     .unwrap();
-    snarkrs_ceremony::challenge::export_challenge(&raw, &challenge).unwrap();
-    snarkrs_ceremony::bellman::export_bellman(&init, &bellman).unwrap();
+    snarkrs_ceremony::challenge::export_challenge::<Bn254>(&raw, &challenge).unwrap();
+    snarkrs_ceremony::bellman::export_bellman::<Bn254>(&init, &bellman).unwrap();
     [raw.clone(), raw, init.clone(), init, challenge, bellman]
 }
 
@@ -729,7 +724,7 @@ fn successful_in_place_operations_match_separate_outputs() {
     }
     let alias = fixture.dir.join("prepare-alias");
     std::fs::copy(fixture.dir.join("contributed.ptau"), &alias).unwrap();
-    prepare::prepare_phase2_options_of::<Bn254>(
+    prepare::prepare_phase2::<Bn254>(
         &alias,
         &alias,
         &CpuGroupFft,
@@ -741,7 +736,7 @@ fn successful_in_place_operations_match_separate_outputs() {
         std::fs::read(&fixture.ptau).unwrap()
     );
     let expected = fixture.dir.join("setup-expected");
-    setup::setup_options_of::<Bn254>(
+    setup::setup::<Bn254>(
         &fixture.r1cs,
         &fixture.ptau,
         &expected,
@@ -757,7 +752,7 @@ fn successful_in_place_operations_match_separate_outputs() {
         } else {
             (&fixture.r1cs, &alias)
         };
-        setup::setup_options_of::<Bn254>(
+        setup::setup::<Bn254>(
             r1cs,
             ptau,
             &alias,
@@ -856,7 +851,7 @@ fn indirect_in_place_operations_match_separate_outputs_or_preserve_input() {
         .enumerate()
     {
         let before = entries(&fixture.dir);
-        let error = prepare::prepare_phase2_options_of::<Bn254>(
+        let error = prepare::prepare_phase2::<Bn254>(
             &from,
             &to,
             &LateFft(AtomicUsize::new(0)),
@@ -865,7 +860,7 @@ fn indirect_in_place_operations_match_separate_outputs_or_preserve_input() {
         .unwrap_err();
         assert!(fake_device(&error), "prepare alias {i}: {error}");
         assert_eq!(std::fs::read(&file).unwrap(), original, "prepare alias {i}");
-        prepare::prepare_phase2_options_of::<Bn254>(
+        prepare::prepare_phase2::<Bn254>(
             &from,
             &to,
             &CpuGroupFft,
@@ -936,8 +931,8 @@ fn import_and_export_point_errors_preserve_destinations() {
 
     let challenge = fixture.dir.join("challenge");
     let response = fixture.dir.join("response");
-    snarkrs_ceremony::challenge::export_challenge(&contributed, &challenge).unwrap();
-    snarkrs_ceremony::challenge::challenge_contribute_source_of::<Bn254>(
+    snarkrs_ceremony::challenge::export_challenge::<Bn254>(&contributed, &challenge).unwrap();
+    snarkrs_ceremony::challenge::challenge_contribute::<Bn254>(
         &challenge,
         &response,
         KeySource::Rng(transcript::rng_from_entropy_with(
@@ -949,8 +944,14 @@ fn import_and_export_point_errors_preserve_destinations() {
     .unwrap();
     corrupt_be(&response, 64 + n_tau_g1 * 32, 64);
     assert_preserved_on(&fixture.dir.join("imported.ptau"), malformed_point, |out| {
-        snarkrs_ceremony::challenge::import_response(&contributed, &response, out, None, true)
-            .map(|_| ())
+        snarkrs_ceremony::challenge::import_response::<Bn254>(
+            &contributed,
+            &response,
+            out,
+            None,
+            true,
+        )
+        .map(|_| ())
     });
 
     let tampered = fixture.dir.join("tampered.ptau");
@@ -961,12 +962,12 @@ fn import_and_export_point_errors_preserve_destinations() {
     bytes[tau_g2..tau_g2 + 128].fill(0xff);
     std::fs::write(&tampered, bytes).unwrap();
     assert_preserved_on(&fixture.dir.join("exported"), malformed_point, |out| {
-        snarkrs_ceremony::challenge::export_challenge(&tampered, out).map(|_| ())
+        snarkrs_ceremony::challenge::export_challenge::<Bn254>(&tampered, out).map(|_| ())
     });
 
     let init = fixture.dir.join("init.zkey");
     let mpcparams = fixture.dir.join("mpcparams");
-    setup::setup_options_of::<Bn254>(
+    setup::setup::<Bn254>(
         &fixture.r1cs,
         &fixture.ptau,
         &init,
@@ -974,14 +975,14 @@ fn import_and_export_point_errors_preserve_destinations() {
         &setup::SetupOptions::default(),
     )
     .unwrap();
-    snarkrs_ceremony::bellman::export_bellman(&init, &mpcparams).unwrap();
+    snarkrs_ceremony::bellman::export_bellman::<Bn254>(&init, &mpcparams).unwrap();
     // Six header points, the two-point IC array, then the H count and its first point.
     let h_count = 2 * 64 + 2 * 128 + 64 + 128 + 4 + 2 * 64;
     let bytes = std::fs::read(&mpcparams).unwrap();
     assert_eq!(bytes[h_count..h_count + 4], 511u32.to_be_bytes());
     corrupt_be(&mpcparams, h_count + 4, 64);
     assert_preserved_on(&fixture.dir.join("imported.zkey"), malformed_point, |out| {
-        snarkrs_ceremony::bellman::import_bellman(&init, &mpcparams, out, None).map(|_| ())
+        snarkrs_ceremony::bellman::import_bellman::<Bn254>(&init, &mpcparams, out, None).map(|_| ())
     });
 }
 
@@ -993,7 +994,7 @@ fn unaccelerated_writers_replace_destinations_without_leftovers() {
     let out = fixture.dir.join("out");
     std::fs::create_dir_all(&out).unwrap();
     let init = fixture.dir.join("init.zkey");
-    setup::setup_options_of::<Bn254>(
+    setup::setup::<Bn254>(
         &fixture.r1cs,
         &fixture.ptau,
         &init,
@@ -1017,9 +1018,10 @@ fn unaccelerated_writers_replace_destinations_without_leftovers() {
     for name in &names {
         std::fs::write(out.join(name), b"existing destination").unwrap();
     }
-    phase1::ptau_new(9, &out.join("new.ptau")).unwrap();
-    snarkrs_ceremony::challenge::export_challenge(&fixture.ptau, &out.join("challenge")).unwrap();
-    snarkrs_ceremony::bellman::export_bellman(&init, &out.join("bellman")).unwrap();
+    phase1::ptau_new::<Bn254>(9, &out.join("new.ptau")).unwrap();
+    snarkrs_ceremony::challenge::export_challenge::<Bn254>(&fixture.ptau, &out.join("challenge"))
+        .unwrap();
+    snarkrs_ceremony::bellman::export_bellman::<Bn254>(&init, &out.join("bellman")).unwrap();
     // `init` has no phase-2 contribution, which the default exports refuse; this test is
     // about the staged writer, not that check.
     snarkrs_ceremony::solidity::export_solidity_verifier_with(
@@ -1162,7 +1164,7 @@ fn zkey_verify_r1cs_leaves_neighbouring_files_alone() {
     let key = dir.join("final.zkey");
     let neighbour = dir.join("final.verify-init.zkey");
     let init = fixture.dir.join("init.zkey");
-    setup::setup_options_of::<Bn254>(
+    setup::setup::<Bn254>(
         &fixture.r1cs,
         &fixture.ptau,
         &init,
@@ -1170,7 +1172,7 @@ fn zkey_verify_r1cs_leaves_neighbouring_files_alone() {
         &setup::SetupOptions::default(),
     )
     .unwrap();
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &init,
         &key,
         None,
@@ -1183,7 +1185,7 @@ fn zkey_verify_r1cs_leaves_neighbouring_files_alone() {
     .unwrap();
     std::fs::write(&neighbour, b"user file").unwrap();
     let before = entries(&dir);
-    contribute::verify_options_of::<Bn254>(
+    contribute::verify::<Bn254>(
         contribute::ZkeyVerifyFrom::R1cs {
             r1cs: &fixture.r1cs,
             setup_msm: &CpuMsm::new(),
@@ -1199,7 +1201,7 @@ fn zkey_verify_r1cs_leaves_neighbouring_files_alone() {
     assert_eq!(std::fs::read(&neighbour).unwrap(), b"user file");
     assert_eq!(entries(&dir), before, "scratch key left behind");
     let msm = FailMsm::new("msm_g1", 1);
-    let error = contribute::verify_options_of::<Bn254>(
+    let error = contribute::verify::<Bn254>(
         contribute::ZkeyVerifyFrom::R1cs {
             r1cs: &fixture.r1cs,
             setup_msm: &msm,

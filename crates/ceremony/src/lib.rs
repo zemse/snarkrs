@@ -13,7 +13,7 @@
 //!   **big-endian**, with the two halves of a G2 coordinate swapped. The first three are
 //!   decoded in [`snarkrs_formats::binfile`], which cites the snarkjs line each was read from;
 //!   the fourth lives in [`transcript`], deliberately in different functions from the
-//!   on-disk codecs in [`write`].
+//!   on-disk codecs in [`write`](mod@crate::write).
 //! * **Two shipped snarkjs bugs are part of the format.** `hashHPoints` forgets to
 //!   subtract the chunk offset (`zkey_new.js:511`) and so hashes `domainSize` points
 //!   after announcing `domainSize - 1`, reading one G1 point past the end of ptau section
@@ -33,10 +33,10 @@
 //! only by the prime in its header, which `snarkrs_formats::probe` reads for a caller that
 //! has to pick the instance.
 //!
-//! Module map: [`r1cs`] and [`ptau`] read the two inputs, [`write`] is the container
-//! writer every output goes through, [`transcript`] is the hash-and-RNG layer shared by
-//! both phases, [`accel`] is the CPU side of the two seams a GPU can take over, and
-//! [`phase1`], [`prepare`], [`setup`], [`contribute`] and [`vkey`] are the commands.
+//! Module map: [`r1cs`] and [`ptau`] read the two inputs, [`write`](mod@crate::write) is
+//! the container writer every output goes through, [`transcript`] is the hash-and-RNG layer
+//! shared by both phases, [`accel`] is the CPU side of the two seams a GPU can take over,
+//! and [`phase1`], [`prepare`], [`setup`], [`contribute`] and [`vkey`] are the commands.
 //! [`challenge`] and [`bellman`] are the two ways to contribute without the `.ptau` or
 //! `.zkey` in hand, and [`solidity`] writes the on-chain verifier.
 //! [`r1cs_export`], [`wtns_check`] and [`ptau_export`] hold the commands that inspect or

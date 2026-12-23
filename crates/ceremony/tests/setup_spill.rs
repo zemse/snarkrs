@@ -82,7 +82,7 @@ fn spilled_setup_is_the_in_ram_bytes() {
         let dir = tmp_dir(circuit);
         let ram = dir.join("ram.zkey");
         let spilled = dir.join("spilled.zkey");
-        let want = setup::setup_options_of::<Bn254>(
+        let want = setup::setup::<Bn254>(
             &r1cs,
             &ptau,
             &ram,
@@ -93,7 +93,7 @@ fn spilled_setup_is_the_in_ram_bytes() {
             },
         )
         .unwrap();
-        let got = setup::setup_options_of::<Bn254>(
+        let got = setup::setup::<Bn254>(
             &r1cs,
             &ptau,
             &spilled,
@@ -164,7 +164,7 @@ fn verify_cases<C: CeremonyCurve>(
     let dir = tmp_dir(test);
     let init = dir.join("init.zkey");
     let good = dir.join("good.zkey");
-    setup::setup_options_of::<C>(
+    setup::setup::<C>(
         r1cs,
         ptau,
         &init,
@@ -175,7 +175,7 @@ fn verify_cases<C: CeremonyCurve>(
         },
     )
     .unwrap();
-    contribute::contribute_source_of::<C>(
+    contribute::contribute::<C>(
         &init,
         &good,
         None,
@@ -184,7 +184,7 @@ fn verify_cases<C: CeremonyCurve>(
     )
     .unwrap();
     let verify = |key: &Path, check: Check, spill: &Spill| {
-        contribute::verify_options_of::<C>(
+        contribute::verify::<C>(
             contribute::ZkeyVerifyFrom::R1cs {
                 r1cs,
                 setup_msm: msm,
@@ -201,7 +201,7 @@ fn verify_cases<C: CeremonyCurve>(
         )
     };
     let verify_init = |key: &Path, check: Check, spill: &Spill| {
-        contribute::verify_options_of::<C>(
+        contribute::verify::<C>(
             contribute::ZkeyVerifyFrom::Init(&init),
             ptau,
             key,

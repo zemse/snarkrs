@@ -125,7 +125,7 @@ fn fixtures(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
     }
     let init = dir.join("init.zkey");
     let z1 = dir.join("z1.zkey");
-    snarkrs_ceremony::setup::setup_options_of::<Bn254>(
+    snarkrs_ceremony::setup::setup::<Bn254>(
         &r1cs,
         &ptau,
         &init,
@@ -133,7 +133,7 @@ fn fixtures(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
         &snarkrs_ceremony::setup::SetupOptions::default(),
     )
     .unwrap();
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &init,
         &z1,
         Some("first"),
@@ -145,7 +145,7 @@ fn fixtures(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
 }
 
 fn assert_verifies(bin: &str, ptau: &Path, init: &Path, zkey: &Path, names: &[&str]) {
-    let report = contribute::verify_options_of::<Bn254>(
+    let report = contribute::verify::<Bn254>(
         contribute::ZkeyVerifyFrom::Init(init),
         ptau,
         zkey,
@@ -192,7 +192,7 @@ fn export_bellman_is_byte_identical_to_snarkjs() {
     for (i, zkey) in inputs.iter().enumerate() {
         let ours = dir.join(format!("{i}.ours.mpcparams"));
         let theirs = dir.join(format!("{i}.snarkjs.mpcparams"));
-        bellman::export_bellman(zkey, &ours).unwrap();
+        bellman::export_bellman::<Bn254>(zkey, &ours).unwrap();
         snarkjs(&bin, &["zkey", "export", "bellman", s(zkey), s(&theirs)]);
         assert_same_bytes(&format!("export bellman {zkey:?}"), &ours, &theirs);
     }
@@ -209,10 +209,10 @@ fn contribute_and_import_are_byte_identical_to_snarkjs() {
         return;
     };
     let mp = dir.join("z1.mpcparams");
-    bellman::export_bellman(&z1, &mp).unwrap();
+    bellman::export_bellman::<Bn254>(&z1, &mp).unwrap();
 
     let resp = dir.join("resp.ours.mpcparams");
-    bellman::bellman_contribute_source_of::<Bn254>(
+    bellman::bellman_contribute::<Bn254>(
         &mp,
         &resp,
         KeySource::Rng(rng_from_entropy_with(&os_bytes(5), "bellman entropy")),
@@ -255,7 +255,7 @@ await curve.terminate();
 
     let ours = dir.join("z2.ours.zkey");
     let theirs = dir.join("z2.snarkjs.zkey");
-    let rep = bellman::import_bellman(&z1, &resp, &ours, Some("via bellman")).unwrap();
+    let rep = bellman::import_bellman::<Bn254>(&z1, &resp, &ours, Some("via bellman")).unwrap();
     assert_eq!((rep.n_prior, rep.contribution_hashes.len()), (1, 2));
     snarkjs(
         &bin,
@@ -284,7 +284,7 @@ fn responses_cross_import_between_snarkjs_and_ours() {
         return;
     };
     let mp = dir.join("z1.mpcparams");
-    bellman::export_bellman(&z1, &mp).unwrap();
+    bellman::export_bellman::<Bn254>(&z1, &mp).unwrap();
 
     let r_theirs = dir.join("theirs.mpcparams");
     snarkjs(
@@ -300,11 +300,11 @@ fn responses_cross_import_between_snarkjs_and_ours() {
         ],
     );
     let z_ours = dir.join("imported_by_us.zkey");
-    bellman::import_bellman(&z1, &r_theirs, &z_ours, Some("from snarkjs")).unwrap();
+    bellman::import_bellman::<Bn254>(&z1, &r_theirs, &z_ours, Some("from snarkjs")).unwrap();
     assert_verifies(&bin, &ptau, &init, &z_ours, &["first", "from snarkjs"]);
 
     let r_ours = dir.join("ours.mpcparams");
-    bellman::bellman_contribute_source_of::<Bn254>(
+    bellman::bellman_contribute::<Bn254>(
         &mp,
         &r_ours,
         KeySource::Entropy("our entropy"),
@@ -329,7 +329,7 @@ fn responses_cross_import_between_snarkjs_and_ours() {
     // A response built on a different chain is refused: this sibling of z1 has a
     // different first contribution.
     let sibling = dir.join("sibling.zkey");
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &init,
         &sibling,
         Some("first"),
@@ -337,7 +337,8 @@ fn responses_cross_import_between_snarkjs_and_ours() {
         &CpuKeyScale,
     )
     .unwrap();
-    let err = bellman::import_bellman(&sibling, &r_ours, &dir.join("x.zkey"), None).unwrap_err();
+    let err =
+        bellman::import_bellman::<Bn254>(&sibling, &r_ours, &dir.join("x.zkey"), None).unwrap_err();
     assert!(err.to_string().contains("previous contribution 0"), "{err}");
 
     std::fs::remove_dir_all(&dir).ok();

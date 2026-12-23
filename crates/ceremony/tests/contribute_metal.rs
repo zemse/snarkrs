@@ -9,8 +9,8 @@
 //! Both phases are made comparable the same way. A beacon is a pure function of its
 //! inputs and needs nothing. A contribution mixes 64 OS-random bytes into its seed by
 //! design, so both runs are handed the same pinned RNG:
-//! [`phase1::contribute_with`] for phase 1 and [`contribute::contribute_with`] for phase
-//! 2, the latter made public by this milestone for exactly this comparison.
+//! [`phase1::contribute_with_params`] for phase 1 and [`contribute::contribute`] with a
+//! [`snarkrs_ceremony::KeySource::Rng`] for phase 2.
 //!
 //! Every test runs the whole matrix twice, once at the shipped crossover and once with
 //! [`MetalKeyScale::with_min_points`] at 1. The second pass is not redundant: at the
@@ -140,7 +140,7 @@ fn zkey_beacon_is_byte_identical_across_backends() {
         for (name, zkey) in &inputs {
             let cpu = dir.join(format!("{name}.{label}.cpu.zkey"));
             let gpu = dir.join(format!("{name}.{label}.metal.zkey"));
-            let a = contribute::contribute_source_of::<Bn254>(
+            let a = contribute::contribute::<Bn254>(
                 zkey,
                 &cpu,
                 None,
@@ -151,7 +151,7 @@ fn zkey_beacon_is_byte_identical_across_backends() {
                 &CpuKeyScale,
             )
             .unwrap();
-            let b = contribute::contribute_source_of::<Bn254>(
+            let b = contribute::contribute::<Bn254>(
                 zkey,
                 &gpu,
                 None,
@@ -181,7 +181,7 @@ fn zkey_contribute_is_byte_identical_across_backends() {
             // The same pinned stream to both, so the two runs draw the same delta and any
             // difference left in the file is the arithmetic.
             let rng = || rng_from_entropy_with(&os_bytes(), "metal comparison");
-            let a = contribute::contribute_source_of::<Bn254>(
+            let a = contribute::contribute::<Bn254>(
                 zkey,
                 &cpu,
                 None,
@@ -189,14 +189,8 @@ fn zkey_contribute_is_byte_identical_across_backends() {
                 &CpuKeyScale,
             )
             .unwrap();
-            let b = contribute::contribute_source_of::<Bn254>(
-                zkey,
-                &gpu,
-                None,
-                KeySource::Rng(rng()),
-                &key,
-            )
-            .unwrap();
+            let b = contribute::contribute::<Bn254>(zkey, &gpu, None, KeySource::Rng(rng()), &key)
+                .unwrap();
             assert_eq!(a.hash, b.hash, "{name} ({label}): contribution hash");
             assert_same_bytes(&format!("zkey contribute {name} ({label})"), &cpu, &gpu);
         }
@@ -209,7 +203,7 @@ fn zkey_contribute_is_byte_identical_across_backends() {
 /// smallest input where the device sees a full chunk in both groups.
 fn ptau_inputs(dir: &Path) -> Vec<(String, PathBuf)> {
     let fresh = dir.join("new_10.ptau");
-    phase1::ptau_new(10, &fresh).unwrap();
+    phase1::ptau_new::<Bn254>(10, &fresh).unwrap();
     let mut out = vec![("new_10".to_owned(), fresh)];
     let local = bench_path("ptau/local_13.ptau");
     if local.is_file() {
@@ -229,7 +223,7 @@ fn ptau_beacon_is_byte_identical_across_backends() {
         for (name, ptau) in &inputs {
             let cpu = dir.join(format!("{name}.{label}.cpu.ptau"));
             let gpu = dir.join(format!("{name}.{label}.metal.ptau"));
-            let a = phase1::contribute_source_of::<Bn254>(
+            let a = phase1::contribute::<Bn254>(
                 ptau,
                 &cpu,
                 None,
@@ -240,7 +234,7 @@ fn ptau_beacon_is_byte_identical_across_backends() {
                 &CpuKeyScale,
             )
             .unwrap();
-            let b = phase1::contribute_source_of::<Bn254>(
+            let b = phase1::contribute::<Bn254>(
                 ptau,
                 &gpu,
                 None,
@@ -278,9 +272,11 @@ fn ptau_contribute_is_byte_identical_across_backends() {
                 name: Some("metal comparison".into()),
                 ..Default::default()
             };
-            let a = phase1::contribute_with_of::<Bn254>(ptau, &cpu, params(), rng(), &CpuKeyScale)
-                .unwrap();
-            let b = phase1::contribute_with_of::<Bn254>(ptau, &gpu, params(), rng(), &key).unwrap();
+            let a =
+                phase1::contribute_with_params::<Bn254>(ptau, &cpu, params(), rng(), &CpuKeyScale)
+                    .unwrap();
+            let b =
+                phase1::contribute_with_params::<Bn254>(ptau, &gpu, params(), rng(), &key).unwrap();
             assert_eq!(
                 a.response_hash, b.response_hash,
                 "{name} ({label}): response hash"
@@ -375,8 +371,8 @@ fn snarkjs_verifies_a_metal_ptau_chain() {
     let fresh = dir.join("new_10.ptau");
     let contributed = dir.join("c_10.ptau");
     let final_ = dir.join("cb_10.ptau");
-    phase1::ptau_new(10, &fresh).unwrap();
-    phase1::contribute_source_of::<Bn254>(
+    phase1::ptau_new::<Bn254>(10, &fresh).unwrap();
+    phase1::contribute::<Bn254>(
         &fresh,
         &contributed,
         None,
@@ -384,7 +380,7 @@ fn snarkjs_verifies_a_metal_ptau_chain() {
         &key,
     )
     .unwrap();
-    phase1::contribute_source_of::<Bn254>(
+    phase1::contribute::<Bn254>(
         &contributed,
         &final_,
         None,
@@ -431,7 +427,7 @@ fn snarkjs_verifies_a_metal_zkey_contribution() {
 
     let contributed = dir.join("c1.zkey");
     let final_ = dir.join("c2.zkey");
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &init,
         &contributed,
         Some("metal comparison"),
@@ -439,7 +435,7 @@ fn snarkjs_verifies_a_metal_zkey_contribution() {
         &key,
     )
     .unwrap();
-    contribute::contribute_source_of::<Bn254>(
+    contribute::contribute::<Bn254>(
         &contributed,
         &final_,
         Some("final"),

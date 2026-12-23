@@ -121,7 +121,7 @@ fn compare(dir: &Path, name: &str, label: &str, ptau: &Path, fft: &MetalGroupFft
     let gpu = dir.join(format!("{name}.{label}.metal.ptau"));
 
     let t = Instant::now();
-    prepare::prepare_phase2_options_of::<Bn254>(
+    prepare::prepare_phase2::<Bn254>(
         ptau,
         &cpu,
         &CpuGroupFft,
@@ -131,13 +131,7 @@ fn compare(dir: &Path, name: &str, label: &str, ptau: &Path, fft: &MetalGroupFft
     let cpu_s = t.elapsed().as_secs_f64();
 
     let t = Instant::now();
-    prepare::prepare_phase2_options_of::<Bn254>(
-        ptau,
-        &gpu,
-        fft,
-        &prepare::PrepareOptions::default(),
-    )
-    .unwrap();
+    prepare::prepare_phase2::<Bn254>(ptau, &gpu, fft, &prepare::PrepareOptions::default()).unwrap();
     let gpu_s = t.elapsed().as_secs_f64();
 
     eprintln!(
@@ -159,9 +153,9 @@ fn compare(dir: &Path, name: &str, label: &str, ptau: &Path, fft: &MetalGroupFft
 /// then adds real prior contributions and the block sizes that straddle the crossover.
 fn inputs(dir: &Path) -> Vec<(String, PathBuf)> {
     let fresh = dir.join("new_10.ptau");
-    phase1::ptau_new(10, &fresh).unwrap();
+    phase1::ptau_new::<Bn254>(10, &fresh).unwrap();
     let beaconed = dir.join("beacon_10.ptau");
-    phase1::contribute_source_of::<Bn254>(
+    phase1::contribute::<Bn254>(
         &fresh,
         &beaconed,
         None,
@@ -236,7 +230,7 @@ fn a_spilled_prepare_on_the_device_is_the_cpus_bytes() {
     let (_, ptau) = inputs(&dir).swap_remove(1);
     let cpu = dir.join("cpu.ptau");
     let gpu = dir.join("spilled.metal.ptau");
-    prepare::prepare_phase2_options_of::<Bn254>(
+    prepare::prepare_phase2::<Bn254>(
         &ptau,
         &cpu,
         &CpuGroupFft,
@@ -247,7 +241,7 @@ fn a_spilled_prepare_on_the_device_is_the_cpus_bytes() {
         policy: RamPolicy::Limit(64 << 10),
         dir: None,
     };
-    prepare::prepare_phase2_options_of::<Bn254>(
+    prepare::prepare_phase2::<Bn254>(
         &ptau,
         &gpu,
         &fft,
@@ -353,13 +347,8 @@ fn snarkjs_verifies_a_metal_prepared_ptau() {
     }
     let dir = tmp_dir("snarkjs");
     let out = dir.join("local_13.metal.ptau");
-    prepare::prepare_phase2_options_of::<Bn254>(
-        &ptau,
-        &out,
-        &fft,
-        &prepare::PrepareOptions::default(),
-    )
-    .unwrap();
+    prepare::prepare_phase2::<Bn254>(&ptau, &out, &fft, &prepare::PrepareOptions::default())
+        .unwrap();
 
     let res = resources::snarkjs_at(&bin)
         .args(["powersoftau", "verify", out.to_str().unwrap()])

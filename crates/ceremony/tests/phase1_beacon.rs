@@ -27,7 +27,7 @@ fn tmp_dir(test: &str) -> PathBuf {
 }
 
 fn contribute(from: &Path, to: &Path) {
-    phase1::contribute_with_of::<Bn254>(
+    phase1::contribute_with_params::<Bn254>(
         from,
         to,
         ContributionParams {
@@ -41,7 +41,7 @@ fn contribute(from: &Path, to: &Path) {
 }
 
 fn beacon(from: &Path, to: &Path) {
-    phase1::contribute_source_of::<Bn254>(
+    phase1::contribute::<Bn254>(
         from,
         to,
         None,
@@ -64,7 +64,7 @@ fn verify(path: &Path, options: PtauVerifyOptions) -> Result<phase1::PtauVerifyR
             spill: Spill::off(),
             ..options
         };
-        let r = phase1::verify_options_of::<snarkrs_field::Bn254>(&path, &options);
+        let r = phase1::verify::<snarkrs_field::Bn254>(&path, &options);
         let _ = tx.send(r.map_err(|e| e.to_string()));
     });
     rx.recv_timeout(Duration::from_secs(60))
@@ -97,7 +97,7 @@ fn a_beacon_over_the_bound_is_refused_before_any_round() {
         dir.join("c1.ptau"),
         dir.join("b.ptau"),
     );
-    phase1::ptau_new(4, &new).unwrap();
+    phase1::ptau_new::<Bn254>(4, &new).unwrap();
     contribute(&new, &c1);
     beacon(&c1, &b);
     verify(&b, PtauVerifyOptions::default()).unwrap();
@@ -132,7 +132,7 @@ fn a_beacon_over_the_bound_is_refused_before_any_round() {
 fn a_chain_of_many_beacons_verifies() {
     let dir = tmp_dir("many");
     let mut cur = dir.join("0.ptau");
-    phase1::ptau_new(3, &cur).unwrap();
+    phase1::ptau_new::<Bn254>(3, &cur).unwrap();
     let mut kinds = Vec::new();
     for i in 1..=9 {
         let next = dir.join(format!("{i}.ptau"));
@@ -169,7 +169,7 @@ fn a_chain_of_beacons_alone_is_refused_under_strict() {
         dir.join("c1.ptau"),
         dir.join("cb.ptau"),
     );
-    phase1::ptau_new(4, &new).unwrap();
+    phase1::ptau_new::<Bn254>(4, &new).unwrap();
     beacon(&new, &b);
     let report = verify(&b, PtauVerifyOptions::default()).unwrap();
     assert_eq!(report.contribution_kinds, [ContributionKind::Beacon]);

@@ -36,14 +36,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let t = Instant::now();
     match step.as_str() {
         "new" => {
-            phase1::ptau_new_of::<C>(args[1].parse()?, arg(2)?)?;
+            phase1::ptau_new::<C>(args[1].parse()?, arg(2)?)?;
         }
         "contribute" => {
             let params = ContributionParams {
                 name: Some("bench".into()),
                 ..Default::default()
             };
-            phase1::contribute_with_of::<C>(
+            phase1::contribute_with_params::<C>(
                 arg(1)?,
                 arg(2)?,
                 params,
@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )?;
         }
         "beacon" => {
-            phase1::contribute_source_of::<C>(
+            phase1::contribute::<C>(
                 arg(1)?,
                 arg(2)?,
                 Some("bench beacon"),
@@ -63,17 +63,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                 C::cpu_key_scale(),
             )?;
         }
-        "prepare" => prepare::prepare_phase2_options_of::<C>(
+        "prepare" => prepare::prepare_phase2::<C>(
             arg(1)?,
             arg(2)?,
             C::cpu_group_fft(),
             &prepare::PrepareOptions::default(),
         )?,
         "verify" => {
-            phase1::verify_options_of::<C>(arg(1)?, &phase1::PtauVerifyOptions::default())?;
+            phase1::verify::<C>(arg(1)?, &phase1::PtauVerifyOptions::default())?;
         }
         "setup" => {
-            setup::setup_options_of::<C>(
+            setup::setup::<C>(
                 arg(1)?,
                 arg(2)?,
                 arg(3)?,
@@ -82,7 +82,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )?;
         }
         "zkey-contribute" => {
-            contribute::contribute_source_of::<C>(
+            contribute::contribute::<C>(
                 arg(1)?,
                 arg(2)?,
                 Some("bench"),
@@ -92,7 +92,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         "zkey-verify" => {
             let msm = C::cpu_msm();
-            contribute::verify_options_of::<C>(
+            contribute::verify::<C>(
                 contribute::ZkeyVerifyFrom::R1cs {
                     r1cs: arg(1)?,
                     setup_msm: msm.as_ref(),

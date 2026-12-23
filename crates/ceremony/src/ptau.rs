@@ -46,7 +46,6 @@
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
-use snarkrs_field::Bn254;
 use snarkrs_formats::binfile::{self, BinFile, Cursor, Scan};
 use snarkrs_formats::ZkeyError;
 
@@ -56,8 +55,7 @@ use crate::transcript::{
     PARTIAL_HASH_BYTES,
 };
 use crate::{
-    check_modulus, CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, SG1,
-    SG2,
+    check_modulus, CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group,
 };
 
 /// `.ptau` magic (`powersoftau_new.js:75`).
@@ -603,7 +601,7 @@ impl<C: CeremonyCurve> Ptau<C> {
     }
 
     /// The same block as [`Ptau::lagrange_block_g1`] or [`Ptau::lagrange_block_g2`],
-    /// undecoded: `stride` is [`SG1`] or [`SG2`]. The checks are theirs, and so are the
+    /// undecoded: `stride` is [`crate::SG1`] or [`crate::SG2`] on BN254, `C::SG1` or `C::SG2` on any curve. The checks are theirs, and so are the
     /// errors.
     pub fn lagrange_block_bytes(
         &self,
@@ -645,7 +643,7 @@ impl<C: CeremonyCurve> Ptau<C> {
         // `ppot_0080_15.ptau` that breaks `e(g1_s, g2_spx) == e(g1_sx, g2_sp)` for record 0
         // and no other, since every later record is seeded from the stored
         // `next_challenge`.
-        self.contributions_from(&crate::phase1::first_challenge_hash_of::<C>(
+        self.contributions_from(&crate::phase1::first_challenge_hash::<C>(
             self.header.ceremony_power,
         ))
     }
@@ -697,9 +695,7 @@ impl<C: CeremonyCurve> Ptau<C> {
         let section = match self.section(S_CONTRIBUTIONS) {
             Ok(data) => data,
             Err(CeremonyError::Zkey(ZkeyError::MissingSection(_))) => {
-                return Ok(crate::phase1::first_challenge_hash_of::<C>(
-                    self.header.power,
-                ))
+                return Ok(crate::phase1::first_challenge_hash::<C>(self.header.power))
             }
             Err(e) => return Err(e),
         };
@@ -723,9 +719,7 @@ impl<C: CeremonyCurve> Ptau<C> {
         }
         match last {
             Some(d) => Ok(d),
-            None => Ok(crate::phase1::first_challenge_hash_of::<C>(
-                self.header.power,
-            )),
+            None => Ok(crate::phase1::first_challenge_hash::<C>(self.header.power)),
         }
     }
 
@@ -748,7 +742,7 @@ impl<C: CeremonyCurve> Ptau<C> {
                     _ => s.len as u64,
                 },
                 present: s.len as u64,
-                expected: expected_section_bytes_of::<C>(s.id, self.header.power),
+                expected: expected_section_bytes::<C>(s.id, self.header.power),
             });
         }
         let summaries = self
@@ -787,7 +781,7 @@ impl<C: CeremonyCurve> Ptau<C> {
         for &id in layout {
             let len = match id {
                 S_CONTRIBUTIONS => reports.iter().find(|r| r.id == id)?.declared,
-                _ => expected_section_bytes_of::<C>(id, self.header.power)?,
+                _ => expected_section_bytes::<C>(id, self.header.power)?,
             };
             total = total.checked_add(SECTION_FRAMING)?.checked_add(len)?;
         }
@@ -929,22 +923,11 @@ pub fn expected_section_elements(id: u32, power: u32) -> Option<u64> {
     })
 }
 
-/// Expected byte length of a section for a given `power`, or `None` for section 7, whose
-/// length is genuinely variable and self-checking. Section 1 is a fixed 44 bytes on BN254;
-/// everything else is [`expected_section_elements`] times the point size.
-pub fn expected_section_bytes(id: u32, power: u32) -> Option<u64> {
-    if id == S_HEADER {
-        return Some(PtauHeader::BYTES as u64);
-    }
-    let stride = match id {
-        S_TAU_G2 | S_BETA_G2 | S_LAGRANGE_TAU_G2 => SG2 as u64,
-        _ => SG1 as u64,
-    };
-    expected_section_elements(id, power)?.checked_mul(stride)
-}
-
-/// [`expected_section_bytes`] on `C`.
-pub fn expected_section_bytes_of<C: CeremonyCurve>(id: u32, power: u32) -> Option<u64> {
+/// Expected byte length of a section on `C` for a given `power`, or `None` for section 7,
+/// whose length is genuinely variable and self-checking. Section 1 is the header,
+/// [`PtauHeader::bytes`]; everything else is [`expected_section_elements`] times the point
+/// size.
+pub fn expected_section_bytes<C: CeremonyCurve>(id: u32, power: u32) -> Option<u64> {
     if id == S_HEADER {
         return Some(PtauHeader::bytes::<C>() as u64);
     }
@@ -969,19 +952,14 @@ pub struct PtauChoice {
     pub complete: bool,
 }
 
-/// Every `.ptau` in `dir` that opens, sorted by power and then by path so the pick is not
-/// a function of directory order.
+/// Every `.ptau` on `C` in `dir` that opens, sorted by power and then by path so the pick is
+/// not a function of directory order.
 ///
-/// A file that does not parse is skipped rather than reported: the directory is a pile of
-/// downloads, not a manifest, and a truncated transfer is precisely what a strict open
-/// rejects. Use [`Ptau::open_lenient`] on a specific path to find out why one was skipped.
-pub fn scan_dir(dir: &Path) -> Result<Vec<PtauChoice>, CeremonyError> {
-    scan_dir_of::<Bn254>(dir)
-}
-
-/// [`scan_dir`] for the files on `C`; a file on the other curve is skipped like any other
-/// that does not open.
-pub fn scan_dir_of<C: CeremonyCurve>(dir: &Path) -> Result<Vec<PtauChoice>, CeremonyError> {
+/// A file that does not parse is skipped rather than reported, and so is a file on the
+/// other curve: the directory is a pile of downloads, not a manifest, and a truncated
+/// transfer is precisely what a strict open rejects. Use [`Ptau::open_lenient`] on a
+/// specific path to find out why one was skipped.
+pub fn scan_dir<C: CeremonyCurve>(dir: &Path) -> Result<Vec<PtauChoice>, CeremonyError> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
@@ -1017,15 +995,10 @@ pub fn pick(candidates: &[PtauChoice], cir_power: u32) -> Option<&PtauChoice> {
 }
 
 /// [`scan_dir`] then [`pick`], the whole of `g16 ptau pick`.
-pub fn pick_in_dir(dir: &Path, cir_power: u32) -> Result<Option<PtauChoice>, CeremonyError> {
-    pick_in_dir_of::<Bn254>(dir, cir_power)
-}
-
-/// [`pick_in_dir`] among the files on `C`.
-pub fn pick_in_dir_of<C: CeremonyCurve>(
+pub fn pick_in_dir<C: CeremonyCurve>(
     dir: &Path,
     cir_power: u32,
 ) -> Result<Option<PtauChoice>, CeremonyError> {
-    let candidates = scan_dir_of::<C>(dir)?;
+    let candidates = scan_dir::<C>(dir)?;
     Ok(pick(&candidates, cir_power).cloned())
 }

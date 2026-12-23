@@ -45,7 +45,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use rayon::prelude::*;
-use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, FftField, Field};
+use snarkrs_field::{AffineRepr, CurveGroup, DomainOf, FftField, Field};
 use snarkrs_formats::binfile;
 use snarkrs_formats::zkey::Header;
 use snarkrs_msm::KeyScale;
@@ -188,14 +188,9 @@ fn export_h<C: CeremonyCurve>(
     Ok(affine)
 }
 
-/// Write the zkey at `zkey` as a bellman `MPCParameters` file. Backs `snarkjs zkey export
-/// bellman`.
-pub fn export_bellman(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
-    export_bellman_of::<Bn254>(zkey, out)
-}
-
-/// [`export_bellman`] on `C`, the curve of the zkey.
-pub fn export_bellman_of<C: CeremonyCurve>(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
+/// Write the zkey at `zkey`, on `C`, as a bellman `MPCParameters` file. Backs `snarkjs zkey
+/// export bellman`.
+pub fn export_bellman<C: CeremonyCurve>(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
     crate::write::staged(out, |stage| export_bellman_inner::<C>(zkey, stage))
 }
 
@@ -300,7 +295,7 @@ impl<R: Read> Reader<R> {
 /// A [`KeySource::Beacon`] is refused: the format records no kind, and snarkjs has no
 /// beacon form of the command. [`KeySource::Rng`] is the hook a run is held against
 /// snarkjs' bytes with.
-pub fn bellman_contribute_source_of<C: CeremonyCurve>(
+pub fn bellman_contribute<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
     source: KeySource<'_>,
@@ -425,19 +420,9 @@ fn import_failed(what: &str) -> CeremonyError {
     CeremonyError::Verification(what.to_owned())
 }
 
-/// Import the `.mpcparams` at `mpcparams` onto `zkey_old`, writing `zkey_new`. `name`
-/// labels every contribution the file adds. Backs `snarkjs zkey import bellman`.
-pub fn import_bellman(
-    zkey_old: &Path,
-    mpcparams: &Path,
-    zkey_new: &Path,
-    name: Option<&str>,
-) -> Result<BellmanImport, CeremonyError> {
-    import_bellman_of::<Bn254>(zkey_old, mpcparams, zkey_new, name)
-}
-
-/// [`import_bellman`] on `C`, the curve of `zkey_old`.
-pub fn import_bellman_of<C: CeremonyCurve>(
+/// Import the `.mpcparams` at `mpcparams` onto `zkey_old`, on `C`, writing `zkey_new`.
+/// `name` labels every contribution the file adds. Backs `snarkjs zkey import bellman`.
+pub fn import_bellman<C: CeremonyCurve>(
     zkey_old: &Path,
     mpcparams: &Path,
     zkey_new: &Path,
@@ -602,6 +587,7 @@ fn import_bellman_inner<C: CeremonyCurve>(
 mod tests {
     use super::*;
     use crate::{CpuGroupFft, CpuKeyScale};
+    use snarkrs_field::Bn254;
     use snarkrs_field::{Fr, G1Affine, G1Projective, UniformRand};
 
     /// Export's H transform followed by import's is the identity on any vector whose DFT
