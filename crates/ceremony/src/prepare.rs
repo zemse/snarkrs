@@ -62,7 +62,7 @@ use ark_ec::short_weierstrass::{Affine, Projective};
 use rayon::prelude::*;
 use snarkrs_field::raw::{RawFq, RawFq2};
 use snarkrs_field::{
-    raw::RawField, FftField, Field, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, One, Zero,
+    raw::RawField, Bn254, FftField, Field, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, One, Zero,
 };
 use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
@@ -181,14 +181,14 @@ impl PrepareCurve for snarkrs_field::g1::Config {
         src.g1_points(id, 0, n)
     }
     fn write_block(out: &mut BinFileWriter, block: &[G1Affine]) -> Result<(), CeremonyError> {
-        out.write_g1_slice(block)
+        out.write_g1_slice::<Bn254>(block)
     }
     const SG: usize = SG1;
     fn decode(b: &[u8]) -> Result<G1Affine, ZkeyError> {
         binfile::g1(b)
     }
     fn encode(p: &G1Affine, out: &mut [u8]) {
-        out.copy_from_slice(&crate::write::g1_lem(p));
+        crate::write::g1_lem_into::<Bn254>(p, out);
     }
 }
 
@@ -210,14 +210,14 @@ impl PrepareCurve for snarkrs_field::g2::Config {
         src.g2_points(id, 0, n)
     }
     fn write_block(out: &mut BinFileWriter, block: &[G2Affine]) -> Result<(), CeremonyError> {
-        out.write_g2_slice(block)
+        out.write_g2_slice::<Bn254>(block)
     }
     const SG: usize = SG2;
     fn decode(b: &[u8]) -> Result<G2Affine, ZkeyError> {
         binfile::g2(b)
     }
     fn encode(p: &G2Affine, out: &mut [u8]) {
-        out.copy_from_slice(&crate::write::g2_lem(p));
+        crate::write::g2_lem_into::<Bn254>(p, out);
     }
 }
 

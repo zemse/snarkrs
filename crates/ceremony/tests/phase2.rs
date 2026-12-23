@@ -725,7 +725,7 @@ fn a_header_point_off_the_curve_or_off_the_subgroup_is_refused() {
     // `gamma_2` is at 340: 84 plus two G1 and one G2. G1 has cofactor 1 on BN254, so the
     // subgroup half of the check only ever does work on a G2 point.
     let mut edited = body.clone();
-    edited[340..340 + 128].copy_from_slice(&g2_lem(&off_subgroup_g2()));
+    edited[340..340 + 128].copy_from_slice(&g2_lem::<Bn254>(&off_subgroup_g2()));
     assert!(
         matches!(
             Groth16Header::read(&edited),
@@ -1109,7 +1109,7 @@ fn small_subgroup_b2(bytes: &mut [u8], table: &Table) {
     let at = body(table, 7).0 + first_finite(bytes, table, 7, 128) * 128;
     let p = snarkrs_formats::binfile::g2(&bytes[at..at + 128]).unwrap();
     let moved = snarkrs_field::CurveGroup::into_affine(p + order_10069_point());
-    bytes[at..at + 128].copy_from_slice(&g2_lem(&moved));
+    bytes[at..at + 128].copy_from_slice(&g2_lem::<Bn254>(&moved));
 }
 
 /// Add G to the first finite point of section 5 and subtract it from the next, so the
@@ -1123,7 +1123,7 @@ fn cancel_pair_a(bytes: &mut [u8], table: &Table) {
         let at = start + i * 64;
         let p = snarkrs_formats::binfile::g1(&bytes[at..at + 64]).unwrap();
         let moved = if sign { p + g } else { p - g }.into_affine();
-        bytes[at..at + 64].copy_from_slice(&snarkrs_ceremony::write::g1_lem(&moved));
+        bytes[at..at + 64].copy_from_slice(&snarkrs_ceremony::write::g1_lem::<Bn254>(&moved));
     }
 }
 

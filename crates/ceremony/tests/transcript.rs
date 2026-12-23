@@ -341,14 +341,14 @@ fn uncompressed_is_big_endian_with_c1_first() {
     // The on-disk codec for the same point is little-endian Montgomery, so it shares no
     // bytes with the hashing form.
     assert_ne!(
-        hex(&g1_lem(&G1Affine::generator())),
+        hex(&g1_lem::<Bn254>(&G1Affine::generator())),
         hex(&g1_uncompressed(&G1Affine::generator()))
     );
 }
 
 #[test]
 fn g2_lem_and_g2_uncompressed_disagree_on_purpose() {
-    let lem = g2_lem(&G2Affine::generator());
+    let lem = g2_lem::<Bn254>(&G2Affine::generator());
     let unc = g2_uncompressed(&G2Affine::generator());
     assert_eq!(
         hex(&lem),

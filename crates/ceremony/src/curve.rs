@@ -765,7 +765,7 @@ impl<C: CeremonyCurve> Group<C> for G1 {
         crate::transcript::g1_from_compressed::<C>(b)
     }
     fn write_slice(w: &mut BinFileWriter, points: &[C::G1Affine]) -> Result<(), CeremonyError> {
-        w.write_g1_slice_of::<C>(points)
+        w.write_g1_slice::<C>(points)
     }
     fn sweep(points: &[C::G1Affine], rng: &mut CeremonyRng, sums: &mut [C::G1]) {
         crate::ark::sweep(points, rng, sums)
@@ -829,7 +829,7 @@ impl<C: CeremonyCurve> Group<C> for G2 {
         crate::transcript::g2_from_compressed::<C>(b)
     }
     fn write_slice(w: &mut BinFileWriter, points: &[C::G2Affine]) -> Result<(), CeremonyError> {
-        w.write_g2_slice_of::<C>(points)
+        w.write_g2_slice::<C>(points)
     }
     fn sweep(points: &[C::G2Affine], rng: &mut CeremonyRng, sums: &mut [C::G2]) {
         C::sweep_g2(points, rng, sums)

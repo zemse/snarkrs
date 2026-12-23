@@ -563,7 +563,7 @@ fn import_bellman_inner<C: CeremonyCurve>(
     let mut a: Vec<C::G1> = h.par_iter().map(|p| p.into_group()).collect();
     C::group_ifft_g1(&mut a)?;
     w.start_section(S_H)?;
-    w.write_g1_slice_of::<C>(&C::G1::normalize_batch(&a))?;
+    w.write_g1_slice::<C>(&C::G1::normalize_batch(&a))?;
     w.end_section()?;
 
     let n_l = n_vars - n_public - 1;
@@ -575,7 +575,7 @@ fn import_bellman_inner<C: CeremonyCurve>(
             .par_chunks_exact(sg1)
             .map(g1_from_uncompressed::<C>)
             .collect::<Result<Vec<_>, _>>()?;
-        w.write_g1_slice_of::<C>(&points)?;
+        w.write_g1_slice::<C>(&points)?;
     }
     w.end_section()?;
 
@@ -630,7 +630,7 @@ mod tests {
         let h = G1Projective::normalize_batch(&dft);
         let mut section = Vec::new();
         for p in &h {
-            section.extend_from_slice(&crate::write::g1_lem(p));
+            section.extend_from_slice(&crate::write::g1_lem::<Bn254>(p));
         }
         let exported = export_h::<Bn254>(&section, power).unwrap();
         assert_eq!(exported.len(), n - 1);

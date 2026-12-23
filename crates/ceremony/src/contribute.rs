@@ -222,10 +222,10 @@ impl<C: CeremonyCurve> MpcParamsOf<C> {
         w.write_bytes(&self.cs_hash)?;
         w.write_u32(self.contributions.len() as u32)?;
         for c in &self.contributions {
-            w.write_g1_of::<C>(&c.delta_after)?;
-            w.write_g1_of::<C>(&c.g1_s)?;
-            w.write_g1_of::<C>(&c.g1_sx)?;
-            w.write_g2_of::<C>(&c.g2_spx)?;
+            w.write_g1::<C>(&c.delta_after)?;
+            w.write_g1::<C>(&c.g1_s)?;
+            w.write_g1::<C>(&c.g1_sx)?;
+            w.write_g2::<C>(&c.g2_spx)?;
             w.write_bytes(&c.transcript)?;
             w.write_u32(c.kind.as_u32())?;
             let params = c.params.encode()?;
@@ -474,7 +474,7 @@ fn apply_key_to_section<C: CeremonyCurve>(
     while let Some(points) = done.take() {
         let next = chunks.next();
         let (written, scaled) = rayon::join(
-            || w.write_g1_slice_of::<C>(&points),
+            || w.write_g1_slice::<C>(&points),
             || next.map(scale).transpose(),
         );
         written?;

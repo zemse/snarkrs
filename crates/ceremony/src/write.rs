@@ -29,12 +29,10 @@
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
-use ark_ff::BigInt;
-use snarkrs_field::{BigInteger, Bn254, Field, Fq, Fr, G1Affine, G2Affine, PrimeField};
+use snarkrs_field::{BigInteger, PrimeField};
 
-use crate::{CeremonyCurve, CeremonyError, N8, SG1, SG2};
+use crate::{CeremonyCurve, CeremonyError};
 
 /// Points per buffered write in the slice and repeat helpers. 8192 G2 points is a 1 MB
 /// staging buffer, which is small enough to stay resident and large enough that the
@@ -356,87 +354,50 @@ impl BinFileWriter {
         self.write_bytes(modulus_le)
     }
 
-    /// A base-field coordinate in the stored Montgomery form.
-    pub fn write_fq(&mut self, v: &Fq) -> Result<(), CeremonyError> {
-        self.write_bytes(&fq_lem(v))
-    }
-
-    /// A scalar in ordinary form, which is what a `.r1cs` coefficient uses.
-    pub fn write_fr_plain(&mut self, v: &Fr) -> Result<(), CeremonyError> {
-        self.write_bytes(&fr_plain(v))
-    }
-
-    /// A scalar as `v * R^2`. zkey section 4 and nothing else.
-    pub fn write_fr_double_montgomery(&mut self, v: &Fr) -> Result<(), CeremonyError> {
-        self.write_bytes(&fr_double_montgomery(v))
-    }
-
-    pub fn write_g1(&mut self, p: &G1Affine) -> Result<(), CeremonyError> {
-        self.write_bytes(&g1_lem(p))
-    }
-
-    pub fn write_g2(&mut self, p: &G2Affine) -> Result<(), CeremonyError> {
-        self.write_bytes(&g2_lem(p))
-    }
-
-    /// A run of G1 points through one staging buffer. The point sections are the bulk of
-    /// both file formats, so they are not written a `write_g1` at a time.
-    pub fn write_g1_slice(&mut self, points: &[G1Affine]) -> Result<(), CeremonyError> {
-        self.write_points(points, g1_lem)
-    }
-
-    pub fn write_g2_slice(&mut self, points: &[G2Affine]) -> Result<(), CeremonyError> {
-        self.write_points(points, g2_lem)
-    }
-
-    /// [`Self::write_fr_plain`] on any curve.
-    pub fn write_fr_plain_of<C: CeremonyCurve>(
+    /// A scalar in ordinary form, which is what a `.r1cs` coefficient uses: [`fr_plain`].
+    pub fn write_fr_plain<C: CeremonyCurve>(
         &mut self,
         v: &C::ScalarField,
     ) -> Result<(), CeremonyError> {
-        self.write_bytes(&fr_plain_of::<C>(v))
+        self.write_bytes(&fr_plain::<C>(v))
     }
 
-    /// [`Self::write_fr_double_montgomery`] on any curve.
-    pub fn write_fr_double_montgomery_of<C: CeremonyCurve>(
-        &mut self,
-        v: &C::ScalarField,
-    ) -> Result<(), CeremonyError> {
-        self.write_bytes(&fr_double_montgomery_of::<C>(v))
-    }
-
-    /// [`Self::write_g1`] on any curve.
-    pub fn write_g1_of<C: CeremonyCurve>(&mut self, p: &C::G1Affine) -> Result<(), CeremonyError> {
+    /// One G1 point, [`g1_lem`].
+    pub fn write_g1<C: CeremonyCurve>(&mut self, p: &C::G1Affine) -> Result<(), CeremonyError> {
         let mut out = vec![0u8; C::SG1];
         g1_lem_into::<C>(p, &mut out);
         self.write_bytes(&out)
     }
 
-    /// [`Self::write_g2`] on any curve.
-    pub fn write_g2_of<C: CeremonyCurve>(&mut self, p: &C::G2Affine) -> Result<(), CeremonyError> {
+    /// One G2 point, [`g2_lem`].
+    pub fn write_g2<C: CeremonyCurve>(&mut self, p: &C::G2Affine) -> Result<(), CeremonyError> {
         let mut out = vec![0u8; C::SG2];
         g2_lem_into::<C>(p, &mut out);
         self.write_bytes(&out)
     }
 
-    /// [`Self::write_g1_slice`] on any curve.
-    pub fn write_g1_slice_of<C: CeremonyCurve>(
+    /// A run of G1 points through one staging buffer. The point sections are the bulk of
+    /// both file formats, so they are not written a [`Self::write_g1`] at a time.
+    pub fn write_g1_slice<C: CeremonyCurve>(
         &mut self,
         points: &[C::G1Affine],
     ) -> Result<(), CeremonyError> {
         self.write_points_into(points, C::SG1, g1_lem_into::<C>)
     }
 
-    /// [`Self::write_g2_slice`] on any curve.
-    pub fn write_g2_slice_of<C: CeremonyCurve>(
+    /// [`Self::write_g1_slice`] for G2.
+    pub fn write_g2_slice<C: CeremonyCurve>(
         &mut self,
         points: &[C::G2Affine],
     ) -> Result<(), CeremonyError> {
         self.write_points_into(points, C::SG2, g2_lem_into::<C>)
     }
 
-    /// [`Self::write_g1_repeated`] on any curve.
-    pub fn write_g1_repeated_of<C: CeremonyCurve>(
+    /// The same point `n` times, which is exactly what `powersoftau new` writes into
+    /// sections 2 to 6 (`powersoftau_new.js:84-126`). A fresh file is fully determined by
+    /// `power`: no randomness, no timestamps, nothing derived from the challenge hash it
+    /// returns.
+    pub fn write_g1_repeated<C: CeremonyCurve>(
         &mut self,
         p: &C::G1Affine,
         n: usize,
@@ -446,8 +407,8 @@ impl BinFileWriter {
         self.write_repeated_bytes(&one, n)
     }
 
-    /// [`Self::write_g2_repeated`] on any curve.
-    pub fn write_g2_repeated_of<C: CeremonyCurve>(
+    /// [`Self::write_g1_repeated`] for G2.
+    pub fn write_g2_repeated<C: CeremonyCurve>(
         &mut self,
         p: &C::G2Affine,
         n: usize,
@@ -457,8 +418,7 @@ impl BinFileWriter {
         self.write_repeated_bytes(&one, n)
     }
 
-    /// [`Self::write_points`] with an encoder that fills a slice of `stride` bytes, for a
-    /// width that is not a constant.
+    /// `points` through one staging buffer, `enc` filling `stride` bytes a point.
     fn write_points_into<T>(
         &mut self,
         points: &[T],
@@ -474,42 +434,6 @@ impl BinFileWriter {
             self.write_bytes(out)?;
         }
         Ok(())
-    }
-
-    fn write_points<C, const N: usize>(
-        &mut self,
-        points: &[C],
-        enc: impl Fn(&C) -> [u8; N],
-    ) -> Result<(), CeremonyError> {
-        let mut buf = Vec::with_capacity(POINT_BATCH.min(points.len().max(1)) * N);
-        for batch in points.chunks(POINT_BATCH) {
-            buf.clear();
-            for p in batch {
-                buf.extend_from_slice(&enc(p));
-            }
-            self.write_bytes(&buf)?;
-        }
-        Ok(())
-    }
-
-    /// The same point `n` times, which is exactly what `powersoftau new` writes into
-    /// sections 2 to 6 (`powersoftau_new.js:84-126`). A fresh file is fully determined by
-    /// `power`: no randomness, no timestamps, nothing derived from the challenge hash it
-    /// returns.
-    pub fn write_g1_repeated(&mut self, p: &G1Affine, n: usize) -> Result<(), CeremonyError> {
-        self.write_repeated(&g1_lem(p), n)
-    }
-
-    pub fn write_g2_repeated(&mut self, p: &G2Affine, n: usize) -> Result<(), CeremonyError> {
-        self.write_repeated(&g2_lem(p), n)
-    }
-
-    fn write_repeated<const N: usize>(
-        &mut self,
-        one: &[u8; N],
-        n: usize,
-    ) -> Result<(), CeremonyError> {
-        self.write_repeated_bytes(one, n)
     }
 
     fn write_repeated_bytes(&mut self, one: &[u8], n: usize) -> Result<(), CeremonyError> {
@@ -564,102 +488,52 @@ impl Region<'_> {
     }
 }
 
-/// The element whose *value* is `R mod r`, the inverse of the one
-/// [`snarkrs_formats::binfile::r_inv`] names. One inversion, once, so the section-4 encoder is a
-/// single multiply per coefficient.
-fn r_value() -> &'static Fr {
-    static R: OnceLock<Fr> = OnceLock::new();
-    R.get_or_init(|| {
-        snarkrs_formats::binfile::r_inv()
-            .inverse()
-            .expect("R is a unit mod r")
-    })
-}
-
-/// Four u64 limbs as 32 little-endian bytes.
-fn limbs_le(b: &BigInt<4>) -> [u8; N8] {
-    let mut out = [0u8; N8];
-    for (i, limb) in b.0.iter().enumerate() {
-        out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_le_bytes());
-    }
-    out
-}
+pub use snarkrs_formats::binfile::{fq_lem_into, g1_lem_into, g2_lem_into};
+pub use snarkrs_formats::binfile::{fr_double_montgomery_into, r_value_of};
 
 /// `x * R mod q`, little-endian: the Montgomery limbs as ffjavascript stores them, and the
-/// exact inverse of [`snarkrs_formats::binfile::fq`].
-#[inline]
-pub fn fq_lem(v: &Fq) -> [u8; N8] {
-    let mut out = [0u8; N8];
-    fq_lem_into::<Bn254>(v, &mut out);
+/// exact inverse of [`snarkrs_formats::binfile::fq_of`]. `C::N8Q` bytes.
+pub fn fq_lem<C: CeremonyCurve>(v: &C::BaseField) -> Vec<u8> {
+    let mut out = vec![0u8; C::N8Q];
+    fq_lem_into::<C>(v, &mut out);
     out
 }
 
-/// The ordinary value, little-endian. No Montgomery.
-pub fn fr_plain(v: &Fr) -> [u8; N8] {
-    limbs_le(&v.into_bigint())
+/// The ordinary value, little-endian, `C::N8R` bytes. No Montgomery: what a `.r1cs`
+/// coefficient uses.
+pub fn fr_plain<C: CeremonyCurve>(v: &C::ScalarField) -> Vec<u8> {
+    v.into_bigint().to_bytes_le()
 }
 
-/// `v * R^2`, little-endian. zkey section 4 only.
+/// `v * R^2`, little-endian, `C::N8R` bytes. zkey section 4 only.
 ///
 /// The stored integer is the Montgomery representation of the element whose *value* is
 /// `v * R`, since a Montgomery representation is `value * R`. So multiply by `R` and take
 /// the limbs rather than the value. Round-trips against
-/// [`snarkrs_formats::binfile::fr_double_montgomery`], which reads the limbs back as Montgomery
-/// (landing on `v * R`) and multiplies by `R^-1`.
-#[inline]
-pub fn fr_double_montgomery(v: &Fr) -> [u8; N8] {
-    let mut out = [0u8; N8];
-    fr_double_montgomery_into::<Bn254>(v, r_value(), &mut out);
+/// [`snarkrs_formats::binfile::fr_double_montgomery_of`], which reads the limbs back as
+/// Montgomery (landing on `v * R`) and multiplies by `R^-1`. Inverts `R` on the spot.
+pub fn fr_double_montgomery<C: CeremonyCurve>(v: &C::ScalarField) -> Vec<u8> {
+    let mut out = vec![0u8; C::N8R];
+    fr_double_montgomery_into::<C>(v, &r_value_of::<C>(), &mut out);
     out
 }
 
 /// Affine `x` then `y`, each [`fq_lem`]. The point at infinity is all zero bytes, which is
 /// not a curve point and carries no flag bit: `g1m_isZeroAffine` tests `x == 0 && y == 0`
 /// (`build_curve_jacobian_a0.js:50-71`), and `0 * R = 0` so Montgomery form does not
-/// change it.
-#[inline]
-pub fn g1_lem(p: &G1Affine) -> [u8; SG1] {
-    let mut out = [0u8; SG1];
-    g1_lem_into::<Bn254>(p, &mut out);
-    out
-}
-
-/// `x.c0, x.c1, y.c0, y.c1`, each [`fq_lem`]. Note `c0` first: the big-endian hashing form
-/// in [`crate::transcript`] puts `c1` first, and the two orders are one function apart.
-#[inline]
-pub fn g2_lem(p: &G2Affine) -> [u8; SG2] {
-    let mut out = [0u8; SG2];
-    g2_lem_into::<Bn254>(p, &mut out);
-    out
-}
-
-pub use snarkrs_formats::binfile::{fq_lem_into, g1_lem_into, g2_lem_into};
-
-/// [`g1_lem`] on any curve, as a vector.
-pub fn g1_lem_of<C: CeremonyCurve>(p: &C::G1Affine) -> Vec<u8> {
+/// change it. `C::SG1` bytes.
+pub fn g1_lem<C: CeremonyCurve>(p: &C::G1Affine) -> Vec<u8> {
     let mut out = vec![0u8; C::SG1];
     g1_lem_into::<C>(p, &mut out);
     out
 }
 
-/// [`g2_lem`] on any curve, as a vector.
-pub fn g2_lem_of<C: CeremonyCurve>(p: &C::G2Affine) -> Vec<u8> {
+/// `x.c0, x.c1, y.c0, y.c1`, each [`fq_lem`]. Note `c0` first: the big-endian hashing form
+/// in [`crate::transcript`] puts `c1` first, and the two orders are one function apart.
+/// `C::SG2` bytes.
+pub fn g2_lem<C: CeremonyCurve>(p: &C::G2Affine) -> Vec<u8> {
     let mut out = vec![0u8; C::SG2];
     g2_lem_into::<C>(p, &mut out);
-    out
-}
-
-/// [`fr_plain`] on any curve: `C::N8R` bytes.
-pub fn fr_plain_of<C: CeremonyCurve>(v: &C::ScalarField) -> Vec<u8> {
-    v.into_bigint().to_bytes_le()
-}
-
-pub use snarkrs_formats::binfile::{fr_double_montgomery_into, r_value_of};
-
-/// [`fr_double_montgomery_into`] as a vector, inverting `R` on the spot.
-pub fn fr_double_montgomery_of<C: CeremonyCurve>(v: &C::ScalarField) -> Vec<u8> {
-    let mut out = vec![0u8; C::N8R];
-    fr_double_montgomery_into::<C>(v, &r_value_of::<C>(), &mut out);
     out
 }
 

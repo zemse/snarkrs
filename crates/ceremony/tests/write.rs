@@ -187,32 +187,32 @@ fn point_batches_match_individual_writes_at_buffer_boundaries() {
             .collect();
         let mut w = BinFileWriter::create(&path, ZKEY_MAGIC, 1, 4).unwrap();
         w.start_section(1).unwrap();
-        w.write_g1_slice(&g1s).unwrap();
-        w.write_g2_slice(&g2s).unwrap();
+        w.write_g1_slice::<Bn254>(&g1s).unwrap();
+        w.write_g2_slice::<Bn254>(&g2s).unwrap();
         assert_eq!(w.section_len(), (n * (SG1 + SG2)) as u64);
         w.end_section().unwrap();
 
         w.start_section(2).unwrap();
         for p in &g1s {
-            w.write_g1(p).unwrap();
+            w.write_g1::<Bn254>(p).unwrap();
         }
         for p in &g2s {
-            w.write_g2(p).unwrap();
+            w.write_g2::<Bn254>(p).unwrap();
         }
         w.end_section().unwrap();
 
         w.start_section(3).unwrap();
-        w.write_g1_repeated(&p1, n).unwrap();
-        w.write_g2_repeated(&p2, n).unwrap();
+        w.write_g1_repeated::<Bn254>(&p1, n).unwrap();
+        w.write_g2_repeated::<Bn254>(&p2, n).unwrap();
         assert_eq!(w.section_len(), (n * (SG1 + SG2)) as u64);
         w.end_section().unwrap();
 
         w.start_section(4).unwrap();
         for _ in 0..n {
-            w.write_g1(&p1).unwrap();
+            w.write_g1::<Bn254>(&p1).unwrap();
         }
         for _ in 0..n {
-            w.write_g2(&p2).unwrap();
+            w.write_g2::<Bn254>(&p2).unwrap();
         }
         w.end_section().unwrap();
         w.finish().unwrap();
@@ -264,29 +264,29 @@ fn typed_writers_are_the_inverse_of_the_binfile_decoders() {
 
     w.start_section(4).unwrap();
     for v in &frs {
-        w.write_fr_double_montgomery(v).unwrap();
+        w.write_bytes(&fr_double_montgomery::<Bn254>(v)).unwrap();
     }
     w.end_section().unwrap();
 
     w.start_section(3).unwrap();
     for v in &frs {
-        w.write_fr_plain(v).unwrap();
+        w.write_fr_plain::<Bn254>(v).unwrap();
     }
     for v in &fqs {
-        w.write_fq(v).unwrap();
+        w.write_bytes(&fq_lem::<Bn254>(v)).unwrap();
     }
     w.end_section().unwrap();
 
     w.start_section(2).unwrap();
-    w.write_g1_slice(&g1s).unwrap();
-    w.write_g2_slice(&g2s).unwrap();
-    w.write_g1(&G1Affine::identity()).unwrap();
-    w.write_g2(&G2Affine::identity()).unwrap();
+    w.write_g1_slice::<Bn254>(&g1s).unwrap();
+    w.write_g2_slice::<Bn254>(&g2s).unwrap();
+    w.write_g1::<Bn254>(&G1Affine::identity()).unwrap();
+    w.write_g2::<Bn254>(&G2Affine::identity()).unwrap();
     w.end_section().unwrap();
 
     w.start_section(2).unwrap();
-    w.write_g1_repeated(&g1(3), repeat).unwrap();
-    w.write_g2_repeated(&g2(4), 5).unwrap();
+    w.write_g1_repeated::<Bn254>(&g1(3), repeat).unwrap();
+    w.write_g2_repeated::<Bn254>(&g2(4), 5).unwrap();
     w.end_section().unwrap();
 
     w.finish().unwrap();
@@ -418,10 +418,10 @@ fn a_writer_that_miscounts_or_misnests_its_sections_is_refused() {
     assert!(w.end_section().is_err(), "end without start");
     // A payload byte outside a section would be read back as the next entry header.
     assert!(w.write_u32(7).is_err(), "write outside a section");
-    assert!(w.write_g1_slice(&[g1(1)]).is_err());
-    assert!(w.write_g2_slice(&[g2(1)]).is_err());
-    assert!(w.write_g1_repeated(&g1(1), 1).is_err());
-    assert!(w.write_g2_repeated(&g2(1), 1).is_err());
+    assert!(w.write_g1_slice::<Bn254>(&[g1(1)]).is_err());
+    assert!(w.write_g2_slice::<Bn254>(&[g2(1)]).is_err());
+    assert!(w.write_g1_repeated::<Bn254>(&g1(1), 1).is_err());
+    assert!(w.write_g2_repeated::<Bn254>(&g2(1), 1).is_err());
     assert_eq!(w.section_len(), 0);
     w.finish().unwrap();
 
@@ -442,7 +442,7 @@ fn section_len_counts_the_open_payload_only() {
     let mut w = BinFileWriter::create(&path, ZKEY_MAGIC, 1, 2).unwrap();
     w.start_section(1).unwrap();
     assert_eq!(w.section_len(), 0);
-    w.write_g1(&g1(1)).unwrap();
+    w.write_g1::<Bn254>(&g1(1)).unwrap();
     assert_eq!(w.section_len(), SG1 as u64);
     w.write_u32(0).unwrap();
     assert_eq!(w.section_len(), SG1 as u64 + 4);
@@ -484,7 +484,11 @@ fn the_encoders_reproduce_snarkjs_bytes_on_a_real_zkey() {
             );
             for (i, chunk) in body.chunks(SG1).enumerate() {
                 let p = binfile::g1(chunk).unwrap();
-                assert_eq!(&g1_lem(&p)[..], chunk, "{name}: section {id} point {i}");
+                assert_eq!(
+                    &g1_lem::<Bn254>(&p)[..],
+                    chunk,
+                    "{name}: section {id} point {i}"
+                );
             }
             n_g1 += body.len() / SG1;
         }
@@ -492,7 +496,11 @@ fn the_encoders_reproduce_snarkjs_bytes_on_a_real_zkey() {
         assert_eq!(body.len() % SG2, 0, "{name}: section 7 is not whole points");
         for (i, chunk) in body.chunks(SG2).enumerate() {
             let p = binfile::g2(chunk).unwrap();
-            assert_eq!(&g2_lem(&p)[..], chunk, "{name}: section 7 point {i}");
+            assert_eq!(
+                &g2_lem::<Bn254>(&p)[..],
+                chunk,
+                "{name}: section 7 point {i}"
+            );
         }
         let n_g2 = body.len() / SG2;
 
@@ -512,7 +520,7 @@ fn the_encoders_reproduce_snarkjs_bytes_on_a_real_zkey() {
             let raw = &body[at..at + N8];
             let v = binfile::fr_double_montgomery(raw, &r_inv).unwrap();
             assert_eq!(
-                &fr_double_montgomery(&v)[..],
+                &fr_double_montgomery::<Bn254>(&v)[..],
                 raw,
                 "{name}: coefficient {i}"
             );
@@ -540,9 +548,12 @@ fn the_encoders_reproduce_snarkjs_bytes_on_a_real_zkey() {
 
         // Every coordinate in the file went through `fq_lem` above; spot-check the scalar
         // path once more on a value that is not a coordinate.
-        assert_eq!(fq_lem(&hdr.alpha_g1.x)[..], g1_lem(&hdr.alpha_g1)[..N8]);
         assert_eq!(
-            fr_plain(&Fr::from(1u64))[0],
+            fq_lem::<Bn254>(&hdr.alpha_g1.x)[..],
+            g1_lem::<Bn254>(&hdr.alpha_g1)[..N8]
+        );
+        assert_eq!(
+            fr_plain::<Bn254>(&Fr::from(1u64))[0],
             1,
             "plain one is a literal one"
         );

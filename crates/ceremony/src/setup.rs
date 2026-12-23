@@ -624,11 +624,11 @@ impl<C: CeremonyCurve> SetupSink<'_, C> for FileSink<C> {
     }
 
     fn g1(&mut self, points: &[C::G1Affine]) -> Result<(), CeremonyError> {
-        self.w()?.write_g1_slice_of::<C>(points)
+        self.w()?.write_g1_slice::<C>(points)
     }
 
     fn g2(&mut self, points: &[C::G2Affine]) -> Result<(), CeremonyError> {
-        self.w()?.write_g2_slice_of::<C>(points)
+        self.w()?.write_g2_slice::<C>(points)
     }
 
     fn end(&mut self) -> Result<(), CeremonyError> {

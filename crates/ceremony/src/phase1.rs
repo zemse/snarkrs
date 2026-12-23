@@ -227,23 +227,23 @@ fn ptau_new_inner<C: CeremonyCurve>(power: u32, out: &Path) -> Result<Digest, Ce
     // reads this section, `prepare phase2` most of all, is built around the missing top
     // element.
     w.start_section(ptau::S_TAU_G1)?;
-    w.write_g1_repeated_of::<C>(&g1, n * 2 - 1)?;
+    w.write_g1_repeated::<C>(&g1, n * 2 - 1)?;
     w.end_section()?;
 
     w.start_section(ptau::S_TAU_G2)?;
-    w.write_g2_repeated_of::<C>(&g2, n)?;
+    w.write_g2_repeated::<C>(&g2, n)?;
     w.end_section()?;
 
     w.start_section(ptau::S_ALPHA_TAU_G1)?;
-    w.write_g1_repeated_of::<C>(&g1, n)?;
+    w.write_g1_repeated::<C>(&g1, n)?;
     w.end_section()?;
 
     w.start_section(ptau::S_BETA_TAU_G1)?;
-    w.write_g1_repeated_of::<C>(&g1, n)?;
+    w.write_g1_repeated::<C>(&g1, n)?;
     w.end_section()?;
 
     w.start_section(ptau::S_BETA_G2)?;
-    w.write_g2_of::<C>(&g2)?;
+    w.write_g2::<C>(&g2)?;
     w.end_section()?;
 
     // Section 7 exists even with nothing in it, and the file is unusable without it:

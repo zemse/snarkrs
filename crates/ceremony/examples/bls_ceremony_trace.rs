@@ -2560,16 +2560,16 @@ fn synth(m: usize, out: &Path) {
         w.write_u32(terms.len() as u32).unwrap();
         for t in terms {
             w.write_u32(t).unwrap();
-            w.write_fr_plain_of::<C>(&Fr::rand(&mut rng)).unwrap();
+            w.write_fr_plain::<C>(&Fr::rand(&mut rng)).unwrap();
         }
         w.write_u32(b.len() as u32).unwrap();
         for t in b {
             w.write_u32(t).unwrap();
-            w.write_fr_plain_of::<C>(&Fr::rand(&mut rng)).unwrap();
+            w.write_fr_plain::<C>(&Fr::rand(&mut rng)).unwrap();
         }
         w.write_u32(1).unwrap();
         w.write_u32((first + j) as u32).unwrap();
-        w.write_fr_plain_of::<C>(&Fr::one()).unwrap();
+        w.write_fr_plain::<C>(&Fr::one()).unwrap();
     }
     w.end_section().unwrap();
     w.start_section(3).unwrap();

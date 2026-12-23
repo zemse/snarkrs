@@ -91,7 +91,7 @@ fn write_r1cs(path: &Path, m: u32) {
         for signal in [2, 0, 1] {
             w.write_u32(1).unwrap();
             w.write_u32(signal).unwrap();
-            w.write_fr_plain(&Fr::from(factor)).unwrap();
+            w.write_fr_plain::<Bn254>(&Fr::from(factor)).unwrap();
         }
     }
     w.end_section().unwrap();

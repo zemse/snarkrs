@@ -130,11 +130,11 @@ pub fn write_zkey_unstaged_of<C: ConvertCurve>(
         (S_B1, &pk.b_g1),
     ] {
         w.start_section(id)?;
-        w.write_g1_slice_of::<C>(points)?;
+        w.write_g1_slice::<C>(points)?;
         w.end_section()?;
     }
     w.start_section(S_B2)?;
-    w.write_g2_slice_of::<C>(&pk.b_g2)?;
+    w.write_g2_slice::<C>(&pk.b_g2)?;
     w.end_section()?;
     w.start_section(S_MPC_PARAMS)?;
     w.write_bytes(&[0u8; 64])?;

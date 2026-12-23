@@ -151,7 +151,7 @@ fn write_r1cs(path: &Path) {
         for signal in [2, 0, 1] {
             w.write_u32(1).unwrap();
             w.write_u32(signal).unwrap();
-            w.write_fr_plain(&Fr::from(factor)).unwrap();
+            w.write_fr_plain::<Bn254>(&Fr::from(factor)).unwrap();
         }
     }
     w.end_section().unwrap();
@@ -457,12 +457,13 @@ fn write_ladder_r1cs(path: &Path) {
                 let at = c * terms + t;
                 w.write_u32(2 + at % signals).unwrap();
                 let factor = 2 + at + side * constraints * terms;
-                w.write_fr_plain(&Fr::from(u64::from(factor))).unwrap();
+                w.write_fr_plain::<Bn254>(&Fr::from(u64::from(factor)))
+                    .unwrap();
             }
         }
         w.write_u32(1).unwrap();
         w.write_u32(1).unwrap();
-        w.write_fr_plain(&Fr::from(1u64)).unwrap();
+        w.write_fr_plain::<Bn254>(&Fr::from(1u64)).unwrap();
     }
     w.end_section().unwrap();
     w.start_section(3).unwrap();

@@ -314,11 +314,11 @@ impl<C: CeremonyCurve> PtauContributionOf<C> {
             .encode()
             .expect("contribution params are validated before a record is built");
         let mut out = Vec::with_capacity(contribution_prefix_bytes::<C>() + params.len());
-        out.extend_from_slice(&crate::write::g1_lem_of::<C>(&self.tau_g1));
-        out.extend_from_slice(&crate::write::g2_lem_of::<C>(&self.tau_g2));
-        out.extend_from_slice(&crate::write::g1_lem_of::<C>(&self.alpha_g1));
-        out.extend_from_slice(&crate::write::g1_lem_of::<C>(&self.beta_g1));
-        out.extend_from_slice(&crate::write::g2_lem_of::<C>(&self.beta_g2));
+        out.extend_from_slice(&crate::write::g1_lem::<C>(&self.tau_g1));
+        out.extend_from_slice(&crate::write::g2_lem::<C>(&self.tau_g2));
+        out.extend_from_slice(&crate::write::g1_lem::<C>(&self.alpha_g1));
+        out.extend_from_slice(&crate::write::g1_lem::<C>(&self.beta_g1));
+        out.extend_from_slice(&crate::write::g2_lem::<C>(&self.beta_g2));
         out.extend_from_slice(&write_ptau_pubkey::<C>(&self.pubkeys, true));
         out.extend_from_slice(&self.partial_hash);
         out.extend_from_slice(&self.next_challenge);

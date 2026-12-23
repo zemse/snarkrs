@@ -415,7 +415,7 @@ fn convert_into<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     let mut input = ptau.g1_points(S_TAU_G1, 0, m - 1)?;
     input.push(C::G1Affine::identity());
     let block = C::lagrange_evaluations_g1(&input, fft)?;
-    out.write_g1_slice_of::<C>(&block)?;
+    out.write_g1_slice::<C>(&block)?;
     out.end_section()?;
 
     for id in [
@@ -453,9 +453,9 @@ mod tests {
     /// number: checked against the first `tauG1` entry of a fresh power-3 file.
     #[test]
     fn fr_to_string_is_scalar_from_montgomery() {
-        let x = crate::write::fq_lem(&snarkrs_field::Fq::from(1u64));
+        let x = crate::write::fq_lem::<snarkrs_field::Bn254>(&snarkrs_field::Fq::from(1u64));
         assert_eq!(
-            fr_to_string::<snarkrs_field::Bn254>(&x),
+            fr_to_string::<snarkrs_field::Bn254>(&x.try_into().unwrap()),
             "19251647757787308156787743079029887954678750029819827393622431040979082323348"
         );
     }
