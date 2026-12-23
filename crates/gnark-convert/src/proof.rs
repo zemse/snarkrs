@@ -106,13 +106,9 @@ pub fn gnark_vk_from_snarkjs<C: GnarkCurve>(
 }
 
 /// gnark's verifying key as snarkjs' `verification_key.json`, byte for byte what `snarkjs
-/// zkey export verificationkey` writes for a zkey holding the same key.
-pub fn snarkjs_vk(vk: &snarkrs_gnark::GnarkVerifyingKey) -> String {
-    snarkrs_ceremony::vkey::verification_key_text::<Bn254>(&vk.to_verifying_key())
-}
-
-/// [`snarkjs_vk`] on any curve, `curve` named as snarkjs names it.
-pub fn snarkjs_vk_of<C: GnarkCurve>(vk: &GnarkVerifyingKeyOf<C>) -> String {
+/// zkey export verificationkey` writes for a zkey holding the same key, on any curve,
+/// `curve` named as snarkjs names it.
+pub fn snarkjs_vk<C: GnarkCurve>(vk: &GnarkVerifyingKeyOf<C>) -> String {
     snarkrs_ceremony::vkey::verification_key_text(&vk.to_verifying_key())
 }
 
@@ -131,12 +127,7 @@ pub fn gnark_public_witness<F: PrimeField>(public: &[F]) -> Vec<u8> {
 
 /// [`gnark_public_witness`]'s layout back, refused unless it is a public witness of exactly
 /// the length it claims, every scalar below the modulus.
-pub fn read_gnark_public_witness(data: &[u8]) -> Result<Vec<Fr>, ConvertError> {
-    read_gnark_public_witness_of::<Bn254>(data)
-}
-
-/// [`read_gnark_public_witness`] on any curve.
-pub fn read_gnark_public_witness_of<C: Curve>(
+pub fn read_gnark_public_witness<C: Curve>(
     data: &[u8],
 ) -> Result<Vec<C::ScalarField>, ConvertError> {
     let bad = |reason: String| crate::mismatch("public witness", reason);
@@ -206,10 +197,10 @@ mod tests {
     fn public_witness_round_trips_and_refuses_a_bad_header() {
         let public = [Fr::from(5u64), -Fr::from(1u64)];
         let bytes = gnark_public_witness(&public);
-        assert_eq!(read_gnark_public_witness(&bytes).unwrap(), public);
-        assert!(read_gnark_public_witness(&bytes[..bytes.len() - 1]).is_err());
+        assert_eq!(read_gnark_public_witness::<Bn254>(&bytes).unwrap(), public);
+        assert!(read_gnark_public_witness::<Bn254>(&bytes[..bytes.len() - 1]).is_err());
         let mut secret = bytes.clone();
         secret[7] = 1;
-        assert!(read_gnark_public_witness(&secret).is_err());
+        assert!(read_gnark_public_witness::<Bn254>(&secret).is_err());
     }
 }

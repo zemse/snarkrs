@@ -21,7 +21,7 @@ use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
 use snarkrs_gnark::proof::write_public;
 use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
 use snarkrs_gnark_convert::proof::{gnark_proof, gnark_vk};
-use snarkrs_gnark_convert::to_gnark::{gnark_keys_of, write_dump_of};
+use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
 use snarkrs_gnark_convert::{gnark_rows, zkey_rows};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::verify::verify;
@@ -247,11 +247,11 @@ fn bls_circom_zkeys_prove_on_wgpus_gnark_path() {
         // The zkey as a gnark key.
         let z = zkey();
         let [aw, bw] = gnark_rows(&z, &w).unwrap();
-        let (pk, vk) = gnark_keys_of(&z, fft).unwrap();
+        let (pk, vk) = gnark_keys(&z, fft).unwrap();
         drop(z);
         let out = scratch(&format!("wgpu-bls-from-zkey-{name}"));
         let (dump, vk_bin) = (out.join("pk.dump"), out.join("vk.bin"));
-        write_dump_of(
+        write_dump(
             &pk,
             std::io::BufWriter::new(std::fs::File::create(&dump).unwrap()),
         )
@@ -312,11 +312,11 @@ fn gnark_key_timing() {
         .unwrap()
         .0;
     let [aw, bw] = gnark_rows(&z, &w).unwrap();
-    let (pk, vk) = gnark_keys_of(&z, Bls12_381::cpu_group_fft()).unwrap();
+    let (pk, vk) = gnark_keys(&z, Bls12_381::cpu_group_fft()).unwrap();
     drop(z);
     let out = scratch(&format!("wgpu-gnark-timing-{name}"));
     let (dump, vk_bin) = (out.join("pk.dump"), out.join("vk.bin"));
-    write_dump_of(
+    write_dump(
         &pk,
         std::io::BufWriter::new(std::fs::File::create(&dump).unwrap()),
     )

@@ -217,7 +217,7 @@ pub fn zkey_rows<C: Curve>(
     })
 }
 
-/// [`zkey_rows`] in gnark's order for the key [`to_gnark::gnark_keys_of`] converts `pk` to:
+/// [`zkey_rows`] in gnark's order for the key [`to_gnark::gnark_keys`] converts `pk` to:
 /// the vectors a gnark-style prover of it takes, row `c` being zkey row [`RowMap::zkey_row`]
 /// of `c`. The same as [`zkey_rows`] on BN254.
 pub fn gnark_rows<C: Curve>(

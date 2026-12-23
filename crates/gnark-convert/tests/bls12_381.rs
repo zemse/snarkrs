@@ -17,8 +17,8 @@ use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
 use snarkrs_gnark::proof::{read_proof, write_public};
 use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
 use snarkrs_gnark_convert::proof::*;
-use snarkrs_gnark_convert::to_gnark::{gnark_keys_of, write_dump_of};
-use snarkrs_gnark_convert::to_zkey::write_zkey_of;
+use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
+use snarkrs_gnark_convert::to_zkey::write_zkey;
 use snarkrs_gnark_convert::{gnark_rows, zkey_rows, RowMap};
 use snarkrs_gnark_solver::GnarkR1csOf;
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
@@ -80,7 +80,7 @@ fn a_bls_dump_rewrites_to_gnarks_bytes() {
     let bytes = std::fs::read(toy_bls("pk.dump")).unwrap();
     let pk = Pk::from_bytes(&bytes).unwrap();
     let mut out = Vec::new();
-    write_dump_of(&pk, &mut out).unwrap();
+    write_dump(&pk, &mut out).unwrap();
     assert!(out == bytes, "the rewritten dump differs from gnark's");
     let vk_bytes = std::fs::read(toy_bls("vk.bin")).unwrap();
     let vk = Vk::from_bytes(&vk_bytes).unwrap();
@@ -110,10 +110,10 @@ fn bls_gnark_to_zkey_and_back_is_the_identity() {
     let (pk, vk, r1cs) = toy_keys();
     let out = scratch("bls-round-trip");
     let zkey = out.join("toy.zkey");
-    write_zkey_of(&pk, &vk, &r1cs, &zkey, fft()).unwrap();
-    let (back, back_vk) = gnark_keys_of(&Zkey::load(&zkey).unwrap(), fft()).unwrap();
+    write_zkey(&pk, &vk, &r1cs, &zkey, fft()).unwrap();
+    let (back, back_vk) = gnark_keys(&Zkey::load(&zkey).unwrap(), fft()).unwrap();
     let mut dump = Vec::new();
-    write_dump_of(&back, &mut dump).unwrap();
+    write_dump(&back, &mut dump).unwrap();
     assert!(
         dump == bytes,
         "the dump through a zkey differs from gnark's"
@@ -134,7 +134,7 @@ fn the_bls_toy_zkey_proves_against_gnarks_own_vk() {
     let (pk, vk, r1cs) = toy_keys();
     let out = scratch("bls-toy-zkey");
     let zkey = out.join("toy.zkey");
-    let report = write_zkey_of(&pk, &vk, &r1cs, &zkey, fft()).unwrap();
+    let report = write_zkey(&pk, &vk, &r1cs, &zkey, fft()).unwrap();
     assert_eq!(report.n_constraints, 2071);
     assert_eq!((report.n_public, report.domain_size), (4, 4096));
 
@@ -178,7 +178,7 @@ fn the_bls_toy_zkey_proves_against_gnarks_own_vk() {
     let mut exported = Vec::new();
     snarkrs_formats::export_json::zkey_export_verificationkey(&zkey, &mut exported).unwrap();
     let exported = String::from_utf8(exported).unwrap();
-    assert_eq!(exported, snarkjs_vk_of(&vk));
+    assert_eq!(exported, snarkjs_vk(&vk));
     let vkey_json = write(&out, "vkey.json", exported.as_bytes());
     let public_json = write(&out, "public.json", public_to_string(public).as_bytes());
 
@@ -236,12 +236,12 @@ fn bls_circom_zkeys_prove_on_the_gnark_path() {
             .unwrap()
             .0;
         let [aw, bw] = gnark_rows(&zkey, &w).unwrap();
-        let (pk, vk) = gnark_keys_of(&zkey, fft()).unwrap();
+        let (pk, vk) = gnark_keys(&zkey, fft()).unwrap();
         drop(zkey);
 
         let out = scratch(&format!("bls-from-zkey-{name}"));
         let (dump, vk_bin) = (out.join("pk.dump"), out.join("vk.bin"));
-        write_dump_of(
+        write_dump(
             &pk,
             std::io::BufWriter::new(std::fs::File::create(&dump).unwrap()),
         )
@@ -293,7 +293,7 @@ fn bls_proofs_and_keys_cross_both_ways() {
         let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
         let vk = VerifyingKeyOf::<Bls12_381>::from_json_str(&read("vkey.json")).unwrap();
         assert_eq!(
-            snarkjs_vk_of(&gnark_vk_from_snarkjs(&vk, None, None)),
+            snarkjs_vk(&gnark_vk_from_snarkjs(&vk, None, None)),
             read("vkey.json")
         );
         let proof = proof_from_str::<Bls12_381>(&read("proof.json")).unwrap();
@@ -319,7 +319,7 @@ fn bls_proofs_and_keys_cross_both_ways() {
             }
         }
         assert_eq!(
-            read_gnark_public_witness_of::<Bls12_381>(&gnark_public_witness(&public)).unwrap(),
+            read_gnark_public_witness::<Bls12_381>(&gnark_public_witness(&public)).unwrap(),
             public
         );
         std::fs::remove_dir_all(out).unwrap();
@@ -330,7 +330,7 @@ fn bls_proofs_and_keys_cross_both_ways() {
     let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
     let public = witness.public(vk.n_public()).unwrap();
     let out = scratch("bls-gnark-proof");
-    let vkey = write(&out, "vkey.json", snarkjs_vk_of(&vk).as_bytes());
+    let vkey = write(&out, "vkey.json", snarkjs_vk(&vk).as_bytes());
     let public_json = write(&out, "public.json", public_to_string(public).as_bytes());
     let proof_json = write(&out, "proof.json", proof_to_string(&proof).as_bytes());
     if let Some(ok) = snarkjs_verify(&vkey, &public_json, &proof_json) {
@@ -347,11 +347,4 @@ fn bls_proofs_and_keys_cross_both_ways() {
         );
     }
     std::fs::remove_dir_all(out).unwrap();
-}
-
-/// The generic snarkjs JSON of a BN254 key is the BN254 writer's, byte for byte.
-#[test]
-fn the_generic_vk_text_is_bn254s_on_bn254() {
-    let vk = snarkrs_gnark::GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
-    assert_eq!(snarkjs_vk_of(&vk), snarkjs_vk(&vk));
 }

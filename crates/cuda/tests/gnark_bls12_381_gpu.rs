@@ -37,7 +37,7 @@ use snarkrs_gnark::proof::write_public;
 use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
 use snarkrs_gnark_convert::gnark_rows;
 use snarkrs_gnark_convert::proof::{gnark_proof, gnark_vk};
-use snarkrs_gnark_convert::to_gnark::{gnark_keys_of, write_dump_of};
+use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::verify::verify;
 use snarkrs_groth16::{Backend, MsmOutputsOf, PreparedCircuit, ProveError, StageTimings};
@@ -260,7 +260,7 @@ fn converted_circom_keys_prove_as_bls_cpu_does() {
             .0;
         let [aw, bw] = gnark_rows(&zkey, &w).unwrap();
         let t = std::time::Instant::now();
-        let (gpk, gvk) = gnark_keys_of(&zkey, Bls12_381::cpu_group_fft()).unwrap();
+        let (gpk, gvk) = gnark_keys(&zkey, Bls12_381::cpu_group_fft()).unwrap();
         eprintln!("{name}: converted in {:.1} s", t.elapsed().as_secs_f64());
         drop(zkey);
         let vk_bin = gnark_vk(&gvk, false);
@@ -269,7 +269,7 @@ fn converted_circom_keys_prove_as_bls_cpu_does() {
         let (out, keep) = out_dir(&format!("from-zkey-{name}"));
         std::fs::create_dir_all(&out).unwrap();
         let dump = out.join("pk.dump");
-        write_dump_of(
+        write_dump(
             &gpk,
             std::io::BufWriter::new(std::fs::File::create(&dump).unwrap()),
         )

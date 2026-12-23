@@ -73,13 +73,13 @@ fn run<C: ConvertCurve>(args: &[String]) -> Result<(), Box<dyn std::error::Error
             let raw = std::fs::read(public)?;
             // A public witness has a 12-byte header, so it is never whole scalars.
             let public = if raw.len() % 32 == 12 {
-                read_gnark_public_witness_of::<C>(&raw)?
+                read_gnark_public_witness::<C>(&raw)?
             } else {
                 read_public::<C>(&raw)?
             };
             verify(&vk.to_verifying_key(), &public, &proof)?;
             std::fs::create_dir_all(out)?;
-            std::fs::write(out.join("verification_key.json"), snarkjs_vk_of(&vk))?;
+            std::fs::write(out.join("verification_key.json"), snarkjs_vk(&vk))?;
             std::fs::write(out.join("proof.json"), proof_to_string(&proof))?;
             std::fs::write(out.join("public.json"), public_to_string(&public))?;
         }

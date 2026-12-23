@@ -17,7 +17,7 @@ mod common;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
-use snarkrs_gnark_convert::to_zkey::{write_zkey_of, write_zkey_unstaged_of};
+use snarkrs_gnark_convert::to_zkey::{write_zkey, write_zkey_unstaged};
 use snarkrs_gnark_convert::ConvertCurve;
 use snarkrs_gnark_solver::GnarkR1csOf;
 use std::path::{Path, PathBuf};
@@ -67,9 +67,9 @@ fn run<C: ConvertCurve>(
     let t = Instant::now();
     let fft = C::cpu_group_fft();
     let report = if out.as_os_str() == "/dev/null" {
-        write_zkey_unstaged_of(&pk, &vk, &r1cs, out, fft)?
+        write_zkey_unstaged(&pk, &vk, &r1cs, out, fft)?
     } else {
-        write_zkey_of(&pk, &vk, &r1cs, out, fft)?
+        write_zkey(&pk, &vk, &r1cs, out, fft)?
     };
     println!("zkey written in {:.2} s: {report:?}", secs(t));
 

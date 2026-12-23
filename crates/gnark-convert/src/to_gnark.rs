@@ -20,13 +20,9 @@ use crate::{mismatch, ConvertCurve, ConvertError};
 use rayon::prelude::*;
 use snarkrs_ceremony::write::{g1_lem_into, g2_lem_into};
 use snarkrs_field::*;
-use snarkrs_formats::{HBasis, ProvingKey, ProvingKeyOf};
+use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_gnark::pk::DumpHeader;
-use snarkrs_gnark::{
-    raw_g1, raw_g2, GnarkProvingKey, GnarkProvingKeyOf, GnarkVerifyingKey, GnarkVerifyingKeyOf,
-    DUMP_MARKER,
-};
-use snarkrs_msm::GroupFft;
+use snarkrs_gnark::{raw_g1, raw_g2, GnarkProvingKeyOf, GnarkVerifyingKeyOf, DUMP_MARKER};
 use std::io::Write;
 
 /// Points encoded per buffered write of a dumped slice.
@@ -37,15 +33,9 @@ const WRITE_BATCH: usize = 1 << 16;
 /// Refused: a key whose H query is not snarkjs' (one read from gnark already has gnark's),
 /// a domain gnark cannot hold, and a wire whose section 6 and section 7 points disagree on
 /// being infinity, which no setup produces and gnark's one `InfinityB` cannot express.
-pub fn gnark_keys(
-    pk: &ProvingKey,
-    fft: &dyn GroupFft,
-) -> Result<(GnarkProvingKey, GnarkVerifyingKey), ConvertError> {
-    gnark_keys_of(pk, fft)
-}
-
-/// [`gnark_keys`] on any [`ConvertCurve`]: `fft` is the ceremony's group FFT for `C`.
-pub fn gnark_keys_of<C: ConvertCurve>(
+///
+/// Any [`ConvertCurve`]: `fft` is the ceremony's group FFT for `C`.
+pub fn gnark_keys<C: ConvertCurve>(
     pk: &ProvingKeyOf<C>,
     fft: &C::GroupFft<'_>,
 ) -> Result<(GnarkProvingKeyOf<C>, GnarkVerifyingKeyOf<C>), ConvertError> {
@@ -103,15 +93,11 @@ pub fn gnark_keys_of<C: ConvertCurve>(
 }
 
 /// `pk` as `ProvingKey.WriteDump` writes it, which gnark's `ReadDump` and
-/// [`GnarkProvingKey::read_dump`] read. A wire is flagged in `InfinityA` (`InfinityB`)
+/// [`GnarkProvingKeyOf::read_dump`] read. A wire is flagged in `InfinityA` (`InfinityB`)
 /// exactly when its `G1.A` (`G1.B`) point is infinity, which is how gnark's setup flags
-/// them: a zero scalar, and no other scalar, gives that point.
-pub fn write_dump(pk: &GnarkProvingKey, out: impl Write) -> Result<(), ConvertError> {
-    write_dump_of(pk, out)
-}
-
-/// [`write_dump`] on any [`ConvertCurve`], the domain gnark-crypto's for `C`.
-pub fn write_dump_of<C: ConvertCurve>(
+/// them: a zero scalar, and no other scalar, gives that point. Any [`ConvertCurve`], the
+/// domain gnark-crypto's for `C`.
+pub fn write_dump<C: ConvertCurve>(
     pk: &GnarkProvingKeyOf<C>,
     mut out: impl Write,
 ) -> Result<(), ConvertError> {

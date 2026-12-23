@@ -29,9 +29,8 @@ use rayon::prelude::*;
 use snarkrs_ceremony::write::{fr_double_montgomery_into, r_value_of, BinFileWriter};
 use snarkrs_ceremony::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
 use snarkrs_formats::zkey::Header;
-use snarkrs_gnark::{GnarkProvingKey, GnarkProvingKeyOf, GnarkVerifyingKey, GnarkVerifyingKeyOf};
-use snarkrs_gnark_solver::{GnarkR1cs, GnarkR1csOf, Term};
-use snarkrs_msm::GroupFft;
+use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf};
+use snarkrs_gnark_solver::{GnarkR1csOf, Term};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -61,18 +60,9 @@ pub struct ZkeyReport {
 /// wire whose `G1.A` (`G1.B`) point is infinity. The last is the check that catches an
 /// R1CS from another circuit of the same shape, since a key's points are otherwise
 /// random-looking group elements nothing here can test against the matrices.
-pub fn write_zkey(
-    pk: &GnarkProvingKey,
-    vk: &GnarkVerifyingKey,
-    r1cs: &GnarkR1cs,
-    out: &Path,
-    fft: &dyn GroupFft,
-) -> Result<ZkeyReport, ConvertError> {
-    write_zkey_of(pk, vk, r1cs, out, fft)
-}
-
-/// [`write_zkey`] on any [`ConvertCurve`]: `fft` is the ceremony's group FFT for `C`.
-pub fn write_zkey_of<C: ConvertCurve>(
+///
+/// Any [`ConvertCurve`]: `fft` is the ceremony's group FFT for `C`.
+pub fn write_zkey<C: ConvertCurve>(
     pk: &GnarkProvingKeyOf<C>,
     vk: &GnarkVerifyingKeyOf<C>,
     r1cs: &GnarkR1csOf<C::ScalarField>,
@@ -80,25 +70,14 @@ pub fn write_zkey_of<C: ConvertCurve>(
     fft: &C::GroupFft<'_>,
 ) -> Result<ZkeyReport, ConvertError> {
     snarkrs_formats::stage::staged_all(&[out], |stages| {
-        write_zkey_unstaged_of(pk, vk, r1cs, &stages[0], fft)
+        write_zkey_unstaged(pk, vk, r1cs, &stages[0], fft)
     })
 }
 
 /// [`write_zkey`] straight into `out`, which must be seekable, with no stage: an error
 /// leaves whatever was written. For `/dev/null`, when only the cost of a conversion is
 /// wanted, or a caller with staging of its own.
-pub fn write_zkey_unstaged(
-    pk: &GnarkProvingKey,
-    vk: &GnarkVerifyingKey,
-    r1cs: &GnarkR1cs,
-    out: &Path,
-    fft: &dyn GroupFft,
-) -> Result<ZkeyReport, ConvertError> {
-    write_zkey_unstaged_of(pk, vk, r1cs, out, fft)
-}
-
-/// [`write_zkey_unstaged`] on any [`ConvertCurve`].
-pub fn write_zkey_unstaged_of<C: ConvertCurve>(
+pub fn write_zkey_unstaged<C: ConvertCurve>(
     pk: &GnarkProvingKeyOf<C>,
     vk: &GnarkVerifyingKeyOf<C>,
     r1cs: &GnarkR1csOf<C::ScalarField>,

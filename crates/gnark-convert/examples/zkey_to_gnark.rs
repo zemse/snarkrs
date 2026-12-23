@@ -18,7 +18,7 @@ use snarkrs_formats::probe::zkey_curve;
 use snarkrs_formats::wtns::WitnessOf;
 use snarkrs_formats::ProvingKeyOf;
 use snarkrs_gnark_convert::proof::gnark_vk;
-use snarkrs_gnark_convert::to_gnark::{gnark_keys_of, write_dump_of};
+use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
 use snarkrs_gnark_convert::{gnark_rows, ConvertCurve};
 use snarkrs_gnark_solver::SolutionOf;
 use std::io::BufWriter;
@@ -65,11 +65,11 @@ fn run<C: ConvertCurve>(
     }
 
     let t = Instant::now();
-    let (pk, vk) = gnark_keys_of(&zkey, C::cpu_group_fft())?;
+    let (pk, vk) = gnark_keys(&zkey, C::cpu_group_fft())?;
     drop(zkey);
     println!("converted in {:.2} s", secs(t));
     let t = Instant::now();
-    write_dump_of(
+    write_dump(
         &pk,
         BufWriter::new(std::fs::File::create(out.join("pk.dump"))?),
     )?;

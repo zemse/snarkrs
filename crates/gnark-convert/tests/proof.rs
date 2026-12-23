@@ -142,7 +142,7 @@ fn a_gnark_proof_passes_snarkjs_verify() {
     }
     // And gnark's own public witness of the same inputs reads back to them.
     assert_eq!(
-        read_gnark_public_witness(&gnark_public_witness(&public)).unwrap(),
+        read_gnark_public_witness::<Bn254>(&gnark_public_witness(&public)).unwrap(),
         public
     );
     std::fs::remove_dir_all(out).unwrap();
