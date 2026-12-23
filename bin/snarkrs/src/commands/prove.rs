@@ -224,7 +224,7 @@ pub(crate) fn run_prove<C: CliCurve>(
     let fell_back = std::cell::Cell::new(false);
     let proof = if self_verify {
         let attempt = if fallback {
-            snarkrs_cli::fallback::prove_with_fallback_of(
+            snarkrs_cli::fallback::prove_with_fallback(
                 circuit.as_ref(),
                 w,
                 &mut rng,

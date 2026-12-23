@@ -3,10 +3,10 @@
 //! Each mode means exactly one thing here, and its name is what the CSV `mode` column says,
 //! so a row never has to be read against the command line that produced it:
 //!
-//! * **cold-inprocess** (`--mode cold` is the old name for it) - every rep pays the full
-//!   cost inside this process. The zkey parse, the witness parse, backend construction and
-//!   `PreparedCircuit::prepare` all sit inside the timed region and everything is dropped
-//!   afterwards, so no rep can inherit a warm cache from the one before it. This is what a
+//! * **cold-inprocess** - every rep pays the full cost inside this process. The zkey parse,
+//!   the witness parse, backend construction and `PreparedCircuit::prepare` all sit inside
+//!   the timed region and everything is dropped afterwards, so no rep can inherit a warm
+//!   cache from the one before it. This is what a
 //!   worker that re-prepares per job does, and on a GPU it is where the key upload shows up.
 //! * **cold-process** - one fresh `snarkrs groth16 prove` process per rep, timed around the
 //!   whole invocation: process start, dynamic linking, key parse, prove, JSON write, exit.
@@ -49,7 +49,7 @@ use crate::{load_key, one_pass_of, HostInfo, Key, ProveBackend};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Mode {
     /// Parse, prepare and prove inside this process, per rep.
-    #[value(name = "cold-inprocess", alias = "cold")]
+    #[value(name = "cold-inprocess")]
     ColdInprocess,
     /// One fresh `snarkrs groth16 prove` process per rep.
     #[value(name = "cold-process")]
@@ -845,9 +845,9 @@ mod tests {
     }
 
     #[test]
-    fn cold_is_still_the_in_process_mode() {
+    fn cold_names_no_mode_of_its_own() {
         use clap::ValueEnum;
-        assert_eq!(Mode::from_str("cold", false), Ok(Mode::ColdInprocess));
+        assert!(Mode::from_str("cold", false).is_err());
         assert_eq!(
             Mode::from_str("cold-inprocess", false),
             Ok(Mode::ColdInprocess)

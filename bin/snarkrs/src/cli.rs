@@ -331,9 +331,7 @@ pub const VALUE_OPTIONS: &[&str] = &[
     "power",
     "check",
     "max-beacon-exp",
-    "max_beacon_exp",
     "witness-timeout",
-    "witness_timeout",
 ];
 
 /// snarkjs' short option names (`-verbose|v`, `-entropy|e`, `-name|n`, and `wtns debug`'s

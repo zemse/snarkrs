@@ -103,11 +103,11 @@ fn powersoftau_verify_strict_and_beacon_bound() {
     let e = run(&dir, "powersoftau verify c2.ptau --strict", 0);
     assert!(!e.contains(PTAU_BEACONS), "{e}");
 
-    // The bound: the written exponent passes at 10 and is refused at 9, in either spelling.
+    // The bound: the written exponent passes at 10 and is refused at 9, in both forms.
     run(&dir, "ptv c2.ptau --max-beacon-exp 10", 0);
     let e = run(&dir, "ptv c2.ptau --max-beacon-exp 9", 1);
     assert!(e.contains("2^10 rounds"), "{e}");
-    run(&dir, "ptv c2.ptau -max_beacon_exp=10", 0);
+    run(&dir, "ptv c2.ptau -max-beacon-exp=10", 0);
 
     // An exponent raised past the default bound is refused before a round runs; past
     // snarkjs' 63 the flag is a usage error.

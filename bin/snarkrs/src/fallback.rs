@@ -22,10 +22,8 @@
 //! is how the last message tells the two apart.
 
 use anyhow::{ensure, Result};
-use snarkrs_field::Fr;
 use snarkrs_groth16::{
-    prove::prove, FaultKind, Groth16Curve, PreparedCircuit, Proof, ProofOf, ProveError,
-    StageTimings,
+    prove::prove, FaultKind, Groth16Curve, PreparedCircuit, ProofOf, ProveError, StageTimings,
 };
 
 /// The CPU backends' names: there is nowhere further to fall back from one.
@@ -85,19 +83,7 @@ pub enum Fallback {
 /// memory for it or its fault is sticky. `cpu` builds the CPU circuit only if it is needed: the
 /// key has usually moved into the accelerator at prepare, so the caller reloads it.
 /// `timings` describe the attempt that produced the proof.
-pub fn prove_with_fallback<R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
-    circuit: &dyn PreparedCircuit,
-    witness: &[Fr],
-    rng: &mut R,
-    timings: &mut StageTimings,
-    cpu: impl FnOnce() -> Result<Box<dyn PreparedCircuit>>,
-    report: &mut dyn FnMut(Fallback),
-) -> Result<Proof> {
-    prove_with_fallback_of(circuit, witness, rng, timings, cpu, report)
-}
-
-/// [`prove_with_fallback`] on any curve.
-pub fn prove_with_fallback_of<
+pub fn prove_with_fallback<
     C: Groth16Curve,
     R: ark_std::rand::RngCore + ark_std::rand::CryptoRng,
 >(
@@ -178,9 +164,9 @@ mod tests {
 
     use super::*;
     use ark_std::rand::{rngs::StdRng, SeedableRng};
-    use snarkrs_field::{G1Projective, PrimeGroup};
+    use snarkrs_field::{Fr, G1Projective, PrimeGroup};
     use snarkrs_formats::{wtns::Witness, ProvingKey};
-    use snarkrs_groth16::{cpu::CpuBackend, Backend, HPoly, MsmOutputs};
+    use snarkrs_groth16::{cpu::CpuBackend, Backend, HPoly, MsmOutputs, Proof};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

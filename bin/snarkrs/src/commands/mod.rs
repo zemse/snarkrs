@@ -92,7 +92,6 @@ pub(crate) struct WitnessTimeout {
     /// cannot be stopped this way and is refused with it.
     #[arg(
         long,
-        alias = "witness_timeout",
         value_name = "SECS",
         value_parser = clap::value_parser!(u64).range(1..)
     )]
@@ -119,7 +118,6 @@ pub(crate) struct VerifyStrict {
     /// about 40 minutes of SHA-256; up to 63 checks everything snarkjs accepts.
     #[arg(
         long,
-        alias = "max_beacon_exp",
         value_name = "N",
         default_value_t = phase1::BEACON_VERIFY_EXP_MAX,
         value_parser = clap::value_parser!(u8).range(..=phase1::BEACON_ITERATIONS_MAX as i64)

@@ -676,7 +676,7 @@ fn witness_timeout_stops_a_wasm_that_never_finishes() {
 
     for line in [
         "wtns calculate spin.wasm input.json w.wtns --witness-timeout 1",
-        "wc spin.wasm input.json w.wtns -witness_timeout=1",
+        "wc spin.wasm input.json w.wtns -witness-timeout=1",
         "wtns debug spin.wasm input.json w.wtns --witness-timeout 1",
         "groth16 fullprove input.json spin.wasm k.zkey p.json s.json --witness-timeout 1",
     ] {
