@@ -149,7 +149,7 @@ impl<C: Curve> Drop for GnarkWitnessOf<'_, C> {
     fn drop(&mut self) {
         for v in [&mut self.w, &mut self.aw, &mut self.bw] {
             if let Cow::Owned(v) = v {
-                snarkrs_groth16::scrub(v);
+                snarkrs_field::wipe::scrub_slice(v);
             }
         }
     }

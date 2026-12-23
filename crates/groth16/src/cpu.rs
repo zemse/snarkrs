@@ -601,8 +601,8 @@ impl<C: CpuCurve> CpuCircuitOf<C> {
         t.pointwise_us += start.elapsed().as_micros() as u64;
 
         // `b` and `c` are witness images too. `a` is now `H` and is zeroed when that drops.
-        crate::scrub(&mut b);
-        crate::scrub(&mut c);
+        snarkrs_field::wipe::scrub_slice(&mut b);
+        snarkrs_field::wipe::scrub_slice(&mut c);
         a
     }
 

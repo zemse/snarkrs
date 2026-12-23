@@ -596,7 +596,7 @@ impl BlsWgpuCircuit {
             })
             .collect();
         let mut c_rows = c_rows;
-        snarkrs_groth16::scrub(&mut c_rows);
+        snarkrs_field::wipe::scrub_slice(&mut c_rows);
         t.gather_us += start.elapsed().as_micros() as u64;
         let h = fr_buffer(dev, "bls H (standard)", n);
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());

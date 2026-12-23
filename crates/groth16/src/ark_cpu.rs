@@ -225,8 +225,8 @@ impl<C: Groth16Curve> PreparedCircuit<C> for ArkCpuCircuit<C> {
             .zip(&b)
             .zip(&c)
             .for_each(|((x, y), z)| *x = *x * y - z);
-        crate::scrub(&mut b);
-        crate::scrub(&mut c);
+        snarkrs_field::wipe::scrub_slice(&mut b);
+        snarkrs_field::wipe::scrub_slice(&mut c);
         t.pointwise_us += start.elapsed().as_micros() as u64;
         Ok(HPolyOf::Host(a))
     }

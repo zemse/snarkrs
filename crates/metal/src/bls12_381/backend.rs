@@ -1489,7 +1489,7 @@ impl PreparedCircuit<Bls12_381> for BlsMetalCircuit {
             self.stages
                 .encode_transforms(&g.stages, sub, &sc.vectors, (&sc.h_std, 0))
         });
-        snarkrs_groth16::scrub(&mut c_rows);
+        snarkrs_field::wipe::scrub_slice(&mut c_rows);
         t.msm_us += start.elapsed().as_micros() as u64;
         // `bitrev(n - 1) = n - 1`: H's coefficient `n - 1`, which the H query leaves out, is
         // zero unless the arithmetic went wrong, as `bls-cpu` checks.

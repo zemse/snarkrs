@@ -378,16 +378,9 @@ pub enum HPolyOf<C: Curve> {
 impl<C: Curve> Drop for HPolyOf<C> {
     fn drop(&mut self) {
         if let HPolyOf::Host(v) = self {
-            scrub(v);
+            snarkrs_field::wipe::scrub_slice(v);
         }
     }
-}
-
-/// Zero a witness-derived vector so the stores survive, [`snarkrs_field::wipe::scrub_slice`]
-/// on a 4-limb field.
-#[inline]
-pub fn scrub<P: ark_ff::FpConfig<4>>(v: &mut [ark_ff::Fp256<P>]) {
-    snarkrs_field::wipe::scrub_slice(v);
 }
 
 impl<C: Curve> HPolyOf<C> {

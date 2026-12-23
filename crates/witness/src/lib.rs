@@ -149,13 +149,6 @@ pub fn wtns_bytes(w: &[Fr]) -> Vec<u8> {
 
 pub use snarkrs_formats::wtns::wtns_bytes_of;
 
-/// Zero a witness in place, through volatile writes the optimiser cannot drop. Any of
-/// snarkrs' scalar fields; BN254's [`Fr`] is one. [`snarkrs_field::wipe::scrub_slice`].
-#[inline]
-pub fn scrub<P: ark_ff::FpConfig<4>>(w: &mut [ark_ff::Fp256<P>]) {
-    snarkrs_field::wipe::scrub_slice(w);
-}
-
 /// [`wtns_bytes`] to a file. The byte image is zeroed once it is written.
 ///
 /// The file is written to a stage beside `path` and renamed over it, so an error leaves
