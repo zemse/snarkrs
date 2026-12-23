@@ -1,5 +1,5 @@
 //! `groth16 setup` and `zkey verify r1cs` with the term lists through the scratch file
-//! (`setup::setup_with`) against the in-RAM path.
+//! (`SetupOptions::spill`) against the in-RAM path.
 //!
 //! The spilled path only runs where the lists do not fit the RAM limit, which at the sizes a
 //! test can afford means forcing the limit to a byte: every list then splits into ranges

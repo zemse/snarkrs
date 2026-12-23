@@ -833,43 +833,6 @@ pub fn contribute_source_of<C: CeremonyCurve>(
     apply_contribution::<C>(ptau_in, ptau_out, provenance, key)
 }
 
-/// [`contribute_source_of`] on BN254 from the contributor's entropy.
-#[deprecated(note = "use contribute_source_of::<Bn254>(.., KeySource::Entropy(..), ..)")]
-pub fn contribute(
-    ptau_in: &Path,
-    ptau_out: &Path,
-    name: Option<&str>,
-    entropy: &str,
-    key: &dyn KeyScale,
-) -> Result<Phase1Report, CeremonyError> {
-    contribute_source_of::<Bn254>(ptau_in, ptau_out, name, KeySource::Entropy(entropy), key)
-}
-
-/// [`contribute_source_of`] from the contributor's entropy.
-#[deprecated(note = "use contribute_source_of(.., KeySource::Entropy(..), ..)")]
-pub fn contribute_of<C: CeremonyCurve>(
-    ptau_in: &Path,
-    ptau_out: &Path,
-    name: Option<&str>,
-    entropy: &str,
-    key: &dyn KeyScale<C>,
-) -> Result<Phase1Report, CeremonyError> {
-    contribute_source_of::<C>(ptau_in, ptau_out, name, KeySource::Entropy(entropy), key)
-}
-
-/// A contribution on BN254 with the RNG supplied and `params` written as given.
-#[deprecated(note = "use contribute_source_of::<Bn254>(.., KeySource::Rng(..), ..)")]
-pub fn contribute_with(
-    ptau_in: &Path,
-    ptau_out: &Path,
-    params: ContributionParams,
-    rng: CeremonyRng,
-    key: &dyn KeyScale,
-) -> Result<Phase1Report, CeremonyError> {
-    let provenance = Provenance::of(ContributionKind::Contribute, params, rng);
-    apply_contribution::<Bn254>(ptau_in, ptau_out, provenance, key)
-}
-
 /// A contribution with the RNG supplied and `params` written as given. Kept undeprecated
 /// while metal's examples call it.
 pub fn contribute_with_of<C: CeremonyCurve>(
@@ -881,40 +844,6 @@ pub fn contribute_with_of<C: CeremonyCurve>(
 ) -> Result<Phase1Report, CeremonyError> {
     let provenance = Provenance::of(ContributionKind::Contribute, params, rng);
     apply_contribution::<C>(ptau_in, ptau_out, provenance, key)
-}
-
-/// [`contribute_source_of`] on BN254 from a beacon.
-#[deprecated(note = "use contribute_source_of::<Bn254>(.., KeySource::Beacon { .. }, ..)")]
-pub fn beacon(
-    ptau_in: &Path,
-    ptau_out: &Path,
-    name: Option<&str>,
-    beacon_hash: &[u8],
-    num_iterations_exp: u8,
-    key: &dyn KeyScale,
-) -> Result<Phase1Report, CeremonyError> {
-    let source = KeySource::Beacon {
-        hash: beacon_hash,
-        exp: num_iterations_exp,
-    };
-    contribute_source_of::<Bn254>(ptau_in, ptau_out, name, source, key)
-}
-
-/// [`contribute_source_of`] from a beacon.
-#[deprecated(note = "use contribute_source_of(.., KeySource::Beacon { .. }, ..)")]
-pub fn beacon_of<C: CeremonyCurve>(
-    ptau_in: &Path,
-    ptau_out: &Path,
-    name: Option<&str>,
-    beacon_hash: &[u8],
-    num_iterations_exp: u8,
-    key: &dyn KeyScale<C>,
-) -> Result<Phase1Report, CeremonyError> {
-    let source = KeySource::Beacon {
-        hash: beacon_hash,
-        exp: num_iterations_exp,
-    };
-    contribute_source_of::<C>(ptau_in, ptau_out, name, source, key)
 }
 
 /// What `powersoftau verify` accepts past snarkjs' own checks, and how much RAM it may hold.
@@ -1405,54 +1334,6 @@ fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
         };
     }
     Ok(sum)
-}
-
-/// [`verify_options_of`] on BN254 under the default options.
-#[deprecated(note = "use verify_options_of::<Bn254>(.., &PtauVerifyOptions::default())")]
-pub fn verify(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
-    verify_options_of::<Bn254>(ptau, &PtauVerifyOptions::default())
-}
-
-/// [`verify_options_of`] under the default options.
-#[deprecated(note = "use verify_options_of(.., &PtauVerifyOptions::default())")]
-pub fn verify_of<C: CeremonyCurve>(ptau: &Path) -> Result<PtauVerifyReport, CeremonyError> {
-    verify_options_of::<C>(ptau, &PtauVerifyOptions::default())
-}
-
-/// [`verify_options_of`], renamed.
-#[deprecated(note = "renamed verify_options_of")]
-pub fn verify_with_of<C: CeremonyCurve>(
-    ptau: &Path,
-    options: &PtauVerifyOptions,
-) -> Result<PtauVerifyReport, CeremonyError> {
-    verify_options_of::<C>(ptau, options)
-}
-
-/// [`verify_options_of`] holding what `spill` allows in RAM.
-#[deprecated(note = "use verify_options_of with PtauVerifyOptions::spill")]
-pub fn verify_spill_of<C: CeremonyCurve>(
-    ptau: &Path,
-    spill: &Spill,
-) -> Result<PtauVerifyReport, CeremonyError> {
-    let options = PtauVerifyOptions {
-        spill: spill.clone(),
-        ..PtauVerifyOptions::default()
-    };
-    verify_options_of::<C>(ptau, &options)
-}
-
-/// [`verify_options_of`] holding what `spill` allows in RAM, whatever `options.spill` says.
-#[deprecated(note = "use verify_options_of with PtauVerifyOptions::spill")]
-pub fn verify_spill_with_of<C: CeremonyCurve>(
-    ptau: &Path,
-    spill: &Spill,
-    options: &PtauVerifyOptions,
-) -> Result<PtauVerifyReport, CeremonyError> {
-    let options = PtauVerifyOptions {
-        spill: spill.clone(),
-        ..options.clone()
-    };
-    verify_options_of::<C>(ptau, &options)
 }
 
 /// `powersoftau verify`: walk the contribution chain, check each key's same-ratio pairs

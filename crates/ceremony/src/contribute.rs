@@ -16,7 +16,7 @@
 //! sections 3 and 5 to 7 are the correct MSMs of any circuit. Those properties come only
 //! from regenerating the init file, which is exactly what the r1cs form does
 //! (`zkey_verify_fromr1cs.js:26-29` runs a whole `newZKey` first). So
-//! [`verify_from_init`] verifies the contribution chain and that the final key is a
+//! [`ZkeyVerifyFrom::Init`] verifies the contribution chain and that the final key is a
 //! consistent rescaling of the given init key. It does not verify the circuit.
 
 use std::path::Path;
@@ -26,7 +26,7 @@ use ark_ec::short_weierstrass::{Affine, Projective};
 use rayon::prelude::*;
 use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, Field, PrimeField, Zero};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
-use snarkrs_msm::{KeyScale, MsmBackend};
+use snarkrs_msm::KeyScale;
 
 use crate::phase1::{check_beacon, BEACON_ITERATIONS_MAX, BEACON_VERIFY_EXP_MAX};
 use crate::ptau::PtauOf;
@@ -320,42 +320,6 @@ pub fn contribute_source_of<C: CeremonyCurve>(
     apply::<C>(zkey_in, zkey_out, provenance, key)
 }
 
-/// [`contribute_source_of`] on BN254 from the contributor's entropy.
-#[deprecated(note = "use contribute_source_of::<Bn254>(.., KeySource::Entropy(..), ..)")]
-pub fn contribute(
-    zkey_in: &Path,
-    zkey_out: &Path,
-    name: Option<&str>,
-    entropy: &str,
-    key: &dyn KeyScale,
-) -> Result<ContributionReport, CeremonyError> {
-    contribute_source_of::<Bn254>(zkey_in, zkey_out, name, KeySource::Entropy(entropy), key)
-}
-
-/// [`contribute_source_of`] from the contributor's entropy.
-#[deprecated(note = "use contribute_source_of(.., KeySource::Entropy(..), ..)")]
-pub fn contribute_of<C: CeremonyCurve>(
-    zkey_in: &Path,
-    zkey_out: &Path,
-    name: Option<&str>,
-    entropy: &str,
-    key: &dyn KeyScale<C>,
-) -> Result<ContributionReportOf<C>, CeremonyError> {
-    contribute_source_of::<C>(zkey_in, zkey_out, name, KeySource::Entropy(entropy), key)
-}
-
-/// [`contribute_source_of`] on BN254 with the RNG supplied.
-#[deprecated(note = "use contribute_source_of::<Bn254>(.., KeySource::Rng(..), ..)")]
-pub fn contribute_with(
-    zkey_in: &Path,
-    zkey_out: &Path,
-    name: Option<&str>,
-    rng: CeremonyRng,
-    key: &dyn KeyScale,
-) -> Result<ContributionReport, CeremonyError> {
-    contribute_source_of::<Bn254>(zkey_in, zkey_out, name, KeySource::Rng(rng), key)
-}
-
 /// [`contribute_source_of`] with the RNG supplied. Kept undeprecated while metal's
 /// examples call it.
 pub fn contribute_with_of<C: CeremonyCurve>(
@@ -366,40 +330,6 @@ pub fn contribute_with_of<C: CeremonyCurve>(
     key: &dyn KeyScale<C>,
 ) -> Result<ContributionReportOf<C>, CeremonyError> {
     contribute_source_of::<C>(zkey_in, zkey_out, name, KeySource::Rng(rng), key)
-}
-
-/// [`contribute_source_of`] on BN254 from a beacon.
-#[deprecated(note = "use contribute_source_of::<Bn254>(.., KeySource::Beacon { .. }, ..)")]
-pub fn beacon(
-    zkey_in: &Path,
-    zkey_out: &Path,
-    name: Option<&str>,
-    beacon_hash: &[u8],
-    num_iterations_exp: u8,
-    key: &dyn KeyScale,
-) -> Result<ContributionReport, CeremonyError> {
-    let source = KeySource::Beacon {
-        hash: beacon_hash,
-        exp: num_iterations_exp,
-    };
-    contribute_source_of::<Bn254>(zkey_in, zkey_out, name, source, key)
-}
-
-/// [`contribute_source_of`] from a beacon.
-#[deprecated(note = "use contribute_source_of(.., KeySource::Beacon { .. }, ..)")]
-pub fn beacon_of<C: CeremonyCurve>(
-    zkey_in: &Path,
-    zkey_out: &Path,
-    name: Option<&str>,
-    beacon_hash: &[u8],
-    num_iterations_exp: u8,
-    key: &dyn KeyScale<C>,
-) -> Result<ContributionReportOf<C>, CeremonyError> {
-    let source = KeySource::Beacon {
-        hash: beacon_hash,
-        exp: num_iterations_exp,
-    };
-    contribute_source_of::<C>(zkey_in, zkey_out, name, source, key)
 }
 
 /// The body both commands share. They differ only in where the key came from and what goes
@@ -587,10 +517,6 @@ pub struct ZkeyVerifyOptions {
     /// [`BEACON_VERIFY_EXP_MAX`] by default; up to [`BEACON_ITERATIONS_MAX`] means
     /// everything snarkjs accepts.
     pub max_beacon_exp: u8,
-    /// Read only by the deprecated `verify_from_r1cs*` forwards; [`verify_options_of`]
-    /// takes it from [`ZkeyVerifyFrom::R1cs`], the one form it means anything for.
-    #[deprecated(note = "set ZkeyVerifyFrom::R1cs's trust_ptau")]
-    pub trust_ptau: bool,
     /// The r1cs form's setup term lists, and either form's H check scalars, past this
     /// limit are kept in a scratch file beside the final key ([`check_h_section`]).
     /// [`Spill::from_env`] by default.
@@ -599,13 +525,11 @@ pub struct ZkeyVerifyOptions {
     pub log: LogSink,
 }
 
-#[allow(deprecated)]
 impl Default for ZkeyVerifyOptions {
     fn default() -> Self {
         Self {
             strict: false,
             max_beacon_exp: BEACON_VERIFY_EXP_MAX,
-            trust_ptau: false,
             spill: Spill::from_env(),
             log: LogSink::default(),
         }
@@ -633,7 +557,30 @@ pub enum ZkeyVerifyFrom<'a, 'm, C: CeremonyCurve> {
 /// `setup_msm` and `check_msm` are two engines because they fail differently: a wrong
 /// recomputed point fails a byte comparison, so a faulty `setup_msm` can only reject a
 /// good key, while a faulty `check_msm` that returns equal sums on both sides would accept
-/// a bad one. See [`verify_from_init`] and [`verify_from_r1cs`] for what each form checks.
+/// a bad one.
+///
+/// [`ZkeyVerifyFrom::Init`] is `zkey verify init` (`zkey_verify_frominit.js:32-231`), in
+/// six parts: the contribution chain, init-vs-final header agreement, the shared `csHash`
+/// and section sizes, byte identity of sections 3 to 7, and a same-ratio check on each of
+/// the two rescaled sections. The ptau is needed for the last of those: the H check MSMs
+/// the ptau differences `tauG1[i + domainSize] - tauG1[i]` against a random scalar vector
+/// whose last entry is forced to zero, because the quotient polynomial has degree
+/// `domainSize - 2`. The byte comparison [`Check::Exact`] makes there is already cheaper
+/// than any combination, so [`Check::Random`] buys that form nothing but the same check
+/// the r1cs form makes.
+///
+/// [`ZkeyVerifyFrom::R1cs`] is `zkey verify r1cs`: the init form against the initial key a
+/// setup of `r1cs` would write, recomputed and compared as it is produced. This is the
+/// only form that checks the key against a circuit, and it costs a full setup, every MSM
+/// included. snarkjs holds the whole initial key in memory (`zkey_verify_fromr1cs.js:26`,
+/// a `bigMem` handle). Here no copy of it exists, in memory or on disk: every check on it
+/// is either a byte comparison, made a chunk at a time against the final key's mapped
+/// bytes, or a sum the L check takes a chunk at a time. So the memory this takes is
+/// setup's own term lists plus a few chunks, whatever the size of the key. The header
+/// checks run before the recompute rather than after it, because they need only the
+/// header a setup would write. A key that fails one fails in seconds instead of after a
+/// full setup, with the same message. Everything else is reported in the init form's
+/// order once the recompute is done.
 pub fn verify_options_of<C: CeremonyCurve>(
     from: ZkeyVerifyFrom<'_, '_, C>,
     ptau: &Path,
@@ -654,95 +601,6 @@ pub fn verify_options_of<C: CeremonyCurve>(
             r1cs, ptau, final_zkey, setup_msm, check_msm, check, trust_ptau, options,
         ),
     }
-}
-
-/// `options` with `spill` in place of its own.
-fn spilling(spill: &Spill, options: &ZkeyVerifyOptions) -> ZkeyVerifyOptions {
-    ZkeyVerifyOptions {
-        spill: spill.clone(),
-        ..options.clone()
-    }
-}
-
-/// `zkey verify init` (`zkey_verify_frominit.js:32-231`), in six parts: the contribution
-/// chain, init-vs-final header agreement, the shared `csHash` and section sizes, byte
-/// identity of sections 3 to 7, and a same-ratio check on each of the two rescaled
-/// sections.
-///
-/// The ptau is needed for the last of those: the H check MSMs the ptau differences
-/// `tauG1[i + domainSize] - tauG1[i]` against a random scalar vector whose last entry is
-/// forced to zero, because the quotient polynomial has degree `domainSize - 2`.
-#[deprecated(note = "use verify_options_of::<Bn254>(ZkeyVerifyFrom::Init(..), ..)")]
-pub fn verify_from_init(
-    init_zkey: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    msm: &dyn MsmBackend,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let from = ZkeyVerifyFrom::Init(init_zkey);
-    let options = ZkeyVerifyOptions::default();
-    verify_options_of::<Bn254>(from, ptau, final_zkey, msm, Check::Exact, &options)
-}
-
-/// [`verify_from_init`] with sections 5 to 7 checked as `check` says. The byte comparison
-/// [`Check::Exact`] makes here is already cheaper than any combination, so
-/// [`Check::Random`] buys this form nothing but the same check the r1cs form makes.
-#[deprecated(note = "use verify_options_of::<Bn254>(ZkeyVerifyFrom::Init(..), ..)")]
-pub fn verify_from_init_with(
-    init_zkey: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    msm: &dyn MsmBackend,
-    check: Check,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let from = ZkeyVerifyFrom::Init(init_zkey);
-    let options = ZkeyVerifyOptions::default();
-    verify_options_of::<Bn254>(from, ptau, final_zkey, msm, check, &options)
-}
-
-/// [`verify_from_init_with`] on `C`, holding what [`Spill::from_env`] allows in RAM.
-#[deprecated(note = "use verify_options_of(ZkeyVerifyFrom::Init(..), ..)")]
-pub fn verify_from_init_with_of<C: CeremonyCurve>(
-    init_zkey: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    msm: &C::Msm<'_>,
-    check: Check,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let from = ZkeyVerifyFrom::Init(init_zkey);
-    let options = ZkeyVerifyOptions::default();
-    verify_options_of::<C>(from, ptau, final_zkey, msm, check, &options)
-}
-
-/// [`verify_from_init_with_of`], holding what `spill` allows in RAM.
-#[deprecated(note = "use verify_options_of(ZkeyVerifyFrom::Init(..), ..)")]
-pub fn verify_from_init_spill_of<C: CeremonyCurve>(
-    init_zkey: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    msm: &C::Msm<'_>,
-    check: Check,
-    spill: &Spill,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let from = ZkeyVerifyFrom::Init(init_zkey);
-    let options = spilling(spill, &ZkeyVerifyOptions::default());
-    verify_options_of::<C>(from, ptau, final_zkey, msm, check, &options)
-}
-
-/// [`verify_from_init_spill_of`] under `options`, whatever `options.spill` says.
-#[deprecated(note = "use verify_options_of(ZkeyVerifyFrom::Init(..), ..)")]
-pub fn verify_from_init_options_of<C: CeremonyCurve>(
-    init_zkey: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    msm: &C::Msm<'_>,
-    check: Check,
-    spill: &Spill,
-    options: &ZkeyVerifyOptions,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let from = ZkeyVerifyFrom::Init(init_zkey);
-    let options = spilling(spill, options);
-    verify_options_of::<C>(from, ptau, final_zkey, msm, check, &options)
 }
 
 /// [`verify_options_of`]'s init form.
@@ -893,159 +751,6 @@ fn check_headers<C: CeremonyCurve>(
     Ok(contribution_hashes)
 }
 
-/// `zkey verify r1cs`: [`verify_from_init`] against the initial key a setup of `r1cs` would
-/// write, recomputed and compared as it is produced. This is the only form that checks
-/// the key against a circuit, and it costs a full setup, every MSM included.
-///
-/// `setup_msm` computes that initial key and `check_msm` the L and H checks. They are two
-/// parameters because they fail differently: a wrong recomputed point fails a byte
-/// comparison, so a faulty `setup_msm` can only reject a good key, while a faulty
-/// `check_msm` that returns equal sums on both sides would accept a bad one.
-///
-/// snarkjs holds the whole initial key in memory (`zkey_verify_fromr1cs.js:26`, a `bigMem`
-/// handle). Here no copy of it exists, in memory or on disk: every check on it is either a
-/// byte comparison, made a chunk at a time against the final key's mapped bytes, or a sum
-/// the L check takes a chunk at a time. So the memory this takes is setup's own term lists
-/// plus a few chunks, whatever the size of the key.
-///
-/// The header checks run before the recompute rather than after it, because they need only
-/// the header a setup would write. A key that fails one fails in seconds instead of after
-/// a full setup, with the same message. Everything else is reported in
-/// [`verify_from_init`]'s order once the recompute is done.
-#[deprecated(note = "use verify_options_of::<Bn254>(ZkeyVerifyFrom::R1cs { .. }, ..)")]
-pub fn verify_from_r1cs(
-    r1cs: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    setup_msm: &dyn MsmBackend,
-    check_msm: &dyn MsmBackend,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let options = ZkeyVerifyOptions::default();
-    r1cs_forward::<Bn254>(
-        r1cs,
-        ptau,
-        final_zkey,
-        setup_msm,
-        check_msm,
-        Check::Exact,
-        &options,
-    )
-}
-
-/// [`verify_from_r1cs`] on `C`.
-#[deprecated(note = "use verify_options_of(ZkeyVerifyFrom::R1cs { .. }, ..)")]
-pub fn verify_from_r1cs_of<C: CeremonyCurve>(
-    r1cs: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    setup_msm: &C::Msm<'_>,
-    check_msm: &C::Msm<'_>,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let options = ZkeyVerifyOptions::default();
-    r1cs_forward::<C>(
-        r1cs,
-        ptau,
-        final_zkey,
-        setup_msm,
-        check_msm,
-        Check::Exact,
-        &options,
-    )
-}
-
-/// [`verify_from_r1cs`] with sections 5 to 7 checked as `check` says.
-///
-/// [`Check::Random`] composes none of their points. Setup instead sums the Lagrange bases
-/// under the scalars each section's combination comes to ([`Prepared::run`]), on
-/// `setup_msm`, and the final key's points are decoded, checked and combined on
-/// `check_msm`. As in the exact check, setup's output is only ever compared, so a faulty
-/// `setup_msm` can only reject.
-#[deprecated(note = "use verify_options_of::<Bn254>(ZkeyVerifyFrom::R1cs { .. }, ..)")]
-pub fn verify_from_r1cs_with(
-    r1cs: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    setup_msm: &dyn MsmBackend,
-    check_msm: &dyn MsmBackend,
-    check: Check,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let options = ZkeyVerifyOptions::default();
-    r1cs_forward::<Bn254>(
-        r1cs, ptau, final_zkey, setup_msm, check_msm, check, &options,
-    )
-}
-
-/// [`verify_from_r1cs_with`] on `C`, holding what [`Spill::from_env`] allows in RAM.
-#[deprecated(note = "use verify_options_of(ZkeyVerifyFrom::R1cs { .. }, ..)")]
-pub fn verify_from_r1cs_with_of<C: CeremonyCurve>(
-    r1cs: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    setup_msm: &C::Msm<'_>,
-    check_msm: &C::Msm<'_>,
-    check: Check,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let options = ZkeyVerifyOptions::default();
-    r1cs_forward::<C>(
-        r1cs, ptau, final_zkey, setup_msm, check_msm, check, &options,
-    )
-}
-
-/// [`verify_from_r1cs_with_of`], holding what `spill` allows in RAM.
-#[deprecated(note = "use verify_options_of(ZkeyVerifyFrom::R1cs { .. }, ..)")]
-pub fn verify_from_r1cs_spill_of<C: CeremonyCurve>(
-    r1cs: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    setup_msm: &C::Msm<'_>,
-    check_msm: &C::Msm<'_>,
-    check: Check,
-    spill: &Spill,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let options = spilling(spill, &ZkeyVerifyOptions::default());
-    r1cs_forward::<C>(
-        r1cs, ptau, final_zkey, setup_msm, check_msm, check, &options,
-    )
-}
-
-/// [`verify_from_r1cs_spill_of`] under `options`, whatever `options.spill` says.
-#[deprecated(note = "use verify_options_of(ZkeyVerifyFrom::R1cs { .. }, ..)")]
-#[allow(clippy::too_many_arguments)]
-pub fn verify_from_r1cs_options_of<C: CeremonyCurve>(
-    r1cs: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    setup_msm: &C::Msm<'_>,
-    check_msm: &C::Msm<'_>,
-    check: Check,
-    spill: &Spill,
-    options: &ZkeyVerifyOptions,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let options = spilling(spill, options);
-    r1cs_forward::<C>(
-        r1cs, ptau, final_zkey, setup_msm, check_msm, check, &options,
-    )
-}
-
-/// The deprecated r1cs forwards, which read [`ZkeyVerifyOptions::trust_ptau`].
-#[allow(deprecated)]
-fn r1cs_forward<C: CeremonyCurve>(
-    r1cs: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
-    setup_msm: &C::Msm<'_>,
-    check_msm: &C::Msm<'_>,
-    check: Check,
-    options: &ZkeyVerifyOptions,
-) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let from = ZkeyVerifyFrom::R1cs {
-        r1cs,
-        setup_msm,
-        trust_ptau: options.trust_ptau,
-    };
-    verify_options_of::<C>(from, ptau, final_zkey, check_msm, check, options)
-}
-
 /// [`verify_options_of`]'s r1cs form.
 #[allow(clippy::too_many_arguments)]
 fn from_r1cs<C: CeremonyCurve>(
@@ -1163,13 +868,13 @@ fn from_r1cs<C: CeremonyCurve>(
     })
 }
 
-/// [`verify_from_init`]'s comparisons, made against setup's sections as they are produced
+/// The init form's comparisons, made against setup's sections as they are produced
 /// instead of against an init key on disk.
 ///
 /// Each compared section is matched a chunk at a time against the final key's mapped
 /// bytes, and section 8, which the contributions rescaled, goes straight into the L
 /// check's random combination. What stays is a verdict per section, for
-/// [`verify_from_r1cs`] to report in snarkjs' order once `csHash` is known.
+/// the r1cs form of [`verify_options_of`] to report in snarkjs' order once `csHash` is known.
 struct Recompute<'a, 'm, C: CeremonyCurve> {
     file: &'a BinFile,
     /// The section being produced, and the comparison of it if it is one of [`COMPARED`].
@@ -1666,7 +1371,7 @@ fn sweep_seed(rng: &mut CeremonyRng) -> [u32; 8] {
 /// csHash is a hash over the composed points, and none are composed here, so setup hashes
 /// the final key's own points in their place, which [`reduce`] supplies. That stands for
 /// the hash of the composition only once the random check has shown those points are the
-/// composition, which is why [`verify_from_r1cs_with`] compares it only then.
+/// composition, which is why the r1cs form compares it only then.
 struct Random<'a, 'm, C: CeremonyCurve> {
     r: &'a [u128],
     seed: [u32; 8],
@@ -1731,7 +1436,7 @@ fn judge<P: ark_ec::short_weierstrass::SWCurveConfig>(
     Ok(())
 }
 
-/// [`verify_from_init_with`]'s random check of one section: the final key's against the
+/// The init form's random check of one section: the final key's against the
 /// initial key's, under the same scalars, both decoded and checked.
 ///
 /// Holding every sweep equal on both sides as well makes this an equality check on the

@@ -942,41 +942,6 @@ pub fn prepare_phase2_options_of<C: CeremonyCurve>(
     })
 }
 
-/// [`prepare_phase2_options_of`] on BN254 under the default options.
-#[deprecated(note = "use prepare_phase2_options_of::<Bn254>(.., &PrepareOptions::default())")]
-pub fn prepare_phase2(
-    ptau_in: &Path,
-    ptau_out: &Path,
-    fft: &dyn GroupFft,
-) -> Result<(), CeremonyError> {
-    let options = PrepareOptions::default();
-    prepare_phase2_options_of::<snarkrs_field::Bn254>(ptau_in, ptau_out, fft, &options)
-}
-
-/// [`prepare_phase2_options_of`] under the default options.
-#[deprecated(note = "use prepare_phase2_options_of(.., &PrepareOptions::default())")]
-pub fn prepare_phase2_of<C: CeremonyCurve>(
-    ptau_in: &Path,
-    ptau_out: &Path,
-    fft: &C::GroupFft<'_>,
-) -> Result<(), CeremonyError> {
-    prepare_phase2_options_of::<C>(ptau_in, ptau_out, fft, &PrepareOptions::default())
-}
-
-/// [`prepare_phase2_options_of`] holding what `spill` allows in RAM.
-#[deprecated(note = "use prepare_phase2_options_of with PrepareOptions::spill")]
-pub fn prepare_phase2_with<C: CeremonyCurve>(
-    ptau_in: &Path,
-    ptau_out: &Path,
-    fft: &C::GroupFft<'_>,
-    spill: &Spill,
-) -> Result<(), CeremonyError> {
-    let options = PrepareOptions {
-        spill: spill.clone(),
-    };
-    prepare_phase2_options_of::<C>(ptau_in, ptau_out, fft, &options)
-}
-
 fn prepare_phase2_inner<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,

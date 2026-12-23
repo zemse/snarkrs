@@ -9,7 +9,7 @@ compiles libFuzzer.
 | Target | Reader |
 |---|---|
 | `ptau` | `PtauOf::from_bytes`, then the header, `info`, the contribution chain and the first points of every section |
-| `ptau_verify` | `phase1::verify_with_of`, beacons above 2^12 refused |
+| `ptau_verify` | `phase1::verify_options_of`, beacons above 2^12 refused |
 | `zkey` | `ProvingKeyOf::from_bytes` and `from_bytes_unchecked` |
 | `r1cs` | `R1csOf::from_bytes`, the constraints, nonzeros, labels and every coefficient |
 | `wtns` | `WitnessOf::from_bytes` |

@@ -26,7 +26,6 @@
 
 use std::path::Path;
 
-use serde_json::Value;
 use snarkrs_field::Bn254;
 use snarkrs_formats::{Blinding, VerifyingKeyOf};
 
@@ -45,20 +44,6 @@ fn verifying_key<C: CeremonyCurve>(
         delta_g2: header.delta_g2,
         ic,
     })
-}
-
-/// Build the JSON object from a zkey's section 2 and section 3.
-///
-/// The returned map is sorted by key, not in snarkjs' order. Use
-/// [`export_verification_key`] for a file that matches byte for byte.
-///
-/// A key with `gamma_g2 == delta_g2`, no phase-2 contribution, is refused
-/// ([`snarkrs_formats::unblinded_export_error`]): a verifier given it accepts forged
-/// proofs. snarkjs exports it.
-#[deprecated(note = "parse the text `VerifyingKeyOf::to_snarkjs_json` writes instead")]
-pub fn verification_key_json(zkey: &Path) -> Result<Value, CeremonyError> {
-    let text = verifying_key::<Bn254>(zkey, Blinding::Require)?.to_snarkjs_json();
-    Ok(serde_json::from_str(&text)?)
 }
 
 /// `verification_key.json` for `zkey` written to `out`, byte-identical to `snarkjs zkey

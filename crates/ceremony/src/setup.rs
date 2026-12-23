@@ -38,7 +38,7 @@ use snarkrs_field::{AffineRepr, Bn254, CurveGroup, CurveId, FftField, Fr, One, P
 use snarkrs_formats::binfile;
 use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
-use snarkrs_msm::{AccelError, MsmBackend};
+use snarkrs_msm::AccelError;
 
 use crate::ptau::{self, PtauOf};
 use crate::r1cs::{Matrix, R1csOf, S_CONSTRAINTS, TERM_BYTES};
@@ -248,73 +248,6 @@ pub fn setup_options_of<C: CeremonyCurve>(
         let mut file = FileSink::<C>::create(stage)?;
         setup.run(&mut file, msm, spill, &spill.dir_for(stage))
     })
-}
-
-/// [`setup_options_of`] on BN254 under the default options.
-#[deprecated(note = "use setup_options_of::<Bn254>(.., &SetupOptions::default())")]
-pub fn setup(
-    r1cs_path: &Path,
-    ptau_path: &Path,
-    out_path: &Path,
-    msm: &dyn MsmBackend,
-) -> Result<SetupReport, CeremonyError> {
-    setup_options_of::<Bn254>(
-        r1cs_path,
-        ptau_path,
-        out_path,
-        msm,
-        &SetupOptions::default(),
-    )
-}
-
-/// [`setup_options_of`] under the default options.
-#[deprecated(note = "use setup_options_of(.., &SetupOptions::default())")]
-pub fn setup_of<C: CeremonyCurve>(
-    r1cs_path: &Path,
-    ptau_path: &Path,
-    out_path: &Path,
-    msm: &C::Msm<'_>,
-) -> Result<SetupReport, CeremonyError> {
-    setup_options_of::<C>(
-        r1cs_path,
-        ptau_path,
-        out_path,
-        msm,
-        &SetupOptions::default(),
-    )
-}
-
-/// [`setup_options_of`] holding what `spill` allows in RAM.
-#[deprecated(note = "use setup_options_of with SetupOptions::spill")]
-pub fn setup_with<C: CeremonyCurve>(
-    r1cs_path: &Path,
-    ptau_path: &Path,
-    out_path: &Path,
-    msm: &C::Msm<'_>,
-    spill: &Spill,
-) -> Result<SetupReport, CeremonyError> {
-    let options = SetupOptions {
-        spill: spill.clone(),
-        ..SetupOptions::default()
-    };
-    setup_options_of::<C>(r1cs_path, ptau_path, out_path, msm, &options)
-}
-
-/// [`setup_options_of`] holding what `spill` allows in RAM, whatever `options.spill` says.
-#[deprecated(note = "use setup_options_of with SetupOptions::spill")]
-pub fn setup_with_options<C: CeremonyCurve>(
-    r1cs_path: &Path,
-    ptau_path: &Path,
-    out_path: &Path,
-    msm: &C::Msm<'_>,
-    spill: &Spill,
-    options: &SetupOptions,
-) -> Result<SetupReport, CeremonyError> {
-    let options = SetupOptions {
-        spill: spill.clone(),
-        ..options.clone()
-    };
-    setup_options_of::<C>(r1cs_path, ptau_path, out_path, msm, &options)
 }
 
 /// A setup whose inputs are open and checked, and whose header is known, before any

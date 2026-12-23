@@ -248,50 +248,6 @@ pub fn challenge_contribute_source_of<C: CeremonyCurve>(
     })
 }
 
-/// [`challenge_contribute_source_of`] on BN254 from the contributor's entropy.
-#[deprecated(note = "use challenge_contribute_source_of::<Bn254>(.., KeySource::Entropy(..), ..)")]
-pub fn challenge_contribute(
-    challenge: &Path,
-    response: &Path,
-    entropy: &str,
-    scale: &dyn KeyScale,
-) -> Result<ChallengeResponse, CeremonyError> {
-    challenge_contribute_source_of::<Bn254>(challenge, response, KeySource::Entropy(entropy), scale)
-}
-
-/// [`challenge_contribute_source_of`] from the contributor's entropy.
-#[deprecated(note = "use challenge_contribute_source_of(.., KeySource::Entropy(..), ..)")]
-pub fn challenge_contribute_of<C: CeremonyCurve>(
-    challenge: &Path,
-    response: &Path,
-    entropy: &str,
-    scale: &dyn KeyScale<C>,
-) -> Result<ChallengeResponse, CeremonyError> {
-    challenge_contribute_source_of::<C>(challenge, response, KeySource::Entropy(entropy), scale)
-}
-
-/// [`challenge_contribute_source_of`] on BN254 with the RNG supplied.
-#[deprecated(note = "use challenge_contribute_source_of::<Bn254>(.., KeySource::Rng(..), ..)")]
-pub fn challenge_contribute_with(
-    challenge: &Path,
-    response: &Path,
-    rng: CeremonyRng,
-    scale: &dyn KeyScale,
-) -> Result<ChallengeResponse, CeremonyError> {
-    challenge_contribute_source_of::<Bn254>(challenge, response, KeySource::Rng(rng), scale)
-}
-
-/// [`challenge_contribute_source_of`] with the RNG supplied.
-#[deprecated(note = "use challenge_contribute_source_of(.., KeySource::Rng(..), ..)")]
-pub fn challenge_contribute_with_of<C: CeremonyCurve>(
-    challenge: &Path,
-    response: &Path,
-    rng: CeremonyRng,
-    scale: &dyn KeyScale<C>,
-) -> Result<ChallengeResponse, CeremonyError> {
-    challenge_contribute_source_of::<C>(challenge, response, KeySource::Rng(rng), scale)
-}
-
 fn challenge_contribute_inner<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,

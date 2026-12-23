@@ -1154,7 +1154,7 @@ fn truncate_to_chosen_powers_writes_the_full_runs_files() {
 /// `zkey verify r1cs` writes nothing beside the key, so a user file named like the old
 /// `<key>.verify-init.zkey` scratch file survives it, on success and on failure.
 #[test]
-fn verify_from_r1cs_leaves_neighbouring_files_alone() {
+fn zkey_verify_r1cs_leaves_neighbouring_files_alone() {
     let fixture = Fixture::new("verify-r1cs-scratch");
     let dir = fixture.dir.join("verify");
     std::fs::create_dir_all(&dir).unwrap();

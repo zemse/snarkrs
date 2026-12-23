@@ -124,11 +124,6 @@ fn exports_refuse_a_key_with_no_phase2_contribution() {
         "export_solidity_verifier",
         solidity::export_solidity_verifier(&c0, &dir.join("v.sol")).unwrap_err(),
     );
-    #[allow(deprecated)]
-    refused(
-        "verification_key_json",
-        vkey::verification_key_json(&c0).unwrap_err(),
-    );
     refused(
         "export_verification_key",
         vkey::export_verification_key(&c0, &dir.join("v.json")).unwrap_err(),
@@ -623,7 +618,7 @@ fn a_checked_in_contribution_hashes_to_what_snarkjs_printed() {
     assert_eq!(mpc.contributions[0].params.name.as_deref(), Some("bench"));
 }
 
-/// `verify_from_init` computes `SG1 * (n_vars - n_public - 1)` for the L section length
+/// `zkey verify init` computes `SG1 * (n_vars - n_public - 1)` for the L section length
 /// and `coeffs[domain_size - 1]` in the H check, on three fields that arrive straight out
 /// of a file. Debug panics on the subtraction and release wraps to `usize::MAX` and panics
 /// on the index, so an unvalidated header aborts the one command that owes its caller an

@@ -78,10 +78,6 @@ pub trait CeremonyCurve: Curve + SeamCurve + Sized {
     fn cpu_group_fft() -> &'static Self::GroupFft<'static>;
     fn cpu_msm() -> Box<Self::Msm<'static>>;
     fn msm_name(msm: &Self::Msm<'_>) -> &'static str;
-    #[deprecated(note = "call `key.name()`")]
-    fn key_scale_name(key: &dyn KeyScale<Self>) -> &'static str {
-        key.name()
-    }
     fn new_ntt() -> Self::Ntt;
     /// In-place forward NTT over snarkjs' roots, natural order in and out.
     fn ntt_forward(ntt: &Self::Ntt, domain: &DomainOf<Self>, a: &mut [Self::ScalarField]);

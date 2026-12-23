@@ -65,12 +65,6 @@ pub fn solidity_verifier(zkey: &Path) -> Result<String, CeremonyError> {
     solidity_verifier_with(zkey, Blinding::Require)
 }
 
-/// [`solidity_verifier`] without the `gamma_g2 != delta_g2` refusal, for a development
-/// key. Anyone can forge a proof the contract accepts.
-pub fn solidity_verifier_allowing_unblinded(zkey: &Path) -> Result<String, CeremonyError> {
-    solidity_verifier_with(zkey, Blinding::AllowForBenchmarks)
-}
-
 /// [`solidity_verifier`], the `gamma_g2 != delta_g2` refusal as `blinding` says.
 pub fn solidity_verifier_with(zkey: &Path, blinding: Blinding) -> Result<String, CeremonyError> {
     let curve = snarkrs_formats::probe::zkey_curve(zkey)?;
@@ -111,15 +105,6 @@ pub fn export_solidity_verifier_with(
 ) -> Result<(), CeremonyError> {
     let source = solidity_verifier_with(zkey, blinding)?;
     crate::write::staged(out, |stage| Ok(std::fs::write(stage, source)?))
-}
-
-/// [`solidity_verifier_allowing_unblinded`] written to `out`.
-#[deprecated(note = "use export_solidity_verifier_with(.., Blinding::AllowForBenchmarks)")]
-pub fn export_solidity_verifier_allowing_unblinded(
-    zkey: &Path,
-    out: &Path,
-) -> Result<(), CeremonyError> {
-    export_solidity_verifier_with(zkey, out, Blinding::AllowForBenchmarks)
 }
 
 /// The identity is `(0, 0)` to the precompiles, which is also arkworks' affine zero.

@@ -313,50 +313,6 @@ pub fn bellman_contribute_source_of<C: CeremonyCurve>(
     })
 }
 
-/// [`bellman_contribute_source_of`] on BN254 from the contributor's entropy.
-#[deprecated(note = "use bellman_contribute_source_of::<Bn254>(.., KeySource::Entropy(..), ..)")]
-pub fn bellman_contribute(
-    input: &Path,
-    output: &Path,
-    entropy: &str,
-    scale: &dyn KeyScale,
-) -> Result<Digest, CeremonyError> {
-    bellman_contribute_source_of::<Bn254>(input, output, KeySource::Entropy(entropy), scale)
-}
-
-/// [`bellman_contribute_source_of`] from the contributor's entropy.
-#[deprecated(note = "use bellman_contribute_source_of(.., KeySource::Entropy(..), ..)")]
-pub fn bellman_contribute_of<C: CeremonyCurve>(
-    input: &Path,
-    output: &Path,
-    entropy: &str,
-    scale: &dyn KeyScale<C>,
-) -> Result<Digest, CeremonyError> {
-    bellman_contribute_source_of::<C>(input, output, KeySource::Entropy(entropy), scale)
-}
-
-/// [`bellman_contribute_source_of`] on BN254 with the RNG supplied.
-#[deprecated(note = "use bellman_contribute_source_of::<Bn254>(.., KeySource::Rng(..), ..)")]
-pub fn bellman_contribute_with(
-    input: &Path,
-    output: &Path,
-    rng: CeremonyRng,
-    scale: &dyn KeyScale,
-) -> Result<Digest, CeremonyError> {
-    bellman_contribute_source_of::<Bn254>(input, output, KeySource::Rng(rng), scale)
-}
-
-/// [`bellman_contribute_source_of`] with the RNG supplied.
-#[deprecated(note = "use bellman_contribute_source_of(.., KeySource::Rng(..), ..)")]
-pub fn bellman_contribute_with_of<C: CeremonyCurve>(
-    input: &Path,
-    output: &Path,
-    rng: CeremonyRng,
-    scale: &dyn KeyScale<C>,
-) -> Result<Digest, CeremonyError> {
-    bellman_contribute_source_of::<C>(input, output, KeySource::Rng(rng), scale)
-}
-
 fn bellman_contribute_inner<C: CeremonyCurve>(
     input: &Path,
     output: &Path,
