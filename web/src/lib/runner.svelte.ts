@@ -177,14 +177,9 @@ export class Run {
   /// `?mergebody=1` replaces the merge kernel with an immediate return, so the dispatch
   /// happens and none of its code runs. See `MERGE_BODY` in crates/wgpu/src/gen/points.rs.
   private readonly mergeBody = param('mergebody', 0);
-  /// `?windows=1` records every MSM window sum and `ones` partial into the trace text, each
-  /// as affine coordinates plus an on-curve flag. See `WINDOW_DEBUG` in
-  /// crates/wgpu/src/points.rs: the wrong `msm_b_g2` is off the curve, and this says
-  /// which window put it there.
-  private readonly windowDebug = param('windows', 0);
   /// `?reducebody=1` restores the reduce kernel's pre-fix per-thread body, the one that makes
   /// every G2 window sum wrong on an iPhone. See `REDUCE_BODY` in
-  /// crates/wgpu/src/gen/points.rs. Read it through `?windows=1`, comparing two machines.
+  /// crates/wgpu/src/gen/points.rs.
   private readonly reduceBody = param('reducebody', 0);
   /// `?mulsmall=1` restores pt_mul_small's two-call-site spelling, the one that loses an
   /// iPhone's device. See `MUL_SMALL_BODY` in crates/wgpu/src/gen/points.rs.
@@ -352,7 +347,6 @@ export class Run {
         this.msmC,
         this.upto,
         this.mergeBody,
-        this.windowDebug,
         this.reduceBody,
         this.mulSmallBody
       );
@@ -503,7 +497,7 @@ export class Run {
       `url        ${typeof location === 'undefined' ? '' : location.href}`,
       `userAgent  ${navigator.userAgent}`,
       `adapter    ${JSON.stringify(this.env?.adapter ?? null)}`,
-      `profile    ${this.profile}${this.reduceTg ? `  reduce_tg ${this.reduceTg}` : ''}${this.msmC ? `  msm_c ${this.msmC}` : ''}${this.upto ? `  upto ${this.upto}` : ''}${this.mergeBody ? `  merge_body ${this.mergeBody}` : ''}${this.windowDebug ? `  window_debug ${this.windowDebug}` : ''}${this.reduceBody ? `  reduce_body ${this.reduceBody}` : ''}${this.mulSmallBody ? `  mul_small_body ${this.mulSmallBody}` : ''}` +
+      `profile    ${this.profile}${this.reduceTg ? `  reduce_tg ${this.reduceTg}` : ''}${this.msmC ? `  msm_c ${this.msmC}` : ''}${this.upto ? `  upto ${this.upto}` : ''}${this.mergeBody ? `  merge_body ${this.mergeBody}` : ''}${this.reduceBody ? `  reduce_body ${this.reduceBody}` : ''}${this.mulSmallBody ? `  mul_small_body ${this.mulSmallBody}` : ''}` +
         (this.env?.auto_fallback ? `  auto_fallback ${this.env.auto_fallback}` : ''),
       `cores      ${navigator.hardwareConcurrency}`,
       `startup    wasm module ${Math.round(this.env?.moduleMs ?? 0)} ms, adapter ${Math.round(this.env?.deviceMs ?? 0)} ms`,

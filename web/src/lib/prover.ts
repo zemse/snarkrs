@@ -64,7 +64,6 @@ export class Prover {
     msmC = 0,
     upto = 0,
     mergeBody = 0,
-    windowDebug = 0,
     reduceBody = 0,
     mulSmallBody = 0
   ) {
@@ -75,7 +74,6 @@ export class Prover {
       msmC,
       upto,
       mergeBody,
-      windowDebug,
       reduceBody,
       mulSmallBody
     });

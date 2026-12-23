@@ -53,9 +53,9 @@ use std::marker::PhantomData;
 use std::ops::Range;
 
 use ark_ff::AdditiveGroup;
-use snarkrs_field::{AffineRepr, CurveGroup, Fq, Fq2, G1Projective, G2Projective, Zero};
+use snarkrs_field::{Fq, Fq2, G1Projective, G2Projective, Zero};
 use snarkrs_gpu_layout::{PackedFq, PackedFq2, LIMBS};
-use snarkrs_groth16::{json, ProveError};
+use snarkrs_groth16::ProveError;
 
 use crate::device::{bad, WgpuBackend};
 use crate::gather::storage_entry;
@@ -809,9 +809,6 @@ pub trait PointCurve {
     type Projective: AdditiveGroup;
     /// One `Xyzz<F>` as the kernel wrote it to a projective point, with no field inversion.
     fn from_xyzz_bytes(raw: &[u8]) -> Result<Self::Projective, ProveError>;
-    /// One window sum rendered for the [`WINDOW_DEBUG`] log: whether its affine form is on
-    /// the curve, then the coordinates in decimal, the rendering `snarkrs_groth16::trace` uses.
-    fn debug_point(p: &Self::Projective) -> String;
 }
 
 /// BN254's G1: the A, B-G1, L and H MSMs, four of a proof's five.
@@ -828,14 +825,6 @@ impl PointCurve for G1Curve {
     fn from_xyzz_bytes(raw: &[u8]) -> Result<G1Projective, ProveError> {
         xyzz_g1_from_bytes(raw)
     }
-    fn debug_point(p: &G1Projective) -> String {
-        let a = p.into_affine();
-        let tag = if a.is_on_curve() { "on " } else { "OFF" };
-        match a.xy() {
-            Some((x, y)) => format!("{tag} {} {}", json::dec(x), json::dec(y)),
-            None => format!("{tag} infinity"),
-        }
-    }
 }
 
 impl PointCurve for G2Curve {
@@ -843,20 +832,6 @@ impl PointCurve for G2Curve {
     type Projective = G2Projective;
     fn from_xyzz_bytes(raw: &[u8]) -> Result<G2Projective, ProveError> {
         xyzz_g2_from_bytes(raw)
-    }
-    fn debug_point(p: &G2Projective) -> String {
-        let a = p.into_affine();
-        let tag = if a.is_on_curve() { "on " } else { "OFF" };
-        match a.xy() {
-            Some((x, y)) => format!(
-                "{tag} {} {} {} {}",
-                json::dec(x.c0),
-                json::dec(x.c1),
-                json::dec(y.c0),
-                json::dec(y.c1)
-            ),
-            None => format!("{tag} infinity"),
-        }
     }
 }
 
@@ -922,37 +897,6 @@ pub static REDUCE_TG_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic:
 /// 3 merge, 4 reduce, 5 ones. See [`MsmPoints::encode`] for why: they share one pass, so a
 /// lost device names none of them.
 pub static STOP_AFTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Record every window sum and `ones` partial that [`MsmPoints::combine`] folds, or 0 to
-/// record nothing. Drained by [`window_log_take`]; the wasm trace entry point appends the
-/// lines to the trace text, where the diff tools treat them as ordinary rows.
-///
-/// The iPhone above still computes the G2 MSM wrong under every knob so far: `?tg=1` leaves
-/// no `workgroupBarrier` in the module, `?split=2` submits every dispatch on the spot,
-/// `?upto=4` excludes `ones` and `?mergebody=1` excludes `merge`, and the answer still
-/// varies between runs. The wrong point is not on the curve, so a coordinate is being
-/// corrupted rather than a contribution lost. Nothing in the trace looks between the bucket
-/// array and the final point, and that is the gap this fills: one corrupt window against all
-/// of them corrupt is the difference between a stray write and a broken kernel.
-pub static WINDOW_DEBUG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Lines recorded under [`WINDOW_DEBUG`]. A `Mutex` rather than a cell because the native
-/// tests prove from several threads; the browser has one and never contends.
-static WINDOW_LOG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-
-/// Appends to the [`WINDOW_DEBUG`] log. `batch.rs` writes it after each `combine`.
-pub(crate) fn window_log(text: &str) {
-    WINDOW_LOG
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_str(text);
-}
-
-/// Takes everything recorded since the last take. The trace entry point drains this once
-/// per run, so one run's lines cannot leak into the next one's text.
-pub fn window_log_take() -> String {
-    std::mem::take(&mut *WINDOW_LOG.lock().unwrap_or_else(|e| e.into_inner()))
-}
 
 impl<C: PointCurve> MsmPoints<C> {
     /// Compiles at this curve's measured shape and this device's workgroup-per-dimension
@@ -1990,50 +1934,6 @@ impl<C: PointCurve> MsmPoints<C> {
             acc += at(ones + g * pt)?;
         }
         Ok(acc)
-    }
-
-    /// The same readback [`combine`](Self::combine) folds, one line per window sum and
-    /// `ones` partial, for the [`WINDOW_DEBUG`] log.
-    ///
-    /// Affine and decimal, the discipline `snarkrs_groth16::trace` uses for the five MSM outputs:
-    /// the buckets accumulate in XYZZ through an atomically built scatter, so the projective
-    /// coordinates are not stable even between two correct runs, and affine is the only form
-    /// two machines can be held to. The on-curve flag is the sharper signal, because the
-    /// wrong `msm_b_g2` this exists for is off the curve, which correct group arithmetic
-    /// over curve points cannot produce.
-    ///
-    /// Runs after `combine` over the same slice, so its length check has already passed.
-    pub fn debug_windows(
-        &self,
-        label: &str,
-        raw: &[u8],
-        digits: &DigitPlan,
-        points: &PointPlan,
-    ) -> Result<String, ProveError> {
-        let pt = self.curve.point_bytes as usize;
-        let mut out = String::new();
-        let groups = points.reduce_groups as usize;
-        for k in 0..digits.n_windows() as usize {
-            for g in 0..groups {
-                let i = k * groups + g;
-                let p = C::from_xyzz_bytes(&raw[i * pt..(i + 1) * pt])?;
-                out.push_str(&format!(
-                    "{:<16} {}\n",
-                    format!("{label}_w{k:02}g{g}"),
-                    C::debug_point(&p)
-                ));
-            }
-        }
-        let ones = points.ones_offset(digits, self.curve) as usize;
-        for g in 0..points.ones_groups as usize {
-            let p = C::from_xyzz_bytes(&raw[ones + g * pt..ones + (g + 1) * pt])?;
-            out.push_str(&format!(
-                "{:<16} {}\n",
-                format!("{label}_o{g:02}"),
-                C::debug_point(&p)
-            ));
-        }
-        Ok(out)
     }
 
     // ---- reporting ----

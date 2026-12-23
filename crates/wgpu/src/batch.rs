@@ -1415,27 +1415,6 @@ impl MsmBatch {
                     (Some(MsmResult::G2(a)), MsmResult::G2(b)) => MsmResult::G2(a + b),
                     _ => return Err(bad("two pieces of one job are in different groups")),
                 });
-                // The trace sees only the five final points. Under the knob, record what
-                // `combine` just folded, so a wrong final point names a window instead of a
-                // run. See `WINDOW_DEBUG` for the iPhone this is for. `i` is the flat
-                // sub-MSM index, in the deterministic order the caller listed the jobs, so
-                // the labels line up between two machines.
-                if crate::points::WINDOW_DEBUG.load(Ordering::Relaxed) != 0 {
-                    crate::points::window_log(&match job_of(pj) {
-                        Job::G1 { .. } => self.g1.debug_windows(
-                            &format!("j{i}_g1"),
-                            window,
-                            &p.dplan,
-                            &pj.pplan,
-                        )?,
-                        Job::G2 { .. } => self.g2.debug_windows(
-                            &format!("j{i}_g2"),
-                            window,
-                            &p.dplan,
-                            &pj.pplan,
-                        )?,
-                    });
-                }
             }
         }
         self.last_readback.store(read_bytes, Ordering::Relaxed);

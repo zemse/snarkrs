@@ -43,7 +43,6 @@ type Wasm = {
   set_msm_c: (c: number) => void;
   set_msm_stop_after: (n: number) => void;
   set_merge_body: (level: number) => void;
-  set_window_debug: (on: number) => void;
   set_reduce_body: (level: number) => void;
   set_mul_small_body: (level: number) => void;
   selftest: () => Promise<string>;
@@ -274,7 +273,6 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
     msmC,
     upto,
     mergeBody,
-    windowDebug,
     reduceBody,
     mulSmallBody
   }) {
@@ -300,7 +298,6 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
     if (typeof msmC === 'number' && msmC > 0) mod.set_msm_c(msmC);
     if (typeof upto === 'number' && upto > 0) mod.set_msm_stop_after(upto);
     if (typeof mergeBody === 'number' && mergeBody > 0) mod.set_merge_body(mergeBody);
-    if (typeof windowDebug === 'number' && windowDebug > 0) mod.set_window_debug(windowDebug);
     if (typeof reduceBody === 'number' && reduceBody > 0) mod.set_reduce_body(reduceBody);
     if (typeof mulSmallBody === 'number' && mulSmallBody > 0) mod.set_mul_small_body(mulSmallBody);
     const t1 = performance.now();

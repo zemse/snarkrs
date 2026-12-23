@@ -650,11 +650,8 @@ async fn trace_inner(circuit: &WgpuCircuit, witness: &[Fr]) -> Result<String, Js
     let mut t = StageTimings::default();
     let t0 = Instant::now();
 
-    // Drained before the run, so a previous run's window lines cannot land in this text.
-    let _ = crate::points::window_log_take();
     let h = circuit.compute_h_async(witness, &mut t).await.map_err(js)?;
     let m = circuit.msms_async(witness, &h, &mut t).await.map_err(js)?;
-    let windows = crate::points::window_log_take();
     let proof = snarkrs_groth16::prove::assemble_trace(circuit.key(), &m, &mut t);
     let host_h = circuit.h_to_host_async(&h).await;
 
@@ -670,7 +667,6 @@ async fn trace_inner(circuit: &WgpuCircuit, witness: &[Fr]) -> Result<String, Js
             &proof,
         ),
         t0,
-        &windows,
     ))
 }
 
@@ -704,27 +700,18 @@ pub fn cpu_prove_trace() -> Result<String, JsError> {
         &mut t,
     )
     .map_err(js)?;
-    Ok(trace_json(trace, t0, ""))
+    Ok(trace_json(trace, t0))
 }
 
 /// A trace plus how long it took, as one JSON object. The page prints `text` verbatim, so
 /// what lands in a report is diffable against the CLI's output with no reformatting.
-///
-/// `extra` is the window-sum log, appended after a blank line like the `h_chunk` block, or
-/// empty when the knob is off. Text only: the diff tools read the text, and the posted JSON
-/// rows stay the rows two backends share.
 #[cfg(feature = "debug-trace")]
-fn trace_json(trace: snarkrs_groth16::trace::Trace, started: Instant, extra: &str) -> String {
-    let text = if extra.is_empty() {
-        trace.to_text()
-    } else {
-        format!("{}\n{}", trace.to_text(), extra)
-    };
+fn trace_json(trace: snarkrs_groth16::trace::Trace, started: Instant) -> String {
     format!(
         r#"{{"backend":"{}","total_us":{},"text":{},"trace":{}}}"#,
         trace.backend(),
         started.elapsed().as_micros() as u64,
-        serde_json::Value::String(text),
+        serde_json::Value::String(trace.to_text()),
         trace.to_json(),
     )
 }
