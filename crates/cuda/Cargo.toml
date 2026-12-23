@@ -22,9 +22,10 @@ snarkrs-ntt.workspace = true
 # A seeded RNG for the gnark GPU tests, and the OS one for the gnark prove example.
 ark-std = { workspace = true, features = ["std", "getrandom"] }
 # tests/gnark_bls12_381_gpu.rs: BLS circom zkeys converted to gnark keys, which reach sizes
-# the gnark toy does not, and the CPU group FFT the conversion takes.
-snarkrs-gnark-convert.workspace = true
-snarkrs-ceremony.workspace = true
+# the gnark toy does not, and the CPU group FFT the conversion takes. Path only, with no
+# version, so `cargo publish` drops them: snarkrs-ceremony dev-depends on this crate.
+snarkrs-gnark-convert = { path = "../gnark-convert" }
+snarkrs-ceremony = { path = "../ceremony" }
 
 [features]
 # Off by default so a macOS workspace build never needs CUDA. With the feature on, this
