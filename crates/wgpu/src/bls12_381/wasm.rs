@@ -283,8 +283,8 @@ pub fn bls_unload() -> Result<(), JsError> {
 #[wasm_bindgen]
 pub fn bls_verify(vkey_json: &str, public_json: &str, proof_json: &str) -> Result<bool, JsError> {
     let vk = snarkrs_formats::VerifyingKeyOf::<Bls12_381>::from_json_str(vkey_json).map_err(js)?;
-    let public = json::public_from_str_of::<Fr>(public_json).map_err(js)?;
-    let proof = json::proof_from_str_of::<Bls12_381>(proof_json).map_err(js)?;
+    let public = json::public_from_str::<Fr>(public_json).map_err(js)?;
+    let proof = json::proof_from_str::<Bls12_381>(proof_json).map_err(js)?;
     match snarkrs_groth16::verify::verify(&vk, &public, &proof) {
         Ok(()) => Ok(true),
         Err(snarkrs_groth16::verify::VerifyError::PairingFailed) => Ok(false),

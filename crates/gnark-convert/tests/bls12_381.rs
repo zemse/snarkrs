@@ -22,9 +22,7 @@ use snarkrs_gnark_convert::to_zkey::write_zkey_of;
 use snarkrs_gnark_convert::{gnark_rows, zkey_rows, RowMap};
 use snarkrs_gnark_solver::GnarkR1csOf;
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
-use snarkrs_groth16::json::{
-    proof_from_str_of, proof_to_string, public_from_str_of, public_to_string,
-};
+use snarkrs_groth16::json::{proof_from_str, proof_to_string, public_from_str, public_to_string};
 use snarkrs_groth16::verify::verify;
 use snarkrs_groth16::{Backend, StageTimings};
 use std::path::{Path, PathBuf};
@@ -186,7 +184,7 @@ fn the_bls_toy_zkey_proves_against_gnarks_own_vk() {
 
     // snarkjs proves the same zkey from a .wtns of the gnark witness.
     let wtns = out.join("toy.wtns");
-    snarkrs_witness::write_wtns_of(&wtns, &w).unwrap();
+    snarkrs_witness::write_wtns(&wtns, &w).unwrap();
     let (sj_proof, sj_public) = (out.join("sj_proof.json"), out.join("sj_public.json"));
     let proved = snarkjs_run(&[
         "groth16".as_ref(),
@@ -197,8 +195,7 @@ fn the_bls_toy_zkey_proves_against_gnarks_own_vk() {
         sj_public.as_os_str(),
     ]);
     if proved == Some(true) {
-        let p =
-            proof_from_str_of::<Bls12_381>(&std::fs::read_to_string(&sj_proof).unwrap()).unwrap();
+        let p = proof_from_str::<Bls12_381>(&std::fs::read_to_string(&sj_proof).unwrap()).unwrap();
         verify(&vk.to_verifying_key(), public, &p).unwrap();
         let bin = write(&out, "snarkjs.bin", &gnark_proof(&p, true));
         if let Some(ok) = gnark_verify_bls(&toy_bls("vk.bin"), &public_bin, &bin) {
@@ -262,7 +259,7 @@ fn bls_circom_zkeys_prove_on_the_gnark_path() {
 
         let vkey = VerifyingKeyOf::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
         let public_json = std::fs::read_to_string(dir.join("public.json")).unwrap();
-        let public = public_from_str_of::<Fr>(&public_json).unwrap();
+        let public = public_from_str::<Fr>(&public_json).unwrap();
         verify(&vkey, &public, &proof).unwrap();
         let proof_json = out.join("proof.json");
         std::fs::write(&proof_json, proof_to_string(&proof)).unwrap();
@@ -299,8 +296,8 @@ fn bls_proofs_and_keys_cross_both_ways() {
             snarkjs_vk_of(&gnark_vk_from_snarkjs(&vk, None, None)),
             read("vkey.json")
         );
-        let proof = proof_from_str_of::<Bls12_381>(&read("proof.json")).unwrap();
-        let public = public_from_str_of::<Fr>(&read("public.json")).unwrap();
+        let proof = proof_from_str::<Bls12_381>(&read("proof.json")).unwrap();
+        let public = public_from_str::<Fr>(&read("public.json")).unwrap();
         verify(&vk, &public, &proof).unwrap();
         let zkey = Zkey::load(&dir.join("circuit.zkey")).unwrap();
         let gvk = gnark_vk_from_snarkjs(&vk, Some(zkey.beta_g1), Some(zkey.delta_g1));

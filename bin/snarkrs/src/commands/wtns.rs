@@ -162,8 +162,8 @@ fn wasm_witness<F: snarkrs_field::PrimeField>(
 ) -> Result<Vec<F>, WitnessError> {
     let input = Input::from_json_str(&String::from_utf8_lossy(input))?;
     match sanity_check {
-        true => calc.calculate_sanity_checked_of(&input),
-        false => calc.calculate_of(&input),
+        true => calc.calculate_sanity_checked(&input),
+        false => calc.calculate(&input),
     }
 }
 
@@ -219,7 +219,7 @@ fn write_witness<C: CliCurve>(
     out: &Path,
 ) -> Result<(), WitnessError> {
     let w = snarkrs_formats::wtns::WitnessOf::<C>::from(wasm_witness(calc, input, sanity_check)?);
-    snarkrs_witness::write_wtns_of(out, &w)
+    snarkrs_witness::write_wtns(out, &w)
 }
 
 pub(crate) fn run(cmd: WtnsCmd) -> Result<u8> {

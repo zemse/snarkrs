@@ -9,6 +9,7 @@ mod common;
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use common::*;
 use snarkrs_ceremony::CpuGroupFft;
+use snarkrs_field::Fr;
 use snarkrs_formats::wtns::Witness;
 use snarkrs_formats::{ProvingKey, VerifyingKey};
 use snarkrs_gnark::proof::write_public;
@@ -94,7 +95,7 @@ fn circom_zkeys_prove_on_the_gnark_path() {
         // The original key's verifiers.
         let vkey = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
         let public_json = std::fs::read_to_string(dir.join("public.json")).unwrap();
-        let public = public_from_str(&public_json).unwrap();
+        let public = public_from_str::<Fr>(&public_json).unwrap();
         verify(&vkey, &public, &proof).unwrap();
         let proof_json = out.join("proof.json");
         std::fs::write(&proof_json, proof_to_string(&proof)).unwrap();

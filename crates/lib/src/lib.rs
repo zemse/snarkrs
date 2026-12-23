@@ -70,8 +70,8 @@
 //! let mut t = StageTimings::default();
 //! let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut t)?;
 //! verify(&circuit.key().vk, &w[1..=n_public], &proof)?;
-//! snarkrs_lib::json::write_proof_of("proof.json".as_ref(), &proof)?;
-//! snarkrs_lib::json::write_public_of("public.json".as_ref(), &w[1..=n_public])?;
+//! snarkrs_lib::json::write_proof("proof.json".as_ref(), &proof)?;
+//! snarkrs_lib::json::write_public("public.json".as_ref(), &w[1..=n_public])?;
 //! # Ok(())
 //! # }
 //! ```
@@ -116,7 +116,9 @@ pub use snarkrs_groth16::{
 pub mod bls12_381 {
     pub use snarkrs_field::bls12_381::{Bls12_381, Fr};
     pub use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
-    pub use snarkrs_groth16::bls12_381::Proof;
+
+    /// A BLS12-381 proof.
+    pub type Proof = snarkrs_groth16::ProofOf<Bls12_381>;
 
     /// The CPU backend for BLS12-381, tuned for this curve; `ArkCpuBackend<Bls12_381>` is
     /// the plain arkworks reference.

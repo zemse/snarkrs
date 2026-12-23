@@ -55,7 +55,7 @@ fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit<Bls12_381>>, Witness) {
 }
 
 fn public(dir: &Path) -> Vec<Fr> {
-    json::public_from_str_of(&std::fs::read_to_string(dir.join("public.json")).unwrap()).unwrap()
+    json::public_from_str(&std::fs::read_to_string(dir.join("public.json")).unwrap()).unwrap()
 }
 
 fn decimal(s: &serde_json::Value) -> Fr {
@@ -179,7 +179,7 @@ fn proofs_verify_both_ways() {
         }
 
         let theirs =
-            json::proof_from_str_of(&std::fs::read_to_string(dir.join("proof.json")).unwrap())
+            json::proof_from_str(&std::fs::read_to_string(dir.join("proof.json")).unwrap())
                 .unwrap();
         verify::verify(&vk, &pubs, &theirs).unwrap();
 
@@ -217,11 +217,14 @@ fn proofs_verify_both_ways() {
 fn proof_json_names_bls12381() {
     for (_, dir) in artifacts("proof_json_names_bls12381", &["proof.json"]) {
         let text = std::fs::read_to_string(dir.join("proof.json")).unwrap();
-        let proof = json::proof_from_str_of::<Bls12_381>(&text).unwrap();
+        let proof = json::proof_from_str::<Bls12_381>(&text).unwrap();
         let ours = json::proof_to_string(&proof);
         assert!(ours.contains("\"curve\": \"bls12381\""), "{ours}");
-        assert!(json::proof_from_str(&text).is_err(), "read as BN254");
-        assert_eq!(json::proof_from_str_of::<Bls12_381>(&ours).unwrap(), proof);
+        assert!(
+            json::proof_from_str::<snarkrs_field::Bn254>(&text).is_err(),
+            "read as BN254"
+        );
+        assert_eq!(json::proof_from_str::<Bls12_381>(&ours).unwrap(), proof);
     }
 }
 

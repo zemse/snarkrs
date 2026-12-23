@@ -247,8 +247,8 @@ pub fn input_json(data: &[u8]) {
         return;
     };
     let _ = input.names().count();
-    let _ = calculator(false).calculate_of::<snarkrs_field::Fr>(&input);
-    let _ = calculator(true).calculate_of::<snarkrs_field::bls12_381::Fr>(&input);
+    let _ = calculator(false).calculate::<snarkrs_field::Fr>(&input);
+    let _ = calculator(true).calculate::<snarkrs_field::bls12_381::Fr>(&input);
 }
 
 pub fn bellman(data: &[u8]) {

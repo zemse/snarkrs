@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use snarkrs_field::bls12_381::{self, Bls12_381};
 use snarkrs_field::{Bn254, Fr};
-use snarkrs_witness::{native, wtns_bytes, wtns_bytes_of};
+use snarkrs_witness::{native, wtns_bytes_of};
 
 struct Scratch(PathBuf);
 
@@ -65,7 +65,7 @@ fn witness(n: u64) -> Vec<Fr> {
 /// A good witness at `$2`, from a fixture the script copies.
 fn writes(s: &Scratch, w: &[Fr]) -> String {
     let fixture = s.0.join("fixture.wtns");
-    std::fs::write(&fixture, wtns_bytes(w)).unwrap();
+    std::fs::write(&fixture, wtns_bytes_of(w)).unwrap();
     format!(
         "cp '{}' \"$2\"\nls -l \"$2\" >> '{}'",
         fixture.display(),
@@ -82,7 +82,10 @@ fn success_reads_the_witness_and_leaves_nothing_behind() {
     let s = Scratch::new("ok");
     let w = witness(5);
     let bin = s.bin("circuit", &writes(&s, &w), true);
-    assert_eq!(native::calculate(&bin, &s.input(), Some(5)).unwrap(), w);
+    assert_eq!(
+        native::calculate::<Bn254>(&bin, &s.input(), Some(5)).unwrap(),
+        w
+    );
     let out = s.logged_output().unwrap();
     assert!(out.is_absolute(), "{}", out.display());
     assert!(out.starts_with(std::env::temp_dir()), "{}", out.display());
@@ -94,7 +97,7 @@ fn success_reads_the_witness_and_leaves_nothing_behind() {
     // To a file: renamed into place.
     let dest = s.0.join("out.wtns");
     native::calculate_to_file(&bin, &s.input(), &dest).unwrap();
-    assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes(&w));
+    assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes_of(&w));
     let tmp = s.logged_output().unwrap();
     assert_ne!(tmp, dest);
     assert!(!tmp.exists());
@@ -108,14 +111,14 @@ fn exit_zero_without_a_witness_is_a_failure() {
         "echo \"Usage: $0 <input.json> <output.wtns>\"",
         true,
     );
-    let e = err(native::calculate(&bin, &s.input(), None));
+    let e = err(native::calculate::<Bn254>(&bin, &s.input(), None));
     assert!(e.contains("exited 0 but wrote no witness"), "{e}");
     // A stale file where the witness should go is neither read nor replaced.
     let dest = s.0.join("witness.wtns");
-    std::fs::write(&dest, wtns_bytes(&witness(3))).unwrap();
+    std::fs::write(&dest, wtns_bytes_of(&witness(3))).unwrap();
     let e = err(native::calculate_to_file(&bin, &s.input(), &dest));
     assert!(e.contains("usage error"), "{e}");
-    assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes(&witness(3)));
+    assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes_of(&witness(3)));
 }
 
 #[test]
@@ -126,7 +129,7 @@ fn a_nonzero_exit_names_the_status_and_the_causes() {
         "echo 'Not all inputs have been set' >&2\nexit 3",
         true,
     );
-    let e = err(native::calculate(&bin, &s.input(), None));
+    let e = err(native::calculate::<Bn254>(&bin, &s.input(), None));
     assert!(e.contains("exited with status 3"), "{e}");
     assert!(e.contains("circuit assert"), "{e}");
     assert!(!s.logged_output().unwrap().exists());
@@ -137,7 +140,7 @@ fn sigabrt_is_a_failure() {
     let s = Scratch::new("abrt");
     // What `assert(false)` does, after writing half a file.
     let bin = s.bin("circuit", "echo partial > \"$2\"\nkill -ABRT $$", true);
-    let e = err(native::calculate(&bin, &s.input(), None));
+    let e = err(native::calculate::<Bn254>(&bin, &s.input(), None));
     assert!(e.contains("killed by SIGABRT"), "{e}");
     assert!(!s.logged_output().unwrap().exists());
     let dest = s.0.join("witness.wtns");
@@ -172,12 +175,12 @@ fn leftovers(s: &Scratch) -> Vec<String> {
 fn a_failed_run_leaves_an_existing_witness_byte_identical_and_no_stage() {
     let s = Scratch::new("keep");
     let dest = s.0.join("witness.wtns");
-    let old = wtns_bytes(&witness(3));
+    let old = wtns_bytes_of(&witness(3));
     let mut bad = witness(4);
     bad[0] = Fr::from(2u64);
     let bad = {
         let fixture = s.0.join("bad.wtns");
-        std::fs::write(&fixture, wtns_bytes(&bad)).unwrap();
+        std::fs::write(&fixture, wtns_bytes_of(&bad)).unwrap();
         format!("cp '{}' \"$2\"", fixture.display())
     };
     for (body, expect) in [
@@ -210,7 +213,7 @@ fn a_failed_run_leaves_an_existing_witness_byte_identical_and_no_stage() {
     assert_eq!(leftovers(&s), ["taken", "witness.wtns"], "orphan stage");
     // And a good run replaces the old witness.
     native::calculate_to_file(&bin, &s.input(), &dest).unwrap();
-    assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes(&witness(5)));
+    assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes_of(&witness(5)));
     assert_eq!(leftovers(&s), ["taken", "witness.wtns"], "orphan stage");
 }
 
@@ -218,7 +221,7 @@ fn a_failed_run_leaves_an_existing_witness_byte_identical_and_no_stage() {
 fn a_missing_dat_is_reported_before_anything_runs() {
     let s = Scratch::new("dat");
     let bin = s.bin("circuit", "exit 0", false);
-    let e = err(native::calculate(&bin, &s.input(), None));
+    let e = err(native::calculate::<Bn254>(&bin, &s.input(), None));
     assert!(e.contains("circuit.dat is missing"), "{e}");
     assert!(s.logged_output().is_none(), "the binary ran");
 }
@@ -227,7 +230,7 @@ fn a_missing_dat_is_reported_before_anything_runs() {
 fn a_witness_of_the_wrong_length_or_shape_is_refused() {
     let s = Scratch::new("nvars");
     let bin = s.bin("circuit", &writes(&s, &witness(5)), true);
-    let e = err(native::calculate(&bin, &s.input(), Some(6)));
+    let e = err(native::calculate::<Bn254>(&bin, &s.input(), Some(6)));
     assert!(e.contains("5 wires and the zkey has 6"), "{e}");
     assert!(!s.logged_output().unwrap().exists());
 
@@ -235,10 +238,10 @@ fn a_witness_of_the_wrong_length_or_shape_is_refused() {
     let mut bad = witness(4);
     bad[0] = Fr::from(2u64);
     let bin = s.bin("circuit", &writes(&s, &bad), true);
-    let e = err(native::calculate(&bin, &s.input(), None));
+    let e = err(native::calculate::<Bn254>(&bin, &s.input(), None));
     assert!(e.contains("not a BN254 witness"), "{e}");
     let bin = s.bin("circuit", "echo garbage > \"$2\"", true);
-    let e = err(native::calculate(&bin, &s.input(), None));
+    let e = err(native::calculate::<Bn254>(&bin, &s.input(), None));
     assert!(e.contains("not a BN254 witness"), "{e}");
 }
 
@@ -256,11 +259,11 @@ fn a_bls12_381_witness_is_read_on_its_curve() {
         true,
     );
     assert_eq!(
-        native::calculate_of::<Bls12_381>(&bin, &s.input(), Some(5)).unwrap(),
+        native::calculate::<Bls12_381>(&bin, &s.input(), Some(5)).unwrap(),
         w
     );
     assert!(!s.logged_output().unwrap().exists());
-    let e = err(native::calculate_of::<Bls12_381>(&bin, &s.input(), Some(6)));
+    let e = err(native::calculate::<Bls12_381>(&bin, &s.input(), Some(6)));
     assert!(e.contains("5 wires and the zkey has 6"), "{e}");
 
     // `wtns calculate` takes either curve and writes the bytes unchanged.
@@ -269,7 +272,7 @@ fn a_bls12_381_witness_is_read_on_its_curve() {
     assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes_of(&w));
 
     // Each curve refuses the other's witness, naming both.
-    let e = err(native::calculate(&bin, &s.input(), None));
+    let e = err(native::calculate::<Bn254>(&bin, &s.input(), None));
     assert!(
         e.contains(
             "not a BN254 witness: unsupported curve: expected BN254, the file is on BLS12-381"
@@ -277,7 +280,7 @@ fn a_bls12_381_witness_is_read_on_its_curve() {
         "{e}"
     );
     let bn = s.bin("circuit", &writes(&s, &witness(5)), true);
-    let e = err(native::calculate_of::<Bls12_381>(&bn, &s.input(), None));
+    let e = err(native::calculate::<Bls12_381>(&bn, &s.input(), None));
     assert!(
         e.contains(
             "not a BLS12-381 witness: unsupported curve: expected BLS12-381, the file is on BN254"
@@ -285,7 +288,7 @@ fn a_bls12_381_witness_is_read_on_its_curve() {
         "{e}"
     );
     assert_eq!(
-        native::calculate_of::<Bn254>(&bn, &s.input(), None).unwrap(),
+        native::calculate::<Bn254>(&bn, &s.input(), None).unwrap(),
         witness(5)
     );
 
@@ -294,7 +297,7 @@ fn a_bls12_381_witness_is_read_on_its_curve() {
     let mut bad = w.clone();
     bad[0] = bls12_381::Fr::from(2u64);
     std::fs::write(&fixture, wtns_bytes_of(&bad)).unwrap();
-    let e = err(native::calculate_of::<Bls12_381>(&bin, &s.input(), None));
+    let e = err(native::calculate::<Bls12_381>(&bin, &s.input(), None));
     assert!(
         e.contains("not a BLS12-381 witness: malformed section 2"),
         "{e}"
@@ -354,7 +357,7 @@ fn a_new_witness_is_private_whatever_the_umask_and_an_existing_one_keeps_its_mod
     std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o640)).unwrap();
     native::calculate_to_file(&bin, &s.input(), &dest).unwrap();
     assert_eq!(mode(&dest), 0o640);
-    assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes(&witness(3)));
+    assert_eq!(std::fs::read(&dest).unwrap(), wtns_bytes_of(&witness(3)));
 }
 
 /// An executable named circuit.wasm, with the .dat beside it, is refused unless native

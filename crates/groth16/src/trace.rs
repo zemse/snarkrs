@@ -33,7 +33,7 @@
 //! written, which is the only representation two machines can be held to.
 //!
 //! **A single digest of `H` says "different" and stops.** The coefficients are digested in
-//! [`H_CHUNKS`] equal pieces instead, so a divergence is localised to one chunk of the domain
+//! `H_CHUNKS` equal pieces instead, so a divergence is localised to one chunk of the domain
 //! without the trace carrying a megabyte of field elements. The chunk index is a real lead:
 //! stage 4 is elementwise, so a wrong chunk is a wrong range of dispatches.
 //!
@@ -49,23 +49,18 @@ use snarkrs_field::*;
 /// Stage 10's `r`, pinned. An arbitrary constant, and arbitrary is the point: a value with
 /// structure (0, 1, a power of two) would let a bug that drops a whole term still produce
 /// matching traces.
-pub const TRACE_R: u64 = 0x5772_6f6e_6720_5231;
+const TRACE_R: u64 = 0x5772_6f6e_6720_5231;
 /// Stage 10's `s`, pinned. See [`TRACE_R`].
-pub const TRACE_S: u64 = 0x5772_6f6e_6720_5332;
+const TRACE_S: u64 = 0x5772_6f6e_6720_5332;
 
 /// How many pieces the `H` coefficients are digested in. 64 puts a 2^18 domain into 4,096
 /// coefficients per chunk, which is narrow enough to point at a range of stage 4 dispatches
 /// and short enough that the trace stays a page of text.
-pub const H_CHUNKS: usize = 64;
+const H_CHUNKS: usize = 64;
 
-/// The fixed blinders. See the module docs for why this is not an argument someone can reach
-/// for by accident.
-pub fn blinders() -> (Fr, Fr) {
-    blinders_of()
-}
-
-/// [`blinders`] in any scalar field. Both constants are below every modulus, so the
-/// integers are the same on every curve.
+/// The fixed blinders, in any scalar field. See the module docs for why this is not an
+/// argument someone can reach for by accident. Both constants are below every modulus, so
+/// the integers are the same on every curve.
 pub fn blinders_of<F: PrimeField>() -> (F, F) {
     (F::from(TRACE_R), F::from(TRACE_S))
 }

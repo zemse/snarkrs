@@ -383,7 +383,7 @@ pub fn assemble<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::Cryp
     Ok(assemble_with(pk, m, &b, timings))
 }
 
-/// [`assemble`] with [`crate::trace::blinders`], for a trace: the proof it returns is one
+/// [`assemble`] with [`crate::trace::blinders_of`], for a trace: the proof it returns is one
 /// nobody may publish, for the reasons [`prove_trace`] gives.
 pub fn assemble_trace<C: Groth16Curve>(
     pk: &ProvingKeyOf<C>,
@@ -559,7 +559,7 @@ mod tests {
     /// the oracle below exercises the on-curve and subgroup checks a real caller gets.
     fn reference_proof(dir: &Path) -> Proof {
         let text = std::fs::read_to_string(dir.join("proof.json")).unwrap();
-        crate::json::proof_from_str(&text).unwrap()
+        crate::json::proof_from_str::<Bn254>(&text).unwrap()
     }
 
     fn prepared(dir: &Path) -> (Box<dyn PreparedCircuit>, Witness) {
@@ -1003,7 +1003,7 @@ mod tests {
             assert!(text.contains("h_chunk[00]"), "{text}");
             assert!(!text.contains("msm_a_g1        infinity"), "{text}");
 
-            let (r, s) = crate::trace::blinders();
+            let (r, s) = crate::trace::blinders_of::<Fr>();
             let proof = prove_with_blinders(circuit.as_ref(), &witness, r, s, &mut t).unwrap();
             let vk = VerifyingKey::from_json(&a.dir.join("vkey.json")).unwrap();
             verify(&vk, &public_inputs(&a.dir), &proof).unwrap();

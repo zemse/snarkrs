@@ -418,7 +418,7 @@ fn native_binaries_work_where_the_wasm_did() {
         .unwrap()
         .0;
     w.push(w[1]);
-    std::fs::write(&other, snarkrs_witness::wtns_bytes(&w)).unwrap();
+    std::fs::write(&other, snarkrs_witness::wtns_bytes_of(&w)).unwrap();
     let wrong = stand_in(&dir, "wrong", &other);
     let line = format!(
         "g16f {} {} {} p2.json s2.json --native",

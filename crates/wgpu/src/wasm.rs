@@ -51,7 +51,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use snarkrs_field::wipe::Wiped;
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuCircuit;
 use snarkrs_groth16::json;
@@ -903,8 +903,8 @@ pub fn cpu_prepare() -> Result<String, JsError> {
 #[wasm_bindgen]
 pub fn verify(vkey_json: &str, public_json: &str, proof_json: &str) -> Result<bool, JsError> {
     let vk = VerifyingKey::from_json_str(vkey_json).map_err(js)?;
-    let public = json::public_from_str(public_json).map_err(js)?;
-    let proof = json::proof_from_str(proof_json).map_err(js)?;
+    let public = json::public_from_str::<Fr>(public_json).map_err(js)?;
+    let proof = json::proof_from_str::<Bn254>(proof_json).map_err(js)?;
     // Only a failed pairing is `false`. The wrong number of public signals, or a key with no
     // IC, is the caller handing over mismatched arguments and it throws, because `false`
     // there reads as "the proof is bad" and sends the reader after the prover. Written this

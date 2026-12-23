@@ -29,7 +29,7 @@
 //! `anyhow` does not appear here. A library that returns `anyhow::Error` forces the choice on
 //! everything downstream, and `snarkrs-wgpu`'s wasm entry point turns errors into `JsError`.
 
-use crate::{Proof, ProofOf};
+use crate::ProofOf;
 use serde_json::Value;
 use snarkrs_field::*;
 pub use snarkrs_formats::json::{dec, JsonError, Strictness};
@@ -100,38 +100,24 @@ pub fn public_to_string<F: PrimeField>(public: &[F]) -> String {
 
 /// `[x, y, z]` with `z` exactly `"1"`, or exactly `["0","1","0"]` for the point at
 /// infinity, which is what [`proof_to_string`] and snarkjs write:
-/// [`snarkrs_formats::json::read_g1`] on BN254.
-pub fn read_g1(v: &Value, what: &str) -> Result<G1Affine, JsonError> {
-    read_g1_of::<Bn254>(v, what)
-}
-
-/// [`read_g1`] on any curve.
-pub fn read_g1_of<C: Curve>(v: &Value, what: &str) -> Result<C::G1Affine, JsonError> {
+/// [`snarkrs_formats::json::read_g1`] under [`Strictness::Compatible`].
+pub fn read_g1<C: Curve>(v: &Value, what: &str) -> Result<C::G1Affine, JsonError> {
     g1::<C>(v, what, Strictness::Compatible)
 }
 
 /// `[x, y, z]` over `Fq2`, with `z` exactly `["1","0"]`, or the whole point exactly
 /// `[["0","0"],["1","0"],["0","0"]]` for infinity. Same rules as [`read_g1`].
-pub fn read_g2(v: &Value, what: &str) -> Result<G2Affine, JsonError> {
-    read_g2_of::<Bn254>(v, what)
-}
-
-/// [`read_g2`] on any curve.
-pub fn read_g2_of<C: Curve>(v: &Value, what: &str) -> Result<C::G2Affine, JsonError> {
+pub fn read_g2<C: Curve>(v: &Value, what: &str) -> Result<C::G2Affine, JsonError> {
     g2::<C>(v, what, Strictness::Compatible)
 }
 
-pub fn proof_from_value(v: &Value) -> Result<Proof, JsonError> {
-    proof_from_value_of::<Bn254>(v)
-}
-
-/// [`proof_from_value`] on any curve. The `curve` tag, when present, must be the name
-/// snarkjs writes for `C`.
-pub fn proof_from_value_of<C: Curve>(v: &Value) -> Result<ProofOf<C>, JsonError> {
+/// A proof as snarkjs writes it, on curve `C`. The `curve` tag, when present, must be the
+/// name snarkjs writes for `C`.
+pub fn proof_from_value<C: Curve>(v: &Value) -> Result<ProofOf<C>, JsonError> {
     proof_from_value_with::<C>(v, Strictness::Compatible)
 }
 
-/// [`proof_from_value_of`], every coordinate read by [`parse_field_with`].
+/// [`proof_from_value`], every coordinate read by [`parse_field_with`].
 pub fn proof_from_value_with<C: Curve>(
     v: &Value,
     strictness: Strictness,
@@ -159,17 +145,12 @@ pub fn proof_from_value_with<C: Curve>(
     })
 }
 
-/// `public.json` as a flat array of decimal strings.
-pub fn public_from_value(v: &Value) -> Result<Vec<Fr>, JsonError> {
-    public_from_value_of(v)
-}
-
-/// [`public_from_value`] in any scalar field.
-pub fn public_from_value_of<F: PrimeField>(v: &Value) -> Result<Vec<F>, JsonError> {
+/// `public.json` as a flat array of decimal strings, in scalar field `F`.
+pub fn public_from_value<F: PrimeField>(v: &Value) -> Result<Vec<F>, JsonError> {
     public_from_value_with(v, Strictness::Compatible)
 }
 
-/// [`public_from_value_of`], every signal read by [`parse_field_with`].
+/// [`public_from_value`], every signal read by [`parse_field_with`].
 pub fn public_from_value_with<F: PrimeField>(
     v: &Value,
     strictness: Strictness,
@@ -183,17 +164,12 @@ pub fn public_from_value_with<F: PrimeField>(
         .collect()
 }
 
-/// Parse a whole `proof.json` document.
-pub fn proof_from_str(text: &str) -> Result<Proof, JsonError> {
-    proof_from_str_of::<Bn254>(text)
-}
-
-/// [`proof_from_str`] on any curve.
-pub fn proof_from_str_of<C: Curve>(text: &str) -> Result<ProofOf<C>, JsonError> {
+/// Parse a whole `proof.json` document, on curve `C`.
+pub fn proof_from_str<C: Curve>(text: &str) -> Result<ProofOf<C>, JsonError> {
     proof_from_str_with::<C>(text, Strictness::Compatible)
 }
 
-/// [`proof_from_str_of`] under [`proof_from_value_with`]'s rules.
+/// [`proof_from_str`] under [`proof_from_value_with`]'s rules.
 pub fn proof_from_str_with<C: Curve>(
     text: &str,
     strictness: Strictness,
@@ -203,17 +179,12 @@ pub fn proof_from_str_with<C: Curve>(
     proof_from_value_with::<C>(&v, strictness)
 }
 
-/// Parse a whole `public.json` document.
-pub fn public_from_str(text: &str) -> Result<Vec<Fr>, JsonError> {
-    public_from_str_of(text)
-}
-
-/// [`public_from_str`] in any scalar field.
-pub fn public_from_str_of<F: PrimeField>(text: &str) -> Result<Vec<F>, JsonError> {
+/// Parse a whole `public.json` document, in scalar field `F`.
+pub fn public_from_str<F: PrimeField>(text: &str) -> Result<Vec<F>, JsonError> {
     public_from_str_with(text, Strictness::Compatible)
 }
 
-/// [`public_from_str_of`] under [`public_from_value_with`]'s rules.
+/// [`public_from_str`] under [`public_from_value_with`]'s rules.
 pub fn public_from_str_with<F: PrimeField>(
     text: &str,
     strictness: Strictness,
@@ -275,7 +246,7 @@ mod tests {
     fn a_4_mb_signal_is_refused_at_once() {
         let text = format!("[\"{}\"]", "9".repeat(4 << 20));
         let start = std::time::Instant::now();
-        let e = public_from_str(&text).unwrap_err().to_string();
+        let e = public_from_str::<Fr>(&text).unwrap_err().to_string();
         let took = start.elapsed();
         assert!(e.contains("not less than the field modulus"), "{e}");
         assert!(e.len() < 200, "the message echoes the whole string");
@@ -294,13 +265,13 @@ mod tests {
             )
         };
         let ok = proof_from_str_with::<Bn254>(&proof("1"), Strictness::Strict).unwrap();
-        assert_eq!(proof_from_str(&proof("0001")).unwrap(), ok);
+        assert_eq!(proof_from_str::<Bn254>(&proof("0001")).unwrap(), ok);
         let e = proof_from_str_with::<Bn254>(&proof("0001"), Strictness::Strict)
             .unwrap_err()
             .to_string();
         assert!(e.contains("pi_a") && e.contains("leading zeros"), "{e}");
         for x in ["+1", "0_1"] {
-            let e = proof_from_str(&proof(x)).unwrap_err().to_string();
+            let e = proof_from_str::<Bn254>(&proof(x)).unwrap_err().to_string();
             assert!(e.contains("is not a decimal integer"), "{e}");
         }
     }

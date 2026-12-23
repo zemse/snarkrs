@@ -10,6 +10,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use snarkrs_field::Fr;
 use snarkrs_formats::wtns::Witness;
 use snarkrs_witness::{Input, WitnessCalculator};
 
@@ -47,7 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut ms = Vec::with_capacity(reps);
         for _ in 0..reps {
             let t = Instant::now();
-            let w = calc.calculate(&input)?;
+            let w = calc.calculate::<Fr>(&input)?;
             ms.push(t.elapsed().as_secs_f64() * 1e3);
             if w[..] != want[..] {
                 return Err(format!("{}: witness differs from circuit.wtns", dir.display()).into());

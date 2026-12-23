@@ -75,7 +75,7 @@ impl CliCurve for Bn254 {
     }
 
     fn native_witness(bin: &Path, input: &Path) -> Result<Vec<snarkrs_field::Fr>, WitnessError> {
-        snarkrs_witness::native::calculate(bin, input, None)
+        snarkrs_witness::native::calculate::<Bn254>(bin, input, None)
     }
 
     fn one_pass(kind: BackendKind, constant_work: bool) -> Result<Option<Box<dyn OnePassLoad>>> {
@@ -145,7 +145,7 @@ impl CliCurve for Bls12_381 {
     }
 
     fn native_witness(bin: &Path, input: &Path) -> Result<Vec<Self::ScalarField>, WitnessError> {
-        snarkrs_witness::native::calculate_of::<Bls12_381>(bin, input, None)
+        snarkrs_witness::native::calculate::<Bls12_381>(bin, input, None)
     }
 }
 

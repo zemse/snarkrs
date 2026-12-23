@@ -11,7 +11,7 @@
 
 use std::{error::Error, path::Path, time::Instant};
 
-use snarkrs_field::One;
+use snarkrs_field::{Bn254, Fr, One};
 use snarkrs_formats::VerifyingKey;
 use snarkrs_groth16::{
     json::{proof_from_str, public_from_str},
@@ -27,8 +27,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     for dir in args {
         let dir = Path::new(&dir);
         let vk = VerifyingKey::from_json(&dir.join("vkey.json"))?;
-        let public = public_from_str(&std::fs::read_to_string(dir.join("public.json"))?)?;
-        let proof = proof_from_str(&std::fs::read_to_string(dir.join("proof.json"))?)?;
+        let public = public_from_str::<Fr>(&std::fs::read_to_string(dir.join("public.json"))?)?;
+        let proof = proof_from_str::<Bn254>(&std::fs::read_to_string(dir.join("proof.json"))?)?;
         verify(&vk, &public, &proof).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut bad = public.clone();
         if let Some(x) = bad.first_mut() {

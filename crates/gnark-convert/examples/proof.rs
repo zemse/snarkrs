@@ -27,9 +27,7 @@ use snarkrs_gnark::proof::{read_proof_of, read_public_of, write_public};
 use snarkrs_gnark::GnarkVerifyingKeyOf;
 use snarkrs_gnark_convert::proof::*;
 use snarkrs_gnark_convert::ConvertCurve;
-use snarkrs_groth16::json::{
-    proof_from_str_of, proof_to_string, public_from_str_of, public_to_string,
-};
+use snarkrs_groth16::json::{proof_from_str, proof_to_string, public_from_str, public_to_string};
 use snarkrs_groth16::verify::verify;
 use std::path::PathBuf;
 
@@ -47,8 +45,8 @@ fn run<C: ConvertCurve>(args: &[String]) -> Result<(), Box<dyn std::error::Error
     match (args.first().map(String::as_str), &paths[..]) {
         (Some("to-gnark"), [vk, proof, public, out, zkey @ ..]) if zkey.len() <= 1 => {
             let vk = VerifyingKeyOf::<C>::from_json(vk)?;
-            let proof = proof_from_str_of::<C>(&std::fs::read_to_string(proof)?)?;
-            let public = public_from_str_of(&std::fs::read_to_string(public)?)?;
+            let proof = proof_from_str::<C>(&std::fs::read_to_string(proof)?)?;
+            let public = public_from_str(&std::fs::read_to_string(public)?)?;
             verify(&vk, &public, &proof)?;
             let (beta, delta) = match zkey.first() {
                 Some(z) => {

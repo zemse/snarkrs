@@ -5,16 +5,14 @@
 //! component is documented in [`snarkrs_groth16::json`], in one copy, because the browser
 //! prover has no filesystem and needs the encoding without these.
 
-use snarkrs_field::{Curve, Fr, PrimeField};
-use snarkrs_groth16::{Proof, ProofOf};
+use snarkrs_field::{Curve, PrimeField};
+use snarkrs_groth16::ProofOf;
 use std::path::{Path, PathBuf};
 
 pub use snarkrs_groth16::json::{
-    dec, parse_field, proof_from_str, proof_from_str_of, proof_from_str_with, proof_from_value,
-    proof_from_value_of, proof_from_value_with, proof_to_string, public_from_str,
-    public_from_str_of, public_from_str_with, public_from_value, public_from_value_of,
-    public_from_value_with, public_to_string, read_g1, read_g1_of, read_g2, read_g2_of, JsonError,
-    Strictness,
+    dec, parse_field, proof_from_str, proof_from_str_with, proof_from_value, proof_from_value_with,
+    proof_to_string, public_from_str, public_from_str_with, public_from_value,
+    public_from_value_with, public_to_string, read_g1, read_g2, JsonError, Strictness,
 };
 
 /// A `proof.json` or `public.json` that could not be read or written. The message names the
@@ -51,36 +49,23 @@ fn publish(path: &Path, text: String) -> std::io::Result<()> {
     })
 }
 
-/// `proof.json` at `path`. A failed write leaves the old file as it was.
-pub fn write_proof(path: &Path, p: &Proof) -> Result<(), FileError> {
-    write_proof_of(path, p)
-}
-
-/// [`write_proof`] on any curve; `curve` is the name snarkjs writes for `C`.
-pub fn write_proof_of<C: Curve>(path: &Path, p: &ProofOf<C>) -> Result<(), FileError> {
+/// `proof.json` at `path`; `curve` is the name snarkjs writes for `C`. A failed write leaves
+/// the old file as it was.
+pub fn write_proof<C: Curve>(path: &Path, p: &ProofOf<C>) -> Result<(), FileError> {
     publish(path, proof_to_string(p)).map_err(io("writing proof to", path))
 }
 
-/// `public.json` at `path`. A failed write leaves the old file as it was.
-pub fn write_public(path: &Path, public: &[Fr]) -> Result<(), FileError> {
-    write_public_of(path, public)
-}
-
-/// [`write_public`] in any scalar field.
-pub fn write_public_of<F: PrimeField>(path: &Path, public: &[F]) -> Result<(), FileError> {
+/// `public.json` at `path`, in scalar field `F`. A failed write leaves the old file as it was.
+pub fn write_public<F: PrimeField>(path: &Path, public: &[F]) -> Result<(), FileError> {
     publish(path, public_to_string(public)).map_err(io("writing public signals to", path))
 }
 
-pub fn read_proof(path: &Path) -> Result<Proof, FileError> {
-    read_proof_of(path)
-}
-
-/// [`read_proof`] on any curve. A `curve` tag that names another curve is refused.
-pub fn read_proof_of<C: Curve>(path: &Path) -> Result<ProofOf<C>, FileError> {
+/// `proof.json` at `path`, on curve `C`. A `curve` tag that names another curve is refused.
+pub fn read_proof<C: Curve>(path: &Path) -> Result<ProofOf<C>, FileError> {
     read_proof_with(path, Strictness::Compatible)
 }
 
-/// [`read_proof_of`], with what snarkjs accepts but never writes refused under
+/// [`read_proof`], with what snarkjs accepts but never writes refused under
 /// [`Strictness::Strict`].
 pub fn read_proof_with<C: Curve>(
     path: &Path,
@@ -90,16 +75,12 @@ pub fn read_proof_with<C: Curve>(
     proof_from_str_with(&text, strictness).map_err(parse(path))
 }
 
-pub fn read_public(path: &Path) -> Result<Vec<Fr>, FileError> {
-    read_public_of(path)
-}
-
-/// [`read_public`] in any scalar field.
-pub fn read_public_of<F: PrimeField>(path: &Path) -> Result<Vec<F>, FileError> {
+/// `public.json` at `path`, in scalar field `F`.
+pub fn read_public<F: PrimeField>(path: &Path) -> Result<Vec<F>, FileError> {
     read_public_with(path, Strictness::Compatible)
 }
 
-/// [`read_public_of`], with what snarkjs accepts but never writes refused under
+/// [`read_public`], with what snarkjs accepts but never writes refused under
 /// [`Strictness::Strict`].
 pub fn read_public_with<F: PrimeField>(
     path: &Path,
@@ -112,7 +93,8 @@ pub fn read_public_with<F: PrimeField>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snarkrs_field::{AffineRepr, Bn254, G1Affine, G2Affine};
+    use snarkrs_field::{AffineRepr, Bn254, Fr, G1Affine, G2Affine};
+    use snarkrs_groth16::Proof;
 
     fn file(name: &str, text: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -130,7 +112,7 @@ mod tests {
         let padded = file("public-padded", r#"["007","11"]"#);
         let plain = file("public-plain", r#"["7","11"]"#);
         let want = vec![Fr::from(7u64), Fr::from(11u64)];
-        assert_eq!(read_public_of::<Fr>(&padded).unwrap(), want);
+        assert_eq!(read_public::<Fr>(&padded).unwrap(), want);
         let e = read_public_with::<Fr>(&padded, Strictness::Strict).unwrap_err();
         assert!(e.to_string().contains("leading zeros"), "{e}");
         assert!(e.to_string().contains(&padded.display().to_string()), "{e}");
@@ -147,7 +129,7 @@ mod tests {
         let text = proof_to_string(&p);
         let plain_proof = file("proof-plain", &text);
         let padded_proof = file("proof-padded", &text.replacen("\"1\"", "\"01\"", 1));
-        assert_eq!(read_proof_of::<Bn254>(&padded_proof).unwrap(), p);
+        assert_eq!(read_proof::<Bn254>(&padded_proof).unwrap(), p);
         let e = read_proof_with::<Bn254>(&padded_proof, Strictness::Strict).unwrap_err();
         assert!(e.to_string().contains("leading zeros"), "{e}");
         assert_eq!(

@@ -55,8 +55,8 @@ fn a_snarkjs_proof_passes_gnark_verify() {
         };
         let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
         let vk = VerifyingKey::from_json_str(&read("vkey.json")).unwrap();
-        let proof = proof_from_str(&read("proof.json")).unwrap();
-        let public = public_from_str(&read("public.json")).unwrap();
+        let proof = proof_from_str::<Bn254>(&read("proof.json")).unwrap();
+        let public = public_from_str::<Fr>(&read("public.json")).unwrap();
         verify(&vk, &public, &proof).unwrap();
         let zkey = ProvingKey::load(&dir.join("circuit.zkey")).unwrap();
 
@@ -114,8 +114,8 @@ fn a_gnark_proof_passes_snarkjs_verify() {
     // snarkrs' snarkjs path, from the JSON alone.
     verify(
         &VerifyingKey::from_json_str(&vk_json).unwrap(),
-        &public_from_str(&public_json).unwrap(),
-        &proof_from_str(&proof_json).unwrap(),
+        &public_from_str::<Fr>(&public_json).unwrap(),
+        &proof_from_str::<Bn254>(&proof_json).unwrap(),
     )
     .unwrap();
 

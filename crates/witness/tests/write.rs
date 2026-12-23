@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use snarkrs_field::Fr;
-use snarkrs_witness::{write_wtns, wtns_bytes};
+use snarkrs_witness::{write_wtns, wtns_bytes_of};
 
 fn dir(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -36,7 +36,7 @@ fn write_wtns_replaces_the_file_and_a_directory_destination_is_left_alone() {
     let out = dir.join("witness.wtns");
     std::fs::write(&out, b"old witness").unwrap();
     write_wtns(&out, &witness(4)).unwrap();
-    assert_eq!(std::fs::read(&out).unwrap(), wtns_bytes(&witness(4)));
+    assert_eq!(std::fs::read(&out).unwrap(), wtns_bytes_of(&witness(4)));
     assert_eq!(entries(&dir), ["witness.wtns"]);
 
     let taken = dir.join("taken");
@@ -50,7 +50,7 @@ fn write_wtns_replaces_the_file_and_a_directory_destination_is_left_alone() {
     );
     assert_eq!(std::fs::read(taken.join("sentinel")).unwrap(), b"old");
     assert_eq!(entries(&dir), ["taken", "witness.wtns"], "orphan stage");
-    assert_eq!(std::fs::read(&out).unwrap(), wtns_bytes(&witness(4)));
+    assert_eq!(std::fs::read(&out).unwrap(), wtns_bytes_of(&witness(4)));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -102,7 +102,7 @@ fn a_new_witness_is_private_whatever_the_umask_and_an_existing_one_keeps_its_mod
     std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
     write_wtns(&out, &witness(5)).unwrap();
     assert_eq!(mode(&out), 0o640);
-    assert_eq!(std::fs::read(&out).unwrap(), wtns_bytes(&witness(5)));
+    assert_eq!(std::fs::read(&out).unwrap(), wtns_bytes_of(&witness(5)));
     assert_eq!(entries(&dir), ["witness.wtns"]);
     std::fs::remove_dir_all(dir).unwrap();
 }

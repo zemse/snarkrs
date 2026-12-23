@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use num_bigint::BigUint;
-use snarkrs_field::{BigInteger, CurveId, Fr, PrimeField};
+use snarkrs_field::{BigInteger, CurveId, PrimeField};
 use wasmtime::{
     Caller, Config, Engine, Instance, InstancePre, Linker, Module, Store, StoreLimits,
     StoreLimitsBuilder, TypedFunc,
@@ -470,25 +470,15 @@ impl WitnessCalculator {
         self
     }
 
-    /// The witness for `input`: `w[0] = 1`, then the public signals, then the rest.
-    pub fn calculate(&self, input: &Input) -> Result<Vec<Fr>, WitnessError> {
+    /// The witness for `input` over the scalar field `F`, which must be the circuit's:
+    /// `w[0] = 1`, then the public signals, then the rest.
+    pub fn calculate<F: PrimeField>(&self, input: &Input) -> Result<Vec<F>, WitnessError> {
         self.run(input, false)
     }
 
     /// [`calculate`](Self::calculate) with the module's own sanity checks on, which is what
     /// `snarkjs wtns debug` asks for (`init(1)`).
-    pub fn calculate_sanity_checked(&self, input: &Input) -> Result<Vec<Fr>, WitnessError> {
-        self.run(input, true)
-    }
-
-    /// [`calculate`](Self::calculate) over the scalar field `F`, which must be the circuit's.
-    pub fn calculate_of<F: PrimeField>(&self, input: &Input) -> Result<Vec<F>, WitnessError> {
-        self.run(input, false)
-    }
-
-    /// [`calculate_sanity_checked`](Self::calculate_sanity_checked) over the scalar field
-    /// `F`.
-    pub fn calculate_sanity_checked_of<F: PrimeField>(
+    pub fn calculate_sanity_checked<F: PrimeField>(
         &self,
         input: &Input,
     ) -> Result<Vec<F>, WitnessError> {
@@ -906,6 +896,7 @@ fn call_err(e: wasmtime::Error, in_set_input: bool) -> WitnessError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snarkrs_field::Fr;
 
     /// A cold cache, a warm one and a corrupt entry all compute the uncached witness, and
     /// the corrupt entry is replaced; so does a module compiled for a time limit.
@@ -929,11 +920,11 @@ mod tests {
         ));
         let want = WitnessCalculator::compiled(&bytes, None, None)
             .unwrap()
-            .calculate(&input)
+            .calculate::<Fr>(&input)
             .unwrap();
         let timed = WitnessCalculator::compiled(&bytes, None, Some(Duration::from_secs(600)))
             .unwrap()
-            .calculate(&input)
+            .calculate::<Fr>(&input)
             .unwrap();
         assert_eq!(timed, want);
         for case in ["cold", "warm", "corrupt"] {
@@ -942,7 +933,7 @@ mod tests {
             }
             let got = WitnessCalculator::compiled(&bytes, Some(&cache), None)
                 .unwrap()
-                .calculate(&input)
+                .calculate::<Fr>(&input)
                 .unwrap();
             assert_eq!(got, want, "{case}");
             assert!(std::fs::metadata(&entry).unwrap().len() > 64, "{case}");
@@ -970,7 +961,7 @@ mod tests {
             .unwrap();
         let want = WitnessCalculator::compiled(&bytes, None, None)
             .unwrap()
-            .calculate(&input)
+            .calculate::<Fr>(&input)
             .unwrap();
         let engine = engine(false).unwrap();
         let planted = Module::new(&engine, &other).unwrap().serialize().unwrap();
@@ -1003,7 +994,7 @@ mod tests {
             }
             let got = WitnessCalculator::compiled(&bytes, Some(&cache), None)
                 .unwrap()
-                .calculate(&input);
+                .calculate::<Fr>(&input);
             assert_eq!(got.ok().as_ref(), Some(&want), "{case}");
             let meta = std::fs::symlink_metadata(&entry).unwrap();
             assert!(meta.is_file(), "{case}");
@@ -1178,7 +1169,7 @@ mod tests {
     fn fake_error(f: Fake) -> String {
         let limit = f.spins.then_some(Duration::from_millis(300));
         let calc = WitnessCalculator::compiled(&fake(f), None, limit).unwrap();
-        calc.calculate(&Input::from_json_str("{}").unwrap())
+        calc.calculate::<Fr>(&Input::from_json_str("{}").unwrap())
             .unwrap_err()
             .to_string()
     }

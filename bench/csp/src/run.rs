@@ -13,7 +13,7 @@
 use crate::metrics::{Breakdown, Metrics, Properties};
 use crate::{circuits, inputs, metrics, KeyPolicy, Prover, Variant};
 use anyhow::{Context, Result};
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::StageTimings;
 use std::path::Path;
@@ -156,10 +156,12 @@ fn proof_iteration(
                 String::from_utf8_lossy(&out.stderr)
             );
 
-            let proof =
-                snarkrs_groth16::json::proof_from_str(&std::fs::read_to_string(&proof_path)?)?;
-            let public =
-                snarkrs_groth16::json::public_from_str(&std::fs::read_to_string(&public_path)?)?;
+            let proof = snarkrs_groth16::json::proof_from_str::<Bn254>(&std::fs::read_to_string(
+                &proof_path,
+            )?)?;
+            let public = snarkrs_groth16::json::public_from_str::<Fr>(&std::fs::read_to_string(
+                &public_path,
+            )?)?;
             std::fs::remove_dir_all(&dir).ok();
             Ok((split, proof, public))
         }

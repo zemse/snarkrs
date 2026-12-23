@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use snarkrs_cli::json;
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::{wtns::Witness, HBasis, ProvingKey, VerifyingKey};
 use snarkrs_groth16::prove::prove_unchecked;
 use snarkrs_groth16::verify::verify;
@@ -188,7 +188,7 @@ fn every_backend_proves_the_large_artifacts() {
         );
         let witness = Witness::load(&dir.join("circuit.wtns")).unwrap().0;
         let vk = VerifyingKey::from_json(&dir.join("vkey.json")).unwrap();
-        let reference = json::read_public(&dir.join("public.json")).unwrap();
+        let reference = json::read_public::<Fr>(&dir.join("public.json")).unwrap();
         let mut timings = StageTimings::default();
         let (proof, public) = proof_on_backend(backend.as_ref(), key, &witness, &mut timings)
             .expect(
@@ -199,12 +199,12 @@ fn every_backend_proves_the_large_artifacts() {
         let public_path = out.join("public.json");
         json::write_proof(&proof_path, &proof).unwrap();
         json::write_public(&public_path, &public).unwrap();
-        let serialized_public = json::read_public(&public_path).unwrap();
+        let serialized_public = json::read_public::<Fr>(&public_path).unwrap();
         assert_eq!(serialized_public, reference);
         verify(
             &vk,
             &serialized_public,
-            &json::read_proof(&proof_path).unwrap(),
+            &json::read_proof::<Bn254>(&proof_path).unwrap(),
         )
         .expect("own verifier rejected serialized proof");
         let o = run(resources::snarkjs_at(&verifier)

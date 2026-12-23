@@ -273,7 +273,7 @@ fn bls_circom_zkeys_prove_on_wgpus_gnark_path() {
         let proof =
             snarkrs_gnark::prove(&*gpu, &witness, &mut rng, &mut StageTimings::default()).unwrap();
         let vkey = VerifyingKeyOf::<Bls12_381>::from_json(&dir.join("vkey.json")).unwrap();
-        let public = snarkrs_groth16::json::public_from_str_of::<Fr>(
+        let public = snarkrs_groth16::json::public_from_str::<Fr>(
             &std::fs::read_to_string(dir.join("public.json")).unwrap(),
         )
         .unwrap();

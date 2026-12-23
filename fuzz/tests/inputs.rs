@@ -88,12 +88,12 @@ fn seeds_reach_the_readers() {
     let text = String::from_utf8(seed("json_vkey", "tiny_mul_bn254")).unwrap();
     snarkrs_formats::VerifyingKeyOf::<Bn254>::from_json_str(&text).unwrap();
     let text = String::from_utf8(seed("json_proof", "tiny_mul_bls12_381")).unwrap();
-    snarkrs_groth16::json::proof_from_str_of::<Bls12_381>(&text).unwrap();
+    snarkrs_groth16::json::proof_from_str::<Bls12_381>(&text).unwrap();
     let text = String::from_utf8(seed("input_json", "tiny_mul")).unwrap();
     let input = snarkrs_witness::Input::from_json_str(&text).unwrap();
     let wasm = include_bytes!("../fixtures/tiny_mul_bn254.wasm");
     let w = snarkrs_witness::WitnessCalculator::new(wasm).unwrap();
-    assert_eq!(w.calculate(&input).unwrap().len(), 6);
+    assert_eq!(w.calculate::<snarkrs_field::Fr>(&input).unwrap().len(), 6);
 
     let dir = std::env::temp_dir().join(format!("snarkrs-fuzz-seeds-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

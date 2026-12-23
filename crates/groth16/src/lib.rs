@@ -85,15 +85,6 @@ use snarkrs_field::*;
 use snarkrs_formats::ProvingKeyOf;
 use std::sync::{Arc, Mutex};
 
-/// BLS12-381's proof types, named as the crate root names BN254's.
-pub mod bls12_381 {
-    use snarkrs_field::bls12_381::Bls12_381;
-
-    pub type Proof = crate::ProofOf<Bls12_381>;
-    pub type HPoly = crate::HPolyOf<Bls12_381>;
-    pub type MsmOutputs = crate::MsmOutputsOf<Bls12_381>;
-}
-
 /// A [`Curve`] this crate proves and verifies on: the per-curve pieces of verification,
 /// which on BN254 run on its raw-limb GLV and elsewhere on plain arkworks.
 pub trait Groth16Curve:

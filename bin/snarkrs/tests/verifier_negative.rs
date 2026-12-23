@@ -108,7 +108,7 @@ fn load(name: &str) -> Option<Fixture> {
     Some(Fixture {
         name: name.to_string(),
         vk: VerifyingKey::from_json(&dir.join("vkey.json")).unwrap(),
-        public: read_public(&dir.join("public.json")).unwrap(),
+        public: read_public::<Fr>(&dir.join("public.json")).unwrap(),
         circuit,
         witness,
     })
@@ -328,7 +328,7 @@ fn off_curve_mutations_are_also_rejected_at_the_json_layer() {
                 continue;
             }
             assert!(
-                proof_from_value(&value).is_err(),
+                proof_from_value::<Bn254>(&value).is_err(),
                 "{}: the JSON reader accepted an off-curve {coord:?}",
                 fx.name
             );
@@ -771,7 +771,7 @@ fn malleated_proof_still_verifies() {
                 "{}: the re-randomised proof serialised identically",
                 fx.name
             );
-            let round_tripped = proof_from_value(&serde_json::from_str(&text).unwrap())
+            let round_tripped = proof_from_value::<Bn254>(&serde_json::from_str(&text).unwrap())
                 .unwrap_or_else(|e| {
                     panic!(
                         "{}: the JSON reader rejected a valid re-randomised proof: {e:?}",

@@ -76,7 +76,7 @@ fn run<C: ConvertCurve>(
     if let Some((w, wtns)) = wtns {
         let t = Instant::now();
         let witness = GnarkWitnessOf::<C>::read_dump(w)?;
-        snarkrs_witness::write_wtns_of(wtns, witness.w())?;
+        snarkrs_witness::write_wtns(wtns, witness.w())?;
         println!("wtns written in {:.2} s", secs(t));
     }
     Ok(())

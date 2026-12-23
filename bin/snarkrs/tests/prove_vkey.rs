@@ -239,7 +239,7 @@ fn a_failed_self_verify_does_not_suggest_turning_it_off() {
     let last = w.len() - 1;
     w[last] += snarkrs_field::Fr::from(1u64);
     let wtns = out.join("bad.wtns");
-    std::fs::write(&wtns, snarkrs_witness::wtns_bytes(&w)).unwrap();
+    std::fs::write(&wtns, snarkrs_witness::wtns_bytes_of(&w)).unwrap();
 
     let o = prove(&tiny.join("circuit.zkey"), &wtns, &out, None);
     assert_eq!(o.status.code(), Some(1), "{}", said(&o));

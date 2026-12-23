@@ -80,7 +80,8 @@ fn the_toy_zkey_proves_against_gnarks_own_vk() {
         public_json.as_os_str(),
     ]);
     if proved == Some(true) {
-        let proof = proof_from_str(&std::fs::read_to_string(&proof_json).unwrap()).unwrap();
+        let proof =
+            proof_from_str::<Bn254>(&std::fs::read_to_string(&proof_json).unwrap()).unwrap();
         let proof_bin = write(&out, "snarkjs.bin", &gnark_proof(&proof, true));
         if let Some(ok) = gnark_verify(&toy("vk.bin"), &public_bin, &proof_bin) {
             assert!(ok, "gnark refused snarkjs' proof from the converted zkey");

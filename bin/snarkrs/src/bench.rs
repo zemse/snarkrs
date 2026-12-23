@@ -291,8 +291,8 @@ fn foreign_verify<C: CliCurve>(
     let dir = std::env::temp_dir().join(format!("g16-bench-snarkjs-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let (p, q) = (dir.join("proof.json"), dir.join("public.json"));
-    crate::json::write_proof_of(&p, proof)?;
-    crate::json::write_public_of(&q, public)?;
+    crate::json::write_proof(&p, proof)?;
+    crate::json::write_public(&q, public)?;
     // A `.js`, `.cjs` or `.mjs` path is snarkjs' script (its `cli.js`), run through node.
     let script = bin
         .extension()
@@ -444,9 +444,9 @@ fn cold_process<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Resu
             );
         }
 
-        let proof = crate::json::read_proof_of::<C>(&proof_path)
+        let proof = crate::json::read_proof::<C>(&proof_path)
             .with_context(|| format!("{} cold-process rep {rep}: reading proof.json", v.name))?;
-        let written = crate::json::read_public_of::<C::ScalarField>(&public_path)
+        let written = crate::json::read_public::<C::ScalarField>(&public_path)
             .with_context(|| format!("{} cold-process rep {rep}: reading public.json", v.name))?;
         if written != public {
             bail!(

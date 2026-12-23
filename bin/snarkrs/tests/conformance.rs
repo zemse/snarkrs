@@ -15,7 +15,7 @@ use std::process::Command;
 
 use ark_ec::CurveGroup;
 use snarkrs_cli::{json, make_backend, BackendKind};
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::prove::prove_with_blinders;
 use snarkrs_groth16::verify::verify;
@@ -297,16 +297,22 @@ fn required_backend_conformance() {
                 ("l_g1", want.l_g1),
                 ("h_g1", want.h_g1),
             ] {
-                assert_eq!(p.into_affine(), json::read_g1(&v[key], key).unwrap());
+                assert_eq!(
+                    p.into_affine(),
+                    json::read_g1::<Bn254>(&v[key], key).unwrap()
+                );
             }
             assert_eq!(
                 want.b_g2.into_affine(),
-                json::read_g2(&v["b_g2"], "b_g2").unwrap()
+                json::read_g2::<Bn254>(&v["b_g2"], "b_g2").unwrap()
             );
             tiny_guards(b.as_ref(), c.as_ref(), &dir, &w);
         }
         let public = &w[1..=c.n_public()];
-        assert_eq!(public, json::read_public(&dir.join("public.json")).unwrap());
+        assert_eq!(
+            public,
+            json::read_public::<Fr>(&dir.join("public.json")).unwrap()
+        );
         for (i, (r, s)) in [(0u64, 0u64), (12345, 67890)].into_iter().enumerate() {
             let got = proof(c.as_ref(), &w, Fr::from(r), Fr::from(s));
             let want = proof(cpu.as_ref(), &w, Fr::from(r), Fr::from(s));

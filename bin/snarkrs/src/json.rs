@@ -7,9 +7,8 @@
 
 pub use snarkrs_lib::json::{
     dec, parse_field, proof_from_str, proof_from_value, proof_to_string, public_from_str,
-    public_from_value, public_to_string, read_g1, read_g2, read_proof, read_proof_of,
-    read_proof_with, read_public, read_public_of, read_public_with, write_proof, write_proof_of,
-    write_public, write_public_of, FileError, JsonError,
+    public_from_value, public_to_string, read_g1, read_g2, read_proof, read_proof_with,
+    read_public, read_public_with, write_proof, write_public, FileError, JsonError,
 };
 
 #[cfg(test)]
@@ -54,13 +53,15 @@ mod tests {
             eprintln!("reencoding_snarkjs_own_proof_is_a_fixed_point: {}", v.name);
             let original: Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            let ours = value(&proof_to_string(&proof_from_value(&original).unwrap()));
+            let ours = value(&proof_to_string(
+                &proof_from_value::<Bn254>(&original).unwrap(),
+            ));
             for k in ["pi_a", "pi_b", "pi_c", "protocol", "curve"] {
                 assert_eq!(ours[k], original[k], "{} field {k}", v.name);
             }
 
             let pub_path = v.dir.join("public.json");
-            let public = read_public(&pub_path).unwrap();
+            let public = read_public::<Fr>(&pub_path).unwrap();
             assert_eq!(
                 value(&public_to_string(&public)),
                 value(&std::fs::read_to_string(&pub_path).unwrap()),
@@ -85,9 +86,9 @@ mod tests {
         // y^2 = x^3 + 3, so (1, 2) is on the curve (it is the G1 generator) and (1, 3)
         // is not. Both must be handled, otherwise this test could pass because the
         // reader rejects everything.
-        assert!(read_g1(&value(r#"["1","3","1"]"#), "pi_a").is_err());
+        assert!(read_g1::<Bn254>(&value(r#"["1","3","1"]"#), "pi_a").is_err());
         assert_eq!(
-            read_g1(&value(r#"["1","2","1"]"#), "pi_a").unwrap(),
+            read_g1::<Bn254>(&value(r#"["1","2","1"]"#), "pi_a").unwrap(),
             G1Affine::generator()
         );
     }
@@ -111,21 +112,21 @@ mod tests {
         let fq2 = |p: &Fq2| format!("[\"{}\",\"{}\"]", dec(p.c0), dec(p.c1));
         let triple = |p: &G2Affine| value(&format!("[{},{},[\"1\",\"0\"]]", fq2(&p.x), fq2(&p.y)));
 
-        let err = read_g2(&triple(&off), "pi_b").unwrap_err();
+        let err = read_g2::<Bn254>(&triple(&off), "pi_b").unwrap_err();
         assert!(err.to_string().contains("prime-order subgroup"), "{err}");
         // The generator still gets through, otherwise this would pass just as well against
         // a reader that rejects every G2 point.
         assert_eq!(
-            read_g2(&triple(&G2Affine::generator()), "pi_b").unwrap(),
+            read_g2::<Bn254>(&triple(&G2Affine::generator()), "pi_b").unwrap(),
             G2Affine::generator()
         );
     }
 
     #[test]
     fn rejects_the_wrong_shape() {
-        assert!(read_g1(&value(r#"["1","2"]"#), "pi_a").is_err());
-        assert!(proof_from_value(&value(r#"{"protocol":"plonk"}"#)).is_err());
-        assert!(proof_from_value(&value(r#"{"pi_a":["0","1","0"]}"#)).is_err());
+        assert!(read_g1::<Bn254>(&value(r#"["1","2"]"#), "pi_a").is_err());
+        assert!(proof_from_value::<Bn254>(&value(r#"{"protocol":"plonk"}"#)).is_err());
+        assert!(proof_from_value::<Bn254>(&value(r#"{"pi_a":["0","1","0"]}"#)).is_err());
     }
 
     /// The identity round-trips through the zero encoding rather than through (0, 0),
@@ -137,7 +138,7 @@ mod tests {
             b: G2Affine::identity(),
             c: G1Affine::identity(),
         };
-        let back = proof_from_value(&value(&proof_to_string(&p))).unwrap();
+        let back = proof_from_value::<Bn254>(&value(&proof_to_string(&p))).unwrap();
         assert!(back.a.infinity && back.b.infinity && back.c.infinity);
     }
 
@@ -146,7 +147,7 @@ mod tests {
         let xs = vec![Fr::zero(), Fr::one(), Fr::from(u64::MAX), -Fr::one()];
         let path = std::env::temp_dir().join(format!("g16-public-{}.json", std::process::id()));
         write_public(&path, &xs).unwrap();
-        assert_eq!(read_public(&path).unwrap(), xs);
+        assert_eq!(read_public::<Fr>(&path).unwrap(), xs);
         std::fs::remove_file(&path).ok();
     }
 }

@@ -33,13 +33,16 @@ fn every_artifact_matches_snarkjs_wtns_calculate() {
         assert_eq!(calc.curve().unwrap(), Some(CurveId::Bls12_381));
         let text = std::fs::read_to_string(dir.join("input.json")).unwrap();
         let input = Input::from_json_str(&text).unwrap();
-        let w = calc.calculate_of::<Fr>(&input).unwrap();
+        let w = calc.calculate::<Fr>(&input).unwrap();
         assert!(
             wtns_bytes_of(&w) == std::fs::read(dir.join("circuit.wtns")).unwrap(),
             "{}: witness differs from snarkjs'",
             dir.display()
         );
-        let e = calc.calculate(&input).unwrap_err().to_string();
+        let e = calc
+            .calculate::<snarkrs_field::Fr>(&input)
+            .unwrap_err()
+            .to_string();
         assert!(
             e.contains("over BLS12-381's scalar field, not BN254's"),
             "{e}"

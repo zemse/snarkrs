@@ -144,7 +144,9 @@ fn load_fixture(root: &Path, name: &'static str) -> Result<Fixture> {
     }
     let public = witness[1..=key.n_public].to_vec();
     let public_path = dir.join("public.json");
-    if public_path.exists() && public_from_str(&std::fs::read_to_string(public_path)?)? != public {
+    if public_path.exists()
+        && public_from_str::<Fr>(&std::fs::read_to_string(public_path)?)? != public
+    {
         return Err(format!("{name}: original public.json disagrees with witness").into());
     }
     Ok(Fixture {

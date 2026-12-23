@@ -25,7 +25,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use snarkrs_field::bls12_381::Bls12_381;
-use snarkrs_field::{Bn254, Curve, CurveId, Fr};
+use snarkrs_field::{Bn254, Curve, CurveId};
 use snarkrs_formats::binfile::BinFile;
 use snarkrs_formats::wtns::{self, WitnessOf};
 use snarkrs_formats::ZkeyError;
@@ -93,13 +93,9 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
 /// removed before this returns, success or not.
 ///
 /// `n_vars`, when given, is the length the witness must have: the zkey's wire count, so a
-/// binary built from another circuit is refused before anything is proved.
-pub fn calculate(bin: &Path, input: &Path, n_vars: Option<usize>) -> Result<Vec<Fr>, WitnessError> {
-    calculate_of::<Bn254>(bin, input, n_vars)
-}
-
-/// [`calculate`] on curve `C`: a binary built with another prime is refused.
-pub fn calculate_of<C: Curve>(
+/// binary built from another circuit is refused before anything is proved. The witness is
+/// on curve `C`: a binary built with another prime is refused.
+pub fn calculate<C: Curve>(
     bin: &Path,
     input: &Path,
     n_vars: Option<usize>,

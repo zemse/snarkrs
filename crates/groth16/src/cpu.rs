@@ -208,10 +208,10 @@ pub(crate) mod strategy {
 
 use strategy::{CosetTransform, Strategy};
 
-/// A key prepared by [`CpuBackendOf`], [`CpuCircuit`] on BN254 and
-/// [`crate::bls_cpu::BlsCpuCircuit`] on BLS12-381: the coefficients, the transform state
-/// and the queries in the curve's MSM layout. The key's own `h_query` and `l_query` move
-/// into the bases, so [`PreparedCircuit::key`] returns them empty (on BLS12-381 every query).
+/// A key prepared by [`CpuBackendOf`], [`CpuCircuit`] on BN254: the coefficients, the
+/// transform state and the queries in the curve's MSM layout. The key's own `h_query` and
+/// `l_query` move into the bases, so [`PreparedCircuit::key`] returns them empty (on
+/// BLS12-381 every query, dropped once copied into the GLV layout).
 pub struct CpuCircuitOf<C: CpuCurve> {
     pub(crate) pk: ProvingKeyOf<C>,
     pub(crate) domain: DomainOf<C>,

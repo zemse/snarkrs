@@ -77,7 +77,7 @@ fn reading_the_inputs_frees_no_copy_of_them() {
     let hex = "0x1d2c3b4a5968778695a4b3c2d1e0f1e2d3c4b5a69788796a5b4c3d2e1f0e1d2c";
     let text = format!(r#"{{"a":"{decimal}","b":"{negative}","c":"{hex}"}}"#);
     let input = Input::from_json_str(&text).unwrap();
-    let want = calc.calculate(&input).unwrap();
+    let want = calc.calculate::<snarkrs_field::Fr>(&input).unwrap();
     let mut n = 0;
     // Wires 2, 3 and 4 are a, b and c.
     for x in &want[2..5] {
@@ -91,7 +91,7 @@ fn reading_the_inputs_frees_no_copy_of_them() {
     FREED.store(0, Ordering::SeqCst);
     DIRTY.store(0, Ordering::SeqCst);
     ARMED.store(true, Ordering::SeqCst);
-    let got = calc.calculate(&input);
+    let got = calc.calculate::<snarkrs_field::Fr>(&input);
     ARMED.store(false, Ordering::SeqCst);
     let got = got.unwrap();
     assert_eq!(got, want);

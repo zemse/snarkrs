@@ -44,11 +44,6 @@ use web_time::Instant;
 /// [`CpuBackendOf`] on BLS12-381.
 pub type BlsCpuBackend = CpuBackendOf<Bls12_381>;
 
-/// A key prepared by [`BlsCpuBackend`]: the coefficients, the coset tables and every query
-/// in the MSM's GLV layout. The key's own query vectors are dropped once copied, so
-/// [`crate::PreparedCircuit::key`] returns them empty.
-pub type BlsCpuCircuit = CpuCircuitOf<Bls12_381>;
-
 impl CpuCurve for Bls12_381 {}
 
 fn bad(reason: String) -> ProveError {
@@ -246,21 +241,21 @@ impl Strategy for Bls12_381 {
         ))
     }
 
-    fn precompute(c: &mut BlsCpuCircuit, policy: MemPolicy) {
+    fn precompute(c: &mut CpuCircuitOf<Bls12_381>, policy: MemPolicy) {
         c.bases.h_shifted = c.shifted_h(policy);
     }
 
-    fn plan(c: &BlsCpuCircuit) -> &CosetNtt {
+    fn plan(c: &CpuCircuitOf<Bls12_381>) -> &CosetNtt {
         &c.ntt
     }
 
     /// The transform's coefficient table carries the `-1/2`.
-    fn gnark_coefficients(c: &BlsCpuCircuit, h: &mut [Fr]) {
+    fn gnark_coefficients(c: &CpuCircuitOf<Bls12_381>, h: &mut [Fr]) {
         c.ntt.coset_to_coefficients(h);
     }
 
     /// Not on the IFMA fill's rows.
-    fn groupable(c: &BlsCpuCircuit) -> bool {
+    fn groupable(c: &CpuCircuitOf<Bls12_381>) -> bool {
         c.bases.a.raw()
     }
 
@@ -269,12 +264,12 @@ impl Strategy for Bls12_381 {
     }
 
     /// Always: the owned MSMs decide per proof whether L goes in behind H.
-    fn merge_room(c: &BlsCpuCircuit, _: bool) -> Option<usize> {
+    fn merge_room(c: &CpuCircuitOf<Bls12_381>, _: bool) -> Option<usize> {
         Some(c.bases.hl.len() - c.h_len)
     }
 
     fn msms(
-        c: &BlsCpuCircuit,
+        c: &CpuCircuitOf<Bls12_381>,
         witness: &[Fr],
         h: &[Fr],
         t: &mut StageTimings,
@@ -324,7 +319,7 @@ impl Strategy for Bls12_381 {
     }
 
     fn msms_owned(
-        c: &BlsCpuCircuit,
+        c: &CpuCircuitOf<Bls12_381>,
         witness: &[Fr],
         h: &mut Vec<Fr>,
         _: bool,
@@ -335,7 +330,7 @@ impl Strategy for Bls12_381 {
     }
 }
 
-impl BlsCpuCircuit {
+impl CpuCircuitOf<Bls12_381> {
     /// The H query's shifted table under `policy`: none for off, on the IFMA fill's rows,
     /// under [`SHIFTED_MIN`] bases, or when it does not fit; under `auto`, what
     /// [`spare_after`] leaves once a proof's working set is counted out (as
@@ -494,8 +489,8 @@ mod tests {
         let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
             return;
         };
-        let variable = BlsCpuCircuit::new(pk).unwrap();
-        let mut constant = BlsCpuCircuit::new(pk2).unwrap();
+        let variable = CpuCircuitOf::<Bls12_381>::new(pk).unwrap();
+        let mut constant = CpuCircuitOf::<Bls12_381>::new(pk2).unwrap();
         constant.work = Work::Constant;
         let n = variable.pk.n_vars;
         let mut rng = ark_std::test_rng();
@@ -565,8 +560,8 @@ mod tests {
         let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
             return;
         };
-        let mut plain = BlsCpuCircuit::new(pk).unwrap();
-        let mut grouped = BlsCpuCircuit::new(pk2).unwrap();
+        let mut plain = CpuCircuitOf::<Bls12_381>::new(pk).unwrap();
+        let mut grouped = CpuCircuitOf::<Bls12_381>::new(pk2).unwrap();
         (plain.group, grouped.group) = (Some(false), Some(true));
         let n = plain.pk.n_vars;
         let mut rng = ark_std::test_rng();
@@ -604,12 +599,12 @@ mod tests {
         let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
             return;
         };
-        let mut bare = BlsCpuCircuit::new(pk).unwrap();
+        let mut bare = CpuCircuitOf::<Bls12_381>::new(pk).unwrap();
         bare.bases.a = G1Bases::from_parts_with(&[&pk2.a_query], false);
         bare.bases.b_g1 = G1Bases::from_parts_with(&[&pk2.b_g1_query], false);
         bare.bases.b_g2 = G2Bases::from_parts_with(&[&pk2.b_g2_query], false);
         bare.bases.hl = G1Bases::from_parts_with(&[&pk2.h_query, &pk2.l_query], false);
-        let mut stored = BlsCpuCircuit::new(pk2).unwrap();
+        let mut stored = CpuCircuitOf::<Bls12_381>::new(pk2).unwrap();
         let n = bare.pk.n_vars;
         let mut rng = ark_std::test_rng();
         let mut w: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
@@ -632,8 +627,8 @@ mod tests {
         let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
             return;
         };
-        let mut plain = BlsCpuCircuit::new(pk).unwrap();
-        let mut shifted = BlsCpuCircuit::new(pk2).unwrap();
+        let mut plain = CpuCircuitOf::<Bls12_381>::new(pk).unwrap();
+        let mut shifted = CpuCircuitOf::<Bls12_381>::new(pk2).unwrap();
         assert!(shifted.shifted_h(MemPolicy::Off).is_none());
         assert!(shifted.shifted_h(MemPolicy::Limit(0)).is_none());
         assert!(shifted.h_len < SHIFTED_MIN);

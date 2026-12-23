@@ -28,7 +28,7 @@ pub use input::{Input, Json};
 #[cfg(feature = "wasm")]
 pub use wasm::{Console, StdConsole, WitnessCalculator};
 
-use snarkrs_field::{Fr, PrimeField};
+use snarkrs_field::PrimeField;
 
 /// The JavaScript error class snarkjs' message would carry. snarkjs prints a thrown error
 /// as `<class>: <message>`, so the class is part of the line a script sees.
@@ -123,7 +123,7 @@ impl WitnessError {
 
 /// Node's message for a file that cannot be opened, `ENOENT: no such file or directory,
 /// open 'input.json'`, for the errors it has a code for.
-pub fn node_open_error(path: &std::path::Path, e: &std::io::Error) -> String {
+fn node_open_error(path: &std::path::Path, e: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
     let (code, text) = match e.kind() {
         NotFound => ("ENOENT", "no such file or directory"),
@@ -142,25 +142,15 @@ pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, WitnessError> {
     })
 }
 
-/// The `.wtns` snarkjs writes for `w`, [`wtns_bytes_of`] on BN254.
-pub fn wtns_bytes(w: &[Fr]) -> Vec<u8> {
-    wtns_bytes_of(w)
-}
-
 pub use snarkrs_formats::wtns::wtns_bytes_of;
 
-/// [`wtns_bytes`] to a file. The byte image is zeroed once it is written.
+/// [`wtns_bytes_of`] to a file, over any 32-byte scalar field. The byte image is zeroed once it is written.
 ///
 /// The file is written to a stage beside `path` and renamed over it, so an error leaves
 /// `path` as it was; [`snarkrs_formats::stage`] states what that does and does not
 /// promise. A new file is 0600 on Unix, since a witness is the prover's secret, and an
 /// existing one keeps its own mode.
-pub fn write_wtns(path: &std::path::Path, w: &[Fr]) -> Result<(), WitnessError> {
-    write_wtns_of(path, w)
-}
-
-/// [`write_wtns`] over any 32-byte scalar field.
-pub fn write_wtns_of<F: PrimeField>(path: &std::path::Path, w: &[F]) -> Result<(), WitnessError> {
+pub fn write_wtns<F: PrimeField>(path: &std::path::Path, w: &[F]) -> Result<(), WitnessError> {
     let mut bytes = wtns_bytes_of(w);
     let r = publish(path, |stage| {
         std::fs::write(stage, &bytes)
@@ -199,13 +189,14 @@ pub(crate) fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snarkrs_field::Fr;
 
     /// Round trip through the repo's own reader, which checks the header, the prime and
     /// that w[0] is 1.
     #[test]
     fn wtns_bytes_parse_back() {
         let w = vec![Fr::from(1u64), Fr::from(21u64), -Fr::from(1u64)];
-        let bytes = wtns_bytes(&w);
+        let bytes = wtns_bytes_of(&w);
         assert_eq!(bytes.len(), 44 + 32 + 32 * 3);
         let back = snarkrs_formats::wtns::Witness::from_bytes(bytes).unwrap().0;
         assert_eq!(back[..], w[..]);
