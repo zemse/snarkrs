@@ -206,7 +206,8 @@ fn cache_key(engine: &Engine, wasm: &[u8]) -> String {
         .precompile_compatibility_hash()
         .hash(&mut Feed(&mut h));
     h.update(wasm);
-    format!("{:x}-{}", h.finalize(), wasm.len())
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hex}-{}", wasm.len())
 }
 
 /// `$G16_WASM_CACHE`, else `$XDG_CACHE_HOME/snarkrs-wasm`, else `$HOME/.cache/snarkrs-wasm`.

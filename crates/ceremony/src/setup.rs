@@ -2873,9 +2873,9 @@ mod tests {
     /// cancel, and bases shared by slots.
     fn composes<P: RawCurve<RF: GlvField, ScalarField = Fr>>(n: usize, seed: u64) {
         use ark_ff::UniformRand;
-        use rand_chacha::rand_core::{RngCore, SeedableRng};
+        use ark_std::rand::{RngCore, SeedableRng};
         use snarkrs_field::PrimeGroup;
-        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
+        let mut rng = ark_std::rand::rngs::StdRng::seed_from_u64(seed);
         let g = Projective::<P>::generator() * Fr::rand(&mut rng);
         let tags = [BaseTag::TauG1, BaseTag::AlphaTauG1, BaseTag::BetaTauG1];
         let points = 64;
@@ -3055,8 +3055,8 @@ mod tests {
     /// it asked for, and a taker has nothing left beside a pool that is far faster.
     #[test]
     fn sides_hand_out_every_task_once() {
-        use rand_chacha::rand_core::{RngCore, SeedableRng};
-        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(11);
+        use ark_std::rand::{RngCore, SeedableRng};
+        let mut rng = ark_std::rand::rngs::StdRng::seed_from_u64(11);
         for round in 0..40 {
             let n = 1 + (rng.next_u32() as usize) % 60;
             let (mut tasks, mut terms, mut at) = (Vec::new(), Vec::new(), 0);
@@ -3225,9 +3225,9 @@ mod tests {
     /// came.
     fn merges<P: RawCurve<RF: GlvField, ScalarField = Fr>>(seed: u64) {
         use ark_ff::UniformRand;
-        use rand_chacha::rand_core::SeedableRng;
+        use ark_std::rand::SeedableRng;
         use snarkrs_field::PrimeGroup;
-        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
+        let mut rng = ark_std::rand::rngs::StdRng::seed_from_u64(seed);
         let g = Projective::<P>::generator() * Fr::rand(&mut rng);
         let point = |i: usize| (g * Fr::from(i as u64)).into_affine();
         let literal = |b: &[Affine<P>], s: &[Fr]| -> Projective<P> {

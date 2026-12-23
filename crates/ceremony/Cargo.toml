@@ -26,9 +26,9 @@ ark-ec.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
 blake2.workspace = true
-# `compress` for `compress256`, which a beacon's chain of one-block SHA-256 rounds calls
-# directly.
-sha2 = { workspace = true, features = ["compress"] }
+# `block_api::compress256`, which a beacon's chain of one-block SHA-256 rounds calls
+# directly. It picks the ARMv8 SHA-256 instructions or SHA-NI at run time on its own.
+sha2.workspace = true
 rand_chacha.workspace = true
 # The 64 OS-random bytes behind every contribution and every verify's challenge scalars, on
 # every OS including Windows, where there is no /dev/urandom. Declared because this crate
@@ -40,15 +40,11 @@ getrandom = "0.4.4"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# The ARMv8 SHA-256 instructions for the beacon's 2^numIterationsExp chain, which sha2
-# 0.10 only uses through its `asm` feature on aarch64 (x86 gets SHA-NI without it). The
-# PPoT beacon's 2^31 rounds take about 100 ns each this way against 540 in software.
-# sha2-asm's aarch64 source is GNU assembler, so MSVC targets keep the software path.
-[target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
-sha2 = { workspace = true, features = ["asm"] }
-
 [dev-dependencies]
 serde_json.workspace = true
+# The seeded RNG the tests and examples hand to `UniformRand`, which takes ark-std's
+# rand 0.8 traits; rand_chacha 0.10's ChaCha20Rng implements rand_core 0.10's.
+ark-std.workspace = true
 # The Metal ceremony seams, which the `*_metal.rs` tests hold the CPU ones against.
 # snarkrs-metal dev-depends on this crate for the same reason; a dev-dependency in both
 # directions is not a cycle, because neither library depends on the other. `fault-inject`

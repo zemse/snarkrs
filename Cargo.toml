@@ -70,9 +70,9 @@ hex          = "0.4"
 # nonce, so `rand_chacha` serves once the seed words are byte-swapped (ffjavascript reads
 # them big-endian per 32-bit word). See `transcript.rs` for the two calls that are NOT
 # interoperable and must be hand-written on top of `next_u32`.
-blake2       = "0.10"
-sha2         = "0.10"
-rand_chacha  = "0.3"
+blake2       = "0.11"
+sha2         = "0.11"
+rand_chacha  = "0.10"
 
 # Measurement only. Neither is reachable from a release build: both sit behind cargo
 # features that default off.

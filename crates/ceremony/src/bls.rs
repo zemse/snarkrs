@@ -2608,8 +2608,8 @@ mod tests {
     fn composes<P: BlsAccelGroup>(n: usize, seed: u64) {
         use crate::setup::{BaseTag, Slots};
         use ark_ff::UniformRand;
-        use rand_chacha::rand_core::{RngCore, SeedableRng};
-        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
+        use ark_std::rand::{RngCore, SeedableRng};
+        let mut rng = ark_std::rand::rngs::StdRng::seed_from_u64(seed);
         let g = Projective::<P>::generator() * Fr::rand(&mut rng);
         let tags = [BaseTag::TauG1, BaseTag::AlphaTauG1, BaseTag::BetaTauG1];
         let points = 64;
@@ -2780,8 +2780,8 @@ mod tests {
     /// whose coefficients agree as it came.
     fn merges<P: BlsAccelGroup>(seed: u64) {
         use ark_ff::UniformRand;
-        use rand_chacha::rand_core::SeedableRng;
-        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
+        use ark_std::rand::SeedableRng;
+        let mut rng = ark_std::rand::rngs::StdRng::seed_from_u64(seed);
         let g = Projective::<P>::generator() * Fr::rand(&mut rng);
         let point = |i: usize| (g * Fr::from(i as u64)).into_affine();
         let literal = |b: &[Affine<P>], s: &[Fr]| -> Affine<P> {

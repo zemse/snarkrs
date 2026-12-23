@@ -51,8 +51,8 @@ use std::time::Instant;
 use ark_ec::short_weierstrass::Affine;
 use ark_ec::AffineRepr;
 use ark_ff::{BigInteger, Field, One, PrimeField, UniformRand, Zero};
-use rand_chacha::rand_core::SeedableRng;
-use rand_chacha::ChaCha20Rng;
+use ark_std::rand::rngs::StdRng;
+use ark_std::rand::SeedableRng;
 use rayon::prelude::*;
 use snarkrs_ceremony::bls::{self, BlsCeremony};
 use snarkrs_ceremony::ptau::Ptau;
@@ -663,7 +663,7 @@ fn counts(power: u32, r1cs: Option<&Path>) {
     let g1_points = (2 * n - 1 + 2 * n) as u64;
     let g2_points = n as u64 + 1;
     let point_bytes = g1_points * sg1 + g2_points * sg2;
-    let mut rng = ChaCha20Rng::seed_from_u64(power as u64);
+    let mut rng = StdRng::seed_from_u64(power as u64);
 
     println!(
         "# BLS12-381 ceremony trace, power {power} (n = 2^{power}), {} threads",
@@ -842,7 +842,7 @@ fn counts(power: u32, r1cs: Option<&Path>) {
 /// of `len` alone, so one run on the generator gives it.
 fn secret_batch<P: BatchCurve>(len: usize) -> SecretWork {
     let mut pts = vec![Affine::<P>::generator(); len];
-    let mut r = ChaCha20Rng::seed_from_u64(len as u64);
+    let mut r = StdRng::seed_from_u64(len as u64);
     let ks: Vec<Fr> = (0..len).map(|_| Fr::rand(&mut r)).collect();
     batch::scale_secret_in(&mut BatchState::default(), &mut pts, &ks)
 }
@@ -973,7 +973,7 @@ fn setup_counts(path: &Path) {
     ladders.print("setup G1 ladders, all sections", false);
     sections[4].1.ladder.print("setup G2 ladders (B2)", true);
 
-    let k = Fr::rand(&mut ChaCha20Rng::seed_from_u64(9));
+    let k = Fr::rand(&mut StdRng::seed_from_u64(9));
     let chunk = 1 << 18;
     let batches = |n: usize| -> usize {
         (0..n)
@@ -1623,7 +1623,7 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
     let n = 1usize << power;
     let pot = Ptau::<C>::open(&dir.join("pot_b.ptau")).expect("pot_b.ptau");
     let fin = Ptau::<C>::open(&dir.join("pot_final.ptau")).expect("pot_final.ptau");
-    let mut rng = ChaCha20Rng::seed_from_u64(7);
+    let mut rng = StdRng::seed_from_u64(7);
     let tau = Fr::rand(&mut rng);
     println!(
         "# segments, power {power}, {} threads, median of {reps}",
@@ -1796,8 +1796,8 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
                     }
                     std::hint::black_box(t.finalize());
                 });
-                let mut r = ChaCha20Rng::seed_from_u64(1);
-                let scalars: Vec<Fr> = (0..1 << 16).map(|_| Fr::from(rand_chacha::rand_core::RngCore::next_u32(&mut r))).collect();
+                let mut r = StdRng::seed_from_u64(1);
+                let scalars: Vec<Fr> = (0..1 << 16).map(|_| Fr::from(ark_std::rand::RngCore::next_u32(&mut r))).collect();
                 let m = time(reps, || {
                     for b in &chunks {
                         if b.len() > 1 {
@@ -1842,13 +1842,13 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
         for p in 0..=top {
             let m = 1usize << p;
             let padded = raw_id == 2 && p == power + 1;
-            let mut r = ChaCha20Rng::seed_from_u64(p as u64);
+            let mut r = StdRng::seed_from_u64(p as u64);
             let mut scalars: Vec<Fr> = (0..m)
                 .map(|i| {
                     if padded && i == m - 1 {
                         Fr::zero()
                     } else {
-                        Fr::from(rand_chacha::rand_core::RngCore::next_u32(&mut r))
+                        Fr::from(ark_std::rand::RngCore::next_u32(&mut r))
                     }
                 })
                 .collect();
@@ -2037,10 +2037,10 @@ fn held<P: ark_ec::short_weierstrass::SWCurveConfig<ScalarField = Fr>>(
 }
 
 fn uniform128(n: usize, seed: u64) -> Vec<Fr> {
-    let mut r = ChaCha20Rng::seed_from_u64(seed);
+    let mut r = StdRng::seed_from_u64(seed);
     (0..n)
         .map(|_| {
-            use rand_chacha::rand_core::RngCore;
+            use ark_std::rand::RngCore;
             Fr::from(u128::from(r.next_u64()) << 64 | u128::from(r.next_u64()))
         })
         .collect()
@@ -2048,9 +2048,9 @@ fn uniform128(n: usize, seed: u64) -> Vec<Fr> {
 
 /// `n` scalars uniform below the GLV eigenvalue, as the H check draws its coefficients.
 fn below_lambda(n: usize, seed: u64) -> Vec<Fr> {
-    use rand_chacha::rand_core::RngCore;
+    use ark_std::rand::RngCore;
     use snarkrs_field::bls12_381::point::GLV_LAMBDA;
-    let mut r = ChaCha20Rng::seed_from_u64(seed);
+    let mut r = StdRng::seed_from_u64(seed);
     (0..n)
         .map(|_| loop {
             let v = u128::from(r.next_u64()) << 64 | u128::from(r.next_u64());
@@ -2232,7 +2232,7 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
 
     println!("\n## zkey contribute and zkey beacon, sections 8 and 9 of c0.zkey (chunks of 2^18)");
     let zk = BinFile::open(&dir.join("c0.zkey"), ZKEY_MAGIC, 2).expect("c0.zkey");
-    let k = Fr::rand(&mut ChaCha20Rng::seed_from_u64(11));
+    let k = Fr::rand(&mut StdRng::seed_from_u64(11));
     let (mut d_all, mut c_all, mut sec_all, mut pub_all, mut e_all) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for id in [S_C, S_H] {
         let body = zk.unique_section(id).unwrap();
@@ -2306,9 +2306,9 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
     let c_init = &outs1[1];
     let c_fin = zkey_g1(fz.unique_section(S_C).unwrap());
     assert_eq!(c_init.len(), l_points);
-    let mut r = ChaCha20Rng::seed_from_u64(3);
+    let mut r = StdRng::seed_from_u64(3);
     let l_k: Vec<Fr> = (0..l_points)
-        .map(|_| Fr::from(rand_chacha::rand_core::RngCore::next_u32(&mut r)))
+        .map(|_| Fr::from(ark_std::rand::RngCore::next_u32(&mut r)))
         .collect();
     row(
         "L check: decode the final key's section 8",
@@ -2416,7 +2416,7 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
 
     println!("\n## zkey verify r1cs --check=random, its own segments (on cb.zkey)");
     let full: Vec<Fr> = {
-        let mut r = ChaCha20Rng::seed_from_u64(6);
+        let mut r = StdRng::seed_from_u64(6);
         (0..domain).map(|_| Fr::rand(&mut r)).collect()
     };
     row(
@@ -2519,7 +2519,7 @@ fn synth(m: usize, out: &Path) {
     let (pub_out, pub_in, prv_in) = (1u32, 1u32, 3u32);
     let first = 1 + (pub_out + pub_in + prv_in) as usize;
     let wires = first + m;
-    let mut rng = ChaCha20Rng::seed_from_u64(m as u64);
+    let mut rng = StdRng::seed_from_u64(m as u64);
     let mut w = BinFileWriter::create(out, b"r1cs", 1, 3).expect("create");
     w.start_section(1).unwrap();
     w.write_u32(32).unwrap();
@@ -2537,8 +2537,7 @@ fn synth(m: usize, out: &Path) {
         let lo = def.saturating_sub(64).max(1);
         let mut v: Vec<u32> = Vec::with_capacity(n);
         while v.len() < n.min(def - lo) {
-            let x = lo as u32
-                + (rand_chacha::rand_core::RngCore::next_u32(&mut rng) % (def - lo) as u32);
+            let x = lo as u32 + (ark_std::rand::RngCore::next_u32(&mut rng) % (def - lo) as u32);
             if !v.contains(&x) {
                 v.push(x);
             }
@@ -2608,13 +2607,13 @@ fn subgroup(power: u32, dir: &Path, reps: usize) {
 /// BLAKE2b and Fr batch inversion on their own, for the phase-2 floors.
 fn intrinsics(power: u32, reps: usize) {
     let n = 1usize << power;
-    let mut rng = ChaCha20Rng::seed_from_u64(power as u64);
+    let mut rng = StdRng::seed_from_u64(power as u64);
     println!(
         "# phase-2 intrinsics, 2^{power}, {} threads, median of {reps}",
         rayon::current_num_threads()
     );
     let mut bytes = vec![0u8; n * 96];
-    rand_chacha::rand_core::RngCore::fill_bytes(&mut rng, &mut bytes);
+    ark_std::rand::RngCore::fill_bytes(&mut rng, &mut bytes);
     let gbs = |ms: f64| bytes.len() as f64 / ms / 1e6;
     let t = time(reps, || {
         let mut t = Transcript::new();

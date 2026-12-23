@@ -116,8 +116,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// bls_ceremony_trace's synth).
 fn synth(m: usize, out: &Path) {
     use ark_ff::{One, PrimeField, UniformRand};
-    use rand_chacha::rand_core::{RngCore, SeedableRng};
-    use rand_chacha::ChaCha20Rng as StdRng;
+    use ark_std::rand::rngs::StdRng;
+    use ark_std::rand::{RngCore, SeedableRng};
     use snarkrs_ceremony::write::BinFileWriter;
     use snarkrs_field::Fr;
     let (pub_out, pub_in, prv_in) = (1u32, 1u32, 3u32);

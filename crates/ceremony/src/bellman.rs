@@ -629,8 +629,8 @@ mod tests {
         assert_eq!(G1Projective::normalize_batch(&a), h);
     }
 
-    fn seeded_rng() -> impl rand_chacha::rand_core::RngCore {
-        use rand_chacha::rand_core::SeedableRng;
-        rand_chacha::ChaCha20Rng::seed_from_u64(7)
+    fn seeded_rng() -> impl ark_std::rand::RngCore {
+        use ark_std::rand::SeedableRng;
+        ark_std::rand::rngs::StdRng::seed_from_u64(7)
     }
 }

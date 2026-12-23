@@ -49,7 +49,7 @@
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
 use ark_ff::{AdditiveGroup, Fp2, Fp2Config};
 use blake2::{Blake2b512, Digest as _};
-use rand_chacha::rand_core::{RngCore, SeedableRng};
+use rand_chacha::rand_core::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
 use sha2::Sha256;
@@ -458,7 +458,7 @@ impl CeremonyRng {
 
 /// The stream is the contribution's toxic waste in another form: whoever reads the state can
 /// replay every scalar drawn from it. Dropping it overwrites the key, counter and buffered
-/// output with a zero-seeded state. Best effort, as for [`Secret`]: `rand_chacha` 0.3 has
+/// output with a zero-seeded state. Best effort, as for [`Secret`]: `rand_chacha` 0.10 has
 /// no `Zeroize`, a move leaves the old bytes in the frame it left, and the ChaCha rounds
 /// leave words in registers.
 impl Drop for CeremonyRng {
@@ -552,7 +552,7 @@ pub fn rng_from_beacon_params(
     for _ in 1..iterations {
         block[..32].copy_from_slice(&cur);
         let mut state = SHA256_IV;
-        sha2::compress256(&mut state, &[block.into()]);
+        sha2::block_api::compress256(&mut state, &[block]);
         for (out, word) in cur.as_chunks_mut::<4>().0.iter_mut().zip(state) {
             *out = word.to_be_bytes();
         }
