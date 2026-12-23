@@ -82,11 +82,6 @@ pub use curve::{CeremonyCurve, Group, G1, G2};
 pub const SG1: usize = G1_BYTES;
 /// Bytes per uncompressed G2 point on disk, snarkjs' `sG2`.
 pub const SG2: usize = G2_BYTES;
-/// Bytes per compressed G1 point, snarkjs' `scG1`. Only phase 1's response hash and the
-/// response file use it; nothing on disk in a `.ptau` body is compressed.
-pub const SCG1: usize = 32;
-/// Bytes per compressed G2 point, snarkjs' `scG2`.
-pub const SCG2: usize = 64;
 /// `n8` for BN254: one field element is 32 bytes in every encoding.
 pub const N8: usize = 32;
 
