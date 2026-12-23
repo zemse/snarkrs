@@ -56,15 +56,6 @@ pub fn export_verification_key(zkey: &Path, out: &Path) -> Result<(), CeremonyEr
     export_verification_key_with(zkey, out, Blinding::Require)
 }
 
-/// [`export_verification_key`] without the `gamma_g2 != delta_g2` refusal, for a
-/// development key. Anyone can forge a proof the exported key accepts.
-pub fn export_verification_key_allowing_unblinded(
-    zkey: &Path,
-    out: &Path,
-) -> Result<(), CeremonyError> {
-    export_verification_key_with(zkey, out, Blinding::AllowForBenchmarks)
-}
-
 /// [`export_verification_key`], the `gamma_g2 != delta_g2` refusal as `blinding` says.
 pub fn export_verification_key_with(
     zkey: &Path,

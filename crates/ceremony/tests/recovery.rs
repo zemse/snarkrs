@@ -1030,9 +1030,10 @@ fn unaccelerated_writers_replace_destinations_without_leftovers() {
         snarkrs_formats::Blinding::AllowForBenchmarks,
     )
     .unwrap();
-    snarkrs_ceremony::vkey::export_verification_key_allowing_unblinded(
+    snarkrs_ceremony::vkey::export_verification_key_with(
         &init,
         &out.join("vkey.json"),
+        snarkrs_formats::Blinding::AllowForBenchmarks,
     )
     .unwrap();
     snarkrs_ceremony::ptau_export::ptau_truncate(&ptau, &template, &mut Vec::new()).unwrap();

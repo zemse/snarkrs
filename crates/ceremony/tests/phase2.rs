@@ -101,8 +101,8 @@ fn exported_vkey_is_byte_identical_to_snarkjs() {
 }
 
 /// A key with no phase-2 contribution (`tiny_mul/c0.zkey`, `gamma_g2 == delta_g2`) gets no
-/// verifier: every export refuses it and writes nothing, where snarkjs exports it. The
-/// `_allowing_unblinded` variants write what snarkjs writes, byte for byte when snarkjs is
+/// verifier: every export refuses it and writes nothing, where snarkjs exports it. Under
+/// `Blinding::AllowForBenchmarks` they write what snarkjs writes, byte for byte when snarkjs is
 /// installed, so parity on such a key is one opt-in away rather than gone.
 #[test]
 fn exports_refuse_a_key_with_no_phase2_contribution() {
@@ -149,7 +149,12 @@ fn exports_refuse_a_key_with_no_phase2_contribution() {
         snarkrs_formats::Blinding::AllowForBenchmarks,
     )
     .unwrap();
-    vkey::export_verification_key_allowing_unblinded(&c0, &dir.join("v.json")).unwrap();
+    vkey::export_verification_key_with(
+        &c0,
+        &dir.join("v.json"),
+        snarkrs_formats::Blinding::AllowForBenchmarks,
+    )
+    .unwrap();
     snarkrs_formats::export_json::zkey_export_verificationkey_allowing_unblinded(
         &c0,
         &mut streamed,
