@@ -17,7 +17,7 @@
 //! multiplied, so the two G mul/s figures are comparable, and it makes the JS reference an
 //! independent check on the Rust one rather than a copy of it.
 //!
-//! Run with `cargo run -p snarkrs-wgpu --example dump-field-wgsl --release`. Output lands in
+//! Run with `cargo run -p snarkrs-wgpu --example dump_field_wgsl --release`. Output lands in
 //! `target/field-wgsl/`, so a static server is the only other thing needed to re-take the
 //! measurement.
 

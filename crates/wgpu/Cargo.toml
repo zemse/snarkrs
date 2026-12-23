@@ -14,31 +14,18 @@ categories.workspace = true
 include = ["src/**/*", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
-# rlib only, and the `cdylib` that was here until U11 is not coming back to this crate.
-#
-# Cargo drops `-C extra-filename` for any lib target whose crate-type list contains cdylib, so
-# that the shared object has a predictable name. That makes the *rlib* unhashed too, because
-# both crate types come out of one rustc invocation. The workspace release profile sets
-# `panic = "abort"` and a test harness needs `unwind`, so every library in a
-# `cargo test --workspace --release` is built twice, and those two units then wrote the same
-# `target/release/deps/libsnarkrs_wgpu.rlib`. Cargo says so ("output filename collision", cargo
-# issue 6313, "this may become a hard error") and the effect was not a warning: with
-# `snarkrs-wgpu` in `snarkrs`'s default features, `cargo build --workspace --release --tests`
-# failed 5 times out of 5 with `can't find crate for g16_cli` (now snarkrs).
-#
-# U13's browser entry point needs `cdylib` plus wasm-bindgen, js-sys and web-sys, none of
-# which belong in the native dependency tree. It gets its own thin wrapper crate, which is
-# where wasm-pack should have been pointed anyway. See TASKS.local.md.
+# rlib only: beside the release profile's `panic = "abort"` a cdylib here makes cargo write one
+# unhashed rlib from two units (cargo issue 6313). The browser cdylib is crates/web.
 crate-type = ["rlib"]
 
 [dependencies]
-# Zeroes the witness the browser prover retains between reps. Already in the tree through
-# ark-ff, which implements it for `Fr`; declared because this crate calls it.
+# Zeroes the host staging the witness passes through on its way to the device. Already in the
+# tree through ark-ff, which implements it for `Fr`; declared because this crate calls it.
 zeroize = "1.9"
 # The modulus and n0 for both fields come from here at run time, so there is no second copy
 # in shader source to drift. See src/gen/field.rs.
 snarkrs-gpu-layout.workspace = true
-# Only for `ProveError`, so the device layer already reports failures in the shape U11's
+# Only for `ProveError`, so the device layer already reports failures in the shape the
 # `Backend` impl has to return. Builds for wasm32 unmodified, checked with
 # `cargo build --target wasm32-unknown-unknown -p snarkrs-groth16`.
 snarkrs-groth16.workspace = true
@@ -101,7 +88,7 @@ wgpu = { version = "30.0.1", default-features = false, features = [
     "std",
     "fragile-send-sync-non-atomic-wasm",
 ] }
-# U13's `mod wasm`, all optional and all behind the `wasm` feature so that a plain
+# `mod wasm`'s, all optional and all behind the `wasm` feature so that a plain
 # `cargo build --target wasm32-unknown-unknown -p snarkrs-wgpu` (which the CI wasm check runs)
 # still compiles none of it.
 #
@@ -120,14 +107,14 @@ js-sys = { version = "0.3", optional = true }
 # `Crypto` only. wgpu already turns on the WorkerGlobalScope feature this build runs inside.
 web-sys = { version = "0.3", optional = true, features = ["Crypto"] }
 # A Rust panic in a Web Worker without this is `unreachable executed`, no message and no
-# stack. It cost more time during U13 than any other single thing.
+# stack. It cost more time while the browser prover was built than any other single thing.
 console_error_panic_hook = { version = "0.1", optional = true }
 
 [features]
 # The browser entry point. Off by default so a native build never pays for wasm-bindgen, and
 # so `cargo test --workspace` does not resolve four crates it cannot use. Turned on by
 # `crates/web`, which is the cdylib wasm-pack is pointed at; this crate stays `rlib` for
-# the reason `tests/manifest.rs` explains at length.
+# the reason on `[lib]`.
 wasm = [
     "dep:wasm-bindgen",
     "dep:wasm-bindgen-futures",
@@ -161,19 +148,17 @@ snarkrs-wgpu = { path = ".", features = ["fault-inject", "audit"] }
 # binary as its own process, so the per-process Mutex the timing tests used could never have
 # serialised them against each other. Test-only and never reaches wasm.
 libc = "0.2"
-# The NTT oracle. U6 checks the device transform against `snarkrs_ntt::CpuNtt` elementwise, and
+# The NTT oracle. tests/ntt.rs checks the device transform against `snarkrs_ntt::CpuNtt`
+# elementwise, and
 # that crate is deliberately not a runtime dependency: the production GPU path implements
 # `compute_h` directly and never goes through `CpuNtt`, because round-tripping every one
 # of the six transforms across the host boundary is the thing this backend exists to avoid.
 snarkrs-ntt.workspace = true
 num-bigint.workspace = true
 num-traits = "0.2"
-# `snarkrs-msm`'s CPU Pippenger is the oracle U10's G2 MSM is checked against, elementwise, on
-# every shape. A runtime dependency natively too, for B in G2 beside the device; never on
-# wasm.
-snarkrs-msm.workspace = true
-# snarkrs-groth16 (the stage 0 oracle and the artifact loader), snarkrs-formats and snarkrs-field are all in
-# [dependencies] now, and dev targets inherit those, so they are not repeated here.
+# snarkrs-groth16 (the stage 0 oracle and the artifact loader), snarkrs-formats, snarkrs-field,
+# and natively snarkrs-msm (the CPU Pippenger the G2 MSM is checked against) and pollster are
+# all in the dependency tables, and dev targets inherit those, so they are not repeated here.
 # gnark keys on the BLS12-381 prover (tests/bls12_381_gnark.rs): the dump and witness
 # readers, the zkey-to-gnark conversion (whose group FFT is the ceremony's) and a seeded RNG
 # for the proofs. No cycle: none of the three depends on this crate. The two path-only ones
@@ -182,12 +167,6 @@ snarkrs-gnark.workspace = true
 snarkrs-gnark-convert = { path = "../gnark-convert" }
 snarkrs-ceremony = { path = "../ceremony" }
 ark-std = { workspace = true, features = ["std"] }
-
-# `pollster::block_on` compiles clean for wasm32 and then hangs the tab, because its executor
-# is `thread::park` in a loop and the browser event loop never runs. It is confined to this
-# table so it can never reach a wasm build.
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-pollster = "1.0.1"
 
 # The limb-width sweep behind the field representation. Not a criterion bench:
 # it prints a table and validates every variant against num-bigint, so it owns its own main.
