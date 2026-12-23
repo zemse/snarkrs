@@ -19,11 +19,14 @@ include = ["src/**/*", "LICENSE-MIT", "LICENSE-APACHE"]
 zeroize = "1.9"
 snarkrs-field.workspace = true
 ark-ff.workspace = true
-ark-ec.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
 num-bigint.workspace = true
 rayon.workspace = true
+
+[dev-dependencies]
+# Only the tests name it.
+ark-ec.workspace = true
 
 # mmap is the native-only backing for `BinFile`. memmap2 0.9.11 does build for
 # wasm32-unknown-unknown, so this table is not working around a broken build; it keeps a

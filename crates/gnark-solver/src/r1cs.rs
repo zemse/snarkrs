@@ -144,10 +144,6 @@ impl<F: SolverField> GnarkR1csOf<F> {
         self.secret_names.len()
     }
 
-    pub fn nb_internal(&self) -> usize {
-        self.n_internal
-    }
-
     /// Every wire: public, then secret, then internal, as gnark numbers them.
     pub fn nb_wires(&self) -> usize {
         self.public_names.len() + self.secret_names.len() + self.n_internal
@@ -163,10 +159,6 @@ impl<F: SolverField> GnarkR1csOf<F> {
 
     pub fn nb_levels(&self) -> usize {
         self.level_ptr.len() - 1
-    }
-
-    pub fn nb_coefficients(&self) -> usize {
-        self.coefficients.len()
     }
 
     /// The public inputs' names in wire order; the first is gnark's `"1"`.

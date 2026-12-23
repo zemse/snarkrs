@@ -78,10 +78,6 @@ impl<F: SolverField> SolverOf<F> {
         self
     }
 
-    pub fn has_hint(&self, id: u32) -> bool {
-        self.hints.contains_key(&id)
-    }
-
     /// Solve `r1cs` for an assignment: `public` without the constant one wire, then
     /// `secret`, in wire order, as gnark's `witness.Vector()` holds them.
     pub fn solve(

@@ -33,12 +33,6 @@ pub fn r1cs_curve(path: &Path) -> Result<CurveId, ZkeyError> {
     modulus(&file, 1, CurveId::from_r_le)
 }
 
-/// A wtns's curve, from `n8, prime` at the head of section 1.
-pub fn wtns_curve(path: &Path) -> Result<CurveId, ZkeyError> {
-    let file = BinFile::open(path, crate::wtns::MAGIC, crate::wtns::VERSION)?;
-    modulus(&file, 1, CurveId::from_r_le)
-}
-
 /// The curve a `verification_key.json` or `proof.json` names, folded as
 /// `getCurveFromName` folds it. `None` when it names none, or one snarkrs does not have.
 pub fn json_curve(v: &serde_json::Value) -> Option<CurveId> {

@@ -179,7 +179,7 @@ impl<C: Curve> Header<C> {
     /// Refuse a key with `gamma_g2 == delta_g2`, which is what a key with no phase-2
     /// contribution looks like, before a verifier is exported from it. Reading such a header
     /// is fine: setup writes one and `zkey contribute` reads it.
-    pub fn check_blinded(&self) -> Result<(), ZkeyError> {
+    pub(crate) fn check_blinded(&self) -> Result<(), ZkeyError> {
         if self.gamma_g2 == self.delta_g2 {
             return Err(crate::unblinded_export_error());
         }
@@ -188,7 +188,7 @@ impl<C: Curve> Header<C> {
 
     /// Section 2's body as it is written: both primes, the three counts, the six points in
     /// the stored Montgomery form.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(Self::bytes());
         for prime in [C::ID.q_le(), C::ID.r_le()] {
             out.extend_from_slice(&(prime.len() as u32).to_le_bytes());

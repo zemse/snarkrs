@@ -316,7 +316,6 @@ fn probes_name_the_curve_of_every_file() {
     for (dir, id) in cases {
         assert_eq!(probe::zkey_curve(&dir.join("circuit.zkey")).unwrap(), id);
         assert_eq!(probe::r1cs_curve(&dir.join("circuit.r1cs")).unwrap(), id);
-        assert_eq!(probe::wtns_curve(&dir.join("circuit.wtns")).unwrap(), id);
         for f in ["vkey.json", "proof.json"] {
             assert_eq!(probe::json_curve(&json(&dir.join(f))), Some(id), "{f}");
         }
