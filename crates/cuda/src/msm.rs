@@ -49,9 +49,9 @@
 //! uninitialised memory, a fresh block or a reused one. The count histogram is cleared by
 //! `zero_u32` before `msm_count` accumulates onto it, and every bucket array is run through
 //! `msm_clear_g1`/`msm_clear_g2` before an accumulation writes into it (all of a
-//! constant-work plan's packed projective identity, `zz` alone otherwise). Every other buffer is written before it is read: `msm_scan` writes every cursor
-//! row, the scatter fills each window's entries up to where the accumulation stops reading,
-//! and every spill,
+//! constant-work plan's packed projective identity, `zz` alone otherwise). Every other
+//! buffer is written before it is read: `msm_scan` writes every cursor row, the scatter
+//! fills each window's entries up to where the accumulation stops reading, and every spill,
 //! fold, window-sum and ones slot a later kernel reads is stored first, or carries a
 //! `MSM_NO_ROW` tag that keeps its point from being used. `G16_CUDA_MSM_POISON=1` fills
 //! every scratch buffer with `0xa5` bytes instead of leaving it, which is how the device

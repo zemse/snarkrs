@@ -610,7 +610,8 @@ __constant__ u32 MSM_NO_ROW = 0xffffffffu;
 // A constant-work plan's buckets are packed projective points, whose identity is
 // (0 : 1 : 0), so every coordinate is written there.
 // THIS KERNEL IS MANDATORY HERE under constant work. A variable-work plan does not run it:
-// its merges start every row the accumulation did not write from the identity. On Metal it only matters for a reused buffer.
+// its merges start every row the accumulation did not write from the identity. On Metal
+// it only matters for a reused buffer.
 template <typename F>
 __device__ __forceinline__ void msm_clear_impl(Xyzz<F>* buckets, MsmParams p, u32 gid) {
     if (gid < p.n_windows * (p.n_buckets + p.dummy_rows)) {
