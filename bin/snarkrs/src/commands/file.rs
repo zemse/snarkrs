@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use snarkrs_ceremony::ptau as ptau_file;
-use snarkrs_field::CurveId;
+use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::probe;
 
 #[derive(Subcommand)]
@@ -52,7 +52,7 @@ fn run_file_info(file: &Path) -> Result<()> {
         )?;
         return Ok(());
     }
-    let file = ptau_file::Ptau::open_lenient(file)
+    let file = ptau_file::Ptau::<Bn254>::open_lenient(file)
         .with_context(|| format!("opening {}", file.display()))?;
     let info = file.info();
     println!("power          {}", info.power);

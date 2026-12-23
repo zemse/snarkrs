@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use snarkrs_ceremony::r1cs::R1cs;
 use snarkrs_ceremony::setup::{process_constraints, PointTerm};
-use snarkrs_field::{BigInteger, FftField, Field, Fr, One, PrimeField};
+use snarkrs_field::{BigInteger, Bn254, FftField, Field, Fr, One, PrimeField};
 use snarkrs_msm::glv;
 
 #[derive(Default, Clone, Copy)]
@@ -103,7 +103,7 @@ fn line(label: &str, ark: Cost, glv: Cost) {
 }
 
 fn setup(path: &Path) {
-    let r1cs = R1cs::open(path).expect("r1cs");
+    let r1cs = R1cs::<Bn254>::open(path).expect("r1cs");
     let h = r1cs.header();
     let domain = h.domain_size();
     let acc = process_constraints(&r1cs, domain).expect("constraints");
@@ -159,7 +159,7 @@ fn setup(path: &Path) {
     );
 }
 
-fn scalar(r1cs: &R1cs, t: &PointTerm) -> Fr {
+fn scalar(r1cs: &R1cs<Bn254>, t: &PointTerm) -> Fr {
     match t.coef_ptr() {
         Some(p) => r1cs.coef(p).expect("coef"),
         None => Fr::one(),

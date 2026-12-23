@@ -69,7 +69,7 @@ pub mod wtns_check;
 pub mod zkey;
 
 use ark_ec::short_weierstrass::{Affine, SWCurveConfig};
-use snarkrs_field::{Bn254, CurveId};
+use snarkrs_field::CurveId;
 use snarkrs_formats::binfile::{Cursor, G1_BYTES, G2_BYTES};
 use snarkrs_formats::ZkeyError;
 
@@ -399,13 +399,6 @@ impl Provenance {
     }
 }
 
-/// zkey section 2, the groth16 header, [`snarkrs_formats::zkey::Header`] on BN254.
-pub type Groth16Header = Groth16HeaderOf<Bn254>;
-
-/// zkey section 2, the groth16 header: [`snarkrs_formats::zkey::Header`], read, checked and
-/// written there, under the name this crate has always used.
-pub type Groth16HeaderOf<C> = snarkrs_formats::zkey::Header<C>;
-
 /// Reject a point that is not on the curve or lies outside the prime-order subgroup.
 ///
 /// Every `same_ratio` in both phases hands the pairing points that came off
@@ -487,10 +480,6 @@ pub fn floor_log2(n: u64) -> u32 {
         63 - n.leading_zeros()
     }
 }
-
-/// Re-exported so the ceremony's own error type can absorb a container failure without
-/// every module importing `snarkrs_formats` for the one name.
-pub type ContainerError = ZkeyError;
 
 #[cfg(test)]
 mod tests {

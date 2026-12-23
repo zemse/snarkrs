@@ -30,8 +30,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         lap = Instant::now();
     };
 
-    let ptau = Ptau::open(Path::new(&ptau_path))?;
-    let r1cs = R1cs::open(Path::new(&r1cs_path))?;
+    let ptau = Ptau::<Bn254>::open(Path::new(&ptau_path))?;
+    let r1cs = R1cs::<Bn254>::open(Path::new(&r1cs_path))?;
     let domain = r1cs.header().domain_size();
     stage("open");
     let acc = process_constraints(&r1cs, domain)?;

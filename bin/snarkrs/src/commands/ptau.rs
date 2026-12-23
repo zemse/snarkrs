@@ -499,7 +499,7 @@ fn prepare_phase2<C: CliCeremony>(ptau: &Path, out: &Path, backend: CeremonyKind
 fn ptau_convert<C: CliCeremony>(ptau: &Path, out: &Path, backend: CeremonyKind) -> Result<()> {
     let fft = C::group_fft(backend)?;
     let convert = || -> Result<()> {
-        let src = ptau_file::PtauOf::<C>::open(ptau)
+        let src = ptau_file::Ptau::<C>::open(ptau)
             .with_context(|| format!("opening {}", ptau.display()))?;
         Ok(ptau_export::ptau_convert(
             &src,
@@ -532,7 +532,7 @@ fn challenge_contribute<C: CliCeremony>(
 /// `powersoftau truncate` on `C`.
 fn truncate<C: CeremonyCurve>(ptau: &str, template: &str, powers: &[u32]) -> Result<Vec<PathBuf>> {
     let src =
-        ptau_file::PtauOf::<C>::open(Path::new(ptau)).with_context(|| format!("opening {ptau}"))?;
+        ptau_file::Ptau::<C>::open(Path::new(ptau)).with_context(|| format!("opening {ptau}"))?;
     match powers.is_empty() {
         true => ptau_export::ptau_truncate(&src, template, &mut CliLog),
         false => ptau_export::ptau_truncate_powers(&src, template, powers, &mut CliLog),
@@ -542,8 +542,8 @@ fn truncate<C: CeremonyCurve>(ptau: &str, template: &str, powers: &[u32]) -> Res
 
 /// `powersoftau export json` on `C`.
 fn export_ptau_json<C: CeremonyCurve>(ptau: &Path, out: &Path) -> Result<()> {
-    let src = ptau_file::PtauOf::<C>::open(ptau)
-        .with_context(|| format!("opening {}", ptau.display()))?;
+    let src =
+        ptau_file::Ptau::<C>::open(ptau).with_context(|| format!("opening {}", ptau.display()))?;
     publish::publish_with(out, |file| {
         ptau_export::ptau_export_json(&src, file, &mut std::io::stdout().lock()).map_err(Into::into)
     })

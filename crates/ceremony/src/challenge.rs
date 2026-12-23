@@ -47,7 +47,7 @@ use snarkrs_field::{Bn254, Field};
 use snarkrs_msm::KeyScale;
 
 use crate::phase1::{self, Phase1Report, PTAU_NEW_SECTIONS};
-use crate::ptau::{self, contribution_prefix_bytes, PtauContributionOf, PtauHeader, PtauOf};
+use crate::ptau::{self, contribution_prefix_bytes, Ptau, PtauContribution, PtauHeader};
 use crate::transcript::{
     self, g1_from_uncompressed, g2_from_uncompressed, get_g2_sp, ptau_pubkey_bytes, CeremonyRng,
     Digest, PtauPubKey, PtauPubKeys, Transcript, PERSONALIZATION_ALPHA, PERSONALIZATION_BETA,
@@ -119,7 +119,7 @@ fn export_challenge_inner<C: CeremonyCurve>(
     ptau: &Path,
     out: &Path,
 ) -> Result<ExportedChallenge, CeremonyError> {
-    let file = PtauOf::<C>::open(ptau)?;
+    let file = Ptau::<C>::open(ptau)?;
     let n = file.domain();
     let contributions = file.contributions()?;
     let (last_response_hash, declared) = match contributions.last() {
@@ -159,7 +159,7 @@ fn export_challenge_inner<C: CeremonyCurve>(
 
 /// One ptau section, LEM on disk, written and hashed uncompressed.
 fn export_section<C: CeremonyCurve, G: Group<C>>(
-    file: &PtauOf<C>,
+    file: &Ptau<C>,
     id: u32,
     n_points: usize,
     w: &mut impl Write,
@@ -398,7 +398,7 @@ fn import_response_inner<C: CeremonyCurve>(
     name: Option<&str>,
     import_points: bool,
 ) -> Result<Phase1Report, CeremonyError> {
-    let old = PtauOf::<C>::open(ptau_in)?;
+    let old = Ptau::<C>::open(ptau_in)?;
     let power = old.power();
     phase1::check_power(power)?;
     let n = 1usize << power;
@@ -488,7 +488,7 @@ fn import_response_inner<C: CeremonyCurve>(
         NO_HASH
     };
 
-    let record = PtauContributionOf::<C> {
+    let record = PtauContribution::<C> {
         tau_g1,
         tau_g2,
         alpha_g1,
@@ -520,7 +520,7 @@ fn import_response_inner<C: CeremonyCurve>(
 /// for the one `nextChallenge` a `-nopoints` predecessor forces [`import_response`] to
 /// rewrite.
 fn prior_records<C: CeremonyCurve>(
-    old: &PtauOf<C>,
+    old: &Ptau<C>,
 ) -> Result<(u32, Vec<u8>, Option<usize>), CeremonyError> {
     let prefix = contribution_prefix_bytes::<C>();
     let section = old.section(ptau::S_CONTRIBUTIONS)?;

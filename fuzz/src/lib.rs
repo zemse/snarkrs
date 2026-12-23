@@ -9,8 +9,8 @@ use std::sync::{Arc, OnceLock};
 
 use snarkrs_ceremony::bellman;
 use snarkrs_ceremony::phase1::{self, PtauVerifyOptions};
-use snarkrs_ceremony::ptau::PtauOf;
-use snarkrs_ceremony::r1cs::R1csOf;
+use snarkrs_ceremony::ptau::Ptau;
+use snarkrs_ceremony::r1cs::R1cs;
 use snarkrs_ceremony::transcript::CeremonyRng;
 use snarkrs_ceremony::KeySource;
 use snarkrs_ceremony::{BlsCeremony, CeremonyCurve, CpuKeyScale};
@@ -45,7 +45,7 @@ pub fn ptau(data: &[u8]) {
 }
 
 fn ptau_of<C: CeremonyCurve>(data: &[u8]) {
-    let Ok(ptau) = PtauOf::<C>::from_bytes(data.to_vec()) else {
+    let Ok(ptau) = Ptau::<C>::from_bytes(data.to_vec()) else {
         return;
     };
     let _ = ptau.header().is_truncated_ceremony();
@@ -119,7 +119,7 @@ pub fn r1cs(data: &[u8]) {
 }
 
 fn r1cs_of<C: CeremonyCurve>(data: &[u8]) {
-    let Ok(r1cs) = R1csOf::<C>::from_bytes(data.to_vec()) else {
+    let Ok(r1cs) = R1cs::<C>::from_bytes(data.to_vec()) else {
         return;
     };
     let header = *r1cs.header();

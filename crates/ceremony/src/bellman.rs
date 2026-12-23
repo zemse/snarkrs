@@ -47,19 +47,17 @@ use std::path::Path;
 use rayon::prelude::*;
 use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, FftField, Field};
 use snarkrs_formats::binfile;
+use snarkrs_formats::zkey::Header;
 use snarkrs_msm::KeyScale;
 
-use crate::contribute::{
-    accumulated_transcript, contribution_hash, MpcParamsOf, ZkeyContributionOf,
-};
+use crate::contribute::{accumulated_transcript, contribution_hash, MpcParams, ZkeyContribution};
 use crate::transcript::{
     create_delta_key, g1_from_uncompressed, g1_uncompressed_into, g2_from_uncompressed,
     g2_uncompressed_into, CeremonyRng, Digest,
 };
 use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC, S_MPC_PARAMS};
 use crate::{
-    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Groth16HeaderOf, Group,
-    KeySource, G1,
+    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, KeySource, G1,
 };
 
 /// Points per read or write while streaming a query. A buffering choice only: nothing
@@ -83,7 +81,7 @@ fn coset_root<C: CeremonyCurve>(power: u32) -> Result<C::ScalarField, CeremonyEr
         .group_gen())
 }
 
-fn log2_domain<C: CeremonyCurve>(header: &Groth16HeaderOf<C>) -> Result<u32, CeremonyError> {
+fn log2_domain<C: CeremonyCurve>(header: &Header<C>) -> Result<u32, CeremonyError> {
     let n = header.domain_size;
     if !n.is_power_of_two() {
         return Err(CeremonyError::malformed(
@@ -235,7 +233,7 @@ fn export_bellman_inner<C: CeremonyCurve>(zkey: &Path, out: &Path) -> Result<(),
 
 fn write_contribution<C: CeremonyCurve>(
     w: &mut impl Write,
-    c: &ZkeyContributionOf<C>,
+    c: &ZkeyContribution<C>,
 ) -> Result<(), CeremonyError> {
     w.write_all(&g1_u::<C>(&c.delta_after))?;
     w.write_all(&g1_u::<C>(&c.g1_s))?;
@@ -277,12 +275,12 @@ impl<R: Read> Reader<R> {
     #[allow(clippy::type_complexity)]
     fn contributions<C: CeremonyCurve>(
         &mut self,
-    ) -> Result<(Digest, Vec<ZkeyContributionOf<C>>), CeremonyError> {
+    ) -> Result<(Digest, Vec<ZkeyContribution<C>>), CeremonyError> {
         let cs_hash = self.digest()?;
         let n = self.u32()?;
         let mut out = Vec::with_capacity((n as usize).min(1024));
         for _ in 0..n {
-            out.push(ZkeyContributionOf {
+            out.push(ZkeyContribution {
                 delta_after: self.g1::<C>()?,
                 g1_s: self.g1::<C>()?,
                 g1_sx: self.g1::<C>()?,
@@ -352,7 +350,7 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
         arrays.push((n, r.bytes(n * sg)?));
     }
     let (cs_hash, prior) = r.contributions::<C>()?;
-    let mut mpc = MpcParamsOf::<C> {
+    let mut mpc = MpcParams::<C> {
         cs_hash,
         contributions: prior,
     };
@@ -363,7 +361,7 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
     let delta1 = C::secret_mul_g1(&delta1, delta.prv_key.expose());
     let delta2 = C::secret_mul_g2(&delta2, delta.prv_key.expose());
     let inv_delta = crate::secret::invert::<C>(delta.prv_key.expose())?;
-    let current = ZkeyContributionOf::<C> {
+    let current = ZkeyContribution::<C> {
         delta_after: delta1,
         g1_s: delta.g1_s,
         g1_sx: delta.g1_sx,
@@ -519,7 +517,7 @@ fn import_bellman_inner<C: CeremonyCurve>(
     for now in contributions.iter_mut().skip(old.contributions.len()) {
         now.params = params.clone();
     }
-    let new_mpc = MpcParamsOf::<C> {
+    let new_mpc = MpcParams::<C> {
         cs_hash,
         contributions,
     };

@@ -163,7 +163,7 @@ fn the_pinned_chain_reproduces_snarkjs_byte_for_byte() {
 
         // The header is the one field the command does not merely copy, and it is
         // deliberately lossy: `ceremonyPower` is re-derived from `power`.
-        let prepared = Ptau::open(&out).unwrap();
+        let prepared = Ptau::<Bn254>::open(&out).unwrap();
         assert!(prepared.is_prepared());
         assert_eq!(prepared.header().power, power);
         assert_eq!(prepared.header().ceremony_power, power);
@@ -192,7 +192,7 @@ fn local_13_prepare_reproduces_the_snarkjs_file_byte_for_byte() {
     let raw = dir.join("raw.ptau");
     let mine = dir.join("prepared.ptau");
 
-    let src = Ptau::open(&prepared).unwrap();
+    let src = Ptau::<Bn254>::open(&prepared).unwrap();
     assert!(src.is_prepared(), "local_13.ptau is the prepared oracle");
     assert_eq!(src.header().power, 13);
 
@@ -234,7 +234,7 @@ fn prepared_element_counts_match_the_shipped_files() {
         if path.extension().is_none_or(|e| e != "ptau") {
             continue;
         }
-        let Ok(file) = Ptau::open(&path) else {
+        let Ok(file) = Ptau::<Bn254>::open(&path) else {
             continue;
         };
         if !file.is_prepared() {

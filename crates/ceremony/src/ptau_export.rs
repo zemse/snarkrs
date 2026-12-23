@@ -57,7 +57,7 @@ use snarkrs_formats::binfile::r_inv_of;
 use snarkrs_formats::json_out::JsonWriter;
 
 use crate::ptau::{
-    contribution_prefix_bytes, expected_section_bytes_of, PtauOf, PTAU_MAGIC, S_ALPHA_TAU_G1,
+    contribution_prefix_bytes, expected_section_bytes_of, Ptau, PTAU_MAGIC, S_ALPHA_TAU_G1,
     S_BETA_G2, S_BETA_TAU_G1, S_CONTRIBUTIONS, S_HEADER, S_LAGRANGE_ALPHA_TAU_G1,
     S_LAGRANGE_BETA_TAU_G1, S_LAGRANGE_TAU_G1, S_LAGRANGE_TAU_G2, S_TAU_G1, S_TAU_G2,
 };
@@ -107,7 +107,7 @@ pub fn fr_to_string<C: CeremonyCurve>(b: &[u8; N8]) -> String {
 /// `snarkjs powersoftau export json <ptau> <json>`: write the JSON, and the progress lines
 /// snarkjs prints to stdout on `progress`.
 pub fn ptau_export_json<C: CeremonyCurve, W: Write, P: Write>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     out: W,
     progress: &mut P,
 ) -> Result<(), CeremonyError> {
@@ -192,7 +192,7 @@ pub fn ptau_export_json<C: CeremonyCurve, W: Write, P: Write>(
 /// Section 7 as `readContributions` returns it, in its key order
 /// (`powersoftau_utils.js:163-240`).
 fn write_contributions<C: CeremonyCurve, W: Write>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     w: &mut JsonWriter<W>,
     pop: &mut Pop1<C>,
 ) -> Result<(), CeremonyError> {
@@ -284,7 +284,7 @@ pub fn truncate_template(ptau_name: &str) -> String {
 /// of them as they were, where snarkjs keeps the ones it had finished. The renames that
 /// publish them are one after another: a crash between two still leaves a partial set.
 pub fn ptau_truncate<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     template: &str,
     log: &mut L,
 ) -> Result<Vec<PathBuf>, CeremonyError> {
@@ -299,7 +299,7 @@ pub fn ptau_truncate<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
 /// unprepared file is refused before anything is written, where snarkjs' `copySection`
 /// throws on the missing section 12 after leaving a partial `_01.ptau` behind.
 pub fn ptau_truncate_powers<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     template: &str,
     powers: &[u32],
     log: &mut L,
@@ -335,7 +335,7 @@ pub fn ptau_truncate_powers<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
 
 /// One `ptau_truncate` output at power `p`.
 fn truncate_one<C: CeremonyCurve>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     p: u32,
     path: &Path,
 ) -> Result<(), CeremonyError> {
@@ -372,7 +372,7 @@ fn truncate_one<C: CeremonyCurve>(
 /// `snarkjs powersoftau convert <old.ptau> <new.ptau>`: copy the file and append the
 /// `power+1` Lagrange block to section 12, with `fft` doing the transform.
 pub fn ptau_convert<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     new_ptau: &Path,
     fft: &C::GroupFft<'_>,
     log: &mut L,
@@ -387,7 +387,7 @@ pub fn ptau_convert<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
 }
 
 fn convert_into<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     new_ptau: &Path,
     fft: &C::GroupFft<'_>,
     log: &mut L,

@@ -6,35 +6,36 @@
 use std::path::Path;
 
 use snarkrs_formats::binfile::BinFile;
+use snarkrs_formats::zkey::Header;
 pub use snarkrs_formats::zkey::{
     check_protocol, MAGIC, MAX_VERSION, PROTOCOL_GROTH16, SECTIONS, S_A, S_B1, S_B2, S_C, S_COEFFS,
     S_H, S_HEADER, S_IC, S_MPC_PARAMS, S_PROTOCOL, VERSION,
 };
 
-use crate::contribute::MpcParamsOf;
+use crate::contribute::MpcParams;
 use crate::write::BinFileWriter;
-use crate::{CeremonyCurve, CeremonyError, Groth16HeaderOf};
+use crate::{CeremonyCurve, CeremonyError};
 
 /// A groth16 zkey on `C`, opened and checked as far as every command needs: the magic and
-/// version window, the protocol id, and the header ([`Groth16HeaderOf::read`]). The
+/// version window, the protocol id, and the header ([`Header::read`]). The
 /// contribution records are read only when asked for, since an export never needs them and
 /// a key whose section 10 is broken still exports.
 pub struct ZkeyFile<C: CeremonyCurve> {
     file: BinFile,
-    pub header: Groth16HeaderOf<C>,
+    pub header: Header<C>,
 }
 
 impl<C: CeremonyCurve> ZkeyFile<C> {
     pub fn open(path: &Path) -> Result<Self, CeremonyError> {
         let file = BinFile::open(path, MAGIC, MAX_VERSION)?;
         check_protocol(&file)?;
-        let header = Groth16HeaderOf::<C>::read(file.unique_section(S_HEADER)?)?;
+        let header = Header::<C>::read(file.unique_section(S_HEADER)?)?;
         Ok(Self { file, header })
     }
 
     /// Section 10, the contribution records.
-    pub fn mpc(&self) -> Result<MpcParamsOf<C>, CeremonyError> {
-        MpcParamsOf::<C>::read(self.file.unique_section(S_MPC_PARAMS)?)
+    pub fn mpc(&self) -> Result<MpcParams<C>, CeremonyError> {
+        MpcParams::<C>::read(self.file.unique_section(S_MPC_PARAMS)?)
     }
 
     /// A whole section, by id.
@@ -51,7 +52,7 @@ impl<C: CeremonyCurve> ZkeyFile<C> {
 /// the caller to add sections 3 to 10 and finish.
 pub fn create<C: CeremonyCurve>(
     path: &Path,
-    header: &Groth16HeaderOf<C>,
+    header: &Header<C>,
 ) -> Result<BinFileWriter, CeremonyError> {
     let mut w = BinFileWriter::create(path, MAGIC, VERSION, SECTIONS)?;
     w.start_section(S_PROTOCOL)?;

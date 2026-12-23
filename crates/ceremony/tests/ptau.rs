@@ -114,7 +114,7 @@ fn every_shipped_file_is_complete_and_prepared() {
     let files = present();
     assert!(!files.is_empty(), "no .ptau in {}", ptau_dir().display());
     for (want, path) in files {
-        let file = Ptau::open(&path).unwrap_or_else(|e| panic!("{}: {e}", want.name));
+        let file = Ptau::<Bn254>::open(&path).unwrap_or_else(|e| panic!("{}: {e}", want.name));
         let info = file.info();
         assert_eq!(info.power, want.power, "{}", want.name);
         assert_eq!(info.ceremony_power, want.ceremony_power, "{}", want.name);
@@ -170,7 +170,7 @@ fn section_table_matches_the_formulas() {
         resources::skip(format_args!("missing {}", path.display()));
         return;
     }
-    let file = Ptau::open(&path).expect("local_13 opens");
+    let file = Ptau::<Bn254>::open(&path).expect("local_13 opens");
     let n = 1u64 << 13;
     let want: &[(u32, u64)] = &[
         (1, 44),
@@ -217,7 +217,7 @@ fn point_sections_start_at_the_generator() {
         resources::skip(format_args!("missing {}", path.display()));
         return;
     }
-    let file = Ptau::open(&path).expect("local_13 opens");
+    let file = Ptau::<Bn254>::open(&path).expect("local_13 opens");
     assert_eq!(file.g1_points(2, 0, 1).unwrap()[0], G1Affine::generator());
     assert_eq!(file.g2_points(3, 0, 1).unwrap()[0], G2Affine::generator());
     // alphaTauG1[0] is alpha*G1 and betaTauG1[0] is beta*G1, so neither is the generator,
@@ -240,7 +240,7 @@ fn section_12_carries_one_block_more_than_the_rest() {
         resources::skip(format_args!("missing {}", path.display()));
         return;
     }
-    let file = Ptau::open(&path).expect("local_13 opens");
+    let file = Ptau::<Bn254>::open(&path).expect("local_13 opens");
     let block = file.lagrange_block_g1(12, 1 << 14).expect("power+1 block");
     assert_eq!(block.len(), 1 << 14);
     assert!(block.iter().all(|p| p.is_on_curve() && !p.is_zero()));
@@ -261,7 +261,7 @@ fn reads_past_a_section_are_refused() {
         resources::skip(format_args!("missing {}", path.display()));
         return;
     }
-    let file = Ptau::open(&path).expect("local_13 opens");
+    let file = Ptau::<Bn254>::open(&path).expect("local_13 opens");
     // Section 3 holds exactly 2^13 points.
     assert!(file.g2_points(3, 8191, 1).is_ok());
     assert!(file.g2_points(3, 8192, 1).is_err());
@@ -290,7 +290,7 @@ fn last_challenge_walks_the_whole_chain() {
             resources::skip(format_args!("missing {}", path.display()));
             continue;
         }
-        let file = Ptau::open(&path).expect("opens");
+        let file = Ptau::<Bn254>::open(&path).expect("opens");
         let got = file.last_challenge().expect("chain walks");
         assert_eq!(hex(&got), *want, "{name}");
     }
@@ -301,7 +301,7 @@ fn last_challenge_walks_the_whole_chain() {
 fn contribution_summaries_carry_names_and_kinds() {
     let path = ptau_dir().join("local_13.ptau");
     if path.is_file() {
-        let info = Ptau::open(&path).expect("opens").info();
+        let info = Ptau::<Bn254>::open(&path).expect("opens").info();
         assert_eq!(info.summaries.len(), 1);
         assert_eq!(info.summaries[0].index, 1);
         assert_eq!(info.summaries[0].name.as_deref(), Some("quick"));
@@ -316,7 +316,7 @@ fn contribution_summaries_carry_names_and_kinds() {
 
     let path = ptau_dir().join("ppot_0080_15.ptau");
     if path.is_file() {
-        let info = Ptau::open(&path).expect("opens").info();
+        let info = Ptau::<Bn254>::open(&path).expect("opens").info();
         assert_eq!(info.summaries.len(), 62);
         // The imported ppot responses carry no params at all, which is why `paramLength`
         // is zero for 58 of the 62.
@@ -351,10 +351,10 @@ fn a_truncated_download_is_reported_not_rejected() {
     std::fs::write(&short, &full[..cut]).expect("write prefix");
 
     assert!(
-        Ptau::open(&short).is_err(),
+        Ptau::<Bn254>::open(&short).is_err(),
         "a strict open must refuse a short file"
     );
-    let file = Ptau::open_lenient(&short).expect("a lenient open must describe it");
+    let file = Ptau::<Bn254>::open_lenient(&short).expect("a lenient open must describe it");
     let info = file.info();
 
     assert_eq!(info.power, 13);
@@ -442,7 +442,7 @@ fn recomputed_g2_sp_matches_the_stored_pubkey() {
             continue;
         }
         saw_truncated |= want.power != want.ceremony_power;
-        let file = Ptau::open(&path).unwrap_or_else(|e| panic!("{}: {e}", want.name));
+        let file = Ptau::<Bn254>::open(&path).unwrap_or_else(|e| panic!("{}: {e}", want.name));
         let contributions = file.contributions().expect("section 7 decodes");
         assert_eq!(contributions.len(), want.n_contributions, "{}", want.name);
         for (i, c) in contributions.iter().enumerate() {
@@ -479,7 +479,7 @@ fn a_header_power_outside_the_ceremony_range_is_refused() {
     // 12 bytes of preamble and 12 of section framing, then `n8` and `q`, puts `power` at
     // 60 and `ceremonyPower` at 64.
     assert_eq!(&bytes[60..68], [2, 0, 0, 0, 2, 0, 0, 0]);
-    Ptau::open(&good).expect("the unedited file still opens");
+    Ptau::<Bn254>::open(&good).expect("the unedited file still opens");
 
     // Both fields at both ends of the range, then the one ordering `truncate` can never
     // produce: it only ever lowers `power` (`powersoftau_truncate.js:46-58`).
@@ -488,7 +488,10 @@ fn a_header_power_outside_the_ceremony_range_is_refused() {
         edited[at..at + 4].copy_from_slice(&value.to_le_bytes());
         let path = dir.join(format!("bad_{at}_{value}.ptau"));
         std::fs::write(&path, &edited).unwrap();
-        for opened in [Ptau::open(&path), Ptau::open_lenient(&path)] {
+        for opened in [
+            Ptau::<Bn254>::open(&path),
+            Ptau::<Bn254>::open_lenient(&path),
+        ] {
             assert!(
                 matches!(opened, Err(CeremonyError::Malformed { section: 1, .. })),
                 "byte {at} set to {value} was accepted"

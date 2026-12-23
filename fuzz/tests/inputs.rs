@@ -63,9 +63,9 @@ fn seeds_reach_the_readers() {
     use snarkrs_field::bls12_381::Bls12_381;
     use snarkrs_field::Bn254;
 
-    let ptau = snarkrs_ceremony::ptau::PtauOf::<Bn254>::from_bytes(seed("ptau", "bn128_final"));
+    let ptau = snarkrs_ceremony::ptau::Ptau::<Bn254>::from_bytes(seed("ptau", "bn128_final"));
     assert!(ptau.expect("bn128 ptau").is_prepared());
-    let ptau = snarkrs_ceremony::ptau::PtauOf::<Bls12_381>::from_bytes(seed("ptau", "bls12381_2"));
+    let ptau = snarkrs_ceremony::ptau::Ptau::<Bls12_381>::from_bytes(seed("ptau", "bls12381_2"));
     assert_eq!(
         ptau.expect("bls12381 ptau").contributions().unwrap().len(),
         2
@@ -73,7 +73,7 @@ fn seeds_reach_the_readers() {
     snarkrs_formats::ProvingKeyOf::<Bn254>::from_bytes(seed("zkey", "tiny_mul_bn254")).unwrap();
     snarkrs_formats::ProvingKeyOf::<Bls12_381>::from_bytes(seed("zkey", "tiny_mul_bls12_381"))
         .unwrap();
-    let r1cs = snarkrs_ceremony::r1cs::R1csOf::<Bn254>::from_bytes(seed("r1cs", "tiny_mul_bn254"));
+    let r1cs = snarkrs_ceremony::r1cs::R1cs::<Bn254>::from_bytes(seed("r1cs", "tiny_mul_bn254"));
     assert_eq!(r1cs.unwrap().constraints().unwrap().len(), 2);
     let w = snarkrs_formats::wtns::WitnessOf::<Bls12_381>::from_bytes(seed(
         "wtns",

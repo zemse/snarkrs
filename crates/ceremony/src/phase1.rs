@@ -39,9 +39,10 @@ use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
 use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, Field, PrimeField, Zero};
 use snarkrs_formats::binfile;
+use snarkrs_formats::FormatError;
 use snarkrs_msm::KeyScale;
 
-use crate::ptau::{self, PtauContributionOf, PtauHeader, PtauOf};
+use crate::ptau::{self, Ptau, PtauContribution, PtauHeader};
 use crate::snarkjs_log::LogSink;
 use crate::spill::{self, Spill};
 use crate::transcript::{
@@ -52,8 +53,8 @@ use crate::transcript::{
 };
 use crate::write::BinFileWriter;
 use crate::{
-    CeremonyCurve, CeremonyError, ContainerError, ContributionKind, ContributionParams, Group,
-    KeySource, Provenance, G1, G2,
+    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, KeySource,
+    Provenance, G1, G2,
 };
 
 mod first_challenge;
@@ -391,7 +392,7 @@ impl<C: CeremonyCurve> Batched<C> for G2 {
 /// Read a job's points and, for a contributor's entropy, refuse them unless every one is
 /// safe to multiply by it ([`crate::secret::check`]).
 fn read_job<C: CeremonyCurve, G: Batched<C>>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     job: &Job,
 ) -> Result<Batch<C>, CeremonyError> {
     let raw = ptau.section_elements(job.id, G::SG, job.done, job.n)?;
@@ -496,7 +497,7 @@ struct Kept<C: CeremonyCurve> {
 /// Peak memory is two jobs' points plus one job's encoded copy, independent of `power`.
 /// Everything that thread touches is public: the scalars stay on this one.
 fn process_sections<C: CeremonyCurve>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     w: &mut BinFileWriter,
     plans: &[SectionPlan<C::ScalarField>; 5],
     response: &mut Transcript,
@@ -623,7 +624,7 @@ pub(crate) fn hash_section_u<C: CeremonyCurve, G: Group<C>>(
         lem[..n * G::SG]
             .par_chunks_exact(G::SG)
             .zip(u[..n * G::SG].par_chunks_exact_mut(G::SG))
-            .try_for_each(|(src, dst)| -> Result<(), ContainerError> {
+            .try_for_each(|(src, dst)| -> Result<(), FormatError> {
                 G::encode_uncompressed(&G::decode_lem(src)?, dst);
                 Ok(())
             })?;
@@ -659,7 +660,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
         params,
         mut rng,
     } = provenance;
-    let ptau = PtauOf::<C>::open(ptau_in)?;
+    let ptau = Ptau::<C>::open(ptau_in)?;
     let header = *ptau.header();
     // A truncated file's points are a prefix of the ones the chain hashed, so a
     // contribution on top of it could never reproduce the next challenge
@@ -786,7 +787,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     }
     let next_challenge = next.finalize();
 
-    let record = PtauContributionOf::<C> {
+    let record = PtauContribution::<C> {
         tau_g1,
         tau_g2,
         alpha_g1,
@@ -924,7 +925,7 @@ impl<C: CeremonyCurve> Predecessor<C> {
         }
     }
 
-    fn of(c: &PtauContributionOf<C>) -> Self {
+    fn of(c: &PtauContribution<C>) -> Self {
         Self {
             tau_g1: c.tau_g1,
             tau_g2: c.tau_g2,
@@ -968,7 +969,7 @@ fn outside<C: CeremonyCurve, G: Group<C>>(id: u32, at: usize) -> CeremonyError {
 /// they need nothing from the rest of the chain.
 fn beacon_rng<C: CeremonyCurve>(
     index: usize,
-    cur: &PtauContributionOf<C>,
+    cur: &PtauContribution<C>,
 ) -> Result<CeremonyRng, CeremonyError> {
     let named = |what: &str| format!("{what} in contribution #{index}");
     let exp = cur
@@ -996,7 +997,7 @@ fn beacon_rng<C: CeremonyCurve>(
 /// run here when it did not.
 fn verify_contribution<C: CeremonyCurve>(
     index: usize,
-    cur: &PtauContributionOf<C>,
+    cur: &PtauContribution<C>,
     prev: &Predecessor<C>,
     beacon: Option<Result<CeremonyRng, CeremonyError>>,
 ) -> Result<(), CeremonyError> {
@@ -1088,7 +1089,7 @@ struct PowersCheck<P: ark_ec::short_weierstrass::SWCurveConfig> {
 /// chunk's own points, so a fresh scalar ties the last point of one chunk to the first of
 /// the next; without it a file could restart the sequence at every chunk boundary.
 fn verify_powers<C: CeremonyCurve, G: Group<C>>(
-    file: &PtauOf<C>,
+    file: &Ptau<C>,
     id: u32,
     n_points: usize,
     singular_indexes: &[usize],
@@ -1167,7 +1168,7 @@ fn verify_powers<C: CeremonyCurve, G: Group<C>>(
 /// scalars and the same two sums.
 #[allow(clippy::too_many_arguments)]
 fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
-    file: &PtauOf<C>,
+    file: &Ptau<C>,
     tau_section: u32,
     lagrange_section: u32,
     power: u32,
@@ -1313,7 +1314,7 @@ const LAGRANGE_CHUNK: usize = 1 << 20;
 /// is the padded block's zero. `check` puts each chunk through [`check_points`] first,
 /// which a raw section [`verify_powers`] has already been through does not need.
 fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
-    file: &PtauOf<C>,
+    file: &Ptau<C>,
     id: u32,
     offset: usize,
     len: usize,
@@ -1358,7 +1359,7 @@ pub fn verify_options_of<C: CeremonyCurve>(
     options: &PtauVerifyOptions,
 ) -> Result<PtauVerifyReport, CeremonyError> {
     let spill = &options.spill;
-    let file = PtauOf::<C>::open(ptau)?;
+    let file = Ptau::<C>::open(ptau)?;
     let header = *file.header();
     let first_challenge = first_challenge_hash_of::<C>(header.ceremony_power);
     let contributions = file.contributions_from(&first_challenge)?;
@@ -1468,9 +1469,9 @@ const BEACONS_ONLY: &str = "every contribution to this file is a beacon, so its 
 /// (`powersoftau_verify.js:167-252`). Returns whether that hash was compared, which a
 /// truncated file skips.
 fn verify_sections<C: CeremonyCurve>(
-    file: &PtauOf<C>,
+    file: &Ptau<C>,
     header: PtauHeader,
-    cur: &PtauContributionOf<C>,
+    cur: &PtauContribution<C>,
     rng: &mut CeremonyRng,
 ) -> Result<bool, CeremonyError> {
     let n = 1usize << header.power;
@@ -1570,7 +1571,7 @@ fn verify_sections<C: CeremonyCurve>(
 /// The Lagrange sections of a prepared file, or nothing on one that is not. Returns
 /// whether the file is prepared (`powersoftau_verify.js:268-283`).
 fn verify_prepared<C: CeremonyCurve>(
-    file: &PtauOf<C>,
+    file: &Ptau<C>,
     power: u32,
     rng: &mut CeremonyRng,
     spill: &Spill,
@@ -1762,7 +1763,7 @@ mod tests {
             &crate::prepare::PrepareOptions::default(),
         )
         .unwrap();
-        let file = crate::ptau::Ptau::open(&prepared).unwrap();
+        let file = crate::ptau::Ptau::<Bn254>::open(&prepared).unwrap();
         for fail_at in [1, 2] {
             for powers in [true, false] {
                 let msm = FailMsm {

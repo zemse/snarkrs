@@ -32,9 +32,10 @@ use std::path::{Path, PathBuf};
 use snarkrs_ceremony::write::{
     fq_lem, fr_double_montgomery, fr_plain, g1_lem, g2_lem, BinFileWriter,
 };
-use snarkrs_ceremony::{Groth16Header, N8, SG1, SG2};
+use snarkrs_ceremony::{N8, SG1, SG2};
 use snarkrs_field::{AffineRepr, Bn254, CurveGroup, CurveId, Fq, Fr, G1Affine, G2Affine};
 use snarkrs_formats::binfile::{self, BinFile, Cursor};
+use snarkrs_formats::zkey::Header;
 
 const ZKEY_MAGIC: &[u8; 4] = b"zkey";
 const ZKEY_MAX_VERSION: u32 = 2;
@@ -527,10 +528,10 @@ fn the_encoders_reproduce_snarkjs_bytes_on_a_real_zkey() {
         }
 
         // Section 1 stores the protocol id as a plain u32, and section 2 is the one place
-        // `write_prime` and the point writers are driven by `Groth16Header::write`.
+        // `write_prime` and the point writers are driven by `Header::write`.
         let body = f.unique_section(2).unwrap();
-        let hdr = Groth16Header::read(body).unwrap();
-        assert_eq!(body.len(), Groth16Header::BYTES, "{name}: header size");
+        let hdr = Header::<Bn254>::read(body).unwrap();
+        assert_eq!(body.len(), Header::<Bn254>::BYTES, "{name}: header size");
         let out = tmp_dir(&format!("hdr-{name}"));
         let path = out.join("header.zkey");
         let mut w = BinFileWriter::create(&path, ZKEY_MAGIC, 1, 1).unwrap();

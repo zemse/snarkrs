@@ -68,7 +68,6 @@ use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::{AccelError, GroupFft};
 
-use crate::ptau::PtauOf;
 use crate::ptau::{
     Ptau, LAGRANGE_SECTIONS, PTAU_MAGIC, S_ALPHA_TAU_G1, S_BETA_TAU_G1, S_CONTRIBUTIONS, S_HEADER,
     S_LAGRANGE_ALPHA_TAU_G1, S_LAGRANGE_BETA_TAU_G1, S_LAGRANGE_TAU_G1, S_LAGRANGE_TAU_G2,
@@ -153,7 +152,11 @@ pub trait PrepareCurve: RawCurve<RF: GlvField> {
     ) -> Result<(), AccelError>;
     /// The section read and write, which [`Ptau`] and [`BinFileWriter`] also split per
     /// group. Carried here so [`process_section`] is one function rather than a pair.
-    fn read_points(src: &Ptau, id: u32, n: usize) -> Result<Vec<Affine<Self>>, CeremonyError>;
+    fn read_points(
+        src: &Ptau<Bn254>,
+        id: u32,
+        n: usize,
+    ) -> Result<Vec<Affine<Self>>, CeremonyError>;
     fn write_block(out: &mut BinFileWriter, block: &[Affine<Self>]) -> Result<(), CeremonyError>;
     /// Bytes of one point on disk.
     const SG: usize;
@@ -177,7 +180,7 @@ impl PrepareCurve for snarkrs_field::g1::Config {
     fn ifft_many(fft: &dyn GroupFft, blocks: &mut [&mut [Xyzz<RawFq>]]) -> Result<(), AccelError> {
         fft.ifft_g1_many(blocks)
     }
-    fn read_points(src: &Ptau, id: u32, n: usize) -> Result<Vec<G1Affine>, CeremonyError> {
+    fn read_points(src: &Ptau<Bn254>, id: u32, n: usize) -> Result<Vec<G1Affine>, CeremonyError> {
         src.g1_points(id, 0, n)
     }
     fn write_block(out: &mut BinFileWriter, block: &[G1Affine]) -> Result<(), CeremonyError> {
@@ -206,7 +209,7 @@ impl PrepareCurve for snarkrs_field::g2::Config {
     fn ifft_many(fft: &dyn GroupFft, blocks: &mut [&mut [Xyzz<RawFq2>]]) -> Result<(), AccelError> {
         fft.ifft_g2_many(blocks)
     }
-    fn read_points(src: &Ptau, id: u32, n: usize) -> Result<Vec<G2Affine>, CeremonyError> {
+    fn read_points(src: &Ptau<Bn254>, id: u32, n: usize) -> Result<Vec<G2Affine>, CeremonyError> {
         src.g2_points(id, 0, n)
     }
     fn write_block(out: &mut BinFileWriter, block: &[G2Affine]) -> Result<(), CeremonyError> {
@@ -948,7 +951,7 @@ fn prepare_phase2_inner<C: CeremonyCurve>(
     fft: &C::GroupFft<'_>,
     spill: &Spill,
 ) -> Result<(), CeremonyError> {
-    let src = PtauOf::<C>::open(ptau_in)?;
+    let src = Ptau::<C>::open(ptau_in)?;
     let power = src.header().power;
     // Section 12's last block is `2^(power+1)` points, and `lagrangeEvaluations` refuses
     // anything past `2^(TWO_ADICITY+1)`, so `power == 28` is the ceiling on BN254.
@@ -997,7 +1000,7 @@ fn prepare_phase2_inner<C: CeremonyCurve>(
 /// block wants, so the last input slot is the point at infinity
 /// (`powersoftau_preparephase2.js:78-81`).
 fn block_input<P: PrepareCurve>(
-    src: &Ptau,
+    src: &Ptau<Bn254>,
     from: u32,
     p: u32,
     power: u32,
@@ -1015,7 +1018,7 @@ fn block_input<P: PrepareCurve>(
 /// [`block_input`] decoded straight into [`Xyzz`] from the mapping, so the block is held once
 /// rather than as an affine copy beside the working one.
 fn block_work<P: PrepareCurve>(
-    src: &Ptau,
+    src: &Ptau<Bn254>,
     from: u32,
     p: u32,
     power: u32,
@@ -1075,7 +1078,7 @@ fn write_work<P: PrepareCurve>(
 /// 1.12 s of a 5.87 s wall. They are independent transforms, so a worker thread runs them
 /// while the device blocks proceed, and only the writes keep the ascending block order.
 pub(crate) fn process_section<P: PrepareCurve>(
-    src: &Ptau,
+    src: &Ptau<Bn254>,
     out: &mut BinFileWriter,
     from: u32,
     to: u32,
@@ -1167,7 +1170,7 @@ pub(crate) fn process_section<P: PrepareCurve>(
 /// RAM at once; a file whose sections would not fit `spill`'s limit that way goes a
 /// section after another as before.
 pub(crate) fn prepare_sections(
-    src: &Ptau,
+    src: &Ptau<Bn254>,
     out: &mut BinFileWriter,
     pairs: [(u32, u32); 4],
     fft: &dyn GroupFft,
@@ -1229,14 +1232,14 @@ trait Section: Sync {
 
 /// A section's blocks and each one's transform once it is done.
 struct Lane<'a, P: PrepareCurve> {
-    src: &'a Ptau,
+    src: &'a Ptau<Bn254>,
     from: u32,
     to: u32,
     done: Vec<std::sync::OnceLock<Vec<Affine<P>>>>,
 }
 
 impl<'a, P: PrepareCurve> Lane<'a, P> {
-    fn open(src: &'a Ptau, (from, to): (u32, u32)) -> Self {
+    fn open(src: &'a Ptau<Bn254>, (from, to): (u32, u32)) -> Self {
         let power = src.header().power;
         let top = if from == S_TAU_G1 { power + 1 } else { power };
         Lane {
@@ -1587,7 +1590,7 @@ impl<P: PrepareCurve> SpillGroup for BnSpill<'_, P> {
 /// time into a first scratch file, then each half's transform from there.
 #[allow(clippy::too_many_arguments)]
 fn spill_block<P: PrepareCurve>(
-    src: &Ptau,
+    src: &Ptau<Bn254>,
     out: &mut BinFileWriter,
     from: u32,
     p: u32,

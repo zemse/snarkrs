@@ -18,6 +18,7 @@ mod imp {
     use snarkrs_ceremony::setup::{
         compose_points_g1, compose_points_g2, process_constraints, LagrangeBlocks,
     };
+    use snarkrs_field::Bn254;
     use snarkrs_metal::MetalMsmBackend;
     use snarkrs_msm::{CpuMsm, MsmBackend};
 
@@ -29,8 +30,8 @@ mod imp {
         let reps: usize = args.next().map_or(Ok(3), |a| a.parse())?;
         let cpu = CpuMsm::new();
         let metal = MetalMsmBackend::new()?;
-        let ptau = Ptau::open(Path::new(&ptau_path))?;
-        let r1cs = R1cs::open(Path::new(&r1cs_path))?;
+        let ptau = Ptau::<Bn254>::open(Path::new(&ptau_path))?;
+        let r1cs = R1cs::<Bn254>::open(Path::new(&r1cs_path))?;
         let domain = r1cs.header().domain_size();
         let acc = process_constraints(&r1cs, domain)?;
         let bases = LagrangeBlocks::read(&ptau, domain)?;

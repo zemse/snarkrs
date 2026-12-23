@@ -27,8 +27,8 @@ use snarkrs_field::{Bn254, PrimeField, Zero};
 use snarkrs_formats::binfile::BinFile;
 use snarkrs_formats::wtns;
 
-use crate::r1cs::{R1csOf, S_CUSTOM_GATES_LIST, S_CUSTOM_GATES_USES};
-use crate::r1cs_export::{for_each_constraint, LinearCombinationOf};
+use crate::r1cs::{R1cs, S_CUSTOM_GATES_LIST, S_CUSTOM_GATES_USES};
+use crate::r1cs_export::{for_each_constraint, LinearCombination};
 use crate::snarkjs_log::SnarkjsLog;
 use crate::{CeremonyCurve, CeremonyError, N8};
 
@@ -53,7 +53,7 @@ pub fn wtns_check_of<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
 ) -> Result<bool, CeremonyError> {
     log.info("WITNESS CHECKING STARTED")?;
     log.info("> Reading r1cs file")?;
-    let r1cs = R1csOf::<C>::open(r1cs_path)?;
+    let r1cs = R1cs::<C>::open(r1cs_path)?;
     log.info("> Reading witness file")?;
     let wtns = BinFile::open(wtns_path, wtns::MAGIC, wtns::VERSION)?;
     let header = wtns::Header::read(&wtns)?;
@@ -107,7 +107,7 @@ pub fn wtns_check_of<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
                 )
             })
     };
-    let eval = |lc: &LinearCombinationOf<C::ScalarField>| -> Result<C::ScalarField, CeremonyError> {
+    let eval = |lc: &LinearCombination<C::ScalarField>| -> Result<C::ScalarField, CeremonyError> {
         let mut acc = C::ScalarField::zero();
         for (signal, coef) in lc {
             acc += value(*signal)? * coef;

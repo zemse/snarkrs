@@ -12,7 +12,7 @@ mod resources {
 
 use std::path::{Path, PathBuf};
 
-use snarkrs_ceremony::ptau::{response_bytes_before_pubkey, PtauOf};
+use snarkrs_ceremony::ptau::{response_bytes_before_pubkey, Ptau};
 use snarkrs_ceremony::transcript::{Transcript, PARTIAL_HASH_BYTES};
 use snarkrs_ceremony::CeremonyCurve;
 use snarkrs_field::bls12_381::Bls12_381;
@@ -54,7 +54,7 @@ fn digest(mut t: Transcript) -> [u8; 64] {
 fn the_derived_count_is_the_stored_one() {
     fn check<C: CeremonyCurve>(name: &str) {
         let Some(path) = ptau(name) else { return };
-        let file = PtauOf::<C>::open(&path).unwrap();
+        let file = Ptau::<C>::open(&path).unwrap();
         let power = file.header().ceremony_power;
         let absorbed = response_bytes_before_pubkey::<C>(power).unwrap();
         let records = file.contributions().unwrap();
@@ -132,7 +132,7 @@ fn a_count_the_power_does_not_explain_resumes_as_stored() {
 #[test]
 fn a_record_cut_to_32_bits_hashes_whole() {
     if let Some(path) = ptau("ppot_0080_15.ptau") {
-        let file = PtauOf::<Bn254>::open(&path).unwrap();
+        let file = Ptau::<Bn254>::open(&path).unwrap();
         let power = file.header().ceremony_power;
         assert_eq!(power, 28);
         let mut record = file.contributions().unwrap().swap_remove(0);
@@ -143,7 +143,7 @@ fn a_record_cut_to_32_bits_hashes_whole() {
         assert_eq!(record.response_hash_at(power).unwrap(), whole);
     }
     if let Some(path) = ptau("local_13.ptau") {
-        let file = PtauOf::<Bn254>::open(&path).unwrap();
+        let file = Ptau::<Bn254>::open(&path).unwrap();
         let power = file.header().ceremony_power;
         for c in file.contributions().unwrap() {
             assert_eq!(

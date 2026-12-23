@@ -918,7 +918,7 @@ impl snarkrs_msm::GroupFft for FailFft {
 #[test]
 fn convert_late_error_preserves_absent_and_existing_destinations() {
     let fixture = Fixture::new("publication-convert");
-    let ptau = snarkrs_ceremony::ptau::Ptau::open(&fixture.ptau).unwrap();
+    let ptau = snarkrs_ceremony::ptau::Ptau::<Bn254>::open(&fixture.ptau).unwrap();
     assert_preserved(&fixture.dir.join("converted.ptau"), |out| {
         snarkrs_ceremony::ptau_export::ptau_convert(&ptau, out, &FailFft, &mut Vec::new())
     });
@@ -1001,7 +1001,7 @@ fn unaccelerated_writers_replace_destinations_without_leftovers() {
         &setup::SetupOptions::default(),
     )
     .unwrap();
-    let ptau = snarkrs_ceremony::ptau::Ptau::open(&fixture.ptau).unwrap();
+    let ptau = snarkrs_ceremony::ptau::Ptau::<Bn254>::open(&fixture.ptau).unwrap();
     let template = out.join("truncated_").to_str().unwrap().to_owned();
     let mut names: Vec<String> = [
         "new.ptau",
@@ -1071,7 +1071,7 @@ fn truncate_late_error_publishes_no_power() {
     let fixture = Fixture::new("truncate-all-or-nothing");
     let out = fixture.dir.join("truncate");
     std::fs::create_dir_all(&out).unwrap();
-    let ptau = snarkrs_ceremony::ptau::Ptau::open(&fixture.ptau).unwrap();
+    let ptau = snarkrs_ceremony::ptau::Ptau::<Bn254>::open(&fixture.ptau).unwrap();
     let template = out.join("t_").to_str().unwrap().to_owned();
     let names: Vec<PathBuf> = (1..9).map(|p| out.join(format!("t_{p:02}.ptau"))).collect();
     for existing in [false, true] {
@@ -1116,7 +1116,7 @@ fn truncate_to_chosen_powers_writes_the_full_runs_files() {
     let (all, some) = (fixture.dir.join("all"), fixture.dir.join("some"));
     std::fs::create_dir_all(&all).unwrap();
     std::fs::create_dir_all(&some).unwrap();
-    let ptau = snarkrs_ceremony::ptau::Ptau::open(&fixture.ptau).unwrap();
+    let ptau = snarkrs_ceremony::ptau::Ptau::<Bn254>::open(&fixture.ptau).unwrap();
     let template = |dir: &Path| dir.join("t_").to_str().unwrap().to_owned();
     ptau_truncate(&ptau, &template(&all), &mut Vec::new()).unwrap();
     let written =
@@ -1141,7 +1141,7 @@ fn truncate_to_chosen_powers_writes_the_full_runs_files() {
         );
     }
     let unprepared =
-        snarkrs_ceremony::ptau::Ptau::open(&fixture.dir.join("contributed.ptau")).unwrap();
+        snarkrs_ceremony::ptau::Ptau::<Bn254>::open(&fixture.dir.join("contributed.ptau")).unwrap();
     let error =
         ptau_truncate_powers(&unprepared, &template(&fresh), &[3], &mut Vec::new()).unwrap_err();
     assert!(matches!(error, CeremonyError::NotPrepared), "{error}");

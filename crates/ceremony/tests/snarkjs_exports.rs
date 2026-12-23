@@ -31,6 +31,7 @@ use snarkrs_ceremony::snarkjs_log::Logplease;
 use snarkrs_ceremony::sym::Syms;
 use snarkrs_ceremony::wtns_check::wtns_check;
 use snarkrs_ceremony::{CeremonyError, CpuGroupFft};
+use snarkrs_field::Bn254;
 
 /// Small enough that snarkjs finishes each in a second or two.
 const VARIANTS: [&str; 2] = ["tiny_mul", "js_1x1_d8"];
@@ -205,7 +206,7 @@ fn r1cs_info_matches_snarkjs() {
         let path = dir.join("circuit.r1cs");
         let theirs = snarkjs_ok(&["r1cs".as_ref(), "info".as_ref(), path.as_os_str()]);
         let mut log = Logplease::new(Vec::new());
-        r1cs_info(&R1cs::open(&path).unwrap(), &mut log).unwrap();
+        r1cs_info(&R1cs::<Bn254>::open(&path).unwrap(), &mut log).unwrap();
         assert_same(&format!("{} r1cs info", path.display()), &log.out, &theirs);
     }
 }
@@ -235,7 +236,7 @@ fn r1cs_export_json_matches_snarkjs() {
             theirs.as_os_str(),
         ]);
         let mut ours = Vec::new();
-        r1cs_export_json(&R1cs::open(&path).unwrap(), &mut ours).unwrap();
+        r1cs_export_json(&R1cs::<Bn254>::open(&path).unwrap(), &mut ours).unwrap();
         assert_same(
             &format!("{} r1cs export json", path.display()),
             &ours,
@@ -274,7 +275,7 @@ fn r1cs_print_matches_snarkjs() {
         ]);
         let mut log = Logplease::new(Vec::new());
         r1cs_print(
-            &R1cs::open(&r1cs).unwrap(),
+            &R1cs::<Bn254>::open(&r1cs).unwrap(),
             &Syms::load(&sym).unwrap(),
             &mut log,
         )
@@ -463,7 +464,12 @@ fn ptau_export_json_matches_snarkjs() {
             theirs.as_os_str(),
         ]);
         let (mut ours, mut progress) = (Vec::new(), Vec::new());
-        ptau_export_json(&Ptau::open(&ptau).unwrap(), &mut ours, &mut progress).unwrap();
+        ptau_export_json(
+            &Ptau::<Bn254>::open(&ptau).unwrap(),
+            &mut ours,
+            &mut progress,
+        )
+        .unwrap();
         let what = format!("{} ptau export json", ptau.display());
         assert_same(&what, &ours, &std::fs::read(&theirs).unwrap());
         assert_same(&format!("{what} progress"), &progress, &printed);
@@ -500,8 +506,9 @@ fn ptau_truncate_matches_snarkjs() {
         let template = ours_dir.join(format!("{stem}.ptau"));
         let template = truncate_template(template.to_str().unwrap());
         let mut log = Vec::new();
-        let written = ptau_truncate(&Ptau::open(src).unwrap(), &template, &mut log).unwrap();
-        let power = Ptau::open(src).unwrap().power();
+        let written =
+            ptau_truncate(&Ptau::<Bn254>::open(src).unwrap(), &template, &mut log).unwrap();
+        let power = Ptau::<Bn254>::open(src).unwrap().power();
         assert_eq!(written.len(), power as usize - 1);
         for (p, ours) in (1..power).zip(&written) {
             let name = format!("{stem}_{p:02}.ptau");
@@ -540,7 +547,13 @@ fn ptau_convert_matches_snarkjs() {
             theirs.as_os_str(),
         ]);
         let mut log = Vec::new();
-        ptau_convert(&Ptau::open(&src).unwrap(), &ours, &CpuGroupFft, &mut log).unwrap();
+        ptau_convert(
+            &Ptau::<Bn254>::open(&src).unwrap(),
+            &ours,
+            &CpuGroupFft,
+            &mut log,
+        )
+        .unwrap();
         assert_same(
             &format!("{} convert", src.display()),
             &std::fs::read(&ours).unwrap(),

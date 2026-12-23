@@ -28,7 +28,7 @@ use crate::{mismatch, ConvertCurve, ConvertError, RowMap};
 use rayon::prelude::*;
 use snarkrs_ceremony::write::{fr_double_montgomery_into, r_value_of, BinFileWriter};
 use snarkrs_ceremony::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
-use snarkrs_ceremony::Groth16HeaderOf;
+use snarkrs_formats::zkey::Header;
 use snarkrs_gnark::{GnarkProvingKey, GnarkProvingKeyOf, GnarkVerifyingKey, GnarkVerifyingKeyOf};
 use snarkrs_gnark_solver::{GnarkR1cs, GnarkR1csOf, Term};
 use snarkrs_msm::GroupFft;
@@ -109,7 +109,7 @@ pub fn write_zkey_unstaged_of<C: ConvertCurve>(
     // Before the file exists: they are the steps that can fail on arithmetic grounds.
     let rows = RowMap::new::<C>(report.domain_size)?;
     let h = C::zkey_h_from_gnark_z(&pk.z, fft)?;
-    let header = Groth16HeaderOf::<C> {
+    let header = Header::<C> {
         n_vars: report.n_vars as u32,
         n_public: report.n_public as u32,
         domain_size: report.domain_size as u32,

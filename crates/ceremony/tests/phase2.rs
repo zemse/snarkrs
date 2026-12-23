@@ -34,9 +34,10 @@ use snarkrs_ceremony::contribute::{self, Check, MpcParams};
 use snarkrs_ceremony::vkey;
 use snarkrs_ceremony::write::g2_lem;
 use snarkrs_ceremony::KeySource;
-use snarkrs_ceremony::{CeremonyError, CpuKeyScale, Groth16Header};
+use snarkrs_ceremony::{CeremonyError, CpuKeyScale};
 use snarkrs_field::Bn254;
 use snarkrs_field::G2Affine;
+use snarkrs_formats::zkey::Header;
 use snarkrs_msm::CpuMsm;
 
 fn artifacts() -> Vec<(String, PathBuf)> {
@@ -388,9 +389,9 @@ fn a_contribution_is_pinned_by_the_beacon_that_follows_it() {
             // The record count is the cheapest thing to get wrong while every byte still
             // matches, because a beacon rewrites the whole section either way.
             let file = snarkrs_formats::binfile::BinFile::open(&ours, b"zkey", 2).unwrap();
-            let mpc = MpcParams::read(file.unique_section(10).unwrap()).unwrap();
+            let mpc = MpcParams::<Bn254>::read(file.unique_section(10).unwrap()).unwrap();
             let before = snarkrs_formats::binfile::BinFile::open(input, b"zkey", 2).unwrap();
-            let n_before = MpcParams::read(before.unique_section(10).unwrap())
+            let n_before = MpcParams::<Bn254>::read(before.unique_section(10).unwrap())
                 .unwrap()
                 .contributions
                 .len();
@@ -525,7 +526,7 @@ fn both_verifiers_accept_every_chain_and_reject_a_tampered_one() {
         )
         .unwrap_or_else(|e| panic!("{chain}: our verify rejected the chain: {e}"));
         assert_eq!(report.contribution_hashes.len(), 2, "{chain}");
-        let init_header = Groth16Header::read(
+        let init_header = Header::<Bn254>::read(
             snarkrs_formats::binfile::BinFile::open(&init, b"zkey", 2)
                 .unwrap()
                 .unique_section(2)
@@ -609,7 +610,7 @@ fn a_checked_in_contribution_hashes_to_what_snarkjs_printed() {
         return;
     }
     let file = snarkrs_formats::binfile::BinFile::open(&zkey, b"zkey", 2).unwrap();
-    let mpc = MpcParams::read(file.unique_section(10).unwrap()).unwrap();
+    let mpc = MpcParams::<Bn254>::read(file.unique_section(10).unwrap()).unwrap();
     assert_eq!(mpc.contributions.len(), 1);
     assert_eq!(
         hex(&contribute::contribution_hash(&mpc.contributions[0])),
@@ -633,7 +634,7 @@ fn a_header_whose_counts_cannot_be_computed_with_is_refused() {
     }
     let file = snarkrs_formats::binfile::BinFile::open(&zkey, b"zkey", 2).unwrap();
     let body = file.unique_section(2).unwrap().to_vec();
-    Groth16Header::read(&body).expect("the unedited header still parses");
+    Header::<Bn254>::read(&body).expect("the unedited header still parses");
     // Two primes of `u32 n8` and 32 bytes come first, so `nVars` is at 72, `nPublic` at 76
     // and `domainSize` at 80.
     for (at, value) in [(72usize, 0u32), (76, u32::MAX), (80, 0), (80, 3)] {
@@ -641,7 +642,7 @@ fn a_header_whose_counts_cannot_be_computed_with_is_refused() {
         edited[at..at + 4].copy_from_slice(&value.to_le_bytes());
         assert!(
             matches!(
-                Groth16Header::read(&edited),
+                Header::<Bn254>::read(&edited),
                 Err(snarkrs_formats::ZkeyError::Malformed { section: 2, .. })
             ),
             "byte {at} set to {value} was accepted"
@@ -716,7 +717,7 @@ fn a_header_point_off_the_curve_or_off_the_subgroup_is_refused() {
     );
     assert!(
         matches!(
-            Groth16Header::read(&edited),
+            Header::<Bn254>::read(&edited),
             Err(snarkrs_formats::ZkeyError::Malformed { section: 2, .. })
         ),
         "an off-curve alpha_1 was accepted"
@@ -728,7 +729,7 @@ fn a_header_point_off_the_curve_or_off_the_subgroup_is_refused() {
     edited[340..340 + 128].copy_from_slice(&g2_lem::<Bn254>(&off_subgroup_g2()));
     assert!(
         matches!(
-            Groth16Header::read(&edited),
+            Header::<Bn254>::read(&edited),
             Err(snarkrs_formats::ZkeyError::Malformed { section: 2, .. })
         ),
         "an off-subgroup gamma_2 was accepted"
@@ -1362,7 +1363,7 @@ fn the_r1cs_form_rejects_what_the_init_form_rejects() {
 
         // The same shape and one coefficient different. Section 4 differs too, and
         // `csHash` is the one snarkjs checks first.
-        let parsed = snarkrs_ceremony::r1cs::R1cs::open(&r1cs).unwrap();
+        let parsed = snarkrs_ceremony::r1cs::R1cs::<Bn254>::open(&r1cs).unwrap();
         let term = parsed.constraints().unwrap()[0].a[0];
         let constraints = parsed
             .file()

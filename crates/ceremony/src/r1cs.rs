@@ -5,7 +5,7 @@
 //! the whole of section 2 (`zkey_new.js:47`, `:136`) and never opens section 3, the
 //! wire-to-label map. Sections 4 and 5 carry circom's PLONK custom gates; `zkey_new.js`
 //! does not look at `useCustomGates` at all, so `groth16 setup` ignores them, as snarkjs
-//! does, and says so on stderr ([`R1csOf::uses_custom_gates`]): a key set up from such a
+//! does, and says so on stderr ([`R1cs::uses_custom_gates`]): a key set up from such a
 //! file leaves every relation a custom gate holds unconstrained.
 //!
 //! Two traps in the header. `nOutputs` comes **before** `nPubInputs`, and swapping them is
@@ -29,7 +29,6 @@
 use std::marker::PhantomData;
 use std::path::Path;
 
-use snarkrs_field::Bn254;
 use snarkrs_formats::binfile::{expect_records, fr_normal_of, BinFile, Cursor};
 
 use crate::{CeremonyCurve, CeremonyError};
@@ -149,16 +148,13 @@ impl MatrixNnz {
 /// Section 2 is deliberately not decoded into `Fr` up front. It is a bare concatenation of
 /// `nConstraints` records with no count prefix and no index, so the parse is one forward
 /// walk either way, and setup wants the raw coefficient bytes rather than field elements.
-pub struct R1csOf<C: CeremonyCurve> {
+pub struct R1cs<C: CeremonyCurve> {
     file: BinFile,
     header: R1csHeader,
     curve: PhantomData<C>,
 }
 
-/// [`R1csOf`] on BN254.
-pub type R1cs = R1csOf<Bn254>;
-
-impl<C: CeremonyCurve> R1csOf<C> {
+impl<C: CeremonyCurve> R1cs<C> {
     /// Map the file, check the magic, the version and the prime, and parse section 1.
     pub fn open(path: &Path) -> Result<Self, CeremonyError> {
         Self::parse(BinFile::open(path, R1CS_MAGIC, R1CS_MAX_VERSION)?)
@@ -432,7 +428,7 @@ pub struct SignalIndex {
 }
 
 impl SignalIndex {
-    pub fn build<C: CeremonyCurve>(r1cs: &R1csOf<C>) -> Result<Self, CeremonyError> {
+    pub fn build<C: CeremonyCurve>(r1cs: &R1cs<C>) -> Result<Self, CeremonyError> {
         let n_vars = r1cs.header.n_vars as usize;
         let section = r1cs.constraint_bytes()?.len();
         if section / TERM_BYTES > u32::MAX as usize {

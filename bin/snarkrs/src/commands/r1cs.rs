@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use snarkrs_ceremony::{r1cs::R1csOf, r1cs_export, sym::Syms, CeremonyCurve};
+use snarkrs_ceremony::{r1cs::R1cs, r1cs_export, sym::Syms, CeremonyCurve};
 use snarkrs_cli::{cli, log, publish};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
@@ -63,9 +63,8 @@ pub(crate) fn run(cmd: R1csCmd) -> Result<u8> {
 
 /// The r1cs commands on a circuit over `C`'s scalar field.
 fn run_r1cs_of<C: CeremonyCurve>(cmd: R1csCmd) -> Result<u8> {
-    let open = |path: &Path| {
-        R1csOf::<C>::open(path).with_context(|| format!("opening {}", path.display()))
-    };
+    let open =
+        |path: &Path| R1cs::<C>::open(path).with_context(|| format!("opening {}", path.display()));
     match cmd {
         R1csCmd::Info { r1cs } => r1cs_export::r1cs_info(&open(&r1cs)?, &mut CliLog)?,
         R1csCmd::Print { r1cs, sym } => {

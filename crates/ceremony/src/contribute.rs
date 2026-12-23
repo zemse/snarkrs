@@ -24,12 +24,12 @@ use std::time::{Duration, Instant};
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use rayon::prelude::*;
-use snarkrs_field::{AffineRepr, Bn254, CurveGroup, DomainOf, Field, PrimeField, Zero};
+use snarkrs_field::{AffineRepr, CurveGroup, DomainOf, Field, PrimeField, Zero};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::KeyScale;
 
 use crate::phase1::{check_beacon, BEACON_ITERATIONS_MAX, BEACON_VERIFY_EXP_MAX};
-use crate::ptau::PtauOf;
+use crate::ptau::Ptau;
 use crate::setup::{laps, Combined, CustomGates, Prepared, SetupSink};
 use crate::snarkjs_log::LogSink;
 use crate::spill::{self, RamPolicy, Spill};
@@ -39,11 +39,13 @@ use crate::transcript::{
 use crate::write::{g1_lem_into, g2_lem_into, BinFileWriter};
 use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
 use crate::{
-    CeremonyCurve, CeremonyError, ContainerError, ContributionKind, ContributionParams,
-    Groth16HeaderOf, Group, KeySource, Provenance, G1, G2,
+    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, KeySource,
+    Provenance, G1, G2,
 };
 
 use snarkrs_formats::binfile::{self, BinFile, Cursor};
+use snarkrs_formats::zkey::Header;
+use snarkrs_formats::FormatError;
 
 /// Points per pass over a rescaled section. snarkjs' `MAX_CHUNK_SIZE` is 2^16
 /// (`mpc_applykey.js:30`); the chunking changes no byte, and a larger one gives the pool
@@ -89,19 +91,12 @@ fn h_check_chunk<F: PrimeField>(limit: Option<u64>, domain_size: usize) -> (usiz
     (chunk, Some(slab))
 }
 
-/// [`ZkeyContributionOf`] on BN254.
-pub type ZkeyContribution = ZkeyContributionOf<Bn254>;
-/// [`MpcParamsOf`] on BN254.
-pub type MpcParams = MpcParamsOf<Bn254>;
-/// [`ContributionReportOf`] on BN254.
-pub type ContributionReport = ContributionReportOf<Bn254>;
-
 /// One record of zkey section 10.
 ///
 /// `g2_sp` is not stored: verification recomputes it as `hashToG2(transcript)`
 /// (`zkey_verify_frominit.js:61`), and that recomputation is what binds the published key
 /// to the transcript rather than to the contributor's word.
-pub struct ZkeyContributionOf<C: CeremonyCurve> {
+pub struct ZkeyContribution<C: CeremonyCurve> {
     pub delta_after: C::G1Affine,
     pub g1_s: C::G1Affine,
     pub g1_sx: C::G1Affine,
@@ -112,7 +107,7 @@ pub struct ZkeyContributionOf<C: CeremonyCurve> {
 }
 
 // By hand rather than derived: a derive would bound `C` itself, which is a marker type.
-impl<C: CeremonyCurve> Clone for ZkeyContributionOf<C> {
+impl<C: CeremonyCurve> Clone for ZkeyContribution<C> {
     fn clone(&self) -> Self {
         Self {
             delta_after: self.delta_after,
@@ -126,7 +121,7 @@ impl<C: CeremonyCurve> Clone for ZkeyContributionOf<C> {
     }
 }
 
-impl<C: CeremonyCurve> std::fmt::Debug for ZkeyContributionOf<C> {
+impl<C: CeremonyCurve> std::fmt::Debug for ZkeyContribution<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZkeyContribution")
             .field("delta_after", &self.delta_after)
@@ -144,12 +139,12 @@ impl<C: CeremonyCurve> std::fmt::Debug for ZkeyContributionOf<C> {
 ///
 /// A freshly generated zkey has exactly 68 bytes here: the 64-byte `csHash` then a u32
 /// zero (`zkey_new.js:168-171`).
-pub struct MpcParamsOf<C: CeremonyCurve> {
+pub struct MpcParams<C: CeremonyCurve> {
     pub cs_hash: Digest,
-    pub contributions: Vec<ZkeyContributionOf<C>>,
+    pub contributions: Vec<ZkeyContribution<C>>,
 }
 
-impl<C: CeremonyCurve> Clone for MpcParamsOf<C> {
+impl<C: CeremonyCurve> Clone for MpcParams<C> {
     fn clone(&self) -> Self {
         Self {
             cs_hash: self.cs_hash,
@@ -158,7 +153,7 @@ impl<C: CeremonyCurve> Clone for MpcParamsOf<C> {
     }
 }
 
-impl<C: CeremonyCurve> std::fmt::Debug for MpcParamsOf<C> {
+impl<C: CeremonyCurve> std::fmt::Debug for MpcParams<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MpcParams")
             .field("cs_hash", &self.cs_hash)
@@ -167,7 +162,7 @@ impl<C: CeremonyCurve> std::fmt::Debug for MpcParamsOf<C> {
     }
 }
 
-impl<C: CeremonyCurve> MpcParamsOf<C> {
+impl<C: CeremonyCurve> MpcParams<C> {
     pub fn read(section: &[u8]) -> Result<Self, CeremonyError> {
         let mut cur = Cursor::new(section, S_MPC_PARAMS);
         let mut cs_hash = [0u8; 64];
@@ -195,7 +190,7 @@ impl<C: CeremonyCurve> MpcParamsOf<C> {
             let kind = ContributionKind::from_u32(cur.u32()?)?;
             let param_len = cur.u32()? as usize;
             let params = ContributionParams::decode(cur.take(param_len)?)?;
-            contributions.push(ZkeyContributionOf {
+            contributions.push(ZkeyContribution {
                 delta_after,
                 g1_s,
                 g1_sx,
@@ -239,7 +234,7 @@ impl<C: CeremonyCurve> MpcParamsOf<C> {
 /// `hashPubKey` (`zkey_utils.js:558-564`): `delta_after`, `g1_s` and `g1_sx` uncompressed
 /// G1, then `g2_spx` uncompressed G2, then the raw 64-byte transcript. 320 bytes, and the
 /// unit the accumulated transcript is built from.
-pub fn hash_pubkey<C: CeremonyCurve>(t: &mut Transcript, c: &ZkeyContributionOf<C>) {
+pub fn hash_pubkey<C: CeremonyCurve>(t: &mut Transcript, c: &ZkeyContribution<C>) {
     t.update_g1::<C>(&c.delta_after);
     t.update_g1::<C>(&c.g1_s);
     t.update_g1::<C>(&c.g1_sx);
@@ -249,7 +244,7 @@ pub fn hash_pubkey<C: CeremonyCurve>(t: &mut Transcript, c: &ZkeyContributionOf<
 
 /// This contribution's own hash, `blake2b512(hashPubKey(c))`, the value snarkjs prints for
 /// a contributor to publish (`zkey_contribute.js:99-102`).
-pub fn contribution_hash<C: CeremonyCurve>(c: &ZkeyContributionOf<C>) -> Digest {
+pub fn contribution_hash<C: CeremonyCurve>(c: &ZkeyContribution<C>) -> Digest {
     let mut t = Transcript::new();
     hash_pubkey(&mut t, c);
     t.finalize()
@@ -257,7 +252,7 @@ pub fn contribution_hash<C: CeremonyCurve>(c: &ZkeyContributionOf<C>) -> Digest 
 
 /// The transcript a new contribution starts from: `csHash`, then every prior
 /// contribution's pubkey block (320 bytes on BN254, 480 on BLS12-381), in file order.
-pub fn accumulated_transcript<C: CeremonyCurve>(params: &MpcParamsOf<C>) -> Transcript {
+pub fn accumulated_transcript<C: CeremonyCurve>(params: &MpcParams<C>) -> Transcript {
     let mut t = Transcript::new();
     t.update(&params.cs_hash);
     for c in &params.contributions {
@@ -267,7 +262,7 @@ pub fn accumulated_transcript<C: CeremonyCurve>(params: &MpcParamsOf<C>) -> Tran
 }
 
 /// What a contribution produced, for the CLI to print.
-pub struct ContributionReportOf<C: CeremonyCurve> {
+pub struct ContributionReport<C: CeremonyCurve> {
     pub index: usize,
     pub kind: ContributionKind,
     /// `blake2b512(hashPubKey(c))` for the contribution just made.
@@ -275,7 +270,7 @@ pub struct ContributionReportOf<C: CeremonyCurve> {
     pub delta_after: C::G1Affine,
 }
 
-impl<C: CeremonyCurve> Clone for ContributionReportOf<C> {
+impl<C: CeremonyCurve> Clone for ContributionReport<C> {
     fn clone(&self) -> Self {
         Self {
             index: self.index,
@@ -286,7 +281,7 @@ impl<C: CeremonyCurve> Clone for ContributionReportOf<C> {
     }
 }
 
-impl<C: CeremonyCurve> std::fmt::Debug for ContributionReportOf<C> {
+impl<C: CeremonyCurve> std::fmt::Debug for ContributionReport<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContributionReport")
             .field("index", &self.index)
@@ -315,7 +310,7 @@ pub fn contribute_source_of<C: CeremonyCurve>(
     name: Option<&str>,
     source: KeySource<'_>,
     key: &dyn KeyScale<C>,
-) -> Result<ContributionReportOf<C>, CeremonyError> {
+) -> Result<ContributionReport<C>, CeremonyError> {
     let provenance = source.open(name)?;
     apply::<C>(zkey_in, zkey_out, provenance, key)
 }
@@ -328,7 +323,7 @@ pub fn contribute_with_of<C: CeremonyCurve>(
     name: Option<&str>,
     rng: CeremonyRng,
     key: &dyn KeyScale<C>,
-) -> Result<ContributionReportOf<C>, CeremonyError> {
+) -> Result<ContributionReport<C>, CeremonyError> {
     contribute_source_of::<C>(zkey_in, zkey_out, name, KeySource::Rng(rng), key)
 }
 
@@ -340,7 +335,7 @@ fn apply<C: CeremonyCurve>(
     zkey_out: &Path,
     provenance: Provenance,
     key: &dyn KeyScale<C>,
-) -> Result<ContributionReportOf<C>, CeremonyError> {
+) -> Result<ContributionReport<C>, CeremonyError> {
     crate::write::staged(zkey_out, |stage| {
         apply_inner::<C>(zkey_in, stage, provenance, key)
     })
@@ -351,7 +346,7 @@ fn apply_inner<C: CeremonyCurve>(
     zkey_out: &Path,
     provenance: Provenance,
     key: &dyn KeyScale<C>,
-) -> Result<ContributionReportOf<C>, CeremonyError> {
+) -> Result<ContributionReport<C>, CeremonyError> {
     let secret = provenance.is_secret();
     let Provenance {
         kind,
@@ -366,11 +361,11 @@ fn apply_inner<C: CeremonyCurve>(
     // The header points are multiplied by the key, and only sections 8 and 9 by its
     // inverse. Scaling the header by `invDelta` instead produces a file that still parses
     // and fails every ratio check in `zkey verify`.
-    // `Groth16HeaderOf::read` has checked both points against the curve and the subgroup.
+    // `Header::read` has checked both points against the curve and the subgroup.
     header.delta_g1 = C::secret_mul_g1(&header.delta_g1, delta.prv_key.expose());
     header.delta_g2 = C::secret_mul_g2(&header.delta_g2, delta.prv_key.expose());
 
-    let contribution = ZkeyContributionOf::<C> {
+    let contribution = ZkeyContribution::<C> {
         delta_after: header.delta_g1,
         g1_s: delta.g1_s,
         g1_sx: delta.g1_sx,
@@ -406,7 +401,7 @@ fn apply_inner<C: CeremonyCurve>(
     w.end_section()?;
     w.finish()?;
 
-    Ok(ContributionReportOf {
+    Ok(ContributionReport {
         index: mpc.contributions.len(),
         kind,
         hash: contribution_hash(&contribution),
@@ -708,9 +703,9 @@ const COMPARED: [(u32, &str); 5] = [
 /// The checks both forms of `zkey verify` make before `csHash`: the contribution chain,
 /// then init-vs-final header agreement.
 fn check_headers<C: CeremonyCurve>(
-    mpc: &MpcParamsOf<C>,
-    header: &Groth16HeaderOf<C>,
-    init_header: &Groth16HeaderOf<C>,
+    mpc: &MpcParams<C>,
+    header: &Header<C>,
+    init_header: &Header<C>,
 ) -> Result<Vec<Digest>, CeremonyError> {
     let contribution_hashes = verify_chain(mpc, header)?;
 
@@ -929,7 +924,7 @@ impl<'a, C: CeremonyCurve> SetupSink<'a, C> for Recompute<'a, '_, C> {
         id != S_H
     }
 
-    fn header(&mut self, _: &Groth16HeaderOf<C>) -> Result<(), CeremonyError> {
+    fn header(&mut self, _: &Header<C>) -> Result<(), CeremonyError> {
         Ok(())
     }
 
@@ -1505,10 +1500,10 @@ fn fail(what: impl Into<String>) -> CeremonyError {
 /// key has verified. `zkey verify` shows the chain is consistent, not that anyone kept a
 /// secret.
 fn check_options<C: CeremonyCurve>(
-    mpc: &MpcParamsOf<C>,
+    mpc: &MpcParams<C>,
     options: &ZkeyVerifyOptions,
 ) -> Result<bool, CeremonyError> {
-    let beacon = |c: &ZkeyContributionOf<C>| c.kind == ContributionKind::Beacon;
+    let beacon = |c: &ZkeyContribution<C>| c.kind == ContributionKind::Beacon;
     let beacons_only = !mpc.contributions.is_empty() && mpc.contributions.iter().all(beacon);
     if beacons_only && options.strict {
         return Err(fail(BEACONS_ONLY));
@@ -1545,8 +1540,8 @@ const BEACONS_ONLY: &str = "every contribution to this key is a beacon, so its d
 /// the beacon hash and the iteration count it stores, so both points are recomputed rather
 /// than trusted (`zkey_verify_frominit.js:75-88`).
 fn verify_chain<C: CeremonyCurve>(
-    mpc: &MpcParamsOf<C>,
-    header: &Groth16HeaderOf<C>,
+    mpc: &MpcParams<C>,
+    header: &Header<C>,
 ) -> Result<Vec<Digest>, CeremonyError> {
     let same_ratio = same_ratio::<C>;
     // snarkjs has no guard here (`ys` in the bundle), so `zkey verify` on an untouched init
@@ -1764,7 +1759,7 @@ fn check_h_section<C: CeremonyCurve>(
     dir: &Path,
 ) -> Result<(), CeremonyError> {
     let sg1 = C::SG1;
-    let ptau = PtauOf::<C>::open(ptau_path)?;
+    let ptau = Ptau::<C>::open(ptau_path)?;
     if ptau.domain() < domain_size {
         return Err(CeremonyError::PtauTooSmall {
             needed: crate::floor_log2(domain_size as u64),
@@ -1901,7 +1896,7 @@ fn check_h_section<C: CeremonyCurve>(
     Ok(())
 }
 
-fn decode_g1<C: CeremonyCurve>(body: &[u8]) -> Result<Vec<C::G1Affine>, ContainerError> {
+fn decode_g1<C: CeremonyCurve>(body: &[u8]) -> Result<Vec<C::G1Affine>, FormatError> {
     binfile::decode_records(body, C::SG1, C::G1Affine::identity(), |_, b| {
         binfile::g1_of::<C>(b)
     })
@@ -1929,7 +1924,7 @@ mod tests {
         assert!(bls
             .iter()
             .any(|k| low(k.into_bigint()) > GLV_LAMBDA / 8 * 7));
-        let bn = h_coefficients::<Bn254>(&mut rng, 4096);
+        let bn = h_coefficients::<snarkrs_field::Bn254>(&mut rng, 4096);
         assert!(bn.iter().any(|k| low(k.into_bigint()) >> 127 == 1));
         assert!(bn.iter().all(|k| k.into_bigint().num_bits() <= 128));
     }

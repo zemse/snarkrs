@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use ark_ec::short_weierstrass::Affine;
 
-use snarkrs_ceremony::ptau::{self, PtauOf};
+use snarkrs_ceremony::ptau::{self, Ptau};
 use snarkrs_ceremony::spill::{RamPolicy, Spill};
 use snarkrs_ceremony::transcript::{rng_from_entropy_with, Transcript};
 use snarkrs_ceremony::{phase1, prepare, CeremonyCurve, ContributionParams, Group, G1, G2};
@@ -78,13 +78,13 @@ fn add_to<C: CeremonyCurve, G: Group<C>>(path: &Path, id: u32, at: usize, t: Aff
 /// Rewrite the last record's next challenge over the file's own points, as a contributor
 /// who wrote the tampered points would have.
 fn fix_next_challenge<C: CeremonyCurve>(path: &Path) {
-    let file = PtauOf::<C>::open(path).unwrap();
+    let file = Ptau::<C>::open(path).unwrap();
     let n = 1usize << file.header().power;
     let cs = file.contributions().unwrap();
     assert_eq!(cs.len(), 1);
     let mut h = Transcript::new();
     h.update(&cs[0].response_hash().unwrap());
-    fn absorb<C: CeremonyCurve, G: Group<C>>(f: &PtauOf<C>, id: u32, k: usize, h: &mut Transcript) {
+    fn absorb<C: CeremonyCurve, G: Group<C>>(f: &Ptau<C>, id: u32, k: usize, h: &mut Transcript) {
         for p in f.points::<G>(id, 0, k).unwrap() {
             let mut b = vec![0u8; G::SG];
             G::encode_uncompressed(&p, &mut b);

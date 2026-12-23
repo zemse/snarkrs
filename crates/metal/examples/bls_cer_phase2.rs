@@ -30,8 +30,8 @@ mod imp {
     use ark_ff::{BigInteger, One, PrimeField, UniformRand};
     use ark_std::rand::{rngs::StdRng, SeedableRng};
     use snarkrs_ceremony::bls::BlsCeremony;
-    use snarkrs_ceremony::ptau::PtauOf;
-    use snarkrs_ceremony::r1cs::R1csOf;
+    use snarkrs_ceremony::ptau::Ptau;
+    use snarkrs_ceremony::r1cs::R1cs;
     use snarkrs_ceremony::setup::{
         compose_points_g1, compose_points_g2, process_constraints, LagrangeBlocks, S_C, S_H,
         ZKEY_MAGIC,
@@ -222,8 +222,8 @@ mod imp {
     }
 
     fn counts(r1cs_path: &Path, ptau_path: &Path) -> Result<(), Box<dyn Error>> {
-        let ptau = PtauOf::<C>::open(ptau_path)?;
-        let r1cs = R1csOf::<C>::open(r1cs_path)?;
+        let ptau = Ptau::<C>::open(ptau_path)?;
+        let r1cs = R1cs::<C>::open(r1cs_path)?;
         let h = r1cs.header();
         let domain = h.domain_size();
         let n_vars = h.n_vars as usize;
@@ -352,8 +352,8 @@ mod imp {
         zkey: &Path,
         reps: usize,
     ) -> Result<(), Box<dyn Error>> {
-        let ptau = PtauOf::<C>::open(ptau_path)?;
-        let r1cs = R1csOf::<C>::open(r1cs_path)?;
+        let ptau = Ptau::<C>::open(ptau_path)?;
+        let r1cs = R1cs::<C>::open(r1cs_path)?;
         let domain = r1cs.header().domain_size();
         let acc = process_constraints::<C>(&r1cs, domain)?;
         let bases = LagrangeBlocks::<C>::read(&ptau, domain)?;

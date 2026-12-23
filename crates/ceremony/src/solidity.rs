@@ -44,12 +44,13 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use snarkrs_field::{BigInteger, Fq, Fr, G1Affine, G2Affine, PrimeField};
+use snarkrs_field::{BigInteger, Bn254, Fq, Fr, G1Affine, G2Affine, PrimeField};
 use snarkrs_formats::binfile::BinFile;
+use snarkrs_formats::zkey::Header;
 use snarkrs_formats::Blinding;
 
 use crate::zkey::{MAGIC, MAX_VERSION};
-use crate::{CeremonyCurve, CeremonyError, Groth16Header, Groth16HeaderOf};
+use crate::{CeremonyCurve, CeremonyError};
 
 /// The verifier contract's source for the zkey at `zkey`. Backs `snarkjs zkey export
 /// solidityverifier`.
@@ -87,7 +88,7 @@ pub fn solidity_verifier_with(zkey: &Path, blinding: Blinding) -> Result<String,
 pub(crate) fn export_points<C: CeremonyCurve>(
     zkey: &Path,
     blinding: Blinding,
-) -> Result<(Groth16HeaderOf<C>, Vec<C::G1Affine>), CeremonyError> {
+) -> Result<(Header<C>, Vec<C::G1Affine>), CeremonyError> {
     let file = BinFile::open(zkey, MAGIC, MAX_VERSION)?;
     Ok(snarkrs_formats::zkey::export_points::<C>(&file, blinding)?)
 }
@@ -135,7 +136,7 @@ fn modulus<F: PrimeField>() -> String {
     F::MODULUS.to_string()
 }
 
-fn render(h: &Groth16Header, ic: &[G1Affine]) -> String {
+fn render(h: &Header<Bn254>, ic: &[G1Affine]) -> String {
     let n = h.n_public as usize;
     let mut s = String::new();
     let w = &mut s;
@@ -329,7 +330,7 @@ fn bls_g2_words(p: &snarkrs_field::bls12_381::G2Affine) -> Vec<String> {
 /// * a chain without EIP-2537: a call to an empty account succeeds with no output, so
 ///   every call's `returndatasize` is checked and the pairing's word must be exactly 1.
 fn render_bls12_381(
-    h: &Groth16HeaderOf<snarkrs_field::bls12_381::Bls12_381>,
+    h: &Header<snarkrs_field::bls12_381::Bls12_381>,
     ic: &[snarkrs_field::bls12_381::G1Affine],
 ) -> String {
     use snarkrs_field::bls12_381::Fr;
@@ -524,7 +525,7 @@ mod tests {
     fn no_public_signals_drops_the_parameter() {
         let g1 = G1Affine::generator();
         let g2 = G2Affine::generator();
-        let h = Groth16Header {
+        let h = Header::<Bn254> {
             n_vars: 1,
             n_public: 0,
             domain_size: 1,
@@ -548,7 +549,7 @@ mod tests {
     fn every_precompile_call_checks_its_output_length() {
         let g1 = G1Affine::generator();
         let g2 = G2Affine::generator();
-        let h = Groth16Header {
+        let h = Header::<Bn254> {
             n_vars: 4,
             n_public: 2,
             domain_size: 4,
@@ -617,7 +618,7 @@ mod tests {
         use snarkrs_field::bls12_381::{G1Affine, G2Affine};
         let g1 = G1Affine::generator();
         let g2 = G2Affine::generator();
-        let h = Groth16HeaderOf {
+        let h = Header {
             n_vars: 1,
             n_public: 0,
             domain_size: 1,

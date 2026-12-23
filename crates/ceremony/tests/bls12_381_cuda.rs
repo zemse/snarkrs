@@ -30,7 +30,7 @@ use std::time::Instant;
 use ark_ec::short_weierstrass::{Affine, Projective};
 use snarkrs_ceremony::bls::{self, lagrange_evaluations_with, BlsCeremony};
 use snarkrs_ceremony::contribute::{self, Check};
-use snarkrs_ceremony::ptau::PtauOf;
+use snarkrs_ceremony::ptau::Ptau;
 use snarkrs_ceremony::ptau_export::ptau_convert;
 use snarkrs_ceremony::transcript::rng_from_entropy_with;
 use snarkrs_ceremony::KeySource;
@@ -399,7 +399,7 @@ fn prepare_and_convert_are_the_cpus_bytes() {
     .unwrap();
     let cpu_s = t.elapsed().as_secs_f64();
     // convert re-derives section 12 of a prepared ptau.
-    let ptau = PtauOf::<C>::open(&f("cpu.ptau")).unwrap();
+    let ptau = Ptau::<C>::open(&f("cpu.ptau")).unwrap();
     ptau_convert(
         &ptau,
         &f("cpu.conv.ptau"),

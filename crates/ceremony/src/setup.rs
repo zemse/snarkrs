@@ -36,17 +36,18 @@ use rayon::prelude::*;
 use snarkrs_field::raw::RawField;
 use snarkrs_field::{AffineRepr, Bn254, CurveGroup, CurveId, FftField, Fr, One, PrimeField, Zero};
 use snarkrs_formats::binfile;
+use snarkrs_formats::zkey::Header;
 use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::AccelError;
 
-use crate::ptau::{self, PtauOf};
-use crate::r1cs::{Matrix, R1csOf, S_CONSTRAINTS, TERM_BYTES};
+use crate::ptau::{self, Ptau};
+use crate::r1cs::{Matrix, R1cs, S_CONSTRAINTS, TERM_BYTES};
 use crate::snarkjs_log::LogSink;
 use crate::spill::{Scratch, Spill};
 use crate::transcript::{self, Digest, Transcript};
 use crate::write::BinFileWriter;
-use crate::{CeremonyCurve, CeremonyError, Groth16HeaderOf};
+use crate::{CeremonyCurve, CeremonyError};
 
 /// zkey section ids, in id order rather than write order.
 pub const S_PROTOCOL: u32 = 1;
@@ -253,9 +254,9 @@ pub fn setup_options_of<C: CeremonyCurve>(
 /// A setup whose inputs are open and checked, and whose header is known, before any
 /// section is produced.
 pub(crate) struct Prepared<C: CeremonyCurve> {
-    ptau: PtauOf<C>,
-    r1cs: R1csOf<C>,
-    header: Groth16HeaderOf<C>,
+    ptau: Ptau<C>,
+    r1cs: R1cs<C>,
+    header: Header<C>,
     /// [`SetupOptions::trust_ptau`].
     trust_ptau: bool,
 }
@@ -268,8 +269,8 @@ impl<C: CeremonyCurve> Prepared<C> {
         custom_gates: CustomGates,
         log: &LogSink,
     ) -> Result<Self, CeremonyError> {
-        let ptau = PtauOf::<C>::open(ptau_path)?;
-        let r1cs = R1csOf::<C>::open(r1cs_path)?;
+        let ptau = Ptau::<C>::open(ptau_path)?;
+        let r1cs = R1cs::<C>::open(r1cs_path)?;
         if r1cs.uses_custom_gates() {
             if custom_gates == CustomGates::Refuse {
                 return Err(CeremonyError::CustomGates(r1cs_path.to_path_buf()));
@@ -315,7 +316,7 @@ impl<C: CeremonyCurve> Prepared<C> {
             }
         }
 
-        let header = Groth16HeaderOf::<C> {
+        let header = Header::<C> {
             n_vars: r1cs.header().n_vars,
             n_public: r1cs.header().n_public() as u32,
             domain_size: r1cs.header().domain_size() as u32,
@@ -335,7 +336,7 @@ impl<C: CeremonyCurve> Prepared<C> {
     }
 
     /// Section 2 of the key [`Prepared::run`] produces.
-    pub(crate) fn header(&self) -> &Groth16HeaderOf<C> {
+    pub(crate) fn header(&self) -> &Header<C> {
         &self.header
     }
 
@@ -531,7 +532,7 @@ pub(crate) trait SetupSink<'r, C: CeremonyCurve>: Send {
         false
     }
     /// Sections 1 and 2.
-    fn header(&mut self, header: &Groth16HeaderOf<C>) -> Result<(), CeremonyError>;
+    fn header(&mut self, header: &Header<C>) -> Result<(), CeremonyError>;
     fn start(&mut self, id: u32) -> Result<(), CeremonyError>;
     fn bytes(&mut self, bytes: &[u8]) -> Result<(), CeremonyError>;
     fn g1(&mut self, points: &[C::G1Affine]) -> Result<(), CeremonyError>;
@@ -605,7 +606,7 @@ impl<C: CeremonyCurve> SetupSink<'_, C> for FileSink<C> {
         true
     }
 
-    fn header(&mut self, header: &Groth16HeaderOf<C>) -> Result<(), CeremonyError> {
+    fn header(&mut self, header: &Header<C>) -> Result<(), CeremonyError> {
         let w = self.w()?;
         w.start_section(S_PROTOCOL)?;
         w.write_u32(crate::PROTOCOL_GROTH16)?;
@@ -954,7 +955,7 @@ pub struct CoefRecord {
 /// `zkey_new.js:222-300` uses: A terms, then B terms, then C terms per constraint, then
 /// the public-signal tail.
 pub fn process_constraints<C: CeremonyCurve>(
-    r1cs: &R1csOf<C>,
+    r1cs: &R1cs<C>,
     domain_size: usize,
 ) -> Result<Accumulators, CeremonyError> {
     TermCounts::walk(r1cs, domain_size, true)?.fill(r1cs, true, |_| Ok(()))
@@ -977,7 +978,7 @@ impl TermCounts {
     /// Without `ab` only the IC and C list is counted per signal, as [`TermCounts::fill`]
     /// places only that one: 4 bytes a signal for the walk rather than 12.
     fn walk<C: CeremonyCurve>(
-        r1cs: &R1csOf<C>,
+        r1cs: &R1cs<C>,
         domain_size: usize,
         ab: bool,
     ) -> Result<Self, CeremonyError> {
@@ -1067,7 +1068,7 @@ impl TermCounts {
     /// to 7 rather than composing them: on a 2^25 circuit they are a gigabyte.
     fn fill<C: CeremonyCurve>(
         self,
-        r1cs: &R1csOf<C>,
+        r1cs: &R1cs<C>,
         ab: bool,
         records: impl FnMut(&[CoefRecord]) -> Result<(), CeremonyError>,
     ) -> Result<Accumulators, CeremonyError> {
@@ -1138,7 +1139,7 @@ impl TermCounts {
     /// still write beside the scratch file, for the free-space check.
     fn spill<C: CeremonyCurve>(
         self,
-        r1cs: &R1csOf<C>,
+        r1cs: &R1cs<C>,
         ab: bool,
         records: impl FnMut(&[CoefRecord]) -> Result<(), CeremonyError>,
         budget: u64,
@@ -1283,7 +1284,7 @@ fn plan_ranges(
 /// `records` in push order, the public-signal tail's included. The tail's terms are the
 /// caller's to place, after every other ([`tail_terms`]).
 fn place<C: CeremonyCurve>(
-    r1cs: &R1csOf<C>,
+    r1cs: &R1cs<C>,
     ab: bool,
     n_public: usize,
     mut records: impl FnMut(&[CoefRecord]) -> Result<(), CeremonyError>,
@@ -1658,7 +1659,7 @@ impl<'a> BucketWriter<'a> {
 
 /// Bytes of the key a run writes, sections 4 to 9, for the free-space check beside a
 /// scratch file.
-fn key_bytes<C: CeremonyCurve>(r1cs: &R1csOf<C>, domain_size: usize) -> u64 {
+fn key_bytes<C: CeremonyCurve>(r1cs: &R1cs<C>, domain_size: usize) -> u64 {
     let n_vars = r1cs.header().n_vars as u64;
     let terms = (r1cs.constraint_bytes().map_or(0, |b| b.len()) / TERM_BYTES) as u64;
     terms * COEF_RECORD_BYTES as u64
@@ -1705,7 +1706,7 @@ fn coef_count(n: usize) -> Result<u32, CeremonyError> {
 /// Section 4's records, 44 bytes each, the coefficient re-encoded from the r1cs' plain
 /// little-endian into double Montgomery (`zkey_new.js:303-334`).
 fn encode_coefficients<C: CeremonyCurve>(
-    r1cs: &R1csOf<C>,
+    r1cs: &R1cs<C>,
     batch: &[CoefRecord],
 ) -> Result<Vec<u8>, CeremonyError> {
     // `Fr` is 32 bytes on both curves, so the record is `COEF_RECORD_BYTES` on both.
@@ -1726,7 +1727,7 @@ fn encode_coefficients<C: CeremonyCurve>(
 
 /// The scalar a term contributes: the raw r1cs coefficient, or 1 for the `-1` sentinel.
 fn coefficient<C: CeremonyCurve>(
-    r1cs: &R1csOf<C>,
+    r1cs: &R1cs<C>,
     coef_ptr: Option<u64>,
 ) -> Result<C::ScalarField, CeremonyError> {
     match coef_ptr {
@@ -1804,7 +1805,7 @@ impl Drop for CsHash {
 pub fn compose_points_g1<C: CeremonyCurve>(
     slots: SlotRange<'_>,
     bases: &LagrangeBlocks<C>,
-    r1cs: &R1csOf<C>,
+    r1cs: &R1cs<C>,
     msm: &C::Msm<'_>,
 ) -> Result<Vec<C::G1Affine>, CeremonyError> {
     C::compose_g1(
@@ -1821,7 +1822,7 @@ pub fn compose_points_g1<C: CeremonyCurve>(
 pub fn compose_points_g2<C: CeremonyCurve>(
     slots: SlotRange<'_>,
     bases: &LagrangeBlocks<C>,
-    r1cs: &R1csOf<C>,
+    r1cs: &R1cs<C>,
     msm: &C::Msm<'_>,
 ) -> Result<Vec<C::G2Affine>, CeremonyError> {
     C::compose_g2(
@@ -1856,7 +1857,7 @@ const SCALAR_BLOCK: usize = 1 << 14;
 /// 2 GB at 2^25. `spilled` is a run under a limit, which takes [`COMBINE_CHUNK_LOW`] rows
 /// and hands each chunk's freed vectors back ([`crate::spill::release_freed`]).
 fn combine_sections<C: CeremonyCurve>(
-    r1cs: &R1csOf<C>,
+    r1cs: &R1cs<C>,
     bases: &LagrangeBlocks<C>,
     r: &[u128],
     n_public: usize,
@@ -1905,7 +1906,7 @@ fn combine_sections<C: CeremonyCurve>(
 /// adds `r_i * coef` to its row, and the row of public signal `s` gets `r_s` for its
 /// synthetic `a = 1`.
 struct LagrangeScalars<'a, C: CeremonyCurve> {
-    r1cs: &'a R1csOf<C>,
+    r1cs: &'a R1cs<C>,
     /// One scalar per signal, below 2^128, which is half the bytes of the field element.
     r: &'a [u128],
     /// Where every [`SCALAR_BLOCK`]-th constraint starts.
@@ -1916,7 +1917,7 @@ struct LagrangeScalars<'a, C: CeremonyCurve> {
 }
 
 impl<'a, C: CeremonyCurve> LagrangeScalars<'a, C> {
-    fn new(r1cs: &'a R1csOf<C>, r: &'a [u128], n_public: usize) -> Result<Self, CeremonyError> {
+    fn new(r1cs: &'a R1cs<C>, r: &'a [u128], n_public: usize) -> Result<Self, CeremonyError> {
         let n_constraints = r1cs.header().n_constraints as usize;
         if r.len() != r1cs.header().n_vars as usize {
             return Err(CeremonyError::BadParams(format!(
@@ -2796,7 +2797,7 @@ mod tests {
             bytes.extend_from_slice(&(body.len() as u64).to_le_bytes());
             bytes.extend_from_slice(body);
         }
-        let r1cs = crate::r1cs::R1cs::from_bytes(bytes).unwrap();
+        let r1cs = crate::r1cs::R1cs::<Bn254>::from_bytes(bytes).unwrap();
         assert_eq!(r1cs.header().n_public(), n_public);
 
         let scalars = LagrangeScalars::new(&r1cs, &raw, n_public).unwrap();
@@ -3378,14 +3379,14 @@ impl<'a, C: CeremonyCurve> LagrangeBlocks<'a, C> {
     /// Locate the four blocks and check every coordinate in them is below `q`, which is
     /// all the decode they replace ever checked, so a block a term never reads still fails
     /// the same way it did.
-    pub fn read(ptau: &'a PtauOf<C>, domain_size: usize) -> Result<Self, CeremonyError> {
+    pub fn read(ptau: &'a Ptau<C>, domain_size: usize) -> Result<Self, CeremonyError> {
         Self::read_with(ptau, domain_size, true)
     }
 
     /// [`Self::read`], with the subgroup check only where `check_subgroup` is set
     /// ([`SetupOptions::trust_ptau`] clears it). The range check always runs.
     pub fn read_with(
-        ptau: &'a PtauOf<C>,
+        ptau: &'a Ptau<C>,
         domain_size: usize,
         check_subgroup: bool,
     ) -> Result<Self, CeremonyError> {
@@ -3493,7 +3494,7 @@ fn wrong_group(term: &PointTerm) -> CeremonyError {
 /// No arithmetic. Only section 12 carries the `power+1` block, which is why this read is
 /// possible at all when `cirPower == power`.
 pub fn write_hs<C: CeremonyCurve>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     domain_size: usize,
 ) -> Result<Vec<C::G1Affine>, CeremonyError> {
     let mut out = Vec::with_capacity(domain_size);
@@ -3508,7 +3509,7 @@ pub fn write_hs<C: CeremonyCurve>(
 /// checked on the curve and in the order-r subgroup first, as the four blocks
 /// [`LagrangeBlocks::read`] opens are, unless `check` is false.
 fn h_points<C: CeremonyCurve>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     domain_size: usize,
     check: bool,
     mut emit: impl FnMut(&[C::G1Affine]) -> Result<(), CeremonyError>,
@@ -3602,7 +3603,7 @@ fn h_points<C: CeremonyCurve>(
 ///
 /// The verifier is immune because `sameRatioH` multiplies index `domainSize - 1` by zero.
 pub fn hash_h_points<C: CeremonyCurve>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     domain_size: usize,
     transcript: &mut Transcript,
 ) -> Result<(), CeremonyError> {
@@ -3615,7 +3616,7 @@ pub fn hash_h_points<C: CeremonyCurve>(
 /// [`hash_h_points`] with the bytes handed to `absorb` in order, a run of chunks at a time,
 /// so the hash can run beside the next run's arithmetic.
 pub fn hash_h_points_into<C: CeremonyCurve>(
-    ptau: &PtauOf<C>,
+    ptau: &Ptau<C>,
     domain_size: usize,
     mut absorb: impl FnMut(Vec<u8>),
 ) -> Result<(), CeremonyError> {

@@ -8,10 +8,10 @@ compiles libFuzzer.
 
 | Target | Reader |
 |---|---|
-| `ptau` | `PtauOf::from_bytes`, then the header, `info`, the contribution chain and the first points of every section |
+| `ptau` | `Ptau::from_bytes`, then the header, `info`, the contribution chain and the first points of every section |
 | `ptau_verify` | `phase1::verify_options_of`, beacons above 2^12 refused |
 | `zkey` | `ProvingKeyOf::from_bytes` and `from_bytes_unchecked` |
-| `r1cs` | `R1csOf::from_bytes`, the constraints, nonzeros, labels and every coefficient |
+| `r1cs` | `R1cs::from_bytes`, the constraints, nonzeros, labels and every coefficient |
 | `wtns` | `WitnessOf::from_bytes` |
 | `gnark_vk` | `GnarkVerifyingKeyOf::from_bytes_with`, compatible and strict |
 | `gnark_proof` | `read_proof_of` and `read_public_of` |

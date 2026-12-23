@@ -17,9 +17,10 @@ mod resources {
 }
 
 use snarkrs_ceremony::r1cs::{Matrix, R1cs, SignalIndex, TERM_BYTES};
-use snarkrs_ceremony::Groth16Header;
+use snarkrs_field::Bn254;
 use snarkrs_field::Fr;
 use snarkrs_formats::binfile::{bigint, fr_double_montgomery, r_inv, BinFile, FR_BYTES};
+use snarkrs_formats::zkey::Header;
 use std::path::{Path, PathBuf};
 
 /// Section 4 record: three u32 indices then one 32-byte scalar.
@@ -79,7 +80,7 @@ fn header_matches_snarkjs_r1cs_info() {
     let found = artifacts();
     assert!(!found.is_empty(), "no artifact carries an r1cs");
     for (name, path, dir) in found {
-        let r1cs = R1cs::open(&path).unwrap();
+        let r1cs = R1cs::<Bn254>::open(&path).unwrap();
         let h = r1cs.header();
         let info = std::fs::read_to_string(dir.join("r1cs-info.txt")).unwrap();
         assert_eq!(h.n_vars as u64, info_field(&info, "# of Wires:"), "{name}");
@@ -117,7 +118,7 @@ fn header_matches_snarkjs_r1cs_info() {
 #[test]
 fn constraint_walk_and_signal_index_agree() {
     for (name, path, _) in artifacts() {
-        let r1cs = R1cs::open(&path).unwrap();
+        let r1cs = R1cs::<Bn254>::open(&path).unwrap();
         let h = *r1cs.header();
         let constraints = r1cs.constraints().unwrap();
         assert_eq!(constraints.len(), h.n_constraints as usize, "{name}");
@@ -177,10 +178,10 @@ fn derived_sizes_match_the_zkey_snarkjs_built() {
         if !zkey.is_file() {
             continue;
         }
-        let r1cs = R1cs::open(&path).unwrap();
+        let r1cs = R1cs::<Bn254>::open(&path).unwrap();
         let h = *r1cs.header();
         let file = BinFile::open(&zkey, b"zkey", 2).unwrap();
-        let zh = Groth16Header::read(file.unique_section(2).unwrap()).unwrap();
+        let zh = Header::<Bn254>::read(file.unique_section(2).unwrap()).unwrap();
         assert_eq!(zh.n_vars, h.n_vars, "{name}: nVars");
         assert_eq!(zh.n_public as usize, h.n_public(), "{name}: nPublic");
         assert_eq!(
@@ -202,7 +203,7 @@ fn coefficients_replay_zkey_section_4() {
         if !zkey.is_file() {
             continue;
         }
-        let r1cs = R1cs::open(&path).unwrap();
+        let r1cs = R1cs::<Bn254>::open(&path).unwrap();
         let h = *r1cs.header();
         let file = BinFile::open(&zkey, b"zkey", 2).unwrap();
         let s4 = file.unique_section(4).unwrap();
@@ -269,7 +270,7 @@ fn coefficients_replay_zkey_section_4() {
 #[test]
 fn label_map_has_one_entry_per_signal() {
     for (name, path, _) in artifacts() {
-        let r1cs = R1cs::open(&path).unwrap();
+        let r1cs = R1cs::<Bn254>::open(&path).unwrap();
         let map = r1cs.label_map().unwrap();
         assert_eq!(map.len(), r1cs.header().n_vars as usize, "{name}");
         // Signal 0 is the constant ONE and circom always labels it 0.
@@ -282,7 +283,7 @@ fn a_zkey_is_not_an_r1cs() {
     for (_, _, dir) in artifacts() {
         let zkey = dir.join("circuit.zkey");
         if zkey.is_file() {
-            assert!(R1cs::open(&zkey).is_err());
+            assert!(R1cs::<Bn254>::open(&zkey).is_err());
             return;
         }
     }
@@ -325,7 +326,7 @@ fn coefficients_are_plain_little_endian() {
         bytes.extend_from_slice(body);
     }
 
-    let r1cs = R1cs::from_bytes(bytes).unwrap();
+    let r1cs = R1cs::<Bn254>::from_bytes(bytes).unwrap();
     let c = &r1cs.constraints().unwrap()[0];
     assert_eq!(r1cs.coef(c.a[0].coef_ptr).unwrap(), Fr::from(2u64));
     // The same bytes read as single Montgomery would be `2 * R^-1`, which is a perfectly

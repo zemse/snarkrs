@@ -192,16 +192,13 @@ impl PtauHeader {
     }
 }
 
-/// [`PtauContributionOf`] on BN254.
-pub type PtauContribution = PtauContributionOf<Bn254>;
-
 /// One record of section 7.
 ///
 /// `tau_g1` is the *second* element of section 2 and `tau_g2` the second of section 3,
 /// while `alpha_g1`, `beta_g1` and `beta_g2` are the *first* elements of sections 4, 5 and
 /// 6 (`powersoftau_contribute.js:76-84`, asserted the same way at
 /// `powersoftau_verify.js:188-234`).
-pub struct PtauContributionOf<C: CeremonyCurve> {
+pub struct PtauContribution<C: CeremonyCurve> {
     pub tau_g1: C::G1Affine,
     pub tau_g2: C::G2Affine,
     pub alpha_g1: C::G1Affine,
@@ -220,7 +217,7 @@ pub struct PtauContributionOf<C: CeremonyCurve> {
 }
 
 // By hand rather than derived: a derive would bound `C` itself, which is a marker type.
-impl<C: CeremonyCurve> Clone for PtauContributionOf<C> {
+impl<C: CeremonyCurve> Clone for PtauContribution<C> {
     fn clone(&self) -> Self {
         Self {
             tau_g1: self.tau_g1,
@@ -237,7 +234,7 @@ impl<C: CeremonyCurve> Clone for PtauContributionOf<C> {
     }
 }
 
-impl<C: CeremonyCurve> std::fmt::Debug for PtauContributionOf<C> {
+impl<C: CeremonyCurve> std::fmt::Debug for PtauContribution<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PtauContribution")
             .field("tau_g1", &self.tau_g1)
@@ -253,7 +250,7 @@ impl<C: CeremonyCurve> std::fmt::Debug for PtauContributionOf<C> {
     }
 }
 
-impl<C: CeremonyCurve> PtauContributionOf<C> {
+impl<C: CeremonyCurve> PtauContribution<C> {
     /// Parse one record. `prev_challenge` is the previous contribution's `next_challenge`,
     /// or the first-challenge hash for the first record; it is needed because `g2_sp` is
     /// not stored and has to be recomputed with `getG2sp`.
@@ -435,17 +432,14 @@ impl PtauInfo {
     }
 }
 
-/// [`PtauOf`] on BN254.
-pub type Ptau = PtauOf<Bn254>;
-
 /// A mapped `.ptau` on curve `C`, header parsed, everything else left on disk.
-pub struct PtauOf<C: CeremonyCurve> {
+pub struct Ptau<C: CeremonyCurve> {
     file: BinFile,
     header: PtauHeader,
     curve: PhantomData<C>,
 }
 
-impl<C: CeremonyCurve> PtauOf<C> {
+impl<C: CeremonyCurve> Ptau<C> {
     /// Map, check the magic, version and `q`, and parse section 1. A truncated file is an
     /// error here; [`Ptau::open_lenient`] is the one that reports instead.
     pub fn open(path: &Path) -> Result<Self, CeremonyError> {
@@ -642,7 +636,7 @@ impl<C: CeremonyCurve> PtauOf<C> {
     /// duplicate section 7: its guard reads `sections[7][0].length`, which is `undefined`
     /// on the `{p, size}` object, so the check never fires
     /// (`powersoftau_utils.js:228`).
-    pub fn contributions(&self) -> Result<Vec<PtauContributionOf<C>>, CeremonyError> {
+    pub fn contributions(&self) -> Result<Vec<PtauContribution<C>>, CeremonyError> {
         // `ceremonyPower`, not `power`. This is the one first-challenge hash snarkjs takes
         // at the ceremony's size (`powersoftau_verify.js:146`); its five other call sites
         // pass `power` and are all on paths that reject a truncated file first. Record 0
@@ -661,7 +655,7 @@ impl<C: CeremonyCurve> PtauOf<C> {
     pub fn contributions_from(
         &self,
         first_challenge: &Digest,
-    ) -> Result<Vec<PtauContributionOf<C>>, CeremonyError> {
+    ) -> Result<Vec<PtauContribution<C>>, CeremonyError> {
         let section = match self.section(S_CONTRIBUTIONS) {
             Ok(data) => data,
             Err(CeremonyError::Zkey(ZkeyError::MissingSection(_))) => return Ok(Vec::new()),
@@ -673,7 +667,7 @@ impl<C: CeremonyCurve> PtauOf<C> {
         let mut out = Vec::with_capacity(n.min(data.len() / contribution_prefix_bytes::<C>()));
         let mut prev = *first_challenge;
         for _ in 0..n {
-            let c = PtauContributionOf::<C>::read(&mut data, &prev)?;
+            let c = PtauContribution::<C>::read(&mut data, &prev)?;
             prev = c.next_challenge;
             out.push(c);
         }
@@ -994,7 +988,7 @@ pub fn scan_dir_of<C: CeremonyCurve>(dir: &Path) -> Result<Vec<PtauChoice>, Cere
         if path.extension().and_then(|e| e.to_str()) != Some("ptau") {
             continue;
         }
-        let Ok(file) = PtauOf::<C>::open(&path) else {
+        let Ok(file) = Ptau::<C>::open(&path) else {
             continue;
         };
         let info = file.info();

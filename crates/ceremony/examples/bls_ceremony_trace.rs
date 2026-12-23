@@ -55,8 +55,8 @@ use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
 use snarkrs_ceremony::bls::{self, BlsCeremony};
-use snarkrs_ceremony::ptau::PtauOf;
-use snarkrs_ceremony::r1cs::R1csOf;
+use snarkrs_ceremony::ptau::Ptau;
+use snarkrs_ceremony::r1cs::R1cs;
 use snarkrs_ceremony::setup::{
     g1_differences, process_constraints, SlotRange, S_C, S_H, ZKEY_MAGIC,
 };
@@ -877,7 +877,7 @@ fn print_secret(label: &str, w: &SecretWork, batches: usize) {
 }
 
 fn setup_counts(path: &Path) {
-    let r1cs = R1csOf::<C>::open(path).expect("r1cs");
+    let r1cs = R1cs::<C>::open(path).expect("r1cs");
     let h = r1cs.header();
     let domain = h.domain_size();
     let acc = process_constraints::<C>(&r1cs, domain).expect("constraints");
@@ -1047,7 +1047,7 @@ fn setup_counts(path: &Path) {
     );
 }
 
-fn acc_coefs(r1cs: &R1csOf<C>) -> usize {
+fn acc_coefs(r1cs: &R1cs<C>) -> usize {
     let domain = r1cs.header().domain_size();
     let acc = process_constraints::<C>(r1cs, domain).expect("constraints");
     acc.a.all().iter().map(|s| s.len()).sum::<usize>()
@@ -1304,7 +1304,7 @@ fn named_call<P: BatchCurve>(n: &mut Named, m: usize, which: &[u32], ks: &[Fr], 
 
 /// `bls::compose_named` over one section: tasks of 1,024 slots or 16,384 G1 terms (4,096
 /// G2), a slot one sum unless it is one unit term or long enough in its task to be cut.
-fn named_cost(r1cs: &R1csOf<C>, slots: SlotRange<'_>, g2: bool) -> Named {
+fn named_cost(r1cs: &R1cs<C>, slots: SlotRange<'_>, g2: bool) -> Named {
     let coef = |t: &snarkrs_ceremony::setup::PointTerm| match t.coef_ptr() {
         Some(p) => r1cs.coef(p).expect("coef"),
         None => Fr::one(),
@@ -1472,7 +1472,7 @@ fn named_cost(r1cs: &R1csOf<C>, slots: SlotRange<'_>, g2: bool) -> Named {
 
 /// What `bls::compose` asks of one section off that path (`compose_tasks`): its ladders
 /// as the tasks batch them, the `+-1` terms, and the slots big enough for an MSM.
-fn compose_cost(r1cs: &R1csOf<C>, slots: SlotRange<'_>, g2: bool) -> Compose {
+fn compose_cost(r1cs: &R1cs<C>, slots: SlotRange<'_>, g2: bool) -> Compose {
     let coef = |t: &snarkrs_ceremony::setup::PointTerm| match t.coef_ptr() {
         Some(p) => r1cs.coef(p).expect("coef"),
         None => Fr::one(),
@@ -1607,7 +1607,7 @@ fn row(label: &str, ms: f64) {
 
 /// A section of `pot` read and decoded the way `process_section` groups it.
 fn decode_groups<G: Group<C>>(
-    pot: &PtauOf<C>,
+    pot: &Ptau<C>,
     id: u32,
     n: usize,
     group: usize,
@@ -1620,8 +1620,8 @@ fn decode_groups<G: Group<C>>(
 
 fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
     let n = 1usize << power;
-    let pot = PtauOf::<C>::open(&dir.join("pot_b.ptau")).expect("pot_b.ptau");
-    let fin = PtauOf::<C>::open(&dir.join("pot_final.ptau")).expect("pot_final.ptau");
+    let pot = Ptau::<C>::open(&dir.join("pot_b.ptau")).expect("pot_b.ptau");
+    let fin = Ptau::<C>::open(&dir.join("pot_final.ptau")).expect("pot_final.ptau");
     let mut rng = ChaCha20Rng::seed_from_u64(7);
     let tau = Fr::rand(&mut rng);
     println!(
@@ -2003,7 +2003,7 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
 
     if let Some(path) = r1cs {
         println!("\n## setup inputs (r1cs walk)");
-        let r = R1csOf::<C>::open(path).expect("r1cs");
+        let r = R1cs::<C>::open(path).expect("r1cs");
         let domain = r.header().domain_size();
         row(
             "process_constraints (both walks)",
@@ -2071,8 +2071,8 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
         LagrangeBlocks,
     };
     let ptau_path = dir.join("pot_final.ptau");
-    let fin = PtauOf::<C>::open(&ptau_path).expect("pot_final.ptau");
-    let r1cs = R1csOf::<C>::open(r1cs_path).expect("r1cs");
+    let fin = Ptau::<C>::open(&ptau_path).expect("pot_final.ptau");
+    let r1cs = R1cs::<C>::open(r1cs_path).expect("r1cs");
     let h = r1cs.header();
     let domain = h.domain_size();
     let n_vars = h.n_vars as usize;
@@ -2091,8 +2091,8 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
         "open r1cs and ptau",
         time(reps, || {
             std::hint::black_box((
-                R1csOf::<C>::open(r1cs_path).unwrap(),
-                PtauOf::<C>::open(&ptau_path).unwrap(),
+                R1cs::<C>::open(r1cs_path).unwrap(),
+                Ptau::<C>::open(&ptau_path).unwrap(),
             ));
         }),
     );
@@ -2584,7 +2584,7 @@ fn synth(m: usize, out: &Path) {
 /// The batched subgroup check alone, G1 and G2, on the first `n` points of the Lagrange
 /// blocks at 2^`power`, ns a point beside the time.
 fn subgroup(power: u32, dir: &Path, reps: usize) {
-    let fin = PtauOf::<C>::open(&dir.join("pot_final.ptau")).expect("pot_final.ptau");
+    let fin = Ptau::<C>::open(&dir.join("pot_final.ptau")).expect("pot_final.ptau");
     let domain = 1usize << power;
     let tg1 = fin.points::<G1>(12, domain - 1, domain).unwrap();
     let tg2 = fin.points::<G2>(13, domain - 1, domain).unwrap();

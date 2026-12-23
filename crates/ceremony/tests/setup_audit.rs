@@ -403,7 +403,7 @@ fn r1cs_counts_the_file_cannot_hold_are_refused_at_open() {
     // nConstraints.
     let n_vars_at = header + 4 + 32;
     let n_constraints_at = n_vars_at + 4 * 4 + 8;
-    let parsed = snarkrs_ceremony::r1cs::R1cs::from_bytes(pristine.clone()).unwrap();
+    let parsed = snarkrs_ceremony::r1cs::R1cs::<Bn254>::from_bytes(pristine.clone()).unwrap();
     let (n_vars, n_constraints) = (parsed.header().n_vars, parsed.header().n_constraints);
     assert!(!parsed.uses_custom_gates());
     drop(parsed);
@@ -419,7 +419,7 @@ fn r1cs_counts_the_file_cannot_hold_are_refused_at_open() {
     ] {
         let mut bytes = pristine.clone();
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        let err = snarkrs_ceremony::r1cs::R1cs::from_bytes(bytes)
+        let err = snarkrs_ceremony::r1cs::R1cs::<Bn254>::from_bytes(bytes)
             .err()
             .unwrap_or_else(|| panic!("{value} at {at} was accepted"))
             .to_string();
@@ -432,7 +432,7 @@ fn r1cs_counts_the_file_cannot_hold_are_refused_at_open() {
     ] {
         let mut bytes = pristine.clone();
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        snarkrs_ceremony::r1cs::R1cs::from_bytes(bytes).unwrap();
+        snarkrs_ceremony::r1cs::R1cs::<Bn254>::from_bytes(bytes).unwrap();
     }
 }
 
@@ -460,7 +460,7 @@ fn custom_gate_sections_are_reported_and_do_not_change_the_key() {
     }
     let gated = dir.join("gated.r1cs");
     std::fs::write(&gated, &bytes).unwrap();
-    assert!(snarkrs_ceremony::r1cs::R1cs::open(&gated)
+    assert!(snarkrs_ceremony::r1cs::R1cs::<Bn254>::open(&gated)
         .unwrap()
         .uses_custom_gates());
     let msm = Bn254::cpu_msm();

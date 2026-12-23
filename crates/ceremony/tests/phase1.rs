@@ -172,7 +172,7 @@ fn a_fresh_file_reports_the_first_challenge_as_its_last() {
     let dir = tmp_dir("first-challenge");
     let out = dir.join("new_8.ptau");
     let challenge = phase1::ptau_new(8, &out).unwrap();
-    let ptau = Ptau::open(&out).unwrap();
+    let ptau = Ptau::<Bn254>::open(&out).unwrap();
     assert_eq!(ptau.last_challenge().unwrap(), challenge);
     assert!(ptau.contributions().unwrap().is_empty());
 }
@@ -353,7 +353,7 @@ fn a_contribution_then_a_beacon_reproduces_snarkjs() {
     // Read the chain back through our own reader: both records decode, the stored
     // `partialHash` reconstructs the response hash snarkjs printed, and record 1's
     // `nextChallenge` is what record 2 was keyed from.
-    let ptau = Ptau::open(&second).unwrap();
+    let ptau = Ptau::<Bn254>::open(&second).unwrap();
     let contributions = ptau.contributions().unwrap();
     assert_eq!(contributions.len(), 2);
     assert_eq!(contributions[0].kind, ContributionKind::Contribute);
@@ -395,7 +395,7 @@ fn the_record_holds_the_points_the_verifier_looks_for() {
     )
     .unwrap();
 
-    let ptau = Ptau::open(&out).unwrap();
+    let ptau = Ptau::<Bn254>::open(&out).unwrap();
     let c = &ptau.contributions().unwrap()[0];
     assert_eq!(c.tau_g1, ptau.g1_points(2, 1, 1).unwrap()[0]);
     assert_eq!(c.tau_g2, ptau.g2_points(3, 1, 1).unwrap()[0]);
@@ -446,7 +446,7 @@ fn the_same_entropy_twice_reuses_the_key_but_still_moves_the_accumulator() {
     )
     .unwrap();
     assert_ne!(a.response_hash, b.response_hash);
-    let ptau = Ptau::open(&two).unwrap();
+    let ptau = Ptau::<Bn254>::open(&two).unwrap();
     let c = ptau.contributions().unwrap();
     assert_ne!(c[0].tau_g1, c[1].tau_g1);
     // Same `g1_s`, because it came off the same stream at the same position.
@@ -933,7 +933,7 @@ fn a_long_name_is_truncated_the_way_snarkjs_truncates_it() {
         &CpuKeyScale,
     )
     .unwrap();
-    let ptau = Ptau::open(&out).unwrap();
+    let ptau = Ptau::<Bn254>::open(&out).unwrap();
     let stored = ptau.contributions().unwrap()[0]
         .params
         .name

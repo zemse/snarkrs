@@ -626,7 +626,7 @@ fn phase2_kinds<C: CeremonyCurve>(zkey: &Path) -> Result<Vec<ContributionKind>> 
     let file =
         snarkrs_formats::binfile::BinFile::open(zkey, setup::ZKEY_MAGIC, setup::ZKEY_MAX_VERSION)?;
     zkey_mpc::check_protocol(&file)?;
-    let mpc = zkey_mpc::MpcParamsOf::<C>::read(file.unique_section(setup::S_MPC_PARAMS)?)?;
+    let mpc = zkey_mpc::MpcParams::<C>::read(file.unique_section(setup::S_MPC_PARAMS)?)?;
     Ok(mpc.contributions.iter().map(|c| c.kind).collect())
 }
 

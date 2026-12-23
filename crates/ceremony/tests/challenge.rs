@@ -170,7 +170,7 @@ fn export_challenge_is_byte_identical_to_snarkjs() {
         assert_same_bytes(what, &ours, &theirs);
         assert_eq!(
             got.challenge_hash,
-            Ptau::open(ptau).unwrap().last_challenge().unwrap()
+            Ptau::<Bn254>::open(ptau).unwrap().last_challenge().unwrap()
         );
     }
     std::fs::remove_dir_all(&dir).ok();

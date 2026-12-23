@@ -22,7 +22,7 @@ use snarkrs_msm::bls12_381::{batch, BlsGroupFft, BlsMsmBackend};
 use snarkrs_msm::{glv, AccelError, GroupFft, KeyScale, MsmBackend, SeamCurve, SeamGroup};
 
 use crate::bls::BlsCeremony;
-use crate::ptau::PtauOf;
+use crate::ptau::Ptau;
 use crate::setup::{PointTerm, SlotRange};
 use crate::spill::Spill;
 use crate::transcript::CeremonyRng;
@@ -176,7 +176,7 @@ pub trait CeremonyCurve: Curve + SeamCurve + Sized {
     /// `to`. A block too big for `spill`'s limit goes through a scratch file
     /// ([`crate::spill`]).
     fn prepare_sections(
-        src: &PtauOf<Self>,
+        src: &Ptau<Self>,
         out: &mut BinFileWriter,
         pairs: [(u32, u32); 4],
         fft: &Self::GroupFft<'_>,
@@ -339,7 +339,7 @@ impl CeremonyCurve for Bn254 {
     }
 
     fn prepare_sections(
-        src: &crate::ptau::Ptau,
+        src: &crate::ptau::Ptau<Bn254>,
         out: &mut BinFileWriter,
         pairs: [(u32, u32); 4],
         fft: &Self::GroupFft<'_>,
@@ -578,7 +578,7 @@ impl CeremonyCurve for Bls12_381 {
     }
 
     fn prepare_sections(
-        src: &PtauOf<Self>,
+        src: &Ptau<Self>,
         out: &mut BinFileWriter,
         pairs: [(u32, u32); 4],
         fft: &Self::GroupFft<'_>,

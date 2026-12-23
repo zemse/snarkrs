@@ -35,7 +35,7 @@ use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, Pt};
 use snarkrs_msm::bls12_381::{subgroup, BlsAccelGroup, BlsGroupFft, BlsMsmBackend, MsmCurve};
 use snarkrs_msm::{AccelError, KeyScale};
 
-use crate::ptau::{PtauOf, S_TAU_G1};
+use crate::ptau::{Ptau, S_TAU_G1};
 use crate::setup::{PointTerm, SlotRange, MULTIEXP_MIN_TERMS};
 use crate::spill::{self, Source, Spill, SpillGroup};
 use crate::write::BinFileWriter;
@@ -882,7 +882,7 @@ pub fn group_ifft_g1(a: &mut [G1Projective]) -> Result<(), CeremonyError> {
 /// limit goes through a scratch file ([`crate::spill`]) after them, unless a point is
 /// outside the subgroup: the literal transform that takes those has no out-of-core form.
 pub fn prepare_section<G>(
-    src: &PtauOf<Bls12_381>,
+    src: &Ptau<Bls12_381>,
     out: &mut BinFileWriter,
     from: u32,
     to: u32,
@@ -938,7 +938,7 @@ where
 /// `spill`'s limit that way, or with a point outside the subgroup, goes a section after
 /// another as before.
 pub fn prepare_sections(
-    src: &PtauOf<Bls12_381>,
+    src: &Ptau<Bls12_381>,
     out: &mut BinFileWriter,
     pairs: [(u32, u32); 4],
     fft: &dyn BlsGroupFft,
@@ -1020,7 +1020,7 @@ where
     G: Group<Bls12_381>,
     G::Config: BlsAccelGroup,
 {
-    fn open(src: &'a PtauOf<Bls12_381>, (from, to): (u32, u32)) -> Result<Self, CeremonyError> {
+    fn open(src: &'a Ptau<Bls12_381>, (from, to): (u32, u32)) -> Result<Self, CeremonyError> {
         let power = src.header().power;
         let top = if from == S_TAU_G1 { power + 1 } else { power };
         let have = if top > power {
@@ -1319,7 +1319,7 @@ const SECTION_CHUNK: usize = 1 << 16;
 /// Whether the first `have` points of section `from` are all in the prime-order subgroup,
 /// checked a chunk at a time so the section is never decoded whole.
 fn section_in_subgroup<G>(
-    src: &PtauOf<Bls12_381>,
+    src: &Ptau<Bls12_381>,
     from: u32,
     have: usize,
 ) -> Result<bool, CeremonyError>
@@ -1340,7 +1340,7 @@ where
 /// A section's blocks, each decoded from the mapping when it is wanted: block `p` is the
 /// first `2^p` points, the one past `have` the point at infinity.
 struct Blocks<'a, G: Group<Bls12_381>> {
-    src: &'a PtauOf<Bls12_381>,
+    src: &'a Ptau<Bls12_381>,
     from: u32,
     have: usize,
     in_subgroup: bool,

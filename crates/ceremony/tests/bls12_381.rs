@@ -27,11 +27,11 @@ use std::process::{Command, Output};
 
 use common::{beacon_bytes, BEACON_HEX};
 use snarkrs_ceremony::contribute::{self, Check};
-use snarkrs_ceremony::ptau::PtauOf;
+use snarkrs_ceremony::ptau::Ptau;
 use snarkrs_ceremony::ptau_export::{
     ptau_convert, ptau_export_json, ptau_truncate, ptau_truncate_powers,
 };
-use snarkrs_ceremony::r1cs::{R1csOf, R1CS_MAGIC};
+use snarkrs_ceremony::r1cs::{R1cs, R1CS_MAGIC};
 use snarkrs_ceremony::r1cs_export::{r1cs_export_json, r1cs_info};
 use snarkrs_ceremony::snarkjs_log::Logplease;
 use snarkrs_ceremony::spill::{RamPolicy, Spill};
@@ -303,7 +303,7 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
     assert!(report.prepared);
     sj(&["powersoftau", "verify", p(&f("prepared.ptau"))]);
 
-    let prepared = PtauOf::<C>::open(&f("prepared.ptau")).unwrap();
+    let prepared = Ptau::<C>::open(&f("prepared.ptau")).unwrap();
     let mut json = Vec::new();
     ptau_export_json(&prepared, &mut json, &mut std::io::sink()).unwrap();
     sj(&[
@@ -640,7 +640,7 @@ fn r1cs_and_wtns_commands_match_snarkjs() {
             continue;
         };
         let path = c.join("circuit.r1cs");
-        let r1cs = R1csOf::<C>::open(&path).unwrap();
+        let r1cs = R1cs::<C>::open(&path).unwrap();
 
         let theirs = sj(&["r1cs", "info", p(&path)]);
         let mut log = Logplease::new(Vec::new());
@@ -705,8 +705,16 @@ fn files_name_their_curve_and_bn254_refuses_them() {
             "{e}"
         )
     };
-    wrong(snarkrs_ceremony::ptau::Ptau::open(&ptau).err().unwrap());
-    wrong(snarkrs_ceremony::r1cs::R1cs::open(&r1cs).err().unwrap());
+    wrong(
+        snarkrs_ceremony::ptau::Ptau::<Bn254>::open(&ptau)
+            .err()
+            .unwrap(),
+    );
+    wrong(
+        snarkrs_ceremony::r1cs::R1cs::<Bn254>::open(&r1cs)
+            .err()
+            .unwrap(),
+    );
     wrong(
         phase1::verify_options_of::<Bn254>(&ptau, &phase1::PtauVerifyOptions::default())
             .unwrap_err(),
@@ -780,7 +788,7 @@ fn exact_power_setup_matches_snarkjs() {
     let f = |name: &str| dir.join(name);
     let template = format!("{}/p_", dir.display());
     let ptau = ptau_truncate_powers(
-        &PtauOf::<C>::open(&big).unwrap(),
+        &Ptau::<C>::open(&big).unwrap(),
         &template,
         &[15],
         &mut Vec::new(),
@@ -789,7 +797,7 @@ fn exact_power_setup_matches_snarkjs() {
     .remove(0);
     let r1cs = f("chain.r1cs");
     chain_r1cs(&r1cs, 20_000);
-    assert_eq!(R1csOf::<C>::open(&r1cs).unwrap().header().cir_power(), 15);
+    assert_eq!(R1cs::<C>::open(&r1cs).unwrap().header().cir_power(), 15);
     let msm = C::cpu_msm();
     let msm = msm.as_ref();
     let spilled = Spill {

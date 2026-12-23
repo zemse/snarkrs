@@ -215,12 +215,12 @@ fn derived_domain_matches_every_shipped_header() {
             continue;
         }
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let r1cs = snarkrs_ceremony::r1cs::R1cs::open(&r1cs).unwrap();
+        let r1cs = snarkrs_ceremony::r1cs::R1cs::<Bn254>::open(&r1cs).unwrap();
         let power = setup::circuit_power(
             r1cs.header().n_constraints as usize,
             r1cs.header().n_public(),
         );
-        let header = snarkrs_ceremony::Groth16Header::read(
+        let header = snarkrs_formats::zkey::Header::<snarkrs_field::Bn254>::read(
             BinFile::open(&zkey, b"zkey", 2)
                 .unwrap()
                 .unique_section(2)
