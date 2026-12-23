@@ -6,9 +6,8 @@
 //! precomputes. BN254's MSM layout is in this file and BLS12-381's in [`crate::bls_cpu`].
 
 // Not `std::time`: `Instant::now()` compiles for wasm32-unknown-unknown and then panics at
-// run time, and this backend is on the browser's path too. It is the single-threaded wasm CPU
-// row in ../../../webgpu-trial, which exists to separate what the GPU contributes from what
-// snarkjs' 12 workers do. web-time is a re-export of `std::time` on every other target, so no
+// run time, and this backend is on the browser's path too, as the single-threaded wasm CPU
+// prover that separates what the GPU contributes from what snarkjs' 12 workers do. web-time is a re-export of `std::time` on every other target, so no
 // native number changes.
 use web_time::Instant;
 

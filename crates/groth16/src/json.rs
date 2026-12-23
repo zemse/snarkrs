@@ -18,8 +18,8 @@
 //!
 //! # Why this is in `snarkrs-groth16` and not next to the CLI
 //!
-//! It lived in the CLI crate until U13, which is fine while a proof only ever leaves this
-//! workspace through a file. The browser prover has no filesystem and hands its proof to
+//! A CLI-only copy would do while a proof only ever leaves this workspace through a file.
+//! The browser prover has no filesystem and hands its proof to
 //! `snarkjs.groth16.verify` across the JS boundary as a string, so it needs exactly these
 //! three rules and nothing else in the CLI. Two copies of a `c0`/`c1` ordering is how
 //! one of them ends up wrong, and the copy that would have been wrong is the one no `cargo

@@ -1633,8 +1633,8 @@ impl<C: Curve> VerifyingKeyOf<C> {
 
     /// Same as [`VerifyingKey::from_json_unchecked`], on text the caller already has.
     ///
-    /// The page in `../webgpu-trial` cross-checks snarkjs' proofs against our own verifier,
-    /// and it has `vkey.json` as a string from `fetch`, not as a path.
+    /// For a caller that has `vkey.json` as a string, from `fetch` in a browser say, rather
+    /// than as a path.
     pub fn from_json_str_unchecked(text: &str) -> Result<Self, ZkeyError> {
         Self::parse_json(text, Strictness::Compatible)
     }
