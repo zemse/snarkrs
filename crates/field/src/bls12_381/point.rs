@@ -10,7 +10,7 @@
 //! cancellation corners included.
 
 use super::raw::{RawFq, RawFq2};
-use super::{g1, g2, Fq, Fq2};
+use super::{g1, g2, Fq};
 use crate::mont::MontField;
 use crate::raw::RawField;
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
@@ -355,15 +355,5 @@ impl RawFq {
     /// The limbs of an ark constant, for `const` items.
     pub const fn from_fq_const(x: Fq) -> RawFq {
         RawFq(x.0 .0)
-    }
-}
-
-impl RawFq2 {
-    /// The limbs of an ark constant, for `const` items.
-    pub const fn from_fq2_const(x: Fq2) -> RawFq2 {
-        RawFq2 {
-            c0: RawFq(x.c0.0 .0),
-            c1: RawFq(x.c1.0 .0),
-        }
     }
 }

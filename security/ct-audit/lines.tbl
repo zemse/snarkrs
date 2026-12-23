@@ -185,8 +185,8 @@ crates/groth16/src/ct.rs:0 | position | no source line: a digit read by its plac
 crates/field/src/bls12_381/raw.rs:244-258 | position | from_fq, to_fq
 crates/field/src/bls12_381/raw.rs:283-363 | position | RawFq arithmetic
 crates/field/src/bls12_381/raw.rs:365-415 | position | RawFq2 conversions and inverse from the norm
-crates/field/src/bls12_381/raw.rs:417-520 | position | RawFq2 arithmetic
-crates/field/src/bls12_381/raw.rs:521-530 | position | RawField for RawFq2
+crates/field/src/bls12_381/raw.rs:417-511 | position | RawFq2 arithmetic
+crates/field/src/bls12_381/raw.rs:512-521 | position | RawField for RawFq2
 crates/field/src/mont.rs:41-142 | documented | MontField on the four raw fields: inv_ct tests nothing, as Fe's inv_secret did; inv_vartime's test for zero (BN254's expect, BLS12-381's unwrap_or) is on public denominators only; select, zero_mask and the volatile wipe by position
 crates/field/src/raw.rs:711-714 | documented | MontField's inv_vartime on BN254: the expect on zero, public denominators only
 crates/field/src/raw.rs:303-422 | position | BN254 RawFq conversions and arithmetic

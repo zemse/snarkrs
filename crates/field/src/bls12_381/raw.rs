@@ -476,15 +476,6 @@ impl RawFq2 {
         self.add(self)
     }
 
-    /// A product by an `Fq` element.
-    #[inline(always)]
-    pub fn mul_fq(self, k: RawFq) -> Self {
-        RawFq2 {
-            c0: self.c0.mul(k),
-            c1: self.c1.mul(k),
-        }
-    }
-
     /// `c0^2 + c1^2`, the norm down to `Fq`.
     #[inline(always)]
     pub fn norm(self) -> RawFq {
@@ -628,22 +619,15 @@ impl RawField for RawFr {
     }
 }
 
-/// The `Fr` slice's limbs, in place: [`RawFr`] is `repr(transparent)` over the same
-/// `[u64; 4]` ark stores.
-#[inline(always)]
-pub fn fr_slice_as_raw(v: &[Fr]) -> &[RawFr] {
-    // SAFETY: `Fr` is `Fp(BigInt([u64; 4]), PhantomData)`, whose only non-ZST field is the
-    // limb array, and `RawFr` is `repr(transparent)` over `[u64; 4]`; same size and align is
-    // asserted below.
-    const _: () = assert!(core::mem::size_of::<Fr>() == 32 && core::mem::align_of::<Fr>() == 8);
-    unsafe { core::slice::from_raw_parts(v.as_ptr().cast(), v.len()) }
-}
-
-/// [`fr_slice_as_raw`], mutably.
+/// The `Fr` slice's limbs, in place and mutably: [`RawFr`] is `repr(transparent)` over the
+/// same `[u64; 4]` ark stores.
 #[inline(always)]
 pub fn fr_slice_as_raw_mut(v: &mut [Fr]) -> &mut [RawFr] {
-    // SAFETY: as in `fr_slice_as_raw`; values written through it stay reduced, which is
-    // every `RawFr` operation's postcondition.
+    // SAFETY: `Fr` is `Fp(BigInt([u64; 4]), PhantomData)`, whose only non-ZST field is the
+    // limb array, and `RawFr` is `repr(transparent)` over `[u64; 4]`; same size and align is
+    // asserted below. Values written through it stay reduced, which is every `RawFr`
+    // operation's postcondition.
+    const _: () = assert!(core::mem::size_of::<Fr>() == 32 && core::mem::align_of::<Fr>() == 8);
     unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len()) }
 }
 

@@ -365,6 +365,7 @@ mod tests {
     use ark_ec::{AdditiveGroup, AffineRepr, CurveGroup, VariableBaseMSM};
     use ark_ff::{One, UniformRand};
     use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
+    use snarkrs_field::bls12_381::G1Projective;
 
     fn rand_points<P: BlsCurve>(n: usize, rng: &mut impl Rng) -> Vec<Affine<P>>
     where

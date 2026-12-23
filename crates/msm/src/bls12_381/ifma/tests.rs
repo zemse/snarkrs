@@ -4,7 +4,7 @@
 //! holds; the box runs print which.
 
 use super::*;
-use crate::bls12_381::{msm_with, Bases, MsmCurve, RECODE_BITS};
+use crate::bls12_381::{msm_view_with, Bases, MsmCurve, RECODE_BITS};
 use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ec::{CurveGroup, PrimeGroup, VariableBaseMSM};
 use ark_ff::{AdditiveGroup, PrimeField, UniformRand, Zero};
@@ -450,8 +450,8 @@ fn msm_case<P: MsmCurve<ScalarField = Fr>>(n: usize, seed: u64) {
     for (name, s) in &patterns {
         let want = Projective::<P>::msm_unchecked(&pts, s);
         for work in [Work::Variable, Work::Constant] {
-            let f = msm_with(&fast, s, work);
-            let g = msm_with(&slow, s, work);
+            let f = msm_view_with(fast.all(), s, work);
+            let g = msm_view_with(slow.all(), s, work);
             assert_eq!(f, want, "{name} {work:?} n {n}");
             assert_eq!(f, g, "{name} {work:?} n {n}: not the scalar fill's point");
         }

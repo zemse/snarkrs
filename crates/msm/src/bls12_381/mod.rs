@@ -41,7 +41,7 @@ use rayon::prelude::*;
 use snarkrs_field::bls12_381::fill::BucketFill;
 use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz, GLV_LAMBDA};
 use snarkrs_field::bls12_381::subgroup::SubgroupError;
-use snarkrs_field::bls12_381::{g1, g2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::bls12_381::{g1, g2, Fr};
 use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::RawField;
 
@@ -555,11 +555,6 @@ pub fn msm<P: MsmCurve>(bases: &Bases<P>, scalars: &[Fr]) -> Projective<P> {
     msm_view(bases.all(), scalars)
 }
 
-/// [`msm`] with the given [`Work`].
-pub fn msm_with<P: MsmCurve>(bases: &Bases<P>, scalars: &[Fr], work: Work) -> Projective<P> {
-    msm_view_with(bases.all(), scalars, work)
-}
-
 /// [`msm`] over a range of a [`Bases`].
 pub fn msm_view<P: MsmCurve>(bases: BasesView<'_, P>, scalars: &[Fr]) -> Projective<P> {
     msm_view_with(bases, scalars, Work::Variable)
@@ -761,22 +756,13 @@ pub type G1Bases = Bases<g1::Config>;
 /// G2 bases, for the backend.
 pub type G2Bases = Bases<g2::Config>;
 
-/// [`msm_affine`] on G1.
-pub fn msm_g1(bases: &[G1Affine], scalars: &[Fr]) -> G1Projective {
-    msm_affine(bases, scalars)
-}
-
-/// [`msm_affine`] on G2.
-pub fn msm_g2(bases: &[G2Affine], scalars: &[Fr]) -> G2Projective {
-    msm_affine(bases, scalars)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ark_ec::{AdditiveGroup, AffineRepr, CurveGroup, PrimeGroup, VariableBaseMSM};
     use ark_ff::UniformRand;
     use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
+    use snarkrs_field::bls12_381::G1Affine;
 
     #[test]
     fn signed_digits_rebuild_the_value() {
@@ -906,8 +892,16 @@ mod tests {
             assert_eq!(scan.idx.len(), 2 * finite, "{name}");
             assert_eq!(scan.val.len(), 2 * finite, "{name}");
             let want = Projective::<P>::msm_unchecked(&b, s);
-            assert_eq!(msm_with(&bases, s, Work::Constant), want, "{name}");
-            assert_eq!(msm_with(&bases, s, Work::Variable), want, "{name}");
+            assert_eq!(
+                msm_view_with(bases.all(), s, Work::Constant),
+                want,
+                "{name}"
+            );
+            assert_eq!(
+                msm_view_with(bases.all(), s, Work::Variable),
+                want,
+                "{name}"
+            );
         }
         assert!(prescan(bases.all(), &patterns[0].1, Work::Variable)
             .idx
@@ -1001,8 +995,12 @@ mod tests {
         let r = n / 4..n - 3;
         let want_r = Projective::<P>::msm_unchecked(&b[r.clone()], &s[r.clone()]);
         for work in [Work::Variable, Work::Constant] {
-            assert_eq!(msm_with(&bare, &s, work), want, "n {n} {work:?}");
-            assert_eq!(msm_with(&stored, &s, work), want, "n {n} {work:?}");
+            assert_eq!(msm_view_with(bare.all(), &s, work), want, "n {n} {work:?}");
+            assert_eq!(
+                msm_view_with(stored.all(), &s, work),
+                want,
+                "n {n} {work:?}"
+            );
             let got = msm_view_with(bare.view(r.clone()), &s[r.clone()], work);
             assert_eq!(got, want_r, "n {n} {work:?} range");
         }
@@ -1022,9 +1020,9 @@ mod tests {
 
     #[test]
     fn empty_and_zero() {
-        assert!(msm_g1(&[], &[]).is_zero());
+        assert!(msm_affine::<g1::Config>(&[], &[]).is_zero());
         let p = [G1Affine::generator(); 4];
-        assert!(msm_g1(&p, &[Fr::from(0u64); 4]).is_zero());
-        assert!(msm_g1(&[G1Affine::identity(); 4], &[Fr::from(5u64); 4]).is_zero());
+        assert!(msm_affine(&p, &[Fr::from(0u64); 4]).is_zero());
+        assert!(msm_affine(&[G1Affine::identity(); 4], &[Fr::from(5u64); 4]).is_zero());
     }
 }

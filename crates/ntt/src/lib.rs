@@ -174,7 +174,8 @@ impl CpuNtt {
     }
 
     /// [`Self::new`] on the portable butterflies only, whatever the machine has.
-    pub fn scalar() -> Self {
+    #[cfg(test)]
+    pub(crate) fn scalar() -> Self {
         Self {
             #[cfg(target_arch = "x86_64")]
             ifma: None,
