@@ -47,7 +47,7 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 
 use snarkrs_formats::binfile::{self, BinFile, Cursor, Scan};
-use snarkrs_formats::ZkeyError;
+use snarkrs_formats::FormatError;
 
 use crate::phase1::{POWER_MAX, POWER_MIN};
 use crate::transcript::{
@@ -656,7 +656,7 @@ impl<C: CeremonyCurve> Ptau<C> {
     ) -> Result<Vec<PtauContribution<C>>, CeremonyError> {
         let section = match self.section(S_CONTRIBUTIONS) {
             Ok(data) => data,
-            Err(CeremonyError::Zkey(ZkeyError::MissingSection(_))) => return Ok(Vec::new()),
+            Err(CeremonyError::Zkey(FormatError::MissingSection(_))) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
         let mut data = section;
@@ -694,7 +694,7 @@ impl<C: CeremonyCurve> Ptau<C> {
     pub fn last_challenge(&self) -> Result<Digest, CeremonyError> {
         let section = match self.section(S_CONTRIBUTIONS) {
             Ok(data) => data,
-            Err(CeremonyError::Zkey(ZkeyError::MissingSection(_))) => {
+            Err(CeremonyError::Zkey(FormatError::MissingSection(_))) => {
                 return Ok(crate::phase1::first_challenge_hash::<C>(self.header.power))
             }
             Err(e) => return Err(e),

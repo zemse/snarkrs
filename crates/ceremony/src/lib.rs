@@ -70,7 +70,7 @@ pub mod zkey;
 use ark_ec::short_weierstrass::{Affine, SWCurveConfig};
 use snarkrs_field::CurveId;
 use snarkrs_formats::binfile::{Cursor, G1_BYTES, G2_BYTES};
-use snarkrs_formats::ZkeyError;
+use snarkrs_formats::FormatError;
 
 pub use accel::{CpuGroupFft, CpuKeyScale};
 pub use bls::BlsCeremony;
@@ -96,7 +96,7 @@ pub enum CeremonyError {
     /// the supported one, a missing or duplicated section, a short section body, a header
     /// on another curve or none, a protocol other than groth16.
     #[error(transparent)]
-    Zkey(#[from] snarkrs_formats::ZkeyError),
+    Zkey(#[from] snarkrs_formats::FormatError),
     /// A backend the caller selected could not do the work. Never a numeric failure: see
     /// [`snarkrs_msm::AccelError`].
     #[error(transparent)]
@@ -456,11 +456,11 @@ pub fn check_modulus<C: CeremonyCurve>(
         .into_iter()
         .find(|id| prime == id.q_le() || prime == id.r_le());
     Err(match found {
-        Some(found) if found != C::ID => ZkeyError::WrongCurve {
+        Some(found) if found != C::ID => FormatError::WrongCurve {
             expected: C::ID,
             found: Some(found),
         },
-        _ => ZkeyError::UnsupportedCurve,
+        _ => FormatError::UnsupportedCurve,
     }
     .into())
 }

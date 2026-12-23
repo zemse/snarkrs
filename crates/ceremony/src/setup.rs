@@ -3628,7 +3628,7 @@ pub fn hash_h_points_into<C: CeremonyCurve>(
         .sections()
         .iter()
         .find(|s| s.id == ptau::S_TAU_G1)
-        .ok_or(snarkrs_formats::ZkeyError::MissingSection(ptau::S_TAU_G1))?
+        .ok_or(snarkrs_formats::FormatError::MissingSection(ptau::S_TAU_G1))?
         .start;
     let bytes = file.bytes();
 

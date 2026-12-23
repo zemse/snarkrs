@@ -666,7 +666,7 @@ pub trait Group<C: CeremonyCurve>: SeamGroup<C> {
     /// and none at all where [`CeremonyCurve::SWEEP_PROVES_SUBGROUP`] does not hold.
     const SWEEPS: usize;
 
-    fn decode_lem(b: &[u8]) -> Result<Affine<Self::Config>, snarkrs_formats::ZkeyError>;
+    fn decode_lem(b: &[u8]) -> Result<Affine<Self::Config>, snarkrs_formats::FormatError>;
     fn encode_lem(p: &Affine<Self::Config>, out: &mut [u8]);
     fn encode_uncompressed(p: &Affine<Self::Config>, out: &mut [u8]);
     fn encode_compressed(p: &Affine<Self::Config>, out: &mut [u8]);
@@ -743,7 +743,7 @@ impl<C: CeremonyCurve> Group<C> for G1 {
     const SWEEPS: usize = 0;
 
     #[inline(always)]
-    fn decode_lem(b: &[u8]) -> Result<C::G1Affine, snarkrs_formats::ZkeyError> {
+    fn decode_lem(b: &[u8]) -> Result<C::G1Affine, snarkrs_formats::FormatError> {
         snarkrs_formats::binfile::g1::<C>(b)
     }
     #[inline(always)]
@@ -807,7 +807,7 @@ impl<C: CeremonyCurve> Group<C> for G2 {
     };
 
     #[inline(always)]
-    fn decode_lem(b: &[u8]) -> Result<C::G2Affine, snarkrs_formats::ZkeyError> {
+    fn decode_lem(b: &[u8]) -> Result<C::G2Affine, snarkrs_formats::FormatError> {
         snarkrs_formats::binfile::g2::<C>(b)
     }
     #[inline(always)]

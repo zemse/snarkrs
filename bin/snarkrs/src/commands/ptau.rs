@@ -279,7 +279,7 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
                 // A file that cannot be read is not a verdict on it.
                 Err(
                     e @ (CeremonyError::Io(_)
-                    | CeremonyError::Zkey(snarkrs_formats::ZkeyError::Io(_))),
+                    | CeremonyError::Zkey(snarkrs_formats::FormatError::Io(_))),
                 ) => return Err(e).with_context(|| format!("reading {}", ptau.display())),
                 // A file that does not verify is a verdict, as in snarkjs: the reason on
                 // an ERROR line and exit 1.

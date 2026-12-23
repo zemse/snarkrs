@@ -688,7 +688,7 @@ fn files_name_their_curve_and_bn254_refuses_them() {
         assert!(
             matches!(
                 e,
-                CeremonyError::Zkey(snarkrs_formats::ZkeyError::WrongCurve {
+                CeremonyError::Zkey(snarkrs_formats::FormatError::WrongCurve {
                     expected: CurveId::Bn254,
                     found: Some(CurveId::Bls12_381)
                 })

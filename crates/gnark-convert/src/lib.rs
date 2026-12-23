@@ -163,7 +163,7 @@ pub enum ConvertError {
     #[error(transparent)]
     Gnark(#[from] snarkrs_gnark::GnarkError),
     #[error(transparent)]
-    Zkey(#[from] snarkrs_formats::ZkeyError),
+    Zkey(#[from] snarkrs_formats::FormatError),
     #[error(transparent)]
     Ceremony(#[from] snarkrs_ceremony::CeremonyError),
     #[error(transparent)]

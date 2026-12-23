@@ -15,7 +15,7 @@ use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
 use snarkrs_ceremony::{contribute as zkey_mpc, phase1, spill::Spill};
 use snarkrs_cli::{log, CeremonyKind};
 use snarkrs_field::CurveId;
-use snarkrs_formats::ZkeyError;
+use snarkrs_formats::FormatError;
 
 /// `--name` and `--entropy` as snarkjs reads them: `-n=VALUE`, and a bare `-n` is the
 /// string "true", which is what `options.name` holds in that case.
@@ -185,6 +185,6 @@ impl SnarkjsLog for CliLog {
 
 /// The curve a ceremony input's header names. A file whose curve cannot be read is left to
 /// the BN254 command, whose own open says what is wrong with it.
-fn curve_or_bn254(curve: Result<CurveId, ZkeyError>) -> CurveId {
+fn curve_or_bn254(curve: Result<CurveId, FormatError>) -> CurveId {
     curve.unwrap_or(CurveId::Bn254)
 }

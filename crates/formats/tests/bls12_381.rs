@@ -20,7 +20,7 @@ use snarkrs_formats::export_json::{
     wtns_export_json, zkey_export_json, zkey_export_verificationkey,
 };
 use snarkrs_formats::probe;
-use snarkrs_formats::{bls12_381, ZkeyError};
+use snarkrs_formats::{bls12_381, FormatError};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts-bls12381")
@@ -209,8 +209,8 @@ fn a_file_of_the_other_curve_is_refused_by_name() {
         "a_file_of_the_other_curve_is_refused_by_name",
         &["circuit.wtns"],
     ) {
-        let wrong = |e: ZkeyError, expected, found| match e {
-            ZkeyError::WrongCurve {
+        let wrong = |e: FormatError, expected, found| match e {
+            FormatError::WrongCurve {
                 expected: x,
                 found: f,
             } => assert_eq!((x, f), (expected, Some(found)), "{}", dir.display()),
@@ -237,7 +237,7 @@ fn a_file_of_the_other_curve_is_refused_by_name() {
     let bn254 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts/tiny_mul");
     if bn254.join("circuit.zkey").is_file() {
         match bls12_381::ProvingKey::load(&bn254.join("circuit.zkey")) {
-            Err(ZkeyError::WrongCurve { expected, found }) => {
+            Err(FormatError::WrongCurve { expected, found }) => {
                 assert_eq!(
                     (expected, found),
                     (CurveId::Bls12_381, Some(CurveId::Bn254))

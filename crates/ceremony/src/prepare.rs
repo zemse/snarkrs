@@ -76,7 +76,7 @@ use crate::ptau::{
 use crate::spill::{self, Scratch, Source, Spill, SpillGroup};
 use crate::write::{BinFileWriter, Region};
 use crate::{ptau, CeremonyCurve, CeremonyError, SG1, SG2};
-use snarkrs_formats::{binfile, ZkeyError};
+use snarkrs_formats::{binfile, FormatError};
 
 /// `createBinFile(newPTauFilename, "ptau", 1, 11)` (`powersoftau_preparephase2.js:29`).
 /// Not `PTAU_MAX_VERSION`: that is the highest version this crate will *read*.
@@ -161,7 +161,7 @@ pub trait PrepareCurve: RawCurve<RF: GlvField> {
     /// Bytes of one point on disk.
     const SG: usize;
     /// One point from its bytes on disk, for the blocks decoded straight into [`Xyzz`].
-    fn decode(b: &[u8]) -> Result<Affine<Self>, ZkeyError>;
+    fn decode(b: &[u8]) -> Result<Affine<Self>, FormatError>;
     /// One point into its bytes on disk.
     fn encode(p: &Affine<Self>, out: &mut [u8]);
 }
@@ -187,7 +187,7 @@ impl PrepareCurve for snarkrs_field::g1::Config {
         out.write_g1_slice::<Bn254>(block)
     }
     const SG: usize = SG1;
-    fn decode(b: &[u8]) -> Result<G1Affine, ZkeyError> {
+    fn decode(b: &[u8]) -> Result<G1Affine, FormatError> {
         binfile::g1::<Bn254>(b)
     }
     fn encode(p: &G1Affine, out: &mut [u8]) {
@@ -216,7 +216,7 @@ impl PrepareCurve for snarkrs_field::g2::Config {
         out.write_g2_slice::<Bn254>(block)
     }
     const SG: usize = SG2;
-    fn decode(b: &[u8]) -> Result<G2Affine, ZkeyError> {
+    fn decode(b: &[u8]) -> Result<G2Affine, FormatError> {
         binfile::g2::<Bn254>(b)
     }
     fn encode(p: &G2Affine, out: &mut [u8]) {

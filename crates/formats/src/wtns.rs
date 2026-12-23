@@ -37,7 +37,7 @@ pub struct Header<'a> {
 }
 
 impl<'a> Header<'a> {
-    pub fn read(file: &'a BinFile) -> Result<Self, super::ZkeyError> {
+    pub fn read(file: &'a BinFile) -> Result<Self, super::FormatError> {
         let mut cur = Cursor::new(file.unique_section(S_HEADER)?, S_HEADER);
         let n8 = cur.u32()?;
         let prime = cur.take(n8 as usize)?;
@@ -109,20 +109,20 @@ impl<C: Curve> From<Vec<C::ScalarField>> for WitnessOf<C> {
 impl<C: Curve> WitnessOf<C> {
     /// Native only; the browser has no filesystem, so it uses [`Witness::from_bytes`].
     #[cfg(not(target_family = "wasm"))]
-    pub fn load(path: &std::path::Path) -> Result<Self, super::ZkeyError> {
+    pub fn load(path: &std::path::Path) -> Result<Self, super::FormatError> {
         Self::from_binfile(BinFile::open(path, MAGIC, VERSION)?)
     }
 
     /// A `.wtns` already in memory. The witness is small next to the zkey (4.5 MB at
     /// 140,261 constraints against 94.4 MB), but it is regenerated per proof in the
     /// browser, so it needs the same byte path.
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, super::ZkeyError> {
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, super::FormatError> {
         Self::from_binfile(BinFile::from_bytes(bytes, MAGIC, VERSION)?)
     }
 
     /// A `.wtns` already indexed, for a caller that read [`Header`] to pick the curve.
     /// The file's bytes are scrubbed whether or not it decodes.
-    pub fn from_binfile(mut file: BinFile) -> Result<Self, super::ZkeyError> {
+    pub fn from_binfile(mut file: BinFile) -> Result<Self, super::FormatError> {
         let parsed = Self::decode(&file);
         // Decoded or not, the bytes are the witness, and an owned buffer would otherwise go
         // back to the allocator as it is.
@@ -130,11 +130,11 @@ impl<C: Curve> WitnessOf<C> {
         parsed
     }
 
-    fn decode(file: &BinFile) -> Result<Self, super::ZkeyError> {
+    fn decode(file: &BinFile) -> Result<Self, super::FormatError> {
         // Both curves' scalars are 32 bytes, so the prime is what tells them apart. The
         // width is refused before the prime is read, so a bogus one never runs off the
         // section.
-        let wrong = |found| super::ZkeyError::WrongCurve {
+        let wrong = |found| super::FormatError::WrongCurve {
             expected: C::ID,
             found,
         };
@@ -159,7 +159,7 @@ impl<C: Curve> WitnessOf<C> {
         // failure is far cheaper to see now than as a proof that does not verify.
         let values = Self::from(values);
         if values.first() != Some(&C::ScalarField::ONE) {
-            return Err(super::ZkeyError::Malformed {
+            return Err(super::FormatError::Malformed {
                 section: 2,
                 reason: "witness[0] is not 1".into(),
             });

@@ -649,7 +649,7 @@ fn a_header_whose_counts_cannot_be_computed_with_is_refused() {
         assert!(
             matches!(
                 Header::<Bn254>::read(&edited),
-                Err(snarkrs_formats::ZkeyError::Malformed { section: 2, .. })
+                Err(snarkrs_formats::FormatError::Malformed { section: 2, .. })
             ),
             "byte {at} set to {value} was accepted"
         );
@@ -724,7 +724,7 @@ fn a_header_point_off_the_curve_or_off_the_subgroup_is_refused() {
     assert!(
         matches!(
             Header::<Bn254>::read(&edited),
-            Err(snarkrs_formats::ZkeyError::Malformed { section: 2, .. })
+            Err(snarkrs_formats::FormatError::Malformed { section: 2, .. })
         ),
         "an off-curve alpha_1 was accepted"
     );
@@ -736,7 +736,7 @@ fn a_header_point_off_the_curve_or_off_the_subgroup_is_refused() {
     assert!(
         matches!(
             Header::<Bn254>::read(&edited),
-            Err(snarkrs_formats::ZkeyError::Malformed { section: 2, .. })
+            Err(snarkrs_formats::FormatError::Malformed { section: 2, .. })
         ),
         "an off-subgroup gamma_2 was accepted"
     );

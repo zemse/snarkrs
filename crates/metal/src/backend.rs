@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use snarkrs_field::{Fr, G1Projective, G2Affine, G2Projective};
-use snarkrs_formats::{Blinding, Coefficients, LoadOptions, ProvingKey, ZkeyError};
+use snarkrs_formats::{Blinding, Coefficients, FormatError, LoadOptions, ProvingKey};
 use snarkrs_groth16::g2_split::{late, G2Aim, G2Law, G2Share};
 use snarkrs_groth16::{Backend, HPoly, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
 use snarkrs_msm::{CpuMsm, Groups, MsmBackend};
@@ -205,7 +205,7 @@ impl MetalBackend {
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     #[error(transparent)]
-    Key(#[from] ZkeyError),
+    Key(#[from] FormatError),
     #[error(transparent)]
     Prove(#[from] ProveError),
 }

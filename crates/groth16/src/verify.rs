@@ -25,7 +25,7 @@ pub enum VerifyError {
     #[error("proof element {0}")]
     InvalidProof(&'static str),
     #[error(transparent)]
-    UnsafeKey(#[from] snarkrs_formats::ZkeyError),
+    UnsafeKey(#[from] snarkrs_formats::FormatError),
 }
 
 /// Check a proof against a verifying key and public inputs, validating both first.

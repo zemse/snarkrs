@@ -26,25 +26,25 @@
 use num_bigint::BigUint;
 use serde_json::Value;
 
-use crate::ZkeyError;
+use crate::FormatError;
 
 /// `snarkjs zkey export soliditycalldata <public.json> <proof.json>` for a groth16 proof:
 /// the text it prints, without the trailing newline `console.log` adds.
-pub fn groth16_solidity_calldata(proof: &Value, public: &Value) -> Result<String, ZkeyError> {
-    let at = |path: &[usize], key: &str| -> Result<String, ZkeyError> {
+pub fn groth16_solidity_calldata(proof: &Value, public: &Value) -> Result<String, FormatError> {
+    let at = |path: &[usize], key: &str| -> Result<String, FormatError> {
         let mut v = proof
             .get(key)
-            .ok_or_else(|| ZkeyError::BadJson(format!("proof has no {key}")))?;
+            .ok_or_else(|| FormatError::BadJson(format!("proof has no {key}")))?;
         for &i in path {
             v = v
                 .get(i)
-                .ok_or_else(|| ZkeyError::BadJson(format!("proof {key} has no element {i}")))?;
+                .ok_or_else(|| FormatError::BadJson(format!("proof {key} has no element {i}")))?;
         }
         p256(v)
     };
     let inputs = public
         .as_array()
-        .ok_or_else(|| ZkeyError::BadJson("public signals are not an array".into()))?
+        .ok_or_else(|| FormatError::BadJson("public signals are not an array".into()))?
         .iter()
         .map(p256)
         .collect::<Result<Vec<_>, _>>()?
@@ -79,19 +79,19 @@ pub fn groth16_solidity_calldata(proof: &Value, public: &Value) -> Result<String
 pub fn groth16_solidity_calldata_bls12_381(
     proof: &Value,
     public: &Value,
-) -> Result<String, ZkeyError> {
-    let fp = |path: &[usize], key: &str| -> Result<String, ZkeyError> {
+) -> Result<String, FormatError> {
+    let fp = |path: &[usize], key: &str| -> Result<String, FormatError> {
         let mut v = proof
             .get(key)
-            .ok_or_else(|| ZkeyError::BadJson(format!("proof has no {key}")))?;
+            .ok_or_else(|| FormatError::BadJson(format!("proof has no {key}")))?;
         for &i in path {
             v = v
                 .get(i)
-                .ok_or_else(|| ZkeyError::BadJson(format!("proof {key} has no element {i}")))?;
+                .ok_or_else(|| FormatError::BadJson(format!("proof {key} has no element {i}")))?;
         }
         let n = strict_number(v)?;
         if n.bits() > 384 {
-            return Err(ZkeyError::BadJson(format!(
+            return Err(FormatError::BadJson(format!(
                 "proof {key} coordinate {n} does not fit an EIP-2537 field element"
             )));
         }
@@ -100,12 +100,12 @@ pub fn groth16_solidity_calldata_bls12_381(
     };
     let inputs = public
         .as_array()
-        .ok_or_else(|| ZkeyError::BadJson("public signals are not an array".into()))?
+        .ok_or_else(|| FormatError::BadJson("public signals are not an array".into()))?
         .iter()
         .map(|v| {
             let n = strict_number(v)?;
             if n.bits() > 256 {
-                return Err(ZkeyError::BadJson(format!(
+                return Err(FormatError::BadJson(format!(
                     "public signal {n} does not fit a uint256"
                 )));
             }
@@ -128,10 +128,10 @@ pub fn groth16_solidity_calldata_bls12_381(
 }
 
 /// A decimal or `0x` hex string as a number.
-fn strict_number(v: &Value) -> Result<BigUint, ZkeyError> {
+fn strict_number(v: &Value) -> Result<BigUint, FormatError> {
     let s = v
         .as_str()
-        .ok_or_else(|| ZkeyError::BadJson(format!("{v} is not a number string")))?;
+        .ok_or_else(|| FormatError::BadJson(format!("{v} is not a number string")))?;
     let parsed = if let Some(h) = s.strip_prefix("0x") {
         is_all(h, |c| c.is_ascii_hexdigit()).then(|| BigUint::parse_bytes(h.as_bytes(), 16))
     } else {
@@ -139,7 +139,7 @@ fn strict_number(v: &Value) -> Result<BigUint, ZkeyError> {
     };
     parsed
         .flatten()
-        .ok_or_else(|| ZkeyError::BadJson(format!("{s:?} is not a decimal or 0x hex number")))
+        .ok_or_else(|| FormatError::BadJson(format!("{s:?} is not a decimal or 0x hex number")))
 }
 
 /// `n < 2^256` as `"0x"` and 64 hex digits, quoted.
@@ -148,7 +148,7 @@ fn word(n: &BigUint) -> String {
 }
 
 /// `p256` over what `unstringifyBigInts` left behind, quoted.
-fn p256(v: &Value) -> Result<String, ZkeyError> {
+fn p256(v: &Value) -> Result<String, FormatError> {
     let hex = match v {
         Value::String(s) => {
             let parsed = if let Some(h) = s.strip_prefix("0x") {
@@ -169,13 +169,13 @@ fn p256(v: &Value) -> Result<String, ZkeyError> {
             } else if let Some(i) = n.as_i64() {
                 format!("-{}", js_int_hex(i.unsigned_abs() as f64, i.unsigned_abs()))
             } else {
-                return Err(ZkeyError::BadJson(format!(
+                return Err(FormatError::BadJson(format!(
                     "{n} is not an integer; snarkjs would print it as a base-16 float"
                 )));
             }
         }
         other => {
-            return Err(ZkeyError::BadJson(format!(
+            return Err(FormatError::BadJson(format!(
                 "{other} is not a number snarkjs can print as calldata"
             )))
         }

@@ -28,7 +28,7 @@ use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, Curve, CurveId};
 use snarkrs_formats::binfile::BinFile;
 use snarkrs_formats::wtns::{self, WitnessOf};
-use snarkrs_formats::ZkeyError;
+use snarkrs_formats::FormatError;
 
 use crate::WitnessError;
 
@@ -246,7 +246,7 @@ fn no_output(bin: &Path) -> WitnessError {
     ))
 }
 
-fn malformed(bin: &Path, curve: CurveId, e: ZkeyError) -> WitnessError {
+fn malformed(bin: &Path, curve: CurveId, e: FormatError) -> WitnessError {
     WitnessError::Format {
         context: format!(
             "the witness generator {} wrote a file that is not a {curve} witness",

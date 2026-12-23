@@ -29,7 +29,7 @@ use ark_ff::BigInt;
 use rayon::prelude::*;
 use snarkrs_field::*;
 
-use crate::ZkeyError;
+use crate::FormatError;
 
 pub const FQ_BYTES: usize = 32;
 pub const G1_BYTES: usize = FQ_BYTES * 2;
@@ -139,7 +139,7 @@ impl BinFile {
         path: &std::path::Path,
         magic: &[u8; 4],
         max_version: u32,
-    ) -> Result<Self, ZkeyError> {
+    ) -> Result<Self, FormatError> {
         Self::open_with(path, magic, max_version, Scan::Strict)
     }
 
@@ -150,7 +150,7 @@ impl BinFile {
         magic: &[u8; 4],
         max_version: u32,
         scan: Scan,
-    ) -> Result<Self, ZkeyError> {
+    ) -> Result<Self, FormatError> {
         let file = std::fs::File::open(path)?;
         // Safety: we only ever hand out shared slices of the mapping, and the mapping
         // outlives them. A concurrent truncation of the file would be UB, which is the
@@ -169,7 +169,7 @@ impl BinFile {
         bytes: Vec<u8>,
         magic: &[u8; 4],
         max_version: u32,
-    ) -> Result<Self, ZkeyError> {
+    ) -> Result<Self, FormatError> {
         Self::index(Backing::Owned(bytes), magic, max_version, Scan::Strict)
     }
 
@@ -179,7 +179,7 @@ impl BinFile {
         magic: &[u8; 4],
         max_version: u32,
         scan: Scan,
-    ) -> Result<Self, ZkeyError> {
+    ) -> Result<Self, FormatError> {
         Self::index(Backing::Owned(bytes), magic, max_version, scan)
     }
 
@@ -193,7 +193,7 @@ impl BinFile {
         magic: &[u8; 4],
         max_version: u32,
         scan: Scan,
-    ) -> Result<Self, ZkeyError> {
+    ) -> Result<Self, FormatError> {
         match Self::chain(&data, magic, max_version, scan) {
             Ok((sections, declared_sections, truncation)) => Ok(Self {
                 data,
@@ -222,20 +222,20 @@ impl BinFile {
         magic: &[u8; 4],
         max_version: u32,
         scan: Scan,
-    ) -> Result<(Vec<Section>, usize, Option<Truncation>), ZkeyError> {
+    ) -> Result<(Vec<Section>, usize, Option<Truncation>), FormatError> {
         if data.len() < 12 {
-            return Err(ZkeyError::TooShort(data.len()));
+            return Err(FormatError::TooShort(data.len()));
         }
         let got: [u8; 4] = data[0..4].try_into().expect("slice is 4 bytes");
         if &got != magic {
-            return Err(ZkeyError::BadMagic {
+            return Err(FormatError::BadMagic {
                 expected: *magic,
                 found: got,
             });
         }
         let version = u32_at(data, 4);
         if version > max_version {
-            return Err(ZkeyError::Malformed {
+            return Err(FormatError::Malformed {
                 section: 0,
                 reason: format!("version {version} exceeds supported {max_version}"),
             });
@@ -257,7 +257,7 @@ impl BinFile {
                     });
                     break;
                 }
-                return Err(ZkeyError::Malformed {
+                return Err(FormatError::Malformed {
                     section: 0,
                     reason: format!("section header {i} runs past end of file"),
                 });
@@ -265,7 +265,7 @@ impl BinFile {
             let id = u32_at(data, pos);
             let len = u64_at(data, pos + 4) as usize;
             pos += 12;
-            let end = pos.checked_add(len).ok_or_else(|| ZkeyError::Malformed {
+            let end = pos.checked_add(len).ok_or_else(|| FormatError::Malformed {
                 section: id,
                 reason: "section length overflows".into(),
             })?;
@@ -284,7 +284,7 @@ impl BinFile {
                     });
                     break;
                 }
-                return Err(ZkeyError::Malformed {
+                return Err(FormatError::Malformed {
                     section: id,
                     reason: format!("length {len} runs past end of file"),
                 });
@@ -331,7 +331,7 @@ impl BinFile {
 
     /// The one section with this id. Duplicates are a format error for every section we
     /// read, so rejecting them here beats silently taking the first.
-    pub fn unique_section(&self, id: u32) -> Result<&[u8], ZkeyError> {
+    pub fn unique_section(&self, id: u32) -> Result<&[u8], FormatError> {
         let mut found = None;
         for &Section {
             id: sid,
@@ -341,7 +341,7 @@ impl BinFile {
         {
             if sid == id {
                 if found.is_some() {
-                    return Err(ZkeyError::Malformed {
+                    return Err(FormatError::Malformed {
                         section: id,
                         reason: "duplicated section".into(),
                     });
@@ -349,7 +349,7 @@ impl BinFile {
                 found = Some(&self.data[start..start + len]);
             }
         }
-        found.ok_or(ZkeyError::MissingSection(id))
+        found.ok_or(FormatError::MissingSection(id))
     }
 
     /// [`BinFile::unique_section`] for a section that is read once and then dropped. On a
@@ -357,7 +357,7 @@ impl BinFile {
     /// RSS when the returned value is dropped; through the whole-file mapping they stay
     /// resident until the `BinFile` goes. At the end of a zkey parse that is the whole
     /// file on top of everything decoded from it.
-    pub fn map_section(&self, id: u32) -> Result<SectionBytes<'_>, ZkeyError> {
+    pub fn map_section(&self, id: u32) -> Result<SectionBytes<'_>, FormatError> {
         let data = self.unique_section(id)?;
         #[cfg(not(target_family = "wasm"))]
         if let (Some(file), false) = (&self.file, data.is_empty()) {
@@ -412,7 +412,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    pub fn take(&mut self, n: usize) -> Result<&'a [u8], ZkeyError> {
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
         let end = self.pos.checked_add(n).ok_or_else(|| self.short(n))?;
         if end > self.data.len() {
             return Err(self.short(n));
@@ -422,15 +422,15 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 
-    pub fn u8(&mut self) -> Result<u8, ZkeyError> {
+    pub fn u8(&mut self) -> Result<u8, FormatError> {
         Ok(self.take(1)?[0])
     }
 
-    pub fn u32(&mut self) -> Result<u32, ZkeyError> {
+    pub fn u32(&mut self) -> Result<u32, FormatError> {
         Ok(u32_at(self.take(4)?, 0))
     }
 
-    pub fn u64(&mut self) -> Result<u64, ZkeyError> {
+    pub fn u64(&mut self) -> Result<u64, FormatError> {
         Ok(u64_at(self.take(8)?, 0))
     }
 
@@ -438,8 +438,8 @@ impl<'a> Cursor<'a> {
         self.data.len() - self.pos
     }
 
-    fn short(&self, want: usize) -> ZkeyError {
-        ZkeyError::Malformed {
+    fn short(&self, want: usize) -> FormatError {
+        FormatError::Malformed {
             section: self.section,
             reason: format!(
                 "wanted {want} bytes at offset {}, only {} left",
@@ -489,19 +489,19 @@ pub fn bigint(b: &[u8]) -> BigInt<4> {
 ///
 /// Panics unless `b` is at least `C::N8Q` long.
 #[inline(always)]
-pub fn fq<C: Curve>(b: &[u8]) -> Result<C::BaseField, ZkeyError> {
-    C::fq_from_montgomery_le(b).ok_or(ZkeyError::NonCanonical("base field"))
+pub fn fq<C: Curve>(b: &[u8]) -> Result<C::BaseField, FormatError> {
+    C::fq_from_montgomery_le(b).ok_or(FormatError::NonCanonical("base field"))
 }
 
 /// A scalar stored in ordinary (non-Montgomery) form, over any prime field of up to
 /// `8 * limbs` bytes. Rejects a value at or above the modulus rather than reducing it,
 /// because a witness that needs reducing is a bug upstream, not something to paper over.
-pub fn fr_normal<F: PrimeField>(b: &[u8], section: u32) -> Result<F, ZkeyError> {
+pub fn fr_normal<F: PrimeField>(b: &[u8], section: u32) -> Result<F, FormatError> {
     let mut limbs = F::BigInt::default();
     for (i, limb) in limbs.as_mut().iter_mut().enumerate() {
         *limb = u64_at(b, i * 8);
     }
-    F::from_bigint(limbs).ok_or_else(|| ZkeyError::Malformed {
+    F::from_bigint(limbs).ok_or_else(|| FormatError::Malformed {
         section,
         reason: "field element is not below the scalar modulus".into(),
     })
@@ -522,8 +522,8 @@ pub fn fr_normal<F: PrimeField>(b: &[u8], section: u32) -> Result<F, ZkeyError> 
 pub fn fr_double_montgomery<C: Curve>(
     b: &[u8],
     r_inv: &C::ScalarField,
-) -> Result<C::ScalarField, ZkeyError> {
-    let v = C::fr_from_montgomery_le(b).ok_or(ZkeyError::NonCanonical("scalar field"))?;
+) -> Result<C::ScalarField, FormatError> {
+    let v = C::fr_from_montgomery_le(b).ok_or(FormatError::NonCanonical("scalar field"))?;
     Ok(v * r_inv)
 }
 
@@ -542,7 +542,7 @@ pub fn r_inv<C: Curve>() -> C::ScalarField {
 ///
 /// Panics unless `b` is at least `2 * C::N8Q` long.
 #[inline(always)]
-pub fn g1<C: Curve>(b: &[u8]) -> Result<C::G1Affine, ZkeyError> {
+pub fn g1<C: Curve>(b: &[u8]) -> Result<C::G1Affine, FormatError> {
     let n = C::N8Q;
     let x = fq::<C>(&b[..n])?;
     let y = fq::<C>(&b[n..2 * n])?;
@@ -560,7 +560,7 @@ pub fn g1<C: Curve>(b: &[u8]) -> Result<C::G1Affine, ZkeyError> {
 ///
 /// Panics unless `b` is at least `4 * C::N8Q` long.
 #[inline(always)]
-pub fn g2<C: Curve>(b: &[u8]) -> Result<C::G2Affine, ZkeyError> {
+pub fn g2<C: Curve>(b: &[u8]) -> Result<C::G2Affine, FormatError> {
     let n = C::N8Q;
     let x = ark_ff::Fp2::new(fq::<C>(&b[..n])?, fq::<C>(&b[n..2 * n])?);
     let y = ark_ff::Fp2::new(fq::<C>(&b[2 * n..3 * n])?, fq::<C>(&b[3 * n..4 * n])?);
@@ -621,16 +621,23 @@ pub fn fr_double_montgomery_into<C: Curve>(v: &C::ScalarField, r: &C::ScalarFiel
 
 /// Checks a section holds exactly `n` records of `stride` bytes. Getting this wrong is
 /// how an off-by-one in one section quietly shifts every later one.
-pub fn expect_records(data: &[u8], n: usize, stride: usize, section: u32) -> Result<(), ZkeyError> {
+pub fn expect_records(
+    data: &[u8],
+    n: usize,
+    stride: usize,
+    section: u32,
+) -> Result<(), FormatError> {
     // `n` is a header field, so the product is attacker-controlled. A 64-bit `usize`
     // cannot overflow it, but this crate is also built for wasm32, where a wrapped `want`
     // of 0 would make the one length gate every section goes through pass vacuously.
-    let want = n.checked_mul(stride).ok_or_else(|| ZkeyError::Malformed {
-        section,
-        reason: format!("{n} records of {stride} bytes overflows usize"),
-    })?;
+    let want = n
+        .checked_mul(stride)
+        .ok_or_else(|| FormatError::Malformed {
+            section,
+            reason: format!("{n} records of {stride} bytes overflows usize"),
+        })?;
     if data.len() != want {
-        return Err(ZkeyError::Malformed {
+        return Err(FormatError::Malformed {
             section,
             reason: format!(
                 "expected {n} records of {stride} bytes ({want}), got {}",

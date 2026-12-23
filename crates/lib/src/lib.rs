@@ -102,7 +102,7 @@ pub use json::{read_proof, read_public, write_proof, write_public};
 pub use snarkrs_field::{Curve, CurveId, Fr};
 pub use snarkrs_formats::{
     wtns::{Witness, WitnessOf},
-    ProvingKey, ProvingKeyOf, VerifyingKey, VerifyingKeyOf, ZkeyError,
+    FormatError, ProvingKey, ProvingKeyOf, VerifyingKey, VerifyingKeyOf,
 };
 pub use snarkrs_groth16::{
     ark_cpu::ArkCpuBackend,

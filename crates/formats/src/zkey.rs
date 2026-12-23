@@ -6,7 +6,7 @@
 //! (`1, 2, 4, 3, 9, 8, 5, 6, 7, 10`, `zkey_new.js:76-168`).
 
 use crate::binfile::{self, BinFile, Cursor};
-use crate::{Blinding, ZkeyError};
+use crate::{Blinding, FormatError};
 use snarkrs_field::*;
 
 /// `.zkey` magic.
@@ -38,10 +38,10 @@ pub const PROTOCOL_GROTH16: u32 = 1;
 /// Section 1 holds one u32 and nothing else. Checked before the header, because a plonk
 /// or fflonk zkey has a different section 2 that would otherwise parse far enough to give
 /// a confusing error.
-pub fn check_protocol(file: &BinFile) -> Result<(), ZkeyError> {
+pub fn check_protocol(file: &BinFile) -> Result<(), FormatError> {
     let id = Cursor::new(file.unique_section(S_PROTOCOL)?, S_PROTOCOL).u32()?;
     if id != PROTOCOL_GROTH16 {
-        return Err(ZkeyError::UnsupportedProtocol(id));
+        return Err(FormatError::UnsupportedProtocol(id));
     }
     Ok(())
 }
@@ -102,14 +102,14 @@ impl<C: Curve> Header<C> {
     /// Parse section 2, rejecting a `q` or `r` that is not `C`'s, counts that do not fit
     /// together, a domain that is not a power of two, and any of the six points off the
     /// curve or outside the prime-order subgroup.
-    pub fn read(section: &[u8]) -> Result<Self, ZkeyError> {
+    pub fn read(section: &[u8]) -> Result<Self, FormatError> {
         let mut cur = Cursor::new(section, S_HEADER);
         crate::check_modulus::<C>(&mut cur, crate::Modulus::Q)?;
         crate::check_modulus::<C>(&mut cur, crate::Modulus::R)?;
         let n_vars = cur.u32()?;
         let n_public = cur.u32()?;
         let domain_size = cur.u32()?;
-        let malformed = |reason: String| ZkeyError::Malformed {
+        let malformed = |reason: String| FormatError::Malformed {
             section: S_HEADER,
             reason,
         };
@@ -179,7 +179,7 @@ impl<C: Curve> Header<C> {
     /// Refuse a key with `gamma_g2 == delta_g2`, which is what a key with no phase-2
     /// contribution looks like, before a verifier is exported from it. Reading such a header
     /// is fine: setup writes one and `zkey contribute` reads it.
-    pub(crate) fn check_blinded(&self) -> Result<(), ZkeyError> {
+    pub(crate) fn check_blinded(&self) -> Result<(), FormatError> {
         if self.gamma_g2 == self.delta_g2 {
             return Err(crate::unblinded_export_error());
         }
@@ -227,7 +227,7 @@ impl<C: Curve> Header<C> {
 pub fn export_points<C: Curve>(
     file: &BinFile,
     blinding: Blinding,
-) -> Result<(Header<C>, Vec<C::G1Affine>), ZkeyError> {
+) -> Result<(Header<C>, Vec<C::G1Affine>), FormatError> {
     check_protocol(file)?;
     let header = Header::<C>::read(file.unique_section(S_HEADER)?)?;
     if blinding == Blinding::Require {
@@ -249,7 +249,7 @@ pub fn export_points<C: Curve>(
         (header.delta_g2.is_zero(), "delta_g2"),
     ] {
         if zero {
-            return Err(ZkeyError::Malformed {
+            return Err(FormatError::Malformed {
                 section: S_HEADER,
                 reason: format!(
                     "{what} is the point at infinity, which no honest setup produces; no \
@@ -259,7 +259,7 @@ pub fn export_points<C: Curve>(
         }
     }
     if let Some(i) = ic.iter().position(|p| !crate::valid_g1::<C>(p)) {
-        return Err(ZkeyError::Malformed {
+        return Err(FormatError::Malformed {
             section: S_IC,
             reason: format!("IC point {i} is off the curve or outside the order-r subgroup"),
         });

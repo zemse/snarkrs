@@ -8,7 +8,7 @@
 //! pages for nothing. Through this sink the parse's one write is the upload.
 
 use snarkrs_field::{Fr, G1Affine};
-use snarkrs_formats::{CsrInto, KeySink, PointsInto, ZkeyError};
+use snarkrs_formats::{CsrInto, FormatError, KeySink, PointsInto};
 use snarkrs_groth16::ProveError;
 
 use crate::layout::{PackedFr, PackedG1Affine};
@@ -24,7 +24,7 @@ pub(crate) struct DeviceSink<'d> {
     /// Sections 5, 6, 8 and 9, the A, B-in-G1, L and H bases.
     pub(crate) g1: [Option<G1Bases>; 4],
     pub(crate) csr: Option<[Csr; 2]>,
-    /// The allocation that failed, if one did. The loader only carries a [`ZkeyError`], so
+    /// The allocation that failed, if one did. The loader only carries a [`FormatError`], so
     /// the device's own error waits here for the caller.
     pub(crate) failed: Option<ProveError>,
 }
@@ -39,10 +39,10 @@ impl<'d> DeviceSink<'d> {
         }
     }
 
-    fn fail(&mut self, e: ProveError) -> ZkeyError {
+    fn fail(&mut self, e: ProveError) -> FormatError {
         let text = e.to_string();
         self.failed = Some(e);
-        ZkeyError::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, text))
+        FormatError::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, text))
     }
 }
 
@@ -62,7 +62,7 @@ impl KeySink for DeviceSink<'_> {
         &mut self,
         section: u32,
         n: usize,
-    ) -> Result<Option<PointsInto<'_, PackedG1Affine>>, ZkeyError> {
+    ) -> Result<Option<PointsInto<'_, PackedG1Affine>>, FormatError> {
         let Some(at) = SECTIONS.iter().position(|&s| s == section) else {
             return Ok(None);
         };
@@ -80,7 +80,7 @@ impl KeySink for DeviceSink<'_> {
         &mut self,
         rows: usize,
         nnz: [usize; 2],
-    ) -> Result<Option<[CsrInto<'_, PackedFr>; 2]>, ZkeyError> {
+    ) -> Result<Option<[CsrInto<'_, PackedFr>; 2]>, FormatError> {
         let made = Csr::zeroed(self.device, rows, nnz[0])
             .and_then(|a| Ok([a, Csr::zeroed(self.device, rows, nnz[1])?]));
         let csr = match made {

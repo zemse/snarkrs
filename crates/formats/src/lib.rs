@@ -218,7 +218,7 @@ impl<F: PrimeField> CoefficientsOf<F> {
 
     /// Check both matrices' CSR bounds against the domain and witness length. Paid once
     /// per key, before a backend uploads or gathers a hand-built key's coefficients.
-    pub fn check_structure(&self, domain_size: usize, n_vars: usize) -> Result<(), ZkeyError> {
+    pub fn check_structure(&self, domain_size: usize, n_vars: usize) -> Result<(), FormatError> {
         for matrix in Matrix::BOTH {
             let m = matrix.index();
             Self::check_matrix(
@@ -234,7 +234,7 @@ impl<F: PrimeField> CoefficientsOf<F> {
                 .par_iter()
                 .position_first(|&id| id as usize >= n);
             if let Some(k) = past {
-                return Err(ZkeyError::Malformed {
+                return Err(FormatError::Malformed {
                     section: 4,
                     reason: format!(
                         "matrix {} nonzero {k} references value {} beyond the {n} values",
@@ -257,8 +257,8 @@ impl<F: PrimeField> CoefficientsOf<F> {
         values: usize,
         domain_size: usize,
         n_vars: usize,
-    ) -> Result<(), ZkeyError> {
-        let bad = |reason| ZkeyError::Malformed { section: 4, reason };
+    ) -> Result<(), FormatError> {
+        let bad = |reason| FormatError::Malformed { section: 4, reason };
         let rows_plus_one = domain_size
             .checked_add(1)
             .ok_or_else(|| bad(format!("domain size {domain_size} overflows CSR row count")))?;
@@ -327,7 +327,7 @@ pub trait KeySink<C: Curve = Bn254> {
         &mut self,
         section: u32,
         n: usize,
-    ) -> Result<Option<PointsInto<'_, Self::G1>>, ZkeyError>;
+    ) -> Result<Option<PointsInto<'_, Self::G1>>, FormatError>;
 
     /// Room for both matrices, indexed by [`Matrix::index`]: `rows + 1` row pointers each,
     /// and `nnz[m]` signals and values for matrix `m`.
@@ -335,7 +335,7 @@ pub trait KeySink<C: Curve = Bn254> {
         &mut self,
         rows: usize,
         nnz: [usize; 2],
-    ) -> Result<Option<[CsrInto<'_, Self::Fr>; 2]>, ZkeyError>;
+    ) -> Result<Option<[CsrInto<'_, Self::Fr>; 2]>, FormatError>;
 }
 
 /// Where one query section goes. `infinity[i]` is whether point `i` is the identity.
@@ -368,14 +368,14 @@ impl<C: Curve> KeySink<C> for Keep {
         &mut self,
         _: u32,
         _: usize,
-    ) -> Result<Option<PointsInto<'_, C::G1Affine>>, ZkeyError> {
+    ) -> Result<Option<PointsInto<'_, C::G1Affine>>, FormatError> {
         Ok(None)
     }
     fn coefficients(
         &mut self,
         _: usize,
         _: [usize; 2],
-    ) -> Result<Option<[CsrInto<'_, C::ScalarField>; 2]>, ZkeyError> {
+    ) -> Result<Option<[CsrInto<'_, C::ScalarField>; 2]>, FormatError> {
         Ok(None)
     }
 }
@@ -424,7 +424,7 @@ pub enum FormatError {
     #[error("malformed section {section}: {reason}")]
     Malformed { section: u32, reason: String },
     /// A stored field element whose limbs are at or above the modulus. Separate from
-    /// [`ZkeyError::Malformed`] because the decoders that raise it are handed a bare slice
+    /// [`FormatError::Malformed`] because the decoders that raise it are handed a bare slice
     /// and do not know which section it came from.
     #[error("{0} element is not below the modulus")]
     NonCanonical(&'static str),
@@ -434,9 +434,6 @@ pub enum FormatError {
     #[error("unsafe verifying key: {0}")]
     UnsafeVerifyingKey(&'static str),
 }
-
-/// [`FormatError`] under the name it had when the zkey was the only format read.
-pub type ZkeyError = FormatError;
 
 /// Section 4 record: three u32 indices then one 32-byte scalar.
 const COEF_RECORD: usize = 12 + FR_BYTES;
@@ -554,7 +551,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// Native only. There is no filesystem on `wasm32-unknown-unknown`, so the browser
     /// uses [`ProvingKey::from_bytes`] instead.
     #[cfg(not(target_family = "wasm"))]
-    pub fn load(path: &std::path::Path) -> Result<Self, ZkeyError> {
+    pub fn load(path: &std::path::Path) -> Result<Self, FormatError> {
         Self::load_with(path, LoadOptions::default(), &mut Keep)
     }
 
@@ -566,7 +563,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// about 0.3 to 0.6 s more than `load` on js_16x16_d32 against 3.9 s per point; a BN254
     /// G2 point is still ark's per-point test, 70 to 90 us, spread over the rayon pool.
     #[cfg(not(target_family = "wasm"))]
-    pub fn load_subgroup_checked(path: &std::path::Path) -> Result<Self, ZkeyError> {
+    pub fn load_subgroup_checked(path: &std::path::Path) -> Result<Self, FormatError> {
         Self::load_with(path, SUBGROUP, &mut Keep)
     }
 
@@ -578,7 +575,7 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// An off-curve query point is not caught at load this way. It yields an off-curve
     /// proof element, which the checked `prove` in `snarkrs-groth16` still refuses to return.
     #[cfg(not(target_family = "wasm"))]
-    pub fn load_unchecked(path: &std::path::Path) -> Result<Self, ZkeyError> {
+    pub fn load_unchecked(path: &std::path::Path) -> Result<Self, FormatError> {
         Self::load_with(path, UNCHECKED, &mut Keep)
     }
 
@@ -590,12 +587,12 @@ impl<C: Curve> ProvingKeyOf<C> {
     /// force the caller to hold a second live owner for as long as the `ProvingKey`
     /// exists. In a 4 GiB wasm32 address space that doubling is worth avoiding on its own,
     /// and the caller has no use for the bytes afterwards anyway.
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, ZkeyError> {
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, FormatError> {
         Self::from_bytes_with(bytes, LoadOptions::default(), &mut Keep)
     }
 
     /// [`ProvingKey::from_bytes`] with the checks [`ProvingKey::load_unchecked`] skips.
-    pub fn from_bytes_unchecked(bytes: Vec<u8>) -> Result<Self, ZkeyError> {
+    pub fn from_bytes_unchecked(bytes: Vec<u8>) -> Result<Self, FormatError> {
         Self::from_bytes_with(bytes, UNCHECKED, &mut Keep)
     }
 
@@ -607,7 +604,7 @@ impl<C: Curve> ProvingKeyOf<C> {
         path: &std::path::Path,
         options: LoadOptions,
         sink: &mut S,
-    ) -> Result<Self, ZkeyError> {
+    ) -> Result<Self, FormatError> {
         Self::parse(
             BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
             options,
@@ -621,7 +618,7 @@ impl<C: Curve> ProvingKeyOf<C> {
         bytes: Vec<u8>,
         options: LoadOptions,
         sink: &mut S,
-    ) -> Result<Self, ZkeyError> {
+    ) -> Result<Self, FormatError> {
         Self::parse(
             BinFile::from_bytes(bytes, zkey::MAGIC, zkey::MAX_VERSION)?,
             options,
@@ -635,7 +632,7 @@ impl<C: Curve> ProvingKeyOf<C> {
         file: BinFile,
         options: LoadOptions,
         sink: &mut S,
-    ) -> Result<Self, ZkeyError> {
+    ) -> Result<Self, FormatError> {
         let check = options.points;
         zkey::check_protocol(&file)?;
 
@@ -655,7 +652,7 @@ impl<C: Curve> ProvingKeyOf<C> {
         let delta_g1 = g1::<C>(s2.take(g1_bytes)?)?;
         let delta_g2 = g2::<C>(s2.take(g2_bytes)?)?;
         if s2.remaining() != 0 {
-            return Err(ZkeyError::Malformed {
+            return Err(FormatError::Malformed {
                 section: 2,
                 reason: format!("{} trailing bytes after the groth16 header", s2.remaining()),
             });
@@ -684,14 +681,14 @@ impl<C: Curve> ProvingKeyOf<C> {
         // reached through the other door.
         let n_ic = n_public
             .checked_add(1)
-            .ok_or_else(|| ZkeyError::Malformed {
+            .ok_or_else(|| FormatError::Malformed {
                 section: 2,
                 reason: format!("n_public {n_public} is impossibly large"),
             })?;
         // The L query covers the private wires only, so an n_vars that does not leave
         // room for `1 + n_public` would underflow the section 8 length below.
         if n_vars < n_ic {
-            return Err(ZkeyError::Malformed {
+            return Err(FormatError::Malformed {
                 section: 2,
                 reason: format!("n_vars {n_vars} does not cover 1 + n_public {n_public}"),
             });
@@ -760,7 +757,7 @@ impl<C: Curve> ProvingKeyOf<C> {
             (delta_g1.infinity, "delta_g1"),
         ] {
             if is_inf {
-                return Err(ZkeyError::Malformed {
+                return Err(FormatError::Malformed {
                     section: 2,
                     reason: format!(
                         "{what} is the point at infinity, which no honest setup produces; \
@@ -775,7 +772,7 @@ impl<C: Curve> ProvingKeyOf<C> {
             (delta_g2.infinity, "delta_g2"),
         ] {
             if is_inf {
-                return Err(ZkeyError::Malformed {
+                return Err(FormatError::Malformed {
                     section: 2,
                     reason: format!(
                         "{what} is the point at infinity, which no honest setup produces; \
@@ -795,7 +792,7 @@ impl<C: Curve> ProvingKeyOf<C> {
             (9, h_query.all_infinity, h_query.n),
         ] {
             if n > 0 && all_inf {
-                return Err(ZkeyError::Malformed {
+                return Err(FormatError::Malformed {
                     section,
                     reason: format!(
                         "every one of the {n} points in this query section is the point at \
@@ -808,7 +805,7 @@ impl<C: Curve> ProvingKeyOf<C> {
             check_g1::<C>(p, 3, &format!("ic[{i}]"))?;
         }
         if options.blinding == Blinding::Require && gamma_g2 == delta_g2 {
-            return Err(ZkeyError::Malformed {
+            return Err(FormatError::Malformed {
                 section: 2,
                 reason: "gamma_g2 equals delta_g2, which is what a key with no phase-2 \
                          contribution looks like; anyone can forge a proof against it. \
@@ -858,9 +855,9 @@ fn max_log_domain_size<C: Curve>() -> u32 {
 /// Refuses a header `domainSize` that is not a power of two, or that no prover can handle.
 /// A larger domain has no 2n-th root of unity, so accepting it buys nothing and costs an
 /// allocation, and would only fail later at prepare with a less useful message.
-fn check_domain_size<C: Curve>(domain_size: usize) -> Result<(), ZkeyError> {
+fn check_domain_size<C: Curve>(domain_size: usize) -> Result<(), FormatError> {
     if domain_size == 0 || !domain_size.is_power_of_two() {
-        return Err(ZkeyError::Malformed {
+        return Err(FormatError::Malformed {
             section: 2,
             reason: format!("domain size {domain_size} is not a power of two"),
         });
@@ -868,7 +865,7 @@ fn check_domain_size<C: Curve>(domain_size: usize) -> Result<(), ZkeyError> {
     let log_size = domain_size.trailing_zeros();
     let max = max_log_domain_size::<C>();
     if log_size > max {
-        return Err(ZkeyError::Malformed {
+        return Err(FormatError::Malformed {
             section: 2,
             reason: format!(
                 "domain size 2^{log_size} exceeds 2^{max}: the prover needs a \
@@ -904,10 +901,13 @@ impl Modulus {
 
 /// Reads `u32 n8, modulus[n8]` and rejects anything but `C`'s prime. A modulus of the
 /// other curve is named in the error.
-pub(crate) fn check_modulus<C: Curve>(c: &mut Cursor<'_>, which: Modulus) -> Result<(), ZkeyError> {
+pub(crate) fn check_modulus<C: Curve>(
+    c: &mut Cursor<'_>,
+    which: Modulus,
+) -> Result<(), FormatError> {
     let want = which.of(C::ID);
     let wrong = |found| {
-        Err(ZkeyError::WrongCurve {
+        Err(FormatError::WrongCurve {
             expected: C::ID,
             found,
         })
@@ -944,7 +944,7 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
     n: usize,
     check: PointCheck,
     sink: &mut S,
-) -> Result<G1Section<C::G1Affine>, ZkeyError> {
+) -> Result<G1Section<C::G1Affine>, FormatError> {
     let section = file.map_section(id)?;
     let data = &*section;
     let g1_bytes = 2 * C::N8Q;
@@ -1018,7 +1018,7 @@ fn read_g2_section<C: Curve>(
     id: u32,
     n: usize,
     check: PointCheck,
-) -> Result<Vec<C::G2Affine>, ZkeyError> {
+) -> Result<Vec<C::G2Affine>, FormatError> {
     let section = file.map_section(id)?;
     let data = &*section;
     let g2_bytes = 4 * C::N8Q;
@@ -1042,18 +1042,18 @@ fn read_g2_section<C: Curve>(
 }
 
 /// A query point a [`PointCheck`] refused: off the curve, or on it and outside the subgroup.
-fn invalid_point(section: u32, i: usize, on_curve: bool) -> ZkeyError {
+fn invalid_point(section: u32, i: usize, on_curve: bool) -> FormatError {
     match on_curve {
         false => off_curve(section, i),
-        true => ZkeyError::Malformed {
+        true => FormatError::Malformed {
             section,
             reason: format!("point {i} is not in the prime-order subgroup"),
         },
     }
 }
 
-fn off_curve(section: u32, i: usize) -> ZkeyError {
-    ZkeyError::Malformed {
+fn off_curve(section: u32, i: usize) -> FormatError {
+    FormatError::Malformed {
         section,
         reason: format!("point {i} is not on the curve"),
     }
@@ -1069,9 +1069,9 @@ fn valid_g2<C: Curve>(p: &C::G2Affine) -> bool {
 
 /// Refuse `p` unless it is on the curve and in the prime-order subgroup, naming it as
 /// `what` in section `section`.
-pub fn check_g1<C: Curve>(p: &C::G1Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
+pub fn check_g1<C: Curve>(p: &C::G1Affine, section: u32, what: &str) -> Result<(), FormatError> {
     if !valid_g1::<C>(p) {
-        return Err(ZkeyError::Malformed {
+        return Err(FormatError::Malformed {
             section,
             reason: format!("{what} is not a valid G1 point"),
         });
@@ -1080,9 +1080,9 @@ pub fn check_g1<C: Curve>(p: &C::G1Affine, section: u32, what: &str) -> Result<(
 }
 
 /// [`check_g1`] for G2.
-pub fn check_g2<C: Curve>(p: &C::G2Affine, section: u32, what: &str) -> Result<(), ZkeyError> {
+pub fn check_g2<C: Curve>(p: &C::G2Affine, section: u32, what: &str) -> Result<(), FormatError> {
     if !valid_g2::<C>(p) {
-        return Err(ZkeyError::Malformed {
+        return Err(FormatError::Malformed {
             section,
             reason: format!("{what} is not a valid G2 point"),
         });
@@ -1108,15 +1108,15 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
     n_vars: usize,
     domain_size: usize,
     sink: &mut S,
-) -> Result<CoefficientsOf<C::ScalarField>, ZkeyError> {
+) -> Result<CoefficientsOf<C::ScalarField>, FormatError> {
     let mut c = Cursor::new(data, 4);
     let n_coefs = c.u32()? as usize;
     expect_records(&data[4..], n_coefs, COEF_RECORD, 4)?;
 
-    let check_record = |i: usize| -> Result<(usize, usize), ZkeyError> {
+    let check_record = |i: usize| -> Result<(usize, usize), FormatError> {
         let (m, constraint, _, _) = coef_indices(data, i)?;
         if constraint >= domain_size {
-            return Err(ZkeyError::Malformed {
+            return Err(FormatError::Malformed {
                 section: 4,
                 reason: format!("constraint {constraint} is outside domain size {domain_size}"),
             });
@@ -1185,7 +1185,7 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
     };
     // The serial loop decoded values in record order, so a bad value before a bad index
     // was the error reported. Keep that order.
-    let index_error = |i: usize, err: ZkeyError| match (0..i).find_map(|j| value_of(j).err()) {
+    let index_error = |i: usize, err: FormatError| match (0..i).find_map(|j| value_of(j).err()) {
         Some(value_err) => value_err,
         None => err,
     };
@@ -1205,7 +1205,7 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
             Err(e) => return first_err.record(i, (e, false)),
         };
         if sig >= n_vars {
-            let e = ZkeyError::Malformed {
+            let e = FormatError::Malformed {
                 section: 4,
                 reason: format!("signal {sig} is outside n_vars {n_vars}"),
             };
@@ -1219,7 +1219,7 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
             .then(|| cursor[m][constraint].fetch_add(1, Ordering::Relaxed))
             .filter(|&slot| slot < row_ptr[m][constraint + 1]);
         let Some(slot) = slot else {
-            let e = ZkeyError::Malformed {
+            let e = FormatError::Malformed {
                 section: 4,
                 reason: format!("record {i} changed between the two passes over section 4"),
             };
@@ -1486,7 +1486,7 @@ unsafe fn sort_row(source: &Rows<'_>, signal: &Rows<'_>, lo: usize, hi: usize) {
 }
 
 /// `(matrix, constraint, signal, offset of the value)` for record `i`.
-fn coef_indices(data: &[u8], i: usize) -> Result<(usize, usize, usize, usize), ZkeyError> {
+fn coef_indices(data: &[u8], i: usize) -> Result<(usize, usize, usize, usize), FormatError> {
     let base = 4 + i * COEF_RECORD;
     let rd = |off: usize| -> u32 {
         u32::from_le_bytes(data[off..off + 4].try_into().expect("slice is 4 bytes"))
@@ -1495,7 +1495,7 @@ fn coef_indices(data: &[u8], i: usize) -> Result<(usize, usize, usize, usize), Z
     // snarkjs filters out matrix 2 (the C matrix) before writing, so anything but A or B
     // means we are reading at the wrong offset.
     if m > 1 {
-        return Err(ZkeyError::Malformed {
+        return Err(FormatError::Malformed {
             section: 4,
             reason: format!("record {i} has matrix id {m}, expected 0 or 1"),
         });
@@ -1507,8 +1507,8 @@ fn coef_indices(data: &[u8], i: usize) -> Result<(usize, usize, usize, usize), Z
 /// verificationkey` and `solidityverifier` writers here and in `snarkrs-ceremony`. snarkjs
 /// exports such a key; a verifier built from it accepts `A = alpha`, `B = beta`, `C = -L`
 /// for any public input.
-pub fn unblinded_export_error() -> ZkeyError {
-    ZkeyError::Malformed {
+pub fn unblinded_export_error() -> FormatError {
+    FormatError::Malformed {
         section: 2,
         reason: "gamma_g2 equals delta_g2, which is what a key with no phase-2 contribution \
                  looks like; a verifier exported from it accepts forged proofs. Contribute to \
@@ -1527,16 +1527,16 @@ impl<C: Curve> VerifyingKeyOf<C> {
     /// * `gamma_g2 == delta_g2`: no phase-2 contribution. `A = alpha`, `B = beta`,
     ///   `C = -L` then verifies for any public input. See [`ProvingKey::load`].
     /// * An empty `ic`, which has no constant-wire point.
-    pub fn check_structure(&self) -> Result<(), ZkeyError> {
+    pub fn check_structure(&self) -> Result<(), FormatError> {
         self.check_structure_with(Blinding::Require)
     }
 
     /// [`VerifyingKey::check_structure`], the `gamma_g2 != delta_g2` refusal as `blinding`
     /// says. [`Blinding::AllowForBenchmarks`] is for a key loaded the same way, benchmark
     /// only: anyone can forge a proof that passes against such a key.
-    pub fn check_structure_with(&self, blinding: Blinding) -> Result<(), ZkeyError> {
+    pub fn check_structure_with(&self, blinding: Blinding) -> Result<(), FormatError> {
         let allow_unblinded = blinding == Blinding::AllowForBenchmarks;
-        let bad = |what| Err(ZkeyError::UnsafeVerifyingKey(what));
+        let bad = |what| Err(FormatError::UnsafeVerifyingKey(what));
         if self.alpha_g1.infinity {
             return bad("alpha_g1 is the point at infinity");
         }
@@ -1568,7 +1568,7 @@ impl<C: Curve> VerifyingKeyOf<C> {
     /// Native only, because there is no filesystem in a browser. The browser path is
     /// [`VerifyingKey::from_json_str`], which this is a thin wrapper over.
     #[cfg(not(target_family = "wasm"))]
-    pub fn from_json(path: &std::path::Path) -> Result<Self, ZkeyError> {
+    pub fn from_json(path: &std::path::Path) -> Result<Self, FormatError> {
         Self::from_json_str(&std::fs::read_to_string(path)?)
     }
 
@@ -1576,12 +1576,12 @@ impl<C: Curve> VerifyingKeyOf<C> {
     /// development key that never had a phase-2 contribution. The points are still
     /// checked: that costs microseconds and an off-subgroup point is never wanted.
     #[cfg(not(target_family = "wasm"))]
-    pub fn from_json_unchecked(path: &std::path::Path) -> Result<Self, ZkeyError> {
+    pub fn from_json_unchecked(path: &std::path::Path) -> Result<Self, FormatError> {
         Self::from_json_str_unchecked(&std::fs::read_to_string(path)?)
     }
 
     /// Same as [`VerifyingKey::from_json`], on text the caller already has.
-    pub fn from_json_str(text: &str) -> Result<Self, ZkeyError> {
+    pub fn from_json_str(text: &str) -> Result<Self, FormatError> {
         Self::from_json_str_with(text, Strictness::Compatible, Blinding::Require)
     }
 
@@ -1589,7 +1589,7 @@ impl<C: Curve> VerifyingKeyOf<C> {
     ///
     /// For a caller that has `vkey.json` as a string, from `fetch` in a browser say, rather
     /// than as a path.
-    pub fn from_json_str_unchecked(text: &str) -> Result<Self, ZkeyError> {
+    pub fn from_json_str_unchecked(text: &str) -> Result<Self, FormatError> {
         Self::parse_json(text, Strictness::Compatible)
     }
 
@@ -1605,20 +1605,20 @@ impl<C: Curve> VerifyingKeyOf<C> {
         text: &str,
         strictness: Strictness,
         blinding: Blinding,
-    ) -> Result<Self, ZkeyError> {
+    ) -> Result<Self, FormatError> {
         let vk = Self::parse_json(text, strictness)?;
         vk.check_structure_with(blinding)?;
         Ok(vk)
     }
 
-    fn parse_json(text: &str, strictness: Strictness) -> Result<Self, ZkeyError> {
+    fn parse_json(text: &str, strictness: Strictness) -> Result<Self, FormatError> {
         let v: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| ZkeyError::BadJson(e.to_string()))?;
+            serde_json::from_str(text).map_err(|e| FormatError::BadJson(e.to_string()))?;
 
         match v.get("protocol").and_then(|p| p.as_str()) {
             Some("groth16") => {}
             other => {
-                return Err(ZkeyError::BadJson(format!(
+                return Err(FormatError::BadJson(format!(
                     "protocol is {other:?}, expected groth16"
                 )))
             }
@@ -1627,7 +1627,7 @@ impl<C: Curve> VerifyingKeyOf<C> {
         // bn128, bn254 or altbn128; the message keeps the name it writes.
         let curve = v.get("curve").and_then(|c| c.as_str());
         if curve.and_then(CurveId::from_snarkjs_name) != Some(C::ID) {
-            return Err(ZkeyError::BadJson(format!(
+            return Err(FormatError::BadJson(format!(
                 "curve is {curve:?}, expected {}",
                 C::ID.snarkjs_name()
             )));
@@ -1636,21 +1636,21 @@ impl<C: Curve> VerifyingKeyOf<C> {
         let ic_json = v
             .get("IC")
             .and_then(|i| i.as_array())
-            .ok_or_else(|| ZkeyError::BadJson("IC is missing or not an array".into()))?;
+            .ok_or_else(|| FormatError::BadJson("IC is missing or not an array".into()))?;
         let n_public = v
             .get("nPublic")
             .and_then(|n| n.as_u64())
-            .ok_or_else(|| ZkeyError::BadJson("nPublic is missing".into()))?
+            .ok_or_else(|| FormatError::BadJson("nPublic is missing".into()))?
             as usize;
         // `n_public` is attacker-supplied and `+ 1` is not free: in release, where overflow
         // checks are off, `usize::MAX + 1` wraps to 0 and an empty IC then satisfies this
         // guard. That produced a key with no points at all, which `aggregate_public` indexed
         // and died on.
-        let want_ic = n_public
-            .checked_add(1)
-            .ok_or_else(|| ZkeyError::BadJson(format!("nPublic {n_public} is impossibly large")))?;
+        let want_ic = n_public.checked_add(1).ok_or_else(|| {
+            FormatError::BadJson(format!("nPublic {n_public} is impossibly large"))
+        })?;
         if ic_json.len() != want_ic {
-            return Err(ZkeyError::BadJson(format!(
+            return Err(FormatError::BadJson(format!(
                 "IC has {} entries, nPublic {n_public} implies {want_ic}",
                 ic_json.len(),
             )));
@@ -1660,7 +1660,7 @@ impl<C: Curve> VerifyingKeyOf<C> {
             Strictness::Compatible => json::Identity::AnyXy,
             Strictness::Strict => json::Identity::Exact,
         };
-        let bad = |e: json::JsonError| ZkeyError::BadJson(e.0);
+        let bad = |e: json::JsonError| FormatError::BadJson(e.0);
         let g1 = |p: &serde_json::Value, what: &str| {
             json::g1::<C>(p, what, strictness, identity).map_err(bad)
         };
@@ -1682,9 +1682,9 @@ impl<C: Curve> VerifyingKeyOf<C> {
     }
 }
 
-fn field<'a>(v: &'a serde_json::Value, key: &str) -> Result<&'a serde_json::Value, ZkeyError> {
+fn field<'a>(v: &'a serde_json::Value, key: &str) -> Result<&'a serde_json::Value, FormatError> {
     v.get(key)
-        .ok_or_else(|| ZkeyError::BadJson(format!("{key} is missing")))
+        .ok_or_else(|| FormatError::BadJson(format!("{key} is missing")))
 }
 
 #[cfg(test)]
@@ -1701,7 +1701,8 @@ mod csr_tests {
     }
 
     fn rejects(c: &Coefficients, m: usize, message: &str) {
-        let ZkeyError::Malformed { section, reason } = c.check_structure(4, 2).unwrap_err() else {
+        let FormatError::Malformed { section, reason } = c.check_structure(4, 2).unwrap_err()
+        else {
             panic!("expected a malformed CSR error");
         };
         assert_eq!(section, 4);
@@ -1808,7 +1809,7 @@ mod csr_tests {
     fn rejects_overflowing_row_count() {
         assert!(matches!(
             coefficients().check_structure(usize::MAX, 2),
-            Err(ZkeyError::Malformed { section: 4, .. })
+            Err(FormatError::Malformed { section: 4, .. })
         ));
     }
 }

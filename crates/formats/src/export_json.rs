@@ -46,7 +46,7 @@ use snarkrs_field::*;
 
 use crate::binfile::{self, BinFile, Cursor};
 use crate::json_out::JsonWriter;
-use crate::{Blinding, ZkeyError};
+use crate::{Blinding, FormatError};
 
 /// `readZKey` opens with `maxVersion = 1` (`zkey_utils.js:342`).
 const ZKEY_EXPORT_MAX_VERSION: u32 = 1;
@@ -55,7 +55,7 @@ const ZKEY_VKEY_MAX_VERSION: u32 = 2;
 
 /// `snarkjs zkey export json <zkey> <json>`: write the groth16 key as `zkey_export_json.js`
 /// does. Streams; nothing is held beyond the mapped file and one point.
-pub fn zkey_export_json<W: Write>(zkey: &Path, out: W) -> Result<(), ZkeyError> {
+pub fn zkey_export_json<W: Write>(zkey: &Path, out: W) -> Result<(), FormatError> {
     let file = BinFile::open(zkey, b"zkey", ZKEY_EXPORT_MAX_VERSION)?;
     let mut w = JsonWriter::new(BufWriter::new(out));
     write_zkey(&file, &mut w)?;
@@ -63,12 +63,12 @@ pub fn zkey_export_json<W: Write>(zkey: &Path, out: W) -> Result<(), ZkeyError> 
     Ok(())
 }
 
-fn write_zkey<W: Write>(file: &BinFile, w: &mut JsonWriter<W>) -> Result<(), ZkeyError> {
+fn write_zkey<W: Write>(file: &BinFile, w: &mut JsonWriter<W>) -> Result<(), FormatError> {
     let mut s1 = Cursor::new(file.unique_section(1)?, 1);
     let protocol = s1.u32()?;
     if protocol != 1 {
         // plonk (2) and fflonk (10) have their own headers and their own export shape.
-        return Err(ZkeyError::UnsupportedProtocol(protocol));
+        return Err(FormatError::UnsupportedProtocol(protocol));
     }
     trailing(&s1, 1)?;
 
@@ -86,7 +86,7 @@ fn write_zkey<W: Write>(file: &BinFile, w: &mut JsonWriter<W>) -> Result<(), Zke
         (Some(CurveId::Bls12_381), Some(CurveId::Bls12_381)) => {
             write_zkey_on::<bls12_381::Bls12_381, W>(file, w, s2, n8q, q_le, n8r, r_le)
         }
-        _ => Err(ZkeyError::UnsupportedCurve),
+        _ => Err(FormatError::UnsupportedCurve),
     }
 }
 
@@ -98,7 +98,7 @@ fn write_zkey_on<C: Curve, W: Write>(
     q_le: &[u8],
     n8r: u32,
     r_le: &[u8],
-) -> Result<(), ZkeyError> {
+) -> Result<(), FormatError> {
     let (q, r) = (BigUint::from_bytes_le(q_le), BigUint::from_bytes_le(r_le));
     let (g1_bytes, g2_bytes) = (2 * C::N8Q, 4 * C::N8Q);
     let n_vars = s2.u32()?;
@@ -199,7 +199,7 @@ fn write_zkey_on<C: Curve, W: Write>(
 /// written ([`crate::unblinded_export_error`]): a verifier given that key accepts forged
 /// proofs. snarkjs exports it. [`zkey_export_verificationkey_with`] does too, under
 /// [`Blinding::AllowForBenchmarks`].
-pub fn zkey_export_verificationkey<W: Write>(zkey: &Path, out: W) -> Result<(), ZkeyError> {
+pub fn zkey_export_verificationkey<W: Write>(zkey: &Path, out: W) -> Result<(), FormatError> {
     zkey_export_verificationkey_with(zkey, out, Blinding::Require)
 }
 
@@ -210,7 +210,7 @@ pub fn zkey_export_verificationkey_with<W: Write>(
     zkey: &Path,
     out: W,
     blinding: Blinding,
-) -> Result<(), ZkeyError> {
+) -> Result<(), FormatError> {
     let file = BinFile::open(zkey, crate::zkey::MAGIC, ZKEY_VKEY_MAX_VERSION)?;
     crate::zkey::check_protocol(&file)?;
     let mut s2 = Cursor::new(file.unique_section(2)?, 2);
@@ -225,7 +225,7 @@ pub fn zkey_export_verificationkey_with<W: Write>(
         (Some(CurveId::Bls12_381), Some(CurveId::Bls12_381)) => {
             write_vkey_on::<bls12_381::Bls12_381, _>(&file, out, blinding)
         }
-        _ => Err(ZkeyError::UnsupportedCurve),
+        _ => Err(FormatError::UnsupportedCurve),
     }
 }
 
@@ -235,7 +235,7 @@ fn write_vkey_on<C: Curve, W: Write>(
     file: &BinFile,
     out: W,
     blinding: Blinding,
-) -> Result<(), ZkeyError> {
+) -> Result<(), FormatError> {
     let (header, ic) = crate::zkey::export_points::<C>(file, blinding)?;
     let vk = crate::VerifyingKeyOf::<C> {
         alpha_g1: header.alpha_g1,
@@ -367,7 +367,7 @@ fn g2_point<C: Curve, W: Write>(w: &mut JsonWriter<W>, p: &C::G2Affine) -> std::
 }
 
 /// `snarkjs wtns export json <wtns> <json>`: every witness value as a decimal string.
-pub fn wtns_export_json<W: Write>(wtns: &Path, out: W) -> Result<(), ZkeyError> {
+pub fn wtns_export_json<W: Write>(wtns: &Path, out: W) -> Result<(), FormatError> {
     let mut file = BinFile::open(wtns, crate::wtns::MAGIC, crate::wtns::VERSION)?;
     let mut w = JsonWriter::new(BufWriter::new(out));
     let written = write_wtns(&file, &mut w);
@@ -379,10 +379,10 @@ pub fn wtns_export_json<W: Write>(wtns: &Path, out: W) -> Result<(), ZkeyError> 
     Ok(())
 }
 
-fn write_wtns<W: Write>(file: &BinFile, w: &mut JsonWriter<W>) -> Result<(), ZkeyError> {
+fn write_wtns<W: Write>(file: &BinFile, w: &mut JsonWriter<W>) -> Result<(), FormatError> {
     let header = crate::wtns::Header::read(file)?;
     if header.trailing != 0 {
-        return Err(ZkeyError::Malformed {
+        return Err(FormatError::Malformed {
             section: 1,
             reason: format!("{} bytes left after reading the section", header.trailing),
         });
@@ -408,9 +408,9 @@ fn write_wtns<W: Write>(file: &BinFile, w: &mut JsonWriter<W>) -> Result<(), Zke
 
 /// `endReadSection` (`binfileutils.js:81-87`): a section is read to its exact end or the
 /// read fails.
-fn trailing(cur: &Cursor, section: u32) -> Result<(), ZkeyError> {
+fn trailing(cur: &Cursor, section: u32) -> Result<(), FormatError> {
     if cur.remaining() != 0 {
-        return Err(ZkeyError::Malformed {
+        return Err(FormatError::Malformed {
             section,
             reason: format!("{} bytes left after reading the section", cur.remaining()),
         });
@@ -425,7 +425,7 @@ fn g1_section<C: Curve, W: Write>(
     id: u32,
     holes: usize,
     n: usize,
-) -> Result<(), ZkeyError> {
+) -> Result<(), FormatError> {
     let data = file.unique_section(id)?;
     let g1_bytes = 2 * C::N8Q;
     binfile::expect_records(data, n, g1_bytes, id)?;
@@ -441,7 +441,7 @@ fn g1_section<C: Curve, W: Write>(
 }
 
 /// One coordinate out of Montgomery, as a decimal string.
-fn fq_dec<C: Curve>(b: &[u8]) -> Result<String, ZkeyError> {
+fn fq_dec<C: Curve>(b: &[u8]) -> Result<String, FormatError> {
     Ok(binfile::fq::<C>(b)?.into_bigint().to_string())
 }
 
@@ -449,7 +449,7 @@ fn fq_dec<C: Curve>(b: &[u8]) -> Result<String, ZkeyError> {
 pub(crate) fn g1_object<C: Curve, W: Write>(
     w: &mut JsonWriter<W>,
     b: &[u8],
-) -> Result<(), ZkeyError> {
+) -> Result<(), FormatError> {
     let n = C::N8Q;
     w.begin_array()?;
     if b[..2 * n].iter().all(|&x| x == 0) {
@@ -469,7 +469,7 @@ pub(crate) fn g1_object<C: Curve, W: Write>(
 pub(crate) fn g2_object<C: Curve, W: Write>(
     w: &mut JsonWriter<W>,
     b: &[u8],
-) -> Result<(), ZkeyError> {
+) -> Result<(), FormatError> {
     let n = C::N8Q;
     w.begin_array()?;
     if b[..4 * n].iter().all(|&x| x == 0) {

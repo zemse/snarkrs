@@ -93,12 +93,12 @@ fn limbs_at_or_above_the_modulus_are_refused() {
     let r = Fr::MODULUS.to_bytes_le();
     assert!(matches!(
         binfile::fq::<Bn254>(&q),
-        Err(ZkeyError::NonCanonical("base field"))
+        Err(FormatError::NonCanonical("base field"))
     ));
     assert!(binfile::fq::<Bn254>(&[0xff; FQ_BYTES]).is_err());
     assert!(matches!(
         binfile::fr_double_montgomery::<Bn254>(&r, &r_inv::<Bn254>()),
-        Err(ZkeyError::NonCanonical("scalar field"))
+        Err(FormatError::NonCanonical("scalar field"))
     ));
 
     // And through the point decoders, in a coordinate other than the first, so a check
@@ -125,7 +125,7 @@ fn a_record_count_that_overflows_usize_is_refused() {
     let n = usize::MAX / COEF_RECORD + 1;
     assert!(matches!(
         binfile::expect_records(&[], n, COEF_RECORD, 4),
-        Err(ZkeyError::Malformed { section: 4, .. })
+        Err(FormatError::Malformed { section: 4, .. })
     ));
 }
 
@@ -147,7 +147,7 @@ fn decode_records_reports_the_lowest_bad_record() {
         data[bad * FR_BYTES..][..FR_BYTES].fill(0xff);
     }
     let err = decode_records(&data, FR_BYTES, Fr::zero(), |i, b| {
-        binfile::fr_normal::<Fr>(b, 2).map_err(|_| ZkeyError::Malformed {
+        binfile::fr_normal::<Fr>(b, 2).map_err(|_| FormatError::Malformed {
             section: 2,
             reason: format!("record {i}"),
         })
@@ -691,16 +691,16 @@ fn load_mutated(
     name: &str,
     base: &std::path::Path,
     edit: impl Fn(&mut Vec<u8>),
-) -> Result<(), ZkeyError> {
+) -> Result<(), FormatError> {
     load_mutated_with(name, base, ProvingKey::load, edit).map(|_| ())
 }
 
 fn load_mutated_with(
     name: &str,
     base: &std::path::Path,
-    load: fn(&Path) -> Result<ProvingKey, ZkeyError>,
+    load: fn(&Path) -> Result<ProvingKey, FormatError>,
     edit: impl Fn(&mut Vec<u8>),
-) -> Result<ProvingKey, ZkeyError> {
+) -> Result<ProvingKey, FormatError> {
     let mut bytes = std::fs::read(base.join("circuit.zkey")).unwrap();
     edit(&mut bytes);
     let path = std::env::temp_dir().join(format!(
@@ -752,14 +752,14 @@ fn an_unblinded_key_loads_only_through_the_benchmark_opt_in() {
 /// off, which no named loader offered, and the bytes path applies the same options.
 #[test]
 fn blinding_is_independent_of_point_checks() {
-    fn unchecked_but_blinded(path: &Path) -> Result<ProvingKey, ZkeyError> {
+    fn unchecked_but_blinded(path: &Path) -> Result<ProvingKey, FormatError> {
         let options = LoadOptions {
             points: PointCheck::None,
             blinding: Blinding::Require,
         };
         ProvingKey::load_with(path, options, &mut Keep)
     }
-    fn subgroup_unblinded(path: &Path) -> Result<ProvingKey, ZkeyError> {
+    fn subgroup_unblinded(path: &Path) -> Result<ProvingKey, FormatError> {
         let options = LoadOptions {
             points: PointCheck::Subgroup,
             blinding: Blinding::AllowForBenchmarks,
@@ -1144,12 +1144,12 @@ fn the_byte_path_rejects_what_the_mmap_path_rejects() {
     // the right magic, so the error must not claim otherwise.
     assert!(matches!(
         ProvingKey::from_bytes(b"zkey".to_vec()),
-        Err(ZkeyError::TooShort(4))
+        Err(FormatError::TooShort(4))
     ));
     // Right length, wrong magic.
     assert!(matches!(
         ProvingKey::from_bytes(b"wtns\x02\0\0\0\0\0\0\0".to_vec()),
-        Err(ZkeyError::BadMagic { expected, found }) if &expected == b"zkey" && &found == b"wtns"
+        Err(FormatError::BadMagic { expected, found }) if &expected == b"zkey" && &found == b"wtns"
     ));
     // The message names the kind the reader wanted, not always a zkey.
     assert_eq!(
@@ -1162,12 +1162,12 @@ fn the_byte_path_rejects_what_the_mmap_path_rejects() {
     // Version 3 is past what this reader claims to understand.
     assert!(matches!(
         ProvingKey::from_bytes(b"zkey\x03\0\0\0\0\0\0\0".to_vec()),
-        Err(ZkeyError::Malformed { section: 0, .. })
+        Err(FormatError::Malformed { section: 0, .. })
     ));
     // One section header promised, zero bytes of it present.
     assert!(matches!(
         ProvingKey::from_bytes(b"zkey\x02\0\0\0\x01\0\0\0".to_vec()),
-        Err(ZkeyError::Malformed { section: 0, .. })
+        Err(FormatError::Malformed { section: 0, .. })
     ));
     // A section claiming 2^40 bytes inside a 24-byte file, which is the check that keeps
     // `unique_section`'s unchecked slicing sound.
@@ -1175,7 +1175,7 @@ fn the_byte_path_rejects_what_the_mmap_path_rejects() {
     lying.extend_from_slice(&(1u64 << 40).to_le_bytes());
     assert!(matches!(
         ProvingKey::from_bytes(lying),
-        Err(ZkeyError::Malformed { section: 1, .. })
+        Err(FormatError::Malformed { section: 1, .. })
     ));
 }
 
@@ -1205,7 +1205,7 @@ impl KeySink for VecSink {
         &mut self,
         section: u32,
         n: usize,
-    ) -> Result<Option<PointsInto<'_, G1Affine>>, ZkeyError> {
+    ) -> Result<Option<PointsInto<'_, G1Affine>>, FormatError> {
         self.g1
             .push((section, vec![G1Affine::generator(); n], vec![false; n]));
         let (_, points, infinity) = self.g1.last_mut().unwrap();
@@ -1215,7 +1215,7 @@ impl KeySink for VecSink {
         &mut self,
         rows: usize,
         nnz: [usize; 2],
-    ) -> Result<Option<[CsrInto<'_, Fr>; 2]>, ZkeyError> {
+    ) -> Result<Option<[CsrInto<'_, Fr>; 2]>, FormatError> {
         let room = |k: usize| {
             (
                 vec![u32::MAX; rows + 1],
@@ -1323,15 +1323,15 @@ const UNBLINDED: LoadOptions = LoadOptions {
     blinding: Blinding::AllowForBenchmarks,
 };
 
-fn load_unblinded(path: &Path) -> Result<ProvingKey, ZkeyError> {
+fn load_unblinded(path: &Path) -> Result<ProvingKey, FormatError> {
     ProvingKey::load_with(path, UNBLINDED, &mut Keep)
 }
 
-fn load_sunk(path: &Path) -> Result<ProvingKey, ZkeyError> {
+fn load_sunk(path: &Path) -> Result<ProvingKey, FormatError> {
     ProvingKey::load_with(path, LoadOptions::default(), &mut VecSink::default())
 }
 
-fn load_unblinded_sunk(path: &Path) -> Result<ProvingKey, ZkeyError> {
+fn load_unblinded_sunk(path: &Path) -> Result<ProvingKey, FormatError> {
     ProvingKey::load_with(path, UNBLINDED, &mut VecSink::default())
 }
 
