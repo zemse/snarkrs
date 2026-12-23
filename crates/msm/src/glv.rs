@@ -9,7 +9,7 @@
 //! This is the kernel of every place a point is multiplied by its own scalar rather than
 //! summed into an MSM: the ceremony's key scaling (`ptau contribute`, `zkey contribute`,
 //! the beacons), the group FFT's twiddles (`ptau prepare`), the small slots of `groth16
-//! setup`, and the public-input sum of `verify`. arkworks 0.5 multiplies an affine point
+//! setup`, and the public-input sum of `verify`. arkworks 0.6 multiplies an affine point
 //! by plain double-and-add over all 254 bits, GLV only on the projective path.
 //!
 //! The decomposition is Babai rounding against the reduced basis `v1 = (A, -B)`,
@@ -22,6 +22,7 @@
 //! integer quotients; only the bound depends on the rounding.
 
 use ark_ec::short_weierstrass::Affine;
+use ark_ec::AffineRepr;
 use ark_ff::{MontFp, PrimeField};
 use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::{RawField, RawFq, RawFq2};
@@ -615,7 +616,7 @@ pub fn mul_affine<P: RawCurve>(p: &Affine<P>, k: &Fr) -> Xyzz<P::RF>
 where
     P::RF: GlvField,
 {
-    if p.infinity {
+    if p.is_zero() {
         return Xyzz::ZERO;
     }
     let (x, y) = P::raw_xy(p);

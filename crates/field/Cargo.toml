@@ -34,19 +34,19 @@ getrandom = "0.4.4"
 # this to the whole graph on x86_64 and to nothing on aarch64 or wasm32.
 #
 # Read this before quoting it as a speedup: this line does not, on its own, buy a single
-# instruction of assembly on any machine we have benchmarked. ark-ff 0.5 gates the asm
+# instruction of assembly on any machine we have benchmarked. ark-ff 0.6 gates the asm
 # multiply on `all(feature = "asm", target_feature = "bmi2", target_feature = "adx",
-# target_arch = "x86_64")` (montgomery_backend.rs:157-160, 230-240), and bmi2 and adx are
+# target_arch = "x86_64")` (montgomery_backend.rs:185-198, 257-262), and bmi2 and adx are
 # Haswell and Broadwell era features that are NOT in the default x86-64 baseline. Checked:
 # `rustc --print cfg --target x86_64-unknown-linux-gnu` reports only fxsr, sse and sse2,
 # while adding `-C target-cpu=broadwell` is what makes bmi2 and adx appear.
 #
-# And even with both on, BN254 never runs the assembly. ark-bn254 0.5 derives its
+# And even with both on, BN254 never runs the assembly. ark-bn254 0.6 derives its
 # `MontConfig`, and the derive (ark-ff-macros montgomery/mul.rs, square.rs) overrides
 # `mul_assign` and `square_in_place` with a copy of that cfg, which then reads
-# `feature = "asm"` of ark-bn254, a crate with no such feature. Checked: an x86_64 build
-# with `+adx,+bmi2` has no adcx/adox at all; passing `--cfg feature="asm"` to ark-bn254 alone
-# gives about 15k. The x86_64 release builds set `+adx,+bmi2` (`TARGET_RUSTFLAGS` in the
+# `feature = "asm"` of ark-bn254. That crate has the feature since 0.6, forwarding to
+# ark-ff's, and nothing here turns it on. Checked: with `+adx,+bmi2`, an `Fq` product
+# compiles to mulx and no adcx; with `ark-bn254/asm` it is ark's adcx/adox kernel. The x86_64 release builds set `+adx,+bmi2` (`TARGET_RUSTFLAGS` in the
 # Makefile), which buys LLVM's mulx in the generic multiply and nothing more.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 ark-ff = { workspace = true, features = ["asm"] }

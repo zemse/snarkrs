@@ -35,7 +35,7 @@ use std::time::Instant;
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::{Bn254, Domain, One, PrimeField, Zero};
+use snarkrs_field::{AffineRepr, Bn254, Domain, One, PrimeField, Zero};
 use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::{json, prove, verify, Backend, StageTimings};
@@ -558,12 +558,13 @@ fn counts(pk: &ProvingKey<Bls12_381>, w: &[Fr], h: &[Fr]) {
         "segment 3  four MSMs concurrently (rayon::join), each planned for half the pool \
          ({threads} threads):"
     );
-    let inf =
-        |q: &[snarkrs_field::bls12_381::G1Affine]| q.iter().map(|p| p.infinity).collect::<Vec<_>>();
+    let inf = |q: &[snarkrs_field::bls12_381::G1Affine]| {
+        q.iter().map(|p| p.is_zero()).collect::<Vec<_>>()
+    };
     let private = &w[pk.n_public + 1..];
     msm_counts("A in G1", false, &inf(&pk.a_query), w, threads);
     msm_counts("B in G1", false, &inf(&pk.b_g1_query), w, threads);
-    let inf2: Vec<bool> = pk.b_g2_query.iter().map(|p| p.infinity).collect();
+    let inf2: Vec<bool> = pk.b_g2_query.iter().map(|p| p.is_zero()).collect();
     msm_counts("B in G2", true, &inf2, w, threads);
     let mut hl_inf = inf(&pk.h_query);
     hl_inf.extend(inf(&pk.l_query));

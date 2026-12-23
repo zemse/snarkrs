@@ -139,7 +139,7 @@ mod tests {
             c: G1Affine::identity(),
         };
         let back = proof_from_value::<Bn254>(&value(&proof_to_string(&p))).unwrap();
-        assert!(back.a.infinity && back.b.infinity && back.c.infinity);
+        assert!(back.a.is_zero() && back.b.is_zero() && back.c.is_zero());
     }
 
     #[test]

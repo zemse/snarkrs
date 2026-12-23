@@ -31,7 +31,7 @@ use snarkrs_field::bls12_381::point::{batch_invert, BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Affine, G2Affine};
 use snarkrs_field::raw::RawField;
-use snarkrs_field::{BigInteger, Domain, Field, One, PrimeField, Zero};
+use snarkrs_field::{AffineRepr, BigInteger, Domain, Field, One, PrimeField, Zero};
 use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group as EmitGroup, Options};
 use snarkrs_gpu_layout::bls12_381::{
     PackedFq, PackedFq2, PackedG1Affine, PackedG1Xyzz, PackedG2Affine, PackedG2Xyzz,
@@ -599,7 +599,7 @@ impl BlsMetalCeremony {
                 dst.par_iter_mut().enumerate().for_each(|(i, d)| {
                     let j = (i as u32).reverse_bits() >> (32 - log);
                     let p = &points[j as usize];
-                    *d = if p.infinity {
+                    *d = if p.is_zero() {
                         G::pack_x(&Xyzz::ZERO)
                     } else {
                         let [x, y] = G::raw_xy(p);
@@ -1078,7 +1078,7 @@ fn products_lost<G: CerGroup>(
     got.par_iter()
         .zip(points)
         .zip(scalars)
-        .any(|((g, p), k)| G::unpack_x(g).is_zero() && !p.infinity && !k.is_zero())
+        .any(|((g, p), k)| G::unpack_x(g).is_zero() && !p.is_zero() && !k.is_zero())
 }
 
 /// The term sum `i` starts at.

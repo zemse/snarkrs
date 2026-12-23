@@ -37,7 +37,7 @@ use super::fill::BucketFill;
 use super::point::{BlsCurve, Xyzz};
 use super::{g1, g2, G1Affine, G2Affine};
 use ark_ec::short_weierstrass::Affine;
-use ark_ec::CurveGroup;
+use ark_ec::{AffineRepr, CurveGroup};
 use ark_std::rand::{rngs::StdRng, RngCore, SeedableRng};
 use rayon::prelude::*;
 
@@ -128,7 +128,7 @@ pub fn check<P: BlsCurve, R: RngCore + ?Sized>(
         .filter_map(|(k, chunk)| {
             chunk
                 .iter()
-                .position(|p| !p.infinity && !P::on_curve(P::raw_xy(p)))
+                .position(|p| !p.is_zero() && !P::on_curve(P::raw_xy(p)))
                 .map(|i| k * CURVE_CHUNK + i)
         })
         .min();
@@ -154,7 +154,7 @@ pub fn check_on<P: BlsCurve, R: RngCore + ?Sized>(
     sums: &WindowSums<'_, P>,
 ) -> Result<(), SubgroupError> {
     assert!((1..=16).contains(&shape.0) && shape.1 >= 1);
-    if points.iter().all(|p| p.infinity) {
+    if points.iter().all(|p| p.is_zero()) {
         return Ok(());
     }
     let mut seed = [0u8; 32];
@@ -249,7 +249,7 @@ fn window_bit_sums<P: BlsCurve>(chunk: &[Affine<P>], bits: &[u16], c: u32) -> Ve
     let n_buckets = (1usize << c) - 1;
     let mut fill = BucketFill::<P>::new(n_buckets, 1024.min(n_buckets / 2));
     for (p, &v) in chunk.iter().zip(bits) {
-        if v != 0 && !p.infinity {
+        if v != 0 && !p.is_zero() {
             fill.insert(v as usize - 1, P::raw_xy(p));
         }
     }

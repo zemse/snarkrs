@@ -14,6 +14,7 @@
 //! result is exact for every input.
 
 use ark_ec::short_weierstrass::Affine;
+use ark_ec::AffineRepr;
 use snarkrs_field::raw::RawField;
 use snarkrs_field::Fr;
 
@@ -59,7 +60,7 @@ pub fn mul_batch_in<P: RawCurve>(
     let xyzz: Vec<Xyzz<P::RF>> = points
         .iter()
         .map(|p| {
-            if p.infinity {
+            if p.is_zero() {
                 return Xyzz::ZERO;
             }
             let (x, y) = P::raw_xy(p);

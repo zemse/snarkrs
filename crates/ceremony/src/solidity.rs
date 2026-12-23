@@ -44,7 +44,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use snarkrs_field::{BigInteger, Bn254, Fq, Fr, G1Affine, G2Affine, PrimeField};
+use snarkrs_field::{AffineRepr, BigInteger, Bn254, Fq, Fr, G1Affine, G2Affine, PrimeField};
 use snarkrs_formats::binfile::BinFile;
 use snarkrs_formats::zkey::Header;
 use snarkrs_formats::Blinding;
@@ -110,7 +110,7 @@ pub fn export_solidity_verifier_with(
 
 /// The identity is `(0, 0)` to the precompiles, which is also arkworks' affine zero.
 fn g1_words(p: &G1Affine) -> [String; 2] {
-    if p.infinity {
+    if p.is_zero() {
         ["0".into(), "0".into()]
     } else {
         [p.x.to_string(), p.y.to_string()]
@@ -119,7 +119,7 @@ fn g1_words(p: &G1Affine) -> [String; 2] {
 
 /// `x_im, x_re, y_im, y_re`, EIP-197's word order.
 fn g2_words(p: &G2Affine) -> [String; 4] {
-    if p.infinity {
+    if p.is_zero() {
         ["0".into(), "0".into(), "0".into(), "0".into()]
     } else {
         [
@@ -280,7 +280,7 @@ fn bls_fp_words(x: &snarkrs_field::bls12_381::Fq) -> [String; 2] {
 
 /// `(x_hi, x_lo, y_hi, y_lo)`; the identity is all zero, EIP-2537's encoding of it.
 fn bls_g1_words(p: &snarkrs_field::bls12_381::G1Affine) -> Vec<String> {
-    if p.infinity {
+    if p.is_zero() {
         return vec!["0".into(); 4];
     }
     [p.x, p.y].iter().flat_map(bls_fp_words).collect()
@@ -289,7 +289,7 @@ fn bls_g1_words(p: &snarkrs_field::bls12_381::G1Affine) -> Vec<String> {
 /// `x.c0, x.c1, y.c0, y.c1`, each two words: EIP-2537 puts `c0` first, the order of
 /// `verification_key.json` and the reverse of EIP-197's.
 fn bls_g2_words(p: &snarkrs_field::bls12_381::G2Affine) -> Vec<String> {
-    if p.infinity {
+    if p.is_zero() {
         return vec!["0".into(); 8];
     }
     [p.x.c0, p.x.c1, p.y.c0, p.y.c1]

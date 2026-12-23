@@ -55,7 +55,7 @@ pub fn parse_field_with<F: PrimeField>(
 }
 
 fn g1_string<C: Curve>(p: &C::G1Affine) -> String {
-    if p.infinity {
+    if p.is_zero() {
         // ffjavascript's zero is [0, 1, 0]. A real proof never contains it, but writing
         // the affine (0, 0) here would be a point that is not on the curve.
         r#"["0","1","0"]"#.to_string()
@@ -69,7 +69,7 @@ fn fq2_string<C: Curve>(x: &ark_ff::Fp2<C::Fq2Config>) -> String {
 }
 
 fn g2_string<C: Curve>(p: &C::G2Affine) -> String {
-    if p.infinity {
+    if p.is_zero() {
         r#"[["0","0"],["1","0"],["0","0"]]"#.to_string()
     } else {
         format!(

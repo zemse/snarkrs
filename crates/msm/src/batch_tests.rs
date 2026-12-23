@@ -5,7 +5,7 @@ use super::*;
 use ark_ec::CurveGroup;
 
 fn insert<P: RawCurve>(fill: &mut BatchFill<P>, b: usize, p: Affine<P>) {
-    assert!(!p.infinity);
+    assert!(!p.is_zero());
     let (x, y) = P::raw_xy(&p);
     fill.insert(b, x, y);
 }
@@ -324,7 +324,7 @@ fn constant_work_ignores_the_scalar_values<P: FastFill<ScalarField = Fr>>() {
             }
         })
         .collect();
-    let finite = bases.iter().filter(|b| !b.infinity).count();
+    let finite = bases.iter().filter(|b| !b.is_zero()).count();
     let sparse: Vec<Fr> = (0..n).map(|i| Fr::from((i % 2) as u64)).collect();
     let dense: Vec<Fr> = (0..n).map(|i| -Fr::from(i as u64 * 7919 + 3)).collect();
     for s in [&sparse, &dense] {
@@ -370,7 +370,7 @@ fn check_reduce<P: RawCurve<ScalarField = Fr>>(
     for (j, b) in buckets.iter().enumerate() {
         want += *b * Fr::from((j + 1) as u64);
         let a = b.into_affine();
-        if !a.infinity {
+        if !a.is_zero() {
             let (x, y) = P::raw_xy(&a);
             xy[j] = [x, y];
             occupied[j] = true;

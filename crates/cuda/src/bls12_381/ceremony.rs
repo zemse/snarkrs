@@ -44,7 +44,7 @@ use snarkrs_field::bls12_381::point::Xyzz;
 use snarkrs_field::bls12_381::{
     g1, g2, Bls12_381, Fr, G1Affine, G1Projective, G2Affine, G2Projective,
 };
-use snarkrs_field::{BigInteger, CurveGroup, Domain, PrimeField};
+use snarkrs_field::{AffineRepr, BigInteger, CurveGroup, Domain, PrimeField};
 use snarkrs_field::{Field, One, Zero};
 use snarkrs_gpu_layout::bls12_381::{PackedG1Affine, PackedG2Affine, PackedScalar};
 use snarkrs_groth16::ProveError;
@@ -487,7 +487,7 @@ impl BlsCudaCeremony {
                         .par_iter()
                         .zip(p)
                         .zip(k)
-                        .any(|((g, a), k)| zero(g) && !a.infinity && !k.is_zero());
+                        .any(|((g, a), k)| zero(g) && !a.is_zero() && !k.is_zero());
                     if lost {
                         return Err(super::msm::wrong(
                             "ceremony products",
@@ -517,7 +517,7 @@ impl BlsCudaCeremony {
         inc: Fr,
     ) -> Result<(), AccelError> {
         let scalars = geometric(first, inc, points.len());
-        let got = self.products(op, points, &scalars, read_affine::<P>, |a| a.infinity)?;
+        let got = self.products(op, points, &scalars, read_affine::<P>, |a| a.is_zero())?;
         points.copy_from_slice(&got);
         Ok(())
     }

@@ -684,7 +684,7 @@ impl BlsMetalCeremony {
         let affine = stage::time(stage::NORMALIZE, || host::normalize::<G>(&raw));
         raw.fill([G::F::ZERO; 3]);
         if !stage::time(stage::CURVE, || {
-            affine.par_iter().all(|a| a.infinity || a.is_on_curve())
+            affine.par_iter().all(|a| a.is_zero() || a.is_on_curve())
         }) {
             return Err(wrong("a point is off the curve"));
         }
@@ -693,7 +693,7 @@ impl BlsMetalCeremony {
             .zip(points)
             .zip(scalars)
             .fold(false, |l, ((a, p), k)| {
-                l | snarkrs_msm::check::lost(a.infinity, p.infinity, &k.0)
+                l | snarkrs_msm::check::lost(a.is_zero(), p.is_zero(), &k.0)
             });
         if lost {
             return Err(wrong(
@@ -838,7 +838,7 @@ mod tests {
             assert_eq!(got, cpu_got, "{name} n {n}");
             for (i, ((g, p), k)) in got.iter().zip(&pts).zip(&ks).enumerate() {
                 let want =
-                    ark_ec::scalar_mul::sw_double_and_add_affine(p, k.into_bigint()).into_affine();
+                    ark_ec::scalar_mul::double_and_add_affine(p, k.into_bigint()).into_affine();
                 assert_eq!(*g, want, "{name} n {n} i {i}");
             }
             assert_eq!(work.retried, 0, "{name} n {n}");

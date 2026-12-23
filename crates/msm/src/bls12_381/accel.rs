@@ -26,6 +26,7 @@
 use std::cell::RefCell;
 
 use ark_ec::short_weierstrass::{Affine, Projective};
+use ark_ec::AffineRepr;
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{
     g1, g2, Bls12_381, Fr, G1Affine, G1Projective, G2Affine, G2Projective,
@@ -355,7 +356,7 @@ pub fn cpu_mul_sums<P: BlsAccelGroup>(
     check_terms(op, points.len(), scalars.len(), ends)?;
     let raw: Vec<batch::Pt<P::F>> = points
         .iter()
-        .map(|p| (!p.infinity).then(|| P::raw_xy(p)))
+        .map(|p| (!p.is_zero()).then(|| P::raw_xy(p)))
         .collect();
     let mut out = vec![None; ends.len()];
     P::with_state(|st| batch::mul_sums_in::<P>(st, &raw, scalars, ends, &mut out));

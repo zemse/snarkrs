@@ -52,7 +52,7 @@ fn reads_the_toy_dump() {
     assert_eq!(pk.b_g2.len(), h.n_wires);
     assert_eq!(pk.k.len(), h.n_wires - 5);
     assert_eq!(
-        pk.a.iter().filter(|p| p.infinity).count(),
+        pk.a.iter().filter(|p| p.is_zero()).count(),
         h.nb_infinity_a,
         "only the flagged wires are infinity in A"
     );
@@ -84,16 +84,12 @@ fn compressed_and_raw_points_decode_alike() {
     for p in [&vk.beta_g2, &vk.gamma_g2, &vk.delta_g2] {
         assert_eq!(encoded_g2::<Bn254>(&raw_g2::<Bn254>(p)).unwrap(), *p);
     }
-    assert!(
-        encoded_g1::<Bn254>(&raw_g1::<Bn254>(&G1Affine::identity()))
-            .unwrap()
-            .infinity
-    );
-    assert!(
-        encoded_g2::<Bn254>(&raw_g2::<Bn254>(&G2Affine::identity()))
-            .unwrap()
-            .infinity
-    );
+    assert!(encoded_g1::<Bn254>(&raw_g1::<Bn254>(&G1Affine::identity()))
+        .unwrap()
+        .is_zero());
+    assert!(encoded_g2::<Bn254>(&raw_g2::<Bn254>(&G2Affine::identity()))
+        .unwrap()
+        .is_zero());
     // Both signs of Y, through the compressed form gnark writes into vk.bin.
     let g = G1Affine::generator();
     let mut c = [0u8; 32];
@@ -400,7 +396,7 @@ fn a_streamed_dump_reads_what_read_dump_decodes() {
 fn dumped_g1<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
     let n = C::N8Q;
     let mut out = vec![0u8; 2 * n];
-    if !p.infinity {
+    if !p.is_zero() {
         C::fq_to_montgomery_le(&p.x, &mut out[..n]);
         C::fq_to_montgomery_le(&p.y, &mut out[n..]);
     }
@@ -411,7 +407,7 @@ fn dumped_g1<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
 fn dumped_g2<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
     let n = C::N8Q;
     let mut out = vec![0u8; 4 * n];
-    if !p.infinity {
+    if !p.is_zero() {
         for (i, c) in [p.x.c0, p.x.c1, p.y.c0, p.y.c1].iter().enumerate() {
             C::fq_to_montgomery_le(c, &mut out[i * n..(i + 1) * n]);
         }
@@ -427,7 +423,7 @@ fn streamed_matches<C: GnarkCurve>(pk: &GnarkProvingKey<C>, dump: &GnarkDump<C>)
         let (want, want_live): (Vec<u8>, usize) = match q {
             Query::G2B => (
                 pk.b_g2.iter().flat_map(dumped_g2::<C>).collect(),
-                pk.b_g2.iter().filter(|p| !p.infinity).count(),
+                pk.b_g2.iter().filter(|p| !p.is_zero()).count(),
             ),
             _ => {
                 let v = match q {
@@ -438,7 +434,7 @@ fn streamed_matches<C: GnarkCurve>(pk: &GnarkProvingKey<C>, dump: &GnarkDump<C>)
                 };
                 (
                     v.iter().flat_map(dumped_g1::<C>).collect(),
-                    v.iter().filter(|p| !p.infinity).count(),
+                    v.iter().filter(|p| !p.is_zero()).count(),
                 )
             }
         };
@@ -597,7 +593,7 @@ mod bls12_381 {
         assert_eq!(h.g1_z, 4095);
         assert!(h.nb_infinity_a > 0 && h.nb_infinity_b > 0, "{h:?}");
         assert_eq!(
-            pk.a.iter().filter(|p| p.infinity).count(),
+            pk.a.iter().filter(|p| p.is_zero()).count(),
             h.nb_infinity_a,
             "only the flagged wires are infinity in A"
         );
@@ -662,13 +658,13 @@ mod bls12_381 {
             raw_g1::<Bls12_381>(&inf1),
             compressed_g1::<Bls12_381>(&inf1),
         ] {
-            assert!(encoded_g1::<Bls12_381>(&b).unwrap().infinity);
+            assert!(encoded_g1::<Bls12_381>(&b).unwrap().is_zero());
         }
         for b in [
             raw_g2::<Bls12_381>(&inf2),
             compressed_g2::<Bls12_381>(&inf2),
         ] {
-            assert!(encoded_g2::<Bls12_381>(&b).unwrap().infinity);
+            assert!(encoded_g2::<Bls12_381>(&b).unwrap().is_zero());
         }
     }
 

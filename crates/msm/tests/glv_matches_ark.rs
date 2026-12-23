@@ -3,7 +3,7 @@
 //! and powers of two around the 127-bit split.
 
 use ark_ec::short_weierstrass::{Affine, Projective};
-use ark_ec::CurveGroup;
+use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::{AdditiveGroup, FftField};
 use ark_ff::{BigInt, Field, One, PrimeField, Zero};
 use ark_std::rand::{rngs::StdRng, SeedableRng};
@@ -122,7 +122,7 @@ fn check_batch<P: RawCurve + ark_ec::CurveConfig<ScalarField = Fr>>(
         .iter()
         .map(|p| {
             let mut a = Xyzz::<P::RF>::ZERO;
-            if !p.infinity {
+            if !p.is_zero() {
                 let (x, y) = P::raw_xy(p);
                 a.madd(x, y);
             }
@@ -183,7 +183,7 @@ fn check_sum<P: RawCurve + ark_ec::CurveConfig<ScalarField = Fr>>(
             .iter()
             .map(|p| {
                 let mut a = Xyzz::<P::RF>::ZERO;
-                if !p.infinity {
+                if !p.is_zero() {
                     let (x, y) = P::raw_xy(p);
                     a.madd(x, y);
                 }
@@ -230,7 +230,7 @@ fn check_sums<P: RawCurve + ark_ec::CurveConfig<ScalarField = Fr>>(
         .iter()
         .map(|p| {
             let mut a = Xyzz::<P::RF>::ZERO;
-            if !p.infinity {
+            if !p.is_zero() {
                 let (x, y) = P::raw_xy(p);
                 a.madd(x, y);
             }

@@ -2,7 +2,7 @@
 //! taken with a warning by default and refused under [`Strictness::Strict`].
 
 use snarkrs_field::bls12_381::Bls12_381;
-use snarkrs_field::Bn254;
+use snarkrs_field::{AffineRepr, Bn254};
 use snarkrs_formats::Strictness;
 use snarkrs_gnark::{GnarkCurve, GnarkVerifyingKey};
 use std::path::PathBuf;
@@ -20,14 +20,14 @@ fn vk(dir: &str) -> Vec<u8> {
 fn check<C: GnarkCurve>(dir: &str, g1: usize, flag: u8) {
     let b = vk(dir);
     let honest = GnarkVerifyingKey::<C>::from_bytes_with(&b, Strictness::Strict).unwrap();
-    assert!(honest.k.len() > 1 && honest.k.iter().all(|p| !p.infinity));
+    assert!(honest.k.len() > 1 && honest.k.iter().all(|p| !p.is_zero()));
 
     let at = 3 * g1 + 3 * 2 * g1 + 4 + g1;
     let mut b = b;
     b[at..at + g1].fill(0);
     b[at] = flag;
     let read = GnarkVerifyingKey::<C>::from_bytes(&b).unwrap();
-    assert!(read.k[1].infinity && read.k[0] == honest.k[0], "{dir}");
+    assert!(read.k[1].is_zero() && read.k[0] == honest.k[0], "{dir}");
     let e = GnarkVerifyingKey::<C>::from_bytes_with(&b, Strictness::Strict)
         .err()
         .unwrap()

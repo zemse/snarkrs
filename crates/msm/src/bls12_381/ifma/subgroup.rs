@@ -11,6 +11,7 @@
 use super::sum::LaneXyzz;
 use super::*;
 use ark_ec::short_weierstrass::Affine;
+use ark_ec::AffineRepr;
 use snarkrs_field::bls12_381::subgroup::{check_on, os_rng, SubgroupError, SECURITY_BITS};
 
 /// Bytes of rows a block of the check holds at once: 2^19 G1 points or 2^18 G2 ones.
@@ -115,7 +116,7 @@ pub(super) unsafe fn convert_points<P: IfmaCurve>(
         let mut ys = [P::F::ZERO; 8];
         let mut finite = 0u8;
         for (l, p) in group.iter().enumerate() {
-            if !p.infinity {
+            if !p.is_zero() {
                 [xs[l], ys[l]] = P::raw_xy(p);
                 finite |= 1 << l;
             }
@@ -148,7 +149,7 @@ pub(super) fn window_bit_sums<P: IfmaCurve>(
     // The points are public, and the coins have done their work once the points are fixed.
     fill.vartime = true;
     for (i, (p, &v)) in chunk.iter().zip(bits).enumerate() {
-        if v != 0 && !p.infinity {
+        if v != 0 && !p.is_zero() {
             fill.insert(v as usize - 1, (from + i) as u32);
         }
     }

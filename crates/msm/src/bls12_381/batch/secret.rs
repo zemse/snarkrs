@@ -33,6 +33,7 @@
 //! round counts across scalars.
 
 use ark_ec::short_weierstrass::Affine;
+use ark_ec::AffineRepr;
 use snarkrs_field::bls12_381::point::GLV_LAMBDA;
 use snarkrs_field::bls12_381::raw::{RawFq, RawFr};
 use snarkrs_field::bls12_381::Fr;
@@ -308,7 +309,7 @@ pub fn scale_secret_in<P: BatchCurve>(
 ) -> SecretWork {
     let raw: Vec<Pt<P::F>> = points
         .iter()
-        .map(|p| (!p.infinity).then(|| P::raw_xy(p)))
+        .map(|p| (!p.is_zero()).then(|| P::raw_xy(p)))
         .collect();
     let mut out = vec![None; raw.len()];
     let work = mul_batch_secret_in::<P>(st, &raw, scalars, &mut out);
@@ -614,7 +615,7 @@ mod tests {
             let work = scale_secret_in(&mut st, &mut got, &ks);
             for (i, ((g, p), k)) in got.iter().zip(&pts).zip(&ks).enumerate() {
                 let want =
-                    ark_ec::scalar_mul::sw_double_and_add_affine(p, k.into_bigint()).into_affine();
+                    ark_ec::scalar_mul::double_and_add_affine(p, k.into_bigint()).into_affine();
                 assert_eq!(*g, want, "{name} n {n} i {i}");
             }
             // The edge values sit by the split's wrap-around and may meet their own table.
@@ -664,7 +665,7 @@ mod tests {
         assert!(s.res.iter().all(|r| r[0].is_zero() && r[1].is_zero()));
         for (i, (g, p)) in got.iter().zip(&pts).enumerate() {
             let want =
-                ark_ec::scalar_mul::sw_double_and_add_affine(p, ks[i].into_bigint()).into_affine();
+                ark_ec::scalar_mul::double_and_add_affine(p, ks[i].into_bigint()).into_affine();
             assert_eq!(*g, want);
         }
     }
@@ -711,7 +712,7 @@ mod tests {
             scale_secret_in(&mut st, &mut got, &ks);
             for (i, ((g, p), k)) in got.iter().zip(&pts).zip(&ks).enumerate() {
                 let want =
-                    ark_ec::scalar_mul::sw_double_and_add_affine(p, k.into_bigint()).into_affine();
+                    ark_ec::scalar_mul::double_and_add_affine(p, k.into_bigint()).into_affine();
                 assert_eq!(*g, want, "i {i}");
             }
             let _ = <P as BlsCurve>::raw_xy(&pts[0]);
@@ -741,8 +742,8 @@ mod tests {
         scale_secret_powers(&mut got, first, inc);
         for i in [0usize, 1, 1023, 1024, 1025, 2047, 2048, 2499] {
             let k = first * inc.pow([i as u64]);
-            let want = ark_ec::scalar_mul::sw_double_and_add_affine(&pts[i], k.into_bigint())
-                .into_affine();
+            let want =
+                ark_ec::scalar_mul::double_and_add_affine(&pts[i], k.into_bigint()).into_affine();
             assert_eq!(got[i], want, "{i}");
         }
     }

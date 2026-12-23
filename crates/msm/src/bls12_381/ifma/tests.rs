@@ -6,7 +6,7 @@
 use super::*;
 use crate::bls12_381::{msm_view_with, Bases, MsmCurve, RECODE_BITS};
 use ark_ec::short_weierstrass::{Affine, Projective};
-use ark_ec::{CurveGroup, PrimeGroup, VariableBaseMSM};
+use ark_ec::{AffineRepr, CurveGroup, PrimeGroup, VariableBaseMSM};
 use ark_ff::{AdditiveGroup, PrimeField, UniformRand, Zero};
 use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
 use snarkrs_field::bls12_381::fill::BucketFill;
@@ -556,7 +556,7 @@ fn cofactor_point<P: BlsCurve<ScalarField = Fr>>() -> Affine<P> {
     loop {
         if let Some(p) = Affine::<P>::get_point_from_x_unchecked(x, false) {
             let t = p.mul_bigint(Fr::MODULUS).into_affine();
-            if !t.infinity {
+            if !t.is_zero() {
                 return t;
             }
         }
@@ -654,7 +654,7 @@ fn subgroup_check_case<P: IfmaCurve + BlsCurve<ScalarField = Fr>>(n: usize, seed
                 } else {
                     (bad[at] + t).into_affine()
                 };
-                if bad[at].infinity {
+                if bad[at].is_zero() {
                     continue;
                 }
                 assert_eq!(

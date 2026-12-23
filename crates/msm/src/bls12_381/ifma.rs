@@ -32,6 +32,7 @@
 use core::arch::x86_64::*;
 
 use ark_ec::short_weierstrass::Affine;
+use ark_ec::AffineRepr;
 use ark_ff::{BigInt, Field};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz};
@@ -1078,7 +1079,7 @@ fn points_into<P: IfmaCurve, const SLOTS: usize>(points: &[Affine<P>], out: &mut
             let mut xy = [[P::F::ZERO; 2]; 8];
             for (out, group) in out.chunks_mut(8 * row).zip(points.chunks(8 / SLOTS)) {
                 for (slots, p) in xy.chunks_mut(SLOTS).zip(group) {
-                    slots[0] = if p.infinity {
+                    slots[0] = if p.is_zero() {
                         [P::F::ZERO; 2]
                     } else {
                         P::raw_xy(p)

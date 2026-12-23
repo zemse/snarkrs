@@ -85,13 +85,13 @@ pub fn verify_with<C: Groth16Curve>(
 /// The three proof elements, checked as [`verify`] documents.
 pub fn check_proof<C: Curve>(proof: &Proof<C>) -> Result<(), VerifyError> {
     let bad = |what| Err(VerifyError::InvalidProof(what));
-    if proof.a.infinity {
+    if proof.a.is_zero() {
         return bad("A is the point at infinity");
     }
-    if proof.b.infinity {
+    if proof.b.is_zero() {
         return bad("B is the point at infinity");
     }
-    if proof.c.infinity {
+    if proof.c.is_zero() {
         return bad("C is the point at infinity");
     }
     // BN254 G1 has cofactor 1, so on the curve is in the subgroup there. BLS12-381's G1

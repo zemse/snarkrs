@@ -18,7 +18,6 @@
 //! groups of both curves here: their orders are odd.
 
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
-use snarkrs_field::ct::mask;
 use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::RawField;
 
@@ -62,10 +61,12 @@ impl<P: CtConfig> Pt<P> {
     };
 
     pub fn from_affine(p: &Affine<P>) -> Self {
-        let m = mask(p.infinity);
+        // ark's identity is the affine `(0, 0)`, which is on neither curve.
+        let (x, y) = (P::F::from_ark(&p.x), P::F::from_ark(&p.y));
+        let m = x.zero_mask() & y.zero_mask();
         Pt {
-            x: P::F::select(m, &P::F::ZERO, &P::F::from_ark(&p.x)),
-            y: P::F::select(m, &P::F::ONE, &P::F::from_ark(&p.y)),
+            x,
+            y: P::F::select(m, &P::F::ONE, &y),
             z: P::F::select(m, &P::F::ZERO, &P::F::ONE),
         }
     }

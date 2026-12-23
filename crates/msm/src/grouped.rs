@@ -32,11 +32,11 @@ pub trait GroupBases<P: RawCurve>: Sync {
 impl<P: RawCurve> GroupBases<P> for [Affine<P>] {
     #[inline(always)]
     fn xy(&self, i: usize) -> Option<(P::RF, P::RF)> {
-        (!self[i].infinity).then(|| P::raw_xy(&self[i]))
+        (!self[i].is_zero()).then(|| P::raw_xy(&self[i]))
     }
     #[inline(always)]
     fn finite(&self, i: usize) -> bool {
-        !self[i].infinity
+        !self[i].is_zero()
     }
 }
 
@@ -242,7 +242,7 @@ mod tests {
                 let want = pippenger(&b[..n - from], &s[from..], 3, Work::Variable);
                 let got = msm_grouped(&b[..n - from], &groups, from, 3);
                 assert_eq!(got, want, "{name} n {n} from {from}");
-                let based = |m: &&u32| **m as usize >= from && !b[**m as usize - from].infinity;
+                let based = |m: &&u32| **m as usize >= from && !b[**m as usize - from].is_zero();
                 let members =
                     (0..groups.len()).map(|g| groups.group(g).iter().filter(based).count());
                 let want = (members.clone().sum(), members.filter(|&m| m > 0).count());
@@ -296,7 +296,7 @@ mod tests {
         let k = Fr::rand(&mut rng);
         let groups = Groups::of(&[k; 5], |_, _| true).unwrap();
         let sums = sums(&b[..4], &groups, 1);
-        assert!(sums.len() == 1 && sums[0].infinity);
+        assert!(sums.len() == 1 && sums[0].is_zero());
         assert_eq!(msm_grouped(&b[..], &groups, 0, 1), p * k);
     }
 }

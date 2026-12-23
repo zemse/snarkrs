@@ -37,7 +37,7 @@
 use std::sync::OnceLock;
 
 use ark_std::{rand::Rng, test_rng, UniformRand};
-use snarkrs_field::{CurveGroup, Fr, G2Affine, G2Projective, One, Zero};
+use snarkrs_field::{AffineRepr, CurveGroup, Fr, G2Affine, G2Projective, One, Zero};
 use snarkrs_gpu_layout::{PackedG2Affine, LIMBS};
 use snarkrs_msm::{CpuMsm, MsmBackend};
 use snarkrs_wgpu::gen::points as wgsl;
@@ -106,7 +106,7 @@ fn walk_bases(n: usize, rng: &mut impl Rng) -> Vec<G2Affine> {
 // ---------------------------------------------------------------------------
 
 /// The base vector as the device sees it: `PackedG2Affine`, 128 bytes, infinity mapped onto
-/// the all-zero encoding by reading arkworks' flag rather than by hoping `x` and `y` are zero.
+/// the all-zero encoding by asking arkworks for the identity rather than reading `x` and `y`.
 fn base_words(bases: &[G2Affine]) -> Vec<u32> {
     let packed = PackedG2Affine::pack_slice(bases);
     let mut out = Vec::with_capacity(packed.len() * 32);
@@ -389,7 +389,7 @@ fn a_base_at_infinity_is_skipped_and_does_not_poison_its_bucket() {
     let (kept_b, kept_s): (Vec<G2Affine>, Vec<Fr>) = bases
         .iter()
         .zip(&scalars)
-        .filter(|(b, _)| !b.infinity)
+        .filter(|(b, _)| !b.is_zero())
         .map(|(b, s)| (*b, *s))
         .unzip();
     assert_eq!(

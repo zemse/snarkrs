@@ -67,7 +67,7 @@ use objc2_metal::{
     MTLComputePipelineState,
 };
 
-use snarkrs_field::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::{AffineRepr, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use snarkrs_groth16::ProveError;
 
 use crate::enc::{dispatch_1d, packed_buffer, set_params};
@@ -269,7 +269,7 @@ impl MetalMsm {
         Ok(G1Bases {
             buf: packed_buffer(&self.device, bases, PackedG1Affine::pack_into)?,
             len: bases.len(),
-            inf: bases.iter().map(|b| b.infinity).collect(),
+            inf: bases.iter().map(|b| b.is_zero()).collect(),
         })
     }
 
@@ -277,7 +277,7 @@ impl MetalMsm {
         Ok(G2Bases {
             buf: packed_buffer(&self.device, bases, PackedG2Affine::pack_into)?,
             len: bases.len(),
-            inf: bases.iter().map(|b| b.infinity).collect(),
+            inf: bases.iter().map(|b| b.is_zero()).collect(),
         })
     }
 

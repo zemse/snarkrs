@@ -993,14 +993,14 @@ impl Shifted {
         };
         let threads = circuit.bases.msm.threads;
         let pk = &circuit.pk;
-        let live = |q: &[G1Affine]| q.iter().filter(|p| !p.infinity).count();
+        let live = |q: &[G1Affine]| q.iter().filter(|p| !p.is_zero()).count();
         let c1 = |q: &[G1Affine]| ShiftedBases::<g1::Config>::window(live(q), threads);
         let (c_hl, c_a, c_b1) = (
             c1(circuit.merged_query()),
             c1(&pk.a_query),
             c1(&pk.b_g1_query),
         );
-        let n_b2 = pk.b_g2_query.iter().filter(|p| !p.infinity).count();
+        let n_b2 = pk.b_g2_query.iter().filter(|p| !p.is_zero()).count();
         let c_b2 = ShiftedBases::<g2::Config>::window(n_b2, threads);
         let [hl, a, b_g2, b_g1] = pick(
             [

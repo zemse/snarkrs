@@ -116,7 +116,7 @@ impl Groth16Curve for Bn254 {
         use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
         // GLV on raw limbs: arkworks' affine multiply is double-and-add over all 254 bits.
         let mut acc = Xyzz::<RawFq>::ZERO;
-        if !ic[0].infinity {
+        if !ic[0].is_zero() {
             let (x, y) = <g1::Config as RawCurve>::raw_xy(&ic[0]);
             acc.madd(x, y);
         }

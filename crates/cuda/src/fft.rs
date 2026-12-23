@@ -1449,7 +1449,7 @@ mod tests {
             .map(|i| scaled_g1(Fr::from(5 * i + 2), i))
             .collect();
         a[1] = Xyzz::ZERO;
-        let pack = |p: &G1Affine| match p.infinity {
+        let pack = |p: &G1Affine| match p.is_zero() {
             true => FftG1::pack(&Xyzz::ZERO),
             false => FftG1::pack(&Xyzz {
                 x: RawFq::from_fq(&p.x),

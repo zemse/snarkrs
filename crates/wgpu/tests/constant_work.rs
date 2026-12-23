@@ -826,7 +826,7 @@ fn a_constant_work_wgpu_proof_is_the_variable_one() {
         assert_eq!(proof.a, want.a, "{}: pi_a", a.name);
         assert_eq!(proof.b, want.b, "{}: pi_b", a.name);
         assert_eq!(proof.c, want.c, "{}: pi_c", a.name);
-        assert!(!proof.a.infinity && !proof.b.infinity && !proof.c.infinity);
+        assert!(!proof.a.is_zero() && !proof.b.is_zero() && !proof.c.is_zero());
     });
 }
 

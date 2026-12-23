@@ -69,7 +69,7 @@ fn mul_fixed_g1_avx(points: &mut [G1Affine], k: &Fr) -> bool {
         let (mut xs, mut ys) = ([gx; 8], [gy; 8]);
         for l in 0..8 {
             if let Some(p) = points.get(grp * 8 + l) {
-                if !p.infinity {
+                if !p.is_zero() {
                     (xs[l], ys[l]) = G1Cfg::raw_xy(p);
                 }
             }
@@ -157,7 +157,7 @@ fn mul_fixed_g1_avx(points: &mut [G1Affine], k: &Fr) -> bool {
         let (xs, ys) = unsafe { (ax[grp].leave(), ay[grp].leave()) };
         for l in 0..8 {
             if let Some(p) = points.get_mut(grp * 8 + l) {
-                if !p.infinity {
+                if !p.is_zero() {
                     *p = G1Affine::new_unchecked(xs[l].to_fq(), ys[l].to_fq());
                 }
             }

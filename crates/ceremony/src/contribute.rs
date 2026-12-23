@@ -1289,7 +1289,7 @@ pub(crate) fn sweep<P: RawCurve>(
                 .iter()
                 .zip(&scalars[k * n + from..k * n + to])
             {
-                if c != 0 && !p.infinity {
+                if c != 0 && !p.is_zero() {
                     let (x, y) = P::raw_xy(p);
                     buckets[c as usize].madd(x, y);
                 }

@@ -62,7 +62,8 @@ use ark_ec::short_weierstrass::{Affine, Projective};
 use rayon::prelude::*;
 use snarkrs_field::raw::{RawFq, RawFq2};
 use snarkrs_field::{
-    raw::RawField, Bn254, FftField, Field, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, One, Zero,
+    raw::RawField, AffineRepr, Bn254, FftField, Field, Fq, Fq2, Fr, G1Affine, G1Projective,
+    G2Affine, One, Zero,
 };
 use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
@@ -819,7 +820,7 @@ fn lagrange_in_place<P: PrepareCurve>(
 
 #[inline]
 fn xyzz_from_affine<P: PrepareCurve>(p: &Affine<P>) -> Xyzz<P::RF> {
-    if p.infinity {
+    if p.is_zero() {
         return Xyzz::ZERO;
     }
     let (x, y) = P::raw_xy(p);

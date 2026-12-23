@@ -85,7 +85,7 @@ use cudarc::driver::{
 };
 
 use snarkrs_field::raw::{RawFq, RawFq2};
-use snarkrs_field::{Bn254, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::{AffineRepr, Bn254, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use snarkrs_formats::ProvingKey;
 use snarkrs_gpu_layout::{Packed, PackedG1Affine, PackedG2Affine, PackedScalar};
 use snarkrs_groth16::{HPoly, MsmOutputs, ProveError, StageTimings};
@@ -1352,14 +1352,14 @@ const L2_LINE_BYTES: usize = 128;
 /// together). `None` when nothing is at infinity, or for B when the two lengths differ,
 /// which `with_bases`' shape check refuses anyway.
 fn key_live(pk: &ProvingKey) -> (Option<Vec<u32>>, Option<Vec<u32>>) {
-    let a = live_positions(pk.a_query.iter().map(|p| p.infinity));
+    let a = live_positions(pk.a_query.iter().map(|p| p.is_zero()));
     let b = (pk.b_g1_query.len() == pk.b_g2_query.len())
         .then(|| {
             live_positions(
                 pk.b_g1_query
                     .iter()
                     .zip(&pk.b_g2_query)
-                    .map(|(p, q)| p.infinity && q.infinity),
+                    .map(|(p, q)| p.is_zero() && q.is_zero()),
             )
         })
         .flatten();
@@ -1462,10 +1462,10 @@ pub(crate) fn scalar_prefix(scalars: &[Fr], work: Work) -> Option<Vec<u32>> {
 
 /// A G1 base vector, repacked and resident on the device.
 ///
-/// Built once per key in `prepare` and never per proof. The repack is not optional: on this
-/// arkworks `G1Affine` is 72 bytes and carries an infinity flag, so a byte cast would hand
-/// the kernel a 72-byte stride where it reads 64 and every point after the first would be
-/// garbage. [`PackedG1Affine::from_affine`] reads the flag and maps infinity onto the
+/// Built once per key in `prepare` and never per proof. The repack is not optional:
+/// arkworks' `G1Affine` is not `repr(C)` and holds Montgomery limbs, so a byte cast would
+/// rely on a layout it does not promise (under ark-ec 0.5 it was 72 bytes with an infinity
+/// flag, against the kernel's 64). [`PackedG1Affine::from_affine`] asks ark for the identity and maps it onto the
 /// all-zero encoding that `aff_is_inf` tests for; snarkjs zkeys really do contain points at
 /// infinity in the query vectors, so that is a live path and not a defensive one.
 pub struct G1Bases {

@@ -44,7 +44,7 @@ pub fn read_proof<C: GnarkCurve>(data: &[u8]) -> Result<Proof<C>, GnarkError> {
             count: commitments.into(),
         });
     }
-    if !r.g1::<C>("CommitmentPok")?.infinity {
+    if !r.g1::<C>("CommitmentPok")?.is_zero() {
         return Err(r.bad("CommitmentPok is not infinity on a proof with no commitments".into()));
     }
     r.finish()?;

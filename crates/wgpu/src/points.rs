@@ -815,7 +815,7 @@ pub trait PointCurve {
     type PackedBase: Packed;
     /// The debug label of a [`crate::batch::Bases`] buffer.
     const BASES_LABEL: &'static str;
-    /// Bases into their wire form, the infinity flag as all-zero coordinates.
+    /// Bases into their wire form, the identity as all-zero coordinates.
     fn pack_bases(ps: &[Self::Affine]) -> Vec<Self::PackedBase>;
 }
 

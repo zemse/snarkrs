@@ -407,7 +407,7 @@ pub fn encoded_g2<C: GnarkCurve>(b: &[u8]) -> Result<C::G2Affine, String> {
 pub fn raw_g1<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
     let n = C::FP_BYTES;
     let mut out = vec![0u8; 2 * n];
-    if p.infinity {
+    if p.is_zero() {
         out[0] = C::UNCOMPRESSED_INFINITY;
     } else {
         fq_to_be::<C>(&p.x, &mut out[..n]);
@@ -421,7 +421,7 @@ pub fn raw_g1<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
 pub fn raw_g2<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
     let n = C::FP_BYTES;
     let mut out = vec![0u8; 4 * n];
-    if p.infinity {
+    if p.is_zero() {
         out[0] = C::UNCOMPRESSED_INFINITY;
     } else {
         for (i, c) in [p.x.c1, p.x.c0, p.y.c1, p.y.c0].iter().enumerate() {
@@ -435,7 +435,7 @@ pub fn raw_g2<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
 pub fn compressed_g1<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
     let n = C::FP_BYTES;
     let mut out = vec![0u8; n];
-    if p.infinity {
+    if p.is_zero() {
         out[0] = C::COMPRESSED_INFINITY;
         return out;
     }
@@ -452,7 +452,7 @@ pub fn compressed_g1<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
 pub fn compressed_g2<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
     let n = C::FP_BYTES;
     let mut out = vec![0u8; 2 * n];
-    if p.infinity {
+    if p.is_zero() {
         out[0] = C::COMPRESSED_INFINITY;
         return out;
     }
@@ -494,7 +494,7 @@ pub(crate) fn check_header_g1<C: Curve>(
     part: &'static str,
     what: &str,
 ) -> Result<(), GnarkError> {
-    if p.infinity {
+    if p.is_zero() {
         return Err(GnarkError::Malformed {
             part,
             reason: format!(
@@ -518,7 +518,7 @@ pub(crate) fn check_header_g2<C: Curve>(
     part: &'static str,
     what: &str,
 ) -> Result<(), GnarkError> {
-    if p.infinity {
+    if p.is_zero() {
         return Err(GnarkError::Malformed {
             part,
             reason: format!(

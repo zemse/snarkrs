@@ -185,7 +185,7 @@ pub fn gnark_z_from_zkey_h_of<C: CeremonyCurve>(
 }
 
 fn xyzz(p: &G1Affine) -> Xyzz<RawFq> {
-    if p.infinity {
+    if p.is_zero() {
         return Xyzz::ZERO;
     }
     let (x, y) = g1::Config::raw_xy(p);

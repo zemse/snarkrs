@@ -23,6 +23,7 @@
 use snarkrs_field::bls12_381::point::{psi, BlsCurve};
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2, RawFr};
 use snarkrs_field::raw::RawField;
+use snarkrs_field::AffineRepr;
 use snarkrs_gpu_layout::bls12_381::{PackedFq, PackedFq2};
 use snarkrs_gpu_layout::{Packed, Reduced};
 use snarkrs_msm::bls12_381::accel::secret as host;
@@ -306,7 +307,7 @@ fn read<P: SecGroup>(
     packed.fill(Proj::default());
     let affine = host::normalize::<P>(&raw);
     raw.fill([P::F::ZERO; 3]);
-    if !affine.par_iter().all(|a| a.infinity || a.is_on_curve()) {
+    if !affine.par_iter().all(|a| a.is_zero() || a.is_on_curve()) {
         return Err(super::super::msm::wrong(what, "a point is off the curve"));
     }
     let lost = affine
@@ -314,7 +315,7 @@ fn read<P: SecGroup>(
         .zip(points)
         .zip(scalars)
         .fold(false, |l, ((a, p), k)| {
-            l | crate::check::lost(a.infinity, p.infinity, &k.0)
+            l | crate::check::lost(a.is_zero(), p.is_zero(), &k.0)
         });
     if lost {
         return Err(super::super::msm::wrong(
@@ -476,7 +477,7 @@ mod tests {
                     }
                 }
                 let q = tab[idx as usize].into_affine();
-                let mut q = if q.infinity {
+                let mut q = if q.is_zero() {
                     q
                 } else {
                     let mut xy = P::raw_xy(&q);
@@ -524,7 +525,7 @@ mod tests {
             c0: a.c0,
             c1: a.c1.neg(),
         };
-        for p in points::<g2::Config>(12).iter().filter(|p| !p.infinity) {
+        for p in points::<g2::Config>(12).iter().filter(|p| !p.is_zero()) {
             let [x, y] = g2::Config::raw_xy(p);
             let mut want = [x, y];
             for h in 0..4usize {
@@ -554,7 +555,7 @@ mod tests {
                 want = <g2::Config as BatchCurve>::endo(want);
             }
         }
-        for p in points::<g1::Config>(12).iter().filter(|p| !p.infinity) {
+        for p in points::<g1::Config>(12).iter().filter(|p| !p.is_zero()) {
             let [x, y] = g1::Config::raw_xy(p);
             assert_eq!(
                 [x.mul(c.beta.to_raw()), y],
@@ -692,7 +693,7 @@ mod tests {
         let raw: Vec<RawFr> = families(n)[2].1.iter().map(RawFr::from_fr).collect();
         let mut want = pts.clone();
         cpu::<g1::Config>(&mut want, &raw);
-        let proj = |a: &Affine<g1::Config>| match a.infinity {
+        let proj = |a: &Affine<g1::Config>| match a.is_zero() {
             true => Proj::default(),
             false => Proj([
                 PackedFq::from_raw(&RawFq::from_fq(&a.x)),
@@ -736,7 +737,7 @@ mod tests {
                     device::<P>(e, &pts, ks);
                     let secret = t.elapsed().as_secs_f64();
                     let t = Instant::now();
-                    e.products("test", &pts, ks, read_affine::<P>, |a| a.infinity)
+                    e.products("test", &pts, ks, read_affine::<P>, |a| a.is_zero())
                         .unwrap();
                     let variable = t.elapsed().as_secs_f64();
                     line.push_str(&format!(

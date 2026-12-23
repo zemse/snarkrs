@@ -36,6 +36,7 @@ pub use grouped::{msm_grouped_on, Groups};
 pub use shifted::{msm_shifted, ShiftedBases, ShiftedG1};
 
 use ark_ec::short_weierstrass::{Affine, Projective};
+use ark_ec::AffineRepr;
 use ark_ff::{PrimeField, Zero};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::fill::BucketFill;
@@ -267,7 +268,7 @@ impl<P: MsmCurve> Bases<P> {
                     .par_iter_mut()
                     .zip(points.par_iter())
                     .with_min_len(1 << 12)
-                    .for_each(|(i, p)| *i = p.infinity);
+                    .for_each(|(i, p)| *i = p.is_zero());
                 at += points.len();
             }
             return Bases {
@@ -290,8 +291,8 @@ impl<P: MsmCurve> Bases<P> {
                 .zip(points.par_chunks(1024))
                 .for_each(|((xy, inf), pts)| {
                     for ((slots, i), p) in xy.chunks_exact_mut(per).zip(inf).zip(pts) {
-                        *i = p.infinity;
-                        if !p.infinity {
+                        *i = p.is_zero();
+                        if !p.is_zero() {
                             let raw = P::raw_xy(p);
                             slots[0] = raw;
                             if images {
@@ -693,7 +694,7 @@ fn below_lambda<P: MsmCurve>(
                 if l[2] != 0 || l[3] != 0 || k >= GLV_LAMBDA {
                     return None;
                 }
-                if k != 0 && !p.infinity {
+                if k != 0 && !p.is_zero() {
                     idx.push((c * SCAN_CHUNK + j) as u32);
                     val.push(k);
                 }
@@ -719,7 +720,7 @@ fn below_lambda<P: MsmCurve>(
         bases
             .par_iter()
             .map(|p| {
-                if p.infinity {
+                if p.is_zero() {
                     [P::F::ZERO; 2]
                 } else {
                     P::raw_xy(p)
@@ -877,7 +878,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(4);
         let b = rand_points::<P>(n, &mut rng);
         let bases = Bases::new(&b);
-        let finite = b.iter().filter(|p| !p.infinity).count();
+        let finite = b.iter().filter(|p| !p.is_zero()).count();
         assert!(finite < n);
         let v = Fr::rand(&mut rng);
         let patterns: [(&str, Vec<Fr>); 5] = [

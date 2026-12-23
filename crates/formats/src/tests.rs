@@ -76,9 +76,12 @@ fn zero_coordinates_decode_to_the_identity() {
         binfile::g2::<Bn254>(&[0u8; binfile::G2_BYTES]).unwrap(),
         G2Affine::identity()
     );
-    // The literal affine pair (0, 0) is not on the curve, so anything that forwarded it
-    // unchanged would be caught here.
-    assert!(!G1Affine::new_unchecked(Fq::zero(), Fq::zero()).is_on_curve());
+    // The literal affine pair (0, 0) is not on the curve, and ark-ec 0.6 takes it as the
+    // identity, so a reader that forwarded it unchanged still gives the identity.
+    assert_eq!(
+        G1Affine::new_unchecked(Fq::zero(), Fq::zero()),
+        G1Affine::identity()
+    );
 }
 
 /// arkworks keeps the stored limbs of a field element below the modulus, and
@@ -1284,7 +1287,7 @@ fn the_sink_path_parses_what_the_vector_path_parses() {
             &plain.h_query,
         ]) {
             assert!(points == want, "{n}: section {section} points");
-            let want_inf: Vec<bool> = want.iter().map(|p| p.infinity).collect();
+            let want_inf: Vec<bool> = want.iter().map(|p| p.is_zero()).collect();
             assert!(
                 *infinity == want_inf,
                 "{n}: section {section} infinity flags"

@@ -17,7 +17,7 @@ mod probe {
     use std::path::Path;
     use std::time::Instant;
 
-    use snarkrs_field::{Bn254, Field, Fr, One, Zero};
+    use snarkrs_field::{AffineRepr, Bn254, Field, Fr, One, Zero};
     use snarkrs_formats::wtns::Witness;
     use snarkrs_groth16::{PreparedCircuit, StageTimings};
     use snarkrs_metal::{MetalBackend, MetalCircuit};
@@ -107,7 +107,7 @@ mod probe {
                 let finite = |q: &[snarkrs_field::G1Affine]| {
                     w.iter()
                         .zip(q)
-                        .filter(|(x, p)| !x.is_zero() && !x.is_one() && !p.infinity)
+                        .filter(|(x, p)| !x.is_zero() && !x.is_one() && !p.is_zero())
                         .count()
                 };
                 let (a, b) = (g.live(&pk.a_query[..], 0), g.live(&pk.b_g1_query[..], 0));

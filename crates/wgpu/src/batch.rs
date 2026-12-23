@@ -376,9 +376,9 @@ impl BaseChunks {
 /// 262,144 H bases, 43 MB of G1 at 64 bytes a point, plus 18 MB of G2 at 128. A prover that
 /// uploaded them per proof would measure its own key upload.
 ///
-/// Repacking, not casting: `ark_ec::G1Affine` is 72 bytes on this arkworks, is not `repr(C)`,
-/// and carries an infinity flag that [`PointCurve::pack_bases`] encodes as all-zero
-/// coordinates instead. The A query really does contain points at infinity, 1,187 of
+/// Repacking, not casting: `ark_ec::G1Affine` is not `repr(C)`, and
+/// [`PointCurve::pack_bases`] writes its own limb order with the identity as all-zero
+/// coordinates. The A query really does contain points at infinity, 1,187 of
 /// `js_16x16_d32`'s 140,824, so this is a live case and not a theoretical one.
 ///
 /// Held in buffers of [`base_chunk_elems`] points each, so a vector over the storage binding

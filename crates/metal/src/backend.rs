@@ -43,7 +43,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use snarkrs_field::{Bn254, Fr, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::{AffineRepr, Bn254, Fr, G1Projective, G2Affine, G2Projective};
 use snarkrs_formats::{Blinding, Coefficients, FormatError, LoadOptions, ProvingKey};
 use snarkrs_groth16::g2_split::{late, G2Aim, G2Law, G2Share};
 use snarkrs_groth16::{Backend, HPoly, MsmOutputs, PreparedCircuit, ProveError, StageTimings};
@@ -342,9 +342,9 @@ impl MetalCircuit {
         snarkrs_groth16::malloc::release(values);
         let stages_us = t0.elapsed().as_micros() as u64;
 
-        // Stages 5 to 9. Repacking, not casting: `ark_ec::G1Affine` is 72 bytes on this
-        // arkworks and `G2Affine` is 136, neither is `repr(C)`, and both carry an
-        // infinity flag that the packed layout encodes as all-zero coordinates instead.
+        // Stages 5 to 9. Repacking, not casting: neither `ark_ec::G1Affine` nor `G2Affine`
+        // is `repr(C)`, and the packed layout is its own limb order with the identity as
+        // all-zero coordinates.
         // Each host vector is taken and released as soon as it is uploaded.
         let t1 = Instant::now();
         let g1 = |v: Vec<_>| {
@@ -1240,7 +1240,7 @@ fn g2_on_cpu(bases: &[G2Affine], domain_size: usize, work: Work) -> bool {
         None => match work {
             Work::Variable => true,
             Work::Constant => {
-                let finite = bases.iter().filter(|p| !p.infinity).count();
+                let finite = bases.iter().filter(|p| !p.is_zero()).count();
                 finite * 8 <= domain_size * 5
             }
         },

@@ -488,6 +488,7 @@ impl Drop for CurrentContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snarkrs_field::AffineRepr;
     use snarkrs_gnark::GnarkProvingKey;
     use snarkrs_gpu_layout::{as_bytes, PackedG1Affine, PackedG2Affine};
     use std::path::PathBuf;
@@ -540,7 +541,7 @@ mod tests {
         }
         // The identity really is in there, so the zero encoding was compared and not
         // assumed.
-        assert!(pk.a.iter().any(|p| p.infinity) && pk.b_g2.iter().any(|p| p.infinity));
+        assert!(pk.a.iter().any(|p| p.is_zero()) && pk.b_g2.iter().any(|p| p.is_zero()));
     }
 
     /// The SP1 v6.1.0 key's shape, from its header (`DumpHeader::read` on the 5.86 GB dump).

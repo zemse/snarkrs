@@ -131,7 +131,7 @@ macro_rules! torsion {
                     .into_affine()
                     .mul_bigint($k)
                     .into_affine();
-                if !t.infinity {
+                if !t.is_zero() {
                     break t;
                 }
             }
@@ -146,7 +146,7 @@ const H1_OVER_3: u128 = 0x396c8c005555e1568c00aaab0000aaab / 3;
 fn order_3() -> snarkrs_field::bls12_381::G1Affine {
     use snarkrs_field::bls12_381::{Fq, G1Affine};
     let t = torsion!(G1Affine, Fq, [H1_OVER_3 as u64, (H1_OVER_3 >> 64) as u64]);
-    assert!(t.mul_bigint([3u64]).into_affine().infinity);
+    assert!(t.mul_bigint([3u64]).into_affine().is_zero());
     t
 }
 
@@ -232,7 +232,7 @@ fn bn254_g2_torsion_and_g1_off_the_curve_are_refused() {
         loop {
             if let Some(p) = G2Affine::get_point_from_x_unchecked(x, false) {
                 let t = p.mul_bigint(Fr::MODULUS).into_affine();
-                if !t.infinity {
+                if !t.is_zero() {
                     break t;
                 }
             }

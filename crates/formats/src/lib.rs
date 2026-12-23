@@ -733,9 +733,9 @@ impl<C: Curve> ProvingKey<C> {
         // of the toxic waste, so a real setup can never produce the identity here. Only a
         // key that was tampered with or generated with zero toxic waste can trip this.
         for (is_inf, what) in [
-            (alpha_g1.infinity, "alpha_g1"),
-            (beta_g1.infinity, "beta_g1"),
-            (delta_g1.infinity, "delta_g1"),
+            (alpha_g1.is_zero(), "alpha_g1"),
+            (beta_g1.is_zero(), "beta_g1"),
+            (delta_g1.is_zero(), "delta_g1"),
         ] {
             if is_inf {
                 return Err(FormatError::Malformed {
@@ -748,9 +748,9 @@ impl<C: Curve> ProvingKey<C> {
             }
         }
         for (is_inf, what) in [
-            (beta_g2.infinity, "beta_g2"),
-            (gamma_g2.infinity, "gamma_g2"),
-            (delta_g2.infinity, "delta_g2"),
+            (beta_g2.is_zero(), "beta_g2"),
+            (gamma_g2.is_zero(), "gamma_g2"),
+            (delta_g2.is_zero(), "delta_g2"),
         ] {
             if is_inf {
                 return Err(FormatError::Malformed {
@@ -769,7 +769,7 @@ impl<C: Curve> ProvingKey<C> {
         for (section, all_inf, n) in [
             (5u32, a_query.all_infinity, a_query.n),
             (6, b_g1_query.all_infinity, b_g1_query.n),
-            (7, b_g2_query.iter().all(|p| p.infinity), b_g2_query.len()),
+            (7, b_g2_query.iter().all(|p| p.is_zero()), b_g2_query.len()),
             (9, h_query.all_infinity, h_query.n),
         ] {
             if n > 0 && all_inf {
@@ -960,8 +960,8 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
                     C::G1Affine::identity()
                 });
                 *out = S::g1(&p);
-                *inf = p.infinity;
-                !p.infinity
+                *inf = p.is_zero();
+                !p.is_zero()
             })
             .reduce(|| false, |a, b| a || b);
         first_err.into_result()?;
@@ -988,7 +988,7 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
         }
     }
     Ok(G1Section {
-        all_infinity: points.iter().all(|p| p.infinity),
+        all_infinity: points.iter().all(|p| p.is_zero()),
         n,
         points,
     })
@@ -1518,16 +1518,16 @@ impl<C: Curve> VerifyingKey<C> {
     pub fn check_structure_with(&self, blinding: Blinding) -> Result<(), FormatError> {
         let allow_unblinded = blinding == Blinding::AllowForBenchmarks;
         let bad = |what| Err(FormatError::UnsafeVerifyingKey(what));
-        if self.alpha_g1.infinity {
+        if self.alpha_g1.is_zero() {
             return bad("alpha_g1 is the point at infinity");
         }
-        if self.beta_g2.infinity {
+        if self.beta_g2.is_zero() {
             return bad("beta_g2 is the point at infinity");
         }
-        if self.gamma_g2.infinity {
+        if self.gamma_g2.is_zero() {
             return bad("gamma_g2 is the point at infinity");
         }
-        if self.delta_g2.infinity {
+        if self.delta_g2.is_zero() {
             return bad("delta_g2 is the point at infinity");
         }
         if !allow_unblinded && self.gamma_g2 == self.delta_g2 {

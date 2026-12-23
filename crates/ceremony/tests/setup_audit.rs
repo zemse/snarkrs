@@ -90,7 +90,7 @@ fn bls_g1_torsion() -> snarkrs_field::bls12_381::G1Affine {
     loop {
         if let Some(p) = G1Affine::get_point_from_x_unchecked(x, false) {
             let t = p.mul_bigint(Fr::MODULUS).into_affine();
-            if !t.infinity {
+            if !t.is_zero() {
                 return t;
             }
         }
@@ -105,7 +105,7 @@ fn bn254_g2_torsion() -> snarkrs_field::G2Affine {
     loop {
         if let Some(p) = G2Affine::get_point_from_x_unchecked(x, false) {
             let t = p.mul_bigint(Fr::MODULUS).into_affine();
-            if !t.infinity {
+            if !t.is_zero() {
                 assert!(t.is_on_curve() && !t.is_in_correct_subgroup_assuming_on_curve());
                 return t;
             }

@@ -30,7 +30,7 @@ sha3 = "0.10"
 # goes straight into `SigningKey::random` and the benchmark signature stays reproducible.
 k256 = "0.13"
 
-ark-std = { version = "0.5", default-features = false, features = ["std", "getrandom"] }
+ark-std = { version = "0.6", default-features = false, features = ["std", "getrandom"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

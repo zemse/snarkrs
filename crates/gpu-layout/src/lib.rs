@@ -19,13 +19,14 @@
 //!
 //! # Why repacking is not optional
 //!
-//! Measured on this workspace's arkworks version: `size_of::<ark_ec::G1Affine>()` is 72,
-//! not 64, because the affine type carries an `infinity: bool` plus padding, and
-//! `size_of::<ark_ec::G2Affine>()` is 136, not 128. Neither `ark_ff::Fp` nor the affine
-//! types are `repr(C)`, so their field order is not even guaranteed. Byte-casting a
-//! `Vec<G1Affine>` into a device buffer hands the GPU a 72-byte stride while the kernel
-//! reads 64, and every point after the first is garbage. There is no way around an
-//! explicit repack, so this module makes the repack the only path.
+//! Measured on this workspace's arkworks version: `size_of::<ark_ec::G1Affine>()` is 64
+//! and `size_of::<ark_ec::G2Affine>()` is 128, since ark-ec 0.6 stores BN254's identity as
+//! `(0, 0)` with no flag. The strides agree, but neither `ark_ff::Fp` nor the affine types
+//! are `repr(C)`, so their field order is not guaranteed, and the words inside are
+//! Montgomery form with the limb order of the host (below). Byte-casting a `Vec<G1Affine>`
+//! into a device buffer relies on layout arkworks does not promise, and under ark-ec 0.5,
+//! whose points carried an `infinity: bool` and were 72 and 136 bytes, it handed the GPU
+//! the wrong stride. So this module makes the repack the only path.
 //!
 //! # Montgomery form, and the asymmetry that silently breaks proofs
 //!
@@ -46,7 +47,7 @@
 use core::mem::{align_of, size_of};
 
 use ark_ff::{BigInt, PrimeField, Zero};
-use snarkrs_field::{Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use snarkrs_field::{AffineRepr, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 
 /// The GLV twiddle table behind `ptau prepare`'s group FFT: the 36-byte decomposed-scalar
 /// layout and the host-side lattice work that fills it, shared by the Metal and CUDA FFT
@@ -171,7 +172,7 @@ pub struct PackedFq2 {
 ///
 /// This matters in practice and is not a theoretical case: snarkjs zkeys really do
 /// contain points at infinity in the A, B and C query vectors, and the reference Metal
-/// MSM implementations that ignore the arkworks `infinity` flag lift `(0, 0)` into a live
+/// MSM implementations that do not test for the identity lift `(0, 0)` into a live
 /// non-identity projective point and poison the bucket it lands in.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -358,11 +359,10 @@ impl PackedG1Affine {
 
     #[inline]
     pub fn from_affine(p: &G1Affine) -> Self {
-        // Read the flag, do not read x and y and hope. An arkworks identity has
-        // x = 0, y = 0, infinity = true, so for the identity specifically the two paths
-        // agree; for anything else the flag is the only correct source of truth and
-        // reading it costs one branch at prepare time, once per base, forever.
-        if p.infinity {
+        // Ask ark, do not read x and y and hope. An arkworks identity is x = 0, y = 0,
+        // which is also the packed encoding, but `is_zero` is ark's definition of the
+        // identity and costs one branch at prepare time, once per base, forever.
+        if p.is_zero() {
             Self::INFINITY
         } else {
             Self {
@@ -411,7 +411,7 @@ impl PackedG2Affine {
 
     #[inline]
     pub fn from_affine(p: &G2Affine) -> Self {
-        if p.infinity {
+        if p.is_zero() {
             Self::INFINITY
         } else {
             Self {
@@ -604,6 +604,7 @@ pub fn as_bytes<T: Packed>(items: &[T]) -> &[u8] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use ark_ec::short_weierstrass::SWCurveConfig;
     use ark_ff::{One, Zero};
     use snarkrs_field::{CurveGroup, G1Projective, G2Projective, PrimeGroup};
 
@@ -707,8 +708,9 @@ pub(crate) mod tests {
             assert_eq!(packed.to_affine(), p);
         }
         // A real point can never collide with the infinity sentinel, because (0, 0) is
-        // off-curve for y^2 = x^3 + 3.
-        assert!(!G1Affine::new_unchecked(Fq::zero(), Fq::zero()).is_on_curve());
+        // off-curve for y^2 = x^3 + 3. ark takes the pair as its identity.
+        assert!(G1Affine::new_unchecked(Fq::zero(), Fq::zero()).is_zero());
+        assert!(!<snarkrs_field::g1::Config as SWCurveConfig>::COEFF_B.is_zero());
     }
 
     #[test]
@@ -726,17 +728,16 @@ pub(crate) mod tests {
             assert!(!packed.is_infinity());
             assert_eq!(packed.to_affine(), p);
         }
-        assert!(!G2Affine::new_unchecked(Fq2::zero(), Fq2::zero()).is_on_curve());
+        assert!(G2Affine::new_unchecked(Fq2::zero(), Fq2::zero()).is_zero());
+        assert!(!<snarkrs_field::g2::Config as SWCurveConfig>::COEFF_B.is_zero());
     }
 
-    /// The arkworks strides this module exists to avoid. If these ever become 64 and 128
-    /// the repack is still correct, just no longer load-bearing; if they change to some
-    /// third value the comment at the top of this file is stale.
+    /// The arkworks strides the comment at the top of this file quotes. If they change the
+    /// repack is still correct, but the comment is stale.
     #[test]
     fn ark_affine_strides_are_still_the_ones_documented() {
-        assert_eq!(size_of::<G1Affine>(), 72);
-        assert_eq!(size_of::<G2Affine>(), 136);
-        assert_ne!(size_of::<G1Affine>(), size_of::<PackedG1Affine>());
+        assert_eq!(size_of::<G1Affine>(), 64);
+        assert_eq!(size_of::<G2Affine>(), 128);
     }
 
     #[test]

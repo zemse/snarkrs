@@ -49,7 +49,7 @@
 //! DOITM is the kernel's to set and is not touched.
 
 use ark_ec::short_weierstrass::Affine;
-use ark_ec::CurveGroup;
+use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::PrimeField;
 use snarkrs_field::ct::{self, mask, select, zero_mask};
 use snarkrs_field::raw::{RawField, RawFr};
@@ -182,7 +182,7 @@ fn exact<P>(p: &Affine<P>, k: &Fr) -> Affine<P>
 where
     P: ark_ec::short_weierstrass::SWCurveConfig<ScalarField = Fr>,
 {
-    ark_ec::scalar_mul::sw_double_and_add_affine(p, k.into_bigint()).into_affine()
+    ark_ec::scalar_mul::double_and_add_affine(p, k.into_bigint()).into_affine()
 }
 
 /// `out[i] = [k_i] P_i` with the scalars secret: see the module. Every finite `P_i` must
@@ -229,7 +229,7 @@ where
     st.ks.reserve_exact(points.len());
     for (i, p) in points.iter().enumerate() {
         out[i] = Affine::identity();
-        if p.infinity {
+        if p.is_zero() {
             continue;
         }
         let (x, y) = P::raw_xy(p);

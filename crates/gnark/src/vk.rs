@@ -13,6 +13,7 @@
 //! which is snarkjs' IC.
 
 use crate::{check_header_g1, check_header_g2, g1_compressed, GnarkCurve, GnarkError, Reader};
+use snarkrs_field::AffineRepr;
 use snarkrs_formats::{Strictness, VerifyingKey};
 
 /// A gnark verifying key on `C`, without commitments.
@@ -89,7 +90,7 @@ impl<C: GnarkCurve> GnarkVerifyingKey<C> {
         let mut k = Vec::with_capacity(n_k as usize);
         for i in 0..n_k {
             let p = r.g1::<C>(&format!("point {i}"))?;
-            if p.infinity {
+            if p.is_zero() {
                 let what = format!(
                     "G1.K point {i} is the point at infinity, so public wire {i} is bound to \
                      nothing and a proof verifies for any value of it"

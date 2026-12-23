@@ -123,7 +123,8 @@ pub(crate) fn g1<C: Curve>(
         return err(format!("{what}: z = {}, expected 1", dec(z)));
     }
     let p = C::G1Affine::new_unchecked(x, y);
-    if !p.is_on_curve() {
+    // ark takes the pair (0, 0) as its identity, but at z = 1 it is a point off the curve.
+    if p.is_zero() || !p.is_on_curve() {
         return err(format!("{what}: point is not on the curve"));
     }
     if !p.is_in_correct_subgroup_assuming_on_curve() {
@@ -154,7 +155,7 @@ pub(crate) fn g2<C: Curve>(
         return err(format!("{what}: z is not [1, 0]"));
     }
     let p = C::G2Affine::new_unchecked(x, y);
-    if !p.is_on_curve() {
+    if p.is_zero() || !p.is_on_curve() {
         return err(format!("{what}: point is not on the curve"));
     }
     // G2 has a large cofactor on both curves, so this check is doing real work here: an
@@ -185,5 +186,17 @@ mod tests {
         assert!(read_g1::<Bn254>(&exact, "p", Strictness::Strict)
             .unwrap()
             .is_zero());
+    }
+
+    /// The affine `(0, 0)` at `z = 1` is off the curve, though ark-ec 0.6 stores its
+    /// identity as that pair.
+    #[test]
+    fn affine_zero_is_off_the_curve() {
+        let s = Strictness::Compatible;
+        let e = read_g1::<Bn254>(&serde_json::json!(["0", "0", "1"]), "p", s).unwrap_err();
+        assert!(e.to_string().contains("not on the curve"), "{e}");
+        let z2 = serde_json::json!([["0", "0"], ["0", "0"], ["1", "0"]]);
+        let e = read_g2::<Bn254>(&z2, "p", s).unwrap_err();
+        assert!(e.to_string().contains("not on the curve"), "{e}");
     }
 }

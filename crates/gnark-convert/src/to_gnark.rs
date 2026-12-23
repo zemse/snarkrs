@@ -47,7 +47,7 @@ pub fn gnark_keys<C: ConvertCurve>(
     }
     if let Some(i) = (0..pk.n_vars)
         .into_par_iter()
-        .find_first(|&i| pk.b_g1_query[i].infinity != pk.b_g2_query[i].infinity)
+        .find_first(|&i| pk.b_g1_query[i].is_zero() != pk.b_g2_query[i].is_zero())
     {
         return Err(mismatch(
             "zkey",
@@ -55,7 +55,7 @@ pub fn gnark_keys<C: ConvertCurve>(
         ));
     }
     let z = C::gnark_z_from_zkey_h(&pk.h_query, fft)?;
-    let count = |q: &[C::G1Affine]| q.par_iter().filter(|p| p.infinity).count();
+    let count = |q: &[C::G1Affine]| q.par_iter().filter(|p| p.is_zero()).count();
     let header = DumpHeader {
         domain_size: pk.domain_size,
         n_wires: pk.n_vars,
@@ -140,13 +140,13 @@ pub fn write_dump<C: ConvertCurve>(
     for p in [&pk.beta_g2, &pk.delta_g2] {
         out.write_all(&raw_g2::<C>(p))?;
     }
-    let flags_a: Vec<u8> = pk.a.par_iter().map(|p| u8::from(p.infinity)).collect();
-    let flags_b: Vec<u8> = pk.b_g1.par_iter().map(|p| u8::from(p.infinity)).collect();
+    let flags_a: Vec<u8> = pk.a.par_iter().map(|p| u8::from(p.is_zero())).collect();
+    let flags_b: Vec<u8> = pk.b_g1.par_iter().map(|p| u8::from(p.is_zero())).collect();
     if pk
         .b_g2
         .par_iter()
         .zip(&flags_b)
-        .any(|(p, &f)| p.infinity != (f == 1))
+        .any(|(p, &f)| p.is_zero() != (f == 1))
     {
         return Err(mismatch(
             "proving key",
@@ -162,9 +162,9 @@ pub fn write_dump<C: ConvertCurve>(
     // No commitment keys.
     out.write_all(&0u32.to_be_bytes())?;
 
-    let finite_a: Vec<&C::G1Affine> = pk.a.iter().filter(|p| !p.infinity).collect();
-    let finite_b: Vec<&C::G1Affine> = pk.b_g1.iter().filter(|p| !p.infinity).collect();
-    let finite_b2: Vec<&C::G2Affine> = pk.b_g2.iter().filter(|p| !p.infinity).collect();
+    let finite_a: Vec<&C::G1Affine> = pk.a.iter().filter(|p| !p.is_zero()).collect();
+    let finite_b: Vec<&C::G1Affine> = pk.b_g1.iter().filter(|p| !p.is_zero()).collect();
+    let finite_b2: Vec<&C::G2Affine> = pk.b_g2.iter().filter(|p| !p.is_zero()).collect();
     let (sg1, sg2) = (C::SG1, C::SG2);
     dump_slice(&mut out, &finite_a, sg1, g1_lem_into::<C>)?;
     dump_slice(&mut out, &finite_b, sg1, g1_lem_into::<C>)?;

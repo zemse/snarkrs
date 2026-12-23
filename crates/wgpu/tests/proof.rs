@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use ark_std::rand::{rngs::StdRng, SeedableRng};
-use snarkrs_field::{Bn254, Fr, One, Zero};
+use snarkrs_field::{AffineRepr, Bn254, Fr, One, Zero};
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuBackend;
 use snarkrs_groth16::prove::{prove, prove_with_blinders};
@@ -257,9 +257,9 @@ fn cpu_and_wgpu_proofs_are_bit_identical_at_pinned_blinders() {
             assert_eq!(got.c, want.c, "{}: pi_c differs", a.name);
 
             // And it is not vacuously true because both are the identity.
-            assert!(!got.a.infinity, "{}: pi_a is infinity", a.name);
-            assert!(!got.b.infinity, "{}: pi_b is infinity", a.name);
-            assert!(!got.c.infinity, "{}: pi_c is infinity", a.name);
+            assert!(!got.a.is_zero(), "{}: pi_a is infinity", a.name);
+            assert!(!got.b.is_zero(), "{}: pi_b is infinity", a.name);
+            assert!(!got.c.is_zero(), "{}: pi_c is infinity", a.name);
 
             verify(&a.vkey(), &public_of(&witness, cpu.n_public()), &got).expect("verify");
         },

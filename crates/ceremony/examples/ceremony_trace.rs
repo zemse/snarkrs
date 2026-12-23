@@ -32,7 +32,7 @@ impl std::ops::AddAssign for Cost {
     }
 }
 
-/// Double-and-add over the scalar's bits, which is what `Affine * Fr` does in ark-ec 0.5.
+/// Double-and-add over the scalar's bits, which is what `Affine * Fr` does in ark-ec 0.6.
 fn ark_cost(k: &Fr) -> Cost {
     let b = k.into_bigint();
     let bits = b.num_bits() as u64;

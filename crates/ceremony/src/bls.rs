@@ -23,7 +23,7 @@
 //! functions here that take one.
 
 use ark_ec::short_weierstrass::{Affine, Projective};
-use ark_ec::CurveGroup;
+use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::{FftField, Field, One, PrimeField, Zero};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{self, affine_add, affine_dbl, BlsCurve, Xyzz, GLV_LAMBDA};
@@ -155,9 +155,9 @@ pub fn differences<P: BlsCurve>(hi: &[Affine<P>], lo: &[Affine<P>], out: &mut [A
     let mut den = Vec::with_capacity(hi.len());
     for (i, ((a, b), o)) in hi.iter().zip(lo).zip(out.iter_mut()).enumerate() {
         *o = Affine::identity();
-        if b.infinity {
+        if b.is_zero() {
             *o = *a;
-        } else if a.infinity {
+        } else if a.is_zero() {
             *o = P::affine(Some(negated(b)));
         } else {
             let (p, q) = (P::raw_xy(a), negated(b));
@@ -184,7 +184,7 @@ pub fn differences<P: BlsCurve>(hi: &[Affine<P>], lo: &[Affine<P>], out: &mut [A
 }
 
 fn raw<P: BlsCurve>(p: &Affine<P>) -> Pt<P::F> {
-    (!p.infinity).then(|| P::raw_xy(p))
+    (!p.is_zero()).then(|| P::raw_xy(p))
 }
 
 /// `P_i *= first * inc^i` in place, `batchApplyKey`, on the CPU: [`apply_key_with`] and
@@ -1858,7 +1858,7 @@ where
                     None => {
                         let q = base(term)?;
                         // The identity takes no table: every term of it is dropped.
-                        let t = if q.infinity {
+                        let t = if q.is_zero() {
                             u32::MAX
                         } else {
                             bases.push(P::raw_xy(&q));
@@ -2099,7 +2099,7 @@ where
                 }
                 let start = g.points.len();
                 for (q, &s) in p.iter().zip(s.iter()) {
-                    if q.infinity || s.is_zero() {
+                    if q.is_zero() || s.is_zero() {
                         continue;
                     }
                     if s.is_one() || s == minus_one {
@@ -2140,7 +2140,11 @@ where
                 gather(range, g, p, s);
                 if g.points.len() < msm.min_points() {
                     raw.clear();
-                    raw.extend(g.points.iter().map(|p| (!p.infinity).then(|| P::raw_xy(p))));
+                    raw.extend(
+                        g.points
+                            .iter()
+                            .map(|p| (!p.is_zero()).then(|| P::raw_xy(p))),
+                    );
                     out.clear();
                     out.resize(g.ends.len(), None);
                     P::with_state(|st| batch::mul_sums_in::<P>(st, raw, &g.scalars, &g.ends, out));
@@ -2150,7 +2154,7 @@ where
                 match P::accel_mul_sums(msm, &g.points, &g.scalars, &g.ends) {
                     Ok(out) => finish(
                         g,
-                        &mut out.iter().map(|o| (!o.infinity).then(|| P::raw_xy(o))),
+                        &mut out.iter().map(|o| (!o.is_zero()).then(|| P::raw_xy(o))),
                         acc,
                     ),
                     Err(e) => fail(g.range.start, e.into()),
@@ -2201,7 +2205,7 @@ where
                 .zip(outs)
                 .zip(group)
                 .for_each(|((mut g, out), (_, acc))| {
-                    let mut out = out.iter().map(|o| (!o.infinity).then(|| P::raw_xy(o)));
+                    let mut out = out.iter().map(|o| (!o.is_zero()).then(|| P::raw_xy(o)));
                     finish(&mut g, &mut out, acc)
                 });
         }
@@ -2247,7 +2251,7 @@ fn merged<P: BlsAccelGroup>(
                     sums.push((key, Xyzz::ZERO));
                 }
                 let q = &bases[u as usize];
-                if q.infinity {
+                if q.is_zero() {
                     continue;
                 }
                 let [x, y] = P::raw_xy(q);
@@ -2741,7 +2745,7 @@ mod tests {
 
     impl Seen {
         fn see<P: MsmCurve>(&self, bases: &[Affine<P>], scalars: &[Fr]) -> Projective<P> {
-            let finite = bases.iter().filter(|b| !b.infinity).count();
+            let finite = bases.iter().filter(|b| !b.is_zero()).count();
             self.0.lock().unwrap().push((finite, scalars.to_vec()));
             snarkrs_msm::bls12_381::msm_affine_public(bases, scalars)
         }
@@ -3038,8 +3042,8 @@ mod tests {
             let mut got = vec![Affine::<P>::identity(); hi.len()];
             differences(&hi, &lo, &mut got);
             assert_eq!(got, want);
-            assert!(got[1].infinity && !got[2].infinity && got[5].infinity);
-            assert!(got[6].infinity && got[7].infinity && !got[8].infinity && got[9].infinity);
+            assert!(got[1].is_zero() && !got[2].is_zero() && got[5].is_zero());
+            assert!(got[6].is_zero() && got[7].is_zero() && !got[8].is_zero() && got[9].is_zero());
         }
         case::<g1::Config>(5);
         case::<g2::Config>(9);

@@ -441,7 +441,7 @@ mod tests {
                 .zip(Projective::normalize_batch(&want))
                 .enumerate()
             {
-                if want.infinity {
+                if want.is_zero() {
                     assert!(got[0].is_zero() && got[1].is_zero(), "c {c} base {i}");
                 } else {
                     assert_eq!(*got, P::raw_xy(&want), "c {c} base {i}");

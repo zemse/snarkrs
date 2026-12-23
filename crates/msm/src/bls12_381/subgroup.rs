@@ -37,7 +37,7 @@ mod tests {
         let t = loop {
             if let Some(p) = Affine::<P>::get_point_from_x_unchecked(x, false) {
                 let t = p.mul_bigint(Fr::MODULUS).into_affine();
-                if !t.infinity {
+                if !t.is_zero() {
                     break t;
                 }
             }

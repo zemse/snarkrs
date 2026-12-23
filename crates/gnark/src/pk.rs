@@ -185,20 +185,20 @@ impl<C: GnarkCurve> GnarkProvingKey<C> {
         for (part, all_inf, n) in [
             (
                 "G1.A",
-                l.header.g1_a == 0 || a.iter().all(|p| p.infinity),
+                l.header.g1_a == 0 || a.iter().all(|p| p.is_zero()),
                 a.len(),
             ),
             (
                 "G1.B",
-                l.header.g1_b == 0 || b_g1.iter().all(|p| p.infinity),
+                l.header.g1_b == 0 || b_g1.iter().all(|p| p.is_zero()),
                 b_g1.len(),
             ),
             (
                 "G2.B",
-                l.header.g2_b == 0 || b_g2.iter().all(|p| p.infinity),
+                l.header.g2_b == 0 || b_g2.iter().all(|p| p.is_zero()),
                 b_g2.len(),
             ),
-            ("G1.Z", z.iter().all(|p| p.infinity), z.len()),
+            ("G1.Z", z.iter().all(|p| p.is_zero()), z.len()),
         ] {
             if n > 0 && all_inf {
                 return Err(bad(
@@ -522,7 +522,7 @@ impl<C: GnarkCurve> GnarkDump<C> {
                 if !C::G1_COFACTOR_ONE {
                     g2.push(p);
                 }
-                Ok(!p.infinity)
+                Ok(!p.is_zero())
             } else {
                 let p = binfile::g1::<C>(b).map_err(|e| bad(part, format!("point {i}: {e}")))?;
                 let ok = if C::G1_COFACTOR_ONE {
@@ -534,7 +534,7 @@ impl<C: GnarkCurve> GnarkDump<C> {
                 if !ok {
                     return Err(bad(part, format!("point {i} is not on the curve")));
                 }
-                Ok(!p.infinity)
+                Ok(!p.is_zero())
             }
         };
         let counts: Vec<Result<(usize, Range<usize>), GnarkError>> = pieces

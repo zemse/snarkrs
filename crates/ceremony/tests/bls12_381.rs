@@ -872,7 +872,7 @@ fn cofactor_point() -> snarkrs_field::bls12_381::G1Affine {
     loop {
         if let Some(p) = G1Affine::get_point_from_x_unchecked(x, false) {
             let t = p.mul_bigint(Fr::MODULUS).into_affine();
-            if !t.infinity {
+            if !t.is_zero() {
                 assert!(t.is_on_curve() && !t.is_in_correct_subgroup_assuming_on_curve());
                 return t;
             }

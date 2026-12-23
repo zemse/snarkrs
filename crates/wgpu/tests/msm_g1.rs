@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ark_std::{rand::Rng, test_rng, UniformRand};
-use snarkrs_field::{Bn254, CurveGroup, Fr, G1Affine, G1Projective, One, Zero};
+use snarkrs_field::{AffineRepr, Bn254, CurveGroup, Fr, G1Affine, G1Projective, One, Zero};
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_gpu_layout::{PackedG1Affine, LIMBS};
 use snarkrs_msm::{CpuMsm, MsmBackend};
@@ -120,7 +120,7 @@ fn walk_bases(n: usize, rng: &mut impl Rng) -> Vec<G1Affine> {
 }
 
 /// The base vector as the device sees it: `PackedG1Affine`, 64 bytes, infinity mapped onto
-/// the all-zero encoding by reading arkworks' flag rather than by hoping `x` and `y` are zero.
+/// the all-zero encoding by asking arkworks for the identity rather than reading `x` and `y`.
 fn base_words(bases: &[G1Affine]) -> Vec<u32> {
     let packed = PackedG1Affine::pack_slice(bases);
     let mut out = Vec::with_capacity(packed.len() * 16);
@@ -464,7 +464,7 @@ fn a_base_at_infinity_is_skipped_and_does_not_poison_its_bucket() {
     let (kept_b, kept_s): (Vec<G1Affine>, Vec<Fr>) = bases
         .iter()
         .zip(&scalars)
-        .filter(|(b, _)| !b.infinity)
+        .filter(|(b, _)| !b.is_zero())
         .map(|(b, s)| (*b, *s))
         .unzip();
     assert_eq!(kept_b.len(), n - n.div_ceil(7));
@@ -698,7 +698,7 @@ fn real_witnesses_from_the_artifacts_match_the_cpu_pippenger() {
         let w = &w[..pk.n_vars];
 
         let general = general_count(w);
-        let inf = pk.a_query.iter().filter(|p| p.infinity).count();
+        let inf = pk.a_query.iter().filter(|p| p.is_zero()).count();
 
         // A: scalars and bases both from 0, over the whole witness.
         let n = pk.n_vars as u32;

@@ -15,7 +15,7 @@ mod resources {
 use std::path::{Path, PathBuf};
 
 use snarkrs_field::bls12_381::{Bls12_381, Fq, Fr};
-use snarkrs_field::{CurveId, PrimeField};
+use snarkrs_field::{AffineRepr, CurveId, PrimeField};
 use snarkrs_formats::export_json::{
     wtns_export_json, zkey_export_json, zkey_export_verificationkey,
 };
@@ -95,14 +95,14 @@ fn the_key_is_what_snarkjs_exports() {
         assert_eq!(pk.n_vars, z["nVars"].as_u64().unwrap() as usize);
         assert_eq!(pk.domain_size, z["domainSize"].as_u64().unwrap() as usize);
         let g1 = |p: &snarkrs_field::bls12_381::G1Affine| -> serde_json::Value {
-            if p.infinity {
+            if p.is_zero() {
                 serde_json::json!(["0", "1", "0"])
             } else {
                 serde_json::json!([dec(p.x), dec(p.y), "1"])
             }
         };
         let g2 = |p: &snarkrs_field::bls12_381::G2Affine| -> serde_json::Value {
-            if p.infinity {
+            if p.is_zero() {
                 serde_json::json!([["0", "0"], ["1", "0"], ["0", "0"]])
             } else {
                 serde_json::json!([

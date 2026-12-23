@@ -28,6 +28,7 @@ use crate::{mismatch, ConvertCurve, ConvertError, RowMap};
 use rayon::prelude::*;
 use snarkrs_ceremony::write::{fr_double_montgomery_into, r_value_of, BinFileWriter};
 use snarkrs_ceremony::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
+use snarkrs_field::AffineRepr;
 use snarkrs_formats::zkey::Header;
 use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey};
 use snarkrs_gnark_solver::{GnarkR1cs, Term};
@@ -201,7 +202,7 @@ fn check<C: ConvertCurve>(
         let uses = |i: usize| used[i].load(Ordering::Relaxed) & (1 << m) != 0;
         if let Some(i) = (0..n_wires)
             .into_par_iter()
-            .find_first(|&i| uses(i) == query[i].infinity)
+            .find_first(|&i| uses(i) == query[i].is_zero())
         {
             return Err(mismatch(
                 "R1CS",
@@ -214,7 +215,7 @@ fn check<C: ConvertCurve>(
                         "does not appear"
                     },
                     ["A", "B"][m],
-                    if query[i].infinity { "" } else { "not " },
+                    if query[i].is_zero() { "" } else { "not " },
                 ),
             ));
         }

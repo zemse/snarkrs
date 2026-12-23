@@ -19,7 +19,7 @@
 //! and is redone by plain double-and-add, so the result is exact for every input.
 
 use ark_ec::short_weierstrass::{Affine, Projective};
-use ark_ec::CurveGroup;
+use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::{PrimeField, Zero};
 use snarkrs_field::bls12_381::point::{glv_endo, psi, BlsCurve};
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
@@ -352,7 +352,7 @@ pub fn scale_in<P: BatchCurve>(
 ) {
     let raw: Vec<Pt<P::F>> = points
         .iter()
-        .map(|p| (!p.infinity).then(|| P::raw_xy(p)))
+        .map(|p| (!p.is_zero()).then(|| P::raw_xy(p)))
         .collect();
     let mut out = vec![None; raw.len()];
     mul_batch_in::<P>(st, &raw, scalars, &mut out);
@@ -592,10 +592,10 @@ fn mul_sums_scalar<P: BatchCurve>(
 fn exact_sum<P: BatchCurve>(points: &[Pt<P::F>], scalars: &[Fr]) -> Pt<P::F> {
     let mut r = Projective::<P>::zero();
     for (p, k) in points.iter().zip(scalars) {
-        r += ark_ec::scalar_mul::sw_double_and_add_affine(&P::affine(*p), k.into_bigint());
+        r += ark_ec::scalar_mul::double_and_add_affine(&P::affine(*p), k.into_bigint());
     }
     let r = r.into_affine();
-    (!r.infinity).then(|| P::raw_xy(&r))
+    (!r.is_zero()).then(|| P::raw_xy(&r))
 }
 
 /// Signed width-`W` NAF of `k`, its nonzero digits as `f(position, digit)` in increasing
@@ -806,7 +806,7 @@ mod tests {
     use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
 
     fn literal<P: BlsCurve<ScalarField = Fr>>(p: &Affine<P>, k: &Fr) -> Affine<P> {
-        ark_ec::scalar_mul::sw_double_and_add_affine(p, k.into_bigint()).into_affine()
+        ark_ec::scalar_mul::double_and_add_affine(p, k.into_bigint()).into_affine()
     }
 
     fn scalars(n: usize, rng: &mut impl Rng) -> Vec<Fr> {
@@ -846,7 +846,7 @@ mod tests {
         // ladder through equal partial sums.
         let raw: Vec<Pt<P::F>> = pts
             .iter()
-            .map(|p| (!p.infinity).then(|| P::raw_xy(p)))
+            .map(|p| (!p.is_zero()).then(|| P::raw_xy(p)))
             .collect();
         let mut ends = Vec::new();
         let mut e = 0;

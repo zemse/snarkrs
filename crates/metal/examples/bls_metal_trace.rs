@@ -31,6 +31,7 @@ mod trace {
 
     use ark_std::rand::{rngs::StdRng, SeedableRng};
     use snarkrs_field::bls12_381::{Bls12_381, Fr};
+    use snarkrs_field::AffineRepr;
     use snarkrs_field::{BigInteger, One, PrimeField, Zero};
     use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey, VerifyingKey};
     use snarkrs_groth16::cpu::CpuBackend;
@@ -288,7 +289,7 @@ mod trace {
         println!("segment 4  witness MSMs on the device (A, B in G1, L; B in G2 is the CPU's at the starting share)");
         let inf_b2 = general
             .iter()
-            .filter(|&&i| pk.b_g2_query[i].infinity)
+            .filter(|&&i| pk.b_g2_query[i].is_zero())
             .count();
         if general.is_empty() {
             println!("  no general entries");

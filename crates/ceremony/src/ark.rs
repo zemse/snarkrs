@@ -8,7 +8,7 @@
 //! subgroup: [`crate::bls`] falls back to them on such a point. Every output is affine,
 //! which is canonical, so the faster engines are held against these byte for byte.
 
-use ark_ec::scalar_mul::{sw_double_and_add_affine, sw_double_and_add_projective};
+use ark_ec::scalar_mul::{double_and_add, double_and_add_affine};
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
 use ark_ec::{AffineRepr, VariableBaseMSM};
 use ark_ff::{FftField, Field, PrimeField, Zero};
@@ -88,7 +88,7 @@ pub fn apply_key<P: SWCurveConfig>(
         .for_each(|(k, (out, points))| {
             let mut t = first * inc.pow([(k * KEY_TASK) as u64]);
             for (o, p) in out.iter_mut().zip(points) {
-                *o = sw_double_and_add_affine(p, t.into_bigint());
+                *o = double_and_add_affine(p, t.into_bigint());
                 t *= inc;
             }
         });
@@ -139,7 +139,7 @@ pub(crate) fn group_ifft<C: CeremonyCurve, P: SWCurveConfig<ScalarField = C::Sca
             let t = if k == 0 {
                 *hi
             } else {
-                sw_double_and_add_projective(hi, twiddles[k * stride].into_bigint())
+                double_and_add(hi, twiddles[k * stride].into_bigint())
             };
             *hi = *lo - t;
             *lo += t;
@@ -161,7 +161,7 @@ pub(crate) fn group_ifft<C: CeremonyCurve, P: SWCurveConfig<ScalarField = C::Sca
     }
     let size_inv = domain.size_inv();
     a.par_iter_mut()
-        .for_each(|p| *p = sw_double_and_add_projective(p, size_inv.into_bigint()));
+        .for_each(|p| *p = double_and_add(p, size_inv.into_bigint()));
     Ok(())
 }
 

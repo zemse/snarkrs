@@ -97,7 +97,7 @@ fn shift_chunk<P: RawCurve>(inp: &[Affine<P>], outs: Vec<&mut [Affine<P>]>, c: u
     );
     for p in inp {
         // A base at infinity stays there: `Z = 0` doubles to `Z = 0`.
-        let (px, py, pz) = if p.infinity {
+        let (px, py, pz) = if p.is_zero() {
             (P::RF::ZERO, P::RF::ONE, P::RF::ZERO)
         } else {
             let (px, py) = P::raw_xy(p);

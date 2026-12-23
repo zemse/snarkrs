@@ -21,6 +21,7 @@
 //! figures are on `prescan`.
 
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
+use ark_ec::AffineRepr;
 use ark_ff::{AdditiveGroup, One, PrimeField, Zero};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -716,7 +717,7 @@ where
             // combination still owns a slot. Letting them through would cost a madd
             // call per window each. Filtering here also lets the bucket loop's madd
             // skip its own infinity test entirely.
-            if bases[i].infinity {
+            if bases[i].is_zero() {
                 continue;
             }
             if work == Work::Variable && s.is_one() {
@@ -805,7 +806,7 @@ where
             if work == Work::Variable && s.is_zero() {
                 continue;
             }
-            if bases[i].infinity {
+            if bases[i].is_zero() {
                 continue;
             }
             if work == Work::Variable && s.is_one() {

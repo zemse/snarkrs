@@ -919,7 +919,7 @@ impl CeremonyKernels {
         let mut raw: Vec<[G::RF; 3]> = got.iter().map(|p| p.map(|c| G::co(&c))).collect();
         let affine = host::normalize::<G>(&raw);
         raw.fill([<G::RF as RawField>::ZERO; 3]);
-        if !affine.iter().all(|a| a.infinity || a.is_on_curve()) {
+        if !affine.iter().all(|a| a.is_zero() || a.is_on_curve()) {
             return Err(check::wrong(SECRET_PRODUCTS, "a point is off the curve"));
         }
         let lost = affine
@@ -927,7 +927,7 @@ impl CeremonyKernels {
             .zip(points)
             .zip(scalars)
             .fold(false, |l, ((a, p), k)| {
-                l | check::lost(a.infinity, p.infinity, &k.0)
+                l | check::lost(a.is_zero(), p.is_zero(), &k.0)
             });
         if lost {
             return Err(check::wrong(
@@ -1064,7 +1064,7 @@ mod tests {
             assert_eq!(got, cpu_got, "{name} n {n}");
             for (i, ((g, p), k)) in got.iter().zip(&pts).zip(&ks).enumerate() {
                 let want =
-                    ark_ec::scalar_mul::sw_double_and_add_affine(p, k.into_bigint()).into_affine();
+                    ark_ec::scalar_mul::double_and_add_affine(p, k.into_bigint()).into_affine();
                 assert_eq!(*g, want, "{name} n {n} i {i}");
             }
             assert_eq!(work.retried, 0, "{name} n {n}");

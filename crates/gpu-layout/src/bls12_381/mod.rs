@@ -359,10 +359,10 @@ impl PackedG1Affine {
         y: PackedFq::ZERO,
     };
 
-    /// Reads ark's flag rather than trusting `x, y` of an identity.
+    /// Asks ark whether `p` is the identity rather than reading `x, y`.
     #[inline]
     pub fn from_affine(p: &G1Affine) -> Self {
-        if p.infinity {
+        if p.is_zero() {
             Self::INFINITY
         } else {
             Self {
@@ -408,7 +408,7 @@ impl PackedG2Affine {
 
     #[inline]
     pub fn from_affine(p: &G2Affine) -> Self {
-        if p.infinity {
+        if p.is_zero() {
             Self::INFINITY
         } else {
             Self {
@@ -481,7 +481,7 @@ impl PackedG1Xyzz {
 
     /// An affine base lifted with `ZZ = ZZZ = 1`, or the identity.
     pub fn from_affine(p: &G1Affine) -> Self {
-        if p.infinity {
+        if p.is_zero() {
             return Self::ZERO;
         }
         let one = PackedFq::from_fq(&Fq::ONE);
@@ -543,7 +543,7 @@ impl PackedG2Xyzz {
     }
 
     pub fn from_affine(p: &G2Affine) -> Self {
-        if p.infinity {
+        if p.is_zero() {
             return Self::ZERO;
         }
         let one = PackedFq2::from_fq2(&Fq2::ONE);
@@ -658,7 +658,9 @@ mod tests {
     use super::*;
     use crate::as_bytes;
     use crate::testrng::SplitMix64;
+    use ark_ec::short_weierstrass::SWCurveConfig;
     use ark_ff::AdditiveGroup;
+    use snarkrs_field::bls12_381::{g1, g2};
     use snarkrs_field::{CurveGroup, One, PrimeGroup, Zero};
 
     #[test]
@@ -725,8 +727,11 @@ mod tests {
     #[test]
     fn points_round_trip_including_infinity() {
         let mut rng = SplitMix64(0xB15_0002);
-        assert!(!G1Affine::new_unchecked(Fq::zero(), Fq::zero()).is_on_curve());
-        assert!(!G2Affine::new_unchecked(Fq2::zero(), Fq2::zero()).is_on_curve());
+        // ark's identity is the pair (0, 0), off both curves since b is not zero.
+        assert!(G1Affine::new_unchecked(Fq::zero(), Fq::zero()).is_zero());
+        assert!(G2Affine::new_unchecked(Fq2::zero(), Fq2::zero()).is_zero());
+        assert!(!<g1::Config as SWCurveConfig>::COEFF_B.is_zero());
+        assert!(!<g2::Config as SWCurveConfig>::COEFF_B.is_zero());
         let inf1 = G1Affine::identity();
         let inf2 = G2Affine::identity();
         assert!(PackedG1Affine::from_affine(&inf1).is_infinity());

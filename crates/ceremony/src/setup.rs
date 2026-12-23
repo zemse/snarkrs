@@ -2292,7 +2292,7 @@ where
                             continue 'slots;
                         }
                     };
-                    if q.infinity || s.is_zero() {
+                    if q.is_zero() || s.is_zero() {
                         continue;
                     }
                     let (x, y) = P::raw_xy(&q);
@@ -2653,7 +2653,7 @@ where
                     sums.push((key, Xyzz::ZERO));
                 }
                 let q = &points[u as usize];
-                if q.infinity {
+                if q.is_zero() {
                     continue;
                 }
                 let (x, y) = P::raw_xy(q);
@@ -3275,7 +3275,7 @@ mod tests {
             assert_eq!(seen.len(), 1);
             let (b, mut ks) = seen[0].clone();
             assert_eq!((b.len(), ks.len()), (unique + 2, unique + 2));
-            assert!(b.iter().all(|b| !b.infinity));
+            assert!(b.iter().all(|b| !b.is_zero()));
             ks.iter_mut().for_each(|k| *k = (*k).min(-*k));
             ks.sort_unstable();
             assert!(ks.windows(2).all(|w| w[0] != w[1]));

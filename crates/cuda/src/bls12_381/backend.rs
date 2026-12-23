@@ -46,7 +46,7 @@ use rayon::prelude::*;
 use snarkrs_field::bls12_381::point::{BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::RawFq2;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective, G2Affine, G2Projective};
-use snarkrs_field::{CurveGroup, Zero};
+use snarkrs_field::{AffineRepr, CurveGroup, Zero};
 use snarkrs_formats::ProvingKey;
 use snarkrs_gpu_layout::bls12_381::{PackedFr, PackedScalar};
 use snarkrs_groth16::g2_split::{permille_from_env, G2Share};
@@ -1096,7 +1096,7 @@ impl BlsCudaCircuit {
             let mut acc = Xyzz::<RawFq2>::ZERO;
             for &m in ms.iter().filter(|&&m| m < split) {
                 let p = &bases[m as usize];
-                if !p.infinity {
+                if !p.is_zero() {
                     let [x, y] = g2::Config::raw_xy(p);
                     acc.madd(x, y);
                 }
