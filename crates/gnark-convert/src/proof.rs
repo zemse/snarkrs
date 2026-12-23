@@ -5,8 +5,8 @@
 //! [`snarkrs_gnark`]'s and [`snarkrs_groth16::json`]'s, which take both of gnark's forms and
 //! check every point; this module adds the writers neither has.
 //!
-//! gnark's compressed form ([`snarkrs_gnark::compressed_g1_of`],
-//! [`snarkrs_gnark::compressed_g2_of`]) is the big-endian `X`, for G2 `A1` before `A0`, with
+//! gnark's compressed form ([`snarkrs_gnark::compressed_g1`],
+//! [`snarkrs_gnark::compressed_g2`]) is the big-endian `X`, for G2 `A1` before `A0`, with
 //! the top two bits of the first byte `10` when `Y` is the lexicographically smaller root and
 //! `11` when it is the larger, and `01` and nothing else for infinity. `VerifyingKey.WriteTo` and `Proof.WriteTo` write it, `WriteRawTo`
 //! the raw form, and `ReadFrom` takes either. On BLS12-381 the flags are three bits and
@@ -25,32 +25,12 @@ use snarkrs_field::*;
 use snarkrs_formats::VerifyingKeyOf;
 use snarkrs_gnark::proof::proof_bytes;
 use snarkrs_gnark::{
-    compressed_g1_of, compressed_g2_of, raw_g1_of, raw_g2_of, GnarkCurve, GnarkVerifyingKeyOf,
-    G1_COMPRESSED, G2_COMPRESSED,
+    compressed_g1, compressed_g2, raw_g1, raw_g2, GnarkCurve, GnarkVerifyingKeyOf,
 };
 use snarkrs_groth16::ProofOf;
 
-/// Bytes of a `WriteTo` proof without commitments: three compressed points, a zero count
-/// and a compressed-infinity `CommitmentPok`.
-pub const COMPRESSED_PROOF_BYTES: usize = 2 * G1_COMPRESSED + G2_COMPRESSED + 4 + G1_COMPRESSED;
-
-/// `p` as gnark's `G1Affine.Bytes`.
-#[deprecated(note = "use snarkrs_gnark::compressed_g1_of::<Bn254>")]
-pub fn compressed_g1(p: &G1Affine) -> [u8; G1_COMPRESSED] {
-    compressed_g1_of::<Bn254>(p)
-        .try_into()
-        .expect("a compressed BN254 G1 point is 32 bytes")
-}
-
-/// `p` as gnark's `G2Affine.Bytes`: `X.A1` then `X.A0`.
-#[deprecated(note = "use snarkrs_gnark::compressed_g2_of::<Bn254>")]
-pub fn compressed_g2(p: &G2Affine) -> [u8; G2_COMPRESSED] {
-    compressed_g2_of::<Bn254>(p)
-        .try_into()
-        .expect("a compressed BN254 G2 point is 64 bytes")
-}
-
-/// Bytes of a `WriteTo` proof on `C` without commitments.
+/// Bytes of a `WriteTo` proof on `C` without commitments: three compressed points, a zero
+/// count and a compressed-infinity `CommitmentPok`.
 pub const fn compressed_proof_bytes<C: GnarkCurve>() -> usize {
     5 * C::FP_BYTES + 4
 }
@@ -58,17 +38,17 @@ pub const fn compressed_proof_bytes<C: GnarkCurve>() -> usize {
 /// One encoder point of each group, raw or compressed.
 fn put_g1<C: GnarkCurve>(out: &mut Vec<u8>, p: &C::G1Affine, compressed: bool) {
     if compressed {
-        out.extend_from_slice(&compressed_g1_of::<C>(p));
+        out.extend_from_slice(&compressed_g1::<C>(p));
     } else {
-        out.extend_from_slice(&raw_g1_of::<C>(p));
+        out.extend_from_slice(&raw_g1::<C>(p));
     }
 }
 
 fn put_g2<C: GnarkCurve>(out: &mut Vec<u8>, p: &C::G2Affine, compressed: bool) {
     if compressed {
-        out.extend_from_slice(&compressed_g2_of::<C>(p));
+        out.extend_from_slice(&compressed_g2::<C>(p));
     } else {
-        out.extend_from_slice(&raw_g2_of::<C>(p));
+        out.extend_from_slice(&raw_g2::<C>(p));
     }
 }
 
@@ -180,7 +160,7 @@ pub fn read_gnark_public_witness_of<C: Curve>(
             data.len() - 12
         )));
     }
-    Ok(snarkrs_gnark::proof::read_public_of::<C>(&data[12..])?)
+    Ok(snarkrs_gnark::proof::read_public::<C>(&data[12..])?)
 }
 
 #[cfg(test)]
@@ -193,16 +173,16 @@ mod tests {
     /// which the toy fixture holds to gnark's own bytes.
     #[test]
     fn compressed_points_decode_to_themselves() {
-        let (g1c, g2c) = (compressed_g1_of::<Bn254>, compressed_g2_of::<Bn254>);
+        let (g1c, g2c) = (compressed_g1::<Bn254>, compressed_g2::<Bn254>);
         let mut g1 = G1Projective::from(G1Affine::generator());
         let mut g2 = G2Projective::from(G2Affine::generator());
         let (mut large, mut small) = (0, 0);
         for _ in 0..64 {
             let (p, q) = (g1.into_affine(), g2.into_affine());
-            assert_eq!(encoded_g1(&g1c(&p)).unwrap(), p);
-            assert_eq!(encoded_g1(&g1c(&-p)).unwrap(), -p);
-            assert_eq!(encoded_g2(&g2c(&q)).unwrap(), q);
-            assert_eq!(encoded_g2(&g2c(&-q)).unwrap(), -q);
+            assert_eq!(encoded_g1::<Bn254>(&g1c(&p)).unwrap(), p);
+            assert_eq!(encoded_g1::<Bn254>(&g1c(&-p)).unwrap(), -p);
+            assert_eq!(encoded_g2::<Bn254>(&g2c(&q)).unwrap(), q);
+            assert_eq!(encoded_g2::<Bn254>(&g2c(&-q)).unwrap(), -q);
             if g1c(&p)[0] >> 6 == 0b11 {
                 large += 1;
             } else {
@@ -213,11 +193,11 @@ mod tests {
         }
         assert!(large > 0 && small > 0);
         assert_eq!(
-            encoded_g1(&g1c(&G1Affine::identity())).unwrap(),
+            encoded_g1::<Bn254>(&g1c(&G1Affine::identity())).unwrap(),
             G1Affine::identity()
         );
         assert_eq!(
-            encoded_g2(&g2c(&G2Affine::identity())).unwrap(),
+            encoded_g2::<Bn254>(&g2c(&G2Affine::identity())).unwrap(),
             G2Affine::identity()
         );
     }

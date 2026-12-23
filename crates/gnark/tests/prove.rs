@@ -76,7 +76,7 @@ fn a_snarkrs_proof_passes_gnark_verify() {
 
     let public = witness.public(vk.n_public()).unwrap();
     verify(&vk.to_verifying_key(), public, &proof).unwrap();
-    assert_eq!(read_proof(&write_proof(&proof)).unwrap(), proof);
+    assert_eq!(read_proof::<Bn254>(&write_proof(&proof)).unwrap(), proof);
 
     let dir = scratch("accept");
     let public_bytes = write_public(public);
@@ -98,7 +98,7 @@ fn a_snarkrs_proof_passes_gnark_verify() {
 fn a_gnark_proof_passes_snarkrs_verify() {
     let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
     let witness = GnarkWitness::read_dump(&toy("witness.bin")).unwrap();
-    let proof = read_proof(&std::fs::read(toy("proof.bin")).unwrap()).unwrap();
+    let proof = read_proof::<Bn254>(&std::fs::read(toy("proof.bin")).unwrap()).unwrap();
     verify(
         &vk.to_verifying_key(),
         witness.public(vk.n_public()).unwrap(),

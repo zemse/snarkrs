@@ -7,6 +7,7 @@
 //!
 //! Peak RSS is the caller's to measure, `/usr/bin/time -l` on macOS.
 
+use snarkrs_field::Bn254;
 use snarkrs_gnark::pk::DumpHeader;
 use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let t = Instant::now();
-    let header = DumpHeader::read(pk_path)?;
+    let header = DumpHeader::read::<Bn254>(pk_path)?;
     println!("header ({:.1} ms): {header:#?}", ms(t));
     println!(
         "public wires, constant included: {}",

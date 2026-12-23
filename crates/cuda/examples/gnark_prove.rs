@@ -22,6 +22,7 @@
 //! other system they print as unavailable.
 
 use snarkrs_cuda::{required_device_bytes, Cuda, GnarkProver, GnarkProverConfig};
+use snarkrs_field::Bn254;
 use snarkrs_gnark::pk::DumpHeader;
 use snarkrs_gnark::proof::{write_proof, write_public};
 use snarkrs_gnark::{GnarkVerifyingKey, GnarkWitness};
@@ -44,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = env_usize("G16_CUDA_DEVICE", 0)?;
     let msm_chunk = 1usize << env_usize("G16_CUDA_MSM_CHUNK", 22)?;
 
-    let header = DumpHeader::read(&pk_path)?;
+    let header = DumpHeader::read::<Bn254>(&pk_path)?;
     let budget = required_device_bytes(&header, msm_chunk)?;
     println!(
         "key: domain 2^{}, {} wires, {} private; MSM runs of 2^{}",

@@ -24,12 +24,12 @@ fn gnark_files_reencode_to_gnarks_own_bytes() {
         "WriteRawTo"
     );
     let proof_bytes = std::fs::read(toy("proof.bin")).unwrap();
-    let proof = read_proof(&proof_bytes).unwrap();
+    let proof = read_proof::<Bn254>(&proof_bytes).unwrap();
     assert_eq!(gnark_proof(&proof, false), proof_bytes, "WriteRawTo");
     let compressed = gnark_proof(&proof, true);
-    assert_eq!(compressed.len(), COMPRESSED_PROOF_BYTES);
-    assert_eq!(compressed_proof_bytes::<Bn254>(), COMPRESSED_PROOF_BYTES);
-    assert_eq!(read_proof(&compressed).unwrap(), proof, "WriteTo");
+    assert_eq!(compressed.len(), compressed_proof_bytes::<Bn254>());
+    assert_eq!(compressed_proof_bytes::<Bn254>(), 164);
+    assert_eq!(read_proof::<Bn254>(&compressed).unwrap(), proof, "WriteTo");
 }
 
 /// Every artifact's `vkey.json` comes back byte for byte through gnark's key.
@@ -106,8 +106,8 @@ fn a_snarkjs_proof_passes_gnark_verify() {
 #[test]
 fn a_gnark_proof_passes_snarkjs_verify() {
     let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
-    let proof = read_proof(&std::fs::read(toy("proof.bin")).unwrap()).unwrap();
-    let public = read_public(&std::fs::read(toy("public.bin")).unwrap()).unwrap();
+    let proof = read_proof::<Bn254>(&std::fs::read(toy("proof.bin")).unwrap()).unwrap();
+    let public = read_public::<Bn254>(&std::fs::read(toy("public.bin")).unwrap()).unwrap();
 
     let vk_json = snarkjs_vk(&vk);
     let (proof_json, public_json) = (proof_to_string(&proof), public_to_string(&public));

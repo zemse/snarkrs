@@ -17,7 +17,7 @@
 //!   `11` compressed with the lexicographically smaller and larger `Y`. BLS12-381 has
 //!   three, the zcash layout: `000` uncompressed, `010` uncompressed infinity, `100` and
 //!   `101` compressed smaller and larger, `110` compressed infinity. Decoded with
-//!   [`encoded_g1_of`] and [`encoded_g2_of`].
+//!   [`encoded_g1`] and [`encoded_g2`].
 //! * **Dumped slices** (`unsafe.WriteSlice`) are a `u64` little-endian length and then the
 //!   slice's memory verbatim: `fp.Element` is four (BN254) or six (BLS12-381) Montgomery
 //!   limbs, little-endian, `fr.Element` four on both, and a G2 coordinate is `A0` before
@@ -212,13 +212,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Bytes of a compressed and an uncompressed encoder G1 point on BN254. G2 is twice each.
-/// [`g1_compressed`] and kin give them on any curve.
-pub const G1_COMPRESSED: usize = 32;
-pub const G1_UNCOMPRESSED: usize = 64;
-pub const G2_COMPRESSED: usize = 64;
-pub const G2_UNCOMPRESSED: usize = 128;
-
 /// Bytes of a compressed encoder G1 point on `C`.
 pub const fn g1_compressed<C: GnarkCurve>() -> usize {
     C::FP_BYTES
@@ -291,16 +284,6 @@ pub(crate) fn encoded_len<C: GnarkCurve>(first: u8, compressed: usize) -> usize 
     }
 }
 
-/// [`encoded_g1_of`] on BN254.
-pub fn encoded_g1(b: &[u8]) -> Result<G1Affine, String> {
-    encoded_g1_of::<Bn254>(b)
-}
-
-/// [`encoded_g2_of`] on BN254.
-pub fn encoded_g2(b: &[u8]) -> Result<G2Affine, String> {
-    encoded_g2_of::<Bn254>(b)
-}
-
 /// The flag of an encoder point, the first coordinate's bytes with it cleared, and an
 /// error for a flag no gnark encoder writes (BLS12-381's `001`, `011` and `111`).
 fn flag_and_first<C: GnarkCurve>(b: &[u8]) -> Result<(u8, [u8; 48]), String> {
@@ -325,7 +308,7 @@ fn flag_and_first<C: GnarkCurve>(b: &[u8]) -> Result<(u8, [u8; 48]), String> {
 /// One encoder G1 point on `C`, compressed or not, checked on the curve and, on a curve
 /// with a G1 cofactor, in the prime-order subgroup. BN254 G1 has cofactor 1, so on the
 /// curve is in the subgroup. `b` must be exactly the length [`encoded_len`] gives.
-pub fn encoded_g1_of<C: GnarkCurve>(b: &[u8]) -> Result<C::G1Affine, String> {
+pub fn encoded_g1<C: GnarkCurve>(b: &[u8]) -> Result<C::G1Affine, String> {
     let n = C::FP_BYTES;
     let (flag, x_bytes) = flag_and_first::<C>(b)?;
     let p = if flag == C::UNCOMPRESSED_INFINITY && flag != C::UNCOMPRESSED {
@@ -368,7 +351,7 @@ pub fn encoded_g1_of<C: GnarkCurve>(b: &[u8]) -> Result<C::G1Affine, String> {
 
 /// One encoder G2 point on `C`, compressed or not, checked on the curve and in the
 /// prime-order subgroup, which gnark's own decoder checks too.
-pub fn encoded_g2_of<C: GnarkCurve>(b: &[u8]) -> Result<C::G2Affine, String> {
+pub fn encoded_g2<C: GnarkCurve>(b: &[u8]) -> Result<C::G2Affine, String> {
     let n = C::FP_BYTES;
     let (flag, x1_bytes) = flag_and_first::<C>(b)?;
     let p = if flag == C::UNCOMPRESSED_INFINITY && flag != C::UNCOMPRESSED {
@@ -419,19 +402,9 @@ pub fn encoded_g2_of<C: GnarkCurve>(b: &[u8]) -> Result<C::G2Affine, String> {
     Ok(p)
 }
 
-/// [`raw_g1_of`] on BN254.
-pub fn raw_g1(p: &G1Affine) -> [u8; G1_UNCOMPRESSED] {
-    raw_g1_of::<Bn254>(p).try_into().expect("64 bytes")
-}
-
-/// [`raw_g2_of`] on BN254.
-pub fn raw_g2(p: &G2Affine) -> [u8; G2_UNCOMPRESSED] {
-    raw_g2_of::<Bn254>(p).try_into().expect("128 bytes")
-}
-
 /// `p` as gnark's `RawBytes` on `C`: uncompressed, and for infinity all zero but the
 /// curve's uncompressed-infinity flag.
-pub fn raw_g1_of<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
+pub fn raw_g1<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
     let n = C::FP_BYTES;
     let mut out = vec![0u8; 2 * n];
     if p.infinity {
@@ -445,7 +418,7 @@ pub fn raw_g1_of<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
 
 /// `p` as gnark's `RawBytes` on `C`: `X.A1, X.A0, Y.A1, Y.A0`, and for infinity all zero
 /// but the curve's uncompressed-infinity flag.
-pub fn raw_g2_of<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
+pub fn raw_g2<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
     let n = C::FP_BYTES;
     let mut out = vec![0u8; 4 * n];
     if p.infinity {
@@ -459,7 +432,7 @@ pub fn raw_g2_of<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
 }
 
 /// `p` as gnark's compressed `Bytes` on `C`.
-pub fn compressed_g1_of<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
+pub fn compressed_g1<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
     let n = C::FP_BYTES;
     let mut out = vec![0u8; n];
     if p.infinity {
@@ -476,7 +449,7 @@ pub fn compressed_g1_of<C: GnarkCurve>(p: &C::G1Affine) -> Vec<u8> {
 }
 
 /// `p` as gnark's compressed `Bytes` on `C`: `X.A1, X.A0`, flagged.
-pub fn compressed_g2_of<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
+pub fn compressed_g2<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
     let n = C::FP_BYTES;
     let mut out = vec![0u8; 2 * n];
     if p.infinity {
@@ -500,7 +473,7 @@ impl Reader<'_> {
             .peek()
             .ok_or_else(|| self.bad(format!("{what}: no bytes left")))?;
         let b = self.take(encoded_len::<C>(first, g1_compressed::<C>()))?;
-        encoded_g1_of::<C>(b).map_err(|e| self.bad(format!("{what}: {e}")))
+        encoded_g1::<C>(b).map_err(|e| self.bad(format!("{what}: {e}")))
     }
 
     /// One encoder G2 point on `C`, whichever form its flag says.
@@ -509,7 +482,7 @@ impl Reader<'_> {
             .peek()
             .ok_or_else(|| self.bad(format!("{what}: no bytes left")))?;
         let b = self.take(encoded_len::<C>(first, g2_compressed::<C>()))?;
-        encoded_g2_of::<C>(b).map_err(|e| self.bad(format!("{what}: {e}")))
+        encoded_g2::<C>(b).map_err(|e| self.bad(format!("{what}: {e}")))
     }
 }
 

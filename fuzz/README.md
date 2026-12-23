@@ -14,7 +14,7 @@ compiles libFuzzer.
 | `r1cs` | `R1cs::from_bytes`, the constraints, nonzeros, labels and every coefficient |
 | `wtns` | `WitnessOf::from_bytes` |
 | `gnark_vk` | `GnarkVerifyingKeyOf::from_bytes_with`, compatible and strict |
-| `gnark_proof` | `read_proof_of` and `read_public_of` |
+| `gnark_proof` | `read_proof` and `read_public` |
 | `gnark_witness` | `GnarkWitnessOf::from_bytes` |
 | `gnark_pk` | `GnarkProvingKeyOf::from_bytes` |
 | `json_proof`, `json_public` | `proof_from_str_with`, `public_from_str_with`, compatible and strict |

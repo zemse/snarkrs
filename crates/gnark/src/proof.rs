@@ -8,15 +8,9 @@
 //! 32 bytes each on both curves, big-endian and canonical, `fr.Element.Bytes()`, the
 //! constant wire left out.
 
-use crate::{
-    g1_uncompressed, g2_uncompressed, raw_g1_of, raw_g2_of, GnarkCurve, GnarkError, Reader,
-    G1_UNCOMPRESSED, G2_UNCOMPRESSED,
-};
+use crate::{g1_uncompressed, g2_uncompressed, raw_g1, raw_g2, GnarkCurve, GnarkError, Reader};
 use snarkrs_field::*;
-use snarkrs_groth16::{Proof, ProofOf};
-
-/// Bytes of a BN254 `WriteRawTo` proof without commitments. [`proof_bytes`] on any curve.
-pub const PROOF_BYTES: usize = 2 * G1_UNCOMPRESSED + G2_UNCOMPRESSED + 4 + G1_UNCOMPRESSED;
+use snarkrs_groth16::ProofOf;
 
 /// Bytes of a `WriteRawTo` proof on `C` without commitments.
 pub const fn proof_bytes<C: GnarkCurve>() -> usize {
@@ -27,23 +21,18 @@ pub const fn proof_bytes<C: GnarkCurve>() -> usize {
 /// reads.
 pub fn write_proof<C: GnarkCurve>(proof: &ProofOf<C>) -> Vec<u8> {
     let mut out = Vec::with_capacity(proof_bytes::<C>());
-    out.extend_from_slice(&raw_g1_of::<C>(&proof.a));
-    out.extend_from_slice(&raw_g2_of::<C>(&proof.b));
-    out.extend_from_slice(&raw_g1_of::<C>(&proof.c));
+    out.extend_from_slice(&raw_g1::<C>(&proof.a));
+    out.extend_from_slice(&raw_g2::<C>(&proof.b));
+    out.extend_from_slice(&raw_g1::<C>(&proof.c));
     out.extend_from_slice(&0u32.to_be_bytes());
-    out.extend_from_slice(&raw_g1_of::<C>(&C::G1Affine::identity()));
+    out.extend_from_slice(&raw_g1::<C>(&C::G1Affine::identity()));
     out
-}
-
-/// [`read_proof_of`] on BN254.
-pub fn read_proof(data: &[u8]) -> Result<Proof, GnarkError> {
-    read_proof_of::<Bn254>(data)
 }
 
 /// A gnark proof on `C`, raw or compressed. Refused if it carries commitments. The points
 /// are checked on the curve and as gnark's decoder checks them (B in the subgroup, and on
 /// BLS12-381 A and C too); `snarkrs_groth16::verify` checks the rest.
-pub fn read_proof_of<C: GnarkCurve>(data: &[u8]) -> Result<ProofOf<C>, GnarkError> {
+pub fn read_proof<C: GnarkCurve>(data: &[u8]) -> Result<ProofOf<C>, GnarkError> {
     let mut r = Reader::new(data, "proof");
     let a = r.g1::<C>("Ar")?;
     let b = r.g2::<C>("Bs")?;
@@ -71,13 +60,8 @@ pub fn write_public<F: PrimeField>(public: &[F]) -> Vec<u8> {
         .collect()
 }
 
-/// [`read_public_of`] on BN254.
-pub fn read_public(data: &[u8]) -> Result<Vec<Fr>, GnarkError> {
-    read_public_of::<Bn254>(data)
-}
-
 /// [`write_public`]'s layout back on `C`, each scalar refused at or above the modulus.
-pub fn read_public_of<C: Curve>(data: &[u8]) -> Result<Vec<C::ScalarField>, GnarkError> {
+pub fn read_public<C: Curve>(data: &[u8]) -> Result<Vec<C::ScalarField>, GnarkError> {
     if !data.len().is_multiple_of(32) {
         return Err(GnarkError::Malformed {
             part: "public inputs",

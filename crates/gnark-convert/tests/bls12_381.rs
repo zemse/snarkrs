@@ -14,7 +14,7 @@ use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{Bn254, Field, Zero};
 use snarkrs_formats::wtns::WitnessOf;
 use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
-use snarkrs_gnark::proof::{read_proof_of, write_public};
+use snarkrs_gnark::proof::{read_proof, write_public};
 use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
 use snarkrs_gnark_convert::proof::*;
 use snarkrs_gnark_convert::to_gnark::{gnark_keys_of, write_dump_of};
@@ -91,12 +91,12 @@ fn a_bls_dump_rewrites_to_gnarks_bytes() {
         "WriteRawTo"
     );
     let proof_bytes = std::fs::read(toy_bls("proof.bin")).unwrap();
-    let proof = read_proof_of::<Bls12_381>(&proof_bytes).unwrap();
+    let proof = read_proof::<Bls12_381>(&proof_bytes).unwrap();
     assert_eq!(gnark_proof(&proof, false), proof_bytes, "WriteRawTo");
     let compressed = gnark_proof(&proof, true);
     assert_eq!(compressed.len(), compressed_proof_bytes::<Bls12_381>());
     assert_eq!(
-        read_proof_of::<Bls12_381>(&compressed).unwrap(),
+        read_proof::<Bls12_381>(&compressed).unwrap(),
         proof,
         "WriteTo"
     );
@@ -326,7 +326,7 @@ fn bls_proofs_and_keys_cross_both_ways() {
     }
 
     let vk = Vk::read(&toy_bls("vk.bin")).unwrap();
-    let proof = read_proof_of::<Bls12_381>(&std::fs::read(toy_bls("proof.bin")).unwrap()).unwrap();
+    let proof = read_proof::<Bls12_381>(&std::fs::read(toy_bls("proof.bin")).unwrap()).unwrap();
     let witness = GnarkWitnessOf::<Bls12_381>::read_dump(&toy_bls("witness.bin")).unwrap();
     let public = witness.public(vk.n_public()).unwrap();
     let out = scratch("bls-gnark-proof");

@@ -56,7 +56,10 @@ fn reads_the_toy_dump() {
         h.nb_infinity_a,
         "only the flagged wires are infinity in A"
     );
-    assert_eq!(DumpHeader::read(&toy("pk.dump")).unwrap(), pk.header);
+    assert_eq!(
+        DumpHeader::read::<Bn254>(&toy("pk.dump")).unwrap(),
+        pk.header
+    );
 }
 
 #[test]
@@ -76,21 +79,29 @@ fn the_verifying_key_matches_the_proving_key() {
 fn compressed_and_raw_points_decode_alike() {
     let vk = GnarkVerifyingKey::read(&toy("vk.bin")).unwrap();
     for p in vk.k.iter().chain([&vk.alpha_g1, &vk.beta_g1, &vk.delta_g1]) {
-        assert_eq!(encoded_g1(&raw_g1(p)).unwrap(), *p);
+        assert_eq!(encoded_g1::<Bn254>(&raw_g1::<Bn254>(p)).unwrap(), *p);
     }
     for p in [&vk.beta_g2, &vk.gamma_g2, &vk.delta_g2] {
-        assert_eq!(encoded_g2(&raw_g2(p)).unwrap(), *p);
+        assert_eq!(encoded_g2::<Bn254>(&raw_g2::<Bn254>(p)).unwrap(), *p);
     }
-    assert!(encoded_g1(&raw_g1(&G1Affine::identity())).unwrap().infinity);
-    assert!(encoded_g2(&raw_g2(&G2Affine::identity())).unwrap().infinity);
+    assert!(
+        encoded_g1::<Bn254>(&raw_g1::<Bn254>(&G1Affine::identity()))
+            .unwrap()
+            .infinity
+    );
+    assert!(
+        encoded_g2::<Bn254>(&raw_g2::<Bn254>(&G2Affine::identity()))
+            .unwrap()
+            .infinity
+    );
     // Both signs of Y, through the compressed form gnark writes into vk.bin.
     let g = G1Affine::generator();
     let mut c = [0u8; 32];
-    c.copy_from_slice(&raw_g1(&g)[..32]);
+    c.copy_from_slice(&raw_g1::<Bn254>(&g)[..32]);
     c[0] |= Bn254::COMPRESSED_SMALLEST;
-    let small = encoded_g1(&c).unwrap();
+    let small = encoded_g1::<Bn254>(&c).unwrap();
     c[0] |= Bn254::COMPRESSED_LARGEST;
-    let large = encoded_g1(&c).unwrap();
+    let large = encoded_g1::<Bn254>(&c).unwrap();
     assert_eq!(small, -large);
     assert!(small == g || large == g);
 }
@@ -378,7 +389,7 @@ fn dumped_g2<C: GnarkCurve>(p: &C::G2Affine) -> Vec<u8> {
 fn streamed_matches<C: GnarkCurve>(pk: &GnarkProvingKeyOf<C>, dump: &GnarkDumpOf<C>) {
     assert_eq!(dump.header(), &pk.header);
     for q in Query::ALL {
-        let stride = q.stride_of::<C>();
+        let stride = q.stride::<C>();
         let n = dump.len(q);
         let (want, want_live): (Vec<u8>, usize) = match q {
             Query::G2B => (
@@ -558,7 +569,7 @@ mod bls12_381 {
             "only the flagged wires are infinity in A"
         );
         assert_eq!(
-            DumpHeader::read_of::<Bls12_381>(&toy("pk.dump")).unwrap(),
+            DumpHeader::read::<Bls12_381>(&toy("pk.dump")).unwrap(),
             pk.header
         );
         let vk = Vk::read(&toy("vk.bin")).unwrap();
@@ -581,69 +592,69 @@ mod bls12_381 {
         let file = bytes("vk.bin");
         let mut again = Vec::new();
         for p in [&vk.alpha_g1, &vk.beta_g1] {
-            again.extend(compressed_g1_of::<Bls12_381>(p));
+            again.extend(compressed_g1::<Bls12_381>(p));
         }
         for p in [&vk.beta_g2, &vk.gamma_g2] {
-            again.extend(compressed_g2_of::<Bls12_381>(p));
+            again.extend(compressed_g2::<Bls12_381>(p));
         }
-        again.extend(compressed_g1_of::<Bls12_381>(&vk.delta_g1));
-        again.extend(compressed_g2_of::<Bls12_381>(&vk.delta_g2));
+        again.extend(compressed_g1::<Bls12_381>(&vk.delta_g1));
+        again.extend(compressed_g2::<Bls12_381>(&vk.delta_g2));
         assert_eq!(again[..], file[..again.len()]);
 
         for p in vk.k.iter().chain([&vk.alpha_g1, &vk.beta_g1, &vk.delta_g1]) {
             assert_eq!(
-                encoded_g1_of::<Bls12_381>(&raw_g1_of::<Bls12_381>(p)).unwrap(),
+                encoded_g1::<Bls12_381>(&raw_g1::<Bls12_381>(p)).unwrap(),
                 *p
             );
             assert_eq!(
-                encoded_g1_of::<Bls12_381>(&compressed_g1_of::<Bls12_381>(&-*p)).unwrap(),
+                encoded_g1::<Bls12_381>(&compressed_g1::<Bls12_381>(&-*p)).unwrap(),
                 -*p
             );
         }
         for p in [&vk.beta_g2, &vk.gamma_g2, &vk.delta_g2] {
             assert_eq!(
-                encoded_g2_of::<Bls12_381>(&raw_g2_of::<Bls12_381>(p)).unwrap(),
+                encoded_g2::<Bls12_381>(&raw_g2::<Bls12_381>(p)).unwrap(),
                 *p
             );
             assert_eq!(
-                encoded_g2_of::<Bls12_381>(&compressed_g2_of::<Bls12_381>(&-*p)).unwrap(),
+                encoded_g2::<Bls12_381>(&compressed_g2::<Bls12_381>(&-*p)).unwrap(),
                 -*p
             );
         }
         let inf1 = G1Affine::identity();
         let inf2 = G2Affine::identity();
-        assert_eq!(raw_g1_of::<Bls12_381>(&inf1)[0], 0x40);
-        assert_eq!(compressed_g1_of::<Bls12_381>(&inf1)[0], 0xc0);
+        assert_eq!(raw_g1::<Bls12_381>(&inf1)[0], 0x40);
+        assert_eq!(compressed_g1::<Bls12_381>(&inf1)[0], 0xc0);
         for b in [
-            raw_g1_of::<Bls12_381>(&inf1),
-            compressed_g1_of::<Bls12_381>(&inf1),
+            raw_g1::<Bls12_381>(&inf1),
+            compressed_g1::<Bls12_381>(&inf1),
         ] {
-            assert!(encoded_g1_of::<Bls12_381>(&b).unwrap().infinity);
+            assert!(encoded_g1::<Bls12_381>(&b).unwrap().infinity);
         }
         for b in [
-            raw_g2_of::<Bls12_381>(&inf2),
-            compressed_g2_of::<Bls12_381>(&inf2),
+            raw_g2::<Bls12_381>(&inf2),
+            compressed_g2::<Bls12_381>(&inf2),
         ] {
-            assert!(encoded_g2_of::<Bls12_381>(&b).unwrap().infinity);
+            assert!(encoded_g2::<Bls12_381>(&b).unwrap().infinity);
         }
     }
 
     /// The three masks no gnark encoder writes, and an infinity with a stray bit.
     #[test]
     fn foreign_flags_are_refused() {
-        let g = compressed_g1_of::<Bls12_381>(&G1Affine::generator());
+        let g = compressed_g1::<Bls12_381>(&G1Affine::generator());
         for flag in [0b001u8, 0b011, 0b111] {
             let mut b = g.clone();
             b[0] = (b[0] & 0x1f) | (flag << 5);
-            let err = encoded_g1_of::<Bls12_381>(&b).unwrap_err();
+            let err = encoded_g1::<Bls12_381>(&b).unwrap_err();
             assert!(err.contains("not a gnark encoding"), "{flag:03b}: {err}");
         }
-        let mut b = compressed_g1_of::<Bls12_381>(&G1Affine::identity());
+        let mut b = compressed_g1::<Bls12_381>(&G1Affine::identity());
         b[47] = 1;
-        assert!(encoded_g1_of::<Bls12_381>(&b).is_err());
-        let mut b = raw_g2_of::<Bls12_381>(&G2Affine::identity());
+        assert!(encoded_g1::<Bls12_381>(&b).is_err());
+        let mut b = raw_g2::<Bls12_381>(&G2Affine::identity());
         b[150] = 1;
-        assert!(encoded_g2_of::<Bls12_381>(&b).is_err());
+        assert!(encoded_g2::<Bls12_381>(&b).is_err());
     }
 
     /// On the curve but outside the subgroup: refused in an encoder point (gnark's decoder
@@ -651,11 +662,11 @@ mod bls12_381 {
     #[test]
     fn off_subgroup_points_are_refused() {
         let (p1, p2) = off_subgroup();
-        let err = encoded_g1_of::<Bls12_381>(&raw_g1_of::<Bls12_381>(&p1)).unwrap_err();
+        let err = encoded_g1::<Bls12_381>(&raw_g1::<Bls12_381>(&p1)).unwrap_err();
         assert!(err.contains("subgroup"), "{err}");
-        let err = encoded_g1_of::<Bls12_381>(&compressed_g1_of::<Bls12_381>(&p1)).unwrap_err();
+        let err = encoded_g1::<Bls12_381>(&compressed_g1::<Bls12_381>(&p1)).unwrap_err();
         assert!(err.contains("subgroup"), "{err}");
-        let err = encoded_g2_of::<Bls12_381>(&raw_g2_of::<Bls12_381>(&p2)).unwrap_err();
+        let err = encoded_g2::<Bls12_381>(&raw_g2::<Bls12_381>(&p2)).unwrap_err();
         assert!(err.contains("subgroup"), "{err}");
 
         let pk = Pk::read_dump(&toy("pk.dump")).unwrap();
@@ -732,7 +743,7 @@ mod bls12_381 {
             let path = dir.join("pk.dump");
             std::fs::write(&path, &b).unwrap();
             let dump = GnarkDumpOf::<Bls12_381>::open(&path).unwrap();
-            let stride = q.stride_of::<Bls12_381>();
+            let stride = q.stride::<Bls12_381>();
             let mut out = vec![0u8; dump.len(q) * stride];
             let err = dump.read_points(q, 0, &mut out).unwrap_err().to_string();
             assert!(
@@ -771,7 +782,7 @@ mod bls12_381 {
                 let cut = &b[..len];
                 let refused = match name {
                     "vk.bin" => Vk::from_bytes(cut).is_err(),
-                    "proof.bin" => crate::proof::read_proof_of::<Bls12_381>(cut).is_err(),
+                    "proof.bin" => crate::proof::read_proof::<Bls12_381>(cut).is_err(),
                     _ => GnarkWitnessOf::<Bls12_381>::from_bytes(cut).is_err(),
                 };
                 assert!(refused, "{name} cut at {len}");

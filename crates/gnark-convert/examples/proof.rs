@@ -23,7 +23,7 @@ mod common;
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::{ProvingKeyOf, VerifyingKeyOf};
-use snarkrs_gnark::proof::{read_proof_of, read_public_of, write_public};
+use snarkrs_gnark::proof::{read_proof, read_public, write_public};
 use snarkrs_gnark::GnarkVerifyingKeyOf;
 use snarkrs_gnark_convert::proof::*;
 use snarkrs_gnark_convert::ConvertCurve;
@@ -69,13 +69,13 @@ fn run<C: ConvertCurve>(args: &[String]) -> Result<(), Box<dyn std::error::Error
         }
         (Some("to-snarkjs"), [vk, proof, public, out]) => {
             let vk = GnarkVerifyingKeyOf::<C>::read(vk)?;
-            let proof = read_proof_of::<C>(&std::fs::read(proof)?)?;
+            let proof = read_proof::<C>(&std::fs::read(proof)?)?;
             let raw = std::fs::read(public)?;
             // A public witness has a 12-byte header, so it is never whole scalars.
             let public = if raw.len() % 32 == 12 {
                 read_gnark_public_witness_of::<C>(&raw)?
             } else {
-                read_public_of::<C>(&raw)?
+                read_public::<C>(&raw)?
             };
             verify(&vk.to_verifying_key(), &public, &proof)?;
             std::fs::create_dir_all(out)?;

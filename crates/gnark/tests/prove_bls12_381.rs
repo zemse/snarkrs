@@ -17,7 +17,7 @@ mod resources {
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
 use snarkrs_field::{DomainOf, Field};
-use snarkrs_gnark::proof::{read_proof_of, read_public_of, write_proof, write_public};
+use snarkrs_gnark::proof::{read_proof, read_public, write_proof, write_public};
 use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::verify::verify;
@@ -108,12 +108,12 @@ fn a_snarkrs_proof_passes_gnark_verify() {
     verify(&vk.to_verifying_key(), public, &proof).unwrap();
     let bytes = write_proof(&proof);
     assert_eq!(bytes.len(), 484);
-    assert_eq!(read_proof_of::<Bls12_381>(&bytes).unwrap(), proof);
+    assert_eq!(read_proof::<Bls12_381>(&bytes).unwrap(), proof);
 
     let dir = scratch("accept");
     let public_bytes = write_public(public);
     assert_eq!(public_bytes, std::fs::read(toy("public.bin")).unwrap());
-    assert_eq!(read_public_of::<Bls12_381>(&public_bytes).unwrap(), public);
+    assert_eq!(read_public::<Bls12_381>(&public_bytes).unwrap(), public);
     if let Some(accepted) = gnark_verify(&dir, &public_bytes, &bytes) {
         assert!(accepted, "gnark's groth16.Verify rejected snarkrs' proof");
         // And it is a real check: the same proof under another public input is refused.
@@ -132,7 +132,7 @@ fn a_gnark_proof_passes_snarkrs_verify() {
     let vk = Vk::read(&toy("vk.bin")).unwrap();
     let witness = Witness::read_dump(&toy("witness.bin")).unwrap();
     let bytes = std::fs::read(toy("proof.bin")).unwrap();
-    let proof = read_proof_of::<Bls12_381>(&bytes).unwrap();
+    let proof = read_proof::<Bls12_381>(&bytes).unwrap();
     let public = witness.public(vk.n_public()).unwrap();
     verify(&vk.to_verifying_key(), public, &proof).unwrap();
     // gnark's raw infinity CommitmentPok is the flagged one, which write_proof writes too.
@@ -225,5 +225,8 @@ fn what_the_bls_backend_refuses() {
 fn the_bn254_readers_refuse_bls_files() {
     assert!(snarkrs_gnark::GnarkVerifyingKey::read(&toy("vk.bin")).is_err());
     assert!(snarkrs_gnark::GnarkProvingKey::read_dump(&toy("pk.dump")).is_err());
-    assert!(snarkrs_gnark::proof::read_proof(&std::fs::read(toy("proof.bin")).unwrap()).is_err());
+    assert!(snarkrs_gnark::proof::read_proof::<snarkrs_field::Bn254>(
+        &std::fs::read(toy("proof.bin")).unwrap()
+    )
+    .is_err());
 }

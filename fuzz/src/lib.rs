@@ -156,10 +156,10 @@ fn gnark_vk_of<C: GnarkCurve>(data: &[u8]) {
 }
 
 pub fn gnark_proof(data: &[u8]) {
-    let _ = snarkrs_gnark::proof::read_proof_of::<Bn254>(data);
-    let _ = snarkrs_gnark::proof::read_proof_of::<Bls12_381>(data);
-    let _ = snarkrs_gnark::proof::read_public_of::<Bn254>(data);
-    let _ = snarkrs_gnark::proof::read_public_of::<Bls12_381>(data);
+    let _ = snarkrs_gnark::proof::read_proof::<Bn254>(data);
+    let _ = snarkrs_gnark::proof::read_proof::<Bls12_381>(data);
+    let _ = snarkrs_gnark::proof::read_public::<Bn254>(data);
+    let _ = snarkrs_gnark::proof::read_public::<Bls12_381>(data);
 }
 
 pub fn gnark_witness(data: &[u8]) {

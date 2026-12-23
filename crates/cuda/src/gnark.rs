@@ -44,7 +44,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use cudarc::driver::{sys, CudaSlice, CudaStream};
-use snarkrs_field::Fr;
+use snarkrs_field::{Bn254, Fr};
 use snarkrs_formats::ProvingKey;
 use snarkrs_gnark::Query;
 use snarkrs_gnark::{pk::DumpHeader, GnarkDump, GnarkError, GnarkVerifyingKey, GnarkWitness};
@@ -434,7 +434,7 @@ fn upload_query(
     stream: &std::sync::Arc<CudaStream>,
     staging: &mut Staging,
 ) -> Result<CudaSlice<u32>, ProveError> {
-    let stride = q.stride();
+    let stride = q.stride::<Bn254>();
     let words = dump.len(q) * stride / 4;
     let mut buf = stream
         .alloc_zeros::<u32>(words.max(1))
@@ -534,7 +534,7 @@ mod tests {
                 as_bytes(&PackedG2Affine::pack_slice(&pk.b_g2)).to_vec(),
             ),
         ] {
-            let mut raw = vec![0u8; dump.len(q) * q.stride()];
+            let mut raw = vec![0u8; dump.len(q) * q.stride::<Bn254>()];
             dump.read_points(q, 0, &mut raw).unwrap();
             assert_eq!(raw, packed, "{q:?}");
         }
@@ -565,7 +565,7 @@ mod tests {
     fn the_sp1_reservation_fits_beside_the_sp1_server() {
         // `G16_GNARK_SP1_PK=<groth16_pk.bin>` checks the shape against the key itself.
         if let Some(path) = std::env::var_os("G16_GNARK_SP1_PK") {
-            assert_eq!(DumpHeader::read(Path::new(&path)).unwrap(), sp1());
+            assert_eq!(DumpHeader::read::<Bn254>(Path::new(&path)).unwrap(), sp1());
         }
         let b = required_device_bytes(&sp1(), MSM_CHUNK).unwrap();
         eprintln!("SP1 v6.1.0, runs of 2^22: {b:?}");

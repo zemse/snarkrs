@@ -369,13 +369,8 @@ pub enum Query {
 impl Query {
     pub const ALL: [Query; 5] = [Query::G1A, Query::G1B, Query::G1Z, Query::G1K, Query::G2B];
 
-    /// Bytes of one BN254 point: [`binfile::G1_BYTES`] or [`binfile::G2_BYTES`].
-    pub fn stride(self) -> usize {
-        self.stride_of::<Bn254>()
-    }
-
     /// Bytes of one point on `C`: `2 * C::N8Q` on G1, `4 * C::N8Q` on G2.
-    pub fn stride_of<C: Curve>(self) -> usize {
+    pub fn stride<C: Curve>(self) -> usize {
         match self {
             Query::G2B => 4 * C::N8Q,
             _ => 2 * C::N8Q,
@@ -472,7 +467,7 @@ impl<C: GnarkCurve> GnarkDumpOf<C> {
         }
     }
 
-    /// Points `start..start + out.len() / q.stride_of::<C>()` of `q`, re-expanded, written
+    /// Points `start..start + out.len() / q.stride::<C>()` of `q`, re-expanded, written
     /// into `out` as the dump holds them, with every one checked as
     /// [`GnarkProvingKeyOf::read_dump`] checks it: on BLS12-381 the subgroup check is the
     /// batched one over each piece of the run, point by point on a piece under
@@ -484,7 +479,7 @@ impl<C: GnarkCurve> GnarkDumpOf<C> {
     /// (`MADV_DONTNEED`, a no-op where it is unsupported): a stream through a 6 GB dump keeps
     /// at most a chunk of it resident, and a page read twice is read from the file again.
     pub fn read_points(&self, q: Query, start: usize, out: &mut [u8]) -> Result<usize, GnarkError> {
-        let stride = q.stride_of::<C>();
+        let stride = q.stride::<C>();
         let count = out.len() / stride;
         let end = start
             .checked_add(count)
@@ -656,19 +651,10 @@ fn block_starts(flags: &[u8], block: usize) -> Vec<usize> {
 }
 
 impl DumpHeader {
-    /// The header of a dump, with every length checked against the file and no point
+    /// The header of a dump on `C`, with every length checked against the file and no point
     /// decoded. A few milliseconds on any key: it reads the two `nbWires` flag vectors and
     /// skips the rest.
-    pub fn read(path: &std::path::Path) -> Result<Self, GnarkError> {
-        Self::from_bytes(&crate::map(path)?)
-    }
-
-    pub fn from_bytes(data: &[u8]) -> Result<Self, GnarkError> {
-        Ok(layout::<Bn254>(data)?.header)
-    }
-
-    /// [`DumpHeader::read`] of a dump on `C`.
-    pub fn read_of<C: GnarkCurve>(path: &std::path::Path) -> Result<Self, GnarkError> {
+    pub fn read<C: GnarkCurve>(path: &std::path::Path) -> Result<Self, GnarkError> {
         Ok(layout::<C>(&crate::map(path)?)?.header)
     }
 }

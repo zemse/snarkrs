@@ -23,8 +23,8 @@ use snarkrs_field::*;
 use snarkrs_formats::{HBasis, ProvingKey, ProvingKeyOf};
 use snarkrs_gnark::pk::DumpHeader;
 use snarkrs_gnark::{
-    raw_g1_of, raw_g2_of, GnarkProvingKey, GnarkProvingKeyOf, GnarkVerifyingKey,
-    GnarkVerifyingKeyOf, DUMP_MARKER,
+    raw_g1, raw_g2, GnarkProvingKey, GnarkProvingKeyOf, GnarkVerifyingKey, GnarkVerifyingKeyOf,
+    DUMP_MARKER,
 };
 use snarkrs_msm::GroupFft;
 use std::io::Write;
@@ -149,10 +149,10 @@ pub fn write_dump_of<C: ConvertCurve>(
     out.write_all(&[1])?;
 
     for p in [&pk.alpha_g1, &pk.beta_g1, &pk.delta_g1] {
-        out.write_all(&raw_g1_of::<C>(p))?;
+        out.write_all(&raw_g1::<C>(p))?;
     }
     for p in [&pk.beta_g2, &pk.delta_g2] {
-        out.write_all(&raw_g2_of::<C>(p))?;
+        out.write_all(&raw_g2::<C>(p))?;
     }
     let flags_a: Vec<u8> = pk.a.par_iter().map(|p| u8::from(p.infinity)).collect();
     let flags_b: Vec<u8> = pk.b_g1.par_iter().map(|p| u8::from(p.infinity)).collect();
