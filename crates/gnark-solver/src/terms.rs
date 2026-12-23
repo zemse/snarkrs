@@ -2,7 +2,7 @@
 //! solution: what converting a gnark key to a zkey writes into section 4.
 
 use crate::r1cs::{uvarint, Op};
-use crate::{GnarkR1csOf, SolverField};
+use crate::{GnarkR1cs, SolverField};
 
 /// One term of a linear expression, `coefficients()[coefficient] * w[wire]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,7 +11,7 @@ pub struct Term {
     pub wire: u32,
 }
 
-impl<F: SolverField> GnarkR1csOf<F> {
+impl<F: SolverField> GnarkR1cs<F> {
     /// The coefficient table a [`Term`] indexes. gnark puts 0, 1, 2 and -1 at IDs 0 to 3.
     pub fn coefficients(&self) -> &[F] {
         &self.coefficients

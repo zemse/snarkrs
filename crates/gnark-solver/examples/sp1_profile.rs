@@ -4,6 +4,7 @@
 //!
 //! `G16_SP1_PROFILE_REPS` selects 1..=25 repetitions (default 15). No dump is written.
 
+use snarkrs_field::Fr;
 use snarkrs_gnark_solver::{sp1, GnarkR1cs, Solution, Solver};
 use std::error::Error;
 use std::fs::File;
@@ -61,7 +62,7 @@ impl<R: Read> Write for CheckDump<R> {
     }
 }
 
-fn check_solution(solution: &Solution, reference: &Path) -> io::Result<()> {
+fn check_solution(solution: &Solution<Fr>, reference: &Path) -> io::Result<()> {
     let mut check = CheckDump::new(BufReader::with_capacity(CHUNK, File::open(reference)?));
     solution.write_dump(&mut check)?;
     check.finish()
@@ -87,12 +88,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let t = Instant::now();
-    let r1cs = GnarkR1cs::read(circuit)?;
+    let r1cs = GnarkR1cs::<Fr>::read(circuit)?;
     let load = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let (public, secret) = sp1::Witness::from_json(&std::fs::read(witness)?)?.assignment()?;
     let witness = t.elapsed().as_secs_f64();
-    let solver = Solver::sp1();
+    let solver = Solver::<Fr>::sp1();
     let mut samples = Vec::with_capacity(reps);
     for rep in 0..reps {
         let t = Instant::now();
@@ -219,8 +220,8 @@ mod tests {
                     .map(|v| sp1::parse_go_int(v.as_str().unwrap()).unwrap())
                     .collect::<Vec<_>>()
             };
-            let r1cs = GnarkR1cs::read(&root.join(format!("{name}.r1cs"))).unwrap();
-            let solution = Solver::sp1()
+            let r1cs = GnarkR1cs::<Fr>::read(&root.join(format!("{name}.r1cs"))).unwrap();
+            let solution = Solver::<Fr>::sp1()
                 .solve(&r1cs, &values("public"), &values("secret"))
                 .unwrap();
             check_solution(&solution, &root.join(format!("{name}.solution.bin"))).unwrap();

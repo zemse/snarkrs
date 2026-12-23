@@ -20,7 +20,7 @@ use snarkrs_gnark_convert::proof::*;
 use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
 use snarkrs_gnark_convert::to_zkey::write_zkey;
 use snarkrs_gnark_convert::{gnark_rows, zkey_rows, RowMap};
-use snarkrs_gnark_solver::GnarkR1csOf;
+use snarkrs_gnark_solver::GnarkR1cs;
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
 use snarkrs_groth16::json::{proof_from_str, proof_to_string, public_from_str, public_to_string};
 use snarkrs_groth16::verify::verify;
@@ -35,10 +35,10 @@ fn fft() -> &'static <Bls12_381 as CeremonyCurve>::GroupFft<'static> {
     Bls12_381::cpu_group_fft()
 }
 
-fn toy_keys() -> (Pk, Vk, GnarkR1csOf<Fr>) {
+fn toy_keys() -> (Pk, Vk, GnarkR1cs<Fr>) {
     let vk = Vk::read(&toy_bls("vk.bin")).unwrap();
     let pk = Pk::read_dump(&toy_bls("pk.dump")).unwrap();
-    let r1cs = GnarkR1csOf::<Fr>::read(&toy_bls("circuit.r1cs")).unwrap();
+    let r1cs = GnarkR1cs::<Fr>::read(&toy_bls("circuit.r1cs")).unwrap();
     (pk, vk, r1cs)
 }
 

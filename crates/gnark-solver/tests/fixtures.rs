@@ -12,7 +12,7 @@ fn testdata(name: &str) -> PathBuf {
 }
 
 struct Case {
-    r1cs: GnarkR1cs,
+    r1cs: GnarkR1cs<Fr>,
     public: Vec<Fr>,
     secret: Vec<Fr>,
     error: Option<String>,
@@ -31,15 +31,15 @@ fn case(name: &str) -> Case {
     };
     let circuit = json["circuit"].as_str().unwrap();
     Case {
-        r1cs: GnarkR1cs::read(&testdata(&format!("{circuit}.r1cs"))).unwrap(),
+        r1cs: GnarkR1cs::<Fr>::read(&testdata(&format!("{circuit}.r1cs"))).unwrap(),
         public: values("public"),
         secret: values("secret"),
         error: json["error"].as_str().map(str::to_owned),
     }
 }
 
-fn dump(name: &str, r1cs: &GnarkR1cs, public: &[Fr], secret: &[Fr]) -> Vec<u8> {
-    let s = Solver::sp1().solve(r1cs, public, secret).unwrap();
+fn dump(name: &str, r1cs: &GnarkR1cs<Fr>, public: &[Fr], secret: &[Fr]) -> Vec<u8> {
+    let s = Solver::<Fr>::sp1().solve(r1cs, public, secret).unwrap();
     let mut out = Vec::new();
     s.write_dump(&mut out).unwrap();
     assert_eq!(s.w.len(), r1cs.nb_wires(), "{name}");
@@ -56,7 +56,7 @@ fn solves_as_gnark(name: &str) {
 
 fn fails_as_gnark(name: &str) {
     let c = case(name);
-    let e = Solver::sp1()
+    let e = Solver::<Fr>::sp1()
         .solve(&c.r1cs, &c.public, &c.secret)
         .err()
         .unwrap();
@@ -102,23 +102,26 @@ fn hint_errors_are_gnarks() {
 #[test]
 fn caller_buffers_get_the_same_solution() {
     let c = case("frontend");
-    let s = Solver::new().solve(&c.r1cs, &c.public, &c.secret).unwrap();
+    let s = Solver::<Fr>::new()
+        .solve(&c.r1cs, &c.public, &c.secret)
+        .unwrap();
     let junk = Fr::from(7u64);
     let mut w = vec![junk; c.r1cs.nb_wires()];
     let mut a = vec![junk; c.r1cs.nb_constraints()];
     let mut b = vec![junk; c.r1cs.nb_constraints()];
-    Solver::new()
+    Solver::<Fr>::new()
         .solve_into(&c.r1cs, &c.public, &c.secret, &mut w, &mut a, &mut b)
         .unwrap();
     assert!(w == s.w && a == s.a && b == s.b);
-    let e = Solver::new().solve_into(&c.r1cs, &c.public, &c.secret, &mut w[1..], &mut a, &mut b);
+    let e =
+        Solver::<Fr>::new().solve_into(&c.r1cs, &c.public, &c.secret, &mut w[1..], &mut a, &mut b);
     assert!(matches!(e, Err(SolveError::BufferSize { what: "w", .. })));
 }
 
 #[test]
 fn missing_hints_and_bad_witnesses_are_refused() {
     let c = case("lowlevel");
-    let e = Solver::new()
+    let e = Solver::<Fr>::new()
         .solve(&c.r1cs, &c.public, &c.secret)
         .err()
         .unwrap();
@@ -130,7 +133,7 @@ fn missing_hints_and_bad_witnesses_are_refused() {
         names,
         ["3038391954", "3205574893", "342246697", "3795648912"]
     );
-    let e = Solver::sp1()
+    let e = Solver::<Fr>::sp1()
         .solve(&c.r1cs, &c.public, &c.secret[1..])
         .err()
         .unwrap();
@@ -145,20 +148,20 @@ fn damaged_files_are_errors() {
     let bytes = std::fs::read(testdata("lowlevel.r1cs")).unwrap();
     for n in (0..bytes.len()).step_by(7) {
         assert!(
-            GnarkR1cs::from_bytes(&bytes[..n]).is_err(),
+            GnarkR1cs::<Fr>::from_bytes(&bytes[..n]).is_err(),
             "truncated to {n}"
         );
     }
     for i in 0..bytes.len() {
         let mut b = bytes.clone();
         b[i] ^= 0x5a;
-        let _ = GnarkR1cs::from_bytes(&b);
+        let _ = GnarkR1cs::<Fr>::from_bytes(&b);
     }
 
     let mut b = bytes.clone();
     b[16..24].copy_from_slice(&15u64.to_le_bytes());
     assert!(
-        matches!(GnarkR1cs::from_bytes(&b), Err(ReadError::UnsupportedVersion(v)) if v == "0.15.0")
+        matches!(GnarkR1cs::<Fr>::from_bytes(&b), Err(ReadError::UnsupportedVersion(v)) if v == "0.15.0")
     );
 }
 
@@ -171,7 +174,7 @@ fn a_file_changed_after_read_is_not_seen() {
     let tmp = std::env::temp_dir().join(format!("gnark-solver-reread-{}.r1cs", std::process::id()));
     for truncate in [false, true] {
         std::fs::copy(testdata("frontend.r1cs"), &tmp).unwrap();
-        let r1cs = GnarkR1cs::read(&tmp).unwrap();
+        let r1cs = GnarkR1cs::<Fr>::read(&tmp).unwrap();
         let len = std::fs::metadata(&tmp).unwrap().len() as usize;
         let mut f = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
         if truncate {

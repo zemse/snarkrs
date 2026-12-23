@@ -20,10 +20,14 @@ use snarkrs_groth16::json::proof_from_str;
 use snarkrs_groth16::{Backend, StageTimings};
 use std::path::Path;
 
-fn toy_keys() -> (GnarkProvingKey<Bn254>, GnarkVerifyingKey<Bn254>, GnarkR1cs) {
+fn toy_keys() -> (
+    GnarkProvingKey<Bn254>,
+    GnarkVerifyingKey<Bn254>,
+    GnarkR1cs<Fr>,
+) {
     let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
     let pk = GnarkProvingKey::<Bn254>::read_dump(&toy("pk.dump")).unwrap();
-    let r1cs = GnarkR1cs::read(&toy("circuit.r1cs")).unwrap();
+    let r1cs = GnarkR1cs::<Fr>::read(&toy("circuit.r1cs")).unwrap();
     (pk, vk, r1cs)
 }
 
@@ -103,7 +107,7 @@ fn the_toy_zkey_proves_against_gnarks_own_vk() {
 #[test]
 fn an_r1cs_from_another_circuit_is_refused() {
     let (pk, vk, _) = toy_keys();
-    let other = GnarkR1cs::read(
+    let other = GnarkR1cs::<Fr>::read(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../gnark-solver/testdata/frontend.r1cs"),
     )
     .unwrap();

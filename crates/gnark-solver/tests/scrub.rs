@@ -64,7 +64,7 @@ fn testdata(name: &str) -> PathBuf {
 }
 
 /// The circuit, public and secret inputs of a fixture.
-fn case(name: &str) -> (GnarkR1cs, Vec<Fr>, Vec<Fr>) {
+fn case(name: &str) -> (GnarkR1cs<Fr>, Vec<Fr>, Vec<Fr>) {
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(testdata(&format!("{name}.json"))).unwrap()).unwrap();
     let values = |k: &str| -> Vec<Fr> {
@@ -76,7 +76,7 @@ fn case(name: &str) -> (GnarkR1cs, Vec<Fr>, Vec<Fr>) {
             .collect()
     };
     let circuit = json["circuit"].as_str().unwrap();
-    let r1cs = GnarkR1cs::read(&testdata(&format!("{circuit}.r1cs"))).unwrap();
+    let r1cs = GnarkR1cs::<Fr>::read(&testdata(&format!("{circuit}.r1cs"))).unwrap();
     (r1cs, values("public"), values("secret"))
 }
 
@@ -119,7 +119,7 @@ fn a_solve_leaves_no_secret_behind() {
     let (r1cs, public, secret) = case("lowlevel");
     assert!(secret.iter().any(|x| !x.into_bigint().is_zero()));
     watch(&secret);
-    let solver = Solver::sp1();
+    let solver = Solver::<Fr>::sp1();
     let (n, dirty) = freed(|| {
         let s = solver.solve(&r1cs, &public, &secret).unwrap();
         assert_eq!(s.w[2..2 + secret.len()], secret[..]);

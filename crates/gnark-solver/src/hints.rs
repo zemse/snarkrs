@@ -5,14 +5,11 @@
 //! returns. Here a hint takes and gives the circuit's scalar field elements directly; one
 //! that wants the integer calls `into_bigint`. The standard ones are generic over the field.
 
-use snarkrs_field::{BigInteger, Fr, PrimeField};
-
-/// A hint over BN254's scalar field.
-pub type Hint = HintOf<Fr>;
+use snarkrs_field::{BigInteger, PrimeField};
 
 /// A hint: the evaluated inputs in, one slot per output wire out (each 0 going in, as
 /// gnark's are), or a message for the error the solve then stops with.
-pub type HintOf<F> = dyn Fn(&[F], &mut [F]) -> Result<(), String> + Send + Sync;
+pub type Hint<F> = dyn Fn(&[F], &mut [F]) -> Result<(), String> + Send + Sync;
 
 /// gnark's hint ID for a hint function's fully qualified name: its 32-bit FNV-1a
 /// (`solver.GetHintID`).
@@ -33,7 +30,7 @@ pub const ITH_BIT: &str = "github.com/consensys/gnark/std/math/bits.ithBit";
 pub const N_TRITS: &str = "github.com/consensys/gnark/std/math/bits.nTrits";
 pub const INV_ZERO: &str = "github.com/consensys/gnark/constraint/solver.InvZeroHint";
 
-pub(crate) fn register_std<F: crate::SolverField>(s: &mut crate::SolverOf<F>) {
+pub(crate) fn register_std<F: crate::SolverField>(s: &mut crate::Solver<F>) {
     s.register(N_BITS, n_bits);
     s.register(ITH_BIT, ith_bit);
     s.register(N_TRITS, n_trits);
@@ -102,7 +99,7 @@ pub fn inv_zero<F: PrimeField>(inputs: &[F], outputs: &mut [F]) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snarkrs_field::Zero;
+    use snarkrs_field::{Fr, Zero};
 
     #[test]
     fn ids_are_gnarks() {

@@ -19,7 +19,7 @@ use snarkrs_field::{Bn254, CurveId};
 use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey, GnarkWitness};
 use snarkrs_gnark_convert::to_zkey::{write_zkey, write_zkey_unstaged};
 use snarkrs_gnark_convert::ConvertCurve;
-use snarkrs_gnark_solver::GnarkR1csOf;
+use snarkrs_gnark_solver::GnarkR1cs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -56,7 +56,7 @@ fn run<C: ConvertCurve>(
     let pk = GnarkProvingKey::<C>::read_dump(pk_path)?;
     println!("{} key loaded in {:.2} s", C::ID.display_name(), secs(t));
     let t = Instant::now();
-    let r1cs = GnarkR1csOf::<C::ScalarField>::read(r1cs_path)?;
+    let r1cs = GnarkR1cs::<C::ScalarField>::read(r1cs_path)?;
     println!(
         "R1CS loaded in {:.2} s: {} constraints, {} wires",
         secs(t),

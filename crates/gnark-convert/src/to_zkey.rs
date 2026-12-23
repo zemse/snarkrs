@@ -30,7 +30,7 @@ use snarkrs_ceremony::write::{fr_double_montgomery_into, r_value_of, BinFileWrit
 use snarkrs_ceremony::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
 use snarkrs_formats::zkey::Header;
 use snarkrs_gnark::{GnarkProvingKey, GnarkVerifyingKey};
-use snarkrs_gnark_solver::{GnarkR1csOf, Term};
+use snarkrs_gnark_solver::{GnarkR1cs, Term};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -65,7 +65,7 @@ pub struct ZkeyReport {
 pub fn write_zkey<C: ConvertCurve>(
     pk: &GnarkProvingKey<C>,
     vk: &GnarkVerifyingKey<C>,
-    r1cs: &GnarkR1csOf<C::ScalarField>,
+    r1cs: &GnarkR1cs<C::ScalarField>,
     out: &Path,
     fft: &C::GroupFft<'_>,
 ) -> Result<ZkeyReport, ConvertError> {
@@ -80,7 +80,7 @@ pub fn write_zkey<C: ConvertCurve>(
 pub fn write_zkey_unstaged<C: ConvertCurve>(
     pk: &GnarkProvingKey<C>,
     vk: &GnarkVerifyingKey<C>,
-    r1cs: &GnarkR1csOf<C::ScalarField>,
+    r1cs: &GnarkR1cs<C::ScalarField>,
     out: &Path,
     fft: &C::GroupFft<'_>,
 ) -> Result<ZkeyReport, ConvertError> {
@@ -127,7 +127,7 @@ pub fn write_zkey_unstaged<C: ConvertCurve>(
 fn check<C: ConvertCurve>(
     pk: &GnarkProvingKey<C>,
     vk: &GnarkVerifyingKey<C>,
-    r1cs: &GnarkR1csOf<C::ScalarField>,
+    r1cs: &GnarkR1cs<C::ScalarField>,
 ) -> Result<ZkeyReport, ConvertError> {
     for (same, what) in [
         (vk.alpha_g1 == pk.alpha_g1, "G1.Alpha"),
@@ -242,7 +242,7 @@ fn check<C: ConvertCurve>(
 /// `rows.zkey_row(c)`.
 fn write_coefficients<C: ConvertCurve>(
     w: &mut BinFileWriter,
-    r1cs: &GnarkR1csOf<C::ScalarField>,
+    r1cs: &GnarkR1cs<C::ScalarField>,
     counts: [usize; 2],
     rows: RowMap,
 ) -> Result<(), ConvertError> {

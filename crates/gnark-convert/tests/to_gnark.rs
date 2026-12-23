@@ -39,7 +39,7 @@ fn gnark_to_zkey_and_back_is_the_identity() {
     let bytes = std::fs::read(toy("pk.dump")).unwrap();
     let pk = GnarkProvingKey::<Bn254>::from_bytes(&bytes).unwrap();
     let vk = GnarkVerifyingKey::<Bn254>::read(&toy("vk.bin")).unwrap();
-    let r1cs = GnarkR1cs::read(&toy("circuit.r1cs")).unwrap();
+    let r1cs = GnarkR1cs::<Fr>::read(&toy("circuit.r1cs")).unwrap();
     let out = scratch("round-trip");
     let zkey = out.join("toy.zkey");
     snarkrs_gnark_convert::to_zkey::write_zkey(&pk, &vk, &r1cs, &zkey, &CpuGroupFft).unwrap();

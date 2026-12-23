@@ -19,7 +19,7 @@ use crate::intcomp;
 use crate::ReadError;
 use crate::SolverField;
 use rayon::prelude::*;
-use snarkrs_field::{BigInteger, Fr, PrimeField};
+use snarkrs_field::{BigInteger, PrimeField};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -79,9 +79,6 @@ impl Op {
     pub const HINT: u32 = u32::MAX;
 }
 
-/// A BN254 [`GnarkR1csOf`].
-pub type GnarkR1cs = GnarkR1csOf<Fr>;
-
 /// A gnark v0.14 R1CS over the scalar field `F`, checked and ready to solve.
 ///
 /// Reading it proves what the solver's hot loop then takes for granted: every instruction's
@@ -90,7 +87,7 @@ pub type GnarkR1cs = GnarkR1csOf<Fr>;
 /// one unknown wire and a constraint index of its own, no instruction reads a wire solved in
 /// its own level or later, and every wire is solved exactly once. That is also what makes
 /// it sound to solve a level's instructions in parallel over one wire vector.
-pub struct GnarkR1csOf<F> {
+pub struct GnarkR1cs<F> {
     version: (u64, u64, u64),
     public_names: Vec<String>,
     secret_names: Vec<String>,
@@ -108,7 +105,7 @@ pub struct GnarkR1csOf<F> {
     pub(crate) hint_ids: Vec<u32>,
 }
 
-impl<F: SolverField> GnarkR1csOf<F> {
+impl<F: SolverField> GnarkR1cs<F> {
     /// Read a file `cs.WriteTo` wrote. The file is read once into memory, the copy is what
     /// is checked, and only its calldata section is kept.
     ///
@@ -246,8 +243,8 @@ struct Parsed<F> {
 }
 
 impl<F> Parsed<F> {
-    fn with(self, calldata: Calldata) -> GnarkR1csOf<F> {
-        GnarkR1csOf {
+    fn with(self, calldata: Calldata) -> GnarkR1cs<F> {
+        GnarkR1cs {
             version: self.version,
             public_names: self.public_names,
             secret_names: self.secret_names,
@@ -1088,7 +1085,7 @@ pub(crate) fn gnark_text<F: PrimeField<BigInt = ark_ff::BigInt<4>>>(x: &F) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snarkrs_field::Zero;
+    use snarkrs_field::{Fr, Zero};
 
     fn uvarints(values: &[u32]) -> (Vec<u8>, Vec<usize>) {
         let (mut bytes, mut at) = (Vec::new(), Vec::new());

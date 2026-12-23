@@ -20,7 +20,7 @@ use snarkrs_formats::ProvingKey;
 use snarkrs_gnark_convert::proof::gnark_vk;
 use snarkrs_gnark_convert::to_gnark::{gnark_keys, write_dump};
 use snarkrs_gnark_convert::{gnark_rows, ConvertCurve};
-use snarkrs_gnark_solver::SolutionOf;
+use snarkrs_gnark_solver::Solution;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -58,7 +58,7 @@ fn run<C: ConvertCurve>(
         let w = Witness::<C>::load(wtns)?.to_vec();
         // In gnark's row order, which on BLS12-381 is not the zkey's.
         let [a, b] = gnark_rows(&zkey, &w)?;
-        let solution = SolutionOf { w, a, b };
+        let solution = Solution { w, a, b };
         solution.write_dump(BufWriter::new(std::fs::File::create(
             out.join("witness.bin"),
         )?))?;

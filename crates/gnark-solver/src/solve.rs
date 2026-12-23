@@ -1,4 +1,4 @@
-//! The solver: gnark's `constraint/{bn254,bls12-381}/solver.go` over a [`GnarkR1csOf`],
+//! The solver: gnark's `constraint/{bn254,bls12-381}/solver.go` over a [`GnarkR1cs`],
 //! level by level.
 //!
 //! What gnark decides per term at run time (is this wire solved yet?) the reader already
@@ -7,12 +7,11 @@
 //! record A and B. Every value is exact field arithmetic, so a different evaluation order
 //! gives the same bits.
 
-use crate::hints::HintOf;
+use crate::hints::Hint;
 use crate::r1cs::{gnark_text, uvarint, Op, CONSTANT};
-use crate::{GnarkR1csOf, RawOps, SolutionOf, SolveError, SolverField};
+use crate::{GnarkR1cs, RawOps, Solution, SolveError, SolverField};
 use rayon::prelude::*;
 use snarkrs_field::wipe::Wiped;
-use snarkrs_field::Fr;
 use std::collections::BTreeMap;
 
 /// A level shorter than this runs on the calling thread. Measured on SP1's circuit, where
@@ -26,21 +25,18 @@ const PAR_LEVEL: usize = 128;
 const MIN_TASK: usize = 8;
 const TASKS_PER_THREAD: usize = 32;
 
-/// A BN254 [`SolverOf`].
-pub type Solver = SolverOf<Fr>;
-
 /// Solves gnark R1CS files over `F`, with a registry of hints by gnark's hint ID.
-pub struct SolverOf<F: SolverField> {
-    hints: BTreeMap<u32, (String, Box<HintOf<F>>)>,
+pub struct Solver<F: SolverField> {
+    hints: BTreeMap<u32, (String, Box<Hint<F>>)>,
 }
 
-impl<F: SolverField> Default for SolverOf<F> {
+impl<F: SolverField> Default for Solver<F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<F: SolverField> SolverOf<F> {
+impl<F: SolverField> Solver<F> {
     /// A solver with gnark's standard hints registered: `bits.nBits`, `bits.ithBit`,
     /// `bits.nTrits` and `solver.InvZeroHint`.
     pub fn new() -> Self {
@@ -82,11 +78,11 @@ impl<F: SolverField> SolverOf<F> {
     /// `secret`, in wire order, as gnark's `witness.Vector()` holds them.
     pub fn solve(
         &self,
-        r1cs: &GnarkR1csOf<F>,
+        r1cs: &GnarkR1cs<F>,
         public: &[F],
         secret: &[F],
-    ) -> Result<SolutionOf<F>, SolveError> {
-        let mut s = SolutionOf {
+    ) -> Result<Solution<F>, SolveError> {
+        let mut s = Solution {
             w: zeroed(r1cs.nb_wires()),
             a: zeroed(r1cs.nb_constraints()),
             b: zeroed(r1cs.nb_constraints()),
@@ -100,7 +96,7 @@ impl<F: SolverField> SolverOf<F> {
     /// in do not matter. On an error they hold a partial solve.
     pub fn solve_into(
         &self,
-        r1cs: &GnarkR1csOf<F>,
+        r1cs: &GnarkR1cs<F>,
         public: &[F],
         secret: &[F],
         w: &mut [F],
@@ -243,8 +239,8 @@ impl<F: Copy> Shared<F> {
 }
 
 struct Run<'a, F: SolverField> {
-    r1cs: &'a GnarkR1csOf<F>,
-    hints: &'a BTreeMap<u32, (String, Box<HintOf<F>>)>,
+    r1cs: &'a GnarkR1cs<F>,
+    hints: &'a BTreeMap<u32, (String, Box<Hint<F>>)>,
     w: Shared<F>,
     a: Shared<F>,
     b: Shared<F>,

@@ -5,6 +5,7 @@
 //! CIRCUIT is `groth16_circuit.bin`, WITNESS the witness JSON SP1 writes, and OUT, when
 //! given, receives the solution as gnark-crypto's `unsafe` dump of W, A and B.
 
+use snarkrs_field::Fr;
 use snarkrs_gnark_solver::{sp1, GnarkR1cs, Solver};
 use std::error::Error;
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let t = Instant::now();
-    let r1cs = GnarkR1cs::read(circuit)?;
+    let r1cs = GnarkR1cs::<Fr>::read(circuit)?;
     eprintln!(
         "load {:.3} s: {} constraints, {} wires, {} instructions, {} levels",
         t.elapsed().as_secs_f64(),
@@ -31,7 +32,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (public, secret) = sp1::Witness::from_json(&std::fs::read(witness)?)?.assignment()?;
     eprintln!("witness {:.3} s", t.elapsed().as_secs_f64());
 
-    let solver = Solver::sp1();
+    let solver = Solver::<Fr>::sp1();
     let t = Instant::now();
     let solution = solver.solve(&r1cs, &public, &secret)?;
     eprintln!("solve {:.3} s", t.elapsed().as_secs_f64());

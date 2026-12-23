@@ -57,12 +57,12 @@ fn sp1_v6_1_0_solves_as_gnark() {
     };
 
     let t = Instant::now();
-    let r1cs = GnarkR1cs::read(&PathBuf::from(circuit)).unwrap();
+    let r1cs = GnarkR1cs::<Fr>::read(&PathBuf::from(circuit)).unwrap();
     eprintln!("load {:.3} s", t.elapsed().as_secs_f64());
     assert_eq!(r1cs.nb_constraints(), 15_972_262);
     assert_eq!(r1cs.nb_wires(), 15_747_144);
     assert_eq!((r1cs.nb_public(), r1cs.nb_secret()), (6, 64_900));
-    let solver = Solver::sp1();
+    let solver = Solver::<Fr>::sp1();
 
     for case in cases.split(',').filter(|c| !c.is_empty()) {
         let (witness, solution) = case.split_once('=').expect("WITNESS.json=SOLUTION.bin");

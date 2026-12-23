@@ -22,8 +22,8 @@ fn check(name: &str) {
             .map(|v| sp1::parse_go_int(v.as_str().unwrap()).unwrap())
             .collect()
     };
-    let r1cs = GnarkR1cs::read(&testdata(&format!("{name}.r1cs"))).unwrap();
-    let s = Solver::sp1()
+    let r1cs = GnarkR1cs::<Fr>::read(&testdata(&format!("{name}.r1cs"))).unwrap();
+    let s = Solver::<Fr>::sp1()
         .solve(&r1cs, &values("public"), &values("secret"))
         .unwrap();
     let k = r1cs.coefficients();

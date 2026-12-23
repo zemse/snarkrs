@@ -19,7 +19,7 @@ pub const SPLIT_LIMBS: &str =
 pub const INV_F: &str = "github.com/succinctlabs/sp1-recursion-gnark/sp1/koalabear.InvFHint";
 pub const INV_E: &str = "github.com/succinctlabs/sp1-recursion-gnark/sp1/koalabear.InvEHint";
 
-impl Solver {
+impl Solver<Fr> {
     /// A solver for SP1's circuit: gnark's standard hints and SP1's four.
     pub fn sp1() -> Self {
         let mut s = Self::new();
@@ -29,7 +29,7 @@ impl Solver {
 }
 
 /// Register SP1's four KoalaBear hints.
-pub fn register(s: &mut Solver) {
+pub fn register(s: &mut Solver<Fr>) {
     s.register(REDUCE, reduce);
     s.register(SPLIT_LIMBS, split_limbs);
     s.register(INV_F, inv_f);

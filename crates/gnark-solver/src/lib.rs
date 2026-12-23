@@ -13,9 +13,9 @@
 //! Only `BlueprintGenericR1C` and `BlueprintGenericHint` instructions are supported, which
 //! is everything gnark's R1CS frontend emits; commitments and GKR are refused at read.
 //!
-//! The types are generic over the scalar field ([`SolverField`]) as `XOf<F>`, and the plain
-//! names are BN254's (`GnarkR1cs = GnarkR1csOf<Fr>`). A file names its field and is refused
-//! by a reader of the other one. [`sp1`] is BN254 only.
+//! The types are generic over the scalar field ([`SolverField`]): `GnarkR1cs<Fr>` on BN254,
+//! `GnarkR1cs<bls12_381::Fr>` on BLS12-381. A file names its field and is refused by a reader
+//! of the other one. [`sp1`] is BN254 only.
 
 mod cbor;
 pub mod hints;
@@ -25,9 +25,9 @@ mod solve;
 pub mod sp1;
 mod terms;
 
-pub use hints::{hint_id, Hint, HintOf};
-pub use r1cs::{GnarkR1cs, GnarkR1csOf};
-pub use solve::{Solver, SolverOf};
+pub use hints::{hint_id, Hint};
+pub use r1cs::GnarkR1cs;
+pub use solve::Solver;
 pub use terms::Term;
 
 use snarkrs_field::wipe::{wipe, Wiped};
@@ -119,12 +119,9 @@ solver_field!(
     "BLS12-381"
 );
 
-/// A BN254 [`SolutionOf`].
-pub type Solution = SolutionOf<Fr>;
-
 /// What gnark's `Solve` returns for an R1CS, less `C`, which the Groth16 prover never reads.
 /// Its vectors are zeroed when it drops.
-pub struct SolutionOf<F: Copy> {
+pub struct Solution<F: Copy> {
     /// Every wire: the one wire, public, secret, internal.
     pub w: Vec<F>,
     /// Per constraint, `L·w`.
@@ -133,7 +130,7 @@ pub struct SolutionOf<F: Copy> {
     pub b: Vec<F>,
 }
 
-impl<F: Copy> Drop for SolutionOf<F> {
+impl<F: Copy> Drop for Solution<F> {
     fn drop(&mut self) {
         for v in [&mut self.w, &mut self.a, &mut self.b] {
             wipe(v);
@@ -144,7 +141,7 @@ impl<F: Copy> Drop for SolutionOf<F> {
 /// The marker gnark-crypto's `unsafe.WriteMarker` writes.
 const DUMP_MARKER: u64 = 0xdeadbeef;
 
-impl<F: SolverField> SolutionOf<F> {
+impl<F: SolverField> Solution<F> {
     /// The solution as gnark-crypto's `unsafe.WriteMarker` then `unsafe.WriteSlice` of W,
     /// A and B write it: a u64 marker, then each vector as a u64 length and its elements'
     /// Montgomery limbs, little-endian.
