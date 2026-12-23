@@ -102,7 +102,7 @@ pub fn write_dump<C: ConvertCurve>(
     mut out: impl Write,
 ) -> Result<(), ConvertError> {
     let n = pk.header.domain_size;
-    let domain = DomainOf::<C>::gnark(n).map_err(|e| mismatch("domain", e.to_string()))?;
+    let domain = Domain::<C>::gnark(n).map_err(|e| mismatch("domain", e.to_string()))?;
     if domain.size() != n || pk.z.len() + 1 != n {
         return Err(mismatch(
             "proving key",

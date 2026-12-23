@@ -766,7 +766,7 @@ mod bls12_381 {
     #[test]
     fn a_snarkjs_domain_is_refused() {
         let mut b = bytes("pk.dump");
-        let g = snarkrs_field::bls12_381::Domain::new(4096)
+        let g = snarkrs_field::Domain::<snarkrs_field::bls12_381::Bls12_381>::new(4096)
             .unwrap()
             .group_gen();
         b[8 + 8 + 32..8 + 8 + 64].copy_from_slice(&g.into_bigint().to_bytes_be());

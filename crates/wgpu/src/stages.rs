@@ -51,7 +51,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use snarkrs_field::{Domain, Fr};
+use snarkrs_field::{Bn254, Domain, Fr};
 use snarkrs_formats::ProvingKey;
 use snarkrs_gpu_layout::{PackedFr, PackedScalar, LIMBS};
 use snarkrs_groth16::{HPoly, ProveError, StageTimings};
@@ -181,7 +181,7 @@ impl HStages {
     /// `js_16x16_d32` it uploads roughly 26 MB of CSR plus 24 MB of tables, and a prover
     /// that called it per proof would measure its own key upload.
     pub fn new(backend: &WgpuBackend, pk: &ProvingKey) -> Result<Self, ProveError> {
-        let domain = Domain::new(pk.domain_size).map_err(|e| bad(e.to_string()))?;
+        let domain = Domain::<Bn254>::new(pk.domain_size).map_err(|e| bad(e.to_string()))?;
         // The CSR rows are indexed by evaluation point, so a domain that rounded up would
         // silently shorten every gather. Refuse the key instead of proving garbage.
         if domain.size() != pk.domain_size {

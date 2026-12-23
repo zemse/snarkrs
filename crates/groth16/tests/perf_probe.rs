@@ -174,7 +174,7 @@ fn ntt_sweep() {
     );
     for log in [12u32, 13, 14, 16, 18, 20] {
         let n = 1usize << log;
-        let domain = Domain::new(n).unwrap();
+        let domain = Domain::<Bn254>::new(n).unwrap();
         let mut a = rand_scalars(n, &mut rng);
         let reps = if log >= 20 { 3 } else { 5 };
         let ms = best_ms(reps, || ntt.ntt(&domain, &mut a, Direction::Forward));
@@ -223,7 +223,7 @@ fn composed_stage_split_at_2_20() {
     let log = 20u32;
     let n = 1usize << log;
 
-    let domain = Domain::new(n).unwrap();
+    let domain = Domain::<Bn254>::new(n).unwrap();
     let mut v = rand_scalars(n, &mut rng);
     let shift = Fr::from(7u64);
     let bases: Vec<G1Affine> = walk_points(n, &mut rng);
@@ -304,7 +304,7 @@ fn bit_reversal_share_of_the_ntt() {
     );
     for log in [16u32, 18, 20] {
         let n = 1usize << log;
-        let domain = Domain::new(n).unwrap();
+        let domain = Domain::<Bn254>::new(n).unwrap();
         let mut a = rand_scalars(n, &mut rng);
         let reps = if log >= 20 { 3 } else { 5 };
         let br = best_ms(reps, || bit_reverse_permute(&mut a, log));
@@ -356,7 +356,7 @@ fn thread_scaling_interleaved() {
 
     for log in [16u32, 18, 20] {
         let n = 1usize << log;
-        let domain = Domain::new(n).unwrap();
+        let domain = Domain::<Bn254>::new(n).unwrap();
         let mut a = rand_scalars(n, &mut rng);
         let reps = if log >= 20 { 3 } else { 5 };
 
@@ -493,7 +493,7 @@ fn cpu_seconds_per_stage() {
 
     for log in [18u32, 20] {
         let n = 1usize << log;
-        let domain = Domain::new(n).unwrap();
+        let domain = Domain::<Bn254>::new(n).unwrap();
         let mut a = rand_scalars(n, &mut rng);
         let ntt_many = CpuNtt::new();
         ntt_many.ntt(&domain, &mut a, Direction::Forward);
@@ -507,7 +507,7 @@ fn cpu_seconds_per_stage() {
     #[allow(clippy::single_element_loop)]
     for log in [18u32] {
         let n = 1usize << log;
-        let domain = Domain::new(n).unwrap();
+        let domain = Domain::<Bn254>::new(n).unwrap();
         let mut a = rand_scalars(n, &mut rng);
         let ntt1 = one.install(CpuNtt::new);
         one.install(|| ntt1.ntt(&domain, &mut a, Direction::Forward));
@@ -562,7 +562,7 @@ fn scaling_curve_small_pools() {
     // NTT at 2^18 and 2^20.
     for log in [18u32, 20] {
         let n = 1usize << log;
-        let domain = Domain::new(n).unwrap();
+        let domain = Domain::<Bn254>::new(n).unwrap();
         let mut a = rand_scalars(n, &mut rng);
         let reps = if log >= 20 { 3 } else { 5 };
         let mut base = 0.0f64;
@@ -661,7 +661,7 @@ fn ntt_around_the_parallel_threshold() {
     let crossover = PARALLEL_THRESHOLD.trailing_zeros();
     for log in crossover - 3..=crossover + 5 {
         let n = 1usize << log;
-        let domain = Domain::new(n).unwrap();
+        let domain = Domain::<Bn254>::new(n).unwrap();
         let mut a = rand_scalars(n, &mut rng);
         ntt.ntt(&domain, &mut a, Direction::Forward); // warm twiddles
         let ms = best_ms(50, || ntt.ntt(&domain, &mut a, Direction::Forward));

@@ -25,9 +25,6 @@ pub mod bls12_381 {
         g1, g2, Bls12_381, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective,
     };
 
-    /// [`crate::DomainOf`] on BLS12-381.
-    pub type Domain = crate::DomainOf<Bls12_381>;
-
     pub mod fill;
     pub mod point;
     pub mod raw;
@@ -44,31 +41,27 @@ pub const ADX_BMI2: bool = cfg!(all(
     target_feature = "bmi2"
 ));
 
-/// A radix-2 evaluation domain over `Fr`, on BN254. [`DomainOf`] is the same on any
-/// [`Curve`].
-pub type Domain = DomainOf<Bn254>;
-
 /// A radix-2 evaluation domain over the scalar field of `C`.
 ///
 /// The prover needs the `size`-th roots of unity for the NTT and their inverses for the
-/// iNTT. The coset shift comes from [`DomainOf::proving_coset_shift`], not from a coset
+/// iNTT. The coset shift comes from [`Domain::proving_coset_shift`], not from a coset
 /// generator such as `Fr::GENERATOR`: that is a valid coset which snarkjs rejects.
 ///
 /// The roots are snarkjs' ([`Curve::snarkjs_two_adic_root`]), which on BLS12-381 are not
-/// arkworks' `TWO_ADIC_ROOT_OF_UNITY`. [`DomainOf::gnark`] builds gnark-crypto's instead.
+/// arkworks' `TWO_ADIC_ROOT_OF_UNITY`. [`Domain::gnark`] builds gnark-crypto's instead.
 ///
-/// The fields are private so every domain comes out of [`DomainOf::new`]: `size` is a
+/// The fields are private so every domain comes out of [`Domain::new`]: `size` is a
 /// power of two, `log_size` is its log, and the three field elements are the ones derived
 /// from it. Consumers rely on that instead of re-checking it.
 #[derive(Clone, Debug)]
-pub struct DomainOf<C: Curve> {
+pub struct Domain<C: Curve = Bn254> {
     size: usize,
     log_size: u32,
     group_gen: C::ScalarField,
     group_gen_inv: C::ScalarField,
     size_inv: C::ScalarField,
     /// The `2^TWO_ADICITY`-th root `group_gen` is squared down from, so that
-    /// [`DomainOf::proving_coset_shift`] squares down from the same one.
+    /// [`Domain::proving_coset_shift`] squares down from the same one.
     root: C::ScalarField,
 }
 
@@ -79,7 +72,7 @@ pub enum DomainError {
     TooLarge(usize),
 }
 
-impl<C: Curve> DomainOf<C> {
+impl<C: Curve> Domain<C> {
     /// Smallest power-of-two domain with at least `min_size` points.
     pub fn new(min_size: usize) -> Result<Self, DomainError> {
         Self::with_two_adic_root(min_size, C::snarkjs_two_adic_root())
@@ -241,7 +234,7 @@ mod tests {
     fn domains() -> Vec<Domain> {
         [1usize, 2, 8, 64, 1024]
             .iter()
-            .map(|&n| Domain::new(n).unwrap())
+            .map(|&n| Domain::<Bn254>::new(n).unwrap())
             .collect()
     }
 
@@ -249,7 +242,7 @@ mod tests {
     fn proving_coset_shift_is_the_2n_th_root_and_squares_to_group_gen() {
         for d in domains() {
             let shift = d.proving_coset_shift().unwrap();
-            let doubled = Domain::new(2 * d.size()).unwrap();
+            let doubled = Domain::<Bn254>::new(2 * d.size()).unwrap();
             assert_eq!(shift, doubled.group_gen(), "n = {}", d.size());
             assert_eq!(shift * shift, d.group_gen(), "n = {}", d.size());
         }
@@ -257,7 +250,7 @@ mod tests {
 
     #[test]
     fn proving_coset_shift_fails_past_the_two_adicity() {
-        let d = Domain::new(1 << Fr::TWO_ADICITY).unwrap();
+        let d = Domain::<Bn254>::new(1 << Fr::TWO_ADICITY).unwrap();
         assert!(matches!(
             d.proving_coset_shift(),
             Err(DomainError::TooLarge(_))
@@ -269,7 +262,10 @@ mod tests {
     #[test]
     fn gnark_domains() {
         for n in [1usize, 2, 1 << 10, 1 << 20] {
-            let (s, g) = (Domain::new(n).unwrap(), Domain::gnark(n).unwrap());
+            let (s, g) = (
+                Domain::<Bn254>::new(n).unwrap(),
+                Domain::<Bn254>::gnark(n).unwrap(),
+            );
             assert_eq!(s.group_gen(), g.group_gen());
             assert_eq!(
                 s.proving_coset_shift().unwrap(),
@@ -277,8 +273,8 @@ mod tests {
             );
 
             let (s, g) = (
-                bls12_381::Domain::new(n).unwrap(),
-                bls12_381::Domain::gnark(n).unwrap(),
+                Domain::<bls12_381::Bls12_381>::new(n).unwrap(),
+                Domain::<bls12_381::Bls12_381>::gnark(n).unwrap(),
             );
             if n > 4 {
                 assert_ne!(s.group_gen(), g.group_gen(), "n = {n}");
@@ -301,7 +297,7 @@ mod tests {
             (1024, 1024, 10),
             (1025, 2048, 11),
         ] {
-            let d = Domain::new(min).unwrap();
+            let d = Domain::<Bn254>::new(min).unwrap();
             assert_eq!(
                 (d.size, d.log_size),
                 (want_size, want_log),
@@ -313,9 +309,9 @@ mod tests {
     #[test]
     fn rejects_sizes_past_the_two_adicity() {
         let max = 1usize << Fr::TWO_ADICITY;
-        assert!(Domain::new(max).is_ok());
+        assert!(Domain::<Bn254>::new(max).is_ok());
         assert!(matches!(
-            Domain::new(max + 1),
+            Domain::<Bn254>::new(max + 1),
             Err(DomainError::TooLarge(_))
         ));
     }
@@ -344,8 +340,8 @@ mod tests {
             Fr::from(0u64),
             Fr::ONE,
             Fr::from(7u64),
-            Domain::new(1 << 12).unwrap().group_gen(),
-            Domain::new(1 << 12).unwrap().group_gen_inv(),
+            Domain::<Bn254>::new(1 << 12).unwrap().group_gen(),
+            Domain::<Bn254>::new(1 << 12).unwrap().group_gen_inv(),
         ];
         let chunk = POWERS_MIN_CHUNK;
         for base in bases {
@@ -456,7 +452,7 @@ mod tests {
         use crate::bls12_381;
         for (k, w) in SNARKJS_BLS12_381_W.iter().enumerate() {
             let want: bls12_381::Fr = w.parse().unwrap();
-            let d = bls12_381::Domain::new(1 << k).unwrap();
+            let d = Domain::<bls12_381::Bls12_381>::new(1 << k).unwrap();
             assert_eq!(d.group_gen(), want, "Fr.w[{k}]");
             assert_eq!(d.group_gen() * d.group_gen_inv(), bls12_381::Fr::ONE);
             // snarkjs' `inc` for a domain of 2^k is `Fr.w[k + 1]`
@@ -467,7 +463,12 @@ mod tests {
         }
         // ark's own root is another 2^32-th root, and the one snarkjs keys do not use
         let ark = bls12_381::Fr::TWO_ADIC_ROOT_OF_UNITY;
-        assert_ne!(bls12_381::Domain::new(1 << 32).unwrap().group_gen(), ark);
+        assert_ne!(
+            Domain::<bls12_381::Bls12_381>::new(1 << 32)
+                .unwrap()
+                .group_gen(),
+            ark
+        );
     }
 
     #[test]
@@ -477,13 +478,17 @@ mod tests {
             for _ in log..Fr::TWO_ADICITY {
                 want.square_in_place();
             }
-            assert_eq!(Domain::new(1 << log).unwrap().group_gen(), want, "2^{log}");
+            assert_eq!(
+                Domain::<Bn254>::new(1 << log).unwrap().group_gen(),
+                want,
+                "2^{log}"
+            );
         }
     }
 
     #[test]
     fn vanishing_is_zero_on_the_domain_itself() {
-        let d = Domain::new(16).unwrap();
+        let d = Domain::<Bn254>::new(16).unwrap();
         for h in powers(d.group_gen, d.size) {
             assert!((h.pow([d.size as u64]) - Fr::ONE).is_zero());
         }

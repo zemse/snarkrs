@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::{Domain, DomainOf};
+use snarkrs_field::{Bn254, Domain};
 use snarkrs_ntt::bls12_381::CosetNtt;
 use snarkrs_ntt::CpuNtt;
 
@@ -40,7 +40,7 @@ fn one<T: Clone>(v: &[T], f: impl Fn(&mut [T])) -> f64 {
 
 fn run(log: u32, rounds: usize) {
     let n = 1usize << log;
-    let domain = DomainOf::<Bls12_381>::new(n).unwrap();
+    let domain = Domain::<Bls12_381>::new(n).unwrap();
     let shift = domain.proving_coset_shift().unwrap();
     let s = Instant::now();
     let fast = CosetNtt::new(&domain, shift);
@@ -54,7 +54,7 @@ fn run(log: u32, rounds: usize) {
     slow.intt_coset_ntt(&mut b);
     assert!(a == b, "the two transforms disagree at 2^{log}");
 
-    let bn_domain = Domain::new(n).unwrap();
+    let bn_domain = Domain::<Bn254>::new(n).unwrap();
     let bn_shift = bn_domain.proving_coset_shift().unwrap();
     let bn = CpuNtt::new();
     bn.prepare_intt_coset_ntt(&bn_domain, bn_shift);

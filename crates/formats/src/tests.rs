@@ -976,13 +976,16 @@ fn a_lying_domain_size_is_refused_before_anything_is_allocated() {
 fn the_domain_size_gate_sits_at_the_largest_provable_domain() {
     assert_eq!(max_log_domain_size::<Bn254>(), 27);
     check_domain_size::<Bn254>(1 << 27).expect("2^27 is provable and must pass the gate");
-    assert!(Domain::new(2 << 27).is_ok(), "2^27 must have a 2n-th root");
+    assert!(
+        Domain::<Bn254>::new(2 << 27).is_ok(),
+        "2^27 must have a 2n-th root"
+    );
     let msg = check_domain_size::<Bn254>(1 << 28)
         .expect_err("2^28 has no 2n-th root and must be refused")
         .to_string();
     assert!(msg.contains("two-adicity"), "unhelpful error: {msg}");
     assert!(
-        Domain::new(2 << 28).is_err(),
+        Domain::<Bn254>::new(2 << 28).is_err(),
         "2^28 must have no 2n-th root"
     );
     for bad in [0, 3, (1 << 27) + 1] {

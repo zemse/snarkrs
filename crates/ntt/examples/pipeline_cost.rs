@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use ark_ff::{batch_inversion, Field};
-use snarkrs_field::{Domain, Fr};
+use snarkrs_field::{Bn254, Domain, Fr};
 use snarkrs_ntt::CpuNtt;
 
 fn sample(n: usize, seed: u64) -> Vec<Fr> {
@@ -71,8 +71,8 @@ impl Check {
 
 fn run(log_n: u32, reps: usize) {
     let n = 1usize << log_n;
-    let d = Domain::new(n).unwrap();
-    let shift = Domain::new(2 * n).unwrap().group_gen();
+    let d = Domain::<Bn254>::new(n).unwrap();
+    let shift = Domain::<Bn254>::new(2 * n).unwrap().group_gen();
     let ins: Vec<Vec<Fr>> = (0..3).map(|i| sample(n, 0x5eed + i)).collect();
     let check = Check::new(&d, shift, [1, n - 3]);
     let ntt = CpuNtt::new();

@@ -1,6 +1,6 @@
 //! Stages 0-9 on plain arkworks, for any [`Groth16Curve`].
 //!
-//! The reference CPU path: a CSR gather, a radix-2 NTT over [`DomainOf`] with snarkjs' odd
+//! The reference CPU path: a CSR gather, a radix-2 NTT over [`Domain`] with snarkjs' odd
 //! coset, and arkworks' Pippenger for the five MSMs, split over the rayon pool. Nothing in
 //! it is tuned. It is how BLS12-381 proves until it has a fast path of its own, and on
 //! BN254 it is a second implementation the tuned [`crate::cpu`] backend can be diffed
@@ -53,7 +53,7 @@ impl<C: Groth16Curve> Backend<C> for ArkCpuBackend<C> {
 /// A key prepared by [`ArkCpuBackend`]: the key itself and its domain.
 pub struct ArkCpuCircuit<C: Curve> {
     pk: ProvingKeyOf<C>,
-    domain: DomainOf<C>,
+    domain: Domain<C>,
     coset_shift: C::ScalarField,
 }
 
@@ -62,7 +62,7 @@ impl<C: Groth16Curve> ArkCpuCircuit<C> {
         if pk.h_basis != HBasis::SnarkjsOddCoset {
             return Err(bad("only snarkjs keys are proved here".into()));
         }
-        let domain = DomainOf::<C>::new(pk.domain_size).map_err(|e| bad(e.to_string()))?;
+        let domain = Domain::<C>::new(pk.domain_size).map_err(|e| bad(e.to_string()))?;
         if domain.size() != pk.domain_size {
             return Err(bad(format!(
                 "domain size {} is not a power of two",
@@ -283,7 +283,7 @@ mod tests {
     fn ntt_matches_the_naive_transform() {
         fn check<C: Curve>() {
             for log in 0..6 {
-                let d = DomainOf::<C>::new(1 << log).unwrap();
+                let d = Domain::<C>::new(1 << log).unwrap();
                 let input: Vec<C::ScalarField> = (0..d.size())
                     .map(|i| C::ScalarField::from(i as u64 * 7 + 3))
                     .collect();

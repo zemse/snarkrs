@@ -887,17 +887,17 @@ mod tests {
         use crate::CeremonyCurve;
         use ark_ff::{One, Zero};
         use snarkrs_field::bls12_381::Bls12_381;
-        use snarkrs_field::{Bn254, DomainOf};
+        use snarkrs_field::{Bn254, Domain};
 
         fn case<C: CeremonyCurve>(bits: u32, slab: usize, piece: usize, coset: bool) {
             let n = 1usize << bits;
             let dir = std::env::temp_dir();
-            let domain = DomainOf::<C>::new(n).unwrap();
+            let domain = Domain::<C>::new(n).unwrap();
             let x: Vec<C::ScalarField> = (0..n as u128)
                 .map(|i| C::ScalarField::from((i * i + 3) << 90 | i))
                 .collect();
             let coset = coset.then(|| {
-                let inc = DomainOf::<C>::new(2 * n).unwrap().group_gen();
+                let inc = Domain::<C>::new(2 * n).unwrap().group_gen();
                 (-C::ScalarField::from(2u64), inc)
             });
             let mut want = x.clone();
@@ -922,7 +922,7 @@ mod tests {
                 coset,
                 &file,
                 C::new_ntt,
-                |ntt, a| C::ntt_forward(ntt, &DomainOf::<C>::new(a.len()).unwrap(), a),
+                |ntt, a| C::ntt_forward(ntt, &Domain::<C>::new(a.len()).unwrap(), a),
                 slab,
                 piece,
                 &dir,

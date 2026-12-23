@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use num_bigint::BigUint;
-use snarkrs_field::{Domain, Field as _, Fr, One as _, Zero as _};
+use snarkrs_field::{Bn254, Domain, Field as _, Fr, One as _, Zero as _};
 use snarkrs_formats::{wtns::Witness, Matrix, ProvingKey};
 use snarkrs_gpu_layout::testrng::SplitMix64;
 use snarkrs_gpu_layout::{PackedFr, PackedScalar, LIMBS};
@@ -226,7 +226,7 @@ fn the_transform_matches_a_term_by_term_dft_at_every_small_domain() {
     // sixteen; the strided path is already covered at 2^10 and the artifacts cover 2^18.
     for log_n in (0..=7u32).chain([10]) {
         let n = 1usize << log_n;
-        let domain = Domain::new(n).expect("domain");
+        let domain = Domain::<Bn254>::new(n).expect("domain");
         let x = sample(n, 0x5eed_0000 + log_n as u64);
         // Never a constant vector: a constant transforms to (n*c, 0, ..), and a wrong
         // twiddle index is invisible on the zeros.
@@ -280,7 +280,7 @@ fn the_transform_matches_a_term_by_term_dft_at_every_small_domain() {
 fn the_coset_chain_evaluates_the_interpolant_on_the_shifted_domain() {
     for log_n in [1u32, 2, 3, 5, 6, 10] {
         let n = 1usize << log_n;
-        let domain = Domain::new(n).expect("domain");
+        let domain = Domain::<Bn254>::new(n).expect("domain");
         let tables = NttTables::new(floor(), n).expect("tables");
         let shift = tables.coset_shift();
         // The shift is a primitive 2n-th root, not the domain's own generator. If it were
@@ -526,7 +526,7 @@ fn h_is_a_times_b_minus_c_against_the_three_buffers_the_kernel_was_bound_to() {
             .map(|(x, y)| *x * y)
             .collect();
         snarkrs_ntt::CpuNtt::new().intt_coset_ntt(
-            &Domain::new(n).expect("domain"),
+            &Domain::<Bn254>::new(n).expect("domain"),
             &mut c_host,
             stages.coset_shift(),
         );

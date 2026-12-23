@@ -37,7 +37,7 @@ use std::path::Path;
 use ark_ec::short_weierstrass::{Affine, Projective};
 use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
-use snarkrs_field::{AffineRepr, CurveGroup, DomainOf, Field, PrimeField, Zero};
+use snarkrs_field::{AffineRepr, CurveGroup, Domain, Field, PrimeField, Zero};
 use snarkrs_formats::binfile;
 use snarkrs_formats::FormatError;
 use snarkrs_msm::KeyScale;
@@ -1178,7 +1178,7 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
         let n = 1usize << p;
         let padded = tau_section == ptau::S_TAU_G1 && p == power + 1;
         let raw_len = if padded { n - 1 } else { n };
-        let domain = DomainOf::<C>::new(n)
+        let domain = Domain::<C>::new(n)
             .map_err(|e| CeremonyError::malformed(lagrange_section, e.to_string()))?;
         // Scalars `at..at + m` of the block: 32 bits each, the padded block's last zero.
         let mut rng = CeremonyRng::from_seed_words(seed);
@@ -1226,7 +1226,7 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
                     C::new_ntt,
                     // A length `n` divides into has a domain of its own.
                     |ntt, a| {
-                        if let Ok(d) = DomainOf::<C>::new(a.len()) {
+                        if let Ok(d) = Domain::<C>::new(a.len()) {
                             C::ntt_forward(ntt, &d, a)
                         }
                     },

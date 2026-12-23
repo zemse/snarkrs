@@ -62,8 +62,8 @@ fn the_row_map_is_gnarks_root_in_snarkjs_terms() {
         "gnark's 2^32-th root is snarkjs' to the 0xb766bfd"
     );
     let (s, g) = (
-        snarkrs_field::DomainOf::<Bls12_381>::new(1 << 12).unwrap(),
-        snarkrs_field::DomainOf::<Bls12_381>::gnark(1 << 12).unwrap(),
+        snarkrs_field::Domain::<Bls12_381>::new(1 << 12).unwrap(),
+        snarkrs_field::Domain::<Bls12_381>::gnark(1 << 12).unwrap(),
     );
     for c in [0usize, 1, 2, 7, 2070, 4095] {
         assert_eq!(

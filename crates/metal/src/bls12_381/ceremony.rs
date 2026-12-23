@@ -31,7 +31,7 @@ use snarkrs_field::bls12_381::point::{batch_invert, BlsCurve, Xyzz};
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Affine, G2Affine};
 use snarkrs_field::raw::RawField;
-use snarkrs_field::{BigInteger, DomainOf, Field, One, PrimeField, Zero};
+use snarkrs_field::{BigInteger, Domain, Field, One, PrimeField, Zero};
 use snarkrs_gpu_layout::bls12_381::emit::{self, Dialect, Group as EmitGroup, Options};
 use snarkrs_gpu_layout::bls12_381::{
     PackedFq, PackedFq2, PackedG1Affine, PackedG1Xyzz, PackedG2Affine, PackedG2Xyzz,
@@ -573,7 +573,7 @@ impl BlsMetalCeremony {
         }
         let k = self.kernels()?;
         let t0 = std::time::Instant::now();
-        let domain = DomainOf::<Bls12_381>::new(n).map_err(|e| bad(e.to_string()))?;
+        let domain = Domain::<Bls12_381>::new(n).map_err(|e| bad(e.to_string()))?;
         let (table, offsets) = twiddles(domain.group_gen_inv(), domain.size_inv(), bits);
         let ks = self.packed(&table, Split::of::<G>)?;
         let xbytes = crate::alloc::bytes(&[n, core::mem::size_of::<G::X>()])?;

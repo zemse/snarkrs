@@ -44,7 +44,7 @@ use snarkrs_field::bls12_381::point::Xyzz;
 use snarkrs_field::bls12_381::{
     g1, g2, Bls12_381, Fr, G1Affine, G1Projective, G2Affine, G2Projective,
 };
-use snarkrs_field::{BigInteger, CurveGroup, DomainOf, PrimeField};
+use snarkrs_field::{BigInteger, CurveGroup, Domain, PrimeField};
 use snarkrs_field::{Field, One, Zero};
 use snarkrs_gpu_layout::bls12_381::{PackedG1Affine, PackedG2Affine, PackedScalar};
 use snarkrs_groth16::ProveError;
@@ -357,7 +357,7 @@ impl BlsCudaCeremony {
             return Ok(points.to_vec());
         }
         let t = Instant::now();
-        let domain = DomainOf::<Bls12_381>::new(n).map_err(|e| AccelError::Shape {
+        let domain = Domain::<Bls12_381>::new(n).map_err(|e| AccelError::Shape {
             op,
             reason: e.to_string(),
         })?;
@@ -747,7 +747,7 @@ mod tests {
     ) -> Vec<Affine<P>> {
         let n = points.len();
         let log_n = n.trailing_zeros();
-        let domain = DomainOf::<Bls12_381>::new(n).unwrap();
+        let domain = Domain::<Bls12_381>::new(n).unwrap();
         let tw: Vec<PackedScalar> = domain
             .twiddles_inv()
             .iter()

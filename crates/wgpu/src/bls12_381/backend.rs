@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use web_time::Instant;
 
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
-use snarkrs_field::{DomainOf, PrimeField, Zero};
+use snarkrs_field::{Domain, PrimeField, Zero};
 use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_gpu_layout::bls12_381::emit::{Group, Options};
 use snarkrs_gpu_layout::bls12_381::PackedFr;
@@ -191,9 +191,9 @@ impl BlsWgpuProver {
         let start = Instant::now();
         let gnark = pk.h_basis == HBasis::GnarkBitReversed;
         let domain = if gnark {
-            DomainOf::<Bls12_381>::gnark(pk.domain_size)
+            Domain::<Bls12_381>::gnark(pk.domain_size)
         } else {
-            DomainOf::<Bls12_381>::new(pk.domain_size)
+            Domain::<Bls12_381>::new(pk.domain_size)
         }
         .map_err(|e| bad(e.to_string()))?;
         if domain.size() != pk.domain_size {

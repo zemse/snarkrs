@@ -42,7 +42,7 @@
 //! `snarkrs_groth16::cpu::CpuCircuit::new` for why that specific element and not `Fr::GENERATOR`.
 
 use bytemuck::{Pod, Zeroable};
-use snarkrs_field::{Domain, Fr};
+use snarkrs_field::{Bn254, Domain, Fr};
 use snarkrs_gpu_layout::{PackedFr, LIMBS};
 use snarkrs_groth16::ProveError;
 
@@ -187,7 +187,7 @@ impl NttTables {
     /// the CSR rows are indexed by evaluation point and a domain that grew would silently
     /// shorten every gather.
     pub fn new(backend: &WgpuBackend, domain_size: usize) -> Result<Self, ProveError> {
-        let domain = Domain::new(domain_size).map_err(|e| bad(e.to_string()))?;
+        let domain = Domain::<Bn254>::new(domain_size).map_err(|e| bad(e.to_string()))?;
         if domain.size() != domain_size {
             return Err(bad(format!(
                 "domain size {domain_size} is not a power of two"

@@ -299,7 +299,7 @@ fn count_schedule_uses_actual_partition_at_each_supported_cap() {
         for log_n in 0..=28 {
             let n = 1 << log_n;
             if log_n == 28 {
-                let domain = snarkrs_field::Domain::new(n).unwrap();
+                let domain = snarkrs_field::Domain::<snarkrs_field::Bn254>::new(n).unwrap();
                 assert!(domain.proving_coset_shift().is_err());
                 assert!(probe_coefficient_schedule(n, cap).is_err());
                 assert!(check_shape(n, 1, 0).is_err());

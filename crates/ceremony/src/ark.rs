@@ -13,7 +13,7 @@ use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
 use ark_ec::{AffineRepr, VariableBaseMSM};
 use ark_ff::{FftField, Field, PrimeField, Zero};
 use rayon::prelude::*;
-use snarkrs_field::DomainOf;
+use snarkrs_field::Domain;
 use snarkrs_msm::AccelError;
 
 use crate::transcript::CeremonyRng;
@@ -129,7 +129,7 @@ pub(crate) fn group_ifft<C: CeremonyCurve, P: SWCurveConfig<ScalarField = C::Sca
         return Ok(());
     }
     let domain =
-        DomainOf::<C>::new(n).map_err(|_| CeremonyError::CircuitTooBig(n.trailing_zeros()))?;
+        Domain::<C>::new(n).map_err(|_| CeremonyError::CircuitTooBig(n.trailing_zeros()))?;
     let twiddles = powers(domain.group_gen_inv(), n / 2);
     bit_reverse(a);
     let mut half = 1;
@@ -235,7 +235,7 @@ mod tests {
                 .map(|i| (g * Fr::from(3 + i as u64)).into_affine())
                 .collect();
             let got = lagrange_evaluations::<Bls12_381, _>(&input).unwrap();
-            let d = DomainOf::<Bls12_381>::new(n).unwrap();
+            let d = Domain::<Bls12_381>::new(n).unwrap();
             for (j, out) in got.iter().enumerate() {
                 let mut want = G1Projective::zero();
                 for (k, p) in input.iter().enumerate() {
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn ntt_is_the_dft() {
         let n = 16;
-        let d = DomainOf::<Bls12_381>::new(n).unwrap();
+        let d = Domain::<Bls12_381>::new(n).unwrap();
         let a: Vec<Fr> = (0..n).map(|i| Fr::from(7 * i as u64 + 1)).collect();
         let mut got = a.clone();
         ntt(&mut got, d.group_gen());

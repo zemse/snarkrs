@@ -47,7 +47,7 @@ pub mod to_gnark;
 pub mod to_zkey;
 
 use snarkrs_ceremony::CeremonyCurve;
-use snarkrs_field::{Curve, DomainOf, Field, One};
+use snarkrs_field::{Curve, Domain, Field, One};
 use snarkrs_formats::ProvingKeyOf;
 use snarkrs_gnark::GnarkCurve;
 use snarkrs_gnark_solver::SolverField;
@@ -117,8 +117,8 @@ impl RowMap {
     pub fn new<C: Curve>(n: usize) -> Result<Self, ConvertError> {
         let bad = |e: snarkrs_field::DomainError| mismatch("domain", e.to_string());
         let (s, g) = (
-            DomainOf::<C>::new(n).map_err(bad)?,
-            DomainOf::<C>::gnark(n).map_err(bad)?,
+            Domain::<C>::new(n).map_err(bad)?,
+            Domain::<C>::gnark(n).map_err(bad)?,
         );
         if s.size() != n {
             return Err(mismatch("domain", format!("{n} is not a power of two")));

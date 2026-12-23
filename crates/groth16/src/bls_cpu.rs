@@ -3,11 +3,11 @@
 //! `snarkrs_msm::bls12_381`'s Pippenger.
 //!
 //! Its output is bit for bit [`crate::ark_cpu::ArkCpuBackend`]'s on every BLS12-381 key:
-//! same H on snarkjs' odd coset (built from `DomainOf`'s `5^t` roots, not ark's), same five
+//! same H on snarkjs' odd coset (built from `Domain`'s `5^t` roots, not ark's), same five
 //! MSM results.
 //!
 //! A gnark key ([`HBasis::GnarkBitReversed`]) proves from A.w and B.w rows on gnark-crypto's
-//! domain ([`DomainOf::gnark`], ark's `7^t` roots, which its queries are Lagrange bases
+//! domain ([`Domain::gnark`], ark's `7^t` roots, which its queries are Lagrange bases
 //! over): H on the odd coset of that domain, then back to its coefficients times `1/t = -1/2`
 //! in the bit-reversed order of `pk.G1.Z`, as BN254's CPU backend does on its one domain.
 //!
@@ -32,7 +32,7 @@ use crate::{MsmOutputsOf, ProveError, StageTimings};
 use snarkrs_field::bls12_381::raw::RawFr;
 use snarkrs_field::bls12_381::subgroup::{check_g1, check_g2, SubgroupError};
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
-use snarkrs_field::{DomainOf, Field};
+use snarkrs_field::{Domain, Field};
 use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_msm::bls12_381::{
     msm_grouped_on, msm_shifted, msm_view_on, BasesView, G1Bases, G2Bases, Groups, MsmCurve,
@@ -173,7 +173,7 @@ impl Strategy for Bls12_381 {
     /// coefficient table for a gnark key) and the GLV layouts built at once.
     fn prepare(
         pk: &mut ProvingKeyOf<Bls12_381>,
-        domain: &DomainOf<Bls12_381>,
+        domain: &Domain<Bls12_381>,
         shift: Fr,
     ) -> Result<(CosetNtt, BlsBases), ProveError> {
         let lengths = [

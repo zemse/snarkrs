@@ -151,7 +151,7 @@ pub(crate) mod strategy {
         /// length may be refused here.
         fn prepare(
             pk: &mut ProvingKeyOf<Self>,
-            domain: &DomainOf<Self>,
+            domain: &Domain<Self>,
             shift: Self::ScalarField,
         ) -> Result<(Self::Ntt, Self::Bases), ProveError>;
         /// The per-key precomputes, sized by `policy`, once `work` is set.
@@ -214,7 +214,7 @@ use strategy::{CosetTransform, Strategy};
 /// BLS12-381 every query, dropped once copied into the GLV layout).
 pub struct CpuCircuitOf<C: CpuCurve> {
     pub(crate) pk: ProvingKeyOf<C>,
-    pub(crate) domain: DomainOf<C>,
+    pub(crate) domain: Domain<C>,
     /// One instance for the life of the circuit: rebuilding the tables would cost more
     /// than the transforms.
     pub(crate) ntt: C::Ntt,
@@ -344,9 +344,9 @@ impl<C: CpuCurve> CpuCircuitOf<C> {
         // BN254 is snarkjs' and on BLS12-381 another root's.
         let gnark = pk.h_basis == HBasis::GnarkBitReversed;
         let domain = if gnark {
-            DomainOf::<C>::gnark(pk.domain_size)
+            Domain::<C>::gnark(pk.domain_size)
         } else {
-            DomainOf::<C>::new(pk.domain_size)
+            Domain::<C>::new(pk.domain_size)
         }
         .map_err(|e| bad(e.to_string()))?;
         // The CSR rows are indexed by evaluation point, so a domain that rounded up would
@@ -358,7 +358,7 @@ impl<C: CpuCurve> CpuCircuitOf<C> {
             )));
         }
 
-        // See `DomainOf::proving_coset_shift` for why this shift and not another.
+        // See `Domain::proving_coset_shift` for why this shift and not another.
         let shift = domain
             .proving_coset_shift()
             .map_err(|e| bad(format!("no 2n-th root of unity: {e}")))?;
@@ -1859,7 +1859,7 @@ mod tests {
     fn the_coset_shift_is_the_odd_half_of_the_2n_th_roots() {
         for log_n in 0..12u32 {
             let n = 1usize << log_n;
-            let domain = Domain::new(n).unwrap();
+            let domain = Domain::<Bn254>::new(n).unwrap();
             let shift = domain.proving_coset_shift().unwrap();
             assert_eq!(shift * shift, domain.group_gen(), "n = {n}");
             assert_eq!(shift.pow([n as u64]), -Fr::one(), "n = {n}");

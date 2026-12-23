@@ -66,7 +66,7 @@ use snarkrs_field::bls12_381::point::GLV_LAMBDA;
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr};
 use snarkrs_field::mont::MontField;
-use snarkrs_field::DomainOf;
+use snarkrs_field::Domain;
 use snarkrs_formats::binfile::{self, BinFile};
 use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, SecretWork};
 use snarkrs_msm::bls12_381::BlsGroupFft;
@@ -435,7 +435,7 @@ fn fft<P: BatchCurve>(p: u32) -> Fft {
     }
     let n = 1usize << p;
     let bits = p as usize;
-    let domain = DomainOf::<C>::new(n).expect("a block of at most 2^32");
+    let domain = Domain::<C>::new(n).expect("a block of at most 2^32");
     let mut roots = vec![Fr::one(); bits + 1];
     roots[bits] = domain.group_gen_inv();
     for e in (1..bits).rev() {
@@ -1866,7 +1866,7 @@ fn segments(power: u32, dir: &Path, r1cs: Option<&Path>, reps: usize) {
                             bls::msm("msm", &BlsCeremony, &raw, &scalars[..raw_len]).unwrap(),
                         );
                     });
-                    let domain = DomainOf::<C>::new(m).unwrap();
+                    let domain = Domain::<C>::new(m).unwrap();
                     let mut t = scalars.clone();
                     nt += time(reps, || {
                         t.copy_from_slice(&scalars);
@@ -2378,8 +2378,8 @@ fn phase2(power: u32, dir: &Path, r1cs_path: &Path, reps: usize) {
         &coeffs[..n],
         bls::msm("h", msm, &diff, &coeffs[..n]).unwrap(),
     );
-    let dom = DomainOf::<C>::new(domain).unwrap();
-    let double = DomainOf::<C>::new(2 * domain).unwrap();
+    let dom = Domain::<C>::new(domain).unwrap();
+    let double = Domain::<C>::new(2 * domain).unwrap();
     let shift =
         |coeffs: &[Fr]| C::coset_ntt(&dom, -Fr::from(2u64), double.group_gen(), coeffs.to_vec());
     row(

@@ -89,7 +89,7 @@ fn domain(n: usize) -> Result<(u32, Fr), ConvertError> {
             ),
         ));
     }
-    let d = Domain::new(n).map_err(|e| mismatch("domain", e.to_string()))?;
+    let d = Domain::<Bn254>::new(n).map_err(|e| mismatch("domain", e.to_string()))?;
     let shift = d
         .proving_coset_shift()
         .map_err(|e| mismatch("domain", e.to_string()))?;
@@ -125,7 +125,7 @@ fn domain_of<C: CeremonyCurve>(n: usize) -> Result<(u32, C::ScalarField), Conver
             format!("{n} is not a power of two from 2 to 2^{}", s - 1),
         ));
     }
-    let d = DomainOf::<C>::new(n).map_err(|e| mismatch("domain", e.to_string()))?;
+    let d = Domain::<C>::new(n).map_err(|e| mismatch("domain", e.to_string()))?;
     let shift = d
         .proving_coset_shift()
         .map_err(|e| mismatch("domain", e.to_string()))?;
@@ -207,7 +207,10 @@ mod tests {
     fn bases(n: usize, tau: Fr, delta: Fr) -> (Vec<G1Affine>, Vec<G1Affine>) {
         let g = G1Affine::generator();
         let d_inv = delta.inverse().unwrap();
-        let s = Domain::new(n).unwrap().proving_coset_shift().unwrap();
+        let s = Domain::<Bn254>::new(n)
+            .unwrap()
+            .proving_coset_shift()
+            .unwrap();
         let t = tau.pow([n as u64]) - Fr::ONE;
         // L_k(x) = (x^2n - 1) / 2n * w^k / (x - w^k) on the 2n roots w = s.
         let scale = (tau.pow([2 * n as u64]) - Fr::ONE) / Fr::from(2 * n as u64);
@@ -242,8 +245,11 @@ mod tests {
             let (h, z) = bases(n, Fr::from(31337u64), Fr::from(271828u64));
             let converted = zkey_h_from_gnark_z(&z, &CpuGroupFft).unwrap();
             assert_eq!(converted.len(), n);
-            let s = Domain::new(n).unwrap().proving_coset_shift().unwrap();
-            let omega = Domain::new(n).unwrap().group_gen();
+            let s = Domain::<Bn254>::new(n)
+                .unwrap()
+                .proving_coset_shift()
+                .unwrap();
+            let omega = Domain::<Bn254>::new(n).unwrap().group_gen();
             // A quotient of the top degree, evaluated where a prover pairs it with section 9:
             // P(s omega^i) = H(s omega^i) t(s omega^i) = -2 H(s omega^i).
             let coeffs: Vec<Fr> = (0..n - 1).map(|k| Fr::from(3 * k as u64 + 5)).collect();
@@ -285,7 +291,7 @@ mod tests {
             let (tau, delta) = (BlsFr::from(31337u64), BlsFr::from(271828u64));
             let g = BlsG1::generator();
             let d_inv = delta.inverse().unwrap();
-            let dom = DomainOf::<Bls12_381>::new(n).unwrap();
+            let dom = Domain::<Bls12_381>::new(n).unwrap();
             let s = dom.proving_coset_shift().unwrap();
             let t = tau.pow([n as u64]) - BlsFr::ONE;
             let scale = (tau.pow([2 * n as u64]) - BlsFr::ONE) / BlsFr::from(2 * n as u64);

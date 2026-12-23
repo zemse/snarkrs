@@ -143,7 +143,7 @@ pub mod secret {
 }
 
 /// `G.lagrangeEvaluations` of one block: `a_j = (1/n) sum_k a_k w^(-jk)` over the group,
-/// natural order in and out, `w` snarkjs' primitive `n`-th root (`DomainOf::new`) and `n`
+/// natural order in and out, `w` snarkjs' primitive `n`-th root (`Domain::new`) and `n`
 /// a power of two, affine out.
 pub trait BlsGroupFft: Send + Sync {
     fn name(&self) -> &'static str;

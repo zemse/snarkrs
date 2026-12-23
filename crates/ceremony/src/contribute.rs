@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use rayon::prelude::*;
-use snarkrs_field::{AffineRepr, CurveGroup, DomainOf, Field, PrimeField, Zero};
+use snarkrs_field::{AffineRepr, CurveGroup, Domain, Field, PrimeField, Zero};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::KeyScale;
 
@@ -1782,9 +1782,9 @@ fn check_h_section<C: CeremonyCurve>(
     // `Fr.w[power+1]`: a primitive `2n`-th root, so `inc^i` walks the odd coset the H
     // bases live on. The `power >= Fr.s` branch snarkjs also has is unreachable here,
     // because a domain above 2^28 has no `Domain` to build in the first place.
-    let domain = DomainOf::<C>::new(domain_size)
+    let domain = Domain::<C>::new(domain_size)
         .map_err(|_| CeremonyError::CircuitTooBig(crate::floor_log2(domain_size as u64)))?;
-    let double = DomainOf::<C>::new(domain_size * 2)
+    let double = Domain::<C>::new(domain_size * 2)
         .map_err(|_| CeremonyError::CircuitTooBig(domain.log_size() + 1))?;
     let first = -C::ScalarField::from(2u64);
     if h_body.len() != sg1 * domain_size {
@@ -1823,7 +1823,7 @@ fn check_h_section<C: CeremonyCurve>(
             C::new_ntt,
             // A length a domain of `domain_size` divides into has a domain of its own.
             |ntt, a| {
-                if let Ok(d) = DomainOf::<C>::new(a.len()) {
+                if let Ok(d) = Domain::<C>::new(a.len()) {
                     C::ntt_forward(ntt, &d, a)
                 }
             },

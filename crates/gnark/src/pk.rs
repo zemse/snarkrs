@@ -19,7 +19,7 @@
 //! the `n` powers and drops the last, which is `bitrev(n - 1) = n - 1`, the one coefficient
 //! of H that is always zero. `G1.K` is the private wires, `nbPublic..nbWires`.
 //!
-//! The domain is gnark-crypto's ([`DomainOf::gnark`]): on BLS12-381 its generator is a
+//! The domain is gnark-crypto's ([`Domain::gnark`]): on BLS12-381 its generator is a
 //! power of 7, not snarkjs' 5, and the queries are Lagrange bases over it.
 
 use crate::{
@@ -815,7 +815,7 @@ fn read_domain<C: GnarkCurve>(r: &mut Reader<'_>) -> Result<usize, GnarkError> {
         )));
     }
     let n = cardinality as usize;
-    let domain = DomainOf::<C>::gnark(n).map_err(|e| r.bad(e.to_string()))?;
+    let domain = Domain::<C>::gnark(n).map_err(|e| r.bad(e.to_string()))?;
     let [card_inv, generator, generator_inv, _, _] = elems;
     // snarkrs takes the 2^s-th root of unity from gnark-crypto's constant and squares it
     // down as gnark does, so a mismatch here is a key built for another field or another

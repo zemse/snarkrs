@@ -16,7 +16,7 @@ mod resources {
 
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::{DomainOf, Field};
+use snarkrs_field::{Domain, Field};
 use snarkrs_gnark::proof::{read_proof, read_public, write_proof, write_public};
 use snarkrs_gnark::{GnarkProvingKeyOf, GnarkVerifyingKeyOf, GnarkWitnessOf};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
@@ -84,8 +84,8 @@ fn the_key_is_on_gnarks_domain() {
     assert_eq!(pk.header.n_wires, 3072);
     assert_eq!(pk.header.n_public_wires(), 5);
     let (s, g) = (
-        DomainOf::<Bls12_381>::new(4096).unwrap(),
-        DomainOf::<Bls12_381>::gnark(4096).unwrap(),
+        Domain::<Bls12_381>::new(4096).unwrap(),
+        Domain::<Bls12_381>::gnark(4096).unwrap(),
     );
     assert_ne!(s.group_gen(), g.group_gen());
     // The generator the dump records, big-endian after the cardinality and its inverse.

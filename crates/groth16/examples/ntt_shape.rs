@@ -18,7 +18,7 @@
 
 use std::time::Instant;
 
-use snarkrs_field::{CurveGroup, Domain, Fr, G1Projective, UniformRand};
+use snarkrs_field::{Bn254, CurveGroup, Domain, Fr, G1Projective, UniformRand};
 use snarkrs_msm::{CpuMsm, MsmBackend};
 use snarkrs_ntt::{bit_reverse_permute, CpuNtt, Direction};
 
@@ -65,7 +65,7 @@ fn main() {
     );
     for log_n in logs {
         let n = 1usize << log_n;
-        let domain = Domain::new(n).unwrap();
+        let domain = Domain::<Bn254>::new(n).unwrap();
         let mut v = sample(n);
 
         // Warm the twiddle cache: it is built once per (size, root) and kept for the life
@@ -91,7 +91,7 @@ fn main() {
         );
 
         // The prover's own shift: the 2n-th root whose square is the domain's generator.
-        let coset_shift = Domain::new(2 * n).unwrap().group_gen();
+        let coset_shift = Domain::<Bn254>::new(2 * n).unwrap().group_gen();
         // Warm the coset table, which is built once per (size, shift) and kept for the
         // life of the circuit.
         ntt.intt_coset_ntt(&domain, &mut v, coset_shift);
@@ -131,7 +131,7 @@ fn main() {
 fn scaling() {
     let log_n = 18u32;
     let n = 1usize << log_n;
-    let domain = Domain::new(n).unwrap();
+    let domain = Domain::<Bn254>::new(n).unwrap();
     let reps = 7;
 
     println!();

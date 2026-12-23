@@ -28,7 +28,7 @@
 
 use std::sync::OnceLock;
 
-use snarkrs_field::{Domain, Field as _, Fr};
+use snarkrs_field::{Bn254, Domain, Field as _, Fr};
 use snarkrs_gpu_layout::testrng::SplitMix64;
 use snarkrs_gpu_layout::LIMBS;
 use snarkrs_ntt::{CpuNtt, Direction as CpuDirection};
@@ -277,7 +277,7 @@ fn forward_and_inverse_transforms_match_g16_ntt_at_every_domain() {
     // leaves that indeterminate. The generator masks it; nothing else would notice.
     for log_n in 0..=18u32 {
         let n = 1usize << log_n;
-        let domain = Domain::new(n).unwrap();
+        let domain = Domain::<Bn254>::new(n).unwrap();
         let x = sample(n, 0xC0FFEE ^ log_n as u64);
         // A transform of a constant or a delta hides a wrong twiddle index behind zeros, so
         // the input is asserted to be neither before anything is compared. A one- or
@@ -362,8 +362,8 @@ fn forward_and_inverse_transforms_match_g16_ntt_at_every_domain() {
 fn the_coset_shift_path_matches_the_cpu_coset_shift() {
     for log_n in [3u32, 4, 7, 10, 13, 16, 18] {
         let n = 1usize << log_n;
-        let domain = Domain::new(n).unwrap();
-        let coset_shift = Domain::new(2 * n).unwrap().group_gen();
+        let domain = Domain::<Bn254>::new(n).unwrap();
+        let coset_shift = Domain::<Bn254>::new(2 * n).unwrap().group_gen();
         let x = sample(n, 0xC05E7 ^ log_n as u64);
 
         // Stages 1 to 3 for one vector: iNTT with 1/n on the load, then the coset shift on
@@ -411,8 +411,8 @@ fn the_coset_shift_path_matches_the_cpu_coset_shift() {
 fn every_pass_split_computes_the_same_transform() {
     let log_n = 10u32;
     let n = 1usize << log_n;
-    let domain = Domain::new(n).unwrap();
-    let coset_shift = Domain::new(2 * n).unwrap().group_gen();
+    let domain = Domain::<Bn254>::new(n).unwrap();
+    let coset_shift = Domain::<Bn254>::new(2 * n).unwrap().group_gen();
     let x = sample(n, 0x59117);
     let steps = [
         Step(Direction::Inverse, Scale::SizeInv),

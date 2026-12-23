@@ -48,7 +48,7 @@ use cudarc::driver::{
     sys, CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr,
     LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
-use snarkrs_field::{Domain, Field, Fr};
+use snarkrs_field::{Bn254, Domain, Field, Fr};
 use snarkrs_formats::{Coefficients, HBasis, Matrix, ProvingKey};
 use snarkrs_gpu_layout::{Packed, PackedFr, PackedScalar};
 use snarkrs_groth16::{HPoly, ProveError, StageTimings};
@@ -176,7 +176,7 @@ pub(crate) fn probe_coefficient_schedule(
             "probe fused pass cap is outside the implementation limit",
         ));
     }
-    let domain = Domain::new(n).map_err(|e| bad(e.to_string()))?;
+    let domain = Domain::<Bn254>::new(n).map_err(|e| bad(e.to_string()))?;
     domain
         .proving_coset_shift()
         .map_err(|e| bad(format!("no 2n-th root of unity: {e}")))?;
@@ -680,7 +680,7 @@ impl CudaStages {
             .map_err(|e| drv("query max threads per block", e))? as u32;
         let block = PREFERRED_BLOCK.min(max_threads).max(1);
 
-        let domain = Domain::new(pk.domain_size).map_err(|e| bad(e.to_string()))?;
+        let domain = Domain::<Bn254>::new(pk.domain_size).map_err(|e| bad(e.to_string()))?;
         if domain.size() != pk.domain_size {
             return Err(bad(format!(
                 "domain size {} is not a power of two",
@@ -1963,7 +1963,7 @@ mod tests {
         let ntt = CpuNtt::new();
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         for log_n in [0u32, 1, 2, 5, 10, 13] {
-            let domain = Domain::new(1 << log_n).unwrap();
+            let domain = Domain::<Bn254>::new(1 << log_n).unwrap();
             let shift = domain.proving_coset_shift().unwrap();
             let n = domain.size();
             let v: Vec<Fr> = (0..n)
@@ -1989,7 +1989,7 @@ mod tests {
     /// The chunked tables are `Domain`'s, whichever piece and chunk boundary a power falls on.
     #[test]
     fn staged_power_tables_are_the_domains() {
-        let domain = Domain::new(1 << 16).unwrap();
+        let domain = Domain::<Bn254>::new(1 << 16).unwrap();
         let shift = domain.proving_coset_shift().unwrap();
         for (base, want) in [
             (domain.group_gen(), domain.twiddles()),

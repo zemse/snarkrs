@@ -45,7 +45,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use rayon::prelude::*;
-use snarkrs_field::{AffineRepr, CurveGroup, DomainOf, FftField, Field};
+use snarkrs_field::{AffineRepr, CurveGroup, Domain, FftField, Field};
 use snarkrs_formats::binfile;
 use snarkrs_formats::zkey::Header;
 use snarkrs_msm::KeyScale;
@@ -76,7 +76,7 @@ fn coset_root<C: CeremonyCurve>(power: u32) -> Result<C::ScalarField, CeremonyEr
     if power + 1 > <C::ScalarField as FftField>::TWO_ADICITY {
         return Err(CeremonyError::CircuitTooBig(power));
     }
-    Ok(DomainOf::<C>::new(1usize << (power + 1))
+    Ok(Domain::<C>::new(1usize << (power + 1))
         .map_err(|_| CeremonyError::CircuitTooBig(power))?
         .group_gen())
 }

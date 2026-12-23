@@ -1170,7 +1170,7 @@ mod tests {
         if !have() {
             return;
         }
-        let d = snarkrs_field::DomainOf::<snarkrs_field::bls12_381::Bls12_381>::new(1 << 16);
+        let d = snarkrs_field::Domain::<snarkrs_field::bls12_381::Bls12_381>::new(1 << 16);
         let tw = super::super::powers(d.unwrap().group_gen(), 1 << 15);
         let v: Vec<RawFr> = (0..1u64 << 16)
             .map(|i| RawFr::from_fr(&Fr::from(i * 7 + 3)))

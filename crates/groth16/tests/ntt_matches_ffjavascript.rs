@@ -21,7 +21,7 @@ mod resources {
     ));
 }
 
-use snarkrs_field::{Domain, Fr};
+use snarkrs_field::{Bn254, Domain, Fr};
 use snarkrs_ntt::{CpuNtt, Direction};
 use std::path::{Path, PathBuf};
 
@@ -70,7 +70,7 @@ fn forward_transform_matches_ffjavascript() {
         let want = strings("output");
         assert_eq!(input.len(), 1usize << log);
 
-        let d = Domain::new(1usize << log).unwrap();
+        let d = Domain::<Bn254>::new(1usize << log).unwrap();
         assert_eq!(want.len(), input.len());
         let mut got = input.clone();
         ntt.ntt(&d, &mut got, Direction::Forward);

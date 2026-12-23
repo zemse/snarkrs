@@ -6,10 +6,10 @@
 //! bit-reversed order, and a decimation-in-time forward (bit-reversed in, natural out), so
 //! no permutation pass exists. The wide passes are one dispatch each; the last `log BL`
 //! inverse passes, the scale and the first `log BL` forward passes run on one `BL`-element
-//! block in workgroup memory, one dispatch for all three. Roots are `DomainOf`'s, snarkjs'
+//! block in workgroup memory, one dispatch for all three. Roots are `Domain`'s, snarkjs'
 //! `5^t`, not ark's.
 //!
-//! A gnark key has no matrices and its own domain (`DomainOf::gnark`, ark's `7^t`): the
+//! A gnark key has no matrices and its own domain (`Domain::gnark`, ark's `7^t`): the
 //! caller writes A, B and C, the transforms run on that domain's tables, the join leaves
 //! `A*B - C` on the odd coset in Montgomery form, and a fourth inverse takes it to `-1/2`
 //! times its coefficients (`1/t` on that coset), bit-reversed as the inverse leaves them,
@@ -17,7 +17,7 @@
 
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::{powers, DomainOf, Field};
+use snarkrs_field::{powers, Domain, Field};
 use snarkrs_formats::CoefficientsOf;
 use snarkrs_gpu_layout::as_bytes;
 use snarkrs_gpu_layout::bls12_381::PackedFr;
@@ -90,7 +90,7 @@ impl HTables {
     /// with no zero or one shortcut.
     pub fn new(
         device: &WgpuBackend,
-        domain: &DomainOf<Bls12_381>,
+        domain: &Domain<Bls12_381>,
         shift: Fr,
         coeffs: &CoefficientsOf<Fr>,
         gnark: bool,

@@ -31,7 +31,7 @@ use snarkrs_field::bls12_381::raw::RawFq;
 use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective};
 use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::RawField;
-use snarkrs_field::DomainOf;
+use snarkrs_field::Domain;
 use snarkrs_msm::bls12_381::accel::cpu_mul_sums;
 use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, Pt};
 use snarkrs_msm::bls12_381::{subgroup, BlsAccelGroup, BlsGroupFft, BlsMsmBackend, MsmCurve};
@@ -852,7 +852,7 @@ fn cpu_transform<P: BatchCurve>(points: &[Affine<P>]) -> Vec<Affine<P>> {
 /// The CPU's transform in place on a power-of-two block already in [`Pt`], every point in
 /// the subgroup.
 fn cpu_ifft<P: BatchCurve>(a: &mut [Pt<P::F>]) {
-    let domain = DomainOf::<Bls12_381>::new(a.len()).expect("a block of at most 2^32");
+    let domain = Domain::<Bls12_381>::new(a.len()).expect("a block of at most 2^32");
     ifft::<P>(a, a.len(), domain.group_gen_inv(), domain.size_inv());
 }
 
@@ -1472,13 +1472,13 @@ where
             }
             return Ok(());
         }
-        let domain = DomainOf::<Bls12_381>::new(n).expect("a block of at most 2^32");
+        let domain = Domain::<Bls12_381>::new(n).expect("a block of at most 2^32");
         ifft::<G::Config>(a, n, domain.group_gen_inv(), domain.size_inv());
         Ok(())
     }
 
     fn root_inv(&self, n: usize) -> Fr {
-        DomainOf::<Bls12_381>::new(n)
+        Domain::<Bls12_381>::new(n)
             .expect("a block of at most 2^32")
             .group_gen_inv()
     }

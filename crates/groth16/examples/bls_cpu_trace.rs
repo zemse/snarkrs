@@ -35,7 +35,7 @@ use std::time::Instant;
 use ark_std::rand::{rngs::StdRng, SeedableRng};
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::{DomainOf, One, PrimeField, Zero};
+use snarkrs_field::{Bn254, Domain, One, PrimeField, Zero};
 use snarkrs_formats::bls12_381::{ProvingKey, VerifyingKey, Witness};
 use snarkrs_formats::{Matrix, ProvingKeyOf};
 use snarkrs_groth16::bls_cpu::BlsCpuBackend;
@@ -617,7 +617,7 @@ fn segments(dir: &Path, pk: ProvingKeyOf<Bls12_381>, pk2: ProvingKeyOf<Bls12_381
     let h_len = pk2.h_query.len();
     let private = &w[n_pub + 1..];
     let hl_scalars: Vec<Fr> = h.iter().chain(private).copied().collect();
-    let domain = DomainOf::<Bls12_381>::new(n).unwrap();
+    let domain = Domain::<Bls12_381>::new(n).unwrap();
     let ntt = CosetNtt::new(&domain, domain.proving_coset_shift().unwrap());
     let ntt_input: Vec<Fr> = (0..n as u64).map(|i| Fr::from(i * 7 + 3)).collect();
     drop(pk2);
@@ -833,10 +833,10 @@ fn ntt_vs_bn254(log: u32) {
         .and_then(|v| v.parse().ok())
         .unwrap_or(11);
     let n = 1usize << log;
-    let bls_domain = DomainOf::<Bls12_381>::new(n).unwrap();
+    let bls_domain = Domain::<Bls12_381>::new(n).unwrap();
     let bls = CosetNtt::new(&bls_domain, bls_domain.proving_coset_shift().unwrap());
     let bls_in: Vec<Fr> = (0..n as u64).map(|i| Fr::from(i * 7 + 3)).collect();
-    let bn_domain = snarkrs_field::Domain::new(n).unwrap();
+    let bn_domain = Domain::<Bn254>::new(n).unwrap();
     let bn_shift = bn_domain.proving_coset_shift().unwrap();
     let bn = snarkrs_ntt::CpuNtt::new();
     bn.prepare_intt_coset_ntt(&bn_domain, bn_shift);

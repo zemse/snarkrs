@@ -2,13 +2,13 @@
 //!
 //! The submission shape is BN254's `crate::stages` (one command buffer for the gather and
 //! one per domain vector, so macOS can preempt between them, every one sealed), over the
-//! kernels in `shaders/bls12_381/stages.metal`. The tables are `DomainOf<Bls12_381>`'s:
+//! kernels in `shaders/bls12_381/stages.metal`. The tables are `Domain<Bls12_381>`'s:
 //! snarkjs' `5^t` roots and its coset shift, which differ from ark's on this curve, so a
 //! transform built from `Fr::TWO_ADIC_ROOT_OF_UNITY` would pair evaluations with the wrong
 //! bases. H leaves in standard form, written by the last store straight into the buffer
 //! the H MSM reads its scalars from.
 //!
-//! A gnark key has no matrices and its own domain ([`DomainOf::gnark`], ark's `7^t`): the
+//! A gnark key has no matrices and its own domain ([`Domain::gnark`], ark's `7^t`): the
 //! caller writes A, B and C, and the transforms run on that domain's tables; the join
 //! leaves `A*B - C` on the odd coset in place of C, and a fourth command buffer takes it to
 //! `-1/2` times its coefficients (`1/t` on that coset), bit-reversed as the inverse leaves
@@ -16,7 +16,7 @@
 
 use objc2_metal::{MTLBuffer, MTLComputeCommandEncoder, MTLDevice};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::{DomainOf, Field};
+use snarkrs_field::{Domain, Field};
 use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_gpu_layout::bls12_381::PackedFr;
 use snarkrs_groth16::ProveError;
@@ -124,7 +124,7 @@ fn mont_buffer(device: &DeviceRef, data: &[Fr]) -> Result<Buffer, ProveError> {
 /// Everything stages 0 to 4 keep per key: both CSR matrices, the value table and the three
 /// tables of the transforms, and a gnark key's table back to coefficients.
 pub struct StagesResident {
-    domain: DomainOf<Bls12_381>,
+    domain: Domain<Bls12_381>,
     n_vars: usize,
     batches: Vec<Batch>,
     row_ptr: [Buffer; 2],
@@ -148,9 +148,9 @@ impl StagesResident {
     ) -> Result<Self, ProveError> {
         let gnark = pk.h_basis == HBasis::GnarkBitReversed;
         let domain = if gnark {
-            DomainOf::<Bls12_381>::gnark(pk.domain_size)
+            Domain::<Bls12_381>::gnark(pk.domain_size)
         } else {
-            DomainOf::<Bls12_381>::new(pk.domain_size)
+            Domain::<Bls12_381>::new(pk.domain_size)
         }
         .map_err(|e| bad(e.to_string()))?;
         if domain.size() != pk.domain_size {
@@ -351,7 +351,7 @@ fn threads(pso: &ComputePipelineState, work: usize) -> usize {
 /// `scale * base^bitrev(p)` for every position `p`: with `base` the coset shift and `scale`
 /// `1/n`, the inverse's `1/n` and the coset shift in one product, at the bit-reversed
 /// position the DIF inverse leaves coefficient `bitrev(p)` in.
-fn bitrev_scaled(domain: &DomainOf<Bls12_381>, base: Fr, scale: Fr) -> Vec<Fr> {
+fn bitrev_scaled(domain: &Domain<Bls12_381>, base: Fr, scale: Fr) -> Vec<Fr> {
     use rayon::prelude::*;
     let n = domain.size();
     let pows = snarkrs_field::powers(base, n);

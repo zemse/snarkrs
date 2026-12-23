@@ -10,8 +10,8 @@
 //! on the way back, and a run of one leaf, 1 or 2 Ki elements, takes every pass that is
 //! left of the inverse, the scale and the same passes of the forward while it sits in L1.
 //!
-//! The roots are [`DomainOf`]'s, `5^t` squared down as snarkjs takes them, not ark's, unless
-//! the domain is [`DomainOf::gnark`]'s. [`CosetNtt::coset_to_coefficients`] is the inverse
+//! The roots are [`Domain`]'s, `5^t` squared down as snarkjs takes them, not ark's, unless
+//! the domain is [`Domain::gnark`]'s. [`CosetNtt::coset_to_coefficients`] is the inverse
 //! half on its own, coset evaluations to bit-reversed coefficients, for a gnark key's H.
 //!
 //! On x86_64 with AVX-512 IFMA, domains of 64 elements and more run `ifma`'s kernels
@@ -20,7 +20,7 @@
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::raw::{fr_slice_as_raw_mut, RawFr};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::{DomainOf, Field};
+use snarkrs_field::{Domain, Field};
 
 #[cfg(target_arch = "x86_64")]
 mod ifma;
@@ -210,18 +210,18 @@ fn powers(base: Fr, n: usize) -> Vec<RawFr> {
 
 impl CosetNtt {
     /// Tables for `domain` and the coset `shift`.
-    pub fn new(domain: &DomainOf<Bls12_381>, shift: Fr) -> Self {
+    pub fn new(domain: &Domain<Bls12_381>, shift: Fr) -> Self {
         Self::build(domain, shift, None, true)
     }
 
     /// [`Self::new`] with the table [`Self::coset_to_coefficients`] needs, which multiplies
     /// every coefficient by `factor` on the way.
-    pub fn with_coefficients(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Fr) -> Self {
+    pub fn with_coefficients(domain: &Domain<Bls12_381>, shift: Fr, factor: Fr) -> Self {
         Self::build(domain, shift, Some(factor), true)
     }
 
     /// [`Self::new`] or [`Self::with_coefficients`] that never uses the IFMA kernels.
-    pub fn scalar(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Option<Fr>) -> Self {
+    pub fn scalar(domain: &Domain<Bls12_381>, shift: Fr, factor: Option<Fr>) -> Self {
         Self::build(domain, shift, factor, false)
     }
 
@@ -250,7 +250,7 @@ impl CosetNtt {
         }
     }
 
-    fn build(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Option<Fr>, vector: bool) -> Self {
+    fn build(domain: &Domain<Bls12_381>, shift: Fr, factor: Option<Fr>, vector: bool) -> Self {
         let n = domain.size();
         let vector = vector && Self::vectorised(n);
         let tw = Twiddles::new(n, domain.group_gen(), !vector);
@@ -356,7 +356,7 @@ impl CosetNtt {
 /// The coefficients are scaled where they are, gathered in bit-reversed order and
 /// transformed by the tree's decimation-in-time half, on the IFMA kernels where
 /// [`CosetNtt::new`] would take them.
-pub fn coset_ntt(domain: &DomainOf<Bls12_381>, shift: Fr, factor: Fr, mut v: Vec<Fr>) -> Vec<Fr> {
+pub fn coset_ntt(domain: &Domain<Bls12_381>, shift: Fr, factor: Fr, mut v: Vec<Fr>) -> Vec<Fr> {
     let n = domain.size();
     assert_eq!(v.len(), n, "vector length is not the domain size");
     let chunk = 1 << 12;
@@ -674,7 +674,7 @@ mod tests {
     #[test]
     fn coset_transform_matches_the_definition() {
         for log in [0u32, 1, 2, 3, 5, 8, 15, 17] {
-            let d = DomainOf::<Bls12_381>::new(1 << log).unwrap();
+            let d = Domain::<Bls12_381>::new(1 << log).unwrap();
             let shift = d.proving_coset_shift().unwrap();
             let t = CosetNtt::new(&d, shift);
             let n = d.size();
@@ -719,8 +719,8 @@ mod tests {
     fn coset_transform_matches_the_reference() {
         for log in 0..=20u32 {
             for d in [
-                DomainOf::<Bls12_381>::new(1 << log).unwrap(),
-                DomainOf::<Bls12_381>::gnark(1 << log).unwrap(),
+                Domain::<Bls12_381>::new(1 << log).unwrap(),
+                Domain::<Bls12_381>::gnark(1 << log).unwrap(),
             ] {
                 let n = d.size();
                 let shift = d.proving_coset_shift().unwrap();
@@ -759,7 +759,7 @@ mod tests {
     fn tables_follow_the_leaf() {
         for log in 0..=20u32 {
             let n = 1usize << log;
-            let d = DomainOf::<Bls12_381>::new(n).unwrap();
+            let d = Domain::<Bls12_381>::new(n).unwrap();
             let tw = Twiddles::new(n, d.group_gen(), true);
             let leaf = leaf_len(n);
             assert_eq!(tw.leaf, leaf);
@@ -790,8 +790,8 @@ mod tests {
     fn coset_ntt_matches_the_reference() {
         for log in 0..=20u32 {
             for d in [
-                DomainOf::<Bls12_381>::new(1 << log).unwrap(),
-                DomainOf::<Bls12_381>::gnark(1 << log).unwrap(),
+                Domain::<Bls12_381>::new(1 << log).unwrap(),
+                Domain::<Bls12_381>::gnark(1 << log).unwrap(),
             ] {
                 let n = d.size();
                 let shift = d.proving_coset_shift().unwrap();
@@ -826,8 +826,8 @@ mod tests {
     fn coset_to_coefficients_inverts_a_coset_evaluation() {
         for log in [0u32, 1, 2, 3, 5, 8, 15, 17] {
             for d in [
-                DomainOf::<Bls12_381>::new(1 << log).unwrap(),
-                DomainOf::<Bls12_381>::gnark(1 << log).unwrap(),
+                Domain::<Bls12_381>::new(1 << log).unwrap(),
+                Domain::<Bls12_381>::gnark(1 << log).unwrap(),
             ] {
                 let shift = d.proving_coset_shift().unwrap();
                 let factor = Fr::from(77u64);
@@ -861,8 +861,8 @@ mod tests {
     fn vector_transforms_match_scalar() {
         for log in 0..=20u32 {
             for (which, d) in [
-                DomainOf::<Bls12_381>::new(1 << log).unwrap(),
-                DomainOf::<Bls12_381>::gnark(1 << log).unwrap(),
+                Domain::<Bls12_381>::new(1 << log).unwrap(),
+                Domain::<Bls12_381>::gnark(1 << log).unwrap(),
             ]
             .into_iter()
             .enumerate()

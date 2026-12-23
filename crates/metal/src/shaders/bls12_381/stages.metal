@@ -7,7 +7,7 @@
 // passes per dispatch in threadgroup memory; stage 4 fused into the last store), written
 // again over this curve's field rather than shared: BLS Fr has its own modulus and one
 // spare bit to BN254's two, and BN254's kernels stay as they are. The roots and the
-// coset shift are snarkjs' (`DomainOf<Bls12_381>`, 5^t, not ark's 7^t); they come in as
+// coset shift are snarkjs' (`Domain<Bls12_381>`, 5^t, not ark's 7^t); they come in as
 // tables, so nothing here knows which.
 
 #ifndef G16_BLS_STAGES_METAL

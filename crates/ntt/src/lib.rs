@@ -1361,7 +1361,7 @@ mod tests {
     // Neither is re-exported through the names the library half of this file uses:
     // `ZERO` lives on AdditiveGroup and `GENERATOR` on FftField.
     use ark_ff::AdditiveGroup;
-    use snarkrs_field::FftField;
+    use snarkrs_field::{Bn254, FftField};
 
     /// Deterministic pseudo-random field elements. A xorshift keeps the tests
     /// reproducible without pulling in an RNG crate just for this.
@@ -1378,7 +1378,7 @@ mod tests {
     }
 
     fn domain(n: usize) -> Domain {
-        Domain::new(n).unwrap()
+        Domain::<Bn254>::new(n).unwrap()
     }
 
     /// O(n^2) reference: `X[k] = sum_j x[j] * root^(j*k)`.

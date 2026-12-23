@@ -1,7 +1,7 @@
 //! Stages 0 to 4 over BLS12-381 Fr: the CSR gather, the three coset transforms and H.
 //!
 //! A gnark key (`HBasis::GnarkBitReversed`) has no matrices: stage 0 is the caller's A.w
-//! and B.w rows (`bls_rows_abc`), the domain is gnark-crypto's (`DomainOf::gnark`, ark's
+//! and B.w rows (`bls_rows_abc`), the domain is gnark-crypto's (`Domain::gnark`, ark's
 //! `7^t` roots) and H goes on from its odd coset to its coefficients times `1/t = -1/2`,
 //! bit-reversed, the order `pk.G1.Z` is laid out in: the DIF inverse alone, whose output is
 //! bit-reversed already, with `-1/2 * shift^-bitrev(p) / n` as its scale table. That is
@@ -10,7 +10,7 @@
 //! The launch shape is the BLS Metal backend's (one gather, then per domain vector a DIF
 //! inverse, the coset scale and a DIT forward, batched up to 2^10 elements a block in
 //! shared memory), over the kernels in `kernels/bls12_381/stages.cu`. The tables are
-//! `DomainOf<Bls12_381>`'s: snarkjs' `5^t` roots and its coset shift, which differ from
+//! `Domain<Bls12_381>`'s: snarkjs' `5^t` roots and its coset shift, which differ from
 //! ark's on this curve, so a transform built from `Fr::TWO_ADIC_ROOT_OF_UNITY` would pair
 //! evaluations with the wrong bases. H leaves in standard form, written by the last store
 //! straight into the buffer the H MSM reads its scalars from.
@@ -21,7 +21,7 @@ use cudarc::driver::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PushKernelArg,
 };
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
-use snarkrs_field::DomainOf;
+use snarkrs_field::Domain;
 use snarkrs_formats::{HBasis, ProvingKeyOf};
 use snarkrs_gpu_layout::bls12_381::PackedFr;
 use snarkrs_groth16::ProveError;
@@ -150,7 +150,7 @@ pub(crate) fn wipe<'a>(
 /// tables of the transforms; for a gnark key no matrices and a fourth table, the one that
 /// takes H to its coefficients.
 pub struct StagesResident {
-    domain: DomainOf<Bls12_381>,
+    domain: Domain<Bls12_381>,
     n_vars: usize,
     /// A gnark key's: H leaves as `-1/2` times its bit-reversed coefficients.
     gnark: bool,
@@ -175,9 +175,9 @@ impl StagesResident {
     ) -> Result<Self, ProveError> {
         let gnark = pk.h_basis == HBasis::GnarkBitReversed;
         let domain = if gnark {
-            DomainOf::<Bls12_381>::gnark(pk.domain_size)
+            Domain::<Bls12_381>::gnark(pk.domain_size)
         } else {
-            DomainOf::<Bls12_381>::new(pk.domain_size)
+            Domain::<Bls12_381>::new(pk.domain_size)
         }
         .map_err(|e| bad(e.to_string()))?;
         if domain.size() != pk.domain_size {
@@ -441,7 +441,7 @@ fn schedule(batches: &[Batch], gnark: bool) -> Vec<Step> {
 
 /// `-1/2 * size_inv * shift^-bitrev(p)` for every position `p`: what takes the DIF inverse
 /// of H on the odd coset to `1/t` times H's coefficients, `t = x^n - 1` being `-2` there.
-fn coefficients_table(domain: &DomainOf<Bls12_381>, shift: Fr) -> Vec<Fr> {
+fn coefficients_table(domain: &Domain<Bls12_381>, shift: Fr) -> Vec<Fr> {
     use snarkrs_field::Field;
     let two = Fr::from(2u64);
     let half = two.inverse().expect("2 is a unit mod r");
@@ -455,7 +455,7 @@ fn coefficients_table(domain: &DomainOf<Bls12_381>, shift: Fr) -> Vec<Fr> {
 /// `size_inv * shift^bitrev(p)` for every position `p`: the inverse's `1/n` and the coset
 /// shift in one product, at the bit-reversed position the DIF inverse leaves coefficient
 /// `bitrev(p)` in.
-fn coset_scale_table(domain: &DomainOf<Bls12_381>, shift: Fr) -> Vec<Fr> {
+fn coset_scale_table(domain: &Domain<Bls12_381>, shift: Fr) -> Vec<Fr> {
     use rayon::prelude::*;
     let n = domain.size();
     let size_inv = domain.size_inv();
@@ -566,9 +566,9 @@ mod tests {
                 for max_fused in [10, 3] {
                     let n = 1usize << log_n;
                     let domain = if gnark {
-                        DomainOf::<Bls12_381>::gnark(n)
+                        Domain::<Bls12_381>::gnark(n)
                     } else {
-                        DomainOf::<Bls12_381>::new(n)
+                        Domain::<Bls12_381>::new(n)
                     }
                     .unwrap();
                     let shift = domain.proving_coset_shift().unwrap();

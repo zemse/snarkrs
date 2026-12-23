@@ -736,7 +736,7 @@ mod tests {
             return;
         }
         let n = 1 << 16;
-        let domain = snarkrs_field::Domain::new(n).unwrap();
+        let domain = snarkrs_field::Domain::<snarkrs_field::Bn254>::new(n).unwrap();
         let shift = domain.proving_coset_shift().unwrap();
         let ntt = crate::CpuNtt::new();
         assert!(ntt.uses_ifma());

@@ -48,7 +48,7 @@ use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
     MTLComputePipelineState, MTLDevice,
 };
-use snarkrs_field::{Domain, Fr};
+use snarkrs_field::{Bn254, Domain, Fr};
 use snarkrs_formats::{Coefficients, Matrix, ProvingKey};
 use snarkrs_groth16::{HPoly, ProveError, StageTimings};
 
@@ -561,7 +561,7 @@ fn intern(value: [&[PackedFr]; 2]) -> ([Vec<u32>; 2], Vec<PackedFr>) {
 }
 
 fn domain_of(domain_size: usize) -> Result<Domain, ProveError> {
-    let domain = Domain::new(domain_size).map_err(|e| bad(e.to_string()))?;
+    let domain = Domain::<Bn254>::new(domain_size).map_err(|e| bad(e.to_string()))?;
     if domain.size() != domain_size {
         return Err(bad(format!(
             "domain size {domain_size} is not a power of two"
@@ -1261,7 +1261,7 @@ mod tests {
     #[test]
     fn the_chunked_coset_table_is_the_serial_chain() {
         for log_n in [0u32, 14, 18] {
-            let shift = Domain::new(1 << log_n)
+            let shift = Domain::<Bn254>::new(1 << log_n)
                 .unwrap()
                 .proving_coset_shift()
                 .unwrap();
@@ -1337,7 +1337,7 @@ mod tests {
             let mut res = st.prepare(&pk).unwrap();
             // Only the scratch allocator is exercised; no kernel reads these resized
             // descriptors or the tiny key's unchanged coefficient tables.
-            res.domain = Domain::new(n).unwrap();
+            res.domain = Domain::<Bn254>::new(n).unwrap();
             res.n_vars = n / 2;
             let scalar_bytes = core::mem::size_of::<PackedFr>();
             let vector_bytes = (N_DOMAIN_VECTORS * n * scalar_bytes)
@@ -1476,7 +1476,7 @@ mod tests {
                 })
                 .collect()
         });
-        let domain = Domain::new(n).unwrap();
+        let domain = Domain::<Bn254>::new(n).unwrap();
         let res = HResident {
             n_vars: n,
             batches: split_passes(domain.log_size(), st.max_fused),

@@ -16,7 +16,7 @@ use ark_ec::CurveGroup;
 use ark_ff::Zero;
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::Bls12_381;
-use snarkrs_field::{Bn254, Curve, DomainOf};
+use snarkrs_field::{Bn254, Curve, Domain};
 pub use snarkrs_msm::accel::{G1, G2};
 use snarkrs_msm::bls12_381::{batch, BlsGroupFft, BlsMsmBackend};
 use snarkrs_msm::{glv, AccelError, GroupFft, KeyScale, MsmBackend, SeamCurve, SeamGroup};
@@ -80,12 +80,12 @@ pub trait CeremonyCurve: Curve + SeamCurve + Sized {
     fn msm_name(msm: &Self::Msm<'_>) -> &'static str;
     fn new_ntt() -> Self::Ntt;
     /// In-place forward NTT over snarkjs' roots, natural order in and out.
-    fn ntt_forward(ntt: &Self::Ntt, domain: &DomainOf<Self>, a: &mut [Self::ScalarField]);
+    fn ntt_forward(ntt: &Self::Ntt, domain: &Domain<Self>, a: &mut [Self::ScalarField]);
 
     /// [`Self::ntt_forward`] on a vector it may consume, for a transform that is not in place.
     fn ntt_forward_vec(
         ntt: &Self::Ntt,
-        domain: &DomainOf<Self>,
+        domain: &Domain<Self>,
         mut a: Vec<Self::ScalarField>,
     ) -> Vec<Self::ScalarField> {
         Self::ntt_forward(ntt, domain, &mut a);
@@ -95,7 +95,7 @@ pub trait CeremonyCurve: Curve + SeamCurve + Sized {
     /// The evaluations on `domain` of `sum_i first a[i] (inc x)^i`, natural order: the
     /// coset shift and forward NTT of `zkey verify`'s H check.
     fn coset_ntt(
-        domain: &DomainOf<Self>,
+        domain: &Domain<Self>,
         first: Self::ScalarField,
         inc: Self::ScalarField,
         mut a: Vec<Self::ScalarField>,
@@ -301,11 +301,7 @@ impl CeremonyCurve for Bn254 {
     }
 
     #[inline]
-    fn ntt_forward(
-        ntt: &snarkrs_ntt::CpuNtt,
-        domain: &DomainOf<Bn254>,
-        a: &mut [snarkrs_field::Fr],
-    ) {
+    fn ntt_forward(ntt: &snarkrs_ntt::CpuNtt, domain: &Domain<Bn254>, a: &mut [snarkrs_field::Fr]) {
         ntt.ntt(domain, a, snarkrs_ntt::Direction::Forward);
     }
 
@@ -510,14 +506,14 @@ impl CeremonyCurve for Bls12_381 {
 
     /// `snarkrs_ntt`'s transform gathers into a second vector, so this copies; the in-RAM
     /// callers hand their vector to [`Self::ntt_forward_vec`] instead.
-    fn ntt_forward(_: &(), domain: &DomainOf<Bls12_381>, a: &mut [Self::ScalarField]) {
+    fn ntt_forward(_: &(), domain: &Domain<Bls12_381>, a: &mut [Self::ScalarField]) {
         let out = Self::ntt_forward_vec(&(), domain, a.to_vec());
         a.copy_from_slice(&out);
     }
 
     fn ntt_forward_vec(
         _: &(),
-        domain: &DomainOf<Bls12_381>,
+        domain: &Domain<Bls12_381>,
         a: Vec<Self::ScalarField>,
     ) -> Vec<Self::ScalarField> {
         use ark_ff::One;
@@ -526,7 +522,7 @@ impl CeremonyCurve for Bls12_381 {
     }
 
     fn coset_ntt(
-        domain: &DomainOf<Bls12_381>,
+        domain: &Domain<Bls12_381>,
         first: Self::ScalarField,
         inc: Self::ScalarField,
         a: Vec<Self::ScalarField>,
@@ -872,7 +868,7 @@ mod tests {
     fn bls_ntt_forward_matches_the_reference() {
         for bits in (0..=12).chain([16]) {
             let n = 1usize << bits;
-            let domain = DomainOf::<Bls12_381>::new(n).unwrap();
+            let domain = Domain::<Bls12_381>::new(n).unwrap();
             let a: Vec<Fr> = (0..n as u64)
                 .map(|i| Fr::from(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555))
                 .collect();
