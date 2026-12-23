@@ -26,6 +26,7 @@ use wasm_bindgen::prelude::*;
 use web_time::Instant;
 
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
+use snarkrs_field::wipe::Wiped;
 use snarkrs_formats::wtns::WitnessOf;
 use snarkrs_formats::ProvingKeyOf;
 use snarkrs_groth16::{json, ProveError, StageTimings};
@@ -205,7 +206,7 @@ pub fn bls_zkey_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
 pub fn bls_wtns_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
     let w = WitnessOf::<Bls12_381>::from_bytes(take(ptr, len)?).map_err(js)?;
     with_state(|s| {
-        s.witness = Some(Rc::new(zeroize::Zeroizing::new(w.0)));
+        s.witness = Some(Rc::new(w.0));
         Ok(())
     })
 }
@@ -304,7 +305,7 @@ impl Drop for Busy {
     }
 }
 
-type SharedWitness = Rc<zeroize::Zeroizing<Vec<Fr>>>;
+type SharedWitness = Rc<Wiped<Fr>>;
 
 fn claim() -> Result<(Rc<BlsWgpuCircuit>, SharedWitness, Busy), JsError> {
     with_state(|s| {

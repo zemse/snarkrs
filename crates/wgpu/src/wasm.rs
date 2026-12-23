@@ -50,6 +50,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use snarkrs_field::wipe::Wiped;
 use snarkrs_field::Fr;
 use snarkrs_formats::{wtns::Witness, ProvingKey, VerifyingKey};
 use snarkrs_groth16::cpu::CpuCircuit;
@@ -93,7 +94,7 @@ struct State {
     cpu: Option<Rc<CpuCircuit>>,
     /// Zeroed when the last handle goes, so an unloaded or replaced witness does not stay in
     /// the tab's heap for whatever allocates there next.
-    witness: Option<Rc<zeroize::Zeroizing<Vec<Fr>>>>,
+    witness: Option<Rc<Wiped<Fr>>>,
     /// Set for the duration of a proof. See the module docs: the alternative is a deadlock.
     busy: bool,
 }
@@ -317,7 +318,7 @@ pub fn wtns_take(ptr: *mut u8, len: usize) -> Result<(), JsError> {
     let bytes = take(ptr, len)?;
     let w = Witness::from_bytes(bytes).map_err(js)?;
     with_state(|s| {
-        s.witness = Some(Rc::new(zeroize::Zeroizing::new(w.0)));
+        s.witness = Some(Rc::new(w.0));
         s.wtns_raw = None;
         Ok(())
     })
@@ -732,7 +733,7 @@ fn trace_json(trace: snarkrs_groth16::trace::Trace, started: Instant, extra: &st
 /// name, because "a proof is already running" with no name is the least useful thing a
 /// worker with five entry points can say.
 #[allow(clippy::type_complexity)]
-fn claim(what: &str) -> Result<(Rc<WgpuCircuit>, Rc<zeroize::Zeroizing<Vec<Fr>>>), JsError> {
+fn claim(what: &str) -> Result<(Rc<WgpuCircuit>, Rc<Wiped<Fr>>), JsError> {
     with_state(|s| {
         if s.busy {
             // Not a queue. See the module docs: `exclusive()` is a std Mutex and on one
@@ -939,7 +940,7 @@ fn result_json(
 /// consuming: the retained copy has to survive for the next rep. The clone is timed on its own
 /// and reported as `zkey_copy_us` / `wtns_copy_us`, because it is a cost of this API rather
 /// than a cost of proving. See [`zkey_retain`].
-fn reparse() -> Result<(ProvingKey, zeroize::Zeroizing<Vec<Fr>>, String), JsError> {
+fn reparse() -> Result<(ProvingKey, Wiped<Fr>, String), JsError> {
     let (zbytes, wbytes, copy_us) = with_state(|s| {
         let t0 = Instant::now();
         let z = s
@@ -964,11 +965,9 @@ fn reparse() -> Result<(ProvingKey, zeroize::Zeroizing<Vec<Fr>>, String), JsErro
     // Out of the `Zeroizing` and into the parser, which scrubs the buffer once it has
     // decoded it.
     let mut wbytes = wbytes;
-    let witness = zeroize::Zeroizing::new(
-        Witness::from_bytes(std::mem::take(&mut *wbytes))
-            .map_err(js)?
-            .0,
-    );
+    let witness = Witness::from_bytes(std::mem::take(&mut *wbytes))
+        .map_err(js)?
+        .0;
     let wtns_parse_us = t0.elapsed().as_micros() as u64;
 
     Ok((
