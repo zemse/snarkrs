@@ -161,7 +161,8 @@ impl CudaMsmBackend {
     }
 
     /// The longest run of one device call, at least `MIN_RUN`. Only the tests move it.
-    pub fn with_max_run(mut self, n: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_max_run(mut self, n: usize) -> Self {
         self.max_run = n.max(MIN_RUN);
         self
     }

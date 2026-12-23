@@ -358,16 +358,6 @@ pub(crate) fn alloc(stream: &Arc<CudaStream>, words: usize) -> Result<CudaSlice<
     unsafe { stream.alloc::<u32>(words.max(1)) }.map_err(|e| drv("allocate device scratch", e))
 }
 
-/// `words` device words, zeroed.
-pub(crate) fn alloc_zeros(
-    stream: &Arc<CudaStream>,
-    words: usize,
-) -> Result<CudaSlice<u32>, ProveError> {
-    stream
-        .alloc_zeros::<u32>(words.max(1))
-        .map_err(|e| drv("allocate device scratch", e))
-}
-
 // ---------------------------------------------------------------------------
 // Scratch
 // ---------------------------------------------------------------------------

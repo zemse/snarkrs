@@ -95,7 +95,7 @@ use crate::context::{
     bad, drv, elapsed_us, memory_trace_enabled, plan_lock, pool_bytes, trace_memory, upload_words,
 };
 use crate::stages::{HHandle, Staging, TAG};
-use crate::{as_words, from_words, kernels, Cuda};
+use crate::{as_words, env_parse, from_words, kernels, Cuda};
 
 // ---------------------------------------------------------------------------
 // Window sizing
@@ -139,7 +139,7 @@ const WIDE_MERGE_BLOCKS: usize = 640;
 /// begin with. That argument is about the algorithm rather than about Apple silicon, which
 /// is why the constant carries over unchanged. Sweep it with `G16_CUDA_MSM_L`. A
 /// variable-work plan takes it as the longest slice of a G1 pass and cuts the pass to
-/// the card from there; see [`variable_slice_len`].
+/// the card from there; see `variable_slice_len`.
 const SLICE_LEN: usize = 64;
 
 /// The MSM policy, as the CUDA MSM plans it.
@@ -179,25 +179,23 @@ const DUMMY_ROWS: usize = 64;
 ///   262144   4.67 / 14.6   3.17 / 11.5   2.60 / 8.88   2.76 / 9.05
 /// ```
 ///
-/// (64 at slice 64 throughout, the others at [`slice_len_for`]'s.) 8 is the fastest at
+/// (64 at slice 64 throughout, the others at `slice_len_for`'s.) 8 is the fastest at
 /// every length, as on the Metal twin (`FOLD_LEN` in crates/metal/src/msm/window.rs).
 /// Override with `G16_CUDA_MSM_FOLD` (at least 3, so every level shrinks the slot count).
 const FOLD_LEN: usize = 8;
 const _: () = assert!(DUMMY_ROWS.is_power_of_two() && FOLD_LEN > 2);
 
 fn fold_len() -> usize {
-    std::env::var("G16_CUDA_MSM_FOLD")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+    env_parse::<usize>("G16_CUDA_MSM_FOLD")
         .filter(|v| *v > 2)
         .unwrap_or(FOLD_LEN)
 }
 
 /// Threads a constant-work accumulation is given before its slices stop shortening;
-/// see [`slice_len_for`]. Override with `G16_CUDA_MSM_SEG_THREADS`.
+/// see `slice_len_for`. Override with `G16_CUDA_MSM_SEG_THREADS`.
 const SEG_TARGET_THREADS: usize = 4096;
 
-/// The shortest slice [`slice_len_for`] halves to. Override with `G16_CUDA_MSM_SEG_MIN`.
+/// The shortest slice `slice_len_for` halves to. Override with `G16_CUDA_MSM_SEG_MIN`.
 const SEG_MIN_LEN: usize = 8;
 
 /// Slice length a plan of `n` scalars at width `c` runs at, `n` being the general
@@ -220,13 +218,13 @@ const SEG_MIN_LEN: usize = 8;
 /// and moves the cost into the fold (1.85 / 7.12); a floor of 2 does the same at n = 8
 /// (0.32 / 1.18). From 2^16 up the plan keeps slice 64.
 ///
-/// Variable work is [`variable_slice_len`].
-#[cfg_attr(not(test), allow(dead_code))]
+/// Variable work is `variable_slice_len`.
+#[cfg(test)]
 fn slice_len_for(n: usize, c: u32, mix: Mix, work: Work) -> usize {
     slice_len_on(T4_SMS, n, c, mix, work)
 }
 
-/// [`slice_len_for`] on a card of `sms` SMs.
+/// `slice_len_for` on a card of `sms` SMs.
 fn slice_len_on(sms: usize, n: usize, c: u32, mix: Mix, work: Work) -> usize {
     if let Some(l) = forced_slice_len() {
         return l;
@@ -235,9 +233,7 @@ fn slice_len_on(sms: usize, n: usize, c: u32, mix: Mix, work: Work) -> usize {
         return variable_slice_on(sms, n, c, mix);
     }
     let num = |name: &str, default: usize| {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+        env_parse::<usize>(name)
             .filter(|v| *v > 0)
             .unwrap_or(default)
     };
@@ -261,17 +257,17 @@ pub(crate) const T4_SMS: usize = 40;
 /// Threads of `msm_segmented_g1` a T4 runs side by side before a pass costs more a
 /// step: two blocks of [`POINT_BLOCK`] on each of its 40 SMs. Half of it is the grain,
 /// one block an SM.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 const FILL_THREADS: usize = 2 * FILL_GRAIN;
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 const FILL_GRAIN: usize = T4_SMS * POINT_BLOCK as usize;
 
 /// The same of `msm_segmented_g2`, which the kernel bounds to three blocks an SM
 /// (`SEG_SM_BLOCKS`): what a plan with a G2 job fills.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 const G2_FILL_THREADS: usize = 3 * FILL_GRAIN;
 
-/// [`FILL_GRAIN`] on a card of `sms` SMs.
+/// `FILL_GRAIN` on a card of `sms` SMs.
 fn fill_grain(sms: usize) -> usize {
     sms * POINT_BLOCK as usize
 }
@@ -340,12 +336,12 @@ fn fill_slice_len(general: usize, c: u32, max: usize, fill: usize) -> usize {
 ///
 /// Each slice owns two spill slots, and a pass is at most its fills of threads, so a
 /// plan's spill is bounded by the card and not by a short slice.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn variable_slice_len(general: usize, c: u32, mix: Mix) -> usize {
     variable_slice_on(T4_SMS, general, c, mix)
 }
 
-/// [`variable_slice_len`] on a card of `sms` SMs.
+/// `variable_slice_len` on a card of `sms` SMs.
 fn variable_slice_on(sms: usize, general: usize, c: u32, mix: Mix) -> usize {
     // A width no plan can take is the geometry's to refuse.
     if !(2..=MAX_WINDOW).contains(&c) {
@@ -426,7 +422,7 @@ struct Geometry {
     /// Entries at or above which a bucket merges in `msm_merge_wide_*` instead of
     /// `msm_merge_*`, 0 when no bucket can; see [`merge_wide_min_for`].
     merge_wide_min: usize,
-    /// Blocks per window in the reduce; see [`reduce_groups_for`].
+    /// Blocks per window in the reduce; see `reduce_groups_for`.
     reduce_groups: usize,
     /// Blocks of the ones scan, 0 under constant work; see [`ones_groups_for`].
     ones_groups: usize,
@@ -437,7 +433,7 @@ struct Geometry {
 
 impl Geometry {
     /// [`Self::with_shapes`] at the shipped shapes.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn new(
         n: usize,
         scalar_off: usize,
@@ -590,10 +586,7 @@ struct FoldParams {
 unsafe impl DeviceRepr for FoldParams {}
 
 fn forced_slice_len() -> Option<usize> {
-    std::env::var("G16_CUDA_MSM_L")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| *v > 0)
+    env_parse::<usize>("G16_CUDA_MSM_L").filter(|v| *v > 0)
 }
 
 /// `G16_CUDA_MSM_POISON=1` fills every MSM scratch buffer with [`POISON`] bytes before
@@ -645,7 +638,7 @@ struct JobCost {
     /// One entry of the segmented accumulation at full occupancy.
     entry_us: f64,
     /// One step of the segmented accumulation with this many blocks on an SM; see
-    /// [`variable_slice_len`].
+    /// `variable_slice_len`.
     step_us: fn(usize) -> f64,
     /// One bucket row's share of the clear and the merge.
     row_us: f64,
@@ -799,7 +792,7 @@ pub fn window_size(m: usize) -> u32 {
 /// windows of `B = 2^(c-1)` buckets:
 ///
 /// * the accumulation, its slice's steps at what a step costs with the pass's blocks
-///   an SM ([`variable_slice_len`], which picks the slice by this same price), and for
+///   an SM (`variable_slice_len`, which picks the slice by this same price), and for
 ///   a G1 job no less than `entry_us * W * m`;
 /// * the merge's chain, the walk of its fattest bucket: two operations a slice below
 ///   [`MERGE_WIDE_MIN_SPAN`] slices and one block's strided pass above it. The fattest
@@ -870,10 +863,8 @@ pub(crate) fn window_size_for(m: usize, mix: Mix) -> u32 {
 
 /// [`window_size_for`] on a card of `sms` SMs.
 fn window_size_on(sms: usize, m: usize, mix: Mix) -> u32 {
-    if let Ok(v) = std::env::var("G16_CUDA_MSM_C") {
-        if let Ok(c) = v.parse::<u32>() {
-            return c.clamp(2, MAX_WINDOW);
-        }
+    if let Some(c) = env_parse::<u32>("G16_CUDA_MSM_C") {
+        return c.clamp(2, MAX_WINDOW);
     }
     let mut best = (3, plan_cost_us(sms, 3, m, mix));
     for c in 4..=MODEL_MAX_WINDOW {
@@ -921,15 +912,10 @@ const CONSTANT_WINDOW_OFFSET: u32 = 4;
 /// every plan before the key's live index read 91.8 ms at c = 10 on sha256 against
 /// 108.6 at its pick of 8, and 1168 on anon-aadhaar at 15 against 1294 at 13.
 fn constant_window_size(n: usize) -> u32 {
-    if let Ok(v) = std::env::var("G16_CUDA_MSM_C") {
-        if let Ok(c) = v.parse::<u32>() {
-            return c.clamp(2, MAX_WINDOW);
-        }
+    if let Some(c) = env_parse::<u32>("G16_CUDA_MSM_C") {
+        return c.clamp(2, MAX_WINDOW);
     }
-    let offset = std::env::var("G16_CUDA_MSM_CW")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(CONSTANT_WINDOW_OFFSET);
+    let offset = env_parse::<u32>("G16_CUDA_MSM_CW").unwrap_or(CONSTANT_WINDOW_OFFSET);
     let log = usize::BITS - 1 - n.max(1).leading_zeros();
     log.saturating_sub(offset).clamp(3, MAX_WINDOW)
 }
@@ -948,9 +934,7 @@ fn constant_window_size(n: usize) -> u32 {
 /// flat at both. 32 is the one no circuit reads slower at. The host adds the at most 256
 /// partials, a few hundred additions.
 fn ones_groups_for(n: usize) -> usize {
-    let spt = std::env::var("G16_CUDA_MSM_ONES_SPT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+    let spt = env_parse::<usize>("G16_CUDA_MSM_ONES_SPT")
         .filter(|v| *v > 0)
         .unwrap_or(ONES_SPT);
     n.div_ceil(REDUCE_TG as usize * spt).clamp(1, 256)
@@ -974,12 +958,12 @@ const ONES_SPT: usize = 32;
 /// partials in 1.4, 2.9 and 5.0. Override with `G16_CUDA_MSM_RG` to sweep it.
 const REDUCE_TARGET_THREADS: usize = 8192;
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn reduce_groups_for(n_windows: usize, n_buckets: usize) -> usize {
     reduce_groups_on(T4_SMS, n_windows, n_buckets)
 }
 
-/// [`reduce_groups_for`] on a card of `sms` SMs, the thread target scaled to it.
+/// `reduce_groups_for` on a card of `sms` SMs, the thread target scaled to it.
 fn reduce_groups_on(sms: usize, n_windows: usize, n_buckets: usize) -> usize {
     let mut g = 1;
     while n_buckets / (2 * g) >= 2 * REDUCE_TG as usize
@@ -1290,7 +1274,7 @@ fn merge_wide_min_for(general: usize, slice_len: usize, wide_span: usize) -> usi
 struct Shapes {
     /// [`merge_wide_min_for`]'s span; 0 disables the wide merge.
     wide_span: usize,
-    /// `Some` forces every plan's `reduce_groups`; `None` leaves it to [`reduce_groups_for`].
+    /// `Some` forces every plan's `reduce_groups`; `None` leaves it to `reduce_groups_for`.
     reduce_groups: Option<usize>,
     /// Bucket rows one scatter launch may cover; see [`scatter_rows_for`].
     scatter_rows: usize,
@@ -1315,11 +1299,7 @@ impl Shapes {
     /// falling back to the shipped shape; the scatter split's shipped shape follows the
     /// device's L2 size, the fills its `sms`.
     fn from_env(l2_bytes: usize, sms: usize) -> Self {
-        let num = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-        };
+        let num = env_parse::<usize>;
         Self {
             wide_span: num("G16_CUDA_MSM_WIDE").unwrap_or(MERGE_WIDE_MIN_SPAN),
             reduce_groups: num("G16_CUDA_MSM_RG").filter(|g| *g > 0),
@@ -2251,7 +2231,8 @@ impl CudaMsm {
     /// Move every bucket's merge to `msm_merge_wide_*` once an ordinary bucket's expected
     /// slice span reaches `span`: the per-object form of `G16_CUDA_MSM_WIDE`, for the same
     /// reason as [`Self::with_window`]. 0 keeps every row on `msm_merge_*`.
-    pub fn with_merge_wide_span(mut self, span: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_merge_wide_span(mut self, span: usize) -> Self {
         self.shapes.wide_span = span;
         self
     }

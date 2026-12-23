@@ -110,13 +110,6 @@ impl CudaBackend {
         Self::open(env_ordinal()?, Work::Constant)
     }
 
-    /// Select constant work for circuits prepared after this call. The first such
-    /// [`Self::prepare`] compiles the constant-work MSM unit, which [`Self::new`] does not.
-    pub fn with_constant_work(mut self) -> Self {
-        self.work = Work::Constant;
-        self
-    }
-
     /// Cap the device memory a circuit prepared after this call may plan against, below
     /// what the driver reports free: its resident key and one proof's stage scratch at
     /// prepare, a further proof's scratch, and each MSM batch (see

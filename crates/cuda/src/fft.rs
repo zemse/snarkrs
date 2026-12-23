@@ -80,7 +80,8 @@ use crate::{as_words, from_words, kernels, Cuda};
 /// prepare (`crates/metal/src/fft.rs`, `FFT_WINDOW_G1`), carried over rather than re-swept:
 /// there is no NVIDIA sweep yet. The sweep exists as `VARIANTS` behind
 /// `G16_CUDA_FFT_VARIANTS=1`, one compile for the whole set; this constant names the
-/// default until that sweep says otherwise.
+/// default until that sweep says otherwise, and a test holds `VARIANTS[0]` to it.
+#[cfg(test)]
 const FFT_WINDOW: u32 = 5;
 
 /// Blocks shorter than this go back to the CPU.
@@ -382,10 +383,6 @@ impl FftGroup for FftG2 {
 pub struct FftKernels {
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
-    /// Kept alive explicitly. `CudaFunction` holds an `Arc<CudaModule>` internally, so
-    /// this field documents the ownership rather than being what keeps the module loaded.
-    #[allow(dead_code)]
-    module: Arc<CudaModule>,
     variants: Vec<Variant>,
     /// Whether the gated rows were loaded, so a refused name can say why.
     gated: bool,
@@ -453,7 +450,6 @@ impl FftKernels {
         let k = Self {
             ctx: cuda.context().clone(),
             stream: cuda.stream().clone(),
-            module,
             variants,
             gated,
             active: 0,
@@ -523,12 +519,6 @@ impl FftKernels {
     /// Shortest block this instance will run on the device. See `MIN_BLOCK`.
     pub fn min_block(&self) -> usize {
         self.min_block
-    }
-
-    /// The ladder window, the same for both groups and for every instance. See
-    /// `FFT_WINDOW`.
-    pub fn window(&self) -> u32 {
-        FFT_WINDOW
     }
 
     /// Moves the crossover. A test passes 1 so that a power-10 file, whose largest block

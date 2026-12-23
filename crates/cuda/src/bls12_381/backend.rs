@@ -57,9 +57,9 @@ use snarkrs_msm::bls12_381::{msm_affine, msm_view, msm_view_with, G2Bases, Work}
 use super::ceremony::secret::SecretFns;
 use super::ceremony::FftFns;
 use super::msm::{
-    alloc, alloc_zeros, combine, combine_ones, launch_ones, launch_plan, launch_presum,
-    ones_groups, projective, projective_g2, read_partials, read_points, upload_g1, upload_g2,
-    AccSet, Bases, Group, Groups, MsmFns, MsmTuning, Plan, PlanScratch, Points,
+    alloc, combine, combine_ones, launch_ones, launch_plan, launch_presum, ones_groups, projective,
+    projective_g2, read_partials, read_points, upload_g1, upload_g2, AccSet, Bases, Group, Groups,
+    MsmFns, MsmTuning, Plan, PlanScratch, Points,
 };
 use super::stages::{upload, wipe, StageFns, StagesResident};
 use super::{bad, dptr, drv, with_retry, NAME};
@@ -1450,13 +1450,11 @@ impl PreparedCircuit<Bls12_381> for BlsCudaCircuit {
     }
 }
 
-#[allow(dead_code)]
-fn _assert_send_sync() {
+const _: fn() = || {
     fn f<T: Send + Sync>() {}
     f::<BlsCudaCircuit>();
     f::<HHandle>();
-    let _ = alloc_zeros;
-}
+};
 
 #[cfg(test)]
 mod g2_steering {

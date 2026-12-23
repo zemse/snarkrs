@@ -373,7 +373,7 @@ fn constant_work_proof_and_resident_h_match_cpu_and_variable() {
         let cpu = cpu.prepare(load()).unwrap();
         fixtures.push((name, dir, variable, cpu));
     }
-    let constant = variable.with_constant_work();
+    let constant = CudaBackend::constant_work().expect("NVIDIA proof gate requires CUDA");
     for (name, dir, variable, cpu) in fixtures {
         let circuit = constant
             .prepare(ProvingKey::load(&dir.join("circuit.zkey")).unwrap())
