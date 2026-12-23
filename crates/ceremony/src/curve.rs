@@ -109,49 +109,6 @@ pub trait CeremonyCurve: Curve + SeamCurve + Sized {
         a
     }
 
-    /// `P_i *= first * inc^i` in place: [`Group::apply_key`] on [`G1`].
-    #[inline]
-    fn apply_key_g1(
-        key: &dyn KeyScale<Self>,
-        points: &mut [Self::G1Affine],
-        first: Self::ScalarField,
-        inc: Self::ScalarField,
-    ) -> Result<(), AccelError> {
-        <G1 as Group<Self>>::apply_key(key, points, first, inc)
-    }
-    /// [`Self::apply_key_g1`] on G2.
-    #[inline]
-    fn apply_key_g2(
-        key: &dyn KeyScale<Self>,
-        points: &mut [Self::G2Affine],
-        first: Self::ScalarField,
-        inc: Self::ScalarField,
-    ) -> Result<(), AccelError> {
-        <G2 as Group<Self>>::apply_key(key, points, first, inc)
-    }
-    /// [`Self::apply_key_g1`] when `first` and `inc` are a contribution's private scalars
-    /// (`contribute`, never `beacon`, whose key anyone recomputes):
-    /// [`Group::apply_secret_key`] on [`G1`].
-    #[inline]
-    fn apply_secret_key_g1(
-        key: &dyn KeyScale<Self>,
-        points: &mut [Self::G1Affine],
-        first: Self::ScalarField,
-        inc: Self::ScalarField,
-    ) -> Result<(), AccelError> {
-        <G1 as Group<Self>>::apply_secret_key(key, points, first, inc)
-    }
-    /// [`Self::apply_secret_key_g1`] on G2.
-    #[inline]
-    fn apply_secret_key_g2(
-        key: &dyn KeyScale<Self>,
-        points: &mut [Self::G2Affine],
-        first: Self::ScalarField,
-        inc: Self::ScalarField,
-    ) -> Result<(), AccelError> {
-        <G2 as Group<Self>>::apply_secret_key(key, points, first, inc)
-    }
-
     fn msm_g1(
         msm: &Self::Msm<'_>,
         bases: &[Self::G1Affine],

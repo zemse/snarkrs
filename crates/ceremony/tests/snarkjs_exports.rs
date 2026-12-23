@@ -298,7 +298,7 @@ fn edit_witness(wtns: &[u8], k: usize, f: impl FnOnce(&mut [u8])) -> Vec<u8> {
 
 /// `v + r` in place, which fits in 256 bits for any `v < r` and is the same field element.
 fn add_modulus(v: &mut [u8]) {
-    let r = snarkrs_ceremony::r_le();
+    let r = snarkrs_field::CurveId::Bn254.r_le();
     let mut carry = 0u16;
     for (b, m) in v.iter_mut().zip(r) {
         let s = *b as u16 + m as u16 + carry;

@@ -308,7 +308,7 @@ fn coefficients_are_plain_little_endian() {
 
     let mut header = Vec::new();
     header.extend_from_slice(&32u32.to_le_bytes());
-    header.extend_from_slice(&snarkrs_ceremony::r_le());
+    header.extend_from_slice(&snarkrs_field::CurveId::Bn254.r_le());
     for v in [3u32, 1, 0, 1] {
         header.extend_from_slice(&v.to_le_bytes());
     }

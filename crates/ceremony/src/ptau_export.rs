@@ -52,7 +52,7 @@
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use snarkrs_field::{Bn254, FftField, PrimeField};
+use snarkrs_field::{FftField, PrimeField};
 use snarkrs_formats::binfile::r_inv_of;
 use snarkrs_formats::json_out::JsonWriter;
 
@@ -91,19 +91,14 @@ impl<C: CeremonyCurve> Pop1<C> {
     fn stringify(&mut self, buf: &[u8]) -> String {
         let n = buf.len().min(N8);
         self.0[..n].copy_from_slice(&buf[..n]);
-        fr_to_string_of::<C>(&self.0)
+        fr_to_string::<C>(&self.0)
     }
 }
 
 /// `Fr.toString` of 32 bytes as ffjavascript's wasm field does it: treat them as a
 /// Montgomery-form `Fr`, take them out of Montgomery (`value * R^-1 mod r`, fully reduced
 /// even for an input above `r`, because the input is below `r * R`), print in decimal.
-pub fn fr_to_string(b: &[u8; N8]) -> String {
-    fr_to_string_of::<Bn254>(b)
-}
-
-/// [`fr_to_string`] over `C`'s scalar field.
-pub fn fr_to_string_of<C: CeremonyCurve>(b: &[u8; N8]) -> String {
+pub fn fr_to_string<C: CeremonyCurve>(b: &[u8; N8]) -> String {
     (C::ScalarField::from_le_bytes_mod_order(b) * r_inv_of::<C>())
         .into_bigint()
         .to_string()
@@ -460,7 +455,7 @@ mod tests {
     fn fr_to_string_is_scalar_from_montgomery() {
         let x = crate::write::fq_lem(&snarkrs_field::Fq::from(1u64));
         assert_eq!(
-            fr_to_string(&x),
+            fr_to_string::<snarkrs_field::Bn254>(&x),
             "19251647757787308156787743079029887954678750029819827393622431040979082323348"
         );
     }

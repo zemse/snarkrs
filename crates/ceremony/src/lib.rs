@@ -69,12 +69,11 @@ pub mod wtns_check;
 pub mod zkey;
 
 use ark_ec::short_weierstrass::{Affine, SWCurveConfig};
-use snarkrs_field::{BigInteger, Bn254, CurveId, Fq, Fr, PrimeField};
+use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::binfile::{Cursor, G1_BYTES, G2_BYTES};
 use snarkrs_formats::ZkeyError;
 
 pub use accel::{CpuGroupFft, CpuKeyScale};
-pub use ark::ArkCeremony;
 pub use bls::BlsCeremony;
 pub use curve::{CeremonyCurve, Group, G1, G2};
 
@@ -104,8 +103,6 @@ pub enum CeremonyError {
     /// on another curve or none, a protocol other than groth16.
     #[error(transparent)]
     Zkey(#[from] snarkrs_formats::ZkeyError),
-    #[error("json: {0}")]
-    Json(#[from] serde_json::Error),
     /// A backend the caller selected could not do the work. Never a numeric failure: see
     /// [`snarkrs_msm::AccelError`].
     #[error(transparent)]
@@ -113,14 +110,6 @@ pub enum CeremonyError {
     /// `section: 0` means the value did not come from a numbered section.
     #[error("malformed section {section}: {reason}")]
     Malformed { section: u32, reason: String },
-    /// The section chain does not reach the end of the file, or a declared length runs
-    /// past it. Only [`ptau::Ptau::open_lenient`] produces this instead of failing.
-    #[error("truncated: section {section:?} declares {declared} bytes, {present} present")]
-    Truncated {
-        section: Option<u32>,
-        declared: u64,
-        present: u64,
-    },
     /// `zkey_new.js:61-64`. Not a warning: the Lagrange block the setup needs does not
     /// exist in a smaller ptau.
     #[error("circuit needs 2^{needed} powers of tau, this file has 2^{have}")]
@@ -465,18 +454,9 @@ pub(crate) fn check_g2<P: SWCurveConfig>(
 /// `u32 n8` then the modulus as a plain little-endian integer, the shape both the ptau
 /// header (`powersoftau_utils.js:35-39`) and the zkey header (`zkey_new.js:85-90`) use.
 /// Rejects anything that is not the expected prime, since the curve is identified only by
-/// this field: there is no curve-name anywhere in either format.
-pub fn check_modulus(cur: &mut Cursor, expected_le: &[u8]) -> Result<(), CeremonyError> {
-    let n8 = cur.u32()? as usize;
-    if n8 != expected_le.len() || cur.take(n8)? != expected_le {
-        return Err(ZkeyError::UnsupportedCurve.into());
-    }
-    Ok(())
-}
-
-/// [`check_modulus`] for a file that has to be on `C`, which names the curve it is on when
-/// that is the other one.
-pub fn check_modulus_of<C: CeremonyCurve>(
+/// this field: there is no curve-name anywhere in either format. A file on the other curve
+/// is named as such.
+pub fn check_modulus<C: CeremonyCurve>(
     cur: &mut Cursor,
     expected_le: &[u8],
 ) -> Result<(), CeremonyError> {
@@ -498,21 +478,6 @@ pub fn check_modulus_of<C: CeremonyCurve>(
     .into())
 }
 
-/// BN254's base field modulus, plain little-endian, as both headers store it.
-/// `C::ID.q_le()` on any curve.
-pub fn q_le() -> [u8; N8] {
-    let mut out = [0u8; N8];
-    out.copy_from_slice(&Fq::MODULUS.to_bytes_le());
-    out
-}
-
-/// BN254's scalar field modulus, plain little-endian.
-pub fn r_le() -> [u8; N8] {
-    let mut out = [0u8; N8];
-    out.copy_from_slice(&Fr::MODULUS.to_bytes_le());
-    out
-}
-
 /// `misc.js:53-56`: a floor-log2 that returns 0 for 0, which is what makes
 /// [`setup::circuit_power`] behave the way `zkey_new.js:59` does.
 pub fn floor_log2(n: u64) -> u32 {
@@ -531,8 +496,7 @@ pub type ContainerError = ZkeyError;
 mod tests {
     use super::*;
 
-    /// Every source but a beacon keys a secret, and so the constant-work ladders; the
-    /// record each writes is the one the old per-source functions wrote.
+    /// Every source but a beacon keys a secret, and so the constant-work ladders.
     #[test]
     fn key_source_picks_the_ladder() {
         let rng = || transcript::rng_from_entropy_with(&[7; 64], "x");

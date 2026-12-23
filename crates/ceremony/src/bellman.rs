@@ -58,7 +58,8 @@ use crate::transcript::{
 };
 use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC, S_MPC_PARAMS};
 use crate::{
-    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Groth16HeaderOf, KeySource,
+    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Groth16HeaderOf, Group,
+    KeySource, G1,
 };
 
 /// Points per read or write while streaming a query. A buffering choice only: nothing
@@ -179,7 +180,7 @@ fn export_h<C: CeremonyCurve>(
     a[1..].reverse();
     let mut affine = C::G1::normalize_batch(&a);
     let first = -C::ScalarField::from(2u64) * C::ScalarField::from(n as u64);
-    C::apply_key_g1(
+    <G1 as Group<C>>::apply_key(
         C::cpu_key_scale(),
         &mut affine,
         first,
@@ -558,7 +559,7 @@ fn import_bellman_inner<C: CeremonyCurve>(
     let half = C::ScalarField::from(2u64)
         .inverse()
         .expect("2 is a unit mod r");
-    C::apply_key_g1(C::cpu_key_scale(), &mut h, -half, w_inv)?;
+    <G1 as Group<C>>::apply_key(C::cpu_key_scale(), &mut h, -half, w_inv)?;
     let mut a: Vec<C::G1> = h.par_iter().map(|p| p.into_group()).collect();
     C::group_ifft_g1(&mut a)?;
     w.start_section(S_H)?;

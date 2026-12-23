@@ -462,7 +462,7 @@ fn apply_key_to_section<C: CeremonyCurve>(
                 at,
             )?;
         } else {
-            C::apply_key_g1(key, &mut points, k, C::ScalarField::ONE)?;
+            <G1 as Group<C>>::apply_key(key, &mut points, k, C::ScalarField::ONE)?;
         }
         Ok(points)
     };

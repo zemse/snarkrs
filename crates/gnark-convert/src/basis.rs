@@ -15,7 +15,7 @@
 use crate::{bitrev, mismatch, ConvertError};
 use rayon::prelude::*;
 use snarkrs_ceremony::prepare::batch_to_affine;
-use snarkrs_ceremony::CeremonyCurve;
+use snarkrs_ceremony::{CeremonyCurve, Group, G1};
 use snarkrs_field::raw::RawFq;
 use snarkrs_field::*;
 use snarkrs_msm::glv;
@@ -138,7 +138,7 @@ fn scale_of<C: CeremonyCurve>(
     first: C::ScalarField,
     step: C::ScalarField,
 ) -> Result<(), ConvertError> {
-    C::apply_key_g1(C::cpu_key_scale(), points, first, step)?;
+    <G1 as Group<C>>::apply_key(C::cpu_key_scale(), points, first, step)?;
     Ok(())
 }
 

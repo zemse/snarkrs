@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 use snarkrs_ceremony::write::{
     fq_lem, fr_double_montgomery, fr_plain, g1_lem, g2_lem, BinFileWriter,
 };
-use snarkrs_ceremony::{q_le, r_le, Groth16Header, N8, SG1, SG2};
-use snarkrs_field::{AffineRepr, CurveGroup, Fq, Fr, G1Affine, G2Affine};
+use snarkrs_ceremony::{Groth16Header, N8, SG1, SG2};
+use snarkrs_field::{AffineRepr, Bn254, CurveGroup, CurveId, Fq, Fr, G1Affine, G2Affine};
 use snarkrs_formats::binfile::{self, BinFile, Cursor};
 
 const ZKEY_MAGIC: &[u8; 4] = b"zkey";
@@ -255,8 +255,8 @@ fn typed_writers_are_the_inverse_of_the_binfile_decoders() {
     let mut w = BinFileWriter::create(&path, ZKEY_MAGIC, 1, 5).unwrap();
 
     w.start_section(1).unwrap();
-    w.write_prime(&q_le()).unwrap();
-    w.write_prime(&r_le()).unwrap();
+    w.write_prime(&CurveId::Bn254.q_le()).unwrap();
+    w.write_prime(&CurveId::Bn254.r_le()).unwrap();
     w.write_u32(0xdead_beef).unwrap();
     w.write_u64(0x0123_4567_89ab_cdef).unwrap();
     w.write_u8(255).unwrap();
@@ -305,8 +305,8 @@ fn typed_writers_are_the_inverse_of_the_binfile_decoders() {
 
     let body = &f.bytes()[s[0].start..s[0].start + s[0].len];
     let mut cur = Cursor::new(body, 1);
-    snarkrs_ceremony::check_modulus(&mut cur, &q_le()).unwrap();
-    snarkrs_ceremony::check_modulus(&mut cur, &r_le()).unwrap();
+    snarkrs_ceremony::check_modulus::<Bn254>(&mut cur, &CurveId::Bn254.q_le()).unwrap();
+    snarkrs_ceremony::check_modulus::<Bn254>(&mut cur, &CurveId::Bn254.r_le()).unwrap();
     assert_eq!(cur.u32().unwrap(), 0xdead_beef);
     assert_eq!(cur.u64().unwrap(), 0x0123_4567_89ab_cdef);
     assert_eq!(cur.u8().unwrap(), 255);

@@ -174,7 +174,7 @@ impl<C: CeremonyCurve> R1csOf<C> {
         let mut cur = Cursor::new(file.unique_section(S_HEADER)?, S_HEADER);
         // `u32 n8` then the prime, the same shape both other headers use, except that here
         // the prime is `r` rather than `q`.
-        crate::check_modulus_of::<C>(&mut cur, &C::ID.r_le())?;
+        crate::check_modulus::<C>(&mut cur, &C::ID.r_le())?;
         let header = R1csHeader {
             n_vars: cur.u32()?,
             n_outputs: cur.u32()?,

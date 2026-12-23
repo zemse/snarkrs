@@ -2781,7 +2781,7 @@ mod tests {
         }
         let mut header = Vec::new();
         header.extend_from_slice(&32u32.to_le_bytes());
-        header.extend_from_slice(&crate::r_le());
+        header.extend_from_slice(&CurveId::Bn254.r_le());
         // nVars, nOutputs, nPubInputs, nPrvInputs.
         for v in [n_vars, n_public as u32, 0, n_vars - 1 - n_public as u32] {
             header.extend_from_slice(&v.to_le_bytes());

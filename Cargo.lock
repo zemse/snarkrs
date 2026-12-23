@@ -1959,15 +1959,11 @@ dependencies = [
 name = "snarkrs-ceremony"
 version = "0.2.0"
 dependencies = [
- "ark-bn254",
  "ark-ec",
  "ark-ff",
- "ark-serialize",
  "blake2",
- "byteorder",
  "getrandom",
  "libc",
- "memmap2",
  "rand_chacha",
  "rayon",
  "serde_json",

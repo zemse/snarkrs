@@ -56,8 +56,8 @@ use crate::transcript::{
     Transcript, PARTIAL_HASH_BYTES,
 };
 use crate::{
-    check_modulus_of, CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group,
-    SG1, SG2,
+    check_modulus, CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, SG1,
+    SG2,
 };
 
 /// `.ptau` magic (`powersoftau_new.js:75`).
@@ -807,7 +807,7 @@ impl<C: CeremonyCurve> PtauOf<C> {
 fn read_header<C: CeremonyCurve>(file: &BinFile) -> Result<PtauHeader, CeremonyError> {
     let section = file.unique_section(S_HEADER)?;
     let mut cur = Cursor::new(section, S_HEADER);
-    check_modulus_of::<C>(&mut cur, &C::ID.q_le())?;
+    check_modulus::<C>(&mut cur, &C::ID.q_le())?;
     let power = cur.u32()?;
     let ceremony_power = cur.u32()?;
     // Both are raw u32 out of a file someone downloaded, and every `1 << power` in this

@@ -8,7 +8,7 @@
 //! endomorphisms are the scalar multiple only on the subgroup. Such a file is refused
 //! before any private scalar touches it; no fallback multiplies it some other way.
 //!
-//! The products themselves are [`CeremonyCurve::apply_secret_key_g1`] and its siblings:
+//! The products themselves are [`crate::Group::apply_secret_key`] on each group:
 //! the constant-time ladders for the sections, a batch of one for the key's own points and
 //! the header's delta, raw Montgomery products for the scalar powers and for `1/delta`.
 

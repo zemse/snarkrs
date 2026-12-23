@@ -11,26 +11,13 @@
 use ark_ec::scalar_mul::{sw_double_and_add_affine, sw_double_and_add_projective};
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
 use ark_ec::{AffineRepr, VariableBaseMSM};
-use ark_ff::{FftField, Field, One, PrimeField, Zero};
+use ark_ff::{FftField, Field, PrimeField, Zero};
 use rayon::prelude::*;
 use snarkrs_field::DomainOf;
 use snarkrs_msm::AccelError;
 
-use crate::ptau::{PtauOf, S_TAU_G1};
-use crate::setup::{PointTerm, SlotRange, MULTIEXP_MIN_TERMS};
 use crate::transcript::CeremonyRng;
-use crate::write::BinFileWriter;
-use crate::{CeremonyCurve, CeremonyError, Group};
-
-/// The one CPU engine of a plain-arkworks curve, behind all three seams: `KeyScale`,
-/// `GroupFft` and `Msm` of [`CeremonyCurve`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ArkCeremony;
-
-impl ArkCeremony {
-    /// The name a report prints for it, the same as BN254's CPU engines.
-    pub const NAME: &'static str = "cpu";
-}
+use crate::{CeremonyCurve, CeremonyError};
 
 /// Points per rayon task of [`apply_key`]: each task raises `inc` to its offset once and
 /// carries the product forward.
@@ -201,76 +188,6 @@ pub fn lagrange_evaluations<C: CeremonyCurve, P: SWCurveConfig<ScalarField = C::
     Ok(crate::setup::to_affine(&a))
 }
 
-/// `processSection` of `prepare phase2` for one pair of sections: one block per power,
-/// ascending, and one extra block for section 2, whose last input is the point at infinity.
-pub fn prepare_section<C: CeremonyCurve, G: Group<C>>(
-    src: &PtauOf<C>,
-    out: &mut BinFileWriter,
-    from: u32,
-    to: u32,
-) -> Result<(), CeremonyError> {
-    let power = src.header().power;
-    let last = if from == S_TAU_G1 { power + 1 } else { power };
-    out.start_section(to)?;
-    for p in 0..=last {
-        let n = 1usize << p;
-        let input = if p <= power {
-            src.points::<G>(from, 0, n)?
-        } else {
-            let mut input = src.points::<G>(from, 0, n - 1)?;
-            input.push(Affine::identity());
-            input
-        };
-        let block = lagrange_evaluations::<C, G::Config>(&input)?;
-        G::write_slice(out, &block)?;
-    }
-    out.end_section()
-}
-
-/// One output point per slot of `groth16 setup`, each the sum of its terms: a coefficient
-/// of 1 or -1 an addition, a slot of [`MULTIEXP_MIN_TERMS`] or more one multiexp, and
-/// everything else one multiplication a term. An error is the one of the lowest failing
-/// slot.
-pub fn compose<P, B, S>(
-    slots: SlotRange<'_>,
-    base: B,
-    scalar: S,
-) -> Result<Vec<Affine<P>>, CeremonyError>
-where
-    P: SWCurveConfig,
-    B: Fn(&PointTerm) -> Result<Affine<P>, CeremonyError> + Sync,
-    S: Fn(&PointTerm) -> Result<P::ScalarField, CeremonyError> + Sync,
-{
-    let minus_one = -P::ScalarField::one();
-    let sums = snarkrs_formats::binfile::collect_records(
-        (0..slots.len()).into_par_iter().map(|k| {
-            let slot = slots.slot(k);
-            let mut points = Vec::with_capacity(slot.len());
-            let mut scalars = Vec::with_capacity(slot.len());
-            for term in slot {
-                points.push(base(term)?);
-                scalars.push(scalar(term)?);
-            }
-            if slot.len() >= MULTIEXP_MIN_TERMS {
-                return Ok::<_, CeremonyError>(Projective::<P>::msm_unchecked(&points, &scalars));
-            }
-            let mut acc = Projective::<P>::zero();
-            for (p, s) in points.iter().zip(&scalars) {
-                if s.is_one() {
-                    acc += p;
-                } else if *s == minus_one {
-                    acc -= p;
-                } else if !s.is_zero() {
-                    acc += *p * s;
-                }
-            }
-            Ok(acc)
-        }),
-        Projective::<P>::zero(),
-    )?;
-    Ok(crate::setup::to_affine(&sums))
-}
-
 /// `sum_i c_i * P_i` into each of `sums`, every `c_i` below 2^13 and drawn the way
 /// [`crate::contribute`]'s bucket sweep draws them: two to a word, low half first.
 /// Plain additions, no endomorphism, so the sums are the true ones on any point.
@@ -300,11 +217,6 @@ pub fn sweep<P: SWCurveConfig>(
             .reduce(Projective::zero, |a, b| a + b);
         *sum += part;
     }
-}
-
-/// `x` reduced to the canonical integer of a prime field, the decimal snarkjs prints.
-pub fn dec<F: PrimeField>(x: &F) -> String {
-    x.into_bigint().to_string()
 }
 
 #[cfg(test)]
