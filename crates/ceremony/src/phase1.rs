@@ -45,9 +45,9 @@ use crate::ptau::{self, PtauContributionOf, PtauHeader, PtauOf};
 use crate::snarkjs_log::LogSink;
 use crate::spill::{self, Spill};
 use crate::transcript::{
-    g1_uncompressed_into, g2_uncompressed_into, get_g2_sp_of, rng_from_beacon_params,
-    rng_from_entropy, same_ratio_of, write_ptau_pubkey_of, BeaconIterations, CeremonyRng, Digest,
-    PtauPubKeyOf, Transcript, PARTIAL_HASH_BYTES, PERSONALIZATION_ALPHA, PERSONALIZATION_BETA,
+    g1_uncompressed_into, g2_uncompressed_into, get_g2_sp, rng_from_beacon_params,
+    rng_from_entropy, same_ratio, write_ptau_pubkey, BeaconIterations, CeremonyRng, Digest,
+    PtauPubKey, Transcript, PARTIAL_HASH_BYTES, PERSONALIZATION_ALPHA, PERSONALIZATION_BETA,
     PERSONALIZATION_TAU,
 };
 use crate::write::BinFileWriter;
@@ -677,7 +677,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     let power = header.power;
     let n = 1usize << power;
     let last_challenge = ptau.last_challenge()?;
-    let key = crate::transcript::create_ptau_key_of::<C>(&mut rng, &last_challenge);
+    let key = crate::transcript::create_ptau_key::<C>(&mut rng, &last_challenge);
 
     // Section 7 is copied forward verbatim rather than re-encoded. snarkjs rebuilds every
     // record from its parsed form (`writeContributions`), which silently re-truncates a
@@ -769,7 +769,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     // (`powersoftau_contribute.js:86`).
     let partial_hash: [u8; PARTIAL_HASH_BYTES] = response.partial_hash();
     let pubkeys = key.pubkeys();
-    response.update(&write_ptau_pubkey_of::<C>(&pubkeys, false));
+    response.update(&write_ptau_pubkey::<C>(&pubkeys, false));
     let response_hash = response.finalize();
 
     let mut next = Transcript::new();
@@ -1001,11 +1001,11 @@ fn verify_contribution<C: CeremonyCurve>(
     beacon: Option<Result<CeremonyRng, CeremonyError>>,
 ) -> Result<(), CeremonyError> {
     let named = |what: &str| format!("{what} in contribution #{index}");
-    let same_ratio = same_ratio_of::<C>;
+    let same_ratio = same_ratio::<C>;
 
     if cur.kind == ContributionKind::Beacon {
         let mut rng = beacon.unwrap_or_else(|| beacon_rng(index, cur))?;
-        let expected = crate::transcript::create_ptau_key_of::<C>(&mut rng, &prev.next_challenge);
+        let expected = crate::transcript::create_ptau_key::<C>(&mut rng, &prev.next_challenge);
         for (name, got, want) in [
             ("tau", cur.pubkeys.tau, expected.tau.pubkey),
             ("alpha", cur.pubkeys.alpha, expected.alpha.pubkey),
@@ -1021,8 +1021,8 @@ fn verify_contribution<C: CeremonyCurve>(
 
     // The stored `g2_sp` came from whatever challenge the reader guessed; this is the one
     // the chain actually commits to.
-    let bound = |k: &PtauPubKeyOf<C>, personalization: u8| PtauPubKeyOf::<C> {
-        g2_sp: get_g2_sp_of::<C>(personalization, &prev.next_challenge, &k.g1_s, &k.g1_sx),
+    let bound = |k: &PtauPubKey<C>, personalization: u8| PtauPubKey::<C> {
+        g2_sp: get_g2_sp::<C>(personalization, &prev.next_challenge, &k.g1_s, &k.g1_sx),
         ..*k
     };
     let tau = bound(&cur.pubkeys.tau, PERSONALIZATION_TAU);
@@ -1476,7 +1476,7 @@ fn verify_sections<C: CeremonyCurve>(
     let n = 1usize << header.power;
     let msm = C::cpu_msm();
     let msm = msm.as_ref();
-    let same_ratio = same_ratio_of::<C>;
+    let same_ratio = same_ratio::<C>;
     let (g1, g2) = (C::G1Affine::generator(), C::G2Affine::generator());
 
     // The next-challenge hash is rebuilt from the file's own bytes, seeded with the last
@@ -1549,7 +1549,7 @@ fn verify_sections<C: CeremonyCurve>(
 
     // Section 6 is one point, so it gets no combination, only the hash and the comparison.
     let beta_g2 = file.g2_points(ptau::S_BETA_G2, 0, 1)?[0];
-    hasher.update_g2_of::<C>(&beta_g2);
+    hasher.update_g2::<C>(&beta_g2);
     if beta_g2 != cur.beta_g2 {
         return Err(failed(
             "the betaG2 section does not match the contribution section",

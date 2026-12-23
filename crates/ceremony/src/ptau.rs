@@ -52,8 +52,8 @@ use snarkrs_formats::ZkeyError;
 
 use crate::phase1::{POWER_MAX, POWER_MIN};
 use crate::transcript::{
-    ptau_pubkey_bytes, read_ptau_pubkey_of, write_ptau_pubkey_of, Digest, PtauPubKeysOf,
-    Transcript, PARTIAL_HASH_BYTES,
+    ptau_pubkey_bytes, read_ptau_pubkey, write_ptau_pubkey, Digest, PtauPubKeys, Transcript,
+    PARTIAL_HASH_BYTES,
 };
 use crate::{
     check_modulus, CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, SG1,
@@ -209,7 +209,7 @@ pub struct PtauContributionOf<C: CeremonyCurve> {
     pub beta_g2: C::G2Affine,
     /// The nine stored points plus the three `g2_sp` recomputed from the previous
     /// challenge, since the file does not carry them.
-    pub pubkeys: PtauPubKeysOf<C>,
+    pub pubkeys: PtauPubKeys<C>,
     /// A serialised mid-stream BLAKE2b state, 216 bytes. It exists only so the response
     /// hash (which is never stored) can be reconstructed by resuming and re-absorbing the
     /// pubkey (`powersoftau_utils.js:176-181`).
@@ -274,8 +274,7 @@ impl<C: CeremonyCurve> PtauContributionOf<C> {
         }
         crate::check_g2(&tau_g2, S_CONTRIBUTIONS, "tau_g2")?;
         crate::check_g2(&beta_g2, S_CONTRIBUTIONS, "beta_g2")?;
-        let pubkeys =
-            read_ptau_pubkey_of::<C>(cur.take(ptau_pubkey_bytes::<C>())?, prev_challenge)?;
+        let pubkeys = read_ptau_pubkey::<C>(cur.take(ptau_pubkey_bytes::<C>())?, prev_challenge)?;
         let mut partial_hash = [0u8; PARTIAL_HASH_BYTES];
         partial_hash.copy_from_slice(cur.take(PARTIAL_HASH_BYTES)?);
         let mut next_challenge = [0u8; DIGEST_BYTES];
@@ -320,7 +319,7 @@ impl<C: CeremonyCurve> PtauContributionOf<C> {
         out.extend_from_slice(&crate::write::g1_lem_of::<C>(&self.alpha_g1));
         out.extend_from_slice(&crate::write::g1_lem_of::<C>(&self.beta_g1));
         out.extend_from_slice(&crate::write::g2_lem_of::<C>(&self.beta_g2));
-        out.extend_from_slice(&write_ptau_pubkey_of::<C>(&self.pubkeys, true));
+        out.extend_from_slice(&write_ptau_pubkey::<C>(&self.pubkeys, true));
         out.extend_from_slice(&self.partial_hash);
         out.extend_from_slice(&self.next_challenge);
         out.extend_from_slice(&self.kind.as_u32().to_le_bytes());
@@ -337,7 +336,7 @@ impl<C: CeremonyCurve> PtauContributionOf<C> {
     /// record snarkjs wrote needs [`Self::response_hash_at`].
     pub fn response_hash(&self) -> Result<Digest, CeremonyError> {
         let mut hasher = Transcript::from_partial_hash(&self.partial_hash)?;
-        hasher.update(&write_ptau_pubkey_of::<C>(&self.pubkeys, false));
+        hasher.update(&write_ptau_pubkey::<C>(&self.pubkeys, false));
         Ok(hasher.finalize())
     }
 
@@ -351,7 +350,7 @@ impl<C: CeremonyCurve> PtauContributionOf<C> {
             Some(absorbed) => Transcript::from_partial_hash_absorbed(&self.partial_hash, absorbed)?,
             None => Transcript::from_partial_hash(&self.partial_hash)?,
         };
-        hasher.update(&write_ptau_pubkey_of::<C>(&self.pubkeys, false));
+        hasher.update(&write_ptau_pubkey::<C>(&self.pubkeys, false));
         Ok(hasher.finalize())
     }
 }

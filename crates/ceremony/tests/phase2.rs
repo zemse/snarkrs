@@ -742,7 +742,7 @@ fn off_subgroup_g2() -> G2Affine {
     for i in 1u64..256 {
         let mut x = [0u8; 64];
         x[56..].copy_from_slice(&i.to_be_bytes());
-        let Ok(p) = snarkrs_ceremony::transcript::g2_from_compressed(&x) else {
+        let Ok(p) = snarkrs_ceremony::transcript::g2_from_compressed::<Bn254>(&x) else {
             continue;
         };
         if p.is_on_curve() && !p.is_in_correct_subgroup_assuming_on_curve() {

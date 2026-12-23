@@ -49,9 +49,9 @@ use snarkrs_msm::KeyScale;
 use crate::phase1::{self, Phase1Report, PTAU_NEW_SECTIONS};
 use crate::ptau::{self, contribution_prefix_bytes, PtauContributionOf, PtauHeader, PtauOf};
 use crate::transcript::{
-    self, g1_from_uncompressed_of, g2_from_uncompressed_of, get_g2_sp_of, ptau_pubkey_bytes,
-    CeremonyRng, Digest, PtauPubKeyOf, PtauPubKeysOf, Transcript, PERSONALIZATION_ALPHA,
-    PERSONALIZATION_BETA, PERSONALIZATION_TAU,
+    self, g1_from_uncompressed, g2_from_uncompressed, get_g2_sp, ptau_pubkey_bytes, CeremonyRng,
+    Digest, PtauPubKey, PtauPubKeys, Transcript, PERSONALIZATION_ALPHA, PERSONALIZATION_BETA,
+    PERSONALIZATION_TAU,
 };
 use crate::write::BinFileWriter;
 use crate::{
@@ -282,7 +282,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
     w.write_all(&challenge_hash)?;
     rh.update(challenge_hash);
 
-    let key = transcript::create_ptau_key_of::<C>(&mut rng, &challenge_hash);
+    let key = transcript::create_ptau_key::<C>(&mut rng, &challenge_hash);
     {
         // The sections borrow the private scalars where the key holds them.
         let (tau, alpha, beta) = (
@@ -299,7 +299,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
         apply_key_section::<C, G2>(io.0, io.1, io.2, 1, beta, tau, "betaG2", scale)?;
     }
 
-    let pubkey = transcript::write_ptau_pubkey_of::<C>(&key.pubkeys(), false);
+    let pubkey = transcript::write_ptau_pubkey::<C>(&key.pubkeys(), false);
     w.write_all(&pubkey)?;
     rh.update(pubkey);
     w.flush()?;
@@ -556,20 +556,20 @@ fn prior_records<C: CeremonyCurve>(
 fn read_uncompressed_pubkey<C: CeremonyCurve>(
     bytes: &[u8],
     challenge: &Digest,
-) -> Result<PtauPubKeysOf<C>, CeremonyError> {
+) -> Result<PtauPubKeys<C>, CeremonyError> {
     let (sg1, sg2) = (C::SG1, C::SG2);
-    let g1 = |i: usize| g1_from_uncompressed_of::<C>(&bytes[i * sg1..(i + 1) * sg1]);
+    let g1 = |i: usize| g1_from_uncompressed::<C>(&bytes[i * sg1..(i + 1) * sg1]);
     let g2 =
-        |i: usize| g2_from_uncompressed_of::<C>(&bytes[6 * sg1 + i * sg2..6 * sg1 + (i + 1) * sg2]);
+        |i: usize| g2_from_uncompressed::<C>(&bytes[6 * sg1 + i * sg2..6 * sg1 + (i + 1) * sg2]);
     let key = |g1_s: C::G1Affine, g1_sx: C::G1Affine, g2_spx: C::G2Affine, personalization: u8| {
-        PtauPubKeyOf::<C> {
+        PtauPubKey::<C> {
             g1_s,
             g1_sx,
-            g2_sp: get_g2_sp_of::<C>(personalization, challenge, &g1_s, &g1_sx),
+            g2_sp: get_g2_sp::<C>(personalization, challenge, &g1_s, &g1_sx),
             g2_spx,
         }
     };
-    Ok(PtauPubKeysOf {
+    Ok(PtauPubKeys {
         tau: key(g1(0)?, g1(1)?, g2(0)?, PERSONALIZATION_TAU),
         alpha: key(g1(2)?, g1(3)?, g2(1)?, PERSONALIZATION_ALPHA),
         beta: key(g1(4)?, g1(5)?, g2(2)?, PERSONALIZATION_BETA),

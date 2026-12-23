@@ -16,6 +16,7 @@ use snarkrs_ceremony::setup::{
     LagrangeBlocks,
 };
 use snarkrs_ceremony::transcript::Transcript;
+use snarkrs_field::Bn254;
 use snarkrs_msm::CpuMsm;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -54,12 +55,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     ] {
         let pts = compose_points_g1(slots, &bases, &r1cs, &msm)?;
         on_curve &= pts.iter().all(|p| p.is_on_curve());
-        cs.update_g1_all(&pts);
+        cs.update_g1_all::<Bn254>(&pts);
         stage(name);
     }
     let b2 = compose_points_g2(acc.b.all(), &bases, &r1cs, &msm)?;
     on_curve &= b2.iter().all(|p| p.is_on_curve());
-    cs.update_g2_all(&b2);
+    cs.update_g2_all::<Bn254>(&b2);
     stage("compose_b2");
     if !on_curve {
         return Err("a composed point is off the curve".into());

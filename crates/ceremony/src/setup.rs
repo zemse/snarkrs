@@ -373,12 +373,12 @@ impl<C: CeremonyCurve> Prepared<C> {
         // The six header points, uncompressed, in write order (`zkey_new.js:104,110,116,
         // :130-132`). The scalars beside them on disk are never hashed.
         let mut header_hash = Transcript::new();
-        header_hash.update_g1_of::<C>(&header.alpha_g1);
-        header_hash.update_g1_of::<C>(&header.beta_g1);
-        header_hash.update_g2_of::<C>(&header.beta_g2);
-        header_hash.update_g2_of::<C>(&header.gamma_g2);
-        header_hash.update_g1_of::<C>(&header.delta_g1);
-        header_hash.update_g2_of::<C>(&header.delta_g2);
+        header_hash.update_g1::<C>(&header.alpha_g1);
+        header_hash.update_g1::<C>(&header.beta_g1);
+        header_hash.update_g2::<C>(&header.beta_g2);
+        header_hash.update_g2::<C>(&header.gamma_g2);
+        header_hash.update_g1::<C>(&header.delta_g1);
+        header_hash.update_g2::<C>(&header.delta_g2);
         let cs = CsHash::spawn(header_hash)?;
 
         // The r1cs walks are serial and the Lagrange check is not, so they run side by
@@ -709,7 +709,7 @@ fn emit_g1<'r, C: CeremonyCurve, S: SetupSink<'r, C>>(
     points: Vec<C::G1Affine>,
 ) -> Result<(), CeremonyError> {
     sink.g1(&points)?;
-    cs.send(transcript::g1_uncompressed_all_of::<C>(&points));
+    cs.send(transcript::g1_uncompressed_all::<C>(&points));
     Ok(())
 }
 
@@ -720,7 +720,7 @@ fn emit_g2<'r, C: CeremonyCurve, S: SetupSink<'r, C>>(
     points: Vec<C::G2Affine>,
 ) -> Result<(), CeremonyError> {
     sink.g2(&points)?;
-    cs.send(transcript::g2_uncompressed_all_of::<C>(&points));
+    cs.send(transcript::g2_uncompressed_all::<C>(&points));
     Ok(())
 }
 

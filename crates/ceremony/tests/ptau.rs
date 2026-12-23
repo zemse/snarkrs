@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use snarkrs_ceremony::ptau::*;
 use snarkrs_ceremony::transcript::same_ratio;
 use snarkrs_ceremony::{phase1, CeremonyError};
-use snarkrs_field::{AffineRepr, G1Affine, G2Affine};
+use snarkrs_field::{AffineRepr, Bn254, G1Affine, G2Affine};
 
 /// power, ceremony power, contributions, and the byte total the formulas have to land on.
 struct Expected {
@@ -452,7 +452,7 @@ fn recomputed_g2_sp_matches_the_stored_pubkey() {
                 ("beta", &c.pubkeys.beta),
             ] {
                 assert!(
-                    same_ratio(&k.g1_s, &k.g1_sx, &k.g2_sp, &k.g2_spx),
+                    same_ratio::<Bn254>(&k.g1_s, &k.g1_sx, &k.g2_sp, &k.g2_spx),
                     "{}: record {i} {which} g2_sp was derived off the wrong challenge",
                     want.name
                 );

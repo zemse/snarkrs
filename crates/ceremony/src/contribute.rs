@@ -34,7 +34,7 @@ use crate::setup::{laps, Combined, CustomGates, Prepared, SetupSink};
 use crate::snarkjs_log::LogSink;
 use crate::spill::{self, RamPolicy, Spill};
 use crate::transcript::{
-    self, create_delta_key_of, hash_to_g2_of, same_ratio_of, CeremonyRng, Digest, Transcript,
+    self, create_delta_key, hash_to_g2, same_ratio, CeremonyRng, Digest, Transcript,
 };
 use crate::write::{g1_lem_into, g2_lem_into, BinFileWriter};
 use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
@@ -240,10 +240,10 @@ impl<C: CeremonyCurve> MpcParamsOf<C> {
 /// G1, then `g2_spx` uncompressed G2, then the raw 64-byte transcript. 320 bytes, and the
 /// unit the accumulated transcript is built from.
 pub fn hash_pubkey<C: CeremonyCurve>(t: &mut Transcript, c: &ZkeyContributionOf<C>) {
-    t.update_g1_of::<C>(&c.delta_after);
-    t.update_g1_of::<C>(&c.g1_s);
-    t.update_g1_of::<C>(&c.g1_sx);
-    t.update_g2_of::<C>(&c.g2_spx);
+    t.update_g1::<C>(&c.delta_after);
+    t.update_g1::<C>(&c.g1_s);
+    t.update_g1::<C>(&c.g1_sx);
+    t.update_g2::<C>(&c.g2_spx);
     t.update(&c.transcript);
 }
 
@@ -361,7 +361,7 @@ fn apply_inner<C: CeremonyCurve>(
     let zkey = crate::zkey::ZkeyFile::<C>::open(zkey_in)?;
     let (file, mut header, mut mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
 
-    let (delta, digest) = create_delta_key_of::<C>(&mut rng, accumulated_transcript(&mpc));
+    let (delta, digest) = create_delta_key::<C>(&mut rng, accumulated_transcript(&mpc));
 
     // The header points are multiplied by the key, and only sections 8 and 9 by its
     // inverse. Scaling the header by `invDelta` instead produces a file that still parses
@@ -740,7 +740,7 @@ fn check_headers<C: CeremonyCurve>(
     }
     // `delta_1` is checked against the chain and `delta_2` only against `delta_1`, so a
     // final key whose `delta_2` was left at the generator fails here and not earlier.
-    if !same_ratio_of::<C>(
+    if !same_ratio::<C>(
         &C::G1Affine::generator(),
         &header.delta_g1,
         &C::G2Affine::generator(),
@@ -1548,7 +1548,7 @@ fn verify_chain<C: CeremonyCurve>(
     mpc: &MpcParamsOf<C>,
     header: &Groth16HeaderOf<C>,
 ) -> Result<Vec<Digest>, CeremonyError> {
-    let same_ratio = same_ratio_of::<C>;
+    let same_ratio = same_ratio::<C>;
     // snarkjs has no guard here (`ys` in the bundle), so `zkey verify` on an untouched init
     // key reports success: the loop below leaves `cur_delta` at the generator, which is
     // what `header.delta_g1` still is, `same_ratio` on the two generators passes, the byte
@@ -1567,12 +1567,12 @@ fn verify_chain<C: CeremonyCurve>(
     let mut hashes = Vec::with_capacity(mpc.contributions.len());
     for (i, c) in mpc.contributions.iter().enumerate() {
         let mut ours = accumulated.clone();
-        ours.update_g1_of::<C>(&c.g1_s);
-        ours.update_g1_of::<C>(&c.g1_sx);
+        ours.update_g1::<C>(&c.g1_s);
+        ours.update_g1::<C>(&c.g1_sx);
         if ours.finalize() != c.transcript {
             return Err(fail(format!("INVALID({i}): inconsistent transcript")));
         }
-        let g2_sp = hash_to_g2_of::<C>(&c.transcript);
+        let g2_sp = hash_to_g2::<C>(&c.transcript);
         if !same_ratio(&c.g1_s, &c.g1_sx, &g2_sp, &c.g2_spx) {
             return Err(fail(format!(
                 "INVALID({i}): public key G1 and G2 do not have the same ratio"
@@ -1595,8 +1595,8 @@ fn verify_chain<C: CeremonyCurve>(
             let iterations =
                 check_beacon(hash, exp).map_err(|e| fail(format!("INVALID({i}): {e}")))?;
             let mut rng = transcript::rng_from_beacon_params(hash, iterations);
-            let prv_key = transcript::fr_from_rng_of::<C>(&mut rng);
-            let g1_s = transcript::g1_from_rng_of::<C>(&mut rng);
+            let prv_key = transcript::fr_from_rng::<C>(&mut rng);
+            let g1_s = transcript::g1_from_rng::<C>(&mut rng);
             if g1_s != c.g1_s || (g1_s * prv_key).into_affine() != c.g1_sx {
                 return Err(fail(format!(
                     "INVALID({i}): key of the beacon does not match"
@@ -1713,7 +1713,7 @@ impl<C: CeremonyCurve> RatioSums<C> {
         init_delta_g2: &C::G2Affine,
     ) -> Result<(), CeremonyError> {
         if self.n > 0
-            && !same_ratio_of::<C>(
+            && !same_ratio::<C>(
                 &self.init.into_affine(),
                 &self.fin.into_affine(),
                 delta_g2,
@@ -1890,7 +1890,7 @@ fn check_h_section<C: CeremonyCurve>(
             r2 += C::msm_g1_in_subgroup(msm, &h, s)?;
         }
     }
-    if !same_ratio_of::<C>(
+    if !same_ratio::<C>(
         &r1.into_affine(),
         &r2.into_affine(),
         delta_g2,

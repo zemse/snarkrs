@@ -54,17 +54,17 @@ const SEED_1_8: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 #[test]
 fn field_draws_match_ffjavascript() {
     let mut rng = CeremonyRng::from_seed_words(SEED_1_8);
-    let fr = fr_from_rng_of::<C>(&mut rng);
+    let fr = fr_from_rng::<C>(&mut rng);
     assert_eq!(
         hex(&fr.0.to_bytes_le()),
         "60fdd7a10d129188d8ca96f8d9156a549da4f57c14699712c15bb5af6e37c21e"
     );
-    let fr2 = fr_from_rng_of::<C>(&mut rng);
+    let fr2 = fr_from_rng::<C>(&mut rng);
     assert_eq!(
         hex(&fr2.0.to_bytes_le()),
         "06b162f2df27ce4597bc554f50fe4b5f9c341f8fad15d5fe3b86576c0e540e6d"
     );
-    let fq = fq_from_rng_of::<C>(&mut rng);
+    let fq = fq_from_rng::<C>(&mut rng);
     assert_eq!(
         hex(&fq.0.to_bytes_le()),
         concat!(
@@ -80,7 +80,7 @@ fn field_draws_match_ffjavascript() {
 #[test]
 fn group_draws_clear_the_cofactors_as_ffjavascript_does() {
     let mut rng = CeremonyRng::from_seed_words(SEED_1_8);
-    let g1 = g1_from_rng_of::<C>(&mut rng);
+    let g1 = g1_from_rng::<C>(&mut rng);
     assert!(g1.is_in_correct_subgroup_assuming_on_curve());
     assert_eq!(
         g1_u(&g1),
@@ -91,7 +91,7 @@ fn group_draws_clear_the_cofactors_as_ffjavascript_does() {
     )
     );
     assert_eq!(rng.next_u32(), 1130865297);
-    let g2 = g2_from_rng_of::<C>(&mut rng);
+    let g2 = g2_from_rng::<C>(&mut rng);
     assert!(g2.is_in_correct_subgroup_assuming_on_curve());
     assert_eq!(
         g2_u(&g2),
@@ -113,7 +113,7 @@ fn hash_to_g2_matches_snarkjs() {
         *b = i as u8;
     }
     assert_eq!(
-        g2_u(&hash_to_g2_of::<C>(&digest)),
+        g2_u(&hash_to_g2::<C>(&digest)),
         concat!(
         "161619e314602b565dabfe1a1729c229bf45bf29977f99ab88403e1ccf27793bc64d0d852853e7d5d4be7f0c",
         "d32dc95e037ff5781e576ab4707b78997770b29a433b65f13f2976bd29dea388175d4f602d048fd5e3802d30",
@@ -141,7 +141,7 @@ fn beacon_ptau_key_matches_snarkjs() {
     for (i, b) in challenge.iter_mut().enumerate() {
         *b = 255 - i as u8;
     }
-    let key = create_ptau_key_of::<C>(&mut rng, &challenge);
+    let key = create_ptau_key::<C>(&mut rng, &challenge);
     for (got, want) in [&key.tau, &key.alpha, &key.beta].iter().zip([
         "42ef4b6b13fed6bbada810fce61ec502cb63c159875cd510741f9b21930fcd05",
         "6e217c68838683cd552195489e616112af3ebd5217f37ab08863669cfc25094e",
@@ -149,7 +149,7 @@ fn beacon_ptau_key_matches_snarkjs() {
     ]) {
         assert_eq!(hex(&got.prv_key.expose().0.to_bytes_le()), want);
     }
-    let blob = write_ptau_pubkey_of::<C>(&key.pubkeys(), false);
+    let blob = write_ptau_pubkey::<C>(&key.pubkeys(), false);
     assert_eq!(blob.len(), ptau_pubkey_bytes::<C>());
     assert_eq!(
         hex(&blob),
@@ -197,7 +197,7 @@ fn compressed_generators_match_snarkjs() {
     ] {
         g1_compressed_into::<C>(&p, &mut out[..48]);
         assert_eq!(hex(&out[..48]), want);
-        assert_eq!(g1_from_compressed_of::<C>(&out[..48]).unwrap(), p);
+        assert_eq!(g1_from_compressed::<C>(&out[..48]).unwrap(), p);
     }
     for (p, want) in [
         (
@@ -219,6 +219,6 @@ fn compressed_generators_match_snarkjs() {
     ] {
         g2_compressed_into::<C>(&p, &mut out);
         assert_eq!(hex(&out), want);
-        assert_eq!(g2_from_compressed_of::<C>(&out).unwrap(), p);
+        assert_eq!(g2_from_compressed::<C>(&out).unwrap(), p);
     }
 }

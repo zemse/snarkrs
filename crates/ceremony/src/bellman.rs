@@ -53,7 +53,7 @@ use crate::contribute::{
     accumulated_transcript, contribution_hash, MpcParamsOf, ZkeyContributionOf,
 };
 use crate::transcript::{
-    create_delta_key_of, g1_from_uncompressed_of, g1_uncompressed_into, g2_from_uncompressed_of,
+    create_delta_key, g1_from_uncompressed, g1_uncompressed_into, g2_from_uncompressed,
     g2_uncompressed_into, CeremonyRng, Digest,
 };
 use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC, S_MPC_PARAMS};
@@ -262,10 +262,10 @@ impl<R: Read> Reader<R> {
         Ok(u32::from_be_bytes(b))
     }
     fn g1<C: CeremonyCurve>(&mut self) -> Result<C::G1Affine, CeremonyError> {
-        g1_from_uncompressed_of::<C>(&self.bytes(C::SG1)?)
+        g1_from_uncompressed::<C>(&self.bytes(C::SG1)?)
     }
     fn g2<C: CeremonyCurve>(&mut self) -> Result<C::G2Affine, CeremonyError> {
-        g2_from_uncompressed_of::<C>(&self.bytes(C::SG2)?)
+        g2_from_uncompressed::<C>(&self.bytes(C::SG2)?)
     }
     fn digest(&mut self) -> Result<Digest, CeremonyError> {
         let mut d = [0u8; 64];
@@ -335,8 +335,8 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
     let head = r.bytes(vk_bytes::<C>())?;
     left -= vk_bytes::<C>() as u64;
     let alpha_beta_gamma = &head[..2 * sg1 + 2 * sg2];
-    let delta1 = g1_from_uncompressed_of::<C>(&head[2 * sg1 + 2 * sg2..3 * sg1 + 2 * sg2])?;
-    let delta2 = g2_from_uncompressed_of::<C>(&head[3 * sg1 + 2 * sg2..])?;
+    let delta1 = g1_from_uncompressed::<C>(&head[2 * sg1 + 2 * sg2..3 * sg1 + 2 * sg2])?;
+    let delta2 = g2_from_uncompressed::<C>(&head[3 * sg1 + 2 * sg2..])?;
     let mut arrays = Vec::with_capacity(6);
     for sg in [sg1, sg1, sg1, sg1, sg1, sg2] {
         let n = r.u32()? as usize;
@@ -359,7 +359,7 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
 
     crate::secret::check::<C, crate::G1>(&[delta1], 0, "delta", 0)?;
     crate::secret::check::<C, crate::G2>(&[delta2], 0, "delta", 0)?;
-    let (delta, digest) = create_delta_key_of::<C>(&mut rng, accumulated_transcript(&mpc));
+    let (delta, digest) = create_delta_key::<C>(&mut rng, accumulated_transcript(&mpc));
     let delta1 = C::secret_mul_g1(&delta1, delta.prv_key.expose());
     let delta2 = C::secret_mul_g2(&delta2, delta.prv_key.expose());
     let inv_delta = crate::secret::invert::<C>(delta.prv_key.expose())?;
@@ -386,7 +386,7 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
             for (k, chunk) in body.chunks(CHUNK_POINTS * sg1).enumerate() {
                 let mut points = chunk
                     .par_chunks_exact(sg1)
-                    .map(g1_from_uncompressed_of::<C>)
+                    .map(g1_from_uncompressed::<C>)
                     .collect::<Result<Vec<_>, _>>()?;
                 crate::secret::apply_key::<C, crate::G1>(
                     scale,
@@ -550,7 +550,7 @@ fn import_bellman_inner<C: CeremonyCurve>(
     expect(r.u32()?, domain - 1, "H")?;
     let mut h = Vec::with_capacity(domain);
     for chunk in r.bytes(sg1 * (domain - 1))?.chunks_exact(sg1) {
-        h.push(g1_from_uncompressed_of::<C>(chunk)?);
+        h.push(g1_from_uncompressed::<C>(chunk)?);
     }
     h.push(C::G1Affine::identity());
     let w_inv = coset_root::<C>(power)?
@@ -573,7 +573,7 @@ fn import_bellman_inner<C: CeremonyCurve>(
     for chunk in l.chunks(CHUNK_POINTS * sg1) {
         let points = chunk
             .par_chunks_exact(sg1)
-            .map(g1_from_uncompressed_of::<C>)
+            .map(g1_from_uncompressed::<C>)
             .collect::<Result<Vec<_>, _>>()?;
         w.write_g1_slice_of::<C>(&points)?;
     }

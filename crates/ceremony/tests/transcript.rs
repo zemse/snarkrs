@@ -33,8 +33,32 @@
 
 use snarkrs_ceremony::transcript::*;
 use snarkrs_ceremony::write::{g1_lem, g2_lem};
-use snarkrs_field::{AffineRepr, BigInteger, Fq, Fq2, Fr, G1Affine, G2Affine};
+use snarkrs_field::{AffineRepr, BigInteger, Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
 use std::str::FromStr;
+
+fn g1_uncompressed(p: &G1Affine) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    g1_uncompressed_into::<Bn254>(p, &mut out);
+    out
+}
+
+fn g2_uncompressed(p: &G2Affine) -> [u8; 128] {
+    let mut out = [0u8; 128];
+    g2_uncompressed_into::<Bn254>(p, &mut out);
+    out
+}
+
+fn g1_compressed(p: &G1Affine) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    g1_compressed_into::<Bn254>(p, &mut out);
+    out
+}
+
+fn g2_compressed(p: &G2Affine) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    g2_compressed_into::<Bn254>(p, &mut out);
+    out
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -365,8 +389,10 @@ fn negated_and_infinite_points_encode_as_snarkjs_writes_them() {
         hex(&g1_uncompressed(&G1Affine::identity())),
         "00".repeat(64)
     );
-    assert!(g1_from_uncompressed(&[0u8; 64]).unwrap().is_zero());
-    assert!(g2_from_uncompressed(&[0u8; 128]).unwrap().is_zero());
+    assert!(g1_from_uncompressed::<Bn254>(&[0u8; 64]).unwrap().is_zero());
+    assert!(g2_from_uncompressed::<Bn254>(&[0u8; 128])
+        .unwrap()
+        .is_zero());
 }
 
 #[test]
@@ -387,7 +413,7 @@ fn compressed_matches_snarkjs() {
     ];
     for (want, p) in cases {
         assert_eq!(hex(&g1_compressed(&p)), want);
-        assert_eq!(g1_from_compressed(&unhex(want)).unwrap(), p);
+        assert_eq!(g1_from_compressed::<Bn254>(&unhex(want)).unwrap(), p);
     }
 
     let g2_cases: [(&str, G2Affine); 3] = [
@@ -410,7 +436,7 @@ fn compressed_matches_snarkjs() {
     for (want, p) in g2_cases {
         let want = strip(want);
         assert_eq!(hex(&g2_compressed(&p)), want);
-        assert_eq!(g2_from_compressed(&unhex(&want)).unwrap(), p);
+        assert_eq!(g2_from_compressed::<Bn254>(&unhex(&want)).unwrap(), p);
     }
 }
 
@@ -418,12 +444,24 @@ fn compressed_matches_snarkjs() {
 fn point_codecs_round_trip_on_random_points() {
     let mut seed = CeremonyRng::from_seed_words([9, 9, 9, 9, 9, 9, 9, 9]);
     for _ in 0..8 {
-        let p1 = g1_from_rng(&mut seed);
-        let p2 = g2_from_rng(&mut seed);
-        assert_eq!(g1_from_uncompressed(&g1_uncompressed(&p1)).unwrap(), p1);
-        assert_eq!(g2_from_uncompressed(&g2_uncompressed(&p2)).unwrap(), p2);
-        assert_eq!(g1_from_compressed(&g1_compressed(&p1)).unwrap(), p1);
-        assert_eq!(g2_from_compressed(&g2_compressed(&p2)).unwrap(), p2);
+        let p1 = g1_from_rng::<Bn254>(&mut seed);
+        let p2 = g2_from_rng::<Bn254>(&mut seed);
+        assert_eq!(
+            g1_from_uncompressed::<Bn254>(&g1_uncompressed(&p1)).unwrap(),
+            p1
+        );
+        assert_eq!(
+            g2_from_uncompressed::<Bn254>(&g2_uncompressed(&p2)).unwrap(),
+            p2
+        );
+        assert_eq!(
+            g1_from_compressed::<Bn254>(&g1_compressed(&p1)).unwrap(),
+            p1
+        );
+        assert_eq!(
+            g2_from_compressed::<Bn254>(&g2_compressed(&p2)).unwrap(),
+            p2
+        );
     }
 }
 
@@ -433,24 +471,24 @@ fn point_codecs_round_trip_on_random_points() {
 #[test]
 fn a_longer_slice_decodes_the_point_at_its_front() {
     let mut seed = CeremonyRng::from_seed_words([7, 7, 7, 7, 7, 7, 7, 7]);
-    let p1 = g1_from_rng(&mut seed);
-    let p2 = g2_from_rng(&mut seed);
+    let p1 = g1_from_rng::<Bn254>(&mut seed);
+    let p2 = g2_from_rng::<Bn254>(&mut seed);
     for pad in [1usize, 33] {
         let padded = |b: &[u8]| [b, &vec![0xabu8; pad][..]].concat();
         assert_eq!(
-            g1_from_uncompressed(&padded(&g1_uncompressed(&p1))).unwrap(),
+            g1_from_uncompressed::<Bn254>(&padded(&g1_uncompressed(&p1))).unwrap(),
             p1
         );
         assert_eq!(
-            g2_from_uncompressed(&padded(&g2_uncompressed(&p2))).unwrap(),
+            g2_from_uncompressed::<Bn254>(&padded(&g2_uncompressed(&p2))).unwrap(),
             p2
         );
         assert_eq!(
-            g1_from_compressed(&padded(&g1_compressed(&p1))).unwrap(),
+            g1_from_compressed::<Bn254>(&padded(&g1_compressed(&p1))).unwrap(),
             p1
         );
         assert_eq!(
-            g2_from_compressed(&padded(&g2_compressed(&p2))).unwrap(),
+            g2_from_compressed::<Bn254>(&padded(&g2_compressed(&p2))).unwrap(),
             p2
         );
     }
@@ -460,7 +498,7 @@ fn a_longer_slice_decodes_the_point_at_its_front() {
 fn a_coordinate_at_or_above_the_modulus_is_rejected() {
     let mut bytes = [0xffu8; 64];
     bytes[0] = 0x30;
-    assert!(g1_from_uncompressed(&bytes).is_err());
+    assert!(g1_from_uncompressed::<Bn254>(&bytes).is_err());
 }
 
 // ---------------------------------------------------------------------- field sampling
@@ -471,7 +509,7 @@ fn a_coordinate_at_or_above_the_modulus_is_rejected() {
 #[test]
 fn fr_from_rng_matches_ffjavascript() {
     let mut rng = CeremonyRng::from_seed_words(SEED_1_8);
-    let v = fr_from_rng(&mut rng);
+    let v = fr_from_rng::<Bn254>(&mut rng);
     assert_eq!(
         fr_raw(&v),
         "60fdd7a10d129188d8ca96f8d9156a549da4f57c14699712c15bb5af6e37c21e"
@@ -490,7 +528,7 @@ fn fr_from_rng_matches_ffjavascript() {
 #[test]
 fn fq_and_fq2_from_rng_match_ffjavascript() {
     let mut rng = CeremonyRng::from_seed_words(SEED_1_8);
-    let v = fq_from_rng(&mut rng);
+    let v = fq_from_rng::<Bn254>(&mut rng);
     assert_eq!(
         fq_raw(&v),
         "60fdd7a10d129188d8ca96f8d9156a549da4f57c14699712c15bb5af6e37c21e"
@@ -506,7 +544,7 @@ fn fq_and_fq2_from_rng_match_ffjavascript() {
 
     // `wasm_field2.js:149-156` writes the first draw at offset 0, which is c0.
     let mut rng = CeremonyRng::from_seed_words(SEED_1_8);
-    let v: Fq2 = fq2_from_rng(&mut rng);
+    let v: Fq2 = fq2_from_rng::<Bn254>(&mut rng);
     assert_eq!(
         format!("{}{}", fq_raw(&v.c0), fq_raw(&v.c1)),
         concat!(
@@ -524,7 +562,7 @@ fn fq_and_fq2_from_rng_match_ffjavascript() {
 #[test]
 fn g1_and_g2_from_rng_match_ffjavascript() {
     let mut rng = CeremonyRng::from_seed_words(SEED_1_8);
-    let p = g1_from_rng(&mut rng);
+    let p = g1_from_rng::<Bn254>(&mut rng);
     assert_eq!(
         hex(&g1_uncompressed(&p)),
         strip(
@@ -536,7 +574,7 @@ fn g1_and_g2_from_rng_match_ffjavascript() {
     assert_eq!(rng.next_u32(), stream_word(SEED_1_8, 18));
 
     let mut rng = CeremonyRng::from_seed_words(SEED_1_8);
-    let p = g2_from_rng(&mut rng);
+    let p = g2_from_rng::<Bn254>(&mut rng);
     assert_eq!(
         hex(&g2_uncompressed(&p)),
         strip(
@@ -574,7 +612,7 @@ fn beacon_rng_matches_snarkjs() {
         &[0x0a, 0x0b, 0x0c, 0x0d],
         BeaconIterations::new(10).unwrap(),
     );
-    let prv = fr_from_rng(&mut rng);
+    let prv = fr_from_rng::<Bn254>(&mut rng);
     assert_eq!(
         fr_raw(&prv),
         "42ef4b6b13fed6bbada810fce61ec502cb63c159875cd510741f9b21930fcd05"
@@ -584,7 +622,7 @@ fn beacon_rng_matches_snarkjs() {
         Fr::from_str("171432668985670609303570112350389340347008608898847443863786640552402138124")
             .unwrap()
     );
-    let g1_s = g1_from_rng(&mut rng);
+    let g1_s = g1_from_rng::<Bn254>(&mut rng);
     assert_eq!(
         hex(&g1_uncompressed(&g1_s)),
         strip(
@@ -649,7 +687,7 @@ fn entropy_rng_hashes_os_bytes_then_utf8_entropy() {
     }
     let mut rng = rng_from_entropy_with(&os, "cafébabe");
     assert_eq!(
-        fr_raw(&fr_from_rng(&mut rng)),
+        fr_raw(&fr_from_rng::<Bn254>(&mut rng)),
         "d03aa0d09952449f281261035a5e7f5c8f3937dca347eebb9fc2182f8b9b6710"
     );
 }
@@ -665,7 +703,7 @@ fn hash_to_g2_matches_snarkjs() {
         *b = i as u8;
     }
     assert_eq!(
-        hex(&g2_uncompressed(&hash_to_g2(&digest))),
+        hex(&g2_uncompressed(&hash_to_g2::<Bn254>(&digest))),
         strip(
             "097197b18b86f218d43cf232ae11cb0318f9ff79c8315ba8cc3494ece86bd08c\
              0993c1f526542d4ea0f7960fe68c321263da35704524158f53a5ec1f6ae3cc0c\
@@ -683,7 +721,7 @@ fn get_g2_sp_matches_snarkjs() {
     let g = G1Affine::generator();
     let two_g: G1Affine = (g + g).into();
     assert_eq!(
-        hex(&g2_uncompressed(&get_g2_sp(
+        hex(&g2_uncompressed(&get_g2_sp::<Bn254>(
             PERSONALIZATION_TAU,
             &challenge,
             &g,
@@ -697,7 +735,7 @@ fn get_g2_sp_matches_snarkjs() {
         )
     );
     assert_eq!(
-        hex(&g2_uncompressed(&get_g2_sp(
+        hex(&g2_uncompressed(&get_g2_sp::<Bn254>(
             PERSONALIZATION_ALPHA,
             &challenge,
             &g,
@@ -722,7 +760,7 @@ fn create_ptau_key_matches_snarkjs() {
         BeaconIterations::new(10).unwrap(),
     );
     let challenge = blake2b512(b"");
-    let key = create_ptau_key(&mut rng, &challenge);
+    let key = create_ptau_key::<Bn254>(&mut rng, &challenge);
 
     assert_eq!(
         fr_raw(key.tau.prv_key.expose()),
@@ -750,12 +788,19 @@ fn create_ptau_key_matches_snarkjs() {
     );
 
     let pubkeys = key.pubkeys();
-    assert_eq!(hex(&write_ptau_pubkey(&pubkeys, false)), strip(PUBKEY_U));
-    assert_eq!(hex(&write_ptau_pubkey(&pubkeys, true)), strip(PUBKEY_LEM));
+    assert_eq!(
+        hex(&write_ptau_pubkey::<Bn254>(&pubkeys, false)),
+        strip(PUBKEY_U)
+    );
+    assert_eq!(
+        hex(&write_ptau_pubkey::<Bn254>(&pubkeys, true)),
+        strip(PUBKEY_LEM)
+    );
 
     // The stored form is the Montgomery one, and reading it back must recover the three
     // `g2_sp` from the challenge alone (`powersoftau_utils.js:172-181`).
-    let read = read_ptau_pubkey(&write_ptau_pubkey(&pubkeys, true), &challenge).unwrap();
+    let read =
+        read_ptau_pubkey::<Bn254>(&write_ptau_pubkey::<Bn254>(&pubkeys, true), &challenge).unwrap();
     assert_eq!(read.tau.g1_s, pubkeys.tau.g1_s);
     assert_eq!(read.tau.g2_sp, pubkeys.tau.g2_sp);
     assert_eq!(read.alpha.g2_sp, pubkeys.alpha.g2_sp);
@@ -773,7 +818,7 @@ fn create_delta_key_closes_the_transcript_it_names() {
     );
     let mut prior = Transcript::new();
     prior.update(&blake2b512(b"cs"));
-    let (delta, transcript) = create_delta_key(&mut rng, prior.clone());
+    let (delta, transcript) = create_delta_key::<Bn254>(&mut rng, prior.clone());
 
     assert_eq!(
         fr_raw(delta.prv_key.expose()),
@@ -788,10 +833,10 @@ fn create_delta_key_closes_the_transcript_it_names() {
     );
 
     let mut expected = prior;
-    expected.update_g1(&delta.g1_s);
-    expected.update_g1(&delta.g1_sx);
+    expected.update_g1::<Bn254>(&delta.g1_s);
+    expected.update_g1::<Bn254>(&delta.g1_sx);
     assert_eq!(transcript, expected.finalize());
-    assert_eq!(delta.g2_sp, hash_to_g2(&transcript));
+    assert_eq!(delta.g2_sp, hash_to_g2::<Bn254>(&transcript));
     assert!(delta.g2_sp.is_in_correct_subgroup_assuming_on_curve());
     let spx: G2Affine = (delta.g2_sp * delta.prv_key.expose()).into();
     assert_eq!(delta.g2_spx, spx);
@@ -802,21 +847,21 @@ fn create_delta_key_closes_the_transcript_it_names() {
 #[test]
 fn same_ratio_accepts_a_matching_pair_and_rejects_the_rest() {
     let mut rng = CeremonyRng::from_seed_words([4, 8, 15, 16, 23, 42, 0, 1]);
-    let x = fr_from_rng(&mut rng);
-    let y = fr_from_rng(&mut rng);
+    let x = fr_from_rng::<Bn254>(&mut rng);
+    let y = fr_from_rng::<Bn254>(&mut rng);
     let a1 = G1Affine::generator();
     let b1: G1Affine = (a1 * x).into();
     let a2 = G2Affine::generator();
     let b2: G2Affine = (a2 * x).into();
-    assert!(same_ratio(&a1, &b1, &a2, &b2));
+    assert!(same_ratio::<Bn254>(&a1, &b1, &a2, &b2));
 
     let wrong: G2Affine = (a2 * y).into();
-    assert!(!same_ratio(&a1, &b1, &a2, &wrong));
+    assert!(!same_ratio::<Bn254>(&a1, &b1, &a2, &wrong));
 
     // `misc.js:130-133` rejects a zero input before pairing, and it has to: the identity
     // satisfies every ratio.
-    assert!(!same_ratio(&G1Affine::identity(), &b1, &a2, &b2));
-    assert!(!same_ratio(&a1, &b1, &G2Affine::identity(), &b2));
+    assert!(!same_ratio::<Bn254>(&G1Affine::identity(), &b1, &a2, &b2));
+    assert!(!same_ratio::<Bn254>(&a1, &b1, &G2Affine::identity(), &b2));
 }
 
 const PUBKEY_U: &str = "\

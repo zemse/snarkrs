@@ -759,10 +759,10 @@ impl<C: CeremonyCurve> Group<C> for G1 {
         crate::transcript::g1_compressed_into::<C>(p, out)
     }
     fn decode_uncompressed(b: &[u8]) -> Result<C::G1Affine, CeremonyError> {
-        crate::transcript::g1_from_uncompressed_of::<C>(b)
+        crate::transcript::g1_from_uncompressed::<C>(b)
     }
     fn decode_compressed(b: &[u8]) -> Result<C::G1Affine, CeremonyError> {
-        crate::transcript::g1_from_compressed_of::<C>(b)
+        crate::transcript::g1_from_compressed::<C>(b)
     }
     fn write_slice(w: &mut BinFileWriter, points: &[C::G1Affine]) -> Result<(), CeremonyError> {
         w.write_g1_slice_of::<C>(points)
@@ -823,10 +823,10 @@ impl<C: CeremonyCurve> Group<C> for G2 {
         crate::transcript::g2_compressed_into::<C>(p, out)
     }
     fn decode_uncompressed(b: &[u8]) -> Result<C::G2Affine, CeremonyError> {
-        crate::transcript::g2_from_uncompressed_of::<C>(b)
+        crate::transcript::g2_from_uncompressed::<C>(b)
     }
     fn decode_compressed(b: &[u8]) -> Result<C::G2Affine, CeremonyError> {
-        crate::transcript::g2_from_compressed_of::<C>(b)
+        crate::transcript::g2_from_compressed::<C>(b)
     }
     fn write_slice(w: &mut BinFileWriter, points: &[C::G2Affine]) -> Result<(), CeremonyError> {
         w.write_g2_slice_of::<C>(points)
