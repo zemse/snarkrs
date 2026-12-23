@@ -27,8 +27,8 @@ PYTHON ?= python3
 
 # Every target gets the same features. `metal` compiles to nothing off macOS and `cuda`
 # dlopens its libraries only when `--backend cuda` is picked, so neither costs a machine
-# without the hardware anything but binary size. `cpu`, `wgpu` and `witness-wasm` are the
-# package defaults.
+# without the hardware anything but binary size. `wgpu` and `witness-wasm` are the package
+# defaults.
 FEATURES := metal,cuda
 
 # Target, then the GitHub runner that builds it natively. Linux builds on 22.04 so the

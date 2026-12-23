@@ -377,7 +377,7 @@ byte. `fullprove` keeps that witness in memory. A native binary runs as a subpro
 is wasm only. `--witness-timeout SECS` on `wtns calculate`, `wtns debug` and `fullprove`
 stops the wasm with an error once it has run that long; a module compiled for it checks the
 clock in every loop and call, 15 to 20% slower, so there is no limit by default, and a
-native binary is refused with it. `--no-default-features --features cpu,wgpu` builds
+native binary is refused with it. `--no-default-features --features wgpu` builds
 without the `witness-wasm` feature: no wasmtime, native binaries only.
 
 On a BLS12-381 key the binary is `circom --c -p bls12381`'s; the prime in the `.wtns` it

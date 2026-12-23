@@ -74,11 +74,10 @@ blake2       = "0.10"
 sha2         = "0.10"
 rand_chacha  = "0.3"
 
-# Measurement only. None of these are reachable from a release build: dhat and
-# hotpath sit behind cargo features that default off, criterion is a dev-dependency.
+# Measurement only. Neither is reachable from a release build: both sit behind cargo
+# features that default off.
 dhat         = "0.3"
 hotpath      = "0.26"
-criterion    = { version = "0.8", features = ["html_reports"] }
 
 snarkrs-field = { path = "crates/field", version = "0.2.0" }
 snarkrs-formats  = { path = "crates/formats", version = "0.2.0" }
@@ -90,7 +89,6 @@ snarkrs-gpu-layout = { path = "crates/gpu-layout", version = "0.2.0" }
 snarkrs-metal = { path = "crates/metal", version = "0.2.0" }
 snarkrs-cuda  = { path = "crates/cuda", version = "0.2.0" }
 snarkrs-wgpu  = { path = "crates/wgpu", version = "0.2.0" }
-snarkrs-web  = { path = "crates/web", version = "0.2.0" }
 snarkrs-witness = { path = "crates/witness", version = "0.2.0", default-features = false }
 snarkrs-lib = { path = "crates/lib", version = "0.2.0" }
 snarkrs-gnark = { path = "crates/gnark", version = "0.2.0" }

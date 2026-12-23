@@ -23,10 +23,10 @@ case $kind in
     target=aarch64-apple-darwin build=(cargo build) features=(--features metal) flags= ;;
   x86)
     target=x86_64-unknown-linux-gnu build=(cargo zigbuild --target x86_64-unknown-linux-gnu)
-    features=(--no-default-features --features cpu) flags="-C target-feature=+adx,+bmi2" ;;
+    features=(--no-default-features) flags="-C target-feature=+adx,+bmi2" ;;
   cuda)
     target=x86_64-unknown-linux-gnu build=(cargo zigbuild --target x86_64-unknown-linux-gnu)
-    features=(--no-default-features --features cpu,cuda) flags="-C target-feature=+adx,+bmi2" ;;
+    features=(--no-default-features --features cuda) flags="-C target-feature=+adx,+bmi2" ;;
   *) echo "KIND is mac, x86 or cuda" >&2; exit 2 ;;
 esac
 

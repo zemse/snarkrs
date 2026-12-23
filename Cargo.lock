@@ -1930,7 +1930,6 @@ name = "snarkrs"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "ark-bn254",
  "ark-ec",
  "ark-ff",
  "ark-serialize",
@@ -1941,7 +1940,6 @@ dependencies = [
  "libc",
  "num-bigint",
  "rayon",
- "serde",
  "serde_json",
  "snarkrs-ceremony",
  "snarkrs-cuda",
@@ -2094,12 +2092,10 @@ dependencies = [
  "ark-bn254",
  "ark-ec",
  "ark-ff",
- "ark-serialize",
  "ark-std",
  "hotpath",
  "num-bigint",
  "rayon",
- "serde",
  "serde_json",
  "snarkrs-field",
  "snarkrs-formats",
