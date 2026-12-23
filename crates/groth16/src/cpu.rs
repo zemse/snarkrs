@@ -7,8 +7,8 @@
 
 // Not `std::time`: `Instant::now()` compiles for wasm32-unknown-unknown and then panics at
 // run time, and this backend is on the browser's path too, as the single-threaded wasm CPU
-// prover that separates what the GPU contributes from what snarkjs' 12 workers do. web-time is a re-export of `std::time` on every other target, so no
-// native number changes.
+// prover that separates what the GPU contributes from what snarkjs' 12 workers do. web-time
+// is a re-export of `std::time` on every other target, so no native number changes.
 use web_time::Instant;
 
 use crate::{

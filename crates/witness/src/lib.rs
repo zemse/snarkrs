@@ -144,7 +144,8 @@ pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, WitnessError> {
 
 pub use snarkrs_formats::wtns::wtns_bytes_of;
 
-/// [`wtns_bytes_of`] to a file, over any 32-byte scalar field. The byte image is zeroed once it is written.
+/// [`wtns_bytes_of`] to a file, over any 32-byte scalar field. The byte image is zeroed
+/// once it is written.
 ///
 /// The file is written to a stage beside `path` and renamed over it, so an error leaves
 /// `path` as it was; [`snarkrs_formats::stage`] states what that does and does not

@@ -6,8 +6,8 @@
 //! * **cold-inprocess** - every rep pays the full cost inside this process. The zkey parse,
 //!   the witness parse, backend construction and `PreparedCircuit::prepare` all sit inside
 //!   the timed region and everything is dropped afterwards, so no rep can inherit a warm
-//!   cache from the one before it. This is what a
-//!   worker that re-prepares per job does, and on a GPU it is where the key upload shows up.
+//!   cache from the one before it. This is what a worker that re-prepares per job does, and
+//!   on a GPU it is where the key upload shows up.
 //! * **cold-process** - one fresh `snarkrs groth16 prove` process per rep, timed around the
 //!   whole invocation: process start, dynamic linking, key parse, prove, JSON write, exit.
 //!   This is what a CLI prover costs, and what round 1 and `run-comparison.py` call cold.

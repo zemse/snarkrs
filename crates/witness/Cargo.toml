@@ -22,7 +22,6 @@ wasm = ["dep:wasmtime", "dep:wasmparser", "dep:sha2"]
 [dependencies]
 snarkrs-field.workspace = true
 snarkrs-formats.workspace = true
-ark-ff.workspace = true
 num-bigint.workspace = true
 serde.workspace = true
 serde_json.workspace = true

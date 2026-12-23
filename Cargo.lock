@@ -2213,7 +2213,6 @@ dependencies = [
 name = "snarkrs-witness"
 version = "0.2.0"
 dependencies = [
- "ark-ff",
  "libc",
  "num-bigint",
  "serde",

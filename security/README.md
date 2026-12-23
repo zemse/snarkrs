@@ -194,8 +194,8 @@ one function.
 looks like before phase 2, and anyone can forge against it with `A = alpha`, `B = beta`,
 `C = -L`; the Foom and Veil verifiers were drained that way (zkSecurity, February 2026).
 `ProvingKey::load` and `VerifyingKey::from_json` refuse it; the `_unchecked` loaders accept it
-for development keys. `ProvingKey::load_allowing_unblinded`, with `prove_allowing_unblinded`
-and `verify_allowing_unblinded`, skips only this comparison and runs every other check. It
+for development keys. `Blinding::AllowForBenchmarks`, passed to `ProvingKey::load_with`,
+`prove_with` and `verify_with`, skips only this comparison and runs every other check. It
 exists for the published ethproofs poseidon benchmark keys; `bench/csp` reaches it only under
 `--allow-unblinded-zkey` and labels every row it measures `unblinded`.
 
