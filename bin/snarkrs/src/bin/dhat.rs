@@ -18,6 +18,7 @@
 
 use std::path::PathBuf;
 
+use snarkrs_field::Bn254;
 use snarkrs_formats::{wtns::Witness, ProvingKey};
 use snarkrs_groth16::{cpu::CpuBackend, prove::prove, Backend, StageTimings};
 
