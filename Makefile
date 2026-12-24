@@ -76,18 +76,19 @@ TARGET_RUSTFLAGS = $(if $(findstring x86_64,$(TARGET)), -C target-feature=+adx$(
 VERSION_CMD := cargo metadata --format-version 1 --no-deps --offline | $(PYTHON) -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "snarkrs"))'
 comma := ,
 
-.PHONY: release bump version release-build release-matrix check-tag publish-dry-run github-release publish-crates npm-native npm-pack npm-version lint test deny
+.PHONY: release bump version rust-toolchain release-build release-matrix check-tag publish-dry-run github-release publish-crates npm-native npm-pack npm-version lint test deny
 
-# Crates go first and the tag last, so a tag on GitHub always means the crates are out.
-# Safe to run again after a failure: published crates are skipped and the tag is only
-# created once.
+# Checks the crates package, then pushes main and the tag. The tag does the rest in CI:
+# release.yml publishes the crates and the GitHub release, npm.yml and npm-web.yml the npm
+# packages, all by trusted publishing. Safe to run again: the tag is only created once, and
+# every publish skips what is already out.
 release:
 	@test -z "$$(git status --porcelain)" || { echo "commit or stash your changes first"; exit 1; }
 	@test "$$(git branch --show-current)" = main || { echo "release from main"; exit 1; }
 	rustup toolchain install $(RUST_TOOLCHAIN) --profile minimal --no-self-update
 	$(MAKE) publish-dry-run
+	$(MAKE) npm-version
 	git push origin main
-	$(MAKE) publish-crates
 	@v=$$($(VERSION_CMD)); \
 	git rev-parse -q --verify "refs/tags/v$$v" >/dev/null || git tag -a "v$$v" -m "v$$v"; \
 	git push origin "v$$v"
@@ -102,6 +103,9 @@ bump:
 
 version:
 	@$(VERSION_CMD)
+
+rust-toolchain:
+	@echo $(RUST_TOOLCHAIN)
 
 release-matrix:
 	@echo '{"include":[$(subst } {,}$(comma){,$(foreach t,$(RELEASE_TARGETS),{"target":"$(word 1,$(subst :, ,$(t)))"$(comma)"runner":"$(word 2,$(subst :, ,$(t)))"}))]}'
