@@ -98,6 +98,11 @@ export async function snarkjsProve(
   };
 }
 
+/// The verification key inside a zkey, as `snarkjs zkey export verificationkey` writes it.
+export async function snarkjsVkey(zkey: Uint8Array) {
+  return (await snarkjs.zKey.exportVerificationKey(zkey)) as Record<string, unknown>;
+}
+
 /// Our proof, checked by snarkjs' verifier. The other direction is in the worker. Both run,
 /// because a prover that agrees only with itself has proved nothing.
 export async function snarkjsVerify(vkey: unknown, publicSignals: unknown, proof: unknown) {

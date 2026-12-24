@@ -122,6 +122,24 @@ BN254 (the deployed circuits); `?curve=bn254` starts on BN254. BLS12-381 Anon Aa
 changes the rep count, `?warmup=N` the number of untimed reps before it, and
 `?profile=floor|raised|auto` overrides the limits profile described above.
 
+## Your own key
+
+The section under the table proves with files the visitor picks: a `.zkey`, a `.wtns` and
+optionally `verification_key.json`, on either curve. The files are read in the tab, by the page
+and its worker, and never sent anywhere. The run is a one-row run of the same code as the
+catalogue's (`src/lib/runner.svelte.ts`), so the warm-ups, the medians, snarkjs beside it and
+both verifiers are the same, and it leaves the catalogue's rows and headline alone. Without a
+verification key, snarkjs takes one out of the zkey; a given one has to equal it.
+
+`src/lib/own.ts` reads only the headers when a file is picked and refuses a file of another kind,
+a PLONK or FFLONK key, another curve, a witness for another curve or of another length, a key
+over 2 GB and a circuit over the device's binding limit. A witness of the right length that does
+not satisfy the circuit is found by proving; snarkjs then proves once from the same files, so
+that a bad witness is not reported as a bad prover or the other way round.
+
+`npm run test:own-key -- --bn254 <artifact dir> --bls12381 <artifact dir>` drives all of this in
+Chrome, downloads and refusals included.
+
 ## Estimates
 
 The ETA has to guess at two things and guesses at them differently. **Download** is measured:

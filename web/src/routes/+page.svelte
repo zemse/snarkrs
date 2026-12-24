@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Run } from '#lib/runner.svelte.ts';
+  import { checkOwn, curveLabel, tooLarge, type OwnFiles, type OwnKey } from '#lib/own.ts';
   import { bytes, count, duration, ms, ratioLabel } from '#lib/format.ts';
   import { checkSupport, type Support } from '#lib/support.ts';
 
@@ -27,9 +28,9 @@
   const diagAlways =
     typeof location !== 'undefined' && new URLSearchParams(location.search).get('diag') === '1';
   let copied = $state(false);
-  async function copyDiag() {
+  async function copyDiag(r: Run) {
     try {
-      await navigator.clipboard.writeText(run.diagnostics);
+      await navigator.clipboard.writeText(r.diagnostics);
       copied = true;
       setTimeout(() => (copied = false), 2000);
     } catch {
@@ -42,11 +43,46 @@
   /// rather than an appendix to it.
   const traced = $derived(run.rows.some((r) => r.trace));
 
-  const failed = $derived(
-    run.fatal != null || run.rows.some((r) => r.status === 'error')
-  );
+  const failedRun = (r: Run) => r.fatal != null || r.rows.some((x) => x.status === 'error');
+  const failed = $derived(failedRun(run));
 
-  const busy = $derived(run.busy);
+  // The visitor's own key. Each picked file is checked as it is picked, and each proof is a
+  // `Run` of its own with one row, so the catalogue's rows and headline never include it.
+  let zkeyFile: File | null = null;
+  let wtnsFile: File | null = null;
+  let vkeyFile: File | null = null;
+  let ownKey = $state.raw<OwnKey | null>(null);
+  // Raw, because a proxy of the verification key cannot be posted to the worker.
+  let ownFiles = $state.raw<OwnFiles | null>(null);
+  let ownError = $state<string | null>(null);
+  let own = $state.raw<Run | null>(null);
+  let picks = 0;
+  async function picked() {
+    const pick = ++picks;
+    ownKey = ownFiles = ownError = own = null;
+    try {
+      const r = await checkOwn(zkeyFile, wtnsFile, vkeyFile);
+      if (pick !== picks) return;
+      ownKey = r.key ?? null;
+      ownFiles = r.files ?? null;
+      ownError = r.files ? tooLarge(r.files.circuit, run.bindingLimit) : null;
+    } catch (e: any) {
+      if (pick === picks) ownError = String(e?.message ?? e);
+    }
+  }
+  const file = (e: Event) => (e.currentTarget as HTMLInputElement).files?.[0] ?? null;
+  function proveOwn() {
+    if (!ownFiles || busy) return;
+    own = new Run(ownFiles);
+    own.plan(run.bindingLimit);
+    own.constantWork = run.constantWork;
+    own.start();
+  }
+  // snarkjs writes both files with one space of indent.
+  const download = (v: unknown) =>
+    `data:application/json,${encodeURIComponent(JSON.stringify(v, null, 1))}`;
+
+  const busy = $derived(run.busy || !!own?.busy);
   // Capped just short of full until the run says it is done. The ring is priced from
   // estimates, so a run that outlasts them would otherwise show a full ring with circuits
   // still to prove, which is the one thing a progress indicator must never say.
@@ -62,6 +98,76 @@
   const CIRC = 2 * Math.PI * R;
   const TICKS = Array.from({ length: 41 }, (_, i) => 135 + (i * 270) / 40);
 </script>
+
+{#snippet table(r: Run)}
+  <table>
+    <thead>
+      <tr>
+        <th>circuit</th>
+        <th class="n">constraints</th>
+        <th class="n">snarkjs</th>
+        <th class="n">WebGPU</th>
+        <th class="n">GPU upload</th>
+        <th class="n">result</th>
+      </tr>
+    </thead>
+    <tbody>
+      {#each r.rows as row (row.circuit.name)}
+        <tr class={row.status}>
+          <td>
+            <strong>{row.circuit.label}</strong>
+            <span class="fine">{row.circuit.blurb}</span>
+            {#if row.error}<span class="fine bad">{row.error}</span>{/if}
+            {#if row.note}<span class="fine warn">{row.note}</span>{/if}
+          </td>
+          <td class="n">{count(row.circuit.constraints)}</td>
+          <td class="n sjnum">{ms(row.snarkjsMs)}</td>
+          <td class="n gpunum">
+            {ms(row.webgpuMs)}
+            {#if row.constantWork !== undefined}
+              <span class="fine">{row.constantWork ? 'constant-work' : 'variable-work'}</span>
+            {/if}
+          </td>
+          <td class="n dim">{ms(row.prepareMs)}</td>
+          <td class="n">
+            {#if row.status === 'done' && row.snarkjsMs && row.webgpuMs}
+              {const l = $derived(ratioLabel(row.snarkjsMs / row.webgpuMs))}
+              <span class={['pill', { bad: !l.faster }]}>{l.x}</span>
+              {#if row.crossVerified}<span class="fine ok">both verified</span>{/if}
+            {:else if row.status === 'downloading'}
+              <span class="fine">{bytes(row.downloaded)} of {bytes(row.circuit.zkeyBytes + row.circuit.wtnsBytes)}</span>
+            {:else if row.status === 'webgpu'}
+              <span class="fine">on the GPU</span>
+            {:else if row.status === 'snarkjs'}
+              <span class="fine">on snarkjs</span>
+            {:else if row.status === 'skipped'}
+              <span class="fine">not run</span>
+            {:else if row.status === 'error'}
+              <span class="fine bad">failed</span>
+            {:else}
+              <span class="fine dim">queued · {bytes(row.circuit.zkeyBytes)}</span>
+            {/if}
+          </td>
+        </tr>
+      {/each}
+    </tbody>
+  </table>
+{/snippet}
+
+{#snippet diagnostics(r: Run, open: boolean)}
+  <details class="diag" {open}>
+    <summary>diagnostics</summary>
+    {#if failedRun(r)}
+      <p class="fine">
+        Something failed on this device. Copying this and sending it is the whole bug
+        report: it carries the browser, the GPU, every limit the device granted, the
+        self-test verdicts and each circuit's outcome.
+      </p>
+    {/if}
+    <button class="link" onclick={() => copyDiag(r)}>{copied ? 'copied' : 'copy to clipboard'}</button>
+    <pre>{r.diagnostics}</pre>
+  </details>
+{/snippet}
 
 <main>
   <header>
@@ -113,7 +219,7 @@
       </svg>
 
       <button
-        class={['go', { busy }]}
+        class={['go', { busy: run.busy }]}
         disabled={supported === false || busy}
         onclick={() => run.start()}
       >
@@ -222,77 +328,76 @@
 
   {#if run.rows.length}
     <section class="results">
-      <table>
-        <thead>
-          <tr>
-            <th>circuit</th>
-            <th class="n">constraints</th>
-            <th class="n">snarkjs</th>
-            <th class="n">WebGPU</th>
-            <th class="n">GPU upload</th>
-            <th class="n">result</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each run.rows as row (row.circuit.name)}
-            <tr class={row.status}>
-              <td>
-                <strong>{row.circuit.label}</strong>
-                <span class="fine">{row.circuit.blurb}</span>
-                {#if row.error}<span class="fine bad">{row.error}</span>{/if}
-                {#if row.note}<span class="fine warn">{row.note}</span>{/if}
-              </td>
-              <td class="n">{count(row.circuit.constraints)}</td>
-              <td class="n sjnum">{ms(row.snarkjsMs)}</td>
-              <td class="n gpunum">
-                {ms(row.webgpuMs)}
-                {#if row.constantWork !== undefined}
-                  <span class="fine">{row.constantWork ? 'constant-work' : 'variable-work'}</span>
-                {/if}
-              </td>
-              <td class="n dim">{ms(row.prepareMs)}</td>
-              <td class="n">
-                {#if row.status === 'done' && row.snarkjsMs && row.webgpuMs}
-                  {const l = $derived(ratioLabel(row.snarkjsMs / row.webgpuMs))}
-                  <span class={['pill', { bad: !l.faster }]}>{l.x}</span>
-                  {#if row.crossVerified}<span class="fine ok">both verified</span>{/if}
-                {:else if row.status === 'downloading'}
-                  <span class="fine">{bytes(row.downloaded)} of {bytes(row.circuit.zkeyBytes + row.circuit.wtnsBytes)}</span>
-                {:else if row.status === 'webgpu'}
-                  <span class="fine">on the GPU</span>
-                {:else if row.status === 'snarkjs'}
-                  <span class="fine">on snarkjs</span>
-                {:else if row.status === 'skipped'}
-                  <span class="fine">not run</span>
-                {:else if row.status === 'error'}
-                  <span class="fine bad">failed</span>
-                {:else}
-                  <span class="fine dim">queued · {bytes(row.circuit.zkeyBytes)}</span>
-                {/if}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
+      {@render table(run)}
     </section>
   {/if}
+
+  <section class="own">
+    <h2>Your own key</h2>
+    <p class="fine">
+      Prove with your own snarkjs files, on either curve, and run snarkjs beside it as above.
+      The files never leave this tab: they are read from your disk by this page and nothing is
+      uploaded.
+    </p>
+    <div class="files">
+      <label>
+        Proving key (.zkey)
+        <input type="file" disabled={busy} onchange={(e) => { zkeyFile = file(e); picked(); }} />
+      </label>
+      <label>
+        Witness (.wtns)
+        <input type="file" disabled={busy} onchange={(e) => { wtnsFile = file(e); picked(); }} />
+      </label>
+      <label>
+        verification_key.json (optional)
+        <input
+          type="file"
+          accept=".json,application/json"
+          disabled={busy}
+          onchange={(e) => { vkeyFile = file(e); picked(); }}
+        />
+      </label>
+    </div>
+    <button
+      class="prove"
+      disabled={!supported || busy || !ownFiles || ownError != null}
+      onclick={proveOwn}
+    >
+      Prove
+    </button>
+    {#if ownError}
+      <p class="bad">{ownError}</p>
+    {:else if own?.fatal}
+      <p class="bad">{own.fatal}</p>
+    {:else if own?.rows[0].status === 'skipped'}
+      <p class="bad">{own.rows[0].note}</p>
+    {:else if own?.activity}
+      <p class="what">{own.activity}</p>
+      {#if own.etaMs != null}<p class="fine">about {duration(own.etaMs)} left</p>{/if}
+    {:else if ownKey && !own}
+      <p class="fine">
+        {curveLabel(ownKey.curve)}, {count(ownKey.constraints)} constraints, {count(ownKey.wires)} wires,
+        {count(ownKey.nPublic)} public {ownKey.nPublic === 1 ? 'signal' : 'signals'}
+      </p>
+    {/if}
+    {#if own && own.rows[0].status !== 'skipped'}
+      <div class="results">{@render table(own)}</div>
+      {#if own.rows[0].proof}
+        <p class="fine">
+          <a href={download(own.rows[0].proof.proof)} download="proof.json">proof.json</a> ·
+          <a href={download(own.rows[0].proof.publicSignals)} download="public.json">public.json</a>
+          from the last WebGPU proof
+        </p>
+      {/if}
+      {#if failedRun(own) || own.rows[0].trace}{@render diagnostics(own, true)}{/if}
+    {/if}
+  </section>
 
   {#if failed || run.env?.selftest || diagAlways || traced}
     <!-- Open, and on by default, whenever anything failed. A diagnosis nobody can reach
          without being handed a query parameter is a diagnosis that only reaches the people
          who already know to ask for one. -->
-    <details class="diag" open={failed || traced}>
-      <summary>diagnostics</summary>
-      {#if failed}
-        <p class="fine">
-          Something failed on this device. Copying this and sending it is the whole bug
-          report: it carries the browser, the GPU, every limit the device granted, the
-          self-test verdicts and each circuit's outcome.
-        </p>
-      {/if}
-      <button class="link" onclick={copyDiag}>{copied ? 'copied' : 'copy to clipboard'}</button>
-      <pre>{run.diagnostics}</pre>
-    </details>
+    {@render diagnostics(run, failed || traced)}
   {/if}
 
   <footer>
@@ -654,6 +759,59 @@
   tr.snarkjs {
     background: #141c2c;
   }
+  .own {
+    margin-top: 1.5rem;
+    text-align: center;
+  }
+  .own h2 {
+    margin: 0 0 0.4rem;
+    font-size: 1rem;
+    font-weight: 600;
+  }
+  .own > p {
+    max-width: 34rem;
+    margin: 0.4rem auto;
+  }
+  .own .results {
+    margin-top: 1rem;
+    text-align: left;
+  }
+  .files {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 1rem;
+    margin: 1rem 0;
+    padding: 1rem;
+    text-align: left;
+    font-size: 0.84rem;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+  }
+  .files input {
+    display: block;
+    width: 100%;
+    margin-top: 0.4rem;
+    font: inherit;
+    font-size: 0.77rem;
+    color: var(--dim);
+  }
+  .prove {
+    padding: 0.5rem 1.6rem;
+    border-radius: 99px;
+    border: 1px solid #24304a;
+    background: linear-gradient(180deg, #131b2b, #0d1421);
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .prove:not(:disabled):hover {
+    border-color: var(--gpu);
+  }
+  .prove:disabled {
+    color: var(--dim);
+    cursor: default;
+  }
   .pill {
     display: inline-block;
     padding: 0.15rem 0.55rem;
@@ -732,6 +890,9 @@
   }
 
   .verdict {
+      grid-template-columns: 1fr;
+    }
+    .files {
       grid-template-columns: 1fr;
     }
     th:nth-child(2),

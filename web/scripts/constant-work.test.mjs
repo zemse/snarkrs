@@ -270,7 +270,8 @@ async function runner(options = {}) {
     './prover': { Prover },
     './snarkjs': {
       snarkjsProve: async () => ({ ...proof, ms: [3, 3] }),
-      snarkjsVerify: async () => true
+      snarkjsVerify: async () => true,
+      snarkjsVkey: async () => ({})
     },
     ...(options.imports ?? {})
   });
@@ -383,6 +384,7 @@ test('page renders the selection, lock, warning and actual result mode', async (
   f.run.constantWork = false;
   const load = modules({}, {
     '#lib/runner.svelte.ts': { Run: class { constructor() { return f.run; } } },
+    '#lib/own.ts': { checkOwn: async () => ({}), curveLabel: (c) => c, tooLarge: () => null },
     '#lib/support.ts': { checkSupport: async () => ({ ok: false }) },
     '#lib/format.ts': await importFormat()
   });

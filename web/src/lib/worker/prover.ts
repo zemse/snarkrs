@@ -156,9 +156,49 @@ export function zkeyCurve(head: Uint8Array): Curve | null {
   throw new Error('zkey: no section 2');
 }
 
+/// One of the two big files, wherever it comes from: a URL or a `File` the visitor picked.
+/// `name` is what an error calls it.
+type Source = {
+  name: string;
+  open: () => Promise<{ len: number; body: ReadableStream<Uint8Array> }>;
+};
+
 type Sink = { alloc: (n: number) => number; free: (p: number, n: number) => void };
 
-/// Streams a URL straight into wasm linear memory and returns the pointer.
+const fromFile = (file: File): Source => ({
+  name: file.name,
+  open: async () => ({ len: file.size, body: file.stream() })
+});
+
+const fromUrl = (url: string): Source => ({
+  name: url,
+  async open() {
+    const r = await fetch(url).catch((e) => {
+      // A CORS rejection reaches JavaScript as a bare TypeError reading "Failed to fetch",
+      // with the real reason left in the console where a visitor will not look. Since the one
+      // way this page fails on a fresh deployment is a bucket without a CORS rule, say so
+      // rather than making someone match a generic network error to a config file.
+      const cross = new URL(url, self.location.href).origin !== self.location.origin;
+      throw new Error(
+        cross
+          ? `could not fetch ${url}: ${e?.message ?? e}. The artifact host has to allow ` +
+              `cross-origin reads from ${self.location.origin}; see web/s3-cors.json.`
+          : `could not fetch ${url}: ${e?.message ?? e}`
+      );
+    });
+    if (!r.ok) throw new Error(`${url}: ${r.status} ${r.statusText}`);
+    const len = Number(r.headers.get('content-length') ?? 0);
+    if (!len) {
+      // Without a length there is nothing to reserve up front, and buffering the body to find
+      // out is exactly the second copy `streamInto` exists to avoid. S3 always sends one; a
+      // proxy that strips it is a misconfiguration worth failing loudly on.
+      throw new Error(`${url}: no content-length, so the size cannot be reserved up front`);
+    }
+    return { len, body: r.body! };
+  }
+});
+
+/// Streams a source straight into wasm linear memory and returns the pointer.
 ///
 /// The two rules here are the entire reason this is not
 /// `new Uint8Array(await r.arrayBuffer())` handed to a `&[u8]` parameter.
@@ -178,35 +218,16 @@ type Sink = { alloc: (n: number) => number; free: (p: number, n: number) => void
 /// The sink is picked from the body's first bytes (`pick` returns `null` for "more"), which
 /// is how a zkey chooses its package before anything is allocated in either.
 async function streamInto(
-  url: string,
+  source: Source,
   pick: (head: Uint8Array) => Promise<Sink | null>,
   onProgress: (done: number, total: number) => void
 ) {
   const t0 = performance.now();
-  const r = await fetch(url).catch((e) => {
-    // A CORS rejection reaches JavaScript as a bare TypeError reading "Failed to fetch",
-    // with the real reason left in the console where a visitor will not look. Since the one
-    // way this page fails on a fresh deployment is a bucket without a CORS rule, say so
-    // rather than making someone match a generic network error to a config file.
-    const cross = new URL(url, self.location.href).origin !== self.location.origin;
-    throw new Error(
-      cross
-        ? `could not fetch ${url}: ${e?.message ?? e}. The artifact host has to allow ` +
-            `cross-origin reads from ${self.location.origin}; see web/s3-cors.json.`
-        : `could not fetch ${url}: ${e?.message ?? e}`
-    );
-  });
-  if (!r.ok) throw new Error(`${url}: ${r.status} ${r.statusText}`);
-  const len = Number(r.headers.get('content-length') ?? 0);
-  if (!len) {
-    // Without a length there is nothing to reserve up front, and buffering the body to find
-    // out is exactly the second copy this function exists to avoid. S3 always sends one; a
-    // proxy that strips it is a misconfiguration worth failing loudly on.
-    throw new Error(`${url}: no content-length, so the size cannot be reserved up front`);
-  }
+  const { name } = source;
+  const { len, body } = await source.open();
 
   // The first chunks are held in JS until `pick` has seen enough of them; a few KiB at most.
-  const reader = r.body!.getReader();
+  const reader = body.getReader();
   const early: Uint8Array[] = [];
   let head = new Uint8Array(0);
   let sink: Sink | null = null;
@@ -223,7 +244,7 @@ async function streamInto(
     }
     sink = await pick(head);
     if (!sink && (done || head.length >= 1 << 20)) {
-      throw new Error(`${url}: could not tell which prover this file is for from its head`);
+      throw new Error(`${name}: could not tell which prover this file is for from its head`);
     }
   }
 
@@ -232,13 +253,13 @@ async function streamInto(
   // value and not an abort because the alternative on a phone that is out of memory is the
   // worker dying with a bare `RuntimeError: unreachable`; see `alloc` in wasm.rs.
   if (!ptr) {
-    throw new Error(`${url}: could not reserve ${len} bytes of wasm memory to stream it into`);
+    throw new Error(`${name}: could not reserve ${len} bytes of wasm memory to stream it into`);
   }
   try {
     let off = 0;
     const put = (value: Uint8Array) => {
       if (off + value.length > len) {
-        throw new Error(`${url}: body is longer than the ${len} bytes it declared`);
+        throw new Error(`${name}: body is longer than the ${len} bytes it declared`);
       }
       new Uint8Array(active().wasm_memory().buffer, ptr, len).set(value, off);
       off += value.length;
@@ -250,12 +271,78 @@ async function streamInto(
       if (done) break;
       put(value);
     }
-    if (off !== len) throw new Error(`${url}: got ${off} bytes, content-length said ${len}`);
+    if (off !== len) throw new Error(`${name}: got ${off} bytes, content-length said ${len}`);
   } catch (e) {
     sink.free(ptr, len);
     throw e;
   }
   return { ptr, len, ms: performance.now() - t0 };
+}
+
+/// Parses a key and its witness into the package the key's head names.
+///
+/// The key's head picks the package: BN254 keys go to the package `init` loaded, BLS12-381
+/// keys to the second one, loaded and given its own device the first time one arrives.
+///
+/// Returns the raw bytes as well, because snarkjs needs the same two files and downloading
+/// them twice would be both slow and a different test. They leave wasm as a copy; that is
+/// unavoidable, since snarkjs cannot read another module's linear memory.
+async function take(
+  zkey: Source,
+  wtns: Source,
+  keepZkey: boolean,
+  emit: (p: unknown) => void
+) {
+  const z = await streamInto(
+    zkey,
+    async (head) => {
+      const c = zkeyCurve(head);
+      if (!c) return null;
+      if (c === 'bls12381') {
+        const named = (await ensureBls()).zkey_curve(head);
+        if (named !== c) throw new Error(`${zkey.name}: n8q is BLS12-381's but q is ${named}'s`);
+      }
+      curve = c;
+      return c === 'bls12381'
+        ? { alloc: bls().bls_alloc, free: bls().bls_free }
+        : { alloc: w().zkey_alloc, free: w().bytes_free };
+    },
+    (d, t) => emit({ file: 'zkey', done: d, total: t })
+  );
+  // Copied out before `zkey_take` consumes the allocation. snarkjs gets this array.
+  const zkeyBytes = new Uint8Array(new Uint8Array(active().wasm_memory().buffer, z.ptr, z.len));
+  const tz = performance.now();
+  if (curve === 'bls12381') bls().bls_zkey_take(z.ptr, z.len);
+  else w().zkey_take(z.ptr, z.len);
+  const zkeyParseMs = performance.now() - tz;
+
+  const wt = await streamInto(
+    wtns,
+    async () =>
+      curve === 'bls12381'
+        ? { alloc: bls().bls_alloc, free: bls().bls_free }
+        : { alloc: w().wtns_alloc, free: w().bytes_free },
+    (d, t) => emit({ file: 'wtns', done: d, total: t })
+  );
+  const wtnsBytes = new Uint8Array(new Uint8Array(active().wasm_memory().buffer, wt.ptr, wt.len));
+  if (curve === 'bls12381') bls().bls_wtns_take(wt.ptr, wt.len);
+  else w().wtns_take(wt.ptr, wt.len);
+
+  // Trace mode runs no snarkjs, so nobody on the main thread wants the key. Keeping it
+  // here instead of transferring it out is what lets the CPU control re-parse it later
+  // without a second download or a second copy: `zkey_take` consumed the wasm-side
+  // allocation and `cpu_prepare` consumes the parse.
+  if (keepZkey) traceZkey = zkeyBytes;
+
+  return {
+    zkeyBytes: keepZkey ? undefined : zkeyBytes,
+    wtnsBytes,
+    zkeyParseMs,
+    downloadMs: z.ms + wt.ms,
+    downloadedBytes: z.len + wt.len,
+    curve,
+    memBytes: active().wasm_memory_bytes()
+  };
 }
 
 type Args = Record<string, any>;
@@ -318,50 +405,15 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
   /// something snarkjs does inside `groth16.prove` either. It is timed separately because
   /// the page shows it, and because the observed throughput is what the ETA runs on.
   ///
-  /// Returns the raw bytes as well, because snarkjs needs the same two files and downloading
-  /// them twice would be both slow and a different test. They leave wasm as a copy; that is
-  /// unavoidable, since snarkjs cannot read another module's linear memory.
-  ///
-  /// The key's head picks the package: BN254 keys go to the package `init` loaded, BLS12-381
-  /// keys to the second one, loaded and given its own device the first time one arrives.
+  /// Returns what `take` does, with the vkey and the public signals beside it.
   async load({ base, name, keepZkey }, emit) {
     const t0 = performance.now();
-    const z = await streamInto(
-      `${base}/${name}/circuit.zkey`,
-      async (head) => {
-        const c = zkeyCurve(head);
-        if (!c) return null;
-        if (c === 'bls12381') {
-          const named = (await ensureBls()).zkey_curve(head);
-          if (named !== c) throw new Error(`${name}: n8q is BLS12-381's but q is ${named}'s`);
-        }
-        curve = c;
-        return c === 'bls12381'
-          ? { alloc: bls().bls_alloc, free: bls().bls_free }
-          : { alloc: w().zkey_alloc, free: w().bytes_free };
-      },
-      (d, t) => emit({ file: 'zkey', done: d, total: t })
+    const loaded = await take(
+      fromUrl(`${base}/${name}/circuit.zkey`),
+      fromUrl(`${base}/${name}/circuit.wtns`),
+      !!keepZkey,
+      emit
     );
-    // Copied out before `zkey_take` consumes the allocation. snarkjs gets this array.
-    const zkeyBytes = new Uint8Array(new Uint8Array(active().wasm_memory().buffer, z.ptr, z.len));
-    const tz = performance.now();
-    if (curve === 'bls12381') bls().bls_zkey_take(z.ptr, z.len);
-    else w().zkey_take(z.ptr, z.len);
-    const zkeyParseMs = performance.now() - tz;
-
-    const wt = await streamInto(
-      `${base}/${name}/circuit.wtns`,
-      async () =>
-        curve === 'bls12381'
-          ? { alloc: bls().bls_alloc, free: bls().bls_free }
-          : { alloc: w().wtns_alloc, free: w().bytes_free },
-      (d, t) => emit({ file: 'wtns', done: d, total: t })
-    );
-    const wtnsBytes = new Uint8Array(
-      new Uint8Array(active().wasm_memory().buffer, wt.ptr, wt.len)
-    );
-    if (curve === 'bls12381') bls().bls_wtns_take(wt.ptr, wt.len);
-    else w().wtns_take(wt.ptr, wt.len);
 
     // Small enough to keep as JSON. The vkey is what both provers get verified against.
     const [vkey, publicSignals] = await Promise.all(
@@ -374,25 +426,12 @@ const handlers: Record<string, (a: Args, emit: (p: unknown) => void) => Promise<
         return r.json();
       })
     );
+    return { ...loaded, vkey, publicSignals, totalMs: performance.now() - t0 };
+  },
 
-    // Trace mode runs no snarkjs, so nobody on the main thread wants the key. Keeping it
-    // here instead of transferring it out is what lets the CPU control re-parse it later
-    // without a second download or a second copy: `zkey_take` consumed the wasm-side
-    // allocation and `cpu_prepare` consumes the parse.
-    if (keepZkey) traceZkey = zkeyBytes;
-
-    return {
-      zkeyBytes: keepZkey ? undefined : zkeyBytes,
-      wtnsBytes,
-      vkey,
-      publicSignals,
-      zkeyParseMs,
-      downloadMs: z.ms + wt.ms,
-      downloadedBytes: z.len + wt.len,
-      totalMs: performance.now() - t0,
-      curve,
-      memBytes: active().wasm_memory_bytes()
-    };
+  /// The same from two files the visitor picked, read in this worker and sent nowhere.
+  async load_files({ zkey, wtns, keepZkey }, emit) {
+    return take(fromFile(zkey), fromFile(wtns), !!keepZkey, emit);
   },
 
   /// Uploads every base vector and both twiddle tables to the GPU. This is the cost snarkjs

@@ -84,6 +84,10 @@ export class Prover {
   load(base: string, name: string, onProgress: (p: any) => void, keepZkey = false) {
     return this.call('load', { base, name, keepZkey }, onProgress);
   }
+  /// The same from the visitor's own files, which the worker reads itself.
+  loadFiles(zkey: File, wtns: File, onProgress: (p: any) => void, keepZkey = false) {
+    return this.call('load_files', { zkey, wtns, keepZkey }, onProgress);
+  }
   prepare(constantWork = false) {
     return this.call('prepare', { constantWork });
   }

@@ -18,7 +18,8 @@ import {
 } from './circuits';
 import { Estimator } from './estimate';
 import { Prover } from './prover';
-import { snarkjsProve, snarkjsVerify } from './snarkjs';
+import { Refusal, sameVkey, tooLarge, type OwnFiles } from './own';
+import { snarkjsProve, snarkjsVerify, snarkjsVkey } from './snarkjs';
 import { count, median } from './format';
 import { visible, Discards } from './visibility';
 
@@ -54,6 +55,8 @@ export type Row = {
   trace?: { gpu?: string; cpu?: string; error?: string };
   /// Each prover's proof, checked by the other one's verifier.
   crossVerified?: boolean;
+  /// Our last timed proof, once both verifiers accepted it.
+  proof?: { proof: unknown; publicSignals: unknown };
   note?: string;
   error?: string;
   /// Reps finished so far on each side, warm-ups included. Only the ETA reads these: a
@@ -112,6 +115,8 @@ export class Run {
   env = $state<any>(null);
   fatal = $state<string | null>(null);
 
+  /// The visitor's files, when this run is of their key and not of the catalogue.
+  private readonly own: OwnFiles | null = null;
   private est = new Estimator();
   private selectedConstantWork = $state(false);
   private usedConstantWork = $state(false);
@@ -195,6 +200,12 @@ export class Run {
     import.meta.env.VITE_ARTIFACT_BASE ??
     (import.meta.env.DEV ? '/s3/artifacts' : 'https://gpu-snark-bench.s3.amazonaws.com/artifacts');
 
+  constructor(own?: OwnFiles) {
+    if (!own) return;
+    this.own = own;
+    this.rows = [{ circuit: own.circuit, status: 'pending', downloaded: 0 }];
+  }
+
   get circuits() {
     return selectCircuits(q(), this.selectedCurve);
   }
@@ -222,7 +233,7 @@ export class Run {
     this.bindingLimit = limit;
     for (const r of this.rows) {
       if (r.status !== 'pending' && r.status !== 'skipped') continue;
-      const why = cannotRun(r.circuit, limit);
+      const why = (this.own ? tooLarge : cannotRun)(r.circuit, limit);
       r.status = why ? 'skipped' : 'pending';
       // Only a row that cannot run says why. A row that runs because this GPU offers more
       // than the specification's floor used to carry a note saying so, and on the machines
@@ -325,6 +336,7 @@ export class Run {
       r.webgpuDone = r.snarkjsDone = undefined;
       r.constantWork = undefined;
       r.stages = undefined;
+      r.proof = undefined;
       r.error = undefined;
       r.note = undefined;
     }
@@ -599,22 +611,22 @@ export class Run {
     if (this.supportsConstantWork) row.constantWork = constantWork;
     try {
       row.status = 'downloading';
-      this.activity = `downloading ${c.label} (${(c.zkeyBytes / 1024 ** 2).toFixed(0)} MB)`;
-      const loaded = await p.load(
-        this.base,
-        c.name,
-        (pr: any) => {
-          // zkey then witness, so the bar covers both files rather than resetting between them.
-          const done = pr.file === 'zkey' ? pr.done : c.zkeyBytes + pr.done;
-          row.downloaded = done;
-          this.recomputeEta();
-        },
-        this.traceMode
-      );
+      this.activity = `${this.own ? 'reading' : 'downloading'} ${c.label} (${(c.zkeyBytes / 1024 ** 2).toFixed(0)} MB)`;
+      const onProgress = (pr: any) => {
+        // zkey then witness, so the bar covers both files rather than resetting between them.
+        const done = pr.file === 'zkey' ? pr.done : c.zkeyBytes + pr.done;
+        row.downloaded = done;
+        this.recomputeEta();
+      };
+      const loaded = this.own
+        ? await p.loadFiles(this.own.zkey, this.own.wtns, onProgress, this.traceMode)
+        : await p.load(this.base, c.name, onProgress, this.traceMode);
       row.downloaded = loaded.downloadedBytes;
       row.downloadMs = loaded.downloadMs;
-      this.est.observeDownload(loaded.downloadedBytes, loaded.downloadMs);
-      this.mbits = this.est.mbitsPerSecond;
+      if (!this.own) {
+        this.est.observeDownload(loaded.downloadedBytes, loaded.downloadMs);
+        this.mbits = this.est.mbitsPerSecond;
+      }
 
       // ---- our side first, as asked. -------------------------------------------------
       row.status = 'webgpu';
@@ -662,6 +674,8 @@ export class Run {
         return;
       }
 
+      if (this.own) loaded.vkey = await this.ownVkey(loaded.zkeyBytes);
+
       const ours: number[] = [];
       let ourProof: any = null;
       const gpuDiscards = new Discards(this.reps + 5);
@@ -673,7 +687,9 @@ export class Run {
         // lines sit in the same place on screen one after the other and a reader comparing
         // them should not have to know that one of them hides its warm-up.
         this.activity = `${c.label}: proving on the GPU (${i + 1}/${this.warmup + this.reps})`;
-        const r = await this.timed(this.est.proveMs('webgpu', c), () => p.prove(constantWork));
+        const r = await this.timed(this.est.proveMs('webgpu', c), () =>
+          p.prove(constantWork)
+        ).catch((e) => this.blameWitness(e, loaded));
         if (i >= this.warmup && document.visibilityState !== 'visible') {
           gpuDiscards.count(`${c.label} on the GPU`);
           continue;
@@ -753,6 +769,7 @@ export class Run {
         throw new Error(`cross-verification failed: ${why}`);
       }
 
+      row.proof = { proof: ourProof.proof, publicSignals: ourProof.publicSignals };
       row.status = 'done';
     } catch (e: any) {
       const msg = String(e?.message ?? e);
@@ -762,7 +779,13 @@ export class Run {
       // granted less than it advertised, or some other buffer was the one that did not fit.
       // Either way it is a capacity fact, not a failure, and a red error row would say the
       // wrong thing about a prover that behaved correctly.
-      if (/over the \d+ byte (storage binding|buffer) limit/.test(msg)) {
+      if (e instanceof Refusal) {
+        row.status = 'skipped';
+        row.note = msg;
+      } else if (this.own && /could not reserve|allocation failed/i.test(msg)) {
+        row.status = 'skipped';
+        row.note = `this key is too large for this tab's memory: ${msg}`;
+      } else if (/over the \d+ byte (storage binding|buffer) limit/.test(msg)) {
         row.status = 'skipped';
         row.note = `could not run on this device: ${msg}`;
       } else if (/device was lost/.test(msg)) {
@@ -795,6 +818,40 @@ export class Run {
         (this.env.cleanupErrors ??= []).push({ circuit: c.name, error: String(e?.message ?? e) });
       }
     }
+  }
+
+  /// What both provers' proofs from the visitor's key are checked against: the key's own
+  /// verification key, or the one they gave once it is seen to be the same.
+  private async ownVkey(zkey: Uint8Array) {
+    const vkey = await snarkjsVkey(zkey);
+    const given = this.own?.vkey;
+    if (!given) return vkey;
+    if (!sameVkey(vkey, given)) {
+      throw new Refusal('that verification key is not the one inside this proving key');
+    }
+    return given;
+  }
+
+  /// A proof our own check refused says either that the witness does not satisfy the circuit
+  /// or that this prover is wrong here. A catalogue witness is known good; for the visitor's,
+  /// one snarkjs proof tells the two apart.
+  private async blameWitness(e: unknown, loaded: any): Promise<never> {
+    if (this.own && /witness does not satisfy/.test(String((e as Error)?.message ?? e))) {
+      this.activity = 'that proof does not verify; asking snarkjs about the witness';
+      await snarkjsProve(loaded.zkeyBytes, loaded.wtnsBytes, loaded.vkey, 0, 1, () => {}).catch((s) => {
+        if (!/did not verify its own proof/.test(String(s?.message ?? s))) throw e;
+        throw new Refusal(
+          'the witness does not match the key: it does not satisfy the circuit, and snarkjs\u2019 ' +
+            'proof from the same files does not verify either'
+        );
+      });
+    }
+    throw e;
+  }
+
+  /// Bytes still to fetch, priced. The visitor's own files are read from disk.
+  private fetchMs(bytes: number) {
+    return this.own ? 0 : this.est.downloadMs(bytes);
   }
 
   /// Runs one awaited step with its estimated cost declared, so the ETA can keep counting
@@ -839,7 +896,7 @@ export class Run {
     for (const row of this.rows) {
       if (row.status === 'skipped') continue;
       const c = row.circuit;
-      const dl = this.est.downloadMs(c.zkeyBytes + c.wtnsBytes);
+      const dl = this.fetchMs(c.zkeyBytes + c.wtnsBytes);
       const prep = this.est.prepareMs(c);
       const gpu = this.est.proveMs('webgpu', c) * all;
       const sj = this.est.proveMs('snarkjs', c) * all;
@@ -850,7 +907,7 @@ export class Run {
         done += dl + prep + gpu + sj;
         continue;
       }
-      done += this.est.downloadMs(Math.min(row.downloaded, c.zkeyBytes + c.wtnsBytes));
+      done += this.fetchMs(Math.min(row.downloaded, c.zkeyBytes + c.wtnsBytes));
       if (row.prepareMs != null) done += prep;
       done += this.est.proveMs('webgpu', c) * Math.min(all, row.webgpuDone ?? 0);
       done += this.est.proveMs('snarkjs', c) * Math.min(all, row.snarkjsDone ?? 0);
