@@ -177,6 +177,14 @@ Witness from memory: `prove` takes the witness as `&[Fr]`, so it never has to be
 file. A witness generator written in Rust for your circuit can hand it over directly (see
 [`readme_library_usage.rs`](crates/lib/examples/readme_library_usage.rs)).
 
+In the browser, [`@snarkrs/web`](npm/web) is the WebGPU prover for BN254 and BLS12-381 keys
+(Chrome, Edge, Safari 26+):
+
+```js
+const prover = await Prover.load(zkeyBytes); // from "@snarkrs/web"
+const { proof, publicSignals } = await prover.prove(wtnsBytes);
+```
+
 ## References
 
 - [Remco Bloemen: The Groth16 prover, step by step](https://xn--2-umb.com/22/groth16/).
