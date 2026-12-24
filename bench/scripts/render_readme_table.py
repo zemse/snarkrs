@@ -16,7 +16,11 @@ comparison the numbers actually support.
   render_readme_table.py [--dir bench/results/machines] [--out FILE]
   render_readme_table.py --check-readme README.md
 
-The check covers the README's warm proving tables, not the separate ceremony timings.
+Each machine gets a warm and a cold proving table. A machine with a BLS12-381 record has a
+BLS12-381 row above each circuit's BN254 row, blank where that circuit has no BLS12-381
+build. snarkjs has no warm mode, so the warm table's snarkjs column is its cold time.
+
+The check covers the README's proving tables, not the separate ceremony timings.
 """
 import argparse
 import glob
@@ -25,6 +29,9 @@ import re
 import sys
 
 COLUMNS = ["gpu-snark cpu", "gpu-snark metal", "gpu-snark cuda", "rapidsnark", "snarkjs"]
+
+# The README's row order within a circuit. A file with no `curve:` line is BN254.
+CURVES = ["BLS12-381", "BN254"]
 
 
 def parse_machine_file(path):
@@ -39,6 +46,9 @@ def parse_machine_file(path):
     commit = field(r"^Commit `([^`]+)`", "unknown")
     cpu = field(r"^cpu: (.+)$")
     gpu = field(r"^accelerator: (.+)$")
+    curve = field(r"^curve: (.+)$", "BN254")
+    if curve not in CURVES:
+        raise ValueError(f"{path}: unknown curve {curve}")
 
     m = re.search(r"^`([^`]+)`, (\d+) logical cores, os `([^`]+)`", text, re.M)
     arch, cores, osname = (m.group(1), m.group(2), m.group(3)) if m else ("?", "?", "?")
@@ -72,7 +82,7 @@ def parse_machine_file(path):
             modes[mode] = rows
 
     return {
-        "machine": machine, "commit": commit, "cpu": cpu, "gpu": gpu,
+        "machine": machine, "commit": commit, "cpu": cpu, "gpu": gpu, "curve": curve,
         "arch": arch, "cores": cores, "os": osname,
         "modes": modes, "suspect": suspect,
     }
@@ -94,36 +104,82 @@ def describe(info):
     return ", ".join(bits) + f". Measured at commit `{info['commit']}`."
 
 
-def table(rows):
-    out = [f"| program | constraints | {' | '.join(COLUMNS)} |",
-           "|---|---:|" + "---:|" * len(COLUMNS)]
-    for circuit in sorted(rows, key=lambda c: rows[c]["constraints"]):
-        cells = rows[circuit]
-        vals = " | ".join(cells.get(c, "") for c in COLUMNS)
-        out.append(f"| `{circuit}` | {cells['constraints']:,} | {vals} |")
-    return "\n".join(out)
-
-
-def readme_table(rows):
+def gpu_backend(records):
     backends = [b for b in ("metal", "cuda")
-                if any(r[f"gpu-snark {b}"] for r in rows.values())]
+                if any(r[f"gpu-snark {b}"] for rec in records.values()
+                       for rows in rec["modes"].values() for r in rows.values())]
     if len(backends) != 1:
         raise ValueError("README tables require exactly one measured GPU backend")
-    backend = backends[0]
+    return backends[0]
+
+
+def readme_table(records, mode):
+    """One machine's warm or cold table, from its records keyed by curve.
+
+    The circuits are the BN254 record's, smallest first, then any other curve's leftovers.
+    With more than one curve every circuit gets a row per curve, blank where that curve has
+    no build of it, so a missing twin reads as missing rather than silently dropped.
+    """
+    backend = gpu_backend(records)
+    curves = [c for c in CURVES if c in records]
+    snarkjs = "snarkjs, cold (ms)" if mode == "warm" else "snarkjs (ms)"
     out = ["<table>", "<thead>",
-           '<tr><th rowspan="2">program</th><th rowspan="2" align="right">constraints</th>'
+           '<tr><th rowspan="2">program</th><th rowspan="2">curve</th>'
+           '<th rowspan="2" align="right">constraints</th>'
            '<th>GPU</th><th colspan="3">CPU</th></tr>',
            f'<tr><th align="right">g16 {backend} (ms)</th>'
            '<th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th>'
-           '<th align="right">snarkjs (ms)</th></tr>',
+           f'<th align="right">{snarkjs}</th></tr>',
            "</thead>", "<tbody>"]
-    columns = [f"gpu-snark {backend}", "gpu-snark cpu", "rapidsnark", "snarkjs"]
-    for circuit in sorted(rows, key=lambda c: rows[c]["constraints"]):
-        cells = rows[circuit]
-        values = [f"{cells['constraints']:,}"] + [cells[c] for c in columns]
-        out.append(f"<tr><td><code>{circuit}</code></td>" +
-                   "".join(f'<td align="right">{v}</td>' for v in values) + "</tr>")
+
+    def rows_of(curve, m):
+        return records[curve]["modes"].get(m, {})
+
+    order = []
+    for curve in sorted(curves, key=lambda c: c != "BN254"):
+        rows = rows_of(curve, mode)
+        order += [c for c in sorted(rows, key=lambda c: rows[c]["constraints"])
+                  if c not in order]
+    columns = [f"gpu-snark {backend}", "gpu-snark cpu", "rapidsnark"]
+    for circuit in order:
+        for i, curve in enumerate(curves):
+            cells = rows_of(curve, mode).get(circuit)
+            if cells:
+                # snarkjs is only ever measured cold.
+                cold = rows_of(curve, "cold").get(circuit, {})
+                values = ([f"{cells['constraints']:,}"] + [cells[c] for c in columns]
+                          + [cold.get("snarkjs", "")])
+            else:
+                values = [""] * (len(columns) + 2)
+            name = f"<code>{circuit}</code>"
+            head = ""
+            if i == 0:
+                span = f' rowspan="{len(curves)}"' if len(curves) > 1 else ""
+                head = f"<td{span}>{name}</td>"
+            out.append(f"<tr>{head}<td>{curve}</td>" +
+                       "".join(f'<td align="right">{v}</td>' for v in values) + "</tr>")
     return "\n".join(out + ["</tbody>", "</table>"])
+
+
+def machine_records(files):
+    """Non-suspect records as {machine: {curve: info}}, one record per machine and curve."""
+    records = {}
+    for file in files:
+        info = parse_machine_file(file)
+        if info["suspect"]:
+            continue
+        by_curve = records.setdefault(info["machine"], {})
+        if info["curve"] in by_curve:
+            raise ValueError(f"{info['machine']} {info['curve']}: multiple source records; "
+                             "select one explicitly")
+        for mode in ("warm", "cold"):
+            if mode not in info["modes"]:
+                raise ValueError(f"{file}: no {mode} measurements")
+        by_curve[info["curve"]] = info
+    for machine, by_curve in records.items():
+        if "BN254" not in by_curve:
+            raise ValueError(f"{machine}: no BN254 record")
+    return records
 
 
 def check_readme(path, files):
@@ -137,29 +193,21 @@ def check_readme(path, files):
     actual = {}
     for machine, body in sections:
         tables = re.findall(r"<table>.*?</table>", body, re.S)
-        if machine in actual or len(tables) != 1:
-            raise ValueError(f"{machine}: expected one warm proving table")
-        actual[machine] = tables[0]
+        if machine in actual or len(tables) != 2:
+            raise ValueError(f"{machine}: expected a warm and a cold proving table")
+        actual[machine] = tables
 
-    expected = {}
-    for file in files:
-        info = parse_machine_file(file)
-        machine = info["machine"]
-        if info["suspect"]:
-            continue
-        if machine in expected:
-            raise ValueError(f"{machine}: multiple source records; select one explicitly")
-        if "warm" not in info["modes"]:
-            raise ValueError(f"{file}: no warm measurements")
-        expected[machine] = readme_table(info["modes"]["warm"])
-    if not expected:
-        raise ValueError("no non-suspect warm measurements")
-    if actual.keys() != expected.keys():
+    records = machine_records(files)
+    if not records:
+        raise ValueError("no non-suspect measurements")
+    if actual.keys() != records.keys():
         raise ValueError("README machines differ from non-suspect source records")
-    for machine, table_text in expected.items():
-        if actual[machine] != table_text:
-            raise ValueError(f"{machine}: README warm table is stale; update it from the recorded results")
-    print(f"{len(expected)} README warm tables match the recorded results")
+    for machine, by_curve in records.items():
+        for table_text, mode in zip(actual[machine], ("warm", "cold")):
+            if table_text != readme_table(by_curve, mode):
+                raise ValueError(f"{machine}: README {mode} table is stale; "
+                                 "update it from the recorded results")
+    print(f"{len(records)} README machines' warm and cold tables match the recorded results")
 
 
 def main():
@@ -167,7 +215,7 @@ def main():
     ap.add_argument("--dir", default="bench/results/machines")
     ap.add_argument("--out", default="-")
     ap.add_argument("--check-readme", metavar="FILE",
-                    help="fail if README warm proving tables differ from the recorded results")
+                    help="fail if README proving tables differ from the recorded results")
     a = ap.parse_args()
     if a.check_readme and a.out != "-":
         ap.error("--check-readme cannot be combined with --out")
@@ -183,31 +231,27 @@ def main():
             sys.exit(str(e))
         return
 
-    L, skipped = [], []
-    for f in files:
-        info = parse_machine_file(f)
-        if info["suspect"]:
-            skipped.append(info)
-            continue
-        if not info["modes"]:
-            continue
-        L.append(f"### {info['machine']}")
+    skipped = [i for i in map(parse_machine_file, files) if i["suspect"]]
+    try:
+        records = machine_records(files)
+    except ValueError as e:
+        sys.exit(str(e))
+    L = []
+    for machine, by_curve in records.items():
+        L.append(f"### {machine}")
         L.append("")
-        L.append(describe(info))
+        for info in by_curve.values():
+            L.append(f"{info['curve']}: " + describe(info))
         L.append("")
-        for mode, blurb in (
-            ("warm", "**Warm**, setup paid once then proving in a loop, which is what a "
-                     "resident service sees:"),
-            ("cold", "**Cold**, one fresh process per proof so the key parse and any GPU "
-                     "upload sit inside the timed region, which is what a CLI does:"),
-        ):
-            rows = info["modes"].get(mode)
-            if not rows:
-                continue
-            L.append(blurb)
-            L.append("")
-            L.append(table(rows))
-            L.append("")
+        L.append("**proving (warm)**:")
+        L.append("")
+        L.append(readme_table(by_curve, "warm"))
+        L.append("")
+        L.append("**proving (cold)**, one fresh process per proof, key parse and GPU upload "
+                 "included:")
+        L.append("")
+        L.append(readme_table(by_curve, "cold"))
+        L.append("")
 
     text = "\n".join(L).rstrip() + "\n"
     if a.out == "-":
@@ -218,7 +262,7 @@ def main():
     for info in skipped:
         print(f"skipped {info['machine']} at {info['commit']}: recorded on a loaded box",
               file=sys.stderr)
-    print(f"{len(files) - len(skipped)} machines rendered", file=sys.stderr)
+    print(f"{len(records)} machines rendered", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@
 #                                  [--no-build] [--commit SHA]
 #                                  [--max-foreign PCT] [--allow-loaded] [--guard-only]
 #                                  [--strict-t4 --expected-host HOST]
+#                                  [--curve bn254|bls12381|both]
 #
 # It works out what backends the box can actually run, builds only those, fetches any
 # missing proving keys from S3, benchmarks every circuit it has a complete artifact set
@@ -15,6 +16,11 @@
 # rather than reported as a zero or an error, because a missing measurement and a
 # measurement of zero are not the same claim. Raw CSVs remain beside the report in a fresh
 # .raw.* directory, or in --raw-dir DIR (which must not exist), even if the run fails.
+#
+# --curve picks the artifact set: bn254 (the default) reads bench/artifacts and writes
+# <machine>-<commit>.md, bls12381 reads bench/artifacts-bls12381 and writes
+# <machine>-bls12381-<commit>.md with rapidsnark left out, as it has no BLS12-381. both runs
+# the two in turn. G16_ARTIFACTS and G16_ARTIFACTS_BLS12381 point at another checkout's sets.
 #
 # The foreign CPU ceiling defaults to max(3x the median, highest + 50) over fifteen samples
 # taken at startup, capped at 200% of a core, and a run stops only when two checks in a row
@@ -27,7 +33,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/../.." && pwd)"
 BENCH="$HERE/bench"
-ARTIFACTS="$BENCH/artifacts"
+CURVE=bn254
 OUTDIR="$BENCH/results/machines"
 BUCKET="${G16_BUCKET:-gpu-snark-bench}"
 S3_PREFIX="${G16_S3_PREFIX:-artifacts}"
@@ -43,6 +49,7 @@ OUT_OVERRIDE=""
 RAW_DIR=""
 NOTE=""
 CIRCUITS="${G16_CIRCUITS:-sha256 keccak256 tornado rsa2048 anon-aadhaar}"
+ARGS=("$@")
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -61,12 +68,31 @@ while [ $# -gt 0 ]; do
     --commit)       COMMIT_OVERRIDE="$2"; shift 2 ;;
     --no-build)     NO_BUILD=1; shift ;;
     --guard-only)   GUARD_ONLY=1; shift ;;
-    -h|--help)      sed -n '2,23p' "$0"; exit 0 ;;
+    --curve)        CURVE="$2"; shift 2 ;;
+    -h|--help)      sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 log() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+
+# both is two runs of this script, one per curve, each with its own guard and file. The
+# second skips the build the first already did.
+case "$CURVE" in
+  bn254|bls12381) ;;
+  both)
+    [ -z "$OUT_OVERRIDE" ] && [ -z "$RAW_DIR" ] || {
+      echo "--curve both writes two files; --out and --raw-dir name one" >&2; exit 2; }
+    "$0" ${ARGS[@]+"${ARGS[@]}"} --curve bn254 || exit $?
+    exec "$0" ${ARGS[@]+"${ARGS[@]}"} --curve bls12381 --no-build ;;
+  *) echo "unknown curve: $CURVE (bn254, bls12381 or both)" >&2; exit 2 ;;
+esac
+if [ "$CURVE" = bls12381 ]; then
+  ARTIFACTS="${G16_ARTIFACTS_BLS12381:-$BENCH/artifacts-bls12381}"
+  S3_PREFIX="${G16_S3_PREFIX_BLS12381:-artifacts-bls12381}"
+else
+  ARTIFACTS="${G16_ARTIFACTS:-$BENCH/artifacts}"
+fi
 
 # ---------------------------------------------------------------- contention guard
 # A timing taken while another tenant is on the box measures the other tenant. That is not
@@ -306,7 +332,12 @@ else
     COMMIT="${COMMIT}-dirty"
   fi
 fi
-OUT="$OUTDIR/${MACHINE}-${COMMIT}.md"
+# BN254 keeps the name it always had, so older records and tooling still find it.
+if [ "$CURVE" = bn254 ]; then
+  OUT="$OUTDIR/${MACHINE}-${COMMIT}.md"
+else
+  OUT="$OUTDIR/${MACHINE}-${CURVE}-${COMMIT}.md"
+fi
 if [ -n "$OUT_OVERRIDE" ]; then OUT="$OUT_OVERRIDE"; fi
 
 # ---------------------------------------------------------------- backend detection
@@ -335,6 +366,11 @@ RAPIDSNARK_VERIFY="$BENCH/bin/rapidsnark-verify"
 [ -x "$RAPIDSNARK" ]        || RAPIDSNARK=""
 [ -x "$RAPIDSNARK_WARM" ]   || RAPIDSNARK_WARM=""
 [ -x "$RAPIDSNARK_VERIFY" ] || RAPIDSNARK_VERIFY=""
+# rapidsnark proves and verifies BN254 only, so on BLS12-381 it is not attempted and its
+# column is blank. The verifier falls back to snarkrs, then snarkjs.
+if [ "$CURVE" != bn254 ]; then
+  RAPIDSNARK=""; RAPIDSNARK_WARM=""; RAPIDSNARK_VERIFY=""
+fi
 
 # snarkjs is usually installed by a node package manager whose bin directory is on an
 # interactive PATH and nowhere else, so check the usual install locations too.
@@ -361,6 +397,9 @@ PROVERS="$(echo "$PROVERS" | xargs || true)"
 # ---------------------------------------------------------------- strict T4 preflight
 strict_t4_preflight() {
   [ "$STRICT_T4" = 1 ] || return 0
+  [ "${CURVE:-bn254}" = bn254 ] || {
+    echo "strict T4 covers the BN254 set only" >&2; exit 2;
+  }
   [ -n "$EXPECTED_HOST" ] && [ "$EXPECTED_HOST" != unknown ] && \
     [ "$(hostname)" = "$EXPECTED_HOST" ] || {
       echo "strict T4 requires --expected-host matching the live hostname" >&2; exit 2;
@@ -403,6 +442,7 @@ strict_t4_preflight
 if [ "$SNARKJS_REPS" -gt "$REPS" ]; then SNARKJS_REPS="$REPS"; fi
 
 log "machine: $MACHINE"
+echo "    curve:              ${CURVE:-bn254} ($ARTIFACTS)"
 echo "    backends available: $BACKENDS"
 echo "    cargo features:     ${FEATURES:-<none>}"
 echo "    external provers:   ${PROVERS:-<none>}"
@@ -567,6 +607,7 @@ python3 "$BENCH/scripts/render_machine.py" \
   --gpu "$GPU_NAME" --cpu "$CPU_NAME" \
   --snarkjs-reps "$SNARKJS_REPS" \
   --backends "$BACKENDS" --provers "$PROVERS" --commit "$COMMIT" \
+  --curve "${CURVE:-bn254}" \
   --note "$NOTE" --contention "$GUARD_DESC on this ${CORES}-core box" \
   --out "$OUT"
 

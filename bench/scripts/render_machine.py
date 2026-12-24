@@ -38,6 +38,10 @@ COLUMNS = [
 
 OUR_BACKENDS = ["cpu", "metal", "cuda"]
 
+# The heading line each curve gets. A file without one is BN254, as every file was before
+# BLS12-381 runs had files of their own.
+CURVES = {"bn254": "BN254", "bls12381": "BLS12-381"}
+
 # The CSV `mode` values a section reads, per prover. The external tools have only ever
 # written `cold`, one fresh process per proof. `snarkrs bench` wrote `cold` for its
 # in-process cold until it named the two apart; those older files still render under
@@ -96,6 +100,8 @@ def main():
                          "must not be mistaken for a recorded measurement")
     ap.add_argument("--contention", default="",
                     help="the contention guard's sampled baseline and the ceiling it applied")
+    ap.add_argument("--curve", default="bn254", choices=sorted(CURVES),
+                    help="the curve of the artifacts measured, one file per curve")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -140,6 +146,7 @@ def main():
             L.append(f"cpu: {a.cpu}")
         if a.gpu:
             L.append(f"accelerator: {a.gpu}")
+        L.append(f"curve: {CURVES[a.curve]}")
         L.append("")
     if a.contention:
         L += [f"contention guard: {a.contention}", ""]
@@ -202,6 +209,9 @@ def main():
     if missing:
         L.append("Not available on this machine, left blank above: "
                  + ", ".join("`" + m + "`" for m in missing) + ".")
+        L.append("")
+    if a.curve != "bn254":
+        L.append("`rapidsnark` proves BN254 only, so it is not attempted on this curve.")
         L.append("")
     # Not "the CLI is its only interface", which is false: snarkjs is an npm library too.
     # The reason is narrower and worth stating exactly, because it is the thing that makes a

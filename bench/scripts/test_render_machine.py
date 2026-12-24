@@ -51,6 +51,12 @@ class ColdModes(unittest.TestCase):
         text = self.render([("warm", 1)], "--contention", "foreign CPU baseline 5%, ceiling 55%")
         self.assertIn("contention guard: foreign CPU baseline 5%, ceiling 55%", text)
 
+    def test_curve_is_recorded_and_bn254_is_the_default(self):
+        self.assertIn("\ncurve: BN254\n", self.render([("warm", 1)]))
+        text = self.render([("warm", 1)], "--curve", "bls12381")
+        self.assertIn("\ncurve: BLS12-381\n", text)
+        self.assertIn("`rapidsnark` proves BN254 only", text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -172,6 +172,10 @@ CSVs written before the split say `cold` for either: for `ours` rows from `snark
 `run-comparison.py` it is a fresh process, and for rapidsnark and snarkjs it has only ever
 been a fresh process. `run-benchmark.sh` now also runs `cold-process`, so a machine table's
 cold column compares like with like, and `cold-inprocess` gets a section of its own.
+`run-benchmark.sh --curve bls12381` times `bench/artifacts-bls12381` into a file of its
+own, `machines/<machine>-bls12381-<commit>.md`, whose `curve: BLS12-381` line the README
+renderer reads; a file with no `curve:` line is BN254. rapidsnark has no BLS12-381, so its
+column is blank there. `--curve both` runs the two in turn.
 
 The warm numbers give a second, sharper reading of the same pair of runs. Between the two
 rounds, on the same instance type, **CUDA warm differed by 0.9 ms (0.6%) and CPU warm by
