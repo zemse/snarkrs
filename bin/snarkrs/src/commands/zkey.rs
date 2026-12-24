@@ -808,7 +808,7 @@ mod tests {
     /// phase-2 check names the protocol rather than reading it as broken contributions.
     #[test]
     fn phase2_kinds_refuses_another_protocol() {
-        let tiny = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts/tiny_mul");
+        let tiny = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/fixtures/multiplier");
         let mut key = std::fs::read(tiny.join("circuit.zkey")).unwrap();
         // Section 1 comes first: its id at 12, its size at 16, its one u32 at 24.
         assert_eq!(key[12..16], 1u32.to_le_bytes());
