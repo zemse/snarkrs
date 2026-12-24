@@ -26,30 +26,40 @@ failure policies and the hardware actually tested.
 <tr><th align="right">g16 metal (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td><code>railgun-01x01</code></td><td align="right">20,135</td><td align="right">12.4</td><td align="right">30.9</td><td align="right">73.2</td><td align="right"></td></tr>
-<tr><td><code>tornado</code></td><td align="right">28,275</td><td align="right">15.2</td><td align="right">48.5</td><td align="right">121.7</td><td align="right"></td></tr>
-<tr><td><code>sha256</code></td><td align="right">59,281</td><td align="right">9.9</td><td align="right">25.9</td><td align="right">71.8</td><td align="right"></td></tr>
-<tr><td><code>railgun-13x01</code></td><td align="right">141,276</td><td align="right">34.2</td><td align="right">125.2</td><td align="right">422.8</td><td align="right"></td></tr>
-<tr><td><code>rsa2048</code></td><td align="right">190,945</td><td align="right">28.9</td><td align="right">94.5</td><td align="right">341.7</td><td align="right"></td></tr>
-<tr><td><code>keccak256</code></td><td align="right">239,176</td><td align="right">26.3</td><td align="right">88.7</td><td align="right">289.9</td><td align="right"></td></tr>
-<tr><td><code>anon-aadhaar</code></td><td align="right">1,115,080</td><td align="right">156.3</td><td align="right">671.3</td><td align="right">2143.5</td><td align="right"></td></tr>
+<tr><td><code>railgun-01x01</code></td><td align="right">20,135</td><td align="right">12.2</td><td align="right">30.2</td><td align="right">74.0</td><td align="right"></td></tr>
+<tr><td><code>tornado</code></td><td align="right">28,275</td><td align="right">15.2</td><td align="right">46.7</td><td align="right">121.9</td><td align="right"></td></tr>
+<tr><td><code>sha256</code></td><td align="right">59,281</td><td align="right">9.7</td><td align="right">25.6</td><td align="right">72.4</td><td align="right"></td></tr>
+<tr><td><code>railgun-13x01</code></td><td align="right">141,276</td><td align="right">34.2</td><td align="right">123.6</td><td align="right">422.7</td><td align="right"></td></tr>
+<tr><td><code>rsa2048</code></td><td align="right">190,945</td><td align="right">28.5</td><td align="right">93.3</td><td align="right">342.4</td><td align="right"></td></tr>
+<tr><td><code>keccak256</code></td><td align="right">239,176</td><td align="right">25.6</td><td align="right">88.5</td><td align="right">287.3</td><td align="right"></td></tr>
+<tr><td><code>anon-aadhaar</code></td><td align="right">1,115,080</td><td align="right">153.8</td><td align="right">655.6</td><td align="right">2106.8</td><td align="right"></td></tr>
 </tbody>
 </table>
 
 > blank = not measurable on this box: snarkjs has no warm mode, its CLI starts a fresh
 > process per proof. Its cold numbers are in `bench/results/machines/`.
 
+> at `1ddce2f9` on 2026-12-24, `run-benchmark.sh --reps 10`, with the contention guard's
+> baseline at 36% of a core. rapidsnark did not change and reproduced its `7e1ec06b` record
+> within 2%. The `7e1ec06b` binary, interleaved with `1ddce2f9` over seven rounds of 10 warm
+> proofs (most started with 1 to 2 cores' worth of other work), was within 2.1% on every cpu
+> cell and within 1.7% on every metal cell but `railgun-01x01` (12.2 against 11.5), so 0.3.0
+> is neither faster nor slower here.
+
 **proving (warm), BLS12-381 against BN254** on the same circuits, the synthetic `js_*`
 ladder built for each curve:
 
 | program        | constraints | BLS12-381 metal (ms) | BLS12-381 cpu (ms) | BN254 metal (ms) | BN254 cpu (ms) |
 | -------------- | ----------: | -------------------: | -----------------: | ---------------: | -------------: |
-| `js_2x2_d16`   |      10,153 |                 19.7 |               31.5 |              7.9 |           18.6 |
-| `js_8x8_d32`   |      70,357 |                 46.9 |              135.1 |             27.5 |           74.9 |
-| `js_16x16_d32` |     140,261 |                 74.6 |              244.4 |             37.4 |          127.7 |
+| `js_2x2_d16`   |      10,153 |                 19.7 |               34.0 |              9.5 |           18.3 |
+| `js_8x8_d32`   |      70,357 |                 47.0 |              145.6 |             29.8 |           75.1 |
+| `js_16x16_d32` |     140,261 |                 75.1 |              255.0 |             37.2 |          133.8 |
 
-> `snarkrs bench --mode warm`, medians of three interleaved rounds of 15 verified proofs on
-> 2026-12-22 at `7e1ec06b`. rapidsnark has no BLS12-381.
+> `snarkrs bench --mode warm` on 2026-12-24 at `1ddce2f9`. BLS12-381 is medians of six
+> rounds of 15 verified proofs interleaved with the `7e1ec06b` binary, which was within 1% on
+> every BLS12-381 cell; most rounds started with 1 to 2 cores' worth of other work, and the
+> cpu cells of both binaries read 4% to 8% above the 2026-12-22 table. BN254 is one quiet run
+> of 10 verified proofs a cell, under half a core of other work. rapidsnark has no BLS12-381.
 
 **trusted setup** (faster of cpu/metal in bold):
 
@@ -58,34 +68,40 @@ phase 1, powers of tau, run once for every circuit that follows:
 | command            | input    | g16 cpu (s) | g16 metal (s) | snarkjs (s) |
 | ------------------ | -------- | ----------: | ------------: | ----------: |
 | `ptau new`         | power 14 |**0.01** |         — |     0.5 |
-| `ptau contribute`  | power 19 |     8.4 |  **3.1**  |   162.3 |
-| `ptau beacon`      | power 19 |     6.6 |  **3.3**  |   162.0 |
+| `ptau contribute`  | power 19 |     8.7 |  **3.1**  |   162.3 |
+| `ptau beacon`      | power 19 |     6.7 |  **3.2**  |   162.0 |
 | `ptau prepare`     | power 20 |   206.7 | **55.2**  |  ~9,300 |
-| `ptau verify`      | power 20 |  **7.6** |         — |   140.0 |
-| `ptau verify` PPoT | power 20 | **74.7** |         — |  > 2,700 |
-| `ptau truncate`    | power 20 | **0.27** |         — |     4.2 |
+| `ptau verify`      | power 20 |  **7.4** |         — |   140.0 |
+| `ptau verify` PPoT | power 20 | **60.9** |         — |  > 2,700 |
+| `ptau truncate`    | power 20 | **0.22** |         — |     4.2 |
 
 phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constraints):
 
 | command                     | domain | g16 cpu (s) | g16 metal (s) | snarkjs (s) |
 | --------------------------- | ------ | ----------: | ------------: | ----------: |
-| `setup` circom              | 2^21   |      2.8 |   **2.3** |   176.3 |
-| `zkey contribute`           | 2^21   |      8.7 |   **2.9** |   144.2 |
-| `zkey beacon`               | 2^21   |      7.1 |   **2.9** |   138.9 |
+| `setup` circom              | 2^21   |  **2.1** |       2.2 |   176.3 |
+| `zkey contribute`           | 2^21   |      8.6 |   **2.4** |   144.2 |
+| `zkey beacon`               | 2^21   |      7.1 |   **2.8** |   138.9 |
 | `zkey verify` r1cs, exact   | 2^21   |  **3.2** |   **3.2** |   205.6 |
-| `zkey verify` r1cs, random  | 2^21   |      4.4 |   **3.7** |         |
+| `zkey verify` r1cs, random  | 2^21   |      4.2 |   **3.6** |         |
 
 > inputs: `bench/ptau/local_19.ptau` for contribute and beacon, `ppot_0080_20.ptau` for
 > prepare, truncate and the PPoT verify, `ppot_0080_21.ptau` for phase 2. The plain
 > `ptau verify` row is a power-20 file made here (new, one contribution, a beacon,
-> prepare); the PPoT file carries its full contribution chain, which is why it is 10x
+> prepare); the PPoT file carries its full contribution chain, which is why it is 8x
 > slower. snarkjs has one `zkey verify` and no `--check`; it was stopped unfinished after
 > 45 minutes on the PPoT file. The `ptau new` to `ptau prepare` snarkjs cells are from
 > 2026-09 (snarkjs did not change); the rest are one run of snarkjs 0.7.6 on 2026-11-18.
-> Every snarkrs cell is from 2026-12-22 at `7e1ec06b`: the median of three interleaved
-> rounds for `contribute`, `beacon`, both `verify`s, `truncate` and phase 2, one round for
-> `prepare` and the PPoT verify, each started with under 3 cores' worth of other work on
-> the machine. The cpu and metal outputs of every deterministic command were byte-identical.
+> Every snarkrs cell but `new` and `prepare` is from 2026-12-24 at `1ddce2f9`: the mean of
+> two rounds interleaved with the `7e1ec06b` binary for `contribute`, `beacon` and phase 2,
+> the median of three runs for the plain `verify` and `truncate`, one run for the PPoT verify.
+> Phase 2 and the verifies started with at most 1.5 cores' worth of other work, the phase-1
+> cpu rows with 1.2 to 2.7. The `7e1ec06b` binary on a quiet box was within 6% on every row
+> but the PPoT verify, 73.2 s against 60.9 (64.8 in an earlier, busier run of `1ddce2f9`), so
+> that one is about 15% faster now. `ptau new` keeps its 2026-12-22 cell, too short for this
+> round's process timer, and `ptau prepare` keeps its 2026-12-22 cells: the only `1ddce2f9`
+> run (224.9 cpu, 57.4 metal) had a busy core beside it, while `7e1ec06b` on a quiet box gave
+> 207.6 and 53.7. The cpu and metal outputs of every deterministic command were byte-identical.
 
 ### g4dn.2xlarge
 
@@ -248,9 +264,9 @@ js_16x16_d32 (2^18 domain):
 
 | backend | BLS12-381 | BN254 |
 | --- | --- | --- |
-| cpu, M2 Max | 244 ms | 128 ms |
+| cpu, M2 Max | 255 ms | 134 ms |
 | metal, M2 Max | 75 ms | 37 ms |
-| wgpu, M2 Max native | 161 ms | 146 ms |
+| wgpu, M2 Max native | 163 ms | 149 ms |
 | wgpu, Chrome on M2 Max | 257 ms | 248 ms |
 | wgpu, Safari 27.2 on M2 Max | 829-909 ms | |
 | wgpu, Safari on iPhone 17 Pro (iOS 26.3) | 9.7 s | |
@@ -267,10 +283,11 @@ tiny_mul to js_8x8_d32, 7.7 s). iOS loses the device to long submissions sooner 
 so MSMs are cut at 1 M additions a submission there against 4 M elsewhere. The Safari and
 iPhone rows are from before wgpu ran the witness MSMs grouped by value and cut a piece's
 submissions in time (Chrome was 816 ms then, native 309), and have not been run again.
-The cpu, metal and native wgpu rows are `snarkrs bench` warm, medians of three interleaved
-rounds of 15 proofs on 2026-12-22 at `7e1ec06b`, the T4's on 2026-12-24 at `1d7cf605`; Chrome's BLS12-381 cell is the speed test
-page's warm median the same day, and its BN254 cell is from 2026-12-09, as js_16x16_d32 is
-not on the page's BN254 ladder.
+The cpu, metal and native wgpu rows are `snarkrs bench` warm on 2026-12-24, the M2 Max's at
+`1ddce2f9` (the BLS12-381 against BN254 table's runs; native wgpu is medians of the same six
+interleaved rounds of 15 proofs, within 2.6% of `7e1ec06b`'s), the T4's at `1d7cf605`;
+Chrome's BLS12-381 cell is the speed test page's warm median on 2026-12-22, and its BN254
+cell is from 2026-12-09, as js_16x16_d32 is not on the page's BN254 ladder.
 
 `bench/scripts/gen-real-bls12381.sh` builds BLS12-381 twins of the real circuits, sha256,
 keccak256, rsa2048, tornado and anon-aadhaar, from the same circom sources with the BN254
@@ -283,20 +300,22 @@ gnark keys on BLS12-381 prove on Metal, CUDA and wgpu too, from gnark's A.w and 
 (js_16x16_d32 converted: wgpu 0.57 s against 2.5 s on the CPU, M2 Max under load 79-94).
 The ceremony runs on Metal with `--backend metal` (or `auto`, which on BLS12-381 is Metal
 where it is built and opens) and writes the CPU's bytes, so snarkjs' too. M2 Max on
-2026-12-22 at `7e1ec06b`, one interleaved round with under 3 cores' worth of other work
-on the machine (a first round that overlapped a build ran up to 60% slower and is not
-used); the cpu and metal outputs were byte-identical:
+2026-12-24 at `1ddce2f9`, one round with under 1.5 cores' worth of other work on the
+machine (every row but one under 0.9), right after one round of the `7e1ec06b` binary on the
+same quiet box, which was within 6% on every row (three earlier `1ddce2f9` rounds beside a
+busy core ran up to 30% slower and are not used); the cpu and metal outputs were
+byte-identical:
 
 | command | input | cpu (s) | metal (s) |
 | --- | --- | ---: | ---: |
-| `ptau beacon` | power 17 | 3.6 | 1.7 |
-| `ptau beacon` | power 19 | 14.0 | 6.1 |
-| `ptau prepare phase2` | power 15 | 9.2 | 3.6 |
-| `ptau prepare phase2` | power 17 | 41.5 | 14.2 |
-| `groth16 setup` js_16x16_d32 | power 18 ptau | 4.1 | 2.8 |
-| `zkey beacon` js_16x16_d32 | 2^18 | 1.8 | 0.70 |
+| `ptau beacon` | power 17 | 3.6 | 1.6 |
+| `ptau beacon` | power 19 | 13.9 | 6.2 |
+| `ptau prepare phase2` | power 15 | 9.4 | 3.5 |
+| `ptau prepare phase2` | power 17 | 40.8 | 14.3 |
+| `groth16 setup` js_16x16_d32 | power 18 ptau | 3.9 | 2.8 |
+| `zkey beacon` js_16x16_d32 | 2^18 | 1.7 | 0.70 |
 | `zkey verify` exact js_16x16_d32 | 2^18 | 4.2 | 3.2 |
-| `zkey verify` random js_16x16_d32 | 2^18 | 3.2 | 2.4 |
+| `zkey verify` random js_16x16_d32 | 2^18 | 3.1 | 2.5 |
 
 A prepare on Metal shares its blocks between the two sides: the device takes G1, where a
 butterfly of the transform is 1.66 us against the pool's 3.88, and the pool takes G2, where
@@ -309,9 +328,9 @@ kernel. M2 Max, the same runs:
 
 | command | input | cpu (s) | metal (s) |
 | --- | --- | ---: | ---: |
-| `ptau contribute` | power 17 | 4.2 | 1.7 |
-| `ptau contribute` | power 19 | 16.9 | 6.5 |
-| `zkey contribute` js_16x16_d32 | 2^18 | 2.3 | 0.83 |
+| `ptau contribute` | power 17 | 4.3 | 1.7 |
+| `ptau contribute` | power 19 | 16.5 | 6.3 |
+| `zkey contribute` js_16x16_d32 | 2^18 | 2.1 | 0.82 |
 
 The ceremony runs on CUDA too (`--backend cuda`; `auto` takes it for the group FFT where
 Metal is not built), again writing the CPU's bytes: the group FFT, the multiexp and setup's
