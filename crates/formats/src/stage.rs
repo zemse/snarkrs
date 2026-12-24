@@ -157,10 +157,13 @@ fn staged_all_with_counter<T, E: From<std::io::Error>>(
         .collect();
     let result = operation(&paths)?;
     for (p, path) in pending.iter().zip(&paths) {
+        // A write handle: Windows' FlushFileBuffers refuses a read-only one with access
+        // denied. Synced before the permissions are copied, since a read-only destination's
+        // would then refuse the handle.
+        sync(&std::fs::OpenOptions::new().write(true).open(path)?)?;
         if let Some(permissions) = &p.permissions {
             std::fs::set_permissions(path, permissions.clone())?;
         }
-        sync(&File::open(path)?)?;
     }
     for (p, path) in pending.iter_mut().zip(&paths) {
         std::fs::rename(path, &p.destination)?;
