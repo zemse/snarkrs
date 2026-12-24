@@ -338,6 +338,7 @@ async fn msms(
     ProveError,
 > {
     let h = c.compute_h_async(w, t).await?;
+    crate::wasm::stage("msm");
     let m = c.msms_async(w, &h, merged, t).await?;
     Ok((h, m))
 }
@@ -376,6 +377,7 @@ pub async fn bls_prove(constant_work: Option<bool>) -> Result<String, JsError> {
     let t0 = Instant::now();
     let mut t = StageTimings::default();
     let (_, m) = msms(&c, &w, true, &mut t).await.map_err(js)?;
+    crate::wasm::stage("assemble");
     let mut rng = BrowserRng {
         crypto: with_state(|s| Ok(s.crypto.clone()))?,
     };

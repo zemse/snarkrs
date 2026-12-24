@@ -18,6 +18,33 @@ export interface ProveResult {
   publicSignals: PublicSignals;
 }
 
+/** One stage of a `load` or a `prove`, reported as it starts. */
+export interface ProgressEvent {
+  phase: 'load' | 'prove';
+  /**
+   * `load`: `wasm` (fetch and compile, the first time a curve is used), `device` (open WebGPU
+   * and compile the shaders, likewise), `parse` (the zkey), `upload` (the key to the GPU),
+   * `done`.
+   *
+   * `prove`: `parse` (the witness), `quotient` (the NTTs, on the GPU), `msm` (on the GPU),
+   * `assemble` (blinding and the check of the finished proof, on the CPU), `done`.
+   */
+  stage:
+    | 'wasm'
+    | 'device'
+    | 'parse'
+    | 'upload'
+    | 'quotient'
+    | 'msm'
+    | 'assemble'
+    | 'done';
+  /** Milliseconds since the call, time spent queued behind another proof included. */
+  elapsedMs: number;
+}
+
+/** What it throws is logged and ignored. A call that fails rejects, with no event. */
+export type OnProgress = (event: ProgressEvent) => void;
+
 export interface LoadOptions {
   /** Where each curve's `snarkrs_web_bg.wasm` is served, when the default URL next to the
    *  package's glue is not reachable. */
@@ -27,6 +54,11 @@ export interface LoadOptions {
   /** WebGPU limits to request: `auto` (default), `floor` (spec defaults) or `raised`.
    *  Applies the first time a curve's device opens. */
   profile?: 'auto' | 'floor' | 'raised';
+  onProgress?: OnProgress;
+}
+
+export interface ProveOptions {
+  onProgress?: OnProgress;
 }
 
 export interface VerifyOptions {
@@ -60,7 +92,7 @@ export class Prover {
   static load(zkey: Uint8Array | ArrayBuffer, options?: LoadOptions): Promise<Prover>;
 
   /** Proves from a witness (`.wtns` bytes). Calls queue; they never overlap. */
-  prove(wtns: Uint8Array | ArrayBuffer): Promise<ProveResult>;
+  prove(wtns: Uint8Array | ArrayBuffer, options?: ProveOptions): Promise<ProveResult>;
 
   /** Drops the key, the witness and the GPU buffers. */
   close(): void;

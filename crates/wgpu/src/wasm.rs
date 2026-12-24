@@ -98,6 +98,8 @@ thread_local! {
     /// length that is not the one that was allocated is undefined behaviour, and the caller
     /// supplying it is a JavaScript file.
     static ALLOCS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// What [`on_prove_stage`] was given.
+    static ON_STAGE: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
 }
 
 fn js(e: impl std::fmt::Display) -> JsError {
@@ -515,6 +517,23 @@ pub async fn prove(constant_work: Option<bool>) -> Result<String, JsError> {
     out
 }
 
+/// Sets the function the next proofs call with `"msm"` once stages 0 to 4 are off the GPU and
+/// with `"assemble"` once the MSMs are, or clears it. Both are points where a proof already
+/// waits for the GPU, so a listener adds no submit and no readback. `bls_prove` calls it too.
+#[wasm_bindgen]
+pub fn on_prove_stage(f: Option<js_sys::Function>) {
+    ON_STAGE.with(|s| *s.borrow_mut() = f);
+}
+
+/// Calls [`on_prove_stage`]'s function, with no borrow held in case it calls back in here. What
+/// it throws is dropped: a listener cannot fail a proof.
+pub(crate) fn stage(name: &str) {
+    let f = ON_STAGE.with(|s| s.borrow().clone());
+    if let Some(f) = f {
+        let _ = f.call1(&JsValue::NULL, &JsValue::from_str(name));
+    }
+}
+
 /// The page's flag as a [`Work`]. Absent means variable, which is the native default too.
 fn work_of(constant_work: Option<bool>) -> Work {
     if constant_work.unwrap_or(false) {
@@ -789,11 +808,13 @@ async fn prove_inner(circuit: &WgpuCircuit, witness: &[Fr], work: Work) -> Resul
     let t0 = Instant::now();
 
     let h = circuit.compute_h_async(witness, &mut t).await.map_err(js)?;
+    stage("msm");
     let m = circuit
         .msms_async_with(witness, &h, work, &mut t)
         .await
         .map_err(js)?;
 
+    stage("assemble");
     let proof = seal(circuit.key(), witness, &m, &mut t)?;
     let total_us = t0.elapsed().as_micros() as u64;
 

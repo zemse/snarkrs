@@ -30,6 +30,21 @@ prover.close();
 - The wasm state is module global: one live `Prover` per curve per JS realm. A second `load` of
   the same curve throws until the first is closed.
 
+### Progress
+
+`load` and `prove` take `onProgress`, called as each stage starts and once at the end:
+
+```js
+const onProgress = ({ phase, stage, elapsedMs }) => console.log(phase, stage, elapsedMs);
+const prover = await Prover.load(zkeyBytes, { onProgress }); // wasm, device, parse, upload, done
+await prover.prove(wtnsBytes, { onProgress }); // parse, quotient, msm, assemble, done
+```
+
+- `wasm` and `device` come only from the first `load` of a curve.
+- There are no percentages: the stages are the points where the prover already waits for the
+  GPU, so listening adds no GPU work.
+- What the callback throws is logged and ignored. A failed call rejects and sends no event.
+
 ### In a Web Worker
 
 A proof keeps the thread busy, so run it off the main thread. `@snarkrs/web/worker` has the
@@ -42,6 +57,8 @@ const prover = await ProverWorker.load(zkeyBytes);
 const { proof, publicSignals } = await prover.prove(wtnsBytes);
 await prover.close(); // also terminates the worker
 ```
+
+`onProgress` works here too: the events are posted back to the page.
 
 ### Bundlers
 

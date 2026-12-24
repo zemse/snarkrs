@@ -4,6 +4,8 @@
 // that curve arrives. A package holds one device and one prepared key in module-global
 // state, so there is at most one live Prover per curve in a JS realm; see `Prover.load`.
 
+import { reporter } from './progress.js';
+
 const packages = {
   bn128: () => import('../dist/bn254/snarkrs_web.js'),
   bls12381: () => import('../dist/bls12381/snarkrs_web.js')
@@ -15,6 +17,9 @@ const modules = new Map();
 const devices = new Map();
 /// curve -> the live Prover.
 const live = new Map();
+/// Curves whose module is initialised, and whose device is open.
+const loaded = new Set();
+const opened = new Set();
 
 function wasmModule(curve, wasmUrl) {
   let m = modules.get(curve);
@@ -27,7 +32,7 @@ function wasmModule(curve, wasmUrl) {
       mod.start();
       return mod;
     })();
-    m.catch(() => modules.delete(curve));
+    m.then(() => loaded.add(curve), () => modules.delete(curve));
     modules.set(curve, m);
   }
   return m;
@@ -37,7 +42,7 @@ function device(curve, mod, profile) {
   let d = devices.get(curve);
   if (!d) {
     d = curve === 'bls12381' ? mod.bls_create_prover(profile) : mod.create_prover(profile);
-    d.catch(() => devices.delete(curve));
+    d.then(() => opened.add(curve), () => devices.delete(curve));
     devices.set(curve, d);
   }
   return d;
@@ -126,21 +131,28 @@ export class Prover {
     }
     if (!Prover.supported()) throw new Error('WebGPU is not available in this context');
     const constantWork = !!options.constantWork;
+    const report = reporter('load', options.onProgress);
     // Reserved before the first await, so two concurrent loads cannot both pass the check.
     live.set(curve, null);
     try {
+      if (!loaded.has(curve)) report('wasm');
       const mod = await wasmModule(curve, urlFor(curve, options.wasmUrl));
+      if (!opened.has(curve)) report('device');
       await device(curve, mod, options.profile ?? 'auto');
       let info;
+      report('parse');
       if (curve === 'bls12381') {
         mod.bls_zkey_take(copyIn(mod, mod.bls_alloc, bytes, 'zkey'), bytes.length);
+        report('upload');
         info = JSON.parse(await mod.bls_prepare(constantWork));
       } else {
         mod.zkey_take(copyIn(mod, mod.zkey_alloc, bytes, 'zkey'), bytes.length);
+        report('upload');
         info = JSON.parse(await mod.prepare());
       }
       const p = new Prover(live, curve, mod, constantWork, info);
       live.set(curve, p);
+      report('done');
       return p;
     } catch (e) {
       live.delete(curve);
@@ -149,24 +161,32 @@ export class Prover {
   }
 
   /// One proof from a `.wtns` file. Calls are queued, never run concurrently.
-  prove(wtns) {
+  prove(wtns, options = {}) {
     const bytes = bytesOf(wtns, 'wtns');
-    const run = this.#queue.then(() => this.#prove(bytes));
+    const report = reporter('prove', options.onProgress);
+    const run = this.#queue.then(() => this.#prove(bytes, report));
     this.#queue = run.catch(() => {});
     return run;
   }
 
-  async #prove(bytes) {
+  async #prove(bytes, report) {
     if (this.#closed) throw new Error('this Prover is closed');
     const mod = this.#mod;
-    if (this.curve === 'bls12381') {
-      mod.bls_wtns_take(copyIn(mod, mod.bls_alloc, bytes, 'witness'), bytes.length);
-      const r = JSON.parse(await mod.bls_prove(this.#constantWork));
-      return { proof: r.proof, publicSignals: r.public };
+    const bls = this.curve === 'bls12381';
+    report('parse');
+    if (bls) mod.bls_wtns_take(copyIn(mod, mod.bls_alloc, bytes, 'witness'), bytes.length);
+    else mod.wtns_take(copyIn(mod, mod.wtns_alloc, bytes, 'witness'), bytes.length);
+    // The rest of the stages are named from inside the proof; see `on_prove_stage`.
+    mod.on_prove_stage(report.on ? report : undefined);
+    report('quotient');
+    let r;
+    try {
+      r = JSON.parse(await (bls ? mod.bls_prove : mod.prove)(this.#constantWork));
+    } finally {
+      mod.on_prove_stage(undefined);
     }
-    mod.wtns_take(copyIn(mod, mod.wtns_alloc, bytes, 'witness'), bytes.length);
-    const r = JSON.parse(await mod.prove(this.#constantWork));
-    return { proof: r.proof, publicSignals: r.publicSignals };
+    report('done');
+    return { proof: r.proof, publicSignals: bls ? r.public : r.publicSignals };
   }
 
   /// Drops the key, the witness and the GPU buffers. The device stays open for the next

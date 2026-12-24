@@ -2,6 +2,7 @@ import type {
   Curve,
   Groth16Proof,
   LoadOptions,
+  ProveOptions,
   ProveResult,
   PublicSignals,
   VerificationKey,
@@ -21,7 +22,7 @@ export class ProverWorker {
   readonly curve: Curve;
   readonly info: Record<string, unknown>;
   static load(zkey: Uint8Array, options?: WorkerLoadOptions): Promise<ProverWorker>;
-  prove(wtns: Uint8Array | ArrayBuffer): Promise<ProveResult>;
+  prove(wtns: Uint8Array | ArrayBuffer, options?: ProveOptions): Promise<ProveResult>;
   verify(
     vkey: VerificationKey,
     publicSignals: PublicSignals | string,

@@ -3,8 +3,8 @@
 // Unpacks the tarball into a throwaway static site (an import map, no bundler), serves it on
 // loopback HTTP (a secure context, so WebGPU is exposed), drives Chrome over CDP the way
 // web/scripts/browser-parity.mjs does, and proves each artifact `--reps` times through
-// `Prover`, then once through `ProverWorker`. Every proof goes through `Prover.verify` in the
-// page and `snarkjs groth16 verify` here.
+// `Prover`, then through `ProverWorker`. Every proof goes through `Prover.verify` in the
+// page and `snarkjs groth16 verify` here. Both also report their stages to `onProgress`.
 //
 //   cd npm/web && scripts/build.sh && npm pack
 //   node test/browser.mjs --tarball snarkrs-web-0.3.0.tgz \
@@ -66,8 +66,11 @@ window.run = async (curves, reps) => {
     const zkey = await get('circuit.zkey');
     const wtns = await get('circuit.wtns');
     const vkey = await (await fetch('/a/' + curve + '/vkey.json')).json();
+    const failure = (p) => p.then(() => null, (e) => String(e.message));
+    const listen = (events) => (e) => events.push(e);
+    const progress = { load: [], wtns: [], workerLoad: [], workerWtns: [] };
     let t = performance.now();
-    const prover = await Prover.load(zkey);
+    const prover = await Prover.load(zkey, { onProgress: listen(progress.load) });
     const loadMs = performance.now() - t;
     let second = null;
     try { await Prover.load(zkey); } catch (e) { second = String(e.message); }
@@ -81,16 +84,26 @@ window.run = async (curves, reps) => {
     const last = proves[proves.length - 1];
     const bumped = [String(BigInt(last.publicSignals[0]) + 1n), ...last.publicSignals.slice(1)];
     const tampered = await Prover.verify(vkey, bumped, last.proof);
+    const extra = {};
+    const check = async (label, r) =>
+      (extra[label] = { ...r, verified: await Prover.verify(vkey, r.publicSignals, r.proof) });
+    const thrower = () => { throw new Error('from the listener'); };
+    await check('listening', await prover.prove(wtns, { onProgress: listen(progress.wtns) }));
+    await check('throwing listener', await prover.prove(wtns, { onProgress: thrower }));
     prover.close();
     t = performance.now();
-    const pw = await ProverWorker.load(zkey);
+    const pw = await ProverWorker.load(zkey, { onProgress: listen(progress.workerLoad) });
     const workerLoadMs = performance.now() - t;
     t = performance.now();
     const wr = await pw.prove(wtns);
     const workerProveMs = performance.now() - t;
     const workerVerified = await pw.verify(vkey, wr.publicSignals, wr.proof);
+    await check('worker listening', await pw.prove(wtns, { onProgress: listen(progress.workerWtns) }));
+    await check('worker throwing listener', await pw.prove(wtns, { onProgress: thrower }));
+    const refused = await failure(pw.prove(wtns, { onProgress: 1 }));
     await pw.close();
     out.runs[curve] = { curve: prover.curve, info: prover.info, loadMs, second, tampered, proves,
+      extra, refused, progress,
       worker: { loadMs: workerLoadMs, proveMs: workerProveMs, verified: workerVerified, ...wr } };
   }
   return out;
@@ -198,7 +211,7 @@ try {
   };
   for (const [curve, run] of Object.entries(result.runs)) {
     const vkeyPath = join(artifacts[curve], 'vkey.json');
-    const expected = JSON.parse(readFileSync(join(artifacts[curve], 'vkey.json'), 'utf8')).curve;
+    const expected = JSON.parse(readFileSync(vkeyPath, 'utf8')).curve;
     console.log(`\n${curve} (${run.curve}, vkey ${expected}): load ${run.loadMs.toFixed(0)} ms`);
     if (run.curve !== expected) failed = true;
     if (!/already loaded/.test(run.second ?? '')) {
@@ -212,6 +225,20 @@ try {
     run.proves.forEach((p, i) => {
       console.log(`  prove ${i + 1}: ${p.ms.toFixed(0)} ms  ${check(curve, vkeyPath, p, 'verify')}`);
     });
+    for (const [label, r] of Object.entries(run.extra)) {
+      assert.deepEqual(r.publicSignals, run.proves[0].publicSignals, `${label}: public signals`);
+      console.log(`  ${check(curve, vkeyPath, r, label)}`);
+    }
+    const load = ['wasm', 'device', 'parse', 'upload', 'done'];
+    const prove = ['parse', 'quotient', 'msm', 'assemble', 'done'];
+    const stages = { load, wtns: prove, workerLoad: load, workerWtns: prove };
+    for (const [call, events] of Object.entries(run.progress)) {
+      assert.deepEqual(events.map((e) => e.stage), stages[call], `${call}: stages`);
+      assert.ok(events.every((e) => e.phase === (/load/i.test(call) ? 'load' : 'prove')));
+      assert.ok(events.every((e, i) => e.elapsedMs >= (events[i - 1]?.elapsedMs ?? 0)), `${call}: clock`);
+      console.log(`  ${call}: ${events.map((e) => `${e.stage} ${e.elapsedMs.toFixed(0)}`).join(', ')} ms`);
+    }
+    assert.match(run.refused, /onProgress must be a function/);
     const warm = run.proves.slice(1).map((p) => p.ms);
     if (warm.length) {
       const med = warm.sort((a, b) => a - b)[Math.floor(warm.length / 2)];
