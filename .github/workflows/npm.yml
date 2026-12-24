@@ -2,20 +2,143 @@
 # the runners release.yml uses, packs `@snarkrs/native` and its four `@snarkrs/<platform>` packages,
 # and uploads the tarballs as one artifact. Every step is a make target, as in release.yml.
 #
-# Runs on a release tag, where it publishes once every platform's smoke test passes, and by
-# hand, where it publishes only with `publish` ticked. The platform packages go first, so
-# `@snarkrs/native` never names a version npm lacks.
+# The packages are versioned with the snarkrs crate: `make npm-pack` writes its version into
+# every package.json, so the committed ones are never bumped by hand.
+#
+# release-plz.yml calls this (workflow_call) with publish set when it released a new snarkrs
+# version; it publishes once every platform's smoke test passes, the platform packages first, so
+# `@snarkrs/native` never names a version npm lacks. Run by hand, it builds, packs and smoke tests
+# without publishing.
 name: npm
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: The snarkrs release tag to build, e.g. v0.3.1
+        type: string
+        required: true
+      publish:
+        description: npm publish the packed tarballs
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
-      # Trusted publishing: npm takes GitHub's OIDC token for this workflow on this repository, so
-  # no npm token is stored anywhere. Each package needs it configured once (npm trust github).
+      tag:
+        description: A release tag to build (empty builds the branch)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag }}
+      - if: inputs.tag != ''
+        run: make check-tag TAG=${{ inputs.tag }}
+      - id: matrix
+        run: echo "matrix=$(make -s release-matrix)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag }}
+      - if: runner.os == 'Windows'
+        run: choco install make --version 4.4.1 --no-progress -y
+      - run: make npm-native TARGET=${{ matrix.target }} PYTHON=${{ runner.os == 'Windows' && 'python' || 'python3' }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: addon-${{ matrix.target }}
+          path: npm/platforms/*/*.node
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      # Each artifact holds platforms/<name>/snarkrs.<name>.node, the path upload-artifact
+      # keeps below the wildcard's root.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: npm/platforms
+          pattern: addon-*
+          merge-multiple: true
+      - run: test "$(ls npm/platforms/*/*.node | wc -l)" -eq 4
+      - run: make npm-pack
+      - run: for t in target/npm/*.tgz; do tar -tzvf "$t"; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-packages
+          path: target/npm/*.tgz
+          if-no-files-found: error
+
+  # Installs the packed tarballs into examples/node on each platform, as a user would, and runs
+  # the command line and warm proving on the CPU (the runners have no GPU), with snarkjs
+  # checking the proof.
+  smoke:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-26, platform: darwin-arm64 }
+          - { runner: ubuntu-22.04, platform: linux-x64-gnu }
+          - { runner: ubuntu-22.04-arm, platform: linux-arm64-gnu }
+          - { runner: windows-2025-vs2026, platform: win32-x64-msvc }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: examples/node
+    env:
+      SNARKRS_NO_TIPS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-packages
+          path: npm-packages
+      - run: npm install --no-save --no-package-lock ../../npm-packages/snarkrs-native-*.tgz ../../npm-packages/snarkrs-${{ matrix.platform }}-*.tgz
+      - run: npx snarkrs --version
+      - run: npx snarkrs groth16 bogus; test $? -eq 99
+        continue-on-error: false
+        shell: bash {0}
+      - run: node main.mjs cpu
+      - run: npm run cli
+      - run: npx -y snarkjs@0.7.6 groth16 verify ../fixtures/multiplier/verification_key.json public.json proof.json
+
+  # Trusted publishing: npm takes GitHub's OIDC token, so no npm token is stored anywhere. Called
+  # from release-plz.yml, npm checks the calling workflow's filename, so each package's trusted
+  # publisher names release-plz.yml (npm trust github).
   publish:
-    if: startsWith(github.ref, 'refs/tags/') || inputs.publish
+    if: inputs.publish
     needs: [pack, smoke]
     runs-on: ubuntu-26.04
     permissions:
@@ -23,6 +146,8 @@ on:
       id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24

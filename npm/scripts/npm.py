@@ -1,10 +1,12 @@
-"""The npm packages: `snarkrs`, and one `@snarkrs/<platform>` package per release target
+"""The npm packages: `@snarkrs/native`, and one `@snarkrs/<platform>` package per release target
 holding the Node addon (`crates/node`), which npm installs through `optionalDependencies`.
+They are versioned with the `snarkrs` crate, whose version release-plz bumps, and `pack` writes
+it into every package.json first, so the committed versions need no bump by hand.
 
-    python3 npm/scripts/npm.py version            fail unless every package is at the workspace version
-    python3 npm/scripts/npm.py version --write    set every package to the workspace version
+    python3 npm/scripts/npm.py version            fail unless every package is at the snarkrs crate's version
+    python3 npm/scripts/npm.py version --write    set every package to the snarkrs crate's version
     python3 npm/scripts/npm.py native TARGET DIR  copy the addon cargo built in DIR into its package
-    python3 npm/scripts/npm.py pack OUT [PKG...]  `npm pack` the packages (default: all with an addon) into OUT
+    python3 npm/scripts/npm.py pack OUT [PKG...]  set the versions, then `npm pack` the packages (default: all with an addon) into OUT
 
 The Makefile's `npm-native` and `npm-pack` call these, and .github/workflows/npm.yml calls those.
 """
@@ -39,7 +41,7 @@ def packages():
     return [WRAPPER] + [platform_dir(name) for name, _ in TARGETS.values()]
 
 
-def workspace_version():
+def snarkrs_version():
     out = subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline"],
         cwd=ROOT,
@@ -62,7 +64,7 @@ def write(pkg, manifest):
 
 
 def version(argv):
-    want = workspace_version()
+    want = snarkrs_version()
     wrong = []
     for pkg in packages():
         m = read(pkg)
@@ -77,7 +79,7 @@ def version(argv):
         else:
             wrong.append(f"{m['name']} {m['version']}")
     if wrong:
-        sys.exit(f"workspace version is {want}, but: {', '.join(wrong)} (npm.py version --write)")
+        sys.exit(f"snarkrs is at {want}, but: {', '.join(wrong)} (npm.py version --write)")
 
 
 def native(argv):
@@ -92,7 +94,7 @@ def pack(argv):
     out, *names = argv
     out = os.path.abspath(out)
     os.makedirs(out, exist_ok=True)
-    version([])
+    version(["--write"])
     chosen = [WRAPPER] if not names else []
     for name, _ in TARGETS.values():
         has_addon = os.path.exists(os.path.join(platform_dir(name), f"snarkrs.{name}.node"))

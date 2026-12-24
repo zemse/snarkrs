@@ -1,0 +1,105 @@
+# Releases on every push to main, through release-plz (release-plz.toml):
+#
+#   release-pr  opens or updates the release PR, which bumps only the crates whose packaged files
+#               changed since their version on crates.io, plus the crates that depend on them
+#   release     after the release PR is merged, publishes every crate whose version crates.io
+#               lacks and tags a new snarkrs version v<version>
+#   binaries    for a new snarkrs version, builds the binaries and creates its GitHub release
+#               (release.yml)
+#   npm         for a new snarkrs version, builds, smoke tests and publishes @snarkrs/native and
+#               its platform packages at that version (npm.yml)
+#
+# The tag is pushed with GITHUB_TOKEN, which starts no other workflow, so binaries and npm are
+# called from here rather than triggered by the tag. For the same reason ci.yml does not run on
+# the release PR by itself: close and reopen it, or push a commit to its branch, to run CI.
+#
+# crates.io and npm take GitHub's OIDC token for this workflow (trusted publishing), so no
+# registry token is stored anywhere. Each crate's and each @snarkrs/native package's trusted
+# publisher names release-plz.yml.
+name: release-plz
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # No concurrency group: a pending run would be cancelled by the next push, and its release
+  # skipped (https://release-plz.dev/docs/github/quickstart).
+  release:
+    if: github.repository_owner == 'zemse'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      pull-requests: read
+      id-token: write
+    outputs:
+      tag: ${{ steps.snarkrs.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          rustup toolchain install $(make -s rust-toolchain) --profile minimal --no-self-update
+          rustup default $(make -s rust-toolchain)
+      - id: release-plz
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - id: snarkrs
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: |
+          tag=$(jq -r '.[] | select(.package_name == "snarkrs") | .tag' <<<"${RELEASES:-[]}")
+          echo "released: $(jq -r '[.[] | "\(.package_name) \(.version)"] | join(", ")' <<<"${RELEASES:-[]}")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  release-pr:
+    if: github.repository_owner == 'zemse'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          rustup toolchain install $(make -s rust-toolchain) --profile minimal --no-self-update
+          rustup default $(make -s rust-toolchain)
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  binaries:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+
+  npm:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/npm.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      publish: true

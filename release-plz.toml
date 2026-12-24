@@ -1,0 +1,32 @@
+# release-plz (https://release-plz.dev), run by .github/workflows/release-plz.yml on every push
+# to main. Each crate has its own version. release-plz compares each crate with its latest
+# version on crates.io, so only a crate whose packaged files changed gets a bump in the release
+# PR, plus every crate whose requirement on a bumped crate it rewrites (see the comment above
+# the snarkrs-* entries in Cargo.toml). Merging that PR publishes the bumped crates.
+
+[workspace]
+# Publish only when the release PR is merged, never because a version changed in another commit.
+release_always = false
+# No CHANGELOG.md: the release PR lists each crate's commits, and the GitHub release of a
+# snarkrs version gets GitHub's generated notes (make github-release).
+changelog_update = false
+# Library crates get no tag and no GitHub release; crates.io records what each version is.
+git_tag_enable = false
+git_release_enable = false
+
+# The snarkrs binary keeps the v{version} tag. release-plz.yml builds the binaries and the npm
+# packages from it, and release.yml creates the GitHub release with them, so release-plz makes
+# only the tag.
+[[package]]
+name = "snarkrs"
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+
+# publish = false: built into the npm packages, never published to crates.io.
+[[package]]
+name = "snarkrs-node"
+release = false
+
+[[package]]
+name = "snarkrs-web"
+release = false

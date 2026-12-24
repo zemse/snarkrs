@@ -1,22 +1,20 @@
-# Release pipeline. .github/workflows/release.yml only calls these targets, so a release
-# built here and one built in CI run the same commands with the same settings.
+# Release pipeline. .github/workflows/release.yml and npm.yml only call these targets, so a
+# release built here and one built in CI run the same commands with the same settings.
 #
-# A release is two commands on a machine logged in to crates.io (`cargo login`):
-#
-#   make bump VERSION=0.2.0         set every crate to 0.2.0; review and commit
-#   make release                    publish the crates, then push the tag CI builds from
+# Versions and publishing belong to release-plz (release-plz.toml, .github/workflows/
+# release-plz.yml): it opens a release PR bumping the crates that changed, and merging it
+# publishes them and tags a new snarkrs version, which builds the binaries and npm packages.
 #
 # The pieces, each runnable alone:
 #
 #   make release-build TARGET=...   build and package the snarkrs binary for one target
 #   make release-matrix             the CI build matrix, as JSON
-#   make check-tag TAG=v0.2.0       fail unless the tag matches the workspace version
+#   make check-tag TAG=v0.2.0       fail unless the tag matches the snarkrs crate's version
 #   make publish-dry-run            package and verify every crate, upload nothing
 #   make github-release TAG=...     create the GitHub release from target/dist
-#   make publish-crates             publish every crate not yet on crates.io
 #   make npm-native TARGET=...      build the Node addon for one target into its npm package
-#   make npm-pack                   npm pack `snarkrs` and every platform package with an addon
-#   make npm-version                fail unless every npm package is at the workspace version
+#   make npm-pack                   npm pack `@snarkrs/native` and every platform package with an
+#                                   addon, at the snarkrs crate's version
 #
 # GNU Make 3.81 is what macOS ships, so nothing here needs a newer one.
 
@@ -49,7 +47,6 @@ BUILD_DIR := target/release-build
 EXE := $(if $(findstring windows,$(TARGET)),.exe,)
 ARCHIVE := snarkrs-$(TARGET)
 CARGO_HOME ?= $(HOME)/.cargo
-UA := snarkrs-release (https://github.com/zemse/snarkrs)
 
 # The commit time, not the build time, for every timestamp that ends up in the archive.
 SOURCE_DATE_EPOCH := $(shell git log -1 --format=%ct)
@@ -70,36 +67,13 @@ RELEASE_RUSTFLAGS = --remap-path-prefix=$(CURDIR)=/snarkrs --remap-path-prefix=$
 # an illegal instruction. aarch64 gets nothing extra.
 TARGET_RUSTFLAGS = $(if $(findstring x86_64,$(TARGET)), -C target-feature=+adx$(comma)+bmi2)
 
-# The workspace version, as a shell command. Inline rather than a recursive $(MAKE), whose
+# The snarkrs crate's version, as a shell command. Inline rather than a recursive $(MAKE), whose
 # "Entering directory" lines Make 3.81 prints even under -s. Plain `cargo`, because reading
 # a manifest needs no particular toolchain and the CI plan job never installs the pinned one.
 VERSION_CMD := cargo metadata --format-version 1 --no-deps --offline | $(PYTHON) -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "snarkrs"))'
 comma := ,
 
-.PHONY: release bump version rust-toolchain release-build release-matrix check-tag publish-dry-run github-release publish-crates npm-native npm-pack npm-version lint test deny
-
-# Checks the crates package, then pushes main and the tag. The tag does the rest in CI:
-# release.yml publishes the crates and the GitHub release, npm.yml and npm-web.yml the npm
-# packages, all by trusted publishing. Safe to run again: the tag is only created once, and
-# every publish skips what is already out.
-release:
-	@test -z "$$(git status --porcelain)" || { echo "commit or stash your changes first"; exit 1; }
-	@test "$$(git branch --show-current)" = main || { echo "release from main"; exit 1; }
-	rustup toolchain install $(RUST_TOOLCHAIN) --profile minimal --no-self-update
-	$(MAKE) publish-dry-run
-	$(MAKE) npm-version
-	git push origin main
-	@v=$$($(VERSION_CMD)); \
-	git rev-parse -q --verify "refs/tags/v$$v" >/dev/null || git tag -a "v$$v" -m "v$$v"; \
-	git push origin "v$$v"
-
-bump:
-	@test -n "$(VERSION)" || { echo "usage: make bump VERSION=x.y.z"; exit 2; }
-	@old=$$($(VERSION_CMD)); \
-	perl -pi -e 's/^version = "\Q'"$$old"'\E"$$/version = "$(VERSION)"/; s/^(snarkrs[\w-]* *= \{ path = "[^"]+", version = )"\Q'"$$old"'\E"/$$1"$(VERSION)"/' Cargo.toml; \
-	$(CARGO) update --workspace --offline; \
-	$(PYTHON) npm/scripts/npm.py version --write; \
-	echo "$$old -> $$($(VERSION_CMD)). Commit, then: git tag v$(VERSION) && git push origin main v$(VERSION)"
+.PHONY: version rust-toolchain release-build release-matrix check-tag publish-dry-run github-release npm-native npm-pack lint test deny
 
 version:
 	@$(VERSION_CMD)
@@ -112,7 +86,7 @@ release-matrix:
 
 check-tag:
 	@test -n "$(TAG)" || { echo "usage: make check-tag TAG=vX.Y.Z"; exit 2; }
-	@v=$$($(VERSION_CMD)); test "$(TAG)" = "v$$v" || { echo "tag $(TAG) does not match workspace version $$v"; exit 1; }
+	@v=$$($(VERSION_CMD)); test "$(TAG)" = "v$$v" || { echo "tag $(TAG) does not match snarkrs version $$v"; exit 1; }
 
 release-build:
 	@test -n "$(TARGET)" || { echo "usage: make release-build TARGET=<triple>"; exit 2; }
@@ -158,16 +132,6 @@ github-release:
 		gh release create $(TAG) $(DIST)/*.tar.xz $(DIST)/*.sha256 --verify-tag --title $(TAG) --generate-notes; \
 	fi
 
-# Skips crates whose version is already on crates.io, so a run that failed halfway can
-# simply be run again.
-publish-crates:
-	@v=$$($(VERSION_CMD)); skip=""; \
-	for p in $$($(CARGO) metadata --format-version 1 --no-deps --offline | $(PYTHON) -c 'import json,sys; print(" ".join(p["name"] for p in json.load(sys.stdin)["packages"] if p["publish"] != []))'); do \
-		code=$$(curl -s -o /dev/null -w '%{http_code}' -A "$(UA)" https://crates.io/api/v1/crates/$$p/$$v); \
-		if [ "$$code" = 200 ]; then echo "$$p $$v is already on crates.io"; skip="$$skip --exclude $$p"; fi; \
-	done; \
-	$(CARGO) publish --workspace --locked $$skip
-
 # The npm packages (npm/scripts/npm.py): the addon is the release binary's build, same
 # toolchain, flags and features, as a cdylib that `runCli` runs the command line from.
 NPM_DIST := target/npm
@@ -181,9 +145,6 @@ npm-native:
 
 npm-pack:
 	$(PYTHON) npm/scripts/npm.py pack $(NPM_DIST)
-
-npm-version:
-	$(PYTHON) npm/scripts/npm.py version
 
 # The CI gate, .github/workflows/ci.yml. Warnings are errors on the pinned toolchain only, so
 # a new clippy lint lands with a deliberate toolchain bump rather than a red build.
