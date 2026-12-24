@@ -187,8 +187,7 @@ fn the_fused_load_refuses_what_the_loader_refuses() {
     for (what, edit) in edits {
         let path = mutated(&dir, what, edit);
         let want = ProvingKey::<Bn254>::load(&path)
-            .err()
-            .expect("load accepted it")
+            .expect_err("load accepted it")
             .to_string();
         let got = metal.load(&path);
         let _ = std::fs::remove_file(&path);
