@@ -3,7 +3,7 @@
 //   node main.mjs          # backend auto
 //   node main.mjs metal    # or cpu, cuda; SNARKRS_BACKEND works too
 import fs from 'node:fs'
-import { Prover } from 'snarkrs'
+import { Prover } from '@snarkrs/native'
 
 const FIXTURE = new URL('../fixtures/multiplier/', import.meta.url)
 const backend = process.argv[2] ?? process.env.SNARKRS_BACKEND ?? 'auto'

@@ -38,7 +38,7 @@ function load() {
   } catch (e) {
     if (e.code !== 'MODULE_NOT_FOUND') throw e
     throw new Error(
-      `snarkrs: @snarkrs/${name} is not installed. It is an optional dependency of snarkrs; ` +
+      `snarkrs: @snarkrs/${name} is not installed. It is an optional dependency of @snarkrs/native; ` +
         'reinstall without --no-optional (or --omit=optional) so npm can add it.',
     )
   }

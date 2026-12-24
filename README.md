@@ -12,7 +12,7 @@
 | package | for | install |
 | --- | --- | --- |
 | [`@snarkrs/web`](npm/web) | the browser, on WebGPU | `npm install @snarkrs/web` |
-| `snarkrs` on npm | Node: the CLI and warm proving on Metal, CUDA or the CPU | `npm install snarkrs` |
+| [`@snarkrs/native`](npm/snarkrs) | Node: the CLI and warm proving on Metal, CUDA or the CPU | `npm install @snarkrs/native` |
 | `snarkrs` on crates.io | the CLI as a binary | `cargo binstall snarkrs` |
 | `snarkrs-lib` | Rust | `snarkrs-lib = "0.3"` |
 
@@ -165,7 +165,7 @@ Working examples, each loading the key once and proving warm, on the small circu
   ([package README](npm/web)).
 - [`examples/rust`](examples/rust): Rust, with `snarkrs-lib` on the CPU, Metal or CUDA,
   computing each witness from memory instead of a `.wtns` file.
-- [`examples/node`](examples/node): Node, with the `snarkrs` npm package on the CPU, Metal or
+- [`examples/node`](examples/node): Node, with `@snarkrs/native` on the CPU, Metal or
   CUDA, plus `npx snarkrs` for the CLI.
 
 For Rust, add the crate and optimise dependencies in debug builds, since `prove` refuses to run

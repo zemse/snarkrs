@@ -7,6 +7,6 @@
     "cli": "snarkrs groth16 prove ../fixtures/multiplier/circuit.zkey ../fixtures/multiplier/witness.wtns proof.json public.json && snarkrs groth16 verify ../fixtures/multiplier/verification_key.json public.json proof.json"
   },
   "dependencies": {
-    "snarkrs": "^0.3.0"
+    "@snarkrs/native": "^0.3.0"
   }
 }
