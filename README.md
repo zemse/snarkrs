@@ -97,13 +97,13 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 <tr><th align="right">g16 cuda (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td><code>railgun-01x01</code></td><td align="right">20,135</td><td align="right">13.4</td><td align="right">100.2</td><td align="right">139.3</td><td align="right"></td></tr>
-<tr><td><code>tornado</code></td><td align="right">28,275</td><td align="right">18.9</td><td align="right">164.5</td><td align="right">225.6</td><td align="right"></td></tr>
-<tr><td><code>sha256</code></td><td align="right">59,281</td><td align="right">11.6</td><td align="right">83.6</td><td align="right">128.2</td><td align="right"></td></tr>
-<tr><td><code>railgun-13x01</code></td><td align="right">141,276</td><td align="right">58.8</td><td align="right">427.9</td><td align="right">905.1</td><td align="right"></td></tr>
-<tr><td><code>rsa2048</code></td><td align="right">190,945</td><td align="right">37.2</td><td align="right">320.4</td><td align="right">510.7</td><td align="right"></td></tr>
-<tr><td><code>keccak256</code></td><td align="right">239,176</td><td align="right">30.5</td><td align="right">302.5</td><td align="right">475.8</td><td align="right"></td></tr>
-<tr><td><code>anon-aadhaar</code></td><td align="right">1,115,080</td><td align="right">213.9</td><td align="right">2377.9</td><td align="right">3894.8</td><td align="right"></td></tr>
+<tr><td><code>railgun-01x01</code></td><td align="right">20,135</td><td align="right">13.1</td><td align="right">100.5</td><td align="right">139.2</td><td align="right"></td></tr>
+<tr><td><code>tornado</code></td><td align="right">28,275</td><td align="right">18.5</td><td align="right">164.1</td><td align="right">225.1</td><td align="right"></td></tr>
+<tr><td><code>sha256</code></td><td align="right">59,281</td><td align="right">11.5</td><td align="right">83.2</td><td align="right">129.1</td><td align="right"></td></tr>
+<tr><td><code>railgun-13x01</code></td><td align="right">141,276</td><td align="right">56.5</td><td align="right">425.0</td><td align="right">914.9</td><td align="right"></td></tr>
+<tr><td><code>rsa2048</code></td><td align="right">190,945</td><td align="right">36.1</td><td align="right">317.1</td><td align="right">507.6</td><td align="right"></td></tr>
+<tr><td><code>keccak256</code></td><td align="right">239,176</td><td align="right">30.1</td><td align="right">301.4</td><td align="right">476.0</td><td align="right"></td></tr>
+<tr><td><code>anon-aadhaar</code></td><td align="right">1,115,080</td><td align="right">212.0</td><td align="right">2349.4</td><td align="right">3870.5</td><td align="right"></td></tr>
 </tbody>
 </table>
 
@@ -116,14 +116,15 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 
 | program        | constraints | BLS12-381 cuda (ms) | BLS12-381 cpu (ms) | BN254 cuda (ms) | BN254 cpu (ms) |
 | -------------- | ----------: | ------------------: | -----------------: | --------------: | -------------: |
-| `js_2x2_d16`   |      10,153 |                33.0 |              102.0 |            11.1 |           61.5 |
-| `js_8x8_d32`   |      70,357 |                81.8 |              439.9 |            42.1 |          251.2 |
-| `js_16x16_d32` |     140,261 |               130.4 |              795.2 |            75.9 |          434.2 |
+| `js_2x2_d16`   |      10,153 |                32.6 |              101.3 |            10.9 |           60.8 |
+| `js_8x8_d32`   |      70,357 |                80.4 |              430.6 |            41.4 |          249.6 |
+| `js_16x16_d32` |     140,261 |               128.6 |              797.2 |            74.4 |          428.7 |
 
-> both tables at `7e1ec06b` on 2026-12-22, built with `+adx,+bmi2`. The BLS12-381 table is
-> medians of three interleaved rounds of 15 verified proofs. rapidsnark was built from its
-> upstream `9f2d959` for this run, so its column moved with it (19% to 33% faster than the
-> 98eb883 record) and compares only with g16 from the same session.
+> both tables at `1d7cf605` on 2026-12-24, cross-built with `+adx,+bmi2`. The BLS12-381 table
+> is medians of three interleaved rounds of 15 verified proofs. rapidsnark is its upstream
+> `9f2d959` again, built on the box, so its column compares with the `7e1ec06b` record (within
+> 1%). The `7e1ec06b` binary, interleaved on the same box, was within 2% of `1d7cf605` on every
+> warm cell of both tables.
 
 > note: constraint count is a poor predictor of proving time. e.g. `railgun-13x01` has fewer constraints than `keccak256` but takes more to prove.
 
@@ -253,12 +254,12 @@ js_16x16_d32 (2^18 domain):
 | wgpu, Chrome on M2 Max | 257 ms | 248 ms |
 | wgpu, Safari 27.2 on M2 Max | 829-909 ms | |
 | wgpu, Safari on iPhone 17 Pro (iOS 26.3) | 9.7 s | |
-| cuda, T4 (g4dn.2xlarge) | 130 ms | 76 ms |
+| cuda, T4 (g4dn.2xlarge) | 129 ms | 74 ms |
 
 `--backend auto` picks Metal from a 2^15 domain where it is built, then CUDA once the CPU's
 share passes about 3,500 points a thread (between js_1x1_d8 and js_2x2_d16 on a T4's four
-vCPUs; one proof per process there, js_16x16_d32 takes 0.79 s on CUDA against 5.8 s on the
-CPU), the CPU otherwise. The
+vCPUs; one proof per process there, js_16x16_d32 takes 0.78 s on CUDA against 1.8 s on the
+CPU, and js_2x2_d16 0.37 s on CUDA against the CPU's 0.24), the CPU otherwise. The
 browser prover is a second package, `crates/web --features bls12-381`, which the worker
 loads when a BLS12-381 key arrives. Its traces equal native's in Chrome, Safari, on an
 iPhone 17 Pro (iOS 26.3, tiny_mul to js_16x16_d32) and on an iPhone 16 Pro (iOS 26.0,
@@ -267,7 +268,7 @@ so MSMs are cut at 1 M additions a submission there against 4 M elsewhere. The S
 iPhone rows are from before wgpu ran the witness MSMs grouped by value and cut a piece's
 submissions in time (Chrome was 816 ms then, native 309), and have not been run again.
 The cpu, metal and native wgpu rows are `snarkrs bench` warm, medians of three interleaved
-rounds of 15 proofs on 2026-12-22 at `7e1ec06b`, the T4's too; Chrome's BLS12-381 cell is the speed test
+rounds of 15 proofs on 2026-12-22 at `7e1ec06b`, the T4's on 2026-12-24 at `1d7cf605`; Chrome's BLS12-381 cell is the speed test
 page's warm median the same day, and its BN254 cell is from 2026-12-09, as js_16x16_d32 is
 not on the page's BN254 ladder.
 
@@ -321,17 +322,23 @@ g4dn.xlarge (T4, four vCPUs), three interleaved rounds:
 
 | command | input | cpu (s) | cuda (s) |
 | --- | --- | ---: | ---: |
-| `ptau prepare phase2` | power 16 | 253 | 23.2 |
-| `ptau convert` | power 16 | 47.2 | 3.3 |
-| `ptau beacon` | power 12 | 1.38-1.39 | 0.55-0.56 |
-| `ptau beacon` | power 16 | 20.8 | 3.4 |
-| `ptau beacon` | power 20 (one round) | 330.5 | 47.2 |
-| `ptau contribute` | power 12 | 0.90-0.91 | 0.48-0.49 |
-| `ptau contribute` | power 16 | 13.6-13.8 | 2.2 |
-| `zkey contribute` js_16x16_d32 | 2^18 | 13.7 | 1.9-2.0 |
-| `ptau prepare phase2` | power 20 | about 5,000 (2^16's time scaled by n log n, not run) | 414 |
-| `groth16 setup` js_2x2_d16 | power 16 ptau | 5.4-5.5 | 5.6-5.7 |
-| `zkey verify r1cs` js_2x2_d16 | power 16 ptau | 5.7 | 6.0 |
+| `ptau prepare phase2` | power 16 | 130 | 24.7 |
+| `ptau convert` | power 16 | 27.0 | 3.5 |
+| `ptau beacon` | power 12 | 0.80-0.81 | 0.51-0.52 |
+| `ptau beacon` | power 16 | 11.8-11.9 | 2.8 |
+| `ptau beacon` | power 20 (one round) | 185.3 | 39.1 |
+| `ptau contribute` | power 12 | 0.95 | 0.46-0.47 |
+| `ptau contribute` | power 16 | 13.6-13.7 | 1.8 |
+| `zkey contribute` js_16x16_d32 | 2^18 | 13.5-13.6 | 1.8 |
+| `ptau prepare phase2` | power 20 | about 2,600 (2^16's time scaled by n log n, not run) | 443 (one round) |
+| `groth16 setup` js_2x2_d16 | power 16 ptau | 2.2-2.3 | 1.4 |
+| `zkey verify r1cs` js_2x2_d16 | power 16 ptau | 2.4 | 1.5 |
+
+> at `1d7cf605` on 2026-12-24; `convert` and `zkey verify` are one run each, as before. The
+> `7e1ec06b` binary, one round on the same box, was within 2% on every power-16 row, so the
+> moves from the 2026-12-08 record (the CPU's prepare and setup about 2x faster, CUDA's prepare,
+> convert and power-20 prepare 6% to 7% slower) came before 0.3.0. Every output the two backends
+> both wrote was byte-identical.
 
 What it does not do yet:
 
