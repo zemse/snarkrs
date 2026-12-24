@@ -26,7 +26,7 @@
 
 use crate::{mismatch, ConvertCurve, ConvertError, RowMap};
 use rayon::prelude::*;
-use snarkrs_ceremony::write::{fr_double_montgomery_into, r_value_of, BinFileWriter};
+use snarkrs_ceremony::write::{fr_double_montgomery_into, r_value, BinFileWriter};
 use snarkrs_ceremony::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
 use snarkrs_field::AffineRepr;
 use snarkrs_formats::zkey::Header;
@@ -247,7 +247,7 @@ fn write_coefficients<C: ConvertCurve>(
     counts: [usize; 2],
     rows: RowMap,
 ) -> Result<(), ConvertError> {
-    let r = r_value_of::<C>();
+    let r = r_value::<C>();
     let values: Vec<[u8; 32]> = r1cs
         .coefficients()
         .par_iter()

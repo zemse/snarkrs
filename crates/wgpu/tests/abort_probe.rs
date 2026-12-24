@@ -64,7 +64,7 @@ fn stages_0_to_4_retried_after_a_real_abort_are_exact() {
         .expect("circuit.wtns")
         .0;
     let vkey = VerifyingKey::<Bn254>::from_json(&dir.join("vkey.json")).expect("vkey.json");
-    let (r, s) = snarkrs_groth16::trace::blinders_of::<snarkrs_field::Fr>();
+    let (r, s) = snarkrs_groth16::trace::blinders::<snarkrs_field::Fr>();
 
     // The oracle: the CPU's H and the CPU's proof at the trace blinders.
     let cpu = CpuCircuit::<Bn254>::new(

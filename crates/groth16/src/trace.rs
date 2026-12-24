@@ -61,7 +61,7 @@ const H_CHUNKS: usize = 64;
 /// The fixed blinders, in any scalar field. See the module docs for why this is not an
 /// argument someone can reach for by accident. Both constants are below every modulus, so
 /// the integers are the same on every curve.
-pub fn blinders_of<F: PrimeField>() -> (F, F) {
+pub fn blinders<F: PrimeField>() -> (F, F) {
     (F::from(TRACE_R), F::from(TRACE_S))
 }
 
@@ -120,7 +120,7 @@ impl Trace {
         // slice range whose start runs past its end is not empty, it is out of bounds.
         let end = (n_public + 1).min(witness.len());
         let public = witness.get(1..end).unwrap_or(&[]);
-        let (r, s) = blinders_of::<C::ScalarField>();
+        let (r, s) = blinders::<C::ScalarField>();
 
         let shape = vec![
             Row {

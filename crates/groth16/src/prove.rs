@@ -246,7 +246,7 @@ pub fn prove_trace<C: Groth16Curve>(
     witness: &[C::ScalarField],
     timings: &mut StageTimings,
 ) -> Result<crate::trace::Trace, ProveError> {
-    let (r, s) = crate::trace::blinders_of();
+    let (r, s) = crate::trace::blinders();
     let h = circuit.compute_h(witness, timings)?;
     let m = circuit.msms(witness, &h, timings)?;
     let proof = assemble_with(circuit.key(), &m, &Blinders { r, s }, timings);
@@ -383,14 +383,14 @@ pub fn assemble<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::Cryp
     Ok(assemble_with(pk, m, &b, timings))
 }
 
-/// [`assemble`] with [`crate::trace::blinders_of`], for a trace: the proof it returns is one
+/// [`assemble`] with [`crate::trace::blinders`], for a trace: the proof it returns is one
 /// nobody may publish, for the reasons [`prove_trace`] gives.
 pub fn assemble_trace<C: Groth16Curve>(
     pk: &ProvingKey<C>,
     m: &MsmOutputs<C>,
     timings: &mut StageTimings,
 ) -> Proof<C> {
-    let (r, s) = crate::trace::blinders_of();
+    let (r, s) = crate::trace::blinders();
     assemble_with(pk, m, &Blinders { r, s }, timings)
 }
 
@@ -1003,7 +1003,7 @@ mod tests {
             assert!(text.contains("h_chunk[00]"), "{text}");
             assert!(!text.contains("msm_a_g1        infinity"), "{text}");
 
-            let (r, s) = crate::trace::blinders_of::<Fr>();
+            let (r, s) = crate::trace::blinders::<Fr>();
             let proof = prove_with_blinders(circuit.as_ref(), &witness, r, s, &mut t).unwrap();
             let vk = VerifyingKey::<Bn254>::from_json(&a.dir.join("vkey.json")).unwrap();
             verify(&vk, &public_inputs(&a.dir), &proof).unwrap();

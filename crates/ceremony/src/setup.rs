@@ -1710,7 +1710,7 @@ fn encode_coefficients<C: CeremonyCurve>(
     batch: &[CoefRecord],
 ) -> Result<Vec<u8>, CeremonyError> {
     // `Fr` is 32 bytes on both curves, so the record is `COEF_RECORD_BYTES` on both.
-    let r = crate::write::r_value_of::<C>();
+    let r = crate::write::r_value::<C>();
     let mut out = vec![0u8; batch.len() * COEF_RECORD_BYTES];
     out.par_chunks_mut(COEF_RECORD_BYTES)
         .zip(batch.par_iter())

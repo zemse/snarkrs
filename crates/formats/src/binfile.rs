@@ -605,12 +605,12 @@ pub fn g2_lem_into<C: Curve>(p: &C::G2Affine, out: &mut [u8]) {
 
 /// The element whose value is `R mod r` on `C`, [`fr_double_montgomery_into`]'s second
 /// argument. One inversion; a caller encoding many coefficients takes it once.
-pub fn r_value_of<C: Curve>() -> C::ScalarField {
+pub fn r_value<C: Curve>() -> C::ScalarField {
     r_inv::<C>().inverse().expect("R is a unit mod r")
 }
 
 /// The inverse of [`fr_double_montgomery`], into `out[..C::N8R]`: the limbs of `v * R`,
-/// with `r` from [`r_value_of`].
+/// with `r` from [`r_value`].
 #[inline]
 pub fn fr_double_montgomery_into<C: Curve>(v: &C::ScalarField, r: &C::ScalarField, out: &mut [u8]) {
     let vr = *v * r;

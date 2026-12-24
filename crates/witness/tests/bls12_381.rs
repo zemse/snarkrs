@@ -14,7 +14,7 @@ use std::path::Path;
 
 use snarkrs_field::bls12_381::Fr;
 use snarkrs_field::CurveId;
-use snarkrs_witness::{wtns_bytes_of, Input, WitnessCalculator};
+use snarkrs_witness::{wtns_bytes, Input, WitnessCalculator};
 
 #[test]
 fn every_artifact_matches_snarkjs_wtns_calculate() {
@@ -35,7 +35,7 @@ fn every_artifact_matches_snarkjs_wtns_calculate() {
         let input = Input::from_json_str(&text).unwrap();
         let w = calc.calculate::<Fr>(&input).unwrap();
         assert!(
-            wtns_bytes_of(&w) == std::fs::read(dir.join("circuit.wtns")).unwrap(),
+            wtns_bytes(&w) == std::fs::read(dir.join("circuit.wtns")).unwrap(),
             "{}: witness differs from snarkjs'",
             dir.display()
         );

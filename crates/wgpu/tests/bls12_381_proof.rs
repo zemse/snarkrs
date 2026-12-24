@@ -95,7 +95,7 @@ fn trace_matches(cpu_g2: bool) {
             if cpu_g2 { "CPU" } else { "device" }
         );
         // The merged path: H and L as one MSM.
-        let (r, s) = snarkrs_groth16::trace::blinders_of::<Fr>();
+        let (r, s) = snarkrs_groth16::trace::blinders::<Fr>();
         let p1 = prove::prove_with_blinders(wg.as_ref(), &w, r, s, &mut t).unwrap();
         let p2 = prove::prove_with_blinders(cpu.as_ref(), &w, r, s, &mut t).unwrap();
         assert_eq!(p1, p2, "{name}: merged path");
@@ -225,7 +225,7 @@ fn concurrent_proofs_on_one_circuit_agree() {
     };
     let (pk, w) = load(&dir);
     let circuit = gpu.prepare(pk).unwrap();
-    let (r, s) = snarkrs_groth16::trace::blinders_of::<Fr>();
+    let (r, s) = snarkrs_groth16::trace::blinders::<Fr>();
     let want = prove::prove_with_blinders(circuit.as_ref(), &w, r, s, &mut StageTimings::default())
         .unwrap();
     std::thread::scope(|sc| {

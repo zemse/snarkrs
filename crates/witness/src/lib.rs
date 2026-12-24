@@ -142,9 +142,9 @@ pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, WitnessError> {
     })
 }
 
-pub use snarkrs_formats::wtns::wtns_bytes_of;
+pub use snarkrs_formats::wtns::wtns_bytes;
 
-/// [`wtns_bytes_of`] to a file, over any 32-byte scalar field. The byte image is zeroed
+/// [`wtns_bytes`] to a file, over any 32-byte scalar field. The byte image is zeroed
 /// once it is written.
 ///
 /// The file is written to a stage beside `path` and renamed over it, so an error leaves
@@ -152,7 +152,7 @@ pub use snarkrs_formats::wtns::wtns_bytes_of;
 /// promise. A new file is 0600 on Unix, since a witness is the prover's secret, and an
 /// existing one keeps its own mode.
 pub fn write_wtns<F: PrimeField>(path: &std::path::Path, w: &[F]) -> Result<(), WitnessError> {
-    let mut bytes = wtns_bytes_of(w);
+    let mut bytes = wtns_bytes(w);
     let r = publish(path, |stage| {
         std::fs::write(stage, &bytes)
             .map_err(|e| WitnessError::io(format!("writing {}", path.display()), e))
@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn wtns_bytes_parse_back() {
         let w = vec![Fr::from(1u64), Fr::from(21u64), -Fr::from(1u64)];
-        let bytes = wtns_bytes_of(&w);
+        let bytes = wtns_bytes(&w);
         assert_eq!(bytes.len(), 44 + 32 + 32 * 3);
         let back = snarkrs_formats::wtns::Witness::<snarkrs_field::Bn254>::from_bytes(bytes)
             .unwrap()

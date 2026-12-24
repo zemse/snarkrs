@@ -13,7 +13,7 @@ mod resources {
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use snarkrs_witness::{wtns_bytes_of, Input, WitnessCalculator};
+use snarkrs_witness::{wtns_bytes, Input, WitnessCalculator};
 
 fn artifacts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/artifacts")
@@ -82,7 +82,7 @@ fn every_artifact_matches_its_wtns_and_snarkjs() {
         let w = calc
             .calculate::<snarkrs_field::Fr>(&input)
             .unwrap_or_else(|e| panic!("{name}: {}", e.snarkjs_line()));
-        let ours = wtns_bytes_of(&w);
+        let ours = wtns_bytes(&w);
         eprintln!(
             "{name}: {} wires, compiled in {compiled:.2?}, witness in {:.2?}",
             w.len(),

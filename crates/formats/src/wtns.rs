@@ -5,7 +5,7 @@
 //! bytes with `Scalar.fromRprLE`, and it hands the same bytes to a multiexp whose scalars
 //! are read as ordinary integers.
 //!
-//! One header walk ([`Header::read`]) and one writer ([`wtns_bytes_of`]) serve every
+//! One header walk ([`Header::read`]) and one writer ([`wtns_bytes`]) serve every
 //! reader in the workspace. The readers still accept different files, on purpose: the
 //! prover wants 32-byte values on its curve's exact prime and a constant wire of 1, while
 //! `wtns export json` and `wtns check` read as loosely as snarkjs does.
@@ -60,7 +60,7 @@ impl<'a> Header<'a> {
 /// prime, then every value as a plain little-endian integer. Byte for byte what
 /// circom_runtime's `calculateWTNSBin` builds. Any 32-byte scalar field: BN254's or
 /// BLS12-381's, told apart by the prime in the header.
-pub fn wtns_bytes_of<F: PrimeField>(w: &[F]) -> Vec<u8> {
+pub fn wtns_bytes<F: PrimeField>(w: &[F]) -> Vec<u8> {
     const N8: usize = 32;
     let mut b = Vec::with_capacity(4 * 11 + N8 + N8 * w.len());
     b.extend_from_slice(MAGIC);
