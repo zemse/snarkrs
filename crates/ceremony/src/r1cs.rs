@@ -154,6 +154,15 @@ pub struct R1cs<C: CeremonyCurve> {
     curve: PhantomData<C>,
 }
 
+/// The header; the constraints stay on disk.
+impl<C: CeremonyCurve> std::fmt::Debug for R1cs<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("R1cs")
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<C: CeremonyCurve> R1cs<C> {
     /// Map the file, check the magic, the version and the prime, and parse section 1.
     pub fn open(path: &Path) -> Result<Self, CeremonyError> {

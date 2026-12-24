@@ -534,6 +534,22 @@ pub enum ZkeyVerifyFrom<'a, 'm, C: CeremonyCurve> {
     },
 }
 
+/// The paths and the flag; the engine is left out.
+impl<C: CeremonyCurve> std::fmt::Debug for ZkeyVerifyFrom<'_, '_, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Init(path) => f.debug_tuple("Init").field(path).finish(),
+            Self::R1cs {
+                r1cs, trust_ptau, ..
+            } => f
+                .debug_struct("R1cs")
+                .field("r1cs", r1cs)
+                .field("trust_ptau", trust_ptau)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 /// `zkey verify` of `final_zkey` against the initial key `from` names, with the L and H
 /// checks on `check_msm` and sections 5 to 7 checked as `check` says.
 ///

@@ -437,6 +437,15 @@ pub struct Ptau<C: CeremonyCurve> {
     curve: PhantomData<C>,
 }
 
+/// The header; the file stays on disk.
+impl<C: CeremonyCurve> std::fmt::Debug for Ptau<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ptau")
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<C: CeremonyCurve> Ptau<C> {
     /// Map, check the magic, version and `q`, and parse section 1. A truncated file is an
     /// error here; [`Ptau::open_lenient`] is the one that reports instead.
