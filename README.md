@@ -22,22 +22,55 @@ failure policies and the hardware actually tested.
 
 <table>
 <thead>
-<tr><th rowspan="2">program</th><th rowspan="2" align="right">constraints</th><th>GPU</th><th colspan="3">CPU</th></tr>
-<tr><th align="right">g16 metal (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs (ms)</th></tr>
+<tr><th rowspan="2">program</th><th rowspan="2">curve</th><th rowspan="2" align="right">constraints</th><th>GPU</th><th colspan="3">CPU</th></tr>
+<tr><th align="right">g16 metal (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs, cold (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td><code>railgun-01x01</code></td><td align="right">20,135</td><td align="right">12.2</td><td align="right">30.2</td><td align="right">74.0</td><td align="right"></td></tr>
-<tr><td><code>tornado</code></td><td align="right">28,275</td><td align="right">15.2</td><td align="right">46.7</td><td align="right">121.9</td><td align="right"></td></tr>
-<tr><td><code>sha256</code></td><td align="right">59,281</td><td align="right">9.7</td><td align="right">25.6</td><td align="right">72.4</td><td align="right"></td></tr>
-<tr><td><code>railgun-13x01</code></td><td align="right">141,276</td><td align="right">34.2</td><td align="right">123.6</td><td align="right">422.7</td><td align="right"></td></tr>
-<tr><td><code>rsa2048</code></td><td align="right">190,945</td><td align="right">28.5</td><td align="right">93.3</td><td align="right">342.4</td><td align="right"></td></tr>
-<tr><td><code>keccak256</code></td><td align="right">239,176</td><td align="right">25.6</td><td align="right">88.5</td><td align="right">287.3</td><td align="right"></td></tr>
-<tr><td><code>anon-aadhaar</code></td><td align="right">1,115,080</td><td align="right">153.8</td><td align="right">655.6</td><td align="right">2106.8</td><td align="right"></td></tr>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">20,135</td><td align="right">12.2</td><td align="right">30.2</td><td align="right">74.0</td><td align="right">881.1</td></tr>
+<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">28,275</td><td align="right">15.2</td><td align="right">46.7</td><td align="right">121.9</td><td align="right">1268.8</td></tr>
+<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">59,281</td><td align="right">9.7</td><td align="right">25.6</td><td align="right">72.4</td><td align="right">1148.4</td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">141,276</td><td align="right">34.2</td><td align="right">123.6</td><td align="right">422.7</td><td align="right">4362.3</td></tr>
+<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">190,945</td><td align="right">28.5</td><td align="right">93.3</td><td align="right">342.4</td><td align="right">3983.4</td></tr>
+<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">239,176</td><td align="right">25.6</td><td align="right">88.5</td><td align="right">287.3</td><td align="right">3404.8</td></tr>
+<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">1,115,080</td><td align="right">153.8</td><td align="right">655.6</td><td align="right">2106.8</td><td align="right">22869.1</td></tr>
 </tbody>
 </table>
 
-> blank = not measurable on this box: snarkjs has no warm mode, its CLI starts a fresh
-> process per proof. Its cold numbers are in `bench/results/machines/`.
+> snarkjs has no warm mode (it re-reads the zkey on every proof), so its column is one fresh
+> process per proof; the cold table below compares every prover that way. rapidsnark has no
+> BLS12-381. TODO cells are BLS12-381 runs not measured yet.
+
+**proving (cold)**, one fresh process per proof, key parse and GPU upload included:
+
+<table>
+<thead>
+<tr><th rowspan="2">program</th><th rowspan="2">curve</th><th rowspan="2" align="right">constraints</th><th>GPU</th><th colspan="3">CPU</th></tr>
+<tr><th align="right">g16 metal (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs (ms)</th></tr>
+</thead>
+<tbody>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">20,135</td><td align="right">71.0</td><td align="right">43.9</td><td align="right">77.4</td><td align="right">881.1</td></tr>
+<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">28,275</td><td align="right">78.8</td><td align="right">64.5</td><td align="right">121.7</td><td align="right">1268.8</td></tr>
+<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">59,281</td><td align="right">74.4</td><td align="right">44.4</td><td align="right">80.3</td><td align="right">1148.4</td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">141,276</td><td align="right">109.5</td><td align="right">155.9</td><td align="right">435.5</td><td align="right">4362.3</td></tr>
+<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">190,945</td><td align="right">110.1</td><td align="right">128.6</td><td align="right">362.3</td><td align="right">3983.4</td></tr>
+<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">239,176</td><td align="right">109.7</td><td align="right">122.6</td><td align="right">307.5</td><td align="right">3404.8</td></tr>
+<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">1,115,080</td><td align="right">389.6</td><td align="right">794.3</td><td align="right">2172.6</td><td align="right">22869.1</td></tr>
+</tbody>
+</table>
 
 > at `1ddce2f9` on 2026-12-24, `run-benchmark.sh --reps 10`, with the contention guard's
 > baseline at 36% of a core. rapidsnark did not change and reproduced its `7e1ec06b` record
@@ -109,22 +142,55 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 
 <table>
 <thead>
-<tr><th rowspan="2">program</th><th rowspan="2" align="right">constraints</th><th>GPU</th><th colspan="3">CPU</th></tr>
-<tr><th align="right">g16 cuda (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs (ms)</th></tr>
+<tr><th rowspan="2">program</th><th rowspan="2">curve</th><th rowspan="2" align="right">constraints</th><th>GPU</th><th colspan="3">CPU</th></tr>
+<tr><th align="right">g16 cuda (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs, cold (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td><code>railgun-01x01</code></td><td align="right">20,135</td><td align="right">13.1</td><td align="right">100.5</td><td align="right">139.2</td><td align="right"></td></tr>
-<tr><td><code>tornado</code></td><td align="right">28,275</td><td align="right">18.5</td><td align="right">164.1</td><td align="right">225.1</td><td align="right"></td></tr>
-<tr><td><code>sha256</code></td><td align="right">59,281</td><td align="right">11.5</td><td align="right">83.2</td><td align="right">129.1</td><td align="right"></td></tr>
-<tr><td><code>railgun-13x01</code></td><td align="right">141,276</td><td align="right">56.5</td><td align="right">425.0</td><td align="right">914.9</td><td align="right"></td></tr>
-<tr><td><code>rsa2048</code></td><td align="right">190,945</td><td align="right">36.1</td><td align="right">317.1</td><td align="right">507.6</td><td align="right"></td></tr>
-<tr><td><code>keccak256</code></td><td align="right">239,176</td><td align="right">30.1</td><td align="right">301.4</td><td align="right">476.0</td><td align="right"></td></tr>
-<tr><td><code>anon-aadhaar</code></td><td align="right">1,115,080</td><td align="right">212.0</td><td align="right">2349.4</td><td align="right">3870.5</td><td align="right"></td></tr>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">20,135</td><td align="right">13.1</td><td align="right">100.5</td><td align="right">139.2</td><td align="right">1773.2</td></tr>
+<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">28,275</td><td align="right">18.5</td><td align="right">164.1</td><td align="right">225.1</td><td align="right">2486.0</td></tr>
+<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">59,281</td><td align="right">11.5</td><td align="right">83.2</td><td align="right">129.1</td><td align="right">2322.7</td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">141,276</td><td align="right">56.5</td><td align="right">425.0</td><td align="right">914.9</td><td align="right">8147.6</td></tr>
+<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">190,945</td><td align="right">36.1</td><td align="right">317.1</td><td align="right">507.6</td><td align="right">6802.5</td></tr>
+<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">239,176</td><td align="right">30.1</td><td align="right">301.4</td><td align="right">476.0</td><td align="right">6648.0</td></tr>
+<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">1,115,080</td><td align="right">212.0</td><td align="right">2349.4</td><td align="right">3870.5</td><td align="right">43219.2</td></tr>
 </tbody>
 </table>
 
-> blank = not measurable on this box: snarkjs has no warm mode, its CLI starts a fresh
-> process per proof. Its cold numbers are in `bench/results/machines/`.
+> snarkjs has no warm mode (it re-reads the zkey on every proof), so its column is one fresh
+> process per proof; the cold table below compares every prover that way. rapidsnark has no
+> BLS12-381. TODO cells are BLS12-381 runs not measured yet.
+
+**proving (cold)**, one fresh process per proof, key parse and GPU upload included:
+
+<table>
+<thead>
+<tr><th rowspan="2">program</th><th rowspan="2">curve</th><th rowspan="2" align="right">constraints</th><th>GPU</th><th colspan="3">CPU</th></tr>
+<tr><th align="right">g16 cuda (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs (ms)</th></tr>
+</thead>
+<tbody>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">20,135</td><td align="right">398.5</td><td align="right">124.0</td><td align="right">142.8</td><td align="right">1773.2</td></tr>
+<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">28,275</td><td align="right">408.5</td><td align="right">190.1</td><td align="right">226.2</td><td align="right">2486.0</td></tr>
+<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">59,281</td><td align="right">416.4</td><td align="right">123.1</td><td align="right">131.9</td><td align="right">2322.7</td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">141,276</td><td align="right">503.5</td><td align="right">508.8</td><td align="right">919.8</td><td align="right">8147.6</td></tr>
+<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">190,945</td><td align="right">504.9</td><td align="right">421.6</td><td align="right">515.8</td><td align="right">6802.5</td></tr>
+<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">239,176</td><td align="right">499.6</td><td align="right">404.7</td><td align="right">484.7</td><td align="right">6648.0</td></tr>
+<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td>BN254</td><td align="right">1,115,080</td><td align="right">1099.2</td><td align="right">2873.0</td><td align="right">3905.1</td><td align="right">43219.2</td></tr>
+</tbody>
+</table>
 
 > note: g16 cpu here is built with `RUSTFLAGS="-C target-feature=+adx,+bmi2"`, as the x86_64 release binaries are. A build without the flags now runs the same field assembly, choosing the mulx multiply at run time when CPUID reports ADX and BMI2, and measured 1.5% to 3.0% slower on this box. Before that dispatch it was 1.5x to 1.6x slower and lost to rapidsnark on the two smallest circuits.
 
