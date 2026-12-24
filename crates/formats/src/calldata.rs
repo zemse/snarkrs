@@ -66,13 +66,18 @@ pub fn groth16_solidity_calldata(proof: &Value, public: &Value) -> Result<String
 /// `zkey export soliditycalldata` for a BLS12-381 groth16 proof: the arguments of the
 /// EIP-2537 contract `zkey export solidityverifier` writes for a BLS12-381 key.
 ///
-/// snarkjs runs the BN254 exporter above on a BLS12-381 proof and prints 96-digit words
-/// no ABI accepts, so this one is snarkrs' own. Each `Fp` coordinate is two words, the
-/// high 128 bits then the low 256 (EIP-2537's 64-byte encoding), and the G2 halves keep
-/// `proof.json`'s `c0, c1` order, which is EIP-2537's:
+/// snarkjs 0.7.6 runs the BN254 exporter above on a BLS12-381 proof and prints 96-digit
+/// words no ABI accepts, so this is snarkjs 0.8's line instead, whose contract takes the
+/// same arguments as ours. Each `Fp` coordinate is two words, the high 128 bits then the
+/// low 256 (EIP-2537's 64-byte encoding), and the G2 halves keep `proof.json`'s `c0, c1`
+/// order, which is EIP-2537's:
 ///
 /// `[ax_hi, ax_lo, ay_hi, ay_lo],[bx0_hi, bx0_lo, bx1_hi, bx1_lo, by0_hi, by0_lo, by1_hi,
-/// by1_lo],[cx_hi, cx_lo, cy_hi, cy_lo],[pub...]`, every word `"0x"` and 64 hex digits.
+/// by1_lo],[cx_hi, cx_lo, cy_hi, cy_lo],[pub...]`, every word `"0x"` and 64 hex digits,
+/// with no space after a comma. A point with `z = 0` is all zeros, EIP-2537's infinity.
+///
+/// With no public signals the last array is empty, for the contract we write, which drops
+/// that parameter; snarkjs 0.8's takes one zero there.
 ///
 /// Numbers must be decimal or `0x` hex strings. A coordinate of 384 bits or more, or a
 /// public signal of more than 256, has no encoding and is an error.
@@ -90,13 +95,16 @@ pub fn groth16_solidity_calldata_bls12_381(
                 .ok_or_else(|| FormatError::BadJson(format!("proof {key} has no element {i}")))?;
         }
         let n = strict_number(v)?;
+        if is_infinity(&proof[key]) {
+            return Ok(format!("{0},{0}", word(&BigUint::ZERO)));
+        }
         if n.bits() > 384 {
             return Err(FormatError::BadJson(format!(
                 "proof {key} coordinate {n} does not fit an EIP-2537 field element"
             )));
         }
         let lo = &n & ((BigUint::from(1u8) << 256) - 1u8);
-        Ok(format!("{}, {}", word(&(&n >> 256)), word(&lo)))
+        Ok(format!("{},{}", word(&(&n >> 256)), word(&lo)))
     };
     let inputs = public
         .as_array()
@@ -114,7 +122,7 @@ pub fn groth16_solidity_calldata_bls12_381(
         .collect::<Result<Vec<_>, _>>()?
         .join(",");
     Ok(format!(
-        "[{}, {}],[{}, {}, {}, {}],[{}, {}],[{}]",
+        "[{},{}],[{},{},{},{}],[{},{}],[{}]",
         fp(&[0], "pi_a")?,
         fp(&[1], "pi_a")?,
         fp(&[0, 0], "pi_b")?,
@@ -140,6 +148,16 @@ fn strict_number(v: &Value) -> Result<BigUint, FormatError> {
     parsed
         .flatten()
         .ok_or_else(|| FormatError::BadJson(format!("{s:?} is not a decimal or 0x hex number")))
+}
+
+/// Whether the projective `z` of a proof point is there and zero.
+fn is_infinity(p: &Value) -> bool {
+    let zero = |v: &Value| strict_number(v).is_ok_and(|n| n == BigUint::ZERO);
+    match p.get(2) {
+        Some(Value::Array(z)) => z.iter().all(zero),
+        Some(z) => zero(z),
+        None => false,
+    }
 }
 
 /// `n < 2^256` as `"0x"` and 64 hex digits, quoted.
@@ -225,7 +243,7 @@ mod tests {
     /// Each coordinate splits at bit 256, and the G2 halves stay in `proof.json` order.
     #[test]
     fn bls12_381_calldata_splits_each_coordinate() {
-        let hi_lo = |hi: u64, lo: u64| format!("\"0x{hi:064x}\", \"0x{lo:064x}\"");
+        let hi_lo = |hi: u64, lo: u64| format!("\"0x{hi:064x}\",\"0x{lo:064x}\"");
         // 3 * 2^256 + 5.
         let big = "347376267711948586270712955026063723559809953996921692118372752023739388919813";
         let proof = serde_json::json!({
@@ -237,7 +255,7 @@ mod tests {
         assert_eq!(
             got,
             format!(
-                "[{}, {}],[{}, {}, {}, {}],[{}, {}],[\"0x{:064x}\"]",
+                "[{},{}],[{},{},{},{}],[{},{}],[\"0x{:064x}\"]",
                 hi_lo(3, 5),
                 hi_lo(0, 1),
                 hi_lo(0, 2),
@@ -249,6 +267,10 @@ mod tests {
                 9
             )
         );
+        let mut zero = proof.clone();
+        zero["pi_c"] = serde_json::json!(["0", "1", "0"]);
+        let got = groth16_solidity_calldata_bls12_381(&zero, &serde_json::json!(["9"])).unwrap();
+        assert!(got.contains(&format!(",[{0},{0}],[", hi_lo(0, 0))), "{got}");
         let wide = serde_json::json!({
             "pi_a": [format!("0x1{}", "0".repeat(96)), "1"],
             "pi_b": [["2", "3"], ["4", "5"]],

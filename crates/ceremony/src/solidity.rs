@@ -56,7 +56,7 @@ use crate::{CeremonyCurve, CeremonyError};
 /// solidityverifier`.
 ///
 /// A BN254 key gets the EIP-196/197 contract above. A BLS12-381 key gets
-/// `render_bls12_381`'s, where snarkjs renders its BN254 template for it anyway and
+/// `render_bls12_381`'s, where snarkjs 0.7.6 renders its BN254 template for it anyway and
 /// writes a contract that cannot verify anything.
 ///
 /// A key with `gamma_g2 == delta_g2`, no phase-2 contribution, is refused
@@ -302,7 +302,8 @@ fn bls_g2_words(p: &snarkrs_field::bls12_381::G2Affine) -> Vec<String> {
 /// (<https://eips.ethereum.org/EIPS/eip-2537>): `0x0b` G1ADD, `0x0c` G1MSM and `0x0f`
 /// PAIRING_CHECK.
 ///
-/// snarkjs has no BLS12-381 contract, so the interface is this crate's. It keeps the
+/// snarkjs has a BLS12-381 contract from 0.8 on, whose `verifyProof` takes the same
+/// arguments when there is a public signal. The interface here is this crate's. It keeps the
 /// name, the contract name and the argument order of the BN254 one, with each `Fp`
 /// coordinate taking two words, EIP-2537's 64-byte encoding as `(hi, lo)`:
 ///

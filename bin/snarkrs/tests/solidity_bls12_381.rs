@@ -3,7 +3,7 @@
 //! For every artifact under `bench/artifacts-bls12381`, `zkey export solidityverifier`
 //! writes the contract, `solc` compiles it, and it is deployed to a throwaway `anvil` on
 //! the Prague hardfork. Proofs from `groth16 prove --backend cpu`, the artifact's
-//! checked-in `proof.json`, and (when `SNARKJS` names 0.7.6) a fresh `snarkjs groth16
+//! checked-in `proof.json`, and (when `SNARKJS` names 0.7.6 or 0.8.1) a fresh `snarkjs groth16
 //! prove` go through `zkey export soliditycalldata` into `verifyProof`, which must
 //! answer `true`; the tamperings in [`cases`] must answer `false`. The first artifact is
 //! also deployed to a Cancun `anvil`, which has no BLS12-381 precompiles, where the valid
@@ -54,13 +54,11 @@ fn have(bin: &str) -> bool {
     Command::new(bin).arg("--version").output().is_ok()
 }
 
-/// snarkjs 0.7.6, named by `SNARKJS`, or none.
+/// snarkjs 0.7.6 or 0.8.1, named by `SNARKJS`, or none.
 fn snarkjs_bin() -> Option<String> {
     let bin = resources::snarkjs_bin();
     let out = resources::snarkjs_at(&bin).arg("--help").output().ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .contains("snarkjs@0.7.6")
-        .then_some(bin)
+    resources::snarkjs_version(&out.stdout).map(|_| bin)
 }
 
 fn scratch(test: &str) -> PathBuf {
@@ -110,6 +108,9 @@ impl Anvil {
                 "--hardfork",
                 hardfork,
                 "--silent",
+                // The 256 public signals of sha256 and keccak256 are past EIP-170's limit,
+                // in snarkjs' contract too.
+                "--disable-code-size-limit",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -369,7 +370,7 @@ fn bls12_381_verifier_accepts_proofs_and_refuses_tampering_on_eip_2537() {
     }
     let snarkjs = snarkjs_bin();
     if snarkjs.is_none() {
-        resources::skip("snarkjs 0.7.6 not found (set SNARKJS): no snarkjs proofs");
+        resources::skip("snarkjs 0.7.6 or 0.8.1 not found (set SNARKJS): no snarkjs proofs");
     }
     let prague = Anvil::start("prague", 0);
     let cancun = Anvil::start("cancun", 1);
@@ -418,6 +419,33 @@ fn bls12_381_verifier_accepts_proofs_and_refuses_tampering_on_eip_2537() {
 
         for (who, c) in &calldata {
             assert!(prague.call(&addr, c), "{name}: {who}'s proof");
+        }
+        // 0.8 has a BLS12-381 contract, which takes our calldata as ours takes its own.
+        if let Some(js) = snarkjs.as_ref().filter(|_| resources::snarkjs_is("0.8.1")) {
+            let js_run =
+                |args: [&str; 5]| run(resources::snarkjs_at(js).args(args).current_dir(&dir));
+            js_run([
+                "zkey",
+                "export",
+                "solidityverifier",
+                "circuit.zkey",
+                "js.sol",
+            ]);
+            let theirs = prague.deploy(&compile(&dir.join("js.sol")));
+            for (who, c) in &calldata {
+                assert!(prague.call(&theirs, c), "{name}: snarkjs' on {who}'s proof");
+            }
+            assert_eq!(
+                js_run([
+                    "zkey",
+                    "export",
+                    "soliditycalldata",
+                    "public.json",
+                    "proof.json"
+                ]),
+                snarkrs(&dir, "zkey export soliditycalldata public.json proof.json"),
+                "{name}: calldata"
+            );
         }
         let ours = &calldata[0].1;
         for (what, c, want) in cases(ours) {

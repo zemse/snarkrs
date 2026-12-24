@@ -63,3 +63,24 @@ pub fn snarkjs_at(bin: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
 pub fn snarkjs() -> std::process::Command {
     snarkjs_at(snarkjs_bin())
 }
+
+/// The snarkjs releases the tests are held to. Where the two differ, the test says so.
+#[allow(dead_code)]
+pub const SNARKJS_VERSIONS: [&str; 2] = ["0.7.6", "0.8.1"];
+
+/// Which of [`SNARKJS_VERSIONS`] printed `banner`, the stdout of `--help` or `--version`.
+#[allow(dead_code)]
+pub fn snarkjs_version(banner: &[u8]) -> Option<&'static str> {
+    let banner = String::from_utf8_lossy(banner);
+    let named = banner.split("snarkjs@").nth(1)?.split_whitespace().next()?;
+    SNARKJS_VERSIONS.into_iter().find(|v| *v == named)
+}
+
+/// Whether [`snarkjs`] is `version`, one of [`SNARKJS_VERSIONS`].
+#[allow(dead_code)]
+pub fn snarkjs_is(version: &str) -> bool {
+    snarkjs()
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| snarkjs_version(&o.stdout) == Some(version))
+}
