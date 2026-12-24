@@ -16,9 +16,9 @@ comparison the numbers actually support.
   render_readme_table.py [--dir bench/results/machines] [--out FILE]
   render_readme_table.py --check-readme README.md
 
-Each machine gets a warm and a cold proving table. A machine with a BLS12-381 record has a
+Each machine gets one warm proving table. A machine with a BLS12-381 record has a
 BLS12-381 row above each circuit's BN254 row, blank where that circuit has no BLS12-381
-build. snarkjs has no warm mode, so the warm table's snarkjs column is its cold time.
+build. snarkjs has no warm mode, so the table's snarkjs column is its cold time.
 
 The check covers the README's proving tables, not the separate ceremony timings.
 """
@@ -193,9 +193,9 @@ def check_readme(path, files):
     actual = {}
     for machine, body in sections:
         tables = re.findall(r"<table>.*?</table>", body, re.S)
-        if machine in actual or len(tables) != 2:
-            raise ValueError(f"{machine}: expected a warm and a cold proving table")
-        actual[machine] = tables
+        if machine in actual or len(tables) != 1:
+            raise ValueError(f"{machine}: expected one warm proving table")
+        actual[machine] = tables[0]
 
     records = machine_records(files)
     if not records:
@@ -203,11 +203,10 @@ def check_readme(path, files):
     if actual.keys() != records.keys():
         raise ValueError("README machines differ from non-suspect source records")
     for machine, by_curve in records.items():
-        for table_text, mode in zip(actual[machine], ("warm", "cold")):
-            if table_text != readme_table(by_curve, mode):
-                raise ValueError(f"{machine}: README {mode} table is stale; "
-                                 "update it from the recorded results")
-    print(f"{len(records)} README machines' warm and cold tables match the recorded results")
+        if actual[machine] != readme_table(by_curve, "warm"):
+            raise ValueError(f"{machine}: README warm table is stale; "
+                             "update it from the recorded results")
+    print(f"{len(records)} README machines' warm tables match the recorded results")
 
 
 def main():
@@ -246,11 +245,6 @@ def main():
         L.append("**proving (warm)**:")
         L.append("")
         L.append(readme_table(by_curve, "warm"))
-        L.append("")
-        L.append("**proving (cold)**, one fresh process per proof, key parse and GPU upload "
-                 "included:")
-        L.append("")
-        L.append(readme_table(by_curve, "cold"))
         L.append("")
 
     text = "\n".join(L).rstrip() + "\n"

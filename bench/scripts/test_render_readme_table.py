@@ -39,8 +39,7 @@ class ReadmeTables(unittest.TestCase):
 
     def render(self, files):
         records = renderer.machine_records(files)["test-machine"]
-        return (renderer.readme_table(records, "warm"),
-                renderer.readme_table(records, "cold"))
+        return renderer.readme_table(records, "warm")
 
     def write_readme(self, tables):
         if isinstance(tables, str):
@@ -51,10 +50,8 @@ class ReadmeTables(unittest.TestCase):
             "**trusted setup**:\n\n| cpu | metal |\n| 10 | 20 |\n\n"
             "## using it\n\nUnrelated prose.\n")
 
-    def edit(self, old, new, which=0):
-        tables = list(self.table)
-        tables[which] = tables[which].replace(old, new)
-        self.write_readme(tables)
+    def edit(self, old, new):
+        self.write_readme(self.table.replace(old, new))
 
     def check(self, files=None):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -62,19 +59,17 @@ class ReadmeTables(unittest.TestCase):
 
     def test_matching_table(self):
         self.check()
-        warm, cold = self.table
+        warm = self.table
         self.assertIn("g16 metal (ms)", warm)
         self.assertIn("snarkjs, cold (ms)", warm)
-        self.assertIn('<th align="right">snarkjs (ms)</th>', cold)
         # snarkjs has no warm mode, so the warm table carries its cold time.
         self.assertIn('<tr><td><code>small</code></td><td>BN254</td><td align="right">1,234</td>'
                       '<td align="right">2.0</td><td align="right">10.0</td>'
                       '<td align="right">-</td><td align="right">900.0</td></tr>', warm)
-        self.assertIn('<td align="right">5.0</td><td align="right">12.0</td>', cold)
 
     def test_both_curves(self):
-        warm, cold = self.render([self.source, self.bls])
-        self.write_readme((warm, cold))
+        warm = self.render([self.source, self.bls])
+        self.write_readme(warm)
         self.check([self.source, self.bls])
         self.assertIn('<tr><td rowspan="2"><code>small</code></td><td>BLS12-381</td>'
                       '<td align="right">1,300</td><td align="right">4.0</td>'
@@ -87,7 +82,7 @@ class ReadmeTables(unittest.TestCase):
         self.source.write_text(self.source.read_text().replace(
             "| `small` | 1,234 | 10.0 | 2.0 |  | - |  |",
             "| `small` | 1,234 | 10.0 | 2.0 |  | - |  |\n| `big` | 9,999 | 50.0 | 8.0 |  | - |  |"))
-        warm, _ = self.render([self.source, self.bls])
+        warm = self.render([self.source, self.bls])
         self.assertIn('<tr><td rowspan="2"><code>big</code></td><td>BLS12-381</td>'
                       + '<td align="right"></td>' * 5 + '</tr>', warm)
         self.assertLess(warm.index("<code>small</code>"), warm.index("<code>big</code>"))
@@ -106,9 +101,9 @@ class ReadmeTables(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "warm table is stale"):
             self.check()
 
-    def test_stale_cold_timing(self):
-        self.edit(">5.0<", ">1.0<", 1)
-        with self.assertRaisesRegex(ValueError, "cold table is stale"):
+    def test_stale_snarkjs_cold_timing(self):
+        self.edit(">900.0<", ">800.0<")
+        with self.assertRaisesRegex(ValueError, "warm table is stale"):
             self.check()
 
     def test_stale_constraint_count(self):
@@ -117,8 +112,8 @@ class ReadmeTables(unittest.TestCase):
             self.check()
 
     def test_missing_row(self):
-        self.write_readme(["\n".join(line for line in t.splitlines()
-                                     if "<code>small</code>" not in line) for t in self.table])
+        self.write_readme("\n".join(line for line in self.table.splitlines()
+                                    if "<code>small</code>" not in line))
         with self.assertRaisesRegex(ValueError, "stale"):
             self.check()
 
@@ -154,7 +149,7 @@ class ReadmeTables(unittest.TestCase):
     def test_cuda_table(self):
         self.source.write_text(self.source.read_text().replace("| 2.0 |  |", "|  | 2.0 |")
                                .replace("| 5.0 |  |", "|  | 5.0 |"))
-        self.write_readme([t.replace("g16 metal", "g16 cuda") for t in self.table])
+        self.write_readme(self.table.replace("g16 metal", "g16 cuda"))
         self.check()
 
     def test_ambiguous_gpu_columns(self):
@@ -163,13 +158,13 @@ class ReadmeTables(unittest.TestCase):
             self.check()
 
     def test_missing_table(self):
-        self.write_readme(self.table[0])
-        with self.assertRaisesRegex(ValueError, "expected a warm and a cold"):
+        self.write_readme(())
+        with self.assertRaisesRegex(ValueError, "expected one warm"):
             self.check()
 
     def test_extra_table(self):
-        self.write_readme(self.table + self.table)
-        with self.assertRaisesRegex(ValueError, "expected a warm and a cold"):
+        self.write_readme((self.table, self.table))
+        with self.assertRaisesRegex(ValueError, "expected one warm"):
             self.check()
 
     def test_missing_benchmarks_section(self):
@@ -183,7 +178,7 @@ class ReadmeTables(unittest.TestCase):
             [sys.executable, renderer.__file__, "--dir", str(self.source.parent),
              "--check-readme", str(self.readme)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("1 README machines' warm and cold tables match", result.stdout)
+        self.assertIn("1 README machines' warm tables match", result.stdout)
         self.assertEqual(self.readme.read_bytes(), before)
 
     def test_cli_exits_nonzero_without_writing_stale_readme(self):
