@@ -1,7 +1,7 @@
 {
   "name": "@snarkrs/linux-arm64-gnu",
   "version": "0.3.0",
-  "description": "The snarkrs Node addon for Linux arm64 (glibc 2.35+), with the CUDA backend. Install `snarkrs`, which depends on this.",
+  "description": "The snarkrs Node addon for Linux arm64 (glibc 2.35+), with the CUDA backend. Install `@snarkrs/native`, which depends on this.",
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",

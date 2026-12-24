@@ -1,7 +1,7 @@
 {
   "name": "@snarkrs/linux-x64-gnu",
   "version": "0.3.0",
-  "description": "The snarkrs Node addon for Linux x64 (glibc 2.35+), with the CUDA backend; needs a CPU with ADX and BMI2. Install `snarkrs`, which depends on this.",
+  "description": "The snarkrs Node addon for Linux x64 (glibc 2.35+), with the CUDA backend; needs a CPU with ADX and BMI2. Install `@snarkrs/native`, which depends on this.",
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",

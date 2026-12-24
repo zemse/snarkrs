@@ -1,7 +1,7 @@
 {
   "name": "@snarkrs/win32-x64-msvc",
   "version": "0.3.0",
-  "description": "The snarkrs Node addon for Windows x64, with the CUDA backend; needs a CPU with ADX and BMI2. Install `snarkrs`, which depends on this.",
+  "description": "The snarkrs Node addon for Windows x64, with the CUDA backend; needs a CPU with ADX and BMI2. Install `@snarkrs/native`, which depends on this.",
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
