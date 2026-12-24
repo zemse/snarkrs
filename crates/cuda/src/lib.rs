@@ -1,7 +1,7 @@
 //! NVIDIA CUDA backend.
 //!
 //! Same shape as `snarkrs-metal`, same stage boundaries, same packed wire format (both read
-//! [`snarkrs_gpu_layout`], so the two GPUs are fed bit-identical bytes and a comparison
+//! `snarkrs_gpu_layout`, so the two GPUs are fed bit-identical bytes and a comparison
 //! between them means something).
 //!
 //! # How this differs from the Metal backend, and why
