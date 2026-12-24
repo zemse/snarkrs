@@ -26,26 +26,28 @@ failure policies and the hardware actually tested.
 <tr><th align="right">g16 metal (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs, cold (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
 <tr><td>BN254</td><td align="right">20,135</td><td align="right">12.2</td><td align="right">30.2</td><td align="right">74.0</td><td align="right">881.1</td></tr>
-<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">44.5</td><td align="right">105.8</td><td align="right"></td><td align="right">2479.4</td></tr>
 <tr><td>BN254</td><td align="right">28,275</td><td align="right">15.2</td><td align="right">46.7</td><td align="right">121.9</td><td align="right">1268.8</td></tr>
-<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">24.2</td><td align="right">48.8</td><td align="right"></td><td align="right">1738.8</td></tr>
 <tr><td>BN254</td><td align="right">59,281</td><td align="right">9.7</td><td align="right">25.6</td><td align="right">72.4</td><td align="right">1148.4</td></tr>
-<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
 <tr><td>BN254</td><td align="right">141,276</td><td align="right">34.2</td><td align="right">123.6</td><td align="right">422.7</td><td align="right">4362.3</td></tr>
-<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">101.8</td><td align="right">184.0</td><td align="right"></td><td align="right">6428.8</td></tr>
 <tr><td>BN254</td><td align="right">190,945</td><td align="right">28.5</td><td align="right">93.3</td><td align="right">342.4</td><td align="right">3983.4</td></tr>
-<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">54.7</td><td align="right">184.5</td><td align="right"></td><td align="right">5442.5</td></tr>
 <tr><td>BN254</td><td align="right">239,176</td><td align="right">25.6</td><td align="right">88.5</td><td align="right">287.3</td><td align="right">3404.8</td></tr>
-<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">322.4</td><td align="right">1362.9</td><td align="right"></td><td align="right">36635.5</td></tr>
 <tr><td>BN254</td><td align="right">1,115,080</td><td align="right">153.8</td><td align="right">655.6</td><td align="right">2106.8</td><td align="right">22869.1</td></tr>
 </tbody>
 </table>
 
 > snarkjs has no warm mode (it re-reads the zkey on every proof), so its column is one fresh
 > process per proof; the cold table below compares every prover that way. rapidsnark has no
-> BLS12-381. TODO cells are BLS12-381 runs not measured yet.
+> BLS12-381, so those cells are blank. Railgun has no BLS12-381 build, as its EdDSA is on
+> BabyJubJub, which is not a group over the BLS12-381 scalar field, so its BLS12-381 rows are
+> blank. The other twins are described under [BLS12-381](#bls12-381).
 
 **proving (cold)**, one fresh process per proof, key parse and GPU upload included:
 
@@ -55,19 +57,19 @@ failure policies and the hardware actually tested.
 <tr><th align="right">g16 metal (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
 <tr><td>BN254</td><td align="right">20,135</td><td align="right">71.0</td><td align="right">43.9</td><td align="right">77.4</td><td align="right">881.1</td></tr>
-<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">111.1</td><td align="right">128.2</td><td align="right"></td><td align="right">2479.4</td></tr>
 <tr><td>BN254</td><td align="right">28,275</td><td align="right">78.8</td><td align="right">64.5</td><td align="right">121.7</td><td align="right">1268.8</td></tr>
-<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">113.4</td><td align="right">85.8</td><td align="right"></td><td align="right">1738.8</td></tr>
 <tr><td>BN254</td><td align="right">59,281</td><td align="right">74.4</td><td align="right">44.4</td><td align="right">80.3</td><td align="right">1148.4</td></tr>
-<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
 <tr><td>BN254</td><td align="right">141,276</td><td align="right">109.5</td><td align="right">155.9</td><td align="right">435.5</td><td align="right">4362.3</td></tr>
-<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">200.7</td><td align="right">240.3</td><td align="right"></td><td align="right">6428.8</td></tr>
 <tr><td>BN254</td><td align="right">190,945</td><td align="right">110.1</td><td align="right">128.6</td><td align="right">362.3</td><td align="right">3983.4</td></tr>
-<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">172.2</td><td align="right">257.8</td><td align="right"></td><td align="right">5442.5</td></tr>
 <tr><td>BN254</td><td align="right">239,176</td><td align="right">109.7</td><td align="right">122.6</td><td align="right">307.5</td><td align="right">3404.8</td></tr>
-<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">677.5</td><td align="right">1595.3</td><td align="right"></td><td align="right">36635.5</td></tr>
 <tr><td>BN254</td><td align="right">1,115,080</td><td align="right">389.6</td><td align="right">794.3</td><td align="right">2172.6</td><td align="right">22869.1</td></tr>
 </tbody>
 </table>
@@ -77,22 +79,11 @@ failure policies and the hardware actually tested.
 > within 2%. The `7e1ec06b` binary, interleaved with `1ddce2f9` over seven rounds of 10 warm
 > proofs (most started with 1 to 2 cores' worth of other work), was within 2.1% on every cpu
 > cell and within 1.7% on every metal cell but `railgun-01x01` (12.2 against 11.5), so 0.3.0
-> is neither faster nor slower here.
-
-**proving (warm), BLS12-381 against BN254** on the same circuits, the synthetic `js_*`
-ladder built for each curve:
-
-| program        | constraints | BLS12-381 metal (ms) | BLS12-381 cpu (ms) | BN254 metal (ms) | BN254 cpu (ms) |
-| -------------- | ----------: | -------------------: | -----------------: | ---------------: | -------------: |
-| `js_2x2_d16`   |      10,153 |                 19.7 |               34.0 |              9.5 |           18.3 |
-| `js_8x8_d32`   |      70,357 |                 47.0 |              145.6 |             29.8 |           75.1 |
-| `js_16x16_d32` |     140,261 |                 75.1 |              255.0 |             37.2 |          133.8 |
-
-> `snarkrs bench --mode warm` on 2026-12-24 at `1ddce2f9`. BLS12-381 is medians of six
-> rounds of 15 verified proofs interleaved with the `7e1ec06b` binary, which was within 1% on
-> every BLS12-381 cell; most rounds started with 1 to 2 cores' worth of other work, and the
-> cpu cells of both binaries read 4% to 8% above the 2026-12-22 table. BN254 is one quiet run
-> of 10 verified proofs a cell, under half a core of other work. rapidsnark has no BLS12-381.
+> is neither faster nor slower here. The BLS12-381 rows are `run-benchmark.sh --reps 10
+> --curve bls12381` on the same day, from a build whose prover code is `1ddce2f9`'s, with the
+> contention guard's baseline at 117% of a core, spread over desktop processes with none above
+> 12%; `rsa2048` and `keccak256` on metal, run again after, were within 2%. snarkjs is 0.7.2
+> on both curves.
 
 **trusted setup** (faster of cpu/metal in bold):
 
@@ -146,26 +137,28 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 <tr><th align="right">g16 cuda (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs, cold (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
 <tr><td>BN254</td><td align="right">20,135</td><td align="right">13.1</td><td align="right">100.5</td><td align="right">139.2</td><td align="right">1773.2</td></tr>
-<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">57.4</td><td align="right">335.3</td><td align="right"></td><td align="right">4353.1</td></tr>
 <tr><td>BN254</td><td align="right">28,275</td><td align="right">18.5</td><td align="right">164.1</td><td align="right">225.1</td><td align="right">2486.0</td></tr>
-<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">24.1</td><td align="right">155.7</td><td align="right"></td><td align="right">3135.2</td></tr>
 <tr><td>BN254</td><td align="right">59,281</td><td align="right">11.5</td><td align="right">83.2</td><td align="right">129.1</td><td align="right">2322.7</td></tr>
-<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
 <tr><td>BN254</td><td align="right">141,276</td><td align="right">56.5</td><td align="right">425.0</td><td align="right">914.9</td><td align="right">8147.6</td></tr>
-<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">87.8</td><td align="right">655.4</td><td align="right"></td><td align="right">10034.6</td></tr>
 <tr><td>BN254</td><td align="right">190,945</td><td align="right">36.1</td><td align="right">317.1</td><td align="right">507.6</td><td align="right">6802.5</td></tr>
-<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">64.9</td><td align="right">632.6</td><td align="right"></td><td align="right">9950.3</td></tr>
 <tr><td>BN254</td><td align="right">239,176</td><td align="right">30.1</td><td align="right">301.4</td><td align="right">476.0</td><td align="right">6648.0</td></tr>
-<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">504.7</td><td align="right">4239.0</td><td align="right"></td><td align="right">58002.2</td></tr>
 <tr><td>BN254</td><td align="right">1,115,080</td><td align="right">212.0</td><td align="right">2349.4</td><td align="right">3870.5</td><td align="right">43219.2</td></tr>
 </tbody>
 </table>
 
 > snarkjs has no warm mode (it re-reads the zkey on every proof), so its column is one fresh
 > process per proof; the cold table below compares every prover that way. rapidsnark has no
-> BLS12-381. TODO cells are BLS12-381 runs not measured yet.
+> BLS12-381, so those cells are blank. Railgun has no BLS12-381 build, as its EdDSA is on
+> BabyJubJub, which is not a group over the BLS12-381 scalar field, so its BLS12-381 rows are
+> blank. The other twins are described under [BLS12-381](#bls12-381).
 
 **proving (cold)**, one fresh process per proof, key parse and GPU upload included:
 
@@ -175,51 +168,44 @@ phase 2, the proving key, run once per circuit (`anon-aadhaar`, 1,115,080 constr
 <tr><th align="right">g16 cuda (ms)</th><th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
 <tr><td>BN254</td><td align="right">20,135</td><td align="right">398.5</td><td align="right">124.0</td><td align="right">142.8</td><td align="right">1773.2</td></tr>
-<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">414.2</td><td align="right">367.7</td><td align="right"></td><td align="right">4353.1</td></tr>
 <tr><td>BN254</td><td align="right">28,275</td><td align="right">408.5</td><td align="right">190.1</td><td align="right">226.2</td><td align="right">2486.0</td></tr>
-<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">426.2</td><td align="right">242.6</td><td align="right"></td><td align="right">3135.2</td></tr>
 <tr><td>BN254</td><td align="right">59,281</td><td align="right">416.4</td><td align="right">123.1</td><td align="right">131.9</td><td align="right">2322.7</td></tr>
-<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">TODO</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
 <tr><td>BN254</td><td align="right">141,276</td><td align="right">503.5</td><td align="right">508.8</td><td align="right">919.8</td><td align="right">8147.6</td></tr>
-<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">692.0</td><td align="right">855.7</td><td align="right"></td><td align="right">10034.6</td></tr>
 <tr><td>BN254</td><td align="right">190,945</td><td align="right">504.9</td><td align="right">421.6</td><td align="right">515.8</td><td align="right">6802.5</td></tr>
-<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">706.3</td><td align="right">853.0</td><td align="right"></td><td align="right">9950.3</td></tr>
 <tr><td>BN254</td><td align="right">239,176</td><td align="right">499.6</td><td align="right">404.7</td><td align="right">484.7</td><td align="right">6648.0</td></tr>
-<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">TODO</td><td align="right">TODO</td><td align="right"></td><td align="right">TODO</td></tr>
+<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">2666.6</td><td align="right">5299.1</td><td align="right"></td><td align="right">58002.2</td></tr>
 <tr><td>BN254</td><td align="right">1,115,080</td><td align="right">1099.2</td><td align="right">2873.0</td><td align="right">3905.1</td><td align="right">43219.2</td></tr>
 </tbody>
 </table>
 
 > note: g16 cpu here is built with `RUSTFLAGS="-C target-feature=+adx,+bmi2"`, as the x86_64 release binaries are. A build without the flags now runs the same field assembly, choosing the mulx multiply at run time when CPUID reports ADX and BMI2, and measured 1.5% to 3.0% slower on this box. Before that dispatch it was 1.5x to 1.6x slower and lost to rapidsnark on the two smallest circuits.
 
-**proving (warm), BLS12-381 against BN254** on the same circuits, as on the M2 Max:
-
-| program        | constraints | BLS12-381 cuda (ms) | BLS12-381 cpu (ms) | BN254 cuda (ms) | BN254 cpu (ms) |
-| -------------- | ----------: | ------------------: | -----------------: | --------------: | -------------: |
-| `js_2x2_d16`   |      10,153 |                32.6 |              101.3 |            10.9 |           60.8 |
-| `js_8x8_d32`   |      70,357 |                80.4 |              430.6 |            41.4 |          249.6 |
-| `js_16x16_d32` |     140,261 |               128.6 |              797.2 |            74.4 |          428.7 |
-
-> both tables at `1d7cf605` on 2026-12-24, cross-built with `+adx,+bmi2`. The BLS12-381 table
-> is medians of three interleaved rounds of 15 verified proofs. rapidsnark is its upstream
-> `9f2d959` again, built on the box, so its column compares with the `7e1ec06b` record (within
-> 1%). The `7e1ec06b` binary, interleaved on the same box, was within 2% of `1d7cf605` on every
-> warm cell of both tables.
+> both tables at `1d7cf605` on 2026-12-24, cross-built with `+adx,+bmi2`, `run-benchmark.sh
+> --reps 10`. rapidsnark is its upstream `9f2d959` again, built on the box, so its column
+> compares with the `7e1ec06b` record (within 1%). The `7e1ec06b` binary, interleaved on the
+> same box, was within 2% of `1d7cf605` on every BN254 warm cell. The BLS12-381 rows are the
+> same `1d7cf605` binary on a second g4dn.2xlarge the same day, `--curve bls12381`, with the
+> contention guard's baseline at 0% of a core. snarkjs is 0.7.6 on both curves.
 
 > note: constraint count is a poor predictor of proving time. e.g. `railgun-13x01` has fewer constraints than `keccak256` but takes more to prove.
 
 to reproduce the benchmarks you can use the script on machine of interest:
 
 ```sh
-bench/scripts/run-benchmark.sh --reps 10
+bench/scripts/run-benchmark.sh --reps 10 --curve both
 ```
 
-`npm --prefix bench test` checks these warm proving tables against
+`npm --prefix bench test` checks these warm and cold proving tables against
 `bench/results/machines/` and runs the table-check regressions, without running proofs.
 The separate trusted setup tables are not covered. Suspect runs cannot support a table;
-multiple records for one machine require an explicit source selection rather than silently
+multiple records for one machine and curve require an explicit source selection rather than silently
 picking a newer run.
 
 ## using it from the command line
@@ -350,8 +336,10 @@ so MSMs are cut at 1 M additions a submission there against 4 M elsewhere. The S
 iPhone rows are from before wgpu ran the witness MSMs grouped by value and cut a piece's
 submissions in time (Chrome was 816 ms then, native 309), and have not been run again.
 The cpu, metal and native wgpu rows are `snarkrs bench` warm on 2026-12-24, the M2 Max's at
-`1ddce2f9` (the BLS12-381 against BN254 table's runs; native wgpu is medians of the same six
-interleaved rounds of 15 proofs, within 2.6% of `7e1ec06b`'s), the T4's at `1d7cf605`;
+`1ddce2f9` (BLS12-381 medians of six rounds of 15 verified proofs interleaved with the
+`7e1ec06b` binary, which was within 1% on cpu and metal and 2.6% on native wgpu; BN254 cpu and
+metal one quiet run of 10), the T4's at `1d7cf605` (medians of three interleaved rounds of 15,
+the `7e1ec06b` binary within 2%);
 Chrome's BLS12-381 cell is the speed test page's warm median on 2026-12-22, and its BN254
 cell is from 2026-12-09, as js_16x16_d32 is not on the page's BN254 ladder.
 
