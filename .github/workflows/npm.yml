@@ -1,9 +1,9 @@
 # Builds the Node addon (crates/node) for every target in the Makefile's RELEASE_TARGETS, on
-# the runners release.yml uses, packs `snarkrs` and its four `@snarkrs/<platform>` packages,
+# the runners release.yml uses, packs `@snarkrs/native` and its four `@snarkrs/<platform>` packages,
 # and uploads the tarballs as one artifact. Every step is a make target, as in release.yml.
 #
 # Runs on a release tag and by hand. It publishes only when run by hand with `publish` ticked,
-# and then the platform packages go first, so `snarkrs` never names a version npm lacks.
+# and then the platform packages go first, so `@snarkrs/native` never names a version npm lacks.
 name: npm
 
 on:
@@ -76,9 +76,47 @@ jobs:
           path: target/npm/*.tgz
           if-no-files-found: error
 
+  # Installs the packed tarballs into examples/node on each platform, as a user would, and runs
+  # the command line and warm proving on the CPU (the runners have no GPU), with snarkjs
+  # checking the proof.
+  smoke:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-26, platform: darwin-arm64 }
+          - { runner: ubuntu-22.04, platform: linux-x64-gnu }
+          - { runner: ubuntu-22.04-arm, platform: linux-arm64-gnu }
+          - { runner: windows-2025-vs2026, platform: win32-x64-msvc }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: examples/node
+    env:
+      SNARKRS_NO_TIPS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-packages
+          path: npm-packages
+      - run: npm install --no-save --no-package-lock ../../npm-packages/snarkrs-native-*.tgz ../../npm-packages/snarkrs-${{ matrix.platform }}-*.tgz
+      - run: npx snarkrs --version
+      - run: npx snarkrs groth16 bogus; test $? -eq 99
+        continue-on-error: false
+        shell: bash {0}
+      - run: node main.mjs cpu
+      - run: npm run cli
+      - run: npx -y snarkjs@0.7.6 groth16 verify ../fixtures/multiplier/verification_key.json public.json proof.json
+
   publish:
     if: github.event_name == 'workflow_dispatch' && inputs.publish
-    needs: pack
+    needs: [pack, smoke]
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -90,7 +128,9 @@ jobs:
           name: npm-packages
           path: npm-packages
       - run: |
-          for t in npm-packages/snarkrs-*-*.tgz; do npm publish --access public "$t"; done
-          npm publish --access public npm-packages/snarkrs-[0-9]*.tgz
+          for t in npm-packages/snarkrs-darwin-*.tgz npm-packages/snarkrs-linux-*.tgz npm-packages/snarkrs-win32-*.tgz; do
+            npm publish --access public "$t"
+          done
+          npm publish --access public npm-packages/snarkrs-native-*.tgz
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
