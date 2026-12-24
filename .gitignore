@@ -32,3 +32,7 @@ TASKS.local.md
 
 # agent config: local to whoever is working, not part of the project.
 .claude/
+
+# example fixtures are small and committed
+!examples/fixtures/**/*.zkey
+!examples/fixtures/**/*.wtns

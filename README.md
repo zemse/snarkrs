@@ -4,13 +4,10 @@
 - CPU (pure rust)
 - Apple Metal
 - NVIDIA CUDA
-- WebGPU ([demo](https://gpu-snark.vercel.app/))
+- WebGPU ([benchmark in your browser now](https://gpu-snark.vercel.app/))
 - BN254 and BLS12-381 support
 - Backends behind a rust feature flags
 - Library support
-
-**[Live benchmark in your browser](https://gpu-snark.vercel.app/)**: proves real circuits on
-your GPU with WebGPU, next to snarkjs on the same machine.
 
 | package | for | install |
 | --- | --- | --- |
@@ -18,29 +15,6 @@ your GPU with WebGPU, next to snarkjs on the same machine.
 | `snarkrs` on npm | Node: the CLI and warm proving on Metal, CUDA or the CPU | `npm install snarkrs` |
 | `snarkrs` on crates.io | the CLI as a binary | `cargo binstall snarkrs` |
 | `snarkrs-lib` | Rust | `snarkrs-lib = "0.3"` |
-
-## in the browser: @snarkrs/web
-
-The same prover, compiled to wasm and running on the user's GPU through WebGPU. It takes
-snarkjs' `.zkey` and `.wtns` and returns snarkjs' `proof.json` and `public.json`, for BN254
-and BLS12-381 keys. Load the key once, then every proof reuses it:
-
-```sh
-npm install @snarkrs/web
-```
-
-```js
-import { Prover } from "@snarkrs/web";
-
-const prover = await Prover.load(zkeyBytes);                    // parsed and uploaded once
-const { proof, publicSignals } = await prover.prove(wtnsBytes); // warm
-const ok = await Prover.verify(vkeyJson, publicSignals, proof);
-```
-
-`ProverWorker` from `@snarkrs/web/worker` has the same API and runs off the main thread. A
-warm sha256 proof takes 48 ms (BN254) and 67 ms (BLS12-381) in Chrome on an M2 Max. WebGPU is
-required: Chrome and Edge 113+, Safari 26+. See the [package README](npm/web) for workers,
-bundlers and options, and the [demo](https://gpu-snark.vercel.app/) to time it on your machine.
 
 ## benchmarks
 
@@ -184,31 +158,24 @@ The ceremony commands take `--backend metal` on Apple GPUs.
 
 ## using it as a library
 
+Working examples, each loading the key once and proving warm, on the small circuit in
+[`examples/fixtures/multiplier`](examples/fixtures/multiplier):
+
+- [`examples/web`](examples/web): the browser, with `@snarkrs/web` on WebGPU
+  ([package README](npm/web)).
+- [`examples/rust`](examples/rust): Rust, with `snarkrs-lib` on the CPU, Metal or CUDA,
+  computing each witness from memory instead of a `.wtns` file.
+
+For Rust, add the crate and optimise dependencies in debug builds, since `prove` refuses to run
+unoptimised:
+
 ```toml
 [dependencies]
 snarkrs-lib = { version = "0.3", features = ["metal"] }   # or "cuda", "wgpu"
 
-# proving refuses to run unoptimised, so optimise dependencies in debug builds too
 [profile.dev.package."*"]
 opt-level = 3
 ```
-
-```rust
-use snarkrs_lib::{prove, verify, Backend, Bn254, ProvingKey, StageTimings, Witness};
-
-// load and upload the key once, then prove as many times as you like
-let pk = ProvingKey::load("circuit.zkey".as_ref())?;
-let n_public = pk.n_public;
-let circuit = snarkrs_lib::metal::MetalBackend::new()?.prepare(pk)?; // or snarkrs_lib::CpuBackend
-
-let w = Witness::<Bn254>::load("circuit.wtns".as_ref())?;
-let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut StageTimings::default())?;
-verify(&circuit.key().vk, &w[1..=n_public], &proof)?;
-```
-
-Witness from memory: `prove` takes the witness as `&[Fr]`, so it never has to be a `.wtns`
-file. A witness generator written in Rust for your circuit can hand it over directly (see
-[`readme_library_usage.rs`](crates/lib/examples/readme_library_usage.rs)).
 
 ## References
 

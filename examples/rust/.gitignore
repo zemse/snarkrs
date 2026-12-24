@@ -1,0 +1,4 @@
+target/
+Cargo.lock
+proof.json
+public.json

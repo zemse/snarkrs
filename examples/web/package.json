@@ -1,0 +1,11 @@
+{
+  "name": "snarkrs-web-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node serve.mjs"
+  },
+  "dependencies": {
+    "@snarkrs/web": "^0.3.0"
+  }
+}
