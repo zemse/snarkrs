@@ -27,7 +27,7 @@ const PAR_SORT: usize = 1 << 14;
 /// The nonzero scalars of one vector by value, with `ONES` the ones apart. Witness-derived,
 /// so every buffer is [`Wiped`]. `snarkrs_msm::Groups` and `bls12_381::Groups` name it on
 /// each curve.
-pub struct GroupsOf<F: Copy, const ONES: bool> {
+pub struct Groups<F: Copy, const ONES: bool> {
     /// The scalars' indices, a group's together, the longest groups first.
     pub(crate) members: Wiped<u32>,
     /// Where each group starts in `members`, and one past the last.
@@ -38,7 +38,18 @@ pub struct GroupsOf<F: Copy, const ONES: bool> {
     pub(crate) ones: Wiped<u32>,
 }
 
-impl<C: FpConfig<4>, const ONES: bool> GroupsOf<Fp<C, 4>, ONES> {
+/// The counts, never the values or which scalar holds them.
+impl<F: Copy, const ONES: bool> core::fmt::Debug for Groups<F, ONES> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Groups")
+            .field("groups", &self.values.len())
+            .field("members", &self.members.len())
+            .field("ones", &self.ones.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: FpConfig<4>, const ONES: bool> Groups<Fp<C, 4>, ONES> {
     /// The nonzero entries of `scalars` grouped by value, with `ONES` but for the ones, a
     /// group cut after [`GROUP_CAP`] members, if `worth` says so of how many entries and
     /// groups that is, the ones being the same work grouped or not: `None` leaves
@@ -141,7 +152,7 @@ impl<C: FpConfig<4>, const ONES: bool> GroupsOf<Fp<C, 4>, ONES> {
                 s.is_one().then_some(i)
             });
         }
-        Some(GroupsOf {
+        Some(Groups {
             members,
             start,
             values,

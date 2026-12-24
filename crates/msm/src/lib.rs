@@ -47,7 +47,7 @@ pub use packed::{PackedBases, PackedG1, PackedG2};
 pub use shifted::{ShiftedBases, ShiftedG1, ShiftedG2};
 
 mod grouped;
-mod groups;
+pub mod groups;
 mod packed;
 mod shifted;
 use snarkrs_field::wipe::{self, Wiped};

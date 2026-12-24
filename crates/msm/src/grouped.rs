@@ -18,7 +18,7 @@ use crate::groups::{distinct, GROUP_CAP};
 
 /// The scalars of one vector that are not zero or one by value, and its ones: the grouping
 /// on BN254.
-pub type Groups = crate::groups::GroupsOf<Fr, true>;
+pub type Groups = crate::groups::Groups<Fr, true>;
 
 /// Where a grouped MSM reads its bases: the key's vector, or a backend's own copy of it
 /// in the same Montgomery limbs.

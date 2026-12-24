@@ -26,7 +26,7 @@ use crate::wipe::Wiped;
 
 /// The nonzero scalars of one vector by value, the ones among them: the grouping on
 /// BLS12-381.
-pub type Groups = crate::groups::GroupsOf<Fr, false>;
+pub type Groups = crate::groups::Groups<Fr, false>;
 
 /// Each group's sum of its bases, scalar `i`'s base being `bases[i - from]` and a scalar
 /// below `from` having none: both GLV slots of every sum, and which sums are the identity.
