@@ -6,9 +6,12 @@
 // This exists because rapidsnark's stock CLI cannot measure warm proving. Its
 // `groth16_prover` entry point takes the raw zkey BUFFER on every call and
 // parses it internally, so wrapping that in a loop would re-pay the setup cost
-// each iteration and measure nothing new. The library's real warm path is the
-// object API used by proverServer: groth16_prover_create parses the zkey once
-// into a prover object, and groth16_prover_prove is then callable repeatedly.
+// each iteration and measure nothing new. The library's real warm path is its
+// object API: groth16_prover_create parses the zkey once into a prover object,
+// and groth16_prover_prove is then callable repeatedly.
+//
+// The curve is the zkey's, BN254 or BLS12-381 from rapidsnark v0.1.0, and both
+// buffer sizes are the library's own, so nothing here depends on either.
 //
 // Nothing about the proving algorithm is modified. The object API keeps the
 // zkey parse outside the timed region instead of inside it.

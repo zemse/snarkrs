@@ -5,8 +5,8 @@ set -euo pipefail
 SRC="${1:?rapidsnark source directory required}"
 OUT="${2:?bundle directory required}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-[[ "$(git -C "$SRC" rev-parse HEAD)" == 81eddf1a536d26497b237c0b8a04fe90baf7e439 ]]
-[[ "$(git -C "$SRC/depends/ffiasm" rev-parse HEAD)" == aa90166dc4c5a075b835a398e15cc1e06ac90e95 ]]
+[[ "$(git -C "$SRC" rev-parse HEAD)" == 9f2d959d6a100869c11b40cdb6a58447f4a41ace ]]
+[[ "$(git -C "$SRC/depends/ffiasm" rev-parse HEAD)" == 6ef02af043b2778d7f839d03bce2bf89a29c7cfe ]]
 if git -C "$SRC" submodule status --recursive | grep -q '^[+-]'; then
     echo 'submodule revision mismatch' >&2; exit 1
 fi

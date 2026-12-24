@@ -67,8 +67,8 @@ sed -i -E 's#http://[a-z0-9-]+\\.ec2\\.(archive|ports)\\.ubuntu\\.com#http://\\1
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
 # rapidsnark needs rather more than our prover: cmake and m4 for the vendored GMP, nasm for
-# the x86_64 assembler, libsodium for its randomness, libomp for its thread pool.
-apt-get install -y build-essential cmake m4 nasm libsodium-dev libomp-dev git curl patch
+# the x86_64 assembler, libsodium for its randomness.
+apt-get install -y build-essential cmake m4 nasm libsodium-dev git curl patch
 sudo -u ubuntu bash -lc 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal'
 touch /home/ubuntu/BOOTSTRAP_DONE
 EOF
@@ -97,10 +97,9 @@ rsh "$IP" 'source ~/.cargo/env; cd ~/g16 && cargo build --release -p snarkrs 2>&
 
 say "building rapidsnark twice: USE_ASM=YES and USE_ASM=NO"
 rsh "$IP" 'set -e; source ~/.cargo/env; cd ~/g16
-  export CMAKE_POLICY_VERSION_MINIMUM=3.5
   mkdir -p bench/vendor && cd bench/vendor
-  [ -d rapidsnark ] || git clone --recursive --depth 1 -q https://github.com/iden3/rapidsnark.git
-  cd rapidsnark
+  [ -d rapidsnark-v0.1.0 ] || git clone --recursive --depth 1 -q --branch v0.1.0 https://github.com/iden3/rapidsnark.git rapidsnark-v0.1.0
+  cd rapidsnark-v0.1.0
   # Upstream build_gmp.sh breaks out of its mirror loop on transfer success but verifies the
   # checksum only afterwards, then deletes the archive -- so one corrupt mirror kills the
   # build with good mirrors untried. Patched here for the same reason as on the other boxes.
@@ -113,14 +112,13 @@ rsh "$IP" 'set -e; source ~/.cargo/env; cd ~/g16
 
 say "wiring both binaries and both warm wrappers"
 rsh "$IP" 'set -e; cd ~/g16; mkdir -p bench/bin
-  R=bench/vendor/rapidsnark
+  R=bench/vendor/rapidsnark-v0.1.0
   for v in asm noasm; do
     P=$R/package; [ $v = noasm ] && P=$R/package_noasm
     cp $P/bin/prover   bench/bin/rapidsnark-$v
     cp $P/bin/verifier bench/bin/rapidsnark-verify-$v 2>/dev/null || true
     g++ -std=c++17 -O3 -fopenmp -o bench/bin/rapidsnark-warm-$v bench/wrappers/rapidsnark-warm/main.cpp \
-      -I$P/include -I$R/src -I$R/depends/json/include -L$P/lib \
-      -lrapidsnark -lrapidsnark-fr-fq -lfr -lfq -lgmp -lpthread -Wl,-rpath,$(cd $P/lib && pwd) \
+      -I$P/include -I$R/src -I$R/depends/ffiasm/c $P/lib/librapidsnark-fr-fq.a $P/lib/libgmp.a -lpthread \
       2>/dev/null && echo "warm wrapper $v ok" || echo "warm wrapper $v FAILED"
   done
   ls -la bench/bin/' 2>&1 | tail -10 | tee -a "$LOG"
@@ -137,7 +135,7 @@ rsh "$IP" "set -e; source ~/.cargo/env; cd ~/g16
           && echo \"\$v,rapidsnark-\$p,cold,\$i,\$(( (e-s)/1000000 ))\" >> /tmp/asm.csv
       done
       if [ -x bench/bin/rapidsnark-warm-\$p ]; then
-        ./bench/bin/rapidsnark-warm-\$p \$Z \$W /tmp/p.json /tmp/pub.json $REPS 2>/dev/null \\
+        ./bench/bin/rapidsnark-warm-\$p \$Z \$W /tmp/p.json /tmp/pub.json $REPS \$K 2>/dev/null \\
           | awk -v v=\$v -v p=\$p '/^rep /{print v\",rapidsnark-\"p\",warm,\"\$2\",\"\$NF}' >> /tmp/asm.csv
       fi
     done
