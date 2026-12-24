@@ -1,0 +1,47 @@
+{
+  "name": "@snarkrs/web",
+  "version": "0.3.0",
+  "description": "Groth16 prover for the browser on WebGPU, BN254 and BLS12-381, snarkjs compatible",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zemse/snarkrs.git",
+    "directory": "npm/web"
+  },
+  "keywords": ["groth16", "zk-snark", "snarkjs", "circom", "webgpu", "wasm", "prover", "bn254", "bls12-381"],
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./worker": {
+      "types": "./src/worker-client.d.ts",
+      "default": "./src/worker-client.js"
+    },
+    "./worker-script": "./src/worker.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/index.js",
+    "src/index.d.ts",
+    "src/worker.js",
+    "src/worker-client.js",
+    "src/worker-client.d.ts",
+    "dist/bn254/snarkrs_web.js",
+    "dist/bn254/snarkrs_web.d.ts",
+    "dist/bn254/snarkrs_web_bg.wasm",
+    "dist/bls12381/snarkrs_web.js",
+    "dist/bls12381/snarkrs_web.d.ts",
+    "dist/bls12381/snarkrs_web_bg.wasm",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "sideEffects": ["./src/worker.js"],
+  "scripts": {
+    "build": "scripts/build.sh",
+    "prepack": "node scripts/check-dist.mjs"
+  }
+}

@@ -1,0 +1,6 @@
+dist/
+node_modules/
+*.tgz
+# copied from the repo root by scripts/build.sh, for npm pack
+LICENSE-MIT
+LICENSE-APACHE
