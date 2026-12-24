@@ -122,7 +122,7 @@ export class Prover {
     options?: ProveOptions
   ): Promise<ProveResult>;
 
-  /** Drops the key, the witness and the GPU buffers. */
+  /** Drops the key, the witness and the GPU buffers, once a proof that is running is done. */
   close(): void;
 
   /** Checks a proof against a verification key. The curve comes from `vkey.curve`. */

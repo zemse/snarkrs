@@ -106,6 +106,7 @@ export class Prover {
   #constantWork;
   #queue = Promise.resolve();
   #closed = false;
+  #proving = false;
 
   /// @internal Use `Prover.load`.
   constructor(token, curve, mod, constantWork, info) {
@@ -190,10 +191,13 @@ export class Prover {
     mod.on_prove_stage(report.on ? report : undefined);
     report('quotient');
     let r;
+    this.#proving = true;
     try {
       r = JSON.parse(await (bls ? mod.bls_prove : mod.prove)(this.#constantWork));
     } finally {
       mod.on_prove_stage(undefined);
+      this.#proving = false;
+      if (this.#closed) this.#unload();
     }
     report('done');
     return { proof: r.proof, publicSignals: bls ? r.public : r.publicSignals };
@@ -204,10 +208,14 @@ export class Prover {
   }
 
   /// Drops the key, the witness and the GPU buffers. The device stays open for the next
-  /// `load` of the same curve.
+  /// `load` of the same curve. A proof already on the GPU finishes first, then they go.
   close() {
     if (this.#closed) return;
     this.#closed = true;
+    if (!this.#proving) this.#unload();
+  }
+
+  #unload() {
     if (this.curve === 'bls12381') this.#mod.bls_unload();
     else this.#mod.unload();
     live.delete(this.curve);

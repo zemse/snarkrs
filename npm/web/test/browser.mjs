@@ -110,7 +110,13 @@ window.run = async (curves, reps) => {
       refused.curve = await failure(prover.prove(theirs));
     }
     await check('after refusals', await prover.prove(wtns));
-    prover.close();
+    await check('closed while proving', await prover.prove(wtns, {
+      onProgress: ({ stage }) => { if (stage === 'msm') prover.close(); }
+    }));
+    refused.closed = await failure(prover.prove(wtns));
+    const reloaded = await Prover.load(zkey);
+    await check('loaded again', await reloaded.prove(wtns));
+    reloaded.close();
     t = performance.now();
     const pw = await ProverWorker.load(zkey, { onProgress: listen(progress.workerLoad) });
     const workerLoadMs = performance.now() - t;
@@ -270,6 +276,7 @@ try {
     assert.match(run.refused.workerSignal, /no input signal "nope"/);
     assert.match(run.refused.wasm, /wasm must be/);
     assert.match(run.refused.workerListener, /onProgress must be a function/);
+    assert.match(run.refused.closed, /this Prover is closed/);
     if ('curve' in run.refused) assert.match(run.refused.curve, /compiled for \w+ and the key is/);
     const warm = run.proves.slice(1).map((p) => p.ms);
     if (warm.length) {
