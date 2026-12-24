@@ -416,7 +416,7 @@ proved in 127.1 ms
 ## using it as a library
 
 ```toml
-snarkrs-lib = { git = "https://github.com/zemse/snarkrs", features = ["metal"] }
+snarkrs-lib = { version = "0.3", features = ["metal"] }
 ```
 
 Proving needs an optimised build. In a debug build `prove` returns `ProveError::Unoptimized`
@@ -459,7 +459,9 @@ snarkrs_lib::write_public("public.json".as_ref(), public)?;
 ```
 
 Swap `MetalBackend` for `snarkrs_lib::CpuBackend` or `snarkrs_lib::cuda::CudaBackend` to change where
-it runs; nothing else in the snippet changes, which is the point of the trait.
+it runs; nothing else in the snippet changes, which is the point of the trait. A BLS12-381 key is
+`ProvingKey<Bls12_381>`, proved on `CpuBackend<Bls12_381>` or on `snarkrs_lib::bls12_381`'s
+`MetalBackend`, `CudaBackend` and `WgpuProver`.
 
 `circuit.key()` preserves the dimensions, full verification key (including IC), and the
 five assembly headers (`alpha_g1`, `beta_g1`, `beta_g2`, `delta_g1`, `delta_g2`). Bulk
