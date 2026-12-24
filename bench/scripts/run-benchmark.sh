@@ -19,8 +19,9 @@
 #
 # --curve picks the artifact set: bn254 (the default) reads bench/artifacts and writes
 # <machine>-<commit>.md, bls12381 reads bench/artifacts-bls12381 and writes
-# <machine>-bls12381-<commit>.md with rapidsnark left out, as it has no BLS12-381. both runs
-# the two in turn. G16_ARTIFACTS and G16_ARTIFACTS_BLS12381 point at another checkout's sets.
+# <machine>-bls12381-<commit>.md, with rapidsnark only from v0.1.0, its first with BLS12-381.
+# both runs the two in turn. G16_ARTIFACTS and G16_ARTIFACTS_BLS12381 point at another
+# checkout's sets.
 #
 # The foreign CPU ceiling defaults to max(3x the median, highest + 50) over fifteen samples
 # taken at startup, capped at 200% of a core, and a run stops only when two checks in a row
@@ -69,7 +70,7 @@ while [ $# -gt 0 ]; do
     --no-build)     NO_BUILD=1; shift ;;
     --guard-only)   GUARD_ONLY=1; shift ;;
     --curve)        CURVE="$2"; shift 2 ;;
-    -h|--help)      sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help)      sed -n '2,31p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -366,9 +367,11 @@ RAPIDSNARK_VERIFY="$BENCH/bin/rapidsnark-verify"
 [ -x "$RAPIDSNARK" ]        || RAPIDSNARK=""
 [ -x "$RAPIDSNARK_WARM" ]   || RAPIDSNARK_WARM=""
 [ -x "$RAPIDSNARK_VERIFY" ] || RAPIDSNARK_VERIFY=""
-# rapidsnark proves and verifies BN254 only, so on BLS12-381 it is not attempted and its
+# The build script writes the version beside the binaries. Builds from before v0.1.0 have no
+# such file and prove and verify BN254 only, so on BLS12-381 they are not attempted and the
 # column is blank. The verifier falls back to snarkrs, then snarkjs.
-if [ "$CURVE" != bn254 ]; then
+RAPIDSNARK_VERSION="$(cat "$BENCH/bin/rapidsnark.version" 2>/dev/null || true)"
+if [ "$CURVE" != bn254 ] && [ -z "$RAPIDSNARK_VERSION" ]; then
   RAPIDSNARK=""; RAPIDSNARK_WARM=""; RAPIDSNARK_VERIFY=""
 fi
 
@@ -446,7 +449,7 @@ echo "    curve:              ${CURVE:-bn254} ($ARTIFACTS)"
 echo "    backends available: $BACKENDS"
 echo "    cargo features:     ${FEATURES:-<none>}"
 echo "    external provers:   ${PROVERS:-<none>}"
-echo "    rapidsnark:         ${RAPIDSNARK:-<missing>}"
+echo "    rapidsnark:         ${RAPIDSNARK:-<missing>} ${RAPIDSNARK_VERSION:-(version unknown)}"
 echo "    rapidsnark-warm:    ${RAPIDSNARK_WARM:-<missing>}"
 echo "    snarkjs:            ${SNARKJS:-<missing>}"
 echo "    reps:               $REPS (snarkjs $SNARKJS_REPS)"
@@ -607,6 +610,7 @@ python3 "$BENCH/scripts/render_machine.py" \
   --gpu "$GPU_NAME" --cpu "$CPU_NAME" \
   --snarkjs-reps "$SNARKJS_REPS" \
   --backends "$BACKENDS" --provers "$PROVERS" --commit "$COMMIT" \
+  --rapidsnark-version "$RAPIDSNARK_VERSION" \
   --curve "${CURVE:-bn254}" \
   --note "$NOTE" --contention "$GUARD_DESC on this ${CORES}-core box" \
   --out "$OUT"

@@ -49,6 +49,31 @@ REPS=2
                         expected += ["--snarkjs", verifier]
                     self.assertEqual(args, expected)
 
+    def test_rapidsnark_runs_on_bls12381_only_from_a_versioned_build(self):
+        section = RUN.read_text().split('RAPIDSNARK="$BENCH/bin/rapidsnark"\n', 1)[1]
+        section = 'RAPIDSNARK="$BENCH/bin/rapidsnark"\n' + section.split("# snarkjs is usually", 1)[0]
+        section += '\necho "$RAPIDSNARK|$RAPIDSNARK_WARM|$RAPIDSNARK_VERIFY|$RAPIDSNARK_VERSION"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            binaries = Path(directory) / "bin"
+            binaries.mkdir()
+            for name in ("rapidsnark", "rapidsnark-warm", "rapidsnark-verify"):
+                (binaries / name).touch(mode=0o755)
+            all_three = "|".join(str(binaries / n) for n in
+                                 ("rapidsnark", "rapidsnark-warm", "rapidsnark-verify"))
+
+            def detect(curve):
+                result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + section],
+                                        env=dict(os.environ, BENCH=directory, CURVE=curve),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout.strip()
+
+            self.assertEqual(detect("bn254"), all_three + "|")
+            self.assertEqual(detect("bls12381"), "|||")
+            (binaries / "rapidsnark.version").write_text("v0.1.0 (9f2d959d)\n")
+            for curve in ("bn254", "bls12381"):
+                self.assertEqual(detect(curve), all_three + "|v0.1.0 (9f2d959d)")
+
 
 if __name__ == "__main__":
     unittest.main()

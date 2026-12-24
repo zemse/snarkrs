@@ -248,9 +248,12 @@ def main():
     if load is not None:
         print(f"load average: {load:.2f} (ceiling {ceiling:.2f})"
               + ("  MARKED LOADED" if loaded else ""))
+    version = BIN / "rapidsnark.version"
+    version = version.read_text().strip() if version.exists() else "unknown"
     stamp = dict(machine=machine, gpu=gpu, host=host, os=os_name, arch=arch, cores=cores,
                  load1=("" if load is None else round(load, 2)),
-                 loaded=("yes" if loaded else "no"))
+                 loaded=("yes" if loaded else "no"),
+                 rapidsnark_version="" if args.skip_rapidsnark else version)
 
     for v in variants:
         d = ART / v

@@ -174,8 +174,10 @@ been a fresh process. `run-benchmark.sh` now also runs `cold-process`, so a mach
 cold column compares like with like, and `cold-inprocess` gets a section of its own.
 `run-benchmark.sh --curve bls12381` times `bench/artifacts-bls12381` into a file of its
 own, `machines/<machine>-bls12381-<commit>.md`, whose `curve: BLS12-381` line the README
-renderer reads; a file with no `curve:` line is BN254. rapidsnark has no BLS12-381, so its
-column is blank there. `--curve both` runs the two in turn.
+renderer reads; a file with no `curve:` line is BN254. rapidsnark proves BLS12-381 from
+v0.1.0, which the build scripts pin; the BLS12-381 records made before it have that column
+blank. `--curve both` runs the two in turn. A record's `rapidsnark:` line is the version it
+ran. Records without one, and every rapidsnark number in the rounds here, predate v0.1.0.
 
 The warm numbers give a second, sharper reading of the same pair of runs. Between the two
 rounds, on the same instance type, **CUDA warm differed by 0.9 ms (0.6%) and CPU warm by

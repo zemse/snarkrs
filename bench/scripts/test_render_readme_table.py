@@ -67,6 +67,17 @@ class ReadmeTables(unittest.TestCase):
                       '<td align="right">2.0</td><td align="right">10.0</td>'
                       '<td align="right">-</td><td align="right">900.0</td></tr>', warm)
 
+    def test_rapidsnark_version_is_described_and_its_cell_rendered(self):
+        self.assertNotIn("rapidsnark", renderer.describe(renderer.parse_machine_file(self.bls)))
+        self.bls.write_text(self.bls.read_text()
+                            .replace("curve: BLS12-381\n",
+                                     "curve: BLS12-381\nrapidsnark: v0.1.0 (9f2d959d)\n")
+                            .replace("| 4.0 |  |  |  |", "| 4.0 |  | 30.0 |  |"))
+        self.assertIn(", rapidsnark v0.1.0 (9f2d959d).",
+                      renderer.describe(renderer.parse_machine_file(self.bls)))
+        self.assertIn('<td align="right">20.0</td><td align="right">30.0</td>',
+                      self.render([self.source, self.bls]))
+
     def test_both_curves(self):
         warm = self.render([self.source, self.bls])
         self.write_readme(warm)

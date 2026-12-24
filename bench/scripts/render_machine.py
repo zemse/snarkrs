@@ -95,6 +95,9 @@ def main():
                          "and the README generator can both find it.")
     ap.add_argument("--cpu", default="",
                     help="host CPU model string, for the same reason")
+    ap.add_argument("--rapidsnark-version", default="",
+                    help="the rapidsnark release the binaries were built from, recorded when "
+                         "rapidsnark was attempted")
     ap.add_argument("--note", default="",
                     help="banner line placed at the very top of the file, for runs that "
                          "must not be mistaken for a recorded measurement")
@@ -147,6 +150,8 @@ def main():
         if a.gpu:
             L.append(f"accelerator: {a.gpu}")
         L.append(f"curve: {CURVES[a.curve]}")
+        if a.rapidsnark_version and "rapidsnark" in have_provers:
+            L.append(f"rapidsnark: {a.rapidsnark_version}")
         L.append("")
     if a.contention:
         L += [f"contention guard: {a.contention}", ""]
@@ -210,8 +215,9 @@ def main():
         L.append("Not available on this machine, left blank above: "
                  + ", ".join("`" + m + "`" for m in missing) + ".")
         L.append("")
-    if a.curve != "bn254":
-        L.append("`rapidsnark` proves BN254 only, so it is not attempted on this curve.")
+    if a.curve != "bn254" and "rapidsnark" not in have_provers:
+        L.append("`rapidsnark` proves this curve from v0.1.0 on, so an older build is not "
+                 "attempted.")
         L.append("")
     # Not "the CLI is its only interface", which is false: snarkjs is an npm library too.
     # The reason is narrower and worth stating exactly, because it is the thing that makes a

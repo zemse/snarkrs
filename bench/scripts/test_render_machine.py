@@ -55,7 +55,14 @@ class ColdModes(unittest.TestCase):
         self.assertIn("\ncurve: BN254\n", self.render([("warm", 1)]))
         text = self.render([("warm", 1)], "--curve", "bls12381")
         self.assertIn("\ncurve: BLS12-381\n", text)
-        self.assertIn("`rapidsnark` proves BN254 only", text)
+        self.assertIn("`rapidsnark` proves this curve from v0.1.0 on", text)
+
+    def test_rapidsnark_version_is_recorded_when_it_ran(self):
+        version = ["--curve", "bls12381", "--rapidsnark-version", "v0.1.0 (9f2d959d)"]
+        text = self.render([("warm", 1)], *version, "--provers", "rapidsnark")
+        self.assertIn("\nrapidsnark: v0.1.0 (9f2d959d)\n", text)
+        self.assertNotIn("from v0.1.0 on", text)
+        self.assertNotIn("\nrapidsnark:", self.render([("warm", 1)], *version))
 
 
 if __name__ == "__main__":

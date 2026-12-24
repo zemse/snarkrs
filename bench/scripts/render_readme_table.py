@@ -47,6 +47,8 @@ def parse_machine_file(path):
     cpu = field(r"^cpu: (.+)$")
     gpu = field(r"^accelerator: (.+)$")
     curve = field(r"^curve: (.+)$", "BN254")
+    # Absent from records made before the version was recorded.
+    rapidsnark = field(r"^rapidsnark: (.+)$")
     if curve not in CURVES:
         raise ValueError(f"{path}: unknown curve {curve}")
 
@@ -83,6 +85,7 @@ def parse_machine_file(path):
 
     return {
         "machine": machine, "commit": commit, "cpu": cpu, "gpu": gpu, "curve": curve,
+        "rapidsnark": rapidsnark,
         "arch": arch, "cores": cores, "os": osname,
         "modes": modes, "suspect": suspect,
     }
@@ -101,6 +104,8 @@ def describe(info):
         bits.append(info["cpu"])
     if info["gpu"]:
         bits.append(info["gpu"])
+    if info["rapidsnark"]:
+        bits.append(f"rapidsnark {info['rapidsnark']}")
     return ", ".join(bits) + f". Measured at commit `{info['commit']}`."
 
 
