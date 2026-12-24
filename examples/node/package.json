@@ -1,0 +1,12 @@
+{
+  "name": "snarkrs-node-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node main.mjs",
+    "cli": "snarkrs groth16 prove ../fixtures/multiplier/circuit.zkey ../fixtures/multiplier/witness.wtns proof.json public.json && snarkrs groth16 verify ../fixtures/multiplier/verification_key.json public.json proof.json"
+  },
+  "dependencies": {
+    "snarkrs": "^0.3.0"
+  }
+}

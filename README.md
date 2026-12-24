@@ -165,6 +165,8 @@ Working examples, each loading the key once and proving warm, on the small circu
   ([package README](npm/web)).
 - [`examples/rust`](examples/rust): Rust, with `snarkrs-lib` on the CPU, Metal or CUDA,
   computing each witness from memory instead of a `.wtns` file.
+- [`examples/node`](examples/node): Node, with the `snarkrs` npm package on the CPU, Metal or
+  CUDA, plus `npx snarkrs` for the CLI.
 
 For Rust, add the crate and optimise dependencies in debug builds, since `prove` refuses to run
 unoptimised:
