@@ -384,9 +384,7 @@ mod tests {
         for pat in [0x5555555555555555u64, 0xaaaaaaaaaaaaaaaa, u64::MAX, 1 << 63] {
             for keep in 1..=6 {
                 let mut x = BigInt::<6>::zero();
-                for l in 0..keep {
-                    x.0[l] = pat;
-                }
+                x.0[..keep].fill(pat);
                 while x >= p {
                     x.div2();
                 }

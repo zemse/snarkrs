@@ -2002,14 +2002,10 @@ mod tests {
         // The device at 1 / 0.72 of the pool on G2: with G1 gone it takes the largest G2
         // block there is, and one at 1 / 2.26 only a block under that share of the rest.
         let mut q = queue(17, [270, 720], 12);
-        for i in 0..3 {
-            q.left[i] = 0..0;
-        }
+        q.left[..3].fill(0..0);
         assert_eq!(q.device(), Some(vec![(3, 17..18)]));
         let mut q = queue(17, [590, 2260], 12);
-        for i in 0..3 {
-            q.left[i] = 0..0;
-        }
+        q.left[..3].fill(0..0);
         assert_eq!(q.device(), None);
         q.left[3] = 12..16;
         assert_eq!(q.device(), None);

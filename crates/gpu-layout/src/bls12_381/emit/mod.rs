@@ -785,11 +785,11 @@ impl Prime {
             )
             .unwrap();
         }
-        for j in 0..n {
+        for (j, &mj) in self.m.iter().enumerate() {
             writeln!(
                 s,
                 "    {}",
-                d.sbb(&format!("d{j}"), "bw", &format!("s{j}"), &lit(self.m[j]))
+                d.sbb(&format!("d{j}"), "bw", &format!("s{j}"), &lit(mj))
             )
             .unwrap();
         }
@@ -831,7 +831,7 @@ impl Prime {
             .unwrap();
         }
         writeln!(s, "    {}", d.let_(u, "mask", "0u - bw")).unwrap();
-        for j in 0..n {
+        for (j, &mj) in self.m.iter().enumerate() {
             writeln!(
                 s,
                 "    {}",
@@ -839,7 +839,7 @@ impl Prime {
                     &format!("s{j}"),
                     "c",
                     &format!("d{j}"),
-                    &format!("({} & mask)", lit(self.m[j]))
+                    &format!("({} & mask)", lit(mj))
                 )
             )
             .unwrap();
@@ -885,7 +885,7 @@ impl Prime {
                     d.mac(None, "C", "m", &lit(self.m[0]), Some("t0"), None)
                 )
                 .unwrap();
-                for j in 1..n {
+                for (j, &mj) in self.m.iter().enumerate().skip(1) {
                     let tj = format!("t{j}");
                     let aj = format!("a.v[{j}]");
                     writeln!(
@@ -895,7 +895,7 @@ impl Prime {
                     )
                     .unwrap();
                     let tp = format!("t{}", j - 1);
-                    let mj = lit(self.m[j]);
+                    let mj = lit(mj);
                     writeln!(
                         s,
                         "{ind}{}",
@@ -935,11 +935,11 @@ impl Prime {
             for j in 0..n {
                 writeln!(s, "    {}", d.var(u, &format!("f{j}"), "0u")).unwrap();
             }
-            for j in 0..n {
+            for (j, &mj) in self.m.iter().enumerate() {
                 writeln!(
                     s,
                     "    {}",
-                    d.sbb(&format!("f{j}"), "bw", &format!("t{j}"), &lit(self.m[j]))
+                    d.sbb(&format!("f{j}"), "bw", &format!("t{j}"), &lit(mj))
                 )
                 .unwrap();
             }
