@@ -9,6 +9,39 @@
 - Backends behind a rust feature flags
 - Library support
 
+**[Live benchmark in your browser](https://gpu-snark.vercel.app/)**: proves real circuits on
+your GPU with WebGPU, next to snarkjs on the same machine.
+
+| package | for | install |
+| --- | --- | --- |
+| [`@snarkrs/web`](npm/web) | the browser, on WebGPU | `npm install @snarkrs/web` |
+| `snarkrs` on npm | Node: the CLI and warm proving on Metal, CUDA or the CPU | `npm install snarkrs` |
+| `snarkrs` on crates.io | the CLI as a binary | `cargo binstall snarkrs` |
+| `snarkrs-lib` | Rust | `snarkrs-lib = "0.3"` |
+
+## in the browser: @snarkrs/web
+
+The same prover, compiled to wasm and running on the user's GPU through WebGPU. It takes
+snarkjs' `.zkey` and `.wtns` and returns snarkjs' `proof.json` and `public.json`, for BN254
+and BLS12-381 keys. Load the key once, then every proof reuses it:
+
+```sh
+npm install @snarkrs/web
+```
+
+```js
+import { Prover } from "@snarkrs/web";
+
+const prover = await Prover.load(zkeyBytes);                    // parsed and uploaded once
+const { proof, publicSignals } = await prover.prove(wtnsBytes); // warm
+const ok = await Prover.verify(vkeyJson, publicSignals, proof);
+```
+
+`ProverWorker` from `@snarkrs/web/worker` has the same API and runs off the main thread. A
+warm sha256 proof takes 48 ms (BN254) and 67 ms (BLS12-381) in Chrome on an M2 Max. WebGPU is
+required: Chrome and Edge 113+, Safari 26+. See the [package README](npm/web) for workers,
+bundlers and options, and the [demo](https://gpu-snark.vercel.app/) to time it on your machine.
+
 ## benchmarks
 
 ### apple-m2-max
@@ -176,14 +209,6 @@ verify(&circuit.key().vk, &w[1..=n_public], &proof)?;
 Witness from memory: `prove` takes the witness as `&[Fr]`, so it never has to be a `.wtns`
 file. A witness generator written in Rust for your circuit can hand it over directly (see
 [`readme_library_usage.rs`](crates/lib/examples/readme_library_usage.rs)).
-
-In the browser, [`@snarkrs/web`](npm/web) is the WebGPU prover for BN254 and BLS12-381 keys
-(Chrome, Edge, Safari 26+):
-
-```js
-const prover = await Prover.load(zkeyBytes); // from "@snarkrs/web"
-const { proof, publicSignals } = await prover.prove(wtnsBytes);
-```
 
 ## References
 
