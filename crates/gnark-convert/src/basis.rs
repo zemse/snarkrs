@@ -7,7 +7,7 @@
 //! the `n` here. [`snarkrs_ceremony::CpuGroupFft`] is the CPU one; a device backend that
 //! implements the trait for `powersoftau prepare phase2` takes the same call.
 //!
-//! [`zkey_h_from_gnark_z_of`] and [`gnark_z_from_zkey_h_of`] are the same identities on any
+//! `zkey_h_from_gnark_z_of` and `gnark_z_from_zkey_h_of` are the same identities on any
 //! curve of the ceremony's, through its CPU group iFFT and key scale (on BLS12-381 its
 //! batched GLV ladders); the BLS12-381 conversions take them. Both are in snarkjs' roots:
 //! section 9 is defined over them, and `G1.Z` over no root at all.
@@ -143,7 +143,7 @@ fn scale_of<C: CeremonyCurve>(
 }
 
 /// [`zkey_h_from_gnark_z`] on any curve of the ceremony's.
-pub fn zkey_h_from_gnark_z_of<C: CeremonyCurve>(
+pub(crate) fn zkey_h_from_gnark_z_of<C: CeremonyCurve>(
     z: &[C::G1Affine],
 ) -> Result<Vec<C::G1Affine>, ConvertError> {
     let n = z.len() + 1;
@@ -165,7 +165,7 @@ pub fn zkey_h_from_gnark_z_of<C: CeremonyCurve>(
 }
 
 /// [`gnark_z_from_zkey_h`] on any curve of the ceremony's.
-pub fn gnark_z_from_zkey_h_of<C: CeremonyCurve>(
+pub(crate) fn gnark_z_from_zkey_h_of<C: CeremonyCurve>(
     h: &[C::G1Affine],
 ) -> Result<Vec<C::G1Affine>, ConvertError> {
     let n = h.len();
