@@ -127,8 +127,8 @@ def readme_table(records, mode):
            '<tr><th rowspan="2">program</th><th rowspan="2">curve</th>'
            '<th rowspan="2" align="right">constraints</th>'
            '<th>GPU</th><th colspan="3">CPU</th></tr>',
-           f'<tr><th align="right">g16 {backend} (ms)</th>'
-           '<th align="right">g16 cpu (ms)</th><th align="right">rapidsnark (ms)</th>'
+           f'<tr><th align="right">snarkrs {backend} (ms)</th>'
+           '<th align="right">snarkrs cpu (ms)</th><th align="right">rapidsnark (ms)</th>'
            f'<th align="right">{snarkjs}</th></tr>',
            "</thead>", "<tbody>"]
 

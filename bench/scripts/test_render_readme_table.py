@@ -60,7 +60,7 @@ class ReadmeTables(unittest.TestCase):
     def test_matching_table(self):
         self.check()
         warm = self.table
-        self.assertIn("g16 metal (ms)", warm)
+        self.assertIn("snarkrs metal (ms)", warm)
         self.assertIn("snarkjs, cold (ms)", warm)
         # snarkjs has no warm mode, so the warm table carries its cold time.
         self.assertIn('<tr><td><code>small</code></td><td>BN254</td><td align="right">1,234</td>'
@@ -118,7 +118,7 @@ class ReadmeTables(unittest.TestCase):
             self.check()
 
     def test_wrong_backend_label(self):
-        self.edit("g16 metal", "g16 cuda")
+        self.edit("snarkrs metal", "snarkrs cuda")
         with self.assertRaisesRegex(ValueError, "stale"):
             self.check()
 
@@ -149,7 +149,7 @@ class ReadmeTables(unittest.TestCase):
     def test_cuda_table(self):
         self.source.write_text(self.source.read_text().replace("| 2.0 |  |", "|  | 2.0 |")
                                .replace("| 5.0 |  |", "|  | 5.0 |"))
-        self.write_readme(self.table.replace("g16 metal", "g16 cuda"))
+        self.write_readme(self.table.replace("snarkrs metal", "snarkrs cuda"))
         self.check()
 
     def test_ambiguous_gpu_columns(self):
