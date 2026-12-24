@@ -91,6 +91,7 @@ snarkrs-witness = { path = "crates/witness", version = "0.3.0", default-features
 snarkrs-lib = { path = "crates/lib", version = "0.3.0" }
 snarkrs-gnark = { path = "crates/gnark", version = "0.3.0" }
 snarkrs-gnark-solver = { path = "crates/gnark-solver", version = "0.3.0" }
+snarkrs-gnark-convert = { path = "crates/gnark-convert", version = "0.3.0" }
 
 [profile.release]
 opt-level = 3

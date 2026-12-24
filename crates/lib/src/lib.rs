@@ -12,6 +12,8 @@
 //! | `ceremony` | `snarkrs_lib::ceremony`, powers of tau, phase 2 setup and contributions |
 //! | `witness` | `snarkrs_lib::witness`, circom's native witness binary as a subprocess |
 //! | `witness-wasm` | `witness` plus circom's `circuit.wasm` on wasmtime |
+//! | `gnark` | `snarkrs_lib::gnark` and `gnark_solver`: gnark v0.14 keys, proofs and R1CS |
+//! | `gnark-convert` | `gnark` plus `gnark_convert`: gnark keys and proofs to snarkjs and back |
 //!
 //! Proving needs an optimised build. In a debug build [`prove`] returns
 //! [`ProveError::Unoptimized`] rather than run tens of times slower, so optimise
@@ -92,6 +94,12 @@ pub use snarkrs_ntt as ntt;
 pub use snarkrs_ceremony as ceremony;
 #[cfg(feature = "cuda")]
 pub use snarkrs_cuda as cuda;
+#[cfg(feature = "gnark")]
+pub use snarkrs_gnark as gnark;
+#[cfg(feature = "gnark-convert")]
+pub use snarkrs_gnark_convert as gnark_convert;
+#[cfg(feature = "gnark")]
+pub use snarkrs_gnark_solver as gnark_solver;
 #[cfg(feature = "metal")]
 pub use snarkrs_metal as metal;
 #[cfg(feature = "wgpu")]

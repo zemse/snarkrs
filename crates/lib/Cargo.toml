@@ -27,6 +27,11 @@ ceremony = ["dep:snarkrs-ceremony"]
 witness = ["dep:snarkrs-witness"]
 # circom's circuit.wasm, run on wasmtime.
 witness-wasm = ["witness", "snarkrs-witness/wasm"]
+# gnark v0.14's keys, proofs and witnesses, and its R1CS solver.
+gnark = ["dep:snarkrs-gnark", "dep:snarkrs-gnark-solver"]
+# gnark and snarkjs keys and proofs converted both ways. Pulls in the ceremony crate for the
+# H query's change of basis.
+gnark-convert = ["gnark", "dep:snarkrs-gnark-convert"]
 
 [dependencies]
 snarkrs-field.workspace = true
@@ -40,6 +45,9 @@ snarkrs-wgpu = { workspace = true, optional = true }
 snarkrs-ceremony = { workspace = true, optional = true }
 # The workspace entry has no default features, so wasmtime comes only with `witness-wasm`.
 snarkrs-witness = { workspace = true, optional = true }
+snarkrs-gnark = { workspace = true, optional = true }
+snarkrs-gnark-solver = { workspace = true, optional = true }
+snarkrs-gnark-convert = { workspace = true, optional = true }
 # `getrandom` is ark-std's name for rand/std: `prove` needs an OS-seeded RNG for the
 # blinders, and `snarkrs_lib::rand::thread_rng` is that.
 ark-std = { workspace = true, features = ["std", "getrandom"] }
@@ -57,4 +65,4 @@ required-features = ["metal"]
 [package.metadata.docs.rs]
 default-target = "aarch64-apple-darwin"
 targets = ["aarch64-apple-darwin"]
-features = ["metal", "cuda", "wgpu", "ceremony", "witness"]
+features = ["metal", "cuda", "wgpu", "ceremony", "witness", "gnark", "gnark-convert"]

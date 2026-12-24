@@ -439,6 +439,8 @@ build compiles only the backend it runs on:
 | `ceremony` | `snarkrs_lib::ceremony`, powers of tau and phase 2 |
 | `witness` | `snarkrs_lib::witness`, circom's native witness binary |
 | `witness-wasm` | `witness` plus circom's `circuit.wasm` on wasmtime |
+| `gnark` | `snarkrs_lib::gnark` and `gnark_solver`: gnark v0.14 keys, proofs and R1CS |
+| `gnark-convert` | `gnark` plus `gnark_convert`: gnark keys and proofs to snarkjs and back |
 
 ```rust
 use snarkrs_lib::{prove, verify, Backend, Bn254, ProvingKey, StageTimings, Witness};
