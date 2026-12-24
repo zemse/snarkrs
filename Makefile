@@ -21,7 +21,7 @@ SHELL := bash
 
 # The one toolchain every release binary is built with. A different rustc is a different
 # binary, so this is pinned rather than read from whatever `stable` is on the day.
-RUST_TOOLCHAIN ?= 1.99.0
+RUST_TOOLCHAIN ?= 1.100.1
 CARGO := cargo +$(RUST_TOOLCHAIN)
 PYTHON ?= python3
 
