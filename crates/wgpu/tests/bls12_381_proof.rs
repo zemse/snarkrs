@@ -4,7 +4,7 @@
 //! The deterministic trace (H, the five MSM results, the proof at the trace's blinders)
 //! must equal `CpuBackend<Bls12_381>`'s row for row, B in G2 both on the CPU pool and on the
 //! device; the merged `h_and_msms` path must give the same proof as `compute_h` then
-//! `msms`; a randomly blinded proof must verify, and with `SNARKJS` set to snarkjs 0.7.6,
+//! `msms`; a randomly blinded proof must verify, and with `SNARKJS` set to snarkjs 0.7.6 or 0.8.1,
 //! verify there too.
 
 mod resources {
@@ -136,7 +136,7 @@ fn trace_equals_bls_cpu_with_pieces_cut() {
     unsafe { std::env::remove_var("G16_BLS_SUBMIT") };
 }
 
-/// snarkjs 0.7.6 as `SNARKJS` names it, or a skip.
+/// snarkjs 0.7.6 or 0.8.1 as `SNARKJS` names it, or a skip.
 /// The witness MSMs over the witness grouped by value, and not, whatever the planner's
 /// costs say of each artifact, B in G2 on the device and beside the CPU pool; the grouped
 /// run cut into submissions too.
@@ -159,9 +159,11 @@ fn trace_equals_bls_cpu_grouped_and_not() {
 fn snarkjs(test: &str) -> Option<String> {
     let p = resources::snarkjs_bin();
     match resources::snarkjs_at(&p).arg("--version").output() {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => Some(p),
+        Ok(o) if resources::snarkjs_version(&o.stdout).is_some() => Some(p),
         _ => {
-            resources::skip(format_args!("{test}: set SNARKJS to snarkjs 0.7.6"));
+            resources::skip(format_args!(
+                "{test}: set SNARKJS to snarkjs 0.7.6 or 0.8.1"
+            ));
             None
         }
     }
@@ -208,7 +210,7 @@ fn proofs_verify_here_and_in_snarkjs() {
                 o.status.success() && out.contains("OK!"),
                 "{name}: snarkjs rejected the proof: {out}"
             );
-            eprintln!("{name}: snarkjs 0.7.6 verifies the bls-wgpu proof");
+            eprintln!("{name}: snarkjs verifies the bls-wgpu proof");
         }
     }
 }

@@ -165,17 +165,20 @@ fn exports_refuse_a_key_with_no_phase2_contribution() {
 
     if let Some(js) = snarkjs_bin() {
         let theirs = dir.join("v.sj.json");
-        expect_snarkjs(
-            &js,
-            &[
-                "zkey",
-                "export",
-                "verificationkey",
-                c0.to_str().unwrap(),
-                theirs.to_str().unwrap(),
-            ],
-        );
-        assert_same_bytes("vkey of an unblinded key", &dir.join("v.json"), &theirs);
+        let export = [
+            "zkey",
+            "export",
+            "verificationkey",
+            c0.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ];
+        if resources::snarkjs_is("0.8.1") {
+            let (ok, log) = snarkjs(&js, &export);
+            assert!(!ok && log.contains("SOUNDNESS ERROR"), "{log}");
+        } else {
+            expect_snarkjs(&js, &export);
+            assert_same_bytes("vkey of an unblinded key", &dir.join("v.json"), &theirs);
+        }
     } else {
         resources::skip("snarkjs not installed; unblinded vkey not compared");
     }

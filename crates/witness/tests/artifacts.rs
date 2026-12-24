@@ -54,9 +54,7 @@ fn circuits() -> Vec<(String, PathBuf, PathBuf)> {
 fn snarkjs_bin() -> Option<String> {
     let bin = resources::snarkjs_bin();
     let out = resources::snarkjs_at(&bin).arg("--help").output().ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .contains("snarkjs@0.7.6")
-        .then_some(bin)
+    resources::snarkjs_version(&out.stdout).map(|_| bin)
 }
 
 #[test]
@@ -68,7 +66,7 @@ fn every_artifact_matches_its_wtns_and_snarkjs() {
     }
     let js = snarkjs_bin();
     if js.is_none() {
-        resources::skip("the snarkjs half: set SNARKJS to snarkjs 0.7.6");
+        resources::skip("the snarkjs half: set SNARKJS to snarkjs 0.7.6 or 0.8.1");
     }
     let scratch =
         std::env::temp_dir().join(format!("snarkrs-witness-artifacts-{}", std::process::id()));

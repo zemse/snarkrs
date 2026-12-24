@@ -465,15 +465,17 @@ fn ptv_exits_1_on_a_tampered_chain() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// snarkjs 0.7.6, named by `SNARKJS` because the one on PATH may be another version.
+/// snarkjs 0.7.6 or 0.8.1, named by `SNARKJS` because the one on PATH may be another version.
 fn snarkjs_bin() -> Option<String> {
     let bin = resources::snarkjs_bin();
     let Ok(out) = resources::snarkjs_at(&bin).arg("--help").output() else {
         resources::skip("snarkjs is not installed");
         return None;
     };
-    if !String::from_utf8_lossy(&out.stdout).contains("snarkjs@0.7.6") {
-        resources::skip(format_args!("{bin} is not snarkjs 0.7.6; set SNARKJS"));
+    if resources::snarkjs_version(&out.stdout).is_none() {
+        resources::skip(format_args!(
+            "{bin} is not snarkjs 0.7.6 or 0.8.1; set SNARKJS"
+        ));
         return None;
     }
     Some(bin)
@@ -773,8 +775,11 @@ fn inspection_commands_match_snarkjs() {
     ] {
         expect(&snarkrs(&dir, line), 0, line);
     }
-    both("ptej pot.ptau pot.json", "ptej pot.ptau js_pot.json", 0);
-    same_bytes(&dir, "pot.json", "js_pot.json");
+    // 0.8 writes points as decimal coordinates; ours is 0.7.6's layout.
+    if resources::snarkjs_is("0.7.6") {
+        both("ptej pot.ptau pot.json", "ptej pot.ptau js_pot.json", 0);
+        same_bytes(&dir, "pot.json", "js_pot.json");
+    }
     both(
         "powersoftau convert pot.ptau cv.ptau",
         "ptcv pot.ptau js_cv.ptau",

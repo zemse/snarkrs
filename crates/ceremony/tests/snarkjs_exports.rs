@@ -6,7 +6,7 @@
 //! with [`Logplease`], so the comparison covers snarkjs' colour codes too.
 //!
 //! snarkjs is `$SNARKJS` when set, either an executable or a `cli.js` to run under node,
-//! and `snarkjs` on `PATH` otherwise. The reference is 0.7.6, and any other version skips,
+//! and `snarkjs` on `PATH` otherwise. The reference is 0.7.6 or 0.8.1, and any other version skips,
 //! as does everything when snarkjs or the artifacts under `bench/artifacts` are absent.
 //! The circom-compiled cases additionally need `circom` on `PATH`, since the artifacts
 //! carry no `.sym` and no custom gates.
@@ -45,15 +45,15 @@ fn snarkjs() -> Command {
 }
 
 /// Whether the reference snarkjs runs, printing the skip when it does not. Only 0.7.6
-/// counts: the outputs are pinned to it, and 0.7.2 already differs (`wtns check` there
+/// and 0.8.1 count: the outputs are pinned to them, and 0.7.2 already differs (`wtns check` there
 /// logs "Ouputs:").
 fn have_snarkjs(test: &str) -> bool {
     match snarkjs().arg("--version").output() {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => true,
+        Ok(o) if resources::snarkjs_version(&o.stdout).is_some() => true,
         Ok(o) => {
             let banner = String::from_utf8_lossy(&o.stdout);
             resources::skip(format_args!(
-                "{test}: found {}, need snarkjs@0.7.6 (point $SNARKJS at its cli.js)",
+                "{test}: found {}, need snarkjs 0.7.6 or 0.8.1 (point $SNARKJS at its cli.js)",
                 banner.lines().next().unwrap_or("an unknown snarkjs")
             ));
             false
@@ -451,6 +451,10 @@ fn ptau_fixtures(test: &str, out: &Path) -> Vec<PathBuf> {
 #[test]
 fn ptau_export_json_matches_snarkjs() {
     if !have_snarkjs("ptau_export_json_matches_snarkjs") {
+        return;
+    }
+    if !resources::snarkjs_is("0.7.6") {
+        eprintln!("ptau export json: 0.8 writes points as decimal coordinates, ours is 0.7.6's");
         return;
     }
     let out = scratch("ptau-json");

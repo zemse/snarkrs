@@ -1,4 +1,4 @@
-//! The challenge/response exchange against snarkjs 0.7.6.
+//! The challenge/response exchange against snarkjs 0.7.6 or 0.8.1.
 //!
 //! `export challenge` and `import response` are deterministic, so they are held to
 //! snarkjs' bytes directly. `challenge contribute` is deterministic once the 64 OS-random
@@ -8,7 +8,7 @@
 //! implementation then imports the other's response and both `powersoftau verify`s accept
 //! the result.
 //!
-//! Every test needs snarkjs 0.7.6 (`SNARKJS` names the binary) and skips with a message
+//! Every test needs snarkjs 0.7.6 or 0.8.1 (`SNARKJS` names the binary) and skips with a message
 //! without it. The pinned-RNG test also needs the package directory, found by resolving
 //! the binary's symlink to `snarkjs/build/cli.cjs`.
 
@@ -40,15 +40,17 @@ fn os_bytes(seed: u8) -> [u8; 64] {
     out
 }
 
-/// snarkjs 0.7.6, or `None` with the reason printed.
+/// snarkjs 0.7.6 or 0.8.1, or `None` with the reason printed.
 fn snarkjs_bin() -> Option<String> {
     let bin = resources::snarkjs_bin();
     let Ok(out) = resources::snarkjs_at(&bin).arg("--help").output() else {
         resources::skip("snarkjs is not installed");
         return None;
     };
-    if !String::from_utf8_lossy(&out.stdout).contains("snarkjs@0.7.6") {
-        resources::skip(format_args!("{bin} is not snarkjs 0.7.6; set SNARKJS"));
+    if resources::snarkjs_version(&out.stdout).is_none() {
+        resources::skip(format_args!(
+            "{bin} is not snarkjs 0.7.6 or 0.8.1; set SNARKJS"
+        ));
         return None;
     }
     Some(bin)

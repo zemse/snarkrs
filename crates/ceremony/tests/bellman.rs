@@ -1,4 +1,4 @@
-//! bellman `MPCParameters` against snarkjs 0.7.6.
+//! bellman `MPCParameters` against snarkjs 0.7.6 or 0.8.1.
 //!
 //! `zkey export bellman` and `zkey import bellman` are deterministic and are held to
 //! snarkjs' bytes. `zkey bellman contribute` is too once `getRandomRng`'s 64 OS bytes are
@@ -6,7 +6,7 @@
 //! as `tests/challenge.rs` does for phase 1. Then, with real randomness, each side imports
 //! the other's response and both `zkey verify`s accept the key and name its contributions.
 //!
-//! Needs snarkjs 0.7.6 (`SNARKJS` names the binary), the tiny_mul and js_1x1_d8
+//! Needs snarkjs 0.7.6 or 0.8.1 (`SNARKJS` names the binary), the tiny_mul and js_1x1_d8
 //! artifacts, and `bench/ptau/local_13.ptau` for the verify half; skips with a message
 //! when any is absent.
 
@@ -46,8 +46,10 @@ fn snarkjs_bin() -> Option<String> {
         resources::skip("snarkjs is not installed");
         return None;
     };
-    if !String::from_utf8_lossy(&out.stdout).contains("snarkjs@0.7.6") {
-        resources::skip(format_args!("{bin} is not snarkjs 0.7.6; set SNARKJS"));
+    if resources::snarkjs_version(&out.stdout).is_none() {
+        resources::skip(format_args!(
+            "{bin} is not snarkjs 0.7.6 or 0.8.1; set SNARKJS"
+        ));
         return None;
     }
     Some(bin)

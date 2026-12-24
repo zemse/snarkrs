@@ -1,9 +1,9 @@
-//! BLS12-381 end to end on the plain arkworks backend, with snarkjs 0.7.6 as the oracle.
+//! BLS12-381 end to end on the plain arkworks backend, with snarkjs 0.7.6 or 0.8.1 as the oracle.
 //!
 //! Fixtures are `bench/artifacts-bls12381` from `bench/scripts/gen-artifacts-bls12381.sh`:
 //! each has snarkjs' key, witness, reference proof and verifying key, and the small ones
 //! also `h_expected.json` and `msm_expected.json` from the ffjavascript replays in
-//! `bench/scripts/oracle`. The snarkjs half needs `SNARKJS` pointing at 0.7.6 and skips
+//! `bench/scripts/oracle`. The snarkjs half needs `SNARKJS` pointing at 0.7.6 or 0.8.1 and skips
 //! otherwise, as `snarkrs-formats`' export tests do.
 //!
 //! The BN254 half checks the same generic backend against the tuned CPU backend: proved
@@ -63,14 +63,14 @@ fn decimal(s: &serde_json::Value) -> Fr {
     snarkrs_field::biguint::from_biguint(&n)
 }
 
-/// snarkjs 0.7.6 as `SNARKJS` names it, or a skip.
+/// snarkjs 0.7.6 or 0.8.1 as `SNARKJS` names it, or a skip.
 fn snarkjs(test: &str) -> Option<Command> {
     match resources::snarkjs().arg("--version").output() {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => {
-            Some(resources::snarkjs())
-        }
+        Ok(o) if resources::snarkjs_version(&o.stdout).is_some() => Some(resources::snarkjs()),
         _ => {
-            resources::skip(format_args!("{test}: set SNARKJS to snarkjs 0.7.6"));
+            resources::skip(format_args!(
+                "{test}: set SNARKJS to snarkjs 0.7.6 or 0.8.1"
+            ));
             None
         }
     }

@@ -1,5 +1,5 @@
 //! The BLS12-381 ceremony on Metal (`snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony`)
-//! against the CPU engine and snarkjs 0.7.6, byte for byte.
+//! against the CPU engine and snarkjs 0.7.6 or 0.8.1, byte for byte.
 //!
 //! Phase 1 at 2^8 with every block and every key scale forced onto the device: contribute
 //! (pinned entropy) equals the CPU's file; beacon and prepare phase2 equal the CPU's and
@@ -49,12 +49,12 @@ fn snarkjs() -> Option<Command> {
         .arg("--version")
         .output()
     {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => {
+        Ok(o) if resources::snarkjs_version(&o.stdout).is_some() => {
             c.env("NODE_OPTIONS", "--max-old-space-size=8192");
             Some(c)
         }
         _ => {
-            resources::skip("need snarkjs@0.7.6 (point $SNARKJS at its cli.js)");
+            resources::skip("need snarkjs 0.7.6 or 0.8.1 (point $SNARKJS at its cli.js)");
             None
         }
     }

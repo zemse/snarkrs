@@ -16,7 +16,7 @@ Neither variable causes ignored tests to run.
 ## Implemented coverage
 
 - formats: artifact-backed unit tests, missing reference proofs, and snarkjs exports.
-  Export tests require snarkjs 0.7.6 (`SNARKJS`, see below).
+  Export tests require snarkjs 0.7.6 or 0.8.1 (`SNARKJS`, see below).
   Both `tiny_mul` and `js_1x1_d8` must have the files used by the selected export test.
 - groth16: CPU circuit fixture tests, artifact-backed CPU prover tests, missing
   reference proofs, the shifted-L fixture, and H, MSM, and FFT oracle tests.
@@ -25,7 +25,7 @@ Neither variable causes ignored tests to run.
   incomplete directories rather than filtering them silently. A larger key is left out
   with a note, and a directory without `circuit.zkey` (`csp`, `large`) is not an artifact.
   FFT requires `bench/fft-vectors/fft_{13,14,16}.json`.
-- ceremony: every artifact, `bench/ptau`, snarkjs 0.7.6, circom, solc/anvil/cast,
+- ceremony: every artifact, `bench/ptau`, snarkjs 0.7.6 or 0.8.1, circom, solc/anvil/cast,
   Metal and CUDA device skip. `setup_metal` needs a `--features metal` release binary;
   `setup.rs` also needs `G16_SNARKJS`. Only `G16_PRODUCTION_BUILDS` stays an opt-in.
 - witness: the artifact wasm tests and their snarkjs half.
@@ -46,7 +46,7 @@ Neither variable causes ignored tests to run.
   ceremony and FFT kernel tests and the GLV ladder harness. `dump_h_and_points` stays an
   opt-in on `G16_DUMP_DIR`, as it writes files rather than checks anything.
 
-A strict run with snarkjs needs 0.7.6. Every test that runs snarkjs takes it from
+A strict run with snarkjs needs 0.7.6 or 0.8.1. Every test that runs snarkjs takes it from
 `resources::snarkjs` in `resources.rs`: `SNARKJS`, else `G16_SNARKJS`, else `snarkjs` on
 `PATH`. A path ending in `.js`, `.cjs` or `.mjs` (the package's `cli.js` or
 `build/cli.cjs`) runs through `node`; anything else (`node_modules/.bin/snarkjs`) runs

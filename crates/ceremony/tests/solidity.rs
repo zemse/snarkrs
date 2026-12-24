@@ -46,14 +46,14 @@ fn have(bin: &str) -> bool {
     Command::new(bin).arg("--version").output().is_ok()
 }
 
-/// The binary and whether it is 0.7.6, the version this crate matches. Earlier releases
-/// generate a verifier that accepts a public signal `s + r` (0.7.2 does), so only 0.7.6
-/// is held to [`cases`]' answer on that tampering.
+/// The binary and whether it is 0.7.6 or 0.8.1, the versions this crate matches. Earlier releases
+/// generate a verifier that accepts a public signal `s + r` (0.7.2 does), so only these
+/// are held to [`cases`]' answer on that tampering.
 fn snarkjs_bin() -> Option<(String, bool)> {
     let bin = resources::snarkjs_bin();
     let out = resources::snarkjs_at(&bin).arg("--help").output().ok()?;
-    let is_076 = String::from_utf8_lossy(&out.stdout).contains("snarkjs@0.7.6");
-    Some((bin, is_076))
+    let is_reference = resources::snarkjs_version(&out.stdout).is_some();
+    Some((bin, is_reference))
 }
 
 fn tmp_dir(test: &str) -> PathBuf {
@@ -343,9 +343,9 @@ fn generated_verifier_accepts_the_proof_and_refuses_tampering_like_snarkjs() {
 
         for (what, c, want) in cases(&valid) {
             assert_eq!(anvil.call(&ours, &c), want, "{name}: ours on {what}");
-            if let (Some(theirs), Some((_, is_076))) = (&theirs, &snarkjs) {
+            if let (Some(theirs), Some((_, is_reference))) = (&theirs, &snarkjs) {
                 let got = anvil.call(theirs, &c);
-                if *is_076 || what != "public[0] + r" {
+                if *is_reference || what != "public[0] + r" {
                     assert_eq!(got, want, "{name}: snarkjs' on {what}");
                 } else if got != want {
                     eprintln!("{name}: this snarkjs' verifier answers {got} on {what}");

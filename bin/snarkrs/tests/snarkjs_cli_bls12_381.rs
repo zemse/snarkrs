@@ -1,9 +1,9 @@
-//! The `snarkrs` binary on BLS12-381 files, against snarkjs 0.7.6 on the same ones.
+//! The `snarkrs` binary on BLS12-381 files, against snarkjs 0.7.6 or 0.8.1 on the same ones.
 //!
 //! The fixtures are `bench/artifacts-bls12381`, built by
 //! `bench/scripts/gen-artifacts-bls12381.sh` with snarkjs' own witness, proof, vkey and
 //! exports beside each circuit. Every test skips when they are absent, and fails under
-//! `G16_REQUIRE_TESTS=1`. The snarkjs halves need `SNARKJS` naming 0.7.6, as in
+//! `G16_REQUIRE_TESTS=1`. The snarkjs halves need `SNARKJS` naming 0.7.6 or 0.8.1, as in
 //! `snarkjs_cli.rs`.
 
 mod resources {
@@ -75,15 +75,17 @@ fn expect(o: &Output, code: i32, line: &str) {
     assert_eq!(o.status.code(), Some(code), "`{line}`: {}", said(o));
 }
 
-/// snarkjs 0.7.6, named by `SNARKJS` because the one on PATH may be another version.
+/// snarkjs 0.7.6 or 0.8.1, named by `SNARKJS` because the one on PATH may be another version.
 fn snarkjs_bin() -> Option<String> {
     let bin = resources::snarkjs_bin();
     let Ok(out) = resources::snarkjs_at(&bin).arg("--help").output() else {
         resources::skip("snarkjs is not installed");
         return None;
     };
-    if !String::from_utf8_lossy(&out.stdout).contains("snarkjs@0.7.6") {
-        resources::skip(format_args!("{bin} is not snarkjs 0.7.6; set SNARKJS"));
+    if resources::snarkjs_version(&out.stdout).is_none() {
+        resources::skip(format_args!(
+            "{bin} is not snarkjs 0.7.6 or 0.8.1; set SNARKJS"
+        ));
         return None;
     }
     Some(bin)

@@ -1,9 +1,9 @@
-//! The tuned BLS12-381 CPU backend against the plain arkworks one and snarkjs 0.7.6.
+//! The tuned BLS12-381 CPU backend against the plain arkworks one and snarkjs 0.7.6 or 0.8.1.
 //!
 //! On every artifact under `bench/artifacts-bls12381`: the batched subgroup check accepts
 //! the key; the deterministic trace (H chunk by chunk, all five MSM results, the proof
 //! under the trace's fixed blinders) equals `ArkCpuBackend`'s row for row; a randomly
-//! blinded proof verifies here and, with `SNARKJS` set to 0.7.6, in snarkjs. The same for
+//! blinded proof verifies here and, with `SNARKJS` set to 0.7.6 or 0.8.1, in snarkjs. The same for
 //! `CpuBackend::<Bls12_381>::constant_work`, whose trace equals the variable backend's.
 //! `G16_BLS_ARTIFACTS` names another directory of artifacts.
 
@@ -134,13 +134,15 @@ fn constant_work_trace_equals_variable() {
     }
 }
 
-/// snarkjs 0.7.6 as `SNARKJS` names it, or a skip.
+/// snarkjs 0.7.6 or 0.8.1 as `SNARKJS` names it, or a skip.
 fn snarkjs(test: &str) -> Option<String> {
     let p = resources::snarkjs_bin();
     match resources::snarkjs_at(&p).arg("--version").output() {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => Some(p),
+        Ok(o) if resources::snarkjs_version(&o.stdout).is_some() => Some(p),
         _ => {
-            resources::skip(format_args!("{test}: set SNARKJS to snarkjs 0.7.6"));
+            resources::skip(format_args!(
+                "{test}: set SNARKJS to snarkjs 0.7.6 or 0.8.1"
+            ));
             None
         }
     }

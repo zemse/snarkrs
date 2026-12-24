@@ -1,4 +1,4 @@
-//! The whole ceremony on BLS12-381, held against snarkjs 0.7.6 in both directions.
+//! The whole ceremony on BLS12-381, held against snarkjs 0.7.6 or 0.8.1 in both directions.
 //!
 //! Every command that is deterministic given its inputs is compared byte for byte with
 //! snarkjs' own output: `powersoftau new`, `beacon`, `export challenge`, `import
@@ -9,7 +9,7 @@
 //! to pass ours. Last, snarkjs proves with a key this crate made and verifies the proof.
 //!
 //! snarkjs is `$SNARKJS` (an executable, or a `cli.js` run under node), `snarkjs` on `PATH`
-//! otherwise; anything but 0.7.6 skips, as does a missing `bench/artifacts-bls12381`. The
+//! otherwise; anything but 0.7.6 or 0.8.1 skips, as does a missing `bench/artifacts-bls12381`. The
 //! ceremony powers are small (phase 1 at 2^7, phase 2 on circuits up to 2^12) so snarkjs
 //! finishes each step in seconds.
 
@@ -64,10 +64,10 @@ fn snarkjs() -> Command {
 
 fn have_snarkjs(test: &str) -> bool {
     match snarkjs().arg("--version").output() {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => true,
+        Ok(o) if resources::snarkjs_version(&o.stdout).is_some() => true,
         _ => {
             resources::skip(format_args!(
-                "{test}: need snarkjs@0.7.6 (point $SNARKJS at its cli.js)"
+                "{test}: need snarkjs 0.7.6 or 0.8.1 (point $SNARKJS at its cli.js)"
             ));
             false
         }
@@ -295,20 +295,23 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
     sj(&["powersoftau", "verify", p(&f("prepared.ptau"))]);
 
     let prepared = Ptau::<C>::open(&f("prepared.ptau")).unwrap();
-    let mut json = Vec::new();
-    ptau_export_json(&prepared, &mut json, &mut std::io::sink()).unwrap();
-    sj(&[
-        "powersoftau",
-        "export",
-        "json",
-        p(&f("prepared.ptau")),
-        p(&f("prepared.sj.json")),
-    ]);
-    assert_same(
-        "powersoftau export json",
-        &json,
-        &std::fs::read(f("prepared.sj.json")).unwrap(),
-    );
+    // 0.8 writes points as decimal coordinates; ours is 0.7.6's layout.
+    if resources::snarkjs_is("0.7.6") {
+        let mut json = Vec::new();
+        ptau_export_json(&prepared, &mut json, &mut std::io::sink()).unwrap();
+        sj(&[
+            "powersoftau",
+            "export",
+            "json",
+            p(&f("prepared.ptau")),
+            p(&f("prepared.sj.json")),
+        ]);
+        assert_same(
+            "powersoftau export json",
+            &json,
+            &std::fs::read(f("prepared.sj.json")).unwrap(),
+        );
+    }
 
     let template = format!("{}/trunc_", dir.display());
     let ours = ptau_truncate(&prepared, &template, &mut Vec::new()).unwrap();

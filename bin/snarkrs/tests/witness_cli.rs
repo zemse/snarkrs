@@ -1,5 +1,5 @@
 //! `wtns calculate`, `wtns debug` and `groth16 fullprove` through the binary, against
-//! snarkjs 0.7.6 where it is installed (`SNARKJS`), circom where a test needs a circuit of
+//! snarkjs 0.7.6 or 0.8.1 where it is installed (`SNARKJS`), circom where a test needs a circuit of
 //! its own, and `bench/artifacts/tiny_mul`. Each piece that is missing skips loudly.
 //!
 //! The byte-for-byte check over every artifact's wasm is `snarkrs-witness`'s own test; this
@@ -73,8 +73,10 @@ fn snarkjs_bin() -> Option<String> {
         resources::skip("snarkjs is not installed");
         return None;
     };
-    if !String::from_utf8_lossy(&o.stdout).contains("snarkjs@0.7.6") {
-        resources::skip(format_args!("{bin} is not snarkjs 0.7.6; set SNARKJS"));
+    if resources::snarkjs_version(&o.stdout).is_none() {
+        resources::skip(format_args!(
+            "{bin} is not snarkjs 0.7.6 or 0.8.1; set SNARKJS"
+        ));
         return None;
     }
     Some(bin)
@@ -96,10 +98,17 @@ fn snarkjs(bin: &str, dir: &Path, line: &str) -> (i32, String, String) {
         .stderr(std::fs::File::create(&e).unwrap())
         .status()
         .unwrap();
+    // 0.8's errors carry a `cause`, which node prints after the trace, up to a closing brace.
     let read = |p: &Path| {
+        let mut cause = false;
         strip_colour(&std::fs::read_to_string(p).unwrap())
             .lines()
-            .filter(|l| !l.starts_with("    at "))
+            .filter(|l| {
+                cause |= l.starts_with("    ... ") || l.starts_with("  [cause]: ");
+                let trace = cause || l.starts_with("    at ");
+                cause &= *l != "}";
+                !trace
+            })
             .map(|l| format!("{l}\n"))
             .collect::<String>()
     };

@@ -5,7 +5,7 @@
 //! partial credit, since whatever consumes the file compares it the same way.
 //!
 //! snarkjs is `$SNARKJS` when set, either an executable or a `cli.js` to run under node,
-//! and `snarkjs` on `PATH` otherwise. The reference is 0.7.6, and any other version skips,
+//! and `snarkjs` on `PATH` otherwise. The reference is 0.7.6 or 0.8.1, and any other version skips,
 //! as does everything when snarkjs or the artifacts under `bench/artifacts` are absent, so
 //! a fresh clone does not report false green.
 
@@ -35,22 +35,22 @@ fn snarkjs() -> Command {
 }
 
 /// Whether the reference snarkjs runs, printing the skip when it does not. Only 0.7.6
-/// counts: the outputs are pinned to it, and 0.7.2 already differs (`wtns check` there
+/// and 0.8.1 count: the outputs are pinned to them, and 0.7.2 already differs (`wtns check` there
 /// logs "Ouputs:").
 fn have_snarkjs(test: &str) -> bool {
     match snarkjs().arg("--version").output() {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).starts_with("snarkjs@0.7.6") => true,
+        Ok(o) if resources::snarkjs_version(&o.stdout).is_some() => true,
         Ok(o) => {
             let banner = String::from_utf8_lossy(&o.stdout);
             resources::skip(format_args!(
-                "{test}: found {}, need snarkjs@0.7.6 (point $SNARKJS at its cli.js)",
+                "{test}: found {}, need snarkjs 0.7.6 or 0.8.1 (point $SNARKJS at its cli.js)",
                 banner.lines().next().unwrap_or("an unknown snarkjs")
             ));
             false
         }
         Err(_) => {
             resources::skip(format_args!(
-                "{test}: snarkjs not found; set SNARKJS to snarkjs 0.7.6"
+                "{test}: snarkjs not found; set SNARKJS to snarkjs 0.7.6 or 0.8.1"
             ));
             false
         }
@@ -233,10 +233,13 @@ fn file_info_matches_snarkjs() {
         std::fs::write(&p, bytes).unwrap();
         cases.push(p);
     };
-    write("payload_cut.zkey", &zkey[..1000]);
-    write("length_cut.zkey", &zkey[..20]);
-    write("version_cut.zkey", &zkey[..6]);
-    write("empty.zkey", &[]);
+    // 0.8 stops at a file smaller than its sections, before it prints any of them.
+    if resources::snarkjs_is("0.7.6") {
+        write("payload_cut.zkey", &zkey[..1000]);
+        write("length_cut.zkey", &zkey[..20]);
+        write("version_cut.zkey", &zkey[..6]);
+        write("empty.zkey", &[]);
+    }
     write(
         "magic.zkey",
         &std::fs::read(dir.join("circuit.wtns")).unwrap(),
