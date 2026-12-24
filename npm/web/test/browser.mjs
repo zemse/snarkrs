@@ -4,17 +4,19 @@
 // loopback HTTP (a secure context, so WebGPU is exposed), drives Chrome over CDP the way
 // web/scripts/browser-parity.mjs does, and proves each artifact `--reps` times through
 // `Prover`, then through `ProverWorker`. Every proof goes through `Prover.verify` in the
-// page and `snarkjs groth16 verify` here. Both also report their stages to `onProgress`.
+// page and `snarkjs groth16 verify` here. Both also prove from input.json and circuit.wasm, and
+// report their stages to `onProgress`.
 //
 //   cd npm/web && scripts/build.sh && npm pack
 //   node test/browser.mjs --tarball snarkrs-web-0.3.0.tgz \
 //     --bn254 ../../bench/artifacts/sha256 --bls12381 ../../bench/artifacts-bls12381/sha256
 //
-// An artifact directory holds circuit.zkey, circuit.wtns and vkey.json. SNARKJS overrides
+// An artifact directory holds circuit.zkey, circuit.wtns, vkey.json, input.json and circom's
+// `<name>_js/<name>.wasm`. SNARKJS overrides
 // the snarkjs binary; --headed shows the window when headless Chrome has no adapter.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync, renameSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, existsSync, renameSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir, homedir } from 'node:os';
 import { extname, join, resolve, normalize } from 'node:path';
@@ -46,10 +48,12 @@ const artifacts = {};
 for (const curve of ['bn254', 'bls12381']) {
   if (!values[curve]) continue;
   const dir = resolve(values[curve]);
-  for (const f of ['circuit.zkey', 'circuit.wtns', 'vkey.json']) {
+  for (const f of ['circuit.zkey', 'circuit.wtns', 'vkey.json', 'input.json']) {
     assert.ok(existsSync(join(dir, f)), `${dir}/${f} is missing`);
   }
-  artifacts[curve] = dir;
+  const js = readdirSync(dir).find((f) => f.endsWith('_js'));
+  assert.ok(js, `${dir} has no circom output directory`);
+  artifacts[curve] = { dir, wasm: join(dir, js, `${js.slice(0, -3)}.wasm`) };
 }
 
 const page = `<!doctype html><meta charset="utf-8">
@@ -66,9 +70,11 @@ window.run = async (curves, reps) => {
     const zkey = await get('circuit.zkey');
     const wtns = await get('circuit.wtns');
     const vkey = await (await fetch('/a/' + curve + '/vkey.json')).json();
+    const input = await (await fetch('/a/' + curve + '/input.json')).json();
+    const wasm = await get('circuit.wasm');
     const failure = (p) => p.then(() => null, (e) => String(e.message));
     const listen = (events) => (e) => events.push(e);
-    const progress = { load: [], wtns: [], workerLoad: [], workerWtns: [] };
+    const progress = { load: [], wtns: [], input: [], workerLoad: [], workerWtns: [], workerInput: [] };
     let t = performance.now();
     const prover = await Prover.load(zkey, { onProgress: listen(progress.load) });
     const loadMs = performance.now() - t;
@@ -90,6 +96,20 @@ window.run = async (curves, reps) => {
     const thrower = () => { throw new Error('from the listener'); };
     await check('listening', await prover.prove(wtns, { onProgress: listen(progress.wtns) }));
     await check('throwing listener', await prover.prove(wtns, { onProgress: thrower }));
+    await check('from input', await prover.prove({ input, wasm }, { onProgress: listen(progress.input) }));
+    await check('from input, compiled', await prover.prove({ input, wasm: await WebAssembly.compile(wasm) }));
+    const refused = {
+      signal: await failure(prover.prove({ input: { ...input, nope: 1 }, wasm })),
+      wasm: await failure(prover.prove({ input }))
+    };
+    for (const other of curves.filter((c) => c !== curve)) {
+      const theirs = {
+        input: await (await fetch('/a/' + other + '/input.json')).json(),
+        wasm: new Uint8Array(await (await fetch('/a/' + other + '/circuit.wasm')).arrayBuffer())
+      };
+      refused.curve = await failure(prover.prove(theirs));
+    }
+    await check('after refusals', await prover.prove(wtns));
     prover.close();
     t = performance.now();
     const pw = await ProverWorker.load(zkey, { onProgress: listen(progress.workerLoad) });
@@ -100,7 +120,9 @@ window.run = async (curves, reps) => {
     const workerVerified = await pw.verify(vkey, wr.publicSignals, wr.proof);
     await check('worker listening', await pw.prove(wtns, { onProgress: listen(progress.workerWtns) }));
     await check('worker throwing listener', await pw.prove(wtns, { onProgress: thrower }));
-    const refused = await failure(pw.prove(wtns, { onProgress: 1 }));
+    await check('worker from input', await pw.prove({ input, wasm }, { onProgress: listen(progress.workerInput) }));
+    refused.workerSignal = await failure(pw.prove({ input: { ...input, nope: 1 }, wasm }));
+    refused.workerListener = await failure(pw.prove(wtns, { onProgress: 1 }));
     await pw.close();
     out.runs[curve] = { curve: prover.curve, info: prover.info, loadMs, second, tampered, proves,
       extra, refused, progress,
@@ -116,8 +138,11 @@ const types = { '.js': 'text/javascript', '.wasm': 'application/wasm', '.json': 
 const server = createServer((req, res) => {
   const path = decodeURIComponent(new URL(req.url, 'http://x').pathname);
   let file;
-  const m = path.match(/^\/a\/(bn254|bls12381)\/(circuit\.zkey|circuit\.wtns|vkey\.json)$/);
-  if (m && artifacts[m[1]]) file = join(artifacts[m[1]], m[2]);
+  const m = path.match(/^\/a\/(bn254|bls12381)\/(circuit\.zkey|circuit\.wtns|circuit\.wasm|vkey\.json|input\.json)$/);
+  if (m && artifacts[m[1]]) {
+    const { dir, wasm } = artifacts[m[1]];
+    file = m[2] === 'circuit.wasm' ? wasm : join(dir, m[2]);
+  }
   else file = join(site, normalize(path === '/' ? '/index.html' : path));
   if (!file.startsWith(site) && !m) return res.writeHead(403).end();
   try {
@@ -210,7 +235,7 @@ try {
     return `${label}: Prover.verify ${r.verified ? 'ok' : 'FAILED'}, snarkjs ${ok ? 'ok' : 'FAILED'}`;
   };
   for (const [curve, run] of Object.entries(result.runs)) {
-    const vkeyPath = join(artifacts[curve], 'vkey.json');
+    const vkeyPath = join(artifacts[curve].dir, 'vkey.json');
     const expected = JSON.parse(readFileSync(vkeyPath, 'utf8')).curve;
     console.log(`\n${curve} (${run.curve}, vkey ${expected}): load ${run.loadMs.toFixed(0)} ms`);
     if (run.curve !== expected) failed = true;
@@ -231,14 +256,21 @@ try {
     }
     const load = ['wasm', 'device', 'parse', 'upload', 'done'];
     const prove = ['parse', 'quotient', 'msm', 'assemble', 'done'];
-    const stages = { load, wtns: prove, workerLoad: load, workerWtns: prove };
+    const stages = {
+      load, wtns: prove, input: ['witness', ...prove],
+      workerLoad: load, workerWtns: prove, workerInput: ['witness', ...prove]
+    };
     for (const [call, events] of Object.entries(run.progress)) {
       assert.deepEqual(events.map((e) => e.stage), stages[call], `${call}: stages`);
       assert.ok(events.every((e) => e.phase === (/load/i.test(call) ? 'load' : 'prove')));
       assert.ok(events.every((e, i) => e.elapsedMs >= (events[i - 1]?.elapsedMs ?? 0)), `${call}: clock`);
       console.log(`  ${call}: ${events.map((e) => `${e.stage} ${e.elapsedMs.toFixed(0)}`).join(', ')} ms`);
     }
-    assert.match(run.refused, /onProgress must be a function/);
+    assert.match(run.refused.signal, /no input signal "nope"/);
+    assert.match(run.refused.workerSignal, /no input signal "nope"/);
+    assert.match(run.refused.wasm, /wasm must be/);
+    assert.match(run.refused.workerListener, /onProgress must be a function/);
+    if ('curve' in run.refused) assert.match(run.refused.curve, /compiled for \w+ and the key is/);
     const warm = run.proves.slice(1).map((p) => p.ms);
     if (warm.length) {
       const med = warm.sort((a, b) => a - b)[Math.floor(warm.length / 2)];

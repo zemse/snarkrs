@@ -59,8 +59,9 @@ export class ProverWorker {
     }
   }
 
-  async prove(wtns, { onProgress } = {}) {
-    return this.#call('prove', { wtns }, { onProgress });
+  /// `witness` is `.wtns` bytes or `{ input, wasm }`; the witness is calculated in the worker.
+  async prove(witness, { onProgress } = {}) {
+    return this.#call('prove', { wtns: witness }, { onProgress });
   }
 
   verify(vkey, publicSignals, proof, options) {

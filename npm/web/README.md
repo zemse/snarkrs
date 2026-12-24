@@ -30,6 +30,24 @@ prover.close();
 - The wasm state is module global: one live `Prover` per curve per JS realm. A second `load` of
   the same curve throws until the first is closed.
 
+### From the circuit's input
+
+`prove` also takes the circuit's input and circom's `circuit.wasm`, and calculates the witness
+itself:
+
+```js
+const wasm = await WebAssembly.compileStreaming(fetch('circuit.wasm')); // or its bytes
+const { proof, publicSignals } = await prover.prove({ input: { a: 3, b: '0x10', c: [1n, -2n] }, wasm });
+```
+
+- Values are bigints, integers, decimal or `0x` strings, arrays nested as the signal is, and
+  objects for buses. Negative values wrap in the field.
+- A missing, unknown or wrongly sized signal, a failed assert, and a circuit compiled for another
+  curve are errors that say which.
+- `calculateWitness({ input, wasm })` returns the `.wtns` bytes alone, the same bytes
+  `snarkjs wtns calculate` writes.
+- circom 2 output only. The witness is calculated by the circuit's wasm on the CPU.
+
 ### Progress
 
 `load` and `prove` take `onProgress`, called as each stage starts and once at the end:
@@ -40,7 +58,8 @@ const prover = await Prover.load(zkeyBytes, { onProgress }); // wasm, device, pa
 await prover.prove(wtnsBytes, { onProgress }); // parse, quotient, msm, assemble, done
 ```
 
-- `wasm` and `device` come only from the first `load` of a curve.
+- `wasm` and `device` come only from the first `load` of a curve, `witness` only from a `prove`
+  with an `input`.
 - There are no percentages: the stages are the points where the prover already waits for the
   GPU, so listening adds no GPU work.
 - What the callback throws is logged and ignored. A failed call rejects and sends no event.
@@ -58,7 +77,8 @@ const { proof, publicSignals } = await prover.prove(wtnsBytes);
 await prover.close(); // also terminates the worker
 ```
 
-`onProgress` works here too: the events are posted back to the page.
+`onProgress` and `{ input, wasm }` work here too. The witness is calculated in the worker, and
+the events are posted back to the page.
 
 ### Bundlers
 

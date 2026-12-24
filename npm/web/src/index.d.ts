@@ -26,14 +26,16 @@ export interface ProgressEvent {
    * and compile the shaders, likewise), `parse` (the zkey), `upload` (the key to the GPU),
    * `done`.
    *
-   * `prove`: `parse` (the witness), `quotient` (the NTTs, on the GPU), `msm` (on the GPU),
-   * `assemble` (blinding and the check of the finished proof, on the CPU), `done`.
+   * `prove`: `witness` (only from `{ input, wasm }`), `parse` (the witness), `quotient` (the
+   * NTTs, on the GPU), `msm` (on the GPU), `assemble` (blinding and the check of the finished
+   * proof, on the CPU), `done`.
    */
   stage:
     | 'wasm'
     | 'device'
     | 'parse'
     | 'upload'
+    | 'witness'
     | 'quotient'
     | 'msm'
     | 'assemble'
@@ -61,6 +63,24 @@ export interface ProveOptions {
   onProgress?: OnProgress;
 }
 
+/** An input signal's value: arrays nest as the signal's dimensions do, a bus is an object.
+ *  Negative values wrap in the field; strings are decimal or `0x` hex. */
+export type SignalValue =
+  | bigint
+  | number
+  | string
+  | boolean
+  | readonly SignalValue[]
+  | { [field: string]: SignalValue };
+
+/** What a witness is calculated from. */
+export interface WitnessSource {
+  /** `input.json`: every input signal by name. */
+  input: { [signal: string]: SignalValue };
+  /** circom 2's `circuit.wasm`. Pass a compiled module to compile it once for many proofs. */
+  wasm: Uint8Array | ArrayBuffer | WebAssembly.Module;
+}
+
 export interface VerifyOptions {
   wasmUrl?: { bn254?: string | URL; bls12381?: string | URL };
 }
@@ -70,6 +90,10 @@ export type VerificationKey = { curve: Curve; [k: string]: unknown } | string;
 
 /** The curve of a zkey from its header, as snarkjs tells them apart. */
 export function zkeyCurve(zkey: Uint8Array | ArrayBuffer): Curve;
+
+/** The `.wtns` bytes `snarkjs wtns calculate` writes for this input. With `curve`, refuses a
+ *  circuit compiled for another one. Runs on the calling thread and needs no GPU. */
+export function calculateWitness(source: WitnessSource, curve?: Curve): Promise<Uint8Array>;
 
 export class Prover {
   private constructor();
@@ -91,8 +115,12 @@ export class Prover {
    */
   static load(zkey: Uint8Array | ArrayBuffer, options?: LoadOptions): Promise<Prover>;
 
-  /** Proves from a witness (`.wtns` bytes). Calls queue; they never overlap. */
-  prove(wtns: Uint8Array | ArrayBuffer, options?: ProveOptions): Promise<ProveResult>;
+  /** Proves from a witness (`.wtns` bytes), or from the circuit's input and its wasm. Calls
+   *  queue; they never overlap. */
+  prove(
+    witness: Uint8Array | ArrayBuffer | WitnessSource,
+    options?: ProveOptions
+  ): Promise<ProveResult>;
 
   /** Drops the key, the witness and the GPU buffers. */
   close(): void;

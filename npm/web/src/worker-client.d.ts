@@ -6,7 +6,8 @@ import type {
   ProveResult,
   PublicSignals,
   VerificationKey,
-  VerifyOptions
+  VerifyOptions,
+  WitnessSource
 } from './index.js';
 
 export interface WorkerLoadOptions extends LoadOptions {
@@ -22,7 +23,11 @@ export class ProverWorker {
   readonly curve: Curve;
   readonly info: Record<string, unknown>;
   static load(zkey: Uint8Array, options?: WorkerLoadOptions): Promise<ProverWorker>;
-  prove(wtns: Uint8Array | ArrayBuffer, options?: ProveOptions): Promise<ProveResult>;
+  /** As `Prover.prove`; from `{ input, wasm }` the witness is calculated in the worker too. */
+  prove(
+    witness: Uint8Array | ArrayBuffer | WitnessSource,
+    options?: ProveOptions
+  ): Promise<ProveResult>;
   verify(
     vkey: VerificationKey,
     publicSignals: PublicSignals | string,

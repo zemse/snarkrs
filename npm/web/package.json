@@ -28,6 +28,7 @@
     "src/index.js",
     "src/index.d.ts",
     "src/progress.js",
+    "src/witness.js",
     "src/worker.js",
     "src/worker-client.js",
     "src/worker-client.d.ts",

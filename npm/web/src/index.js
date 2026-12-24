@@ -5,6 +5,9 @@
 // state, so there is at most one live Prover per curve in a JS realm; see `Prover.load`.
 
 import { reporter } from './progress.js';
+import { calculateWitness } from './witness.js';
+
+export { calculateWitness };
 
 const packages = {
   bn128: () => import('../dist/bn254/snarkrs_web.js'),
@@ -160,17 +163,24 @@ export class Prover {
     }
   }
 
-  /// One proof from a `.wtns` file. Calls are queued, never run concurrently.
-  prove(wtns, options = {}) {
-    const bytes = bytesOf(wtns, 'wtns');
+  /// One proof, from a `.wtns` file or from `{ input, wasm }`, whose witness is calculated
+  /// here first. Calls are queued, never run concurrently.
+  prove(witness, options = {}) {
+    const from = witness?.input !== undefined || witness?.wasm !== undefined ? witness : null;
+    const bytes = from ? null : bytesOf(witness, 'wtns');
     const report = reporter('prove', options.onProgress);
-    const run = this.#queue.then(() => this.#prove(bytes, report));
+    const run = this.#queue.then(() => this.#prove(bytes, from, report));
     this.#queue = run.catch(() => {});
     return run;
   }
 
-  async #prove(bytes, report) {
-    if (this.#closed) throw new Error('this Prover is closed');
+  async #prove(bytes, from, report) {
+    this.#checkOpen();
+    if (from) {
+      report('witness');
+      bytes = await calculateWitness(from, this.curve);
+      this.#checkOpen();
+    }
     const mod = this.#mod;
     const bls = this.curve === 'bls12381';
     report('parse');
@@ -187,6 +197,10 @@ export class Prover {
     }
     report('done');
     return { proof: r.proof, publicSignals: bls ? r.public : r.publicSignals };
+  }
+
+  #checkOpen() {
+    if (this.#closed) throw new Error('this Prover is closed');
   }
 
   /// Drops the key, the witness and the GPU buffers. The device stays open for the next
