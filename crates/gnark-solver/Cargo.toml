@@ -1,6 +1,6 @@
 [package]
 name = "snarkrs-gnark-solver"
-version.workspace = true
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 description = "A pure-Rust solver for gnark v0.14 BN254 and BLS12-381 R1CS files, bit-identical to gnark's own"

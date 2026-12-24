@@ -1,6 +1,6 @@
 [package]
 name = "snarkrs-formats"
-version.workspace = true
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 description = "snarkjs .zkey and .wtns parsing for snarkrs"
