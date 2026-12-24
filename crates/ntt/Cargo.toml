@@ -7,7 +7,6 @@ description = "Number-theoretic transforms over the BN254 and BLS12-381 scalar f
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true

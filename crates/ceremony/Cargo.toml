@@ -7,7 +7,6 @@ description = "snarkjs-compatible powers of tau and Groth16 phase 2 ceremony for
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true

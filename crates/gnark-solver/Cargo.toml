@@ -7,7 +7,6 @@ description = "A pure-Rust solver for gnark v0.14 BN254 and BLS12-381 R1CS files
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true

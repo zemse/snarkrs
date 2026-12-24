@@ -7,7 +7,6 @@ description = "snarkjs .zkey and .wtns parsing for snarkrs"
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
