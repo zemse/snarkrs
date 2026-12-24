@@ -1,9 +1,9 @@
 //! The grouping of one scalar vector by value, which a grouped MSM on either curve runs
-//! under: [`crate::grouped`] on BN254, [`crate::bls12_381::grouped`] on BLS12-381.
+//! under: [`crate::Groups`] on BN254, [`crate::bls12_381::Groups`] on BLS12-381.
 //!
 //! `k P + k Q + k R` is `k (P + Q + R)`, so the entries of a value are summed first and
 //! the value is one entry of the windows. With `ONES` the entries that are one stay out of
-//! the groups, as BN254's MSM adds them apart ([`crate::OnesFold`]); without it they are
+//! the groups, as BN254's MSM adds them apart (`OnesFold`); without it they are
 //! one value among the rest, as BLS12-381's MSM wants them.
 
 use ark_ff::{Fp, FpConfig, One, Zero};
@@ -51,7 +51,7 @@ impl<F: Copy, const ONES: bool> core::fmt::Debug for Groups<F, ONES> {
 
 impl<C: FpConfig<4>, const ONES: bool> Groups<Fp<C, 4>, ONES> {
     /// The nonzero entries of `scalars` grouped by value, with `ONES` but for the ones, a
-    /// group cut after [`GROUP_CAP`] members, if `worth` says so of how many entries and
+    /// group cut after `GROUP_CAP` members, if `worth` says so of how many entries and
     /// groups that is, the ones being the same work grouped or not: `None` leaves
     /// the grouping unbuilt. `worth` must not say yes to more groups of the same entries
     /// than it says no to: it is asked about one group before anything is allocated, which
