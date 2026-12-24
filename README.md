@@ -1,4 +1,4 @@
-# gpu snark: snarkrs
+# snarkrs
 
 - Snarkjs compatible .zkey and .wtns format
 - CPU (pure rust)
@@ -45,7 +45,7 @@
 </tbody>
 </table>
 
-**trusted setup phase 1**:
+**trusted setup phase 1** (BN254):
 
 | command            | input    | snarkrs cpu (s) | snarkrs metal (s) | snarkjs (s) |
 | ------------------ | -------- | ----------: | ------------: | ----------: |
@@ -57,7 +57,7 @@
 | `ptau verify` PPoT | power 20 | **60.9** |         — |  > 2,700 |
 | `ptau truncate`    | power 20 | **0.22** |         — |     4.2 |
 
-**trusted setup phase 2**:
+**trusted setup phase 2** (BN254):
 
 | command                     | domain | snarkrs cpu (s) | snarkrs metal (s) | snarkjs (s) |
 | --------------------------- | ------ | ----------: | ------------: | ----------: |
@@ -178,6 +178,11 @@ snarkrs-lib = { version = "0.3", features = ["metal"] }   # or "cuda", "wgpu"
 [profile.dev.package."*"]
 opt-level = 3
 ```
+
+## security
+
+Reviewed internally only, with the reports in [security/README.md](security/README.md). There has
+been no external audit.
 
 ## References
 
