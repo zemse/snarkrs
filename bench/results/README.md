@@ -165,7 +165,8 @@ not exist.
 
 `snarkrs bench` now names the two apart, and the CSV `mode` column says which one a row
 measured: `cold-process` is round 1's fresh process per rep, `cold-inprocess` is round 2's.
-`--mode cold` still selects `cold-inprocess`, and `--mode both` is still that plus warm.
+`--mode cold` selected `cold-inprocess` until 0.3.0 removed it, and `--mode both` is still
+`cold-inprocess` plus warm.
 CSVs written before the split say `cold` for either: for `ours` rows from `snarkrs bench`
 (`bench-machine.sh`, `run-benchmark.sh`, the sweep) it is in-process, from
 `run-comparison.py` it is a fresh process, and for rapidsnark and snarkjs it has only ever
