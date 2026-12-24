@@ -1,0 +1,35 @@
+[package]
+name = "snarkrs-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# The Node addon: `npm/scripts/build-native.sh` copies the shared object to
+# `snarkrs.<platform>.node`. `cdylib` alone for the reason `snarkrs-web` gives: a release
+# test build of the workspace would otherwise write the rlib twice.
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+# The command line, run in-process by `runCli`, and the CLI's backend and curve selection,
+# which `Prover` shares so `--backend` and `{ backend }` mean the same thing. Its default
+# features are the release binary's: wgpu and the wasm witness calculator.
+snarkrs = { path = "../../bin/snarkrs" }
+snarkrs-lib.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+napi = { version = "3", default-features = false, features = ["napi4"] }
+napi-derive = "3"
+
+[build-dependencies]
+napi-build = "2"
+
+[features]
+# The release binaries' `FEATURES`: Metal compiles to nothing off macOS, and CUDA dlopens
+# its libraries only when a CUDA backend is asked for.
+metal = ["snarkrs/metal"]
+cuda = ["snarkrs/cuda"]

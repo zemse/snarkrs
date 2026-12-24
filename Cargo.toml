@@ -17,6 +17,7 @@ members = [
     "crates/gnark-solver",
     "crates/gnark-convert",
     "crates/lib",
+    "crates/node",
     "bin/snarkrs",
 ]
 # Its own workspace: it links a C++ witness generator and pulls rand, sha3 and
