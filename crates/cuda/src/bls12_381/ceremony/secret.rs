@@ -2,7 +2,7 @@
 //! and `inc` the toxic waste, over the kernels of `kernels/bls12_381/secret.cu`. The Metal
 //! backend's `ceremony::secret`, on CUDA.
 //!
-//! [`super::BlsCudaCeremony::apply_key`]'s kernel indexes a 16-entry table by the scalar's
+//! `super::BlsCudaCeremony::apply_key`'s kernel indexes a 16-entry table by the scalar's
 //! window and adds with formulas that branch on the identity and on equal inputs. This one
 //! is the CPU's constant-time ladder (`snarkrs_msm::bls12_381::batch::secret`) a thread:
 //! the same split, every digit odd and nonzero, the table read by a masked scan, the

@@ -5,6 +5,9 @@
 //! a permille by the two sides' times, wgpu's BLS12-381 solves for the split from the
 //! device's fixed time. BN254 on Metal and on wgpu move the same aim by the same rule,
 //! [`G2Aim`], with their own [`G2Law`].
+//!
+//! [`G2Aim`]: crate::g2_split::G2Aim
+//! [`G2Law`]: crate::g2_split::G2Law
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;

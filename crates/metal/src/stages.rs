@@ -37,6 +37,10 @@
 //! there is no second copy. Everything else the kernels read (the CSR rows, both twiddle
 //! tables, the coset power table) is witness independent and is packed once in
 //! [`HStages::prepare`].
+//!
+//! [`HHandle`]: crate::stages::HHandle
+//! [`HResident::compute_h`]: crate::stages::HResident::compute_h
+//! [`HStages::prepare`]: crate::stages::HStages::prepare
 
 use std::cell::Cell;
 use std::sync::atomic::AtomicBool;

@@ -172,7 +172,7 @@ fn batch_size(n_buckets: usize) -> usize {
 /// term is the XYZZ fill's ratio: a visit is madd-2008-s (8M + 2S), a bucket two add-2008-s
 /// (12M + 2S each). Windows from c = 9 up take the batch-affine fill instead, a 5M + 1S
 /// visit and two affine additions per bucket behind a shared inversion (12M + 2S, see
-/// [`segmented_running_sum_at`]), so their ratio is nearer 2.3. Weighting 2.3 picks the
+/// `segmented_running_sum_at`), so their ratio is nearer 2.3. Weighting 2.3 picks the
 /// same window as 3 at every power of two from 2^15 up, so the model is kept on 3. The
 /// one extra bucket `signed_digit` needs is left out of the model, it moves nothing.
 ///

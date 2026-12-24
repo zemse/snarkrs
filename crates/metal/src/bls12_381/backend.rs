@@ -30,7 +30,7 @@
 //! Per-proof scratch comes from a pool behind a mutex and goes back when the proof (or the
 //! [`HPoly::Device`] handle carrying it) is dropped; command buffers and encoders live
 //! inside one call. Every attempt is re-runnable from the host-written buffers, which no
-//! kernel writes, so [`crate::cb::with_retry`] re-runs a killed submission whole.
+//! kernel writes, so `crate::cb::with_retry` re-runs a killed submission whole.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;

@@ -772,7 +772,7 @@ fn plan_cost_on(sms: usize, c: u32, m: usize, mix: Mix, slice_len: usize) -> f64
 }
 
 /// Window width for a plan of `m` general scalars shared by one G1 job; see
-/// [`window_size_for`].
+/// `window_size_for`.
 pub fn window_size(m: usize) -> u32 {
     window_size_for(m, Mix::G1)
 }

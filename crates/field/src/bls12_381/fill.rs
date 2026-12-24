@@ -14,7 +14,7 @@
 //!
 //! The running sum over the filled buckets is batched the same way past 128 buckets: the
 //! bucket range in segments that step together, two affine additions a bucket behind one
-//! inversion a step ([`segmented_running_sum`]).
+//! inversion a step (`segmented_running_sum`).
 //!
 //! Every input point must be finite and on the curve. Equal points, opposite points and
 //! repeated buckets are all handled: the case split runs before the inversion, so a zero

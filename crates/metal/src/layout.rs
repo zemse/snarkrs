@@ -14,10 +14,13 @@
 //! Every `#[repr(C)]` type re-exported below has a byte-for-byte twin declared in
 //! [`crate::kernels::FR_MSL`] (`src/shaders/bn254_fr.metal`). The MSL side carries a
 //! `static_assert` on each `sizeof`, `snarkrs-gpu-layout` carries a `const` assertion on each
-//! `size_of`, and [`tests::msl_declares_the_same_constants`] greps the shader source for
+//! `size_of`, and `tests::msl_declares_the_same_constants` greps the shader source for
 //! the exact constant lines so the two cannot drift silently. If you change a struct in
 //! `snarkrs-gpu-layout` you are changing a wire format three backends read; go change this
 //! shader and the CUDA header in the same commit.
+//!
+//! [`PackedFr`]: crate::layout::PackedFr
+//! [`PackedScalar`]: crate::layout::PackedScalar
 
 pub use snarkrs_gpu_layout::{
     as_bytes, Packed, PackedFq, PackedFq2, PackedFr, PackedG1Affine, PackedG2Affine, PackedGlv,

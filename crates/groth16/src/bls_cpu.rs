@@ -16,7 +16,7 @@
 //! Pippenger (both are then meaningless). [`check_key`] runs the batched subgroup check on
 //! every query section.
 //!
-//! On BLS12-381 [`CpuBackend::constant_work`](crate::cpu::CpuBackend::constant_work)
+//! On BLS12-381 [`CpuBackend::constant_work`]
 //! makes stage 0 and the MSMs follow the key and not the witness, as it does on BN254:
 //! every nonzero of A and B is multiplied by its witness value, and every MSM runs under
 //! `snarkrs_msm::bls12_381::Work::Constant`.
@@ -24,6 +24,10 @@
 //! Otherwise the witness MSMs, A, B in both groups and L, run grouped by witness value
 //! (`snarkrs_msm::bls12_381::Groups`) when the witness repeats values enough; see
 //! `worth_grouping` in [`crate::cpu`].
+//!
+//! [`HBasis::GnarkBitReversed`]: snarkrs_formats::HBasis::GnarkBitReversed
+//! [`check_key`]: crate::bls_cpu::check_key
+//! [`CpuBackend::constant_work`]: crate::cpu::CpuBackend::constant_work
 
 use ark_ec::short_weierstrass::Projective;
 

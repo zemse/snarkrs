@@ -801,7 +801,7 @@ impl CerGroup for CerG2 {
 /// command, exactly as [`crate::msm::MetalMsm::new`] does. Nothing here holds per-command
 /// state, so one instance serves a whole run.
 ///
-/// Every readback is checked before its submission counts as done ([`crate::check`]):
+/// Every readback is checked before its submission counts as done (`crate::check`):
 /// the points against the curve, the segment products and the affine points against the
 /// inputs they came from, and one point a chunk against the host's own answer. A store
 /// the GPU reported and did not make is re-run the way a killed buffer is, and the

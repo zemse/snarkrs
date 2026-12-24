@@ -249,7 +249,7 @@ impl OnePassLoad for snarkrs_metal::MetalBackend {
 }
 
 /// [`make_backend`] (or [`make_constant_work_backend`]) for `kind` where it has a
-/// [`OnePassLoad`], which is Metal ([`snarkrs_metal::MetalBackend::load`]); `None` for
+/// [`OnePassLoad`], which is Metal (`snarkrs_metal::MetalBackend::load`); `None` for
 /// the others, and for Metal where this binary cannot open it, so the caller's
 /// `make_backend` says why.
 pub fn one_pass_backend(
@@ -610,7 +610,7 @@ fn bls_cuda_auto() -> Option<Box<BlsCudaEngine>> {
 
 /// BLS12-381's multiexp behind `setup` and `zkey verify`'s recompute: its CPU engine,
 /// Metal's or CUDA's; `auto` takes Metal where it opens, the CPU otherwise (see
-/// [`bls_cuda_auto`]). Refused by name on another backend, as [`msm_backend`] refuses.
+/// `bls_cuda_auto`). Refused by name on another backend, as [`msm_backend`] refuses.
 pub fn bls_msm_backend(kind: CeremonyKind) -> Result<Box<dyn BlsMsmBackend>> {
     match kind.named() {
         None => Ok(match bls_metal_auto() {

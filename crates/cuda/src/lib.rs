@@ -8,7 +8,7 @@
 //!
 //! * Kernels are compiled by NVRTC at run time instead of `newLibraryWithSource`, for the
 //!   same reason: one binary, no offline toolchain, correct code for whatever card is
-//!   present. See [`context::Cuda::compile`].
+//!   present. See `context::Cuda::compile`.
 //! * There is no unified memory. On Apple silicon a packed host buffer *is* the device
 //!   buffer and the "upload" is a `memcpy` into `MTLBuffer::contents()`. On a discrete
 //!   NVIDIA card every input crosses PCIe, so the transfer is real work that shows up in

@@ -34,7 +34,7 @@
 //! and `phi` are the scalar multiples only there. The callers check.
 //!
 //! On x86_64 with AVX-512 IFMA the ladders run eight a vector on the radix-2^52 lanes
-//! ([`lanes`]): the same recoding, rounds and exits, a table entry blended out of its
+//! (`lanes`): the same recoding, rounds and exits, a table entry blended out of its
 //! part's eight under lane masks, and the round's inversion still the one safegcd. The
 //! results are affine and canonical on both, so the bytes are the same.
 //!

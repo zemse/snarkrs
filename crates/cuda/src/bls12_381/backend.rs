@@ -26,7 +26,7 @@
 //!
 //! # Faults
 //!
-//! A driver error maps through [`crate::context::drv`]: a device fault is a
+//! A driver error maps through `crate::context::drv`: a device fault is a
 //! [`ProveError::Device`], which `snarkrs groth16 prove --fallback` proves again on the CPU.
 //! A readback that fails its checks is a device fault too, and the attempt is re-run once
 //! from the uploaded inputs, which no kernel writes, before it is reported.
@@ -1240,7 +1240,7 @@ impl HHandle {
 
 impl Drop for HHandle {
     /// H is the witness's image; the memory goes back to a pool that hands it out again
-    /// unzeroed. Best effort, as in [`WitnessIn::scrub`].
+    /// unzeroed. Best effort, as in `WitnessIn::scrub`.
     fn drop(&mut self) {
         let _ = self.stream.memset_zeros(&mut self.h_std);
         let _ = self.stream.synchronize();

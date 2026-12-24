@@ -1,7 +1,7 @@
 //! The key scale for a contribution's secret scalars: `P_i *= first * inc^i` with `first`
 //! and `inc` the toxic waste, over the kernels of `shaders/bls12_381/ceremony_secret.metal`.
 //!
-//! [`super::BlsMetalCeremony::apply_key`]'s kernel follows its scalar: it skips zero
+//! `super::BlsMetalCeremony::apply_key`'s kernel follows its scalar: it skips zero
 //! digits, indexes its table by the digit and adds with formulas that branch on the
 //! identity and on equal inputs. This one is the CPU's constant-time ladder
 //! (`snarkrs_msm::bls12_381::batch::secret`) a thread: the same split, every digit odd
@@ -16,23 +16,23 @@
 //! public commands never pay for it. Submissions are cut and sealed as the public
 //! products are, so a killed command buffer is re-run whole.
 //!
-//! A call's points go to both sides at once ([`Share`]): the CPU's ladders take batches
+//! A call's points go to both sides at once (`Share`): the CPU's ladders take batches
 //! from the front and the device pieces from the back until they meet, each side's part
-//! of what is left following the two rates of the call so far ([`Queue`]), so neither
+//! of what is left following the two rates of the call so far (`Queue`), so neither
 //! waits on the other whatever else the machine is doing. Two threads keep a piece each
-//! on the device ([`WORKERS`]), so it runs one's while the other packs its next, and a
+//! on the device (`WORKERS`), so it runs one's while the other packs its next, and a
 //! piece's readback is the host pool's other threads'. A piece is a few command buffers
-//! of [`BUFFER_THREADS`] threads, the count that fills the M2 Max's GPU: a buffer takes a
+//! of `BUFFER_THREADS` threads, the count that fills the M2 Max's GPU: a buffer takes a
 //! thread's time whatever its thread count up to there (G1 2^11 threads 14.7 ms, 2^13
 //! 18.5; G2 33.5 and 47), so G2, whose buffers were 2^12 threads, ran at 112 k/s where
-//! 2^13 give 150. Its ladder is cut into two dispatches ([`SecGroup::SECRET_PHASES`]) to
+//! 2^13 give 150. Its ladder is cut into two dispatches (`SecGroup::SECRET_PHASES`) to
 //! keep a buffer under 30 ms, at 143 k/s. A piece's readback is held to reduced
 //! coordinates and to the curve, and three of its points to the CPU's ladder; a piece that
 //! fails is run once more, then reported.
 //!
 //! What a piece sends is a function of its point count and the group, and which points
 //! are whose a function of the count and of the two sides' clocks, or of the count alone
-//! under [`Share::Fixed`]: [`SecretDispatch`]. No scalar enters either.
+//! under `Share::Fixed`: [`SecretDispatch`]. No scalar enters either.
 
 use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::raw::RawFr;

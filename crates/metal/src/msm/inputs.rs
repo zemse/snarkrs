@@ -21,7 +21,7 @@ use super::window::{window_size_for, Work, RECODE_BITS};
 /// `inf` remembers which bases are the point at infinity. A zkey is full of them: the B
 /// queries of the csp keys are 61% infinity, because a wire that appears in no B
 /// constraint still owns a slot. An infinity base contributes nothing whatever its
-/// scalar, so the ones gather (see [`Outputs::alloc`](super::Outputs::alloc)) drops those
+/// scalar, so the ones gather (see `Outputs::alloc`) drops those
 /// indices on the host instead of paying a device load and a dead branch per point per proof.
 pub struct G1Bases {
     pub(super) buf: Buffer,

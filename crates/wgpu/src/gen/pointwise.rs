@@ -6,7 +6,7 @@
 //! §4 and §8 specify and is the result of measuring them: the fused alternative
 //! ([`crate::gen::ntt`]'s `ntt_*_join_k{K}`, stage 4 folded into the store epilogue of the
 //! last batch of C's forward transform) moves 29% less data and runs 5% to 9% slower on
-//! every artifact. The table and the argument are on [`crate::stages::Stage4`]; both paths
+//! every artifact. The table and the argument are on `crate::stages::Stage4`; both paths
 //! are kept, both are tested against `snarkrs_groth16::cpu`, and the default is asserted to be the
 //! faster of the two rather than pinned to today's answer.
 //!

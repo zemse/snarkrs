@@ -54,7 +54,7 @@ fn windows(c: u32) -> usize {
 
 impl<P: BlsCurve> ShiftedBases<P> {
     /// The window for `n` bases on `threads` threads: `W n` visits plus, per bucket, the
-    /// reduction's [`BUCKET_WEIGHT`] and an addition for each thread's fill merged in.
+    /// reduction's `BUCKET_WEIGHT` and an addition for each thread's fill merged in.
     pub fn window(n: usize, threads: usize) -> u32 {
         let mut best = (MIN_SHIFTED_WINDOW, u128::MAX);
         for c in MIN_SHIFTED_WINDOW..=MAX_SHIFTED_WINDOW {

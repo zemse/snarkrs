@@ -3,7 +3,7 @@
 //! The hints are `go/sp1/koalabear/koalabear.go` in sp1-recursion-gnark-ffi 6.10.0, which
 //! calls back into Rust (`src/koalabear.rs`, Plonky3's KoalaBear and its degree 4 binomial
 //! extension) for the two inverses. KoalaBear is p = 2^31 - 2^24 + 1 and the extension is
-//! F_p[X] / (X^4 - 3), as `MulE` there multiplies. An inverse is unique, so computing it
+//! F_pX / (X^4 - 3), as `MulE` there multiplies. An inverse is unique, so computing it
 //! another way gives SP1's canonical u32 exactly. Where SP1's Rust panics (the inverse of
 //! zero, which aborts the Go process through the FFI) the hint returns an error instead.
 

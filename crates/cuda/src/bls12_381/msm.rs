@@ -13,12 +13,12 @@
 //! - **Point sets.** A plan runs over points `[0, dense)` then `idx`, so H's dense scalars
 //!   need no list and a plain witness MSM lists only the scalars that are neither 0 nor 1.
 //!   Every MSM over one plan's scalars shares its counting sort, and the accumulations of one
-//!   group go out as one wide launch per step ([`AccSet`]).
+//!   group go out as one wide launch per step (`AccSet`).
 //! - **The top window's fat buckets** are merged by a block each.
 //!
 //! What Metal needs and CUDA does not: command buffer budgets and seals. A Linux T4 has no
 //! display watchdog to kill a long launch, and a launch the driver accepted either runs or
-//! fails the stream with an error code [`crate::context::drv`] maps, so everything of a
+//! fails the stream with an error code `crate::context::drv` maps, so everything of a
 //! proof goes to one stream back to back. What CUDA needs and Metal does not: every buffer
 //! a kernel reads before it writes is zeroed, because device memory comes back dirty.
 

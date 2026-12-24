@@ -462,7 +462,7 @@ impl<C: GnarkCurve> GnarkDump<C> {
     /// into `out` as the dump holds them, with every one checked as
     /// [`GnarkProvingKey::read_dump`] checks it: on BLS12-381 the subgroup check is the
     /// batched one over each piece of the run, point by point on a piece under
-    /// [`BATCHED_FROM`] points. Returns how many of them are not the identity, so a caller
+    /// `BATCHED_FROM` points. Returns how many of them are not the identity, so a caller
     /// that reads a whole query can refuse one that is all identity with
     /// [`Self::check_not_all_infinity`].
     ///

@@ -577,7 +577,7 @@ pub fn fq_lem_into<C: Curve>(v: &C::BaseField, out: &mut [u8]) {
     C::fq_to_montgomery_le(v, out)
 }
 
-/// The inverse of [`g1`], into `out[..2 * C::N8Q]`, the identity as all zero bytes.
+/// The inverse of [`g1()`], into `out[..2 * C::N8Q]`, the identity as all zero bytes.
 #[inline(always)]
 pub fn g1_lem_into<C: Curve>(p: &C::G1Affine, out: &mut [u8]) {
     let n = C::N8Q;
@@ -589,7 +589,7 @@ pub fn g1_lem_into<C: Curve>(p: &C::G1Affine, out: &mut [u8]) {
     fq_lem_into::<C>(&p.y, &mut out[n..2 * n]);
 }
 
-/// The inverse of [`g2`], into `out[..4 * C::N8Q]`.
+/// The inverse of [`g2()`], into `out[..4 * C::N8Q]`.
 #[inline(always)]
 pub fn g2_lem_into<C: Curve>(p: &C::G2Affine, out: &mut [u8]) {
     let n = C::N8Q;

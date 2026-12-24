@@ -20,6 +20,9 @@
 //! The GLV image of a base is only `[lambda] P` when `P` is in the prime-order subgroup;
 //! keys are checked for that at load (`snarkrs_field::bls12_381::subgroup`). Points at
 //! infinity and zero scalars cost nothing past the prescan, except under [`Work::Constant`].
+//!
+//! [`glv::split`]: crate::bls12_381::glv::split
+//! [`MsmCurve`]: crate::bls12_381::MsmCurve
 
 pub mod accel;
 pub mod batch;
@@ -145,7 +148,7 @@ pub trait MsmCurve: BlsCurve {
         work: Work,
     ) -> Option<Xyzz<Self::F>>;
 
-    /// [`Self::pack`] from affine points, a row a point, no GLV image.
+    /// `Self::pack` from affine points, a row a point, no GLV image.
     fn pack_points(points: &[Affine<Self>]) -> Option<(Vec<u64>, usize, usize)>;
 
     /// The batched subgroup check of `points` on the IFMA fill, or `None` where that fill

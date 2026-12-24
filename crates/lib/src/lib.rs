@@ -6,11 +6,11 @@
 //!
 //! | feature | adds |
 //! | --- | --- |
-//! | `metal` | [`metal`], Apple GPUs |
-//! | `cuda` | [`cuda`], NVIDIA GPUs through the driver API, no toolkit at build time |
-//! | `wgpu` | [`wgpu`], WebGPU on Metal, Vulkan, DX12 or a browser |
-//! | `ceremony` | [`ceremony`], powers of tau, phase 2 setup and contributions |
-//! | `witness` | [`witness`], circom's native witness binary as a subprocess |
+//! | `metal` | `snarkrs_lib::metal`, Apple GPUs |
+//! | `cuda` | `snarkrs_lib::cuda`, NVIDIA GPUs through the driver API, no toolkit at build time |
+//! | `wgpu` | `snarkrs_lib::wgpu`, WebGPU on Metal, Vulkan, DX12 or a browser |
+//! | `ceremony` | `snarkrs_lib::ceremony`, powers of tau, phase 2 setup and contributions |
+//! | `witness` | `snarkrs_lib::witness`, circom's native witness binary as a subprocess |
 //! | `witness-wasm` | `witness` plus circom's `circuit.wasm` on wasmtime |
 //!
 //! Proving needs an optimised build. In a debug build [`prove`] returns

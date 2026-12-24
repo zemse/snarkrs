@@ -410,7 +410,7 @@ const G4: [(bool, [u64; 4]); 4] = [
 ];
 
 /// `k = k0 + k1 LAMBDA + k2 MU + k3 LAMBDA MU (mod r)` with every part below 2^66, the
-/// four-dimensional GLV-GLS split of G2. Babai rounding against [`BASIS4`] as in
+/// four-dimensional GLV-GLS split of G2. Babai rounding against `BASIS4` as in
 /// [`decompose`]; each quotient is off by at most 0.625, which bounds the parts by
 /// `0.625 * 4 * 2^63.2 < 2^65`, so they are exact computed modulo 2^128.
 pub fn decompose4(k: &Fr) -> [i128; 4] {

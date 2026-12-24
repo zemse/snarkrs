@@ -503,7 +503,7 @@ impl CpuNtt {
 
     /// `a[p] *= shift^bitrev(p) / n` for a vector in bit-reversed coefficient order: the
     /// coset shift *and* the iNTT's deferred scale in two multiplies per element. The
-    /// power ladder cannot run in bit-reversed order, so the [`CosetTable`] factors are
+    /// power ladder cannot run in bit-reversed order, so the `CosetTable` factors are
     /// built in natural order, permuted once, and cached; `shift` is fixed per circuit.
     pub fn coset_scale_bitrev(&self, domain: &Domain, a: &mut [Fr], shift: Fr) {
         check_domain(domain, a.len());

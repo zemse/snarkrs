@@ -15,9 +15,9 @@
 //!   reduction, all on the device; the host adds a few hundred window partials and runs
 //!   Horner. Scalars 0 and 1 never reach a bucket; repeated witness values are summed first;
 //!   every MSM over one witness plan shares its counting sort and its launches.
-//! - [`ceremony`]: the two ceremony seams, `BlsMsmBackend` on the same Pippenger and
+//! - `ceremony`: the two ceremony seams, `BlsMsmBackend` on the same Pippenger and
 //!   `BlsGroupFft` on `kernels/bls12_381/fft.cu`, the group inverse FFT of `ptau prepare`.
-//! - [`backend`]: `Backend` / `PreparedCircuit<Bls12_381>`. B in G2 is split: the CPU
+//! - `backend`: `Backend` / `PreparedCircuit<Bls12_381>`. B in G2 is split: the CPU
 //!   (`snarkrs_msm::bls12_381`'s GLV Pippenger) takes the bases below a share the proofs
 //!   steer, the GPU the rest beside everything else.
 //!

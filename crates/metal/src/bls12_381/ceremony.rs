@@ -10,15 +10,15 @@
 //!
 //! The library is its own (the emitted field, G1 and G2, these kernels and the seal), not
 //! the prover's: a ceremony command needs none of the MSM, and the prover none of this.
-//! Work goes out in command buffers of about [`BUDGET`] G1 product-equivalents, each
+//! Work goes out in command buffers of about `BUDGET` G1 product-equivalents, each
 //! sealed, so macOS can preempt between them; an attempt is re-runnable whole, since it
-//! starts from inputs no kernel writes ([`crate::cb::with_retry`]). A piece of more products
-//! than that is cut in time ([`cuts`]): every thread of it in each buffer, for a run of
+//! starts from inputs no kernel writes (`crate::cb::with_retry`). A piece of more products
+//! than that is cut in time (`cuts`): every thread of it in each buffer, for a run of
 //! the product's windows. The inverse FFT ping-pongs between two buffers, a pass an
 //! attempt, so a killed pass is re-run from its input; a pass's products are cut in time
 //! the same way, a piece of its butterflies at a time.
 //!
-//! A key scale's points and a batch's slot sums go to both sides at once ([`Sides`]), as
+//! A key scale's points and a batch's slot sums go to both sides at once (`Sides`), as
 //! the secret key scale's do: the CPU's ladders take runs from the front and the device
 //! pieces from the back until they meet, each side's part of what is left following the
 //! two rates of the call so far, so a pool the machine has taken away leaves its terms to

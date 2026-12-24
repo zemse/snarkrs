@@ -1,7 +1,7 @@
 //! The key scale for a contribution's secret scalars: `P_i *= first * inc^i` with `first`
 //! and `inc` the toxic waste, over the kernels of `shaders/ceremony_secret.metal`.
 //!
-//! [`CeremonyKernels::apply_key`]'s kernel follows its scalar: it skips zero digits,
+//! `CeremonyKernels::apply_key`'s kernel follows its scalar: it skips zero digits,
 //! indexes its table by the digit and adds with formulas that branch on the identity and
 //! on equal inputs, which is why `cbe46892` took a contribution's key off the device.
 //! This one is the CPU's constant-time ladder (`snarkrs_msm::glv::secret`) a thread: the
@@ -16,10 +16,10 @@
 //! public commands never pay for it. Submissions are cut and sealed as the BLS12-381
 //! engine's are, so a killed command buffer is re-run whole.
 //!
-//! A call's points go to both sides at once ([`Share`]): the CPU's ladders take batches
+//! A call's points go to both sides at once (`Share`): the CPU's ladders take batches
 //! from the front and the device pieces from the back until they meet, each side's part
-//! of what is left following the two rates of the call so far ([`Queue`]), so neither
-//! waits on the other whatever else the machine is doing. [`WORKERS`] threads that are
+//! of what is left following the two rates of the call so far (`Queue`), so neither
+//! waits on the other whatever else the machine is doing. `WORKERS` threads that are
 //! not the pool's keep a piece each on the device: one packs, submits, waits and reads its
 //! piece back on itself, since the pool's threads are in the CPU's ladders and look at a
 //! job queued from outside last. They join the queue once the library is compiled, so the
@@ -29,7 +29,7 @@
 //!
 //! What a piece sends is a function of its point count and the group, and which points
 //! are whose a function of the count and of the two sides' clocks, or of the count alone
-//! under [`Share::Fixed`]: [`SecretDispatch`]. No scalar enters either, and both sides'
+//! under `Share::Fixed`: [`SecretDispatch`]. No scalar enters either, and both sides'
 //! ladders take the same time whatever the scalar, so the clocks carry none.
 
 use std::sync::atomic::{AtomicU64, Ordering};

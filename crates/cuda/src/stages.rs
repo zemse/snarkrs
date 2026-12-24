@@ -1691,7 +1691,7 @@ pub(crate) type WitnessClaim<'a> = (&'a CudaSlice<u32>, &'a [u32], Option<&'a [u
 ///
 /// The work that produced these buffers was synchronized before `compute_h` returned, so a
 /// consumer on any stream may read them with no further ordering. A handle from
-/// [`CudaStages::queue_h`] is ready only in its stream's order.
+/// `CudaStages::queue_h` is ready only in its stream's order.
 pub struct HHandle {
     scratch: Option<Scratch>,
     pool: Pool,

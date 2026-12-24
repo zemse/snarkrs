@@ -12,7 +12,7 @@
 //! multiplication by an eigenvalue of `x^2 + x + 1` mod r, and G1 and G2 are the two
 //! eigenspaces: `phi` is `[lambda]` on G1 and `[lambda^2]` on G2. So the kernel applies
 //! one endomorphism and the host selects the lattice per group, through the `GLVConfig`
-//! type parameter below. [`tests::beta_is_one_cube_root_and_the_eigenvalues_are_two`]
+//! type parameter below. `tests::beta_is_one_cube_root_and_the_eigenvalues_are_two`
 //! asserts that split rather than assuming it, because swapping the two lattices is a
 //! change nothing else in either backend would notice.
 

@@ -1,6 +1,6 @@
 //! The `cdylib` that `wasm-pack` links. It contains no logic and it is not supposed to.
 //!
-//! The browser prover is [`snarkrs_wgpu::wasm`]. This crate exists only because a crate cannot be
+//! The browser prover is `snarkrs_wgpu::wasm`. This crate exists only because a crate cannot be
 //! both the `rlib` that `cargo test --workspace --release` builds twice and the `cdylib` that
 //! `wasm-pack` needs: this crate's `Cargo.toml` records the build failure that made it
 //! necessary.

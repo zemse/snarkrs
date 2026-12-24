@@ -307,7 +307,7 @@ fn flag_and_first<C: GnarkCurve>(b: &[u8]) -> Result<(u8, [u8; 48]), String> {
 
 /// One encoder G1 point on `C`, compressed or not, checked on the curve and, on a curve
 /// with a G1 cofactor, in the prime-order subgroup. BN254 G1 has cofactor 1, so on the
-/// curve is in the subgroup. `b` must be exactly the length [`encoded_len`] gives.
+/// curve is in the subgroup. `b` must be exactly the length `encoded_len` gives.
 pub fn encoded_g1<C: GnarkCurve>(b: &[u8]) -> Result<C::G1Affine, String> {
     let n = C::FP_BYTES;
     let (flag, x_bytes) = flag_and_first::<C>(b)?;

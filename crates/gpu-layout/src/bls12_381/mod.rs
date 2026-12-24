@@ -31,6 +31,8 @@
 //! XYZZ accumulators (`x = X/ZZ`, `y = Y/ZZZ`, identity `ZZ == 0`) are part of the wire
 //! format too, because bucket arrays and window sums cross the boundary on readback:
 //! 192 bytes on G1, 384 on G2. A zeroed buffer is the identity.
+//!
+//! [`emit`]: crate::bls12_381::emit
 
 use core::mem::{align_of, size_of};
 

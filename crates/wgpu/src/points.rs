@@ -203,7 +203,7 @@ pub fn stage_us(curve: wgsl::Curve, m: usize, c: u32) -> f64 {
 /// at 8 and 44.8 at 4, Chrome 157 on an M2 Max.
 const ONES_SCAN: u32 = 8;
 
-/// Workgroups in `msm_ones_*`: [`ONES_SCAN`] scalars a thread until the pass has
+/// Workgroups in `msm_ones_*`: `ONES_SCAN` scalars a thread until the pass has
 /// [`wgsl::Curve::fill`] threads, and then as many as the range leaves each.
 ///
 /// The pass is latency bound like the other four, and its chain is the ones a thread

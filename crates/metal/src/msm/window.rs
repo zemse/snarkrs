@@ -13,7 +13,7 @@ const MAX_WINDOW: u32 = 16;
 /// the buffer inherits it.
 ///
 /// [`Work::Constant`]: no scalar is classified or skipped. Every one of the `n` scalars emits
-/// one entry per window, a zero digit into one of [`DUMMY_ROWS`] rows behind the real buckets
+/// one entry per window, a zero digit into one of `DUMMY_ROWS` rows behind the real buckets
 /// that nothing reads, and the window is priced for `n` scalars over the full 255 bits. The
 /// window width, every buffer, every dispatch and the number of mixed additions then follow
 /// the key (`n`, and which bases are at infinity) and not the witness.
@@ -305,7 +305,7 @@ pub(super) fn scatter_split_rows() -> usize {
 ///   is 8300x the cost of a bucket fill because it happens in one lane with the rest of
 ///   the device idle, which is exactly why it dominates when the top window degenerates.
 ///
-/// `ROW_US` was refitted after [`reduce_groups_for`] landed, because most of what it
+/// `ROW_US` was refitted after `reduce_groups_for` landed, because most of what it
 /// priced was the old one-threadgroup-per-window reduce sitting idle: 2.06 ms over
 /// 81,920 rows is 0.025 us, down from 0.058. That refit is what moves H from c=8 to
 /// c=13 at 2^16, which does 37% fewer bucket fills and measured 6.16 ms against 7.36.
@@ -321,7 +321,7 @@ pub fn window_size(m: usize) -> u32 {
 
 /// [`window_size`] with the recoding laid out over `recode_bits` instead of the full
 /// 255. A plan whose scalars are provably short
-/// (see [`ScalarBuf::bits_in`](super::ScalarBuf::bits_in)) prices its windows over the
+/// (see `ScalarBuf::bits_in`) prices its windows over the
 /// bits it will actually dispatch, so the `windows * m` term stops charging for digit
 /// rows that hold nothing: at sha256_128 the four witness plans use 8 of the 51 windows
 /// a full-width layout would emit at c = 5.

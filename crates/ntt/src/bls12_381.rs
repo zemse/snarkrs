@@ -16,6 +16,8 @@
 //!
 //! On x86_64 with AVX-512 IFMA, domains of 64 elements and more run `ifma`'s kernels
 //! instead, which leave the same values to the bit.
+//!
+//! [`CosetNtt::coset_to_coefficients`]: crate::bls12_381::CosetNtt::coset_to_coefficients
 
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::raw::{fr_slice_as_raw_mut, RawFr};

@@ -1,6 +1,7 @@
 //! `snarkrs` - a drop-in for the snarkjs 0.7.6 command line, Groth16 on BN254 and
 //! BLS12-381.
 //!
+//! ```text
 //!   snarkrs powersoftau new bn128 <power> [powersoftau_0000.ptau]         (ptn)
 //!   snarkrs powersoftau contribute <in.ptau> <out.ptau> [-e=TEXT] [-n=NAME] (ptc)
 //!   snarkrs powersoftau beacon <in.ptau> <out.ptau> <hashHex> <iterExp>    (ptb)
@@ -44,6 +45,7 @@
 //!                  [--threads N]
 //!   snarkrs trace  --zkey c.zkey --witness c.wtns [--backend cpu|wgpu|...] [--out t.txt]
 //!   snarkrs fft-bench --power N [--variants NAME,...] [--block-size N,...]  (cuda only)
+//! ```
 //!
 //! The snarkjs commands take snarkjs' words, aliases, positionals, defaults and options;
 //! `cli.rs` turns that line into one clap parses, and has the table. Our own options sit on
@@ -96,6 +98,9 @@
 //! **byte-identical** files, which is what carries the snarkjs equivalence the CPU path
 //! already has.
 
+// clap prints these doc comments as the help text, where `<MiB>` and `<POWER>` are
+// placeholders rather than HTML.
+#[allow(rustdoc::invalid_html_tags)]
 mod commands;
 
 use std::path::PathBuf;

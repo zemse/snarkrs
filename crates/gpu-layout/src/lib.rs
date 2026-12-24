@@ -94,7 +94,7 @@ pub const FR_MODULUS: [u32; LIMBS] = [
 
 /// `-r^{-1} mod 2^32`, the CIOS per-limb reduction multiplier for `Fr`.
 ///
-/// Checked against `ark-ff` in [`tests::montgomery_constants_match_ark`] rather than
+/// Checked against `ark-ff` in `tests::montgomery_constants_match_ark` rather than
 /// trusted: a wrong `N0` produces a multiply that is wrong for almost every input, which
 /// this crate's GPU-vs-host test would catch, but a wrong `N0` that is *right* for the
 /// handful of small vectors a human tries by hand is exactly how this bug ships.

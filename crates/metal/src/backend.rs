@@ -30,14 +30,14 @@
 //! on the rayon pool at the same time as the GPU runs the other four, because the pool
 //! is otherwise idle for the whole proof and G2 is the MSM this GPU is worst at. The
 //! GPU still runs every other stage, so the proof's time is still the GPU's. See
-//! [`g2_on_cpu`]. Where the pool is then what the proof waits on, the GPU takes the end
-//! of stage 6 back, see [`G2Tail`].
+//! `g2_on_cpu`. Where the pool is then what the proof waits on, the GPU takes the end
+//! of stage 6 back, see `G2Tail`.
 //!
 //! A witness that repeats values changes the split, at 2^17 and up and never under
 //! constant work: the pool runs stage 6 grouped by witness value, each value's bases
 //! summed and one MSM over the distinct values, and where that leaves it time it takes
 //! stages 5 and 7, A and B in G1, the same way and the GPU keeps the transforms, L and
-//! H. See [`worth_grouping`] and [`pool_pays`].
+//! H. See `worth_grouping` and `pool_pays`.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -231,7 +231,7 @@ impl Backend for MetalBackend {
 /// # Concurrency
 ///
 /// Nothing here is mutated by a proof but the share of stage 6 the next one gives the
-/// GPU ([`G2Tail`]), which is an atomic. Per-proof scratch is **pooled behind a mutex**,
+/// GPU (`G2Tail`), which is an atomic. Per-proof scratch is **pooled behind a mutex**,
 /// in two separate pools that each kernel module owns: `crate::stages`' pool hands out
 /// the witness, A, B, C and H, and takes them back
 /// when the [`HHandle`] inside the [`HPoly`] is dropped; `crate::msm`'s pool hands out
@@ -1300,9 +1300,9 @@ impl PreparedCircuit for MetalCircuit {
     /// thread while the compute_h command buffers run, and the device interleaves the
     /// two. The H MSM then goes out as its own batch once `compute_h` has returned.
     ///
-    /// When the GPU has a share of stage 6 (see [`G2Tail`]) the H MSM goes out behind
+    /// When the GPU has a share of stage 6 (see `G2Tail`) the H MSM goes out behind
     /// the transforms instead, on their queue and before they are waited on, as
-    /// [`Self::msms_behind_h`]'s batch does. The pool holds every core by then, and
+    /// `Self::msms_behind_h`'s batch does. The pool holds every core by then, and
     /// what the host does between stage 4 and the batch waited for one: on js_8x8_d32
     /// the witness batch ended at 20.9 ms, H's started at 28.5, and the GPU was idle
     /// between them. Without a share the first order stands. Behind the transforms the
@@ -1313,8 +1313,8 @@ impl PreparedCircuit for MetalCircuit {
     /// Splitting the five-job batch is not free, and worse, its price is not fixed: the
     /// witness jobs lose their seat in the concurrent encoder beside H's accumulation,
     /// a second submission is paid, and the device arbitrates the two queues however it
-    /// likes. See [`overlap_pays`] for the measured consequences and for why the split
-    /// only happens at [`OVERLAP_MIN_DOMAIN`] and above. Below it the GPU runs the trait's
+    /// likes. See `overlap_pays` for the measured consequences and for why the split
+    /// only happens at `OVERLAP_MIN_DOMAIN` and above. Below it the GPU runs the trait's
     /// own sequence, one five-job batch after `compute_h`, and only the host moves: the
     /// witness upload and stage 6 on the CPU pool start before `compute_h` instead of
     /// after it, since neither reads `h`. The CPU backend keeps the sequential default
