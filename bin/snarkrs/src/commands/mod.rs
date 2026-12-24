@@ -10,10 +10,10 @@ pub(crate) mod trace;
 pub(crate) mod wtns;
 pub(crate) mod zkey;
 
+use crate::{log, CeremonyKind};
 use anyhow::Result;
 use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
 use snarkrs_ceremony::{contribute as zkey_mpc, phase1, spill::Spill};
-use snarkrs_cli::{log, CeremonyKind};
 use snarkrs_field::CurveId;
 use snarkrs_formats::FormatError;
 

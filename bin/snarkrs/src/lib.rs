@@ -1,12 +1,18 @@
-//! Everything `snarkrs` does besides dispatching commands, and the snarkjs command line itself.
+//! Everything `snarkrs` does, and the snarkjs command line itself: [`run`] is the whole
+//! binary, for a host that embeds it.
 //!
 //! Split out of `main.rs` so the JSON encoding and the benchmark can be tested directly
 //! instead of only through the process boundary.
 
+mod app;
 pub mod artifacts;
 pub mod auto;
 pub mod bench;
 pub mod cli;
+// clap prints these doc comments as the help text, where `<MiB>` and `<POWER>` are
+// placeholders rather than HTML.
+#[allow(rustdoc::invalid_html_tags)]
+mod commands;
 pub mod curve;
 pub mod fallback;
 #[cfg(feature = "cuda")]
@@ -14,6 +20,8 @@ pub mod fftbench;
 pub mod json;
 pub mod log;
 pub mod publish;
+
+pub use app::{run, run_embedded};
 
 use anyhow::Result;
 use snarkrs_ceremony::{BlsCeremony, CpuGroupFft, CpuKeyScale};

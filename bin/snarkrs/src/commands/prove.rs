@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
+use crate::curve::CliCurve;
+use crate::{log, publish, BackendKind, Key, ProveBackend};
 use anyhow::{Context, Result};
-use snarkrs_cli::curve::CliCurve;
-use snarkrs_cli::{log, publish, BackendKind, Key, ProveBackend};
 use snarkrs_formats::{wtns::Witness, VerifyingKey};
 use snarkrs_groth16::{
     prove::{prove, prove_unchecked},
@@ -76,25 +76,25 @@ pub(crate) fn run_prove<C: CliCurve>(
         subgroup_check,
     } = *opts;
     if let Some(n) = threads {
-        snarkrs_cli::set_threads(n)?;
+        crate::set_threads(n)?;
     }
     // Before the key is read: a backend this binary cannot run, or one that cannot keep
     // --constant-work's promise, is refused without the load.
     let backend_of = |kind| C::backend(kind, constant_work);
     // A backend that loads the key in one pass (Metal on BN254) is the explicit one.
-    let one_pass = snarkrs_cli::one_pass_of::<C>(backend.kind(), constant_work, subgroup_check)?;
+    let one_pass = crate::one_pass_of::<C>(backend.kind(), constant_work, subgroup_check)?;
     // `auto` needs the key and the witness to choose, so it is built below, at prepare.
     let explicit = match one_pass {
         Some(_) => None,
         None => backend.kind().map(backend_of).transpose()?,
     };
     let context = || format!("loading {}", zkey.display());
-    let load = || snarkrs_cli::read_key::<C>(zkey, subgroup_check, &context);
+    let load = || crate::read_key::<C>(zkey, subgroup_check, &context);
     // A key the one-pass device has no room for goes to the CPU, as a key refused for memory
     // at prepare does below.
     let load_key = || {
         let one_pass = one_pass.as_deref();
-        snarkrs_cli::load_key(
+        crate::load_key(
             zkey,
             one_pass,
             subgroup_check,
@@ -189,15 +189,15 @@ pub(crate) fn run_prove<C: CliCurve>(
                         &pk,
                         w,
                         constant_work,
-                        snarkrs_cli::auto::Residency::OneShot,
-                        snarkrs_cli::auto::pool_threads(threads),
+                        crate::auto::Residency::OneShot,
+                        crate::auto::pool_threads(threads),
                     )?
                     .1
                 }
             };
             match prover.prepare(*pk) {
                 Err(e @ ProveError::DeviceMemory { .. }) if fallback => {
-                    let cause = snarkrs_cli::fallback::Cause::DeviceMemory(e.to_string());
+                    let cause = crate::fallback::Cause::DeviceMemory(e.to_string());
                     eprintln!(
                         "warning: the {} proof {cause}; proving on the cpu",
                         prover.name()
@@ -224,7 +224,7 @@ pub(crate) fn run_prove<C: CliCurve>(
     let fell_back = std::cell::Cell::new(false);
     let proof = if self_verify {
         let attempt = if fallback {
-            snarkrs_cli::fallback::prove_with_fallback(
+            crate::fallback::prove_with_fallback(
                 circuit.as_ref(),
                 w,
                 &mut rng,
@@ -235,7 +235,7 @@ pub(crate) fn run_prove<C: CliCurve>(
                     Ok(backend_of(BackendKind::Cpu)?.prepare(load()?)?)
                 },
                 &mut |step| {
-                    use snarkrs_cli::fallback::Fallback::*;
+                    use crate::fallback::Fallback::*;
                     if matches!(step, Cpu { .. } | Refused { .. }) {
                         fell_back.set(true);
                     }

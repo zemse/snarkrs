@@ -2,14 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::curve::CliCeremony;
+use crate::{cli, log, publish};
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Subcommand};
 use snarkrs_ceremony::{
     bellman, contribute as zkey_mpc, phase1, setup, solidity, vkey, CeremonyCurve, CeremonyError,
     ContributionKind, KeySource,
 };
-use snarkrs_cli::curve::CliCeremony;
-use snarkrs_cli::{cli, log, publish};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::{calldata, export_json, probe, Blinding};
@@ -18,7 +18,7 @@ use super::{
     curve_or_bn254, entropy_or_prompt, CeremonyBackend, ContributeBackend, Contributor, Entropy,
     VerifyStrict,
 };
-use crate::Cli;
+use crate::app::Cli;
 
 #[derive(Subcommand)]
 pub(crate) enum ZkeyCmd {

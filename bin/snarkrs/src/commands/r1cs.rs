@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::{cli, log, publish};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use snarkrs_ceremony::{r1cs::R1cs, r1cs_export, sym::Syms, CeremonyCurve};
-use snarkrs_cli::{cli, log, publish};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::probe;

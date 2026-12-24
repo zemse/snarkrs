@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
+use crate::curve::CliCurve;
+use crate::{publish, BackendKind, Key};
 use anyhow::{Context, Result};
-use snarkrs_cli::curve::CliCurve;
-use snarkrs_cli::{publish, BackendKind, Key};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::{probe, wtns::Witness};
@@ -40,13 +40,12 @@ fn run_trace<C: CliCurve>(
 ) -> Result<()> {
     // The circuit `groth16 prove` would build, so through the one-pass load where the
     // backend has one.
-    let one_pass = snarkrs_cli::one_pass_of::<C>(Some(backend), false, false)?;
+    let one_pass = crate::one_pass_of::<C>(Some(backend), false, false)?;
     let context = || format!("loading {}", zkey.display());
-    let circuit =
-        match snarkrs_cli::load_key(zkey, one_pass.as_deref(), false, false, false, &context)? {
-            Key::Prepared(circuit) => circuit,
-            Key::Loaded(pk) => C::backend(backend, false)?.prepare(*pk)?,
-        };
+    let circuit = match crate::load_key(zkey, one_pass.as_deref(), false, false, false, &context)? {
+        Key::Prepared(circuit) => circuit,
+        Key::Loaded(pk) => C::backend(backend, false)?.prepare(*pk)?,
+    };
     let w = Witness::<C>::load(witness)
         .with_context(|| format!("loading {}", witness.display()))?
         .0;

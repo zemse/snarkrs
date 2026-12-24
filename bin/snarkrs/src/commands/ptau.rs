@@ -2,14 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::curve::CliCeremony;
+use crate::{cli, log, publish, CeremonyKind};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use snarkrs_ceremony::{
     challenge, phase1, prepare, ptau as ptau_file, ptau_export, spill::Spill, CeremonyCurve,
     CeremonyError, KeySource,
 };
-use snarkrs_cli::curve::CliCeremony;
-use snarkrs_cli::{cli, log, publish, CeremonyKind};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::probe;

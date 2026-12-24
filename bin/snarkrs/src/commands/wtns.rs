@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::curve::CliCurve;
+use crate::{cli, log, publish};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use snarkrs_ceremony::wtns_check;
-use snarkrs_cli::curve::CliCurve;
-use snarkrs_cli::{cli, log, publish};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::{export_json, probe};

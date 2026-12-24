@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::curve::{CliCeremony, CliCurve};
+use crate::{json, log, ProveBackend};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use snarkrs_ceremony::{setup, spill::Spill, CeremonyError};
-use snarkrs_cli::curve::{CliCeremony, CliCurve};
-use snarkrs_cli::{json, log, ProveBackend};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::{probe, Strictness, VerifyingKey};
