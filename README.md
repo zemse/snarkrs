@@ -96,7 +96,16 @@ bench/scripts/run-benchmark.sh --reps 10 --curve both
 
 ## install
 
+Prebuilt binary, with Metal on macOS and CUDA on Linux and Windows:
+
 ```sh
+cargo binstall snarkrs
+```
+
+Or build from source:
+
+```sh
+git clone https://github.com/zemse/snarkrs && cd snarkrs
 cargo install --path bin/snarkrs                     # CPU and WebGPU
 cargo install --path bin/snarkrs --features metal    # + Apple Metal
 cargo install --path bin/snarkrs --features cuda     # + NVIDIA CUDA
