@@ -203,6 +203,7 @@ impl MetalBackend {
 /// Why [`MetalBackend::load`] failed: the file is not a key it accepts, or the device
 /// could not take it.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LoadError {
     #[error(transparent)]
     Key(#[from] FormatError),

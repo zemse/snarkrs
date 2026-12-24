@@ -44,6 +44,7 @@ use snarkrs_field::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Everything needed to prove, as parsed from a `.zkey` on curve `C` (BN254 unless named).
+#[derive(Clone)]
 pub struct ProvingKey<C: Curve = Bn254> {
     pub n_vars: usize,
     pub n_public: usize,
@@ -151,6 +152,7 @@ impl Matrix {
 /// built by hand is still reachable.
 ///
 /// `F` is the scalar field.
+#[derive(Clone)]
 pub struct Coefficients<F> {
     /// `row_ptr[m][c]..row_ptr[m][c+1]` indexes into `signal`/`value_id`, for matrix `m`,
     /// indexed by [`Matrix::index`]. Transposing them is silent and produces a proof
@@ -161,6 +163,16 @@ pub struct Coefficients<F> {
     pub value_id: [Vec<u32>; 2],
     /// The distinct values of both matrices.
     pub values: Vec<F>,
+}
+
+/// The matrix sizes, not the entries.
+impl<F> core::fmt::Debug for Coefficients<F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Coefficients")
+            .field("nonzeros", &self.signal.each_ref().map(Vec::len))
+            .field("values", &self.values.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<F: PrimeField> Coefficients<F> {
@@ -364,6 +376,7 @@ impl<C: Curve> KeySink<C> for Keep {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyingKey<C: Curve> {
     pub alpha_g1: C::G1Affine,
     pub beta_g2: C::G2Affine,
@@ -503,6 +516,25 @@ const SUBGROUP: LoadOptions = LoadOptions {
     points: PointCheck::Subgroup,
     blinding: Blinding::Require,
 };
+
+/// The dimensions, the query lengths and the verifying key, not the queries' points.
+impl<C: Curve> core::fmt::Debug for ProvingKey<C> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProvingKey")
+            .field("n_vars", &self.n_vars)
+            .field("n_public", &self.n_public)
+            .field("domain_size", &self.domain_size)
+            .field("a_query", &self.a_query.len())
+            .field("b_g1_query", &self.b_g1_query.len())
+            .field("b_g2_query", &self.b_g2_query.len())
+            .field("l_query", &self.l_query.len())
+            .field("h_query", &self.h_query.len())
+            .field("h_basis", &self.h_basis)
+            .field("coeffs", &self.coeffs)
+            .field("vk", &self.vk)
+            .finish_non_exhaustive()
+    }
+}
 
 impl<C: Curve> ProvingKey<C> {
     /// Parse a `.zkey` by mmap and validate it. Must not copy the point sections more than

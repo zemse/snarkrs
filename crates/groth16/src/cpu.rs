@@ -29,6 +29,7 @@ use std::marker::PhantomData;
 /// No pool size of its own: the NTT and MSM crates both size their task counts against
 /// the global rayon pool, so a knob here would describe a pool nobody uses. Set
 /// `RAYON_NUM_THREADS` or build a `ThreadPoolBuilder` instead.
+#[derive(Clone, Copy, Debug)]
 pub struct CpuBackend<C: CpuCurve = Bn254> {
     work: Work,
     shifted: bool,

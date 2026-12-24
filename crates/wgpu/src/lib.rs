@@ -122,3 +122,6 @@ pub use readback::{CUTS, CUT_NEXT, REFUSE_NEXT};
 pub use readback::{DISPATCHES, WORKGROUPS};
 pub use selftest::Check;
 pub use stages::{HStages, WgpuHandle};
+/// The `wgpu` whose device, queue and adapter [`WgpuBackend`] hands out, for a caller that
+/// records its own work on them.
+pub use wgpu;

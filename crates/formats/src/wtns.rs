@@ -82,6 +82,7 @@ pub fn wtns_bytes<F: PrimeField>(w: &[F]) -> Vec<u8> {
 /// The full witness vector `w = (1, public..., private...)` on curve `C`, length `n_vars`.
 /// The values are zeroed when it drops, on every path, so no
 /// holder has to remember to; it reads as a slice through `Deref`.
+#[derive(Debug)]
 pub struct Witness<C: Curve>(pub Wiped<C::ScalarField>);
 
 impl<C: Curve> core::ops::Deref for Witness<C> {

@@ -15,6 +15,7 @@ use snarkrs_field::*;
 use snarkrs_formats::{HBasis, Matrix, ProvingKey};
 
 /// The plain arkworks backend on curve `C`.
+#[derive(Clone, Copy, Debug)]
 pub struct ArkCpuBackend<C>(core::marker::PhantomData<C>);
 
 impl<C> ArkCpuBackend<C> {

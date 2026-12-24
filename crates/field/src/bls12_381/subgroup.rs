@@ -46,9 +46,11 @@ pub const SECURITY_BITS: usize = 64;
 
 /// Why a batch was refused: the first point that is not on the curve, or the first that is
 /// on it but outside the prime-order subgroup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SubgroupError {
+    #[error("point {0} is not on the curve")]
     NotOnCurve(usize),
+    #[error("point {0} is not in the prime-order subgroup")]
     NotInSubgroup(usize),
 }
 

@@ -66,6 +66,9 @@ pub use backend::{CudaBackend, CudaCircuit, PrepareCost, MSM_CHUNK};
 pub use ceremony::{CudaGroupFft, CudaMsmBackend};
 #[cfg(feature = "cuda")]
 pub use context::{Cuda, CudaError};
+/// The driver bindings [`CudaError::Driver`] and [`Cuda`]'s handles come from.
+#[cfg(feature = "cuda")]
+pub use cudarc;
 /// The per-thread fault injector behind the group FFT's readbacks, for a test in another
 /// crate that corrupts a chosen one. Only with the `fault-inject` feature, which no
 /// shipping build carries.

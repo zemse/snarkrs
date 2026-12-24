@@ -79,8 +79,16 @@ pub fn wipe<T: Copy>(v: &mut Vec<T>) {
 
 /// A `Vec` that [`wipe`]s itself when it drops, and wipes the buffer it outgrows rather than
 /// handing it back as it is: `push`, `extend_from_slice`, `extend` and `resize` here grow by
-/// hand. The rest is the `Vec`'s, through `Deref`.
+/// hand. The rest is the `Vec`'s, through `Deref`. `Debug` prints the length, not the values.
 pub struct Wiped<T: Copy>(Vec<T>);
+
+impl<T: Copy> core::fmt::Debug for Wiped<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Wiped")
+            .field("len", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
 
 impl<T: Copy> Wiped<T> {
     pub const fn new() -> Self {

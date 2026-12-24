@@ -244,6 +244,7 @@ impl OnePassLoad for snarkrs_metal::MetalBackend {
             Ok(circuit) => Ok(Box::new(circuit)),
             Err(snarkrs_metal::LoadError::Key(e)) => Err(e.into()),
             Err(snarkrs_metal::LoadError::Prove(e)) => Err(e.into()),
+            Err(e) => Err(e.into()),
         }
     }
 }

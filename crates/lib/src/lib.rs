@@ -53,9 +53,10 @@
 //! The key, witness, proof and backend types take the curve as a parameter, and
 //! `ProvingKey`, `Proof` and `CpuBackend` default it to BN254. On BLS12-381 name it:
 //! `ProvingKey<Bls12_381>` proves on its own tuned CPU backend (`CpuBackend<Bls12_381>`), with
-//! `metal` on macOS on its own Metal backend (`bls12_381::MetalBackend`) and with `cuda` on its
-//! own CUDA backend (`bls12_381::CudaBackend`). [`formats::probe`] reads which curve a file
-//! is on, as snarkjs does, so a caller that takes either can dispatch on it:
+//! `metal` on macOS on its own Metal backend (`bls12_381::MetalBackend`), with `cuda` on its
+//! own CUDA backend (`bls12_381::CudaBackend`) and with `wgpu` on its own WebGPU backend
+//! (`bls12_381::WgpuProver`). [`formats::probe`] reads which curve a file is on, as snarkjs
+//! does, so a caller that takes either can dispatch on it:
 //!
 //! ```no_run
 //! use snarkrs_lib::bls12_381::Bls12_381;
@@ -101,14 +102,17 @@ pub use snarkrs_witness as witness;
 /// The RNG `prove` draws its blinders from. [`rand::thread_rng`] is seeded by the OS.
 pub use ark_std::rand;
 
-pub use json::{read_proof, read_public, write_proof, write_public};
+pub use json::{read_proof, read_public, write_proof, write_public, FileError};
 pub use snarkrs_field::{Bn254, Curve, CurveId, Fr};
-pub use snarkrs_formats::{wtns::Witness, FormatError, ProvingKey, VerifyingKey};
+pub use snarkrs_formats::{
+    wtns::Witness, Blinding, FormatError, LoadOptions, PointCheck, ProvingKey, Strictness,
+    VerifyingKey,
+};
 pub use snarkrs_groth16::{
     ark_cpu::ArkCpuBackend,
     cpu::CpuBackend,
-    prove::prove,
-    verify::{verify, VerifyError},
+    prove::{prove, prove_with},
+    verify::{verify, verify_cached, verify_cached_with, verify_with, PreparedKey, VerifyError},
     Backend, Groth16Curve, MsmSplit, PreparedCircuit, Proof, ProveError, StageTimings,
 };
 
@@ -123,4 +127,8 @@ pub mod bls12_381 {
     /// The CUDA backend for BLS12-381: its own kernels, B in G2 split with the CPU.
     #[cfg(feature = "cuda")]
     pub type CudaBackend = snarkrs_cuda::bls12_381::BlsCudaBackend;
+
+    /// The WebGPU backend for BLS12-381: its own shaders, natively or in a browser.
+    #[cfg(feature = "wgpu")]
+    pub type WgpuProver = snarkrs_wgpu::bls12_381::BlsWgpuProver;
 }
