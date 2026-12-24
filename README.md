@@ -21,13 +21,13 @@
 <tr><th align="right">snarkrs metal (ms)</th><th align="right">snarkrs cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs, cold (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">20,135</td><td align="right">37.0</td><td align="right">59.4</td><td align="right"></td><td align="right">1524.8</td></tr>
 <tr><td>BN254</td><td align="right">20,135</td><td align="right">12.2</td><td align="right">30.2</td><td align="right">74.0</td><td align="right">881.1</td></tr>
 <tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">44.5</td><td align="right">105.8</td><td align="right"></td><td align="right">2479.4</td></tr>
 <tr><td>BN254</td><td align="right">28,275</td><td align="right">15.2</td><td align="right">46.7</td><td align="right">121.9</td><td align="right">1268.8</td></tr>
 <tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">24.2</td><td align="right">48.8</td><td align="right"></td><td align="right">1738.8</td></tr>
 <tr><td>BN254</td><td align="right">59,281</td><td align="right">9.7</td><td align="right">25.6</td><td align="right">72.4</td><td align="right">1148.4</td></tr>
-<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">141,276</td><td align="right">83.4</td><td align="right">241.9</td><td align="right"></td><td align="right">7716.9</td></tr>
 <tr><td>BN254</td><td align="right">141,276</td><td align="right">34.2</td><td align="right">123.6</td><td align="right">422.7</td><td align="right">4362.3</td></tr>
 <tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">101.8</td><td align="right">184.0</td><td align="right"></td><td align="right">6428.8</td></tr>
 <tr><td>BN254</td><td align="right">190,945</td><td align="right">28.5</td><td align="right">93.3</td><td align="right">342.4</td><td align="right">3983.4</td></tr>
@@ -71,13 +71,13 @@
 <tr><th align="right">snarkrs cuda (ms)</th><th align="right">snarkrs cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs, cold (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">20,135</td><td align="right">51.2</td><td align="right">177.8</td><td align="right"></td><td align="right">2726.6</td></tr>
 <tr><td>BN254</td><td align="right">20,135</td><td align="right">13.1</td><td align="right">100.5</td><td align="right">139.2</td><td align="right">1773.2</td></tr>
 <tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">57.4</td><td align="right">335.3</td><td align="right"></td><td align="right">4353.1</td></tr>
 <tr><td>BN254</td><td align="right">28,275</td><td align="right">18.5</td><td align="right">164.1</td><td align="right">225.1</td><td align="right">2486.0</td></tr>
 <tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">24.1</td><td align="right">155.7</td><td align="right"></td><td align="right">3135.2</td></tr>
 <tr><td>BN254</td><td align="right">59,281</td><td align="right">11.5</td><td align="right">83.2</td><td align="right">129.1</td><td align="right">2322.7</td></tr>
-<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td><td align="right"></td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">141,276</td><td align="right">161.8</td><td align="right">776.3</td><td align="right"></td><td align="right">12836.2</td></tr>
 <tr><td>BN254</td><td align="right">141,276</td><td align="right">56.5</td><td align="right">425.0</td><td align="right">914.9</td><td align="right">8147.6</td></tr>
 <tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">87.8</td><td align="right">655.4</td><td align="right"></td><td align="right">10034.6</td></tr>
 <tr><td>BN254</td><td align="right">190,945</td><td align="right">36.1</td><td align="right">317.1</td><td align="right">507.6</td><td align="right">6802.5</td></tr>
