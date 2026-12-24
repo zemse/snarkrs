@@ -31,26 +31,41 @@ snarkrs-ceremony = { path = "../ceremony" }
 # crate COMPILES anywhere (cudarc's dynamic-loading feature dlopens libcuda/libnvrtc at
 # run time rather than linking them), and only RUNNING needs an NVIDIA GPU. That is what
 # lets the backend be developed and typechecked on the M2 Max.
-cuda = ["dep:cudarc", "dep:snarkrs-gnark", "dep:ark-std", "dep:libc"]
+cuda = [
+    "dep:cudarc",
+    "dep:snarkrs-field",
+    "dep:snarkrs-formats",
+    "dep:snarkrs-groth16",
+    "dep:snarkrs-gpu-layout",
+    "dep:snarkrs-msm",
+    "dep:snarkrs-gnark",
+    "dep:rayon",
+    "dep:ark-ff",
+    "dep:ark-ec",
+    "dep:ark-std",
+    "dep:thiserror",
+    "dep:libc",
+]
 # Compiles the per-thread fault injector into the library and exports it as `inject`, so a
 # test in another crate can corrupt a chosen readback of the group FFT. Its hook sits on
 # the FFT's download path and is nothing without this feature or `cfg(test)`.
 fault-inject = []
 
+# Every dependency is optional: without `cuda` the crate compiles to nothing.
 [dependencies]
-snarkrs-field.workspace = true
-snarkrs-formats.workspace = true
-snarkrs-groth16.workspace = true
-snarkrs-gpu-layout.workspace = true
+snarkrs-field = { workspace = true, optional = true }
+snarkrs-formats = { workspace = true, optional = true }
+snarkrs-groth16 = { workspace = true, optional = true }
+snarkrs-gpu-layout = { workspace = true, optional = true }
 # Direct because `ceremony` implements one of its traits, the same reason snarkrs-metal
 # declares it.
-snarkrs-msm.workspace = true
+snarkrs-msm = { workspace = true, optional = true }
 # Direct because the FFT packs and unpacks its blocks on the pool, as the Metal twin
 # does.
-rayon.workspace = true
-ark-ff.workspace = true
-ark-ec.workspace = true
-thiserror.workspace = true
+rayon = { workspace = true, optional = true }
+ark-ff = { workspace = true, optional = true }
+ark-ec = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 # `GnarkProver` reads a gnark key straight to the device; the dump parser and its checks are
 # snarkrs-gnark's, as the zkey loader is snarkrs-formats'.
 snarkrs-gnark = { workspace = true, optional = true }
