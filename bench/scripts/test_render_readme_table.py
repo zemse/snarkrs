@@ -78,6 +78,17 @@ class ReadmeTables(unittest.TestCase):
         self.assertIn('<td align="right">20.0</td><td align="right">30.0</td>',
                       self.render([self.source, self.bls]))
 
+    def test_rapidsnark_version_is_in_the_header(self):
+        self.assertIn(">rapidsnark (ms)<", self.table)
+        timed = self.source.read_text().replace("| 2.0 |  | - |  |", "| 2.0 |  | 7.0 |  |")
+        versioned = "Commit `abc123`.\nrapidsnark: v0.1.0 (9f2d959d)\n"
+        self.source.write_text(timed.replace("Commit `abc123`.\n", versioned))
+        self.assertIn(">rapidsnark v0.1.0 (ms)<", self.render([self.source, self.bls]))
+        # The BLS12-381 record timed it too, with a build that recorded no version.
+        self.bls.write_text(self.bls.read_text().replace("| 4.0 |  |  |  |", "| 4.0 |  | 30.0 |  |"))
+        with self.assertRaisesRegex(ValueError, "two rapidsnark versions: unrecorded, v0.1.0"):
+            self.render([self.source, self.bls])
+
     def test_both_curves(self):
         warm = self.render([self.source, self.bls])
         self.write_readme(warm)

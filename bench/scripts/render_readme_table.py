@@ -118,6 +118,18 @@ def gpu_backend(records):
     return backends[0]
 
 
+def rapidsnark_label(records):
+    """`rapidsnark v0.1.0`, or no version where the records predate recording it."""
+    versions = {rec["rapidsnark"].split()[0] if rec["rapidsnark"] else ""
+                for rec in records.values()
+                if any(r["rapidsnark"] not in ("", "-") for rows in rec["modes"].values()
+                       for r in rows.values())}
+    if len(versions) > 1:
+        raise ValueError("one table cannot name two rapidsnark versions: "
+                         + ", ".join(sorted(v or "unrecorded" for v in versions)))
+    return " ".join(["rapidsnark", *filter(None, versions)])
+
+
 def readme_table(records, mode):
     """One machine's warm or cold table, from its records keyed by curve.
 
@@ -133,7 +145,8 @@ def readme_table(records, mode):
            '<th rowspan="2" align="right">constraints</th>'
            '<th>GPU</th><th colspan="3">CPU</th></tr>',
            f'<tr><th align="right">snarkrs {backend} (ms)</th>'
-           '<th align="right">snarkrs cpu (ms)</th><th align="right">rapidsnark (ms)</th>'
+           '<th align="right">snarkrs cpu (ms)</th>'
+           f'<th align="right">{rapidsnark_label(records)} (ms)</th>'
            f'<th align="right">{snarkjs}</th></tr>',
            "</thead>", "<tbody>"]
 
