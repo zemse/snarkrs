@@ -1,0 +1,46 @@
+{
+  "name": "snarkrs",
+  "version": "0.3.0",
+  "description": "Drop-in for the snarkjs command line, and warm Groth16 proving from Node: BN254 and BLS12-381 on the CPU, Metal and CUDA",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zemse/snarkrs.git",
+    "directory": "npm/snarkrs"
+  },
+  "homepage": "https://github.com/zemse/snarkrs",
+  "keywords": ["groth16", "zk-snark", "snarkjs", "circom", "gpu", "prover"],
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "snarkrs": "bin/snarkrs.js"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "binding.js",
+    "bin/snarkrs.js",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@snarkrs/darwin-arm64": "0.3.0",
+    "@snarkrs/linux-x64-gnu": "0.3.0",
+    "@snarkrs/linux-arm64-gnu": "0.3.0",
+    "@snarkrs/win32-x64-msvc": "0.3.0"
+  }
+}

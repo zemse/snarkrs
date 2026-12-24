@@ -1,0 +1,3 @@
+# Built by `make npm-native` and copied in by `make npm-pack`.
+*.node
+LICENSE-*

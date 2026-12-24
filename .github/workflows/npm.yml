@@ -1,0 +1,96 @@
+# Builds the Node addon (crates/node) for every target in the Makefile's RELEASE_TARGETS, on
+# the runners release.yml uses, packs `snarkrs` and its four `@snarkrs/<platform>` packages,
+# and uploads the tarballs as one artifact. Every step is a make target, as in release.yml.
+#
+# Runs on a release tag and by hand. It publishes only when run by hand with `publish` ticked,
+# and then the platform packages go first, so `snarkrs` never names a version npm lacks.
+name: npm
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "npm publish the packed tarballs (needs the NPM_TOKEN secret)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: make check-tag TAG=${{ github.ref_name }}
+      - run: make npm-version
+      - id: matrix
+        run: echo "matrix=$(make -s release-matrix)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - if: runner.os == 'Windows'
+        run: choco install make --version 4.4.1 --no-progress -y
+      - run: make npm-native TARGET=${{ matrix.target }} PYTHON=${{ runner.os == 'Windows' && 'python' || 'python3' }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: addon-${{ matrix.target }}
+          path: npm/platforms/*/*.node
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      # Each artifact holds platforms/<name>/snarkrs.<name>.node, the path upload-artifact
+      # keeps below the wildcard's root.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: npm/platforms
+          pattern: addon-*
+          merge-multiple: true
+      - run: test "$(ls npm/platforms/*/*.node | wc -l)" -eq 4
+      - run: make npm-pack
+      - run: for t in target/npm/*.tgz; do tar -tzvf "$t"; done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-packages
+          path: target/npm/*.tgz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: pack
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-packages
+          path: npm-packages
+      - run: |
+          for t in npm-packages/snarkrs-*-*.tgz; do npm publish --access public "$t"; done
+          npm publish --access public npm-packages/snarkrs-[0-9]*.tgz
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

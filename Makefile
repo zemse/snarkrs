@@ -14,6 +14,9 @@
 #   make publish-dry-run            package and verify every crate, upload nothing
 #   make github-release TAG=...     create the GitHub release from target/dist
 #   make publish-crates             publish every crate not yet on crates.io
+#   make npm-native TARGET=...      build the Node addon for one target into its npm package
+#   make npm-pack                   npm pack `snarkrs` and every platform package with an addon
+#   make npm-version                fail unless every npm package is at the workspace version
 #
 # GNU Make 3.81 is what macOS ships, so nothing here needs a newer one.
 
@@ -73,7 +76,7 @@ TARGET_RUSTFLAGS = $(if $(findstring x86_64,$(TARGET)), -C target-feature=+adx$(
 VERSION_CMD := cargo metadata --format-version 1 --no-deps --offline | $(PYTHON) -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "snarkrs"))'
 comma := ,
 
-.PHONY: release bump version release-build release-matrix check-tag publish-dry-run github-release publish-crates lint test deny
+.PHONY: release bump version release-build release-matrix check-tag publish-dry-run github-release publish-crates npm-native npm-pack npm-version lint test deny
 
 # Crates go first and the tag last, so a tag on GitHub always means the crates are out.
 # Safe to run again after a failure: published crates are skipped and the tag is only
@@ -94,6 +97,7 @@ bump:
 	@old=$$($(VERSION_CMD)); \
 	perl -pi -e 's/^version = "\Q'"$$old"'\E"$$/version = "$(VERSION)"/; s/^(snarkrs[\w-]* *= \{ path = "[^"]+", version = )"\Q'"$$old"'\E"/$$1"$(VERSION)"/' Cargo.toml; \
 	$(CARGO) update --workspace --offline; \
+	$(PYTHON) npm/scripts/npm.py version --write; \
 	echo "$$old -> $$($(VERSION_CMD)). Commit, then: git tag v$(VERSION) && git push origin main v$(VERSION)"
 
 version:
@@ -159,6 +163,23 @@ publish-crates:
 		if [ "$$code" = 200 ]; then echo "$$p $$v is already on crates.io"; skip="$$skip --exclude $$p"; fi; \
 	done; \
 	$(CARGO) publish --workspace --locked $$skip
+
+# The npm packages (npm/scripts/npm.py): the addon is the release binary's build, same
+# toolchain, flags and features, as a cdylib that `runCli` runs the command line from.
+NPM_DIST := target/npm
+
+npm-native:
+	@test -n "$(TARGET)" || { echo "usage: make npm-native TARGET=<triple>"; exit 2; }
+	rustup toolchain install $(RUST_TOOLCHAIN) --profile minimal --target $(TARGET) --no-self-update
+	RUSTFLAGS="$(RELEASE_RUSTFLAGS)$(TARGET_RUSTFLAGS)" CARGO_TARGET_DIR=$(BUILD_DIR) \
+		$(CARGO) build --release --locked -p snarkrs-node --target $(TARGET) --features $(FEATURES)
+	$(PYTHON) npm/scripts/npm.py native $(TARGET) $(BUILD_DIR)/$(TARGET)/release
+
+npm-pack:
+	$(PYTHON) npm/scripts/npm.py pack $(NPM_DIST)
+
+npm-version:
+	$(PYTHON) npm/scripts/npm.py version
 
 # The CI gate, .github/workflows/ci.yml. Warnings are errors on the pinned toolchain only, so
 # a new clippy lint lands with a deliberate toolchain bump rather than a red build.

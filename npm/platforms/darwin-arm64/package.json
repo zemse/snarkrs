@@ -1,0 +1,26 @@
+{
+  "name": "@snarkrs/darwin-arm64",
+  "version": "0.3.0",
+  "description": "The snarkrs Node addon for macOS on Apple silicon, with the Metal backend. Install `snarkrs`, which depends on this.",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zemse/snarkrs.git",
+    "directory": "npm/platforms/darwin-arm64"
+  },
+  "main": "snarkrs.darwin-arm64.node",
+  "files": [
+    "snarkrs.darwin-arm64.node",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}
