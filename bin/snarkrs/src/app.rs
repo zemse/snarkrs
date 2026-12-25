@@ -98,10 +98,11 @@ enum Cmd {
     /// curve, then where to run phase 1, phase 2 and proving. It only prints: no command's
     /// `--backend` changes.
     ///
-    /// Both curves and one GPU take a minute or two on a busy laptop and less on an idle one, a
-    /// few seconds more the first time, when shaders compile. Most of it is `--seconds` for each backend on each of 23 measurements a curve; the rest
-    /// finds the sizes, writes a few hundred MB to the temporary directory, removed after,
-    /// and starts processes to time a start. `-v` prints where it went.
+    /// Both curves and one GPU take a minute or two on a busy laptop and less on an idle
+    /// one, a few seconds more the first time, when shaders compile. Most of it is
+    /// `--seconds` for each backend on each of 23 measurements a curve; the rest finds the
+    /// sizes, writes a few hundred MB to the temporary directory, removed after, and starts
+    /// processes to time a start. `-v` prints where it went.
     Speed(speed::Args),
     /// Print a deterministic execution trace, to diff two machines.
     ///
