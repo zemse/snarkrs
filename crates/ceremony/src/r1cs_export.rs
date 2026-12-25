@@ -1,5 +1,5 @@
 //! `r1cs info`, `r1cs print` and `r1cs export json`: the three commands that show a
-//! `.r1cs` to a person, reproduced byte for byte against snarkjs 0.7.6.
+//! `.r1cs` to a person, reproduced byte for byte against snarkjs 0.8.1.
 //!
 //! All three see a constraint the way r1csfile's `readConstraints` builds it
 //! (`r1csfile.js:62-117`), not the way [`R1cs::constraints`] does, and the difference is
@@ -14,12 +14,13 @@
 //!   views decode with `from_le_bytes_mod_order` where [`R1cs::coef`] refuses.
 //! * **Numbers print through `Fr.toString`**, the wasm field's, which is plain decimal of
 //!   the canonical value. `-1` is `r - 1` spelled out: the `"-1"` branch in
-//!   `r1cs_print.js:34` belongs to the non-wasm `F1Field` and never fires on BN254.
+//!   `r1cs_print.js:37` belongs to the non-wasm `F1Field` and never fires on BN254.
 //!
-//! `r1cs print` then assembles each line by string concatenation (`r1cs_print.js:25-42`):
+//! `r1cs print` then assembles each line by string concatenation (`r1cs_print.js:24-47`):
 //! a coefficient of exactly 1 is dropped, a term after the first gets `" +"` in front
 //! unless the coefficient starts with `-`, and the name comes from the `.sym` file, with
-//! `one` shown as `1` and a wire the file does not name shown as `undefined`. "After the
+//! a wire the file does not name shown as `undefined`. The constant wire `one` is its
+//! coefficient alone, 1 included, where 0.7.6 wrote a constant 5 as `51`. "After the
 //! first" means after the accumulated string stops being empty, so a leading term with
 //! an empty name and a coefficient of 1 leaves the next term unprefixed. That is kept.
 //!
@@ -118,19 +119,20 @@ pub fn r1cs_print<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     })
 }
 
-/// `lc2str` (`r1cs_print.js:25-40`).
+/// `lc2str` (`r1cs_print.js:25-45`).
 fn lc_to_string<F: PrimeField>(lc: &LinearCombination<F>, syms: &Syms) -> String {
     let mut s = String::new();
     for (signal, coef) in lc {
-        let name = match syms.var_name(*signal) {
-            Some("one") => "1",
-            Some(n) => n,
-            None => "undefined",
-        };
         let mut vs = fr_dec(coef);
-        if vs == "1" {
-            vs.clear();
-        }
+        let name = match syms.var_name(*signal) {
+            Some("one") => "",
+            name => {
+                if vs == "1" {
+                    vs.clear();
+                }
+                name.unwrap_or("undefined")
+            }
+        };
         if !s.is_empty() && !vs.starts_with('-') {
             vs.insert(0, '+');
         }

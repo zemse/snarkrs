@@ -25,13 +25,15 @@ use snarkrs_ceremony::ptau::Ptau;
 use snarkrs_ceremony::ptau_export::{
     ptau_convert, ptau_export_json, ptau_truncate, truncate_template,
 };
-use snarkrs_ceremony::r1cs::R1cs;
+use snarkrs_ceremony::r1cs::{R1cs, R1CS_MAGIC};
 use snarkrs_ceremony::r1cs_export::{r1cs_export_json, r1cs_info, r1cs_print};
 use snarkrs_ceremony::snarkjs_log::Logplease;
 use snarkrs_ceremony::sym::Syms;
+use snarkrs_ceremony::write::BinFileWriter;
 use snarkrs_ceremony::wtns_check::wtns_check;
-use snarkrs_ceremony::{CeremonyError, CpuGroupFft};
-use snarkrs_field::Bn254;
+use snarkrs_ceremony::{CeremonyCurve, CeremonyError, CpuGroupFft};
+use snarkrs_field::bls12_381::Bls12_381;
+use snarkrs_field::{BigInteger, Bn254, PrimeField};
 
 /// Small enough that snarkjs finishes each in a second or two.
 const VARIANTS: [&str; 2] = ["tiny_mul", "js_1x1_d8"];
@@ -286,6 +288,100 @@ fn r1cs_print_matches_snarkjs() {
             &theirs,
         );
     }
+}
+
+/// The terms of one linear combination, signal then coefficient.
+type Terms = &'static [(u32, i64)];
+
+/// An r1cs of these constraints over signals 0 to 3: ONE, an output and two private
+/// inputs, the names of [`HAND_SYM`].
+fn hand_r1cs<C: CeremonyCurve>(path: &Path, constraints: &[[Terms; 3]]) {
+    let mut w = BinFileWriter::create(path, R1CS_MAGIC, 1, 3).unwrap();
+    w.start_section(1).unwrap();
+    w.write_prime(&C::ID.r_le()).unwrap();
+    for v in [4, 1, 0, 2] {
+        w.write_u32(v).unwrap();
+    }
+    w.write_u64(4).unwrap();
+    w.write_u32(constraints.len() as u32).unwrap();
+    w.end_section().unwrap();
+    w.start_section(2).unwrap();
+    for terms in constraints.iter().flatten() {
+        w.write_u32(terms.len() as u32).unwrap();
+        for &(signal, coef) in *terms {
+            w.write_u32(signal).unwrap();
+            let coef = C::ScalarField::from(coef).into_bigint().to_bytes_le();
+            w.write_bytes(&coef).unwrap();
+        }
+    }
+    w.end_section().unwrap();
+    w.start_section(3).unwrap();
+    for label in 0..4 {
+        w.write_u64(label).unwrap();
+    }
+    w.end_section().unwrap();
+    w.finish().unwrap();
+}
+
+const HAND_SYM: &str = "1,1,0,main.out\n2,2,0,main.a\n3,3,0,main.b\n";
+
+/// A constant is its value alone, first or last, 1 and -1 included, as 0.8 prints it;
+/// 0.7.6 wrote a 5 as `51`.
+#[test]
+fn r1cs_print_writes_a_constant_as_its_value() {
+    r1cs_print_constants::<Bn254>("bn254");
+    r1cs_print_constants::<Bls12_381>("bls12_381");
+}
+
+fn r1cs_print_constants<C: CeremonyCurve>(curve: &str) {
+    let out = scratch(&format!("r1cs-print-constants-{curve}"));
+    let (r1cs, sym) = (out.join("hand.r1cs"), out.join("hand.sym"));
+    std::fs::write(&sym, HAND_SYM).unwrap();
+    hand_r1cs::<C>(
+        &r1cs,
+        &[
+            [&[(0, 5), (2, 1)], &[(3, 1), (0, 7)], &[(0, 1)]],
+            [&[(0, 1), (2, 1)], &[(0, -1)], &[]],
+            [&[(2, -1)], &[(0, 0)], &[(1, 2), (0, -3)]],
+        ],
+    );
+    let mut lines = Vec::new();
+    r1cs_print(
+        &R1cs::<C>::open(&r1cs).unwrap(),
+        &Syms::load(&sym).unwrap(),
+        &mut lines,
+    )
+    .unwrap();
+    let minus = |v: i64| C::ScalarField::from(-v).to_string();
+    assert_eq!(
+        lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(),
+        [
+            "[ 5 +main.a ] * [ 7 +main.b ] - [ 1 ] = 0".to_owned(),
+            format!("[ 1 +main.a ] * [ {} ] - [  ] = 0", minus(1)),
+            format!(
+                "[ {}main.a ] * [ 0 ] - [ {} +2main.out ] = 0",
+                minus(1),
+                minus(3)
+            ),
+        ]
+    );
+    if have_snarkjs("r1cs_print_writes_a_constant_as_its_value") && resources::snarkjs_is("0.8.1") {
+        let theirs = snarkjs_ok(&[
+            "r1cs".as_ref(),
+            "print".as_ref(),
+            r1cs.as_os_str(),
+            sym.as_os_str(),
+        ]);
+        let mut log = Logplease::new(Vec::new());
+        r1cs_print(
+            &R1cs::<C>::open(&r1cs).unwrap(),
+            &Syms::load(&sym).unwrap(),
+            &mut log,
+        )
+        .unwrap();
+        assert_same(&format!("{curve} r1cs print"), &log.out, &theirs);
+    }
+    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The witness bytes with value `k` of section 2 rewritten by `f`, which gets its 32 bytes.
