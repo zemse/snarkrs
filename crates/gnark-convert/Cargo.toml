@@ -1,6 +1,6 @@
 [package]
 name = "snarkrs-gnark-convert"
-version = "0.3.0"
+version = "0.3.1"
 edition.workspace = true
 license.workspace = true
 description = "Convert Groth16 BN254 and BLS12-381 keys and proofs between gnark v0.14 and snarkjs"
