@@ -8,8 +8,14 @@
 use std::fmt::Display;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a progress line is on the terminal, and the lock every line is written under.
+static DRAWN: Mutex<bool> = Mutex::new(false);
 
 /// `-v`: debug lines print too. INFO and above print regardless.
 pub fn set_verbose(on: bool) {
@@ -49,18 +55,85 @@ pub fn line(level: Level, msg: &str, colour: bool) -> String {
     }
 }
 
+/// The lock on the output, any progress line cleared.
+fn cleared() -> MutexGuard<'static, bool> {
+    let mut drawn = DRAWN.lock().unwrap_or_else(|p| p.into_inner());
+    if std::mem::take(&mut *drawn) {
+        let _ = write!(std::io::stderr().lock(), "\r\x1b[K");
+    }
+    drawn
+}
+
+/// Clear the progress line, if there is one.
+pub(crate) fn clear() {
+    drop(cleared());
+}
+
+/// `msg` as the progress line of a terminal, over the one there is. It wraps nowhere: a
+/// second row would stay behind.
+pub(crate) fn draw(msg: &str) {
+    let mut drawn = DRAWN.lock().unwrap_or_else(|p| p.into_inner());
+    let line = labelled("progress", msg);
+    // One write, so a line another process prints does not land inside it.
+    let line = format!("\r\x1b[?7l{line}\x1b[K\x1b[?7h");
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    *drawn = true;
+}
+
+/// A progress line where there is no terminal to redraw one on.
+pub(crate) fn progress(msg: &str) {
+    raw(&labelled("progress", msg));
+}
+
+/// `msg` on stderr as it is.
+pub(crate) fn raw(msg: &str) {
+    let _lock = cleared();
+    let _ = std::io::stderr()
+        .lock()
+        .write_all(format!("{msg}\n").as_bytes());
+}
+
+/// `msg` behind `name:`, cyan where stderr takes colour.
+fn labelled(name: &str, msg: &str) -> String {
+    match colour() {
+        true => format!("\x1b[36;1m{name}:\x1b[0m {msg}"),
+        false => format!("{name}: {msg}"),
+    }
+}
+
+/// Whether stderr takes colour: a terminal, and `NO_COLOR` unset.
+fn colour() -> bool {
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// Whether the switch `name` is set, to anything but `0` or nothing.
+pub(crate) fn env_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Where a ceremony step's warnings go: [`raw`], so they do not land in a progress line.
+pub(crate) fn sink() -> snarkjs_log::LogSink {
+    struct Raw;
+    impl SnarkjsLog for Raw {
+        fn log(&mut self, _: snarkjs_log::Level, msg: &str) -> std::io::Result<()> {
+            raw(msg);
+            Ok(())
+        }
+    }
+    snarkjs_log::LogSink::shared(std::sync::Arc::new(Mutex::new(Raw)))
+}
+
 fn write(level: Level, msg: &str) {
     if level == Level::Debug && !verbose() {
         return;
     }
+    let _lock = cleared();
     // A closed pipe is not worth a panic: the verdict is in the exit code as well.
     if level == Level::Info {
         let _ = writeln!(std::io::stdout().lock(), "{msg}");
         return;
     }
-    let err = std::io::stderr();
-    let colour = err.is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let _ = writeln!(err.lock(), "{}", line(level, msg, colour));
+    let _ = writeln!(std::io::stderr().lock(), "{}", line(level, msg, colour()));
 }
 
 pub fn debug(msg: impl Display) {
@@ -88,17 +161,10 @@ README.md. SNARKRS_NO_TIPS=1 hides this.";
 /// A tip for whoever is at the terminal. On stderr, so stdout keeps only the result, and
 /// off when `SNARKRS_NO_TIPS` is set to anything but `0` or nothing.
 pub fn tip(msg: &str) {
-    if std::env::var_os("SNARKRS_NO_TIPS").is_some_and(|v| !v.is_empty() && v != "0") {
+    if env_set("SNARKRS_NO_TIPS") {
         return;
     }
-    let err = std::io::stderr();
-    let colour = err.is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let label = if colour {
-        "\x1b[36;1mtip:\x1b[0m"
-    } else {
-        "tip:"
-    };
-    let _ = writeln!(err.lock(), "{label} {msg}");
+    raw(&labelled("tip", msg));
 }
 
 pub fn tip_witness() {

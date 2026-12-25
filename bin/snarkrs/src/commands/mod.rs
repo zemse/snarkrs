@@ -10,10 +10,11 @@ pub(crate) mod trace;
 pub(crate) mod wtns;
 pub(crate) mod zkey;
 
-use crate::{log, CeremonyKind};
+use crate::{log, progress, CeremonyKind};
 use anyhow::Result;
+use snarkrs_ceremony::progress::ProgressSink;
 use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
-use snarkrs_ceremony::{contribute as zkey_mpc, phase1, spill::Spill};
+use snarkrs_ceremony::{contribute as zkey_mpc, phase1, spill::Spill, ContributeOptions};
 use snarkrs_field::CurveId;
 use snarkrs_formats::FormatError;
 
@@ -126,23 +127,30 @@ pub(crate) struct VerifyStrict {
 }
 
 impl VerifyStrict {
-    fn ptau(&self) -> phase1::PtauVerifyOptions {
+    fn ptau(&self, progress: ProgressSink) -> phase1::PtauVerifyOptions {
         phase1::PtauVerifyOptions {
             strict: self.strict,
             max_beacon_exp: self.max_beacon_exp,
             spill: Spill::from_env(),
-            ..phase1::PtauVerifyOptions::default()
+            log: log::sink(),
+            progress,
         }
     }
 
-    fn zkey(&self) -> zkey_mpc::ZkeyVerifyOptions {
+    fn zkey(&self, progress: ProgressSink) -> zkey_mpc::ZkeyVerifyOptions {
         zkey_mpc::ZkeyVerifyOptions {
             strict: self.strict,
             max_beacon_exp: self.max_beacon_exp,
             spill: Spill::from_env(),
-            ..zkey_mpc::ZkeyVerifyOptions::default()
+            log: log::sink(),
+            progress,
         }
     }
+}
+
+/// `contribute` under options that report it on stderr ([`progress::watch`]).
+fn watch_contribution<R>(contribute: impl FnOnce(&ContributeOptions) -> R) -> R {
+    progress::watch(|sink| contribute(&ContributeOptions::default().with_progress(sink)))
 }
 
 /// `getRandomRng` in snarkjs' `misc.js`: no `-e`, or an empty one, and the contributor is

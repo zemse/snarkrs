@@ -19,6 +19,7 @@ pub mod fallback;
 pub mod fftbench;
 pub mod json;
 pub mod log;
+mod progress;
 pub mod publish;
 
 pub use app::{run, run_embedded};

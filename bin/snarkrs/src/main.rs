@@ -80,7 +80,8 @@
 //!
 //! Exit codes are snarkjs': 0 for success, 1 for a failure or a proof or file that does not
 //! verify, 99 for a line that names no command or gives it the wrong parameters. Results
-//! such as `OK!` go to stdout bare, and warnings and errors to stderr (`log.rs`).
+//! such as `OK!` go to stdout bare, and warnings and errors to stderr (`log.rs`), as does
+//! how far a long ceremony command is (`progress.rs`), unless `SNARKRS_NO_PROGRESS=1`.
 //!
 //! `groth16 prove` writes snarkjs' `proof.json` and `public.json` verbatim, so the output is
 //! checkable by `snarkjs groth16 verify` and by rapidsnark's verifier, not only by ours.

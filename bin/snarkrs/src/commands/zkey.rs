@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::curve::CliCeremony;
-use crate::{cli, log, publish};
+use crate::{cli, log, progress, publish};
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Subcommand};
 use snarkrs_ceremony::{
@@ -15,8 +15,8 @@ use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::{calldata, export_json, probe, Blinding};
 
 use super::{
-    curve_or_bn254, entropy_or_prompt, CeremonyBackend, ContributeBackend, Contributor, Entropy,
-    VerifyStrict,
+    curve_or_bn254, entropy_or_prompt, watch_contribution, CeremonyBackend, ContributeBackend,
+    Contributor, Entropy, VerifyStrict,
 };
 use crate::app::Cli;
 
@@ -371,7 +371,6 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
             // points, and those compare equal, so `--backend cpu`, the default, is the
             // check that shares nothing with a GPU-built key.
             let method = cmd.check().method()?;
-            let options = cmd.strict().zkey();
             // The final key names the curve; an r1cs, init key or ptau on the other one is
             // refused by name when the check opens it.
             let curve = match &cmd {
@@ -380,8 +379,8 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
                 }
             };
             let (report, zkey) = match curve {
-                CurveId::Bn254 => zkey_verify::<Bn254>(&cmd, method, &options),
-                CurveId::Bls12_381 => zkey_verify::<Bls12_381>(&cmd, method, &options),
+                CurveId::Bn254 => zkey_verify::<Bn254>(&cmd, method),
+                CurveId::Bls12_381 => zkey_verify::<Bls12_381>(&cmd, method),
             }?;
             let report = match report {
                 Ok(r) => r,
@@ -641,9 +640,11 @@ fn zkey_contribute<C: CliCeremony>(
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    let report =
-        zkey_mpc::contribute::<C>(zkey, out, name, KeySource::Entropy(&entropy), key.as_ref())
-            .with_context(|| format!("contributing to {}", zkey.display()))?;
+    let source = KeySource::Entropy(&entropy);
+    let report = watch_contribution(|options| {
+        zkey_mpc::contribute_with::<C>(zkey, out, name, source, key.as_ref(), options)
+    })
+    .with_context(|| format!("contributing to {}", zkey.display()))?;
     print_zkey_contribution(report.index, &report.hash, out);
     Ok(())
 }
@@ -657,13 +658,10 @@ fn zkey_beacon<C: CliCeremony>(
     backend: CeremonyBackend,
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
-    let report = zkey_mpc::contribute::<C>(
-        zkey,
-        out,
-        name,
-        KeySource::Beacon { hash, exp },
-        key.as_ref(),
-    )
+    let source = KeySource::Beacon { hash, exp };
+    let report = watch_contribution(|options| {
+        zkey_mpc::contribute_with::<C>(zkey, out, name, source, key.as_ref(), options)
+    })
     .with_context(|| format!("beaconing {}", zkey.display()))?;
     print_zkey_contribution(report.index, &report.hash, out);
     Ok(())
@@ -689,15 +687,17 @@ fn print_zkey_contribution(index: usize, hash: &snarkrs_ceremony::transcript::Di
 
 /// `zkey verify` on `C`, and the final key it checked. The checks run on the CPU's MSM,
 /// `C::cpu_msm`, whatever `--backend` says; it moves only the r1cs form's recompute.
-fn zkey_verify<'a, C: CliCeremony>(
-    cmd: &'a ZkeyVerifyCmd,
+fn zkey_verify<C: CliCeremony>(
+    cmd: &ZkeyVerifyCmd,
     method: zkey_mpc::Check,
-    options: &zkey_mpc::ZkeyVerifyOptions,
-) -> Result<(
-    Result<zkey_mpc::ZkeyVerifyReport, CeremonyError>,
-    &'a PathBuf,
-)> {
+) -> Result<(Result<zkey_mpc::ZkeyVerifyReport, CeremonyError>, &PathBuf)> {
     let check = C::cpu_msm();
+    let verify = |from: zkey_mpc::ZkeyVerifyFrom<'_, '_, C>, ptau: &Path, zkey: &Path| {
+        progress::watch(|progress| {
+            let options = cmd.strict().zkey(progress);
+            zkey_mpc::verify::<C>(from, ptau, zkey, check.as_ref(), method, &options)
+        })
+    };
     match cmd {
         ZkeyVerifyCmd::R1cs {
             r1cs,
@@ -713,15 +713,13 @@ fn zkey_verify<'a, C: CliCeremony>(
                 setup_msm: setup.as_ref(),
                 trust_ptau: *trust_ptau,
             };
-            let report = zkey_mpc::verify::<C>(from, ptau, zkey, check.as_ref(), method, options);
-            Ok((report, zkey))
+            Ok((verify(from, ptau, zkey), zkey))
         }
         ZkeyVerifyCmd::Init {
             init, ptau, zkey, ..
         } => {
             let from = zkey_mpc::ZkeyVerifyFrom::Init(init);
-            let report = zkey_mpc::verify::<C>(from, ptau, zkey, check.as_ref(), method, options);
-            Ok((report, zkey))
+            Ok((verify(from, ptau, zkey), zkey))
         }
     }
 }

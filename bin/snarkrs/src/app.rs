@@ -214,7 +214,9 @@ fn command() -> clap::Command {
         .after_long_help(format!(
             "{header}Shortcuts:{header:#}\n{}\n\n\
              Every snarkjs line works as it is, options anywhere and with any number of \
-             dashes.",
+             dashes.\n\n\
+             A ceremony command that takes a while says how far it is on stderr. \
+             SNARKRS_NO_PROGRESS=1 turns that off.",
             table.join("\n")
         ));
 

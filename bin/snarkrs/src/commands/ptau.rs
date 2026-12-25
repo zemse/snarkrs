@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::curve::CliCeremony;
-use crate::{cli, log, publish, CeremonyKind};
+use crate::{cli, log, progress, publish, CeremonyKind};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use snarkrs_ceremony::{
@@ -15,8 +15,8 @@ use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::probe;
 
 use super::{
-    curve_or_bn254, entropy_or_prompt, CeremonyBackend, CliLog, ContributeBackend, Contributor,
-    Entropy, VerifyStrict,
+    curve_or_bn254, entropy_or_prompt, watch_contribution, CeremonyBackend, CliLog,
+    ContributeBackend, Contributor, Entropy, VerifyStrict,
 };
 
 #[derive(Subcommand)]
@@ -269,11 +269,13 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
             log::debug(format!("wrote {}", out.display()));
         }
         PtauCmd::Verify { ptau, strict } => {
-            let options = strict.ptau();
-            let verified = match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => phase1::verify::<Bn254>(&ptau, &options),
-                CurveId::Bls12_381 => phase1::verify::<Bls12_381>(&ptau, &options),
-            };
+            let verified = progress::watch(|progress| {
+                let options = strict.ptau(progress);
+                match curve_or_bn254(probe::ptau_curve(&ptau)) {
+                    CurveId::Bn254 => phase1::verify::<Bn254>(&ptau, &options),
+                    CurveId::Bls12_381 => phase1::verify::<Bls12_381>(&ptau, &options),
+                }
+            });
             let report = match verified {
                 Ok(r) => r,
                 // A file that cannot be read is not a verdict on it.
@@ -401,12 +403,11 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
                 },
         } => {
             let name = contributor.name.as_deref();
+            let points = !nopoints;
             let report = match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => {
-                    challenge::import_response::<Bn254>(&ptau, &response, &out, name, !nopoints)
-                }
+                CurveId::Bn254 => import_response::<Bn254>(&ptau, &response, &out, name, points),
                 CurveId::Bls12_381 => {
-                    challenge::import_response::<Bls12_381>(&ptau, &response, &out, name, !nopoints)
+                    import_response::<Bls12_381>(&ptau, &response, &out, name, points)
                 }
             }
             .with_context(|| format!("importing {}", response.display()))?;
@@ -452,9 +453,11 @@ fn ptau_contribute<C: CliCeremony>(
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    let report =
-        phase1::contribute::<C>(ptau, out, name, KeySource::Entropy(&entropy), key.as_ref())
-            .with_context(|| format!("contributing to {}", ptau.display()))?;
+    let source = KeySource::Entropy(&entropy);
+    let report = watch_contribution(|options| {
+        phase1::contribute_with::<C>(ptau, out, name, source, key.as_ref(), options)
+    })
+    .with_context(|| format!("contributing to {}", ptau.display()))?;
     print_phase1(&report, out);
     Ok(())
 }
@@ -468,13 +471,10 @@ fn ptau_beacon<C: CliCeremony>(
     backend: CeremonyBackend,
 ) -> Result<()> {
     let key = C::key_scale(backend.backend)?;
-    let report = phase1::contribute::<C>(
-        ptau,
-        out,
-        name,
-        KeySource::Beacon { hash, exp },
-        key.as_ref(),
-    )
+    let source = KeySource::Beacon { hash, exp };
+    let report = watch_contribution(|options| {
+        phase1::contribute_with::<C>(ptau, out, name, source, key.as_ref(), options)
+    })
     .with_context(|| format!("beaconing {}", ptau.display()))?;
     print_phase1(&report, out);
     Ok(())
@@ -483,12 +483,14 @@ fn ptau_beacon<C: CliCeremony>(
 /// `powersoftau prepare phase2` on `C`.
 fn prepare_phase2<C: CliCeremony>(ptau: &Path, out: &Path, backend: CeremonyKind) -> Result<()> {
     let fft = C::group_fft(backend)?;
-    let options = prepare::PrepareOptions {
-        spill: Spill::from_env(),
-        ..Default::default()
-    };
-    prepare::prepare_phase2::<C>(ptau, out, fft.as_ref(), &options)
-        .with_context(|| format!("preparing {}", ptau.display()))
+    progress::watch(|progress| {
+        let options = prepare::PrepareOptions {
+            spill: Spill::from_env(),
+            progress,
+        };
+        prepare::prepare_phase2::<C>(ptau, out, fft.as_ref(), &options)
+    })
+    .with_context(|| format!("preparing {}", ptau.display()))
 }
 
 /// `powersoftau convert` on `C`.
@@ -516,13 +518,31 @@ fn challenge_contribute<C: CliCeremony>(
 ) -> Result<challenge::ChallengeResponse> {
     let key = C::key_scale(backend.backend)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
-    challenge::challenge_contribute::<C>(
-        Path::new(challenge),
-        response,
-        KeySource::Entropy(&entropy),
-        key.as_ref(),
-    )
+    let source = KeySource::Entropy(&entropy);
+    watch_contribution(|options| {
+        let challenge = Path::new(challenge);
+        challenge::challenge_contribute_with::<C>(
+            challenge,
+            response,
+            source,
+            key.as_ref(),
+            options,
+        )
+    })
     .with_context(|| format!("contributing to {challenge}"))
+}
+
+/// `powersoftau import response` on `C`.
+fn import_response<C: CeremonyCurve>(
+    ptau: &Path,
+    response: &Path,
+    out: &Path,
+    name: Option<&str>,
+    points: bool,
+) -> Result<phase1::Phase1Report, CeremonyError> {
+    watch_contribution(|options| {
+        challenge::import_response_with::<C>(ptau, response, out, name, points, options)
+    })
 }
 
 /// `powersoftau truncate` on `C`.

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::curve::{CliCeremony, CliCurve};
-use crate::{json, log, ProveBackend};
+use crate::{json, log, progress, ProveBackend};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use snarkrs_ceremony::{setup, spill::Spill, CeremonyError};
@@ -181,6 +181,7 @@ pub(crate) fn run(cmd: Groth16Cmd) -> Result<u8> {
             let options = setup::SetupOptions {
                 trust_ptau,
                 spill: Spill::from_env(),
+                log: log::sink(),
                 custom_gates: if strict {
                     setup::CustomGates::Refuse
                 } else {
@@ -246,7 +247,13 @@ fn groth16_setup<C: CliCeremony>(
     options: &setup::SetupOptions,
 ) -> Result<u8> {
     let msm = C::msm(backend.backend)?;
-    let report = match setup::setup::<C>(r1cs, ptau, out, msm.as_ref(), options) {
+    let report = match progress::watch(|progress| {
+        let options = setup::SetupOptions {
+            progress,
+            ..options.clone()
+        };
+        setup::setup::<C>(r1cs, ptau, out, msm.as_ref(), &options)
+    }) {
         Err(CeremonyError::CustomGates(r1cs)) => anyhow::bail!(
             "{} has custom gates (r1cs sections 4 and 5), which a Groth16 key cannot hold, and \
              --strict refuses it: every relation they hold would be left unconstrained",
