@@ -95,8 +95,8 @@ jobs:
           if-no-files-found: error
 
   # Installs the packed tarballs into examples/node on each platform, as a user would, and runs
-  # the command line and warm proving on the CPU (the runners have no GPU), with snarkjs
-  # checking the proof.
+  # the command line, warm proving and a small ceremony on the CPU (the runners have no GPU),
+  # with snarkjs checking what they write.
   smoke:
     needs: pack
     strategy:
@@ -134,6 +134,11 @@ jobs:
       - run: npm run cli
       - run: npx -y snarkjs@0.7.6 groth16 verify ../fixtures/multiplier/verification_key.json public.json proof.json
       - run: npx -y snarkjs@0.8.1 groth16 verify ../fixtures/multiplier/verification_key.json public.json proof.json
+      # A ceremony through the API, checked by snarkjs file by file.
+      - run: node ceremony.mjs cpu
+      - run: npx -y snarkjs@0.8.1 powersoftau verify pot.ptau
+      - run: npx -y snarkjs@0.8.1 zkey verify ../fixtures/multiplier/circuit.r1cs pot.ptau circuit.zkey
+      - run: npx -y snarkjs@0.8.1 groth16 verify ceremony_vkey.json ceremony_public.json ceremony_proof.json
 
   # Trusted publishing: npm takes GitHub's OIDC token, so no npm token is stored anywhere. Called
   # from release-plz.yml, npm checks the calling workflow's filename, so each package's trusted

@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "node main.mjs",
+    "ceremony": "node ceremony.mjs",
     "cli": "snarkrs groth16 prove ../fixtures/multiplier/circuit.zkey ../fixtures/multiplier/witness.wtns proof.json public.json && snarkrs groth16 verify ../fixtures/multiplier/verification_key.json public.json proof.json"
   },
   "dependencies": {

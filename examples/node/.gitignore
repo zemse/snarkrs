@@ -2,3 +2,6 @@ node_modules/
 package-lock.json
 proof.json
 public.json
+*.ptau
+*.zkey
+ceremony_*.json
