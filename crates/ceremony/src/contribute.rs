@@ -24,14 +24,17 @@ use std::time::{Duration, Instant};
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use rayon::prelude::*;
-use snarkrs_field::{AffineRepr, CurveGroup, Domain, Field, PrimeField, Zero};
+use snarkrs_field::bls12_381::Bls12_381;
+use snarkrs_field::{AffineRepr, Bn254, CurveGroup, CurveId, Domain, Field, PrimeField, Zero};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::KeyScale;
 
 use crate::phase1::{check_beacon, BEACON_ITERATIONS_MAX, BEACON_VERIFY_EXP_MAX};
 use crate::progress::{ContributeOptions, ProgressSink};
 use crate::ptau::Ptau;
-use crate::setup::{laps, Combined, CustomGates, Prepared, SetupSink};
+use crate::setup::{
+    laps, Combined, CustomGates, Prepared, SetupSink, ZKEY_MAGIC, ZKEY_MAX_VERSION,
+};
 use crate::snarkjs_log::LogSink;
 use crate::spill::{self, RamPolicy, Spill};
 use crate::transcript::{
@@ -422,6 +425,56 @@ fn apply_inner<C: CeremonyCurve>(
 /// otherwise parse far enough to give a confusing error.
 pub fn check_protocol(file: &BinFile) -> Result<(), CeremonyError> {
     Ok(snarkrs_formats::zkey::check_protocol(file)?)
+}
+
+/// What a zkey's phase 2 records, which decides whether its verifier means anything: a key's
+/// delta is secret only if someone contributed entropy of their own to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase2Record {
+    /// No contribution, so nothing shows that anyone kept the delta secret.
+    Empty,
+    /// Beacons alone, so the delta follows from public values and anyone can forge a proof.
+    /// The record kind is covered by no hash, so this catches a mistake, not someone who
+    /// relabels a beacon.
+    BeaconsOnly,
+    /// At least one contribution from a contributor's own entropy.
+    Contributed,
+}
+
+impl Phase2Record {
+    /// Of contributions of these kinds.
+    pub fn of(kinds: &[ContributionKind]) -> Self {
+        if kinds.is_empty() {
+            Phase2Record::Empty
+        } else if kinds.iter().all(|k| *k == ContributionKind::Beacon) {
+            Phase2Record::BeaconsOnly
+        } else {
+            Phase2Record::Contributed
+        }
+    }
+}
+
+/// What the phase 2 of the zkey at `zkey`, on either curve, records. The check to make before
+/// a verifier is exported from a key: the exports themselves refuse only a key whose gamma_2
+/// is its delta_2 ([`snarkrs_formats::Blinding`]). It reads the records and verifies none of
+/// them, which is [`verify`]'s.
+pub fn phase2_record(zkey: &Path) -> Result<Phase2Record, CeremonyError> {
+    // A curve that does not read is left to the BN254 reader, whose error names it.
+    let kinds = match snarkrs_formats::probe::zkey_curve(zkey) {
+        Ok(CurveId::Bls12_381) => contribution_kinds::<Bls12_381>(zkey),
+        _ => contribution_kinds::<Bn254>(zkey),
+    }?;
+    Ok(Phase2Record::of(&kinds))
+}
+
+/// The kind of each record in `zkey`'s section 10, oldest first.
+pub fn contribution_kinds<C: CeremonyCurve>(
+    zkey: &Path,
+) -> Result<Vec<ContributionKind>, CeremonyError> {
+    let file = BinFile::open(zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
+    check_protocol(&file)?;
+    let mpc = MpcParams::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
+    Ok(mpc.contributions.iter().map(|c| c.kind).collect())
 }
 
 /// `applyKeyToSection` with `inc = 1` (`mpc_applykey.js:29-51`): one constant scalar over
@@ -1975,7 +2028,6 @@ mod tests {
     #[test]
     fn h_coefficients_stay_under_the_curve_bound() {
         use snarkrs_field::bls12_381::point::GLV_LAMBDA;
-        use snarkrs_field::bls12_381::Bls12_381;
         let low = |x: ark_ff::BigInt<4>| {
             assert!(x.0[2] == 0 && x.0[3] == 0);
             u128::from(x.0[1]) << 64 | u128::from(x.0[0])
@@ -1987,8 +2039,67 @@ mod tests {
         assert!(bls
             .iter()
             .any(|k| low(k.into_bigint()) > GLV_LAMBDA / 8 * 7));
-        let bn = h_coefficients::<snarkrs_field::Bn254>(&mut rng, 4096);
+        let bn = h_coefficients::<Bn254>(&mut rng, 4096);
         assert!(bn.iter().any(|k| low(k.into_bigint()) >> 127 == 1));
         assert!(bn.iter().all(|k| k.into_bigint().num_bits() <= 128));
+    }
+
+    mod multiplier {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-support/multiplier.rs"
+        ));
+    }
+
+    /// A key fresh from setup, one with a beacon, one with a contribution under it, on both
+    /// curves; and a file that is not a groth16 key, whose section 10 is not one either.
+    #[test]
+    fn a_keys_phase_2_is_nothing_beacons_or_a_contribution() {
+        fn check<C: CeremonyCurve>() {
+            use crate::{phase1, prepare, setup};
+            let dir = format!("snarkrs-phase2-{:?}-{}", C::ID, std::process::id());
+            let dir = std::env::temp_dir().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let at = |name: &str| dir.join(name);
+            std::fs::write(at("r1cs"), multiplier::r1cs(C::ID)).unwrap();
+            phase1::ptau_new::<C>(3, &at("new")).unwrap();
+            let options = prepare::PrepareOptions::default();
+            let fft = C::cpu_group_fft();
+            prepare::prepare_phase2::<C>(&at("new"), &at("ptau"), fft, &options).unwrap();
+            let (msm, options) = (C::cpu_msm(), setup::SetupOptions::default());
+            setup::setup::<C>(&at("r1cs"), &at("ptau"), &at("0"), msm.as_ref(), &options).unwrap();
+            let contribute = |from: &str, to: &str, source| {
+                let (key, options) = (C::cpu_key_scale(), ContributeOptions::default());
+                contribute_with::<C>(&at(from), &at(to), None, source, key, &options).unwrap();
+            };
+            let beacon = || KeySource::Beacon {
+                hash: &[7; 32],
+                exp: 10,
+            };
+            contribute("0", "beacon", beacon());
+            contribute("0", "entropy", KeySource::Entropy("x"));
+            contribute("entropy", "both", beacon());
+            use ContributionKind::{Beacon, Contribute};
+            for (key, record, kinds) in [
+                ("0", Phase2Record::Empty, &[][..]),
+                ("beacon", Phase2Record::BeaconsOnly, &[Beacon]),
+                ("entropy", Phase2Record::Contributed, &[Contribute]),
+                ("both", Phase2Record::Contributed, &[Contribute, Beacon]),
+            ] {
+                assert_eq!(phase2_record(&at(key)).unwrap(), record, "{key}");
+                assert_eq!(contribution_kinds::<C>(&at(key)).unwrap(), kinds, "{key}");
+            }
+            // Section 1 comes first: its id at 12, its size at 16, its one u32 at 24.
+            let mut key = std::fs::read(at("both")).unwrap();
+            assert_eq!(key[12..16], 1u32.to_le_bytes());
+            key[24..28].copy_from_slice(&2u32.to_le_bytes());
+            std::fs::write(at("plonk"), key).unwrap();
+            let e = phase2_record(&at("plonk")).unwrap_err().to_string();
+            assert!(e.contains("protocol"), "{e}");
+            assert!(phase2_record(&at("missing")).is_err());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        check::<Bn254>();
+        check::<Bls12_381>();
     }
 }

@@ -8,8 +8,8 @@ use crate::{cli, log, progress, publish};
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Subcommand};
 use snarkrs_ceremony::{
-    bellman, contribute as zkey_mpc, phase1, setup, solidity, vkey, CeremonyCurve, CeremonyError,
-    ContributionKind, KeySource,
+    bellman, contribute as zkey_mpc, contribute::Phase2Record, phase1, setup, solidity, vkey,
+    CeremonyError, ContributionKind, KeySource,
 };
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
@@ -593,22 +593,18 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
 /// A verifier export's warning, or under `--strict` its refusal, for a key whose phase 2
 /// records no contribution or beacons alone. A section 10 that does not read is the same.
 fn check_phase2(zkey: &Path, strict: bool) -> Result<()> {
-    let kinds = match curve_or_bn254(probe::zkey_curve(zkey)) {
-        CurveId::Bn254 => phase2_kinds::<Bn254>(zkey),
-        CurveId::Bls12_381 => phase2_kinds::<Bls12_381>(zkey),
-    };
-    let problem = match kinds {
-        Ok(kinds) if kinds.is_empty() => format!(
+    let problem = match zkey_mpc::phase2_record(zkey) {
+        Ok(Phase2Record::Empty) => format!(
             "{} records no phase-2 contribution, so nothing shows that anyone kept its delta \
              secret",
             zkey.display()
         ),
-        Ok(kinds) if kinds.iter().all(|k| *k == ContributionKind::Beacon) => format!(
+        Ok(Phase2Record::BeaconsOnly) => format!(
             "every phase-2 contribution to {} is a beacon, so its delta follows from public \
              values and anyone can forge a proof against it",
             zkey.display()
         ),
-        Ok(_) => return Ok(()),
+        Ok(Phase2Record::Contributed) => return Ok(()),
         Err(e) => format!(
             "the phase-2 contributions of {} do not read: {e}",
             zkey.display()
@@ -619,15 +615,6 @@ fn check_phase2(zkey: &Path, strict: bool) -> Result<()> {
     }
     log::warn(problem);
     Ok(())
-}
-
-/// The kind of each record in `zkey`'s section 10, oldest first.
-fn phase2_kinds<C: CeremonyCurve>(zkey: &Path) -> Result<Vec<ContributionKind>> {
-    let file =
-        snarkrs_formats::binfile::BinFile::open(zkey, setup::ZKEY_MAGIC, setup::ZKEY_MAX_VERSION)?;
-    zkey_mpc::check_protocol(&file)?;
-    let mpc = zkey_mpc::MpcParams::<C>::read(file.unique_section(setup::S_MPC_PARAMS)?)?;
-    Ok(mpc.contributions.iter().map(|c| c.kind).collect())
 }
 
 /// `zkey contribute` on `C`: the engine first, so a backend this binary cannot run is
@@ -807,22 +794,5 @@ mod tests {
         assert!(random_check_hint(zkey_mpc::Check::Random, &general).is_none());
         // The init form has no composing and its H check alone.
         assert!(random_check_hint(zkey_mpc::Check::Exact, &[("H check", s(1.4))]).is_none());
-    }
-
-    /// A plonk or fflonk key's section 10 is not a groth16 one, so the verifier exports'
-    /// phase-2 check names the protocol rather than reading it as broken contributions.
-    #[test]
-    fn phase2_kinds_refuses_another_protocol() {
-        let tiny = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/fixtures/multiplier");
-        let mut key = std::fs::read(tiny.join("circuit.zkey")).unwrap();
-        // Section 1 comes first: its id at 12, its size at 16, its one u32 at 24.
-        assert_eq!(key[12..16], 1u32.to_le_bytes());
-        assert!(phase2_kinds::<Bn254>(&tiny.join("circuit.zkey")).is_ok());
-        key[24..28].copy_from_slice(&2u32.to_le_bytes());
-        let path = std::env::temp_dir().join(format!("snarkrs-plonk-{}.zkey", std::process::id()));
-        std::fs::write(&path, key).unwrap();
-        let e = phase2_kinds::<Bn254>(&path).unwrap_err().to_string();
-        std::fs::remove_file(&path).unwrap();
-        assert!(e.contains("protocol"), "{e}");
     }
 }

@@ -1,8 +1,9 @@
 # Required test resources
 
 `resources.rs` is shared test-only source, included by the formats, groth16, ceremony,
-witness, CLI, Metal, CUDA and WGPU tests.
-It adds no production API or dependency.
+witness, CLI, Metal, CUDA and WGPU tests. `multiplier.rs`, included by the ceremony and
+snarkrs-lib tests, is the `examples/fixtures/multiplier` circuit on either curve.
+Neither adds a production API or dependency.
 
 Set `G16_REQUIRE_TESTS=1` when a selected test must exercise its resource-backed
 coverage. A missing resource panics with the test context and missing path or
