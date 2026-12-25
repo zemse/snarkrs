@@ -76,8 +76,7 @@ pub fn groth16_solidity_calldata(proof: &Value, public: &Value) -> Result<String
 /// by1_lo],[cx_hi, cx_lo, cy_hi, cy_lo],[pub...]`, every word `"0x"` and 64 hex digits,
 /// with no space after a comma. A point with `z = 0` is all zeros, EIP-2537's infinity.
 ///
-/// With no public signals the last array is empty, for the contract we write, which drops
-/// that parameter; snarkjs 0.8's takes one zero there.
+/// With no public signals the last array is one zero, which the contract takes there.
 ///
 /// Numbers must be decimal or `0x` hex strings. A coordinate of 384 bits or more, or a
 /// public signal of more than 256, has no encoding and is an error.
@@ -106,7 +105,7 @@ pub fn groth16_solidity_calldata_bls12_381(
         let lo = &n & ((BigUint::from(1u8) << 256) - 1u8);
         Ok(format!("{},{}", word(&(&n >> 256)), word(&lo)))
     };
-    let inputs = public
+    let mut inputs = public
         .as_array()
         .ok_or_else(|| FormatError::BadJson("public signals are not an array".into()))?
         .iter()
@@ -119,8 +118,10 @@ pub fn groth16_solidity_calldata_bls12_381(
             }
             Ok(word(&n))
         })
-        .collect::<Result<Vec<_>, _>>()?
-        .join(",");
+        .collect::<Result<Vec<_>, _>>()?;
+    if inputs.is_empty() {
+        inputs.push(word(&BigUint::ZERO));
+    }
     Ok(format!(
         "[{},{}],[{},{},{},{}],[{},{}],[{}]",
         fp(&[0], "pi_a")?,
@@ -131,7 +132,7 @@ pub fn groth16_solidity_calldata_bls12_381(
         fp(&[1, 1], "pi_b")?,
         fp(&[0], "pi_c")?,
         fp(&[1], "pi_c")?,
-        inputs,
+        inputs.join(","),
     ))
 }
 
@@ -271,6 +272,8 @@ mod tests {
         zero["pi_c"] = serde_json::json!(["0", "1", "0"]);
         let got = groth16_solidity_calldata_bls12_381(&zero, &serde_json::json!(["9"])).unwrap();
         assert!(got.contains(&format!(",[{0},{0}],[", hi_lo(0, 0))), "{got}");
+        let got = groth16_solidity_calldata_bls12_381(&proof, &serde_json::json!([])).unwrap();
+        assert!(got.ends_with(&format!(",[\"0x{:064x}\"]", 0)), "{got}");
         let wide = serde_json::json!({
             "pi_a": [format!("0x1{}", "0".repeat(96)), "1"],
             "pi_b": [["2", "3"], ["4", "5"]],

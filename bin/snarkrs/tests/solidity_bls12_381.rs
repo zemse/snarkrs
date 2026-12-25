@@ -7,7 +7,7 @@
 //! prove` go through `zkey export soliditycalldata` into `verifyProof`, which must
 //! answer `true`; the tamperings in [`cases`] must answer `false`. The first artifact is
 //! also deployed to a Cancun `anvil`, which has no BLS12-381 precompiles, where the valid
-//! proof must answer `false` too.
+//! proof must answer `false` too. A circuit with no public signals gets a test of its own.
 //!
 //! Skips with a message when `solc`, `anvil`, `cast` or the artifacts are absent, and
 //! fails instead under `G16_REQUIRE_TESTS=1`.
@@ -24,8 +24,10 @@ use std::process::{Child, Command, Stdio};
 
 use ark_ec::short_weierstrass::SWCurveConfig;
 use num_bigint::BigUint;
+use snarkrs_ceremony::r1cs::{R1CS_MAGIC, R1CS_MAX_VERSION};
+use snarkrs_ceremony::write::BinFileWriter;
 use snarkrs_field::bls12_381::{g1, g2, Fq, Fq2, Fr, G1Affine, G2Affine};
-use snarkrs_field::Field;
+use snarkrs_field::{CurveId, Field};
 
 /// anvil's first well-known dev account.
 const DEV_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
@@ -100,7 +102,7 @@ struct Anvil {
 
 impl Anvil {
     fn start(hardfork: &str, slot: u32) -> Self {
-        let port = 20000 + ((std::process::id() * 2 + slot) % 20000) as u16;
+        let port = 20000 + ((std::process::id() * 3 + slot) % 20000) as u16;
         let child = Command::new("anvil")
             .args([
                 "--port",
@@ -465,4 +467,103 @@ fn bls12_381_verifier_accepts_proofs_and_refuses_tampering_on_eip_2537() {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+/// `a * b = c` with every signal private, and its witness 2 * 3 = 6, into `dir`.
+fn write_private_circuit(dir: &Path) {
+    let mut w =
+        BinFileWriter::create(&dir.join("circuit.r1cs"), R1CS_MAGIC, R1CS_MAX_VERSION, 3).unwrap();
+    w.start_section(1).unwrap();
+    w.write_prime(&CurveId::Bls12_381.r_le()).unwrap();
+    // nWires, nPubOut, nPubIn, nPrvIn, nLabels, nConstraints.
+    for v in [4, 0, 0, 3] {
+        w.write_u32(v).unwrap();
+    }
+    w.write_u64(4).unwrap();
+    w.write_u32(1).unwrap();
+    w.end_section().unwrap();
+    w.start_section(2).unwrap();
+    let mut one = [0u8; 32];
+    one[0] = 1;
+    for signal in [1, 2, 3] {
+        w.write_u32(1).unwrap();
+        w.write_u32(signal).unwrap();
+        w.write_bytes(&one).unwrap();
+    }
+    w.end_section().unwrap();
+    w.start_section(3).unwrap();
+    for label in 0..4 {
+        w.write_u64(label).unwrap();
+    }
+    w.end_section().unwrap();
+    w.finish().unwrap();
+    let witness = [1u64, 2, 3, 6].map(Fr::from);
+    std::fs::write(
+        dir.join("circuit.wtns"),
+        snarkrs_formats::wtns::wtns_bytes(&witness),
+    )
+    .unwrap();
+}
+
+/// With no public signals `verifyProof` takes a `uint256[1]` that must hold zero, in our
+/// contract as in snarkjs 0.8's: each accepts the other's calldata, which are one line.
+#[test]
+fn a_circuit_with_no_public_signals_takes_one_zero() {
+    if !(have("solc") && have("anvil") && have("cast")) {
+        resources::skip("solc, anvil or cast is not installed");
+        return;
+    }
+    let dir = scratch("no-public");
+    write_private_circuit(&dir);
+    for line in [
+        "powersoftau new bls12381 3 new.ptau",
+        "powersoftau contribute new.ptau tau.ptau -e=entropy",
+        "powersoftau prepare phase2 tau.ptau pot.ptau",
+        "groth16 setup circuit.r1cs pot.ptau circuit_0.zkey",
+        "zkey contribute circuit_0.zkey circuit.zkey -e=entropy",
+        "zkey export solidityverifier circuit.zkey ours.sol",
+        "groth16 prove circuit.zkey circuit.wtns proof.json public.json --backend cpu",
+    ] {
+        snarkrs(&dir, line);
+    }
+    let text = snarkrs(&dir, "zkey export soliditycalldata public.json proof.json");
+    let valid = Calldata::parse(text.trim());
+    assert_eq!(valid.public, [BigUint::ZERO]);
+
+    let anvil = Anvil::start("prague", 2);
+    let mut contracts = vec![("ours", anvil.deploy(&compile(&dir.join("ours.sol"))))];
+    if resources::snarkjs_is("0.8.1") {
+        let js_run = |line: &str| {
+            run(resources::snarkjs()
+                .args(line.split_whitespace())
+                .current_dir(&dir))
+        };
+        js_run("zkey export solidityverifier circuit.zkey js.sol");
+        contracts.push(("snarkjs'", anvil.deploy(&compile(&dir.join("js.sol")))));
+        assert_eq!(
+            js_run("zkey export soliditycalldata public.json proof.json"),
+            text,
+            "calldata"
+        );
+    }
+    let tampered = |f: &dyn Fn(&mut Calldata)| {
+        let mut t = valid.clone();
+        f(&mut t);
+        t
+    };
+    for (whose, addr) in &contracts {
+        for (what, c, want) in [
+            ("valid", valid.clone(), true),
+            ("a public 1", tampered(&|t| t.public[0] += 1u8), false),
+            ("a public r", tampered(&|t| t.public[0] += r()), false),
+            (
+                "A replaced by C",
+                tampered(&|t| t.a = valid.c.clone()),
+                false,
+            ),
+        ] {
+            assert_eq!(anvil.call(addr, &c), want, "{whose} on {what}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }

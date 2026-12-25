@@ -32,8 +32,9 @@
 //! order `soliditycalldata` writes `_pB` in. The verification key's own G2 points are
 //! emitted in that order, the reverse of the `[c0, c1]` of `verification_key.json`.
 //!
-//! With `nPublic == 0` the signature above would carry a `uint[0]`, which solc rejects, so
-//! the parameter is dropped and the contract takes the three proof points alone.
+//! With `nPublic == 0` the signature above would carry a `uint[0]`, which solc rejects in
+//! the contract snarkjs writes, so the parameter is dropped and the contract takes the three
+//! proof points alone.
 //!
 //! Constants are read from inline assembly, which solc accepts from 0.6.x on, so the
 //! pragma's lower bound holds; the output is checked to compile on 0.6.12 and 0.8.20.
@@ -303,12 +304,13 @@ fn bls_g2_words(p: &snarkrs_field::bls12_381::G2Affine) -> Vec<String> {
 /// PAIRING_CHECK.
 ///
 /// snarkjs has a BLS12-381 contract from 0.8 on, whose `verifyProof` takes the same
-/// arguments when there is a public signal. The interface here is this crate's. It keeps the
-/// name, the contract name and the argument order of the BN254 one, with each `Fp`
-/// coordinate taking two words, EIP-2537's 64-byte encoding as `(hi, lo)`:
+/// arguments. The interface keeps the name, the contract name and the argument order of the
+/// BN254 one, with each `Fp` coordinate taking two words, EIP-2537's 64-byte encoding as
+/// `(hi, lo)`:
 ///
 /// * `verifyProof(uint256[4] calldata _pA, uint256[8] calldata _pB, uint256[4] calldata
-///   _pC, uint256[N] calldata _pubSignals) public view returns (bool)`;
+///   _pC, uint256[N] calldata _pubSignals) public view returns (bool)`, `N = nPublic`, but 1
+///   for a circuit with no public signals, whose one element must be zero;
 /// * `_pA`, `_pC` are `x_hi, x_lo, y_hi, y_lo`, and `_pB` is `x.c0, x.c1, y.c0, y.c1`,
 ///   each as `hi, lo`. That is `proof.json`'s order with nothing swapped, and the proof
 ///   points are copied to the precompile as they are.
@@ -395,12 +397,7 @@ fn render_bls12_381(
     }
     line!();
 
-    let pub_param = if n == 0 {
-        String::new()
-    } else {
-        format!(", uint256[{n}] calldata _pubSignals")
-    };
-    line!("    function verifyProof(uint256[4] calldata _pA, uint256[8] calldata _pB, uint256[4] calldata _pC{pub_param}) public view returns (bool valid) {{");
+    line!("    function verifyProof(uint256[4] calldata _pA, uint256[8] calldata _pB, uint256[4] calldata _pC, uint256[{}] calldata _pubSignals) public view returns (bool valid) {{", n.max(1));
     line!("        assembly {{");
     line!("            // Scratch past the free memory pointer; nothing is allocated after it.");
     line!("            // Four (G1, G2) pairs of 0x180 bytes each, then the MSM's input at q.");
@@ -419,7 +416,8 @@ fn render_bls12_381(
         }
     };
     if n == 0 {
-        line!("            // vk_x is IC0 alone.");
+        line!("            // No public signals: the one element must be zero, and vk_x is IC0.");
+        line!("            ok := iszero(calldataload(_pubSignals))");
         store(w, 0x300, "IC0", &G1_PARTS);
     } else {
         line!(
@@ -613,9 +611,10 @@ mod tests {
         assert_eq!(bls_g2_words(&G2Affine::zero()), vec!["0"; 8]);
     }
 
-    /// With no public signals there is no MSM: vk_x is IC0, stored straight into pair 2.
+    /// With no public signals there is no MSM: vk_x is IC0, stored straight into pair 2, and
+    /// the parameter is snarkjs' one zero.
     #[test]
-    fn bls12_381_no_public_signals_drops_the_parameter_and_the_msm() {
+    fn bls12_381_no_public_signals_takes_one_zero_and_drops_the_msm() {
         use snarkrs_field::bls12_381::{G1Affine, G2Affine};
         let g1 = G1Affine::generator();
         let g2 = G2Affine::generator();
@@ -631,8 +630,10 @@ mod tests {
             delta_g2: g2,
         };
         let src = render_bls12_381(&h, &[g1]);
-        assert!(src.contains("uint256[4] calldata _pC) public view returns (bool valid)"));
-        assert!(!src.contains("_pubSignals"));
+        assert!(src.contains(
+            "uint256[4] calldata _pC, uint256[1] calldata _pubSignals) public view returns (bool valid)"
+        ));
+        assert!(src.contains("ok := iszero(calldataload(_pubSignals))"));
         assert!(!src.contains("staticcall(gas(), 0x0c"));
         assert!(src.contains("mstore(add(p, 0x300), IC0_X_HI)"));
     }
