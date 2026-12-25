@@ -315,6 +315,7 @@ pub const COMMANDS: &[Command] = &[
 /// through untouched.
 pub const EXTRAS: &[&str] = &[
     "bench",
+    "speed",
     "trace",
     #[cfg(feature = "cuda")]
     "fft-bench",

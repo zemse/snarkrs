@@ -14,7 +14,7 @@ use crate::commands::zkey::{self, ZkeyCmd};
 use crate::{
     bench,
     cli::{self, Parsed},
-    log, BackendKind,
+    log, speed, BackendKind,
 };
 use anyhow::Result;
 use clap::builder::styling::{AnsiColor, Effects, Style, Styles};
@@ -92,6 +92,13 @@ enum Cmd {
     },
     /// Benchmark proving, cold and warm, verifying every proof.
     Bench(bench::Args),
+    /// Compare this machine's CPU and GPU, and suggest a backend for each phase.
+    ///
+    /// Operations a second of the arithmetic and of the kernels the commands run, for each
+    /// curve, then where to run phase 1, phase 2 and proving. It only prints: no command's
+    /// `--backend` changes. Two or three minutes for both curves, and a few hundred MB in
+    /// the temporary directory while it runs.
+    Speed(speed::Args),
     /// Print a deterministic execution trace, to diff two machines.
     ///
     /// Debugging only. It pins stage 10's blinders, so it emits no proof.json: see
@@ -382,6 +389,7 @@ fn run_cmd(cmd: Cmd) -> Result<u8> {
         Cmd::Wtns { cmd } => wtns::run(cmd),
         Cmd::File { cmd } => file::run(cmd),
         Cmd::Bench(args) => bench::run(args).map(|()| 0),
+        Cmd::Speed(args) => speed::run(args).map(|()| 0),
         Cmd::Trace {
             zkey,
             witness,

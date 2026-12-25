@@ -21,6 +21,7 @@ pub mod json;
 pub mod log;
 mod progress;
 pub mod publish;
+pub mod speed;
 
 pub use app::{run, run_embedded};
 

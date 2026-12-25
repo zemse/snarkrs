@@ -43,6 +43,8 @@
 //!   snarkrs bench  --artifacts DIR [--variant NAME]... [--reps 15] [--backend auto|cpu|...]
 //!                  [--mode cold-inprocess|cold-process|warm|both] [--csv out.csv]
 //!                  [--threads N]
+//!   snarkrs speed  [--curve bn128|bls12381|all] [--seconds N] [--backend cpu,metal,...]
+//!                  [--power N] [--json]
 //!   snarkrs trace  --zkey c.zkey --witness c.wtns [--backend cpu|wgpu|...] [--out t.txt]
 //!   snarkrs fft-bench --power N [--variants NAME,...] [--block-size N,...]  (cuda only)
 //! ```
