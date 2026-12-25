@@ -506,7 +506,7 @@ impl<C: CeremonyCurve> Ptau<C> {
         LAGRANGE_SECTIONS.iter().all(|&id| self.has_section(id))
     }
 
-    fn has_section(&self, id: u32) -> bool {
+    pub(crate) fn has_section(&self, id: u32) -> bool {
         self.file.sections().iter().any(|s| s.id == id)
     }
 

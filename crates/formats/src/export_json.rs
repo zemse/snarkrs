@@ -446,10 +446,11 @@ fn fq_dec<C: Curve>(b: &[u8]) -> Result<String, FormatError> {
 }
 
 /// `G1.toObject` (`wasm_curve.js:338-355`) of a stored LEM point.
-pub(crate) fn g1_object<C: Curve, W: Write>(
-    w: &mut JsonWriter<W>,
-    b: &[u8],
-) -> Result<(), FormatError> {
+///
+/// # Panics
+///
+/// Panics unless `b` is at least `2 * C::N8Q` long.
+pub fn g1_object<C: Curve, W: Write>(w: &mut JsonWriter<W>, b: &[u8]) -> Result<(), FormatError> {
     let n = C::N8Q;
     w.begin_array()?;
     if b[..2 * n].iter().all(|&x| x == 0) {
@@ -466,10 +467,11 @@ pub(crate) fn g1_object<C: Curve, W: Write>(
 }
 
 /// `G2.toObject` of a stored LEM point: three `Fq2` pairs, `c0` first.
-pub(crate) fn g2_object<C: Curve, W: Write>(
-    w: &mut JsonWriter<W>,
-    b: &[u8],
-) -> Result<(), FormatError> {
+///
+/// # Panics
+///
+/// Panics unless `b` is at least `4 * C::N8Q` long.
+pub fn g2_object<C: Curve, W: Write>(w: &mut JsonWriter<W>, b: &[u8]) -> Result<(), FormatError> {
     let n = C::N8Q;
     w.begin_array()?;
     if b[..4 * n].iter().all(|&x| x == 0) {

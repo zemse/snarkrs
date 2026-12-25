@@ -295,8 +295,8 @@ fn phase1_against_snarkjs(dir: &Path) -> PathBuf {
     sj(&["powersoftau", "verify", p(&f("prepared.ptau"))]);
 
     let prepared = Ptau::<C>::open(&f("prepared.ptau")).unwrap();
-    // 0.8 writes points as decimal coordinates; ours is 0.7.6's layout.
-    if resources::snarkjs_is("0.7.6") {
+    // Ours is 0.8's layout; 0.7.6 writes one number a point.
+    if resources::snarkjs_is("0.8.1") {
         let mut json = Vec::new();
         ptau_export_json(&prepared, &mut json, &mut std::io::sink()).unwrap();
         sj(&[

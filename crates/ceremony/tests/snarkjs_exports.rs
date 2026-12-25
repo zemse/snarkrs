@@ -453,12 +453,15 @@ fn ptau_export_json_matches_snarkjs() {
     if !have_snarkjs("ptau_export_json_matches_snarkjs") {
         return;
     }
-    if !resources::snarkjs_is("0.7.6") {
-        eprintln!("ptau export json: 0.8 writes points as decimal coordinates, ours is 0.7.6's");
+    if !resources::snarkjs_is("0.8.1") {
+        eprintln!("ptau export json: ours is 0.8's layout, 0.7.6 writes one number a point");
         return;
     }
     let out = scratch("ptau-json");
-    for ptau in ptau_fixtures("ptau_export_json_matches_snarkjs", &out) {
+    let mut files = ptau_fixtures("ptau_export_json_matches_snarkjs", &out);
+    // Not prepared, so without the Lagrange sections.
+    files.push(out.join("p2.ptau"));
+    for ptau in files {
         let theirs = out.join("snarkjs.json");
         let printed = snarkjs_ok(&[
             "powersoftau".as_ref(),

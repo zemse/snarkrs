@@ -775,8 +775,8 @@ fn inspection_commands_match_snarkjs() {
     ] {
         expect(&snarkrs(&dir, line), 0, line);
     }
-    // 0.8 writes points as decimal coordinates; ours is 0.7.6's layout.
-    if resources::snarkjs_is("0.7.6") {
+    // Ours is 0.8's layout; 0.7.6 writes one number a point.
+    if resources::snarkjs_is("0.8.1") {
         both("ptej pot.ptau pot.json", "ptej pot.ptau js_pot.json", 0);
         same_bytes(&dir, "pot.json", "js_pot.json");
     }
