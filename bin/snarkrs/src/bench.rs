@@ -582,7 +582,7 @@ fn epoch_ms() -> f64 {
 
 /// User plus system CPU time of every thread in this process so far, `G16_BENCH_CPU`'s
 /// measure of how much of the host a proof keeps busy. NaN where getrusage does not exist.
-fn process_cpu_ms() -> f64 {
+pub(crate) fn process_cpu_ms() -> f64 {
     #[cfg(unix)]
     {
         let mut u = std::mem::MaybeUninit::<libc::rusage>::zeroed();

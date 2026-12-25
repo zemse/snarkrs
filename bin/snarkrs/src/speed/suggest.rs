@@ -119,6 +119,67 @@ impl Prepare {
     }
 }
 
+/// How many times faster one side is than the other, and what the runs allow it to be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Range {
+    pub low: f64,
+    pub by: f64,
+    pub high: f64,
+}
+
+impl Range {
+    /// Of a side that took `slow` seconds over one that took `fast`. The second of each is
+    /// how sure its time is: the least an idle machine may take, as a share of it, 1 when
+    /// the runs agree and had every core. `margin` is how far the way both were carried to
+    /// this size may be off.
+    pub fn of(slow: (f64, f64), fast: (f64, f64), margin: f64) -> Range {
+        let by = slow.0 / fast.0;
+        Range {
+            low: by * slow.1 / margin,
+            by,
+            high: by / fast.1 * margin,
+        }
+    }
+
+    /// Whether the runs support a figure rather than a range.
+    fn close(&self) -> bool {
+        self.high <= 1.25 * self.low
+    }
+
+    /// Whether they support a range or less.
+    pub fn rough(&self) -> bool {
+        !self.close()
+    }
+
+    /// Whether they leave open which side is faster, or that it matters.
+    pub fn open(&self) -> bool {
+        self.low <= EVEN
+    }
+
+    /// `2.9x`, `2.1x to 3.8x` or `2.1x or more`; empty when even the side is open.
+    pub fn text(&self) -> String {
+        if self.open() {
+            String::new()
+        } else if self.close() {
+            format!("{:.1}x", self.by)
+        } else if self.high <= 2.0 * self.low {
+            format!("{:.1}x to {:.1}x", self.low, self.high)
+        } else {
+            format!("{:.1}x or more", self.low)
+        }
+    }
+
+    /// For the table: `2.93x`, or `~3x` where the runs do not support more.
+    pub fn cell(&self) -> String {
+        match self.by {
+            by if self.close() => format!("{by:.2}x"),
+            by if by < 2.0 => format!("~{by:.1}x"),
+            by if by < 10.0 => format!("~{by:.0}x"),
+            by => format!("~{:.0}x", (by / 10.0).round() * 10.0),
+        }
+    }
+}
+
 /// Where to run something, from each backend's seconds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
@@ -249,6 +310,29 @@ mod tests {
         // CUDA has no BN254 key scale: its contribution is the CPU's, its prepare CUDA's.
         assert_eq!(both(&Pick::Alone, &Pick::Faster(vec![Cuda], 9.0)), []);
         assert_eq!(both(&Pick::Alone, &even), [Cpu]);
+    }
+
+    #[test]
+    fn a_speedup_is_as_precise_as_its_runs() {
+        // Runs that agree on an idle machine.
+        let r = Range::of((2.9, 0.98), (1.0, 0.97), 1.0);
+        assert_eq!((r.text().as_str(), r.cell().as_str()), ("2.9x", "2.90x"));
+        // Scaled to another size, or runs a third apart.
+        let r = Range::of((2.9, 0.98), (1.0, 0.97), 1.2);
+        assert_eq!(
+            (r.text().as_str(), r.cell().as_str()),
+            ("2.4x to 3.6x", "~3x")
+        );
+        // A CPU that had a quarter of its cores: 12x says little more than which side.
+        let r = Range::of((12.0, 0.25), (1.0, 0.8), 1.0);
+        assert_eq!(
+            (r.text().as_str(), r.cell().as_str()),
+            ("3.0x or more", "~10x")
+        );
+        // Nor even that.
+        let r = Range::of((1.7, 0.25), (1.0, 0.8), 1.0);
+        assert!(r.open());
+        assert_eq!((r.text().as_str(), r.cell().as_str()), ("", "~1.7x"));
     }
 
     #[test]

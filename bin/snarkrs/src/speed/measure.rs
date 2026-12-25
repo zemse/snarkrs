@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
+use snarkrs_ceremony::progress::Progress;
 use snarkrs_ceremony::setup::{self, BaseTag, PointTerm, Slots};
 use snarkrs_ceremony::{contribute, phase1, transcript, KeySource};
 use snarkrs_field::CurveId;
@@ -15,9 +16,10 @@ use snarkrs_groth16::prove::prove_unchecked;
 use snarkrs_groth16::{Backend, PreparedCircuit, StageTimings};
 use snarkrs_msm::KeyScale;
 
+use super::clock::{Clock, Part};
 use super::ops::{self, Op, SpeedCurve};
 use super::report::{self, Table};
-use super::suggest::{Device, Line, Pick, Prepare};
+use super::suggest::{Device, Line, Pick, Prepare, Range};
 use super::synth::{self, Points, Scratch};
 use super::{ceremony, suggest, Args, Engine};
 use crate::{load_key, BackendKind, Key, OnePassLoad};
@@ -34,8 +36,40 @@ fn timed<T>(f: impl FnOnce() -> Result<T>) -> Result<f64> {
 /// What a measurement could not do, for the end of the table.
 type Notes = RefCell<Vec<String>>;
 
-/// Seconds, or a rate, of each backend that has it.
-pub type Times = Vec<(BackendKind, f64)>;
+/// The best of some runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Took {
+    pub seconds: f64,
+    /// The least an idle machine may take, as a share of it: [`suggest::Range::of`].
+    pub sure: f64,
+}
+
+impl Took {
+    /// As sure as the best and the next best of `runs` agree.
+    pub fn best(runs: &[f64]) -> Self {
+        Took {
+            seconds: runs.iter().copied().fold(f64::INFINITY, f64::min),
+            sure: agreement(runs),
+        }
+    }
+
+    /// `self`, then `next`.
+    fn then(self, next: Took) -> Took {
+        let seconds = self.seconds + next.seconds;
+        let least = self.seconds * self.sure + next.seconds * next.sure;
+        Took {
+            seconds,
+            sure: least / seconds,
+        }
+    }
+}
+
+/// The seconds of each backend that has it.
+pub type Times = Vec<(BackendKind, Took)>;
+
+pub fn of(times: &Times, kind: BackendKind) -> Option<Took> {
+    times.iter().find(|t| t.0 == kind).map(|t| t.1)
+}
 
 /// One run of a measurement on one backend: the seconds of it that count.
 type Runner<'a> = Box<dyn FnMut() -> Result<f64> + 'a>;
@@ -46,74 +80,107 @@ struct Lane<'a, K> {
     kind: BackendKind,
     budget: f64,
     run: Runner<'a>,
-    best: f64,
-    spent: f64,
-    runs: usize,
+    /// The runs so far, those that found the size among them.
+    runs: Vec<f64>,
 }
 
 impl<'a, K> Lane<'a, K> {
-    fn new(key: K, kind: BackendKind, budget: f64, run: Runner<'a>) -> Self {
+    fn new(key: K, kind: BackendKind, budget: f64, run: Runner<'a>, runs: Vec<f64>) -> Self {
         Lane {
             key,
             kind,
             budget,
             run,
-            best: f64::INFINITY,
-            spent: 0.0,
-            runs: 0,
+            runs,
         }
     }
 
+    /// Once its budget is spent on two runs that agree, or on three.
     fn done(&self) -> bool {
-        self.runs >= 2 && self.spent >= self.budget
+        let spent: f64 = self.runs.iter().sum();
+        let enough = self.runs.len() > 2 || self.runs.len() == 2 && agreement(&self.runs) > 0.9;
+        enough && spent >= self.budget
     }
 }
 
-/// The best seconds of each lane: a run each that is not counted, then turns until every
-/// lane has had its budget and two runs. A lane that fails is dropped with a note.
-fn race<K>(mut lanes: Vec<Lane<K>>, what: &str, notes: &Notes) -> Vec<(K, f64)> {
-    let mut warm = false;
+/// The best of `runs` as a share of the next best: how far the best can be trusted to be
+/// what the machine does. The first run, which may warm things up, is no exception, since
+/// a slow one is never the best.
+pub fn agreement(runs: &[f64]) -> f64 {
+    let mut runs = runs.to_vec();
+    runs.sort_by(f64::total_cmp);
+    match runs[..] {
+        [best, next, ..] => best / next,
+        _ => 0.5,
+    }
+}
+
+/// The best of each lane, by turns until every one is done. A lane that fails is dropped
+/// with a note.
+fn race<K>(mut lanes: Vec<Lane<K>>, what: &str, notes: &Notes, clock: &Clock) -> Vec<(K, Took)> {
+    // How much of the machine there was at the best moment of the first few turns.
+    let mut share: f64 = 0.0;
+    let mut probes = 4;
     while !lanes.iter().all(Lane::done) {
+        if probes > 0 {
+            share = share.max(clock.part(Part::Run, ops::idle_share));
+            probes -= 1;
+        }
         lanes.retain_mut(|lane| {
             if lane.done() {
                 return true;
             }
-            match (lane.run)() {
-                Ok(t) if warm => {
-                    lane.best = lane.best.min(t);
-                    lane.spent += t;
-                    lane.runs += 1;
+            match clock.part(Part::Run, || (lane.run)()) {
+                Ok(t) => {
+                    lane.runs.push(t);
+                    true
                 }
-                Ok(_) => {}
                 Err(e) => {
                     let note = format!("{} failed {what}: {e:#}", lane.kind.as_str());
                     notes.borrow_mut().push(note);
-                    return false;
+                    false
                 }
             }
-            true
         });
-        warm = true;
     }
-    lanes.into_iter().map(|l| (l.key, l.best)).collect()
+    let took = |lane: Lane<K>| {
+        let best = Took::best(&lane.runs);
+        let sure = best.sure.min(share);
+        (lane.key, Took { sure, ..best })
+    };
+    lanes.into_iter().map(took).collect()
+}
+
+/// Runs on the CPU at the sizes tried, by power.
+type Tried = Vec<(u32, f64)>;
+
+fn at(tried: &Tried, power: u32) -> Vec<f64> {
+    let at = tried.iter().filter(|t| t.0 == power);
+    at.map(|t| t.1).collect()
 }
 
 /// The largest power in `from..=to` whose run should fit in `budget` seconds, tried from
-/// the smallest up, each step as far as a time that doubles with the power allows.
+/// the smallest up, each step as far as a time that doubles with the power allows, and the
+/// runs that found it.
 fn largest(
     (from, to): (u32, u32),
     budget: f64,
     mut run: impl FnMut(u32) -> Result<f64>,
-) -> Result<u32> {
+) -> Result<(u32, Tried)> {
     let mut power = from;
-    // Not counted: the first run of anything also pays for what it is the first to touch.
-    run(from)?;
+    let mut tried = vec![(from, run(from)?)];
+    // The first run of anything also pays for what it is the first to touch.
+    if power < to && tried[0].1 < budget {
+        tried.push((from, run(from)?));
+    }
     loop {
-        let doublings = (budget / run(power)?.max(1e-9)).log2().floor();
+        let took = at(&tried, power).into_iter().fold(f64::INFINITY, f64::min);
+        let doublings = (budget / took.max(1e-9)).log2().floor();
         if power == to || doublings < 1.0 {
-            return Ok(power);
+            return Ok((power, tried));
         }
         power = (power + doublings.min(32.0) as u32).min(to);
+        tried.push((power, run(power)?));
     }
 }
 
@@ -128,18 +195,27 @@ struct Engines<C: SpeedCurve> {
     msm: Option<Box<C::Msm<'static>>>,
     /// Seconds each took to open here, compiling its shaders if this is their first run on
     /// the machine, and [`Engine::start`].
-    open: Vec<(Engine, f64, f64)>,
+    open: Vec<(Engine, f64, Took)>,
 }
 
 impl<C: SpeedCurve> Engines<C> {
     /// `None`, with a note, when the backend has nothing here; a note when it lacks some.
-    fn open(kind: BackendKind, notes: &Notes) -> Option<Self> {
+    fn open(kind: BackendKind, notes: &Notes, clock: &Clock) -> Option<Self> {
         let mut open = Vec::new();
         let mut missing = Vec::new();
+        // The CPU opens nothing, so one start of a process does for all.
+        let mut cpu = None;
         for engine in Engine::ALL {
-            match timed(|| engine.open::<C>(kind)) {
+            match clock.part(Part::Open, || timed(|| engine.open::<C>(kind))) {
                 Ok(here) => {
-                    let start = engine.start(C::ID, kind).unwrap_or(here);
+                    let start = match cpu {
+                        Some(start) => start,
+                        None => clock.part(Part::Start, || engine.start(C::ID, kind)),
+                    };
+                    if kind == BackendKind::Cpu {
+                        cpu = Some(start);
+                    }
+                    let start = start.unwrap_or(Took::best(&[here]));
                     open.push((engine, here, start));
                 }
                 Err(e) => missing.push((engine, format!("{e:#}"))),
@@ -157,7 +233,7 @@ impl<C: SpeedCurve> Engines<C> {
                 .push(format!("{} does not {what}: {why}", kind.as_str()));
         }
         let cer = ceremony(kind);
-        let engines = Engines {
+        let engines = clock.part(Part::Open, || Engines {
             kind,
             prover: C::backend(kind, false).ok(),
             one_pass: C::one_pass(kind, false).ok().flatten(),
@@ -165,7 +241,7 @@ impl<C: SpeedCurve> Engines<C> {
             fft: C::group_fft(cer).ok(),
             msm: C::msm(cer).ok(),
             open,
-        };
+        });
         if let Some(msm) = &engines.msm {
             C::ready(msm);
         }
@@ -173,9 +249,13 @@ impl<C: SpeedCurve> Engines<C> {
     }
 
     /// [`Engine::start`] of `engine`.
-    fn start(&self, engine: Engine) -> f64 {
+    fn start(&self, engine: Engine) -> Took {
         let open = self.open.iter().find(|o| o.0 == engine);
-        open.map_or(0.0, |o| o.2)
+        let none = Took {
+            seconds: 0.0,
+            sure: 1.0,
+        };
+        open.map_or(none, |o| o.2)
     }
 }
 
@@ -185,15 +265,23 @@ pub struct Row {
     /// log2 of the points, terms or domain, for a kernel.
     pub power: Option<u32>,
     pub unit: &'static str,
-    /// Units a second.
-    pub rates: Times,
+    /// Units a run, and its seconds.
+    pub units: f64,
+    pub times: Times,
     /// The GPU backends whose rate has the CPU's work in it.
     pub beside: Vec<BackendKind>,
 }
 
 impl Row {
+    /// Units a second.
     pub fn rate(&self, kind: BackendKind) -> Option<f64> {
-        self.rates.iter().find(|r| r.0 == kind).map(|r| r.1)
+        of(&self.times, kind).map(|t| self.units / t.seconds)
+    }
+
+    /// `kind`'s rate over the CPU's.
+    pub fn ratio(&self, kind: BackendKind) -> Option<Range> {
+        let of = |kind| of(&self.times, kind).map(|t| (t.seconds, t.sure));
+        Some(Range::of(of(BackendKind::Cpu)?, of(kind)?, 1.0))
     }
 }
 
@@ -210,15 +298,39 @@ pub struct Command {
     /// kernel.
     pub runs: Vec<(u32, Times)>,
     pub at: Vec<(BackendKind, TimeAt)>,
+    /// [`Took::sure`] of each, its start and its larger run.
+    pub sure: Vec<(BackendKind, f64)>,
 }
 
 impl Command {
-    pub fn times(&self, power: u32) -> Times {
+    pub fn times(&self, power: u32) -> Vec<(BackendKind, f64)> {
         self.at.iter().map(|(k, at)| (*k, at(power))).collect()
     }
 
     pub fn pick(&self, power: u32) -> Pick {
         Pick::of(&self.times(power))
+    }
+
+    /// How much faster the pick is than the best on the other side, `None` without one.
+    pub fn speedup(&self, power: u32) -> Option<Range> {
+        let Pick::Faster(kinds, _) = self.pick(power) else {
+            return None;
+        };
+        let cpu = kinds.contains(&BackendKind::Cpu);
+        let fastest = |cpu: bool| {
+            let times = self.times(power).into_iter();
+            let times = times.filter(|t| (t.0 == BackendKind::Cpu) == cpu);
+            let (kind, t) = times.min_by(|a, b| a.1.total_cmp(&b.1))?;
+            let sure = self.sure.iter().find(|s| s.0 == kind)?;
+            Some((t, sure.1))
+        };
+        // A tenth for each doubling past what ran. The model was within a quarter of most
+        // real runs of prepare phase2.
+        let margin = match self.runs.last() {
+            Some((ran, _)) => 1.1f64.powi(power.saturating_sub(*ran) as i32),
+            None => 1.25,
+        };
+        Some(Range::of(fastest(!cpu)?, fastest(cpu)?, margin))
     }
 
     /// The fastest GPU at `power` and the size it wins from.
@@ -248,11 +360,20 @@ struct Circuits<C: SpeedCurve> {
     zkey: Sizes<PathBuf>,
     witness: Sizes<Arc<[C::ScalarField]>>,
     prepared: Vec<(BackendKind, Sizes<Prepared<C>>)>,
+    /// The runs that found the sizes.
+    tried: Tried,
 }
 
-/// The largest kernel, a block or an MSM of `2^MAX`, and the largest files the commands run
-/// on: a ptau of that power is 144 MB on BN254 and 216 on BLS12-381.
+/// The largest files the commands run on: a ptau of that power is 144 MB on BN254 and 216
+/// on BLS12-381.
 const MAX: u32 = 17;
+
+/// The largest kernel, a block or an MSM of `2^KERNEL_MAX`.
+const KERNEL_MAX: u32 = 16;
+
+/// What [`Session::run`] measures one after another, for its progress: the engines, the
+/// keys, seven operations, eleven kernels and five commands.
+pub const STEPS: u64 = 2 + 7 + 11 + 5;
 
 /// The measurements of one curve.
 pub struct Session<'a, C: SpeedCurve> {
@@ -264,35 +385,47 @@ pub struct Session<'a, C: SpeedCurve> {
     dir: Scratch,
     table: Table,
     notes: Notes,
+    clock: Clock,
+    progress: &'a dyn Progress,
 }
 
 impl<'a, C: SpeedCurve> Session<'a, C> {
     /// Measures `kinds`, the CPU the first of them, prints what `args` asks for and returns
     /// the same as JSON.
-    pub fn run(args: &'a Args, kinds: &[BackendKind]) -> Result<Value> {
-        let notes = Notes::default();
-        let engines = kinds.iter().filter_map(|&k| Engines::<C>::open(k, &notes));
+    /// [`STEPS`] of `progress` go by.
+    pub fn run(args: &'a Args, kinds: &[BackendKind], progress: &'a dyn Progress) -> Result<Value> {
+        let (notes, clock) = (Notes::default(), Clock::default());
+        let engines = kinds.iter();
+        let engines = engines.filter_map(|&k| Engines::<C>::open(k, &notes, &clock));
         let engines: Vec<_> = engines.collect();
         let kinds: Vec<BackendKind> = engines.iter().map(|e| e.kind).collect();
         if kinds.len() == 1 {
             let why = "no GPU backend to compare with: these are the CPU's rates alone";
             notes.borrow_mut().push(why.to_string());
         }
+        let largest = args.power.clamp(KERNEL_MAX, MAX);
+        let (points, scalars) = clock.part(Part::Files, || {
+            (Points::new(largest), synth::scalars(1 << KERNEL_MAX))
+        });
         let mut s = Session {
             args,
             engines,
-            points: Points::new(MAX),
-            scalars: synth::scalars(1 << MAX),
+            points,
+            scalars,
             dir: Scratch::new()?,
             table: Table::new(C::ID, kinds, !args.json),
             notes,
+            clock,
+            progress,
         };
+        s.over("engines");
         s.operations();
         let context = || format!("on files in {}", s.dir.file("").display());
         let circuits = s.circuits().with_context(context)?;
         s.kernels(&circuits)?;
         let context = || format!("on files in {}", s.dir.file("").display());
         let commands = s.commands(&circuits).with_context(context)?;
+        s.clock.total(C::ID.display_name());
         let open: Vec<_> = s.engines[1..].iter().map(|e| (e.kind, &e.open)).collect();
         let notes = s.notes.borrow();
         if !args.json {
@@ -301,12 +434,22 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
         Ok(report::json(&s.table, &open, &commands, &notes, args.power))
     }
 
+    /// The step `what` is over.
+    fn over(&self, what: &str) {
+        self.clock.lap(what);
+        self.progress.advance(1);
+    }
+
     /// The raw operations, the scalar products of the GPUs that have them among them.
     fn operations(&mut self) {
         let budget = self.args.seconds;
         for op in Op::ALL {
+            // On half the budget: no suggestion rests on these.
             let step = || C::step(op, &self.points, &self.scalars);
-            let mut rates = vec![(BackendKind::Cpu, ops::all_cores(budget, step))];
+            let all = || ops::all_cores(budget / 2.0, step);
+            let (rate, sure) = self.clock.part(Part::Run, all);
+            let seconds = 1.0 / rate;
+            let mut times = vec![(BackendKind::Cpu, Took { seconds, sure })];
             // Enough products for a device to be worth its submission.
             let n = match op {
                 Op::G1Mul => 1 << 16,
@@ -321,49 +464,61 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
                     _ => None,
                 }?;
                 let run: Runner = Box::new(move || timed(|| Ok(run()?)));
-                Some(Lane::new(e.kind, e.kind, budget, run))
+                Some(Lane::new(e.kind, e.kind, budget / 2.0, run, Vec::new()))
             });
-            let best = race(lanes.collect(), op.name(), &self.notes);
-            rates.extend(best.into_iter().map(|(k, t)| (k, n as f64 / t)));
+            let best = race(lanes.collect(), op.name(), &self.notes, &self.clock);
+            times.extend(best.into_iter().map(|(kind, took)| {
+                let seconds = took.seconds / n as f64;
+                (kind, Took { seconds, ..took })
+            }));
             // BLS12-381's Metal products are shared with the CPU, BN254's are the GPU's.
             let beside = match C::ID {
-                CurveId::Bls12_381 if rates.len() > 1 => vec![BackendKind::Metal],
+                CurveId::Bls12_381 if times.len() > 1 => vec![BackendKind::Metal],
                 _ => vec![],
             };
             self.table.push(Row {
                 name: op.name(),
                 power: None,
                 unit: "",
-                rates,
+                units: 1.0,
+                times,
                 beside,
             });
+            self.over(op.name());
         }
     }
 
     /// One kernel on every backend that has it, at the largest of `powers` the CPU runs in
-    /// a third of the budget. A run at power `p` is `units(p)` of `unit`, and `lane` is one
-    /// backend's, or `None`.
+    /// a third of the budget. A run at power `p` is `units(p)` of `unit`, and `runner`
+    /// is one backend's, or `None`.
     fn kernel<'s>(
         &'s self,
         (name, unit): (&'static str, &'static str),
         powers: (u32, u32),
         beside: &[BackendKind],
         units: fn(u32) -> f64,
-        lane: impl Fn(&'s Engines<C>, u32) -> Option<Runner<'s>>,
+        runner: impl Fn(&'s Engines<C>, u32) -> Option<Runner<'s>>,
     ) -> Result<Row> {
         let budget = self.args.seconds;
-        let power = largest(powers, budget / 3.0, |p| {
-            lane(&self.engines[0], p).map_or(Ok(0.0), |mut run| run())
-        })?;
-        let lanes = self.engines.iter();
-        let lanes = lanes.filter_map(|e| Some(Lane::new(e.kind, e.kind, budget, lane(e, power)?)));
-        let best = race(lanes.collect(), name, &self.notes);
-        let rates = best.into_iter().map(|(k, t)| (k, units(power) / t));
+        let run = |p| runner(&self.engines[0], p).map_or(Ok(0.0), |mut run| run());
+        let (power, tried) = self
+            .clock
+            .part(Part::Size, || largest(powers, budget / 3.0, run))?;
+        let lanes = self.engines.iter().filter_map(|e| {
+            let tried = match e.kind {
+                BackendKind::Cpu => at(&tried, power),
+                _ => Vec::new(),
+            };
+            Some(Lane::new(e.kind, e.kind, budget, runner(e, power)?, tried))
+        });
+        let times = race(lanes.collect(), name, &self.notes, &self.clock);
+        self.over(name);
         Ok(Row {
             name,
             power: Some(power),
             unit,
-            rates: rates.collect(),
+            units: units(power),
+            times,
             beside: beside.to_vec(),
         })
     }
@@ -387,7 +542,7 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
         macro_rules! msm {
             ($name:expr, $group:ident, $call:ident) => {
                 let what = ($name, "points");
-                let row = self.kernel(what, (12, MAX), &[], POINTS, |e, p| {
+                let row = self.kernel(what, (12, KERNEL_MAX), &[], POINTS, |e, p| {
                     let msm = e.msm.as_deref()?;
                     let bases = &self.points.$group[..1 << p];
                     let scalars = &self.scalars[..1 << p];
@@ -411,7 +566,7 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
         macro_rules! scale {
             ($name:expr, $group:ident, $call:ident) => {
                 let what = ($name, "points");
-                let row = self.kernel(what, (12, 16), &[Metal], POINTS, |e, p| {
+                let row = self.kernel(what, (12, KERNEL_MAX), &[Metal], POINTS, |e, p| {
                     let key = e.key.as_deref()?;
                     let points = &self.points.$group[..1 << p];
                     Some(Box::new(move || {
@@ -425,7 +580,7 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
         macro_rules! sums {
             ($name:expr, $group:ident, $call:ident) => {
                 let what = ($name, "terms");
-                let row = self.kernel(what, (12, 16), sums, POINTS, |e, p| {
+                let row = self.kernel(what, (12, KERNEL_MAX), sums, POINTS, |e, p| {
                     let msm = e.msm.as_deref()?;
                     // Term `i` is point `i` by coefficient `i`.
                     let term = |i| PointTerm::new(BaseTag::TauG1, i as u32, Some(i as u64));
@@ -472,20 +627,27 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
     }
 
     /// The two sizes for a command whose files `make` writes and which it then runs on the
-    /// CPU: the larger as large as the budget allows, and at least four times the smaller.
-    fn fit(&self, make: impl Fn(u32) -> Result<f64>) -> Result<Sizes<u32>> {
+    /// CPU: the larger as large as the budget allows, and `least` whatever it takes.
+    fn fit(&self, least: u32, make: impl Fn(u32) -> Result<f64>) -> Result<(Sizes<u32>, Tried)> {
         let (small, cap) = self.sizes();
-        let large = largest((small, cap), self.args.seconds, &make)?;
-        if large < small + 2 {
-            make(small + 2)?;
-        }
-        Ok((small, large.max(small + 2)))
+        self.clock.part(Part::Size, || {
+            let (large, mut tried) = largest((small, cap), self.args.seconds, &make)?;
+            if large < least {
+                tried.push((least, make(least)?));
+            }
+            Ok(((small, large.max(least)), tried))
+        })
     }
 
     fn circuits(&self) -> Result<Circuits<C>> {
         let zkey = |p| self.dir.file(&format!("{p}.zkey"));
-        let powers = self.fit(|p| {
-            synth::write_zkey::<C>(&zkey(p), p, &self.points)?;
+        // A proof is short enough to run at the size it is asked for, or near it, and what
+        // it gains there does not follow from a small one.
+        let least = self.sizes().1.min(16);
+        let (powers, tried) = self.fit(least, |p| {
+            self.clock.part(Part::Files, || {
+                synth::write_zkey::<C>(&zkey(p), p, &self.points)
+            })?;
             prove_cold(&self.engines[0], &zkey(p), &synth::witness(p))
         })?;
         let mut prepared = Vec::new();
@@ -495,7 +657,9 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
                 let key = snarkrs_formats::ProvingKey::<C>::load(&zkey(p))?;
                 Ok(Arc::from(prover.prepare(key)?))
             };
-            match load(powers.0).and_then(|small| Ok((small, load(powers.1)?))) {
+            match self.clock.part(Part::Files, || {
+                load(powers.0).and_then(|small| Ok((small, load(powers.1)?)))
+            }) {
                 Ok(circuits) => prepared.push((e.kind, circuits)),
                 Err(why) => {
                     let note = format!("{} does not prove: {why:#}", e.kind.as_str());
@@ -504,8 +668,10 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
             }
         }
         let witness = |p| synth::witness(p).into();
+        self.over("keys");
         Ok(Circuits {
             powers,
+            tried,
             zkey: (zkey(powers.0), zkey(powers.1)),
             witness: (witness(powers.0), witness(powers.1)),
             prepared,
@@ -518,61 +684,80 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
         let r1cs = |p| self.dir.file(&format!("{p}.r1cs"));
         let write_ptau = |p| match ptau(p).exists() {
             true => Ok(()),
-            false => synth::write_ptau(&ptau(p), p, &self.points),
+            false => self
+                .clock
+                .part(Part::Files, || synth::write_ptau(&ptau(p), p, &self.points)),
         };
         let out = self.dir.file("out");
+        // Four times the smaller size.
+        let least = self.sizes().0 + 2;
         let (one, two, proving) = ("phase 1", "phase 2", "proving");
         let (contribute, setup) = (Some(Engine::Contribute), Some(Engine::Setup));
 
-        let powers = self.fit(|p| {
+        let (powers, tried) = self.fit(least, |p| {
             write_ptau(p)?;
             contribute_ptau::<C>(C::cpu_key_scale(), &ptau(p), &out)
         })?;
         let ptaus = (ptau(powers.0), ptau(powers.1));
         let name = "powersoftau contribute";
-        let contribute_ptau = self.command((one, name), contribute, powers, |e, large| {
-            let (key, ptau) = (e.key.as_deref()?, side(large, &ptaus).clone());
-            let out = out.clone();
-            Some(Box::new(move || contribute_ptau::<C>(key, &ptau, &out)))
-        });
+        let contribute_ptau =
+            self.command((one, name), contribute, (powers, &tried), |e, large| {
+                let (key, ptau) = (e.key.as_deref()?, side(large, &ptaus).clone());
+                let out = out.clone();
+                Some(Box::new(move || contribute_ptau::<C>(key, &ptau, &out)))
+            });
 
-        let powers = self.fit(|p| {
+        let (powers, tried) = self.fit(least, |p| {
             write_ptau(p)?;
-            synth::write_r1cs::<C>(&r1cs(p), p)?;
+            self.clock
+                .part(Part::Files, || synth::write_r1cs::<C>(&r1cs(p), p))?;
             set_up::<C>(C::cpu_msm().as_ref(), &r1cs(p), &ptau(p), &out)
         })?;
         let ptaus = (ptau(powers.0), ptau(powers.1));
         let r1css = (r1cs(powers.0), r1cs(powers.1));
-        let set_up = self.command((two, "groth16 setup"), setup, powers, |e, large| {
-            let msm = e.msm.as_deref()?;
-            let (r1cs, ptau) = (side(large, &r1css).clone(), side(large, &ptaus).clone());
-            let out = out.clone();
-            Some(Box::new(move || set_up::<C>(msm, &r1cs, &ptau, &out)))
-        });
+        let set_up = self.command(
+            (two, "groth16 setup"),
+            setup,
+            (powers, &tried),
+            |e, large| {
+                let msm = e.msm.as_deref()?;
+                let (r1cs, ptau) = (side(large, &r1css).clone(), side(large, &ptaus).clone());
+                let out = out.clone();
+                Some(Box::new(move || set_up::<C>(msm, &r1cs, &ptau, &out)))
+            },
+        );
 
         let zkey = |p| self.dir.file(&format!("{p}.zkey"));
-        let powers = self.fit(|p| {
+        let (powers, tried) = self.fit(least, |p| {
             if !zkey(p).exists() {
-                synth::write_zkey::<C>(&zkey(p), p, &self.points)?;
+                self.clock.part(Part::Files, || {
+                    synth::write_zkey::<C>(&zkey(p), p, &self.points)
+                })?;
             }
             contribute_zkey::<C>(C::cpu_key_scale(), &zkey(p), &out)
         })?;
         let zkeys = (zkey(powers.0), zkey(powers.1));
         let name = "zkey contribute";
-        let contribute_zkey = self.command((two, name), contribute, powers, |e, large| {
-            let (key, zkey) = (e.key.as_deref()?, side(large, &zkeys).clone());
-            let out = out.clone();
-            Some(Box::new(move || contribute_zkey::<C>(key, &zkey, &out)))
-        });
+        let contribute_zkey =
+            self.command((two, name), contribute, (powers, &tried), |e, large| {
+                let (key, zkey) = (e.key.as_deref()?, side(large, &zkeys).clone());
+                let out = out.clone();
+                Some(Box::new(move || contribute_zkey::<C>(key, &zkey, &out)))
+            });
         let (engine, powers) = (Some(Engine::Prove), circuits.powers);
-        let cold = self.command((proving, "groth16 prove"), engine, powers, |e, large| {
-            e.prover.as_ref()?;
-            let zkey = side(large, &circuits.zkey).clone();
-            let witness = side(large, &circuits.witness).clone();
-            Some(Box::new(move || prove_cold(e, &zkey, &witness)))
-        });
+        let cold = self.command(
+            (proving, "groth16 prove"),
+            engine,
+            (powers, &circuits.tried),
+            |e, large| {
+                e.prover.as_ref()?;
+                let zkey = side(large, &circuits.zkey).clone();
+                let witness = side(large, &circuits.witness).clone();
+                Some(Box::new(move || prove_cold(e, &zkey, &witness)))
+            },
+        );
         let name = "a proof, the key loaded";
-        let warm = self.command((proving, name), None, powers, |e, large| {
+        let warm = self.command((proving, name), None, (powers, &Vec::new()), |e, large| {
             let (_, circuit) = circuits.prepared.iter().find(|c| c.0 == e.kind)?;
             let circuit = side(large, circuit).clone();
             let witness = side(large, &circuits.witness).clone();
@@ -583,6 +768,7 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
             name: "powersoftau prepare phase2",
             flag: true,
             runs: Vec::new(),
+            sure: self.prepare_sure(),
             at: self.prepare_phase2(),
         };
         Ok(vec![
@@ -602,44 +788,71 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
         &self,
         (phase, name): (&'static str, &'static str),
         engine: Option<Engine>,
-        powers: Sizes<u32>,
+        (powers, tried): (Sizes<u32>, &Tried),
         run: impl for<'e> Fn(&'e Engines<C>, bool) -> Option<Runner<'e>>,
     ) -> Command {
         // Both sizes in one race, so that what else the machine does falls on both.
         let budget = self.args.seconds;
+        let sizes = [(false, powers.0, budget / 2.0), (true, powers.1, budget)];
         let lanes = self.engines.iter().flat_map(|e| {
-            [(false, budget / 2.0), (true, budget)].map(|(large, budget)| {
-                let run = run(e, large)?;
-                Some(Lane::new((e.kind, large), e.kind, budget, run))
+            sizes.map(|(large, power, budget)| {
+                let tried = match e.kind {
+                    BackendKind::Cpu => at(tried, power),
+                    _ => Vec::new(),
+                };
+                Some(Lane::new(
+                    (e.kind, large),
+                    e.kind,
+                    budget,
+                    run(e, large)?,
+                    tried,
+                ))
             })
         });
-        let best = race(lanes.flatten().collect(), name, &self.notes);
-        let of = |large| -> Times {
-            let of = best.iter().filter(|((_, l), _)| *l == large);
-            of.map(|&((kind, _), t)| (kind, t)).collect()
+        let best = race(lanes.flatten().collect(), name, &self.notes, &self.clock);
+        self.over(name);
+        let side = |large| -> Times {
+            let side = best.iter().filter(|((_, l), _)| *l == large);
+            side.map(|&((kind, _), t)| (kind, t)).collect()
         };
-        let (small, large) = (of(false), of(true));
-        let of = |times: &Times, kind| times.iter().find(|t| t.0 == kind).map(|t| t.1);
-        let at = self.engines.iter().filter_map(|e| {
-            let small = (powers.0, of(&small, e.kind)?);
+        let (small, large) = (side(false), side(true));
+        let both = |kind| Some((of(&small, kind)?, of(&large, kind)?));
+        let ran = self.engines.iter().filter_map(|e| Some((e, both(e.kind)?)));
+        let times = ran.clone().map(|(e, (small, large))| {
             // The CPU has little to do before the work; a device's submissions, and the
             // sizes it leaves to the CPU, can be all of a small run.
             let most = match e.kind {
                 BackendKind::Cpu => 0.5,
                 _ => 1.0,
             };
-            let line = Line::through(small, (powers.1, of(&large, e.kind)?), most);
-            let start = engine.map_or(0.0, |engine| e.start(engine));
+            let (small, large) = ((powers.0, small.seconds), (powers.1, large.seconds));
+            let line = Line::through(small, large, most);
+            let start = engine.map_or(0.0, |engine| e.start(engine).seconds);
             let at: TimeAt = Box::new(move |power| start + line.at(power));
-            Some((e.kind, at))
+            (e.kind, at)
+        });
+        let sure = ran.clone().map(|(e, (_, large))| {
+            let all = engine.map_or(large, |engine| e.start(engine).then(large));
+            (e.kind, all.sure)
         });
         Command {
             phase,
             name,
             flag: engine.is_some(),
-            at: at.collect(),
+            at: times.collect(),
+            sure: sure.collect(),
             runs: vec![(powers.0, small), (powers.1, large)],
         }
+    }
+
+    /// [`Took::sure`] of the rates [`Self::prepare_phase2`] adds up, the worse of the two.
+    fn prepare_sure(&self) -> Vec<(BackendKind, f64)> {
+        let sure = |kind| {
+            let sure = |name| Some(of(&self.table.row(name)?.times, kind)?.sure);
+            Some(f64::min(sure("group FFT G1")?, sure("group FFT G2")?))
+        };
+        let kinds = self.engines.iter().map(|e| e.kind);
+        kinds.filter_map(|k| Some((k, sure(k)?))).collect()
     }
 
     /// [`Prepare`] on each backend with a group FFT, from the table's rates of it.
@@ -660,7 +873,7 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
                         rate: rates(kind)?,
                         min_block,
                         beside,
-                        open: e.start(Engine::Prepare),
+                        open: e.start(Engine::Prepare).seconds,
                     })
                 }
             };
@@ -732,4 +945,52 @@ fn prove_warm<C: SpeedCurve>(
         let mut t = StageTimings::default();
         Ok(prove_unchecked(circuit, witness, &mut rng, &mut t)?)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_best_run_is_as_sure_as_the_next_agrees() {
+        let took = Took::best(&[3.0, 1.0, 1.25]);
+        assert_eq!((took.seconds, took.sure), (1.0, 0.8));
+        // One run agrees with nothing.
+        assert_eq!(Took::best(&[1.0]).sure, 0.5);
+        // A start of 1 s, sure to a half, before 3 s that are sure.
+        let both = Took::best(&[1.0]).then(Took::best(&[3.0, 3.0]));
+        assert_eq!((both.seconds, both.sure), (4.0, 3.5 / 4.0));
+    }
+
+    #[test]
+    fn a_race_ends_on_two_runs_that_agree_or_three() {
+        let race = |times: &'static [f64]| {
+            let mut next = times.iter();
+            let mut ran = 0;
+            let run = || {
+                ran += 1;
+                Ok(*next.next().expect("a run too many"))
+            };
+            let kind = BackendKind::Cpu;
+            let lanes = vec![Lane::new((), kind, 0.5, Box::new(run), Vec::new())];
+            let best = race(lanes, "a test", &Notes::default(), &Clock::default());
+            (best[0].1.seconds, ran)
+        };
+        assert_eq!(race(&[1.0, 1.05]), (1.0, 2));
+        assert_eq!(race(&[1.0, 2.0, 1.5]), (1.0, 3));
+        // The budget first.
+        assert_eq!(race(&[0.125, 0.125, 0.125, 0.125]), (0.125, 4));
+    }
+
+    #[test]
+    fn the_size_is_the_largest_that_fits_and_its_runs_are_kept() {
+        let run = |p: u32| Ok(f64::from(1u32 << p));
+        let (power, tried) = largest((3, 9), 100.0, run).unwrap();
+        assert_eq!(power, 6);
+        assert_eq!(tried, [(3, 8.0), (3, 8.0), (6, 64.0)]);
+        assert_eq!(at(&tried, 6), [64.0]);
+        // Too slow at the smallest: once, and no larger.
+        assert_eq!(largest((3, 9), 5.0, run).unwrap(), (3, vec![(3, 8.0)]));
+        assert_eq!(largest((3, 5), 1e9, run).unwrap().0, 5);
+    }
 }

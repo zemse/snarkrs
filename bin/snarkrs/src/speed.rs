@@ -14,11 +14,14 @@
 //!   prepare phase2` alone is worked out from its kernel, since the sizes a second allows
 //!   are not the ones a device is for.
 //!
-//! A rate is the best of the runs that fit in `--seconds`, after one that is not counted, and
-//! the backends take turns, so what else the machine does falls on all of them ([`measure`]).
+//! A rate is the best of the runs that fit in `--seconds`, two at least, and the backends
+//! take turns, so what else the machine does falls on all of them ([`measure`]). A speedup is
+//! given as closely as the runs agreed and had the cores to themselves
+//! ([`suggest::Range`]). `-v` says where the time went ([`clock`]).
 //! A GPU backend is rarely the GPU alone: several commands give the CPU a share of the work,
 //! and the table marks the rates where both ran ([`report`]).
 
+mod clock;
 mod measure;
 mod ops;
 mod report;
@@ -31,8 +34,8 @@ use anyhow::Result;
 use serde_json::json;
 use snarkrs_field::{bls12_381::Bls12_381, Bn254, CurveId};
 
-use crate::{cli, log, BackendKind, CeremonyKind};
-use measure::Session;
+use crate::{cli, log, progress, BackendKind, CeremonyKind};
+use measure::{Session, Took};
 use ops::SpeedCurve;
 
 #[derive(clap::Args, Debug)]
@@ -40,8 +43,9 @@ pub struct Args {
     /// bn128 (also bn254, alt_bn128), bls12381 or all.
     #[arg(long, value_name = "CURVE", default_value = "all", value_parser = curves)]
     pub curve: Curves,
-    /// Seconds each backend gets for each measurement.
-    #[arg(long, value_name = "N", default_value_t = 1.0, value_parser = seconds)]
+    /// Seconds each backend gets for each measurement, twice or three times at least one
+    /// run. 1 is steadier, runs the commands at larger sizes and takes three times as long.
+    #[arg(long, value_name = "N", default_value_t = 0.25, value_parser = seconds)]
     pub seconds: f64,
     /// The backends to compare with the CPU, comma separated. Default: every one this
     /// binary has that opens.
@@ -105,11 +109,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Seconds a process of its own takes to start and open it on `kind`, the better of
-    /// two, the shaders compiled and in the system's cache: this process has opened it.
+    /// Seconds a process of its own takes to start and open it on `kind`, the best of two
+    /// that agree or of five, the shaders compiled and in the system's cache: this process
+    /// has opened it.
     /// `None` where this is not the `snarkrs` binary and starting it would run another
     /// program, as in a host that embeds the command line.
-    fn start(self, curve: CurveId, kind: BackendKind) -> Option<f64> {
+    fn start(self, curve: CurveId, kind: BackendKind) -> Option<Took> {
         let exe = std::env::current_exe().ok()?;
         if exe.file_stem()? != "snarkrs" {
             return None;
@@ -126,7 +131,11 @@ impl Engine {
                 .ok()?;
             status.success().then(|| start.elapsed().as_secs_f64())
         };
-        Some(run()?.min(run()?))
+        let mut runs = vec![run()?, run()?];
+        while runs.len() < 5 && measure::agreement(&runs) < 0.9 {
+            runs.push(run()?);
+        }
+        Some(Took::best(&runs))
     }
 }
 
@@ -184,22 +193,25 @@ pub fn run(args: Args) -> Result<()> {
         ));
     }
     if !args.json {
-        println!(
+        log::info(format!(
             "{threads} CPU threads, {} s a measurement, the best run of each",
             args.seconds
-        );
+        ));
     }
     let ids = match args.curve {
         Curves::All => CurveId::ALL.to_vec(),
         Curves::One(id) => vec![id],
     };
-    let mut reports = Vec::new();
-    for id in ids {
-        reports.push(match id {
-            CurveId::Bn254 => Session::<Bn254>::run(&args, &kinds),
-            CurveId::Bls12_381 => Session::<Bls12_381>::run(&args, &kinds),
-        }?);
-    }
+    let reports = progress::report(|progress| {
+        let curve = |id: &CurveId| {
+            progress.phase(&format!("measuring {id}"), Some(measure::STEPS));
+            match id {
+                CurveId::Bn254 => Session::<Bn254>::run(&args, &kinds, progress),
+                CurveId::Bls12_381 => Session::<Bls12_381>::run(&args, &kinds, progress),
+            }
+        };
+        ids.iter().map(curve).collect::<Result<Vec<_>>>()
+    })?;
     if args.json {
         let report = json!({
             "threads": threads,
@@ -252,10 +264,10 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_every_curve_for_a_second_a_measurement() {
+    fn the_defaults_are_every_curve_for_a_quarter_second_a_measurement() {
         let args = parse("").unwrap();
         assert_eq!(args.curve, Curves::All);
-        assert_eq!((args.seconds, args.power, args.json), (1.0, 16, false));
+        assert_eq!((args.seconds, args.power, args.json), (0.25, 16, false));
         assert!(args.backend.is_empty());
     }
 
@@ -294,11 +306,25 @@ mod tests {
         assert_eq!(wanted(&[]).contains(&Wgpu), cfg!(feature = "wgpu"));
     }
 
+    #[derive(Default)]
+    struct Steps(std::sync::atomic::AtomicU64);
+
+    impl snarkrs_ceremony::progress::Progress for Steps {
+        fn phase(&self, _: &str, _: Option<u64>) {}
+        fn advance(&self, steps: u64) {
+            self.0
+                .fetch_add(steps, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Every measurement, on the CPU alone, for as short as each allows.
     #[test]
     fn a_very_short_run_measures_and_suggests() {
         let args = parse("--curve bn128 --backend cpu --seconds 0.001 --power 10 --json");
-        let report = Session::<Bn254>::run(&args.unwrap(), &[BackendKind::Cpu]).unwrap();
+        let args = args.unwrap();
+        let steps = Steps::default();
+        let report = Session::<Bn254>::run(&args, &[BackendKind::Cpu], &steps).unwrap();
+        assert_eq!(steps.0.into_inner(), measure::STEPS);
         assert_eq!(report["curve"], "bn128");
         let rates = report["rates"].as_array().unwrap();
         assert!(rates.len() > 10);

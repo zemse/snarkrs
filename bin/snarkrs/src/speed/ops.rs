@@ -17,6 +17,7 @@ use snarkrs_msm::xyzz::{RawCurve, Xyzz};
 use snarkrs_msm::{glv, AccelError};
 
 use super::synth::Points;
+use crate::bench::process_cpu_ms;
 use crate::curve::{CliCeremony, CliCurve};
 
 /// A single operation, in the table's order.
@@ -76,10 +77,10 @@ fn chains<T: Copy>(seeds: impl Fn(usize) -> T, op: impl Fn(T) -> T) -> u64 {
     (ROUNDS * CHAINS) as u64
 }
 
-/// The most operations a second the whole rayon pool does: the best of five slices of
-/// `seconds`, after one that is not counted. Each thread times itself, so the slower cores
-/// of a machine with two kinds do not hold the count of the faster ones.
-pub fn all_cores(seconds: f64, step: impl Fn() -> u64 + Sync) -> f64 {
+/// The most operations a second the whole rayon pool does, over five slices of `seconds`,
+/// and the share of the cores the pool had meanwhile ([`share`]). Each thread times itself,
+/// so the slower cores of a machine with two kinds do not hold the count of the faster ones.
+pub fn all_cores(seconds: f64, step: impl Fn() -> u64 + Sync) -> (f64, f64) {
     const SLICES: u32 = 5;
     let slice = Duration::from_secs_f64(seconds) / SLICES;
     let rate = || -> f64 {
@@ -92,8 +93,41 @@ pub fn all_cores(seconds: f64, step: impl Fn() -> u64 + Sync) -> f64 {
         });
         threads.iter().sum()
     };
-    rate();
-    (0..SLICES).map(|_| rate()).fold(0.0, f64::max)
+    (0..SLICES)
+        .map(|_| {
+            let mut best = 0.0;
+            let share = share(|| best = rate());
+            (best, share)
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .expect("five slices")
+}
+
+/// The CPU time this process took over `busy`, which keeps every thread of the pool at
+/// work, as a share of all of it: 1 on an idle machine, less by what others run. 1 where
+/// the system does not say.
+pub fn share(busy: impl FnOnce()) -> f64 {
+    let (start, cpu) = (Instant::now(), process_cpu_ms());
+    busy();
+    let cpu = (process_cpu_ms() - cpu) / 1e3;
+    let all = start.elapsed().as_secs_f64() * rayon::current_num_threads() as f64;
+    match cpu / all {
+        share if share.is_finite() => share.clamp(0.05, 1.0),
+        _ => 1.0,
+    }
+}
+
+/// [`share`] of a few milliseconds of nothing.
+pub fn idle_share() -> f64 {
+    const SPIN: Duration = Duration::from_millis(8);
+    share(|| {
+        rayon::broadcast(|_| {
+            let start = Instant::now();
+            while start.elapsed() < SPIN {
+                std::hint::spin_loop();
+            }
+        });
+    })
 }
 
 /// A curve `speed` measures.
@@ -342,8 +376,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
             1
         };
-        let rate = all_cores(0.01, step);
+        let (rate, share) = all_cores(0.01, step);
         let threads = rayon::current_num_threads() as f64;
         assert!(rate > 0.0 && rate <= 1000.0 * threads, "{rate}");
+        assert!(share <= 1.0, "{share}");
     }
 }

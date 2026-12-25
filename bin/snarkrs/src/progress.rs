@@ -28,14 +28,30 @@ const REDRAW: Duration = Duration::from_millis(100);
 /// Run `command` with a sink that reports it on stderr. The line is gone, and nothing more
 /// is printed, when this returns, whatever `command` returned.
 pub(crate) fn watch<R>(command: impl FnOnce(ProgressSink) -> R) -> R {
+    watched(|watched| command(watched.map_or(ProgressSink::none(), ProgressSink::shared)))
+}
+
+/// [`watch`] for a command that reports to it itself.
+pub(crate) fn report<R>(command: impl FnOnce(&dyn Progress) -> R) -> R {
+    struct Nobody;
+    impl Progress for Nobody {
+        fn phase(&self, _: &str, _: Option<u64>) {}
+        fn advance(&self, _: u64) {}
+    }
+    watched(|watched| match watched {
+        Some(watched) => command(watched.as_ref()),
+        None => command(&Nobody),
+    })
+}
+
+fn watched<R>(command: impl FnOnce(Option<Arc<Watched>>) -> R) -> R {
     if log::env_set("SNARKRS_NO_PROGRESS") {
-        return command(ProgressSink::none());
+        return command(None);
     }
     // A dumb terminal cannot go back over a line.
     let in_place =
         std::io::stderr().is_terminal() && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
     let watched = Arc::new(Watched::new(in_place));
-    let sink = ProgressSink::shared(watched.clone());
     // Without a thread to redraw it, there is no progress rather than no command.
     let ticker = {
         let watched = watched.clone();
@@ -44,7 +60,7 @@ pub(crate) fn watch<R>(command: impl FnOnce(ProgressSink) -> R) -> R {
             .spawn(move || watched.tick())
     };
     let _over = Over(&watched, ticker.ok());
-    command(sink)
+    command(Some(watched.clone()))
 }
 
 /// Stops the ticker and clears its line when the command ends, by a panic too.
