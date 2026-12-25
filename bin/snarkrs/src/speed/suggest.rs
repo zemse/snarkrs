@@ -122,9 +122,9 @@ impl Prepare {
 /// Where to run something, from each backend's seconds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
-    /// One backend, and how many times faster it is than the best on the other side: a GPU
-    /// than the CPU, the CPU than the best GPU.
-    One(BackendKind, f64),
+    /// These, one unless GPUs tie, and how many times faster the fastest is than the best on
+    /// the other side: a GPU than the CPU, the CPU than the best GPU.
+    Faster(Vec<BackendKind>, f64),
     /// These are within [`EVEN`] of the fastest, the CPU among them.
     Even(Vec<BackendKind>),
     /// Only the CPU was timed.
@@ -140,25 +140,22 @@ impl Pick {
                 .filter(|(k, _)| (*k == BackendKind::Cpu) == cpu)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
         };
-        let (Some(&(_, cpu)), Some(&(kind, gpu))) = (fastest(true), fastest(false)) else {
+        let (Some(&(_, cpu)), Some(&(_, gpu))) = (fastest(true), fastest(false)) else {
             return Pick::Alone;
         };
-        if cpu.max(gpu) <= EVEN * cpu.min(gpu) {
-            let even = |t: f64| t <= EVEN * cpu.min(gpu);
-            let kinds = times.iter().filter(|&&(_, t)| even(t)).map(|&(k, _)| k);
-            return Pick::Even(kinds.collect());
-        }
-        match cpu < gpu {
-            true => Pick::One(BackendKind::Cpu, gpu / cpu),
-            false => Pick::One(kind, cpu / gpu),
+        let even = |t: f64| t <= EVEN * cpu.min(gpu);
+        let kinds = times.iter().filter(|&&(_, t)| even(t)).map(|&(k, _)| k);
+        let kinds = kinds.collect();
+        match (even(cpu), even(gpu)) {
+            (true, true) => Pick::Even(kinds),
+            _ => Pick::Faster(kinds, cpu.max(gpu) / cpu.min(gpu)),
         }
     }
 
     /// The backends it leaves open, for [`agree`].
     pub fn kinds(&self) -> Vec<BackendKind> {
         match self {
-            Pick::One(k, _) => vec![*k],
-            Pick::Even(kinds) => kinds.clone(),
+            Pick::Faster(kinds, _) | Pick::Even(kinds) => kinds.clone(),
             Pick::Alone => vec![BackendKind::Cpu],
         }
     }
@@ -200,8 +197,11 @@ mod tests {
     fn picks_from_tables_of_times() {
         for (times, want) in [
             // The GPU stronger, the CPU stronger, and a tie either way round.
-            (vec![(Cpu, 3.0), (Metal, 1.0)], Pick::One(Metal, 3.0)),
-            (vec![(Cpu, 1.0), (Metal, 2.0)], Pick::One(Cpu, 2.0)),
+            (
+                vec![(Cpu, 3.0), (Metal, 1.0)],
+                Pick::Faster(vec![Metal], 3.0),
+            ),
+            (vec![(Cpu, 1.0), (Metal, 2.0)], Pick::Faster(vec![Cpu], 2.0)),
             (
                 vec![(Cpu, 1.0), (Metal, 1.09)],
                 Pick::Even(vec![Cpu, Metal]),
@@ -215,11 +215,16 @@ mod tests {
             // Two GPUs: the faster one, and the CPU's lead is over it.
             (
                 vec![(Cpu, 4.0), (Metal, 1.0), (Wgpu, 2.0)],
-                Pick::One(Metal, 4.0),
+                Pick::Faster(vec![Metal], 4.0),
             ),
             (
                 vec![(Cpu, 1.0), (Metal, 3.0), (Wgpu, 2.0)],
-                Pick::One(Cpu, 2.0),
+                Pick::Faster(vec![Cpu], 2.0),
+            ),
+            // Two GPUs even with each other are not told apart.
+            (
+                vec![(Cpu, 4.0), (Metal, 1.05), (Wgpu, 1.0)],
+                Pick::Faster(vec![Metal, Wgpu], 4.0),
             ),
             // A tie names only those in it.
             (
@@ -233,8 +238,8 @@ mod tests {
 
     #[test]
     fn a_phase_whose_commands_disagree_has_no_one_backend() {
-        let metal = Pick::One(Metal, 3.0);
-        let cpu = Pick::One(Cpu, 2.0);
+        let metal = Pick::Faster(vec![Metal], 3.0);
+        let cpu = Pick::Faster(vec![Cpu], 2.0);
         let even = Pick::Even(vec![Cpu, Metal]);
         let both = |a: &Pick, b: &Pick| agree(&[a.clone(), b.clone()]);
         assert_eq!(both(&metal, &metal), [Metal]);
@@ -242,7 +247,7 @@ mod tests {
         assert_eq!(both(&even, &even), [Cpu, Metal]);
         assert_eq!(both(&metal, &cpu), []);
         // CUDA has no BN254 key scale: its contribution is the CPU's, its prepare CUDA's.
-        assert_eq!(both(&Pick::Alone, &Pick::One(Cuda, 9.0)), []);
+        assert_eq!(both(&Pick::Alone, &Pick::Faster(vec![Cuda], 9.0)), []);
         assert_eq!(both(&Pick::Alone, &even), [Cpu]);
     }
 

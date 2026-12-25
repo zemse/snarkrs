@@ -169,7 +169,7 @@ pub fn json(
     let suggestions = commands.iter().map(|c| {
         let pick = c.pick(power);
         let speedup = match pick {
-            Pick::One(_, by) => Some(by),
+            Pick::Faster(_, by) => Some(by),
             _ => None,
         };
         let runs = c.runs.iter();
@@ -204,12 +204,12 @@ fn phases(commands: &[Command]) -> Vec<&'static str> {
 /// `metal 2.9x  --backend metal  metal from about 2^13; run at 2^12 and 2^15`.
 fn describe(c: &Command, pick: &Pick, power: u32) -> String {
     let verdict = match pick {
-        Pick::One(kind, by) => format!("{} {by:.1}x", kind.as_str()),
+        Pick::Faster(_, by) => format!("{} {by:.1}x", pick.name()),
         Pick::Even(_) => format!("either, {}", pick.name()),
         Pick::Alone => "cpu, the only one".to_string(),
     };
     let flag = match pick {
-        Pick::One(kind, _) if c.flag => format!("--backend {}", kind.as_str()),
+        Pick::Faster(kinds, _) if c.flag => format!("--backend {}", kinds[0].as_str()),
         _ => String::new(),
     };
     let from = match c.crossover(power) {
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn a_phase_is_named_only_when_its_commands_agree() {
-        let (gpu, cpu) = (Pick::One(Metal, 3.0), Pick::One(Cpu, 1.5));
+        let (gpu, cpu) = (Pick::Faster(vec![Metal], 3.0), Pick::Faster(vec![Cpu], 1.5));
         assert_eq!(verdict(&[gpu.clone(), gpu.clone()]), "metal");
         assert_eq!(verdict(&[gpu, cpu]), "by command");
     }
