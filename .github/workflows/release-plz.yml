@@ -21,6 +21,15 @@ name: release-plz
 on:
   push:
     branches: [main]
+  # Builds, smoke tests and publishes the npm packages of a snarkrs tag that is already
+  # released, for an npm publish that failed after the crates went out. Run here rather than
+  # from npm.yml because npm's trusted publisher names this workflow.
+  workflow_dispatch:
+    inputs:
+      npm_tag:
+        description: The released snarkrs tag whose npm packages to publish, e.g. v0.3.1
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -29,7 +38,7 @@ jobs:
   # No concurrency group: a pending run would be cancelled by the next push, and its release
   # skipped (https://release-plz.dev/docs/github/quickstart).
   release:
-    if: github.repository_owner == 'zemse'
+    if: github.repository_owner == 'zemse' && github.event_name == 'push'
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -60,7 +69,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   release-pr:
-    if: github.repository_owner == 'zemse'
+    if: github.repository_owner == 'zemse' && github.event_name == 'push'
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -102,4 +111,14 @@ jobs:
     uses: ./.github/workflows/npm.yml
     with:
       tag: ${{ needs.release.outputs.tag }}
+      publish: true
+
+  npm-tag:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/npm.yml
+    with:
+      tag: ${{ inputs.npm_tag }}
       publish: true

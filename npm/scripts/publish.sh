@@ -8,7 +8,8 @@
 # In CI the npm login is trusted publishing (GitHub's OIDC token, npm 11.5.1 or later); from a
 # laptop it is `npm login`.
 set -euo pipefail
-dir=$1
+# Absolute: npm reads a relative "dir/name.tgz" as a GitHub owner/repo, not a file.
+dir=$(cd "$1" && pwd)
 shopt -s nullglob
 ordered=("$dir"/snarkrs-darwin-*.tgz "$dir"/snarkrs-linux-*.tgz "$dir"/snarkrs-win32-*.tgz
          "$dir"/snarkrs-native-*.tgz "$dir"/snarkrs-web-*.tgz)
