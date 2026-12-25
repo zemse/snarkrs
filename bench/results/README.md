@@ -176,9 +176,11 @@ cold column compares like with like, and `cold-inprocess` gets a section of its 
 own, `machines/<machine>-bls12381-<commit>.md`, whose `curve: BLS12-381` line the README
 renderer reads; a file with no `curve:` line is BN254. rapidsnark proves BLS12-381 from
 v0.1.0, which the build scripts pin; the BLS12-381 records made before it have that column
-blank. `--curve both` runs the two in turn. A record's `rapidsnark:` line is the version it
-ran. Records without one timed an older build, except the g4dn.2xlarge ones at `1d7cf605`,
-which ran the commit v0.1.0 tags; every rapidsnark number in the rounds here predates it.
+blank. `--curve both` runs the two in turn. A record's `rapidsnark:` and `snarkjs:` lines are
+the versions it ran. Records without the first timed an older build, except the g4dn.2xlarge
+ones at `1d7cf605`, which ran the commit v0.1.0 tags; every rapidsnark number in the rounds
+here predates it. Records without the second do not say which snarkjs they timed, unless a
+note names it.
 
 The warm numbers give a second, sharper reading of the same pair of runs. Between the two
 rounds, on the same instance type, **CUDA warm differed by 0.9 ms (0.6%) and CPU warm by

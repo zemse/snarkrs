@@ -387,6 +387,11 @@ else
     if [ -x "$cand" ]; then SNARKJS="$cand"; break; fi
   done
 fi
+# The first line it prints is `snarkjs@<version>`. It exits 99 doing so.
+SNARKJS_VERSION=""
+if [ -n "$SNARKJS" ]; then
+  SNARKJS_VERSION="$("$SNARKJS" --version 2>/dev/null | sed -n '1s/^snarkjs@\([^ ]*\).*/\1/p' || true)"
+fi
 
 # The list handed to the renderer: which external columns were attempted here. A prover
 # not in this list is blank in the table; one in it that produced nothing shows `-`.
@@ -451,7 +456,7 @@ echo "    cargo features:     ${FEATURES:-<none>}"
 echo "    external provers:   ${PROVERS:-<none>}"
 echo "    rapidsnark:         ${RAPIDSNARK:-<missing>} ${RAPIDSNARK_VERSION:-(version unknown)}"
 echo "    rapidsnark-warm:    ${RAPIDSNARK_WARM:-<missing>}"
-echo "    snarkjs:            ${SNARKJS:-<missing>}"
+echo "    snarkjs:            ${SNARKJS:-<missing>} ${SNARKJS_VERSION:-(version unknown)}"
 echo "    reps:               $REPS (snarkjs $SNARKJS_REPS)"
 
 # ---------------------------------------------------------------- build
@@ -610,7 +615,7 @@ python3 "$BENCH/scripts/render_machine.py" \
   --gpu "$GPU_NAME" --cpu "$CPU_NAME" \
   --snarkjs-reps "$SNARKJS_REPS" \
   --backends "$BACKENDS" --provers "$PROVERS" --commit "$COMMIT" \
-  --rapidsnark-version "$RAPIDSNARK_VERSION" \
+  --rapidsnark-version "$RAPIDSNARK_VERSION" --snarkjs-version "$SNARKJS_VERSION" \
   --curve "${CURVE:-bn254}" \
   --note "$NOTE" --contention "$GUARD_DESC on this ${CORES}-core box" \
   --out "$OUT"

@@ -47,8 +47,9 @@ def parse_machine_file(path):
     cpu = field(r"^cpu: (.+)$")
     gpu = field(r"^accelerator: (.+)$")
     curve = field(r"^curve: (.+)$", "BN254")
-    # Absent from records made before the version was recorded.
+    # Absent from records made before the versions were recorded.
     rapidsnark = field(r"^rapidsnark: (.+)$")
+    snarkjs = field(r"^snarkjs: (.+)$")
     if curve not in CURVES:
         raise ValueError(f"{path}: unknown curve {curve}")
 
@@ -85,7 +86,7 @@ def parse_machine_file(path):
 
     return {
         "machine": machine, "commit": commit, "cpu": cpu, "gpu": gpu, "curve": curve,
-        "rapidsnark": rapidsnark,
+        "rapidsnark": rapidsnark, "snarkjs": snarkjs,
         "arch": arch, "cores": cores, "os": osname,
         "modes": modes, "suspect": suspect,
     }
@@ -104,8 +105,9 @@ def describe(info):
         bits.append(info["cpu"])
     if info["gpu"]:
         bits.append(info["gpu"])
-    if info["rapidsnark"]:
-        bits.append(f"rapidsnark {info['rapidsnark']}")
+    for prover in ("rapidsnark", "snarkjs"):
+        if info[prover]:
+            bits.append(f"{prover} {info[prover]}")
     return ", ".join(bits) + f". Measured at commit `{info['commit']}`."
 
 
@@ -118,16 +120,16 @@ def gpu_backend(records):
     return backends[0]
 
 
-def rapidsnark_label(records):
+def prover_label(records, prover):
     """`rapidsnark v0.1.0`, or no version where the records predate recording it."""
-    versions = {rec["rapidsnark"].split()[0] if rec["rapidsnark"] else ""
+    versions = {rec[prover].split()[0] if rec[prover] else ""
                 for rec in records.values()
-                if any(r["rapidsnark"] not in ("", "-") for rows in rec["modes"].values()
+                if any(r[prover] not in ("", "-") for rows in rec["modes"].values()
                        for r in rows.values())}
     if len(versions) > 1:
-        raise ValueError("one table cannot name two rapidsnark versions: "
+        raise ValueError(f"one table cannot name two {prover} versions: "
                          + ", ".join(sorted(v or "unrecorded" for v in versions)))
-    return " ".join(["rapidsnark", *filter(None, versions)])
+    return " ".join([prover, *filter(None, versions)])
 
 
 def readme_table(records, mode):
@@ -139,14 +141,14 @@ def readme_table(records, mode):
     """
     backend = gpu_backend(records)
     curves = [c for c in CURVES if c in records]
-    snarkjs = "snarkjs, cold (ms)" if mode == "warm" else "snarkjs (ms)"
+    snarkjs = prover_label(records, "snarkjs") + (", cold (ms)" if mode == "warm" else " (ms)")
     out = ["<table>", "<thead>",
            '<tr><th rowspan="2">program</th><th rowspan="2">curve</th>'
            '<th rowspan="2" align="right">constraints</th>'
            '<th>GPU</th><th colspan="3">CPU</th></tr>',
            f'<tr><th align="right">snarkrs {backend} (ms)</th>'
            '<th align="right">snarkrs cpu (ms)</th>'
-           f'<th align="right">{rapidsnark_label(records)} (ms)</th>'
+           f'<th align="right">{prover_label(records, "rapidsnark")} (ms)</th>'
            f'<th align="right">{snarkjs}</th></tr>',
            "</thead>", "<tbody>"]
 

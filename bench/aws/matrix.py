@@ -350,6 +350,11 @@ def ints(path):
     return [int(x) for x in json.loads(Path(path).read_text())]
 
 
+def snarkjs_version():
+    banner = sh([str(SNARKJS), "--version"], check=False).stdout.split()
+    return banner[0].removeprefix("snarkjs@") if banner else "unknown"
+
+
 def snarkjs_ok(vkey, public, proof):
     r = sh([str(SNARKJS), "groth16", "verify", str(vkey), str(public), str(proof)], check=False)
     return r.returncode == 0 and "OK!" in r.stdout
@@ -373,7 +378,7 @@ def host_summary(box, args, guest_failed):
         "arch": box.arch, "isa": {f: f in flags for f in ISA_FLAGS},
         "build": (g / "build.txt").read_text().strip(), "reps": args.reps,
         "bundle": json.loads((box.results / "guest/manifest.json").read_text())["source"],
-        "guest_failed": guest_failed, "circuits": {},
+        "snarkjs_version": snarkjs_version(), "guest_failed": guest_failed, "circuits": {},
     }
 
 
@@ -460,7 +465,7 @@ def summarise(box, args, guest_failed):
         "arch": box.arch, "isa": {f: f in flags for f in ISA_FLAGS},
         "build": (g / "build.txt").read_text().strip(), "reps": args.reps,
         "bundle": json.loads((box.results / "guest/manifest.json").read_text())["source"],
-        "guest_failed": guest_failed, "circuits": {},
+        "snarkjs_version": snarkjs_version(), "guest_failed": guest_failed, "circuits": {},
     }
     ok_all = not guest_failed
     for c in args.circuits:

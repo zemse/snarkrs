@@ -89,6 +89,17 @@ class ReadmeTables(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "two rapidsnark versions: unrecorded, v0.1.0"):
             self.render([self.source, self.bls])
 
+    def test_snarkjs_version_is_in_the_header_and_described(self):
+        self.assertIn(">snarkjs, cold (ms)<", self.table)
+        for source in (self.source, self.bls):
+            source.write_text(source.read_text().replace("Commit `abc123`.\n",
+                                                         "Commit `abc123`.\nsnarkjs: 0.8.1\n"))
+        self.assertIn(">snarkjs 0.8.1, cold (ms)<", self.render([self.source, self.bls]))
+        self.assertIn(", snarkjs 0.8.1.", renderer.describe(renderer.parse_machine_file(self.bls)))
+        self.bls.write_text(self.bls.read_text().replace("snarkjs: 0.8.1", "snarkjs: 0.7.6"))
+        with self.assertRaisesRegex(ValueError, "two snarkjs versions: 0.7.6, 0.8.1"):
+            self.render([self.source, self.bls])
+
     def test_both_curves(self):
         warm = self.render([self.source, self.bls])
         self.write_readme(warm)

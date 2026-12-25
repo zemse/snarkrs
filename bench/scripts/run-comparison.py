@@ -57,6 +57,14 @@ def verify_fast(vkey, public, proof):
 HAVE_SNARKJS = shutil.which("snarkjs") is not None
 
 
+def snarkjs_version():
+    """The release on PATH, "" when there is none."""
+    if not HAVE_SNARKJS:
+        return ""
+    banner = sh(["snarkjs", "--version"]).stdout.split()
+    return banner[0].removeprefix("snarkjs@") if banner else "unknown"
+
+
 def verify_snarkjs(vkey, public, proof):
     """True, False, or None when snarkjs is not installed.
 
@@ -253,7 +261,8 @@ def main():
     stamp = dict(machine=machine, gpu=gpu, host=host, os=os_name, arch=arch, cores=cores,
                  load1=("" if load is None else round(load, 2)),
                  loaded=("yes" if loaded else "no"),
-                 rapidsnark_version="" if args.skip_rapidsnark else version)
+                 rapidsnark_version="" if args.skip_rapidsnark else version,
+                 snarkjs_version=snarkjs_version())
 
     for v in variants:
         d = ART / v

@@ -25,7 +25,7 @@ class StrictHarnessTests(unittest.TestCase):
                         CORES="8", MACHINE="g4dn.2xlarge", BACKENDS="cpu cuda", EXTERNAL="1",
                         RAPIDSNARK="/fake tools/rapidsnark", RAPIDSNARK_WARM="/fake tools/warm",
                         RAPIDSNARK_VERIFY="/fake tools/verify", RAPIDSNARK_VERSION="v0.1.0",
-                        SNARKJS="/fake tools/snarkjs",
+                        SNARKJS="/fake tools/snarkjs", SNARKJS_VERSION="0.8.1",
                         REPS="10", SNARKJS_REPS="3", CIRCUITS=CIRCUITS, ALLOW_LOADED="0",
                         LOADED_ANYWAY="0", UNMEASURED="", BENCH=str(SCRIPTS.parent),
                         OUT=str(self.root / "report with spaces.md"), RAW_DIR=str(self.root / "raw evidence"),

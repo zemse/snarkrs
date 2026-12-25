@@ -139,6 +139,7 @@ class ComparisonOracleTests(unittest.TestCase):
                     mock.patch.object(comparison, "detect_machine", return_value="fixture"), \
                     mock.patch.object(comparison, "detect_gpu", return_value="fixture"), \
                     mock.patch.object(comparison, "load_average", return_value=0), \
+                    mock.patch.object(comparison, "snarkjs_version", return_value="0.8.1"), \
                     mock.patch.object(comparison, "sh", return_value=subprocess.CompletedProcess(
                         [], 1, "", "device memory refused")) as launch, \
                     mock.patch.object(comparison, "matches_reference") as reference, \
@@ -226,6 +227,7 @@ class RapidsnarkWarmComparisonTests(unittest.TestCase):
                         mock.patch.object(comparison, "detect_machine", return_value="fixture"), \
                         mock.patch.object(comparison, "detect_gpu", return_value=""), \
                         mock.patch.object(comparison, "load_average", return_value=0), \
+                        mock.patch.object(comparison, "snarkjs_version", return_value="0.8.1"), \
                         mock.patch.object(comparison, "time_cold", return_value=([1.0], None)), \
                         mock.patch.object(comparison, "verify_fast", return_value=final_valid), \
                         mock.patch.object(comparison, "verify_snarkjs", side_effect=[True, compat]), \
@@ -252,6 +254,7 @@ class RapidsnarkWarmComparisonTests(unittest.TestCase):
             self.assertEqual(row["self_verification_scope"], "each-proof")
             self.assertEqual(row["independent_verifier"], "snarkjs")
             self.assertEqual(row["independent_verification_scope"], "final-proof")
+        self.assertEqual({row["snarkjs_version"] for row in rows}, {"0.8.1"})
         cold = rows[0]
         self.assertEqual(cold["self_verification_scope"], "each-proof")
         self.assertEqual(cold["independent_verifier"], "snarkjs")

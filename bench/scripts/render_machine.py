@@ -98,6 +98,8 @@ def main():
     ap.add_argument("--rapidsnark-version", default="",
                     help="the rapidsnark release the binaries were built from, recorded when "
                          "rapidsnark was attempted")
+    ap.add_argument("--snarkjs-version", default="",
+                    help="the snarkjs release timed, recorded when snarkjs was attempted")
     ap.add_argument("--note", default="",
                     help="banner line placed at the very top of the file, for runs that "
                          "must not be mistaken for a recorded measurement")
@@ -152,6 +154,8 @@ def main():
         L.append(f"curve: {CURVES[a.curve]}")
         if a.rapidsnark_version and "rapidsnark" in have_provers:
             L.append(f"rapidsnark: {a.rapidsnark_version}")
+        if a.snarkjs_version and "snarkjs" in have_provers:
+            L.append(f"snarkjs: {a.snarkjs_version}")
         L.append("")
     if a.contention:
         L += [f"contention guard: {a.contention}", ""]

@@ -64,6 +64,12 @@ class ColdModes(unittest.TestCase):
         self.assertNotIn("from v0.1.0 on", text)
         self.assertNotIn("\nrapidsnark:", self.render([("warm", 1)], *version))
 
+    def test_snarkjs_version_is_recorded_when_it_ran(self):
+        version = ["--snarkjs-version", "0.8.1"]
+        self.assertIn("\nsnarkjs: 0.8.1\n",
+                      self.render([("warm", 1)], *version, "--provers", "snarkjs"))
+        self.assertNotIn("\nsnarkjs:", self.render([("warm", 1)], *version))
+
 
 if __name__ == "__main__":
     unittest.main()

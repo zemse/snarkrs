@@ -74,6 +74,20 @@ REPS=2
             for curve in ("bn254", "bls12381"):
                 self.assertEqual(detect(curve), all_three + "|v0.1.0 (9f2d959d)")
 
+    def test_snarkjs_version_is_read_from_its_banner(self):
+        section = RUN.read_text().split('SNARKJS_VERSION=""\n', 1)[1].split("\n\n", 1)[0]
+        section = 'SNARKJS_VERSION=""\n' + section + '\necho "$SNARKJS_VERSION"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "snarkjs"
+            fake.write_text("#!/bin/sh\necho snarkjs@0.8.1\necho usage\nexit 99\n")
+            fake.chmod(0o755)
+            for path, version in ((str(fake), "0.8.1"), ("", "")):
+                result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + section],
+                                        env=dict(os.environ, SNARKJS=path),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), version)
+
 
 if __name__ == "__main__":
     unittest.main()
