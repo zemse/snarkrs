@@ -155,8 +155,8 @@ pub fn error(msg: impl Display) {
 /// Printed after a witness is computed: the file round trip is what a Rust caller skips.
 pub const WITNESS_TIP: &str = "for faster witness generation, rewrite it in optimised Rust and \
 use snarkrs as a library:\n     pass the witness from memory to snarkrs_groth16::prove::prove, which \
-takes &[Fr], and skip writing\n     and re-reading the .wtns. See \"witness from memory\" in \
-README.md. SNARKRS_NO_TIPS=1 hides this.";
+takes &[Fr], and skip writing\n     and re-reading the .wtns. See examples/rust in the \
+repository. SNARKRS_NO_TIPS=1 hides this.";
 
 /// A tip for whoever is at the terminal. On stderr, so stdout keeps only the result, and
 /// off when `SNARKRS_NO_TIPS` is set to anything but `0` or nothing.

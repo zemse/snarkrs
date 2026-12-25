@@ -222,7 +222,7 @@ fn wtns_calculate_writes_snarkjs_bytes_and_tips_on_stderr() {
     assert_eq!(std::fs::read(dir.join("witness.wtns")).unwrap(), want);
     assert_eq!(out(&o), "", "stdout is snarkjs': nothing");
     assert!(err(&o).starts_with(TIP), "{}", err(&o));
-    assert!(err(&o).contains("witness from memory"), "{}", err(&o));
+    assert!(err(&o).contains("See examples/rust"), "{}", err(&o));
     assert!(err(&o).lines().count() <= 3, "{}", err(&o));
 
     let o = snarkrs_env(

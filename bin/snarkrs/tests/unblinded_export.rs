@@ -3,7 +3,7 @@
 //!
 //! Such a key has `gamma_2 == delta_2`, and any verifier built from it accepts `A = alpha`,
 //! `B = beta`, `C = -L` for every public input. `groth16 prove` already refused it; the
-//! exports wrote it out, exit 0. snarkjs still exports it, so this is a deliberate
+//! exports wrote it out, exit 0. snarkjs 0.7.6 still exports it, so this is a deliberate
 //! divergence, and `--allow-unblinded` is the development escape. A contributed key exports
 //! exactly as before, with or without the flag.
 

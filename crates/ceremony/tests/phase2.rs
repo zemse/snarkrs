@@ -101,7 +101,7 @@ fn exported_vkey_is_byte_identical_to_snarkjs() {
 }
 
 /// A key with no phase-2 contribution (`tiny_mul/c0.zkey`, `gamma_g2 == delta_g2`) gets no
-/// verifier: every export refuses it and writes nothing, where snarkjs exports it. Under
+/// verifier: every export refuses it and writes nothing, where snarkjs 0.7.6 exports it. Under
 /// `Blinding::AllowForBenchmarks` they write what snarkjs writes, byte for byte when snarkjs is
 /// installed, so parity on such a key is one opt-in away rather than gone.
 #[test]

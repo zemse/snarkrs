@@ -51,7 +51,7 @@ fn verifying_key<C: CeremonyCurve>(
 ///
 /// Refuses a key with `gamma_g2 == delta_g2`, no phase-2 contribution
 /// ([`snarkrs_formats::unblinded_export_error`]): a verifier given it accepts forged
-/// proofs. snarkjs exports it.
+/// proofs. snarkjs 0.7.6 exports it, 0.8 does not.
 pub fn export_verification_key(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
     export_verification_key_with(zkey, out, Blinding::Require)
 }

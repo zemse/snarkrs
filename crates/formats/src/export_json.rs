@@ -197,7 +197,7 @@ fn write_zkey_on<C: Curve, W: Write>(
 ///
 /// A key with `gamma_2 == delta_2`, no phase-2 contribution, is refused before anything is
 /// written ([`crate::unblinded_export_error`]): a verifier given that key accepts forged
-/// proofs. snarkjs exports it. [`zkey_export_verificationkey_with`] does too, under
+/// proofs. snarkjs 0.7.6 exports it, 0.8 does not. [`zkey_export_verificationkey_with`] does too, under
 /// [`Blinding::AllowForBenchmarks`].
 pub fn zkey_export_verificationkey<W: Write>(zkey: &Path, out: W) -> Result<(), FormatError> {
     zkey_export_verificationkey_with(zkey, out, Blinding::Require)
