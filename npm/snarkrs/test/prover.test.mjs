@@ -71,6 +71,18 @@ test('runCli exits as snarkjs does', () => {
   assert.equal(runCli(['groth16', 'verify', path.join(dir, 'missing.json')]), 1)
 })
 
+test('runCli takes another --threads each time, in one process', () => {
+  const { zkey, wtns, vkey } = artifacts('bn254')
+  const [proof, signals] = ['proof', 'public'].map((f) => path.join(dir, `threads-${f}.json`))
+  for (const threads of ['4', '2', '1', '4']) {
+    fs.rmSync(proof, { force: true })
+    assert.equal(runCli(['groth16', 'prove', zkey, wtns, proof, signals, '--threads', threads]), 0, threads)
+    const [p, s] = [proof, signals].map((f) => JSON.parse(fs.readFileSync(f, 'utf8')))
+    assert.equal(verify(vkey, s, p), true, threads)
+  }
+  assert.equal(runCli(['groth16', 'prove', zkey, wtns, proof, signals, '--threads', '0']), 1)
+})
+
 test('an unknown backend is refused before anything is read', async () => {
   await assert.rejects(Prover.load('missing.zkey', { backend: 'tpu' }), /unknown backend/)
 })

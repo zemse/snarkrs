@@ -134,6 +134,19 @@ enum Cmd {
     FftBench(crate::fftbench::Args),
 }
 
+impl Cmd {
+    /// `--threads`, of the commands that have it.
+    fn threads(&self) -> Option<usize> {
+        match self {
+            Cmd::Groth16 {
+                cmd: Groth16Cmd::Prove { opts, .. } | Groth16Cmd::Fullprove { opts, .. },
+            } => opts.threads,
+            Cmd::Bench(args) => args.threads,
+            _ => None,
+        }
+    }
+}
+
 impl Cli {
     /// What clap cannot check on its own, as a clap error, so it exits 99 like the rest.
     fn validate(&self) -> Result<(), clap::Error> {
@@ -297,12 +310,15 @@ pub fn run<I: IntoIterator<Item = OsString>>(args: I) -> u8 {
     dispatch(args, true)
 }
 
-/// [`run`] without the re-exec, for a process that runs the command line among other work.
+/// [`run`] without the re-exec, for a process that runs the command line among other work,
+/// as often as it likes: `--threads N` is a pool for that command alone, where [`run`] sizes
+/// the process's. What a GPU backend runs on threads of its own beside the device is still on
+/// the process's pool.
 pub fn run_embedded<I: IntoIterator<Item = OsString>>(args: I) -> u8 {
     dispatch(args, false)
 }
 
-fn dispatch<I: IntoIterator<Item = OsString>>(args: I, reexec: bool) -> u8 {
+fn dispatch<I: IntoIterator<Item = OsString>>(args: I, own_process: bool) -> u8 {
     // Every command, before any secret is read: an entropy string, a contribution's key, a
     // witness or the random check's scalars.
     no_core_dumps();
@@ -364,7 +380,7 @@ fn dispatch<I: IntoIterator<Item = OsString>>(args: I, reexec: bool) -> u8 {
     // fullprove's native witness binary inherits the setting, as `snarkrs-csp-mem`'s does.
     // A prove from a key under `SMALL_KEY_BYTES` skips it: the exec is a second process
     // start, 3.5 ms on the M2 Max, and on such a key the cache costs no max RSS at all.
-    let reexec = reexec
+    let reexec = own_process
         && match &cli.cmd {
             Cmd::Groth16 {
                 cmd: Groth16Cmd::Prove { zkey, .. },
@@ -377,7 +393,12 @@ fn dispatch<I: IntoIterator<Item = OsString>>(args: I, reexec: bool) -> u8 {
     if reexec {
         snarkrs_groth16::malloc::reexec_without_large_cache();
     }
-    match run_cmd(cli.cmd) {
+    let ran = match cli.cmd.threads() {
+        // 0 is left for the command to refuse.
+        Some(n) if !own_process && n > 0 => crate::on_threads(n, || run_cmd(cli.cmd)),
+        _ => run_cmd(cli.cmd),
+    };
+    match ran {
         Ok(code) => code,
         Err(e) => {
             log::error(format!("{e:#}"));
@@ -526,6 +547,62 @@ mod tests {
             }
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A host runs `--threads N` as often as it likes, each on a pool of that size, with the
+    /// process's own pool in use before, between and after.
+    #[test]
+    fn an_embedded_command_takes_its_own_thread_count_every_time() {
+        use snarkrs_field::Bn254;
+        let global = rayon::current_num_threads();
+        assert_eq!(rayon::broadcast(|_| ()).len(), global);
+        for n in [2, 1, 3, 2] {
+            let size = || -> Result<_> {
+                crate::set_threads(n)?;
+                Ok((
+                    rayon::current_num_threads(),
+                    crate::HostInfo::detect().cores,
+                ))
+            };
+            assert_eq!(crate::on_threads(n, size).unwrap(), (n, n));
+        }
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/fixtures/multiplier"
+        );
+        let dir = std::env::temp_dir().join(format!("snarkrs-embedded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (proof, public) = (dir.join("proof.json"), dir.join("public.json"));
+        let run = |command: &str, files: &[&str], threads: &str| {
+            let files = files.iter().map(|f| format!("{fixture}/{f}").into());
+            let line = ["snarkrs", "groth16", command].map(OsString::from);
+            let line = line.into_iter().chain(files);
+            let out = [&proof, &public].map(|p| p.clone().into_os_string());
+            let flags = ["--threads", threads].map(OsString::from);
+            run_embedded(line.chain(out).chain(flags))
+        };
+        let vk = snarkrs_formats::VerifyingKey::<Bn254>::from_json(
+            format!("{fixture}/verification_key.json").as_ref(),
+        )
+        .unwrap();
+        for threads in ["2", "1", "3", "2"] {
+            for (command, files) in [
+                ("prove", &["circuit.zkey", "witness.wtns"][..]),
+                ("fullprove", &["input.json", "circuit.wasm", "circuit.zkey"]),
+            ] {
+                if command == "fullprove" && !cfg!(feature = "witness-wasm") {
+                    continue;
+                }
+                assert_eq!(run(command, files, threads), 0, "{command} {threads}");
+                let public = crate::json::read_public(&public).unwrap();
+                let proof = crate::json::read_proof(&proof).unwrap();
+                snarkrs_groth16::verify::verify(&vk, &public, &proof).unwrap();
+            }
+            std::fs::remove_file(&proof).unwrap();
+        }
+        assert_eq!(run("prove", &["circuit.zkey", "witness.wtns"], "0"), 1);
+        assert_eq!(rayon::current_num_threads(), global);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

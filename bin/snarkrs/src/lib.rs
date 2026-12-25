@@ -253,10 +253,14 @@ pub struct HostInfo {
 }
 
 /// Builds the global rayon pool with `n` threads. Must run before anything has used the
-/// pool, since rayon cannot resize one that exists.
+/// pool, since rayon cannot resize one that exists. Nothing to do inside a pool of `n`, which
+/// is how [`run_embedded`] runs a command.
 pub fn set_threads(n: usize) -> anyhow::Result<()> {
     if n == 0 {
         anyhow::bail!("--threads must be at least 1");
+    }
+    if rayon::current_thread_index().is_some() && rayon::current_num_threads() == n {
+        return Ok(());
     }
     rayon::ThreadPoolBuilder::new()
         .num_threads(n)
@@ -264,6 +268,18 @@ pub fn set_threads(n: usize) -> anyhow::Result<()> {
         .map_err(|e| {
             anyhow::anyhow!("--threads {n}: the rayon thread pool was already built ({e})")
         })
+}
+
+/// `run` on a pool of `n` threads of its own, dropped after, so a process can do it any number
+/// of times and its global pool stays as it was.
+fn on_threads<R: Send>(n: usize, run: impl FnOnce() -> Result<R> + Send) -> Result<R> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        // `run` was written for a main thread's stack, and rayon's default is 2 MiB.
+        .stack_size(8 << 20)
+        .build()
+        .with_context(|| format!("--threads {n}"))?
+        .install(run)
 }
 
 impl HostInfo {
