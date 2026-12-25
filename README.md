@@ -25,23 +25,23 @@
 <table>
 <thead>
 <tr><th rowspan="2">program</th><th rowspan="2">curve</th><th rowspan="2" align="right">constraints</th><th>GPU</th><th colspan="3">CPU</th></tr>
-<tr><th align="right">snarkrs metal (ms)</th><th align="right">snarkrs cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs, cold (ms)</th></tr>
+<tr><th align="right">snarkrs metal (ms)</th><th align="right">snarkrs cpu (ms)</th><th align="right">rapidsnark v0.1.0 (ms)</th><th align="right">snarkjs 0.8.1, cold (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">20,135</td><td align="right">37.0</td><td align="right">59.4</td><td align="right"></td><td align="right">1524.8</td></tr>
-<tr><td>BN254</td><td align="right">20,135</td><td align="right">12.2</td><td align="right">30.2</td><td align="right">74.0</td><td align="right">881.1</td></tr>
-<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">44.5</td><td align="right">105.8</td><td align="right"></td><td align="right">2479.4</td></tr>
-<tr><td>BN254</td><td align="right">28,275</td><td align="right">15.2</td><td align="right">46.7</td><td align="right">121.9</td><td align="right">1268.8</td></tr>
-<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">24.2</td><td align="right">48.8</td><td align="right"></td><td align="right">1738.8</td></tr>
-<tr><td>BN254</td><td align="right">59,281</td><td align="right">9.7</td><td align="right">25.6</td><td align="right">72.4</td><td align="right">1148.4</td></tr>
-<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">141,276</td><td align="right">83.4</td><td align="right">241.9</td><td align="right"></td><td align="right">7716.9</td></tr>
-<tr><td>BN254</td><td align="right">141,276</td><td align="right">34.2</td><td align="right">123.6</td><td align="right">422.7</td><td align="right">4362.3</td></tr>
-<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">101.8</td><td align="right">184.0</td><td align="right"></td><td align="right">6428.8</td></tr>
-<tr><td>BN254</td><td align="right">190,945</td><td align="right">28.5</td><td align="right">93.3</td><td align="right">342.4</td><td align="right">3983.4</td></tr>
-<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">54.7</td><td align="right">184.5</td><td align="right"></td><td align="right">5442.5</td></tr>
-<tr><td>BN254</td><td align="right">239,176</td><td align="right">25.6</td><td align="right">88.5</td><td align="right">287.3</td><td align="right">3404.8</td></tr>
-<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">322.4</td><td align="right">1362.9</td><td align="right"></td><td align="right">36635.5</td></tr>
-<tr><td>BN254</td><td align="right">1,115,080</td><td align="right">153.8</td><td align="right">655.6</td><td align="right">2106.8</td><td align="right">22869.1</td></tr>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">20,135</td><td align="right">36.6</td><td align="right">64.0</td><td align="right">111.5</td><td align="right">881.6</td></tr>
+<tr><td>BN254</td><td align="right">20,135</td><td align="right">12.4</td><td align="right">33.6</td><td align="right">63.0</td><td align="right">631.2</td></tr>
+<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">50.7</td><td align="right">110.7</td><td align="right">211.4</td><td align="right">1433.4</td></tr>
+<tr><td>BN254</td><td align="right">28,275</td><td align="right">15.8</td><td align="right">54.4</td><td align="right">99.1</td><td align="right">879.1</td></tr>
+<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">24.3</td><td align="right">54.8</td><td align="right">95.3</td><td align="right">872.7</td></tr>
+<tr><td>BN254</td><td align="right">59,281</td><td align="right">9.9</td><td align="right">30.2</td><td align="right">56.8</td><td align="right">677.7</td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">141,276</td><td align="right">82.5</td><td align="right">251.3</td><td align="right">677.5</td><td align="right">3938.3</td></tr>
+<tr><td>BN254</td><td align="right">141,276</td><td align="right">35.0</td><td align="right">139.2</td><td align="right">367.4</td><td align="right">2594.7</td></tr>
+<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">103.2</td><td align="right">192.6</td><td align="right">353.6</td><td align="right">2686.0</td></tr>
+<tr><td>BN254</td><td align="right">190,945</td><td align="right">28.3</td><td align="right">102.2</td><td align="right">201.9</td><td align="right">1991.4</td></tr>
+<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">54.8</td><td align="right">184.2</td><td align="right">322.7</td><td align="right">2211.4</td></tr>
+<tr><td>BN254</td><td align="right">239,176</td><td align="right">25.5</td><td align="right">98.2</td><td align="right">190.3</td><td align="right">1664.3</td></tr>
+<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">321.5</td><td align="right">1433.9</td><td align="right">2374.9</td><td align="right">16327.0</td></tr>
+<tr><td>BN254</td><td align="right">1,115,080</td><td align="right">155.8</td><td align="right">728.9</td><td align="right">1521.7</td><td align="right">12300.7</td></tr>
 </tbody>
 </table>
 
@@ -207,7 +207,7 @@ been no external audit.
 
 - [Remco Bloemen: The Groth16 prover, step by step](https://xn--2-umb.com/22/groth16/).
 - [iden3/snarkjs](https://github.com/iden3/snarkjs)
-- [iden3/rapidsnark](https://github.com/iden3/rapidsnark)
+- [iden3/rapidsnark](https://github.com/iden3/rapidsnark), compared at [v0.1.0](https://github.com/iden3/rapidsnark/releases/tag/v0.1.0)
 - [arkworks-rs/circom-compat](https://github.com/arkworks-rs/circom-compat)
 - [0xPARC/zk-bug-tracker](https://github.com/0xPARC/zk-bug-tracker)
 - [Groth16 proof malleability](https://ethresear.ch/t/transaction-malleability-attack-of-groth16-proof/15881).
