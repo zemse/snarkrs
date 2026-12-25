@@ -12,8 +12,8 @@ use snarkrs_lib::ceremony::bellman::{self, export_bellman};
 use snarkrs_lib::ceremony::snarkjs_log::Level::Info;
 use snarkrs_lib::ceremony::transcript::Digest;
 use snarkrs_lib::ceremony::{
-    contribute as zkey_mpc, setup, solidity, zkey::ZkeyFile, CeremonyCurve, CeremonyError,
-    ContributionKind, KeySource,
+    contribute as zkey_mpc, contribute::Phase2Record, setup, solidity, CeremonyCurve,
+    CeremonyError, ContributionKind, KeySource,
 };
 use snarkrs_lib::formats::{export_json, probe};
 
@@ -390,29 +390,22 @@ fn verifier_export<T>(
 /// The CLI's warning, or under `strict` its refusal, for a key whose phase 2 records no
 /// contribution or beacons alone. A section 10 that does not read is the same.
 fn check_phase2(zkey: &Path, strict: bool, report: &Report) -> Result<()> {
-    let curve = or_bn254(probe::zkey_curve(zkey));
     let shown = zkey.display();
-    let problem = match on_curve!(curve, phase2_kinds(zkey)) {
-        Ok(kinds) if kinds.is_empty() => format!(
+    let problem = match zkey_mpc::phase2_record(zkey) {
+        Ok(Phase2Record::Empty) => format!(
             "{shown} records no phase-2 contribution, so nothing shows that anyone kept its \
              delta secret"
         ),
-        Ok(kinds) if kinds.iter().all(|k| *k == ContributionKind::Beacon) => format!(
+        Ok(Phase2Record::BeaconsOnly) => format!(
             "every phase-2 contribution to {shown} is a beacon, so its delta follows from \
              public values and anyone can forge a proof against it"
         ),
-        Ok(_) => return Ok(()),
+        Ok(Phase2Record::Contributed) => return Ok(()),
         Err(e) => format!("the phase-2 contributions of {shown} do not read: {e}"),
     };
     anyhow::ensure!(!strict, "{problem}; strict refuses it");
     report.warn(problem);
     Ok(())
-}
-
-/// The kind of each record in `zkey`'s section 10, oldest first.
-fn phase2_kinds<C: CeremonyCurve>(zkey: &Path) -> Result<Vec<ContributionKind>, CeremonyError> {
-    let mpc = ZkeyFile::<C>::open(zkey)?.mpc()?;
-    Ok(mpc.contributions.iter().map(|c| c.kind).collect())
 }
 
 /// The JSON's text, which `index.js` parses.

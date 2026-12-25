@@ -226,11 +226,6 @@ pub fn or_bn254<E>(curve: Result<CurveId, E>) -> CurveId {
 #[macro_export]
 macro_rules! on_curve {
     ($curve:expr, $f:ident($($arg:expr),* $(,)?)) => {
-        match $curve {
-            snarkrs_lib::CurveId::Bn254 => $f::<snarkrs_lib::Bn254>($($arg),*),
-            snarkrs_lib::CurveId::Bls12_381 => {
-                $f::<snarkrs_lib::bls12_381::Bls12_381>($($arg),*)
-            }
-        }
+        snarkrs_lib::on_curve!($curve, C => $f::<C>($($arg),*))
     };
 }

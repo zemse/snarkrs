@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use napi::bindgen_prelude::{Buffer, Either, Object};
 use napi::Env;
 use napi_derive::napi;
@@ -18,12 +18,12 @@ use snarkrs_lib::groth16::prove::prove_unchecked;
 use snarkrs_lib::json::{
     proof_from_str_with, proof_to_string, public_from_str_with, public_to_string, JsonError,
 };
+use snarkrs_lib::pipeline::{check_public, Refusal};
 use snarkrs_lib::{
     prove, Backend, Bn254, CurveId, PreparedCircuit, ProveError, ProvingKey, StageTimings,
     Strictness, VerifyError, VerifyingKey, Witness,
 };
 
-use crate::info::curve_in;
 use crate::on_curve;
 use crate::options::{here, or_bn254, owned, Options, Source};
 use crate::report::{Callback, Report};
@@ -273,36 +273,32 @@ pub struct Proved {
     pub fallbacks: Vec<Fell>,
 }
 
-/// The caller's own verification key, checked against the zkey's public input count: that
-/// count decides how much of the witness is published, and a zkey that overstates it agrees
-/// with its own key, so self-verify cannot tell.
+/// The caller's own verification key, and whether the zkey's public input count may be
+/// published by it ([`check_public`]).
 fn vkey_of<C: CliCurve>(
     text: Option<&str>,
     (n_public, n_vars): (usize, usize),
 ) -> Result<Option<VerifyingKey<C>>> {
-    let Some(text) = text else {
-        // The one lie that can be refused without a second key.
-        ensure!(
-            n_public + 1 < n_vars,
-            "the zkey declares all {} witness wires public, so the public signals would be the \
-             entire witness; pass vkey to confirm the circuit really has no private inputs",
-            n_vars - 1
-        );
-        return Ok(None);
-    };
-    let vk = VerifyingKey::<C>::from_json_str(text).context("reading vkey")?;
-    ensure!(
-        vk.ic.len() == n_public + 1,
-        "the zkey says {n_public} public inputs and vkey says {}: they are not the same \
-         circuit, and proving would publish {}",
-        vk.ic.len() - 1,
-        if n_public + 1 > vk.ic.len() {
-            "private wires"
-        } else {
-            "too few signals"
-        }
-    );
-    Ok(Some(vk))
+    let vk = text
+        .map(|text| VerifyingKey::<C>::from_json_str(text).context("reading vkey"))
+        .transpose()?;
+    match check_public(n_public, n_vars, vk.as_ref()) {
+        Ok(()) => Ok(vk),
+        Err(Refusal::AllPublic { wires }) => bail!(
+            "the zkey declares all {wires} witness wires public, so the public signals would be \
+             the entire witness; pass vkey to confirm the circuit really has no private inputs"
+        ),
+        Err(Refusal::PublicCount { zkey, vkey }) => bail!(
+            "the zkey says {zkey} public inputs and vkey says {vkey}: they are not the same \
+             circuit, and proving would publish {}",
+            if zkey > vkey {
+                "private wires"
+            } else {
+                "too few signals"
+            }
+        ),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn load_witness<C: CliCurve>(source: Source) -> Result<Witness<C>> {
@@ -389,7 +385,7 @@ fn explain(e: anyhow::Error) -> anyhow::Error {
 fn zkey_curve(source: &Source) -> CurveId {
     match source {
         Source::Path(path) => or_bn254(probe::zkey_curve(path)),
-        Source::Bytes(bytes) => or_bn254(curve_in(bytes, 2)),
+        Source::Bytes(bytes) => or_bn254(probe::zkey_curve_bytes(bytes)),
     }
 }
 

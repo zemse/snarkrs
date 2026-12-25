@@ -189,13 +189,9 @@ pub fn wtns_check<'e>(
     let job = move |report: &Report| {
         let (r1cs, witness) = (Path::new(&r1cs), Path::new(&witness));
         let log = &mut report.clone();
-        match or_bn254(probe::r1cs_curve(r1cs)) {
-            CurveId::Bn254 => wtns_check::wtns_check::<snarkrs_lib::Bn254, _>(r1cs, witness, log),
-            CurveId::Bls12_381 => {
-                type C = snarkrs_lib::bls12_381::Bls12_381;
-                wtns_check::wtns_check::<C, _>(r1cs, witness, log)
-            }
-        }
+        snarkrs_lib::on_curve!(or_bn254(probe::r1cs_curve(r1cs)), C => {
+            wtns_check::wtns_check::<C, _>(r1cs, witness, log)
+        })
         .with_context(|| format!("checking {} against {}", witness.display(), r1cs.display()))
     };
     promise(env, &HEAVY, Report::new(report)?, job, |ok| ok)

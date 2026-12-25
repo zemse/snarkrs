@@ -20,32 +20,7 @@ use crate::on_curve;
 use crate::report::Report;
 use crate::task::{promise, QUICK};
 
-/// The curve named by the modulus at the head of `section`, for bytes no probe reads: a ptau
-/// and an r1cs name it in section 1, a zkey in section 2.
-pub fn curve_in(bytes: &[u8], section: u32) -> Result<CurveId, FormatError> {
-    let missing = || FormatError::MissingSection(section);
-    let u32_at = |at: usize| {
-        let word = bytes.get(at..)?.first_chunk::<4>()?;
-        Some(u32::from_le_bytes(*word))
-    };
-    let mut at = 12usize;
-    for _ in 0..u32_at(8).ok_or_else(missing)? {
-        let id = u32_at(at).ok_or_else(missing)?;
-        let len = bytes.get(at + 4..).and_then(|b| b.first_chunk::<8>());
-        let len = u64::from_le_bytes(*len.ok_or_else(missing)?);
-        at += 12;
-        if id == section {
-            return modulus(&bytes[at.min(bytes.len())..], section);
-        }
-        at = usize::try_from(len)
-            .ok()
-            .and_then(|len| at.checked_add(len))
-            .filter(|at| *at < bytes.len())
-            .ok_or_else(missing)?;
-    }
-    Err(missing())
-}
-
+/// The curve named by the modulus at the head of a header section, whichever field's it is.
 fn modulus(section: &[u8], id: u32) -> Result<CurveId, FormatError> {
     let mut cur = Cursor::new(section, id);
     let n8 = cur.u32()? as usize;

@@ -10,7 +10,6 @@ use snarkrs_lib::field::PrimeField;
 use snarkrs_lib::formats::probe;
 use snarkrs_lib::CurveId;
 
-use crate::info::curve_in;
 use crate::on_curve;
 use crate::options::{or_bn254, owned, Source};
 use crate::report::{Callback, Report};
@@ -19,7 +18,7 @@ use crate::task::{promise, HEAVY};
 fn curve(source: &Source) -> CurveId {
     match source {
         Source::Path(path) => or_bn254(probe::r1cs_curve(path)),
-        Source::Bytes(bytes) => or_bn254(curve_in(bytes, 1)),
+        Source::Bytes(bytes) => or_bn254(probe::r1cs_curve_bytes(bytes)),
     }
 }
 

@@ -396,7 +396,7 @@ pub fn ptau_export_json<'e>(
         let context = format!("exporting from {source}");
         let curve = match &source {
             Source::Path(path) => or_bn254(probe::ptau_curve(path)),
-            Source::Bytes(bytes) => or_bn254(crate::info::curve_in(bytes, 1)),
+            Source::Bytes(bytes) => or_bn254(probe::ptau_curve_bytes(bytes)),
         };
         report.debug(format_args!("curve {curve}"));
         on_curve!(curve, export_json_on(source)).context(context)
