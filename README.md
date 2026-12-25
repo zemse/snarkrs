@@ -75,23 +75,23 @@
 <table>
 <thead>
 <tr><th rowspan="2">program</th><th rowspan="2">curve</th><th rowspan="2" align="right">constraints</th><th>GPU</th><th colspan="3">CPU</th></tr>
-<tr><th align="right">snarkrs cuda (ms)</th><th align="right">snarkrs cpu (ms)</th><th align="right">rapidsnark (ms)</th><th align="right">snarkjs, cold (ms)</th></tr>
+<tr><th align="right">snarkrs cuda (ms)</th><th align="right">snarkrs cpu (ms)</th><th align="right">rapidsnark v0.1.0 (ms)</th><th align="right">snarkjs, cold (ms)</th></tr>
 </thead>
 <tbody>
-<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">20,135</td><td align="right">51.2</td><td align="right">177.8</td><td align="right"></td><td align="right">2726.6</td></tr>
-<tr><td>BN254</td><td align="right">20,135</td><td align="right">13.1</td><td align="right">100.5</td><td align="right">139.2</td><td align="right">1773.2</td></tr>
-<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">57.4</td><td align="right">335.3</td><td align="right"></td><td align="right">4353.1</td></tr>
-<tr><td>BN254</td><td align="right">28,275</td><td align="right">18.5</td><td align="right">164.1</td><td align="right">225.1</td><td align="right">2486.0</td></tr>
-<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">24.1</td><td align="right">155.7</td><td align="right"></td><td align="right">3135.2</td></tr>
-<tr><td>BN254</td><td align="right">59,281</td><td align="right">11.5</td><td align="right">83.2</td><td align="right">129.1</td><td align="right">2322.7</td></tr>
-<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">141,276</td><td align="right">161.8</td><td align="right">776.3</td><td align="right"></td><td align="right">12836.2</td></tr>
-<tr><td>BN254</td><td align="right">141,276</td><td align="right">56.5</td><td align="right">425.0</td><td align="right">914.9</td><td align="right">8147.6</td></tr>
-<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">87.8</td><td align="right">655.4</td><td align="right"></td><td align="right">10034.6</td></tr>
-<tr><td>BN254</td><td align="right">190,945</td><td align="right">36.1</td><td align="right">317.1</td><td align="right">507.6</td><td align="right">6802.5</td></tr>
-<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">64.9</td><td align="right">632.6</td><td align="right"></td><td align="right">9950.3</td></tr>
-<tr><td>BN254</td><td align="right">239,176</td><td align="right">30.1</td><td align="right">301.4</td><td align="right">476.0</td><td align="right">6648.0</td></tr>
-<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">504.7</td><td align="right">4239.0</td><td align="right"></td><td align="right">58002.2</td></tr>
-<tr><td>BN254</td><td align="right">1,115,080</td><td align="right">212.0</td><td align="right">2349.4</td><td align="right">3870.5</td><td align="right">43219.2</td></tr>
+<tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">20,135</td><td align="right">50.7</td><td align="right">182.2</td><td align="right">209.9</td><td align="right">3126.2</td></tr>
+<tr><td>BN254</td><td align="right">20,135</td><td align="right">13.3</td><td align="right">101.4</td><td align="right">134.9</td><td align="right">1798.0</td></tr>
+<tr><td rowspan="2"><code>tornado</code></td><td>BLS12-381</td><td align="right">28,275</td><td align="right">58.6</td><td align="right">330.5</td><td align="right">397.4</td><td align="right">5616.9</td></tr>
+<tr><td>BN254</td><td align="right">28,275</td><td align="right">18.6</td><td align="right">164.9</td><td align="right">218.9</td><td align="right">2719.2</td></tr>
+<tr><td rowspan="2"><code>sha256</code></td><td>BLS12-381</td><td align="right">59,281</td><td align="right">24.2</td><td align="right">156.8</td><td align="right">179.4</td><td align="right">2905.5</td></tr>
+<tr><td>BN254</td><td align="right">59,281</td><td align="right">11.6</td><td align="right">83.1</td><td align="right">125.6</td><td align="right">2044.3</td></tr>
+<tr><td rowspan="2"><code>railgun-13x01</code></td><td>BLS12-381</td><td align="right">141,276</td><td align="right">159.5</td><td align="right">817.5</td><td align="right">1378.8</td><td align="right">15462.7</td></tr>
+<tr><td>BN254</td><td align="right">141,276</td><td align="right">57.7</td><td align="right">427.8</td><td align="right">894.4</td><td align="right">8297.6</td></tr>
+<tr><td rowspan="2"><code>rsa2048</code></td><td>BLS12-381</td><td align="right">190,945</td><td align="right">88.8</td><td align="right">668.1</td><td align="right">732.1</td><td align="right">9851.7</td></tr>
+<tr><td>BN254</td><td align="right">190,945</td><td align="right">36.0</td><td align="right">317.4</td><td align="right">512.0</td><td align="right">6207.5</td></tr>
+<tr><td rowspan="2"><code>keccak256</code></td><td>BLS12-381</td><td align="right">239,176</td><td align="right">65.6</td><td align="right">639.1</td><td align="right">673.4</td><td align="right">8010.9</td></tr>
+<tr><td>BN254</td><td align="right">239,176</td><td align="right">30.4</td><td align="right">302.6</td><td align="right">483.5</td><td align="right">5214.4</td></tr>
+<tr><td rowspan="2"><code>anon-aadhaar</code></td><td>BLS12-381</td><td align="right">1,152,888</td><td align="right">510.1</td><td align="right">4322.4</td><td align="right">5489.2</td><td align="right">59922.6</td></tr>
+<tr><td>BN254</td><td align="right">1,115,080</td><td align="right">215.5</td><td align="right">2361.5</td><td align="right">3910.4</td><td align="right">39074.9</td></tr>
 </tbody>
 </table>
 
