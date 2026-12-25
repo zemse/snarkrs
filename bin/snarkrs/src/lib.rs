@@ -26,12 +26,14 @@ pub mod speed;
 
 pub use app::{run, run_embedded};
 
-use anyhow::Result;
-use snarkrs_ceremony::{BlsCeremony, CpuGroupFft, CpuKeyScale};
-use snarkrs_field::Bn254;
-use snarkrs_groth16::{cpu::CpuBackend, Backend};
+use anyhow::{Context, Result};
+use snarkrs_field::{bls12_381::Bls12_381, Bn254, CurveId};
+use snarkrs_groth16::Backend;
+use snarkrs_lib::backend::{self, BackendChoice, BackendError, CeremonyBackends, ProveCurve};
 use snarkrs_msm::bls12_381::{BlsGroupFft, BlsMsmBackend};
-use snarkrs_msm::{AccelError, CheckedGroupFft, CpuMsm, GroupFft, KeyScale, MsmBackend};
+use snarkrs_msm::{GroupFft, KeyScale, MsmBackend};
+
+pub use snarkrs_lib::backend::{BackendKind, CeremonySeam, Key, OnePassLoad};
 
 /// Whether CPUID reports BMI2 (leaf 7 EBX bit 8) and ADX (bit 19), given the highest
 /// basic leaf and leaf 7 subleaf 0's EBX.
@@ -59,47 +61,11 @@ pub fn cpu_has_adx_bmi2() -> bool {
     adx_bmi2(max_leaf, leaf7_ebx)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum BackendKind {
-    Cpu,
-    Wgpu,
-    Metal,
-    Cuda,
-}
-
-impl BackendKind {
-    /// Every one, in the order `speed` measures them and an even pair is settled.
-    pub const ALL: [BackendKind; 4] = [
-        BackendKind::Cpu,
-        BackendKind::Metal,
-        BackendKind::Cuda,
-        BackendKind::Wgpu,
-    ];
-
-    /// Whether this binary has it for this system. CUDA compiles on macOS, where no driver
-    /// for it exists.
-    pub const fn built(self) -> bool {
-        match self {
-            BackendKind::Cpu => true,
-            BackendKind::Wgpu => cfg!(feature = "wgpu"),
-            BackendKind::Metal => cfg!(all(feature = "metal", target_os = "macos")),
-            BackendKind::Cuda => cfg!(all(feature = "cuda", not(target_os = "macos"))),
-        }
-    }
-
-    /// The backend [`as_str`](Self::as_str) names.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.as_str() == name)
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            BackendKind::Cpu => "cpu",
-            BackendKind::Wgpu => "wgpu",
-            BackendKind::Metal => "metal",
-            BackendKind::Cuda => "cuda",
-        }
-    }
+/// The names clap takes for a [`BackendKind`], which is not this crate's to derive them on.
+pub(crate) fn backend_kinds() -> impl clap::builder::TypedValueParser<Value = BackendKind> {
+    use clap::builder::{PossibleValuesParser, TypedValueParser};
+    PossibleValuesParser::new(["cpu", "wgpu", "metal", "cuda"])
+        .map(|name| BackendKind::from_name(&name).expect("one of the names above"))
 }
 
 /// `--backend` of `groth16 prove`, `fullprove` and `bench`: one backend, or `auto`, which
@@ -130,248 +96,55 @@ impl ProveBackend {
     }
 }
 
-/// A compiled backend that failed to open its device or build its kernels.
-#[cfg(any(
-    feature = "wgpu",
-    feature = "cuda",
-    all(feature = "metal", target_os = "macos")
-))]
-fn unavailable(kind: BackendKind, e: impl std::fmt::Display) -> anyhow::Error {
-    anyhow::anyhow!("backend `{}` is unavailable: {e}", kind.as_str())
-}
-
-/// The backend's feature is off. Each backend's feature has the backend's own name.
-fn not_built(kind: BackendKind) -> anyhow::Error {
-    let k = kind.as_str();
-    anyhow::anyhow!(
-        "backend `{k}` is unavailable: this binary was built WITHOUT the `{k}` \
-         feature. Rebuild with `cargo build --release --features {k}`."
-    )
-}
-
-/// Construct a backend, or explain precisely why it cannot exist in this binary.
-///
-/// Three failure modes, and they need three different fixes, so they get three different
-/// messages: the feature is off (rebuild), the feature is on but the target is not macOS
-/// (wrong machine), and the feature is on and the machine has no Metal device (this
-/// backend cannot run here). The last one is an error rather than a quiet fall back to
-/// the CPU backend, because a benchmark that silently measures the other backend is
-/// worse than no number at all.
-pub fn make_backend(kind: BackendKind) -> Result<Box<dyn Backend>> {
-    match kind {
-        BackendKind::Cpu => Ok(Box::new(CpuBackend::<Bn254>::new())),
-        BackendKind::Wgpu => wgpu_backend(),
-        BackendKind::Metal => metal_backend(),
-        BackendKind::Cuda => cuda_backend(),
+impl From<ProveBackend> for BackendChoice {
+    fn from(backend: ProveBackend) -> Self {
+        backend.kind().map_or(BackendChoice::Auto, Into::into)
     }
+}
+
+/// Construct a backend, or explain precisely why it cannot exist in this binary
+/// ([`ProveCurve::backend`] on BN254).
+pub fn make_backend(kind: BackendKind) -> Result<Box<dyn Backend>> {
+    Ok(Bn254::backend(kind, false)?)
 }
 
 /// [`make_backend`] with fixed-work MSM scheduling behind `prove --constant-work`.
 /// This is not a constant-time guarantee; see each backend's work-mode contract.
 pub fn make_constant_work_backend(kind: BackendKind) -> Result<Box<dyn Backend>> {
-    match kind {
-        BackendKind::Cpu => Ok(Box::new(CpuBackend::<Bn254>::constant_work())),
-        BackendKind::Wgpu => wgpu_constant_work_backend(),
-        BackendKind::Metal => metal_constant_work_backend(),
-        BackendKind::Cuda => cuda_constant_work_backend(),
-    }
+    Ok(Bn254::backend(kind, true)?)
 }
 
-#[cfg(feature = "cuda")]
-fn cuda_constant_work_backend() -> Result<Box<dyn Backend>> {
-    Ok(Box::new(
-        snarkrs_cuda::CudaBackend::constant_work()
-            .map_err(|e| unavailable(BackendKind::Cuda, e))?,
-    ))
-}
-
-#[cfg(not(feature = "cuda"))]
-fn cuda_constant_work_backend() -> Result<Box<dyn Backend>> {
-    cuda_backend()
-}
-
-#[cfg(feature = "wgpu")]
-fn wgpu_constant_work_backend() -> Result<Box<dyn Backend>> {
-    Ok(Box::new(
-        snarkrs_wgpu::WgpuProver::constant_work().map_err(|e| unavailable(BackendKind::Wgpu, e))?,
-    ))
-}
-
-/// Same two reasons as [`wgpu_backend`], which is where they are spelled out.
-#[cfg(not(feature = "wgpu"))]
-fn wgpu_constant_work_backend() -> Result<Box<dyn Backend>> {
-    wgpu_backend()
-}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-fn metal_constant_work_backend() -> Result<Box<dyn Backend>> {
-    Ok(Box::new(
-        snarkrs_metal::MetalBackend::constant_work()
-            .map_err(|e| unavailable(BackendKind::Metal, e))?,
-    ))
-}
-
-/// Same three reasons as [`metal_backend`], which is where they are spelled out.
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn metal_constant_work_backend() -> Result<Box<dyn Backend>> {
-    metal_backend()
-}
-
-/// WebGPU has the same two failure modes as CUDA and for a similar reason: `wgpu` compiles on
-/// every target this workspace supports and picks a native backend (Metal, Vulkan, DX12) at
-/// run time, so there is no "wrong operating system" arm. Either the feature is off, or the
-/// feature is on and the machine either has an adapter or does not.
-///
-/// A missing adapter is an error rather than a quiet fall back to the CPU backend, for the
-/// reason the other two give: a benchmark that silently measures a different backend is worse
-/// than no number at all.
-///
-/// The expensive constructor is here, once, and never on a proving path: it opens the device
-/// and compiles the three MSM shader modules. The per-key work, which is the NTT pipelines and
-/// every base vector, is in `prepare`.
-#[cfg(feature = "wgpu")]
-fn wgpu_backend() -> Result<Box<dyn Backend>> {
-    Ok(Box::new(
-        snarkrs_wgpu::WgpuProver::new().map_err(|e| unavailable(BackendKind::Wgpu, e))?,
-    ))
-}
-
-#[cfg(not(feature = "wgpu"))]
-fn wgpu_backend() -> Result<Box<dyn Backend>> {
-    Err(not_built(BackendKind::Wgpu))
-}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-fn metal_backend() -> Result<Box<dyn Backend>> {
-    // `MetalBackend::new` is the expensive constructor: it compiles the MSL and builds
-    // every pipeline state, so it belongs here, once, and never on a proving path.
-    Ok(Box::new(
-        snarkrs_metal::MetalBackend::new().map_err(|e| unavailable(BackendKind::Metal, e))?,
-    ))
-}
-
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn metal_backend() -> Result<Box<dyn Backend>> {
-    Err(no_metal())
-}
-
-/// A backend that reads a key file straight into its own buffers: [`ProvingKey::load`]
-/// and [`Backend::prepare`] in one pass, with every check `load` makes.
-///
-/// [`ProvingKey::load`]: snarkrs_formats::ProvingKey::load
-pub trait OnePassLoad<C: snarkrs_groth16::Groth16Curve = snarkrs_field::Bn254>:
-    Send + Sync
-{
-    fn name(&self) -> &'static str;
-    /// A key the device has no room for fails with its [`snarkrs_groth16::ProveError`] as
-    /// the error itself, so `downcast_ref` finds it, as it does after `prepare`.
-    fn load(&self, zkey: &std::path::Path) -> Result<Box<dyn snarkrs_groth16::PreparedCircuit<C>>>;
-}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-impl OnePassLoad for snarkrs_metal::MetalBackend {
-    fn name(&self) -> &'static str {
-        Backend::name(self)
-    }
-
-    fn load(&self, zkey: &std::path::Path) -> Result<Box<dyn snarkrs_groth16::PreparedCircuit>> {
-        match snarkrs_metal::MetalBackend::load(self, zkey) {
-            Ok(circuit) => Ok(Box::new(circuit)),
-            Err(snarkrs_metal::LoadError::Key(e)) => Err(e.into()),
-            Err(snarkrs_metal::LoadError::Prove(e)) => Err(e.into()),
-            Err(e) => Err(e.into()),
-        }
-    }
-}
-
-/// [`make_backend`] (or [`make_constant_work_backend`]) for `kind` where it has a
-/// [`OnePassLoad`], which is Metal (`snarkrs_metal::MetalBackend::load`); `None` for
-/// the others, and for Metal where this binary cannot open it, so the caller's
-/// `make_backend` says why.
+/// [`ProveCurve::one_pass`] on BN254.
 pub fn one_pass_backend(
     kind: BackendKind,
     constant_work: bool,
 ) -> Result<Option<Box<dyn OnePassLoad>>> {
-    match kind {
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        BackendKind::Metal => {
-            let backend = match constant_work {
-                true => snarkrs_metal::MetalBackend::constant_work(),
-                false => snarkrs_metal::MetalBackend::new(),
-            }
-            .map_err(|e| unavailable(BackendKind::Metal, e))?;
-            Ok(Some(Box::new(backend)))
-        }
-        _ => {
-            let _ = constant_work;
-            Ok(None)
-        }
-    }
+    Ok(Bn254::one_pass(kind, constant_work)?)
 }
 
-/// What a zkey is read into for proving: the key, for a backend to prepare, or the circuit
-/// itself where the backend loads a key in one pass ([`OnePassLoad`]).
-pub enum Key<C: curve::CliCurve> {
-    Loaded(Box<snarkrs_formats::ProvingKey<C>>),
-    Prepared(Box<dyn snarkrs_groth16::PreparedCircuit<C>>),
-}
-
-impl<C: curve::CliCurve> Key<C> {
-    pub fn n_public(&self) -> usize {
-        match self {
-            Key::Loaded(pk) => pk.n_public,
-            Key::Prepared(circuit) => circuit.n_public(),
-        }
-    }
-
-    pub fn n_vars(&self) -> usize {
-        match self {
-            Key::Loaded(pk) => pk.n_vars,
-            Key::Prepared(circuit) => circuit.n_vars(),
-        }
-    }
-}
-
-/// The one-pass load of `backend` on `C` ([`curve::CliCurve::one_pass`]). `None` for `auto`,
-/// which needs the key and the witness to choose, and under `subgroup_check`: the one-pass
-/// load makes every check [`snarkrs_formats::ProvingKey::load`] makes but that one, so
-/// the key is loaded, then prepared.
-pub fn one_pass_of<C: curve::CliCurve>(
+/// [`snarkrs_lib::backend::one_pass_of`].
+pub fn one_pass_of<C: ProveCurve>(
     backend: Option<BackendKind>,
     constant_work: bool,
     subgroup_check: bool,
 ) -> Result<Option<Box<dyn OnePassLoad<C>>>> {
-    match backend {
-        Some(kind) if !subgroup_check => C::one_pass(kind, constant_work),
-        _ => Ok(None),
-    }
+    let one_pass = backend::one_pass_of(backend, constant_work, subgroup_check);
+    Ok(one_pass?)
 }
 
-/// `zkey` loaded for a backend to prepare, with the subgroup check under `subgroup_check`;
-/// an error names the key by `context`.
-pub fn read_key<C: curve::CliCurve>(
+/// [`snarkrs_lib::backend::read_key`]; an error names the key by `context`.
+pub fn read_key<C: ProveCurve>(
     zkey: &std::path::Path,
     subgroup_check: bool,
     context: &dyn Fn() -> String,
 ) -> Result<snarkrs_formats::ProvingKey<C>> {
-    use anyhow::Context;
-    match subgroup_check {
-        true => snarkrs_formats::ProvingKey::<C>::load_subgroup_checked(zkey),
-        false => snarkrs_formats::ProvingKey::<C>::load(zkey),
-    }
-    .with_context(context)
+    backend::read_key(zkey, subgroup_check).with_context(context)
 }
 
-/// `zkey` read for proving, as `groth16 prove`, `bench` and `trace` read it: through
-/// `one_pass` where the backend has one ([`one_pass_of`]), else by [`read_key`]. Each caller
-/// prepares a [`Key::Loaded`] at its own point, `prove` and `bench` after their witness
-/// checks and `auto` after the witness is known.
-///
-/// Under `fallback` a key the one-pass device has no room for goes to the CPU, prepared
-/// with `constant_work`'s scheduling, with a warning, as `prove` sends a key refused for
-/// memory at prepare. `bench` never falls back: a benchmark that silently measures another
-/// backend is worse than no number.
-pub fn load_key<C: curve::CliCurve>(
+/// `zkey` read for proving ([`snarkrs_lib::backend::load_key`]), as `bench` and `trace` read
+/// it, a fall back to the CPU under `fallback` as a warning. `bench` never falls back: a
+/// benchmark that silently measures another backend is worse than no number.
+pub fn load_key<C: ProveCurve>(
     zkey: &std::path::Path,
     one_pass: Option<&dyn OnePassLoad<C>>,
     subgroup_check: bool,
@@ -379,197 +152,60 @@ pub fn load_key<C: curve::CliCurve>(
     constant_work: bool,
     context: &dyn Fn() -> String,
 ) -> Result<Key<C>> {
-    use anyhow::Context;
-    let Some(one_pass) = one_pass else {
-        return read_key(zkey, subgroup_check, context).map(|pk| Key::Loaded(Box::new(pk)));
-    };
-    match one_pass.load(zkey) {
-        Err(e)
-            if fallback
-                && matches!(
-                    e.downcast_ref(),
-                    Some(snarkrs_groth16::ProveError::DeviceMemory { .. })
-                ) =>
-        {
-            let cause = fallback::Cause::DeviceMemory(e.to_string());
-            eprintln!(
-                "warning: the {} proof {cause}; proving on the cpu",
-                one_pass.name()
-            );
-            let cpu = C::backend(BackendKind::Cpu, constant_work)?;
-            Ok(Key::Prepared(cpu.prepare(read_key(
-                zkey,
-                subgroup_check,
-                context,
-            )?)?))
+    let report: snarkrs_lib::Report = &log::event;
+    let fallback = fallback.then_some(report);
+    backend::load_key(zkey, one_pass, subgroup_check, fallback, constant_work).with_context(context)
+}
+
+/// A backend error with the flags that would do instead, where there are any.
+pub(crate) fn hinted(e: BackendError) -> anyhow::Error {
+    match e {
+        BackendError::NoCeremony {
+            curve: CurveId::Bn254,
+            ..
+        } => anyhow::anyhow!("{e} Use `--backend cpu` or `--backend metal`."),
+        BackendError::NoCeremony { .. } => {
+            anyhow::anyhow!("{e} Use `--backend cpu`, `--backend metal` or `--backend cuda`.")
         }
-        loaded => loaded.map(Key::Prepared).with_context(context),
+        e => e.into(),
     }
 }
 
-/// CUDA has one fewer failure mode than Metal, and it is worth saying why.
-///
-/// `snarkrs-cuda` uses `cudarc` with `dynamic-loading`, so it compiles on any target and
-/// resolves `libcuda` and `libnvrtc` with `dlopen` at run time. There is therefore no
-/// "wrong operating system" arm here: either the feature is off, or the feature is on and
-/// the machine either has a usable device or does not. As with Metal, a missing device is
-/// an error rather than a quiet fall back to the CPU backend, because a benchmark that
-/// silently measures a different backend is worse than no number at all.
-#[cfg(feature = "cuda")]
-fn cuda_backend() -> Result<Box<dyn Backend>> {
-    // The expensive constructor: NVRTC compiles every kernel here, once, never on a
-    // proving path.
-    Ok(Box::new(
-        snarkrs_cuda::CudaBackend::new().map_err(|e| unavailable(BackendKind::Cuda, e))?,
-    ))
-}
-
-#[cfg(not(feature = "cuda"))]
-fn cuda_backend() -> Result<Box<dyn Backend>> {
-    Err(not_built(BackendKind::Cuda))
-}
-
-/// The feature is off, or it is on and the target is not macOS. Two different fixes, so
-/// two different messages, for [`make_backend`] and the ceremony constructors alike.
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn no_metal() -> anyhow::Error {
-    if cfg!(feature = "metal") {
-        anyhow::anyhow!(
-            "backend `metal` is unavailable: the `metal` feature is enabled but this target \
-             is not macOS, so snarkrs-metal compiled to nothing"
-        )
-    } else {
-        not_built(BackendKind::Metal)
-    }
-}
-
-/// The primitive a ceremony command needs, which decides which backends can serve it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CeremonySeam {
-    Msm,
-    GroupFft,
-    KeyScale,
-}
-
-/// Selection without opening a device. A compiled backend can still fail to initialise.
+/// Selection without opening a device, on BN254. A compiled backend can still fail to
+/// initialise.
 pub fn ceremony_backend_kind(kind: BackendKind, seam: CeremonySeam) -> Result<BackendKind> {
-    match kind {
-        BackendKind::Cpu => Ok(kind),
-        BackendKind::Wgpu => Err(no_wgpu()),
-        BackendKind::Cuda
-            if matches!(seam, CeremonySeam::Msm | CeremonySeam::GroupFft)
-                && cfg!(feature = "cuda") =>
-        {
-            Ok(kind)
-        }
-        BackendKind::Cuda => Err(no_cuda()),
-        BackendKind::Metal => {
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            {
-                Ok(kind)
-            }
-            #[cfg(not(all(feature = "metal", target_os = "macos")))]
-            {
-                Err(no_metal())
-            }
-        }
-    }
+    backend::ceremony_backend_kind(kind, seam).map_err(hinted)
 }
 
-/// The MSM behind `setup` and the two same-ratio checks.
-///
-/// The three constructors below are `make_backend` for the ceremony: same three failure
-/// modes, same three messages, same refusal to fall back to the CPU when the asked-for
-/// backend is not there. A benchmark that silently measures the other backend is worse than
-/// no number, and a `.zkey` that silently came from the other backend is worse than no key.
+/// The MSM behind `setup` and the two same-ratio checks ([`CeremonyBackends::msm`]).
 pub fn msm_backend(kind: BackendKind) -> Result<Box<dyn MsmBackend>> {
-    match ceremony_backend_kind(kind, CeremonySeam::Msm)? {
-        BackendKind::Cpu => Ok(Box::new(CpuMsm::new())),
-        BackendKind::Wgpu => Err(no_wgpu()),
-        BackendKind::Metal => metal_msm(),
-        BackendKind::Cuda => cuda_msm(),
-    }
+    Bn254::msm(kind).map_err(hinted)
 }
 
-/// The group inverse FFT behind `ptau prepare`.
+/// The group inverse FFT behind `ptau prepare` ([`CeremonyBackends::group_fft`]).
 pub fn fft_backend(kind: BackendKind) -> Result<Box<dyn GroupFft>> {
-    let fft: Box<dyn GroupFft> = match ceremony_backend_kind(kind, CeremonySeam::GroupFft)? {
-        BackendKind::Cpu => Box::new(CpuGroupFft),
-        BackendKind::Wgpu => return Err(no_wgpu()),
-        BackendKind::Metal => metal_fft()?,
-        BackendKind::Cuda => cuda_fft()?,
-    };
-    Ok(Box::new(CheckedGroupFft(fft)))
+    Bn254::group_fft(kind).map_err(hinted)
 }
 
-/// The batch apply-key behind every contribute and beacon command.
+/// The batch apply-key behind every contribute and beacon command
+/// ([`CeremonyBackends::key_scale`]).
 pub fn key_backend(kind: BackendKind) -> Result<Box<dyn KeyScale>> {
-    match ceremony_backend_kind(kind, CeremonySeam::KeyScale)? {
-        BackendKind::Cpu => Ok(Box::new(CpuKeyScale)),
-        BackendKind::Wgpu => Err(no_wgpu()),
-        BackendKind::Metal => metal_key(),
-        BackendKind::Cuda => Err(no_cuda()),
-    }
+    Bn254::key_scale(kind).map_err(hinted)
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-fn metal_msm() -> Result<Box<dyn MsmBackend>> {
-    Ok(Box::new(
-        snarkrs_metal::MetalMsmBackend::new().map_err(|e| unavailable(BackendKind::Metal, e))?,
-    ))
+/// [`msm_backend`] on BLS12-381.
+pub fn bls_msm_backend(kind: BackendKind) -> Result<Box<dyn BlsMsmBackend>> {
+    Bls12_381::msm(kind).map_err(hinted)
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-fn metal_fft() -> Result<Box<dyn GroupFft>> {
-    Ok(Box::new(
-        snarkrs_metal::MetalGroupFft::new().map_err(|e| unavailable(BackendKind::Metal, e))?,
-    ))
+/// [`fft_backend`] on BLS12-381.
+pub fn bls_fft_backend(kind: BackendKind) -> Result<Box<dyn BlsGroupFft>> {
+    Bls12_381::group_fft(kind).map_err(hinted)
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-fn metal_key() -> Result<Box<dyn KeyScale>> {
-    Ok(Box::new(
-        snarkrs_metal::MetalKeyScale::new().map_err(|e| unavailable(BackendKind::Metal, e))?,
-    ))
-}
-
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn metal_msm() -> Result<Box<dyn MsmBackend>> {
-    Err(no_metal())
-}
-
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn metal_fft() -> Result<Box<dyn GroupFft>> {
-    Err(no_metal())
-}
-
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn metal_key() -> Result<Box<dyn KeyScale>> {
-    Err(no_metal())
-}
-
-#[cfg(feature = "cuda")]
-fn cuda_msm() -> Result<Box<dyn MsmBackend>> {
-    Ok(Box::new(
-        snarkrs_cuda::CudaMsmBackend::new().map_err(|e| unavailable(BackendKind::Cuda, e))?,
-    ))
-}
-
-#[cfg(feature = "cuda")]
-fn cuda_fft() -> Result<Box<dyn GroupFft>> {
-    Ok(Box::new(
-        snarkrs_cuda::CudaGroupFft::new().map_err(|e| unavailable(BackendKind::Cuda, e))?,
-    ))
-}
-
-#[cfg(not(feature = "cuda"))]
-fn cuda_msm() -> Result<Box<dyn MsmBackend>> {
-    Err(no_cuda())
-}
-
-#[cfg(not(feature = "cuda"))]
-fn cuda_fft() -> Result<Box<dyn GroupFft>> {
-    Err(no_cuda())
+/// [`key_backend`] on BLS12-381.
+pub fn bls_key_backend(kind: BackendKind) -> Result<Box<dyn KeyScale<Bls12_381>>> {
+    Bls12_381::key_scale(kind).map_err(hinted)
 }
 
 /// `--backend` of the ceremony commands: one backend, or `auto`.
@@ -595,117 +231,10 @@ impl CeremonyKind {
     }
 }
 
-/// BLS12-381's multiexp behind `setup` and `zkey verify`'s recompute: its CPU engine,
-/// Metal's or CUDA's. Refused by name on another backend, as [`msm_backend`] refuses.
-pub fn bls_msm_backend(kind: BackendKind) -> Result<Box<dyn BlsMsmBackend>> {
-    match kind {
-        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
-        BackendKind::Metal => Ok(bls_metal_ceremony()?),
-        BackendKind::Cuda => Ok(bls_cuda_ceremony()?),
-        BackendKind::Wgpu => Err(bls_ceremony_elsewhere(kind, "its multiexp")),
+impl From<CeremonyKind> for BackendChoice {
+    fn from(backend: CeremonyKind) -> Self {
+        backend.named().map_or(BackendChoice::Auto, Into::into)
     }
-}
-
-/// BLS12-381's group FFT behind `ptau prepare` and `ptau convert`: its CPU engine, Metal's
-/// or CUDA's.
-pub fn bls_fft_backend(kind: BackendKind) -> Result<Box<dyn BlsGroupFft>> {
-    match kind {
-        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
-        BackendKind::Metal => Ok(bls_metal_ceremony()?),
-        BackendKind::Cuda => Ok(bls_cuda_ceremony()?),
-        BackendKind::Wgpu => Err(bls_ceremony_elsewhere(kind, "its group FFT")),
-    }
-}
-
-/// BLS12-381's key scaling behind every contribute and beacon command: its CPU engine,
-/// Metal's or CUDA's.
-pub fn bls_key_backend(
-    kind: BackendKind,
-) -> Result<Box<dyn KeyScale<snarkrs_field::bls12_381::Bls12_381>>> {
-    match kind {
-        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
-        BackendKind::Metal => Ok(bls_metal_ceremony()?),
-        BackendKind::Cuda => Ok(bls_cuda_ceremony()?),
-        BackendKind::Wgpu => Err(bls_ceremony_elsewhere(kind, "its key scaling")),
-    }
-}
-
-/// The Metal engine, one per command: it compiles its library on construction.
-#[cfg(all(feature = "metal", target_os = "macos"))]
-type BlsMetalEngine = snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony;
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-type BlsMetalEngine = BlsCeremony;
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-fn bls_metal_ceremony() -> Result<Box<BlsMetalEngine>> {
-    Ok(Box::new(
-        snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony::new()
-            .map_err(|e| unavailable(BackendKind::Metal, e))?,
-    ))
-}
-
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn bls_metal_ceremony() -> Result<Box<BlsMetalEngine>> {
-    Err(no_metal())
-}
-
-/// The CUDA engine, one per command: it compiles (or loads from the cache) the BLS unit on
-/// construction.
-#[cfg(feature = "cuda")]
-type BlsCudaEngine = snarkrs_cuda::bls12_381::BlsCudaCeremony;
-#[cfg(not(feature = "cuda"))]
-type BlsCudaEngine = BlsCeremony;
-
-#[cfg(feature = "cuda")]
-fn bls_cuda_ceremony() -> Result<Box<BlsCudaEngine>> {
-    Ok(Box::new(
-        snarkrs_cuda::bls12_381::BlsCudaCeremony::new()
-            .map_err(|e| unavailable(BackendKind::Cuda, e))?,
-    ))
-}
-
-#[cfg(not(feature = "cuda"))]
-fn bls_cuda_ceremony() -> Result<Box<BlsCudaEngine>> {
-    Err(not_built(BackendKind::Cuda))
-}
-
-/// Every seam runs on the CPU, Metal and CUDA, so only wgpu gets here.
-fn bls_ceremony_elsewhere(kind: BackendKind, what: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "backend `{}` is unavailable for the ceremony on bls12381: {what} runs on the cpu, \
-         metal and cuda backends. Use `--backend cpu`, `--backend metal` or `--backend cuda`.",
-        kind.as_str()
-    )
-}
-
-/// CUDA has kernels for the prover, `setup`'s MSM and `ptau prepare`'s group FFT, and on
-/// BN254 none for the apply-key, the one ceremony seam this message now covers (BLS12-381's
-/// is `bls_key_backend`'s). Saying "not built in"
-/// when the feature *is* on would send someone to rebuild a binary that already has
-/// everything it is going to get.
-fn no_cuda() -> anyhow::Error {
-    if cfg!(feature = "cuda") {
-        AccelError::Unimplemented {
-            backend: "cuda",
-            reason: "snarkrs-cuda implements the prover, the `setup` MSM and the \
-                     `ptau prepare` group FFT; the contribute and beacon apply-key has no \
-                     CUDA kernel on bn254 yet",
-        }
-        .into()
-    } else {
-        not_built(BackendKind::Cuda)
-    }
-}
-
-/// Unlike the other two this is not a "yet". A ceremony kernel is a point scalar
-/// multiplication, which inlines the point operations three or more times over a 256-byte
-/// `Xyzz<Fq2>`, and that is exactly the shape WebKit 323560 miscompiles on iOS.
-fn no_wgpu() -> anyhow::Error {
-    anyhow::anyhow!(
-        "backend `wgpu` is unavailable for the ceremony: these kernels are Metal and CUDA \
-         only, because a scalar-multiplication ladder is the shape WebKit 323560 \
-         miscompiles. Use `--backend cpu` or `--backend metal`."
-    )
 }
 
 /// Machine identification for the benchmark CSV.

@@ -60,7 +60,7 @@ BLS12-381, constant work runs on the CPU, Metal, WGPU and CUDA
 These are capability boundaries, not a promise that every ceremony command uses a GPU.
 Unsupported CLI selections fail before input/output work or entropy prompts rather than
 silently substituting CPU. Supported accelerators still require their build feature and
-runtime. See the [selection gates](bin/snarkrs/src/lib.rs) and
+runtime. See the [selection gates](crates/lib/src/backend.rs) and
 [prepared-circuit contract](crates/groth16/src/lib.rs).
 
 On BLS12-381 the key scale of a contribution (`powersoftau contribute`, `challenge
@@ -160,7 +160,7 @@ at most. `G16_METAL_KEY_WHOLE=1` sends a call whole to the device, and
 `--backend auto` picks between the backends of the tables above for speed alone: they all
 write the same ceremony bytes and proofs that verify. An explicit `--backend` always wins, and
 nothing defaults to `auto` but the Node package's `Prover.load`. The code is
-[`auto.rs`](bin/snarkrs/src/auto.rs) and [`profile.rs`](bin/snarkrs/src/profile.rs).
+[`auto.rs`](crates/lib/src/auto.rs) and [`profile.rs`](crates/lib/src/profile.rs) of `snarkrs-lib`.
 
 `snarkrs speed` leaves its fitted seconds a command, curve and backend, and how sure they are,
 in `~/.cache/snarkrs-speed/profile.json` (under `XDG_CACHE_HOME` where that is set;
@@ -207,7 +207,7 @@ checked CPU proof. The CPU factory must identify as CPU and match dimensions, fu
 and the five assembly headers. Deterministic input errors do not trigger this policy;
 CPU preparation or proving errors propagate, not success. Timings name the successful
 backend. `--fallback=false` disables CLI fallback; `--self-verify=false` bypasses checked
-proving and disables that fallback policy. See the [CLI policy](bin/snarkrs/src/fallback.rs).
+proving and disables that fallback policy. See the [policy](crates/lib/src/fallback.rs).
 
 WGPU `Auto` is limit negotiation, not CPU backend selection. It raises buffer and
 storage-binding capacity while keeping Floor kernel geometry; a refused Auto device

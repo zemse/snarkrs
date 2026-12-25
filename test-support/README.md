@@ -41,7 +41,7 @@ Neither variable causes ignored tests to run.
   `js_1x1_d8` under `bench/artifacts` for the zkey side. gnark's verifier needs `go`,
   and the snarkjs halves need `snarkjs` on `PATH` or `SNARKJS`.
 - CLI (`bin/snarkrs/tests`, including `campaign.rs`): artifact, snarkjs and circom skips.
-- CLI `fallback.rs` and `json.rs` unit tests: their artifact skips.
+- snarkrs-lib `fallback.rs` and CLI `json.rs` unit tests: their artifact skips.
 - CUDA and WGPU: artifact skips, and a CUDA device that cannot be opened.
 - Metal (`src` unit tests and `tests/`): artifact skips, and no Metal device for the
   ceremony and FFT kernel tests and the GLV ladder harness. `dump_h_and_points` stays an

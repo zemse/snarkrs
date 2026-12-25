@@ -10,7 +10,8 @@ use rayon::ThreadPool;
 use snarkrs_cli::auto::{self, Residency};
 use snarkrs_cli::curve::CliCurve;
 use snarkrs_cli::fallback::{prove_with_fallback, Cause, Fallback};
-use snarkrs_cli::{profile, BackendKind, OnePassLoad, ProveBackend};
+use snarkrs_cli::{BackendKind, OnePassLoad, ProveBackend};
+use snarkrs_lib::backend::LoadError;
 use snarkrs_lib::bls12_381::Bls12_381;
 use snarkrs_lib::formats::{calldata, probe, Keep, LoadOptions, PointCheck};
 use snarkrs_lib::groth16::prove::prove_unchecked;
@@ -24,7 +25,7 @@ use snarkrs_lib::{
 
 use crate::info::curve_in;
 use crate::on_curve;
-use crate::options::{or_bn254, owned, Options, Source};
+use crate::options::{here, or_bn254, owned, Options, Source};
 use crate::report::{Callback, Report};
 use crate::task::{lock, promise, reason, Lane, HEAVY, QUICK};
 use crate::witness::Generate;
@@ -176,13 +177,17 @@ impl<C: CliCurve> Opened<C> {
         if let Source::Path(path) = &source {
             let one_pass: Option<(BackendKind, Box<dyn OnePassLoad<C>>)> = match named {
                 None if s.subgroup_check => None,
-                None => auto::one_pass::<C>(path, s.constant_work, residency, s.threads),
+                None => {
+                    here(s.threads).one_pass(path, s.constant_work, residency, &|e| report.event(e))
+                }
                 Some(kind) => snarkrs_cli::one_pass_of(named, s.constant_work, s.subgroup_check)?
                     .map(|load| (kind, load)),
             };
             if let Some((kind, load)) = one_pass {
                 return match load.load(path) {
-                    Err(e) if s.fallback && out_of_memory(e.downcast_ref()) => {
+                    Err(e)
+                        if s.fallback && matches!(&e, LoadError::Prove(e) if out_of_memory(e)) =>
+                    {
                         let cause = Cause::DeviceMemory(e.to_string());
                         falls.add(report, kind, "cpu", Some(&cause));
                         Ok(Self::Prepared(s.on_cpu(source)?, BackendKind::Cpu))
@@ -223,11 +228,13 @@ impl<C: CliCurve> Opened<C> {
         };
         let (kind, backend) = match named {
             Some(named) => named,
-            None => auto_backend::<C>(&pk, witness, residency, s, report)?,
+            None => {
+                let work = auto::Workload::of(&pk, witness, s.constant_work);
+                here(s.threads).prover(&work, residency, &|e| report.event(e))?
+            }
         };
-        report.debug(format_args!("backend {}", kind.as_str()));
         match (backend.prepare(*pk), source) {
-            (Err(e), Some(source)) if s.fallback && out_of_memory(Some(&e)) => {
+            (Err(e), Some(source)) if s.fallback && out_of_memory(&e) => {
                 let cause = Cause::DeviceMemory(e.to_string());
                 falls.add(report, kind, "cpu", Some(&cause));
                 Ok((s.on_cpu(source.clone())?, BackendKind::Cpu))
@@ -237,32 +244,8 @@ impl<C: CliCurve> Opened<C> {
     }
 }
 
-fn out_of_memory(e: Option<&ProveError>) -> bool {
-    matches!(e, Some(ProveError::DeviceMemory { .. }))
-}
-
-/// `CliCurve::auto`. Without a speed profile that is the fixed rule, opened here so that a
-/// device which does not open is said to `report` and not on stderr.
-fn auto_backend<C: CliCurve>(
-    pk: &ProvingKey<C>,
-    witness: &[C::ScalarField],
-    residency: Residency,
-    s: &Settings,
-    report: &Report,
-) -> Result<(BackendKind, Box<dyn Backend<C>>)> {
-    if profile::current().is_some() {
-        return C::auto(pk, witness, s.constant_work, residency, s.threads);
-    }
-    let work = auto::Workload::of(pk, witness, s.constant_work);
-    let kind = C::auto_rule(&work, residency, s.threads);
-    match C::backend(kind, s.constant_work) {
-        Err(e) if kind != BackendKind::Cpu => {
-            report.warn(format_args!("{e}; backend auto uses the cpu"));
-            let cpu = C::backend(BackendKind::Cpu, s.constant_work)?;
-            Ok((BackendKind::Cpu, cpu))
-        }
-        opened => opened.map(|backend| (kind, backend)),
-    }
+fn out_of_memory(e: &ProveError) -> bool {
+    matches!(e, ProveError::DeviceMemory { .. })
 }
 
 /// Microseconds of each stage of the attempt that made the proof, as `--stage-timings`

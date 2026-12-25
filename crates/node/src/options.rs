@@ -7,13 +7,13 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use napi::bindgen_prelude::{Buffer, Either};
 use napi_derive::napi;
-use snarkrs_cli::auto::{self, Step};
+use snarkrs_cli::auto::{self, Auto, Step};
 use snarkrs_cli::curve::CliCeremony;
-use snarkrs_cli::{BackendKind, CeremonyKind, ProveBackend};
+use snarkrs_cli::{profile, BackendKind, CeremonyKind, ProveBackend};
 use snarkrs_lib::ceremony::contribute::{Check, ZkeyVerifyOptions};
 use snarkrs_lib::ceremony::phase1::{PtauVerifyOptions, BEACON_ITERATIONS_MAX};
 use snarkrs_lib::ceremony::spill::{RamPolicy, Spill};
-use snarkrs_lib::{Blinding, CurveId, Strictness};
+use snarkrs_lib::{BackendError, Blinding, CurveId, Strictness};
 
 use crate::report::Report;
 
@@ -158,28 +158,26 @@ impl Options {
             .transpose()
     }
 
-    /// The engine `backend` names for a ceremony step, through [`auto::step`], which gives a
-    /// contribution's secret key only to a backend that scales by it in constant time. A
-    /// device `auto` chose that does not open is said to `report` and the CPU opened here,
-    /// since [`auto::step`] would say it on stderr.
+    /// The engine `backend` names for a ceremony step, through [`Auto::step`], which gives a
+    /// contribution's secret key only to a backend that scales by it in constant time.
     pub fn engine<C: CliCeremony, E: ?Sized>(
         &self,
         step: Step,
         power: impl FnOnce() -> Option<f64>,
-        open: impl Fn(BackendKind) -> Result<Box<E>>,
+        open: impl Fn(BackendKind) -> Result<Box<E>, BackendError>,
         report: &Report,
     ) -> Result<Box<E>> {
-        let named = self.ceremony_backend()?;
-        auto::step::<C, E>(named, step, power, |kind| match open(kind) {
-            Err(e) if named == CeremonyKind::Auto && kind != BackendKind::Cpu => {
-                report.warn(format_args!("{e}; backend auto uses the cpu"));
-                open(BackendKind::Cpu)
-            }
-            opened => {
-                report.debug(format_args!("backend {}", kind.as_str()));
-                opened
-            }
-        })
+        let named = self.ceremony_backend()?.into();
+        let event = |e| report.event(e);
+        Ok(here(auto::pool_threads(None)).step::<C, E>(named, step, power, open, &event)?)
+    }
+}
+
+/// `auto` on a pool of `threads`, by what `snarkrs speed` measured on this machine.
+pub fn here(threads: usize) -> Auto<'static> {
+    Auto {
+        threads,
+        profile: profile::current(),
     }
 }
 

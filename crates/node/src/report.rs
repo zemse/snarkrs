@@ -12,6 +12,7 @@ use snarkrs_lib::ceremony::progress::{Progress, ProgressSink};
 use snarkrs_lib::ceremony::snarkjs_log::{Level, LogSink, SnarkjsLog};
 use snarkrs_lib::ceremony::ContributeOptions;
 use snarkrs_lib::witness::Console;
+use snarkrs_lib::Event;
 
 use crate::task::lock;
 
@@ -69,6 +70,15 @@ impl Report {
 
     pub fn error(&self, text: impl std::fmt::Display) {
         self.log(Level::Error, text);
+    }
+
+    /// What snarkrs-lib decides on its own: a choice of `auto`'s, or a device that did not open.
+    pub fn event(&self, event: Event) {
+        let level = match event {
+            Event::Auto(_) => Level::Debug,
+            _ => Level::Warn,
+        };
+        self.log(level, event);
     }
 
     /// Returns once JavaScript has had everything sent before, or is shutting down.

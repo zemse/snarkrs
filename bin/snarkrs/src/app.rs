@@ -120,7 +120,7 @@ enum Cmd {
         #[arg(long, value_name = "FILE")]
         witness: PathBuf,
         /// The backend whose stages to trace.
-        #[arg(long, value_enum, default_value_t = BackendKind::Cpu)]
+        #[arg(long, value_parser = crate::backend_kinds(), default_value_t = BackendKind::Cpu)]
         backend: BackendKind,
         /// Write the trace here instead of to stdout, so two of them can be diffed.
         #[arg(long, value_name = "FILE")]

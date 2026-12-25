@@ -82,7 +82,12 @@
 //! # }
 //! ```
 
+pub mod auto;
+pub mod backend;
+pub mod fallback;
 pub mod json;
+pub mod profile;
+mod report;
 
 pub use snarkrs_field as field;
 pub use snarkrs_formats as formats;
@@ -110,7 +115,10 @@ pub use snarkrs_witness as witness;
 /// The RNG `prove` draws its blinders from. [`rand::thread_rng`] is seeded by the OS.
 pub use ark_std::rand;
 
+pub use backend::{BackendChoice, BackendError, BackendKind, ProveCurve};
+pub use fallback::prove_with_fallback;
 pub use json::{read_proof, read_public, write_proof, write_public, FileError};
+pub use report::{Event, Report};
 pub use snarkrs_field::{Bn254, Curve, CurveId, Fr};
 pub use snarkrs_formats::{
     wtns::Witness, Blinding, FormatError, LoadOptions, PointCheck, ProvingKey, Strictness,

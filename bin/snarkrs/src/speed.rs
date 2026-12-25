@@ -34,7 +34,7 @@ use anyhow::Result;
 use serde_json::json;
 use snarkrs_field::{bls12_381::Bls12_381, Bn254, CurveId};
 
-use crate::{cli, log, profile, progress, BackendKind};
+use crate::{cli, hinted, log, profile, progress, BackendKind};
 use measure::{Session, Took};
 use ops::SpeedCurve;
 
@@ -49,7 +49,7 @@ pub struct Args {
     pub seconds: f64,
     /// The backends to compare with the CPU, comma separated. Default: every one this
     /// binary has that opens.
-    #[arg(long, value_enum, value_name = "LIST", value_delimiter = ',')]
+    #[arg(long, value_parser = crate::backend_kinds(), value_name = "LIST", value_delimiter = ',')]
     pub backend: Vec<BackendKind>,
     /// log2 of the size to suggest for: a ptau's power, a circuit's domain.
     #[arg(
@@ -105,9 +105,9 @@ impl Engine {
                 Some(_) => {}
                 None => drop(C::backend(kind, false)?),
             },
-            Engine::Contribute => drop(C::key_scale(kind)?),
-            Engine::Prepare => drop(C::group_fft(kind)?),
-            Engine::Setup => C::ready(C::msm(kind)?.as_ref()),
+            Engine::Contribute => drop(C::key_scale(kind).map_err(hinted)?),
+            Engine::Prepare => drop(C::group_fft(kind).map_err(hinted)?),
+            Engine::Setup => C::ready(C::msm(kind).map_err(hinted)?.as_ref()),
         }
         Ok(())
     }

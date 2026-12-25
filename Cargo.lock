@@ -2385,6 +2385,9 @@ name = "snarkrs-lib"
 version = "0.3.1"
 dependencies = [
  "ark-std",
+ "libc",
+ "rayon",
+ "serde_json",
  "snarkrs-ceremony",
  "snarkrs-cuda",
  "snarkrs-field",

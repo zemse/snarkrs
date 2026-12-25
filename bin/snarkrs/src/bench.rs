@@ -262,7 +262,7 @@ fn backend<C: CliCurve>(
         }
         return Ok(b);
     };
-    C::backend(kind, args.constant_work)
+    Ok(C::backend(kind, args.constant_work)?)
 }
 
 /// The public signals snarkjs would publish for this witness: `w[1..=n_public]`.

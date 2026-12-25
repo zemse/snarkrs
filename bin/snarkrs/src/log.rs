@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
+use snarkrs_lib::Event;
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 
@@ -155,6 +156,16 @@ pub fn warn(msg: impl Display) {
 
 pub fn error(msg: impl Display) {
     write(Level::Error, &msg.to_string());
+}
+
+/// What `auto` decides on `-v`, and what it and `--fallback` could not do as a warning.
+pub(crate) fn event(e: Event) {
+    match e {
+        Event::Auto(_) => debug(e),
+        // Uncoloured, as these lines always were.
+        Event::Fallback(_) => eprintln!("warning: {e}"),
+        _ => warn(e),
+    }
 }
 
 /// Printed after a witness is computed: the file round trip is what a Rust caller skips.

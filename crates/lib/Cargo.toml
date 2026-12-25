@@ -51,7 +51,16 @@ snarkrs-gnark-convert = { workspace = true, optional = true }
 # `getrandom` is ark-std's name for rand/std: `prove` needs an OS-seeded RNG for the
 # blinders, and `snarkrs_lib::rand::thread_rng` is that.
 ark-std = { workspace = true, features = ["std", "getrandom"] }
+# The pool `auto` weighs a proof against, and the one `fullprove` loads the key on.
+rayon.workspace = true
+# The file `snarkrs speed` leaves for `auto`.
+serde_json.workspace = true
 thiserror.workspace = true
+
+# The machine's name, and who owns that file. Already in the tree; declared because this
+# crate calls it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # The README snippets prove on Metal, so they cannot compile without it. The witness one
 # also needs `witness-wasm` and is compiled only when that is on.
