@@ -127,6 +127,44 @@ pub trait GroupFft: Send + Sync {
         }
         Ok(())
     }
+
+    /// [`Self::ifft_g1`], with `done` told the ladders behind it as they are run, from any
+    /// thread: [`ifft_ladders`] of the block in all. The default tells it once, at the
+    /// end; the CPU overrides it, whose largest block is minutes on its own.
+    fn ifft_g1_counted(
+        &self,
+        a: &mut [Xyzz<RawFq>],
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), AccelError> {
+        self.ifft_g1(a)?;
+        done(ifft_ladders(a.len()));
+        Ok(())
+    }
+    /// [`Self::ifft_g1_counted`] on G2.
+    fn ifft_g2_counted(
+        &self,
+        a: &mut [Xyzz<RawFq2>],
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), AccelError> {
+        self.ifft_g2(a)?;
+        done(ifft_ladders(a.len()));
+        Ok(())
+    }
+}
+
+/// Ladders `butterflies` of pass `exp` (from 1) come to, in an inverse FFT of `2^bits`
+/// points: none in the first pass, whose twiddles are all one, one for two in the second,
+/// one each after that, and two each in the last, which scales by `1/n` as well. What a
+/// share of the transform's time is counted in; radix 4 runs three of its four.
+pub fn pass_ladders(butterflies: usize, exp: u32, bits: u32) -> u64 {
+    let halves = if exp == bits { 4 } else { (exp - 1).min(2) };
+    butterflies as u64 * halves as u64 / 2
+}
+
+/// [`pass_ladders`] of a whole inverse FFT of `n` points, a power of two.
+pub fn ifft_ladders(n: usize) -> u64 {
+    let bits = n.trailing_zeros();
+    (1..=bits).map(|e| pass_ladders(n / 2, e, bits)).sum()
 }
 
 /// A device's ladders for `groth16 setup`'s compose, which runs them beside the pool's:
@@ -218,6 +256,24 @@ impl GroupFft for CheckedGroupFft<dyn GroupFft> {
             check_block("group ifft over G2", b.len())?;
         }
         self.0.ifft_g2_many(blocks)
+    }
+
+    fn ifft_g1_counted(
+        &self,
+        a: &mut [Xyzz<RawFq>],
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), AccelError> {
+        check_block("group ifft over G1", a.len())?;
+        self.0.ifft_g1_counted(a, done)
+    }
+
+    fn ifft_g2_counted(
+        &self,
+        a: &mut [Xyzz<RawFq2>],
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), AccelError> {
+        check_block("group ifft over G2", a.len())?;
+        self.0.ifft_g2_counted(a, done)
     }
 }
 

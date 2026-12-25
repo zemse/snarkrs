@@ -247,6 +247,7 @@ fn a_spilled_prepare_on_the_device_is_the_cpus_bytes() {
         &fft,
         &prepare::PrepareOptions {
             spill: spill.clone(),
+            ..Default::default()
         },
     )
     .unwrap();

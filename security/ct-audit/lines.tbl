@@ -132,8 +132,8 @@ crates/msm/src/bls12_381/accel.rs:93-121 | public | pow_public, powers: position
 crates/msm/src/bls12_381/accel.rs:124-137 | position | split_words: parts by position
 crates/msm/src/bls12_381/accel.rs:139-170 | documented | normalize: Z of zero is the identity, which is the published result
 crates/msm/src/bls12_381/accel.rs:314-374 | public | the thread's ladder state
-crates/ceremony/src/curve.rs:413-429 | public | secret_mul_g1, secret_mul_g2 on BN254: a batch of one
-crates/ceremony/src/curve.rs:628-638 | public | secret_mul_g1, secret_mul_g2 on BLS12-381: a batch of one
+crates/ceremony/src/curve.rs:436-452 | public | secret_mul_g1, secret_mul_g2 on BN254: a batch of one
+crates/ceremony/src/curve.rs:661-671 | public | secret_mul_g1, secret_mul_g2 on BLS12-381: a batch of one
 crates/ceremony/src/secret.rs:59-69 | documented | delta.is_zero() before the inversion
 crates/ceremony/src/transcript.rs:277-476 | public | CeremonyRng: buffer position, ChaCha rounds
 crates/ceremony/src/transcript.rs:589-600 | documented | sample_limbs: a draw against the modulus, most significant limb first; rejection sampling

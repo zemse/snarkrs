@@ -41,6 +41,7 @@ use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::AccelError;
 
+use crate::progress::ProgressSink;
 use crate::ptau::{self, Ptau};
 use crate::r1cs::{Matrix, R1cs, S_CONSTRAINTS, TERM_BYTES};
 use crate::snarkjs_log::LogSink;
@@ -158,6 +159,8 @@ pub struct SetupOptions {
     pub custom_gates: CustomGates,
     /// Where the custom gates warning goes.
     pub log: LogSink,
+    /// Told how far the setup is. None by default.
+    pub progress: ProgressSink,
 }
 
 impl Default for SetupOptions {
@@ -167,6 +170,7 @@ impl Default for SetupOptions {
             spill: Spill::from_env(),
             custom_gates: CustomGates::Warn,
             log: LogSink::default(),
+            progress: ProgressSink::default(),
         }
     }
 }
@@ -247,7 +251,13 @@ pub fn setup<C: CeremonyCurve>(
             &options.log,
         )?;
         let mut file = FileSink::<C>::create(stage)?;
-        setup.run(&mut file, msm, spill, &spill.dir_for(stage))
+        setup.run(
+            &mut file,
+            msm,
+            spill,
+            &spill.dir_for(stage),
+            &options.progress,
+        )
     })
 }
 
@@ -355,6 +365,7 @@ impl<C: CeremonyCurve> Prepared<C> {
         msm: &C::Msm<'_>,
         spill: &Spill,
         dir: &Path,
+        progress: &ProgressSink,
     ) -> Result<SetupReport, CeremonyError> {
         let Self {
             ptau,
@@ -382,6 +393,7 @@ impl<C: CeremonyCurve> Prepared<C> {
         header_hash.update_g2::<C>(&header.delta_g2);
         let cs = CsHash::spawn(header_hash)?;
 
+        progress.phase("reading the constraints", None);
         // The r1cs walks are serial and the Lagrange check is not, so they run side by
         // side; an r1cs error still wins, as it would have run first.
         let combine = sink.combine();
@@ -413,22 +425,36 @@ impl<C: CeremonyCurve> Prepared<C> {
         let bases = bases?;
         phases.lap("constraints");
 
-        let g1 = |slots: SlotRange<'_>| compose_points_g1(slots, &bases, r1cs, msm);
+        let tick = |terms: u64| progress.advance(terms);
+        let g1 = |slots: SlotRange<'_>| compose_points_g1(slots.counted(&tick), &bases, r1cs, msm);
         let ic = terms.section(List::IcC, 0..n_public + 1);
+        progress.phase("composing IC", ic.terms());
         point_section::<C, _, _, _>(sink, &cs, S_IC, &ic, g1, emit_g1::<C, S>)?;
         drop(ic);
         phases.lap("IC");
 
         if sink.wants(S_H) {
+            progress.phase("gathering H", Some(domain_size as u64));
             sink.start(S_H)?;
-            h_points(ptau, domain_size, check_ptau, |points| sink.g1(points))?;
+            h_points(ptau, domain_size, check_ptau, |points| {
+                progress.advance(points.len() as u64);
+                sink.g1(points)
+            })?;
             sink.end()?;
             phases.lap("H");
         }
-        hash_h_points_into(ptau, domain_size, |b| cs.send(b))?;
+        // A point short of the domain where one chunk holds it, and the whole of it otherwise
+        // ([`hash_h_points`]).
+        let hashed = domain_size - usize::from(domain_size <= H_CHUNK);
+        progress.phase("hashing H", Some(hashed as u64));
+        hash_h_points_into(ptau, domain_size, |b| {
+            progress.advance((b.len() / C::SG1) as u64);
+            cs.send(b)
+        })?;
         phases.lap("H hash");
 
         let c = terms.section(List::IcC, n_public + 1..n_vars);
+        progress.phase("composing C", c.terms());
         point_section::<C, _, _, _>(sink, &cs, S_C, &c, g1, emit_g1::<C, S>)?;
         drop(c);
         phases.lap("C");
@@ -439,8 +465,10 @@ impl<C: CeremonyCurve> Prepared<C> {
             // csHash still covers sections 5 to 7, hashed as the sink supplies them, each
             // after its slot count as `point_section` would send it.
             let spilled = matches!(terms, Terms::Spilled(_));
+            let rows = n_constraints + n_public + 1;
+            progress.phase("combining A, B1 and B2", Some(rows as u64));
             let (sums, supplied) = rayon::join(
-                || combine_sections(r1cs, &bases, scalars, n_public, msm, spilled),
+                || combine_sections(r1cs, &bases, scalars, n_public, msm, spilled, &tick),
                 || -> Result<(), CeremonyError> {
                     // One slot per signal, as `Accumulators` would hold them.
                     for id in [S_A, S_B1, S_B2] {
@@ -455,16 +483,20 @@ impl<C: CeremonyCurve> Prepared<C> {
             phases.lap("A, B1, B2 combined");
         } else {
             let a = terms.section(List::A, 0..n_vars);
+            progress.phase("composing A", a.terms());
             point_section::<C, _, _, _>(sink, &cs, S_A, &a, g1, emit_g1::<C, S>)?;
             drop(a);
             phases.lap(laps::A);
             terms.release(List::A);
             let b1 = terms.section(List::B, 0..n_vars);
+            progress.phase("composing B1", b1.terms());
             point_section::<C, _, _, _>(sink, &cs, S_B1, &b1, g1, emit_g1::<C, S>)?;
             drop(b1);
             phases.lap(laps::B1);
             let b2 = terms.section(List::B, 0..n_vars);
-            let g2 = |slots: SlotRange<'_>| compose_points_g2(slots, &bases, r1cs, msm);
+            progress.phase("composing B2", b2.terms());
+            let g2 =
+                |slots: SlotRange<'_>| compose_points_g2(slots.counted(&tick), &bases, r1cs, msm);
             point_section::<C, _, _, _>(sink, &cs, S_B2, &b2, g2, emit_g2::<C, S>)?;
             drop(b2);
             phases.lap(laps::B2);
@@ -477,6 +509,7 @@ impl<C: CeremonyCurve> Prepared<C> {
             crate::spill::release_freed();
         }
 
+        progress.phase("hashing the circuit", None);
         let cs_hash = cs.finish().finalize();
         phases.lap("csHash");
         sink.finish(&cs_hash)?;
@@ -862,6 +895,7 @@ impl Slots {
             slots: self,
             start: range.start,
             end: range.end,
+            done: None,
         }
     }
 }
@@ -872,6 +906,8 @@ pub struct SlotRange<'a> {
     slots: &'a Slots,
     start: usize,
     end: usize,
+    /// Told the terms of each task a composition of the run is done with.
+    done: Option<&'a (dyn Fn(u64) + Sync)>,
 }
 
 impl<'a> SlotRange<'a> {
@@ -895,6 +931,30 @@ impl<'a> SlotRange<'a> {
             slots: self.slots,
             start: self.start + range.start,
             end: self.start + range.end,
+            done: self.done,
+        }
+    }
+
+    /// The run, with `done` told the terms of its slots as they are composed.
+    pub(crate) fn counted<'b>(self, done: &'b (dyn Fn(u64) + Sync)) -> SlotRange<'b>
+    where
+        'a: 'b,
+    {
+        SlotRange {
+            done: Some(done),
+            ..self
+        }
+    }
+
+    /// The terms of all its slots.
+    fn terms(&self) -> u64 {
+        (self.slots.offsets[self.end] - self.slots.offsets[self.start]) as u64
+    }
+
+    /// The slots `range` of the run are composed.
+    pub(crate) fn done(&self, range: Range<usize>) {
+        if let Some(done) = self.done {
+            done(self.sub(range).terms());
         }
     }
 
@@ -1438,6 +1498,20 @@ impl Section<'_> {
         self.slots.len()
     }
 
+    /// The terms the section composes. A spilled list knows only its own, and not how many
+    /// of the ones IC and C share are whose.
+    fn terms(&self) -> Option<u64> {
+        match (self.terms, self.list) {
+            (Terms::Ram(_), _) => self.with(0..self.len(), |s| Ok(s.terms())).ok(),
+            (Terms::Spilled(_), List::IcC) => None,
+            (Terms::Spilled(sp), list) => {
+                let records: u64 = sp.buckets[list as usize].iter().map(|b| b.records).sum();
+                let tail = if list == List::A { sp.n_public + 1 } else { 0 };
+                Some(records + tail as u64)
+            }
+        }
+    }
+
     /// Whether the list is in the scratch file, which is a run under a limit.
     fn spilled(&self) -> bool {
         matches!(self.terms, Terms::Spilled(_))
@@ -1863,6 +1937,7 @@ fn combine_sections<C: CeremonyCurve>(
     n_public: usize,
     msm: &C::Msm<'_>,
     spilled: bool,
+    done: &(dyn Fn(u64) + Sync),
 ) -> Result<Combined<C>, CeremonyError> {
     let scalars = LagrangeScalars::new(r1cs, r, n_public)?;
     let chunk = if spilled {
@@ -1893,6 +1968,7 @@ fn combine_sections<C: CeremonyCurve>(
             |_, b| binfile::g2::<C>(b),
         )?;
         sums.b2 += C::msm_g2_in_subgroup(msm, &g2, &b)?;
+        done((to - from) as u64);
         from = to;
         if spilled {
             drop((g2, b));
@@ -2348,10 +2424,11 @@ where
                 let Some((range, acc, terms)) = got else {
                     break;
                 };
-                gather(range, state, acc, true);
+                gather(range.clone(), state, acc, true);
                 on_cpu(state);
                 settle::<P>(&state.sum, &mut state.den, acc);
                 sides().pool_finished(terms);
+                slots.done(range);
             });
     };
     let on_device = |d: &Ladders<'_, P::RF>| {
@@ -2373,7 +2450,7 @@ where
                 break;
             };
             let first = range.start;
-            gather(range, &mut state, acc, false);
+            gather(range.clone(), &mut state, acc, false);
             per_ladder = terms as f64 / state.points.len().max(1) as f64;
             if state.points.len() < DEVICE_MIN_LADDERS {
                 on_cpu(&mut state);
@@ -2393,6 +2470,7 @@ where
             }
             settle::<P>(&state.sum, &mut state.den, acc);
             sides().dev_finished(terms);
+            slots.done(range);
         }
     };
     match &device {

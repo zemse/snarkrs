@@ -65,10 +65,12 @@ use snarkrs_field::{
     raw::RawField, AffineRepr, Bn254, FftField, Field, Fq, Fq2, Fr, G1Affine, G1Projective,
     G2Affine, One, Zero,
 };
+use snarkrs_msm::accel::{ifft_ladders, pass_ladders};
 use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::{AccelError, GroupFft};
 
+use crate::progress::{prepare_work, Meter, ProgressSink};
 use crate::ptau::{
     Ptau, LAGRANGE_SECTIONS, PTAU_MAGIC, S_ALPHA_TAU_G1, S_BETA_TAU_G1, S_CONTRIBUTIONS, S_HEADER,
     S_LAGRANGE_ALPHA_TAU_G1, S_LAGRANGE_BETA_TAU_G1, S_LAGRANGE_TAU_G1, S_LAGRANGE_TAU_G2,
@@ -145,6 +147,16 @@ pub trait PrepareCurve: RawCurve<RF: GlvField> {
     /// The one call the transform cannot express generically: [`GroupFft`] has a separate
     /// entry point per group, the same way [`snarkrs_msm::MsmBackend`] does.
     fn ifft(fft: &dyn GroupFft, a: &mut [Xyzz<Self::RF>]) -> Result<(), AccelError>;
+    /// [`PrepareCurve::ifft`] counted: see [`GroupFft::ifft_g1_counted`].
+    fn ifft_counted(
+        fft: &dyn GroupFft,
+        a: &mut [Xyzz<Self::RF>],
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), AccelError> {
+        Self::ifft(fft, a)?;
+        done(ifft_ladders(a.len()));
+        Ok(())
+    }
     /// [`PrepareCurve::ifft`] over several blocks in one call, so a device backend can
     /// co-schedule them. See [`GroupFft::ifft_g1_many`].
     fn ifft_many(
@@ -178,6 +190,13 @@ impl PrepareCurve for snarkrs_field::g1::Config {
     fn ifft(fft: &dyn GroupFft, a: &mut [Xyzz<RawFq>]) -> Result<(), AccelError> {
         fft.ifft_g1(a)
     }
+    fn ifft_counted(
+        fft: &dyn GroupFft,
+        a: &mut [Xyzz<RawFq>],
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), AccelError> {
+        fft.ifft_g1_counted(a, done)
+    }
     fn ifft_many(fft: &dyn GroupFft, blocks: &mut [&mut [Xyzz<RawFq>]]) -> Result<(), AccelError> {
         fft.ifft_g1_many(blocks)
     }
@@ -206,6 +225,13 @@ impl PrepareCurve for snarkrs_field::g2::Config {
     }
     fn ifft(fft: &dyn GroupFft, a: &mut [Xyzz<RawFq2>]) -> Result<(), AccelError> {
         fft.ifft_g2(a)
+    }
+    fn ifft_counted(
+        fft: &dyn GroupFft,
+        a: &mut [Xyzz<RawFq2>],
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), AccelError> {
+        fft.ifft_g2_counted(a, done)
     }
     fn ifft_many(fft: &dyn GroupFft, blocks: &mut [&mut [Xyzz<RawFq2>]]) -> Result<(), AccelError> {
         fft.ifft_g2_many(blocks)
@@ -344,8 +370,15 @@ fn bit_reverse<T>(a: &mut [T], bits: u32) {
 /// anywhere in the group without replaying the ones before it.
 ///
 /// `scale`, when given, multiplies both outputs of every butterfly: the last pass carries
-/// the transform's `1/n` this way (see [`ifft`]).
-fn mix_pass<F: GlvField>(a: &mut [Xyzz<F>], exp: u32, w: Fr, scale: Option<Fr>) {
+/// the transform's `1/n` this way (see [`ifft`]). `done` is told the butterflies of each
+/// task as it ends.
+fn mix_pass<F: GlvField>(
+    a: &mut [Xyzz<F>],
+    exp: u32,
+    w: Fr,
+    scale: Option<Fr>,
+    done: &(dyn Fn(usize) + Sync),
+) {
     let per_group = 1usize << exp;
     let half = per_group >> 1;
     // Batches only where every thread still gets four of at least `min_batch`; a smaller
@@ -375,6 +408,7 @@ fn mix_pass<F: GlvField>(a: &mut [Xyzz<F>], exp: u32, w: Fr, scale: Option<Fr>) 
         a.par_chunks_mut(per_group * groups_per_task).for_each_init(
             glv::BatchState::default,
             |st, slab| {
+                let n = slab.len() / 2;
                 run(
                     st,
                     slab.chunks_mut(per_group)
@@ -383,7 +417,8 @@ fn mix_pass<F: GlvField>(a: &mut [Xyzz<F>], exp: u32, w: Fr, scale: Option<Fr>) 
                             (lo, hi, 0)
                         })
                         .collect(),
-                )
+                );
+                done(n);
             },
         );
     } else {
@@ -395,7 +430,9 @@ fn mix_pass<F: GlvField>(a: &mut [Xyzz<F>], exp: u32, w: Fr, scale: Option<Fr>) 
                 .zip(hi.par_chunks_mut(per_task))
                 .enumerate()
                 .for_each_init(glv::BatchState::default, |st, (c, (lo, hi))| {
-                    run(st, vec![(lo, hi, c * per_task)])
+                    let n = lo.len();
+                    run(st, vec![(lo, hi, c * per_task)]);
+                    done(n);
                 });
         });
     }
@@ -528,8 +565,15 @@ fn butterflies<F: GlvField>(
 /// multiplication, that is about a twelfth less work; on G2, whose additions weigh more,
 /// a sum of two costs nearly two products and this gains nothing, so G2 keeps radix 2.
 ///
-/// `scale` multiplies all four outputs, `[s] x0` taking a ladder of its own.
-fn mix_pass4<F: GlvField>(a: &mut [Xyzz<F>], exp: u32, w: Fr, scale: Option<Fr>) -> Option<()> {
+/// `scale` multiplies all four outputs, `[s] x0` taking a ladder of its own. `done` is told
+/// the butterflies of each task as it ends, of one of its two passes.
+fn mix_pass4<F: GlvField>(
+    a: &mut [Xyzz<F>],
+    exp: u32,
+    w: Fr,
+    scale: Option<Fr>,
+    done: &(dyn Fn(usize) + Sync),
+) -> Option<()> {
     let h = 1usize << (exp - 1);
     let fill = a.len() / 4 / (4 * rayon::current_num_threads());
     if F::DIMS != 2 || fill < min_batch::<F>() {
@@ -545,12 +589,14 @@ fn mix_pass4<F: GlvField>(a: &mut [Xyzz<F>], exp: u32, w: Fr, scale: Option<Fr>)
         a.par_chunks_mut(4 * h * groups_per_task).for_each_init(
             glv::BatchState::default,
             |st, slab| {
+                let n = slab.len() / 2;
                 run(
                     st,
                     slab.chunks_mut(4 * h)
                         .map(|g| (quarters(g, h), 0))
                         .collect(),
-                )
+                );
+                done(n);
             },
         );
     } else {
@@ -562,7 +608,9 @@ fn mix_pass4<F: GlvField>(a: &mut [Xyzz<F>], exp: u32, w: Fr, scale: Option<Fr>)
                 .zip(q3.par_chunks_mut(per_task))
                 .enumerate()
                 .for_each_init(glv::BatchState::default, |st, (c, (((q0, q1), q2), q3))| {
-                    run(st, vec![([q0, q1, q2, q3], c * per_task)])
+                    let n = 2 * q0.len();
+                    run(st, vec![([q0, q1, q2, q3], c * per_task)]);
+                    done(n);
                 });
         });
     }
@@ -668,10 +716,11 @@ fn butterflies4<F: GlvField>(
 /// `2^Fr::TWO_ADICITY`; the caller has already checked both.
 ///
 /// This is the whole of what a [`GroupFft`] backend replaces, which is why it is one
-/// function taking one slice: every pass is here and nothing else is.
-pub(crate) fn ifft<F: GlvField>(a: &mut [Xyzz<F>]) {
+/// function taking one slice: every pass is here and nothing else is. `done` is told the
+/// ladders of each task as it ends, [`ifft_ladders`] in all.
+pub(crate) fn ifft<F: GlvField>(a: &mut [Xyzz<F>], done: &(dyn Fn(u64) + Sync)) {
     let n = a.len();
-    ifft_each(a, n)
+    ifft_each(a, n, done)
 }
 
 /// [`ifft`] of every block of `n` in `a`, in place, as one set of passes over all of `a`.
@@ -679,7 +728,7 @@ pub(crate) fn ifft<F: GlvField>(a: &mut [Xyzz<F>]) {
 /// crosses from one block into the next, and the passes batch over the whole of `a` however
 /// short the blocks are: the out-of-core transform's columns are 2^10 or so, and alone each
 /// would take a pass's batched ladder down to a few hundred points.
-pub(crate) fn ifft_each<F: GlvField>(a: &mut [Xyzz<F>], n: usize) {
+pub(crate) fn ifft_each<F: GlvField>(a: &mut [Xyzz<F>], n: usize, done: &(dyn Fn(u64) + Sync)) {
     if n <= 1 {
         return;
     }
@@ -694,18 +743,24 @@ pub(crate) fn ifft_each<F: GlvField>(a: &mut [Xyzz<F>], n: usize) {
     let size_inv = Fr::from(n as u64)
         .inverse()
         .expect("a power of two is a unit mod r");
+    let pass = |exp: u32| move |n: usize| done(pass_ladders(n, exp, bits));
     // Passes in pairs ending at the last, through `mix_pass4` where it takes them; an odd
     // count leaves the first pass, which multiplies nothing, on its own.
     let mut exp = 1;
     if bits % 2 == 1 {
-        mix_pass(a, 1, roots[1], (bits == 1).then_some(size_inv));
+        mix_pass(a, 1, roots[1], (bits == 1).then_some(size_inv), &pass(1));
         exp = 2;
     }
     while exp < bits {
         let scale = (exp + 1 == bits).then_some(size_inv);
-        if mix_pass4(a, exp, roots[exp as usize + 1], scale).is_none() {
-            mix_pass(a, exp, roots[exp as usize], None);
-            mix_pass(a, exp + 1, roots[exp as usize + 1], scale);
+        let (first, second) = (pass(exp), pass(exp + 1));
+        let both = |n: usize| {
+            first(n);
+            second(n);
+        };
+        if mix_pass4(a, exp, roots[exp as usize + 1], scale, &both).is_none() {
+            mix_pass(a, exp, roots[exp as usize], None, &first);
+            mix_pass(a, exp + 1, roots[exp as usize + 1], scale, &second);
         }
         exp += 2;
     }
@@ -721,11 +776,12 @@ pub(crate) fn ifft_each<F: GlvField>(a: &mut [Xyzz<F>], n: usize) {
 fn ifft_block<P: PrepareCurve>(
     fft: &dyn GroupFft,
     a: &mut [Xyzz<P::RF>],
+    meter: &Meter<'_>,
 ) -> Result<(), CeremonyError> {
     if a.len() >= fft.min_block() {
-        P::ifft(fft, a)?;
+        P::ifft_counted(fft, a, &|n| meter.add(n))?;
     } else {
-        ifft(a);
+        ifft(a, &|n| meter.add(n));
     }
     Ok(())
 }
@@ -748,6 +804,12 @@ fn lagrange_split<F: GlvField>(a: &mut [Xyzz<F>]) {
     let m = a.len() / 2;
     let (t0, t1) = a.split_at_mut(m);
     lagrange_split_at(t0, t1, 0, m);
+}
+
+/// Ladders a block of `n` past [`lagrange_split`] counts for beside its halves' transforms:
+/// a third of the ones the split runs, for the total to be [`ifft_ladders`] as any block's.
+fn split_ladders(n: usize) -> u64 {
+    ifft_ladders(n) - 2 * ifft_ladders(n / 2)
 }
 
 /// [`lagrange_split`] over `t0[i] = a[first + i]` and `t1[i] = a[m + first + i]` of a block
@@ -780,6 +842,7 @@ fn lagrange_split_at<F: GlvField>(t0: &mut [Xyzz<F>], t1: &mut [Xyzz<F>], first:
 fn lagrange_evaluations<P: PrepareCurve>(
     points: &[Affine<P>],
     fft: &dyn GroupFft,
+    meter: &Meter<'_>,
 ) -> Result<Vec<Affine<P>>, CeremonyError> {
     let n = points.len();
     if !n.is_power_of_two() {
@@ -793,7 +856,7 @@ fn lagrange_evaluations<P: PrepareCurve>(
     }
 
     let mut a: Vec<Xyzz<P::RF>> = points.par_iter().map(xyzz_from_affine::<P>).collect();
-    lagrange_in_place::<P>(fft, &mut a)?;
+    lagrange_in_place::<P>(fft, &mut a, meter)?;
     Ok(batch_to_affine::<P>(&a))
 }
 
@@ -802,18 +865,20 @@ fn lagrange_evaluations<P: PrepareCurve>(
 fn lagrange_in_place<P: PrepareCurve>(
     fft: &dyn GroupFft,
     a: &mut [Xyzz<P::RF>],
+    meter: &Meter<'_>,
 ) -> Result<(), CeremonyError> {
     let n = a.len();
     if n.trailing_zeros() <= Fr::TWO_ADICITY {
-        ifft_block::<P>(fft, a)?;
+        ifft_block::<P>(fft, a, meter)?;
     } else {
         lagrange_split(a);
+        meter.add(split_ladders(n));
         let (t0, t1) = a.split_at_mut(n / 2);
         // Serial rather than `rayon::join`, because the two halves would otherwise submit
         // to the same device at once. This branch needs `bits == TWO_ADICITY + 1` and no
         // ptau this crate will ever see reaches it.
-        ifft_block::<P>(fft, t0)?;
-        ifft_block::<P>(fft, t1)?;
+        ifft_block::<P>(fft, t0, meter)?;
+        ifft_block::<P>(fft, t1, meter)?;
     }
     Ok(())
 }
@@ -854,6 +919,15 @@ fn xyzz_from_projective<P: PrepareCurve>(p: &Projective<P>) -> Xyzz<P::RF> {
 // Public transforms
 // ---------------------------------------------------------------------------
 
+/// For a transform outside the command, which nobody is told of.
+fn unmetered() -> Meter<'static> {
+    static NONE: ProgressSink = ProgressSink::none();
+    Meter {
+        sink: &NONE,
+        g2: false,
+    }
+}
+
 /// The Lagrange evaluations of one block of G1 points: an inverse FFT over the group,
 /// including the two-coset split at `bits == Fr::TWO_ADICITY + 1`.
 ///
@@ -863,7 +937,7 @@ pub fn lagrange_evaluations_g1(
     points: &[G1Affine],
     fft: &dyn GroupFft,
 ) -> Result<Vec<G1Affine>, CeremonyError> {
-    lagrange_evaluations::<snarkrs_field::g1::Config>(points, fft)
+    lagrange_evaluations::<snarkrs_field::g1::Config>(points, fft, &unmetered())
 }
 
 /// [`lagrange_evaluations_g1`] over G2, for section 13.
@@ -871,7 +945,7 @@ pub fn lagrange_evaluations_g2(
     points: &[G2Affine],
     fft: &dyn GroupFft,
 ) -> Result<Vec<G2Affine>, CeremonyError> {
-    lagrange_evaluations::<snarkrs_field::g2::Config>(points, fft)
+    lagrange_evaluations::<snarkrs_field::g2::Config>(points, fft, &unmetered())
 }
 
 /// In-place radix-2 inverse FFT over G1, twiddles applied as scalar multiplications.
@@ -896,7 +970,7 @@ fn group_ifft<P: PrepareCurve>(
         return Err(CeremonyError::CircuitTooBig(n.trailing_zeros()));
     }
     let mut work: Vec<Xyzz<P::RF>> = a.par_iter().map(xyzz_from_projective::<P>).collect();
-    ifft_block::<P>(fft, &mut work)?;
+    ifft_block::<P>(fft, &mut work, &unmetered())?;
     a.par_iter_mut()
         .zip(work.par_iter())
         .for_each(|(out, p)| *out = to_projective::<P>(p));
@@ -916,19 +990,32 @@ pub fn prepared_element_count(section: u32, power: u32) -> Option<usize> {
     ptau::expected_section_elements(section, power).map(|n| n as usize)
 }
 
-/// How much RAM `prepare phase2` may hold.
+/// How much RAM `prepare phase2` may hold, and who hears how far it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrepareOptions {
     /// A block that would not fit this limit in RAM is transformed through a scratch file
     /// instead ([`crate::spill`]). The bytes are the same either way.
     /// [`Spill::from_env`] by default.
     pub spill: Spill,
+    /// Told how far the command is. None by default.
+    pub progress: ProgressSink,
 }
 
 impl Default for PrepareOptions {
     fn default() -> Self {
         Self {
             spill: Spill::from_env(),
+            progress: ProgressSink::default(),
+        }
+    }
+}
+
+impl PrepareOptions {
+    /// `spill` and nothing else.
+    pub(crate) fn spilling(spill: &Spill) -> Self {
+        Self {
+            spill: spill.clone(),
+            progress: ProgressSink::default(),
         }
     }
 }
@@ -942,7 +1029,7 @@ pub fn prepare_phase2<C: CeremonyCurve>(
     options: &PrepareOptions,
 ) -> Result<(), CeremonyError> {
     crate::write::staged(ptau_out, |stage| {
-        prepare_phase2_inner::<C>(ptau_in, stage, fft, &options.spill)
+        prepare_phase2_inner::<C>(ptau_in, stage, fft, options)
     })
 }
 
@@ -950,7 +1037,7 @@ fn prepare_phase2_inner<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     fft: &C::GroupFft<'_>,
-    spill: &Spill,
+    options: &PrepareOptions,
 ) -> Result<(), CeremonyError> {
     let src = Ptau::<C>::open(ptau_in)?;
     let power = src.header().power;
@@ -976,11 +1063,15 @@ fn prepare_phase2_inner<C: CeremonyCurve>(
     out.write_u32(power)?;
     out.end_section()?;
 
+    options.progress.phase("copying the powers of tau", None);
     for id in ptau::POINT_SECTIONS.iter().chain(&[S_CONTRIBUTIONS]) {
         out.write_section_verbatim(*id, src.section(*id)?)?;
     }
 
-    C::prepare_sections(
+    options
+        .progress
+        .phase(TRANSFORMING, Some(prepare_work(power)));
+    C::prepare_sections_with(
         &src,
         &mut out,
         [
@@ -990,11 +1081,16 @@ fn prepare_phase2_inner<C: CeremonyCurve>(
             (S_BETA_TAU_G1, S_LAGRANGE_BETA_TAU_G1),
         ],
         fft,
-        spill,
+        options,
     )?;
 
     out.finish()
 }
+
+/// The phase of the four Lagrange sections' transforms, whose work is [`prepare_work`].
+pub(crate) const TRANSFORMING: &str = "transforming the Lagrange sections";
+/// The phase that writes them, where they are held until all are done.
+pub(crate) const WRITING: &str = "writing the Lagrange sections";
 
 /// The input of block `p`: the first `2^p` points of the section. The one exception is
 /// section 12's `power+1` block, whose section holds `2n - 1` points against the `2n` the
@@ -1084,8 +1180,13 @@ pub(crate) fn process_section<P: PrepareCurve>(
     from: u32,
     to: u32,
     fft: &dyn GroupFft,
-    spill: &Spill,
+    options: &PrepareOptions,
 ) -> Result<(), CeremonyError> {
+    let spill = &options.spill;
+    let meter = &Meter {
+        sink: &options.progress,
+        g2: P::RF::DIMS == 4,
+    };
     let power = src.header().power;
     let top = if from == S_TAU_G1 { power + 1 } else { power };
     // The blocks the gate keeps in RAM, a prefix since the estimate grows with the block;
@@ -1110,7 +1211,11 @@ pub(crate) fn process_section<P: PrepareCurve>(
             s.spawn(move || -> Result<Vec<Vec<Affine<P>>>, CeremonyError> {
                 (0..small)
                     .map(|p| {
-                        lagrange_evaluations::<P>(&block_input::<P>(src, from, p, power)?, fft)
+                        lagrange_evaluations::<P>(
+                            &block_input::<P>(src, from, p, power)?,
+                            fft,
+                            meter,
+                        )
                     })
                     .collect()
             }),
@@ -1124,13 +1229,14 @@ pub(crate) fn process_section<P: PrepareCurve>(
             let mut refs: Vec<&mut [Xyzz<P::RF>]> =
                 works.iter_mut().map(|w| w.as_mut_slice()).collect();
             P::ifft_many(fft, &mut refs)?;
+            works.iter().for_each(|w| meter.block(w.len()));
             for w in &works {
                 emit_block::<P>(&mut cpu, &mut held, out, w)?;
             }
         }
         for p in small + batched..=last {
             let mut a = block_work::<P>(src, from, p, power)?;
-            lagrange_in_place::<P>(fft, &mut a)?;
+            lagrange_in_place::<P>(fft, &mut a, meter)?;
             emit_block::<P>(&mut cpu, &mut held, out, &a)?;
         }
         if let Some(h) = cpu.take() {
@@ -1154,6 +1260,7 @@ pub(crate) fn process_section<P: PrepareCurve>(
             fft,
             budget,
             &spill.dir_for(out.path()),
+            meter,
         )?;
     }
     out.end_section()
@@ -1175,7 +1282,7 @@ pub(crate) fn prepare_sections(
     out: &mut BinFileWriter,
     pairs: [(u32, u32); 4],
     fft: &dyn GroupFft,
-    spill: &Spill,
+    options: &PrepareOptions,
 ) -> Result<(), CeremonyError> {
     type G1 = snarkrs_field::g1::Config;
     type G2 = snarkrs_field::g2::Config;
@@ -1184,18 +1291,19 @@ pub(crate) fn prepare_sections(
     if fft.cpu_rate_g1() != 0
         && fft.cpu_rate_g2() != 0
         && power < Fr::TWO_ADICITY
-        && spill.policy.limit().is_none_or(|l| held_bytes(power) <= l)
+        && (options.spill.policy.limit()).is_none_or(|l| held_bytes(power) <= l)
     {
         let g1 = [tau1, alpha, beta].map(|pair| Lane::<G1>::open(src, pair));
         let g2 = [Lane::<G2>::open(src, tau2)];
-        together(&g1.each_ref(), &g2.each_ref(), fft)?;
+        together(&g1.each_ref(), &g2.each_ref(), fft, &options.progress)?;
+        options.progress.phase(WRITING, None);
         let all: [&dyn Section; 4] = [&g1[0], &g2[0], &g1[1], &g1[2]];
         return all.iter().try_for_each(|s| s.write(out));
     }
-    process_section::<G1>(src, out, tau1.0, tau1.1, fft, spill)?;
-    process_section::<G2>(src, out, tau2.0, tau2.1, fft, spill)?;
-    process_section::<G1>(src, out, alpha.0, alpha.1, fft, spill)?;
-    process_section::<G1>(src, out, beta.0, beta.1, fft, spill)
+    process_section::<G1>(src, out, tau1.0, tau1.1, fft, options)?;
+    process_section::<G2>(src, out, tau2.0, tau2.1, fft, options)?;
+    process_section::<G1>(src, out, alpha.0, alpha.1, fft, options)?;
+    process_section::<G1>(src, out, beta.0, beta.1, fft, options)
 }
 
 /// Bytes [`prepare_sections`] holds at `power` with the blocks side by side: every block
@@ -1226,7 +1334,7 @@ trait Section: Sync {
     /// The largest block, `2^top` points.
     fn top(&self) -> usize;
     /// Block `p` transformed on the pool and kept.
-    fn run_pool(&self, p: usize) -> Result<(), CeremonyError>;
+    fn run_pool(&self, p: usize, sink: &ProgressSink) -> Result<(), CeremonyError>;
     /// The section, every block in ascending order.
     fn write(&self, out: &mut BinFileWriter) -> Result<(), CeremonyError>;
 }
@@ -1269,9 +1377,13 @@ impl<P: PrepareCurve> Section for Lane<'_, P> {
         self.done.len() - 1
     }
 
-    fn run_pool(&self, p: usize) -> Result<(), CeremonyError> {
+    fn run_pool(&self, p: usize, sink: &ProgressSink) -> Result<(), CeremonyError> {
         let mut a = self.work(p)?;
-        ifft(&mut a);
+        let meter = Meter {
+            sink,
+            g2: self.g2(),
+        };
+        ifft(&mut a, &|n| meter.add(n));
         self.keep(p, batch_to_affine::<P>(&a));
         Ok(())
     }
@@ -1293,7 +1405,12 @@ fn run_device<P: PrepareCurve>(
     picks: &[(usize, Range<usize>)],
     fft: &dyn GroupFft,
     host: &rayon::ThreadPool,
+    sink: &ProgressSink,
 ) -> Result<(), CeremonyError> {
+    let meter = Meter {
+        sink,
+        g2: P::RF::DIMS == 4,
+    };
     let blocks: Vec<(usize, usize)> = (picks.iter())
         .flat_map(|(i, ps)| ps.clone().map(move |p| (*i, p)))
         .collect();
@@ -1304,6 +1421,7 @@ fn run_device<P: PrepareCurve>(
         let mut refs: Vec<&mut [Xyzz<P::RF>]> =
             works.iter_mut().map(|w| w.as_mut_slice()).collect();
         P::ifft_many(fft, &mut refs)?;
+        works.iter().for_each(|w| meter.block(w.len()));
         for (&(i, p), w) in blocks.iter().zip(&works) {
             lanes[i].keep(p, batch_to_affine::<P>(w));
         }
@@ -1431,6 +1549,7 @@ fn together(
     g1: &[&Lane<'_, snarkrs_field::g1::Config>],
     g2: &[&Lane<'_, snarkrs_field::g2::Config>],
     fft: &dyn GroupFft,
+    sink: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     let sections: Vec<&dyn Section> = (g1.iter().map(|l| *l as &dyn Section))
         .chain(g2.iter().map(|l| *l as &dyn Section))
@@ -1457,10 +1576,10 @@ fn together(
             let got = queue.lock().expect("no panic").device();
             let Some(mut picks) = got else { break };
             let ran = if picks[0].0 < g1.len() {
-                run_device(g1, &picks, fft, &host)
+                run_device(g1, &picks, fft, &host, sink)
             } else {
                 picks.iter_mut().for_each(|(i, _)| *i -= g1.len());
-                run_device(g2, &picks, fft, &host)
+                run_device(g2, &picks, fft, &host, sink)
             };
             if let Err(e) = ran {
                 fail(e);
@@ -1471,7 +1590,7 @@ fn together(
         while !stopped() {
             let got = queue.lock().expect("no panic").pool();
             let Some((i, p)) = got else { break };
-            if let Err(e) = sections[i].run_pool(p) {
+            if let Err(e) = sections[i].run_pool(p, sink) {
                 fail(e);
             }
         }
@@ -1486,7 +1605,7 @@ fn together(
             || {
                 small.par_iter().for_each(|&(i, p)| {
                     if !stopped() {
-                        if let Err(e) = sections[i].run_pool(p) {
+                        if let Err(e) = sections[i].run_pool(p, sink) {
                             fail(e);
                         }
                     }
@@ -1511,7 +1630,7 @@ fn together(
             .collect()
     };
     for (i, p) in rest {
-        sections[i].run_pool(p)?;
+        sections[i].run_pool(p, sink)?;
     }
     Ok(())
 }
@@ -1527,6 +1646,7 @@ fn in_ram_bytes<P: PrepareCurve>(points: usize) -> u64 {
 /// up when it has one, on the CPU side by side otherwise.
 struct BnSpill<'a, P> {
     fft: &'a dyn GroupFft,
+    meter: &'a Meter<'a>,
     group: std::marker::PhantomData<P>,
 }
 
@@ -1550,13 +1670,24 @@ impl<P: PrepareCurve> SpillGroup for BnSpill<'_, P> {
         }
     }
 
-    fn ifft_each(&self, a: &mut [Self::W], n: usize) -> Result<(), CeremonyError> {
+    fn meter(&self) -> Meter<'_> {
+        *self.meter
+    }
+
+    fn ifft_each(
+        &self,
+        a: &mut [Self::W],
+        n: usize,
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), CeremonyError> {
         let min = self.fft.min_block();
         if min > 1 && n >= min {
             let mut refs: Vec<&mut [Self::W]> = a.chunks_mut(n).collect();
-            return Ok(P::ifft_many(self.fft, &mut refs)?);
+            P::ifft_many(self.fft, &mut refs)?;
+            done(refs.len() as u64 * ifft_ladders(n));
+            return Ok(());
         }
-        ifft_each(a, n);
+        ifft_each(a, n, done);
         Ok(())
     }
 
@@ -1599,15 +1730,18 @@ fn spill_block<P: PrepareCurve>(
     fft: &dyn GroupFft,
     budget: u64,
     dir: &Path,
+    meter: &Meter<'_>,
 ) -> Result<(), CeremonyError> {
     let n = 1usize << p;
     let have = if p <= power { n } else { n - 1 };
     let bytes = src.section_elements(from, P::SG, 0, have)?;
     let g = BnSpill::<P> {
         fft,
+        meter,
         group: std::marker::PhantomData,
     };
-    spill::announce(from, p as usize, in_ram_bytes::<P>(n), budget, dir);
+    let need = in_ram_bytes::<P>(n);
+    spill::announce(meter.sink, from, p as usize, need, budget, dir);
     out.write_region((n * P::SG) as u64, |region| {
         spill_into(&g, bytes, n, p > Fr::TWO_ADICITY, region, budget, dir)
     })
@@ -1632,6 +1766,7 @@ fn spill_into<P: PrepareCurve>(
     let m = n / 2;
     let y = Scratch::create(dir, (5 * m * P::SG) as u64)?;
     split_into::<P>(g, bytes, m, &y, budget)?;
+    g.meter.add(split_ladders(n));
     for h in 0..2 {
         let at = (h * m) as u64;
         spill::ifft(g, m, &Source::Scratch(&y, at), region, at, budget, dir)?;
@@ -1777,8 +1912,8 @@ mod tests {
             .collect();
         lagrange_split(&mut a);
         let (t0, t1) = a.split_at_mut(m);
-        ifft(t0);
-        ifft(t1);
+        ifft(t0, &|_| ());
+        ifft(t1, &|_| ());
         let got = batch_to_affine::<snarkrs_field::g1::Config>(&a);
 
         let root = root_table(bits)[bits as usize];
@@ -1818,8 +1953,8 @@ mod tests {
         a.push(Xyzz::ZERO);
         lagrange_split(&mut a);
         let (t0, t1) = a.split_at_mut(n / 2);
-        ifft(t0);
-        ifft(t1);
+        ifft(t0, &|_| ());
+        ifft(t1, &|_| ());
         let want = batch_to_affine::<P>(&a);
 
         let dir = std::env::temp_dir().join(format!("g16-coset-{}", std::process::id()));
@@ -1829,6 +1964,7 @@ mod tests {
         out.start_section(1).unwrap();
         let g = BnSpill::<P> {
             fft: &crate::CpuGroupFft,
+            meter: &unmetered(),
             group: std::marker::PhantomData,
         };
         out.write_region((n * SG1) as u64, |r| {
@@ -1879,11 +2015,15 @@ mod tests {
                 let size_inv = Fr::from(n as u64).inverse().unwrap();
                 for exp in 1..=bits_n {
                     let scale = (exp == bits_n).then_some(size_inv);
-                    mix_pass(&mut want, exp, roots[exp as usize], scale);
+                    mix_pass(&mut want, exp, roots[exp as usize], scale, &|_| ());
                 }
                 want[1..].reverse();
-                assert!(mix_pass4(&mut a.clone(), 2, roots[3], None).is_some());
-                ifft(&mut a);
+                assert!(mix_pass4(&mut a.clone(), 2, roots[3], None, &|_| ()).is_some());
+                let ladders = std::sync::atomic::AtomicU64::new(0);
+                ifft(&mut a, &|n| {
+                    ladders.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                });
+                assert_eq!(ladders.into_inner(), ifft_ladders(n), "bits={bits}");
                 let g1 = batch_to_affine::<snarkrs_field::g1::Config>;
                 assert_eq!(g1(&a), g1(&want), "bits={bits}");
             }

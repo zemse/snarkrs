@@ -29,6 +29,7 @@ use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::KeyScale;
 
 use crate::phase1::{check_beacon, BEACON_ITERATIONS_MAX, BEACON_VERIFY_EXP_MAX};
+use crate::progress::{ContributeOptions, ProgressSink};
 use crate::ptau::Ptau;
 use crate::setup::{laps, Combined, CustomGates, Prepared, SetupSink};
 use crate::snarkjs_log::LogSink;
@@ -311,8 +312,21 @@ pub fn contribute<C: CeremonyCurve>(
     source: KeySource<'_>,
     key: &dyn KeyScale<C>,
 ) -> Result<ContributionReport<C>, CeremonyError> {
+    contribute_with(zkey_in, zkey_out, name, source, key, &Default::default())
+}
+
+/// [`contribute`] under `options`.
+pub fn contribute_with<C: CeremonyCurve>(
+    zkey_in: &Path,
+    zkey_out: &Path,
+    name: Option<&str>,
+    source: KeySource<'_>,
+    key: &dyn KeyScale<C>,
+    options: &ContributeOptions,
+) -> Result<ContributionReport<C>, CeremonyError> {
+    options.progress.open_source(&source);
     let provenance = source.open(name)?;
-    apply::<C>(zkey_in, zkey_out, provenance, key)
+    apply::<C>(zkey_in, zkey_out, provenance, key, &options.progress)
 }
 
 /// The body both commands share. They differ only in where the key came from and what goes
@@ -323,9 +337,10 @@ fn apply<C: CeremonyCurve>(
     zkey_out: &Path,
     provenance: Provenance,
     key: &dyn KeyScale<C>,
+    progress: &ProgressSink,
 ) -> Result<ContributionReport<C>, CeremonyError> {
     crate::write::staged(zkey_out, |stage| {
-        apply_inner::<C>(zkey_in, stage, provenance, key)
+        apply_inner::<C>(zkey_in, stage, provenance, key, progress)
     })
 }
 
@@ -334,6 +349,7 @@ fn apply_inner<C: CeremonyCurve>(
     zkey_out: &Path,
     provenance: Provenance,
     key: &dyn KeyScale<C>,
+    progress: &ProgressSink,
 ) -> Result<ContributionReport<C>, CeremonyError> {
     let secret = provenance.is_secret();
     let Provenance {
@@ -371,9 +387,12 @@ fn apply_inner<C: CeremonyCurve>(
     // contribution writes them in id order: `writeHeader` then five `copySection` calls
     // then two `applyKeyToSection` calls then `writeMPCParams`.
     let mut w = crate::zkey::create::<C>(zkey_out, &header)?;
+    progress.phase("copying sections 3 to 7", None);
     for id in [S_IC, S_COEFFS, S_A, S_B1, S_B2] {
         w.write_section_verbatim(id, file.unique_section(id)?)?;
     }
+    let g1 = |id| Ok::<_, CeremonyError>((file.unique_section(id)?.len() / C::SG1) as u64);
+    progress.phase("scaling sections 8 and 9", Some(g1(S_C)? + g1(S_H)?));
     for id in [S_C, S_H] {
         apply_key_to_section::<C>(
             &mut w,
@@ -382,6 +401,7 @@ fn apply_inner<C: CeremonyCurve>(
             *inv_delta,
             secret,
             key,
+            progress,
         )?;
     }
     w.start_section(S_MPC_PARAMS)?;
@@ -419,6 +439,7 @@ fn apply_key_to_section<C: CeremonyCurve>(
     k: C::ScalarField,
     secret: bool,
     key: &dyn KeyScale<C>,
+    progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     let sg1 = C::SG1;
     if !body.len().is_multiple_of(sg1) {
@@ -447,6 +468,7 @@ fn apply_key_to_section<C: CeremonyCurve>(
         } else {
             <G1 as Group<C>>::apply_key(key, &mut points, k, C::ScalarField::ONE)?;
         }
+        progress.advance(points.len() as u64);
         Ok(points)
     };
     // Chunk `i` is written on this thread while the pool decodes and scales chunk `i + 1`,
@@ -506,6 +528,8 @@ pub struct ZkeyVerifyOptions {
     pub spill: Spill,
     /// Where the beacons-only warning goes, and the custom gates one of the r1cs form.
     pub log: LogSink,
+    /// Told how far the check is. None by default.
+    pub progress: ProgressSink,
 }
 
 impl Default for ZkeyVerifyOptions {
@@ -515,6 +539,7 @@ impl Default for ZkeyVerifyOptions {
             max_beacon_exp: BEACON_VERIFY_EXP_MAX,
             spill: Spill::from_env(),
             log: LogSink::default(),
+            progress: ProgressSink::default(),
         }
     }
 }
@@ -611,7 +636,7 @@ fn from_init<C: CeremonyCurve>(
     check: Check,
     options: &ZkeyVerifyOptions,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let spill = &options.spill;
+    let (spill, progress) = (&options.spill, &options.progress);
     let sg1 = C::SG1;
     let zkey = crate::zkey::ZkeyFile::<C>::open(final_zkey)?;
     let (file, header, mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
@@ -621,6 +646,7 @@ fn from_init<C: CeremonyCurve>(
     let (init, init_header, init_mpc) =
         (init_file.file(), init_file.header.clone(), init_file.mpc()?);
 
+    progress.check_chain(mpc.contributions.iter().map(|c| c.kind));
     let contribution_hashes = check_headers(&mpc, &header, &init_header)?;
     if mpc.cs_hash != init_mpc.cs_hash {
         return Err(fail("circuit does not match"));
@@ -640,16 +666,30 @@ fn from_init<C: CeremonyCurve>(
 
     // Drawn with both keys already open, so no scalar exists before the points it weighs.
     let mut rng = transcript::rng_from_entropy("g16 zkey verify")?;
+    // The point sections by the byte, which weighs a G2 point as two G1 ones; the random
+    // check goes over the initial key's as well.
+    let mut work = 0;
+    for (id, _) in COMPARED.iter().filter(|(id, _)| *id != S_COEFFS) {
+        let sides = if check == Check::Random && *id != S_IC {
+            2
+        } else {
+            1
+        };
+        work += sides * file.unique_section(*id)?.len() as u64;
+    }
+    progress.phase("comparing sections 3 to 7", Some(work));
     for (id, what) in COMPARED {
         let (fin, ini) = (file.unique_section(id)?, init.unique_section(id)?);
         match (check, id) {
             (Check::Random, S_A | S_B1) => {
-                random_against_init::<C, G1>(ini, fin, what, &mut rng, msm)?
+                random_against_init::<C, G1>(ini, fin, what, &mut rng, msm, progress)?
             }
-            (Check::Random, S_B2) => random_against_init::<C, G2>(ini, fin, what, &mut rng, msm)?,
+            (Check::Random, S_B2) => {
+                random_against_init::<C, G2>(ini, fin, what, &mut rng, msm, progress)?
+            }
             _ if fin != ini => return Err(fail(format!("{what} section is not identical"))),
-            (_, S_IC | S_A | S_B1) => exact_points::<C, G1>(fin, what)?,
-            (_, S_B2) => exact_points::<C, G2>(fin, what)?,
+            (_, S_IC | S_A | S_B1) => exact_points::<C, G1>(fin, what, progress)?,
+            (_, S_B2) => exact_points::<C, G2>(fin, what, progress)?,
             _ => {}
         }
     }
@@ -662,6 +702,7 @@ fn from_init<C: CeremonyCurve>(
         &init_header.delta_g2,
         &mut rng,
         msm,
+        progress,
     )?;
     let l_time = at.elapsed();
     check_h_section::<C>(
@@ -674,6 +715,7 @@ fn from_init<C: CeremonyCurve>(
         msm,
         h_check_chunk::<C::ScalarField>(spill.policy.limit(), domain_size),
         &spill.dir_for(final_zkey),
+        progress,
     )?;
 
     if beacons_only {
@@ -763,12 +805,13 @@ fn from_r1cs<C: CeremonyCurve>(
     options: &ZkeyVerifyOptions,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
-    let spill = &options.spill;
+    let (spill, progress) = (&options.spill, &options.progress);
     let setup = Prepared::<C>::open(r1cs, ptau, trust_ptau, CustomGates::Warn, &options.log)?;
     let zkey = crate::zkey::ZkeyFile::<C>::open(final_zkey)?;
     let (file, header, mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
     let beacons_only = check_options(&mpc, options)?;
     let init_header = setup.header();
+    progress.check_chain(mpc.contributions.iter().map(|c| c.kind));
     let contribution_hashes = check_headers(&mpc, &header, init_header)?;
 
     let n_vars = header.n_vars as usize;
@@ -795,6 +838,7 @@ fn from_r1cs<C: CeremonyCurve>(
         setup_msm,
         &setup_spill,
         &spill.dir_for(final_zkey),
+        progress,
     )?;
     let Recompute {
         identical,
@@ -848,6 +892,7 @@ fn from_r1cs<C: CeremonyCurve>(
         check_msm,
         h_check_chunk::<C::ScalarField>(spill.policy.limit(), domain_size),
         &spill.dir_for(final_zkey),
+        progress,
     )?;
 
     let mut phases = report.phases;
@@ -1447,15 +1492,17 @@ fn random_against_init<C: CeremonyCurve, G: Group<C>>(
     what: &str,
     rng: &mut CeremonyRng,
     msm: &C::Msm<'_>,
+    progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     if init.len() != fin.len() || !fin.len().is_multiple_of(G::SG) {
         return Err(fail(format!("{what} section is not identical")));
     }
     let r = random_raw(rng, fin.len() / G::SG);
     let seed = sweep_seed(rng);
-    let ini = reduce::<C, G>(init, &r, seed, msm, drop)
+    let hash = |u: Vec<u8>| progress.advance(u.len() as u64);
+    let ini = reduce::<C, G>(init, &r, seed, msm, hash)
         .map_err(|f| f.into_error(what, " of the initial key"))?;
-    match reduce::<C, G>(fin, &r, seed, msm, drop) {
+    match reduce::<C, G>(fin, &r, seed, msm, hash) {
         Ok(f) if f.in_subgroup() && f.sweeps != ini.sweeps => {
             Err(fail(format!("{what} section does not match")))
         }
@@ -1472,6 +1519,7 @@ fn random_against_init<C: CeremonyCurve, G: Group<C>>(
 fn exact_points<C: CeremonyCurve, G: Group<C>>(
     body: &[u8],
     what: &str,
+    progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     if !body.len().is_multiple_of(G::SG) {
         return Err(fail(format!("{what} section is not identical")));
@@ -1484,6 +1532,7 @@ fn exact_points<C: CeremonyCurve, G: Group<C>>(
         if let Some(i) = G::first_unsafe(&points) {
             return Err(unsafe_point(what, k * RANDOM_CHUNK + i));
         }
+        progress.advance(bytes.len() as u64);
     }
     Ok(())
 }
@@ -1623,11 +1672,13 @@ fn check_l_section<C: CeremonyCurve>(
     init_delta_g2: &C::G2Affine,
     rng: &mut CeremonyRng,
     msm: &C::Msm<'_>,
+    progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     if init_body.len() != final_body.len() {
         return Err(fail("L section does not match"));
     }
     let sg1 = C::SG1;
+    progress.phase("checking section 8", Some((init_body.len() / sg1) as u64));
     let mut sums = RatioSums::<C>::default();
     for (k, (init, fin)) in init_body
         .chunks(CHECK_CHUNK * sg1)
@@ -1638,6 +1689,7 @@ fn check_l_section<C: CeremonyCurve>(
         let (init, fin) = (decode_g1::<C>(init)?, decode_g1::<C>(fin)?);
         in_group::<C>(&fin, "L", k * CHECK_CHUNK)?;
         sums.add(&init, &fin, &scalars, msm)?;
+        progress.advance(fin.len() as u64);
     }
     sums.check(delta_g2, init_delta_g2)
 }
@@ -1761,6 +1813,7 @@ fn check_h_section<C: CeremonyCurve>(
     msm: &C::Msm<'_>,
     (chunk, slab): (usize, Option<usize>),
     dir: &Path,
+    progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     let sg1 = C::SG1;
     let ptau = Ptau::<C>::open(ptau_path)?;
@@ -1771,6 +1824,8 @@ fn check_h_section<C: CeremonyCurve>(
         });
     }
     let n = domain_size - 1;
+    // A multiexp over the ptau's differences and one over the section, by the point.
+    progress.phase("checking section 9", Some((n + domain_size) as u64));
     let hi = ptau.section_elements(crate::ptau::S_TAU_G1, sg1, domain_size, n)?;
     let lo = ptau.section_elements(crate::ptau::S_TAU_G1, sg1, 0, n)?;
     // `sum (tauG1[i + n] - tauG1[i]) coeffs[i - at]` over the coefficients from `at`.
@@ -1793,7 +1848,9 @@ fn check_h_section<C: CeremonyCurve>(
                 ));
             }
         }
-        Ok(C::msm_g1(msm, &diff, coeffs)?)
+        let sum = C::msm_g1(msm, &diff, coeffs)?;
+        progress.advance(coeffs.len() as u64);
+        Ok(sum)
     };
     // `Fr.w[power+1]`: a primitive `2n`-th root, so `inc^i` walks the odd coset the H
     // bases live on. The `power >= Fr.s` branch snarkjs also has is unreachable here,
@@ -1857,6 +1914,7 @@ fn check_h_section<C: CeremonyCurve>(
                     return Err(unsafe_point("H", runs.element(i)));
                 }
                 r2 += C::msm_g1_in_subgroup(msm, &h, s)?;
+                progress.advance(h.len() as u64);
                 drop(h);
                 spill::release_freed();
                 Ok(())
@@ -1887,6 +1945,7 @@ fn check_h_section<C: CeremonyCurve>(
             let h = decode_g1::<C>(h)?;
             in_group::<C>(&h, "H", k * chunk)?;
             r2 += C::msm_g1_in_subgroup(msm, &h, s)?;
+            progress.advance(h.len() as u64);
         }
     }
     if !same_ratio::<C>(

@@ -22,6 +22,7 @@ use snarkrs_msm::bls12_381::{batch, BlsGroupFft, BlsMsmBackend};
 use snarkrs_msm::{glv, AccelError, GroupFft, KeyScale, MsmBackend, SeamCurve, SeamGroup};
 
 use crate::bls::BlsCeremony;
+use crate::prepare::PrepareOptions;
 use crate::ptau::Ptau;
 use crate::setup::{PointTerm, SlotRange};
 use crate::spill::Spill;
@@ -183,6 +184,18 @@ pub trait CeremonyCurve: Curve + SeamCurve + Sized {
         spill: &Spill,
     ) -> Result<(), CeremonyError>;
 
+    /// [`Self::prepare_sections`] under all of `options`, its progress told as each block
+    /// goes. The default tells nothing.
+    fn prepare_sections_with(
+        src: &Ptau<Self>,
+        out: &mut BinFileWriter,
+        pairs: [(u32, u32); 4],
+        fft: &Self::GroupFft<'_>,
+        options: &PrepareOptions,
+    ) -> Result<(), CeremonyError> {
+        Self::prepare_sections(src, out, pairs, fft, &options.spill)
+    }
+
     /// One output point per accumulator slot of `groth16 setup`: see
     /// [`crate::setup::compose_points_g1`].
     fn compose_g1<B, S>(
@@ -341,7 +354,17 @@ impl CeremonyCurve for Bn254 {
         fft: &Self::GroupFft<'_>,
         spill: &Spill,
     ) -> Result<(), CeremonyError> {
-        crate::prepare::prepare_sections(src, out, pairs, fft, spill)
+        Self::prepare_sections_with(src, out, pairs, fft, &PrepareOptions::spilling(spill))
+    }
+
+    fn prepare_sections_with(
+        src: &Ptau<Bn254>,
+        out: &mut BinFileWriter,
+        pairs: [(u32, u32); 4],
+        fft: &Self::GroupFft<'_>,
+        options: &PrepareOptions,
+    ) -> Result<(), CeremonyError> {
+        crate::prepare::prepare_sections(src, out, pairs, fft, options)
     }
 
     fn compose_g1<B, S>(
@@ -581,6 +604,16 @@ impl CeremonyCurve for Bls12_381 {
         spill: &Spill,
     ) -> Result<(), CeremonyError> {
         crate::bls::prepare_sections(src, out, pairs, fft, spill)
+    }
+
+    fn prepare_sections_with(
+        src: &Ptau<Self>,
+        out: &mut BinFileWriter,
+        pairs: [(u32, u32); 4],
+        fft: &Self::GroupFft<'_>,
+        options: &PrepareOptions,
+    ) -> Result<(), CeremonyError> {
+        crate::bls::prepare_sections_with(src, out, pairs, fft, options)
     }
 
     fn compose_g1<B, S>(

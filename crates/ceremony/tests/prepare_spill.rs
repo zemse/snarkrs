@@ -97,6 +97,7 @@ fn bn254_spilled_prepare_is_snarkjs_byte_for_byte() {
                 &CpuGroupFft,
                 &PrepareOptions {
                     spill: limit(kib << 10),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -135,6 +136,7 @@ fn bls12_381_spilled_prepare_is_the_in_ram_bytes() {
             C::cpu_group_fft(),
             &PrepareOptions {
                 spill: Spill::off(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -147,6 +149,7 @@ fn bls12_381_spilled_prepare_is_the_in_ram_bytes() {
                 C::cpu_group_fft(),
                 &PrepareOptions {
                     spill: limit(kib << 10),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -181,7 +184,10 @@ fn a_limit_too_small_to_split_is_an_error() {
         &input,
         &out,
         &CpuGroupFft,
-        &PrepareOptions { spill: limit(64) },
+        &PrepareOptions {
+            spill: limit(64),
+            ..Default::default()
+        },
     )
     .unwrap_err();
     assert!(err.to_string().contains("cannot be split"), "{err}");
@@ -216,6 +222,7 @@ fn spilled_verify_of_a_prepared_file_is_the_in_ram_verdict() {
             C::cpu_group_fft(),
             &PrepareOptions {
                 spill: Spill::off(),
+                ..Default::default()
             },
         )
         .unwrap();

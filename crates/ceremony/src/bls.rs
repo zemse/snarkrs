@@ -32,11 +32,14 @@ use snarkrs_field::bls12_381::{g1, g2, Bls12_381, Fr, G1Projective};
 use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::RawField;
 use snarkrs_field::Domain;
+use snarkrs_msm::accel::{ifft_ladders, pass_ladders};
 use snarkrs_msm::bls12_381::accel::cpu_mul_sums;
 use snarkrs_msm::bls12_381::batch::{self, BatchCurve, BatchState, Pt};
 use snarkrs_msm::bls12_381::{subgroup, BlsAccelGroup, BlsGroupFft, BlsMsmBackend, MsmCurve};
 use snarkrs_msm::{AccelError, KeyScale};
 
+use crate::prepare::{PrepareOptions, WRITING};
+use crate::progress::{Meter, ProgressSink};
 use crate::ptau::{Ptau, S_TAU_G1};
 use crate::setup::{PointTerm, SlotRange, MULTIEXP_MIN_TERMS};
 use crate::spill::{self, Source, Spill, SpillGroup};
@@ -88,13 +91,13 @@ impl BlsGroupFft for BlsCeremony {
         &self,
         points: &[Affine<g1::Config>],
     ) -> Result<Vec<Affine<g1::Config>>, AccelError> {
-        Ok(cpu_transform(points))
+        Ok(cpu_transform(points, &|_| ()))
     }
     fn lagrange_g2(
         &self,
         points: &[Affine<g2::Config>],
     ) -> Result<Vec<Affine<g2::Config>>, AccelError> {
-        Ok(cpu_transform(points))
+        Ok(cpu_transform(points, &|_| ()))
     }
 }
 
@@ -380,7 +383,15 @@ fn prev_power_of_two(x: usize) -> usize {
 /// over all of them: a pass's groups are at most `n` long and never cross a block, and the
 /// passes batch over the whole of `a` however short the blocks, which the out-of-core
 /// transform's columns are.
-pub(crate) fn ifft<P: BatchCurve>(a: &mut [Pt<P::F>], n: usize, w_inv: Fr, size_inv: Fr) {
+///
+/// `done` is told the ladders of each task as it ends, [`ifft_ladders`] of `n` a block.
+pub(crate) fn ifft<P: BatchCurve>(
+    a: &mut [Pt<P::F>],
+    n: usize,
+    w_inv: Fr,
+    size_inv: Fr,
+    done: &(dyn Fn(u64) + Sync),
+) {
     if n <= 1 {
         return;
     }
@@ -392,13 +403,20 @@ pub(crate) fn ifft<P: BatchCurve>(a: &mut [Pt<P::F>], n: usize, w_inv: Fr, size_
     for e in (1..bits).rev() {
         roots[e] = roots[e + 1].square();
     }
+    let pass = |e: usize| move |n: usize| done(pass_ladders(n, e as u32, bits as u32));
     let mut e = 1;
     if bits % 2 == 1 {
-        mix_pass::<P>(a, 1, roots[1], (bits == 1).then_some(size_inv));
+        mix_pass::<P>(a, 1, roots[1], (bits == 1).then_some(size_inv), &pass(1));
         e = 2;
     }
     while e < bits {
-        mix_pass4::<P>(a, e, roots[e + 1], (e + 1 == bits).then_some(size_inv));
+        let (first, second) = (pass(e), pass(e + 1));
+        let both = |n: usize| {
+            first(n);
+            second(n);
+        };
+        let scale = (e + 1 == bits).then_some(size_inv);
+        mix_pass4::<P>(a, e, roots[e + 1], scale, &both);
         e += 2;
     }
 }
@@ -415,8 +433,15 @@ pub(crate) fn ifft<P: BatchCurve>(a: &mut [Pt<P::F>], n: usize, w_inv: Fr, size_
 /// three ladders for the four products of the two passes, since the two terms of `B` and
 /// of `C` share their doublings. On G1, whose 128 doublings are most of a product, that is
 /// about a fifth less work; G2 takes [`butterflies4_psi`] instead. A `scale` multiplies
-/// all four outputs, `[s] x0` taking a ladder of its own.
-fn mix_pass4<P: BatchCurve>(a: &mut [Pt<P::F>], exp: usize, w: Fr, scale: Option<Fr>) {
+/// all four outputs, `[s] x0` taking a ladder of its own. `done` is told the butterflies of
+/// each task as it ends, of one of its two passes.
+fn mix_pass4<P: BatchCurve>(
+    a: &mut [Pt<P::F>],
+    exp: usize,
+    w: Fr,
+    scale: Option<Fr>,
+    done: &(dyn Fn(usize) + Sync),
+) {
     let h = 1usize << (exp - 1);
     let fill = a.len() / 4 / (4 * rayon::current_num_threads().max(1));
     let per_task = prev_power_of_two(fill.clamp(MIN_PER_TASK, BUTTERFLIES_PER_TASK / 2));
@@ -433,11 +458,13 @@ fn mix_pass4<P: BatchCurve>(a: &mut [Pt<P::F>], exp: usize, w: Fr, scale: Option
         let groups_per_task = per_task / h;
         a.par_chunks_mut(4 * h * groups_per_task)
             .for_each_init(Work::default, |st, slab| {
+                let n = slab.len() / 2;
                 let runs = slab
                     .chunks_mut(4 * h)
                     .map(|g| (quarters(g, h), 0))
                     .collect();
-                both(st, runs)
+                both(st, runs);
+                done(n);
             });
     } else {
         a.par_chunks_mut(4 * h).for_each(|group| {
@@ -448,7 +475,9 @@ fn mix_pass4<P: BatchCurve>(a: &mut [Pt<P::F>], exp: usize, w: Fr, scale: Option
                 .zip(q3.par_chunks_mut(per_task))
                 .enumerate()
                 .for_each_init(Work::default, |st, (c, (((q0, q1), q2), q3))| {
-                    both(st, vec![([q0, q1, q2, q3], c * per_task)])
+                    let n = 2 * q0.len();
+                    both(st, vec![([q0, q1, q2, q3], c * per_task)]);
+                    done(n);
                 });
         });
     }
@@ -633,8 +662,15 @@ fn butterflies4_psi<P: BatchCurve>(
 /// One pass at exponent `exp`, `w` the pass's root: `lo, hi <- lo + w^j hi, lo - w^j hi`
 /// for the `j`-th butterfly of every group of `2^exp`, both outputs times `s` when `scale`
 /// is `Some(s)`. Tasks are sized in butterflies, not groups, so the first pass (a
-/// butterfly a group) and the last (one group) both spread.
-fn mix_pass<P: BatchCurve>(a: &mut [Pt<P::F>], exp: u32, w: Fr, scale: Option<Fr>) {
+/// butterfly a group) and the last (one group) both spread, and `done` is told each one's
+/// as it ends.
+fn mix_pass<P: BatchCurve>(
+    a: &mut [Pt<P::F>],
+    exp: u32,
+    w: Fr,
+    scale: Option<Fr>,
+    done: &(dyn Fn(usize) + Sync),
+) {
     let per_group = 1usize << exp;
     let half = per_group >> 1;
     let fill = a.len() / 2 / (4 * rayon::current_num_threads().max(1));
@@ -643,6 +679,7 @@ fn mix_pass<P: BatchCurve>(a: &mut [Pt<P::F>], exp: u32, w: Fr, scale: Option<Fr
         let groups_per_task = per_task / half;
         a.par_chunks_mut(per_group * groups_per_task)
             .for_each_init(Work::default, |st, slab| {
+                let n = slab.len() / 2;
                 let runs = slab
                     .chunks_mut(per_group)
                     .map(|group| {
@@ -650,7 +687,8 @@ fn mix_pass<P: BatchCurve>(a: &mut [Pt<P::F>], exp: u32, w: Fr, scale: Option<Fr
                         (lo, hi, 0)
                     })
                     .collect();
-                butterflies::<P>(st, runs, w, scale)
+                butterflies::<P>(st, runs, w, scale);
+                done(n);
             });
     } else {
         a.par_chunks_mut(per_group).for_each(|group| {
@@ -659,7 +697,9 @@ fn mix_pass<P: BatchCurve>(a: &mut [Pt<P::F>], exp: u32, w: Fr, scale: Option<Fr
                 .zip(hi.par_chunks_mut(per_task))
                 .enumerate()
                 .for_each_init(Work::default, |st, (c, (lo, hi))| {
-                    butterflies::<P>(st, vec![(lo, hi, c * per_task)], w, scale)
+                    let n = lo.len();
+                    butterflies::<P>(st, vec![(lo, hi, c * per_task)], w, scale);
+                    done(n);
                 });
         });
     }
@@ -824,36 +864,46 @@ pub fn lagrange_evaluations_with<P: BlsAccelGroup>(
         return Err(CeremonyError::CircuitTooBig(bits));
     }
     let in_subgroup = first_outside(points).is_none();
-    transform(fft, points, in_subgroup)
+    transform(fft, points, in_subgroup, &|_| ())
 }
 
-/// [`lagrange_evaluations_with`] with the subgroup verdict on `points` already in hand.
+/// [`lagrange_evaluations_with`] with the subgroup verdict on `points` already in hand, and
+/// `done` told the ladders behind it, [`ifft_ladders`] in all: as they go on the CPU, and
+/// at the end on `fft` or in the literal transform.
 fn transform<P: BlsAccelGroup>(
     fft: &dyn BlsGroupFft,
     points: &[Affine<P>],
     in_subgroup: bool,
+    done: &(dyn Fn(u64) + Sync),
 ) -> Result<Vec<Affine<P>>, CeremonyError> {
-    if !in_subgroup {
-        return crate::ark::lagrange_evaluations::<Bls12_381, P>(points);
+    if in_subgroup && points.len() < fft.min_block() {
+        return Ok(cpu_transform(points, done));
     }
-    if points.len() < fft.min_block() {
-        return Ok(cpu_transform(points));
-    }
-    Ok(P::accel_lagrange(fft, points)?)
+    let out = if in_subgroup {
+        P::accel_lagrange(fft, points)?
+    } else {
+        crate::ark::lagrange_evaluations::<Bls12_381, P>(points)?
+    };
+    done(ifft_ladders(points.len()));
+    Ok(out)
 }
 
 /// The CPU's transform of a power-of-two block whose points are all in the subgroup.
-fn cpu_transform<P: BatchCurve>(points: &[Affine<P>]) -> Vec<Affine<P>> {
+fn cpu_transform<P: BatchCurve>(
+    points: &[Affine<P>],
+    done: &(dyn Fn(u64) + Sync),
+) -> Vec<Affine<P>> {
     let mut a: Vec<Pt<P::F>> = points.par_iter().map(raw::<P>).collect();
-    cpu_ifft::<P>(&mut a);
+    cpu_ifft::<P>(&mut a, done);
     a.par_iter().map(|p| P::affine(*p)).collect()
 }
 
 /// The CPU's transform in place on a power-of-two block already in [`Pt`], every point in
 /// the subgroup.
-fn cpu_ifft<P: BatchCurve>(a: &mut [Pt<P::F>]) {
+fn cpu_ifft<P: BatchCurve>(a: &mut [Pt<P::F>], done: &(dyn Fn(u64) + Sync)) {
     let domain = Domain::<Bls12_381>::new(a.len()).expect("a block of at most 2^32");
-    ifft::<P>(a, a.len(), domain.group_gen_inv(), domain.size_inv());
+    let n = a.len();
+    ifft::<P>(a, n, domain.group_gen_inv(), domain.size_inv(), done);
 }
 
 /// In-place inverse FFT over G1, projective in and out: `zkey export bellman` and `zkey
@@ -895,6 +945,23 @@ where
     G: Group<Bls12_381>,
     G::Config: BlsAccelGroup,
 {
+    prepare_section_with::<G>(src, out, from, to, fft, &PrepareOptions::spilling(spill))
+}
+
+/// [`prepare_section`] under all of `options`, its progress told as each block goes.
+fn prepare_section_with<G>(
+    src: &Ptau<Bls12_381>,
+    out: &mut BinFileWriter,
+    from: u32,
+    to: u32,
+    fft: &dyn BlsGroupFft,
+    options: &PrepareOptions,
+) -> Result<(), CeremonyError>
+where
+    G: Group<Bls12_381>,
+    G::Config: BlsAccelGroup,
+{
+    let spill = &options.spill;
     let power = src.header().power;
     let top = if from == S_TAU_G1 { power + 1 } else { power };
     if top > Fr::TWO_ADICITY {
@@ -911,6 +978,7 @@ where
         from,
         have,
         in_subgroup,
+        sink: &options.progress,
         group: std::marker::PhantomData,
     };
     let limit = spill.policy.limit().filter(|_| in_subgroup);
@@ -946,27 +1014,40 @@ pub fn prepare_sections(
     fft: &dyn BlsGroupFft,
     spill: &Spill,
 ) -> Result<(), CeremonyError> {
+    prepare_sections_with(src, out, pairs, fft, &PrepareOptions::spilling(spill))
+}
+
+/// [`prepare_sections`] under all of `options`, its progress told as each block goes.
+pub(crate) fn prepare_sections_with(
+    src: &Ptau<Bls12_381>,
+    out: &mut BinFileWriter,
+    pairs: [(u32, u32); 4],
+    fft: &dyn BlsGroupFft,
+    options: &PrepareOptions,
+) -> Result<(), CeremonyError> {
+    let (spill, sink) = (&options.spill, &options.progress);
     let [tau1, tau2, alpha, beta] = pairs;
     if fft.cpu_rate_g1() != 0 && fft.cpu_rate_g2() != 0 {
         let power = src.header().power;
         if power < Fr::TWO_ADICITY && spill.policy.limit().is_none_or(|l| held_bytes(power) <= l) {
             let lanes = (
-                Lane::<crate::G1>::open(src, tau1)?,
-                Lane::<crate::G2>::open(src, tau2)?,
-                Lane::<crate::G1>::open(src, alpha)?,
-                Lane::<crate::G1>::open(src, beta)?,
+                Lane::<crate::G1>::open(src, tau1, sink)?,
+                Lane::<crate::G2>::open(src, tau2, sink)?,
+                Lane::<crate::G1>::open(src, alpha, sink)?,
+                Lane::<crate::G1>::open(src, beta, sink)?,
             );
             let all: [&dyn Section; 4] = [&lanes.0, &lanes.1, &lanes.2, &lanes.3];
             if all.iter().all(|s| s.in_subgroup()) {
                 together(&all, fft)?;
+                sink.phase(WRITING, None);
                 return all.iter().try_for_each(|s| s.write(out));
             }
         }
     }
-    prepare_section::<crate::G1>(src, out, tau1.0, tau1.1, fft, spill)?;
-    prepare_section::<crate::G2>(src, out, tau2.0, tau2.1, fft, spill)?;
-    prepare_section::<crate::G1>(src, out, alpha.0, alpha.1, fft, spill)?;
-    prepare_section::<crate::G1>(src, out, beta.0, beta.1, fft, spill)
+    prepare_section_with::<crate::G1>(src, out, tau1.0, tau1.1, fft, options)?;
+    prepare_section_with::<crate::G2>(src, out, tau2.0, tau2.1, fft, options)?;
+    prepare_section_with::<crate::G1>(src, out, alpha.0, alpha.1, fft, options)?;
+    prepare_section_with::<crate::G1>(src, out, beta.0, beta.1, fft, options)
 }
 
 /// Bytes [`prepare_sections`] holds at `power` with the blocks side by side: every block
@@ -1022,7 +1103,11 @@ where
     G: Group<Bls12_381>,
     G::Config: BlsAccelGroup,
 {
-    fn open(src: &'a Ptau<Bls12_381>, (from, to): (u32, u32)) -> Result<Self, CeremonyError> {
+    fn open(
+        src: &'a Ptau<Bls12_381>,
+        (from, to): (u32, u32),
+        sink: &'a ProgressSink,
+    ) -> Result<Self, CeremonyError> {
         let power = src.header().power;
         let top = if from == S_TAU_G1 { power + 1 } else { power };
         let have = if top > power {
@@ -1036,6 +1121,7 @@ where
                 from,
                 have,
                 in_subgroup: section_in_subgroup::<G>(src, from, have)?,
+                sink,
                 group: std::marker::PhantomData,
             },
             to,
@@ -1070,7 +1156,8 @@ where
         let block = match host {
             Some(host) => {
                 let input = host.install(|| self.blocks.input(p))?;
-                transform::<G::Config>(fft, &input, self.blocks.in_subgroup)?
+                let meter = self.blocks.meter();
+                transform::<G::Config>(fft, &input, self.blocks.in_subgroup, &|n| meter.add(n))?
             }
             None => self.blocks.transform(fft, p)?,
         };
@@ -1346,6 +1433,7 @@ struct Blocks<'a, G: Group<Bls12_381>> {
     from: u32,
     have: usize,
     in_subgroup: bool,
+    sink: &'a ProgressSink,
     group: std::marker::PhantomData<G>,
 }
 
@@ -1354,6 +1442,13 @@ where
     G: Group<Bls12_381>,
     G::Config: BlsAccelGroup,
 {
+    fn meter(&self) -> Meter<'_> {
+        Meter {
+            sink: self.sink,
+            g2: <G::Config as BatchCurve>::DIMS == 4,
+        }
+    }
+
     /// Block `p` in affine.
     fn input(&self, p: usize) -> Result<Vec<Affine<G::Config>>, CeremonyError> {
         let n = 1usize << p;
@@ -1386,12 +1481,14 @@ where
         fft: &dyn BlsGroupFft,
         p: usize,
     ) -> Result<Vec<Affine<G::Config>>, CeremonyError> {
+        let meter = self.meter();
+        let done = |n| meter.add(n);
         if self.in_subgroup && (1usize << p) < fft.min_block() {
             let mut a = self.work(p)?;
-            cpu_ifft::<G::Config>(&mut a);
+            cpu_ifft::<G::Config>(&mut a, &done);
             return Ok(a.par_iter().map(|p| G::Config::affine(*p)).collect());
         }
-        transform::<G::Config>(fft, &self.input(p)?, self.in_subgroup)
+        transform::<G::Config>(fft, &self.input(p)?, self.in_subgroup, &done)
     }
 
     /// Block `p` through [`spill::ifft`], sub-transforms on `fft` from its crossover up,
@@ -1408,9 +1505,10 @@ where
         let bytes = self
             .src
             .section_elements(self.from, G::SG, 0, n.min(self.have))?;
-        spill::announce(self.from, p, in_ram_bytes::<G>(n), budget, dir);
+        spill::announce(self.sink, self.from, p, in_ram_bytes::<G>(n), budget, dir);
         let g = BlsSpill::<G> {
             fft,
+            meter: self.meter(),
             group: std::marker::PhantomData,
         };
         out.write_region((n * G::SG) as u64, |region| {
@@ -1425,7 +1523,8 @@ where
             return G::write_slice(out, &self.transform(&BlsCeremony, p)?);
         }
         let mut a = self.work(p)?;
-        cpu_ifft::<G::Config>(&mut a);
+        let meter = self.meter();
+        cpu_ifft::<G::Config>(&mut a, &|n| meter.add(n));
         for chunk in a.chunks(SECTION_CHUNK) {
             let block: Vec<_> = chunk.par_iter().map(|p| G::Config::affine(*p)).collect();
             G::write_slice(out, &block)?;
@@ -1439,6 +1538,7 @@ where
 /// the gate made sure of.
 struct BlsSpill<'a, G> {
     fft: &'a dyn BlsGroupFft,
+    meter: Meter<'a>,
     group: std::marker::PhantomData<G>,
 }
 
@@ -1461,19 +1561,29 @@ where
         }
     }
 
-    fn ifft_each(&self, a: &mut [Self::W], n: usize) -> Result<(), CeremonyError> {
+    fn meter(&self) -> Meter<'_> {
+        self.meter
+    }
+
+    fn ifft_each(
+        &self,
+        a: &mut [Self::W],
+        n: usize,
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), CeremonyError> {
         if n >= self.fft.min_block() {
             for b in a.chunks_mut(n) {
                 let points: Vec<_> = b.par_iter().map(|p| G::Config::affine(*p)).collect();
-                let done = G::Config::accel_lagrange(self.fft, &points)?;
+                let out = G::Config::accel_lagrange(self.fft, &points)?;
                 b.par_iter_mut()
-                    .zip(done.par_iter())
+                    .zip(out.par_iter())
                     .for_each(|(o, p)| *o = raw::<G::Config>(p));
+                done(ifft_ladders(n));
             }
             return Ok(());
         }
         let domain = Domain::<Bls12_381>::new(n).expect("a block of at most 2^32");
-        ifft::<G::Config>(a, n, domain.group_gen_inv(), domain.size_inv());
+        ifft::<G::Config>(a, n, domain.group_gen_inv(), domain.size_inv(), done);
         Ok(())
     }
 
@@ -1942,6 +2052,7 @@ where
                 out[k] = P::affine(sum);
             }
         }
+        slots.done(range);
     });
     first_err.take()?;
     Ok(out)
@@ -2137,7 +2248,7 @@ where
             .into_par_iter()
             .for_each_init(TaskBufs::<P>::default, |b, (range, acc)| {
                 let TaskBufs { g, p, s, raw, out } = b;
-                gather(range, g, p, s);
+                gather(range.clone(), g, p, s);
                 if g.points.len() < msm.min_points() {
                     raw.clear();
                     raw.extend(
@@ -2149,6 +2260,7 @@ where
                     out.resize(g.ends.len(), None);
                     P::with_state(|st| batch::mul_sums_in::<P>(st, raw, &g.scalars, &g.ends, out));
                     finish(g, &mut out.iter().copied(), acc);
+                    slots.done(range);
                     return;
                 }
                 match P::accel_mul_sums(msm, &g.points, &g.scalars, &g.ends) {
@@ -2159,6 +2271,7 @@ where
                     ),
                     Err(e) => fail(g.range.start, e.into()),
                 }
+                slots.done(range);
             });
     } else {
         let mut parts = parts.into_iter();
@@ -2200,14 +2313,13 @@ where
                 outs.push(head);
                 rest = tail;
             }
-            gathered
-                .into_par_iter()
-                .zip(outs)
-                .zip(group)
-                .for_each(|((mut g, out), (_, acc))| {
+            gathered.into_par_iter().zip(outs).zip(group).for_each(
+                |((mut g, out), (range, acc))| {
                     let mut out = out.iter().map(|o| (!o.is_zero()).then(|| P::raw_xy(o)));
-                    finish(&mut g, &mut out, acc)
-                });
+                    finish(&mut g, &mut out, acc);
+                    slots.done(range);
+                },
+            );
         }
     }
     if let Some((_, e)) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {

@@ -485,6 +485,7 @@ fn prepare_phase2<C: CliCeremony>(ptau: &Path, out: &Path, backend: CeremonyKind
     let fft = C::group_fft(backend)?;
     let options = prepare::PrepareOptions {
         spill: Spill::from_env(),
+        ..Default::default()
     };
     prepare::prepare_phase2::<C>(ptau, out, fft.as_ref(), &options)
         .with_context(|| format!("preparing {}", ptau.display()))

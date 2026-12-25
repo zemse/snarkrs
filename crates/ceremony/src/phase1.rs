@@ -42,6 +42,7 @@ use snarkrs_formats::binfile;
 use snarkrs_formats::FormatError;
 use snarkrs_msm::KeyScale;
 
+use crate::progress::{point_work, work_of, ContributeOptions, ProgressSink};
 use crate::ptau::{self, Ptau, PtauContribution, PtauHeader};
 use crate::snarkjs_log::LogSink;
 use crate::spill::{self, Spill};
@@ -477,6 +478,11 @@ struct Kept<C: CeremonyCurve> {
     beta_g2: Affine<C::G2Config>,
 }
 
+/// The phase of a phase-1 contribution's key scale, its work the points of each group.
+pub(crate) const SCALING: &str = "scaling the powers of tau";
+/// The phase of the next challenge's hash over a new ptau, its work the bytes.
+pub(crate) const NEXT_CHALLENGE: &str = "hashing the next challenge";
+
 /// Transform the five sections into the new file, hashing the compressed form into the
 /// response as it goes, and return the points the contribution record keeps.
 ///
@@ -492,7 +498,10 @@ fn process_sections<C: CeremonyCurve>(
     plans: &[SectionPlan<C::ScalarField>; 5],
     response: &mut Transcript,
     scale: &dyn KeyScale<C>,
+    progress: &ProgressSink,
 ) -> Result<Kept<C>, CeremonyError> {
+    let work = plans.iter().map(|p| point_work(p.n_points, p.g2())).sum();
+    progress.phase(SCALING, Some(work));
     let jobs = Job::split(plans, C::SG1, C::SG2);
     let width = |job: &Job, g1: usize, g2: usize| job.n * if job.g2 { g2 } else { g1 };
     let mut lem = vec![
@@ -576,6 +585,7 @@ fn process_sections<C: CeremonyCurve>(
         // Errors in file order: the job behind, this one, the one ahead.
         written?;
         scaled?;
+        progress.advance(point_work(job.n, job.g2));
         ahead = read?;
         behind = Some((*job, batch));
         // `t = Fr.mul(t, Fr.exp(inc, n))`, so the next chunk starts where this one ended.
@@ -602,6 +612,7 @@ pub(crate) fn hash_section_u<C: CeremonyCurve, G: Group<C>>(
     offset: u64,
     n_points: usize,
     hasher: &mut Transcript,
+    progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     let chunk = challenge_chunk(G::SG).min(n_points.max(1));
     let mut lem = vec![0u8; chunk * G::SG];
@@ -619,6 +630,7 @@ pub(crate) fn hash_section_u<C: CeremonyCurve, G: Group<C>>(
                 Ok(())
             })?;
         hasher.update(&u[..n * G::SG]);
+        progress.advance((n * G::SG) as u64);
         done += n;
     }
     Ok(())
@@ -632,9 +644,10 @@ fn apply_contribution<C: CeremonyCurve>(
     ptau_out: &Path,
     provenance: Provenance,
     scale: &dyn KeyScale<C>,
+    progress: &ProgressSink,
 ) -> Result<Phase1Report, CeremonyError> {
     crate::write::staged(ptau_out, |stage| {
-        apply_contribution_inner::<C>(ptau_in, stage, provenance, scale)
+        apply_contribution_inner::<C>(ptau_in, stage, provenance, scale, progress)
     })
 }
 
@@ -643,6 +656,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     ptau_out: &Path,
     provenance: Provenance,
     scale: &dyn KeyScale<C>,
+    progress: &ProgressSink,
 ) -> Result<Phase1Report, CeremonyError> {
     let secret = provenance.is_secret();
     let Provenance {
@@ -754,7 +768,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
         alpha_g1,
         beta_g1,
         beta_g2,
-    } = process_sections::<C>(&ptau, &mut w, &plans, &mut response, scale)?;
+    } = process_sections::<C>(&ptau, &mut w, &plans, &mut response, scale, progress)?;
 
     // Snapshot before the pubkey, which is the only reason `partialHash` is stored
     // (`powersoftau_contribute.js:86`).
@@ -769,11 +783,12 @@ fn apply_contribution_inner<C: CeremonyCurve>(
         // The writer flushes on every `end_section` seek, so the payloads of sections 1
         // to 6 are already on disk; this handle only ever reads behind the write cursor.
         let mut back = File::open(ptau_out)?;
-        hash_section_u::<C, G1>(&mut back, starts[0], plans[0].n_points, &mut next)?;
-        hash_section_u::<C, G2>(&mut back, starts[1], plans[1].n_points, &mut next)?;
-        hash_section_u::<C, G1>(&mut back, starts[2], plans[2].n_points, &mut next)?;
-        hash_section_u::<C, G1>(&mut back, starts[3], plans[3].n_points, &mut next)?;
-        hash_section_u::<C, G2>(&mut back, starts[4], plans[4].n_points, &mut next)?;
+        progress.phase(NEXT_CHALLENGE, Some(point_bytes::<C>(power)));
+        hash_section_u::<C, G1>(&mut back, starts[0], plans[0].n_points, &mut next, progress)?;
+        hash_section_u::<C, G2>(&mut back, starts[1], plans[1].n_points, &mut next, progress)?;
+        hash_section_u::<C, G1>(&mut back, starts[2], plans[2].n_points, &mut next, progress)?;
+        hash_section_u::<C, G1>(&mut back, starts[3], plans[3].n_points, &mut next, progress)?;
+        hash_section_u::<C, G2>(&mut back, starts[4], plans[4].n_points, &mut next, progress)?;
     }
     let next_challenge = next.finalize();
 
@@ -820,8 +835,27 @@ pub fn contribute<C: CeremonyCurve>(
     source: KeySource<'_>,
     key: &dyn KeyScale<C>,
 ) -> Result<Phase1Report, CeremonyError> {
+    contribute_with(ptau_in, ptau_out, name, source, key, &Default::default())
+}
+
+/// [`contribute`] under `options`.
+pub fn contribute_with<C: CeremonyCurve>(
+    ptau_in: &Path,
+    ptau_out: &Path,
+    name: Option<&str>,
+    source: KeySource<'_>,
+    key: &dyn KeyScale<C>,
+    options: &ContributeOptions,
+) -> Result<Phase1Report, CeremonyError> {
+    options.progress.open_source(&source);
     let provenance = source.open(name)?;
-    apply_contribution::<C>(ptau_in, ptau_out, provenance, key)
+    apply_contribution::<C>(ptau_in, ptau_out, provenance, key, &options.progress)
+}
+
+/// Bytes of sections 2 to 6 at `power`.
+pub(crate) fn point_bytes<C: CeremonyCurve>(power: u32) -> u64 {
+    let n = 1u64 << power;
+    (4 * n - 1) * C::SG1 as u64 + (n + 1) * C::SG2 as u64
 }
 
 /// A contribution with the RNG supplied and `params` written into the record as given,
@@ -835,7 +869,7 @@ pub fn contribute_with_params<C: CeremonyCurve>(
     key: &dyn KeyScale<C>,
 ) -> Result<Phase1Report, CeremonyError> {
     let provenance = Provenance::of(ContributionKind::Contribute, params, rng);
-    apply_contribution::<C>(ptau_in, ptau_out, provenance, key)
+    apply_contribution::<C>(ptau_in, ptau_out, provenance, key, &ProgressSink::none())
 }
 
 /// What `powersoftau verify` accepts past snarkjs' own checks, and how much RAM it may hold.
@@ -856,6 +890,8 @@ pub struct PtauVerifyOptions {
     pub spill: Spill,
     /// Where the beacons-only warning goes.
     pub log: LogSink,
+    /// Told how far the check is. None by default.
+    pub progress: ProgressSink,
 }
 
 impl Default for PtauVerifyOptions {
@@ -865,6 +901,7 @@ impl Default for PtauVerifyOptions {
             max_beacon_exp: BEACON_VERIFY_EXP_MAX,
             spill: Spill::from_env(),
             log: LogSink::default(),
+            progress: ProgressSink::default(),
         }
     }
 }
@@ -1079,6 +1116,7 @@ struct PowersCheck<P: ark_ec::short_weierstrass::SWCurveConfig> {
 /// The cross-chunk link is not decoration. `r1`/`r2` inside a chunk only relate that
 /// chunk's own points, so a fresh scalar ties the last point of one chunk to the first of
 /// the next; without it a file could restart the sequence at every chunk boundary.
+#[allow(clippy::too_many_arguments)]
 fn verify_powers<C: CeremonyCurve, G: Group<C>>(
     file: &Ptau<C>,
     id: u32,
@@ -1087,6 +1125,7 @@ fn verify_powers<C: CeremonyCurve, G: Group<C>>(
     rng: &mut CeremonyRng,
     hasher: &mut Transcript,
     msm: &C::Msm<'_>,
+    progress: &ProgressSink,
 ) -> Result<PowersCheck<G::Config>, CeremonyError> {
     let mut r1 = Projective::<G::Config>::zero();
     let mut r2 = Projective::<G::Config>::zero();
@@ -1133,6 +1172,7 @@ fn verify_powers<C: CeremonyCurve, G: Group<C>>(
                 singular.push(bases[sp - done]);
             }
         }
+        progress.advance(work_of::<C, G>(n));
         done += n;
     }
     Ok(PowersCheck { r1, r2, singular })
@@ -1168,7 +1208,9 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
     ntt: &C::Ntt,
     limit: Option<u64>,
     dir: &Path,
+    progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
+    let done = |n: usize| progress.advance(work_of::<C, G>(n));
     let top = if tau_section == ptau::S_TAU_G1 {
         power + 1
     } else {
@@ -1213,6 +1255,7 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
                     let m = s.len().min(raw_len - at);
                     if m > 0 {
                         raw += G::msm(msm, &file.points::<G>(tau_section, at, m)?, &s[..m])?;
+                        done(m);
                     }
                     drop(s);
                     spill::release_freed();
@@ -1253,6 +1296,7 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
                             return Err(outside::<C, G>(lagrange_section, n - 1 + runs.element(i)));
                         }
                         transformed += G::msm_in_subgroup(msm, &bases, s)?;
+                        done(s.len());
                         drop(bases);
                         spill::release_freed();
                         Ok(())
@@ -1262,7 +1306,15 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
             }
             _ => {
                 let scalars = draw(0, n);
-                let raw = chunked_msm::<C, G>(file, tau_section, 0, raw_len, &scalars, msm, false)?;
+                let raw = chunked_msm::<C, G>(
+                    file,
+                    tau_section,
+                    0..raw_len,
+                    &scalars,
+                    msm,
+                    false,
+                    &done,
+                )?;
 
                 // `Fr.fft` over the same random vector. snarkjs re-seeds the RNG to rebuild
                 // it rather than keeping it, which is why the zero at the top of the padded
@@ -1274,7 +1326,15 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
                 let section = lagrange_section;
                 (
                     raw,
-                    chunked_msm::<C, G>(file, section, n - 1, n, &scalars, msm, true)?,
+                    chunked_msm::<C, G>(
+                        file,
+                        section,
+                        n - 1..2 * n - 1,
+                        &scalars,
+                        msm,
+                        true,
+                        &done,
+                    )?,
                 )
             }
         };
@@ -1300,19 +1360,20 @@ const LAGRANGE_POINT_BYTES: u64 = 400;
 /// Pippenger over that many has its widest window already.
 const LAGRANGE_CHUNK: usize = 1 << 20;
 
-/// `sum_i P_i scalars[i]` over the `len` points of section `id` from element `offset`, a
-/// multiexp of [`LAGRANGE_CHUNK`] points at a time. Scalars past `len` are left out, which
-/// is the padded block's zero. `check` puts each chunk through [`check_points`] first,
+/// `sum_i P_i scalars[i]` over the points `range` of section `id`, a multiexp of
+/// [`LAGRANGE_CHUNK`] points at a time and `done` told of each. Scalars past the range's
+/// length are left out, which is the padded block's zero. `check` puts each chunk through [`check_points`] first,
 /// which a raw section [`verify_powers`] has already been through does not need.
 fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
     file: &Ptau<C>,
     id: u32,
-    offset: usize,
-    len: usize,
+    range: std::ops::Range<usize>,
     scalars: &[C::ScalarField],
     msm: &C::Msm<'_>,
     check: bool,
+    done: &dyn Fn(usize),
 ) -> Result<Projective<G::Config>, CeremonyError> {
+    let (offset, len) = (range.start, range.len());
     let mut sum = Projective::<G::Config>::zero();
     for start in (0..len).step_by(LAGRANGE_CHUNK) {
         let m = LAGRANGE_CHUNK.min(len - start);
@@ -1324,6 +1385,7 @@ fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
         } else {
             G::msm(msm, &bases, scalars)?
         };
+        done(m);
     }
     Ok(sum)
 }
@@ -1349,9 +1411,10 @@ pub fn verify<C: CeremonyCurve>(
     ptau: &Path,
     options: &PtauVerifyOptions,
 ) -> Result<PtauVerifyReport, CeremonyError> {
-    let spill = &options.spill;
+    let (spill, progress) = (&options.spill, &options.progress);
     let file = Ptau::<C>::open(ptau)?;
     let header = *file.header();
+    progress.phase("hashing the first challenge", None);
     let first_challenge = first_challenge_hash::<C>(header.ceremony_power);
     let contributions = file.contributions_from(&first_challenge)?;
     if contributions.is_empty() {
@@ -1403,13 +1466,17 @@ pub fn verify<C: CeremonyCurve>(
             })
             .collect();
 
-        let sections = verify_sections(&file, header, cur, &mut rng);
+        let sections = verify_sections(&file, header, cur, &mut rng, progress);
         // Its seed comes off the same RNG after the section scalars, as in snarkjs. A
         // section failure is reported ahead of it whatever it finds, so it is not run
         // behind one.
-        let lagrange = sections
-            .is_ok()
-            .then(|| verify_prepared(&file, header.power, &mut rng, spill, &spill.dir_for(ptau)));
+        let lagrange = sections.is_ok().then(|| {
+            let dir = spill.dir_for(ptau);
+            verify_prepared(&file, header.power, &mut rng, spill, &dir, progress)
+        });
+        if workers.iter().any(|w| !w.is_finished()) {
+            progress.phase("recomputing the beacons", None);
+        }
 
         let mut beacons: Vec<Option<_>> = (0..contributions.len()).map(|_| None).collect();
         for w in workers {
@@ -1464,8 +1531,11 @@ fn verify_sections<C: CeremonyCurve>(
     header: PtauHeader,
     cur: &PtauContribution<C>,
     rng: &mut CeremonyRng,
+    progress: &ProgressSink,
 ) -> Result<bool, CeremonyError> {
     let n = 1usize << header.power;
+    let work = point_work(4 * n - 1, false) + point_work(n, true);
+    progress.phase("checking the powers of tau", Some(work));
     let msm = C::cpu_msm();
     let msm = msm.as_ref();
     let same_ratio = same_ratio::<C>;
@@ -1484,6 +1554,7 @@ fn verify_sections<C: CeremonyCurve>(
         rng,
         &mut hasher,
         msm,
+        progress,
     )?;
     if !same_ratio(
         &tau1.r1.into_affine(),
@@ -1504,7 +1575,16 @@ fn verify_sections<C: CeremonyCurve>(
         ));
     }
 
-    let tau2 = verify_powers::<C, G2>(file, ptau::S_TAU_G2, n, &[0, 1], rng, &mut hasher, msm)?;
+    let tau2 = verify_powers::<C, G2>(
+        file,
+        ptau::S_TAU_G2,
+        n,
+        &[0, 1],
+        rng,
+        &mut hasher,
+        msm,
+        progress,
+    )?;
     if !same_ratio(
         &g1,
         &cur.tau_g1,
@@ -1528,7 +1608,7 @@ fn verify_sections<C: CeremonyCurve>(
         (ptau::S_ALPHA_TAU_G1, cur.alpha_g1, "alpha*tau*G1"),
         (ptau::S_BETA_TAU_G1, cur.beta_g1, "beta*tau*G1"),
     ] {
-        let r = verify_powers::<C, G1>(file, id, n, &[0], rng, &mut hasher, msm)?;
+        let r = verify_powers::<C, G1>(file, id, n, &[0], rng, &mut hasher, msm, progress)?;
         if !same_ratio(&r.r1.into_affine(), &r.r2.into_affine(), &g2, &cur.tau_g2) {
             return Err(failed(format!("{what} section: powers do not match")));
         }
@@ -1567,10 +1647,17 @@ fn verify_prepared<C: CeremonyCurve>(
     rng: &mut CeremonyRng,
     spill: &Spill,
     dir: &Path,
+    progress: &ProgressSink,
 ) -> Result<bool, CeremonyError> {
     let limit = spill.policy.limit();
     let prepared = file.is_prepared();
     if prepared {
+        // A multiexp over the powers and one over the block, each block of the four
+        // sections: tau in G1 goes a power further, padded by one point.
+        let section = |top: u32| 2 * ((2usize << top) - 1);
+        let work = point_work(section(power + 1) - 1 + 2 * section(power), false)
+            + point_work(section(power), true);
+        progress.phase("checking the Lagrange sections", Some(work));
         let msm = C::cpu_msm();
         let msm = msm.as_ref();
         let ntt = C::new_ntt();
@@ -1590,6 +1677,7 @@ fn verify_prepared<C: CeremonyCurve>(
             &ntt,
             limit,
             dir,
+            progress,
         )?;
         verify_lagrange::<C, G2>(
             file,
@@ -1601,6 +1689,7 @@ fn verify_prepared<C: CeremonyCurve>(
             &ntt,
             limit,
             dir,
+            progress,
         )?;
         verify_lagrange::<C, G1>(
             file,
@@ -1612,6 +1701,7 @@ fn verify_prepared<C: CeremonyCurve>(
             &ntt,
             limit,
             dir,
+            progress,
         )?;
         verify_lagrange::<C, G1>(
             file,
@@ -1623,6 +1713,7 @@ fn verify_prepared<C: CeremonyCurve>(
             &ntt,
             limit,
             dir,
+            progress,
         )?;
     }
     Ok(prepared)
@@ -1771,6 +1862,7 @@ mod tests {
                         &mut CeremonyRng::from_seed_words([7; 8]),
                         &mut Transcript::new(),
                         &msm,
+                        &ProgressSink::none(),
                     )
                     .map(|_| ())
                 } else {
@@ -1784,6 +1876,7 @@ mod tests {
                         &CpuNtt::new(),
                         None,
                         &dir,
+                        &ProgressSink::none(),
                     )
                 };
                 assert!(
@@ -1804,6 +1897,7 @@ mod tests {
                 &CpuNtt::new(),
                 limit,
                 &dir,
+                &ProgressSink::none(),
             )
             .unwrap();
         }

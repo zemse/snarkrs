@@ -56,7 +56,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ark_ff::{Field, PrimeField};
 use rayon::prelude::*;
+use snarkrs_msm::accel::ifft_ladders;
 
+use crate::progress::{Meter, ProgressSink};
 use crate::write::Region;
 use crate::CeremonyError;
 
@@ -165,16 +167,23 @@ impl Spill {
     }
 }
 
-/// `prepare phase2`'s line on stderr for section `from`'s block of `2^p` points, which
+/// `prepare phase2`'s line, through [`ProgressSink::note`], for section `from`'s block of `2^p` points, which
 /// needs `need` bytes in RAM and goes through a scratch file in `dir` under `budget`.
-pub(crate) fn announce(from: u32, p: usize, need: u64, budget: u64, dir: &Path) {
-    eprintln!(
+pub(crate) fn announce(
+    sink: &ProgressSink,
+    from: u32,
+    p: usize,
+    need: u64,
+    budget: u64,
+    dir: &Path,
+) {
+    sink.note(&format!(
         "prepare: section {from}'s block of 2^{p} points needs {} MiB in RAM against a limit \
          of {} MiB; transforming it through a scratch file in {}",
         need >> 20,
         budget >> 20,
         dir.display()
-    );
+    ));
 }
 
 /// Blocks [`release_freed`] allocates, and the bytes of each: on macOS 27 a freed block
@@ -230,14 +239,41 @@ pub(crate) trait SpillGroup: Sync {
     fn decode(&self, b: &[u8]) -> Result<Self::W, CeremonyError>;
     /// `ws` as records into `out`, `SG` bytes each, affine.
     fn encode(&self, ws: &[Self::W], out: &mut [u8]);
-    /// The inverse FFT of every block of `n` in `a`, `1/n` included.
-    fn ifft_each(&self, a: &mut [Self::W], n: usize) -> Result<(), CeremonyError>;
+    /// The inverse FFT of every block of `n` in `a`, `1/n` included, `done` told the ladders
+    /// as they are run.
+    fn ifft_each(
+        &self,
+        a: &mut [Self::W],
+        n: usize,
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), CeremonyError>;
     /// `ws[i] <- [base^(first + i)] ws[i]`.
     fn scale_powers(&self, ws: &mut [Self::W], base: Self::F, first: u64);
     /// The inverse of the primitive `n`-th root the in-RAM transform of `n` points uses,
     /// whose powers the shorter transforms' roots are: snarkjs' on both curves, which on
     /// BLS12-381 is not arkworks'.
     fn root_inv(&self, n: usize) -> Self::F;
+    /// Who is told of the work.
+    fn meter(&self) -> Meter<'_>;
+}
+
+/// The work of a block that goes through [`ifft`], told as the same transform's in RAM: the
+/// ladders of its columns, its rows and the twiddles between them are not the ones of the
+/// passes they stand for, so each counts for its share of those.
+struct Share<'a> {
+    meter: Meter<'a>,
+    /// Ladders of the block here, and in RAM.
+    here: u64,
+    whole: u64,
+    ran: AtomicU64,
+}
+
+impl Share<'_> {
+    fn add(&self, ladders: u64) {
+        let told = |ran: u64| (ran as u128 * self.whole as u128 / self.here as u128) as u64;
+        let ran = self.ran.fetch_add(ladders, Ordering::Relaxed);
+        self.meter.add(told(ran + ladders) - told(ran));
+    }
 }
 
 /// Where a transform reads its input.
@@ -435,6 +471,14 @@ pub(crate) fn ifft<S: SpillGroup>(
     let sg = S::SG;
     let z = Scratch::create(dir, (2 * n * sg) as u64)?;
     let w_inv = g.root_inv(n);
+    let share = Share {
+        meter: g.meter(),
+        // Every column but the first takes a twiddle a point.
+        here: n1 as u64 * ifft_ladders(n2) + n2 as u64 * ifft_ladders(n1) + (n - n2) as u64,
+        whole: ifft_ladders(n),
+        ran: AtomicU64::new(0),
+    };
+    let done = |ladders: u64| share.add(ladders);
 
     // Sweep 1: the columns, `b` at a time, out to `z` transposed. Column `j` of the slab
     // is `cols[j n2..(j + 1) n2]`.
@@ -462,11 +506,12 @@ pub(crate) fn ifft<S: SpillGroup>(
                     },
                 )?;
             }
-            g.ifft_each(&mut cols, n2)?;
+            g.ifft_each(&mut cols, n2, &done)?;
             cols.par_chunks_mut(n2).enumerate().for_each(|(j, col)| {
                 let k1 = (c0 + j) as u64;
                 if k1 != 0 {
                     g.scale_powers(col, w_inv.pow([k1]), 0);
+                    done(n2 as u64);
                 }
             });
             emit(g, &cols, n2, |j2, bytes| {
@@ -500,7 +545,7 @@ pub(crate) fn ifft<S: SpillGroup>(
                     Ok(())
                 })?;
         }
-        g.ifft_each(&mut rows, n1)?;
+        g.ifft_each(&mut rows, n1, &done)?;
         emit(g, &rows, n1, |j1, bytes| {
             out.write_at((at + (r0 + n2 * j1) as u64) * sg as u64, bytes)
         })?;

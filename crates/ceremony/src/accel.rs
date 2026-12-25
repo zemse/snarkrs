@@ -44,12 +44,28 @@ impl GroupFft for CpuGroupFft {
     }
 
     fn ifft_g1(&self, a: &mut [Xyzz<RawFq>]) -> Result<(), AccelError> {
-        crate::prepare::ifft(a);
-        Ok(())
+        self.ifft_g1_counted(a, &|_| ())
     }
 
     fn ifft_g2(&self, a: &mut [Xyzz<RawFq2>]) -> Result<(), AccelError> {
-        crate::prepare::ifft(a);
+        self.ifft_g2_counted(a, &|_| ())
+    }
+
+    fn ifft_g1_counted(
+        &self,
+        a: &mut [Xyzz<RawFq>],
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), AccelError> {
+        crate::prepare::ifft(a, done);
+        Ok(())
+    }
+
+    fn ifft_g2_counted(
+        &self,
+        a: &mut [Xyzz<RawFq2>],
+        done: &(dyn Fn(u64) + Sync),
+    ) -> Result<(), AccelError> {
+        crate::prepare::ifft(a, done);
         Ok(())
     }
 }

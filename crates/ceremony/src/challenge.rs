@@ -47,6 +47,7 @@ use snarkrs_field::Field;
 use snarkrs_msm::KeyScale;
 
 use crate::phase1::{self, Phase1Report, PTAU_NEW_SECTIONS};
+use crate::progress::{point_work, work_of, ContributeOptions, ProgressSink};
 use crate::ptau::{self, contribution_prefix_bytes, Ptau, PtauContribution, PtauHeader};
 use crate::transcript::{
     self, g1_from_uncompressed, g2_from_uncompressed, get_g2_sp, ptau_pubkey_bytes, CeremonyRng,
@@ -227,9 +228,20 @@ pub fn challenge_contribute<C: CeremonyCurve>(
     source: KeySource<'_>,
     scale: &dyn KeyScale<C>,
 ) -> Result<ChallengeResponse, CeremonyError> {
+    challenge_contribute_with(challenge, response, source, scale, &Default::default())
+}
+
+/// [`challenge_contribute`] under `options`.
+pub fn challenge_contribute_with<C: CeremonyCurve>(
+    challenge: &Path,
+    response: &Path,
+    source: KeySource<'_>,
+    scale: &dyn KeyScale<C>,
+    options: &ContributeOptions,
+) -> Result<ChallengeResponse, CeremonyError> {
     let rng = source.secret_rng("powersoftau challenge contribute")?;
     crate::write::staged(response, |stage| {
-        challenge_contribute_inner::<C>(challenge, stage, rng, scale)
+        challenge_contribute_inner::<C>(challenge, stage, rng, scale, &options.progress)
     })
 }
 
@@ -238,6 +250,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
     response: &Path,
     mut rng: CeremonyRng,
     scale: &dyn KeyScale<C>,
+    progress: &ProgressSink,
 ) -> Result<ChallengeResponse, CeremonyError> {
     let mut input = File::open(challenge)?;
     let size = input.metadata()?.len();
@@ -248,6 +261,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
 
     // The key is bound to the digest of the whole file, so it takes a pass of its own
     // before the first point can be transformed.
+    progress.phase("hashing the challenge", Some(size));
     let mut h = Blake2b512::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -256,6 +270,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
             break;
         }
         h.update(&buf[..got]);
+        progress.advance(got as u64);
     }
     let challenge_hash: Digest = h.finalize().into();
     input.seek(SeekFrom::Start(0))?;
@@ -275,13 +290,35 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
             key.alpha.prv_key.expose(),
             key.beta.prv_key.expose(),
         );
+        let work = point_work(4 * n - 1, false) + point_work(n + 1, true);
+        progress.phase(phase1::SCALING, Some(work));
         let io = (&mut input, &mut w, &mut rh);
         let one = &C::ScalarField::ONE;
-        apply_key_section::<C, G1>(io.0, io.1, io.2, n * 2 - 1, one, tau, "tauG1", scale)?;
-        apply_key_section::<C, G2>(io.0, io.1, io.2, n, one, tau, "tauG2", scale)?;
-        apply_key_section::<C, G1>(io.0, io.1, io.2, n, alpha, tau, "alphaTauG1", scale)?;
-        apply_key_section::<C, G1>(io.0, io.1, io.2, n, beta, tau, "betaTauG1", scale)?;
-        apply_key_section::<C, G2>(io.0, io.1, io.2, 1, beta, tau, "betaG2", scale)?;
+        apply_key_section::<C, G1>(
+            io.0,
+            io.1,
+            io.2,
+            n * 2 - 1,
+            one,
+            tau,
+            "tauG1",
+            scale,
+            progress,
+        )?;
+        apply_key_section::<C, G2>(io.0, io.1, io.2, n, one, tau, "tauG2", scale, progress)?;
+        apply_key_section::<C, G1>(
+            io.0,
+            io.1,
+            io.2,
+            n,
+            alpha,
+            tau,
+            "alphaTauG1",
+            scale,
+            progress,
+        )?;
+        apply_key_section::<C, G1>(io.0, io.1, io.2, n, beta, tau, "betaTauG1", scale, progress)?;
+        apply_key_section::<C, G2>(io.0, io.1, io.2, 1, beta, tau, "betaG2", scale, progress)?;
     }
 
     let pubkey = transcript::write_ptau_pubkey::<C>(&key.pubkeys(), false);
@@ -310,6 +347,7 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
     inc: &C::ScalarField,
     what: &str,
     scale: &dyn KeyScale<C>,
+    progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     let chunk = stream_chunk(G::SG).min(n_points.max(1));
     let mut u = vec![0u8; chunk * G::SG];
@@ -332,6 +370,7 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
             .for_each(|(p, dst)| G::encode_compressed(p, dst));
         w.write_all(out)?;
         h.update(&*out);
+        progress.advance(work_of::<C, G>(n));
         done += n;
         let _dit = snarkrs_msm::glv::secret::Dit::on();
         *t = C::secret_fr_mul(&t, &C::secret_fr_pow(inc, n as u64));
@@ -360,8 +399,22 @@ pub fn import_response<C: CeremonyCurve>(
     name: Option<&str>,
     import_points: bool,
 ) -> Result<Phase1Report, CeremonyError> {
+    let options = ContributeOptions::default();
+    import_response_with::<C>(ptau_in, response, ptau_out, name, import_points, &options)
+}
+
+/// [`import_response`] under `options`.
+pub fn import_response_with<C: CeremonyCurve>(
+    ptau_in: &Path,
+    response: &Path,
+    ptau_out: &Path,
+    name: Option<&str>,
+    import_points: bool,
+    options: &ContributeOptions,
+) -> Result<Phase1Report, CeremonyError> {
+    let progress = &options.progress;
     crate::write::staged(ptau_out, |stage| {
-        import_response_inner::<C>(ptau_in, response, stage, name, import_points)
+        import_response_inner::<C>(ptau_in, response, stage, name, import_points, progress)
     })
 }
 
@@ -371,6 +424,7 @@ fn import_response_inner<C: CeremonyCurve>(
     ptau_out: &Path,
     name: Option<&str>,
     import_points: bool,
+    progress: &ProgressSink,
 ) -> Result<Phase1Report, CeremonyError> {
     let old = Ptau::<C>::open(ptau_in)?;
     let power = old.power();
@@ -428,7 +482,10 @@ fn import_response_inner<C: CeremonyCurve>(
         w: &mut w,
         hasher: &mut hasher,
         import_points,
+        progress,
     };
+    let work = point_work(4 * n - 1, false) + point_work(n + 1, true);
+    progress.phase("importing the response", Some(work));
     let tau_g1 = io.section::<C, G1>(ptau::S_TAU_G1, n * 2 - 1, 1)?;
     let tau_g2 = io.section::<C, G2>(ptau::S_TAU_G2, n, 1)?;
     let alpha_g1 = io.section::<C, G1>(ptau::S_ALPHA_TAU_G1, n, 0)?;
@@ -447,13 +504,17 @@ fn import_response_inner<C: CeremonyCurve>(
         next.update(&response_hash);
         let mut at = ptau::PREAMBLE_BYTES + ptau::SECTION_FRAMING + PtauHeader::bytes::<C>() as u64;
         let mut back = File::open(ptau_out)?;
+        progress.phase(
+            phase1::NEXT_CHALLENGE,
+            Some(phase1::point_bytes::<C>(power)),
+        );
         let (sg1, sg2) = (C::SG1, C::SG2);
         for (sg, count) in [(sg1, n * 2 - 1), (sg2, n), (sg1, n), (sg1, n), (sg2, 1)] {
             at += ptau::SECTION_FRAMING;
             if sg == sg1 {
-                phase1::hash_section_u::<C, G1>(&mut back, at, count, &mut next)?;
+                phase1::hash_section_u::<C, G1>(&mut back, at, count, &mut next, progress)?;
             } else {
-                phase1::hash_section_u::<C, G2>(&mut back, at, count, &mut next)?;
+                phase1::hash_section_u::<C, G2>(&mut back, at, count, &mut next, progress)?;
             }
             at += (count * sg) as u64;
         }
@@ -556,6 +617,7 @@ struct ImportIo<'a> {
     w: &'a mut BinFileWriter,
     hasher: &'a mut Transcript,
     import_points: bool,
+    progress: &'a ProgressSink,
 }
 
 impl ImportIo<'_> {
@@ -606,6 +668,7 @@ impl ImportIo<'_> {
                 let at = (keep - done) * G::SCG;
                 kept = Some(G::decode_compressed(&buf[at..at + G::SCG])?);
             }
+            self.progress.advance(work_of::<C, G>(n));
             done += n;
         }
         if self.import_points {

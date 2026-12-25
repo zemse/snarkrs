@@ -40,7 +40,7 @@
 //! `.zkey` in hand, and [`solidity`] writes the on-chain verifier.
 //! [`r1cs_export`], [`wtns_check`] and [`ptau_export`] hold the commands that inspect or
 //! reshape a finished file, with [`sym`] for signal names and [`snarkjs_log`] for the
-//! logger lines they print.
+//! logger lines they print. [`progress`] is how a long command says how far it is.
 
 pub mod accel;
 pub mod ark;
@@ -51,6 +51,7 @@ pub mod contribute;
 pub mod curve;
 pub mod phase1;
 pub mod prepare;
+pub mod progress;
 pub mod ptau;
 pub mod ptau_export;
 pub mod r1cs;
@@ -75,6 +76,7 @@ use snarkrs_formats::FormatError;
 pub use accel::{CpuGroupFft, CpuKeyScale};
 pub use bls::BlsCeremony;
 pub use curve::{CeremonyCurve, Group, G1, G2};
+pub use progress::ContributeOptions;
 
 /// Bytes per uncompressed G1 point on disk, snarkjs' `sG1`, on BN254. Generic code reads
 /// [`CeremonyCurve::SG1`] and its siblings instead.
