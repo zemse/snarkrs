@@ -13,6 +13,9 @@ changelog_update = false
 # Library crates get no tag and no GitHub release; crates.io records what each version is.
 git_tag_enable = false
 git_release_enable = false
+# Patch bumps only. cargo-semver-checks would make an API break a minor bump (0.3 to 0.4);
+# a minor release is chosen by hand instead, by raising the versions in a commit on main.
+semver_check = false
 
 # The snarkrs binary keeps the v{version} tag. release-plz.yml builds the binaries and the npm
 # packages from it, and release.yml creates the GitHub release with them, so release-plz makes
