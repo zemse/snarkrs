@@ -155,6 +155,19 @@ snarkrs zkey export verificationkey circuit_final.zkey verification_key.json
 ```
 
 The ceremony commands take `--backend metal` on Apple GPUs.
+They print their progress on stderr; `SNARKRS_NO_PROGRESS=1` turns it off.
+
+### which backend is faster here
+
+```sh
+snarkrs speed                      # both curves
+snarkrs speed --curve bls12381     # one
+```
+
+`snarkrs speed` measures this machine's CPU against every GPU backend that opens: field and
+curve operations a second, the kernels behind each command, then a suggested `--backend` for
+phase 1, phase 2 and proving, with the size a GPU starts to win from. Run it on an idle machine;
+`--seconds 1` is slower and surer. It only prints, and changes no default.
 
 ## using it as a library
 
