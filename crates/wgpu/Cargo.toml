@@ -155,7 +155,7 @@ libc = "0.2"
 # that crate is deliberately not a runtime dependency: the production GPU path implements
 # `compute_h` directly and never goes through `CpuNtt`, because round-tripping every one
 # of the six transforms across the host boundary is the thing this backend exists to avoid.
-snarkrs-ntt.workspace = true
+snarkrs-ntt = { path = "../ntt" }
 num-bigint.workspace = true
 num-traits = "0.2"
 # snarkrs-groth16 (the stage 0 oracle and the artifact loader), snarkrs-formats, snarkrs-field,
@@ -165,7 +165,7 @@ num-traits = "0.2"
 # readers, the zkey-to-gnark conversion (whose group FFT is the ceremony's) and a seeded RNG
 # for the proofs. No cycle: none of the three depends on this crate. The two path-only ones
 # have no version, so `cargo publish` drops them, as snarkrs-metal does.
-snarkrs-gnark.workspace = true
+snarkrs-gnark = { path = "../gnark" }
 snarkrs-gnark-convert = { path = "../gnark-convert" }
 snarkrs-ceremony = { path = "../ceremony" }
 ark-std = { workspace = true, features = ["std"] }

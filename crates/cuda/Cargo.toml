@@ -17,7 +17,7 @@ include = ["src/**/*", "LICENSE-MIT", "LICENSE-APACHE"]
 # Dev-only, so the feature never reaches a shipping build of this crate.
 snarkrs-groth16 = { workspace = true, features = ["deterministic-blinders"] }
 # The CPU transforms the gnark tail's host model is checked against.
-snarkrs-ntt.workspace = true
+snarkrs-ntt = { path = "../ntt" }
 # A seeded RNG for the gnark GPU tests, and the OS one for the gnark prove example.
 ark-std = { workspace = true, features = ["std", "getrandom"] }
 # tests/gnark_bls12_381_gpu.rs: BLS circom zkeys converted to gnark keys, which reach sizes

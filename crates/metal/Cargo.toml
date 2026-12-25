@@ -63,7 +63,7 @@ snarkrs-groth16 = { workspace = true, features = ["deterministic-blinders"] }
 snarkrs-ceremony = { path = "../ceremony" }
 # gnark keys on the BLS12-381 prover (tests/bls12_381_gnark.rs): the dump and witness
 # readers, the zkey-to-gnark conversion and a seeded RNG for the proofs. Path only, as above.
-snarkrs-gnark.workspace = true
+snarkrs-gnark = { path = "../gnark" }
 snarkrs-gnark-convert = { path = "../gnark-convert" }
 ark-std = { workspace = true, features = ["std"] }
 

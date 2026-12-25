@@ -29,4 +29,4 @@ thiserror.workspace = true
 ark-std = { workspace = true, features = ["std", "getrandom"] }
 ark-ff.workspace = true
 # The examples' and tests' `.wtns` writer.
-snarkrs-witness.workspace = true
+snarkrs-witness = { path = "../witness" }
