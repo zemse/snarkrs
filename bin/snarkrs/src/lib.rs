@@ -19,6 +19,7 @@ pub mod fallback;
 pub mod fftbench;
 pub mod json;
 pub mod log;
+pub mod profile;
 mod progress;
 pub mod publish;
 pub mod speed;
@@ -67,6 +68,30 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
+    /// Every one, in the order `speed` measures them and an even pair is settled.
+    pub const ALL: [BackendKind; 4] = [
+        BackendKind::Cpu,
+        BackendKind::Metal,
+        BackendKind::Cuda,
+        BackendKind::Wgpu,
+    ];
+
+    /// Whether this binary has it for this system. CUDA compiles on macOS, where no driver
+    /// for it exists.
+    pub const fn built(self) -> bool {
+        match self {
+            BackendKind::Cpu => true,
+            BackendKind::Wgpu => cfg!(feature = "wgpu"),
+            BackendKind::Metal => cfg!(all(feature = "metal", target_os = "macos")),
+            BackendKind::Cuda => cfg!(all(feature = "cuda", not(target_os = "macos"))),
+        }
+    }
+
+    /// The backend [`as_str`](Self::as_str) names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == name)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             BackendKind::Cpu => "cpu",
@@ -78,7 +103,7 @@ impl BackendKind {
 }
 
 /// `--backend` of `groth16 prove`, `fullprove` and `bench`: one backend, or `auto`, which
-/// picks the CPU or CUDA per proof (`auto.rs`).
+/// picks one per proof ([`auto`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ProveBackend {
     Auto,
@@ -419,7 +444,7 @@ fn no_metal() -> anyhow::Error {
 }
 
 /// The primitive a ceremony command needs, which decides which backends can serve it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CeremonySeam {
     Msm,
     GroupFft,
@@ -558,12 +583,6 @@ pub enum CeremonyKind {
 }
 
 impl CeremonyKind {
-    /// The backend on BN254, where `auto` is the CPU: its ceremony runs where it ran
-    /// before `auto` existed.
-    pub fn bn254(self) -> BackendKind {
-        self.named().unwrap_or(BackendKind::Cpu)
-    }
-
     /// The backend named, or `None` for `auto`.
     pub fn named(self) -> Option<BackendKind> {
         match self {
@@ -576,103 +595,38 @@ impl CeremonyKind {
     }
 }
 
-/// BLS12-381's `auto`: Metal, which wins every seam it has (key scaling, the group FFT and
-/// setup's products), where it is built and opens; `None`, the CPU, otherwise. A named
-/// backend is always the one that runs.
-fn bls_metal_auto() -> Option<Box<BlsMetalEngine>> {
-    if !cfg!(all(feature = "metal", target_os = "macos")) {
-        log::debug("backend auto: cpu (no metal in this build)");
-        return None;
-    }
-    match bls_metal_ceremony() {
-        Ok(m) => {
-            log::debug("backend auto: metal (BLS12-381 ceremony)");
-            Some(m)
-        }
-        Err(e) => {
-            log::debug(format!("backend auto: cpu ({e:#})"));
-            None
-        }
-    }
-}
-
-/// BLS12-381's `auto` for the group FFT and the key scaling where Metal is not there: CUDA
-/// where it is built and opens. On a T4 (g4dn.xlarge) it is 11x the CPU's `ptau prepare
-/// phase2` at 2^16 (23 s against 253), 14x its `ptau convert` and 6x its `ptau beacon`
-/// (see [`bls_key_backend`]). The multiexp is not given to it: setup and
-/// zkey verify r1cs of js_2x2_d16 there took 5.65 and 6.03 s on CUDA against 5.45 and 5.74
-/// on the CPU, the device's context costing more than its share of the work.
-fn bls_cuda_auto() -> Option<Box<BlsCudaEngine>> {
-    if !cfg!(feature = "cuda") {
-        log::debug("backend auto: cpu (no cuda in this build)");
-        return None;
-    }
-    match bls_cuda_ceremony() {
-        Ok(c) => {
-            log::debug("backend auto: cuda (BLS12-381 group FFT and key scaling)");
-            Some(c)
-        }
-        Err(e) => {
-            log::debug(format!("backend auto: cpu ({e:#})"));
-            None
-        }
-    }
-}
-
 /// BLS12-381's multiexp behind `setup` and `zkey verify`'s recompute: its CPU engine,
-/// Metal's or CUDA's; `auto` takes Metal where it opens, the CPU otherwise (see
-/// `bls_cuda_auto`). Refused by name on another backend, as [`msm_backend`] refuses.
-pub fn bls_msm_backend(kind: CeremonyKind) -> Result<Box<dyn BlsMsmBackend>> {
-    match kind.named() {
-        None => Ok(match bls_metal_auto() {
-            Some(m) => m,
-            None => Box::new(BlsCeremony),
-        }),
-        Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
-        Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
-        Some(BackendKind::Cuda) => Ok(bls_cuda_ceremony()?),
-        Some(other) => Err(bls_ceremony_elsewhere(other, "its multiexp")),
+/// Metal's or CUDA's. Refused by name on another backend, as [`msm_backend`] refuses.
+pub fn bls_msm_backend(kind: BackendKind) -> Result<Box<dyn BlsMsmBackend>> {
+    match kind {
+        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
+        BackendKind::Metal => Ok(bls_metal_ceremony()?),
+        BackendKind::Cuda => Ok(bls_cuda_ceremony()?),
+        BackendKind::Wgpu => Err(bls_ceremony_elsewhere(kind, "its multiexp")),
     }
 }
 
 /// BLS12-381's group FFT behind `ptau prepare` and `ptau convert`: its CPU engine, Metal's
-/// or CUDA's; `auto` takes Metal, then CUDA, then the CPU.
-pub fn bls_fft_backend(kind: CeremonyKind) -> Result<Box<dyn BlsGroupFft>> {
-    match kind.named() {
-        None => Ok(match bls_metal_auto() {
-            Some(m) => m,
-            None => match bls_cuda_auto() {
-                Some(c) => c,
-                None => Box::new(BlsCeremony),
-            },
-        }),
-        Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
-        Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
-        Some(BackendKind::Cuda) => Ok(bls_cuda_ceremony()?),
-        Some(other) => Err(bls_ceremony_elsewhere(other, "its group FFT")),
+/// or CUDA's.
+pub fn bls_fft_backend(kind: BackendKind) -> Result<Box<dyn BlsGroupFft>> {
+    match kind {
+        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
+        BackendKind::Metal => Ok(bls_metal_ceremony()?),
+        BackendKind::Cuda => Ok(bls_cuda_ceremony()?),
+        BackendKind::Wgpu => Err(bls_ceremony_elsewhere(kind, "its group FFT")),
     }
 }
 
 /// BLS12-381's key scaling behind every contribute and beacon command: its CPU engine,
-/// Metal's or CUDA's; `auto` takes Metal, then CUDA, then the CPU. On a T4 (g4dn.xlarge)
-/// `ptau beacon` takes 3.4 s on CUDA against 20.8 on the CPU at power 16 and 0.56 against
-/// 1.38 at power 12; only a key as small as js_1x1_d8's pays more for the context than it
-/// saves (`zkey beacon` 0.54 s against 0.45).
+/// Metal's or CUDA's.
 pub fn bls_key_backend(
-    kind: CeremonyKind,
+    kind: BackendKind,
 ) -> Result<Box<dyn KeyScale<snarkrs_field::bls12_381::Bls12_381>>> {
-    match kind.named() {
-        None => Ok(match bls_metal_auto() {
-            Some(m) => m,
-            None => match bls_cuda_auto() {
-                Some(c) => c,
-                None => Box::new(BlsCeremony),
-            },
-        }),
-        Some(BackendKind::Cpu) => Ok(Box::new(BlsCeremony)),
-        Some(BackendKind::Metal) => Ok(bls_metal_ceremony()?),
-        Some(BackendKind::Cuda) => Ok(bls_cuda_ceremony()?),
-        Some(other) => Err(bls_ceremony_elsewhere(other, "its key scaling")),
+    match kind {
+        BackendKind::Cpu => Ok(Box::new(BlsCeremony)),
+        BackendKind::Metal => Ok(bls_metal_ceremony()?),
+        BackendKind::Cuda => Ok(bls_cuda_ceremony()?),
+        BackendKind::Wgpu => Err(bls_ceremony_elsewhere(kind, "its key scaling")),
     }
 }
 
@@ -811,12 +765,11 @@ impl HostInfo {
 #[cfg(test)]
 mod tests {
 
-    /// `auto` on a ceremony command is the CPU on BN254, and a named backend is itself.
+    /// `auto` on a ceremony command names no backend, and a named one is itself.
     #[test]
-    fn ceremony_auto_is_bn254s_cpu() {
-        assert_eq!(CeremonyKind::Auto.bn254(), BackendKind::Cpu);
+    fn only_a_ceremonys_auto_names_no_backend() {
         assert_eq!(CeremonyKind::Auto.named(), None);
-        assert_eq!(CeremonyKind::Metal.bn254(), BackendKind::Metal);
+        assert_eq!(CeremonyKind::Metal.named(), Some(BackendKind::Metal));
         assert_eq!(CeremonyKind::Cuda.named(), Some(BackendKind::Cuda));
     }
 

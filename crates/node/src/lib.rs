@@ -86,8 +86,15 @@ fn load_on<C: CliCurve>(
     backend: ProveBackend,
 ) -> anyhow::Result<(Box<dyn PreparedCircuit<C>>, BackendKind)> {
     let kind = backend.kind();
-    if let (Source::Path(path), Some(kind)) = (&source, kind) {
-        if let Some(one_pass) = snarkrs_cli::one_pass_of::<C>(Some(kind), false, false)? {
+    let threads = auto::pool_threads(None);
+    if let Source::Path(path) = &source {
+        let one_pass = match kind {
+            Some(kind) => {
+                snarkrs_cli::one_pass_of::<C>(Some(kind), false, false)?.map(|load| (kind, load))
+            }
+            None => auto::one_pass::<C>(path, false, auto::Residency::Resident, threads),
+        };
+        if let Some((kind, one_pass)) = one_pass {
             let circuit = one_pass
                 .load(path)
                 .with_context(|| format!("loading {}", path.display()))?;
@@ -106,13 +113,7 @@ fn load_on<C: CliCurve>(
     };
     let (kind, prover) = match explicit {
         Some(chosen) => chosen,
-        None => C::auto(
-            &pk,
-            &[],
-            false,
-            auto::Residency::Resident,
-            auto::pool_threads(None),
-        )?,
+        None => C::auto(&pk, &[], false, auto::Residency::Resident, threads)?,
     };
     Ok((prover.prepare(pk)?, kind))
 }

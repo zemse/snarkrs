@@ -21,7 +21,8 @@ use super::ops::{self, Op, SpeedCurve};
 use super::report::{self, Table};
 use super::suggest::{Device, Line, Pick, Prepare, Range};
 use super::synth::{self, Points, Scratch};
-use super::{ceremony, suggest, Args, Engine};
+use super::{suggest, Args, Engine};
+use crate::profile::{Entry, Estimate, Timed};
 use crate::{load_key, BackendKind, Key, OnePassLoad};
 
 /// Seconds `f` takes.
@@ -232,14 +233,13 @@ impl<C: SpeedCurve> Engines<C> {
                 .borrow_mut()
                 .push(format!("{} does not {what}: {why}", kind.as_str()));
         }
-        let cer = ceremony(kind);
         let engines = clock.part(Part::Open, || Engines {
             kind,
             prover: C::backend(kind, false).ok(),
             one_pass: C::one_pass(kind, false).ok().flatten(),
-            key: C::key_scale(cer).ok(),
-            fft: C::group_fft(cer).ok(),
-            msm: C::msm(cer).ok(),
+            key: C::key_scale(kind).ok(),
+            fft: C::group_fft(kind).ok(),
+            msm: C::msm(kind).ok(),
             open,
         });
         if let Some(msm) = &engines.msm {
@@ -291,7 +291,7 @@ pub type TimeAt = Box<dyn Fn(u32) -> f64>;
 /// A command, how long it takes on each backend that has it, and how that is known.
 pub struct Command {
     pub phase: &'static str,
-    pub name: &'static str,
+    pub timed: Timed,
     /// Whether it is a command line, which takes `--backend` and starts a process.
     pub flag: bool,
     /// The runs, power by power, without the start; empty for the one worked out from its
@@ -313,24 +313,29 @@ impl Command {
 
     /// How much faster the pick is than the best on the other side, `None` without one.
     pub fn speedup(&self, power: u32) -> Option<Range> {
-        let Pick::Faster(kinds, _) = self.pick(power) else {
-            return None;
-        };
-        let cpu = kinds.contains(&BackendKind::Cpu);
-        let fastest = |cpu: bool| {
-            let times = self.times(power).into_iter();
-            let times = times.filter(|t| (t.0 == BackendKind::Cpu) == cpu);
-            let (kind, t) = times.min_by(|a, b| a.1.total_cmp(&b.1))?;
-            let sure = self.sure.iter().find(|s| s.0 == kind)?;
-            Some((t, sure.1))
-        };
-        // A tenth for each doubling past what ran. The model was within a quarter of most
-        // real runs of prepare phase2.
-        let margin = match self.runs.last() {
-            Some((ran, _)) => 1.1f64.powi(power.saturating_sub(*ran) as i32),
-            None => 1.25,
-        };
-        Some(Range::of(fastest(!cpu)?, fastest(cpu)?, margin))
+        let sure = |kind| self.sure.iter().find(|s| s.0 == kind).map(|s| s.1);
+        let times = self.times(power).into_iter();
+        let times = times.map(|(kind, t)| Some((kind, t, sure(kind)?)));
+        let times: Vec<_> = times.collect::<Option<_>>()?;
+        suggest::speedup(&times, suggest::margin(self.ran(), power))
+    }
+
+    /// The largest power that ran.
+    fn ran(&self) -> Option<u32> {
+        self.runs.last().map(|r| r.0)
+    }
+
+    /// What `--backend auto` keeps of it, from a run of `budget` a measurement.
+    pub fn entry(&self, curve: CurveId, budget: f64) -> Entry {
+        let sure = |kind| self.sure.iter().find(|s| s.0 == kind).map_or(0.0, |s| s.1);
+        let times = self.at.iter();
+        let times = times.map(|(kind, at)| (*kind, Estimate::new(sure(*kind), self.ran(), at)));
+        Entry {
+            curve,
+            timed: self.timed,
+            budget,
+            times: times.collect(),
+        }
     }
 
     /// The fastest GPU at `power` and the size it wins from.
@@ -391,9 +396,13 @@ pub struct Session<'a, C: SpeedCurve> {
 
 impl<'a, C: SpeedCurve> Session<'a, C> {
     /// Measures `kinds`, the CPU the first of them, prints what `args` asks for and returns
-    /// the same as JSON.
+    /// the same as JSON, and what a profile keeps of it.
     /// [`STEPS`] of `progress` go by.
-    pub fn run(args: &'a Args, kinds: &[BackendKind], progress: &'a dyn Progress) -> Result<Value> {
+    pub fn run(
+        args: &'a Args,
+        kinds: &[BackendKind],
+        progress: &'a dyn Progress,
+    ) -> Result<(Value, Vec<Entry>)> {
         let (notes, clock) = (Notes::default(), Clock::default());
         let engines = kinds.iter();
         let engines = engines.filter_map(|&k| Engines::<C>::open(k, &notes, &clock));
@@ -431,7 +440,9 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
         if !args.json {
             report::print(&s.table, &open, &commands, &notes, args.power);
         }
-        Ok(report::json(&s.table, &open, &commands, &notes, args.power))
+        let report = report::json(&s.table, &open, &commands, &notes, args.power);
+        let entries = commands.iter().map(|c| c.entry(C::ID, args.seconds));
+        Ok((report, entries.collect()))
     }
 
     /// The step `what` is over.
@@ -699,9 +710,9 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
             contribute_ptau::<C>(C::cpu_key_scale(), &ptau(p), &out)
         })?;
         let ptaus = (ptau(powers.0), ptau(powers.1));
-        let name = "powersoftau contribute";
+        let timed = Timed::PtauContribute;
         let contribute_ptau =
-            self.command((one, name), contribute, (powers, &tried), |e, large| {
+            self.command((one, timed), contribute, (powers, &tried), |e, large| {
                 let (key, ptau) = (e.key.as_deref()?, side(large, &ptaus).clone());
                 let out = out.clone();
                 Some(Box::new(move || contribute_ptau::<C>(key, &ptau, &out)))
@@ -715,17 +726,12 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
         })?;
         let ptaus = (ptau(powers.0), ptau(powers.1));
         let r1css = (r1cs(powers.0), r1cs(powers.1));
-        let set_up = self.command(
-            (two, "groth16 setup"),
-            setup,
-            (powers, &tried),
-            |e, large| {
-                let msm = e.msm.as_deref()?;
-                let (r1cs, ptau) = (side(large, &r1css).clone(), side(large, &ptaus).clone());
-                let out = out.clone();
-                Some(Box::new(move || set_up::<C>(msm, &r1cs, &ptau, &out)))
-            },
-        );
+        let set_up = self.command((two, Timed::Setup), setup, (powers, &tried), |e, large| {
+            let msm = e.msm.as_deref()?;
+            let (r1cs, ptau) = (side(large, &r1css).clone(), side(large, &ptaus).clone());
+            let out = out.clone();
+            Some(Box::new(move || set_up::<C>(msm, &r1cs, &ptau, &out)))
+        });
 
         let zkey = |p| self.dir.file(&format!("{p}.zkey"));
         let (powers, tried) = self.fit(least, |p| {
@@ -737,16 +743,16 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
             contribute_zkey::<C>(C::cpu_key_scale(), &zkey(p), &out)
         })?;
         let zkeys = (zkey(powers.0), zkey(powers.1));
-        let name = "zkey contribute";
+        let timed = Timed::ZkeyContribute;
         let contribute_zkey =
-            self.command((two, name), contribute, (powers, &tried), |e, large| {
+            self.command((two, timed), contribute, (powers, &tried), |e, large| {
                 let (key, zkey) = (e.key.as_deref()?, side(large, &zkeys).clone());
                 let out = out.clone();
                 Some(Box::new(move || contribute_zkey::<C>(key, &zkey, &out)))
             });
         let (engine, powers) = (Some(Engine::Prove), circuits.powers);
         let cold = self.command(
-            (proving, "groth16 prove"),
+            (proving, Timed::Prove),
             engine,
             (powers, &circuits.tried),
             |e, large| {
@@ -756,8 +762,8 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
                 Some(Box::new(move || prove_cold(e, &zkey, &witness)))
             },
         );
-        let name = "a proof, the key loaded";
-        let warm = self.command((proving, name), None, (powers, &Vec::new()), |e, large| {
+        let timed = Timed::WarmProof;
+        let warm = self.command((proving, timed), None, (powers, &Vec::new()), |e, large| {
             let (_, circuit) = circuits.prepared.iter().find(|c| c.0 == e.kind)?;
             let circuit = side(large, circuit).clone();
             let witness = side(large, &circuits.witness).clone();
@@ -765,7 +771,7 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
         });
         let prepare = Command {
             phase: one,
-            name: "powersoftau prepare phase2",
+            timed: Timed::Prepare,
             flag: true,
             runs: Vec::new(),
             sure: self.prepare_sure(),
@@ -786,7 +792,7 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
     /// it. No `engine` is a proof in a process that keeps its key.
     fn command(
         &self,
-        (phase, name): (&'static str, &'static str),
+        (phase, timed): (&'static str, Timed),
         engine: Option<Engine>,
         (powers, tried): (Sizes<u32>, &Tried),
         run: impl for<'e> Fn(&'e Engines<C>, bool) -> Option<Runner<'e>>,
@@ -809,8 +815,13 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
                 ))
             })
         });
-        let best = race(lanes.flatten().collect(), name, &self.notes, &self.clock);
-        self.over(name);
+        let best = race(
+            lanes.flatten().collect(),
+            timed.name(),
+            &self.notes,
+            &self.clock,
+        );
+        self.over(timed.name());
         let side = |large| -> Times {
             let side = best.iter().filter(|((_, l), _)| *l == large);
             side.map(|&((kind, _), t)| (kind, t)).collect()
@@ -837,7 +848,7 @@ impl<'a, C: SpeedCurve> Session<'a, C> {
         });
         Command {
             phase,
-            name,
+            timed,
             flag: engine.is_some(),
             at: times.collect(),
             sure: sure.collect(),

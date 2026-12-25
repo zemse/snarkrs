@@ -95,8 +95,10 @@ enum Cmd {
     /// Compare this machine's CPU and GPU, and suggest a backend for each phase.
     ///
     /// Operations a second of the arithmetic and of the kernels the commands run, for each
-    /// curve, then where to run phase 1, phase 2 and proving. It only prints: no command's
-    /// `--backend` changes.
+    /// curve, then where to run phase 1, phase 2 and proving. The commands' times are kept
+    /// for `--backend auto`, which picks by them on this machine; no other `--backend`
+    /// changes. `--no-save` keeps nothing. Figures of an earlier run stay over rougher ones,
+    /// so a run on a busy machine does not undo one on an idle machine.
     ///
     /// Both curves and one GPU take a minute or two on a busy laptop and less on an idle
     /// one, a few seconds more the first time, when shaders compile. Most of it is

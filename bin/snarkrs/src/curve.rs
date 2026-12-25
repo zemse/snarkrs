@@ -6,7 +6,7 @@
 //! ([`CpuBackend<Bls12_381>`]) and on `snarkrs_wgpu::bls12_381` (`--backend wgpu`), with the `cuda` feature on its own
 //! CUDA backend (`snarkrs_cuda::bls12_381::BlsCudaBackend`, `--backend cuda`), and, on macOS
 //! with the `metal` feature, on its own Metal backend
-//! (`snarkrs_metal::bls12_381::BlsMetalBackend`), which `auto` picks from the crossover up. An explicit `--backend` it has no engine for is an
+//! (`snarkrs_metal::bls12_381::BlsMetalBackend`). An explicit `--backend` it has no engine for is an
 //! error rather than a quiet fall back to the CPU: a benchmark that silently measures
 //! another backend is worse than no number.
 
@@ -20,7 +20,7 @@ use snarkrs_formats::ProvingKey;
 use snarkrs_groth16::{cpu::CpuBackend, Backend, Groth16Curve};
 use snarkrs_witness::WitnessError;
 
-use crate::{auto, log, BackendKind, CeremonyKind, OnePassLoad};
+use crate::{auto, BackendKind, OnePassLoad};
 
 /// A curve the CLI proves on.
 pub trait CliCurve: Groth16Curve {
@@ -36,7 +36,13 @@ pub trait CliCurve: Groth16Curve {
         constant_work: bool,
         residency: auto::Residency,
         threads: usize,
-    ) -> Result<(BackendKind, Box<dyn Backend<Self>>)>;
+    ) -> Result<(BackendKind, Box<dyn Backend<Self>>)> {
+        let work = auto::Workload::of(pk, witness, constant_work);
+        auto::prover::<Self>(&work, residency, threads)
+    }
+
+    /// What `auto` picks for `work` with no profile of this machine to go by.
+    fn auto_rule(work: &auto::Workload, residency: auto::Residency, threads: usize) -> BackendKind;
 
     /// The witness circom's native binary computes for `input`.
     fn native_witness(bin: &Path, input: &Path) -> Result<Vec<Self::ScalarField>, WitnessError>;
@@ -60,18 +66,8 @@ impl CliCurve for Bn254 {
         }
     }
 
-    fn auto(
-        pk: &ProvingKey<Bn254>,
-        witness: &[snarkrs_field::Fr],
-        constant_work: bool,
-        residency: auto::Residency,
-        threads: usize,
-    ) -> Result<(BackendKind, Box<dyn Backend>)> {
-        auto::make(
-            &auto::Workload::of(pk, witness, constant_work),
-            residency,
-            threads,
-        )
+    fn auto_rule(work: &auto::Workload, residency: auto::Residency, threads: usize) -> BackendKind {
+        auto::bn_rule(work, residency, threads)
     }
 
     fn native_witness(bin: &Path, input: &Path) -> Result<Vec<snarkrs_field::Fr>, WitnessError> {
@@ -96,54 +92,19 @@ impl CliCurve for Bls12_381 {
         }
     }
 
-    /// The first of [`bls_auto_order`]'s backends that opens: Metal, then CUDA, each where
-    /// it is built and the proof is past its crossover, then the CPU, which is also all
-    /// `--constant-work` gets. The crossovers were measured one proof per process, and a
-    /// resident key only moves them further from the CPU, so `residency` is not weighed.
-    fn auto(
-        pk: &ProvingKey<Self>,
-        witness: &[Self::ScalarField],
-        constant_work: bool,
-        _residency: auto::Residency,
-        threads: usize,
-    ) -> Result<(BackendKind, Box<dyn Backend<Self>>)> {
-        let points = bls_cpu_points(pk.domain_size, witness);
+    /// The first of [`bls_auto_order`], else the CPU, which is also all `--constant-work`
+    /// gets. The crossovers were measured one proof per process, and a resident key only
+    /// moves them further from the CPU, so `residency` is not weighed.
+    fn auto_rule(work: &auto::Workload, _: auto::Residency, threads: usize) -> BackendKind {
         let order = bls_auto_order(
-            pk.domain_size,
-            points,
+            work.domain_size,
+            work.cpu_points(),
             threads,
-            constant_work,
-            cfg!(all(feature = "metal", target_os = "macos")),
-            cfg!(feature = "cuda"),
+            work.constant_work,
+            auto::sound(BackendKind::Metal),
+            BackendKind::Cuda.built(),
         );
-        for kind in order {
-            let made = match kind {
-                BackendKind::Metal => bls_metal_backend(constant_work),
-                BackendKind::Cuda => bls_cuda_backend(constant_work),
-                _ => break,
-            };
-            match made {
-                Ok(b) => {
-                    log::debug(format!(
-                        "backend auto: {} (BLS12-381, domain 2^{}, {points} cpu points over \
-                         {threads} threads)",
-                        kind.as_str(),
-                        pk.domain_size.trailing_zeros()
-                    ));
-                    return Ok((kind, b));
-                }
-                Err(e) => log::debug(format!("backend auto: not {} ({e})", kind.as_str())),
-            }
-        }
-        log::debug(format!(
-            "backend auto: cpu (BLS12-381, domain 2^{}, {points} cpu points over {threads} \
-             threads)",
-            pk.domain_size.trailing_zeros()
-        ));
-        Ok((
-            BackendKind::Cpu,
-            Self::backend(BackendKind::Cpu, constant_work)?,
-        ))
+        order.first().copied().unwrap_or(BackendKind::Cpu)
     }
 
     fn native_witness(bin: &Path, input: &Path) -> Result<Vec<Self::ScalarField>, WitnessError> {
@@ -151,59 +112,45 @@ impl CliCurve for Bls12_381 {
     }
 }
 
-/// A curve the ceremony commands run on: the engine behind each seam, as `--backend` picks
-/// it. `auto` is the CPU on BN254 and Metal, then CUDA, on BLS12-381 (see
-/// [`crate::bls_key_backend`]); a named backend is always the one that runs, or the error
-/// that says why it cannot.
+/// A curve the ceremony commands run on: the engine behind each seam on a backend, or the
+/// error that says why it has none. [`auto::step`] is what `--backend` goes through.
 pub trait CliCeremony: CeremonyCurve {
     /// The batch apply-key behind every contribute and beacon command.
-    fn key_scale(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::KeyScale<Self>>>;
+    fn key_scale(kind: BackendKind) -> Result<Box<dyn snarkrs_msm::KeyScale<Self>>>;
 
     /// The group inverse FFT behind `ptau prepare` and `ptau convert`.
-    fn group_fft(kind: CeremonyKind) -> Result<Box<Self::GroupFft<'static>>>;
+    fn group_fft(kind: BackendKind) -> Result<Box<Self::GroupFft<'static>>>;
 
     /// The multiexp behind `setup` and `zkey verify r1cs`'s recompute.
-    fn msm(kind: CeremonyKind) -> Result<Box<Self::Msm<'static>>>;
+    fn msm(kind: BackendKind) -> Result<Box<Self::Msm<'static>>>;
 }
 
 impl CliCeremony for Bn254 {
-    fn key_scale(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::KeyScale>> {
-        crate::key_backend(kind.bn254())
+    fn key_scale(kind: BackendKind) -> Result<Box<dyn snarkrs_msm::KeyScale>> {
+        crate::key_backend(kind)
     }
 
-    fn group_fft(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::GroupFft>> {
-        crate::fft_backend(kind.bn254())
+    fn group_fft(kind: BackendKind) -> Result<Box<dyn snarkrs_msm::GroupFft>> {
+        crate::fft_backend(kind)
     }
 
-    fn msm(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::MsmBackend>> {
-        crate::msm_backend(kind.bn254())
+    fn msm(kind: BackendKind) -> Result<Box<dyn snarkrs_msm::MsmBackend>> {
+        crate::msm_backend(kind)
     }
 }
 
 impl CliCeremony for Bls12_381 {
-    fn key_scale(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::KeyScale<Bls12_381>>> {
+    fn key_scale(kind: BackendKind) -> Result<Box<dyn snarkrs_msm::KeyScale<Bls12_381>>> {
         crate::bls_key_backend(kind)
     }
 
-    fn group_fft(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::bls12_381::BlsGroupFft>> {
+    fn group_fft(kind: BackendKind) -> Result<Box<dyn snarkrs_msm::bls12_381::BlsGroupFft>> {
         crate::bls_fft_backend(kind)
     }
 
-    fn msm(kind: CeremonyKind) -> Result<Box<dyn snarkrs_msm::bls12_381::BlsMsmBackend>> {
+    fn msm(kind: BackendKind) -> Result<Box<dyn snarkrs_msm::bls12_381::BlsMsmBackend>> {
         crate::bls_msm_backend(kind)
     }
-}
-
-/// The BLS12-381 CPU backend's work for one proof in scalar-point products: H's dense
-/// domain, and the witness entries other than 0 and 1, which its MSMs cannot skip. BN254's
-/// `auto::Workload::cpu_points` on this curve.
-pub fn bls_cpu_points(domain_size: usize, witness: &[snarkrs_field::bls12_381::Fr]) -> usize {
-    use snarkrs_field::{One, Zero};
-    domain_size
-        + witness
-            .iter()
-            .filter(|w| !w.is_zero() && !w.is_one())
-            .count()
 }
 
 /// What `--backend auto` tries on BLS12-381, in order, before the CPU: Metal from
@@ -232,7 +179,7 @@ pub fn bls_auto_order(
     order
 }
 
-/// CPU points per thread ([`bls_cpu_points`] over the pool) above which `auto` gives a
+/// CPU points per thread ([`auto::Workload::cpu_points`] over the pool) above which `auto` gives a
 /// BLS12-381 proof to CUDA. Measured one proof per process on a g4dn.xlarge (T4, 4 vCPUs, 5
 /// interleaved rounds, medians): CUDA's floor is about 0.33 s (context, unit from the cache,
 /// key upload), which the CPU passes between js_1x1_d8 (1,832 points a thread: 0.21 s

@@ -355,7 +355,20 @@ fn cold_inprocess<C: CliCurve>(v: &Variant, constraints: i64, args: &Args) -> Re
         // A backend that loads the key in one pass (Metal on BN254) does, as `groth16
         // prove` does, so this row prices the same load the command pays.
         // Never the CPU fallback `prove` has: this row prices the backend it names.
-        let one_pass = one_pass_of::<C>(args.backend.kind(), args.constant_work, false)?;
+        let one_pass = match args.backend {
+            ProveBackend::Auto => {
+                let threads = auto::pool_threads(args.threads);
+                let cw = args.constant_work;
+                let chosen = auto::one_pass::<C>(&v.zkey(), cw, Residency::OneShot, threads);
+                chosen.map(|(kind, load)| {
+                    if rep == 1 {
+                        println!("  auto chose {}", kind.as_str());
+                    }
+                    load
+                })
+            }
+            _ => one_pass_of::<C>(args.backend.kind(), args.constant_work, false)?,
+        };
         let context = || format!("{}: loading circuit.zkey", v.name);
         let key = load_key(
             &v.zkey(),

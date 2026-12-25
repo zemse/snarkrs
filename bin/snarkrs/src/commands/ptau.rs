@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::auto::{self, Step};
 use crate::curve::CliCeremony;
 use crate::{cli, log, progress, publish, CeremonyKind};
 use anyhow::{Context, Result};
@@ -77,7 +78,7 @@ pub(crate) enum PtauCmd {
         ptau: PathBuf,
         /// Where the converted ptau goes.
         out: PathBuf,
-        /// cpu, metal or cuda, as `prepare phase2`.
+        /// cpu, metal, cuda or auto, as `prepare phase2`.
         #[arg(long, value_enum, default_value_t = CeremonyKind::Cpu)]
         backend: CeremonyKind,
     },
@@ -196,7 +197,8 @@ pub(crate) enum PrepareCmd {
         ptau: PathBuf,
         /// Where the prepared ptau goes.
         out: PathBuf,
-        /// cpu, metal or cuda, or auto (on BLS12-381 Metal where it opens, then CUDA). All
+        /// cpu, metal or cuda, or auto: the one `snarkrs speed` measured as the faster on
+        /// this machine at this power, else by fixed rules (-v says which and why). All
         /// must write byte-identical output; that equivalence is what carries the snarkjs one.
         #[arg(long, value_enum, default_value_t = CeremonyKind::Cpu)]
         backend: CeremonyKind,
@@ -451,7 +453,8 @@ fn ptau_contribute<C: CliCeremony>(
     entropy: Entropy,
     backend: ContributeBackend,
 ) -> Result<()> {
-    let key = C::key_scale(backend.backend)?;
+    let power = || auto::ptau_power::<C>(ptau);
+    let key = auto::step::<C, _>(backend.backend, Step::PtauContribute, power, C::key_scale)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
     let source = KeySource::Entropy(&entropy);
     let report = watch_contribution(|options| {
@@ -470,7 +473,8 @@ fn ptau_beacon<C: CliCeremony>(
     (hash, exp): (&[u8], u8),
     backend: CeremonyBackend,
 ) -> Result<()> {
-    let key = C::key_scale(backend.backend)?;
+    let power = || auto::ptau_power::<C>(ptau);
+    let key = auto::step::<C, _>(backend.backend, Step::PtauBeacon, power, C::key_scale)?;
     let source = KeySource::Beacon { hash, exp };
     let report = watch_contribution(|options| {
         phase1::contribute_with::<C>(ptau, out, name, source, key.as_ref(), options)
@@ -482,7 +486,8 @@ fn ptau_beacon<C: CliCeremony>(
 
 /// `powersoftau prepare phase2` on `C`.
 fn prepare_phase2<C: CliCeremony>(ptau: &Path, out: &Path, backend: CeremonyKind) -> Result<()> {
-    let fft = C::group_fft(backend)?;
+    let power = || auto::ptau_power::<C>(ptau);
+    let fft = auto::step::<C, _>(backend, Step::Prepare, power, C::group_fft)?;
     progress::watch(|progress| {
         let options = prepare::PrepareOptions {
             spill: Spill::from_env(),
@@ -495,7 +500,8 @@ fn prepare_phase2<C: CliCeremony>(ptau: &Path, out: &Path, backend: CeremonyKind
 
 /// `powersoftau convert` on `C`.
 fn ptau_convert<C: CliCeremony>(ptau: &Path, out: &Path, backend: CeremonyKind) -> Result<()> {
-    let fft = C::group_fft(backend)?;
+    let power = || auto::ptau_power::<C>(ptau);
+    let fft = auto::step::<C, _>(backend, Step::Convert, power, C::group_fft)?;
     let convert = || -> Result<()> {
         let src = ptau_file::Ptau::<C>::open(ptau)
             .with_context(|| format!("opening {}", ptau.display()))?;
@@ -516,7 +522,8 @@ fn challenge_contribute<C: CliCeremony>(
     entropy: Entropy,
     backend: ContributeBackend,
 ) -> Result<challenge::ChallengeResponse> {
-    let key = C::key_scale(backend.backend)?;
+    let power = || auto::challenge_power::<C>(Path::new(challenge));
+    let key = auto::step::<C, _>(backend.backend, Step::PtauContribute, power, C::key_scale)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
     let source = KeySource::Entropy(&entropy);
     watch_contribution(|options| {

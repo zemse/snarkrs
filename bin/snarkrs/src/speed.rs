@@ -25,7 +25,7 @@ mod clock;
 mod measure;
 mod ops;
 mod report;
-mod suggest;
+pub(crate) mod suggest;
 mod synth;
 
 use std::time::Instant;
@@ -34,7 +34,7 @@ use anyhow::Result;
 use serde_json::json;
 use snarkrs_field::{bls12_381::Bls12_381, Bn254, CurveId};
 
-use crate::{cli, log, progress, BackendKind, CeremonyKind};
+use crate::{cli, log, profile, progress, BackendKind};
 use measure::{Session, Took};
 use ops::SpeedCurve;
 
@@ -62,6 +62,10 @@ pub struct Args {
     /// Print one JSON object instead of the tables.
     #[arg(long)]
     pub json: bool,
+    /// Do not keep the result for `--backend auto`, which chooses by it on this machine:
+    /// ~/.cache/snarkrs-speed/profile.json, or SNARKRS_SPEED_PROFILE=FILE (0 for none).
+    #[arg(long)]
+    pub no_save: bool,
     /// Open one engine of the first `--backend` on `--curve` and exit: what the parent
     /// `speed` times to know what a command pays before it starts.
     #[arg(long, value_enum, hide = true)]
@@ -96,15 +100,14 @@ impl Engine {
 
     /// Opens it and drops it.
     fn open<C: SpeedCurve>(self, kind: BackendKind) -> Result<()> {
-        let cer = ceremony(kind);
         match self {
             Engine::Prove => match C::one_pass(kind, false)? {
                 Some(_) => {}
                 None => drop(C::backend(kind, false)?),
             },
-            Engine::Contribute => drop(C::key_scale(cer)?),
-            Engine::Prepare => drop(C::group_fft(cer)?),
-            Engine::Setup => C::ready(C::msm(cer)?.as_ref()),
+            Engine::Contribute => drop(C::key_scale(kind)?),
+            Engine::Prepare => drop(C::group_fft(kind)?),
+            Engine::Setup => C::ready(C::msm(kind)?.as_ref()),
         }
         Ok(())
     }
@@ -163,17 +166,12 @@ fn seconds(text: &str) -> Result<f64, String> {
 /// The CPU, which everything is held against, then what `--backend` names or, without it,
 /// what this binary was built with.
 fn wanted(named: &[BackendKind]) -> Vec<BackendKind> {
-    use BackendKind::{Cpu, Cuda, Metal, Wgpu};
-    let built = [
-        (Metal, cfg!(all(feature = "metal", target_os = "macos"))),
-        (Cuda, cfg!(feature = "cuda")),
-        (Wgpu, cfg!(feature = "wgpu")),
-    ];
-    let gpus = built.into_iter().filter(|&(kind, built)| match named {
-        [] => built,
-        _ => named.contains(&kind),
-    });
-    std::iter::once(Cpu).chain(gpus.map(|(k, _)| k)).collect()
+    let wanted = |kind: &BackendKind| match named {
+        _ if *kind == BackendKind::Cpu => true,
+        [] => kind.built(),
+        _ => named.contains(kind),
+    };
+    BackendKind::ALL.into_iter().filter(wanted).collect()
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -202,7 +200,7 @@ pub fn run(args: Args) -> Result<()> {
         Curves::All => CurveId::ALL.to_vec(),
         Curves::One(id) => vec![id],
     };
-    let reports = progress::report(|progress| {
+    let (reports, entries): (Vec<_>, Vec<_>) = progress::report(|progress| {
         let curve = |id: &CurveId| {
             progress.phase(&format!("measuring {id}"), Some(measure::STEPS));
             match id {
@@ -211,7 +209,9 @@ pub fn run(args: Args) -> Result<()> {
             }
         };
         ids.iter().map(curve).collect::<Result<Vec<_>>>()
-    })?;
+    })?
+    .into_iter()
+    .unzip();
     if args.json {
         let report = json!({
             "threads": threads,
@@ -221,6 +221,9 @@ pub fn run(args: Args) -> Result<()> {
             "curves": reports,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
+    }
+    if !args.no_save {
+        profile::save(entries.concat());
     }
     Ok(())
 }
@@ -236,15 +239,6 @@ fn load_average() -> Option<f64> {
         }
     }
     None
-}
-
-fn ceremony(kind: BackendKind) -> CeremonyKind {
-    match kind {
-        BackendKind::Cpu => CeremonyKind::Cpu,
-        BackendKind::Wgpu => CeremonyKind::Wgpu,
-        BackendKind::Metal => CeremonyKind::Metal,
-        BackendKind::Cuda => CeremonyKind::Cuda,
-    }
 }
 
 #[cfg(test)]
@@ -323,7 +317,8 @@ mod tests {
         let args = parse("--curve bn128 --backend cpu --seconds 0.001 --power 10 --json");
         let args = args.unwrap();
         let steps = Steps::default();
-        let report = Session::<Bn254>::run(&args, &[BackendKind::Cpu], &steps).unwrap();
+        let (report, entries) = Session::<Bn254>::run(&args, &[BackendKind::Cpu], &steps).unwrap();
+        assert_eq!(entries.len(), 6);
         assert_eq!(steps.0.into_inner(), measure::STEPS);
         assert_eq!(report["curve"], "bn128");
         let rates = report["rates"].as_array().unwrap();

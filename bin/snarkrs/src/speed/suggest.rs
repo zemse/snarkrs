@@ -180,6 +180,32 @@ impl Range {
     }
 }
 
+/// How far a time carried to `power` may be off, from the largest power that `ran`, `None`
+/// for one worked out from its kernel: a tenth for each doubling past what ran. The model
+/// was within a quarter of most real runs of prepare phase2.
+pub fn margin(ran: Option<u32>, power: u32) -> f64 {
+    match ran {
+        Some(ran) => 1.1f64.powi(power.saturating_sub(ran) as i32),
+        None => 1.25,
+    }
+}
+
+/// How much faster [`Pick::of`]'s side is than the best on the other, `None` without one.
+/// The third of `times` is how sure each is, as [`Range::of`] takes it.
+pub fn speedup(times: &[(BackendKind, f64, f64)], margin: f64) -> Option<Range> {
+    let seconds: Vec<_> = times.iter().map(|t| (t.0, t.1)).collect();
+    let Pick::Faster(kinds, _) = Pick::of(&seconds) else {
+        return None;
+    };
+    let cpu = kinds.contains(&BackendKind::Cpu);
+    let fastest = |cpu: bool| {
+        let times = times.iter().filter(|t| (t.0 == BackendKind::Cpu) == cpu);
+        let fastest = times.min_by(|a, b| a.1.total_cmp(&b.1))?;
+        Some((fastest.1, fastest.2))
+    };
+    Some(Range::of(fastest(!cpu)?, fastest(cpu)?, margin))
+}
+
 /// Where to run something, from each backend's seconds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {

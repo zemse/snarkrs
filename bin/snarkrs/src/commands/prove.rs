@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::curve::CliCurve;
-use crate::{log, publish, BackendKind, Key, ProveBackend};
+use crate::{auto, log, publish, BackendKind, Key, ProveBackend};
 use anyhow::{Context, Result};
 use snarkrs_formats::{wtns::Witness, VerifyingKey};
 use snarkrs_groth16::{
@@ -81,9 +81,18 @@ pub(crate) fn run_prove<C: CliCurve>(
     // Before the key is read: a backend this binary cannot run, or one that cannot keep
     // --constant-work's promise, is refused without the load.
     let backend_of = |kind| C::backend(kind, constant_work);
-    // A backend that loads the key in one pass (Metal on BN254) is the explicit one.
-    let one_pass = crate::one_pass_of::<C>(backend.kind(), constant_work, subgroup_check)?;
-    // `auto` needs the key and the witness to choose, so it is built below, at prepare.
+    let pool = auto::pool_threads(threads);
+    // A backend that loads the key in one pass (Metal on BN254) is the explicit one, or
+    // `auto`'s where the key's size alone settles it.
+    let one_pass = match backend {
+        ProveBackend::Auto if !subgroup_check => {
+            auto::one_pass::<C>(zkey, constant_work, auto::Residency::OneShot, pool)
+                .map(|(_, load)| load)
+        }
+        _ => crate::one_pass_of::<C>(backend.kind(), constant_work, subgroup_check)?,
+    };
+    // Any other `auto` needs the key and the witness to choose, so it is built below, at
+    // prepare.
     let explicit = match one_pass {
         Some(_) => None,
         None => backend.kind().map(backend_of).transpose()?,
@@ -184,16 +193,7 @@ pub(crate) fn run_prove<C: CliCurve>(
         Key::Loaded(pk) => {
             let prover = match explicit {
                 Some(prover) => prover,
-                None => {
-                    C::auto(
-                        &pk,
-                        w,
-                        constant_work,
-                        crate::auto::Residency::OneShot,
-                        crate::auto::pool_threads(threads),
-                    )?
-                    .1
-                }
+                None => C::auto(&pk, w, constant_work, auto::Residency::OneShot, pool)?.1,
             };
             match prover.prepare(*pk) {
                 Err(e @ ProveError::DeviceMemory { .. }) if fallback => {
@@ -298,16 +298,16 @@ pub(crate) fn run_prove<C: CliCurve>(
         let total = elapsed.as_micros() as u64;
         let known =
             t.gather_us + t.ntt_us + t.pointwise_us + t.msm_us + t.assemble_us + t.verify_us;
-        let auto = match backend {
+        let chosen = match backend {
             ProveBackend::Auto => ", auto",
             _ => "",
         };
         match fell_back.get() {
             true => println!(
-                "backend        cpu (fallback from {}{auto})",
+                "backend        cpu (fallback from {}{chosen})",
                 circuit.backend_name()
             ),
-            false if auto.is_empty() => println!("backend        {}", circuit.backend_name()),
+            false if chosen.is_empty() => println!("backend        {}", circuit.backend_name()),
             false => println!("backend        {} (auto)", circuit.backend_name()),
         }
         println!("domain size    {}", circuit.domain_size());

@@ -52,11 +52,12 @@ pub(crate) struct Entropy {
 /// cpu or metal, and cuda for `groth16 setup`, `zkey verify r1cs` and `ptau prepare` (on
 /// BLS12-381 for every command). Every one must write byte-identical output; that
 /// equivalence is what carries the snarkjs one.
-/// `auto` is Metal on BLS12-381 where it is built and opens, then CUDA for the group FFT and
-/// the key scaling, the CPU otherwise and on BN254.
+/// `auto` is [`crate::auto::step`]'s.
 #[derive(clap::Args)]
 pub(crate) struct CeremonyBackend {
-    /// Where the heavy primitive runs. Every backend writes the same bytes.
+    /// Where the heavy primitive runs. Every backend writes the same bytes. `auto` takes
+    /// the one `snarkrs speed` measured as the faster on this machine at this size, or goes
+    /// by fixed rules; -v says which and why.
     #[arg(long, value_enum, default_value_t = CeremonyKind::Cpu)]
     backend: CeremonyKind,
 }
@@ -67,7 +68,8 @@ pub(crate) struct CeremonyBackend {
 pub(crate) struct ContributeBackend {
     /// Where the secret key is applied, by a constant-time ladder: the CPU's, or with metal
     /// the device's own beside it (and with cuda, on BLS12-381). Every backend writes the
-    /// same bytes.
+    /// same bytes. `auto` takes the one of these `snarkrs speed` measured as the faster on
+    /// this machine at this size, or goes by fixed rules; -v says which and why.
     #[arg(long, value_enum, default_value_t = CeremonyKind::Cpu)]
     backend: CeremonyKind,
 }

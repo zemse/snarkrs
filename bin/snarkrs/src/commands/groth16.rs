@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::auto::{self, Step};
 use crate::curve::{CliCeremony, CliCurve};
 use crate::{json, log, progress, ProveBackend};
 use anyhow::{Context, Result};
@@ -18,10 +19,10 @@ use super::{curve_or_bn254, CeremonyBackend, Native};
 /// `groth16 prove`'s options of ours, which `fullprove` takes too.
 #[derive(clap::Args)]
 pub(crate) struct ProveOpts {
-    /// Where to prove. `auto` proves on the CPU when the circuit is too small to repay a
-    /// CUDA device and on CUDA otherwise (CUDA builds only; elsewhere it is the CPU). A
-    /// BLS12-381 key proves on every backend, and its `auto` takes Metal from a 2^15
-    /// domain where it is built, then CUDA past about 3,500 CPU points a thread.
+    /// Where to prove. `auto` takes the backend `snarkrs speed` measured as the faster on
+    /// this machine for a circuit of this size. Without that, or with --constant-work, it
+    /// goes by fixed rules: the CPU for a circuit too small to repay a GPU, else Metal or
+    /// CUDA, whichever this binary has. -v says which and why.
     #[arg(long, value_enum, default_value_t = ProveBackend::Cpu)]
     pub(crate) backend: ProveBackend,
     /// Print the per-stage split of the proving time.
@@ -246,7 +247,8 @@ fn groth16_setup<C: CliCeremony>(
     backend: CeremonyBackend,
     options: &setup::SetupOptions,
 ) -> Result<u8> {
-    let msm = C::msm(backend.backend)?;
+    let power = || auto::r1cs_power::<C>(r1cs);
+    let msm = auto::step::<C, _>(backend.backend, Step::Setup, power, C::msm)?;
     let report = match progress::watch(|progress| {
         let options = setup::SetupOptions {
             progress,

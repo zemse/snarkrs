@@ -109,7 +109,7 @@ pub fn print(table: &Table, open: &Open, commands: &[Command], notes: &[String],
         let open = of.iter().any(open);
         log::info(format!("{phase}: {}", verdict(&picks, open)));
         for (c, pick) in of.iter().zip(&picks) {
-            let line = format!("  {:27} {}", c.name, describe(c, pick, power));
+            let line = format!("  {:27} {}", c.timed.name(), describe(c, pick, power));
             log::info(line.trim_end());
         }
     }
@@ -184,7 +184,7 @@ pub fn json(
         let runs = runs.map(|(p, times)| json!({ "power": p, "seconds": seconds(times) }));
         json!({
             "phase": c.phase,
-            "command": c.name,
+            "command": c.timed.name(),
             "backends": names(&pick.kinds()),
             "speedup": speedup.map(|s| s.by),
             "speedup_range": speedup.map(|s| [s.low, s.high]),
@@ -281,7 +281,7 @@ mod tests {
     fn command(cpu: fn(u32) -> f64, metal: fn(u32) -> f64) -> Command {
         Command {
             phase: "phase 1",
-            name: "powersoftau contribute",
+            timed: crate::profile::Timed::PtauContribute,
             flag: true,
             runs: vec![(12, vec![]), (15, vec![])],
             sure: vec![(Cpu, 1.0), (Metal, 1.0)],

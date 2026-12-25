@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::auto::{self, Step};
 use crate::curve::CliCeremony;
 use crate::{cli, log, progress, publish};
 use anyhow::{Context, Result};
@@ -638,7 +639,8 @@ fn zkey_contribute<C: CliCeremony>(
     entropy: Entropy,
     backend: ContributeBackend,
 ) -> Result<()> {
-    let key = C::key_scale(backend.backend)?;
+    let power = || auto::zkey_power::<C>(zkey);
+    let key = auto::step::<C, _>(backend.backend, Step::ZkeyContribute, power, C::key_scale)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
     let source = KeySource::Entropy(&entropy);
     let report = watch_contribution(|options| {
@@ -657,7 +659,8 @@ fn zkey_beacon<C: CliCeremony>(
     (hash, exp): (&[u8], u8),
     backend: CeremonyBackend,
 ) -> Result<()> {
-    let key = C::key_scale(backend.backend)?;
+    let power = || auto::zkey_power::<C>(zkey);
+    let key = auto::step::<C, _>(backend.backend, Step::ZkeyBeacon, power, C::key_scale)?;
     let source = KeySource::Beacon { hash, exp };
     let report = watch_contribution(|options| {
         zkey_mpc::contribute_with::<C>(zkey, out, name, source, key.as_ref(), options)
@@ -707,7 +710,8 @@ fn zkey_verify<C: CliCeremony>(
             trust_ptau,
             ..
         } => {
-            let setup = C::msm(backend.backend)?;
+            let power = || auto::r1cs_power::<C>(r1cs);
+            let setup = auto::step::<C, _>(backend.backend, Step::Setup, power, C::msm)?;
             let from = zkey_mpc::ZkeyVerifyFrom::R1cs {
                 r1cs,
                 setup_msm: setup.as_ref(),
@@ -731,7 +735,8 @@ fn bellman_contribute<C: CliCeremony>(
     entropy: Entropy,
     backend: ContributeBackend,
 ) -> Result<snarkrs_ceremony::transcript::Digest> {
-    let key = C::key_scale(backend.backend)?;
+    let power = || auto::bellman_power::<C>(input);
+    let key = auto::step::<C, _>(backend.backend, Step::ZkeyContribute, power, C::key_scale)?;
     let entropy = entropy_or_prompt(entropy.entropy)?;
     bellman::bellman_contribute::<C>(input, output, KeySource::Entropy(&entropy), key.as_ref())
         .with_context(|| format!("contributing to {}", input.display()))
