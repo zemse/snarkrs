@@ -332,24 +332,7 @@ impl BinFile {
     /// The one section with this id. Duplicates are a format error for every section we
     /// read, so rejecting them here beats silently taking the first.
     pub fn unique_section(&self, id: u32) -> Result<&[u8], FormatError> {
-        let mut found = None;
-        for &Section {
-            id: sid,
-            start,
-            len,
-        } in &self.sections
-        {
-            if sid == id {
-                if found.is_some() {
-                    return Err(FormatError::Malformed {
-                        section: id,
-                        reason: "duplicated section".into(),
-                    });
-                }
-                found = Some(&self.data[start..start + len]);
-            }
-        }
-        found.ok_or(FormatError::MissingSection(id))
+        unique(&self.data, &self.sections, id)
     }
 
     /// [`BinFile::unique_section`] for a section that is read once and then dropped. On a
@@ -448,6 +431,40 @@ impl<'a> Cursor<'a> {
             ),
         }
     }
+}
+
+/// The section `id` of `data`, among `sections` of it.
+fn unique<'a>(data: &'a [u8], sections: &[Section], id: u32) -> Result<&'a [u8], FormatError> {
+    let mut found = None;
+    for &Section {
+        id: sid,
+        start,
+        len,
+    } in sections
+    {
+        if sid == id {
+            if found.is_some() {
+                return Err(FormatError::Malformed {
+                    section: id,
+                    reason: "duplicated section".into(),
+                });
+            }
+            found = Some(&data[start..start + len]);
+        }
+    }
+    found.ok_or(FormatError::MissingSection(id))
+}
+
+/// [`BinFile::unique_section`] of a file that is borrowed, indexed for this one section.
+pub(crate) fn section_of<'a>(
+    data: &'a [u8],
+    magic: &[u8; 4],
+    max_version: u32,
+    scan: Scan,
+    id: u32,
+) -> Result<&'a [u8], FormatError> {
+    let (sections, ..) = BinFile::chain(data, magic, max_version, scan)?;
+    unique(data, &sections, id)
 }
 
 fn u32_at(b: &[u8], off: usize) -> u32 {

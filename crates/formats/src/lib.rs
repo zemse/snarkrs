@@ -28,7 +28,6 @@ pub mod file_info;
 pub mod json;
 pub mod json_out;
 pub mod memory;
-#[cfg(not(target_family = "wasm"))]
 pub mod probe;
 #[cfg(not(target_family = "wasm"))]
 pub mod stage;
