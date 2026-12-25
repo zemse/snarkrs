@@ -8,6 +8,7 @@ cpu: Intel(R) Xeon(R) Platinum 8259CL CPU @ 2.50GHz
 accelerator: Tesla T4
 curve: BN254
 rapidsnark: v0.1.0 (9f2d959d)
+snarkjs: 0.8.1
 
 contention guard: foreign CPU baseline 1% of a core (median of samples: 0 2 0 1 0 1 1 1 1 0 1 0 1 0 2), ceiling 52% = max(3x median, highest + 50) capped at 200; stops on two checks in a row over it, 1s apart, measured as utime+stime deltas from /proc on this 8-core box
 

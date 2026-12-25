@@ -75,7 +75,7 @@
 <table>
 <thead>
 <tr><th rowspan="2">program</th><th rowspan="2">curve</th><th rowspan="2" align="right">constraints</th><th>GPU</th><th colspan="3">CPU</th></tr>
-<tr><th align="right">snarkrs cuda (ms)</th><th align="right">snarkrs cpu (ms)</th><th align="right">rapidsnark v0.1.0 (ms)</th><th align="right">snarkjs, cold (ms)</th></tr>
+<tr><th align="right">snarkrs cuda (ms)</th><th align="right">snarkrs cpu (ms)</th><th align="right">rapidsnark v0.1.0 (ms)</th><th align="right">snarkjs 0.8.1, cold (ms)</th></tr>
 </thead>
 <tbody>
 <tr><td rowspan="2"><code>railgun-01x01</code></td><td>BLS12-381</td><td align="right">20,135</td><td align="right">50.7</td><td align="right">182.2</td><td align="right">209.9</td><td align="right">3126.2</td></tr>
