@@ -1,6 +1,6 @@
 [package]
 name = "snarkrs-wgpu"
-version = "0.3.0"
+version = "0.3.1"
 edition.workspace = true
 license.workspace = true
 description = "WebGPU backend for the snarkrs Groth16 prover, native and in the browser"
