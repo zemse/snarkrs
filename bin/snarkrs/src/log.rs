@@ -133,7 +133,12 @@ fn write(level: Level, msg: &str) {
         let _ = writeln!(std::io::stdout().lock(), "{msg}");
         return;
     }
-    let _ = writeln!(std::io::stderr().lock(), "{}", line(level, msg, colour()));
+    let line = line(level, msg, colour());
+    // The macro, so the test harness captures it: `make test` fails on a warning printed.
+    #[cfg(test)]
+    eprintln!("{line}");
+    #[cfg(not(test))]
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
 pub fn debug(msg: impl Display) {
