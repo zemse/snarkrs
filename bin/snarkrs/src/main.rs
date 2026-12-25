@@ -65,8 +65,9 @@
 //! on, `groth16 setup --strict` refuses a circuit with custom gates, which snarkjs sets up
 //! and we warn on, and
 //! `zkey export verificationkey` and `solidityverifier` take `--allow-unblinded`: without
-//! it they refuse a key with no phase-2 contribution, which snarkjs exports. They warn on
-//! a key whose phase 2 records no contribution or beacons alone, and `--strict` refuses it.
+//! it they refuse a key with no phase-2 contribution, as snarkjs does from 0.8 and 0.7.6 does
+//! not. They warn on a key whose phase 2 records no contribution or beacons alone, and
+//! `--strict` refuses it.
 //!
 //! The curve is the files', as in snarkjs: the zkey's header for `groth16 prove` and
 //! `fullprove`, the vkey's `curve` for `groth16 verify`, the wasm's prime for `wtns

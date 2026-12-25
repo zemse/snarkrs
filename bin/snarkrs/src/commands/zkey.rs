@@ -195,9 +195,9 @@ impl ZkeyVerifyCmd {
 #[derive(clap::Args)]
 pub(crate) struct ExportStrict {
     /// Refuse a key whose phase 2 records no contribution, or beacons alone, which is
-    /// exported with a warning otherwise, as snarkjs exports it: nothing in it shows that
-    /// anyone kept delta secret. The record kind is covered by no hash, so this catches a
-    /// mistake, not someone who relabels a beacon.
+    /// exported with a warning otherwise: nothing in it shows that anyone kept delta
+    /// secret. The record kind is covered by no hash, so this catches a mistake, not
+    /// someone who relabels a beacon.
     #[arg(long)]
     strict: bool,
 }
@@ -267,7 +267,8 @@ pub(crate) enum ZkeyExportCmd {
         out: PathBuf,
         /// Export a key with no phase-2 contribution (gamma_2 equal to delta_2), which is
         /// refused otherwise because anyone can forge a proof its verifier accepts. snarkjs
-        /// exports it without asking. For development keys only.
+        /// 0.7.6 exports it without asking and 0.8 always refuses it. For development keys
+        /// only.
         #[arg(long)]
         allow_unblinded: bool,
         #[command(flatten)]
@@ -287,7 +288,8 @@ pub(crate) enum ZkeyExportCmd {
         out: PathBuf,
         /// Export a key with no phase-2 contribution (gamma_2 equal to delta_2), which is
         /// refused otherwise because anyone can forge a proof its verifier accepts. snarkjs
-        /// exports it without asking. For development keys only.
+        /// 0.7.6 exports it without asking and 0.8 always refuses it. For development keys
+        /// only.
         #[arg(long)]
         allow_unblinded: bool,
         #[command(flatten)]
