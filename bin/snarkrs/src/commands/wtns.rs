@@ -104,40 +104,6 @@ pub(crate) fn witness_failed(e: &WitnessError) -> u8 {
     1
 }
 
-/// The witness for `input`, in memory, from either kind of generator; a native one only
-/// with `--native`.
-pub(crate) fn generate_witness<C: CliCurve>(
-    generator: &Path,
-    native: &Native,
-    input: &Path,
-) -> Result<Vec<C::ScalarField>, WitnessError> {
-    // snarkjs reads the input before it opens the wasm, so a missing input is reported
-    // first.
-    let text = snarkrs_witness::read_file(input)?;
-    match detect(generator, native)? {
-        native::Kind::Wasm => wasm_witness(
-            &calculator(generator, native.timeout.limit())?,
-            &text,
-            false,
-        ),
-        native::Kind::Native => C::native_witness(generator, input),
-    }
-}
-
-/// The generator's kind, a native binary only with `--native` and never under
-/// `--witness-timeout`, which only the wasm calculator can keep.
-fn detect(generator: &Path, native: &Native) -> Result<native::Kind, WitnessError> {
-    let kind = native::detect(generator, native.native)?;
-    if kind == native::Kind::Native && native.timeout.witness_timeout.is_some() {
-        return Err(WitnessError::Unsupported(format!(
-            "--witness-timeout stops the wasm witness calculator, and {} is a native binary, \
-             which it cannot stop. Drop the flag to run it without a limit",
-            generator.display()
-        )));
-    }
-    Ok(kind)
-}
-
 #[cfg(feature = "witness-wasm")]
 fn calculator(
     wasm: &Path,
@@ -173,12 +139,7 @@ pub(crate) enum NoCalculator {}
 
 #[cfg(not(feature = "witness-wasm"))]
 fn calculator(wasm: &Path, _: Option<std::time::Duration>) -> Result<NoCalculator, WitnessError> {
-    Err(WitnessError::Unsupported(format!(
-        "{} is a wasm witness calculator, and this snarkrs was built without the \
-         `witness-wasm` feature. Pass the native binary circom --c builds, or rebuild with \
-         `cargo build --release --features witness-wasm`.",
-        wasm.display()
-    )))
+    Err(snarkrs_witness::without_wasm(wasm))
 }
 
 #[cfg(not(feature = "witness-wasm"))]
@@ -230,14 +191,15 @@ pub(crate) fn run(cmd: WtnsCmd) -> Result<u8> {
             witness,
             native,
         } => {
-            let done =
-                snarkrs_witness::read_file(&input).and_then(|text| match detect(&wasm, &native)? {
+            let done = snarkrs_witness::read_file(&input).and_then(|text| {
+                match native.options().detect(&wasm)? {
                     native::Kind::Wasm => {
                         let limit = native.timeout.limit();
                         wasm_witness_to_file(&wasm, limit, &text, false, &witness)
                     }
                     native::Kind::Native => native::calculate_to_file(&wasm, &input, &witness),
-                });
+                }
+            });
             if let Err(e) = done {
                 return Ok(witness_failed(&e));
             }

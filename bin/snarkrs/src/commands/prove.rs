@@ -14,7 +14,7 @@ use snarkrs_groth16::{
 use snarkrs_witness::WitnessError;
 
 use super::groth16::ProveOpts;
-use super::wtns::{generate_witness, witness_failed};
+use super::wtns::witness_failed;
 use super::Native;
 
 /// `groth16 fullprove`: `prove`, with the witness computed here instead of read from a file.
@@ -29,7 +29,10 @@ pub(crate) fn run_fullprove<C: CliCurve>(
     public: &Path,
     opts: &ProveOpts,
 ) -> Result<u8> {
-    let generate = || generate_witness::<C>(generator, native, input).map_err(anyhow::Error::from);
+    let generate = || {
+        snarkrs_witness::generate::<C>(generator, input, &native.options())
+            .map_err(anyhow::Error::from)
+    };
     match run_prove::<C>(
         zkey,
         WitnessFrom::Generate(Box::new(generate)),

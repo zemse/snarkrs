@@ -17,6 +17,7 @@ use snarkrs_ceremony::snarkjs_log::{self, SnarkjsLog};
 use snarkrs_ceremony::{contribute as zkey_mpc, phase1, spill::Spill, ContributeOptions};
 use snarkrs_field::CurveId;
 use snarkrs_formats::FormatError;
+use snarkrs_witness::GenerateOptions;
 
 /// `--name` and `--entropy` as snarkjs reads them: `-n=VALUE`, and a bare `-n` is the
 /// string "true", which is what `options.name` holds in that case.
@@ -84,6 +85,15 @@ pub(crate) struct Native {
     native: bool,
     #[command(flatten)]
     timeout: WitnessTimeout,
+}
+
+impl Native {
+    fn options(&self) -> GenerateOptions {
+        GenerateOptions {
+            allow_native: self.native,
+            time_limit: self.timeout.limit(),
+        }
+    }
 }
 
 /// `--witness-timeout`, for the commands that run circuit.wasm. Ours, not snarkjs'.

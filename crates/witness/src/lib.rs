@@ -6,6 +6,7 @@
 //!   ([`Input`]), the same error messages, `log()` printed the same way, and a `.wtns` that
 //!   is byte for byte the file `snarkjs wtns calculate` writes.
 //! - [`native`] runs a circom `--c` binary as a subprocess and reads back what it wrote.
+//! - [`generate`] takes a path to either and an input file.
 //!
 //! Either way the result is `w = (1, public..., private...)` as `Vec<Fr>`, which is what
 //! `snarkrs_groth16::prove::prove` takes. Handing it over in memory skips the `.wtns` file
@@ -15,6 +16,7 @@
 //! sandbox and is given the four host functions a circom 2 module imports and nothing else:
 //! no filesystem, no clock, no environment.
 
+mod generate;
 // Only the wasm calculator reads input JSON; a native binary reads its own.
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 mod input;
@@ -24,6 +26,7 @@ mod pow;
 #[cfg(feature = "wasm")]
 mod wasm;
 
+pub use generate::{generate, without_wasm, GenerateOptions};
 pub use input::{Input, Json};
 #[cfg(feature = "wasm")]
 pub use wasm::{Console, StdConsole, WitnessCalculator};
