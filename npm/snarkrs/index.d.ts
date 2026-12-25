@@ -3,7 +3,8 @@
 /** A file: its path, a `file:` URL, or its bytes. */
 export type FileSource = string | URL | Buffer | Uint8Array | ArrayBuffer
 
-/** `auto` is the CLI's `--backend auto`, decided from the key alone. */
+/** `auto` is the CLI's `--backend auto`, a `snarkrs speed` profile included, decided from the
+ * key alone. */
 export type Backend = 'auto' | 'cpu' | 'wgpu' | 'metal' | 'cuda'
 
 export interface LoadOptions {

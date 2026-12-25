@@ -167,7 +167,13 @@ snarkrs speed --curve bls12381     # one
 `snarkrs speed` measures this machine's CPU against every GPU backend that opens: field and
 curve operations a second, the kernels behind each command, then a suggested `--backend` for
 phase 1, phase 2 and proving, with the size a GPU starts to win from. Run it on an idle machine;
-`--seconds 1` is slower and surer. It only prints, and changes no default.
+`--seconds 1` is slower and surer.
+
+It keeps what it measured in `~/.cache/snarkrs-speed/profile.json`, and `--backend auto` then
+takes the backend that was faster on this machine at the command's own size. Without a profile,
+or where it cannot tell, `auto` goes by fixed rules. `-v` says which backend it took and why. The
+default stays `--backend cpu`. `snarkrs speed --no-save` keeps nothing;
+`SNARKRS_SPEED_PROFILE=FILE` moves the file and `SNARKRS_SPEED_PROFILE=0` ignores it.
 
 ## using it as a library
 

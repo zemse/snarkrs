@@ -155,6 +155,43 @@ pieces of 24,576 G1 or 6,144 G2 points from the back for the device, half of wha
 at most. `G16_METAL_KEY_WHOLE=1` sends a call whole to the device, and
 `G16_METAL_KEY_PROFILE` prints each call's split and time on stderr.
 
+## what `auto` picks
+
+`--backend auto` picks between the backends of the tables above for speed alone: they all
+write the same ceremony bytes and proofs that verify. An explicit `--backend` always wins, and
+nothing defaults to `auto` but the Node package's `Prover.load`. The code is
+[`auto.rs`](bin/snarkrs/src/auto.rs) and [`profile.rs`](bin/snarkrs/src/profile.rs).
+
+`snarkrs speed` leaves its fitted seconds a command, curve and backend, and how sure they are,
+in `~/.cache/snarkrs-speed/profile.json` (under `XDG_CACHE_HOME` where that is set;
+`SNARKRS_SPEED_PROFILE=FILE` moves it, `=0` neither reads nor writes one, `--no-save` writes
+none; off Unix there is none). `auto` uses it when the snarkrs version, the backends compiled
+in, the architecture, the CPU model, the GPUs and the thread count are the ones it was made
+with, and the file is a regular one of this user's that nobody else can write. Anything else is
+ignored with a `-v` line. At the command's own size, a backend ahead by more than a tenth
+however far off the runs may be is taken; closer or rougher than that, the fixed rule decides. An
+entry that is sure is not replaced by one that is rough, was given fewer `--seconds` or
+compares fewer backends.
+
+| command | its size | without a profile: Metal from (macOS 14 on) | CUDA |
+| --- | --- | --- | --- |
+| `powersoftau contribute`, `challenge contribute` | the power | BN254 2^14, BLS12-381 any | BLS12-381 any |
+| `powersoftau beacon` | the power; not in a profile | BN254 2^15, BLS12-381 any | BLS12-381 any |
+| `powersoftau prepare phase2` | the power | 2^11 | BLS12-381 any |
+| `powersoftau convert` | the power; not in a profile | 2^12 | BLS12-381 any |
+| `groth16 setup`, `zkey verify r1cs` | the circuit's scalar multiplications | BN254 2^16, BLS12-381 2^13 | no |
+| `zkey contribute`, `bellman contribute` | the domain | BN254 2^15, BLS12-381 any | BLS12-381 any |
+| `zkey beacon` | the domain; not in a profile | BN254 2^15, BLS12-381 any | BLS12-381 any |
+| `groth16 prove`, `fullprove` | the domain and the witness entries other than 0 and 1 | BN254 2^18 of the two, BLS12-381 a 2^15 domain | by points a thread |
+| `Prover.load` of the Node package | the domain | BN254 2^15, BLS12-381 a 2^15 domain | by points a thread |
+
+A contribution goes only to a backend whose key scale is constant time: the CPU and Metal on
+both curves and CUDA on BLS12-381, whatever a profile says. `--constant-work` is not what
+`speed` runs, so its proofs go by the fixed rules, which are CUDA's on BN254 and the CPU
+otherwise. A fixed rule never names WGPU; a profile that measured it well ahead can, for a proof.
+A GPU that does not open is a warning and the CPU. The Metal thresholds are from one M2 Max, the
+CUDA ones from a T4; the measurements are beside them in the source.
+
 ## failure policies
 
 Checked `prove` verifies its proof before returning it. Backend-internal submission
