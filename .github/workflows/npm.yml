@@ -133,6 +133,7 @@ jobs:
       - run: node main.mjs cpu
       - run: npm run cli
       - run: npx -y snarkjs@0.7.6 groth16 verify ../fixtures/multiplier/verification_key.json public.json proof.json
+      - run: npx -y snarkjs@0.8.1 groth16 verify ../fixtures/multiplier/verification_key.json public.json proof.json
 
   # Trusted publishing: npm takes GitHub's OIDC token, so no npm token is stored anywhere. Called
   # from release-plz.yml, npm checks the calling workflow's filename, so each package's trusted

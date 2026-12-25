@@ -2,7 +2,7 @@
 //! implementation of them is compared against.
 //!
 //! Both are the code the commands used to call directly, moved behind the trait: the
-//! ceremony's whole claim is that its output is byte-identical to snarkjs 0.7.6, so the CPU
+//! ceremony's whole claim is that its output is byte-identical to snarkjs 0.8.1, so the CPU
 //! path a `--backend cpu` run takes has to produce the same points it did before there was
 //! a flag. Every output is affine, which is canonical, so how a point is computed is free.
 

@@ -1,5 +1,7 @@
 //! The snarkjs ceremony, byte for byte: `powersoftau` (phase 1) and `groth16 setup` plus
-//! `zkey contribute` (phase 2), producing files snarkjs 0.7.6 itself accepts.
+//! `zkey contribute` (phase 2), producing files snarkjs 0.8.1 itself accepts, and 0.7.6.
+//!
+//! A snarkjs source line cited in this crate is 0.7.6's, unless the text names 0.8.
 //!
 //! The proving path in `snarkrs-formats` and `snarkrs-groth16` only ever *reads* a finished `.zkey`.
 //! This crate is the other half: it writes `.ptau` and `.zkey`, which means it has to

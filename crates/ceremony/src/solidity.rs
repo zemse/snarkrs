@@ -62,7 +62,7 @@ use crate::{CeremonyCurve, CeremonyError};
 ///
 /// A key with `gamma_g2 == delta_g2`, no phase-2 contribution, is refused
 /// ([`snarkrs_formats::unblinded_export_error`]): its contract accepts `A = alpha`,
-/// `B = beta`, `C = -L` for any public input. snarkjs writes it anyway.
+/// `B = beta`, `C = -L` for any public input. snarkjs 0.7.6 writes it anyway, 0.8 does not.
 pub fn solidity_verifier(zkey: &Path) -> Result<String, CeremonyError> {
     solidity_verifier_with(zkey, Blinding::Require)
 }

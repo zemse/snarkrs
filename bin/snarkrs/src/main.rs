@@ -1,4 +1,4 @@
-//! `snarkrs` - a drop-in for the snarkjs 0.7.6 command line, Groth16 on BN254 and
+//! `snarkrs` - a drop-in for the snarkjs 0.8.1 command line, Groth16 on BN254 and
 //! BLS12-381.
 //!
 //! ```text
@@ -77,8 +77,9 @@
 //! `verify`, `wtns calculate`, `debug` and `export json`, `zkey export verificationkey`,
 //! `json`, `file info`, `trace` and `bench` run, proving on the CPU, Metal, CUDA and wgpu
 //! (`curve.rs`); `zkey export solidityverifier` and `soliditycalldata` write and call
-//! snarkrs' own contract on the EIP-2537 precompiles, where snarkjs' is BN254's; the r1cs
-//! commands and `wtns check` run; and the ceremony commands run on the CPU, Metal and CUDA.
+//! snarkrs' own contract on the EIP-2537 precompiles, with the interface snarkjs' has from
+//! 0.8 on; the r1cs commands and `wtns check` run; and the ceremony commands run on the CPU,
+//! Metal and CUDA.
 //!
 //! Exit codes are snarkjs': 0 for success, 1 for a failure or a proof or file that does not
 //! verify, 99 for a line that names no command or gives it the wrong parameters. Results

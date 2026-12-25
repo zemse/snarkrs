@@ -1,7 +1,7 @@
 //! `--backend cpu` against `--backend metal` for `ptau prepare`.
 //!
 //! The bar is byte identity of the whole output file, not "the proof verifies" and not
-//! "snarkjs accepts it". The CPU path is already byte-identical to snarkjs 0.7.6 (pinned
+//! "snarkjs accepts it". The CPU path is already byte-identical to snarkjs 0.8.1 (pinned
 //! in `tests/prepare.rs`), so cpu-against-metal equality carries the snarkjs claim across
 //! without running snarkjs at all; the `snarkjs powersoftau verify` test at the bottom is
 //! a second opinion on top of that, and it is the only check here that pairs sections 12

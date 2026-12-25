@@ -4,7 +4,7 @@
 //!
 //! # export json
 //!
-//! `powersoftau_export_json.js:36-90`: `q`, `power`, the contributions, then every point
+//! `powersoftau_export_json.js:34-132`: `q`, `power`, the contributions, then every point
 //! section the file has. A point is the projective triple `zkey export json` writes
 //! ([`snarkrs_formats::export_json`]), a hash is lowercase hex, and a section the file
 //! lacks is left out: the Lagrange ones before `prepare phase2`, all of them after an
@@ -25,7 +25,7 @@
 //!
 //! # convert
 //!
-//! `powersoftau_convert.js:23-66` upgrades a file prepared by a snarkjs that stopped
+//! `powersoftau_convert.js:25-69` upgrades a file prepared by a snarkjs that stopped
 //! section 12 at `power`: it copies everything, and appends to section 12 one more block,
 //! the Lagrange evaluations at `power+1`. It appends unconditionally. Converting a file
 //! that already has the block, which is every file a current snarkjs prepares, doubles it
@@ -56,7 +56,7 @@ const PTAU_VERSION: u32 = 1;
 /// Both commands write the prepared layout's 11 sections.
 const PTAU_SECTIONS: u32 = crate::phase1::PTAU_PREPARED_SECTIONS;
 
-/// `exportSection` logs every this many points (`powersoftau_export_json.js:47`).
+/// `exportSection` logs every this many points (`powersoftau_export_json.js:95`).
 const PROGRESS_EVERY: usize = 10_000;
 
 /// `snarkjs powersoftau export json <ptau> <json>`: write the JSON, and the progress lines
@@ -248,7 +248,7 @@ fn write_contributions<C: CeremonyCurve, W: Write>(
     Ok(())
 }
 
-/// The name template `cli.js:866-882` builds for `powersoftau truncate`: everything
+/// The name template `cli.js:889-905` builds for `powersoftau truncate`: everything
 /// before the last `.` of the input name, then `_`. A name without a dot is consumed
 /// whole by that loop, leaving just `_`.
 pub fn truncate_template(ptau_name: &str) -> String {

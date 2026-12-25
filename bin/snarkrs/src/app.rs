@@ -46,7 +46,7 @@ const STYLES: Styles = Styles::styled()
 #[command(
     name = "snarkrs",
     version,
-    about = "A drop-in for the snarkjs 0.7.6 command line: Groth16 on BN254 and BLS12-381",
+    about = "A drop-in for the snarkjs 0.8.1 command line: Groth16 on BN254 and BLS12-381",
     disable_help_subcommand = true,
     styles = STYLES
 )]

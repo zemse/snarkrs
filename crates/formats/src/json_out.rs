@@ -173,7 +173,7 @@ mod tests {
         String::from_utf8(buf).unwrap()
     }
 
-    /// The four shapes probed against bfj 7.1.0, the copy snarkjs 0.7.6 resolves: empty
+    /// The four shapes probed against bfj 9.1.5, the copy snarkjs 0.8.1 resolves: empty
     /// containers at the top and nested, and a mixed object.
     #[test]
     fn matches_bfj_space_one() {

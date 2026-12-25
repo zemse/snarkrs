@@ -75,7 +75,7 @@ fn snarkjs_resumes_a_snapshot_past_4_gib() {
     let Some(misc) = misc else {
         resources::skip(format_args!(
             "snarkjs_resumes_a_snapshot_past_4_gib: no src/misc.js beside {} \
-             (point $SNARKJS at snarkjs 0.7.6's build/cli.cjs)",
+             (point $SNARKJS at snarkjs 0.7.6 or 0.8.1's build/cli.cjs)",
             bin.display()
         ));
         return;

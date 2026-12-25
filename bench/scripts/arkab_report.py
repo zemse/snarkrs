@@ -9,8 +9,8 @@ of the per-round wall clocks. Change is perf against the first variant.
 
 Checks: every row came from a run that exited 0 (arkab.py records nothing else), the failure
 list is empty, every deterministic output hashed the same under both variants in every round,
-and with --snarkjs, snarkjs 0.7.6 accepts the kept proofs, the round-1 phase-1 files and the
-kept phase-2 keys.
+and with --snarkjs, that snarkjs, whose version the report names, accepts the kept proofs, the
+round-1 phase-1 files and the kept phase-2 keys.
 """
 
 import argparse

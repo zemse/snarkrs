@@ -32,7 +32,7 @@
 //!   argument, `:64`), so importing onto a truncated file loses its ceremony power, as it
 //!   does in snarkjs.
 //!
-//! `-nocheck` changes nothing in 0.7.6: `cli.js:782-785` consults it only after an import
+//! `-nocheck` changes nothing in 0.8.1: `cli.js:805-808` consults it only after an import
 //! that returned a falsy challenge, which never happens, and then reaches a `// TODO
 //! Verify`. There is no parameter for it here.
 

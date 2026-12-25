@@ -1,7 +1,7 @@
 //! `--backend cpu` against `--backend metal` for the four apply-key commands.
 //!
 //! The bar is byte identity of the whole output file, not "the proof verifies" and not
-//! "snarkjs accepts it". The CPU path is already byte-identical to snarkjs 0.7.6, so
+//! "snarkjs accepts it". The CPU path is already byte-identical to snarkjs 0.8.1, so
 //! cpu-against-metal equality carries the snarkjs claim across without running snarkjs at
 //! all; the two `snarkjs verify` tests at the bottom are a second opinion on top of it,
 //! not the thing being relied on.

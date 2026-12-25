@@ -64,7 +64,8 @@ pub fn snarkjs() -> std::process::Command {
     snarkjs_at(snarkjs_bin())
 }
 
-/// The snarkjs releases the tests are held to. Where the two differ, the test says so.
+/// The snarkjs releases the tests are held to. 0.8.1 is the reference: where the two differ,
+/// ours is its output and the test says so.
 #[allow(dead_code)]
 pub const SNARKJS_VERSIONS: [&str; 2] = ["0.7.6", "0.8.1"];
 

@@ -1,8 +1,8 @@
 //! Field elements as the decimal strings of snarkjs' JSON: `public.json`, `proof.json` and
 //! `verification_key.json`.
 //!
-//! snarkjs 0.7.6 runs every such string through `unstringifyBigInts`, which converts only
-//! `/^[0-9]+$/` and `0x` hex (`ffjavascript/src/utils.js:23-27`). Any other string stays a
+//! snarkjs 0.8.1 runs every such string through `unstringifyBigInts`, which converts only
+//! `/^[0-9]+$/` and `0x` hex (`ffjavascript/src/utils.js:25-29`). Any other string stays a
 //! string and the verify fails or refuses it: `"+5"`, `" 5"`, `"-5"` and `"5_0"` are all
 //! rejected, `"005"` and `"0x5"` are accepted. This reader takes digits alone, so it refuses
 //! the sign and the separator `BigUint`'s own parser allows, and hex as it always has.
@@ -103,7 +103,7 @@ mod tests {
     }
 
     /// The sign, the separator, whitespace and a fraction are refused by `snarkjs groth16
-    /// verify` 0.7.6 in `public.json` and `proof.json`; `BigUint` took the first two. Hex
+    /// verify` 0.8.1 in `public.json` and `proof.json`; `BigUint` took the first two. Hex
     /// snarkjs reads, and this reader never has.
     #[test]
     fn what_snarkjs_refuses_is_refused() {

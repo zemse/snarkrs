@@ -178,7 +178,7 @@ pub(crate) enum PtauImportCmd {
         /// works; nothing else that needs the points does.
         #[arg(long)]
         nopoints: bool,
-        /// Accepted and ignored, as in snarkjs 0.7.6, whose check is a TODO.
+        /// Accepted and ignored, as in snarkjs 0.8.1, whose check is a TODO.
         #[arg(long)]
         nocheck: bool,
     },

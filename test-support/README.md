@@ -46,7 +46,8 @@ Neither variable causes ignored tests to run.
   ceremony and FFT kernel tests and the GLV ladder harness. `dump_h_and_points` stays an
   opt-in on `G16_DUMP_DIR`, as it writes files rather than checks anything.
 
-A strict run with snarkjs needs 0.7.6 or 0.8.1. Every test that runs snarkjs takes it from
+A strict run with snarkjs needs 0.8.1, the reference, or 0.7.6, under which a test of an
+output only 0.8.1 writes leaves its comparison out. Every test that runs snarkjs takes it from
 `resources::snarkjs` in `resources.rs`: `SNARKJS`, else `G16_SNARKJS`, else `snarkjs` on
 `PATH`. A path ending in `.js`, `.cjs` or `.mjs` (the package's `cli.js` or
 `build/cli.cjs`) runs through `node`; anything else (`node_modules/.bin/snarkjs`) runs

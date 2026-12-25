@@ -1,6 +1,6 @@
 //! snarkjs' command line, rewritten into one clap can parse.
 //!
-//! snarkjs 0.7.6 does not parse its command line the way clap does (`src/clprocessor.js`),
+//! snarkjs 0.8.1 does not parse its command line the way clap does (`src/clprocessor.js`),
 //! and a drop-in has to accept every line snarkjs accepts:
 //!
 //! - Every token that starts with `-` is an option, wherever it is on the line. Leading
@@ -29,7 +29,7 @@ pub enum Support {
     Never,
 }
 
-/// One entry of snarkjs' `commands` table (`cli.js:55-345`).
+/// One entry of snarkjs' `commands` table (`cli.js:55-366`).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Command {
     /// The usage line exactly as snarkjs writes it: command words, then `<required>` and
@@ -80,9 +80,9 @@ fn command_words(line: &'static str) -> Vec<&'static str> {
 
 use Support::*;
 
-/// snarkjs 0.7.6's table, in its order, with its aliases verbatim.
+/// snarkjs 0.8.1's table, in its order, with its aliases verbatim.
 ///
-/// The one place this does not reproduce snarkjs is `zkey verify`, where 0.7.6 rejects both
+/// The one place this does not reproduce snarkjs is `zkey verify`, where 0.8.1 rejects both
 /// of its own documented spellings with exit 99. `zkey verify` is an alias of the r1cs
 /// form, snarkjs matches all of a command's aliases in lockstep and takes the first to run
 /// out, and that is the two-word alias: `zkey verify r1cs a b c` becomes four parameters
@@ -175,7 +175,7 @@ pub const COMMANDS: &[Command] = &[
         support: Yes,
     },
     Command {
-        cmd: "wtns export json [witness.wtns] [witnes.json]",
+        cmd: "wtns export json [witness.wtns] [witness.json]",
         alias: &["wej"],
         support: Yes,
     },

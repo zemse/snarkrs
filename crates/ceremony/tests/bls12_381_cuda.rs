@@ -1,5 +1,5 @@
 //! BLS12-381's ceremony on CUDA (`snarkrs_cuda::bls12_381::BlsCudaCeremony`) against its
-//! CPU engine (`BlsCeremony`), which `tests/bls12_381.rs` holds to snarkjs 0.7.6 byte for
+//! CPU engine (`BlsCeremony`), which `tests/bls12_381.rs` holds to snarkjs 0.8.1 byte for
 //! byte: the three seams call for call, then `ptau prepare`, `ptau convert`, `groth16
 //! setup`, `zkey verify` and the contribute and beacon commands of both phases file for
 //! file, so cpu-against-cuda equality carries the snarkjs claim across without running

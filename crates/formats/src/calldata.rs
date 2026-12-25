@@ -1,7 +1,7 @@
 //! `zkey export soliditycalldata` (alias `generatecall`) for a groth16 proof: the argument
-//! list a Solidity `verifyProof` call takes, as the one line snarkjs 0.7.6 prints.
+//! list a Solidity `verifyProof` call takes, as the one line snarkjs 0.8.1 prints.
 //!
-//! `groth16_exportsoliditycalldata.js:22-44`, which is string assembly over
+//! `groth16_exportsoliditycalldata.js:23-49`, which is string assembly over
 //! `unstringifyBigInts(proof)` and `unstringifyBigInts(public)`:
 //!
 //! * **Every number is `"0x"` plus 64 lowercase hex digits**, left padded with zeros
@@ -15,12 +15,12 @@
 //!   This is what makes the output impossible to produce by serialising a JSON array.
 //!
 //! `unstringifyBigInts` only converts strings that are all decimal digits or `0x` hex
-//! (`ffjavascript/src/utils.js:23-27`). Any other string survives as itself and `p256`
+//! (`ffjavascript/src/utils.js:25-29`). Any other string survives as itself and `p256`
 //! pads it as text, and a JSON number goes through `Number.prototype.toString(16)`. Both
 //! are reproduced for the cases that have one meaning; a value snarkjs would crash on (a
 //! missing coordinate, `null`) or print as a float in base 16 is an error here instead.
 //!
-//! Which exporter runs is decided by the caller on `proof.protocol` (`cli.js:678-686`);
+//! Which exporter runs is decided by the caller on `proof.protocol` (`cli.js:701-709`);
 //! this is the `"groth16"` arm.
 
 use num_bigint::BigUint;

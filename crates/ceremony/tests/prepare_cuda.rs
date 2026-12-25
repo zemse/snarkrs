@@ -1,7 +1,7 @@
 //! `--backend cpu` against `--backend cuda` for `ptau prepare`.
 //!
 //! The CUDA twin of `tests/prepare_metal.rs`, and the same bar: byte identity of the
-//! whole output file. The CPU path is already byte-identical to snarkjs 0.7.6 (pinned in
+//! whole output file. The CPU path is already byte-identical to snarkjs 0.8.1 (pinned in
 //! `tests/prepare.rs`), so cpu-against-cuda equality carries the snarkjs claim across
 //! without running snarkjs at all.
 //!

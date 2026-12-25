@@ -208,7 +208,7 @@ mod tests {
     }
 
     /// The audit's `public_alt.json` and `public_us.json`, which `groth16 verify` took as
-    /// the signal they spell and snarkjs 0.7.6 refuses.
+    /// the signal they spell and snarkjs 0.8.1 refuses.
     #[test]
     fn a_signal_has_one_spelling_snarkjs_does_not_refuse() {
         let sig: Fr = public(SIG, Strictness::Strict).unwrap()[0];

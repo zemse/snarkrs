@@ -1,5 +1,6 @@
 //! `zkey export json` and `wtns export json`: the two binfiles this crate already reads,
-//! written back out as the JSON snarkjs 0.7.6 produces for them, byte for byte.
+//! written back out as the JSON snarkjs 0.8.1 produces for them, byte for byte. The
+//! lines cited are 0.7.6's.
 //!
 //! Neither command goes through [`crate::ProvingKey`] or [`crate::wtns::Witness`]. Both of
 //! those decode into the shapes the prover wants, sort section 4 into CSR and drop

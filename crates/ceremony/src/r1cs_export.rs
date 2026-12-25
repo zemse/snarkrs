@@ -49,7 +49,7 @@ use crate::{CeremonyCurve, CeremonyError, N8};
 /// write wins, iterated in ascending signal order.
 pub type LinearCombination<F> = BTreeMap<u32, F>;
 
-/// `r1cs info <circuit.r1cs>`: the seven lines `r1cs_info.js:24-44` logs.
+/// `r1cs info <circuit.r1cs>`: the seven lines `r1cs_info.js:47-59` logs.
 pub fn r1cs_info<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     r1cs: &R1cs<C>,
     log: &mut L,

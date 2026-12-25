@@ -513,7 +513,7 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
                 serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
             };
             let (public, proof) = (read(&public)?, read(&proof)?);
-            // snarkjs picks the exporter on the proof's protocol (`cli.js:678-686`).
+            // snarkjs picks the exporter on the proof's protocol (`cli.js:701-709`).
             match proof.get("protocol").and_then(|p| p.as_str()) {
                 Some("groth16") => {}
                 Some(p @ ("plonk" | "fflonk")) => {

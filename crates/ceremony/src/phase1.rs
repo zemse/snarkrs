@@ -170,7 +170,7 @@ pub fn compute_first_challenge_hash<C: CeremonyCurve>(power: u32) -> Digest {
 /// Write section 1, the header (`powersoftau_utils.js:26-50`): 44 bytes on BN254, 60 on
 /// BLS12-381.
 ///
-/// `ceremonyPower` is not optional in 0.7.6: the reader consumes it and then asserts the
+/// `ceremonyPower` is not optional: the reader consumes it and then asserts the
 /// section size, so a 40-byte three-field header is rejected. `writePTauHeader` treats a
 /// falsy `ceremonyPower` as "same as power" (`:30`), which is how `powersoftau new` ends
 /// up writing `power` twice.

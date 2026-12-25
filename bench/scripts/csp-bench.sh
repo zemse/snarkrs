@@ -59,16 +59,15 @@ fi
 
 ORACLE=()
 if [ -n "$SNARKJS_VERIFY" ]; then
-  # $SNARKJS, then the snarkjs 0.7.6 the repo's other checks use if the npx cache already
-  # holds it (this never downloads one), then whatever is on PATH, which may be older.
-  if [ -z "${SNARKJS:-}" ]; then
+  # $SNARKJS, then the snarkjs 0.8.1, else 0.7.6, the repo's other checks use if the npx cache
+  # already holds it (this never downloads one), then whatever is on PATH, which may be older.
+  for version in 0.8.1 0.7.6; do
     for pkg in "${npm_config_cache:-$HOME/.npm}"/_npx/*/node_modules/snarkjs/package.json; do
-      if [ -f "$pkg" ] && grep -q '"version": "0.7.6"' "$pkg"; then
+      if [ -z "${SNARKJS:-}" ] && [ -f "$pkg" ] && grep -q "\"version\": \"$version\"" "$pkg"; then
         SNARKJS="$(dirname "$(dirname "$pkg")")/.bin/snarkjs"
-        break
       fi
     done
-  fi
+  done
   if ! SNARKJS="$(command -v "${SNARKJS:-snarkjs}")"; then
     echo "SNARKJS_VERIFY is set but there is no snarkjs: set SNARKJS or put one on PATH" >&2
     exit 1

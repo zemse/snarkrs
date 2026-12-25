@@ -2,7 +2,7 @@
 //! native C++ binary circom can emit instead.
 //!
 //! - [`WitnessCalculator`] (feature `wasm`, on by default) runs `circuit.wasm` on wasmtime
-//!   the way circom_runtime 0.1.28 runs it under snarkjs 0.7.6: the same input reading
+//!   the way circom_runtime 0.1.29 runs it under snarkjs 0.8.1: the same input reading
 //!   ([`Input`]), the same error messages, `log()` printed the same way, and a `.wtns` that
 //!   is byte for byte the file `snarkjs wtns calculate` writes.
 //! - [`native`] runs a circom `--c` binary as a subprocess and reads back what it wrote.
