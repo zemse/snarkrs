@@ -1,6 +1,6 @@
 [package]
 name = "snarkrs-cuda"
-version = "0.3.1"
+version = "0.3.2"
 edition.workspace = true
 license.workspace = true
 description = "NVIDIA CUDA backend for the snarkrs Groth16 prover"

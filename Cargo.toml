@@ -89,10 +89,10 @@ snarkrs-groth16  = { path = "crates/groth16", version = "0.3.1" }
 snarkrs-ceremony = { path = "crates/ceremony", version = "0.3.1" }
 snarkrs-gpu-layout = { path = "crates/gpu-layout", version = "0.3.1" }
 snarkrs-metal = { path = "crates/metal", version = "0.3.1" }
-snarkrs-cuda  = { path = "crates/cuda", version = "0.3.1" }
+snarkrs-cuda  = { path = "crates/cuda", version = "0.3.2" }
 snarkrs-wgpu  = { path = "crates/wgpu", version = "0.3.1" }
 snarkrs-witness = { path = "crates/witness", version = "0.3.1", default-features = false }
-snarkrs-lib = { path = "crates/lib", version = "0.3.1" }
+snarkrs-lib = { path = "crates/lib", version = "0.3.2" }
 snarkrs-gnark = { path = "crates/gnark", version = "0.3.1" }
 snarkrs-gnark-solver = { path = "crates/gnark-solver", version = "0.3.1" }
 snarkrs-gnark-convert = { path = "crates/gnark-convert", version = "0.3.1" }

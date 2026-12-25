@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "ark-ec",
@@ -2251,7 +2251,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-cuda"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ark-ec",
  "ark-ff",
@@ -2382,7 +2382,7 @@ dependencies = [
 
 [[package]]
 name = "snarkrs-lib"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ark-std",
  "snarkrs-ceremony",
