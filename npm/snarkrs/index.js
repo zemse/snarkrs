@@ -3,39 +3,473 @@
 const { fileURLToPath } = require('node:url')
 const native = require('./binding.js')
 
-// A path stays a path, so the addon can read the file in one pass; bytes are passed as a Buffer.
-function source(x, what) {
-  if (typeof x === 'string') return x
-  if (x instanceof URL) return fileURLToPath(x)
+// Arguments. A path stays a path, so the addon can map the file; bytes are passed as a Buffer.
+
+function bytesOf(x) {
   if (Buffer.isBuffer(x)) return x
   if (ArrayBuffer.isView(x)) return Buffer.from(x.buffer, x.byteOffset, x.byteLength)
   if (x instanceof ArrayBuffer) return Buffer.from(x)
-  throw new TypeError(`${what} must be a path, a URL or the file's bytes`)
+}
+
+function pathOf(x) {
+  if (typeof x === 'string') return x
+  if (x instanceof URL) return fileURLToPath(x)
+  // What snarkjs' own file layer takes for a path.
+  if (x && x.type === 'file' && typeof x.fileName === 'string') return x.fileName
+}
+
+/** A file the addon reads from a path or from memory: bytes, or snarkjs' `{type: 'mem', data}`. */
+function source(x, what) {
+  const found = pathOf(x) ?? bytesOf(x && x.type === 'mem' ? x.data : x)
+  if (found !== undefined) return found
+  throw new TypeError(`${what} must be a path, a file: URL or the file's bytes`)
+}
+
+/** A file the addon only takes on disk. */
+function file(x, what) {
+  const path = pathOf(x)
+  if (path !== undefined) return path
+  if (bytesOf(x) || (x && (x.type === 'mem' || x.type === 'bigMem'))) {
+    throw new TypeError(`${what} must be a path or a file: URL: this call does not take files in memory`)
+  }
+  throw new TypeError(`${what} must be a path or a file: URL`)
 }
 
 function text(x) {
-  return typeof x === 'string' ? x : JSON.stringify(x)
+  if (typeof x === 'string') return x
+  return JSON.stringify(x, (_, v) => (typeof v === 'bigint' ? v.toString() : v))
+}
+
+/** A circuit's input signals: the object itself, or the path of an input.json. */
+function signals(x) {
+  const path = pathOf(x)
+  if (path !== undefined) return [undefined, path]
+  if (typeof x !== 'object' || x === null || bytesOf(x)) {
+    throw new TypeError('input must be an object of signals, or the path of an input.json')
+  }
+  return [text(x), undefined]
+}
+
+function curveName(x) {
+  const name = typeof x === 'string' ? x : x && x.name
+  if (typeof name === 'string') return name
+  throw new TypeError('curve must be a curve object or its name')
+}
+
+function contributor(name) {
+  return name === undefined || name === null ? undefined : String(name)
+}
+
+// The value stays out of the message.
+function secret(entropy) {
+  if (entropy === undefined || entropy === null) return undefined
+  if (typeof entropy === 'string') return entropy
+  throw new TypeError('entropy must be a string, or left out for the system randomness alone')
+}
+
+function beaconHash(x) {
+  if (typeof x === 'string') return x
+  throw new TypeError('the beacon hash must be a string of hexadecimal digits')
+}
+
+function count(x, what) {
+  if (x === undefined || x === null) return undefined
+  if (Number.isInteger(x) && x >= 0 && x < 2 ** 32) return x
+  throw new TypeError(`${what} must be a whole number`)
+}
+
+function memoryLimit(x) {
+  if (x === undefined || x === null) return undefined
+  if (x === 'auto' || x === 'off') return x
+  if (Number.isInteger(x) && x > 0) return String(x)
+  throw new TypeError("memoryLimit must be 'auto', 'off' or a whole number of MiB")
+}
+
+/** The addon's options, from any call's. */
+function settings(options) {
+  const o = options ?? {}
+  if (typeof o !== 'object') throw new TypeError('options must be an object')
+  return {
+    backend: o.backend,
+    strict: o.strict,
+    maxBeaconExp: count(o.maxBeaconExp, 'maxBeaconExp'),
+    check: o.check,
+    trustPtau: o.trustPtau,
+    allowUnblinded: o.allowUnblinded,
+    powers: o.powers && Array.from(o.powers, (p) => count(p, 'a power') ?? 0),
+    memoryLimit: memoryLimit(o.memoryLimit),
+    spillDir: o.spillDir === undefined ? undefined : file(o.spillDir, 'spillDir'),
+    nativeWitness: o.nativeWitness,
+    witnessTimeout: o.witnessTimeout,
+    sanityCheck: o.sanityCheck,
+    selfVerify: o.selfVerify,
+    vkey: o.vkey === undefined || o.vkey === null ? undefined : text(o.vkey),
+    fallback: o.fallback,
+    constantWork: o.constantWork,
+    threads: count(o.threads, 'threads') ?? (o.singleThread ? 1 : undefined),
+    subgroupCheck: o.subgroupCheck,
+  }
+}
+
+const LEVELS = ['debug', 'info', 'warn', 'error']
+
+function isLogger(x) {
+  return x !== undefined && x !== null && LEVELS.some((level) => typeof x[level] === 'function')
+}
+
+// A callback of the caller's: one that throws or rejects loses its line and nothing else.
+function guarded(f) {
+  try {
+    const done = f()
+    if (done && typeof done.then === 'function') done.then(undefined, () => {})
+  } catch {}
+}
+
+/** The one function the addon reports to, or none when nobody listens. */
+function listener(logger, options) {
+  const to = logger ?? options?.logger
+  const onProgress = options?.onProgress
+  if (to !== undefined && to !== null && !isLogger(to)) {
+    throw new TypeError('logger must have debug, info, warn and error functions; options come after it')
+  }
+  if (onProgress !== undefined && typeof onProgress !== 'function') {
+    throw new TypeError('onProgress must be a function')
+  }
+  if (!to && !onProgress) return undefined
+  return (kind, line, done, total) => {
+    if (kind === 'progress') {
+      if (onProgress) guarded(() => onProgress({ phase: line, done, total: total ?? undefined }))
+    } else if (to && typeof to[kind] === 'function') {
+      guarded(() => to[kind](line))
+    }
+  }
+}
+
+// A string is at most 512 MB in V8, past which this throws: `snarkrs zkey export json` and its
+// siblings stream such a file to disk.
+function parse(json) {
+  return JSON.parse(json.toString())
+}
+
+// The curves, as far as the calls below need one.
+
+function makeCurve(name, q, r) {
+  // snarkjs' curves hold worker threads, which its callers end; these hold none.
+  return Object.freeze({ name, q, r, async terminate() {} })
+}
+
+const CURVES = [
+  makeCurve(
+    'bn128',
+    21888242871839275222246405745257275088696311157297823662689037894645226208583n,
+    21888242871839275222246405745257275088548364400416034343698204186575808495617n,
+  ),
+  makeCurve(
+    'bls12381',
+    0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaabn,
+    0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001n,
+  ),
+]
+
+function supported(curve, asked) {
+  if (curve) return curve
+  throw new Error(`Curve not supported: ${asked}`)
+}
+
+const curves = {
+  async getCurveFromName(name) {
+    const folded = String(name).toUpperCase().replace(/[^A-Z0-9]/g, '')
+    const bn = ['BN128', 'BN254', 'ALTBN128'].includes(folded)
+    return supported(bn ? CURVES[0] : folded === 'BLS12381' ? CURVES[1] : undefined, name)
+  },
+  async getCurveFromQ(q) {
+    return supported(CURVES.find((c) => c.q === BigInt(q)), q)
+  },
+  async getCurveFromR(r) {
+    return supported(CURVES.find((c) => c.r === BigInt(r)), r)
+  },
+}
+
+const powersOfTau = {
+  async newAccumulator(curve, power, ptau, logger, options) {
+    const p = Number(power)
+    if (!Number.isInteger(p) || p < 1 || p > 28) throw new RangeError('Power must be between 1 and 28')
+    return native.ptauNew(curveName(curve), p, file(ptau, 'ptau'), listener(logger, options))
+  },
+  async contribute(oldPtau, newPtau, name, entropy, logger, options) {
+    return native.ptauContribute(
+      file(oldPtau, 'the old ptau'),
+      file(newPtau, 'the new ptau'),
+      contributor(name),
+      secret(entropy),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async beacon(oldPtau, newPtau, name, hash, numIterationsExp, logger, options) {
+    return native.ptauBeacon(
+      file(oldPtau, 'the old ptau'),
+      file(newPtau, 'the new ptau'),
+      contributor(name),
+      beaconHash(hash),
+      String(numIterationsExp),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async exportChallenge(ptau, challenge, logger, options) {
+    return native.ptauExportChallenge(
+      file(ptau, 'ptau'),
+      file(challenge, 'challenge'),
+      listener(logger, options),
+    )
+  },
+  async challengeContribute(curve, challenge, response, entropy, logger, options) {
+    return native.ptauChallengeContribute(
+      curveName(curve),
+      file(challenge, 'challenge'),
+      file(response, 'response'),
+      secret(entropy),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async importResponse(oldPtau, response, newPtau, name, importPoints, logger, options) {
+    return native.ptauImportResponse(
+      file(oldPtau, 'the old ptau'),
+      file(response, 'response'),
+      file(newPtau, 'the new ptau'),
+      contributor(name),
+      Boolean(importPoints),
+      listener(logger, options),
+    )
+  },
+  async preparePhase2(oldPtau, newPtau, logger, options) {
+    return native.ptauPrepare(
+      file(oldPtau, 'the old ptau'),
+      file(newPtau, 'the new ptau'),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async convert(oldPtau, newPtau, logger, options) {
+    return native.ptauConvert(
+      file(oldPtau, 'the old ptau'),
+      file(newPtau, 'the new ptau'),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async truncate(ptau, template, logger, options) {
+    return native.ptauTruncate(
+      file(ptau, 'ptau'),
+      file(template, 'template'),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async verify(ptau, logger, options) {
+    return native.ptauVerify(file(ptau, 'ptau'), settings(options), listener(logger, options))
+  },
+  async exportJson(ptau) {
+    return parse(await native.ptauExportJson(source(ptau, 'ptau')))
+  },
+}
+
+const zKey = {
+  async newZKey(r1cs, ptau, zkey, logger, options) {
+    return native.zkeyNew(
+      file(r1cs, 'r1cs'),
+      file(ptau, 'ptau'),
+      file(zkey, 'zkey'),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async contribute(oldZkey, newZkey, name, entropy, logger, options) {
+    return native.zkeyContribute(
+      file(oldZkey, 'the old zkey'),
+      file(newZkey, 'the new zkey'),
+      contributor(name),
+      secret(entropy),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async beacon(oldZkey, newZkey, name, hash, numIterationsExp, logger, options) {
+    return native.zkeyBeacon(
+      file(oldZkey, 'the old zkey'),
+      file(newZkey, 'the new zkey'),
+      contributor(name),
+      beaconHash(hash),
+      String(numIterationsExp),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async exportBellman(zkey, mpcparams, logger, options) {
+    return native.zkeyExportBellman(
+      file(zkey, 'zkey'),
+      file(mpcparams, 'mpcparams'),
+      listener(logger, options),
+    )
+  },
+  async bellmanContribute(curve, challenge, response, entropy, logger, options) {
+    return native.zkeyBellmanContribute(
+      curveName(curve),
+      file(challenge, 'challenge'),
+      file(response, 'response'),
+      secret(entropy),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async importBellman(oldZkey, mpcparams, newZkey, name, logger, options) {
+    return native.zkeyImportBellman(
+      file(oldZkey, 'the old zkey'),
+      file(mpcparams, 'mpcparams'),
+      file(newZkey, 'the new zkey'),
+      contributor(name),
+      listener(logger, options),
+    )
+  },
+  async verifyFromInit(initZkey, ptau, zkey, logger, options) {
+    return native.zkeyVerifyFromInit(
+      file(initZkey, 'the initial zkey'),
+      file(ptau, 'ptau'),
+      file(zkey, 'zkey'),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async verifyFromR1cs(r1cs, ptau, zkey, logger, options) {
+    return native.zkeyVerifyFromR1Cs(
+      file(r1cs, 'r1cs'),
+      file(ptau, 'ptau'),
+      file(zkey, 'zkey'),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async exportVerificationKey(zkey, logger, options) {
+    return parse(
+      await native.zkeyExportVkey(file(zkey, 'zkey'), settings(options), listener(logger, options)),
+    )
+  },
+  // snarkjs' templates are not read: the contract is the addon's own.
+  async exportSolidityVerifier(zkey, _templates, logger, options) {
+    return native.zkeyExportSolidity(
+      file(zkey, 'zkey'),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async exportJson(zkey) {
+    const key = parse(await native.zkeyExportJson(file(zkey, 'zkey')))
+    // The public wires have no point in C: holes in snarkjs' array, and null in its JSON.
+    for (let i = 0; i <= key.nPublic; i++) delete key.C[i]
+    return key
+  },
+}
+
+const r1cs = {
+  async info(circuit, logger, options) {
+    const info = JSON.parse(
+      await native.r1CsInfo(source(circuit, 'r1cs'), listener(logger, options)),
+    )
+    const curve = await curves.getCurveFromName(info.curve)
+    return { ...info, prime: curve.r, curve }
+  },
+  async print(circuit, sym, logger, options) {
+    return native.r1CsPrint(
+      source(circuit, 'r1cs'),
+      source(sym, 'sym'),
+      listener(logger, options),
+    )
+  },
+  async exportJson(circuit, logger, options) {
+    return parse(
+      await native.r1CsExportJson(source(circuit, 'r1cs'), listener(logger, options)),
+    )
+  },
+}
+
+async function calculate(input, wasm, out, sym, logger, options) {
+  const inMemory = out && out.type === 'mem'
+  const bytes = await native.wtnsCalculate(
+    ...signals(input),
+    source(wasm, 'wasm'),
+    inMemory ? undefined : file(out, 'wtns'),
+    sym,
+    settings(options),
+    listener(logger, options),
+  )
+  if (inMemory) out.data = bytes
+}
+
+const wtns = {
+  async calculate(input, wasm, out, options) {
+    return calculate(input, wasm, out, undefined, undefined, options)
+  },
+  async debug(input, wasm, out, sym, options, logger) {
+    return calculate(input, wasm, out, file(sym, 'sym'), logger, { ...options, sanityCheck: true })
+  },
+  async check(circuit, witness, logger, options) {
+    return native.wtnsCheck(
+      file(circuit, 'r1cs'),
+      file(witness, 'wtns'),
+      listener(logger, options),
+    )
+  },
+  async exportJson(witness) {
+    return parse(await native.wtnsExportJson(source(witness, 'wtns'))).map(BigInt)
+  },
+}
+
+/** What a file says it is: its curve, sections and header, even of a truncated one. */
+async function fileInfo(path) {
+  return JSON.parse(await native.fileInfo(file(path, 'file')))
 }
 
 /**
  * Whether `proof` verifies for `publicSignals` under `vkey`, each the parsed JSON snarkjs
  * writes (or its text). The curve is the vkey's.
  */
-function verify(vkey, publicSignals, proof) {
-  return native.verify(text(vkey), text(publicSignals), text(proof))
+function verify(vkey, publicSignals, proof, options) {
+  return native.verify(text(vkey), text(publicSignals), text(proof), settings(options))
+}
+
+function proved(result, options) {
+  const out = {
+    proof: JSON.parse(result.proof),
+    publicSignals: JSON.parse(result.publicSignals),
+  }
+  if (options?.stageTimings) {
+    out.backend = result.backend
+    out.timings = result.timings
+  }
+  if (result.fallbacks.length > 0) out.fallbacks = result.fallbacks
+  return out
 }
 
 /** A proving key held ready for many proofs: parsed, and on a GPU uploaded, once. */
 class Prover {
   #native
+  #logger
 
-  constructor(handle) {
+  constructor(handle, logger) {
     if (!handle) throw new TypeError('use Prover.load(zkey)')
     this.#native = handle
+    this.#logger = logger
   }
 
   static async load(zkey, options = {}) {
-    return new Prover(await native.load(source(zkey, 'zkey'), options.backend))
+    const handle = await native.load(
+      source(zkey, 'zkey'),
+      settings(options),
+      listener(undefined, options),
+    )
+    return new Prover(handle, options?.logger)
   }
 
   get curve() {
@@ -59,15 +493,16 @@ class Prover {
   }
 
   async prove(wtns, options = {}) {
-    const [proof, publicSignals] = await this.#native.prove(
+    const result = await this.#native.prove(
       source(wtns, 'wtns'),
-      options.selfVerify,
+      settings(options),
+      listener(options?.logger ?? this.#logger, options),
     )
-    return { proof: JSON.parse(proof), publicSignals: JSON.parse(publicSignals) }
+    return proved(result, options)
   }
 
-  verify(vkey, publicSignals, proof) {
-    return verify(vkey, publicSignals, proof)
+  verify(vkey, publicSignals, proof, options) {
+    return verify(vkey, publicSignals, proof, options)
   }
 
   close() {
@@ -75,18 +510,42 @@ class Prover {
   }
 }
 
-/** snarkjs' `groth16.prove` and `groth16.verify`: one cold proof, and a verdict. */
+/** snarkjs' `groth16` namespace: one cold proof, and a verdict. */
 const groth16 = {
-  async prove(zkey, wtns, options = {}) {
-    const prover = await Prover.load(zkey, options)
-    try {
-      return await prover.prove(wtns, options)
-    } finally {
-      prover.close()
-    }
+  setup: zKey.newZKey,
+  // The options may take the logger's place, where they were before there was one.
+  async prove(zkey, wtns, logger, options) {
+    if (options === undefined && !isLogger(logger)) [logger, options] = [undefined, logger]
+    const result = await native.groth16Prove(
+      source(zkey, 'zkey'),
+      source(wtns, 'wtns'),
+      settings(options),
+      listener(logger, options),
+    )
+    return proved(result, options)
   },
-  async verify(vkey, publicSignals, proof) {
-    return verify(vkey, publicSignals, proof)
+  async fullProve(input, wasm, zkey, logger, wtnsCalcOptions, proverOptions) {
+    const options = { ...wtnsCalcOptions, ...proverOptions }
+    const result = await native.groth16FullProve(
+      ...signals(input),
+      source(wasm, 'wasm'),
+      source(zkey, 'zkey'),
+      settings(options),
+      listener(logger, options),
+    )
+    return proved(result, options)
+  },
+  async verify(vkey, publicSignals, proof, logger, options) {
+    return native.groth16Verify(
+      text(vkey),
+      text(publicSignals),
+      text(proof),
+      settings(options),
+      listener(logger, options),
+    )
+  },
+  async exportSolidityCallData(proof, publicSignals) {
+    return native.solidityCalldata(text(proof), text(publicSignals))
   },
 }
 
@@ -94,4 +553,15 @@ function runCli(argv) {
   return native.runCli(argv)
 }
 
-module.exports = { Prover, groth16, verify, runCli }
+module.exports = {
+  Prover,
+  groth16,
+  zKey,
+  powersOfTau,
+  r1cs,
+  wtns,
+  curves,
+  fileInfo,
+  verify,
+  runCli,
+}

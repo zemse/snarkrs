@@ -19,8 +19,10 @@ doctest = false
 # which `Prover` shares so `--backend` and `{ backend }` mean the same thing. Its default
 # features are the release binary's: wgpu and the wasm witness calculator.
 snarkrs = { path = "../../bin/snarkrs" }
-snarkrs-lib.workspace = true
+snarkrs-lib = { workspace = true, features = ["ceremony", "witness-wasm"] }
 anyhow.workspace = true
+# A pool of its own for a proof with `threads`: the global one can be sized only once.
+rayon.workspace = true
 serde_json.workspace = true
 napi = { version = "3", default-features = false, features = ["napi4"] }
 napi-derive = "3"

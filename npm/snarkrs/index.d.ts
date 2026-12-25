@@ -1,23 +1,185 @@
 /// <reference types="node" />
 
-/** A file: its path, a `file:` URL, or its bytes. */
-export type FileSource = string | URL | Buffer | Uint8Array | ArrayBuffer
+// The namespaces are snarkjs 0.8.1's: its function names, argument order and return values.
+// Every function there returns a promise and works off the JS thread, on threads of its own
+// and not libuv's (four calls at a time, the rest queued), except that a large JSON result is
+// parsed on it. None prints or prompts: what snarkjs logs goes to `logger`, or nowhere.
+//
+// Different from snarkjs in every namespace: a call snarkjs answers with `false` or `-1` for
+// arguments it cannot use (`beacon`, `newZKey`) rejects with an Error instead, so `false` is
+// only ever a verdict; an output is written beside its path and renamed over it, so a call
+// that fails leaves the old file; and an error may name the `snarkrs` command line's flag for
+// an option, `--allow-unblinded` for `allowUnblinded`.
 
-/** `auto` is the CLI's `--backend auto`, a `snarkrs speed` profile included, decided from the
- * key alone. */
+/** A file: its path or a `file:` URL. Files in memory are refused with a TypeError. */
+export type FilePath = string | URL
+
+/** snarkjs' file in memory: read from `data`, or `data` set by the call that writes it. */
+export interface MemFile {
+  type: 'mem'
+  data?: Uint8Array
+}
+
+/** A file: its path, a `file:` URL, or its bytes. */
+export type FileSource = FilePath | Buffer | Uint8Array | ArrayBuffer | MemFile
+
+export type CurveName = 'bn128' | 'bls12381'
+
+/** What a call needs of a curve. snarkjs' own curve objects serve too, and so do names. */
+export interface Curve {
+  readonly name: CurveName
+  /** The base field's prime. */
+  readonly q: bigint
+  /** The scalar field's prime. */
+  readonly r: bigint
+  /** Does nothing: snarkjs' curves hold threads to end, these hold none. */
+  terminate(): Promise<void>
+}
+
+/** A curve object, snarkjs' or ours, or a name snarkjs knows: `bn128`, `bn254`, `bls12-381`. */
+export type CurveLike = string | { name: string }
+
+/** `auto` takes the backend `snarkrs speed` measured as the faster on this machine at this
+ * size, or goes by fixed rules. */
 export type Backend = 'auto' | 'cpu' | 'wgpu' | 'metal' | 'cuda'
 
-export interface LoadOptions {
-  /** Default `auto`. A backend this platform's addon lacks is an error, never a fallback. */
+/** What snarkjs takes as its logger, `console` for one. Any of the four may be missing. */
+export interface Logger {
+  debug?(message: string): unknown
+  info?(message: string): unknown
+  warn?(message: string): unknown
+  error?(message: string): unknown
+}
+
+/** How far a call is. */
+export interface Progress {
+  /** What it is doing, as a person reads it. */
+  phase: string
+  /** Work of this phase done so far, in units that mean only their share of `total`. */
+  done: number
+  /** All the work of this phase, where that is known. */
+  total?: number
+}
+
+/** Taken by every call with a logger. */
+export interface ReportOptions {
+  /** The logger, for a call that has no argument for it. */
+  logger?: Logger | null
+  /**
+   * Told as each phase starts and at most ten times a second within one. One that throws
+   * stops nothing.
+   */
+  onProgress?: (progress: Progress) => void
+}
+
+export interface BackendOptions extends ReportOptions {
+  /**
+   * Default `auto`. Every backend writes the same bytes. A named one this platform's addon
+   * lacks is an error, never a fallback. A contributor's secret key is only ever applied by a
+   * constant-time ladder, so a contribution on a backend without one is refused too.
+   */
   backend?: Backend
 }
 
-export interface ProveOptions {
+export interface MemoryOptions {
+  /**
+   * RAM a step may hold before it works through a scratch file, with the same result: a
+   * number of MiB, `off` for no limit, or `auto`, the default, for what the machine has free.
+   * Unset, the environment's `G16_CEREMONY_MEM`.
+   */
+  memoryLimit?: number | 'auto' | 'off'
+  /** Where scratch files go: beside the output unless set, here or in `G16_CEREMONY_SPILL_DIR`. */
+  spillDir?: FilePath
+}
+
+export interface PtauVerifyOptions extends ReportOptions, MemoryOptions {
+  /** Refuse a file whose every contribution is a beacon, which is a warning otherwise. */
+  strict?: boolean
+  /**
+   * The largest beacon exponent recomputed, 36 by default and at most 63. A beacon that
+   * claims more is refused before any of its 2^n rounds run.
+   */
+  maxBeaconExp?: number
+}
+
+export interface SetupOptions extends BackendOptions, MemoryOptions {
+  /** Refuse a circuit with custom gates, which a Groth16 key cannot hold: a warning otherwise. */
+  strict?: boolean
+  /**
+   * Skip checking the ptau's points. Only for a file a run without this has accepted: a bad
+   * one gives a bad key and no error.
+   */
+  trustPtau?: boolean
+}
+
+export interface ZkeyVerifyOptions extends PtauVerifyOptions {
+  /**
+   * `exact`, the default, compares every A, B1 and B2 point. `random` checks one random
+   * linear combination of each section, usually faster and wrong with probability under 2^-126.
+   */
+  check?: 'exact' | 'random'
+}
+
+export interface VerifierExportOptions extends ReportOptions {
+  /** Refuse a key without a contribution, or with beacons alone: a warning otherwise. */
+  strict?: boolean
+  /**
+   * Export a key whose gamma and delta are equal, one that never had a contribution. Refused
+   * otherwise, as in snarkjs: anyone can forge a proof its verifier accepts.
+   */
+  allowUnblinded?: boolean
+}
+
+export interface WitnessOptions extends ReportOptions {
+  /** Seconds the wasm may run. None by default: the clock costs 15 to 20% of the time. */
+  witnessTimeout?: number
+  /** Run the module's own checks, as snarkjs' `sanityCheck`. */
+  sanityCheck?: boolean
+  /**
+   * Allow a generator that is circom's `--c` binary. It runs as this user, outside the wasm
+   * sandbox, and reads `input` from a file, so pass input.json's path.
+   */
+  nativeWitness?: boolean
+}
+
+export interface LoadOptions extends BackendOptions {
+  /**
+   * When a GPU proof fails its self-verify or the device faults, prove once more on it and
+   * then on the CPU; when the device is out of memory, on the CPU at once. Default true, and
+   * reported to the logger and in the result's `fallbacks`. The CPU reads the key again, so
+   * keep the file: a key given as bytes is held in memory for it unless this is false.
+   */
+  fallback?: boolean
+  /**
+   * The circuit's verification key, from a source independent of the zkey. Its public input
+   * count is checked before proving and the proof against it after.
+   */
+  vkey?: object | string
+  /** Fixed MSM scheduling, whatever the witness. Slower, and no constant-time guarantee. */
+  constantWork?: boolean
+  /**
+   * The size of the thread pool for this call, one of its own; the process's otherwise. A
+   * GPU backend's share of the work on the CPU stays on the process's.
+   */
+  threads?: number
+  /** Check every point of the key in the prime-order subgroup, not only on the curve. */
+  subgroupCheck?: boolean
+}
+
+export interface ProveOptions extends ReportOptions {
   /**
    * Check the proof against the key before returning it. Default true; false is
    * `groth16 prove --self-verify false`, which from an untrusted key can leak the witness.
    */
   selfVerify?: boolean
+  /** Put `backend` and `timings` in the result. */
+  stageTimings?: boolean
+  /** As at load, whose value it is by default. False turns off a prover's fallback. */
+  fallback?: boolean
+  /** As at load, whose value it is by default. */
+  vkey?: object | string
+  /** As at load, whose value it is by default. */
+  threads?: number
 }
 
 /** snarkjs' proof.json. */
@@ -26,21 +188,54 @@ export interface Proof {
   pi_b: string[][]
   pi_c: string[]
   protocol: 'groth16'
-  curve: 'bn128' | 'bls12381'
+  curve: CurveName
+}
+
+/** Microseconds of each stage, of the attempt that made the proof but for the total. */
+export interface StageTimings {
+  gatherUs: number
+  nttUs: number
+  pointwiseUs: number
+  msmUs: number
+  assembleUs: number
+  verifyUs: number
+  totalUs: number
+}
+
+export interface Fallback {
+  /** The backend that failed. */
+  backend: string
+  /** `retry` on it, on to the `cpu`, or `suspect`: it failed a proof twice that the CPU made. */
+  action: 'retry' | 'cpu' | 'suspect'
+  cause?: string
 }
 
 export interface ProveResult {
   proof: Proof
   /** snarkjs' public.json: decimal strings. */
   publicSignals: string[]
+  /** The backend that made the proof. With `stageTimings`. */
+  backend?: Exclude<Backend, 'auto'>
+  /** With `stageTimings`. */
+  timings?: StageTimings
+  /** What a failing device led to. Absent when nothing failed. */
+  fallbacks?: Fallback[]
+}
+
+export interface VerifyOptions {
+  /** Refuse a number with leading zeros, which snarkjs reads but never writes. */
+  strict?: boolean
 }
 
 /** A proving key held ready for many proofs: parsed, and on a GPU uploaded, once. */
 export class Prover {
   private constructor(handle: unknown)
   /** Reads and prepares the key off the JS thread. The curve is the zkey header's. */
-  static load(zkey: FileSource, options?: LoadOptions): Promise<Prover>
-  readonly curve: 'bn128' | 'bls12381'
+  static load(
+    zkey: FileSource,
+    options?: LoadOptions & Pick<ProveOptions, 'selfVerify'>,
+  ): Promise<Prover>
+  readonly curve: CurveName
   /** The backend the key was prepared on, `auto` resolved. */
   readonly backend: Exclude<Backend, 'auto'>
   readonly nPublic: number
@@ -48,23 +243,402 @@ export class Prover {
   readonly domainSize: number
   /** Proves a .wtns off the JS thread. Proofs on one prover run one at a time. */
   prove(wtns: FileSource, options?: ProveOptions): Promise<ProveResult>
-  verify(vkey: object | string, publicSignals: string[] | string, proof: Proof | string): boolean
+  verify(
+    vkey: object | string,
+    publicSignals: string[] | string,
+    proof: Proof | string,
+    options?: VerifyOptions,
+  ): boolean
   /** Frees the key and its device buffers once any proof in flight is done. */
   close(): void
 }
 
-/** Whether the proof verifies; the curve is the vkey's. */
+/**
+ * Whether the proof verifies; the curve is the vkey's. On the calling thread, some
+ * milliseconds. Throws for signals or a proof that do not read, where `groth16.verify`
+ * answers false.
+ */
 export function verify(
   vkey: object | string,
   publicSignals: string[] | string,
   proof: Proof | string,
+  options?: VerifyOptions,
 ): boolean
+
+/** A signal's value, or an array of them, nested as the circuit's is. */
+export type Signal = string | number | bigint | boolean | Signal[] | { [name: string]: Signal }
+/** The circuit's input signals, or the path of an input.json, which snarkjs does not take. */
+export type Signals = { [name: string]: Signal } | FilePath
 
 /** snarkjs' `groth16` namespace, for a one-off proof (cold: the key is loaded each call). */
 export const groth16: {
+  /** `zKey.newZKey` by the command line's name. Not in snarkjs. */
+  setup: typeof zKey.newZKey
   prove(zkey: FileSource, wtns: FileSource, options?: LoadOptions & ProveOptions): Promise<ProveResult>
-  verify(vkey: object | string, publicSignals: string[] | string, proof: Proof | string): Promise<boolean>
+  prove(
+    zkey: FileSource,
+    wtns: FileSource,
+    logger: Logger | null | undefined,
+    options?: LoadOptions & ProveOptions,
+  ): Promise<ProveResult>
+  /**
+   * The witness and its proof. A wasm's witness never touches the disk. `wtnsCalcOptions` and
+   * `proverOptions` are read as one object, so either takes any option.
+   */
+  fullProve(
+    input: Signals,
+    wasm: FileSource,
+    zkey: FileSource,
+    logger?: Logger | null,
+    wtnsCalcOptions?: WitnessOptions & LoadOptions & ProveOptions,
+    proverOptions?: WitnessOptions & LoadOptions & ProveOptions,
+  ): Promise<ProveResult>
+  /**
+   * False for a proof that does not verify and for one, or signals, that do not read; the
+   * reason goes to the logger. Rejects for a vkey that does not read, and unlike snarkjs,
+   * which warns, for one whose gamma and delta are equal: anyone can forge a proof for it.
+   */
+  verify(
+    vkey: object | string,
+    publicSignals: string[] | string,
+    proof: Proof | string,
+    logger?: Logger | null,
+    options?: VerifyOptions & ReportOptions,
+  ): Promise<boolean>
+  /** The arguments of the verifier contract's `verifyProof`, as text. */
+  exportSolidityCallData(proof: Proof | string, publicSignals: string[] | string): Promise<string>
 }
+
+/** One JSON object per snarkjs export; its fields are snarkjs' own. */
+export type Json = any
+
+/**
+ * snarkjs' `powersOfTau` namespace: phase 1. Hashes are 64 bytes.
+ *
+ * `entropy` is mixed with 64 bytes of the system's randomness. Left out or empty it is that
+ * randomness alone, where snarkjs prompts for some. It is never logged.
+ */
+export const powersOfTau: {
+  /** A fresh file at 2^power, 1 to 28. Resolves to the first challenge hash. */
+  newAccumulator(
+    curve: CurveLike,
+    power: number,
+    ptau: FilePath,
+    logger?: Logger | null,
+    options?: ReportOptions,
+  ): Promise<Uint8Array>
+  /** Resolves to the response hash. */
+  contribute(
+    oldPtau: FilePath,
+    newPtau: FilePath,
+    name?: string | null,
+    entropy?: string | null,
+    logger?: Logger | null,
+    options?: BackendOptions,
+  ): Promise<Uint8Array>
+  /**
+   * The contribution of a public beacon: SHA-256 iterated 2^n times, n from 10 to 63, over
+   * `beaconHash` in hexadecimal. Resolves to the response hash.
+   */
+  beacon(
+    oldPtau: FilePath,
+    newPtau: FilePath,
+    name: string | null | undefined,
+    beaconHash: string,
+    numIterationsExp: number | string,
+    logger?: Logger | null,
+    options?: BackendOptions,
+  ): Promise<Uint8Array>
+  /** Resolves to the challenge hash. */
+  exportChallenge(
+    ptau: FilePath,
+    challenge: FilePath,
+    logger?: Logger | null,
+    options?: ReportOptions,
+  ): Promise<Uint8Array>
+  challengeContribute(
+    curve: CurveLike,
+    challenge: FilePath,
+    response: FilePath,
+    entropy?: string | null,
+    logger?: Logger | null,
+    options?: BackendOptions,
+  ): Promise<void>
+  /**
+   * Resolves to the next challenge hash. As in snarkjs, unless `importPoints` is true the new
+   * file has the contributions and no points, and only another import can use it.
+   */
+  importResponse(
+    oldPtau: FilePath,
+    response: FilePath,
+    newPtau: FilePath,
+    name: string | null | undefined,
+    importPoints: boolean,
+    logger?: Logger | null,
+    options?: ReportOptions,
+  ): Promise<Uint8Array>
+  /** Computes what phase 2 needs. The long one. */
+  preparePhase2(
+    oldPtau: FilePath,
+    newPtau: FilePath,
+    logger?: Logger | null,
+    options?: BackendOptions & MemoryOptions,
+  ): Promise<void>
+  /** Converts a file prepared by a snarkjs older than 0.3. */
+  convert(
+    oldPtau: FilePath,
+    newPtau: FilePath,
+    logger?: Logger | null,
+    options?: BackendOptions,
+  ): Promise<void>
+  /**
+   * Writes `<template>01.ptau` and on, one for every power below the file's, or for `powers`
+   * alone. All are written or none.
+   */
+  truncate(
+    ptau: FilePath,
+    template: FilePath,
+    logger?: Logger | null,
+    options?: ReportOptions & { powers?: number[] },
+  ): Promise<true>
+  /** False for a file that does not verify, the reason to the logger. */
+  verify(ptau: FilePath, logger?: Logger | null, options?: PtauVerifyOptions): Promise<boolean>
+  /** `verbose` is ignored: it is for snarkjs' printing. */
+  exportJson(ptau: FileSource, verbose?: boolean): Promise<Json>
+}
+
+/** snarkjs' `zKey` namespace: phase 2 and the key's exports. `entropy` is as in phase 1. */
+export const zKey: {
+  /**
+   * The initial key of a circuit, not yet safe to prove with: `contribute` to it. Resolves to
+   * the circuit hash.
+   */
+  newZKey(
+    r1cs: FilePath,
+    ptau: FilePath,
+    zkey: FilePath,
+    logger?: Logger | null,
+    options?: SetupOptions,
+  ): Promise<Uint8Array>
+  /** Resolves to the contribution hash. */
+  contribute(
+    oldZkey: FilePath,
+    newZkey: FilePath,
+    name?: string | null,
+    entropy?: string | null,
+    logger?: Logger | null,
+    options?: BackendOptions,
+  ): Promise<Uint8Array>
+  /** As `powersOfTau.beacon`. Resolves to the contribution hash. */
+  beacon(
+    oldZkey: FilePath,
+    newZkey: FilePath,
+    name: string | null | undefined,
+    beaconHash: string,
+    numIterationsExp: number | string,
+    logger?: Logger | null,
+    options?: BackendOptions,
+  ): Promise<Uint8Array>
+  exportBellman(
+    zkey: FilePath,
+    mpcparams: FilePath,
+    logger?: Logger | null,
+    options?: ReportOptions,
+  ): Promise<void>
+  /** Resolves to the contribution hash. */
+  bellmanContribute(
+    curve: CurveLike,
+    challenge: FilePath,
+    response: FilePath,
+    entropy?: string | null,
+    logger?: Logger | null,
+    options?: BackendOptions,
+  ): Promise<Uint8Array>
+  /** False for parameters that do not continue the zkey's contributions. */
+  importBellman(
+    oldZkey: FilePath,
+    mpcparams: FilePath,
+    newZkey: FilePath,
+    name?: string | null,
+    logger?: Logger | null,
+    options?: ReportOptions,
+  ): Promise<boolean>
+  /**
+   * Whether the key follows from the initial one, which nothing here ties to a circuit. False
+   * for a key that does not verify, the reason to the logger.
+   */
+  verifyFromInit(
+    initZkey: FilePath,
+    ptau: FilePath,
+    zkey: FilePath,
+    logger?: Logger | null,
+    options?: ZkeyVerifyOptions,
+  ): Promise<boolean>
+  /**
+   * Whether the key is the circuit's, which costs a setup. `backend` runs that setup; the
+   * checks are always the CPU's.
+   */
+  verifyFromR1cs(
+    r1cs: FilePath,
+    ptau: FilePath,
+    zkey: FilePath,
+    logger?: Logger | null,
+    options?: ZkeyVerifyOptions & Pick<SetupOptions, 'backend' | 'trustPtau'>,
+  ): Promise<boolean>
+  /** snarkjs' verification_key.json, parsed. */
+  exportVerificationKey(
+    zkey: FilePath,
+    logger?: Logger | null,
+    options?: VerifierExportOptions,
+  ): Promise<Json>
+  /**
+   * The source of a verifier contract with snarkjs' interface: snarkrs' own MIT one, on
+   * either curve. `templates` is in snarkjs' place for them and ignored.
+   */
+  exportSolidityVerifier(
+    zkey: FilePath,
+    templates?: unknown,
+    logger?: Logger | null,
+    options?: VerifierExportOptions,
+  ): Promise<string>
+  exportJson(zkey: FilePath): Promise<Json>
+}
+
+/** What `r1cs.info` resolves to: snarkjs' object without its `F`. */
+export interface R1csInfo {
+  n8: number
+  prime: bigint
+  curve: Curve
+  nVars: number
+  nOutputs: number
+  nPubInputs: number
+  nPrvInputs: number
+  nLabels: number
+  nConstraints: number
+  useCustomGates: boolean
+}
+
+/** snarkjs' `r1cs` namespace. */
+export const r1cs: {
+  /** No Plonk counts: snarkjs' `checkAdditions` is ignored. */
+  info(r1cs: FileSource, logger?: Logger | null, options?: ReportOptions): Promise<R1csInfo>
+  /**
+   * Logs every constraint at `info`. Takes the two files, where snarkjs takes the objects it
+   * parsed from them.
+   */
+  print(
+    r1cs: FileSource,
+    sym: FileSource,
+    logger?: Logger | null,
+    options?: ReportOptions,
+  ): Promise<void>
+  exportJson(r1cs: FileSource, logger?: Logger | null, options?: ReportOptions): Promise<Json>
+}
+
+/**
+ * snarkjs' `wtns` namespace. A new witness file is readable by its owner alone. A circuit's
+ * `log()` goes to the logger, where snarkjs prints it.
+ */
+export const wtns: {
+  /** To a file, or into `{type: 'mem'}`, whose `data` it sets. circom 2 circuits only. */
+  calculate(
+    input: Signals,
+    wasm: FileSource,
+    wtns: FilePath | MemFile,
+    options?: WitnessOptions,
+  ): Promise<void>
+  /**
+   * `calculate` with the module's own checks on. `get`, `set` and `trigger` log nothing, as in
+   * snarkjs for a circom 2 circuit.
+   */
+  debug(
+    input: Signals,
+    wasm: FileSource,
+    wtns: FilePath | MemFile,
+    sym: FilePath,
+    options?: WitnessOptions & { get?: boolean; set?: boolean; trigger?: boolean },
+    logger?: Logger | null,
+  ): Promise<void>
+  /** Whether the witness satisfies every constraint; the first it fails goes to the logger. */
+  check(
+    r1cs: FilePath,
+    wtns: FilePath,
+    logger?: Logger | null,
+    options?: ReportOptions,
+  ): Promise<boolean>
+  exportJson(wtns: FileSource): Promise<bigint[]>
+}
+
+/** snarkjs' `curves`, as far as the calls here need a curve: no arithmetic. */
+export const curves: {
+  getCurveFromName(name: string): Promise<Curve>
+  getCurveFromQ(q: bigint | string): Promise<Curve>
+  getCurveFromR(r: bigint | string): Promise<Curve>
+}
+
+export interface FileSection {
+  id: number
+  /** Where its content starts. */
+  offset: number
+  /** Bytes of it in the file, fewer than `declared` in the section a truncated file ends in. */
+  bytes: number
+  declared: number
+}
+
+export interface ContributionInfo {
+  /** As the file labels it, which no hash covers. */
+  type: 'contribution' | 'beacon'
+  name: string | null
+}
+
+/** What `fileInfo` resolves to. The header's fields are absent where it does not read. */
+export interface FileInfo {
+  type: 'ptau' | 'zkey' | 'r1cs' | 'wtns'
+  /** Null for a curve that is neither, or a header that does not read. */
+  curve: CurveName | null
+  bytes: number
+  truncated: boolean
+  declaredSections: number
+  sections: FileSection[]
+  /** ptau and zkey: oldest first. */
+  contributions?: ContributionInfo[] | null
+  /** ptau. */
+  power?: number
+  /** ptau: that of the ceremony it was truncated from. */
+  ceremonyPower?: number
+  /** ptau: whether it is prepared for phase 2. */
+  prepared?: boolean
+  /** ptau: every section there, at the size its power gives. */
+  complete?: boolean
+  /** zkey. */
+  protocol?: 'groth16'
+  /** zkey. */
+  nPublic?: number
+  /** zkey. */
+  domainSize?: number
+  /** zkey and r1cs. */
+  nVars?: number
+  /** r1cs. */
+  nConstraints?: number
+  /** r1cs. */
+  nOutputs?: number
+  /** r1cs. */
+  nPubInputs?: number
+  /** r1cs. */
+  nPrvInputs?: number
+  /** r1cs. */
+  nLabels?: number
+  /** r1cs. */
+  customGates?: boolean
+  /** wtns. */
+  nWitness?: number
+}
+
+/**
+ * What a .ptau, .zkey, .r1cs or .wtns says it is, told apart by content, even of a download
+ * cut short. It checks nothing: see the verifies. Not in snarkjs.
+ */
+export function fileInfo(file: FilePath): Promise<FileInfo>
 
 /**
  * The snarkrs command line in this process: `argv` without the program name. Output goes to
