@@ -499,7 +499,7 @@ fn open<T>(
     }
 }
 
-impl Auto<'static> {
+impl Auto<'_> {
     /// This machine: the pool this runs in, else the global one, and the profile
     /// [`profile::current`] reads.
     pub fn here() -> Self {

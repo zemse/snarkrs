@@ -1,16 +1,13 @@
-//! `groth16 prove` and `fullprove`: load the key, get the witness, prove, verify, write.
+//! `groth16 prove` and `fullprove`: [`snarkrs_lib::pipeline`] under the command line's
+//! options, then the proof written.
 
 use std::path::Path;
 
 use crate::curve::CliCurve;
-use crate::{auto, log, publish, BackendKind, Key, ProveBackend};
-use anyhow::{Context, Result};
-use snarkrs_formats::{wtns::Witness, VerifyingKey};
-use snarkrs_groth16::{
-    prove::{prove, prove_unchecked},
-    verify::verify,
-    ProveError, StageTimings,
-};
+use crate::{auto, log, publish, ProveBackend};
+use anyhow::{anyhow, Result};
+use snarkrs_lib::pipeline::{PipelineError, Refusal};
+use snarkrs_lib::{fullprove, prove_files, ProveOptions, Proved};
 use snarkrs_witness::WitnessError;
 
 use super::groth16::ProveOpts;
@@ -29,311 +26,129 @@ pub(crate) fn run_fullprove<C: CliCurve>(
     public: &Path,
     opts: &ProveOpts,
 ) -> Result<u8> {
-    let generate = || {
-        snarkrs_witness::generate::<C>(generator, input, &native.options())
-            .map_err(anyhow::Error::from)
-    };
-    match run_prove::<C>(
-        zkey,
-        WitnessFrom::Generate(Box::new(generate)),
-        proof,
-        public,
-        opts,
-    ) {
-        Ok(()) => {
-            log::tip_witness();
-            Ok(0)
+    let generate = || snarkrs_witness::generate::<C>(generator, input, &native.options());
+    let proved = match with_options(opts, |o| fullprove::<C, _>(zkey, generate, o))? {
+        Err(PipelineError::Witness(e)) => {
+            return match e.downcast::<WitnessError>() {
+                Ok(e) => Ok(witness_failed(&e)),
+                Err(e) => Err(anyhow!("{e}")),
+            }
         }
-        Err(e) => match e.downcast_ref::<WitnessError>() {
-            Some(we) => Ok(witness_failed(we)),
-            None => Err(e),
-        },
-    }
+        proved => proved.map_err(|e| worded(e, opts))?,
+    };
+    finish(proved, proof, public, opts)?;
+    log::tip_witness();
+    Ok(0)
 }
 
-/// Where `run_prove` gets its witness, in the field `F`.
-pub(crate) enum WitnessFrom<'a, F> {
-    /// A `.wtns`, as `groth16 prove` takes it.
-    File(&'a Path),
-    /// Computed in this process, as `groth16 fullprove` does. Called once the process can
-    /// no longer dump core, while the key loads beside it; a bad input is reported ahead
-    /// of anything wrong with the key.
-    Generate(Box<dyn FnOnce() -> Result<Vec<F>> + 'a>),
-}
-
+/// `groth16 prove`, from a .wtns.
 pub(crate) fn run_prove<C: CliCurve>(
     zkey: &Path,
-    witness: WitnessFrom<C::ScalarField>,
-    proof_out: &Path,
-    public_out: &Path,
+    witness: &Path,
+    proof: &Path,
+    public: &Path,
     opts: &ProveOpts,
 ) -> Result<()> {
-    let ProveOpts {
-        backend,
-        stage_timings,
-        self_verify,
-        ref vkey,
-        fallback,
-        constant_work,
-        threads,
-        subgroup_check,
-    } = *opts;
-    if let Some(n) = threads {
+    let proved = with_options(opts, |o| prove_files::<C>(zkey, witness, o))?;
+    finish(proved.map_err(|e| worded(e, opts))?, proof, public, opts)
+}
+
+/// `prove` under `opts` as the library takes them.
+fn with_options<R>(opts: &ProveOpts, prove: impl FnOnce(&ProveOptions) -> R) -> Result<R> {
+    if let Some(n) = opts.threads {
         crate::set_threads(n)?;
     }
-    // Before the key is read: a backend this binary cannot run, or one that cannot keep
-    // --constant-work's promise, is refused without the load.
-    let backend_of = |kind| C::backend(kind, constant_work);
-    let pool = auto::pool_threads(threads);
-    // A backend that loads the key in one pass (Metal on BN254) is the explicit one, or
-    // `auto`'s where the key's size alone settles it.
-    let one_pass = match backend {
-        ProveBackend::Auto if !subgroup_check => {
-            auto::one_pass::<C>(zkey, constant_work, auto::Residency::OneShot, pool)
-                .map(|(_, load)| load)
-        }
-        _ => crate::one_pass_of::<C>(backend.kind(), constant_work, subgroup_check)?,
-    };
-    // Any other `auto` needs the key and the witness to choose, so it is built below, at
-    // prepare.
-    let explicit = match one_pass {
-        Some(_) => None,
-        None => backend.kind().map(backend_of).transpose()?,
-    };
-    let context = || format!("loading {}", zkey.display());
-    let load = || crate::read_key::<C>(zkey, subgroup_check, &context);
-    // A key the one-pass device has no room for goes to the CPU, as a key refused for memory
-    // at prepare does below.
-    let load_key = || {
-        let one_pass = one_pass.as_deref();
-        crate::load_key(
-            zkey,
-            one_pass,
-            subgroup_check,
-            fallback,
-            constant_work,
-            &context,
-        )
-    };
-    let (generated, witness, key) = match witness {
-        WitnessFrom::File(path) => (None, Some(path), load_key()?),
-        // The key loads on a second thread while the witness is computed on this one: the
-        // wasm calculator runs single threaded, so the load's parallel decode has the rest
-        // of the machine. A witness error still wins, once the load has been waited out.
-        WitnessFrom::Generate(generate) => {
-            let (w, pk) = std::thread::scope(|s| {
-                let pk = s.spawn(load_key);
-                let w = generate().map(Witness::<C>::from);
-                (w, pk.join().expect("the key load does not panic"))
-            });
-            (Some(w?), None, pk?)
-        }
-    };
-    let (n_public, n_vars) = (key.n_public(), key.n_vars());
-    // `n_public` comes from the zkey and decides how much of the witness is written to
-    // public.json. A key that overstates it publishes private wires, and its own vk agrees
-    // with it, so self-verify cannot tell. An independent vkey can: its IC has exactly one
-    // point per public input plus the constant wire.
-    let vk = vkey
-        .as_deref()
-        .map(|path| {
-            VerifyingKey::<C>::from_json(path)
-                .with_context(|| format!("loading {}", path.display()))
-        })
-        .transpose()?;
-    match &vk {
-        Some(vk) => anyhow::ensure!(
-            vk.ic.len() == n_public + 1,
-            "the zkey says {n_public} public inputs and the vkey says {}; they are not the \
+    let pool = auto::pool_threads(opts.threads);
+    Ok(prove(&ProveOptions {
+        backend: opts.backend.into(),
+        // A named backend asks no profile, and says nothing of one.
+        auto: (opts.backend == ProveBackend::Auto).then(|| auto::here(pool)),
+        constant_work: opts.constant_work,
+        subgroup_check: opts.subgroup_check,
+        self_verify: opts.self_verify,
+        fallback: opts.fallback,
+        vkey: opts.vkey.as_deref(),
+        report: &log::event,
+    }))
+}
+
+/// A refusal or a failure in the command line's words, its flags and its files.
+fn worded(e: PipelineError, opts: &ProveOpts) -> anyhow::Error {
+    match e {
+        PipelineError::Refused(Refusal::PublicCount { zkey, vkey }) => anyhow!(
+            "the zkey says {zkey} public inputs and the vkey says {vkey}; they are not the \
              same circuit, and proving would write {} to public.json",
-            vk.ic.len() - 1,
-            if n_public + 1 > vk.ic.len() {
+            if zkey > vkey {
                 "private wires"
             } else {
                 "too few signals"
             }
         ),
-        // With no vkey, the one lie that can be refused without one: a key that calls every
-        // wire public would write the whole witness out.
-        None => anyhow::ensure!(
-            n_public + 1 < n_vars,
-            "the zkey declares all {} witness wires public, so public.json would hold the \
-             entire witness; pass --vkey to confirm the circuit really has no private inputs",
-            n_vars - 1
+        PipelineError::Refused(Refusal::AllPublic { wires }) => anyhow!(
+            "the zkey declares all {wires} witness wires public, so public.json would hold the \
+             entire witness; pass --vkey to confirm the circuit really has no private inputs"
         ),
-    }
-    let owned = match (generated, witness) {
-        (Some(w), _) => {
-            // A generator built from another circuit, which a .wtns cannot be checked for
-            // until the prover trips over it.
-            anyhow::ensure!(
-                w.len() == n_vars,
-                "the witness generator produced {} wires and the zkey has {}: they are not \
-                 the same circuit",
-                w.len(),
-                n_vars
-            );
-            w
-        }
-        (None, Some(path)) => {
-            Witness::<C>::load(path).with_context(|| format!("loading {}", path.display()))?
-        }
-        (None, None) => unreachable!("a witness is either a file or generated"),
-    };
-    let w: &[C::ScalarField] = &owned;
-    // Checked here, not at the slice below, so a witness that does not match the key costs
-    // the load and nothing else. On a large circuit the proof is tens of seconds.
-    anyhow::ensure!(
-        w.len() > n_public,
-        "witness has {} entries, too short for {n_public} public signals",
-        w.len()
-    );
-    // A key the device has no room for is refused before anything is uploaded and would be
-    // refused again, so under --fallback it goes straight to the CPU, as a proof refused for
-    // memory does.
-    let circuit = match key {
-        Key::Prepared(circuit) => circuit,
-        Key::Loaded(pk) => {
-            let prover = match explicit {
-                Some(prover) => prover,
-                None => C::auto(&pk, w, constant_work, auto::Residency::OneShot, pool)?.1,
-            };
-            match prover.prepare(*pk) {
-                Err(e @ ProveError::DeviceMemory { .. }) if fallback => {
-                    let cause = crate::fallback::Cause::DeviceMemory(e.to_string());
-                    eprintln!(
-                        "warning: the {} proof {cause}; proving on the cpu",
-                        prover.name()
-                    );
-                    backend_of(BackendKind::Cpu)?.prepare(load()?)?
-                }
-                prepared => prepared?,
-            }
-        }
-    };
-
-    // Stage 10's blinders come from the OS CSPRNG. Nothing on this command offers a seed
-    // override: a reused (r, s) across two proofs of different witnesses leaks the witness.
-    // `snarkrs trace` does fix them, and writes no proof.json for exactly that reason.
-    let mut rng = ark_std::rand::thread_rng();
-    let mut t = StageTimings::default();
-    let started = std::time::Instant::now();
-    // Verify before writing, not after, so a bad proof never reaches the filesystem where
-    // something downstream might pick it up. `prove` does it, and validates the proof's
-    // points first; see its docs for why that check is also what keeps a hostile key from
-    // reading the witness out of `C`.
-    // Set when the proof came from the CPU fallback, so --stage-timings names the backend
-    // that actually produced the numbers it prints.
-    let fell_back = std::cell::Cell::new(false);
-    let proof = if self_verify {
-        let attempt = if fallback {
-            crate::fallback::prove_with_fallback(
-                circuit.as_ref(),
-                w,
-                &mut rng,
-                &mut t,
-                || {
-                    // The key moved into the accelerator at prepare, so the CPU loads its
-                    // own. Under --constant-work the fallback keeps the promise too.
-                    Ok(backend_of(BackendKind::Cpu)?.prepare(load()?)?)
-                },
-                &mut |step| {
-                    use crate::fallback::Fallback::*;
-                    if matches!(step, Cpu { .. } | Refused { .. }) {
-                        fell_back.set(true);
-                    }
-                    match step {
-                        Retry { backend, cause } => eprintln!(
-                            "warning: the {backend} proof {cause}; proving again on {backend}"
-                        ),
-                        Refused { backend, cause } => {
-                            eprintln!("warning: the {backend} proof {cause}; proving on the cpu")
-                        }
-                        Cpu { backend, cause } => eprintln!(
-                            "warning: the second {backend} proof {cause}; proving on the cpu"
-                        ),
-                        DeviceSuspect { backend } => eprintln!(
-                            "warning: the cpu proof verified, so {backend} failed the same \
-                             proof twice; treat that device as suspect"
-                        ),
-                    }
-                },
-            )
-        } else {
-            prove(circuit.as_ref(), w, &mut rng, &mut t).map_err(Into::into)
-        };
+        PipelineError::Vkey(e) => anyhow!(
+            "the proof verifies against the zkey's own key but not against --vkey ({e}). \
+             Nothing has been written. The two keys disagree, or the zkey was misread."
+        ),
         // No hint to turn the check off: from a hostile key, an unverified proof is what
         // carries the witness out (`prove`'s docs).
-        attempt.map_err(|e| {
-            e.context(
+        e @ (PipelineError::Prove(_) | PipelineError::Fallback(_)) if opts.self_verify => {
+            anyhow::Error::from(e).context(
                 "Nothing has been written. A proof that fails its own key is a wrong witness, a \
                  bad key or a faulty backend: check the witness with `snarkrs wtns check`, the \
                  key with `snarkrs zkey verify` against the circuit and the ptau, and retry \
                  with --backend cpu.",
             )
-        })?
-    } else {
-        prove_unchecked(circuit.as_ref(), w, &mut rng, &mut t)?
-    };
-    let elapsed = started.elapsed();
-
-    // The public signals are the witness prefix, which is what snarkjs publishes. Taken
-    // from the witness rather than copied from an existing public.json so that `prove`
-    // needs nothing but the zkey and the witness.
-    let public = &w[1..=n_public];
-    if let (true, Some(vk)) = (self_verify, &vk) {
-        verify(vk, public, &proof).map_err(|e| {
-            anyhow::anyhow!(
-                "the proof verifies against the zkey's own key but not against --vkey ({e}). \
-                 Nothing has been written. The two keys disagree, or the zkey was misread."
-            )
-        })?;
+        }
+        e => e.into(),
     }
+}
 
+/// proof.json and public.json, and what `--stage-timings` prints.
+fn finish<C: CliCurve>(
+    proved: Proved<C>,
+    proof_out: &Path,
+    public_out: &Path,
+    opts: &ProveOpts,
+) -> Result<()> {
     // As one set, so a failure on public.json does not leave a new proof beside the old
     // signals, as snarkjs can.
-    publish::publish_proof(proof_out, &proof, public_out, public)?;
-    // Written out, so the in-memory copy has nothing left to do. `Witness` zeroes it as
-    // it drops, and the backend's own scratch (H, stage 0's B and C) is zeroed by
-    // `snarkrs-groth16` as it drops.
-
-    if stage_timings {
-        let total = elapsed.as_micros() as u64;
-        let known =
-            t.gather_us + t.ntt_us + t.pointwise_us + t.msm_us + t.assemble_us + t.verify_us;
-        let chosen = match backend {
-            ProveBackend::Auto => ", auto",
-            _ => "",
-        };
-        match fell_back.get() {
-            true => println!(
-                "backend        cpu (fallback from {}{chosen})",
-                circuit.backend_name()
-            ),
-            false if chosen.is_empty() => println!("backend        {}", circuit.backend_name()),
-            false => println!("backend        {} (auto)", circuit.backend_name()),
-        }
-        println!("domain size    {}", circuit.domain_size());
-        println!("gather      us {:>10}", t.gather_us);
-        println!("ntt         us {:>10}", t.ntt_us);
-        println!("pointwise   us {:>10}", t.pointwise_us);
-        println!("msm         us {:>10}", t.msm_us);
-        println!("assemble    us {:>10}", t.assemble_us);
-        println!("verify      us {:>10}", t.verify_us);
-        // Only under `G16_MSM_SERIAL=1` on the cpu backend, where `msm` above is their sum,
-        // so they are not added to `attributed` again.
-        if let Some(m) = t.msm_split {
-            println!("msm a       us {:>10}", m.a_us);
-            println!("msm b_g2    us {:>10}", m.b_g2_us);
-            println!("msm b_g1    us {:>10}", m.b_g1_us);
-            println!("msm l       us {:>10}", m.l_us);
-            println!("msm h       us {:>10}", m.h_us);
-        }
-        // Attributed and total are printed separately rather than one being derived from
-        // the other, so any stage that forgets to report shows up as a gap.
-        println!("attributed  us {:>10}", known);
-        println!("total       us {:>10}", total);
-        println!("proved in {:.1} ms", elapsed.as_secs_f64() * 1000.0);
+    publish::publish_proof(proof_out, &proved.proof, public_out, &proved.public)?;
+    if !opts.stage_timings {
+        return Ok(());
     }
+    let t = proved.timings;
+    let total = proved.elapsed.as_micros() as u64;
+    let known = t.gather_us + t.ntt_us + t.pointwise_us + t.msm_us + t.assemble_us + t.verify_us;
+    let auto = opts.backend == ProveBackend::Auto;
+    match proved.fell_back_from {
+        Some(from) if auto => println!("backend        cpu (fallback from {from}, auto)"),
+        Some(from) => println!("backend        cpu (fallback from {from})"),
+        None if auto => println!("backend        {} (auto)", proved.backend),
+        None => println!("backend        {}", proved.backend),
+    }
+    println!("domain size    {}", proved.domain_size);
+    println!("gather      us {:>10}", t.gather_us);
+    println!("ntt         us {:>10}", t.ntt_us);
+    println!("pointwise   us {:>10}", t.pointwise_us);
+    println!("msm         us {:>10}", t.msm_us);
+    println!("assemble    us {:>10}", t.assemble_us);
+    println!("verify      us {:>10}", t.verify_us);
+    // Only under `G16_MSM_SERIAL=1` on the cpu backend, where `msm` above is their sum,
+    // so they are not added to `attributed` again.
+    if let Some(m) = t.msm_split {
+        println!("msm a       us {:>10}", m.a_us);
+        println!("msm b_g2    us {:>10}", m.b_g2_us);
+        println!("msm b_g1    us {:>10}", m.b_g1_us);
+        println!("msm l       us {:>10}", m.l_us);
+        println!("msm h       us {:>10}", m.h_us);
+    }
+    // Attributed and total are printed separately rather than one being derived from
+    // the other, so any stage that forgets to report shows up as a gap.
+    println!("attributed  us {:>10}", known);
+    println!("total       us {:>10}", total);
+    println!("proved in {:.1} ms", proved.elapsed.as_secs_f64() * 1000.0);
     Ok(())
 }

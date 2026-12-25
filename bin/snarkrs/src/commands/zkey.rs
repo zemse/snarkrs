@@ -11,9 +11,9 @@ use snarkrs_ceremony::{
     bellman, contribute as zkey_mpc, contribute::Phase2Record, phase1, setup, solidity, vkey,
     CeremonyError, ContributionKind, KeySource,
 };
-use snarkrs_field::bls12_381::Bls12_381;
-use snarkrs_field::{Bn254, CurveId};
+use snarkrs_field::CurveId;
 use snarkrs_formats::{calldata, export_json, probe, Blinding};
+use snarkrs_lib::on_curve;
 
 use super::{
     curve_or_bn254, entropy_or_prompt, watch_contribution, CeremonyBackend, ContributeBackend,
@@ -340,12 +340,9 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
             backend,
         } => {
             let name = contributor.name.as_deref();
-            match curve_or_bn254(probe::zkey_curve(&zkey)) {
-                CurveId::Bn254 => zkey_contribute::<Bn254>(&zkey, &out, name, entropy, backend),
-                CurveId::Bls12_381 => {
-                    zkey_contribute::<Bls12_381>(&zkey, &out, name, entropy, backend)
-                }
-            }?;
+            on_curve!(curve_or_bn254(probe::zkey_curve(&zkey)), C => {
+                zkey_contribute::<C>(&zkey, &out, name, entropy, backend)
+            })?;
         }
         ZkeyCmd::Beacon {
             zkey,
@@ -358,10 +355,9 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
             let (hash, exp) = phase1::parse_beacon_args(&beacon_hash, &num_iterations_exp)?;
             let name = contributor.name.as_deref();
             let beacon = (hash.as_slice(), exp);
-            match curve_or_bn254(probe::zkey_curve(&zkey)) {
-                CurveId::Bn254 => zkey_beacon::<Bn254>(&zkey, &out, name, beacon, backend),
-                CurveId::Bls12_381 => zkey_beacon::<Bls12_381>(&zkey, &out, name, beacon, backend),
-            }?;
+            on_curve!(curve_or_bn254(probe::zkey_curve(&zkey)), C => {
+                zkey_beacon::<C>(&zkey, &out, name, beacon, backend)
+            })?;
         }
         ZkeyCmd::Verify { cmd } => {
             // The L and H checks run on the CPU whatever `--backend` says, because a device
@@ -379,10 +375,7 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
                     curve_or_bn254(probe::zkey_curve(zkey))
                 }
             };
-            let (report, zkey) = match curve {
-                CurveId::Bn254 => zkey_verify::<Bn254>(&cmd, method),
-                CurveId::Bls12_381 => zkey_verify::<Bls12_381>(&cmd, method),
-            }?;
+            let (report, zkey) = on_curve!(curve, C => zkey_verify::<C>(&cmd, method))?;
             let report = match report {
                 Ok(r) => r,
                 Err(e) => {
@@ -488,10 +481,9 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
         ZkeyCmd::Export {
             cmd: ZkeyExportCmd::Bellman { zkey, out },
         } => {
-            match curve_or_bn254(probe::zkey_curve(&zkey)) {
-                CurveId::Bn254 => bellman::export_bellman::<Bn254>(&zkey, &out),
-                CurveId::Bls12_381 => bellman::export_bellman::<Bls12_381>(&zkey, &out),
-            }
+            on_curve!(curve_or_bn254(probe::zkey_curve(&zkey)), C => {
+                bellman::export_bellman::<C>(&zkey, &out)
+            })
             .with_context(|| format!("exporting from {}", zkey.display()))?;
             log::debug(format!("wrote {}", out.display()));
         }
@@ -542,12 +534,9 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
                     backend,
                 },
         } => {
-            let hash = match cli::check_curve(&curve)? {
-                CurveId::Bn254 => bellman_contribute::<Bn254>(&input, &output, entropy, backend),
-                CurveId::Bls12_381 => {
-                    bellman_contribute::<Bls12_381>(&input, &output, entropy, backend)
-                }
-            }?;
+            let hash = on_curve!(cli::check_curve(&curve)?, C => {
+                bellman_contribute::<C>(&input, &output, entropy, backend)
+            })?;
             log::info(log::format_hash(&hash, "Contribution Hash: "));
             log::debug(format!("wrote {}", output.display()));
         }
@@ -561,12 +550,9 @@ pub(crate) fn run(cmd: ZkeyCmd) -> Result<u8> {
                 },
         } => {
             let name = contributor.name.as_deref();
-            let imported = match curve_or_bn254(probe::zkey_curve(&zkey)) {
-                CurveId::Bn254 => bellman::import_bellman::<Bn254>(&zkey, &mpcparams, &out, name),
-                CurveId::Bls12_381 => {
-                    bellman::import_bellman::<Bls12_381>(&zkey, &mpcparams, &out, name)
-                }
-            };
+            let imported = on_curve!(curve_or_bn254(probe::zkey_curve(&zkey)), C => {
+                bellman::import_bellman::<C>(&zkey, &mpcparams, &out, name)
+            });
             match imported {
                 Ok(report) => log::debug(format!(
                     "{} contributions imported onto {}, written to {}",

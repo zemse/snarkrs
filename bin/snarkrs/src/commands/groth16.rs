@@ -12,8 +12,9 @@ use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::{probe, Strictness, VerifyingKey};
 use snarkrs_groth16::verify::{verify, VerifyError};
+use snarkrs_lib::on_curve;
 
-use super::prove::{run_fullprove, run_prove, WitnessFrom};
+use super::prove::{run_fullprove, run_prove};
 use super::{curve_or_bn254, CeremonyBackend, Native};
 
 /// `groth16 prove`'s options of ours, which `fullprove` takes too.
@@ -190,12 +191,9 @@ pub(crate) fn run(cmd: Groth16Cmd) -> Result<u8> {
                 },
                 ..setup::SetupOptions::default()
             };
-            match curve_or_bn254(probe::r1cs_curve(&r1cs)) {
-                CurveId::Bn254 => groth16_setup::<Bn254>(&r1cs, &ptau, &out, backend, &options),
-                CurveId::Bls12_381 => {
-                    groth16_setup::<Bls12_381>(&r1cs, &ptau, &out, backend, &options)
-                }
-            }
+            on_curve!(curve_or_bn254(probe::r1cs_curve(&r1cs)), C => {
+                groth16_setup::<C>(&r1cs, &ptau, &out, backend, &options)
+            })
         }
         Groth16Cmd::Prove {
             zkey,
@@ -204,14 +202,9 @@ pub(crate) fn run(cmd: Groth16Cmd) -> Result<u8> {
             public,
             opts,
             protocol: _,
-        } => match curve_or_bn254(probe::zkey_curve(&zkey)) {
-            CurveId::Bn254 => {
-                run_prove::<Bn254>(&zkey, WitnessFrom::File(&witness), &proof, &public, &opts)
-            }
-            CurveId::Bls12_381 => {
-                run_prove::<Bls12_381>(&zkey, WitnessFrom::File(&witness), &proof, &public, &opts)
-            }
-        }
+        } => on_curve!(curve_or_bn254(probe::zkey_curve(&zkey)), C => {
+            run_prove::<C>(&zkey, &witness, &proof, &public, &opts)
+        })
         .map(|()| 0),
         Groth16Cmd::Fullprove {
             input,
@@ -221,14 +214,9 @@ pub(crate) fn run(cmd: Groth16Cmd) -> Result<u8> {
             public,
             opts,
             native,
-        } => match curve_or_bn254(probe::zkey_curve(&zkey)) {
-            CurveId::Bn254 => {
-                run_fullprove::<Bn254>(&input, &wasm, &native, &zkey, &proof, &public, &opts)
-            }
-            CurveId::Bls12_381 => {
-                run_fullprove::<Bls12_381>(&input, &wasm, &native, &zkey, &proof, &public, &opts)
-            }
-        },
+        } => on_curve!(curve_or_bn254(probe::zkey_curve(&zkey)), C => {
+            run_fullprove::<C>(&input, &wasm, &native, &zkey, &proof, &public, &opts)
+        }),
         Groth16Cmd::Verify {
             vkey,
             public,

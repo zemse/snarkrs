@@ -6,9 +6,8 @@ use crate::{cli, log, publish};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use snarkrs_ceremony::{r1cs::R1cs, r1cs_export, sym::Syms, CeremonyCurve};
-use snarkrs_field::bls12_381::Bls12_381;
-use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::probe;
+use snarkrs_lib::on_curve;
 
 use super::{curve_or_bn254, CliLog};
 
@@ -55,10 +54,7 @@ pub(crate) fn run(cmd: R1csCmd) -> Result<u8> {
             cmd: R1csExportCmd::Json { r1cs, .. },
         } => r1cs,
     };
-    match curve_or_bn254(probe::r1cs_curve(path)) {
-        CurveId::Bn254 => run_r1cs_of::<Bn254>(cmd),
-        CurveId::Bls12_381 => run_r1cs_of::<Bls12_381>(cmd),
-    }
+    on_curve!(curve_or_bn254(probe::r1cs_curve(path)), C => run_r1cs_of::<C>(cmd))
 }
 
 /// The r1cs commands on a circuit over `C`'s scalar field.

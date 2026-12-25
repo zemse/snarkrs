@@ -5,10 +5,9 @@ use std::path::Path;
 use crate::curve::CliCurve;
 use crate::{publish, BackendKind, Key};
 use anyhow::{Context, Result};
-use snarkrs_field::bls12_381::Bls12_381;
-use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::{probe, wtns::Witness};
 use snarkrs_groth16::{prove::prove_trace, StageTimings};
+use snarkrs_lib::on_curve;
 
 use super::curve_or_bn254;
 
@@ -19,10 +18,9 @@ pub(crate) fn run(
     backend: BackendKind,
     out: Option<&Path>,
 ) -> Result<u8> {
-    match curve_or_bn254(probe::zkey_curve(zkey)) {
-        CurveId::Bn254 => run_trace::<Bn254>(zkey, witness, backend, out),
-        CurveId::Bls12_381 => run_trace::<Bls12_381>(zkey, witness, backend, out),
-    }
+    on_curve!(curve_or_bn254(probe::zkey_curve(zkey)), C => {
+        run_trace::<C>(zkey, witness, backend, out)
+    })
     .map(|()| 0)
 }
 

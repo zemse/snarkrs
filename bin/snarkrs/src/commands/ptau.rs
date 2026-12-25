@@ -11,9 +11,8 @@ use snarkrs_ceremony::{
     challenge, phase1, prepare, ptau as ptau_file, ptau_export, spill::Spill, CeremonyCurve,
     CeremonyError, KeySource,
 };
-use snarkrs_field::bls12_381::Bls12_381;
-use snarkrs_field::{Bn254, CurveId};
 use snarkrs_formats::probe;
+use snarkrs_lib::on_curve;
 
 use super::{
     curve_or_bn254, entropy_or_prompt, watch_contribution, CeremonyBackend, CliLog,
@@ -215,11 +214,8 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
                 .filter(|p| (1..=28).contains(p))
                 .ok_or_else(|| anyhow::anyhow!("Power must be between 1 and 28"))?;
             let out = out.unwrap_or_else(|| format!("powersOfTau{power}_0000.ptau").into());
-            let challenge = match curve {
-                CurveId::Bn254 => phase1::ptau_new::<Bn254>(power, &out),
-                CurveId::Bls12_381 => phase1::ptau_new::<Bls12_381>(power, &out),
-            }
-            .with_context(|| format!("writing {}", out.display()))?;
+            let challenge = on_curve!(curve, C => phase1::ptau_new::<C>(power, &out))
+                .with_context(|| format!("writing {}", out.display()))?;
             log::info(log::format_hash(&challenge, "First Contribution Hash:"));
             log::debug(format!("wrote {}", out.display()));
         }
@@ -231,12 +227,9 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
             backend,
         } => {
             let name = contributor.name.as_deref();
-            match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => ptau_contribute::<Bn254>(&ptau, &out, name, entropy, backend),
-                CurveId::Bls12_381 => {
-                    ptau_contribute::<Bls12_381>(&ptau, &out, name, entropy, backend)
-                }
-            }?;
+            on_curve!(curve_or_bn254(probe::ptau_curve(&ptau)), C => {
+                ptau_contribute::<C>(&ptau, &out, name, entropy, backend)
+            })?;
         }
         PtauCmd::Beacon {
             ptau,
@@ -249,34 +242,30 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
             let (hash, exp) = phase1::parse_beacon_args(&beacon_hash, &num_iterations_exp)?;
             let name = contributor.name.as_deref();
             let beacon = (hash.as_slice(), exp);
-            match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => ptau_beacon::<Bn254>(&ptau, &out, name, beacon, backend),
-                CurveId::Bls12_381 => ptau_beacon::<Bls12_381>(&ptau, &out, name, beacon, backend),
-            }?;
+            on_curve!(curve_or_bn254(probe::ptau_curve(&ptau)), C => {
+                ptau_beacon::<C>(&ptau, &out, name, beacon, backend)
+            })?;
         }
         PtauCmd::Prepare {
             cmd: PrepareCmd::Phase2 { ptau, out, backend },
         } => {
-            match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => prepare_phase2::<Bn254>(&ptau, &out, backend),
-                CurveId::Bls12_381 => prepare_phase2::<Bls12_381>(&ptau, &out, backend),
-            }?;
+            on_curve!(curve_or_bn254(probe::ptau_curve(&ptau)), C => {
+                prepare_phase2::<C>(&ptau, &out, backend)
+            })?;
             log::debug(format!("wrote {}", out.display()));
         }
         PtauCmd::Convert { ptau, out, backend } => {
-            match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => ptau_convert::<Bn254>(&ptau, &out, backend),
-                CurveId::Bls12_381 => ptau_convert::<Bls12_381>(&ptau, &out, backend),
-            }?;
+            on_curve!(curve_or_bn254(probe::ptau_curve(&ptau)), C => {
+                ptau_convert::<C>(&ptau, &out, backend)
+            })?;
             log::debug(format!("wrote {}", out.display()));
         }
         PtauCmd::Verify { ptau, strict } => {
             let verified = progress::watch(|progress| {
                 let options = strict.ptau(progress);
-                match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                    CurveId::Bn254 => phase1::verify::<Bn254>(&ptau, &options),
-                    CurveId::Bls12_381 => phase1::verify::<Bls12_381>(&ptau, &options),
-                }
+                on_curve!(curve_or_bn254(probe::ptau_curve(&ptau)), C => {
+                    phase1::verify::<C>(&ptau, &options)
+                })
             });
             let report = match verified {
                 Ok(r) => r,
@@ -321,10 +310,9 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
         }
         PtauCmd::Truncate { ptau, powers } => {
             let template = ptau_export::truncate_template(&ptau);
-            let written = match curve_or_bn254(probe::ptau_curve(Path::new(&ptau))) {
-                CurveId::Bn254 => truncate::<Bn254>(&ptau, &template, &powers),
-                CurveId::Bls12_381 => truncate::<Bls12_381>(&ptau, &template, &powers),
-            }?;
+            let written = on_curve!(curve_or_bn254(probe::ptau_curve(Path::new(&ptau))), C => {
+                truncate::<C>(&ptau, &template, &powers)
+            })?;
             for path in written {
                 log::debug(format!("wrote {}", path.display()));
             }
@@ -332,10 +320,9 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
         PtauCmd::Export {
             cmd: PtauExportCmd::Challenge { ptau, out },
         } => {
-            let report = match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => challenge::export_challenge::<Bn254>(&ptau, &out),
-                CurveId::Bls12_381 => challenge::export_challenge::<Bls12_381>(&ptau, &out),
-            }
+            let report = on_curve!(curve_or_bn254(probe::ptau_curve(&ptau)), C => {
+                challenge::export_challenge::<C>(&ptau, &out)
+            })
             .with_context(|| format!("exporting from {}", ptau.display()))?;
             log::info(log::format_hash(
                 &report.last_response_hash,
@@ -350,10 +337,9 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
         PtauCmd::Export {
             cmd: PtauExportCmd::Json { ptau, out },
         } => {
-            match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => export_ptau_json::<Bn254>(&ptau, &out),
-                CurveId::Bls12_381 => export_ptau_json::<Bls12_381>(&ptau, &out),
-            }
+            on_curve!(curve_or_bn254(probe::ptau_curve(&ptau)), C => {
+                export_ptau_json::<C>(&ptau, &out)
+            })
             .with_context(|| format!("exporting from {}", ptau.display()))?;
             log::debug(format!("wrote {}", out.display()));
         }
@@ -370,14 +356,9 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
             let curve = cli::check_curve(&curve)?;
             let response =
                 response.unwrap_or_else(|| cli::change_ext(&challenge, "response").into());
-            let report = match curve {
-                CurveId::Bn254 => {
-                    challenge_contribute::<Bn254>(&challenge, &response, entropy, backend)
-                }
-                CurveId::Bls12_381 => {
-                    challenge_contribute::<Bls12_381>(&challenge, &response, entropy, backend)
-                }
-            }?;
+            let report = on_curve!(curve, C => {
+                challenge_contribute::<C>(&challenge, &response, entropy, backend)
+            })?;
             log::debug(format!("Power to tau size: {}", report.power));
             log::info(log::format_hash(
                 &report.claimed_previous_response,
@@ -406,12 +387,9 @@ pub(crate) fn run(cmd: PtauCmd) -> Result<u8> {
         } => {
             let name = contributor.name.as_deref();
             let points = !nopoints;
-            let report = match curve_or_bn254(probe::ptau_curve(&ptau)) {
-                CurveId::Bn254 => import_response::<Bn254>(&ptau, &response, &out, name, points),
-                CurveId::Bls12_381 => {
-                    import_response::<Bls12_381>(&ptau, &response, &out, name, points)
-                }
-            }
+            let report = on_curve!(curve_or_bn254(probe::ptau_curve(&ptau)), C => {
+                import_response::<C>(&ptau, &response, &out, name, points)
+            })
             .with_context(|| format!("importing {}", response.display()))?;
             // Without the points there is no next challenge to hash, only the `0xff`
             // placeholder, and snarkjs prints no line for it.

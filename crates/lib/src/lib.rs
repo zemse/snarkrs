@@ -48,7 +48,12 @@
 //! ```
 //!
 //! Swap [`CpuBackend`] for `snarkrs_lib::metal::MetalBackend`, `snarkrs_lib::cuda::CudaBackend` or
-//! `snarkrs_lib::wgpu::WgpuProver` to change where it runs.
+//! `snarkrs_lib::wgpu::WgpuProver` to change where it runs, or open one by name with
+//! [`ProveCurve::backend`]. [`auto::Auto`] picks one by the size of the proof.
+//!
+//! [`fullprove`] and [`prove_files`] are the whole of `snarkrs groth16 fullprove` and `prove`
+//! in a call: the key, the witness, the backend, its fallback to the CPU and the checks around
+//! them, with the proof and the public signals in memory.
 //!
 //! # BLS12-381
 //!
@@ -58,26 +63,26 @@
 //! `metal` on macOS on its own Metal backend (`bls12_381::MetalBackend`), with `cuda` on its
 //! own CUDA backend (`bls12_381::CudaBackend`) and with `wgpu` on its own WebGPU backend
 //! (`bls12_381::WgpuProver`). [`formats::probe`] reads which curve a file is on, as snarkjs
-//! does, so a caller that takes either can dispatch on it:
+//! does, from a path or from bytes, and [`on_curve!`] runs one generic call on it:
 //!
 //! ```no_run
-//! use snarkrs_lib::bls12_381::Bls12_381;
-//! use snarkrs_lib::{formats::probe, prove, verify, Backend, CpuBackend, CurveId, ProvingKey};
+//! use snarkrs_lib::{formats::probe, on_curve, prove, verify, Backend, CpuBackend, ProvingKey};
 //! use snarkrs_lib::{StageTimings, Witness};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let zkey = std::path::Path::new("circuit.zkey");
-//! assert_eq!(probe::zkey_curve(zkey)?, CurveId::Bls12_381);
-//! let pk = ProvingKey::<Bls12_381>::load(zkey)?;
-//! let n_public = pk.n_public;
-//! let circuit = CpuBackend::<Bls12_381>::new().prepare(pk)?;
+//! on_curve!(probe::zkey_curve(zkey)?, C => {
+//!     let pk = ProvingKey::<C>::load(zkey)?;
+//!     let n_public = pk.n_public;
+//!     let circuit = CpuBackend::<C>::new().prepare(pk)?;
 //!
-//! let w = Witness::<Bls12_381>::load("circuit.wtns".as_ref())?;
-//! let mut t = StageTimings::default();
-//! let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut t)?;
-//! verify(&circuit.key().vk, &w[1..=n_public], &proof)?;
-//! snarkrs_lib::json::write_proof("proof.json".as_ref(), &proof)?;
-//! snarkrs_lib::json::write_public("public.json".as_ref(), &w[1..=n_public])?;
+//!     let w = Witness::<C>::load("circuit.wtns".as_ref())?;
+//!     let mut t = StageTimings::default();
+//!     let proof = prove(circuit.as_ref(), &w, &mut snarkrs_lib::rand::thread_rng(), &mut t)?;
+//!     verify(&circuit.key().vk, &w[1..=n_public], &proof)?;
+//!     snarkrs_lib::write_proof("proof.json".as_ref(), &proof)?;
+//!     snarkrs_lib::write_public("public.json".as_ref(), &w[1..=n_public])?;
+//! });
 //! # Ok(())
 //! # }
 //! ```
@@ -86,6 +91,7 @@ pub mod auto;
 pub mod backend;
 pub mod fallback;
 pub mod json;
+pub mod pipeline;
 pub mod profile;
 mod report;
 
@@ -118,6 +124,7 @@ pub use ark_std::rand;
 pub use backend::{BackendChoice, BackendError, BackendKind, ProveCurve};
 pub use fallback::prove_with_fallback;
 pub use json::{read_proof, read_public, write_proof, write_public, FileError};
+pub use pipeline::{fullprove, prove_files, PipelineError, ProveOptions, Proved};
 pub use report::{Event, Report};
 pub use snarkrs_field::{Bn254, Curve, CurveId, Fr};
 pub use snarkrs_formats::{
@@ -131,6 +138,34 @@ pub use snarkrs_groth16::{
     verify::{verify, verify_cached, verify_cached_with, verify_with, PreparedKey, VerifyError},
     Backend, Groth16Curve, MsmSplit, PreparedCircuit, Proof, ProveError, StageTimings,
 };
+
+/// `body` with `C` the curve type a [`CurveId`] names, so one generic call serves a file on
+/// either curve. Both arms are compiled and must be of one type.
+///
+/// ```no_run
+/// use snarkrs_lib::{formats::probe, on_curve, ProvingKey};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let zkey = std::path::Path::new("circuit.zkey");
+/// let n_public = on_curve!(probe::zkey_curve(zkey)?, C => ProvingKey::<C>::load(zkey)?.n_public);
+/// # Ok(())
+/// # }
+/// ```
+#[macro_export]
+macro_rules! on_curve {
+    ($id:expr, $C:ident => $body:expr) => {
+        match $id {
+            $crate::CurveId::Bn254 => {
+                type $C = $crate::Bn254;
+                $body
+            }
+            $crate::CurveId::Bls12_381 => {
+                type $C = $crate::bls12_381::Bls12_381;
+                $body
+            }
+        }
+    };
+}
 
 /// BLS12-381's curve types and its GPU backends.
 pub mod bls12_381 {

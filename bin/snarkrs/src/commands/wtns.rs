@@ -7,9 +7,9 @@ use crate::{cli, log, publish};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use snarkrs_ceremony::wtns_check;
-use snarkrs_field::bls12_381::Bls12_381;
-use snarkrs_field::{Bn254, CurveId};
+use snarkrs_field::CurveId;
 use snarkrs_formats::{export_json, probe};
+use snarkrs_lib::on_curve;
 #[cfg(feature = "witness-wasm")]
 use snarkrs_witness::Input;
 use snarkrs_witness::{native, WitnessError};
@@ -161,10 +161,7 @@ fn wasm_witness_to_file(
     out: &Path,
 ) -> Result<(), WitnessError> {
     let calc = calculator(wasm, limit)?;
-    match wasm_curve(&calc)? {
-        CurveId::Bn254 => write_witness::<Bn254>(&calc, input, sanity_check, out),
-        CurveId::Bls12_381 => write_witness::<Bls12_381>(&calc, input, sanity_check, out),
-    }
+    on_curve!(wasm_curve(&calc)?, C => write_witness::<C>(&calc, input, sanity_check, out))
 }
 
 #[cfg(feature = "witness-wasm")]
@@ -246,12 +243,9 @@ pub(crate) fn run(cmd: WtnsCmd) -> Result<u8> {
         }
         WtnsCmd::Check { r1cs, witness } => {
             // The r1cs names the curve; a witness on the other one is snarkjs' own refusal.
-            let ok = match curve_or_bn254(probe::r1cs_curve(&r1cs)) {
-                CurveId::Bn254 => wtns_check::wtns_check::<Bn254, _>(&r1cs, &witness, &mut CliLog),
-                CurveId::Bls12_381 => {
-                    wtns_check::wtns_check::<Bls12_381, _>(&r1cs, &witness, &mut CliLog)
-                }
-            }
+            let ok = on_curve!(curve_or_bn254(probe::r1cs_curve(&r1cs)), C => {
+                wtns_check::wtns_check::<C, _>(&r1cs, &witness, &mut CliLog)
+            })
             .with_context(|| {
                 format!("checking {} against {}", witness.display(), r1cs.display())
             })?;
