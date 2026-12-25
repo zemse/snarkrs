@@ -21,6 +21,7 @@ mod resources {
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use snarkrs_ceremony::contribute;
 use snarkrs_ceremony::ptau::Ptau;
 use snarkrs_ceremony::ptau_export::{
     ptau_convert, ptau_export_json, ptau_truncate, truncate_template,
@@ -29,11 +30,14 @@ use snarkrs_ceremony::r1cs::{R1cs, R1CS_MAGIC};
 use snarkrs_ceremony::r1cs_export::{r1cs_export_json, r1cs_info, r1cs_print};
 use snarkrs_ceremony::snarkjs_log::Logplease;
 use snarkrs_ceremony::sym::Syms;
+use snarkrs_ceremony::transcript::rng_from_entropy_with;
 use snarkrs_ceremony::write::BinFileWriter;
 use snarkrs_ceremony::wtns_check::wtns_check;
-use snarkrs_ceremony::{CeremonyCurve, CeremonyError, CpuGroupFft};
+use snarkrs_ceremony::{phase1, prepare, setup};
+use snarkrs_ceremony::{CeremonyCurve, CeremonyError, CpuGroupFft, KeySource};
 use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{BigInteger, Bn254, PrimeField};
+use snarkrs_formats::wtns::wtns_bytes;
 
 /// Small enough that snarkjs finishes each in a second or two.
 const VARIANTS: [&str; 2] = ["tiny_mul", "js_1x1_d8"];
@@ -380,6 +384,162 @@ fn r1cs_print_constants<C: CeremonyCurve>(curve: &str) {
         )
         .unwrap();
         assert_same(&format!("{curve} r1cs print"), &log.out, &theirs);
+    }
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// A signal twice in one linear combination, in A, B or C and wherever in it, is refused by
+/// `groth16 setup`, `zkey verify r1cs` and `wtns check`, with the constraint named, as is a
+/// signal the circuit does not have; 0.7.6 takes both. The same signal in two combinations
+/// is no repeat, and a combination in any order is read as the ascending one.
+#[test]
+fn a_signal_repeated_in_a_combination_is_refused() {
+    refuses_repeats::<Bn254>("bn128");
+    refuses_repeats::<Bls12_381>("bls12381");
+}
+
+fn refuses_repeats<C: CeremonyCurve>(curve: &str) {
+    const PRODUCT: [Terms; 3] = [&[(2, 1)], &[(3, 1)], &[(1, 1)]];
+    let out = scratch(&format!("r1cs-repeats-{curve}"));
+    let f = |name: &str| out.join(name);
+    let msm = C::cpu_msm();
+    let msm = msm.as_ref();
+    phase1::ptau_new::<C>(3, &f("new.ptau")).unwrap();
+    prepare::prepare_phase2::<C>(
+        &f("new.ptau"),
+        &f("p.ptau"),
+        C::cpu_group_fft(),
+        &prepare::PrepareOptions::default(),
+    )
+    .unwrap();
+    // 2 * 3 = 6.
+    let w = [1i64, 6, 2, 3].map(C::ScalarField::from);
+    std::fs::write(f("w.wtns"), wtns_bytes(&w)).unwrap();
+    let setup = |r1cs: &Path, key: &Path| {
+        setup::setup::<C>(
+            r1cs,
+            &f("p.ptau"),
+            key,
+            msm,
+            &setup::SetupOptions::default(),
+        )
+    };
+    let theirs = have_snarkjs("a_signal_repeated_in_a_combination_is_refused")
+        && resources::snarkjs_is("0.8.1");
+
+    let good = f("good.r1cs");
+    // Shares signals between combinations and lists one out of order.
+    hand_r1cs::<C>(
+        &good,
+        &[PRODUCT, [&[(3, 1), (0, 0), (2, 0)], &[(2, 1)], &[(1, 1)]]],
+    );
+    setup(&good, &f("good.zkey")).unwrap();
+    assert!(wtns_check::<C, _>(&good, &f("w.wtns"), &mut Vec::new()).unwrap());
+    contribute::contribute::<C>(
+        &f("good.zkey"),
+        &f("final.zkey"),
+        None,
+        KeySource::Rng(rng_from_entropy_with(&[7; 64], "entropy")),
+        C::cpu_key_scale(),
+    )
+    .unwrap();
+
+    const REPEATED: Terms = &[(2, 1), (0, 5), (2, 3)];
+    const ADJACENT: Terms = &[(0, 1), (2, 1), (2, 1)];
+    let cases: [(&str, [Terms; 3], &str); 5] = [
+        (
+            "a",
+            [REPEATED, &[(3, 1)], &[(1, 1)]],
+            "signal 2 is repeated in linear combination A",
+        ),
+        (
+            "b",
+            [&[(2, 1)], REPEATED, &[(1, 1)]],
+            "signal 2 is repeated in linear combination B",
+        ),
+        (
+            "c",
+            [&[(2, 1)], &[(3, 1)], REPEATED],
+            "signal 2 is repeated in linear combination C",
+        ),
+        (
+            "adjacent",
+            [ADJACENT, &[(3, 1)], &[]],
+            "signal 2 is repeated in linear combination A",
+        ),
+        (
+            "range",
+            [&[(2, 1)], &[(9, 1)], &[]],
+            "constraint 1 references signal 9 of 4",
+        ),
+    ];
+    for (name, second, want) in cases {
+        let want = match name {
+            "range" => want.to_owned(),
+            _ => format!("{want} of constraint 1"),
+        };
+        let r1cs = f(&format!("{name}.r1cs"));
+        hand_r1cs::<C>(&r1cs, &[PRODUCT, second]);
+        let key = f("refused.zkey");
+        for (command, result) in [
+            ("groth16 setup", setup(&r1cs, &key).map(|_| ())),
+            (
+                "zkey verify r1cs",
+                contribute::verify::<C>(
+                    contribute::ZkeyVerifyFrom::R1cs {
+                        r1cs: &r1cs,
+                        setup_msm: msm,
+                        trust_ptau: false,
+                    },
+                    &f("p.ptau"),
+                    &f("final.zkey"),
+                    msm,
+                    contribute::Check::Exact,
+                    &contribute::ZkeyVerifyOptions::default(),
+                )
+                .map(|_| ()),
+            ),
+            (
+                "wtns check",
+                wtns_check::<C, _>(&r1cs, &f("w.wtns"), &mut Vec::new()).map(|_| ()),
+            ),
+        ] {
+            let err = result.expect_err(command).to_string();
+            assert!(err.contains(&want), "{curve} {name} {command}: {err}");
+        }
+        assert!(!key.exists(), "{curve} {name}: a refused setup left a key");
+        if !theirs {
+            continue;
+        }
+        let (r1cs, ptau) = (r1cs.as_os_str(), f("p.ptau"));
+        for args in [
+            [
+                "groth16".as_ref(),
+                "setup".as_ref(),
+                r1cs,
+                ptau.as_os_str(),
+                f("js.zkey").as_os_str(),
+            ],
+            [
+                "zkey".as_ref(),
+                "verify".as_ref(),
+                r1cs,
+                ptau.as_os_str(),
+                f("final.zkey").as_os_str(),
+            ],
+            [
+                "wtns".as_ref(),
+                "check".as_ref(),
+                r1cs,
+                f("w.wtns").as_os_str(),
+                "-v".as_ref(),
+            ],
+        ] {
+            let o = run(snarkjs().args(args));
+            let said = String::from_utf8_lossy(&o.stdout);
+            assert!(!o.status.success(), "snarkjs took {name}: {said}");
+            assert!(said.contains("r1cs file is not valid. Signal"), "{said}");
+        }
     }
     let _ = std::fs::remove_dir_all(&out);
 }

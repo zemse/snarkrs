@@ -1,12 +1,12 @@
 //! `wtns check`: does a witness satisfy every constraint of a circuit, `A.w * B.w = C.w`,
-//! with the log lines and the verdict snarkjs 0.7.6 gives (`wtns_check.js:26-149`).
+//! with the log lines and the verdict snarkjs 0.8.1 gives (`wtns_check.js:26-156`).
 //!
 //! The check is only as strict as snarkjs' and the reading is only as loose, because a
 //! verdict that differs from snarkjs' on the same two files is a bug in a drop-in:
 //!
-//! * **Constraints are read as `readLC` reads them** ([`for_each_constraint`]): a signal
-//!   repeated inside one combination keeps its last coefficient, and coefficients are
-//!   reduced mod r.
+//! * **Constraints are read as `readLC` reads them** ([`crate::r1cs_export`]): coefficients
+//!   are reduced mod r, and a signal repeated inside one combination, or at or past
+//!   `nVars`, is refused. 0.7.6 kept the last coefficient of a repeated one.
 //! * **Witness values are reduced mod r too**, since `Fr.fromRprLE` is a Montgomery
 //!   multiplication. A `.wtns` holding `v + r` for some wire passes where `v` does.
 //! * **The witness is sliced by the curve's 32 bytes**, not by the `n8` its own header
@@ -28,7 +28,7 @@ use snarkrs_formats::binfile::BinFile;
 use snarkrs_formats::wtns;
 
 use crate::r1cs::{R1cs, S_CUSTOM_GATES_LIST, S_CUSTOM_GATES_USES};
-use crate::r1cs_export::{for_each_constraint, LinearCombination};
+use crate::r1cs_export::{read_constraints, LinearCombination};
 use crate::snarkjs_log::SnarkjsLog;
 use crate::{CeremonyCurve, CeremonyError, N8};
 
@@ -108,7 +108,7 @@ pub fn wtns_check<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     };
 
     let mut ok = true;
-    for_each_constraint(&r1cs, |i, [a, b, c]| {
+    read_constraints(&r1cs, true, |i, [a, b, c]| {
         if i != 0 && i % PROGRESS_EVERY == 0 {
             log.info(&format!(
                 "··· processing r1cs constraints {i}/{}",

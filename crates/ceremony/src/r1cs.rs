@@ -264,12 +264,16 @@ impl<C: CeremonyCurve> R1cs<C> {
     /// the order the bytes are laid out: A, B then C within each constraint, constraints
     /// ascending. Every view below is built on this, so there is one bounds check to get
     /// right rather than four.
-    pub(crate) fn walk<F>(&self, f: F) -> Result<(), CeremonyError>
+    ///
+    /// With `UNIQUE` a signal repeated inside one linear combination is refused, as snarkjs
+    /// refuses it from 0.8 (`zkey_new.js:220-232`): setup adds its coefficients up and
+    /// [`crate::r1cs_export::for_each_constraint`] keeps the last, two different circuits.
+    pub(crate) fn walk<const UNIQUE: bool, F>(&self, f: F) -> Result<(), CeremonyError>
     where
         F: FnMut(Matrix, u32, Term),
     {
         let body = self.constraint_bytes()?;
-        let pos = self.walk_range(0, 0..self.header.n_constraints, f)?;
+        let pos = self.walk_range::<UNIQUE, F>(0, 0..self.header.n_constraints, f)?;
         if pos != body.len() {
             return Err(CeremonyError::malformed(
                 S_CONSTRAINTS,
@@ -286,7 +290,7 @@ impl<C: CeremonyCurve> R1cs<C> {
     /// [`R1cs::walk`] over the constraints `range` only, the first of which starts at byte
     /// `pos` of section 2. Returns the byte after the last. With
     /// [`R1cs::constraint_starts`] this splits one walk into many that run side by side.
-    pub(crate) fn walk_range<F>(
+    pub(crate) fn walk_range<const UNIQUE: bool, F>(
         &self,
         mut pos: usize,
         range: std::ops::Range<u32>,
@@ -297,24 +301,33 @@ impl<C: CeremonyCurve> R1cs<C> {
     {
         let body = self.constraint_bytes()?;
         let n_vars = self.header.n_vars;
+        let mut signals = Vec::new();
         for c in range {
             for matrix in [Matrix::A, Matrix::B, Matrix::C] {
                 let n_terms = read_u32(body, pos, c)? as usize;
                 pos += 4;
                 let end = lc_end(body, pos, n_terms, c, matrix)?;
+                let terms = &body[pos..end];
+                // A combination in ascending signal order, as circom writes most, repeats
+                // none, so only the others are sorted to look.
+                let (mut ascending, mut above) = (true, 0u32);
                 while pos < end {
                     let signal = read_u32(body, pos, c)?;
                     if signal >= n_vars {
-                        return Err(CeremonyError::malformed(
-                            S_CONSTRAINTS,
-                            format!("constraint {c} references signal {signal} of {n_vars}"),
-                        ));
+                        return Err(signal_out_of_range(signal, c, n_vars));
                     }
                     // The pointer is to the value, not to the term: snarkjs takes it after
                     // reading the signal index (`zkey_new.js:222-225`).
                     let coef_ptr = (pos + 4) as u64;
                     pos += TERM_BYTES;
+                    if UNIQUE {
+                        ascending &= signal >= above;
+                        above = signal + 1;
+                    }
                     f(matrix, c, Term { signal, coef_ptr });
+                }
+                if UNIQUE && !ascending {
+                    check_unique(terms, c, matrix, &mut signals)?;
                 }
             }
         }
@@ -345,7 +358,7 @@ impl<C: CeremonyCurve> R1cs<C> {
     /// sorted (`zkey_new.js:241`, `:269`).
     pub fn constraints(&self) -> Result<Vec<Constraint>, CeremonyError> {
         let mut out = vec![Constraint::default(); self.header.n_constraints as usize];
-        self.walk(|matrix, c, term| {
+        self.walk::<false, _>(|matrix, c, term| {
             let slot = &mut out[c as usize];
             match matrix {
                 Matrix::A => slot.a.push(term),
@@ -360,7 +373,7 @@ impl<C: CeremonyCurve> R1cs<C> {
     /// column, and it is the check that predicts zkey section 4's record count.
     pub fn nonzeros(&self) -> Result<MatrixNnz, CeremonyError> {
         let mut nnz = MatrixNnz::default();
-        self.walk(|matrix, _, _| match matrix {
+        self.walk::<false, _>(|matrix, _, _| match matrix {
             Matrix::A => nnz.a += 1,
             Matrix::B => nnz.b += 1,
             Matrix::C => nnz.c += 1,
@@ -447,7 +460,7 @@ impl SignalIndex {
             ));
         }
         let mut row_ptr = vec![0u32; n_vars + 1];
-        r1cs.walk(|_, _, term| row_ptr[term.signal as usize + 1] += 1)?;
+        r1cs.walk::<false, _>(|_, _, term| row_ptr[term.signal as usize + 1] += 1)?;
         // Prefix sum in place turns the histogram into the row offsets.
         for i in 0..n_vars {
             row_ptr[i + 1] += row_ptr[i];
@@ -463,7 +476,7 @@ impl SignalIndex {
             row_ptr[n_vars] as usize
         ];
         let mut cursor = row_ptr.clone();
-        r1cs.walk(|matrix, constraint, term| {
+        r1cs.walk::<false, _>(|matrix, constraint, term| {
             let slot = &mut cursor[term.signal as usize];
             terms[*slot as usize] = SignalTerm {
                 matrix,
@@ -521,6 +534,47 @@ fn lc_end(
                 ),
             )
         })
+}
+
+/// Refuse `terms`, the bytes of one linear combination, when two name one signal. `signals`
+/// is scratch.
+fn check_unique(
+    terms: &[u8],
+    c: u32,
+    matrix: Matrix,
+    signals: &mut Vec<u32>,
+) -> Result<(), CeremonyError> {
+    let read = || {
+        let terms = terms.as_chunks::<TERM_BYTES>().0.iter();
+        terms.map(|t| u32::from_le_bytes([t[0], t[1], t[2], t[3]]))
+    };
+    signals.clear();
+    signals.extend(read());
+    signals.sort_unstable();
+    if signals.windows(2).all(|w| w[0] != w[1]) {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let signal = read()
+        .find(|&s| !seen.insert(s))
+        .expect("two of them are equal");
+    Err(repeated_signal(signal, c, matrix))
+}
+
+/// The refusal of a signal repeated in one linear combination of constraint `c`.
+pub(crate) fn repeated_signal(signal: u32, c: u32, matrix: Matrix) -> CeremonyError {
+    CeremonyError::malformed(
+        S_CONSTRAINTS,
+        format!("signal {signal} is repeated in linear combination {matrix:?} of constraint {c}"),
+    )
+}
+
+/// The refusal of a signal constraint `c` names and the circuit does not have.
+pub(crate) fn signal_out_of_range(signal: u32, c: u32, n_vars: u32) -> CeremonyError {
+    CeremonyError::malformed(
+        S_CONSTRAINTS,
+        format!("constraint {c} references signal {signal} of {n_vars}"),
+    )
 }
 
 fn read_u32(body: &[u8], pos: usize, constraint: u32) -> Result<u32, CeremonyError> {

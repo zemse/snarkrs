@@ -37,7 +37,10 @@ use snarkrs_field::{CurveId, PrimeField};
 use snarkrs_formats::binfile::Cursor;
 use snarkrs_formats::json_out::{js_number, JsonWriter};
 
-use crate::r1cs::{R1cs, S_CONSTRAINTS, S_CUSTOM_GATES_LIST, S_CUSTOM_GATES_USES};
+use crate::r1cs::{
+    repeated_signal, signal_out_of_range, Matrix, R1cs, S_CONSTRAINTS, S_CUSTOM_GATES_LIST,
+    S_CUSTOM_GATES_USES,
+};
 use crate::snarkjs_log::SnarkjsLog;
 use crate::sym::Syms;
 use crate::{CeremonyCurve, CeremonyError, N8};
@@ -73,26 +76,48 @@ pub fn r1cs_info<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
 /// failure and neither printer holds the circuit. Like `readLC` it does not check a
 /// signal against `nVars`; a combination running past the section is still an error,
 /// where snarkjs would read zeros.
-pub fn for_each_constraint<C, F>(r1cs: &R1cs<C>, mut f: F) -> Result<(), CeremonyError>
+pub fn for_each_constraint<C, F>(r1cs: &R1cs<C>, f: F) -> Result<(), CeremonyError>
 where
     C: CeremonyCurve,
     F: FnMut(u32, [LinearCombination<C::ScalarField>; 3]) -> Result<bool, CeremonyError>,
 {
+    read_constraints(r1cs, false, f)
+}
+
+/// [`for_each_constraint`], refusing with `strict` what `wtns_check.js:139-150` refuses: a
+/// signal at or past `nVars`, and one repeated inside a combination.
+pub(crate) fn read_constraints<C, F>(
+    r1cs: &R1cs<C>,
+    strict: bool,
+    mut f: F,
+) -> Result<(), CeremonyError>
+where
+    C: CeremonyCurve,
+    F: FnMut(u32, [LinearCombination<C::ScalarField>; 3]) -> Result<bool, CeremonyError>,
+{
+    let n_vars = r1cs.header().n_vars;
     let mut cur = Cursor::new(r1cs.constraint_bytes()?, S_CONSTRAINTS);
-    let mut read_lc = || -> Result<LinearCombination<C::ScalarField>, CeremonyError> {
+    let mut read_lc = |i, matrix| -> Result<LinearCombination<C::ScalarField>, CeremonyError> {
         let n = cur.u32()?;
         let mut lc = LinearCombination::new();
         for _ in 0..n {
             let signal = cur.u32()?;
-            lc.insert(
-                signal,
-                C::ScalarField::from_le_bytes_mod_order(cur.take(N8)?),
-            );
+            if strict && signal >= n_vars {
+                return Err(signal_out_of_range(signal, i, n_vars));
+            }
+            let coef = C::ScalarField::from_le_bytes_mod_order(cur.take(N8)?);
+            if lc.insert(signal, coef).is_some() && strict {
+                return Err(repeated_signal(signal, i, matrix));
+            }
         }
         Ok(lc)
     };
     for i in 0..r1cs.header().n_constraints {
-        let lcs = [read_lc()?, read_lc()?, read_lc()?];
+        let lcs = [
+            read_lc(i, Matrix::A)?,
+            read_lc(i, Matrix::B)?,
+            read_lc(i, Matrix::C)?,
+        ];
         if !f(i, lcs)? {
             break;
         }

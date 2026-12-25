@@ -1085,7 +1085,7 @@ impl TermCounts {
         let mut b = vec![0u32; per_signal];
         let mut ic_c = vec![0u32; n_vars + 1];
         let (mut n_a, mut n_b) = (0usize, 0usize);
-        r1cs.walk(|matrix, _, term| {
+        r1cs.walk::<true, _>(|matrix, _, term| {
             let s = term.signal as usize;
             ic_c[s] += 1;
             match matrix {
@@ -1362,7 +1362,7 @@ fn place<C: CeremonyCurve>(
         batch.clear();
     };
     // The tag differs per pass, which is the only thing that distinguishes the three.
-    r1cs.walk(|matrix, constraint, term| {
+    r1cs.walk::<false, _>(|matrix, constraint, term| {
         let s = term.signal as usize;
         let coef_ptr = Some(term.coef_ptr);
         match matrix {
@@ -2042,7 +2042,7 @@ impl<'a, C: CeremonyCurve> LagrangeScalars<'a, C> {
             .try_for_each(|(k, ((a, b), &pos))| {
                 let first = (k0 + k) * SCALAR_BLOCK;
                 let mut failed = None;
-                r1cs.walk_range(
+                r1cs.walk_range::<false, _>(
                     pos,
                     first as u32..(first + a.len()) as u32,
                     |matrix, c, term| {
