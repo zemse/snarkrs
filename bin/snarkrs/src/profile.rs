@@ -190,22 +190,35 @@ fn cpuinfo_model(info: &str) -> Option<String> {
     })
 }
 
-/// The GPUs, named without opening a driver: Metal's device, or on Linux the PCI ids of the
-/// display and 3D controllers, `10de:1eb8` for a T4.
+/// The GPUs, named without opening a driver: the chip on Apple silicon, where Metal gives its
+/// device the same name and takes 15 ms to, Metal's device on another Mac, and on Linux the
+/// PCI ids of the display and 3D controllers, `10de:1eb8` for a T4.
 fn gpus() -> Vec<String> {
-    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        cpu_model().into_iter().collect()
+    }
+    #[cfg(all(feature = "metal", target_os = "macos", not(target_arch = "aarch64")))]
     {
         use snarkrs_metal::objc2_metal::MTLDevice;
         let device = snarkrs_metal::mtl::system_default();
         device.map(|d| d.name().to_string()).into_iter().collect()
     }
-    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         pci_gpus(Path::new("/sys/bus/pci/devices"))
     }
+    #[cfg(all(
+        not(feature = "metal"),
+        target_os = "macos",
+        not(target_arch = "aarch64")
+    ))]
+    {
+        Vec::new()
+    }
 }
 
-#[cfg(any(test, not(all(feature = "metal", target_os = "macos"))))]
+#[cfg(any(test, not(target_os = "macos")))]
 fn pci_gpus(devices: &Path) -> Vec<String> {
     let id = |dir: &Path, name: &str| {
         let text = std::fs::read_to_string(dir.join(name)).ok()?;
