@@ -5,8 +5,9 @@
 # the snarkrs-* entries in Cargo.toml). Merging that PR publishes the bumped crates.
 
 [workspace]
-# Publish only when the release PR is merged, never because a version changed in another commit.
-release_always = false
+# Publish every crate whose version crates.io lacks, on any push: in practice the release PR's
+# merge, a version raised by hand on main, or a rerun after a release that stopped partway.
+release_always = true
 # No CHANGELOG.md: the release PR lists each crate's commits, and the GitHub release of a
 # snarkrs version gets GitHub's generated notes (make github-release).
 changelog_update = false

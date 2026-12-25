@@ -48,13 +48,15 @@ ark-std.workspace = true
 # snarkrs-metal dev-depends on this crate for the same reason; a dev-dependency in both
 # directions is not a cycle, because neither library depends on the other. `fault-inject`
 # for tests/recovery_metal.rs, which puts a fault behind each submission of each ceremony
-# operation; dev-only, so no build of the ceremony library carries the hooks.
-snarkrs-metal = { workspace = true, features = ["fault-inject"] }
+# operation; dev-only, so no build of the ceremony library carries the hooks. Path only, with
+# no version, so `cargo publish` drops it, as snarkrs-metal's own dev-dependency on this crate.
+snarkrs-metal = { path = "../metal", features = ["fault-inject"] }
 # The CUDA GroupFft, for tests/prepare_cuda.rs. `features = ["cuda"]` because the crate
 # compiles to an empty shell without it; cudarc's dynamic-loading keeps this buildable
 # on machines with no CUDA installed, so unlike the backend crates it need not be
 # optional here. `fault-inject` for tests/recovery_cuda.rs, as for the Metal twin above.
-snarkrs-cuda = { workspace = true, features = ["cuda", "fault-inject"] }
+# Path only, as snarkrs-metal above.
+snarkrs-cuda = { path = "../cuda", features = ["cuda", "fault-inject"] }
 
 [features]
 default = []
