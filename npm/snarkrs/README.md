@@ -44,20 +44,34 @@ const { proof, publicSignals } = await groth16.fullProve({ a: 3, b: 5 }, 'circui
 await groth16.verify(vkey, publicSignals, proof) // true
 ```
 
+A whole ceremony without a file:
+
+```js
+const [ptau, pot, zkey] = [{ type: 'mem' }, { type: 'mem' }, { type: 'mem' }]
+await powersOfTau.newAccumulator('bn128', 12, ptau)
+await powersOfTau.contribute(ptau, ptau, 'Alice')
+await powersOfTau.preparePhase2(ptau, pot)
+await zKey.newZKey(r1csBytes, pot, zkey)
+await zKey.contribute(zkey, zkey, 'Bob')
+zkey.data // a Uint8Array
+```
+
 Every call works off the JS thread and prints nothing. After snarkjs' own arguments comes an
 options object: `backend` (`auto` by default), `onProgress`, and what the command line's flags
 offer. [`index.d.ts`](index.d.ts) documents each one and every difference from snarkjs:
 
-- Files are paths or `file:` URLs. The zkey and the wasm or .wtns of a proof, and what
-  `r1cs.*`, `wtns.calculate`, `wtns.exportJson` and `powersOfTau.exportJson` read, may be bytes
-  or `{type: 'mem'}` too. A ceremony step refuses files in memory with a `TypeError`.
+- Files are paths, `file:` URLs or memory, as in snarkjs: bytes or `{type: 'mem', data}` to
+  read, and `{type: 'mem'}` to write, whose `data` is set when the promise resolves. A path is
+  faster and holds less. A step in memory writes no scratch file unless it is given `spillDir`,
+  `powersOfTau.truncate` writes only to paths, and there is no `bigMem`.
+- `exportJson` takes `{ out: 'file.json' }`, to write a JSON longer than the 512 MB a string holds.
 - Entropy left out is the system's randomness alone, never a prompt.
 - Arguments snarkjs answers with `false` or `-1` reject with an `Error`; `false` is a verdict.
 - `exportSolidityVerifier` ignores snarkjs' templates: the contract is snarkrs' own.
 - `r1cs.print` takes the .r1cs and .sym files, not parsed objects.
 - No PLONK or FFLONK.
 
-`fileInfo(path)` describes any of the four binary files, and `runCli(argv)` is the command line.
+`fileInfo(file)` describes any of the four binary files, and `runCli(argv)` is the command line.
 
 Prebuilt for macOS arm64, Linux x64 and arm64 (glibc 2.35+) and Windows x64; the x64 builds
 need a CPU with ADX and BMI2. Benchmarks, the other commands and the Rust library are in the

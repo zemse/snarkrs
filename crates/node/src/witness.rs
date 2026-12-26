@@ -4,19 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use napi::bindgen_prelude::{Buffer, Either, Object, Uint8Array};
+use napi::bindgen_prelude::{Buffer, Object, Uint8Array};
 use napi::Env;
 use napi_derive::napi;
 use snarkrs_cli::curve::CliCurve;
 use snarkrs_lib::ceremony::wtns_check;
-use snarkrs_lib::field::PrimeField;
-use snarkrs_lib::formats::{binfile::BinFile, export_json, probe, wtns};
-use snarkrs_lib::json::dec;
+use snarkrs_lib::formats::{export_json, probe};
 use snarkrs_lib::witness::{native, write_wtns, wtns_bytes, Input, WitnessCalculator};
 use snarkrs_lib::{Curve, CurveId, Witness};
 
 use crate::on_curve;
-use crate::options::{or_bn254, owned, Options, Source};
+use crate::options::{or_bn254, source, File, JsonOut, Options, Source};
 use crate::report::{Callback, Report};
 use crate::task::{promise, HEAVY};
 
@@ -34,11 +32,7 @@ enum Signals {
 
 impl Generate {
     /// `json` or the path `file`, whichever `index.js` was given.
-    pub fn new(
-        json: Option<String>,
-        file: Option<String>,
-        generator: Either<String, Buffer>,
-    ) -> napi::Result<Self> {
+    pub fn new(json: Option<String>, file: Option<String>, generator: File) -> napi::Result<Self> {
         let input = match (json, file) {
             (Some(json), _) => Signals::Json(json),
             (None, Some(file)) => Signals::File(file.into()),
@@ -46,7 +40,7 @@ impl Generate {
         };
         Ok(Self {
             input,
-            generator: generator.into(),
+            generator: source(generator),
         })
     }
 
@@ -130,17 +124,18 @@ pub fn wtns_calculate<'e>(
     env: &'e Env,
     input: Option<String>,
     input_file: Option<String>,
-    generator: Either<String, Buffer>,
+    generator: File,
     out: Option<String>,
-    sym: Option<String>,
+    sym: Option<File>,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
     let generate = Generate::new(input, input_file, generator)?;
+    let sym = sym.map(source);
     let job = move |report: &Report| {
         let out = out.as_deref().map(Path::new);
-        if let Some(sym) = &sym {
-            snarkrs_lib::witness::read_file(Path::new(sym))?;
+        if let Some(Source::Path(sym)) = &sym {
+            snarkrs_lib::witness::read_file(sym)?;
         }
         if let Some((binary, input)) = generate.native(&options)? {
             let Some(out) = out.filter(|_| sym.is_none()) else {
@@ -182,54 +177,39 @@ fn calculate_on<C: Curve>(
 #[napi]
 pub fn wtns_check<'e>(
     env: &'e Env,
-    r1cs: String,
-    witness: String,
+    r1cs: File,
+    witness: File,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let (r1cs, witness) = (source(r1cs), source(witness));
     let job = move |report: &Report| {
-        let (r1cs, witness) = (Path::new(&r1cs), Path::new(&witness));
+        let context = format!("checking {witness} against {r1cs}");
         let log = &mut report.clone();
-        snarkrs_lib::on_curve!(or_bn254(probe::r1cs_curve(r1cs)), C => {
-            wtns_check::wtns_check::<C, _>(r1cs, witness, log)
+        snarkrs_lib::on_curve!(or_bn254(probe::r1cs_curve_io(&r1cs)), C => {
+            wtns_check::wtns_check_io::<C, _>(r1cs, witness, log)
         })
-        .with_context(|| format!("checking {} against {}", witness.display(), r1cs.display()))
+        .context(context)
     };
     promise(env, &HEAVY, Report::new(report)?, job, |ok| ok)
 }
 
-/// The JSON's text, which `index.js` parses.
+/// The JSON's text, which `index.js` parses, where it goes to no file.
 #[napi]
 pub fn wtns_export_json<'e>(
     env: &'e Env,
-    witness: Either<String, Buffer>,
+    witness: File,
+    to: JsonOut,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let source = Source::from(witness);
+    let witness = source(witness);
     let job = move |_: &Report| {
-        let context = format!("exporting from {source}");
-        match source {
-            Source::Path(path) => {
-                let mut json = Vec::new();
-                export_json::wtns_export_json(&path, &mut json).context(context)?;
-                Ok(json)
-            }
-            Source::Bytes(bytes) => {
-                let file = BinFile::from_bytes(owned(bytes), wtns::MAGIC, wtns::VERSION)?;
-                let curve = wtns::Header::read(&file)?.curve();
-                let curve = curve.unwrap_or(CurveId::Bn254);
-                on_curve!(curve, decimals(file)).context(context)
-            }
-        }
+        let context = format!("exporting from {witness}");
+        to.export(true, |out| {
+            Ok(export_json::wtns_export_json_io(witness, out)?)
+        })
+        .context(context)
     };
-    promise(env, &HEAVY, Report::new(report)?, job, Buffer::from)
-}
-
-fn decimals<C: Curve>(file: BinFile) -> Result<Vec<u8>> {
-    let w = Witness::<C>::from_binfile(file)?;
-    let quoted: Vec<String> = w.iter().map(|x| quote(*x)).collect();
-    Ok(format!("[{}]", quoted.join(",")).into_bytes())
-}
-
-fn quote<F: PrimeField>(x: F) -> String {
-    format!("\"{}\"", dec(x))
+    promise(env, &HEAVY, Report::new(report)?, job, |json| {
+        json.map(Buffer::from)
+    })
 }

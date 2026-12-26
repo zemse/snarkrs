@@ -1,5 +1,6 @@
 'use strict'
 
+const { constants } = require('node:buffer')
 const { fileURLToPath } = require('node:url')
 const native = require('./binding.js')
 
@@ -25,14 +26,29 @@ function source(x, what) {
   throw new TypeError(`${what} must be a path, a file: URL or the file's bytes`)
 }
 
-/** A file the addon only takes on disk. */
-function file(x, what) {
+/** Something on disk and nowhere else, for the reason `why`. */
+function file(x, what, why) {
   const path = pathOf(x)
   if (path !== undefined) return path
-  if (bytesOf(x) || (x && (x.type === 'mem' || x.type === 'bigMem'))) {
-    throw new TypeError(`${what} must be a path or a file: URL: this call does not take files in memory`)
+  if (why && (bytesOf(x) || (x && (x.type === 'mem' || x.type === 'bigMem')))) {
+    throw new TypeError(`${what} must be a path or a file: URL: ${why}`)
   }
   throw new TypeError(`${what} must be a path or a file: URL`)
+}
+
+/** Where a call writes a file: its path, or undefined for snarkjs' `{type: 'mem'}`. */
+function target(x, what) {
+  if (x && x.type === 'mem') return undefined
+  const path = pathOf(x)
+  if (path !== undefined) return path
+  throw new TypeError(`${what} must be a path, a file: URL or {type: 'mem'}`)
+}
+
+/** What a call that writes `out` returns, once a file in memory is in `out.data`. */
+async function written(out, call) {
+  const { hash, ok, data } = await call
+  if (data) out.data = data
+  return ok ?? hash ?? undefined
 }
 
 function text(x) {
@@ -145,10 +161,22 @@ function listener(logger, options) {
   }
 }
 
-// A string is at most 512 MB in V8, past which this throws: `snarkrs zkey export json` and its
-// siblings stream such a file to disk.
+/**
+ * Where a JSON export goes: the path `out`, or back here. A string is at most 512 MB in V8, and
+ * the addon stops at the first byte past that.
+ */
+function jsonOut(options) {
+  const { out } = options ?? {}
+  if (typeof (options ?? {}) !== 'object') throw new TypeError('options must be an object')
+  return {
+    out: out === undefined || out === null ? undefined : file(out, 'out'),
+    limit: Math.min(constants.MAX_STRING_LENGTH, 2 ** 32 - 1),
+  }
+}
+
+/** An export's JSON, undefined where it went to a file. */
 function parse(json) {
-  return JSON.parse(json.toString())
+  return json ? JSON.parse(json.toString()) : undefined
 }
 
 // The curves, as far as the calls below need one.
@@ -194,178 +222,223 @@ const powersOfTau = {
   async newAccumulator(curve, power, ptau, logger, options) {
     const p = Number(power)
     if (!Number.isInteger(p) || p < 1 || p > 28) throw new RangeError('Power must be between 1 and 28')
-    return native.ptauNew(curveName(curve), p, file(ptau, 'ptau'), listener(logger, options))
+    return written(
+      ptau,
+      native.ptauNew(curveName(curve), p, target(ptau, 'ptau'), listener(logger, options)),
+    )
   },
   async contribute(oldPtau, newPtau, name, entropy, logger, options) {
-    return native.ptauContribute(
-      file(oldPtau, 'the old ptau'),
-      file(newPtau, 'the new ptau'),
-      contributor(name),
-      secret(entropy),
-      settings(options),
-      listener(logger, options),
+    return written(
+      newPtau,
+      native.ptauContribute(
+        source(oldPtau, 'the old ptau'),
+        target(newPtau, 'the new ptau'),
+        contributor(name),
+        secret(entropy),
+        settings(options),
+        listener(logger, options),
+      ),
     )
   },
   async beacon(oldPtau, newPtau, name, hash, numIterationsExp, logger, options) {
-    return native.ptauBeacon(
-      file(oldPtau, 'the old ptau'),
-      file(newPtau, 'the new ptau'),
-      contributor(name),
-      beaconHash(hash),
-      String(numIterationsExp),
-      settings(options),
-      listener(logger, options),
+    return written(
+      newPtau,
+      native.ptauBeacon(
+        source(oldPtau, 'the old ptau'),
+        target(newPtau, 'the new ptau'),
+        contributor(name),
+        beaconHash(hash),
+        String(numIterationsExp),
+        settings(options),
+        listener(logger, options),
+      ),
     )
   },
   async exportChallenge(ptau, challenge, logger, options) {
-    return native.ptauExportChallenge(
-      file(ptau, 'ptau'),
-      file(challenge, 'challenge'),
-      listener(logger, options),
+    return written(
+      challenge,
+      native.ptauExportChallenge(
+        source(ptau, 'ptau'),
+        target(challenge, 'challenge'),
+        listener(logger, options),
+      ),
     )
   },
   async challengeContribute(curve, challenge, response, entropy, logger, options) {
-    return native.ptauChallengeContribute(
-      curveName(curve),
-      file(challenge, 'challenge'),
-      file(response, 'response'),
-      secret(entropy),
-      settings(options),
-      listener(logger, options),
+    return written(
+      response,
+      native.ptauChallengeContribute(
+        curveName(curve),
+        source(challenge, 'challenge'),
+        target(response, 'response'),
+        secret(entropy),
+        settings(options),
+        listener(logger, options),
+      ),
     )
   },
   async importResponse(oldPtau, response, newPtau, name, importPoints, logger, options) {
-    return native.ptauImportResponse(
-      file(oldPtau, 'the old ptau'),
-      file(response, 'response'),
-      file(newPtau, 'the new ptau'),
-      contributor(name),
-      Boolean(importPoints),
-      listener(logger, options),
+    return written(
+      newPtau,
+      native.ptauImportResponse(
+        source(oldPtau, 'the old ptau'),
+        source(response, 'response'),
+        target(newPtau, 'the new ptau'),
+        contributor(name),
+        Boolean(importPoints),
+        listener(logger, options),
+      ),
     )
   },
   async preparePhase2(oldPtau, newPtau, logger, options) {
-    return native.ptauPrepare(
-      file(oldPtau, 'the old ptau'),
-      file(newPtau, 'the new ptau'),
-      settings(options),
-      listener(logger, options),
+    return written(
+      newPtau,
+      native.ptauPrepare(
+        source(oldPtau, 'the old ptau'),
+        target(newPtau, 'the new ptau'),
+        settings(options),
+        listener(logger, options),
+      ),
     )
   },
   async convert(oldPtau, newPtau, logger, options) {
-    return native.ptauConvert(
-      file(oldPtau, 'the old ptau'),
-      file(newPtau, 'the new ptau'),
-      settings(options),
-      listener(logger, options),
+    return written(
+      newPtau,
+      native.ptauConvert(
+        source(oldPtau, 'the old ptau'),
+        target(newPtau, 'the new ptau'),
+        settings(options),
+        listener(logger, options),
+      ),
     )
   },
   async truncate(ptau, template, logger, options) {
     return native.ptauTruncate(
-      file(ptau, 'ptau'),
-      file(template, 'template'),
+      source(ptau, 'ptau'),
+      file(template, 'template', 'truncate writes a file for each power'),
       settings(options),
       listener(logger, options),
     )
   },
   async verify(ptau, logger, options) {
-    return native.ptauVerify(file(ptau, 'ptau'), settings(options), listener(logger, options))
+    return native.ptauVerify(source(ptau, 'ptau'), settings(options), listener(logger, options))
   },
-  async exportJson(ptau) {
-    return parse(await native.ptauExportJson(source(ptau, 'ptau')))
+  // The options may take the place of snarkjs' `verbose`, which is for its printing.
+  async exportJson(ptau, verbose, options) {
+    if (options === undefined && typeof verbose === 'object') options = verbose
+    return parse(await native.ptauExportJson(source(ptau, 'ptau'), jsonOut(options)))
   },
 }
 
 const zKey = {
   async newZKey(r1cs, ptau, zkey, logger, options) {
-    return native.zkeyNew(
-      file(r1cs, 'r1cs'),
-      file(ptau, 'ptau'),
-      file(zkey, 'zkey'),
-      settings(options),
-      listener(logger, options),
+    return written(
+      zkey,
+      native.zkeyNew(
+        source(r1cs, 'r1cs'),
+        source(ptau, 'ptau'),
+        target(zkey, 'zkey'),
+        settings(options),
+        listener(logger, options),
+      ),
     )
   },
   async contribute(oldZkey, newZkey, name, entropy, logger, options) {
-    return native.zkeyContribute(
-      file(oldZkey, 'the old zkey'),
-      file(newZkey, 'the new zkey'),
-      contributor(name),
-      secret(entropy),
-      settings(options),
-      listener(logger, options),
+    return written(
+      newZkey,
+      native.zkeyContribute(
+        source(oldZkey, 'the old zkey'),
+        target(newZkey, 'the new zkey'),
+        contributor(name),
+        secret(entropy),
+        settings(options),
+        listener(logger, options),
+      ),
     )
   },
   async beacon(oldZkey, newZkey, name, hash, numIterationsExp, logger, options) {
-    return native.zkeyBeacon(
-      file(oldZkey, 'the old zkey'),
-      file(newZkey, 'the new zkey'),
-      contributor(name),
-      beaconHash(hash),
-      String(numIterationsExp),
-      settings(options),
-      listener(logger, options),
+    return written(
+      newZkey,
+      native.zkeyBeacon(
+        source(oldZkey, 'the old zkey'),
+        target(newZkey, 'the new zkey'),
+        contributor(name),
+        beaconHash(hash),
+        String(numIterationsExp),
+        settings(options),
+        listener(logger, options),
+      ),
     )
   },
   async exportBellman(zkey, mpcparams, logger, options) {
-    return native.zkeyExportBellman(
-      file(zkey, 'zkey'),
-      file(mpcparams, 'mpcparams'),
-      listener(logger, options),
+    return written(
+      mpcparams,
+      native.zkeyExportBellman(
+        source(zkey, 'zkey'),
+        target(mpcparams, 'mpcparams'),
+        listener(logger, options),
+      ),
     )
   },
   async bellmanContribute(curve, challenge, response, entropy, logger, options) {
-    return native.zkeyBellmanContribute(
-      curveName(curve),
-      file(challenge, 'challenge'),
-      file(response, 'response'),
-      secret(entropy),
-      settings(options),
-      listener(logger, options),
+    return written(
+      response,
+      native.zkeyBellmanContribute(
+        curveName(curve),
+        source(challenge, 'challenge'),
+        target(response, 'response'),
+        secret(entropy),
+        settings(options),
+        listener(logger, options),
+      ),
     )
   },
   async importBellman(oldZkey, mpcparams, newZkey, name, logger, options) {
-    return native.zkeyImportBellman(
-      file(oldZkey, 'the old zkey'),
-      file(mpcparams, 'mpcparams'),
-      file(newZkey, 'the new zkey'),
-      contributor(name),
-      listener(logger, options),
+    return written(
+      newZkey,
+      native.zkeyImportBellman(
+        source(oldZkey, 'the old zkey'),
+        source(mpcparams, 'mpcparams'),
+        target(newZkey, 'the new zkey'),
+        contributor(name),
+        listener(logger, options),
+      ),
     )
   },
   async verifyFromInit(initZkey, ptau, zkey, logger, options) {
     return native.zkeyVerifyFromInit(
-      file(initZkey, 'the initial zkey'),
-      file(ptau, 'ptau'),
-      file(zkey, 'zkey'),
+      source(initZkey, 'the initial zkey'),
+      source(ptau, 'ptau'),
+      source(zkey, 'zkey'),
       settings(options),
       listener(logger, options),
     )
   },
   async verifyFromR1cs(r1cs, ptau, zkey, logger, options) {
     return native.zkeyVerifyFromR1Cs(
-      file(r1cs, 'r1cs'),
-      file(ptau, 'ptau'),
-      file(zkey, 'zkey'),
+      source(r1cs, 'r1cs'),
+      source(ptau, 'ptau'),
+      source(zkey, 'zkey'),
       settings(options),
       listener(logger, options),
     )
   },
   async exportVerificationKey(zkey, logger, options) {
     return parse(
-      await native.zkeyExportVkey(file(zkey, 'zkey'), settings(options), listener(logger, options)),
+      await native.zkeyExportVkey(source(zkey, 'zkey'), settings(options), listener(logger, options)),
     )
   },
   // snarkjs' templates are not read: the contract is the addon's own.
   async exportSolidityVerifier(zkey, _templates, logger, options) {
     return native.zkeyExportSolidity(
-      file(zkey, 'zkey'),
+      source(zkey, 'zkey'),
       settings(options),
       listener(logger, options),
     )
   },
-  async exportJson(zkey) {
-    const key = parse(await native.zkeyExportJson(file(zkey, 'zkey')))
+  async exportJson(zkey, options) {
+    const key = parse(await native.zkeyExportJson(source(zkey, 'zkey'), jsonOut(options)))
+    if (key === undefined) return undefined
     // The public wires have no point in C: holes in snarkjs' array, and null in its JSON.
     for (let i = 0; i <= key.nPublic; i++) delete key.C[i]
     return key
@@ -389,22 +462,25 @@ const r1cs = {
   },
   async exportJson(circuit, logger, options) {
     return parse(
-      await native.r1CsExportJson(source(circuit, 'r1cs'), listener(logger, options)),
+      await native.r1CsExportJson(
+        source(circuit, 'r1cs'),
+        jsonOut(options),
+        listener(logger, options),
+      ),
     )
   },
 }
 
 async function calculate(input, wasm, out, sym, logger, options) {
-  const inMemory = out && out.type === 'mem'
   const bytes = await native.wtnsCalculate(
     ...signals(input),
     source(wasm, 'wasm'),
-    inMemory ? undefined : file(out, 'wtns'),
+    target(out, 'wtns'),
     sym,
     settings(options),
     listener(logger, options),
   )
-  if (inMemory) out.data = bytes
+  if (bytes) out.data = bytes
 }
 
 const wtns = {
@@ -412,23 +488,23 @@ const wtns = {
     return calculate(input, wasm, out, undefined, undefined, options)
   },
   async debug(input, wasm, out, sym, options, logger) {
-    return calculate(input, wasm, out, file(sym, 'sym'), logger, { ...options, sanityCheck: true })
+    return calculate(input, wasm, out, source(sym, 'sym'), logger, { ...options, sanityCheck: true })
   },
   async check(circuit, witness, logger, options) {
     return native.wtnsCheck(
-      file(circuit, 'r1cs'),
-      file(witness, 'wtns'),
+      source(circuit, 'r1cs'),
+      source(witness, 'wtns'),
       listener(logger, options),
     )
   },
-  async exportJson(witness) {
-    return parse(await native.wtnsExportJson(source(witness, 'wtns'))).map(BigInt)
+  async exportJson(witness, options) {
+    return parse(await native.wtnsExportJson(source(witness, 'wtns'), jsonOut(options)))?.map(BigInt)
   },
 }
 
 /** What a file says it is: its curve, sections and header, even of a truncated one. */
-async function fileInfo(path) {
-  return JSON.parse(await native.fileInfo(file(path, 'file')))
+async function fileInfo(from) {
+  return JSON.parse(await native.fileInfo(source(from, 'file')))
 }
 
 /**

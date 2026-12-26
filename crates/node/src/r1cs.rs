@@ -1,7 +1,7 @@
 //! snarkjs' `r1cs`.
 
 use anyhow::{Context, Result};
-use napi::bindgen_prelude::{Buffer, Either, Object};
+use napi::bindgen_prelude::{Buffer, Object};
 use napi::Env;
 use napi_derive::napi;
 use serde_json::json;
@@ -11,35 +11,28 @@ use snarkrs_lib::formats::probe;
 use snarkrs_lib::CurveId;
 
 use crate::on_curve;
-use crate::options::{or_bn254, owned, Source};
+use crate::options::{or_bn254, source, File, JsonOut, Source};
 use crate::report::{Callback, Report};
 use crate::task::{promise, HEAVY};
 
 fn curve(source: &Source) -> CurveId {
-    match source {
-        Source::Path(path) => or_bn254(probe::r1cs_curve(path)),
-        Source::Bytes(bytes) => or_bn254(probe::r1cs_curve_bytes(bytes)),
-    }
+    or_bn254(probe::r1cs_curve_io(source))
 }
 
 fn open<C: CeremonyCurve>(source: Source) -> Result<R1cs<C>> {
     let context = format!("opening {source}");
-    match source {
-        Source::Path(path) => R1cs::open(&path),
-        Source::Bytes(bytes) => R1cs::from_bytes(owned(bytes)),
-    }
-    .context(context)
+    R1cs::open_io(source).context(context)
 }
 
 /// The header as JSON text, `prime` a decimal string.
 #[napi]
 pub fn r1cs_info<'e>(
     env: &'e Env,
-    r1cs: Either<String, Buffer>,
+    r1cs: File,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let source = Source::from(r1cs);
-    let job = move |report: &Report| on_curve!(curve(&source), info_on(source, report));
+    let circuit = source(r1cs);
+    let job = move |report: &Report| on_curve!(curve(&circuit), info_on(circuit, report));
     promise(env, &HEAVY, Report::new(report)?, job, |json| json)
 }
 
@@ -65,17 +58,14 @@ fn info_on<C: CeremonyCurve>(source: Source, report: &Report) -> Result<String> 
 #[napi]
 pub fn r1cs_print<'e>(
     env: &'e Env,
-    r1cs: Either<String, Buffer>,
-    sym: Either<String, Buffer>,
+    r1cs: File,
+    sym: File,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let (source, sym) = (Source::from(r1cs), Source::from(sym));
+    let (circuit, sym) = (source(r1cs), source(sym));
     let job = move |report: &Report| {
-        let syms = match &sym {
-            Source::Path(path) => Syms::load(path).with_context(|| format!("loading {sym}"))?,
-            Source::Bytes(bytes) => Syms::parse(&String::from_utf8_lossy(bytes)),
-        };
-        on_curve!(curve(&source), print_on(source, &syms, report))
+        let syms = Syms::load_io(&sym).with_context(|| format!("loading {sym}"))?;
+        on_curve!(curve(&circuit), print_on(circuit, &syms, report))
     };
     promise(env, &HEAVY, Report::new(report)?, job, |()| ())
 }
@@ -85,21 +75,22 @@ fn print_on<C: CeremonyCurve>(source: Source, syms: &Syms, report: &Report) -> R
     Ok(r1cs_export::r1cs_print(&r1cs, syms, &mut report.clone())?)
 }
 
-/// The JSON's text, which `index.js` parses.
+/// The JSON's text, which `index.js` parses, where it goes to no file.
 #[napi]
 pub fn r1cs_export_json<'e>(
     env: &'e Env,
-    r1cs: Either<String, Buffer>,
+    r1cs: File,
+    to: JsonOut,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let source = Source::from(r1cs);
-    let job = move |_: &Report| on_curve!(curve(&source), export_json_on(source));
-    promise(env, &HEAVY, Report::new(report)?, job, Buffer::from)
+    let circuit = source(r1cs);
+    let job = move |_: &Report| on_curve!(curve(&circuit), export_json_on(circuit, &to));
+    promise(env, &HEAVY, Report::new(report)?, job, |json| {
+        json.map(Buffer::from)
+    })
 }
 
-fn export_json_on<C: CeremonyCurve>(source: Source) -> Result<Vec<u8>> {
+fn export_json_on<C: CeremonyCurve>(source: Source, to: &JsonOut) -> Result<Option<Vec<u8>>> {
     let r1cs = open::<C>(source)?;
-    let mut json = Vec::new();
-    r1cs_export::r1cs_export_json(&r1cs, &mut json)?;
-    Ok(json)
+    to.export(false, |out| Ok(r1cs_export::r1cs_export_json(&r1cs, out)?))
 }

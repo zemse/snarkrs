@@ -1,8 +1,6 @@
 //! `fileInfo`: what any of the four binary files says it is, read leniently so that a
 //! truncated download is described rather than refused, as `snarkrs file info` does.
 
-use std::path::Path;
-
 use anyhow::{bail, Context, Result};
 use napi::bindgen_prelude::Object;
 use napi::Env;
@@ -17,6 +15,7 @@ use snarkrs_lib::formats::{wtns, zkey};
 use snarkrs_lib::{CurveId, FormatError};
 
 use crate::on_curve;
+use crate::options::{source, File, Source};
 use crate::report::Report;
 use crate::task::{promise, QUICK};
 
@@ -32,19 +31,20 @@ fn modulus(section: &[u8], id: u32) -> Result<CurveId, FormatError> {
 
 /// The report as JSON text.
 #[napi]
-pub fn file_info<'e>(env: &'e Env, file: String) -> napi::Result<Object<'e>> {
+pub fn file_info<'e>(env: &'e Env, file: File) -> napi::Result<Object<'e>> {
+    let file = source(file);
     let job = move |_: &Report| {
-        info(Path::new(&file))
+        info(&file)
             .map(|info| Value::Object(info).to_string())
             .with_context(|| format!("reading {file}"))
     };
     promise(env, &QUICK, Report::new(None)?, job, |json| json)
 }
 
-fn info(path: &Path) -> Result<Map<String, Value>> {
+fn info(source: &Source) -> Result<Map<String, Value>> {
     use std::io::Read;
     let mut magic = [0u8; 4];
-    std::fs::File::open(path)?.read_exact(&mut magic)?;
+    source.reader()?.read_exact(&mut magic)?;
     let max_version = match &magic {
         PTAU_MAGIC => PTAU_MAX_VERSION,
         zkey::MAGIC => zkey::MAX_VERSION,
@@ -55,7 +55,7 @@ fn info(path: &Path) -> Result<Map<String, Value>> {
             String::from_utf8_lossy(other)
         ),
     };
-    let file = BinFile::open_with(path, &magic, max_version, Scan::Lenient)?;
+    let file = source.binfile_with(&magic, max_version, Scan::Lenient)?;
     let header = if &magic == zkey::MAGIC { 2 } else { 1 };
     let curve = file
         .unique_section(header)
@@ -84,9 +84,9 @@ fn info(path: &Path) -> Result<Map<String, Value>> {
     out.insert("sections".into(), sections.into());
     // What the headers add. One that does not read, in a file cut short of it, adds nothing.
     let more = match &magic {
-        PTAU_MAGIC => curve.and_then(|c| on_curve!(c, ptau(path))),
+        PTAU_MAGIC => curve.and_then(|c| on_curve!(c, ptau(source))),
         zkey::MAGIC => curve.and_then(|c| on_curve!(c, key(&file))),
-        R1CS_MAGIC => curve.and_then(|c| on_curve!(c, circuit(path))),
+        R1CS_MAGIC => curve.and_then(|c| on_curve!(c, circuit(source))),
         _ => wtns::Header::read(&file)
             .ok()
             .map(|h| json!({ "nWitness": h.n_witness })),
@@ -104,8 +104,8 @@ fn kind(kind: ContributionKind) -> &'static str {
     }
 }
 
-fn ptau<C: CeremonyCurve>(path: &Path) -> Option<Value> {
-    let info: PtauInfo = Ptau::<C>::open_lenient(path).ok()?.info();
+fn ptau<C: CeremonyCurve>(source: &Source) -> Option<Value> {
+    let info: PtauInfo = Ptau::<C>::open_lenient_io(source).ok()?.info();
     let contributions: Vec<Value> = info
         .summaries
         .iter()
@@ -141,8 +141,8 @@ fn key<C: CeremonyCurve>(file: &BinFile) -> Option<Value> {
     }))
 }
 
-fn circuit<C: CeremonyCurve>(path: &Path) -> Option<Value> {
-    let r1cs = R1cs::<C>::open(path).ok()?;
+fn circuit<C: CeremonyCurve>(source: &Source) -> Option<Value> {
+    let r1cs = R1cs::<C>::open_io(source).ok()?;
     let h = r1cs.header();
     Some(json!({
         "nVars": h.n_vars,

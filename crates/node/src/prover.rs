@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, ensure, Context, Result};
-use napi::bindgen_prelude::{Buffer, Either, Object};
+use napi::bindgen_prelude::Object;
 use napi::Env;
 use napi_derive::napi;
 use rayon::ThreadPool;
@@ -25,7 +25,7 @@ use snarkrs_lib::{
 };
 
 use crate::on_curve;
-use crate::options::{here, or_bn254, owned, Options, Source};
+use crate::options::{here, or_bn254, owned, source, File, Options, Source};
 use crate::report::{Callback, Report};
 use crate::task::{lock, promise, reason, Lane, HEAVY, QUICK};
 use crate::witness::Generate;
@@ -383,10 +383,7 @@ fn explain(e: anyhow::Error) -> anyhow::Error {
 }
 
 fn zkey_curve(source: &Source) -> CurveId {
-    match source {
-        Source::Path(path) => or_bn254(probe::zkey_curve(path)),
-        Source::Bytes(bytes) => or_bn254(probe::zkey_curve_bytes(bytes)),
-    }
+    or_bn254(probe::zkey_curve_io(source))
 }
 
 /// Where a one-off proof gets its witness.
@@ -399,12 +396,12 @@ enum From {
 #[napi]
 pub fn groth16_prove<'e>(
     env: &'e Env,
-    zkey: Either<String, Buffer>,
-    witness: Either<String, Buffer>,
+    zkey: File,
+    witness: File,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let (zkey, witness) = (Source::from(zkey), From::File(witness.into()));
+    let (zkey, witness) = (source(zkey), From::File(source(witness)));
     once(env, zkey, witness, options, report)
 }
 
@@ -415,13 +412,13 @@ pub fn groth16_full_prove<'e>(
     env: &'e Env,
     input: Option<String>,
     input_file: Option<String>,
-    generator: Either<String, Buffer>,
-    zkey: Either<String, Buffer>,
+    generator: File,
+    zkey: File,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
     let generate = Generate::new(input, input_file, generator)?;
-    once(env, zkey.into(), From::Generate(generate), options, report)
+    once(env, source(zkey), From::Generate(generate), options, report)
 }
 
 fn once<'e>(
@@ -599,12 +596,12 @@ pub struct NativeProver {
 #[napi]
 pub fn load<'e>(
     env: &'e Env,
-    zkey: Either<String, Buffer>,
+    zkey: File,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
     Settings::of(&options).map_err(reason)?;
-    let zkey = Source::from(zkey);
+    let zkey = source(zkey);
     let job = move |report: &Report| {
         Ok(match zkey_curve(&zkey) {
             CurveId::Bn254 => Circuit::Bn254(warm(zkey, options, report)?),
@@ -644,14 +641,14 @@ impl NativeProver {
     pub fn prove<'e>(
         &self,
         env: &'e Env,
-        witness: Either<String, Buffer>,
+        witness: File,
         options: Options,
         report: Option<Callback<'_>>,
     ) -> napi::Result<Object<'e>> {
         let circuit = lock(&self.circuit)
             .clone()
             .ok_or_else(|| napi::Error::from_reason("the prover is closed"))?;
-        let witness = Source::from(witness);
+        let witness = source(witness);
         let job = move |report: &Report| {
             match circuit.as_ref() {
                 Circuit::Bn254(c) => c.prove(witness, &options, report),

@@ -1,51 +1,54 @@
 //! snarkjs' `zKey`.
 
-use std::path::Path;
-
 use anyhow::{Context, Result};
-use napi::bindgen_prelude::{Buffer, Object};
+use napi::bindgen_prelude::{Buffer, Object, Uint8Array};
 use napi::Env;
 use napi_derive::napi;
 use snarkrs_cli::auto::{self, Step};
 use snarkrs_cli::curve::CliCeremony;
-use snarkrs_lib::ceremony::bellman::{self, export_bellman};
+use snarkrs_lib::ceremony::bellman;
 use snarkrs_lib::ceremony::snarkjs_log::Level::Info;
-use snarkrs_lib::ceremony::transcript::Digest;
 use snarkrs_lib::ceremony::{
     contribute as zkey_mpc, contribute::Phase2Record, setup, solidity, CeremonyCurve,
     CeremonyError, ContributionKind, KeySource,
 };
 use snarkrs_lib::formats::{export_json, probe};
 
-use crate::ceremony::{hash_array, log_hash, shown, verdict, Beacon, Contribution, Entropy};
+use crate::ceremony::{
+    file_alone, hashed, log_hash, verdict, Beacon, Contribution, Entropy, Hashed,
+};
 use crate::on_curve;
-use crate::options::{curve_of, or_bn254, Options};
+use crate::options::{
+    curve_of, or_bn254, source, written, File, JsonOut, Options, Source, Written,
+};
 use crate::report::{Callback, Report};
 use crate::task::{promise, HEAVY};
 
 #[napi]
 pub fn zkey_new<'e>(
     env: &'e Env,
-    r1cs: String,
-    ptau: String,
-    zkey: String,
+    r1cs: File,
+    ptau: File,
+    zkey: Option<String>,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let (r1cs, ptau) = (source(r1cs), source(ptau));
     let job = move |report: &Report| {
-        let paths = [&r1cs, &ptau, &zkey].map(Path::new);
-        let curve = or_bn254(probe::r1cs_curve(paths[0]));
-        on_curve!(curve, new_on(paths, &options, report))
-            .with_context(|| format!("setting up {}", shown(&r1cs)))
+        let curve = or_bn254(probe::r1cs_curve_io(&r1cs));
+        let to = zkey.as_deref();
+        on_curve!(curve, new_on([&r1cs, &ptau], to, &options, report))
+            .with_context(|| format!("setting up {r1cs}"))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, hash_array)
+    promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
 fn new_on<C: CliCeremony>(
-    [r1cs, ptau, zkey]: [&Path; 3],
+    [r1cs, ptau]: [&Source; 2],
+    zkey: Option<&str>,
     options: &Options,
     report: &Report,
-) -> Result<Digest> {
+) -> Result<Hashed> {
     let setup = setup::SetupOptions {
         trust_ptau: options.trust_ptau.unwrap_or(false),
         spill: options.spill()?,
@@ -56,28 +59,30 @@ fn new_on<C: CliCeremony>(
         log: report.sink(),
         progress: report.progress(),
     };
-    let power = || auto::r1cs_power::<C>(r1cs);
+    let power = || auto::r1cs_power_io::<C>(r1cs);
     let msm = options.engine::<C, _>(Step::Setup, power, C::msm, report)?;
-    let done = setup::setup::<C>(r1cs, ptau, zkey, msm.as_ref(), &setup)?;
+    let (done, data) = written(zkey, |zkey| {
+        setup::setup_io::<C>(r1cs, ptau, zkey, msm.as_ref(), &setup)
+    })?;
     report.debug(format_args!(
         "constraints {}, vars {}, public {}, domain size {}",
         done.n_constraints, done.n_vars, done.n_public, done.domain_size
     ));
     log_hash(report, Info, &done.cs_hash, "Circuit hash: ");
-    Ok(done.cs_hash)
+    Ok((done.cs_hash, data))
 }
 
 #[napi]
 pub fn zkey_contribute<'e>(
     env: &'e Env,
-    from: String,
-    to: String,
+    from: File,
+    to: Option<String>,
     name: Option<String>,
     entropy: Option<String>,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let files = Contribution { from, to, name };
+    let files = Contribution::new(from, to, name);
     let entropy = Entropy::new(entropy);
     let job = move |report: &Report| {
         contribute(
@@ -87,30 +92,30 @@ pub fn zkey_contribute<'e>(
             &options,
             report,
         )
-        .with_context(|| format!("contributing to {}", shown(&files.from)))
+        .with_context(|| format!("contributing to {}", files.from))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, hash_array)
+    promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
 #[napi]
 #[allow(clippy::too_many_arguments)] // snarkjs' own argument list
 pub fn zkey_beacon<'e>(
     env: &'e Env,
-    from: String,
-    to: String,
+    from: File,
+    to: Option<String>,
     name: Option<String>,
     beacon_hash: String,
     num_iterations_exp: String,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let files = Contribution { from, to, name };
+    let files = Contribution::new(from, to, name);
     let job = move |report: &Report| {
         let beacon = Beacon::parse(&beacon_hash, &num_iterations_exp)?;
         contribute(&files, beacon.source(), Step::ZkeyBeacon, &options, report)
-            .with_context(|| format!("beaconing {}", shown(&files.from)))
+            .with_context(|| format!("beaconing {}", files.from))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, hash_array)
+    promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
 fn contribute(
@@ -119,8 +124,8 @@ fn contribute(
     step: Step,
     options: &Options,
     report: &Report,
-) -> Result<Digest> {
-    let curve = or_bn254(probe::zkey_curve(files.paths().0));
+) -> Result<Hashed> {
+    let curve = or_bn254(probe::zkey_curve_io(&files.from));
     on_curve!(curve, contribute_on(files, source, step, options, report))
 }
 
@@ -130,35 +135,37 @@ fn contribute_on<C: CliCeremony>(
     step: Step,
     options: &Options,
     report: &Report,
-) -> Result<Digest> {
-    let (from, to) = files.paths();
-    let power = || auto::zkey_power::<C>(from);
+) -> Result<Hashed> {
+    let power = || auto::zkey_power_io::<C>(&files.from);
     let key = options.engine::<C, _>(step, power, C::key_scale, report)?;
-    let done = zkey_mpc::contribute_with::<C>(
-        from,
-        to,
-        files.name(),
-        source,
-        key.as_ref(),
-        &report.contribute_options(),
-    )?;
+    let (done, data) = written(files.to(), |to| {
+        let options = report.contribute_options();
+        zkey_mpc::contribute_io::<C>(
+            &files.from,
+            to,
+            files.name(),
+            source,
+            key.as_ref(),
+            &options,
+        )
+    })?;
     log_hash(report, Info, &done.hash, "Contribution Hash: ");
-    Ok(done.hash)
+    Ok((done.hash, data))
 }
 
 #[napi]
 pub fn zkey_verify_from_r1cs<'e>(
     env: &'e Env,
-    r1cs: String,
-    ptau: String,
-    zkey: String,
+    r1cs: File,
+    ptau: File,
+    zkey: File,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let files = [r1cs, ptau, zkey].map(source);
     let job = move |report: &Report| {
-        let paths = [&r1cs, &ptau, &zkey].map(Path::new);
-        let curve = or_bn254(probe::zkey_curve(paths[2]));
-        on_curve!(curve, verify_on(Initial::R1cs, paths, &options, report))
+        let curve = or_bn254(probe::zkey_curve_io(&files[2]));
+        on_curve!(curve, verify_on(Initial::R1cs, &files, &options, report))
     };
     promise(env, &HEAVY, Report::new(report)?, job, |ok| ok)
 }
@@ -166,16 +173,16 @@ pub fn zkey_verify_from_r1cs<'e>(
 #[napi]
 pub fn zkey_verify_from_init<'e>(
     env: &'e Env,
-    init: String,
-    ptau: String,
-    zkey: String,
+    init: File,
+    ptau: File,
+    zkey: File,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let files = [init, ptau, zkey].map(source);
     let job = move |report: &Report| {
-        let paths = [&init, &ptau, &zkey].map(Path::new);
-        let curve = or_bn254(probe::zkey_curve(paths[2]));
-        on_curve!(curve, verify_on(Initial::Zkey, paths, &options, report))
+        let curve = or_bn254(probe::zkey_curve_io(&files[2]));
+        on_curve!(curve, verify_on(Initial::Zkey, &files, &options, report))
     };
     promise(env, &HEAVY, Report::new(report)?, job, |ok| ok)
 }
@@ -192,30 +199,25 @@ enum Initial {
 /// form's recompute, which a wrong point fails.
 fn verify_on<C: CliCeremony>(
     initial: Initial,
-    [first, ptau, zkey]: [&Path; 3],
+    [first, ptau, zkey]: &[Source; 3],
     options: &Options,
     report: &Report,
 ) -> Result<bool> {
     let check = options.check()?;
     let limits = options.zkey_verify(report)?;
-    let recompute = match initial {
-        Initial::Zkey => None,
+    let trust_ptau = options.trust_ptau.unwrap_or(false);
+    let cpu = C::cpu_msm();
+    let cpu = cpu.as_ref();
+    let checked = match initial {
+        Initial::Zkey => zkey_mpc::verify_init_io::<C>(first, ptau, zkey, cpu, check, &limits),
         Initial::R1cs => {
-            let power = || auto::r1cs_power::<C>(first);
-            Some(options.engine::<C, _>(Step::Setup, power, C::msm, report)?)
+            let power = || auto::r1cs_power_io::<C>(first);
+            let recompute = options.engine::<C, _>(Step::Setup, power, C::msm, report)?;
+            let msm = recompute.as_ref();
+            zkey_mpc::verify_r1cs_io::<C>(first, ptau, zkey, msm, cpu, check, trust_ptau, &limits)
         }
     };
-    let from = match &recompute {
-        None => zkey_mpc::ZkeyVerifyFrom::Init(first),
-        Some(msm) => zkey_mpc::ZkeyVerifyFrom::R1cs {
-            r1cs: first,
-            setup_msm: msm.as_ref(),
-            trust_ptau: options.trust_ptau.unwrap_or(false),
-        },
-    };
-    let cpu = C::cpu_msm();
-    let checked = zkey_mpc::verify::<C>(from, ptau, zkey, cpu.as_ref(), check, &limits);
-    let context = || format!("verifying {}", zkey.display());
+    let context = || format!("verifying {zkey}");
     let Some(found) = verdict(checked, report, context)? else {
         return Ok(false);
     };
@@ -245,112 +247,118 @@ fn verify_on<C: CliCeremony>(
 #[napi]
 pub fn zkey_export_bellman<'e>(
     env: &'e Env,
-    zkey: String,
-    out: String,
+    zkey: File,
+    out: Option<String>,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let zkey = source(zkey);
     let job = move |_: &Report| {
-        let (zkey, out) = (Path::new(&zkey), Path::new(&out));
-        let curve = or_bn254(probe::zkey_curve(zkey));
-        on_curve!(curve, export_bellman(zkey, out))
-            .with_context(|| format!("exporting from {}", zkey.display()))
+        let curve = or_bn254(probe::zkey_curve_io(&zkey));
+        written(
+            out.as_deref(),
+            |out| snarkrs_lib::on_curve!(curve, C => bellman::export_bellman_io::<C>(&zkey, out)),
+        )
+        .with_context(|| format!("exporting from {zkey}"))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, |()| ())
+    promise(env, &HEAVY, Report::new(report)?, job, file_alone)
 }
 
 #[napi]
 pub fn zkey_bellman_contribute<'e>(
     env: &'e Env,
     curve: String,
-    challenge: String,
-    response: String,
+    challenge: File,
+    response: Option<String>,
     entropy: Option<String>,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let entropy = Entropy::new(entropy);
+    let (from, entropy) = (source(challenge), Entropy::new(entropy));
     let job = move |report: &Report| {
-        let (from, to) = (Path::new(&challenge), Path::new(&response));
         let curve = curve_of(&curve)?;
-        let source = entropy.source();
-        let hash = on_curve!(
+        let (to, source) = (response.as_deref(), entropy.source());
+        let done = on_curve!(
             curve,
-            bellman_contribute_on(from, to, source, &options, report)
+            bellman_contribute_on(&from, to, source, &options, report)
         )
-        .with_context(|| format!("contributing to {}", from.display()))?;
-        log_hash(report, Info, &hash, "Contribution Hash: ");
-        Ok(hash)
+        .with_context(|| format!("contributing to {from}"))?;
+        log_hash(report, Info, &done.0, "Contribution Hash: ");
+        Ok(done)
     };
-    promise(env, &HEAVY, Report::new(report)?, job, hash_array)
+    promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
 fn bellman_contribute_on<C: CliCeremony>(
-    from: &Path,
-    to: &Path,
+    from: &Source,
+    to: Option<&str>,
     source: KeySource<'_>,
     options: &Options,
     report: &Report,
-) -> Result<Digest> {
-    let power = || auto::bellman_power::<C>(from);
+) -> Result<Hashed> {
+    let power = || auto::bellman_power_io::<C>(from);
     let key = options.engine::<C, _>(Step::ZkeyContribute, power, C::key_scale, report)?;
-    Ok(bellman::bellman_contribute::<C>(
-        from,
-        to,
-        source,
-        key.as_ref(),
-    )?)
+    Ok(written(to, |to| {
+        bellman::bellman_contribute_io::<C>(from, to, source, key.as_ref())
+    })?)
 }
 
 #[napi]
 pub fn zkey_import_bellman<'e>(
     env: &'e Env,
-    from: String,
-    params: String,
-    to: String,
+    from: File,
+    params: File,
+    to: Option<String>,
     name: Option<String>,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let files = Contribution { from, to, name };
+    let files = Contribution::new(from, to, name);
+    let params = source(params);
     let job = move |report: &Report| {
-        let params = Path::new(&params);
-        let curve = or_bn254(probe::zkey_curve(files.paths().0));
-        match on_curve!(curve, import_on(&files, params)) {
-            Ok(added) => {
+        let curve = or_bn254(probe::zkey_curve_io(&files.from));
+        match on_curve!(curve, import_on(&files, &params)) {
+            Ok((added, data)) => {
                 report.debug(format_args!("{added} contributions imported"));
-                Ok(true)
+                Ok((true, data))
             }
             // Parameters that do not continue this zkey's chain are snarkjs' `false`.
             Err(CeremonyError::Verification(why)) => {
                 report.error(why);
-                Ok(false)
+                Ok((false, None))
             }
-            Err(e) => Err(e).with_context(|| format!("importing {}", params.display())),
+            Err(e) => Err(e).with_context(|| format!("importing {params}")),
         }
     };
-    promise(env, &HEAVY, Report::new(report)?, job, |ok| ok)
+    let into = |(ok, data): (bool, Option<Vec<u8>>)| Written {
+        ok: Some(ok),
+        data: data.map(Uint8Array::from),
+        ..Default::default()
+    };
+    promise(env, &HEAVY, Report::new(report)?, job, into)
 }
 
 fn import_on<C: CeremonyCurve>(
     files: &Contribution,
-    params: &Path,
-) -> Result<usize, CeremonyError> {
-    let (from, to) = files.paths();
-    let done = bellman::import_bellman::<C>(from, params, to, files.name())?;
-    Ok(done.contribution_hashes.len() - done.n_prior)
+    params: &Source,
+) -> Result<(usize, Option<Vec<u8>>), CeremonyError> {
+    let (done, data) = written(files.to(), |to| {
+        bellman::import_bellman_io::<C>(&files.from, params, to, files.name())
+    })?;
+    Ok((done.contribution_hashes.len() - done.n_prior, data))
 }
 
 /// The JSON's text, which `index.js` parses.
 #[napi]
 pub fn zkey_export_vkey<'e>(
     env: &'e Env,
-    zkey: String,
+    zkey: File,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let zkey = source(zkey);
     let job = move |report: &Report| {
         verifier_export(&zkey, &options, report, |zkey| {
             let mut json = Vec::new();
-            export_json::zkey_export_verificationkey_with(zkey, &mut json, options.blinding())?;
+            export_json::zkey_export_verificationkey_io(zkey, &mut json, options.blinding())?;
             Ok(json)
         })
     };
@@ -360,28 +368,28 @@ pub fn zkey_export_vkey<'e>(
 #[napi]
 pub fn zkey_export_solidity<'e>(
     env: &'e Env,
-    zkey: String,
+    zkey: File,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let zkey = source(zkey);
     let job = move |report: &Report| {
         verifier_export(&zkey, &options, report, |zkey| {
-            Ok(solidity::solidity_verifier_with(zkey, options.blinding())?)
+            Ok(solidity::solidity_verifier_io(zkey, options.blinding())?)
         })
     };
     promise(env, &HEAVY, Report::new(report)?, job, |source| source)
 }
 
 fn verifier_export<T>(
-    zkey: &str,
+    zkey: &Source,
     options: &Options,
     report: &Report,
-    export: impl FnOnce(&Path) -> Result<T>,
+    export: impl FnOnce(&Source) -> Result<T>,
 ) -> Result<T> {
-    let path = Path::new(zkey);
     report.info("EXPORT VERIFICATION KEY STARTED");
-    check_phase2(path, options.strict(), report)?;
-    let exported = export(path).with_context(|| format!("exporting from {}", path.display()))?;
+    check_phase2(zkey, options.strict(), report)?;
+    let exported = export(zkey).with_context(|| format!("exporting from {zkey}"))?;
     report.info("> Detected protocol: groth16");
     report.info("EXPORT VERIFICATION KEY FINISHED");
     Ok(exported)
@@ -389,9 +397,12 @@ fn verifier_export<T>(
 
 /// The CLI's warning, or under `strict` its refusal, for a key whose phase 2 records no
 /// contribution or beacons alone. A section 10 that does not read is the same.
-fn check_phase2(zkey: &Path, strict: bool, report: &Report) -> Result<()> {
-    let shown = zkey.display();
-    let problem = match zkey_mpc::phase2_record(zkey) {
+fn check_phase2(zkey: &Source, strict: bool, report: &Report) -> Result<()> {
+    let shown = match zkey {
+        Source::Path(path) => path.display().to_string(),
+        Source::Bytes(_) => "the zkey given".into(),
+    };
+    let problem = match zkey_mpc::phase2_record_io(zkey) {
         Ok(Phase2Record::Empty) => format!(
             "{shown} records no phase-2 contribution, so nothing shows that anyone kept its \
              delta secret"
@@ -408,18 +419,23 @@ fn check_phase2(zkey: &Path, strict: bool, report: &Report) -> Result<()> {
     Ok(())
 }
 
-/// The JSON's text, which `index.js` parses.
+/// The JSON's text, which `index.js` parses, where it goes to no file.
 #[napi]
 pub fn zkey_export_json<'e>(
     env: &'e Env,
-    zkey: String,
+    zkey: File,
+    to: JsonOut,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let zkey = source(zkey);
     let job = move |_: &Report| {
-        let mut json = Vec::new();
-        export_json::zkey_export_json(Path::new(&zkey), &mut json)
-            .with_context(|| format!("exporting from {}", shown(&zkey)))?;
-        Ok(json)
+        let context = format!("exporting from {zkey}");
+        to.export(false, |out| {
+            Ok(export_json::zkey_export_json_io(zkey, out)?)
+        })
+        .context(context)
     };
-    promise(env, &HEAVY, Report::new(report)?, job, Buffer::from)
+    promise(env, &HEAVY, Report::new(report)?, job, |json| {
+        json.map(Buffer::from)
+    })
 }

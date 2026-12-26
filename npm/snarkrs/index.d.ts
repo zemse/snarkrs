@@ -10,8 +10,11 @@
 // only ever a verdict; an output is written beside its path and renamed over it, so a call
 // that fails leaves the old file; and an error may name the `snarkrs` command line's flag for
 // an option, `--allow-unblinded` for `allowUnblinded`.
+//
+// Files are paths or memory, in any mix, as in snarkjs. An object with snarkjs' `type: 'file'`
+// and `fileName` is a path too.
 
-/** A file: its path or a `file:` URL. Files in memory are refused with a TypeError. */
+/** Something on disk: its path or a `file:` URL. */
 export type FilePath = string | URL
 
 /** snarkjs' file in memory: read from `data`, or `data` set by the call that writes it. */
@@ -20,8 +23,19 @@ export interface MemFile {
   data?: Uint8Array
 }
 
-/** A file: its path, a `file:` URL, or its bytes. */
+/**
+ * A file to read: its path, a `file:` URL, or its bytes. A path is the fast way, since the
+ * addon maps the file; bytes are copied before the call returns, so changing them after it
+ * changes nothing. snarkjs' `bigMem` is not taken.
+ */
 export type FileSource = FilePath | Buffer | Uint8Array | ArrayBuffer | MemFile
+
+/**
+ * A file to write: its path, a `file:` URL, or `{type: 'mem'}`, whose `data` is set as the
+ * promise resolves and left as it was when it rejects, or resolves to `false`. A step in
+ * memory writes nothing to disk, scratch files included, unless `spillDir` is given.
+ */
+export type FileTarget = FilePath | MemFile
 
 export type CurveName = 'bn128' | 'bls12381'
 
@@ -61,6 +75,16 @@ export interface Progress {
   total?: number
 }
 
+/** Taken by every `exportJson`. */
+export interface JsonOptions {
+  /**
+   * Write the JSON here, as snarkjs' command line lays it out, and resolve to undefined. What a
+   * file over some hundred MB needs: a JavaScript string holds at most 512 MB, past which the
+   * call rejects without this. A new file with a witness in it is readable by its owner alone.
+   */
+  out: FilePath
+}
+
 /** Taken by every call with a logger. */
 export interface ReportOptions {
   /** The logger, for a call that has no argument for it. */
@@ -85,10 +109,14 @@ export interface MemoryOptions {
   /**
    * RAM a step may hold before it works through a scratch file, with the same result: a
    * number of MiB, `off` for no limit, or `auto`, the default, for what the machine has free.
-   * Unset, the environment's `G16_CEREMONY_MEM`.
+   * Unset, the environment's `G16_CEREMONY_MEM`. No limit holds for a step whose output, or a
+   * verify whose file, is in memory, unless there is a directory for its scratch files.
    */
   memoryLimit?: number | 'auto' | 'off'
-  /** Where scratch files go: beside the output unless set, here or in `G16_CEREMONY_SPILL_DIR`. */
+  /**
+   * Where scratch files go, here or in `G16_CEREMONY_SPILL_DIR`: beside the output unless set,
+   * and nowhere for one in memory.
+   */
   spillDir?: FilePath
 }
 
@@ -323,14 +351,14 @@ export const powersOfTau: {
   newAccumulator(
     curve: CurveLike,
     power: number,
-    ptau: FilePath,
+    ptau: FileTarget,
     logger?: Logger | null,
     options?: ReportOptions,
   ): Promise<Uint8Array>
   /** Resolves to the response hash. */
   contribute(
-    oldPtau: FilePath,
-    newPtau: FilePath,
+    oldPtau: FileSource,
+    newPtau: FileTarget,
     name?: string | null,
     entropy?: string | null,
     logger?: Logger | null,
@@ -341,8 +369,8 @@ export const powersOfTau: {
    * `beaconHash` in hexadecimal. Resolves to the response hash.
    */
   beacon(
-    oldPtau: FilePath,
-    newPtau: FilePath,
+    oldPtau: FileSource,
+    newPtau: FileTarget,
     name: string | null | undefined,
     beaconHash: string,
     numIterationsExp: number | string,
@@ -351,15 +379,15 @@ export const powersOfTau: {
   ): Promise<Uint8Array>
   /** Resolves to the challenge hash. */
   exportChallenge(
-    ptau: FilePath,
-    challenge: FilePath,
+    ptau: FileSource,
+    challenge: FileTarget,
     logger?: Logger | null,
     options?: ReportOptions,
   ): Promise<Uint8Array>
   challengeContribute(
     curve: CurveLike,
-    challenge: FilePath,
-    response: FilePath,
+    challenge: FileSource,
+    response: FileTarget,
     entropy?: string | null,
     logger?: Logger | null,
     options?: BackendOptions,
@@ -369,9 +397,9 @@ export const powersOfTau: {
    * file has the contributions and no points, and only another import can use it.
    */
   importResponse(
-    oldPtau: FilePath,
-    response: FilePath,
-    newPtau: FilePath,
+    oldPtau: FileSource,
+    response: FileSource,
+    newPtau: FileTarget,
     name: string | null | undefined,
     importPoints: boolean,
     logger?: Logger | null,
@@ -379,32 +407,39 @@ export const powersOfTau: {
   ): Promise<Uint8Array>
   /** Computes what phase 2 needs. The long one. */
   preparePhase2(
-    oldPtau: FilePath,
-    newPtau: FilePath,
+    oldPtau: FileSource,
+    newPtau: FileTarget,
     logger?: Logger | null,
     options?: BackendOptions & MemoryOptions,
   ): Promise<void>
   /** Converts a file prepared by a snarkjs older than 0.3. */
   convert(
-    oldPtau: FilePath,
-    newPtau: FilePath,
+    oldPtau: FileSource,
+    newPtau: FileTarget,
     logger?: Logger | null,
     options?: BackendOptions,
   ): Promise<void>
   /**
    * Writes `<template>01.ptau` and on, one for every power below the file's, or for `powers`
-   * alone. All are written or none.
+   * alone. All are written or none. The template is a path: several files do not go into one
+   * `{type: 'mem'}`.
    */
   truncate(
-    ptau: FilePath,
+    ptau: FileSource,
     template: FilePath,
     logger?: Logger | null,
     options?: ReportOptions & { powers?: number[] },
   ): Promise<true>
   /** False for a file that does not verify, the reason to the logger. */
-  verify(ptau: FilePath, logger?: Logger | null, options?: PtauVerifyOptions): Promise<boolean>
-  /** `verbose` is ignored: it is for snarkjs' printing. */
+  verify(ptau: FileSource, logger?: Logger | null, options?: PtauVerifyOptions): Promise<boolean>
+  /** `verbose` is ignored: it is for snarkjs' printing. The options may take its place. */
   exportJson(ptau: FileSource, verbose?: boolean): Promise<Json>
+  exportJson(
+    ptau: FileSource,
+    verbose: boolean | undefined,
+    options: JsonOptions,
+  ): Promise<undefined>
+  exportJson(ptau: FileSource, options: JsonOptions): Promise<undefined>
 }
 
 /** snarkjs' `zKey` namespace: phase 2 and the key's exports. `entropy` is as in phase 1. */
@@ -414,16 +449,16 @@ export const zKey: {
    * the circuit hash.
    */
   newZKey(
-    r1cs: FilePath,
-    ptau: FilePath,
-    zkey: FilePath,
+    r1cs: FileSource,
+    ptau: FileSource,
+    zkey: FileTarget,
     logger?: Logger | null,
     options?: SetupOptions,
   ): Promise<Uint8Array>
   /** Resolves to the contribution hash. */
   contribute(
-    oldZkey: FilePath,
-    newZkey: FilePath,
+    oldZkey: FileSource,
+    newZkey: FileTarget,
     name?: string | null,
     entropy?: string | null,
     logger?: Logger | null,
@@ -431,8 +466,8 @@ export const zKey: {
   ): Promise<Uint8Array>
   /** As `powersOfTau.beacon`. Resolves to the contribution hash. */
   beacon(
-    oldZkey: FilePath,
-    newZkey: FilePath,
+    oldZkey: FileSource,
+    newZkey: FileTarget,
     name: string | null | undefined,
     beaconHash: string,
     numIterationsExp: number | string,
@@ -440,25 +475,25 @@ export const zKey: {
     options?: BackendOptions,
   ): Promise<Uint8Array>
   exportBellman(
-    zkey: FilePath,
-    mpcparams: FilePath,
+    zkey: FileSource,
+    mpcparams: FileTarget,
     logger?: Logger | null,
     options?: ReportOptions,
   ): Promise<void>
   /** Resolves to the contribution hash. */
   bellmanContribute(
     curve: CurveLike,
-    challenge: FilePath,
-    response: FilePath,
+    challenge: FileSource,
+    response: FileTarget,
     entropy?: string | null,
     logger?: Logger | null,
     options?: BackendOptions,
   ): Promise<Uint8Array>
   /** False for parameters that do not continue the zkey's contributions. */
   importBellman(
-    oldZkey: FilePath,
-    mpcparams: FilePath,
-    newZkey: FilePath,
+    oldZkey: FileSource,
+    mpcparams: FileSource,
+    newZkey: FileTarget,
     name?: string | null,
     logger?: Logger | null,
     options?: ReportOptions,
@@ -468,9 +503,9 @@ export const zKey: {
    * for a key that does not verify, the reason to the logger.
    */
   verifyFromInit(
-    initZkey: FilePath,
-    ptau: FilePath,
-    zkey: FilePath,
+    initZkey: FileSource,
+    ptau: FileSource,
+    zkey: FileSource,
     logger?: Logger | null,
     options?: ZkeyVerifyOptions,
   ): Promise<boolean>
@@ -479,15 +514,15 @@ export const zKey: {
    * checks are always the CPU's.
    */
   verifyFromR1cs(
-    r1cs: FilePath,
-    ptau: FilePath,
-    zkey: FilePath,
+    r1cs: FileSource,
+    ptau: FileSource,
+    zkey: FileSource,
     logger?: Logger | null,
     options?: ZkeyVerifyOptions & Pick<SetupOptions, 'backend' | 'trustPtau'>,
   ): Promise<boolean>
   /** snarkjs' verification_key.json, parsed. */
   exportVerificationKey(
-    zkey: FilePath,
+    zkey: FileSource,
     logger?: Logger | null,
     options?: VerifierExportOptions,
   ): Promise<Json>
@@ -496,12 +531,13 @@ export const zKey: {
    * either curve. `templates` is in snarkjs' place for them and ignored.
    */
   exportSolidityVerifier(
-    zkey: FilePath,
+    zkey: FileSource,
     templates?: unknown,
     logger?: Logger | null,
     options?: VerifierExportOptions,
   ): Promise<string>
-  exportJson(zkey: FilePath): Promise<Json>
+  exportJson(zkey: FileSource): Promise<Json>
+  exportJson(zkey: FileSource, options: JsonOptions): Promise<undefined>
 }
 
 /** What `r1cs.info` resolves to: snarkjs' object without its `F`. */
@@ -532,6 +568,11 @@ export const r1cs: {
     logger?: Logger | null,
     options?: ReportOptions,
   ): Promise<void>
+  exportJson(
+    r1cs: FileSource,
+    logger: Logger | null | undefined,
+    options: ReportOptions & JsonOptions,
+  ): Promise<undefined>
   exportJson(r1cs: FileSource, logger?: Logger | null, options?: ReportOptions): Promise<Json>
 }
 
@@ -544,7 +585,7 @@ export const wtns: {
   calculate(
     input: Signals,
     wasm: FileSource,
-    wtns: FilePath | MemFile,
+    wtns: FileTarget,
     options?: WitnessOptions,
   ): Promise<void>
   /**
@@ -554,19 +595,20 @@ export const wtns: {
   debug(
     input: Signals,
     wasm: FileSource,
-    wtns: FilePath | MemFile,
-    sym: FilePath,
+    wtns: FileTarget,
+    sym: FileSource,
     options?: WitnessOptions & { get?: boolean; set?: boolean; trigger?: boolean },
     logger?: Logger | null,
   ): Promise<void>
   /** Whether the witness satisfies every constraint; the first it fails goes to the logger. */
   check(
-    r1cs: FilePath,
-    wtns: FilePath,
+    r1cs: FileSource,
+    wtns: FileSource,
     logger?: Logger | null,
     options?: ReportOptions,
   ): Promise<boolean>
   exportJson(wtns: FileSource): Promise<bigint[]>
+  exportJson(wtns: FileSource, options: JsonOptions): Promise<undefined>
 }
 
 /** snarkjs' `curves`, as far as the calls here need a curve: no arithmetic. */
@@ -638,7 +680,7 @@ export interface FileInfo {
  * What a .ptau, .zkey, .r1cs or .wtns says it is, told apart by content, even of a download
  * cut short. It checks nothing: see the verifies. Not in snarkjs.
  */
-export function fileInfo(file: FilePath): Promise<FileInfo>
+export function fileInfo(file: FileSource): Promise<FileInfo>
 
 /**
  * The snarkrs command line in this process: `argv` without the program name. Output goes to

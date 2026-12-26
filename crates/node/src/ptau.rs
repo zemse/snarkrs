@@ -1,24 +1,23 @@
 //! snarkjs' `powersOfTau`.
 
-use std::path::Path;
-
 use anyhow::{Context, Result};
-use napi::bindgen_prelude::{Buffer, Either, Object};
+use napi::bindgen_prelude::{Buffer, Object};
 use napi::Env;
 use napi_derive::napi;
 use snarkrs_cli::auto::{self, Step};
 use snarkrs_cli::curve::CliCeremony;
-use snarkrs_lib::ceremony::phase1::{self, verify};
+use snarkrs_lib::ceremony::phase1::{self, verify_io};
 use snarkrs_lib::ceremony::snarkjs_log::Level::Info;
-use snarkrs_lib::ceremony::transcript::Digest;
 use snarkrs_lib::ceremony::{
     challenge, prepare, ptau::Ptau, ptau_export, CeremonyCurve, KeySource,
 };
 use snarkrs_lib::formats::probe;
 
-use crate::ceremony::{hash_array, log_hash, shown, verdict, Beacon, Contribution, Entropy};
+use crate::ceremony::{
+    file_alone, hashed, log_hash, verdict, Beacon, Contribution, Entropy, Hashed,
+};
 use crate::on_curve;
-use crate::options::{curve_of, or_bn254, owned, Options, Source};
+use crate::options::{curve_of, or_bn254, source, written, File, JsonOut, Options, Source};
 use crate::report::{Callback, Report};
 use crate::task::{promise, HEAVY};
 
@@ -27,33 +26,33 @@ pub fn ptau_new<'e>(
     env: &'e Env,
     curve: String,
     power: u32,
-    out: String,
+    out: Option<String>,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
     let job = move |report: &Report| {
-        let path = Path::new(&out);
-        let hash = on_curve!(curve_of(&curve)?, new_on(power, path))?;
-        log_hash(report, Info, &hash, "First Contribution Hash:");
-        Ok(hash)
+        let done = on_curve!(curve_of(&curve)?, new_on(power, out.as_deref()))?;
+        log_hash(report, Info, &done.0, "First Contribution Hash:");
+        Ok(done)
     };
-    promise(env, &HEAVY, Report::new(report)?, job, hash_array)
+    promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
-fn new_on<C: CeremonyCurve>(power: u32, out: &Path) -> Result<Digest> {
-    phase1::ptau_new::<C>(power, out).with_context(|| format!("writing {}", out.display()))
+fn new_on<C: CeremonyCurve>(power: u32, out: Option<&str>) -> Result<Hashed> {
+    written(out, |out| phase1::ptau_new_io::<C>(power, out))
+        .with_context(|| format!("writing {}", out.unwrap_or("the new ptau")))
 }
 
 #[napi]
 pub fn ptau_contribute<'e>(
     env: &'e Env,
-    from: String,
-    to: String,
+    from: File,
+    to: Option<String>,
     name: Option<String>,
     entropy: Option<String>,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let files = Contribution { from, to, name };
+    let files = Contribution::new(from, to, name);
     let entropy = Entropy::new(entropy);
     let job = move |report: &Report| {
         contribute(
@@ -63,30 +62,30 @@ pub fn ptau_contribute<'e>(
             &options,
             report,
         )
-        .with_context(|| format!("contributing to {}", shown(&files.from)))
+        .with_context(|| format!("contributing to {}", files.from))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, hash_array)
+    promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
 #[napi]
 #[allow(clippy::too_many_arguments)] // snarkjs' own argument list
 pub fn ptau_beacon<'e>(
     env: &'e Env,
-    from: String,
-    to: String,
+    from: File,
+    to: Option<String>,
     name: Option<String>,
     beacon_hash: String,
     num_iterations_exp: String,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let files = Contribution { from, to, name };
+    let files = Contribution::new(from, to, name);
     let job = move |report: &Report| {
         let beacon = Beacon::parse(&beacon_hash, &num_iterations_exp)?;
         contribute(&files, beacon.source(), Step::PtauBeacon, &options, report)
-            .with_context(|| format!("beaconing {}", shown(&files.from)))
+            .with_context(|| format!("beaconing {}", files.from))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, hash_array)
+    promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
 fn contribute(
@@ -95,8 +94,8 @@ fn contribute(
     step: Step,
     options: &Options,
     report: &Report,
-) -> Result<Digest> {
-    let curve = or_bn254(probe::ptau_curve(files.paths().0));
+) -> Result<Hashed> {
+    let curve = or_bn254(probe::ptau_curve_io(&files.from));
     on_curve!(curve, contribute_on(files, source, step, options, report))
 }
 
@@ -106,20 +105,22 @@ fn contribute_on<C: CliCeremony>(
     step: Step,
     options: &Options,
     report: &Report,
-) -> Result<Digest> {
-    let (from, to) = files.paths();
-    let power = || auto::ptau_power::<C>(from);
+) -> Result<Hashed> {
+    let power = || auto::ptau_power_io::<C>(&files.from);
     let key = options.engine::<C, _>(step, power, C::key_scale, report)?;
-    let done = phase1::contribute_with::<C>(
-        from,
-        to,
-        files.name(),
-        source,
-        key.as_ref(),
-        &report.contribute_options(),
-    )?;
+    let (done, data) = written(files.to(), |to| {
+        let options = report.contribute_options();
+        phase1::contribute_io::<C>(
+            &files.from,
+            to,
+            files.name(),
+            source,
+            key.as_ref(),
+            &options,
+        )
+    })?;
     log_phase1(report, &done);
-    Ok(done.response_hash)
+    Ok((done.response_hash, data))
 }
 
 fn log_phase1(report: &Report, done: &phase1::Phase1Report) {
@@ -131,70 +132,66 @@ fn log_phase1(report: &Report, done: &phase1::Phase1Report) {
 #[napi]
 pub fn ptau_export_challenge<'e>(
     env: &'e Env,
-    ptau: String,
-    out: String,
+    ptau: File,
+    out: Option<String>,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let ptau = source(ptau);
     let job = move |report: &Report| {
-        let (ptau, out) = (Path::new(&ptau), Path::new(&out));
-        let curve = or_bn254(probe::ptau_curve(ptau));
-        let done = on_curve!(curve, export_challenge_on(ptau, out))?;
+        let curve = or_bn254(probe::ptau_curve_io(&ptau));
+        let (done, data) = on_curve!(curve, export_challenge_on(&ptau, out.as_deref()))?;
         let last = &done.last_response_hash;
         log_hash(report, Info, last, "Last Response Hash: ");
         log_hash(report, Info, &done.challenge_hash, "New Challenge Hash: ");
-        Ok(done.challenge_hash)
+        Ok((done.challenge_hash, data))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, hash_array)
+    promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
 fn export_challenge_on<C: CeremonyCurve>(
-    ptau: &Path,
-    out: &Path,
-) -> Result<challenge::ExportedChallenge> {
-    challenge::export_challenge::<C>(ptau, out)
-        .with_context(|| format!("exporting from {}", ptau.display()))
+    ptau: &Source,
+    out: Option<&str>,
+) -> Result<(challenge::ExportedChallenge, Option<Vec<u8>>)> {
+    written(out, |out| challenge::export_challenge_io::<C>(ptau, out))
+        .with_context(|| format!("exporting from {ptau}"))
 }
 
 #[napi]
 pub fn ptau_challenge_contribute<'e>(
     env: &'e Env,
     curve: String,
-    challenge: String,
-    response: String,
+    challenge: File,
+    response: Option<String>,
     entropy: Option<String>,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let entropy = Entropy::new(entropy);
+    let (from, entropy) = (source(challenge), Entropy::new(entropy));
     let job = move |report: &Report| {
-        let (from, to) = (Path::new(&challenge), Path::new(&response));
         let curve = curve_of(&curve)?;
-        let source = entropy.source();
+        let (to, source) = (response.as_deref(), entropy.source());
         on_curve!(
             curve,
-            challenge_contribute_on(from, to, source, &options, report)
+            challenge_contribute_on(&from, to, source, &options, report)
         )
-        .with_context(|| format!("contributing to {}", from.display()))
+        .with_context(|| format!("contributing to {from}"))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, |()| ())
+    promise(env, &HEAVY, Report::new(report)?, job, file_alone)
 }
 
 fn challenge_contribute_on<C: CliCeremony>(
-    from: &Path,
-    to: &Path,
+    from: &Source,
+    to: Option<&str>,
     source: KeySource<'_>,
     options: &Options,
     report: &Report,
-) -> Result<()> {
-    let power = || auto::challenge_power::<C>(from);
+) -> Result<((), Option<Vec<u8>>)> {
+    let power = || auto::challenge_power_io::<C>(from);
     let key = options.engine::<C, _>(Step::PtauContribute, power, C::key_scale, report)?;
-    let done = challenge::challenge_contribute_with::<C>(
-        from,
-        to,
-        source,
-        key.as_ref(),
-        &report.contribute_options(),
-    )?;
+    let (done, data) = written(to, |to| {
+        let options = report.contribute_options();
+        challenge::challenge_contribute_io::<C>(from, to, source, key.as_ref(), &options)
+    })?;
     report.debug(format_args!("Power to tau size: {}", done.power));
     for (hash, title) in [
         (
@@ -206,137 +203,137 @@ fn challenge_contribute_on<C: CliCeremony>(
     ] {
         log_hash(report, Info, hash, title);
     }
-    Ok(())
+    Ok(((), data))
 }
 
 #[napi]
 pub fn ptau_import_response<'e>(
     env: &'e Env,
-    from: String,
-    response: String,
-    to: String,
+    from: File,
+    response: File,
+    to: Option<String>,
     name: Option<String>,
     import_points: bool,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let files = Contribution { from, to, name };
+    let files = Contribution::new(from, to, name);
+    let response = source(response);
     let job = move |report: &Report| {
-        let curve = or_bn254(probe::ptau_curve(files.paths().0));
-        let path = Path::new(&response);
-        on_curve!(curve, import_on(&files, path, import_points, report))
-            .with_context(|| format!("importing {}", path.display()))
+        let curve = or_bn254(probe::ptau_curve_io(&files.from));
+        on_curve!(curve, import_on(&files, &response, import_points, report))
+            .with_context(|| format!("importing {response}"))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, hash_array)
+    promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
 /// The hash is snarkjs' own return, the next challenge, which without the points is the
 /// `0xff` placeholder the file holds.
 fn import_on<C: CeremonyCurve>(
     files: &Contribution,
-    response: &Path,
+    response: &Source,
     points: bool,
     report: &Report,
-) -> Result<Digest> {
-    let (from, to) = files.paths();
+) -> Result<Hashed> {
+    let (from, name) = (&files.from, files.name());
     let options = report.contribute_options();
-    let done =
-        challenge::import_response_with::<C>(from, response, to, files.name(), points, &options)?;
+    let (done, data) = written(files.to(), |to| {
+        challenge::import_response_io::<C>(from, response, to, name, points, &options)
+    })?;
     log_phase1(report, &done);
-    Ok(done.next_challenge)
+    Ok((done.next_challenge, data))
 }
 
 #[napi]
 pub fn ptau_prepare<'e>(
     env: &'e Env,
-    from: String,
-    to: String,
+    from: File,
+    to: Option<String>,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let from = source(from);
     let job = move |report: &Report| {
-        let (from, to) = (Path::new(&from), Path::new(&to));
-        let curve = or_bn254(probe::ptau_curve(from));
-        on_curve!(curve, prepare_on(from, to, &options, report))
-            .with_context(|| format!("preparing {}", from.display()))
+        let curve = or_bn254(probe::ptau_curve_io(&from));
+        on_curve!(curve, prepare_on(&from, to.as_deref(), &options, report))
+            .with_context(|| format!("preparing {from}"))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, |()| ())
+    promise(env, &HEAVY, Report::new(report)?, job, file_alone)
 }
 
 fn prepare_on<C: CliCeremony>(
-    from: &Path,
-    to: &Path,
+    from: &Source,
+    to: Option<&str>,
     options: &Options,
     report: &Report,
-) -> Result<()> {
-    let power = || auto::ptau_power::<C>(from);
+) -> Result<((), Option<Vec<u8>>)> {
+    let power = || auto::ptau_power_io::<C>(from);
     let prepare = prepare::PrepareOptions {
         spill: options.spill()?,
         progress: report.progress(),
     };
     let fft = options.engine::<C, _>(Step::Prepare, power, C::group_fft, report)?;
-    Ok(prepare::prepare_phase2::<C>(
-        from,
-        to,
-        fft.as_ref(),
-        &prepare,
-    )?)
+    Ok(written(to, |to| {
+        prepare::prepare_phase2_io::<C>(from, to, fft.as_ref(), &prepare)
+    })?)
 }
 
 #[napi]
 pub fn ptau_convert<'e>(
     env: &'e Env,
-    from: String,
-    to: String,
+    from: File,
+    to: Option<String>,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let from = source(from);
     let job = move |report: &Report| {
-        let (from, to) = (Path::new(&from), Path::new(&to));
-        let curve = or_bn254(probe::ptau_curve(from));
-        on_curve!(curve, convert_on(from, to, &options, report))
-            .with_context(|| format!("converting {}", from.display()))
+        let curve = or_bn254(probe::ptau_curve_io(&from));
+        on_curve!(curve, convert_on(&from, to.as_deref(), &options, report))
+            .with_context(|| format!("converting {from}"))
     };
-    promise(env, &HEAVY, Report::new(report)?, job, |()| ())
+    promise(env, &HEAVY, Report::new(report)?, job, file_alone)
 }
 
 fn convert_on<C: CliCeremony>(
-    from: &Path,
-    to: &Path,
+    from: &Source,
+    to: Option<&str>,
     options: &Options,
     report: &Report,
-) -> Result<()> {
-    let power = || auto::ptau_power::<C>(from);
+) -> Result<((), Option<Vec<u8>>)> {
+    let power = || auto::ptau_power_io::<C>(from);
     let fft = options.engine::<C, _>(Step::Convert, power, C::group_fft, report)?;
-    let ptau = Ptau::<C>::open(from)?;
+    let ptau = Ptau::<C>::open_io(from)?;
     let log = &mut report.clone();
-    Ok(ptau_export::ptau_convert(&ptau, to, fft.as_ref(), log)?)
+    Ok(written(to, |to| {
+        ptau_export::ptau_convert_io(&ptau, to, fft.as_ref(), log)
+    })?)
 }
 
 #[napi]
 pub fn ptau_truncate<'e>(
     env: &'e Env,
-    ptau: String,
+    ptau: File,
     template: String,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let ptau = source(ptau);
     let job = move |report: &Report| {
-        let path = Path::new(&ptau);
-        let curve = or_bn254(probe::ptau_curve(path));
+        let curve = or_bn254(probe::ptau_curve_io(&ptau));
         let powers = options.powers.as_deref();
-        on_curve!(curve, truncate_on(path, &template, powers, report))
-            .with_context(|| format!("truncating {}", path.display()))
+        on_curve!(curve, truncate_on(&ptau, &template, powers, report))
+            .with_context(|| format!("truncating {ptau}"))
     };
     promise(env, &HEAVY, Report::new(report)?, job, |()| true)
 }
 
 fn truncate_on<C: CeremonyCurve>(
-    ptau: &Path,
+    ptau: &Source,
     template: &str,
     powers: Option<&[u32]>,
     report: &Report,
 ) -> Result<()> {
-    let ptau = Ptau::<C>::open(ptau)?;
+    let ptau = Ptau::<C>::open_io(ptau)?;
     let log = &mut report.clone();
     match powers {
         None => ptau_export::ptau_truncate(&ptau, template, log),
@@ -348,15 +345,16 @@ fn truncate_on<C: CeremonyCurve>(
 #[napi]
 pub fn ptau_verify<'e>(
     env: &'e Env,
-    ptau: String,
+    ptau: File,
     options: Options,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
+    let ptau = source(ptau);
     let job = move |report: &Report| {
-        let path = Path::new(&ptau);
         let options = options.ptau_verify(report)?;
-        let checked = on_curve!(or_bn254(probe::ptau_curve(path)), verify(path, &options));
-        let context = || format!("verifying {}", path.display());
+        let curve = or_bn254(probe::ptau_curve_io(&ptau));
+        let checked = on_curve!(curve, verify_io(&ptau, &options));
+        let context = || format!("verifying {ptau}");
         let Some(found) = verdict(checked, report, context)? else {
             return Ok(false);
         };
@@ -384,32 +382,33 @@ pub fn ptau_verify<'e>(
     promise(env, &HEAVY, Report::new(report)?, job, |ok| ok)
 }
 
-/// The JSON's text, which `index.js` parses.
+/// The JSON's text, which `index.js` parses, where it goes to no file.
 #[napi]
 pub fn ptau_export_json<'e>(
     env: &'e Env,
-    ptau: Either<String, Buffer>,
+    ptau: File,
+    to: JsonOut,
     report: Option<Callback<'_>>,
 ) -> napi::Result<Object<'e>> {
-    let source = Source::from(ptau);
+    let ptau = source(ptau);
     let job = move |report: &Report| {
-        let context = format!("exporting from {source}");
-        let curve = match &source {
-            Source::Path(path) => or_bn254(probe::ptau_curve(path)),
-            Source::Bytes(bytes) => or_bn254(probe::ptau_curve_bytes(bytes)),
-        };
+        let context = format!("exporting from {ptau}");
+        let curve = or_bn254(probe::ptau_curve_io(&ptau));
         report.debug(format_args!("curve {curve}"));
-        on_curve!(curve, export_json_on(source)).context(context)
+        on_curve!(curve, export_json_on(ptau, &to)).context(context)
     };
-    promise(env, &HEAVY, Report::new(report)?, job, Buffer::from)
+    promise(env, &HEAVY, Report::new(report)?, job, |json| {
+        json.map(Buffer::from)
+    })
 }
 
-fn export_json_on<C: CeremonyCurve>(source: Source) -> Result<Vec<u8>> {
-    let ptau = match source {
-        Source::Path(path) => Ptau::<C>::open(&path)?,
-        Source::Bytes(bytes) => Ptau::<C>::from_bytes(owned(bytes))?,
-    };
-    let mut json = Vec::new();
-    ptau_export::ptau_export_json(&ptau, &mut json, &mut std::io::sink())?;
-    Ok(json)
+fn export_json_on<C: CeremonyCurve>(ptau: Source, to: &JsonOut) -> Result<Option<Vec<u8>>> {
+    let ptau = Ptau::<C>::open_io(ptau)?;
+    to.export(false, |out| {
+        Ok(ptau_export::ptau_export_json(
+            &ptau,
+            out,
+            &mut std::io::sink(),
+        )?)
+    })
 }

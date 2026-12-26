@@ -1,11 +1,12 @@
 //! The options object of every call, as `index.js` passes it, and what a file argument is.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
-use napi::bindgen_prelude::{Buffer, Either};
+use anyhow::{bail, Context, Result};
+use napi::bindgen_prelude::{Buffer, Either, Uint8Array};
 use napi_derive::napi;
 use snarkrs_cli::auto::{self, Auto, Step};
 use snarkrs_cli::curve::CliCeremony;
@@ -13,6 +14,7 @@ use snarkrs_cli::{profile, BackendKind, CeremonyKind, ProveBackend};
 use snarkrs_lib::ceremony::contribute::{Check, ZkeyVerifyOptions};
 use snarkrs_lib::ceremony::phase1::{PtauVerifyOptions, BEACON_ITERATIONS_MAX};
 use snarkrs_lib::ceremony::spill::{RamPolicy, Spill};
+use snarkrs_lib::formats::{io::Output, stage};
 use snarkrs_lib::{BackendError, Blinding, CurveId, Strictness};
 
 use crate::report::Report;
@@ -182,33 +184,124 @@ pub fn here(threads: usize) -> Auto<'static> {
 }
 
 /// A file on disk, or its bytes.
-#[derive(Clone)]
-pub enum Source {
-    Path(PathBuf),
-    Bytes(Arc<Vec<u8>>),
+pub use snarkrs_lib::formats::Input as Source;
+
+/// A file argument, as `index.js` passes it.
+pub type File = Either<String, Buffer>;
+
+/// `file` for a job, its bytes copied here, on the JS thread, so that the caller may change
+/// its buffer as soon as the call has returned.
+pub fn source(file: File) -> Source {
+    match file {
+        Either::A(path) => Source::Path(path.into()),
+        Either::B(bytes) => bytes.to_vec().into(),
+    }
 }
 
-impl From<Either<String, Buffer>> for Source {
-    fn from(v: Either<String, Buffer>) -> Self {
-        match v {
-            Either::A(path) => Source::Path(path.into()),
-            Either::B(bytes) => Source::Bytes(Arc::new(bytes.to_vec())),
+/// What a call that writes a file resolves to: snarkjs' return value, and the file where it
+/// was asked for in memory.
+#[napi(object, object_from_js = false)]
+#[derive(Default)]
+pub struct Written {
+    pub hash: Option<Uint8Array>,
+    pub ok: Option<bool>,
+    pub data: Option<Uint8Array>,
+}
+
+/// `write` to the path `out`, or to memory where there is none, and what was written there.
+pub fn written<T, E>(
+    out: Option<&str>,
+    write: impl FnOnce(Output<'_>) -> Result<T, E>,
+) -> Result<(T, Option<Vec<u8>>), E> {
+    match out {
+        Some(path) => Ok((write(Path::new(path).into())?, None)),
+        None => {
+            let mut bytes = Vec::new();
+            let done = write((&mut bytes).into())?;
+            Ok((done, Some(bytes)))
         }
+    }
+}
+
+/// Where a JSON export goes: to the path `out`, or back to `index.js`, which parses it, up to
+/// the `limit` of the longest string V8 holds.
+#[napi(object, object_to_js = false)]
+pub struct JsonOut {
+    pub out: Option<String>,
+    pub limit: u32,
+}
+
+impl JsonOut {
+    /// What `write` writes: its text, or nothing where it went to a file. The file is staged
+    /// and renamed, and `private` makes a new one 0600, for a witness.
+    pub fn export(
+        &self,
+        private: bool,
+        write: impl FnOnce(&mut dyn Write) -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(out) = &self.out else {
+            let mut text = Text {
+                bytes: Vec::new(),
+                limit: self.limit as usize,
+                over: false,
+            };
+            let done = write(&mut text);
+            if text.over {
+                bail!(
+                    "the JSON is longer than the {} bytes a JavaScript string can hold: write it \
+                     to a file with the option `out`, a path",
+                    self.limit
+                );
+            }
+            return done.map(|()| Some(text.bytes));
+        };
+        let to = &[Path::new(out)];
+        let staged =
+            |stages: &[PathBuf]| write(&mut std::fs::File::create(&stages[0])?).map_err(Failed);
+        match private {
+            true => stage::staged_all(to, staged),
+            false => stage::staged_all_default_mode(to, staged),
+        }
+        .map_err(|Failed(e)| e)
+        .with_context(|| format!("writing {out}"))?;
+        Ok(None)
+    }
+}
+
+/// An error on its way through the staging, whose own are I/O's.
+struct Failed(anyhow::Error);
+
+impl From<std::io::Error> for Failed {
+    fn from(e: std::io::Error) -> Self {
+        Failed(e.into())
+    }
+}
+
+/// The text of an export, which stops the export once it is over the limit.
+struct Text {
+    bytes: Vec<u8>,
+    limit: usize,
+    over: bool,
+}
+
+impl Write for Text {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
+            self.over = true;
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
 /// The bytes, copied only while something else still holds them.
 pub fn owned(bytes: Arc<Vec<u8>>) -> Vec<u8> {
     Arc::try_unwrap(bytes).unwrap_or_else(|shared| shared.to_vec())
-}
-
-impl std::fmt::Display for Source {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Source::Path(path) => path.display().fmt(f),
-            Source::Bytes(_) => f.write_str("the bytes given"),
-        }
-    }
 }
 
 /// The curve a caller names, by any name snarkjs folds to one.

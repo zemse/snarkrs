@@ -131,24 +131,25 @@ test('a file that is not there, or not its kind, is an Error that names it', asy
   await assert.rejects(powersOfTau.contribute(ptau, at('no/such/dir')), Error)
 })
 
-test('files in memory are a TypeError where the addon wants them on disk', async () => {
+test('what is no file, or cannot be one in memory, is a TypeError', async () => {
   const ptau = at('big.ptau')
-  const mem = { type: 'mem', data: new Uint8Array(8) }
+  const mem = { type: 'mem' }
   for (const call of [
-    () => powersOfTau.newAccumulator('bn128', 4, { type: 'mem' }),
-    () => powersOfTau.contribute(ptau, { type: 'mem' }),
-    () => powersOfTau.contribute(fs.readFileSync(ptau), at('x')),
+    () => powersOfTau.verify(7),
+    () => powersOfTau.verify(undefined),
     () => powersOfTau.verify({ type: 'bigMem' }),
-    () => zKey.newZKey(mem, ptau, at('x')),
-    () => zKey.exportVerificationKey(mem),
-    () => wtns.check(BN.r1cs, mem),
-    () => fileInfo(mem),
+    () => powersOfTau.verify(mem),
+    () => powersOfTau.contribute(ptau, new Uint8Array(8)),
+    () => powersOfTau.contribute(ptau, { type: 'bigMem' }),
+    () => powersOfTau.contribute(ptau, undefined),
+    () => powersOfTau.exportJson(ptau, false, { out: mem }),
+    () => zKey.exportJson(BN.zkey, 'out.json'),
   ]) {
-    const refused = { name: 'TypeError', message: /does not take files in memory/ }
-    await assert.rejects(call(), refused, String(call))
+    await assert.rejects(call(), TypeError, String(call))
   }
-  await assert.rejects(powersOfTau.verify(7), TypeError)
-  await assert.rejects(powersOfTau.verify(undefined), TypeError)
+  const refused = { name: 'TypeError', message: /truncate writes a file for each power/ }
+  await assert.rejects(powersOfTau.truncate(ptau, mem), refused)
+  assert.deepEqual(mem, { type: 'mem' })
 })
 
 test('arguments that make no sense are refused before any work', async () => {
