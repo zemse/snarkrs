@@ -22,6 +22,15 @@
       "default": "./src/worker-client.js"
     },
     "./worker-script": "./src/worker.js",
+    "./ceremony": {
+      "types": "./src/ceremony.d.ts",
+      "default": "./src/ceremony.js"
+    },
+    "./ceremony-worker": {
+      "types": "./src/ceremony-worker-client.d.ts",
+      "default": "./src/ceremony-worker-client.js"
+    },
+    "./ceremony-worker-script": "./src/ceremony-worker.js",
     "./package.json": "./package.json"
   },
   "files": [
@@ -32,16 +41,26 @@
     "src/worker.js",
     "src/worker-client.js",
     "src/worker-client.d.ts",
+    "src/ceremony.js",
+    "src/ceremony.d.ts",
+    "src/ceremony-api.js",
+    "src/ceremony-run.js",
+    "src/ceremony-worker.js",
+    "src/ceremony-worker-client.js",
+    "src/ceremony-worker-client.d.ts",
     "dist/bn254/snarkrs_web.js",
     "dist/bn254/snarkrs_web.d.ts",
     "dist/bn254/snarkrs_web_bg.wasm",
     "dist/bls12381/snarkrs_web.js",
     "dist/bls12381/snarkrs_web.d.ts",
     "dist/bls12381/snarkrs_web_bg.wasm",
+    "dist/ceremony/snarkrs_web_ceremony.js",
+    "dist/ceremony/snarkrs_web_ceremony.d.ts",
+    "dist/ceremony/snarkrs_web_ceremony_bg.wasm",
     "LICENSE-MIT",
     "LICENSE-APACHE"
   ],
-  "sideEffects": ["./src/worker.js"],
+  "sideEffects": ["./src/worker.js", "./src/ceremony-worker.js"],
   "scripts": {
     "build": "scripts/build.sh",
     "prepack": "node scripts/check-dist.mjs"
