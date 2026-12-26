@@ -31,7 +31,7 @@ required-features = ["dhat-heap"]
 [dependencies]
 # The library facade, with everything the CLI runs. The GPU backends and the wasm witness
 # calculator stay this crate's own features and forward to it.
-snarkrs-lib = { workspace = true, features = ["ceremony", "witness"] }
+snarkrs-lib = { workspace = true, features = ["ceremony", "witness", "gnark-convert"] }
 snarkrs-field.workspace = true
 snarkrs-formats.workspace = true
 snarkrs-groth16.workspace = true

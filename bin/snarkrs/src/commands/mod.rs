@@ -1,7 +1,8 @@
 //! The commands, one module a family (`powersoftau`, `groth16`, `zkey`, `r1cs`, `wtns`,
-//! `file`) and `trace`, and the arguments and helpers more than one of them takes.
+//! `file`, `gnark`) and `trace`, and the arguments and helpers more than one of them takes.
 
 pub(crate) mod file;
+pub(crate) mod gnark;
 pub(crate) mod groth16;
 pub(crate) mod prove;
 pub(crate) mod ptau;

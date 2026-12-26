@@ -106,7 +106,7 @@ fn worded(e: PipelineError, opts: &ProveOpts) -> anyhow::Error {
     }
 }
 
-/// proof.json and public.json, and what `--stage-timings` prints.
+/// proof.json and public.json, and [`print_timings`] under `--stage-timings`.
 fn finish<C: CliCurve>(
     proved: Proved<C>,
     proof_out: &Path,
@@ -116,13 +116,17 @@ fn finish<C: CliCurve>(
     // As one set, so a failure on public.json does not leave a new proof beside the old
     // signals, as snarkjs can.
     publish::publish_proof(proof_out, &proved.proof, public_out, &proved.public)?;
-    if !opts.stage_timings {
-        return Ok(());
+    if opts.stage_timings {
+        print_timings(&proved, opts.backend == ProveBackend::Auto);
     }
+    Ok(())
+}
+
+/// What `--stage-timings` prints. `auto` is whether `--backend auto` picked the backend.
+pub(crate) fn print_timings<C: CliCurve>(proved: &Proved<C>, auto: bool) {
     let t = proved.timings;
     let total = proved.elapsed.as_micros() as u64;
     let known = t.gather_us + t.ntt_us + t.pointwise_us + t.msm_us + t.assemble_us + t.verify_us;
-    let auto = opts.backend == ProveBackend::Auto;
     match proved.fell_back_from {
         Some(from) if auto => println!("backend        cpu (fallback from {from}, auto)"),
         Some(from) => println!("backend        cpu (fallback from {from})"),
@@ -150,5 +154,4 @@ fn finish<C: CliCurve>(
     println!("attributed  us {:>10}", known);
     println!("total       us {:>10}", total);
     println!("proved in {:.1} ms", proved.elapsed.as_secs_f64() * 1000.0);
-    Ok(())
 }

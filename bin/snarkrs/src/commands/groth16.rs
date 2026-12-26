@@ -272,7 +272,7 @@ fn groth16_setup<C: CliCeremony>(
 }
 
 /// `--strict` as the readers take it.
-fn strictness(strict: bool) -> Strictness {
+pub(crate) fn strictness(strict: bool) -> Strictness {
     if strict {
         Strictness::Strict
     } else {

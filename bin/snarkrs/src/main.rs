@@ -45,6 +45,16 @@
 //!                  [--threads N]
 //!   snarkrs speed  [--curve bn128|bls12381|all] [--seconds N] [--backend cpu,metal,...]
 //!                  [--power N] [--json]
+//!   snarkrs gnark prove [pk.dump] [vk.bin] [solution.bin] [proof.bin] [public.bin]
+//!                  [--backend cpu|cuda|metal|wgpu] [--raw]
+//!   snarkrs gnark verify [vk.bin] [public.bin] [proof.bin] [--strict]
+//!   snarkrs gnark solve [circuit.r1cs] [witness.bin] [solution.bin]
+//!   snarkrs gnark info <file>
+//!   snarkrs gnark export zkey <pk.dump> <vk.bin> <circuit.r1cs> <circuit.zkey>
+//!   snarkrs gnark export wtns|vkey|proof|public <gnark file> <snarkjs file>
+//!   snarkrs gnark import zkey <circuit.zkey> <pk.dump> <vk.bin>
+//!   snarkrs gnark import wtns <circuit.zkey> <witness.wtns> <solution.bin>
+//!   snarkrs gnark import vkey|proof|public <snarkjs file> <gnark file>
 //!   snarkrs trace  --zkey c.zkey --witness c.wtns [--backend cpu|wgpu|...] [--out t.txt]
 //!   snarkrs fft-bench --power N [--variants NAME,...] [--block-size N,...]  (cuda only)
 //! ```

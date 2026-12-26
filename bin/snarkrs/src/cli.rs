@@ -316,6 +316,7 @@ pub const COMMANDS: &[Command] = &[
 pub const EXTRAS: &[&str] = &[
     "bench",
     "speed",
+    "gnark",
     "trace",
     #[cfg(feature = "cuda")]
     "fft-bench",
@@ -638,6 +639,10 @@ mod tests {
         assert_eq!(
             clap("bench --artifacts d --reps 2"),
             ["bench", "--artifacts", "d", "--reps", "2"]
+        );
+        assert_eq!(
+            clap("gnark export proof a b --raw"),
+            ["gnark", "export", "proof", "a", "b", "--raw"]
         );
     }
 

@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::commands::file::{self, FileCmd};
+use crate::commands::gnark::{self, GnarkCmd};
 use crate::commands::groth16::{self, Groth16Cmd};
 use crate::commands::ptau::{self, PtauCmd};
 use crate::commands::r1cs::{self, R1csCmd};
@@ -106,6 +107,16 @@ enum Cmd {
     /// sizes, writes a few hundred MB to the temporary directory, removed after, and starts
     /// processes to time a start. `-v` prints where it went.
     Speed(speed::Args),
+    /// gnark v0.14's Groth16 keys, proofs and witnesses: prove, verify, solve and convert.
+    ///
+    /// On BN254 and BLS12-381, found from the files. The other files here are snarkjs' own,
+    /// for the other commands. A circuit that calls api.Commit (BSB22 commitments) is refused
+    /// everywhere, as are files of another gnark version or curve.
+    #[command(after_long_help = gnark::FILES)]
+    Gnark {
+        #[command(subcommand)]
+        cmd: GnarkCmd,
+    },
     /// Print a deterministic execution trace, to diff two machines.
     ///
     /// Debugging only. It pins stage 10's blinders, so it emits no proof.json: see
@@ -142,6 +153,9 @@ impl Cmd {
                 cmd: Groth16Cmd::Prove { opts, .. } | Groth16Cmd::Fullprove { opts, .. },
             } => opts.threads,
             Cmd::Bench(args) => args.threads,
+            Cmd::Gnark {
+                cmd: GnarkCmd::Prove { opts, .. },
+            } => opts.threads,
             _ => None,
         }
     }
@@ -418,6 +432,7 @@ fn run_cmd(cmd: Cmd) -> Result<u8> {
         Cmd::File { cmd } => file::run(cmd),
         Cmd::Bench(args) => bench::run(args).map(|()| 0),
         Cmd::Speed(args) => speed::run(args).map(|()| 0),
+        Cmd::Gnark { cmd } => gnark::run(cmd),
         Cmd::Trace {
             zkey,
             witness,
