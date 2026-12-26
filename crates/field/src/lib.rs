@@ -1,8 +1,9 @@
 //! The field and curve types of both curves and the evaluation domain, shared by every
 //! crate and every backend, with what the hot loops build on below arkworks: raw
 //! Montgomery fields ([`raw`], [`mont`], `bls12_381::raw`), the constant-time vocabulary
-//! ([`ct`]), scratch wiping ([`wipe`]), the IFMA probe ([`ifma`]), the MSM work policy
-//! ([`Work`]) and the timers of a key's load ([`stages`]).
+//! ([`ct`]), scratch wiping ([`wipe`]), the memory of large buffers ([`pages`]), the IFMA
+//! probe ([`ifma`]), the MSM work policy ([`Work`]) and the timers of a key's load
+//! ([`stages`]).
 //!
 //! The root re-exports are BN254's. BLS12-381 is reached through [`bls12_381`], and code
 //! that serves both is generic over [`Curve`].
@@ -12,6 +13,7 @@ pub mod ct;
 pub mod curve;
 pub mod ifma;
 pub mod mont;
+pub mod pages;
 pub mod raw;
 pub mod stages;
 pub mod wipe;

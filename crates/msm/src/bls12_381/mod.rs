@@ -34,7 +34,6 @@ pub mod glv;
 mod grouped;
 #[cfg(target_arch = "x86_64")]
 mod ifma;
-mod room;
 mod shifted;
 pub mod subgroup;
 
@@ -53,6 +52,7 @@ use snarkrs_field::bls12_381::point::{glv_mul_x, BlsCurve, Xyzz, GLV_LAMBDA};
 use snarkrs_field::bls12_381::subgroup::SubgroupError;
 use snarkrs_field::bls12_381::{g1, g2, Fr};
 use snarkrs_field::mont::MontField;
+use snarkrs_field::pages::zeroed;
 use snarkrs_field::raw::RawField;
 use snarkrs_field::stages::stage;
 
@@ -349,7 +349,7 @@ impl<P: MsmCurve> Bases<P> {
     pub fn zeroed(parts: [usize; 2]) -> Self {
         let n = parts[0] + parts[1];
         stage(format_args!("  {n} bases: allocate"), || Bases {
-            xy: room::zeroed(n),
+            xy: zeroed(n),
             images: Default::default(),
             split: parts[0],
             infinity: vec![false; n],
@@ -407,7 +407,7 @@ impl<P: BlsCurve> Bases<P> {
             0 => &self.xy[..self.split],
             _ => &self.xy[self.split..],
         };
-        let mut images = room::zeroed::<P::F>(xy.len());
+        let mut images = zeroed::<P::F>(xy.len());
         stage(format_args!("  {} images", xy.len()), || {
             images
                 .par_chunks_mut(1024)

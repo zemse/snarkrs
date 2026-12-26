@@ -22,6 +22,7 @@
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::raw::{fr_slice_as_raw_mut, RawFr};
 use snarkrs_field::bls12_381::{Bls12_381, Fr};
+use snarkrs_field::pages::zeroed;
 use snarkrs_field::{Domain, Field};
 
 #[cfg(target_arch = "x86_64")]
@@ -197,7 +198,7 @@ fn bitrev_scaled(pw: &[RawFr], scale: RawFr) -> Vec<RawFr> {
 }
 
 fn powers(base: Fr, n: usize) -> Vec<RawFr> {
-    let mut out = vec![RawFr::ZERO; n];
+    let mut out = zeroed::<RawFr>(n);
     let chunk = 1 << 12;
     out.par_chunks_mut(chunk).enumerate().for_each(|(c, part)| {
         let b = RawFr::from_fr(&base);

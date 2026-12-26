@@ -32,6 +32,7 @@
 use super::{Fq, Fq2, Fr};
 use ark_ff::BigInt;
 
+use crate::pages::ZeroBytes;
 use crate::raw::RawField;
 
 /// BLS12-381 base field modulus, little-endian u64 limbs.
@@ -226,20 +227,12 @@ pub mod portable {
     }
 }
 
-/// A type whose zero is all zero bytes, so zeroed memory holds one.
-///
-/// # Safety
-///
-/// Memory of zero bytes, of the type's size and alignment, is a valid value of the type.
-pub unsafe trait ZeroBytes: Copy {}
-
-// SAFETY: arrays of `u64` limbs and nothing else, and zero limbs are the zero element.
+// SAFETY: an array of `u64` limbs and nothing else, and zero limbs are the zero element.
 unsafe impl ZeroBytes for RawFq {}
+// SAFETY: as `RawFq`.
+unsafe impl ZeroBytes for RawFr {}
 // SAFETY: two `RawFq`.
 unsafe impl ZeroBytes for RawFq2 {}
-// SAFETY: `K` values side by side, each of zero bytes.
-unsafe impl<T: ZeroBytes, const K: usize> ZeroBytes for [T; K] {}
-
 // ---------------------------------------------------------------------------
 // RawFq
 // ---------------------------------------------------------------------------

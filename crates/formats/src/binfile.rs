@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use ark_ff::BigInt;
 use rayon::prelude::*;
+use snarkrs_field::pages::huge;
 use snarkrs_field::*;
 
 use crate::FormatError;
@@ -771,7 +772,8 @@ where
     E: Send,
 {
     let first_err = FirstError::default();
-    let out = items
+    let mut out = huge(Vec::with_capacity(items.len()));
+    items
         .enumerate()
         .map(|(i, r)| {
             r.unwrap_or_else(|e| {
@@ -779,7 +781,7 @@ where
                 fallback
             })
         })
-        .collect();
+        .collect_into_vec(&mut out);
     (out, first_err.into_result())
 }
 

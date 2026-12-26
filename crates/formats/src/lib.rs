@@ -39,6 +39,7 @@ pub use io::{Input, Output};
 use binfile::FirstError;
 use binfile::*;
 use rayon::prelude::*;
+use snarkrs_field::pages::huge;
 use snarkrs_field::stages::stage;
 use snarkrs_field::*;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1247,7 +1248,7 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
     }
     let mut kept = match into {
         Some(_) => [Vec::new(), Vec::new()],
-        None => [vec![0u32; totals[0]], vec![0u32; totals[1]]],
+        None => totals.map(|n| huge(vec![0u32; n])),
     };
     let signal: [&mut [u32]; 2] = match &mut into {
         Some([a, b]) => [&mut *a.signal, &mut *b.signal],
@@ -1258,7 +1259,7 @@ fn read_coefficients<C: Curve, S: KeySink<C>>(
     };
     // The record each slot came from. The placement only moves indices; the Montgomery
     // decode of each value then runs in parallel per slot.
-    let mut source = [vec![0u32; totals[0]], vec![0u32; totals[1]]];
+    let mut source = totals.map(|n| huge(vec![0u32; n]));
 
     let r_inv = r_inv::<C>();
     let value_of = |i: usize| {
@@ -1446,7 +1447,7 @@ fn intern<'d>(
     if total < INTERN_MIN {
         return None;
     }
-    let mut value_id = source.each_ref().map(|s| vec![0u32; s.len()]);
+    let mut value_id = source.each_ref().map(|s| huge(vec![0u32; s.len()]));
     let [id_a, id_b] = &mut value_id;
     let local: Vec<Vec<&[u8; FR_BYTES]>> = id_a
         .par_chunks_mut(INTERN_CHUNK)

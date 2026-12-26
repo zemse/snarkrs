@@ -6,6 +6,8 @@
 use core::sync::atomic::{compiler_fence, Ordering};
 use rayon::prelude::*;
 
+use crate::pages::huge;
+
 /// Bytes past which a wipe spreads its writes over the pool: a scan, never a bucket array.
 const PAR_BYTES: usize = 16 << 20;
 
@@ -96,7 +98,7 @@ impl<T: Copy> Wiped<T> {
     }
 
     pub fn with_capacity(n: usize) -> Self {
-        Wiped(Vec::with_capacity(n))
+        Wiped(huge(Vec::with_capacity(n)))
     }
 
     /// Room for `more` past the length, in a new buffer when the old one is short.
@@ -111,7 +113,7 @@ impl<T: Copy> Wiped<T> {
     #[inline(never)]
     fn grow(&mut self, more: usize) {
         let want = (self.0.len() + more).max(2 * self.0.capacity()).max(4);
-        let mut grown = Vec::with_capacity(want);
+        let mut grown = huge(Vec::with_capacity(want));
         grown.extend_from_slice(&self.0);
         wipe(&mut self.0);
         self.0 = grown;

@@ -40,6 +40,8 @@ use snarkrs_field::bls12_381::raw::{RawFq, RawFq2, FQ_MOD, FQ_N0};
 use snarkrs_field::bls12_381::{g1, g2, Fq};
 use snarkrs_field::ifma::Kernel;
 use snarkrs_field::mont::MontField;
+#[cfg(target_os = "linux")]
+use snarkrs_field::pages::{advise, HUGE};
 use snarkrs_field::raw::RawField;
 
 use super::{signed_digit, BasesView, Work};
@@ -990,10 +992,8 @@ fn rows_for<P: IfmaCurve>(slots: usize) -> (Vec<u64>, usize) {
     (rows, skew)
 }
 
-/// A transparent huge page, and the bytes of rows from which they are asked for: past
-/// glibc's largest mmap threshold, so the allocation is always a fresh mapping.
-#[cfg(target_os = "linux")]
-const HUGE: usize = 2 << 20;
+/// The bytes of rows from which huge pages are asked for: past glibc's largest mmap
+/// threshold, so the allocation is always a fresh mapping.
 #[cfg(target_os = "linux")]
 const HUGE_MIN: usize = 32 << 20;
 
@@ -1003,21 +1003,12 @@ const HUGE_MIN: usize = 32 << 20;
 /// `/sys/kernel/mm/transparent_hugepage/enabled`) and as before where it does not.
 #[cfg(target_os = "linux")]
 fn huge_rows(len: usize) -> (Vec<u64>, usize) {
-    extern "C" {
-        fn madvise(
-            addr: *mut core::ffi::c_void,
-            len: usize,
-            advice: core::ffi::c_int,
-        ) -> core::ffi::c_int;
-    }
-    const MADV_HUGEPAGE: core::ffi::c_int = 14;
     let bytes = (8 * len).next_multiple_of(HUGE);
     // Zeroed pages straight from the kernel at this size, none of them touched yet.
     let mut rows = vec![0u64; (bytes + HUGE) / 8];
     let skew = (rows.as_ptr() as usize).wrapping_neg() % HUGE / 8;
-    // SAFETY: `bytes` from element `skew` lie inside the allocation, and the advice changes
-    // no contents. A refusal only costs the huge pages.
-    unsafe { madvise(rows.as_mut_ptr().add(skew).cast(), bytes, MADV_HUGEPAGE) };
+    // SAFETY: `bytes` from element `skew` lie inside the allocation.
+    unsafe { advise(rows.as_mut_ptr().add(skew).cast(), bytes) };
     (rows, skew)
 }
 

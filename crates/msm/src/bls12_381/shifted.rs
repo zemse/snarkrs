@@ -90,7 +90,7 @@ impl<P: BlsCurve> ShiftedBases<P> {
         }
         let n = bases.len();
         let n_windows = windows(c);
-        let mut tables: Vec<Vec<[P::F; 2]>> = (1..n_windows).map(|_| room::zeroed(n)).collect();
+        let mut tables: Vec<Vec<[P::F; 2]>> = (1..n_windows).map(|_| zeroed(n)).collect();
         let mut rows: Vec<Vec<&mut [[P::F; 2]]>> = (0..n.div_ceil(SHIFT_CHUNK))
             .map(|_| Vec::with_capacity(n_windows - 1))
             .collect();

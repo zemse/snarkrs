@@ -15,6 +15,7 @@ use crate::{
     Backend, Groth16Curve, HPoly, MsmOutputs, MsmSplit, PreparedCircuit, ProveError, StageTimings,
 };
 use rayon::prelude::*;
+use snarkrs_field::pages::huge;
 use snarkrs_field::raw::{RawField, RawFr};
 use snarkrs_field::*;
 use snarkrs_formats::{HBasis, Matrix, ProvingKey};
@@ -468,9 +469,9 @@ impl<C: CpuCurve> CpuCircuit<C> {
     ) -> Abc<C::ScalarField> {
         let n = self.domain.size();
         let (mut a, mut b, mut c) = (
-            Vec::with_capacity(n + spare),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
+            huge(Vec::with_capacity(n + spare)),
+            huge(Vec::with_capacity(n)),
+            huge(Vec::with_capacity(n)),
         );
         a.spare_capacity_mut()[..n]
             .par_iter_mut()
@@ -849,7 +850,7 @@ impl Strategy for Bn254 {
         shift: Fr,
     ) -> Result<(Bn254Ntt, Bn254Bases), ProveError> {
         // Each half released as soon as it is copied, so the key is never held twice whole.
-        let mut hl_query = Vec::with_capacity(pk.h_query.len() + pk.l_query.len());
+        let mut hl_query = huge(Vec::with_capacity(pk.h_query.len() + pk.l_query.len()));
         for q in [&mut pk.h_query, &mut pk.l_query] {
             hl_query.extend_from_slice(q);
             crate::malloc::release(std::mem::take(q));

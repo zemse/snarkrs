@@ -9,9 +9,10 @@
 //! Every formula is checked against `ark_ec` in `tests/bls12_381_point.rs`, the doubling and
 //! cancellation corners included.
 
-use super::raw::{RawFq, RawFq2, ZeroBytes};
+use super::raw::{RawFq, RawFq2};
 use super::{g1, g2, Fq};
 use crate::mont::MontField;
+use crate::pages::ZeroBytes;
 use crate::raw::RawField;
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
 use ark_ff::{MontFp, Zero};
