@@ -134,8 +134,22 @@ pub fn prove_with_fallback<
     cpu: impl FnOnce() -> Result<Box<dyn PreparedCircuit<C>>, E>,
     report: &mut dyn FnMut(Fallback),
 ) -> Result<Proof<C>, FallbackError<E>> {
+    let prove = |circuit: &dyn PreparedCircuit<C>, timings: &mut StageTimings| {
+        prove(circuit, witness, rng, timings)
+    };
+    with_fallback(circuit, prove, timings, cpu, report)
+}
+
+/// [`prove_with_fallback`] with `prove` the proof, for a witness [`prove()`] does not take.
+pub(crate) fn with_fallback<C: Groth16Curve, E>(
+    circuit: &dyn PreparedCircuit<C>,
+    mut prove: impl FnMut(&dyn PreparedCircuit<C>, &mut StageTimings) -> Result<Proof<C>, ProveError>,
+    timings: &mut StageTimings,
+    cpu: impl FnOnce() -> Result<Box<dyn PreparedCircuit<C>>, E>,
+    report: &mut dyn FnMut(Fallback),
+) -> Result<Proof<C>, FallbackError<E>> {
     let backend = circuit.backend_name();
-    let attempt = prove(circuit, witness, rng, timings);
+    let attempt = prove(circuit, timings);
     let cause = match Cause::of(&attempt) {
         Some(cause) if !is_cpu(backend) => cause,
         _ => return Ok(attempt?),
@@ -150,7 +164,7 @@ pub fn prove_with_fallback<
     } else {
         report(Fallback::Retry { backend, cause });
         *timings = StageTimings::default();
-        let attempt = prove(circuit, witness, rng, timings);
+        let attempt = prove(circuit, timings);
         let Some(cause) = Cause::of(&attempt) else {
             return Ok(attempt?);
         };
@@ -185,7 +199,7 @@ pub fn prove_with_fallback<
         return Err(FallbackError::VerifyingKey);
     }
     *timings = StageTimings::default();
-    let proof = prove(cpu.as_ref(), witness, rng, timings)?;
+    let proof = prove(cpu.as_ref(), timings)?;
     if suspect {
         report(Fallback::DeviceSuspect { backend });
     }

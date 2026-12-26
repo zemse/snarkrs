@@ -125,6 +125,8 @@ pub use backend::{BackendChoice, BackendError, BackendKind, ProveCurve};
 pub use fallback::prove_with_fallback;
 pub use json::{read_proof, read_public, write_proof, write_public, FileError};
 pub use pipeline::{fullprove, prove_files, PipelineError, ProveOptions, Proved};
+#[cfg(feature = "gnark")]
+pub use pipeline::{prove_gnark_files, GnarkProveOptions};
 pub use report::{Event, Report};
 pub use snarkrs_field::{Bn254, Curve, CurveId, Fr};
 pub use snarkrs_formats::{

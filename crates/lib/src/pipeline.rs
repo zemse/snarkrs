@@ -6,6 +6,9 @@
 //! once ([`crate::backend`]) and calls [`crate::prove`]; [`check_public`] is the check to make
 //! there before it publishes `w[1..=n_public]`.
 //!
+//! With the `gnark` feature, `prove_gnark_files` is the same call for gnark's key and solved
+//! witness.
+//!
 //! ```no_run
 //! use snarkrs_lib::{formats::probe, fullprove, on_curve, BackendChoice, ProveOptions};
 //!
@@ -48,6 +51,11 @@ use crate::backend::{
 };
 use crate::fallback::{prove_with_fallback, Cause, Fallback, FallbackError};
 use crate::{Event, Report};
+
+#[cfg(feature = "gnark")]
+mod gnark;
+#[cfg(feature = "gnark")]
+pub use gnark::{prove_gnark_files, GnarkProveOptions};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -177,6 +185,13 @@ pub enum PipelineError {
     /// The .wtns or the independent vkey did not load.
     #[error("loading {}: {error}", path.display())]
     File { path: PathBuf, error: FormatError },
+    /// A gnark key or solved witness that did not load, or that is of another circuit.
+    #[cfg(feature = "gnark")]
+    #[error("loading {}: {error}", path.display())]
+    Gnark {
+        path: PathBuf,
+        error: snarkrs_gnark::GnarkError,
+    },
     /// The witness could not be computed: the caller's own error, to downcast. Not a
     /// `source`, since the message is already it.
     #[error("{0}")]

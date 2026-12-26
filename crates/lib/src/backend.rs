@@ -135,6 +135,17 @@ pub enum BackendError {
     /// Compiled in, and its device did not open or its kernels did not build.
     #[error("backend `{kind}` is unavailable: {reason}")]
     Open { kind: BackendKind, reason: String },
+    /// Metal and wgpu on BN254, which prove from a zkey's matrices alone, and a gnark key has
+    /// none.
+    #[cfg(feature = "gnark")]
+    #[error(
+        "backend `{kind}` does not prove a gnark key on {curve}: the cpu and cuda backends do, \
+         and every backend on BLS12-381"
+    )]
+    NoGnark {
+        kind: BackendKind,
+        curve: snarkrs_field::CurveId,
+    },
     /// wgpu, which runs no ceremony command. On BN254 this is not a "yet": a ceremony kernel
     /// is a point scalar multiplication, which inlines the point operations three or more
     /// times over a 256-byte `Xyzz<Fq2>`, and that is exactly the shape WebKit 323560
