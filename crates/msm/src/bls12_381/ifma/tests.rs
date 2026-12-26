@@ -530,7 +530,6 @@ fn every_window_width_matches() {
     let scan = super::super::prescan(fv, &s, Work::Variable);
     for c in 4..=super::super::MAX_WINDOW {
         for w in 0..RECODE_BITS.div_ceil(c as usize) {
-            let range = 0..scan.idx.len();
             let copies = super::super::window_copies(w, c, RECODE_BITS - 1);
             let f = <g1::Config as MsmCurve>::fast_window(
                 fv,
@@ -542,7 +541,12 @@ fn every_window_width_matches() {
                 Work::Variable,
             )
             .unwrap();
-            let g = super::super::window_range(sv, &scan, range, w, c, copies, Work::Variable);
+            let n_buckets = 1usize << (c - 1);
+            let mut fill = BucketFill::new(n_buckets, n_buckets / 2);
+            let range = 0..scan.idx.len();
+            let work = Work::Variable;
+            super::super::window_fill(&mut fill, sv, &scan, range, w, c, copies, work);
+            let g = fill.running_sum_grouped(copies);
             assert!(same(&f, &g), "c {c} w {w}");
         }
     }

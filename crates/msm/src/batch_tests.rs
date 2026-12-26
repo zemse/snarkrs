@@ -713,7 +713,7 @@ fn ganged_pieces_g2() {
 fn a_gang_closes_with_every_fill() {
     type P = snarkrs_field::g1::Config;
     let fill = || Some(BatchFill::<P>::new(16, 8));
-    let gang = Gang::<BatchFill<P>, P>::new();
+    let gang = Gang::<BatchFill<P>, Projective<P>>::new();
     let pieces = 3;
     assert!(gang.enter() && gang.enter() && gang.enter());
     gang.next.store(2, Ordering::Relaxed);

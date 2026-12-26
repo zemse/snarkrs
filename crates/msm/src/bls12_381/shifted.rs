@@ -41,8 +41,7 @@ const MAX_SHIFTED_WINDOW: u32 = 16;
 /// Scalars a piece of a window: what a thread claims at a time.
 const PIECE: usize = 1 << 12;
 
-/// Buckets a task of the reduction: every fill's buckets of that range added up and
-/// reduced.
+/// Buckets a task of the reduction, [`sum_fills`]'s `part`.
 const REDUCE_PART: usize = 1 << 10;
 
 /// Bases a task of [`ShiftedBases::new`].
@@ -277,7 +276,7 @@ pub fn msm_shifted<P: BlsCurve>(
     let done: Mutex<Vec<BucketFill<P>>> = Mutex::new(Vec::new());
     let run = || {
         let mut fill: Option<BucketFill<P>> = None;
-        // Where a zero digit's addition goes under `Work::Constant`, as in `window_range`.
+        // Where a zero digit's addition goes under `Work::Constant`, as in `window_fill`.
         let mut dummy = Xyzz::<P::F>::ZERO;
         loop {
             let p = next.fetch_add(1, Ordering::Relaxed);
@@ -318,45 +317,7 @@ pub fn msm_shifted<P: BlsCurve>(
         run();
     });
     let fills = done.into_inner().unwrap();
-
-    // Buckets `[lo, hi)` of every fill into one small fill, the first of a bucket for
-    // nothing: `sum_j (j - lo + 1) B_j`, and `sum_j B_j`, which the range owes `lo` times.
-    let part = REDUCE_PART.min(n_buckets);
-    let parts: Vec<[Xyzz<P::F>; 2]> = (0..n_buckets / part)
-        .into_par_iter()
-        .map(|p| {
-            let lo = p * part;
-            let mut sum = BucketFill::<P>::new(part, BATCH.min(part / 2));
-            for fill in &fills {
-                for b in 0..part {
-                    if let (Some(xy), _) = fill.bucket(lo + b) {
-                        sum.insert(b, xy);
-                    }
-                }
-            }
-            let (weighted, plain) = sum.running_sums();
-            [weighted, plain]
-        })
-        .collect();
-    let parts = Wiped::from(parts);
-    // `sum_p p S_p` by its own running sum, then times the range's length.
-    let mut total = Xyzz::<P::F>::ZERO;
-    let mut running = Xyzz::<P::F>::ZERO;
-    let mut owed = Xyzz::<P::F>::ZERO;
-    for (p, [weighted, plain]) in parts.iter().enumerate().rev() {
-        total.add_assign(weighted);
-        if p > 0 {
-            running.add_assign(plain);
-            owed.add_assign(&running);
-        }
-    }
-    for _ in 0..part.trailing_zeros() {
-        owed = owed.dbl();
-    }
-    total.add_assign(&owed);
-    // Each fill wipes its buckets as it drops, on the pool rather than this thread.
-    fills.into_par_iter().for_each(drop);
-    P::projective(&total)
+    P::projective(&sum_fills(fills, 1, REDUCE_PART))
 }
 
 #[cfg(test)]

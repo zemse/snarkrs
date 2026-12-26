@@ -309,11 +309,12 @@ impl<P: BlsCurve> BucketFill<P> {
         segmented_running_sum(&self.xy, &self.occupied, group, false).0
     }
 
-    /// [`Self::running_sum`] and the plain sum of the buckets beside it, `sum_j B_j`, which
-    /// a range of a larger bucket set owes once for every bucket below it.
-    pub fn running_sums(&mut self) -> (Xyzz<P::F>, Xyzz<P::F>) {
+    /// `sum_b (b / group + 1) B_b` as [`Self::running_sum_grouped`], and the plain sum of
+    /// the buckets beside it, `sum_b B_b`, which a range of a larger bucket set owes once
+    /// for every group below it. `group` is a power of two, and may be past [`Self::len`].
+    pub fn running_sums(&mut self, group: usize) -> (Xyzz<P::F>, Xyzz<P::F>) {
         self.settle_affine();
-        segmented_running_sum(&self.xy, &self.occupied, 1, true)
+        segmented_running_sum(&self.xy, &self.occupied, group, true)
     }
 
     /// [`Self::settle`], then every side bucket folded into its affine one, so

@@ -11,11 +11,14 @@
 //!   `y`.
 //! - **Batched affine buckets** ([`snarkrs_field::bls12_381::fill`]): one shared inversion a
 //!   round, about 5M + 1S a bucket visit against the XYZZ madd's 8M + 2S.
-//! - **Windows and point ranges in parallel**: each task fills its own buckets for one
-//!   window over one range and reduces them; the window sums are recombined by Horner.
+//! - **Windows shared out in pieces**, as BN254's batch-affine windows are: a thread takes
+//!   a window of its own while there is one and then joins another's, each with its own
+//!   buckets, which are added up and reduced once a window; the window sums are recombined
+//!   by Horner.
 //! - **AVX-512 IFMA** on x86_64 where the CPU has it ([`MsmCurve`]): the same fill eight
 //!   entries a vector in radix 2^52, on bases converted once per key; the window sums are
-//!   the same points, in another XYZZ form.
+//!   the same points, in another XYZZ form. There a task is a window over a point range,
+//!   its buckets reduced on their own.
 //!
 //! The GLV image of a base is only `[lambda] P` when `P` is in the prime-order subgroup;
 //! keys are checked for that at load (`snarkrs_field::bls12_381::subgroup`). Points at
@@ -51,6 +54,7 @@ use snarkrs_field::raw::RawField;
 use snarkrs_field::stages::stage;
 
 use crate::wipe::Wiped;
+use crate::{ganged_windows, split_grain};
 
 /// Bits the signed recoding of a half-scalar is laid out over: the halves are below
 /// `2^128`, and one more bit absorbs the top window's carry, so it is always zero.
@@ -65,6 +69,9 @@ const BATCH: usize = 1024;
 /// A range must hold at least this many entries per bucket to be split off: every extra
 /// range pays another bucket reduction.
 const CHUNK_BUCKET_RATIO: usize = 8;
+
+/// Buckets a task of the reduction of a window more than one thread filled, as BN254's.
+const REDUCE_PART: usize = 1 << 11;
 
 /// The bases of one MSM in the layout the bucket loop reads: for base `i`, its raw affine
 /// coordinates at `2i` and its GLV image at `2i + 1`, or, built [`Bases::from_parts_with`]
@@ -138,7 +145,7 @@ pub trait MsmCurve: BlsCurve {
     fn pack_parts(parts: &[&[Affine<Self>]]) -> Option<(Vec<u64>, usize, usize)>;
 
     /// One window over the scan entries `idx` and `val` on the IFMA fill, or `None` where
-    /// `bases` carries no rows.
+    /// `bases` carries no rows and [`window_fill`] runs.
     fn fast_window(
         bases: BasesView<'_, Self>,
         idx: &[u32],
@@ -389,7 +396,8 @@ impl<P: BlsCurve> Bases<P> {
 /// through the bucket loop, a zero half included, and a zero digit costs a mixed addition
 /// into a bucket nobody reads. Which bases are at infinity is fixed by the key, so the entry
 /// count, the window width, the ranges, every allocation and the number of additions depend
-/// on the key and not on the witness.
+/// on the key and not on the witness. How many fills share a window is the pool's timing,
+/// and a fill is made with a thread's first piece of the window, whatever its digits are.
 ///
 /// Not constant time: the batched fill's conflict rounds, the order of bucket hits and the
 /// GLV split's final correction (zero to two subtractions) still follow the scalar values,
@@ -504,8 +512,9 @@ fn window_size(m: usize, bits: usize, threads: usize, work: Work) -> u32 {
     best.0
 }
 
-/// Point ranges per window: enough that windows times ranges is twice the pool, no range
-/// shorter than [`CHUNK_BUCKET_RATIO`] entries a bucket.
+/// Point ranges per window of the IFMA fill: enough that windows times ranges is twice the
+/// pool, no range shorter than [`CHUNK_BUCKET_RATIO`] entries a bucket. The scalar fill's
+/// windows are shared out in pieces and reduced once, which is one range.
 fn ranges(m: usize, c: u32, windows: usize, threads: usize) -> usize {
     (2 * threads.max(1))
         .div_ceil(windows)
@@ -515,7 +524,7 @@ fn ranges(m: usize, c: u32, windows: usize, threads: usize) -> usize {
 /// Copies of each bucket that window `w` of width `c` spreads its entries over, the
 /// entries below `2^bits`. The top window holds only the bits left of `bits` plus a carry,
 /// so its digits stop at `2^(bits - off)`. It keeps a full window's `2^(c-1)` buckets by
-/// giving each digit `copies` of them, entry `i` of a range in copy `i mod copies`, so its
+/// giving each digit `copies` of them, entry `i` in copy `i mod copies`, so its
 /// rounds fill as any other window's instead of retrying nearly every insert; the running
 /// sum adds the copies of a digit up before weighting them.
 fn window_copies(w: usize, c: u32, bits: usize) -> usize {
@@ -523,8 +532,10 @@ fn window_copies(w: usize, c: u32, bits: usize) -> usize {
     1 << (c as usize - 1).saturating_sub(bits.saturating_sub(off))
 }
 
-/// One window over one range of the scan: fill, then the running sum.
-fn window_range<P: MsmCurve>(
+/// One range of the scan into `fill`, a thread's buckets for window `w`.
+#[allow(clippy::too_many_arguments)]
+fn window_fill<P: MsmCurve>(
+    fill: &mut BucketFill<P>,
     bases: BasesView<'_, P>,
     scan: &Scan,
     range: core::ops::Range<usize>,
@@ -532,17 +543,11 @@ fn window_range<P: MsmCurve>(
     c: u32,
     copies: usize,
     work: Work,
-) -> Xyzz<P::F> {
-    let (idx, val) = (&scan.idx[range.clone()], &scan.val[range.clone()]);
-    if let Some(sum) = P::fast_window(bases, idx, val, w, c, copies, work) {
-        return sum;
-    }
-    let n_buckets = 1usize << (c - 1);
-    let mut fill = BucketFill::<P>::new(n_buckets, BATCH.min(n_buckets / 2));
+) {
     // Where a zero digit's addition goes under `Work::Constant`, XYZZ rather than a batched
     // slot as on BN254. Never read into the result; `black_box` keeps the additions.
     let mut dummy = Xyzz::<P::F>::ZERO;
-    for (i, k) in range.enumerate() {
+    for k in range {
         let d = signed_digit(scan.val[k], w, c);
         if d == 0 {
             if work == Work::Constant {
@@ -552,7 +557,7 @@ fn window_range<P: MsmCurve>(
             continue;
         }
         let [x, y] = bases.slot(scan.idx[k] as usize);
-        let b = (d.unsigned_abs() as usize - 1) * copies + (i & (copies - 1));
+        let b = (d.unsigned_abs() as usize - 1) * copies + (k & (copies - 1));
         if d > 0 {
             fill.insert(b, [x, y]);
         } else {
@@ -560,7 +565,61 @@ fn window_range<P: MsmCurve>(
         }
     }
     core::hint::black_box(&dummy);
-    fill.running_sum_grouped(copies)
+}
+
+/// The window's sum over the threads' `fills` of it: `sum_j (j + 1) B_j`, `B_j` the buckets
+/// `j group` to `(j + 1) group - 1` of all of them. A bucket's first fill is a copy, so the
+/// fills together make the additions one over all their entries would have. More than one
+/// is added up and reduced `part` buckets a task.
+fn sum_fills<P: BlsCurve>(mut fills: Vec<BucketFill<P>>, group: usize, part: usize) -> Xyzz<P::F> {
+    if let [fill] = &mut fills[..] {
+        return fill.running_sum_grouped(group);
+    }
+    fills.par_iter_mut().for_each(BucketFill::settle_affine);
+    let n_buckets = fills.first().map_or(0, BucketFill::len);
+    let part = part.min(n_buckets).max(1);
+    // Buckets `[lo, lo + part)` of every fill into one small fill: their weighted sum from
+    // the range's own first group, and their plain one, which the range owes for every
+    // group below that.
+    let parts: Vec<[Xyzz<P::F>; 2]> = (0..n_buckets / part)
+        .into_par_iter()
+        .map(|p| {
+            let lo = p * part;
+            let mut sum = BucketFill::<P>::new(part, BATCH.min(part / 2));
+            for fill in &fills {
+                for b in 0..part {
+                    if let (Some(xy), _) = fill.bucket(lo + b) {
+                        sum.insert(b, xy);
+                    }
+                }
+            }
+            let (weighted, plain) = sum.running_sums(group);
+            [weighted, plain]
+        })
+        .collect();
+    let parts = Wiped::from(parts);
+    // `sum_p (p / wide) S_p` by its own running sum, `wide` ranges a group, then times the
+    // groups a range holds.
+    let wide = (group / part).max(1);
+    let mut total = Xyzz::<P::F>::ZERO;
+    let mut running = Xyzz::<P::F>::ZERO;
+    let mut owed = Xyzz::<P::F>::ZERO;
+    for (p, [weighted, plain]) in parts.iter().enumerate().rev() {
+        total.add_assign(weighted);
+        if p >= wide {
+            running.add_assign(plain);
+            if p % wide == 0 {
+                owed.add_assign(&running);
+            }
+        }
+    }
+    for _ in 0..(part / group).max(1).trailing_zeros() {
+        owed = owed.dbl();
+    }
+    total.add_assign(&owed);
+    // Each fill wipes its buckets as it drops, on the pool rather than this thread.
+    fills.into_par_iter().for_each(drop);
+    total
 }
 
 /// `sum_i scalars[i] * bases[i]`.
@@ -585,7 +644,8 @@ pub fn msm_view_with<P: MsmCurve>(
 /// [`msm_view_with`] planned for `threads` threads rather than the whole pool, for an MSM
 /// that runs beside others: fewer threads mean fewer point ranges, so fewer bucket
 /// reductions, while the other MSMs' windows keep the rest of the pool busy. Only the
-/// window width and the ranges follow `threads`; the tasks still run on the whole pool.
+/// window width and the ranges of the IFMA fill follow `threads`; the tasks still run on
+/// the whole pool, and the scalar fill's plan is one whatever the pool.
 pub fn msm_view_on<P: MsmCurve>(
     bases: BasesView<'_, P>,
     scalars: &[Fr],
@@ -609,27 +669,45 @@ fn msm_scan<P: MsmCurve>(
     if m == 0 {
         return Projective::zero();
     }
-    let c = window_size(m, bits, threads, work);
+    let shared = bases.rows.is_empty();
+    let c = window_size(m, bits, if shared { 1 } else { threads }, work);
     let windows = (bits + 1).div_ceil(c as usize);
-    let ranges = ranges(m, c, windows, threads);
-    let per = m.div_ceil(ranges);
-    let tasks: Vec<(usize, usize)> = (0..windows)
-        .flat_map(|w| (0..ranges).map(move |r| (w, r)))
-        .collect();
-    let parts: Vec<(usize, Xyzz<P::F>)> = tasks
-        .into_par_iter()
-        .map(|(w, r)| {
-            let lo = r * per;
-            let hi = ((r + 1) * per).min(m);
-            let copies = window_copies(w, c, bits);
-            (w, window_range(bases, scan, lo..hi, w, c, copies, work))
-        })
-        .collect();
-    let parts = Wiped::from(parts);
-    let mut sums = Wiped::from(vec![Xyzz::<P::F>::ZERO; windows]);
-    for &(w, s) in &parts {
-        sums[w].add_assign(&s);
-    }
+    let sums = if shared {
+        let n_buckets = 1usize << (c - 1);
+        Wiped::from(ganged_windows(
+            m,
+            windows,
+            rayon::current_num_threads(),
+            split_grain(n_buckets),
+            |_| BucketFill::<P>::new(n_buckets, BATCH.min(n_buckets / 2)),
+            |fill, range, w| {
+                let copies = window_copies(w, c, bits);
+                window_fill(fill, bases, scan, range, w, c, copies, work)
+            },
+            |w, fills| sum_fills(fills, window_copies(w, c, bits), REDUCE_PART),
+        ))
+    } else {
+        let ranges = ranges(m, c, windows, threads);
+        let per = m.div_ceil(ranges);
+        let tasks: Vec<(usize, usize)> = (0..windows)
+            .flat_map(|w| (0..ranges).map(move |r| (w, r)))
+            .collect();
+        let parts: Vec<(usize, Xyzz<P::F>)> = tasks
+            .into_par_iter()
+            .map(|(w, r)| {
+                let range = r * per..((r + 1) * per).min(m);
+                let (idx, val) = (&scan.idx[range.clone()], &scan.val[range]);
+                let sum = P::fast_window(bases, idx, val, w, c, window_copies(w, c, bits), work);
+                (w, sum.expect("the bases are the IFMA fill's rows"))
+            })
+            .collect();
+        let parts = Wiped::from(parts);
+        let mut sums = Wiped::from(vec![Xyzz::<P::F>::ZERO; windows]);
+        for &(w, s) in &parts {
+            sums[w].add_assign(&s);
+        }
+        sums
+    };
     let mut acc = sums[windows - 1];
     for w in (0..windows - 1).rev() {
         for _ in 0..c {
@@ -1029,6 +1107,98 @@ mod tests {
     #[test]
     fn bare_bases_match_stored_g2() {
         bare_bases_match_stored::<g2::Config>(1000);
+    }
+
+    /// Fills that share a window's buckets sum to what one fill of all their points does,
+    /// for groups below, at and past a task's buckets, with a fill that is empty, one of a
+    /// single point and points that double and cancel across fills.
+    fn shared_fills_match_one<P: MsmCurve>(n_buckets: usize, seed: u64) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let raw: Vec<[P::F; 2]> = rand_points::<P>(40, &mut rng)
+            .iter()
+            .filter(|p| !p.is_zero())
+            .map(P::raw_xy)
+            .collect();
+        let new = || BucketFill::<P>::new(n_buckets, BATCH.min(n_buckets / 2));
+        for part in [1, 2, 16, 64, 4 * n_buckets] {
+            for group in [1, 2, 8, n_buckets / 2, n_buckets] {
+                let mut one = new();
+                let mut fills: Vec<_> = (0..5).map(|_| new()).collect();
+                for i in 0..3 * n_buckets + 1 {
+                    let mut p = raw[rng.gen_range(0..raw.len())];
+                    if rng.gen() {
+                        p[1] = p[1].neg();
+                    }
+                    // Fill 3 stays empty and fill 4 gets one point.
+                    let to = if i == 0 { 4 } else { rng.gen_range(0..3) };
+                    let b = rng.gen_range(0..n_buckets).min(rng.gen_range(0..n_buckets));
+                    one.insert(b, p);
+                    fills[to].insert(b, p);
+                }
+                let want = P::projective(&one.running_sum_grouped(group));
+                let got = P::projective(&sum_fills(fills, group, part));
+                assert_eq!(got, want, "{n_buckets} buckets, part {part}, group {group}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_fills_match_one_fill() {
+        for (n_buckets, seed) in [(8, 20), (64, 21), (512, 22)] {
+            shared_fills_match_one::<g1::Config>(n_buckets, seed);
+        }
+        shared_fills_match_one::<g2::Config>(128, 23);
+    }
+
+    /// The scalar fill's sum is ark's whatever the pool: windows of a thread each, windows
+    /// several threads share and more threads than windows, over scalars a witness can be
+    /// and one bucket that takes every entry.
+    fn every_pool_matches<P: MsmCurve<ScalarField = Fr>>(sizes: &[usize]) {
+        let mut rng = StdRng::seed_from_u64(24);
+        let pools: Vec<_> = [1, 2, 3, 6, 8, 12, 16]
+            .map(|t| rayon::ThreadPoolBuilder::new().num_threads(t).build())
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for &n in sizes {
+            let b = rand_points::<P>(n, &mut rng);
+            let v = Fr::rand(&mut rng);
+            let mixes: [(&str, Vec<Fr>); 6] = [
+                ("mixed", scalars(n, &mut rng)),
+                ("dense", (0..n).map(|_| Fr::rand(&mut rng)).collect()),
+                ("bits", (0..n).map(|i| Fr::from((i % 2) as u64)).collect()),
+                (
+                    "short",
+                    (0..n).map(|_| Fr::from(rng.gen::<u32>())).collect(),
+                ),
+                ("one value", vec![v; n]),
+                (
+                    "a value and its negative",
+                    (0..n).map(|i| [v, -v][i % 2]).collect(),
+                ),
+            ];
+            let bases = Bases::<P>::build(&[&b], false, true);
+            for (name, s) in &mixes {
+                let want = Projective::<P>::msm_unchecked(&b, s);
+                for pool in &pools {
+                    for work in [Work::Variable, Work::Constant] {
+                        let got = pool.install(|| msm_view_with(bases.all(), s, work));
+                        let threads = pool.current_num_threads();
+                        assert_eq!(got, want, "{name} n {n} {work:?} on {threads}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_pool_matches_ark_g1() {
+        every_pool_matches::<g1::Config>(&[1, 2, 9, 300, 5000, 40_000]);
+    }
+
+    #[test]
+    fn every_pool_matches_ark_g2() {
+        every_pool_matches::<g2::Config>(&[1, 40, 6000]);
     }
 
     #[test]

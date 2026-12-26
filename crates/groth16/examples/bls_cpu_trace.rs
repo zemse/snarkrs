@@ -9,8 +9,10 @@
 //! fill are batched affine ones in segments). The replay copies
 //! `snarkrs_msm::bls12_381`'s `window_size`, `ranges`, `signed_digit`, `window_copies` and
 //! `BucketFill`'s busy/retry rules, with the IFMA fill's spare rows where the CPU runs
-//! that one, so re-check it against those when they change. Operation counts are a property of the key
-//! and witness only, and are the ungrouped MSMs' (`G16_BLS_CPU_GROUP=0`).
+//! that one, so re-check it against those when they change. A window of the scalar fill is
+//! replayed as one thread's, which is its additions however many threads share it. Operation
+//! counts are a property of the key and witness only, and are the ungrouped MSMs'
+//! (`G16_BLS_CPU_GROUP=0`).
 //!
 //! `segments` times, in `ROUNDS` interleaved rounds (default 11) in rotating order: the
 //! whole proof (stage split from `StageTimings`, every proof verified against vkey.json outside the timed
@@ -79,7 +81,11 @@ fn window_copies(w: usize, c: u32) -> usize {
     1 << (c as usize - 1).saturating_sub(128usize.saturating_sub(off))
 }
 
+/// One on the scalar fill, whose windows are shared out in pieces and reduced once.
 fn ranges(m: usize, c: u32, windows: usize, threads: usize) -> usize {
+    if !ifma_fill() {
+        return 1;
+    }
     (2 * threads.max(1))
         .div_ceil(windows)
         .clamp(1, (m / (CHUNK_BUCKET_RATIO << (c - 1))).max(1))

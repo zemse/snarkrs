@@ -1686,18 +1686,18 @@ fn split_grain(n_buckets: usize) -> usize {
 }
 
 /// One window of [`ganged_windows`]: its point range as numbered pieces that threads
-/// claim, and the fills `F` of the threads that claimed any.
-struct Gang<F, P: SWCurveConfig> {
+/// claim, the fills `F` of the threads that claimed any, and the window's sum once closed.
+struct Gang<F, S> {
     /// The next unclaimed piece. Runs past the piece count once the window is claimed out.
     next: AtomicUsize,
     /// Threads between [`Self::enter`] and [`Self::leave`], for the next thread's choice.
     inside: AtomicUsize,
     /// The fills of the threads that have left, and whether the window has been closed.
     left: Mutex<(Vec<F>, bool)>,
-    sum: OnceLock<Projective<P>>,
+    sum: OnceLock<S>,
 }
 
-impl<F, P: SWCurveConfig> Gang<F, P> {
+impl<F, S> Gang<F, S> {
     fn new() -> Self {
         Gang {
             next: AtomicUsize::new(0),
@@ -1731,9 +1731,9 @@ impl<F, P: SWCurveConfig> Gang<F, P> {
     }
 }
 
-/// Every window of an MSM through a batch-affine fill, on `threads` threads of the pool:
+/// All `windows` of an MSM through a batch-affine fill, on `threads` threads of the pool:
 /// `new` starts a thread's fill of a window, `fill` adds a point range of a window to it,
-/// and `close` sums a window's fills.
+/// and `close` sums the fills of a window.
 ///
 /// The tasks are not the windows. A window is a list of pieces of `grain` points, and a
 /// thread takes a whole window that nobody has started while there is one, then joins
@@ -1745,26 +1745,24 @@ impl<F, P: SWCurveConfig> Gang<F, P> {
 /// fills together and reduces once, for the portable fill [`merge_fills`] and
 /// [`chunked_running_sum`], both cut into tasks for whoever is free.
 #[allow(clippy::too_many_arguments)]
-fn ganged_windows<P: SWCurveConfig, F: Send>(
+fn ganged_windows<F: Send, S: Send + Sync>(
     m: usize,
-    c: u32,
+    windows: usize,
     threads: usize,
     grain: usize,
     new: impl Fn(usize) -> F + Sync,
     fill: impl Fn(&mut F, core::ops::Range<usize>, usize) + Sync,
-    close: impl Fn(Vec<F>) -> Projective<P> + Sync,
-) -> Vec<Projective<P>> {
+    close: impl Fn(usize, Vec<F>) -> S + Sync,
+) -> Vec<S> {
     let pieces = m.div_ceil(grain);
-    let gangs: Vec<Gang<F, P>> = (0..RECODE_BITS.div_ceil(c as usize))
-        .map(|_| Gang::new())
-        .collect();
+    let gangs: Vec<Gang<F, S>> = (0..windows).map(|_| Gang::new()).collect();
     let fresh = AtomicUsize::new(0);
     let pick = || {
         let w = fresh.fetch_add(1, Ordering::Relaxed);
         if w < gangs.len() {
             return Some(w);
         }
-        let share = |g: &Gang<F, P>| {
+        let share = |g: &Gang<F, S>| {
             let unclaimed = pieces.saturating_sub(g.next.load(Ordering::Relaxed));
             (unclaimed << 8) / (g.inside.load(Ordering::Relaxed) + 1)
         };
@@ -1788,7 +1786,7 @@ fn ganged_windows<P: SWCurveConfig, F: Send>(
             }
             if let Some(fills) = gang.leave(mine, pieces) {
                 // Closed once, by this thread.
-                let _ = gang.sum.set(close(fills));
+                let _ = gang.sum.set(close(w, fills));
             }
         }
     };
@@ -1820,12 +1818,12 @@ where
     let n_buckets = 1usize << (c - 1);
     ganged_windows(
         scan.idx.len(),
-        c,
+        RECODE_BITS.div_ceil(c as usize),
         threads,
         grain,
         |_| BatchFill::new(n_buckets, batch_size(n_buckets)),
         |fill, range, w| window_fill(fill, bases, scan, range, w, c, work),
-        |mut fills| {
+        |_, mut fills| {
             merge_fills(&mut fills);
             // No fill at all is an MSM of no points.
             let sum = fills.first().map_or(Xyzz::ZERO, |fill| {
@@ -2051,12 +2049,12 @@ where
     let window_sums: Wiped<Projective<P>> = Wiped::from(if let Some(prep) = &fast {
         ganged_windows(
             m,
-            c,
+            n_windows,
             threads,
             grain,
             |w| P::new_fill(prep, bases, &scan, w, c),
             |fill, range, w| P::fill(fill, &scan, range, w, c, work),
-            P::close,
+            |_, fills| P::close(fills),
         )
     } else if batched {
         ganged_batch(bases, &scan, c, work, threads, grain)
