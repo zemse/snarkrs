@@ -1,0 +1,33 @@
+[package]
+name = "snarkrs-web-ceremony"
+version = "0.3.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# `cdylib` and nothing else, for the reason crates/web/Cargo.toml gives.
+crate-type = ["cdylib"]
+
+# Everything is target gated, as in crates/web: an empty cdylib natively. A crate of its own
+# rather than a feature of that one, so that a page that only proves downloads none of this.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+snarkrs-ceremony.workspace = true
+snarkrs-field.workspace = true
+snarkrs-formats.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+# std's clock panics on wasm32-unknown-unknown; this is `performance.now()`.
+web-time = "1.1"
+# The versions crates/wgpu pins, one wasm-bindgen CLI building both.
+wasm-bindgen = "=0.2.130"
+js-sys = "0.3.107"
+
+# npm/web/scripts/build.sh runs `wasm-opt` itself and says the size. The `.wasm` is found by
+# npm/web/src/ceremony-run.js, so the glue needs no URL of its own for a bundler to emit twice.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+
+[package.metadata.wasm-pack.profile.release.wasm-bindgen]
+omit-default-module-path = true

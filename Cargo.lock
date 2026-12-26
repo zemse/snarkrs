@@ -2471,6 +2471,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "snarkrs-web-ceremony"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "js-sys",
+ "serde_json",
+ "snarkrs-ceremony",
+ "snarkrs-field",
+ "snarkrs-formats",
+ "wasm-bindgen",
+ "web-time",
+]
+
+[[package]]
 name = "snarkrs-wgpu"
 version = "0.3.1"
 dependencies = [

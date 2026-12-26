@@ -12,6 +12,7 @@ members = [
     "crates/cuda",
     "crates/wgpu",
     "crates/web",
+    "crates/web-ceremony",
     "crates/witness",
     "crates/gnark",
     "crates/gnark-solver",
