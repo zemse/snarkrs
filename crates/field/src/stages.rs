@@ -34,7 +34,9 @@ pub fn finish() -> Vec<Span> {
     ON.store(false, Ordering::Relaxed);
     let mut spans = SPANS.lock().unwrap_or_else(PoisonError::into_inner);
     let mut spans = spans.take().map_or_else(Vec::new, |(_, spans)| spans);
-    // The longer first where two start together: the outer of a nested pair.
+    // The longer first where two start together, and the later to end where they are as long:
+    // the outer of a nested pair.
+    spans.reverse();
     spans.sort_by_key(|s| (s.start_us, u64::MAX - s.us));
     spans
 }
