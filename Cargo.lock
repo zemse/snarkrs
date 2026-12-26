@@ -2246,6 +2246,7 @@ dependencies = [
  "snarkrs-msm",
  "snarkrs-ntt",
  "thiserror",
+ "web-time",
  "zeroize",
 ]
 

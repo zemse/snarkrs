@@ -78,7 +78,8 @@ use crate::ptau::{
 };
 use crate::spill::{self, Scratch, Source, Spill, SpillGroup};
 use crate::write::{BinFileWriter, Region};
-use crate::{ptau, CeremonyCurve, CeremonyError, SG1, SG2};
+use crate::{ptau, threads, CeremonyCurve, CeremonyError, Input, Output, SG1, SG2};
+use snarkrs_formats::io::Draft;
 use snarkrs_formats::{binfile, FormatError};
 
 /// `createBinFile(newPTauFilename, "ptau", 1, 11)` (`powersoftau_preparephase2.js:29`).
@@ -1022,24 +1023,38 @@ impl PrepareOptions {
 
 /// Run the whole command on `C` under `options`: read sections 2 to 5, write 12 to 15, and
 /// copy everything else through. The output declares 11 sections.
+#[cfg(not(target_family = "wasm"))]
 pub fn prepare_phase2<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
     fft: &C::GroupFft<'_>,
     options: &PrepareOptions,
 ) -> Result<(), CeremonyError> {
-    crate::write::staged(ptau_out, |stage| {
-        prepare_phase2_inner::<C>(ptau_in, stage, fft, options)
+    prepare_phase2_io::<C>(ptau_in, ptau_out, fft, options)
+}
+
+/// [`prepare_phase2`] of files at a path or in memory. An output in memory spills only into
+/// a [`Spill::dir`] that is given.
+pub fn prepare_phase2_io<'o, C: CeremonyCurve>(
+    ptau_in: impl Into<Input>,
+    ptau_out: impl Into<Output<'o>>,
+    fft: &C::GroupFft<'_>,
+    options: &PrepareOptions,
+) -> Result<(), CeremonyError> {
+    let ptau_in = ptau_in.into();
+    (ptau_out.into()).write(|draft| {
+        let draft = prepare_phase2_inner::<C>(&ptau_in, draft, fft, options)?;
+        Ok(((), draft))
     })
 }
 
 fn prepare_phase2_inner<C: CeremonyCurve>(
-    ptau_in: &Path,
-    ptau_out: &Path,
+    ptau_in: &Input,
+    ptau_out: Draft,
     fft: &C::GroupFft<'_>,
     options: &PrepareOptions,
-) -> Result<(), CeremonyError> {
-    let src = Ptau::<C>::open(ptau_in)?;
+) -> Result<Draft, CeremonyError> {
+    let src = Ptau::<C>::open_io(ptau_in)?;
     let power = src.header().power;
     // Section 12's last block is `2^(power+1)` points, and `lagrangeEvaluations` refuses
     // anything past `2^(TWO_ADICITY+1)`, so `power == 28` is the ceiling on BN254.
@@ -1047,12 +1062,14 @@ fn prepare_phase2_inner<C: CeremonyCurve>(
         return Err(CeremonyError::CircuitTooBig(power));
     }
 
-    let mut out = BinFileWriter::create(
+    let mut out = BinFileWriter::on(
         ptau_out,
         PTAU_MAGIC,
         PTAU_VERSION,
         crate::phase1::PTAU_PREPARED_SECTIONS,
     )?;
+    // The four Lagrange sections are twice the ones they come from, less a point each.
+    out.reserve(3 * src.accumulator_bytes())?;
 
     out.start_section(S_HEADER)?;
     out.write_prime(&C::ID.q_le())?;
@@ -1084,7 +1101,7 @@ fn prepare_phase2_inner<C: CeremonyCurve>(
         options,
     )?;
 
-    out.finish()
+    out.into_draft()
 }
 
 /// The phase of the four Lagrange sections' transforms, whose work is [`prepare_work`].
@@ -1182,7 +1199,7 @@ pub(crate) fn process_section<P: PrepareCurve>(
     fft: &dyn GroupFft,
     options: &PrepareOptions,
 ) -> Result<(), CeremonyError> {
-    let spill = &options.spill;
+    let spill = &options.spill.beside(out.disk_path());
     let meter = &Meter {
         sink: &options.progress,
         g2: P::RF::DIMS == 4,
@@ -1194,8 +1211,9 @@ pub(crate) fn process_section<P: PrepareCurve>(
     let limit = spill.policy.limit();
     let fits = |p: u32| p < 2 || limit.is_none_or(|l| in_ram_bytes::<P>(1 << p) <= l);
     let last = (0..=top).take_while(|&p| fits(p)).last().unwrap_or(0);
+    // Without a thread to run them on they go the backend's way, which runs them on the CPU.
     let small = (0..=last)
-        .take_while(|&p| (1usize << p) < fft.min_block())
+        .take_while(|&p| threads::AVAILABLE && (1usize << p) < fft.min_block())
         .count() as u32;
     // Backend blocks up to [`COSCHEDULE_MAX`] go to the backend in one call, so a device
     // can co-dispatch their passes instead of running each under-filled block alone. They
@@ -1207,7 +1225,7 @@ pub(crate) fn process_section<P: PrepareCurve>(
         .count() as u32;
     out.start_section(to)?;
     std::thread::scope(|s| -> Result<(), CeremonyError> {
-        let mut cpu = Some(
+        let mut cpu = (small > 0).then(|| {
             s.spawn(move || -> Result<Vec<Vec<Affine<P>>>, CeremonyError> {
                 (0..small)
                     .map(|p| {
@@ -1218,8 +1236,8 @@ pub(crate) fn process_section<P: PrepareCurve>(
                         )
                     })
                     .collect()
-            }),
-        );
+            })
+        });
         let mut held: Vec<Vec<Affine<P>>> = Vec::new();
 
         if batched > 0 {
@@ -1251,17 +1269,7 @@ pub(crate) fn process_section<P: PrepareCurve>(
     })?;
     for p in last + 1..=top {
         let budget = limit.expect("a block past the gate means a limit");
-        spill_block::<P>(
-            src,
-            out,
-            from,
-            p,
-            power,
-            fft,
-            budget,
-            &spill.dir_for(out.path()),
-            meter,
-        )?;
+        spill_block::<P>(src, out, from, p, power, fft, budget, spill.dir(), meter)?;
     }
     out.end_section()
 }
@@ -1288,10 +1296,12 @@ pub(crate) fn prepare_sections(
     type G2 = snarkrs_field::g2::Config;
     let [tau1, tau2, alpha, beta] = pairs;
     let power = src.header().power;
-    if fft.cpu_rate_g1() != 0
+    let spill = options.spill.beside(out.disk_path());
+    if threads::AVAILABLE
+        && fft.cpu_rate_g1() != 0
         && fft.cpu_rate_g2() != 0
         && power < Fr::TWO_ADICITY
-        && (options.spill.policy.limit()).is_none_or(|l| held_bytes(power) <= l)
+        && (spill.policy.limit()).is_none_or(|l| held_bytes(power) <= l)
     {
         let g1 = [tau1, alpha, beta].map(|pair| Lane::<G1>::open(src, pair));
         let g2 = [Lane::<G2>::open(src, tau2)];

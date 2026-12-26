@@ -43,15 +43,15 @@
 //! since Pectra, May 2025); see `render_bls12_381`.
 
 use std::fmt::Write as _;
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
 use snarkrs_field::{AffineRepr, BigInteger, Bn254, Fq, Fr, G1Affine, G2Affine, PrimeField};
-use snarkrs_formats::binfile::BinFile;
 use snarkrs_formats::zkey::Header;
 use snarkrs_formats::Blinding;
 
 use crate::zkey::{MAGIC, MAX_VERSION};
-use crate::{CeremonyCurve, CeremonyError};
+use crate::{CeremonyCurve, CeremonyError, Input, Output};
 
 /// The verifier contract's source for the zkey at `zkey`. Backs `snarkjs zkey export
 /// solidityverifier`.
@@ -63,13 +63,24 @@ use crate::{CeremonyCurve, CeremonyError};
 /// A key with `gamma_g2 == delta_g2`, no phase-2 contribution, is refused
 /// ([`snarkrs_formats::unblinded_export_error`]): its contract accepts `A = alpha`,
 /// `B = beta`, `C = -L` for any public input. snarkjs 0.7.6 writes it anyway, 0.8 does not.
+#[cfg(not(target_family = "wasm"))]
 pub fn solidity_verifier(zkey: &Path) -> Result<String, CeremonyError> {
     solidity_verifier_with(zkey, Blinding::Require)
 }
 
 /// [`solidity_verifier`], the `gamma_g2 != delta_g2` refusal as `blinding` says.
+#[cfg(not(target_family = "wasm"))]
 pub fn solidity_verifier_with(zkey: &Path, blinding: Blinding) -> Result<String, CeremonyError> {
-    let curve = snarkrs_formats::probe::zkey_curve(zkey)?;
+    solidity_verifier_io(zkey, blinding)
+}
+
+/// [`solidity_verifier_with`] of a key at a path or in memory.
+pub fn solidity_verifier_io(
+    zkey: impl Into<Input>,
+    blinding: Blinding,
+) -> Result<String, CeremonyError> {
+    let zkey = &zkey.into();
+    let curve = snarkrs_formats::probe::zkey_curve_io(zkey)?;
     if curve == snarkrs_field::CurveId::Bls12_381 {
         return solidity_verifier_bls12_381(zkey, blinding);
     }
@@ -87,26 +98,37 @@ pub fn solidity_verifier_with(zkey: &Path, blinding: Blinding) -> Result<String,
 /// `gamma_g2 != delta_g2` refusal as `blinding` says, and the loader's gates on the
 /// header points and IC.
 pub(crate) fn export_points<C: CeremonyCurve>(
-    zkey: &Path,
+    zkey: &Input,
     blinding: Blinding,
 ) -> Result<(Header<C>, Vec<C::G1Affine>), CeremonyError> {
-    let file = BinFile::open(zkey, MAGIC, MAX_VERSION)?;
+    let file = zkey.binfile(MAGIC, MAX_VERSION)?;
     Ok(snarkrs_formats::zkey::export_points::<C>(&file, blinding)?)
 }
 
 /// [`solidity_verifier`] written to `out`. Backs `snarkjs zkey export solidityverifier`.
+#[cfg(not(target_family = "wasm"))]
 pub fn export_solidity_verifier(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
     export_solidity_verifier_with(zkey, out, Blinding::Require)
 }
 
 /// [`solidity_verifier_with`] written to `out`.
+#[cfg(not(target_family = "wasm"))]
 pub fn export_solidity_verifier_with(
     zkey: &Path,
     out: &Path,
     blinding: Blinding,
 ) -> Result<(), CeremonyError> {
-    let source = solidity_verifier_with(zkey, blinding)?;
-    crate::write::staged(out, |stage| Ok(std::fs::write(stage, source)?))
+    export_solidity_verifier_io(zkey, out, blinding)
+}
+
+/// [`export_solidity_verifier_with`] of files at a path or in memory.
+pub fn export_solidity_verifier_io<'o>(
+    zkey: impl Into<Input>,
+    out: impl Into<Output<'o>>,
+    blinding: Blinding,
+) -> Result<(), CeremonyError> {
+    let source = solidity_verifier_io(zkey, blinding)?;
+    Ok(out.into().write_all(source.as_bytes())?)
 }
 
 /// The identity is `(0, 0)` to the precompiles, which is also arkworks' affine zero.
@@ -257,7 +279,7 @@ fn render(h: &Header<Bn254>, ic: &[G1Affine]) -> String {
 }
 
 /// The BLS12-381 contract's source for the zkey at `zkey`, which must be on BLS12-381.
-fn solidity_verifier_bls12_381(zkey: &Path, blinding: Blinding) -> Result<String, CeremonyError> {
+fn solidity_verifier_bls12_381(zkey: &Input, blinding: Blinding) -> Result<String, CeremonyError> {
     let (header, ic) = export_points::<snarkrs_field::bls12_381::Bls12_381>(zkey, blinding)?;
     Ok(render_bls12_381(&header, &ic))
 }

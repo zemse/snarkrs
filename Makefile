@@ -153,7 +153,7 @@ npm-pack:
 #   make test                       every crate's unit tests, no warnings
 #   make deny                       no RustSec advisory against a crate in Cargo.lock (deny.toml)
 WORKSPACE_FEATURES := $(subst $(comma),$(comma)snarkrs/,snarkrs/$(FEATURES))
-WASM_CRATES := snarkrs-field snarkrs-formats snarkrs-gpu-layout snarkrs-groth16 snarkrs-msm snarkrs-ntt snarkrs-wgpu snarkrs-web
+WASM_CRATES := snarkrs-ceremony snarkrs-field snarkrs-formats snarkrs-gpu-layout snarkrs-groth16 snarkrs-msm snarkrs-ntt snarkrs-wgpu snarkrs-web
 CI_LOG := target/ci.log
 NO_WARNINGS = 2>&1 | tee $(CI_LOG) && ! grep '^warning' $(CI_LOG)
 

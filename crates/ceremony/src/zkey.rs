@@ -3,9 +3,11 @@
 //! The layout, the header and its checks are [`snarkrs_formats::zkey`]'s; this adds what
 //! needs the ceremony: the contribution records of section 10 and the container writer.
 
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
 use snarkrs_formats::binfile::BinFile;
+use snarkrs_formats::io::Draft;
 use snarkrs_formats::zkey::Header;
 pub use snarkrs_formats::zkey::{
     check_protocol, MAGIC, MAX_VERSION, PROTOCOL_GROTH16, SECTIONS, S_A, S_B1, S_B2, S_C, S_COEFFS,
@@ -14,7 +16,7 @@ pub use snarkrs_formats::zkey::{
 
 use crate::contribute::MpcParams;
 use crate::write::BinFileWriter;
-use crate::{CeremonyCurve, CeremonyError};
+use crate::{CeremonyCurve, CeremonyError, Input};
 
 /// A groth16 zkey on `C`, opened and checked as far as every command needs: the magic and
 /// version window, the protocol id, and the header ([`Header::read`]). The
@@ -26,8 +28,14 @@ pub struct ZkeyFile<C: CeremonyCurve> {
 }
 
 impl<C: CeremonyCurve> ZkeyFile<C> {
+    #[cfg(not(target_family = "wasm"))]
     pub fn open(path: &Path) -> Result<Self, CeremonyError> {
-        let file = BinFile::open(path, MAGIC, MAX_VERSION)?;
+        Self::open_io(path)
+    }
+
+    /// [`ZkeyFile::open`] of a key at a path or in memory.
+    pub fn open_io(file: impl Into<Input>) -> Result<Self, CeremonyError> {
+        let file = file.into().binfile(MAGIC, MAX_VERSION)?;
         check_protocol(&file)?;
         let header = Header::<C>::read(file.unique_section(S_HEADER)?)?;
         Ok(Self { file, header })
@@ -50,11 +58,20 @@ impl<C: CeremonyCurve> ZkeyFile<C> {
 
 /// A zkey at `path` with sections 1 and 2 written, the protocol id and `header`, left for
 /// the caller to add sections 3 to 10 and finish.
+#[cfg(not(target_family = "wasm"))]
 pub fn create<C: CeremonyCurve>(
     path: &Path,
     header: &Header<C>,
 ) -> Result<BinFileWriter, CeremonyError> {
-    let mut w = BinFileWriter::create(path, MAGIC, VERSION, SECTIONS)?;
+    create_on(Draft::create(path)?, header)
+}
+
+/// [`create`] on an empty draft, of a key on disk or in memory.
+pub fn create_on<C: CeremonyCurve>(
+    draft: Draft,
+    header: &Header<C>,
+) -> Result<BinFileWriter, CeremonyError> {
+    let mut w = BinFileWriter::on(draft, MAGIC, VERSION, SECTIONS)?;
     w.start_section(S_PROTOCOL)?;
     w.write_u32(PROTOCOL_GROTH16)?;
     w.end_section()?;

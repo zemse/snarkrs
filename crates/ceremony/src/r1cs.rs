@@ -27,11 +27,12 @@
 //! [`snarkrs_formats::Coefficients`] uses on zkey section 4.
 
 use std::marker::PhantomData;
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
 use snarkrs_formats::binfile::{expect_records, fr_normal, BinFile, Cursor};
 
-use crate::{CeremonyCurve, CeremonyError};
+use crate::{CeremonyCurve, CeremonyError, Input};
 
 /// `.r1cs` magic (`r1csfile.js:359`).
 pub const R1CS_MAGIC: &[u8; 4] = b"r1cs";
@@ -165,8 +166,14 @@ impl<C: CeremonyCurve> std::fmt::Debug for R1cs<C> {
 
 impl<C: CeremonyCurve> R1cs<C> {
     /// Map the file, check the magic, the version and the prime, and parse section 1.
+    #[cfg(not(target_family = "wasm"))]
     pub fn open(path: &Path) -> Result<Self, CeremonyError> {
-        Self::parse(BinFile::open(path, R1CS_MAGIC, R1CS_MAX_VERSION)?)
+        Self::open_io(path)
+    }
+
+    /// [`R1cs::open`] of a file at a path or in memory.
+    pub fn open_io(file: impl Into<Input>) -> Result<Self, CeremonyError> {
+        Self::parse(file.into().binfile(R1CS_MAGIC, R1CS_MAX_VERSION)?)
     }
 
     /// [`R1cs::open`] for a file already in memory.

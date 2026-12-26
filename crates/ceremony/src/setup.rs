@@ -29,17 +29,19 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use rayon::prelude::*;
 use snarkrs_field::raw::RawField;
 use snarkrs_field::{AffineRepr, Bn254, CurveGroup, CurveId, FftField, Fr, One, PrimeField, Zero};
 use snarkrs_formats::binfile;
+use snarkrs_formats::io::Draft;
 use snarkrs_formats::zkey::Header;
 use snarkrs_msm::glv::{self, GlvField};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::AccelError;
+use web_time::Instant;
 
 use crate::progress::ProgressSink;
 use crate::ptau::{self, Ptau};
@@ -48,7 +50,7 @@ use crate::snarkjs_log::LogSink;
 use crate::spill::{Scratch, Spill};
 use crate::transcript::{self, Digest, Transcript};
 use crate::write::BinFileWriter;
-use crate::{CeremonyCurve, CeremonyError};
+use crate::{threads, CeremonyCurve, CeremonyError, Input, Output};
 
 /// zkey section ids, in id order rather than write order.
 pub const S_PROTOCOL: u32 = 1;
@@ -234,6 +236,7 @@ pub mod laps {
 /// 3.00 s at 2^17 `--O1`, 28.2 s vs 9.5 s at 2^16 `--O2`, 144.5 s vs 46.8 s at 2^18 `--O2`.
 /// Every one of those pairs is byte-identical, which is the property that matters here; the
 /// numbers are why the backend that produced them is not the default.
+#[cfg(not(target_family = "wasm"))]
 pub fn setup<C: CeremonyCurve>(
     r1cs_path: &Path,
     ptau_path: &Path,
@@ -241,23 +244,31 @@ pub fn setup<C: CeremonyCurve>(
     msm: &C::Msm<'_>,
     options: &SetupOptions,
 ) -> Result<SetupReport, CeremonyError> {
-    let spill = &options.spill;
-    crate::write::staged(out_path, |stage| {
+    setup_io::<C>(r1cs_path, ptau_path, out_path, msm, options)
+}
+
+/// [`setup`] on files at a path or in memory. A key in memory spills only into a
+/// [`Spill::dir`] that is given.
+pub fn setup_io<'o, C: CeremonyCurve>(
+    r1cs: impl Into<Input>,
+    ptau: impl Into<Input>,
+    out: impl Into<Output<'o>>,
+    msm: &C::Msm<'_>,
+    options: &SetupOptions,
+) -> Result<SetupReport, CeremonyError> {
+    let (r1cs, ptau) = (r1cs.into(), ptau.into());
+    (out.into()).write(|draft| {
+        let spill = options.spill.beside(draft.path());
         let setup = Prepared::<C>::open(
-            r1cs_path,
-            ptau_path,
+            &r1cs,
+            &ptau,
             options.trust_ptau,
             options.custom_gates,
             &options.log,
         )?;
-        let mut file = FileSink::<C>::create(stage)?;
-        setup.run(
-            &mut file,
-            msm,
-            spill,
-            &spill.dir_for(stage),
-            &options.progress,
-        )
+        let mut file = FileSink::<C>::create(draft)?;
+        let report = setup.run(&mut file, msm, &spill, &options.progress)?;
+        Ok((report, file.into_draft()?))
     })
 }
 
@@ -273,23 +284,26 @@ pub(crate) struct Prepared<C: CeremonyCurve> {
 
 impl<C: CeremonyCurve> Prepared<C> {
     pub(crate) fn open(
-        r1cs_path: &Path,
-        ptau_path: &Path,
+        r1cs_file: &Input,
+        ptau_file: &Input,
         trust_ptau: bool,
         custom_gates: CustomGates,
         log: &LogSink,
     ) -> Result<Self, CeremonyError> {
-        let ptau = Ptau::<C>::open(ptau_path)?;
-        let r1cs = R1cs::<C>::open(r1cs_path)?;
+        let ptau = Ptau::<C>::open_io(ptau_file)?;
+        let r1cs = R1cs::<C>::open_io(r1cs_file)?;
         if r1cs.uses_custom_gates() {
             if custom_gates == CustomGates::Refuse {
-                return Err(CeremonyError::CustomGates(r1cs_path.to_path_buf()));
+                return Err(CeremonyError::CustomGates(
+                    (r1cs_file.path())
+                        .map_or_else(|| r1cs_file.to_string().into(), Path::to_path_buf),
+                ));
             }
             log.warn(&format!(
                 "warning: {} has custom gates (r1cs sections 4 and 5), which a Groth16 key \
                  cannot hold: they are ignored, as snarkjs ignores them, and every relation \
                  they hold is left unconstrained",
-                r1cs_path.display()
+                r1cs_file
             ));
         }
         let cir_power = r1cs.header().cir_power();
@@ -358,13 +372,12 @@ impl<C: CeremonyCurve> Prepared<C> {
     /// [`SetupSink::supply`] the points csHash hashes in their place.
     ///
     /// The term lists are held in RAM unless `spill`'s limit says they do not fit, and
-    /// then go through a scratch file in `dir` a signal range at a time ([`SpilledTerms`]).
+    /// then go through a scratch file a signal range at a time ([`SpilledTerms`]).
     pub(crate) fn run<'r, S: SetupSink<'r, C>>(
         &self,
         sink: &mut S,
         msm: &C::Msm<'_>,
         spill: &Spill,
-        dir: &Path,
         progress: &ProgressSink,
     ) -> Result<SetupReport, CeremonyError> {
         let Self {
@@ -373,7 +386,7 @@ impl<C: CeremonyCurve> Prepared<C> {
             header,
             trust_ptau,
         } = self;
-        let check_ptau = !*trust_ptau;
+        let (check_ptau, dir) = (!*trust_ptau, spill.dir());
         let n_vars = r1cs.header().n_vars as usize;
         let n_public = r1cs.header().n_public();
         let n_constraints = r1cs.header().n_constraints as usize;
@@ -612,25 +625,36 @@ impl<C: CeremonyCurve> Default for Combined<C> {
 }
 
 /// The sink `groth16 setup` writes through.
-struct FileSink<C>(Option<BinFileWriter>, std::marker::PhantomData<C>);
+struct FileSink<C> {
+    w: Option<BinFileWriter>,
+    /// The key, once section 10 has ended it.
+    done: Option<Draft>,
+    curve: std::marker::PhantomData<C>,
+}
 
 impl<C: CeremonyCurve> FileSink<C> {
-    fn create(path: &Path) -> Result<Self, CeremonyError> {
-        Ok(Self(
-            Some(BinFileWriter::create(
-                path,
+    fn create(draft: Draft) -> Result<Self, CeremonyError> {
+        Ok(Self {
+            w: Some(BinFileWriter::on(
+                draft,
                 ZKEY_MAGIC,
                 ZKEY_VERSION,
                 ZKEY_SECTIONS,
             )?),
-            std::marker::PhantomData,
-        ))
+            done: None,
+            curve: std::marker::PhantomData,
+        })
     }
 
     fn w(&mut self) -> Result<&mut BinFileWriter, CeremonyError> {
-        self.0
+        self.w
             .as_mut()
             .ok_or_else(|| CeremonyError::malformed(S_MPC_PARAMS, "written after section 10"))
+    }
+
+    fn into_draft(self) -> Result<Draft, CeremonyError> {
+        self.done
+            .ok_or_else(|| CeremonyError::malformed(S_MPC_PARAMS, "section 10 never written"))
     }
 }
 
@@ -671,14 +695,15 @@ impl<C: CeremonyCurve> SetupSink<'_, C> for FileSink<C> {
 
     fn finish(&mut self, cs_hash: &Digest) -> Result<(), CeremonyError> {
         let mut w = self
-            .0
+            .w
             .take()
             .ok_or_else(|| CeremonyError::malformed(S_MPC_PARAMS, "section 10 written twice"))?;
         w.start_section(S_MPC_PARAMS)?;
         w.write_bytes(cs_hash)?;
         w.write_u32(0)?;
         w.end_section()?;
-        w.finish()
+        self.done = Some(w.into_draft()?);
+        Ok(())
     }
 }
 
@@ -1823,13 +1848,23 @@ const HASH_QUEUE: usize = 2;
 /// The worker never waits on the rayon pool, which is why senders encode the points and
 /// not it: a sender can be a pool thread blocked on a full queue, and a worker queued
 /// behind that thread's stack would never be served.
+///
+/// Where there are no threads each send hashes its message.
 struct CsHash {
     tx: Option<SyncSender<Vec<u8>>>,
     worker: Option<JoinHandle<Transcript>>,
+    here: Option<std::sync::Mutex<Transcript>>,
 }
 
 impl CsHash {
     fn spawn(mut transcript: Transcript) -> Result<Self, CeremonyError> {
+        if !threads::AVAILABLE {
+            return Ok(Self {
+                tx: None,
+                worker: None,
+                here: Some(transcript.into()),
+            });
+        }
         let (tx, rx) = sync_channel::<Vec<u8>>(HASH_QUEUE);
         let worker = std::thread::Builder::new()
             .name("cs-hash".into())
@@ -1842,6 +1877,7 @@ impl CsHash {
         Ok(Self {
             tx: Some(tx),
             worker: Some(worker),
+            here: None,
         })
     }
 
@@ -1849,11 +1885,17 @@ impl CsHash {
         // A send fails only once the worker has panicked, and `finish` re-raises that.
         if let Some(tx) = &self.tx {
             let _ = tx.send(message);
+        } else if let Some(here) = &self.here {
+            let mut transcript = here.lock().unwrap_or_else(|e| e.into_inner());
+            transcript.update(&message);
         }
     }
 
     /// Wait for everything sent to be absorbed.
     fn finish(mut self) -> Transcript {
+        if let Some(here) = self.here.take() {
+            return here.into_inner().unwrap_or_else(|e| e.into_inner());
+        }
         drop(self.tx.take());
         match self.worker.take().map(JoinHandle::join) {
             Some(Ok(transcript)) => transcript,
@@ -2474,12 +2516,14 @@ where
         }
     };
     match &device {
-        Some(d) if d.piece > 0 && ladders >= DEVICE_MIN_TERMS => std::thread::scope(|scope| {
-            for _ in 0..DEVICE_TAKERS {
-                scope.spawn(|| on_device(d));
-            }
-            on_pool();
-        }),
+        Some(d) if threads::AVAILABLE && d.piece > 0 && ladders >= DEVICE_MIN_TERMS => {
+            std::thread::scope(|scope| {
+                for _ in 0..DEVICE_TAKERS {
+                    scope.spawn(|| on_device(d));
+                }
+                on_pool();
+            })
+        }
         _ => on_pool(),
     }
     let late = late.into_inner().unwrap_or_else(|p| p.into_inner());

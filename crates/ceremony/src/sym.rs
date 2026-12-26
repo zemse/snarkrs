@@ -22,9 +22,10 @@
 //! and read by nothing in the commands this crate backs.
 
 use std::collections::HashMap;
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
-use crate::CeremonyError;
+use crate::{CeremonyError, Input};
 
 /// `sym.varIdx2Name`, keyed by the `varIdx` field exactly as written.
 #[derive(Clone, Debug)]
@@ -34,8 +35,15 @@ pub struct Syms {
 
 impl Syms {
     /// `loadSyms(path)`.
+    #[cfg(not(target_family = "wasm"))]
     pub fn load(path: &Path) -> Result<Self, CeremonyError> {
-        Ok(Self::parse(&String::from_utf8_lossy(&std::fs::read(path)?)))
+        Self::load_io(path)
+    }
+
+    /// [`Syms::load`] of a file at a path or in memory.
+    pub fn load_io(file: impl Into<Input>) -> Result<Self, CeremonyError> {
+        let text = file.into().into_bytes()?;
+        Ok(Self::parse(&String::from_utf8_lossy(&text)))
     }
 
     /// [`Syms::load`] on text already decoded.

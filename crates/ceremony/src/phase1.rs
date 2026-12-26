@@ -30,8 +30,8 @@
 //! reason: the next challenge cannot start until the response digest exists, and holding
 //! a second copy of a 2^28 accumulator is 12 GB.
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
 use ark_ec::short_weierstrass::{Affine, Projective};
@@ -39,6 +39,7 @@ use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
 use snarkrs_field::{AffineRepr, CurveGroup, Domain, Field, PrimeField, Zero};
 use snarkrs_formats::binfile;
+use snarkrs_formats::io::Draft;
 use snarkrs_formats::FormatError;
 use snarkrs_msm::KeyScale;
 
@@ -53,8 +54,10 @@ use crate::transcript::{
     PERSONALIZATION_TAU,
 };
 use crate::write::BinFileWriter;
+#[cfg(not(target_family = "wasm"))]
+use crate::ContributionParams;
 use crate::{
-    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, KeySource,
+    threads, CeremonyCurve, CeremonyError, ContributionKind, Group, Input, KeySource, Output,
     Provenance, G1, G2,
 };
 
@@ -197,22 +200,35 @@ pub(crate) fn check_power(power: u32) -> Result<(), CeremonyError> {
 
 /// `powersoftau new <curve>`: write a fresh accumulator on `C` at `power` and return its
 /// first challenge hash.
+#[cfg(not(target_family = "wasm"))]
 pub fn ptau_new<C: CeremonyCurve>(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
-    check_power(power)?;
-    crate::write::staged(out, |stage| ptau_new_inner::<C>(power, stage))
+    ptau_new_io::<C>(power, out)
 }
 
-fn ptau_new_inner<C: CeremonyCurve>(power: u32, out: &Path) -> Result<Digest, CeremonyError> {
+/// [`ptau_new`] to a path or to memory.
+pub fn ptau_new_io<'o, C: CeremonyCurve>(
+    power: u32,
+    out: impl Into<Output<'o>>,
+) -> Result<Digest, CeremonyError> {
+    check_power(power)?;
+    out.into().write(|draft| ptau_new_inner::<C>(power, draft))
+}
+
+fn ptau_new_inner<C: CeremonyCurve>(
+    power: u32,
+    out: Draft,
+) -> Result<(Digest, Draft), CeremonyError> {
     let n = 1usize << power;
     let g1 = C::G1Affine::generator();
     let g2 = C::G2Affine::generator();
 
-    let mut w = BinFileWriter::create(
+    let mut w = BinFileWriter::on(
         out,
         ptau::PTAU_MAGIC,
         ptau::PTAU_MAX_VERSION,
         PTAU_NEW_SECTIONS,
     )?;
+    w.reserve(point_bytes::<C>(power) + RECORD_ROOM)?;
     write_header::<C>(&mut w, power, power)?;
 
     // tauG1 is `2n - 1`, not `2n` (`powersoftau_new.js:85`). Everything downstream that
@@ -244,9 +260,13 @@ fn ptau_new_inner<C: CeremonyCurve>(power: u32, out: &Path) -> Result<Digest, Ce
     w.write_u32(0)?;
     w.end_section()?;
 
-    w.finish()?;
-    Ok(first_challenge_hash::<C>(power))
+    let draft = w.into_draft()?;
+    Ok((first_challenge_hash::<C>(power), draft))
 }
+
+/// Room for what an accumulator holds beside its points and the records it had: the framing,
+/// the header and one record.
+pub(crate) const RECORD_ROOM: u64 = 1 << 12;
 
 /// What a phase-1 contribution produced.
 #[derive(Clone, Debug)]
@@ -543,11 +563,10 @@ fn process_sections<C: CeremonyCurve>(
     // Its own threads, a third of the pool's: the pool's are the key scale's ladders,
     // which keep taking points until the call has none left, so work queued behind them
     // would wait out the call.
-    let side = rayon::ThreadPoolBuilder::new()
-        .num_threads((rayon::current_num_threads() / 3).clamp(1, SIDE_THREADS))
-        .thread_name(|i| format!("ceremony-side-{i}"))
-        .build()
-        .map_err(|e| CeremonyError::Io(std::io::Error::other(e)))?;
+    let side = threads::pool(
+        "ceremony-side",
+        (rayon::current_num_threads() / 3).clamp(1, SIDE_THREADS),
+    )?;
     let mut ahead = jobs.first().map(read).transpose()?;
     let mut behind: Option<(Job, Batch<C>)> = None;
     let mut t = plans[0].first;
@@ -558,9 +577,9 @@ fn process_sections<C: CeremonyCurve>(
         }
         let mut batch = ahead.take().expect("each job is read before its turn");
         let next = jobs.get(i + 1);
-        let (scaled, side) = std::thread::scope(|s| {
-            let side = s.spawn(|| {
-                side.install(|| {
+        let ((written, read), scaled) = threads::beside(
+            || {
+                threads::install(side.as_ref(), || {
                     let written = match behind.take() {
                         Some(b) => write(w, response, b, &mut lem, &mut comp, &mut kept),
                         None => Ok(()),
@@ -573,15 +592,15 @@ fn process_sections<C: CeremonyCurve>(
                     };
                     (written, read)
                 })
-            });
-            let scaled = if job.g2 {
-                scale_job::<C, G2>(scale, job, &mut batch, t, plan.inc)
-            } else {
-                scale_job::<C, G1>(scale, job, &mut batch, t, plan.inc)
-            };
-            (scaled, side.join())
-        });
-        let (written, read) = side.unwrap_or_else(|e| std::panic::resume_unwind(e));
+            },
+            || {
+                if job.g2 {
+                    scale_job::<C, G2>(scale, job, &mut batch, t, plan.inc)
+                } else {
+                    scale_job::<C, G1>(scale, job, &mut batch, t, plan.inc)
+                }
+            },
+        );
         // Errors in file order: the job behind, this one, the one ahead.
         written?;
         scaled?;
@@ -608,7 +627,7 @@ fn process_sections<C: CeremonyCurve>(
 /// Absorb one written section's **uncompressed** form into the next-challenge hash,
 /// reading it back off the new file (`hashSection`, `powersoftau_contribute.js:161-182`).
 pub(crate) fn hash_section_u<C: CeremonyCurve, G: Group<C>>(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     offset: u64,
     n_points: usize,
     hasher: &mut Transcript,
@@ -640,31 +659,30 @@ pub(crate) fn hash_section_u<C: CeremonyCurve, G: Group<C>>(
 /// from and what lands in the params TLV (`powersoftau_contribute.js:33-118` against
 /// `powersoftau_beacon.js:44-124`, which are otherwise the same file twice).
 fn apply_contribution<C: CeremonyCurve>(
-    ptau_in: &Path,
-    ptau_out: &Path,
+    ptau_in: &Input,
+    ptau_out: Output<'_>,
     provenance: Provenance,
     scale: &dyn KeyScale<C>,
     progress: &ProgressSink,
 ) -> Result<Phase1Report, CeremonyError> {
-    crate::write::staged(ptau_out, |stage| {
-        apply_contribution_inner::<C>(ptau_in, stage, provenance, scale, progress)
-    })
+    ptau_out
+        .write(|draft| apply_contribution_inner::<C>(ptau_in, draft, provenance, scale, progress))
 }
 
 fn apply_contribution_inner<C: CeremonyCurve>(
-    ptau_in: &Path,
-    ptau_out: &Path,
+    ptau_in: &Input,
+    ptau_out: Draft,
     provenance: Provenance,
     scale: &dyn KeyScale<C>,
     progress: &ProgressSink,
-) -> Result<Phase1Report, CeremonyError> {
+) -> Result<(Phase1Report, Draft), CeremonyError> {
     let secret = provenance.is_secret();
     let Provenance {
         kind,
         params,
         mut rng,
     } = provenance;
-    let ptau = Ptau::<C>::open(ptau_in)?;
+    let ptau = Ptau::<C>::open_io(ptau_in)?;
     let header = *ptau.header();
     // A truncated file's points are a prefix of the ones the chain hashed, so a
     // contribution on top of it could never reproduce the next challenge
@@ -744,12 +762,13 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     let mut response = Transcript::new();
     response.update(&last_challenge);
 
-    let mut w = BinFileWriter::create(
+    let mut w = BinFileWriter::on(
         ptau_out,
         ptau::PTAU_MAGIC,
         ptau::PTAU_MAX_VERSION,
         PTAU_NEW_SECTIONS,
     )?;
+    w.reserve(ptau.accumulator_bytes() + RECORD_ROOM)?;
     write_header::<C>(&mut w, power, power)?;
 
     // Payload offsets in the file being written, so the uncompressed pass can seek to
@@ -780,9 +799,8 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     let mut next = Transcript::new();
     next.update(&response_hash);
     {
-        // The writer flushes on every `end_section` seek, so the payloads of sections 1
-        // to 6 are already on disk; this handle only ever reads behind the write cursor.
-        let mut back = File::open(ptau_out)?;
+        // This handle only ever reads behind the write cursor.
+        let mut back = w.reader()?;
         progress.phase(NEXT_CHALLENGE, Some(point_bytes::<C>(power)));
         hash_section_u::<C, G1>(&mut back, starts[0], plans[0].n_points, &mut next, progress)?;
         hash_section_u::<C, G2>(&mut back, starts[1], plans[1].n_points, &mut next, progress)?;
@@ -809,14 +827,15 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     w.write_bytes(prior_records)?;
     w.write_bytes(&record.encode())?;
     w.end_section()?;
-    w.finish()?;
+    let draft = w.into_draft()?;
 
-    Ok(Phase1Report {
+    let report = Phase1Report {
         index: n_prior as usize + 1,
         kind,
         response_hash,
         next_challenge,
-    })
+    };
+    Ok((report, draft))
 }
 
 /// `powersoftau contribute` and `powersoftau beacon`: draw tau, alpha and beta from
@@ -828,6 +847,7 @@ fn apply_contribution_inner<C: CeremonyCurve>(
 /// and is deliberately not reproducible; [`KeySource::Rng`] is the hook a run is held
 /// against snarkjs' bytes with. A [`KeySource::Beacon`] is the only part of a ceremony
 /// anyone can reproduce.
+#[cfg(not(target_family = "wasm"))]
 pub fn contribute<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
@@ -839,6 +859,7 @@ pub fn contribute<C: CeremonyCurve>(
 }
 
 /// [`contribute`] under `options`.
+#[cfg(not(target_family = "wasm"))]
 pub fn contribute_with<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
@@ -847,9 +868,22 @@ pub fn contribute_with<C: CeremonyCurve>(
     key: &dyn KeyScale<C>,
     options: &ContributeOptions,
 ) -> Result<Phase1Report, CeremonyError> {
+    contribute_io::<C>(ptau_in, ptau_out, name, source, key, options)
+}
+
+/// [`contribute_with`] on files at a path or in memory.
+pub fn contribute_io<'o, C: CeremonyCurve>(
+    ptau_in: impl Into<Input>,
+    ptau_out: impl Into<Output<'o>>,
+    name: Option<&str>,
+    source: KeySource<'_>,
+    key: &dyn KeyScale<C>,
+    options: &ContributeOptions,
+) -> Result<Phase1Report, CeremonyError> {
     options.progress.open_source(&source);
     let provenance = source.open(name)?;
-    apply_contribution::<C>(ptau_in, ptau_out, provenance, key, &options.progress)
+    let (ptau_in, ptau_out) = (ptau_in.into(), ptau_out.into());
+    apply_contribution::<C>(&ptau_in, ptau_out, provenance, key, &options.progress)
 }
 
 /// Bytes of sections 2 to 6 at `power`.
@@ -861,6 +895,7 @@ pub(crate) fn point_bytes<C: CeremonyCurve>(power: u32) -> u64 {
 /// A contribution with the RNG supplied and `params` written into the record as given,
 /// where [`contribute`] derives them from its [`KeySource`]. The hook a test or a benchmark
 /// pins both the key and the record with.
+#[cfg(not(target_family = "wasm"))]
 pub fn contribute_with_params<C: CeremonyCurve>(
     ptau_in: &Path,
     ptau_out: &Path,
@@ -869,7 +904,8 @@ pub fn contribute_with_params<C: CeremonyCurve>(
     key: &dyn KeyScale<C>,
 ) -> Result<Phase1Report, CeremonyError> {
     let provenance = Provenance::of(ContributionKind::Contribute, params, rng);
-    apply_contribution::<C>(ptau_in, ptau_out, provenance, key, &ProgressSink::none())
+    let (ptau_in, ptau_out) = (ptau_in.into(), ptau_out.into());
+    apply_contribution::<C>(&ptau_in, ptau_out, provenance, key, &ProgressSink::none())
 }
 
 /// What `powersoftau verify` accepts past snarkjs' own checks, and how much RAM it may hold.
@@ -1207,7 +1243,7 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
     msm: &C::Msm<'_>,
     ntt: &C::Ntt,
     limit: Option<u64>,
-    dir: &Path,
+    dir: &std::path::Path,
     progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     let done = |n: usize| progress.advance(work_of::<C, G>(n));
@@ -1407,12 +1443,23 @@ fn chunked_msm<C: CeremonyCurve, G: Group<C>>(
 ///
 /// A chain of beacons alone verifies with a warning to [`PtauVerifyOptions::log`];
 /// `options` can refuse it and move the beacon bound.
+#[cfg(not(target_family = "wasm"))]
 pub fn verify<C: CeremonyCurve>(
     ptau: &Path,
     options: &PtauVerifyOptions,
 ) -> Result<PtauVerifyReport, CeremonyError> {
-    let (spill, progress) = (&options.spill, &options.progress);
-    let file = Ptau::<C>::open(ptau)?;
+    verify_io::<C>(ptau, options)
+}
+
+/// [`verify`] of a file at a path or in memory, which spills only into a [`Spill::dir`] that
+/// is given.
+pub fn verify_io<C: CeremonyCurve>(
+    ptau: impl Into<Input>,
+    options: &PtauVerifyOptions,
+) -> Result<PtauVerifyReport, CeremonyError> {
+    let ptau = ptau.into();
+    let (spill, progress) = (&options.spill.beside(ptau.path()), &options.progress);
+    let file = Ptau::<C>::open_io(ptau)?;
     let header = *file.header();
     progress.phase("hashing the first challenge", None);
     let first_challenge = first_challenge_hash::<C>(header.ceremony_power);
@@ -1450,35 +1497,37 @@ pub fn verify<C: CeremonyCurve>(
     let mut rng = rng_from_entropy("g16 ptau verify")?;
 
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let recompute = || {
+        let mut done = Vec::new();
+        while let Some(&i) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            done.push((i, beacon_rng(i + 1, &contributions[i])));
+        }
+        done
+    };
     let (mut beacons, sections, lagrange) = std::thread::scope(|s| {
-        let (todo, next, contributions) = (&todo, &next, &contributions);
-        let workers: Vec<_> = (0..BEACON_THREADS.min(todo.len()))
-            .map(|_| {
-                s.spawn(move || {
-                    let mut done = Vec::new();
-                    while let Some(&i) =
-                        todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    {
-                        done.push((i, beacon_rng(i + 1, &contributions[i])));
-                    }
-                    done
-                })
-            })
-            .collect();
+        let workers = match threads::AVAILABLE {
+            true => BEACON_THREADS.min(todo.len()),
+            false => 0,
+        };
+        let workers: Vec<_> = (0..workers).map(|_| s.spawn(recompute)).collect();
 
         let sections = verify_sections(&file, header, cur, &mut rng, progress);
         // Its seed comes off the same RNG after the section scalars, as in snarkjs. A
         // section failure is reported ahead of it whatever it finds, so it is not run
         // behind one.
-        let lagrange = sections.is_ok().then(|| {
-            let dir = spill.dir_for(ptau);
-            verify_prepared(&file, header.power, &mut rng, spill, &dir, progress)
-        });
-        if workers.iter().any(|w| !w.is_finished()) {
+        let lagrange = sections
+            .is_ok()
+            .then(|| verify_prepared(&file, header.power, &mut rng, spill, progress));
+        let here = !threads::AVAILABLE && !todo.is_empty();
+        if here || workers.iter().any(|w| !w.is_finished()) {
             progress.phase("recomputing the beacons", None);
         }
 
         let mut beacons: Vec<Option<_>> = (0..contributions.len()).map(|_| None).collect();
+        let here = if here { recompute() } else { Vec::new() };
+        for (i, rng) in here {
+            beacons[i] = Some(rng);
+        }
         for w in workers {
             for (i, rng) in w.join().expect("beacon worker panicked") {
                 beacons[i] = Some(rng);
@@ -1646,10 +1695,9 @@ fn verify_prepared<C: CeremonyCurve>(
     power: u32,
     rng: &mut CeremonyRng,
     spill: &Spill,
-    dir: &Path,
     progress: &ProgressSink,
 ) -> Result<bool, CeremonyError> {
-    let limit = spill.policy.limit();
+    let (limit, dir) = (spill.policy.limit(), spill.dir());
     let prepared = file.is_prepared();
     if prepared {
         // A multiexp over the powers and one over the block, each block of the four

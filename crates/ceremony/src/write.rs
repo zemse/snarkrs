@@ -26,11 +26,13 @@
 //! file body, only a hash or a challenge file, and it lives in [`crate::transcript`] on
 //! purpose.
 
+#[cfg(target_os = "linux")]
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use snarkrs_field::{BigInteger, PrimeField};
+use snarkrs_formats::io::{Draft, Reader};
 
 use crate::{CeremonyCurve, CeremonyError};
 
@@ -85,9 +87,10 @@ impl Writeback {
         }
     }
 
-    /// `end` bytes of `file` have reached the kernel and all but the last page of them
+    /// `end` bytes of `draft` have reached the kernel and all but the last page of them
     /// are final, apart from a section's length, which is rewritten in place later.
-    fn written(&mut self, file: &File, end: u64) {
+    fn written(&mut self, draft: &Draft, end: u64) {
+        let Some(file) = draft.file() else { return };
         let end = end & !4095;
         if end < self.upto + WRITEBACK_STEP {
             return;
@@ -152,7 +155,7 @@ impl Writeback {
         Self {}
     }
 
-    fn written(&mut self, _file: &File, _end: u64) {}
+    fn written(&mut self, _draft: &Draft, _end: u64) {}
 }
 
 /// Run a complete output operation on an exclusively reserved sibling, then rename it.
@@ -163,6 +166,7 @@ impl Writeback {
 /// elsewhere.
 ///
 /// [`BinFileWriter::create`] itself still creates or truncates its path directly.
+#[cfg(not(target_family = "wasm"))]
 pub fn staged<T>(
     destination: &Path,
     operation: impl FnOnce(&Path) -> Result<T, CeremonyError>,
@@ -170,6 +174,7 @@ pub fn staged<T>(
     staged_all(&[destination], |stages| operation(&stages[0]))
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub use snarkrs_formats::stage::{staged_all, staged_all_default_mode};
 
 /// A binfile under construction.
@@ -178,9 +183,7 @@ pub use snarkrs_formats::stage::{staged_all, staged_all_default_mode};
 /// so anything that could reach the file could also leave a section header claiming a
 /// length that is not there.
 pub struct BinFileWriter {
-    out: BufWriter<File>,
-    /// Where it is being written, which is where a step that spills puts its scratch.
-    path: PathBuf,
+    out: BufWriter<Draft>,
     /// What `create` promised in the preamble.
     declared: u32,
     /// How many sections have actually been closed.
@@ -197,19 +200,29 @@ pub struct BinFileWriter {
 impl BinFileWriter {
     /// Create the file and write `magic`, `version` and `n_sections`. `n_sections` is a
     /// promise: [`BinFileWriter::finish`] checks it.
+    #[cfg(not(target_family = "wasm"))]
     pub fn create(
         path: &Path,
         magic: &[u8; 4],
         version: u32,
         n_sections: u32,
     ) -> Result<Self, CeremonyError> {
-        let mut out = BufWriter::new(File::create(path)?);
+        Self::on(Draft::create(path)?, magic, version, n_sections)
+    }
+
+    /// [`BinFileWriter::create`] on an empty draft, of a file on disk or in memory.
+    pub fn on(
+        draft: Draft,
+        magic: &[u8; 4],
+        version: u32,
+        n_sections: u32,
+    ) -> Result<Self, CeremonyError> {
+        let mut out = BufWriter::new(draft);
         out.write_all(magic)?;
         out.write_all(&version.to_le_bytes())?;
         out.write_all(&n_sections.to_le_bytes())?;
         Ok(Self {
             out,
-            path: path.to_path_buf(),
             declared: n_sections,
             written: 0,
             open_at: None,
@@ -253,7 +266,12 @@ impl BinFileWriter {
     }
 
     /// Flush, and check the section count matches what `create` declared.
-    pub fn finish(mut self) -> Result<(), CeremonyError> {
+    pub fn finish(self) -> Result<(), CeremonyError> {
+        self.into_draft().map(drop)
+    }
+
+    /// [`BinFileWriter::finish`], handing back what was written to be published.
+    pub fn into_draft(self) -> Result<Draft, CeremonyError> {
         if self.open_at.is_some() {
             return Err(CeremonyError::malformed(
                 0,
@@ -269,13 +287,29 @@ impl BinFileWriter {
                 ),
             ));
         }
-        self.out.flush()?;
-        Ok(())
+        Ok(self.out.into_inner().map_err(|e| e.into_error())?)
     }
 
-    /// The path the file is being written at.
+    /// The path the file is being written at, an empty one for a file in memory.
     pub fn path(&self) -> &Path {
-        &self.path
+        self.disk_path().unwrap_or(Path::new(""))
+    }
+
+    /// The path of a file on disk, beside which a step that spills puts its scratch.
+    pub(crate) fn disk_path(&self) -> Option<&Path> {
+        self.out.get_ref().path()
+    }
+
+    /// Room in memory for a file of `len` bytes ([`Draft::reserve`]).
+    pub(crate) fn reserve(&mut self, len: u64) -> Result<(), CeremonyError> {
+        Ok(self.out.get_mut().reserve(len)?)
+    }
+
+    /// The file so far, from its start, for a step that hashes what it wrote. The length of
+    /// a section still open reads as zero.
+    pub(crate) fn reader(&mut self) -> Result<Reader<'_>, CeremonyError> {
+        self.out.flush()?;
+        Ok(self.out.get_ref().reader()?)
     }
 
     /// The next `len` payload bytes of the open section, written through `fill` at offsets
@@ -464,7 +498,7 @@ impl BinFileWriter {
 
 /// A run of payload bytes [`BinFileWriter::write_region`] reserved.
 pub struct Region<'a> {
-    file: &'a mut File,
+    file: &'a mut Draft,
     base: u64,
     len: u64,
 }

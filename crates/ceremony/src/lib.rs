@@ -43,6 +43,11 @@
 //! [`r1cs_export`], [`wtns_check`] and [`ptau_export`] hold the commands that inspect or
 //! reshape a finished file, with [`sym`] for signal names and [`snarkjs_log`] for the
 //! logger lines they print. [`progress`] is how a long command says how far it is.
+//!
+//! A command that takes paths has a form named `_io` beside it, the same body over
+//! [`Input`] and [`Output`], which are paths or memory in any mix. Those are what there is on
+//! wasm32-unknown-unknown, where the forms that take paths are compiled out, the randomness
+//! is the host's `crypto.getRandomValues` and everything runs on the one thread there is.
 
 pub mod accel;
 pub mod ark;
@@ -64,6 +69,7 @@ pub mod snarkjs_log;
 pub mod solidity;
 pub mod spill;
 pub mod sym;
+mod threads;
 pub mod transcript;
 pub mod vkey;
 pub mod write;
@@ -79,6 +85,7 @@ pub use accel::{CpuGroupFft, CpuKeyScale};
 pub use bls::BlsCeremony;
 pub use curve::{CeremonyCurve, Group, G1, G2};
 pub use progress::ContributeOptions;
+pub use snarkrs_formats::io::{Input, Output};
 
 /// Bytes per uncompressed G1 point on disk, snarkjs' `sG1`, on BN254. Generic code reads
 /// [`CeremonyCurve::SG1`] and its siblings instead.

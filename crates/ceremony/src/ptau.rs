@@ -44,7 +44,9 @@
 //! length is not a function of `power`.
 
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use snarkrs_formats::binfile::{self, BinFile, Cursor, Scan};
 use snarkrs_formats::FormatError;
@@ -55,7 +57,7 @@ use crate::transcript::{
     PARTIAL_HASH_BYTES,
 };
 use crate::{
-    check_modulus, CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group,
+    check_modulus, CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, Input,
 };
 
 /// `.ptau` magic (`powersoftau_new.js:75`).
@@ -449,25 +451,31 @@ impl<C: CeremonyCurve> std::fmt::Debug for Ptau<C> {
 impl<C: CeremonyCurve> Ptau<C> {
     /// Map, check the magic, version and `q`, and parse section 1. A truncated file is an
     /// error here; [`Ptau::open_lenient`] is the one that reports instead.
+    #[cfg(not(target_family = "wasm"))]
     pub fn open(path: &Path) -> Result<Self, CeremonyError> {
-        Self::from_file(BinFile::open_with(
-            path,
-            PTAU_MAGIC,
-            PTAU_MAX_VERSION,
-            Scan::Strict,
-        )?)
+        Self::open_io(path)
+    }
+
+    /// [`Ptau::open`] of a file at a path or in memory.
+    pub fn open_io(file: impl Into<Input>) -> Result<Self, CeremonyError> {
+        Self::open_scanned(file.into(), Scan::Strict)
     }
 
     /// [`Ptau::open`] that survives a short file, so `g16 ptau info` can say how short.
     /// Every accessor below still bounds-checks, so a lenient handle is safe to read from;
     /// it just runs out of section earlier.
+    #[cfg(not(target_family = "wasm"))]
     pub fn open_lenient(path: &Path) -> Result<Self, CeremonyError> {
-        Self::from_file(BinFile::open_with(
-            path,
-            PTAU_MAGIC,
-            PTAU_MAX_VERSION,
-            Scan::Lenient,
-        )?)
+        Self::open_lenient_io(path)
+    }
+
+    /// [`Ptau::open_lenient`] of a file at a path or in memory.
+    pub fn open_lenient_io(file: impl Into<Input>) -> Result<Self, CeremonyError> {
+        Self::open_scanned(file.into(), Scan::Lenient)
+    }
+
+    fn open_scanned(file: Input, scan: Scan) -> Result<Self, CeremonyError> {
+        Self::from_file(file.binfile_with(PTAU_MAGIC, PTAU_MAX_VERSION, scan)?)
     }
 
     /// [`Ptau::open`] for a file already in memory.
@@ -513,6 +521,16 @@ impl<C: CeremonyCurve> Ptau<C> {
     /// A whole section, by id.
     pub fn section(&self, id: u32) -> Result<&[u8], CeremonyError> {
         Ok(self.file.unique_section(id)?)
+    }
+
+    /// Bytes of the sections every accumulator has, 2 to 7: a file is these and its framing,
+    /// and Lagrange sections when it is prepared. What an output's room is reserved by, since
+    /// the header's `power` is only a claim.
+    pub(crate) fn accumulator_bytes(&self) -> u64 {
+        (self.file.sections().iter())
+            .filter(|s| POINT_SECTIONS.contains(&s.id) || s.id == S_CONTRIBUTIONS)
+            .map(|s| s.len as u64)
+            .sum()
     }
 
     /// `n` elements of `stride` bytes starting at element `offset` of section `id`. Bounds
@@ -968,6 +986,7 @@ pub struct PtauChoice {
 /// other curve: the directory is a pile of downloads, not a manifest, and a truncated
 /// transfer is precisely what a strict open rejects. Use [`Ptau::open_lenient`] on a
 /// specific path to find out why one was skipped.
+#[cfg(not(target_family = "wasm"))]
 pub fn scan_dir<C: CeremonyCurve>(dir: &Path) -> Result<Vec<PtauChoice>, CeremonyError> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -1004,6 +1023,7 @@ pub fn pick(candidates: &[PtauChoice], cir_power: u32) -> Option<&PtauChoice> {
 }
 
 /// [`scan_dir`] then [`pick`], the whole of `g16 ptau pick`.
+#[cfg(not(target_family = "wasm"))]
 pub fn pick_in_dir<C: CeremonyCurve>(
     dir: &Path,
     cir_power: u32,

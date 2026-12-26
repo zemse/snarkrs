@@ -21,6 +21,7 @@
 //! snarkjs read whatever sits in its wasm memory after a short slice; that is an error
 //! here, since there is no value to reproduce.
 
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
 use snarkrs_field::{PrimeField, Zero};
@@ -30,7 +31,7 @@ use snarkrs_formats::wtns;
 use crate::r1cs::{R1cs, S_CUSTOM_GATES_LIST, S_CUSTOM_GATES_USES};
 use crate::r1cs_export::{read_constraints, LinearCombination};
 use crate::snarkjs_log::SnarkjsLog;
-use crate::{CeremonyCurve, CeremonyError, N8};
+use crate::{CeremonyCurve, CeremonyError, Input, N8};
 
 /// `··· processing` is logged every this many constraints (`wtns_check.js:78`).
 const PROGRESS_EVERY: u32 = 500_000;
@@ -38,17 +39,38 @@ const PROGRESS_EVERY: u32 = 500_000;
 /// `snarkjs wtns check <circuit.r1cs> <witness.wtns>` for a circuit on `C`: log what
 /// snarkjs logs and return whether the witness satisfies the circuit. snarkjs exits 0 on
 /// `true`, 1 on `false`.
+#[cfg(not(target_family = "wasm"))]
 pub fn wtns_check<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     r1cs_path: &Path,
     wtns_path: &Path,
     log: &mut L,
 ) -> Result<bool, CeremonyError> {
+    wtns_check_io::<C, L>(r1cs_path, wtns_path, log)
+}
+
+/// [`wtns_check`] of files at a path or in memory. A witness in memory nobody else holds is
+/// zeroed once it is checked.
+pub fn wtns_check_io<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+    r1cs: impl Into<Input>,
+    wtns: impl Into<Input>,
+    log: &mut L,
+) -> Result<bool, CeremonyError> {
     log.info("WITNESS CHECKING STARTED")?;
     log.info("> Reading r1cs file")?;
-    let r1cs = R1cs::<C>::open(r1cs_path)?;
+    let r1cs = R1cs::<C>::open_io(r1cs)?;
     log.info("> Reading witness file")?;
-    let wtns = BinFile::open(wtns_path, wtns::MAGIC, wtns::VERSION)?;
-    let header = wtns::Header::read(&wtns)?;
+    let mut wtns = wtns.into().binfile(wtns::MAGIC, wtns::VERSION)?;
+    let checked = check(&r1cs, &wtns, log);
+    wtns.scrub();
+    checked
+}
+
+fn check<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+    r1cs: &R1cs<C>,
+    wtns: &BinFile,
+    log: &mut L,
+) -> Result<bool, CeremonyError> {
+    let header = wtns::Header::read(wtns)?;
     // `readHeader` closes the section with `endReadSection`, which refuses leftovers.
     if header.trailing != 0 {
         return Err(CeremonyError::malformed(
@@ -85,9 +107,11 @@ pub fn wtns_check<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     log.info("> Checking witness correctness")?;
 
     let value = |signal: u32| -> Result<C::ScalarField, CeremonyError> {
-        let at = signal as usize * N8;
-        witness
-            .get(at..at + N8)
+        // Checked, since a wire past 2^27 is past what wasm32 addresses and a product that
+        // wrapped would read another one's value.
+        (signal as usize)
+            .checked_mul(N8)
+            .and_then(|at| witness.get(at..at.checked_add(N8)?))
             .map(C::ScalarField::from_le_bytes_mod_order)
             .ok_or_else(|| {
                 CeremonyError::malformed(
@@ -108,7 +132,7 @@ pub fn wtns_check<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     };
 
     let mut ok = true;
-    read_constraints(&r1cs, true, |i, [a, b, c]| {
+    read_constraints(r1cs, true, |i, [a, b, c]| {
         if i != 0 && i % PROGRESS_EVERY == 0 {
             log.info(&format!(
                 "··· processing r1cs constraints {i}/{}",

@@ -35,10 +35,12 @@
 //! same one `prepare phase2` runs.
 
 use std::io::{BufWriter, Write};
+#[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 
 use snarkrs_field::{FftField, PrimeField};
 use snarkrs_formats::export_json::{g1_object, g2_object};
+use snarkrs_formats::io::Draft;
 use snarkrs_formats::json_out::JsonWriter;
 
 use crate::ptau::{
@@ -49,7 +51,7 @@ use crate::ptau::{
 use crate::snarkjs_log::SnarkjsLog;
 use crate::transcript::ptau_pubkey_bytes;
 use crate::write::BinFileWriter;
-use crate::{CeremonyCurve, CeremonyError, ContributionParams};
+use crate::{CeremonyCurve, CeremonyError, ContributionParams, Output};
 
 /// Every writer here emits container version 1 (`createBinFile(..., "ptau", 1, 11)`).
 const PTAU_VERSION: u32 = 1;
@@ -264,6 +266,7 @@ pub fn truncate_template(ptau_name: &str) -> String {
 /// Every file is staged before any is published, so a failure at one power leaves all
 /// of them as they were, where snarkjs keeps the ones it had finished. The renames that
 /// publish them are one after another: a crash between two still leaves a partial set.
+#[cfg(not(target_family = "wasm"))]
 pub fn ptau_truncate<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     ptau: &Ptau<C>,
     template: &str,
@@ -279,23 +282,14 @@ pub fn ptau_truncate<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
 /// The powers are sorted and deduplicated, and each must be in `1 .. power`. An
 /// unprepared file is refused before anything is written, where snarkjs' `copySection`
 /// throws on the missing section 12 after leaving a partial `_01.ptau` behind.
+#[cfg(not(target_family = "wasm"))]
 pub fn ptau_truncate_powers<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     ptau: &Ptau<C>,
     template: &str,
     powers: &[u32],
     log: &mut L,
 ) -> Result<Vec<PathBuf>, CeremonyError> {
-    let h = *ptau.header();
-    if let Some(p) = powers.iter().find(|p| !(1..h.power).contains(*p)) {
-        return Err(CeremonyError::BadParams(format!(
-            "cannot truncate a power-{} file to power {p}: it must be between 1 and {}",
-            h.power,
-            h.power - 1
-        )));
-    }
-    if !powers.is_empty() && !ptau.is_prepared() {
-        return Err(CeremonyError::NotPrepared);
-    }
+    check_powers(ptau, powers)?;
     let mut powers = powers.to_vec();
     powers.sort_unstable();
     powers.dedup();
@@ -307,21 +301,48 @@ pub fn ptau_truncate_powers<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     crate::write::staged_all(&destinations, |stages| {
         for (&p, stage) in powers.iter().zip(stages) {
             log.debug(&format!("Writing Power: {p:02}"))?;
-            truncate_one(ptau, p, stage)?;
+            truncate_one(ptau, p, Draft::create(stage)?)?;
         }
         Ok::<_, CeremonyError>(())
     })?;
     Ok(paths)
 }
 
+/// The one file [`ptau_truncate`] writes for `power`, to a path or to memory.
+pub fn ptau_truncate_io<'o, C: CeremonyCurve>(
+    ptau: &Ptau<C>,
+    power: u32,
+    out: impl Into<Output<'o>>,
+) -> Result<(), CeremonyError> {
+    check_powers(ptau, &[power])?;
+    out.into()
+        .write(|draft| Ok(((), truncate_one(ptau, power, draft)?)))
+}
+
+/// That `ptau` can be truncated to each of `powers`.
+fn check_powers<C: CeremonyCurve>(ptau: &Ptau<C>, powers: &[u32]) -> Result<(), CeremonyError> {
+    let h = *ptau.header();
+    if let Some(p) = powers.iter().find(|p| !(1..h.power).contains(*p)) {
+        return Err(CeremonyError::BadParams(format!(
+            "cannot truncate a power-{} file to power {p}: it must be between 1 and {}",
+            h.power,
+            h.power - 1
+        )));
+    }
+    if !powers.is_empty() && !ptau.is_prepared() {
+        return Err(CeremonyError::NotPrepared);
+    }
+    Ok(())
+}
+
 /// One `ptau_truncate` output at power `p`.
 fn truncate_one<C: CeremonyCurve>(
     ptau: &Ptau<C>,
     p: u32,
-    path: &Path,
-) -> Result<(), CeremonyError> {
+    draft: Draft,
+) -> Result<Draft, CeremonyError> {
     let h = *ptau.header();
-    let mut out = BinFileWriter::create(path, PTAU_MAGIC, PTAU_VERSION, PTAU_SECTIONS)?;
+    let mut out = BinFileWriter::on(draft, PTAU_MAGIC, PTAU_VERSION, PTAU_SECTIONS)?;
     write_header::<C>(&mut out, p, h.ceremony_power)?;
     for id in [
         S_TAU_G1,
@@ -347,14 +368,25 @@ fn truncate_one<C: CeremonyCurve>(
         })?;
         out.write_section_verbatim(id, prefix)?;
     }
-    out.finish()
+    out.into_draft()
 }
 
 /// `snarkjs powersoftau convert <old.ptau> <new.ptau>`: copy the file and append the
 /// `power+1` Lagrange block to section 12, with `fft` doing the transform.
+#[cfg(not(target_family = "wasm"))]
 pub fn ptau_convert<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     ptau: &Ptau<C>,
     new_ptau: &Path,
+    fft: &C::GroupFft<'_>,
+    log: &mut L,
+) -> Result<(), CeremonyError> {
+    ptau_convert_io(ptau, new_ptau, fft, log)
+}
+
+/// [`ptau_convert`] to a path or to memory.
+pub fn ptau_convert_io<'o, C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
+    ptau: &Ptau<C>,
+    new_ptau: impl Into<Output<'o>>,
     fft: &C::GroupFft<'_>,
     log: &mut L,
 ) -> Result<(), CeremonyError> {
@@ -364,17 +396,17 @@ pub fn ptau_convert<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     if power > <C::ScalarField as FftField>::TWO_ADICITY {
         return Err(CeremonyError::CircuitTooBig(power));
     }
-    crate::write::staged(new_ptau, |stage| convert_into(ptau, stage, fft, log))
+    (new_ptau.into()).write(|draft| Ok(((), convert_into(ptau, draft, fft, log)?)))
 }
 
 fn convert_into<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     ptau: &Ptau<C>,
-    new_ptau: &Path,
+    new_ptau: Draft,
     fft: &C::GroupFft<'_>,
     log: &mut L,
-) -> Result<(), CeremonyError> {
+) -> Result<Draft, CeremonyError> {
     let power = ptau.power();
-    let mut out = BinFileWriter::create(new_ptau, PTAU_MAGIC, PTAU_VERSION, PTAU_SECTIONS)?;
+    let mut out = BinFileWriter::on(new_ptau, PTAU_MAGIC, PTAU_VERSION, PTAU_SECTIONS)?;
     write_header::<C>(&mut out, power, power)?;
     for id in [
         S_TAU_G1,
@@ -406,7 +438,7 @@ fn convert_into<C: CeremonyCurve, L: SnarkjsLog + ?Sized>(
     ] {
         out.write_section_verbatim(id, ptau.section(id)?)?;
     }
-    out.finish()
+    out.into_draft()
 }
 
 /// `writePTauHeader` (`powersoftau_utils.js:26-50`), including its `ceremonyPower || power`.

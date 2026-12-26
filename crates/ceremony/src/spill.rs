@@ -119,7 +119,8 @@ impl RamPolicy {
 }
 
 /// Where a step may spill and how much it may hold: [`RamPolicy`] and a scratch directory,
-/// the output's own when `dir` is `None`.
+/// the output's own when `dir` is `None`. A step whose output is in memory, or a verify whose
+/// file is, spills only into a `dir` that is given.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spill {
     pub policy: RamPolicy,
@@ -155,15 +156,28 @@ impl Spill {
         }
     }
 
-    /// The directory a scratch file beside `out` goes in.
-    pub(crate) fn dir_for(&self, out: &Path) -> PathBuf {
-        match &self.dir {
-            Some(d) => d.clone(),
-            None => match out.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-                _ => PathBuf::from("."),
-            },
+    /// This spill for a step whose file is at `out`, its directory settled: the one given, or
+    /// `out`'s own. A file in memory has none, so without one given nothing spills and nothing
+    /// is written to a disk nobody named. On wasm nothing ever does.
+    pub(crate) fn beside(&self, out: Option<&Path>) -> Spill {
+        if cfg!(target_family = "wasm") {
+            return Spill::off();
         }
+        let dir = match (&self.dir, out.map(Path::parent)) {
+            (Some(d), _) => d.clone(),
+            (None, Some(Some(p))) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            (None, Some(_)) => PathBuf::from("."),
+            (None, None) => return Spill::off(),
+        };
+        Spill {
+            policy: self.policy,
+            dir: Some(dir),
+        }
+    }
+
+    /// The directory of a scratch file, once [`Spill::beside`] has settled it.
+    pub(crate) fn dir(&self) -> &Path {
+        self.dir.as_deref().unwrap_or(Path::new("."))
     }
 }
 
@@ -361,6 +375,13 @@ impl Scratch {
     pub(crate) fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), CeremonyError> {
         #[cfg(unix)]
         std::os::unix::fs::FileExt::write_all_at(&self.file, bytes, offset)?;
+        // No scratch file opens there ([`Spill::beside`]), and these refuse if one did.
+        #[cfg(target_family = "wasm")]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            (&self.file).seek(SeekFrom::Start(offset))?;
+            (&self.file).write_all(bytes)?;
+        }
         #[cfg(windows)]
         {
             let (mut done, mut at) = (0, offset);
@@ -376,6 +397,12 @@ impl Scratch {
     pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), CeremonyError> {
         #[cfg(unix)]
         std::os::unix::fs::FileExt::read_exact_at(&self.file, buf, offset)?;
+        #[cfg(target_family = "wasm")]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            (&self.file).seek(SeekFrom::Start(offset))?;
+            (&self.file).read_exact(buf)?;
+        }
         #[cfg(windows)]
         {
             let (mut done, mut at) = (0, offset);

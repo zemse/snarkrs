@@ -20,7 +20,7 @@
 //! consistent rescaling of the given init key. It does not verify the circuit.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ark_ec::short_weierstrass::{Affine, Projective};
 use rayon::prelude::*;
@@ -28,6 +28,7 @@ use snarkrs_field::bls12_381::Bls12_381;
 use snarkrs_field::{AffineRepr, Bn254, CurveGroup, CurveId, Domain, Field, PrimeField, Zero};
 use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::KeyScale;
+use web_time::Instant;
 
 use crate::phase1::{check_beacon, BEACON_ITERATIONS_MAX, BEACON_VERIFY_EXP_MAX};
 use crate::progress::{ContributeOptions, ProgressSink};
@@ -43,11 +44,12 @@ use crate::transcript::{
 use crate::write::{g1_lem_into, g2_lem_into, BinFileWriter};
 use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
 use crate::{
-    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, KeySource,
-    Provenance, G1, G2,
+    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, Input, KeySource,
+    Output, Provenance, G1, G2,
 };
 
 use snarkrs_formats::binfile::{self, BinFile, Cursor};
+use snarkrs_formats::io::Draft;
 use snarkrs_formats::zkey::Header;
 use snarkrs_formats::FormatError;
 
@@ -308,6 +310,7 @@ impl<C: CeremonyCurve> std::fmt::Debug for ContributionReport<C> {
 /// parser the CLI hands them through); the bounds snarkjs enforces
 /// (`10 <= exp <= 63`, and a hash of 1 to 255 bytes) are checked here, so they hold for a
 /// caller that is not a command.
+#[cfg(not(target_family = "wasm"))]
 pub fn contribute<C: CeremonyCurve>(
     zkey_in: &Path,
     zkey_out: &Path,
@@ -319,6 +322,7 @@ pub fn contribute<C: CeremonyCurve>(
 }
 
 /// [`contribute`] under `options`.
+#[cfg(not(target_family = "wasm"))]
 pub fn contribute_with<C: CeremonyCurve>(
     zkey_in: &Path,
     zkey_out: &Path,
@@ -327,40 +331,56 @@ pub fn contribute_with<C: CeremonyCurve>(
     key: &dyn KeyScale<C>,
     options: &ContributeOptions,
 ) -> Result<ContributionReport<C>, CeremonyError> {
+    contribute_io::<C>(zkey_in, zkey_out, name, source, key, options)
+}
+
+/// [`contribute_with`] on keys at a path or in memory.
+pub fn contribute_io<'o, C: CeremonyCurve>(
+    zkey_in: impl Into<Input>,
+    zkey_out: impl Into<Output<'o>>,
+    name: Option<&str>,
+    source: KeySource<'_>,
+    key: &dyn KeyScale<C>,
+    options: &ContributeOptions,
+) -> Result<ContributionReport<C>, CeremonyError> {
     options.progress.open_source(&source);
     let provenance = source.open(name)?;
-    apply::<C>(zkey_in, zkey_out, provenance, key, &options.progress)
+    apply::<C>(
+        &zkey_in.into(),
+        zkey_out.into(),
+        provenance,
+        key,
+        &options.progress,
+    )
 }
 
 /// The body both commands share. They differ only in where the key came from and what goes
 /// in the params blob (`zkey_contribute.js:29-107` and `zkey_beacon.js:52-127` are
 /// otherwise the same file twice).
 fn apply<C: CeremonyCurve>(
-    zkey_in: &Path,
-    zkey_out: &Path,
+    zkey_in: &Input,
+    zkey_out: Output<'_>,
     provenance: Provenance,
     key: &dyn KeyScale<C>,
     progress: &ProgressSink,
 ) -> Result<ContributionReport<C>, CeremonyError> {
-    crate::write::staged(zkey_out, |stage| {
-        apply_inner::<C>(zkey_in, stage, provenance, key, progress)
-    })
+    zkey_out.write(|draft| apply_inner::<C>(zkey_in, draft, provenance, key, progress))
 }
 
 fn apply_inner<C: CeremonyCurve>(
-    zkey_in: &Path,
-    zkey_out: &Path,
+    zkey_in: &Input,
+    zkey_out: Draft,
     provenance: Provenance,
     key: &dyn KeyScale<C>,
     progress: &ProgressSink,
-) -> Result<ContributionReport<C>, CeremonyError> {
+) -> Result<(ContributionReport<C>, Draft), CeremonyError> {
     let secret = provenance.is_secret();
     let Provenance {
         kind,
         params,
         mut rng,
     } = provenance;
-    let zkey = crate::zkey::ZkeyFile::<C>::open(zkey_in)?;
+    let zkey = crate::zkey::ZkeyFile::<C>::open_io(zkey_in)?;
     let (file, mut header, mut mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
 
     let (delta, digest) = create_delta_key::<C>(&mut rng, accumulated_transcript(&mpc));
@@ -389,7 +409,9 @@ fn apply_inner<C: CeremonyCurve>(
     // Unlike a fresh zkey, whose sections go out `1, 2, 4, 3, 9, 8, 5, 6, 7, 10`, a
     // contribution writes them in id order: `writeHeader` then five `copySection` calls
     // then two `applyKeyToSection` calls then `writeMPCParams`.
-    let mut w = crate::zkey::create::<C>(zkey_out, &header)?;
+    let mut w = crate::zkey::create_on::<C>(zkey_out, &header)?;
+    // The old file and a record more.
+    w.reserve(file.total_len() as u64 + (1 << 12))?;
     progress.phase("copying sections 3 to 7", None);
     for id in [S_IC, S_COEFFS, S_A, S_B1, S_B2] {
         w.write_section_verbatim(id, file.unique_section(id)?)?;
@@ -410,14 +432,15 @@ fn apply_inner<C: CeremonyCurve>(
     w.start_section(S_MPC_PARAMS)?;
     mpc.write(&mut w)?;
     w.end_section()?;
-    w.finish()?;
+    let draft = w.into_draft()?;
 
-    Ok(ContributionReport {
+    let report = ContributionReport {
         index: mpc.contributions.len(),
         kind,
         hash: contribution_hash(&contribution),
         delta_after: contribution.delta_after,
-    })
+    };
+    Ok((report, draft))
 }
 
 /// [`snarkrs_formats::zkey::check_protocol`]: section 1 must name groth16, checked before
@@ -458,20 +481,35 @@ impl Phase2Record {
 /// a verifier is exported from a key: the exports themselves refuse only a key whose gamma_2
 /// is its delta_2 ([`snarkrs_formats::Blinding`]). It reads the records and verifies none of
 /// them, which is [`verify`]'s.
+#[cfg(not(target_family = "wasm"))]
 pub fn phase2_record(zkey: &Path) -> Result<Phase2Record, CeremonyError> {
+    phase2_record_io(zkey)
+}
+
+/// [`phase2_record`] of a key at a path or in memory.
+pub fn phase2_record_io(zkey: impl Into<Input>) -> Result<Phase2Record, CeremonyError> {
+    let zkey = zkey.into();
     // A curve that does not read is left to the BN254 reader, whose error names it.
-    let kinds = match snarkrs_formats::probe::zkey_curve(zkey) {
-        Ok(CurveId::Bls12_381) => contribution_kinds::<Bls12_381>(zkey),
-        _ => contribution_kinds::<Bn254>(zkey),
+    let kinds = match snarkrs_formats::probe::zkey_curve_io(&zkey) {
+        Ok(CurveId::Bls12_381) => contribution_kinds_io::<Bls12_381>(zkey),
+        _ => contribution_kinds_io::<Bn254>(zkey),
     }?;
     Ok(Phase2Record::of(&kinds))
 }
 
 /// The kind of each record in `zkey`'s section 10, oldest first.
+#[cfg(not(target_family = "wasm"))]
 pub fn contribution_kinds<C: CeremonyCurve>(
     zkey: &Path,
 ) -> Result<Vec<ContributionKind>, CeremonyError> {
-    let file = BinFile::open(zkey, ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
+    contribution_kinds_io::<C>(zkey)
+}
+
+/// [`contribution_kinds`] of a key at a path or in memory.
+pub fn contribution_kinds_io<C: CeremonyCurve>(
+    zkey: impl Into<Input>,
+) -> Result<Vec<ContributionKind>, CeremonyError> {
+    let file = zkey.into().binfile(ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
     check_protocol(&file)?;
     let mpc = MpcParams::<C>::read(file.unique_section(S_MPC_PARAMS)?)?;
     Ok(mpc.contributions.iter().map(|c| c.kind).collect())
@@ -598,6 +636,7 @@ impl Default for ZkeyVerifyOptions {
 }
 
 /// The initial key `zkey verify` checks a final key against.
+#[cfg(not(target_family = "wasm"))]
 pub enum ZkeyVerifyFrom<'a, 'm, C: CeremonyCurve> {
     /// `zkey verify init`: an initial key on disk.
     Init(&'a Path),
@@ -613,6 +652,7 @@ pub enum ZkeyVerifyFrom<'a, 'm, C: CeremonyCurve> {
 }
 
 /// The paths and the flag; the engine is left out.
+#[cfg(not(target_family = "wasm"))]
 impl<C: CeremonyCurve> std::fmt::Debug for ZkeyVerifyFrom<'_, '_, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -658,6 +698,7 @@ impl<C: CeremonyCurve> std::fmt::Debug for ZkeyVerifyFrom<'_, '_, C> {
 /// header a setup would write. A key that fails one fails in seconds instead of after a
 /// full setup, with the same message. Everything else is reported in the init form's
 /// order once the recompute is done.
+#[cfg(not(target_family = "wasm"))]
 pub fn verify<C: CeremonyCurve>(
     from: ZkeyVerifyFrom<'_, '_, C>,
     ptau: &Path,
@@ -668,34 +709,75 @@ pub fn verify<C: CeremonyCurve>(
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     match from {
         ZkeyVerifyFrom::Init(init_zkey) => {
-            from_init::<C>(init_zkey, ptau, final_zkey, check_msm, check, options)
+            verify_init_io::<C>(init_zkey, ptau, final_zkey, check_msm, check, options)
         }
         ZkeyVerifyFrom::R1cs {
             r1cs,
             setup_msm,
             trust_ptau,
-        } => from_r1cs::<C>(
+        } => verify_r1cs_io::<C>(
             r1cs, ptau, final_zkey, setup_msm, check_msm, check, trust_ptau, options,
         ),
     }
 }
 
+/// [`verify`]'s [`ZkeyVerifyFrom::Init`] form, of files at a path or in memory. With the
+/// final key in memory it spills only into a [`Spill::dir`] that is given.
+pub fn verify_init_io<C: CeremonyCurve>(
+    init_zkey: impl Into<Input>,
+    ptau: impl Into<Input>,
+    final_zkey: impl Into<Input>,
+    check_msm: &C::Msm<'_>,
+    check: Check,
+    options: &ZkeyVerifyOptions,
+) -> Result<ZkeyVerifyReport, CeremonyError> {
+    let (init_zkey, ptau, final_zkey) = (init_zkey.into(), ptau.into(), final_zkey.into());
+    from_init::<C>(&init_zkey, &ptau, &final_zkey, check_msm, check, options)
+}
+
+/// [`verify`]'s [`ZkeyVerifyFrom::R1cs`] form, of files at a path or in memory, as
+/// [`verify_init_io`].
+#[allow(clippy::too_many_arguments)]
+pub fn verify_r1cs_io<C: CeremonyCurve>(
+    r1cs: impl Into<Input>,
+    ptau: impl Into<Input>,
+    final_zkey: impl Into<Input>,
+    setup_msm: &C::Msm<'_>,
+    check_msm: &C::Msm<'_>,
+    check: Check,
+    trust_ptau: bool,
+    options: &ZkeyVerifyOptions,
+) -> Result<ZkeyVerifyReport, CeremonyError> {
+    let (r1cs, ptau, final_zkey) = (r1cs.into(), ptau.into(), final_zkey.into());
+    from_r1cs::<C>(
+        &r1cs,
+        &ptau,
+        &final_zkey,
+        setup_msm,
+        check_msm,
+        check,
+        trust_ptau,
+        options,
+    )
+}
+
 /// [`verify`]'s init form.
 fn from_init<C: CeremonyCurve>(
-    init_zkey: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
+    init_zkey: &Input,
+    ptau: &Input,
+    final_zkey: &Input,
     msm: &C::Msm<'_>,
     check: Check,
     options: &ZkeyVerifyOptions,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
-    let (spill, progress) = (&options.spill, &options.progress);
+    let spill = &options.spill.beside(final_zkey.path());
+    let progress = &options.progress;
     let sg1 = C::SG1;
-    let zkey = crate::zkey::ZkeyFile::<C>::open(final_zkey)?;
+    let zkey = crate::zkey::ZkeyFile::<C>::open_io(final_zkey)?;
     let (file, header, mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
     let beacons_only = check_options(&mpc, options)?;
 
-    let init_file = crate::zkey::ZkeyFile::<C>::open(init_zkey)?;
+    let init_file = crate::zkey::ZkeyFile::<C>::open_io(init_zkey)?;
     let (init, init_header, init_mpc) =
         (init_file.file(), init_file.header.clone(), init_file.mpc()?);
 
@@ -709,11 +791,11 @@ fn from_init<C: CeremonyCurve>(
     let n_public = header.n_public as usize;
     let domain_size = header.domain_size as usize;
     let l_bytes = file.unique_section(S_C)?;
-    if l_points(n_vars, n_public).map(|n| sg1 * n) != Some(l_bytes.len()) {
+    if l_points(n_vars, n_public).and_then(|n| n.checked_mul(sg1)) != Some(l_bytes.len()) {
         return Err(fail("invalid L section size"));
     }
     let h_bytes = file.unique_section(S_H)?;
-    if h_bytes.len() != sg1 * domain_size {
+    if Some(h_bytes.len()) != domain_size.checked_mul(sg1) {
         return Err(fail("invalid H section size"));
     }
 
@@ -767,7 +849,7 @@ fn from_init<C: CeremonyCurve>(
         &mut rng,
         msm,
         h_check_chunk::<C::ScalarField>(spill.policy.limit(), domain_size),
-        &spill.dir_for(final_zkey),
+        spill.dir(),
         progress,
     )?;
 
@@ -848,9 +930,9 @@ fn check_headers<C: CeremonyCurve>(
 /// [`verify`]'s r1cs form.
 #[allow(clippy::too_many_arguments)]
 fn from_r1cs<C: CeremonyCurve>(
-    r1cs: &Path,
-    ptau: &Path,
-    final_zkey: &Path,
+    r1cs: &Input,
+    ptau: &Input,
+    final_zkey: &Input,
     setup_msm: &C::Msm<'_>,
     check_msm: &C::Msm<'_>,
     check: Check,
@@ -858,9 +940,10 @@ fn from_r1cs<C: CeremonyCurve>(
     options: &ZkeyVerifyOptions,
 ) -> Result<ZkeyVerifyReport, CeremonyError> {
     let sg1 = C::SG1;
-    let (spill, progress) = (&options.spill, &options.progress);
+    let spill = &options.spill.beside(final_zkey.path());
+    let progress = &options.progress;
     let setup = Prepared::<C>::open(r1cs, ptau, trust_ptau, CustomGates::Warn, &options.log)?;
-    let zkey = crate::zkey::ZkeyFile::<C>::open(final_zkey)?;
+    let zkey = crate::zkey::ZkeyFile::<C>::open_io(final_zkey)?;
     let (file, header, mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
     let beacons_only = check_options(&mpc, options)?;
     let init_header = setup.header();
@@ -870,7 +953,9 @@ fn from_r1cs<C: CeremonyCurve>(
     let n_vars = header.n_vars as usize;
     let n_public = header.n_public as usize;
     let domain_size = header.domain_size as usize;
-    let l_len = sg1 * l_points(n_vars, n_public).ok_or_else(|| fail("invalid L section size"))?;
+    let l_len = l_points(n_vars, n_public)
+        .and_then(|n| n.checked_mul(sg1))
+        .ok_or_else(|| fail("invalid L section size"))?;
     // Drawn with the final key already open, so no scalar exists before the points it
     // weighs.
     let mut rng = transcript::rng_from_entropy("g16 zkey verify")?;
@@ -886,13 +971,7 @@ fn from_r1cs<C: CeremonyCurve>(
     // lists get what the limit leaves beside them.
     let held = combine.as_ref().map_or(0, |(r, _)| size_of_val(&r[..]));
     let setup_spill = spill.reserve(held as u64);
-    let report = setup.run(
-        &mut sink,
-        setup_msm,
-        &setup_spill,
-        &spill.dir_for(final_zkey),
-        progress,
-    )?;
+    let report = setup.run(&mut sink, setup_msm, &setup_spill, progress)?;
     let Recompute {
         identical,
         l,
@@ -912,7 +991,7 @@ fn from_r1cs<C: CeremonyCurve>(
         return Err(fail("invalid L section size"));
     }
     let h_bytes = file.unique_section(S_H)?;
-    if h_bytes.len() != sg1 * domain_size {
+    if Some(h_bytes.len()) != domain_size.checked_mul(sg1) {
         return Err(fail("invalid H section size"));
     }
     for (id, what) in COMPARED {
@@ -944,7 +1023,7 @@ fn from_r1cs<C: CeremonyCurve>(
         &mut rng,
         check_msm,
         h_check_chunk::<C::ScalarField>(spill.policy.limit(), domain_size),
-        &spill.dir_for(final_zkey),
+        spill.dir(),
         progress,
     )?;
 
@@ -1857,7 +1936,7 @@ impl<C: CeremonyCurve> RatioSums<C> {
 /// way.
 #[allow(clippy::too_many_arguments)]
 fn check_h_section<C: CeremonyCurve>(
-    ptau_path: &Path,
+    ptau: &Input,
     h_body: &[u8],
     domain_size: usize,
     delta_g2: &C::G2Affine,
@@ -1869,7 +1948,7 @@ fn check_h_section<C: CeremonyCurve>(
     progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     let sg1 = C::SG1;
-    let ptau = Ptau::<C>::open(ptau_path)?;
+    let ptau = Ptau::<C>::open_io(ptau)?;
     if ptau.domain() < domain_size {
         return Err(CeremonyError::PtauTooSmall {
             needed: crate::floor_log2(domain_size as u64),
@@ -1913,7 +1992,7 @@ fn check_h_section<C: CeremonyCurve>(
     let double = Domain::<C>::new(domain_size * 2)
         .map_err(|_| CeremonyError::CircuitTooBig(domain.log_size() + 1))?;
     let first = -C::ScalarField::from(2u64);
-    if h_body.len() != sg1 * domain_size {
+    if Some(h_body.len()) != domain_size.checked_mul(sg1) {
         return Err(fail("invalid H section size"));
     }
 

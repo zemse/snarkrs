@@ -33,6 +33,13 @@ rand_chacha.workspace = true
 # every OS including Windows, where there is no /dev/urandom. Declared because this crate
 # calls it.
 getrandom = "0.4.4"
+# std's clock, and `performance.now()` on wasm32-unknown-unknown, where std's panics when read.
+web-time = "1.1"
+
+# `crypto.getRandomValues`: without the feature getrandom does not compile there, and nothing
+# weaker stands in for it. A host without one is an error from the call.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4.4", features = ["wasm_js"] }
 
 # statvfs, for the free space a spill to disk checks before it starts. Already in the tree
 # at this version; declared because this crate calls it.

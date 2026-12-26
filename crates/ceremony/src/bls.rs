@@ -961,7 +961,7 @@ where
     G: Group<Bls12_381>,
     G::Config: BlsAccelGroup,
 {
-    let spill = &options.spill;
+    let spill = &options.spill.beside(out.disk_path());
     let power = src.header().power;
     let top = if from == S_TAU_G1 { power + 1 } else { power };
     if top > Fr::TWO_ADICITY {
@@ -991,7 +991,7 @@ where
     in_ram_blocks(&blocks, out, last as usize, fft, &fits)?;
     for p in last + 1..=top {
         let budget = limit.expect("a block past the gate means a limit");
-        blocks.spill(out, p as usize, fft, budget, &spill.dir_for(out.path()))?;
+        blocks.spill(out, p as usize, fft, budget, spill.dir())?;
     }
     out.end_section()
 }
@@ -1025,9 +1025,9 @@ pub(crate) fn prepare_sections_with(
     fft: &dyn BlsGroupFft,
     options: &PrepareOptions,
 ) -> Result<(), CeremonyError> {
-    let (spill, sink) = (&options.spill, &options.progress);
+    let (spill, sink) = (options.spill.beside(out.disk_path()), &options.progress);
     let [tau1, tau2, alpha, beta] = pairs;
-    if fft.cpu_rate_g1() != 0 && fft.cpu_rate_g2() != 0 {
+    if crate::threads::AVAILABLE && fft.cpu_rate_g1() != 0 && fft.cpu_rate_g2() != 0 {
         let power = src.header().power;
         if power < Fr::TWO_ADICITY && spill.policy.limit().is_none_or(|l| held_bytes(power) <= l) {
             let lanes = (

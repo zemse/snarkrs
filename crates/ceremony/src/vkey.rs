@@ -24,16 +24,18 @@
 //! bfj's layout is `JSON.stringify(v, null, 1)`'s except on an empty container, which a
 //! verification key never holds ([`snarkrs_formats::json_out`]).
 
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
+#[cfg(not(target_family = "wasm"))]
 use snarkrs_field::Bn254;
 use snarkrs_formats::{Blinding, VerifyingKey};
 
-use crate::{CeremonyCurve, CeremonyError};
+use crate::{CeremonyCurve, CeremonyError, Input, Output};
 
 /// The verifying key in `zkey`, through [`crate::solidity::export_points`]'s gates.
 fn verifying_key<C: CeremonyCurve>(
-    zkey: &Path,
+    zkey: &Input,
     blinding: Blinding,
 ) -> Result<VerifyingKey<C>, CeremonyError> {
     let (header, ic) = crate::solidity::export_points::<C>(zkey, blinding)?;
@@ -52,18 +54,29 @@ fn verifying_key<C: CeremonyCurve>(
 /// Refuses a key with `gamma_g2 == delta_g2`, no phase-2 contribution
 /// ([`snarkrs_formats::unblinded_export_error`]): a verifier given it accepts forged
 /// proofs. snarkjs 0.7.6 exports it, 0.8 does not.
+#[cfg(not(target_family = "wasm"))]
 pub fn export_verification_key(zkey: &Path, out: &Path) -> Result<(), CeremonyError> {
     export_verification_key_with(zkey, out, Blinding::Require)
 }
 
 /// [`export_verification_key`], the `gamma_g2 != delta_g2` refusal as `blinding` says.
+#[cfg(not(target_family = "wasm"))]
 pub fn export_verification_key_with(
     zkey: &Path,
     out: &Path,
     blinding: Blinding,
 ) -> Result<(), CeremonyError> {
-    let text = verifying_key::<Bn254>(zkey, blinding)?.to_snarkjs_json();
-    crate::write::staged(out, |stage| Ok(std::fs::write(stage, text)?))
+    export_verification_key_io::<Bn254>(zkey, out, blinding)
+}
+
+/// [`export_verification_key_with`] of files at a path or in memory, the key on `C`.
+pub fn export_verification_key_io<'o, C: CeremonyCurve>(
+    zkey: impl Into<Input>,
+    out: impl Into<Output<'o>>,
+    blinding: Blinding,
+) -> Result<(), CeremonyError> {
+    let text = verifying_key::<C>(&zkey.into(), blinding)?.to_snarkjs_json();
+    Ok(out.into().write_all(text.as_bytes())?)
 }
 
 /// The text [`export_verification_key`] writes, for a key held in memory rather than read

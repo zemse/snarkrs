@@ -36,14 +36,15 @@
 //! that returned a falsy challenge, which never happens, and then reaches a `// TODO
 //! Verify`. There is no parameter for it here.
 
-use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
 use ark_ec::short_weierstrass::Affine;
 use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
 use snarkrs_field::Field;
+use snarkrs_formats::io::{Draft, Reader};
 use snarkrs_msm::KeyScale;
 
 use crate::phase1::{self, Phase1Report, PTAU_NEW_SECTIONS};
@@ -56,7 +57,8 @@ use crate::transcript::{
 };
 use crate::write::BinFileWriter;
 use crate::{
-    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, KeySource, G1, G2,
+    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, Input, KeySource,
+    Output, G1, G2,
 };
 
 /// The `nextChallenge` a `-nopoints` import stores, since without the points there is
@@ -104,18 +106,28 @@ pub struct ExportedChallenge {
 /// Fails when the digest of what was written is not the `nextChallenge` the ptau
 /// declares: the points were changed after the record that hashed them. snarkjs leaves
 /// that file at `out`; here it is discarded and an existing `out` is left as it was.
+#[cfg(not(target_family = "wasm"))]
 pub fn export_challenge<C: CeremonyCurve>(
     ptau: &Path,
     out: &Path,
 ) -> Result<ExportedChallenge, CeremonyError> {
-    crate::write::staged(out, |stage| export_challenge_inner::<C>(ptau, stage))
+    export_challenge_io::<C>(ptau, out)
+}
+
+/// [`export_challenge`] of files at a path or in memory.
+pub fn export_challenge_io<'o, C: CeremonyCurve>(
+    ptau: impl Into<Input>,
+    out: impl Into<Output<'o>>,
+) -> Result<ExportedChallenge, CeremonyError> {
+    let ptau = ptau.into();
+    (out.into()).write_buffered(|w| export_challenge_inner::<C>(&ptau, w))
 }
 
 fn export_challenge_inner<C: CeremonyCurve>(
-    ptau: &Path,
-    out: &Path,
+    ptau: &Input,
+    w: &mut BufWriter<Draft>,
 ) -> Result<ExportedChallenge, CeremonyError> {
-    let file = Ptau::<C>::open(ptau)?;
+    let file = Ptau::<C>::open_io(ptau)?;
     let n = file.domain();
     let contributions = file.contributions()?;
     let (last_response_hash, declared) = match contributions.last() {
@@ -129,16 +141,15 @@ fn export_challenge_inner<C: CeremonyCurve>(
         ),
     };
 
-    let mut w = BufWriter::new(File::create(out)?);
+    w.get_mut().reserve(file.accumulator_bytes())?;
     let mut h = Blake2b512::new();
     w.write_all(&last_response_hash)?;
     h.update(last_response_hash);
-    export_section::<C, G1>(&file, ptau::S_TAU_G1, n * 2 - 1, &mut w, &mut h)?;
-    export_section::<C, G2>(&file, ptau::S_TAU_G2, n, &mut w, &mut h)?;
-    export_section::<C, G1>(&file, ptau::S_ALPHA_TAU_G1, n, &mut w, &mut h)?;
-    export_section::<C, G1>(&file, ptau::S_BETA_TAU_G1, n, &mut w, &mut h)?;
-    export_section::<C, G2>(&file, ptau::S_BETA_G2, 1, &mut w, &mut h)?;
-    w.flush()?;
+    export_section::<C, G1>(&file, ptau::S_TAU_G1, n * 2 - 1, w, &mut h)?;
+    export_section::<C, G2>(&file, ptau::S_TAU_G2, n, w, &mut h)?;
+    export_section::<C, G1>(&file, ptau::S_ALPHA_TAU_G1, n, w, &mut h)?;
+    export_section::<C, G1>(&file, ptau::S_BETA_TAU_G1, n, w, &mut h)?;
+    export_section::<C, G2>(&file, ptau::S_BETA_G2, 1, w, &mut h)?;
     let challenge_hash: Digest = h.finalize().into();
 
     if challenge_hash != declared {
@@ -222,6 +233,7 @@ pub(crate) fn response_bytes<C: CeremonyCurve>(power: u32) -> u64 {
 /// A [`KeySource::Beacon`] is refused: the format records no kind, and snarkjs has no
 /// beacon form of the command. [`KeySource::Rng`] is the hook a run is held against
 /// snarkjs' bytes with.
+#[cfg(not(target_family = "wasm"))]
 pub fn challenge_contribute<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,
@@ -232,6 +244,7 @@ pub fn challenge_contribute<C: CeremonyCurve>(
 }
 
 /// [`challenge_contribute`] under `options`.
+#[cfg(not(target_family = "wasm"))]
 pub fn challenge_contribute_with<C: CeremonyCurve>(
     challenge: &Path,
     response: &Path,
@@ -239,21 +252,33 @@ pub fn challenge_contribute_with<C: CeremonyCurve>(
     scale: &dyn KeyScale<C>,
     options: &ContributeOptions,
 ) -> Result<ChallengeResponse, CeremonyError> {
+    challenge_contribute_io::<C>(challenge, response, source, scale, options)
+}
+
+/// [`challenge_contribute_with`] of files at a path or in memory.
+pub fn challenge_contribute_io<'o, C: CeremonyCurve>(
+    challenge: impl Into<Input>,
+    response: impl Into<Output<'o>>,
+    source: KeySource<'_>,
+    scale: &dyn KeyScale<C>,
+    options: &ContributeOptions,
+) -> Result<ChallengeResponse, CeremonyError> {
     let rng = source.secret_rng("powersoftau challenge contribute")?;
-    crate::write::staged(response, |stage| {
-        challenge_contribute_inner::<C>(challenge, stage, rng, scale, &options.progress)
+    let challenge = challenge.into();
+    (response.into()).write_buffered(|w| {
+        challenge_contribute_inner::<C>(&challenge, w, rng, scale, &options.progress)
     })
 }
 
 fn challenge_contribute_inner<C: CeremonyCurve>(
-    challenge: &Path,
-    response: &Path,
+    challenge: &Input,
+    w: &mut BufWriter<Draft>,
     mut rng: CeremonyRng,
     scale: &dyn KeyScale<C>,
     progress: &ProgressSink,
 ) -> Result<ChallengeResponse, CeremonyError> {
-    let mut input = File::open(challenge)?;
-    let size = input.metadata()?.len();
+    let mut input = challenge.reader()?;
+    let size = input.total_len()?;
     let power = challenge_power::<C>(size)
         .ok_or_else(|| CeremonyError::BadParams("invalid challenge file size".into()))?;
     phase1::check_power(power)?;
@@ -277,7 +302,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
     let mut claimed_previous_response = [0u8; HASH_BYTES];
     input.read_exact(&mut claimed_previous_response)?;
 
-    let mut w = BufWriter::new(File::create(response)?);
+    w.get_mut().reserve(response_bytes::<C>(power))?;
     let mut rh = Blake2b512::new();
     w.write_all(&challenge_hash)?;
     rh.update(challenge_hash);
@@ -292,7 +317,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
         );
         let work = point_work(4 * n - 1, false) + point_work(n + 1, true);
         progress.phase(phase1::SCALING, Some(work));
-        let io = (&mut input, &mut w, &mut rh);
+        let io = (&mut input, &mut *w, &mut rh);
         let one = &C::ScalarField::ONE;
         apply_key_section::<C, G1>(
             io.0,
@@ -324,7 +349,6 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
     let pubkey = transcript::write_ptau_pubkey::<C>(&key.pubkeys(), false);
     w.write_all(&pubkey)?;
     rh.update(pubkey);
-    w.flush()?;
     Ok(ChallengeResponse {
         power,
         claimed_previous_response,
@@ -339,7 +363,7 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
 /// copy of each sits in its frame, as in the compiler's spills.
 #[allow(clippy::too_many_arguments)]
 fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
-    input: &mut File,
+    input: &mut Reader<'_>,
     w: &mut impl Write,
     h: &mut Blake2b512,
     n_points: usize,
@@ -392,6 +416,7 @@ const fn import_chunk(sg: usize, scg: usize, import_points: bool) -> usize {
 /// Import the response at `response` onto `ptau_in`, on `C`, writing `ptau_out` with a new
 /// contribution record. Backs `snarkjs powersoftau import response`; `import_points =
 /// false` is its `-nopoints`.
+#[cfg(not(target_family = "wasm"))]
 pub fn import_response<C: CeremonyCurve>(
     ptau_in: &Path,
     response: &Path,
@@ -404,6 +429,7 @@ pub fn import_response<C: CeremonyCurve>(
 }
 
 /// [`import_response`] under `options`.
+#[cfg(not(target_family = "wasm"))]
 pub fn import_response_with<C: CeremonyCurve>(
     ptau_in: &Path,
     response: &Path,
@@ -412,21 +438,33 @@ pub fn import_response_with<C: CeremonyCurve>(
     import_points: bool,
     options: &ContributeOptions,
 ) -> Result<Phase1Report, CeremonyError> {
-    let progress = &options.progress;
-    crate::write::staged(ptau_out, |stage| {
-        import_response_inner::<C>(ptau_in, response, stage, name, import_points, progress)
+    import_response_io::<C>(ptau_in, response, ptau_out, name, import_points, options)
+}
+
+/// [`import_response_with`] of files at a path or in memory.
+pub fn import_response_io<'o, C: CeremonyCurve>(
+    ptau_in: impl Into<Input>,
+    response: impl Into<Input>,
+    ptau_out: impl Into<Output<'o>>,
+    name: Option<&str>,
+    import_points: bool,
+    options: &ContributeOptions,
+) -> Result<Phase1Report, CeremonyError> {
+    let (old, response, progress) = (ptau_in.into(), response.into(), &options.progress);
+    (ptau_out.into()).write(|draft| {
+        import_response_inner::<C>(&old, &response, draft, name, import_points, progress)
     })
 }
 
 fn import_response_inner<C: CeremonyCurve>(
-    ptau_in: &Path,
-    response: &Path,
-    ptau_out: &Path,
+    ptau_in: &Input,
+    response: &Input,
+    ptau_out: Draft,
     name: Option<&str>,
     import_points: bool,
     progress: &ProgressSink,
-) -> Result<Phase1Report, CeremonyError> {
-    let old = Ptau::<C>::open(ptau_in)?;
+) -> Result<(Phase1Report, Draft), CeremonyError> {
+    let old = Ptau::<C>::open_io(ptau_in)?;
     let power = old.power();
     phase1::check_power(power)?;
     let n = 1usize << power;
@@ -437,8 +475,8 @@ fn import_response_inner<C: CeremonyCurve>(
     };
     params.encode()?;
 
-    let mut resp = File::open(response)?;
-    if resp.metadata()?.len() != response_bytes::<C>(power) {
+    let mut resp = response.reader()?;
+    if resp.total_len()? != response_bytes::<C>(power) {
         return Err(CeremonyError::BadParams(
             "size of the contribution is invalid".into(),
         ));
@@ -463,7 +501,7 @@ fn import_response_inner<C: CeremonyCurve>(
         ));
     }
 
-    let mut w = BinFileWriter::create(
+    let mut w = BinFileWriter::on(
         ptau_out,
         ptau::PTAU_MAGIC,
         ptau::PTAU_MAX_VERSION,
@@ -473,6 +511,9 @@ fn import_response_inner<C: CeremonyCurve>(
             PTAU_NOPOINTS_SECTIONS
         },
     )?;
+    if import_points {
+        w.reserve(phase1::point_bytes::<C>(power) + phase1::RECORD_ROOM)?;
+    }
     phase1::write_header::<C>(&mut w, power, power)?;
 
     let mut hasher = Transcript::new();
@@ -503,7 +544,7 @@ fn import_response_inner<C: CeremonyCurve>(
         let mut next = Transcript::new();
         next.update(&response_hash);
         let mut at = ptau::PREAMBLE_BYTES + ptau::SECTION_FRAMING + PtauHeader::bytes::<C>() as u64;
-        let mut back = File::open(ptau_out)?;
+        let mut back = w.reader()?;
         progress.phase(
             phase1::NEXT_CHALLENGE,
             Some(phase1::point_bytes::<C>(power)),
@@ -540,14 +581,15 @@ fn import_response_inner<C: CeremonyCurve>(
     w.write_bytes(&prior_records)?;
     w.write_bytes(&record.encode())?;
     w.end_section()?;
-    w.finish()?;
+    let draft = w.into_draft()?;
 
-    Ok(Phase1Report {
+    let report = Phase1Report {
         index: n_prior as usize + 1,
         kind: ContributionKind::Contribute,
         response_hash,
         next_challenge,
-    })
+    };
+    Ok((report, draft))
 }
 
 /// Section 7's record count, its records as stored, and the offset of the last record
@@ -612,15 +654,15 @@ fn read_uncompressed_pubkey<C: CeremonyCurve>(
 }
 
 /// The response being read and the ptau being written, for [`ImportIo::section`].
-struct ImportIo<'a> {
-    resp: &'a mut File,
+struct ImportIo<'a, 'r> {
+    resp: &'a mut Reader<'r>,
     w: &'a mut BinFileWriter,
     hasher: &'a mut Transcript,
     import_points: bool,
     progress: &'a ProgressSink,
 }
 
-impl ImportIo<'_> {
+impl ImportIo<'_, '_> {
     /// `processSection` (`powersoftau_import.js:131-203`): hash the compressed points in
     /// import's chunking, write them LEM when importing points, and return element `keep`
     /// for the record.
