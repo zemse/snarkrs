@@ -21,10 +21,9 @@
 pub mod binfile;
 pub mod calldata;
 pub mod decimal;
-#[cfg(not(target_family = "wasm"))]
 pub mod export_json;
-#[cfg(not(target_family = "wasm"))]
 pub mod file_info;
+pub mod io;
 pub mod json;
 pub mod json_out;
 pub mod memory;
@@ -35,6 +34,7 @@ pub mod wtns;
 pub mod zkey;
 
 pub use decimal::Strictness;
+pub use io::{Input, Output};
 
 use binfile::FirstError;
 use binfile::*;

@@ -15,7 +15,7 @@ use snarkrs_field::CurveId;
 #[cfg(not(target_family = "wasm"))]
 use crate::binfile::BinFile;
 use crate::binfile::{section_of, Cursor, Scan};
-use crate::{zkey, FormatError};
+use crate::{zkey, FormatError, Input};
 
 /// A zkey's curve, from `n8q, q` at the head of section 2.
 #[cfg(not(target_family = "wasm"))]
@@ -28,6 +28,15 @@ pub fn zkey_curve(path: &Path) -> Result<CurveId, FormatError> {
 pub fn zkey_curve_bytes(bytes: &[u8]) -> Result<CurveId, FormatError> {
     let header = section_of(bytes, zkey::MAGIC, zkey::MAX_VERSION, Scan::Strict, 2)?;
     modulus(header, 2, CurveId::from_q_le)
+}
+
+/// [`zkey_curve`] of a file at a path or in memory.
+pub fn zkey_curve_io(file: &Input) -> Result<CurveId, FormatError> {
+    match file {
+        #[cfg(not(target_family = "wasm"))]
+        Input::Path(path) => zkey_curve(path),
+        Input::Bytes(bytes) => zkey_curve_bytes(bytes),
+    }
 }
 
 /// A ptau's curve, from `n8, q` at the head of section 1. A truncated file still has its
@@ -44,6 +53,15 @@ pub fn ptau_curve_bytes(bytes: &[u8]) -> Result<CurveId, FormatError> {
     modulus(header, 1, CurveId::from_q_le)
 }
 
+/// [`ptau_curve`] of a file at a path or in memory.
+pub fn ptau_curve_io(file: &Input) -> Result<CurveId, FormatError> {
+    match file {
+        #[cfg(not(target_family = "wasm"))]
+        Input::Path(path) => ptau_curve(path),
+        Input::Bytes(bytes) => ptau_curve_bytes(bytes),
+    }
+}
+
 /// An r1cs's curve, from `n8, prime` at the head of section 1.
 #[cfg(not(target_family = "wasm"))]
 pub fn r1cs_curve(path: &Path) -> Result<CurveId, FormatError> {
@@ -55,6 +73,15 @@ pub fn r1cs_curve(path: &Path) -> Result<CurveId, FormatError> {
 pub fn r1cs_curve_bytes(bytes: &[u8]) -> Result<CurveId, FormatError> {
     let header = section_of(bytes, b"r1cs", 1, Scan::Strict, 1)?;
     modulus(header, 1, CurveId::from_r_le)
+}
+
+/// [`r1cs_curve`] of a file at a path or in memory.
+pub fn r1cs_curve_io(file: &Input) -> Result<CurveId, FormatError> {
+    match file {
+        #[cfg(not(target_family = "wasm"))]
+        Input::Path(path) => r1cs_curve(path),
+        Input::Bytes(bytes) => r1cs_curve_bytes(bytes),
+    }
 }
 
 /// The curve a `verification_key.json` or `proof.json` names, folded as

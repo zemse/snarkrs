@@ -36,6 +36,7 @@
 //! rather than "Invalid File format", and why its sizes come out as multiples of 2^32.
 
 use std::io::{self, Write};
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
 use crate::json_out::js_number;
@@ -49,17 +50,39 @@ const KNOWN_TYPES: [&str; 4] = ["zkey", "r1cs", "ptau", "wtns"];
 /// `snarkjs file info <file>`: write what it prints to `stdout` and `stderr`. Never fails on
 /// the file itself, only on a sink that cannot be written, because snarkjs catches and
 /// prints every error and exits 0.
+#[cfg(not(target_family = "wasm"))]
 pub fn file_info<O: Write, E: Write>(
     filename: &str,
     stdout: &mut O,
     stderr: &mut E,
+) -> io::Result<()> {
+    info(filename, stdout, stderr, || {
+        std::fs::read(Path::new(filename)).map(std::borrow::Cow::Owned)
+    })
+}
+
+/// [`file_info`] of a file in memory, called `filename`, whose extension names its type.
+pub fn file_info_bytes<O: Write, E: Write>(
+    filename: &str,
+    bytes: &[u8],
+    stdout: &mut O,
+    stderr: &mut E,
+) -> io::Result<()> {
+    info(filename, stdout, stderr, || Ok(bytes.into()))
+}
+
+fn info<'a, O: Write, E: Write>(
+    filename: &str,
+    stdout: &mut O,
+    stderr: &mut E,
+    read: impl FnOnce() -> io::Result<std::borrow::Cow<'a, [u8]>>,
 ) -> io::Result<()> {
     // `filename.split(".").pop()`: the whole name when there is no dot.
     let extension = filename.rsplit('.').next().unwrap_or(filename);
     if !KNOWN_TYPES.contains(&extension) {
         return writeln!(stderr, "Extension {extension} is not allowed.");
     }
-    let bytes = match std::fs::read(Path::new(filename)) {
+    let bytes = match read() {
         Ok(b) => b,
         Err(e) => return writeln!(stderr, "{}", node_open_error(&e, filename)),
     };

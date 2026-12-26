@@ -25,6 +25,8 @@
 //!   reads them straight into `publicSignals` with `Scalar.fromRprLE` and hands the same
 //!   bytes to a multiexp that consumes normal-form scalars. Decoded with [`fr_normal`].
 
+use std::sync::Arc;
+
 use ark_ff::BigInt;
 use rayon::prelude::*;
 use snarkrs_field::*;
@@ -55,6 +57,8 @@ pub enum Backing {
     #[cfg(not(target_family = "wasm"))]
     Mapped(memmap2::Mmap),
     Owned(Vec<u8>),
+    /// Bytes the caller may still hold, for a file read by more than one step.
+    Shared(Arc<Vec<u8>>),
 }
 
 impl core::ops::Deref for Backing {
@@ -65,6 +69,24 @@ impl core::ops::Deref for Backing {
             #[cfg(not(target_family = "wasm"))]
             Backing::Mapped(m) => m,
             Backing::Owned(v) => v,
+            Backing::Shared(v) => v,
+        }
+    }
+}
+
+impl Backing {
+    /// Zero the bytes, where this is the one copy of them: a mapped file is the file on disk,
+    /// and shared bytes are the last holder's to scrub.
+    fn scrub(&mut self) {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Backing::Mapped(_) => {}
+            Backing::Owned(v) => zeroize::Zeroize::zeroize(v),
+            Backing::Shared(v) => {
+                if let Some(v) = Arc::get_mut(v) {
+                    zeroize::Zeroize::zeroize(v);
+                }
+            }
         }
     }
 }
@@ -121,13 +143,10 @@ pub struct BinFile {
 
 impl BinFile {
     /// Zero an owned backing. For a file whose bytes are secret, the `.wtns`, once they have
-    /// been decoded. A mapped file is the file on disk, so there is no second copy to scrub.
-    // On wasm32 `Owned` is the only variant, so the pattern cannot fail there.
-    #[allow(irrefutable_let_patterns)]
+    /// been decoded. A mapped file is the file on disk, so there is no second copy to scrub,
+    /// and bytes the caller still holds are the caller's.
     pub fn scrub(&mut self) {
-        if let Backing::Owned(v) = &mut self.data {
-            zeroize::Zeroize::zeroize(v);
-        }
+        self.data.scrub();
     }
 }
 
@@ -183,6 +202,16 @@ impl BinFile {
         Self::index(Backing::Owned(bytes), magic, max_version, scan)
     }
 
+    /// [`BinFile::from_bytes_with`] of bytes the caller keeps a handle on, copying none.
+    pub fn from_shared_with(
+        bytes: Arc<Vec<u8>>,
+        magic: &[u8; 4],
+        max_version: u32,
+        scan: Scan,
+    ) -> Result<Self, FormatError> {
+        Self::index(Backing::Shared(bytes), magic, max_version, scan)
+    }
+
     /// Header check plus the one scan of the section chain, shared by both constructors so
     /// the mmap path and the byte path cannot drift apart on a bounds check. Every one of
     /// them is load-bearing: the header is attacker-controlled, and the offsets recorded
@@ -206,10 +235,7 @@ impl BinFile {
             Err(e) => {
                 // The buffer is not handed back, and a `.wtns` that fails here is still the
                 // witness.
-                #[allow(irrefutable_let_patterns)]
-                if let Backing::Owned(v) = &mut data {
-                    zeroize::Zeroize::zeroize(v);
-                }
+                data.scrub();
                 Err(e)
             }
         }
@@ -263,13 +289,17 @@ impl BinFile {
                 });
             }
             let id = u32_at(data, pos);
-            let len = u64_at(data, pos + 4) as usize;
+            // A `u64` until it is known to fit the file: cut to wasm32's `usize`, a length of
+            // 2^32 and a little would read as the little.
+            let len = u64_at(data, pos + 4);
             pos += 12;
-            let end = pos.checked_add(len).ok_or_else(|| FormatError::Malformed {
-                section: id,
-                reason: "section length overflows".into(),
-            })?;
-            if end > data.len() {
+            let end = (pos as u64)
+                .checked_add(len)
+                .ok_or_else(|| FormatError::Malformed {
+                    section: id,
+                    reason: "section length overflows".into(),
+                })?;
+            if end > data.len() as u64 {
                 if scan == Scan::Lenient {
                     let present = data.len() - pos;
                     sections.push(Section {
@@ -279,7 +309,7 @@ impl BinFile {
                     });
                     truncation = Some(Truncation {
                         section: Some(id),
-                        declared: len as u64,
+                        declared: len,
                         present: present as u64,
                     });
                     break;
@@ -292,9 +322,9 @@ impl BinFile {
             sections.push(Section {
                 id,
                 start: pos,
-                len,
+                len: len as usize,
             });
-            pos = end;
+            pos = end as usize;
         }
 
         Ok((sections, n_sections, truncation))

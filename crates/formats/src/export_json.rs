@@ -40,6 +40,7 @@
 //! file is for.
 
 use std::io::{BufWriter, Write};
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
 use num_bigint::BigUint;
@@ -47,7 +48,7 @@ use snarkrs_field::*;
 
 use crate::binfile::{self, BinFile, Cursor};
 use crate::json_out::JsonWriter;
-use crate::{Blinding, FormatError};
+use crate::{Blinding, FormatError, Input};
 
 /// `readZKey` opens with `maxVersion = 1` (`zkey_utils.js:342`).
 const ZKEY_EXPORT_MAX_VERSION: u32 = 1;
@@ -56,8 +57,14 @@ const ZKEY_VKEY_MAX_VERSION: u32 = 2;
 
 /// `snarkjs zkey export json <zkey> <json>`: write the groth16 key as `zkey_export_json.js`
 /// does. Streams; nothing is held beyond the mapped file and one point.
+#[cfg(not(target_family = "wasm"))]
 pub fn zkey_export_json<W: Write>(zkey: &Path, out: W) -> Result<(), FormatError> {
-    let file = BinFile::open(zkey, b"zkey", ZKEY_EXPORT_MAX_VERSION)?;
+    zkey_export_json_io(zkey, out)
+}
+
+/// [`zkey_export_json`] of a key at a path or in memory.
+pub fn zkey_export_json_io<W: Write>(zkey: impl Into<Input>, out: W) -> Result<(), FormatError> {
+    let file = zkey.into().binfile(b"zkey", ZKEY_EXPORT_MAX_VERSION)?;
     let mut w = JsonWriter::new(BufWriter::new(out));
     write_zkey(&file, &mut w)?;
     w.finish()?;
@@ -200,6 +207,7 @@ fn write_zkey_on<C: Curve, W: Write>(
 /// written ([`crate::unblinded_export_error`]): a verifier given that key accepts forged
 /// proofs. snarkjs 0.7.6 exports it, 0.8 does not. [`zkey_export_verificationkey_with`] does too, under
 /// [`Blinding::AllowForBenchmarks`].
+#[cfg(not(target_family = "wasm"))]
 pub fn zkey_export_verificationkey<W: Write>(zkey: &Path, out: W) -> Result<(), FormatError> {
     zkey_export_verificationkey_with(zkey, out, Blinding::Require)
 }
@@ -207,12 +215,22 @@ pub fn zkey_export_verificationkey<W: Write>(zkey: &Path, out: W) -> Result<(), 
 /// [`zkey_export_verificationkey`], the `gamma_2 != delta_2` refusal as `blinding` says.
 /// [`Blinding::AllowForBenchmarks`] is for a development key: anyone can forge a proof the
 /// exported key accepts.
+#[cfg(not(target_family = "wasm"))]
 pub fn zkey_export_verificationkey_with<W: Write>(
     zkey: &Path,
     out: W,
     blinding: Blinding,
 ) -> Result<(), FormatError> {
-    let file = BinFile::open(zkey, crate::zkey::MAGIC, ZKEY_VKEY_MAX_VERSION)?;
+    zkey_export_verificationkey_io(zkey, out, blinding)
+}
+
+/// [`zkey_export_verificationkey_with`] of a key at a path or in memory.
+pub fn zkey_export_verificationkey_io<W: Write>(
+    zkey: impl Into<Input>,
+    out: W,
+    blinding: Blinding,
+) -> Result<(), FormatError> {
+    let file = (zkey.into()).binfile(crate::zkey::MAGIC, ZKEY_VKEY_MAX_VERSION)?;
     crate::zkey::check_protocol(&file)?;
     let mut s2 = Cursor::new(file.unique_section(2)?, 2);
     let n8q = s2.u32()? as usize;
@@ -368,8 +386,15 @@ fn g2_point<C: Curve, W: Write>(w: &mut JsonWriter<W>, p: &C::G2Affine) -> std::
 }
 
 /// `snarkjs wtns export json <wtns> <json>`: every witness value as a decimal string.
+#[cfg(not(target_family = "wasm"))]
 pub fn wtns_export_json<W: Write>(wtns: &Path, out: W) -> Result<(), FormatError> {
-    let mut file = BinFile::open(wtns, crate::wtns::MAGIC, crate::wtns::VERSION)?;
+    wtns_export_json_io(wtns, out)
+}
+
+/// [`wtns_export_json`] of a witness at a path or in memory. Bytes nobody else holds are
+/// zeroed when it returns.
+pub fn wtns_export_json_io<W: Write>(wtns: impl Into<Input>, out: W) -> Result<(), FormatError> {
+    let mut file = (wtns.into()).binfile(crate::wtns::MAGIC, crate::wtns::VERSION)?;
     let mut w = JsonWriter::new(BufWriter::new(out));
     let written = write_wtns(&file, &mut w);
     // The witness is secret; see `Witness::parse`. A mapped file has no copy to scrub, so
