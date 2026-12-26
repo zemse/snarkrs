@@ -13,6 +13,7 @@
 
 use crate::{GnarkError, Reader, DUMP_MARKER, FR_BYTES};
 use rayon::prelude::*;
+use snarkrs_field::wipe::Wiped;
 use snarkrs_field::*;
 use snarkrs_formats::binfile::{bigint, decode_records};
 use std::borrow::Cow;
@@ -139,6 +140,31 @@ impl<'a, C: Curve> GnarkWitness<'a, C> {
     pub fn public(&self, n_public: usize) -> Option<&[C::ScalarField]> {
         self.w.get(1..n_public.checked_add(1)?)
     }
+}
+
+/// The inputs in a file gnark's `witness.WriteTo` or `MarshalBinary` wrote, public then
+/// secret: a `u32` BE count of each, then the vector as a `u32` BE length and 32-byte
+/// big-endian canonical scalars, each refused at or above the modulus. The constant wire is
+/// not in it. A public witness has no secret ones.
+pub fn read_inputs<C: Curve>(data: &[u8]) -> Result<[Wiped<C::ScalarField>; 2], GnarkError> {
+    let mut r = Reader::new(data, "witness");
+    let (n_public, n_secret, len) = (r.u32_be()?, r.u32_be()?, r.u32_be()?);
+    if u64::from(n_public) + u64::from(n_secret) != u64::from(len) {
+        return Err(r.bad(format!(
+            "{n_public} public and {n_secret} secret values in a vector of {len}"
+        )));
+    }
+    let mut inputs = [n_public, n_secret].map(|n| Wiped::with_capacity(n.min(1 << 20) as usize));
+    for (values, (n, what)) in (inputs.iter_mut()).zip([(n_public, "public"), (n_secret, "secret")])
+    {
+        for (i, b) in r.records(n.into(), FR_BYTES)?.chunks(FR_BYTES).enumerate() {
+            let x = crate::fr_be::<C>(b)
+                .ok_or_else(|| r.bad(format!("{what} {i} is not below the scalar modulus")))?;
+            values.push(x);
+        }
+    }
+    r.finish()?;
+    Ok(inputs)
 }
 
 /// Only what this witness owns is scrubbed. A borrowed buffer is the caller's.

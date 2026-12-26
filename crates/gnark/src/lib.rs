@@ -35,6 +35,7 @@
 //! length says, which is the CVE-2024-50354 class the zkey loader guards against too.
 
 pub mod pk;
+pub mod probe;
 pub mod proof;
 pub mod vk;
 pub mod witness;
@@ -549,6 +550,24 @@ pub fn prove<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoR
     timings: &mut snarkrs_groth16::StageTimings,
 ) -> Result<snarkrs_groth16::Proof<C>, snarkrs_groth16::ProveError> {
     snarkrs_groth16::prove::prove_from_rows(
+        circuit,
+        witness.w(),
+        witness.aw(),
+        witness.bw(),
+        rng,
+        timings,
+    )
+}
+
+/// [`prove`] without the check of the proof. A key that is not trusted should never reach it:
+/// see `snarkrs_groth16::prove::prove` for what the check is guarding.
+pub fn prove_unchecked<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::rand::CryptoRng>(
+    circuit: &dyn snarkrs_groth16::PreparedCircuit<C>,
+    witness: &GnarkWitness<'_, C>,
+    rng: &mut R,
+    timings: &mut snarkrs_groth16::StageTimings,
+) -> Result<snarkrs_groth16::Proof<C>, snarkrs_groth16::ProveError> {
+    snarkrs_groth16::prove::prove_from_rows_unchecked(
         circuit,
         witness.w(),
         witness.aw(),

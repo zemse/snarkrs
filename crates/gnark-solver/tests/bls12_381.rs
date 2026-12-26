@@ -4,7 +4,7 @@
 //! other field's file.
 
 use snarkrs_field::bls12_381::Fr;
-use snarkrs_gnark_solver::{GnarkR1cs, ReadError, SolveError, Solver, SolverField};
+use snarkrs_gnark_solver::{r1cs_curve, GnarkR1cs, ReadError, SolveError, Solver, SolverField};
 use std::path::PathBuf;
 
 fn toy(curve: &str, name: &str) -> PathBuf {
@@ -65,4 +65,20 @@ fn each_field_refuses_the_others_file() {
         .err()
         .unwrap();
     assert!(e.to_string().contains("BLS12-381"), "{e}");
+}
+
+#[test]
+fn a_file_names_its_curve() {
+    use snarkrs_field::CurveId;
+    for (dir, curve) in [
+        ("toy", CurveId::Bn254),
+        ("toy-bls12-381", CurveId::Bls12_381),
+    ] {
+        let mut bytes = std::fs::read(toy(dir, "circuit.r1cs")).unwrap();
+        assert_eq!(r1cs_curve(&bytes).unwrap(), curve);
+        assert!(r1cs_curve(&bytes[..100]).is_err());
+        bytes[16] = 13;
+        let e = r1cs_curve(&bytes).err().unwrap();
+        assert!(matches!(e, ReadError::UnsupportedVersion(_)), "{e}");
+    }
 }

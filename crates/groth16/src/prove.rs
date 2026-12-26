@@ -89,13 +89,28 @@ pub fn prove_from_rows<C: Groth16Curve, R: ark_std::rand::RngCore + ark_std::ran
     rng: &mut R,
     timings: &mut StageTimings,
 ) -> Result<Proof<C>, ProveError> {
+    let proof = prove_from_rows_unchecked(circuit, witness, a_rows, b_rows, rng, timings)?;
+    self_verify(circuit, witness, proof, timings, Blinding::Require)
+}
+
+/// [`prove_from_rows`] without the check of the result, for the callers [`prove_unchecked`]
+/// is for.
+pub fn prove_from_rows_unchecked<
+    C: Groth16Curve,
+    R: ark_std::rand::RngCore + ark_std::rand::CryptoRng,
+>(
+    circuit: &dyn PreparedCircuit<C>,
+    witness: &[C::ScalarField],
+    a_rows: &[C::ScalarField],
+    b_rows: &[C::ScalarField],
+    rng: &mut R,
+    timings: &mut StageTimings,
+) -> Result<Proof<C>, ProveError> {
     let mut b = Blinders::default();
     sample_blinders(rng, &mut b)?;
-    let proof = blinded_with(circuit, witness, &b, timings, |t| {
+    blinded_with(circuit, witness, &b, timings, |t| {
         circuit.h_and_msms_from_rows(witness, a_rows, b_rows, t)
-    });
-    let proof = proof?;
-    self_verify(circuit, witness, proof, timings, Blinding::Require)
+    })
 }
 
 /// [`prove`] without the check of the result. For a benchmark that verifies outside its

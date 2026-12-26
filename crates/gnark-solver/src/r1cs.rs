@@ -19,7 +19,7 @@ use crate::intcomp;
 use crate::ReadError;
 use crate::SolverField;
 use rayon::prelude::*;
-use snarkrs_field::{BigInteger, PrimeField};
+use snarkrs_field::{BigInteger, CurveId, PrimeField};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -113,7 +113,12 @@ impl<F: SolverField> GnarkR1cs<F> {
     /// this check, so it must be bytes no other process can change or truncate.
     #[cfg(not(target_family = "wasm"))]
     pub fn read(path: &std::path::Path) -> Result<Self, ReadError> {
-        let mut bytes = std::fs::read(path).map_err(|e| ReadError::io(path, e))?;
+        Self::from_vec(std::fs::read(path).map_err(|e| ReadError::io(path, e))?)
+    }
+
+    /// [`GnarkR1cs::from_bytes`] of a file the caller has no more use for, whose buffer keeps
+    /// the calldata.
+    pub fn from_vec(mut bytes: Vec<u8>) -> Result<Self, ReadError> {
         let (parsed, range) = parse(&bytes)?;
         bytes.truncate(range.end);
         bytes.drain(..range.start);
@@ -261,17 +266,55 @@ impl<F> Parsed<F> {
     }
 }
 
-/// Parse and check a file: it, and where in `bytes` its calldata uvarints are.
-fn parse<F: SolverField>(bytes: &[u8]) -> Result<(Parsed<F>, std::ops::Range<usize>), ReadError> {
+/// The curve whose scalar field a file `cs.WriteTo` wrote is over, by the name its body gives
+/// the field. The rest is [`GnarkR1cs`]'s to check.
+pub fn r1cs_curve(bytes: &[u8]) -> Result<CurveId, ReadError> {
     let mut c = Bytes::new(bytes, "file header");
-    let total = c.u64()?;
-    let version = (c.u64()?, c.u64()?, c.u64()?);
+    let (_, version) = (c.u64()?, (c.u64()?, c.u64()?, c.u64()?));
+    check_version(version)?;
+    let mut s = Bytes::new(c.rest(), "system header");
+    let lens = [s.u64()?, s.u64()?, s.u64()?, s.u64()?];
+    for n in &lens[..3] {
+        s.take(*n)?;
+    }
+    let field = scalar_field(s.take(lens[3])?).map_err(|e| ReadError::malformed("body", e))?;
+    if field == <snarkrs_field::Fr as SolverField>::R_HEX {
+        Ok(CurveId::Bn254)
+    } else if field == <snarkrs_field::bls12_381::Fr as SolverField>::R_HEX {
+        Ok(CurveId::Bls12_381)
+    } else {
+        let reason = format!("scalar field {field} is neither BN254's nor BLS12-381's");
+        Err(ReadError::malformed("body", reason))
+    }
+}
+
+fn scalar_field(body: &[u8]) -> Result<&str, String> {
+    let mut r = cbor::Reader::new(body);
+    for _ in 0..r.map_or_null("body")?.ok_or("body is null")? {
+        match r.text("body key")? {
+            "ScalarField" => return r.text("ScalarField"),
+            _ => r.skip()?,
+        }
+    }
+    Err("no ScalarField".into())
+}
+
+fn check_version(version: (u64, u64, u64)) -> Result<(), ReadError> {
     if version.0 != 0 || version.1 != 14 {
         return Err(ReadError::UnsupportedVersion(format!(
             "{}.{}.{}",
             version.0, version.1, version.2
         )));
     }
+    Ok(())
+}
+
+/// Parse and check a file: it, and where in `bytes` its calldata uvarints are.
+fn parse<F: SolverField>(bytes: &[u8]) -> Result<(Parsed<F>, std::ops::Range<usize>), ReadError> {
+    let mut c = Bytes::new(bytes, "file header");
+    let total = c.u64()?;
+    let version = (c.u64()?, c.u64()?, c.u64()?);
+    check_version(version)?;
     if total != c.rest().len() as u64 {
         return Err(ReadError::malformed(
             "file header",

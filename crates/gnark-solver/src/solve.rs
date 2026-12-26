@@ -74,6 +74,19 @@ impl<F: SolverField> Solver<F> {
         self
     }
 
+    /// The hints `r1cs` needs and this solver does not have, by name, or by ID where the
+    /// circuit has no name for one: those it depends on and those an instruction calls.
+    pub fn missing_hints(&self, r1cs: &GnarkR1cs<F>) -> Vec<String> {
+        let deps = r1cs.hint_dependencies();
+        deps.keys()
+            .chain(&r1cs.hint_ids)
+            .filter(|id| !self.hints.contains_key(id))
+            .map(|id| deps.get(id).cloned().unwrap_or_else(|| id.to_string()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     /// Solve `r1cs` for an assignment: `public` without the constant one wire, then
     /// `secret`, in wire order, as gnark's `witness.Vector()` holds them.
     pub fn solve(
@@ -121,17 +134,8 @@ impl<F: SolverField> Solver<F> {
                 return Err(SolveError::BufferSize { what, len, want });
             }
         }
-        // gnark refuses before solving when a hint the circuit depends on is missing, and
-        // the reader listed every hint an instruction calls as well.
-        let deps = r1cs.hint_dependencies();
-        let missing: Vec<String> = deps
-            .keys()
-            .chain(&r1cs.hint_ids)
-            .filter(|id| !self.hints.contains_key(id))
-            .map(|id| deps.get(id).cloned().unwrap_or_else(|| id.to_string()))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        // gnark refuses before solving when a hint the circuit depends on is missing.
+        let missing = self.missing_hints(r1cs);
         if !missing.is_empty() {
             return Err(SolveError::MissingHints(missing));
         }

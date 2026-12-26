@@ -823,3 +823,68 @@ mod bls12_381 {
         }
     }
 }
+
+/// Each of gnark's files is told apart from the others and from the other curve's, a proving
+/// key `WriteTo` wrote is named as that, and what is not gnark's is nothing.
+#[test]
+fn a_file_is_known_by_its_contents() {
+    use crate::probe::{probe, probe_bytes, FileKind, Probed};
+    for (dir, curve) in [
+        ("toy", CurveId::Bn254),
+        ("toy-bls12-381", CurveId::Bls12_381),
+    ] {
+        let at = |name: &str| toy(name).parent().unwrap().with_file_name(dir).join(name);
+        for (name, kind) in [
+            ("pk.dump", FileKind::ProvingKey),
+            ("vk.bin", FileKind::VerifyingKey),
+            ("witness.bin", FileKind::Solution),
+            ("proof.bin", FileKind::Proof),
+            ("circuit.r1cs", FileKind::R1cs),
+        ] {
+            let curve = (kind != FileKind::R1cs).then_some(curve);
+            assert_eq!(probe(&at(name)).unwrap(), Some(Probed { kind, curve }));
+        }
+        let pk = std::fs::read(at("pk.dump")).unwrap();
+        let found = probe_bytes(&pk[DOMAIN..]).unwrap();
+        assert_eq!(found.kind, FileKind::EncodedProvingKey);
+        let mut other_field = pk;
+        // FrMultiplicativeGen's low byte.
+        other_field[DOMAIN + 8 + 4 * 32 - 1] = 22;
+        assert_eq!(probe_bytes(&other_field), None);
+    }
+    let witness = [&[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2][..], &[0; 64]].concat();
+    let found = probe_bytes(&witness).unwrap();
+    assert_eq!((found.kind, found.curve), (FileKind::Witness, None));
+    for bytes in [
+        &[][..],
+        &[0; 31],
+        &[0; 4096],
+        &DUMP_MARKER,
+        b"zkey\x01\0\0\0",
+    ] {
+        assert_eq!(probe_bytes(bytes), None);
+    }
+}
+
+/// `witness.WriteTo`'s two halves, and no count the file does not fill.
+#[test]
+fn inputs_are_split_as_the_header_says() {
+    use crate::witness::read_inputs;
+    let mut file = [&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3][..], &[0; 96]].concat();
+    for (i, x) in [5, 6, 7].into_iter().enumerate() {
+        file[12 + 32 * i + 31] = x;
+    }
+    let [public, secret] = read_inputs::<Bn254>(&file).unwrap();
+    assert_eq!(public[..], [Fr::from(5u64)]);
+    assert_eq!(secret[..], [6u64, 7].map(Fr::from));
+    assert!(read_inputs::<Bn254>(&file[..file.len() - 1]).is_err());
+    assert!(read_inputs::<Bn254>(&[&file[..], &[0]].concat()).is_err());
+    let mut bad = file.clone();
+    bad[3] = 2;
+    assert!(read_inputs::<Bn254>(&bad).is_err());
+    bad[..12].fill(0xff);
+    assert!(read_inputs::<Bn254>(&bad).is_err());
+    file[12..44].fill(0xff);
+    let e = read_inputs::<Bn254>(&file).err().unwrap().to_string();
+    assert!(e.contains("public 0 is not below"), "{e}");
+}

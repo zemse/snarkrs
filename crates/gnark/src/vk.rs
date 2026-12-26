@@ -55,6 +55,20 @@ impl<C: GnarkCurve> GnarkVerifyingKey<C> {
     /// under `IgnoreUnconstrainedInputs` and its own `IsDifferent` skips. Such an input is
     /// bound to nothing, so a proof verifies whatever value it is given.
     pub fn from_bytes_with(data: &[u8], strictness: Strictness) -> Result<Self, GnarkError> {
+        Self::parse(data, strictness, false)
+    }
+
+    /// [`GnarkVerifyingKey::read_with`] for a verifier alone: `G1.Beta` and `G1.Delta`, which
+    /// gnark's never reads, may be the point at infinity, as they are in a key converted from
+    /// a snarkjs `verification_key.json`, which does not hold them.
+    pub fn read_for_verifying(
+        path: &std::path::Path,
+        strictness: Strictness,
+    ) -> Result<Self, GnarkError> {
+        Self::parse(&crate::map(path)?, strictness, true)
+    }
+
+    fn parse(data: &[u8], strictness: Strictness, verifying: bool) -> Result<Self, GnarkError> {
         let mut r = Reader::new(data, "verifying key");
         let alpha_g1 = r.g1::<C>("G1.Alpha")?;
         let beta_g1 = r.g1::<C>("G1.Beta")?;
@@ -67,6 +81,9 @@ impl<C: GnarkCurve> GnarkVerifyingKey<C> {
             (&beta_g1, "G1.Beta"),
             (&delta_g1, "G1.Delta"),
         ] {
+            if verifying && what != "G1.Alpha" && p.is_zero() {
+                continue;
+            }
             check_header_g1::<C>(p, "verifying key", what)?;
         }
         for (p, what) in [

@@ -26,7 +26,7 @@ pub mod sp1;
 mod terms;
 
 pub use hints::{hint_id, Hint};
-pub use r1cs::GnarkR1cs;
+pub use r1cs::{r1cs_curve, GnarkR1cs};
 pub use solve::Solver;
 pub use terms::Term;
 

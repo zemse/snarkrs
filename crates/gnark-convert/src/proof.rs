@@ -152,6 +152,17 @@ pub fn read_gnark_public_witness<C: Curve>(
     Ok(snarkrs_gnark::proof::read_public::<C>(&data[12..])?)
 }
 
+/// Public inputs from either layout: [`gnark_public_witness`]'s, or bare 32-byte scalars as
+/// [`snarkrs_gnark::proof::write_public`] writes them. The first has a 12-byte header, so it
+/// is never whole scalars.
+pub fn read_public_inputs<C: Curve>(data: &[u8]) -> Result<Vec<C::ScalarField>, ConvertError> {
+    if data.len() % 32 == 12 {
+        read_gnark_public_witness::<C>(data)
+    } else {
+        Ok(snarkrs_gnark::proof::read_public::<C>(data)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
