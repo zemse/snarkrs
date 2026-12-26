@@ -651,7 +651,8 @@ mod tests {
         for mut w in witnesses {
             w[0] = Fr::one();
             assert!(plain.groups(&w).is_none());
-            assert!(grouped.groups(&w).is_some());
+            // Never on the IFMA fill's rows.
+            assert_eq!(grouped.groups(&w).is_some(), grouped.bases.a.raw());
             let mut t = StageTimings::default();
             let a = crate::prove::prove_trace(&plain, &w, &mut t).unwrap();
             let b = crate::prove::prove_trace(&grouped, &w, &mut t).unwrap();
