@@ -15,22 +15,29 @@
 //! The wasm is circuit code from whoever compiled it, so it runs inside wasmtime's default
 //! sandbox and is given the four host functions a circom 2 module imports and nothing else:
 //! no filesystem, no clock, no environment.
+//!
+//! On wasm32-unknown-unknown, without the `wasm` feature, what is left is [`Input`] and
+//! [`wtns_bytes`]: there is no file to read and no process to run.
 
+#[cfg(not(target_family = "wasm"))]
 mod generate;
 // Only the wasm calculator reads input JSON; a native binary reads its own.
 #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
 mod input;
+#[cfg(not(target_family = "wasm"))]
 pub mod native;
 #[cfg(feature = "wasm")]
 mod pow;
 #[cfg(feature = "wasm")]
 mod wasm;
 
+#[cfg(not(target_family = "wasm"))]
 pub use generate::{generate, without_wasm, GenerateOptions};
 pub use input::{Input, Json};
 #[cfg(feature = "wasm")]
 pub use wasm::{Console, StdConsole, WitnessCalculator};
 
+#[cfg(not(target_family = "wasm"))]
 use snarkrs_field::PrimeField;
 
 /// The JavaScript error class snarkjs' message would carry. snarkjs prints a thrown error
@@ -116,6 +123,7 @@ impl WitnessError {
         format!("{}: {self}", self.js_name())
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn io(context: impl Into<String>, source: std::io::Error) -> Self {
         WitnessError::Io {
             context: context.into(),
@@ -126,6 +134,7 @@ impl WitnessError {
 
 /// Node's message for a file that cannot be opened, `ENOENT: no such file or directory,
 /// open 'input.json'`, for the errors it has a code for.
+#[cfg(not(target_family = "wasm"))]
 fn node_open_error(path: &std::path::Path, e: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
     let (code, text) = match e.kind() {
@@ -138,6 +147,7 @@ fn node_open_error(path: &std::path::Path, e: &std::io::Error) -> String {
 }
 
 /// Read a file as snarkjs does, failing with node's message.
+#[cfg(not(target_family = "wasm"))]
 pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, WitnessError> {
     std::fs::read(path).map_err(|e| WitnessError::Js {
         kind: JsKind::Error,
@@ -154,6 +164,7 @@ pub use snarkrs_formats::wtns::wtns_bytes;
 /// `path` as it was; [`snarkrs_formats::stage`] states what that does and does not
 /// promise. A new file is 0600 on Unix, since a witness is the prover's secret, and an
 /// existing one keeps its own mode.
+#[cfg(not(target_family = "wasm"))]
 pub fn write_wtns<F: PrimeField>(path: &std::path::Path, w: &[F]) -> Result<(), WitnessError> {
     let mut bytes = wtns_bytes(w);
     let r = publish(path, |stage| {
@@ -165,11 +176,13 @@ pub fn write_wtns<F: PrimeField>(path: &std::path::Path, w: &[F]) -> Result<(), 
 }
 
 /// Which side of [`publish`] failed: the caller's write, or the staging around it.
+#[cfg(not(target_family = "wasm"))]
 enum Failure {
     Write(WitnessError),
     Stage(std::io::Error),
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl From<std::io::Error> for Failure {
     fn from(e: std::io::Error) -> Self {
         Failure::Stage(e)
@@ -179,6 +192,7 @@ impl From<std::io::Error> for Failure {
 /// `write` given a stage beside `path`, then the stage renamed over `path`, the stage and a
 /// new `path` 0600 on Unix. A failure of the staging itself is `writing <path>`, as a
 /// direct write's would be.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn publish(
     path: &std::path::Path,
     write: impl FnOnce(&std::path::Path) -> Result<(), WitnessError>,
