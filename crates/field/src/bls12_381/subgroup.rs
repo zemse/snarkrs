@@ -91,21 +91,17 @@ pub fn check_g2<R: RngCore + ?Sized>(
 /// A ChaCha stream seeded with 32 bytes from the OS (`getrandom`: `getrandom(2)`,
 /// `getentropy`, `BCryptGenRandom` and the like).
 ///
+/// On wasm32-unknown-unknown they are `crypto.getRandomValues`'.
+///
 /// Panics rather than fall back when there is no OS entropy: the subgroup test is only as
 /// sound as the bits are unpredictable, and a predictable seed lets whoever wrote the points
-/// pick ones that pass. On wasm32-unknown-unknown there is no source at all, so it always
-/// panics there; nothing in the browser packages calls it.
+/// pick ones that pass.
 pub fn os_rng() -> StdRng {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    {
-        let mut seed = [0u8; 32];
-        if let Err(e) = getrandom::fill(&mut seed) {
-            panic!("no OS entropy for the subgroup check: {e}");
-        }
-        StdRng::from_seed(seed)
+    let mut seed = [0u8; 32];
+    if let Err(e) = getrandom::fill(&mut seed) {
+        panic!("no OS entropy for the subgroup check: {e}");
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    panic!("no OS entropy for the subgroup check on wasm32-unknown-unknown")
+    StdRng::from_seed(seed)
 }
 
 /// Points a chunk of the on-curve pass covers.
