@@ -9,7 +9,7 @@
 //! Every formula is checked against `ark_ec` in `tests/bls12_381_point.rs`, the doubling and
 //! cancellation corners included.
 
-use super::raw::{RawFq, RawFq2};
+use super::raw::{RawFq, RawFq2, ZeroBytes};
 use super::{g1, g2, Fq};
 use crate::mont::MontField;
 use crate::raw::RawField;
@@ -209,7 +209,7 @@ fn batch_invert_by<F: MontField<Norm = RawFq>>(
 
 /// The per-group glue between ark's types and the raw layer.
 pub trait BlsCurve: SWCurveConfig + 'static {
-    type F: MontField<Norm = RawFq, Ark = Self::BaseField>;
+    type F: MontField<Norm = RawFq, Ark = Self::BaseField> + ZeroBytes;
 
     /// `(x, y)` of a finite point as raw limbs.
     #[inline(always)]

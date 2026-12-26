@@ -226,6 +226,20 @@ pub mod portable {
     }
 }
 
+/// A type whose zero is all zero bytes, so zeroed memory holds one.
+///
+/// # Safety
+///
+/// Memory of zero bytes, of the type's size and alignment, is a valid value of the type.
+pub unsafe trait ZeroBytes: Copy {}
+
+// SAFETY: arrays of `u64` limbs and nothing else, and zero limbs are the zero element.
+unsafe impl ZeroBytes for RawFq {}
+// SAFETY: two `RawFq`.
+unsafe impl ZeroBytes for RawFq2 {}
+// SAFETY: `K` values side by side, each of zero bytes.
+unsafe impl<T: ZeroBytes, const K: usize> ZeroBytes for [T; K] {}
+
 // ---------------------------------------------------------------------------
 // RawFq
 // ---------------------------------------------------------------------------

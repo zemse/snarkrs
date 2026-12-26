@@ -34,6 +34,7 @@ pub mod glv;
 mod grouped;
 #[cfg(target_arch = "x86_64")]
 mod ifma;
+mod room;
 mod shifted;
 pub mod subgroup;
 
@@ -299,7 +300,7 @@ impl<P: MsmCurve> Bases<P> {
         }
         let per = if images { 2 } else { 1 };
         let mut xy = stage(format_args!("  {n} bases x {per}: allocate"), || {
-            vec![[P::F::ZERO; 2]; per * n]
+            room::zeroed::<[P::F; 2]>(per * n)
         });
         let mut at = 0;
         for points in parts {
