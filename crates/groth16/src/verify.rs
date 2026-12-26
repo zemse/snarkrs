@@ -30,8 +30,8 @@ pub enum VerifyError {
 
 /// Check a proof against a verifying key and public inputs, validating both first.
 ///
-/// `A` and `C` must be on the curve, `B` on the curve and in the prime-order subgroup,
-/// and none of the three the point at infinity. The key must pass
+/// `A`, `B` and `C` must be on the curve and in the prime-order subgroup, and none of the
+/// three the point at infinity. The key must pass
 /// [`VerifyingKey::check_structure`]. Together these cost about one G2 subgroup check,
 /// small against the pairing, and they are what make the result a guarantee of this
 /// function rather than of whichever loader the caller happened to use: `Proof`'s and
@@ -111,10 +111,13 @@ pub fn check_proof<C: Curve>(proof: &Proof<C>) -> Result<(), VerifyError> {
 /// [`verify`] without validating the key or the proof: the bare pairing check.
 ///
 /// For a caller that has already validated both, for instance through [`crate::json`]
-/// and [`VerifyingKey::from_json`], and wants the microseconds back. Feeding it an
-/// off-subgroup `B` returns `false` today rather than accepting, but that is a property
-/// of BN254 and of arkworks' arithmetic, not something this signature promises. A key
-/// with every pair degenerate makes it accept everything.
+/// and [`VerifyingKey::from_json`], and wants the microseconds back. The equation alone does
+/// not say that the points are in the prime-order subgroups, which is what the soundness of a
+/// proof that passes it rests on. BN254's G1 is all in its subgroup; an off-subgroup `B` there
+/// fails today by arkworks' arithmetic, not by anything this signature promises. BLS12-381's
+/// G1 is not: a point of small order added to `A` or `C` drops out of the pairing, so another
+/// proof than the prover's passes here, and only [`verify`] refuses it. A key with every pair
+/// degenerate makes it accept everything.
 pub fn verify_unchecked<C: Groth16Curve>(
     vk: &VerifyingKey<C>,
     public: &[C::ScalarField],
@@ -302,6 +305,54 @@ mod tests {
             aggregate_public(&vk, &[Fr::from(1u64)]),
             Err(VerifyError::EmptyVerifyingKey)
         ));
+    }
+
+    /// BLS12-381's G1 has points of order 3, `(0, 2)` one of them, which the pairing does not
+    /// see: `A` or `C` with one added passes the bare equation, and `verify`, cached or not,
+    /// refuses it as outside the subgroup.
+    #[test]
+    fn a_small_order_point_on_a_bls_proof_is_refused() {
+        use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Affine, G2Affine};
+        let g1 = |k: u64| (G1Affine::generator() * Fr::from(k)).into_affine();
+        let g2 = |k: u64| (G2Affine::generator() * Fr::from(k)).into_affine();
+        // In exponents: A B = alpha beta + IC gamma + C delta, 59 = 6 + 30 + 23.
+        let vk = VerifyingKey::<Bls12_381> {
+            alpha_g1: g1(2),
+            beta_g2: g2(3),
+            gamma_g2: g2(5),
+            delta_g2: g2(1),
+            ic: vec![g1(4), g1(2)],
+        };
+        let public = [Fr::from(1u64)];
+        let proof = Proof::<Bls12_381> {
+            a: g1(59),
+            b: g2(1),
+            c: g1(23),
+        };
+        verify(&vk, &public, &proof).unwrap();
+        let t = G1Affine::new_unchecked(0u64.into(), 2u64.into());
+        assert!(t.is_on_curve() && !t.is_zero());
+        assert!((t.into_group() + t + t).is_zero());
+        for t in [t, -t] {
+            let (mut a, mut c) = (proof.clone(), proof.clone());
+            a.a = (a.a + t).into_affine();
+            c.c = (c.c + t).into_affine();
+            for (bad, what) in [
+                (a, "A is not a valid G1 point"),
+                (c, "C is not a valid G1 point"),
+            ] {
+                verify_unchecked(&vk, &public, &bad).unwrap();
+                for refused in [
+                    verify(&vk, &public, &bad),
+                    verify_cached(&vk, &public, &bad),
+                ] {
+                    let Err(VerifyError::InvalidProof(said)) = refused else {
+                        panic!("{refused:?}");
+                    };
+                    assert_eq!(said, what);
+                }
+            }
+        }
     }
 
     /// The per-pair loops multiply to the same element as one 4-pair loop, a zero pair
