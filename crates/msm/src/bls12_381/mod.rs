@@ -276,8 +276,7 @@ impl<P: MsmCurve> Bases<P> {
     /// The bytes storing the GLV images of `n` bases adds to a [`Bases`]: an x a base,
     /// nothing where the IFMA fill's rows are built instead.
     pub fn image_bytes(n: usize) -> usize {
-        #[cfg(target_arch = "x86_64")]
-        if ifma::available() {
+        if ifma_fill() {
             return 0;
         }
         n * core::mem::size_of::<P::F>()
@@ -287,7 +286,6 @@ impl<P: MsmCurve> Bases<P> {
     /// IFMA fill runs, and `images` false for those alone.
     fn build(parts: &[&[Affine<P>]], packed: bool, images: bool) -> Self {
         let n = parts.iter().map(|p| p.len()).sum();
-        let mut infinity = vec![false; n];
         let split = parts.first().map_or(0, |p| p.len());
         let packed = packed
             .then(|| {
@@ -299,6 +297,7 @@ impl<P: MsmCurve> Bases<P> {
         if let Some((rows, row, skew)) = packed {
             // The rows are all the IFMA fill reads: 128 bytes a G1 slot where the raw
             // coordinates beside them made it 224, 256 for 448 in G2.
+            let mut infinity = vec![false; n];
             let mut at = 0;
             for points in parts {
                 infinity[at..at + points.len()]
@@ -318,15 +317,13 @@ impl<P: MsmCurve> Bases<P> {
                 skew,
             };
         }
-        let mut xy = stage(format_args!("  {n} bases: allocate"), || {
-            room::zeroed::<[P::F; 2]>(n)
-        });
+        let mut bases = Self::zeroed([split, n - split]);
         let mut at = 0;
         for points in parts {
             let len = points.len();
-            xy[at..at + len]
+            bases.xy[at..at + len]
                 .par_chunks_mut(1024)
-                .zip(infinity[at..at + len].par_chunks_mut(1024))
+                .zip(bases.infinity[at..at + len].par_chunks_mut(1024))
                 .zip(points.par_chunks(1024))
                 .for_each(|((xy, inf), pts)| {
                     for ((xy, i), p) in xy.iter_mut().zip(inf).zip(pts) {
@@ -338,20 +335,43 @@ impl<P: MsmCurve> Bases<P> {
                 });
             at += len;
         }
-        let bases = Bases {
-            xy,
-            images: Default::default(),
-            split,
-            infinity,
-            rows: Vec::new(),
-            row: 0,
-            skew: 0,
-        };
         if images {
             bases.store_images(0);
             bases.store_images(1);
         }
         bases
+    }
+
+    /// Room for raw bases, `parts` of them in the two parts, for a loader to write through
+    /// [`Self::part_mut`]: zeros, which is no point, none of them written yet and none
+    /// flagged at infinity.
+    pub fn zeroed(parts: [usize; 2]) -> Self {
+        let n = parts[0] + parts[1];
+        stage(format_args!("  {n} bases: allocate"), || Bases {
+            xy: room::zeroed(n),
+            images: Default::default(),
+            split: parts[0],
+            infinity: vec![false; n],
+            rows: Vec::new(),
+            row: 0,
+            skew: 0,
+        })
+    }
+
+    /// Part `part`'s coordinates, [`BlsCurve::raw_xy`] of each point, and infinity flags, a
+    /// point at infinity being zeros and flagged. Drops the part's stored images.
+    pub fn part_mut(&mut self, part: usize) -> (&mut [[P::F; 2]], &mut [bool]) {
+        assert!(self.raw(), "the bases are the IFMA fill's rows");
+        self.images[part].take();
+        let (xy, infinity) = (&mut self.xy[..], &mut self.infinity[..]);
+        let (xy, infinity) = (
+            xy.split_at_mut(self.split),
+            infinity.split_at_mut(self.split),
+        );
+        match part {
+            0 => (xy.0, infinity.0),
+            _ => (xy.1, infinity.1),
+        }
     }
 
     /// [`Self::new`] without the IFMA rows, so every MSM on it takes the scalar fill.
@@ -901,6 +921,18 @@ fn below_lambda<P: MsmCurve>(
         Work::Variable,
         rayon::current_num_threads(),
     ))
+}
+
+/// Whether [`Bases`] are built as the AVX-512 IFMA fill's rows on this machine.
+pub fn ifma_fill() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ifma::available()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 /// G1 bases, for the backend.

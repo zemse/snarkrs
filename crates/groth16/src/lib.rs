@@ -241,6 +241,17 @@ pub enum ProveError {
     Unoptimized,
 }
 
+/// Why a backend's load of a zkey into a circuit failed: the file is not a key it accepts, or
+/// the backend did not take the key.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum LoadError {
+    #[error(transparent)]
+    Key(#[from] snarkrs_formats::FormatError),
+    #[error(transparent)]
+    Prove(#[from] ProveError),
+}
+
 /// What a [`ProveError::Device`] says the device did, read by the backend where it read the
 /// status, so a retry decision never parses the reason text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

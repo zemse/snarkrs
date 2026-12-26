@@ -88,7 +88,14 @@ impl<C: CpuCurve> Backend<C> for CpuBackend<C> {
         C::NAME
     }
     fn prepare(&self, pk: ProvingKey<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError> {
-        let mut circuit = stages::stage("prepare the key", || CpuCircuit::new(pk))?;
+        let circuit = stages::stage("prepare the key", || CpuCircuit::new(pk))?;
+        Ok(self.finish(circuit))
+    }
+}
+
+impl<C: CpuCurve> CpuBackend<C> {
+    /// `circuit` under this backend's options, with its precomputes.
+    pub(crate) fn finish(&self, mut circuit: CpuCircuit<C>) -> Box<dyn PreparedCircuit<C>> {
         circuit.work = self.work;
         let fallback = if self.shifted {
             MemPolicy::Auto
@@ -97,7 +104,7 @@ impl<C: CpuCurve> Backend<C> for CpuBackend<C> {
         };
         let policy = MemPolicy::from_env(C::SHIFTED_VAR).unwrap_or(fallback);
         C::precompute(&mut circuit, policy);
-        Ok(Box::new(circuit))
+        Box::new(circuit)
     }
 }
 
@@ -327,7 +334,22 @@ impl<C: CpuCurve> CpuCircuit<C> {
     /// testing one stage in isolation needs the CPU circuit as a concrete type, and
     /// `Backend::prepare` hands back a `Box<dyn PreparedCircuit>` that has no stage 0 on it.
     /// A prover still goes through `prepare`.
-    pub fn new(mut pk: ProvingKey<C>) -> Result<Self, ProveError> {
+    pub fn new(pk: ProvingKey<C>) -> Result<Self, ProveError> {
+        let h_len = pk.h_query.len();
+        Self::build(pk, h_len, C::prepare)
+    }
+
+    /// The circuit of `pk`, whose H query holds `h_len` bases, on what `prepare` makes of it
+    /// ([`Strategy::prepare`]).
+    pub(crate) fn build(
+        mut pk: ProvingKey<C>,
+        h_len: usize,
+        prepare: impl FnOnce(
+            &mut ProvingKey<C>,
+            &Domain<C>,
+            C::ScalarField,
+        ) -> Result<(C::Ntt, C::Bases), ProveError>,
+    ) -> Result<Self, ProveError> {
         let bad = |reason: String| ProveError::Backend {
             backend: C::NAME,
             reason,
@@ -377,8 +399,7 @@ impl<C: CpuCurve> CpuCircuit<C> {
             )));
         }
 
-        let h_len = pk.h_query.len();
-        let (ntt, bases) = C::prepare(&mut pk, &domain, shift)?;
+        let (ntt, bases) = prepare(&mut pk, &domain, shift)?;
         Ok(Self {
             pk,
             domain,

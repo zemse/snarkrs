@@ -7,7 +7,7 @@
 //! that is 6.6 million 72-byte affines and 11.9 million coefficients written to fresh
 //! pages for nothing. Through this sink the parse's one write is the upload.
 
-use snarkrs_field::{Fr, G1Affine};
+use snarkrs_field::{Fr, G1Affine, G2Affine};
 use snarkrs_formats::{CsrInto, FormatError, KeySink, PointsInto};
 use snarkrs_groth16::ProveError;
 
@@ -48,10 +48,15 @@ impl<'d> DeviceSink<'d> {
 
 impl KeySink for DeviceSink<'_> {
     type G1 = PackedG1Affine;
+    type G2 = G2Affine;
     type Fr = PackedFr;
 
     fn g1(p: &G1Affine) -> PackedG1Affine {
         PackedG1Affine::from_affine(p)
+    }
+
+    fn g2(p: &G2Affine) -> G2Affine {
+        *p
     }
 
     fn fr(v: &Fr) -> PackedFr {
@@ -74,6 +79,11 @@ impl KeySink for DeviceSink<'_> {
         // SAFETY: just allocated, so no command buffer holds it.
         let (points, infinity) = unsafe { bases.host_mut() };
         Ok(Some(PointsInto { points, infinity }))
+    }
+
+    /// The G2 query stays in the key: part of its MSM runs on the CPU.
+    fn g2_section(&mut self, _: usize) -> Result<Option<PointsInto<'_, G2Affine>>, FormatError> {
+        Ok(None)
     }
 
     fn coefficients(

@@ -261,7 +261,7 @@ fn run<C: ProveCurve>(
     // Before the key is read: a backend this build cannot run is refused without the load.
     let backend_of = |kind| C::backend(kind, constant_work);
     let auto = (backend == BackendChoice::Auto).then(|| auto.unwrap_or_else(Auto::here));
-    // A backend that loads the key in one pass (Metal on BN254) is the named one, or `auto`'s
+    // A backend that loads the key in one pass (Metal on BN254, the CPU on BLS12-381) is the named one, or `auto`'s
     // where the key's size alone settles it.
     let one_pass = match &auto {
         Some(auto) if !subgroup_check => auto

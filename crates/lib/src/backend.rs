@@ -208,8 +208,8 @@ pub trait ProveCurve: Groth16Curve {
         constant_work: bool,
     ) -> Result<Box<dyn Backend<Self>>, BackendError>;
 
-    /// [`Self::backend`] where `kind` loads a key in one pass ([`OnePassLoad`]), which is
-    /// Metal on BN254; `None` where it has no such load and the caller loads the key and
+    /// [`Self::backend`] where `kind` loads a key in one pass ([`OnePassLoad`]), which are
+    /// Metal on BN254 and the CPU on BLS12-381; `None` where it has no such load and the caller loads the key and
     /// prepares it.
     fn one_pass(
         kind: BackendKind,
@@ -267,6 +267,19 @@ impl ProveCurve for Bls12_381 {
             BackendKind::Metal => bls_metal(constant_work),
             BackendKind::Cuda => bls_cuda(constant_work),
         }
+    }
+
+    fn one_pass(
+        kind: BackendKind,
+        constant_work: bool,
+    ) -> Result<Option<Box<dyn OnePassLoad<Self>>>, BackendError> {
+        Ok(match kind {
+            BackendKind::Cpu if constant_work => {
+                Some(Box::new(CpuBackend::<Bls12_381>::constant_work()))
+            }
+            BackendKind::Cpu => Some(Box::new(CpuBackend::<Bls12_381>::new())),
+            _ => None,
+        })
     }
 
     /// The first of [`bls_auto_order`](crate::auto::bls_auto_order), else the CPU, which is
@@ -439,6 +452,24 @@ impl OnePassLoad for snarkrs_metal::MetalBackend {
                 reason: e.to_string(),
             })),
         }
+    }
+}
+
+impl OnePassLoad<Bls12_381> for CpuBackend<Bls12_381> {
+    fn name(&self) -> &'static str {
+        Backend::name(self)
+    }
+
+    fn load(&self, zkey: &Path) -> Result<Box<dyn PreparedCircuit<Bls12_381>>, LoadError> {
+        CpuBackend::<Bls12_381>::load(self, zkey).map_err(|e| match e {
+            snarkrs_groth16::LoadError::Key(e) => e.into(),
+            snarkrs_groth16::LoadError::Prove(e) => e.into(),
+            // The type is non_exhaustive.
+            e => LoadError::Prove(ProveError::Backend {
+                backend: "bls-cpu",
+                reason: e.to_string(),
+            }),
+        })
     }
 }
 
@@ -762,7 +793,11 @@ mod tests {
         fn check<C: ProveCurve>() {
             for constant_work in [false, true] {
                 assert!(C::backend(Cpu, constant_work).is_ok());
-                assert!(C::one_pass(Cpu, constant_work).unwrap().is_none());
+                let one_pass = C::one_pass(Cpu, constant_work).unwrap();
+                assert_eq!(
+                    one_pass.is_some(),
+                    C::ID == snarkrs_field::CurveId::Bls12_381
+                );
                 for (kind, feature) in [
                     (Wgpu, cfg!(feature = "wgpu")),
                     (Metal, cfg!(feature = "metal")),

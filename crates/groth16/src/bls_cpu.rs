@@ -47,6 +47,9 @@ use snarkrs_msm::bls12_381::{
 use snarkrs_ntt::bls12_381::CosetNtt;
 use web_time::Instant;
 
+#[cfg(not(target_family = "wasm"))]
+mod load;
+
 impl CpuCurve for Bls12_381 {}
 
 fn bad(reason: String) -> ProveError {
@@ -88,25 +91,30 @@ fn glv_images(bytes: [usize; 4], policy: MemPolicy, spare: Option<usize>) -> [bo
     std::array::from_fn(|i| bytes[i] == 0 || fit[i])
 }
 
-/// [`glv_images`] for `pk`: the image bytes of its four queries, and what may be spent once a
-/// proof's working set is counted out: stage 0's three vectors, the private witness behind
-/// H, the scans' two 20-byte entries a base, the bases' own coordinates (twice the bytes of
-/// their images) and room for the bucket arrays.
-fn key_glv_images(pk: &ProvingKey<Bls12_381>, n: usize) -> [bool; 4] {
-    let hl = pk.h_query.len() + pk.l_query.len();
+/// [`glv_images`] for a key of `n_vars` wires on a domain of `n`, with `[hl, a, b_g2, b_g1]`
+/// bases: the image bytes of its four queries, and what may be spent once a proof's working
+/// set is counted out: stage 0's three vectors, the private witness behind H, the scans' two
+/// 20-byte entries a base, unless `held` the bases' own coordinates (twice the bytes of their
+/// images) and room for the bucket arrays.
+fn key_glv_images(bases: [usize; 4], n_vars: usize, n: usize, held: bool) -> [bool; 4] {
+    let [hl, a, b_g2, b_g1] = bases;
     let bytes = [
         G1Bases::image_bytes(hl),
-        G1Bases::image_bytes(pk.a_query.len()),
-        G2Bases::image_bytes(pk.b_g2_query.len()),
-        G1Bases::image_bytes(pk.b_g1_query.len()),
+        G1Bases::image_bytes(a),
+        G2Bases::image_bytes(b_g2),
+        G1Bases::image_bytes(b_g1),
     ];
     let policy = MemPolicy::from_env("G16_BLS_GLV_IMAGES").unwrap_or(MemPolicy::Auto);
     let spare = (policy == MemPolicy::Auto)
         .then(|| {
-            let bases = hl + pk.a_query.len() + pk.b_g2_query.len() + pk.b_g1_query.len();
-            let (n, m) = (n as u64, pk.n_vars as u64);
-            let images: u64 = bytes.iter().map(|&b| b as u64).sum();
-            spare_after(3 * 32 * n + 32 * m + 40 * bases as u64 + 2 * images + (256 << 20))
+            let (n, m) = (n as u64, n_vars as u64);
+            let entries: u64 = bases.iter().map(|&b| 40 * b as u64).sum();
+            let own = if held {
+                0
+            } else {
+                2 * bytes.iter().map(|&b| b as u64).sum::<u64>()
+            };
+            spare_after(3 * 32 * n + 32 * m + entries + own + (256 << 20))
         })
         .flatten();
     glv_images(bytes, policy, spare)
@@ -223,7 +231,13 @@ impl Strategy for Bls12_381 {
             }
         }
         let gnark = pk.h_basis == HBasis::GnarkBitReversed;
-        let images = key_glv_images(pk, domain.size());
+        let bases = [
+            pk.h_query.len() + pk.l_query.len(),
+            pk.a_query.len(),
+            pk.b_g2_query.len(),
+            pk.b_g1_query.len(),
+        ];
+        let images = key_glv_images(bases, pk.n_vars, domain.size(), false);
         let q = &*pk;
         let g1 = |of: &str, parts: &[&[_]]| {
             stage(format_args!("bases of {of}"), || {

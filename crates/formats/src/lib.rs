@@ -301,10 +301,11 @@ impl<F: PrimeField> Coefficients<F> {
 
 /// Memory of a backend's own that [`ProvingKey::load_with`] decodes the bulk of a key
 /// straight into, in place of the key's vectors: the four G1 query sections 5, 6, 8 and
-/// 9, and both CSR matrices of section 4. Every check the loader makes runs exactly as it
-/// does for [`ProvingKey::load`]; only where a validated value is written changes. It
-/// exists for unified memory, where the device reads host memory directly and a parsed
-/// vector would only be copied into a device buffer and dropped.
+/// 9, the G2 one, 7, and both CSR matrices of section 4. Every check the loader makes runs
+/// exactly as it does for [`ProvingKey::load`]; only where a validated value is written
+/// changes. It exists for a backend that keeps the points in a layout of its own in host
+/// memory, the CPU's or a device's that reads it directly, where a parsed vector would only
+/// be copied into that and dropped.
 ///
 /// Each method is asked once, after the section's length has been checked against the
 /// header and before its first value is decoded, and may answer `None` to keep that
@@ -312,10 +313,13 @@ impl<F: PrimeField> Coefficients<F> {
 pub trait KeySink<C: Curve = Bn254> {
     /// A G1 point as the sink stores it.
     type G1: Send;
+    /// A G2 point as the sink stores it.
+    type G2: Send;
     /// A section 4 value as the sink stores it.
     type Fr: Send;
 
     fn g1(p: &C::G1Affine) -> Self::G1;
+    fn g2(p: &C::G2Affine) -> Self::G2;
     fn fr(v: &C::ScalarField) -> Self::Fr;
 
     /// Room for the `n` points of query section `section`, and one infinity flag each.
@@ -324,6 +328,9 @@ pub trait KeySink<C: Curve = Bn254> {
         section: u32,
         n: usize,
     ) -> Result<Option<PointsInto<'_, Self::G1>>, FormatError>;
+
+    /// [`KeySink::g1_section`] for the `n` points of section 7.
+    fn g2_section(&mut self, n: usize) -> Result<Option<PointsInto<'_, Self::G2>>, FormatError>;
 
     /// Room for both matrices, indexed by [`Matrix::index`]: `rows + 1` row pointers each,
     /// and `nnz[m]` signals and values for matrix `m`.
@@ -352,9 +359,13 @@ pub struct Keep;
 
 impl<C: Curve> KeySink<C> for Keep {
     type G1 = C::G1Affine;
+    type G2 = C::G2Affine;
     type Fr = C::ScalarField;
 
     fn g1(p: &C::G1Affine) -> C::G1Affine {
+        *p
+    }
+    fn g2(p: &C::G2Affine) -> C::G2Affine {
         *p
     }
     fn fr(v: &C::ScalarField) -> C::ScalarField {
@@ -365,6 +376,9 @@ impl<C: Curve> KeySink<C> for Keep {
         _: u32,
         _: usize,
     ) -> Result<Option<PointsInto<'_, C::G1Affine>>, FormatError> {
+        Ok(None)
+    }
+    fn g2_section(&mut self, _: usize) -> Result<Option<PointsInto<'_, C::G2Affine>>, FormatError> {
         Ok(None)
     }
     fn coefficients(
@@ -721,24 +735,29 @@ impl<C: Curve> ProvingKey<C> {
         let b_g1_query = query(6, n_vars, sink)?;
         // The header's three G2 subgroup checks are 50 us each, so they run beside the
         // section 7 decode and are reported in the order below, after any section error.
-        let (b_g2_query, (beta2, (gamma2, delta2))) = rayon::join(
-            || {
-                stage("section 7", || {
-                    read_g2_section::<C>(&file, 7, n_vars, check)
-                })
-            },
-            || {
-                rayon::join(
-                    || check_g2::<C>(&beta_g2, 2, "beta_g2"),
-                    || {
-                        rayon::join(
-                            || check_g2::<C>(&gamma_g2, 2, "gamma_g2"),
-                            || check_g2::<C>(&delta_g2, 2, "delta_g2"),
-                        )
-                    },
-                )
-            },
-        );
+        let (b_g2_query, (beta2, (gamma2, delta2))) = {
+            let b_g2 = file.map_section(7)?;
+            expect_records(&b_g2, n_vars, g2_bytes, 7)?;
+            let into = sink.g2_section(n_vars)?;
+            rayon::join(
+                || {
+                    stage("section 7", || {
+                        read_g2_section::<C, S>(&b_g2, 7, n_vars, check, into)
+                    })
+                },
+                || {
+                    rayon::join(
+                        || check_g2::<C>(&beta_g2, 2, "beta_g2"),
+                        || {
+                            rayon::join(
+                                || check_g2::<C>(&gamma_g2, 2, "gamma_g2"),
+                                || check_g2::<C>(&delta_g2, 2, "delta_g2"),
+                            )
+                        },
+                    )
+                },
+            )
+        };
         let b_g2_query = b_g2_query?;
         let l_query = query(8, n_vars - n_ic, sink)?;
         let h_query = query(9, domain_size, sink)?;
@@ -811,7 +830,7 @@ impl<C: Curve> ProvingKey<C> {
         for (section, all_inf, n) in [
             (5u32, a_query.all_infinity, a_query.n),
             (6, b_g1_query.all_infinity, b_g1_query.n),
-            (7, b_g2_query.iter().all(|p| p.is_zero()), b_g2_query.len()),
+            (7, b_g2_query.all_infinity, b_g2_query.n),
             (9, h_query.all_infinity, h_query.n),
         ] {
             if n > 0 && all_inf {
@@ -861,7 +880,7 @@ impl<C: Curve> ProvingKey<C> {
             delta_g2,
             a_query: a_query.points,
             b_g1_query: b_g1_query.points,
-            b_g2_query,
+            b_g2_query: b_g2_query.points,
             l_query: l_query.points,
             h_query: h_query.points,
             h_basis: HBasis::SnarkjsOddCoset,
@@ -965,9 +984,9 @@ pub(crate) fn check_modulus<C: Curve>(
     Ok(())
 }
 
-/// One G1 section: its points, unless a [`KeySink`] took them, and what the infinity gate
+/// One query section: its points, unless a [`KeySink`] took them, and what the infinity gate
 /// in [`ProvingKey::parse`] needs to know about them either way.
-struct G1Section<P> {
+struct Query<P> {
     points: Vec<P>,
     n: usize,
     all_infinity: bool,
@@ -979,7 +998,7 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
     n: usize,
     check: PointCheck,
     sink: &mut S,
-) -> Result<G1Section<C::G1Affine>, FormatError> {
+) -> Result<Query<C::G1Affine>, FormatError> {
     let section = file.map_section(id)?;
     let data = &*section;
     let g1_bytes = 2 * C::N8Q;
@@ -996,34 +1015,8 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
         }
         Ok(p)
     };
-    if let Some(PointsInto { points, infinity }) = sink.g1_section(id, n)? {
-        assert_eq!(points.len(), n, "sink room for section {id} points");
-        assert_eq!(infinity.len(), n, "sink room for section {id} flags");
-        // What is stored is the decoded point, not the bytes again: on the mmap path a
-        // second read could see a file someone changed after the check.
-        let first_err = FirstError::default();
-        let finite = data
-            .par_chunks_exact(g1_bytes)
-            .zip(points.par_iter_mut())
-            .zip(infinity.par_iter_mut())
-            .with_min_len(MIN_TASK_BYTES / g1_bytes)
-            .enumerate()
-            .map(|(i, ((b, out), inf))| {
-                let p = decode(i, b).unwrap_or_else(|e| {
-                    first_err.record(i, e);
-                    C::G1Affine::identity()
-                });
-                *out = S::g1(&p);
-                *inf = p.is_zero();
-                !p.is_zero()
-            })
-            .reduce(|| false, |a, b| a || b);
-        first_err.into_result()?;
-        return Ok(G1Section {
-            points: Vec::new(),
-            n,
-            all_infinity: !finite,
-        });
+    if let Some(into) = sink.g1_section(id, n)? {
+        return decode_into(data, g1_bytes, id, into, decode, S::g1);
     }
     // The whole section is decoded here, so the subgroup half of `PointCheck::Subgroup` runs once
     // over it, batched (`Curve::first_outside_subgroup_g1`), and each point only gets the
@@ -1041,23 +1034,73 @@ fn read_g1_section<C: Curve, S: KeySink<C>>(
             return Err(invalid_point(id, i, true));
         }
     }
-    Ok(G1Section {
+    Ok(Query {
         all_infinity: points.iter().all(|p| p.is_zero()),
         n,
         points,
     })
 }
 
-fn read_g2_section<C: Curve>(
-    file: &BinFile,
+/// The section's points into a [`KeySink`]'s room, each as `store` makes it. `decode` refuses
+/// what the vector path refuses, and the error is the first bad record's.
+fn decode_into<A: AffineRepr, T: Send>(
+    data: &[u8],
+    stride: usize,
+    id: u32,
+    into: PointsInto<'_, T>,
+    decode: impl Fn(usize, &[u8]) -> Result<A, FormatError> + Sync,
+    store: impl Fn(&A) -> T + Sync,
+) -> Result<Query<A>, FormatError> {
+    let PointsInto { points, infinity } = into;
+    let n = data.len() / stride;
+    assert_eq!(points.len(), n, "sink room for section {id} points");
+    assert_eq!(infinity.len(), n, "sink room for section {id} flags");
+    // What is stored is the decoded point, not the bytes again: on the mmap path a
+    // second read could see a file someone changed after the check.
+    let first_err = FirstError::default();
+    let finite = data
+        .par_chunks_exact(stride)
+        .zip(points.par_iter_mut())
+        .zip(infinity.par_iter_mut())
+        .with_min_len(MIN_TASK_BYTES / stride)
+        .enumerate()
+        .map(|(i, ((b, out), inf))| {
+            let p = decode(i, b).unwrap_or_else(|e| {
+                first_err.record(i, e);
+                A::zero()
+            });
+            *out = store(&p);
+            *inf = p.is_zero();
+            !p.is_zero()
+        })
+        .reduce(|| false, |a, b| a || b);
+    first_err.into_result()?;
+    Ok(Query {
+        points: Vec::new(),
+        n,
+        all_infinity: !finite,
+    })
+}
+
+/// [`read_g1_section`] in G2, over the section's bytes and the room a [`KeySink`] had for it.
+fn read_g2_section<C: Curve, S: KeySink<C>>(
+    data: &[u8],
     id: u32,
     n: usize,
     check: PointCheck,
-) -> Result<Vec<C::G2Affine>, FormatError> {
-    let section = file.map_section(id)?;
-    let data = &*section;
+    into: Option<PointsInto<'_, S::G2>>,
+) -> Result<Query<C::G2Affine>, FormatError> {
     let g2_bytes = 4 * C::N8Q;
-    expect_records(data, n, g2_bytes, id)?;
+    if let Some(into) = into {
+        let decode = |i: usize, b: &[u8]| {
+            let p = g2::<C>(b)?;
+            if !check.g2::<C>(&p) {
+                return Err(invalid_point(id, i, p.is_on_curve()));
+            }
+            Ok(p)
+        };
+        return decode_into(data, g2_bytes, id, into, decode, S::g2);
+    }
     // On the curve only, unless asked. See `ProvingKey::load` for why the subgroup is
     // checked on the proof rather than on each of these points.
     let per_point = check.per_point();
@@ -1073,7 +1116,11 @@ fn read_g2_section<C: Curve>(
             return Err(invalid_point(id, i, true));
         }
     }
-    Ok(points)
+    Ok(Query {
+        all_infinity: points.iter().all(|p| p.is_zero()),
+        n,
+        points,
+    })
 }
 
 /// A query point a [`PointCheck`] refused: off the curve, or on it and outside the subgroup.

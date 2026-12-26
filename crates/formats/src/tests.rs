@@ -1195,6 +1195,7 @@ fn the_byte_path_rejects_what_the_mmap_path_rejects() {
 #[derive(Default)]
 struct VecSink {
     g1: Vec<(u32, Vec<G1Affine>, Vec<bool>)>,
+    g2: Option<(Vec<G2Affine>, Vec<bool>)>,
     csr: Option<[CsrVecs; 2]>,
 }
 
@@ -1203,9 +1204,13 @@ type CsrVecs = (Vec<u32>, Vec<u32>, Vec<Fr>);
 
 impl KeySink for VecSink {
     type G1 = G1Affine;
+    type G2 = G2Affine;
     type Fr = Fr;
 
     fn g1(p: &G1Affine) -> G1Affine {
+        *p
+    }
+    fn g2(p: &G2Affine) -> G2Affine {
         *p
     }
     fn fr(v: &Fr) -> Fr {
@@ -1219,6 +1224,11 @@ impl KeySink for VecSink {
         self.g1
             .push((section, vec![G1Affine::generator(); n], vec![false; n]));
         let (_, points, infinity) = self.g1.last_mut().unwrap();
+        Ok(Some(PointsInto { points, infinity }))
+    }
+    fn g2_section(&mut self, n: usize) -> Result<Option<PointsInto<'_, G2Affine>>, FormatError> {
+        let room = (vec![G2Affine::generator(); n], vec![false; n]);
+        let (points, infinity) = self.g2.insert(room);
         Ok(Some(PointsInto { points, infinity }))
     }
     fn coefficients(
@@ -1266,7 +1276,6 @@ fn the_sink_path_parses_what_the_vector_path_parses() {
         assert_eq!(sunk.beta_g2, plain.beta_g2, "{n}: beta_g2");
         assert_eq!(sunk.delta_g1, plain.delta_g1, "{n}: delta_g1");
         assert_eq!(sunk.delta_g2, plain.delta_g2, "{n}: delta_g2");
-        assert!(sunk.b_g2_query == plain.b_g2_query, "{n}: b_g2_query");
         assert_eq!(sunk.vk.gamma_g2, plain.vk.gamma_g2, "{n}: vk.gamma_g2");
         assert_eq!(sunk.vk.ic, plain.vk.ic, "{n}: vk.ic");
 
@@ -1278,6 +1287,14 @@ fn the_sink_path_parses_what_the_vector_path_parses() {
         ] {
             assert!(v.is_empty(), "{n}: the key kept a section the sink took");
         }
+        assert!(sunk.b_g2_query.is_empty(), "{n}: the key kept section 7");
+        let (points, infinity) = sink.g2.as_ref().expect("section 7 offered to the sink");
+        assert!(*points == plain.b_g2_query, "{n}: section 7 points");
+        let flags = plain.b_g2_query.iter().map(|p| p.is_zero());
+        assert!(
+            infinity.iter().copied().eq(flags),
+            "{n}: section 7 infinity flags"
+        );
         let sections: Vec<u32> = sink.g1.iter().map(|(s, _, _)| *s).collect();
         assert_eq!(sections, [5, 6, 8, 9], "{n}: sections offered to the sink");
         for ((section, points, infinity), want) in sink.g1.iter().zip([
@@ -1352,7 +1369,7 @@ fn load_unblinded_sunk(path: &Path) -> Result<ProvingKey, FormatError> {
 #[test]
 fn the_sink_path_refuses_what_the_vector_path_refuses() {
     type Edit = fn(&mut Vec<u8>);
-    let edits: [(&str, Edit); 11] = [
+    let edits: [(&str, Edit); 14] = [
         ("a-off-curve", |b| {
             let at = locate(b).a_query_at + FQ_BYTES;
             b[at] ^= 1;
@@ -1368,6 +1385,18 @@ fn the_sink_path_refuses_what_the_vector_path_refuses() {
         ("h-at-modulus", |b| {
             let (at, _) = section_at(b, 9);
             b[at..at + FQ_BYTES].copy_from_slice(&Fq::MODULUS.to_bytes_le());
+        }),
+        ("b2-off-curve", |b| {
+            let (at, len) = section_at(b, 7);
+            b[at + len - 1] ^= 1;
+        }),
+        ("b2-at-modulus", |b| {
+            let (at, _) = section_at(b, 7);
+            b[at + FQ_BYTES..at + 2 * FQ_BYTES].copy_from_slice(&Fq::MODULUS.to_bytes_le());
+        }),
+        ("b2-zeroed", |b| {
+            let (at, len) = section_at(b, 7);
+            b[at..at + len].fill(0);
         }),
         ("b1-zeroed", |b| {
             let (at, len) = section_at(b, 6);
