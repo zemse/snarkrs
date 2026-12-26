@@ -358,15 +358,64 @@ fn section_offset(bytes: &[u8], id: u32) -> usize {
     panic!("no section {id}");
 }
 
+/// A finite G1 point on the curve and outside the prime-order subgroup.
+fn outside_the_subgroup() -> snarkrs_field::bls12_381::G1Affine {
+    use ark_ec::short_weierstrass::Affine;
+    use snarkrs_field::bls12_381::g1;
+    use snarkrs_field::AffineRepr;
+    let point = (1u64..)
+        .find_map(|x| {
+            Affine::<g1::Config>::get_point_from_x_unchecked(Fq::from(x), false)
+                .filter(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+        })
+        .unwrap();
+    assert!(point.is_on_curve() && !point.is_zero());
+    point
+}
+
+/// Every IC point is on the curve and in the subgroup on every load, and of several bad
+/// ones the first is named, whichever thread finds its own first.
+#[test]
+fn the_first_bad_ic_point_is_the_one_refused() {
+    use snarkrs_field::Curve;
+    let found = artifacts("the_first_bad_ic_point_is_the_one_refused", &[]);
+    let long = |dir: &PathBuf| json(&dir.join("vkey.json"))["IC"].as_array().unwrap().len() > 40;
+    let Some(dir) = found.into_iter().find(long) else {
+        return;
+    };
+    let good = std::fs::read(dir.join("circuit.zkey")).unwrap();
+    let at = section_offset(&good, 3);
+    let point = outside_the_subgroup();
+    for bad in [&[0][..], &[7, 8, 40], &[31], &[40, 33]] {
+        let mut bytes = good.clone();
+        for (k, i) in bad.iter().enumerate() {
+            let at = at + 96 * i;
+            if k % 2 == 0 {
+                Bls12_381::fq_to_montgomery_le(&point.x, &mut bytes[at..]);
+                Bls12_381::fq_to_montgomery_le(&point.y, &mut bytes[at + 48..]);
+            } else {
+                // Off the curve.
+                bytes[at + 48] ^= 1;
+            }
+        }
+        let want = format!("ic[{}] is not a valid G1 point", bad.iter().min().unwrap());
+        for load in [
+            ProvingKey::<Bls12_381>::from_bytes,
+            ProvingKey::<Bls12_381>::from_bytes_unchecked,
+        ] {
+            let e = load(bytes.clone()).err().unwrap().to_string();
+            assert!(e.contains("section 3") && e.contains(&want), "{bad:?}: {e}");
+        }
+    }
+}
+
 /// A G1 query point on the curve but outside the prime-order subgroup loads by default,
 /// which checks on the curve only, and is refused by the subgroup-checked load. The
 /// default load is the fast one: the subgroup check is what makes a checked BLS load
 /// seconds long.
 #[test]
 fn the_default_load_checks_the_curve_and_the_opt_in_the_subgroup() {
-    use ark_ec::short_weierstrass::Affine;
-    use snarkrs_field::bls12_381::g1;
-    use snarkrs_field::{AffineRepr, Curve};
+    use snarkrs_field::Curve;
     // One artifact is enough; the rest only add load time.
     let Some(dir) = artifacts(
         "the_default_load_checks_the_curve_and_the_opt_in_the_subgroup",
@@ -378,13 +427,7 @@ fn the_default_load_checks_the_curve_and_the_opt_in_the_subgroup() {
     };
     let zkey = dir.join("circuit.zkey");
     ProvingKey::<Bls12_381>::load_subgroup_checked(&zkey).unwrap();
-    let point = (1u64..)
-        .find_map(|x| {
-            Affine::<g1::Config>::get_point_from_x_unchecked(Fq::from(x), false)
-                .filter(|p| !p.is_in_correct_subgroup_assuming_on_curve())
-        })
-        .unwrap();
-    assert!(point.is_on_curve() && !point.is_zero());
+    let point = outside_the_subgroup();
     let mut bytes = std::fs::read(&zkey).unwrap();
     let at = section_offset(&bytes, 5);
     Bls12_381::fq_to_montgomery_le(&point.x, &mut bytes[at..]);

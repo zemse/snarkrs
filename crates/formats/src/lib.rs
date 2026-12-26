@@ -824,9 +824,21 @@ impl<C: Curve> ProvingKey<C> {
                 });
             }
         }
-        stage("section 3 (IC) checks", || {
-            (ic.iter().enumerate()).try_for_each(|(i, p)| check_g1::<C>(p, 3, &format!("ic[{i}]")))
-        })?;
+        // The first bad point is the one reported. On BN254 the check is a curve equation, so
+        // a task is many points; on BLS12-381 the subgroup test makes one worth a task.
+        let min_len = if C::G1_COFACTOR_ONE {
+            MIN_TASK_BYTES / g1_bytes
+        } else {
+            1
+        };
+        let bad_ic = stage("section 3 (IC) checks", || {
+            ic.par_iter()
+                .with_min_len(min_len)
+                .position_first(|p| !valid_g1::<C>(p))
+        });
+        if let Some(i) = bad_ic {
+            check_g1::<C>(&ic[i], 3, &format!("ic[{i}]"))?;
+        }
         if options.blinding == Blinding::Require && gamma_g2 == delta_g2 {
             return Err(FormatError::Malformed {
                 section: 2,
