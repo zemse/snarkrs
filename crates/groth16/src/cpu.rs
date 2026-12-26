@@ -88,7 +88,7 @@ impl<C: CpuCurve> Backend<C> for CpuBackend<C> {
         C::NAME
     }
     fn prepare(&self, pk: ProvingKey<C>) -> Result<Box<dyn PreparedCircuit<C>>, ProveError> {
-        let mut circuit = CpuCircuit::new(pk)?;
+        let mut circuit = stages::stage("prepare the key", || CpuCircuit::new(pk))?;
         circuit.work = self.work;
         let fallback = if self.shifted {
             MemPolicy::Auto
@@ -359,9 +359,10 @@ impl<C: CpuCurve> CpuCircuit<C> {
         // A gnark key's matrices stay in gnark's R1CS: its stage 0 is the caller's A.w and
         // B.w, through `h_and_msms_from_rows`, and `compute_h` refuses it before a gather.
         if !gnark {
-            pk.coeffs
-                .check_structure(domain.size(), pk.n_vars)
-                .map_err(|e| bad(e.to_string()))?;
+            stages::stage("check the coefficients", || {
+                pk.coeffs.check_structure(domain.size(), pk.n_vars)
+            })
+            .map_err(|e| bad(e.to_string()))?;
         }
 
         // `msms` slices the private witness as `witness[n_public + 1..]`, which past

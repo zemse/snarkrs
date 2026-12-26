@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::curve::CliCurve;
 use crate::{auto, log, publish, ProveBackend};
 use anyhow::{anyhow, Result};
+use snarkrs_lib::field::stages;
 use snarkrs_lib::pipeline::{PipelineError, Refusal};
 use snarkrs_lib::{fullprove, prove_files, ProveOptions, Proved};
 use snarkrs_witness::WitnessError;
@@ -59,6 +60,9 @@ fn with_options<R>(opts: &ProveOpts, prove: impl FnOnce(&ProveOptions) -> R) -> 
         crate::set_threads(n)?;
     }
     let pool = auto::pool_threads(opts.threads);
+    if opts.stage_timings {
+        stages::record();
+    }
     Ok(prove(&ProveOptions {
         backend: opts.backend.into(),
         // A named backend asks no profile, and says nothing of one.
@@ -154,4 +158,12 @@ pub(crate) fn print_timings<C: CliCurve>(proved: &Proved<C>, auto: bool) {
     println!("attributed  us {:>10}", known);
     println!("total       us {:>10}", total);
     println!("proved in {:.1} ms", proved.elapsed.as_secs_f64() * 1000.0);
+    // Before the proof, and overlapping, so in no sum above.
+    let load = stages::finish();
+    if !load.is_empty() {
+        println!("load stage                        start us    took us");
+    }
+    for s in load {
+        println!("{:<32}{:>10} {:>10}", s.name, s.start_us, s.us);
+    }
 }

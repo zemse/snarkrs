@@ -48,6 +48,7 @@ use snarkrs_field::bls12_381::subgroup::SubgroupError;
 use snarkrs_field::bls12_381::{g1, g2, Fr};
 use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::RawField;
+use snarkrs_field::stages::stage;
 
 use crate::wipe::Wiped;
 
@@ -261,7 +262,13 @@ impl<P: MsmCurve> Bases<P> {
     fn build(parts: &[&[Affine<P>]], packed: bool, images: bool) -> Self {
         let n = parts.iter().map(|p| p.len()).sum();
         let mut infinity = vec![false; n];
-        let packed = if packed { P::pack_parts(parts) } else { None };
+        let packed = packed
+            .then(|| {
+                stage(format_args!("  {n} bases: IFMA rows"), || {
+                    P::pack_parts(parts)
+                })
+            })
+            .flatten();
         if let Some((rows, row, skew)) = packed {
             // The rows are all the IFMA fill reads: 128 bytes a G1 slot where the raw
             // coordinates beside them made it 224, 256 for 448 in G2.
@@ -284,7 +291,9 @@ impl<P: MsmCurve> Bases<P> {
             };
         }
         let per = if images { 2 } else { 1 };
-        let mut xy = vec![[P::F::ZERO; 2]; per * n];
+        let mut xy = stage(format_args!("  {n} bases x {per}: allocate"), || {
+            vec![[P::F::ZERO; 2]; per * n]
+        });
         let mut at = 0;
         for points in parts {
             let len = points.len();

@@ -39,6 +39,7 @@ pub use io::{Input, Output};
 use binfile::FirstError;
 use binfile::*;
 use rayon::prelude::*;
+use snarkrs_field::stages::stage;
 use snarkrs_field::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -617,11 +618,10 @@ impl<C: Curve> ProvingKey<C> {
         options: LoadOptions,
         sink: &mut S,
     ) -> Result<Self, FormatError> {
-        Self::parse(
-            BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?,
-            options,
-            sink,
-        )
+        stage("load the key", || {
+            let file = BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION)?;
+            Self::parse(file, options, sink)
+        })
     }
 
     /// [`ProvingKey::load_with`] on a `.zkey` already in memory, as
@@ -709,13 +709,24 @@ impl<C: Curve> ProvingKey<C> {
         // Unchecked here because every IC point gets the full check further down, in both
         // modes: there are `n_public + 1` of them and the verifier depends on them.
         let ic = read_g1_section::<C, _>(&file, 3, n_ic, PointCheck::None, &mut Keep)?.points;
-        let coeffs = read_coefficients::<C, S>(&file.map_section(4)?, n_vars, domain_size, sink)?;
-        let a_query = read_g1_section::<C, S>(&file, 5, n_vars, check, sink)?;
-        let b_g1_query = read_g1_section::<C, S>(&file, 6, n_vars, check, sink)?;
+        let coeffs = stage("section 4 (coefficients)", || {
+            read_coefficients::<C, S>(&file.map_section(4)?, n_vars, domain_size, sink)
+        })?;
+        let query = |id: u32, n: usize, sink: &mut S| {
+            stage(format_args!("section {id}"), || {
+                read_g1_section::<C, S>(&file, id, n, check, sink)
+            })
+        };
+        let a_query = query(5, n_vars, sink)?;
+        let b_g1_query = query(6, n_vars, sink)?;
         // The header's three G2 subgroup checks are 50 us each, so they run beside the
         // section 7 decode and are reported in the order below, after any section error.
         let (b_g2_query, (beta2, (gamma2, delta2))) = rayon::join(
-            || read_g2_section::<C>(&file, 7, n_vars, check),
+            || {
+                stage("section 7", || {
+                    read_g2_section::<C>(&file, 7, n_vars, check)
+                })
+            },
             || {
                 rayon::join(
                     || check_g2::<C>(&beta_g2, 2, "beta_g2"),
@@ -729,8 +740,8 @@ impl<C: Curve> ProvingKey<C> {
             },
         );
         let b_g2_query = b_g2_query?;
-        let l_query = read_g1_section::<C, S>(&file, 8, n_vars - n_ic, check, sink)?;
-        let h_query = read_g1_section::<C, S>(&file, 9, domain_size, check, sink)?;
+        let l_query = query(8, n_vars - n_ic, sink)?;
+        let h_query = query(9, domain_size, sink)?;
 
         // Only the O(1) points are validated on load. The query sections are millions of
         // points on a real circuit and a subgroup check each would dominate key load, so
@@ -813,9 +824,9 @@ impl<C: Curve> ProvingKey<C> {
                 });
             }
         }
-        for (i, p) in ic.iter().enumerate() {
-            check_g1::<C>(p, 3, &format!("ic[{i}]"))?;
-        }
+        stage("section 3 (IC) checks", || {
+            (ic.iter().enumerate()).try_for_each(|(i, p)| check_g1::<C>(p, 3, &format!("ic[{i}]")))
+        })?;
         if options.blinding == Blinding::Require && gamma_g2 == delta_g2 {
             return Err(FormatError::Malformed {
                 section: 2,

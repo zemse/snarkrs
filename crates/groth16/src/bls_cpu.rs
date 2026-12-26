@@ -37,6 +37,7 @@ use crate::{MsmOutputs, ProveError, StageTimings};
 use snarkrs_field::bls12_381::raw::RawFr;
 use snarkrs_field::bls12_381::subgroup::{check_g1, check_g2, SubgroupError};
 use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Projective, G2Projective};
+use snarkrs_field::stages::stage;
 use snarkrs_field::{Domain, Field};
 use snarkrs_formats::{HBasis, ProvingKey};
 use snarkrs_msm::bls12_381::{
@@ -196,42 +197,55 @@ impl Strategy for Bls12_381 {
         let gnark = pk.h_basis == HBasis::GnarkBitReversed;
         let [hl_images, a_images, b_g2_images, b_g1_images] = key_glv_images(pk, domain.size());
         let q = &*pk;
+        let g1 = |of: &str, parts: &[&[_]], images| {
+            stage(format_args!("bases of {of}"), || {
+                G1Bases::from_parts_with(parts, images)
+            })
+        };
         let ((ntt, (a, b_g1)), (b_g2, hl)) = rayon::join(
             || {
                 rayon::join(
                     || {
-                        if gnark {
-                            // `1/t` on the odd coset is `-1/2`, folded into the coefficients.
-                            let half = Fr::from(2u64).inverse().expect("2 is a unit mod r");
-                            CosetNtt::with_coefficients(domain, shift, -half)
-                        } else {
-                            CosetNtt::new(domain, shift)
-                        }
+                        stage("NTT tables", || {
+                            if gnark {
+                                // `1/t` on the odd coset is `-1/2`, folded into the coefficients.
+                                let half = Fr::from(2u64).inverse().expect("2 is a unit mod r");
+                                CosetNtt::with_coefficients(domain, shift, -half)
+                            } else {
+                                CosetNtt::new(domain, shift)
+                            }
+                        })
                     },
                     || {
                         rayon::join(
-                            || G1Bases::from_parts_with(&[&q.a_query], a_images),
-                            || G1Bases::from_parts_with(&[&q.b_g1_query], b_g1_images),
+                            || g1("A", &[&q.a_query], a_images),
+                            || g1("B1", &[&q.b_g1_query], b_g1_images),
                         )
                     },
                 )
             },
             || {
                 rayon::join(
-                    || G2Bases::from_parts_with(&[&q.b_g2_query], b_g2_images),
-                    || G1Bases::from_parts_with(&[&q.h_query, &q.l_query], hl_images),
+                    || {
+                        stage("bases of B2", || {
+                            G2Bases::from_parts_with(&[&q.b_g2_query], b_g2_images)
+                        })
+                    },
+                    || g1("H and L", &[&q.h_query, &q.l_query], hl_images),
                 )
             },
         );
-        for q in [
-            &mut pk.a_query,
-            &mut pk.b_g1_query,
-            &mut pk.l_query,
-            &mut pk.h_query,
-        ] {
-            *q = Vec::new();
-        }
-        pk.b_g2_query = Vec::new();
+        stage("drop the queries", || {
+            for q in [
+                &mut pk.a_query,
+                &mut pk.b_g1_query,
+                &mut pk.l_query,
+                &mut pk.h_query,
+            ] {
+                *q = Vec::new();
+            }
+            pk.b_g2_query = Vec::new();
+        });
         Ok((
             ntt,
             BlsBases {
