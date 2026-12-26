@@ -37,7 +37,7 @@ use snarkrs_ceremony::{
     CeremonyCurve,
 };
 use snarkrs_field::{Curve, CurveId, PrimeField};
-use snarkrs_formats::{binfile::BinFile, zkey, ProvingKey};
+use snarkrs_formats::{zkey, Input, ProvingKey};
 use snarkrs_groth16::Backend;
 
 #[cfg(feature = "ceremony")]
@@ -538,7 +538,7 @@ impl Auto<'_> {
         residency: Residency,
         report: Report<'_>,
     ) -> Option<(BackendKind, Box<dyn OnePassLoad<C>>)> {
-        let header = zkey_header::<C>(zkey)?;
+        let header = zkey_header::<C>(&zkey.into())?;
         let n_vars = header.n_vars as usize;
         let of = |live| {
             let work = Workload {
@@ -650,7 +650,13 @@ fn ceremony(curve: CurveId, step: Step, power: Option<f64>, built: Built) -> Ask
 /// to the command, whose own open says what is wrong with it.
 #[cfg(feature = "ceremony")]
 pub fn ptau_power<C: CeremonyCurve>(ptau: &Path) -> Option<f64> {
-    Some(f64::from(Ptau::<C>::open(ptau).ok()?.power()))
+    ptau_power_io::<C>(&ptau.into())
+}
+
+/// [`ptau_power`] of a file at a path or in memory.
+#[cfg(feature = "ceremony")]
+pub fn ptau_power_io<C: CeremonyCurve>(ptau: &Input) -> Option<f64> {
+    Some(f64::from(Ptau::<C>::open_io(ptau).ok()?.power()))
 }
 
 /// log2 of the domain `speed`'s circuit would have for the scalar multiplications setup
@@ -660,7 +666,13 @@ pub fn ptau_power<C: CeremonyCurve>(ptau: &Path) -> Option<f64> {
 /// a hundredth of the setup.
 #[cfg(feature = "ceremony")]
 pub fn r1cs_power<C: CeremonyCurve>(r1cs: &Path) -> Option<f64> {
-    let r1cs = R1cs::<C>::open(r1cs).ok()?;
+    r1cs_power_io::<C>(&r1cs.into())
+}
+
+/// [`r1cs_power`] of a file at a path or in memory.
+#[cfg(feature = "ceremony")]
+pub fn r1cs_power_io<C: CeremonyCurve>(r1cs: &Input) -> Option<f64> {
+    let r1cs = R1cs::<C>::open_io(r1cs).ok()?;
     let ladders = ladders(r1cs.constraint_bytes().ok()?, &C::ID.r_le())?;
     Some((ladders.max(1.0) / 6.25).log2())
 }
@@ -710,12 +722,18 @@ fn ladders(constraints: &[u8], r: &[u8]) -> Option<f64> {
 /// The power of a zkey's domain, from its header.
 #[cfg(feature = "ceremony")]
 pub fn zkey_power<C: CeremonyCurve>(zkey: &Path) -> Option<f64> {
+    zkey_power_io::<C>(&zkey.into())
+}
+
+/// [`zkey_power`] of a file at a path or in memory.
+#[cfg(feature = "ceremony")]
+pub fn zkey_power_io<C: CeremonyCurve>(zkey: &Input) -> Option<f64> {
     let domain = zkey_header::<C>(zkey)?.domain_size;
     domain.checked_ilog2().map(f64::from)
 }
 
-fn zkey_header<C: Curve>(path: &Path) -> Option<zkey::Header<C>> {
-    let file = BinFile::open(path, zkey::MAGIC, zkey::MAX_VERSION).ok()?;
+fn zkey_header<C: Curve>(zkey: &Input) -> Option<zkey::Header<C>> {
+    let file = zkey.binfile(zkey::MAGIC, zkey::MAX_VERSION).ok()?;
     zkey::Header::<C>::read(file.unique_section(zkey::S_HEADER).ok()?).ok()
 }
 
@@ -723,8 +741,14 @@ fn zkey_header<C: Curve>(path: &Path) -> Option<zkey::Header<C>> {
 /// those more.
 #[cfg(feature = "ceremony")]
 pub fn challenge_power<C: CeremonyCurve>(challenge: &Path) -> Option<f64> {
+    challenge_power_io::<C>(&challenge.into())
+}
+
+/// [`challenge_power`] of a file at a path or in memory.
+#[cfg(feature = "ceremony")]
+pub fn challenge_power_io<C: CeremonyCurve>(challenge: &Input) -> Option<f64> {
     let per = (4 * C::SG1 + C::SG2) as u64;
-    let points = std::fs::metadata(challenge).ok()?.len() / per;
+    let points = challenge.reader().ok()?.total_len().ok()? / per;
     points.checked_ilog2().map(f64::from)
 }
 
@@ -732,8 +756,14 @@ pub fn challenge_power<C: CeremonyCurve>(challenge: &Path) -> Option<f64> {
 /// which follows the verifying key.
 #[cfg(feature = "ceremony")]
 pub fn bellman_power<C: CeremonyCurve>(params: &Path) -> Option<f64> {
+    bellman_power_io::<C>(&params.into())
+}
+
+/// [`bellman_power`] of a file at a path or in memory.
+#[cfg(feature = "ceremony")]
+pub fn bellman_power_io<C: CeremonyCurve>(params: &Input) -> Option<f64> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(params).ok()?;
+    let mut file = params.reader().ok()?;
     let mut count = |at: u64| {
         let mut n = [0u8; 4];
         file.seek(SeekFrom::Start(at)).ok()?;
@@ -1175,6 +1205,9 @@ mod tests {
         assert_eq!(zkey_power::<Bn254>(&zkey), power);
         bellman::export_bellman::<Bn254>(&zkey, &file("params")).unwrap();
         assert_eq!(bellman_power::<Bn254>(&file("params")), power);
+        let bytes = |path: &Path| Input::from(std::fs::read(path).unwrap());
+        assert_eq!(zkey_power_io::<Bn254>(&bytes(&zkey)), power);
+        assert_eq!(bellman_power_io::<Bn254>(&bytes(&file("params"))), power);
         fn phase_one<C: CeremonyCurve>(ptau: &Path, exported: &Path) {
             for p in [1, 4, 7] {
                 phase1::ptau_new::<C>(p, ptau).unwrap();
