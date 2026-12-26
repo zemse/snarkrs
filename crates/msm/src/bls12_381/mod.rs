@@ -73,8 +73,9 @@ const BATCH: usize = 1024;
 /// range pays another bucket reduction.
 const CHUNK_BUCKET_RATIO: usize = 8;
 
-/// Buckets a task of the reduction of a window more than one thread filled, as BN254's.
-const REDUCE_PART: usize = 1 << 11;
+/// Buckets a task of a window's reduction: every fill's buckets of that range added up and
+/// reduced.
+const REDUCE_PART: usize = 1 << 10;
 
 /// The bases of one MSM in the layout the bucket loop reads, two slots a base: slot `2i` is
 /// base `i` and slot `2i + 1` its GLV image. The scalar fill's bases are their raw affine
@@ -650,12 +651,9 @@ fn window_fill<P: MsmCurve>(
 
 /// The window's sum over the threads' `fills` of it: `sum_j (j + 1) B_j`, `B_j` the buckets
 /// `j group` to `(j + 1) group - 1` of all of them. A bucket's first fill is a copy, so the
-/// fills together make the additions one over all their entries would have. More than one
-/// is added up and reduced `part` buckets a task.
+/// fills together make the additions one over all their entries would have. They are added up
+/// and reduced `part` buckets a task.
 fn sum_fills<P: BlsCurve>(mut fills: Vec<BucketFill<P>>, group: usize, part: usize) -> Xyzz<P::F> {
-    if let [fill] = &mut fills[..] {
-        return fill.running_sum_grouped(group);
-    }
     fills.par_iter_mut().for_each(BucketFill::settle_affine);
     let n_buckets = fills.first().map_or(0, BucketFill::len);
     let part = part.min(n_buckets).max(1);
@@ -666,6 +664,10 @@ fn sum_fills<P: BlsCurve>(mut fills: Vec<BucketFill<P>>, group: usize, part: usi
         .into_par_iter()
         .map(|p| {
             let lo = p * part;
+            if let [fill] = &fills[..] {
+                let (weighted, plain) = fill.range_sums(lo..lo + part, group);
+                return [weighted, plain];
+            }
             let mut sum = BucketFill::<P>::new(part, BATCH.min(part / 2));
             for fill in &fills {
                 for b in 0..part {
@@ -765,7 +767,14 @@ fn msm_scan<P: MsmCurve>(
                 let copies = window_copies(w, c, bits);
                 window_fill(fill, bases, scan, range, w, c, copies, work)
             },
-            |w, fills| sum_fills(fills, window_copies(w, c, bits), REDUCE_PART),
+            |w, fills, last| {
+                // One fill in one part while there is other work: a part costs inversions.
+                let part = match fills.len() {
+                    1 if !last => n_buckets,
+                    _ => REDUCE_PART,
+                };
+                sum_fills(fills, window_copies(w, c, bits), part)
+            },
         ))
     } else {
         let ranges = ranges(m, c, windows, threads);
@@ -1245,6 +1254,8 @@ mod tests {
                 let want = P::projective(&one.running_sum_grouped(group));
                 let got = P::projective(&sum_fills(fills, group, part));
                 assert_eq!(got, want, "{n_buckets} buckets, part {part}, group {group}");
+                let got = P::projective(&sum_fills(vec![one], group, part));
+                assert_eq!(got, want, "one of {n_buckets}, part {part}, group {group}");
             }
         }
     }

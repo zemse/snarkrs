@@ -41,9 +41,6 @@ const MAX_SHIFTED_WINDOW: u32 = 16;
 /// Scalars a piece of a window: what a thread claims at a time.
 const PIECE: usize = 1 << 12;
 
-/// Buckets a task of the reduction, [`sum_fills`]'s `part`.
-const REDUCE_PART: usize = 1 << 10;
-
 /// Bases a task of [`ShiftedBases::new`].
 const SHIFT_CHUNK: usize = 1 << 10;
 

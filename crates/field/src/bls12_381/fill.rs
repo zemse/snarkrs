@@ -317,6 +317,17 @@ impl<P: BlsCurve> BucketFill<P> {
         segmented_running_sum(&self.xy, &self.occupied, group, true)
     }
 
+    /// [`Self::running_sums`] of buckets `range` alone, as if they were the whole set. After
+    /// [`Self::settle_affine`].
+    pub fn range_sums(
+        &self,
+        range: core::ops::Range<usize>,
+        group: usize,
+    ) -> (Xyzz<P::F>, Xyzz<P::F>) {
+        debug_assert!(self.pending.is_empty() && self.side.is_none());
+        segmented_running_sum(&self.xy[range.clone()], &self.occupied[range], group, true)
+    }
+
     /// [`Self::settle`], then every side bucket folded into its affine one, so
     /// [`Self::bucket`] has no side part.
     pub fn settle_affine(&mut self) {

@@ -1733,7 +1733,8 @@ impl<F, S> Gang<F, S> {
 
 /// All `windows` of an MSM through a batch-affine fill, on `threads` threads of the pool:
 /// `new` starts a thread's fill of a window, `fill` adds a point range of a window to it,
-/// and `close` sums the fills of a window.
+/// and `close` sums the fills of a window, told whether every piece of the MSM is claimed,
+/// so that threads may be idle beside it.
 ///
 /// The tasks are not the windows. A window is a list of pieces of `grain` points, and a
 /// thread takes a whole window that nobody has started while there is one, then joins
@@ -1752,7 +1753,7 @@ fn ganged_windows<F: Send, S: Send + Sync>(
     grain: usize,
     new: impl Fn(usize) -> F + Sync,
     fill: impl Fn(&mut F, core::ops::Range<usize>, usize) + Sync,
-    close: impl Fn(usize, Vec<F>) -> S + Sync,
+    close: impl Fn(usize, Vec<F>, bool) -> S + Sync,
 ) -> Vec<S> {
     let pieces = m.div_ceil(grain);
     let gangs: Vec<Gang<F, S>> = (0..windows).map(|_| Gang::new()).collect();
@@ -1785,8 +1786,9 @@ fn ganged_windows<F: Send, S: Send + Sync>(
                 fill(mine.get_or_insert_with(|| new(w)), range, w);
             }
             if let Some(fills) = gang.leave(mine, pieces) {
+                let claimed = |g: &Gang<F, S>| g.next.load(Ordering::Relaxed) >= pieces;
                 // Closed once, by this thread.
-                let _ = gang.sum.set(close(w, fills));
+                let _ = gang.sum.set(close(w, fills, gangs.iter().all(claimed)));
             }
         }
     };
@@ -1823,7 +1825,7 @@ where
         grain,
         |_| BatchFill::new(n_buckets, batch_size(n_buckets)),
         |fill, range, w| window_fill(fill, bases, scan, range, w, c, work),
-        |_, mut fills| {
+        |_, mut fills, _| {
             merge_fills(&mut fills);
             // No fill at all is an MSM of no points.
             let sum = fills.first().map_or(Xyzz::ZERO, |fill| {
@@ -2054,7 +2056,7 @@ where
             grain,
             |w| P::new_fill(prep, bases, &scan, w, c),
             |fill, range, w| P::fill(fill, &scan, range, w, c, work),
-            |_, fills| P::close(fills),
+            |_, fills, _| P::close(fills),
         )
     } else if batched {
         ganged_batch(bases, &scan, c, work, threads, grain)
