@@ -42,7 +42,7 @@ use snarkrs_field::{Domain, Field};
 use snarkrs_formats::{HBasis, ProvingKey};
 use snarkrs_msm::bls12_381::{
     msm_grouped_on, msm_shifted, msm_view_on, BasesView, G1Bases, G2Bases, Groups, MsmCurve,
-    ShiftedG1,
+    ShiftedG1, Work,
 };
 use snarkrs_ntt::bls12_381::CosetNtt;
 use web_time::Instant;
@@ -70,9 +70,10 @@ fn msm_threads() -> usize {
 /// one bucket set a thread is as many additions as the plain MSM's windows.
 const SHIFTED_MIN: usize = 1 << 15;
 
-/// Which of the queries, H and L together, A, B in G2 and B in G1, keep their GLV images
-/// stored, from what each image set takes (`bytes`, zero where the IFMA rows carry them
-/// anyway): in that order, each if it fits what the ones before left of the budget. A query
+/// Which of the queries, H and L together, A, B in G2 and B in G1, may keep their GLV images
+/// stored ([`BlsBases::store_images`] says when), from what each image set takes (`bytes`,
+/// zero where the IFMA rows carry them anyway): in that order, each if it fits what the ones
+/// before left of the budget. A query
 /// without them makes each image as the fill reads it, one field multiplication a slot, so
 /// storing them is memory for speed, sized as BN254's shifted bases are: `G16_BLS_GLV_IMAGES`
 /// is `0` for none, `1` for all, a limit in MiB, or `auto` (the default) for what `spare`,
@@ -89,7 +90,7 @@ fn glv_images(bytes: [usize; 4], policy: MemPolicy, spare: Option<usize>) -> [bo
 
 /// [`glv_images`] for `pk`: the image bytes of its four queries, and what may be spent once a
 /// proof's working set is counted out: stage 0's three vectors, the private witness behind
-/// H, the scans' two 20-byte entries a base, the bases' own coordinates (as many bytes as
+/// H, the scans' two 20-byte entries a base, the bases' own coordinates (twice the bytes of
 /// their images) and room for the bucket arrays.
 fn key_glv_images(pk: &ProvingKey<Bls12_381>, n: usize) -> [bool; 4] {
     let hl = pk.h_query.len() + pk.l_query.len();
@@ -105,7 +106,7 @@ fn key_glv_images(pk: &ProvingKey<Bls12_381>, n: usize) -> [bool; 4] {
             let bases = hl + pk.a_query.len() + pk.b_g2_query.len() + pk.b_g1_query.len();
             let (n, m) = (n as u64, pk.n_vars as u64);
             let images: u64 = bytes.iter().map(|&b| b as u64).sum();
-            spare_after(3 * 32 * n + 32 * m + 40 * bases as u64 + images + (256 << 20))
+            spare_after(3 * 32 * n + 32 * m + 40 * bases as u64 + 2 * images + (256 << 20))
         })
         .flatten();
     glv_images(bytes, policy, spare)
@@ -144,6 +145,33 @@ pub(crate) struct BlsBases {
     /// `G16_BLS_MSM_SHIFTED` asked and it fit. H then runs alone through it, under either
     /// `Work`, and L as a witness MSM.
     h_shifted: Option<ShiftedG1>,
+    /// Which of `hl`, `a`, `b_g2` and `b_g1` may store their GLV images: [`glv_images`].
+    images: [bool; 4],
+}
+
+impl BlsBases {
+    /// Stores the images a witness MSM reads that is not grouped, A's, B's in both groups and
+    /// L's, where there is room for them and they are not stored yet. A grouped one reads
+    /// none, so a key makes these at its first proof that is not grouped, which may be never,
+    /// and at prepare under constant work, which never groups. Every MSM is right without
+    /// them: one that finds no image makes it.
+    fn store_images(&self) {
+        let [hl, a, b_g2, b_g1] = self.images;
+        rayon::join(
+            || {
+                rayon::join(
+                    || a.then(|| self.a.store_images(0)),
+                    || b_g2.then(|| self.b_g2.store_images(0)),
+                )
+            },
+            || {
+                rayon::join(
+                    || b_g1.then(|| self.b_g1.store_images(0)),
+                    || hl.then(|| self.hl.store_images(1)),
+                )
+            },
+        );
+    }
 }
 
 impl CosetTransform<Fr> for &CosetNtt {
@@ -195,11 +223,11 @@ impl Strategy for Bls12_381 {
             }
         }
         let gnark = pk.h_basis == HBasis::GnarkBitReversed;
-        let [hl_images, a_images, b_g2_images, b_g1_images] = key_glv_images(pk, domain.size());
+        let images = key_glv_images(pk, domain.size());
         let q = &*pk;
-        let g1 = |of: &str, parts: &[&[_]], images| {
+        let g1 = |of: &str, parts: &[&[_]]| {
             stage(format_args!("bases of {of}"), || {
-                G1Bases::from_parts_with(parts, images)
+                G1Bases::from_parts_with(parts, false)
             })
         };
         let ((ntt, (a, b_g1)), (b_g2, hl)) = rayon::join(
@@ -216,22 +244,24 @@ impl Strategy for Bls12_381 {
                             }
                         })
                     },
-                    || {
-                        rayon::join(
-                            || g1("A", &[&q.a_query], a_images),
-                            || g1("B1", &[&q.b_g1_query], b_g1_images),
-                        )
-                    },
+                    || rayon::join(|| g1("A", &[&q.a_query]), || g1("B1", &[&q.b_g1_query])),
                 )
             },
             || {
                 rayon::join(
                     || {
                         stage("bases of B2", || {
-                            G2Bases::from_parts_with(&[&q.b_g2_query], b_g2_images)
+                            G2Bases::from_parts_with(&[&q.b_g2_query], false)
                         })
                     },
-                    || g1("H and L", &[&q.h_query, &q.l_query], hl_images),
+                    || {
+                        let hl = g1("H and L", &[&q.h_query, &q.l_query]);
+                        // H is dense whatever the witness is.
+                        if images[0] {
+                            hl.store_images(0);
+                        }
+                        hl
+                    },
                 )
             },
         );
@@ -254,12 +284,16 @@ impl Strategy for Bls12_381 {
                 b_g2,
                 hl,
                 h_shifted: None,
+                images,
             },
         ))
     }
 
     fn precompute(c: &mut CpuCircuit<Bls12_381>, policy: MemPolicy) {
         c.bases.h_shifted = c.shifted_h(policy);
+        if c.work == Work::Constant {
+            c.bases.store_images();
+        }
     }
 
     fn plan(c: &CpuCircuit<Bls12_381>) -> &CosetNtt {
@@ -299,10 +333,13 @@ impl Strategy for Bls12_381 {
             )));
         }
         let b = &c.bases;
-        let (hv, lv) = (b.hl.view(0..c.h_len), b.hl.view(c.h_len..b.hl.len()));
         let start = Instant::now();
         let groups = c.groups(witness);
+        if groups.is_none() {
+            b.store_images();
+        }
         let (groups, n_pub) = (groups.as_ref(), c.pk.n_public + 1);
+        let (hv, lv) = (b.hl.view(0..c.h_len), b.hl.view(c.h_len..b.hl.len()));
         let ((a_g1, b_g2), ((b_g1, l_g1), h_g1)): (
             (G1Projective, G2Projective),
             ((G1Projective, G1Projective), G1Projective),
@@ -423,6 +460,9 @@ impl CpuCircuit<Bls12_381> {
         let b = &self.bases;
         let start = Instant::now();
         let groups = self.groups(witness);
+        if groups.is_none() {
+            b.store_images();
+        }
         let (groups, n_pub) = (groups.as_ref(), self.pk.n_public + 1);
         let merged = groups.is_none() && b.h_shifted.is_none();
         if merged {
@@ -477,7 +517,6 @@ mod tests {
     use snarkrs_field::One;
     use snarkrs_field::Zero;
     use snarkrs_formats::Matrix;
-    use snarkrs_msm::bls12_381::Work;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     mod resources {
@@ -622,9 +661,7 @@ mod tests {
             return;
         };
         let mut bare = CpuCircuit::<Bls12_381>::new(pk).unwrap();
-        bare.bases.a = G1Bases::from_parts_with(&[&pk2.a_query], false);
-        bare.bases.b_g1 = G1Bases::from_parts_with(&[&pk2.b_g1_query], false);
-        bare.bases.b_g2 = G2Bases::from_parts_with(&[&pk2.b_g2_query], false);
+        bare.bases.images = [false; 4];
         bare.bases.hl = G1Bases::from_parts_with(&[&pk2.h_query, &pk2.l_query], false);
         let mut stored = CpuCircuit::<Bls12_381>::new(pk2).unwrap();
         let n = bare.pk.n_vars;
@@ -638,6 +675,53 @@ mod tests {
             let b = crate::prove::prove_trace(&stored, &w, &mut t).unwrap();
             assert!(crate::trace::diff(&a, &b).is_empty(), "{work:?}");
         }
+    }
+
+    /// The witness queries' images are made by the first proof that is not grouped and not
+    /// before, at prepare under constant work, and a prover that has seen either kind of
+    /// witness, in either order, proves both.
+    #[test]
+    fn images_wait_for_a_witness_that_reads_them() {
+        let (Some(pk), Some(pk2)) = (tiny_key(), tiny_key()) else {
+            return;
+        };
+        let mut c = CpuCircuit::<Bls12_381>::new(pk).unwrap();
+        let mut constant = CpuCircuit::<Bls12_381>::new(pk2).unwrap();
+        c.bases.images = [true; 4];
+        constant.bases.images = [true; 4];
+        if !c.bases.a.raw() {
+            return;
+        }
+        let held = |c: &CpuCircuit<Bls12_381>| {
+            let b = &c.bases;
+            [b.a.bytes(), b.b_g1.bytes(), b.b_g2.bytes(), b.hl.bytes()]
+        };
+        let (n, n_l) = (c.pk.n_vars, c.bases.hl.len() - c.h_len);
+        let none = held(&c);
+        let all = [
+            none[0] + G1Bases::image_bytes(n),
+            none[1] + G1Bases::image_bytes(n),
+            none[2] + G2Bases::image_bytes(n),
+            none[3] + G1Bases::image_bytes(n_l),
+        ];
+        let mut rng = ark_std::test_rng();
+        let mut w: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+        w[0] = Fr::one();
+        let mut t = StageTimings::default();
+        let mut trace =
+            |c: &CpuCircuit<Bls12_381>| crate::prove::prove_trace(c, &w, &mut t).unwrap();
+        c.group = Some(true);
+        let grouped = trace(&c);
+        assert_eq!(held(&c), none);
+        for group in [false, true, false] {
+            c.group = Some(group);
+            assert!(crate::trace::diff(&trace(&c), &grouped).is_empty());
+            assert_eq!(held(&c), all);
+        }
+        constant.work = Work::Constant;
+        Bls12_381::precompute(&mut constant, MemPolicy::Off);
+        assert_eq!(held(&constant), all);
+        assert!(crate::trace::diff(&trace(&constant), &grouped).is_empty());
     }
 
     /// H through its shifted table is the plain MSM's point: the deterministic trace is

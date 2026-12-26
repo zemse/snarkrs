@@ -437,7 +437,7 @@ fn msm_case<P: MsmCurve<ScalarField = Fr>>(n: usize, seed: u64) {
     let fast = Bases::new(&pts);
     assert!(!fast.rows.is_empty() && fast.xy.is_empty());
     let slow = Bases::scalar_only(&pts);
-    assert!(slow.rows.is_empty() && slow.xy.len() == 2 * n);
+    assert!(slow.rows.is_empty() && slow.xy.len() == n);
     let v = Fr::rand(&mut rng);
     let patterns: [(&str, Vec<Fr>); 6] = [
         ("random", (0..n).map(|_| Fr::rand(&mut rng)).collect()),
@@ -465,7 +465,8 @@ fn rows_case<P: MsmCurve + IfmaCurve>(n: usize, seed: u64) {
     let mut pts = rand_points::<P>(n, &mut rng);
     pts[n / 2] = Affine::identity();
     let slow = Bases::scalar_only(&pts);
-    let (want, skew) = pack::<P>(&slow.xy).unwrap();
+    let slots: Vec<[P::F; 2]> = (0..2 * n).map(|s| slow.all().slot(s)).collect();
+    let (want, skew) = pack::<P>(&slots).unwrap();
     let fast = Bases::from_parts(&[&pts[..n / 3], &pts[n / 3..]]);
     let len = 2 * n * fast.row;
     assert_eq!(fast.row, 2 * P::L::LIMBS);

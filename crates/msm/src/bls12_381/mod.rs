@@ -46,8 +46,10 @@ use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ec::AffineRepr;
 use ark_ff::{PrimeField, Zero};
 use rayon::prelude::*;
+use std::sync::OnceLock;
+
 use snarkrs_field::bls12_381::fill::BucketFill;
-use snarkrs_field::bls12_381::point::{glv_endo, BlsCurve, Xyzz, GLV_LAMBDA};
+use snarkrs_field::bls12_381::point::{glv_mul_x, BlsCurve, Xyzz, GLV_LAMBDA};
 use snarkrs_field::bls12_381::subgroup::SubgroupError;
 use snarkrs_field::bls12_381::{g1, g2, Fr};
 use snarkrs_field::mont::MontField;
@@ -74,16 +76,19 @@ const CHUNK_BUCKET_RATIO: usize = 8;
 /// Buckets a task of the reduction of a window more than one thread filled, as BN254's.
 const REDUCE_PART: usize = 1 << 11;
 
-/// The bases of one MSM in the layout the bucket loop reads: for base `i`, its raw affine
-/// coordinates at `2i` and its GLV image at `2i + 1`, or, built [`Bases::from_parts_with`]
-/// no images, the coordinates alone at `i` and the image made as a slot is read. A base at
-/// infinity is stored as zeros and flagged in `infinity`.
+/// The bases of one MSM in the layout the bucket loop reads, two slots a base: slot `2i` is
+/// base `i` and slot `2i + 1` its GLV image. The scalar fill's bases are their raw affine
+/// coordinates and, beside them, the images' x, whose y is the base's own; an x that is not
+/// stored is made as its slot is read. A base at infinity is stored as zeros and flagged in
+/// `infinity`.
 pub struct Bases<P: BlsCurve> {
     /// Empty where `rows` holds the slots: the IFMA fill reads nothing else.
     xy: Vec<[P::F; 2]>,
-    /// Whether `xy` holds a base alone, its image made on each read: one more field
-    /// multiplication a slot read, for half the scalar fill's bytes.
-    bare: bool,
+    /// The images' x of the first part of the bases, up to `split`, and of the rest, each
+    /// empty until [`Bases::store_images`]: a field multiplication less a slot read, for half
+    /// as many bytes again as the coordinates.
+    images: [OnceLock<Vec<P::F>>; 2],
+    split: usize,
     infinity: Vec<bool>,
     /// The slots as [`MsmCurve::pack_parts`] lays them out, `row` u64 each from element `skew`
     /// on, which is a cache line boundary; empty where the IFMA fill does not run.
@@ -95,14 +100,23 @@ pub struct Bases<P: BlsCurve> {
 /// A contiguous range of a [`Bases`], which is what [`msm`] reads.
 pub struct BasesView<'a, P: BlsCurve> {
     xy: &'a [[P::F; 2]],
-    /// As [`Bases::bare`]: slot `s` is `xy[s / 2]`, its GLV image when `s` is odd.
-    bare: bool,
+    /// `None` where there are no images: slot `s` is `xy[s]`.
+    images: Option<Images<'a, P::F>>,
     infinity: &'a [bool],
     rows: &'a [u64],
     /// Whether the scalars the view is summed under are public ([`msm_affine_public`]).
     /// Only the IFMA fill asks.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     public: bool,
+}
+
+/// Where a view's images' x are: `lo` those of the first `split` bases and `hi` of the rest,
+/// either of them empty if it is not stored.
+#[derive(Clone, Copy)]
+struct Images<'a, F> {
+    lo: &'a [F],
+    hi: &'a [F],
+    split: usize,
 }
 
 impl<P: BlsCurve> Clone for BasesView<'_, P> {
@@ -121,15 +135,19 @@ impl<P: BlsCurve> BasesView<'_, P> {
     /// read is the scan's, so under [`Work::Constant`] the key's alone.
     #[inline(always)]
     fn slot(&self, s: usize) -> [P::F; 2] {
-        if !self.bare {
+        let Some(images) = self.images else {
             return self.xy[s];
-        }
-        let p = self.xy[s / 2];
+        };
+        let i = s / 2;
+        let [x, y] = self.xy[i];
         if s & 1 == 0 {
-            p
-        } else {
-            glv_endo::<P>(p)
+            return [x, y];
         }
+        let stored = match i.checked_sub(images.split) {
+            None => images.lo.get(i),
+            Some(i) => images.hi.get(i),
+        };
+        [stored.copied().unwrap_or_else(|| glv_mul_x::<P>(x)), y]
     }
 
     pub fn is_empty(&self) -> bool {
@@ -249,27 +267,28 @@ impl<P: MsmCurve> Bases<P> {
         Self::build(parts, true, true)
     }
 
-    /// [`Self::from_parts`], the GLV images stored only if `images`; see [`Self::image_bytes`].
-    /// The IFMA fill's rows always carry them.
+    /// [`Self::from_parts`], the GLV images stored only if `images`; see [`Self::image_bytes`]
+    /// and [`Self::store_images`]. The IFMA fill's rows always carry them.
     pub fn from_parts_with(parts: &[&[Affine<P>]], images: bool) -> Self {
         Self::build(parts, true, images)
     }
 
-    /// The bytes storing the GLV images of `n` bases adds to a [`Bases`]: half its scalar
-    /// layout, nothing where the IFMA fill's rows are built instead.
+    /// The bytes storing the GLV images of `n` bases adds to a [`Bases`]: an x a base,
+    /// nothing where the IFMA fill's rows are built instead.
     pub fn image_bytes(n: usize) -> usize {
         #[cfg(target_arch = "x86_64")]
         if ifma::available() {
             return 0;
         }
-        n * core::mem::size_of::<[P::F; 2]>()
+        n * core::mem::size_of::<P::F>()
     }
 
     /// [`Self::from_parts`], with `packed` false for the raw coordinates even where the
-    /// IFMA fill runs, and `images` false for the bare layout.
+    /// IFMA fill runs, and `images` false for those alone.
     fn build(parts: &[&[Affine<P>]], packed: bool, images: bool) -> Self {
         let n = parts.iter().map(|p| p.len()).sum();
         let mut infinity = vec![false; n];
+        let split = parts.first().map_or(0, |p| p.len());
         let packed = packed
             .then(|| {
                 stage(format_args!("  {n} bases: IFMA rows"), || {
@@ -291,46 +310,48 @@ impl<P: MsmCurve> Bases<P> {
             }
             return Bases {
                 xy: Vec::new(),
-                bare: false,
+                images: Default::default(),
+                split,
                 infinity,
                 rows,
                 row,
                 skew,
             };
         }
-        let per = if images { 2 } else { 1 };
-        let mut xy = stage(format_args!("  {n} bases x {per}: allocate"), || {
-            room::zeroed::<[P::F; 2]>(per * n)
+        let mut xy = stage(format_args!("  {n} bases: allocate"), || {
+            room::zeroed::<[P::F; 2]>(n)
         });
         let mut at = 0;
         for points in parts {
             let len = points.len();
-            xy[per * at..per * (at + len)]
-                .par_chunks_mut(per * 1024)
+            xy[at..at + len]
+                .par_chunks_mut(1024)
                 .zip(infinity[at..at + len].par_chunks_mut(1024))
                 .zip(points.par_chunks(1024))
                 .for_each(|((xy, inf), pts)| {
-                    for ((slots, i), p) in xy.chunks_exact_mut(per).zip(inf).zip(pts) {
+                    for ((xy, i), p) in xy.iter_mut().zip(inf).zip(pts) {
                         *i = p.is_zero();
                         if !p.is_zero() {
-                            let raw = P::raw_xy(p);
-                            slots[0] = raw;
-                            if images {
-                                slots[1] = glv_endo::<P>(raw);
-                            }
+                            *xy = P::raw_xy(p);
                         }
                     }
                 });
             at += len;
         }
-        Bases {
+        let bases = Bases {
             xy,
-            bare: !images,
+            images: Default::default(),
+            split,
             infinity,
             rows: Vec::new(),
             row: 0,
             skew: 0,
+        };
+        if images {
+            bases.store_images(0);
+            bases.store_images(1);
         }
+        bases
     }
 
     /// [`Self::new`] without the IFMA rows, so every MSM on it takes the scalar fill.
@@ -355,9 +376,40 @@ impl<P: BlsCurve> Bases<P> {
         self.rows.is_empty()
     }
 
+    /// Stores the GLV images of part `part`, 0 the first the bases were built of and 1 all
+    /// after it, for every view taken from now on, if they are not and the bases are raw.
+    pub fn store_images(&self, part: usize) {
+        if !self.raw() || self.images[part].get().is_some() {
+            return;
+        }
+        let xy = match part {
+            0 => &self.xy[..self.split],
+            _ => &self.xy[self.split..],
+        };
+        let mut images = room::zeroed::<P::F>(xy.len());
+        stage(format_args!("  {} images", xy.len()), || {
+            images
+                .par_chunks_mut(1024)
+                .zip(xy.par_chunks(1024))
+                .for_each(|(images, xy)| {
+                    for (image, [x, _]) in images.iter_mut().zip(xy) {
+                        if !x.is_zero() {
+                            *image = glv_mul_x::<P>(*x);
+                        }
+                    }
+                });
+        });
+        // Not `get_or_init`: while it waited for the pool above, this thread may have taken
+        // up another proof's MSM that is after the same images, which would wait for itself.
+        // Two proofs at once may both make them, and the first to be done stores its own.
+        let _ = self.images[part].set(images);
+    }
+
     /// Bytes held.
     pub fn bytes(&self) -> usize {
+        let images = self.images.iter().filter_map(|i| i.get());
         self.xy.len() * core::mem::size_of::<[P::F; 2]>()
+            + images.map(Vec::len).sum::<usize>() * core::mem::size_of::<P::F>()
             + self.infinity.len()
             + self.rows.len() * 8
     }
@@ -369,15 +421,23 @@ impl<P: BlsCurve> Bases<P> {
         } else {
             &self.rows[self.skew..][2 * range.start * self.row..2 * range.end * self.row]
         };
-        let per = if self.bare { 1 } else { 2 };
         let xy = if self.xy.is_empty() {
             &[][..]
         } else {
-            &self.xy[per * range.start..per * range.end]
+            &self.xy[range.clone()]
+        };
+        let stored = |part: usize, from: usize, to: usize| {
+            self.images[part].get().map_or(&[][..], |x| &x[from..to])
+        };
+        let (from, to, split) = (range.start, range.end, self.split);
+        let images = Images {
+            lo: stored(0, from.min(split), to.min(split)),
+            hi: stored(1, from.max(split) - split, to.max(split) - split),
+            split: split.clamp(from, to) - from,
         };
         BasesView {
             xy,
-            bare: self.bare,
+            images: Some(images),
             infinity: &self.infinity[range],
             rows,
             public: false,
@@ -408,7 +468,7 @@ impl<P: BlsCurve> Bases<P> {
 /// time and allocation size follow how many witness entries are zero.
 pub use snarkrs_field::Work;
 
-/// The scalars that reach the buckets: `idx[k]` is the slot in [`Bases::xy`] that the
+/// The scalars that reach the buckets: `idx[k]` is the slot of the [`Bases`] that the
 /// half-scalar `val[k]` multiplies. Bases at infinity are already gone, and under
 /// [`Work::Variable`] zero scalars and zero halves too.
 struct Scan {
@@ -824,7 +884,7 @@ fn below_lambda<P: MsmCurve>(
     let view = BasesView {
         xy: &xy,
         // A slot is a base: no image is read.
-        bare: false,
+        images: None,
         // The scan has dropped the bases at infinity, and nothing past it asks.
         infinity: &[],
         rows: if rows.is_empty() {
@@ -1070,8 +1130,8 @@ mod tests {
     }
 
     /// Bases built without their GLV images sum to what the stored layout sums to, ark's,
-    /// on both kinds of work, over the whole set and a range of two parts, and hold half its
-    /// scalar bytes.
+    /// on both kinds of work, over the whole set and ranges that hold and that split the two
+    /// parts, and so do bases with either part's images or, stored late, both.
     fn bare_bases_match_stored<P: MsmCurve<ScalarField = Fr>>(n: usize) {
         let mut rng = StdRng::seed_from_u64(7);
         let b = rand_points::<P>(n, &mut rng);
@@ -1080,22 +1140,36 @@ mod tests {
         let stored = Bases::from_parts_with(&[lo, hi], true);
         let bare = Bases::from_parts_with(&[lo, hi], false);
         if Bases::<P>::image_bytes(n) > 0 {
-            assert!(bare.bare && !stored.bare);
             assert_eq!(stored.bytes() - bare.bytes(), Bases::<P>::image_bytes(n));
         }
-        let want = Projective::<P>::msm_unchecked(&b, &s);
-        let r = n / 4..n - 3;
-        let want_r = Projective::<P>::msm_unchecked(&b[r.clone()], &s[r.clone()]);
-        for work in [Work::Variable, Work::Constant] {
-            assert_eq!(msm_view_with(bare.all(), &s, work), want, "n {n} {work:?}");
-            assert_eq!(
-                msm_view_with(stored.all(), &s, work),
-                want,
-                "n {n} {work:?}"
-            );
-            let got = msm_view_with(bare.view(r.clone()), &s[r.clone()], work);
-            assert_eq!(got, want_r, "n {n} {work:?} range");
+        let ranges = [0..n, n / 4..n - 3, 0..n / 3, n / 3..n, n / 2..n];
+        let want = ranges
+            .clone()
+            .map(|r| Projective::<P>::msm_unchecked(&b[r.clone()], &s[r]));
+        let check = |bases: &Bases<P>, what: &str| {
+            for (r, want) in ranges.iter().zip(&want) {
+                for work in [Work::Variable, Work::Constant] {
+                    let got = msm_view_with(bases.view(r.clone()), &s[r.clone()], work);
+                    assert_eq!(got, *want, "n {n} {work:?} {r:?} {what}");
+                }
+            }
+        };
+        check(&stored, "stored");
+        check(&bare, "bare");
+        for part in [0, 1] {
+            let one = Bases::from_parts_with(&[lo, hi], false);
+            one.store_images(part);
+            check(&one, ["the first part's", "the rest's"][part]);
         }
+        // From several threads at once, as two first proofs would, and once more.
+        rayon::scope(|scope| {
+            for part in [0, 1, 0, 1] {
+                let bare = &bare;
+                scope.spawn(move |_| bare.store_images(part));
+            }
+        });
+        assert_eq!(stored.bytes(), bare.bytes());
+        check(&bare, "stored late");
     }
 
     #[test]

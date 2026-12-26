@@ -14,12 +14,12 @@ use ark_ec::short_weierstrass::Projective;
 use ark_ff::Zero;
 use rayon::prelude::*;
 use snarkrs_field::bls12_381::fill::BucketFill;
-use snarkrs_field::bls12_381::point::{glv_endo, Xyzz};
+use snarkrs_field::bls12_381::point::{glv_mul_x, Xyzz};
 use snarkrs_field::bls12_381::Fr;
 use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::RawField;
 
-use super::{msm_scan, prescan, BasesView, MsmCurve, Work, BATCH, RECODE_BITS};
+use super::{msm_scan, prescan, BasesView, Images, MsmCurve, Work, BATCH, RECODE_BITS};
 #[cfg(test)]
 use crate::groups::{distinct, GROUP_CAP};
 use crate::wipe::Wiped;
@@ -28,71 +28,77 @@ use crate::wipe::Wiped;
 /// BLS12-381.
 pub type Groups = crate::groups::Groups<Fr, false>;
 
+/// The sum of each group's bases, its GLV image's x, and whether it is the identity.
+struct Sums<P: MsmCurve> {
+    xy: Wiped<[P::F; 2]>,
+    images: Wiped<P::F>,
+    infinity: Wiped<bool>,
+}
+
 /// Each group's sum of its bases, scalar `i`'s base being `bases[i - from]` and a scalar
-/// below `from` having none: both GLV slots of every sum, and which sums are the identity.
+/// below `from` having none.
 /// Batched affine additions, a round a member: the groups of a task are of one length but
 /// for the bases at infinity, so a round holds one addition a group.
-fn sums<P: MsmCurve>(
-    bases: BasesView<'_, P>,
-    groups: &Groups,
-    from: usize,
-) -> (Wiped<[P::F; 2]>, Wiped<bool>) {
+fn sums<P: MsmCurve>(bases: BasesView<'_, P>, groups: &Groups, from: usize) -> Sums<P> {
     let n = groups.len();
-    let mut xy: Wiped<[P::F; 2]> = vec![[P::F::ZERO; 2]; 2 * n].into();
+    let mut xy: Wiped<[P::F; 2]> = vec![[P::F::ZERO; 2]; n].into();
+    let mut images: Wiped<P::F> = vec![P::F::ZERO; n].into();
     let mut infinity: Wiped<bool> = vec![true; n].into();
     let mut parts = Vec::new();
     let (mut xy_rest, mut inf_rest) = (&mut xy[..], &mut infinity[..]);
+    let mut im_rest = &mut images[..];
     for task in groups.tasks() {
-        let (x, xr) = xy_rest.split_at_mut(2 * task.len());
+        let (x, xr) = xy_rest.split_at_mut(task.len());
+        let (m, mr) = im_rest.split_at_mut(task.len());
         let (i, ir) = inf_rest.split_at_mut(task.len());
-        (xy_rest, inf_rest) = (xr, ir);
-        parts.push((task, x, i));
+        (xy_rest, im_rest, inf_rest) = (xr, mr, ir);
+        parts.push((task, x, m, i));
     }
-    parts.into_par_iter().for_each(|(task, xy, infinity)| {
-        let mut fill = BucketFill::<P>::new(task.len(), BATCH);
-        let longest = groups.group(task.start).len();
-        for k in 0..longest {
-            for g in task.clone() {
-                let Some(&m) = groups.group(g).get(k) else {
-                    break;
-                };
-                let Some(i) = (m as usize).checked_sub(from) else {
-                    continue;
-                };
-                if !bases.infinity[i] {
-                    fill.insert(g - task.start, bases.slot(2 * i));
+    parts
+        .into_par_iter()
+        .for_each(|(task, xy, images, infinity)| {
+            let mut fill = BucketFill::<P>::new(task.len(), BATCH);
+            let longest = groups.group(task.start).len();
+            for k in 0..longest {
+                for g in task.clone() {
+                    let Some(&m) = groups.group(g).get(k) else {
+                        break;
+                    };
+                    let Some(i) = (m as usize).checked_sub(from) else {
+                        continue;
+                    };
+                    if !bases.infinity[i] {
+                        fill.insert(g - task.start, bases.slot(2 * i));
+                    }
                 }
+                // A round a member, or a group's next one finds its bucket busy.
+                fill.settle();
             }
-            // A round a member, or a group's next one finds its bucket busy.
-            fill.settle();
-        }
-        for (b, (slots, inf)) in xy
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(infinity)
-            .enumerate()
-        {
-            let p = match fill.bucket(b) {
-                (None, None) => continue,
-                (Some(p), None) => p,
-                (a, Some(side)) => {
-                    let mut acc = *side;
-                    if let Some([x, y]) = a {
-                        acc.madd(x, y);
+            for (b, ((xy, image), inf)) in xy.iter_mut().zip(images).zip(infinity).enumerate() {
+                let p = match fill.bucket(b) {
+                    (None, None) => continue,
+                    (Some(p), None) => p,
+                    (a, Some(side)) => {
+                        let mut acc = *side;
+                        if let Some([x, y]) = a {
+                            acc.madd(x, y);
+                        }
+                        match affine::<P>(&acc) {
+                            Some(p) => p,
+                            None => continue,
+                        }
                     }
-                    match affine::<P>(&acc) {
-                        Some(p) => p,
-                        None => continue,
-                    }
-                }
-            };
-            slots[0] = p;
-            slots[1] = glv_endo::<P>(p);
-            *inf = false;
-        }
-    });
-    (xy, infinity)
+                };
+                *xy = p;
+                *image = glv_mul_x::<P>(p[0]);
+                *inf = false;
+            }
+        });
+    Sums {
+        xy,
+        images,
+        infinity,
+    }
 }
 
 /// `p` as raw affine coordinates, `None` for the identity.
@@ -119,11 +125,15 @@ pub fn msm_grouped_on<P: MsmCurve>(
     if groups.is_empty() {
         return Some(Projective::zero());
     }
-    let (xy, infinity) = sums(bases, groups, from);
+    let sums = sums(bases, groups, from);
     let view = BasesView {
-        xy: &xy,
-        bare: false,
-        infinity: &infinity,
+        xy: &sums.xy,
+        images: Some(Images {
+            lo: &sums.images,
+            hi: &[],
+            split: groups.len(),
+        }),
+        infinity: &sums.infinity,
         rows: &[],
         public: false,
     };
@@ -268,7 +278,7 @@ mod tests {
         let bases = Bases::<g1::Config>::build(&[&b], false, true);
         let k = Fr::rand(&mut rng);
         let groups = Groups::of(&[k; 5], |_, _| true).unwrap();
-        let (_, infinity) = sums(bases.view(0..4), &groups, 1);
+        let Sums { infinity, .. } = sums(bases.view(0..4), &groups, 1);
         assert_eq!(&infinity[..], &[true]);
         assert_eq!(msm_grouped_on(bases.all(), &groups, 0, 1).unwrap(), p * k);
     }

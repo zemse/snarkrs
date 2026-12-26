@@ -323,8 +323,9 @@ pub fn glv_endo<P: BlsCurve>(p: [P::F; 2]) -> [P::F; 2] {
     [glv_mul_x::<P>(p[0]), p[1]]
 }
 
+/// [`glv_endo`]'s x; its y is the point's own.
 #[inline(always)]
-fn glv_mul_x<P: BlsCurve>(x: P::F) -> P::F {
+pub fn glv_mul_x<P: BlsCurve>(x: P::F) -> P::F {
     x.mul(P::glv_beta())
 }
 
