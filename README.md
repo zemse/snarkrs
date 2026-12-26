@@ -157,6 +157,22 @@ snarkrs zkey export verificationkey circuit_final.zkey verification_key.json
 The ceremony commands take `--backend metal` on Apple GPUs.
 They print their progress on stderr; `SNARKRS_NO_PROGRESS=1` turns it off.
 
+### gnark
+
+Keys, proofs and witnesses of gnark v0.14, on both curves:
+
+```sh
+snarkrs gnark solve circuit.r1cs witness.bin solution.bin
+snarkrs gnark prove pk.dump vk.bin solution.bin proof.bin public.bin
+snarkrs gnark verify vk.bin public.bin proof.bin
+snarkrs gnark export zkey pk.dump vk.bin circuit.r1cs circuit.zkey   # to snarkjs' files
+snarkrs gnark import zkey circuit.zkey pk.dump vk.bin                # from them
+```
+
+`export` and `import` take `wtns`, `vkey`, `proof` and `public` too. `snarkrs gnark --help` has
+the Go that writes each file. Metal and WebGPU prove a gnark key on BLS12-381 only, and circuits
+with commitments (`api.Commit`) are not supported.
+
 ### which backend is faster here
 
 ```sh
@@ -197,6 +213,26 @@ snarkrs-lib = { version = "0.3", features = ["metal"] }   # or "cuda", "wgpu"
 [profile.dev.package."*"]
 opt-level = 3
 ```
+
+A proof from files, on whichever curve the zkey is and the backend `--backend auto` would take:
+
+```rust
+use snarkrs_lib::{formats::probe, on_curve, prove_files, BackendChoice, ProveOptions};
+
+let zkey = std::path::Path::new("circuit.zkey");
+let options = ProveOptions {
+    backend: BackendChoice::Auto,
+    ..ProveOptions::default()
+};
+on_curve!(probe::zkey_curve(zkey)?, C => {
+    let proved = prove_files::<C>(zkey, "circuit.wtns".as_ref(), &options)?;
+    snarkrs_lib::write_proof("proof.json".as_ref(), &proved.proof)?;
+    snarkrs_lib::write_public("public.json".as_ref(), &proved.public)?;
+});
+```
+
+`fullprove` takes a function that computes the witness instead of a `.wtns`. `auto::Auto` picks a
+backend for a key you hold and prove with many times.
 
 ## security
 

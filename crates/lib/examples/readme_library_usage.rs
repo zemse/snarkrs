@@ -35,8 +35,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     snarkrs_lib::write_proof("proof.json".as_ref(), &proof)?;
     snarkrs_lib::write_public("public.json".as_ref(), public)?;
 
+    from_files()?;
     #[cfg(feature = "witness-wasm")]
     witness_from_memory()?;
+    Ok(())
+}
+
+/// "A proof from files", the README's own lines.
+#[cfg(target_os = "macos")]
+fn from_files() -> Result<(), Box<dyn std::error::Error>> {
+    use snarkrs_lib::{formats::probe, on_curve, prove_files, BackendChoice, ProveOptions};
+
+    let zkey = std::path::Path::new("circuit.zkey");
+    let options = ProveOptions {
+        backend: BackendChoice::Auto,
+        ..ProveOptions::default()
+    };
+    on_curve!(probe::zkey_curve(zkey)?, C => {
+        let proved = prove_files::<C>(zkey, "circuit.wtns".as_ref(), &options)?;
+        snarkrs_lib::write_proof("proof.json".as_ref(), &proved.proof)?;
+        snarkrs_lib::write_public("public.json".as_ref(), &proved.public)?;
+    });
     Ok(())
 }
 
