@@ -1,18 +1,35 @@
 # Builds `@snarkrs/web` (npm/web): both wasm packages of the browser prover, BN254 and
-# BLS12-381, through npm/web/scripts/build.sh, then `npm pack` and uploads the tarball.
+# BLS12-381, and the trusted setup's, through npm/web/scripts/build.sh, then `npm pack` and
+# uploads the tarball. The trusted setup is then run from that tarball against snarkjs in Node.
 #
 # @snarkrs/web has its own version, bumped by hand in npm/web/package.json when its code
 # changes. A push to main publishes the packed tarball unless npm already has that version
 # (npm/scripts/publish.sh), so a push that does not bump it publishes nothing. Pull requests and
-# runs by hand only build and pack.
+# runs by hand only build, pack and test.
 name: npm-web
 
 on:
   push:
     branches: [main]
-    paths: [npm/web/**, crates/web/**, crates/wgpu/**, Cargo.lock, .github/workflows/npm-web.yml]
+    paths:
+      - npm/web/**
+      - crates/web/**
+      - crates/web-ceremony/**
+      - crates/wgpu/**
+      - crates/ceremony/**
+      - crates/formats/**
+      - Cargo.lock
+      - .github/workflows/npm-web.yml
   pull_request:
-    paths: [npm/web/**, crates/web/**, crates/wgpu/**, Cargo.lock, .github/workflows/npm-web.yml]
+    paths:
+      - npm/web/**
+      - crates/web/**
+      - crates/web-ceremony/**
+      - crates/wgpu/**
+      - crates/ceremony/**
+      - crates/formats/**
+      - Cargo.lock
+      - .github/workflows/npm-web.yml
   workflow_dispatch:
 
 permissions:
@@ -38,11 +55,30 @@ jobs:
           path: npm/web/snarkrs-web-*.tgz
           if-no-files-found: error
 
+  # A job of its own, so nothing installed from npm shares a machine with what is published.
+  test:
+    needs: pack
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: snarkrs-web
+          path: ${{ runner.temp }}
+      - run: npm install --ignore-scripts --no-audit --prefix "$RUNNER_TEMP/peers" snarkjs@0.8.1
+      - run: |
+          tar -xzf "$RUNNER_TEMP"/snarkrs-web-*.tgz -C "$RUNNER_TEMP"
+          node npm/web/test/ceremony.mjs --package "$RUNNER_TEMP/package" \
+            --snarkjs "$RUNNER_TEMP/peers/node_modules/snarkjs"
+
   # Trusted publishing, as in npm.yml: no npm token is stored anywhere. The package's trusted
   # publisher names npm-web.yml.
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: pack
+    needs: [pack, test]
     runs-on: ubuntu-26.04
     permissions:
       contents: read
