@@ -34,7 +34,8 @@
 //! (`SecretKernels::tables`), where each one built it again: 4.77 us a G2 product for 5.29.
 //! So a buffer can be wider than the device runs at once and still short: G1's third shape
 //! is 65,536 threads with the ladder in six, buffers of 18 to 22 ms that take the M2 Max
-//! 1.58 us a product for 1.84, where the whole ladder of that many threads holds it 114 ms.
+//! 1.58 us a product for 1.84, where the whole ladder of that many threads holds it 114 ms,
+//! and G2's 36,864 with the ladder in ten.
 //! A piece's readback is held to reduced
 //! coordinates and to the curve, and a point in 1024 at random to the CPU's ladder. A piece
 //! that fails the first two is run once more, then reported; one with a wrong product is
@@ -312,7 +313,14 @@ impl SecGroup for g2::Config {
     }
     const SECRET_CPU_SHARE: usize = 250;
     const SECRET_SHARE_VAR: &'static str = "G16_BLS_METAL_SECRET_CPU_SHARE_G2";
-    const SHAPES: &'static [(usize, usize)] = &[(BUFFER_THREADS, 2), (FULL_THREADS, 3)];
+    // The last: 36,864 threads a buffer with the ladder in ten, 4.34 to 4.43 us a product
+    // for 4.59. 40,960 threads take the M2 Max longer a product than 12,288, and a piece of
+    // 49,152 (4.33) or 65,536 (4.22) is more than four of them may lock.
+    const SHAPES: &'static [(usize, usize)] = &[
+        (BUFFER_THREADS, 2),
+        (FULL_THREADS, 3),
+        (3 * FULL_THREADS, 10),
+    ];
     const SECRET_PHASES_VAR: &'static str = "G16_BLS_METAL_SECRET_PHASES_G2";
     const BUFFER_THREADS_VAR: &'static str = "G16_BLS_CER_SECRET_THREADS_G2";
 }
@@ -1312,7 +1320,10 @@ mod tests {
         assert_eq!(state(&w), 4);
         let m2 = [ms(18.4, 18.4), ms(21.7, 21.7)];
         assert_eq!(tried(false, &[m2[0], m2[1], ms(21.5, 104.0)]), 4);
-        assert_eq!(tried(true, &[ms(24.5, 49.0), ms(21.0, 63.0)]), 2);
+        assert_eq!(tried(false, &[m2[0], m2[1]]), 5);
+        let g2 = [ms(24.5, 49.0), ms(21.0, 63.0)];
+        assert_eq!(tried(true, &[g2[0], g2[1], ms(20.0, 160.0)]), 4);
+        assert_eq!(tried(true, &[g2[0], g2[1], ms(20.0, 190.0)]), 2);
         // A device too slow to try, one the wide buffers do not fit, and one they are too
         // long on.
         assert_eq!(tried(false, &[ms(30.0, 30.0), ms(1.0, 1.0)]), 0);
@@ -1342,6 +1353,7 @@ mod tests {
         assert_eq!(piece_threads(3 << 12, 1), 9 << 12);
         assert_eq!(piece_threads(3 << 12, 3), 3 << 12);
         assert_eq!(piece_threads(1 << 16, 6), 1 << 16);
+        assert_eq!(piece_threads(9 << 12, 10), 9 << 12);
         assert_eq!(piece_threads(1 << 20, 2), 1 << 20);
         // A point's scalar and its split, and its result as the device left it.
         fn bytes<G: SecGroup>() -> usize {
