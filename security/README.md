@@ -1187,7 +1187,8 @@ A new engine says what it locks in `KeyScale::secret_bytes`.
 If a lock fails the command line refuses before it asks for a text, unless the machine has no swap
 or `--allow-swap` is given. The library goes on and reports it (`ceremony::memory::SecretMemory`),
 unless told otherwise. INT, TERM, HUP and QUIT zero all of the pages, remove the unfinished output
-and end the process; so does a panic, which aborts in the shipped build. KILL and a power cut run
+and end the process; so does a panic, which aborts in the shipped build. A terminal or a disk that
+does not answer holds that up for a second at most. KILL and a power cut run
 nothing: what was locked was never on disk.
 
 Not covered:

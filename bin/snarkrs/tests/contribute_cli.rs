@@ -293,6 +293,55 @@ fn a_typed_text_is_not_shown_and_the_echo_comes_back() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// TERM at the prompt of a terminal nobody reads, where a write or a drain never returns: the
+/// secrets are zeroed and the process ends all the same. A Mac's stays, exiting, until the
+/// terminal is read or closed.
+#[test]
+fn a_terminal_nobody_reads_does_not_hold_up_the_end() {
+    let dir = scratch("unread");
+    ok(&dir, &["ptn", "bls12381", "12", "0.ptau"]);
+    let (mut ours, mut theirs) = (0, 0);
+    let null = core::ptr::null_mut();
+    // SAFETY: two descriptors into locals, which belong to nobody else.
+    let (ours, theirs) = unsafe {
+        let e = libc::openpty(&mut ours, &mut theirs, null, null as _, null as _);
+        assert_eq!(e, 0, "{}", std::io::Error::last_os_error());
+        // Not the child's too, or closing them here closes nothing.
+        for fd in [ours, theirs] {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
+    };
+    let mut child = at_terminal(&dir, &theirs);
+    let start = Instant::now();
+    while echoes(&theirs) {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // SAFETY: a signal to the child this test holds.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let start = Instant::now();
+    let exiting = || {
+        let pid = child.id().to_string();
+        let mut ps = Command::new("ps");
+        let stat = ps
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap()
+            .stdout;
+        // Exiting on a Mac, a zombie elsewhere.
+        stat.iter().any(|c| b"EZ".contains(c))
+    };
+    while !exiting() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop((ours, theirs));
+    assert_eq!(child.wait().unwrap().code(), Some(128 + libc::SIGTERM));
+    assert_eq!(names(&dir), ["0.ptau"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// TERM and INT while the points are being scaled: gone at once, its status the signal's, and
 /// neither the output nor its stage left.
 #[test]

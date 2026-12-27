@@ -6,8 +6,12 @@
 //! a thread that waits at the other end does the work.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub(crate) use sys::Quiet;
+
+/// The longest the secrets wait on a terminal or a disk to be zeroed.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 /// Whether the process is this command line's, and not a host's that runs it.
 static OURS: AtomicBool = AtomicBool::new(false);
@@ -25,12 +29,29 @@ pub(crate) fn watch_if_ours() {
     }
 }
 
-/// Everything that must not outlive the process.
+/// Everything that must not outlive the process. The secrets go last, since a thread whose
+/// stack is zeroed may hold a lock the rest needs, and the rest has [`PATIENCE`] on a thread
+/// of its own: a terminal nobody reads blocks whoever writes to it.
 fn clean() {
-    sys::restore();
-    crate::log::clear();
-    snarkrs_formats::stage::abandon();
+    let (done, tidied) = std::sync::mpsc::channel();
+    let tidy = move || {
+        sys::restore();
+        snarkrs_formats::stage::abandon();
+        crate::log::clear();
+        let _ = done.send(());
+    };
+    if std::thread::Builder::new().spawn(tidy).is_ok() {
+        let _ = tidied.recv_timeout(PATIENCE);
+    }
     snarkrs_field::secmem::wipe_all();
+}
+
+/// Run `end` in [`PATIENCE`], should what the caller does next, print a panic, block.
+fn end_soon(end: fn()) {
+    let _ = std::thread::Builder::new().spawn(move || {
+        std::thread::sleep(PATIENCE);
+        end();
+    });
 }
 
 #[cfg(unix)]
@@ -148,9 +169,12 @@ mod sys {
             }
             let printed = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
+                // A panic aborts in the shipped build, without a destructor run.
+                if cfg!(panic = "abort") {
+                    super::end_soon(|| end(libc::SIGABRT));
+                }
                 restore();
                 printed(info);
-                // A panic aborts in the shipped build, without a destructor run.
                 if cfg!(panic = "abort") {
                     end(libc::SIGABRT);
                 }
@@ -176,7 +200,8 @@ mod sys {
                 *WAS.lock().unwrap_or_else(|p| p.into_inner()) = Some(t);
                 t.c_lflag &= !libc::ECHO;
                 t.c_lflag |= libc::ECHONL;
-                if libc::tcsetattr(0, libc::TCSADRAIN, &t) != 0 {
+                // At once: to drain waits for whoever reads the terminal.
+                if libc::tcsetattr(0, libc::TCSANOW, &t) != 0 {
                     WAS.lock().unwrap_or_else(|p| p.into_inner()).take();
                     return None;
                 }
@@ -195,7 +220,7 @@ mod sys {
         let was = WAS.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(t) = was {
             // SAFETY: what `tcgetattr` answered for the same descriptor.
-            unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &t) };
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
         }
     }
 }
@@ -237,6 +262,11 @@ mod sys {
             unsafe { SetConsoleCtrlHandler(end, 1) };
             let printed = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
+                if cfg!(panic = "abort") {
+                    super::end_soon(|| {
+                        end(0);
+                    });
+                }
                 restore();
                 printed(info);
                 if cfg!(panic = "abort") {
