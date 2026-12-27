@@ -43,6 +43,12 @@
 //! `intrinsics POWER [REPS]` times what phase 2 leans on beside the curve code: BLAKE2b
 //! through `Transcript` (csHash) and through the `blake2` crate over 2^POWER x 96 B, and
 //! ark's Fr batch inversion over 2^POWER elements, one thread and a 1024 a task on the pool.
+//!
+//! `sides PTAU THREADS [REPS]` times what a contribution does beside its key scale, a job
+//! of 16 response chunks of each group at a time on a pool of THREADS (the command's own
+//! is 4): decode, subgroup check, the two encodings, the response hash and the write, and
+//! what its second pass does, the conversion and the next challenge's hash. PTAU is any
+//! unprepared BLS12-381 file of power 15 or more.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2670,8 +2676,86 @@ fn intrinsics(power: u32, reps: usize) {
     println!("  Fr inversion (ark-ff), one: {:.0} ns", single * 1e3);
 }
 
+/// One job of each group as `process_sections` takes it, stage by stage on `threads`.
+fn sides(pot: &Path, threads: usize, reps: usize) {
+    let pot = Ptau::<C>::open(pot).expect("PTAU");
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("pool");
+    let tmp = std::env::temp_dir().join(format!("bls-sides-{}.tmp", std::process::id()));
+    println!("# beside the key scale, a job of 16 response chunks, {threads} threads, median of {reps}, ms");
+    macro_rules! job {
+        ($G:ty, $id:expr, $sg:expr, $scg:expr, $name:expr) => {{
+            let n = 16 * ((1 << 20) / $sg);
+            let d = pool.install(|| {
+                time(reps, || {
+                    std::hint::black_box(pot.points::<$G>($id, 0, n).expect("points"));
+                })
+            });
+            let pts = pot.points::<$G>($id, 0, n).expect("points");
+            let c = pool.install(|| time(reps, || assert!(bls::first_outside(&pts).is_none())));
+            let mut lem = vec![0u8; n * $sg];
+            let mut comp = vec![0u8; n * $scg];
+            let e = pool.install(|| {
+                time(reps, || {
+                    pts.par_iter()
+                        .zip(lem.par_chunks_exact_mut($sg))
+                        .zip(comp.par_chunks_exact_mut($scg))
+                        .for_each(|((p, l), c)| {
+                            <$G as Group<C>>::encode_lem(p, l);
+                            <$G as Group<C>>::encode_compressed(p, c);
+                        });
+                })
+            });
+            let chunk = (1 << 20) / $sg;
+            let h = time(reps, || {
+                let mut t = Transcript::new();
+                for c in comp.chunks(chunk * $scg) {
+                    t.update(c);
+                }
+                std::hint::black_box(t.finalize());
+            });
+            let w = time(reps, || std::fs::write(&tmp, &lem).expect("write"));
+            let mut u = vec![0u8; n * $sg];
+            let b = pool.install(|| {
+                time(reps, || {
+                    lem.par_chunks_exact($sg)
+                        .zip(u.par_chunks_exact_mut($sg))
+                        .for_each(|(src, dst)| {
+                            let p = <$G as Group<C>>::decode_lem(src).expect("decode");
+                            <$G as Group<C>>::encode_uncompressed(&p, dst);
+                        });
+                })
+            });
+            let x = time(reps, || {
+                let mut t = Transcript::new();
+                t.update(&u);
+                std::hint::black_box(t.finalize());
+            });
+            let mb = (n * $sg) as f64 / 1e6;
+            println!(
+                "  {} job of {n} points, {mb:.1} MB: decode {d:.1}, subgroup check {c:.1}, encode {e:.1}, \
+                 response hash {h:.1} ({:.0} MB/s), write {w:.1}; second pass: convert {b:.1}, next \
+                 hash {x:.1} ({:.0} MB/s)",
+                $name,
+                (n * $scg) as f64 / 1e3 / h,
+                mb * 1e3 / x
+            );
+        }};
+    }
+    job!(G1, 2, 96, 48, "G1");
+    job!(G2, 3, 192, 96, "G2");
+    let _ = std::fs::remove_file(&tmp);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("sides") {
+        let threads = args.get(2).expect("THREADS").parse().expect("THREADS");
+        let reps = args.get(3).map_or(5, |r| r.parse().expect("REPS"));
+        return sides(Path::new(args.get(1).expect("PTAU")), threads, reps);
+    }
     let power: u32 = args.get(1).expect("POWER").parse().expect("POWER");
     match args.first().map(String::as_str) {
         Some("counts") => counts(power, args.get(2).map(Path::new)),
@@ -2696,7 +2780,7 @@ fn main() {
             segments(power, &dir, r1cs.as_deref(), reps)
         }
         _ => panic!(
-            "usage: bls_ceremony_trace counts POWER [R1CS] | phase2-counts POWER R1CS | segments POWER DIR [R1CS] [REPS] | phase2 POWER DIR R1CS [REPS] | synth CONSTRAINTS OUT | subgroup POWER DIR [REPS] | intrinsics POWER [REPS]"
+            "usage: bls_ceremony_trace counts POWER [R1CS] | phase2-counts POWER R1CS | segments POWER DIR [R1CS] [REPS] | phase2 POWER DIR R1CS [REPS] | synth CONSTRAINTS OUT | subgroup POWER DIR [REPS] | intrinsics POWER [REPS] | sides PTAU THREADS [REPS]"
         ),
     }
 }

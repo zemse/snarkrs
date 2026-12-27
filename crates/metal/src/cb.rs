@@ -214,11 +214,15 @@ pub(crate) fn wait_ok(cb: &CommandBufferRef, context: &str) -> Result<(), ProveE
         // has just ensured.
         let gpu = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
         let kern = (cb.kernelEndTime() - cb.kernelStartTime()) * 1e3;
+        // The window itself, on the driver's clock, places a buffer among the others:
+        // two that overlap, or the idle time between two.
         eprintln!(
-            "[cb] {context}: wall {:.2} ms  gpu {:.2} ms  kernel {:.2} ms",
+            "[cb] {context}: wall {:.2} ms  gpu {:.2} ms  kernel {:.2} ms  from {:.3} to {:.3} ms",
             submitted.elapsed().as_secs_f64() * 1e3,
             gpu,
-            kern
+            kern,
+            cb.GPUStartTime() * 1e3,
+            cb.GPUEndTime() * 1e3
         );
     }
     let status = cb.status();
