@@ -164,6 +164,10 @@ mod os {
         out
     }
 
+    pub fn backed(_: usize, _: usize) -> bool {
+        true
+    }
+
     pub fn read(at: usize, into: &mut [u8]) -> bool {
         use std::os::unix::fs::FileExt;
         thread_local!(static MEM: std::fs::File = std::fs::File::open("/proc/self/mem").unwrap());
@@ -239,6 +243,16 @@ mod os {
         }
     }
 
+    /// Whether any page of the `n` bytes at `at` is in RAM or in swap. The rest read as
+    /// zeros, and Metal maps hundreds of gigabytes of those.
+    pub fn backed(at: usize, n: usize) -> bool {
+        let mut pages = [0 as libc::c_char; 1 << 9];
+        // SAFETY: a flag a page, and `pages` has room for more than a step of the search has
+        // of the smallest.
+        let e = unsafe { libc::mincore((at as *const u8).cast(), n, pages.as_mut_ptr()) };
+        e != 0 || pages.iter().any(|p| *p != 0)
+    }
+
     pub fn read(at: usize, into: &mut [u8]) -> bool {
         let mut got = 0;
         // SAFETY: the kernel writes `into` and reports what it cannot read.
@@ -309,6 +323,9 @@ impl Search {
             }
             for from in (0..len).step_by(Self::STEP) {
                 let n = (len - from).min(self.window.len());
+                if !os::backed(at + from, n) {
+                    continue;
+                }
                 if !os::read(at + from, &mut self.window[..n]) {
                     // A hole or a mapping gone since: page by page.
                     self.window.fill(0);
@@ -556,6 +573,7 @@ fn child_on<C: Engines>(case: &[&str]) {
 
     let report = reports.0.lock().unwrap().clone().unwrap();
     assert!(report.failure.is_none(), "{report:?}");
+    // The most locked at one time, which opening them already comes to.
     assert!(report.locked <= report.needed, "{report:?}");
 
     // The search can see: one limb put on the heap, and one in a static.

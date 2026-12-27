@@ -127,20 +127,16 @@ pub(crate) fn stored_zero(buf: &Buffer, offset: usize, len: usize) {
 }
 
 /// A readback of products by secret scalars names itself with this, after [`stored`]: its
-/// products are `len` bytes each, and a test can put every second one in place of the one
-/// after it ([`inject::Fault::OtherProduct`]). Outside tests and the `fault-inject` feature
+/// products are `len` bytes each, and a test can put every one in place of the one after it
+/// ([`inject::Fault::OtherProduct`]). Outside tests and the `fault-inject` feature
 /// it is nothing.
 pub(crate) fn stored_other(buf: &Buffer, len: usize) {
     #[cfg(any(test, feature = "fault-inject"))]
     if inject::other_product_fires() {
         let at = buf.contents().cast::<u8>().as_ptr();
-        for i in 0..buf.length() / (2 * len) {
-            // SAFETY: a shared buffer with room for product `2 i + 1`, and the command
-            // buffer that wrote it has completed.
-            unsafe {
-                core::ptr::copy_nonoverlapping(at.add(2 * i * len), at.add((2 * i + 1) * len), len)
-            };
-        }
+        // SAFETY: a shared buffer of at least one product, and the command buffer that wrote
+        // it has completed; both ranges end inside it.
+        unsafe { core::ptr::copy(at, at.add(len), buf.length() - len) };
     }
     #[cfg(not(any(test, feature = "fault-inject")))]
     let _ = (buf, len);
@@ -587,8 +583,8 @@ pub mod inject {
         /// Status and token are good; one product of the output read back next is all
         /// zero, as a store the kernel never made into zeroed scratch.
         ZeroStore,
-        /// Status and token are good; every second product of a secret scale is another
-        /// point's, on the curve and wrong.
+        /// Status and token are good; every product of a secret scale but the first is
+        /// another point's, on the curve and wrong.
         OtherProduct,
     }
 

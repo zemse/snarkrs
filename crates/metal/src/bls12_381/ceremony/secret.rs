@@ -84,7 +84,7 @@ const WORKERS: usize = 2;
 
 /// What a call keeps in locked memory past the CPU ladders' own, at most: its scalars, a
 /// few pieces' splits and results, and the stacks of the threads that drive the device.
-pub(super) const LOCKED_BYTES: usize = 128 << 20;
+pub(super) const LOCKED_BYTES: usize = 64 << 20;
 
 /// Attempts a piece gets when its readback fails the checks.
 const ATTEMPTS: usize = 2;

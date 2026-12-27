@@ -490,7 +490,8 @@ impl Drop for Pool {
 pub const STACK: usize = if cfg!(debug_assertions) {
     2 << 20
 } else if cfg!(target_vendor = "apple") {
-    1 << 20
+    // What macOS gives a thread that asks for nothing, so what its frameworks count on.
+    512 << 10
 } else {
     256 << 10
 };
