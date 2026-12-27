@@ -47,6 +47,7 @@ mod resources {
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use snarkrs_ceremony::write::BinFileWriter;
 use snarkrs_ceremony::KeySource;
@@ -481,6 +482,8 @@ fn time_metal_operations() {
 struct Carried {
     key: MetalKeyScale,
     armed: std::sync::Mutex<Option<inject::Handoff>>,
+    /// Secret calls to let by before the one that has it.
+    after: AtomicUsize,
 }
 
 impl Carried {
@@ -489,6 +492,14 @@ impl Carried {
     }
 
     fn arrive(&self) {
+        let by = |n: usize| n.checked_sub(1);
+        if (self
+            .after
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, by))
+        .is_ok()
+        {
+            return;
+        }
         inject::pass_on(self.armed.lock().unwrap().take());
     }
 }
@@ -539,6 +550,7 @@ fn injected_faults_in_a_contribution_match_cpu_or_preserve_destination() {
         Ok(key) => Carried {
             key: key.with_min_points(1).with_secret(1, 0),
             armed: Default::default(),
+            after: AtomicUsize::new(0),
         },
         Err(_) => {
             resources::skip("no Metal device");
@@ -632,6 +644,10 @@ fn injected_faults_in_a_contribution_match_cpu_or_preserve_destination() {
                 }
             }
             // Products that are points of the curve and wrong: refused at once, nothing written.
+            // A zkey's first call is its L, a single point on this circuit, and H is the next;
+            // bellman's file has H first.
+            let after = usize::from(name == "zkey contribute");
+            key.after.store(after, Ordering::Relaxed);
             inject::arm_handoff(Some((0, Fault::OtherProduct)), false);
             key.carry();
             std::fs::write(&out, SENTINEL).unwrap();

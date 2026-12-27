@@ -127,16 +127,24 @@ pub(crate) fn stored_zero(buf: &Buffer, offset: usize, len: usize) {
 }
 
 /// A readback of products by secret scalars names itself with this, after [`stored`]: its
-/// products are `len` bytes each, and a test can put every one in place of the one after it
-/// ([`inject::Fault::OtherProduct`]). Outside tests and the `fault-inject` feature
-/// it is nothing.
+/// products are `len` bytes each, three coordinates, and a test can put one of them, not the
+/// identity, in place of all the others ([`inject::Fault::OtherProduct`]). Outside tests and
+/// the `fault-inject` feature it is nothing.
 pub(crate) fn stored_other(buf: &Buffer, len: usize) {
     #[cfg(any(test, feature = "fault-inject"))]
     if inject::other_product_fires() {
-        let at = buf.contents().cast::<u8>().as_ptr();
-        // SAFETY: a shared buffer of at least one product, and the command buffer that wrote
-        // it has completed; both ranges end inside it.
-        unsafe { core::ptr::copy(at, at.add(len), buf.length() - len) };
+        // SAFETY: a shared buffer `length` bytes long, and the command buffer that wrote it
+        // has completed.
+        let all = unsafe {
+            core::slice::from_raw_parts_mut(
+                buf.contents().cast::<u8>().as_ptr(),
+                buf.length() / len * len,
+            )
+        };
+        let finite = |p: &&[u8]| p[len / 3 * 2..].iter().any(|b| *b != 0);
+        if let Some(one) = all.chunks(len).find(finite).map(<[u8]>::to_vec) {
+            all.chunks_mut(len).for_each(|p| p.copy_from_slice(&one));
+        }
     }
     #[cfg(not(any(test, feature = "fault-inject")))]
     let _ = (buf, len);
@@ -583,8 +591,8 @@ pub mod inject {
         /// Status and token are good; one product of the output read back next is all
         /// zero, as a store the kernel never made into zeroed scratch.
         ZeroStore,
-        /// Status and token are good; every product of a secret scale but the first is
-        /// another point's, on the curve and wrong.
+        /// Status and token are good; every product of a secret scale but one is another
+        /// point's, on the curve and wrong.
         OtherProduct,
     }
 
