@@ -480,12 +480,16 @@ impl<'a, T> Queue<'a, T> {
     /// The device's next piece, from the back, and its index, or nothing when its part is
     /// empty, which is this thread's leave to go: at most half of its part, in whole
     /// buffers, a slab's first piece one buffer and its second two, so that what it takes
-    /// before a slab has rates of its own is not the whole of a short one.
+    /// before a slab has rates of its own is not the whole of a short one. The first is no
+    /// more than a grain, which is packed and with the device sooner than a wide buffer.
     pub(crate) fn back(&mut self) -> Option<(usize, &'a mut [T])> {
         let part = self.device_part();
         let want = (part.div_ceil(2 * self.per) * self.per)
             .min(self.piece)
-            .min(self.per << self.pieces.min(16))
+            .min(match self.pieces {
+                0 => self.grain,
+                p => self.per << p.min(16),
+            })
             .min(part);
         if want == 0 {
             self.dev_live -= 1;
