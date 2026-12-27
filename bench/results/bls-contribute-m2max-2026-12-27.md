@@ -489,6 +489,194 @@ route for a port, low risk.
 
 Apart: `challenge contribute` on the shared pipeline.
 
+## Lane 1 as built: buffers of 12,288 threads by the device's clock, calls of 64 MB
+
+The same day, on main at `c6d7e38b` (the secret-memory work is in: the ladders and the
+threads that drive the device are on locked stacks, a product in 1,024 is sampled) plus
+this lane. The Mac was at load 13 to 270 throughout, so the device's own clock and counts
+carry the result again and every wall time has its load beside it. Old and new are the two
+builds of `bls_secret_steps` run in turn on one input, pinned entropy. Every timed file
+was read back by `snarkrs powersoftau verify` (exit 0, 90 of 90 of the probe's), old and new wrote the
+same bytes at power 19 (`cmp`, three builds of the lane against the base) and for a `zkey
+contribute`, and a power 19 file of the new command line passed snarkjs 0.8.1.
+
+What changed:
+
+1. **A command buffer is 12,288 threads where the device runs them well**, G2's ladder in
+   three dispatches there. A contribution starts as before (8,192 threads, G2 in two) and
+   reads each buffer's `GPUEndTime - GPUStartTime`. When a full narrow buffer says a wide
+   one would be through in 36 ms at the same time a thread and a digit, the next call's
+   pieces are wide; after four wide pieces the wide shape is kept if its fastest buffer was
+   through in 30 ms and took the device less a product than the narrow one, and dropped
+   for good if not (`Width`, `secret.rs`). Under `Share::Fixed` or with a variable set the
+   shape is a function of the count alone, as before.
+2. **A phase 1 call is 64 MB of points** on this engine and 16 on every other
+   (`KeyScale::secret_megabytes`; `KEY_GROUP` is unchanged for the CPU, CUDA, BN254 and a
+   beacon). A call's boundary costs the device 18 to 25 ms, which was 5 to 9% of a 0.35 s
+   call and is 2 to 3% of a 1.2 s one.
+3. **Each side makes the powers of what it takes**, a piece's on the worker that packs it
+   and a batch's on the thread that runs it, as the CPU engine does. A call's worth at
+   once was 2.8 ms before either side had anything at this tip (34 ms over 12 calls; the
+   8 ms above was before the merge) and 5.6 MB of locked pages a 16 MB call, which at 64
+   MB would be 22.4.
+4. **A call has scratch for four pieces** and a worker waits for a readback past that,
+   and a piece is the whole buffers nearest 32,768 thread-dispatches (three of G1's wide
+   ones, one of G2's). Before, a worker made new scratch whenever the readbacks were
+   behind, and the other group's stayed locked beside it.
+
+### Threads a buffer, the base build under its variables, power 19, device clock
+
+| threads | G1 buffer ms | us a G1 product | G2 in two: buffer ms | us a product | G2 in three: buffer ms | us a product |
+|---|---|---|---|---|---|---|
+| 8,192 | 18.3 to 18.5 | 2.257 to 2.269 | 24.5 | 6.031 to 6.127 | 17.3 | 6.352 |
+| 10,240 | 20.8 to 20.9 | 2.046 to 2.054 | 27.1 | 5.392 | 19.1 | 5.597 |
+| 11,264 | 22.5 | 2.015 | | | 20.2 | 5.394 |
+| 12,160 | 23.5 | 1.949 | | | 20.5 | 5.269 |
+| 12,288 | 23.4 to 23.6 | 1.936 to 1.945 | 29.2 to 29.7 | 4.863 to 4.951 | 20.7 to 21.0 | 5.159 to 5.181 |
+| 12,800 | 24.3 | 1.913 | | | 21.1 | 5.119 |
+| 13,312 | 33.4 | 2.512 | | | 29.7 | 6.723 |
+| 14,336 | 36.2 | 2.534 | 46.1 | 6.466 | 30.9 | 6.666 |
+| 16,384 | 40.6 to 41.0 | 2.526 | 55.2 | 6.846 | 33.7 | 6.319 |
+
+A buffer's time is its mean over a run. The GPU is full between 12,800 and 13,312
+threads: past that a buffer takes 1.4 times as long for 4% more threads, and a product
+more than it does at 8,192. That is the dip at 16,384 and 24,576 in the kernel's table
+above; why the second wave costs that much was not looked into. 12,288 is 4% under the
+edge and 1.2% slower a product than 12,800. G2 in two dispatches at 12,288 is 5% faster
+than in three and was not taken: its buffers are 29.2 to 29.7 ms with a longest of 30.3
+to 32.7, against 21 ms.
+
+### Before and after
+
+| | power 17 | 19 | 21 | 24 |
+|---|---|---|---|---|
+| us a G1 product, device: before | 2.249 to 2.298 | 2.254 to 2.262 | 2.259 to 2.275 | 2.287 |
+| after | 2.083 to 2.107 | 2.024 to 2.033 | 1.939 to 1.960 | 1.934 |
+| us a G2 product, device: before | 5.979 to 6.086 | 5.984 to 6.014 | 6.008 to 6.109 | 6.107 |
+| after | 5.985 to 6.021 | 5.697 to 5.773 | 5.286 to 5.301 | 5.190 |
+| device busy, first start to last end: before | 85.1 to 91.6% | 88.6 to 91.7% | 77.6 to 92.1% | 78.4% |
+| after | 86.0 to 96.4% | 90.4 to 95.3% | 96.6 to 97.5% | 97.2% |
+| key scale calls: before, after | 7, 5 | 19, 7 | 73, 19 | 577, 145 |
+| gaps over 1 ms: before, after | 6 to 9, 4 | 23 to 26, 5 to 6 | 88 to 97, 23 to 24 | 715, 183 |
+| wall s, before: min, median | 2.034, 2.079 | 7.401, 7.690 | 28.28, 33.63 | 291.9 |
+| after | 1.855, 1.922 | 6.729, 6.901 | 25.10, 25.75 | 208.0 |
+| load | 25 to 68 | 24 to 65 | 31 to 84 | 127 to 53 before, 29 to 51 after |
+| peak footprint MB: before, after | 198 to 205, 212 to 231 | 222 to 237, 376 to 392 | 240 to 242, 443 to 454 | 248, 459 |
+
+Three rounds a power, old and new in turn, but for power 24, one run each, the old one
+under three times the load (the other lane's 216.9 s at load 16 is the fairer before).
+Power 24 was run on the build before the last one, which cut a section of fewer than 16
+jobs into 16 MB calls; at power 24 no section is that short, so the two make the same
+calls there. None of its 8,276 buffers failed an attempt (the line `with_retry` prints; a
+piece run again after a bad readback prints nothing and the file verified); the longest
+was 37.6 ms, a call's first, and 90% were under 24.0. No run of the lane printed a failed
+attempt.
+
+The device's cost of a product at the small powers is a mix: a contribution's first call
+of each group is narrow and the next is the trial, and at 64 MB a call that is one G1 call
+in four at power 19 and the one G2 call there is at power 17. The shape is not kept
+between processes.
+
+Call size on the build before the rule, where the variable set it for every section
+(load 60 to 120, so wall times are loose):
+
+| MB a call | power 17, wall s | 19 | 21 | 21: device busy | 21: of a call with no buffer running, G1 and G2 |
+|---|---|---|---|---|---|
+| 16 | 2.27, 2.39, 2.97 | 9.07, 10.00 | 40.35, 39.59 | 69.8, 65.6% | 26 to 32%, 20 to 25% |
+| 32 | | 7.83, 9.64 | 34.28, 30.54 | 82.7, 88.2% | 9 to 10%, 9 to 10% |
+| 64 | 2.72, 2.75, 2.21 | 8.46, 9.24 | 27.17, 30.18 | 96.8, 93.8% | 3 to 6%, 3% |
+
+A loaded machine stretches the boundary (the CPU's last batches and the readbacks are
+late), so the larger call is worth more the busier the Mac is. The first version of the
+lane kept 16 MB for sections under 16 calls, to spare a small file the longer first read
+and check (the head is 0.12 to 0.23 s for 0.07 to 0.12); the table says the device's time
+is worth more than that from power 19 up and no less at 17, so the rule went.
+
+The command line itself at power 21, five rounds in turn at load 39 to 63: 31.68, 31.69,
+32.46, 32.49 and 32.55 s before (median 32.46), 26.30, 26.57, 28.81, 29.73 and 36.22 after
+(median 28.81; the first two rounds of each were verified, and nothing was seen to explain
+the last). Its power 19 file is the one snarkjs 0.8.1 passed (`Powers of Tau Ok!`).
+
+Phase 2 on the same kernel (`zkey contribute`, `js_16x16_d32`, two calls): 0.960 and 1.297
+s before, 0.843 and 1.267 after, the same bytes.
+
+### Memory
+
+A job's points are held twice and its encoded copy once, so 64 MB calls add 150 to 210 MB
+of footprint from power 19 up (the table) and nothing that is locked.
+
+Locked bytes: the engine says 64 MB as before (`secret_bytes`; the command locks 78.5 MB
+with 12 threads) and now keeps to it by its counts: four pieces of at most 36,864 G1
+points at 352 bytes (scalar, split, the device's result and the readback's copy of it)
+are 51.9 MB, and the four host threads' stacks and ladder scratch 4.8
+(`pieces_fit_the_locked_bytes`). Measured as the most locked at one time in a power 21
+contribution, with the session's own trial lock of its need left out (a probe build, load
+135 to 250, where readbacks run late): 71.9 MB with the old shapes and no call's scalars,
+so about 77.5 with them as the base build has it; 85.3 MB with 12,288-thread pieces of
+four buffers and scratch made on demand, which is over what was asked for; 52.5 MB as
+built. The CPU engine's need is untouched: it never held a call's scalars, and its calls
+are still 16 MB.
+
+### Power 28, an estimate
+
+Not run. 16 x the power 24 run is 3,328 s, 55.5 minutes, at load 29 to 51: 3,072 s of key
+scale (1.736 us a G1 point and 4.501 a G2 one, both sides) and 245 of tail. By the model
+above with the pool's rates of power 19 at load 11 to 15 (11.0 and 20.8 us), the device
+at 1.934 and 5.190 and busy 0.972: G1 `0.972 / 1.934 + 1 / 11.0 = 0.594`, 1.685 us, 1,809
+s; G2 `0.972 / 5.190 + 1 / 20.8 = 0.235`, 4.248 us, 1,140 s; 2,949 s and 3,150 to 3,190
+with the tail, 53 minutes, where the same terms gave 3,760. So **53 to 56 minutes at
+loads of 11 to 51 where it was 58 to 63**, and about 43 on a quiet Mac if the pool reaches
+the survey's rate (2,390 s of key scale), where it was about 52. The gain is 570 to 610 s
+on the model's terms against the 650 the lane was costed at.
+
+### Smaller GPUs
+
+Nothing wider is sent until the device has shown its time. A full 8,192-thread buffer has
+to be under 24 ms on G1 and 36 on G2 (two dispatches; the wide one is cut in three) for
+the trial, which four pieces decide and whose call runs out wide either way (up to 57
+buffers of G1), and the wide shape is kept only at 30 ms a buffer or less and fewer
+nanoseconds a product. On this Mac the numbers are 18.4 ms then
+23.6, and 24.5 then 21.0. A GPU with half the cores is over 24 ms at 8,192 and never
+tries; one that passes the first test and is full under 12,288 threads (as this one is at
+13,312, where a product costs 1.3 times one at 12,288) fails the second and goes back
+for the rest of the process. So an M1 keeps today's buffers exactly. It is not made
+safer either: an 8-core GPU's 8,192-thread buffer was long before this lane and still is,
+and a rule that narrows below 8,192 by the same clock is the obvious next step for it. No
+GPU but the M2 Max was run; the rule is held by a unit test on made-up clocks
+(`width_follows_the_devices_clock`).
+
+### Tried and rejected, or not taken
+
+- **12,288 threads as a constant**: 1.5 times the buffer on a device already full at
+  8,192. The clock rule costs a contribution its first call of each group at the old rate.
+- **G2 at 12,288 in two dispatches**: 4.86 to 4.95 us against 5.16 to 5.18, with buffers
+  of 29.2 to 29.7 ms and a longest of 32.7.
+- **12,800 threads**: 1.913 us against 1.936 to 1.945, 4% from the edge at 13,312.
+- **14,336 and 16,384**: 2.53 us a G1 product, worse than 8,192.
+- **Wide pieces of four buffers** (49,152 G1 points, 17.3 MB each in a readback): 85.3 MB
+  locked at one time under load. Three buffers and four pieces of scratch: 52.5.
+- **16 MB calls in short sections**: above.
+- **Calls of 95 MB**, the most one slab takes: the boundary is already 2 to 3% of a call
+  at 64, and a job is held three times over.
+- **The next call's first piece made ready while the last readback runs**: it needs two
+  calls in flight across the `KeyScale` seam and three jobs of points. Not built; it is
+  what is left of the boundary.
+- **A call's powers on the pool**: they were, and took 2.8 ms; making them by the piece
+  removes the wait and the locked pages together.
+
+### Not tested
+
+- A quiet Mac, a power 28 run, a run longer than 292 s, any other GPU.
+- The width rule's second test on a real device that fails it.
+- `challenge contribute`: its calls are one megabyte, no piece of them fills a buffer, so
+  the rule never tries and it runs as before. Not timed.
+- BN254 and the CPU and CUDA engines were not timed: their code is as it was (the new
+  trait method's default is the old constant), their tests pass, and the CUDA crate was
+  only type-checked without its feature.
+- wasm32: `snarkrs-ceremony` and `snarkrs-msm` were type-checked for it, nothing run.
+- The side threads at 64 MB a job on a quiet machine: under load 60 to 110 the gaps
+  between calls sum to 0.1 to 0.5 s at power 21 either way.
+
 ## The pool beside the device
 
 At power 19, load 11 to 15, the pool's threads spent 42,918 thread-ms in G1 ladders over
@@ -572,6 +760,7 @@ E=target/release/examples; B=target/release/snarkrs
 G16_BLS_METAL_PROFILE=1 G16_METAL_CB_TIMES=1 $E/bls_secret_steps contribute in19.ptau out.ptau metal calls
 $B powersoftau verify out.ptau
 G16_BLS_CER_SECRET_THREADS=12288 [G16_BLS_METAL_SECRET_PHASES_G2=3] ...   # threads a buffer
+G16_BLS_CER_SECRET_THREADS_G1=8192 G16_BLS_METAL_SECRET_CALL=16 ...       # lane 1: a group's own, MB a call
 $E/bls_secret_steps contribute in19.ptau out.ptau none calls              # without the ladders
 
 # the device

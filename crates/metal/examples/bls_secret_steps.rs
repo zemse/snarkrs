@@ -6,7 +6,8 @@
 //!
 //! Steps: `contribute` (a `.ptau`) and `zkey-contribute`; BACKEND is `cpu`, `metal` or `none`.
 //! Prints `STEP BACKEND seconds`, the seconds inside the key scale's secret calls and their
-//! count; `G16_BLS_METAL_PROFILE=1` adds Metal's stages a call on stderr. A fifth argument
+//! count; `G16_BLS_METAL_PROFILE=1` adds Metal's stages a call on stderr, where a
+//! `contribute` also says what it locked of what its engine said it would. A fifth argument
 //! `calls` prints each secret call on stderr: its group and points, when it began and how
 //! long it took, and the gap since the call before it ended, all in ms, which is what the
 //! command did between two key scales with nothing on the engine. BACKEND `none` leaves
@@ -23,8 +24,10 @@ mod imp {
     use std::time::Instant;
 
     use snarkrs_ceremony::bls::BlsCeremony;
+    use snarkrs_ceremony::memory::MemoryReport;
+    use snarkrs_ceremony::progress::{Progress, ProgressSink};
     use snarkrs_ceremony::transcript::rng_from_entropy_with;
-    use snarkrs_ceremony::{contribute, phase1, ContributionParams, KeySource};
+    use snarkrs_ceremony::{contribute, phase1, ContributeOptions, KeySource};
     use snarkrs_field::bls12_381::{Bls12_381, Fr, G1Affine, G2Affine};
     use snarkrs_metal::bls12_381::ceremony::BlsMetalCeremony;
     use snarkrs_msm::{AccelError, KeyScale};
@@ -49,6 +52,27 @@ mod imp {
         }
         fn apply_secret_key_g2(&self, _: &mut [G2Affine], _: Fr, _: Fr) -> Result<(), AccelError> {
             Ok(())
+        }
+    }
+
+    /// Prints what a contribution locked.
+    struct Memory;
+
+    impl Progress for Memory {
+        fn phase(&self, _: &str, _: Option<u64>) {}
+        fn advance(&self, _: u64) {}
+        fn memory(&self, r: &MemoryReport) {
+            if std::env::var_os("G16_BLS_METAL_PROFILE").is_none() {
+                return;
+            }
+            eprintln!(
+                "[memory] {} bytes locked at most of {} needed{}",
+                r.locked,
+                r.needed,
+                r.failure
+                    .as_ref()
+                    .map_or(String::new(), |f| format!(": {f}"))
+            );
         }
     }
 
@@ -82,6 +106,12 @@ mod imp {
         }
         fn min_points(&self) -> usize {
             self.inner.min_points()
+        }
+        fn secret_megabytes(&self) -> usize {
+            self.inner.secret_megabytes()
+        }
+        fn secret_bytes(&self) -> usize {
+            self.inner.secret_bytes()
         }
         fn apply_key_g1(&self, p: &mut [G1Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
             self.inner.apply_key_g1(p, first, inc)
@@ -142,16 +172,14 @@ mod imp {
         let t = Instant::now();
         match step.as_str() {
             "contribute" => {
-                let params = ContributionParams {
-                    name: Some("bench".into()),
-                    ..Default::default()
-                };
-                phase1::contribute_with_params::<C>(
+                let progress = ProgressSink::shared(std::sync::Arc::new(Memory));
+                phase1::contribute_with::<C>(
                     input,
                     output,
-                    params,
-                    rng_from_entropy_with(&os_bytes, "bench entropy"),
+                    Some("bench"),
+                    KeySource::Rng(rng_from_entropy_with(&os_bytes, "bench entropy")),
                     &key,
+                    &ContributeOptions::default().with_progress(progress),
                 )?;
             }
             "zkey-contribute" => {
