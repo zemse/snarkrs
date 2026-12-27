@@ -193,8 +193,10 @@ mod os {
         fn mach_vm_read_overwrite(task: u32, at: u64, len: u64, to: u64, got: *mut u64) -> i32;
     }
 
-    /// Pages of the mapping at `at` that hold anything, in RAM or in swap: the third and
-    /// fifth of `vm_region_extended_info`'s nine words. A GPU reserves gigabytes that do not.
+    /// Pages of the mapping at `at` that hold anything of this process, in RAM or in swap: the
+    /// third and fifth of `vm_region_extended_info`'s nine words, and none for a file no page
+    /// of which was written to, by the sixth and a byte of the eighth. Metal reserves
+    /// gigabytes, and maps its cache of compiled shaders.
     fn pages(mut at: u64) -> i32 {
         let (mut len, mut info, mut count, mut object) = (0u64, [0i32; 9], 9u32, 0u32);
         // SAFETY: as in `maps`.
@@ -210,6 +212,7 @@ mod os {
             )
         };
         match e {
+            0 if info[7] >> 16 & 0xff != 0 && info[4] + info[5] == 0 => 0,
             0 => info[2] + info[4],
             _ => 1,
         }
@@ -250,7 +253,8 @@ mod os {
         // SAFETY: a flag a page, and `pages` has room for more than a step of the search has
         // of the smallest.
         let e = unsafe { libc::mincore((at as *const u8).cast(), n, pages.as_mut_ptr()) };
-        e != 0 || pages.iter().any(|p| *p != 0)
+        // `MINCORE_INCORE` and `MINCORE_PAGED_OUT`: others are set on pages with neither.
+        e != 0 || pages.iter().any(|p| *p & 0x21 != 0)
     }
 
     pub fn read(at: usize, into: &mut [u8]) -> bool {
