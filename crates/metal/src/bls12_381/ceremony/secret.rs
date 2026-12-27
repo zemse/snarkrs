@@ -177,9 +177,9 @@ const SCRATCHES: usize = WORKERS + 2;
 const WORKERS: usize = 2;
 
 /// What a call keeps in locked memory past the CPU ladders' own, at most: [`SCRATCHES`]
-/// pieces' scalars, splits and results, the results once more as a readback holds them
-/// (13 MB a piece of G1's 36,864 points at 352 bytes each, the most of any shape), and the
-/// stacks and ladder scratch of the threads that drive the device.
+/// pieces' scalars, splits and results (7.7 MB a piece of G1's 36,864 points at 208 bytes
+/// each, the most of any shape), and the stacks and scratch of the threads that drive the
+/// device, a spot check's ladders or a readback's chunk of residues ([`READ`]).
 pub(super) const LOCKED_BYTES: usize = 64 << 20;
 
 /// Megabytes of points a phase 1 contribution brings a call
@@ -192,6 +192,10 @@ pub(super) const CALL_MEGABYTES_MAX: usize = SLAB / 10_923;
 
 /// Attempts a piece gets when its readback fails the checks.
 const ATTEMPTS: usize = 2;
+
+/// Points a thread of a readback unpacks and normalises at a time, one inversion's worth
+/// (`host::normalize`): 0.3 MB of G2's residues.
+const READ: usize = 1024;
 
 /// Mirrors `BlsSecParams` in ceremony_secret.metal.
 #[repr(C)]
@@ -933,21 +937,37 @@ impl BlsMetalCeremony {
         // SAFETY: `n` points written by the completed submission, three coordinates each.
         let got =
             unsafe { core::slice::from_raw_parts(out.contents().as_ptr() as *const [G::Co; 3], n) };
-        let mut raw = secmem::Locked::<[G::F; 3]>::zeroed(n);
-        let reduced = stage::time(stage::UNPACK, || {
-            got.par_iter().zip(raw.par_iter_mut()).all(|(p, r)| {
-                let reduced = p.iter().all(Reduced::reduced);
-                if reduced {
-                    *r = p.map(|c| G::co(&c));
-                }
-                reduced
-            })
-        });
+        // A chunk at a time, so that what is locked of the residues is a thread's chunk and
+        // not the piece once more.
+        let mut affine = vec![Affine::<G>::identity(); n];
+        let reduced = got
+            .par_chunks(READ)
+            .zip(affine.par_chunks_mut(READ))
+            .map_init(
+                || secmem::Locked::<[G::F; 3]>::zeroed(READ),
+                |raw, (got, affine)| {
+                    let raw = &mut raw[..got.len()];
+                    let reduced = stage::time(stage::UNPACK, || {
+                        got.iter().zip(raw.iter_mut()).all(|(p, r)| {
+                            let reduced = p.iter().all(Reduced::reduced);
+                            if reduced {
+                                *r = p.map(|c| G::co(&c));
+                            }
+                            reduced
+                        })
+                    });
+                    if reduced {
+                        stage::time(stage::NORMALIZE, || {
+                            affine.copy_from_slice(&host::normalize::<G>(raw))
+                        });
+                    }
+                    reduced
+                },
+            )
+            .reduce(|| true, |a, b| a & b);
         if !reduced {
             return broken("a coordinate is not a reduced residue");
         }
-        let affine = stage::time(stage::NORMALIZE, || host::normalize::<G>(&raw));
-        drop(raw);
         if !stage::time(stage::CURVE, || {
             affine.par_iter().all(|a| a.is_zero() || a.is_on_curve())
         }) {
@@ -1272,15 +1292,16 @@ mod tests {
         assert_eq!(piece_threads(3 << 12, 1), 9 << 12);
         assert_eq!(piece_threads(3 << 12, 3), 3 << 12);
         assert_eq!(piece_threads(1 << 20, 2), 1 << 20);
-        // A point's scalar and its split, and its result as the device left it and as the
-        // readback holds it.
+        // A point's scalar and its split, and its result as the device left it.
         fn bytes<G: SecGroup>() -> usize {
-            let point = 2 * (32 + core::mem::size_of::<[G::Co; 3]>());
+            let point = 2 * 32 + core::mem::size_of::<[G::Co; 3]>();
             let narrow = piece_threads(BUFFER_THREADS, G::SECRET_PHASES);
             point * narrow.max(piece_threads(G::WIDE.0, G::WIDE.1))
         }
         let pieces = SCRATCHES * bytes::<g1::Config>().max(bytes::<g2::Config>());
-        // The host's threads: their stacks and a spot check's ladders.
+        // The host's threads: their stacks and a spot check's ladders, which a readback's
+        // chunk and its inversion's products are within.
+        assert!(READ * (core::mem::size_of::<[RawFq2; 3]>() + 48) <= 704 << 10);
         let threads = HOST_THREADS * (secmem::STACK + (704 << 10));
         assert!(pieces + threads <= LOCKED_BYTES, "{pieces} and {threads}");
     }
