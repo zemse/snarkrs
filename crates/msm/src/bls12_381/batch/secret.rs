@@ -40,6 +40,7 @@ use snarkrs_field::bls12_381::Fr;
 use snarkrs_field::ct::{self, mask, select, Dit};
 use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::RawField;
+use snarkrs_field::secmem::{Buf, Locked};
 
 use super::{
     add_with, dbl_with, exact_sum, invert_pairs_by, BatchCurve, BatchState, Pt, MAX_DIMS, TABLE, Z,
@@ -165,7 +166,7 @@ pub(crate) fn split_z(k: &[u64; 4]) -> [u128; MAX_DIMS] {
 /// The digits of every ladder: `dig[(j dims + d) digits + i]` is digit `i` of part `d` of
 /// scalar `j` as its table index, bit 7 set for a negated entry, and bit `d` of `even[j]`
 /// says the part was even and recoded as itself plus one.
-pub(crate) fn recode<P: BatchCurve>(scalars: &[Fr], dig: &mut Vec<u8>, even: &mut Vec<u8>) {
+pub(crate) fn recode<P: BatchCurve>(scalars: &[Fr], dig: &mut Locked<u8>, even: &mut Locked<u8>) {
     let (dims, nd) = (P::DIMS, digits::<P>());
     dig.clear();
     dig.resize(scalars.len() * dims * nd, 0);
@@ -195,41 +196,42 @@ pub(crate) fn recode<P: BatchCurve>(scalars: &[Fr], dig: &mut Vec<u8>, even: &mu
     }
 }
 
-/// The working memory of the scalar-field secret ladder.
-pub struct SecretState<F> {
+/// The working memory of the scalar-field secret ladder. What follows a scalar is in [`Locked`]
+/// pages; the tables, the points and which of them are live are not secret.
+pub struct SecretState<F: Copy> {
     tab: Vec<[F; 2]>,
     two: Vec<[F; 2]>,
-    acc: Vec<[F; 2]>,
-    q: Vec<[F; 2]>,
-    den: Vec<F>,
-    norm: Vec<RawFq>,
-    pre: Vec<RawFq>,
-    pub(crate) dig: Vec<u8>,
-    pub(crate) even: Vec<u8>,
-    pub(crate) flag: Vec<u8>,
+    acc: Locked<[F; 2]>,
+    q: Locked<[F; 2]>,
+    den: Locked<F>,
+    norm: Locked<RawFq>,
+    pre: Locked<RawFq>,
+    pub(crate) dig: Locked<u8>,
+    pub(crate) even: Locked<u8>,
+    pub(crate) flag: Locked<u8>,
     pub(crate) live: Vec<usize>,
     pub(crate) pts: Vec<[F; 2]>,
-    pub(crate) ks: Vec<Fr>,
-    pub(crate) res: Vec<[F; 2]>,
+    pub(crate) ks: Locked<Fr>,
+    pub(crate) res: Locked<[F; 2]>,
 }
 
-impl<F> Default for SecretState<F> {
+impl<F: Copy> Default for SecretState<F> {
     fn default() -> Self {
         SecretState {
             tab: Vec::new(),
             two: Vec::new(),
-            acc: Vec::new(),
-            q: Vec::new(),
-            den: Vec::new(),
-            norm: Vec::new(),
-            pre: Vec::new(),
-            dig: Vec::new(),
-            even: Vec::new(),
-            flag: Vec::new(),
+            acc: Locked::new(),
+            q: Locked::new(),
+            den: Locked::new(),
+            norm: Locked::new(),
+            pre: Locked::new(),
+            dig: Locked::new(),
+            even: Locked::new(),
+            flag: Locked::new(),
             live: Vec::new(),
             pts: Vec::new(),
-            ks: Vec::new(),
-            res: Vec::new(),
+            ks: Locked::new(),
+            res: Locked::new(),
         }
     }
 }
@@ -250,9 +252,7 @@ pub fn mul_batch_secret_in<P: BatchCurve>(
     s.live.clear();
     s.pts.clear();
     s.ks.clear();
-    // Room for every scalar up front: a push that grows the buffer frees the old one with
-    // the scalars before it still in it.
-    s.ks.reserve_exact(points.len());
+    s.ks.reserve(points.len());
     out.fill(None);
     for (i, p) in points.iter().enumerate() {
         if let Some(p) = p {
@@ -340,28 +340,30 @@ pub fn fr_inv(x: &Fr) -> Fr {
 }
 
 /// Points per task of [`scale_secret`], which is also the batch its ladders share an
-/// inversion across.
-const SECRET_TASK: usize = 1024;
+/// inversion across. Half on G2, whose scratch is twice a point's: 600 KB of locked memory a
+/// thread is all either takes, of the 8 MB a Linux process often may lock in all, and the
+/// inversion is under 1% of a G2 ladder shared by 512.
+const fn secret_task<P: BatchCurve>() -> usize {
+    1024 / (P::DIMS / 2)
+}
 
 /// `P_i *= first * inc^i` in place for secret `first` and `inc`, every point in the
 /// prime-order subgroup: [`scale_secret_in`] over the pool, the scalars by [`fr_mul`].
 pub fn scale_secret_powers<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
     use rayon::prelude::*;
+    let task = secret_task::<P>();
     points
-        .par_chunks_mut(SECRET_TASK)
+        .par_chunks_mut(task)
         .enumerate()
         .for_each_init(BatchState::default, |st, (k, chunk)| {
             let _dit = Dit::on();
-            let mut t = fr_mul(&first, &fr_pow(&inc, &[(k * SECRET_TASK) as u64]));
-            let mut scalars: Vec<Fr> = (0..chunk.len())
-                .map(|_| {
-                    let s = t;
-                    t = fr_mul(&t, &inc);
-                    s
-                })
-                .collect();
+            let mut t = fr_mul(&first, &fr_pow(&inc, &[(k * task) as u64]));
+            let scalars = Locked::from_fn(chunk.len(), |_| {
+                let s = t;
+                t = fr_mul(&t, &inc);
+                s
+            });
             scale_secret_in(st, chunk, &scalars);
-            scalars.fill(Fr::from(0u64));
         });
 }
 
@@ -394,8 +396,7 @@ fn ladders<P: BatchCurve>(st: &mut SecretState<P::F>, dig: &[u8], even: &[u8]) -
     if st.tab.len() < n * dims * TABLE {
         st.tab.resize(n * dims * TABLE, [P::F::ZERO; 2]);
     }
-    st.den.clear();
-    st.den.extend(st.pts.iter().map(|p| p[1].double()));
+    st.den.refill(st.pts.iter().map(|p| p[1].double()));
     st.two.clear();
     st.two.resize(n, [P::F::ZERO; 2]);
     let (pts, two) = (&st.pts, &mut st.two);
@@ -477,7 +478,7 @@ fn ladders<P: BatchCurve>(st: &mut SecretState<P::F>, dig: &[u8], even: &[u8]) -
     let always = |_: usize| u64::MAX;
 
     st.acc.clear();
-    st.acc.reserve_exact(n);
+    st.acc.reserve(n);
     st.q.clear();
     st.q.resize(n, [P::F::ZERO; 2]);
     for j in 0..n {
@@ -641,12 +642,9 @@ mod tests {
         );
     }
 
-    /// The scalars' and the partial sums' buffers are sized before the first goes in, so
-    /// no push moves them and frees a buffer of the key's values unscrubbed: a buffer grown
-    /// by pushes would be at 8 for 5, not 5. The scalars and the results' working copies
-    /// are zero afterwards.
+    /// The scalars and the results' working copies are zero once a batch is done.
     #[test]
-    fn secret_buffers_never_grow_under_a_key() {
+    fn secret_buffers_are_zero_after_a_batch() {
         let g = Projective::<g1::Config>::generator();
         let pts: Vec<Affine<g1::Config>> = (1..=5u64)
             .map(|i| (g * Fr::from(i)).into_affine())
@@ -656,11 +654,6 @@ mod tests {
         let mut got = pts.clone();
         scale_secret_in(&mut st, &mut got, &ks);
         let s = &st.secret;
-        assert_eq!(s.ks.capacity(), 5);
-        if s.acc.capacity() != 0 {
-            // Not the IFMA lanes, which keep their own.
-            assert_eq!(s.acc.capacity(), 5);
-        }
         assert!(s.ks.iter().all(|k| k.is_zero()));
         assert!(s.res.iter().all(|r| r[0].is_zero() && r[1].is_zero()));
         for (i, (g, p)) in got.iter().zip(&pts).enumerate() {

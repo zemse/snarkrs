@@ -53,6 +53,7 @@
 //! release builds'); any other x86_64 build checks the CPU once and keeps the portable
 //! multiply where ADX or BMI2 is missing. Every other target keeps the portable code.
 
+use crate::pages::ZeroBytes;
 use crate::{Fq, Fq2, Fr};
 
 /// BN254 base field modulus, little-endian u64 limbs.
@@ -363,7 +364,7 @@ pub fn disable_mulx() {
 // Metal and CUDA kernels do with their f_add/f_mul overload sets.
 // ---------------------------------------------------------------------------
 
-pub trait RawField: Copy + PartialEq + Send + Sync {
+pub trait RawField: ZeroBytes + Copy + PartialEq + Send + Sync {
     const ZERO: Self;
     /// The Montgomery representative of 1.
     const ONE: Self;
@@ -812,6 +813,13 @@ impl RawField for RawFr {
         RawFr::double(self)
     }
 }
+
+// SAFETY: an array of `u64` limbs and nothing else, and zero limbs are the zero element.
+unsafe impl ZeroBytes for RawFq {}
+// SAFETY: as `RawFq`.
+unsafe impl ZeroBytes for RawFr {}
+// SAFETY: two `RawFq`.
+unsafe impl ZeroBytes for RawFq2 {}
 
 #[cfg(test)]
 mod tests {

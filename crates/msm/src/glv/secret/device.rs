@@ -5,6 +5,7 @@
 use ark_ec::short_weierstrass::Affine;
 use rayon::prelude::*;
 use snarkrs_field::raw::{RawField, RawFr};
+use snarkrs_field::secmem::Locked;
 use snarkrs_field::Fr;
 
 use super::{digits, WIN};
@@ -40,10 +41,10 @@ fn pow_public(base: RawFr, e: u64) -> RawFr {
 /// `first * inc^(start + i)` for `i < n`, in parallel runs, on the raw layer, whose
 /// products end on a masked subtraction where ark's end on a branch. The positions are
 /// public.
-pub fn powers(first: Fr, inc: Fr, start: usize, n: usize) -> Vec<RawFr> {
+pub fn powers(first: Fr, inc: Fr, start: usize, n: usize) -> Locked<RawFr> {
     const RUN: usize = 1 << 12;
     let (first, inc) = (RawFr::from_fr(&first), RawFr::from_fr(&inc));
-    let mut v = vec![RawFr::ZERO; n];
+    let mut v = Locked::zeroed(n);
     v.par_chunks_mut(RUN).enumerate().for_each(|(c, run)| {
         let mut t = first.mul(pow_public(inc, (start + c * RUN) as u64));
         for x in run {
@@ -84,7 +85,7 @@ pub fn normalize<P: RawCurve>(v: &[[P::RF; 3]]) -> Vec<Affine<P>> {
         }
     };
     let mut out = vec![Affine::<P>::identity(); v.len()];
-    let mut pre = Vec::with_capacity(1024);
+    let mut pre = Locked::with_capacity(v.len().min(1024));
     for (c, out) in v.chunks(1024).zip(out.chunks_mut(1024)) {
         pre.clear();
         let mut acc = one;
@@ -93,14 +94,13 @@ pub fn normalize<P: RawCurve>(v: &[[P::RF; 3]]) -> Vec<Affine<P>> {
             acc = acc.mul(norm(p));
         }
         let mut inv = acc.inv_ct();
-        for ((p, pre), o) in c.iter().zip(&pre).zip(out.iter_mut()).rev() {
+        for ((p, pre), o) in c.iter().zip(pre.iter()).zip(out.iter_mut()).rev() {
             let z = p[2].inv_from_norm(inv.mul(*pre));
             inv = inv.mul(norm(p));
             if !p[2].is_zero() {
                 *o = Affine::new_unchecked(P::field_back(p[0].mul(z)), P::field_back(p[1].mul(z)));
             }
         }
-        pre.fill(one);
     }
     out
 }

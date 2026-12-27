@@ -26,6 +26,7 @@ use snarkrs_field::bls12_381::raw::{RawFq, RawFq2};
 use snarkrs_field::bls12_381::{g1, g2, Fr};
 use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::RawField;
+use snarkrs_field::secmem::Buf;
 
 use super::glv;
 
@@ -755,8 +756,8 @@ pub fn invert_pairs<F: MontField<Norm = RawFq>>(
 #[inline(always)]
 fn invert_pairs_by<F: MontField<Norm = RawFq>>(
     den: &[F],
-    norm: &mut Vec<RawFq>,
-    pre: &mut Vec<RawFq>,
+    norm: &mut impl Buf<RawFq>,
+    pre: &mut impl Buf<RawFq>,
     inv: impl Fn(RawFq) -> RawFq,
     mut f: impl FnMut(usize, F, Option<(usize, F)>),
 ) {
@@ -764,8 +765,7 @@ fn invert_pairs_by<F: MontField<Norm = RawFq>>(
     if n == 0 {
         return;
     }
-    norm.clear();
-    norm.extend(den.iter().map(|d| d.norm()));
+    norm.refill(den.iter().map(|d| d.norm()));
     let h = n / 2;
     pre.clear();
     pre.resize(n, RawFq::ONE);

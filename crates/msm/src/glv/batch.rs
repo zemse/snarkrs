@@ -16,6 +16,7 @@
 use ark_ec::short_weierstrass::Affine;
 use ark_ec::AffineRepr;
 use snarkrs_field::raw::RawField;
+use snarkrs_field::secmem::Buf;
 use snarkrs_field::Fr;
 
 use super::{wnaf_sparse, GlvField, DIGITS, W};
@@ -584,7 +585,7 @@ fn invert_pairs_in<F: GlvField>(
 #[inline(always)]
 pub(super) fn invert_pairs_by<F: GlvField>(
     den: &[F],
-    pre: &mut Vec<F>,
+    pre: &mut impl Buf<F>,
     inv: impl Fn(F) -> F,
     mut f: impl FnMut(usize, F, Option<(usize, F)>),
 ) {

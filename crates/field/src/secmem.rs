@@ -176,6 +176,17 @@ impl<T: Copy> Locked<T> {
         v
     }
 
+    /// `n` zeros, straight from the system.
+    pub fn zeroed(n: usize) -> Self
+    where
+        T: crate::pages::ZeroBytes,
+    {
+        let mut v = Self::with_capacity(n);
+        // A new region is zero bytes, which `ZeroBytes` says are a `T`.
+        v.len = n;
+        v
+    }
+
     fn ptr(&self) -> *mut T {
         match &self.region {
             Some(r) => r.at.as_ptr().cast(),
@@ -247,6 +258,15 @@ impl<T: Copy> Locked<T> {
         }
     }
 
+    /// Every byte of the pages, past the length too: whole pages, and none without a
+    /// region. For a device that is to work on them in place.
+    pub fn pages(&mut self) -> (*mut u8, usize) {
+        match &self.region {
+            Some(r) => (r.at.as_ptr(), r.len),
+            None => (NonNull::dangling().as_ptr(), 0),
+        }
+    }
+
     /// Whether the pages are locked; an empty array has none to lock.
     pub fn is_locked(&self) -> bool {
         self.region.as_ref().is_none_or(|r| r.locked)
@@ -276,6 +296,8 @@ pub trait Buf<T>: DerefMut<Target = [T]> {
     fn clear(&mut self);
     fn push(&mut self, x: T);
     fn resize(&mut self, n: usize, x: T);
+    /// Emptied, then every item of `it` pushed.
+    fn refill(&mut self, it: impl ExactSizeIterator<Item = T>);
 }
 
 impl<T: Copy> Buf<T> for Vec<T> {
@@ -291,6 +313,11 @@ impl<T: Copy> Buf<T> for Vec<T> {
     fn resize(&mut self, n: usize, x: T) {
         self.resize(n, x)
     }
+    #[inline(always)]
+    fn refill(&mut self, it: impl ExactSizeIterator<Item = T>) {
+        self.clear();
+        self.extend(it);
+    }
 }
 
 impl<T: Copy> Buf<T> for Locked<T> {
@@ -305,6 +332,15 @@ impl<T: Copy> Buf<T> for Locked<T> {
     #[inline(always)]
     fn resize(&mut self, n: usize, x: T) {
         self.resize(n, x)
+    }
+    #[inline(always)]
+    fn refill(&mut self, it: impl ExactSizeIterator<Item = T>) {
+        self.clear();
+        self.reserve(it.len());
+        // No growth in the loop: `cap` is past what `it` says it holds.
+        for x in it {
+            self.push(x);
+        }
     }
 }
 
@@ -477,8 +513,12 @@ impl Session {
 
     /// `f` on one of the session's threads, and what it hands to rayon on the others. `f`
     /// itself is moved there from this thread's stack, so it captures references to what is
-    /// secret and never the values.
+    /// secret and never the values. What it returns is moved back, and a move copies the holes
+    /// in a value too, the room an `Err` has in a large `Result`, with whatever the locked
+    /// stack held there: nothing over a pointer's size is let through, and `f` writes the rest
+    /// to where the caller has room for it.
     pub fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        const { assert!(size_of::<R>() <= size_of::<usize>()) };
         match &self.pool {
             Some(pool) => pool.install(f),
             None => {
@@ -530,16 +570,20 @@ pub fn pool(name: &'static str, threads: usize) -> std::io::Result<Arc<Pool>> {
     if let Some((_, _, p)) = pools.iter().find(|p| p.0 == name && p.1 == threads) {
         return Ok(p.clone());
     }
+    // rayon builds the pool on this stack and moves it to the heap, holes and all.
+    burn();
     let made = Arc::new(Pool::new(threads, &shared)?);
     pools.push((name, threads, made.clone()));
     Ok(made)
 }
 
-/// `f` on a thread of its own with `stack` bytes of locked stack, zeroed when it is done:
+/// `f` on a thread of its own with `stack` bytes of locked stack, zeroed when it is done, its
+/// result no larger than [`Session::run`]'s:
 /// for a call into a driver that needs more than [`STACK`]. On this thread, and the stack
 /// under it zeroed after, where there are no threads. The thread is of the caller's session
 /// but not of its pool.
 pub fn on_thread<R: Send>(stack: usize, f: impl FnOnce() -> R + Send) -> std::io::Result<R> {
+    const { assert!(size_of::<R>() <= size_of::<usize>()) };
     if !sys::THREADS {
         let r = f();
         burn();
@@ -648,20 +692,17 @@ mod tests {
     fn a_session_runs_on_its_own_threads() {
         let s = Session::open(3, STACK, 1 << 16).unwrap();
         assert!(!on_locked_stack());
-        let sum: u64 = s.run(|| {
+        let sum: usize = s.run(|| {
             assert!(on_locked_stack());
             assert_eq!(rayon::current_num_threads(), 3);
             let side = pool("side", 2).unwrap();
             assert!(Arc::ptr_eq(&side, &pool("side", 2).unwrap()));
             let other = side.install(|| (0..100u64).into_par_iter().sum::<u64>());
-            other
-                + (0..10_000u64)
-                    .into_par_iter()
-                    .map(|i| {
-                        assert!(on_locked_stack());
-                        i
-                    })
-                    .sum::<u64>()
+            let ours = (0..10_000u64).into_par_iter().map(|i| {
+                assert!(on_locked_stack());
+                i
+            });
+            (other + ours.sum::<u64>()) as usize
         });
         assert_eq!(sum, 4950 + 49_995_000);
         if sys::THREADS {

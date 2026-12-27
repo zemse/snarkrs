@@ -53,6 +53,7 @@ pub mod secret {
     use snarkrs_field::bls12_381::Fr;
     use snarkrs_field::mont::MontField;
     use snarkrs_field::raw::RawField;
+    use snarkrs_field::secmem::Locked;
 
     use super::super::batch::secret::{digits, inv_secret, WIN};
     use super::super::batch::BatchCurve;
@@ -80,10 +81,10 @@ pub mod secret {
     /// `first * inc^(start + i)` for `i < n`, in parallel runs, on the raw layer, whose
     /// products end on a masked subtraction where ark's end on a branch. The positions are
     /// public.
-    pub fn powers(first: Fr, inc: Fr, start: usize, n: usize) -> Vec<RawFr> {
+    pub fn powers(first: Fr, inc: Fr, start: usize, n: usize) -> Locked<RawFr> {
         const RUN: usize = 1 << 12;
         let (first, inc) = (RawFr::from_fr(&first), RawFr::from_fr(&inc));
-        let mut v = vec![RawFr::ZERO; n];
+        let mut v = Locked::zeroed(n);
         v.par_chunks_mut(RUN).enumerate().for_each(|(c, run)| {
             let mut t = first.mul(pow_public(inc, (start + c * RUN) as u64));
             for x in run {
@@ -113,9 +114,11 @@ pub mod secret {
     /// representative followed a secret: one inversion a chunk, the constant-time safegcd,
     /// and raw products. Which outputs are the identity is the result's, public.
     pub fn normalize<P: BatchCurve>(v: &[[P::F; 3]]) -> Vec<Affine<P>> {
+        let mut out = vec![Affine::<P>::identity(); v.len()];
         v.par_chunks(1024)
-            .flat_map_iter(|c| {
-                let mut pre = Vec::with_capacity(c.len());
+            .zip(out.par_chunks_mut(1024))
+            .for_each_init(Locked::new, |pre, (c, out)| {
+                pre.clear();
                 let mut acc = RawFq::ONE;
                 let norm = |p: &[P::F; 3]| {
                     if p[2].is_zero() {
@@ -129,17 +132,15 @@ pub mod secret {
                     acc = acc.mul(norm(p));
                 }
                 let mut inv = inv_secret(acc);
-                let mut out = vec![Affine::<P>::identity(); c.len()];
-                for ((p, pre), o) in c.iter().zip(&pre).zip(out.iter_mut()).rev() {
+                for ((p, pre), o) in c.iter().zip(pre.iter()).zip(out.iter_mut()).rev() {
                     let z = p[2].inv_from_norm(inv.mul(*pre));
                     inv = inv.mul(norm(p));
                     if !p[2].is_zero() {
                         *o = P::affine(Some([p[0].mul(z), p[1].mul(z)]));
                     }
                 }
-                out
-            })
-            .collect()
+            });
+        out
     }
 }
 

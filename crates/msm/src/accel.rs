@@ -381,6 +381,7 @@ pub trait KeyScale<C: SeamCurve = Bn254>: Send + Sync {
         C::scale_secret_g1(points, first, inc);
         Ok(())
     }
+
     /// [`Self::apply_secret_key_g1`] on G2.
     fn apply_secret_key_g2(
         &self,
@@ -390,6 +391,12 @@ pub trait KeyScale<C: SeamCurve = Bn254>: Send + Sync {
     ) -> Result<(), AccelError> {
         C::scale_secret_g2(points, first, inc);
         Ok(())
+    }
+
+    /// Bytes [`Self::apply_secret_key_g1`] and its G2 twin keep in locked memory
+    /// ([`snarkrs_field::secmem`]) at one time, past the CPU ladders' own scratch.
+    fn secret_bytes(&self) -> usize {
+        0
     }
 }
 

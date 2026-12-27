@@ -126,6 +126,26 @@ pub(crate) fn stored_zero(buf: &Buffer, offset: usize, len: usize) {
     let _ = (buf, offset, len);
 }
 
+/// A readback of products by secret scalars names itself with this, after [`stored`]: its
+/// products are `len` bytes each, and a test can put every second one in place of the one
+/// after it ([`inject::Fault::OtherProduct`]). Outside tests and the `fault-inject` feature
+/// it is nothing.
+pub(crate) fn stored_other(buf: &Buffer, len: usize) {
+    #[cfg(any(test, feature = "fault-inject"))]
+    if inject::other_product_fires() {
+        let at = buf.contents().cast::<u8>().as_ptr();
+        for i in 0..buf.length() / (2 * len) {
+            // SAFETY: a shared buffer with room for product `2 i + 1`, and the command
+            // buffer that wrote it has completed.
+            unsafe {
+                core::ptr::copy_nonoverlapping(at.add(2 * i * len), at.add((2 * i + 1) * len), len)
+            };
+        }
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    let _ = (buf, len);
+}
+
 /// The NSError text hanging off a failed command buffer, empty when there is none, with
 /// the per-encoder execution states after it when the buffer was made with
 /// [`command_buffer`] and Metal filed them.
@@ -567,6 +587,9 @@ pub mod inject {
         /// Status and token are good; one product of the output read back next is all
         /// zero, as a store the kernel never made into zeroed scratch.
         ZeroStore,
+        /// Status and token are good; every second product of a secret scale is another
+        /// point's, on the curve and wrong.
+        OtherProduct,
     }
 
     /// What a cut drops after the dispatch it lands on.
@@ -915,6 +938,18 @@ pub mod inject {
     pub(super) fn zero_store_fires() -> bool {
         let hit = match FAIL.get() {
             Some((at, Fault::ZeroStore)) => CALLS.get() > at && (STICKY.get() || !FIRED.get()),
+            _ => false,
+        };
+        if hit {
+            FIRED.set(true);
+        }
+        hit
+    }
+
+    /// [`wrong_store_fires`] for a [`Fault::OtherProduct`].
+    pub(super) fn other_product_fires() -> bool {
+        let hit = match FAIL.get() {
+            Some((at, Fault::OtherProduct)) => CALLS.get() > at && (STICKY.get() || !FIRED.get()),
             _ => false,
         };
         if hit {

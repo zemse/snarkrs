@@ -1101,7 +1101,7 @@ impl<P: RawCurve> BatchFill<P> {
             buf.clear();
             buf.reserve(n);
         }
-        let norms = P::RF::norms(&dens, &mut buf);
+        let norms = P::RF::norms(&dens, &mut *buf);
         prefix.clear();
         prefix.resize(n, Norm::<P>::ONE);
         let (mut a, mut c) = (Norm::<P>::ONE, Norm::<P>::ONE);

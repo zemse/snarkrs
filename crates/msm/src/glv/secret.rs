@@ -53,6 +53,7 @@ use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::PrimeField;
 use snarkrs_field::ct::{self, mask, select, zero_mask};
 use snarkrs_field::raw::{RawField, RawFr};
+use snarkrs_field::secmem::{Buf, Locked};
 use snarkrs_field::Fr;
 
 use super::batch::invert_pairs_by;
@@ -97,7 +98,12 @@ pub fn digits<F: GlvField>() -> usize {
 /// scalar `j` as its table index, bit 7 set for a negated entry. Bit `d` of `even[j]` says
 /// the part's magnitude was even and recoded as itself plus one, and bit `d` of `neg[j]`
 /// that the part is negative.
-fn recode<F: GlvField>(scalars: &[Fr], dig: &mut Vec<u8>, even: &mut Vec<u8>, neg: &mut Vec<u8>) {
+fn recode<F: GlvField>(
+    scalars: &[Fr],
+    dig: &mut Locked<u8>,
+    even: &mut Locked<u8>,
+    neg: &mut Locked<u8>,
+) {
     let (dims, nd) = (F::DIMS, digits::<F>());
     dig.clear();
     dig.resize(scalars.len() * dims * nd, 0);
@@ -134,22 +140,23 @@ fn recode<F: GlvField>(scalars: &[Fr], dig: &mut Vec<u8>, even: &mut Vec<u8>, ne
     }
 }
 
-/// The working memory of the secret ladder, kept between calls.
+/// The working memory of the secret ladder, kept between calls. What follows a scalar is in [`Locked`]
+/// pages; the tables, the points and which of them are live are not secret.
 pub struct SecretState<F: GlvField> {
     tab: Vec<[F; 2]>,
     two: Vec<[F; 2]>,
-    acc: Vec<[F; 2]>,
-    q: Vec<[F; 2]>,
-    den: Vec<F>,
-    norm: Vec<F::Norm>,
-    pre: Vec<F::Norm>,
-    dig: Vec<u8>,
-    even: Vec<u8>,
-    neg: Vec<u8>,
-    flag: Vec<u8>,
+    acc: Locked<[F; 2]>,
+    q: Locked<[F; 2]>,
+    den: Locked<F>,
+    norm: Locked<F::Norm>,
+    pre: Locked<F::Norm>,
+    dig: Locked<u8>,
+    even: Locked<u8>,
+    neg: Locked<u8>,
+    flag: Locked<u8>,
     live: Vec<usize>,
     pts: Vec<[F; 2]>,
-    ks: Vec<Fr>,
+    ks: Locked<Fr>,
     #[cfg(target_arch = "x86_64")]
     lanes: lanes::LaneState,
 }
@@ -159,18 +166,18 @@ impl<F: GlvField> Default for SecretState<F> {
         SecretState {
             tab: Vec::new(),
             two: Vec::new(),
-            acc: Vec::new(),
-            q: Vec::new(),
-            den: Vec::new(),
-            norm: Vec::new(),
-            pre: Vec::new(),
-            dig: Vec::new(),
-            even: Vec::new(),
-            neg: Vec::new(),
-            flag: Vec::new(),
+            acc: Locked::new(),
+            q: Locked::new(),
+            den: Locked::new(),
+            norm: Locked::new(),
+            pre: Locked::new(),
+            dig: Locked::new(),
+            even: Locked::new(),
+            neg: Locked::new(),
+            flag: Locked::new(),
             live: Vec::new(),
             pts: Vec::new(),
-            ks: Vec::new(),
+            ks: Locked::new(),
             #[cfg(target_arch = "x86_64")]
             lanes: Default::default(),
         }
@@ -224,9 +231,7 @@ where
     st.live.clear();
     st.pts.clear();
     st.ks.clear();
-    // Room for every scalar up front: a push that grows the buffer frees the old one with
-    // the scalars before it still in it.
-    st.ks.reserve_exact(points.len());
+    st.ks.reserve(points.len());
     for (i, p) in points.iter().enumerate() {
         out[i] = Affine::identity();
         if p.is_zero() {
@@ -349,15 +354,12 @@ where
         |st, (k, chunk)| {
             let _dit = Dit::on();
             let mut t = fr_mul(&first, &fr_pow(&inc, &[(k * task) as u64]));
-            let mut scalars: Vec<Fr> = (0..chunk.len())
-                .map(|_| {
-                    let s = t;
-                    t = fr_mul(&t, &inc);
-                    s
-                })
-                .collect();
+            let scalars = Locked::from_fn(chunk.len(), |_| {
+                let s = t;
+                t = fr_mul(&t, &inc);
+                s
+            });
             scale_secret_in(st, chunk, &scalars);
-            scalars.fill(Fr::from(0u64));
         },
     );
 }
@@ -395,8 +397,8 @@ fn add_with<F: RawField>(p: [F; 2], q: [F; 2], inv: F) -> [F; 2] {
 #[inline(always)]
 fn invert_pairs<F: GlvField>(
     den: &[F],
-    norm: &mut Vec<F::Norm>,
-    pre: &mut Vec<F::Norm>,
+    norm: &mut impl Buf<F::Norm>,
+    pre: &mut impl Buf<F::Norm>,
     inv: impl Fn(F::Norm) -> F::Norm,
     mut f: impl FnMut(usize, F, Option<(usize, F)>),
 ) {
@@ -431,8 +433,7 @@ fn ladders<F: GlvField>(
     if st.tab.len() < n * dims * TABLE {
         st.tab.resize(n * dims * TABLE, [F::ZERO; 2]);
     }
-    st.den.clear();
-    st.den.extend(st.pts.iter().map(|p| p[1].double()));
+    st.den.refill(st.pts.iter().map(|p| p[1].double()));
     st.two.clear();
     st.two.resize(n, [F::ZERO; 2]);
     let (pts, two) = (&st.pts, &mut st.two);
@@ -518,7 +519,7 @@ fn ladders<F: GlvField>(
     let always = |_: usize| u64::MAX;
 
     st.acc.clear();
-    st.acc.reserve_exact(n);
+    st.acc.reserve(n);
     st.q.clear();
     st.q.resize(n, [F::ZERO; 2]);
     for j in 0..n {
@@ -733,11 +734,9 @@ mod tests {
         assert_eq!(Dit::is_set(), before);
     }
 
-    /// The scalars' and the partial sums' buffers are sized before the first goes in, so
-    /// no push moves them and frees a buffer of the key's values unscrubbed: a buffer grown
-    /// by pushes would be at 8 for 5, not 5. The scalars are zero afterwards.
+    /// The scalars and the partial sums are zero once a batch is done.
     #[test]
-    fn secret_buffers_never_grow_under_a_key() {
+    fn secret_buffers_are_zero_after_a_batch() {
         let g = Projective::<g1::Config>::generator();
         let pts: Vec<Affine<g1::Config>> = (1..=5u64)
             .map(|i| (g * Fr::from(i)).into_affine())
@@ -746,7 +745,6 @@ mod tests {
         let mut st = SecretState::default();
         let mut got = pts.clone();
         scale_on(&mut st, &mut got, &ks, false);
-        assert_eq!((st.ks.capacity(), st.acc.capacity()), (5, 5));
         assert!(st.ks.iter().all(|k| k.is_zero()));
         assert!(st.acc.iter().all(|a| *a == [RawFq::ZERO; 2]));
         for (i, (g, p)) in got.iter().zip(&pts).enumerate() {

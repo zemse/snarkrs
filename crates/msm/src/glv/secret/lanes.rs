@@ -21,6 +21,7 @@
 use core::arch::x86_64::*;
 
 use snarkrs_field::ifma::Kernel;
+use snarkrs_field::secmem::{Buf, Locked};
 
 use super::{digits, SecretState, SecretWork, TABLE, WIN};
 use crate::glv::batch::lanes::Blk;
@@ -85,20 +86,20 @@ pub(super) struct LaneState {
     tab: Vec<u64>,
     /// Per group: `x` then `y` of the partial sums, of `2P` while the tables are built,
     /// and of the entries a round adds.
-    acc: Vec<u64>,
+    acc: Locked<u64>,
     two: Vec<u64>,
-    q: Vec<u64>,
+    q: Locked<u64>,
     /// Per group of a round: its denominator, the denominator's norm and the running
     /// product before it.
-    den: Vec<u64>,
-    nrm: Vec<u64>,
-    pre: Vec<u64>,
+    den: Locked<u64>,
+    nrm: Locked<u64>,
+    pre: Locked<u64>,
     /// Per group: the lanes that left the batch.
-    flag: Vec<u8>,
+    flag: Locked<u8>,
 }
 
 /// `v` with room for `n` elements, its old contents kept: what is read was written first.
-fn room<T: Copy>(v: &mut Vec<T>, n: usize, x: T) {
+fn room<T: Copy>(v: &mut impl Buf<T>, n: usize, x: T) {
     if v.len() < n {
         v.resize(n, x);
     }

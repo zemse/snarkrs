@@ -218,6 +218,8 @@ pub struct BlsCudaCeremony {
     min_points: usize,
     min_block: usize,
     one: Mutex<()>,
+    /// The secret key scale's page-locked host buffers between calls, zeroed.
+    pinned: Mutex<Option<secret::Pinned>>,
     tally: Tally,
 }
 
@@ -243,6 +245,7 @@ impl BlsCudaCeremony {
             min_points: env_count("G16_CUDA_CER_MSM_MIN", MSM_MIN_POINTS)?,
             min_block: env_count("G16_BLS_CUDA_FFT_MIN", FFT_MIN_BLOCK)?,
             one: Mutex::new(()),
+            pinned: Mutex::default(),
             tally: Tally::default(),
         })
     }
@@ -692,6 +695,9 @@ impl KeyScale<Bls12_381> for BlsCudaCeremony {
     ) -> Result<(), AccelError> {
         self.apply_secret_key("apply_secret_key_g2", points, first, inc)
             .map(|_| ())
+    }
+    fn secret_bytes(&self) -> usize {
+        secret::LOCKED_BYTES
     }
 }
 

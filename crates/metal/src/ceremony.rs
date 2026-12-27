@@ -493,6 +493,10 @@ impl KeyScale for MetalKeyScale {
             .map(|_| ())
             .map_err(|e| AccelError::device(BACKEND, "secret key scale over G2", e.to_string()))
     }
+
+    fn secret_bytes(&self) -> usize {
+        secret::LOCKED_BYTES
+    }
 }
 
 /// `P_i *= first * inc^i` on this thread, for a call under [`KEY_MIN_POINTS`].

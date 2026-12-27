@@ -68,6 +68,37 @@ pub(crate) fn shared_with_data(
     checked(buf, bytes)
 }
 
+/// A shared buffer over locked pages ([`snarkrs_field::secmem`]), for what follows a secret
+/// scalar: never written to swap or a core dump, zeroed when it drops.
+pub(crate) struct Locked {
+    // Dropped before the pages under it.
+    buf: Buffer,
+    _pages: snarkrs_field::secmem::Locked<u8>,
+}
+
+impl core::ops::Deref for Locked {
+    type Target = Buffer;
+    fn deref(&self) -> &Buffer {
+        &self.buf
+    }
+}
+
+/// `bytes` of locked shared storage, zeroed.
+pub(crate) fn locked(device: &DeviceRef, bytes: usize) -> Result<Locked, ProveError> {
+    fits(device, bytes)?;
+    let mut pages = snarkrs_field::secmem::Locked::with_capacity(bytes);
+    let (at, len) = pages.pages();
+    let at = NonNull::new(at.cast()).expect("a region is not at null");
+    // SAFETY: whole pages, held beside the buffer for as long as it lives; every submission
+    // that uses a buffer is waited on before the buffer goes.
+    let buf =
+        unsafe { crate::mtl::buffer_over(device, at, len, MTLResourceOptions::StorageModeShared) };
+    Ok(Locked {
+        buf: checked(buf, bytes)?,
+        _pages: pages,
+    })
+}
+
 /// Zero a shared buffer from the host. For scratch that held witness-derived data and is
 /// going back to a pool, where it would otherwise sit readable until a same-sized proof
 /// overwrote it. The caller guarantees the GPU is done with it: every pooled buffer comes

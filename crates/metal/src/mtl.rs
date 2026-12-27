@@ -87,6 +87,39 @@ pub unsafe fn buffer_with_data(
         .map(Buffer)
 }
 
+/// A buffer over the `bytes` at `at`, which stay the caller's; `None` when Metal refuses.
+///
+/// # Safety
+///
+/// `at` is page aligned, `bytes` whole pages, and the memory outlives the buffer and every
+/// command buffer that uses it.
+pub unsafe fn buffer_over(
+    device: &DeviceRef,
+    at: NonNull<c_void>,
+    bytes: usize,
+    options: MTLResourceOptions,
+) -> Option<Buffer> {
+    /// A block argument that is always nil. objc2-metal's own binding of this method asks
+    /// for the `block2` feature, for the deallocator nobody passes here.
+    #[repr(transparent)]
+    struct NoBlock(*const c_void);
+    // SAFETY: a pointer to a block is what the method takes, and nil is one.
+    unsafe impl objc2::Encode for NoBlock {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Block;
+    }
+    // SAFETY: the method's signature, and the caller's memory.
+    let buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>> = unsafe {
+        objc2::msg_send![
+            device,
+            newBufferWithBytesNoCopy: at,
+            length: bytes,
+            options: options,
+            deallocator: NoBlock(core::ptr::null()),
+        ]
+    };
+    buf.map(Buffer)
+}
+
 /// Compiles MSL source with the default options. The error is the compiler's diagnostic.
 pub fn library(device: &DeviceRef, source: &str) -> Result<Library, String> {
     device

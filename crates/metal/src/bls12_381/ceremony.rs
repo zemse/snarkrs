@@ -1351,6 +1351,9 @@ impl KeyScale<Bls12_381> for BlsMetalCeremony {
             .map(|_| ())
             .map_err(dev("apply_secret_key_g2"))
     }
+    fn secret_bytes(&self) -> usize {
+        secret::LOCKED_BYTES
+    }
 }
 
 impl BlsGroupFft for BlsMetalCeremony {

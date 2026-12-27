@@ -26,6 +26,7 @@ use ark_ec::AffineRepr;
 use ark_ff::{MontFp, PrimeField};
 use snarkrs_field::mont::MontField;
 use snarkrs_field::raw::{RawField, RawFq, RawFq2};
+use snarkrs_field::secmem::Buf;
 use snarkrs_field::{Fq, Fq2, Fr};
 
 use crate::xyzz::{RawCurve, Xyzz};
@@ -108,7 +109,7 @@ pub trait GlvField: RawField + 'static {
     fn norm(self) -> Self::Norm;
 
     /// The norm of every element of `den`, which on G1 is `den` itself.
-    fn norms<'a>(den: &'a [Self], buf: &'a mut Vec<Self::Norm>) -> &'a [Self::Norm];
+    fn norms<'a>(den: &'a [Self], buf: &'a mut impl Buf<Self::Norm>) -> &'a [Self::Norm];
 
     /// `1 / self` from `1 / norm(self)`.
     fn inv_from_norm(self, n: Self::Norm) -> Self;
@@ -229,7 +230,7 @@ impl GlvField for RawFq {
     }
 
     #[inline(always)]
-    fn norms<'a>(den: &'a [RawFq], _: &'a mut Vec<RawFq>) -> &'a [RawFq] {
+    fn norms<'a>(den: &'a [RawFq], _: &'a mut impl Buf<RawFq>) -> &'a [RawFq] {
         den
     }
 
@@ -290,9 +291,8 @@ impl GlvField for RawFq2 {
     }
 
     #[inline(always)]
-    fn norms<'a>(den: &'a [RawFq2], buf: &'a mut Vec<RawFq>) -> &'a [RawFq] {
-        buf.clear();
-        buf.extend(den.iter().map(|d| d.norm()));
+    fn norms<'a>(den: &'a [RawFq2], buf: &'a mut impl Buf<RawFq>) -> &'a [RawFq] {
+        buf.refill(den.iter().map(|d| d.norm()));
         buf
     }
 

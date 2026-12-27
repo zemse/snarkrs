@@ -27,6 +27,7 @@
 
 use ark_ff::{One, Zero};
 use snarkrs_field::bls12_381::Fr;
+use snarkrs_field::secmem::{Buf, Locked};
 
 use super::*;
 use crate::bls12_381::batch::secret::{digits, inv_secret, SecretWork, WIN};
@@ -221,8 +222,11 @@ pub struct State {
     /// Per group of sums, x then y.
     acc: Vec<__m512i>,
     saved: Vec<__m512i>,
+    /// [`mul_secret`]'s own `acc` and `saved`, which follow its scalars.
+    sec_acc: Locked<__m512i>,
+    sec_saved: Locked<__m512i>,
     /// Per group of [`mul_secret`]: the lanes that left the batch.
-    left8: Vec<u8>,
+    left8: Locked<u8>,
     /// Per sum of the last call: whether the caller owes it.
     pub(crate) gone: Vec<bool>,
 }
@@ -299,7 +303,7 @@ unsafe fn pop<L: Lad>(slot: *const __m512i, inv: &mut V, x: &L, y: &L) -> (L, L)
 }
 
 /// `v` with room for `n` elements, its old contents kept: what is read was written first.
-fn room<T: Copy>(v: &mut Vec<T>, n: usize, x: T) {
+fn room<T: Copy>(v: &mut impl Buf<T>, n: usize, x: T) {
     if v.len() < n {
         v.resize(n, x);
     }
@@ -987,12 +991,12 @@ unsafe fn run_secret<P: LadCurve>(
         flag[u as usize] = 1;
     }
     let ng = n.div_ceil(8);
-    room(&mut st.acc, ng * 2 * vecs, zero_v);
-    room(&mut st.saved, ng * slot, zero_v);
+    room(&mut st.sec_acc, ng * 2 * vecs, zero_v);
+    room(&mut st.sec_saved, ng * slot, zero_v);
     st.left8.clear();
     st.left8.resize(ng, 0);
-    let acc = st.acc.as_mut_ptr();
-    let saved = st.saved.as_mut_ptr();
+    let acc = st.sec_acc.as_mut_ptr();
+    let saved = st.sec_saved.as_mut_ptr();
     let left = st.left8.as_mut_ptr();
     // The ladder in lane `l` of group `g`; the lanes past the last repeat it.
     let lane = |g: usize, l: usize| (8 * g + l).min(n - 1);
@@ -1124,7 +1128,7 @@ unsafe fn run_secret<P: LadCurve>(
         }
     }
     // The partial sums and what a round kept are as secret as the digits.
-    st.acc[..ng * 2 * vecs].fill(zero_v);
-    st.saved[..ng * slot].fill(zero_v);
+    st.sec_acc[..ng * 2 * vecs].fill(zero_v);
+    st.sec_saved[..ng * slot].fill(zero_v);
     work
 }

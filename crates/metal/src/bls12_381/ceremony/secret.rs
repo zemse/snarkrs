@@ -27,8 +27,9 @@
 //! 18.5; G2 33.5 and 47), so G2, whose buffers were 2^12 threads, ran at 112 k/s where
 //! 2^13 give 150. Its ladder is cut into two dispatches (`SecGroup::SECRET_PHASES`) to
 //! keep a buffer under 30 ms, at 143 k/s. A piece's readback is held to reduced
-//! coordinates and to the curve, and three of its points to the CPU's ladder; a piece that
-//! fails is run once more, then reported.
+//! coordinates and to the curve, and a point in 1024 at random to the CPU's ladder. A piece
+//! that fails the first two is run once more, then reported; one with a wrong product is
+//! reported at once, and the contribution writes nothing.
 //!
 //! What a piece sends is a function of its point count and the group, and which points
 //! are whose a function of the count and of the two sides' clocks, or of the count alone
@@ -36,15 +37,18 @@
 
 use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::raw::RawFr;
+use snarkrs_field::secmem;
 use snarkrs_gpu_layout::bls12_381::emit::complete;
 use snarkrs_gpu_layout::Reduced;
 use snarkrs_msm::bls12_381::accel::scale_secret;
 use snarkrs_msm::bls12_381::accel::secret as host;
+use snarkrs_msm::check::Refused;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use super::*;
+use crate::alloc::Locked;
 use crate::ceremony::secret::Queue;
 
 /// The secret key scale's kernels. Need the emitted field, both curves and both groups'
@@ -77,6 +81,10 @@ const PIECE_BUFFERS: usize = 4;
 
 /// Threads that each keep a piece on the device.
 const WORKERS: usize = 2;
+
+/// What a call keeps in locked memory past the CPU ladders' own, at most: its scalars, a
+/// few pieces' splits and results, and the stacks of the threads that drive the device.
+pub(super) const LOCKED_BYTES: usize = 128 << 20;
 
 /// Attempts a piece gets when its readback fails the checks.
 const ATTEMPTS: usize = 2;
@@ -291,9 +299,8 @@ fn cpu<G: SecGroup>(points: &mut [Affine<G>], scalars: &[RawFr]) {
 
 /// One batch of the CPU's constant-time ladders, on this thread.
 fn cpu_batch<G: SecGroup>(points: &mut [Affine<G>], scalars: &[RawFr]) {
-    let mut ks: Vec<Fr> = scalars.iter().map(|x| x.to_fr()).collect();
+    let ks = secmem::Locked::from_fn(scalars.len(), |i| scalars[i].to_fr());
     G::with_state(|st| batch::scale_secret_in::<G>(st, points, &ks));
-    ks.fill(Fr::from(0u64));
 }
 
 /// The digits of each of `phases` dispatches of a ladder whose top digit is `top`, first
@@ -317,8 +324,8 @@ fn spans(top: i32, phases: usize) -> Vec<(i32, i32)> {
 /// back ([`Scratch::scrub`]), before the next piece or the next call takes them.
 struct Scratch {
     pts: Buffer,
-    ks: Buffer,
-    out: Buffer,
+    ks: Locked,
+    out: Locked,
     /// Points it has room for.
     cap: usize,
 }
@@ -392,11 +399,11 @@ impl BlsMetalCeremony {
         let ends = Ends::default();
         let n = points.len();
         for (s, slab) in points.chunks_mut(SLAB).enumerate() {
-            let mut scalars = stage::time(stage::POWERS, || {
+            let scalars = stage::time(stage::POWERS, || {
                 host::powers(first, inc, s * SLAB, slab.len())
             });
             let sent = self.secret_shared::<G>(slab, &scalars, share, (t0, &ends));
-            scalars.fill(RawFr::ZERO);
+            drop(scalars);
             work.add(&sent?);
         }
         if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
@@ -425,7 +432,7 @@ impl BlsMetalCeremony {
     }
 
     /// One slab between the CPU's ladders, on the pool, and the device's: [`WORKERS`]
-    /// threads of the host pool that each take a piece, pack it, submit it and wait, so
+    /// threads of a pool on locked stacks that each take a piece, pack it, submit it and wait, so
     /// the device has one's piece to run while the other packs, and leave its readback to
     /// the pool's other threads.
     fn secret_shared<G: SecGroup>(
@@ -477,8 +484,12 @@ impl BlsMetalCeremony {
                 }
             });
         };
+        // Not `self.host`: its threads outlive the contribution, and what these leave on
+        // their stacks must not.
+        let host = secmem::pool("bls-metal-secret", self.host.current_num_threads())
+            .map_err(|e| bad(format!("host thread pool: {e}")))?;
         let on_device = || {
-            self.host.scope(|scope| {
+            host.scope(|scope| {
                 for _ in 0..workers {
                     scope.spawn(|scope| {
                         while failed.lock().expect("no panic").is_none() {
@@ -502,7 +513,12 @@ impl BlsMetalCeremony {
                             (queue.lock().expect("no panic")).dev_finished(n, now() - began);
                             ends.device.fetch_max(now(), Ordering::Relaxed);
                             let (free, sent, fail) = (&free, &sent, &fail);
+                            // The closure goes to the heap whole. A `Result` with room for an
+                            // error it does not hold takes along whatever this stack had there,
+                            // which has been the key; a pointer has no such room.
+                            let ran = ran.map_err(Box::new);
                             scope.spawn(move |_| {
+                                let ran = ran.map_err(|e| *e);
                                 match self.secret_read::<G>(k, &s, ran, tail, ks, per, spans) {
                                     Ok(work) => sent.lock().expect("no panic").add(&work),
                                     Err(e) => fail(e),
@@ -537,10 +553,13 @@ impl BlsMetalCeremony {
         let shared = |size: usize| {
             crate::alloc::shared(&self.device, crate::alloc::bytes(&[n.max(1), size])?)
         };
+        let locked = |size: usize| {
+            crate::alloc::locked(&self.device, crate::alloc::bytes(&[n.max(1), size])?)
+        };
         Ok(Scratch {
             pts: shared(core::mem::size_of::<G::Aff>())?,
-            ks: shared(core::mem::size_of::<[u32; 8]>())?,
-            out: shared(core::mem::size_of::<[G::Co; 3]>())?,
+            ks: locked(core::mem::size_of::<[u32; 8]>())?,
+            out: locked(core::mem::size_of::<[G::Co; 3]>())?,
             cap: n,
         })
     }
@@ -598,14 +617,18 @@ impl BlsMetalCeremony {
         };
         let mut attempt = 0;
         loop {
-            match ran.and_then(|()| self.secret_checked::<G>(&s.out, points, scalars)) {
+            let read = ran
+                .map_err(Refused::Broken)
+                .and_then(|()| self.secret_checked::<G>(&s.out, points, scalars));
+            match read {
                 Ok(affine) => {
                     points.copy_from_slice(&affine);
                     work.retried = attempt as u64;
                     return Ok(work);
                 }
-                Err(e) if attempt + 1 == ATTEMPTS => return Err(e),
-                Err(_) => {}
+                Err(Refused::Wrong(e)) => return Err(e),
+                Err(Refused::Broken(e)) if attempt + 1 == ATTEMPTS => return Err(e),
+                Err(Refused::Broken(_)) => {}
             }
             attempt += 1;
             ran = stage::time(stage::DEVICE, || {
@@ -658,35 +681,42 @@ impl BlsMetalCeremony {
     }
 
     /// The piece's results as affines: every coordinate a reduced residue, every point on
-    /// the curve, none the identity but where its point is or its scalar is zero, and the
-    /// first, middle and last the CPU ladder's.
+    /// the curve, none the identity but where its point is or its scalar is zero, and those
+    /// of [`snarkrs_msm::check::sample`] the CPU ladder's.
     fn secret_checked<G: SecGroup>(
         &self,
         out: &Buffer,
         points: &[Affine<G>],
         scalars: &[RawFr],
-    ) -> Result<Vec<Affine<G>>, ProveError> {
+    ) -> Result<Vec<Affine<G>>, Refused<ProveError>> {
+        let broken = |what| Err(Refused::Broken(wrong(what)));
         let n = points.len();
         crate::cb::stored(out);
         let size = core::mem::size_of::<[G::Co; 3]>();
         crate::cb::stored_zero(out, size, size);
+        crate::cb::stored_other(out, size);
         // SAFETY: `n` points written by the completed submission, three coordinates each.
         let got =
             unsafe { core::slice::from_raw_parts(out.contents().as_ptr() as *const [G::Co; 3], n) };
-        let raw = stage::time(stage::UNPACK, || {
-            got.par_iter()
-                .all(|p| p.iter().all(Reduced::reduced))
-                .then(|| got.par_iter().map(|p| p.map(|c| G::co(&c))).collect())
+        let mut raw = secmem::Locked::<[G::F; 3]>::zeroed(n);
+        let reduced = stage::time(stage::UNPACK, || {
+            got.par_iter().zip(raw.par_iter_mut()).all(|(p, r)| {
+                let reduced = p.iter().all(Reduced::reduced);
+                if reduced {
+                    *r = p.map(|c| G::co(&c));
+                }
+                reduced
+            })
         });
-        let Some(mut raw): Option<Vec<[G::F; 3]>> = raw else {
-            return Err(wrong("a coordinate is not a reduced residue"));
-        };
+        if !reduced {
+            return broken("a coordinate is not a reduced residue");
+        }
         let affine = stage::time(stage::NORMALIZE, || host::normalize::<G>(&raw));
-        raw.fill([G::F::ZERO; 3]);
+        drop(raw);
         if !stage::time(stage::CURVE, || {
             affine.par_iter().all(|a| a.is_zero() || a.is_on_curve())
         }) {
-            return Err(wrong("a point is off the curve"));
+            return broken("a point is off the curve");
         }
         let lost = affine
             .iter()
@@ -696,18 +726,14 @@ impl BlsMetalCeremony {
                 l | snarkrs_msm::check::lost(a.is_zero(), p.is_zero(), &k.0)
             });
         if lost {
-            return Err(wrong(
-                "a product of a point and a nonzero scalar is the identity",
-            ));
+            return broken("a product of a point and a nonzero scalar is the identity");
         }
-        let mut at = vec![0, n / 2, n - 1];
-        at.dedup();
+        let at = snarkrs_msm::check::sample(n);
         let mut want: Vec<Affine<G>> = at.iter().map(|&i| points[i]).collect();
-        let mut pick: Vec<RawFr> = at.iter().map(|&i| scalars[i]).collect();
+        let pick = secmem::Locked::from_fn(at.len(), |i| scalars[at[i]]);
         stage::time(stage::SPOT, || cpu_batch::<G>(&mut want, &pick));
-        pick.fill(RawFr::ZERO);
         if at.iter().zip(&want).any(|(&i, w)| affine[i] != *w) {
-            return Err(wrong("a product is not the CPU ladder's"));
+            return Err(Refused::Wrong(wrong("a product is not the CPU ladder's")));
         }
         Ok(affine)
     }
@@ -897,6 +923,16 @@ mod tests {
                 assert_eq!(got, want, "{fault:?}");
                 assert_eq!(work.retried, 1, "{fault:?}");
             }
+            // Wrong products that are points of the curve are not run again: the sample
+            // refuses the piece.
+            inject::arm_with(Some((0, Fault::OtherProduct)), false);
+            let raw: Vec<RawFr> = ks.iter().map(RawFr::from_fr).collect();
+            let refused = e.secret_products::<g1::Config>(&pts, &raw).unwrap_err();
+            assert!(inject::fired(), "the wrong products never fired");
+            assert!(
+                refused.to_string().contains("not the CPU ladder's"),
+                "{refused}"
+            );
             inject::arm(None);
         });
     }

@@ -9,26 +9,31 @@
 //! complete projective formulas, so a thread's instructions, loads and stores are a
 //! function of its position alone. On the host the powers are raw-layer products, the
 //! split is fixed-length arithmetic and the way back to affine one fixed-chain inversion a
-//! chunk (`snarkrs_msm::bls12_381::accel::secret`); the scalars, their split and the
-//! device's copies of the split and of the projective results are zeroed once read.
+//! chunk (`snarkrs_msm::bls12_381::accel::secret`); the scalars are in locked memory, the
+//! split and the projective results in the driver's ([`Pinned`]), and these and the device's
+//! copies are zeroed once read. The driver is called on a thread of its own, whose stack is
+//! locked and zeroed too.
 //!
 //! The unit is its own ([`super::super::source_secret`]), compiled the first time a secret
 //! key reaches the device. A slab's readback is held to reduced coordinates, to the curve
-//! and to no identity product of a point and a nonzero scalar, and three of its points to
-//! the CPU's ladder; a slab that fails is a device fault, run once more by the attempt
-//! loop.
+//! and to no identity product of a point and a nonzero scalar; a slab that fails is a device
+//! fault, run once more by the attempt loop. One point in 1024 at random is held to the
+//! CPU's ladder, and a wrong product there is reported at once.
 //!
 //! What a call sends is a function of the point count and the group: [`SecretDispatch`].
 
 use snarkrs_field::bls12_381::point::{psi, BlsCurve};
 use snarkrs_field::bls12_381::raw::{RawFq, RawFq2, RawFr};
-use snarkrs_field::raw::RawField;
+use snarkrs_field::secmem::{self, Buf, Locked};
 use snarkrs_field::AffineRepr;
 use snarkrs_gpu_layout::bls12_381::{PackedFq, PackedFq2};
 use snarkrs_gpu_layout::{Packed, Reduced};
 use snarkrs_msm::bls12_381::accel::secret as host;
 use snarkrs_msm::bls12_381::accel::{scale_secret, BlsAccelGroup};
 use snarkrs_msm::bls12_381::batch;
+use snarkrs_msm::check::Refused;
+
+use cudarc::driver::PinnedHostSlice;
 
 use super::*;
 
@@ -91,7 +96,8 @@ pub(super) trait SecGroup: CeremonyGroup + BlsAccelGroup {
     type Co: Copy + Default + Send + Sync + Reduced;
     fn co(c: &Self::Co) -> <Self as BlsCurve>::F;
     fn kernel(fns: &SecretFns) -> Option<&CudaFunction>;
-    fn from_words(words: &[u32]) -> Option<Vec<Proj<Self::Co>>>;
+    /// `words` as whole points, `None` when they are not.
+    fn from_words(words: &[u32]) -> Option<&[Proj<Self::Co>]>;
 }
 
 impl SecGroup for g1::Config {
@@ -102,8 +108,8 @@ impl SecGroup for g1::Config {
     fn kernel(fns: &SecretFns) -> Option<&CudaFunction> {
         Some(&fns.g1)
     }
-    fn from_words(words: &[u32]) -> Option<Vec<Proj<PackedFq>>> {
-        crate::from_words(words)
+    fn from_words(words: &[u32]) -> Option<&[Proj<PackedFq>]> {
+        as_points(words)
     }
 }
 
@@ -115,9 +121,20 @@ impl SecGroup for g2::Config {
     fn kernel(fns: &SecretFns) -> Option<&CudaFunction> {
         fns.g2.as_ref()
     }
-    fn from_words(words: &[u32]) -> Option<Vec<Proj<PackedFq2>>> {
-        crate::from_words(words)
+    fn from_words(words: &[u32]) -> Option<&[Proj<PackedFq2>]> {
+        as_points(words)
     }
+}
+
+fn as_points<T: Copy>(words: &[u32]) -> Option<&[Proj<T>]>
+where
+    Proj<T>: Packed,
+{
+    let per = core::mem::size_of::<Proj<T>>() / 4;
+    let whole = words.len().is_multiple_of(per);
+    // SAFETY: `Packed` promises nothing but `u32`s, every bit pattern a value, so a whole
+    // number of points' words are that many points.
+    whole.then(|| unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), words.len() / per) })
 }
 
 /// The secret unit's kernels; G2's only when the unit has G2.
@@ -160,6 +177,65 @@ pub struct SecretDispatch {
     pub out_words: u64,
 }
 
+/// Stack of the thread the driver is called on. Its frames are not ours to measure, and the
+/// first call compiles the unit, so it gets what a main thread has.
+const DRIVER_STACK: usize = 8 << 20;
+
+/// What a call keeps locked past the CPU ladders' own: the driver's stack, the scalars of
+/// the 2^18 points and a little a contribution hands over at a time, and the readback's
+/// projective points a thread. The split and the readback are the driver's page-locked
+/// memory, which no limit of the process counts.
+pub(super) const LOCKED_BYTES: usize = DRIVER_STACK + (24 << 20);
+
+/// The fewest words an upload of the split takes. A smaller one the driver may put into its
+/// command stream, a copy nobody here can zero.
+const SPLIT_WORDS: usize = 1 << 18;
+
+/// The host's side of a slab's transfers, in memory the driver page-locks: from ordinary
+/// memory it would copy the split through a buffer of its own, which stays as it was.
+/// Zeroed after every slab and when it drops.
+pub(super) struct Pinned {
+    split: PinnedHostSlice<u32>,
+    out: PinnedHostSlice<u32>,
+}
+
+impl Pinned {
+    fn new(s: &Arc<CudaStream>, split: usize, out: usize) -> Result<Self, ProveError> {
+        let alloc = |words: usize| {
+            // SAFETY: the memory is unset and any byte pattern is a `u32`; the split is
+            // written whole before it is read, and the readback before its points are.
+            unsafe { s.context().alloc_pinned_with_flags::<u32>(words, 0) }
+                .map_err(|e| drv("allocate the secret key scale's host buffers", e))
+        };
+        let mut p = Pinned {
+            split: alloc(split)?,
+            out: alloc(out)?,
+        };
+        p.wipe();
+        Ok(p)
+    }
+
+    fn wipe(&mut self) {
+        for b in [&mut self.split, &mut self.out] {
+            // The slice comes back once the copies that use it are done; without it there
+            // is a context that failed, and memory only the driver can reach.
+            if let Ok(words) = b.as_mut_slice() {
+                for w in words {
+                    // SAFETY: an exclusive, aligned `&mut u32`.
+                    unsafe { core::ptr::write_volatile(w, 0) };
+                }
+            }
+        }
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 /// The CPU's constant-time ladders over `points` for scalars the caller has, a batch a
 /// task: the readback's sample.
 fn cpu<P: SecGroup>(points: &mut [Affine<P>], scalars: &[RawFr]) {
@@ -167,10 +243,16 @@ fn cpu<P: SecGroup>(points: &mut [Affine<P>], scalars: &[RawFr]) {
         .par_chunks_mut(CPU_TASK)
         .zip(scalars.par_chunks(CPU_TASK))
         .for_each(|(p, k)| {
-            let mut ks: Vec<Fr> = k.iter().map(|x| x.to_fr()).collect();
+            let ks = Locked::from_fn(k.len(), |i| k[i].to_fr());
             P::with_state(|st| batch::scale_secret_in::<P>(st, p, &ks));
-            ks.fill(Fr::from(0u64));
         });
+}
+
+/// `f` on a thread the driver can be called from.
+fn driver(f: impl FnOnce() -> Result<(), ProveError> + Send) -> Result<(), ProveError> {
+    secmem::on_thread(DRIVER_STACK, || f().map_err(Box::new))
+        .map_err(|e| super::super::bad(format!("a thread for the driver: {e}")))?
+        .map_err(|e| *e)
 }
 
 impl BlsCudaCeremony {
@@ -189,6 +271,8 @@ impl BlsCudaCeremony {
             work.cpu_points = points.len() as u64;
             return Ok(work);
         }
+        // The first call compiles them.
+        driver(|| self.gpu.secret_fns().map(|_| ())).map_err(|e| accel(op, e))?;
         let fns = self.gpu.secret_fns().map_err(|e| accel(op, e))?;
         let Some(kernel) = P::kernel(fns) else {
             return Err(unimplemented_g2());
@@ -196,14 +280,20 @@ impl BlsCudaCeremony {
         let t = Instant::now();
         let consts = SecConsts::new();
         for (s, slab) in points.chunks_mut(SLAB).enumerate() {
-            let mut scalars = host::powers(first, inc, s * SLAB, slab.len());
-            let mut ks: Vec<[u32; 8]> = scalars.par_iter().map(host::split_words::<P>).collect();
+            let scalars = host::powers(first, inc, s * SLAB, slab.len());
             let input = <P as CeremonyGroup>::pack(slab);
             let got = self
-                .on_device(|| self.secret_slab::<P>(kernel, &consts, &input, &ks, slab, &scalars))
+                .on_device(|| {
+                    match self.secret_slab::<P>(kernel, &consts, &input, slab, &scalars) {
+                        Err(Refused::Broken(e)) => Err(e),
+                        // Not an error to `on_device`, which would run it again.
+                        Err(Refused::Wrong(e)) => Ok(Err(e)),
+                        Ok(got) => Ok(Ok(got)),
+                    }
+                })
+                .and_then(|got| got)
                 .map_err(|e| accel(op, e));
-            scalars.fill(RawFr::ZERO);
-            ks.fill([0; 8]);
+            drop(scalars);
             let n = slab.len();
             slab.copy_from_slice(&got?);
             work.threads += n as u64;
@@ -222,28 +312,72 @@ impl BlsCudaCeremony {
         Ok(work)
     }
 
-    /// One slab on the device: `ks[i] * points[i]`, affine, checked. The device's copies of
-    /// the split and of the results are zeroed whether or not the readback holds, and
-    /// whether or not the launch and the download got that far.
+    /// One slab on the device: `scalars[i] * points[i]`, affine, checked. The split and the
+    /// results are zeroed on both sides whether or not the readback holds.
     fn secret_slab<P: SecGroup>(
         &self,
         kernel: &CudaFunction,
         consts: &SecConsts,
         input: &[u32],
-        ks: &[[u32; 8]],
         points: &[Affine<P>],
         scalars: &[RawFr],
-    ) -> Result<Vec<Affine<P>>, ProveError> {
-        let s = self.stream();
+    ) -> Result<Vec<Affine<P>>, Refused<ProveError>> {
         let n = points.len();
-        let per = core::mem::size_of::<Proj<P::Co>>() / 4;
+        let split = (8 * n).max(SPLIT_WORDS);
+        let out = n * (core::mem::size_of::<Proj<P::Co>>() / 4);
+        let kept = self.pinned.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut pinned = match kept {
+            Some(p) if p.split.len() == split && p.out.len() == out => p,
+            other => {
+                let mut made = None;
+                driver(|| {
+                    drop(other);
+                    made = Some(Pinned::new(self.stream(), split, out)?);
+                    Ok(())
+                })
+                .map_err(Refused::Broken)?;
+                made.expect("the driver's thread made them")
+            }
+        };
+        let got = (|| {
+            let words = (pinned.split.as_mut_slice())
+                .map_err(|e| Refused::Broken(drv("map the split", e)))?;
+            words
+                .par_chunks_exact_mut(8)
+                .zip(scalars.par_iter())
+                .for_each(|(w, k)| w.copy_from_slice(&host::split_words::<P>(k)));
+            driver(|| self.secret_run(kernel, consts, input, &mut pinned, n))
+                .map_err(Refused::Broken)?;
+            let words = (pinned.out.as_mut_slice())
+                .map_err(|e| Refused::Broken(drv("map the secret products", e)))?;
+            crate::fault::stored(words);
+            read::<P>(words, points, scalars)
+        })();
+        pinned.wipe();
+        *self.pinned.lock().unwrap_or_else(|e| e.into_inner()) = Some(pinned);
+        got
+    }
+
+    /// The split up, the launch, the results down, and the device's copies of both zeroed,
+    /// whether or not the launch and the download got that far.
+    fn secret_run(
+        &self,
+        kernel: &CudaFunction,
+        consts: &SecConsts,
+        input: &[u32],
+        pinned: &mut Pinned,
+        n: usize,
+    ) -> Result<(), ProveError> {
+        let s = self.stream();
         let src = upload(s, input)?;
-        let mut kb = upload(s, ks.as_flattened())?;
+        let mut kb = s
+            .clone_htod(&pinned.split)
+            .map_err(|e| drv("upload the split", e))?;
         let mut dst: Option<CudaSlice<u32>> = None;
         // Every exit once the split is on the device goes through the wipe below.
-        let words = (|| {
+        let ran = (|| {
             let cc = upload(s, as_words(core::slice::from_ref(consts)))?;
-            let out = dst.insert(alloc(s, n * per)?);
+            let out = dst.insert(alloc(s, pinned.out.len())?);
             let (src_p, k_p, dst_p, cc_p, n32) = (
                 dptr(s, &src),
                 dptr(s, &kb),
@@ -259,11 +393,11 @@ impl BlsCudaCeremony {
             let mut lb = s.launch_builder(kernel);
             lb.arg(&src_p).arg(&k_p).arg(&dst_p).arg(&cc_p).arg(&n32);
             // SAFETY: the five parameters match `bls_sec_mul_*` in order and type; `src`
-            // holds `n` packed affines, `kb` `n` scalars of eight words, `dst` `n`
+            // holds `n` packed affines, `kb` at least `n` scalars of eight words, `dst` `n`
             // projective points, `cc` the 240 bytes of `BlsSecConsts`, and the kernel
             // guards its tail block.
             unsafe { lb.launch(cfg) }.map_err(|e| drv("launch bls_sec_mul", e))?;
-            s.clone_dtoh(&out.slice(..n * per))
+            s.memcpy_dtoh(out, &mut pinned.out)
                 .map_err(|e| drv("download the secret products", e))
         })();
         // The split is the key, and a result's representative followed it.
@@ -272,43 +406,37 @@ impl BlsCudaCeremony {
             .and_then(|()| dst.as_mut().map_or(Ok(()), |d| s.memset_zeros(d)))
             .and_then(|()| s.synchronize())
             .map_err(|e| drv("zero the secret key scale's buffers", e));
-        let mut words = words?;
-        if let Err(e) = wiped {
-            words.fill(0);
-            return Err(e);
-        }
-        crate::fault::stored(&mut words);
-        let got = read::<P>(&words, points, scalars);
-        words.fill(0);
-        got
+        ran.and(wiped)
     }
 }
 
 /// The slab's results as affines: every coordinate a reduced residue, every point on the
-/// curve, none the identity but where its point is or its scalar is zero, and the first,
-/// middle and last the CPU ladder's.
+/// curve, none the identity but where its point is or its scalar is zero, and those of
+/// [`snarkrs_msm::check::sample`] the CPU ladder's.
 fn read<P: SecGroup>(
     words: &[u32],
     points: &[Affine<P>],
     scalars: &[RawFr],
-) -> Result<Vec<Affine<P>>, ProveError> {
-    let what = "secret key scale";
+) -> Result<Vec<Affine<P>>, Refused<ProveError>> {
+    let wrong = |why| super::super::msm::wrong("secret key scale", why);
+    let broken = |why| Err(Refused::Broken(wrong(why)));
     let n = points.len();
-    let mut packed =
-        P::from_words(words).ok_or_else(|| super::super::msm::wrong(what, "length"))?;
+    let Some(packed) = P::from_words(words) else {
+        return broken("length");
+    };
     if !packed.par_iter().all(|p| p.0.iter().all(Reduced::reduced)) {
-        packed.fill(Proj::default());
-        return Err(super::super::msm::wrong(
-            what,
-            "a coordinate is not a reduced residue",
-        ));
+        return broken("a coordinate is not a reduced residue");
     }
-    let mut raw: Vec<[P::F; 3]> = packed.par_iter().map(|p| p.0.map(|c| P::co(&c))).collect();
-    packed.fill(Proj::default());
-    let affine = host::normalize::<P>(&raw);
-    raw.fill([P::F::ZERO; 3]);
+    let mut affine = vec![Affine::<P>::identity(); n];
+    packed
+        .par_chunks(READ)
+        .zip(affine.par_chunks_mut(READ))
+        .for_each_init(Locked::new, |raw: &mut Locked<[P::F; 3]>, (p, out)| {
+            raw.refill(p.iter().map(|p| p.0.map(|c| P::co(&c))));
+            out.copy_from_slice(&host::normalize::<P>(raw));
+        });
     if !affine.par_iter().all(|a| a.is_zero() || a.is_on_curve()) {
-        return Err(super::super::msm::wrong(what, "a point is off the curve"));
+        return broken("a point is off the curve");
     }
     let lost = affine
         .iter()
@@ -318,25 +446,20 @@ fn read<P: SecGroup>(
             l | crate::check::lost(a.is_zero(), p.is_zero(), &k.0)
         });
     if lost {
-        return Err(super::super::msm::wrong(
-            what,
-            "a product of a point and a nonzero scalar is the identity",
-        ));
+        return broken("a product of a point and a nonzero scalar is the identity");
     }
-    let mut at = vec![0, n / 2, n - 1];
-    at.dedup();
+    let at = snarkrs_msm::check::sample(n);
     let mut want: Vec<Affine<P>> = at.iter().map(|&i| points[i]).collect();
-    let mut pick: Vec<RawFr> = at.iter().map(|&i| scalars[i]).collect();
+    let pick = Locked::from_fn(at.len(), |i| scalars[at[i]]);
     cpu::<P>(&mut want, &pick);
-    pick.fill(RawFr::ZERO);
     if at.iter().zip(&want).any(|(&i, w)| affine[i] != *w) {
-        return Err(super::super::msm::wrong(
-            what,
-            "a product is not the CPU ladder's",
-        ));
+        return Err(Refused::Wrong(wrong("a product is not the CPU ladder's")));
     }
     Ok(affine)
 }
+
+/// Points [`read`] takes back to affine under one inversion, [`host::normalize`]'s chunk.
+const READ: usize = 1024;
 
 #[cfg(test)]
 mod tests {
@@ -579,9 +702,8 @@ mod tests {
         let fns = e.gpu.secret_fns().unwrap();
         let kernel = P::kernel(fns).expect("the unit has G2");
         let raw: Vec<RawFr> = ks.iter().map(RawFr::from_fr).collect();
-        let split: Vec<[u32; 8]> = raw.iter().map(host::split_words::<P>).collect();
         let input = <P as CeremonyGroup>::pack(pts);
-        e.on_device(|| e.secret_slab::<P>(kernel, &SecConsts::new(), &input, &split, pts, &raw))
+        e.secret_slab::<P>(kernel, &SecConsts::new(), &input, pts, &raw)
             .unwrap()
     }
 
@@ -707,9 +829,20 @@ mod tests {
             read::<g1::Config>(as_words(&packed), &pts, &raw).unwrap(),
             want
         );
+        // Every second product another point's: on the curve, reduced, and wrong.
+        let mut other = packed.clone();
+        for p in other.as_chunks_mut::<2>().0 {
+            p[1] = p[0];
+        }
+        assert!(matches!(
+            read::<g1::Config>(as_words(&other), &pts, &raw),
+            Err(Refused::Wrong(e)) if e.to_string().contains("is not the CPU ladder's")
+        ));
         packed[1] = Proj::default();
-        let e = read::<g1::Config>(as_words(&packed), &pts, &raw).unwrap_err();
-        assert!(e.to_string().contains("is the identity"), "{e}");
+        assert!(matches!(
+            read::<g1::Config>(as_words(&packed), &pts, &raw),
+            Err(Refused::Broken(e)) if e.to_string().contains("is the identity")
+        ));
     }
 
     /// Products a second on the device over the scalar families at one size,

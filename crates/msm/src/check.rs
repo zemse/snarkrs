@@ -12,7 +12,9 @@
 //! comes from the readback, not from the OS, so a failure replays. A readback of products
 //! is held to one more: no product is the identity unless its point is or its scalar is
 //! zero, since a buffer the kernel never stored into reads back as the identity, which is
-//! on the curve, at every position the spot check does not land on.
+//! on the curve, at every position the spot check does not land on. Products by a secret
+//! scalar are recomputed at one position in 1024 more, from the OS ([`sample`]): the
+//! contributor cannot redo them, and nobody else can before the file is out.
 //!
 //! The range check that comes first is `snarkrs_gpu_layout::Reduced`; the error a failure
 //! is refused with stays in each backend, which names itself in it.
@@ -22,6 +24,36 @@ use snarkrs_field::raw::{RawField, RawFq, RawFq2};
 
 use crate::glv::GlvField;
 use crate::xyzz::Xyzz;
+
+/// Points a secret key scale's readback has a product recomputed for, one in this many.
+const SAMPLE: usize = 1024;
+
+/// Which of a readback's `n` products of a secret scale the host recomputes with its own
+/// ladder: the two ends, the middle, and one in [`SAMPLE`] more at positions from the OS,
+/// which nothing a device does can follow and no secret enters. Sorted, each once.
+pub fn sample(n: usize) -> Vec<usize> {
+    use ark_ff::UniformRand;
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut rng = snarkrs_field::bls12_381::subgroup::os_rng();
+    let mut at = vec![0, n / 2, n - 1];
+    at.extend((0..n.div_ceil(SAMPLE)).map(|_| u64::rand(&mut rng) as usize % n));
+    at.sort_unstable();
+    at.dedup();
+    at
+}
+
+/// Why a readback of a secret scale is refused.
+#[derive(Debug)]
+pub enum Refused<E> {
+    /// It is no set of products at all, which a killed or half-run submission leaves: worth
+    /// another run.
+    Broken(E),
+    /// A product is a point of the curve and not the host's. A device that computes wrong
+    /// now and then would pass a second sample, so there is no second run.
+    Wrong(E),
+}
 
 /// The coordinate field of one of the two groups, with its curve constant.
 pub trait CurveField: GlvField {
