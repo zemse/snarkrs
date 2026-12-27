@@ -51,6 +51,7 @@ pub(crate) const WIN: u32 = 4;
 
 /// What a secret-path call did: BN254's [`crate::glv::secret::SecretWork`], one type for
 /// both curves' ladders.
+use crate::glv::secret::each_batch;
 pub use crate::glv::secret::SecretWork;
 
 /// Digits of a part of `P`.
@@ -359,21 +360,21 @@ const fn secret_task<P: BatchCurve>() -> usize {
 /// `P_i *= first * inc^i` in place for secret `first` and `inc`, every point in the
 /// prime-order subgroup: [`scale_secret_in`] over the pool, the scalars by [`fr_mul`].
 pub fn scale_secret_powers<P: BatchCurve>(points: &mut [Affine<P>], first: Fr, inc: Fr) {
-    use rayon::prelude::*;
     let task = secret_task::<P>();
-    points
-        .par_chunks_mut(task)
-        .enumerate()
-        .for_each_init(BatchState::default, |st, (k, chunk)| {
+    each_batch(
+        points,
+        task,
+        |st: &mut BatchState<P::F>, scalars, k, batch| {
             let _dit = Dit::on();
             let mut t = fr_mul(&first, &fr_pow(&inc, &[(k * task) as u64]));
-            let scalars = Locked::from_fn(chunk.len(), |_| {
+            scalars.refill((0..batch.len()).map(|_| {
                 let s = t;
                 t = fr_mul(&t, &inc);
                 s
-            });
-            scale_secret_in(st, chunk, &scalars);
-        });
+            }));
+            scale_secret_in(st, batch, scalars);
+        },
+    );
 }
 
 /// Entry `x & 127` of the eight at `tab`, negated when bit 7 of `x` is set.

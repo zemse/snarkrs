@@ -340,7 +340,6 @@ where
     P: RawCurve + ark_ec::short_weierstrass::SWCurveConfig<ScalarField = Fr>,
     P::RF: GlvField,
 {
-    use rayon::prelude::*;
     #[cfg(target_arch = "x86_64")]
     let task = if lanes::available::<P::RF>() {
         LANE_TASK
@@ -349,19 +348,48 @@ where
     };
     #[cfg(not(target_arch = "x86_64"))]
     let task = SECRET_TASK;
-    points.par_chunks_mut(task).enumerate().for_each_init(
-        SecretState::default,
-        |st, (k, chunk)| {
+    each_batch(
+        points,
+        task,
+        |st: &mut SecretState<P::RF>, scalars, k, batch| {
             let _dit = Dit::on();
             let mut t = fr_mul(&first, &fr_pow(&inc, &[(k * task) as u64]));
-            let scalars = Locked::from_fn(chunk.len(), |_| {
+            scalars.refill((0..batch.len()).map(|_| {
                 let s = t;
                 t = fr_mul(&t, &inc);
                 s
-            });
-            scale_secret_in(st, chunk, &scalars);
+            }));
+            scale_secret_in(st, batch, scalars);
         },
     );
+}
+
+/// `f(state, scalars, k, batch)` for each `task` points of `points`, batch `k` the one from
+/// `k task` on: every thread of the pool makes one state and room for a batch's scalars, and
+/// takes batches until there are none. rayon's `for_each_init` makes a state wherever it
+/// splits, and one here is locked pages to map, zero and unmap.
+pub(crate) fn each_batch<T: Send, F: Copy, S: Default>(
+    points: &mut [T],
+    task: usize,
+    f: impl Fn(&mut S, &mut Locked<F>, usize, &mut [T]) + Sync,
+) {
+    use rayon::prelude::*;
+    let left = std::sync::Mutex::new(points.chunks_mut(task).enumerate());
+    let next = || left.lock().unwrap_or_else(|p| p.into_inner()).next();
+    (0..rayon::current_num_threads())
+        .into_par_iter()
+        .with_max_len(1)
+        .for_each(|_| {
+            let Some(mut got) = next() else { return };
+            let (mut st, mut scalars) = (S::default(), Locked::new());
+            loop {
+                f(&mut st, &mut scalars, got.0, got.1);
+                match next() {
+                    Some(more) => got = more,
+                    None => return,
+                }
+            }
+        });
 }
 
 /// Entry `x & 127` of the eight at `tab`, negated when bit 7 of `x` is set.
