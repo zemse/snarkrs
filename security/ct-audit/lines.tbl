@@ -142,14 +142,14 @@ crates/ceremony/src/transcript.rs:898-950 | public | calculate_pubkey, create_pt
 crates/ceremony/src/transcript.rs:1088-1111 | public | create_delta_key: structs moved
 crates/field/src/curve.rs:160-170 | documented | fr_from_montgomery_le: the drawn limbs against the modulus again, as sample_limbs
 crates/gpu-layout/src/bls12_381/mod.rs:570-585 | documented | Reduced::reduced: a device coordinate against p, most significant limb first
-crates/metal/src/bls12_381/ceremony/secret.rs:52-967 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results, one verdict a readback on an identity product (check::lost)
+crates/metal/src/bls12_381/ceremony/secret.rs:55-990 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results, one verdict a readback on an identity product (check::lost)
 crates/metal/src/bls12_381/ceremony.rs:1-1507 | public | counts, device errors
 crates/metal/src/bls12_381/msm.rs:548-563 | public | the open command buffer
 crates/metal/src/cb.rs:1-459 | public | command buffer status and retries
 crates/msm/src/glv/secret/device.rs:29-55 | public | pow_public, powers: positions
 crates/msm/src/glv/secret/device.rs:60-71 | position | split_words: parts and words by position, the sign as a mask
 crates/msm/src/glv/secret/device.rs:77-106 | documented | normalize: Z of zero is the identity, which is the published result
-crates/metal/src/ceremony/secret.rs:40-934 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results, one verdict a readback on an identity product (check::lost)
+crates/metal/src/ceremony/secret.rs:40-945 | public | counts, the two sides' clocks and what is left for each, dispatch shape, device errors, three spot checks on results, one verdict a readback on an identity product (check::lost)
 crates/metal/src/enc.rs:30-41 | public | dispatch_1d: the thread count against the pipeline's width
 crates/gpu-layout/src/lib.rs:462-474 | documented | Reduced::reduced on BN254: a device coordinate against q, most significant limb first
 crates/metal/src/ceremony.rs:490-511 | public | MetalKeyScale's apply_secret_key_g1, apply_secret_key_g2: the group, a device error

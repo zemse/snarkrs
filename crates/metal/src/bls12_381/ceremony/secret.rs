@@ -26,12 +26,15 @@
 //! of `BUFFER_THREADS` threads: a buffer takes a thread's time whatever its thread count
 //! until the device is full (G1 2^11 threads 14.7 ms, 2^13 18.5; G2 33.5 and 47), so G2,
 //! whose buffers were 2^12 threads, ran at 112 k/s where 2^13 give 150. Its ladder is cut
-//! into two dispatches (`SecGroup::SECRET_PHASES`) to keep a buffer under 30 ms, at 143
+//! into two dispatches (`SecGroup::SHAPES`) to keep a buffer under 30 ms, at 143
 //! k/s. The M2 Max's GPU is full at 12,288 threads, where a G1 product takes it 1.94 us
 //! for 2.26 and a G2 one in three dispatches 5.16 for 6.03 with buffers of 24 and 21 ms,
 //! and a device gets those once its own clock has shown it runs them as well (`Width`).
 //! A cut ladder's table stays on the device between its dispatches
 //! (`SecretKernels::tables`), where each one built it again: 4.77 us a G2 product for 5.29.
+//! So a buffer can be wider than the device runs at once and still short: G1's third shape
+//! is 65,536 threads with the ladder in six, buffers of 18 to 22 ms that take the M2 Max
+//! 1.58 us a product for 1.84, where the whole ladder of that many threads holds it 114 ms.
 //! A piece's readback is held to reduced
 //! coordinates and to the curve, and a point in 1024 at random to the CPU's ladder. A piece
 //! that fails the first two is run once more, then reported; one with a wrong product is
@@ -53,7 +56,7 @@ use snarkrs_msm::bls12_381::accel::secret as host;
 use snarkrs_msm::bls12_381::batch::{fr_mul, fr_pow};
 use snarkrs_msm::check::Refused;
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use super::*;
@@ -78,15 +81,19 @@ const CPU_MIN: usize = 64;
 /// a G2 product counts one.
 const BUFFER_THREADS: usize = 1 << 13;
 
-/// The longest a command buffer of [`SecGroup::WIDE`] may take the device for that width to
-/// be kept, nanoseconds: macOS kills buffers that hold the GPU ([`BUDGET`]).
+/// Threads that fill the M2 Max's GPU, about: a buffer of no more takes a thread's time
+/// however few its threads, and a wider one its threads'.
+const FULL_THREADS: usize = 3 << 12;
+
+/// The longest a command buffer of a wider shape may take the device for that shape to be
+/// kept, nanoseconds: macOS kills buffers that hold the GPU ([`BUDGET`]).
 const BUFFER_NANOS: u64 = 30_000_000;
 
 /// The longest one may be expected to take for a device to be tried on them.
 const TRIAL_NANOS: u64 = 36_000_000;
 
-/// Wide pieces a device is tried on. A call's first buffer takes half again as long as the
-/// ones behind it, and the fastest of these is what counts.
+/// Pieces of a wider shape a device is tried on. A call's first buffer takes half again as
+/// long as the ones behind it, and the fastest of these is what counts.
 const TRIALS: u64 = 4;
 
 /// The threads of a command buffer as the environment fixes them: `G`'s own variable, or
@@ -103,64 +110,76 @@ fn buffer_threads<G: SecGroup>() -> usize {
     fixed_threads::<G>().unwrap_or(BUFFER_THREADS)
 }
 
-/// Which of a group's two shapes of command buffer the device gets, by its own clock:
-/// [`BUFFER_THREADS`] threads in [`SecGroup::SECRET_PHASES`] dispatches until a buffer of
-/// those shows that one of [`SecGroup::WIDE`] would be through in [`TRIAL_NANOS`], then the
-/// wide ones for [`TRIALS`] pieces, and from there whichever took the device less a
-/// product, for good, the wide one only if its buffers are through in [`BUFFER_NANOS`].
-/// 12,288 threads fill the M2 Max's GPU and 14,336 take it 1.3 times as long a product, so
-/// a smaller device stays where it was or comes back to it. A thread's time is the same
-/// whatever its scalar, so the clock carries none.
+/// Which of a group's shapes of command buffer the device gets ([`SecGroup::SHAPES`]), by
+/// its own clock: the first until a buffer of it shows that one of the next would be through
+/// in [`TRIAL_NANOS`] at the same time a thread and a digit, then the next for [`TRIALS`]
+/// pieces, and from there whichever took the device less a product, the wider one only if
+/// its buffers are through in [`BUFFER_NANOS`]; a shape that is kept is the one the next is
+/// tried from, and one that is dropped ends the trials for good. 12,288 threads fill the
+/// M2 Max's GPU and 14,336 take it 1.3 times as long a product, so a smaller device stays
+/// where it was or comes back to it. A thread's time is the same whatever its scalar, so
+/// the clock carries none.
 #[derive(Default)]
 struct Width {
-    /// 0 narrow, 1 wide on trial, 2 wide, 3 narrow for good.
+    /// Twice the shape in use, and one more while it is on trial.
     state: AtomicU8,
+    /// A shape was dropped: the one in use stays.
+    settled: AtomicBool,
     trials: AtomicU64,
-    /// The fastest full buffer of the span that took longest, nanoseconds, narrow and wide,
-    /// 0 before one ran.
-    longest: [AtomicU64; 2],
+    /// The fastest full buffer of the span that took longest, nanoseconds, a shape, 0
+    /// before one ran.
+    longest: [AtomicU64; SHAPES],
     /// The fastest full buffer of each span, summed: a product's time by the threads.
-    product: [AtomicU64; 2],
+    product: [AtomicU64; SHAPES],
 }
 
+/// The most shapes a group has.
+const SHAPES: usize = 3;
+
 impl Width {
-    fn wide(&self) -> bool {
-        matches!(self.state.load(Ordering::Relaxed), 1 | 2)
+    /// The shape in use.
+    fn shape(&self) -> usize {
+        usize::from(self.state.load(Ordering::Relaxed) / 2)
     }
 
-    /// A piece of `G`'s with a full buffer came back, `wide` or not: `took` its
+    /// A piece of `G`'s in shape `shape` with a full buffer came back: `took` its
     /// [`Self::longest`] and [`Self::product`].
-    fn ran<G: SecGroup>(&self, wide: bool, took: [u64; 2]) {
+    fn ran<G: SecGroup>(&self, shape: usize, took: [u64; 2]) {
         if took[0] == 0 {
             return;
         }
-        let at = usize::from(wide);
         let least = |best: &AtomicU64, x: u64| {
             let _ = best.compare_exchange(0, x, Ordering::Relaxed, Ordering::Relaxed);
             best.fetch_min(x, Ordering::Relaxed).min(x)
         };
-        let longest = least(&self.longest[at], took[0]) as u128;
-        least(&self.product[at], took[1]);
-        let (threads, phases) = G::WIDE;
-        match (self.state.load(Ordering::Relaxed), wide) {
-            (0, false) => {
-                // At the narrow buffer's time a thread and a digit, which is the most a
-                // wide one takes: a buffer's time grows slower than its threads until the
-                // device is full.
-                let expect = longest * threads as u128 * G::SECRET_PHASES as u128;
-                let most = TRIAL_NANOS as u128 * BUFFER_THREADS as u128 * phases as u128;
-                if expect <= most {
-                    self.state.store(1, Ordering::Relaxed);
-                }
-            }
-            (1, true) if self.trials.fetch_add(1, Ordering::Relaxed) + 1 >= TRIALS => {
+        let longest = least(&self.longest[shape], took[0]) as u128;
+        least(&self.product[shape], took[1]);
+        let state = self.state.load(Ordering::Relaxed);
+        let trial = state % 2 == 1;
+        if shape != usize::from(state / 2) {
+            return;
+        }
+        let (threads, phases) = G::SHAPES[shape];
+        if trial {
+            if self.trials.fetch_add(1, Ordering::Relaxed) + 1 >= TRIALS {
                 let product = |at: usize| self.product[at].load(Ordering::Relaxed) as u128;
-                let faster = product(1) * (BUFFER_THREADS as u128) < product(0) * threads as u128;
+                let narrow = G::SHAPES[shape - 1].0;
+                let faster =
+                    product(shape) * (narrow as u128) < product(shape - 1) * threads as u128;
                 let keep = faster && longest <= BUFFER_NANOS as u128;
-                self.state
-                    .store(if keep { 2 } else { 3 }, Ordering::Relaxed);
+                self.settled.fetch_or(!keep, Ordering::Relaxed);
+                let next = if keep { shape } else { shape - 1 };
+                self.state.store(2 * next as u8, Ordering::Relaxed);
             }
-            _ => {}
+        } else if let Some(&(wide, cut)) = G::SHAPES.get(shape + 1) {
+            // At this buffer's time a thread and a digit, which is the most a wider one
+            // takes: a buffer's time grows slower than its threads until the device is full.
+            let expect = longest * wide as u128 * phases as u128;
+            let most = TRIAL_NANOS as u128 * threads as u128 * cut as u128;
+            if expect <= most && !self.settled.load(Ordering::Relaxed) {
+                self.trials.store(0, Ordering::Relaxed);
+                self.state.store(2 * shape as u8 + 3, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -253,21 +272,21 @@ pub(crate) trait SecGroup: CerGroup {
     /// what a call goes by until it has measured its own, and the variable fixes.
     const SECRET_CPU_SHARE: usize;
     const SECRET_SHARE_VAR: &'static str;
-    /// Dispatches a ladder is cut into, so that a command buffer of [`BUFFER_THREADS`] threads
-    /// stays near 20 ms: a thread's ladder is 14 ms on G1 and 32 on G2 on the M2 Max.
-    const SECRET_PHASES: usize;
+    /// The threads of a command buffer and the dispatches a ladder is cut into, from the
+    /// shape every device gets to the ones for a device that runs them well ([`Width`]).
+    /// [`BUFFER_THREADS`] first, G2's ladder in two so that a buffer stays near 20 ms (a
+    /// thread's ladder is 14 ms on G1 and 32 on G2 on the M2 Max); then what fills the M2
+    /// Max's GPU, G2's ladder in three so that its buffers are 21 ms, where two are 30.
+    const SHAPES: &'static [(usize, usize)];
     const SECRET_PHASES_VAR: &'static str;
-    /// The threads of a command buffer and the dispatches of a ladder on a device that runs
-    /// them well ([`Width`]): what fills the M2 Max's GPU, G2's ladder in three so that its
-    /// buffers are 21 ms, where two are 30.
-    const WIDE: (usize, usize);
     const BUFFER_THREADS_VAR: &'static str;
 }
 
-/// [`SecGroup::SECRET_PHASES`], or its environment override.
+/// The dispatches of a ladder in the first of [`SecGroup::SHAPES`], or their environment
+/// override.
 fn phases<G: SecGroup>() -> usize {
     env_parse::<usize>(G::SECRET_PHASES_VAR)
-        .unwrap_or(G::SECRET_PHASES)
+        .unwrap_or(G::SHAPES[0].1)
         .max(1)
 }
 
@@ -278,9 +297,11 @@ impl SecGroup for g1::Config {
     }
     const SECRET_CPU_SHARE: usize = 320;
     const SECRET_SHARE_VAR: &'static str = "G16_BLS_METAL_SECRET_CPU_SHARE_G1";
-    const SECRET_PHASES: usize = 1;
+    // The last: 65,536 threads a buffer with the ladder in six, each of them 18 to 22 ms on
+    // the M2 Max, where a product takes it 1.58 us for the 1.84 of 12,288 threads.
+    const SHAPES: &'static [(usize, usize)] =
+        &[(BUFFER_THREADS, 1), (FULL_THREADS, 1), (1 << 16, 6)];
     const SECRET_PHASES_VAR: &'static str = "G16_BLS_METAL_SECRET_PHASES_G1";
-    const WIDE: (usize, usize) = (3 << 12, 1);
     const BUFFER_THREADS_VAR: &'static str = "G16_BLS_CER_SECRET_THREADS_G1";
 }
 
@@ -291,9 +312,8 @@ impl SecGroup for g2::Config {
     }
     const SECRET_CPU_SHARE: usize = 250;
     const SECRET_SHARE_VAR: &'static str = "G16_BLS_METAL_SECRET_CPU_SHARE_G2";
-    const SECRET_PHASES: usize = 2;
+    const SHAPES: &'static [(usize, usize)] = &[(BUFFER_THREADS, 2), (FULL_THREADS, 3)];
     const SECRET_PHASES_VAR: &'static str = "G16_BLS_METAL_SECRET_PHASES_G2";
-    const WIDE: (usize, usize) = (3 << 12, 3);
     const BUFFER_THREADS_VAR: &'static str = "G16_BLS_CER_SECRET_THREADS_G2";
 }
 
@@ -432,14 +452,15 @@ fn piece_threads(per: usize, spans: usize) -> usize {
 }
 
 /// The digits of each of `phases` dispatches of a ladder whose top digit is `top`, first
-/// and last, the corrections digit -1: as even as they go, the longer ones first.
+/// and last, the corrections digit -1: as even as they go, the longer ones last, the
+/// first having the table to build.
 fn spans(top: i32, phases: usize) -> Vec<(i32, i32)> {
     let rounds = top as usize + 2;
     let phases = phases.clamp(1, rounds);
     let mut from = top;
     (0..phases)
         .map(|j| {
-            let len = rounds / phases + usize::from(j < rounds % phases);
+            let len = rounds / phases + usize::from(j >= phases - rounds % phases);
             let span = (from, from - len as i32 + 1);
             from -= len as i32;
             span
@@ -574,7 +595,7 @@ impl BlsMetalCeremony {
     ) -> Result<SecretDispatch, ProveError> {
         let now = || t0.elapsed().as_micros() as u64;
         let began = now();
-        let (per, phases, wide) = self.secret_shape::<G>(share);
+        let (per, phases, shape) = self.secret_shape::<G>(share);
         let spans = spans(host::part_digits::<G>() as i32 - 1, phases);
         let piece = piece_threads(per, spans.len());
         let cap = piece.min(slab.len());
@@ -583,7 +604,7 @@ impl BlsMetalCeremony {
             .unwrap_or(WORKERS)
             .max(1);
         let queue = Queue::new(slab, share, (per, piece), (CPU_MIN, CPU_TASK), threads);
-        let queue = Mutex::new(queue.joined(workers));
+        let queue = Mutex::new(queue.grained(FULL_THREADS).joined(workers));
         let sent = Mutex::new(SecretDispatch::default());
         let failed: Mutex<Option<ProveError>> = Mutex::new(None);
         let fail = |e: ProveError| {
@@ -683,8 +704,8 @@ impl BlsMetalCeremony {
                             let ran = stage::time(stage::DEVICE, || {
                                 self.secret_submit::<G>(k, &s, n, per, spans, &took)
                             });
-                            if let Some(wide) = wide {
-                                k.width[G::INDEX].ran::<G>(wide, took.map(AtomicU64::into_inner));
+                            if let Some(shape) = shape {
+                                k.width[G::INDEX].ran::<G>(shape, took.map(AtomicU64::into_inner));
                             }
                             (queue.lock().expect("no panic")).dev_finished(n, now() - began);
                             ends.device.fetch_max(now(), Ordering::Relaxed);
@@ -726,10 +747,10 @@ impl BlsMetalCeremony {
     }
 
     /// The threads of a command buffer of a call's, the dispatches of its ladders, and
-    /// whether that is the wide shape where the device's clock chose ([`Width`]). The
+    /// which of [`SecGroup::SHAPES`] that is where the device's clock chose ([`Width`]). The
     /// environment's fix them, and so does a call whose shares are fixed, which sends what
     /// its point count says.
-    fn secret_shape<G: SecGroup>(&self, share: Share) -> (usize, usize, Option<bool>) {
+    fn secret_shape<G: SecGroup>(&self, share: Share) -> (usize, usize, Option<usize>) {
         let fixed = (
             fixed_threads::<G>(),
             env_parse::<usize>(G::SECRET_PHASES_VAR),
@@ -737,10 +758,12 @@ impl BlsMetalCeremony {
         if fixed != (None, None) || matches!(share, Share::Fixed(_)) {
             return (fixed.0.unwrap_or(BUFFER_THREADS), phases::<G>(), None);
         }
-        match self.secret.get() {
-            Some(Ok(k)) if k.width[G::INDEX].wide() => (G::WIDE.0, G::WIDE.1, Some(true)),
-            _ => (BUFFER_THREADS, G::SECRET_PHASES, Some(false)),
-        }
+        let shape = match self.secret.get() {
+            Some(Ok(k)) => k.width[G::INDEX].shape(),
+            _ => 0,
+        };
+        let (per, phases) = G::SHAPES[shape];
+        (per, phases, Some(shape))
     }
 
     /// Room for a piece of `n` points.
@@ -1239,48 +1262,75 @@ mod tests {
         assert_eq!((w.cpu_points, w.threads), (100, 0));
     }
 
-    /// A device is tried on the wide buffers once a narrow one says they would be short,
-    /// and keeps them when they came back short and took it less a product.
+    /// A device is tried on the next shape once a buffer of the one it has says its
+    /// buffers would be short, and keeps it when they came back short and took it less a
+    /// product.
     #[test]
     fn width_follows_the_devices_clock() {
         let ms = |a: f64, b: f64| [(a * 1e6) as u64, (b * 1e6) as u64];
         let state = |w: &Width| w.state.load(Ordering::Relaxed);
-        let tried = |g2: bool, narrow: [u64; 2], wide: [u64; 2]| {
+        // The shapes' times in turn, each run until the rule has moved on from it or for
+        // one piece more than a trial.
+        let tried = |g2: bool, took: &[[u64; 2]]| {
             let w = Width::default();
-            let ran = |wide, took| match g2 {
-                true => w.ran::<g2::Config>(wide, took),
-                false => w.ran::<g1::Config>(wide, took),
-            };
-            ran(false, narrow);
-            for _ in 0..TRIALS {
-                if w.wide() {
-                    ran(true, wide);
+            for (shape, &took) in took.iter().enumerate() {
+                for _ in 0..=TRIALS {
+                    if w.shape() == shape {
+                        match g2 {
+                            true => w.ran::<g2::Config>(shape, took),
+                            false => w.ran::<g1::Config>(shape, took),
+                        }
+                    }
                 }
             }
             state(&w)
         };
         // The M2 Max, whose first buffer of a call is slow and tries nothing.
         let w = Width::default();
-        w.ran::<g1::Config>(false, ms(27.0, 27.0));
-        w.ran::<g1::Config>(false, [0, 0]);
-        assert!(!w.wide());
-        w.ran::<g1::Config>(false, ms(18.4, 18.4));
-        assert_eq!(state(&w), 1);
-        w.ran::<g1::Config>(true, ms(32.9, 32.9));
+        w.ran::<g1::Config>(0, ms(27.0, 27.0));
+        w.ran::<g1::Config>(0, [0, 0]);
+        assert_eq!(state(&w), 0);
+        w.ran::<g1::Config>(0, ms(18.4, 18.4));
+        assert_eq!(state(&w), 3);
+        w.ran::<g1::Config>(1, ms(32.9, 32.9));
         for _ in 1..TRIALS {
-            assert_eq!(state(&w), 1);
-            w.ran::<g1::Config>(true, ms(23.6, 23.6));
+            assert_eq!(state(&w), 3);
+            w.ran::<g1::Config>(1, ms(21.7, 21.7));
         }
         assert_eq!(state(&w), 2);
-        w.ran::<g1::Config>(true, ms(40.0, 40.0));
-        assert!(w.wide());
-        assert_eq!(tried(true, ms(24.5, 49.0), ms(21.0, 63.0)), 2);
+        // A piece of the shape before coming back late moves nothing.
+        w.ran::<g1::Config>(0, ms(18.4, 18.4));
+        assert_eq!(state(&w), 2);
+        w.ran::<g1::Config>(1, ms(40.0, 40.0));
+        assert_eq!(state(&w), 5);
+        for _ in 0..TRIALS {
+            assert_eq!(state(&w), 5);
+            w.ran::<g1::Config>(2, ms(21.5, 104.0));
+        }
+        assert_eq!((state(&w), w.shape()), (4, 2));
+        w.ran::<g1::Config>(2, ms(45.0, 200.0));
+        assert_eq!(state(&w), 4);
+        let m2 = [ms(18.4, 18.4), ms(21.7, 21.7)];
+        assert_eq!(tried(false, &[m2[0], m2[1], ms(21.5, 104.0)]), 4);
+        assert_eq!(tried(true, &[ms(24.5, 49.0), ms(21.0, 63.0)]), 2);
         // A device too slow to try, one the wide buffers do not fit, and one they are too
         // long on.
-        assert_eq!(tried(false, ms(30.0, 30.0), ms(1.0, 1.0)), 0);
-        assert_eq!(tried(false, ms(18.4, 18.4), ms(28.0, 28.0)), 3);
-        assert_eq!(tried(false, ms(23.0, 23.0), ms(31.0, 31.0)), 3);
-        assert_eq!(tried(true, ms(24.5, 49.0), ms(24.6, 73.8)), 3);
+        assert_eq!(tried(false, &[ms(30.0, 30.0), ms(1.0, 1.0)]), 0);
+        assert_eq!(tried(false, &[ms(18.4, 18.4), ms(28.0, 28.0)]), 0);
+        assert_eq!(tried(false, &[ms(23.0, 23.0), ms(31.0, 31.0)]), 0);
+        assert_eq!(tried(true, &[ms(24.5, 49.0), ms(24.6, 73.8)]), 0);
+        // One that keeps the wide buffers and is slower a product on the widest, or too
+        // long, and stays there.
+        assert_eq!(tried(false, &[m2[0], m2[1], ms(24.0, 120.0)]), 2);
+        assert_eq!(tried(false, &[m2[0], m2[1], ms(31.0, 100.0)]), 2);
+        // Once a shape is dropped nothing is tried again.
+        let w = Width::default();
+        w.ran::<g1::Config>(0, ms(18.4, 18.4));
+        for _ in 0..TRIALS {
+            w.ran::<g1::Config>(1, ms(28.0, 28.0));
+        }
+        w.ran::<g1::Config>(0, ms(18.0, 18.0));
+        assert_eq!(state(&w), 0);
     }
 
     /// A piece is about four narrow buffers' thread-dispatches in every shape, and the
@@ -1291,12 +1341,17 @@ mod tests {
         assert_eq!(piece_threads(BUFFER_THREADS, 2), 2 * BUFFER_THREADS);
         assert_eq!(piece_threads(3 << 12, 1), 9 << 12);
         assert_eq!(piece_threads(3 << 12, 3), 3 << 12);
+        assert_eq!(piece_threads(1 << 16, 6), 1 << 16);
         assert_eq!(piece_threads(1 << 20, 2), 1 << 20);
         // A point's scalar and its split, and its result as the device left it.
         fn bytes<G: SecGroup>() -> usize {
             let point = 2 * 32 + core::mem::size_of::<[G::Co; 3]>();
-            let narrow = piece_threads(BUFFER_THREADS, G::SECRET_PHASES);
-            point * narrow.max(piece_threads(G::WIDE.0, G::WIDE.1))
+            let shapes = G::SHAPES.iter();
+            point
+                * shapes
+                    .map(|&(per, cut)| piece_threads(per, cut))
+                    .max()
+                    .unwrap()
         }
         let pieces = SCRATCHES * bytes::<g1::Config>().max(bytes::<g2::Config>());
         // The host's threads: their stacks and a spot check's ladders, which a readback's
@@ -1310,32 +1365,54 @@ mod tests {
     fn spans_cover_every_digit_once() {
         assert_eq!(spans(32, 1), [(32, -1)]);
         assert_eq!(spans(16, 2), [(16, 8), (7, -1)]);
-        assert_eq!(spans(16, 4), [(16, 12), (11, 7), (6, 3), (2, -1)]);
+        assert_eq!(spans(16, 4), [(16, 13), (12, 9), (8, 4), (3, -1)]);
+        assert_eq!(
+            spans(32, 6),
+            [(32, 28), (27, 23), (22, 17), (16, 11), (10, 5), (4, -1)]
+        );
         assert_eq!(spans(1, 9), [(1, 1), (0, 0), (-1, -1)]);
         assert_eq!(spans(16, 0), [(16, -1)]);
     }
 
     /// The queue hands every point out once, the CPU's from the front and the device's
-    /// from the back, in whole command buffers but for a slab's last points, whatever the
-    /// order its threads come and go in, and whichever side is left takes the rest.
+    /// from the back, in whole command buffers but for a slab's last points, or in whole
+    /// multiples of what fills the device where a buffer is wider, whatever the order its
+    /// threads come and go in, and whichever side is left takes the rest.
     #[test]
     fn queue_hands_every_point_out_once() {
         const G1_SHARE: usize = <g1::Config as SecGroup>::SECRET_CPU_SHARE;
-        let (per, piece) = (BUFFER_THREADS, 4 * BUFFER_THREADS);
-        for (n, share, cpus, devs) in [
-            (5 * BUFFER_THREADS + 777, Share::Measured(G1_SHARE), 3, 2),
-            (5 * BUFFER_THREADS + 777, Share::Fixed(200), 3, 2),
-            (20 * BUFFER_THREADS + 1, Share::Measured(G1_SHARE), 12, 2),
-            (BUFFER_THREADS / 2, Share::Measured(G1_SHARE), 3, 2),
-            (700, Share::Measured(G1_SHARE), 3, 2),
-            (700, Share::Fixed(0), 3, 2),
-            (700, Share::Fixed(1000), 3, 2),
-            (3 * BUFFER_THREADS, Share::Measured(G1_SHARE), 0, 2),
-            (3 * BUFFER_THREADS, Share::Measured(G1_SHARE), 3, 0),
+        let (narrow, broad) = (BUFFER_THREADS, 1 << 16);
+        for (per, n, share, cpus, devs) in [
+            (broad, 12 * broad + 777, Share::Measured(G1_SHARE), 12, 2),
+            (broad, 3 * broad / 2, Share::Measured(G1_SHARE), 3, 2),
+            (broad, 2 * broad + 5, Share::Fixed(200), 3, 2),
+            (
+                narrow,
+                5 * BUFFER_THREADS + 777,
+                Share::Measured(G1_SHARE),
+                3,
+                2,
+            ),
+            (narrow, 5 * BUFFER_THREADS + 777, Share::Fixed(200), 3, 2),
+            (
+                narrow,
+                20 * BUFFER_THREADS + 1,
+                Share::Measured(G1_SHARE),
+                12,
+                2,
+            ),
+            (narrow, BUFFER_THREADS / 2, Share::Measured(G1_SHARE), 3, 2),
+            (narrow, 700, Share::Measured(G1_SHARE), 3, 2),
+            (narrow, 700, Share::Fixed(0), 3, 2),
+            (narrow, 700, Share::Fixed(1000), 3, 2),
+            (narrow, 3 * BUFFER_THREADS, Share::Measured(G1_SHARE), 0, 2),
+            (narrow, 3 * BUFFER_THREADS, Share::Measured(G1_SHARE), 3, 0),
         ] {
+            let piece = (4 * BUFFER_THREADS).max(per);
+            let grain = per.min(FULL_THREADS);
             let mut slab = vec![G1Affine::identity(); n];
             let q = Queue::new(&mut slab, share, (per, piece), (CPU_MIN, CPU_TASK), cpus);
-            let mut q = q.joined(devs);
+            let mut q = q.grained(FULL_THREADS).joined(devs);
             let mut seen = vec![0u8; n];
             let (mut cpu, mut dev) = (0, 0);
             // A thread a slot, the device's first: what it holds, and whether it has left.
@@ -1371,7 +1448,8 @@ mod tests {
                 if t < devs {
                     dev += len;
                     assert!(len <= piece);
-                    if matches!(share, Share::Measured(_)) && len % per != 0 {
+                    let whole = len % per == 0 || len % grain == 0;
+                    if matches!(share, Share::Measured(_)) && !whole {
                         assert!(q.rest.is_empty());
                     }
                 } else {

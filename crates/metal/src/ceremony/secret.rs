@@ -333,6 +333,8 @@ pub(crate) struct Queue<'a, T> {
     per: usize,
     piece: usize,
     pieces: usize,
+    /// Threads the device's part is whole multiples of: `per`, or fewer ([`Self::grained`]).
+    grain: usize,
     /// The fewest and the most points a batch of the CPU's takes.
     cpu_min: usize,
     cpu_task: usize,
@@ -377,6 +379,7 @@ impl<'a, T> Queue<'a, T> {
             per,
             piece,
             pieces: 0,
+            grain: per,
             cpu_min,
             cpu_task,
             cpu_live,
@@ -424,8 +427,8 @@ impl<'a, T> Queue<'a, T> {
         // In whole buffers, since a buffer's time is a thread's however few its threads:
         // one more for the odd points when the device is through it before the CPU would
         // be through them.
-        let odd = usize::from((fair % self.per) * all > self.per * cpu);
-        ((fair / self.per + odd) * self.per).min(room)
+        let odd = usize::from((fair % self.grain) * all > self.grain * cpu);
+        ((fair / self.grain + odd) * self.grain).min(room)
     }
 
     /// The next batch of the CPU's, from the front, and its index, or nothing when its
@@ -458,6 +461,14 @@ impl<'a, T> Queue<'a, T> {
     /// A thread of the device's is ready to take pieces.
     pub(crate) fn join(&mut self) {
         self.dev_live += 1;
+    }
+
+    /// The queue with the device's part in whole multiples of `grain` threads where a
+    /// command buffer holds more: one wider than the device runs at once takes it its
+    /// threads' time, so a part of one is no buffer wasted.
+    pub(crate) fn grained(mut self, grain: usize) -> Self {
+        self.grain = grain.clamp(1, self.per);
+        self
     }
 
     /// The queue with `n` threads of the device's already joined.

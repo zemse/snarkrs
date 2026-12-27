@@ -592,9 +592,10 @@ ROOF_GROUP(g2, BlsG2Aff, BlsG2Proj)
     fn spans(top: i32, cuts: usize) -> Vec<(i32, i32)> {
         let rounds = top as usize + 2;
         let mut from = top;
-        (0..cuts.clamp(1, rounds))
+        let cuts = cuts.clamp(1, rounds);
+        (0..cuts)
             .map(|j| {
-                let len = (rounds / cuts + usize::from(j < rounds % cuts)) as i32;
+                let len = (rounds / cuts + usize::from(j >= cuts - rounds % cuts)) as i32;
                 let span = (from, from - len + 1);
                 from -= len;
                 span
