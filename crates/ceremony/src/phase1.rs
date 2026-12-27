@@ -106,8 +106,9 @@ const fn response_chunk(sg: usize) -> usize {
 /// `response_chunk`s scaled per [`KeyScale`] call. One chunk is 16384 G1 or 8192 G2
 /// points, which a call splits into too few tasks to keep twelve threads busy to the end,
 /// and every call has a fixed cost on the engine behind it; sixteen at a time amortise both.
-/// The response hash still sees one `response_chunk` per update.
-const KEY_GROUP: usize = 16;
+/// The response hash still sees one `response_chunk` per update. A contributor's engine says
+/// its own ([`KeyScale::secret_megabytes`]).
+pub(crate) const KEY_GROUP: usize = 16;
 
 /// Most threads that write and hash the job behind the key scale and read the one ahead
 /// (see `process_sections`). Four kept a Metal contribution's device busiest on an M2 Max.
@@ -317,15 +318,20 @@ struct Job {
 }
 
 impl Job {
-    /// The sections' points, [`KEY_GROUP`] `response_chunk`s a job, in file order.
-    fn split(plans: &[SectionPlan], secret: bool, sg1: usize, sg2: usize) -> Vec<Self> {
+    /// The sections' points, `group` `response_chunk`s a job, in file order.
+    fn split(
+        plans: &[SectionPlan],
+        secret: bool,
+        (sg1, sg2): (usize, usize),
+        group: usize,
+    ) -> Vec<Self> {
         let mut jobs = Vec::new();
         for (i, plan) in plans.iter().enumerate() {
             let g2 = is_g2(plan.id);
             let chunk = response_chunk(if g2 { sg2 } else { sg1 }).min(plan.n_points.max(1));
             let mut done = 0usize;
             while done < plan.n_points {
-                let mut n = (plan.n_points - done).min(chunk * KEY_GROUP);
+                let mut n = (plan.n_points - done).min(chunk * group);
                 // A last piece shorter than a `response_chunk` joins the job before it, which
                 // hashes it as the same short update, so the job after it is read while a
                 // full one is scaled rather than a handful of points.
@@ -485,7 +491,7 @@ pub(crate) const NEXT_CHALLENGE: &str = "hashing the next challenge";
 /// Transform the five sections into the new file, hashing the compressed form into the
 /// response as it goes, and return the points the contribution record keeps.
 ///
-/// Reads and transforms [`KEY_GROUP`] `response_chunk`s a job and hashes them one
+/// Reads and transforms [`Powers::megabytes`] `response_chunk`s a job and hashes them one
 /// `response_chunk` at a time. While one job is in the key scale, a second thread writes
 /// and hashes the job before it and then reads and checks the job after it, across the
 /// section boundaries too, so a device behind the key scale is not left idle for them.
@@ -505,7 +511,7 @@ fn process_sections<C: CeremonyCurve>(
         .map(|p| point_work(p.n_points, is_g2(p.id)))
         .sum();
     progress.phase(SCALING, Some(work));
-    let jobs = Job::split(plans, secret, C::SG1, C::SG2);
+    let jobs = Job::split(plans, secret, (C::SG1, C::SG2), powers.megabytes());
     let width = |job: &Job, g1: usize, g2: usize| job.n * if job.g2 { g2 } else { g1 };
     let mut lem = vec![
         0u8;
@@ -1988,7 +1994,7 @@ mod tests {
             plan(ptau::S_BETA_TAU_G1, 9),
             plan(ptau::S_BETA_G2, 1),
         ];
-        let jobs = Job::split(&plans, true, sg1, sg2);
+        let jobs = Job::split(&plans, true, (sg1, sg2), KEY_GROUP);
         let sizes: Vec<(u32, usize, usize)> = jobs.iter().map(|j| (j.id, j.done, j.n)).collect();
         assert_eq!(
             sizes,
@@ -2010,5 +2016,20 @@ mod tests {
             assert_eq!(j.chunk, if j.g2 { 8 } else { 16 }.min(j.n_points));
             assert_eq!(j.done % j.chunk, 0);
         }
+        // An engine's larger group.
+        let jobs = Job::split(&plans, true, (sg1, sg2), 32);
+        let sizes: Vec<(u32, usize)> = jobs.iter().map(|j| (j.id, j.n)).collect();
+        assert_eq!(
+            sizes,
+            [
+                (2, 512),
+                (2, 261),
+                (3, 256),
+                (3, 8),
+                (4, 273),
+                (5, 9),
+                (6, 1)
+            ]
+        );
     }
 }

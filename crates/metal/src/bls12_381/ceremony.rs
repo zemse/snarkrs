@@ -1351,6 +1351,11 @@ impl KeyScale<Bls12_381> for BlsMetalCeremony {
             .map(|_| ())
             .map_err(dev("apply_secret_key_g2"))
     }
+    fn secret_megabytes(&self) -> usize {
+        env_parse::<usize>("G16_BLS_METAL_SECRET_CALL")
+            .unwrap_or(secret::CALL_MEGABYTES)
+            .clamp(1, secret::CALL_MEGABYTES_MAX)
+    }
     fn secret_bytes(&self) -> usize {
         secret::LOCKED_BYTES
     }

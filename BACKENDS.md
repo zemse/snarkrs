@@ -91,7 +91,8 @@ secret ladder into that many dispatches. With none of them set a buffer is 8192 
 G2's ladder two dispatches, until the device's own clock has shown that it runs buffers of
 12288 threads, G2's ladder in three dispatches, in under 30 ms and faster a product, which an
 M2 Max does; a device that does not keeps the first shape.
-`G16_BLS_METAL_SECRET_CPU_SHARE_G1` and
+`G16_BLS_METAL_SECRET_CALL` (64) is the megabytes of points a phase 1 contribution brings a
+call, which it holds three times over; `G16_BLS_METAL_SECRET_CPU_SHARE_G1` and
 `_G2` fix the permille of a secret call's points the CPU's ladders take, which a call
 otherwise sets from its measured rates; `G16_BLS_METAL_CPU_SHARE_G1` and `_G2` do the same
 for a public call, a beacon's key scale or a batch of setup's slot sums.

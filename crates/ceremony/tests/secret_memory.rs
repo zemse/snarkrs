@@ -621,6 +621,9 @@ impl<C: CeremonyCurve> KeyScale<C> for Watched<'_, C> {
     fn name(&self) -> &'static str {
         self.key.name()
     }
+    fn secret_megabytes(&self) -> usize {
+        self.key.secret_megabytes()
+    }
     fn secret_bytes(&self) -> usize {
         self.key.secret_bytes()
     }

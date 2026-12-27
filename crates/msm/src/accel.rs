@@ -355,6 +355,13 @@ pub trait KeyScale<C: SeamCurve = Bn254>: Send + Sync {
         C::KEY_MIN_POINTS
     }
 
+    /// Megabytes of a file's points a phase 1 contribution should bring a secret call. It
+    /// reads, scales and writes that much at a time and holds it three times over, so 16
+    /// unless a call has a cost of its own to spread, as a device's has.
+    fn secret_megabytes(&self) -> usize {
+        16
+    }
+
     fn apply_key_g1(
         &self,
         points: &mut [C::G1Affine],

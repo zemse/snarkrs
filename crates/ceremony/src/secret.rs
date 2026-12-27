@@ -141,6 +141,14 @@ impl<'a, C: CeremonyCurve> Powers<'a, C> {
         ))
     }
 
+    /// [`KeyScale::secret_megabytes`] of the engine behind, [`KEY_GROUP`] for a beacon's.
+    pub fn megabytes(&self) -> usize {
+        match self.custody.is_secret() {
+            true => self.key.secret_megabytes().max(1),
+            false => crate::phase1::KEY_GROUP,
+        }
+    }
+
     /// The next `points` of section `i` of the five, the first of it where `start`, each
     /// multiplied by its power. A contributor's have been through [`check`].
     pub fn scale<G: Group<C>>(

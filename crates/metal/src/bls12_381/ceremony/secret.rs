@@ -7,7 +7,8 @@
 //! (`snarkrs_msm::bls12_381::batch::secret`) a thread: the same split, every digit odd
 //! and nonzero, the table read by a masked scan, the complete projective formulas, so a
 //! thread's instructions, loads and stores are a function of its position alone. On the
-//! host the powers are raw-layer products, the split is fixed-length arithmetic and the
+//! host the powers are raw-layer products, a piece's or a batch's at a time on the thread
+//! that takes it, the split is fixed-length arithmetic and the
 //! way back to affine one fixed-chain inversion a chunk
 //! (`snarkrs_msm::bls12_381::accel::secret`); the scalars, their split and the device's
 //! projective results are zeroed once read.
@@ -41,11 +42,13 @@
 
 use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::raw::RawFr;
-use snarkrs_field::secmem;
+use snarkrs_field::ct::Dit;
+use snarkrs_field::secmem::{self, Buf};
 use snarkrs_gpu_layout::bls12_381::emit::complete;
 use snarkrs_gpu_layout::Reduced;
 use snarkrs_msm::bls12_381::accel::scale_secret;
 use snarkrs_msm::bls12_381::accel::secret as host;
+use snarkrs_msm::bls12_381::batch::{fr_mul, fr_pow};
 use snarkrs_msm::check::Refused;
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -171,11 +174,19 @@ const SCRATCHES: usize = WORKERS + 2;
 /// Threads that each keep a piece on the device.
 const WORKERS: usize = 2;
 
-/// What a call keeps in locked memory past the CPU ladders' own, at most: its scalars,
-/// [`SCRATCHES`] pieces' splits and results, the results once more as a readback holds them
-/// (11.8 MB a piece of G1's 36,864 points at 320 bytes each, the most of any shape), and the
+/// What a call keeps in locked memory past the CPU ladders' own, at most: [`SCRATCHES`]
+/// pieces' scalars, splits and results, the results once more as a readback holds them
+/// (13 MB a piece of G1's 36,864 points at 352 bytes each, the most of any shape), and the
 /// stacks and ladder scratch of the threads that drive the device.
 pub(super) const LOCKED_BYTES: usize = 64 << 20;
+
+/// Megabytes of points a phase 1 contribution brings a call
+/// ([`KeyScale::secret_megabytes`]): the device has nothing while one call's last readback
+/// and the next one's first piece are the host's.
+pub(super) const CALL_MEGABYTES: usize = 64;
+
+/// The most that is one slab: 1 MB is 10,922 G1 points.
+pub(super) const CALL_MEGABYTES_MAX: usize = SLAB / 10_923;
 
 /// Attempts a piece gets when its readback fails the checks.
 const ATTEMPTS: usize = 2;
@@ -508,12 +519,8 @@ impl BlsMetalCeremony {
         let ends = Ends::default();
         let n = points.len();
         for (s, slab) in points.chunks_mut(SLAB).enumerate() {
-            let scalars = stage::time(stage::POWERS, || {
-                host::powers(first, inc, s * SLAB, slab.len())
-            });
-            let sent = self.secret_shared::<G>(slab, &scalars, share, (t0, &ends));
-            drop(scalars);
-            work.add(&sent?);
+            let key = (&first, &inc, s * SLAB);
+            work.add(&self.secret_shared::<G>(slab, key, share, (t0, &ends))?);
         }
         if std::env::var_os("G16_BLS_METAL_PROFILE").is_some() {
             let after = stage::totals();
@@ -545,11 +552,13 @@ impl BlsMetalCeremony {
     /// One slab between the CPU's ladders, on the pool, and the device's: [`WORKERS`]
     /// threads of a pool on locked stacks that each take a piece, pack it, submit it and wait, so
     /// the device has one's piece to run while the other packs, and leave its readback to
-    /// the pool's other threads.
+    /// the pool's other threads. Point `i` of the slab is multiplied by `first * inc^(from +
+    /// i)`, and each side makes the powers of what it takes: a call's worth at once is 3 ms
+    /// before either side has anything, and locked pages by the call's size.
     fn secret_shared<G: SecGroup>(
         &self,
         slab: &mut [Affine<G>],
-        scalars: &[RawFr],
+        (first, inc, from): (&Fr, &Fr, usize),
         share: Share,
         (t0, ends): (std::time::Instant, &Ends),
     ) -> Result<SecretDispatch, ProveError> {
@@ -610,12 +619,20 @@ impl BlsMetalCeremony {
 
         let on_cpu = || {
             (0..threads).into_par_iter().for_each(|_| {
+                let mut ks = secmem::Locked::new();
                 while failed.lock().expect("no panic").is_none() {
                     let got = queue.lock().expect("no panic").front();
                     let Some((at, batch)) = got else { break };
                     let took = now();
                     stage::time(stage::CPU, || {
-                        cpu_batch::<G>(batch, &scalars[at..at + batch.len()])
+                        let _dit = Dit::on();
+                        let mut t = fr_mul(first, &fr_pow(inc, &[(from + at) as u64]));
+                        ks.refill((0..batch.len()).map(|_| {
+                            let k = t;
+                            t = fr_mul(&t, inc);
+                            k
+                        }));
+                        G::with_state(|st| batch::scale_secret_in::<G>(st, batch, &ks));
                     });
                     let took = now() - took;
                     (queue.lock().expect("no panic")).cpu_finished(batch.len(), took);
@@ -635,14 +652,16 @@ impl BlsMetalCeremony {
                             let got = queue.lock().expect("no panic").back();
                             let Some((at, tail)) = got else { break };
                             let n = tail.len();
-                            let ks = &scalars[at..at + n];
                             let made = self.secret_kernels().and_then(|k| Ok((k, scratch()?)));
                             let (k, s) = match made {
                                 Ok(m) => m,
                                 Err(e) => return fail(e),
                             };
+                            let ks = stage::time(stage::POWERS, || {
+                                host::powers(*first, *inc, from + at, n)
+                            });
                             stage::time(stage::PACK, || fill(&s.pts, tail, G::pack_affine));
-                            stage::time(stage::SPLIT, || fill(&s.ks, ks, host::split_words::<G>));
+                            stage::time(stage::SPLIT, || fill(&s.ks, &ks, host::split_words::<G>));
                             let _ = ends.first.compare_exchange(
                                 0,
                                 now().max(1),
@@ -665,10 +684,11 @@ impl BlsMetalCeremony {
                             let ran = ran.map_err(Box::new);
                             scope.spawn(move |_| {
                                 let ran = ran.map_err(|e| *e);
-                                match self.secret_read::<G>(k, &s, ran, tail, ks, per, spans) {
+                                match self.secret_read::<G>(k, &s, ran, tail, &ks, per, spans) {
                                     Ok(work) => sent.lock().expect("no panic").add(&work),
                                     Err(e) => fail(e),
                                 }
+                                drop(ks);
                                 s.scrub();
                                 free.lock().expect("no panic").0.push(s);
                                 ends.read.fetch_max(now(), Ordering::Relaxed);
