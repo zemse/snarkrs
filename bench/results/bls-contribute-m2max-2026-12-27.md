@@ -478,6 +478,7 @@ route for a port, low risk.
    24 run. About 650 s (the two together, the pool as it is).
 2. **State on the device** (lever 3): table and accumulator in device memory, dispatches
    of a few digits over 49,152 to 98,304 threads. 323 s. It also ends G2's second table.
+   Built: lane 2 below.
 3. **The tail** (lever 5). 40 to 80 s.
 4. **The Jacobian kernel** (lever 4), G1 first. 545 s, after a design note on the
    exceptional cases that the security lane reads.
@@ -677,6 +678,296 @@ GPU but the M2 Max was run; the rule is held by a unit test on made-up clocks
 - The side threads at 64 MB a job on a quiet machine: under load 60 to 110 the gaps
   between calls sum to 0.1 to 0.5 s at power 21 either way.
 
+## Lane 2 as built: the table kept on the device, and a third shape of buffer
+
+The same day, on `afe20fc7` plus this lane. The Mac was at load 9 to 216 throughout, so
+the device's own clock and counts carry the result once more, and every wall time has its
+load beside it. Old and new are two builds of `bls_secret_steps` run in turn on one input,
+pinned entropy. Every timed file was read back by `snarkrs powersoftau verify` (exit 0, 92
+of 92 of the probe's), old and new wrote the same bytes at powers 17, 19, 21 and 24 (one
+hash a power over 12, 12, 66 and 2 runs, every shape under the variables among them), and
+a power 19 file of the new command line passed snarkjs 0.8.1 (`Powers of Tau Ok!`). No
+run printed a failed attempt.
+
+What changed:
+
+1. **A cut ladder's table stays on the device.** The dispatch of the top digit stores the
+   point's odd multiples in a buffer of the piece's and the later ones load them, where
+   each built the table again (`bsec_mul`, `SecretKernels::tables`). The table is public,
+   the input point's multiples, so the buffer is ordinary shared memory: two a group, one
+   a piece on the device. A ladder in one dispatch touches none. A killed or refused piece
+   starts again from the first dispatch as before.
+2. **The table and the point it is built from are the first dispatch's alone.** Moving the
+   point and its double into the branch that builds the table took 6% off a G1 product in
+   one dispatch (1.82 us for 1.93 at 12,288 threads, 2.06 for 2.27 at 8,192): the ladder's
+   loop holds two fewer points. Not looked for; it came with 1.
+3. **A third shape of command buffer a group**, by the same clock rule: 65,536 threads
+   with the ladder in six dispatches on G1 and 36,864 with the ladder in ten on G2
+   (`SecGroup::SHAPES`, `Width`). A contribution's first call of a group is narrow, its
+   second the 12,288-thread trial, its third the trial of these. A piece is one such
+   buffer.
+4. **A readback unpacks and normalises 1,024 points at a time**, so the device's residues
+   are locked a second time by the chunk and not by the piece: 208 bytes a G1 point for
+   352 and 352 a G2 point for 640. That is what lets four pieces of 65,536 fit.
+5. **The queue counts the device's part in multiples of what fills it** (12,288 threads)
+   where a buffer is wider, and a call's first piece is that much, so the device has work
+   while a whole buffer is packed. A ladder's uneven dispatches are the longer ones last,
+   the first having the table to build.
+
+### The kernel cut, by the probe
+
+`bls_secret_roof cut`, GPU time, median of 5, a ladder in k command buffers of one dispatch
+each, us a product by the sum of the k medians and the longest buffer in ms. `rebuilt` is
+the kernel with its table built in every dispatch, as before this lane; `kept` is the
+shipped one; `far` scans the table in device memory and never loads it. Each cut ladder's
+results were held to the one-dispatch kernel's, byte for byte.
+
+| G1, us a product; longest buffer ms | 1 | 3 | 5 | 6 | 8 |
+|---|---|---|---|---|---|
+| 12,288 threads, rebuilt | 1.919; 23.6 | 2.040; 8.7 | 2.219; 5.8 | 2.272; 5.0 | 2.451; 4.3 |
+| kept | 1.815; 22.3 | 1.816; 7.6 | 1.791; 4.5 | 1.806; 3.9 | 1.802; 3.2 |
+| far | 1.856; 22.8 | 1.802; 7.7 | 1.788; 4.4 | 1.774; 3.9 | 1.769; 3.2 |
+| 49,152, rebuilt | 2.019; 99.2 | 1.943; 33.2 | 2.082; 21.5 | 2.169; 19.1 | 2.311; 16.6 |
+| kept | 1.818; 89.4 | 1.655; 28.4 | 1.640; 16.4 | 1.627; 14.1 | 1.623; 11.7 |
+| far | 1.907; 93.7 | 1.667; 28.3 | 1.644; 16.7 | 1.645; 14.4 | 1.629; 11.8 |
+| 65,536, rebuilt | 1.961; 128.5 | 1.951; 44.3 | 2.028; 28.9 | 2.091; 24.7 | 2.239; 21.2 |
+| kept | 1.758; 115.2 | 1.640; 36.9 | 1.614; 21.8 | 1.612; 18.7 | 1.598; 15.3 |
+| far | 1.976; 129.5 | 1.650; 37.6 | 1.614; 22.3 | 1.631; 18.9 | 1.611; 15.8 |
+| 98,304, rebuilt | 1.981; 194.8 | 1.928; 67.6 | 2.042; 42.6 | 2.087; 36.9 | 2.236; 31.4 |
+| kept | 1.873; 184.2 | 1.638; 56.4 | 1.572; 31.4 | 1.607; 27.8 | 1.569; 22.6 |
+| far | 1.872; 184.0 | 1.632; 55.6 | 1.596; 32.3 | 1.606; 27.8 | 1.594; 23.8 |
+
+| G2, us a product; longest buffer ms | 2 | 3 | 6 | 10 | 14 |
+|---|---|---|---|---|---|
+| 8,192 threads, rebuilt | 5.977; 24.6 | 6.295; 17.7 | 7.256; 10.2 | 8.577; 7.8 | 9.911; 7.8 |
+| kept | 5.597; 24.1 | 5.605; 16.6 | 5.593; 9.3 | 5.599; 5.0 | 5.606; 5.0 |
+| far | 5.480; 23.6 | 5.519; 16.5 | 5.467; 9.1 | 5.444; 4.9 | 5.427; 4.9 |
+| 12,288, rebuilt | 4.866; 30.1 | 5.139; 21.9 | 5.956; 12.6 | 7.048; 9.5 | 8.124; 9.5 |
+| kept | 4.596; 29.7 | 4.596; 20.4 | 4.643; 11.3 | 4.698; 6.4 | 4.738; 6.4 |
+| far | 4.549; 29.5 | 4.533; 20.2 | 4.532; 11.1 | 4.522; 6.2 | 4.506; 6.1 |
+| 36,864, rebuilt | 5.927; 109.3 | 5.322; 69.3 | 5.784; 38.3 | 6.766; 27.5 | 7.881; 31.4 |
+| kept | 5.062; 99.8 | 4.672; 60.7 | 4.401; 32.6 | 4.417; 18.0 | 4.399; 17.7 |
+| far | 5.256; 103.0 | 4.578; 63.8 | 4.314; 32.6 | 4.321; 17.6 | 4.292; 17.2 |
+| 49,152, rebuilt | 5.768; 143.2 | 5.577; 94.8 | 5.809; 51.4 | 6.770; 37.0 | 7.800; 37.6 |
+| kept | 5.151; 128.1 | 4.558; 81.1 | 4.436; 43.3 | 4.408; 23.9 | 4.436; 23.7 |
+| far | 5.165; 138.1 | 4.621; 81.3 | 4.334; 43.2 | 4.325; 23.5 | 4.335; 23.4 |
+
+The probe ran at load 48 to 108; a first run of it on the kernel's text before it was
+rewritten, the table's store and load spliced in (load 37 to 59, `REPS=5`), had the kept
+kernel at 1.71 to 1.73 us a G1 product for 65,536 threads in five or six dispatches and
+1.92 in one of 12,288, so the scope change of item 2 is in the rows above and not in the
+cut. The columns whose buffers are over 100 ms are loose, their medians up to a fifth over
+their bests; in that first run the system killed one-dispatch G2 ladders of 24,576 threads
+and up (111 ms and more) three times of three.
+
+So the hypothesis holds. With the table kept a cut costs nothing at any width, where each
+cut cost the old kernel 0.06 to 0.09 us of a G1 product and 0.27 of a G2 one, and a wide
+dispatch cut short runs under the wide kernel's own rate: 1.61 us a G1 product for 65,536
+threads in six buffers of 19 ms against 1.76 in one of 115, and 1.82 for the 12,288 that
+fill the GPU. G2's gain is mostly the second and third tables (5.14 to 4.60 at 12,288
+threads in three), and its width adds 4% (4.42 at 36,864 in ten).
+
+### Shapes in real contributions, power 21, device clock
+
+us a device product over the full calls from a group's third on (the first is narrow, the
+second a trial), the median of a run's calls, and the longest buffer among them. Shapes
+other than the rule's are under `G16_BLS_CER_SECRET_THREADS_G1`/`_G2` and
+`G16_BLS_METAL_SECRET_PHASES_G1`/`_G2`, which fix every call.
+
+| G1: threads x dispatches | us a product | longest buffer, ms | 4 pieces locked, MB |
+|---|---|---|---|
+| 12,288 x 1, before | 1.917 to 1.953 | 24.9 | 51.9 |
+| 12,288 x 1, the table's scope | 1.820 to 1.827 | 23.5 | 30.7 |
+| 12,288 x 5 | 1.80 to 1.83 | 5.4 | |
+| 49,152 x 6 | 1.63 to 1.65 | 19.1 | 40.9 |
+| 57,344 x 6 | 1.64 to 1.65 | 17.8 | 47.7 |
+| 61,440 x 6 | 1.61 to 1.63 | 19.2 | 51.1 |
+| 65,536 x 5 | 1.59 to 1.60 | 27.0 | 54.5 |
+| **65,536 x 6** | **1.58 to 1.61** | 19 to 23 | 54.5 |
+
+| G2: threads x dispatches | us a product | longest buffer, ms | 4 pieces locked, MB |
+|---|---|---|---|
+| 12,288 x 3, before | 5.12 to 5.17 | 22.6 | 31.5 |
+| 12,288 x 3, the table kept | 4.59 to 4.62 | 20.7 | 17.3 |
+| 36,864 x 8 | 4.36 to 4.40 | 30.3 | 51.9 |
+| 36,864 x 9 | 4.34 to 4.43 | 28.7 | 51.9 |
+| **36,864 x 10** | **4.34 to 4.46** | 20 to 26 | 51.9 |
+| 40,960 x 10 | 4.64 to 4.69 | 22.9 | 57.7 |
+| 49,152 x 10 | 4.32 to 4.36 | 26.6 | 69.2 |
+| 65,536 x 14 | 4.21 to 4.23 | 31.9 | 92.3 |
+
+The last column is four pieces' scalars, splits and results at 208 and 352 bytes a point
+(352 and 640 before item 4); the threads that drive the device add 4.8 MB, and the engine
+says 64. The widths are not monotonic on this GPU: G2 at 40,960 threads is slower a product
+than at 12,288, and G1 at 57,344 no faster than at 49,152. Why was not looked into (the
+same unexplained steps as 13,312 to 24,576 in lane 1). A contribution's first call of a
+group, 8,192 threads, takes the device 2.06 to 2.07 us a G1 product for 2.25 to 2.30 and
+5.63 to 5.65 a G2 one for 6.00 to 6.06.
+
+### Before and after
+
+Three rounds a power of the build as it is, old and new in turn, with three more rounds
+of the old one from earlier in the session; power 24 one run each in turn. The device's
+time a product is over the whole run, so the narrow first call and the trials are in it.
+
+| | power 17 | 19 | 21 | 24 |
+|---|---|---|---|---|
+| us a G1 product, device: before | 2.098 to 2.145 | 2.025 to 2.057 | 1.948 to 1.982 | 1.964 |
+| after | 1.878 to 1.931 | 1.780 to 1.794 | 1.652 to 1.670 | 1.610 |
+| us a G2 product, device: before | 6.005 to 6.239 | 5.698 to 5.738 | 5.281 to 5.312 | 5.199 |
+| after | 5.628 to 5.724 | 5.288 to 5.369 | 4.663 to 4.699 | 4.466 |
+| key scale s, before: min, median | 1.630, 1.730 | 5.948, 6.393 | 23.27, 24.45 | 182.2 |
+| after | 1.539, 1.562 | 5.680, 6.089 | 22.10, 22.71 | 165.7 |
+| wall s, before: min, median | 1.888, 2.068 | 6.830, 7.743 | 25.35, 29.12 | 202.5 |
+| after | 1.792, 1.808 | 6.786, 8.577 | 29.81, 32.69 | 189.8 |
+| device busy, first start to last end: before | 66.3 to 94.9% | 84.0 to 96.3% | 82.2 to 98.1% | 97.5% |
+| after | 88.7 to 93.8% | 79.5 to 93.1% | 57.1 to 88.2% | 93.6% |
+| load | 42 to 109 | 41 to 109 | 57 to 118 | 24 to 76 before, 58 to 51 after |
+| peak footprint MB: before, after | 216 to 229, 369 to 390 | 373 to 394, 548 to 574 | 432 to 450, 633 to 670 | 435, 677 |
+
+The wall times of those rounds at powers 19 and 21 are the machine's: one new run at
+power 21 took 44.5 s with the device busy 57% of it and 24.0 s inside the key scale, the
+side threads and the tail starved at load 57 to 93. Every power 21 run of the session,
+any round, by the build it ran:
+
+| power 21 | runs | key scale s: min, median, max | wall s at load under 50: runs, min, median | us a point, both sides: G1, G2, medians | device busy, median |
+|---|---|---|---|---|---|
+| before | 14 | 22.0, 24.2, 25.8 | 4: 24.2, 25.1 | 1.760, 4.496 | 96.4% |
+| after, the three shapes | 22 | 18.8, 21.5, 25.9 | 11: 20.9, 23.8 | 1.558, 4.048 | 94.2% |
+| of those, the build as it is | 10 | 19.6, 21.3, 24.0 | 5: 21.6, 23.8 | 1.540, 4.008 | 95.2% |
+
+The new builds' best are 20.86, 20.90, 21.62 and 21.74 s at load 18 to 60, the device busy
+97.1 to 97.3% of the span; the old one's are 24.17, 24.22 and 25.35 at load 24 to 57. So
+the key scale is 11% shorter by its medians and the command 5 to 14%, as the load lets it.
+
+Inside the calls that run the widest shape (the median over a run's full calls from a
+group's third on, power 21, the three rounds above, load 57 to 108, and power 24):
+
+| | G1 before | G1 after | G2 before | G2 after |
+|---|---|---|---|---|
+| us a device product | 1.919 to 1.953 | 1.597 to 1.612 | 5.139 to 5.163 | 4.413 to 4.462 |
+| a call of 64 MB, ms | 1,178 to 1,287 | 1,064 to 1,142 | 1,466 to 1,648 | 1,369 to 1,501 |
+| of a call with a buffer running | 96.3 to 98.3% | 93.4 to 95.2% | 97.5 to 98.3% | 94.5 to 97.4% |
+| of the points, the pool's, permille | 86 to 138 | 68 to 86 | 114 to 196 | 85 to 130 |
+| power 24: us a device product; a call, ms | 1.949; 1,146 | 1.601; 1,002 | 5.156; 1,372 | 4.435; 1,413 |
+| power 24: a buffer running; the pool's permille | 98.4%; 173 | 97.9%; 121 | 97.8%; 261 | 95.8%; 123 |
+
+So the device does a G1 product in 17% less time and a G2 one in 14% less, and a call is
+shorter by less: 10 to 15% on G1 and 7 to 10% on G2 at power 21, 13% on G1 at power 24.
+The pool beside the device does the same points a second, so a smaller part of a faster
+call, and a piece is now 65,536 or 36,864 points, which a loaded host packs, and reads
+back at a call's end, later than it did 36,864 or 12,288: a G2 call's last buffer ends 45
+ms before the call does at power 24, where it was 6. At power 24 the G1 key scale took
+97.3 s for 113.2 and the G2 one 68.3 for 69.0, a G2 call 3% longer: the pool did 132
+permille of the G2 points in the new run for 230 in the old, under loads (58 falling to
+51, and 24 rising to 76) that do not let one pair of runs say how much of that is the
+build. The command line on a fresh power 24 file, whose output both of those runs read,
+took 177.4 s at load 40 to 58.
+
+The longest buffer of the power 24 run was 31.4 ms, a G2 one, and 90% were under 18.3;
+none of its 10,462 failed an attempt.
+
+### Memory
+
+Locked: the engine says 64 MB as before (`secret_bytes`; the command asks for 78.5 with 12
+threads) and keeps to it by its counts: four pieces of at most 65,536 G1 points at 208
+bytes are 54.5 MB and the four host threads' stacks and scratch 4.8, a readback's chunk
+of residues within the latter (`pieces_fit_the_locked_bytes`). Measured as the most the
+process had locked at one time in a power 21 contribution, the CPU ladders' threads
+included, with the session's own trial lock of its need left out (a probe build, two runs
+each in turn, load 49 to 66): 51.0 and 55.0 MB before, 62.1 and 62.1 after, of the 78.5
+asked for. Without item 4 a 65,536-point piece under the variables locked 85.8 MB of
+them.
+
+Not locked, and new: the tables, 1,152 bytes a G1 thread and 2,304 a G2 one, two buffers a
+group sized for a piece and kept between calls, the other group's freed when a group
+starts: 151 MB on G1 and 170 on G2 at the widest shapes, 57 MB on G2 at 12,288 threads and
+75 at 8,192 in two dispatches (16,384 points a piece), none on G1 in one dispatch. They
+are the input points' odd multiples. Peak footprint is 140 to 240 MB over the build
+before (the table above), 677 MB at power 24.
+
+### Power 28, an estimate
+
+Not run. 16 x the power 24 run is 3,037 s, 50.6 minutes, at load 51 to 58 (2,651 s of key
+scale and 305 of tail), where 16 x the old build's run of the same hour is 3,240 s, 54.0
+minutes, at load 24 to 76; 16 x the command line's 177.4 s is 2,838 s, 47.3 minutes, at
+load 40 to 58. By lane 1's model with its pool (11.0 and 20.8 us), the device at 1.610
+and 4.466 and busy 0.936 as that run had it: G1 `0.936 / 1.610 + 1 / 11.0 = 0.672`, 1.488
+us, 1,597 s; G2 `0.936 / 4.466 + 1 / 20.8 = 0.258`, 3.881 us, 1,042 s; 2,639 s and 2,840
+to 2,940 with the tail, where the same terms gave 2,949 and 3,150 to 3,190. With the
+device busy 0.972, which lane 1 had at power 24 and this build at power 21 at load 18 to 60:
+G1 `0.972 / 1.610 + 0.0909 = 0.695`, 1.439 us, 1,546 s; G2 `0.972 / 4.466 + 0.0481 =
+0.266`, 3.763 us, 1,010 s; 2,556 s and 2,760 to 2,800 with the tail. So **46 to 51 minutes
+at loads of 11 to 58 where it was 53 to 56**, and about 39 on a quiet Mac if the pool
+reaches the survey's rate (G1 `0.972 / 1.610 + 1 / 4.65`, 1.221 us, 1,311 s; G2 `0.972 /
+4.466 + 1 / 8.9`, 3.030 us, 813 s; 2,125 s of key scale), where it was about 43. The gain
+is 310 to 390 s on the model's terms against the 323 the lane was costed at, and 200 s in
+the one pair of power 24 runs, 16 x 12.75.
+
+### Smaller GPUs
+
+The rule is lane 1's, walked one shape further: the third is tried only from a second
+that was kept, by the same two tests, and a shape that is dropped ends the trials. A GPU
+that never kept 12,288 threads is never sent these. One that kept them is always tried:
+its 12,288-thread buffer was through in 30 ms, and the first test expects the third
+shape's buffers at 0.89 of that on G1 and 0.90 on G2, under its 36 ms. So such a device
+runs four pieces of the third shape, 24 buffers of G1 or 40 of G2, before the verdict,
+and on one that is full well under these widths they are longer than expected, as 13,312
+threads were 1.4 times 12,288 here: up to about 38 ms a buffer for those four pieces,
+where lane 1's trial already allowed 36. Past the trial the longest buffer a device is
+sent is where it was, 30 ms by its own clock.
+
+What every device gets, the M1 included: G2's second dispatch reads the table (5.60 us a
+product for 5.98 at 8,192 threads in two dispatches by the probe here), G1's one dispatch
+is the 6% shorter of item 2, the readback locks less, and G2 keeps two tables of 38 MB.
+No GPU but the M2 Max was run; the rule is held by a unit test on made-up clocks
+(`width_follows_the_devices_clock`).
+
+### Tried and rejected, or not taken
+
+- **The table scanned where it lies** (`far` above), never loaded into the thread: 4.32
+  us a G2 product for 4.42 at 36,864 threads in ten and 4.53 for 4.60 at 12,288 in three
+  by the probe, nothing on G1 at 65,536. Not taken: a ladder in one dispatch has no table
+  on the device, so the kernel would have two scans, and the one it has is the text the
+  constant-time audit read. About 2% of G2's device time is there.
+- **G2 at 49,152 threads in ten or 65,536 in fourteen**: 4.32 to 4.36 and 4.21 to 4.23 us
+  a product, pieces of 17.3 and 23.1 MB, 69 and 92 MB for four, and 82.5 MB measured locked
+  for the 78.5 asked. Within 64 MB only with two or three pieces a call, which leaves a
+  loaded host nothing between the piece on the device and the one being read back. 4.22
+  for 4.44 is 5% of G2's device time, about 40 s at power 28 on the model's terms.
+- **G1 wider than 65,536**: 98,304 threads in eight are 1.57 us by the probe for 1.61, a
+  piece of 20.4 MB; 73,728 is 15.3 MB a piece, 66 MB for four with the threads.
+- **65,536 threads in five dispatches**: 1.59 to 1.60 us, the same, with buffers of 27 ms.
+- **G1's 12,288-thread ladder cut in five**: 1.80 to 1.83 us against 1.82, five times the
+  buffers.
+- **The device's last pieces halved by what fills it** (49,152, 24,576, 12,288 points at a
+  call's end for one of 65,536): 1.605 to 1.607 us a G1 device product against 1.580 to
+  1.590, and calls of 942 to 1,044 ms against 930 to 1,092, three rounds in turn.
+- **The device's part to the point** where a buffer is wide, in place of whole multiples of
+  12,288: the pool's last batch ends 31 to 35 ms before the call for 64 to 94, and the key
+  scale took 19.3 to 22.5 s against 19.65 to 21.5 over four rounds in turn, two each way;
+  in the round where the load rose the pool was the last by 55 ms.
+- **Three of a call's first pieces small** (12,288, 24,576, 49,152): not run. Costed at 13
+  ms more of the device a call for 12 less before its first buffer; only the first is a
+  grain.
+- **More than 64 MB locked**: not proposed. What it would buy is the second item.
+
+### Not tested
+
+- A quiet Mac, a power 28 run, a run longer than 203 s, any other GPU.
+- Power 24 more than once a build: the G2 key scale's 68.3 s for 69.0 there is one pair.
+- A killed command buffer in the middle of a cut ladder in a real run: none was killed.
+  The piece runs again from its first dispatch by the code that ran before, which the
+  injected faults of `a_wrong_store_is_run_again` exercise from the host.
+- The rule's second test on a real device that fails it, at either step.
+- What decides the device's share of a run's span under load. The new build's was 57 to
+  95% in the loaded rounds and 97% in the quieter ones, the old one's 82 to 98%.
+- `challenge contribute`: its calls are one megabyte and no piece fills a buffer, so the
+  rule never tries. Its G2 ladders, in two dispatches, now keep their table. Not timed.
+- BN254: its queue is the one changed, with a grain of a whole buffer, where the code
+  takes the paths it took; its tests pass. The CPU and CUDA engines are untouched.
+- Phase 2 on this kernel (`zkey contribute`): the ceremony's tests pass; not timed.
+
 ## The pool beside the device
 
 At power 19, load 11 to 15, the pool's threads spent 42,918 thread-ms in G1 ladders over
@@ -761,6 +1052,7 @@ G16_BLS_METAL_PROFILE=1 G16_METAL_CB_TIMES=1 $E/bls_secret_steps contribute in19
 $B powersoftau verify out.ptau
 G16_BLS_CER_SECRET_THREADS=12288 [G16_BLS_METAL_SECRET_PHASES_G2=3] ...   # threads a buffer
 G16_BLS_CER_SECRET_THREADS_G1=8192 G16_BLS_METAL_SECRET_CALL=16 ...       # lane 1: a group's own, MB a call
+G16_BLS_CER_SECRET_THREADS_G1=65536 G16_BLS_METAL_SECRET_PHASES_G1=6 ...  # lane 2: a shape for every call
 $E/bls_secret_steps contribute in19.ptau out.ptau none calls              # without the ladders
 
 # the device
@@ -768,6 +1060,8 @@ $E/bls_secret_roof counts
 REPS=5 $E/bls_secret_roof field scan pressure jacobian
 REPS=5 THREADS=4096,8192,12288,16384,24576,32768,49152,65536,98304 $E/bls_secret_roof ladder
 GROUP=256 THREADS=8192,65536 $E/bls_secret_roof ladder
+ONLY=g1 REPS=5 CUTS=1,3,5,6,8 THREADS=12288,49152,65536,98304 $E/bls_secret_roof cut   # lane 2
+ONLY=g2 REPS=5 CUTS=2,3,6,10,14 THREADS=8192,12288,36864,49152 $E/bls_secret_roof cut
 
 # beside the key scale; the pool's ladders
 $E/bls_ceremony_trace sides in19.ptau 4 5
