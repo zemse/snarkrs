@@ -653,52 +653,35 @@ fn check_last_record<C: CeremonyCurve>(ptau: &Ptau<C>) -> Result<(), CeremonyErr
         Some(c) => Predecessor::of(c),
         None => Predecessor::initial([0; 64]),
     };
-    // One that is no point of the group is named as that.
-    let g1 = |id, at| {
+    // One that differs and is no point of the group is named as that. One that agrees meets
+    // the same check with its section, before the key does.
+    let differs = |id, what: &str| {
+        CeremonyError::malformed(
+            id,
+            format!("{what} is not the point the last contribution's record holds"),
+        )
+    };
+    let g1 = |id, at, what, want| {
         let p = ptau.points::<G1>(id, at, 1)?;
-        crate::secret::check::<C, G1>(&p, id, "contribute", at)?;
-        Ok::<_, CeremonyError>(p[0])
-    };
-    let g2 = |id, at| {
-        let p = ptau.points::<G2>(id, at, 1)?;
-        crate::secret::check::<C, G2>(&p, id, "contribute", at)?;
-        Ok::<_, CeremonyError>(p[0])
-    };
-    for (id, what, same) in [
-        (
-            ptau::S_TAU_G1,
-            "tauG1[1]",
-            g1(ptau::S_TAU_G1, 1)? == last.tau_g1,
-        ),
-        (
-            ptau::S_TAU_G2,
-            "tauG2[1]",
-            g2(ptau::S_TAU_G2, 1)? == last.tau_g2,
-        ),
-        (
-            ptau::S_ALPHA_TAU_G1,
-            "alphaTauG1[0]",
-            g1(ptau::S_ALPHA_TAU_G1, 0)? == last.alpha_g1,
-        ),
-        (
-            ptau::S_BETA_TAU_G1,
-            "betaTauG1[0]",
-            g1(ptau::S_BETA_TAU_G1, 0)? == last.beta_g1,
-        ),
-        (
-            ptau::S_BETA_G2,
-            "betaG2",
-            g2(ptau::S_BETA_G2, 0)? == last.beta_g2,
-        ),
-    ] {
-        if !same {
-            return Err(CeremonyError::malformed(
-                id,
-                format!("{what} is not the point the last contribution's record holds"),
-            ));
+        if p[0] == want {
+            return Ok(());
         }
-    }
-    Ok(())
+        crate::secret::check::<C, G1>(&p, id, "contribute", at)?;
+        Err(differs(id, what))
+    };
+    let g2 = |id, at, what, want| {
+        let p = ptau.points::<G2>(id, at, 1)?;
+        if p[0] == want {
+            return Ok(());
+        }
+        crate::secret::check::<C, G2>(&p, id, "contribute", at)?;
+        Err(differs(id, what))
+    };
+    g1(ptau::S_TAU_G1, 1, "tauG1[1]", last.tau_g1)?;
+    g2(ptau::S_TAU_G2, 1, "tauG2[1]", last.tau_g2)?;
+    g1(ptau::S_ALPHA_TAU_G1, 0, "alphaTauG1[0]", last.alpha_g1)?;
+    g1(ptau::S_BETA_TAU_G1, 0, "betaTauG1[0]", last.beta_g1)?;
+    g2(ptau::S_BETA_G2, 0, "betaG2", last.beta_g2)
 }
 
 /// What a contribution to the ptau at `ptau` builds on. The hash is snarkjs' "Current
