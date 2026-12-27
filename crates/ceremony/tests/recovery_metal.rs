@@ -54,10 +54,10 @@ use snarkrs_ceremony::{
     bellman, challenge, contribute, phase1, prepare, setup, transcript, CeremonyError,
     ContributionParams, CpuGroupFft, CpuKeyScale,
 };
-use snarkrs_field::{Bn254, Fr, PrimeField};
+use snarkrs_field::{Bn254, Fr, G1Affine, G2Affine, PrimeField};
 use snarkrs_metal::inject::{self, Fault, Rest};
 use snarkrs_metal::{MetalGroupFft, MetalKeyScale, MetalMsmBackend};
-use snarkrs_msm::{CpuMsm, GroupFft, KeyScale, MsmBackend};
+use snarkrs_msm::{AccelError, CpuMsm, GroupFft, KeyScale, MsmBackend};
 
 const SENTINEL: &[u8] = b"existing destination";
 
@@ -476,6 +476,56 @@ fn time_metal_operations() {
     let _ = std::fs::remove_dir_all(&out_dir);
 }
 
+/// `key`, called by a contribution on a thread of its own, with what [`inject::arm_handoff`]
+/// armed on this one: [`Carried::carry`] takes it, and the next secret call has it.
+struct Carried {
+    key: MetalKeyScale,
+    armed: std::sync::Mutex<Option<inject::Handoff>>,
+}
+
+impl Carried {
+    fn carry(&self) {
+        *self.armed.lock().unwrap() = inject::handoff();
+    }
+
+    fn arrive(&self) {
+        inject::pass_on(self.armed.lock().unwrap().take());
+    }
+}
+
+impl KeyScale for Carried {
+    fn name(&self) -> &'static str {
+        KeyScale::name(&self.key)
+    }
+    fn apply_key_g1(&self, p: &mut [G1Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
+        self.key.apply_key_g1(p, first, inc)
+    }
+    fn apply_key_g2(&self, p: &mut [G2Affine], first: Fr, inc: Fr) -> Result<(), AccelError> {
+        self.key.apply_key_g2(p, first, inc)
+    }
+    fn apply_secret_key_g1(
+        &self,
+        p: &mut [G1Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        self.arrive();
+        self.key.apply_secret_key_g1(p, first, inc)
+    }
+    fn apply_secret_key_g2(
+        &self,
+        p: &mut [G2Affine],
+        first: Fr,
+        inc: Fr,
+    ) -> Result<(), AccelError> {
+        self.arrive();
+        self.key.apply_secret_key_g2(p, first, inc)
+    }
+    fn secret_bytes(&self) -> usize {
+        self.key.secret_bytes()
+    }
+}
+
 /// A contribution's key on the device's constant-time ladders, every call whole: the CPU's
 /// bytes, nothing through the public kernels, and a fault in a submission of its first
 /// call retried or the destination left as it was. The engine's side is a thread of its
@@ -486,7 +536,10 @@ fn injected_faults_in_a_contribution_match_cpu_or_preserve_destination() {
     let power = env_usize("G16_RECOVERY_POWER", 10) as u32;
     assert!((4..=16).contains(&power), "G16_RECOVERY_POWER={power}");
     let key = match MetalKeyScale::new() {
-        Ok(key) => key.with_min_points(1).with_secret(1, 0),
+        Ok(key) => Carried {
+            key: key.with_min_points(1).with_secret(1, 0),
+            armed: Default::default(),
+        },
         Err(_) => {
             resources::skip("no Metal device");
             return;
@@ -521,6 +574,7 @@ fn injected_faults_in_a_contribution_match_cpu_or_preserve_destination() {
             let out = out_dir.join(format!("out-{op}"));
             inject::arm(None);
             inject::arm_handoff(None, false);
+            key.carry();
             run(op, &inputs, &out, &metal).unwrap();
             assert_eq!(std::fs::read(&out).unwrap(), want, "{name}: unfaulted");
             assert!(
@@ -550,6 +604,7 @@ fn injected_faults_in_a_contribution_match_cpu_or_preserve_destination() {
                         }
                     };
                     let what = format!("{name}, {} at {at}", arm.label());
+                    key.carry();
                     std::fs::write(&out, SENTINEL).unwrap();
                     let before = entries(&out_dir);
                     let result = run(op, &inputs, &out, &metal);
@@ -576,6 +631,20 @@ fn injected_faults_in_a_contribution_match_cpu_or_preserve_destination() {
                     }
                 }
             }
+            // Products that are points of the curve and wrong: refused at once, nothing written.
+            inject::arm_handoff(Some((0, Fault::OtherProduct)), false);
+            key.carry();
+            std::fs::write(&out, SENTINEL).unwrap();
+            let refused = run(op, &inputs, &out, &metal).unwrap_err().to_string();
+            assert!(
+                inject::handed().1,
+                "{name}: the wrong products were not reached"
+            );
+            assert!(
+                refused.contains("not the CPU ladder's"),
+                "{name}: {refused}"
+            );
+            assert_eq!(std::fs::read(&out).unwrap(), SENTINEL, "{name}");
             inject::arm(None);
             eprintln!(
                 "{name}: {submissions} submissions, {dispatches} dispatches on the engine's \

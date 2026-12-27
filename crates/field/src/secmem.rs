@@ -484,8 +484,9 @@ impl Drop for Pool {
     }
 }
 
-/// Bytes of stack a session's threads have, unless the caller says otherwise: the ladders
-/// and rayon's nesting took under 70 KB of it on aarch64. Unoptimised frames are larger.
+/// Bytes of stack a session's threads have, unless the caller says otherwise. A contribution
+/// at 2^14 used 27 KB of it on aarch64 Linux and 67 KB on macOS, on the threads that call
+/// Metal; x86_64's lanes were not measured. Unoptimised frames are larger.
 pub const STACK: usize = if cfg!(debug_assertions) {
     2 << 20
 } else if cfg!(target_vendor = "apple") {

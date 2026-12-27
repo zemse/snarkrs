@@ -683,9 +683,15 @@ pub mod inject {
         }));
     }
 
-    /// Taken by the thread that spawns the worker, for the worker to [`Handoff::adopt`].
-    pub(crate) fn handoff() -> Option<Handoff> {
+    /// Taken by the thread that spawns the worker, for the worker to [`Handoff::adopt`], or by
+    /// one that has another thread do the spawning, for that to [`pass_on`].
+    pub fn handoff() -> Option<Handoff> {
         HANDOFF.take()
+    }
+
+    /// What [`arm_handoff`] armed on another thread, for the next worker of this one.
+    pub fn pass_on(armed: Option<Handoff>) {
+        HANDOFF.set(armed);
     }
 
     impl Handoff {
