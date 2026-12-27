@@ -85,9 +85,13 @@ the G1 products a command buffer of the public kernels holds, a G2 product count
 a beacon's key scale, the other multiplications and the group FFT's passes. A piece of
 more products than that, up to eight budgets, is cut in time: every product of it in each
 command buffer, for a run of its windows.
-`G16_BLS_CER_SECRET_THREADS` (8192) is the threads a command buffer of the secret key
-scale holds, in either group. `G16_BLS_METAL_SECRET_PHASES_G1` and `_G2` (1 and 2) cut a
-secret ladder into that many dispatches, and `G16_BLS_METAL_SECRET_CPU_SHARE_G1` and
+`G16_BLS_CER_SECRET_THREADS`, or `_G1` and `_G2` for one group, is the threads a command
+buffer of the secret key scale holds, and `G16_BLS_METAL_SECRET_PHASES_G1` and `_G2` cut a
+secret ladder into that many dispatches. With none of them set a buffer is 8192 threads and
+G2's ladder two dispatches, until the device's own clock has shown that it runs buffers of
+12288 threads, G2's ladder in three dispatches, in under 30 ms and faster a product, which an
+M2 Max does; a device that does not keeps the first shape.
+`G16_BLS_METAL_SECRET_CPU_SHARE_G1` and
 `_G2` fix the permille of a secret call's points the CPU's ladders take, which a call
 otherwise sets from its measured rates; `G16_BLS_METAL_CPU_SHARE_G1` and `_G2` do the same
 for a public call, a beacon's key scale or a batch of setup's slot sums.

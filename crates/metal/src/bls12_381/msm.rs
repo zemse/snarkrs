@@ -471,6 +471,15 @@ impl<'a> Submit<'a> {
         let all = self.mark();
         self.wait_committed(all)
     }
+
+    /// [`Self::finish`], and the seconds the device spent on each buffer, in the order they
+    /// were committed.
+    pub(crate) fn finish_timed(mut self) -> Result<Vec<f64>, ProveError> {
+        let all = self.mark();
+        self.wait_committed(all)?;
+        let took = |(_, cb, _): &(_, CommandBuffer, _)| cb.GPUEndTime() - cb.GPUStartTime();
+        Ok(self.done.iter().map(took).collect())
+    }
 }
 
 impl Drop for Submit<'_> {

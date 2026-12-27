@@ -22,18 +22,22 @@
 //! waits on the other whatever else the machine is doing. Two threads keep a piece each
 //! on the device (`WORKERS`), so it runs one's while the other packs its next, and a
 //! piece's readback is the host pool's other threads'. A piece is a few command buffers
-//! of `BUFFER_THREADS` threads, the count that fills the M2 Max's GPU: a buffer takes a
-//! thread's time whatever its thread count up to there (G1 2^11 threads 14.7 ms, 2^13
-//! 18.5; G2 33.5 and 47), so G2, whose buffers were 2^12 threads, ran at 112 k/s where
-//! 2^13 give 150. Its ladder is cut into two dispatches (`SecGroup::SECRET_PHASES`) to
-//! keep a buffer under 30 ms, at 143 k/s. A piece's readback is held to reduced
+//! of `BUFFER_THREADS` threads: a buffer takes a thread's time whatever its thread count
+//! until the device is full (G1 2^11 threads 14.7 ms, 2^13 18.5; G2 33.5 and 47), so G2,
+//! whose buffers were 2^12 threads, ran at 112 k/s where 2^13 give 150. Its ladder is cut
+//! into two dispatches (`SecGroup::SECRET_PHASES`) to keep a buffer under 30 ms, at 143
+//! k/s. The M2 Max's GPU is full at 12,288 threads, where a G1 product takes it 1.94 us
+//! for 2.26 and a G2 one in three dispatches 5.16 for 6.03 with buffers of 24 and 21 ms,
+//! and a device gets those once its own clock has shown it runs them as well (`Width`).
+//! A piece's readback is held to reduced
 //! coordinates and to the curve, and a point in 1024 at random to the CPU's ladder. A piece
 //! that fails the first two is run once more, then reported; one with a wrong product is
 //! reported at once, and the contribution writes nothing.
 //!
-//! What a piece sends is a function of its point count and the group, and which points
-//! are whose a function of the count and of the two sides' clocks, or of the count alone
-//! under `Share::Fixed`: [`SecretDispatch`]. No scalar enters either.
+//! What a piece sends is a function of its point count, the group and how long the device
+//! took over buffers before it, and which points are whose a function of the count and of
+//! the two sides' clocks; both of the count alone under `Share::Fixed`:
+//! [`SecretDispatch`]. No scalar enters either.
 
 use ark_ec::short_weierstrass::Affine;
 use snarkrs_field::bls12_381::raw::RawFr;
@@ -44,7 +48,7 @@ use snarkrs_msm::bls12_381::accel::scale_secret;
 use snarkrs_msm::bls12_381::accel::secret as host;
 use snarkrs_msm::check::Refused;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use super::*;
@@ -64,26 +68,113 @@ const CPU_TASK: usize = 256;
 /// The fewest, at a slab's end, where a batch is sized to be done before the device is.
 const CPU_MIN: usize = 64;
 
-/// Threads a command buffer of the secret kernels holds, in either group: unlike the public
-/// kernels' [`BUDGET`], a G2 product counts one. `G16_BLS_CER_SECRET_THREADS` overrides it.
+/// Threads a command buffer of the secret kernels holds, in either group, on a device that
+/// has not shown it runs wider ones well ([`Width`]): unlike the public kernels' [`BUDGET`],
+/// a G2 product counts one.
 const BUFFER_THREADS: usize = 1 << 13;
 
-/// [`BUFFER_THREADS`], or its environment override.
-fn buffer_threads() -> usize {
-    env_parse::<usize>("G16_BLS_CER_SECRET_THREADS")
-        .unwrap_or(BUFFER_THREADS)
-        .max(1)
+/// The longest a command buffer of [`SecGroup::WIDE`] may take the device for that width to
+/// be kept, nanoseconds: macOS kills buffers that hold the GPU ([`BUDGET`]).
+const BUFFER_NANOS: u64 = 30_000_000;
+
+/// The longest one may be expected to take for a device to be tried on them.
+const TRIAL_NANOS: u64 = 36_000_000;
+
+/// Wide pieces a device is tried on. A call's first buffer takes half again as long as the
+/// ones behind it, and the fastest of these is what counts.
+const TRIALS: u64 = 4;
+
+/// The threads of a command buffer as the environment fixes them: `G`'s own variable, or
+/// `G16_BLS_CER_SECRET_THREADS` for both groups.
+fn fixed_threads<G: SecGroup>() -> Option<usize> {
+    env_parse::<usize>(G::BUFFER_THREADS_VAR)
+        .or_else(|| env_parse::<usize>("G16_BLS_CER_SECRET_THREADS"))
+        .map(|t| t.max(1))
 }
 
-/// Command buffers a piece of the device's is, [`BUFFER_THREADS`] threads each: what a worker
-/// submits at a time, and what a failed readback runs again.
-const PIECE_BUFFERS: usize = 4;
+/// [`BUFFER_THREADS`], or its environment override.
+#[cfg(test)]
+fn buffer_threads<G: SecGroup>() -> usize {
+    fixed_threads::<G>().unwrap_or(BUFFER_THREADS)
+}
+
+/// Which of a group's two shapes of command buffer the device gets, by its own clock:
+/// [`BUFFER_THREADS`] threads in [`SecGroup::SECRET_PHASES`] dispatches until a buffer of
+/// those shows that one of [`SecGroup::WIDE`] would be through in [`TRIAL_NANOS`], then the
+/// wide ones for [`TRIALS`] pieces, and from there whichever took the device less a
+/// product, for good, the wide one only if its buffers are through in [`BUFFER_NANOS`].
+/// 12,288 threads fill the M2 Max's GPU and 14,336 take it 1.3 times as long a product, so
+/// a smaller device stays where it was or comes back to it. A thread's time is the same
+/// whatever its scalar, so the clock carries none.
+#[derive(Default)]
+struct Width {
+    /// 0 narrow, 1 wide on trial, 2 wide, 3 narrow for good.
+    state: AtomicU8,
+    trials: AtomicU64,
+    /// The fastest full buffer of the span that took longest, nanoseconds, narrow and wide,
+    /// 0 before one ran.
+    longest: [AtomicU64; 2],
+    /// The fastest full buffer of each span, summed: a product's time by the threads.
+    product: [AtomicU64; 2],
+}
+
+impl Width {
+    fn wide(&self) -> bool {
+        matches!(self.state.load(Ordering::Relaxed), 1 | 2)
+    }
+
+    /// A piece of `G`'s with a full buffer came back, `wide` or not: `took` its
+    /// [`Self::longest`] and [`Self::product`].
+    fn ran<G: SecGroup>(&self, wide: bool, took: [u64; 2]) {
+        if took[0] == 0 {
+            return;
+        }
+        let at = usize::from(wide);
+        let least = |best: &AtomicU64, x: u64| {
+            let _ = best.compare_exchange(0, x, Ordering::Relaxed, Ordering::Relaxed);
+            best.fetch_min(x, Ordering::Relaxed).min(x)
+        };
+        let longest = least(&self.longest[at], took[0]) as u128;
+        least(&self.product[at], took[1]);
+        let (threads, phases) = G::WIDE;
+        match (self.state.load(Ordering::Relaxed), wide) {
+            (0, false) => {
+                // At the narrow buffer's time a thread and a digit, which is the most a
+                // wide one takes: a buffer's time grows slower than its threads until the
+                // device is full.
+                let expect = longest * threads as u128 * G::SECRET_PHASES as u128;
+                let most = TRIAL_NANOS as u128 * BUFFER_THREADS as u128 * phases as u128;
+                if expect <= most {
+                    self.state.store(1, Ordering::Relaxed);
+                }
+            }
+            (1, true) if self.trials.fetch_add(1, Ordering::Relaxed) + 1 >= TRIALS => {
+                let product = |at: usize| self.product[at].load(Ordering::Relaxed) as u128;
+                let faster = product(1) * (BUFFER_THREADS as u128) < product(0) * threads as u128;
+                let keep = faster && longest <= BUFFER_NANOS as u128;
+                self.state
+                    .store(if keep { 2 } else { 3 }, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Threads' dispatches a piece of the device's is, about, in whole command buffers: what a
+/// worker submits at a time, and what a failed readback runs again.
+const PIECE_THREADS: usize = 4 * BUFFER_THREADS;
+
+/// Pieces a call has scratch for, on the device or in a readback: a worker with a piece to
+/// send waits for a readback while there are this many.
+const SCRATCHES: usize = WORKERS + 2;
 
 /// Threads that each keep a piece on the device.
 const WORKERS: usize = 2;
 
-/// What a call keeps in locked memory past the CPU ladders' own, at most: its scalars, a
-/// few pieces' splits and results, and the stacks of the threads that drive the device.
+/// What a call keeps in locked memory past the CPU ladders' own, at most: its scalars,
+/// [`SCRATCHES`] pieces' splits and results, the results once more as a readback holds them
+/// (11.8 MB a piece of G1's 36,864 points at 320 bytes each, the most of any shape), and the
+/// stacks and ladder scratch of the threads that drive the device.
 pub(super) const LOCKED_BYTES: usize = 64 << 20;
 
 /// Attempts a piece gets when its readback fails the checks.
@@ -145,11 +236,15 @@ pub(crate) trait SecGroup: CerGroup {
     /// what a call goes by until it has measured its own, and the variable fixes.
     const SECRET_CPU_SHARE: usize;
     const SECRET_SHARE_VAR: &'static str;
-    /// Dispatches a ladder is cut into, so that a command buffer of [`BUFFER_THREADS`] threads,
-    /// which is what fills the device, stays near 20 ms: a thread's ladder is 14 ms on G1
-    /// and 32 on G2 on the M2 Max.
+    /// Dispatches a ladder is cut into, so that a command buffer of [`BUFFER_THREADS`] threads
+    /// stays near 20 ms: a thread's ladder is 14 ms on G1 and 32 on G2 on the M2 Max.
     const SECRET_PHASES: usize;
     const SECRET_PHASES_VAR: &'static str;
+    /// The threads of a command buffer and the dispatches of a ladder on a device that runs
+    /// them well ([`Width`]): what fills the M2 Max's GPU, G2's ladder in three so that its
+    /// buffers are 21 ms, where two are 30.
+    const WIDE: (usize, usize);
+    const BUFFER_THREADS_VAR: &'static str;
 }
 
 /// [`SecGroup::SECRET_PHASES`], or its environment override.
@@ -168,6 +263,8 @@ impl SecGroup for g1::Config {
     const SECRET_SHARE_VAR: &'static str = "G16_BLS_METAL_SECRET_CPU_SHARE_G1";
     const SECRET_PHASES: usize = 1;
     const SECRET_PHASES_VAR: &'static str = "G16_BLS_METAL_SECRET_PHASES_G1";
+    const WIDE: (usize, usize) = (3 << 12, 1);
+    const BUFFER_THREADS_VAR: &'static str = "G16_BLS_CER_SECRET_THREADS_G1";
 }
 
 impl SecGroup for g2::Config {
@@ -179,6 +276,8 @@ impl SecGroup for g2::Config {
     const SECRET_SHARE_VAR: &'static str = "G16_BLS_METAL_SECRET_CPU_SHARE_G2";
     const SECRET_PHASES: usize = 2;
     const SECRET_PHASES_VAR: &'static str = "G16_BLS_METAL_SECRET_PHASES_G2";
+    const WIDE: (usize, usize) = (3 << 12, 3);
+    const BUFFER_THREADS_VAR: &'static str = "G16_BLS_CER_SECRET_THREADS_G2";
 }
 
 /// The secret library as one translation unit.
@@ -200,11 +299,12 @@ pub(super) struct SecretKernels {
     /// Scratch between calls, a group's its own, zeroed: a contribution is tens of calls,
     /// and a piece's buffers are 9 MB to map and fault in.
     idle: [Mutex<Vec<Scratch>>; 2],
+    width: [Width; 2],
 }
 
 /// What a secret key scale sent to the device: a function of the point count, the group,
-/// the engine's knobs and, with the shares measured, how fast each side ran, never of a
-/// scalar.
+/// the engine's knobs and, with the shares measured, how fast each side ran and how long
+/// the device's buffers took, never of a scalar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SecretDispatch {
     /// Points the CPU's constant-time ladders took.
@@ -278,10 +378,12 @@ pub mod stage {
     }
 }
 
-/// When each side of a call was last done with something, microseconds into the call:
-/// what `G16_BLS_METAL_PROFILE` prints beside the call's time.
+/// When each side of a call was last done with something, microseconds into the call,
+/// and when the device was first given something: what `G16_BLS_METAL_PROFILE` prints
+/// beside the call's time.
 #[derive(Default)]
 struct Ends {
+    first: AtomicU64,
     cpu: AtomicU64,
     device: AtomicU64,
     read: AtomicU64,
@@ -301,6 +403,12 @@ fn cpu<G: SecGroup>(points: &mut [Affine<G>], scalars: &[RawFr]) {
 fn cpu_batch<G: SecGroup>(points: &mut [Affine<G>], scalars: &[RawFr]) {
     let ks = secmem::Locked::from_fn(scalars.len(), |i| scalars[i].to_fr());
     G::with_state(|st| batch::scale_secret_in::<G>(st, points, &ks));
+}
+
+/// Points of a piece whose command buffers are `per` threads and whose ladders are `spans`
+/// dispatches: the whole buffers nearest [`PIECE_THREADS`], one at least.
+fn piece_threads(per: usize, spans: usize) -> usize {
+    per * ((PIECE_THREADS + per * spans / 2) / (per * spans)).max(1)
 }
 
 /// The digits of each of `phases` dispatches of a ladder whose top digit is `top`, first
@@ -363,6 +471,7 @@ impl BlsMetalCeremony {
                     consts: crate::enc::buffer(device, &[SecConsts::new()])
                         .map_err(|e| e.to_string())?,
                     idle: Default::default(),
+                    width: Default::default(),
                 })
             })
             .as_ref()
@@ -410,12 +519,14 @@ impl BlsMetalCeremony {
             let after = stage::totals();
             let mut line = format!(
                 "[bls-metal ceremony] secret key scale of {n} points of {} bytes, {} on the cpu \
-                 and {} pieces on the device, in {:.1} ms (the cpu's last batch at {:.1}, the \
-                 device's last buffer at {:.1}, the last readback at {:.1}); thread ms:",
+                 and {} pieces on the device, in {:.1} ms (the device's first piece at {:.1}, \
+                 the cpu's last batch at {:.1}, the device's last buffer at {:.1}, the last \
+                 readback at {:.1}); thread ms:",
                 core::mem::size_of::<G::Aff>(),
                 work.cpu_points,
                 work.slabs,
                 t0.elapsed().as_secs_f64() * 1e3,
+                ends.first.load(Ordering::Relaxed) as f64 / 1e3,
                 ends.cpu.load(Ordering::Relaxed) as f64 / 1e3,
                 ends.device.load(Ordering::Relaxed) as f64 / 1e3,
                 ends.read.load(Ordering::Relaxed) as f64 / 1e3,
@@ -444,9 +555,9 @@ impl BlsMetalCeremony {
     ) -> Result<SecretDispatch, ProveError> {
         let now = || t0.elapsed().as_micros() as u64;
         let began = now();
-        let per = buffer_threads();
-        let spans = spans(host::part_digits::<G>() as i32 - 1, phases::<G>());
-        let piece = per * (PIECE_BUFFERS / spans.len()).max(1);
+        let (per, phases, wide) = self.secret_shape::<G>(share);
+        let spans = spans(host::part_digits::<G>() as i32 - 1, phases);
+        let piece = piece_threads(per, spans.len());
         let cap = piece.min(slab.len());
         let threads = rayon::current_num_threads();
         let workers = env_parse::<usize>("G16_BLS_METAL_SECRET_WORKERS")
@@ -459,14 +570,42 @@ impl BlsMetalCeremony {
         let fail = |e: ProveError| {
             failed.lock().expect("no panic").get_or_insert(e);
         };
-        // Scratch between pieces: a worker's next one, once a readback is through it.
-        let free: Mutex<Vec<Scratch>> = Mutex::new(Vec::new());
+        // Scratch between pieces, a worker's next one once a readback is through it, and
+        // how many there are, here or with a piece.
+        let free: Mutex<(Vec<Scratch>, usize)> = Mutex::new((Vec::new(), 0));
         // Not `secret_kernels`: the first call's compile is the workers', beside the CPU.
         if let Some(Ok(k)) = self.secret.get() {
+            // The other group's would be locked beside this one's.
+            k.idle[1 - G::INDEX].lock().expect("no panic").clear();
             let mut idle = k.idle[G::INDEX].lock().expect("no panic");
             idle.retain(|s| s.cap >= cap);
-            free.lock().expect("no panic").append(&mut idle);
+            idle.truncate(SCRATCHES);
+            let mut free = free.lock().expect("no panic");
+            free.0.append(&mut idle);
+            free.1 = free.0.len();
         }
+        // A worker's scratch: a free one, a new one while there are fewer than
+        // `SCRATCHES`, or the next a readback gives back, on this thread if no other has
+        // taken it.
+        let scratch = || loop {
+            let mut held = free.lock().expect("no panic");
+            if let Some(s) = held.0.pop() {
+                return Ok(s);
+            }
+            if held.1 < SCRATCHES {
+                held.1 += 1;
+                drop(held);
+                let made = self.secret_scratch::<G>(cap);
+                if made.is_err() {
+                    free.lock().expect("no panic").1 -= 1;
+                }
+                return made;
+            }
+            drop(held);
+            if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+        };
         let spans = &spans[..];
 
         let on_cpu = || {
@@ -497,19 +636,26 @@ impl BlsMetalCeremony {
                             let Some((at, tail)) = got else { break };
                             let n = tail.len();
                             let ks = &scalars[at..at + n];
-                            let made = self.secret_kernels().and_then(|k| {
-                                let s = free.lock().expect("no panic").pop();
-                                Ok((k, s.map_or_else(|| self.secret_scratch::<G>(cap), Ok)?))
-                            });
+                            let made = self.secret_kernels().and_then(|k| Ok((k, scratch()?)));
                             let (k, s) = match made {
                                 Ok(m) => m,
                                 Err(e) => return fail(e),
                             };
                             stage::time(stage::PACK, || fill(&s.pts, tail, G::pack_affine));
                             stage::time(stage::SPLIT, || fill(&s.ks, ks, host::split_words::<G>));
+                            let _ = ends.first.compare_exchange(
+                                0,
+                                now().max(1),
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
+                            let took = [AtomicU64::new(0), AtomicU64::new(0)];
                             let ran = stage::time(stage::DEVICE, || {
-                                self.secret_submit::<G>(k, &s, n, per, spans)
+                                self.secret_submit::<G>(k, &s, n, per, spans, &took)
                             });
+                            if let Some(wide) = wide {
+                                k.width[G::INDEX].ran::<G>(wide, took.map(AtomicU64::into_inner));
+                            }
                             (queue.lock().expect("no panic")).dev_finished(n, now() - began);
                             ends.device.fetch_max(now(), Ordering::Relaxed);
                             let (free, sent, fail) = (&free, &sent, &fail);
@@ -524,7 +670,7 @@ impl BlsMetalCeremony {
                                     Err(e) => fail(e),
                                 }
                                 s.scrub();
-                                free.lock().expect("no panic").push(s);
+                                free.lock().expect("no panic").0.push(s);
                                 ends.read.fetch_max(now(), Ordering::Relaxed);
                             });
                         }
@@ -535,7 +681,7 @@ impl BlsMetalCeremony {
         rayon::join(on_cpu, on_device);
         if let Some(Ok(k)) = self.secret.get() {
             let mut idle = k.idle[G::INDEX].lock().expect("no panic");
-            idle.append(&mut free.into_inner().expect("no panic"));
+            idle.append(&mut free.into_inner().expect("no panic").0);
         }
         if let Some(e) = failed.into_inner().expect("no panic") {
             return Err(e);
@@ -546,6 +692,24 @@ impl BlsMetalCeremony {
         debug_assert!(q.rest.is_empty() && q.dev_flight == 0 && q.cpu_flight == 0);
         debug_assert!(q.cpu_live == 0 && q.dev_live == 0);
         Ok(work)
+    }
+
+    /// The threads of a command buffer of a call's, the dispatches of its ladders, and
+    /// whether that is the wide shape where the device's clock chose ([`Width`]). The
+    /// environment's fix them, and so does a call whose shares are fixed, which sends what
+    /// its point count says.
+    fn secret_shape<G: SecGroup>(&self, share: Share) -> (usize, usize, Option<bool>) {
+        let fixed = (
+            fixed_threads::<G>(),
+            env_parse::<usize>(G::SECRET_PHASES_VAR),
+        );
+        if fixed != (None, None) || matches!(share, Share::Fixed(_)) {
+            return (fixed.0.unwrap_or(BUFFER_THREADS), phases::<G>(), None);
+        }
+        match self.secret.get() {
+            Some(Ok(k)) if k.width[G::INDEX].wide() => (G::WIDE.0, G::WIDE.1, Some(true)),
+            _ => (BUFFER_THREADS, G::SECRET_PHASES, Some(false)),
+        }
     }
 
     /// Room for a piece of `n` points.
@@ -577,14 +741,15 @@ impl BlsMetalCeremony {
         }
         let k = self.secret_kernels()?;
         let s = self.secret_scratch::<G>(points.len())?;
-        let per = buffer_threads();
+        let per = buffer_threads::<G>();
         let spans = spans(host::part_digits::<G>() as i32 - 1, phases::<G>());
         let mut got = points.to_vec();
         self.host
             .install(|| {
                 fill(&s.pts, points, G::pack_affine);
                 fill(&s.ks, scalars, host::split_words::<G>);
-                let ran = self.secret_submit::<G>(k, &s, points.len(), per, &spans);
+                let ran =
+                    self.secret_submit::<G>(k, &s, points.len(), per, &spans, &Default::default());
                 let read = self.secret_read::<G>(k, &s, ran, &mut got, scalars, per, &spans);
                 s.scrub();
                 read
@@ -632,7 +797,7 @@ impl BlsMetalCeremony {
             }
             attempt += 1;
             ran = stage::time(stage::DEVICE, || {
-                self.secret_submit::<G>(k, s, n, per, spans)
+                self.secret_submit::<G>(k, s, n, per, spans, &Default::default())
             });
         }
     }
@@ -641,7 +806,8 @@ impl BlsMetalCeremony {
     /// every thread's digits of `spans[0]`, a command buffer `per` threads, then every
     /// thread's of the next. A buffer after the first span reads the accumulators the
     /// buffers before it left in `out`, which the queue ran first, and a re-run starts
-    /// again from the first span, which reads none.
+    /// again from the first span, which reads none. `took` gets what [`Width::ran`] takes,
+    /// of the buffers of `per` threads, when the piece has one that full.
     fn secret_submit<G: SecGroup>(
         &self,
         k: &SecretKernels,
@@ -649,6 +815,7 @@ impl BlsMetalCeremony {
         n: usize,
         per: usize,
         spans: &[(i32, i32)],
+        took: &[AtomicU64; 2],
     ) -> Result<(), ProveError> {
         autoreleasepool(|_| {
             crate::cb::with_retry(&self.queue, |queue| {
@@ -675,7 +842,19 @@ impl BlsMetalCeremony {
                         first += len;
                     }
                 }
-                sub.finish()
+                let times = sub.finish_timed()?;
+                let (buffers, full) = (n.div_ceil(per), n / per);
+                let span = |j: usize| {
+                    let of = &times[j * buffers..j * buffers + full];
+                    of.iter().copied().fold(f64::MAX, f64::min)
+                };
+                if full > 0 {
+                    let longest = (0..spans.len()).map(span).fold(0.0, f64::max);
+                    let product: f64 = (0..spans.len()).map(span).sum();
+                    took[0].store((longest * 1e9) as u64, Ordering::Relaxed);
+                    took[1].store((product * 1e9) as u64, Ordering::Relaxed);
+                }
+                Ok(())
             })
         })
     }
@@ -878,7 +1057,7 @@ mod tests {
         assert_eq!(w.threads, n as u64);
         assert_eq!(
             w.dispatches,
-            (n.div_ceil(BUFFER_THREADS) * phases::<P>()) as u64
+            (n.div_ceil(buffer_threads::<P>()) * phases::<P>()) as u64
         );
         assert_eq!(w.scalar_bytes, 32 * n as u64);
         assert_eq!(w.out_bytes, (3 * core::mem::size_of::<P::Co>() * n) as u64);
@@ -982,6 +1161,72 @@ mod tests {
         scale_secret(&mut b, keys[0].0, keys[0].1);
         assert_eq!(a, b);
         assert_eq!((w.cpu_points, w.threads), (100, 0));
+    }
+
+    /// A device is tried on the wide buffers once a narrow one says they would be short,
+    /// and keeps them when they came back short and took it less a product.
+    #[test]
+    fn width_follows_the_devices_clock() {
+        let ms = |a: f64, b: f64| [(a * 1e6) as u64, (b * 1e6) as u64];
+        let state = |w: &Width| w.state.load(Ordering::Relaxed);
+        let tried = |g2: bool, narrow: [u64; 2], wide: [u64; 2]| {
+            let w = Width::default();
+            let ran = |wide, took| match g2 {
+                true => w.ran::<g2::Config>(wide, took),
+                false => w.ran::<g1::Config>(wide, took),
+            };
+            ran(false, narrow);
+            for _ in 0..TRIALS {
+                if w.wide() {
+                    ran(true, wide);
+                }
+            }
+            state(&w)
+        };
+        // The M2 Max, whose first buffer of a call is slow and tries nothing.
+        let w = Width::default();
+        w.ran::<g1::Config>(false, ms(27.0, 27.0));
+        w.ran::<g1::Config>(false, [0, 0]);
+        assert!(!w.wide());
+        w.ran::<g1::Config>(false, ms(18.4, 18.4));
+        assert_eq!(state(&w), 1);
+        w.ran::<g1::Config>(true, ms(32.9, 32.9));
+        for _ in 1..TRIALS {
+            assert_eq!(state(&w), 1);
+            w.ran::<g1::Config>(true, ms(23.6, 23.6));
+        }
+        assert_eq!(state(&w), 2);
+        w.ran::<g1::Config>(true, ms(40.0, 40.0));
+        assert!(w.wide());
+        assert_eq!(tried(true, ms(24.5, 49.0), ms(21.0, 63.0)), 2);
+        // A device too slow to try, one the wide buffers do not fit, and one they are too
+        // long on.
+        assert_eq!(tried(false, ms(30.0, 30.0), ms(1.0, 1.0)), 0);
+        assert_eq!(tried(false, ms(18.4, 18.4), ms(28.0, 28.0)), 3);
+        assert_eq!(tried(false, ms(23.0, 23.0), ms(31.0, 31.0)), 3);
+        assert_eq!(tried(true, ms(24.5, 49.0), ms(24.6, 73.8)), 3);
+    }
+
+    /// A piece is about four narrow buffers' thread-dispatches in every shape, and the
+    /// most a call holds of them is within what the engine says it locks.
+    #[test]
+    fn pieces_fit_the_locked_bytes() {
+        assert_eq!(piece_threads(BUFFER_THREADS, 1), 4 * BUFFER_THREADS);
+        assert_eq!(piece_threads(BUFFER_THREADS, 2), 2 * BUFFER_THREADS);
+        assert_eq!(piece_threads(3 << 12, 1), 9 << 12);
+        assert_eq!(piece_threads(3 << 12, 3), 3 << 12);
+        assert_eq!(piece_threads(1 << 20, 2), 1 << 20);
+        // A point's scalar and its split, and its result as the device left it and as the
+        // readback holds it.
+        fn bytes<G: SecGroup>() -> usize {
+            let point = 2 * (32 + core::mem::size_of::<[G::Co; 3]>());
+            let narrow = piece_threads(BUFFER_THREADS, G::SECRET_PHASES);
+            point * narrow.max(piece_threads(G::WIDE.0, G::WIDE.1))
+        }
+        let pieces = SCRATCHES * bytes::<g1::Config>().max(bytes::<g2::Config>());
+        // The host's threads: their stacks and a spot check's ladders.
+        let threads = HOST_THREADS * (secmem::STACK + (704 << 10));
+        assert!(pieces + threads <= LOCKED_BYTES, "{pieces} and {threads}");
     }
 
     #[test]
@@ -1147,7 +1392,8 @@ mod tests {
                 (0..5)
                     .map(|_| {
                         let t = std::time::Instant::now();
-                        e.secret_submit::<P>(k, &s, m, per, &spans).unwrap();
+                        e.secret_submit::<P>(k, &s, m, per, &spans, &Default::default())
+                            .unwrap();
                         t.elapsed().as_secs_f64()
                     })
                     .fold(f64::MAX, f64::min)
