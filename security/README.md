@@ -1155,6 +1155,54 @@ state.
 documented on `Proof` and `verify`, precisely so that it reads as intentional rather than as
 a bug someone should go and repair.
 
+## A contribution's key in memory
+
+`powersoftau contribute`, `powersoftau challenge contribute`, `zkey contribute` and `zkey bellman
+contribute`, on every backend. A beacon's key is public and is not covered.
+
+| what | where it is | after |
+|---|---|---|
+| 64 OS bytes, digest, hash and ChaCha state, the stream's buffered output | locked stack or pages | zeroed once the key is drawn |
+| the text, typed or piped | read a byte at a time into locked pages, echo off | zeroed when the command ends |
+| tau, alpha, beta, delta, `1/delta`, the running power | locked pages, `Secret` and `Powers` | zeroed after the last section |
+| per-point scalars, their split and digits, table entries read, partial sums, denominators and the inversion's products | locked pages, `SecretState` | zeroed a batch |
+| what the compiler spills, moves or leaves of any of these | the stacks of the contribution's own threads, locked whole | zeroed when the threads have ended |
+| Metal: scalars, split, projective results | locked pages the device works on in place | zeroed a piece |
+| CUDA: split, projective results | the driver's page-locked memory, and the device's | zeroed a slab |
+
+The pages are `secmem`'s (`crates/field/src/secmem.rs`): their own mappings, `mlock`ed or
+`VirtualLock`ed, out of core dumps (Linux) and forked children, zeroed by volatile writes before
+they are unlocked. The code that opens files, hashes, writes and reports progress runs on other
+threads and is never handed a scalar. `crates/ceremony/tests/secret_memory.rs` runs each
+contribution in a process of its own and searches its writable memory for eight consecutive bytes of
+any scalar, seed or text: during the run every copy has to be in a wired page, and after it, a
+refusal or a panic there may be none.
+
+New code on this path keeps to four rules. A scalar, or anything computed from one, is touched
+inside `Custody::run` and nowhere else. Its heap is `secmem::Locked`, and its threads are the
+session's or `secmem::pool`'s. Nothing larger than a pointer is returned from there, nor boxed or
+queued there with an empty `Result` or `Option` in it: a move copies the hole, which is old stack.
+A new engine says what it locks in `KeyScale::secret_bytes`.
+
+If a lock fails the command line refuses before it asks for a text, unless the machine has no swap
+or `--allow-swap` is given. The library goes on and reports it (`ceremony::memory::SecretMemory`),
+unless told otherwise. INT, TERM, HUP and QUIT zero all of the pages, remove the unfinished output
+and end the process; so does a panic, which aborts in the shipped build. KILL and a power cut run
+nothing: what was locked was never on disk.
+
+Not covered:
+
+- Registers, and the kernel's copies of them; the kernel's own buffers of a terminal or a pipe.
+- A hibernation or sleep image, which is all of RAM, locked or not. Do not let the machine sleep.
+- A text given with `-e`: it is in the process's arguments, which it says. In Node, V8's string. On
+  Windows, std's buffer of the console.
+- The GPU: its registers and thread memory, the Metal driver's and CUDA's own allocations, a device
+  that fails in the middle of a slab and takes no more commands.
+- A browser cannot lock memory. `@snarkrs/web` zeroes the module's whole memory after each call.
+- A library caller that uses `create_ptau_key` or `create_delta_key` itself, whose stack is its own;
+  `Secret` and `CeremonyRng` keep their values in locked pages, and the arithmetic on them does not.
+- Whoever can read the process while it runs: root, or a debugger where the system allows one.
+
 ## What we deliberately do not defend against
 
 **The trusted setup.** Groth16 needs a per-circuit ceremony, and anyone holding the toxic
