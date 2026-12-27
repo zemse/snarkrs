@@ -164,6 +164,57 @@ for (const { curve, name, r1cs, wasm } of CURVES) {
   })
 }
 
+test('a contribution builds on the state asked for', async () => {
+  const f = (file) => at(`state-${file}`)
+  const hex = (h) => Buffer.from(h).toString('hex')
+  const is = (state, contributions, lastName, hash) => {
+    assert.equal(state.contributions, contributions)
+    assert.equal(state.lastName, lastName)
+    assert.equal(hex(state.hash), hex(hash))
+  }
+  const first = await powersOfTau.newAccumulator('bn128', 4, f('0.ptau'))
+  is(await powersOfTau.contributionState(f('0.ptau')), 0, undefined, first)
+  const on = (expect) => ({ expect, backend: 'cpu' })
+  await powersOfTau.contribute(f('0.ptau'), f('1.ptau'), 'Zo\u00eb', 'x', null, on(first))
+  const one = await powersOfTau.contributionState(read(f('1.ptau')))
+  is(one, 1, 'Zo\u00eb', one.hash)
+  const again = (expect) => powersOfTau.contribute(f('1.ptau'), f('2.ptau'), 'b', 'x', null, on(expect))
+  await assert.rejects(again(first), /not the one expected/)
+  await assert.rejects(again('12ab'), /64 bytes in hex/)
+  await assert.rejects(again(12), TypeError)
+  assert.ok(!fs.existsSync(f('2.ptau')))
+  // Pasted as it is printed.
+  await again(hex(one.hash).toUpperCase().replace(/.{8}/g, '$& \n'))
+
+  await powersOfTau.exportChallenge(f('1.ptau'), f('challenge'))
+  assert.equal(hex(await powersOfTau.challengeHash(f('challenge'))), hex(one.hash))
+  const answer = (expect) =>
+    powersOfTau.challengeContribute('bn128', f('challenge'), f('response'), 'x', null, on(expect))
+  await assert.rejects(answer(first), /not the one expected/)
+  await answer(one.hash)
+
+  await powersOfTau.preparePhase2(f('1.ptau'), f('pot.ptau'))
+  const circuit = await zKey.newZKey(CURVES[0].r1cs, f('pot.ptau'), f('0.zkey'))
+  is(await zKey.contributionState(f('0.zkey')), 0, undefined, circuit)
+  const hash = await zKey.contribute(f('0.zkey'), f('1.zkey'), 'one', 'x', null, on(circuit))
+  is(await zKey.contributionState(f('1.zkey')), 1, 'one', hash)
+  await zKey.exportBellman(f('1.zkey'), f('params'))
+  is(await zKey.bellmanContributionState('bn128', f('params')), 1, undefined, hash)
+  await assert.rejects(
+    zKey.bellmanContribute('bn128', f('params'), f('params2'), 'x', null, on(circuit)),
+    /not the one expected/,
+  )
+})
+
+test('secretMemory is one of three', async () => {
+  const f = (file) => at(`memory-${file}`)
+  await powersOfTau.newAccumulator('bn128', 3, f('0.ptau'))
+  const run = (secretMemory) =>
+    powersOfTau.contribute(f('0.ptau'), f('1.ptau'), 'n', 'x', null, { secretMemory, backend: 'cpu' })
+  for (const policy of ['best-effort', 'locked-or-no-swap']) isHash(await run(policy))
+  await assert.rejects(run('maybe'), /unknown secretMemory/)
+})
+
 test('a key nobody contributed to is refused, warned about or allowed, as asked', async () => {
   const f = (file) => at(`unblinded-${file}`)
   const { name, r1cs } = CURVES[0]

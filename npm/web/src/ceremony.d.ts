@@ -122,7 +122,8 @@ export interface Groth16 {
 /**
  * snarkjs' `zKey` namespace. `entropy` is mixed with 64 bytes of `crypto.getRandomValues`. Left
  * out or empty it is those alone, where snarkjs prompts for some, and without them there is no
- * contribution. It is never logged.
+ * contribution. It is never logged. The key and the entropy are zeroed in wasm's memory when the
+ * call ends, but a browser cannot lock that memory in RAM, nor erase the string given here.
  */
 export interface ZKey {
   /** Resolves to the contribution hash, 64 bytes. */

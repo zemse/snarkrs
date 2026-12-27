@@ -9,12 +9,13 @@ use snarkrs_cli::curve::CliCeremony;
 use snarkrs_lib::ceremony::phase1::{self, verify_io};
 use snarkrs_lib::ceremony::snarkjs_log::Level::Info;
 use snarkrs_lib::ceremony::{
-    challenge, prepare, ptau::Ptau, ptau_export, CeremonyCurve, KeySource,
+    challenge, prepare, ptau::Ptau, ptau_export, CeremonyCurve, ContributeOptions,
+    ContributionState, KeySource,
 };
 use snarkrs_lib::formats::probe;
 
 use crate::ceremony::{
-    file_alone, hashed, log_hash, verdict, Beacon, Contribution, Entropy, Hashed,
+    file_alone, hashed, log_hash, state, verdict, Beacon, Contribution, Entropy, Hashed,
 };
 use crate::on_curve;
 use crate::options::{curve_of, or_bn254, source, written, File, JsonOut, Options, Source};
@@ -67,6 +68,37 @@ pub fn ptau_contribute<'e>(
     promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
+/// What a contribution to the ptau builds on.
+#[napi]
+pub fn ptau_contribution_state<'e>(env: &'e Env, from: File) -> napi::Result<Object<'e>> {
+    let from = source(from);
+    let job = move |_: &Report| {
+        let curve = or_bn254(probe::ptau_curve_io(&from));
+        on_curve!(curve, state_on(&from)).with_context(|| format!("reading {from}"))
+    };
+    promise(env, &HEAVY, Report::new(None)?, job, state)
+}
+
+fn state_on<C: CeremonyCurve>(from: &Source) -> Result<ContributionState> {
+    Ok(phase1::contribution_state::<C>(from)?)
+}
+
+/// The hash of a whole challenge file, which names the state it carries.
+#[napi]
+pub fn ptau_challenge_hash<'e>(
+    env: &'e Env,
+    challenge: File,
+    report: Option<Callback<'_>>,
+) -> napi::Result<Object<'e>> {
+    let from = source(challenge);
+    let job = move |report: &Report| {
+        let hash = challenge::challenge_hash(&from, &report.progress())
+            .with_context(|| format!("reading {from}"))?;
+        Ok((hash, None))
+    };
+    promise(env, &HEAVY, Report::new(report)?, job, hashed)
+}
+
 #[napi]
 #[allow(clippy::too_many_arguments)] // snarkjs' own argument list
 pub fn ptau_beacon<'e>(
@@ -108,8 +140,8 @@ fn contribute_on<C: CliCeremony>(
 ) -> Result<Hashed> {
     let power = || auto::ptau_power_io::<C>(&files.from);
     let key = options.engine::<C, _>(step, power, C::key_scale, report)?;
+    let options = options.contribute(report)?;
     let (done, data) = written(files.to(), |to| {
-        let options = report.contribute_options();
         phase1::contribute_io::<C>(
             &files.from,
             to,
@@ -188,8 +220,8 @@ fn challenge_contribute_on<C: CliCeremony>(
 ) -> Result<((), Option<Vec<u8>>)> {
     let power = || auto::challenge_power_io::<C>(from);
     let key = options.engine::<C, _>(Step::PtauContribute, power, C::key_scale, report)?;
+    let options = options.contribute(report)?;
     let (done, data) = written(to, |to| {
-        let options = report.contribute_options();
         challenge::challenge_contribute_io::<C>(from, to, source, key.as_ref(), &options)
     })?;
     report.debug(format_args!("Power to tau size: {}", done.power));
@@ -235,7 +267,7 @@ fn import_on<C: CeremonyCurve>(
     report: &Report,
 ) -> Result<Hashed> {
     let (from, name) = (&files.from, files.name());
-    let options = report.contribute_options();
+    let options = ContributeOptions::default().with_progress(report.progress());
     let (done, data) = written(files.to(), |to| {
         challenge::import_response_io::<C>(from, response, to, name, points, &options)
     })?;

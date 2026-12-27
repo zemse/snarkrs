@@ -10,12 +10,12 @@ use snarkrs_lib::ceremony::bellman;
 use snarkrs_lib::ceremony::snarkjs_log::Level::Info;
 use snarkrs_lib::ceremony::{
     contribute as zkey_mpc, contribute::Phase2Record, setup, solidity, CeremonyCurve,
-    CeremonyError, ContributionKind, KeySource,
+    CeremonyError, ContributionKind, ContributionState, KeySource,
 };
 use snarkrs_lib::formats::{export_json, probe};
 
 use crate::ceremony::{
-    file_alone, hashed, log_hash, verdict, Beacon, Contribution, Entropy, Hashed,
+    file_alone, hashed, log_hash, state, verdict, Beacon, Contribution, Entropy, Hashed,
 };
 use crate::on_curve;
 use crate::options::{
@@ -97,6 +97,35 @@ pub fn zkey_contribute<'e>(
     promise(env, &HEAVY, Report::new(report)?, job, hashed)
 }
 
+/// What a contribution to the key builds on, or with `curve` to a bellman MPCParameters file.
+#[napi]
+pub fn zkey_contribution_state<'e>(
+    env: &'e Env,
+    from: File,
+    curve: Option<String>,
+) -> napi::Result<Object<'e>> {
+    let from = source(from);
+    let job = move |_: &Report| {
+        match &curve {
+            Some(curve) => on_curve!(curve_of(curve)?, bellman_state_on(&from)),
+            None => {
+                let curve = or_bn254(probe::zkey_curve_io(&from));
+                on_curve!(curve, state_on(&from))
+            }
+        }
+        .with_context(|| format!("reading {from}"))
+    };
+    promise(env, &HEAVY, Report::new(None)?, job, state)
+}
+
+fn state_on<C: CeremonyCurve>(from: &Source) -> Result<ContributionState> {
+    Ok(zkey_mpc::contribution_state::<C>(from)?)
+}
+
+fn bellman_state_on<C: CeremonyCurve>(from: &Source) -> Result<ContributionState> {
+    Ok(bellman::contribution_state::<C>(from)?)
+}
+
 #[napi]
 #[allow(clippy::too_many_arguments)] // snarkjs' own argument list
 pub fn zkey_beacon<'e>(
@@ -138,8 +167,8 @@ fn contribute_on<C: CliCeremony>(
 ) -> Result<Hashed> {
     let power = || auto::zkey_power_io::<C>(&files.from);
     let key = options.engine::<C, _>(step, power, C::key_scale, report)?;
+    let options = options.contribute(report)?;
     let (done, data) = written(files.to(), |to| {
-        let options = report.contribute_options();
         zkey_mpc::contribute_io::<C>(
             &files.from,
             to,
@@ -297,8 +326,9 @@ fn bellman_contribute_on<C: CliCeremony>(
 ) -> Result<Hashed> {
     let power = || auto::bellman_power_io::<C>(from);
     let key = options.engine::<C, _>(Step::ZkeyContribute, power, C::key_scale, report)?;
+    let options = options.contribute(report)?;
     Ok(written(to, |to| {
-        bellman::bellman_contribute_io::<C>(from, to, source, key.as_ref())
+        bellman::bellman_contribute_with::<C>(from, to, source, key.as_ref(), &options)
     })?)
 }
 

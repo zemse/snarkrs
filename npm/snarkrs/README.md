@@ -66,6 +66,9 @@ offer. [`index.d.ts`](index.d.ts) documents each one and every difference from s
   `powersOfTau.truncate` writes only to paths, and there is no `bigMem`.
 - `exportJson` takes `{ out: 'file.json' }`, to write a JSON longer than the 512 MB a string holds.
 - Entropy left out is the system's randomness alone, never a prompt.
+- `powersOfTau.contributionState` and `zKey.contributionState` say what a contribution builds on,
+  and `{ expect: hash }` refuses a file at any other state. The key is in locked memory;
+  `{ secretMemory: 'locked-or-no-swap' }` rejects when it cannot be, as the command line does.
 - Arguments snarkjs answers with `false` or `-1` reject with an `Error`; `false` is a verdict.
 - `exportSolidityVerifier` ignores snarkjs' templates: the contract is snarkrs' own.
 - `r1cs.print` takes the .r1cs and .sym files, not parsed objects.

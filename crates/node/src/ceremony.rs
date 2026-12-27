@@ -2,9 +2,12 @@
 
 use anyhow::{Context, Result};
 use napi::bindgen_prelude::Uint8Array;
+use napi_derive::napi;
 use snarkrs_lib::ceremony::snarkjs_log::Level;
 use snarkrs_lib::ceremony::transcript::Digest;
-use snarkrs_lib::ceremony::{phase1, CeremonyError, KeySource};
+use snarkrs_lib::ceremony::{phase1, CeremonyError, ContributionState, KeySource};
+use snarkrs_lib::field::secmem::Locked;
+use snarkrs_lib::field::wipe::wipe;
 use snarkrs_lib::FormatError;
 
 use crate::options::{source, File, Source, Written};
@@ -49,16 +52,37 @@ impl Beacon {
 }
 
 /// A contributor's entropy, which 64 bytes of the OS's are mixed with, and are all there is
-/// where none was given. No `Debug`, so it reaches no message.
-pub struct Entropy(Option<String>);
+/// where none was given. No `Debug`, so it reaches no message. Our copy is in locked memory;
+/// JavaScript's string is its engine's, which nobody can erase.
+pub struct Entropy(Locked<u8>);
 
 impl Entropy {
     pub fn new(given: Option<String>) -> Self {
-        Self(given)
+        let mut given = given.unwrap_or_default().into_bytes();
+        let mut text = Locked::new();
+        text.extend_from_slice(&given);
+        wipe(&mut given);
+        Self(text)
     }
 
     pub fn source(&self) -> KeySource<'_> {
-        KeySource::Entropy(self.0.as_deref().unwrap_or_default())
+        KeySource::Entropy(core::str::from_utf8(&self.0).expect("it was a String"))
+    }
+}
+
+/// What a contribution to a file would build on.
+#[napi(object, object_from_js = false)]
+pub struct State {
+    pub contributions: u32,
+    pub last_name: Option<String>,
+    pub hash: Uint8Array,
+}
+
+pub fn state(found: ContributionState) -> State {
+    State {
+        contributions: found.contributions as u32,
+        last_name: found.last_name,
+        hash: found.hash.to_vec().into(),
     }
 }
 

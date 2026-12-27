@@ -105,6 +105,34 @@ export interface BackendOptions extends ReportOptions {
   backend?: Backend
 }
 
+export interface ContributeOptions extends BackendOptions {
+  /**
+   * The hash of the state to build on: `contributionState`'s, or for a challenge file
+   * `challengeHash`'s. A file at another is refused before any key is drawn. Hexadecimal digits
+   * may have spaces and line breaks among them, as in the four rows snarkjs prints.
+   */
+  expect?: string | Uint8Array
+  /**
+   * The contributor's key is kept in memory that is locked in RAM and zeroed after use. What
+   * to do when the system will not lock it: `best-effort`, the default, goes on and warns the
+   * logger; `locked` rejects; `locked-or-no-swap` rejects where the machine has swap, which the
+   * key could be written to. No option of a beacon's, whose key is public.
+   */
+  secretMemory?: 'best-effort' | 'locked-or-no-swap' | 'locked'
+}
+
+/** What a contribution to a file builds on. */
+export interface ContributionState {
+  contributions: number
+  /** The last contribution's name, if it has one. */
+  lastName?: string
+  /**
+   * The hash the last contributor published: in phase 1 the next challenge hash, in phase 2 the
+   * contribution hash. With no contribution, the first challenge's or the circuit's.
+   */
+  hash: Uint8Array
+}
+
 export interface MemoryOptions {
   /**
    * RAM a step may hold before it works through a scratch file, with the same result: a
@@ -344,7 +372,8 @@ export type Json = any
  * snarkjs' `powersOfTau` namespace: phase 1. Hashes are 64 bytes.
  *
  * `entropy` is mixed with 64 bytes of the system's randomness. Left out or empty it is that
- * randomness alone, where snarkjs prompts for some. It is never logged.
+ * randomness alone, where snarkjs prompts for some. It is never logged. The addon's copy of it is
+ * zeroed, but JavaScript's own string cannot be, by anyone: leave it out, or treat it as public.
  */
 export const powersOfTau: {
   /** A fresh file at 2^power, 1 to 28. Resolves to the first challenge hash. */
@@ -355,6 +384,14 @@ export const powersOfTau: {
     logger?: Logger | null,
     options?: ReportOptions,
   ): Promise<Uint8Array>
+  /** What a contribution to `ptau` builds on. */
+  contributionState(ptau: FileSource): Promise<ContributionState>
+  /** The hash of a challenge file, which names its state as `contributionState` does the ptau's. */
+  challengeHash(
+    challenge: FileSource,
+    logger?: Logger | null,
+    options?: ReportOptions,
+  ): Promise<Uint8Array>
   /** Resolves to the response hash. */
   contribute(
     oldPtau: FileSource,
@@ -362,7 +399,7 @@ export const powersOfTau: {
     name?: string | null,
     entropy?: string | null,
     logger?: Logger | null,
-    options?: BackendOptions,
+    options?: ContributeOptions,
   ): Promise<Uint8Array>
   /**
    * The contribution of a public beacon: SHA-256 iterated 2^n times, n from 10 to 63, over
@@ -390,7 +427,7 @@ export const powersOfTau: {
     response: FileTarget,
     entropy?: string | null,
     logger?: Logger | null,
-    options?: BackendOptions,
+    options?: ContributeOptions,
   ): Promise<void>
   /**
    * Resolves to the next challenge hash. As in snarkjs, unless `importPoints` is true the new
@@ -455,6 +492,10 @@ export const zKey: {
     logger?: Logger | null,
     options?: SetupOptions,
   ): Promise<Uint8Array>
+  /** What a contribution to `zkey` builds on. */
+  contributionState(zkey: FileSource): Promise<ContributionState>
+  /** `contributionState` of a bellman MPCParameters file, which keeps no names. */
+  bellmanContributionState(curve: CurveLike, mpcparams: FileSource): Promise<ContributionState>
   /** Resolves to the contribution hash. */
   contribute(
     oldZkey: FileSource,
@@ -462,7 +503,7 @@ export const zKey: {
     name?: string | null,
     entropy?: string | null,
     logger?: Logger | null,
-    options?: BackendOptions,
+    options?: ContributeOptions,
   ): Promise<Uint8Array>
   /** As `powersOfTau.beacon`. Resolves to the contribution hash. */
   beacon(
@@ -487,7 +528,7 @@ export const zKey: {
     response: FileTarget,
     entropy?: string | null,
     logger?: Logger | null,
-    options?: BackendOptions,
+    options?: ContributeOptions,
   ): Promise<Uint8Array>
   /** False for parameters that do not continue the zkey's contributions. */
   importBellman(

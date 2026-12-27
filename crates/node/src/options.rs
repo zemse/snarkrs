@@ -12,8 +12,11 @@ use snarkrs_cli::auto::{self, Auto, Step};
 use snarkrs_cli::curve::CliCeremony;
 use snarkrs_cli::{profile, BackendKind, CeremonyKind, ProveBackend};
 use snarkrs_lib::ceremony::contribute::{Check, ZkeyVerifyOptions};
+use snarkrs_lib::ceremony::memory::SecretMemory;
 use snarkrs_lib::ceremony::phase1::{PtauVerifyOptions, BEACON_ITERATIONS_MAX};
 use snarkrs_lib::ceremony::spill::{RamPolicy, Spill};
+use snarkrs_lib::ceremony::transcript::parse_digest;
+use snarkrs_lib::ceremony::ContributeOptions;
 use snarkrs_lib::formats::{io::Output, stage};
 use snarkrs_lib::{BackendError, Blinding, CurveId, Strictness};
 
@@ -45,6 +48,10 @@ pub struct Options {
     pub constant_work: Option<bool>,
     pub threads: Option<u32>,
     pub subgroup_check: Option<bool>,
+    /// The hash of the state a contribution must build on, in hex.
+    pub expect: Option<String>,
+    /// `best-effort`, `locked-or-no-swap` or `locked`.
+    pub secret_memory: Option<String>,
 }
 
 fn unknown_backend(name: &str) -> anyhow::Error {
@@ -113,6 +120,25 @@ impl Options {
             spill.dir = Some(dir.into());
         }
         Ok(spill)
+    }
+
+    /// How a contribution runs: `expect`, `secretMemory`, and `report` told how far it is.
+    pub fn contribute(&self, report: &Report) -> Result<ContributeOptions> {
+        let memory = match self.secret_memory.as_deref().unwrap_or("best-effort") {
+            "best-effort" => SecretMemory::BestEffort,
+            "locked-or-no-swap" => SecretMemory::LockedOrNoSwap,
+            "locked" => SecretMemory::Locked,
+            other => {
+                bail!("unknown secretMemory `{other}`: best-effort, locked-or-no-swap or locked")
+            }
+        };
+        let options = ContributeOptions::default()
+            .with_progress(report.progress())
+            .with_memory(memory);
+        Ok(match &self.expect {
+            Some(hash) => options.expecting(parse_digest(hash).context("expect")?),
+            None => options,
+        })
     }
 
     fn max_beacon_exp(&self, default: u8) -> Result<u8> {

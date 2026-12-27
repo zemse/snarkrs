@@ -88,6 +88,15 @@ function beaconHash(x) {
   throw new TypeError('the beacon hash must be a string of hexadecimal digits')
 }
 
+/** A hash as its 64 bytes or as the hex anyone publishes it in, spaces and all. */
+function hashText(x, what) {
+  if (x === undefined || x === null) return undefined
+  if (typeof x === 'string') return x
+  const bytes = bytesOf(x)
+  if (bytes) return bytes.toString('hex')
+  throw new TypeError(`${what} must be a hash: its bytes, or its hexadecimal digits`)
+}
+
 function count(x, what) {
   if (x === undefined || x === null) return undefined
   if (Number.isInteger(x) && x >= 0 && x < 2 ** 32) return x
@@ -124,6 +133,8 @@ function settings(options) {
     constantWork: o.constantWork,
     threads: count(o.threads, 'threads') ?? (o.singleThread ? 1 : undefined),
     subgroupCheck: o.subgroupCheck,
+    expect: hashText(o.expect, 'expect'),
+    secretMemory: o.secretMemory,
   }
 }
 
@@ -239,6 +250,13 @@ const powersOfTau = {
         listener(logger, options),
       ),
     )
+  },
+  async contributionState(ptau) {
+    return native.ptauContributionState(source(ptau, 'ptau'))
+  },
+  async challengeHash(challenge, logger, options) {
+    const from = source(challenge, 'challenge')
+    return (await native.ptauChallengeHash(from, listener(logger, options))).hash
   },
   async beacon(oldPtau, newPtau, name, hash, numIterationsExp, logger, options) {
     return written(
@@ -356,6 +374,9 @@ const zKey = {
       ),
     )
   },
+  async contributionState(zkey) {
+    return native.zkeyContributionState(source(zkey, 'zkey'))
+  },
   async beacon(oldZkey, newZkey, name, hash, numIterationsExp, logger, options) {
     return written(
       newZkey,
@@ -379,6 +400,9 @@ const zKey = {
         listener(logger, options),
       ),
     )
+  },
+  async bellmanContributionState(curve, mpcparams) {
+    return native.zkeyContributionState(source(mpcparams, 'mpcparams'), curveName(curve))
   },
   async bellmanContribute(curve, challenge, response, entropy, logger, options) {
     return written(

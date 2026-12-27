@@ -8,9 +8,9 @@ use std::time::Instant;
 use napi::bindgen_prelude::{FnArgs, Function};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::Status;
+use snarkrs_lib::ceremony::memory::MemoryReport;
 use snarkrs_lib::ceremony::progress::{Progress, ProgressSink};
 use snarkrs_lib::ceremony::snarkjs_log::{Level, LogSink, SnarkjsLog};
-use snarkrs_lib::ceremony::ContributeOptions;
 use snarkrs_lib::witness::Console;
 use snarkrs_lib::Event;
 
@@ -112,11 +112,8 @@ impl Report {
             done: AtomicU64::new(0),
             sent_ms: AtomicU64::new(0),
             phase: Mutex::default(),
+            unlocked: AtomicU64::new(0),
         }))
-    }
-
-    pub fn contribute_options(&self) -> ContributeOptions {
-        ContributeOptions::default().with_progress(self.progress())
     }
 }
 
@@ -146,6 +143,8 @@ struct Meter {
     /// When the last report went out, in milliseconds since `start`.
     sent_ms: AtomicU64,
     phase: Mutex<(String, Option<u64>)>,
+    /// Whether it was said that a key's memory is not locked.
+    unlocked: AtomicU64,
 }
 
 impl Meter {
@@ -183,5 +182,12 @@ impl Progress for Meter {
 
     fn note(&self, msg: &str) {
         self.report.info(msg);
+    }
+
+    fn memory(&self, memory: &MemoryReport) {
+        if let (Some(why), 0) = (&memory.failure, self.unlocked.swap(1, Ordering::Relaxed)) {
+            let warning = format!("the memory of the contribution's key is not locked: {why}");
+            self.report.log(Level::Warn, warning);
+        }
     }
 }

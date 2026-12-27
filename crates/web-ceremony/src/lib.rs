@@ -5,7 +5,8 @@
 //! npm/web/src/ceremony-run.js drives it, on a fresh instance each call: it hands the files
 //! over with [`input`], makes one call, takes the file that wrote with [`output`], then zeroes
 //! the instance's whole memory and drops it. So a panic, which aborts, costs that call alone,
-//! and neither entropy, a witness nor what a stack slot kept of a key outlives it.
+//! and neither entropy, a witness nor what a stack slot kept of a key outlives it. A browser has
+//! no way to lock memory, so while the call runs the system may write any of them to swap.
 
 #![cfg(target_arch = "wasm32")]
 

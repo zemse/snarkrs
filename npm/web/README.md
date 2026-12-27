@@ -111,7 +111,9 @@ ceremony.close(); // ends the worker, and whatever it is still doing
 The entropy is mixed with 64 bytes of `crypto.getRandomValues`, which are all there is when it is
 left out. Without `getRandomValues` a contribution rejects. The key is applied by the
 constant-time CPU code and never on a GPU. Each call has its own wasm instance, whose memory is
-zeroed when it ends. JavaScript cannot erase the entropy string itself.
+zeroed when it ends. JavaScript cannot erase the entropy string itself, and a browser cannot lock
+memory in RAM: while a contribution runs, the system may write its key to swap. For a ceremony that
+matters, contribute with the command line.
 
 The wasm is a module of its own, 6.8 MB (1.7 MB gzipped), fetched by the first call: a page
 that only proves does not download it. `load()`, or `new CeremonyWorker({ wasm: url })`, says where
