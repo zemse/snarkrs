@@ -16,10 +16,12 @@
 //   71 on G2 (17 digits of four parts, and the four corrections), after the 8 additions of
 //   the table.
 // - A dispatch runs the digits the host names, `from` down to `until`, for all its
-//   threads alike, so a ladder may be cut into several dispatches: one that does not
-//   start at the top digit reads its accumulator back from `out` and builds the table
-//   again. A thread's time is what bounds a command buffer's (the device runs about 2^13
-//   threads at once, however long each is), so G2's ladder goes in two.
+//   threads alike, so a ladder may be cut into several dispatches: the one of the top
+//   digit leaves its table in `tabs` when it is not the last, and one that does not start
+//   at the top digit reads its accumulator back from `out` and its table from there. The
+//   table is the point's odd multiples, which no scalar reaches. A thread's time is what
+//   bounds a command buffer's (the device runs about 2^13 threads at once, however long
+//   each is), so G2's ladder goes in two.
 // - A table entry (P, 3P .. 15P) is read by scanning all eight under masks; its sign, the
 //   correction's choice between the point and the identity, likewise. No address, branch
 //   or loop count follows a scalar word: every `if` and loop bound below is over the
@@ -187,10 +189,12 @@ inline uint bsec_bits(thread const uint* k, uint base, uint words, uint off)
     return b & 31u;
 }
 
-// out[i] = k_i P_i over affine points, i in [first, first + n).
+// out[i] = k_i P_i over affine points, i in [first, first + n). A ladder in one dispatch
+// touches no `tabs`.
 template <typename A, typename P>
 inline void bsec_mul(device const A* pts, device const uint* scalars, device P* out,
-                     constant BlsSecParams& p, constant BlsSecConsts& cc, uint gid)
+                     device P* tabs, constant BlsSecParams& p, constant BlsSecConsts& cc,
+                     uint gid)
 {
     if (gid >= p.n) {
         return;
@@ -212,23 +216,35 @@ inline void bsec_mul(device const A* pts, device const uint* scalars, device P* 
         k[words * h] |= 1u;
     }
 
-    // P, 3P .. 15P: the first addition is the doubling the rest step by.
-    P base = bsec_load(pts[i]);
+    // P, 3P .. 15P: the first addition is the doubling the rest step by. Built by the
+    // dispatch of the top digit, which keeps it for the others when there are any.
     P tab[BLS_SEC_TABLE];
-    P two = base;
-    for (uint j = 0u; j < BLS_SEC_TABLE; j++) {
-        P a = base;
-        P b = base;
-        if (j != 0u) {
-            a = tab[j - 1u];
-            b = two;
+    if (p.from == top) {
+        P base = bsec_load(pts[i]);
+        P two = base;
+        for (uint j = 0u; j < BLS_SEC_TABLE; j++) {
+            P a = base;
+            P b = base;
+            if (j != 0u) {
+                a = tab[j - 1u];
+                b = two;
+            }
+            P r = bsec_add(a, b);
+            if (j == 0u) {
+                two = r;
+                tab[0] = base;
+            } else {
+                tab[j] = r;
+            }
         }
-        P r = bsec_add(a, b);
-        if (j == 0u) {
-            two = r;
-            tab[0] = base;
-        } else {
-            tab[j] = r;
+        if (p.until != -1) {
+            for (uint j = 0u; j < BLS_SEC_TABLE; j++) {
+                tabs[BLS_SEC_TABLE * i + j] = tab[j];
+            }
+        }
+    } else {
+        for (uint j = 0u; j < BLS_SEC_TABLE; j++) {
+            tab[j] = tabs[BLS_SEC_TABLE * i + j];
         }
     }
 
@@ -286,9 +302,10 @@ kernel void bls_sec_mul_g1(
     device BlsG1Proj*      out       [[buffer(2)]],
     constant BlsSecParams& p         [[buffer(3)]],
     constant BlsSecConsts& cc        [[buffer(4)]],
+    device BlsG1Proj*      tabs      [[buffer(5)]],
     uint gid [[thread_position_in_grid]])
 {
-    bsec_mul(pts, scalars, out, p, cc, gid);
+    bsec_mul(pts, scalars, out, tabs, p, cc, gid);
 }
 
 kernel void bls_sec_mul_g2(
@@ -297,9 +314,10 @@ kernel void bls_sec_mul_g2(
     device BlsG2Proj*      out       [[buffer(2)]],
     constant BlsSecParams& p         [[buffer(3)]],
     constant BlsSecConsts& cc        [[buffer(4)]],
+    device BlsG2Proj*      tabs      [[buffer(5)]],
     uint gid [[thread_position_in_grid]])
 {
-    bsec_mul(pts, scalars, out, p, cc, gid);
+    bsec_mul(pts, scalars, out, tabs, p, cc, gid);
 }
 
 #endif // G16_BLS_CEREMONY_SECRET_METAL

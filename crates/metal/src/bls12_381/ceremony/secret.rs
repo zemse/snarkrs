@@ -30,6 +30,8 @@
 //! k/s. The M2 Max's GPU is full at 12,288 threads, where a G1 product takes it 1.94 us
 //! for 2.26 and a G2 one in three dispatches 5.16 for 6.03 with buffers of 24 and 21 ms,
 //! and a device gets those once its own clock has shown it runs them as well (`Width`).
+//! A cut ladder's table stays on the device between its dispatches
+//! (`SecretKernels::tables`), where each one built it again: 4.77 us a G2 product for 5.29.
 //! A piece's readback is held to reduced
 //! coordinates and to the curve, and a point in 1024 at random to the CPU's ladder. A piece
 //! that fails the first two is run once more, then reported; one with a wrong product is
@@ -310,6 +312,9 @@ pub(super) struct SecretKernels {
     /// Scratch between calls, a group's its own, zeroed: a contribution is tens of calls,
     /// and a piece's buffers are 9 MB to map and fault in.
     idle: [Mutex<Vec<Scratch>>; 2],
+    /// Tables of ladders cut into several dispatches, a group's its own, and the points
+    /// each has room for: one a piece on the device, [`WORKERS`] kept between pieces.
+    tables: [Mutex<Vec<(Buffer, usize)>>; 2],
     width: [Width; 2],
 }
 
@@ -482,6 +487,7 @@ impl BlsMetalCeremony {
                     consts: crate::enc::buffer(device, &[SecConsts::new()])
                         .map_err(|e| e.to_string())?,
                     idle: Default::default(),
+                    tables: Default::default(),
                     width: Default::default(),
                 })
             })
@@ -586,6 +592,7 @@ impl BlsMetalCeremony {
         if let Some(Ok(k)) = self.secret.get() {
             // The other group's would be locked beside this one's.
             k.idle[1 - G::INDEX].lock().expect("no panic").clear();
+            k.tables[1 - G::INDEX].lock().expect("no panic").clear();
             let mut idle = k.idle[G::INDEX].lock().expect("no panic");
             idle.retain(|s| s.cap >= cap);
             idle.truncate(SCRATCHES);
@@ -748,6 +755,20 @@ impl BlsMetalCeremony {
         })
     }
 
+    /// Room for the tables of a piece of `n` points: one of [`SecretKernels::tables`] or a
+    /// new one. The odd multiples of the points, which no scalar reaches, so neither locked
+    /// nor zeroed.
+    fn secret_table<G: SecGroup>(&self, k: &SecretKernels, n: usize) -> Result<Buffer, ProveError> {
+        let mut free = k.tables[G::INDEX].lock().expect("no panic");
+        free.retain(|t| t.1 >= n);
+        if let Some((table, _)) = free.pop() {
+            return Ok(table);
+        }
+        drop(free);
+        let size = core::mem::size_of::<[[G::Co; 3]; 8]>();
+        crate::alloc::shared(&self.device, crate::alloc::bytes(&[n.max(1), size])?)
+    }
+
     /// `scalars[i] * points[i]` for every `i` on the device, affine, checked: a piece of
     /// its own.
     #[cfg(test)]
@@ -825,9 +846,10 @@ impl BlsMetalCeremony {
     /// One sealed submission of the piece, re-run whole when a command buffer is killed:
     /// every thread's digits of `spans[0]`, a command buffer `per` threads, then every
     /// thread's of the next. A buffer after the first span reads the accumulators the
-    /// buffers before it left in `out`, which the queue ran first, and a re-run starts
-    /// again from the first span, which reads none. `took` gets what [`Width::ran`] takes,
-    /// of the buffers of `per` threads, when the piece has one that full.
+    /// buffers before it left in `out` and the tables the first span's left in a buffer of
+    /// [`Self::secret_table`], which the queue ran first, and a re-run starts again from the
+    /// first span, which reads neither. `took` gets what [`Width::ran`] takes, of the
+    /// buffers of `per` threads, when the piece has one that full.
     fn secret_submit<G: SecGroup>(
         &self,
         k: &SecretKernels,
@@ -837,7 +859,13 @@ impl BlsMetalCeremony {
         spans: &[(i32, i32)],
         took: &[AtomicU64; 2],
     ) -> Result<(), ProveError> {
-        autoreleasepool(|_| {
+        // A ladder in one dispatch touches no table and has the points bound in its place.
+        let table = match spans.len() {
+            1 => None,
+            _ => Some(self.secret_table::<G>(k, s.cap)?),
+        };
+        let tab = table.as_ref().unwrap_or(&s.pts);
+        let ran = autoreleasepool(|_| {
             crate::cb::with_retry(&self.queue, |queue| {
                 let mut sub = Submit::new(queue, &k.seal);
                 for &(from, until) in spans {
@@ -857,6 +885,7 @@ impl BlsMetalCeremony {
                         };
                         set_params(&enc, 3, &p);
                         mtl::set_buffer(&enc, 4, &k.consts, 0);
+                        mtl::set_buffer(&enc, 5, tab, 0);
                         crate::enc::dispatch_1d(&enc, &k.mul[G::INDEX], len, 64);
                         sub.cut();
                         first += len;
@@ -876,7 +905,14 @@ impl BlsMetalCeremony {
                 }
                 Ok(())
             })
-        })
+        });
+        if let Some(table) = table {
+            let mut free = k.tables[G::INDEX].lock().expect("no panic");
+            if free.len() < WORKERS {
+                free.push((table, s.cap));
+            }
+        }
+        ran
     }
 
     /// The piece's results as affines: every coordinate a reduced residue, every point on

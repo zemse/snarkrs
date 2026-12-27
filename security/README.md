@@ -578,8 +578,9 @@ and the same text compiled as C++17 by clang 23.1.4 through `msl_shim.h` (a ten-
 address-space words dropped, `select` as a ternary) with `ir_taint.py` over the IR, which
 marks the scalar words secret and follows them through every instruction, stack slot and
 call, and marks `out` the same, since a ladder cut into two dispatches (G2's) reads its
-accumulator back from there: 15 conditional branches in the G1 kernel body and 13 in G2,
-none secret; none in the complete addition and doubling; one loop counter in `bls_fq_mul`;
+accumulator back from there, and leaves `tabs` unmarked, where such a ladder keeps the
+point's odd multiples between its dispatches: 17 conditional branches in the G1 kernel body
+and 15 in G2, none secret; none in the complete addition and doubling; one loop counter in `bls_fq_mul`;
 no secret index. The same pass marks the three branches of `bsec_load` when the input point
 is called secret, so it does see them. What Apple's compiler and the GPU driver make of a
 `select` cannot be read from here.
@@ -1173,7 +1174,9 @@ contribute`, on every backend. A beacon's key is public and is not covered.
 The pages are `secmem`'s (`crates/field/src/secmem.rs`): their own mappings, `mlock`ed or
 `VirtualLock`ed, out of core dumps (Linux) and forked children, zeroed by volatile writes before
 they are unlocked. The code that opens files, hashes, writes and reports progress runs on other
-threads and is never handed a scalar. `crates/ceremony/tests/secret_memory.rs` runs each
+threads and is never handed a scalar. The tables a Metal ladder keeps on the device between its
+dispatches are the input points' odd multiples, public, in ordinary shared memory.
+`crates/ceremony/tests/secret_memory.rs` runs each
 contribution in a process of its own and searches its writable memory for eight consecutive bytes of
 any scalar, seed or text: during the run every copy has to be in a wired page, and after it, a
 refusal or a panic there may be none.

@@ -14,6 +14,10 @@
 //! - `ladder`: the shipped `bsec_mul` whole, its table alone, and its digits one span at a
 //!   time (`from` and `until` as the host cuts them), so a digit's cost is a slope; then
 //!   the same kernel with the scan replaced by the indexed read.
+//! - `cut` (only when named): the ladder in `CUTS` (default `1,2,3,4,5,6,8`) command
+//!   buffers of one dispatch each, `ONLY` one group (`g1` or `g2`): the kernel as shipped,
+//!   which keeps its table in device memory, beside one that builds it in every dispatch
+//!   and one that scans it where it lies, each held to the shipped kernel's bytes.
 //! - `pressure`: the Fq product chain again in a thread that holds the kernel's table.
 //! - `jacobian`: chains of the field operations of the incomplete Jacobian doubling and
 //!   mixed addition (2M + 5S and 7M + 4S), which no kernel uses, beside the complete ones:
@@ -34,6 +38,7 @@
 mod probe {
     use std::ptr::NonNull;
 
+    use objc2_metal::MTLBuffer;
     use objc2_metal::{
         MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
         MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLResourceOptions,
@@ -215,7 +220,8 @@ inline void roof_jac(device const A* pts, device P* out, constant BlsSecParams& 
 
 #define ROOF_ARGS(A, P) device const A* pts [[buffer(0)]], device const uint* scalars [[buffer(1)]], \
     device P* out [[buffer(2)]], constant BlsSecParams& p [[buffer(3)]], \
-    constant BlsSecConsts& cc [[buffer(4)]], uint gid [[thread_position_in_grid]]
+    constant BlsSecConsts& cc [[buffer(4)]], device P* tabs [[buffer(5)]], \
+    uint gid [[thread_position_in_grid]]
 
 #define ROOF_GROUP(g, A, P) \
 kernel void roof_mul_##g(ROOF_ARGS(A, P)) { roof_chain(pts, out, p, 0u, gid); } \
@@ -228,8 +234,10 @@ kernel void roof_jmadd_##g(ROOF_ARGS(A, P)) { roof_jac(pts, out, p, 1u, gid); } 
 kernel void roof_scan_##g(ROOF_ARGS(A, P)) { roof_scan(pts, scalars, out, p, 0u, gid); } \
 kernel void roof_read_##g(ROOF_ARGS(A, P)) { roof_scan(pts, scalars, out, p, 1u, gid); } \
 kernel void roof_held_##g(ROOF_ARGS(A, P)) { roof_held(pts, out, p, gid); } \
-kernel void roof_ladder_##g(ROOF_ARGS(A, P)) { bsec_mul(pts, scalars, out, p, cc, gid); } \
-kernel void roof_indexed_##g(ROOF_ARGS(A, P)) { bsec_mul_indexed(pts, scalars, out, p, cc, gid); }
+kernel void roof_ladder_##g(ROOF_ARGS(A, P)) { bsec_mul(pts, scalars, out, tabs, p, cc, gid); } \
+kernel void roof_indexed_##g(ROOF_ARGS(A, P)) { bsec_mul_indexed(pts, scalars, out, tabs, p, cc, gid); } \
+kernel void roof_rebuilt_##g(ROOF_ARGS(A, P)) { bsec_mul_rebuilt(pts, scalars, out, tabs, p, cc, gid); } \
+kernel void roof_far_##g(ROOF_ARGS(A, P)) { bsec_mul_far(pts, scalars, out, tabs, p, cc, gid); }
 
 ROOF_GROUP(g1, BlsG1Aff, BlsG1Proj)
 ROOF_GROUP(g2, BlsG2Aff, BlsG2Proj)
@@ -248,8 +256,9 @@ ROOF_GROUP(g2, BlsG2Aff, BlsG2Proj)
         (v[v.len() / 2], v[0])
     }
 
-    /// The shipped library with its two entry points cut off, a copy of `bsec_mul` that
-    /// reads its table at the index, and [`ROOF`].
+    /// The shipped library with its two entry points cut off, copies of `bsec_mul` that
+    /// read the table at the index, build it in every dispatch and scan it in device
+    /// memory, and [`ROOF`].
     fn source(o: &Options) -> String {
         let mut s = emit::field(Dialect::Msl, o);
         for g in [Group::G1, Group::G2] {
@@ -268,7 +277,29 @@ ROOF_GROUP(g2, BlsG2Aff, BlsG2Proj)
         let indexed = head[at..]
             .replace("bsec_mul(", "bsec_mul_indexed(")
             .replace(scan, "            P q = tab[idx];\n");
-        format!("{s}\n{head}\n{indexed}\n{ROOF}\n#endif\n")
+        // The kernel as it was before its table stayed on the device, building it in every
+        // dispatch, and one that scans the table where it lies and never loads it.
+        let (top, last, load) = (
+            "    if (p.from == top) {\n        P base",
+            "        if (p.until != -1) {\n",
+            "            tab[j] = tabs[BLS_SEC_TABLE * i + j];\n",
+        );
+        for part in [top, last, load] {
+            assert!(head[at..].contains(part), "bsec_mul has moved: {part}");
+        }
+        let rebuilt = head[at..]
+            .replace("bsec_mul(", "bsec_mul_rebuilt(")
+            .replace(top, "    if (true) {\n        P base")
+            .replace(last, "        if (false) {\n");
+        let far = head[at..]
+            .replace("bsec_mul(", "bsec_mul_far(")
+            .replace(last, "        {\n")
+            .replace(load, "")
+            .replace(
+                scan,
+                "            P q = tabs[BLS_SEC_TABLE * i];\n            for (uint e = 1u; e < BLS_SEC_TABLE; e++) {\n                q = bsec_psel(bsec_eq(idx, e), tabs[BLS_SEC_TABLE * i + e], q);\n            }\n",
+            );
+        format!("{s}\n{head}\n{indexed}\n{rebuilt}\n{far}\n{ROOF}\n#endif\n")
     }
 
     /// `(Fq products, Fq additions and subtractions)` of the emitted function `name`, through
@@ -383,6 +414,9 @@ ROOF_GROUP(g2, BlsG2Aff, BlsG2Proj)
         ks: Buffer,
         out: Buffer,
         cc: Buffer,
+        /// A thread's table, for the kernels that keep it on the device.
+        tabs: Buffer,
+        out_bytes: usize,
     }
 
     impl<'a> Lane<'a> {
@@ -407,22 +441,35 @@ ROOF_GROUP(g2, BlsG2Aff, BlsG2Proj)
                 ks: gpu.words(&ks),
                 out: gpu.words(&vec![0u32; threads * 3 * co]),
                 cc: gpu.words(&cc),
+                tabs: gpu.words(&vec![0u32; threads * 24 * co]),
+                out_bytes: threads * 12 * co,
             }
         }
 
         /// One command buffer of one dispatch with `BlsSecParams` `(threads, 0, from,
         /// until)`: GPU seconds, median and best.
         fn time(&self, pso: &ComputePipelineState, from: i32, until: i32) -> (f64, f64) {
+            self.time_of(pso, from, until, env("REPS", 7))
+        }
+
+        /// [`Self::time`] over `reps` runs after the first; zeros for none.
+        fn time_of(
+            &self,
+            pso: &ComputePipelineState,
+            from: i32,
+            until: i32,
+            reps: usize,
+        ) -> (f64, f64) {
             let p = self
                 .gpu
                 .words(&[self.threads as u32, 0, from as u32, until as u32]);
             let mut dev = Vec::new();
             let (mut r, mut failed) = (0, 0);
-            while r <= env("REPS", 7) {
+            while r <= reps {
                 let cb = self.gpu.queue.commandBuffer().expect("command buffer");
                 let enc = mtl::encoder(&cb);
                 enc.setComputePipelineState(pso);
-                for (i, b) in [&self.pts, &self.ks, &self.out, &p, &self.cc]
+                for (i, b) in [&self.pts, &self.ks, &self.out, &p, &self.cc, &self.tabs]
                     .into_iter()
                     .enumerate()
                 {
@@ -451,7 +498,22 @@ ROOF_GROUP(g2, BlsG2Aff, BlsG2Proj)
                 }
                 r += 1;
             }
+            if dev.is_empty() {
+                return (0.0, 0.0);
+            }
             mm(dev)
+        }
+
+        /// What the last dispatches left in `out`.
+        fn read(&self) -> Vec<u8> {
+            // SAFETY: the buffer is `out_bytes` long and no command buffer is running.
+            unsafe {
+                std::slice::from_raw_parts(
+                    self.out.contents().as_ptr() as *const u8,
+                    self.out_bytes,
+                )
+            }
+            .to_vec()
         }
     }
 
@@ -519,6 +581,77 @@ ROOF_GROUP(g2, BlsG2Aff, BlsG2Proj)
                                 m * 1e6 / threads as f64
                             ));
                         }
+                    }
+                    println!("{line}");
+                }
+            }
+        }
+    }
+
+    /// The digits of each of `cuts` dispatches, as `secret::spans` cuts them.
+    fn spans(top: i32, cuts: usize) -> Vec<(i32, i32)> {
+        let rounds = top as usize + 2;
+        let mut from = top;
+        (0..cuts.clamp(1, rounds))
+            .map(|j| {
+                let len = (rounds / cuts + usize::from(j < rounds % cuts)) as i32;
+                let span = (from, from - len + 1);
+                from -= len;
+                span
+            })
+            .collect()
+    }
+
+    /// The ladder in `CUTS` command buffers of one dispatch each: the kernel that builds its
+    /// table in every one, the shipped one, which keeps it in device memory, and the one
+    /// that scans it there. Each kernel's cut ladder is first run once in order and its
+    /// results held to the shipped kernel's in one dispatch, byte for byte.
+    fn cut(gpu: &Gpu) {
+        println!("cut: a ladder in k command buffers; us a product by the sum of their medians (of their bests), and the longest buffer's median, ms");
+        let cuts: Vec<usize> = match std::env::var("CUTS") {
+            Ok(v) => v.split(',').map(|x| x.parse().expect("CUTS")).collect(),
+            Err(_) => vec![1, 2, 3, 4, 5, 6, 8],
+        };
+        for (g, g2, top) in [("g1", false, 32i32), ("g2", true, 16)] {
+            if std::env::var("ONLY").is_ok_and(|o| o != g) {
+                continue;
+            }
+            let whole = gpu.pipeline(&format!("roof_ladder_{g}"));
+            for threads in widths() {
+                let lane = Lane::new(gpu, g2, threads);
+                // The shipped kernel in one dispatch, or in six where the system kills one.
+                let (mut w, _) = lane.time_of(&whole, top, -1, 0);
+                if w.is_nan() {
+                    let six = spans(top, 6);
+                    let ran = |&(from, until): &(i32, i32)| {
+                        !lane.time_of(&whole, from, until, 0).0.is_nan()
+                    };
+                    w = if six.iter().all(ran) { 0.0 } else { f64::NAN };
+                }
+                let want = lane.read();
+                for kernel in ["rebuilt", "ladder", "far"] {
+                    let pso = gpu.pipeline(&format!("roof_{kernel}_{g}"));
+                    let mut line = format!("  {kernel:<7} {g} {threads:>6}:");
+                    for &k in &cuts {
+                        let spans = spans(top, k);
+                        let ran = spans
+                            .iter()
+                            .all(|&(from, until)| !lane.time_of(&pso, from, until, 0).0.is_nan());
+                        let same = ran && !w.is_nan() && lane.read() == want;
+                        let (mut sum, mut best, mut longest) = (0.0, 0.0, 0.0f64);
+                        for &(from, until) in &spans {
+                            let (m, b) = lane.time(&pso, from, until);
+                            sum += m;
+                            best += b;
+                            longest = longest.max(m);
+                        }
+                        line.push_str(&format!(
+                            " | {k}: {:.3} ({:.3}) {:.1}{}",
+                            sum * 1e6 / threads as f64,
+                            best * 1e6 / threads as f64,
+                            longest * 1e3,
+                            if same { "" } else { " WRONG" }
+                        ));
                     }
                     println!("{line}");
                 }
@@ -613,6 +746,9 @@ ROOF_GROUP(g2, BlsG2Aff, BlsG2Proj)
         }
         if want("ladder") {
             ladder(&gpu);
+        }
+        if args.iter().any(|a| a == "cut") {
+            cut(&gpu);
         }
     }
 }
