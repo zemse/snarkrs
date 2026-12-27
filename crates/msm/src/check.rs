@@ -13,7 +13,7 @@
 //! is held to one more: no product is the identity unless its point is or its scalar is
 //! zero, since a buffer the kernel never stored into reads back as the identity, which is
 //! on the curve, at every position the spot check does not land on. Products by a secret
-//! scalar are recomputed at one position in 1024 more, from the OS ([`sample`]): the
+//! scalar are recomputed at one position in 1024 more, from the OS (`sample`): the
 //! contributor cannot redo them, and nobody else can before the file is out.
 //!
 //! The range check that comes first is `snarkrs_gpu_layout::Reduced`; the error a failure
@@ -29,7 +29,7 @@ use crate::xyzz::Xyzz;
 const SAMPLE: usize = 1024;
 
 /// Which of a readback's `n` products of a secret scale the host recomputes with its own
-/// ladder: the two ends, the middle, and one in [`SAMPLE`] more at positions from the OS,
+/// ladder: the two ends, the middle, and one in `SAMPLE` more at positions from the OS,
 /// which nothing a device does can follow and no secret enters. Sorted, each once.
 pub fn sample(n: usize) -> Vec<usize> {
     use ark_ff::UniformRand;
