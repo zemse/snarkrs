@@ -197,7 +197,7 @@ const SCRATCHES: usize = WORKERS + 2;
 const WORKERS: usize = 2;
 
 /// What a call keeps in locked memory past the CPU ladders' own, at most: [`SCRATCHES`]
-/// pieces' scalars, splits and results (7.7 MB a piece of G1's 36,864 points at 208 bytes
+/// pieces' scalars, splits and results (13.6 MB a piece of G1's 65,536 points at 208 bytes
 /// each, the most of any shape), and the stacks and scratch of the threads that drive the
 /// device, a spot check's ladders or a readback's chunk of residues ([`READ`]).
 pub(super) const LOCKED_BYTES: usize = 64 << 20;
@@ -1220,6 +1220,84 @@ mod tests {
                 "{refused}"
             );
             inject::arm(None);
+        });
+    }
+
+    /// A ladder in the widest shape's dispatches, any of them lost or cut short, beside a
+    /// table that another piece's points left: run again from the first, which builds its own.
+    fn replay_cut<P: SecGroup>(e: &BlsMetalCeremony)
+    where
+        Projective<P>: PrimeGroup<ScalarField = Fr>,
+    {
+        use crate::cb::inject::{self, Fault, Rest};
+        let (n, per) = (150, 64);
+        let phases = P::SHAPES.last().unwrap().1;
+        let spans = spans(host::part_digits::<P>() as i32 - 1, phases);
+        let all = points::<P>(2 * n);
+        let (others, pts) = all.split_at(n);
+        let raw: Vec<RawFr> = families(n)[2].1.iter().map(RawFr::from_fr).collect();
+        let k = e.secret_kernels().unwrap();
+        let s = e.secret_scratch::<P>(n).unwrap();
+        let run = |points: &[Affine<P>]| {
+            // Zeroed, or a lost dispatch would read what the run before it stored.
+            s.scrub();
+            fill(&s.pts, points, P::pack_affine);
+            fill(&s.ks, &raw, host::split_words::<P>);
+            e.secret_submit::<P>(k, &s, n, per, &spans, &Default::default())?;
+            e.secret_checked::<P>(&s.out, points, &raw)
+                .map_err(|r| match r {
+                    Refused::Broken(e) | Refused::Wrong(e) => e,
+                })
+        };
+        let bytes = n * core::mem::size_of::<[[P::Co; 3]; 8]>();
+        // SAFETY: a table of `n` points, which nothing on the device reads by now.
+        let table = |t: &Buffer| unsafe {
+            core::slice::from_raw_parts_mut(t.contents().as_ptr() as *mut u8, bytes)
+        };
+        run(others).unwrap();
+        let left = table(&k.tables[P::INDEX].lock().unwrap()[0].0).to_vec();
+        let mut want = pts.to_vec();
+        cpu::<P>(&mut want, &raw);
+        let faulted = |what: &str| {
+            {
+                let free = k.tables[P::INDEX].lock().unwrap();
+                assert_eq!(free.len(), 1);
+                table(&free[0].0).copy_from_slice(&left);
+            }
+            assert_eq!(run(pts).unwrap(), want, "{what}");
+        };
+        inject::arm(None);
+        faulted("no fault");
+        let (waits, launches) = (inject::calls(), inject::dispatches());
+        assert_eq!(launches as usize, n.div_ceil(per) * phases);
+        for fault in [Fault::Status, Fault::Stale] {
+            for at in 0..waits {
+                inject::arm_with(Some((at, fault)), false);
+                faulted(&format!("wait {at}, {fault:?}"));
+                assert!(inject::fired(), "wait {at}, {fault:?}");
+            }
+        }
+        for rest in [Rest::Buffer, Rest::Attempt] {
+            for at in 0..launches {
+                inject::arm_cut(at, rest);
+                faulted(&format!("dispatch {at}, {rest:?}"));
+                assert!(inject::fired(), "dispatch {at}, {rest:?}");
+            }
+        }
+        inject::arm(None);
+        s.scrub();
+    }
+
+    #[test]
+    fn a_cut_ladder_is_run_again_from_its_first_dispatch() {
+        use crate::cb::inject;
+        let Some(e) = engine() else { return };
+        // On the thread that armed, as above.
+        e.host.install(|| {
+            inject::quick_retries(true);
+            replay_cut::<g1::Config>(&e);
+            replay_cut::<g2::Config>(&e);
+            inject::quick_retries(false);
         });
     }
 
