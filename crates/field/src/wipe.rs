@@ -19,7 +19,7 @@ const PAR_CHUNK: usize = 1 << 20;
 /// # Safety
 /// `p..p + n` is one allocation this thread may write, and nothing reads it as a `T`
 /// afterwards unless zero bytes are a valid `T`.
-unsafe fn zero(p: *mut u8, n: usize) {
+pub(crate) unsafe fn zero(p: *mut u8, n: usize) {
     let head = p.align_offset(8).min(n);
     let words = (n - head) / 8;
     // SAFETY: every offset is below `n`, inside the allocation; the words are aligned.

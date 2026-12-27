@@ -2282,6 +2282,7 @@ dependencies = [
  "ark-ff",
  "ark-std",
  "getrandom 0.4.4",
+ "libc",
  "num-bigint 0.5.1",
  "rayon",
  "thiserror",
