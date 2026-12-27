@@ -266,6 +266,23 @@ impl Search {
     const STEP: usize = 1 << 20;
     const TOP: u32 = 24;
 
+    /// The words either side of `at`, marked where they are needles, to tell by what else is
+    /// there who wrote them.
+    fn around(&self, at: usize) -> String {
+        let mut b = [0u8; 384];
+        os::read(at - 192, &mut b);
+        let line = |(i, w): (usize, &[u8; 8])| {
+            let w = u64::from_le_bytes(*w);
+            let known = self.masked.binary_search(&(w ^ MASK)).is_ok();
+            format!(
+                "{:5} {w:016x} {}\n",
+                i as i64 * 8 - 192,
+                if known { "<" } else { "" }
+            )
+        };
+        b.as_chunks::<8>().0.iter().enumerate().map(line).collect()
+    }
+
     fn new(masked: Vec<u64>) -> Self {
         let mut maybe = vec![0u64; 1 << (Self::TOP - 6)];
         for m in &masked {
@@ -321,6 +338,14 @@ impl Search {
         self.window.fill(0);
         found
     }
+}
+
+/// Whether `at` is in no mapping that is not locked: a search reads after it listed the
+/// mappings, and where one was unlocked then, a locked one may have been made since.
+fn moved(at: usize) -> bool {
+    let maps = os::maps();
+    let now = maps.iter().find(|m| (m.0..m.0 + m.1).contains(&at));
+    now.is_none_or(|m| m.2)
 }
 
 /// The search on a thread of its own, whose stack it skips.
@@ -473,7 +498,7 @@ fn child_on<C: Engines>(case: &[&str]) {
         .with_progress(ProgressSink::shared(reports.clone()))
         .with_memory(SecretMemory::Locked);
     let over = AtomicBool::new(false);
-    let [rounds, seen, bare] = [const { AtomicU64::new(0) }; 3];
+    let [rounds, seen] = [const { AtomicU64::new(0) }; 2];
     let ran = std::thread::scope(|t| {
         t.spawn(|| {
             // The run waits for this thread, so one that fails takes the process with it.
@@ -489,8 +514,9 @@ fn child_on<C: Engines>(case: &[&str]) {
             while !over.load(Ordering::Relaxed) {
                 for (at, k, locked) in s.run() {
                     assert!(
-                        locked,
-                        "needle {k} at {at:#x}, in memory that is not locked"
+                        locked || moved(at),
+                        "needle {k} at {at:#x}, in memory that is not locked:\n{}",
+                        s.around(at)
                     );
                     seen.fetch_add(1, Ordering::Relaxed);
                 }
@@ -519,7 +545,6 @@ fn child_on<C: Engines>(case: &[&str]) {
     }
     assert_eq!(to.exists(), ending == "done");
     drop(key);
-    assert_eq!(bare.into_inner(), 0, "copies outside locked memory");
 
     let left = search(&mut s);
     let maps = os::maps();

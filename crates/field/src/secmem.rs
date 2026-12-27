@@ -60,7 +60,9 @@ impl Tally {
     }
 }
 
-/// Whole pages holding secrets, zeroed when mapped and before they are unmapped.
+/// Whole pages holding secrets, zeroed when mapped and before they are unmapped. One of no
+/// bytes has none, rather than an `Option` around it: an empty array is moved about before it
+/// is used, and a `None` with room for a region would carry off what the stack held there.
 struct Region {
     at: NonNull<u8>,
     len: usize,
@@ -93,6 +95,17 @@ impl Region {
         })
     }
 
+    /// No pages, at an address aligned as theirs are.
+    const fn none() -> Self {
+        Region {
+            // SAFETY: not zero.
+            at: unsafe { NonNull::new_unchecked(core::ptr::without_provenance_mut(4096)) },
+            len: 0,
+            locked: true,
+            tally: None,
+        }
+    }
+
     fn stack(&self) -> bool {
         let at = self.at.as_ptr() as usize;
         live().iter().any(|r| r.0 == at && r.2)
@@ -101,6 +114,9 @@ impl Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
         let stack = self.stack();
         // SAFETY: the region is this value's alone and nothing reads it again.
         unsafe { zero(self.at.as_ptr(), self.len) };
@@ -131,7 +147,7 @@ fn current() -> Option<Arc<Shared>> {
 /// A growable array of plain values in locked pages. Growing moves it to new pages and
 /// zeroes the old; dropping it zeroes it. `Debug` prints the length, not the values.
 pub struct Locked<T: Copy> {
-    region: Option<Region>,
+    region: Region,
     len: usize,
     cap: usize,
     of: PhantomData<T>,
@@ -154,7 +170,7 @@ impl<T: Copy> Default for Locked<T> {
 impl<T: Copy> Locked<T> {
     pub const fn new() -> Self {
         Locked {
-            region: None,
+            region: Region::none(),
             len: 0,
             cap: 0,
             of: PhantomData,
@@ -187,11 +203,9 @@ impl<T: Copy> Locked<T> {
         v
     }
 
+    #[inline(always)]
     fn ptr(&self) -> *mut T {
-        match &self.region {
-            Some(r) => r.at.as_ptr().cast(),
-            None => NonNull::dangling().as_ptr(),
-        }
+        self.region.at.as_ptr().cast()
     }
 
     /// Room for `more` past the length.
@@ -213,7 +227,7 @@ impl<T: Copy> Locked<T> {
         let cap = region.len / size_of::<T>();
         // SAFETY: `len` initialised elements into a new region with room for `cap >= len`.
         unsafe { core::ptr::copy_nonoverlapping(self.ptr(), region.at.as_ptr().cast(), self.len) };
-        self.region = Some(region);
+        self.region = region;
         self.cap = cap;
     }
 
@@ -250,26 +264,21 @@ impl<T: Copy> Locked<T> {
     /// Zero every byte of the pages and leave the array empty, its room kept.
     pub fn wipe(&mut self) {
         self.len = 0;
-        if let Some(r) = &self.region {
-            // SAFETY: the region is this value's, and with the length at 0 no byte is read
-            // as a `T` before it is written.
-            unsafe { zero(r.at.as_ptr(), r.len) };
-            compiler_fence(Ordering::SeqCst);
-        }
+        // SAFETY: the region is this value's, and with the length at 0 no byte is read as a
+        // `T` before it is written.
+        unsafe { zero(self.region.at.as_ptr(), self.region.len) };
+        compiler_fence(Ordering::SeqCst);
     }
 
     /// Every byte of the pages, past the length too: whole pages, and none without a
     /// region. For a device that is to work on them in place.
     pub fn pages(&mut self) -> (*mut u8, usize) {
-        match &self.region {
-            Some(r) => (r.at.as_ptr(), r.len),
-            None => (NonNull::dangling().as_ptr(), 0),
-        }
+        (self.region.at.as_ptr(), self.region.len)
     }
 
     /// Whether the pages are locked; an empty array has none to lock.
     pub fn is_locked(&self) -> bool {
-        self.region.as_ref().is_none_or(|r| r.locked)
+        self.region.locked
     }
 }
 

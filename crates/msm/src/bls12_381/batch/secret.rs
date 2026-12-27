@@ -253,8 +253,12 @@ pub fn mul_batch_secret_in<P: BatchCurve>(
     s.pts.clear();
     s.ks.clear();
     s.ks.reserve(points.len());
-    out.fill(None);
     for (i, p) in points.iter().enumerate() {
+        if p.is_none() {
+            // Copied: a `None` made here has room for a point, and whatever this stack held
+            // there would go to `out` with it.
+            out[i] = *p;
+        }
         if let Some(p) = p {
             if p[1].is_zero() {
                 // Not a point of either group: no doubling. Exact, and public.
@@ -307,11 +311,16 @@ pub fn scale_secret_in<P: BatchCurve>(
     points: &mut [Affine<P>],
     scalars: &[Fr],
 ) -> SecretWork {
-    let raw: Vec<Pt<P::F>> = points
-        .iter()
-        .map(|p| (!p.is_zero()).then(|| P::raw_xy(p)))
-        .collect();
-    let mut out = vec![None; raw.len()];
+    // Whole points first, and only a tag written over one that is infinity: neither `Vec`
+    // takes along what a key left on this stack (`mul_batch_secret_in`).
+    let mut raw: Vec<Pt<P::F>> = vec![Some([P::F::ZERO; 2]); points.len()];
+    for (r, p) in raw.iter_mut().zip(points.iter()) {
+        match p.is_zero() {
+            true => *r = None,
+            false => *r = Some(P::raw_xy(p)),
+        }
+    }
+    let mut out = raw.clone();
     let work = mul_batch_secret_in::<P>(st, &raw, scalars, &mut out);
     for (p, o) in points.iter_mut().zip(out) {
         *p = P::affine(o);
