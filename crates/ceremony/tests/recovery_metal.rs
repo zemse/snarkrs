@@ -495,7 +495,7 @@ impl Carried {
         let by = |n: usize| n.checked_sub(1);
         if (self
             .after
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, by))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, by))
         .is_ok()
         {
             return;
