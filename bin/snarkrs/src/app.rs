@@ -336,6 +336,9 @@ fn dispatch<I: IntoIterator<Item = OsString>>(args: I, own_process: bool) -> u8 
     // Every command, before any secret is read: an entropy string, a contribution's key, a
     // witness or the random check's scalars.
     no_core_dumps();
+    if own_process {
+        crate::interrupt::ours();
+    }
     // A `+adx,+bmi2` build runs mulx everywhere; say so instead of dying on SIGILL.
     #[cfg(all(
         target_arch = "x86_64",

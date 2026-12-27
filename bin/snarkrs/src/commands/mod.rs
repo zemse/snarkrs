@@ -1,6 +1,7 @@
 //! The commands, one module a family (`powersoftau`, `groth16`, `zkey`, `r1cs`, `wtns`,
 //! `file`, `gnark`) and `trace`, and the arguments and helpers more than one of them takes.
 
+pub(crate) mod entropy;
 pub(crate) mod file;
 pub(crate) mod gnark;
 pub(crate) mod groth16;
@@ -20,8 +21,8 @@ use snarkrs_field::CurveId;
 use snarkrs_formats::FormatError;
 use snarkrs_witness::GenerateOptions;
 
-/// `--name` and `--entropy` as snarkjs reads them: `-n=VALUE`, and a bare `-n` is the
-/// string "true", which is what `options.name` holds in that case.
+/// `--name` as snarkjs reads it: `-n=VALUE`, and a bare `-n` is the string "true", which is
+/// what `options.name` holds in that case.
 #[derive(clap::Args)]
 pub(crate) struct Contributor {
     /// Recorded in the contribution and printed by every later `verify`.
@@ -34,21 +35,6 @@ pub(crate) struct Contributor {
         default_missing_value = "true"
     )]
     name: Option<String>,
-}
-
-#[derive(clap::Args)]
-pub(crate) struct Entropy {
-    /// Mixed with 64 bytes from the OS CSPRNG. Prompted for on stdin when absent, as
-    /// snarkjs does.
-    #[arg(
-        short,
-        long,
-        value_name = "TEXT",
-        require_equals = true,
-        num_args = 0..=1,
-        default_missing_value = "true"
-    )]
-    entropy: Option<String>,
 }
 
 /// cpu or metal, and cuda for `groth16 setup`, `zkey verify r1cs` and `ptau prepare` (on
@@ -164,29 +150,6 @@ impl VerifyStrict {
 /// `contribute` under options that report it on stderr ([`progress::watch`]).
 fn watch_contribution<R>(contribute: impl FnOnce(&ContributeOptions) -> R) -> R {
     progress::watch(|sink| contribute(&ContributeOptions::default().with_progress(sink)))
-}
-
-/// `getRandomRng` in snarkjs' `misc.js`: no `-e`, or an empty one, and the contributor is
-/// asked on stdin until they type something. A closed stdin is an error rather than
-/// snarkjs' silent exit, so a script that forgot `-e` fails instead of hanging.
-fn entropy_or_prompt(given: Option<String>) -> Result<String> {
-    if let Some(e) = given.filter(|e| !e.is_empty()) {
-        return Ok(e);
-    }
-    use std::io::{BufRead, Write};
-    let stdin = std::io::stdin();
-    loop {
-        print!("Enter a random text. (Entropy): ");
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 {
-            anyhow::bail!("no entropy: stdin closed before a line was read. Pass -e=TEXT");
-        }
-        let line = line.trim_end_matches(['\r', '\n']);
-        if !line.is_empty() {
-            return Ok(line.to_string());
-        }
-    }
 }
 
 /// The lines a `snarkrs_ceremony` command hands snarkjs' logger, printed as ours.

@@ -14,9 +14,10 @@ use snarkrs_ceremony::{
 use snarkrs_formats::probe;
 use snarkrs_lib::on_curve;
 
+use super::entropy::{Entropy, Phase};
 use super::{
-    curve_or_bn254, entropy_or_prompt, watch_contribution, CeremonyBackend, CliLog,
-    ContributeBackend, Contributor, Entropy, VerifyStrict,
+    curve_or_bn254, watch_contribution, CeremonyBackend, CliLog, ContributeBackend, Contributor,
+    VerifyStrict,
 };
 
 #[derive(Subcommand)]
@@ -433,10 +434,12 @@ fn ptau_contribute<C: CliCeremony>(
 ) -> Result<()> {
     let power = || auto::ptau_power::<C>(ptau);
     let key = auto::step::<C, _>(backend.backend, Step::PtauContribute, power, C::key_scale)?;
-    let entropy = entropy_or_prompt(entropy.entropy)?;
-    let source = KeySource::Entropy(&entropy);
+    let state = phase1::contribution_state::<C>(ptau)
+        .with_context(|| format!("contributing to {}", ptau.display()))?;
+    let (text, own) = entropy.ready::<C>(Phase::Ptau, &state, key.as_ref())?;
+    let source = KeySource::Entropy(text.as_str());
     let report = watch_contribution(|options| {
-        phase1::contribute_with::<C>(ptau, out, name, source, key.as_ref(), options)
+        phase1::contribute_with::<C>(ptau, out, name, source, key.as_ref(), &own.on(options))
     })
     .with_context(|| format!("contributing to {}", ptau.display()))?;
     print_phase1(&report, out);
@@ -502,16 +505,30 @@ fn challenge_contribute<C: CliCeremony>(
 ) -> Result<challenge::ChallengeResponse> {
     let power = || auto::challenge_power::<C>(Path::new(challenge));
     let key = auto::step::<C, _>(backend.backend, Step::PtauContribute, power, C::key_scale)?;
-    let entropy = entropy_or_prompt(entropy.entropy)?;
-    let source = KeySource::Entropy(&entropy);
+    let path = Path::new(challenge);
+    // The file names its state by the hash of all of it, which `contribute` takes a pass for
+    // anyway: done here too only for `--expect`.
+    let hash = (|| {
+        let info = challenge::challenge_info::<C>(path)?;
+        log::raw(&log::format_hash(
+            &info.claimed_previous_response,
+            "building on the contribution whose Response Hash is:",
+        ));
+        match entropy.expects() {
+            true => progress::watch(|sink| challenge::challenge_hash(path, &sink)),
+            false => Ok([0; 64]),
+        }
+    })()
+    .with_context(|| format!("contributing to {challenge}"))?;
+    let (text, own) = entropy.ready_at::<C>(&hash, key.as_ref())?;
+    let source = KeySource::Entropy(text.as_str());
     watch_contribution(|options| {
-        let challenge = Path::new(challenge);
         challenge::challenge_contribute_with::<C>(
-            challenge,
+            path,
             response,
             source,
             key.as_ref(),
-            options,
+            &own.on(options),
         )
     })
     .with_context(|| format!("contributing to {challenge}"))

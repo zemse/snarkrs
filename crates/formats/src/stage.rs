@@ -35,6 +35,7 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 /// Plain `fsync(2)`. Rust's `File::sync_all` is `F_FULLFSYNC` on Apple targets.
 #[cfg(target_vendor = "apple")]
@@ -84,6 +85,24 @@ pub fn staged_all_default_mode<T, E: From<std::io::Error>>(
 }
 
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+/// The stages on disk, which [`abandon`] removes.
+static LIVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn live() -> MutexGuard<'static, Vec<PathBuf>> {
+    LIVE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Remove every stage of this process and publish none from here on: for one that is about to
+/// end without unwinding, on a signal or a panic that aborts. An operation still running
+/// waits for ever where it would publish or make a stage, so the caller ends the process.
+pub fn abandon() {
+    let mut live = live();
+    for path in live.drain(..) {
+        let _ = std::fs::remove_file(path);
+    }
+    std::mem::forget(live);
+}
 
 /// One destination of [`staged_all`], from reservation to rename.
 struct Pending {
@@ -165,9 +184,13 @@ fn staged_all_with_counter<T, E: From<std::io::Error>>(
             std::fs::set_permissions(path, permissions.clone())?;
         }
     }
-    for (p, path) in pending.iter_mut().zip(&paths) {
-        std::fs::rename(path, &p.destination)?;
-        p.stage.path = None;
+    {
+        let mut live = live();
+        for (p, path) in pending.iter_mut().zip(&paths) {
+            std::fs::rename(path, &p.destination)?;
+            p.stage.path = None;
+            live.retain(|l| l != path);
+        }
     }
     #[cfg(unix)]
     for (i, p) in pending.iter().enumerate() {
@@ -263,9 +286,11 @@ impl Stage {
             }
             #[cfg(not(unix))]
             let _ = private;
+            let mut live = live();
             match options.open(&path) {
                 Ok(file) => {
                     drop(file);
+                    live.push(path.clone());
                     return Ok(Self { path: Some(path) });
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -282,7 +307,9 @@ impl Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         if let Some(path) = &self.path {
+            let mut live = live();
             let _ = std::fs::remove_file(path);
+            live.retain(|l| l != path);
         }
     }
 }

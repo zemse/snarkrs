@@ -9,15 +9,16 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, Subcommand};
 use snarkrs_ceremony::{
     bellman, contribute as zkey_mpc, contribute::Phase2Record, phase1, setup, solidity, vkey,
-    CeremonyError, ContributionKind, KeySource,
+    CeremonyError, ContributeOptions, ContributionKind, KeySource,
 };
 use snarkrs_field::CurveId;
 use snarkrs_formats::{calldata, export_json, probe, Blinding};
 use snarkrs_lib::on_curve;
 
+use super::entropy::{Entropy, Phase};
 use super::{
-    curve_or_bn254, entropy_or_prompt, watch_contribution, CeremonyBackend, ContributeBackend,
-    Contributor, Entropy, VerifyStrict,
+    curve_or_bn254, watch_contribution, CeremonyBackend, ContributeBackend, Contributor,
+    VerifyStrict,
 };
 use crate::app::Cli;
 
@@ -614,10 +615,12 @@ fn zkey_contribute<C: CliCeremony>(
 ) -> Result<()> {
     let power = || auto::zkey_power::<C>(zkey);
     let key = auto::step::<C, _>(backend.backend, Step::ZkeyContribute, power, C::key_scale)?;
-    let entropy = entropy_or_prompt(entropy.entropy)?;
-    let source = KeySource::Entropy(&entropy);
+    let state = zkey_mpc::contribution_state::<C>(zkey)
+        .with_context(|| format!("contributing to {}", zkey.display()))?;
+    let (text, own) = entropy.ready::<C>(Phase::Zkey, &state, key.as_ref())?;
+    let source = KeySource::Entropy(text.as_str());
     let report = watch_contribution(|options| {
-        zkey_mpc::contribute_with::<C>(zkey, out, name, source, key.as_ref(), options)
+        zkey_mpc::contribute_with::<C>(zkey, out, name, source, key.as_ref(), &own.on(options))
     })
     .with_context(|| format!("contributing to {}", zkey.display()))?;
     print_zkey_contribution(report.index, &report.hash, out);
@@ -710,8 +713,12 @@ fn bellman_contribute<C: CliCeremony>(
 ) -> Result<snarkrs_ceremony::transcript::Digest> {
     let power = || auto::bellman_power::<C>(input);
     let key = auto::step::<C, _>(backend.backend, Step::ZkeyContribute, power, C::key_scale)?;
-    let entropy = entropy_or_prompt(entropy.entropy)?;
-    bellman::bellman_contribute::<C>(input, output, KeySource::Entropy(&entropy), key.as_ref())
+    let state = bellman::contribution_state::<C>(input)
+        .with_context(|| format!("contributing to {}", input.display()))?;
+    let (text, own) = entropy.ready::<C>(Phase::Zkey, &state, key.as_ref())?;
+    let source = KeySource::Entropy(text.as_str());
+    let options = own.on(&ContributeOptions::default());
+    bellman::bellman_contribute_with::<C>(input, output, source, key.as_ref(), &options)
         .with_context(|| format!("contributing to {}", input.display()))
 }
 

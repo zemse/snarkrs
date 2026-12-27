@@ -182,7 +182,8 @@ fn a_terminal_has_one_line_and_it_goes() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Every command that reports, done well within the quiet time: not a word of it.
+/// Every command that reports, done well within the quiet time: not a word of it, and of a
+/// contribution only what it builds on and that its `-e` can be seen.
 #[test]
 fn short_commands_are_silent() {
     let dir = scratch("short");
@@ -198,7 +199,13 @@ fn short_commands_are_silent() {
         let args: Vec<_> = line.split(' ').collect();
         let o = snarkrs(&dir, &args, &[]);
         expect(&o, 0);
-        assert_eq!(err(&o), "", "{line}");
+        let mut said = err(&o);
+        if line.ends_with("-e=x") {
+            assert!(said.starts_with("building on"), "{line}: {said}");
+            assert!(!said.contains("progress"), "{line}: {said}");
+            said.clear();
+        }
+        assert_eq!(said, "", "{line}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

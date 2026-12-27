@@ -75,7 +75,10 @@
 //! recomputed (36 by default, up to snarkjs' 63), `groth16 verify --strict` refuses a field
 //! string with leading zeros in public.json or proof.json, which snarkjs reads and we warn
 //! on, `groth16 setup --strict` refuses a circuit with custom gates, which snarkjs sets up
-//! and we warn on, and
+//! and we warn on,
+//! the four contributions from your own entropy take `--expect HASH`, which refuses a file at
+//! any state but the one of that hash, and `--allow-swap`, without which they do not start
+//! where the key's memory cannot be locked and there is swap (`commands/entropy.rs`), and
 //! `zkey export verificationkey` and `solidityverifier` take `--allow-unblinded`: without
 //! it they refuse a key with no phase-2 contribution, as snarkjs does from 0.8 and 0.7.6 does
 //! not. They warn on a key whose phase 2 records no contribution or beacons alone, and

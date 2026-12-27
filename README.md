@@ -138,7 +138,7 @@ format snarkjs writes, so `snarkjs groth16 verify` accepts it too.
 
 ```sh
 snarkrs powersoftau new bn128 12 pot_0000.ptau                # or bls12381
-snarkrs powersoftau contribute pot_0000.ptau pot_0001.ptau -n=me -e=random-text
+snarkrs powersoftau contribute pot_0000.ptau pot_0001.ptau -n=me        # asks for a random text
 snarkrs powersoftau beacon pot_0001.ptau pot_beacon.ptau <hex> 10
 snarkrs powersoftau prepare phase2 pot_beacon.ptau pot_final.ptau
 snarkrs powersoftau verify pot_final.ptau
@@ -148,11 +148,16 @@ snarkrs powersoftau verify pot_final.ptau
 
 ```sh
 snarkrs groth16 setup circuit.r1cs pot_final.ptau circuit_0000.zkey
-snarkrs zkey contribute circuit_0000.zkey circuit_0001.zkey -n=me -e=random-text
+snarkrs zkey contribute circuit_0000.zkey circuit_0001.zkey -n=me
 snarkrs zkey beacon circuit_0001.zkey circuit_final.zkey <hex> 10
 snarkrs zkey verify circuit.r1cs pot_final.ptau circuit_final.zkey
 snarkrs zkey export verificationkey circuit_final.zkey verification_key.json
 ```
+
+A contribution prints the hash it builds on before it asks for anything; `--expect HASH` refuses
+a file at any other. Its key is in memory locked in RAM and zeroed after use, or it does not start:
+raise `ulimit -l`, turn swap off, or pass `--allow-swap`. A text given with `-e=TEXT` is in the
+process list and the shell's history, so scripts alone should use it.
 
 The ceremony commands take `--backend metal` on Apple GPUs.
 They print their progress on stderr; `SNARKRS_NO_PROGRESS=1` turns it off.

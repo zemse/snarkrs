@@ -17,6 +17,7 @@ pub mod curve;
 pub mod fallback;
 #[cfg(feature = "cuda")]
 pub mod fftbench;
+mod interrupt;
 pub mod json;
 pub mod log;
 pub mod profile;

@@ -10,9 +10,10 @@ use anyhow::Result;
 use ark_ff::{One, UniformRand};
 use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
 use rayon::prelude::*;
+use snarkrs_ceremony::contribute::{MpcParams, ZkeyContribution};
 use snarkrs_ceremony::ptau::{self, PREPARED_LAYOUT};
 use snarkrs_ceremony::write::{self, BinFileWriter};
-use snarkrs_ceremony::{contribute::MpcParams, r1cs, zkey, CeremonyCurve};
+use snarkrs_ceremony::{r1cs, zkey, CeremonyCurve, ContributionKind};
 use snarkrs_field::{AffineRepr, CurveGroup};
 use snarkrs_formats::zkey::Header;
 
@@ -76,7 +77,8 @@ pub fn scalars<F: UniformRand + Send>(n: usize) -> Vec<F> {
         .collect()
 }
 
-/// A prepared ptau of `2^power` with no contribution, out of `points`.
+/// A prepared ptau of `2^power` with no contribution, out of `points`, but that its raw
+/// sections start as a new one's do, with generators: what a contribution checks.
 pub fn write_ptau<C: CeremonyCurve>(path: &Path, power: u32, points: &Points<C>) -> Result<()> {
     let sections = PREPARED_LAYOUT.len() as u32;
     let mut w = BinFileWriter::create(path, ptau::PTAU_MAGIC, ptau::PTAU_MAX_VERSION, sections)?;
@@ -91,12 +93,17 @@ pub fn write_ptau<C: CeremonyCurve>(path: &Path, power: u32, points: &Points<C>)
             ptau::S_CONTRIBUTIONS => w.write_u32(0)?,
             _ => {
                 let n = ptau::expected_section_elements(id, power).unwrap_or(0) as usize;
+                let raw = (ptau::S_TAU_G1..=ptau::S_BETA_G2).contains(&id);
+                let new = if raw { n.min(2) } else { 0 };
+                let n = n - new;
                 if matches!(
                     id,
                     ptau::S_TAU_G2 | ptau::S_BETA_G2 | ptau::S_LAGRANGE_TAU_G2
                 ) {
+                    w.write_g2_slice::<C>(&[C::G2Affine::generator(); 2][..new])?;
                     repeat(&points.g2, n, |p| w.write_g2_slice::<C>(p))?;
                 } else {
+                    w.write_g1_slice::<C>(&[C::G1Affine::generator(); 2][..new])?;
                     repeat(&points.g1, n, |p| w.write_g1_slice::<C>(p))?;
                 }
             }
@@ -204,6 +211,8 @@ pub fn write_r1cs<C: CeremonyCurve>(path: &Path, power: u32) -> Result<()> {
 pub fn write_zkey<C: CeremonyCurve>(path: &Path, power: u32, points: &Points<C>) -> Result<()> {
     let (m, n) = (constraints(power), wires(power));
     let (g1, g2) = (&points.g1, &points.g2);
+    // Of a delta its one record holds, as a contribution checks.
+    let delta = C::ScalarField::from(u64::from(power) + 2);
     let header = Header::<C> {
         n_vars: n as u32,
         n_public: PUBLIC,
@@ -212,8 +221,8 @@ pub fn write_zkey<C: CeremonyCurve>(path: &Path, power: u32, points: &Points<C>)
         beta_g1: g1[1],
         beta_g2: g2[1],
         gamma_g2: C::G2Affine::generator(),
-        delta_g1: g1[2],
-        delta_g2: g2[2],
+        delta_g1: (C::G1Affine::generator() * delta).into_affine(),
+        delta_g2: (C::G2Affine::generator() * delta).into_affine(),
     };
     let mut w = zkey::create::<C>(path, &header)?;
     let of_b = |w: usize| in_b(w).then_some(w);
@@ -263,9 +272,18 @@ pub fn write_zkey<C: CeremonyCurve>(path: &Path, power: u32, points: &Points<C>)
             zkey::S_C => w.write_g1_slice::<C>(&g1[..n - PUBLIC as usize - 1])?,
             zkey::S_H => w.write_g1_slice::<C>(&g1[..1 << power])?,
             _ => {
+                let record = ZkeyContribution::<C> {
+                    delta_after: header.delta_g1,
+                    g1_s: g1[0],
+                    g1_sx: g1[1],
+                    g2_spx: g2[0],
+                    transcript: [0; 64],
+                    kind: ContributionKind::Contribute,
+                    params: Default::default(),
+                };
                 let mpc = MpcParams::<C> {
                     cs_hash: [0; 64],
-                    contributions: Vec::new(),
+                    contributions: vec![record],
                 };
                 mpc.write(&mut w)?;
             }
