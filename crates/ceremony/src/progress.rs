@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use snarkrs_msm::accel::ifft_ladders;
 
-use crate::{CeremonyCurve, ContributionKind, Group, KeySource};
+use crate::memory::{MemoryReport, SecretMemory};
+use crate::transcript::Digest;
+use crate::{CeremonyCurve, CeremonyError, ContributionKind, Group, KeySource};
 
 /// What a command reports to. Phases follow one another and [`Progress::advance`] may come
 /// from any thread, several at once, so an implementation wants an atomic behind it.
@@ -26,6 +28,12 @@ pub trait Progress: Send + Sync {
     /// through a scratch file. On stderr by default.
     fn note(&self, msg: &str) {
         eprintln!("{msg}");
+    }
+
+    /// Whether the memory of a contribution's secrets is locked, told before any is drawn and
+    /// again once they are gone.
+    fn memory(&self, report: &MemoryReport) {
+        let _ = report;
     }
 }
 
@@ -61,6 +69,12 @@ impl ProgressSink {
         match &self.0 {
             Some(p) => p.note(msg),
             None => eprintln!("{msg}"),
+        }
+    }
+
+    pub(crate) fn memory(&self, report: &MemoryReport) {
+        if let Some(p) = &self.0 {
+            p.memory(report);
         }
     }
 
@@ -109,6 +123,12 @@ impl Eq for ProgressSink {}
 pub struct ContributeOptions {
     /// Told how far the contribution is. None by default.
     pub progress: ProgressSink,
+    /// What to do when the memory of the secrets cannot be locked: go on, by default.
+    pub memory: SecretMemory,
+    /// The hash of the state the contribution must build on, as the `contribution_state` of
+    /// its command returns it. Another one is refused before a secret is drawn. Any by
+    /// default.
+    pub expect: Option<Digest>,
 }
 
 impl ContributeOptions {
@@ -116,6 +136,29 @@ impl ContributeOptions {
     pub fn with_progress(mut self, progress: ProgressSink) -> Self {
         self.progress = progress;
         self
+    }
+
+    /// Under `memory` when a secret's memory cannot be locked.
+    pub fn with_memory(mut self, memory: SecretMemory) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    /// On the state `hash` names and no other.
+    pub fn expecting(mut self, hash: Digest) -> Self {
+        self.expect = Some(hash);
+        self
+    }
+
+    /// Refuse `found` unless it is the state asked for, if one was.
+    pub(crate) fn check_state(&self, found: &Digest) -> Result<(), CeremonyError> {
+        match &self.expect {
+            Some(want) if want != found => Err(CeremonyError::OtherState {
+                expected: Box::new(*want),
+                found: Box::new(*found),
+            }),
+            _ => Ok(()),
+        }
     }
 }
 

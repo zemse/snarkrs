@@ -30,6 +30,7 @@ use snarkrs_msm::xyzz::{to_projective, RawCurve, Xyzz};
 use snarkrs_msm::KeyScale;
 use web_time::Instant;
 
+use crate::memory::Custody;
 use crate::phase1::{check_beacon, BEACON_ITERATIONS_MAX, BEACON_VERIFY_EXP_MAX};
 use crate::progress::{ContributeOptions, ProgressSink};
 use crate::ptau::Ptau;
@@ -38,14 +39,12 @@ use crate::setup::{
 };
 use crate::snarkjs_log::LogSink;
 use crate::spill::{self, RamPolicy, Spill};
-use crate::transcript::{
-    self, create_delta_key, hash_to_g2, same_ratio, CeremonyRng, Digest, Transcript,
-};
+use crate::transcript::{self, hash_to_g2, same_ratio, CeremonyRng, Digest, Transcript};
 use crate::write::{g1_lem_into, g2_lem_into, BinFileWriter};
 use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_IC, S_MPC_PARAMS};
 use crate::{
-    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, Input, KeySource,
-    Output, Provenance, G1, G2,
+    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, ContributionState, Group,
+    Input, KeySource, Output, Provenance, G1, G2,
 };
 
 use snarkrs_formats::binfile::{self, BinFile, Cursor};
@@ -218,6 +217,16 @@ impl<C: CeremonyCurve> MpcParams<C> {
         })
     }
 
+    /// What a contribution to it builds on.
+    pub(crate) fn state(&self) -> ContributionState {
+        let last = self.contributions.last();
+        ContributionState {
+            contributions: self.contributions.len(),
+            last_name: last.and_then(|c| c.params.name.clone()),
+            hash: last.map_or(self.cs_hash, contribution_hash),
+        }
+    }
+
     /// Write section 10 into an already-started section.
     pub fn write(&self, w: &mut BinFileWriter) -> Result<(), CeremonyError> {
         w.write_bytes(&self.cs_hash)?;
@@ -345,13 +354,7 @@ pub fn contribute_io<'o, C: CeremonyCurve>(
 ) -> Result<ContributionReport<C>, CeremonyError> {
     options.progress.open_source(&source);
     let provenance = source.open(name)?;
-    apply::<C>(
-        &zkey_in.into(),
-        zkey_out.into(),
-        provenance,
-        key,
-        &options.progress,
-    )
+    apply::<C>(&zkey_in.into(), zkey_out.into(), provenance, key, options)
 }
 
 /// The body both commands share. They differ only in where the key came from and what goes
@@ -360,55 +363,88 @@ pub fn contribute_io<'o, C: CeremonyCurve>(
 fn apply<C: CeremonyCurve>(
     zkey_in: &Input,
     zkey_out: Output<'_>,
-    provenance: Provenance,
+    provenance: Provenance<'_>,
     key: &dyn KeyScale<C>,
-    progress: &ProgressSink,
+    options: &ContributeOptions,
 ) -> Result<ContributionReport<C>, CeremonyError> {
-    zkey_out.write(|draft| apply_inner::<C>(zkey_in, draft, provenance, key, progress))
+    zkey_out.write(|draft| apply_inner::<C>(zkey_in, draft, provenance, key, options))
+}
+
+/// Refuse a key whose deltas are not the ones its chain leaves: `delta_1` the last record's
+/// `deltaAfter`, or the generator where there is none, which is where a verifier starts, and
+/// `delta_2` the same multiple of G2's. A contribution on another one never verifies.
+pub(crate) fn check_delta<C: CeremonyCurve>(
+    delta_g1: &C::G1Affine,
+    delta_g2: &C::G2Affine,
+    mpc: &MpcParams<C>,
+) -> Result<(), CeremonyError> {
+    let (g1, g2) = (C::G1Affine::generator(), C::G2Affine::generator());
+    let what = match mpc.contributions.last() {
+        Some(last) if last.delta_after != *delta_g1 => {
+            "delta_1 is not the point the last contribution's record holds"
+        }
+        None if g1 != *delta_g1 => "delta_1 is not the generator, and no contribution says why",
+        // False for the point at infinity too.
+        _ if !same_ratio::<C>(&g1, delta_g1, &g2, delta_g2) => {
+            "delta_1 and delta_2 are not the same multiple of the generators"
+        }
+        _ => return Ok(()),
+    };
+    Err(CeremonyError::malformed(2, what))
+}
+
+/// What a contribution to the key at `zkey` builds on. The hash is the last contribution's
+/// as `zkey verify` prints it, or the circuit's where there is none.
+pub fn contribution_state<C: CeremonyCurve>(
+    zkey: impl Into<Input>,
+) -> Result<ContributionState, CeremonyError> {
+    let file = zkey.into().binfile(ZKEY_MAGIC, ZKEY_MAX_VERSION)?;
+    check_protocol(&file)?;
+    Ok(MpcParams::<C>::read(file.unique_section(S_MPC_PARAMS)?)?.state())
 }
 
 fn apply_inner<C: CeremonyCurve>(
     zkey_in: &Input,
     zkey_out: Draft,
-    provenance: Provenance,
+    provenance: Provenance<'_>,
     key: &dyn KeyScale<C>,
-    progress: &ProgressSink,
+    options: &ContributeOptions,
 ) -> Result<(ContributionReport<C>, Draft), CeremonyError> {
+    let progress = &options.progress;
     let secret = provenance.is_secret();
-    let Provenance {
-        kind,
-        params,
-        mut rng,
-    } = provenance;
+    let Provenance { kind, params, seed } = provenance;
     let zkey = crate::zkey::ZkeyFile::<C>::open_io(zkey_in)?;
-    let (file, mut header, mut mpc) = (zkey.file(), zkey.header.clone(), zkey.mpc()?);
+    let mut mpc = zkey.mpc()?;
+    options.check_state(&mpc.state().hash)?;
+    if secret {
+        check_delta::<C>(&zkey.header.delta_g1, &zkey.header.delta_g2, &mpc)?;
+    }
 
-    let (delta, digest) = create_delta_key::<C>(&mut rng, accumulated_transcript(&mpc));
-
+    let custody = Custody::of::<C>(secret, &seed, options, key)?;
+    // `Header::read` has checked both points against the curve and the subgroup.
+    let mut header = zkey.header.clone();
+    let prior = accumulated_transcript(&mpc);
+    let (delta, inv_delta) =
+        crate::secret::draw_delta::<C>(&custody, seed, prior, &header.delta_g1, &header.delta_g2)?;
     // The header points are multiplied by the key, and only sections 8 and 9 by its
     // inverse. Scaling the header by `invDelta` instead produces a file that still parses
     // and fails every ratio check in `zkey verify`.
-    // `Header::read` has checked both points against the curve and the subgroup.
-    header.delta_g1 = C::secret_mul_g1(&header.delta_g1, delta.prv_key.expose());
-    header.delta_g2 = C::secret_mul_g2(&header.delta_g2, delta.prv_key.expose());
-
+    (header.delta_g1, header.delta_g2) = (delta.delta_g1, delta.delta_g2);
     let contribution = ZkeyContribution::<C> {
         delta_after: header.delta_g1,
         g1_s: delta.g1_s,
         g1_sx: delta.g1_sx,
         g2_spx: delta.g2_spx,
-        transcript: digest,
+        transcript: delta.transcript,
         kind,
         params,
     };
     mpc.contributions.push(contribution.clone());
 
-    // As secret as delta itself: sections 8 and 9 are scaled by it, and zeroed on drop.
-    let inv_delta = crate::secret::invert::<C>(delta.prv_key.expose())?;
-
     // Unlike a fresh zkey, whose sections go out `1, 2, 4, 3, 9, 8, 5, 6, 7, 10`, a
     // contribution writes them in id order: `writeHeader` then five `copySection` calls
     // then two `applyKeyToSection` calls then `writeMPCParams`.
+    let file = zkey.file();
     let mut w = crate::zkey::create_on::<C>(zkey_out, &header)?;
     // The old file and a record more.
     w.reserve(file.total_len() as u64 + (1 << 12))?;
@@ -419,16 +455,12 @@ fn apply_inner<C: CeremonyCurve>(
     let g1 = |id| Ok::<_, CeremonyError>((file.unique_section(id)?.len() / C::SG1) as u64);
     progress.phase("scaling sections 8 and 9", Some(g1(S_C)? + g1(S_H)?));
     for id in [S_C, S_H] {
-        apply_key_to_section::<C>(
-            &mut w,
-            file.unique_section(id)?,
-            id,
-            *inv_delta,
-            secret,
-            key,
-            progress,
-        )?;
+        let body = file.unique_section(id)?;
+        apply_key_to_section::<C>(&mut w, body, id, &inv_delta, &custody, key, progress)?;
     }
+    drop(inv_delta);
+    custody.close()?;
+
     w.start_section(S_MPC_PARAMS)?;
     mpc.write(&mut w)?;
     w.end_section()?;
@@ -527,8 +559,8 @@ fn apply_key_to_section<C: CeremonyCurve>(
     w: &mut BinFileWriter,
     body: &[u8],
     id: u32,
-    k: C::ScalarField,
-    secret: bool,
+    k: &transcript::Secret<C::ScalarField>,
+    custody: &Custody,
     key: &dyn KeyScale<C>,
     progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
@@ -544,20 +576,12 @@ fn apply_key_to_section<C: CeremonyCurve>(
         let mut points = binfile::decode_records(chunk, sg1, C::G1Affine::identity(), |_, b| {
             binfile::g1::<C>(b)
         })?;
-        if secret {
+        if custody.is_secret() {
             let at = (chunk.as_ptr() as usize - body.as_ptr() as usize) / sg1;
-            let one = C::ScalarField::ONE;
-            crate::secret::apply_key::<C, crate::G1>(
-                key,
-                &mut points,
-                k,
-                one,
-                id,
-                "contribute",
-                at,
-            )?;
+            let what = "contribute";
+            crate::secret::apply_key::<C, G1>(custody, key, &mut points, k, id, what, at)?;
         } else {
-            <G1 as Group<C>>::apply_key(key, &mut points, k, C::ScalarField::ONE)?;
+            <G1 as Group<C>>::apply_key(key, &mut points, *k.expose(), C::ScalarField::ONE)?;
         }
         progress.advance(points.len() as u64);
         Ok(points)
@@ -1398,7 +1422,7 @@ fn reduce<C: CeremonyCurve, G: Group<C>>(
     if Some(body.len()) != r.len().checked_mul(G::SG) {
         return Err(Failure::Size);
     }
-    let mut rng = CeremonyRng::from_seed_words(sweep_seed);
+    let mut rng = CeremonyRng::public(&sweep_seed);
     let mut out = Reduced {
         sum: Projective::zero(),
         sweeps: vec![Projective::zero(); G::SWEEPS],

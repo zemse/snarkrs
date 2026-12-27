@@ -51,15 +51,18 @@ use snarkrs_formats::io::{self, Draft};
 use snarkrs_formats::zkey::Header;
 use snarkrs_msm::KeyScale;
 
-use crate::contribute::{accumulated_transcript, contribution_hash, MpcParams, ZkeyContribution};
+use crate::contribute::{
+    accumulated_transcript, check_delta, contribution_hash, MpcParams, ZkeyContribution,
+};
+use crate::memory::Custody;
+use crate::progress::ContributeOptions;
 use crate::transcript::{
-    create_delta_key, g1_from_uncompressed, g1_uncompressed_into, g2_from_uncompressed,
-    g2_uncompressed_into, CeremonyRng, Digest,
+    g1_from_uncompressed, g1_uncompressed_into, g2_from_uncompressed, g2_uncompressed_into, Digest,
 };
 use crate::zkey::{S_A, S_B1, S_B2, S_C, S_COEFFS, S_H, S_HEADER, S_IC, S_MPC_PARAMS};
 use crate::{
-    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, Input, KeySource,
-    Output, G1,
+    CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, ContributionState, Group,
+    Input, KeySource, Output, Seed, G1,
 };
 
 /// Points per read or write while streaming a query. A buffering choice only: nothing
@@ -332,7 +335,7 @@ pub fn bellman_contribute<C: CeremonyCurve>(
     source: KeySource<'_>,
     scale: &dyn KeyScale<C>,
 ) -> Result<Digest, CeremonyError> {
-    bellman_contribute_io::<C>(input, output, source, scale)
+    bellman_contribute_with::<C>(input, output, source, scale, &Default::default())
 }
 
 /// [`bellman_contribute`] of files at a path or in memory.
@@ -342,73 +345,122 @@ pub fn bellman_contribute_io<'o, C: CeremonyCurve>(
     source: KeySource<'_>,
     scale: &dyn KeyScale<C>,
 ) -> Result<Digest, CeremonyError> {
-    let rng = source.secret_rng("zkey bellman contribute")?;
+    bellman_contribute_with::<C>(input, output, source, scale, &Default::default())
+}
+
+/// [`bellman_contribute_io`] under `options`, whose progress is told of the memory alone.
+pub fn bellman_contribute_with<'o, C: CeremonyCurve>(
+    input: impl Into<Input>,
+    output: impl Into<Output<'o>>,
+    source: KeySource<'_>,
+    scale: &dyn KeyScale<C>,
+    options: &ContributeOptions,
+) -> Result<Digest, CeremonyError> {
+    let seed = source.secret_seed("zkey bellman contribute")?;
     let input = input.into();
-    (output.into()).write_buffered(|w| bellman_contribute_inner::<C>(&input, w, rng, scale))
+    (output.into())
+        .write_buffered(|w| bellman_contribute_inner::<C>(&input, w, seed, scale, options))
+}
+
+/// What a contribution to the parameters at `input` builds on, as
+/// [`crate::contribute::contribution_state`] for a zkey. The format keeps no names. It reads
+/// the whole file, whose chain is at its end.
+pub fn contribution_state<C: CeremonyCurve>(
+    input: impl Into<Input>,
+) -> Result<ContributionState, CeremonyError> {
+    Ok(Params::<C>::read(&input.into())?.mpc.state())
+}
+
+/// A `.mpcparams` file in memory.
+struct Params<C: CeremonyCurve> {
+    /// The key's six points as they are in the file.
+    head: Vec<u8>,
+    delta1: C::G1Affine,
+    delta2: C::G2Affine,
+    /// The six queries: points and bytes.
+    arrays: Vec<(usize, Vec<u8>)>,
+    mpc: MpcParams<C>,
+}
+
+impl<C: CeremonyCurve> Params<C> {
+    /// The chain sits after every query and the key's transcript absorbs it, so the whole
+    /// file is read before the key is drawn. `zkey contribute` streams instead, but it
+    /// reads the chain from section 10 first; this file offers no such order.
+    fn read(input: &Input) -> Result<Self, CeremonyError> {
+        let (sg1, sg2) = (C::SG1, C::SG2);
+        let mut r = Reader::open(input)?;
+        // What the file has left bounds each count before anything is allocated for it.
+        let mut left = r.total;
+        let head = r.bytes(vk_bytes::<C>())?;
+        left -= vk_bytes::<C>() as u64;
+        let delta1 = g1_from_uncompressed::<C>(&head[2 * sg1 + 2 * sg2..3 * sg1 + 2 * sg2])?;
+        let delta2 = g2_from_uncompressed::<C>(&head[3 * sg1 + 2 * sg2..])?;
+        let mut arrays = Vec::with_capacity(6);
+        for sg in [sg1, sg1, sg1, sg1, sg1, sg2] {
+            let n = r.u32()? as usize;
+            left = left.saturating_sub(4);
+            let len = n as u64 * sg as u64;
+            if len > left {
+                return Err(CeremonyError::malformed(
+                    0,
+                    format!(
+                        "a count of {n} points is {len} bytes, past the {left} left in the file"
+                    ),
+                ));
+            }
+            left -= len;
+            arrays.push((n, r.points(n, sg)?));
+        }
+        let (cs_hash, contributions) = r.contributions::<C>()?;
+        Ok(Params {
+            head,
+            delta1,
+            delta2,
+            arrays,
+            mpc: MpcParams {
+                cs_hash,
+                contributions,
+            },
+        })
+    }
 }
 
 fn bellman_contribute_inner<C: CeremonyCurve>(
     input: &Input,
-    mut w: &mut BufWriter<Draft>,
-    mut rng: CeremonyRng,
+    w: &mut BufWriter<Draft>,
+    seed: Seed<'_>,
     scale: &dyn KeyScale<C>,
+    options: &ContributeOptions,
 ) -> Result<Digest, CeremonyError> {
-    let (sg1, sg2) = (C::SG1, C::SG2);
-    let mut r = Reader::open(input)?;
-    // What the file has left bounds each count before anything is allocated for it.
-    let mut left = r.total;
     // The file and a record more.
-    w.get_mut().reserve(left + (1 << 12))?;
+    w.get_mut()
+        .reserve(input.reader()?.total_len()? + (1 << 12))?;
+    let mut params = Params::<C>::read(input)?;
+    options.check_state(&params.mpc.state().hash)?;
+    crate::secret::check::<C, crate::G1>(&[params.delta1], 0, "delta", 0)?;
+    crate::secret::check::<C, crate::G2>(&[params.delta2], 0, "delta", 0)?;
+    check_delta::<C>(&params.delta1, &params.delta2, &params.mpc)?;
 
-    // The chain sits after every query and the key's transcript absorbs it, so the whole
-    // file is read before the key is drawn. `zkey contribute` streams instead, but it
-    // reads the chain from section 10 first; this file offers no such order.
-    let head = r.bytes(vk_bytes::<C>())?;
-    left -= vk_bytes::<C>() as u64;
-    let alpha_beta_gamma = &head[..2 * sg1 + 2 * sg2];
-    let delta1 = g1_from_uncompressed::<C>(&head[2 * sg1 + 2 * sg2..3 * sg1 + 2 * sg2])?;
-    let delta2 = g2_from_uncompressed::<C>(&head[3 * sg1 + 2 * sg2..])?;
-    let mut arrays = Vec::with_capacity(6);
-    for sg in [sg1, sg1, sg1, sg1, sg1, sg2] {
-        let n = r.u32()? as usize;
-        left = left.saturating_sub(4);
-        let len = n as u64 * sg as u64;
-        if len > left {
-            return Err(CeremonyError::malformed(
-                0,
-                format!("a count of {n} points is {len} bytes, past the {left} left in the file"),
-            ));
-        }
-        left -= len;
-        arrays.push((n, r.points(n, sg)?));
-    }
-    let (cs_hash, prior) = r.contributions::<C>()?;
-    let mut mpc = MpcParams::<C> {
-        cs_hash,
-        contributions: prior,
-    };
-
-    crate::secret::check::<C, crate::G1>(&[delta1], 0, "delta", 0)?;
-    crate::secret::check::<C, crate::G2>(&[delta2], 0, "delta", 0)?;
-    let (delta, digest) = create_delta_key::<C>(&mut rng, accumulated_transcript(&mpc));
-    let delta1 = C::secret_mul_g1(&delta1, delta.prv_key.expose());
-    let delta2 = C::secret_mul_g2(&delta2, delta.prv_key.expose());
-    let inv_delta = crate::secret::invert::<C>(delta.prv_key.expose())?;
+    let custody = Custody::of::<C>(true, &seed, options, scale)?;
+    let prior = accumulated_transcript(&params.mpc);
+    let (delta, inv_delta) =
+        crate::secret::draw_delta::<C>(&custody, seed, prior, &params.delta1, &params.delta2)?;
     let current = ZkeyContribution::<C> {
-        delta_after: delta1,
+        delta_after: delta.delta_g1,
         g1_s: delta.g1_s,
         g1_sx: delta.g1_sx,
         g2_spx: delta.g2_spx,
-        transcript: digest,
+        transcript: delta.transcript,
         kind: ContributionKind::Contribute,
         params: ContributionParams::default(),
     };
-    mpc.contributions.push(current.clone());
 
-    w.write_all(alpha_beta_gamma)?;
-    w.write_all(&g1_u::<C>(&delta1))?;
-    w.write_all(&g2_u::<C>(&delta2))?;
-    for (i, (n, body)) in arrays.iter().enumerate() {
+    let sg1 = C::SG1;
+    let mut w = w;
+    w.write_all(&params.head[..2 * sg1 + 2 * C::SG2])?;
+    w.write_all(&g1_u::<C>(&delta.delta_g1))?;
+    w.write_all(&g2_u::<C>(&delta.delta_g2))?;
+    for (i, (n, body)) in params.arrays.iter().enumerate() {
         write_count(&mut w, *n)?;
         // IC, A, B1 and B2 are copied; H (1) and L (2) are divided by delta
         // (`applyKeyToChallengeSection` with `first = invDelta`, `inc = 1`).
@@ -419,14 +471,15 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
                     .par_chunks_exact(sg1)
                     .map(g1_from_uncompressed::<C>)
                     .collect::<Result<Vec<_>, _>>()?;
-                crate::secret::apply_key::<C, crate::G1>(
+                let at = k * CHUNK_POINTS;
+                crate::secret::apply_key::<C, G1>(
+                    &custody,
                     scale,
                     &mut points,
-                    *inv_delta,
-                    C::ScalarField::ONE,
+                    &inv_delta,
                     0,
                     what,
-                    k * CHUNK_POINTS,
+                    at,
                 )?;
                 for p in &points {
                     w.write_all(&g1_u::<C>(p))?;
@@ -436,9 +489,13 @@ fn bellman_contribute_inner<C: CeremonyCurve>(
             w.write_all(body)?;
         }
     }
-    w.write_all(&mpc.cs_hash)?;
-    write_count(&mut w, mpc.contributions.len())?;
-    for c in &mpc.contributions {
+    drop(inv_delta);
+    custody.close()?;
+    params.mpc.contributions.push(current.clone());
+
+    w.write_all(&params.mpc.cs_hash)?;
+    write_count(&mut w, params.mpc.contributions.len())?;
+    for c in &params.mpc.contributions {
         write_contribution(&mut w, c)?;
     }
     Ok(contribution_hash(&current))

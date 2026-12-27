@@ -43,22 +43,23 @@ use std::path::Path;
 use ark_ec::short_weierstrass::Affine;
 use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
-use snarkrs_field::Field;
 use snarkrs_formats::io::{Draft, Reader};
 use snarkrs_msm::KeyScale;
 
+use crate::memory::Custody;
 use crate::phase1::{self, Phase1Report, PTAU_NEW_SECTIONS};
 use crate::progress::{point_work, work_of, ContributeOptions, ProgressSink};
 use crate::ptau::{self, contribution_prefix_bytes, Ptau, PtauContribution, PtauHeader};
+use crate::secret::Powers;
 use crate::transcript::{
-    self, g1_from_uncompressed, g2_from_uncompressed, get_g2_sp, ptau_pubkey_bytes, CeremonyRng,
-    Digest, PtauPubKey, PtauPubKeys, Transcript, PERSONALIZATION_ALPHA, PERSONALIZATION_BETA,
+    self, g1_from_uncompressed, g2_from_uncompressed, get_g2_sp, ptau_pubkey_bytes, Digest,
+    PtauPubKey, PtauPubKeys, Transcript, PERSONALIZATION_ALPHA, PERSONALIZATION_BETA,
     PERSONALIZATION_TAU,
 };
 use crate::write::BinFileWriter;
 use crate::{
     CeremonyCurve, CeremonyError, ContributionKind, ContributionParams, Group, Input, KeySource,
-    Output, G1, G2,
+    Output, Seed, G1, G2,
 };
 
 /// The `nextChallenge` a `-nopoints` import stores, since without the points there is
@@ -263,30 +264,54 @@ pub fn challenge_contribute_io<'o, C: CeremonyCurve>(
     scale: &dyn KeyScale<C>,
     options: &ContributeOptions,
 ) -> Result<ChallengeResponse, CeremonyError> {
-    let rng = source.secret_rng("powersoftau challenge contribute")?;
+    let seed = source.secret_seed("powersoftau challenge contribute")?;
     let challenge = challenge.into();
-    (response.into()).write_buffered(|w| {
-        challenge_contribute_inner::<C>(&challenge, w, rng, scale, &options.progress)
+    (response.into())
+        .write_buffered(|w| challenge_contribute_inner::<C>(&challenge, w, seed, scale, options))
+}
+
+/// What a challenge file says it is, read off its size and its first 64 bytes. The hash that
+/// names the state it carries is the whole file's: [`challenge_hash`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChallengeInfo {
+    pub power: u32,
+    /// The response hash the file claims to follow, that of the last contribution.
+    pub claimed_previous_response: Digest,
+}
+
+/// [`ChallengeInfo`] of the challenge at `challenge`.
+pub fn challenge_info<C: CeremonyCurve>(
+    challenge: impl Into<Input>,
+) -> Result<ChallengeInfo, CeremonyError> {
+    let challenge = challenge.into();
+    let mut input = challenge.reader()?;
+    let power = checked_power::<C>(&input)?;
+    let mut claimed_previous_response = [0u8; HASH_BYTES];
+    input.read_exact(&mut claimed_previous_response)?;
+    Ok(ChallengeInfo {
+        power,
+        claimed_previous_response,
     })
 }
 
-fn challenge_contribute_inner<C: CeremonyCurve>(
-    challenge: &Input,
-    w: &mut BufWriter<Draft>,
-    mut rng: CeremonyRng,
-    scale: &dyn KeyScale<C>,
+/// snarkjs' "Current Challenge Hash" of the challenge at `challenge`, BLAKE2b-512 of all of
+/// it: what [`ContributeOptions::expecting`] takes for [`challenge_contribute`], and what
+/// `contribution_state` gives for the ptau it was exported from.
+pub fn challenge_hash(
+    challenge: impl Into<Input>,
     progress: &ProgressSink,
-) -> Result<ChallengeResponse, CeremonyError> {
+) -> Result<Digest, CeremonyError> {
+    let challenge = challenge.into();
     let mut input = challenge.reader()?;
-    let size = input.total_len()?;
-    let power = challenge_power::<C>(size)
-        .ok_or_else(|| CeremonyError::BadParams("invalid challenge file size".into()))?;
-    phase1::check_power(power)?;
-    let n = 1usize << power;
+    hash_challenge(&mut input, progress)
+}
 
-    // The key is bound to the digest of the whole file, so it takes a pass of its own
-    // before the first point can be transformed.
-    progress.phase("hashing the challenge", Some(size));
+fn hash_challenge(
+    input: &mut Reader<'_>,
+    progress: &ProgressSink,
+) -> Result<Digest, CeremonyError> {
+    progress.phase("hashing the challenge", Some(input.total_len()?));
     let mut h = Blake2b512::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -297,7 +322,32 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
         h.update(&buf[..got]);
         progress.advance(got as u64);
     }
-    let challenge_hash: Digest = h.finalize().into();
+    Ok(h.finalize().into())
+}
+
+/// The power of the challenge `input` reads, by its size.
+fn checked_power<C: CeremonyCurve>(input: &Reader<'_>) -> Result<u32, CeremonyError> {
+    let power = challenge_power::<C>(input.total_len()?)
+        .ok_or_else(|| CeremonyError::BadParams("invalid challenge file size".into()))?;
+    phase1::check_power(power)?;
+    Ok(power)
+}
+
+fn challenge_contribute_inner<C: CeremonyCurve>(
+    challenge: &Input,
+    w: &mut BufWriter<Draft>,
+    seed: Seed<'_>,
+    scale: &dyn KeyScale<C>,
+    options: &ContributeOptions,
+) -> Result<ChallengeResponse, CeremonyError> {
+    let progress = &options.progress;
+    let mut input = challenge.reader()?;
+    let power = checked_power::<C>(&input)?;
+
+    // The key is bound to the digest of the whole file, so it takes a pass of its own
+    // before the first point can be transformed.
+    let challenge_hash = hash_challenge(&mut input, progress)?;
+    options.check_state(&challenge_hash)?;
     input.seek(SeekFrom::Start(0))?;
     let mut claimed_previous_response = [0u8; HASH_BYTES];
     input.read_exact(&mut claimed_previous_response)?;
@@ -307,46 +357,24 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
     w.write_all(&challenge_hash)?;
     rh.update(challenge_hash);
 
-    let key = transcript::create_ptau_key::<C>(&mut rng, &challenge_hash);
+    let custody = Custody::of::<C>(true, &seed, options, scale)?;
+    let (mut powers, pubkeys) = Powers::<C>::draw(&custody, scale, seed, &challenge_hash)?;
+    let n = 1usize << power;
+    let work = point_work(4 * n - 1, false) + point_work(n + 1, true);
+    progress.phase(phase1::SCALING, Some(work));
     {
-        // The sections borrow the private scalars where the key holds them.
-        let (tau, alpha, beta) = (
-            key.tau.prv_key.expose(),
-            key.alpha.prv_key.expose(),
-            key.beta.prv_key.expose(),
-        );
-        let work = point_work(4 * n - 1, false) + point_work(n + 1, true);
-        progress.phase(phase1::SCALING, Some(work));
-        let io = (&mut input, &mut *w, &mut rh);
-        let one = &C::ScalarField::ONE;
-        apply_key_section::<C, G1>(
-            io.0,
-            io.1,
-            io.2,
-            n * 2 - 1,
-            one,
-            tau,
-            "tauG1",
-            scale,
-            progress,
-        )?;
-        apply_key_section::<C, G2>(io.0, io.1, io.2, n, one, tau, "tauG2", scale, progress)?;
-        apply_key_section::<C, G1>(
-            io.0,
-            io.1,
-            io.2,
-            n,
-            alpha,
-            tau,
-            "alphaTauG1",
-            scale,
-            progress,
-        )?;
-        apply_key_section::<C, G1>(io.0, io.1, io.2, n, beta, tau, "betaTauG1", scale, progress)?;
-        apply_key_section::<C, G2>(io.0, io.1, io.2, 1, beta, tau, "betaG2", scale, progress)?;
+        let mut io = (&mut input, &mut *w, &mut rh);
+        let (powers, p) = (&mut powers, progress);
+        apply_key_section::<C, G1>(&mut io, powers, 0, n * 2 - 1, "tauG1", p)?;
+        apply_key_section::<C, G2>(&mut io, powers, 1, n, "tauG2", p)?;
+        apply_key_section::<C, G1>(&mut io, powers, 2, n, "alphaTauG1", p)?;
+        apply_key_section::<C, G1>(&mut io, powers, 3, n, "betaTauG1", p)?;
+        apply_key_section::<C, G2>(&mut io, powers, 4, 1, "betaG2", p)?;
     }
+    drop(powers);
+    custody.close()?;
 
-    let pubkey = transcript::write_ptau_pubkey::<C>(&key.pubkeys(), false);
+    let pubkey = transcript::write_ptau_pubkey::<C>(&pubkeys, false);
     w.write_all(&pubkey)?;
     rh.update(pubkey);
     Ok(ChallengeResponse {
@@ -358,25 +386,19 @@ fn challenge_contribute_inner<C: CeremonyCurve>(
 }
 
 /// `applyKeyToChallengeSection` with `COMPRESSED` output (`mpc_applykey.js:55-77`): read
-/// uncompressed, scale point `i` by `first * inc^i`, write and hash compressed. The running
-/// power is held in a zeroizing box; `apply_key` still takes it and `inc` by value, so a
-/// copy of each sits in its frame, as in the compiler's spills.
-#[allow(clippy::too_many_arguments)]
+/// uncompressed, scale the points of section `i` of the five by their powers, write and hash
+/// compressed.
 fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
-    input: &mut Reader<'_>,
-    w: &mut impl Write,
-    h: &mut Blake2b512,
+    (input, w, h): &mut (&mut Reader<'_>, &mut BufWriter<Draft>, &mut Blake2b512),
+    powers: &mut Powers<'_, C>,
+    i: usize,
     n_points: usize,
-    first: &C::ScalarField,
-    inc: &C::ScalarField,
     what: &str,
-    scale: &dyn KeyScale<C>,
     progress: &ProgressSink,
 ) -> Result<(), CeremonyError> {
     let chunk = stream_chunk(G::SG).min(n_points.max(1));
     let mut u = vec![0u8; chunk * G::SG];
     let mut c = vec![0u8; chunk * G::SCG];
-    let mut t = zeroize::Zeroizing::new(*first);
     let mut done = 0usize;
     while done < n_points {
         let n = (n_points - done).min(chunk);
@@ -386,7 +408,9 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
             .par_chunks_exact(G::SG)
             .map(G::decode_uncompressed)
             .collect::<Result<Vec<Affine<G::Config>>, _>>()?;
-        crate::secret::apply_key::<C, G>(scale, &mut points, *t, *inc, 0, what, done)?;
+        crate::secret::check_finite(&points, 0, what, done)?;
+        crate::secret::check::<C, G>(&points, 0, what, done)?;
+        powers.scale::<G>(i, done == 0, &mut points)?;
         let out = &mut c[..n * G::SCG];
         points
             .par_iter()
@@ -396,8 +420,6 @@ fn apply_key_section<C: CeremonyCurve, G: Group<C>>(
         h.update(&*out);
         progress.advance(work_of::<C, G>(n));
         done += n;
-        let _dit = snarkrs_msm::glv::secret::Dit::on();
-        *t = C::secret_fr_mul(&t, &C::secret_fr_pow(inc, n as u64));
     }
     Ok(())
 }

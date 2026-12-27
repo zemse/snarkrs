@@ -37,7 +37,8 @@
 //! Module map: [`r1cs`] and [`ptau`] read the two inputs, [`write`](mod@crate::write) is
 //! the container writer every output goes through, [`transcript`] is the hash-and-RNG layer
 //! shared by both phases, [`accel`] is the CPU side of the two seams a GPU can take over,
-//! and [`phase1`], [`prepare`], [`setup`], [`contribute`] and [`vkey`] are the commands.
+//! and [`phase1`], [`prepare`], [`setup`], [`contribute`] and [`vkey`] are the commands. [`memory`] is where a contribution's
+//! secrets live.
 //! [`challenge`] and [`bellman`] are the two ways to contribute without the `.ptau` or
 //! `.zkey` in hand, and [`solidity`] writes the on-chain verifier.
 //! [`r1cs_export`], [`wtns_check`] and [`ptau_export`] hold the commands that inspect or
@@ -56,6 +57,7 @@ pub mod bls;
 pub mod challenge;
 pub mod contribute;
 pub mod curve;
+pub mod memory;
 pub mod phase1;
 pub mod prepare;
 pub mod progress;
@@ -151,6 +153,42 @@ pub enum CeremonyError {
     /// text is snarkjs' own (`wtns_check.js:46-48`), proving key and all.
     #[error("Curve of the witness does not match the curve of the proving key")]
     WitnessCurveMismatch,
+    /// The memory of a contribution's secrets could not be locked, and
+    /// [`memory::SecretMemory`] says to stop then. Nothing secret was drawn yet, unless the
+    /// system took a lock back half way.
+    #[error(
+        "the memory of the contribution's secrets cannot be locked in RAM ({}{})",
+        .0.failure.as_deref().unwrap_or("no reason given"),
+        if .0.swap { ", and this machine may write it to its swap" } else { "" }
+    )]
+    NotLocked(Box<memory::MemoryReport>),
+    /// [`ContributeOptions::expect`] names another state than the file's.
+    #[error(
+        "the file is not the one expected: it is at {}, not at {}",
+        hex(&.found[..]),
+        hex(&.expected[..])
+    )]
+    OtherState {
+        expected: Box<transcript::Digest>,
+        found: Box<transcript::Digest>,
+    },
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a contribution builds on: how far the ceremony the file belongs to has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ContributionState {
+    /// Contributions so far, beacons among them.
+    pub contributions: usize,
+    /// The last one's name, if it has one.
+    pub last_name: Option<String>,
+    /// The hash its contributor published, or that of the file nobody contributed to yet:
+    /// see each `contribution_state`. What [`ContributeOptions::expecting`] takes.
+    pub hash: transcript::Digest,
 }
 
 impl CeremonyError {
@@ -330,24 +368,48 @@ pub enum KeySource<'a> {
     Beacon { hash: &'a [u8], exp: u8 },
 }
 
-/// A [`KeySource`] opened: the record kind and params a contribution writes, and the RNG
-/// its key is drawn from.
-pub(crate) struct Provenance {
+/// A [`KeySource`] opened: the record kind and params a contribution writes, and what its
+/// key is drawn from.
+pub(crate) struct Provenance<'a> {
     pub kind: ContributionKind,
     pub params: ContributionParams,
-    pub rng: transcript::CeremonyRng,
+    pub seed: Seed<'a>,
 }
 
-impl KeySource<'_> {
+/// The stream a key is drawn from, or the contributor's entropy, which
+/// [`memory::Custody::run`] makes into one: the OS bytes are not drawn before the input has
+/// passed its checks.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Seed<'a> {
+    Rng(transcript::CeremonyRng),
+    Entropy(&'a str),
+}
+
+impl Seed<'_> {
+    /// Whether what it holds is in locked memory; a caller's string is the caller's.
+    pub fn is_guarded(&self) -> bool {
+        match self {
+            Seed::Rng(rng) => rng.is_guarded(),
+            Seed::Entropy(_) => true,
+        }
+    }
+
+    pub fn rng(self) -> Result<transcript::CeremonyRng, CeremonyError> {
+        match self {
+            Seed::Rng(rng) => Ok(rng),
+            Seed::Entropy(entropy) => transcript::rng_from_entropy(entropy),
+        }
+    }
+}
+
+impl<'a> KeySource<'a> {
     /// The provenance of a contribution named `name`, the beacon's bounds checked and its
     /// rounds run.
-    pub(crate) fn open(self, name: Option<&str>) -> Result<Provenance, CeremonyError> {
+    pub(crate) fn open(self, name: Option<&str>) -> Result<Provenance<'a>, CeremonyError> {
         let name = name.map(str::to_owned);
         Ok(match self {
-            KeySource::Entropy(entropy) => {
-                Provenance::secret(name, transcript::rng_from_entropy(entropy)?)
-            }
-            KeySource::Rng(rng) => Provenance::secret(name, rng),
+            KeySource::Entropy(entropy) => Provenance::secret(name, Seed::Entropy(entropy)),
+            KeySource::Rng(rng) => Provenance::secret(name, Seed::Rng(rng)),
             KeySource::Beacon { hash, exp } => {
                 let iterations = phase1::check_beacon(hash, exp)?;
                 Provenance {
@@ -357,44 +419,40 @@ impl KeySource<'_> {
                         num_iterations_exp: Some(exp),
                         beacon_hash: Some(hash.to_vec()),
                     },
-                    rng: transcript::rng_from_beacon_params(hash, iterations),
+                    seed: Seed::Rng(transcript::rng_from_beacon_params(hash, iterations)),
                 }
             }
         })
     }
 
-    /// The RNG of a source that is not a beacon, for the formats that record no kind
+    /// The seed of a source that is not a beacon, for the formats that record no kind
     /// (`challenge contribute`, `zkey bellman contribute`), which `what` names.
-    pub(crate) fn secret_rng(self, what: &str) -> Result<transcript::CeremonyRng, CeremonyError> {
+    pub(crate) fn secret_seed(self, what: &str) -> Result<Seed<'a>, CeremonyError> {
         match self {
             KeySource::Beacon { .. } => Err(CeremonyError::BadParams(format!(
                 "{what} has no beacon form"
             ))),
-            source => Ok(source.open(None)?.rng),
+            source => Ok(source.open(None)?.seed),
         }
     }
 }
 
-impl Provenance {
-    /// A contribution's provenance: kind 0, named `name`, keyed from `rng`.
-    pub(crate) fn secret(name: Option<String>, rng: transcript::CeremonyRng) -> Self {
+impl<'a> Provenance<'a> {
+    /// A contribution's provenance: kind 0, named `name`, keyed from `seed`.
+    pub(crate) fn secret(name: Option<String>, seed: Seed<'a>) -> Self {
         Self::of(
             ContributionKind::Contribute,
             ContributionParams {
                 name,
                 ..Default::default()
             },
-            rng,
+            seed,
         )
     }
 
-    /// `kind` and `params` as given, keyed from `rng`.
-    pub(crate) fn of(
-        kind: ContributionKind,
-        params: ContributionParams,
-        rng: transcript::CeremonyRng,
-    ) -> Self {
-        Self { kind, params, rng }
+    /// `kind` and `params` as given, keyed from `seed`.
+    pub(crate) fn of(kind: ContributionKind, params: ContributionParams, seed: Seed<'a>) -> Self {
+        Self { kind, params, seed }
     }
 
     /// Whether the key is a secret, and goes on the constant-work ladders. Every source but
@@ -527,8 +585,8 @@ mod tests {
             hash: &hash,
             exp: 10,
         }
-        .secret_rng("x");
+        .secret_seed("x");
         assert!(matches!(bellman, Err(CeremonyError::BadParams(_))));
-        assert!(KeySource::Rng(rng()).secret_rng("x").is_ok());
+        assert!(KeySource::Rng(rng()).secret_seed("x").is_ok());
     }
 }

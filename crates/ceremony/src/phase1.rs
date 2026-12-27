@@ -37,14 +37,16 @@ use std::path::Path;
 use ark_ec::short_weierstrass::{Affine, Projective};
 use blake2::{Blake2b512, Digest as _};
 use rayon::prelude::*;
-use snarkrs_field::{AffineRepr, CurveGroup, Domain, Field, PrimeField, Zero};
+use snarkrs_field::{AffineRepr, CurveGroup, Domain, PrimeField, Zero};
 use snarkrs_formats::binfile;
 use snarkrs_formats::io::Draft;
 use snarkrs_formats::FormatError;
 use snarkrs_msm::KeyScale;
 
+use crate::memory::Custody;
 use crate::progress::{point_work, work_of, ContributeOptions, ProgressSink};
 use crate::ptau::{self, Ptau, PtauContribution, PtauHeader};
+use crate::secret::Powers;
 use crate::snarkjs_log::LogSink;
 use crate::spill::{self, Spill};
 use crate::transcript::{
@@ -57,8 +59,8 @@ use crate::write::BinFileWriter;
 #[cfg(not(target_family = "wasm"))]
 use crate::ContributionParams;
 use crate::{
-    threads, CeremonyCurve, CeremonyError, ContributionKind, Group, Input, KeySource, Output,
-    Provenance, G1, G2,
+    threads, CeremonyCurve, CeremonyError, ContributionKind, ContributionState, Group, Input,
+    KeySource, Output, Provenance, G1, G2,
 };
 
 mod first_challenge;
@@ -280,41 +282,25 @@ pub struct Phase1Report {
     pub next_challenge: Digest,
 }
 
-/// One of the five point sections, with the geometric scalar sequence applied to it.
-///
-/// `first` and `inc` are `processSection`'s two scalar arguments
-/// (`powersoftau_contribute.js:75-84`): tau alone scales sections 2 and 3, while 4, 5 and
-/// 6 start at alpha or beta and then step by tau.
-struct SectionPlan<F: zeroize::Zeroize> {
+/// One of the five point sections, by its place among them: tau alone scales sections 2 and
+/// 3, while 4, 5 and 6 start at alpha or beta and then step by tau
+/// (`powersoftau_contribute.js:75-84`), which is [`Powers`]' to know.
+#[derive(Clone, Copy)]
+struct SectionPlan {
     id: u32,
     n_points: usize,
-    first: F,
-    inc: F,
-    /// Whether they are a contributor's entropy, as against a beacon's public key.
-    secret: bool,
     /// Which transformed point the contribution record keeps: element 1 for sections 2 and
     /// 3 (`tau*G1`, `tau*G2`), element 0 for 4, 5 and 6.
     keep: usize,
 }
 
-impl<F: zeroize::Zeroize> SectionPlan<F> {
-    /// Whether the section holds G2 points.
-    fn g2(&self) -> bool {
-        self.id == ptau::S_TAU_G2 || self.id == ptau::S_BETA_G2
-    }
+/// Whether section `id` of a ptau holds G2 points.
+fn is_g2(id: u32) -> bool {
+    id == ptau::S_TAU_G2 || id == ptau::S_BETA_G2
 }
 
-/// `first` and `inc` are the contribution's private scalars, copied out of the key for the
-/// length of the rescale. They go when the plan does.
-impl<F: zeroize::Zeroize> Drop for SectionPlan<F> {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.first);
-        zeroize::Zeroize::zeroize(&mut self.inc);
-    }
-}
-
-/// One [`KeyScale`] call's worth of a section: which points, and the public facts about
-/// the section that reading them ahead and writing them behind need. Never the scalars.
+/// One [`KeyScale`] call's worth of a section: which points, and the facts about the section
+/// that reading them ahead and writing them behind need.
 #[derive(Clone, Copy)]
 struct Job {
     /// Index of the section's plan.
@@ -332,10 +318,10 @@ struct Job {
 
 impl Job {
     /// The sections' points, [`KEY_GROUP`] `response_chunk`s a job, in file order.
-    fn split<F: zeroize::Zeroize>(plans: &[SectionPlan<F>], sg1: usize, sg2: usize) -> Vec<Self> {
+    fn split(plans: &[SectionPlan], secret: bool, sg1: usize, sg2: usize) -> Vec<Self> {
         let mut jobs = Vec::new();
         for (i, plan) in plans.iter().enumerate() {
-            let g2 = plan.g2();
+            let g2 = is_g2(plan.id);
             let chunk = response_chunk(if g2 { sg2 } else { sg1 }).min(plan.n_points.max(1));
             let mut done = 0usize;
             while done < plan.n_points {
@@ -350,7 +336,7 @@ impl Job {
                     plan: i,
                     id: plan.id,
                     g2,
-                    secret: plan.secret,
+                    secret,
                     keep: plan.keep,
                     n_points: plan.n_points,
                     chunk,
@@ -409,26 +395,19 @@ fn read_job<C: CeremonyCurve, G: Batched<C>>(
     let raw = ptau.section_elements(job.id, G::SG, job.done, job.n)?;
     let points = binfile::decode_records(raw, G::SG, Affine::identity(), |_, b| G::decode_lem(b))?;
     if job.secret {
+        crate::secret::check_finite(&points, job.id, "contribute", job.done)?;
         crate::secret::check::<C, G>(&points, job.id, "contribute", job.done)?;
     }
     Ok(G::batch(points))
 }
 
-/// `P_i *= t * inc^i` on a job's points, which [`read_job`] has checked.
+/// The key on a job's points, which [`read_job`] has checked.
 fn scale_job<C: CeremonyCurve, G: Batched<C>>(
-    scale: &dyn KeyScale<C>,
+    powers: &mut Powers<'_, C>,
     job: &Job,
     batch: &mut Batch<C>,
-    t: C::ScalarField,
-    inc: C::ScalarField,
 ) -> Result<(), CeremonyError> {
-    let points = G::points(batch);
-    if job.secret {
-        G::apply_secret_key(scale, points, t, inc)?;
-    } else {
-        G::apply_key(scale, points, t, inc)?;
-    }
-    Ok(())
+    powers.scale::<G>(job.plan, job.done == 0, G::points(batch))
 }
 
 /// Write a scaled job into the new file and its compressed form into the response hash,
@@ -472,9 +451,9 @@ fn write_job<C: CeremonyCurve, G: Batched<C>>(
 }
 
 /// The point [`write_job`] kept for plan `i`.
-fn kept_point<C: CeremonyCurve, G: Batched<C>, F: zeroize::Zeroize>(
+fn kept_point<C: CeremonyCurve, G: Batched<C>>(
     kept: &mut [Option<Batch<C>>],
-    plans: &[SectionPlan<F>],
+    plans: &[SectionPlan],
     i: usize,
 ) -> Result<Affine<G::Config>, CeremonyError> {
     match kept[i].take() {
@@ -511,18 +490,22 @@ pub(crate) const NEXT_CHALLENGE: &str = "hashing the next challenge";
 /// and hashes the job before it and then reads and checks the job after it, across the
 /// section boundaries too, so a device behind the key scale is not left idle for them.
 /// Peak memory is two jobs' points plus one job's encoded copy, independent of `power`.
-/// Everything that thread touches is public: the scalars stay on this one.
+/// Everything that thread and this one touch is public: the scalars stay on [`Powers`]' own.
 fn process_sections<C: CeremonyCurve>(
     ptau: &Ptau<C>,
     w: &mut BinFileWriter,
-    plans: &[SectionPlan<C::ScalarField>; 5],
+    plans: &[SectionPlan; 5],
+    secret: bool,
     response: &mut Transcript,
-    scale: &dyn KeyScale<C>,
+    powers: &mut Powers<'_, C>,
     progress: &ProgressSink,
 ) -> Result<Kept<C>, CeremonyError> {
-    let work = plans.iter().map(|p| point_work(p.n_points, p.g2())).sum();
+    let work = plans
+        .iter()
+        .map(|p| point_work(p.n_points, is_g2(p.id)))
+        .sum();
     progress.phase(SCALING, Some(work));
-    let jobs = Job::split(plans, C::SG1, C::SG2);
+    let jobs = Job::split(plans, secret, C::SG1, C::SG2);
     let width = |job: &Job, g1: usize, g2: usize| job.n * if job.g2 { g2 } else { g1 };
     let mut lem = vec![
         0u8;
@@ -569,12 +552,7 @@ fn process_sections<C: CeremonyCurve>(
     )?;
     let mut ahead = jobs.first().map(read).transpose()?;
     let mut behind: Option<(Job, Batch<C>)> = None;
-    let mut t = plans[0].first;
     for (i, job) in jobs.iter().enumerate() {
-        let plan = &plans[job.plan];
-        if job.done == 0 {
-            t = plan.first;
-        }
         let mut batch = ahead.take().expect("each job is read before its turn");
         let next = jobs.get(i + 1);
         let ((written, read), scaled) = threads::beside(
@@ -595,9 +573,9 @@ fn process_sections<C: CeremonyCurve>(
             },
             || {
                 if job.g2 {
-                    scale_job::<C, G2>(scale, job, &mut batch, t, plan.inc)
+                    scale_job::<C, G2>(powers, job, &mut batch)
                 } else {
-                    scale_job::<C, G1>(scale, job, &mut batch, t, plan.inc)
+                    scale_job::<C, G1>(powers, job, &mut batch)
                 }
             },
         );
@@ -607,20 +585,17 @@ fn process_sections<C: CeremonyCurve>(
         progress.advance(point_work(job.n, job.g2));
         ahead = read?;
         behind = Some((*job, batch));
-        // `t = Fr.mul(t, Fr.exp(inc, n))`, so the next chunk starts where this one ended.
-        let _dit = snarkrs_msm::glv::secret::Dit::on();
-        t = C::secret_fr_mul(&t, &C::secret_fr_pow(&plan.inc, job.n as u64));
     }
     if let Some(b) = behind {
         write(w, response, b, &mut lem, &mut comp, &mut kept)?;
     }
 
     Ok(Kept {
-        tau_g1: kept_point::<C, G1, _>(&mut kept, plans, 0)?,
-        tau_g2: kept_point::<C, G2, _>(&mut kept, plans, 1)?,
-        alpha_g1: kept_point::<C, G1, _>(&mut kept, plans, 2)?,
-        beta_g1: kept_point::<C, G1, _>(&mut kept, plans, 3)?,
-        beta_g2: kept_point::<C, G2, _>(&mut kept, plans, 4)?,
+        tau_g1: kept_point::<C, G1>(&mut kept, plans, 0)?,
+        tau_g2: kept_point::<C, G2>(&mut kept, plans, 1)?,
+        alpha_g1: kept_point::<C, G1>(&mut kept, plans, 2)?,
+        beta_g1: kept_point::<C, G1>(&mut kept, plans, 3)?,
+        beta_g2: kept_point::<C, G2>(&mut kept, plans, 4)?,
     })
 }
 
@@ -661,27 +636,96 @@ pub(crate) fn hash_section_u<C: CeremonyCurve, G: Group<C>>(
 fn apply_contribution<C: CeremonyCurve>(
     ptau_in: &Input,
     ptau_out: Output<'_>,
-    provenance: Provenance,
+    provenance: Provenance<'_>,
     scale: &dyn KeyScale<C>,
-    progress: &ProgressSink,
+    options: &ContributeOptions,
 ) -> Result<Phase1Report, CeremonyError> {
     ptau_out
-        .write(|draft| apply_contribution_inner::<C>(ptau_in, draft, provenance, scale, progress))
+        .write(|draft| apply_contribution_inner::<C>(ptau_in, draft, provenance, scale, options))
+}
+
+/// Refuse a ptau whose points are not the ones its last record says the contribution left:
+/// `tauG1[1]`, `tauG2[1]`, `alphaTauG1[0]`, `betaTauG1[0]` and `betaG2`, or the generators
+/// where there is no record. A contribution on such a file would never verify, and its
+/// contributor would have scaled something other than the ceremony.
+fn check_last_record<C: CeremonyCurve>(ptau: &Ptau<C>) -> Result<(), CeremonyError> {
+    let last = match ptau.contributions()?.last() {
+        Some(c) => Predecessor::of(c),
+        None => Predecessor::initial([0; 64]),
+    };
+    // One that is no point of the group is named as that.
+    let g1 = |id, at| {
+        let p = ptau.points::<G1>(id, at, 1)?;
+        crate::secret::check::<C, G1>(&p, id, "contribute", at)?;
+        Ok::<_, CeremonyError>(p[0])
+    };
+    let g2 = |id, at| {
+        let p = ptau.points::<G2>(id, at, 1)?;
+        crate::secret::check::<C, G2>(&p, id, "contribute", at)?;
+        Ok::<_, CeremonyError>(p[0])
+    };
+    for (id, what, same) in [
+        (
+            ptau::S_TAU_G1,
+            "tauG1[1]",
+            g1(ptau::S_TAU_G1, 1)? == last.tau_g1,
+        ),
+        (
+            ptau::S_TAU_G2,
+            "tauG2[1]",
+            g2(ptau::S_TAU_G2, 1)? == last.tau_g2,
+        ),
+        (
+            ptau::S_ALPHA_TAU_G1,
+            "alphaTauG1[0]",
+            g1(ptau::S_ALPHA_TAU_G1, 0)? == last.alpha_g1,
+        ),
+        (
+            ptau::S_BETA_TAU_G1,
+            "betaTauG1[0]",
+            g1(ptau::S_BETA_TAU_G1, 0)? == last.beta_g1,
+        ),
+        (
+            ptau::S_BETA_G2,
+            "betaG2",
+            g2(ptau::S_BETA_G2, 0)? == last.beta_g2,
+        ),
+    ] {
+        if !same {
+            return Err(CeremonyError::malformed(
+                id,
+                format!("{what} is not the point the last contribution's record holds"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What a contribution to the ptau at `ptau` builds on. The hash is snarkjs' "Current
+/// Challenge Hash", the last contribution's "Next Challenge Hash", or the first challenge's
+/// where there is none.
+pub fn contribution_state<C: CeremonyCurve>(
+    ptau: impl Into<Input>,
+) -> Result<ContributionState, CeremonyError> {
+    let ptau = Ptau::<C>::open_io(ptau)?;
+    let contributions = ptau.contributions()?;
+    Ok(ContributionState {
+        contributions: contributions.len(),
+        last_name: contributions.last().and_then(|c| c.params.name.clone()),
+        hash: ptau.last_challenge()?,
+    })
 }
 
 fn apply_contribution_inner<C: CeremonyCurve>(
     ptau_in: &Input,
     ptau_out: Draft,
-    provenance: Provenance,
+    provenance: Provenance<'_>,
     scale: &dyn KeyScale<C>,
-    progress: &ProgressSink,
+    options: &ContributeOptions,
 ) -> Result<(Phase1Report, Draft), CeremonyError> {
+    let progress = &options.progress;
     let secret = provenance.is_secret();
-    let Provenance {
-        kind,
-        params,
-        mut rng,
-    } = provenance;
+    let Provenance { kind, params, seed } = provenance;
     let ptau = Ptau::<C>::open_io(ptau_in)?;
     let header = *ptau.header();
     // A truncated file's points are a prefix of the ones the chain hashed, so a
@@ -700,7 +744,10 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     let power = header.power;
     let n = 1usize << power;
     let last_challenge = ptau.last_challenge()?;
-    let key = crate::transcript::create_ptau_key::<C>(&mut rng, &last_challenge);
+    options.check_state(&last_challenge)?;
+    if secret {
+        check_last_record(&ptau)?;
+    }
 
     // Section 7 is copied forward verbatim rather than re-encoded. snarkjs rebuilds every
     // record from its parsed form (`writeContributions`), which silently re-truncates a
@@ -717,47 +764,13 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     let prior_records = &prior[4..];
 
     let plans = [
-        SectionPlan {
-            id: ptau::S_TAU_G1,
-            n_points: n * 2 - 1,
-            first: C::ScalarField::ONE,
-            inc: *key.tau.prv_key.expose(),
-            secret,
-            keep: 1,
-        },
-        SectionPlan {
-            id: ptau::S_TAU_G2,
-            n_points: n,
-            first: C::ScalarField::ONE,
-            inc: *key.tau.prv_key.expose(),
-            secret,
-            keep: 1,
-        },
-        SectionPlan {
-            id: ptau::S_ALPHA_TAU_G1,
-            n_points: n,
-            first: *key.alpha.prv_key.expose(),
-            inc: *key.tau.prv_key.expose(),
-            secret,
-            keep: 0,
-        },
-        SectionPlan {
-            id: ptau::S_BETA_TAU_G1,
-            n_points: n,
-            first: *key.beta.prv_key.expose(),
-            inc: *key.tau.prv_key.expose(),
-            secret,
-            keep: 0,
-        },
-        SectionPlan {
-            id: ptau::S_BETA_G2,
-            n_points: 1,
-            first: *key.beta.prv_key.expose(),
-            inc: *key.tau.prv_key.expose(),
-            secret,
-            keep: 0,
-        },
-    ];
+        (ptau::S_TAU_G1, n * 2 - 1, 1),
+        (ptau::S_TAU_G2, n, 1),
+        (ptau::S_ALPHA_TAU_G1, n, 0),
+        (ptau::S_BETA_TAU_G1, n, 0),
+        (ptau::S_BETA_G2, 1, 0),
+    ]
+    .map(|(id, n_points, keep)| SectionPlan { id, n_points, keep });
 
     let mut response = Transcript::new();
     response.update(&last_challenge);
@@ -775,24 +788,31 @@ fn apply_contribution_inner<C: CeremonyCurve>(
     // them. Every length up to section 6 is fixed by `power` (`binfileutils.js:53-58`).
     let mut at = ptau::PREAMBLE_BYTES + ptau::SECTION_FRAMING + PtauHeader::bytes::<C>() as u64;
     let mut starts = [0u64; 5];
-    for (i, plan) in plans.iter().enumerate() {
+    for (start, plan) in starts.iter_mut().zip(&plans) {
         at += ptau::SECTION_FRAMING;
-        starts[i] = at;
-        at += plan.n_points as u64 * if plan.g2() { C::SG2 } else { C::SG1 } as u64;
+        *start = at;
+        at += plan.n_points as u64 * if is_g2(plan.id) { C::SG2 } else { C::SG1 } as u64;
     }
 
-    let Kept {
-        tau_g1,
-        tau_g2,
-        alpha_g1,
-        beta_g1,
-        beta_g2,
-    } = process_sections::<C>(&ptau, &mut w, &plans, &mut response, scale, progress)?;
+    let custody = Custody::of::<C>(secret, &seed, options, scale)?;
+    let (mut powers, pubkeys) = Powers::<C>::draw(&custody, scale, seed, &last_challenge)?;
+    let kept = process_sections::<C>(
+        &ptau,
+        &mut w,
+        &plans,
+        secret,
+        &mut response,
+        &mut powers,
+        progress,
+    )?;
+    drop(powers);
+    // The next challenge is minutes of hashing at the powers ceremonies use, and none of it
+    // needs a secret.
+    custody.close()?;
 
     // Snapshot before the pubkey, which is the only reason `partialHash` is stored
     // (`powersoftau_contribute.js:86`).
     let partial_hash: [u8; PARTIAL_HASH_BYTES] = response.partial_hash();
-    let pubkeys = key.pubkeys();
     response.update(&write_ptau_pubkey::<C>(&pubkeys, false));
     let response_hash = response.finalize();
 
@@ -802,20 +822,23 @@ fn apply_contribution_inner<C: CeremonyCurve>(
         // This handle only ever reads behind the write cursor.
         let mut back = w.reader()?;
         progress.phase(NEXT_CHALLENGE, Some(point_bytes::<C>(power)));
-        hash_section_u::<C, G1>(&mut back, starts[0], plans[0].n_points, &mut next, progress)?;
-        hash_section_u::<C, G2>(&mut back, starts[1], plans[1].n_points, &mut next, progress)?;
-        hash_section_u::<C, G1>(&mut back, starts[2], plans[2].n_points, &mut next, progress)?;
-        hash_section_u::<C, G1>(&mut back, starts[3], plans[3].n_points, &mut next, progress)?;
-        hash_section_u::<C, G2>(&mut back, starts[4], plans[4].n_points, &mut next, progress)?;
+        for (&start, plan) in starts.iter().zip(&plans) {
+            let n_points = plan.n_points;
+            if is_g2(plan.id) {
+                hash_section_u::<C, G2>(&mut back, start, n_points, &mut next, progress)?;
+            } else {
+                hash_section_u::<C, G1>(&mut back, start, n_points, &mut next, progress)?;
+            }
+        }
     }
     let next_challenge = next.finalize();
 
     let record = PtauContribution::<C> {
-        tau_g1,
-        tau_g2,
-        alpha_g1,
-        beta_g1,
-        beta_g2,
+        tau_g1: kept.tau_g1,
+        tau_g2: kept.tau_g2,
+        alpha_g1: kept.alpha_g1,
+        beta_g1: kept.beta_g1,
+        beta_g2: kept.beta_g2,
         pubkeys,
         partial_hash,
         next_challenge,
@@ -883,7 +906,7 @@ pub fn contribute_io<'o, C: CeremonyCurve>(
     options.progress.open_source(&source);
     let provenance = source.open(name)?;
     let (ptau_in, ptau_out) = (ptau_in.into(), ptau_out.into());
-    apply_contribution::<C>(&ptau_in, ptau_out, provenance, key, &options.progress)
+    apply_contribution::<C>(&ptau_in, ptau_out, provenance, key, options)
 }
 
 /// Bytes of sections 2 to 6 at `power`.
@@ -903,9 +926,9 @@ pub fn contribute_with_params<C: CeremonyCurve>(
     rng: CeremonyRng,
     key: &dyn KeyScale<C>,
 ) -> Result<Phase1Report, CeremonyError> {
-    let provenance = Provenance::of(ContributionKind::Contribute, params, rng);
+    let provenance = Provenance::of(ContributionKind::Contribute, params, crate::Seed::Rng(rng));
     let (ptau_in, ptau_out) = (ptau_in.into(), ptau_out.into());
-    apply_contribution::<C>(&ptau_in, ptau_out, provenance, key, &ProgressSink::none())
+    apply_contribution::<C>(&ptau_in, ptau_out, provenance, key, &Default::default())
 }
 
 /// What `powersoftau verify` accepts past snarkjs' own checks, and how much RAM it may hold.
@@ -1259,7 +1282,7 @@ fn verify_lagrange<C: CeremonyCurve, G: Group<C>>(
         let domain = Domain::<C>::new(n)
             .map_err(|e| CeremonyError::malformed(lagrange_section, e.to_string()))?;
         // Scalars `at..at + m` of the block: 32 bits each, the padded block's last zero.
-        let mut rng = CeremonyRng::from_seed_words(seed);
+        let mut rng = CeremonyRng::public(&seed);
         let mut draw = |at: usize, m: usize| -> Vec<C::ScalarField> {
             (at..at + m)
                 .map(|i| {
@@ -1973,9 +1996,6 @@ mod tests {
         let plan = |id: u32, n_points: usize| SectionPlan {
             id,
             n_points,
-            first: 0u64,
-            inc: 0u64,
-            secret: true,
             keep: 0,
         };
         let plans = [
@@ -1985,7 +2005,7 @@ mod tests {
             plan(ptau::S_BETA_TAU_G1, 9),
             plan(ptau::S_BETA_G2, 1),
         ];
-        let jobs = Job::split(&plans, sg1, sg2);
+        let jobs = Job::split(&plans, true, sg1, sg2);
         let sizes: Vec<(u32, usize, usize)> = jobs.iter().map(|j| (j.id, j.done, j.n)).collect();
         assert_eq!(
             sizes,
@@ -2003,7 +2023,7 @@ mod tests {
             ]
         );
         for j in &jobs {
-            assert_eq!(j.g2, plans[j.plan].g2());
+            assert_eq!(j.g2, is_g2(plans[j.plan].id));
             assert_eq!(j.chunk, if j.g2 { 8 } else { 16 }.min(j.n_points));
             assert_eq!(j.done % j.chunk, 0);
         }

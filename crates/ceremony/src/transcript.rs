@@ -53,6 +53,7 @@ use rand_chacha::rand_core::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
 use sha2::Sha256;
+use snarkrs_field::secmem::{self, LockedBox};
 use snarkrs_field::{AffineRepr, BigInteger, CurveGroup, Field, PrimeField, Zero};
 
 use crate::phase1::{BEACON_ITERATIONS_MAX, BEACON_ITERATIONS_MIN};
@@ -61,6 +62,28 @@ use crate::{CeremonyCurve, CeremonyError, SG1, SG2};
 /// A 64-byte BLAKE2b-512 digest. Every challenge, response, transcript and `csHash` is
 /// one of these.
 pub type Digest = [u8; 64];
+
+/// A [`Digest`] from the hex anyone publishes one in: either case, any white space, so the
+/// four rows of four words snarkjs prints read as they are.
+pub fn parse_digest(text: &str) -> Result<Digest, CeremonyError> {
+    let bad = |why: &str| CeremonyError::BadParams(format!("a hash is 64 bytes in hex: {why}"));
+    let mut out = [0u8; 64];
+    let mut digits = 0;
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        let n = c
+            .to_digit(16)
+            .ok_or_else(|| bad("this has another character"))?;
+        let byte = out
+            .get_mut(digits / 2)
+            .ok_or_else(|| bad("this is longer"))?;
+        *byte = *byte << 4 | n as u8;
+        digits += 1;
+    }
+    match digits {
+        128 => Ok(out),
+        _ => Err(bad("this is shorter")),
+    }
+}
 
 /// Bytes of the serialised BLAKE2b state snarkjs calls `partialHash`
 /// (`powersoftau_utils.js:172`).
@@ -409,38 +432,53 @@ pub fn blake2b512(bytes: &[u8]) -> Digest {
 /// 2^70 bytes away. The zero-seed vector in `tests/transcript.rs` is what settles the
 /// word order, and it reads past the first block so a future change to `BlockRng`'s
 /// batching cannot slip through.
-pub struct CeremonyRng {
-    inner: ChaCha20Rng,
+pub struct CeremonyRng(Stream);
+
+/// The state of a [`CeremonyRng`]: whoever reads a contribution's can replay every scalar
+/// drawn from it, so it is in locked pages, zeroed when the stream drops, unless what it is
+/// seeded from is public.
+enum Stream {
+    Secret(LockedBox<ChaCha20Rng>),
+    Public(Box<ChaCha20Rng>),
 }
 
 impl CeremonyRng {
     /// Seed from eight words that have already been read big-endian out of a digest.
     pub fn from_seed_words(mut words: [u32; 8]) -> Self {
-        let mut key = [0u8; 32];
-        for (i, w) in words.iter().enumerate() {
-            key[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        let inner = ChaCha20Rng::from_seed(key);
-        zeroize::Zeroize::zeroize(&mut key);
+        let rng = Self(Stream::Secret(LockedBox::new(chacha(&words))));
         zeroize::Zeroize::zeroize(&mut words);
-        Self { inner }
+        rng
+    }
+
+    /// [`Self::from_seed_words`] for words anyone may know: a point's hash, a verifier's
+    /// challenges, a beacon.
+    pub(crate) fn public(words: &[u32; 8]) -> Self {
+        Self(Stream::Public(Box::new(chacha(words))))
     }
 
     /// Seed from the **first 32 bytes** of a digest, read big-endian per word. Bytes 32
     /// onwards of a 64-byte digest are discarded, in every caller
     /// (`misc.js:194-196`, `keypair.js:29`).
     pub fn from_digest(digest: &[u8]) -> Self {
-        let mut words = [0u32; 8];
-        for (i, w) in words.iter_mut().enumerate() {
-            *w = u32::from_be_bytes(digest[i * 4..i * 4 + 4].try_into().unwrap());
-        }
+        let mut words = digest_words(digest);
         let rng = Self::from_seed_words(words);
         zeroize::Zeroize::zeroize(&mut words);
         rng
     }
 
+    /// Whether what the stream is drawn from is in locked memory, or public.
+    pub(crate) fn is_guarded(&self) -> bool {
+        match &self.0 {
+            Stream::Secret(rng) => rng.is_locked(),
+            Stream::Public(_) => true,
+        }
+    }
+
     pub fn next_u32(&mut self) -> u32 {
-        self.inner.next_u32()
+        match &mut self.0 {
+            Stream::Secret(rng) => rng.next_u32(),
+            Stream::Public(rng) => rng.next_u32(),
+        }
     }
 
     /// `nextU64`: two words, **high half first** (`chacha.js:68-70`).
@@ -456,16 +494,19 @@ impl CeremonyRng {
     }
 }
 
-/// The stream is the contribution's toxic waste in another form: whoever reads the state can
-/// replay every scalar drawn from it. Dropping it overwrites the key, counter and buffered
-/// output with a zero-seeded state. Best effort, as for [`Secret`]: `rand_chacha` 0.10 has
-/// no `Zeroize`, a move leaves the old bytes in the frame it left, and the ChaCha rounds
-/// leave words in registers.
-impl Drop for CeremonyRng {
-    fn drop(&mut self) {
-        self.inner = ChaCha20Rng::from_seed([0u8; 32]);
-        core::hint::black_box(&self.inner);
+/// The first 32 bytes of `digest` as [`CeremonyRng::from_digest`] reads them.
+fn digest_words(digest: &[u8]) -> [u32; 8] {
+    core::array::from_fn(|i| u32::from_be_bytes(digest[i * 4..i * 4 + 4].try_into().unwrap()))
+}
+
+fn chacha(words: &[u32; 8]) -> ChaCha20Rng {
+    let mut key = [0u8; 32];
+    for (i, w) in words.iter().enumerate() {
+        key[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
+    let rng = ChaCha20Rng::from_seed(key);
+    zeroize::Zeroize::zeroize(&mut key);
+    rng
 }
 
 /// `getRandomRng` (`misc.js:182-199`): BLAKE2b-512 over 64 OS-random bytes **then** the
@@ -481,21 +522,46 @@ impl Drop for CeremonyRng {
 /// `/dev/urandom` before, which Windows does not have. A read that fails is an error and
 /// never a fallback, because a ceremony that proceeds on degraded entropy is worse than one
 /// that stops, and the two verify commands owe their caller an `Err` rather than a panic.
-/// The bytes, the digest and the hash state are zeroed once the stream is seeded.
+/// The bytes, the digest and the hash state are on a locked stack
+/// ([`snarkrs_field::secmem`]), zeroed once the stream is seeded.
 ///
 /// `entropy` is domain separation and nothing else: the unpredictability is all in the 64
 /// bytes. The contribute commands pass the user's string, and the two verify commands,
 /// which draw only local challenge scalars, pass their own command name.
 pub fn rng_from_entropy(entropy: &str) -> Result<CeremonyRng, CeremonyError> {
-    let mut os_bytes = zeroize::Zeroizing::new([0u8; 64]);
-    getrandom::fill(&mut *os_bytes)
-        .map_err(|e| std::io::Error::other(format!("no system entropy: {e}")))?;
-    Ok(rng_from_entropy_with(&os_bytes, entropy))
+    on_guarded_stack(|| {
+        let mut os_bytes = zeroize::Zeroizing::new([0u8; 64]);
+        getrandom::fill(&mut *os_bytes)
+            .map_err(|e| std::io::Error::other(format!("no system entropy: {e}")))?;
+        Ok(seed_stream(&os_bytes, entropy))
+    })
+}
+
+/// `f` here on a contribution's own threads, on a thread of that kind made for it anywhere
+/// else.
+fn on_guarded_stack<R: Send>(f: impl Fn() -> R + Send + Sync) -> R {
+    if secmem::on_locked_stack() {
+        return f();
+    }
+    let mut made = None;
+    match secmem::on_thread(secmem::STACK, || made = Some(f())) {
+        Ok(()) => made.expect("the thread ran"),
+        Err(_) => {
+            // No thread to be had: this one, and what it left under this frame zeroed.
+            let r = f();
+            secmem::burn();
+            r
+        }
+    }
 }
 
 /// [`rng_from_entropy`] with the 64 OS-random bytes injected, so a run can be compared
 /// against snarkjs byte for byte. Test-only in spirit; the CLI never calls it.
 pub fn rng_from_entropy_with(os_bytes: &[u8; 64], entropy: &str) -> CeremonyRng {
+    on_guarded_stack(|| seed_stream(os_bytes, entropy))
+}
+
+fn seed_stream(os_bytes: &[u8; 64], entropy: &str) -> CeremonyRng {
     let mut h = Transcript::new();
     h.update(os_bytes);
     h.update(entropy.as_bytes());
@@ -557,7 +623,7 @@ pub fn rng_from_beacon_params(
             *out = word.to_be_bytes();
         }
     }
-    CeremonyRng::from_digest(&cur)
+    CeremonyRng::public(&digest_words(&cur))
 }
 
 /// SHA-256's initial hash value (FIPS 180-4 section 5.3.3).
@@ -743,7 +809,7 @@ pub fn g2_from_rng<C: CeremonyCurve>(rng: &mut CeremonyRng) -> C::G2Affine {
 /// `hashToG2` (`keypair.js:24-36`): seed a ChaCha from the first 32 bytes of the digest,
 /// big-endian per word, and take one `G2.fromRng`. No SWU, no domain separation string.
 pub fn hash_to_g2<C: CeremonyCurve>(digest: &Digest) -> C::G2Affine {
-    let mut rng = CeremonyRng::from_digest(digest);
+    let mut rng = CeremonyRng::public(&digest_words(digest));
     g2_from_rng::<C>(&mut rng)
 }
 
@@ -818,16 +884,23 @@ impl<C: CeremonyCurve> core::fmt::Debug for PtauPubKeys<C> {
 
 /// A contributor's private scalar: the toxic waste the whole ceremony exists to destroy.
 ///
-/// Not `Copy`, so a use cannot mint a copy nobody tracks; `Debug` prints `<redacted>`, so a
-/// stray `{:?}` cannot put tau on a terminal; and it is zeroed when dropped. Best effort, not
-/// a guarantee: `Fr` is `Copy`, and every multiplication by [`Secret::expose`] leaves the
-/// value in registers and on stack frames this type never sees.
-#[derive(Clone)]
-pub struct Secret<F: zeroize::Zeroize>(F);
+/// In locked pages of its own ([`LockedBox`]), so that moving it moves a pointer, and zeroed
+/// when dropped. Not `Copy`, so a use cannot mint a copy nobody tracks; `Debug` prints
+/// `<redacted>`, so a stray `{:?}` cannot put tau on a terminal. `Fr` itself is `Copy`, and
+/// every multiplication by [`Secret::expose`] leaves the value in registers and on stack
+/// frames this type never sees: the contributions run those on a [`secmem::Session`], whose
+/// stacks are zeroed too, and other callers have to do the same to leave nothing.
+pub struct Secret<F: zeroize::Zeroize>(LockedBox<F>);
+
+impl<F: zeroize::Zeroize + Clone> Clone for Secret<F> {
+    fn clone(&self) -> Self {
+        Self::new((*self.0).clone())
+    }
+}
 
 impl<F: zeroize::Zeroize> Secret<F> {
     pub fn new(x: F) -> Self {
-        Self(x)
+        Self(LockedBox::new(x))
     }
     pub fn expose(&self) -> &F {
         &self.0
@@ -837,12 +910,6 @@ impl<F: zeroize::Zeroize> Secret<F> {
 impl<F: zeroize::Zeroize> core::fmt::Debug for Secret<F> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Secret(<redacted>)")
-    }
-}
-
-impl<F: zeroize::Zeroize> Drop for Secret<F> {
-    fn drop(&mut self) {
-        self.0.zeroize();
     }
 }
 
