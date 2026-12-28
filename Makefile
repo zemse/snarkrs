@@ -165,12 +165,16 @@ lint:
 
 # Unit tests only: most integration tests fail on purpose without bench/artifacts, which CI
 # does not generate. Release because debug field arithmetic is too slow to test with, but
-# without fat LTO, which buys a test binary nothing and costs minutes per binary.
+# without fat LTO, which buys a test binary nothing and costs minutes per binary. The two
+# integration tests need no artifacts, and hold what locks and zeroes a contribution's secrets.
 test:
 	rustup toolchain install $(RUST_TOOLCHAIN) --profile minimal --no-self-update
 	@mkdir -p target
 	set -o pipefail; RUSTFLAGS="-D warnings" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
 		$(CARGO) test --locked --release --no-fail-fast --workspace --lib --features $(WORKSPACE_FEATURES) $(NO_WARNINGS)
+	set -o pipefail; RUSTFLAGS="-D warnings" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+		$(CARGO) test --locked --release --no-fail-fast -p snarkrs-ceremony -p snarkrs \
+		--test secret_memory --test contribute_cli $(NO_WARNINGS)
 
 # cargo-deny is no rustup component: CI installs a pinned release of it, a laptop uses
 # whatever `cargo install cargo-deny` put on PATH.

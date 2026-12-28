@@ -2,7 +2,8 @@
 # step is a make target, so `make lint test deny` on a laptop runs exactly what this does.
 #
 # Lint runs on macOS too because the Metal backend compiles to nothing anywhere else. Tests
-# run on Linux only, as a CPU smoke test: unit tests, which need no GPU and no artifacts.
+# run on Linux only, as a CPU smoke test: unit tests and those of a contribution's secrets, which
+# need no GPU and no artifacts.
 name: ci
 
 on:
