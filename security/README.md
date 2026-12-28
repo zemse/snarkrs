@@ -415,6 +415,12 @@ every place a contribution's private scalar is computed with, as compiled. Findi
 40 came out of the first run and everything else it covered held; the second run finds
 nothing that follows a secret, and `run.sh` exits 0.
 
+Run again on 2026-12-29 against `920ac142`, with the secrets in locked memory: `run.sh` exits 0
+on `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu`. A ladder's entry now goes into a
+`Locked`, whose bounds check on the position the compiler puts on the line of the lookup's call:
+every branch there, 14 on aarch64 and 10 on x86_64, ends in `panic_bounds_check`. The other two
+targets were not read again.
+
 **What was read.** The release binary, `cargo build --release -p snarkrs --bin snarkrs
 --features metal,cuda`, for `aarch64-apple-darwin` and for `x86_64-unknown-linux-gnu` with
 `-C target-feature=+adx,+bmi2` (the Makefile's `release-build`), rustc 1.99.1 (the pinned
