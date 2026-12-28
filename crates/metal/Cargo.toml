@@ -1,6 +1,6 @@
 [package]
 name = "snarkrs-metal"
-version = "0.3.1"
+version = "0.3.2"
 edition.workspace = true
 license.workspace = true
 description = "Apple Metal backend for the snarkrs Groth16 prover"
