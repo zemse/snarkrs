@@ -1,6 +1,6 @@
 [package]
 name = "snarkrs-gpu-layout"
-version = "0.3.1"
+version = "0.3.2"
 edition.workspace = true
 license.workspace = true
 description = "Packed data layouts shared by the snarkrs GPU backends"
