@@ -1,6 +1,6 @@
 {
   "name": "@snarkrs/web",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "description": "Groth16 prover for the browser on WebGPU, BN254 and BLS12-381, snarkjs compatible",
   "license": "MIT OR Apache-2.0",
   "type": "module",
